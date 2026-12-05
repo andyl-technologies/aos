@@ -24,9 +24,10 @@ second to commit is refused:
   root change that is itself conditional on the epoch, is refused after the
   apply (`apply_then_refresh_publish_refused`).
 
-An apply reads the ticket table only for the keys it would delete
-(`apply_waits_only_for_its_keys`), and a mark does not read it at all, so
-neither waits for unrelated uploads to stop.
+An apply is never refused because of a ticket
+(`apply_never_waits_for_tickets`), and a mark does not read the ticket table
+at all, so neither waits for uploads to stop. A ticket only narrows what one
+apply does.
 
 `claims_distinct` in `Hub.Cache.EpochInv` records the consequence: at most
 one apply ever committed from each epoch.
@@ -70,16 +71,17 @@ written, charges the location its size in place of its previous charge;
 abort and an unwritten recovery charge nothing. The step that records a
 confirmed deletion discharges the location, once
 (`confirmed_deletion_discharges_once`). Bytes whose deletion was abandoned
-stay charged (`unconfirmed_keeps_charge`) until an operator writes them off
-(`write_off_needs_dead_job`). The current code never returns committed bytes
-when an object is deleted.
+stay charged (`unconfirmed_keeps_charge`) until the location is found empty,
+by the next inventory or by an operator's write-off (`write_off_needs_leak`);
+`Hub.Cache.Leak` proves what every charge stands for. The current code never
+returns committed bytes when an object is deleted.
 
 ## Theorems
 
 * `apply_then_apply_refused`, `root_change_then_apply_refused`,
   `apply_then_refresh_publish_refused`: one winner per epoch.
-* `apply_waits_only_for_its_keys`: an apply is held back only by tickets on
-  the keys it would delete.
+* `apply_never_waits_for_tickets`, `apply_takes_whole_plan`: an apply is
+  never refused for a ticket, and skips nothing when no ticket is in the way.
 * `apply_needs_acknowledgement`, `acknowledge_deletes_nothing`,
   `acknowledge_then_apply_refused`: the first sweep deletes nothing.
 * `failed_inventory_preserves`, `failed_mark_preserves`,
@@ -89,13 +91,15 @@ when an object is deleted.
   `abandon_reclaims_nothing`: byte totals are exact.
 * `QuotaInv.initial`, `QuotaInv.step`, `QuotaInv.reach`,
   `quota_never_exceeded`: quota conservation.
-* `charged_split`, `chargeAt_discharge`, `discharge_exact`, `settle_exact`,
+* `charged_split`, `chargeAt_discharge`, `charged_dischargeAll_le`,
+  `discharge_exact`, `settle_exact`,
   `QuotaInv.discharged`: ledger arithmetic.
 * `begin_checks_references`: a narinfo ticket is admitted only with every
   referenced narinfo stored on the placement.
 * `confirmed_deletion_discharges_once`, `unconfirmed_keeps_charge`,
-  `write_off_needs_dead_job`: bytes are returned once, by confirmed deletion
-  or an operator's write-off, and by nothing else on the deletion path.
+  `write_off_needs_leak`: bytes are returned once, by confirmed deletion or
+  by a write-off that found the location empty, and by nothing else on the
+  deletion path.
 * `stale_mark_refuses_apply`, `reservedOf_map`, `reservedOf_filter`,
   `reservedOf_release`, `distinct_touch`, `QuotaInv.still`, `QuotaInv.release`:
   the lemmas the statements above are assembled from.
@@ -122,7 +126,7 @@ theorem apply_then_apply_refused {plan now : Nat}
     | none => simp [found, head] at ok
     | some m =>
       simp only [found, head, Bool.and_eq_true, decide_eq_true_eq] at ok
-      obtain ⟨⟨⟨⟨⟨⟨⟨⟨⟨_, current⟩, _⟩, _⟩, _⟩, _⟩, _⟩, _⟩, _⟩, _⟩ := ok
+      have current := ok.1.1.1.1.1.1.2
       simp only [apply, found, allowed, head]
       split
       · next heq =>
@@ -164,26 +168,36 @@ theorem apply_then_refresh_publish_refused {plan now : Nat} {p : Plan}
   simp only [apply, found, allowed]
   exact Roots.stale_epoch_refused refresh (by omega)
 
-/-- **An apply waits only for tickets on the keys it would delete.** If an
-apply is allowed, it is still allowed with any other ticket table in which
-no holding ticket guards a key of a job the apply creates. Uploads of other
-store paths, however many are in progress, do not hold collection back; a
-ticket on a candidate refuses the apply, and the planner drops that
-candidate. Marking does not read the tickets at all. -/
-theorem apply_waits_only_for_its_keys {plan now : Nat} {p : Plan}
-    (found : findPlan s.plans plan = some p)
-    (ok : allowed .strict w tm s (.gcApply plan now) = true) (tickets : List Ticket)
-    (clear : ∀ j ∈ applyJobs w s p now, holdsOn w tickets j.id.loc.key = false) :
-    allowed .strict w tm { s with tickets := tickets } (.gcApply plan now) = true := by
-  simp only [allowed, found] at ok ⊢
-  cases head : s.mark with
-  | none => simp [head] at ok
-  | some m =>
-    simp only [head, Policy.strict, Bool.not_true, Bool.false_or, Bool.and_eq_true] at ok ⊢
-    obtain ⟨⟨⟨⟨⟨⟨before, _⟩, idle⟩, fresh⟩, inventoried⟩, eligible⟩, closed⟩ := ok
-    refine ⟨⟨⟨⟨⟨⟨before, ?_⟩, idle⟩, fresh⟩, inventoried⟩, eligible⟩, closed⟩
-    simp only [List.all_eq_true, Bool.not_eq_true']
-    exact clear
+/-- **An apply never waits for uploads.** Whether an apply is accepted does
+not depend on the ticket table at all. Tickets decide only *what* it does: a
+candidate with an upload in progress on its narinfo or archive is skipped,
+with everything it refers to (`Hub.Cache.apply_spares_ticketed`), and no job
+is created for a key a holding ticket guards. Marking does not read the
+tickets either. -/
+theorem apply_never_waits_for_tickets (tickets : List Ticket) (plan now : Nat) :
+    allowed .strict w tm { s with tickets := tickets } (.gcApply plan now) =
+      allowed .strict w tm s (.gcApply plan now) :=
+  rfl
+
+/-- **With no upload in the way an apply tombstones its whole plan.** If no
+holding ticket guards a candidate's narinfo or archive, and the plan is still
+ordered and closed from above, as it was when it was created, nothing is
+skipped. -/
+theorem apply_takes_whole_plan {p : Plan}
+    (free : ∀ c ∈ p.candidates, holdsOn w s.tickets (.narinfo c.hash) = false ∧
+      holdsOn w s.tickets (.nar (w.narOf c.hash)) = false)
+    (ordered : referrersFirst w (p.candidates.map (·.hash)) = true)
+    (closed : closedAbove w s.objects (p.candidates.map (·.hash)) = true) :
+    applied .strict w s p = p.candidates.map (·.hash) := by
+  have all := applicable_all (w := w) (objects := s.objects) (kept := [])
+    (held := fun h => Policy.strict.applyFencesTickets &&
+      (holdsOn w s.tickets (.narinfo h) || holdsOn w s.tickets (.nar (w.narOf h))))
+    (hashes := p.candidates.map (·.hash))
+    (fun h hh => by
+      obtain ⟨c, hc, rfl⟩ := List.mem_map.mp hh
+      simp [(free c hc).1, (free c hc).2])
+    (by simpa using referrersFirst_iff.mp ordered) (by simpa using closed)
+  simpa [applied] using all
 
 /-! ## The first sweep -/
 
@@ -193,7 +207,7 @@ theorem apply_needs_acknowledgement {plan now : Nat}
   simp only [allowed] at ok
   split at ok
   · simp only [Bool.and_eq_true] at ok
-    exact ok.1.1.1.1.1.1.1.1.1.1.1.1.1
+    exact ok.1.1.1.1.1.1.1.1.1.1.1
   · cases ok
 
 /-- **The acknowledgement deletes nothing**: it tombstones no object, creates
@@ -343,6 +357,21 @@ theorem charged_split (ledger : List Charge) (loc : Loc) :
       omega
     · simp only [List.filter_cons, here, decide_false, Bool.not_false, ite_true,
         Bool.false_eq_true, ite_false, List.map_cons, List.sum_cons]
+      omega
+
+/-- Removing charges never raises the total. -/
+theorem charged_dischargeAll_le (ledger : List Charge) (locs : List Loc) :
+    charged (dischargeAll ledger locs) ≤ charged ledger := by
+  induction ledger with
+  | nil => exact Nat.le_refl _
+  | cons c rest ih =>
+    simp only [dischargeAll, charged] at ih ⊢
+    by_cases here : c.loc ∈ locs
+    · simp only [List.filter_cons, here, decide_true, Bool.not_true, Bool.false_eq_true,
+        ite_false, List.map_cons, List.sum_cons]
+      omega
+    · simp only [List.filter_cons, here, decide_false, Bool.not_false, ite_true, List.map_cons,
+        List.sum_cons]
       omega
 
 /-- A discharged location is charged nothing. -/
@@ -589,11 +618,18 @@ theorem QuotaInv.step {t : State} (inv : QuotaInv w s) (step : Step w tm s t) : 
               · rfl
           distinct := inv.distinct.map _ fun a b h => by
             rw [(a.coverRow_keeps _ _).1, (b.coverRow_keeps _ _).1]; exact h
-          bounded := inv.bounded
-          ledger := inv.ledger }
+          bounded := by
+            have le := charged_dischargeAll_le s.ledger
+              (settledEmpty ‹Build›.staged
+                (publishTickets ‹Build›.attempt (s.inventory.generation + 1) s.tickets) s.leaks)
+            have was := inv.bounded
+            have exact := inv.ledger
+            dsimp only
+            omega
+          ledger := rfl }
     · exact inv
   | markComplete id marks errors => simp only [apply]; split <;> first | exact inv.still rfl rfl rfl rfl | exact inv
-  | planCreate id candidates now => simp only [apply]; split <;> first | exact inv.still rfl rfl rfl rfl | exact inv
+  | planCreate id candidates orphans now => simp only [apply]; split <;> first | exact inv.still rfl rfl rfl rfl | exact inv
   | gcApply plan now => simp only [apply]; split <;> first | exact inv.still rfl rfl rfl rfl | exact inv
   | land id attempt => simp only [apply]; split <;> first | exact inv.still rfl rfl rfl rfl | exact inv
   | respond id claim answer => simp only [apply]; split <;> first | exact inv.still rfl rfl rfl rfl | exact inv
@@ -664,12 +700,13 @@ theorem begin_checks_references {id : Nat} {h : Hash} {placement : Placement} {s
   intro empty
   simp [empty] at stored
 
-/-- A write-off is accepted only for a location with a dead deletion job and
-no unfinished one. -/
-theorem write_off_needs_dead_job {loc : Loc}
-    (ok : allowed .strict w tm s (.writeOff loc) = true) :
-    ∃ j ∈ s.jobs.jobs, j.phase.isDead = true ∧ j.id.loc = loc := by
-  simp only [allowed, Bool.and_eq_true, List.any_eq_true, decide_eq_true_eq] at ok
-  exact ok.1.1.1
+/-- A write-off is accepted only for a location a leak record names, that
+no unfinished job targets, and that is empty: bytes still stored are never
+written off. -/
+theorem write_off_needs_leak {loc : Loc} (ok : allowed .strict w tm s (.writeOff loc) = true) :
+    (∃ x ∈ s.leaks, x.job.loc = loc) ∧ s.store loc = none := by
+  simp only [allowed, leakedAt, Bool.and_eq_true, List.any_eq_true, decide_eq_true_eq,
+    Option.isNone_iff_eq_none] at ok
+  exact ⟨ok.1.1.1, ok.1.2⟩
 
 end Hub.Cache

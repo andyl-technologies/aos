@@ -384,6 +384,20 @@
   {
    "op": "job",
    "event": {
+    "op": "release",
+    "id": {
+     "placement": "primary",
+     "key": {
+      "kind": "narinfo",
+      "hash": 2
+     },
+     "epoch": 10
+    }
+   }
+  },
+  {
+   "op": "job",
+   "event": {
     "op": "claim",
     "id": {
      "placement": "primary",
@@ -473,22 +487,6 @@
   {
    "op": "job",
    "event": {
-    "op": "claim",
-    "id": {
-     "placement": "primary",
-     "key": {
-      "kind": "narinfo",
-      "hash": 4
-     },
-     "epoch": 10
-    },
-    "worker": 1,
-    "now": 212
-   }
-  },
-  {
-   "op": "job",
-   "event": {
     "op": "cascade",
     "id": {
      "placement": "primary",
@@ -502,8 +500,66 @@
    }
   },
   {
+   "op": "job",
+   "event": {
+    "op": "cascade",
+    "id": {
+     "placement": "primary",
+     "key": {
+      "kind": "nar",
+      "nar": 3
+     },
+     "epoch": 10
+    },
+    "now": 214
+   }
+  },
+  {
+   "op": "job",
+   "event": {
+    "op": "cascade",
+    "id": {
+     "placement": "primary",
+     "key": {
+      "kind": "nar",
+      "nar": 4
+     },
+     "epoch": 10
+    },
+    "now": 215
+   }
+  },
+  {
+   "op": "job",
+   "event": {
+    "op": "release",
+    "id": {
+     "placement": "primary",
+     "key": {
+      "kind": "nar",
+      "nar": 1
+     },
+     "epoch": 10
+    }
+   }
+  },
+  {
+   "op": "job",
+   "event": {
+    "op": "release",
+    "id": {
+     "placement": "primary",
+     "key": {
+      "kind": "nar",
+      "nar": 2
+     },
+     "epoch": 10
+    }
+   }
+  },
+  {
    "op": "inventoryBegin",
-   "now": 214
+   "now": 216
   }
  ]
 }

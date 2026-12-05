@@ -94,11 +94,11 @@ def published : List Event :=
 
 /-- A first sweep is planned and acknowledged. -/
 def acknowledged : List Event :=
-  [.markBegin 1 100, .markComplete 1 [] [], .planCreate 1 [⟨3, 1, 100⟩] 110, .acknowledge 1 111]
+  [.markBegin 1 100, .markComplete 1 [] [], .planCreate 1 [⟨3, 1, 100⟩] [] 110, .acknowledge 1 111]
 
 /-- A second mark finds the path unrooted and a second plan lists it. -/
 def planned : List Event :=
-  [.markBegin 2 120, .markComplete 2 [] [], .planCreate 2 [⟨3, 1, 100⟩] 121]
+  [.markBegin 2 120, .markComplete 2 [] [], .planCreate 2 [⟨3, 1, 100⟩] [] 121]
 
 /-- A worker deletes the narinfo and records the job succeeded. -/
 def deleteNarinfo : List Event :=
@@ -132,8 +132,10 @@ theorem skew_serves_narinfo_without_nar :
         State.initial t ∧ narinfoWithoutNar t = true :=
   witnesses_reaches (events := skewRun) (by decide)
 
-/-- The specification refuses the apply of that run: a ticket holds. -/
-theorem skew_refused : refusedAt .strict skewRun 18 = true := by decide
+/-- The specification accepts the apply of that run and skips the candidate,
+because a ticket holds its narinfo: nothing is tombstoned and no job is
+created, so the first step of the deletion is refused. -/
+theorem skew_refused : refusedAt .strict skewRun 19 = true := by decide
 
 /-! ## Deletion compares tag and size only -/
 
@@ -165,7 +167,7 @@ theorem exact_identity_spares_fresh_upload :
 def liveRootRun : List Event :=
   published ++ acknowledged ++
     [.markBegin 2 120, .root (.rootCreate 1 3 none), .markComplete 2 [] [],
-     .planCreate 2 [⟨3, 1, 100⟩] 121, .gcApply 2 122]
+     .planCreate 2 [⟨3, 1, 100⟩] [] 121, .gcApply 2 122]
 
 /-- **A mark that does not compare the epoch tombstones a rooted path.** The
 marker read the roots before the root was created and its result is accepted
@@ -256,9 +258,9 @@ def bottomUpRun : List Event :=
    .ticketBegin 4 (.narinfo 1) .primary 10 7, .upload 4 101, .ticketComplete 4 8,
    .inventoryBegin 50, .inventoryScan 1 .primary, .inventoryScan 1 .replica,
    .inventoryPublish 1 55,
-   .markBegin 1 100, .markComplete 1 [] [], .planCreate 1 [⟨1, 1, 100⟩, ⟨2, 1, 100⟩] 110,
+   .markBegin 1 100, .markComplete 1 [] [], .planCreate 1 [⟨1, 1, 100⟩, ⟨2, 1, 100⟩] [] 110,
    .acknowledge 1 111,
-   .markBegin 2 120, .markComplete 2 [] [], .planCreate 2 [⟨1, 1, 100⟩, ⟨2, 1, 100⟩] 121,
+   .markBegin 2 120, .markComplete 2 [] [], .planCreate 2 [⟨1, 1, 100⟩, ⟨2, 1, 100⟩] [] 121,
    .gcApply 2 122,
    .job (.claim ⟨⟨.primary, .narinfo 2⟩, 6⟩ 1 131), .land ⟨⟨.primary, .narinfo 2⟩, 6⟩ 0]
 

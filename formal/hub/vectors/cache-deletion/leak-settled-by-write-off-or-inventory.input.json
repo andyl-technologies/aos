@@ -143,7 +143,7 @@
   {
    "op": "job",
    "event": {
-    "op": "abandon",
+    "op": "claim",
     "id": {
      "placement": "primary",
      "key": {
@@ -152,16 +152,21 @@
      },
      "epoch": 4
     },
+    "worker": 1,
     "now": 200
    }
   },
   {
-   "op": "writeOff",
-   "placement": "primary",
-   "key": {
-    "kind": "nar",
-    "nar": 3
-   }
+   "op": "land",
+   "id": {
+    "placement": "primary",
+    "key": {
+     "kind": "narinfo",
+     "hash": 3
+    },
+    "epoch": 4
+   },
+   "attempt": 0
   },
   {
    "op": "job",
@@ -181,51 +186,6 @@
   {
    "op": "job",
    "event": {
-    "op": "release",
-    "id": {
-     "placement": "primary",
-     "key": {
-      "kind": "nar",
-      "nar": 3
-     },
-     "epoch": 4
-    }
-   }
-  },
-  {
-   "op": "job",
-   "event": {
-    "op": "claim",
-    "id": {
-     "placement": "primary",
-     "key": {
-      "kind": "nar",
-      "nar": 3
-     },
-     "epoch": 4
-    },
-    "worker": 1,
-    "now": 202
-   }
-  },
-  {
-   "op": "job",
-   "event": {
-    "op": "cascade",
-    "id": {
-     "placement": "primary",
-     "key": {
-      "kind": "narinfo",
-      "hash": 3
-     },
-     "epoch": 4
-    },
-    "now": 202
-   }
-  },
-  {
-   "op": "job",
-   "event": {
     "op": "cascade",
     "id": {
      "placement": "primary",
@@ -235,7 +195,15 @@
      },
      "epoch": 4
     },
-    "now": 203
+    "now": 202
+   }
+  },
+  {
+   "op": "writeOff",
+   "placement": "primary",
+   "key": {
+    "kind": "nar",
+    "nar": 3
    }
   },
   {
@@ -255,12 +223,35 @@
    }
   },
   {
-   "op": "writeOff",
-   "placement": "replica",
-   "key": {
-    "kind": "narinfo",
-    "hash": 3
-   }
+   "op": "close",
+   "id": {
+    "placement": "primary",
+    "key": {
+     "kind": "narinfo",
+     "hash": 3
+    },
+    "epoch": 4
+   },
+   "attempt": 0
+  },
+  {
+   "op": "inventoryBegin",
+   "now": 300
+  },
+  {
+   "op": "inventoryScan",
+   "token": 2,
+   "placement": "primary"
+  },
+  {
+   "op": "inventoryScan",
+   "token": 2,
+   "placement": "replica"
+  },
+  {
+   "op": "inventoryPublish",
+   "token": 2,
+   "now": 305
   }
  ]
 }

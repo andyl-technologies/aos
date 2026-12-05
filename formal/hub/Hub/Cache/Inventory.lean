@@ -47,6 +47,17 @@ tickets, and the catalog:
   was observed, is catalogued;
 * every ticket that completed before this attempt began is covered.
 
+A publication also keeps the **orphan** table: the archives that are stored
+and that no catalogued narinfo names. An archive is uploaded before the
+narinfo that names it, so an upload that stops halfway (its narinfo ticket
+aborted, or never begun) leaves an archive nothing in the catalog refers to
+and no collection of objects would ever find. `publishOrphans` records such
+an archive when this generation covers the ticket that wrote it, with the
+publisher's clock reading as its first-seen time, keeps a recorded orphan
+for as long as it is still observed and still unnamed, and drops it
+otherwise. An orphan past its grace is deleted through a plan like any other
+archive (`Hub.Cache.Plan`).
+
 Nothing else can be in the cache: bytes arrive only through tickets, so a
 narinfo that no covered ticket and no catalog row accounts for is absent.
 `changed` says whether a publication altered the catalog or a catalogued
@@ -67,6 +78,11 @@ no-op rescan.
   this attempt.
 * `revive_tombstoned`: an object publication leaves tombstoned was
   tombstoned.
+* `mem_publishOrphans`: a recorded orphan was observed by the scan and is
+  named by no published catalog row.
+* `publishOrphans_kept`, `publishOrphans_found`: publication keeps an orphan
+  that is still observed and unnamed, with its first-seen time, and records
+  a covered, observed, unnamed archive.
 -/
 
 namespace Hub.Cache
@@ -163,7 +179,85 @@ def changed (w : World) (objects published : List Obj) (presence observed : Loc 
         decide (presence ⟨p, .narinfo o.hash⟩ ≠ observed ⟨p, .narinfo o.hash⟩) ||
           decide (presence ⟨p, .nar (w.narOf o.hash)⟩ ≠ observed ⟨p, .nar (w.narOf o.hash)⟩)
 
+/-- One orphan: an archive stored on some placement that no catalogued
+narinfo names. -/
+structure Orphan where
+  /-- The archive. -/
+  nar : NarId
+  /-- When a publication first recorded it, on that publisher's clock. -/
+  since : Nat
+  deriving DecidableEq, Repr
+
+/-- The archives whose write ticket an attempt covers. -/
+def coveredNars (attempt : Nat) (tickets : List Ticket) : List NarId :=
+  tickets.filterMap fun t =>
+    if t.coverable attempt then
+      match t.key with
+      | .nar n => some n
+      | .narinfo _ => none
+    else none
+
+/-- Whether an archive was observed on some placement. -/
+def observedNar (staged : Store) (n : NarId) : Bool :=
+  Placement.all.any fun p => (staged ⟨p, .nar n⟩).isSome
+
+/-- Whether some catalog row's narinfo names an archive. -/
+def named (w : World) (objects : List Obj) (n : NarId) : Bool :=
+  objects.any fun o => decide (w.narOf o.hash = n)
+
+/-- Whether an archive is recorded as an orphan. -/
+def isOrphan (orphans : List Orphan) (n : NarId) : Bool :=
+  orphans.any fun x => decide (x.nar = n)
+
+/-- The orphan table a publication writes, given the catalog it publishes:
+the recorded orphans that are still observed and still unnamed, and the
+archives of tickets this attempt covers that are observed and unnamed. -/
+def publishOrphans (w : World) (staged : Store) (attempt now : Nat) (tickets : List Ticket)
+    (published : List Obj) (orphans : List Orphan) : List Orphan :=
+  (orphans.filter fun x => observedNar staged x.nar && !named w published x.nar) ++
+    (((coveredNars attempt tickets).filter fun n =>
+      observedNar staged n && !named w published n && !isOrphan orphans n).eraseDups.map
+        fun n => ⟨n, now⟩)
+
 /-! ## Theorems -/
+
+/-- A recorded orphan was observed by the scan, and no published catalog row
+names it. -/
+theorem mem_publishOrphans {w : World} {staged : Store} {attempt now : Nat}
+    {tickets : List Ticket} {published : List Obj} {orphans : List Orphan} {x : Orphan}
+    (mem : x ∈ publishOrphans w staged attempt now tickets published orphans) :
+    observedNar staged x.nar = true ∧ named w published x.nar = false := by
+  simp only [publishOrphans, List.mem_append, List.mem_filter, List.mem_map, List.mem_eraseDups,
+    Bool.and_eq_true, Bool.not_eq_true'] at mem
+  rcases mem with ⟨_, seen, unnamed⟩ | ⟨n, ⟨_, ⟨seen, unnamed⟩, _⟩, rfl⟩
+  · exact ⟨seen, unnamed⟩
+  · exact ⟨seen, unnamed⟩
+
+/-- A publication keeps a recorded orphan, with its first-seen time, while
+it is still observed and unnamed. -/
+theorem publishOrphans_kept {w : World} {staged : Store} {attempt now : Nat}
+    {tickets : List Ticket} {published : List Obj} {orphans : List Orphan} {x : Orphan}
+    (was : x ∈ orphans) (seen : observedNar staged x.nar = true)
+    (unnamed : named w published x.nar = false) :
+    x ∈ publishOrphans w staged attempt now tickets published orphans :=
+  List.mem_append.mpr (.inl (List.mem_filter.mpr ⟨was, by simp [seen, unnamed]⟩))
+
+/-- A publication records, or already has recorded, every archive whose
+ticket it covers and that it observed and found unnamed. -/
+theorem publishOrphans_found {w : World} {staged : Store} {attempt now : Nat}
+    {tickets : List Ticket} {published : List Obj} {orphans : List Orphan} {t : Ticket}
+    {n : NarId} (ht : t ∈ tickets) (covers : t.coverable attempt = true) (key : t.key = .nar n)
+    (seen : observedNar staged n = true) (unnamed : named w published n = false) :
+    isOrphan (publishOrphans w staged attempt now tickets published orphans) n = true := by
+  simp only [isOrphan, List.any_eq_true, decide_eq_true_eq]
+  cases was : isOrphan orphans n
+  · refine ⟨⟨n, now⟩, List.mem_append.mpr (.inr (List.mem_map.mpr ⟨n, ?_, rfl⟩)), rfl⟩
+    simp only [List.mem_eraseDups, List.mem_filter, seen, unnamed, was, Bool.not_false,
+      Bool.and_self, and_true, coveredNars, List.mem_filterMap]
+    exact ⟨t, ht, by simp [covers, key]⟩
+  · simp only [isOrphan, List.any_eq_true, decide_eq_true_eq] at was
+    obtain ⟨x, hx, rfl⟩ := was
+    exact ⟨x, publishOrphans_kept hx seen unnamed, rfl⟩
 
 /-- A scan records the store's contents for its placement and leaves other
 placements' observations alone. -/

@@ -243,8 +243,8 @@ area use the same name, the table names the module.
 
 The cache is one transition system over tickets, inventory, roots, marks,
 plans, and deletion jobs, because every safety property here is about an
-interleaving across them. Open specification items for this area are listed
-under [Limits](formal-model.md#limits).
+interleaving across them. What is still open for this area is listed under
+[Limits](formal-model.md#limits).
 
 | Theorem | Module | Statement |
 | --- | --- | --- |
@@ -253,24 +253,39 @@ under [Limits](formal-model.md#limits).
 | `landing_removes_only_condemned` | `Safety` | A delete request that lands removes only an object the plan condemned. |
 | `served_closure_present`, `served_narinfo_has_nar` | `Safety` | If a narinfo is stored on a placement, the narinfo and the archive of every store path in its closure are stored on that placement. No interleaving of uploads, collection, abandoned deletions, and late delete requests leaves a served path with a missing dependency. |
 | `dependency_deleted_last` | `Safety` | Physical deletion is referrer-first: a delete request for a narinfo may be in flight on a placement only while no narinfo that refers to it is stored there. |
-| `apply_spares_rooted`, `rooted_stays_active`, `apply_leaves_no_dangling` | `Safety` | An apply tombstones no rooted object and leaves no active object referring to a tombstoned one. |
+| `apply_spares_rooted`, `rooted_stays_active` | `Safety` | An apply tombstones no rooted object. |
+| `apply_spares_ticketed` | `Safety` | An apply tombstones only its plan's candidates, and none with an upload in progress on its narinfo or its archive. |
+| `apply_leaves_no_dangling` | `Safety` | No object left active by an apply refers to one the apply tombstoned: a candidate the apply skips takes everything it refers to out of the applied set with it. |
 | `tombstoned_root_blocks_apply` | `Safety` | A root on a tombstoned object revives nothing and blocks every later apply until the path is republished or the root removed. |
 | `collectable_antitone` | `Objects` | Collection is monotone over root reasons: adding a root never makes more collectable. |
 | `capability_dead_before_recovery` | `Objects` | Under the standard constants a presigned upload capability is dead on the provider's clock before a ticket may be recovered. |
+| `markSet_valid`, `markSet_reach` | `Closure` | The marked set computed as a reachability closure passes mark validation for every catalog and every set of roots, and everything in it is kept alive by a root. A correct marker's completion is refused only because the epoch moved. |
+| `byRank_referrersFirst` | `Closure` | When references are acyclic apart from self-reference, sorting by rank lists referrers before what they refer to. No safety theorem depends on it. |
 | `apply_then_apply_refused`, `root_change_then_apply_refused`, `apply_then_refresh_publish_refused` | `Accounting` | Of two applies from one epoch, or an apply and a root change, whichever commits first refuses the other. |
 | `apply_needs_acknowledgement`, `acknowledge_deletes_nothing` | `Accounting` | The first sweep of a cache must be acknowledged, and the acknowledgement deletes nothing. |
 | `failed_refresh_preserves`, `failed_inventory_preserves`, `failed_mark_preserves` | `Accounting` | A failed refresh, inventory, or mark leaves the previous state in force. |
 | `counted_at_most_once`, `complete_only_when_gone`, `abandon_reclaims_nothing` | `Accounting` | Reclaimed bytes are counted at most once, only for an object confirmed gone, and an abandoned job reclaims nothing. |
-| `quota_never_exceeded`, `confirmed_deletion_discharges_once`, `unconfirmed_keeps_charge`, `write_off_needs_dead_job` | `Accounting` | Committed quota never exceeds the limit; a confirmed deletion returns its bytes once; abandoned bytes stay charged until written off against a dead job. |
+| `quota_never_exceeded`, `confirmed_deletion_discharges_once`, `unconfirmed_keeps_charge` | `Accounting` | Committed quota never exceeds the limit; a confirmed deletion returns its bytes once; bytes of a deletion that was given up stay charged. |
+| `write_off_needs_leak` | `Accounting` | A write-off is accepted only for a location a leak record names and that is empty: bytes still stored are never written off. |
 | `begin_checks_references` | `Accounting` | A narinfo ticket is admitted only when the narinfo of every other store path it refers to is already stored on the placement, so a closure is uploaded dependencies first. |
-| `apply_waits_only_for_its_keys` | `Accounting` | An apply waits only for tickets on the keys it would delete: uploads of other store paths do not hold collection back, and marking reads no ticket. |
+| `apply_never_waits_for_tickets`, `apply_takes_whole_plan` | `Accounting` | Whether an apply is accepted does not depend on the ticket table: tickets decide only which candidates it skips. With no upload on any candidate, an ordered plan closed from above is tombstoned whole. |
+| `death_writes_leak`, `leak_outlives_job`, `prune_keeps_charges` | `Leak` | The step that makes a deletion job dead writes a leak record for its location; no step on the job table removes one; pruning a job row changes neither the ledger, the committed counter, nor the leak records. |
+| `charge_explained` | `Leak` | In every reachable state the committed counter is the ledger's total, and every location with a nonzero charge holds an object, has an unfinished deletion job, or has a leak record. |
+| `ticketed_orphan_kept`, `apply_spares_held_keys` | `Orphan` | An archive a holding ticket guards, on the archive itself or on a narinfo that names it, survives every step, and an apply creates no job for it. |
+| `apply_jobs_condemned`, `apply_jobs_observed` | `Orphan` | An apply creates a job only for a key every catalogued store path needing it has given up, and only at a location the last inventory saw holding the object the job names. |
 | `Roots.stale_epoch_refused`, `Roots.failed_refresh_not_published`, `Roots.renew_keeps_rooting`, `Roots.retired_index_refused` | `Roots` | A root change at a stale epoch is refused, a failed refresh publishes nothing, a lease renewal never unroots, and a retired subscription accepts no index advance. |
 | `Ticket.prunable_not_holds`, `Ticket.guards_need` | `Tickets` | A prunable ticket no longer protects any key, and a narinfo ticket guards every key its narinfo needs: the archive and the narinfo of every path it refers to. |
 | `building_can_end`, `mark_can_fail`, `Roots.crashed_refresh_can_be_reaped` | `Liveness`, `Roots` | Exit. An inventory build, a mark, and a crashed refresh can always end. |
 | `ticket_can_leave_active`, `tickets_can_settle`, `every_ticket_released`, `can_come_to_rest` | `Liveness` | Exit. Every ticket is eventually released, and a quiet cache with a fresh inventory is always reachable. |
-| `deletion_can_drain`, `requests_can_close` | `Liveness` | Exit. Deletion jobs can drain (by operator abandon where a worker cannot finish) and their requests can close. |
+| `claim_accepted` | `Drain` | A started, unfinished deletion job that has claims left is claimable at a late enough clock reading: its prerequisites have cleared every narinfo that would refuse the claim. |
+| `deletion_can_drain` | `Drain` | Exit. From every reachable state, steps of workers and the scheduler alone, with no operator step, reach a state with no unfinished deletion job, leaving the tickets, the inventory, the catalog, the store, and the presence rows unchanged. The run shown lets every claim expire. |
+| `requests_can_close`, `deletion_can_be_abandoned` | `Liveness` | Exit. Once deletion has drained its delete requests can close, and an operator's abandon remains a second way to finish a job. |
+| `inventory_begin_reachable` | `Liveness` | Exit. From every reachable state, steps of workers, the scheduler, and the reaper alone reach a state in which a scanner may begin an inventory at any clock reading. |
 | `publish_reachable`, `begin_ignores_inventory` | `Liveness` | Exit. An inventory can be published with uploads in progress, and uploads never wait for an inventory. |
 | `publish_decides_tombstones` | `Liveness` | After an inventory a tombstone is revived or its narinfo is recorded missing everywhere. |
+| `mark_can_complete` | `Reclaim` | A mark begun at the current epoch can be completed with the computed closure, whatever the catalog holds. |
+| `collection_can_apply` | `Reclaim` | Exit. From a reachable state with a published inventory, no attempt building, destructive collection enabled, every subscription fresh, and no coverage error at the marker's cutoff, a marker, a planner, and an applier reach an applied plan over the given candidates and orphans. The run changes no ticket and stores nothing, and tombstones every candidate when no upload holds one. |
+| `unrooted_can_be_collected` | `Reclaim` | Exit. Under the same hypotheses, an active object the roots do not keep alive, that no other active object refers to, and that no upload holds, is tombstoned by one mark, plan, and apply with no operator step. |
 | `skew_serves_narinfo_without_nar` | `Counterexample` | Counterexample. With the apply against ticket-begin write skew, a narinfo is served whose NAR was deleted. |
 | `etag_only_deletes_fresh_upload` | `Counterexample` | Counterexample. A delete that compares ETag and size only removes a fresh upload of the same bytes. |
 | `live_root_query_collects_rooted` | `Counterexample` | Counterexample. A mark computed against the live root query collects an object a root keeps. |

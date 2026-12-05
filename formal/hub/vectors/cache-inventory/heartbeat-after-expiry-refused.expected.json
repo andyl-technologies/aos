@@ -1,4 +1,5 @@
-{"store":
+{"used": 0,
+ "store":
  [{"placement": "primary",
    "object": null,
    "key": {"kind": "narinfo", "hash": 1}},
@@ -19,6 +20,8 @@
   {"reason": "noInventory", "accepted": false},
   {"reason": "noInventory", "accepted": false},
   {"accepted": true}],
+ "reserved": 0,
+ "quota_ledger": [],
  "object_placements":
  [{"state": "missing",
    "placement": "primary",
@@ -36,6 +39,7 @@
    "placement": "replica",
    "key": {"nar": 1, "kind": "nar"},
    "identity": null}],
+ "object_deletion_leaks": [],
  "inventory":
  {"inventory_generation": 0,
   "building":
@@ -54,4 +58,5 @@
   "attempts_begun": 2},
  "epoch": 0,
  "cache_write_tickets": [],
+ "cache_orphans": [],
  "cache_objects": []}

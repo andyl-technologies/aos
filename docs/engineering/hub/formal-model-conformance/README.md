@@ -73,7 +73,7 @@ specification is revised.
 | [kernels.md](kernels.md) | Retention and delivery kernels | `KER-` | 7 |
 | [lifecycle.md](lifecycle.md) | Lifecycle | `LIFE-` | 15 |
 | [authority.md](authority.md) | Storage authority | `AUTH-` | 6 |
-| [cache.md](cache.md) | Binary cache | `CACHE-` | 23 |
+| [cache.md](cache.md) | Binary cache | `CACHE-` | 28 |
 | [oci.md](oci.md) | OCI registry | `OCI-` | 18 |
 | [upload.md](upload.md) | Direct upload | `UP-` | 12 |
 | [publication.md](publication.md) | Publication | `PUB-` | 29 |

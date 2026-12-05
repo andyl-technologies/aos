@@ -8,7 +8,7 @@
     ]
    ],
    [
-    4,
+    5,
     [
      3
     ]
@@ -22,7 +22,8 @@
  "hashes": [
   1,
   2,
-  3
+  3,
+  5
  ],
  "steps": [
   {
@@ -152,6 +153,48 @@
    "now": 12
   },
   {
+   "op": "ticketBegin",
+   "id": 7,
+   "key": {
+    "kind": "nar",
+    "nar": 5
+   },
+   "placement": "primary",
+   "size": 100,
+   "now": 13
+  },
+  {
+   "op": "upload",
+   "id": 7,
+   "etag": 505
+  },
+  {
+   "op": "ticketComplete",
+   "id": 7,
+   "now": 14
+  },
+  {
+   "op": "ticketBegin",
+   "id": 8,
+   "key": {
+    "kind": "narinfo",
+    "hash": 5
+   },
+   "placement": "primary",
+   "size": 10,
+   "now": 15
+  },
+  {
+   "op": "upload",
+   "id": 8,
+   "etag": 105
+  },
+  {
+   "op": "ticketComplete",
+   "id": 8,
+   "now": 16
+  },
+  {
    "op": "inventoryBegin",
    "now": 50
   },
@@ -198,6 +241,11 @@
    "id": 1,
    "candidates": [
     {
+     "hash": 5,
+     "version": 1,
+     "since": 100
+    },
+    {
      "hash": 3,
      "version": 1,
      "since": 100
@@ -232,6 +280,28 @@
      "hash": 3,
      "version": 1,
      "since": 100
+    },
+    {
+     "hash": 5,
+     "version": 1,
+     "since": 100
+    }
+   ],
+   "now": 121
+  },
+  {
+   "op": "planCreate",
+   "id": 2,
+   "candidates": [
+    {
+     "hash": 5,
+     "version": 1,
+     "since": 100
+    },
+    {
+     "hash": 3,
+     "version": 1,
+     "since": 100
     }
    ],
    "now": 121
@@ -252,7 +322,7 @@
    "id": 21,
    "key": {
     "kind": "narinfo",
-    "hash": 3
+    "hash": 5
    },
    "placement": "primary",
    "size": 10,
@@ -269,46 +339,40 @@
    "now": 122
   },
   {
-   "op": "ticketBegin",
-   "id": 22,
-   "key": {
-    "kind": "nar",
-    "nar": 4
-   },
-   "placement": "primary",
-   "size": 100,
-   "now": 122
+   "op": "markBegin",
+   "id": 3,
+   "now": 130
   },
   {
-   "op": "upload",
-   "id": 22,
-   "etag": 504
+   "op": "markComplete",
+   "id": 3,
+   "marks": [
+    1,
+    2
+   ],
+   "errors": []
   },
   {
-   "op": "ticketBegin",
-   "id": 23,
-   "key": {
-    "kind": "narinfo",
-    "hash": 4
-   },
-   "placement": "primary",
-   "size": 10,
-   "now": 122
-  },
-  {
-   "op": "gcApply",
-   "plan": 2,
-   "now": 123
-  },
-  {
-   "op": "ticketAbort",
-   "id": 23,
-   "now": 123
+   "op": "planCreate",
+   "id": 3,
+   "candidates": [
+    {
+     "hash": 5,
+     "version": 1,
+     "since": 100
+    },
+    {
+     "hash": 3,
+     "version": 1,
+     "since": 100
+    }
+   ],
+   "now": 131
   },
   {
    "op": "gcApply",
-   "plan": 2,
-   "now": 124
+   "plan": 3,
+   "now": 132
   }
  ]
 }

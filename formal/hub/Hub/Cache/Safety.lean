@@ -58,7 +58,8 @@ safety, and it is inherent in what a lease is.
   every destructive apply refuse until it is repaired
   (`tombstoned_root_blocks_apply`).
 * After an apply, no active object refers to an object that apply tombstoned
-  (`apply_leaves_no_dangling`).
+  (`apply_leaves_no_dangling`), and nothing was tombstoned under an upload
+  (`apply_spares_ticketed`).
 
 ## Theorems
 
@@ -84,6 +85,8 @@ safety, and it is inherent in what a lease is.
 * `tombstoned_root_blocks_apply`: a root on a tombstone blocks destructive
   apply.
 * `apply_leaves_no_dangling`: an apply strands no reference.
+* `apply_spares_ticketed`: an apply tombstones only candidates with no upload
+  in progress on their keys.
 * `EpochInv.frame`, `EpochInv.still`, `EpochInv.bump`, `unchanged_objects`,
   `isActive_publish`: the lemmas the statements above are assembled from.
 -/
@@ -279,7 +282,7 @@ theorem EpochInv.step {t : State} (inv : EpochInv w s) (step : Step w tm s t) : 
       { inv with
         gens_exact := fun x hx => inv.gens_exact x (List.mem_filter.mp hx).1
         gens_old := fun x hx => inv.gens_old x (List.mem_filter.mp hx).1 }
-  | planCreate id candidates now =>
+  | planCreate id candidates orphans now =>
     simp only [apply]
     split
     · exact inv.still rfl rfl rfl rfl rfl rfl
@@ -402,7 +405,7 @@ theorem step_keeps_bytes {t : State} (step : Step w tm s t) {l : Loc}
   | ticketAbort id now => simp only [apply]; split <;> exact stored
   | inventoryPublish token now => simp only [apply]; split <;> exact stored
   | markComplete id marks errors => simp only [apply]; split <;> exact stored
-  | planCreate id candidates now => simp only [apply]; split <;> exact stored
+  | planCreate id candidates orphans now => simp only [apply]; split <;> exact stored
   | gcApply plan now => simp only [apply]; split <;> exact stored
   | respond id claim answer => simp only [apply]; split <;> exact stored
   | job e =>
@@ -515,14 +518,19 @@ theorem apply_spares_rooted (inv : EpochInv w s) {plan now : Nat}
   | none => simp [found] at ok
   | some p =>
     simp only [found, head, Bool.and_eq_true, decide_eq_true_eq] at ok
-    obtain ⟨⟨⟨⟨⟨⟨⟨⟨⟨_, current⟩, _⟩, _⟩, _⟩, _⟩, _⟩, _⟩, eligible⟩, _⟩ := ok
+    have current := ok.1.1.1.1.1.1.2
+    have eligible := ok.2
     simp only [apply, found]
     have marked := valid_contains_reach (inv.mark_valid m head current) rooted
     obtain ⟨o, ho, hash, live⟩ := isActive_iff.mp rooted.active
     refine isActive_iff.mpr ⟨_, List.mem_map.mpr ⟨o, ho, rfl⟩, by simpa using hash, ?_⟩
     rw [tombstone_spares]
     · exact live
-    · intro listed
+    · intro applied
+      have listed : o.hash ∈ p.candidates.map (·.hash) := by
+        rcases applicable_sub applied with none | listed
+        · cases none
+        · exact listed
       obtain ⟨c, hc, same⟩ := List.mem_map.mp listed
       simp only [List.all_eq_true] at eligible
       exact Candidate.eligible_unmarked (eligible c hc) (by rw [same, hash]; exact marked)
@@ -573,7 +581,7 @@ theorem rooted_stays_active (inv : EpochInv w s) {t : State} (step : Step w tm s
   | ticketComplete id now => simp only [apply, settleTicket]; split <;> exact act
   | ticketRecover id now => simp only [apply, settleTicket]; split <;> exact act
   | ticketAbort id now => simp only [apply]; split <;> exact act
-  | planCreate id candidates now => simp only [apply]; split <;> exact act
+  | planCreate id candidates orphans now => simp only [apply]; split <;> exact act
   | respond id claim answer => simp only [apply]; split <;> exact act
   | land id attempt => simp only [apply]; split <;> exact act
   | job e =>
@@ -615,7 +623,8 @@ theorem tombstoned_root_blocks_apply (inv : EpochInv w s) {m : Mark} (head : s.m
     | none => simp [found] at ok
     | some p =>
       simp only [found, head, Bool.and_eq_true, decide_eq_true_eq] at ok
-      obtain ⟨⟨⟨⟨⟨⟨⟨⟨⟨_, current⟩, clean⟩, _⟩, _⟩, _⟩, _⟩, _⟩, _⟩, _⟩ := ok
+      have current := ok.1.1.1.1.1.1.2
+      have clean := ok.1.1.1.1.1.2
       have valid := inv.mark_valid m head current
       have marked : h ∈ m.marks := by
         have noErrors : m.errors = [] := by simpa [Mark.clean] using clean
@@ -628,21 +637,30 @@ theorem tombstoned_root_blocks_apply (inv : EpochInv w s) {m : Mark} (head : s.m
       cases dead
 
 /-- **An apply strands no reference.** After an apply, no object that is
-still active refers to an object that apply tombstoned. -/
-theorem apply_leaves_no_dangling {plan now : Nat}
-    (ok : allowed .strict w tm s (.gcApply plan now) = true) {p : Plan}
+still active refers to an object that apply tombstoned. This holds whichever
+candidates the apply skipped: a candidate left active takes everything it
+refers to out of the applied set with it. -/
+theorem apply_leaves_no_dangling {plan now : Nat} {p : Plan}
     (found : findPlan s.plans plan = some p) {o : Obj}
     (ho : o ∈ (apply .strict w tm s (.gcApply plan now)).objects) (act : o.active = true)
-    {r : Hash} (ref : r ∈ w.refsOf o.hash) : r ∉ p.candidates.map (·.hash) := by
-  simp only [allowed, found] at ok
-  cases head : s.mark with
-  | none => simp [head] at ok
-  | some m =>
-    simp only [head, Bool.and_eq_true] at ok
-    simp only [apply, found, List.mem_map] at ho
-    obtain ⟨o0, ho0, rfl⟩ := ho
-    obtain ⟨was, outside⟩ := tombstone_survivor act
-    rw [tombstone_hash] at ref
-    exact closedAbove_spec ok.2 ho0 was outside ref
+    {r : Hash} (ref : r ∈ w.refsOf o.hash) : r ∉ applied .strict w s p := by
+  simp only [apply, found, List.mem_map] at ho
+  obtain ⟨o0, ho0, rfl⟩ := ho
+  obtain ⟨was, outside⟩ := tombstone_survivor act
+  rw [tombstone_hash] at ref
+  exact applicable_closed (fun _ _ _ _ _ _ => List.not_mem_nil) o0 ho0 was outside r ref
+
+/-- **An apply tombstones only its plan's candidates**, and none with an
+upload in progress on its narinfo or its archive. -/
+theorem apply_spares_ticketed {p : Plan} {h : Hash} (applied : h ∈ applied .strict w s p) :
+    h ∈ p.candidates.map (·.hash) ∧ holdsOn w s.tickets (.narinfo h) = false ∧
+      holdsOn w s.tickets (.nar (w.narOf h)) = false := by
+  constructor
+  · rcases applicable_sub applied with none | listed
+    · cases none
+    · exact listed
+  · rcases applicable_free applied with none | free
+    · cases none
+    · simpa [Policy.strict] using free
 
 end Hub.Cache

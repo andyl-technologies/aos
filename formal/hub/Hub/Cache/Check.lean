@@ -90,7 +90,8 @@ inductive Refusal where
   | leaseLive
   /-- A root step was refused. -/
   | roots (why : Roots.Refusal)
-  /-- A ticket is active or uncovered. -/
+  /-- Reap: a ticket that is active or uncovered guards the tombstone's
+  narinfo. An apply is never refused for a ticket; it skips the candidate. -/
   | ticketsHold
   /-- No inventory generation has been published. -/
   | neverInventoried
@@ -108,7 +109,7 @@ inductive Refusal where
   | candidateIneligible
   /-- A candidate's unreferenced grace has not passed by this clock. -/
   | graceNotElapsed
-  /-- An active object outside the plan refers to a candidate. -/
+  /-- Plan: an active object outside the plan refers to a candidate. -/
   | referrerLive
   /-- No plan has this identity. -/
   | noSuchPlan
@@ -185,9 +186,16 @@ inductive Refusal where
   /-- Ticket begin: the narinfo of a store path this narinfo refers to is not
   on the placement. -/
   | referenceMissing
-  /-- Write-off: no abandoned or exhausted deletion targets the location, one
-  is still running, or the location is no longer recorded `deleting`. -/
+  /-- Write-off: no leak record names the location, or a deletion job for it
+  is still unfinished. -/
   | notLeaked
+  /-- Write-off: the location still holds an object. -/
+  | stillStored
+  /-- Plan: the candidates are not listed referrers first. -/
+  | candidateOrder
+  /-- Plan: a listed archive is not a recorded orphan, or its grace has not
+  passed by this clock. -/
+  | orphanIneligible
   deriving DecidableEq, Repr
 
 /-- The reason a refused step on the deletion jobs is refused. -/
@@ -288,7 +296,7 @@ def reason (pol : Policy) (w : World) (tm : Timing) (s : State) : Event → Refu
     | some g => if pol.markFenced && decide (g.epoch ≠ s.epoch) then .staleEpoch else .markInvalid
     | none => .noSuchMark
   | .markFail _ => .noSuchMark
-  | .planCreate id candidates now =>
+  | .planCreate id candidates _ now =>
     if (findPlan s.plans id).isSome then .duplicate
     else match s.mark with
       | some m =>
@@ -296,7 +304,9 @@ def reason (pol : Policy) (w : World) (tm : Timing) (s : State) : Event → Refu
         else if !m.clean then .markUnclean
         else if !(candidates.all fun c => c.eligible s.objects m.marks) then .candidateIneligible
         else if !(candidates.all fun c => c.aged tm.unreferencedGrace now) then .graceNotElapsed
-        else .referrerLive
+        else if !closedAbove w s.objects (candidates.map (·.hash)) then .referrerLive
+        else if !referrersFirst w (candidates.map (·.hash)) then .candidateOrder
+        else .orphanIneligible
       | none => .noMark
   | .acknowledge plan now =>
     match findPlan s.plans plan, s.mark with
@@ -323,13 +333,10 @@ def reason (pol : Policy) (w : World) (tm : Timing) (s : State) : Event → Refu
       else if m.epoch ≠ s.epoch then .staleEpoch
       else if !m.clean then .markUnclean
       else if s.claims.any fun c => decide (c.epoch = s.epoch) then .epochClaimed
-      else if pol.applyFencesTickets &&
-          (applyJobs w s p now).any fun j => holdsOn w s.tickets j.id.loc.key then .ticketsHold
       else if pol.scanExcludesDeletion && s.inventory.building.isSome then .inventoryBuilding
       else if !Roots.allFresh s.roots then .rootsStale
       else if s.inventory.generation = 0 then .neverInventoried
-      else if !(p.candidates.all fun c => c.eligible s.objects m.marks) then .candidateIneligible
-      else .referrerLive
+      else .candidateIneligible
   | .planPrune id now =>
     match findPlan s.plans id with
     | some p => if now < p.expires + tm.planRetention then .planRetained else .planClaimed
@@ -371,7 +378,11 @@ def reason (pol : Policy) (w : World) (tm : Timing) (s : State) : Event → Refu
       .deletionDraining
     else if s.objects.any fun o => o.active && decide (hash ∈ w.refsOf o.hash) then .liveReference
     else .stillPresent
-  | .writeOff _ => .notLeaked
+  | .writeOff loc =>
+    if !leakedAt s.leaks loc then .notLeaked
+    else if s.jobs.jobs.any fun j => DelJob.live j && decide (j.id.loc = loc) then .notLeaked
+    else if (s.store loc).isSome then .stillStored
+    else .keyBusy
 
 /-! ## Deciding and replaying -/
 
@@ -481,8 +492,17 @@ def guards : List GuardDecl :=
       backing := .compareAndSwap, row := "cache_inventory_generations.owner_token" },
     { transition := "ticketBegin", guard := "the narinfo of every referenced store path is on the placement and not being deleted",
       backing := .sharedGuardRow, row := "cache_gc_state (locked first)" },
-    { transition := "writeOff", guard := "a dead deletion job and no live one targets the location, still recorded deleting, with no ticket since",
-      backing := .lockedRow, row := "object_deletion_jobs" },
+    { transition := "writeOff", guard := "a leak record names the location and no deletion job for it is unfinished",
+      backing := .lockedRow, row := "the leak record (deleted by this transaction) and object_deletion_jobs" },
+    { transition := "writeOff", guard := "the location was observed empty and no ticket is active on the key",
+      backing := .stableFact,
+      row := "nothing writes the key without an active ticket; cache_gc_state is locked first, so none begins" },
+    { transition := "planCreate", guard := "every listed archive is a recorded orphan past its grace",
+      backing := .sharedGuardRow, row := "cache_gc_state (locked first; publication rewrites the orphan table under it)" },
+    { transition := "inventoryPublish", guard := "a leak record is settled by what the scan observed",
+      backing := .lockedRow, row := "the leak records (deleted by this transaction)" },
+    { transition := "job.fail, job.lapse, job.cascade, job.abandon", guard := "the leak record is written with the row that goes dead",
+      backing := .compareAndSwap, row := "object_deletion_jobs.state (same statement batch)" },
     { transition := "inventoryPublish", guard := "no unfinished deletion job or flying request",
       backing := .sharedGuardRow, row := "cache_gc_state (locked first)" },
     { transition := "inventoryPublish", guard := "every placement scan is complete",
@@ -510,13 +530,15 @@ def guards : List GuardDecl :=
       backing := .compareAndSwap, row := "cache_gc_state.epoch (first statement)" },
     { transition := "gcApply", guard := "the plan is unapplied and unexpired",
       backing := .compareAndSwap, row := "cache_gc_plans.applied_at" },
-    { transition := "gcApply", guard := "no holding ticket guards a key the apply would delete",
+    { transition := "gcApply", guard := "no holding ticket guards a key of a job the apply creates, or of a candidate it tombstones",
+      backing := .sharedGuardRow, row := "cache_gc_state (locked first)" },
+    { transition := "gcApply", guard := "every store path needing a new job's key is tombstoned, its narinfo gone or under an unfinished job",
       backing := .sharedGuardRow, row := "cache_gc_state (locked first)" },
     { transition := "gcApply", guard := "no inventory is building",
       backing := .sharedGuardRow, row := "cache_gc_state (locked first)" },
     { transition := "gcApply", guard := "every live subscription is fresh",
       backing := .sharedGuardRow, row := "cache_gc_state.epoch" },
-    { transition := "gcApply", guard := "no active object outside the plan refers to a candidate",
+    { transition := "gcApply", guard := "no active object outside the applied set refers to a member of it",
       backing := .sharedGuardRow, row := "cache_gc_state.epoch" },
     { transition := "gcApply", guard := "every candidate is still eligible and unmarked",
       backing := .sharedGuardRow, row := "cache_gc_state.epoch" },

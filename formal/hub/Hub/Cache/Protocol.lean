@@ -34,39 +34,50 @@ the transaction is backed; `Hub.Cache.Check` lists what backs each one.
    `inventoryPublish` rebuild the catalog and the presence rows from what is
    stored, and cover the tickets that completed before the scan began.
    Publication does not wait for uploads: active tickets, and tickets
-   completed during the scan, carry over to the next generation.
+   completed during the scan, carry over to the next generation. The same
+   transaction rewrites the orphan table, the stored archives no catalogued
+   narinfo names, and settles the leak records it has an observation for.
 3. **Roots.** `root` wraps every step of `Hub.Cache.Roots`.
 4. **Mark.** `markBegin` records the epoch, a cutoff, and the roots active
    at it; `markComplete` installs a validated marked set as the head, only
    if the epoch has not moved.
 5. **Plan.** `planCreate` records candidates the clean head mark leaves
-   unmarked and whose unreferenced grace has passed, closed from above: no
-   active object outside the plan refers to a candidate.
+   unmarked and whose unreferenced grace has passed, closed from above (no
+   active object outside the plan refers to a candidate) and listed
+   referrers first; and orphan archives recorded longer ago than the orphan
+   grace.
 6. **Acknowledge.** A cache starts with destruction disabled.
    `acknowledge` names one current, unapplied plan, enables destruction, and
    advances the epoch, which makes that plan stale: the first acknowledged
    sweep deletes nothing.
 7. **Apply.** `gcApply` is one transaction: it re-checks everything, inserts
-   the unique claim for the epoch, tombstones the candidates, creates the
-   deletion jobs (narinfo ready, NAR blocked on narinfo), marks their
-   locations `deleting`, and advances the epoch.
+   the unique claim for the epoch, tombstones the candidates no upload is
+   holding (`applied`; the rest are recorded as skipped), creates the
+   deletion jobs in order (`applyJobs`: each narinfo blocked on the narinfo
+   jobs of the store paths that refer to it, each archive on the narinfo
+   jobs of the store paths that share it), marks their locations `deleting`,
+   and advances the epoch.
 8. **Delete.** `job` wraps every step of `Hub.Job` on the deletion jobs;
    `land` is a delete request arriving at the placement; `respond` records
    the placement's answer; `close` settles a request that can no longer
-   land. Recording a confirmed deletion returns the location's charge;
-   `writeOff` is an operator returning the charge of a deletion that was
-   given up.
+   land. Recording a confirmed deletion returns the location's charge. A
+   step that records a job dead writes a leak record for its location;
+   `writeOff` is an operator settling one, having found the location
+   empty.
 9. **Reap and prune.** `reap` removes a tombstone; `ticketPrune`,
    `receiptPrune`, the job table's own prune, `claimPrune`, and `planPrune`
    remove finished rows, children before parents.
 
 ## The exclusions, and why each exists
 
-**Tickets against collection.** `gcApply` is refused while any ticket holds
-(is active or uncovered), and `ticketBegin` is refused on a key that has an
-unfinished deletion job or a delete request that may still land, and, for a
-narinfo, on a key whose NAR has one. Each of the two transactions checks for
-the other's rows, which is the shape that suffers write skew under
+**Tickets against collection.** `gcApply` tombstones no candidate, and
+creates no job for a key, that a holding ticket (active or uncovered)
+guards; a candidate left out takes everything it refers to out of the apply
+with it, so the apply strands no reference. The apply itself is never
+refused for a ticket, so uploads cannot starve collection. `ticketBegin` is
+refused on a key that has an unfinished deletion job or a delete request
+that may still land, and, for a narinfo, on a key whose NAR has one. Each of
+the two transactions checks for the other's rows, which is the shape that suffers write skew under
 statement-snapshot isolation (`Hub.Sql.WriteSkew.writeSkew_reached`). The
 specification takes the **lock-first** repair
 (`Hub.Sql.WriteSkew.lockFirst_exclusive`): both transactions lock the
@@ -95,12 +106,17 @@ failure, or lease expiry (`Hub.Cache.building_can_end`), and the
 deletion phase ends because every job reaches a terminal state and every
 request is settled (`Hub.Cache.deletion_can_drain`).
 
-**Archives against narinfos.** A NAR is removed from a placement only when
-no narinfo on that placement names it. At apply, a NAR job is created only
-if every catalogued store path sharing the archive is tombstoned; at claim,
-a NAR job is refused unless every such path's narinfo presence on that
-placement is `missing`. An abandoned narinfo deletion leaves its presence
-row `deleting`, so its archive is never claimed.
+**Dependencies against referrers.** A key is removed from a placement only
+when no narinfo on that placement needs it: an archive after every narinfo
+that names it, a narinfo after every narinfo that refers to it. At apply, a
+job is created only if every catalogued store path needing the key is
+tombstoned and its narinfo there is recorded missing or has an unfinished
+job, which becomes a prerequisite of the new job; at claim, the job is
+refused unless every such narinfo's presence on that placement is `missing`.
+A narinfo deletion that is given up leaves its presence row `deleting`, and
+every job that waited for it is recorded dead by the scheduler, with a leak
+record, so nothing that depended on it is deleted and nothing waits for it
+for ever (`Hub.Cache.deletion_can_drain`).
 
 ## Assumptions
 
@@ -128,8 +144,9 @@ prevents.
 None. This file states the protocol. `Hub.Cache.Check` decides its steps,
 `Hub.Cache.Invariant` and `Hub.Cache.Safety` say what holds in every
 reachable state, `Hub.Cache.Accounting` covers races, failures, and counters,
-`Hub.Cache.Liveness` the exits, and `Hub.Cache.Counterexample` what each rule
-is for.
+`Hub.Cache.Drain`, `Hub.Cache.Liveness`, and `Hub.Cache.Reclaim` the exits,
+`Hub.Cache.Leak` what the quota charges stand for, and
+`Hub.Cache.Counterexample` what each rule is for.
 -/
 
 namespace Hub.Cache
@@ -155,6 +172,10 @@ def chargeAt (ledger : List Charge) (loc : Loc) : Nat :=
 /-- The ledger with a location's charge removed. -/
 def discharge (ledger : List Charge) (loc : Loc) : List Charge :=
   ledger.filter fun c => !decide (c.loc = loc)
+
+/-- The ledger with the charges of several locations removed. -/
+def dischargeAll (ledger : List Charge) (locs : List Loc) : List Charge :=
+  ledger.filter fun c => !decide (c.loc ∈ locs)
 
 /-- The ledger with a location's charge replaced. -/
 def recharge (ledger : List Charge) (loc : Loc) (size : Nat) : List Charge :=
@@ -200,13 +221,19 @@ structure State where
   /-- What each location is charged against the quota. `used` is its
   total. -/
   ledger : List Charge
+  /-- The stored archives no catalogued narinfo names, as the last
+  inventory recorded them. -/
+  orphans : List Orphan
+  /-- The deletions that were given up and not yet settled. -/
+  leaks : List Leak
 
 /-- An empty cache. -/
 def State.initial : State :=
   { epoch := 0, destructive := false, objects := [], presence := fun _ => .missing,
     store := fun _ => none, nextUpload := 0, tickets := [], reserved := 0, used := 0,
     inventory := Inventory.initial, roots := Roots.State.initial, marking := [], mark := none,
-    plans := [], claims := [], jobs := ⟨[]⟩, receipts := [], ledger := [] }
+    plans := [], claims := [], jobs := ⟨[]⟩, receipts := [], ledger := [], orphans := [],
+    leaks := [] }
 
 /-- Which rules are in force. -/
 structure Policy where
@@ -268,8 +295,9 @@ inductive Event where
   | markComplete (id : Nat) (marks errors : List Hash)
   /-- A building generation is discarded. -/
   | markFail (id : Nat)
-  /-- A planner records a plan over the head mark. -/
-  | planCreate (id : Nat) (candidates : List Candidate) (now : Nat)
+  /-- A planner records a plan over the head mark: the objects to
+  tombstone, referrers first, and the orphan archives to delete. -/
+  | planCreate (id : Nat) (candidates : List Candidate) (orphans : List NarId) (now : Nat)
   /-- An operator acknowledges the first sweep, naming a current plan. -/
   | acknowledge (plan now : Nat)
   /-- An applier applies a plan. -/
@@ -291,10 +319,11 @@ inductive Event where
   | receiptPrune (id : JobId) (attempt : Nat)
   /-- The reaper removes a tombstone. -/
   | reap (hash : Hash) (now : Nat)
-  /-- An operator writes off the charge of a location whose deletion was
-  given up. The location must still be recorded `deleting` and untouched by
-  any ticket since: bytes uploaded again, or found by a later inventory, are
-  live and stay charged. -/
+  /-- An operator settles a deletion that was given up, having found the
+  location empty: the leak record is consumed and the location's charge
+  returned. A location that still holds an object is refused; its bytes stay
+  charged and the next inventory puts them back in the catalog to be
+  collected again. -/
   | writeOff (loc : Loc)
 
 /-! ## Guards -/
@@ -356,13 +385,40 @@ def jobAllowed (pol : Policy) (w : World) (tm : Timing) (s : State) : JobEvent �
       !(s.receipts.any fun r => decide (r.job = id))
   | e => decide (Hub.Job.Allowed tm.job s.jobs e)
 
-/-- The deletion jobs applying a plan creates: one per placement holding a
-candidate's narinfo, and one per placement holding an archive every
-catalogued sharer of which is then tombstoned. -/
-def applyJobs (w : World) (s : State) (p : Plan) (now : Nat) : List DelJob :=
-  narinfoJobs s.presence s.epoch (p.candidates.map (·.hash)) ++
-    narJobs w (s.objects.map (tombstone (p.candidates.map (·.hash)) now)) s.presence
-      (s.jobs.jobs ++ narinfoJobs s.presence s.epoch (p.candidates.map (·.hash))) s.epoch
+/-- The store paths applying a plan tombstones: its candidates, in order,
+less every candidate with an upload in progress on its narinfo or its
+archive, and less everything such a candidate refers to. -/
+def applied (pol : Policy) (w : World) (s : State) (p : Plan) : List Hash :=
+  applicable w s.objects
+    (fun h => pol.applyFencesTickets &&
+      (holdsOn w s.tickets (.narinfo h) || holdsOn w s.tickets (.nar (w.narOf h))))
+    [] (p.candidates.map (·.hash))
+
+/-- The keys an apply creates deletion jobs for, in order: the narinfo of
+each store path it tombstones, referrers first; then the archive of every
+tombstoned object, and each listed orphan archive. -/
+def applyKeys (w : World) (objects : List Obj) (hashes : List Hash) (orphans : List NarId) :
+    List Key :=
+  hashes.map .narinfo ++
+    (((objects.filter fun o => !o.active).map fun o => w.narOf o.hash) ++ orphans).eraseDups.map
+      .nar
+
+/-- The deletion jobs applying a plan creates: for each key of `applyKeys`
+and each placement the inventory saw holding it, a job, if no upload holds
+the key and the key is clear there. Archives of earlier tombstones are tried
+again by every apply, so an archive whose narinfo deletions finished late,
+or whose own deletion was given up, is still collected. -/
+def applyJobs (pol : Policy) (w : World) (s : State) (p : Plan) (now : Nat) : List DelJob :=
+  keyJobs w (s.objects.map (tombstone (applied pol w s p) now)) s.presence s.epoch
+    pol.strictDependency (fun k => pol.applyFencesTickets && holdsOn w s.tickets k) s.jobs.jobs
+    (applyKeys w (s.objects.map (tombstone (applied pol w s p) now)) (applied pol w s p)
+      (p.orphans.filter fun n => isOrphan s.orphans n))
+
+/-- The locations of the leak records a publication settles as gone: no
+ticket may have changed the key since, and the scan found nothing there. -/
+def settledEmpty (staged : Store) (tickets : List Ticket) (leaks : List Leak) : List Loc :=
+  (leaks.filter fun x => !dirtyOn tickets x.job.loc.key && (staged x.job.loc).isNone).map
+    (·.job.loc)
 
 /-- Whether a step may happen. Each conjunct is one guard of the step's
 transaction; `Hub.Cache.Check.guards` says what backs it. -/
@@ -435,14 +491,17 @@ def allowed (pol : Policy) (w : World) (tm : Timing) (s : State) : Event → Boo
         markValid w s.objects g.roots marks errors
     | none => false
   | .markFail id => s.marking.any fun g => decide (g.id = id)
-  | .planCreate id candidates now =>
+  | .planCreate id candidates orphans now =>
     (findPlan s.plans id).isNone &&
       match s.mark with
       | some m =>
         decide (m.epoch = s.epoch) && m.clean &&
           (candidates.all fun c =>
             c.eligible s.objects m.marks && c.aged tm.unreferencedGrace now) &&
-          closedAbove w s.objects (candidates.map (·.hash))
+          closedAbove w s.objects (candidates.map (·.hash)) &&
+          referrersFirst w (candidates.map (·.hash)) &&
+          orphans.all fun n =>
+            s.orphans.any fun x => decide (x.nar = n) && decide (x.since + tm.orphanGrace ≤ now)
       | none => false
   | .acknowledge plan now =>
     match findPlan s.plans plan, s.mark with
@@ -456,12 +515,9 @@ def allowed (pol : Policy) (w : World) (tm : Timing) (s : State) : Event → Boo
       s.destructive && !p.applied && decide (now < p.expires) && decide (p.epoch = s.epoch) &&
         decide (m.id = p.mark) && decide (m.epoch = s.epoch) && m.clean &&
         !(s.claims.any fun c => decide (c.epoch = s.epoch)) &&
-        (!pol.applyFencesTickets ||
-          (applyJobs w s p now).all fun j => !holdsOn w s.tickets j.id.loc.key) &&
         (!pol.scanExcludesDeletion || s.inventory.building.isNone) &&
         Roots.allFresh s.roots && decide (0 < s.inventory.generation) &&
-        (p.candidates.all fun c => c.eligible s.objects m.marks) &&
-        closedAbove w s.objects (p.candidates.map (·.hash))
+        (p.candidates.all fun c => c.eligible s.objects m.marks)
     | _, _ => false
   | .planPrune id now =>
     match findPlan s.plans id with
@@ -514,12 +570,10 @@ def allowed (pol : Policy) (w : World) (tm : Timing) (s : State) : Event → Boo
       ((Placement.all.all fun p => decide (s.presence ⟨p, .nar (w.narOf hash)⟩ = .missing)) ||
         s.objects.any fun o => !decide (o.hash = hash) && decide (w.narOf o.hash = w.narOf hash))
   | .writeOff loc =>
-    (s.jobs.jobs.any fun j => j.phase.isDead && decide (j.id.loc = loc)) &&
+    leakedAt s.leaks loc &&
       !(s.jobs.jobs.any fun j => DelJob.live j && decide (j.id.loc = loc)) &&
-      (match s.presence loc with
-        | .deleting _ => true
-        | _ => false) &&
-      !dirtyOn s.tickets loc.key
+      (s.store loc).isNone &&
+      !(s.tickets.any fun t => t.active && decide (t.key = loc.key))
 
 /-! ## Effects -/
 
@@ -592,7 +646,7 @@ def apply (pol : Policy) (w : World) (tm : Timing) (s : State) : Event → State
   | .inventoryScan _ placement =>
     { s with inventory := { s.inventory with
         building := s.inventory.building.map fun b => b.scan s.store placement } }
-  | .inventoryPublish _ _ =>
+  | .inventoryPublish _ now =>
     match s.inventory.building with
     | some b =>
       { s with
@@ -605,7 +659,20 @@ def apply (pol : Policy) (w : World) (tm : Timing) (s : State) : Event → State
         epoch :=
           if changed w s.objects (publishObjects b.staged b.attempt s.tickets s.objects)
               s.presence (publishPresence b.staged) then s.epoch + 1
-          else s.epoch }
+          else s.epoch
+        orphans :=
+          publishOrphans w b.staged b.attempt now s.tickets
+            (publishObjects b.staged b.attempt s.tickets s.objects) s.orphans
+        leaks := s.leaks.filter fun x =>
+          dirtyOn (publishTickets b.attempt (s.inventory.generation + 1) s.tickets) x.job.loc.key
+        ledger :=
+          dischargeAll s.ledger
+            (settledEmpty b.staged
+              (publishTickets b.attempt (s.inventory.generation + 1) s.tickets) s.leaks)
+        used :=
+          charged (dischargeAll s.ledger
+            (settledEmpty b.staged
+              (publishTickets b.attempt (s.inventory.generation + 1) s.tickets) s.leaks)) }
     | none => s
   | .inventoryFail _ => { s with inventory := { s.inventory with building := none } }
   | .inventoryReap _ => { s with inventory := { s.inventory with building := none } }
@@ -625,27 +692,28 @@ def apply (pol : Policy) (w : World) (tm : Timing) (s : State) : Event → State
         objects := if errors.isEmpty then s.objects.map (stamp g.cutoff marks) else s.objects }
     | none => s
   | .markFail id => { s with marking := s.marking.filter fun x => !decide (x.id = id) }
-  | .planCreate id candidates now =>
+  | .planCreate id candidates orphans now =>
     match s.mark with
     | some m =>
       { s with plans := s.plans ++
           [{ id := id, epoch := s.epoch, mark := m.id, candidates := candidates,
-             expires := now + tm.planTtl, applied := false }] }
+             orphans := orphans, expires := now + tm.planTtl, applied := false, skipped := [] }] }
     | none => s
   | .acknowledge _ _ => { s with destructive := true, epoch := s.epoch + 1 }
   | .gcApply plan now =>
     match findPlan s.plans plan with
     | some p =>
-      let hashes := p.candidates.map (·.hash)
-      let objects := s.objects.map (tombstone hashes now)
-      let narinfos := narinfoJobs s.presence s.epoch hashes
-      let created :=
-        narinfos ++ narJobs w objects s.presence (s.jobs.jobs ++ narinfos) s.epoch
       { s with
-        objects := objects
-        jobs := ⟨s.jobs.jobs ++ created⟩
-        presence := markDeleting s.presence created
-        plans := s.plans.map fun q => if q.id = plan then { q with applied := true } else q
+        objects := s.objects.map (tombstone (applied pol w s p) now)
+        jobs := ⟨s.jobs.jobs ++ applyJobs pol w s p now⟩
+        presence := markDeleting s.presence (applyJobs pol w s p now)
+        plans := s.plans.map fun q =>
+          if q.id = plan then
+            { q with
+              applied := true
+              skipped := (p.candidates.map (·.hash)).filter fun h =>
+                !decide (h ∈ applied pol w s p) }
+          else q
         claims := s.claims ++ [{ epoch := s.epoch, plan := plan }]
         epoch := s.epoch + 1 }
     | none => s
@@ -664,7 +732,9 @@ def apply (pol : Policy) (w : World) (tm : Timing) (s : State) : Event → State
                presence := fun l => if l = id.loc then .missing else s.presence l,
                used := s.used - chargeAt s.ledger id.loc,
                ledger := discharge s.ledger id.loc }
-    | _ => { s with jobs := jobApply pol tm s.jobs e }
+    | _ =>
+      { s with jobs := jobApply pol tm s.jobs e,
+               leaks := s.leaks ++ jobLeaks tm.job s.jobs.jobs e }
   | .land id attempt =>
     match findReceipt s.receipts id attempt with
     | some r => { s with store := s.store.condDelete pol.exactIdentity id.loc r.expect }
@@ -680,7 +750,8 @@ def apply (pol : Policy) (w : World) (tm : Timing) (s : State) : Event → State
     { s with objects := s.objects.filter fun o => !decide (o.hash = hash),
              epoch := s.epoch + 1 }
   | .writeOff loc =>
-    { s with used := s.used - chargeAt s.ledger loc, ledger := discharge s.ledger loc }
+    { s with used := s.used - chargeAt s.ledger loc, ledger := discharge s.ledger loc,
+             leaks := s.leaks.filter fun x => !decide (x.job.loc = loc) }
 
 /-- One step under a policy: any actor takes any step it is allowed. -/
 def StepUnder (pol : Policy) (w : World) (tm : Timing) (s t : State) : Prop :=

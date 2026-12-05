@@ -10,9 +10,9 @@ invariant holds in every state the pipeline reaches.
 
 The steps with content:
 
-* **Apply** (`Inv.gcApply`) starts deletions. Its guard is that no ticket
-  holds, so the fence is kept trivially; every job it creates is for a key
-  the same transaction condemned; and it turns a presence row from
+* **Apply** (`Inv.gcApply`) starts deletions. It creates a job only for a
+  key no holding ticket guards, so the fence is kept; every job it creates
+  is for a key the same transaction condemned; and it turns a presence row from
   `present` to `deleting` with the same identity, which stays true of the
   store.
 * **Claim** (`Inv.jobClaim`) puts a request in flight. For an archive, the
@@ -45,7 +45,8 @@ Every other step on the job table and the receipts only stops deletions
 * `Inv.step`: every step of the protocol preserves the invariant.
 * `Inv.reach`: the invariant holds in every reachable state.
 * `claimable_live`, `owned_live`, `jobApply_strict`, `condDelete_none`,
-  `condDelete_stored`, `truthful_gone`, `catalogued_map`: facts about jobs,
+  `condDelete_stored`, `truthful_gone`, `catalogued_map`,
+  `narinfo_mem_applyKeys`: facts about jobs,
   the store, and the catalog used above.
 -/
 
@@ -158,8 +159,9 @@ theorem Inv.calm (inv : Inv w s) {s' : State} (shrink : Shrink s.jobs.jobs s'.jo
 
 /-- A step on the job table that is neither a claim nor a completion
 preserves the invariant. -/
-theorem Inv.jobStep (inv : Inv w s) {e : JobEvent} (notSubmit : isSubmit e = false) :
-    Inv w { s with jobs := jobApply .strict tm s.jobs e } :=
+theorem Inv.jobStep (inv : Inv w s) {e : JobEvent} (notSubmit : isSubmit e = false)
+    (leaks : List Leak) :
+    Inv w { s with jobs := jobApply .strict tm s.jobs e, leaks := leaks } :=
   inv.calm (by rw [jobApply_strict]; exact shrink_apply tm.job s.jobs notSubmit)
     (fun r hr => ⟨r, hr, rfl, rfl, fun h => h, .inl rfl⟩) rfl rfl rfl rfl rfl rfl
 
@@ -521,10 +523,20 @@ theorem Inv.markComplete (inv : Inv w s) {id : Nat} {marks errors : List Hash} :
       · exact catalogued_map (stamp_hash _ _) known
       · exact known
 
-/-- **Applying a plan preserves the invariant.** No ticket holds, so the
-fence is kept; every job created is for a key this transaction condemned;
-each location's row goes from `present` to `deleting` with the same
-identity. -/
+/-- A narinfo key among the keys of an apply is the narinfo of a store path
+the apply tombstones. -/
+theorem narinfo_mem_applyKeys {objects : List Obj} {hashes : List Hash} {orphans : List NarId}
+    {h : Hash} (mem : Key.narinfo h ∈ applyKeys w objects hashes orphans) : h ∈ hashes := by
+  simp only [applyKeys, List.mem_append, List.mem_map] at mem
+  rcases mem with ⟨x, hx, same⟩ | ⟨n, _, impossible⟩
+  · cases same
+    exact hx
+  · cases impossible
+
+/-- **Applying a plan preserves the invariant.** A job is created only for a
+key no holding ticket guards, so the fence is kept; every job created is for
+a key this transaction condemned; each location's row goes from `present` to
+`deleting` with the same identity. -/
 theorem Inv.gcApply (inv : Inv w s) {plan now : Nat}
     (ok : allowed .strict w tm s (.gcApply plan now) = true) :
     Inv w (apply .strict w tm s (.gcApply plan now)) := by
@@ -537,36 +549,35 @@ theorem Inv.gcApply (inv : Inv w s) {plan now : Nat}
     | some m =>
       simp only [found, head, Policy.strict, Bool.not_true, Bool.false_or, Bool.and_eq_true,
         Bool.not_eq_true'] at ok
-      obtain ⟨⟨⟨⟨⟨⟨_, noHolds⟩, idle⟩, _⟩, _⟩, _⟩, _⟩ := ok
+      obtain ⟨⟨⟨⟨_, idle⟩, _⟩, _⟩, _⟩ := ok
       simp only [apply, found]
       have noBuild : s.inventory.building.isSome = false := by
         cases hb : s.inventory.building <;> simp [hb] at idle ⊢
-      have free : ∀ j ∈ applyJobs w s p now, holdsOn w s.tickets j.id.loc.key = false := by
-        simpa using noHolds
-      have rows : ∀ o' ∈ s.objects.map (tombstone (p.candidates.map (·.hash)) now),
+      have rows : ∀ o' ∈ s.objects.map (tombstone (applied .strict w s p) now),
           ∃ o ∈ s.objects, o.hash = o'.hash ∧ (o.active = false → o'.active = false) := by
         intro o' ho'
         obtain ⟨o, ho, rfl⟩ := List.mem_map.mp ho'
         exact ⟨o, ho, by simp, tombstone_dead⟩
-      have spec : ∀ j ∈ narinfoJobs s.presence s.epoch (p.candidates.map (·.hash)) ++
-          narJobs w (s.objects.map (tombstone (p.candidates.map (·.hash)) now)) s.presence
-            (s.jobs.jobs ++ narinfoJobs s.presence s.epoch (p.candidates.map (·.hash))) s.epoch,
+      have spec : ∀ j ∈ applyJobs .strict w s p now,
           j.id.epoch = s.epoch ∧ j.phase.terminal = false ∧
             s.presence j.id.loc = .present j.payload ∧
-            Condemned w (s.objects.map (tombstone (p.candidates.map (·.hash)) now))
-              j.id.loc.key := by
+            holdsOn w s.tickets j.id.loc.key = false ∧
+            Condemned w (s.objects.map (tombstone (applied .strict w s p) now)) j.id.loc.key := by
         intro j hj
-        rcases List.mem_append.mp hj with narinfo | nar
-        · obtain ⟨epoch, live, seen, h, listed, key⟩ := narinfoJobs_spec narinfo
-          refine ⟨epoch, live, seen, ?_⟩
-          rw [key]
+        obtain ⟨epoch, live, seen, listed, free, dead⟩ := keyJobs_spec hj
+        refine ⟨epoch, live, seen, by simpa [Policy.strict] using free, ?_⟩
+        cases key : j.id.loc.key with
+        | narinfo h =>
+          rw [key] at listed
           intro o' ho' hash
           obtain ⟨o, _, rfl⟩ := List.mem_map.mp ho'
-          exact tombstone_listed (by rw [tombstone_hash] at hash; rw [hash]; exact listed)
-        · obtain ⟨epoch, live, seen, n, key, dead⟩ := narJobs_spec nar
-          refine ⟨epoch, live, seen, ?_⟩
-          rw [key]
-          exact dead
+          exact tombstone_listed (by
+            rw [tombstone_hash] at hash
+            rw [hash]
+            exact narinfo_mem_applyKeys listed)
+        | nar n =>
+          intro o' ho' share
+          exact dead o' ho' (by rw [key, ← share]; exact nar_mem_needs w o'.hash)
       have seen := fun j hj => (spec j hj).2.2.1
       exact
         { fence := by
@@ -574,7 +585,7 @@ theorem Inv.gcApply (inv : Inv w s) {plan now : Nat}
             rintro (⟨j, hj, live, key⟩ | flying)
             · rcases List.mem_append.mp hj with old | new
               · exact inv.fence t ht holds k guards (.inl ⟨j, old, live, key⟩)
-              · have clear := free j new
+              · have clear := (spec j new).2.2.2.1
                 simp only [holdsOn, List.any_eq_false, Bool.and_eq_true, not_and,
                   Bool.not_eq_true] at clear
                 rw [← key, clear t ht holds] at guards
@@ -584,7 +595,7 @@ theorem Inv.gcApply (inv : Inv w s) {plan now : Nat}
             rintro k (⟨j, hj, live, key⟩ | flying)
             · rcases List.mem_append.mp hj with old | new
               · exact Condemned.of_rows rows k (inv.doomed k (.inl ⟨j, old, live, key⟩))
-              · exact key ▸ (spec j new).2.2.2
+              · exact key ▸ (spec j new).2.2.2.2
             · exact Condemned.of_rows rows k (inv.doomed k (.inr flying))
           job_presence := by
             intro j hj live
@@ -695,7 +706,7 @@ theorem Inv.step {t : State} (inv : Inv w s) (step : Step w tm s t) : Inv w t :=
   | markBegin id now => exact inv.frame rfl rfl rfl rfl rfl rfl rfl (Nat.le_refl _)
   | markComplete id marks errors => exact inv.markComplete
   | markFail id => exact inv.frame rfl rfl rfl rfl rfl rfl rfl (Nat.le_refl _)
-  | planCreate id candidates now =>
+  | planCreate id candidates orphans now =>
     simp only [apply]
     split
     · exact inv.frame rfl rfl rfl rfl rfl rfl rfl (Nat.le_refl _)
@@ -709,14 +720,14 @@ theorem Inv.step {t : State} (inv : Inv w s) (step : Step w tm s t) : Inv w t :=
     | submit id payload needs => simp [allowed, jobAllowed] at ok
     | claim id worker now => exact inv.jobClaim ok
     | complete id claim result now => exact inv.jobComplete ok
-    | release id => exact inv.jobStep rfl
-    | heartbeat id claim now => exact inv.jobStep rfl
-    | fail id claim now => exact inv.jobStep rfl
-    | lapse id now => exact inv.jobStep rfl
-    | cascade id now => exact inv.jobStep rfl
-    | abandon id now => exact inv.jobStep rfl
-    | prune id now => exact inv.jobStep rfl
-    | crash worker => exact inv.jobStep rfl
+    | release id => exact inv.jobStep rfl _
+    | heartbeat id claim now => exact inv.jobStep rfl _
+    | fail id claim now => exact inv.jobStep rfl _
+    | lapse id now => exact inv.jobStep rfl _
+    | cascade id now => exact inv.jobStep rfl _
+    | abandon id now => exact inv.jobStep rfl _
+    | prune id now => exact inv.jobStep rfl _
+    | crash worker => exact inv.jobStep rfl _
   | land id attempt => exact inv.land ok
   | respond id claim answer => exact inv.respond ok
   | close id attempt => exact inv.close

@@ -18,8 +18,10 @@ A deletion job is the durable job of `Hub.Job`, instantiated with
 * payload: the `Identity` the complete inventory observed at that location,
   which is the only object the job may remove;
 * result `Outcome`: what the placement answered;
-* prerequisites: a NAR job needs the narinfo jobs of every store path that
-  shares the archive on that placement.
+* prerequisites: a job needs the narinfo job, on the same placement, of
+  every store path that needs its key beside its own narinfo. For an archive
+  those are the store paths that share it; for a narinfo they are the store
+  paths that refer to it. Deletion is top-down in the job graph itself.
 
 Instantiating `Hub.Job` is what gives a running job an owner and an expiry.
 The current code's `running` state has neither: every controller pass on
@@ -29,10 +31,25 @@ finalize holds its capacity slot forever. With the claim counter of
 (`Hub.Job.reclaim_fences_old_owner`), a claim always expires, and a job that
 kills every worker is eventually recorded dead (`Hub.Job.claimed_can_exit`).
 
-**Only success satisfies a dependency.** A NAR job is released only when
-every narinfo job it needs *succeeded* (`Hub.Job.stalled_not_released`). An
+**Only success satisfies a dependency.** A job is released only when every
+narinfo job it needs *succeeded* (`Hub.Job.stalled_not_released`). An
 abandoned or exhausted narinfo job may have left a discoverable narinfo
-behind, so its NAR job is recorded dead by `cascade` and the archive stays.
+behind, so every job that waited for it, the archive's and those of the
+store paths it refers to, is recorded dead by `cascade`, and their bytes
+stay. A job that can never run does not stay unfinished: it would otherwise
+hold the next inventory off for ever.
+
+**Jobs are created in order.** `keyJobs` walks the keys an apply deletes,
+the narinfos referrers first and then the archives, and computes each key's
+jobs against the table that already holds the jobs of the keys before it.
+A job is created for a location only if the key is *clear* there
+(`keyClear`): every catalogued store path that needs the key is tombstoned
+and its narinfo on that placement is confirmed gone or has an unfinished job,
+which becomes a prerequisite. A key that is not clear gets no job in this
+apply; its bytes stay, the next inventory finds them, and a later apply
+tries again. So a job is never created that could not be claimed once its
+prerequisites succeed, and a prerequisite always exists before the job that
+names it.
 
 ## The receipt
 
@@ -63,6 +80,16 @@ the fence, and its guard is the platform assumption this module carries
 (see `Receipt.flying`): a request that no worker may still send, and whose
 signature has expired at the provider, can never land.
 
+## Leak records
+
+When a job goes dead its bytes may still be at the placement. The step that
+makes it dead writes a **leak record** (`Leak`): the location, the size, and
+the reason. The record is its own row. Pruning the job row does not remove
+it, and what settles it is an observation of the location: the next
+inventory, or an operator's write-off, either of which returns the
+location's quota charge only when the location is found empty
+(`Hub.Cache.Protocol`).
+
 ## Byte accounting
 
 Totals are sums over job rows, never counters incremented by a handler:
@@ -79,7 +106,8 @@ job that was abandoned.
   unfinished.
 * `Shrink.refl`, `Shrink.trans`: the relation composes.
 * `newJob_live`: a job starts unfinished.
-* `narinfoJobs_spec`, `narJobs_spec`: what the jobs an apply creates are for.
+* `keyRow_some`, `mem_keyRows`, `mem_keyJobs`, `keyJobs_spec`: what the jobs an apply
+  creates are for, and against which table each was computed.
 * `markDeleting_cases`: an apply changes a presence row only from `present`
   to `deleting` with the same identity.
 * `openReceipt_spec`, `openReceipt_has`: what claiming does to the receipts.
@@ -368,15 +396,6 @@ theorem newJob_live (id : JobId) (expect : Identity) (needs : List JobId) :
   unfold newJob
   split <;> rfl
 
-/-- The narinfo jobs for the collected hashes: one for each placement where
-a complete inventory observed the narinfo. They need nothing. -/
-def narinfoJobs (presence : Loc → Pres) (epoch : Nat) (hashes : List Hash) : List DelJob :=
-  hashes.flatMap fun h =>
-    Placement.all.filterMap fun p =>
-      match presence ⟨p, .narinfo h⟩ with
-      | .present i => some (newJob ⟨⟨p, .narinfo h⟩, epoch⟩ i [])
-      | _ => none
-
 /-- Whether a store path's narinfo at a placement is gone or is being
 removed by an unfinished job. -/
 def narinfoSettling (presence : Loc → Pres) (jobs : List DelJob) (p : Placement) (h : Hash) :
@@ -384,82 +403,137 @@ def narinfoSettling (presence : Loc → Pres) (jobs : List DelJob) (p : Placemen
   decide (presence ⟨p, .narinfo h⟩ = .missing) ||
     jobs.any fun j => j.live && decide (j.id.loc = ⟨p, .narinfo h⟩)
 
-/-- Whether an archive at a placement may be scheduled for deletion: every
-catalogued store path that shares it is tombstoned, and each one's narinfo
-on that placement is gone or has an unfinished job. -/
-def narClear (w : World) (objects : List Obj) (presence : Loc → Pres) (jobs : List DelJob)
-    (p : Placement) (n : NarId) : Bool :=
-  objects.all fun o =>
-    !decide (w.narOf o.hash = n) || (!o.active && narinfoSettling presence jobs p o.hash)
+/-- Whether a key is an archive's. -/
+def Key.isNar : Key → Bool
+  | .nar _ => true
+  | .narinfo _ => false
 
-/-- The unfinished narinfo jobs, on a placement, of store paths that share an
-archive. A NAR job needs every one of them to succeed. -/
-def narNeeds (w : World) (jobs : List DelJob) (p : Placement) (n : NarId) : List JobId :=
+/-- Whether a key at a placement may be scheduled for deletion: every
+catalogued store path that needs the key beside its narinfo (the paths
+sharing an archive, or the paths referring to a narinfo) is tombstoned, and
+each one's narinfo on that placement is gone or has an unfinished job. -/
+def keyClear (w : World) (objects : List Obj) (presence : Loc → Pres) (jobs : List DelJob)
+    (p : Placement) (k : Key) : Bool :=
+  objects.all fun o =>
+    !decide (k ∈ needs w o.hash) || (!o.active && narinfoSettling presence jobs p o.hash)
+
+/-- The unfinished narinfo jobs, on a placement, of the store paths that
+need a key. The key's own job needs every one of them to succeed. -/
+def keyNeeds (w : World) (jobs : List DelJob) (p : Placement) (k : Key) : List JobId :=
   (jobs.filter fun j =>
     j.live && decide (j.id.loc.placement = p) &&
       match j.id.loc.key with
-      | .narinfo h => decide (w.narOf h = n)
+      | .narinfo h => decide (k ∈ needs w h)
       | .nar _ => false).map (·.id)
 
-/-- The NAR jobs an apply creates, given the catalog after tombstoning and
-the job table after the narinfo jobs were added: for each archive of a
-tombstoned object and each placement that holds it, a job, if the archive is
-clear there. Archives of earlier tombstones are retried by every apply, so an
-archive whose narinfo deletions finished late is still collected. -/
-def narJobs (w : World) (objects : List Obj) (presence : Loc → Pres) (jobs : List DelJob)
-    (epoch : Nat) : List DelJob :=
-  ((objects.filter fun o => !o.active).map fun o => w.narOf o.hash).eraseDups.flatMap fun n =>
-    Placement.all.filterMap fun p =>
-      match presence ⟨p, .nar n⟩ with
-      | .present i =>
-        if narClear w objects presence jobs p n then
-          some (newJob ⟨⟨p, .nar n⟩, epoch⟩ i (narNeeds w jobs p n))
-        else none
-      | _ => none
+/-- The job an apply creates for one key on one placement, given the job
+table so far: a job, if a complete inventory observed the key there, no
+upload holds the key, no unfinished job already targets the location, and
+the key is clear there. With `topDown` off a narinfo is not made to wait for
+the store paths that refer to it, which is the current code's rule. -/
+def keyRow (w : World) (objects : List Obj) (presence : Loc → Pres) (epoch : Nat)
+    (topDown : Bool) (held : Key → Bool) (acc : List DelJob) (k : Key) (p : Placement) :
+    Option DelJob :=
+  match presence ⟨p, k⟩ with
+  | .present i =>
+    if !held k && !(acc.any fun j => j.live && decide (j.id.loc = ⟨p, k⟩)) &&
+        (!(topDown || k.isNar) || keyClear w objects presence acc p k) then
+      some (newJob ⟨⟨p, k⟩, epoch⟩ i (if topDown || k.isNar then keyNeeds w acc p k else []))
+    else none
+  | _ => none
 
-/-- What a narinfo job created by an apply is: an unfinished job of that
-epoch for a collected hash, at a location the inventory saw holding exactly
-the job's payload. -/
-theorem narinfoJobs_spec {presence : Loc → Pres} {epoch : Nat} {hashes : List Hash} {j : DelJob}
-    (mem : j ∈ narinfoJobs presence epoch hashes) :
-    j.id.epoch = epoch ∧ j.phase.terminal = false ∧ presence j.id.loc = .present j.payload ∧
-      ∃ h ∈ hashes, j.id.loc.key = .narinfo h := by
-  simp only [narinfoJobs, List.mem_flatMap, List.mem_filterMap] at mem
-  obtain ⟨h, hh, p, _, made⟩ := mem
-  cases hp : presence ⟨p, .narinfo h⟩ with
-  | missing => simp [hp] at made
-  | deleting i => simp [hp] at made
-  | present i =>
-    simp only [hp, Option.some.injEq] at made
-    subst made
-    exact ⟨rfl, newJob_live _ _ _, hp, h, hh, rfl⟩
+/-- The jobs an apply creates for one key: one for each placement where
+`keyRow` makes one. -/
+def keyRows (w : World) (objects : List Obj) (presence : Loc → Pres) (epoch : Nat)
+    (topDown : Bool) (held : Key → Bool) (acc : List DelJob) (k : Key) : List DelJob :=
+  Placement.all.filterMap (keyRow w objects presence epoch topDown held acc k)
 
-/-- What a NAR job created by an apply is: an unfinished job of that epoch,
-at a location the inventory saw holding exactly the job's payload, for an
-archive every catalogued sharer of which is tombstoned. -/
-theorem narJobs_spec {w : World} {objects : List Obj} {presence : Loc → Pres}
-    {jobs : List DelJob} {epoch : Nat} {j : DelJob}
-    (mem : j ∈ narJobs w objects presence jobs epoch) :
-    j.id.epoch = epoch ∧ j.phase.terminal = false ∧ presence j.id.loc = .present j.payload ∧
-      ∃ n, j.id.loc.key = .nar n ∧ ∀ o ∈ objects, w.narOf o.hash = n → o.active = false := by
-  simp only [narJobs, List.mem_flatMap, List.mem_filterMap] at mem
-  obtain ⟨n, _, p, _, made⟩ := mem
-  cases hp : presence ⟨p, .nar n⟩ with
+/-- The jobs an apply creates for a list of keys, in order. Each key's jobs
+are computed against the table that already holds the jobs of the keys
+before it, so a job's prerequisites always exist when it is created. An
+apply lists the narinfo keys of what it tombstones, referrers first, and
+then the archives. -/
+def keyJobs (w : World) (objects : List Obj) (presence : Loc → Pres) (epoch : Nat)
+    (topDown : Bool) (held : Key → Bool) : List DelJob → List Key → List DelJob
+  | _, [] => []
+  | acc, k :: rest =>
+    keyRows w objects presence epoch topDown held acc k ++
+      keyJobs w objects presence epoch topDown held
+        (acc ++ keyRows w objects presence epoch topDown held acc k) rest
+
+/-- What the job created for a key on a placement is, under the specified
+rule. -/
+theorem keyRow_some {w : World} {objects : List Obj} {presence : Loc → Pres} {epoch : Nat}
+    {held : Key → Bool} {acc : List DelJob} {k : Key} {p : Placement} {j : DelJob}
+    (made : keyRow w objects presence epoch true held acc k p = some j) :
+    ∃ i, j = newJob ⟨⟨p, k⟩, epoch⟩ i (keyNeeds w acc p k) ∧ presence ⟨p, k⟩ = .present i ∧
+      held k = false ∧ (∀ x ∈ acc, x.phase.terminal = false → x.id.loc ≠ ⟨p, k⟩) ∧
+      keyClear w objects presence acc p k = true := by
+  unfold keyRow at made
+  cases hp : presence ⟨p, k⟩ with
   | missing => simp [hp] at made
   | deleting i => simp [hp] at made
   | present i =>
     simp only [hp] at made
     split at made
-    · next clear =>
+    · next ok =>
       simp only [Option.some.injEq] at made
-      subst made
-      refine ⟨rfl, newJob_live _ _ _, hp, n, rfl, fun o ho share => ?_⟩
-      simp only [narClear, List.all_eq_true, Bool.or_eq_true, Bool.not_eq_true',
-        decide_eq_false_iff_not, Bool.and_eq_true] at clear
-      rcases clear o ho with no | ⟨dead, _⟩
-      · exact absurd share no
-      · exact dead
+      simp only [Bool.true_or, Bool.not_true, Bool.false_or, Bool.and_eq_true, Bool.not_eq_true',
+        List.any_eq_false, decide_eq_true_eq, not_and, DelJob.live] at ok
+      refine ⟨i, by simpa using made.symm, rfl, ok.1.1, fun x hx live => ?_, ok.2⟩
+      exact ok.1.2 x hx live
     · cases made
+
+/-- What a job created for a key is, under the specified rule. -/
+theorem mem_keyRows {w : World} {objects : List Obj} {presence : Loc → Pres} {epoch : Nat}
+    {held : Key → Bool} {acc : List DelJob} {k : Key} {j : DelJob}
+    (mem : j ∈ keyRows w objects presence epoch true held acc k) :
+    ∃ p i, j = newJob ⟨⟨p, k⟩, epoch⟩ i (keyNeeds w acc p k) ∧ presence ⟨p, k⟩ = .present i ∧
+      held k = false ∧ (∀ x ∈ acc, x.phase.terminal = false → x.id.loc ≠ ⟨p, k⟩) ∧
+      keyClear w objects presence acc p k = true := by
+  simp only [keyRows, List.mem_filterMap] at mem
+  obtain ⟨p, _, made⟩ := mem
+  exact ⟨p, keyRow_some made⟩
+
+/-- Every job created for a list of keys was created for one of them,
+against the table extended by jobs created before it. -/
+theorem mem_keyJobs {w : World} {objects : List Obj} {presence : Loc → Pres} {epoch : Nat}
+    {topDown : Bool} {held : Key → Bool} {j : DelJob} :
+    ∀ {keys : List Key} {acc : List DelJob},
+      j ∈ keyJobs w objects presence epoch topDown held acc keys →
+      ∃ before k, k ∈ keys ∧ j ∈ keyRows w objects presence epoch topDown held (acc ++ before) k ∧
+        ∀ x ∈ before, x ∈ keyJobs w objects presence epoch topDown held acc keys
+  | [], _, mem => nomatch mem
+  | k :: rest, acc, mem => by
+    simp only [keyJobs, List.mem_append] at mem
+    rcases mem with here | later
+    · exact ⟨[], k, List.mem_cons_self, by simpa using here, fun _ h => nomatch h⟩
+    · obtain ⟨before, k', hk', made, sub⟩ := mem_keyJobs later
+      refine ⟨keyRows w objects presence epoch topDown held acc k ++ before, k',
+        List.mem_cons_of_mem _ hk', by simpa [List.append_assoc] using made, fun x hx => ?_⟩
+      simp only [keyJobs, List.mem_append]
+      rcases List.mem_append.mp hx with first | rest'
+      · exact .inl first
+      · exact .inr (sub x rest')
+
+/-- What a job created by an apply is: an unfinished job of that epoch, for
+one of the listed keys, at a location the inventory saw holding exactly the
+job's payload, under no upload, and such that every catalogued store path
+needing the key is tombstoned. -/
+theorem keyJobs_spec {w : World} {objects : List Obj} {presence : Loc → Pres} {epoch : Nat}
+    {held : Key → Bool} {acc : List DelJob} {keys : List Key} {j : DelJob}
+    (mem : j ∈ keyJobs w objects presence epoch true held acc keys) :
+    j.id.epoch = epoch ∧ j.phase.terminal = false ∧ presence j.id.loc = .present j.payload ∧
+      j.id.loc.key ∈ keys ∧ held j.id.loc.key = false ∧
+      ∀ o ∈ objects, j.id.loc.key ∈ needs w o.hash → o.active = false := by
+  obtain ⟨before, k, hk, made, _⟩ := mem_keyJobs mem
+  obtain ⟨p, i, rfl, seen, free, _, clear⟩ := mem_keyRows made
+  refine ⟨rfl, newJob_live _ _ _, seen, hk, free, fun o ho need => ?_⟩
+  simp only [keyClear, List.all_eq_true, Bool.or_eq_true, Bool.not_eq_true',
+    decide_eq_false_iff_not, Bool.and_eq_true] at clear
+  rcases clear o ho with no | ⟨dead, _⟩
+  · exact absurd need no
+  · exact dead
 
 /-- The presence rows after an apply: each new job's location is marked
 `deleting` with the job's payload. -/
@@ -570,6 +644,47 @@ theorem closeReceipt_spec {receipts : List Receipt} {id : JobId} {attempt : Nat}
   by_cases h : old.isFor id attempt = true
   · simp [h]
   · simp [h]
+
+/-! ## Leak records -/
+
+/-- The durable record of a deletion that was given up: the job went dead,
+by exhaustion, by an operator's abandon, or behind a dead prerequisite, and
+the bytes may still be at the placement. It is written in the step that
+makes the job dead and does not depend on the job row, so pruning the job
+loses nothing. -/
+structure Leak where
+  /-- The job that was given up; its location is the placement and key. -/
+  job : JobId
+  /-- The size of the object the job was to remove. -/
+  bytes : Nat
+  /-- Why the job is dead. -/
+  reason : Hub.Job.Death
+  deriving DecidableEq, Repr
+
+/-- The row transition of a step that can make a job dead; the identity for
+every other step. -/
+def deathRow (tm : Hub.Job.Timing) (jobs : List DelJob) : JobEvent → DelJob → DelJob
+  | .fail id claim now => Hub.Job.touch id (Hub.Job.failRow tm claim now)
+  | .lapse id now => Hub.Job.touch id (Hub.Job.lapseRow tm now)
+  | .cascade id now => Hub.Job.touch id (Hub.Job.cascadeRow jobs now)
+  | .abandon id now => Hub.Job.touch id (Hub.Job.abandonRow now)
+  | _ => id
+
+/-- The leak records a step on the job table writes: one for each job the
+step makes dead. -/
+def jobLeaks (tm : Hub.Job.Timing) (jobs : List DelJob) (e : JobEvent) : List Leak :=
+  jobs.filterMap fun j =>
+    match (deathRow tm jobs e j).phase with
+    | .dead reason => if j.phase.isDead then none else some ⟨j.id, j.payload.size, reason⟩
+    | _ => none
+
+/-- Whether some leak record names a location. -/
+def leakedAt (leaks : List Leak) (loc : Loc) : Bool :=
+  leaks.any fun x => decide (x.job.loc = loc)
+
+/-- The bytes recorded as leaked. -/
+def leakedBytes (leaks : List Leak) : Nat :=
+  (leaks.map (·.bytes)).sum
 
 /-! ## Byte accounting -/
 

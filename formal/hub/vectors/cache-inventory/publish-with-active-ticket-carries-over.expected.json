@@ -1,4 +1,5 @@
-{"store":
+{"used": 210,
+ "store":
  [{"placement": "primary",
    "object": {"upload": 1, "size": 10, "etag": 101},
    "key": {"kind": "narinfo", "hash": 1}},
@@ -44,6 +45,11 @@
   {"accepted": true},
   {"accepted": true},
   {"accepted": true}],
+ "reserved": 110,
+ "quota_ledger":
+ [{"size": 100, "placement": "primary", "key": {"nar": 1, "kind": "nar"}},
+  {"size": 10, "placement": "primary", "key": {"kind": "narinfo", "hash": 1}},
+  {"size": 100, "placement": "primary", "key": {"nar": 2, "kind": "nar"}}],
  "object_placements":
  [{"state": "present",
    "placement": "primary",
@@ -93,6 +99,7 @@
    "placement": "replica",
    "key": {"nar": 3, "kind": "nar"},
    "identity": null}],
+ "object_deletion_leaks": [],
  "inventory":
  {"inventory_generation": 1, "building": null, "attempts_begun": 1},
  "epoch": 4,
@@ -152,6 +159,7 @@
    "expires": 403,
    "covered_generation": null,
    "completed_under": null}],
+ "cache_orphans": [{"since": 55, "nar": 2}],
  "cache_objects":
  [{"version": 0,
    "unreferenced_since": null,

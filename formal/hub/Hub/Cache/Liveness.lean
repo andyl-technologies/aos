@@ -1,4 +1,4 @@
-import Hub.Cache.Accounting
+import Hub.Cache.Drain
 
 /-!
 # Nothing waits forever
@@ -9,11 +9,13 @@ them needs a crashed process to come back.
 
 * **A crashed scanner** holds a lease, and any replica reaps the attempt
   once the lease has expired by its own clock (`building_can_end`).
-* **Deletion drains.** Every unfinished deletion job can be finished:
-  completed by its owner, lapsed by the scheduler when its claims run out,
-  or abandoned by an operator. `deletion_can_drain` uses only the last, which
-  is always available, so the bound holds however many workers have
-  crashed.
+* **Deletion drains.** Every unfinished deletion job is finished by
+  workers and the scheduler alone (`Hub.Cache.deletion_can_drain`, in
+  `Hub.Cache.Drain`). An operator's abandon is a second, faster path
+  (`deletion_can_be_abandoned`).
+* **The next inventory can always begin**, with no operator step
+  (`inventory_begin_reachable`): deletion drains, requests are closed, and
+  a stuck attempt is reaped.
 * **A request in flight can be closed** once its job is no longer claimed at
   that attempt (`request_can_close`).
 * **A crashed uploader** leaves an active ticket, and recovery completes it
@@ -46,9 +48,10 @@ them needs a crashed process to come back.
 
 ## Theorems
 
-* `drain`: a measure that some step always lowers reaches zero.
 * `building_can_end`: an expired inventory attempt can be reaped.
-* `deletion_can_drain`: every job can be brought to a terminal state.
+* `deletion_can_be_abandoned`: an operator can finish every job at once.
+* `inventory_begin_reachable`: an inventory can begin from every reachable
+  state, with no operator step.
 * `request_can_close`: a request whose job is finished can be closed.
 * `ticket_can_leave_active`: an expired ticket can be recovered.
 * `tickets_can_settle`: every active ticket can be settled.
@@ -73,21 +76,6 @@ them needs a crashed process to come back.
 namespace Hub.Cache
 
 variable {w : World} {tm : Timing} {s : State}
-
-/-- **A measure that some step always lowers reaches zero.** If, wherever a
-property holds and the measure is positive, some step keeps the property and
-lowers the measure, then a run reaches a state with the property and measure
-zero. -/
-theorem drain {σ : Type} {step : σ → σ → Prop} (keep : σ → Prop) (measure : σ → Nat)
-    (progress : ∀ s, keep s → 0 < measure s → ∃ t, step s t ∧ keep t ∧ measure t < measure s) :
-    ∀ (n : Nat) (s : σ), measure s ≤ n → keep s → ∃ t, Star step s t ∧ keep t ∧ measure t = 0
-  | 0, s, small, holds => ⟨s, .refl s, holds, Nat.le_zero.mp small⟩
-  | n + 1, s, small, holds => by
-    by_cases done : measure s = 0
-    · exact ⟨s, .refl s, holds, done⟩
-    · obtain ⟨t, st, kept, less⟩ := progress s holds (Nat.pos_of_ne_zero done)
-      obtain ⟨u, run, keptU, zero⟩ := drain keep measure progress n t (by omega) kept
-      exact ⟨u, Star.head st run, keptU, zero⟩
 
 /-- Rewriting rows so that none starts to satisfy a test, and one stops,
 lowers the number that satisfy it. -/
@@ -148,11 +136,11 @@ theorem abandon_drains {j : DelJob} (hj : j ∈ s.jobs.jobs) (live : j.live = tr
       · next terminal => simp [terminal] at live
       · simp [Hub.Job.Phase.terminal]
 
-/-- **Every deletion job reaches a terminal state.** From any state, a run
-that changes only the job table reaches one with no unfinished job: no
-crashed worker, exhausted retry, or stalled prerequisite holds deletion open
-for ever. -/
-theorem deletion_can_drain (s : State) :
+/-- **An operator can always end deletion at once.** From any state, a run
+of abandons, which changes only the job table and the leak records, reaches
+one with no unfinished job. `deletion_can_drain` reaches the same without an
+operator; this is the faster path an operator keeps. -/
+theorem deletion_can_be_abandoned (s : State) :
     ∃ t, Star (Step w tm) s t ∧ anyLive t.jobs.jobs = false ∧ t.tickets = s.tickets ∧
       t.receipts = s.receipts ∧ t.inventory = s.inventory := by
   obtain ⟨t, run, ⟨tickets, receipts, inventory⟩, zero⟩ :=
@@ -174,8 +162,8 @@ possibly landing. -/
 theorem request_can_close {id : JobId} {attempt : Nat} {r : Receipt}
     (found : findReceipt s.receipts id attempt = some r) (flying : r.flying = true)
     (finished : ∀ j, s.jobs.find id = some j → j.phase.terminal = true) :
-    Step w tm s (apply .strict w tm s (.close id attempt)) := by
-  refine ⟨_, ?_, rfl⟩
+    AutoStep w tm s (apply .strict w tm s (.close id attempt)) := by
+  refine ⟨_, rfl, ?_, rfl⟩
   simp only [allowed, found, flying, Bool.true_and]
   cases job : s.jobs.find id with
   | none => rfl
@@ -351,7 +339,7 @@ theorem Stamped.step {t : State} (stamped : Stamped s) (step : Step w tm s t) : 
       · exact .inl rfl
     · exact stamped
   | markComplete id marks errors => simp only [apply]; split <;> exact stamped
-  | planCreate id candidates now => simp only [apply]; split <;> exact stamped
+  | planCreate id candidates orphans now => simp only [apply]; split <;> exact stamped
   | gcApply plan now => simp only [apply]; split <;> exact stamped
   | land id attempt => simp only [apply]; split <;> exact stamped
   | respond id claim answer => simp only [apply]; split <;> exact stamped
@@ -441,7 +429,7 @@ theorem ReceiptsUnique.step {t : State} (unique : ReceiptsUnique s) (step : Step
   | ticketAbort id now => simp only [apply]; split <;> exact unique
   | inventoryPublish token now => simp only [apply]; split <;> exact unique
   | markComplete id marks errors => simp only [apply]; split <;> exact unique
-  | planCreate id candidates now => simp only [apply]; split <;> exact unique
+  | planCreate id candidates orphans now => simp only [apply]; split <;> exact unique
   | gcApply plan now => simp only [apply]; split <;> exact unique
   | land id attempt => simp only [apply]; split <;> exact unique
   | ticketBegin | ticketPrune | inventoryBegin | inventoryHeartbeat | inventoryScan
@@ -477,28 +465,30 @@ theorem find_own_receipt {r : Receipt} :
 With no unfinished job, a run that changes only the receipts reaches a state
 where no request may still land. -/
 theorem requests_can_close (unique : ReceiptsUnique s) (noLive : anyLive s.jobs.jobs = false) :
-    ∃ t, Star (Step w tm) s t ∧ anyFlying t.receipts = false ∧ t.jobs = s.jobs ∧
-      t.tickets = s.tickets ∧ t.inventory = s.inventory := by
-  obtain ⟨t, run, ⟨_, jobs, tickets, inventory⟩, zero⟩ :=
-    drain (step := Step w tm)
+    ∃ t, Star (AutoStep w tm) s t ∧ anyFlying t.receipts = false ∧ t.jobs = s.jobs ∧
+      t.tickets = s.tickets ∧ t.inventory = s.inventory ∧ t.objects = s.objects ∧
+      t.store = s.store ∧ t.presence = s.presence := by
+  obtain ⟨t, run, ⟨_, jobs, tickets, inventory, objects, store, presence⟩, zero⟩ :=
+    drain (step := AutoStep w tm)
       (fun t => ReceiptsUnique t ∧ t.jobs = s.jobs ∧ t.tickets = s.tickets ∧
-        t.inventory = s.inventory)
+        t.inventory = s.inventory ∧ t.objects = s.objects ∧ t.store = s.store ∧
+        t.presence = s.presence)
       (fun t => t.receipts.countP Receipt.flying)
       (fun t kept positive => by
         obtain ⟨r, hr, flying⟩ := List.countP_pos_iff.mp positive
         have found := find_own_receipt kept.1 hr
-        have step : Step w tm t (apply .strict w tm t (.close r.job r.attempt)) :=
+        have step : AutoStep w tm t (apply .strict w tm t (.close r.job r.attempt)) :=
           request_can_close found flying fun j hj => by
             rw [kept.2.1] at hj
             exact all_terminal noLive j (findJob_some hj).1
-        refine ⟨_, step, ⟨kept.1.step step, kept.2⟩, ?_⟩
+        refine ⟨_, step, ⟨kept.1.step step.step, kept.2⟩, ?_⟩
         refine countP_map_lt (fun x after => ?_) hr flying ?_
         · split at after
           · cases after
           · exact after
         · simp [Receipt.isFor])
-      _ s (Nat.le_refl _) ⟨unique, rfl, rfl, rfl⟩
-  refine ⟨t, run, ?_, jobs, tickets, inventory⟩
+      _ s (Nat.le_refl _) ⟨unique, rfl, rfl, rfl, rfl, rfl, rfl⟩
+  refine ⟨t, run, ?_, jobs, tickets, inventory, objects, store, presence⟩
   simp only [anyFlying, List.any_eq_false]
   exact fun x hx => List.countP_eq_zero.mp zero x hx
 
@@ -528,14 +518,17 @@ theorem inventory_run (lease : 0 < tm.inventoryLease) (noLive : anyLive s.jobs.j
 /-- **Publication is reachable from every reachable state, with uploads
 still in progress.** The run drains deletion, closes requests, ends a stuck
 attempt, and publishes; it settles no ticket and needs none settled. -/
-theorem publish_reachable (reach : Reachable w tm s) (lease : 0 < tm.inventoryLease) :
+theorem publish_reachable (valid : tm.Valid) (reach : Reachable w tm s) :
     CanReach (Step w tm)
       (fun t => t.inventory.generation = s.inventory.generation + 1 ∧
         t.tickets.countP Ticket.active = s.tickets.countP Ticket.active) s := by
-  obtain ⟨a, runA, noLive, ticketsA, _, inventoryA⟩ := deletion_can_drain (w := w) (tm := tm) s
+  have lease := valid.lease_pos
+  obtain ⟨a, autoA, noLive, ticketsA, inventoryA, _⟩ := deletion_can_drain valid.job_valid reach
+  have runA := auto_run autoA
   have reachA : Reachable w tm a := Star.trans reach runA
-  obtain ⟨b, runB, noFlying, jobsB, ticketsB, inventoryB⟩ :=
+  obtain ⟨b, autoB, noFlying, jobsB, ticketsB, inventoryB, _⟩ :=
     requests_can_close (w := w) (tm := tm) (ReceiptsUnique.reach reachA) noLive
+  have runB := auto_run autoB
   have quiet : anyLive b.jobs.jobs = false := jobsB ▸ noLive
   have covered : ∀ (attempt generation : Nat) (tickets : List Ticket),
       (publishTickets attempt generation tickets).countP Ticket.active =
@@ -574,6 +567,28 @@ theorem publish_reachable (reach : Reachable w tm s) (lease : 0 < tm.inventoryLe
     exact ⟨c, Star.head step runC, by rw [generation, sameGeneration],
       by rw [tickets, covered, sameTickets]⟩
 
+/-- **Nothing blocks the next inventory for ever, and no operator is
+needed.** From every reachable state, steps of workers, the scheduler, and
+the reaper alone reach a state in which a scanner may begin an inventory at
+any clock reading: every deletion job is finished, every request is closed,
+and a stuck attempt is reaped. -/
+theorem inventory_begin_reachable (valid : tm.Valid) (reach : Reachable w tm s) :
+    CanReach (AutoStep w tm)
+      (fun t => ∀ now, allowed .strict w tm t (.inventoryBegin now) = true) s := by
+  obtain ⟨a, runA, noLive, _⟩ := deletion_can_drain valid.job_valid reach
+  have reachA : Reachable w tm a := Star.trans reach (auto_run runA)
+  obtain ⟨b, runB, noFlying, jobsB, _⟩ :=
+    requests_can_close (w := w) (tm := tm) (ReceiptsUnique.reach reachA) noLive
+  have quiet : anyLive b.jobs.jobs = false := jobsB ▸ noLive
+  refine .extend (Star.trans runA runB) ?_
+  cases building : b.inventory.building with
+  | none => exact .now fun now => by simp [allowed, building, quiet, noFlying, Policy.strict]
+  | some attempt =>
+    refine .after ⟨.inventoryReap attempt.expires, rfl, by simp [allowed, building], rfl⟩
+      (.now fun now => ?_)
+    simp only [allowed, apply, Policy.strict, Bool.not_true, Bool.false_or, Bool.true_and]
+    simp [quiet, noFlying]
+
 /-- **An upload is never held back by an inventory.** Whether a ticket may
 begin does not depend on the inventory at all: no attempt, however long it
 runs, closes admission. -/
@@ -611,14 +626,17 @@ reaches one with no unfinished deletion job, no request in flight, no
 attempt building, a published inventory, and no ticket fencing anything:
 deletion drains, requests are closed, expired tickets are recovered, a stuck
 attempt is reaped, and one inventory covers what was written. -/
-theorem can_come_to_rest (reach : Reachable w tm s) (lease : 0 < tm.inventoryLease) :
+theorem can_come_to_rest (valid : tm.Valid) (reach : Reachable w tm s) :
     ∃ t, Star (Step w tm) s t ∧ anyHolds t.tickets = false ∧ anyLive t.jobs.jobs = false ∧
       anyFlying t.receipts = false ∧ t.inventory.building = none ∧
       0 < t.inventory.generation := by
-  obtain ⟨a, runA, noLive, _⟩ := deletion_can_drain (w := w) (tm := tm) s
+  have lease := valid.lease_pos
+  obtain ⟨a, autoA, noLive, _⟩ := deletion_can_drain valid.job_valid reach
+  have runA := auto_run autoA
   have reachA : Reachable w tm a := Star.trans reach runA
-  obtain ⟨b, runB, noFlying, jobsB, _⟩ :=
+  obtain ⟨b, autoB, noFlying, jobsB, _⟩ :=
     requests_can_close (w := w) (tm := tm) (ReceiptsUnique.reach reachA) noLive
+  have runB := auto_run autoB
   have reachB : Reachable w tm b := Star.trans reachA runB
   obtain ⟨c, runC, noActive, jobsC, receiptsC, _⟩ := tickets_can_settle reachB
   have reachC : Reachable w tm c := Star.trans reachB runC
@@ -638,9 +656,9 @@ theorem can_come_to_rest (reach : Reachable w tm s) (lease : 0 < tm.inventoryLea
 
 /-- **Every ticket reaches covered and released**, from every reachable
 state: some run reaches a state where no ticket fences anything. -/
-theorem every_ticket_released (reach : Reachable w tm s) (lease : 0 < tm.inventoryLease) :
+theorem every_ticket_released (valid : tm.Valid) (reach : Reachable w tm s) :
     CanReach (Step w tm) (fun t => anyHolds t.tickets = false) s :=
-  let ⟨t, run, released, _⟩ := can_come_to_rest reach lease
+  let ⟨t, run, released, _⟩ := can_come_to_rest valid reach
   ⟨t, run, released⟩
 
 /-! ## Tombstones -/

@@ -145,10 +145,11 @@ def service : Program where
     "the native server and, in a Worker-only deployment, in the Worker's execution shards."
   modules :=
     ["Hub.Authority.Admission", "Hub.Authority.Reconcile", "Hub.Authority.Timing", "Hub.Cache",
-     "Hub.Cache.Accounting", "Hub.Cache.Check", "Hub.Cache.Counterexample", "Hub.Cache.Deletion",
-     "Hub.Cache.Invariant", "Hub.Cache.InvariantCollect", "Hub.Cache.InvariantUpload",
-     "Hub.Cache.Inventory", "Hub.Cache.Liveness", "Hub.Cache.Mark", "Hub.Cache.Objects",
-     "Hub.Cache.Plan", "Hub.Cache.Protocol", "Hub.Cache.Roots", "Hub.Cache.Safety",
+     "Hub.Cache.Accounting", "Hub.Cache.Check", "Hub.Cache.Closure", "Hub.Cache.Counterexample",
+     "Hub.Cache.Deletion", "Hub.Cache.Drain", "Hub.Cache.Invariant", "Hub.Cache.InvariantCollect",
+     "Hub.Cache.InvariantUpload", "Hub.Cache.Inventory", "Hub.Cache.Leak", "Hub.Cache.Liveness",
+     "Hub.Cache.Mark", "Hub.Cache.Objects", "Hub.Cache.Orphan", "Hub.Cache.Plan",
+     "Hub.Cache.Protocol", "Hub.Cache.Reclaim", "Hub.Cache.Roots", "Hub.Cache.Safety",
      "Hub.Cache.Tickets", "Hub.Control.Audit", "Hub.Control.Config", "Hub.Control.Counterexample",
      "Hub.Control.Cutover", "Hub.Control.Operation", "Hub.Control.Outbox",
      "Hub.Control.OutboxInvariant", "Hub.Control.Plan", "Hub.Control.PlanInvariant",

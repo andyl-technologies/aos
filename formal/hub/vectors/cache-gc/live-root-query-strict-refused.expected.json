@@ -61,6 +61,7 @@
    "expires": 363,
    "covered_generation": 1,
    "completed_under": null}],
+ "cache_orphans": [],
  "cache_objects":
  [{"version": 1,
    "unreferenced_since": 100,
@@ -69,7 +70,9 @@
    "hash": 3}],
  "cache_gc_state": {"epoch": 5, "destructive_enabled": true},
  "cache_gc_plans":
- [{"mark": 1,
+ [{"skipped": [],
+   "orphans": [],
+   "mark": 1,
    "id": 1,
    "expires": 210,
    "epoch": 3,

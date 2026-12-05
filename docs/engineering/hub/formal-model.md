@@ -27,9 +27,9 @@ to the Rust implementation: the model's executable prints the answer its
 definitions give for each input, and each part of the Hub must reproduce the
 vectors for the commands that cover it.
 
-The library is 151 modules with 2,444 theorems (2,419 not counting rewrite
+The library is 156 modules with 2,534 theorems (2,509 not counting rewrite
 lemmas marked `@[simp]`). Its executable has 64 model commands plus
-`programs`, and 773 checked-in vector pairs. The axiom audit covers 36,122
+`programs`, and 775 checked-in vector pairs. The axiom audit covers 36,581
 declarations.
 
 The model uses only Lean's core library. It is built by the AOS
@@ -238,10 +238,11 @@ Module names are relative to `formal/hub/`; `Hub.Sql.Batch` is
 | `Hub.Cache.Objects` | Keys, locations, object identity, the store with conditional delete, presence, reachability from roots, what is collectable, and the cache timing constants. |
 | `Hub.Cache.Roots` | Root reasons as their own protocol: subscriptions, leased refreshes, manual roots and leases. |
 | `Hub.Cache.Tickets` | Write-ticket phases and row transitions, what a ticket protects, and when it is prunable. |
-| `Hub.Cache.Inventory` | Inventory build attempts, staging, and publication. |
+| `Hub.Cache.Inventory` | Inventory build attempts, staging, publication, and the orphan table a publication writes. |
 | `Hub.Cache.Mark` | Mark generations and when a mark is valid. |
-| `Hub.Cache.Plan` | Candidates, plans, apply claims, and tombstones. |
-| `Hub.Cache.Deletion` | Deletion jobs as durable jobs, receipts, and reclaimed and leaked bytes. |
+| `Hub.Cache.Plan` | Candidates, plans with their orphans and skipped candidates, apply claims, tombstones, the referrers-first order, and the set an apply may tombstone. |
+| `Hub.Cache.Closure` | The marked set as a computed closure, proved valid, and ordering a plan's candidates referrers first. |
+| `Hub.Cache.Deletion` | Deletion jobs as durable jobs, receipts, ordered job creation with prerequisite edges, leak records, and reclaimed and leaked bytes. |
 | `Hub.Cache.Protocol` | The whole pipeline as one transition system, with the policy flags the counterexamples turn off. |
 | `Hub.Cache.Check` | The refusals, the executable check, replay, and what backs each guard. |
 | `Hub.Cache.Invariant` | The invariant's named fields. |
@@ -249,7 +250,11 @@ Module names are relative to `formal/hub/`; `Hub.Sql.Batch` is
 | `Hub.Cache.InvariantCollect` | Its preservation by mark, apply, job, landing, and reap steps; `Inv.reach`. |
 | `Hub.Cache.Safety` | The headline theorem and its corollaries. |
 | `Hub.Cache.Accounting` | Races, the first sweep, failures, byte totals, and quota. |
-| `Hub.Cache.Liveness` | The exits. |
+| `Hub.Cache.Drain` | Steps without an operator, the scheduling invariant, and deletion draining with no operator step. |
+| `Hub.Cache.Liveness` | The exits of upload, inventory, and deletion. |
+| `Hub.Cache.Leak` | Leak records and what every quota charge stands for. |
+| `Hub.Cache.Orphan` | The rule for archives no narinfo names, and its safety corollaries. |
+| `Hub.Cache.Reclaim` | Collection can run with uploads in progress: mark, plan, and apply are reachable. |
 | `Hub.Cache.Counterexample` | Seven weakened-policy runs and the refusals of the specification. |
 
 **OCI registry**
@@ -416,6 +421,7 @@ each one with a test against the real system.
 | While a restored deployment is reconciling, nothing else writes the store. | `reconcile` reads the store atomically. | Follows from the fence; confirmed by the same drill. |
 | A cache delete request can land only while its receipt is open; after the signed delete capability's maximum age (900 s) plus the skew bound it cannot land. An upload can arrive only under an active ticket. | `close` in `Hub.Cache.Protocol` has no clock guard; `capability_dead_before_recovery` in `Hub.Cache.Objects`. | The closer waits the capability's maximum age plus the skew bound on its own clock; a provider test that an expired presigned request is refused. |
 | The Hub is the only writer of a cache bucket, and a recorded provider answer is one the placement could give at that moment. | `Store` changes only by `upload` and `land` in `Hub.Cache.Protocol`; `truthful`. | Bucket policy review. |
+| An operator's write-off of a leaked cache location is made against an observation that the location is empty, taken inside the write-off's own fence: no active ticket on the key and no unfinished job for the location. | `writeOff` in `Hub.Cache.Protocol` is refused unless the store is empty at that location; `write_off_needs_leak` in `Hub.Cache.Accounting`. | The write-off path issues a HEAD against the placement in the transaction that holds that fence; a test that a location still holding bytes is refused. |
 
 These constants were chosen for the specification and not found in the code
 or the design pages. Each is a proposal to be qualified before it is relied
@@ -429,6 +435,7 @@ on.
 | Lease margin (stop acting this long before expiry) and controller heartbeat | 30 s, 60 s | `Hub.Lease.Timing.controller` |
 | Maximum claims per job, job retention | 18, 7 days | `Hub.Job.Timing.webhook` |
 | Authority dispatch pause, control request future allowance | 5 s, 5 s | `Hub.Authority.Timing.standard` |
+| Cache orphan grace (time an uploader has to follow an archive with its narinfo) | 7 days | `Hub.Cache.Timing.standard` |
 | OCI completion-claim heartbeat | 60 s | `Hub.Oci.Upload.Timing.standard` |
 | OCI action backoff cap, maximum claims, retention | 3600 s, 24, 30 days | `Hub.Oci.Actions.Timing.action` |
 | Publication deadline while preparing | 24 hours | `Hub.Publish.Publication.Timing.standard` |
@@ -515,30 +522,31 @@ the authority's is within the replica bound.
   how long a transaction runs; the commit guard is what is exact. Registration
   expiry is one event standing for eviction or expiry. Pruning of the
   revocation log is not modelled.
-- **Binary cache.** These are open specification items, and further
-  revisions are planned:
-  - There is no reachability theorem yet for "every tombstone is reaped" or
-    for "an unrooted object past its grace can be collected". The model
-    proves that a quiet cache with a fresh inventory is always reachable
-    (`can_come_to_rest`) and that an inventory decides every tombstone
-    (`publish_decides_tombstones`); the run from there through mark, plan,
-    and apply is not constructed. A vector shows it on a concrete cache.
-  - Draining deletion still uses operator abandon (`deletion_can_drain`). A
-    drain with no operator is not proved.
-  - Quota is tied to the ledger, not to stored bytes. A write-off is possible
-    only while the dead job row exists: there is no durable leak record, and
-    no theorem that pruning never strands a charge.
-  - A dependency's deletion job can block inventory. Physical deletion is
-    referrer-first, so when a referrer's deletion is abandoned its
-    dependency's job stays pending and unclaimable, and an inventory cannot
-    begin until an operator abandons that job too. This is safe and is a
-    liveness hole without an operator; the fix, a job-level dependency edge
-    that cascades, is not specified.
-  - Orphan NARs are never reclaimed. A NAR whose narinfo is never uploaded is
-    stored and charged, belongs to no catalogued object, and gets no deletion
-    job.
-  - A ticket on a collection candidate refuses the whole apply; the planner
-    must drop the candidate and plan again.
+- **Binary cache.** The safety statements hold without these; what is open
+  is reclamation:
+  - No reachability theorem says every orphan archive is reclaimed. The
+    orphan rule is specified and its safety is proved
+    (`ticketed_orphan_kept`, `apply_jobs_condemned`), and
+    `collection_can_apply` reaches an applied plan that lists recorded
+    orphans past their grace; that such an apply creates the orphan's job,
+    and that the job ends with the archive gone, are not proved.
+  - Quota is proved as a per-location implication, not as the full equation.
+    `charge_explained` says every charged location holds an object, has an
+    unfinished deletion job, or has a leak record, which rules out a stranded
+    charge. The converse, that every stored object outside an upload in
+    progress is charged exactly its size, is not proved.
+  - Deletion draining with no operator (`deletion_can_drain`) is proved
+    through claim expiry: the run lets every claim lapse and ends with every
+    job dead and a leak record for each. That a job with a live worker
+    succeeds, so that deletion drains with the bytes gone, is not proved.
+  - `unrooted_can_be_collected` covers one object with no live referrer,
+    under stated hypotheses: an inventoried idle cache, destructive
+    collection enabled, every subscription fresh, no coverage error at the
+    marker's cutoff, and no upload on the object. It reaches the tombstone
+    only. The general statement for an object with live unrooted referrers,
+    the discharge of those hypotheses from reachability alone, and the
+    deletion of the tombstoned object's bytes are not proved.
+  - No theorem says every tombstone is reaped.
   - The model has two placements. Multipart uploads and replication between
     placements are not modelled.
 
@@ -580,9 +588,9 @@ vectors.
 | `authority-lease` | `object-guard` | Lease validation and denial observation against a floor. | 12 |
 | `cache-roots` | `aos-hub` | Subscriptions, refresh publish, fail, and reap, leases, and retirement grace. | 14 |
 | `cache-tickets` | `aos-hub` | Ticket admission and its refusals, quota reserve and release, uncertain completion, and prune rules. | 12 |
-| `cache-inventory` | `aos-hub` | Inventory build, takeover, publication, and the stale scan. | 12 |
-| `cache-gc` | `aos-hub` | The first sweep, mark, plan, and apply with their races, grace, and eligibility. | 14 |
-| `cache-deletion` | `aos-hub` | Deletion jobs in narinfo-then-NAR order, retries, abandon, reap, and prune order. | 14 |
+| `cache-inventory` | `aos-hub` | Inventory build, takeover, publication, the stale scan, and the orphan table. | 13 |
+| `cache-gc` | `aos-hub` | The first sweep, mark, plan, and apply with their races, grace, eligibility, candidate order, and the per-candidate skip. | 14 |
+| `cache-deletion` | `aos-hub` | Deletion jobs with prerequisite edges and cascade, retries, leak records and their settlement, orphans, reap, and prune order. | 15 |
 | `oci-upload` | `aos-hub` | One blob upload session: chunks, claim, finish, cleanup. | 12 |
 | `oci-manifest` | `aos-hub` | Link, tag, publish, delete tag, and delete manifest. | 10 |
 | `oci-inventory` | `aos-hub` | Inventory builders and object writers over one placement. | 8 |

@@ -1,4 +1,4 @@
-import Hub.Cache.Liveness
+import Hub.Cache.Reclaim
 import Hub.Cache.Counterexample
 
 /-!
@@ -27,12 +27,19 @@ that land late, whatever any actor's clock reads.
   `Hub.Cache.InvariantCollect`: the inductive invariant.
 * `Hub.Cache.Safety`: the headline and its corollaries.
 * `Hub.Cache.Accounting`: races, the first sweep, failures, bytes, quota.
-* `Hub.Cache.Liveness`: the exits.
+* `Hub.Cache.Drain`: deletion drains with no operator step.
+* `Hub.Cache.Liveness`: the exits of upload, inventory, and deletion.
+* `Hub.Cache.Leak`: leak records, and what every quota charge stands for.
+* `Hub.Cache.Orphan`: archives no narinfo names.
+* `Hub.Cache.Closure`: the marked set as a computed closure, and ordering
+  candidates referrers first.
+* `Hub.Cache.Reclaim`: collection can run with uploads in progress.
 * `Hub.Cache.Counterexample`: what each rule is for.
 
 ## Theorems
 
 None here. Start from `Hub.Cache.rooted_object_kept`,
-`Hub.Cache.served_narinfo_has_nar`, `Hub.Cache.quota_never_exceeded`, and
-`Hub.Cache.can_come_to_rest`.
+`Hub.Cache.served_narinfo_has_nar`, `Hub.Cache.quota_never_exceeded`,
+`Hub.Cache.charge_explained`, `Hub.Cache.deletion_can_drain`,
+`Hub.Cache.can_come_to_rest`, and `Hub.Cache.collection_can_apply`.
 -/

@@ -58,8 +58,9 @@ reasons is still kept alive.
 `Timing.standard` carries the deployed values: a 15 minute inventory lease
 with a 5 minute heartbeat, a 300 second upload capability with a 60 second
 server-side fence, a 7 day unreferenced grace, a 30 day tombstone retention,
-a 15 minute plan lifetime, cleanup pages of 128, and the deletion retry
-policy (60 seconds doubling to an hour, 10 attempts). `Timing.Valid` holds
+a 7 day grace for an archive no catalogued narinfo names, a 15 minute plan
+lifetime, cleanup pages of 128, and the deletion retry policy (60 seconds
+doubling to an hour, 10 attempts). `Timing.Valid` holds
 the inequalities the protocol rests on; the one that matters for safety is
 `capability_fenced`: an upload capability's lifetime plus the clock-skew
 grace ends no later than the moment its ticket may be treated as expired, and
@@ -407,6 +408,9 @@ structure Timing where
   /-- How long an object must stay absent from complete marks before it may
   be planned for collection. -/
   unreferencedGrace : Nat
+  /-- How long a stored archive that no catalogued narinfo names must stay
+  recorded as an orphan before it may be planned for deletion. -/
+  orphanGrace : Nat
   /-- How long a superseded refresh generation keeps rooting. -/
   removalGrace : Nat
   /-- How long a plan may be applied after it is created. -/
@@ -454,7 +458,8 @@ def Timing.standard : Timing :=
   { inventoryLease := 900, inventoryHeartbeat := 300, refreshLease := 900,
     capabilityLifetime := 300, skewGrace := 60, ticketLifetime := 360,
     skew := Hub.Clock.Skew.standard.bound,
-    unreferencedGrace := 7 * 86400, removalGrace := 0, planTtl := 900,
+    unreferencedGrace := 7 * 86400, orphanGrace := 7 * 86400, removalGrace := 0,
+    planTtl := 900,
     tombstoneRetention := 30 * 86400, ticketRetention := 14 * 86400,
     planRetention := 30 * 86400, cleanupPage := 128, job := Timing.deletion }
 

@@ -1,4 +1,5 @@
 {"used": 110,
+ "unsettled_leak_bytes": 110,
  "store":
  [{"placement": "primary",
    "object": {"upload": 1, "size": 10, "etag": 103},
@@ -59,6 +60,15 @@
    "placement": "replica",
    "key": {"nar": 3, "kind": "nar"},
    "identity": null}],
+ "object_deletion_leaks":
+ [{"reason": "exhausted",
+   "job":
+   {"placement": "primary", "key": {"kind": "narinfo", "hash": 3}, "epoch": 4},
+   "bytes": 10},
+  {"reason": "upstream",
+   "job":
+   {"placement": "primary", "key": {"nar": 3, "kind": "nar"}, "epoch": 4},
+   "bytes": 100}],
  "object_deletion_jobs":
  [{"result": null,
    "reason": "exhausted",
@@ -97,6 +107,7 @@
    "attempt": 0}],
  "leaked_bytes": 110,
  "epoch": 5,
+ "cache_orphans": [],
  "cache_objects":
  [{"version": 2,
    "unreferenced_since": 100,
@@ -104,13 +115,17 @@
    "lifecycle_state": "tombstoned",
    "hash": 3}],
  "cache_gc_plans":
- [{"mark": 1,
+ [{"skipped": [],
+   "orphans": [],
+   "mark": 1,
    "id": 1,
    "expires": 210,
    "epoch": 3,
    "candidates": [{"version": 1, "since": 100, "hash": 3}],
    "applied": false},
-  {"mark": 2,
+  {"skipped": [],
+   "orphans": [],
+   "mark": 2,
    "id": 2,
    "expires": 221,
    "epoch": 4,

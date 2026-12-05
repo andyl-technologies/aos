@@ -1,4 +1,5 @@
 {"used": 0,
+ "unsettled_leak_bytes": 0,
  "store":
  [{"placement": "primary",
    "object": null,
@@ -76,10 +77,12 @@
    "placement": "replica",
    "key": {"nar": 3, "kind": "nar"},
    "identity": null}],
+ "object_deletion_leaks": [],
  "object_deletion_jobs": [],
  "object_deletion_attempts": [],
  "leaked_bytes": 0,
  "epoch": 5,
+ "cache_orphans": [],
  "cache_objects":
  [{"version": 2,
    "unreferenced_since": 100,

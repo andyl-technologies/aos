@@ -126,6 +126,7 @@ def parseTiming (j : Json) : Timing :=
     ticketLifetime := fieldOr Nat t "ticketLifetime" std.ticketLifetime
     skew := fieldOr Nat t "skew" std.skew
     unreferencedGrace := fieldOr Nat t "unreferencedGrace" std.unreferencedGrace
+    orphanGrace := fieldOr Nat t "orphanGrace" std.orphanGrace
     removalGrace := fieldOr Nat t "removalGrace" std.removalGrace
     planTtl := fieldOr Nat t "planTtl" std.planTtl
     tombstoneRetention := fieldOr Nat t "tombstoneRetention" std.tombstoneRetention
@@ -327,7 +328,8 @@ STEP:   {"op": "ticketBegin", "id": N, "key": KEY, "placement": PLACEMENT, "size
       | {"op": "markComplete", "id": N, "marks": [HASH, ...], "errors": [HASH, ...]}
       | {"op": "markFail", "id": N}
       | {"op": "planCreate", "id": N, "now": N,
-         "candidates": [{"hash": N, "version": N, "since": N}, ...]}
+         "candidates": [{"hash": N, "version": N, "since": N}, ...],
+         "orphans": [NAR, ...]}
       | {"op": "acknowledge" | "gcApply", "plan": N, "now": N}
       | {"op": "planPrune", "id": N, "now": N}
       | {"op": "claimPrune", "epoch": N}
@@ -376,7 +378,8 @@ Reasons are the names of the model's refusals: `duplicate`, `keyBusy`,
 `responseNotFailure`, `receiptsRemain`, `noSuchReceipt`, `notFlying`,
 `noSuchJob`, `notOwner`, `alreadyAnswered`, `untruthful`, `stillClaimed`,
 `stillFlying`, `jobActive`, `notCatalogued`, `notReapable`, `stillPresent`,
-`liveReference`, `referenceMissing`, and `notLeaked`. A refusal of the root
+`liveReference`, `referenceMissing`, `notLeaked`, `stillStored`,
+`candidateOrder`, and `orphanIneligible`. A refusal of the root
 tables is printed as `roots.` and a `cache-roots` reason; a refusal of the
 job table as `job.` and a `job` reason. -/
 
@@ -446,6 +449,9 @@ def refusalName : Refusal → String
   | .liveReference => "liveReference"
   | .referenceMissing => "referenceMissing"
   | .notLeaked => "notLeaked"
+  | .stillStored => "stillStored"
+  | .candidateOrder => "candidateOrder"
+  | .orphanIneligible => "orphanIneligible"
 
 /-- The fixed content of the store paths an input names. -/
 def parseWorld (j : Json) : World :=
@@ -516,7 +522,8 @@ def parseStep (j : Json) : Except String Event := do
   | "markComplete" => return .markComplete (nat j "id") (nats j "marks") (nats j "errors")
   | "markFail" => return .markFail (nat j "id")
   | "planCreate" =>
-    return .planCreate (nat j "id") ((items j "candidates").map parseCandidate) (nat j "now")
+    return .planCreate (nat j "id") ((items j "candidates").map parseCandidate) (nats j "orphans")
+      (nat j "now")
   | "acknowledge" => return .acknowledge (nat j "plan") (nat j "now")
   | "gcApply" => return .gcApply (nat j "plan") (nat j "now")
   | "planPrune" => return .planPrune (nat j "id") (nat j "now")
@@ -628,8 +635,8 @@ def planJson (p : Plan) : Json :=
   let candidate (c : Candidate) : Json :=
     Json.mkObj [("hash", c.hash), ("version", c.version), ("since", c.since)]
   Json.mkObj [("id", p.id), ("epoch", p.epoch), ("mark", p.mark),
-    ("candidates", listJson candidate p.candidates), ("expires", p.expires),
-    ("applied", Json.bool p.applied)]
+    ("candidates", listJson candidate p.candidates), ("orphans", natsJson p.orphans),
+    ("expires", p.expires), ("applied", Json.bool p.applied), ("skipped", natsJson p.skipped)]
 
 /-- The write tickets. -/
 def ticketsSection : Section := fun v =>
@@ -703,9 +710,25 @@ def jobsSection : Section := fun v =>
 def receiptsSection : Section := fun v =>
   [("object_deletion_attempts", listJson receiptJson v.state.receipts)]
 
-/-- The bytes confirmed removed and the bytes that may remain. -/
+/-- The name of a reason a job is dead. -/
+def deathName : Hub.Job.Death → String := Reference.Coordination.Job.deathName
+
+/-- The leak records: the deletions given up and not yet settled. -/
+def leaksSection : Section := fun v =>
+  let leak (x : Leak) : Json :=
+    Json.mkObj [("job", jobIdJson x.job), ("bytes", x.bytes), ("reason", deathName x.reason)]
+  [("object_deletion_leaks", listJson leak v.state.leaks)]
+
+/-- The orphan table: stored archives no catalogued narinfo names. -/
+def orphansSection : Section := fun v =>
+  let orphan (x : Orphan) : Json := Json.mkObj [("nar", x.nar), ("since", x.since)]
+  [("cache_orphans", listJson orphan v.state.orphans)]
+
+/-- The bytes confirmed removed, the bytes of dead job rows still in the
+table, and the bytes of the unsettled leak records. -/
 def accountingSection : Section := fun v =>
-  [("reclaimed_bytes", reclaimed v.state.jobs.jobs), ("leaked_bytes", leaked v.state.jobs.jobs)]
+  [("reclaimed_bytes", reclaimed v.state.jobs.jobs), ("leaked_bytes", leaked v.state.jobs.jobs),
+   ("unsettled_leak_bytes", leakedBytes v.state.leaks)]
 
 /-- Replays the input's steps from an empty cache through the model's trace
 and prints the per-step outcomes, the epoch, and the given sections of the
@@ -779,7 +802,10 @@ output: {"steps": [OUTCOME, ...],
              "tombstoned_at": N | null, "unreferenced_since": N | null}, ...],
          "object_placements": [...],
          "cache_write_tickets": [TICKET, ...],
-         "store": [...]}
+         "store": [...],
+         "cache_orphans": [{"nar": N, "since": N}, ...],
+         "object_deletion_leaks": [LEAK, ...],
+         "reserved": N, "used": N, "quota_ledger": [...]}
 ```
 
 The inventory half: the attempt being staged, and the catalog, presence
@@ -787,13 +813,20 @@ rows, and ticket coverage a publication wrote. `owner_token` is the attempt
 number, which every scanner step must present. `staged` is what the scans
 have observed so far at the printed locations; `store` is what is there
 now, so a stale observation shows as a difference between the two.
-`object_placements`, `store`, and `TICKET` are as in `cache-tickets`. -/
+`cache_orphans` is the orphan table the last publication wrote: each archive
+that is stored and that no catalogued narinfo names, with the publisher's
+clock reading when it was first recorded. A publication also settles leak
+records by what it observed, returning the charge of a location it found
+empty, so the leak records and the quota counters are printed; `LEAK` is as
+in `cache-deletion`. `object_placements`, `store`, and `TICKET` are as in
+`cache-tickets`. -/
 
 namespace Inventory
 
 /-- Replays pipeline steps and prints the inventory tables. -/
 def run : Json → Except String Json :=
-  runWith [inventorySection, objectsSection, presenceSection, ticketsSection, storeSection]
+  runWith [inventorySection, objectsSection, presenceSection, ticketsSection, storeSection,
+    orphansSection, leaksSection, quotaSection]
 
 end Inventory
 
@@ -810,15 +843,21 @@ output: {"steps": [OUTCOME, ...],
                      "coverage_errors": [N, ...], "clean": B} | null},
          "cache_gc_plans":
            [{"id": N, "epoch": N, "mark": N, "expires": N, "applied": B,
-             "candidates": [{"hash": N, "version": N, "since": N}, ...]}, ...],
+             "candidates": [{"hash": N, "version": N, "since": N}, ...],
+             "orphans": [NAR, ...], "skipped": [HASH, ...]}, ...],
          "cache_gc_apply_claims": [{"epoch": N, "plan": N}, ...],
          "roots": {"active_at_head_cutoff": [N, ...] | null, "all_fresh": B},
          "object_deletion_jobs": [JOB, ...],
          "object_placements": [...],
-         "cache_write_tickets": [TICKET, ...]}
+         "cache_write_tickets": [TICKET, ...],
+         "cache_orphans": [...]}
 ```
 
-The logical half of collection: mark, plan, acknowledge, apply. A building
+The logical half of collection: mark, plan, acknowledge, apply. A plan's
+`orphans` are the orphan archives it deletes, and `skipped` the candidates
+its apply left alone because an upload was in progress on them or on a store
+path referring to them (empty until applied); `cache_orphans` is as in
+`cache-inventory`. A building
 generation shows the epoch and the roots its begin recorded; the head shows
 the epoch it was completed at. `roots.active_at_head_cutoff` is the root
 query evaluated now at the head generation's cutoff (`null` without a head),
@@ -831,7 +870,7 @@ namespace Gc
 /-- Replays pipeline steps and prints the collection tables. -/
 def run : Json → Except String Json :=
   runWith [gcStateSection, objectsSection, collectionSection, rootsSection, jobsSection,
-    presenceSection, ticketsSection]
+    presenceSection, ticketsSection, orphansSection]
 
 end Gc
 
@@ -848,7 +887,10 @@ output: {"steps": [OUTCOME, ...],
          "cache_gc_plans": [...], "cache_gc_apply_claims": [...],
          "cache_gc_generations": {...},
          "reserved": N, "used": N, "quota_ledger": [...],
-         "reclaimed_bytes": N, "leaked_bytes": N}
+         "cache_orphans": [...],
+         "object_deletion_leaks": [LEAK, ...],
+         "reclaimed_bytes": N, "leaked_bytes": N, "unsettled_leak_bytes": N}
+LEAK:    {"job": JOBID, "bytes": N, "reason": "exhausted" | "abandoned" | "upstream"}
 JOB:     {"id": JOBID, "payload": IDENTITY, "needs": [JOBID, ...],
           "phase": "blocked" | "pending" | "claimed" | "retry" | "succeeded" | "dead",
           "owner": N | null, "expires": N | null, "after": N | null,
@@ -865,19 +907,25 @@ to retry, `result` when succeeded, `reason` when dead. A receipt is the
 durable record of one delete request, the job's attempt `attempt`: `expect`
 is the identity the request names, `flying` whether a copy of it may still
 land, `response` the placement's recorded answer. `reclaimed_bytes` sums the
-payload sizes of succeeded jobs and `leaked_bytes` those of dead ones. The
+payload sizes of succeeded jobs and `leaked_bytes` those of dead ones. A
+leak record is written by the step that makes a job dead and outlives the
+job row; it is consumed when the location is settled, by an inventory or by
+a write-off that found the location empty, and `unsettled_leak_bytes` sums
+the records that remain. `cache_orphans` is as in `cache-inventory`: a plan
+may list orphan archives, and their deletion runs through the same jobs. The
 plans, claims, and mark generations are printed because pruning removes
 them children first. The quota counters and ledger are printed because a
-confirmed deletion, or an operator's write-off of a location whose deletion
-was given up, returns the location's charge; they are as in `cache-tickets`. `object_placements`, `store`, and `cache_objects` are
-as in `cache-tickets` and `cache-inventory`. -/
+confirmed deletion, or the settlement of a leak record at a location found
+empty, returns the location's charge; they are as in `cache-tickets`.
+`object_placements`, `store`, and `cache_objects` are as in `cache-tickets`
+and `cache-inventory`. -/
 
 namespace Deletion
 
 /-- Replays pipeline steps and prints the deletion tables. -/
 def run : Json → Except String Json :=
   runWith [jobsSection, receiptsSection, presenceSection, storeSection, objectsSection,
-    collectionSection, quotaSection, accountingSection]
+    collectionSection, quotaSection, orphansSection, leaksSection, accountingSection]
 
 end Deletion
 

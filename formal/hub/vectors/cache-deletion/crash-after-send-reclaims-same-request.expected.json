@@ -1,4 +1,5 @@
 {"used": 100,
+ "unsettled_leak_bytes": 0,
  "store":
  [{"placement": "primary",
    "object": null,
@@ -59,6 +60,7 @@
    "placement": "replica",
    "key": {"nar": 3, "kind": "nar"},
    "identity": null}],
+ "object_deletion_leaks": [],
  "object_deletion_jobs":
  [{"result": "notFound",
    "reason": null,
@@ -97,6 +99,7 @@
    "attempt": 0}],
  "leaked_bytes": 0,
  "epoch": 5,
+ "cache_orphans": [],
  "cache_objects":
  [{"version": 2,
    "unreferenced_since": 100,
@@ -104,13 +107,17 @@
    "lifecycle_state": "tombstoned",
    "hash": 3}],
  "cache_gc_plans":
- [{"mark": 1,
+ [{"skipped": [],
+   "orphans": [],
+   "mark": 1,
    "id": 1,
    "expires": 210,
    "epoch": 3,
    "candidates": [{"version": 1, "since": 100, "hash": 3}],
    "applied": false},
-  {"mark": 2,
+  {"skipped": [],
+   "orphans": [],
+   "mark": 2,
    "id": 2,
    "expires": 221,
    "epoch": 4,
