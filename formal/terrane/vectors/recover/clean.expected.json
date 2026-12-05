@@ -1,0 +1,12 @@
+{"staging": [],
+ "sealed": ["file-one"],
+ "removed": [],
+ "quarantined": [],
+ "pending": [],
+ "now": 3,
+ "missing": [],
+ "ledger": {"resident": 6, "reserved": 0, "pending": 0},
+ "leases": [{"released": false, "keys": ["aaa"], "id": 7, "expiry": 10}],
+ "entries":
+ [{"size": 3, "place": "resident", "key": "aaa"},
+  {"size": 3, "place": "resident", "key": "bbb"}]}

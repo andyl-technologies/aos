@@ -1,0 +1,14 @@
+[package]
+name = "aos-linux-seccomp"
+description = "Pure-Rust classic BPF seccomp filter builder and Terrane syscall profiles"
+version = "0.1.0"
+edition = "2024"
+license.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+libc = { workspace = true }
+thiserror = { workspace = true }

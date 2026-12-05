@@ -1,0 +1,16 @@
+{
+ "list": {
+  "logs": {
+   "domain": "public",
+   "name": "heads/a"
+  }
+ },
+ "among": [
+  "public/logs/heads/a/00000000000000000001",
+  "public/logs/heads/a/00000000000000000002",
+  "public/logs/heads/a/b/00000000000000000001",
+  "public/logs/heads/ab/00000000000000000001",
+  "public/refs/heads/a",
+  "private/team/logs/heads/a/00000000000000000001"
+ ]
+}

@@ -1,0 +1,44 @@
+{
+ "tree": {
+  "type": "dir",
+  "entries": [
+   {
+    "name": "repos",
+    "node": {
+     "type": "dir",
+     "entries": [
+      {
+       "name": "app",
+       "node": {
+        "type": "dir",
+        "entries": [
+         {
+          "name": "tags",
+          "node": {
+           "type": "dir",
+           "entries": [
+            {
+             "name": "latest",
+             "node": {
+              "type": "symlink",
+              "target": "../manifests/sha256:283bb9deef02e6843abfb538efa1eca70801bd8a701c3f98191e123496339247"
+             }
+            }
+           ]
+          }
+         }
+        ]
+       }
+      }
+     ]
+    }
+   }
+  ]
+ },
+ "requests": [
+  {
+   "repo": "app",
+   "call": "listTags"
+  }
+ ]
+}

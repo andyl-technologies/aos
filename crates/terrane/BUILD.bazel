@@ -1,0 +1,29 @@
+load("//tools/bazel/rules:package.bzl", "aos_package")
+
+package(default_visibility = ["//visibility:public"])
+
+aos_package(
+    name = "package",
+    artifacts = {
+        "//crates/terrane/terrane-cached:terrane-cached": "bin/terrane-cached",
+        "//crates/terrane/terrane-cli:terrane": "bin/terrane",
+        "//crates/terrane/terrane-fuse:terrane-fuse": "bin/terrane-fuse",
+        "//crates/terrane/terrane-gc:terrane-gc": "bin/terrane-gc",
+        "//crates/terrane/terrane-jobs:terrane-job": "bin/terrane-job",
+        "//crates/terrane/terrane-seal:terrane-seal": "bin/terrane-seal",
+        "//crates/terrane/terraned:terraned": "bin/terraned",
+    },
+    executables = [
+        "bin/terrane",
+        "bin/terrane-cached",
+        "bin/terrane-fuse",
+        "bin/terrane-gc",
+        "bin/terrane-job",
+        "bin/terrane-seal",
+        "bin/terraned",
+    ],
+    license_domain = "apache-host",
+    license_expression = "Apache-2.0",
+    package_name = "terrane",
+    version = "0.1.0",
+)

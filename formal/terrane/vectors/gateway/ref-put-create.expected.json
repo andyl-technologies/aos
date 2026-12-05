@@ -1,0 +1,45 @@
+{"status": 201,
+ "remembered": [{"timestamp": 1000, "nonce": "n-1"}],
+ "outcome": "created",
+ "effects":
+ [{"swapRef": "heads/pr/7",
+   "requests":
+   [{"value":
+     "8482005820c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2010080",
+     "swap": "public/refs/heads/pr/7",
+     "expected": null}],
+   "new":
+   {"target":
+    "blake3:c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2",
+    "seq": 1,
+    "retired": [],
+    "epoch": 0},
+   "expected": null,
+   "domain": "public"},
+  {"requests":
+   [{"value":
+     "828482005820c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c20100808258207a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a1903de",
+     "create": "public/logs/heads/pr/7/00000000000000000001"}],
+   "record":
+   {"target":
+    "blake3:c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2",
+    "seq": 1,
+    "retired": [],
+    "epoch": 0},
+   "domain": "public",
+   "commit":
+   {"token":
+    "blake3:7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a",
+    "time": 990},
+   "appendLog": "heads/pr/7"}],
+ "detail": null,
+ "bytes":
+ "8482005820c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2010080",
+ "body":
+ {"record":
+  {"target":
+   "blake3:c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2",
+   "seq": 1,
+   "retired": [],
+   "epoch": 0},
+  "etag": "\"1\""}}

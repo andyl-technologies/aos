@@ -1,0 +1,9 @@
+{
+ "args": [
+  "fence",
+  "--ref",
+  "heads/main",
+  "--store",
+  "https://store.example/"
+ ]
+}

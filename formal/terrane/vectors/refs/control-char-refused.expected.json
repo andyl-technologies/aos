@@ -1,0 +1,9 @@
+{"refs":
+ [{"record":
+   {"target":
+    "blake3:0101010101010101010101010101010101010101010101010101010101010101",
+    "seq": 1,
+    "retired": [],
+    "epoch": 0},
+   "name": "heads/café"}],
+ "outcomes": ["badName", "badName", "written"]}

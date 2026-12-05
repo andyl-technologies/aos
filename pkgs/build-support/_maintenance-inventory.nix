@@ -48,6 +48,8 @@
     "crucible-qemu-trace-plugin"
     "desired-config-test"
     "desired-prune-test"
+    "terrane"
+    "terrane-edge-dist"
     "test-http-server"
     "test-static-cache-server"
     "upgrade-transition-fixture"

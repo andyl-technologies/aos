@@ -1,0 +1,24 @@
+{
+ "tree": {
+  "type": "dir",
+  "entries": []
+ },
+ "requests": [
+  {
+   "call": "updateActionResult",
+   "action": {
+    "hash": "not-a-hash",
+    "size": 1
+   },
+   "result": "result-of-action-1"
+  },
+  {
+   "call": "updateActionResult",
+   "action": {
+    "hash": "BF0A9567032309B7BAA0F4BD90DC12357F538DFE9EF120E5ABD45D4C9B9039D6",
+    "size": 1
+   },
+   "result": "result-of-action-1"
+  }
+ ]
+}

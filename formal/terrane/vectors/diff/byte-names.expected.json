@@ -1,0 +1,20 @@
+{"changes":
+ [{"path": [{"hex": "c3"}],
+   "op": "added",
+   "node":
+   {"type": "file",
+    "size": 1,
+    "executable": false,
+    "content":
+    {"inline":
+     "blake3:4444444444444444444444444444444444444444444444444444444444444444"}}},
+  {"path": [{"hex": "ff"}], "op": "removed"},
+  {"path": [{"hex": "fffe"}],
+   "op": "added",
+   "node":
+   {"type": "file",
+    "size": 1,
+    "executable": false,
+    "content":
+    {"inline":
+     "blake3:5555555555555555555555555555555555555555555555555555555555555555"}}}]}

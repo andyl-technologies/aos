@@ -984,11 +984,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "aos-linux-fsverity"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "rustix",
+ "thiserror 2.0.18",
+]
+
+[[package]]
 name = "aos-linux-project-quota"
 version = "0.1.0"
 dependencies = [
  "libc",
  "rustix",
+ "thiserror 2.0.18",
+]
+
+[[package]]
+name = "aos-linux-seccomp"
+version = "0.1.0"
+dependencies = [
+ "libc",
  "thiserror 2.0.18",
 ]
 
@@ -7894,6 +7911,481 @@ dependencies = [
  "wezterm-dynamic",
  "wezterm-input-types",
  "winapi",
+]
+
+[[package]]
+name = "terrane-authz"
+version = "0.1.0"
+dependencies = [
+ "ed25519-dalek",
+ "sha2 0.10.9",
+ "terrane-cbor",
+ "terrane-core",
+ "terrane-format",
+ "thiserror 2.0.18",
+]
+
+[[package]]
+name = "terrane-cache-core"
+version = "0.1.0"
+dependencies = [
+ "terrane-core",
+ "terrane-format",
+ "terrane-mount",
+ "thiserror 2.0.18",
+]
+
+[[package]]
+name = "terrane-cached"
+version = "0.1.0"
+dependencies = [
+ "aos-linux-fsverity",
+ "aos-linux-project-quota",
+ "aos-linux-seccomp",
+ "async-trait",
+ "blake3",
+ "bytes",
+ "clap",
+ "rustix",
+ "tempfile",
+ "terrane-cbor",
+ "terrane-core",
+ "terrane-format",
+ "terrane-host-ipc",
+ "terrane-host-model",
+ "terrane-seal",
+ "terrane-store",
+ "terrane-tiers",
+ "thiserror 2.0.18",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "terrane-cbor"
+version = "0.1.0"
+dependencies = [
+ "thiserror 2.0.18",
+]
+
+[[package]]
+name = "terrane-checkout"
+version = "0.1.0"
+dependencies = [
+ "rustix",
+ "tempfile",
+ "terrane-core",
+ "thiserror 2.0.18",
+]
+
+[[package]]
+name = "terrane-cli"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "bytes",
+ "ed25519-dalek",
+ "rustix",
+ "serde_json",
+ "tempfile",
+ "terrane-authz",
+ "terrane-cache-core",
+ "terrane-cbor",
+ "terrane-checkout",
+ "terrane-config",
+ "terrane-core",
+ "terrane-format",
+ "terrane-fuse",
+ "terrane-gc",
+ "terrane-index",
+ "terrane-jobs",
+ "terrane-mount",
+ "terrane-pack",
+ "terrane-procedure",
+ "terrane-publish",
+ "terrane-store",
+ "terrane-surfaces",
+ "terrane-wire",
+ "thiserror 2.0.18",
+ "tokio",
+ "url",
+]
+
+[[package]]
+name = "terrane-config"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "terrane-core",
+ "terrane-format",
+ "thiserror 2.0.18",
+ "toml 0.8.23",
+]
+
+[[package]]
+name = "terrane-conformance"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "terrane-authz",
+ "terrane-cache-core",
+ "terrane-cbor",
+ "terrane-checkout",
+ "terrane-cli",
+ "terrane-config",
+ "terrane-core",
+ "terrane-format",
+ "terrane-fuse",
+ "terrane-gc",
+ "terrane-host-model",
+ "terrane-index",
+ "terrane-jobs",
+ "terrane-mount",
+ "terrane-nar",
+ "terrane-pack",
+ "terrane-procedure",
+ "terrane-publish",
+ "terrane-store",
+ "terrane-surfaces",
+ "terrane-tiers",
+ "terrane-trust",
+ "terrane-wire",
+ "thiserror 2.0.18",
+]
+
+[[package]]
+name = "terrane-core"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "hex",
+ "sha2 0.10.9",
+ "terrane-cbor",
+ "thiserror 2.0.18",
+]
+
+[[package]]
+name = "terrane-edge"
+version = "0.1.0"
+dependencies = [
+ "ed25519-dalek",
+ "hex",
+ "hmac 0.12.1",
+ "js-sys",
+ "sha2 0.10.9",
+ "terrane-authz",
+ "terrane-core",
+ "terrane-format",
+ "terrane-pack",
+ "terrane-wire",
+ "thiserror 2.0.18",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+ "worker",
+]
+
+[[package]]
+name = "terrane-format"
+version = "0.1.0"
+dependencies = [
+ "ed25519-dalek",
+ "hex",
+ "terrane-cbor",
+ "terrane-core",
+ "thiserror 2.0.18",
+]
+
+[[package]]
+name = "terrane-fuse"
+version = "0.1.0"
+dependencies = [
+ "aos-linux-fsverity",
+ "clap",
+ "libc",
+ "rustix",
+ "tempfile",
+ "terrane-core",
+ "terrane-host-ipc",
+ "terrane-host-model",
+ "terrane-index",
+ "terrane-mount",
+ "terrane-wire",
+ "thiserror 2.0.18",
+ "tracing",
+]
+
+[[package]]
+name = "terrane-gc"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "bytes",
+ "clap",
+ "terrane-core",
+ "terrane-format",
+ "terrane-pack",
+ "terrane-publish",
+ "terrane-store",
+ "thiserror 2.0.18",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "terrane-host-ipc"
+version = "0.1.0"
+dependencies = [
+ "rustix",
+ "tempfile",
+ "terrane-cbor",
+ "terrane-core",
+ "terrane-host-model",
+ "thiserror 2.0.18",
+]
+
+[[package]]
+name = "terrane-host-model"
+version = "0.1.0"
+dependencies = [
+ "terrane-core",
+ "thiserror 2.0.18",
+]
+
+[[package]]
+name = "terrane-index"
+version = "0.1.0"
+dependencies = [
+ "terrane-core",
+ "thiserror 2.0.18",
+]
+
+[[package]]
+name = "terrane-jobs"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "ed25519-dalek",
+ "serde_json",
+ "tempfile",
+ "terrane-authz",
+ "terrane-cbor",
+ "terrane-config",
+ "terrane-core",
+ "terrane-format",
+ "terrane-pack",
+ "terrane-store",
+ "terrane-wire",
+ "thiserror 2.0.18",
+ "tokio",
+ "url",
+]
+
+[[package]]
+name = "terrane-mount"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "rustix",
+ "tempfile",
+ "terrane-core",
+ "terrane-host-model",
+ "terrane-index",
+ "thiserror 2.0.18",
+ "tracing",
+]
+
+[[package]]
+name = "terrane-nar"
+version = "0.1.0"
+dependencies = [
+ "terrane-core",
+ "thiserror 2.0.18",
+]
+
+[[package]]
+name = "terrane-pack"
+version = "0.1.0"
+dependencies = [
+ "terrane-core",
+ "terrane-format",
+ "thiserror 2.0.18",
+ "zstd",
+]
+
+[[package]]
+name = "terrane-procedure"
+version = "0.1.0"
+dependencies = [
+ "terrane-config",
+ "terrane-core",
+ "terrane-format",
+ "terrane-gc",
+ "terrane-publish",
+ "thiserror 2.0.18",
+]
+
+[[package]]
+name = "terrane-publish"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "terrane-core",
+ "terrane-format",
+ "terrane-pack",
+ "terrane-store",
+ "terrane-wire",
+ "thiserror 2.0.18",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "terrane-seal"
+version = "0.1.0"
+dependencies = [
+ "aos-linux-fsverity",
+ "aos-linux-seccomp",
+ "blake3",
+ "clap",
+ "rustix",
+ "tempfile",
+ "terrane-core",
+ "terrane-host-ipc",
+ "terrane-host-model",
+ "thiserror 2.0.18",
+ "tracing",
+]
+
+[[package]]
+name = "terrane-store"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "aws-config",
+ "aws-credential-types",
+ "aws-sdk-s3",
+ "aws-types",
+ "blake3",
+ "bytes",
+ "ed25519-dalek",
+ "hex",
+ "http",
+ "reqwest",
+ "rustix",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "terrane-authz",
+ "terrane-core",
+ "terrane-format",
+ "terrane-pack",
+ "terrane-wire",
+ "thiserror 2.0.18",
+ "tokio",
+ "tracing",
+ "url",
+]
+
+[[package]]
+name = "terrane-surfaces"
+version = "0.1.0"
+dependencies = [
+ "hex",
+ "lzma-rs",
+ "prost",
+ "serde",
+ "serde_json",
+ "terrane-authz",
+ "terrane-cache-core",
+ "terrane-core",
+ "terrane-format",
+ "terrane-nar",
+ "terrane-wire",
+ "thiserror 2.0.18",
+ "zstd",
+]
+
+[[package]]
+name = "terrane-tiers"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "bytes",
+ "hex",
+ "rustix",
+ "tempfile",
+ "terrane-core",
+ "terrane-store",
+ "thiserror 2.0.18",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "terrane-trust"
+version = "0.1.0"
+dependencies = [
+ "terrane-core",
+ "terrane-format",
+ "thiserror 2.0.18",
+]
+
+[[package]]
+name = "terrane-wire"
+version = "0.1.0"
+dependencies = [
+ "terrane-authz",
+ "terrane-cbor",
+ "terrane-core",
+ "terrane-format",
+ "terrane-pack",
+ "terrane-trust",
+ "thiserror 2.0.18",
+]
+
+[[package]]
+name = "terraned"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "axum",
+ "base64 0.22.1",
+ "bytes",
+ "ed25519-dalek",
+ "http",
+ "http-body-util",
+ "hyper-util",
+ "lzma-rs",
+ "prost",
+ "rcgen",
+ "reqwest",
+ "rustls",
+ "rustls-pemfile",
+ "rustls-pki-types",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "terrane-authz",
+ "terrane-cache-core",
+ "terrane-config",
+ "terrane-core",
+ "terrane-edge",
+ "terrane-format",
+ "terrane-nar",
+ "terrane-pack",
+ "terrane-store",
+ "terrane-surfaces",
+ "terrane-wire",
+ "thiserror 2.0.18",
+ "tokio",
+ "tokio-rustls",
+ "tower",
+ "tower-http",
+ "tracing",
+ "url",
+ "zstd",
 ]
 
 [[package]]

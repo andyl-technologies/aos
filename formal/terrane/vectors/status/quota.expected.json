@@ -1,0 +1,8 @@
+{"status": 507,
+ "retryAfter": null,
+ "location": null,
+ "error": "EDQUOT",
+ "errno": 122,
+ "code": 12,
+ "body": "810c",
+ "advice": "stop"}

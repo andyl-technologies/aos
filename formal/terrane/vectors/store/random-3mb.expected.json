@@ -1,0 +1,23 @@
+{"size": 3000000,
+ "ref":
+ {"chunked":
+  "blake3:ba4a66cb7f933a35cd716da0cbb6995003d5d7f80c3738b79d10a39f246811c6"},
+ "objects":
+ [{"length": 127,
+   "kind": "manifest",
+   "id":
+   "blake3:ba4a66cb7f933a35cd716da0cbb6995003d5d7f80c3738b79d10a39f246811c6"},
+  {"length": 1290002,
+   "kind": "chunk",
+   "id":
+   "blake3:aa24ceb09303661d39b3ecaf68075927b48a5c58be72a1bb94ba0f7978181ac9"},
+  {"length": 1124904,
+   "kind": "chunk",
+   "id":
+   "blake3:b455ec98b418215b687716c6a501880a7be5592c5e3cddd8f8a24a65ea8073e8"},
+  {"length": 585094,
+   "kind": "chunk",
+   "id":
+   "blake3:e2d4f06730b43a20c8288df0bc6a494b81d6e845961b0df832ebbe2d6d77bf0a"}],
+ "manifest":
+ "821a002dc6c083825820aa24ceb09303661d39b3ecaf68075927b48a5c58be72a1bb94ba0f7978181ac91a0013af12825820b455ec98b418215b687716c6a501880a7be5592c5e3cddd8f8a24a65ea8073e81a00112a28825820e2d4f06730b43a20c8288df0bc6a494b81d6e845961b0df832ebbe2d6d77bf0a1a0008ed86"}

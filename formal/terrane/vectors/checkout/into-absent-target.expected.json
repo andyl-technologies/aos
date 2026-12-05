@@ -1,0 +1,19 @@
+{"ops":
+ [{"path": [], "op": "mkdir"},
+  {"path": ["bin"], "op": "mkdir"},
+  {"size": 10,
+   "path": ["bin", "run"],
+   "op": "write",
+   "mode": "0755",
+   "content":
+   {"inline":
+    "blake3:1111111111111111111111111111111111111111111111111111111111111111"}},
+  {"path": ["empty"], "op": "mkdir"},
+  {"target": "../../etc/passwd", "path": ["latest"], "op": "symlink"},
+  {"size": 20,
+   "path": ["readme"],
+   "op": "write",
+   "mode": "0644",
+   "content":
+   {"inline":
+    "blake3:2222222222222222222222222222222222222222222222222222222222222222"}}]}

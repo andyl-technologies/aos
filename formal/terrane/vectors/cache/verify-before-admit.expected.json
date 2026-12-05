@@ -1,0 +1,14 @@
+{"results":
+ ["accepted",
+  "refused",
+  "refused",
+  "refused",
+  "accepted",
+  "accepted",
+  "refused"],
+ "reservations": [{"id": 2, "amount": 3}],
+ "quarantined": [],
+ "now": 0,
+ "ledger": {"resident": 3, "reserved": 3, "pending": 0},
+ "leases": [],
+ "entries": [{"size": 3, "place": "resident", "key": "abc"}]}

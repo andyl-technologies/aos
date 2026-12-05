@@ -1,0 +1,15 @@
+{"tree":
+ {"type": "dir",
+  "entries":
+  [{"node":
+    {"type": "dir",
+     "entries":
+     [{"node": {"type": "file", "contents": "x"},
+       "name": "refs%2fheads%2fmain."}]},
+    "name":
+    "5edb7ed08ddca8303f3aab3e89a46615b88655a239cd53961ba03567ea240d80"}]},
+ "responses":
+ [{"refused": "invalidVersion"},
+  {"saved": true},
+  {"refused": "sizeMismatch"},
+  {"refused": "notFound"}]}

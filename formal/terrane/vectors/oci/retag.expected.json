@@ -1,0 +1,88 @@
+{"tree":
+ {"type": "dir",
+  "entries":
+  [{"node":
+    {"type": "dir",
+     "entries":
+     [{"node":
+       {"type": "dir",
+        "entries":
+        [{"node": {"type": "file", "contents": "layer one bytes"},
+          "name":
+          "27ffe7f82243f15bd00f786b37040508f7256ccd6d910b423bdf81680c280f76"},
+         {"node": {"type": "file", "contents": "{\"architecture\":\"amd64\"}"},
+          "name":
+          "7a822ccae77597a100cf9fc3c978900e078ba56fd821da9860739c68232ea417"},
+         {"node": {"type": "file", "contents": "layer two bytes"},
+          "name":
+          "8f4e8260d9311aa80cb7e57d5c038ef71386c3fdb680b19bf1291fa79dee7986"}]},
+       "name": "sha256"}]},
+    "name": "blobs"},
+   {"node":
+    {"type": "dir",
+     "entries":
+     [{"node":
+       {"type": "dir",
+        "entries":
+        [{"node": {"type": "dir", "entries": []}, "name": "manifest-refs"},
+         {"node":
+          {"type": "dir",
+           "entries":
+           [{"node":
+             {"type": "file",
+              "contents":
+              "{\"schemaVersion\":2,\"config\":\"a\",\"layers\":[\"one\",\"two\"]}"},
+             "name":
+             "sha256:15310a29997927704e2cd768d0c254815487c8ad1e2b94ea56564a4ccf507433"}]},
+          "name": "manifests"},
+         {"node":
+          {"type": "dir",
+           "entries":
+           [{"node":
+             {"type": "file",
+              "contents": "application/vnd.oci.image.manifest.v1+json"},
+             "name":
+             "sha256:15310a29997927704e2cd768d0c254815487c8ad1e2b94ea56564a4ccf507433"}]},
+          "name": "media-types"},
+         {"node":
+          {"type": "dir",
+           "entries":
+           [{"node":
+             {"type": "file",
+              "contents":
+              "7a822ccae77597a100cf9fc3c978900e078ba56fd821da9860739c68232ea417\n27ffe7f82243f15bd00f786b37040508f7256ccd6d910b423bdf81680c280f76\n8f4e8260d9311aa80cb7e57d5c038ef71386c3fdb680b19bf1291fa79dee7986\n"},
+             "name":
+             "sha256:15310a29997927704e2cd768d0c254815487c8ad1e2b94ea56564a4ccf507433"}]},
+          "name": "refs"},
+         {"node": {"type": "dir", "entries": []}, "name": "subjects"},
+         {"node":
+          {"type": "dir",
+           "entries":
+           [{"node":
+             {"type": "symlink",
+              "target":
+              "../manifests/sha256:15310a29997927704e2cd768d0c254815487c8ad1e2b94ea56564a4ccf507433"},
+             "name": "latest"}]},
+          "name": "tags"}]},
+       "name": "library:app"}]},
+    "name": "repos"}]},
+ "responses":
+ [{"verb": "commit",
+   "created":
+   "sha256:8f4e8260d9311aa80cb7e57d5c038ef71386c3fdb680b19bf1291fa79dee7986"},
+  {"verb": "commit",
+   "created":
+   "sha256:15310a29997927704e2cd768d0c254815487c8ad1e2b94ea56564a4ccf507433"},
+  {"verb": "read",
+   "mediaType": "application/vnd.oci.image.manifest.v1+json",
+   "manifest":
+   "{\"schemaVersion\":2,\"config\":\"a\",\"layers\":[\"one\",\"two\"]}",
+   "digest":
+   "sha256:15310a29997927704e2cd768d0c254815487c8ad1e2b94ea56564a4ccf507433"},
+  {"verb": "read",
+   "mediaType": "application/vnd.oci.image.manifest.v1+json",
+   "manifest": "{\"schemaVersion\":2,\"config\":\"a\",\"layers\":[\"one\"]}",
+   "digest":
+   "sha256:8268cc1abe010285c660d638af6195792d9293e074abc2acf0998e570e8101ce"},
+  {"verb": "commit", "deleted": true},
+  {"verb": "read", "tags": ["latest"]}]}

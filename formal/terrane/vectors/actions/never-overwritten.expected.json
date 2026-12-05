@@ -1,0 +1,20 @@
+{"tree":
+ {"type": "dir",
+  "entries":
+  [{"node":
+    {"type": "dir",
+     "entries":
+     [{"node": {"type": "file", "contents": "A"}, "name": "linux-deps-aaa."},
+      {"node": {"type": "file", "contents": "B"}, "name": "linux-deps-bbb."},
+      {"node": {"type": "file", "contents": "C"}, "name": "linux-deps-ccc."},
+      {"node": {"type": "file", "contents": "X"}, "name": "linux-tools-x."}]},
+    "name": "5edb7ed08ddca8303f3aab3e89a46615b88655a239cd53961ba03567ea240d80"},
+   {"node":
+    {"type": "dir",
+     "entries":
+     [{"node": {"type": "file", "contents": "Z"}, "name": "linux-deps-zzz."}]},
+    "name":
+    "db557911a56343389a95bb8fe53241aea9cb3eac59af76797ecf7e46c1440854"}]},
+ "responses":
+ [{"refused": "alreadyExists"},
+  {"hit": {"key": "linux-deps-aaa", "archive": "A"}}]}

@@ -1,0 +1,127 @@
+load("@rules_rust//rust:defs.bzl", "rust_test")
+load("//tools/bazel/rules:compile.bzl", "rust_binary", "rust_library")
+load("//tools/bazel/rules:crates.bzl", "aos_crates_deps")
+load("//tools/bazel/rules:rust_package.bzl", "aos_rust_package")
+load("//tools/bazel/rules:test.bzl", "aos_rust_clippy", "aos_rust_doc", "aos_rust_doc_test")
+
+package(default_visibility = ["//visibility:public"])
+
+PACKAGE = aos_rust_package(
+    name = "terraned",
+    version = "0.1.0",
+    license_expression = "Apache-2.0",
+    license_domain = "apache-host",
+    description = "Terrane HTTP gateway daemon wrapping raw-URI wire protocol handling and Nix/REAPI/OCI/Actions surfaces",
+)
+
+LIB_SRCS = glob(
+    ["src/**/*.rs"],
+    exclude = ["src/main.rs"],
+)
+
+TERRANED_DEPS = [
+    "//crates/terrane/terrane-authz:terrane_authz",
+    "//crates/terrane/terrane-cache-core:terrane_cache_core",
+    "//crates/terrane/terrane-config:terrane_config",
+    "//crates/terrane/terrane-core:terrane_core",
+    "//crates/terrane/terrane-edge:terrane_edge",
+    "//crates/terrane/terrane-format:terrane_format",
+    "//crates/terrane/terrane-pack:terrane_pack",
+    "//crates/terrane/terrane-store:terrane_store",
+    "//crates/terrane/terrane-surfaces:terrane_surfaces",
+    "//crates/terrane/terrane-wire:terrane_wire",
+] + aos_crates_deps([
+    "axum",
+    "base64",
+    "bytes",
+    "http",
+    "http-body-util",
+    "hyper-util",
+    "prost",
+    "rustls",
+    "rustls-pemfile",
+    "rustls-pki-types",
+    "serde",
+    "serde_json",
+    "thiserror",
+    "tokio",
+    "tokio-rustls",
+    "tower",
+    "tower-http",
+    "tracing",
+    "zstd",
+])
+
+TERRANED_TEST_DEPS = [
+    ":terraned_lib",
+    "//crates/terrane/terrane-nar:terrane_nar",
+] + TERRANED_DEPS + aos_crates_deps([
+    "ed25519-dalek",
+    "lzma-rs",
+    "rcgen",
+    "reqwest",
+    "tempfile",
+    "url",
+])
+
+rust_library(
+    name = "terraned_lib",
+    crate_name = "terraned",
+    srcs = LIB_SRCS,
+    crate_root = "src/lib.rs",
+    lint_config = "//tools/bazel/rules:workspace_lints",
+    package = PACKAGE,
+    proc_macro_deps = ["@aos_crates//:async-trait"],
+    deps = TERRANED_DEPS,
+)
+
+rust_binary(
+    name = "terraned",
+    srcs = ["src/main.rs"],
+    crate_root = "src/main.rs",
+    lint_config = "//tools/bazel/rules:workspace_lints",
+    package = PACKAGE,
+    proc_macro_deps = ["@aos_crates//:async-trait"],
+    deps = [
+        ":terraned_lib",
+    ] + TERRANED_DEPS,
+)
+
+rust_test(
+    name = "terraned_test",
+    crate = ":terraned_lib",
+    proc_macro_deps = ["@aos_crates//:async-trait"],
+    deps = aos_crates_deps([
+        "ed25519-dalek",
+        "lzma-rs",
+        "rcgen",
+        "reqwest",
+        "tempfile",
+        "url",
+    ]),
+)
+
+rust_test(
+    name = "gateway_http_test",
+    srcs = ["tests/gateway_http.rs"],
+    proc_macro_deps = ["@aos_crates//:async-trait"],
+    deps = TERRANED_TEST_DEPS,
+)
+
+aos_rust_clippy(
+    name = "terraned_clippy",
+    deps = [
+        ":terraned",
+        ":terraned_lib",
+    ],
+)
+
+aos_rust_doc(
+    name = "terraned_doc",
+    crate = ":terraned_lib",
+)
+
+aos_rust_doc_test(
+    name = "terraned_doc_test",
+    crate = ":terraned_lib",
+)

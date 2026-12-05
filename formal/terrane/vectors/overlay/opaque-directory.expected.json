@@ -1,0 +1,8 @@
+{"edits":
+ [{"put": "d",
+   "node": {"dir": {"n": {"file": {"text": "only", "executable": false}}}}}],
+ "committed":
+ {"dir":
+  {"d": {"dir": {"n": {"file": {"text": "only", "executable": false}}}},
+   "b": {"file": {"text": "beta", "executable": true}},
+   "a": {"file": {"text": "alpha", "executable": false}}}}}

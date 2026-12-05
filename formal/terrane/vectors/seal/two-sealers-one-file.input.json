@@ -1,0 +1,79 @@
+{
+  "steps": [
+    {
+      "do": "create",
+      "name": 1,
+      "inode": 10
+    },
+    {
+      "do": "create",
+      "name": 2,
+      "inode": 11
+    },
+    {
+      "do": "write",
+      "name": 1,
+      "bytes": "hello"
+    },
+    {
+      "do": "write",
+      "name": 2,
+      "bytes": "hello"
+    },
+    {
+      "do": "close",
+      "name": 1
+    },
+    {
+      "do": "close",
+      "name": 2
+    },
+    {
+      "do": "verity",
+      "name": 2
+    },
+    {
+      "do": "verity",
+      "name": 1
+    },
+    {
+      "do": "chmod",
+      "name": 1
+    },
+    {
+      "do": "chmod",
+      "name": 2
+    },
+    {
+      "do": "fsync",
+      "name": 2
+    },
+    {
+      "do": "fsync",
+      "name": 1
+    },
+    {
+      "do": "link",
+      "name": 2,
+      "id": "hello",
+      "length": 5
+    },
+    {
+      "do": "link",
+      "name": 1,
+      "id": "hello",
+      "length": 5
+    },
+    {
+      "do": "fsyncDir"
+    },
+    {
+      "do": "unlink",
+      "name": 1
+    },
+    {
+      "do": "unlink",
+      "name": 2
+    }
+  ]
+}

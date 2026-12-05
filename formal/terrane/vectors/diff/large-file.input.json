@@ -1,0 +1,34 @@
+{
+ "old": {
+  "type": "dir",
+  "entries": [
+   {
+    "name": "blob",
+    "node": {
+     "type": "file",
+     "executable": false,
+     "size": 262144,
+     "content": {
+      "inline": "blake3:1111111111111111111111111111111111111111111111111111111111111111"
+     }
+    }
+   }
+  ]
+ },
+ "new": {
+  "type": "dir",
+  "entries": [
+   {
+    "name": "blob",
+    "node": {
+     "type": "file",
+     "executable": false,
+     "size": 262145,
+     "content": {
+      "chunked": "blake3:2222222222222222222222222222222222222222222222222222222222222222"
+     }
+    }
+   }
+  ]
+ }
+}

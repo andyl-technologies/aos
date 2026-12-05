@@ -256,6 +256,24 @@
       "//crates/crucible/crucible-store:package"
     ];
   };
+  terraneWorkspace = pkgs.mkAosBazelWorkspace {
+    root = ../..;
+    sourceDirectories = [
+      "tools/bazel/toolchains"
+      "tools/bazel/rules"
+      "formal/terrane/vectors"
+      "crates/linux/aos-linux-fsverity"
+      "crates/linux/aos-linux-project-quota"
+      "crates/linux/aos-linux-seccomp"
+      "crates/terrane"
+    ];
+    extraFiles = ["formal/terrane/BUILD.bazel"];
+    analysisTargets = [
+      "//crates/terrane:package"
+      "//crates/terrane/terrane-conformance:completeness_gate"
+      "//crates/terrane/terrane-host-ipc:unix_ipc"
+    ];
+  };
 in
   rec {
     toolchains = pkgs.aosBazelToolchains;
@@ -818,6 +836,83 @@ in
         mkdir -p "$out"
         cp ${crucible-cli-package}/nix-support/bazel-package.json "$out/cli-manifest.json"
         cp ${crucible-qemu-plugin-package}/nix-support/bazel-package.json "$out/plugin-manifest.json"
+      '';
+    terrane-tests = pkgs.mkAosBazelCheck {
+      pname = "aos-bazel-terrane-tests";
+      workspace = terraneWorkspace;
+      targets = [
+        "//crates/linux/aos-linux-fsverity:aos_linux_fsverity_test"
+        "//crates/linux/aos-linux-project-quota:aos_linux_project_quota_test"
+        "//crates/linux/aos-linux-seccomp:aos_linux_seccomp_test"
+        "//crates/terrane/terrane-authz:terrane_authz_test"
+        "//crates/terrane/terrane-cache-core:terrane_cache_core_test"
+        "//crates/terrane/terrane-cached:terrane_cached_test"
+        "//crates/terrane/terrane-cbor:terrane_cbor_test"
+        "//crates/terrane/terrane-checkout:terrane_checkout_test"
+        "//crates/terrane/terrane-cli:cli_e2e_test"
+        "//crates/terrane/terrane-cli:terrane_cli_test"
+        "//crates/terrane/terrane-config:terrane_config_test"
+        "//crates/terrane/terrane-conformance:terrane_conformance_test"
+        "//crates/terrane/terrane-conformance:pr3_vectors"
+        "//crates/terrane/terrane-conformance:pr4_vectors"
+        "//crates/terrane/terrane-conformance:pr5_vectors"
+        "//crates/terrane/terrane-conformance:pr6_vectors"
+        "//crates/terrane/terrane-conformance:pr7_vectors"
+        "//crates/terrane/terrane-conformance:pr8_vectors"
+        "//crates/terrane/terrane-conformance:pr9_vectors"
+        "//crates/terrane/terrane-conformance:pr10_vectors"
+        "//crates/terrane/terrane-conformance:completeness_gate"
+        "//crates/terrane/terrane-core:terrane_core_test"
+        "//crates/terrane/terrane-edge:terrane_edge_test"
+        "//crates/terrane/terrane-format:terrane_format_test"
+        "//crates/terrane/terrane-fuse:terrane_fuse_test"
+        "//crates/terrane/terrane-gc:terrane_gc_test"
+        "//crates/terrane/terrane-host-ipc:terrane_host_ipc_test"
+        "//crates/terrane/terrane-host-ipc:unix_ipc"
+        "//crates/terrane/terrane-host-model:terrane_host_model_test"
+        "//crates/terrane/terrane-index:terrane_index_test"
+        "//crates/terrane/terrane-jobs:terrane_jobs_test"
+        "//crates/terrane/terrane-mount:terrane_mount_test"
+        "//crates/terrane/terrane-nar:terrane_nar_test"
+        "//crates/terrane/terrane-pack:terrane_pack_test"
+        "//crates/terrane/terrane-procedure:terrane_procedure_test"
+        "//crates/terrane/terrane-publish:terrane_publish_test"
+        "//crates/terrane/terrane-seal:terrane_seal_test"
+        "//crates/terrane/terrane-store:terrane_store_test"
+        "//crates/terrane/terrane-surfaces:terrane_surfaces_test"
+        "//crates/terrane/terrane-tiers:terrane_tiers_test"
+        "//crates/terrane/terrane-trust:terrane_trust_test"
+        "//crates/terrane/terrane-wire:terrane_wire_test"
+        "//crates/terrane/terraned:gateway_http_test"
+        "//crates/terrane/terraned:terraned_test"
+      ];
+    };
+    terrane-build = pkgs.mkAosBazelBuild {
+      pname = "aos-bazel-terrane-build";
+      workspace = terraneWorkspace;
+      bazelFlags = ["-c" "opt"];
+      targets = ["//crates/terrane:package"];
+    };
+    terrane-package = pkgs.mkAosBazelPackage {
+      pname = "terrane";
+      version = "0.1.0";
+      build = terrane-build;
+      packageLabel = "//crates/terrane:package";
+      runtimeDeps = [pkgs.gcc-libs pkgs.zstd];
+    };
+    terrane =
+      pkgs.runCommand "aos-bazel-terrane-check" {
+        buildDeps = [terrane-tests terrane-package];
+      } ''
+        for bin in terrane-job terraned terrane-gc terrane-cached terrane-seal terrane-fuse; do
+          ${terrane-package}/bin/"$bin" --help > "$TMPDIR/$bin.help"
+          grep -Fq 'Usage:' "$TMPDIR/$bin.help"
+        done
+        rc=0
+        ${terrane-package}/bin/terrane not-a-command > "$TMPDIR/terrane.out" 2> "$TMPDIR/terrane.err" || rc=$?
+        test "$rc" -eq 2
+        mkdir -p "$out"
+        cp ${terrane-package}/nix-support/bazel-package.json "$out/manifest.json"
       '';
     static-and-ebpf-build = pkgs.mkAosBazelBuild {
       pname = "aos-bazel-static-and-ebpf-build";
@@ -1465,7 +1560,7 @@ in
         mkdir -p "$out"
         printf 'PASS\n' > "$out/result"
       '';
-    all = pkgs.runCommand "aos-bazel-checks" {buildDeps = [runtime unit disk-cache workspace-rust formats-and-boot cli-and-native activation-and-accache hub-and-web crucible cross-static-ebpf dev-parity local-reapi policy];} ''
+    all = pkgs.runCommand "aos-bazel-checks" {buildDeps = [runtime unit disk-cache workspace-rust formats-and-boot cli-and-native activation-and-accache hub-and-web crucible terrane cross-static-ebpf dev-parity local-reapi policy];} ''
       mkdir -p "$out"
       printf 'PASS\n' > "$out/result"
     '';

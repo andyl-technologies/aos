@@ -1,0 +1,24 @@
+{"readOnly":
+ {"fallback":
+  {"source": "terrane",
+   "options":
+   ["fd=7",
+    "rootmode=40000",
+    "user_id=991",
+    "group_id=990",
+    "default_permissions",
+    "allow_other"],
+   "fstype": "fuse.terrane",
+   "flags": ["ro", "nosuid", "nodev"],
+   "data":
+   "fd=7,rootmode=40000,user_id=991,group_id=990,default_permissions,allow_other"},
+  "config":
+  [{"value": "terrane", "string": "source"},
+   {"value": "terrane", "string": "subtype"},
+   {"value": "7", "string": "fd"},
+   {"value": "40000", "string": "rootmode"},
+   {"value": "991", "string": "user_id"},
+   {"value": "990", "string": "group_id"},
+   {"flag": "default_permissions"},
+   {"flag": "allow_other"},
+   {"flag": "ro"}]}}

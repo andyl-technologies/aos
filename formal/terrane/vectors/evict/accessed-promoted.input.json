@@ -1,0 +1,25 @@
+{
+  "capacity": 100,
+  "probation": [
+    {
+      "key": "a",
+      "size": 20,
+      "accessed": true
+    },
+    {
+      "key": "b",
+      "size": 20,
+      "accessed": false
+    }
+  ],
+  "main": [
+    {
+      "key": "m",
+      "size": 30,
+      "accessed": false
+    }
+  ],
+  "pinned": [],
+  "need": 20,
+  "limit": 8
+}

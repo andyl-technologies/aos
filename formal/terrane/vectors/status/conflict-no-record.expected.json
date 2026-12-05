@@ -1,0 +1,8 @@
+{"status": 412,
+ "retryAfter": null,
+ "location": null,
+ "error": "ESTALE",
+ "errno": 116,
+ "code": 6,
+ "body": "820680",
+ "advice": "reread"}

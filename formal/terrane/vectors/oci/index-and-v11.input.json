@@ -1,0 +1,132 @@
+{
+ "tree": {
+  "type": "dir",
+  "entries": []
+ },
+ "requests": [
+  {
+   "repo": "library/app",
+   "call": "putBlob",
+   "digest": "sha256:7a822ccae77597a100cf9fc3c978900e078ba56fd821da9860739c68232ea417",
+   "bytes": "{\"architecture\":\"amd64\"}"
+  },
+  {
+   "repo": "library/app",
+   "call": "putBlob",
+   "digest": "sha256:e9d326a28c1ed49efae7e1848c1a75724da2ddc498d883f242bdb8d3c0fd2fd7",
+   "bytes": "layer-amd64"
+  },
+  {
+   "repo": "library/app",
+   "call": "mountBlob",
+   "from": "other/app",
+   "digest": "sha256:829fe32b4135cf2b932d857f9cefc0a5d5f1eee12b4f6cecaf8c5032be7023f3"
+  },
+  {
+   "repo": "library/app",
+   "call": "putManifest",
+   "reference": {
+    "tag": "amd64"
+   },
+   "bytes": "{\"schemaVersion\":2,\"mediaType\":\"application/vnd.oci.image.manifest.v1+json\",\"config\":\"amd64\"}",
+   "mediaType": "application/vnd.oci.image.manifest.v1+json",
+   "refs": [
+    "sha256:7a822ccae77597a100cf9fc3c978900e078ba56fd821da9860739c68232ea417",
+    "sha256:e9d326a28c1ed49efae7e1848c1a75724da2ddc498d883f242bdb8d3c0fd2fd7"
+   ]
+  },
+  {
+   "repo": "library/app",
+   "call": "putManifest",
+   "reference": {
+    "tag": "bad-index"
+   },
+   "bytes": "{\"schemaVersion\":2,\"mediaType\":\"application/vnd.oci.image.index.v1+json\",\"manifests\":[\"amd64\"]}",
+   "mediaType": "application/vnd.oci.image.index.v1+json",
+   "refs": [],
+   "manifestRefs": [
+    "sha256:2d23d69e2c1145898a309439a7ea5c247c5564388e5ff9b45d1e9f92575ec27d",
+    "sha256:befd87af75a94a191c11922fc2a0445b9b4c89e105605adafc1df7f6a26ae068"
+   ]
+  },
+  {
+   "repo": "library/app",
+   "call": "putManifest",
+   "reference": {
+    "tag": "latest"
+   },
+   "bytes": "{\"schemaVersion\":2,\"mediaType\":\"application/vnd.oci.image.index.v1+json\",\"manifests\":[\"amd64\"]}",
+   "mediaType": "application/vnd.oci.image.index.v1+json",
+   "refs": [],
+   "manifestRefs": [
+    "sha256:2d23d69e2c1145898a309439a7ea5c247c5564388e5ff9b45d1e9f92575ec27d"
+   ]
+  },
+  {
+   "repo": "library/app",
+   "call": "headManifest",
+   "reference": {
+    "tag": "latest"
+   }
+  },
+  {
+   "repo": "library/app",
+   "call": "getManifest",
+   "reference": {
+    "tag": "latest"
+   }
+  },
+  {
+   "repo": "library/app",
+   "call": "deleteManifest",
+   "digest": "sha256:2d23d69e2c1145898a309439a7ea5c247c5564388e5ff9b45d1e9f92575ec27d"
+  },
+  {
+   "repo": "library/app",
+   "call": "putManifest",
+   "reference": {
+    "digest": "sha256:7b6b3e7f2180edb3de3423d5389ca748e111f2c6cb5c6e2ee474fab07a6aad15"
+   },
+   "bytes": "{\"schemaVersion\":2,\"artifactType\":\"application/vnd.example.sig\",\"subject\":\"amd64\"}",
+   "mediaType": "application/vnd.oci.artifact.manifest.v1+json",
+   "refs": [],
+   "subject": "sha256:2d23d69e2c1145898a309439a7ea5c247c5564388e5ff9b45d1e9f92575ec27d"
+  },
+  {
+   "repo": "library/app",
+   "call": "referrers",
+   "subject": "sha256:2d23d69e2c1145898a309439a7ea5c247c5564388e5ff9b45d1e9f92575ec27d"
+  },
+  {
+   "repo": "library/app",
+   "call": "deleteTag",
+   "tag": "amd64"
+  },
+  {
+   "repo": "library/app",
+   "call": "getManifest",
+   "reference": {
+    "digest": "sha256:2d23d69e2c1145898a309439a7ea5c247c5564388e5ff9b45d1e9f92575ec27d"
+   }
+  },
+  {
+   "repo": "library/app",
+   "call": "getManifest",
+   "reference": {
+    "digest": "not-a-digest"
+   }
+  },
+  {
+   "repo": "library/app",
+   "call": "headManifest",
+   "reference": {
+    "digest": "not-a-digest"
+   }
+  },
+  {
+   "repo": "library/app",
+   "call": "deleteManifest",
+   "digest": "not-a-digest"
+  }
+ ]
+}

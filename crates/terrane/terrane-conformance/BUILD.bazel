@@ -1,0 +1,102 @@
+load("@rules_rust//rust:defs.bzl", "rust_test")
+load("//tools/bazel/rules:compile.bzl", "rust_library")
+load("//tools/bazel/rules:crates.bzl", "aos_crates_deps")
+load("//tools/bazel/rules:rust_package.bzl", "aos_rust_package")
+load(
+    "//tools/bazel/rules:test.bzl",
+    "aos_rust_clippy",
+    "aos_rust_doc",
+    "aos_rust_doc_test",
+    "aos_rust_integration_test",
+)
+
+package(default_visibility = ["//visibility:public"])
+
+PACKAGE = aos_rust_package(
+    name = "terrane-conformance",
+    version = "0.1.0",
+    license_expression = "Apache-2.0",
+    license_domain = "apache-host",
+    description = "Terrane formal specification vector loader, JSON translators, and conformance suites",
+)
+
+CONFORMANCE_DEPS = [
+    "//crates/terrane/terrane-authz:terrane_authz",
+    "//crates/terrane/terrane-cache-core:terrane_cache_core",
+    "//crates/terrane/terrane-cbor:terrane_cbor",
+    "//crates/terrane/terrane-checkout:terrane_checkout",
+    "//crates/terrane/terrane-cli:terrane_cli",
+    "//crates/terrane/terrane-config:terrane_config",
+    "//crates/terrane/terrane-core:terrane_core",
+    "//crates/terrane/terrane-format:terrane_format",
+    "//crates/terrane/terrane-fuse:terrane_fuse",
+    "//crates/terrane/terrane-gc:terrane_gc",
+    "//crates/terrane/terrane-host-model:terrane_host_model",
+    "//crates/terrane/terrane-index:terrane_index",
+    "//crates/terrane/terrane-jobs:terrane_jobs",
+    "//crates/terrane/terrane-mount:terrane_mount",
+    "//crates/terrane/terrane-nar:terrane_nar",
+    "//crates/terrane/terrane-pack:terrane_pack",
+    "//crates/terrane/terrane-procedure:terrane_procedure",
+    "//crates/terrane/terrane-publish:terrane_publish",
+    "//crates/terrane/terrane-store:terrane_store",
+    "//crates/terrane/terrane-surfaces:terrane_surfaces",
+    "//crates/terrane/terrane-tiers:terrane_tiers",
+    "//crates/terrane/terrane-trust:terrane_trust",
+    "//crates/terrane/terrane-wire:terrane_wire",
+] + aos_crates_deps([
+    "serde",
+    "serde_json",
+    "thiserror",
+])
+
+rust_library(
+    name = "terrane_conformance",
+    crate_name = "terrane_conformance",
+    srcs = glob(["src/**/*.rs"]),
+    crate_root = "src/lib.rs",
+    lint_config = "//tools/bazel/rules:workspace_lints",
+    package = PACKAGE,
+    deps = CONFORMANCE_DEPS,
+)
+
+rust_test(
+    name = "terrane_conformance_test",
+    crate = ":terrane_conformance",
+)
+
+[
+    aos_rust_integration_test(
+        name = suite,
+        srcs = ["tests/{}.rs".format(suite)],
+        data = ["//formal/terrane:all_vectors"],
+        env = {"TERRANE_VECTORS_DIR": "formal/terrane/vectors"},
+        deps = [":terrane_conformance"] + CONFORMANCE_DEPS,
+    )
+    for suite in [
+        "pr3_vectors",
+        "pr4_vectors",
+        "pr5_vectors",
+        "pr6_vectors",
+        "pr7_vectors",
+        "pr8_vectors",
+        "pr9_vectors",
+        "pr10_vectors",
+        "completeness_gate",
+    ]
+]
+
+aos_rust_clippy(
+    name = "terrane_conformance_clippy",
+    deps = [":terrane_conformance"],
+)
+
+aos_rust_doc(
+    name = "terrane_conformance_doc",
+    crate = ":terrane_conformance",
+)
+
+aos_rust_doc_test(
+    name = "terrane_conformance_doc_test",
+    crate = ":terrane_conformance",
+)

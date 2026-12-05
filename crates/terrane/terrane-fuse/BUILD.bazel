@@ -1,0 +1,84 @@
+load("@rules_rust//rust:defs.bzl", "rust_test")
+load("//tools/bazel/rules:compile.bzl", "rust_binary", "rust_library")
+load("//tools/bazel/rules:crates.bzl", "aos_crates_deps")
+load("//tools/bazel/rules:rust_package.bzl", "aos_rust_package")
+load("//tools/bazel/rules:test.bzl", "aos_rust_clippy", "aos_rust_doc", "aos_rust_doc_test")
+
+package(default_visibility = ["//visibility:public"])
+
+PACKAGE = aos_rust_package(
+    name = "terrane-fuse",
+    version = "0.1.0",
+    license_expression = "Apache-2.0",
+    license_domain = "apache-host",
+    description = "Read-only Linux FUSE 7.40 server over validated Terrane structural indexes with refcounted passthrough",
+)
+
+LIB_SRCS = glob(
+    ["src/**/*.rs"],
+    exclude = ["src/main.rs"],
+)
+
+FUSE_DEPS = [
+    "//crates/linux/aos-linux-fsverity:aos_linux_fsverity",
+    "//crates/terrane/terrane-core:terrane_core",
+    "//crates/terrane/terrane-host-ipc:terrane_host_ipc",
+    "//crates/terrane/terrane-host-model:terrane_host_model",
+    "//crates/terrane/terrane-index:terrane_index",
+    "//crates/terrane/terrane-mount:terrane_mount",
+    "//crates/terrane/terrane-wire:terrane_wire",
+] + aos_crates_deps([
+    "libc",
+    "rustix",
+    "thiserror",
+    "tracing",
+])
+
+rust_library(
+    name = "terrane_fuse",
+    crate_name = "terrane_fuse",
+    srcs = LIB_SRCS,
+    crate_root = "src/lib.rs",
+    lint_config = "//tools/bazel/rules:workspace_lints",
+    package = PACKAGE,
+    deps = FUSE_DEPS,
+)
+
+rust_binary(
+    name = "terrane-fuse",
+    srcs = ["src/main.rs"],
+    crate_root = "src/main.rs",
+    lint_config = "//tools/bazel/rules:workspace_lints",
+    package = PACKAGE,
+    deps = [
+        ":terrane_fuse",
+    ] + FUSE_DEPS + aos_crates_deps([
+        "clap",
+    ]),
+)
+
+rust_test(
+    name = "terrane_fuse_test",
+    crate = ":terrane_fuse",
+    deps = aos_crates_deps([
+        "tempfile",
+    ]),
+)
+
+aos_rust_clippy(
+    name = "terrane_fuse_clippy",
+    deps = [
+        ":terrane-fuse",
+        ":terrane_fuse",
+    ],
+)
+
+aos_rust_doc(
+    name = "terrane_fuse_doc",
+    crate = ":terrane_fuse",
+)
+
+aos_rust_doc_test(
+    name = "terrane_fuse_doc_test",
+    crate = ":terrane_fuse",
+)

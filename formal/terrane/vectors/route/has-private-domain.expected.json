@@ -1,0 +1,3 @@
+{"route": {"route": "has", "domain": "private:secret"},
+ "required": {"verb": "read", "ref": null, "domain": "private:secret"},
+ "rendered": {"url": "/v1/private/secret/has", "method": "POST"}}

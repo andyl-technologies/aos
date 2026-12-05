@@ -1,0 +1,63 @@
+{
+  "limit": 20,
+  "grace": 5,
+  "ops": [
+    {
+      "do": "reserve",
+      "id": 1,
+      "amount": 3
+    },
+    {
+      "do": "admit",
+      "id": 1,
+      "key": "aaa",
+      "body": "aaa"
+    },
+    {
+      "do": "lease",
+      "id": 7,
+      "keys": [
+        "aaa"
+      ],
+      "expiry": 5
+    },
+    {
+      "do": "lease",
+      "id": 7,
+      "keys": [
+        "aaa"
+      ],
+      "expiry": 9
+    },
+    {
+      "do": "tick",
+      "now": 4
+    },
+    {
+      "do": "read",
+      "lease": 7,
+      "key": "aaa"
+    },
+    {
+      "do": "tick",
+      "now": 5
+    },
+    {
+      "do": "read",
+      "lease": 7,
+      "key": "aaa"
+    },
+    {
+      "do": "release",
+      "id": 7
+    },
+    {
+      "do": "retire",
+      "key": "aaa"
+    },
+    {
+      "do": "tick",
+      "now": 3
+    }
+  ]
+}

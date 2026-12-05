@@ -1,0 +1,44 @@
+{
+ "objects": [
+  {
+   "id": "commit-1",
+   "refs": [
+    "tree-1"
+   ]
+  },
+  {
+   "id": "tree-1",
+   "refs": [
+    "chunk-a",
+    "manifest-b"
+   ]
+  },
+  {
+   "id": "chunk-a",
+   "refs": [],
+   "data": true
+  },
+  {
+   "id": "manifest-b",
+   "refs": [
+    "chunk-b1",
+    "chunk-b2"
+   ]
+  },
+  {
+   "id": "chunk-b1",
+   "refs": [],
+   "data": true
+  },
+  {
+   "id": "chunk-b2",
+   "refs": [],
+   "data": true
+  }
+ ],
+ "present": [],
+ "ref": "heads/main",
+ "expect": null,
+ "commit": "commit-1",
+ "crash": 0
+}

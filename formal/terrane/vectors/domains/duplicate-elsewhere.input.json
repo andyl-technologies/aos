@@ -1,0 +1,116 @@
+{
+  "objects": [
+    {
+      "id": "c1",
+      "children": [
+        "t1"
+      ]
+    },
+    {
+      "id": "t1",
+      "children": [
+        "b1"
+      ]
+    },
+    {
+      "id": "c2",
+      "children": [
+        "t2",
+        "c1"
+      ]
+    },
+    {
+      "id": "t2",
+      "children": [
+        "b1",
+        "s1"
+      ]
+    }
+  ],
+  "store": [
+    {
+      "domain": "public",
+      "packs": [
+        {
+          "id": "p1",
+          "members": [
+            "c1",
+            "t1",
+            "b1"
+          ]
+        }
+      ],
+      "refs": [
+        {
+          "name": "heads/main",
+          "commit": "c1"
+        },
+        {
+          "name": "tags/v1",
+          "commit": "c1"
+        }
+      ]
+    },
+    {
+      "domain": "private:lab",
+      "packs": [
+        {
+          "id": "q1",
+          "members": [
+            "c2",
+            "t2"
+          ]
+        }
+      ],
+      "refs": [
+        {
+          "name": "heads/work",
+          "commit": "c2"
+        }
+      ]
+    },
+    {
+      "domain": "private:other",
+      "packs": [
+        {
+          "id": "r1",
+          "members": [
+            "s1",
+            "x9"
+          ]
+        }
+      ],
+      "refs": [
+        {
+          "name": "heads/x",
+          "commit": "x9"
+        }
+      ]
+    }
+  ],
+  "readable": [
+    "public",
+    "private:lab"
+  ],
+  "queries": [
+    {
+      "query": "has",
+      "domain": "private:lab",
+      "ids": [
+        "s1"
+      ]
+    },
+    {
+      "query": "has",
+      "domain": "public",
+      "ids": [
+        "s1"
+      ]
+    },
+    {
+      "query": "publish",
+      "domain": "private:lab",
+      "commit": "c2"
+    }
+  ]
+}

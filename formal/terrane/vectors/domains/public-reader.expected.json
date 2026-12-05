@@ -1,0 +1,14 @@
+{"answers":
+ [{"present": [true, false]},
+  {"present": [false, false]},
+  {"members": ["c1", "t1", "b1"]},
+  {"members": null},
+  {"url": {"pack": "p1", "domain": "public"}},
+  {"url": null},
+  {"commit": "c1"},
+  {"commit": null},
+  {"refs": [{"name": "heads/main", "commit": "c1"}]},
+  {"refs": []},
+  {"accepted": true},
+  {"accepted": false},
+  {"accepted": false}]}

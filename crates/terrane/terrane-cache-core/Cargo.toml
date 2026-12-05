@@ -1,0 +1,16 @@
+[package]
+name = "terrane-cache-core"
+version = "0.1.0"
+edition = "2024"
+license.workspace = true
+publish = false
+description = "Shared cache tree layout, side-file retention tracking, rebase-safe history cuts, and CAS write coalescing for Terrane"
+
+[dependencies]
+terrane-core.workspace = true
+terrane-format.workspace = true
+terrane-mount.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true

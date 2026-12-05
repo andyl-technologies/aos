@@ -1,0 +1,17 @@
+[package]
+name = "terrane-core"
+version = "0.1.0"
+edition = "2024"
+license.workspace = true
+publish = false
+description = "Portable core data models, hashing, chunking, tree algebra, history, and ref rules for Terrane"
+
+[dependencies]
+blake3.workspace = true
+hex.workspace = true
+sha2.workspace = true
+terrane-cbor.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true

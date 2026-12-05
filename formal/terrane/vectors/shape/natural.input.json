@@ -1,0 +1,55 @@
+{
+ "limit": 4,
+ "naturalLevels": 2,
+ "items": [
+  {
+   "name": "a",
+   "boundary": []
+  },
+  {
+   "name": "b",
+   "boundary": [
+    true
+   ]
+  },
+  {
+   "name": "c",
+   "boundary": []
+  },
+  {
+   "name": "d",
+   "boundary": []
+  },
+  {
+   "name": "e",
+   "boundary": [
+    true,
+    true
+   ]
+  },
+  {
+   "name": "f",
+   "boundary": [
+    true
+   ]
+  },
+  {
+   "name": "g",
+   "boundary": []
+  },
+  {
+   "name": "h",
+   "boundary": []
+  },
+  {
+   "name": "i",
+   "boundary": []
+  },
+  {
+   "name": "j",
+   "boundary": [
+    true
+   ]
+  }
+ ]
+}

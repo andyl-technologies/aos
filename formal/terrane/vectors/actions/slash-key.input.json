@@ -1,0 +1,57 @@
+{
+ "tree": {
+  "type": "dir",
+  "entries": []
+ },
+ "added": [],
+ "requests": [
+  {
+   "call": "path",
+   "version": "1078e28d21ca8aa07926f3376648a7225fd027fd8c5ac5b2567f1d48005b4505",
+   "key": "refs/heads/main/deps"
+  },
+  {
+   "call": "save",
+   "version": "1078e28d21ca8aa07926f3376648a7225fd027fd8c5ac5b2567f1d48005b4505",
+   "key": "refs/heads/main/deps",
+   "chunks": [
+    "arch",
+    "ive"
+   ],
+   "size": 7,
+   "time": 10
+  },
+  {
+   "call": "lookup",
+   "version": "1078e28d21ca8aa07926f3376648a7225fd027fd8c5ac5b2567f1d48005b4505",
+   "key": "refs/heads/main/deps",
+   "restoreKeys": []
+  },
+  {
+   "call": "lookup",
+   "version": "1078e28d21ca8aa07926f3376648a7225fd027fd8c5ac5b2567f1d48005b4505",
+   "key": "refs/heads/other",
+   "restoreKeys": [
+    "refs/heads/"
+   ]
+  },
+  {
+   "call": "lookup",
+   "version": "1078e28d21ca8aa07926f3376648a7225fd027fd8c5ac5b2567f1d48005b4505",
+   "key": "refs",
+   "restoreKeys": [
+    "refs%2f"
+   ]
+  },
+  {
+   "call": "save",
+   "version": "1078e28d21ca8aa07926f3376648a7225fd027fd8c5ac5b2567f1d48005b4505",
+   "key": "refs/heads/main/deps",
+   "chunks": [
+    "second"
+   ],
+   "size": 6,
+   "time": 11
+  }
+ ]
+}

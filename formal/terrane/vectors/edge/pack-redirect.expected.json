@@ -1,0 +1,7 @@
+{"status": 307,
+ "outcome": "redirect",
+ "detail":
+ {"location":
+  "https://bucket.invalid/public/packs/19/19994ef9fb4ef943873d21b3686a61681b05e04e97d29292f7c60cd5f43464b5-00000000000000000000000000000000.pack?expires=1900"},
+ "bytes": "",
+ "body": null}

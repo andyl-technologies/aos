@@ -1,0 +1,5 @@
+{"result": "68690a",
+ "home": [],
+ "caches":
+ [{"writable": true, "blobs": [{"id": "0068690a", "bytes": "68690a"}]},
+  {"writable": false, "blobs": [{"id": "0068690a", "bytes": "68690a"}]}]}

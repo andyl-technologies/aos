@@ -1,0 +1,8 @@
+{"edits":
+ [{"put": "d", "node": {"file": {"text": "flat", "executable": false}}},
+  {"put": "b", "node": {"symlink": "a"}}],
+ "committed":
+ {"dir":
+  {"d": {"file": {"text": "flat", "executable": false}},
+   "b": {"symlink": "a"},
+   "a": {"file": {"text": "alpha", "executable": false}}}}}

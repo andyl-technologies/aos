@@ -1,0 +1,49 @@
+{
+ "surface": "reapi",
+ "tree": {
+  "type": "dir",
+  "entries": [
+   {
+    "name": ".terrane",
+    "node": {
+     "type": "dir",
+     "entries": [
+      {
+       "name": "used",
+       "node": {
+        "type": "file",
+        "contents": "u 12345\n"
+       }
+      }
+     ]
+    }
+   },
+   {
+    "name": "cas",
+    "node": {
+     "type": "dir",
+     "entries": [
+      {
+       "name": "sha256",
+       "node": {
+        "type": "dir",
+        "entries": [
+         {
+          "name": "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824",
+          "node": {
+           "type": "file",
+           "contents": "hello"
+          }
+         }
+        ]
+       }
+      }
+     ]
+    }
+   }
+  ]
+ },
+ "added": [],
+ "age": 100,
+ "now": 1000
+}

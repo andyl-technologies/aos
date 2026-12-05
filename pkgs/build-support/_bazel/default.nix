@@ -329,6 +329,14 @@
       "registry/aos-registry-web"
       "release/aos-assessment"
       "release/aos-release-format"
+      "terrane/terrane-authz"
+      "terrane/terrane-cbor"
+      "terrane/terrane-core"
+      "terrane/terrane-edge"
+      "terrane/terrane-format"
+      "terrane/terrane-pack"
+      "terrane/terrane-trust"
+      "terrane/terrane-wire"
     ];
   };
   accacheDeps = import ../../tools/_accache-deps.nix {
@@ -385,8 +393,9 @@
   };
   mkAosBazelCheck = arguments: mkAosBazelBuild (arguments // {command = "test";});
   defaultWorkspaceSources = {
-    sourceDirectories = ["api/proto" "crates" "tests/crucible/fixtures" "tools/bazel"];
+    sourceDirectories = ["api/proto" "crates" "formal/terrane/vectors" "tests/crucible/fixtures" "tools/bazel"];
     extraFiles = [
+      "formal/terrane/BUILD.bazel"
       "pkgs/security/BUILD.bazel"
       "pkgs/security/aos-ebpf-lsm-policy.bpf.c"
       "pkgs/security/aos-ebpf-lsm-policy.c"

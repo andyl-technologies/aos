@@ -1,0 +1,94 @@
+{
+  "config": {
+    "issuers": [
+      "issuer-1"
+    ],
+    "info": "store 6f1c format 1"
+  },
+  "objects": [
+    {
+      "id": "blake3:c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1",
+      "children": [
+        "blake3:d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1"
+      ]
+    },
+    {
+      "id": "blake3:c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2",
+      "children": [
+        "blake3:d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2"
+      ]
+    }
+  ],
+  "store": [
+    {
+      "domain": "public",
+      "packs": [
+        {
+          "id": "blake3:19994ef9fb4ef943873d21b3686a61681b05e04e97d29292f7c60cd5f43464b5",
+          "index": "54524e504b49445819994ef9fb4ef943873d21b3686a61681b05e04e97d29292f7c60cd5f43464b500c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c100080000000000000000d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1002e00000000000000"
+        },
+        {
+          "id": "blake3:dcf786fc4ec69b557b9cd3037b238a84129854101f9103e0096e777a0b80788b",
+          "index": "54524e504b494458dcf786fc4ec69b557b9cd3037b238a84129854101f9103e0096e777a0b80788b00c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c200080000000000000000d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2002e00000000000000"
+        }
+      ],
+      "refs": [
+        {
+          "name": "heads/main",
+          "record": {
+            "target": "blake3:c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1",
+            "seq": 3,
+            "epoch": 0
+          }
+        }
+      ]
+    },
+    {
+      "domain": "private:secret",
+      "packs": [
+        {
+          "id": "blake3:9e169ffc8ded4de7d9e567b11b71b01eefbf73fc1363d849fd4aa39595633e29",
+          "index": "54524e504b4944589e169ffc8ded4de7d9e567b11b71b01eefbf73fc1363d849fd4aa39595633e2900eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee000800000000000000"
+        }
+      ]
+    }
+  ],
+  "now": 1000,
+  "request": {
+    "method": "PUT",
+    "url": "/v1/public/refs/heads/main",
+    "ifMatch": "\"2\"",
+    "body": {
+      "record": {
+        "target": "blake3:c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2",
+        "seq": 3,
+        "epoch": 0
+      }
+    },
+    "token": {
+      "subject": "team-build",
+      "expiry": 100000,
+      "holder": "team-key",
+      "grants": [
+        {
+          "domain": "public",
+          "pattern": "heads/**",
+          "verbs": [
+            "commit",
+            "fork"
+          ]
+        }
+      ],
+      "signature": {
+        "key": "issuer-1"
+      }
+    },
+    "proof": {
+      "timestamp": 1000,
+      "nonce": "n-1",
+      "signature": {
+        "key": "team-key"
+      }
+    }
+  }
+}

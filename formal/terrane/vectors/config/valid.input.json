@@ -1,0 +1,57 @@
+{
+ "tiers": [
+  {
+   "kind": "directory",
+   "location": "file:///var/lib/terrane/store",
+   "home": false
+  },
+  {
+   "kind": "bucket",
+   "location": "s3://terrane-home/store",
+   "home": true
+  }
+ ],
+ "issuers": [
+  "0101010101010101010101010101010101010101010101010101010101010101"
+ ],
+ "cache": {
+  "directory": "/var/cache/terrane",
+  "limit": 68719476736,
+  "grace": 600
+ },
+ "exposures": [
+  {
+   "view": "heads/main",
+   "surface": "mount",
+   "endpoint": "/srv/main",
+   "reader": "following",
+   "writer": null,
+   "tokenFile": "/etc/terrane/mount.token"
+  },
+  {
+   "view": "heads/nix",
+   "surface": "nix",
+   "endpoint": "127.0.0.1:8080",
+   "reader": "following",
+   "writer": "manual",
+   "tokenFile": "/etc/terrane/nix.token"
+  },
+  {
+   "view": "heads/reapi",
+   "surface": "reapi",
+   "endpoint": "127.0.0.1:8980",
+   "reader": "following",
+   "writer": "manual",
+   "tokenFile": "/etc/terrane/reapi.token",
+   "retention": 2592000
+  }
+ ],
+ "timing": {
+  "window": 21600,
+  "grace": 86400,
+  "delay": 28800,
+  "skew": 300,
+  "listLag": 3600
+ },
+ "stagingAge": 3600
+}

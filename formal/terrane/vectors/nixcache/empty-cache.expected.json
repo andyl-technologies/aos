@@ -1,0 +1,13 @@
+{"tree": {"dir": {}},
+ "staged": {"nars": [], "narinfos": []},
+ "responses":
+ [{"verb": "read",
+   "status": 200,
+   "result": "ok",
+   "body": "StoreDir: /nix/store\nWantMassQuery: 1\nPriority: 40\n"},
+  {"verb": "read", "status": 200, "result": "present"},
+  {"verb": "read", "status": 404, "result": "absent"},
+  {"verb": "read", "status": 404, "result": "absent"},
+  {"verb": null, "status": 404, "result": "absent"},
+  {"verb": null, "status": 405, "result": "unsupported"},
+  {"verb": "commit", "status": 404, "result": "refused", "error": "absent"}]}

@@ -1,0 +1,11 @@
+{"tree":
+ "blake3:1111111111111111111111111111111111111111111111111111111111111111",
+ "token":
+ "blake3:7777777777777777777777777777777777777777777777777777777777777777",
+ "time": 1700000000,
+ "signer": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+ "signature":
+ "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+ "parents": [],
+ "message": "first",
+ "author": "alice"}

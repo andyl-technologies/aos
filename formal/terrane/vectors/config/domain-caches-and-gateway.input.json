@@ -1,0 +1,47 @@
+{
+ "tiers": [
+  {
+   "kind": "bucket",
+   "location": "s3://terrane-home/store",
+   "home": true
+  }
+ ],
+ "issuers": [
+  "0101010101010101010101010101010101010101010101010101010101010101"
+ ],
+ "cache": null,
+ "caches": [
+  {
+   "domain": "public",
+   "directory": "/var/cache/terrane/public",
+   "projectId": 1001,
+   "limit": 34359738368,
+   "grace": 600
+  },
+  {
+   "domain": "team",
+   "directory": "/var/cache/terrane/team",
+   "projectId": 1002,
+   "limit": 17179869184,
+   "grace": 600
+  }
+ ],
+ "exposures": [
+  {
+   "view": "heads/main",
+   "domain": "team",
+   "surface": "mount",
+   "endpoint": "/srv/team",
+   "reader": "following",
+   "writer": null,
+   "tokenFile": "/etc/terrane/team.token"
+  }
+ ],
+ "gateway": {
+  "address": "0.0.0.0:8443",
+  "tlsCert": "/etc/terrane/tls.crt",
+  "tlsKey": "/etc/terrane/tls.key",
+  "maxPack": 134217728
+ },
+ "ipcDir": "/run/terrane"
+}

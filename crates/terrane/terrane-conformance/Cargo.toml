@@ -1,0 +1,38 @@
+[package]
+name = "terrane-conformance"
+version = "0.1.0"
+edition = "2024"
+license.workspace = true
+publish = false
+description = "Terrane formal specification vector loader, JSON translators, and conformance suites"
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+terrane-authz.workspace = true
+terrane-cache-core.workspace = true
+terrane-cbor.workspace = true
+terrane-checkout.workspace = true
+terrane-cli.workspace = true
+terrane-config.workspace = true
+terrane-core.workspace = true
+terrane-format.workspace = true
+terrane-fuse.workspace = true
+terrane-gc.workspace = true
+terrane-host-model.workspace = true
+terrane-index.workspace = true
+terrane-jobs.workspace = true
+terrane-mount.workspace = true
+terrane-nar.workspace = true
+terrane-pack.workspace = true
+terrane-procedure.workspace = true
+terrane-publish.workspace = true
+terrane-store.workspace = true
+terrane-surfaces.workspace = true
+terrane-tiers.workspace = true
+terrane-trust.workspace = true
+terrane-wire.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true
