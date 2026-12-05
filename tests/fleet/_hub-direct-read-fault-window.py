@@ -15,8 +15,8 @@ import re
 import time
 
 
-# The hub-hybrid fleet Worker installs one eight-request provider policy.
-HYBRID_PROVIDER_REQUESTS = 8
+# The hub-hybrid fleet Worker installs one four-request provider policy.
+HYBRID_PROVIDER_REQUESTS = 4
 
 
 def revision_worker_configuration(original, fixture):
@@ -86,8 +86,13 @@ def require_revision_source_abi(current_source, alternate_source, purpose):
         suffix = b"\n// This source snapshot belongs to the fleet revision-refusal fixture.\n"
         original_names = {str(path.relative_to(current)) for path in current.rglob("*")
             if path.is_file() or path.is_symlink()}
+        # pkgs.runCommand inherits stdenv's target-platform-metadata marker in
+        # nix-support/aos-target-platform; ignore only that marker when absent
+        # from the builtins.path source tree.
         alternate_names = {str(path.relative_to(alternate)) for path in alternate.rglob("*")
             if path.is_file() or path.is_symlink()}
+        if "nix-support/aos-target-platform" not in original_names:
+            alternate_names.discard("nix-support/aos-target-platform")
         if original_names != alternate_names:
             raise ValueError("Comment revision changed its source file set")
         for name in original_names:
