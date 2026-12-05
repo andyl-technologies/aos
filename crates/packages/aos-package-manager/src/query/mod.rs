@@ -31,9 +31,7 @@ use aos_deployment_format::inventory::InstalledPackageRecord;
 use aos_registry_client::types::ProfileScope;
 use aos_registry_format::consumer::{NativeArtifactMeta, PackageMeta};
 
-// ---------------------------------------------------------------------------
 // Search
-// ---------------------------------------------------------------------------
 
 /// Search package names and descriptions across all registries.
 ///
@@ -204,9 +202,7 @@ fn installed_description(
         .unwrap_or_else(|| "installed package unavailable in registry".to_string())
 }
 
-// ---------------------------------------------------------------------------
 // Show
-// ---------------------------------------------------------------------------
 
 /// Display detailed information about a package.
 ///
@@ -538,15 +534,11 @@ fn find_installed_package<'a>(
             return false;
         };
         apm.name == package
-            && registry_filter
-                .map(|filter| apm.registry == filter)
-                .unwrap_or(true)
+            && registry_filter.is_none_or(|filter| apm.registry == filter)
     })
 }
 
-// ---------------------------------------------------------------------------
 // List
-// ---------------------------------------------------------------------------
 
 
 mod list;

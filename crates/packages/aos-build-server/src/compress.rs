@@ -231,6 +231,12 @@ impl Stream for ManagedNarStream {
     }
 }
 
+/// Streams a `nix-store --dump` NAR for `store_path` with the requested `compression`.
+///
+/// # Errors
+///
+/// Returns an error if spawning `nix-store` or the compressor subprocess fails,
+/// or if child standard I/O pipes cannot be attached.
 pub async fn nar_stream(store_path: &str, compression: Compression) -> Result<Body> {
     match compression {
         Compression::None => {

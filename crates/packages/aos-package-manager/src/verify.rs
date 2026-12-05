@@ -42,9 +42,7 @@ use crate::download::DownloadResult;
 use aos_registry_client::registry::store::{NarBytes, TrustContext};
 use aos_registry_client::registry::store_path_hash;
 
-// ---------------------------------------------------------------------------
 // SHA-256 computation
-// ---------------------------------------------------------------------------
 
 use aos_nar::verify::sha256_hashes_equal;
 
@@ -113,9 +111,7 @@ fn package_verification_error(error: anyhow::Error) -> anyhow::Error {
 
 const HASH_BUF_SIZE: usize = 64 * 1024;
 
-// ---------------------------------------------------------------------------
 // Layer 4c: blessed-content verification against the store/ graph
-// ---------------------------------------------------------------------------
 
 /// Format a blessed NAR set for diagnostics.
 fn describe_blessed(blessed: &[NarBytes]) -> String {
@@ -255,9 +251,7 @@ pub fn verify_downloads(
     Ok(())
 }
 
-// ---------------------------------------------------------------------------
 // Layer 5: store path verification
-// ---------------------------------------------------------------------------
 
 /// Verify the store path after import (Layer 5).
 ///
@@ -282,9 +276,7 @@ pub fn verify_store_path(actual: &str, expected: &str) -> Result<()> {
     Ok(())
 }
 
-// ---------------------------------------------------------------------------
 // Post-install verification
-// ---------------------------------------------------------------------------
 
 /// Compute the NAR hash for a store path by streaming `nix-store --dump`.
 ///
@@ -364,10 +356,6 @@ pub async fn verify_installed_blessed(store_path: &str, blessed: &[NarBytes]) ->
     }
     .into())
 }
-
-// ---------------------------------------------------------------------------
-// Tests
-// ---------------------------------------------------------------------------
 
 #[cfg(test)]
 mod tests {

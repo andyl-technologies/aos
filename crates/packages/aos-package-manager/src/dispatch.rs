@@ -497,9 +497,7 @@ pub async fn run(
 }
 
 
-// ---------------------------------------------------------------------------
 // Registry subcommands
-// ---------------------------------------------------------------------------
 
 /// Dispatches an `apm registry` consumer command through `aos-registry-client`.
 async fn run_apm_registry(
@@ -559,7 +557,7 @@ async fn run_apm_registry(
                 printer.kv("Status", status);
                 printer.kv("Transport", &summary.transport);
                 printer.kv("Tracking", &summary.tracking);
-                printer.kv("Packages", &format!("{}", summary.packages));
+                printer.kv("Packages", &summary.packages.to_string());
                 if summary.last_update.is_some() || summary.last_commit.is_some() {
                     if let Some(ref ts) = summary.last_update {
                         printer.kv("Last update", ts);

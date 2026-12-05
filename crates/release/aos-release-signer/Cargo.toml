@@ -1,7 +1,7 @@
 [package]
 name = "aos-release-signer"
 version = "0.1.0"
-edition = "2024"
+edition.workspace = true
 license.workspace = true
 description = "File-backed release signing adapter for the aos maintain release signer-exchange protocol"
 

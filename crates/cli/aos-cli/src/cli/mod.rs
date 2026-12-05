@@ -143,7 +143,6 @@ pub enum ApmCommand {
 
 impl ApmCommand {
     /// Returns whether the command belongs to the private on-host runtime.
-    #[allow(dead_code)]
     pub fn is_runtime_internal(&self) -> bool {
         match self {
             Self::Package(command) => command.is_runtime_internal(),

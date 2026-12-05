@@ -140,9 +140,7 @@ enum AcquireOutcome {
     Acquired(AcquiredInstall),
 }
 
-// ---------------------------------------------------------------------------
 // Public API
-// ---------------------------------------------------------------------------
 
 /// Run `apm install <packages>`.
 ///
@@ -208,7 +206,7 @@ async fn plan_install(
         return Ok(InstallPlanOutcome::EarlyReturn);
     }
 
-    // Step 1: Load registries from cache.
+    // Load registries from cache.
     printer.step(1, 7, "Loading registries...");
     let registries = load_registries(config)?;
 
@@ -226,7 +224,7 @@ async fn plan_install(
         ensure_reinstall_targets_installed(packages, &installed)?;
     }
 
-    // Step 2: Resolve closures for all requested packages.
+    // Resolve closures for all requested packages.
     printer.step(2, 7, "Resolving dependencies...");
     let mut closures = resolve_install_closures(
         &registries,
@@ -831,9 +829,7 @@ async fn commit_install(
     Ok(())
 }
 
-// ---------------------------------------------------------------------------
 // Helper functions
-// ---------------------------------------------------------------------------
 
 /// Build the machine-readable result object emitted in JSON output mode:
 /// action/status, the requested roots, the deduplicated closure, and
@@ -1451,8 +1447,7 @@ fn requested_closures_already_installed(
     closures.iter().all(|closure| {
         let root_hash = store_path_hash(&closure.root.store_path);
         let root_explicit = installed_apm_for_hash(installed, root_hash)
-            .map(|apm| apm.explicit)
-            .unwrap_or(false);
+            .is_some_and(|apm| apm.explicit);
 
         root_explicit
             && closure.closure.iter().all(|meta| {

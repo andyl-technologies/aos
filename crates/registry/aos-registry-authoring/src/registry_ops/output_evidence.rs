@@ -551,7 +551,7 @@ store_path = "/nix/store/22222222222222222222222222222222-example-tools"
             &["packages", "store", "provenance", "transparency"],
         )
         .unwrap();
-        super::super::provenance::staged::validate_staged_package_provenance_transparency_log(
+        super::super::provenance::staged::validate_staged_transparency_log(
             directory.path(),
         )
         .unwrap();
@@ -563,7 +563,7 @@ store_path = "/nix/store/22222222222222222222222222222222-example-tools"
         fs::write(&catalog_path, toml::to_string_pretty(&document).unwrap()).unwrap();
         stage_paths(directory.path(), &["packages"]).unwrap();
         assert!(
-            super::super::provenance::staged::validate_staged_package_provenance_transparency_log(
+            super::super::provenance::staged::validate_staged_transparency_log(
                 directory.path()
             )
             .is_err()
@@ -580,7 +580,7 @@ store_path = "/nix/store/22222222222222222222222222222222-example-tools"
         fs::write(&catalog_path, toml::to_string_pretty(&document).unwrap()).unwrap();
         stage_paths(directory.path(), &["packages"]).unwrap();
         assert!(
-            super::super::provenance::staged::validate_staged_package_provenance_transparency_log(
+            super::super::provenance::staged::validate_staged_transparency_log(
                 directory.path()
             )
             .is_err()

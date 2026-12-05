@@ -2,6 +2,14 @@
 
 use super::*;
 
+/// Extracts golden package measurement entries from registry package metadata.
+///
+/// Packages without both an attestation measurement and a root digest/hash are
+/// omitted from the returned catalog.
+///
+/// # Errors
+///
+/// Currently infallible; returns `Result` for symmetry with catalog normalizers.
 pub fn package_measurement_catalog_from_package_meta(
     catalog: &[PackageMeta],
 ) -> Result<Vec<PackageMeasurementCatalogEntry>> {

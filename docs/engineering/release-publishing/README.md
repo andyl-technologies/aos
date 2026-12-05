@@ -99,7 +99,7 @@ so a captured journal can be checked offline.
 |---|---|---|
 | Release contracts | `crates/release/aos-release-format` | Pure, I/O-free schemas and verification: canonical JSON and typed digests, the platform matrix, plans and destinations, manifests, evidence, qualification contract and admission, fitness, profile overrides, signing requests, journal, receipts, and TUF metadata. Shared by the producer, the Hub, native clients, Workers, and offline verifiers. |
 | Coordinator | `crates/release/aos-release-coordinator` | Effectful coordination: bounded capture of untrusted inputs, publication layouts, anonymous read-back, durable journal output, operator configuration and credentials, and the external signing process protocol. |
-| CLI | `aos maintain release` (`crates/cli/aos-cli/src/commands/release/`) | Porcelain and step commands that drive the coordinator. |
+| Release engine | `aos maintain release` (`crates/release/aos-release-engine/src/`) | Workflow and step commands that drive the coordinator. |
 | Signer adapter | `crates/release/aos-release-signer` | File-backed `sign-exchange-v1` executable for deployments whose keys live in operator-owned files rather than an HSM. |
 | Image finalizer | `crates/release/aos-image-finalizer` | Assembles and signs UKIs, recovery bundles, verity, and disk encodings through the external signer. |
 | Qualification contract | `qualification/` | The Nix-evaluated destinations, profiles, and fitness requirements embedded in every plan. |

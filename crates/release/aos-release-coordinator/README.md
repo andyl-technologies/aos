@@ -11,7 +11,7 @@ custody behind its external process protocol.
 | `config` | Maintainer configuration decoding and policy checks |
 | `credentials` | File and systemd credential resolution |
 | `journal` | Verified transitions and durable output publication |
-| `projection` | Release bundle to consumer-facing surface layout |
+| `surface_layout` | Release bundle to consumer-facing surface layout |
 | `registry_entries` | Frozen build outputs and source evidence to publication entries |
 | `readback` | Anonymous identity, content, size, and HTTP range verification |
 | `signer` | Bounded external signing exchanges and independent verification |

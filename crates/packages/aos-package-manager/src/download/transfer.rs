@@ -80,9 +80,7 @@ pub(super) async fn cached_download_result(
     }))
 }
 
-// ---------------------------------------------------------------------------
 // Parallel download engine
-// ---------------------------------------------------------------------------
 
 /// Create a default `TransferEngine` suitable for NAR downloads.
 pub fn default_engine() -> TransferEngine {
@@ -181,9 +179,7 @@ pub async fn download_nars_with_engine(
     Ok(results)
 }
 
-// ---------------------------------------------------------------------------
 // Helpers
-// ---------------------------------------------------------------------------
 
 /// Generates an injective cache filename from a canonical SHA-256 digest.
 pub(super) fn nar_cache_filename(nar_hash: &str) -> Result<String> {
@@ -209,9 +205,7 @@ pub(super) fn short_label(store_path: &str) -> String {
         .unwrap_or_else(|| store_path.to_string())
 }
 
-// ---------------------------------------------------------------------------
 // Tests
-// ---------------------------------------------------------------------------
 
 
 /// Download a single NAR file with progress reporting and hash verification.

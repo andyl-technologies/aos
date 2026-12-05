@@ -42,7 +42,7 @@ maintains that roster through rotation and revocation workflows.
 ## 2. `registry.toml` — registry-level config (root of the tree)
 
 The git-repo-**root** `registry.toml` is parsed as `RegistryRootConfig`
-(`crates/registry/aos-registry-format/src/manifest.rs`), read by
+(`crates/registry/aos-registry-format/src/manifest/root.rs`), read by
 `read_registry_toml`
 (`crates/registry/aos-registry-client/src/registry/mirrors.rs`) and written
 with a default during `apr create`.
@@ -189,7 +189,7 @@ Sharded one subdirectory per first letter of the package name (`first_letter`,
 `registry_ops/metadata.rs`; parsed and walked by
 `crates/registry/aos-registry-client/src/registry/parse.rs`). The on-disk shape
 is the **nested** `PackageToml`
-(`crates/registry/aos-registry-format/src/manifest.rs`); the consumer flattens
+(`crates/registry/aos-registry-format/src/manifest/mod.rs`); the consumer flattens
 it into `PackageMeta` (`consumer.rs` in the same crate) in memory.
 
 ```toml

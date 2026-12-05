@@ -352,16 +352,14 @@ pub(super) async fn cancel_upload(
                 ),
             ) => response,
         };
-        let response = match response {
-            Ok(response) => response?,
-            Err(_) => {
-                retry_delay =
-                    wait_for_upload_cancellation_retry(deadline, retry_delay, cancellation)
-                        .await
-                        .context("last upload cancellation attempt timed out")?;
-                continue;
-            }
+        let Ok(response) = response else {
+            retry_delay =
+                wait_for_upload_cancellation_retry(deadline, retry_delay, cancellation)
+                    .await
+                    .context("last upload cancellation attempt timed out")?;
+            continue;
         };
+        let response = response?;
         if response.status() != StatusCode::SERVICE_UNAVAILABLE {
             return check_response(
                 &response,

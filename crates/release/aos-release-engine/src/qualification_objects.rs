@@ -23,7 +23,7 @@ use aos_release_format::signing::TrustedEd25519Key;
 use url::Url;
 
 use super::capture;
-use aos_release_coordinator::projection::Projection;
+use aos_release_coordinator::surface_layout::SurfaceLayout;
 
 /// Control object id of the signed manifest envelope in executor requests.
 const MANIFEST_ENVELOPE_ID: &str = "control/release-manifest-envelope";
@@ -43,7 +43,7 @@ pub(super) struct RetainedPredecessor {
 /// surface), so executors download exactly what consumers see.
 pub(super) fn public_objects(
     base: &Url,
-    projection: &Projection,
+    projection: &SurfaceLayout,
     manifest: &ManifestEnvelopeV1,
     manifest_bytes: &[u8],
     subjects: &[String],

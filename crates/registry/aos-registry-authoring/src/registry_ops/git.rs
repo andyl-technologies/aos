@@ -15,9 +15,8 @@ pub(in crate::registry_ops) use ops::{
 use crate::registry::objectstore;
 use crate::registry_ops::images::receipts::persist_image_publication_receipt;
 use crate::registry_ops::provenance::staged::{
-    staged_package_provenance_transparency_validation_needed,
-    validate_staged_package_provenance_transparency_log,
-    validate_staged_package_toml_provenance_requirements,
+    staged_transparency_validation_needed, validate_staged_toml_requirements,
+    validate_staged_transparency_log,
 };
 use crate::registry_ops::publish::RegistryPublishLock;
 use anyhow::{Context, Result, bail};
@@ -138,9 +137,9 @@ pub(in crate::registry_ops) fn commit_staged_registry(
     signing_key: Option<&str>,
 ) -> Result<()> {
     let _commit_lock = RegistryPublishLock::acquire_or_join_current_process(dir)?;
-    validate_staged_package_toml_provenance_requirements(dir)?;
-    if staged_package_provenance_transparency_validation_needed(dir)? {
-        validate_staged_package_provenance_transparency_log(dir)?;
+    validate_staged_toml_requirements(dir)?;
+    if staged_transparency_validation_needed(dir)? {
+        validate_staged_transparency_log(dir)?;
     }
 
     match signing_key {
@@ -155,9 +154,9 @@ pub(in crate::registry_ops) fn commit_staged_registry(
 /// Applies the deep staged-index checks shared by legacy APR commits and the
 /// canonical isolated release transaction.
 pub(crate) fn validate_canonical_release_registry_index(dir: &Path) -> Result<()> {
-    validate_staged_package_toml_provenance_requirements(dir)?;
-    if staged_package_provenance_transparency_validation_needed(dir)? {
-        validate_staged_package_provenance_transparency_log(dir)?;
+    validate_staged_toml_requirements(dir)?;
+    if staged_transparency_validation_needed(dir)? {
+        validate_staged_transparency_log(dir)?;
     }
     Ok(())
 }
