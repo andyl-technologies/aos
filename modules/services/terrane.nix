@@ -9,6 +9,7 @@
 {
   config,
   lib,
+  options,
   pkgs,
   ...
 }: let
@@ -936,7 +937,7 @@ in {
               --grace-secs ${toString cfg.cache.grace} \
               --store ${lib.escapeShellArg cfg.storeLocation} \
               --sealer-uid 423 \
-              --reader-uid 424${extraTierArgs}
+              --reader-uid 424${lib.optionalString ((options.aos ? sandbox) && config.aos.sandbox.enable) " \\\n              --reader-uid 0"}${extraTierArgs}
           '';
         };
       })

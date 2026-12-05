@@ -40,7 +40,10 @@ pub use daemon::{
 };
 pub use error::CacheDaemonError;
 pub use sealer_client::SealerClient;
-pub use server::{MAX_CONCURRENT_CONNECTIONS, serve_connection, serve_listener};
+pub use server::{
+    MAX_CONCURRENT_CONNECTIONS, serve_connection, serve_connection_for_uids, serve_listener,
+    serve_listener_for_uids,
+};
 pub use setup::{
     CacheDirOwnership, DomainCacheSetupConfig, prepare_cache_directory_layout,
     prepare_cache_directory_layout_with_ownership, setup_domain_cache_root,

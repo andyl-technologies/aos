@@ -39,7 +39,7 @@ use rustix::fs::{CWD, Mode, OFlags, openat};
 use terrane_cached::{
     BoottimeClock, CacheDaemonError, CacheDirOwnership, DomainCacheSetupConfig, HostCacheConfig,
     HostCacheDaemon, HostClock, SealerClient, TieredUpstreamFetcher, UpstreamFetcher,
-    serve_listener, setup_domain_cache_root,
+    serve_listener_for_uids, setup_domain_cache_root,
 };
 use terrane_cbor::decode as cbor_decode;
 use terrane_core::base::{Digest, Kind};
@@ -214,9 +214,9 @@ struct Cli {
     #[arg(long)]
     socket: Option<PathBuf>,
 
-    /// Optional required UID of local readers verified via SO_PEERCRED.
-    #[arg(long)]
-    reader_uid: Option<u32>,
+    /// Optional allowed UIDs of local readers verified via SO_PEERCRED (repeatable).
+    #[arg(long = "reader-uid")]
+    reader_uids: Vec<u32>,
 
     /// Cache quota byte limit (must match project quota cacheLimit).
     #[arg(long)]
@@ -1016,7 +1016,7 @@ async fn execute(cli: Cli) -> Result<(), String> {
     );
 
     let res = tokio::select! {
-        r = serve_listener(listener, cli.reader_uid, daemon) => {
+        r = serve_listener_for_uids(listener, cli.reader_uids, daemon) => {
             r.map_err(|err| format!("reader accept loop failed: {err}"))
         }
         () = shutdown_signal() => {
