@@ -125,7 +125,8 @@ def capture_direct_native_bodies(native, tools, observations,
     ordinary = (body_root, capture_label) in {
             ("/var/lib/hybrid-native-observations", "native"),
             ("/var/lib/hybrid-native-outbound", "native-original"),
-            ("/var/lib/hybrid-worker-boundary", "worker-received")}
+            ("/var/lib/hybrid-worker-boundary", "worker-received"),
+            ("/var/lib/hybrid-worker-boundary", "read-revision-worker-received")}
     managed = re.fullmatch(r"/var/lib/hybrid-managed-(native|worker)/([0-9a-f]{32})/(inbound|outbound|boundary|native-outbound)", body_root)
     external = re.fullmatch(r"/var/lib/hybrid-(native|worker)/external-oci/([0-9a-f]{32})/(inbound|outbound|boundary|native-outbound)", body_root)
     layout = managed or external

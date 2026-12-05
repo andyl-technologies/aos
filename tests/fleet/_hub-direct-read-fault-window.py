@@ -393,7 +393,7 @@ def observe_direct_revision_exchange(native, worker, tools, listener, held, proc
         selected = {name: item for name, item in value.items() if name not in {"origin_request_id", "caller"}}
         observations.extend(native_control_observations(json.dumps(selected), "/var/lib/hybrid-worker-boundary"))
     _, captures = capture_direct_native_bodies(worker, tools, observations,
-        "/var/lib/hybrid-worker-boundary", "worker-received")
+        "/var/lib/hybrid-worker-boundary", "read-revision-worker-received")
     matches = [item for item in captures["bodies"] if item["bodies"]["request"] is not None
         and item["bodies"]["request"]["sha256"] == held["requestSha256"]]
     if len(matches) != 1 or matches[0]["status"] != 503:
