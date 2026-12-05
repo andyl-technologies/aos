@@ -721,13 +721,13 @@ def retain_direct_log_window(machine, python, before, name, after=None):
     return destination, receipt
 
 
-def direct_page_samples(client, tools, count):
+def direct_page_samples(client, tools, count, *, client_ip="192.0.2.10"):
     """Collect genuine fresh TLS page requests with their own response spans."""
     return json.loads(direct_guest_python(client, tools["python"], """
         import hashlib, subprocess, time
         arguments = selected['curl'] + ['-fsS', '--max-time', '30', '-o', '/dev/null',
             '-b', '/var/lib/hybrid-client/browser-session/cookies',
-            '-H', 'cf-connecting-ip: 192.0.2.10', '-w', selected['writeout'],
+            '-H', 'cf-connecting-ip: ' + selected['clientIp'], '-w', selected['writeout'],
             'https://aos.fleet.test/-/instance']
         probes, samples = [], []
         for _ in range(selected['count']):
@@ -747,7 +747,7 @@ def direct_page_samples(client, tools, count):
                 samples.append(stdout.decode())
         print(json.dumps({'version': 1, 'samples': ''.join(samples), 'probes': probes}))
     """, {"curl": shlex.split(tools["curl"]), "writeout": PAGE_PERF_WRITEOUT,
-            "count": count}, timeout=count * 35 + 30))
+            "count": count, "clientIp": client_ip}, timeout=count * 35 + 30))
 
 
 def prepare_direct_client_provider_policy(client, tools, credentials, *,

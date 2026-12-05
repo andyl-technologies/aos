@@ -426,9 +426,9 @@ def run_direct_concurrent_publications(client, worker, tools, sources, registrie
             raise RuntimeError("A completed without an observed Visibility rendezvous; no overlap fabricated")
         if len(completed) == 2:
             break
-        if sparse["interruption"] is not None and len(page_intervals) < 65:
+        if sparse["interruption"] is not None and len(page_intervals) < 105:
             started = time.time_ns()
-            sample = direct_page_samples(client, tools, 1)
+            sample = direct_page_samples(client, tools, 1, client_ip="192.0.2.11")
             finished = time.time_ns()
             pending = sorted(set(processes) - set(completed))
             for probe in sample["probes"]:
