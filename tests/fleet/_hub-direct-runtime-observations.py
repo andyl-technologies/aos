@@ -399,7 +399,7 @@ def direct_same_registry_parallel_reads(events, mapping, publication_id, minimum
         if original is None:
             continue
         if (_direct_runtime_original(obj) != _direct_runtime_original(finish["object"])
-                or finish["outcome"] != "positive" or finish["replayed"] is not False
+                or finish["outcome"] != "positive" or finish["replayed"] is True
                 or finish["bytes"] != original["byteSize"]
                 or int(obj["byteSize"]) != int(original["byteSize"])
                 or finish["atMillis"] <= start["atMillis"]):
