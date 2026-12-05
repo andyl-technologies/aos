@@ -395,6 +395,13 @@ pub enum Commands {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
     },
+    /// Interact with the Terrane content-addressed tree store
+    #[command(disable_help_flag = true)]
+    Terrane {
+        /// Arguments forwarded directly to the Terrane CLI
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
     /// Profile a closure for leaked build/dev artifacts
     Profile {
         #[command(subcommand)]
@@ -463,8 +470,9 @@ mod common_cli_tests {
         assert!(apm.quiet);
         assert!(apm.json);
 
-        let apr = AprCli::try_parse_from(["apr", "--json", "--color", "always", "completions", "zsh"])
-            .expect("apr global flags and completions subcommand");
+        let apr =
+            AprCli::try_parse_from(["apr", "--json", "--color", "always", "completions", "zsh"])
+                .expect("apr global flags and completions subcommand");
         assert!(apr.json);
         assert_eq!(apr.color, ColorChoice::Always);
         assert!(matches!(

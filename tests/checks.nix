@@ -126,6 +126,10 @@
     inherit lib pkgs testing;
     mkSystem = mkFixtureSystem;
   };
+  sandboxTerraneTest = import ./vm/sandbox-terrane.nix {
+    inherit lib pkgs testing;
+    mkSystem = mkFixtureSystem;
+  };
 
   # Stdenv cross-cutting integration check.
   stdenvChecks = {
@@ -848,6 +852,7 @@ in rec {
       sandbox-network = sandboxNetworkTest;
       sandbox-store = sandboxStoreTest;
       sandbox-features = sandboxFeaturesTest;
+      sandbox-terrane = sandboxTerraneTest;
       selinux-base = selinuxBaseCheck;
     };
 
