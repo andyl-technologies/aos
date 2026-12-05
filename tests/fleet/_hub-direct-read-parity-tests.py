@@ -161,7 +161,7 @@ class ReadParityTests(unittest.TestCase):
 
     def test_full_index_refuses_missing_docs_oci_stale_or_different_semantics(self):
         index = {"index": [["fresh", None, "a" * 64, "description"]]}
-        for name in ("packages", "versions", "platforms", "keys", "releases", "release_records", "channels",
+        for name in ("packages", "versions", "platforms", "keys", "releases", "release_notes", "channels",
                 "channel_floors", "channel_partitions", "catalog_artifacts", "artifact_snapshots", "release_artifacts",
                 "documentation", "container_roots", "container_closure_members", "container_evidence",
                 "container_provenance", "container_layers", "browse_catalogs", "browse_nodes"):

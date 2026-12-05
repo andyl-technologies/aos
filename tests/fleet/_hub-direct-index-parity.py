@@ -48,7 +48,7 @@ def assert_direct_registry_index_parity(readers, slug, *, source_commit, contain
     releases = selected["releases"]
     if len(releases) != 1 or releases[0][0] != "1.0.0":
         raise ValueError("actual signed business release inventory differs")
-    for table in ("packages", "versions", "platforms", "keys", "release_records",
+    for table in ("packages", "versions", "platforms", "keys", "release_notes",
                   "catalog_artifacts", "artifact_snapshots", "release_artifacts", "channels"):
         if not selected[table]:
             raise ValueError("actual signed business index lacks required " + table)

@@ -29,7 +29,7 @@ class EvidenceRefusals(unittest.TestCase):
             "channel_partitions": [[number] for number in range(256)],
             "artifact_snapshots": [["1.0.0", commit, "tag", "manifest", "complete", 1, 1]],
         }
-        for name in ("packages", "versions", "platforms", "keys", "release_records",
+        for name in ("packages", "versions", "platforms", "keys", "release_notes",
                      "catalog_artifacts", "release_artifacts", "channels"):
             selected[name] = [["nonempty-controlled-value"]]
         readers = {name: copy.deepcopy(selected) for name in ("hybrid", "native_only", "worker_only")}
