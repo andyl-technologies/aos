@@ -1390,6 +1390,7 @@ fn build_spec_from_flags(
     if let Some(store_raw) = flag_value(inv, "store") {
         spec.store = match store_raw {
             "open" => StoreMode::Open,
+            "local" => StoreMode::Local,
             _ => StoreMode::Closure,
         };
     }
@@ -2267,6 +2268,7 @@ fn apply_spec_overlay(spec: &mut Spec, overlay: &Value) -> Result<(), (i32, Stri
         spec.store = match store {
             "open" => StoreMode::Open,
             "closure" => StoreMode::Closure,
+            "local" => StoreMode::Local,
             other => return Err((2, format!("invalid store mode `{other}` in spec/profile"))),
         };
     }
