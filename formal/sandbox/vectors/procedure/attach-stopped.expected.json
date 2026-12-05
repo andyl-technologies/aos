@@ -1,0 +1,9 @@
+{"effects":
+ ["lock 42",
+  "check authorize",
+  "check spec",
+  "check policy",
+  "check references",
+  "audit",
+  "write spec 42",
+  "reply"]}

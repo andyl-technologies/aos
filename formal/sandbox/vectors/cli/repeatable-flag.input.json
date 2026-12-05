@@ -1,0 +1,10 @@
+{
+  "argv": [
+    "start",
+    "dev",
+    "--secret",
+    "token=-",
+    "--secret",
+    "key=env:KEY"
+  ]
+}

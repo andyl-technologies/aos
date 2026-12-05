@@ -1,0 +1,10 @@
+{"effects":
+ ["lock 42",
+  "check authorize",
+  "check spec",
+  "check policy",
+  "check references",
+  "audit",
+  "write spec 42",
+  "call aos-sbx-net rules --id=42",
+  "reply"]}

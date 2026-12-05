@@ -1,0 +1,18 @@
+{
+  "list": [],
+  "ownerPeers": [],
+  "status": [
+    {
+      "id": 1,
+      "status": "denied"
+    },
+    {
+      "id": 2,
+      "status": "denied"
+    },
+    {
+      "id": 99,
+      "status": "notFound"
+    }
+  ]
+}

@@ -1,0 +1,8 @@
+{"sandboxes":
+ [{"slot": 0,
+   "phase": "running",
+   "owner": 1000,
+   "id": 1,
+   "access": [{"user": 165536, "role": "operator"}]}],
+ "responses": ["denied", "ok", "ok", "denied", "denied", "ok"],
+ "audit": 6}

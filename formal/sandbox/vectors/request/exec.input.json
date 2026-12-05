@@ -1,0 +1,11 @@
+{
+  "version": 1,
+  "do": "exec",
+  "sandbox": 42,
+  "argv": [
+    "sh",
+    "-c",
+    "true"
+  ],
+  "tty": true
+}

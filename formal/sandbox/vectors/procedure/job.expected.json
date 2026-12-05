@@ -1,0 +1,9 @@
+{
+  "effects": [
+    "lock 5",
+    "check authorize",
+    "audit",
+    "call aos-sbx-exec run --id=5",
+    "reply"
+  ]
+}

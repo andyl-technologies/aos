@@ -1,0 +1,27 @@
+{
+  "copied": [
+    {
+      "kind": "file",
+      "mode": 365
+    },
+    {
+      "kind": "file",
+      "mode": 292
+    },
+    {
+      "kind": "file",
+      "mode": 365
+    },
+    {
+      "kind": "directory",
+      "mode": 365
+    },
+    {
+      "kind": "symlink"
+    },
+    null,
+    null,
+    null
+  ],
+  "names": []
+}

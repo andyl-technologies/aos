@@ -1,0 +1,22 @@
+{
+  "kind": "rule",
+  "inputs": [
+    "internet",
+    "internet:443",
+    "internet:443/tcp",
+    "internet/udp",
+    "198.51.100.0/24:5432/tcp",
+    "10.0.0.1",
+    "sandbox:db",
+    "sandbox:db:5432/tcp",
+    "sandbox:",
+    "sandbox:Bad",
+    "example.com:443",
+    "internet:0",
+    "internet:65536",
+    "198.51.100.7/24",
+    "1.2.3.4/33",
+    "internet:443/icmp",
+    "::1"
+  ]
+}

@@ -1,0 +1,6 @@
+{
+  "version": 1,
+  "do": "detach",
+  "sandbox": 1,
+  "name": "src"
+}

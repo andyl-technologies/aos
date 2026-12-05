@@ -1,0 +1,6 @@
+{
+  "argv": [
+    "list",
+    "--json=yes"
+  ]
+}

@@ -1,0 +1,62 @@
+{
+  "seedEntries": [
+    {
+      "seed": 1,
+      "key": 10,
+      "hostUid": 1000
+    },
+    {
+      "seed": 1,
+      "key": 20,
+      "hostUid": 1000
+    }
+  ],
+  "sandboxes": [
+    {
+      "id": 1,
+      "seed": 1
+    },
+    {
+      "id": 2,
+      "seed": 1
+    }
+  ],
+  "ops": [
+    {
+      "do": "write",
+      "id": 1,
+      "key": 10
+    },
+    {
+      "do": "write",
+      "id": 1,
+      "key": 30
+    }
+  ],
+  "queries": [
+    {
+      "id": 1,
+      "key": 10
+    },
+    {
+      "id": 1,
+      "key": 20
+    },
+    {
+      "id": 1,
+      "key": 30
+    },
+    {
+      "id": 2,
+      "key": 10
+    },
+    {
+      "id": 2,
+      "key": 20
+    },
+    {
+      "id": 2,
+      "key": 30
+    }
+  ]
+}

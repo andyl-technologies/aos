@@ -1,0 +1,28 @@
+{
+  "address": 12,
+  "sameOwner": [],
+  "spec": {
+    "dns": false,
+    "allow": [
+      {
+        "to": "resolver"
+      },
+      {
+        "to": "resolver",
+        "port": 53
+      }
+    ]
+  },
+  "packets": [
+    {
+      "source": 12,
+      "to": "resolver",
+      "port": 53
+    },
+    {
+      "source": 12,
+      "to": "resolver",
+      "port": 22
+    }
+  ]
+}

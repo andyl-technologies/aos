@@ -1,0 +1,7 @@
+{
+  "version": 1,
+  "do": "export",
+  "sandbox": 1,
+  "name": "out",
+  "subpath": "/work/dist"
+}

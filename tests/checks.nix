@@ -110,6 +110,22 @@
     inherit lib pkgs testing;
     mkSystem = mkFixtureSystem;
   };
+  sandboxLifecycleTest = import ./vm/sandbox-lifecycle.nix {
+    inherit lib pkgs testing;
+    mkSystem = mkFixtureSystem;
+  };
+  sandboxNetworkTest = import ./vm/sandbox-network.nix {
+    inherit lib pkgs testing;
+    mkSystem = mkFixtureSystem;
+  };
+  sandboxStoreTest = import ./vm/sandbox-store.nix {
+    inherit lib pkgs testing;
+    mkSystem = mkFixtureSystem;
+  };
+  sandboxFeaturesTest = import ./vm/sandbox-features.nix {
+    inherit lib pkgs testing;
+    mkSystem = mkFixtureSystem;
+  };
 
   # Stdenv cross-cutting integration check.
   stdenvChecks = {
@@ -261,6 +277,9 @@ in rec {
   };
 
   advisories = import ./advisory-gate {inherit pkgs;};
+
+  # Lean models: proofs, the axiom audit, and executable conformance vectors.
+  formal = import ./formal {inherit pkgs;};
 
   # Pure ability suites evaluate focused module fixed points. Full image
   # construction belongs to the build and qualification checks.
@@ -824,6 +843,10 @@ in rec {
       hub-settings = hubSettingsTest;
       apm-install-at-boot = apmInstallAtBootCheck;
       homes-enabled = homesEnabledCheck;
+      sandbox-lifecycle = sandboxLifecycleTest;
+      sandbox-network = sandboxNetworkTest;
+      sandbox-store = sandboxStoreTest;
+      sandbox-features = sandboxFeaturesTest;
       selinux-base = selinuxBaseCheck;
     };
 

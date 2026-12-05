@@ -1,0 +1,7 @@
+{"effects":
+ ["lock 42",
+  "check authorize",
+  "audit",
+  "call aos-sbx-rootfs restore --id=42 --name=before",
+  "write spec 42",
+  "reply"]}

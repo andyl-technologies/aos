@@ -1,0 +1,5 @@
+{
+  "do": "exec",
+  "sandbox": 42,
+  "active": true
+}

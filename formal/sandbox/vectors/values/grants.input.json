@@ -1,0 +1,11 @@
+{
+  "kind": "grant",
+  "inputs": [
+    "user:alice=viewer",
+    "group:dev=operator",
+    "user:alice=owner",
+    "alice=viewer",
+    "uid:1000=viewer",
+    "user:=viewer"
+  ]
+}

@@ -1,0 +1,11 @@
+{"workdir": "/work",
+ "user": 0,
+ "group": 0,
+ "env":
+ [{"value": "/run/current-system/sw/bin:/usr/local/bin:/usr/bin:/bin",
+   "name": "PATH"},
+  {"value": "/root", "name": "HOME"},
+  {"value": "root", "name": "USER"},
+  {"value": "root", "name": "LOGNAME"},
+  {"value": "/bin/sh", "name": "SHELL"},
+  {"value": "/run/host/credentials", "name": "CREDENTIALS_DIRECTORY"}]}

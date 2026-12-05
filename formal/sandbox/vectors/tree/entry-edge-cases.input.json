@@ -1,0 +1,41 @@
+{
+  "nodes": [
+    {
+      "kind": "file",
+      "mode": 493
+    },
+    {
+      "kind": "file",
+      "mode": 420
+    },
+    {
+      "kind": "file",
+      "mode": 2541
+    },
+    {
+      "kind": "directory"
+    },
+    {
+      "kind": "symlink"
+    },
+    {
+      "kind": "device"
+    },
+    {
+      "kind": "fifo"
+    },
+    {
+      "kind": "socket"
+    }
+  ],
+  "entries": [
+    "",
+    ".",
+    "..",
+    "ok.txt",
+    "a/b",
+    "a\u0000b",
+    "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+    "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+  ]
+}

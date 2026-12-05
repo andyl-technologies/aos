@@ -1,0 +1,385 @@
+//! Administrator host policy file (`/etc/aos/sandbox/policy.json`) and spec refusals.
+//!
+//! Mirrors `Sandbox.HostPolicy` and `Reference.Schema.parsePolicy`.
+
+use serde_json::{Map, Value};
+
+use crate::addr::{Cidr, LOOPBACK, RESERVED, block_size};
+use crate::alloc::{UID_SPAN, address as alloc_address, gateway as alloc_gateway};
+use crate::authz::AuthzPolicy;
+use crate::spec::{
+    AttachSource, Publish, SchemaError, SecretSource, Spec, Target, as_object, field_err, get_str,
+    get_str_list, get_u32, get_u64, valid_store_path,
+};
+use crate::text::beneath;
+
+/// Minimum allowed `uidBase`, keeping sandbox user namespaces above ordinary host UIDs.
+pub const MIN_UID_BASE: u64 = 1_048_576;
+
+/// Allowed host directory root for attachments, secrets, or sockets.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Root {
+    /// Fixed host directory.
+    Path(String),
+    /// The sandbox owner's home directory (`"~"` in JSON).
+    Home,
+}
+
+impl Root {
+    /// Resolves this root for an owner whose home directory is `home`.
+    #[must_use]
+    pub fn resolve<'a>(&'a self, home: &'a str) -> &'a str {
+        match self {
+            Self::Path(dir) => dir.as_str(),
+            Self::Home => home,
+        }
+    }
+}
+
+/// Host-wide policy ceilings and allowlists (`/etc/aos/sandbox/policy.json`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HostPolicy {
+    /// GID whose members may create sandboxes.
+    pub users: u32,
+    /// GID whose members hold admin/owner rights on all sandboxes.
+    pub admins: u32,
+    /// First host UID for slot 0.
+    pub uid_base: u64,
+    /// First XFS project ID for slot 0.
+    pub project_base: u64,
+    /// Reserved IPv4 subnet for gateway and sandbox addresses.
+    pub subnet: Cidr,
+    /// Maximum simultaneous live sandboxes (slot count).
+    pub capacity: u64,
+    /// Total disk quota pool in bytes.
+    pub pool: u64,
+    /// Maximum live sandboxes owned by one user.
+    pub max_per_user: u64,
+    /// Maximum per-sandbox disk quota in bytes.
+    pub max_disk: u64,
+    /// Maximum per-sandbox memory limit in bytes.
+    pub max_memory: u64,
+    /// Maximum per-sandbox CPU quota percent.
+    pub max_cpu: u64,
+    /// Maximum per-sandbox tasks limit.
+    pub max_tasks: u64,
+    /// Allowed EROFS base image store paths.
+    pub images: Vec<String>,
+    /// Allowed host roots for attachments and cache seeds.
+    pub attach_roots: Vec<Root>,
+    /// Allowed host roots for secret files.
+    pub secret_roots: Vec<Root>,
+    /// Allowed host roots for forwarded Unix sockets.
+    pub socket_roots: Vec<Root>,
+    /// Allowed external CIDR destination ranges.
+    pub destinations: Vec<Cidr>,
+    /// Whether specs may use the `internet` target keyword.
+    pub internet: bool,
+    /// Lowest loopback host port a non-admin may publish.
+    pub publish_low: u32,
+    /// Highest loopback host port a non-admin may publish.
+    pub publish_high: u32,
+    /// Store path of `aos-sbx-init`.
+    pub init: String,
+}
+
+/// Policy refusal reason produced by [`HostPolicy::refusals`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Refusal {
+    /// Base image is not in `policy.images`.
+    Image,
+    /// Disk quota exceeds `policy.max_disk`.
+    Disk,
+    /// Memory limit exceeds `policy.max_memory`.
+    Memory,
+    /// CPU limit exceeds `policy.max_cpu`.
+    Cpu,
+    /// Tasks limit exceeds `policy.max_tasks`.
+    Tasks,
+    /// Host attachment lies outside `policy.attach_roots`.
+    Attachment(String),
+    /// Secret file lies outside `policy.secret_roots`.
+    Secret(String),
+    /// Forwarded socket lies outside `policy.socket_roots`.
+    Socket(String),
+    /// Cache seed lies outside `policy.attach_roots`.
+    CacheSeed(String),
+    /// Allow rule CIDR at `index` is not within any `policy.destinations`.
+    Destination(usize),
+    /// Spec requested `internet` while `policy.internet` is false.
+    Internet,
+    /// Publish rule at `index` is outside the owner's publish authority.
+    Publish(usize),
+}
+
+impl Refusal {
+    /// Wire code name and optional subject matching `Sandbox.HostPolicy.Refusal.code`.
+    #[must_use]
+    pub fn code(&self) -> (&'static str, Option<String>) {
+        match self {
+            Self::Image => ("image", None),
+            Self::Disk => ("disk", None),
+            Self::Memory => ("memory", None),
+            Self::Cpu => ("cpu", None),
+            Self::Tasks => ("tasks", None),
+            Self::Attachment(s) => ("attachment", Some(s.clone())),
+            Self::Secret(s) => ("secret", Some(s.clone())),
+            Self::Socket(s) => ("socket", Some(s.clone())),
+            Self::CacheSeed(s) => ("cacheSeed", Some(s.clone())),
+            Self::Destination(i) => ("destination", Some(i.to_string())),
+            Self::Internet => ("internet", None),
+            Self::Publish(i) => ("publish", Some(i.to_string())),
+        }
+    }
+
+    /// Serializes this refusal as `{"refusal": NAME}` or `{"refusal": NAME, "subject": TEXT}`.
+    #[must_use]
+    pub fn to_json(&self) -> Value {
+        let (code, subject) = self.code();
+        let mut obj = Map::new();
+        obj.insert("refusal".to_string(), Value::String(code.to_string()));
+        if let Some(sub) = subject {
+            obj.insert("subject".to_string(), Value::String(sub));
+        }
+        Value::Object(obj)
+    }
+}
+
+/// Returns whether `path` lies beneath any root in `roots` for an owner with `home`.
+#[must_use]
+pub fn under(home: &str, roots: &[Root], path: &str) -> bool {
+    roots.iter().any(|root| beneath(root.resolve(home), path))
+}
+
+impl HostPolicy {
+    /// Gateway / DNS stub address derived from `subnet`.
+    #[must_use]
+    pub fn gateway(&self) -> u32 {
+        alloc_gateway(self.subnet.base)
+    }
+
+    /// Sandbox IPv4 address for `slot`.
+    #[must_use]
+    pub fn address(&self, slot: u32) -> u32 {
+        alloc_address(self.subnet.base, slot)
+    }
+
+    /// Extracts the [`AuthzPolicy`] projection used for client authorization.
+    #[must_use]
+    pub fn authz_policy(&self) -> AuthzPolicy {
+        AuthzPolicy {
+            users: self.users,
+            admins: self.admins,
+            sandbox_uids: u32::try_from(self.uid_base).unwrap_or(u32::MAX),
+        }
+    }
+
+    /// Validates that the policy itself is usable (`Sandbox.HostPolicy.HostPolicy.valid`).
+    #[must_use]
+    pub fn valid(&self) -> bool {
+        let uid_space: u64 = 4_294_967_296;
+        let Some(uid_end) = self
+            .capacity
+            .checked_mul(UID_SPAN)
+            .and_then(|span| self.uid_base.checked_add(span))
+        else {
+            return false;
+        };
+
+        self.uid_base >= MIN_UID_BASE
+            && uid_end < uid_space - 1
+            && self.capacity >= 1
+            && self.subnet.valid()
+            && self.capacity.saturating_add(2) <= block_size(self.subnet.bits)
+            && RESERVED.iter().any(|range| self.subnet.within(*range))
+            && valid_store_path(&self.init)
+            && self.destinations.iter().all(|range| range.valid())
+    }
+
+    /// Returns whether an owner (with administrator flag `admin`) may publish `publish`.
+    #[must_use]
+    pub fn may_publish(&self, admin: bool, publish: &Publish) -> bool {
+        admin
+            || (LOOPBACK.contains(publish.host_address)
+                && publish.host_port >= 1024
+                && publish.host_port >= self.publish_low
+                && publish.host_port <= self.publish_high)
+    }
+
+    /// Evaluates every policy check against `spec` for an owner with `home` and `admin`.
+    #[must_use]
+    pub fn refusals(&self, home: &str, admin: bool, spec: &Spec) -> Vec<Refusal> {
+        let mut out = Vec::new();
+
+        if !self.images.contains(&spec.base) {
+            out.push(Refusal::Image);
+        }
+        if spec.limits.disk > self.max_disk {
+            out.push(Refusal::Disk);
+        }
+        if spec.limits.memory > self.max_memory {
+            out.push(Refusal::Memory);
+        }
+        if spec.limits.cpu > self.max_cpu {
+            out.push(Refusal::Cpu);
+        }
+        if spec.limits.tasks > self.max_tasks {
+            out.push(Refusal::Tasks);
+        }
+
+        for att in &spec.attachments {
+            if let AttachSource::Host(path) = &att.source
+                && !under(home, &self.attach_roots, path)
+            {
+                out.push(Refusal::Attachment(att.name.clone()));
+            }
+        }
+        for secret in &spec.secrets {
+            if let SecretSource::File(path) = &secret.source
+                && !under(home, &self.secret_roots, path)
+            {
+                out.push(Refusal::Secret(secret.name.clone()));
+            }
+        }
+        for socket in &spec.sockets {
+            if !under(home, &self.socket_roots, &socket.path) {
+                out.push(Refusal::Socket(socket.name.clone()));
+            }
+        }
+        for cache in &spec.caches {
+            if let Some(seed) = &cache.seed
+                && !under(home, &self.attach_roots, seed)
+            {
+                out.push(Refusal::CacheSeed(cache.path.clone()));
+            }
+        }
+
+        for (index, allow) in spec.network.allow.iter().enumerate() {
+            match allow.target {
+                Target::Cidr(range) => {
+                    if !self
+                        .destinations
+                        .iter()
+                        .any(|allowed| range.within(*allowed))
+                    {
+                        out.push(Refusal::Destination(index));
+                    }
+                }
+                Target::Internet => {
+                    if !self.internet {
+                        out.push(Refusal::Internet);
+                    }
+                }
+                Target::Sandbox(_) => {}
+            }
+        }
+
+        for (index, publish) in spec.network.publish.iter().enumerate() {
+            if !self.may_publish(admin, publish) {
+                out.push(Refusal::Publish(index));
+            }
+        }
+
+        out
+    }
+
+    /// Parses a [`HostPolicy`] from JSON following `Reference.Schema.parsePolicy`.
+    ///
+    /// # Errors
+    /// Returns [`SchemaError`] if any required field is missing or malformed.
+    pub fn from_json(value: &Value) -> Result<Self, SchemaError> {
+        let obj = as_object(value, "policy")?;
+        let subnet_raw = get_str(obj, "subnet")?;
+        let subnet = Cidr::parse(subnet_raw)
+            .ok_or_else(|| field_err("subnet", &format!("not an address range: {subnet_raw}")))?;
+
+        let destinations = get_str_list(obj, "destinations")?
+            .into_iter()
+            .map(|raw| {
+                Cidr::parse(&raw).ok_or_else(|| {
+                    field_err("destinations", &format!("not an address range: {raw}"))
+                })
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+
+        let internet = obj
+            .get("internet")
+            .and_then(Value::as_bool)
+            .ok_or_else(|| field_err("internet", "expected boolean"))?;
+
+        Ok(Self {
+            users: get_u32(obj, "users")?,
+            admins: get_u32(obj, "admins")?,
+            uid_base: get_u64(obj, "uidBase")?,
+            project_base: get_u64(obj, "projectBase")?,
+            subnet,
+            capacity: get_u64(obj, "capacity")?,
+            pool: get_u64(obj, "pool")?,
+            max_per_user: get_u64(obj, "maxPerUser")?,
+            max_disk: get_u64(obj, "maxDisk")?,
+            max_memory: get_u64(obj, "maxMemory")?,
+            max_cpu: get_u64(obj, "maxCpu")?,
+            max_tasks: get_u64(obj, "maxTasks")?,
+            images: get_str_list(obj, "images")?,
+            attach_roots: parse_roots(obj, "attachRoots")?,
+            secret_roots: parse_roots(obj, "secretRoots")?,
+            socket_roots: parse_roots(obj, "socketRoots")?,
+            destinations,
+            internet,
+            publish_low: get_u32(obj, "publishLow")?,
+            publish_high: get_u32(obj, "publishHigh")?,
+            init: get_str(obj, "init")?.to_string(),
+        })
+    }
+
+    /// Serializes this policy's ceilings for the `limits` daemon reply.
+    #[must_use]
+    pub fn to_json(&self) -> Value {
+        let format_roots = |roots: &[Root]| -> Vec<String> {
+            roots
+                .iter()
+                .map(|r| match r {
+                    Root::Home => "~".to_string(),
+                    Root::Path(p) => p.clone(),
+                })
+                .collect()
+        };
+
+        serde_json::json!({
+            "users": self.users,
+            "admins": self.admins,
+            "uidBase": self.uid_base,
+            "projectBase": self.project_base,
+            "subnet": self.subnet.format(),
+            "capacity": self.capacity,
+            "pool": self.pool,
+            "maxPerUser": self.max_per_user,
+            "maxDisk": self.max_disk,
+            "maxMemory": self.max_memory,
+            "maxCpu": self.max_cpu,
+            "maxTasks": self.max_tasks,
+            "images": self.images,
+            "attachRoots": format_roots(&self.attach_roots),
+            "secretRoots": format_roots(&self.secret_roots),
+            "socketRoots": format_roots(&self.socket_roots),
+            "destinations": self.destinations.iter().map(|c| c.format()).collect::<Vec<_>>(),
+            "internet": self.internet,
+            "publishLow": self.publish_low,
+            "publishHigh": self.publish_high,
+            "init": self.init,
+        })
+    }
+}
+
+fn parse_roots(obj: &Map<String, Value>, key: &str) -> Result<Vec<Root>, SchemaError> {
+    Ok(get_str_list(obj, key)?
+        .into_iter()
+        .map(|entry| {
+            if entry == "~" {
+                Root::Home
+            } else {
+                Root::Path(entry)
+            }
+        })
+        .collect())
+}

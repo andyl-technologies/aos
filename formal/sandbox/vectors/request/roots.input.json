@@ -1,0 +1,9 @@
+{
+  "version": 1,
+  "do": "roots",
+  "sandbox": 1,
+  "add": [
+    "/nix/store/aaa"
+  ],
+  "remove": []
+}

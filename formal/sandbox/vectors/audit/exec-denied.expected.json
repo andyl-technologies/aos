@@ -1,0 +1,11 @@
+{"fields":
+ [["MESSAGE_ID", "5a0c0e9d2b7f4a51a3d68e1c7f209b44"],
+  ["PRIORITY", "5"],
+  ["MESSAGE", "aos-sandbox exec: denied"],
+  ["AOS_OP", "exec"],
+  ["AOS_RESULT", "denied"],
+  ["AOS_PEER_UID", "2000"],
+  ["AOS_PEER_PID", "4242"],
+  ["AOS_SANDBOX", "42"],
+  ["AOS_DETAIL", "sh"]],
+ "exit": 3}

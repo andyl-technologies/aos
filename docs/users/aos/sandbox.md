@@ -1,0 +1,139 @@
+# Local Sandboxes
+
+A local sandbox is an isolated Linux environment running on a single AOS host
+through `systemd-nspawn`, XFS project quotas, a private network namespace, and
+a closure-isolated `/nix/store`. Every operation goes through the unprivileged
+`aos-sandbox` CLI (also available as `aos sandbox ...`), which speaks to the
+root daemon `aos-sandboxd` over `/run/aos-sandbox/daemon.sock`.
+
+For design internals and formal guarantees, see
+[Local sandboxes engineering documentation](../../engineering/sandbox/README.md).
+
+## Enable on an AOS host
+
+Enable the service module in your host configuration:
+
+```nix
+{
+  aos.sandbox = {
+    enable = true;
+    capacity = 16;
+    pool = 32 * 1024 * 1024 * 1024;
+    images = [ pkgs.aos-sandbox-base-image ];
+  };
+}
+```
+
+Add host users who may create sandboxes to `aos-sandbox-users`, and host
+administrators to `aos-sandbox-admins`.
+
+## Quick start
+
+```sh
+# Validate limits before creating
+aos sandbox limits
+
+# Dry-run spec and policy validation
+aos sandbox create dev --memory 1G --disk 2G --dry-run
+
+# Create, start, and enter an interactive shell
+aos sandbox create dev --memory 1G --disk 2G --dns on
+aos sandbox start dev
+aos sandbox shell dev
+
+# Run a single command with a timeout or shell string
+aos sandbox exec --timeout 30 --shell "ls -la /work" dev
+
+# Cleanly hibernate (snapshot + stop) and later resume
+aos sandbox hibernate dev
+aos sandbox start dev
+```
+
+## Declarative specs and project profiles
+
+Instead of repeating flags, store reusable presets in `.aos-sandbox.json` at
+the root of your repository (or `~/.config/aos-sandbox/profiles.json`):
+
+```json
+{
+  "profiles": {
+    "rust-dev": {
+      "store": "closure",
+      "limits": { "memory": 2147483648, "cpu": 400, "tasks": 512, "disk": 4294967296 },
+      "network": { "dns": true, "allow": [] },
+      "workdir": "/work"
+    }
+  }
+}
+```
+
+Then select a profile or standalone spec file at creation time; explicit CLI
+flags override any field loaded from the file:
+
+```sh
+aos sandbox create build --profile rust-dev --memory 4G
+aos sandbox create ci --spec ./sandbox-spec.json --dry-run --json
+```
+
+## Snapshots, branching, and hibernation
+
+```sh
+# Take a reflink snapshot and branch a new sandbox directly from it
+aos sandbox snapshot create dev baseline
+aos sandbox fork dev experiment --from-snapshot baseline
+
+# Restore an earlier snapshot on a stopped sandbox
+aos sandbox stop dev
+aos sandbox restore dev baseline
+
+# Freeze, snapshot, and stop in one step
+aos sandbox hibernate dev --snapshot checkpoint
+```
+
+## Safe Git exchange
+
+Never run host `git` directly against an untrusted sandbox working tree (host
+`git` can execute hooks or config commands). Use the built-in sanitized Git
+workflow instead:
+
+```sh
+# Seed a new sandbox from a local repo (strips .git/hooks and unsafe .git/config keys)
+aos sandbox create review --seed-git ./my-repo
+aos sandbox start review
+
+# Export commits back to the host as a verified Git bundle generated inside the sandbox
+aos sandbox export git-bundle review ./review.bundle --ref HEAD
+git fetch ./review.bundle HEAD:refs/heads/from-sandbox
+```
+
+## Packages, attachments, exports, and logs
+
+```sh
+# Install a Nix package into the sandbox closure and /usr/local/bin PATH facade
+aos sandbox store install dev nixpkgs#ripgrep
+
+# Attach a host directory read-only and non-executable
+aos sandbox attach dev data ./fixtures --noexec
+
+# One-step immutable export + read-only noexec host inspection
+aos sandbox inspect-files dev
+
+# Inspect per-cache disk usage or clear caches
+aos sandbox cache status dev
+aos sandbox cache clear dev
+
+# Stream console logs or trusted audit events (NDJSON + cursor resume)
+aos sandbox logs dev --lines 50 --json-lines
+aos sandbox events dev --audit-only --json-lines
+
+# Send named signals to detached jobs
+aos sandbox job kill dev 1 --signal TERM
+```
+
+## Shell completions
+
+```sh
+aos sandbox completions bash > ~/.local/share/bash-completion/completions/aos-sandbox
+aos sandbox completions fish > ~/.config/fish/completions/aos-sandbox.fish
+aos sandbox completions zsh  > ~/.zsh/completions/_aos-sandbox
+```

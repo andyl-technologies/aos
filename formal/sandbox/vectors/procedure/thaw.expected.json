@@ -1,0 +1,9 @@
+{
+  "effects": [
+    "lock 5",
+    "check authorize",
+    "audit",
+    "thaw 5",
+    "reply"
+  ]
+}

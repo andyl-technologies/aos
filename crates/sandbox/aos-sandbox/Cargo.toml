@@ -1,0 +1,67 @@
+[package]
+name = "aos-sandbox"
+version = "0.1.0"
+edition = "2024"
+license.workspace = true
+description = "Single-host Linux sandbox daemon, helpers, PID 1, and CLI for AOS"
+
+[lints]
+workspace = true
+
+[dependencies]
+aos-sandbox-core = { workspace = true }
+base64 = { workspace = true }
+libc = { workspace = true }
+rustix = { workspace = true, features = ["fs", "mount", "net", "process", "termios", "thread"] }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+zbus = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
+
+[[bin]]
+name = "aos-sandbox"
+path = "src/bin/aos_sandbox.rs"
+
+[[bin]]
+name = "aos-sandboxd"
+path = "src/bin/aos_sandboxd.rs"
+
+[[bin]]
+name = "aos-sbx-init"
+path = "src/bin/aos_sbx_init.rs"
+
+[[bin]]
+name = "aos-sbx-rootfs"
+path = "src/bin/aos_sbx_rootfs.rs"
+
+[[bin]]
+name = "aos-sbx-exec"
+path = "src/bin/aos_sbx_exec.rs"
+
+[[bin]]
+name = "aos-sbx-net"
+path = "src/bin/aos_sbx_net.rs"
+
+[[bin]]
+name = "aos-sbx-store"
+path = "src/bin/aos_sbx_store.rs"
+
+[[bin]]
+name = "aos-sbx-nixproxy"
+path = "src/bin/aos_sbx_nixproxy.rs"
+
+[[bin]]
+name = "aos-sbx-tree"
+path = "src/bin/aos_sbx_tree.rs"
+
+[[bin]]
+name = "aos-sbx-bind"
+path = "src/bin/aos_sbx_bind.rs"
+
+[[bin]]
+name = "aos-sbx-logs"
+path = "src/bin/aos_sbx_logs.rs"
