@@ -178,7 +178,9 @@ def install_direct_storage_boundaries(native, worker, tools):
 
 def observe_direct_boundary_lifetimes(native, worker, tools, stage):
     """Check both actual proxy lifetimes and unchanged configurations at a boundary."""
-    if stage not in {"baseline-start", "loaded-start", "loaded-finish"}:
+    if stage not in {
+            "baseline-start", "loaded-start", "loaded-finish",
+            "verification-timeout-start", "verification-timeout-finish"}:
         raise ValueError("proxy observation stage differs")
     observed = {}
     for role, machine in (("native", native), ("worker", worker)):
