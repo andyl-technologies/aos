@@ -865,6 +865,21 @@ def run_external_direct_publication(client, native, worker, s3, tools, controls,
             sources, registries, before_worker, identity["identity"]["sourceDigest"], corpus_a,
             logged_in=True)
         index_freshness = wait_direct_registry_indexes(controls, registries, sources)
+        # Wait briefly for any trailing background storage RPC to finish on
+        # both sides of the proxy boundary before cutting the independent VM
+        # log windows, so an in-flight call is not split across snapshots.
+        quiesce_deadline = time.monotonic() + 15
+        last_sizes = None
+        while time.monotonic() < quiesce_deadline:
+            current_sizes = (
+                direct_log_position(native, tools["python"], before_native_storage["path"])["byteSize"],
+                direct_log_position(worker, tools["python"], before_worker_storage["path"])["byteSize"],
+                direct_log_position(worker, tools["python"], before_worker["path"])["byteSize"],
+            )
+            if current_sizes == last_sizes:
+                break
+            last_sizes = current_sizes
+            time.sleep(2.0)
     except BaseException as error:
         workload_error = error
         raise
