@@ -40,25 +40,35 @@
     publishLow = cfg.publishLow;
     publishHigh = cfg.publishHigh;
     init = "${pkgs.aos-sandbox.passthru.initBinary}";
+    terrane = {
+      enabled = cfg.terrane.enable;
+      store = cfg.terrane.storeLocation;
+      ipcDir = cfg.terrane.ipcDir;
+      domains = cfg.terrane.domains;
+      issuers = cfg.terrane.issuers;
+    };
   };
 
-  helperPath = lib.concatStringsSep ":" [
-    "${pkgs.aos-sandbox}/libexec/aos-sandbox"
-    "${pkgs.util-linux}/bin"
-    "${pkgs.util-linux}/sbin"
-    "${pkgs.xfsprogs}/bin"
-    "${pkgs.xfsprogs}/sbin"
-    "${pkgs.nftables}/sbin"
-    "${pkgs.nftables}/bin"
-    "${pkgs.conntrack-tools}/sbin"
-    "${pkgs.conntrack-tools}/bin"
-    "${pkgs.iproute2}/sbin"
-    "${pkgs.iproute2}/bin"
-    "${pkgs.kmod}/sbin"
-    "${pkgs.coreutils}/bin"
-    "${pkgs.nix}/bin"
-    "${pkgs.systemd}/bin"
-  ];
+  helperPath = lib.concatStringsSep ":" (
+    [
+      "${pkgs.aos-sandbox}/libexec/aos-sandbox"
+      "${pkgs.util-linux}/bin"
+      "${pkgs.util-linux}/sbin"
+      "${pkgs.xfsprogs}/bin"
+      "${pkgs.xfsprogs}/sbin"
+      "${pkgs.nftables}/sbin"
+      "${pkgs.nftables}/bin"
+      "${pkgs.conntrack-tools}/sbin"
+      "${pkgs.conntrack-tools}/bin"
+      "${pkgs.iproute2}/sbin"
+      "${pkgs.iproute2}/bin"
+      "${pkgs.kmod}/sbin"
+      "${pkgs.coreutils}/bin"
+      "${pkgs.nix}/bin"
+      "${pkgs.systemd}/bin"
+    ]
+    ++ lib.optional cfg.terrane.enable "${pkgs.terrane}/bin"
+  );
 
   gatewayScript = builtins.toFile "aos-sbx-gateway.sh" ''
     set -eu
@@ -252,6 +262,51 @@ in {
       default = [];
       description = "Extra arguments passed to the sandbox gateway dnsmasq stub resolver.";
     };
+
+    terrane = {
+      enable = lib.mkOption {
+        type = lib.types.bool;
+        default = (options.aos ? terrane) && config.aos.terrane.enable;
+        defaultText = lib.literalExpression "config.aos.terrane.enable";
+        description = "Enable native Terrane tree attachments, workspace seeding, and sandbox exports. Automatically defaults to true when `aos.terrane.enable` is enabled.";
+      };
+
+      storeLocation = lib.mkOption {
+        type = lib.types.str;
+        default =
+          if (options.aos ? terrane)
+          then config.aos.terrane.storeLocation
+          else "file:///var/lib/terrane/store";
+        defaultText = lib.literalExpression "config.aos.terrane.storeLocation";
+        description = "Home Terrane store URL used by `aos-sandboxd` and `aos-sbx-bind`.";
+      };
+
+      ipcDir = lib.mkOption {
+        type = lib.types.str;
+        default =
+          if (options.aos ? terrane)
+          then config.aos.terrane.ipcDir
+          else "/run/terrane";
+        defaultText = lib.literalExpression "config.aos.terrane.ipcDir";
+        description = "Unix-domain socket directory for host Terrane cache and sealer daemons.";
+      };
+
+      domains = lib.mkOption {
+        type = lib.types.listOf lib.types.str;
+        default = ["public"];
+        description = "Disclosure domains sandboxes are permitted to read from and publish into (`public` or `private/<name>`).";
+      };
+
+      issuers = lib.mkOption {
+        type = lib.types.listOf lib.types.str;
+        default =
+          if (options.aos ? terrane)
+          then config.aos.terrane.issuers
+          else [];
+        defaultText = lib.literalExpression "config.aos.terrane.issuers";
+        description = "Trusted 64-hex Ed25519 issuer public keys permitted to sign Terrane commits read by sandboxes.";
+      };
+    };
   };
 
   config = lib.mkIf cfg.enable (lib.mkMerge [
@@ -282,18 +337,24 @@ in {
           assertion = cfg.publishLow >= 1024 && cfg.publishLow <= cfg.publishHigh && cfg.publishHigh <= 65535;
           message = "aos.sandbox.publishLow..publishHigh must lie within 1024..65535";
         }
+        {
+          assertion = !cfg.terrane.enable || (cfg.terrane.storeLocation != "" && builtins.length cfg.terrane.domains > 0);
+          message = "aos.sandbox.terrane requires a non-empty storeLocation and at least one permitted disclosure domain";
+        }
       ];
 
-      environment.systemPackages = [
-        pkgs.aos-sandbox
-        pkgs.conntrack-tools
-        pkgs.dnsmasq
-        pkgs.erofs-utils
-        pkgs.iproute2
-        pkgs.kmod
-        pkgs.nftables
-        pkgs.xfsprogs
-      ];
+      environment.systemPackages =
+        [
+          pkgs.aos-sandbox
+          pkgs.conntrack-tools
+          pkgs.dnsmasq
+          pkgs.erofs-utils
+          pkgs.iproute2
+          pkgs.kmod
+          pkgs.nftables
+          pkgs.xfsprogs
+        ]
+        ++ lib.optional cfg.terrane.enable pkgs.terrane;
 
       aos.users.groups.${cfg.usersGroup} = {
         gid = lib.mkDefault cfg.usersGid;
@@ -353,22 +414,20 @@ in {
         RateLimitBurst=0
       '';
 
-      environment.etc."systemd/system/systemd-journald@aos-audit.socket.d/override.conf".source =
-        builtins.toFile "journald-aos-audit-socket-override.conf" ''
-          [Unit]
-          StopWhenUnneeded=no
+      environment.etc."systemd/system/systemd-journald@aos-audit.socket.d/override.conf".source = builtins.toFile "journald-aos-audit-socket-override.conf" ''
+        [Unit]
+        StopWhenUnneeded=no
 
-          [Socket]
-          SocketMode=0600
-          SocketUser=0
-          SocketGroup=0
-        '';
+        [Socket]
+        SocketMode=0600
+        SocketUser=0
+        SocketGroup=0
+      '';
 
-      environment.etc."systemd/system/systemd-journald@aos-sandbox.socket.d/override.conf".source =
-        builtins.toFile "journald-aos-sandbox-socket-override.conf" ''
-          [Unit]
-          StopWhenUnneeded=no
-        '';
+      environment.etc."systemd/system/systemd-journald@aos-sandbox.socket.d/override.conf".source = builtins.toFile "journald-aos-sandbox-socket-override.conf" ''
+        [Unit]
+        StopWhenUnneeded=no
+      '';
 
       systemd.slices."aos-sandbox" = {
         description = "Slice containing all AOS local sandboxes";
@@ -425,13 +484,18 @@ in {
       systemd.services."aos-sandboxd" = {
         description = "AOS local sandbox daemon";
         wantedBy = ["multi-user.target"];
-        after = [
-          "local-fs.target"
-          "aos-sbx-gateway.service"
-          "aos-sbx-dns.service"
-          "systemd-journald@aos-audit.socket"
-          "systemd-journald@aos-sandbox.socket"
-        ];
+        after =
+          [
+            "local-fs.target"
+            "aos-sbx-gateway.service"
+            "aos-sbx-dns.service"
+            "systemd-journald@aos-audit.socket"
+            "systemd-journald@aos-sandbox.socket"
+          ]
+          ++ lib.optionals cfg.terrane.enable [
+            "terrane-cached.service"
+            "terraned.service"
+          ];
         wants = [
           "aos-sbx-gateway.service"
           "aos-sbx-dns.service"

@@ -759,6 +759,12 @@ pub fn mount_fuse_dev(
             value: gid_str.clone().into_bytes(),
         },
         Config::Flag {
+            key: b"allow_other".to_vec(),
+        },
+        Config::Flag {
+            key: b"default_permissions".to_vec(),
+        },
+        Config::Flag {
             key: b"ro".to_vec(),
         },
     ];
@@ -772,8 +778,9 @@ pub fn mount_fuse_dev(
                 Some(libc::ENOSYS | libc::EINVAL | libc::EOPNOTSUPP)
             ) =>
         {
-            let data =
-                format!("fd={fd_str},rootmode={rootmode_str},user_id={uid_str},group_id={gid_str}");
+            let data = format!(
+                "fd={fd_str},rootmode={rootmode_str},user_id={uid_str},group_id={gid_str},allow_other,default_permissions"
+            );
             let c_source = cstring_from_bytes(b"terrane-fuse", "fuse source")?;
             let c_target = cstring_from_bytes(mountpoint.as_os_str().as_bytes(), "mountpoint")?;
             let c_fstype = cstring_from_bytes(b"fuse", "fstype")?;

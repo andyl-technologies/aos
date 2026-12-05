@@ -649,15 +649,14 @@ pub fn encode_reply(unique: u64, reply: &Reply, is_dir_open: bool) -> Option<Vec
             Some(out)
         }
         Reply::Opened { handle, backing } => {
-            let mut open_flags = FOPEN_KEEP_CACHE;
-            if is_dir_open {
-                open_flags |= FOPEN_CACHE_DIR;
-            }
-            let backing_id: i32 = if let Some(id) = backing {
-                open_flags |= FOPEN_PASSTHROUGH;
-                i32::try_from(*id).unwrap_or(0)
+            let (open_flags, backing_id): (u32, i32) = if let Some(id) = backing {
+                (FOPEN_PASSTHROUGH, i32::try_from(*id).unwrap_or(0))
             } else {
-                0
+                let mut flags = FOPEN_KEEP_CACHE;
+                if is_dir_open {
+                    flags |= FOPEN_CACHE_DIR;
+                }
+                (flags, 0)
             };
             let mut out = Vec::with_capacity(FUSE_OUT_HEADER_LEN + FUSE_OPEN_OUT_LEN);
             push_out_header(&mut out, FUSE_OUT_HEADER_LEN + FUSE_OPEN_OUT_LEN, 0, unique);

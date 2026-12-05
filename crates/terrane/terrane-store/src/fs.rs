@@ -131,30 +131,61 @@ impl FsStore {
 
 /// RAII guard for a shard `flock` file descriptor.
 struct ShardLock {
-    file: File,
+    file: Option<File>,
 }
 
 impl ShardLock {
     fn acquire(lock_path: &Path, op: FlockOperation) -> Result<Self, StoreError> {
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(lock_path)?;
+        let file = match op {
+            FlockOperation::LockShared => match OpenOptions::new().read(true).open(lock_path) {
+                Ok(f) => f,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                    match OpenOptions::new()
+                        .read(true)
+                        .write(true)
+                        .create(true)
+                        .truncate(false)
+                        .open(lock_path)
+                    {
+                        Ok(f) => f,
+                        Err(create_err)
+                            if matches!(
+                                create_err.kind(),
+                                std::io::ErrorKind::PermissionDenied
+                                    | std::io::ErrorKind::ReadOnlyFilesystem
+                            ) =>
+                        {
+                            // Read-only reader on a shard with no lockfile yet: atomic
+                            // `linkat`/`rename` makes unlocked reads crash-consistent.
+                            return Ok(Self { file: None });
+                        }
+                        Err(create_err) => return Err(create_err.into()),
+                    }
+                }
+                Err(err) => return Err(err.into()),
+            },
+            _ => OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(lock_path)?,
+        };
         let op_name = match op {
             FlockOperation::LockShared => "flock(LOCK_SH)",
             FlockOperation::LockExclusive => "flock(LOCK_EX)",
             _ => "flock",
         };
         flock(&file, op).map_err(|errno| StoreError::from_errno(op_name, errno))?;
-        Ok(Self { file })
+        Ok(Self { file: Some(file) })
     }
 }
 
 impl Drop for ShardLock {
     fn drop(&mut self) {
-        let _ = flock(&self.file, FlockOperation::Unlock);
+        if let Some(ref file) = self.file {
+            let _ = flock(file, FlockOperation::Unlock);
+        }
     }
 }
 
