@@ -84,11 +84,20 @@ def parseNetwork (j : Json) : Except String Spec.Network := do
 def parseAttachment (j : Json) : Except String Spec.Attachment := do
   let name ← textField j "name"
   let noexec := fieldOr Bool j "noexec" false
+  let write := fieldOr Bool j "write" false
   match j.getObjVal? "export" with
   | .ok exported =>
     return ⟨name, .export (← exported.getObjValAs? Nat "sandbox") (← textField exported "name"),
-      fieldOr Bool j "write" false, noexec⟩
-  | .error _ => return ⟨name, .host (← textField j "host"), fieldOr Bool j "write" false, noexec⟩
+      write, noexec⟩
+  | .error _ =>
+    match j.getObjVal? "terrane" with
+    | .ok _ =>
+      let ref ← textField j "terrane"
+      let domain := (textOpt j "domain").getD t!"public"
+      let subpath := (textOpt j "subpath").getD []
+      let follow := fieldOr Bool j "follow" false
+      return ⟨name, .terrane ref domain subpath follow, write, noexec⟩
+    | .error _ => return ⟨name, .host (← textField j "host"), write, noexec⟩
 
 def parseSecret (j : Json) : Except String Spec.Secret := do
   let source := match textOpt j "file" with
@@ -110,6 +119,7 @@ def parseSpec (j : Json) : Except String Spec.Spec := do
   let store ← match fieldOr String j "store" "closure" with
     | "closure" => pure Proxy.Mode.closure
     | "open" => pure Proxy.Mode.open
+    | "local" => pure Proxy.Mode.local
     | other => throw s!"unknown store mode {other}"
   let network ← match j.getObjVal? "network" with
     | .ok network => parseNetwork network
@@ -160,6 +170,21 @@ def parsePolicy (j : Json) : Except String HostPolicy.HostPolicy := do
     publishLow := ← j.getObjValAs? Nat "publishLow"
     publishHigh := ← j.getObjValAs? Nat "publishHigh"
     init := ← textField j "init"
+    terraneEnabled := match j.getObjVal? "terrane" with
+      | .ok t => fieldOr Bool t "enabled" false
+      | .error _ => false
+    terraneDomains := match j.getObjVal? "terrane" with
+      | .ok t => textItems t "domains"
+      | .error _ => []
+    terraneStore := match j.getObjVal? "terrane" with
+      | .ok t => (textOpt t "store").getD []
+      | .error _ => []
+    terraneIpcDir := match j.getObjVal? "terrane" with
+      | .ok t => (textOpt t "ipcDir").getD t!"/run/terrane"
+      | .error _ => t!"/run/terrane"
+    terraneIssuers := match j.getObjVal? "terrane" with
+      | .ok t => textItems t "issuers"
+      | .error _ => []
   }
 
 end Reference

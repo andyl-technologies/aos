@@ -61,7 +61,7 @@ def table : List (Nat × Class) :=
    (20, .refuse),   -- CollectGarbage
    (21, .query),    -- QuerySubstitutablePathInfo
    (22, .query),    -- QueryDerivationOutputs (obsolete)
-   (23, .query),    -- QueryAllValidPaths
+   (23, .refuse),   -- QueryAllValidPaths (blocked: leaks host store inventory)
    (26, .query),    -- QueryPathInfo
    (29, .query),    -- QueryPathFromHashPart
    (30, .query),    -- QuerySubstitutablePathInfos
@@ -72,7 +72,7 @@ def table : List (Nat × Class) :=
    (35, .refuse),   -- VerifyStore
    (36, .realize),  -- BuildDerivation
    (37, .refuse),   -- AddSignatures
-   (38, .query),    -- NarFromPath
+   (38, .refuse),   -- NarFromPath (blocked: leaks arbitrary host store paths)
    (39, .realize),  -- AddToStoreNar
    (40, .query),    -- QueryMissing
    (41, .query),    -- QueryDerivationOutputMap

@@ -313,7 +313,7 @@ pub fn accepts(kind: ValueKind, raw: &str) -> bool {
         },
         ValueKind::Phase => matches!(raw, "stopped" | "running" | "frozen" | "removed"),
         ValueKind::Switch => matches!(raw, "on" | "off"),
-        ValueKind::StoreMode => matches!(raw, "closure" | "open"),
+        ValueKind::StoreMode => matches!(raw, "closure" | "open" | "local"),
         ValueKind::Signal => parse_signal(raw).is_some(),
         ValueKind::Free => true,
     }
@@ -416,6 +416,8 @@ const CREATE_FLAGS: &[FlagDef] = &[
     flag_one("seed", ValueKind::Path),
     flag_one("seed-export", ValueKind::ExportRef),
     flag_one("seed-git", ValueKind::Path),
+    flag_one("seed-terrane", ValueKind::Free),
+    flag_one("terrane-domain", ValueKind::Free),
     flag_one("spec", ValueKind::Path),
     flag_one("profile", ValueKind::Free),
     flag_many("share", ValueKind::Grant),
@@ -699,6 +701,10 @@ pub const COMMANDS: &[CommandDef] = &[
             flag_switch("replace"),
             flag_switch("export"),
             flag_switch("noexec"),
+            flag_switch("terrane"),
+            flag_one("domain", ValueKind::Free),
+            flag_one("subpath", ValueKind::Free),
+            flag_switch("follow"),
         ],
         sends: "attach",
     },
@@ -743,6 +749,26 @@ pub const COMMANDS: &[CommandDef] = &[
         rest: false,
         flags: &[flag_one("ref", ValueKind::Free)],
         sends: "exec",
+    },
+    CommandDef {
+        words: &["export", "terrane"],
+        args: &[BOX_ARG, ("ref", ValueKind::Free)],
+        rest: false,
+        flags: &[
+            flag_one("subpath", ValueKind::Free),
+            flag_one("domain", ValueKind::Free),
+            flag_switch("freeze"),
+            flag_one("message", ValueKind::Free),
+            flag_switch("json"),
+        ],
+        sends: "export",
+    },
+    CommandDef {
+        words: &["refresh"],
+        args: &[BOX_ARG, ("name", ValueKind::Name)],
+        rest: false,
+        flags: &[],
+        sends: "attach",
     },
     CommandDef {
         words: &["inspect-files"],
@@ -1237,11 +1263,7 @@ pub fn generate_completions(bin_name: &str, shell: &str) -> Option<String> {
             let _ = writeln!(out, "  fi");
             let _ = writeln!(out, "  case \"$words[2]\" in");
             for (first, subs) in &sub_words {
-                let _ = writeln!(
-                    out,
-                    "    {first}) compadd -- {} ;;",
-                    subs.join(" ")
-                );
+                let _ = writeln!(out, "    {first}) compadd -- {} ;;", subs.join(" "));
             }
             for (key, flags) in &flags_by_cmd {
                 if !key.contains(' ') && !flags.is_empty() {

@@ -208,6 +208,9 @@ fn cmd_sync(id: u64, job: &StoreSyncJob) -> Result<(), (i32, String)> {
             }
         }
         StoreMode::Open => Vec::new(),
+        StoreMode::Local => {
+            return Err((1, "local store mode is not yet enabled".to_string()));
+        }
     };
 
     // Step 3: plan the GC-safe procedure using the formally verified planner.

@@ -165,11 +165,15 @@ def placement (host : Host) (spec : Spec) : List Opt :=
    ⟨.linkJournal, some t!"no"⟩,
    ⟨.bindRo, some (Runtime.path host.id .resolvConf ++ t!":/etc/resolv.conf")⟩,
    ⟨.bindRo, some host.init⟩,
-   ⟨.bindRo, some (Runtime.path host.id .mnt ++ t!":/mnt")⟩,
-   ⟨.bind, some (Runtime.path host.id .nixSocket ++ t!":/nix/var/nix/daemon-socket/socket")⟩,
-   match spec.store with
-   | .closure => ⟨.bindRo, some (Runtime.path host.id .store ++ t!":/nix/store")⟩
-   | .open => ⟨.bindRo, some t!"/nix/store"⟩] ++
+   ⟨.bindRo, some (Runtime.path host.id .mnt ++ t!":/mnt")⟩] ++
+  (match spec.store with
+   | .closure =>
+     [⟨.bind, some (Runtime.path host.id .nixSocket ++ t!":/nix/var/nix/daemon-socket/socket")⟩,
+      ⟨.bindRo, some (Runtime.path host.id .store ++ t!":/nix/store")⟩]
+   | .open =>
+     [⟨.bind, some (Runtime.path host.id .nixSocket ++ t!":/nix/var/nix/daemon-socket/socket")⟩,
+      ⟨.bindRo, some t!"/nix/store"⟩]
+   | .local => []) ++
   (if spec.sockets.isEmpty then []
    else [⟨.bindRo, some (Runtime.path host.id .sockets ++ t!":/run/host/sockets")⟩]) ++
   spec.secrets.map fun secret =>
@@ -250,20 +254,37 @@ theorem argv_confinement_flags (host : Host) (spec : Spec) :
       ⟨.restrictAddressFamilies, some (join t!" " Confine.families)⟩ (by simp [hardening])
 
 /-- In closure mode, `/nix/store` is bound read-only from the sandbox's own
-store staging directory; in open mode, from the host `/nix/store`. -/
+store staging directory; in open mode, from the host `/nix/store`; in local
+mode, the host `nix-daemon` socket option is never emitted. -/
 theorem argv_store_mode (host : Host) (spec : Spec) :
     (spec.store = .closure →
       (t!"--bind-ro=" ++ Runtime.path host.id .store ++ t!":/nix/store") ∈ argv host spec) ∧
-    (spec.store = .open → t!"--bind-ro=/nix/store" ∈ argv host spec) := by
+    (spec.store = .open → t!"--bind-ro=/nix/store" ∈ argv host spec) ∧
+    (spec.store = .local →
+      ⟨.bind, some (Runtime.path host.id .nixSocket ++ t!":/nix/var/nix/daemon-socket/socket")⟩ ∉
+        options host spec) := by
   have mem_of_placement : ∀ opt, opt ∈ placement host spec → opt.render ∈ argv host spec := by
     intro opt mem
     simp only [argv, options, List.map_append, List.mem_append, List.mem_map]
     exact .inl (.inl (.inr ⟨opt, mem, rfl⟩))
-  constructor <;> intro hmode
-  · have h := mem_of_placement ⟨.bindRo, some (Runtime.path host.id .store ++ t!":/nix/store")⟩
+  refine ⟨?_, ?_, ?_⟩
+  · intro hmode
+    have h := mem_of_placement ⟨.bindRo, some (Runtime.path host.id .store ++ t!":/nix/store")⟩
       (by simp [placement, hmode])
     simpa [Opt.render, Key.text, List.append_assoc] using h
-  · have h := mem_of_placement ⟨.bindRo, some t!"/nix/store"⟩ (by simp [placement, hmode])
+  · intro hmode
+    have h := mem_of_placement ⟨.bindRo, some t!"/nix/store"⟩ (by simp [placement, hmode])
     simpa [Opt.render, Key.text] using h
+  · intro hmode hmem
+    simp only [options, hardening, placement, hmode, List.mem_append, List.mem_cons,
+      List.not_mem_nil, List.mem_map, or_false] at hmem
+    rcases hmem with ((h1 | h2) | h3)
+    · simp at h1
+    · rcases h2 with ((h | h) | h)
+      · simp at h
+      · split at h <;> simp at h
+      · rcases h with ⟨_, _, h⟩
+        simp at h
+    · simp at h3
 
 end Sandbox.Unit

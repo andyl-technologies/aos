@@ -68,6 +68,10 @@ inductive Mode where
   | closure
   /-- The sandbox sees the whole host store through one read-only bind. -/
   | open
+  /-- The sandbox gets a writable OverlayFS `/nix/store` over its read-only
+  lower closure, running Nix builds inside its own cgroup, XFS quota, and
+  network namespace with no host `nix-daemon` socket exposed. -/
+  | local
   deriving Repr, DecidableEq
 
 /-- The proxy's view of one sandbox. -/
@@ -101,7 +105,7 @@ def handle (g : Graph α) (fuel : Nat) (s : Session α) : Request α → Reply �
     let desired := s.desired ++ diff outputs s.desired
     match s.mode with
     | .open => (.ok, { s with desired, roots := desired, mounted := [] })
-    | .closure =>
+    | .closure | .local =>
       match closure? g desired fuel with
       | none => (.failed, s)
       | some target =>
@@ -116,7 +120,7 @@ their closure; in open mode it has none. -/
 def Consistent (g : Graph α) (s : Session α) : Prop :=
   (∀ r, r ∈ s.roots ↔ r ∈ s.desired) ∧
     match s.mode with
-    | .closure => ∀ p, p ∈ s.mounted ↔ InClosure g s.desired p
+    | .closure | .local => ∀ p, p ∈ s.mounted ↔ InClosure g s.desired p
     | .open => s.mounted = []
 
 /-- The result of a successful realization. -/
@@ -140,6 +144,17 @@ theorem handle_realize_ok {fuel : Nat} {s s' : Session α} {outputs : List α}
         subst h
         obtain ⟨_, roots, mounted⟩ := procedure_correct (closure?_spec htarget) hacts
         exact ⟨rfl, rfl, roots, by simpa [isClosure] using mounted⟩
+  · next isLocal =>
+    split at h
+    · simp at h
+    · next target htarget =>
+      split at h
+      · simp at h
+      · next acts hacts =>
+        simp only [Prod.mk.injEq, true_and] at h
+        subst h
+        obtain ⟨_, roots, mounted⟩ := procedure_correct (closure?_spec htarget) hacts
+        exact ⟨rfl, rfl, roots, by simpa [isLocal] using mounted⟩
 
 /-- After a successful build reply, every output is a registered root, in
 either mode. In open mode this is the proxy's whole purpose: the sandbox's

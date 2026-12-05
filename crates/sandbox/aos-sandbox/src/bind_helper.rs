@@ -358,6 +358,12 @@ fn sync_one_attachment(
                 .map_err(|e| (1, format!("create export idmap userns: {e}")))?;
             (fd, true, true, ns)
         }
+        AttachSource::Terrane { .. } => {
+            return Err((
+                1,
+                "Terrane attachments are enabled by the Terrane runtime bridge".to_string(),
+            ));
+        }
     };
 
     let dst = mnt_dir.join(&att.name);

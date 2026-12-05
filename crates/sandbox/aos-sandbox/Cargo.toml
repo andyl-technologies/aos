@@ -10,6 +10,7 @@ workspace = true
 
 [dependencies]
 aos-sandbox-core = { workspace = true }
+aos-sbx-init = { workspace = true }
 base64 = { workspace = true }
 libc = { workspace = true }
 rustix = { workspace = true, features = ["fs", "mount", "net", "process", "termios", "thread"] }
@@ -29,10 +30,6 @@ path = "src/bin/aos_sandbox.rs"
 [[bin]]
 name = "aos-sandboxd"
 path = "src/bin/aos_sandboxd.rs"
-
-[[bin]]
-name = "aos-sbx-init"
-path = "src/bin/aos_sbx_init.rs"
 
 [[bin]]
 name = "aos-sbx-rootfs"

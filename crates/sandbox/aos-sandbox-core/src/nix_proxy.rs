@@ -49,7 +49,7 @@ pub const TABLE: [(u64, OpClass); 38] = [
     (20, OpClass::Refuse),   // CollectGarbage
     (21, OpClass::Query),    // QuerySubstitutablePathInfo
     (22, OpClass::Query),    // QueryDerivationOutputs (obsolete)
-    (23, OpClass::Query),    // QueryAllValidPaths
+    (23, OpClass::Refuse),   // QueryAllValidPaths (blocked: leaks host store inventory)
     (26, OpClass::Query),    // QueryPathInfo
     (29, OpClass::Query),    // QueryPathFromHashPart
     (30, OpClass::Query),    // QuerySubstitutablePathInfos
@@ -60,7 +60,7 @@ pub const TABLE: [(u64, OpClass); 38] = [
     (35, OpClass::Refuse),   // VerifyStore
     (36, OpClass::Realize),  // BuildDerivation
     (37, OpClass::Refuse),   // AddSignatures
-    (38, OpClass::Query),    // NarFromPath
+    (38, OpClass::Refuse),   // NarFromPath (blocked: leaks arbitrary host store paths)
     (39, OpClass::Realize),  // AddToStoreNar
     (40, OpClass::Query),    // QueryMissing
     (41, OpClass::Query),    // QueryDerivationOutputMap
