@@ -748,7 +748,7 @@
             script_version = "emulated-${builtins.hashString "sha256" (toString workerDist.src)}";
             maximum_provider_requests = 4;
           };
-          HUB_DIRECT_QUALIFY_MAX_OBJECT_BYTES = "268435456";
+          HUB_DIRECT_QUALIFY_MAX_OBJECT_BYTES = "134217728";
         };
     }
     // lib.optionalAttrs externalDirect {
@@ -767,7 +767,7 @@
       };
       queueConsumers = {
         fleet-direct-verify-bulk.maxBatchSize = 2;
-        fleet-direct-verify-bulk.maxBatchTimeout = 0;
+        fleet-direct-verify-bulk.maxBatchTimeout = 1;
         fleet-direct-verify-metadata.maxBatchSize = 4;
         # Partial metadata batches are delivered immediately during bulk work.
         # The separate pure metadata batch still measures all four admissions.
