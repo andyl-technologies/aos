@@ -421,7 +421,8 @@ def capture_direct_storage_boundary(native, worker, tools, native_text, worker_t
                 continue
             captures.append({**body, "controlSelection": {"sourceDigest": source_digest,
                 "deploymentId": tools["deploymentId"],
-                "originalRequest": dict(original["bodies"]["request"])}})
+                "originalRequest": {**original["bodies"]["request"],
+                    "file": str(Path(original["bodies"]["request"]["file"]).resolve())}}})
             authenticated.append({**positive, "requestId": body["requestId"],
                 "nativeRequestId": identifier,
                 "nativeProxyCompletedAtUnixMillis": native_completed[identifier]})
