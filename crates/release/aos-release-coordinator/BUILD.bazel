@@ -22,7 +22,7 @@ rust_library(
     deps = [
         "//crates/artifacts/aos-nar:aos_nar",
         "//crates/packages/aos-nix-cache:aos_nix_cache",
-        "//crates/registry/aos-registry-client:aos_registry_client",
+        "//crates/registry/aos-registry-client:aos_registry_client_signing",
         "//crates/registry/aos-registry-format:aos_registry_format",
         "//crates/release/aos-image-finalizer:aos_image_finalizer",
         "//crates/release/aos-release-format:aos_release_format",
