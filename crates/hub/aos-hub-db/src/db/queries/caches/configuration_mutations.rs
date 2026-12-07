@@ -162,7 +162,11 @@ impl Database {
             .execute(
                 "UPDATE binary_caches SET name = ?2, visibility = ?3, priority = ?4,
                  compression = ?5, want_mass_query = ?6
-                 WHERE id = ?1",
+                 WHERE id = ?1
+                   AND (?3 = 'public' OR NOT EXISTS (
+                     SELECT 1 FROM routes r
+                     WHERE r.cache_id = ?1 AND r.enabled = 1
+                       AND r.access_policy_kind = 'public'))",
                 &vals![id, name, visibility, priority, compression, want_mass_query],
             )
             .await?;

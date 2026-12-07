@@ -306,6 +306,28 @@ impl RpcService {
         path: &str,
         image_request: crate::image_http::ImageHttpRequest<'_>,
     ) -> Result<RegistryServeOutcome, RpcError> {
+        self.registry_serve_with_cache_policy(auth, registry, path, image_request, true)
+            .await
+    }
+
+    /// Serves one registry machine object with an explicit route-level shared
+    /// cacheability decision.
+    ///
+    /// A response is shared-cacheable only when the route posture is anonymous
+    /// with no ingress assertion (`route_allows_shared_cache == true`), the
+    /// surface is public, and the request carried no Hub credential.
+    ///
+    /// # Errors
+    ///
+    /// Same as [`Self::registry_serve`].
+    pub(crate) async fn registry_serve_with_cache_policy(
+        &self,
+        auth: ReadAuthorization<'_>,
+        registry: &RegistryRecord,
+        path: &str,
+        image_request: crate::image_http::ImageHttpRequest<'_>,
+        route_allows_shared_cache: bool,
+    ) -> Result<RegistryServeOutcome, RpcError> {
         let signed_image_path = path.starts_with("images/");
         if !signed_image_path && !keymap::is_machine_path(path) {
             return Ok(RegistryServeOutcome::NotFound);
@@ -320,7 +342,8 @@ impl RpcService {
             .map_err(RpcError::internal)?
             .ok_or_else(|| RpcError::not_found("registry"))?;
         self.require_registry_stream_read(auth, &registry).await?;
-        let cacheable = registry.visibility == "public"
+        let cacheable = route_allows_shared_cache
+            && registry.visibility == "public"
             && matches!(auth, ReadAuthorization::AuthorizationHeader(None));
         if signed_image_path {
             return self

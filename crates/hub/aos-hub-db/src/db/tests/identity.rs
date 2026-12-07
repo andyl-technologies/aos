@@ -1524,3 +1524,110 @@ async fn registry_publication_multipart_state_retains_expired_backend_identity()
         .unwrap()
         .is_none());
 }
+
+#[tokio::test]
+async fn session_last_seen_at_moves_monotonically_forward() {
+    let db = Database::open_in_memory().await.unwrap();
+    let user = db.create_user("clock-skew@acme.com", None).await.unwrap();
+    let secret = db.create_session(user, 3600, 1).await.unwrap();
+    let hash = aos_hub_model::auth::token::sha256_hex(&secret);
+    let base = unix_now();
+
+    let later = base + 120;
+    assert!(db
+        .validate_session_at(&secret, later)
+        .await
+        .unwrap()
+        .is_some());
+    let seen_after_later: i64 = db
+        .backend
+        .query_opt(
+            "SELECT last_seen_at FROM sessions WHERE id_hash = ?1",
+            &vals![hash],
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .get(0)
+        .unwrap();
+    assert_eq!(seen_after_later, later);
+
+    // A slower replica clock validating the same session must not regress
+    // `last_seen_at` backwards.
+    let slower_clock = base + 60;
+    assert!(db
+        .validate_session_at(&secret, slower_clock)
+        .await
+        .unwrap()
+        .is_some());
+    let seen_after_slower: i64 = db
+        .backend
+        .query_opt(
+            "SELECT last_seen_at FROM sessions WHERE id_hash = ?1",
+            &vals![hash],
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .get(0)
+        .unwrap();
+    assert_eq!(seen_after_slower, later);
+}
+
+#[tokio::test]
+async fn webauthn_sign_count_update_uses_monotonic_cas() {
+    let db = Database::open_in_memory().await.unwrap();
+    let user = db.create_user("passkey@acme.com", None).await.unwrap();
+    let cred_id = db
+        .add_webauthn_credential(user, "cred-cas-1", "cose-key", 0, None, Some("YubiKey"))
+        .await
+        .unwrap();
+
+    // Authenticators without a signature counter stay at 0 -> 0.
+    assert!(db.update_credential_sign_count(cred_id, 0).await.unwrap());
+    assert_eq!(
+        db.webauthn_credential_by_id("cred-cas-1")
+            .await
+            .unwrap()
+            .unwrap()
+            .sign_count,
+        0
+    );
+
+    // Advancing strictly upward succeeds.
+    assert!(db.update_credential_sign_count(cred_id, 5).await.unwrap());
+    assert_eq!(
+        db.webauthn_credential_by_id("cred-cas-1")
+            .await
+            .unwrap()
+            .unwrap()
+            .sign_count,
+        5
+    );
+
+    // Equal or lower counters (e.g., concurrent login or cloned authenticator)
+    // are refused atomically and leave the stored counter intact.
+    assert!(!db.update_credential_sign_count(cred_id, 5).await.unwrap());
+    assert!(!db.update_credential_sign_count(cred_id, 3).await.unwrap());
+    assert!(!db.update_credential_sign_count(cred_id, 0).await.unwrap());
+    assert!(db.update_credential_sign_count(cred_id, -1).await.is_err());
+    assert_eq!(
+        db.webauthn_credential_by_id("cred-cas-1")
+            .await
+            .unwrap()
+            .unwrap()
+            .sign_count,
+        5
+    );
+
+    // Strictly higher counter succeeds.
+    assert!(db.update_credential_sign_count(cred_id, 6).await.unwrap());
+    assert_eq!(
+        db.webauthn_credential_by_id("cred-cas-1")
+            .await
+            .unwrap()
+            .unwrap()
+            .sign_count,
+        6
+    );
+}

@@ -60,22 +60,34 @@ impl Database {
         Ok(n > 0)
     }
 
-    /// Update a credential's stored signature counter.
+    /// Atomically advances a credential's stored signature counter via
+    /// compare-and-swap.
     ///
-    /// Called after a successful assertion to advance the monotonic counter the
-    /// next assertion is checked against.
+    /// Called after a successful assertion to advance the monotonic counter
+    /// the next assertion is checked against. Returns `Ok(true)` only when the
+    /// new counter strictly exceeds the stored counter, or when both stored and
+    /// asserted counters are `0` (for authenticators that do not implement a
+    /// signature counter). Returns `Ok(false)` when the credential is missing
+    /// or a concurrent login already advanced the counter to at least
+    /// `sign_count`.
     ///
     /// # Errors
     ///
-    /// Returns an error on database failure.
-    pub async fn update_credential_sign_count(&self, id: i64, sign_count: i64) -> Result<()> {
-        self.backend
+    /// Returns an error if `sign_count` is negative or on database failure.
+    pub async fn update_credential_sign_count(&self, id: i64, sign_count: i64) -> Result<bool> {
+        if sign_count < 0 {
+            bail!("webauthn signature counter must be non-negative");
+        }
+        let updated = self
+            .backend
             .execute(
-                "UPDATE webauthn_credentials SET sign_count = ?2 WHERE id = ?1",
+                "UPDATE webauthn_credentials SET sign_count = ?2
+                 WHERE id = ?1
+                   AND (sign_count < ?2 OR (sign_count = 0 AND ?2 = 0))",
                 &vals![id, sign_count],
             )
             .await?;
-        Ok(())
+        Ok(updated == 1)
     }
 
     /// Stamp a credential's `last_used_at` to now.

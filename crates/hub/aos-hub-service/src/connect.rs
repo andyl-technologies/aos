@@ -765,6 +765,8 @@ pub struct ResolvedRoute {
     pub surface_path: String,
     /// Capability selected from the surface kind and path.
     pub audience: DeliveryAudience,
+    /// Whether the request carried a verified ingress attestation.
+    pub attested: bool,
 }
 
 /// Verifies a configured ingress assertion and replaces any existing evidence.
@@ -1280,7 +1282,7 @@ async fn require_route_access(
         "public" => Ok(()),
         "hub_auth" => {
             if let Some(value) = authorization.as_deref() {
-                svc.require_claims(Some(value)).map(|_| ())
+                svc.require_live_claims(Some(value)).await.map(|_| ())
             } else {
                 let secret = session_secret.ok_or_else(|| {
                     RpcError::Unauthenticated("authentication is required".into())
@@ -1637,6 +1639,7 @@ pub async fn rewrite_for_route(
         .extensions()
         .get::<crate::delivery_attestation::VerifiedIngressAssertion>()
         .cloned();
+    let attested = attestation.is_some();
     // Browser reads apply the registry visibility matrix in `browse_dispatch`:
     // hidden registries deliberately look absent instead of issuing an
     // authentication challenge. Keep transport-attested route boundaries here,
@@ -1661,6 +1664,7 @@ pub async fn rewrite_for_route(
         route: route.clone(),
         surface_path: surface_path.to_owned(),
         audience,
+        attested,
     });
     let mut rewritten = "/_aos-internal/delivery".to_owned();
     if let Some(query) = request.uri().query() {
@@ -1731,13 +1735,16 @@ async fn serve_resolved_delivery(
             .into_response();
     }
 
+    let route_allows_shared_cache =
+        resolved.route.access_policy_kind == "public" && !resolved.attested;
+
     if resolved.audience == DeliveryAudience::Web {
         let browse_path = resolved
             .surface_path
             .strip_prefix("-/")
             .or_else(|| (resolved.surface_path == "-").then_some(""))
             .unwrap_or(&resolved.surface_path);
-        return browse_dispatch(
+        let response = browse_dispatch(
             svc,
             headers,
             resolved.route.target_slug,
@@ -1746,6 +1753,11 @@ async fn serve_resolved_delivery(
             None,
         )
         .await;
+        return if route_allows_shared_cache {
+            response
+        } else {
+            private_control_response(response)
+        };
     }
     match resolved.route.surface {
         aos_hub_db::db::SurfaceTarget::Registry(registry_id) => {
@@ -1781,11 +1793,12 @@ async fn serve_resolved_delivery(
                 now,
             };
             match svc
-                .registry_serve(
+                .registry_serve_with_cache_policy(
                     authorization,
                     &registry,
                     &resolved.surface_path,
                     image_request,
+                    route_allows_shared_cache,
                 )
                 .await
             {
@@ -1801,13 +1814,14 @@ async fn serve_resolved_delivery(
                 Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
             };
             match svc
-                .cache_serve(
+                .cache_serve_with_cache_policy(
                     authorization,
                     &cache,
                     &resolved.surface_path,
                     headers
                         .get(header::RANGE)
                         .and_then(|value| value.to_str().ok()),
+                    route_allows_shared_cache,
                 )
                 .await
             {
@@ -5939,5 +5953,195 @@ mod tests {
             stale_body["details"][0]["debug"]["reason"],
             "STALE_RESOURCE_VERSION"
         );
+    }
+
+    #[tokio::test]
+    async fn hub_auth_route_on_public_surface_rejects_revoked_jwt() {
+        use aos_hub_model::domain::{Permission, Principal, Role, Scope};
+
+        let fixture = ControlHostFixture::new(false).await;
+        let db = &fixture.service.db;
+        let registry = db
+            .registry_by_slug("route-probes/route-probes")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(registry.visibility, "public");
+
+        let user_id = db
+            .create_user("revoked-jwt@example.test", None)
+            .await
+            .unwrap();
+        db.grant_membership(
+            "user",
+            user_id,
+            Scope::root().as_str(),
+            Role::Admin.as_str(),
+        )
+        .await
+        .unwrap();
+        let (token_id, secret) = db
+            .create_token(
+                Principal::user(user_id),
+                Scope::root().as_str(),
+                &[Permission::Read],
+                Some("hub-auth-test"),
+                None,
+            )
+            .await
+            .unwrap();
+        let token_auth = db.validate_token(&secret).await.unwrap().unwrap();
+        let jwt = fixture.service.jwt_keys.mint(&token_auth, 3600).unwrap();
+
+        let route = aos_hub_db::db::InboundRouteRecord {
+            id: "route:hub-auth-public".into(),
+            configuration_generation: 1,
+            configuration_digest: "a".repeat(64),
+            base_path: String::new(),
+            surface: aos_hub_db::db::SurfaceTarget::Registry(registry.id),
+            target_slug: registry.slug.clone(),
+            mode: "hub_proxy".into(),
+            access_policy_kind: "hub_auth".into(),
+            access_boundary_id: None,
+            access_boundary_revision: None,
+            external_provider_kind: None,
+            external_provider_resource_id: None,
+            external_provider_revision: None,
+            placement_id: None,
+            placement_policy_revision_id: None,
+            serves_git: true,
+            serves_cache: false,
+            serves_web: false,
+            serves_oci: false,
+            ready: true,
+        };
+
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::AUTHORIZATION,
+            HeaderValue::from_str(&format!("Bearer {jwt}")).unwrap(),
+        );
+        assert!(
+            require_route_access(&fixture.service, &route, headers.clone(), None)
+                .await
+                .is_ok(),
+            "live token JWT must be admitted on a hub_auth route"
+        );
+
+        // Revoke the backing token; the still-unexpired JWT must now be
+        // rejected even though the target surface has `visibility == "public"`.
+        db.revoke_token(&token_id).await.unwrap();
+        let err = require_route_access(&fixture.service, &route, headers, None)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, RpcError::Unauthenticated(_)),
+            "revoked JWT must be rejected as Unauthenticated, got {err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn non_public_or_attested_route_on_public_surface_never_emits_public_cache_control() {
+        let fixture = ControlHostFixture::new(false).await;
+        let org = fixture
+            .service
+            .db
+            .org_by_slug("route-probes")
+            .await
+            .unwrap()
+            .unwrap();
+        let cache_id = fixture
+            .service
+            .db
+            .create_binary_cache(
+                Some(org.id),
+                "public-cache",
+                "Public Cache",
+                "public",
+                40,
+                "zstd",
+                true,
+            )
+            .await
+            .unwrap();
+        let cache = fixture
+            .service
+            .db
+            .binary_cache_by_id(cache_id)
+            .await
+            .unwrap()
+            .unwrap();
+
+        let make_resolved = |access_policy_kind: &str, attested: bool| ResolvedRoute {
+            route: aos_hub_db::db::InboundRouteRecord {
+                id: format!("route:{access_policy_kind}"),
+                configuration_generation: 1,
+                configuration_digest: "b".repeat(64),
+                base_path: String::new(),
+                surface: aos_hub_db::db::SurfaceTarget::BinaryCache(cache.id),
+                target_slug: cache.slug.clone(),
+                mode: "hub_proxy".into(),
+                access_policy_kind: access_policy_kind.into(),
+                access_boundary_id: None,
+                access_boundary_revision: None,
+                external_provider_kind: None,
+                external_provider_resource_id: None,
+                external_provider_revision: None,
+                placement_id: None,
+                placement_policy_revision_id: None,
+                serves_git: false,
+                serves_cache: true,
+                serves_web: false,
+                serves_oci: false,
+                ready: true,
+            },
+            surface_path: "nix-cache-info".into(),
+            audience: DeliveryAudience::NixCache,
+            attested,
+        };
+
+        // Baseline: unattested public route on a public surface emits public Cache-Control.
+        let public_resp = serve_resolved_delivery(
+            Arc::clone(&fixture.service),
+            Method::GET,
+            HeaderMap::new(),
+            make_resolved("public", false),
+            None,
+        )
+        .await;
+        assert_eq!(public_resp.status(), StatusCode::OK);
+        let public_cc = public_resp.headers()[header::CACHE_CONTROL]
+            .to_str()
+            .unwrap();
+        assert!(
+            public_cc.contains("public"),
+            "expected public cache-control on unattested public route, got {public_cc}"
+        );
+
+        // Non-public route postures or attested requests on the same public
+        // surface with NO Authorization header must never emit `public`.
+        for (policy, attested) in [
+            ("private_network", true),
+            ("private_network", false),
+            ("external_provider", true),
+            ("hub_auth", false),
+            ("public", true),
+        ] {
+            let response = serve_resolved_delivery(
+                Arc::clone(&fixture.service),
+                Method::GET,
+                HeaderMap::new(),
+                make_resolved(policy, attested),
+                None,
+            )
+            .await;
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(
+                response.headers()[header::CACHE_CONTROL],
+                "private, no-store",
+                "policy={policy} attested={attested} must emit private, no-store"
+            );
+            assert_eq!(response.headers()[header::VARY], "Authorization, Cookie");
+        }
     }
 }

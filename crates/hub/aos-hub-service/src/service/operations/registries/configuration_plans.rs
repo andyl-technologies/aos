@@ -129,6 +129,18 @@ impl RpcService {
         if !matches!(req.visibility.as_str(), "public" | "internal" | "private") {
             return Err(RpcError::invalid("invalid registry visibility"));
         }
+        if req.visibility != "public"
+            && self
+                .db
+                .surface_has_enabled_public_route(SurfaceTarget::Registry(registry.id))
+                .await
+                .map_err(RpcError::internal)?
+        {
+            return Err(RpcError::FailedPrecondition(
+                "disable or restrict enabled public routes before narrowing registry visibility"
+                    .to_string(),
+            ));
+        }
         aos_hub_model::crawl::CrawlPolicy::parse(&req.crawl_policy)
             .map_err(|error| RpcError::invalid(error.to_string()))?;
         validate_registry_trust_keys(&req.trust_keys)?;

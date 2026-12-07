@@ -984,7 +984,11 @@ impl Database {
                     "UPDATE registries SET visibility = ?3, crawl_policy = ?4,
                      llms_txt_body = ?5, trust_keys = ?6,
                      resource_version = resource_version + 1, updated_at = ?7
-                     WHERE id = ?1 AND resource_version = ?2",
+                     WHERE id = ?1 AND resource_version = ?2
+                       AND (?3 = 'public' OR NOT EXISTS (
+                         SELECT 1 FROM routes r
+                         WHERE r.registry_id = ?1 AND r.enabled = 1
+                           AND r.access_policy_kind = 'public'))",
                     vals![
                         registry_id,
                         expected_version,
@@ -1047,6 +1051,10 @@ impl Database {
                 .registry_by_id(registry_id)
                 .await?
                 .map_or(true, |record| record.resource_version != expected_version)
+                || (visibility != "public"
+                    && self
+                        .surface_has_enabled_public_route(SurfaceTarget::Registry(registry_id))
+                        .await?)
             {
                 return Ok(false);
             }

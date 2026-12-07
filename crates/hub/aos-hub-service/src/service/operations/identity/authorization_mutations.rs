@@ -25,7 +25,7 @@ impl RpcService {
 
     /// Verify the bearer JWT carried in a raw `Authorization` header value.
     ///
-    /// `auth` is the verbatim header (e.g. `"Bearer eyJ…"`); the caller's
+    /// `auth` is the verbatim header (e.g. `"Bearer eyJ…"` ); the caller's
     /// transport supplies it. Mirrors the native hub's `require_claims`.
     ///
     /// # Errors
@@ -41,6 +41,36 @@ impl RpcService {
         self.jwt_keys
             .verify(token)
             .map_err(|e| RpcError::Unauthenticated(e.to_string()))
+    }
+
+    /// Verify the bearer JWT and confirm its backing credential and owner
+    /// incarnation remain live in storage.
+    ///
+    /// Gates that authenticate a caller without running
+    /// [`Self::require_permission`] (such as `hub_auth` delivery routes on
+    /// public surfaces) must use this check so revoked tokens, revoked
+    /// sessions, and deleted principals are rejected immediately.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RpcError::Unauthenticated`] when the header is absent, fails
+    /// JWT verification, or no longer has live provenance, and
+    /// [`RpcError::Internal`] on database failure.
+    pub(crate) async fn require_live_claims(&self, auth: Option<&str>) -> Result<Claims, RpcError> {
+        let claims = self.require_claims(auth)?;
+        if !self.claims_have_live_provenance(&claims).await? {
+            return Err(RpcError::Unauthenticated(
+                "bearer credential is no longer active".into(),
+            ));
+        }
+        self.db
+            .current_authenticated_actor(&claims)
+            .await
+            .map_err(RpcError::internal)?
+            .ok_or_else(|| {
+                RpcError::Unauthenticated("bearer credential is no longer active".into())
+            })?;
+        Ok(claims)
     }
 
     /// Verify an *optional* bearer JWT.
