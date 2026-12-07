@@ -1,0 +1,11 @@
+{"steps": [
+  {"op": "admit", "body": 7},
+  {"op": "verify"},
+  {"op": "reserve"},
+  {"op": "permit"},
+  {"op": "promote", "body": 7},
+  {"op": "land"},
+  {"op": "commit"},
+  {"op": "ack"},
+  {"op": "markSettled"}
+]}

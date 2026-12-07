@@ -1,0 +1,229 @@
+{
+ "verifier": {
+  "trusted": [
+   11,
+   12
+  ],
+  "lineage": 1,
+  "release": {
+   "oldest": 2,
+   "newest": 4
+  },
+  "keyring": [
+   1,
+   2
+  ]
+ },
+ "archives": [
+  {
+   "manifest": {
+    "signed": true,
+    "signer": 11,
+    "lineage": 1,
+    "generation": 3,
+    "rows": 5,
+    "digest": 77,
+    "keys": [
+     1
+    ]
+   },
+   "image": {
+    "generation": 3,
+    "live": [
+     1,
+     2
+    ],
+    "garbage": [
+     3
+    ],
+    "untracked": [],
+    "uploads": [],
+    "jobs": [
+     {
+      "job": 5,
+      "object": 3
+     }
+    ],
+    "charges": [
+     1
+    ]
+   },
+   "digest": 78
+  },
+  {
+   "manifest": {
+    "signed": true,
+    "signer": 11,
+    "lineage": 1,
+    "generation": 3,
+    "rows": 6,
+    "digest": 77,
+    "keys": [
+     1
+    ]
+   },
+   "image": {
+    "generation": 3,
+    "live": [
+     1,
+     2
+    ],
+    "garbage": [
+     3
+    ],
+    "untracked": [],
+    "uploads": [],
+    "jobs": [
+     {
+      "job": 5,
+      "object": 3
+     }
+    ],
+    "charges": [
+     1
+    ]
+   },
+   "digest": 77
+  },
+  {
+   "manifest": {
+    "signed": true,
+    "signer": 11,
+    "lineage": 1,
+    "generation": 3,
+    "rows": 5,
+    "digest": 77,
+    "keys": [
+     1
+    ]
+   },
+   "image": {
+    "generation": 3,
+    "live": [
+     1
+    ],
+    "garbage": [
+     3
+    ],
+    "untracked": [],
+    "uploads": [],
+    "jobs": [
+     {
+      "job": 5,
+      "object": 3
+     }
+    ],
+    "charges": [
+     1
+    ]
+   },
+   "digest": 77
+  },
+  {
+   "manifest": {
+    "signed": true,
+    "signer": 11,
+    "lineage": 1,
+    "generation": 3,
+    "rows": 5,
+    "digest": 77,
+    "keys": [
+     1
+    ]
+   },
+   "image": {
+    "generation": 2,
+    "live": [
+     1,
+     2
+    ],
+    "garbage": [
+     3
+    ],
+    "untracked": [],
+    "uploads": [],
+    "jobs": [
+     {
+      "job": 5,
+      "object": 3
+     }
+    ],
+    "charges": [
+     1
+    ]
+   },
+   "digest": 77
+  },
+  {
+   "manifest": {
+    "signed": true,
+    "signer": 11,
+    "lineage": 2,
+    "generation": 3,
+    "rows": 5,
+    "digest": 77,
+    "keys": [
+     1
+    ]
+   },
+   "image": {
+    "generation": 3,
+    "live": [
+     1,
+     2
+    ],
+    "garbage": [
+     3
+    ],
+    "untracked": [],
+    "uploads": [],
+    "jobs": [
+     {
+      "job": 5,
+      "object": 3
+     }
+    ],
+    "charges": [
+     1
+    ]
+   },
+   "digest": 77
+  },
+  {
+   "manifest": {
+    "signed": true,
+    "signer": 11,
+    "lineage": 1,
+    "generation": 3,
+    "rows": 5,
+    "digest": 77,
+    "keys": [
+     1,
+     3
+    ]
+   },
+   "image": {
+    "generation": 3,
+    "live": [
+     1,
+     2
+    ],
+    "garbage": [
+     3
+    ],
+    "untracked": [],
+    "uploads": [],
+    "jobs": [
+     {
+      "job": 5,
+      "object": 3
+     }
+    ],
+    "charges": [
+     1
+    ]
+   },
+   "digest": 77
+  }
+ ]
+}

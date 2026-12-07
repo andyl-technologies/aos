@@ -1,0 +1,96 @@
+{
+ "pins": {
+  "ledger": [
+   2
+  ],
+  "timestamps": [
+   1
+  ]
+ },
+ "steps": [
+  {
+   "op": "commitPublication",
+   "publication": 1
+  },
+  {
+   "op": "admit",
+   "bundle": 7,
+   "publication": 1
+  },
+  {
+   "op": "stage",
+   "bundle": 7
+  },
+  {
+   "op": "qualify",
+   "bundle": 7
+  },
+  {
+   "op": "promote",
+   "bundle": 7
+  },
+  {
+   "op": "advance",
+   "prior": 0,
+   "bundle": 7
+  },
+  {
+   "op": "advance",
+   "prior": 1,
+   "bundle": 7
+  },
+  {
+   "op": "advance",
+   "prior": 2,
+   "bundle": 7
+  },
+  {
+   "op": "advance",
+   "prior": 3,
+   "bundle": 7
+  },
+  {
+   "op": "timestamp",
+   "version": 1,
+   "publication": 1
+  },
+  {
+   "op": "timestamp",
+   "version": 2,
+   "publication": 1
+  },
+  {
+   "op": "timestamp",
+   "version": 3,
+   "publication": 1
+  },
+  {
+   "op": "pruneLedger",
+   "generation": 1
+  },
+  {
+   "op": "pruneLedger",
+   "generation": 2
+  },
+  {
+   "op": "pruneLedger",
+   "generation": 3
+  },
+  {
+   "op": "pruneLedger",
+   "generation": 4
+  },
+  {
+   "op": "pruneTimestamp",
+   "version": 1
+  },
+  {
+   "op": "pruneTimestamp",
+   "version": 2
+  },
+  {
+   "op": "pruneTimestamp",
+   "version": 3
+  }
+ ]
+}

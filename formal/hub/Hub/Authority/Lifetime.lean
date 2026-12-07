@@ -25,11 +25,12 @@ issuer's current address; and each object guard's floor generation.
 * *A used namespace never gets an empty journal.* `install` is refused when
   the flag is set, and activation sets it. An authority created over storage
   that was used before starts with the flag set and so can never be installed
-  empty; it must be continued from its retained journal, which is outside
-  this model.
+  empty; it must be continued from its retained journal
+  (`Hub.Authority.Continuation.attach`).
 * *Rotating the signing key* adds a key to the verifier history. It does not
-  touch the journal or any guard, and no key is ever removed, so leases and
-  receipts signed by an old key stay verifiable for as long as they matter.
+  touch the journal or any guard. This machine never removes a key, so leases
+  and receipts signed by an old key stay verifiable; `Hub.Authority.Reclaim`
+  specifies when a retired key may stop being published.
 * *Rebinding the issuer to a new address* changes the address and nothing
   else. Guards are addressed by the object key, not by the issuer, so a new
   issuer address selects no new guards and resets no sequence.

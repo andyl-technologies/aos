@@ -60,6 +60,10 @@ them needs a crashed process to come back.
 * `ReceiptsUnique.step`, `ReceiptsUnique.reach`, `unique_map`,
   `find_own_receipt`: one receipt per job and attempt.
 * `requests_can_close`: every request can be closed once deletion drained.
+* `scan_run`, `scans_spec`: a scanner can scan any list of placements, and
+  what it has staged afterwards.
+* `inventory_exact`: **a quiet cache can publish an inventory whose
+  observation is the store**, whatever the number of placements.
 * `inventory_run`, `publish_reachable`, `begin_ignores_inventory`:
   publication and admission do not wait for each other.
 * `quiet_cache_covers_tickets`: one inventory releases every ticket.
@@ -75,8 +79,11 @@ them needs a crashed process to come back.
 
 namespace Hub.Cache
 
+variable [Placements]
+
 variable {w : World} {tm : Timing} {s : State}
 
+omit [Placements] in
 /-- Rewriting rows so that none starts to satisfy a test, and one stops,
 lowers the number that satisfy it. -/
 theorem countP_map_lt {α : Type} {p : α → Bool} {f : α → α}
@@ -351,6 +358,8 @@ theorem Stamped.step {t : State} (stamped : Stamped s) (step : Step w tm s t) : 
   | inventoryHeartbeat | inventoryScan | inventoryFail | inventoryReap | root | markBegin
   | markFail | acknowledge | planPrune | claimPrune | close | receiptPrune | reap
   | writeOff => exact stamped
+  | hold bytes => exact stamped
+  | unhold bytes => exact stamped
 
 /-- In every reachable state, completed tickets are stamped with an attempt
 that has begun. -/
@@ -434,7 +443,7 @@ theorem ReceiptsUnique.step {t : State} (unique : ReceiptsUnique s) (step : Step
   | land id attempt => simp only [apply]; split <;> exact unique
   | ticketBegin | ticketPrune | inventoryBegin | inventoryHeartbeat | inventoryScan
   | inventoryFail | inventoryReap | root | markBegin | markFail | acknowledge | planPrune
-  | claimPrune | reap | writeOff => exact unique
+  | claimPrune | reap | writeOff | hold | unhold => exact unique
 
 /-- **At most one receipt per request**, in every reachable state. -/
 theorem ReceiptsUnique.reach (reach : Reachable w tm s) : ReceiptsUnique s :=
@@ -494,9 +503,95 @@ theorem requests_can_close (unique : ReceiptsUnique s) (noLive : anyLive s.jobs.
 
 /-! ## Inventory -/
 
+/-- A state with an inventory attempt building. -/
+def withBuild (s : State) (b : Build) : State :=
+  { s with inventory := { s.inventory with building := some b } }
+
+/-- What a scanner has staged after scanning a list of placements: its lease
+and identity are unchanged, every listed placement counts as scanned, and
+its observation of a listed placement is the store. -/
+theorem scans_spec (store : Store) :
+    ∀ (ps : List Placement) (b : Build),
+      (ps.foldl (fun b p => b.scan store p) b).attempt = b.attempt ∧
+        (ps.foldl (fun b p => b.scan store p) b).expires = b.expires ∧
+        (∀ p, p ∈ ps ∨ p ∈ b.scanned → p ∈ (ps.foldl (fun b p => b.scan store p) b).scanned) ∧
+        ∀ l, (ps.foldl (fun b p => b.scan store p) b).staged l =
+          if l.placement ∈ ps then store l else b.staged l
+  | [], b => ⟨rfl, rfl, fun _ h => h.elim (fun x => nomatch x) id, fun _ => by simp⟩
+  | q :: rest, b => by
+    obtain ⟨attempt, expires, scanned, staged⟩ := scans_spec store rest (b.scan store q)
+    refine ⟨attempt, expires, fun p h => ?_, fun l => ?_⟩
+    · refine scanned p ?_
+      rcases h with listed | before
+      · rcases List.mem_cons.mp listed with rfl | later
+        · exact .inr ((Build.scan_scanned b store p p).mpr (.inl rfl))
+        · exact .inl later
+      · exact .inr ((Build.scan_scanned b store q p).mpr (.inr before))
+    · rw [List.foldl_cons, staged l, Build.scan_staged]
+      by_cases here : l.placement = q
+      · simp [here]
+      · simp [here]
+
+/-- **A scanner can scan any list of placements**, one step each. -/
+theorem scan_run (s : State) :
+    ∀ (ps : List Placement) (b : Build),
+      Star (Step w tm) (withBuild s b) (withBuild s (ps.foldl (fun b p => b.scan s.store p) b))
+  | [], _ => .refl _
+  | p :: rest, b =>
+    Star.head ⟨.inventoryScan b.attempt p, by simp [allowed, withBuild], rfl⟩
+      (scan_run s rest (b.scan s.store p))
+
+/-- The state after an inventory whose observation is exactly what is
+stored is published. -/
+def published (w : World) (tm : Timing) (s : State) : State :=
+  apply .strict w tm
+    (withBuild { s with inventory := { s.inventory with begun := s.inventory.begun + 1 } }
+      { attempt := s.inventory.begun + 1, expires := 0, scanned := [], staged := s.store,
+        touched := [] })
+    (.inventoryPublish 0 0)
+
+/-- **A quiet cache can publish an inventory whose observation is the
+store.** With no unfinished job, no request in flight, and no attempt
+building, a scanner begins, scans every placement, and publishes; nothing
+is written or deleted meanwhile, so what it observed is what is stored. -/
+theorem inventory_exact (lease : 0 < tm.inventoryLease) (noLive : anyLive s.jobs.jobs = false)
+    (noFlying : anyFlying s.receipts = false) (idle : s.inventory.building = none) :
+    Star (Step w tm) s (published w tm s) := by
+  let base : State := { s with inventory := { s.inventory with begun := s.inventory.begun + 1 } }
+  let b0 : Build :=
+    { attempt := s.inventory.begun + 1, expires := 0 + tm.inventoryLease, scanned := [],
+      staged := fun _ => none, touched := [] }
+  let b := Placement.all.foldl (fun b p => b.scan base.store p) b0
+  obtain ⟨attempt, expires, scanned, staged⟩ := scans_spec base.store Placement.all b0
+  have begin : Step w tm s (withBuild base b0) :=
+    ⟨.inventoryBegin 0, by simp [allowed, idle, noLive, noFlying, Policy.strict], rfl⟩
+  have scans : Star (Step w tm) (withBuild base b0) (withBuild base b) :=
+    scan_run base Placement.all b0
+  have whole : b.staged = s.store := by
+    funext l
+    have := staged l
+    simp only [Placement.mem_all, ite_true] at this
+    exact this
+  have complete : b.complete = true := by
+    simp only [Build.complete, List.all_eq_true, decide_eq_true_eq]
+    exact fun p hp => scanned p (.inl hp)
+  have publish : Step w tm (withBuild base b) (published w tm s) := by
+    refine ⟨.inventoryPublish b.attempt 0, ?_, ?_⟩
+    · have inside : 0 < b.expires := by
+        rw [show b.expires = b0.expires from expires]
+        show 0 < 0 + tm.inventoryLease
+        omega
+      simp only [allowed, withBuild, complete, inside, decide_true, Bool.and_self, Bool.true_and,
+        Bool.and_eq_true, Bool.not_eq_true']
+      exact ⟨noLive, noFlying⟩
+    · have row : b.attempt = s.inventory.begun + 1 := attempt
+      simp only [published, apply, withBuild, whole, row]
+      rfl
+  exact Star.tail (Star.head begin scans) publish
+
 /-- **An inventory can always be published once deletion is quiet.** With no
 unfinished job, no request in flight, and no attempt building, a scanner
-that begins, scans both placements, and publishes within its lease
+that begins, scans every placement, and publishes within its lease
 succeeds, whatever tickets exist: active tickets do not hold publication
 back, they carry over to the next generation. -/
 theorem inventory_run (lease : 0 < tm.inventoryLease) (noLive : anyLive s.jobs.jobs = false)
@@ -504,16 +599,8 @@ theorem inventory_run (lease : 0 < tm.inventoryLease) (noLive : anyLive s.jobs.j
     ∃ t, Star (Step w tm) s t ∧
       t.tickets = publishTickets (s.inventory.begun + 1) (s.inventory.generation + 1) s.tickets ∧
       t.inventory.generation = s.inventory.generation + 1 ∧ t.inventory.building = none ∧
-      t.jobs = s.jobs ∧ t.receipts = s.receipts := by
-  let token := s.inventory.begun + 1
-  refine ⟨_, .tail (.tail (.tail (.single ⟨.inventoryBegin 0, ?_, rfl⟩)
-    ⟨.inventoryScan token .primary, ?_, rfl⟩) ⟨.inventoryScan token .replica, ?_, rfl⟩)
-    ⟨.inventoryPublish token 0, ?_, rfl⟩, ?_⟩
-  · simp [allowed, idle, noLive, noFlying, Policy.strict]
-  · simp [allowed, apply, token]
-  · simp [allowed, apply, token, Build.scan]
-  · simp [allowed, apply, token, Build.scan, Build.complete, Placement.all, noLive, noFlying, lease]
-  · exact ⟨rfl, rfl, rfl, rfl, rfl⟩
+      t.jobs = s.jobs ∧ t.receipts = s.receipts :=
+  ⟨published w tm s, inventory_exact lease noLive noFlying idle, rfl, rfl, rfl, rfl, rfl⟩
 
 /-- **Publication is reachable from every reachable state, with uploads
 still in progress.** The run drains deletion, closes requests, ends a stuck

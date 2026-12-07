@@ -1,0 +1,59 @@
+{
+  "steps": [
+    {
+      "op": "createPrincipal",
+      "id": 7,
+      "human": true
+    },
+    {
+      "op": "createOrg",
+      "org": 1,
+      "founder": 7
+    },
+    {
+      "op": "issueArtifact",
+      "principal": 7
+    },
+    {
+      "op": "consumeArtifact",
+      "key": 1
+    },
+    {
+      "op": "admit",
+      "credential": {
+        "session": 3
+      },
+      "claims": {
+        "scope": "instance",
+        "perms": [
+          "read"
+        ]
+      },
+      "expires": 100,
+      "clock": 0,
+      "permission": "read",
+      "target": "org:00000000000000000000000000000001"
+    },
+    {
+      "op": "consumeArtifact",
+      "key": 1
+    },
+    {
+      "op": "createPrincipal",
+      "id": 30,
+      "human": false
+    },
+    {
+      "op": "issueArtifact",
+      "principal": 30
+    },
+    {
+      "op": "consumeArtifact",
+      "key": 4
+    },
+    {
+      "op": "login",
+      "user": 30
+    }
+  ]
+}

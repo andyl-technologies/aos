@@ -1,0 +1,58 @@
+{
+  "placements": [
+    1
+  ],
+  "writer": {
+    "placement": 1,
+    "spec": 0,
+    "binding": 0
+  },
+  "steps": [
+    {
+      "row": "publication",
+      "op": "create",
+      "id": 1,
+      "parent": null,
+      "required": [
+        1
+      ],
+      "now": 0
+    },
+    {
+      "row": "authority",
+      "op": "fence",
+      "placement": 1,
+      "generation": 1
+    },
+    {
+      "row": "authority",
+      "op": "recordFence",
+      "generation": 1
+    },
+    {
+      "row": "authority",
+      "op": "confirm",
+      "generation": 1
+    },
+    {
+      "row": "publication",
+      "op": "create",
+      "id": 1,
+      "parent": null,
+      "required": [
+        2
+      ],
+      "now": 0
+    },
+    {
+      "row": "publication",
+      "op": "create",
+      "id": 1,
+      "parent": null,
+      "required": [
+        1
+      ],
+      "now": 0
+    }
+  ]
+}

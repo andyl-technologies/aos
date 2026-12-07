@@ -1,0 +1,36 @@
+{
+ "ledger": [
+  {
+   "op": 10,
+   "attempt": 1,
+   "amount": 9
+  },
+  {
+   "op": 20,
+   "attempt": 2,
+   "amount": 7
+  }
+ ],
+ "postings": [
+  {
+   "op": 10,
+   "attempt": 0,
+   "amount": 4
+  },
+  {
+   "op": 10,
+   "attempt": 1,
+   "amount": 9
+  },
+  {
+   "op": 20,
+   "attempt": 2,
+   "amount": 7
+  },
+  {
+   "op": 10,
+   "attempt": 1,
+   "amount": 9
+  }
+ ]
+}

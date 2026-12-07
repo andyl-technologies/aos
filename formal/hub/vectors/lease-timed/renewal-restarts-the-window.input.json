@@ -1,0 +1,54 @@
+{
+  "clocks": [
+    {
+      "actor": "a",
+      "reading": 100
+    },
+    {
+      "actor": "b",
+      "reading": 100
+    }
+  ],
+  "steps": [
+    {
+      "op": "acquire",
+      "actor": "a",
+      "token": "t1"
+    },
+    {
+      "op": "elapse",
+      "seconds": 60
+    },
+    {
+      "op": "renew",
+      "actor": "a"
+    },
+    {
+      "op": "crash",
+      "actor": "a"
+    },
+    {
+      "op": "elapse",
+      "seconds": 299
+    },
+    {
+      "op": "acquire",
+      "actor": "b",
+      "token": "t2"
+    },
+    {
+      "op": "elapse",
+      "seconds": 1
+    },
+    {
+      "op": "acquire",
+      "actor": "b",
+      "token": "t2"
+    }
+  ],
+  "ask": [
+    {
+      "actor": "b"
+    }
+  ]
+}

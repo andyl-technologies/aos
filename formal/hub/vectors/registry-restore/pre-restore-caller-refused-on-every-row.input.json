@@ -1,0 +1,197 @@
+{
+ "placements": [
+  1
+ ],
+ "writer": {
+  "placement": 1,
+  "spec": 0,
+  "binding": 0
+ },
+ "steps": [
+  {
+   "row": "authority",
+   "op": "fence",
+   "placement": 1,
+   "generation": 1
+  },
+  {
+   "row": "authority",
+   "op": "recordFence",
+   "generation": 1
+  },
+  {
+   "row": "authority",
+   "op": "confirm",
+   "generation": 1
+  },
+  {
+   "row": "publication",
+   "op": "create",
+   "id": 1,
+   "parent": null,
+   "required": [
+    1
+   ],
+   "now": 0
+  },
+  {
+   "row": "manifest",
+   "publication": 1,
+   "op": "begin",
+   "now": 0,
+   "manifest": []
+  },
+  {
+   "row": "manifest",
+   "publication": 1,
+   "op": "seal",
+   "token": 1,
+   "required": [
+    1
+   ]
+  },
+  {
+   "row": "publication",
+   "op": "openPointers",
+   "id": 1,
+   "now": 0
+  },
+  {
+   "row": "publication",
+   "op": "beginAdvance",
+   "id": 1,
+   "token": 1,
+   "placement": 1
+  },
+  {
+   "row": "publication",
+   "op": "dispatch",
+   "id": 1,
+   "token": 1,
+   "placement": 1
+  },
+  {
+   "row": "publication",
+   "op": "land",
+   "placement": 1
+  },
+  {
+   "row": "publication",
+   "op": "settle",
+   "placement": 1
+  },
+  {
+   "row": "publication",
+   "op": "finalize",
+   "id": 1,
+   "token": 1,
+   "placement": 1
+  },
+  {
+   "row": "publication",
+   "op": "commit",
+   "id": 1,
+   "token": 1
+  },
+  {
+   "op": "capture"
+  },
+  {
+   "op": "restore"
+  },
+  {
+   "op": "reconcile"
+  },
+  {
+   "row": "publication",
+   "op": "create",
+   "id": 5,
+   "parent": 1,
+   "required": [
+    1
+   ],
+   "now": 0
+  },
+  {
+   "row": "manifest",
+   "publication": 5,
+   "op": "begin",
+   "now": 0,
+   "manifest": []
+  },
+  {
+   "row": "authority",
+   "op": "request",
+   "generation": 2,
+   "candidate": {
+    "placement": 1,
+    "spec": 0,
+    "binding": 0
+   }
+  },
+  {
+   "row": "index",
+   "op": "install",
+   "base": 0,
+   "candidate": {
+    "source": 1,
+    "content": 101,
+    "roster": 1,
+    "rosterChained": true,
+    "tagsVerified": true
+   }
+  },
+  {
+   "op": "attest",
+   "release": 3
+  },
+  {
+   "op": "advance",
+   "expected": 0,
+   "target": 3
+  },
+  {
+   "row": "release",
+   "op": "timestamp",
+   "version": 1,
+   "publication": 1
+  },
+  {
+   "op": "stageEdit",
+   "id": 5,
+   "required": [
+    1
+   ],
+   "now": 0
+  },
+  {
+   "row": "stage",
+   "op": "discard",
+   "now": 0
+  },
+  {
+   "row": "mirror",
+   "op": "acquire",
+   "now": 0
+  },
+  {
+   "row": "index",
+   "op": "install",
+   "base": 0,
+   "candidate": {
+    "source": 1,
+    "content": 101,
+    "roster": 1,
+    "rosterChained": true,
+    "tagsVerified": true
+   },
+   "incarnation": 1
+  },
+  {
+   "row": "mirror",
+   "op": "acquire",
+   "now": 0,
+   "incarnation": 1
+  }
+ ]
+}

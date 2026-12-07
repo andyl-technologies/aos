@@ -1,0 +1,42 @@
+{"tokens_signed": 0,
+ "steps":
+ [{"accepted": true},
+  {"accepted": true},
+  {"accepted": true},
+  {"accepted": true},
+  {"accepted": true}],
+ "sessions":
+ [{"staging": {"state": "absent", "content": null},
+   "session": 1,
+   "key": 0,
+   "journal":
+   {"settled": null,
+    "phase": "live",
+    "leak": null,
+    "deleted": false,
+    "create-stage": "idle",
+    "abort-stage": "idle"},
+   "guard":
+   {"token_recorded": true,
+    "holds_reservation": true,
+    "book": "pending",
+    "body": {"size": 1, "digest": 666}},
+   "direct_upload_sessions":
+   {"state": "admitted",
+    "resource_version": 1,
+    "quota_state": "reserved",
+    "promote_by": null,
+    "pins": 1,
+    "expires_at": 1000,
+    "declared": {"size": 100, "digest": 7},
+    "completion_receipt": null,
+    "completion_intent": false,
+    "active_slot": true}}],
+ "keys":
+ [{"reserved_by": 1,
+   "pending": 2,
+   "object": {"size": 1, "digest": 666},
+   "key": 0,
+   "guard_now": 0}],
+ "free_slots": 3,
+ "backups": 0}

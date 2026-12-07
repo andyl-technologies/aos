@@ -1,0 +1,10 @@
+{
+  "path": "v2/app/tags/list",
+  "surface": "binary_cache",
+  "route": {
+    "serves_oci": false,
+    "root_path": true,
+    "registry": true,
+    "mode": "proxy"
+  }
+}

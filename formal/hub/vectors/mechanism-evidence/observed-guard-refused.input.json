@@ -1,0 +1,4 @@
+{"manifest": "specified", "mode": "replicated", "database": "postgres", "localFiles": false,
+ "overrides": [{"database": "postgres", "mechanism": "controllerLease", "present": true, "durable": true, "carriesToken": true,
+   "guards": [{"transition": "acquire", "guard": "the lease is free", "backing": "compareAndSwap", "row": "controller_leases"},
+              {"transition": "write", "guard": "no other holder exists", "backing": "observed", "row": "controller_leases"}]}]}

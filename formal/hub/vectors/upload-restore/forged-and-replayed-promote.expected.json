@@ -1,0 +1,18 @@
+{"steps":
+ [{"accepted": true},
+  {"accepted": true},
+  {"accepted": true},
+  {"reason": "forged", "accepted": false},
+  {"accepted": true},
+  {"reason": "forged", "accepted": false},
+  {"accepted": true},
+  {"reason": "notReserved", "accepted": false}],
+ "state":
+ {"tokens": [7],
+  "settled": null,
+  "guard": {"holds_reservation": true, "book": "pending", "body": 7},
+  "final_key": null,
+  "direct_upload_sessions": {"state": "promoting", "body": 7},
+  "backups": []},
+ "rank": 14,
+ "next": "fail"}

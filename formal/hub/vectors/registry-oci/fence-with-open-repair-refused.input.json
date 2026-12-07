@@ -1,0 +1,80 @@
+{
+ "placements": [
+  0
+ ],
+ "limit": 100,
+ "steps": [
+  {
+   "op": "registry",
+   "step": {
+    "op": "plan",
+    "run": 1,
+    "captured": 0,
+    "candidates": [],
+    "targets": [],
+    "retire": true,
+    "expires": 5000
+   }
+  },
+  {
+   "op": "registry",
+   "step": {
+    "op": "apply",
+    "run": 1,
+    "now": 10
+   }
+  },
+  {
+   "op": "finalize",
+   "run": 1
+  },
+  {
+   "op": "purge",
+   "step": {
+    "op": "retry"
+   }
+  },
+  {
+   "op": "planRepair",
+   "expires": 1000,
+   "targets": []
+  },
+  {
+   "op": "purge",
+   "step": {
+    "op": "fence"
+   }
+  },
+  {
+   "op": "repair",
+   "plan": 0,
+   "step": {
+    "op": "abort"
+   }
+  },
+  {
+   "op": "purge",
+   "step": {
+    "op": "fence"
+   }
+  },
+  {
+   "op": "planRepair",
+   "expires": 1000,
+   "targets": []
+  },
+  {
+   "op": "purge",
+   "step": {
+    "op": "inventory",
+    "placement": 0
+   }
+  },
+  {
+   "op": "purge",
+   "step": {
+    "op": "commit"
+   }
+  }
+ ]
+}

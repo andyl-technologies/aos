@@ -1,11 +1,14 @@
 {"topology_plans":
- [{"state": "applied",
+ [{"writes": 1,
+   "state": "applied",
+   "results": [{"revision": 1, "incarnation": 1}],
    "result": {"revision": 1, "incarnation": 1},
    "request_idempotency_key": "req-1",
    "plan_id": 0,
    "finished_at": 3,
    "expires_at": 900,
-   "confirmation_hash": 16926290175294579250,
+   "confirmation_bytes":
+   "010105616c69636501000284030101000107726f7574652f61010101027631",
    "apply_idempotency_key": "a-1",
    "actor_incarnation": 0,
    "actor_id": "alice"}],
@@ -15,12 +18,15 @@
   {"accepted": true},
   {"reason": "permissionLost", "accepted": false},
   {"accepted": true},
-  {"result": {"revision": 1, "incarnation": 1}, "accepted": true}],
+  {"results": [{"revision": 1, "incarnation": 1}],
+   "result": {"revision": 1, "incarnation": 1},
+   "accepted": true}],
  "resources":
  [{"value": "v1",
    "resource_version": {"revision": 1, "incarnation": 1},
    "key": "route/a"}],
  "effects":
- [{"result": {"revision": 1, "incarnation": 1},
+ [{"results": [{"revision": 1, "incarnation": 1}],
+   "result": {"revision": 1, "incarnation": 1},
    "plan_id": 0,
    "apply_idempotency_key": "a-1"}]}

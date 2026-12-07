@@ -1,0 +1,148 @@
+{
+  "steps": [
+    {
+      "identity": {
+        "op": "createPrincipal",
+        "id": 7,
+        "human": true
+      }
+    },
+    {
+      "identity": {
+        "op": "createOrg",
+        "org": 1,
+        "founder": 7
+      },
+      "owners": {
+        "op": "createOrg",
+        "org": 1,
+        "founder": 7
+      }
+    },
+    {
+      "identity": {
+        "op": "issueToken",
+        "minter": 7,
+        "owner": 7,
+        "scope": "org:00000000000000000000000000000001",
+        "perms": [
+          "read"
+        ]
+      }
+    },
+    {
+      "token": {
+        "op": "issue",
+        "perms": [
+          "read"
+        ],
+        "clock": 0
+      }
+    },
+    {
+      "identity": {
+        "op": "issueToken",
+        "minter": 7,
+        "owner": 7,
+        "scope": "org:00000000000000000000000000000001",
+        "perms": [
+          "read"
+        ]
+      },
+      "token": {
+        "op": "issue",
+        "perms": [
+          "read"
+        ],
+        "clock": 0
+      }
+    },
+    {
+      "op": "admitBearer",
+      "credential": 1,
+      "token": 1,
+      "now": 10,
+      "claims": {
+        "scope": "org:00000000000000000000000000000001",
+        "perms": [
+          "read"
+        ]
+      },
+      "expires": 100,
+      "clock": 0,
+      "permission": "read",
+      "target": "org:00000000000000000000000000000001"
+    },
+    {
+      "token": {
+        "op": "retire",
+        "id": 1
+      }
+    },
+    {
+      "op": "admitBearer",
+      "credential": 1,
+      "token": 1,
+      "now": 10,
+      "claims": {
+        "scope": "org:00000000000000000000000000000001",
+        "perms": [
+          "read"
+        ]
+      },
+      "expires": 100,
+      "clock": 0,
+      "permission": "read",
+      "target": "org:00000000000000000000000000000001"
+    },
+    {
+      "token": {
+        "op": "retire",
+        "id": 1
+      },
+      "identity": {
+        "op": "revokeToken",
+        "id": 1
+      }
+    },
+    {
+      "op": "admitBearer",
+      "credential": 1,
+      "token": 1,
+      "now": 10,
+      "claims": {
+        "scope": "org:00000000000000000000000000000001",
+        "perms": [
+          "read"
+        ]
+      },
+      "expires": 100,
+      "clock": 0,
+      "permission": "read",
+      "target": "org:00000000000000000000000000000001"
+    },
+    {
+      "op": "admit",
+      "credential": {
+        "bearer": 1
+      },
+      "claims": {
+        "scope": "org:00000000000000000000000000000001",
+        "perms": [
+          "read"
+        ]
+      },
+      "expires": 100,
+      "clock": 0,
+      "permission": "read",
+      "target": "org:00000000000000000000000000000001"
+    },
+    {
+      "token": {
+        "op": "rotate",
+        "id": 1,
+        "clock": 20
+      }
+    }
+  ]
+}

@@ -51,8 +51,13 @@ and credential bound to them.
 
 ## What backs each guard
 
-* `createPrincipal`, `issueToken`, `createOrg`, `addScope`: the unique key on
-  the identifier being created.
+* `createPrincipal`, `createOrg`, `addScope`: the unique key on the identifier
+  being created.
+* `issueToken`: the identifier is larger than every identifier issued before
+  (`State.lastToken`), a compare-and-swap on the counter row the issuing
+  statement advances. A used identifier is therefore never issued again, even
+  after its row is pruned; `Hub.Iam.Identifiers` proves it and shows what the
+  weaker rule "no row has this identifier" admits.
 * `grant`: the insert selects from the principal's row, so it commits only if
   the principal is live, and records the incarnation read in that statement.
 * `softDeleteOrg`, `restoreOrg`, `purgeOrg`: a compare-and-swap on the
@@ -163,6 +168,9 @@ structure State where
   memberships : List Membership
   /-- The credentials. -/
   tokens : List Token
+  /-- The largest credential identifier issued so far. Identifiers are issued
+  in increasing order, so one that has been used is never used again. -/
+  lastToken : Nat
   /-- The authorization scopes. -/
   scopes : List ScopeRow
   /-- Each organization's status. -/
@@ -170,7 +178,7 @@ structure State where
 
 /-- The state of a new instance: only the instance scope exists. -/
 def State.initial : State :=
-  { principals := Map.empty, minted := 0, memberships := [], tokens := [],
+  { principals := Map.empty, minted := 0, memberships := [], tokens := [], lastToken := 0,
     scopes := [⟨.instance, [.instance], none⟩], orgs := Map.empty }
 
 /-- The credential with the given identifier. -/
@@ -380,7 +388,7 @@ def Allowed (s : State) : Event → Prop
   | .grant principal _ _ => (s.principals principal).isSome = true
   | .revoke principal scope => ∃ m ∈ s.memberships, m.principal = principal ∧ m.scope = scope
   | .issueToken id owner _ _ =>
-    (s.principals owner).isSome = true ∧ ∀ token ∈ s.tokens, token.id ≠ id
+    (s.principals owner).isSome = true ∧ s.lastToken < id
   | .revokeToken id => ∃ token ∈ s.tokens, token.id = id
   | .pruneToken id =>
     (∃ token ∈ s.tokens, token.id = id) ∧
@@ -415,7 +423,9 @@ def apply (tm : Timing) (s : State) : Event → State
         [⟨principal, (s.principals principal).getD 0, scope, role⟩] }
   | .revoke principal scope => { s with memberships := others principal scope s.memberships }
   | .issueToken id owner scope perms =>
-    { s with tokens := s.tokens ++ [⟨id, owner, (s.principals owner).getD 0, scope, perms, false⟩] }
+    { s with
+      tokens := s.tokens ++ [⟨id, owner, (s.principals owner).getD 0, scope, perms, false⟩]
+      lastToken := id }
   | .revokeToken id =>
     { s with
       tokens := s.tokens.map fun token =>
@@ -452,7 +462,8 @@ inductive Refusal where
   | noSuchPrincipal
   /-- Revoke: the principal holds no role at the scope. -/
   | noSuchMembership
-  /-- Issue: the credential identifier is in use. -/
+  /-- Issue: the credential identifier is not larger than every one issued
+  before. -/
   | tokenExists
   /-- No credential has this identifier. -/
   | noSuchToken

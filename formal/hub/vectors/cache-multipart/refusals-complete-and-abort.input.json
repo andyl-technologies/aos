@@ -1,0 +1,122 @@
+{
+ "hashes": [
+  3
+ ],
+ "steps": [
+  {
+   "op": "begin",
+   "id": 1,
+   "key": {
+    "kind": "nar",
+    "nar": 3
+   },
+   "placement": "primary",
+   "size": 100,
+   "now": 1
+  },
+  {
+   "op": "createLand",
+   "id": 1
+  },
+  {
+   "op": "created",
+   "id": 1
+  },
+  {
+   "op": "completeSend",
+   "id": 1,
+   "now": 3
+  },
+  {
+   "op": "partIssue",
+   "id": 1,
+   "number": 1,
+   "digest": 77,
+   "size": 60,
+   "now": 2
+  },
+  {
+   "op": "completeLand",
+   "id": 1,
+   "etag": 500
+  },
+  {
+   "op": "completeSend",
+   "id": 1,
+   "now": 86401
+  },
+  {
+   "op": "completeSend",
+   "id": 1,
+   "now": 3
+  },
+  {
+   "op": "completeLand",
+   "id": 1,
+   "etag": 500
+  },
+  {
+   "op": "completed",
+   "id": 1
+  },
+  {
+   "op": "prune",
+   "id": 1
+  },
+  {
+   "op": "completeClose",
+   "id": 1,
+   "now": 4000
+  },
+  {
+   "op": "completeClose",
+   "id": 1,
+   "now": 4000
+  },
+  {
+   "op": "abortConfirm",
+   "id": 1
+  },
+  {
+   "op": "leakSettle",
+   "id": 1
+  },
+  {
+   "op": "abortSend",
+   "id": 1
+  },
+  {
+   "op": "abortSend",
+   "id": 1
+  },
+  {
+   "op": "giveUp",
+   "id": 1,
+   "now": 10
+  },
+  {
+   "op": "abortConfirm",
+   "id": 1
+  },
+  {
+   "op": "abortLand",
+   "id": 1
+  },
+  {
+   "op": "abortConfirm",
+   "id": 1
+  },
+  {
+   "op": "prune",
+   "id": 1
+  },
+  {
+   "op": "abortSend",
+   "id": 1
+  },
+  {
+   "op": "abortLand",
+   "id": 1
+  }
+ ]
+}

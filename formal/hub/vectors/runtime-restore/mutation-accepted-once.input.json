@@ -1,0 +1,4 @@
+{"steps": [
+ {"op": "accept", "deployment": 0, "incarnation": 0, "request": 5},
+ {"op": "accept", "deployment": 0, "incarnation": 0, "request": 5},
+ {"op": "accept", "deployment": 0, "incarnation": 0, "request": 6}]}

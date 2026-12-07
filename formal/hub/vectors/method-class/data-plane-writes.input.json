@@ -1,0 +1,10 @@
+{"methods": [
+  {"service": "PublishService", "method": "BeginRegistryPublication"},
+  {"service": "BinaryCacheService", "method": "CreateCacheObjectUploads"},
+  {"service": "PublishService", "method": "SealRegistryPublicationManifest"},
+  {"service": "DirectUploadService", "method": "CompleteBatch"},
+  {"service": "PublishService", "method": "AdvanceReleaseChannel"},
+  {"service": "PublishService", "method": "UpsertStagedRelease"},
+  {"service": "AbilityDeploymentService", "method": "ReportPackageOverlay"},
+  {"service": "PublishService", "method": "RecordReleaseQualification"},
+  {"service": "BinaryCacheService", "method": "RegisterCacheNarinfos"}]}

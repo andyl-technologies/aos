@@ -1,0 +1,28 @@
+{
+ "pattern": "lease",
+ "steps": [
+  {
+   "op": "acquire",
+   "actor": 1,
+   "now": 0,
+   "token": 1
+  },
+  {
+   "op": "release",
+   "actor": 1
+  },
+  {
+   "op": "acquire",
+   "actor": 2,
+   "now": 10,
+   "token": 2
+  },
+  {
+   "op": "restore",
+   "holder": null,
+   "generation": 0,
+   "resource": 0,
+   "floor": 1
+  }
+ ]
+}

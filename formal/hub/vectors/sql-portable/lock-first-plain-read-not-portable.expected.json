@@ -1,0 +1,8 @@
+{"portable": false,
+ "guards":
+ [{"transition": "apply",
+   "transactionSnapshot": false,
+   "statementSnapshot": true,
+   "serial": true,
+   "guard": "no active ticket"}],
+ "allBacked": true}

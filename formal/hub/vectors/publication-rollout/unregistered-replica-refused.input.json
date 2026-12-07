@@ -1,0 +1,108 @@
+{
+ "placements": [
+  1
+ ],
+ "formats": {
+  "known": [
+   1,
+   2
+  ],
+  "written": [
+   {
+    "version": 1,
+    "members": [
+     1,
+     2
+    ]
+   },
+   {
+    "version": 2,
+    "members": [
+     1,
+     2,
+     3
+    ]
+   }
+  ],
+  "schemas": [
+   {
+    "release": 0,
+    "version": 1,
+    "required": [
+     1,
+     2
+    ],
+    "permitted": []
+   },
+   {
+    "release": 1,
+    "version": 1,
+    "required": [
+     1,
+     2
+    ],
+    "permitted": []
+   },
+   {
+    "release": 1,
+    "version": 2,
+    "required": [
+     1,
+     2,
+     3
+    ],
+    "permitted": []
+   },
+   {
+    "release": 2,
+    "version": 2,
+    "required": [
+     1,
+     2,
+     3
+    ],
+    "permitted": []
+   }
+  ]
+ },
+ "steps": [
+  {
+   "op": "create",
+   "release": 1,
+   "id": 1,
+   "parent": null,
+   "required": [
+    1
+   ],
+   "now": 0,
+   "version": 1
+  },
+  {
+   "op": "join",
+   "release": 1
+  },
+  {
+   "op": "create",
+   "release": 1,
+   "id": 1,
+   "parent": null,
+   "required": [
+    1
+   ],
+   "now": 0,
+   "version": 1
+  },
+  {
+   "op": "declare",
+   "id": 1,
+   "object": 5,
+   "release": 0
+  },
+  {
+   "op": "declare",
+   "id": 1,
+   "object": 5,
+   "release": 1
+  }
+ ]
+}

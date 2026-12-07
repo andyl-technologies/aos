@@ -46,6 +46,8 @@ and `inventoryPublish`, which changes what the catalog believes.
 
 namespace Hub.Cache
 
+variable [Placements]
+
 variable {w : World} {tm : Timing} {s : State}
 
 /-! ## Ticket row transitions -/

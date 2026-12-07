@@ -1,0 +1,16 @@
+{"written":
+ [{"placement": 7, "incarnation": 0, "claim": 1},
+  {"placement": 7, "incarnation": 0, "claim": 2}],
+ "steps":
+ [{"accepted": true},
+  {"accepted": true},
+  {"accepted": true},
+  {"reason": "superseded", "accepted": false},
+  {"accepted": true}],
+ "receipts": [],
+ "incarnation": 0,
+ "handled": [],
+ "granted":
+ [{"placement": 7, "incarnation": 0, "claim": 1},
+  {"placement": 7, "incarnation": 0, "claim": 2}],
+ "executions": []}

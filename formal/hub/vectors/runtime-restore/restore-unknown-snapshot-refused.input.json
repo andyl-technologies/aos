@@ -1,0 +1,4 @@
+{"steps": [
+ {"op": "restore", "snapshot": 0},
+ {"op": "reconcile", "deployment": 0},
+ {"op": "capture", "deployment": 4}]}

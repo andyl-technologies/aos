@@ -1,0 +1,8 @@
+{"portable": true,
+ "guards":
+ [{"transition": "apply",
+   "transactionSnapshot": true,
+   "statementSnapshot": true,
+   "serial": true,
+   "guard": "plan row exists"}],
+ "allBacked": true}

@@ -1,0 +1,31 @@
+{"topology_operations":
+ [{"target_generation": 0,
+   "target": "route/a",
+   "state": "cancelled",
+   "retry_after": null,
+   "retried_by": null,
+   "result": null,
+   "owner": null,
+   "needs": [],
+   "lease_expires_at": null,
+   "kind": "reconcile",
+   "id": 0,
+   "finished_at": 12,
+   "claims": 1,
+   "attempts": 0}],
+ "topology_operation_mutations":
+ [{"successor": null,
+   "outcome": "cancelled",
+   "operation_id": 0,
+   "idempotency_key": "k-1"}],
+ "steps":
+ [{"accepted": true},
+  {"accepted": true},
+  {"reason": "notWorkerStep", "accepted": false},
+  {"reason": "notWorkerStep", "accepted": false},
+  {"accepted": true},
+  {"accepted": true},
+  {"reason": "claimLost", "accepted": false}],
+ "desired_generation": [{"target": "route/a", "generation": 0}],
+ "child_actions":
+ [{"target": "route/a", "operation_id": 0, "generation": 0, "claim": 1}]}

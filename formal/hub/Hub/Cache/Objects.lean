@@ -26,6 +26,10 @@ a narinfo for a given hash always carries the same references and the same
 archive name, which is what lets inventory insist that a rescanned object
 matches its catalog row exactly.
 
+A deployment has a finite list of **placements** (`Placements`): buckets
+that each hold a copy of the cache. The model fixes neither their number nor
+their roles; a placement is a position in the list.
+
 A **location** is a placement and a key. The object store holds at most one
 object per location, and an object has an `Identity`: its strong tag, its
 size, and the provider's **upload version**. Two uploads of the same bytes
@@ -72,7 +76,8 @@ the grace is at least the deployment's skew bound.
 * `capability_dead_before_recovery`: a recoverer whose clock agrees with the
   provider's within the skew bound never treats a ticket as expired while
   its capability can still be used.
-* `Placement.mem_all`: the placement list is complete.
+* `Placement.mem_all`, `Placement.nodup_all`: the placement list is complete
+  and names no placement twice.
 * `Identity.accepts_exact`: the exact comparison accepts only the identity
   named.
 * `etag_size_accepts_identical`: tag and size accept a byte-identical
@@ -100,21 +105,32 @@ abbrev Hash := Nat
 /-- The name of a NAR archive. Several store paths may share one. -/
 abbrev NarId := Nat
 
-/-- A placement of the cache: one bucket and prefix. The model has two, which
-is enough to show every placement-scoped rule. -/
-inductive Placement where
-  /-- The placement that receives writes. -/
-  | primary
-  /-- A second complete copy. -/
-  | replica
-  deriving DecidableEq, Repr
+/-- The placements of a deployment: how many buckets (with their prefixes)
+the cache is stored in. It is part of the world a cache runs in, like
+`World`; it is a class, not a field of `World`, because the type of a
+location depends on it. Every definition and theorem of the cache model is
+stated for an arbitrary instance, so it holds for any finite list of
+placements, the empty list included. -/
+class Placements where
+  /-- The number of placements. -/
+  count : Nat
 
-/-- Every placement. -/
-def Placement.all : List Placement := [.primary, .replica]
+/-- A placement of the cache: one bucket and prefix, named by its position
+in the deployment's list. -/
+abbrev Placement [Placements] := Fin Placements.count
+
+/-- Every placement, in the deployment's order. -/
+def Placement.all [Placements] : List Placement := List.finRange Placements.count
 
 /-- The placement list is complete. -/
-theorem Placement.mem_all (p : Placement) : p ∈ Placement.all := by
-  cases p <;> simp [Placement.all]
+theorem Placement.mem_all [Placements] (p : Placement) : p ∈ Placement.all :=
+  List.mem_finRange p
+
+/-- The placement list names no placement twice. -/
+theorem Placement.nodup_all [Placements] : (Placement.all).Nodup :=
+  List.nodup_finRange _
+
+variable [Placements]
 
 /-- A surface object key. -/
 inductive Key where
@@ -149,10 +165,12 @@ under it. -/
 def needs (w : World) (h : Hash) : List Key :=
   .nar (w.narOf h) :: ((w.refsOf h).filter fun r => !decide (r = h)).map .narinfo
 
+omit [Placements] in
 /-- A narinfo needs its archive. -/
 theorem nar_mem_needs (w : World) (h : Hash) : .nar (w.narOf h) ∈ needs w h :=
   List.mem_cons_self
 
+omit [Placements] in
 /-- A narinfo needs the narinfo of every other store path it refers to. -/
 theorem ref_mem_needs {w : World} {h r : Hash} (ref : r ∈ w.refsOf h) (other : r ≠ h) :
     .narinfo r ∈ needs w h := by
@@ -177,6 +195,7 @@ def Identity.accepts (exact : Bool) (expect found : Identity) : Bool :=
   decide (expect.etag = found.etag) && decide (expect.size = found.size) &&
     (!exact || decide (expect.upload = found.upload))
 
+omit [Placements] in
 /-- The exact comparison accepts only the identity named. -/
 theorem Identity.accepts_exact {expect found : Identity} :
     expect.accepts true found = true ↔ found = expect := by
@@ -187,6 +206,7 @@ theorem Identity.accepts_exact {expect found : Identity} :
   · rintro ⟨⟨a, b⟩, c⟩; exact ⟨a.symm, b.symm, c.symm⟩
   · rintro ⟨a, b, c⟩; exact ⟨⟨a.symm, b.symm⟩, c.symm⟩
 
+omit [Placements] in
 /-- A comparison of tag and size accepts a later upload of the same bytes. -/
 theorem etag_size_accepts_identical (reviewed : Identity) (later : Nat) :
     reviewed.accepts false { reviewed with upload := later } = true := by
@@ -293,11 +313,13 @@ def isActive (objects : List Obj) (h : Hash) : Bool :=
 def catalogued (objects : List Obj) (h : Hash) : Bool :=
   objects.any fun o => decide (o.hash = h)
 
+omit [Placements] in
 /-- An active hash is one with an active row. -/
 theorem isActive_iff {objects : List Obj} {h : Hash} :
     isActive objects h = true ↔ ∃ o ∈ objects, o.hash = h ∧ o.active = true := by
   simp [isActive]
 
+omit [Placements] in
 /-- A hash is not active exactly when every row with it is tombstoned. -/
 theorem inactive_iff {objects : List Obj} {h : Hash} :
     isActive objects h = false ↔ ∀ o ∈ objects, o.hash = h → o.active = false := by
@@ -325,6 +347,7 @@ def Agrees : Pres → Option Identity → Prop
   | .present i, found => found = some i
   | .deleting i, found => found = none ∨ found = some i
 
+omit [Placements] in
 /-- An observation agrees with what was observed. -/
 theorem Agrees.ofObserved (found : Option Identity) : Agrees (Pres.ofObserved found) found := by
   cases found <;> simp [Pres.ofObserved, Agrees]
@@ -344,11 +367,13 @@ inductive Reach (w : World) (objects : List Obj) (roots : List Hash) : Hash → 
 
 variable {w : World} {objects : List Obj}
 
+omit [Placements] in
 /-- Everything reachable is an active object. -/
 theorem Reach.active {roots : List Hash} {h : Hash} (reach : Reach w objects roots h) :
     isActive objects h = true := by
   cases reach <;> assumption
 
+omit [Placements] in
 /-- **Adding roots never unprotects.** Everything kept alive by a set of
 roots is kept alive by any larger set. -/
 theorem Reach.mono {roots more : List Hash} (sub : ∀ r ∈ roots, r ∈ more) {h : Hash}
@@ -357,6 +382,7 @@ theorem Reach.mono {roots more : List Hash} (sub : ∀ r ∈ roots, r ∈ more) 
   | root isRoot act => exact .root (sub _ isRoot) act
   | step _ ref act ih => exact .step ih ref act
 
+omit [Placements] in
 /-- **Removing roots removes only their protection.** An object kept alive
 by two sets of roots together is kept alive by one of them alone, so taking
 one set away leaves everything the other protects. -/
@@ -377,6 +403,7 @@ theorem Reach.split {kept removed : List Hash} {h : Hash}
 def Collectable (w : World) (objects : List Obj) (roots : List Hash) (h : Hash) : Prop :=
   isActive objects h = true ∧ ¬ Reach w objects roots h
 
+omit [Placements] in
 /-- **Collection is monotone in the roots.** An object collectable under a
 larger set of roots is collectable under any smaller one; equivalently,
 adding a root reason never makes anything collectable. -/
@@ -463,6 +490,7 @@ def Timing.standard : Timing :=
     tombstoneRetention := 30 * 86400, ticketRetention := 14 * 86400,
     planRetention := 30 * 86400, cleanupPage := 128, job := Timing.deletion }
 
+omit [Placements] in
 /-- The deployed constants satisfy the inequalities. -/
 theorem Timing.standard_valid : Timing.standard.Valid :=
   { lease_pos := by decide
@@ -473,6 +501,7 @@ theorem Timing.standard_valid : Timing.standard.Valid :=
     page_pos := by decide
     job_valid := ⟨by decide, by decide, by decide, by decide, by decide⟩ }
 
+omit [Placements] in
 /-- **A capability is dead before its ticket is recovered.** A ticket begun at
 `begun` on the server's clock carries a capability the provider honours until
 its own clock passes `begun + capabilityLifetime` (give or take the skew

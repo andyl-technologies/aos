@@ -1,0 +1,10 @@
+{"steps":
+ [{"accepted": true},
+  {"accepted": true},
+  {"reason": "notAdmitted", "accepted": false},
+  {"reason": "nonce:replayed", "accepted": false},
+  {"accepted": true},
+  {"accepted": true}],
+ "sent": [{"nonce": 2, "expires": 151}],
+ "ready": [],
+ "nonces": [{"nonce": 1, "expires": 150}, {"nonce": 2, "expires": 151}]}

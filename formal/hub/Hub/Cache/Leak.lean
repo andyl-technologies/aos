@@ -13,8 +13,10 @@ that makes the job dead, whether a failure that used the last attempt, a
 lapse, a cascade behind a dead prerequisite, or an operator's abandon,
 writes a **leak record** for the job's location in the same transaction
 (`death_writes_leak`). The record is a row of its own. No step on the job
-table removes one (`leak_outlives_job`), and pruning the dead job row
-changes neither the ledger nor the records (`prune_keeps_charges`).
+table takes a location off the record (`leak_outlives_job`; a second death
+at a location replaces its open record, so a location has at most one), and
+pruning the dead job row changes neither the ledger nor the records
+(`prune_keeps_charges`).
 
 A leak record is consumed only by an observation of its location:
 
@@ -61,7 +63,8 @@ stating it needs the stored size tied to the ticket's.
 
 * `death_writes_leak`: the step that makes a job dead writes its leak
   record.
-* `leak_outlives_job`: no step on the job table removes a leak record.
+* `leak_outlives_job`: no step on the job table takes a location off the
+  leak record.
 * `prune_keeps_charges`: pruning a job changes neither the ledger, the
   committed counter, nor the leak records.
 * `ChargeInv.initial`, `ChargeInv.step`, `ChargeInv.reach`: the invariant.
@@ -75,6 +78,8 @@ stating it needs the stored size tied to the ticket's.
 -/
 
 namespace Hub.Cache
+
+variable [Placements]
 
 open Hub.Job (Phase)
 
@@ -91,34 +96,40 @@ theorem death_writes_leak (e : JobEvent) {j : DelJob} (hj : j ∈ s.jobs.jobs)
     (dead : (deathRow tm.job s.jobs.jobs e j).phase = .dead reason) :
     ⟨j.id, j.payload.size, reason⟩ ∈ (apply .strict w tm s (.job e)).leaks := by
   have written : (⟨j.id, j.payload.size, reason⟩ : Leak) ∈ jobLeaks tm.job s.jobs.jobs e :=
-    List.mem_filterMap.mpr ⟨j, hj, by simp [dead, alive]⟩
+    List.mem_filterMap.mpr ⟨j, hj, by simp [leakRow, dead, alive]⟩
   cases e with
-  | fail id claim now => exact List.mem_append_right _ written
-  | lapse id now => exact List.mem_append_right _ written
-  | cascade id now => exact List.mem_append_right _ written
-  | abandon id now => exact List.mem_append_right _ written
+  | fail id claim now => exact mem_recordLeaks_new written
+  | lapse id now => exact mem_recordLeaks_new written
+  | cascade id now => exact mem_recordLeaks_new written
+  | abandon id now => exact mem_recordLeaks_new written
   | submit | release | claim | heartbeat | complete | prune | crash =>
     simp only [deathRow, id] at dead
     simp [dead, Phase.isDead] at alive
 
-/-- **No step on the job table removes a leak record.** -/
+/-- **No step on the job table takes a location off the leak record.** A
+location with a leak record before the step has one after it: the same
+record, or, when the step made another job dead at that location, the new
+record that replaced it. -/
 theorem leak_outlives_job (e : JobEvent) {x : Leak} (hx : x ∈ s.leaks) :
-    x ∈ (apply .strict w tm s (.job e)).leaks := by
+    ∃ y ∈ (apply .strict w tm s (.job e)).leaks, y.job.loc = x.job.loc := by
   cases e with
   | claim id worker now =>
     simp only [apply]
-    split <;> exact hx
-  | complete id claim result now => exact hx
+    split <;> exact ⟨x, hx, rfl⟩
+  | complete id claim result now => exact ⟨x, hx, rfl⟩
   | submit | release | heartbeat | fail | lapse | cascade | abandon | prune | crash =>
-    exact List.mem_append_left _ hx
+    exact recordLeaks_keeps hx
 
 /-- **Pruning a job strands no charge.** It changes neither the ledger nor
 the committed counter, and keeps every leak record. -/
 theorem prune_keeps_charges (id : JobId) (now : Nat) :
     (apply .strict w tm s (.job (.prune id now))).ledger = s.ledger ∧
       (apply .strict w tm s (.job (.prune id now))).used = s.used ∧
-      ∀ x ∈ s.leaks, x ∈ (apply .strict w tm s (.job (.prune id now))).leaks :=
-  ⟨rfl, rfl, fun _ hx => leak_outlives_job _ hx⟩
+      ∀ x ∈ s.leaks, x ∈ (apply .strict w tm s (.job (.prune id now))).leaks := by
+  refine ⟨rfl, rfl, fun x hx => ?_⟩
+  show x ∈ recordLeaks s.leaks (jobLeaks tm.job s.jobs.jobs (.prune id now))
+  rw [jobLeaks_quiet (fun _ => rfl), recordLeaks_nil]
+  exact hx
 
 /-! ## Charges -/
 
@@ -445,8 +456,8 @@ theorem ChargeInv.rows (charge : ChargeInv s) {s' : State} {id : JobId} {f : Del
       (Hub.Job.touch id f x).phase.terminal = true → ∃ y ∈ s'.leaks, y.job.loc = x.id.loc)
     (jobs : s'.jobs = s.jobs.update id f) (tickets : s'.tickets = s.tickets)
     (store : s'.store = s.store) (ledger : s'.ledger = s.ledger)
-    (leaks : ∀ x ∈ s.leaks, x ∈ s'.leaks) (receipts : s'.receipts = s.receipts) :
-    ChargeInv s' := by
+    (leaks : ∀ x ∈ s.leaks, ∃ y ∈ s'.leaks, y.job.loc = x.job.loc)
+    (receipts : s'.receipts = s.receipts) : ChargeInv s' := by
   refine charge.next ?_ ?_ ?_ ?_ ?_ ?_
   · rw [tickets, store]
     exact charge.written
@@ -460,7 +471,7 @@ theorem ChargeInv.rows (charge : ChargeInv s) {s' : State} {id : JobId} {f : Del
       rw [jobs]
       exact List.mem_map_of_mem hx
     · exact .inr (fate x hx live after)
-  · exact fun x hx _ => .inl ⟨x, leaks x hx, rfl⟩
+  · exact fun x hx _ => .inl (leaks x hx)
   · rw [receipts]
     exact fun r hr flying => .inl ⟨r, hr, flying, rfl⟩
 
@@ -630,7 +641,7 @@ theorem ChargeInv.step {t : State} (inv : Inv w s) (quota : QuotaInv w s) (charg
         (fun x => (Hub.Job.touch_lawful (Hub.Job.releaseRow_lawful (tm := tm.job) s.jobs.jobs)
           id).id x)
         (fun x _ live after => ?_) (jobApply_strict tm s.jobs (.release id)) rfl rfl rfl
-        (fun x hx => List.mem_append_left _ hx) rfl
+        (fun x hx => recordLeaks_keeps hx) rfl
       unfold Hub.Job.touch at after
       split at after
       · rw [(stays_live tm.job s.jobs.jobs x).1 after] at live
@@ -642,7 +653,7 @@ theorem ChargeInv.step {t : State} (inv : Inv w s) (quota : QuotaInv w s) (charg
         (fun x => (Hub.Job.touch_lawful (Hub.Job.beatRow_lawful (tm := tm.job) s.jobs.jobs
           claim now) id).id x)
         (fun x _ live after => ?_) (jobApply_strict tm s.jobs (.heartbeat id claim now)) rfl rfl
-        rfl (fun x hx => List.mem_append_left _ hx) rfl
+        rfl (fun x hx => recordLeaks_keeps hx) rfl
       unfold Hub.Job.touch at after
       split at after
       · rw [(stays_live tm.job s.jobs.jobs x).2.2 claim now after] at live
@@ -716,7 +727,7 @@ theorem ChargeInv.step {t : State} (inv : Inv w s) (quota : QuotaInv w s) (charg
     | prune id now =>
       refine charge.next charge.written (fun _ h => .inl h) (fun _ h => .inl h)
         (fun x hx live _ => .inl ⟨x, ?_, live, rfl⟩)
-        (fun x hx _ => .inl ⟨x, List.mem_append_left _ hx, rfl⟩)
+        (fun x hx _ => .inl (recordLeaks_keeps hx))
         (fun r hr flying => .inl ⟨r, hr, flying, rfl⟩)
       show x ∈ (jobApply .strict tm s.jobs (.prune id now)).jobs
       rw [jobApply_strict]
@@ -727,7 +738,7 @@ theorem ChargeInv.step {t : State} (inv : Inv w s) (quota : QuotaInv w s) (charg
           show x ∈ (jobApply .strict tm s.jobs (.crash worker)).jobs
           rw [jobApply_strict]
           exact hx, live, rfl⟩)
-        (fun x hx _ => .inl ⟨x, List.mem_append_left _ hx, rfl⟩)
+        (fun x hx _ => .inl (recordLeaks_keeps hx))
         (fun r hr flying => .inl ⟨r, hr, flying, rfl⟩)
   | land id attempt =>
     cases found : findReceipt s.receipts id attempt with
@@ -808,7 +819,7 @@ theorem ChargeInv.step {t : State} (inv : Inv w s) (quota : QuotaInv w s) (charg
     simp only [apply]
     split <;> first | exact charge | exact charge.still rfl rfl rfl rfl rfl rfl
   | inventoryBegin | inventoryHeartbeat | inventoryScan | inventoryFail | inventoryReap | root
-  | markBegin | markFail | acknowledge | planPrune | claimPrune | reap =>
+  | markBegin | markFail | acknowledge | planPrune | claimPrune | reap | hold | unhold =>
     exact charge.still rfl rfl rfl rfl rfl rfl
 
 /-- **The ledger is explained in every reachable state.** -/

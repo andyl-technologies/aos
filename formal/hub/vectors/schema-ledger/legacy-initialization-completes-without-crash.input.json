@@ -1,0 +1,34 @@
+{
+ "plan": {
+  "baseline": 0,
+  "target": 2,
+  "lengths": [
+   {
+    "generation": 1,
+    "length": 2
+   },
+   {
+    "generation": 2,
+    "length": 1
+   }
+  ]
+ },
+ "steps": [],
+ "legacy": {
+  "total": 2,
+  "steps": [
+   "statement",
+   "connect",
+   "connect",
+   "stamp",
+   "statement",
+   "statement",
+   "statement",
+   "stamp",
+   "stamp",
+   "crash",
+   "crash",
+   "connect"
+  ]
+ }
+}

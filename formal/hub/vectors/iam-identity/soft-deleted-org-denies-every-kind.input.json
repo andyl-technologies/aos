@@ -1,0 +1,158 @@
+{
+  "steps": [
+    {
+      "op": "createPrincipal",
+      "id": 7,
+      "human": true
+    },
+    {
+      "op": "createOrg",
+      "org": 1,
+      "founder": 7
+    },
+    {
+      "op": "issueToken",
+      "minter": 7,
+      "owner": 7,
+      "scope": "org:00000000000000000000000000000001",
+      "perms": [
+        "publish",
+        "read"
+      ]
+    },
+    {
+      "op": "startFamily",
+      "token": 1
+    },
+    {
+      "op": "login",
+      "user": 7
+    },
+    {
+      "op": "admit",
+      "credential": {
+        "bearer": 1
+      },
+      "claims": {
+        "scope": "instance",
+        "perms": [
+          "publish"
+        ]
+      },
+      "expires": 100,
+      "clock": 0,
+      "permission": "publish",
+      "target": "org:00000000000000000000000000000001"
+    },
+    {
+      "op": "admit",
+      "credential": {
+        "session": 4
+      },
+      "claims": {
+        "scope": "instance",
+        "perms": [
+          "publish"
+        ]
+      },
+      "expires": 100,
+      "clock": 0,
+      "permission": "publish",
+      "target": "org:00000000000000000000000000000001"
+    },
+    {
+      "op": "softDeleteOrg",
+      "org": 1,
+      "clock": 1000
+    },
+    {
+      "op": "admit",
+      "credential": {
+        "bearer": 1
+      },
+      "claims": {
+        "scope": "instance",
+        "perms": [
+          "publish"
+        ]
+      },
+      "expires": 100,
+      "clock": 0,
+      "permission": "publish",
+      "target": "org:00000000000000000000000000000001"
+    },
+    {
+      "op": "admit",
+      "credential": {
+        "refreshed": 2
+      },
+      "claims": {
+        "scope": "instance",
+        "perms": [
+          "publish"
+        ]
+      },
+      "expires": 100,
+      "clock": 0,
+      "permission": "publish",
+      "target": "org:00000000000000000000000000000001"
+    },
+    {
+      "op": "admit",
+      "credential": {
+        "session": 4
+      },
+      "claims": {
+        "scope": "instance",
+        "perms": [
+          "publish"
+        ]
+      },
+      "expires": 100,
+      "clock": 0,
+      "permission": "publish",
+      "target": "org:00000000000000000000000000000001"
+    },
+    {
+      "op": "purgeOrg",
+      "org": 1,
+      "clock": 2000
+    },
+    {
+      "op": "restoreOrg",
+      "org": 1
+    },
+    {
+      "op": "admit",
+      "credential": {
+        "bearer": 1
+      },
+      "claims": {
+        "scope": "instance",
+        "perms": [
+          "publish"
+        ]
+      },
+      "expires": 100,
+      "clock": 0,
+      "permission": "publish",
+      "target": "org:00000000000000000000000000000001"
+    },
+    {
+      "op": "admit",
+      "credential": {
+        "session": 4
+      },
+      "claims": {
+        "scope": "instance",
+        "perms": [
+          "publish"
+        ]
+      },
+      "expires": 100,
+      "clock": 0,
+      "permission": "publish",
+      "target": "org:00000000000000000000000000000001"
+    }
+  ]
+}

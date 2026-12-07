@@ -39,6 +39,17 @@ it. The runs differ in what races with applying that plan.
 
 namespace Hub.Cache.Counterexample
 
+/-- The counterexamples run in a deployment with two placements. A failure
+exhibited with two is a failure of the rule for any deployment that has at
+least those two. -/
+local instance twoPlacements : Placements := ⟨2⟩
+
+/-- The placement the runs write to. -/
+def primary : Placement := ⟨0, by decide⟩
+
+/-- A second placement, which the runs leave empty. -/
+def replica : Placement := ⟨1, by decide⟩
+
 /-- A world where each store path has its own archive, store path 1 refers
 to store path 2, and nothing else refers to anything. -/
 def world : World :=
@@ -74,10 +85,10 @@ theorem witnesses_reaches {pol : Policy} {events : List Event} {bad : State → 
   · cases h
 
 /-- The narinfo of store path 3 on the primary placement. -/
-def narinfoLoc : Loc := ⟨.primary, .narinfo 3⟩
+def narinfoLoc : Loc := ⟨primary, .narinfo 3⟩
 
 /-- The archive of store path 3 on the primary placement. -/
-def narLoc : Loc := ⟨.primary, .nar 3⟩
+def narLoc : Loc := ⟨primary, .nar 3⟩
 
 /-- The job deleting the narinfo, created by the apply at epoch 4. -/
 def narinfoJob : JobId := ⟨narinfoLoc, 4⟩
@@ -87,9 +98,9 @@ def narJob : JobId := ⟨narLoc, 4⟩
 
 /-- Store path 3 is uploaded, archive first, and catalogued. -/
 def published : List Event :=
-  [.ticketBegin 1 (.nar 3) .primary 100 1, .upload 1 503, .ticketComplete 1 2,
-   .ticketBegin 2 (.narinfo 3) .primary 10 3, .upload 2 103, .ticketComplete 2 4,
-   .inventoryBegin 50, .inventoryScan 1 .primary, .inventoryScan 1 .replica,
+  [.ticketBegin 1 (.nar 3) primary 100 1, .upload 1 503, .ticketComplete 1 2,
+   .ticketBegin 2 (.narinfo 3) primary 10 3, .upload 2 103, .ticketComplete 2 4,
+   .inventoryBegin 50, .inventoryScan 1 primary, .inventoryScan 1 replica,
    .inventoryPublish 1 55]
 
 /-- A first sweep is planned and acknowledged. -/
@@ -120,7 +131,7 @@ def narinfoWithoutNar (t : State) : Bool :=
 and uploads just after the collection finished. -/
 def skewRun : List Event :=
   published ++ acknowledged ++ planned ++
-    [.ticketBegin 20 (.narinfo 3) .primary 10 121, .gcApply 2 122] ++
+    [.ticketBegin 20 (.narinfo 3) primary 10 121, .gcApply 2 122] ++
     deleteNarinfo ++ deleteNar ++ [.upload 20 103]
 
 /-- **Write skew between ticket begin and apply serves a narinfo with no
@@ -143,7 +154,7 @@ theorem skew_refused : refusedAt .strict skewRun 19 = true := by decide
 request lands. -/
 def identicalRun : List Event :=
   published ++ acknowledged ++ planned ++
-    [.ticketBegin 20 (.narinfo 3) .primary 10 121, .gcApply 2 122, .upload 20 103,
+    [.ticketBegin 20 (.narinfo 3) primary 10 121, .gcApply 2 122, .upload 20 103,
      .ticketComplete 20 123, .job (.claim narinfoJob 1 200), .land narinfoJob 0]
 
 /-- **A delete conditional on tag and size deletes a fresh upload of the
@@ -185,10 +196,10 @@ theorem live_root_query_refused : refusedAt .strict liveRootRun 16 = true := by 
 
 /-- Both tickets are pruned by age before any inventory ran. -/
 def pruneRun : List Event :=
-  [.ticketBegin 1 (.nar 3) .primary 100 1, .upload 1 503, .ticketComplete 1 2,
-   .ticketBegin 2 (.narinfo 3) .primary 10 3, .upload 2 103, .ticketComplete 2 4,
+  [.ticketBegin 1 (.nar 3) primary 100 1, .upload 1 503, .ticketComplete 1 2,
+   .ticketBegin 2 (.narinfo 3) primary 10 3, .upload 2 103, .ticketComplete 2 4,
    .ticketPrune 1 1000, .ticketPrune 2 1000,
-   .inventoryBegin 1001, .inventoryScan 1 .primary, .inventoryScan 1 .replica,
+   .inventoryBegin 1001, .inventoryScan 1 primary, .inventoryScan 1 replica,
    .inventoryPublish 1 1006]
 
 /-- **Pruning a ticket no inventory covered orphans its upload.** The
@@ -209,7 +220,7 @@ theorem prune_uncovered_refused : refusedAt .strict pruneRun 6 = true := by deci
 /-- A scan is taken before the apply and published after the deletion. -/
 def staleScanRun : List Event :=
   published ++ acknowledged ++ planned ++
-    [.inventoryBegin 121, .inventoryScan 2 .primary, .inventoryScan 2 .replica, .gcApply 2 122] ++
+    [.inventoryBegin 121, .inventoryScan 2 primary, .inventoryScan 2 replica, .gcApply 2 122] ++
     deleteNarinfo ++ deleteNar ++
     [.close narinfoJob 0, .close narJob 0, .inventoryPublish 2 140]
 
@@ -252,17 +263,17 @@ theorem lax_dependency_refused : refusedAt .strict laxRun 19 = true := by decide
 first, collected in one plan, and the dependency's narinfo is deleted
 first. -/
 def bottomUpRun : List Event :=
-  [.ticketBegin 1 (.nar 2) .primary 100 1, .upload 1 502, .ticketComplete 1 2,
-   .ticketBegin 2 (.narinfo 2) .primary 10 3, .upload 2 102, .ticketComplete 2 4,
-   .ticketBegin 3 (.nar 1) .primary 100 5, .upload 3 501, .ticketComplete 3 6,
-   .ticketBegin 4 (.narinfo 1) .primary 10 7, .upload 4 101, .ticketComplete 4 8,
-   .inventoryBegin 50, .inventoryScan 1 .primary, .inventoryScan 1 .replica,
+  [.ticketBegin 1 (.nar 2) primary 100 1, .upload 1 502, .ticketComplete 1 2,
+   .ticketBegin 2 (.narinfo 2) primary 10 3, .upload 2 102, .ticketComplete 2 4,
+   .ticketBegin 3 (.nar 1) primary 100 5, .upload 3 501, .ticketComplete 3 6,
+   .ticketBegin 4 (.narinfo 1) primary 10 7, .upload 4 101, .ticketComplete 4 8,
+   .inventoryBegin 50, .inventoryScan 1 primary, .inventoryScan 1 replica,
    .inventoryPublish 1 55,
    .markBegin 1 100, .markComplete 1 [] [], .planCreate 1 [⟨1, 1, 100⟩, ⟨2, 1, 100⟩] [] 110,
    .acknowledge 1 111,
    .markBegin 2 120, .markComplete 2 [] [], .planCreate 2 [⟨1, 1, 100⟩, ⟨2, 1, 100⟩] [] 121,
    .gcApply 2 122,
-   .job (.claim ⟨⟨.primary, .narinfo 2⟩, 6⟩ 1 131), .land ⟨⟨.primary, .narinfo 2⟩, 6⟩ 0]
+   .job (.claim ⟨⟨primary, .narinfo 2⟩, 6⟩ 1 131), .land ⟨⟨primary, .narinfo 2⟩, 6⟩ 0]
 
 /-- **Deleting bottom-up serves a path whose dependency is gone.** With the
 claim-time check off, the dependency's narinfo is deleted while the narinfo
@@ -272,7 +283,7 @@ dependency for good. -/
 theorem bottom_up_serves_broken_closure :
     ∃ t, Star (StepUnder { Policy.strict with strictDependency := false } world timing)
         State.initial t ∧
-      ((t.store ⟨.primary, .narinfo 1⟩).isSome && (t.store ⟨.primary, .narinfo 2⟩).isNone) =
+      ((t.store ⟨primary, .narinfo 1⟩).isSome && (t.store ⟨primary, .narinfo 2⟩).isNone) =
         true :=
   witnesses_reaches (events := bottomUpRun) (by decide)
 

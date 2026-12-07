@@ -29,6 +29,11 @@ the login.
   the login again. This is deliberate: re-delivering would hand a second
   copy of a login to whoever holds the device code.
 * **Denial is final** (`denied_never_delivers`).
+* **An approval can be withdrawn until it is collected.** `deny` applies to
+  a pending grant and to an approved one that no poll has collected yet. The
+  user who approved by mistake, and the transaction that deletes the
+  approving user, both end the grant this way; a grant that has been
+  delivered is a login and is ended by revoking that login.
 
 ## Passkey counters
 
@@ -129,13 +134,24 @@ inductive Event where
   /-- A signed-in user approves, with the user's grants and the context of
   the requested scope as read by the approving transaction. -/
   | approve (code : Nat) (grants : List Iam.Grant) (ctx : Context) (clock : Nat)
-  /-- A signed-in user denies. -/
+  /-- A signed-in user denies a pending authorization, or an approval is
+  withdrawn before the CLI collects it. -/
   | deny (code : Nat)
   /-- The CLI polls and collects an approved login. -/
   | poll (code : Nat) (clock : Nat)
   /-- Delete a finished or expired row. -/
   | prune (code : Nat) (clock : Nat)
   deriving DecidableEq, Repr
+
+/-- Whether a phase is an approval. -/
+def Phase.isApproved : Phase → Bool
+  | .approved _ => true
+  | _ => false
+
+/-- A phase is an approval exactly when it carries permissions. -/
+theorem Phase.isApproved_iff (phase : Phase) :
+    phase.isApproved = true ↔ ∃ perms, phase = .approved perms := by
+  cases phase <;> simp [Phase.isApproved]
 
 /-- When a step may happen. -/
 def Allowed (tm : Timing) (s : State) : Event → Prop
@@ -146,7 +162,7 @@ def Allowed (tm : Timing) (s : State) : Event → Prop
     | none => False
   | .deny code =>
     match s.devices code with
-    | some grant => grant.phase = .pending
+    | some grant => grant.phase = .pending ∨ grant.phase.isApproved = true
     | none => False
   | .poll code clock =>
     match s.devices code with
@@ -194,7 +210,8 @@ inductive Refusal where
   | unknown
   /-- The authorization has expired by this replica's clock. -/
   | expired
-  /-- Approve or deny: the authorization is no longer pending. -/
+  /-- Approve: the authorization is no longer pending. Deny: it was already
+  denied or delivered. -/
   | notPending
   /-- Poll: the authorization is still waiting for the user. -/
   | pending
@@ -205,16 +222,6 @@ inductive Refusal where
   /-- Prune: the authorization may still be completed. -/
   | stillLive
   deriving DecidableEq, Repr
-
-/-- Whether a phase is an approval. -/
-def Phase.isApproved : Phase → Bool
-  | .approved _ => true
-  | _ => false
-
-/-- A phase is an approval exactly when it carries permissions. -/
-theorem Phase.isApproved_iff (phase : Phase) :
-    phase.isApproved = true ↔ ∃ perms, phase = .approved perms := by
-  cases phase <;> simp [Phase.isApproved]
 
 /-- Whether a step is allowed can be computed. -/
 instance (tm : Timing) (s : State) (e : Event) : Decidable (Allowed tm s e) := by
@@ -334,7 +341,9 @@ theorem Inv.step {s t : State} (inv : Inv s) (step : Step tm s t) : Inv t := by
     | some old =>
       simp only [Allowed, found] at allowed
       simp only [apply, found]
-      exact inv.rewrite found (by rw [allowed]; simp)
+      refine inv.rewrite found fun delivered => ?_
+      rw [delivered] at allowed
+      simp [Phase.isApproved] at allowed
   | poll code clock =>
     cases found : s.devices code with
     | none => simp [Allowed, found] at allowed
@@ -444,7 +453,9 @@ theorem denied_step {s : State} {e : Event} {code : Nat} (allowed : Allowed tm s
     | some old =>
       simp only [Allowed, found] at allowed
       simp only [apply, found]
-      exact rewritten target old _ found (by rw [allowed]; simp)
+      refine rewritten target old _ found fun denied => ?_
+      rw [denied] at allowed
+      simp [Phase.isApproved] at allowed
   | poll target clock =>
     cases found : s.devices target with
     | none => simp [Allowed, found] at allowed

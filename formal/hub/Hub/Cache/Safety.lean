@@ -93,6 +93,8 @@ safety, and it is inherent in what a lease is.
 
 namespace Hub.Cache
 
+variable [Placements]
+
 variable {w : World} {tm : Timing} {s : State}
 
 /-! ## The epoch fence -/
@@ -342,6 +344,8 @@ theorem EpochInv.step {t : State} (inv : EpochInv w s) (step : Step w tm s t) : 
   | receiptPrune id attempt => exact inv.still rfl rfl rfl rfl rfl rfl
   | reap hash now => exact inv.bump rfl rfl rfl rfl
   | writeOff loc => exact inv.still rfl rfl rfl rfl rfl rfl
+  | hold bytes => exact inv.still rfl rfl rfl rfl rfl rfl
+  | unhold bytes => exact inv.still rfl rfl rfl rfl rfl rfl
 
 /-- The epoch fence's invariant holds in every reachable state. -/
 theorem EpochInv.reach (reach : Reachable w tm s) : EpochInv w s :=
@@ -415,7 +419,7 @@ theorem step_keeps_bytes {t : State} (step : Step w tm s t) {l : Loc}
     | crash => exact stored
   | ticketBegin | ticketPrune | inventoryBegin | inventoryHeartbeat | inventoryScan
   | inventoryFail | inventoryReap | root | markBegin | markFail | acknowledge | planPrune
-  | claimPrune | close | receiptPrune | reap | writeOff => exact stored
+  | claimPrune | close | receiptPrune | reap | writeOff | hold | unhold => exact stored
 
 /-- **A live object's bytes are never deleted.** If an object is active and
 its narinfo, or its archive, is stored on a placement, then after any step
@@ -591,7 +595,7 @@ theorem rooted_stays_active (inv : EpochInv w s) {t : State} (step : Step w tm s
     | crash => exact act
   | ticketBegin | ticketPrune | inventoryBegin | inventoryHeartbeat | inventoryScan
   | inventoryFail | inventoryReap | root | markBegin | markFail | acknowledge | planPrune
-  | claimPrune | close | receiptPrune | writeOff => exact act
+  | claimPrune | close | receiptPrune | writeOff | hold | unhold => exact act
 
 /-- **The headline.** In a reachable state, take an object that is active
 and that a root reason active at the head mark's cutoff keeps alive. After

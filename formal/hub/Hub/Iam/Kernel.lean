@@ -61,6 +61,14 @@ publish grant went away.
   (`Claims.scope = none`); the kernel then denies.
 * Ignore permission names in claims that `Permission.parse` does not know.
 
+## Scope keys
+
+`Scope.parse` reads a stored key by structure: the word `instance`, or a kind
+name, one colon, and exactly 32 lowercase hexadecimal digits. Nothing else
+parses. `Hub.Iam.Canonical` proves that parsing and `Scope.name` are inverse,
+so each scope has one key, and that a key in any other spelling authorizes
+nothing.
+
 ## Theorems
 
 * `Grant.allows_iff`, `allow_iff`: `allow` is true exactly when a grant on an
@@ -138,23 +146,65 @@ def ScopeKind.name : ScopeKind → String
 def ScopeKind.parse (name : String) : Option ScopeKind :=
   [ScopeKind.org, .project, .registry, .cache].find? fun kind => kind.name == name
 
+/-- The sixteen lowercase hexadecimal digits, in order of value. -/
+def hexDigits : List Char :=
+  ['0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'a', 'b', 'c', 'd', 'e', 'f']
+
+/-- The position of the first occurrence of a character in a list. -/
+def position (c : Char) : List Char → Option Nat
+  | [] => none
+  | d :: rest => if c = d then some 0 else (position c rest).map (· + 1)
+
 /-- The value of a lowercase hexadecimal digit. Uppercase digits have none:
 one identity has one spelling. -/
 def hexValue (c : Char) : Option Nat :=
-  if '0' ≤ c ∧ c ≤ '9' then some (c.toNat - '0'.toNat)
-  else if 'a' ≤ c ∧ c ≤ 'f' then some (c.toNat - 'a'.toNat + 10)
-  else none
+  position c hexDigits
+
+/-- The lowercase hexadecimal digit with the given value. -/
+def hexDigit (value : Nat) : Char :=
+  hexDigits.getD value '0'
+
+/-- The number a string of lowercase hexadecimal digits denotes, least
+significant digit first. -/
+def hexNumber : List Char → Option Nat
+  | [] => some 0
+  | c :: rest =>
+    match hexValue c, hexNumber rest with
+    | some digit, some value => some (value * 16 + digit)
+    | _, _ => none
+
+/-- The `width` least significant hexadecimal digits of a number, least
+significant first. -/
+def hexDigitsOf : Nat → Nat → List Char
+  | 0, _ => []
+  | width + 1, value => hexDigit (value % 16) :: hexDigitsOf width (value / 16)
 
 /-- The number a string of lowercase hexadecimal digits denotes. -/
 def parseHex (digits : List Char) : Option Nat :=
-  digits.foldlM (fun value c => (hexValue c).map fun digit => value * 16 + digit) 0
+  hexNumber digits.reverse
 
 /-- The last `width` lowercase hexadecimal digits of a number, most
 significant first. -/
-def renderHex : Nat → Nat → List Char
-  | 0, _ => []
-  | width + 1, value =>
-    renderHex width (value / 16) ++ ["0123456789abcdef".toList.getD (value % 16) '0']
+def renderHex (width value : Nat) : List Char :=
+  (hexDigitsOf width value).reverse
+
+/-- Splits a key at its first colon into what precedes it and what follows. A
+key without a colon does not split. -/
+def splitColon : List Char → Option (List Char × List Char)
+  | [] => none
+  | c :: rest =>
+    if c = ':' then some ([], rest)
+    else (splitColon rest).map fun parts => (c :: parts.1, parts.2)
+
+/-- The scope a key's characters name: see `Scope.parse`. -/
+def Scope.parseChars (key : List Char) : Option Scope :=
+  match splitColon key with
+  | some (kind, id) =>
+    if id.length = 32 then
+      (ScopeKind.parse (String.ofList kind)).bind fun parsed =>
+        (parseHex id).map (Scope.resource parsed)
+    else none
+  | none => none
 
 /-- The scope a canonical key names. The grammar is closed:
 
@@ -168,16 +218,12 @@ lower_hex_32  := 32 lowercase hexadecimal digits
 ```
 
 Slugs, uppercase digits, other lengths, and other prefixes name no scope. A
-grant or a claim whose scope does not parse matches nothing. -/
+grant or a claim whose scope does not parse matches nothing. The key is split
+at its first colon, so a key with a second colon names no scope: a colon is
+not a hexadecimal digit. `Hub.Iam.Canonical` proves that `Scope.parse` and
+`Scope.name` are inverse on canonical keys. -/
 def Scope.parse (key : String) : Option Scope :=
-  if key = "instance" then some .instance
-  else
-    match key.splitOn ":" with
-    | [kind, id] =>
-      if id.length = 32 then
-        (ScopeKind.parse kind).bind fun parsed => (parseHex id.toList).map (Scope.resource parsed)
-      else none
-    | _ => none
+  if key = "instance" then some .instance else Scope.parseChars key.toList
 
 /-- The canonical key of a scope. -/
 def Scope.name : Scope → String

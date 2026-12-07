@@ -2,6 +2,8 @@ import Hub.Lifecycle.SchemaInvariant
 import Hub.Lifecycle.Versions
 import Hub.Lifecycle.SealInvariant
 import Hub.Lifecycle.RestoreInvariant
+import Reference.LifecycleDurable
+import Reference.LifecycleSystem
 import Reference.Json
 import Reference.Run
 
@@ -14,6 +16,13 @@ rotation, and backup and restore. Replicas, deployments, keys, objects,
 credentials, and jobs are named by numbers; protocol families, capabilities,
 and message members by strings.
 
+The commands for durable rows across a restore, pruning, registration
+expiry, backup archives, and the migration ledger are in
+`Reference.LifecycleDurable`, with the writers the modules share; the
+commands for the composed machines (one restore step over every kind of
+row, and the schema joined with the registrations) are in
+`Reference.LifecycleSystem`. This module's table includes both.
+
 Each replay command runs its steps through the model's `trace`: a refused
 step changes nothing and the run goes on. A command that takes `rules` can
 replay the same steps under one of the weakened checks the model defines for
@@ -24,37 +33,6 @@ prevents.
 open Lean Hub.Lifecycle
 
 namespace Reference.Lifecycle
-
-/-! ## Shared writers -/
-
-/-- The name of a constructor without arguments, without its namespace. -/
-def reasonName {α : Type} [Repr α] (value : α) : String :=
-  ((toString (repr value)).splitOn ".").getLastD ""
-
-/-- The verdict of one replayed step. -/
-def verdictJson {ρ : Type} [Repr ρ] : Option ρ → Json
-  | none => Json.mkObj [("accepted", toJson true)]
-  | some why => Json.mkObj [("accepted", toJson false), ("reason", reasonName why)]
-
-/-- A list of numbers as a JSON array. -/
-def natsJson (values : List Nat) : Json :=
-  listJson (fun n : Nat => toJson n) values
-
-/-- An optional number as JSON. -/
-def natOptJson (value : Option Nat) : Json :=
-  optJson (fun n : Nat => toJson n) value
-
-/-- A list of numbers; absent means empty. -/
-def nats (j : Json) (key : String) : List Nat :=
-  fieldOr (List Nat) j key []
-
-/-- A list of strings; absent means empty. -/
-def strings (j : Json) (key : String) : List String :=
-  fieldOr (List String) j key []
-
-/-- The replay rules named by the input; absent means the specified ones. -/
-def rulesOf (j : Json) : String :=
-  fieldOr String j "rules" "strict"
 
 /-! ## `schema-admit`
 
@@ -108,7 +86,8 @@ def rowOf (j : Json) : Row :=
   { lineage := nat j "lineage", generation := nat j "generation", requires := nat j "requires",
     migrating := flag j "migrating", progress := nat j "progress" }
 
-/-- Reads what the binary finds: `null` or absent is an empty database, a string is a malformed one, an object is its schema row. -/
+/-- Reads what the binary finds: `null` or absent is an empty database, a
+string is a malformed one, an object is its schema row. -/
 def storedOf (j : Json) : Stored :=
   match j.getObjVal? "database" with
   | .ok (Json.str _) => .malformed
@@ -184,14 +163,16 @@ def run (j : Json) : Except String Json := do
       let b := binaryOf binary
       [("admission",
         Json.mkObj
-          [("verdict", reasonName (admit b (storedOf j))), ("plan", natsJson (plan b (storedOf j)))])]
+          [("verdict", reasonName (admit b (storedOf j))),
+           ("plan", natsJson (plan b (storedOf j)))])]
     | .error _ => []
   let legacy :=
     match j.getObjVal? "legacy" with
     | .ok l =>
       let identity := fieldOr Json l "identity" Json.null
       let db : LegacyDatabase :=
-        { identity := (nat identity "lineage", nat identity "generation"), version := nat l "version" }
+        { identity := (nat identity "lineage", nat identity "generation"),
+          version := nat l "version" }
       [("legacy",
         Json.mkObj [("admitted", toJson (legacyAdmit (nat l "lineage") (nat l "newest") db))])]
     | .error _ => []
@@ -287,7 +268,8 @@ def effectJson : Effect → Json
 
 /-- Builds the delete request the input describes and hands it to the executor it names. -/
 def deleteOf (j : Json) : Effect :=
-  let executor := if fieldOr String j "executor" "conditional" = "legacy" then .legacy else .conditional
+  let executor :=
+    if fieldOr String j "executor" "conditional" = "legacy" then .legacy else .conditional
   let recorded := fieldOpt Nat j "recorded"
   let request :=
     if flag j "omitNull" then issueDeleteOmitting (nat j "key") recorded
@@ -328,7 +310,8 @@ def run (j : Json) : Except String Json := do
   let peer := advertOf (fieldOr Json j "peer" Json.null)
   let decided := (items j "operations").map fun e =>
     let name := fieldOr String e "name" ""
-    (name, negotiate issuer peer { family := fieldOr String e "family" "", needs := strings e "needs" })
+    (name,
+      negotiate issuer peer { family := fieldOr String e "family" "", needs := strings e "needs" })
   let table := (items j "schemas").map fun e =>
     ((fieldOr String e "family" "", nat e "version"),
       ({ required := strings e "required", permitted := strings e "permitted" } : Schema String))
@@ -576,6 +559,7 @@ end RestoreReplay
 /-- The commands this module adds to `hub-model`. -/
 def commands : List Reference.Command :=
   [("schema-admit", SchemaAdmit.run), ("version-negotiate", VersionNegotiate.run),
-   ("seal-rotate", SealRotate.run), ("restore", RestoreReplay.run)]
+   ("seal-rotate", SealRotate.run), ("restore", RestoreReplay.run)] ++ durableCommands ++
+    systemCommands
 
 end Reference.Lifecycle

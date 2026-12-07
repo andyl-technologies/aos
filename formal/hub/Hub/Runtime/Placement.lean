@@ -67,6 +67,12 @@ refused.
   `remove` deletes the placement only when every live object has a verified
   presence on another placement that is neither draining nor removed.
 
+This module's drain is a bare transition with no actor, and its provider
+never loses an object. `Hub.Runtime.Drain` specifies the rest: the policy
+that authorizes a drain, the controller operation that executes it, a
+provider that loses objects, repair, and the proof that a live object
+always has a verified copy physically present on a placement in service.
+
 ## What backs each guard
 
 See `guards`. The fenced writes compare the scan row's claim number in the

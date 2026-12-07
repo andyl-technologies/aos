@@ -1,0 +1,16 @@
+{"steps":
+ [{"accepted": true},
+  {"accepted": true},
+  {"accepted": true},
+  {"accepted": true},
+  {"may": false},
+  {"accepted": true},
+  {"may": true},
+  {"may": true},
+  {"may": false}],
+ "policy": "open",
+ "owns": [{"user": 7, "org": 1}, {"user": 8, "org": 2}],
+ "orgs": [1, 2],
+ "counters":
+ [{"user": 7, "owned": 1}, {"user": 8, "owned": 1}, {"user": 20, "owned": 0}],
+ "captures": []}

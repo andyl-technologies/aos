@@ -1,0 +1,36 @@
+{"steps":
+ [{"accepted": true},
+  {"accepted": true},
+  {"accepted": true},
+  {"accepted": true},
+  {"accepted": true},
+  {"accepted": true},
+  {"accepted": true},
+  {"accepted": true},
+  {"hit": null},
+  {"accepted": true},
+  {"hit": null},
+  {"reason": "notRendered", "accepted": false}],
+ "purges":
+ [{"query": "",
+   "path": "/pkg/foo",
+   "encoding": "gzip",
+   "authority": "hub.example"}],
+ "entries":
+ [{"stored": 100,
+   "resource":
+   {"query": "",
+    "path": "/pkg/foo",
+    "encoding": "gzip",
+    "authority": "hub.example"},
+   "generation": 1,
+   "content": "v1"},
+  {"stored": 102,
+   "resource":
+   {"query": "",
+    "path": "/pkg/foo",
+    "encoding": "gzip",
+    "authority": "hub.example"},
+   "generation": 1,
+   "content": "v1"}],
+ "effective": 2}

@@ -2,6 +2,9 @@ import Hub.Clock
 import Hub.Lease
 import Hub.Epoch
 import Hub.Job
+import Hub.Lease.Timed
+import Hub.Job.Scheduled
+import Hub.Clock.Deployment
 import Reference.Json
 import Reference.Run
 
@@ -9,7 +12,9 @@ import Reference.Run
 # Reference commands: coordination
 
 `lease`, `epoch`, and `job`: the three coordination patterns every Hub
-controller instantiates. Each command replays a list of steps from an initial
+controller instantiates. `lease-timed` and `job-timed` run the lease and the
+job table beside the actors' clocks, so a vector can state when a takeover or
+a retry becomes possible; `clock-skew` checks a deployment's skew bound. Each command replays a list of steps from an initial
 state through the model's own `trace`, and prints for every step whether the
 model accepted it (and the reason if not), then the final state. A refused
 step changes nothing and the replay continues, so one vector can show a stale
@@ -17,7 +22,8 @@ actor being refused and the work carrying on.
 
 Actors, tokens, objects, jobs, workers, and values are strings. Every clock
 reading is the reading of the actor taking the step, given in the step as
-`now`; the commands keep no clock of their own.
+`now`; the first three commands keep no clock of their own, and the timed
+commands keep one clock per actor and take no readings from the input.
 -/
 
 open Lean
@@ -384,8 +390,254 @@ def run (j : Json) : Except String Json := do
 
 end Job
 
+/-! ## Clocks for the timed commands -/
+
+/-- The clocks an input names: each listed actor's reading, and zero for
+every other actor. -/
+def parseClocks (j : Json) : Hub.Clock.Clocks String :=
+  let listed := (items j "clocks").filterMap fun entry =>
+    (fieldOpt String entry "actor").map fun actor => (actor, nat entry "reading")
+  fun actor => (listed.lookup actor).getD 0
+
+/-- The actors an input's `clocks` field names. -/
+def clockActors (j : Json) : List String :=
+  (items j "clocks").filterMap fun entry => fieldOpt String entry "actor"
+
+/-- The readings of the named actors as JSON. -/
+def clocksJson (clocks : Hub.Clock.Clocks String) (actors : List String) : Json :=
+  listJson (fun actor => Json.mkObj [("actor", Json.str actor), ("reading", clocks actor)]) actors
+
+/-! ## `lease-timed`
+
+```text
+input:  {"timing": {"ttl": N, "heartbeat": N, "margin": N, "skew": N},
+         "resource": S,
+         "clocks": [{"actor": S, "reading": N}, ...],
+         "steps": [STEP, ...],
+         "ask": [{"actor": S}, ...]}
+STEP:   {"op": "elapse", "seconds": N}
+      | any step of `lease`, without `now`
+output: {"steps": [{"accepted": true} | {"accepted": false, "reason": S}, ...],
+         "holder": {"token": S, "expires": N} | null,
+         "generation": N,
+         "resource": S,
+         "clocks": [{"actor": S, "reading": N}, ...],
+         "answers": [{"actor": S, "reading": N, "holds": B, "mayAcquire": B,
+                      "remaining": N, "turn": "time" | "acquirer"}, ...]}
+```
+
+The lease of `Hub.Lease` run beside one clock per actor
+(`Hub.Lease.Timed`). `clocks` gives each actor's reading at the start; an
+actor not listed starts at zero, and readings that differ model skew. A lease
+step carries no reading: the model stamps it with its actor's clock.
+`elapse` advances every clock. Each entry of `ask` is answered from the final
+state for one actor: its reading, whether its token is current, whether the
+lease is expired by its clock (`mayAcquire`), the seconds until it is
+(`remaining`), and whose turn the takeover argument says it is. Reasons are
+those of `lease`. -/
+namespace LeaseTimed
+
+open Hub.Lease
+
+/-- One move of the input. -/
+def parseMove (j : Json) : Except String (Timed.Move String String String) := do
+  match fieldOr String j "op" "" with
+  | "elapse" => return .elapse (nat j "seconds")
+  | _ => return .act (← Lease.parseStep j)
+
+/-- The actor of a move, if it has one. -/
+def actorOf : Timed.Move String String String → Option String
+  | .act e => some (Lease.actorOf e)
+  | .elapse _ => none
+
+/-- The name of a fair actor. -/
+def actorName : Timed.Actor → String
+  | .time => "time"
+  | .acquirer => "acquirer"
+
+/-- The takeover questions for one actor. -/
+def answerJson (s : Timed.Sys String String String) (ask : Json) : Except String Json := do
+  let actor ← field String ask "actor"
+  return Json.mkObj
+    [("actor", actor),
+     ("reading", s.clocks actor),
+     ("holds", Json.bool (holds s.lease actor)),
+     ("mayAcquire", Json.bool (lapsed (s.clocks actor) s.lease.holder)),
+     ("remaining", Timed.remaining actor s),
+     ("turn", actorName (Timed.turn actor s))]
+
+/-- Replays lease steps and the passage of time beside the actors' clocks. -/
+def run (j : Json) : Except String Json := do
+  let tm := Lease.parseTiming j
+  let moves ← (items j "steps").mapM parseMove
+  let start : Timed.Sys String String String :=
+    ⟨State.initial (fieldOr String j "resource" ""), parseClocks j⟩
+  let (outcomes, final) := Timed.trace tm start moves
+  let actors := (clockActors j ++ moves.filterMap actorOf).eraseDups
+  let answers ← (items j "ask").mapM (answerJson final)
+  return Json.mkObj
+    [("steps", listJson (outcomeJson Lease.refusalName) outcomes),
+     ("holder", optJson Lease.claimJson final.lease.holder),
+     ("generation", final.lease.generation),
+     ("resource", final.lease.resource),
+     ("clocks", clocksJson final.clocks actors),
+     ("answers", Json.arr answers.toArray)]
+
+end LeaseTimed
+
+/-! ## `job-timed`
+
+```text
+input:  {"timing": {...as for `job`...},
+         "clocks": [{"actor": S, "reading": N}, ...],
+         "steps": [STEP, ...],
+         "ask": [{"id": S, "worker": S}, ...]}
+STEP:   {"op": "elapse", "seconds": N}
+      | any step of `job`, without `now`, with an optional "by": S
+output: {"steps": [{"accepted": true} | {"accepted": false, "reason": S}, ...],
+         "jobs": [JOB, ...],
+         "clocks": [{"actor": S, "reading": N}, ...],
+         "answers": [{"id": S, "worker": S, "reading": N, "claimable": B,
+                      "rank": [N, N], "turn": "time" | "claimer" | "resolver" | null}, ...]}
+```
+
+The job table of `Hub.Job` run beside one clock per worker
+(`Hub.Job.Timed`). A step carries no reading: a claim is stamped with the
+claiming worker's clock and every other step with the clock of the process
+named by `by` (default `"scheduler"`). `elapse` advances every clock. `JOB`
+is as for `job`. Each entry of `ask` is answered from the final state for one
+job and one worker: the worker's reading, whether the job is claimable by
+that reading, the job's measure on that clock, and whose turn the completion
+argument says it is (`null` when the job is absent, blocked, or finished).
+Reasons are those of `job`. -/
+namespace JobTimed
+
+open Hub.Job
+
+/-- One move of the input. -/
+def parseMove (j : Json) : Except String (Timed.Move String String String String) := do
+  match fieldOr String j "op" "" with
+  | "elapse" => return .elapse (nat j "seconds")
+  | _ => return .act (fieldOr String j "by" "scheduler") (← Job.parseStep j)
+
+/-- The processes a move names. -/
+def actorsOf : Timed.Move String String String String → List String
+  | .act actor (.claim _ worker _) => [worker, actor]
+  | .act actor _ => [actor]
+  | .elapse _ => []
+
+/-- The name of a fair actor. -/
+def actorName : Timed.Actor → String
+  | .time => "time"
+  | .claimer => "claimer"
+  | .resolver => "resolver"
+
+/-- The completion questions for one job and one worker. -/
+def answerJson (tm : Timing) (s : Timed.Sys String String String String) (ask : Json) :
+    Except String Json := do
+  let id ← field String ask "id"
+  let worker ← field String ask "worker"
+  let measure := Timed.rank tm id worker s
+  return Json.mkObj
+    [("id", id),
+     ("worker", worker),
+     ("reading", s.clocks worker),
+     ("claimable",
+       Json.bool (((s.table.find id).map (claimable tm (s.clocks worker))).getD false)),
+     ("rank", Json.arr #[measure.1, measure.2]),
+     ("turn", optJson (fun actor => Json.str (actorName actor)) (Timed.next tm id worker s))]
+
+/-- Replays job steps and the passage of time beside the workers' clocks. -/
+def run (j : Json) : Except String Json := do
+  let tm := Job.parseTiming j
+  let moves ← (items j "steps").mapM parseMove
+  let start : Timed.Sys String String String String := ⟨State.initial, parseClocks j⟩
+  let (outcomes, final) := Timed.trace tm start moves
+  let actors := (clockActors j ++ (moves.map actorsOf).flatten).eraseDups
+  let answers ← (items j "ask").mapM (answerJson tm final)
+  return Json.mkObj
+    [("steps", listJson (outcomeJson Job.refusalName) outcomes),
+     ("jobs", listJson Job.jobJson final.table.jobs),
+     ("clocks", clocksJson final.clocks actors),
+     ("answers", Json.arr answers.toArray)]
+
+end JobTimed
+
+/-! ## `clock-skew`
+
+```text
+input:  {"bound": N,
+         "lease": {"ttl": N, "heartbeat": N, "margin": N, "skew": N},
+         "job": {...as the `timing` of `job`...},
+         "effect": {"providerTimeout": N, "continuation": N, "dispatchLag": N, "callLag": N},
+         "areas": [{"name": S, "constant": N, "kind": "assumes" | "establishes"}, ...]}
+output: {"bound": N,
+         "valid": B,
+         "violations": [S, ...],
+         "areas": [{"name": S, "kind": S, "constant": N, "consistent": B}, ...]}
+```
+
+Checks a deployment's skew bound against its lease, job, and settlement
+timings (`Hub.Clock.Skew.violations`), and each area's own skew constant
+against the bound. Every field defaults to the deployed value: `bound` to
+`Hub.Clock.Skew.standard`, `lease` to the controller lease, `job` to webhook
+deliveries, `effect` to the standard settlement timing. An area that
+`assumes` its constant is consistent when the constant is at least the bound;
+one that `establishes` it, when it is at most the bound. Violations are
+`leaseSkewDiffers`, `marginTooSmall`, `scheduleTooTight`, `claimTooShort`,
+`backoffTooShort`, `settlementTooSoon`, and `receiptTooSoon`. -/
+namespace ClockSkew
+
+open Hub.Clock
+
+/-- The name of a violation. -/
+def violationName : Violation → String
+  | .leaseSkewDiffers => "leaseSkewDiffers"
+  | .marginTooSmall => "marginTooSmall"
+  | .scheduleTooTight => "scheduleTooTight"
+  | .claimTooShort => "claimTooShort"
+  | .backoffTooShort => "backoffTooShort"
+  | .settlementTooSoon => "settlementTooSoon"
+  | .receiptTooSoon => "receiptTooSoon"
+
+/-- The settlement timing an input names, defaulting to the standard one. -/
+def parseEffect (j : Json) : Hub.Effect.Timing :=
+  let t := fieldOr Json j "effect" Json.null
+  { providerTimeout := fieldOr Nat t "providerTimeout" Hub.Effect.Timing.standard.providerTimeout
+    continuation := fieldOr Nat t "continuation" Hub.Effect.Timing.standard.continuation
+    dispatchLag := fieldOr Nat t "dispatchLag" Hub.Effect.Timing.standard.dispatchLag
+    callLag := fieldOr Nat t "callLag" Hub.Effect.Timing.standard.callLag }
+
+/-- One area's constant checked against the bound. -/
+def areaJson (k : Skew) (area : Json) : Except String Json := do
+  let name ← field String area "name"
+  let kind ← field String area "kind"
+  let constant := nat area "constant"
+  let consistent ← match kind with
+    | "assumes" => pure (decide (k.Assumes constant))
+    | "establishes" => pure (decide (k.Establishes constant))
+    | other => throw s!"unknown area kind: {other}"
+  return Json.mkObj
+    [("name", name), ("kind", kind), ("constant", constant), ("consistent", Json.bool consistent)]
+
+/-- Checks a skew bound against the shared timings and the areas' constants. -/
+def run (j : Json) : Except String Json := do
+  let k : Skew := ⟨fieldOr Nat j "bound" Skew.standard.bound⟩
+  let lease := Lease.parseTiming (Json.mkObj [("timing", fieldOr Json j "lease" Json.null)])
+  let job := Job.parseTiming (Json.mkObj [("timing", fieldOr Json j "job" Json.null)])
+  let violations := k.violations lease job (parseEffect j)
+  let areas ← (items j "areas").mapM (areaJson k)
+  return Json.mkObj
+    [("bound", k.bound),
+     ("valid", Json.bool (decide (violations = []))),
+     ("violations", listJson (fun v => Json.str (violationName v)) violations),
+     ("areas", Json.arr areas.toArray)]
+
+end ClockSkew
+
 /-- The commands this module adds to `hub-model`. -/
 def commands : List Reference.Command :=
-  [("lease", Lease.run), ("epoch", Epoch.run), ("job", Job.run)]
+  [("lease", Lease.run), ("epoch", Epoch.run), ("job", Job.run),
+   ("lease-timed", LeaseTimed.run), ("job-timed", JobTimed.run), ("clock-skew", ClockSkew.run)]
 
 end Reference.Coordination

@@ -1,0 +1,27 @@
+{"store_pointers": [{"store_pointer": 1, "placement_id": 1}],
+ "steps":
+ [{"accepted": true},
+  {"accepted": true},
+  {"accepted": true},
+  {"accepted": true},
+  {"accepted": true},
+  {"accepted": true},
+  {"accepted": true},
+  {"accepted": true},
+  {"accepted": true},
+  {"accepted": true},
+  {"accepted": true},
+  {"reason": "unknownFormat", "accepted": false},
+  {"accepted": true}],
+ "registry_publications":
+ [{"state": "ready",
+   "required_placements": [1],
+   "publication_id": 1,
+   "format_version": 1}],
+ "registered_releases": [2, 1],
+ "formats_in_use": [],
+ "current_publication_id": 1,
+ "accepts":
+ [{"versions": [1], "release": 0},
+  {"versions": [1, 2], "release": 1},
+  {"versions": [2], "release": 2}]}

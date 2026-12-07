@@ -1,0 +1,9 @@
+{"violations": [],
+ "valid": true,
+ "bound": 5,
+ "areas":
+ [{"name": "too-tight", "kind": "assumes", "constant": 4, "consistent": false},
+  {"name": "too-loose",
+   "kind": "establishes",
+   "constant": 6,
+   "consistent": false}]}

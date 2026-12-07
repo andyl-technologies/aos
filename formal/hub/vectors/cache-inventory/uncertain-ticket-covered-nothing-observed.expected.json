@@ -37,6 +37,7 @@
  "object_deletion_leaks": [],
  "inventory":
  {"inventory_generation": 1, "building": null, "attempts_begun": 1},
+ "held": 0,
  "epoch": 1,
  "cache_write_tickets":
  [{"written": false,

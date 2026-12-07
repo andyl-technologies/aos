@@ -1,0 +1,122 @@
+{
+ "placements": [
+  1
+ ],
+ "writer": {
+  "placement": 1,
+  "spec": 0,
+  "binding": 0
+ },
+ "formats": [
+  {
+   "kind": "channel",
+   "known": [
+    0,
+    2
+   ],
+   "written": [
+    {
+     "version": 0,
+     "members": [
+      1
+     ]
+    },
+    {
+     "version": 2,
+     "members": [
+      1,
+      2
+     ]
+    }
+   ],
+   "schemas": [
+    {
+     "release": 1,
+     "version": 0,
+     "required": [
+      1
+     ],
+     "permitted": []
+    },
+    {
+     "release": 2,
+     "version": 0,
+     "required": [
+      1
+     ],
+     "permitted": []
+    },
+    {
+     "release": 2,
+     "version": 2,
+     "required": [
+      1,
+      2
+     ],
+     "permitted": []
+    },
+    {
+     "release": 3,
+     "version": 2,
+     "required": [
+      1,
+      2
+     ],
+     "permitted": []
+    }
+   ]
+  }
+ ],
+ "steps": [
+  {
+   "op": "join",
+   "release": 1
+  },
+  {
+   "op": "join",
+   "release": 2
+  },
+  {
+   "op": "migrate",
+   "release": 2,
+   "kind": "channel",
+   "version": 2
+  },
+  {
+   "op": "leave",
+   "release": 1
+  },
+  {
+   "op": "migrate",
+   "release": 2,
+   "kind": "channel",
+   "version": 2
+  },
+  {
+   "op": "join",
+   "release": 1
+  },
+  {
+   "op": "join",
+   "release": 3
+  },
+  {
+   "op": "retireFormat",
+   "kind": "channel",
+   "version": 2
+  },
+  {
+   "op": "retireFormat",
+   "kind": "channel",
+   "version": 0
+  },
+  {
+   "op": "join",
+   "release": 3
+  },
+  {
+   "op": "join",
+   "release": 1
+  }
+ ]
+}

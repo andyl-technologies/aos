@@ -108,16 +108,29 @@ structure Program where
 directory under `vectors/`. -/
 def modelCommands : List String :=
   ["authority-admission", "authority-issuer", "authority-lease", "authority-ledger",
-   "cache-deletion", "cache-gc", "cache-inventory", "cache-roots", "cache-tickets", "channel",
-   "deployment", "edge-cache", "epoch", "http-evaluate", "http-range", "iam-allow",
-   "iam-credentials", "iam-gate", "iam-owners", "index", "ingress", "job", "key-guard", "lease",
-   "mirror-import", "oci-delete-registry", "oci-gc", "oci-inventory", "oci-manifest", "oci-quota",
-   "oci-repair", "oci-upload", "outbox", "placement-read", "placement-scan", "plan-apply",
-   "publication", "publication-manifest", "queue-job", "quota", "release-chain", "restore",
-   "retention-requirement", "retention-select", "revision", "route-match", "schema-admit",
-   "seal-rotate", "semver", "sql-batch", "sql-isolation", "staged-release", "store",
-   "topology-operation", "upload-cleanup", "upload-complete", "upload-journal", "upload-reaper",
-   "upload-session", "version-negotiate", "webhook", "work-plan", "work-result", "write-authority"]
+   "authority-reclaim", "authority-session", "authority-system", "backup-verify", "cache-deletion",
+   "cache-gc", "cache-inventory", "cache-multipart", "cache-replication", "cache-roots",
+   "cache-tickets", "channel", "clock-skew", "deployment", "edge-cache", "edge-purge",
+   "effect-ledger", "egress", "endpoint-origin", "epoch", "guard-transit", "http-evaluate",
+   "http-headers", "http-range", "iam-allow", "iam-ceiling", "iam-claims", "iam-credentials",
+   "iam-gate", "iam-identity", "iam-joined", "iam-mint", "iam-owners", "iam-password",
+   "iam-reparent", "iam-restore", "iam-reuse", "iam-scope", "iam-signup", "image-read", "index",
+   "ingress", "job", "job-timed", "key-guard", "lease", "lease-timed", "lifecycle-prune",
+   "loop-rollout", "mechanism-evidence", "method-class", "mirror-import", "oci-delete-registry",
+   "oci-gc", "oci-inventory", "oci-manifest", "oci-namespace", "oci-path", "oci-quota", "oci-repair",
+   "oci-upload", "outbound-redirect", "outbox", "placement-drain", "placement-probe",
+   "placement-read", "placement-scan", "plan-apply", "publication", "publication-manifest",
+   "publication-restore", "publication-rollout", "publication-upkeep", "queue-job", "quota",
+   "redirect-grant", "registration-expiry", "registry", "registry-oci", "registry-placements",
+   "registry-restore", "registry-rollout", "registry-upkeep", "release-chain", "release-history",
+   "restore", "restore-coordination", "restore-reconcile", "restore-system", "retention-document",
+   "retention-requirement", "retention-select", "revision", "route-match", "runtime-restore",
+   "schema-admit", "schema-fleet", "schema-ledger", "seal-rotate", "semver", "sql-batch",
+   "sql-isolation", "sql-locks", "sql-portable", "sql-repeatable", "sql-set-batch", "staged-release",
+   "store", "target-decode", "topology-operation", "upload-cleanup", "upload-complete",
+   "upload-cursor", "upload-journal", "upload-reaper", "upload-restore", "upload-session",
+   "upload-staging", "upload-token", "upload-whole", "version-negotiate", "webhook",
+   "work-negotiate", "work-plan", "work-result", "write-authority"]
 
 /-- The command that prints this table. The project's check uses it; no
 program has to reproduce it. -/
@@ -132,10 +145,13 @@ def allCommands : List String :=
 vocabulary, clocks, the lease, epoch, and job patterns, guard declarations,
 and this table. -/
 def shared : List String :=
-  ["Hub.Base", "Hub.Clock", "Hub.Epoch", "Hub.Epoch.Invariant", "Hub.Epoch.Protocol",
-   "Hub.Epoch.Sweep", "Hub.Job", "Hub.Job.Counterexample", "Hub.Job.Invariant", "Hub.Job.Liveness",
-   "Hub.Job.Protocol", "Hub.Lease", "Hub.Lease.Acting", "Hub.Lease.Counterexample",
-   "Hub.Lease.Invariant", "Hub.Lease.Protocol", "Hub.Programs", "Hub.Relation", "Hub.Sql.Guard"]
+  ["Hub.Authority", "Hub.Base", "Hub.Cache", "Hub.Clock", "Hub.Clock.Deployment", "Hub.Control",
+   "Hub.Delivery", "Hub.Epoch", "Hub.Epoch.Invariant", "Hub.Epoch.Protocol", "Hub.Epoch.Sweep",
+   "Hub.Fair", "Hub.Iam", "Hub.Job", "Hub.Job.Counterexample", "Hub.Job.Invariant",
+   "Hub.Job.Liveness", "Hub.Job.Protocol", "Hub.Job.Scheduled", "Hub.Job.Timed", "Hub.Lease",
+   "Hub.Lease.Acting", "Hub.Lease.Counterexample", "Hub.Lease.Invariant", "Hub.Lease.Protocol",
+   "Hub.Lease.Timed", "Hub.Lifecycle", "Hub.Oci", "Hub.Programs", "Hub.Publish", "Hub.Relation",
+   "Hub.Retention", "Hub.Runtime", "Hub.Sql.Guard", "Hub.Upload"]
 
 /-- The Hub service. -/
 def service : Program where
@@ -144,47 +160,127 @@ def service : Program where
     "garbage collection, uploads, the control plane, and every database decision. Runs as " ++
     "the native server and, in a Worker-only deployment, in the Worker's execution shards."
   modules :=
-    ["Hub.Authority.Admission", "Hub.Authority.Reconcile", "Hub.Authority.Timing", "Hub.Cache",
-     "Hub.Cache.Accounting", "Hub.Cache.Check", "Hub.Cache.Closure", "Hub.Cache.Counterexample",
-     "Hub.Cache.Deletion", "Hub.Cache.Drain", "Hub.Cache.Invariant", "Hub.Cache.InvariantCollect",
-     "Hub.Cache.InvariantUpload", "Hub.Cache.Inventory", "Hub.Cache.Leak", "Hub.Cache.Liveness",
-     "Hub.Cache.Mark", "Hub.Cache.Objects", "Hub.Cache.Orphan", "Hub.Cache.Plan",
-     "Hub.Cache.Protocol", "Hub.Cache.Reclaim", "Hub.Cache.Roots", "Hub.Cache.Safety",
-     "Hub.Cache.Tickets", "Hub.Control.Audit", "Hub.Control.Config", "Hub.Control.Counterexample",
-     "Hub.Control.Cutover", "Hub.Control.Operation", "Hub.Control.Outbox",
-     "Hub.Control.OutboxInvariant", "Hub.Control.Plan", "Hub.Control.PlanInvariant",
-     "Hub.Control.Quota", "Hub.Control.Revision", "Hub.Control.RevisionInvariant",
-     "Hub.Control.Version", "Hub.Control.Webhook", "Hub.Delivery.Access", "Hub.Delivery.Http",
-     "Hub.Delivery.Placement", "Hub.Delivery.Response", "Hub.Delivery.Route", "Hub.Iam.Artifacts",
-     "Hub.Iam.Credentials", "Hub.Iam.Devices", "Hub.Iam.Gate", "Hub.Iam.Kernel", "Hub.Iam.Owners",
-     "Hub.Iam.Refresh", "Hub.Iam.Replay", "Hub.Iam.Sessions", "Hub.Iam.Timing",
-     "Hub.Lifecycle.Restore", "Hub.Lifecycle.RestoreInvariant", "Hub.Lifecycle.Schema",
-     "Hub.Lifecycle.SchemaInvariant", "Hub.Lifecycle.Seal", "Hub.Lifecycle.SealInvariant",
-     "Hub.Lifecycle.Trace", "Hub.Lifecycle.Versions", "Hub.Oci.Action", "Hub.Oci.Catalog",
-     "Hub.Oci.Counterexample", "Hub.Oci.Gc", "Hub.Oci.Invariant", "Hub.Oci.Inventory",
-     "Hub.Oci.Liveness", "Hub.Oci.Manifest", "Hub.Oci.Preserve", "Hub.Oci.Purge", "Hub.Oci.Quota",
-     "Hub.Oci.Repair", "Hub.Oci.Safety", "Hub.Oci.Upload", "Hub.Oci.Writers",
-     "Hub.Publish.Authority", "Hub.Publish.Channel", "Hub.Publish.Counterexample",
-     "Hub.Publish.Index", "Hub.Publish.Invariant", "Hub.Publish.Liveness", "Hub.Publish.Manifest",
-     "Hub.Publish.Mirror", "Hub.Publish.Publication", "Hub.Publish.Release", "Hub.Publish.Run",
-     "Hub.Publish.Snapshot", "Hub.Publish.Staged", "Hub.Retention.Order",
+    ["Hub.Authority.Admission", "Hub.Authority.Continuation", "Hub.Authority.Control",
+     "Hub.Authority.ControlExits", "Hub.Authority.ControlInvariant", "Hub.Authority.KeyGuard",
+     "Hub.Authority.Prune", "Hub.Authority.Reclaim", "Hub.Authority.Reconcile",
+     "Hub.Authority.System", "Hub.Authority.Timing", "Hub.Cache.Accounting", "Hub.Cache.Attempts",
+     "Hub.Cache.Check", "Hub.Cache.Closure", "Hub.Cache.Collect", "Hub.Cache.Counterexample",
+     "Hub.Cache.Created", "Hub.Cache.Deletion", "Hub.Cache.Drain", "Hub.Cache.Everywhere",
+     "Hub.Cache.Invariant", "Hub.Cache.InvariantCollect", "Hub.Cache.InvariantUpload",
+     "Hub.Cache.Inventory", "Hub.Cache.Leak", "Hub.Cache.Liveness", "Hub.Cache.Mark",
+     "Hub.Cache.Multipart", "Hub.Cache.MultipartAccounting", "Hub.Cache.MultipartCounterexample",
+     "Hub.Cache.MultipartFrame", "Hub.Cache.MultipartInvariant", "Hub.Cache.MultipartLiveness",
+     "Hub.Cache.MultipartRows", "Hub.Cache.Objects", "Hub.Cache.Orphan", "Hub.Cache.Plan",
+     "Hub.Cache.Protocol", "Hub.Cache.Quota", "Hub.Cache.Ready", "Hub.Cache.Reclaim",
+     "Hub.Cache.Replicate", "Hub.Cache.ReplicateClosure", "Hub.Cache.ReplicateCounterexample",
+     "Hub.Cache.ReplicateInvariant", "Hub.Cache.ReplicateRepair", "Hub.Cache.Residual",
+     "Hub.Cache.Roots", "Hub.Cache.Safety", "Hub.Cache.Sched", "Hub.Cache.Settle",
+     "Hub.Cache.Stored", "Hub.Cache.Tickets", "Hub.Cache.Work", "Hub.Cache.Worked",
+     "Hub.Control.Audit", "Hub.Control.AuditComplete", "Hub.Control.Canonical", "Hub.Control.Config",
+     "Hub.Control.Counterexample", "Hub.Control.CounterexampleRetry", "Hub.Control.Cutover",
+     "Hub.Control.Method", "Hub.Control.MethodManifest", "Hub.Control.MethodTable",
+     "Hub.Control.Operation", "Hub.Control.Outbox", "Hub.Control.OutboxInvariant",
+     "Hub.Control.OutboxRetention", "Hub.Control.OutboxRetentionInvariant", "Hub.Control.Plan",
+     "Hub.Control.PlanInvariant", "Hub.Control.Quota", "Hub.Control.Revision",
+     "Hub.Control.RevisionInvariant", "Hub.Control.Subscription",
+     "Hub.Control.SubscriptionInvariant", "Hub.Control.Version", "Hub.Control.VersionSet",
+     "Hub.Control.Webhook", "Hub.Delivery.Access", "Hub.Delivery.Address", "Hub.Delivery.Class",
+     "Hub.Delivery.Endpoint", "Hub.Delivery.EndpointIdentity", "Hub.Delivery.EntityTag",
+     "Hub.Delivery.Failover", "Hub.Delivery.Headers", "Hub.Delivery.Http", "Hub.Delivery.HttpDate",
+     "Hub.Delivery.Image", "Hub.Delivery.Ipv6Text", "Hub.Delivery.Normalize",
+     "Hub.Delivery.OciNamespace", "Hub.Delivery.Outbound", "Hub.Delivery.Placement",
+     "Hub.Delivery.Redirect", "Hub.Delivery.Resolved", "Hub.Delivery.Response", "Hub.Delivery.Route",
+     "Hub.Delivery.Target", "Hub.Delivery.Utf8", "Hub.Iam.Artifacts", "Hub.Iam.Canonical",
+     "Hub.Iam.Ceiling", "Hub.Iam.Claims", "Hub.Iam.Credentials", "Hub.Iam.Devices", "Hub.Iam.Ending",
+     "Hub.Iam.Gate", "Hub.Iam.Identifiers", "Hub.Iam.Identity", "Hub.Iam.IdentityCore",
+     "Hub.Iam.IdentityInvariant", "Hub.Iam.IdentityMemberships", "Hub.Iam.IdentitySafety",
+     "Hub.Iam.IdentityUsable", "Hub.Iam.Joined", "Hub.Iam.JoinedCoupling", "Hub.Iam.JoinedDecisions",
+     "Hub.Iam.JoinedExits", "Hub.Iam.JoinedMinting", "Hub.Iam.JoinedOwners",
+     "Hub.Iam.JoinedPasskeys", "Hub.Iam.Kernel", "Hub.Iam.Lifetimes", "Hub.Iam.Linked",
+     "Hub.Iam.Minting", "Hub.Iam.Owners", "Hub.Iam.Password", "Hub.Iam.Refine", "Hub.Iam.Refresh",
+     "Hub.Iam.Reparent", "Hub.Iam.Replay", "Hub.Iam.Restore", "Hub.Iam.Reuse", "Hub.Iam.Sessions",
+     "Hub.Iam.Signup", "Hub.Iam.Timing", "Hub.Lifecycle.Backup", "Hub.Lifecycle.Fleet",
+     "Hub.Lifecycle.Floor", "Hub.Lifecycle.Ledger", "Hub.Lifecycle.Prune", "Hub.Lifecycle.Reconcile",
+     "Hub.Lifecycle.ReconcileInvariant", "Hub.Lifecycle.Registration",
+     "Hub.Lifecycle.RegistrationInvariant", "Hub.Lifecycle.Restore", "Hub.Lifecycle.RestoreEpoch",
+     "Hub.Lifecycle.RestoreInvariant", "Hub.Lifecycle.RestoreJob", "Hub.Lifecycle.RestoreLease",
+     "Hub.Lifecycle.RestoreSystem", "Hub.Lifecycle.Schema", "Hub.Lifecycle.SchemaInvariant",
+     "Hub.Lifecycle.Seal", "Hub.Lifecycle.SealInvariant", "Hub.Lifecycle.Trace",
+     "Hub.Lifecycle.Versions", "Hub.Oci.Action", "Hub.Oci.Catalog", "Hub.Oci.Collect",
+     "Hub.Oci.CollectTrail", "Hub.Oci.Confirm", "Hub.Oci.Counterexample", "Hub.Oci.Footprint",
+     "Hub.Oci.Frame", "Hub.Oci.Gc", "Hub.Oci.Invariant", "Hub.Oci.Inventory", "Hub.Oci.Join",
+     "Hub.Oci.Liveness", "Hub.Oci.Manifest", "Hub.Oci.Parts", "Hub.Oci.Preserve", "Hub.Oci.Purge",
+     "Hub.Oci.Quota", "Hub.Oci.RefineActions", "Hub.Oci.RefineActionsRow", "Hub.Oci.RefineInventory",
+     "Hub.Oci.RefineManifest", "Hub.Oci.RefineManifestUse", "Hub.Oci.RefinePurge",
+     "Hub.Oci.RefineQuota", "Hub.Oci.RefineRepair", "Hub.Oci.RefineUpload", "Hub.Oci.Registry",
+     "Hub.Oci.Repair", "Hub.Oci.Rules", "Hub.Oci.Run", "Hub.Oci.RunCharge", "Hub.Oci.RunCollect",
+     "Hub.Oci.RunCollectAll", "Hub.Oci.RunCollectExact", "Hub.Oci.RunConfirm", "Hub.Oci.RunDedup",
+     "Hub.Oci.RunDeleteAll", "Hub.Oci.RunExitActions", "Hub.Oci.RunExitPurge", "Hub.Oci.RunExitRuns",
+     "Hub.Oci.RunExitSession", "Hub.Oci.RunFence", "Hub.Oci.RunFinish", "Hub.Oci.RunFrame",
+     "Hub.Oci.RunJobs", "Hub.Oci.RunLedger", "Hub.Oci.RunQuiesce", "Hub.Oci.RunQuiet",
+     "Hub.Oci.RunRepairLeak", "Hub.Oci.RunRules", "Hub.Oci.RunTied", "Hub.Oci.Safety",
+     "Hub.Oci.Upload", "Hub.Oci.Wire", "Hub.Oci.Writers", "Hub.Publish.Authority",
+     "Hub.Publish.Channel", "Hub.Publish.ChannelHistory", "Hub.Publish.Counterexample",
+     "Hub.Publish.HeadExit", "Hub.Publish.History", "Hub.Publish.Index", "Hub.Publish.Invariant",
+     "Hub.Publish.LeaseShape", "Hub.Publish.Liveness", "Hub.Publish.Manifest", "Hub.Publish.Mirror",
+     "Hub.Publish.MirrorEffect", "Hub.Publish.Placements", "Hub.Publish.PlacementsCounterexample",
+     "Hub.Publish.PlacementsInvariant", "Hub.Publish.PlacementsLiveness",
+     "Hub.Publish.PlacementsSafety", "Hub.Publish.PointerEffect", "Hub.Publish.Publication",
+     "Hub.Publish.RecoveryJob", "Hub.Publish.Refine", "Hub.Publish.Registry",
+     "Hub.Publish.RegistryCounterexample", "Hub.Publish.RegistryInvariant",
+     "Hub.Publish.RegistryLiveness", "Hub.Publish.RegistryLivenessRecovery",
+     "Hub.Publish.RegistryLivenessSteps", "Hub.Publish.RegistryRestore",
+     "Hub.Publish.RegistryRestoreCounterexample", "Hub.Publish.RegistryRestoreInvariant",
+     "Hub.Publish.RegistryRestoreSafety", "Hub.Publish.RegistryRollout",
+     "Hub.Publish.RegistryRolloutInvariant", "Hub.Publish.RegistryShape",
+     "Hub.Publish.RegistryUpkeep", "Hub.Publish.RegistryUpkeepCounterexample",
+     "Hub.Publish.RegistryUpkeepInvariant", "Hub.Publish.RegistryUpkeepSafety",
+     "Hub.Publish.RegistryUpkeepStored", "Hub.Publish.Release", "Hub.Publish.Restore",
+     "Hub.Publish.RestoreCounterexample", "Hub.Publish.RestoreInvariant", "Hub.Publish.Rollout",
+     "Hub.Publish.RolloutInvariant", "Hub.Publish.Run", "Hub.Publish.SchedulerLease",
+     "Hub.Publish.SessionLease", "Hub.Publish.SlotLease", "Hub.Publish.Snapshot",
+     "Hub.Publish.Staged", "Hub.Publish.Upkeep", "Hub.Publish.UpkeepCounterexample",
+     "Hub.Publish.UpkeepInvariant", "Hub.Publish.UpkeepLiveness", "Hub.Retention.Document",
+     "Hub.Retention.DocumentInjective", "Hub.Retention.DocumentJson", "Hub.Retention.Order",
      "Hub.Retention.Requirement", "Hub.Retention.Selector", "Hub.Retention.Semver",
-     "Hub.Retention.Text", "Hub.Runtime.Counterexample", "Hub.Runtime.Ingress",
-     "Hub.Runtime.Liveness", "Hub.Runtime.Loops", "Hub.Runtime.Mutation", "Hub.Runtime.Placement",
-     "Hub.Runtime.Result", "Hub.Runtime.Startup", "Hub.Runtime.Topology", "Hub.Upload.Complete",
-     "Hub.Upload.Counterexample", "Hub.Upload.Invariant", "Hub.Upload.Liveness", "Hub.Upload.Local",
-     "Hub.Upload.Native", "Hub.Upload.Reaper", "Hub.Upload.Safety", "Hub.Upload.Session"]
+     "Hub.Retention.Stability", "Hub.Retention.Text", "Hub.Runtime.Counterexample",
+     "Hub.Runtime.Drain", "Hub.Runtime.DrainLiveness", "Hub.Runtime.DrainRules",
+     "Hub.Runtime.EdgePurge", "Hub.Runtime.Evidence", "Hub.Runtime.Ingress", "Hub.Runtime.Liveness",
+     "Hub.Runtime.LoopRollout", "Hub.Runtime.Loops", "Hub.Runtime.Mutation",
+     "Hub.Runtime.Negotiation", "Hub.Runtime.Placement", "Hub.Runtime.Restore", "Hub.Runtime.Result",
+     "Hub.Runtime.Startup", "Hub.Runtime.Topology", "Hub.Upload.Complete",
+     "Hub.Upload.Counterexample", "Hub.Upload.Denial", "Hub.Upload.Fairness", "Hub.Upload.Invariant",
+     "Hub.Upload.Keys", "Hub.Upload.Lifecycle", "Hub.Upload.LifecycleInvariant",
+     "Hub.Upload.LifecycleLiveness", "Hub.Upload.Liveness", "Hub.Upload.Local", "Hub.Upload.Native",
+     "Hub.Upload.Reaper", "Hub.Upload.Restore", "Hub.Upload.RestoreGuard",
+     "Hub.Upload.RestoreReconcile", "Hub.Upload.Runtimes", "Hub.Upload.Safety", "Hub.Upload.Session",
+     "Hub.Upload.Token", "Hub.Upload.TokenInvariant", "Hub.Upload.TokenLiveness",
+     "Hub.Upload.TokenRefusal", "Hub.Upload.Whole", "Hub.Upload.WholeBook", "Hub.Upload.WholeDesk",
+     "Hub.Upload.WholeInvariant", "Hub.Upload.WholeLiveness", "Hub.Upload.WholeNative",
+     "Hub.Upload.WholeRefine", "Hub.Upload.WholeRestore", "Hub.Upload.WholeSafety",
+     "Hub.Upload.WholeTokens"]
   vectors :=
-    ["authority-admission", "cache-deletion", "cache-gc", "cache-inventory", "cache-roots",
-     "cache-tickets", "channel", "deployment", "epoch", "http-evaluate", "http-range", "iam-allow",
-     "iam-credentials", "iam-gate", "iam-owners", "index", "ingress", "job", "lease",
-     "mirror-import", "oci-delete-registry", "oci-gc", "oci-inventory", "oci-manifest", "oci-quota",
-     "oci-repair", "oci-upload", "outbox", "placement-read", "placement-scan", "plan-apply",
-     "publication", "publication-manifest", "queue-job", "quota", "release-chain", "restore",
-     "retention-requirement", "retention-select", "revision", "route-match", "schema-admit",
-     "seal-rotate", "semver", "staged-release", "topology-operation", "upload-complete",
-     "upload-reaper", "upload-session", "version-negotiate", "webhook", "work-result",
-     "write-authority"]
+    ["authority-admission", "authority-reclaim", "authority-session", "authority-system",
+     "backup-verify", "cache-deletion", "cache-gc", "cache-inventory", "cache-multipart",
+     "cache-replication", "cache-roots", "cache-tickets", "channel", "clock-skew", "deployment",
+     "edge-purge", "endpoint-origin", "epoch", "http-evaluate", "http-headers", "http-range",
+     "iam-allow", "iam-ceiling", "iam-claims", "iam-credentials", "iam-gate", "iam-identity",
+     "iam-joined", "iam-mint", "iam-owners", "iam-password", "iam-reparent", "iam-restore",
+     "iam-reuse", "iam-scope", "iam-signup", "image-read", "index", "ingress", "job", "job-timed",
+     "lease", "lease-timed", "lifecycle-prune", "loop-rollout", "mechanism-evidence", "method-class",
+     "mirror-import", "oci-delete-registry", "oci-gc", "oci-inventory", "oci-manifest",
+     "oci-namespace", "oci-path", "oci-quota", "oci-repair", "oci-upload", "outbound-redirect",
+     "outbox", "placement-drain", "placement-probe", "placement-read", "placement-scan",
+     "plan-apply", "publication", "publication-manifest", "publication-restore",
+     "publication-rollout", "publication-upkeep", "queue-job", "quota", "redirect-grant",
+     "registration-expiry", "registry", "registry-oci", "registry-placements", "registry-restore",
+     "registry-rollout", "registry-upkeep", "release-chain", "release-history", "restore",
+     "restore-coordination", "restore-reconcile", "restore-system", "retention-document",
+     "retention-requirement", "retention-select", "revision", "route-match", "runtime-restore",
+     "schema-admit", "schema-fleet", "seal-rotate", "semver", "staged-release", "target-decode",
+     "topology-operation", "upload-complete", "upload-cursor", "upload-reaper", "upload-restore",
+     "upload-session", "upload-staging", "upload-token", "upload-whole", "version-negotiate",
+     "webhook", "work-negotiate", "work-result", "write-authority"]
   denied := [.writeManagedKey, .signExecutionLease, .signAsMaintainer]
 
 /-- The edge Worker: public ingress and storage executor. -/
@@ -194,13 +290,18 @@ def worker : Program where
     "serves eligible cached and object responses, validates storage work plans, and " ++
     "returns bounded evidence to the service."
   modules :=
-    ["Hub.Delivery.Access", "Hub.Delivery.Http", "Hub.Delivery.Placement", "Hub.Delivery.Response",
-     "Hub.Delivery.Route", "Hub.Lifecycle.Versions", "Hub.Runtime.EdgeCache", "Hub.Runtime.Ingress",
+    ["Hub.Delivery.Access", "Hub.Delivery.Address", "Hub.Delivery.Class", "Hub.Delivery.Endpoint",
+     "Hub.Delivery.EndpointIdentity", "Hub.Delivery.EntityTag", "Hub.Delivery.Failover",
+     "Hub.Delivery.Headers", "Hub.Delivery.Http", "Hub.Delivery.HttpDate", "Hub.Delivery.Image",
+     "Hub.Delivery.Ipv6Text", "Hub.Delivery.Normalize", "Hub.Delivery.OciNamespace",
+     "Hub.Delivery.Outbound", "Hub.Delivery.Placement", "Hub.Delivery.Redirect",
+     "Hub.Delivery.Resolved", "Hub.Delivery.Response", "Hub.Delivery.Route", "Hub.Delivery.Target",
+     "Hub.Delivery.Utf8", "Hub.Lifecycle.Versions", "Hub.Runtime.EdgeCache", "Hub.Runtime.Ingress",
      "Hub.Runtime.Loops", "Hub.Runtime.Startup", "Hub.Runtime.Topology", "Hub.Runtime.WorkPlan",
      "Hub.Store"]
   vectors :=
-    ["deployment", "edge-cache", "http-evaluate", "http-range", "ingress", "placement-read",
-     "queue-job", "route-match", "store", "version-negotiate", "work-plan"]
+    ["deployment", "edge-cache", "http-evaluate", "http-headers", "http-range", "ingress",
+     "placement-read", "queue-job", "route-match", "store", "version-negotiate", "work-plan"]
   denied := [.commitSql, .writeManagedKey, .signExecutionLease, .signAsMaintainer, .unsealSecret]
 
 /-- The database host. -/
@@ -210,9 +311,11 @@ def database : Program where
     "the HubDb Durable Object in a Worker-only deployment."
   modules :=
     ["Hub.Lifecycle.Schema", "Hub.Lifecycle.SchemaInvariant", "Hub.Lifecycle.Trace", "Hub.Sql.Batch",
-     "Hub.Sql.Isolation", "Hub.Sql.Rows", "Hub.Sql.WriteSkew"]
+     "Hub.Sql.Isolation", "Hub.Sql.LockOrder", "Hub.Sql.LockRows", "Hub.Sql.Locks",
+     "Hub.Sql.Repeatable", "Hub.Sql.RowSet", "Hub.Sql.Rows", "Hub.Sql.WriteSkew"]
   vectors :=
-    ["schema-admit", "sql-batch", "sql-isolation"]
+    ["schema-admit", "schema-ledger", "sql-batch", "sql-isolation", "sql-locks", "sql-portable",
+     "sql-repeatable", "sql-set-batch"]
   denied :=
     [.writeManagedKey, .signExecutionLease, .signAsMaintainer, .unsealSecret,
      .holdProviderCredential, .acceptPublicRequest]
@@ -224,11 +327,12 @@ def guard : Program where
     "intent, dispatches to the provider, records the receipt and incarnation, replays " ++
     "terminal receipts, and settles unknown outcomes."
   modules :=
-    ["Hub.Authority.Timing", "Hub.Authority.Verifier", "Hub.Effect", "Hub.Effect.Counterexample",
-     "Hub.Effect.Guard", "Hub.Effect.Invariant", "Hub.Effect.Receipt", "Hub.Effect.System",
+    ["Hub.Authority.Timing", "Hub.Authority.Verifier", "Hub.Effect", "Hub.Effect.Accounting",
+     "Hub.Effect.Counterexample", "Hub.Effect.Fair", "Hub.Effect.Guard", "Hub.Effect.Invariant",
+     "Hub.Effect.Receipt", "Hub.Effect.Retirement", "Hub.Effect.System", "Hub.Effect.Transit",
      "Hub.Store", "Hub.Upload.Local", "Hub.Upload.Reservation"]
   vectors :=
-    ["authority-lease", "key-guard", "store"]
+    ["authority-lease", "effect-ledger", "guard-transit", "key-guard", "store"]
   denied :=
     [.commitSql, .signExecutionLease, .signAsMaintainer, .unsealSecret, .acceptPublicRequest]
 
@@ -279,9 +383,9 @@ def egress : Program where
   role := "Makes outbound HTTP calls for a Worker deployment over validated, pinned " ++
     "addresses, and accepts each request nonce once across replicas."
   modules :=
-    ["Hub.Runtime.Egress"]
+    ["Hub.Runtime.Egress", "Hub.Runtime.EgressRules"]
   vectors :=
-    []
+    ["egress"]
   denied :=
     [.commitSql, .writeManagedKey, .signExecutionLease, .signAsMaintainer, .unsealSecret,
      .holdProviderCredential]

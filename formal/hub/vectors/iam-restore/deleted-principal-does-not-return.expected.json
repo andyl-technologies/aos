@@ -1,0 +1,18 @@
+{"transient": [],
+ "steps":
+ [{"accepted": true},
+  {"accepted": true},
+  {"accepted": true},
+  {"accepted": true},
+  {"accepted": true},
+  {"accepts": false},
+  {"accepted": true},
+  {"accepts": false},
+  {"accepted": true},
+  {"accepts": false}],
+ "snapshots": 1,
+ "rows": [],
+ "log": [1],
+ "issued": 3,
+ "epoch": 1,
+ "applied": 1}

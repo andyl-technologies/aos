@@ -65,7 +65,11 @@ fenced lease of `Hub.Lease`, kept on the registry's state row so that it
 works the same on every database backend. A slot is never handed to another
 publication because time passed: `expire` fails the holder and bumps the
 epoch, and the slot stays with the failed publication until its pointers are
-restored. No clock reading can produce two pointer writers.
+restored. No clock reading can produce two pointer writers. The epoch moves
+only when the slot is taken or its holder is failed: failing some other
+publication, one still `preparing`, leaves the holder's token valid
+(`sibling_abort_revokes_holder` in `Hub.Publish.Counterexample` shows what
+the unconditional bump costs).
 
 **Ready and head are one step.** There is no state in which a publication is
 `ready` and not the head. A crash before the commit leaves the publication in
@@ -388,13 +392,16 @@ def setWm (s : State) (p : Nat) (w : Watermark) : Nat → Watermark :=
 def setOp (s : State) (p : Nat) (o : Option Op) : Nat → Option Op :=
   fun q => if q = p then o else s.op q
 
-/-- A publication failed: its row becomes `failed`, every watermark that named
-it goes back to `pending` with its `restore` kept, and the epoch is bumped so
-that the publisher's token is dead. The slot stays where it is. -/
+/-- A publication failed: its row becomes `failed`, and every watermark that
+named it goes back to `pending` with its `restore` kept. If the publication
+holds the pointer slot the epoch is bumped, so that its publisher's token is
+dead; the slot stays where it is. Failing a publication that does not hold
+the slot leaves the epoch alone: the epoch is the token of the slot's holder,
+and giving up an unrelated `preparing` publication must not revoke it. -/
 def failed (s : State) (id : Nat) : State :=
   { s with
     phase := setPhase s id .failed
-    epoch := s.epoch + 1
+    epoch := if s.slot = some id then s.epoch + 1 else s.epoch
     wm := fun p =>
       if (s.wm p).mutable = some id then ⟨none, some id, (s.wm p).restore⟩ else s.wm p }
 

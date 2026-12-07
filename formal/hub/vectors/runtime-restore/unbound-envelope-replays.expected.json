@@ -1,0 +1,13 @@
+{"written": [],
+ "steps":
+ [{"accepted": true},
+  {"accepted": true},
+  {"accepted": true},
+  {"accepted": true},
+  {"accepted": true}],
+ "receipts": [],
+ "incarnation": 1,
+ "handled":
+ [{"request": 5, "incarnation": 0}, {"request": 5, "incarnation": 0}],
+ "granted": [],
+ "executions": []}

@@ -7,7 +7,10 @@ import Reference.Run
 # Reference commands: Storage
 
 `store` replays requests against one object-store placement, and `key-guard`
-replays the events of per-key mutation guards. Keys are strings. Digests,
+replays the events of per-key mutation guards. `guard-transit` replays one
+guard together with the caller requests in transit to it
+(`Hub.Effect.Transit`), and `effect-ledger` applies recorded outcomes to the
+upstream ledger (`Hub.Effect.Accounting`). Keys are strings. Digests,
 sizes, tags, upload versions, attempt numbers, operation identifiers, and
 times are numbers. Both commands call the model's own definitions
 (`Hub.Store.apply`, `Hub.Store.probe`, `Hub.Effect.checkIn`,
@@ -355,8 +358,210 @@ def run (j : Json) : Except String Json := do
 
 end Guard
 
+/-! ## `guard-transit`
+
+```text
+input:  {"rules": "sound" | "retireUnwaited",
+         "timing": {"providerTimeout": N, "continuation": N, "dispatchLag": N, "callLag": N,
+                    "callLatency": N},
+         "steps": [STEP, ...]}
+STEP:   {"op": "send", "id": N, "kind": "put", "digest": N, "size": N}
+      | {"op": "send", "id": N, "kind": "delete", "reviewed": N}
+      | {"op": "deliver" | "lose", "id": N, "kind": ..., ..., "sent": N}
+      | any `key-guard` STEP (its "key" is ignored)
+output: {"steps": [{"accepted": true}
+                   | {"accepted": true, "arrival": "began"}
+                   | {"accepted": true, "arrival": "replayed", "receipt": RECEIPT}
+                   | {"accepted": true, "arrival": "refused", "reason": R}
+                   | {"accepted": false, "reason": R}, ...],
+         "transit": [{"id": N, "kind": KIND, "sent": N}, ...],
+         "guard": the `key-guard` state of the key}
+```
+
+One key, with the caller requests in transit to its guard. `rules` defaults to
+`sound`; `retireUnwaited` drops the wait before a released receipt is retired
+and exists to replay the counterexample. `timing` defaults to the proposed
+constants, with `callLatency` 300. A request in transit is named by its
+operation, what it does, and the guard time at which it was sent. An accepted
+`deliver` prints what the guard did with the request. A refused step changes
+nothing and the steps after it still run. `R` is `finished`, `notInTransit`,
+`expired`, `viaDelivery` (a `begin` step: operations begin only by delivery),
+or the name of a `Hub.Effect.Refusal`. `KIND` and `RECEIPT` are as for
+`key-guard`. -/
+
+namespace InTransit
+
+/-- The rule set named by `rules`. -/
+def parseRules (j : Json) : Except String Transit.Rules :=
+  match fieldOr String j "rules" "sound" with
+  | "sound" => pure .sound
+  | "retireUnwaited" => pure .retireUnwaited
+  | other => throw s!"unknown rules {other}"
+
+/-- The timing constants, or the proposed ones when absent. -/
+def parseTiming (j : Json) : Except String Transit.Timing := do
+  let guard ← Guard.parseTiming j
+  let callLatency :=
+    match j.getObjVal? "timing" with
+    | .error _ => Transit.Timing.standard.callLatency
+    | .ok t => fieldOr Nat t "callLatency" Transit.Timing.standard.callLatency
+  return { guard := guard, callLatency := callLatency }
+
+/-- A request in transit, from the step's own fields. -/
+def parseRequest (j : Json) : Except String Transit.Request := do
+  return { id := ← field Nat j "id", kind := ← Guard.parseKind j, sent := nat j "sent" }
+
+/-- One step. -/
+def parseEvent (j : Json) : Except String Transit.Event := do
+  match ← field String j "op" with
+  | "send" => return .send (← field Nat j "id") (← Guard.parseKind j)
+  | "deliver" => return .deliver (← parseRequest j)
+  | "lose" => return .lose (← parseRequest j)
+  | _ => return .guard (← Guard.parseEvent j)
+
+/-- The name of a refusal. -/
+def refusedName : Transit.Refused → String
+  | .finished => "finished"
+  | .notInTransit => "notInTransit"
+  | .expired => "expired"
+  | .viaDelivery => "viaDelivery"
+  | .guard reason => Guard.refusalName reason
+
+/-- What the guard did with a delivered request. -/
+def arrivalJson : Transit.Arrival → Json
+  | .began => Json.mkObj [("accepted", true), ("arrival", "began")]
+  | .replayed receipt =>
+    Json.mkObj
+      [("accepted", true), ("arrival", "replayed"), ("receipt", Guard.receiptJson receipt)]
+  | .refused reason =>
+    Json.mkObj
+      [("accepted", true), ("arrival", "refused"), ("reason", Guard.refusalName reason)]
+
+/-- A request in transit. -/
+def requestJson (r : Transit.Request) : Json :=
+  Json.mkObj [("id", toJson r.id), ("kind", Guard.kindJson r.kind), ("sent", toJson r.sent)]
+
+/-- The `guard-transit` command. -/
+def run (j : Json) : Except String Json := do
+  let rules ← parseRules j
+  let tm ← parseTiming j
+  let steps := items j "steps"
+  let ids := steps.foldl (fun acc step => addNew acc (Guard.stepIds step)) []
+  let mut world : Transit.World := .init
+  let mut answers : List Json := []
+  for step in steps do
+    let e ← parseEvent step
+    match Transit.checkIn rules tm world e with
+    | .ok () =>
+      let answer :=
+        match e with
+        | .deliver r => arrivalJson (Transit.arrive world.guard r)
+        | _ => Json.mkObj [("accepted", true)]
+      answers := answers ++ [answer]
+      world := Transit.apply world e
+    | .error reason =>
+      answers := answers ++ [Json.mkObj [("accepted", false), ("reason", refusedName reason)]]
+  return Json.mkObj
+    [("steps", Json.arr answers.toArray),
+     ("transit", listJson requestJson world.transit),
+     ("guard", Guard.stateJson "k" ids world.guard)]
+
+end InTransit
+
+/-! ## `effect-ledger`
+
+```text
+input:  {"mode": "attempt" | "additive" | "byOperation",
+         "ledger": [POSTING, ...],
+         "postings": [POSTING, ...]}
+POSTING: {"op": N, "attempt": N, "amount": N}
+output: {"steps": [{"verdict": "charged" | "superseded" | "duplicate" | "stale",
+                    "charge": N}, ...],
+         "charges": [{"op": N, "attempt": N, "amount": N}, ...],
+         "total": N,
+         "effects": N}
+```
+
+Applies recorded outcomes to the upstream ledger. `ledger` is the rows the
+database holds before (for example after a restore), applied by the sound
+rule to an empty ledger. `mode` defaults to `attempt`, the rule of
+`Hub.Effect.Accounting.post` and `note`; `additive` adds every posting it is
+handed and `byOperation` ignores a posting for an operation that has a row,
+and both exist to replay the counterexamples. Each step prints how the sound
+rule classifies the posting against the ledger so far and the operation's
+charge after the step. `charges` lists the rows of the operations the input
+names, `total` is their sum, and `effects` is the number of provider effects
+counted: distinct attempts, or distinct operations in `byOperation` mode. -/
+
+namespace Books
+
+/-- How postings are applied. -/
+inductive Mode where
+  /-- The rule of `Hub.Effect.Accounting`. -/
+  | attempt
+  /-- Add every posting. -/
+  | additive
+  /-- Ignore a posting for an operation that has a row. -/
+  | byOperation
+
+/-- The mode named by `mode`. -/
+def parseMode (j : Json) : Except String Mode :=
+  match fieldOr String j "mode" "attempt" with
+  | "attempt" => pure .attempt
+  | "additive" => pure .additive
+  | "byOperation" => pure .byOperation
+  | other => throw s!"unknown mode {other}"
+
+/-- One posting. -/
+def parsePosting (j : Json) : Except String Accounting.Posting := do
+  return { op := ← field Nat j "op", attempt := ← field Nat j "attempt",
+           amount := ← field Nat j "amount" }
+
+/-- The name of a verdict. -/
+def verdictName : Accounting.Verdict → String
+  | .charged => "charged"
+  | .superseded => "superseded"
+  | .duplicate => "duplicate"
+  | .stale => "stale"
+
+/-- The ledger after a posting, in a mode. -/
+def postIn : Mode → Accounting.Ledger → Accounting.Posting → Accounting.Ledger
+  | .attempt => Accounting.post
+  | .additive => Accounting.postAdditive
+  | .byOperation => Accounting.postByOperation
+
+/-- The `effect-ledger` command. -/
+def run (j : Json) : Except String Json := do
+  let mode ← parseMode j
+  let before ← (items j "ledger").mapM parsePosting
+  let postings ← (items j "postings").mapM parsePosting
+  let ops := addNew [] ((before ++ postings).map Accounting.Posting.op)
+  let mut ledger : Accounting.Ledger := before.foldl Accounting.post Map.empty
+  let mut answers : List Json := []
+  for p in postings do
+    let verdict := Accounting.verdict ledger p
+    ledger := postIn mode ledger p
+    answers := answers ++
+      [Json.mkObj
+        [("verdict", verdictName verdict), ("charge", toJson (Accounting.charge ledger p.op))]]
+  let charges := ops.filterMap fun op =>
+    (ledger op).map fun e =>
+      Json.mkObj [("op", toJson op), ("attempt", toJson e.attempt), ("amount", toJson e.amount)]
+  let effects :=
+    match mode with
+    | .byOperation =>
+      (postings.foldl Accounting.noteByOperation
+        (before.foldl Accounting.noteByOperation [])).length
+    | _ => (postings.foldl Accounting.note (before.foldl Accounting.note [])).length
+  return Json.mkObj
+    [("steps", Json.arr answers.toArray), ("charges", Json.arr charges.toArray),
+     ("total", toJson (Accounting.total ledger ops)), ("effects", toJson effects)]
+
+end Books
+
 /-- The commands this module adds to `hub-model`. -/
 def commands : List Reference.Command :=
-  [("store", Store.run), ("key-guard", Guard.run)]
+  [("store", Store.run), ("key-guard", Guard.run), ("guard-transit", InTransit.run),
+   ("effect-ledger", Books.run)]
 
 end Reference.Storage

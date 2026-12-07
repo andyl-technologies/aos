@@ -1,0 +1,6 @@
+{"scheme": "https",
+ "port": 443,
+ "host_kind": "ipv4",
+ "host": "10.0.0.1",
+ "canonical": "https://10.0.0.1",
+ "admission": "non_global_literal"}

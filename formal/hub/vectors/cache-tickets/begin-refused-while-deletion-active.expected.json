@@ -87,6 +87,7 @@
    "attempt": 0,
    "after": null}],
  "object_deletion_attempts": [],
+ "held": 0,
  "epoch": 5,
  "cache_write_tickets":
  [{"written": true,

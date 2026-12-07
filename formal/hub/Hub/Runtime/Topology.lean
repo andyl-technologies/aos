@@ -54,6 +54,12 @@ does not compile until it is classified.
 this specification was written; the theorems below show which modes it may run in
 today and name what must change for the others.
 
+A strength here is a classification, stated as data. `Hub.Runtime.Evidence`
+derives it from what a build declares about each mechanism (whether its
+state is durable, what backs its guards, and whether the protected write
+carries the token), and proves that both tables in this module are what
+that derivation produces.
+
 ## Why the rule is enough
 
 `World` is the general shape of a deployment: one durable store, and any

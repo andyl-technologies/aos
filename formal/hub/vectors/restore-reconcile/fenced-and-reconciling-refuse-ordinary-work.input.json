@@ -1,0 +1,100 @@
+{
+ "steps": [
+  {
+   "op": "openUpload",
+   "deployment": 0,
+   "session": 9
+  },
+  {
+   "op": "promote",
+   "deployment": 0,
+   "session": 9,
+   "object": 1
+  },
+  {
+   "op": "publish",
+   "object": 1,
+   "deployment": 0
+  },
+  {
+   "op": "capture",
+   "deployment": 0
+  },
+  {
+   "op": "restore",
+   "snapshot": 0
+  },
+  {
+   "op": "publish",
+   "object": 1,
+   "deployment": 0
+  },
+  {
+   "op": "unpublish",
+   "object": 1,
+   "deployment": 1
+  },
+  {
+   "op": "point",
+   "object": 1,
+   "deployment": 1
+  },
+  {
+   "op": "plan",
+   "job": 1,
+   "object": 1,
+   "deployment": 1
+  },
+  {
+   "op": "execute",
+   "job": 1,
+   "object": 1,
+   "deployment": 1
+  },
+  {
+   "op": "settle",
+   "job": 1,
+   "object": 1,
+   "deployment": 1
+  },
+  {
+   "op": "abortUpload",
+   "session": 9,
+   "deployment": 1
+  },
+  {
+   "op": "adopt",
+   "object": 1,
+   "deployment": 1
+  },
+  {
+   "op": "condemn",
+   "object": 1,
+   "deployment": 1
+  },
+  {
+   "op": "migrate",
+   "deployment": 1
+  },
+  {
+   "op": "reconcile",
+   "deployment": 0
+  },
+  {
+   "op": "migrate",
+   "deployment": 0
+  },
+  {
+   "op": "reconcile",
+   "deployment": 1
+  },
+  {
+   "op": "migrate",
+   "deployment": 1
+  },
+  {
+   "op": "reconcile",
+   "deployment": 1
+  }
+ ]
+}

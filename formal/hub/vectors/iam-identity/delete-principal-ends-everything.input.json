@@ -1,0 +1,161 @@
+{
+  "steps": [
+    {
+      "op": "createPrincipal",
+      "id": 7,
+      "human": true
+    },
+    {
+      "op": "createOrg",
+      "org": 1,
+      "founder": 7
+    },
+    {
+      "op": "createPrincipal",
+      "id": 8,
+      "human": true
+    },
+    {
+      "op": "grant",
+      "principal": 8,
+      "scope": "org:00000000000000000000000000000001",
+      "role": "maintainer"
+    },
+    {
+      "op": "issueToken",
+      "minter": 8,
+      "owner": 8,
+      "scope": "org:00000000000000000000000000000001",
+      "perms": [
+        "publish"
+      ]
+    },
+    {
+      "op": "startFamily",
+      "token": 1
+    },
+    {
+      "op": "login",
+      "user": 8
+    },
+    {
+      "op": "startDevice"
+    },
+    {
+      "op": "approveDevice",
+      "code": 5,
+      "approver": 8
+    },
+    {
+      "op": "issueArtifact",
+      "principal": 8
+    },
+    {
+      "op": "admit",
+      "credential": {
+        "bearer": 1
+      },
+      "claims": {
+        "scope": "instance",
+        "perms": [
+          "publish"
+        ]
+      },
+      "expires": 100,
+      "clock": 0,
+      "permission": "publish",
+      "target": "org:00000000000000000000000000000001"
+    },
+    {
+      "op": "admit",
+      "credential": {
+        "session": 4
+      },
+      "claims": {
+        "scope": "instance",
+        "perms": [
+          "publish"
+        ]
+      },
+      "expires": 100,
+      "clock": 0,
+      "permission": "publish",
+      "target": "org:00000000000000000000000000000001"
+    },
+    {
+      "op": "deletePrincipal",
+      "id": 8
+    },
+    {
+      "op": "createPrincipal",
+      "id": 8,
+      "human": true
+    },
+    {
+      "op": "grant",
+      "principal": 8,
+      "scope": "org:00000000000000000000000000000001",
+      "role": "maintainer"
+    },
+    {
+      "op": "admit",
+      "credential": {
+        "bearer": 1
+      },
+      "claims": {
+        "scope": "instance",
+        "perms": [
+          "publish"
+        ]
+      },
+      "expires": 100,
+      "clock": 0,
+      "permission": "publish",
+      "target": "org:00000000000000000000000000000001"
+    },
+    {
+      "op": "admit",
+      "credential": {
+        "refreshed": 2
+      },
+      "claims": {
+        "scope": "instance",
+        "perms": [
+          "publish"
+        ]
+      },
+      "expires": 100,
+      "clock": 0,
+      "permission": "publish",
+      "target": "org:00000000000000000000000000000001"
+    },
+    {
+      "op": "admit",
+      "credential": {
+        "session": 4
+      },
+      "claims": {
+        "scope": "instance",
+        "perms": [
+          "publish"
+        ]
+      },
+      "expires": 100,
+      "clock": 0,
+      "permission": "publish",
+      "target": "org:00000000000000000000000000000001"
+    },
+    {
+      "op": "deliverDevice",
+      "code": 5,
+      "scope": "org:00000000000000000000000000000001",
+      "perms": [
+        "publish"
+      ]
+    },
+    {
+      "op": "consumeArtifact",
+      "key": 6
+    }
+  ]
+}

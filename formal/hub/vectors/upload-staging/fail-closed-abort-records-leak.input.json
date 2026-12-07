@@ -1,0 +1,14 @@
+{"qualified": false, "waits": true, "steps": [
+  {"op": "createBegin"},
+  {"op": "createLand"},
+  {"op": "createFinish"},
+  {"op": "grant", "part": 1, "checksum": 7, "jnow": 0},
+  {"op": "partLand", "content": {"digest": 7, "size": 100}},
+  {"op": "abort"},
+  {"op": "cleanBegin", "jnow": 0},
+  {"op": "recordLeak", "size": 99},
+  {"op": "recordLeak", "size": 100},
+  {"op": "recordLeak", "size": 100},
+  {"op": "finish"},
+  {"op": "partLand", "content": {"digest": 9, "size": 50}}
+]}

@@ -27,6 +27,12 @@ is refused.
 * **No reaper.** If nothing fails a publication at its deadline, a publisher
   that walked away leaves its publication `preparing` forever: no background
   step moves it.
+* **An epoch bumped by every failure.** If failing any publication bumps the
+  slot's epoch, giving up a publication that is still `preparing` revokes the
+  token of an unrelated publication that is writing pointers. That
+  publication can then do nothing until recovery fails it, so any publisher
+  can cancel every pointer phase of the registry. The design bumps the epoch
+  only when the slot's holder is failed.
 
 ## Theorems
 
@@ -39,6 +45,10 @@ is refused.
   is overtaken by a sibling.
 * `no_reaper_stuck`: without the deadline, an abandoned publication never
   leaves `preparing`.
+* `sibling_abort_revokes_holder`: with an epoch bumped by every failure,
+  giving up a `preparing` publication revokes the slot holder's token.
+* `sibling_failure_keeps_holder`: in the design, failing another publication
+  leaves the holder's token valid.
 -/
 
 namespace Hub.Publish.Publication
@@ -159,5 +169,41 @@ theorem no_reaper_stuck {tm : Timing} {s t : State} {id : Nat}
     obtain ⟨e, auto, noExpire, allowed, rfl⟩ := step
     cases e <;> simp only [Auto] at auto <;> simp only [Allowed] at allowed <;>
       simp only [apply] <;> (try split) <;> grind [setPhase]
+
+/-! ## An epoch bumped by every failure -/
+
+/-- The effect where failing any publication bumps the slot's epoch, whether
+or not that publication holds the slot. -/
+def applyBumpAlways (tm : Timing) (s : State) : Event → State
+  | .abort id _ => { failed s id with epoch := s.epoch + 1 }
+  | .expire id _ => { failed s id with epoch := s.epoch + 1 }
+  | e => apply tm s e
+
+/-- One step where every failure bumps the epoch. -/
+def StepBumpAlways (tm : Timing) (s t : State) : Prop :=
+  ∃ e, Allowed s e ∧ t = applyBumpAlways tm s e
+
+/-- Publication 1 takes the slot with token 1. Publication 2, still
+`preparing`, is given up by its own publisher. -/
+def bumpSchedule : List Event :=
+  [ .create 1 none [1] 0, .create 2 none [1] 0, .openPointers 1 0, .abort 2 0 ]
+
+/-- With an epoch bumped by every failure, giving up an unrelated `preparing`
+publication revokes the token of the publication that holds the slot: it is
+still writing pointers and still names the slot, and every step it takes is
+refused until recovery fails it at its deadline. -/
+theorem sibling_abort_revokes_holder :
+    ∃ s, Star (StepBumpAlways .standard) (State.initial [1]) s ∧
+      s.slot = some 1 ∧ s.phase 1 = some .writingPointers ∧ ¬ holds s 1 1 ∧
+      ¬ Allowed s (.beginAdvance 1 1 1) :=
+  ⟨run (applyBumpAlways .standard) (State.initial [1]) bumpSchedule,
+    star_run (allowed := Allowed) (by decide), by decide, by decide, by decide, by decide⟩
+
+/-- In the design, failing another publication leaves the holder's token
+valid. -/
+theorem sibling_failure_keeps_holder {s : State} {id other token : Nat}
+    (held : holds s id token) (distinct : other ≠ id) : holds (failed s other) id token := by
+  simp only [holds, failed, setPhase] at *
+  grind
 
 end Hub.Publish.Publication

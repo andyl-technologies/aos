@@ -31,13 +31,15 @@ candidate, and what it refers to, out of this apply.
   `Hub.Cache.byRank` orders any list referrers first when references are
   acyclic apart from self-reference.
 
-## What is not here
+## Where the run continues
 
-The run ends at the apply: the candidates are tombstoned and their deletion
-jobs exist. `Hub.Cache.deletion_can_drain` then finishes every job, but by
-the path on which every claim expires, so it does not show the bytes gone.
-That a job with a live worker succeeds, that a tombstone is then reaped,
-and that an orphan's bytes are then gone, are not proved.
+The run here ends at the apply: the candidates are tombstoned and their
+deletion jobs exist. `Hub.Cache.Collect` follows it to the end from every
+reachable state: the workers finish every job the apply created
+(`Hub.Cache.jobs_can_succeed`), the bytes of every unrooted object are gone
+from every placement (`Hub.Cache.unrooted_can_be_reclaimed`), every orphan
+past its grace is reclaimed (`Hub.Cache.orphans_can_be_reclaimed`), and
+every tombstone is reaped (`Hub.Cache.tombstones_can_be_reaped`).
 
 ## Theorems
 
@@ -52,8 +54,11 @@ and that an orphan's bytes are then gone, are not proved.
 
 namespace Hub.Cache
 
+variable [Placements]
+
 variable {w : World} {tm : Timing} {s : State}
 
+omit [Placements] in
 /-- A member of a list of numbers is at most their sum. -/
 theorem le_sum {l : List Nat} {x : Nat} (hx : x ∈ l) : x ≤ l.sum := by
   induction l with
@@ -65,6 +70,7 @@ theorem le_sum {l : List Nat} {x : Nat} (hx : x ∈ l) : x ≤ l.sum := by
     · have := ih later
       omega
 
+omit [Placements] in
 /-- One more than the sum of the identities in use is not in use. -/
 theorem fresh_id {l : List Nat} {x : Nat} (hx : x ∈ l) : x ≠ l.sum + 1 := by
   have := le_sum hx

@@ -1,0 +1,49 @@
+{
+ "verify": [
+  {
+   "secret": "s3cret",
+   "tolerance": 300,
+   "now": 1010,
+   "captured": {
+    "deliveryId": 7,
+    "timestamp": 1000,
+    "body": "{}"
+   },
+   "presented": {
+    "deliveryId": 7,
+    "timestamp": 1000,
+    "body": "{}"
+   }
+  },
+  {
+   "secret": "s3cret",
+   "tolerance": 300,
+   "now": 70000,
+   "captured": {
+    "deliveryId": 7,
+    "timestamp": 1000,
+    "body": "{}"
+   },
+   "presented": {
+    "deliveryId": 7,
+    "timestamp": 70000,
+    "body": "{}"
+   }
+  },
+  {
+   "secret": "s3cret",
+   "tolerance": 300,
+   "now": 1010,
+   "captured": {
+    "deliveryId": 1,
+    "timestamp": 2,
+    "body": "\u0003"
+   },
+   "presented": {
+    "deliveryId": 1,
+    "timestamp": 770,
+    "body": ""
+   }
+  }
+ ]
+}

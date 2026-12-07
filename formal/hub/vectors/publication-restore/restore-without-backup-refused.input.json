@@ -1,0 +1,25 @@
+{
+ "placements": [
+  1
+ ],
+ "steps": [
+  {
+   "op": "restore"
+  },
+  {
+   "op": "reconcile"
+  },
+  {
+   "op": "capture"
+  },
+  {
+   "op": "reconcile"
+  },
+  {
+   "op": "restore"
+  },
+  {
+   "op": "restore"
+  }
+ ]
+}

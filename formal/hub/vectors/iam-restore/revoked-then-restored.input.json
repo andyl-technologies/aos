@@ -1,0 +1,42 @@
+{
+  "steps": [
+    {
+      "op": "createPrincipal"
+    },
+    {
+      "op": "create",
+      "kind": "credential",
+      "owner": 1
+    },
+    {
+      "op": "snapshot"
+    },
+    {
+      "op": "accepts",
+      "id": 2
+    },
+    {
+      "op": "retire",
+      "id": 2
+    },
+    {
+      "op": "accepts",
+      "id": 2
+    },
+    {
+      "op": "restore",
+      "index": 0
+    },
+    {
+      "op": "accepts",
+      "id": 2
+    },
+    {
+      "op": "sync"
+    },
+    {
+      "op": "accepts",
+      "id": 2
+    }
+  ]
+}

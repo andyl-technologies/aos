@@ -1,0 +1,72 @@
+{
+ "placements": [
+  0
+ ],
+ "limit": 100,
+ "steps": [
+  {
+   "op": "open",
+   "id": 1,
+   "digest": 7,
+   "placement": 0,
+   "children": [],
+   "expires": 3600
+  },
+  {
+   "op": "session",
+   "session": 0,
+   "now": 0,
+   "step": {
+    "op": "intend"
+   }
+  },
+  {
+   "op": "session",
+   "session": 0,
+   "now": 0,
+   "step": {
+    "op": "land",
+    "chunk": 0
+   }
+  },
+  {
+   "op": "session",
+   "session": 0,
+   "now": 0,
+   "step": {
+    "op": "record",
+    "chunk": 0
+   }
+  },
+  {
+   "op": "session",
+   "session": 0,
+   "now": 0,
+   "step": {
+    "op": "append",
+    "chunk": 0,
+    "offset": 0,
+    "size": 8
+   }
+  },
+  {
+   "op": "session",
+   "session": 0,
+   "now": 1,
+   "step": {
+    "op": "cancel"
+   }
+  },
+  {
+   "op": "session",
+   "session": 0,
+   "now": 2,
+   "step": {
+    "op": "append",
+    "chunk": 0,
+    "offset": 8,
+    "size": 8
+   }
+  }
+ ]
+}

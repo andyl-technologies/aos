@@ -1,0 +1,126 @@
+{
+ "catalogue": {
+  "needs": [
+   {
+    "generation": 2,
+    "needs": 1
+   }
+  ],
+  "lengths": [
+   {
+    "generation": 1,
+    "length": 1
+   },
+   {
+    "generation": 2,
+    "length": 1
+   }
+  ]
+ },
+ "steps": [
+  {
+   "op": "boot",
+   "replica": 1,
+   "binary": {
+    "lineage": 1,
+    "oldest": 0,
+    "newest": 0
+   }
+  },
+  {
+   "op": "acquire",
+   "replica": 1
+  },
+  {
+   "op": "create",
+   "replica": 1
+  },
+  {
+   "op": "release",
+   "replica": 1
+  },
+  {
+   "op": "register",
+   "replica": 1,
+   "now": 0
+  },
+  {
+   "op": "begin",
+   "replica": 1,
+   "now": 0
+  },
+  {
+   "op": "elapse",
+   "seconds": 30
+  },
+  {
+   "op": "commit",
+   "replica": 1,
+   "now": 30
+  },
+  {
+   "op": "commit",
+   "replica": 1,
+   "now": 29
+  },
+  {
+   "op": "elapse",
+   "seconds": 10
+  },
+  {
+   "op": "begin",
+   "replica": 1,
+   "now": 40
+  },
+  {
+   "op": "recheck",
+   "replica": 1,
+   "now": 40
+  },
+  {
+   "op": "begin",
+   "replica": 1,
+   "now": 40
+  },
+  {
+   "op": "begin",
+   "replica": 1,
+   "now": 40
+  },
+  {
+   "op": "elapse",
+   "seconds": 70
+  },
+  {
+   "op": "commit",
+   "replica": 1,
+   "now": 110
+  },
+  {
+   "op": "abort",
+   "replica": 1
+  },
+  {
+   "op": "recheck",
+   "replica": 1,
+   "now": 110
+  },
+  {
+   "op": "begin",
+   "replica": 1,
+   "now": 110
+  },
+  {
+   "op": "heartbeat",
+   "replica": 1,
+   "sent": 110,
+   "now": 110,
+   "ack": true
+  },
+  {
+   "op": "begin",
+   "replica": 1,
+   "now": 110
+  }
+ ]
+}

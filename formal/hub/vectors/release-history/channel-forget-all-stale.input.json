@@ -1,0 +1,52 @@
+{
+ "channel": [
+  {
+   "op": "attest",
+   "release": 1
+  },
+  {
+   "op": "attest",
+   "release": 2
+  },
+  {
+   "op": "attest",
+   "release": 3
+  },
+  {
+   "op": "attest",
+   "release": 4
+  },
+  {
+   "op": "advance",
+   "source": "projection",
+   "expected": 0,
+   "target": 3
+  },
+  {
+   "op": "forget",
+   "release": 1
+  },
+  {
+   "op": "forget",
+   "release": 2
+  },
+  {
+   "op": "forget",
+   "release": 3
+  },
+  {
+   "op": "forget",
+   "release": 4
+  },
+  {
+   "op": "advance",
+   "source": "projection",
+   "expected": 1,
+   "target": 4
+  },
+  {
+   "op": "forget",
+   "release": 3
+  }
+ ]
+}

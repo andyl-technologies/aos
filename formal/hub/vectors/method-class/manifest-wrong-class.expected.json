@@ -1,0 +1,55 @@
+{"manifest":
+ {"missing":
+  [{"service": "RegistryService", "method": "GetRegistry", "class": "read"}],
+  "extra":
+  [{"service": "ChangeRequestService",
+    "method": "AddComment",
+    "class": "append_only_event"}],
+  "differs":
+  [{"specification":
+    {"service": "OperationService",
+     "method": "CancelOperation",
+     "external_effects": false,
+     "exposure": "public",
+     "durability": "durable",
+     "class": {"class": "operation_lifecycle"}},
+    "service": "OperationService",
+    "method": "CancelOperation",
+    "manifest":
+    {"service": "OperationService",
+     "method": "CancelOperation",
+     "external_effects": false,
+     "exposure": "public",
+     "durability": "durable",
+     "class":
+     {"pair": "cancel_operation", "outcome": "immediate", "class": "apply"}}},
+   {"specification":
+    {"service": "RegistryService",
+     "method": "DeleteRegistry",
+     "external_effects": true,
+     "exposure": "public",
+     "durability": "durable",
+     "class":
+     {"pair": "delete_registry", "outcome": "operation", "class": "apply"}},
+    "service": "RegistryService",
+    "method": "DeleteRegistry",
+    "manifest":
+    {"service": "RegistryService",
+     "method": "DeleteRegistry",
+     "external_effects": true,
+     "exposure": "public",
+     "durability": "durable",
+     "class":
+     {"pair": "delete_registry", "outcome": "immediate", "class": "apply"}}}],
+  "conforms": false},
+ "counts":
+ {"total": 455,
+  "read": 148,
+  "plan": 129,
+  "operation_lifecycle": 4,
+  "maintenance_replay": 2,
+  "identity_ceremony": 1,
+  "data_plane_write": 32,
+  "controller_observation": 10,
+  "apply": 129,
+  "append_only_event": 0}}

@@ -1,0 +1,40 @@
+{
+  "steps": [
+    {
+      "op": "setPolicy",
+      "policy": "open"
+    },
+    {
+      "op": "createOrg",
+      "org": 1,
+      "user": 7
+    },
+    {
+      "op": "createOrg",
+      "org": 2,
+      "user": 8
+    },
+    {
+      "op": "capture",
+      "domain": 9,
+      "org": 1,
+      "enforce": false
+    },
+    {
+      "op": "capture",
+      "domain": 9,
+      "org": 2,
+      "enforce": true
+    },
+    {
+      "op": "capture",
+      "domain": 5,
+      "org": 3,
+      "enforce": false
+    },
+    {
+      "op": "release",
+      "domain": 5
+    }
+  ]
+}

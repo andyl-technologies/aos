@@ -1,0 +1,22 @@
+{"steps":
+ [{"accepted": true},
+  {"accepted": true},
+  {"accepted": true},
+  {"accepted": true},
+  {"accepted": true},
+  {"accepted": true},
+  {"accepted": true},
+  {"accepted": true},
+  {"reason": "promotionRecorded", "accepted": false},
+  {"accepted": true},
+  {"accepted": true},
+  {"accepted": true}],
+ "state":
+ {"tokens": [7],
+  "settled": null,
+  "guard": {"holds_reservation": false, "book": "closedCommitted", "body": 7},
+  "final_key": 7,
+  "direct_upload_sessions": {"state": "committed", "body": 7},
+  "backups": [null]},
+ "rank": 0,
+ "next": null}

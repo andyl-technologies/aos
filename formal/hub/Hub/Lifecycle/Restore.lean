@@ -78,6 +78,21 @@ the current incarnation, which is the only one that revokes, and a fenced
 incarnation that still runs may honour, for reads only, a credential revoked
 elsewhere until its next refresh.
 
+## Continued elsewhere
+
+This module reconciles objects, credentials, sessions, and jobs.
+`Hub.Lifecycle.Reconcile` extends reconciliation to every class of durable
+reference (the pointer, upload sessions and their guards, deletion jobs and
+their receipts, quota, the schema generation) and changes one rule: it takes
+the guards, not the image, as the record of what is published. Under the
+rule here a publication withdrawn after the backup is served again by the
+restored deployment, because the image still lists it and the object still
+exists (`Hub.Lifecycle.Reconcile.sql_led_reconcile_revives_withdrawn`).
+Lease, epoch, and job rows are in `Hub.Lifecycle.RestoreLease`,
+`Hub.Lifecycle.RestoreEpoch`, and `Hub.Lifecycle.RestoreJob`; pruning of the
+revocation log is in `Hub.Lifecycle.Prune`; verification and retention of
+the archives are in `Hub.Lifecycle.Backup`.
+
 ## Theorems
 
 * `State.setDb_same`, `State.setDb_other`: what a lookup returns after one
@@ -176,7 +191,8 @@ def State.setDb (s : State) (d : Nat) (db : Db) : State :=
   { s with dbs := fun j => if j = d then some db else s.dbs j }
 
 /-- The image just written is the one read back. -/
-@[simp] theorem State.setDb_same (s : State) (d : Nat) (db : Db) : (s.setDb d db).dbs d = some db := by
+@[simp] theorem State.setDb_same (s : State) (d : Nat) (db : Db) :
+    (s.setDb d db).dbs d = some db := by
   simp [State.setDb]
 
 /-- Writing one image leaves the others alone. -/

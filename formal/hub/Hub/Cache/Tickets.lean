@@ -80,6 +80,8 @@ catalog that has never seen the write
 
 namespace Hub.Cache
 
+variable [Placements]
+
 /-- Where a ticket is in its life. -/
 inductive TicketPhase where
   /-- The capability may still be used. -/

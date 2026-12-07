@@ -1,0 +1,13 @@
+{
+  "selector": {
+    "current_catalog": true,
+    "recent_releases": {
+      "count": 3,
+      "include_prereleases": false
+    },
+    "release_tags": [
+      "v1.0.0",
+      "v2.0.0"
+    ]
+  }
+}

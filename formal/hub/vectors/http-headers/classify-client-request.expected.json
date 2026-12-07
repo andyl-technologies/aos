@@ -1,0 +1,12 @@
+{"dispositions":
+ [{"parse": "range", "name": "Range"},
+  {"parse": "if-none-match", "name": "IF-NONE-MATCH"},
+  {"parse": "if-range", "name": "If-Range"},
+  {"strip": "client_credential", "name": "Authorization"},
+  {"strip": "client_credential", "name": "Cookie"},
+  {"strip": "hop_by_hop", "name": "Transfer-Encoding"},
+  {"strip": "forwarded_identity", "name": "X-Forwarded-For"},
+  {"strip": "forwarded_identity", "name": "CF-Connecting-IP"},
+  {"strip": "forwarded_identity", "name": "Via"},
+  {"strip": "not_allowlisted", "name": "Accept"},
+  {"strip": "invalid_name", "name": "bad name"}]}

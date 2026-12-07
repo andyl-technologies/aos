@@ -1,0 +1,6 @@
+{"rows":
+ [{"version": 2, "value": "cancelled", "table": "tickets", "key": "t1"},
+  {"version": 5, "value": "cancelled", "table": "tickets", "key": "t2"},
+  {"version": 2, "value": "done", "table": "tickets", "key": "t3"},
+  {"version": 5, "value": "idle", "table": "gc_state", "key": "c1"}],
+ "committed": true}

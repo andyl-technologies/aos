@@ -1,0 +1,17 @@
+{"timestamp_version": 0,
+ "steps": [],
+ "release_timestamp_publications": [],
+ "release_channel_advances": [],
+ "release_bundles": [],
+ "publications": [],
+ "ledger_generation": 0,
+ "channel":
+ {"steps":
+  [{"accepted": true},
+   {"accepted": true},
+   {"reason": "stillEligible", "accepted": false},
+   {"accepted": true},
+   {"reason": "stillEligible", "accepted": false},
+   {"accepted": true}],
+  "channels": {"resource_version": 2, "frontier": 7, "floor": 7},
+  "attested": [5, 7]}}

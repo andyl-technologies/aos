@@ -16,7 +16,7 @@ steps. None has a clock hypothesis.
 
 * **Exactly as reviewed.** `store_changes_only_as_planned` says the resource
   table changes in exactly one way: the apply transaction of a reserved plan
-  executes the plan's stored change, against the version the plan expects,
+  executes the plan's stored change set, against the versions the plan expects,
   and records it. `effect_is_issued_plan` says the recorded change is the
   body the plan was created with, and `issued_forever` that a stored body
   never changes. `commit_is_what_was_reviewed` connects this to the hash a
@@ -30,6 +30,11 @@ steps. None has a clock hypothesis.
   says `applied` exactly when its effect record exists, with the same key and
   result. `open_plan_has_no_effect`: a plan that is planned, reserved, or
   expired has changed nothing.
+* **Over several resources.** A plan's change set is applied to every
+  resource it names or to none: `commit_applies_every_change` and
+  `moved_member_refuses_commit`. Two plans from the same versions that share
+  a resource have one winner: `racing_plans_one_winner`,
+  `racing_loser_refused_forever`.
 * **Or not at all.** `expired_never_applies`: an expired plan is never
   applied afterwards. `stale_commit_refused`: a plan whose resource moved is
   refused and, being refused, changes nothing.
@@ -48,6 +53,14 @@ steps. None has a clock hypothesis.
 * `effect_is_issued_plan`, `issued_forever`, `commit_is_what_was_reviewed`.
 * `applied_has_effect`, `effect_means_applied`, `open_plan_has_no_effect`.
 * `stale_commit_refused`, `expired_never_applies`.
+* `commit_applies_every_change`: after a commit every resource the plan
+  names is at its write's outcome and no other key changed.
+* `moved_member_refuses_commit`: one moved resource refuses the whole commit.
+* `racing_plans_one_winner`, `racing_loser_refused_forever`: of two plans
+  from the same versions that share a resource, only the first to commit
+  applies, and the other stays refused.
+* `store_steps`, `store_run`: the resource table changes only by single
+  allowed writes.
 * `plan_retry_returns_original`, `commit_retry_reads_result`.
 * `plan_can_apply`, `open_plan_can_expire`, `terminal_plan_can_be_pruned`,
   `plan_can_be_removed`: every plan has an exit.
@@ -106,8 +119,8 @@ theorem Inv.initial (permitted : α → Bool) : Inv (State.initial permitted : S
 omit [DecidableEq κ] [DecidableEq ν] [DecidableEq α] in
 /-- Storing a new plan keeps the invariant. -/
 theorem Inv.stored {s : State κ ν α ι} (inv : Inv s) {key : ι} (unused : s.requests key = none)
-    (actor : α) (change : Version.Event κ ν) (now : Nat) :
-    Inv (Plan.store tm s key actor change now) := by
+    (actor : α) (changes : List (Version.Event κ ν)) (now : Nat) :
+    Inv (Plan.store tm s key actor changes now) := by
   obtain ⟨st, pl, il, pi, ei, eo, ae, ea, ro, fi⟩ := inv
   have noPlan : s.plans s.next = none := by
     cases h : s.plans s.next with
@@ -236,7 +249,7 @@ omit [DecidableEq ν] [DecidableEq α] [DecidableEq ι] in
 /-- The apply transaction keeps the invariant. -/
 theorem Inv.settled {s : State κ ν α ι} (inv : Inv s) {pid : Nat} {p : Plan κ ν α ι}
     (found : s.plans pid = some p) {key : ι} (reserved : p.status = .reserved key)
-    (valid : Version.Allowed s.store p.body.change) (now : Nat) :
+    (valid : Version.AllowedAll s.store p.body.changes) (now : Nat) :
     Inv (settle s pid p key now) := by
   obtain ⟨st, pl, il, pi, ei, eo, ae, ea, ro, fi⟩ := inv
   have noEffect : ∀ e ∈ s.effects, e.plan ≠ pid := by
@@ -244,7 +257,7 @@ theorem Inv.settled {s : State κ ν α ι} (inv : Inv s) {pid : Nat} {p : Plan 
     have := ea e he p (same ▸ found)
     rw [reserved] at this
     cases this
-  refine ⟨st.step ⟨_, valid, rfl⟩, ?_, il, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩ <;> simp only [settle]
+  refine ⟨Version.applyAll_inv st valid, ?_, il, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩ <;> simp only [settle]
   · intro q pq h
     by_cases same : q = pid
     · exact same ▸ pl pid p found
@@ -329,10 +342,10 @@ theorem Inv.actors {s : State κ ν α ι} (inv : Inv s) (actors : α → Actor)
 theorem Inv.step {s t : State κ ν α ι} (inv : Inv s) (step : Step tm digest s t) : Inv t := by
   obtain ⟨e, allowed, rfl⟩ := step
   cases e with
-  | plan key actor change now =>
+  | plan key actor changes now =>
     simp only [apply]
     cases unused : s.requests key with
-    | none => exact inv.stored unused actor change now
+    | none => exact inv.stored unused actor changes now
     | some _ => exact inv
   | reserve pid key confirm actor now =>
     simp only [Allowed, apply] at allowed ⊢
@@ -388,10 +401,10 @@ the change never happens without its record or its `applied` status. -/
 theorem store_changes_only_as_planned {s t : State κ ν α ι} (step : Step tm digest s t) :
     (t.store = s.store ∧ t.effects = s.effects) ∨
       ∃ pid p key now, s.plans pid = some p ∧ p.status = .reserved key ∧ Fresh s p now ∧
-        Version.Allowed s.store p.body.change ∧ t = settle s pid p key now := by
+        Version.AllowedAll s.store p.body.changes ∧ t = settle s pid p key now := by
   obtain ⟨e, allowed, rfl⟩ := step
   cases e with
-  | plan key actor change now =>
+  | plan key actor changes now =>
     simp only [apply]
     cases s.requests key <;> exact .inl ⟨rfl, rfl⟩
   | reserve pid key confirm actor now =>
@@ -430,7 +443,7 @@ theorem issued_step {s t : State κ ν α ι} (inv : Inv s) (step : Step tm dige
     {body : Body κ ν α} (issued : s.issued pid = some body) : t.issued pid = some body := by
   obtain ⟨e, _, rfl⟩ := step
   cases e with
-  | plan key actor change now =>
+  | plan key actor changes now =>
     simp only [apply]
     cases s.requests key with
     | some _ => exact issued
@@ -521,7 +534,7 @@ omit [DecidableEq κ] [DecidableEq ν] [DecidableEq α] [DecidableEq ι] in
 /-- A plan whose row says `applied` has its effect record, with the same key,
 body, and result. -/
 theorem applied_has_effect {s : State κ ν α ι} (inv : Inv s) {pid : Nat} {p : Plan κ ν α ι}
-    (found : s.plans pid = some p) {key : ι} {r : Option Version.Token}
+    (found : s.plans pid = some p) {key : ι} {r : List (Option Version.Token)}
     (applied : p.status = .applied key r) :
     ∃ e ∈ s.effects, e.plan = pid ∧ e.key = key ∧ e.result = r ∧ e.body = p.body := by
   obtain ⟨e, he, rfl, rfl, rfl⟩ := inv.applied_effect pid p key r found applied
@@ -555,7 +568,8 @@ current version cannot be committed. The refused step changes nothing, so a
 stale plan has zero effect. -/
 theorem stale_commit_refused {s : State κ ν α ι} {pid : Nat} {p : Plan κ ν α ι}
     (found : s.plans pid = some p) {key : ι} (reserved : p.status = .reserved key)
-    (moved : ¬ Version.Allowed s.store p.body.change) (confirm : Nat) (actor : α) (now : Nat) :
+    (moved : ¬ Version.AllowedAll s.store p.body.changes) (confirm : Nat) (actor : α)
+    (now : Nat) :
     ¬ Allowed tm digest s (.commit pid key confirm actor now) := by
   simp only [Allowed, found]
   rintro ⟨_, ⟨_, _, valid⟩ | done⟩
@@ -574,7 +588,7 @@ theorem Lapsed.step {s t : State κ ν α ι} {pid : Nat} (lapsed : Lapsed s pid
   obtain ⟨below, gone, none⟩ := lapsed
   obtain ⟨e, allowed, rfl⟩ := step
   cases e with
-  | plan key actor change now =>
+  | plan key actor changes now =>
     simp only [apply]
     cases s.requests key with
     | some _ => exact ⟨below, gone, none⟩
@@ -654,6 +668,82 @@ theorem expired_never_applies {s t : State κ ν α ι} (inv : Inv s) {pid : Nat
     · exact fun e he => open_plan_has_no_effect inv found (by simp [expired, Status.result]) he
   exact (Star.invariant (inv := fun u => Lapsed u pid) (fun _ _ l st => l.step st) run start).2.2
 
+/-! ## Plans over several resources -/
+
+omit [DecidableEq ν] [DecidableEq α] [DecidableEq ι] in
+/-- **Every member, as reviewed.** After the apply transaction of a plan
+whose change set fits, each resource the plan names is at the version the
+plan's own write produces, which is the result the plan row records, and a
+key the plan does not name is as it was. -/
+theorem commit_applies_every_change {s : State κ ν α ι} {p : Plan κ ν α ι}
+    (valid : Version.AllowedAll s.store p.body.changes) (pid : Nat) (key : ι) (now : Nat) :
+    (∀ e ∈ p.body.changes,
+        (settle s pid p key now).store.current e.key = Version.outcome e) ∧
+      ∀ k, (∀ e ∈ p.body.changes, k ≠ e.key) →
+        (settle s pid p key now).store.current k = s.store.current k :=
+  ⟨Version.current_applyAll _ _ valid.1, fun _ other => Version.current_applyAll_other _ _ other⟩
+
+/-- **All or none.** A reserved plan over several resources cannot be
+committed once any one of them has moved off the version the plan expects:
+the whole commit is refused and, being refused, changes none of them. -/
+theorem moved_member_refuses_commit {s : State κ ν α ι} (inv : Inv s) {pid : Nat}
+    {p : Plan κ ν α ι} (found : s.plans pid = some p) {key : ι}
+    (reserved : p.status = .reserved key) {e : Version.Event κ ν} (member : e ∈ p.body.changes)
+    {t : Version.Token} (expects : e.expects = some t) (spent : s.store.spent t = true)
+    (confirm : Nat) (actor : α) (now : Nat) :
+    ¬ Allowed tm digest s (.commit pid key confirm actor now) :=
+  stale_commit_refused found reserved
+    (Version.stale_member_refuses_all inv.store member expects spent) confirm actor now
+
+/-- **One winner.** Two plans computed from the same versions whose change
+sets share a resource: once one has committed, the commit of the other is
+refused, whichever keys, actors, and clocks are involved. -/
+theorem racing_plans_one_winner {s : State κ ν α ι} {pid qid : Nat} {p q : Plan κ ν α ι}
+    (distinct : qid ≠ pid) (foundQ : s.plans qid = some q) {kq : ι}
+    (reservedQ : q.status = .reserved kq)
+    (validP : Version.AllowedAll s.store p.body.changes)
+    (validQ : Version.AllowedAll s.store q.body.changes) {a b : Version.Event κ ν}
+    (ha : a ∈ p.body.changes) (hb : b ∈ q.body.changes) (shared : a.key = b.key) (kp : ι)
+    (won : Nat) (confirm : Nat) (actor : α) (now : Nat) :
+    ¬ Allowed tm digest (settle s pid p kp won) (.commit qid kq confirm actor now) :=
+  stale_commit_refused (s := settle s pid p kp won)
+    (by simpa [settle, Map.set_other _ _ distinct] using foundQ) reservedQ
+    (Version.overlap_one_winner validP validQ ha hb shared) confirm actor now
+
+/-- One step of the plan protocol changes the resource table only by single
+allowed writes. -/
+theorem store_steps {s t : State κ ν α ι} (step : Step tm digest s t) :
+    Star Version.Step s.store t.store := by
+  rcases store_changes_only_as_planned step with ⟨same, _⟩ | ⟨pid, p, key, now, _, _, _, valid, rfl⟩
+  · rw [same]
+    exact .refl _
+  · exact Version.applyAll_star _ _ valid
+
+/-- A run of the plan protocol changes the resource table only by single
+allowed writes. -/
+theorem store_run {s t : State κ ν α ι} (run : Star (Step tm digest) s t) :
+    Star Version.Step s.store t.store := by
+  induction run with
+  | refl => exact .refl _
+  | tail _ step ih => exact ih.trans (store_steps step)
+
+/-- The loser of a race stays refused. If the losing plan's write on the
+shared resource is an update or a delete, its commit is refused in every
+state reachable after the winner committed: the plan can only expire. -/
+theorem racing_loser_refused_forever {s u : State κ ν α ι} (inv : Inv s) {pid qid : Nat}
+    {p q : Plan κ ν α ι} (validP : Version.AllowedAll s.store p.body.changes)
+    (validQ : Version.AllowedAll s.store q.body.changes) {a b : Version.Event κ ν}
+    (ha : a ∈ p.body.changes) (hb : b ∈ q.body.changes) (shared : a.key = b.key)
+    {t : Version.Token} (bound : b.expects = some t) {kp : ι} {won : Nat}
+    (later : Star (Step tm digest) (settle s pid p kp won) u) {q' : Plan κ ν α ι}
+    (foundQ : u.plans qid = some q') (sameBody : q'.body = q.body) {kq : ι}
+    (reservedQ : q'.status = .reserved kq) (confirm : Nat) (actor : α) (now : Nat) :
+    ¬ Allowed tm digest u (.commit qid kq confirm actor now) := by
+  refine stale_commit_refused foundQ reservedQ ?_ confirm actor now
+  rw [sameBody]
+  exact Version.overlap_loser_refused_forever inv.store validP validQ ha hb shared bound
+    (store_run later)
+
 /-! ## Retries -/
 
 /-- One step keeps a request key naming its plan, unless that plan is the one
@@ -663,7 +753,7 @@ theorem request_step {s t : State κ ν α ι} (inv : Inv s) (step : Step tm dig
     t.requests key = some pid ∨ t.plans pid = none := by
   obtain ⟨e, _, rfl⟩ := step
   cases e with
-  | plan key' actor change now =>
+  | plan key' actor changes now =>
     simp only [apply]
     cases unused : s.requests key' with
     | some _ => exact .inl named
@@ -703,10 +793,10 @@ resource it names. Nothing but the key and the stored plan is consulted. -/
 theorem plan_retry_returns_original {s : State κ ν α ι} {key : ι} {pid : Nat}
     {p : Plan κ ν α ι} (named : s.requests key = some pid) (found : s.plans pid = some p)
     (now : Nat) :
-    Allowed tm digest s (.plan key p.body.actor p.body.change now) ∧
-      planAnswer s key p.body.actor p.body.change = pid ∧
-      apply tm s (.plan key p.body.actor p.body.change now) = s := by
-  have same : original s key p.body.actor p.body.change = some pid := by
+    Allowed tm digest s (.plan key p.body.actor p.body.changes now) ∧
+      planAnswer s key p.body.actor p.body.changes = pid ∧
+      apply tm s (.plan key p.body.actor p.body.changes now) = s := by
+  have same : original s key p.body.actor p.body.changes = some pid := by
     simp [original, named, found]
   exact ⟨.inr (by simp [same]), by simp [planAnswer, same], plan_retry_no_effect tm s named _ _ _⟩
 
@@ -715,7 +805,7 @@ by a key, a commit with that key, the plan's hash, and the planning actor is
 accepted at any time, changes nothing, and is answered with the result
 recorded by the first commit. -/
 theorem commit_retry_reads_result {s : State κ ν α ι} {pid : Nat} {p : Plan κ ν α ι}
-    (found : s.plans pid = some p) {key : ι} {r : Option Version.Token}
+    (found : s.plans pid = some p) {key : ι} {r : List (Option Version.Token)}
     (applied : p.status = .applied key r) (now : Nat) :
     Allowed tm digest s (.commit pid key (digest p.body) p.body.actor now) ∧
       apply tm s (.commit pid key (digest p.body) p.body.actor now) = s ∧
@@ -732,10 +822,10 @@ theorem commit_retry_reads_result {s : State κ ν α ι} {pid : Nat} {p : Plan 
 be applied: a reserve and a commit. -/
 theorem plan_can_apply {s : State κ ν α ι} {pid : Nat} {p : Plan κ ν α ι}
     (found : s.plans pid = some p) (planned : p.status = .planned) {now : Nat}
-    (fresh : Fresh s p now) (valid : Version.Allowed s.store p.body.change) (key : ι) :
+    (fresh : Fresh s p now) (valid : Version.AllowedAll s.store p.body.changes) (key : ι) :
     CanReach (Step tm digest)
       (fun t => ∃ q, t.plans pid = some q ∧
-        q.status = .applied key (Version.outcome p.body.change)) s := by
+        q.status = .applied key (Version.outcomes p.body.changes)) s := by
   let reserved : Plan κ ν α ι := { p with status := .reserved key }
   let s₁ : State κ ν α ι := { s with plans := s.plans.set pid reserved }
   have step₁ : Step tm digest s s₁ :=

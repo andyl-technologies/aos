@@ -1,0 +1,123 @@
+{
+  "placements": [
+    1
+  ],
+  "writer": {
+    "placement": 1,
+    "spec": 0,
+    "binding": 0
+  },
+  "steps": [
+    {
+      "row": "authority",
+      "op": "fence",
+      "placement": 1,
+      "generation": 1
+    },
+    {
+      "row": "authority",
+      "op": "recordFence",
+      "generation": 1
+    },
+    {
+      "row": "authority",
+      "op": "confirm",
+      "generation": 1
+    },
+    {
+      "op": "stageEdit",
+      "id": 1,
+      "required": [
+        1
+      ],
+      "now": 0
+    },
+    {
+      "row": "manifest",
+      "publication": 1,
+      "op": "begin",
+      "now": 0,
+      "manifest": []
+    },
+    {
+      "row": "manifest",
+      "publication": 1,
+      "op": "seal",
+      "token": 1,
+      "required": [
+        1
+      ]
+    },
+    {
+      "op": "stageFreeze",
+      "now": 5
+    },
+    {
+      "row": "publication",
+      "op": "beginAdvance",
+      "id": 1,
+      "token": 1,
+      "placement": 1
+    },
+    {
+      "row": "publication",
+      "op": "dispatch",
+      "id": 1,
+      "token": 1,
+      "placement": 1
+    },
+    {
+      "row": "publication",
+      "op": "land",
+      "placement": 1
+    },
+    {
+      "row": "publication",
+      "op": "settle",
+      "placement": 1
+    },
+    {
+      "row": "publication",
+      "op": "finalize",
+      "id": 1,
+      "token": 1,
+      "placement": 1
+    },
+    {
+      "row": "publication",
+      "op": "commit",
+      "id": 1,
+      "token": 1
+    },
+    {
+      "row": "stage",
+      "op": "complete",
+      "now": 6
+    },
+    {
+      "row": "stage",
+      "op": "index"
+    },
+    {
+      "row": "index",
+      "op": "install",
+      "base": 0,
+      "candidate": {
+        "source": 1,
+        "content": 101,
+        "roster": 1,
+        "rosterChained": true,
+        "tagsVerified": true
+      }
+    },
+    {
+      "row": "stage",
+      "op": "index"
+    },
+    {
+      "row": "stage",
+      "op": "complete",
+      "now": 7
+    }
+  ]
+}

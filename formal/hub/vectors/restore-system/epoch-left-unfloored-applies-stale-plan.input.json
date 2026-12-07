@@ -1,0 +1,48 @@
+{
+ "resource": [
+  1
+ ],
+ "rules": "epochUnfloored",
+ "steps": [
+  {
+   "op": "capture",
+   "deployment": 0
+  },
+  {
+   "part": "epoch",
+   "op": "mutate",
+   "add": false,
+   "object": 1,
+   "expect": null
+  },
+  {
+   "part": "epoch",
+   "op": "capture",
+   "collector": 0
+  },
+  {
+   "part": "epoch",
+   "op": "plan",
+   "collector": 0,
+   "object": 1
+  },
+  {
+   "op": "restore",
+   "snapshot": 0,
+   "leaseFloor": 0,
+   "epochFloor": 0
+  },
+  {
+   "part": "epoch",
+   "op": "mutate",
+   "add": true,
+   "object": 2,
+   "expect": null
+  },
+  {
+   "part": "epoch",
+   "op": "apply",
+   "collector": 0
+  }
+ ]
+}

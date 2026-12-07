@@ -1,0 +1,19 @@
+{"methods": [
+   {"service": "OperationService", "method": "CancelOperation"},
+   {"service": "RegistryService", "method": "DeleteRegistry"},
+   {"service": "RegistryService", "method": "PlanDeleteRegistry"},
+   {"service": "RegistryService", "method": "GetRegistry"}],
+ "listing": false,
+ "manifest": [
+   {"service": "OperationService", "method": "CancelOperation", "exposure": "public",
+    "durability": "durable", "class": {"class": "apply", "pair": "cancel_operation", "outcome": "immediate"},
+    "external_effects": false},
+   {"service": "RegistryService", "method": "DeleteRegistry", "exposure": "public",
+    "durability": "durable", "class": {"class": "apply", "pair": "delete_registry", "outcome": "immediate"},
+    "external_effects": true},
+   {"service": "RegistryService", "method": "PlanDeleteRegistry", "exposure": "public",
+    "durability": "durable", "class": {"class": "plan", "pair": "delete_registry"},
+    "external_effects": false},
+   {"service": "ChangeRequestService", "method": "AddComment", "exposure": "public",
+    "durability": "durable", "class": {"class": "append_only_event", "event_kind": "change_request_comment"},
+    "external_effects": false}]}

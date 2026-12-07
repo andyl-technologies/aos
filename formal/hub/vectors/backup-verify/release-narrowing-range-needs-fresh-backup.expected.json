@@ -1,0 +1,26 @@
+{"catalogue":
+ {"steps":
+  [{"reason": "alreadyCurrent", "accepted": false},
+   {"accepted": true},
+   {"accepted": true},
+   {"reason": "databaseOutOfRange", "accepted": false},
+   {"accepted": true},
+   {"accepted": true},
+   {"reason": "alreadyCurrent", "accepted": false},
+   {"reason": "wouldLoseCoverage", "accepted": false},
+   {"accepted": true},
+   {"reason": "wouldLoseCoverage", "accepted": false},
+   {"accepted": true},
+   {"accepted": true},
+   {"reason": "retained", "accepted": false},
+   {"accepted": true}],
+  "release": {"oldest": 3, "newest": 4},
+  "generation": 3,
+  "covered": true,
+  "archives":
+  [{"verified": true,
+    "takenAt": 50,
+    "restorable": true,
+    "id": 2,
+    "generation": 3}]},
+ "archives": []}

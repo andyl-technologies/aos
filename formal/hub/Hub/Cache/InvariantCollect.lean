@@ -52,6 +52,8 @@ Every other step on the job table and the receipts only stops deletions
 
 namespace Hub.Cache
 
+variable [Placements]
+
 variable {w : World} {tm : Timing} {s : State}
 
 /-! ## Facts about jobs and the store -/
@@ -85,6 +87,7 @@ theorem condDelete_stored {exact : Bool} {st : Store} {loc l : Loc} {expect : Id
     (stored : st.condDelete exact loc expect l ≠ none) : st l ≠ none :=
   fun empty => stored (condDelete_none empty)
 
+omit [Placements] in
 /-- An answer that confirms the object gone is truthful only of an empty
 location. -/
 theorem truthful_gone {exact : Bool} {found : Option Identity} {expect : Identity}
@@ -494,6 +497,7 @@ theorem Inv.recatalog (inv : Inv w s) {s' : State}
     exact ⟨fun j hj => Nat.lt_of_lt_of_le (inv.ids_old.1 j hj) epoch,
       fun r hr => Nat.lt_of_lt_of_le (inv.ids_old.2 r hr) epoch⟩
 
+omit [Placements] in
 /-- Mapping catalog rows keeps a hash catalogued when the map keeps
 hashes. -/
 theorem catalogued_map {objects : List Obj} {f : Obj → Obj} (hash : ∀ o, (f o).hash = o.hash)
@@ -523,6 +527,7 @@ theorem Inv.markComplete (inv : Inv w s) {id : Nat} {marks errors : List Hash} :
       · exact catalogued_map (stamp_hash _ _) known
       · exact known
 
+omit [Placements] in
 /-- A narinfo key among the keys of an apply is the narinfo of a store path
 the apply tombstones. -/
 theorem narinfo_mem_applyKeys {objects : List Obj} {hashes : List Hash} {orphans : List NarId}
@@ -734,6 +739,8 @@ theorem Inv.step {t : State} (inv : Inv w s) (step : Step w tm s t) : Inv w t :=
   | receiptPrune id attempt => exact inv.receiptPrune
   | reap hash now => exact inv.reap ok
   | writeOff loc => exact inv.frame rfl rfl rfl rfl rfl rfl rfl (Nat.le_refl _)
+  | hold bytes => exact inv.frame rfl rfl rfl rfl rfl rfl rfl (Nat.le_refl _)
+  | unhold bytes => exact inv.frame rfl rfl rfl rfl rfl rfl rfl (Nat.le_refl _)
 
 /-- **The invariant holds in every reachable state**, under every
 interleaving of uploaders, root changes, scanners, markers, planners,

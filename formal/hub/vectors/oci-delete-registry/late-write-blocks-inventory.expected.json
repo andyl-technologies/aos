@@ -16,7 +16,7 @@
   {"accepted": true},
   {"accepted": true}],
  "retired": true,
- "oci_registry_state": {"purge_fence": false, "mutation_epoch": 4},
+ "oci_registry_state": {"purge_fence": false, "mutation_epoch": 3},
  "oci_registry_delete_operations": {"state": "committed"},
  "objects": [],
  "listed_empty": []}

@@ -1,0 +1,36 @@
+{"surface_write_authorities":
+ {"writes_in_flight": 1,
+  "reconciliation_state": "ready",
+  "observed_placement": 1,
+  "effective_writer": 1},
+ "steps":
+ [{"row": "join", "reason": "noRequiredWriter", "accepted": false},
+  {"accepted": true},
+  {"accepted": true},
+  {"accepted": true},
+  {"row": "join", "reason": "noRequiredWriter", "accepted": false},
+  {"accepted": true}],
+ "staged_releases":
+ {"state": "draft",
+  "publication_state": "preparing",
+  "publication_id": null,
+  "indexed": false},
+ "release_chain": {"timestamp_version": 0, "ledger_generation": 0},
+ "registry_publications":
+ [{"state": "preparing",
+   "release_chain": "undecided",
+   "publication_id": 1,
+   "manifest_sealed": false,
+   "holds_ticket": true}],
+ "registry_publication_state":
+ {"pointer_publication_id": null,
+  "pointer_epoch": 0,
+  "current_publication_id": null},
+ "registry_placement_publication_watermarks":
+ [{"store_pointer": null,
+   "servable": false,
+   "placement_id": 1,
+   "mutable_publication_id": null}],
+ "registry_index":
+ {"state": "empty", "source": 0, "head": 0, "generation": 0, "busy": false},
+ "channels": {"resource_version": 0, "frontier": null, "floor": 0}}

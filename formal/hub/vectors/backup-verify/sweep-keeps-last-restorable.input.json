@@ -1,0 +1,70 @@
+{
+ "verifier": {
+  "trusted": [
+   11,
+   12
+  ],
+  "lineage": 1,
+  "release": {
+   "oldest": 2,
+   "newest": 4
+  },
+  "keyring": [
+   1,
+   2
+  ]
+ },
+ "archives": [],
+ "catalogue": {
+  "release": {
+   "oldest": 0,
+   "newest": 3
+  },
+  "retention": 604800,
+  "steps": [
+   {
+    "op": "take",
+    "id": 1,
+    "now": 0
+   },
+   {
+    "op": "drill",
+    "id": 1
+   },
+   {
+    "op": "prune",
+    "id": 1,
+    "now": 604800
+   },
+   {
+    "op": "take",
+    "id": 2,
+    "now": 604800
+   },
+   {
+    "op": "prune",
+    "id": 1,
+    "now": 604800
+   },
+   {
+    "op": "drill",
+    "id": 2
+   },
+   {
+    "op": "prune",
+    "id": 1,
+    "now": 604800
+   },
+   {
+    "op": "prune",
+    "id": 2,
+    "now": 604810
+   },
+   {
+    "op": "take",
+    "id": 2,
+    "now": 604810
+   }
+  ]
+ }
+}

@@ -1,0 +1,10 @@
+{"document":
+ {"semver":
+  {"requirement": "<2.0.0,>=1.2.0||=0.9.0", "include_prereleases": false},
+  "release_tags": [],
+  "recent_releases": null,
+  "current_catalog": false,
+  "channel_targets": null,
+  "all_releases": false},
+ "canonical_json": "{\"semver\":{\"requirement\":\"<2.0.0,>=1.2.0||=0.9.0\"}}",
+ "canonical": false}

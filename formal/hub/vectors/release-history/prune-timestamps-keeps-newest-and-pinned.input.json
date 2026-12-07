@@ -1,0 +1,50 @@
+{
+ "pins": {
+  "timestamps": [
+   2
+  ]
+ },
+ "steps": [
+  {
+   "op": "commitPublication",
+   "publication": 1
+  },
+  {
+   "op": "timestamp",
+   "version": 1,
+   "publication": 1
+  },
+  {
+   "op": "timestamp",
+   "version": 2,
+   "publication": 1
+  },
+  {
+   "op": "timestamp",
+   "version": 3,
+   "publication": 1
+  },
+  {
+   "op": "pruneTimestamp",
+   "version": 1
+  },
+  {
+   "op": "pruneTimestamp",
+   "version": 2
+  },
+  {
+   "op": "pruneTimestamp",
+   "version": 3
+  },
+  {
+   "op": "timestamp",
+   "version": 3,
+   "publication": 1
+  },
+  {
+   "op": "timestamp",
+   "version": 4,
+   "publication": 1
+  }
+ ]
+}

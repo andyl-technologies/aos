@@ -36,7 +36,9 @@ the backup was taken. So SQL alone never admits work.
    generation, which the ledger never recorded or recorded differently, are
    superseded. The acknowledgement is cleared, so use still waits for an
    ordinary acknowledgement against a fresh watermark. The current code has
-   no such step; this module specifies it.
+   no such step; this module specifies it. The transaction here accepts any
+   watermark that differs from the head; `Hub.Authority.Control` adds the
+   rule that the watermark was read from the ledger for this operation.
 
 **Decisions and digests.** The implementation compares canonical digests of
 decisions. The model compares the decisions themselves (`Decision`: the

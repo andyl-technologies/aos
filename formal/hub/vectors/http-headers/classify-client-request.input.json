@@ -1,0 +1,18 @@
+{
+  "op": "classify",
+  "direction": "client_request",
+  "connection": [],
+  "names": [
+    "Range",
+    "IF-NONE-MATCH",
+    "If-Range",
+    "Authorization",
+    "Cookie",
+    "Transfer-Encoding",
+    "X-Forwarded-For",
+    "CF-Connecting-IP",
+    "Via",
+    "Accept",
+    "bad name"
+  ]
+}

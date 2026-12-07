@@ -2,6 +2,8 @@ import Hub.Job.Protocol
 import Hub.Job.Invariant
 import Hub.Job.Liveness
 import Hub.Job.Counterexample
+import Hub.Job.Timed
+import Hub.Job.Scheduled
 
 /-!
 # The durable job
@@ -119,6 +121,10 @@ The two that read other rows:
 * `Hub.Job.Invariant`: the invariant and the safety theorems.
 * `Hub.Job.Liveness`: every job has an exit.
 * `Hub.Job.Counterexample`: the two weaker designs and their failures.
+* `Hub.Job.Timed`: the table beside the workers' clocks: a started job
+  finishes on every fair run, and when its next attempt can start.
+* `Hub.Job.Scheduled`: a blocked job starts, and so finishes, under a fair
+  scheduler once its prerequisites finish.
 
 ## Theorems
 
@@ -152,4 +158,11 @@ The two that read other rows:
   success satisfies a dependency.
 * `Ownerless.ownerless_dilemma` and its parts: why a claimed row needs an
   owner and an expiry.
+* `Timed.finishes_eventually`, `Timed.blocked_finishes_eventually`: on every
+  run in which time passes, a worker keeps claiming, claims keep being
+  resolved, and the scheduler keeps looking, a job reaches a terminal phase.
+* `Timed.next_attempt_by`, `Timed.retry_not_before`,
+  `Timed.reclaim_not_before`: the next attempt can start no later than
+  `lease + backoff + skew` after a claim, and a retry or reclaim no earlier
+  than its delay or lease minus the skew bound.
 -/

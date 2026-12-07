@@ -1,0 +1,94 @@
+{
+  "steps": [
+    {
+      "op": "createPrincipal",
+      "id": 7,
+      "human": true
+    },
+    {
+      "op": "createOrg",
+      "org": 1,
+      "founder": 7
+    },
+    {
+      "op": "startDevice"
+    },
+    {
+      "op": "deliverDevice",
+      "code": 1,
+      "scope": "org:00000000000000000000000000000001",
+      "perms": [
+        "read"
+      ]
+    },
+    {
+      "op": "approveDevice",
+      "code": 1,
+      "approver": 7
+    },
+    {
+      "op": "approveDevice",
+      "code": 1,
+      "approver": 7
+    },
+    {
+      "op": "deliverDevice",
+      "code": 1,
+      "scope": "org:00000000000000000000000000000001",
+      "perms": [
+        "read"
+      ]
+    },
+    {
+      "op": "admit",
+      "credential": {
+        "refreshed": 3
+      },
+      "claims": {
+        "scope": "instance",
+        "perms": [
+          "read"
+        ]
+      },
+      "expires": 100,
+      "clock": 0,
+      "permission": "read",
+      "target": "org:00000000000000000000000000000001"
+    },
+    {
+      "op": "admit",
+      "credential": {
+        "bearer": 2
+      },
+      "claims": {
+        "scope": "instance",
+        "perms": [
+          "read"
+        ]
+      },
+      "expires": 100,
+      "clock": 0,
+      "permission": "read",
+      "target": "org:00000000000000000000000000000001"
+    },
+    {
+      "op": "deliverDevice",
+      "code": 1,
+      "scope": "org:00000000000000000000000000000001",
+      "perms": [
+        "read"
+      ]
+    },
+    {
+      "op": "startDevice"
+    },
+    {
+      "op": "cancelDevice",
+      "code": 4
+    },
+    {
+      "op": "cancelDevice",
+      "code": 4
+    }
+  ]
+}

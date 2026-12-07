@@ -1,0 +1,10 @@
+{
+  "path": "v2/app/blobs/sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "method": "DELETE",
+  "route": {
+    "serves_oci": true,
+    "root_path": true,
+    "registry": true,
+    "mode": "proxy"
+  }
+}

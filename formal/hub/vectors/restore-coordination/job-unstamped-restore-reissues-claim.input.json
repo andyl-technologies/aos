@@ -1,0 +1,39 @@
+{
+ "pattern": "job",
+ "rules": "unfloored",
+ "steps": [
+  {
+   "op": "submit",
+   "id": 1,
+   "needs": []
+  },
+  {
+   "op": "capture"
+  },
+  {
+   "op": "claim",
+   "id": 1,
+   "worker": 7,
+   "now": 0
+  },
+  {
+   "op": "restore",
+   "snapshot": 0,
+   "minted": 1
+  },
+  {
+   "op": "claim",
+   "id": 1,
+   "worker": 8,
+   "now": 0
+  },
+  {
+   "op": "complete",
+   "id": 1,
+   "claim": 1,
+   "result": 99,
+   "now": 0,
+   "incarnation": 0
+  }
+ ]
+}

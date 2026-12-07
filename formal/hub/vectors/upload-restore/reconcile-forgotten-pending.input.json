@@ -1,0 +1,9 @@
+{"reconcile": true, "steps": [
+  {"op": "snapshot"},
+  {"op": "admit", "body": 7},
+  {"op": "verify"},
+  {"op": "reserve"},
+  {"op": "permit"},
+  {"op": "promote", "body": 7},
+  {"op": "restore", "index": 0}
+]}

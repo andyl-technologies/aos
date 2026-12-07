@@ -26,7 +26,9 @@ versions are still current.
 **A scheduler lease with a fence.** One replica at a time drives a registry's
 sync. The lease is a row with an **epoch** and an expiry; taking it bumps the
 epoch, and every transition of an import carries the epoch its caller was
-given and commits only if it is still current. Two replicas that both believe
+given and commits only if it is still current. The lease row is created by
+the first `acquire`: a mirror nobody has acquired has epoch zero, and epoch
+zero is nobody's token. Two replicas that both believe
 they are the scheduler cannot both progress an import, and the loser cannot
 overwrite the winner's result. This is the fenced lease of `Hub.Lease`.
 
@@ -70,6 +72,9 @@ row; the pins are no-op updates of the pinned rows with a version predicate.
   any final object is owned by the catalogue.
 * `stale_scheduler_refused`: a transition with a token that is not the lease
   epoch is refused.
+* `no_token_before_acquire`: on a mirror nobody has acquired, no token acts.
+* `acting_token_was_granted`: a token that acts is an epoch some `acquire`
+  set.
 * `takeover_fences_scheduler`: after the lease is taken, the previous
   scheduler's token is refused.
 * `unknown_blocks_everything`: while an effect's outcome is unknown, the row
@@ -173,10 +178,12 @@ inductive Event where
   | deleteRegistry
   deriving DecidableEq, Repr
 
-/-- Whether a caller is the current scheduler and may act on the row: its
-token is the lease epoch and no outcome is unknown. -/
+/-- Whether a caller is the current scheduler and may act on the row: the
+lease was acquired at least once, the caller's token is the lease epoch, and
+no outcome is unknown. Epoch zero is the lease nobody has taken, so it is
+nobody's token. -/
 def acts (s : State) (token : Nat) : Prop :=
-  s.epoch = token ∧ s.unknown = false
+  0 < s.epoch ∧ s.epoch = token ∧ s.unknown = false
 
 /-- Acting is decided by evaluating it. -/
 instance (s : State) (token : Nat) : Decidable (acts s token) := by
@@ -239,6 +246,8 @@ def State.initial : State :=
 inductive Refusal where
   /-- The scheduler lease has not run out on the caller's clock. -/
   | leaseHeld
+  /-- Nobody has acquired the scheduler lease, so no token exists. -/
+  | notAcquired
   /-- The token is not the lease epoch: another replica is the scheduler. -/
   | staleToken
   /-- The outcome of a store effect is unknown; it must be settled first. -/
@@ -262,7 +271,10 @@ inductive Refusal where
 /-- Why a scheduler step is refused before its own conditions are looked
 at. -/
 def actReason (s : State) (token : Nat) (otherwise : Refusal) : Refusal :=
-  if s.epoch ≠ token then .staleToken else if s.unknown then .unknownOutcome else otherwise
+  if s.epoch = 0 then .notAcquired
+  else if s.epoch ≠ token then .staleToken
+  else if s.unknown then .unknownOutcome
+  else otherwise
 
 /-- Why a forward step is refused once the caller may act. -/
 def forwardReason (s : State) (needs : Phase) : Refusal :=
@@ -393,6 +405,16 @@ theorem takeover_fences_scheduler {s : State} {token : Nat} (held : acts s token
   simp only [acts, apply] at *
   omega
 
+/-- On a mirror nobody has acquired, no token acts: a transition is accepted
+only from a scheduler that was given the lease. -/
+theorem no_token_before_acquire (token : Nat) : ¬ acts State.initial token :=
+  fun held => Nat.lt_irrefl 0 held.1
+
+/-- A token that acts is positive: it is an epoch some `acquire` set, since
+the row starts at zero and only `acquire` raises it. -/
+theorem acting_token_was_granted {s : State} {token : Nat} (held : acts s token) : 0 < token :=
+  held.2.1 ▸ held.1
+
 /-- While the outcome of a store effect is unknown, the row neither advances
 nor aborts, for any token. -/
 theorem unknown_blocks_everything {s : State} (unknown : s.unknown = true) (token : Nat) :
@@ -415,26 +437,31 @@ theorem stale_pins_block_progress {s : State} (stale : s.pinned = false) (token 
 the lease is taken, and the row is retired if committed and aborted
 otherwise. -/
 theorem can_clear_row (s : State) : CanReach (Step tm) (fun t => t.row = none) s := by
-  have finish : ∀ u : State, u.unknown = false → u.row = some .aborting →
+  have finish : ∀ u : State, acts u u.epoch → u.row = some .aborting →
       CanReach (Step tm) (fun t => t.row = none) u :=
-    fun u known aborting =>
-      .after ⟨.cleanup u.epoch, ⟨⟨rfl, known⟩, aborting⟩, rfl⟩
-        (.after ⟨.finishAbort u.epoch, ⟨⟨rfl, known⟩, aborting, rfl, rfl⟩, rfl⟩ (.now rfl))
-  have abort : ∀ u : State, u.unknown = false →
+    fun u holder aborting =>
+      .after ⟨.cleanup u.epoch, ⟨holder, aborting⟩, rfl⟩
+        (.after ⟨.finishAbort u.epoch, ⟨holder, aborting, rfl, rfl⟩, rfl⟩ (.now rfl))
+  have abort : ∀ u : State, acts u u.epoch →
       (u.row = some .admitted ∨ u.row = some .stagedVerified ∨ u.row = some .published) →
       CanReach (Step tm) (fun t => t.row = none) u :=
-    fun u known live => .after ⟨.abort u.epoch, ⟨⟨rfl, known⟩, live⟩, rfl⟩ (finish _ known rfl)
-  have settled : ∀ u : State, u.unknown = false → CanReach (Step tm) (fun t => t.row = none) u := by
-    intro u known
+    fun u holder live => .after ⟨.abort u.epoch, ⟨holder, live⟩, rfl⟩ (finish _ holder rfl)
+  have held : ∀ u : State, acts u u.epoch → CanReach (Step tm) (fun t => t.row = none) u := by
+    intro u holder
     cases row : u.row with
     | none => exact .now row
     | some phase =>
       cases phase with
-      | admitted => exact abort u known (.inl row)
-      | stagedVerified => exact abort u known (.inr (.inl row))
-      | published => exact abort u known (.inr (.inr row))
-      | committed => exact .after ⟨.retire u.epoch, ⟨⟨rfl, known⟩, row⟩, rfl⟩ (.now rfl)
-      | aborting => exact finish u known row
+      | admitted => exact abort u holder (.inl row)
+      | stagedVerified => exact abort u holder (.inr (.inl row))
+      | published => exact abort u holder (.inr (.inr row))
+      | committed => exact .after ⟨.retire u.epoch, ⟨holder, row⟩, rfl⟩ (.now rfl)
+      | aborting => exact finish u holder row
+  -- Taking the lease at its own expiry gives a scheduler whatever the epoch was.
+  have settled : ∀ u : State, u.unknown = false →
+      CanReach (Step tm) (fun t => t.row = none) u :=
+    fun u known =>
+      .after ⟨.acquire u.expires, Nat.le_refl _, rfl⟩ (held _ ⟨Nat.succ_pos _, rfl, known⟩)
   cases unknown : s.unknown with
   | false => exact settled s unknown
   | true => exact .after ⟨.settle, unknown, rfl⟩ (settled _ rfl)

@@ -1,0 +1,26 @@
+{"store_pointers":
+ [{"store_pointer": 1, "placement_id": 1},
+  {"store_pointer": null, "placement_id": 2}],
+ "steps":
+ [{"accepted": true},
+  {"accepted": true},
+  {"accepted": true},
+  {"accepted": true},
+  {"accepted": true},
+  {"accepted": true},
+  {"accepted": true},
+  {"accepted": true},
+  {"reason": "planInFlight", "accepted": false},
+  {"reason": "notInstalled", "accepted": false}],
+ "registry_publications":
+ [{"state": "writing_pointers",
+   "required_placements": [1, 2],
+   "publication_id": 1,
+   "format_version": 2}],
+ "registered_releases": [1],
+ "formats_in_use": [2],
+ "current_publication_id": null,
+ "accepts":
+ [{"versions": [1], "release": 0},
+  {"versions": [1, 2], "release": 1},
+  {"versions": [2], "release": 2}]}

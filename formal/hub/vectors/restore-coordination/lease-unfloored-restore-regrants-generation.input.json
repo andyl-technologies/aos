@@ -1,0 +1,37 @@
+{
+ "pattern": "lease",
+ "rules": "unfloored",
+ "steps": [
+  {
+   "op": "acquire",
+   "actor": 1,
+   "now": 0,
+   "token": 1
+  },
+  {
+   "op": "restore",
+   "holder": null,
+   "generation": 0,
+   "resource": 0,
+   "floor": 0
+  },
+  {
+   "op": "acquire",
+   "actor": 2,
+   "now": 0,
+   "token": 1
+  },
+  {
+   "op": "write",
+   "actor": 2,
+   "now": 0,
+   "value": 6
+  },
+  {
+   "op": "write",
+   "actor": 1,
+   "now": 0,
+   "value": 7
+  }
+ ]
+}

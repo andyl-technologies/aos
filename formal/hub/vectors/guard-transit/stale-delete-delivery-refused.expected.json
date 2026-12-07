@@ -1,0 +1,20 @@
+{"transit": [],
+ "steps":
+ [{"accepted": true},
+  {"reason": "stale", "arrival": "refused", "accepted": true}],
+ "guard":
+ {"runs": [],
+  "running": false,
+  "receipts": [],
+  "pending": null,
+  "object": null,
+  "now": 0,
+  "nextUpload": 0,
+  "live": false,
+  "landings": 0,
+  "landed": null,
+  "key": "k",
+  "incarnation": 0,
+  "flights": [],
+  "done": [],
+  "attempts": 0}}

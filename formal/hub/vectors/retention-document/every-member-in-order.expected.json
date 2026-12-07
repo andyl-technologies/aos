@@ -1,0 +1,10 @@
+{"document":
+ {"semver": {"requirement": ">=1.0.0", "include_prereleases": true},
+  "release_tags": ["v1.0.0", "v2.0.0"],
+  "recent_releases": {"include_prereleases": false, "count": 5},
+  "current_catalog": true,
+  "channel_targets": {"names": ["beta", "stable"], "all": false},
+  "all_releases": true},
+ "canonical_json":
+ "{\"allReleases\":true,\"channelTargets\":{\"names\":[\"beta\",\"stable\"]},\"currentCatalog\":true,\"recentReleases\":{\"count\":5},\"releaseTags\":[\"v1.0.0\",\"v2.0.0\"],\"semver\":{\"includePrereleases\":true,\"requirement\":\">=1.0.0\"}}",
+ "canonical": false}

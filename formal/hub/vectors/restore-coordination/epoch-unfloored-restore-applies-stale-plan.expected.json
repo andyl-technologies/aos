@@ -1,0 +1,10 @@
+{"steps":
+ [{"accepted": true},
+  {"accepted": true},
+  {"accepted": true},
+  {"accepted": true},
+  {"accepted": true},
+  {"accepted": true}],
+ "resource": [2, 1],
+ "epoch": 2,
+ "applied": [{"valid": false, "plan": 1, "epoch": 1, "collector": 0}]}

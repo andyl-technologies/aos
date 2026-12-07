@@ -1,0 +1,36 @@
+{
+ "steps": [
+  {
+   "op": "claim",
+   "digest": 7
+  },
+  {
+   "op": "catalog",
+   "digest": 7,
+   "children": [],
+   "placements": [],
+   "size": 10,
+   "now": 0
+  },
+  {
+   "op": "plan",
+   "run": 1,
+   "captured": 2,
+   "candidates": [
+    7
+   ],
+   "targets": [],
+   "retire": false,
+   "expires": 100
+  },
+  {
+   "op": "apply",
+   "run": 1,
+   "now": 5
+  },
+  {
+   "op": "finalize",
+   "run": 1
+  }
+ ]
+}

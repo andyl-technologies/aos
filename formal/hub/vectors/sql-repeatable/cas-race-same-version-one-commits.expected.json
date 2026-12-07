@@ -1,0 +1,16 @@
+{"transactionSnapshot":
+ {"waited": [],
+  "rows": [{"version": 4, "value": "bob", "table": "leases", "key": "r1"}],
+  "committed": ["bob"],
+  "aborted": ["carol"]},
+ "statementSnapshot":
+ {"waited": [],
+  "rows": [{"version": 4, "value": "bob", "table": "leases", "key": "r1"}],
+  "committed": ["bob"],
+  "aborted": ["carol"]},
+ "serializable":
+ {"waited": [],
+  "rows": [{"version": 4, "value": "bob", "table": "leases", "key": "r1"}],
+  "committed": ["bob"],
+  "aborted": ["carol"]},
+ "agree": true}

@@ -3,6 +3,10 @@ import Hub.Effect.Invariant
 import Hub.Effect.Receipt
 import Hub.Effect.Counterexample
 import Hub.Effect.System
+import Hub.Effect.Fair
+import Hub.Effect.Transit
+import Hub.Effect.Retirement
+import Hub.Effect.Accounting
 
 /-!
 # Effects with unknown outcomes
@@ -22,6 +26,16 @@ while an outcome is unknown, and always has a sound way to end the fence.
   and what goes wrong.
 * `Hub.Effect.System`: one guard per key; an unknown outcome at one key
   never blocks another.
+
+* `Hub.Effect.Fair`: the fence ends on every run on which the guard's
+  recovery loop and clock keep going, and by a deadline on the guard's clock.
+* `Hub.Effect.Transit`: caller requests in transit to the guard as state,
+  delivered late, duplicated, or lost.
+* `Hub.Effect.Retirement`: the receipt-retirement rule proved against
+  requests in transit, and the counterexample for retiring without the wait.
+* `Hub.Effect.Accounting`: the attempt number as part of the recorded
+  outcome, and the upstream ledger that counts a repeated or re-run outcome
+  once.
 
 The object store itself, and why a guard is needed for deletion at providers
 without a conditional DELETE, is `Hub.Store`.

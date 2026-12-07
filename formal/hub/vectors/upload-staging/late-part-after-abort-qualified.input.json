@@ -1,0 +1,13 @@
+{"steps": [
+  {"op": "createBegin"},
+  {"op": "createLand"},
+  {"op": "createFinish"},
+  {"op": "grant", "part": 1, "checksum": 7, "jnow": 0},
+  {"op": "report", "part": 1},
+  {"op": "abort"},
+  {"op": "cleanBegin", "jnow": 0},
+  {"op": "cleanLand"},
+  {"op": "cleanFinish"},
+  {"op": "finish"},
+  {"op": "partLand", "content": {"digest": 9, "size": 50}}
+]}

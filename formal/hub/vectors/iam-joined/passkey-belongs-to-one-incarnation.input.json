@@ -1,0 +1,144 @@
+{
+  "steps": [
+    {
+      "identity": {
+        "op": "createPrincipal",
+        "id": 7,
+        "human": true
+      }
+    },
+    {
+      "identity": {
+        "op": "createPrincipal",
+        "id": 8,
+        "human": true
+      }
+    },
+    {
+      "challenge": {
+        "op": "issue",
+        "kind": "webauthnChallenge",
+        "binding": 5,
+        "clock": 0
+      }
+    },
+    {
+      "passkey": {
+        "op": "register",
+        "credential": 1,
+        "counter": 0
+      },
+      "challenge": {
+        "op": "consume",
+        "key": 1,
+        "binding": 5,
+        "clock": 1
+      },
+      "registrant": 7
+    },
+    {
+      "challenge": {
+        "op": "issue",
+        "kind": "webauthnChallenge",
+        "binding": 6,
+        "clock": 2
+      }
+    },
+    {
+      "challenge": {
+        "op": "issue",
+        "kind": "webauthnChallenge",
+        "binding": 6,
+        "clock": 2
+      }
+    },
+    {
+      "challenge": {
+        "op": "issue",
+        "kind": "webauthnChallenge",
+        "binding": 6,
+        "clock": 2
+      }
+    },
+    {
+      "passkey": {
+        "op": "assert",
+        "credential": 1,
+        "counter": 1
+      },
+      "challenge": {
+        "op": "consume",
+        "key": 2,
+        "binding": 6,
+        "clock": 3
+      },
+      "identity": {
+        "op": "login",
+        "user": 8
+      },
+      "session": {
+        "op": "login",
+        "user": 8,
+        "csrf": 5,
+        "clock": 3
+      }
+    },
+    {
+      "identity": {
+        "op": "deletePrincipal",
+        "id": 7
+      },
+      "owners": {
+        "op": "deleteUser",
+        "user": 7
+      }
+    },
+    {
+      "identity": {
+        "op": "createPrincipal",
+        "id": 7,
+        "human": true
+      }
+    },
+    {
+      "passkey": {
+        "op": "assert",
+        "credential": 1,
+        "counter": 1
+      },
+      "challenge": {
+        "op": "consume",
+        "key": 2,
+        "binding": 6,
+        "clock": 3
+      },
+      "identity": {
+        "op": "login",
+        "user": 7
+      },
+      "session": {
+        "op": "login",
+        "user": 7,
+        "csrf": 5,
+        "clock": 3
+      }
+    },
+    {
+      "forgets": 1
+    },
+    {
+      "passkey": {
+        "op": "register",
+        "credential": 1,
+        "counter": 0
+      },
+      "challenge": {
+        "op": "consume",
+        "key": 2,
+        "binding": 6,
+        "clock": 3
+      },
+      "registrant": 7
+    }
+  ]
+}

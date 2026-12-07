@@ -1,0 +1,6 @@
+{"steps": [
+ {"op": "capture", "deployment": 0},
+ {"op": "restore", "snapshot": 0},
+ {"op": "claimScan", "deployment": 0, "placement": 7},
+ {"op": "accept", "deployment": 0, "incarnation": 0, "request": 5},
+ {"op": "claimScan", "deployment": 3, "placement": 7}]}

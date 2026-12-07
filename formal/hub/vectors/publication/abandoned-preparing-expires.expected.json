@@ -18,7 +18,7 @@
  "registry_publication_state":
  {"pointer_publication_id": null,
   "pointer_expires_at": 0,
-  "pointer_epoch": 1,
+  "pointer_epoch": 0,
   "current_publication_id": null},
  "registry_placement_publication_watermarks":
  [{"store_pointer": null,

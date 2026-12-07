@@ -122,6 +122,7 @@
    "identity": null}],
  "object_deletion_jobs": [],
  "object_deletion_attempts": [],
+ "held": 0,
  "epoch": 6,
  "cache_write_tickets":
  [{"written": true,

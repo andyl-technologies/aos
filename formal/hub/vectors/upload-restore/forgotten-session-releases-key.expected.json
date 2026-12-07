@@ -1,0 +1,17 @@
+{"steps":
+ [{"accepted": true},
+  {"accepted": true},
+  {"accepted": true},
+  {"accepted": true},
+  {"accepted": true},
+  {"reason": "wrongPhase", "accepted": false},
+  {"accepted": true}],
+ "state":
+ {"tokens": [],
+  "settled": null,
+  "guard": {"holds_reservation": false, "book": "closedAborted", "body": null},
+  "final_key": null,
+  "direct_upload_sessions": null,
+  "backups": [null]},
+ "rank": 0,
+ "next": null}

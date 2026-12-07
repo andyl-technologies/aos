@@ -1,0 +1,86 @@
+{
+ "revocation": {
+  "steps": [
+   {
+    "op": "issue",
+    "image": 0,
+    "id": 7,
+    "expires": 100
+   },
+   {
+    "op": "present",
+    "image": 0,
+    "now": 100,
+    "id": 7,
+    "expires": 100
+   },
+   {
+    "op": "present",
+    "image": 0,
+    "now": 99,
+    "id": 7,
+    "expires": 100
+   },
+   {
+    "op": "present",
+    "image": 0,
+    "now": 10,
+    "id": 8,
+    "expires": 100
+   },
+   {
+    "op": "revoke",
+    "image": 0,
+    "id": 7,
+    "expires": 100
+   },
+   {
+    "op": "issue",
+    "image": 0,
+    "id": 7,
+    "expires": 100
+   },
+   {
+    "op": "issue",
+    "image": 1,
+    "id": 9,
+    "expires": 400
+   },
+   {
+    "op": "revoke",
+    "image": 1,
+    "id": 7,
+    "expires": 100
+   },
+   {
+    "op": "present",
+    "image": 1,
+    "now": 10,
+    "id": 7,
+    "expires": 100
+   },
+   {
+    "op": "sync",
+    "image": 1
+   },
+   {
+    "op": "prune",
+    "now": 300,
+    "id": 7,
+    "expires": 100
+   },
+   {
+    "op": "issue",
+    "image": 0,
+    "id": 10,
+    "expires": 90
+   },
+   {
+    "op": "issue",
+    "image": 0,
+    "id": 10,
+    "expires": 101
+   }
+  ]
+ }
+}

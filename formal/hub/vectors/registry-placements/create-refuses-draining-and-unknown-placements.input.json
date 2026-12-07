@@ -1,0 +1,46 @@
+{
+ "placements": [
+  1,
+  2
+ ],
+ "steps": [
+  {
+   "op": "drain",
+   "placement": 2
+  },
+  {
+   "op": "create",
+   "id": 1,
+   "parent": null,
+   "required": [
+    1,
+    2
+   ],
+   "now": 0
+  },
+  {
+   "op": "create",
+   "id": 1,
+   "parent": null,
+   "required": [
+    1,
+    3
+   ],
+   "now": 0
+  },
+  {
+   "op": "reattach",
+   "placement": 2
+  },
+  {
+   "op": "create",
+   "id": 1,
+   "parent": null,
+   "required": [
+    1,
+    2
+   ],
+   "now": 0
+  }
+ ]
+}

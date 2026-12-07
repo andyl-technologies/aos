@@ -424,9 +424,9 @@ theorem row_monotone_run {cat : Catalogue} {tm : Timing} {s t : State}
     obtain ⟨w2, h2, l2, g2, q2⟩ := row_monotone step h1
     exact ⟨w2, h2, l2.trans l1, Nat.le_trans g1 g2, Nat.le_trans q1 q2⟩
 
-/-- When every registered replica runs the schema's current generation, the next script of a valid catalogue is not blocked by
-any registration: replicas of release N never hold up the migration that
-release N+1 brings. -/
+/-- When every registered replica runs the schema's current generation, the
+next script of a valid catalogue is not blocked by any registration:
+replicas of release N never hold up the migration that release N+1 brings. -/
 theorem adjacent_start_unblocked {cat : Catalogue} (valid : cat.Valid) {s : State} {w : Row}
     (current : ∀ e ∈ s.registry, w.generation ≤ e.2) :
     ∀ e ∈ s.registry, cat.needs (w.generation + 1) ≤ e.2 :=
@@ -461,7 +461,8 @@ theorem drain (cat : Catalogue) (tm : Timing) (r : Nat) (b : Binary) :
       (s.replicas r).cursor + n = cat.length (w.generation + 1) →
       ∃ t, Star (Step cat tm) s t ∧ (t.replicas r).binary = b ∧ t.lock = some r ∧
         t.registry = s.registry ∧ (t.replicas r).phase = (s.replicas r).phase ∧
-        t.row = some { w with generation := w.generation + 1, migrating := false, progress := 0 } := by
+        t.row =
+          some { w with generation := w.generation + 1, migrating := false, progress := 0 } := by
   intro n
   induction n with
   | zero =>

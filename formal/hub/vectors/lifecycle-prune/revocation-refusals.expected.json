@@ -1,0 +1,23 @@
+{"revocation":
+ {"steps":
+  [{"accepted": true},
+   {"reason": "expired", "accepted": false},
+   {"accepted": true},
+   {"reason": "unknownCredential", "accepted": false},
+   {"accepted": true},
+   {"reason": "credentialRevoked", "accepted": false},
+   {"reason": "revocationsBehind", "accepted": false},
+   {"reason": "revocationsBehind", "accepted": false},
+   {"reason": "revocationsBehind", "accepted": false},
+   {"accepted": true},
+   {"accepted": true},
+   {"reason": "expiryBehindHorizon", "accepted": false},
+   {"accepted": true}],
+  "pruned": [{"id": 7, "expires": 100}],
+  "log": [],
+  "images":
+  [{"image": 0, "credentials": [{"id": 10, "expires": 101}], "applied": 1},
+   {"image": 1, "credentials": [], "applied": 1}],
+  "horizon": 100,
+  "epoch": 1},
+ "keys": null}

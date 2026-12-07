@@ -1,0 +1,40 @@
+{
+ "steps": [],
+ "matching": {
+  "steps": [
+   {
+    "op": "subscribe",
+    "id": 1,
+    "webhook": "hook-1",
+    "scope": [],
+    "kinds": []
+   },
+   {
+    "op": "commit",
+    "scope": [],
+    "kind": "release.published"
+   },
+   {
+    "op": "unsubscribe",
+    "id": 1
+   },
+   {
+    "op": "compact",
+    "id": 1
+   },
+   {
+    "op": "materialize",
+    "seq": 0
+   },
+   {
+    "op": "compact",
+    "id": 1
+   },
+   {
+    "op": "compact",
+    "id": 1
+   }
+  ],
+  "ask": []
+ }
+}

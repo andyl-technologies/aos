@@ -1,0 +1,4 @@
+{"status": 503,
+ "reason": "boundary_unverified",
+ "outcome": "refused",
+ "cache_control": "private, no-store"}

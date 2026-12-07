@@ -119,6 +119,8 @@ row.
   claim, heartbeat, failure, or delivered outcome.
 * `deleted_delivery_can_terminate`, `claimable_can_deliver`,
   `claimed_can_exit`: every delivery has an exit.
+* `work_cannot_bypass`: a worker step can neither create a delivery, record
+  it delivered without the POST, nor terminate it.
 -/
 
 namespace Hub.Control.Webhook
@@ -766,5 +768,20 @@ theorem claimed_can_exit {s : State ω φ} {j : Row ω φ} (hj : j ∈ s.jobs.jo
         (CanReach.now ⟨Job.lapseRow tm expires j, Job.mem_update_of hj _, ?_, ?_⟩)
       · simp [Job.lapseRow, out]
       · simp [Job.lapseRow, out, Job.Phase.terminal]
+
+/-! ## What a worker cannot do through its own steps -/
+
+/-- Enqueueing, recording delivered, and terminating are not worker steps. A
+raw job submit, completion, or abandon presented as worker work is refused
+in every state: a delivery row is only created by `enqueue`, only recorded
+delivered by `ack` (which requires the POST), and only terminated by
+`terminate` (which requires the webhook to be deleted). -/
+theorem work_cannot_bypass (tm : Job.Timing) (s : State ω φ) (delivery : ω × Nat) :
+    (∀ claim now, ¬ Allowed tm s (.work (.complete delivery claim () now))) ∧
+      (∀ now, ¬ Allowed tm s (.work (.abandon delivery now))) ∧
+      ∀ needs, ¬ Allowed tm s (.work (.submit delivery () needs)) :=
+  ⟨fun _ _ allowed => by simp [Allowed, workerStep] at allowed,
+    fun _ allowed => by simp [Allowed, workerStep] at allowed,
+    fun _ allowed => by simp [Allowed, workerStep] at allowed⟩
 
 end Hub.Control.Webhook

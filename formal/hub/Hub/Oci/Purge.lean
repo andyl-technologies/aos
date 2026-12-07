@@ -22,8 +22,11 @@ every placement is empty.
   the catalog and the objects. `retire` stands for its completion. Any later
   write clears it.
 * **Fence.** `fence` sets the purge fence on the registry state row and
-  advances the mutation epoch. From then on every writer and every physical
-  delete of the registry is refused.
+  advances the mutation epoch. From then on every writer of the registry is
+  refused. A delete request recorded before the fence can still arrive
+  (`remove`): the provider acts on it whenever it lands, under the fence or
+  after the deletion committed. That is harmless, because a delete only
+  removes: a placement listed empty stays empty (`delete_keeps_listing`).
 * **Settle the writes already sent.** A fence stops new write intents. It
   does not stop a request to the object store that a writer sent before the
   fence and that has not arrived yet. Every request is covered by a recorded
@@ -72,9 +75,12 @@ the statement locks, or the operation row it updates.
   reachable state.
 * `deleted_leaves_nothing`: a deleted registry has no object and no request
   in flight.
-* `committed_final`: nothing changes a deleted registry.
-* `fence_blocks_writers`: under the fence no write and no delete is
-  accepted.
+* `committed_final`: on a deleted registry the only step left is a late
+  delete, and it changes nothing the deletion relied on.
+* `fence_blocks_writers`: under the fence no write intent is recorded and
+  no retire run completes.
+* `delete_keeps_listing`: a delete arriving under the fence leaves every
+  listing and the phase as they were.
 * `fence_iff_fenced`: the fence is set exactly while an operation is
   `fenced`.
 * `fence_can_release`: a fenced registry can always be unfenced.
@@ -140,7 +146,8 @@ inductive Event where
   | land
   /-- The oldest request in flight passes its deadline without arriving. -/
   | settle
-  /-- Garbage collection deletes an object. -/
+  /-- The provider acts on a delete request recorded earlier by garbage
+  collection or repair, and the object is removed. -/
   | remove (placement digest : Nat)
   /-- A retiring garbage-collection run completes. -/
   | retire
@@ -166,8 +173,9 @@ def emptyAt (s : State) (placement : Nat) : Bool :=
 
 /-- Whether a step may happen.
 
-* `write`, `remove`, `retire`: the fence is not set and the registry is not
-  deleted.
+* `write`, `retire`: the fence is not set and the registry is not deleted.
+* `remove`: always. It is the provider acting on a request that was recorded
+  before, and neither the fence nor the deletion can recall it.
 * `land`, `settle`: a request is in flight.
 * `fence`: the operation is pending.
 * `inventory`: the operation is fenced, no request is in flight, and the
@@ -178,7 +186,8 @@ def emptyAt (s : State) (placement : Nat) : Bool :=
 * `cancel`: the operation is pending.
 * `retry`: the operation failed or was cancelled. -/
 def guard (s : State) : Event → Bool
-  | .write _ _ | .remove _ _ | .retire => !s.fence && s.phase != .committed
+  | .write _ _ | .retire => !s.fence && s.phase != .committed
+  | .remove _ _ => true
   | .land | .settle => !s.inflight.isEmpty
   | .fence => s.phase == .pending
   | .inventory placement =>
@@ -209,7 +218,7 @@ def apply (s : State) : Event → State
     | [] => s
   | .settle => { s with inflight := s.inflight.tail }
   | .remove placement digest =>
-    { s with epoch := s.epoch + 1, objects := s.objects.filter fun o => o != (placement, digest) }
+    { s with objects := s.objects.filter fun o => o != (placement, digest) }
   | .retire => { s with retired := true }
   | .fence => { s with phase := .fenced, fence := true, epoch := s.epoch + 1, listedEmpty := [] }
   | .inventory placement => { s with listedEmpty := placement :: s.listedEmpty }
@@ -251,7 +260,8 @@ inductive Refusal where
 
 /-- The reason a refused step is refused: the first condition that fails. -/
 def reason (s : State) : Event → Refusal
-  | .write _ _ | .remove _ _ | .retire => if s.fence then .fenced else .registryDeleted
+  | .write _ _ | .retire => if s.fence then .fenced else .registryDeleted
+  | .remove _ _ => .registryDeleted
   | .land | .settle => .nothingInFlight
   | .fence | .cancel => .notPending
   | .inventory _ =>
@@ -306,8 +316,6 @@ excludes, with what backs it. -/
 def guards : List GuardDecl :=
   [ ⟨"write", "the fence is not set", .compareAndSwap,
       "oci_registry_state.purge_operation_id, on the row the writer updates"⟩,
-    ⟨"remove", "the fence is not set", .compareAndSwap,
-      "oci_registry_state.purge_operation_id, on the row the delete step updates"⟩,
     ⟨"fence", "the operation is pending", .compareAndSwap,
       "oci_registry_delete_operations.state"⟩,
     ⟨"inventory", "the operation is fenced", .compareAndSwap,
@@ -388,9 +396,14 @@ theorem Inv.step {t : State} (inv : Inv s) (step : Step s t) : Inv t := by
     · intro gone
       exact absurd (inv.gone gone).1 ok
   | remove placement digest =>
-    obtain ⟨notFenced, notGone⟩ := open_ (e := .remove placement digest) ok
-    exact ⟨inv.fence_phase, fun p hp => (unlisted notFenced p hp).elim,
-      fun gone => absurd gone notGone⟩
+    have fewer : ∀ p, emptyAt s p = true →
+        emptyAt (apply s (.remove placement digest)) p = true := by
+      intro p empty
+      simp only [emptyAt, List.all_eq_true] at empty ⊢
+      exact fun o ho => empty o (List.mem_filter.mp ho).1
+    exact ⟨inv.fence_phase,
+      fun p hp => ⟨(inv.listed p hp).1, (inv.listed p hp).2.1, fewer p (inv.listed p hp).2.2⟩,
+      fun gone => ⟨(inv.gone gone).1, fun p hp => fewer p ((inv.gone gone).2 p hp)⟩⟩
   | retire =>
     obtain ⟨notFenced, notGone⟩ := open_ (e := .retire) ok
     exact ⟨inv.fence_phase, fun p hp => (unlisted notFenced p hp).elim,
@@ -448,20 +461,40 @@ theorem deleted_leaves_nothing (inv : Inv s) (deleted : s.phase = .committed) :
   have empty := (inv.gone deleted).2 p hp
   simpa using List.all_eq_true.mp empty o ho
 
-/-- **Deletion is final.** No step is possible on a deleted registry: nothing
-writes to it, and nothing can arrive. -/
-theorem committed_final (inv : Inv s) (deleted : s.phase = .committed) (t : State) :
-    ¬ Step s t := by
-  rintro ⟨e, ok, -⟩
+/-- **Deletion is final.** On a deleted registry nothing writes and nothing
+can arrive. The only step left is a delete request recorded before the
+deletion landing late, and it removes an object of a placement the registry
+did not have, or nothing: the registry stays deleted, with no request in
+flight, the fence free, and every listing discarded. -/
+theorem committed_final (inv : Inv s) (deleted : s.phase = .committed) {t : State}
+    (step : Step s t) :
+    (∃ placement digest, t = apply s (.remove placement digest)) ∧ t.phase = .committed ∧
+      t.inflight = [] ∧ t.fence = s.fence ∧ t.listedEmpty = s.listedEmpty := by
+  obtain ⟨e, ok, rfl⟩ := step
   have settled := (inv.gone deleted).1
   cases e <;> simp [Allowed, guard, deleted, settled] at ok
+  next placement digest => exact ⟨⟨placement, digest, rfl⟩, deleted, settled, rfl, rfl⟩
 
 /-- **The fence excludes every writer.** While it is set, no write intent is
-recorded, no object is deleted, and no retire run completes. -/
+recorded and no retire run completes. -/
 theorem fence_blocks_writers (fenced : s.fence = true) (placement digest : Nat) :
-    ¬ Allowed s (.write placement digest) ∧ ¬ Allowed s (.remove placement digest) ∧
-      ¬ Allowed s .retire := by
-  refine ⟨?_, ?_, ?_⟩ <;> simp [Allowed, guard, fenced]
+    ¬ Allowed s (.write placement digest) ∧ ¬ Allowed s .retire := by
+  refine ⟨?_, ?_⟩ <;> simp [Allowed, guard, fenced]
+
+/-- A delete request that arrives under the fence, or at any other time,
+changes only the objects, and only by removing: the phase, the fence, the
+requests in flight, and the listings are as they were, and a placement that
+was empty is still empty. -/
+theorem delete_keeps_listing (placement digest : Nat) :
+    (apply s (.remove placement digest)).phase = s.phase ∧
+      (apply s (.remove placement digest)).fence = s.fence ∧
+      (apply s (.remove placement digest)).inflight = s.inflight ∧
+      (apply s (.remove placement digest)).listedEmpty = s.listedEmpty ∧
+      ∀ p, emptyAt s p = true → emptyAt (apply s (.remove placement digest)) p = true := by
+  refine ⟨rfl, rfl, rfl, rfl, ?_⟩
+  intro p empty
+  simp only [emptyAt, List.all_eq_true] at empty ⊢
+  exact fun o ho => empty o (List.mem_filter.mp ho).1
 
 /-- The fence is set exactly while an operation is fenced: it is never held
 by a pending, failed, cancelled, or committed operation. -/

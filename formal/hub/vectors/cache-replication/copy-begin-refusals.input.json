@@ -1,0 +1,189 @@
+{
+ "timing": {
+  "unreferencedGrace": 10,
+  "planTtl": 100
+ },
+ "hashes": [
+  3
+ ],
+ "steps": [
+  {
+   "op": "ticketBegin",
+   "id": 1,
+   "key": {
+    "kind": "nar",
+    "nar": 3
+   },
+   "placement": "primary",
+   "size": 100,
+   "now": 1
+  },
+  {
+   "op": "upload",
+   "id": 1,
+   "etag": 503
+  },
+  {
+   "op": "ticketComplete",
+   "id": 1,
+   "now": 2
+  },
+  {
+   "op": "ticketBegin",
+   "id": 2,
+   "key": {
+    "kind": "narinfo",
+    "hash": 3
+   },
+   "placement": "primary",
+   "size": 10,
+   "now": 3
+  },
+  {
+   "op": "upload",
+   "id": 2,
+   "etag": 103
+  },
+  {
+   "op": "ticketComplete",
+   "id": 2,
+   "now": 4
+  },
+  {
+   "op": "inventoryBegin",
+   "now": 50
+  },
+  {
+   "op": "inventoryScan",
+   "token": 1,
+   "placement": "primary"
+  },
+  {
+   "op": "inventoryScan",
+   "token": 1,
+   "placement": "replica"
+  },
+  {
+   "op": "inventoryPublish",
+   "token": 1,
+   "now": 55
+  },
+  {
+   "op": "copyBegin",
+   "id": 3,
+   "key": {
+    "kind": "nar",
+    "nar": 3
+   },
+   "source": "primary",
+   "placement": "primary",
+   "now": 60
+  },
+  {
+   "op": "copyBegin",
+   "id": 3,
+   "key": {
+    "kind": "nar",
+    "nar": 3
+   },
+   "source": "replica",
+   "placement": "primary",
+   "now": 60
+  },
+  {
+   "op": "copyBegin",
+   "id": 3,
+   "key": {
+    "kind": "nar",
+    "nar": 7
+   },
+   "source": "primary",
+   "placement": "replica",
+   "now": 60
+  },
+  {
+   "op": "copyBegin",
+   "id": 1,
+   "key": {
+    "kind": "nar",
+    "nar": 3
+   },
+   "source": "primary",
+   "placement": "replica",
+   "now": 60
+  },
+  {
+   "op": "ticketBegin",
+   "id": 5,
+   "key": {
+    "kind": "nar",
+    "nar": 3
+   },
+   "placement": "primary",
+   "size": 100,
+   "now": 61
+  },
+  {
+   "op": "upload",
+   "id": 5,
+   "etag": 603
+  },
+  {
+   "op": "copyBegin",
+   "id": 3,
+   "key": {
+    "kind": "nar",
+    "nar": 3
+   },
+   "source": "primary",
+   "placement": "replica",
+   "now": 62
+  },
+  {
+   "op": "ticketComplete",
+   "id": 5,
+   "now": 63
+  },
+  {
+   "op": "copyBegin",
+   "id": 3,
+   "key": {
+    "kind": "nar",
+    "nar": 3
+   },
+   "source": "primary",
+   "placement": "replica",
+   "now": 64
+  },
+  {
+   "op": "inventoryBegin",
+   "now": 70
+  },
+  {
+   "op": "inventoryScan",
+   "token": 2,
+   "placement": "primary"
+  },
+  {
+   "op": "inventoryScan",
+   "token": 2,
+   "placement": "replica"
+  },
+  {
+   "op": "inventoryPublish",
+   "token": 2,
+   "now": 75
+  },
+  {
+   "op": "copyBegin",
+   "id": 3,
+   "key": {
+    "kind": "nar",
+    "nar": 3
+   },
+   "source": "primary",
+   "placement": "replica",
+   "now": 80
+  }
+ ]
+}

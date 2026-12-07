@@ -1,0 +1,20 @@
+{"steps":
+ [{"accepted": true},
+  {"accepted": true},
+  {"accepted": true},
+  {"accepted": true},
+  {"accepted": true},
+  {"reason": "held", "accepted": false},
+  {"accepted": true},
+  {"accepted": true}],
+ "resource": "",
+ "holder": {"token": "t2", "expires": 760},
+ "generation": 2,
+ "clocks": [{"reading": 460, "actor": "a"}, {"reading": 460, "actor": "b"}],
+ "answers":
+ [{"turn": "time",
+   "remaining": 300,
+   "reading": 460,
+   "mayAcquire": false,
+   "holds": true,
+   "actor": "b"}]}

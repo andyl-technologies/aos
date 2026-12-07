@@ -1,0 +1,93 @@
+{
+ "steps": [
+  {
+   "part": "data",
+   "op": "openUpload",
+   "deployment": 0,
+   "session": 9
+  },
+  {
+   "part": "data",
+   "op": "promote",
+   "deployment": 0,
+   "session": 9,
+   "object": 1
+  },
+  {
+   "part": "data",
+   "op": "capture",
+   "deployment": 0
+  },
+  {
+   "op": "restore",
+   "snapshot": 0,
+   "leaseFloor": 0,
+   "epochFloor": 0
+  },
+  {
+   "op": "capture",
+   "deployment": 0
+  },
+  {
+   "part": "data",
+   "op": "restore",
+   "snapshot": 0
+  },
+  {
+   "part": "lease",
+   "op": "acquire",
+   "actor": 1,
+   "now": 0,
+   "token": 1
+  },
+  {
+   "part": "epoch",
+   "op": "mutate",
+   "add": true,
+   "object": 3,
+   "expect": null
+  },
+  {
+   "part": "data",
+   "op": "publish",
+   "deployment": 0,
+   "object": 1
+  },
+  {
+   "op": "restore",
+   "snapshot": 0,
+   "leaseFloor": 0,
+   "epochFloor": 9
+  },
+  {
+   "op": "restore",
+   "snapshot": 0,
+   "leaseFloor": 9,
+   "epochFloor": 0
+  },
+  {
+   "op": "restore",
+   "snapshot": 4,
+   "leaseFloor": 9,
+   "epochFloor": 9
+  },
+  {
+   "part": "data",
+   "op": "point",
+   "deployment": 0,
+   "object": 1
+  },
+  {
+   "op": "restore",
+   "snapshot": 0,
+   "leaseFloor": 1,
+   "epochFloor": 1
+  },
+  {
+   "part": "data",
+   "op": "point",
+   "deployment": 0,
+   "object": 1
+  }
+ ]
+}

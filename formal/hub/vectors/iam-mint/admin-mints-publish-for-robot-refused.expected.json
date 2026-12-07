@@ -1,0 +1,6 @@
+{"ownerOnlyRule": true,
+ "mayMint": false,
+ "controls": true,
+ "context": "ok",
+ "beyondOwner": [],
+ "beyondMinter": ["publish"]}

@@ -64,6 +64,8 @@ argument.
 
 namespace Hub.Cache
 
+variable [Placements]
+
 /-! ## Being deleted -/
 
 /-- A key is being deleted: an unfinished job clears a location with it, or
@@ -283,6 +285,7 @@ theorem Doomed.quieter {objects objects' : List Obj} {jobs jobs' : List DelJob}
     Doomed w objects' jobs' receipts' :=
   fun k deleting => dead k (doomed k (quieter k deleting))
 
+omit [Placements] in
 /-- A catalog whose every row comes from an old row with the same hash, and
 is tombstoned if that row was, condemns every key the old catalog did. -/
 theorem Condemned.of_rows {objects objects' : List Obj}

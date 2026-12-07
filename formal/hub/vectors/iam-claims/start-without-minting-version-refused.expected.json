@@ -1,0 +1,11 @@
+{"steps":
+ [{"accepted": true},
+  {"reason": "notReady", "accepted": false},
+  {"accepted": true},
+  {"accepted": true},
+  {"reason": "noSuchReplica", "accepted": false}],
+ "replicas":
+ [{"serving": true, "id": 0, "clock": 0, "accepts": [1]},
+  {"serving": true, "id": 1, "clock": 0, "accepts": [1, 2]}],
+ "minting": 1,
+ "minted": []}

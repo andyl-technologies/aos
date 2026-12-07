@@ -1,0 +1,20 @@
+{"waited": ["refund"],
+ "victims": [],
+ "transactions":
+ [{"waitsFor": null,
+   "statementsRun": 0,
+   "ordered": true,
+   "name": "charge",
+   "holds": [],
+   "deadlocked": false},
+  {"waitsFor": null,
+   "statementsRun": 0,
+   "ordered": true,
+   "name": "refund",
+   "holds": [],
+   "deadlocked": false}],
+ "rows":
+ [{"version": 1, "value": "10", "table": "org_usage", "key": "o1"},
+  {"version": 6, "value": "swept", "table": "gc_state", "key": "c1"}],
+ "committed": ["refund"],
+ "aborted": ["charge"]}

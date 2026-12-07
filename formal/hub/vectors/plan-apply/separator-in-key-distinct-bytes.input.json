@@ -1,0 +1,37 @@
+{
+ "permitted": [
+  "alice"
+ ],
+ "steps": [
+  {
+   "op": "plan",
+   "key": "req-1",
+   "actor": "alice",
+   "change": {
+    "create": "a",
+    "id": 1,
+    "value": "x/2/y"
+   },
+   "now": 0
+  },
+  {
+   "op": "plan",
+   "key": "req-2",
+   "actor": "alice",
+   "change": {
+    "create": "a/1/x",
+    "id": 2,
+    "value": "y"
+   },
+   "now": 0
+  },
+  {
+   "op": "reserve",
+   "plan": 1,
+   "key": "a-1",
+   "actor": "alice",
+   "now": 1,
+   "confirm": "010105616c696365010002840301010001016101010105782f322f79"
+  }
+ ]
+}

@@ -1,0 +1,7 @@
+{"steps": [
+  {"op": "admit", "key": 0, "session": 1, "declared": {"digest": 7, "size": 100}, "pins": 1, "now": 10},
+  {"op": "reserve", "key": 0, "session": 1},
+  {"op": "promote", "key": 0, "token": {"session": 1, "version": 9, "key": 0, "body": {"digest": 666, "size": 1}, "expires": 90}},
+  {"op": "guard", "key": 0, "step": {"op": "dispatch"}},
+  {"op": "guard", "key": 0, "step": {"op": "land", "attempt": 0}}
+]}

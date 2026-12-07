@@ -1,0 +1,47 @@
+{
+ "steps": [
+  {
+   "op": "enqueue",
+   "webhook": "w1",
+   "event": 1
+  },
+  {
+   "op": "claim",
+   "webhook": "w1",
+   "event": 1,
+   "worker": "d1",
+   "now": 10
+  },
+  {
+   "op": "work-complete",
+   "webhook": "w1",
+   "event": 1,
+   "claim": 1,
+   "now": 11
+  },
+  {
+   "op": "work-abandon",
+   "webhook": "w1",
+   "event": 1,
+   "now": 11
+  },
+  {
+   "op": "work-submit",
+   "webhook": "w1",
+   "event": 2
+  },
+  {
+   "op": "post",
+   "webhook": "w1",
+   "event": 1,
+   "claim": 1
+  },
+  {
+   "op": "ack",
+   "webhook": "w1",
+   "event": 1,
+   "claim": 1,
+   "now": 12
+  }
+ ]
+}

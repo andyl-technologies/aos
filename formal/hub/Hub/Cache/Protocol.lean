@@ -61,9 +61,14 @@ the transaction is backed; `Hub.Cache.Check` lists what backs each one.
    `land` is a delete request arriving at the placement; `respond` records
    the placement's answer; `close` settles a request that can no longer
    land. Recording a confirmed deletion returns the location's charge. A
-   step that records a job dead writes a leak record for its location;
+   step that records a job dead writes the leak record of its location,
+   replacing an open one;
    `writeOff` is an operator settling one, having found the location
    empty.
+   `hold` counts bytes against the quota for a provider resource whose
+   abort could not be confirmed, such as the parts of a multipart upload
+   that was given up; `unhold` returns them once the resource is observed
+   gone. Held bytes are part of every admission's quota check.
 9. **Reap and prune.** `reap` removes a tombstone; `ticketPrune`,
    `receiptPrune`, the job table's own prune, `claimPrune`, and `planPrune`
    remove finished rows, children before parents.
@@ -151,6 +156,8 @@ reachable state, `Hub.Cache.Accounting` covers races, failures, and counters,
 
 namespace Hub.Cache
 
+variable [Placements]
+
 /-! ## State -/
 
 /-- One location's committed bytes. -/
@@ -202,6 +209,9 @@ structure State where
   reserved : Nat
   /-- The quota bytes committed by completed writes. -/
   used : Nat
+  /-- The bytes of provider uploads whose abort could not be confirmed;
+  counted against the quota until settled. -/
+  held : Nat
   /-- The inventory row and staging area. -/
   inventory : Inventory
   /-- The root tables. -/
@@ -231,6 +241,7 @@ structure State where
 def State.initial : State :=
   { epoch := 0, destructive := false, objects := [], presence := fun _ => .missing,
     store := fun _ => none, nextUpload := 0, tickets := [], reserved := 0, used := 0,
+    held := 0,
     inventory := Inventory.initial, roots := Roots.State.initial, marking := [], mark := none,
     plans := [], claims := [], jobs := ⟨[]⟩, receipts := [], ledger := [], orphans := [],
     leaks := [] }
@@ -325,6 +336,11 @@ inductive Event where
   charged and the next inventory puts them back in the catalog to be
   collected again. -/
   | writeOff (loc : Loc)
+  /-- Bytes of a provider upload whose abort could not be confirmed are
+  counted against the quota. -/
+  | hold (bytes : Nat)
+  /-- Held bytes are returned: the provider upload was observed gone. -/
+  | unhold (bytes : Nat)
 
 /-! ## Guards -/
 
@@ -426,7 +442,7 @@ def allowed (pol : Policy) (w : World) (tm : Timing) (s : State) : Event → Boo
   | .ticketBegin id key placement size _ =>
     (findTicket s.tickets id).isNone &&
       !(s.tickets.any fun t => t.active && decide (t.key = key)) &&
-      decide (s.reserved + s.used + size ≤ w.quota) &&
+      decide (s.reserved + s.used + s.held + size ≤ w.quota) &&
       !liveOn s.jobs.jobs key && !flyingOn s.receipts key &&
       match key with
       | .narinfo h =>
@@ -574,6 +590,8 @@ def allowed (pol : Policy) (w : World) (tm : Timing) (s : State) : Event → Boo
       !(s.jobs.jobs.any fun j => DelJob.live j && decide (j.id.loc = loc)) &&
       (s.store loc).isNone &&
       !(s.tickets.any fun t => t.active && decide (t.key = loc.key))
+  | .hold bytes => decide (s.reserved + s.used + s.held + bytes ≤ w.quota)
+  | .unhold bytes => decide (bytes ≤ s.held)
 
 /-! ## Effects -/
 
@@ -734,7 +752,7 @@ def apply (pol : Policy) (w : World) (tm : Timing) (s : State) : Event → State
                ledger := discharge s.ledger id.loc }
     | _ =>
       { s with jobs := jobApply pol tm s.jobs e,
-               leaks := s.leaks ++ jobLeaks tm.job s.jobs.jobs e }
+               leaks := recordLeaks s.leaks (jobLeaks tm.job s.jobs.jobs e) }
   | .land id attempt =>
     match findReceipt s.receipts id attempt with
     | some r => { s with store := s.store.condDelete pol.exactIdentity id.loc r.expect }
@@ -752,6 +770,8 @@ def apply (pol : Policy) (w : World) (tm : Timing) (s : State) : Event → State
   | .writeOff loc =>
     { s with used := s.used - chargeAt s.ledger loc, ledger := discharge s.ledger loc,
              leaks := s.leaks.filter fun x => !decide (x.job.loc = loc) }
+  | .hold bytes => { s with held := s.held + bytes }
+  | .unhold bytes => { s with held := s.held - bytes }
 
 /-- One step under a policy: any actor takes any step it is allowed. -/
 def StepUnder (pol : Policy) (w : World) (tm : Timing) (s t : State) : Prop :=

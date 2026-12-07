@@ -1,0 +1,43 @@
+{
+ "rules": "leaseUnfloored",
+ "steps": [
+  {
+   "op": "capture",
+   "deployment": 0
+  },
+  {
+   "part": "lease",
+   "op": "acquire",
+   "actor": 1,
+   "now": 0,
+   "token": 1
+  },
+  {
+   "op": "restore",
+   "snapshot": 0,
+   "leaseFloor": 0,
+   "epochFloor": 0
+  },
+  {
+   "part": "lease",
+   "op": "acquire",
+   "actor": 2,
+   "now": 0,
+   "token": 1
+  },
+  {
+   "part": "lease",
+   "op": "write",
+   "actor": 2,
+   "now": 0,
+   "value": 6
+  },
+  {
+   "part": "lease",
+   "op": "write",
+   "actor": 1,
+   "now": 0,
+   "value": 7
+  }
+ ]
+}

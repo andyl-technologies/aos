@@ -1,0 +1,10 @@
+{
+  "path": "v2/org/app/manifests/v1.2",
+  "method": "PUT",
+  "route": {
+    "serves_oci": true,
+    "root_path": true,
+    "registry": true,
+    "mode": "proxy"
+  }
+}

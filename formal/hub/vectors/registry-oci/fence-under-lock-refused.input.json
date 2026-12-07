@@ -1,0 +1,40 @@
+{
+ "placements": [
+  0
+ ],
+ "limit": 100,
+ "steps": [
+  {
+   "op": "registry",
+   "step": {
+    "op": "plan",
+    "run": 1,
+    "captured": 0,
+    "candidates": [],
+    "targets": [],
+    "retire": false,
+    "expires": 5000
+   }
+  },
+  {
+   "op": "registry",
+   "step": {
+    "op": "apply",
+    "run": 1,
+    "now": 10
+   }
+  },
+  {
+   "op": "purge",
+   "step": {
+    "op": "retry"
+   }
+  },
+  {
+   "op": "purge",
+   "step": {
+    "op": "fence"
+   }
+  }
+ ]
+}

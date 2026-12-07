@@ -1,0 +1,46 @@
+{
+ "keys": {
+  "active": 1,
+  "steps": [
+   {
+    "op": "seal"
+   },
+   {
+    "op": "capture"
+   },
+   {
+    "op": "rotate",
+    "key": 2
+   },
+   {
+    "op": "reseal"
+   },
+   {
+    "op": "dropKey",
+    "key": 1
+   },
+   {
+    "op": "restore",
+    "archive": 0
+   },
+   {
+    "op": "reseal"
+   },
+   {
+    "op": "expire"
+   },
+   {
+    "op": "dropKey",
+    "key": 1
+   },
+   {
+    "op": "forget",
+    "key": 1
+   },
+   {
+    "op": "restore",
+    "archive": 0
+   }
+  ]
+ }
+}

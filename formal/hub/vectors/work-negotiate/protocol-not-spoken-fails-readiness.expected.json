@@ -1,0 +1,4 @@
+{"protocol": {"outcome": "noCommonVersion"},
+ "pairing": "protocol",
+ "operations": [{"outcome": "noCommonVersion", "name": "head"}],
+ "console": null}

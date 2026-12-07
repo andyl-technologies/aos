@@ -92,6 +92,17 @@ effect with a deadline measured on the same clock.
 * `elapse_keeps_within`: time passing for everyone keeps the bound.
 * `advance_can_break_within`: one clock moving on its own can break the bound,
   so the bound is an assumption about the platform, not a consequence.
+
+## The deployment's bound
+
+`Skew.standard` is the one skew bound of a deployment. Every area's own skew
+constant must be tied to it: `Hub.Clock.Deployment` (a separate module,
+because it reads the lease, job, and settlement timings) states what the
+bound must be smaller than (`Skew.Valid`), proves the deployed value valid,
+and gives the rule and the list of constants for the other areas. The time
+axis itself (how many seconds until a takeover, a retry, or a settlement) is
+in `Hub.Lease.Timed`, `Hub.Job.Timed`, and `Hub.Effect.Fair`, built on the
+fair-run theory of `Hub.Fair`.
 -/
 
 namespace Hub.Clock

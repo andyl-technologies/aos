@@ -1,0 +1,7 @@
+{"steps":
+ [{"reason": "notMutablePublic", "accepted": false},
+  {"reason": "noSuchPurge", "accepted": false},
+  {"reason": "noSuchPurge", "accepted": false}],
+ "purges": [],
+ "entries": [],
+ "effective": 0}

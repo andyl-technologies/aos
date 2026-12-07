@@ -1,0 +1,3 @@
+{"manifest": "specified", "mode": "hybrid", "database": "postgres", "localFiles": false,
+ "overrides": [{"database": "postgres", "mechanism": "keyGuard", "present": true, "durable": true, "carriesToken": false,
+   "guards": [{"transition": "commit", "guard": "the guard row holds this operation", "backing": "compareAndSwap", "row": "key_guard"}]}]}

@@ -1,0 +1,15 @@
+{"unknown_outcome": false,
+ "steps":
+ [{"reason": "notAcquired", "accepted": false},
+  {"reason": "notAcquired", "accepted": false},
+  {"reason": "notAcquired", "accepted": false},
+  {"accepted": true},
+  {"reason": "staleToken", "accepted": false},
+  {"accepted": true}],
+ "stage_object": false,
+ "registry_deleted": false,
+ "pins_current": true,
+ "mirror_scheduler_leases": {"expires_at": 300, "epoch": 1},
+ "mirror_import_objects": {"state": "admitted"},
+ "final_object": false,
+ "catalogued": false}

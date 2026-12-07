@@ -63,6 +63,11 @@ it, so each sees the record the others wrote. This is what makes `verify`'s
 record can commit an old-key row after it. `reseal` compares the row's old
 ciphertext, so it never overwrites a value written since it read.
 
+## Continued elsewhere
+
+When a superseded key may leave the keyring, given that retained backups
+hold rows sealed under it, is specified in `Hub.Lifecycle.Prune`.
+
 ## Theorems
 
 * `Rotation.needed_sub_named`: every key the record needs is one it names.
@@ -165,7 +170,8 @@ def State.put (s : State) (r : Nat) (x : Replica) : State :=
   { s with replicas := fun j => if j = r then x else s.replicas j }
 
 /-- The replica just written is the one read back. -/
-@[simp] theorem State.put_same (s : State) (r : Nat) (x : Replica) : (s.put r x).replicas r = x := by
+@[simp] theorem State.put_same (s : State) (r : Nat) (x : Replica) :
+    (s.put r x).replicas r = x := by
   simp [State.put]
 
 /-- Writing one replica leaves the others alone. -/

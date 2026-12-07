@@ -1,0 +1,36 @@
+{
+  "keys": [],
+  "check": {
+    "permission": "publish",
+    "target": "registry:00000000000000000000000000000004",
+    "ancestors": [
+      "registry:00000000000000000000000000000004",
+      "project:00000000000000000000000000000002",
+      "org:00000000000000000000000000000001",
+      "instance"
+    ],
+    "perms": [
+      "publish",
+      "read"
+    ],
+    "stored": [
+      "publish",
+      "read"
+    ],
+    "grants": [
+      {
+        "scope": "org:1",
+        "role": "owner"
+      },
+      {
+        "scope": "org:acme",
+        "role": "owner"
+      },
+      {
+        "scope": "project:00000000000000000000000000000003",
+        "role": "owner"
+      }
+    ],
+    "claim": "instance"
+  }
+}

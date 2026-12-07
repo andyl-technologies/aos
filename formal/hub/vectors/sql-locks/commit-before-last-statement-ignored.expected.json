@@ -1,0 +1,14 @@
+{"waited": [],
+ "victims": [],
+ "transactions":
+ [{"waitsFor": null,
+   "statementsRun": 1,
+   "ordered": true,
+   "name": "charge",
+   "holds": ["org_usage/o1"],
+   "deadlocked": false}],
+ "rows":
+ [{"version": 1, "value": "10", "table": "org_usage", "key": "o1"},
+  {"version": 5, "value": "idle", "table": "gc_state", "key": "c1"}],
+ "committed": [],
+ "aborted": []}

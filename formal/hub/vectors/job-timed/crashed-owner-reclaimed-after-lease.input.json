@@ -1,0 +1,67 @@
+{
+  "clocks": [
+    {
+      "actor": "w1",
+      "reading": 1000
+    },
+    {
+      "actor": "w2",
+      "reading": 1000
+    }
+  ],
+  "steps": [
+    {
+      "op": "submit",
+      "id": "j",
+      "payload": "p",
+      "needs": []
+    },
+    {
+      "op": "claim",
+      "id": "j",
+      "worker": "w1"
+    },
+    {
+      "op": "crash",
+      "worker": "w1"
+    },
+    {
+      "op": "elapse",
+      "seconds": 29
+    },
+    {
+      "op": "claim",
+      "id": "j",
+      "worker": "w2"
+    },
+    {
+      "op": "elapse",
+      "seconds": 1
+    },
+    {
+      "op": "claim",
+      "id": "j",
+      "worker": "w2"
+    },
+    {
+      "op": "complete",
+      "id": "j",
+      "claim": 1,
+      "result": "ok",
+      "by": "w1"
+    },
+    {
+      "op": "complete",
+      "id": "j",
+      "claim": 2,
+      "result": "ok",
+      "by": "w2"
+    }
+  ],
+  "ask": [
+    {
+      "id": "j",
+      "worker": "w2"
+    }
+  ]
+}

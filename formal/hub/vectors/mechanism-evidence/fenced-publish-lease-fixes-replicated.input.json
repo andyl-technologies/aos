@@ -1,0 +1,4 @@
+{"manifest": "surveyed", "mode": "replicated", "database": "postgres", "localFiles": false,
+ "overrides": [{"database": "postgres", "mechanism": "publishLease", "present": true, "durable": true, "carriesToken": true,
+   "guards": [{"transition": "acquire", "guard": "the lease is free or expired at the generation read", "backing": "compareAndSwap", "row": "publish_leases"},
+              {"transition": "commit publication", "guard": "the writer token is the current holder", "backing": "compareAndSwap", "row": "publish_leases"}]}]}

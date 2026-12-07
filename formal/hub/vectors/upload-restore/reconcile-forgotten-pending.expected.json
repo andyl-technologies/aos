@@ -1,0 +1,26 @@
+{"steps":
+ [{"accepted": true},
+  {"accepted": true},
+  {"accepted": true},
+  {"accepted": true},
+  {"accepted": true},
+  {"accepted": true},
+  {"accepted": true}],
+ "state":
+ {"tokens": [7],
+  "settled": null,
+  "guard": {"holds_reservation": true, "book": "pending", "body": 7},
+  "final_key": null,
+  "direct_upload_sessions": null,
+  "backups": [null]},
+ "reconciled":
+ {"steps": ["fail", "release"],
+  "state":
+  {"tokens": [7],
+   "settled": null,
+   "guard": {"holds_reservation": false, "book": "closedAborted", "body": null},
+   "final_key": null,
+   "direct_upload_sessions": null,
+   "backups": [null]}},
+ "rank": 12,
+ "next": "fail"}

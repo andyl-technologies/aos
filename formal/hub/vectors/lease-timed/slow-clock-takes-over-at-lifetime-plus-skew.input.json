@@ -1,0 +1,46 @@
+{
+  "clocks": [
+    {
+      "actor": "a",
+      "reading": 100
+    },
+    {
+      "actor": "b",
+      "reading": 95
+    }
+  ],
+  "steps": [
+    {
+      "op": "acquire",
+      "actor": "a",
+      "token": "t1"
+    },
+    {
+      "op": "crash",
+      "actor": "a"
+    },
+    {
+      "op": "elapse",
+      "seconds": 304
+    },
+    {
+      "op": "acquire",
+      "actor": "b",
+      "token": "t2"
+    },
+    {
+      "op": "elapse",
+      "seconds": 1
+    },
+    {
+      "op": "acquire",
+      "actor": "b",
+      "token": "t2"
+    }
+  ],
+  "ask": [
+    {
+      "actor": "b"
+    }
+  ]
+}

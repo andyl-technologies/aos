@@ -1,0 +1,11 @@
+{
+  "op": "parse",
+  "url": "http://10.0.0.1:8080",
+  "fingerprint": "1111111111111111111111111111111111111111111111111111111111111111",
+  "realm": {
+    "boundary": 7,
+    "cleartext_acknowledged": true,
+    "protected_transport": true,
+    "anonymous_machine_only": false
+  }
+}

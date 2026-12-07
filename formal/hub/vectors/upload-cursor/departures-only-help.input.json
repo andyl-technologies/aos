@@ -1,0 +1,7 @@
+{"budget": 2, "pass": [1, 2, 3], "due": [1, 2, 3, 4, 5], "watch": 5, "events": [
+  {"op": "leave", "session": 2},
+  {"op": "sweep"},
+  {"op": "leave", "session": 4},
+  {"op": "sweep"},
+  {"op": "sweep"}
+]}

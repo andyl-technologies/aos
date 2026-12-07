@@ -1,0 +1,9 @@
+{"methods": [{"service": "RegistryService", "method": "CreateRegistry"}],
+ "listing": false,
+ "calls": [
+   {"op": "call", "service": "RegistryService", "method": "CreateRegistry"},
+   {"op": "call", "service": "OperationService", "method": "CancelOperation"},
+   {"op": "call", "service": "IdentityService", "method": "AcceptInvitation"},
+   {"op": "subscribe", "webhook": "hook-1"},
+   {"op": "drain", "id": 0},
+   {"op": "drain", "id": 0}]}

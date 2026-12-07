@@ -1,0 +1,10 @@
+{"steps": [
+  {"op": "admit", "body": 7},
+  {"op": "abort"},
+  {"op": "abortSettled"},
+  {"op": "markSettled"},
+  {"op": "release"},
+  {"op": "abortSettled"},
+  {"op": "markSettled"},
+  {"op": "markSettled"}
+]}

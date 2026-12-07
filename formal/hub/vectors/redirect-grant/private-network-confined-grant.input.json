@@ -1,0 +1,85 @@
+{
+  "request": {
+    "https": true,
+    "visibility": "private",
+    "posture": {
+      "private_network": {
+        "scoped": true
+      }
+    },
+    "caller": {
+      "principal": null,
+      "attested": true
+    },
+    "origin_enforces_boundary": true,
+    "boundary_verified": true,
+    "boundary_revision": 4,
+    "method": "GET",
+    "preconditions": {},
+    "range": null,
+    "representation": {
+      "complete_length": 10,
+      "etag": {
+        "weak": false,
+        "opaque": "v1"
+      },
+      "last_modified": null,
+      "mutability": "immutable"
+    },
+    "object": "cache/nar/x.nar.xz",
+    "read": {
+      "known": true,
+      "bucket": null,
+      "head": null,
+      "access": "remote"
+    },
+    "now": 1000
+  },
+  "policy": {
+    "kind": "ordered_failover",
+    "members": [
+      1,
+      2
+    ]
+  },
+  "placements": [
+    {
+      "id": 1,
+      "kind": "complete",
+      "read_enabled": true,
+      "state": "ready",
+      "completeness": "complete",
+      "range": null,
+      "presence": "present",
+      "watermark": null
+    },
+    {
+      "id": 2,
+      "kind": "complete",
+      "read_enabled": true,
+      "state": "ready",
+      "completeness": "complete",
+      "range": null,
+      "presence": "present",
+      "watermark": null
+    }
+  ],
+  "presign": [
+    {
+      "placement": 1,
+      "signed": 41
+    },
+    {
+      "placement": 2,
+      "signed": 42
+    }
+  ],
+  "use": {
+    "method": "GET",
+    "object": "cache/nar/x.nar.xz",
+    "placement": 1,
+    "capability": 41,
+    "boundary": null,
+    "now": 1299
+  }
+}

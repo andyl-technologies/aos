@@ -1,0 +1,106 @@
+{
+ "plan": {
+  "baseline": 0,
+  "target": 2,
+  "lengths": [
+   {
+    "generation": 1,
+    "length": 2
+   },
+   {
+    "generation": 2,
+    "length": 1
+   }
+  ]
+ },
+ "steps": [
+  {
+   "op": "createLedger",
+   "session": 1
+  },
+  {
+   "op": "release",
+   "session": 1
+  },
+  {
+   "op": "crash",
+   "session": 1
+  },
+  {
+   "op": "acquire",
+   "session": 1
+  },
+  {
+   "op": "acquire",
+   "session": 2
+  },
+  {
+   "op": "createLedger",
+   "session": 2
+  },
+  {
+   "op": "insertRow",
+   "session": 1
+  },
+  {
+   "op": "start",
+   "session": 1
+  },
+  {
+   "op": "execute",
+   "session": 1
+  },
+  {
+   "op": "record",
+   "session": 1
+  },
+  {
+   "op": "finish",
+   "session": 1
+  },
+  {
+   "op": "createLedger",
+   "session": 1
+  },
+  {
+   "op": "insertRow",
+   "session": 2
+  },
+  {
+   "op": "insertRow",
+   "session": 1
+  },
+  {
+   "op": "start",
+   "session": 2
+  },
+  {
+   "op": "start",
+   "session": 1
+  },
+  {
+   "op": "execute",
+   "session": 2
+  },
+  {
+   "op": "record",
+   "session": 2
+  },
+  {
+   "op": "finish",
+   "session": 2
+  },
+  {
+   "op": "release",
+   "session": 2
+  },
+  {
+   "op": "release",
+   "session": 1
+  },
+  {
+   "op": "acquire",
+   "session": 2
+  }
+ ]
+}

@@ -1,0 +1,116 @@
+{
+  "steps": [
+    {
+      "op": "decide",
+      "expectedGeneration": 1,
+      "expected": {
+        "state": "blocked",
+        "digest": 0
+      },
+      "decision": {
+        "state": "blocked",
+        "digest": 5
+      }
+    },
+    {
+      "op": "publish",
+      "publication": {
+        "generation": 2,
+        "state": "blocked",
+        "digest": 5,
+        "expectedGeneration": 1,
+        "expected": {
+          "state": "blocked",
+          "digest": 0
+        },
+        "validUntil": 0,
+        "claims": []
+      }
+    },
+    {
+      "op": "issuerPublish",
+      "publication": {
+        "generation": 2,
+        "state": "blocked",
+        "digest": 5,
+        "expectedGeneration": 1,
+        "expected": {
+          "state": "blocked",
+          "digest": 0
+        },
+        "validUntil": 0,
+        "claims": []
+      },
+      "clock": {
+        "observedAt": 0,
+        "uncertainty": 0
+      }
+    },
+    {
+      "op": "adopt",
+      "nonce": 0,
+      "remote": {
+        "generation": 1,
+        "state": "blocked",
+        "digest": 0
+      }
+    },
+    {
+      "op": "probe"
+    },
+    {
+      "op": "answer",
+      "nonce": 0
+    },
+    {
+      "op": "acknowledge",
+      "nonce": 0,
+      "remote": {
+        "generation": 2,
+        "state": "blocked",
+        "digest": 5
+      }
+    },
+    {
+      "op": "adopt",
+      "nonce": 0,
+      "remote": {
+        "generation": 1,
+        "state": "blocked",
+        "digest": 0
+      }
+    },
+    {
+      "op": "acknowledge",
+      "nonce": 0,
+      "remote": {
+        "generation": 2,
+        "state": "blocked",
+        "digest": 5
+      }
+    },
+    {
+      "op": "probe"
+    },
+    {
+      "op": "reconcilerCrash"
+    },
+    {
+      "op": "answer",
+      "nonce": 1
+    },
+    {
+      "op": "adopt",
+      "nonce": 1,
+      "remote": {
+        "generation": 1,
+        "state": "blocked",
+        "digest": 0
+      }
+    },
+    {
+      "op": "answer",
+      "nonce": 9
+    }
+  ]
+}

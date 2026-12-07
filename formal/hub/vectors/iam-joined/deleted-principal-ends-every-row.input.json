@@ -1,0 +1,165 @@
+{
+  "steps": [
+    {
+      "identity": {
+        "op": "createPrincipal",
+        "id": 7,
+        "human": true
+      }
+    },
+    {
+      "identity": {
+        "op": "createOrg",
+        "org": 1,
+        "founder": 7
+      },
+      "owners": {
+        "op": "createOrg",
+        "org": 1,
+        "founder": 7
+      }
+    },
+    {
+      "identity": {
+        "op": "createPrincipal",
+        "id": 8,
+        "human": true
+      }
+    },
+    {
+      "identity": {
+        "op": "grant",
+        "principal": 8,
+        "scope": "org:00000000000000000000000000000001",
+        "role": "developer"
+      },
+      "owners": {
+        "op": "setRole",
+        "org": 1,
+        "principal": 8,
+        "human": true,
+        "role": "developer",
+        "expected": 1
+      }
+    },
+    {
+      "identity": {
+        "op": "issueToken",
+        "minter": 8,
+        "owner": 8,
+        "scope": "org:00000000000000000000000000000001",
+        "perms": [
+          "read"
+        ]
+      },
+      "token": {
+        "op": "issue",
+        "perms": [
+          "read"
+        ],
+        "clock": 0
+      }
+    },
+    {
+      "identity": {
+        "op": "startFamily",
+        "token": 1
+      },
+      "refresh": {
+        "op": "start",
+        "clock": 0
+      }
+    },
+    {
+      "identity": {
+        "op": "login",
+        "user": 8
+      },
+      "session": {
+        "op": "login",
+        "user": 8,
+        "csrf": 5,
+        "clock": 0
+      }
+    },
+    {
+      "identity": {
+        "op": "startDevice"
+      },
+      "device": {
+        "op": "start",
+        "requested": [
+          "read"
+        ],
+        "clock": 0
+      }
+    },
+    {
+      "identity": {
+        "op": "approveDevice",
+        "code": 5,
+        "approver": 8
+      },
+      "device": {
+        "op": "approve",
+        "code": 1,
+        "grants": [
+          {
+            "scope": "org:00000000000000000000000000000001",
+            "role": "developer"
+          }
+        ],
+        "clock": 1,
+        "target": "org:00000000000000000000000000000001",
+        "ancestors": [
+          "org:00000000000000000000000000000001",
+          "instance"
+        ]
+      }
+    },
+    {
+      "identity": {
+        "op": "issueArtifact",
+        "principal": 8
+      },
+      "artifact": {
+        "op": "issue",
+        "kind": "magicLink",
+        "binding": 8,
+        "clock": 0
+      }
+    },
+    {
+      "identity": {
+        "op": "deletePrincipal",
+        "id": 8
+      }
+    },
+    {
+      "identity": {
+        "op": "deletePrincipal",
+        "id": 8
+      },
+      "owners": {
+        "op": "deleteUser",
+        "user": 8
+      }
+    },
+    {
+      "op": "admit",
+      "credential": {
+        "bearer": 1
+      },
+      "claims": {
+        "scope": "org:00000000000000000000000000000001",
+        "perms": [
+          "read"
+        ]
+      },
+      "expires": 100,
+      "clock": 0,
+      "permission": "read",
+      "target": "org:00000000000000000000000000000001"
+    }
+  ]
+}

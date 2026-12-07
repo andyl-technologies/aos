@@ -1,11 +1,14 @@
 {"topology_plans":
- [{"state": "expired",
+ [{"writes": 1,
+   "state": "expired",
+   "results": null,
    "result": null,
    "request_idempotency_key": "req-1",
    "plan_id": 0,
    "finished_at": 900,
    "expires_at": 900,
-   "confirmation_hash": 16926290175294579250,
+   "confirmation_bytes":
+   "010105616c69636501000284030101000107726f7574652f61010101027631",
    "apply_idempotency_key": null,
    "actor_incarnation": 0,
    "actor_id": "alice"}],

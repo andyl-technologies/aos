@@ -82,10 +82,13 @@ A queue job is an item whose offers arrive as queue messages.
   delivery it is the only protection, and it is not enough
   (`Hub.Runtime.Counterexample.early_prune_reruns`).
 * **Restore.** A database restored from a backup can hold a pending row for
-  a job that completed after the backup. This model does not cover that;
-  `Hub.Lifecycle.Restore` does: a restored deployment starts in reconciling
-  mode and compares its jobs with the terminal receipts held outside SQL
-  before it runs any.
+  a job that completed after the backup. This module does not cover that;
+  `Hub.Runtime.Restore` does, on top of `Hub.Lifecycle.Restore`: a restored
+  deployment starts in reconciling mode and compares its jobs with the
+  terminal receipts held outside SQL before it runs any.
+* **Shutdown and rolling deploys.** `Hub.Runtime.LoopRollout` covers a loop
+  stopped in the middle of an iteration and a loop run by two binary
+  versions at once.
 
 ## What backs each guard
 

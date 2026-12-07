@@ -1,0 +1,120 @@
+{
+ "placements": [
+  1
+ ],
+ "writer": {
+  "placement": 1,
+  "spec": 0,
+  "binding": 0
+ },
+ "steps": [
+  {
+   "row": "authority",
+   "op": "fence",
+   "placement": 1,
+   "generation": 1
+  },
+  {
+   "row": "authority",
+   "op": "recordFence",
+   "generation": 1
+  },
+  {
+   "row": "authority",
+   "op": "confirm",
+   "generation": 1
+  },
+  {
+   "row": "publication",
+   "op": "create",
+   "id": 1,
+   "parent": null,
+   "required": [
+    1
+   ],
+   "now": 0
+  },
+  {
+   "row": "manifest",
+   "publication": 1,
+   "op": "begin",
+   "now": 0,
+   "manifest": []
+  },
+  {
+   "row": "manifest",
+   "publication": 1,
+   "op": "seal",
+   "token": 1,
+   "required": [
+    1
+   ]
+  },
+  {
+   "row": "publication",
+   "op": "openPointers",
+   "id": 1,
+   "now": 0
+  },
+  {
+   "row": "publication",
+   "op": "beginAdvance",
+   "id": 1,
+   "token": 1,
+   "placement": 1
+  },
+  {
+   "row": "publication",
+   "op": "dispatch",
+   "id": 1,
+   "token": 1,
+   "placement": 1
+  },
+  {
+   "op": "capture"
+  },
+  {
+   "op": "restore"
+  },
+  {
+   "op": "reconcile"
+  },
+  {
+   "row": "publication",
+   "op": "land",
+   "placement": 1,
+   "incarnation": 1
+  },
+  {
+   "row": "publication",
+   "op": "finalize",
+   "id": 1,
+   "token": 1,
+   "placement": 1,
+   "incarnation": 1
+  },
+  {
+   "row": "publication",
+   "op": "commit",
+   "id": 1,
+   "token": 1,
+   "incarnation": 1
+  },
+  {
+   "row": "manifest",
+   "publication": 1,
+   "op": "append",
+   "token": 1,
+   "index": 0,
+   "digest": 7,
+   "now": 0,
+   "incarnation": 1
+  },
+  {
+   "row": "publication",
+   "op": "retire",
+   "id": 1,
+   "incarnation": 1
+  }
+ ]
+}

@@ -1,0 +1,32 @@
+{
+ "channel": [
+  {
+   "op": "attest",
+   "release": 5
+  },
+  {
+   "op": "attest",
+   "release": 7
+  },
+  {
+   "op": "forget",
+   "release": 5
+  },
+  {
+   "op": "advance",
+   "source": "projection",
+   "expected": 0,
+   "target": 5
+  },
+  {
+   "op": "forget",
+   "release": 7
+  },
+  {
+   "op": "advance",
+   "source": "projection",
+   "expected": 1,
+   "target": 7
+  }
+ ]
+}

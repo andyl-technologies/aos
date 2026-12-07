@@ -1,0 +1,16 @@
+{"steps":
+ [{"reason": "noSuchMembership", "accepted": false},
+  {"reason": "noSuchMembership", "accepted": false}],
+ "memberships":
+ [{"scope": "org:00000000000000000000000000000001",
+   "role": "owner",
+   "principal": 1},
+  {"scope": "org:00000000000000000000000000000001",
+   "role": "admin",
+   "principal": 7},
+  {"scope": "org:00000000000000000000000000000001",
+   "role": "developer",
+   "principal": 8},
+  {"scope": "org:00000000000000000000000000000001",
+   "role": "maintainer",
+   "principal": 9}]}

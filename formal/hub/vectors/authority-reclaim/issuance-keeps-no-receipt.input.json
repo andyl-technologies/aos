@@ -1,0 +1,63 @@
+{
+  "store": {
+    "journal": {
+      "generation": 2,
+      "state": "admitted",
+      "digest": 1,
+      "validUntil": 1000,
+      "lastSequence": 3,
+      "largestIssuedExpiry": 100,
+      "clockFloor": 10
+    },
+    "receipts": [
+      {
+        "generation": 2,
+        "state": "admitted",
+        "digest": 1
+      },
+      {
+        "generation": 1,
+        "state": "blocked",
+        "digest": 0
+      }
+    ]
+  },
+  "steps": [
+    {
+      "op": "issue",
+      "head": {
+        "generation": 2,
+        "state": "admitted",
+        "digest": 1
+      },
+      "cohort": 0,
+      "purposes": [],
+      "keyId": 0,
+      "requestedNotAfter": 200,
+      "clock": {
+        "observedAt": 20,
+        "uncertainty": 0
+      }
+    },
+    {
+      "op": "prune",
+      "below": 2
+    },
+    {
+      "op": "issue",
+      "head": {
+        "generation": 2,
+        "state": "admitted",
+        "digest": 1
+      },
+      "cohort": 0,
+      "purposes": [],
+      "keyId": 0,
+      "requestedNotAfter": 200,
+      "clock": {
+        "observedAt": 20,
+        "uncertainty": 0
+      }
+    }
+  ]
+}

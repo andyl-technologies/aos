@@ -1,0 +1,12 @@
+{
+ "guards": [
+  {
+   "transition": "ticket-begin",
+   "guard": "no active deletion job",
+   "row": "cache_gc_state.epoch",
+   "backing": "shared-guard-row",
+   "lockingRead": false,
+   "share": "advance"
+  }
+ ]
+}

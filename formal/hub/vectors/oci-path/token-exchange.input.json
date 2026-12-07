@@ -1,0 +1,10 @@
+{
+  "path": "v2/token",
+  "method": "POST",
+  "route": {
+    "serves_oci": true,
+    "root_path": true,
+    "registry": true,
+    "mode": "proxy"
+  }
+}

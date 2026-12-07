@@ -109,6 +109,7 @@
    "expect": {"upload": 1, "size": 10, "etag": 103},
    "attempt": 1}],
  "leaked_bytes": 0,
+ "held": 0,
  "epoch": 6,
  "cache_orphans": [],
  "cache_objects":

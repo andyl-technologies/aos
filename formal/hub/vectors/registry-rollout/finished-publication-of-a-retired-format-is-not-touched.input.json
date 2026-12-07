@@ -1,0 +1,205 @@
+{
+ "placements": [
+  1
+ ],
+ "writer": {
+  "placement": 1,
+  "spec": 0,
+  "binding": 0
+ },
+ "formats": [
+  {
+   "kind": "publication",
+   "known": [
+    0,
+    1
+   ],
+   "written": [
+    {
+     "version": 0,
+     "members": [
+      1
+     ]
+    },
+    {
+     "version": 1,
+     "members": [
+      2
+     ]
+    }
+   ],
+   "schemas": [
+    {
+     "release": 1,
+     "version": 0,
+     "required": [
+      1
+     ],
+     "permitted": []
+    },
+    {
+     "release": 2,
+     "version": 0,
+     "required": [
+      1
+     ],
+     "permitted": []
+    },
+    {
+     "release": 2,
+     "version": 1,
+     "required": [
+      2
+     ],
+     "permitted": []
+    },
+    {
+     "release": 3,
+     "version": 1,
+     "required": [
+      2
+     ],
+     "permitted": []
+    }
+   ]
+  }
+ ],
+ "steps": [
+  {
+   "op": "join",
+   "release": 2
+  },
+  {
+   "row": "authority",
+   "op": "fence",
+   "placement": 1,
+   "generation": 1,
+   "replica_release": 2
+  },
+  {
+   "row": "authority",
+   "op": "recordFence",
+   "generation": 1,
+   "replica_release": 2
+  },
+  {
+   "row": "authority",
+   "op": "confirm",
+   "generation": 1,
+   "replica_release": 2
+  },
+  {
+   "row": "publication",
+   "op": "create",
+   "id": 1,
+   "parent": null,
+   "required": [
+    1
+   ],
+   "now": 0,
+   "publication_format": 1,
+   "manifest_format": 0,
+   "replica_release": 2
+  },
+  {
+   "op": "join",
+   "release": 1
+  },
+  {
+   "op": "retireFormat",
+   "kind": "publication",
+   "version": 1
+  },
+  {
+   "row": "manifest",
+   "publication": 1,
+   "op": "begin",
+   "now": 0,
+   "manifest": [],
+   "replica_release": 2
+  },
+  {
+   "row": "manifest",
+   "publication": 1,
+   "op": "seal",
+   "token": 1,
+   "required": [
+    1
+   ],
+   "replica_release": 2
+  },
+  {
+   "row": "publication",
+   "op": "openPointers",
+   "id": 1,
+   "now": 0,
+   "replica_release": 2
+  },
+  {
+   "row": "publication",
+   "op": "beginAdvance",
+   "id": 1,
+   "token": 1,
+   "placement": 1,
+   "replica_release": 2
+  },
+  {
+   "row": "publication",
+   "op": "dispatch",
+   "id": 1,
+   "token": 1,
+   "placement": 1,
+   "replica_release": 2
+  },
+  {
+   "row": "publication",
+   "op": "land",
+   "placement": 1,
+   "replica_release": 2
+  },
+  {
+   "row": "publication",
+   "op": "settle",
+   "placement": 1,
+   "replica_release": 2
+  },
+  {
+   "row": "publication",
+   "op": "finalize",
+   "id": 1,
+   "token": 1,
+   "placement": 1,
+   "replica_release": 2
+  },
+  {
+   "row": "publication",
+   "op": "commit",
+   "id": 1,
+   "token": 1,
+   "replica_release": 2
+  },
+  {
+   "op": "retireFormat",
+   "kind": "publication",
+   "version": 1
+  },
+  {
+   "op": "join",
+   "release": 1
+  },
+  {
+   "row": "publication",
+   "op": "commit",
+   "id": 1,
+   "token": 1,
+   "replica_release": 1
+  },
+  {
+   "row": "publication",
+   "op": "commit",
+   "id": 1,
+   "token": 1,
+   "replica_release": 2
+  }
+ ]
+}

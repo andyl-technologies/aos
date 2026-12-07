@@ -1,0 +1,21 @@
+{"steps": [
+  {"op": "createBegin"},
+  {"op": "createLand"},
+  {"op": "createFinish"},
+  {"op": "grant", "part": 1, "checksum": 7, "jnow": 0},
+  {"op": "abort"},
+  {"op": "cleanLand"},
+  {"op": "cleanBegin", "jnow": 0},
+  {"op": "cleanBegin", "jnow": 0},
+  {"op": "cleanGiveUp"},
+  {"op": "cleanDrop"},
+  {"op": "cleanFinish"},
+  {"op": "finish"},
+  {"op": "cleanGiveUp"},
+  {"op": "cleanBegin", "jnow": 0},
+  {"op": "cleanLand"},
+  {"op": "cleanGiveUp"},
+  {"op": "cleanFinish"},
+  {"op": "finish"},
+  {"op": "finish"}
+]}

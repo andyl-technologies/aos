@@ -1,0 +1,4 @@
+{"status": 502,
+ "reason": "no_eligible_placement",
+ "outcome": "failure",
+ "cache_control": "private, no-store"}

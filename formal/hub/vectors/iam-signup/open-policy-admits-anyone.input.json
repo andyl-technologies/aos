@@ -1,0 +1,32 @@
+{
+  "steps": [
+    {
+      "op": "setPolicy",
+      "policy": "open"
+    },
+    {
+      "op": "createOrg",
+      "org": 1,
+      "user": 7
+    },
+    {
+      "op": "createOrg",
+      "org": 1,
+      "user": 8
+    },
+    {
+      "op": "setPolicy",
+      "policy": "inviteOnly"
+    },
+    {
+      "op": "createOrg",
+      "org": 2,
+      "user": 8
+    },
+    {
+      "op": "createOrg",
+      "org": 2,
+      "user": 7
+    }
+  ]
+}

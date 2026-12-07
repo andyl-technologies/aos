@@ -1,0 +1,27 @@
+{
+  "steps": [
+    {
+      "op": "signIn",
+      "session": 9
+    },
+    {
+      "op": "signIn",
+      "session": 10
+    },
+    {
+      "op": "snapshot"
+    },
+    {
+      "op": "signOut",
+      "session": 9
+    },
+    {
+      "op": "restore",
+      "index": 0
+    },
+    {
+      "op": "signOut",
+      "session": 10
+    }
+  ]
+}

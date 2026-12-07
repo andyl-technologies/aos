@@ -1,0 +1,10 @@
+{
+  "op": "parse",
+  "url": "https://10.0.0.1",
+  "realm": {
+    "boundary": null,
+    "cleartext_acknowledged": false,
+    "protected_transport": false,
+    "anonymous_machine_only": false
+  }
+}

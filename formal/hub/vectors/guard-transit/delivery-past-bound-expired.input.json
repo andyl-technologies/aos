@@ -1,0 +1,42 @@
+{
+ "steps": [
+  {
+   "op": "send",
+   "id": 10,
+   "kind": "put",
+   "digest": 11,
+   "size": 4
+  },
+  {
+   "op": "advance",
+   "elapsed": 300
+  },
+  {
+   "op": "send",
+   "id": 10,
+   "kind": "put",
+   "digest": 11,
+   "size": 4
+  },
+  {
+   "op": "advance",
+   "elapsed": 1
+  },
+  {
+   "op": "deliver",
+   "id": 10,
+   "kind": "put",
+   "digest": 11,
+   "size": 4,
+   "sent": 0
+  },
+  {
+   "op": "deliver",
+   "id": 10,
+   "kind": "put",
+   "digest": 11,
+   "size": 4,
+   "sent": 300
+  }
+ ]
+}

@@ -1,0 +1,3 @@
+{"needs": {"protocol": 2, "capabilities": ["storageWork"], "consoleAsset": null},
+ "peer": {"protocols": [1], "capabilities": ["storageWork"], "consoleAsset": null},
+ "operations": ["head"]}

@@ -46,6 +46,8 @@ and are not listed one by one.
 
 namespace Hub.Cache
 
+variable [Placements]
+
 /-! ## Refusals -/
 
 /-- Why a step is refused. -/
@@ -54,8 +56,10 @@ inductive Refusal where
   | duplicate
   /-- Another ticket is active on the key. -/
   | keyBusy
-  /-- The reservation would exceed the quota. -/
+  /-- Reserved, committed, and held bytes would exceed the quota. -/
   | quotaExceeded
+  /-- Fewer bytes are held than the step returns. -/
+  | notHeld
   /-- The key, or the NAR its narinfo names, has an unfinished deletion job
   or a delete request that may still land. -/
   | deletionActive
@@ -235,7 +239,7 @@ def reason (pol : Policy) (w : World) (tm : Timing) (s : State) : Event → Refu
   | .ticketBegin id key placement size _ =>
     if (findTicket s.tickets id).isSome then .duplicate
     else if s.tickets.any fun t => t.active && decide (t.key = key) then .keyBusy
-    else if w.quota < s.reserved + s.used + size then .quotaExceeded
+    else if w.quota < s.reserved + s.used + s.held + size then .quotaExceeded
     else if liveOn s.jobs.jobs key || flyingOn s.receipts key then .deletionActive
     else match key with
       | .narinfo h =>
@@ -383,6 +387,8 @@ def reason (pol : Policy) (w : World) (tm : Timing) (s : State) : Event → Refu
     else if s.jobs.jobs.any fun j => DelJob.live j && decide (j.id.loc = loc) then .notLeaked
     else if (s.store loc).isSome then .stillStored
     else .keyBusy
+  | .hold _ => .quotaExceeded
+  | .unhold _ => .notHeld
 
 /-! ## Deciding and replaying -/
 
@@ -492,6 +498,10 @@ def guards : List GuardDecl :=
       backing := .compareAndSwap, row := "cache_inventory_generations.owner_token" },
     { transition := "ticketBegin", guard := "the narinfo of every referenced store path is on the placement and not being deleted",
       backing := .sharedGuardRow, row := "cache_gc_state (locked first)" },
+    { transition := "hold", guard := "reserved, committed, and held bytes with these fit the quota",
+      backing := .compareAndSwap, row := "org_usage.used_bytes" },
+    { transition := "unhold", guard := "at least these bytes are held",
+      backing := .compareAndSwap, row := "org_usage.held_bytes" },
     { transition := "writeOff", guard := "a leak record names the location and no deletion job for it is unfinished",
       backing := .lockedRow, row := "the leak record (deleted by this transaction) and object_deletion_jobs" },
     { transition := "writeOff", guard := "the location was observed empty and no ticket is active on the key",
@@ -503,6 +513,8 @@ def guards : List GuardDecl :=
       backing := .lockedRow, row := "the leak records (deleted by this transaction)" },
     { transition := "job.fail, job.lapse, job.cascade, job.abandon", guard := "the leak record is written with the row that goes dead",
       backing := .compareAndSwap, row := "object_deletion_jobs.state (same statement batch)" },
+    { transition := "job.fail, job.lapse, job.cascade, job.abandon", guard := "the location has at most one open leak record",
+      backing := .uniqueKey, row := "the leak records, unique on (cache, placement, key); the death upserts" },
     { transition := "inventoryPublish", guard := "no unfinished deletion job or flying request",
       backing := .sharedGuardRow, row := "cache_gc_state (locked first)" },
     { transition := "inventoryPublish", guard := "every placement scan is complete",
@@ -561,6 +573,7 @@ def guards : List GuardDecl :=
     { transition := "claimPrune", guard := "no deletion job of the epoch remains",
       backing := .uniqueKey, row := "foreign key from the job's operation to the claim" } ]
 
+omit [Placements] in
 /-- Every listed guard is backed. -/
 theorem guards_backed : Hub.Sql.allBacked guards = true := by
   decide

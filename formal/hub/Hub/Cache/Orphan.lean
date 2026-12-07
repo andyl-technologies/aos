@@ -49,8 +49,10 @@ the ones a reader asks of orphans in particular.
   that was uploaded again since is not the object deleted.
 
 `Hub.Cache.collection_can_apply` reaches an applied plan that lists any
-recorded orphans past their grace. That the job such an apply creates ends
-with the archive gone is not proved here.
+recorded orphans past their grace. Such an apply creates the orphan's job
+wherever the archive is stored (`Hub.Cache.sweep_cover`), and from every
+reachable state a run ends with every such orphan's archive deleted and its
+record dropped (`Hub.Cache.orphans_can_be_reclaimed`).
 
 ## Theorems
 
@@ -65,6 +67,8 @@ with the archive gone is not proved here.
 -/
 
 namespace Hub.Cache
+
+variable [Placements]
 
 variable {w : World} {tm : Timing} {s : State}
 

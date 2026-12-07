@@ -1,0 +1,68 @@
+{
+  "request": {
+    "mutating": false,
+    "authorization": false
+  },
+  "url": {
+    "origin": "https://a.example.com",
+    "credentials": false,
+    "fragment": false,
+    "path": 0
+  },
+  "responses": [
+    {
+      "status": 302,
+      "location": {
+        "origin": "https://a.example.com",
+        "credentials": false,
+        "fragment": false,
+        "path": 1
+      }
+    },
+    {
+      "status": 302,
+      "location": {
+        "origin": "https://a.example.com",
+        "credentials": false,
+        "fragment": false,
+        "path": 2
+      }
+    },
+    {
+      "status": 302,
+      "location": {
+        "origin": "https://a.example.com",
+        "credentials": false,
+        "fragment": false,
+        "path": 3
+      }
+    },
+    {
+      "status": 302,
+      "location": {
+        "origin": "https://a.example.com",
+        "credentials": false,
+        "fragment": false,
+        "path": 4
+      }
+    },
+    {
+      "status": 302,
+      "location": {
+        "origin": "https://a.example.com",
+        "credentials": false,
+        "fragment": false,
+        "path": 5
+      }
+    },
+    {
+      "status": 302,
+      "location": {
+        "origin": "https://a.example.com",
+        "credentials": false,
+        "fragment": false,
+        "path": 6
+      }
+    }
+  ]
+}

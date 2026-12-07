@@ -1,0 +1,17 @@
+{"steps": [
+  {"op": "admit", "body": 7},
+  {"op": "verify"},
+  {"op": "snapshot"},
+  {"op": "reserve"},
+  {"op": "permit"},
+  {"op": "promote", "body": 7},
+  {"op": "land"},
+  {"op": "commit"},
+  {"op": "restore", "index": 0},
+  {"op": "abort"},
+  {"op": "release"},
+  {"op": "abortSettled"},
+  {"op": "rollback"},
+  {"op": "commit"},
+  {"op": "ack"}
+]}

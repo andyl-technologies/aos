@@ -58,6 +58,16 @@ the outbox (`read_changes_nothing`). The audit of a `derived` mutation
 appears when a drainer settles its event; a reader that must not miss it
 compares the newest settled event with the newest committed one.
 
+**Retention and matching are specified next to this module.** This module
+keeps every outbox row and fans out to the webhooks in `hooks` when the
+drainer runs. `Hub.Control.OutboxRetention` specifies when a settled event
+and its delivery rows may be deleted, and `Hub.Control.Subscription`
+specifies which webhooks receive an event: those whose subscription covered
+it when it committed, not those subscribed when it is drained
+(`Hub.Control.Subscription.drainTime_depends_on_drain_order`). A dead letter
+is kept until an operator resolves it
+(`Hub.Control.OutboxRetention.dead_kept`).
+
 ## What backs each guard
 
 `guards` lists them. The event insert is checked. The settle guards are

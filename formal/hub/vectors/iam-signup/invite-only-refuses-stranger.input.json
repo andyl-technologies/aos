@@ -1,0 +1,23 @@
+{
+  "steps": [
+    {
+      "op": "createOrg",
+      "org": 1,
+      "user": 7
+    },
+    {
+      "op": "invite",
+      "user": 7
+    },
+    {
+      "op": "createOrg",
+      "org": 1,
+      "user": 7
+    },
+    {
+      "op": "createOrg",
+      "org": 2,
+      "user": 7
+    }
+  ]
+}

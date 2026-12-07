@@ -1,0 +1,16 @@
+{"transactionSnapshot":
+ {"waited": [],
+  "rows": [{"version": 1, "value": "second", "table": "keys", "key": "k7"}],
+  "committed": ["second"],
+  "aborted": ["first"]},
+ "statementSnapshot":
+ {"waited": [],
+  "rows": [{"version": 1, "value": "second", "table": "keys", "key": "k7"}],
+  "committed": ["second"],
+  "aborted": ["first"]},
+ "serializable":
+ {"waited": [],
+  "rows": [{"version": 1, "value": "second", "table": "keys", "key": "k7"}],
+  "committed": ["second"],
+  "aborted": ["first"]},
+ "agree": true}

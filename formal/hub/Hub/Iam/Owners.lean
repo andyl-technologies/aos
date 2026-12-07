@@ -84,7 +84,8 @@ the one person who can fix the mapping (`strict_mapping_refuses_login`).
   with `WHERE guard = expected`, expecting exactly one row.
 * Evaluate "a human owner remains" against the rows as they will be after the
   batch, in the same transaction.
-* Delete a user's memberships in the same transaction that deletes the user,
+* Delete a principal's memberships in the same transaction that deletes the
+  principal (`deleteUser` for a user, `deleteAccount` for a service account),
   so that every membership row names a live principal. This module relies on
   that: it counts a human owner row as a live human owner.
 * Draw guard values from a counter that never repeats.
@@ -98,6 +99,8 @@ the one person who can fix the mapping (`strict_mapping_refuses_login`).
 * `owned_assign_owner`, `owned_handOver`, `owned_mapped`: making a human an
   owner, handing ownership over, and applying a role mapping each leave a
   human owner.
+* `owned_without_account`: removing a service account's memberships removes
+  no human owner, so `deleteAccount` needs no guard.
 * `every_org_owned`: every organization that exists has a human owner.
 * `active_org_owned`: in particular every active organization has one.
 * `restore_owner_check_passes`: restoring is never refused for lack of an
@@ -221,6 +224,8 @@ inductive Event where
   | transfer (org source recipient : Nat) (expected : Version)
   /-- Delete a user and with it every membership the user holds. -/
   | deleteUser (user : Nat)
+  /-- Delete a service account and with it every membership it holds. -/
+  | deleteAccount (account : Nat)
   /-- Apply an identity provider's role mapping for a user who is signing in. -/
   | loginMapping (org user : Nat) (role : Role)
   /-- Soft-delete an organization. -/
@@ -242,8 +247,9 @@ instance (s : State) (org : Nat) (cond : Org → Bool) : Decidable (Holds s org 
 
 /-- When a step may happen. Every guard that names `expected` is backed by
 the compare-and-swap on the organization's guard row; `createOrg` is backed
-by the unique key on the organization identifier; `deleteUser` updates the
-guard row of every organization the user belongs to; `loginMapping` and
+by the unique key on the organization identifier; `deleteUser` and
+`deleteAccount` update the guard row of every organization the principal
+belongs to; `loginMapping` and
 `purge` update the guard row and evaluate their condition in that update. -/
 def Allowed (s : State) : Event → Prop
   | .createOrg org _ => ∀ row ∈ s.orgs, row.id ≠ org
@@ -258,6 +264,7 @@ def Allowed (s : State) : Event → Prop
       decide (row.guard = expected) && decide (source ≠ recipient) &&
         row.members.any fun m => m.isOwner && m.isOf true source
   | .deleteUser user => ∀ row ∈ s.orgs, owned (without true user row.members) = true
+  | .deleteAccount _ => True
   | .loginMapping org _ _ => ∃ row ∈ s.orgs, row.id = org
   | .softDelete org expected =>
     Holds s org fun row => decide (row.guard = expected) && decide (row.phase = .active)
@@ -292,6 +299,9 @@ def apply (s : State) : Event → State
   | .deleteUser user =>
     s.rewrite (fun row => row.members.any (Member.isOf true user)) fun row =>
       (row.phase, without true user row.members)
+  | .deleteAccount account =>
+    s.rewrite (fun row => row.members.any (Member.isOf false account)) fun row =>
+      (row.phase, without false account row.members)
   | .loginMapping org user role => s.setMembers org (mapped user role)
   | .softDelete org _ => s.setPhase org .deleted
   | .restore org _ => s.setPhase org .active
@@ -344,6 +354,7 @@ def reason (s : State) : Event → Refusal
       [(s.orgs.any fun row => decide (row.id = org), .noSuchOrg),
        (every s org fun row => decide (row.guard = expected), .guardMoved)]
   | .deleteUser _ => .lastOwner
+  | .deleteAccount _ => .noSuchOrg
   | .loginMapping _ _ _ => .noSuchOrg
   | .softDelete org expected =>
     firstFailure .wrongPhase
@@ -437,6 +448,15 @@ theorem owned_mapped {user : Nat} {role : Role} {members : List Member}
   · assumption
   · exact had
 
+/-- Removing a service account's membership leaves the human owners as they
+were: only users count as owners. -/
+theorem owned_without_account (account : Nat) (members : List Member) :
+    owned (without false account members) = owned members := by
+  simp only [owned, without, List.any_filter]
+  congr 1
+  funext m
+  cases human : m.human <;> simp [Member.isOf, Member.isOwner, human]
+
 /-- Every step preserves the invariant. -/
 theorem Inv.step {s t : State} (inv : Inv s) (step : Step s t) : Inv t := by
   obtain ⟨e, allowed, rfl⟩ := step
@@ -473,6 +493,10 @@ theorem Inv.step {s t : State} (inv : Inv s) (step : Step s t) : Inv t := by
   | transfer org source recipient expected =>
     exact inv.rewrite fun row _ _ => owned_handOver source recipient row.members
   | deleteUser user => exact inv.rewrite fun row held _ => allowed row held
+  | deleteAccount account =>
+    exact inv.rewrite fun row held _ => by
+      rw [owned_without_account]
+      exact inv.hasOwner row held
   | loginMapping org user role =>
     exact inv.rewrite fun row held _ => owned_mapped (inv.hasOwner row held)
   | softDelete org expected => exact inv.rewrite fun row held _ => inv.hasOwner row held
@@ -555,6 +579,7 @@ theorem rows_step {s t : State} (step : Step s t) :
   | revoke org principal human expected => exact rewritten _ _
   | transfer org source recipient expected => exact rewritten _ _
   | deleteUser user => exact rewritten _ _
+  | deleteAccount account => exact rewritten _ _
   | loginMapping org user role => exact rewritten _ _
   | softDelete org expected => exact rewritten _ _
   | restore org expected => exact rewritten _ _

@@ -20,7 +20,7 @@
    "key": "a-1",
    "actor": "alice",
    "now": 1,
-   "confirm": 1
+   "confirm": "00"
   },
   {
    "op": "commit",
@@ -42,7 +42,7 @@
    "key": "a-1",
    "actor": "alice",
    "now": 4,
-   "confirm": 1
+   "confirm": "00"
   },
   {
    "op": "commit",

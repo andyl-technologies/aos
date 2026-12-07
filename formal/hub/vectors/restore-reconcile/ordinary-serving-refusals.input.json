@@ -1,0 +1,142 @@
+{
+ "steps": [
+  {
+   "op": "openUpload",
+   "deployment": 0,
+   "session": 9
+  },
+  {
+   "op": "promote",
+   "deployment": 0,
+   "session": 9,
+   "object": 1
+  },
+  {
+   "op": "promote",
+   "session": 9,
+   "object": 1,
+   "deployment": 0
+  },
+  {
+   "op": "promote",
+   "session": 3,
+   "object": 2,
+   "deployment": 0
+  },
+  {
+   "op": "point",
+   "object": 1,
+   "deployment": 0
+  },
+  {
+   "op": "unpublish",
+   "object": 1,
+   "deployment": 0
+  },
+  {
+   "op": "publish",
+   "object": 2,
+   "deployment": 0
+  },
+  {
+   "op": "execute",
+   "job": 5,
+   "object": 1,
+   "deployment": 0
+  },
+  {
+   "op": "settle",
+   "job": 5,
+   "object": 1,
+   "deployment": 0
+  },
+  {
+   "op": "plan",
+   "job": 5,
+   "object": 1,
+   "deployment": 0
+  },
+  {
+   "op": "settle",
+   "job": 5,
+   "object": 1,
+   "deployment": 0
+  },
+  {
+   "op": "publish",
+   "object": 1,
+   "deployment": 0
+  },
+  {
+   "op": "plan",
+   "job": 6,
+   "object": 1,
+   "deployment": 0
+  },
+  {
+   "op": "openUpload",
+   "session": 4,
+   "deployment": 0
+  },
+  {
+   "op": "promote",
+   "session": 4,
+   "object": 1,
+   "deployment": 0
+  },
+  {
+   "op": "execute",
+   "job": 5,
+   "object": 1,
+   "deployment": 0
+  },
+  {
+   "op": "execute",
+   "job": 5,
+   "object": 1,
+   "deployment": 0
+  },
+  {
+   "op": "settle",
+   "job": 5,
+   "object": 1,
+   "deployment": 0
+  },
+  {
+   "op": "promote",
+   "session": 4,
+   "object": 1,
+   "deployment": 0
+  },
+  {
+   "op": "publish",
+   "object": 1,
+   "deployment": 0
+  },
+  {
+   "op": "point",
+   "object": 1,
+   "deployment": 0
+  },
+  {
+   "op": "unpublish",
+   "object": 1,
+   "deployment": 0
+  },
+  {
+   "op": "abortUpload",
+   "session": 2,
+   "deployment": 0
+  },
+  {
+   "op": "adopt",
+   "object": 1,
+   "deployment": 0
+  },
+  {
+   "op": "condemn",
+   "object": 1,
+   "deployment": 0
+  }
+ ]
+}

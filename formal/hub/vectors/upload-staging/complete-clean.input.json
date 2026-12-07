@@ -1,0 +1,18 @@
+{"steps": [
+  {"op": "createBegin"},
+  {"op": "createLand"},
+  {"op": "createFinish"},
+  {"op": "grant", "part": 1, "checksum": 7, "jnow": 0},
+  {"op": "partLand", "content": {"digest": 7, "size": 100}},
+  {"op": "report", "part": 1},
+  {"op": "freeze"},
+  {"op": "closeBegin", "jnow": 0},
+  {"op": "closeLand"},
+  {"op": "closeFinish"},
+  {"op": "verify"},
+  {"op": "promoted"},
+  {"op": "cleanBegin", "jnow": 0},
+  {"op": "cleanLand"},
+  {"op": "cleanFinish"},
+  {"op": "finish"}
+]}

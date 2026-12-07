@@ -1,0 +1,122 @@
+{
+ "placements": [
+  0
+ ],
+ "limit": 100,
+ "steps": [
+  {
+   "op": "open",
+   "id": 1,
+   "digest": 7,
+   "placement": 0,
+   "children": [],
+   "expires": 3600
+  },
+  {
+   "op": "session",
+   "session": 0,
+   "now": 0,
+   "step": {
+    "op": "intend"
+   }
+  },
+  {
+   "op": "session",
+   "session": 0,
+   "now": 0,
+   "step": {
+    "op": "land",
+    "chunk": 0
+   }
+  },
+  {
+   "op": "session",
+   "session": 0,
+   "now": 0,
+   "step": {
+    "op": "record",
+    "chunk": 0
+   }
+  },
+  {
+   "op": "session",
+   "session": 0,
+   "now": 0,
+   "step": {
+    "op": "append",
+    "chunk": 0,
+    "offset": 0,
+    "size": 5
+   }
+  },
+  {
+   "op": "session",
+   "session": 0,
+   "now": 0,
+   "step": {
+    "op": "intend"
+   }
+  },
+  {
+   "op": "session",
+   "session": 0,
+   "now": 0,
+   "step": {
+    "op": "land",
+    "chunk": 1
+   }
+  },
+  {
+   "op": "session",
+   "session": 0,
+   "now": 0,
+   "step": {
+    "op": "record",
+    "chunk": 1
+   }
+  },
+  {
+   "op": "session",
+   "session": 0,
+   "now": 0,
+   "step": {
+    "op": "append",
+    "chunk": 1,
+    "offset": 5,
+    "size": 3
+   }
+  },
+  {
+   "op": "session",
+   "session": 0,
+   "now": 0,
+   "step": {
+    "op": "claim",
+    "now": 0,
+    "work": 0
+   }
+  },
+  {
+   "op": "send",
+   "session": 0
+  },
+  {
+   "op": "session",
+   "session": 0,
+   "now": 0,
+   "step": {
+    "op": "materialize"
+   }
+  },
+  {
+   "op": "session",
+   "session": 0,
+   "now": 0,
+   "step": {
+    "op": "finish",
+    "claim": 1,
+    "now": 0
+   }
+  }
+ ]
+}

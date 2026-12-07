@@ -1,0 +1,2 @@
+{"manifest": "specified", "mode": "replicated", "database": "postgres", "localFiles": false,
+ "overrides": [{"database": "postgres", "mechanism": "rateLimiter", "present": false}]}

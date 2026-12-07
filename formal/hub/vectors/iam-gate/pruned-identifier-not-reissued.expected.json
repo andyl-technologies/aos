@@ -1,0 +1,26 @@
+{"tokens":
+ [{"scope": "instance",
+   "revoked": false,
+   "perms": ["publish"],
+   "owner": 8,
+   "incarnation": 2,
+   "id": 2}],
+ "steps":
+ [{"accepted": true},
+  {"accepted": true},
+  {"accepted": true},
+  {"accepted": true},
+  {"accepted": true},
+  {"accepted": true},
+  {"reason": "tokenExists", "accepted": false},
+  {"reason": "unknownCredential", "decision": "deny"},
+  {"accepted": true},
+  {"reason": "unknownCredential", "decision": "deny"},
+  {"grant": {"scope": "instance", "role": "maintainer"}, "decision": "admit"}],
+ "principals": [{"incarnation": 1, "id": 7}, {"incarnation": 2, "id": 8}],
+ "orgs": [],
+ "memberships":
+ [{"scope": "instance",
+   "role": "maintainer",
+   "principal": 8,
+   "incarnation": 2}]}

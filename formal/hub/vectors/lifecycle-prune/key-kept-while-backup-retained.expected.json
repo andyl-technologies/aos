@@ -1,0 +1,20 @@
+{"revocation": null,
+ "keys":
+ {"undecryptable": [],
+  "steps":
+  [{"accepted": true},
+   {"accepted": true},
+   {"accepted": true},
+   {"accepted": true},
+   {"reason": "archiveUsesKey", "accepted": false},
+   {"accepted": true},
+   {"accepted": true},
+   {"accepted": true},
+   {"accepted": true},
+   {"accepted": true},
+   {"reason": "noSuchArchive", "accepted": false}],
+  "rows": [2],
+  "retired": [],
+  "keyring": [2],
+  "archives": [],
+  "active": 2}}

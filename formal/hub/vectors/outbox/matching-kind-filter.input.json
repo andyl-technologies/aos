@@ -1,0 +1,88 @@
+{
+ "steps": [],
+ "matching": {
+  "steps": [
+   {
+    "op": "subscribe",
+    "id": 1,
+    "webhook": "all-hook",
+    "scope": [
+     "acme"
+    ],
+    "kinds": []
+   },
+   {
+    "op": "subscribe",
+    "id": 2,
+    "webhook": "release-hook",
+    "scope": [
+     "acme"
+    ],
+    "kinds": [
+     "release.published"
+    ]
+   },
+   {
+    "op": "subscribe",
+    "id": 3,
+    "webhook": "project-hook",
+    "scope": [
+     "acme"
+    ],
+    "kinds": [
+     "project.created",
+     "project.deleted"
+    ]
+   },
+   {
+    "op": "subscribe",
+    "id": 4,
+    "webhook": "release-hook",
+    "scope": [
+     "acme",
+     "web"
+    ],
+    "kinds": [
+     "release.published",
+     "channel.advanced"
+    ]
+   },
+   {
+    "op": "commit",
+    "scope": [
+     "acme",
+     "web"
+    ],
+    "kind": "release.published"
+   },
+   {
+    "op": "commit",
+    "scope": [
+     "acme"
+    ],
+    "kind": "project.deleted"
+   },
+   {
+    "op": "commit",
+    "scope": [
+     "acme",
+     "web"
+    ],
+    "kind": "channel.advanced"
+   },
+   {
+    "op": "materialize",
+    "seq": 0
+   },
+   {
+    "op": "materialize",
+    "seq": 1
+   },
+   {
+    "op": "materialize",
+    "seq": 2
+   }
+  ],
+  "ask": []
+ }
+}

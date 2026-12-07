@@ -1,0 +1,6 @@
+{"protocol": {"version": 1, "outcome": "agreed"},
+ "pairing": "ready",
+ "operations":
+ [{"version": 1, "outcome": "agreed", "name": "head"},
+  {"outcome": "unknownOperation", "name": "delete_everything"}],
+ "console": null}

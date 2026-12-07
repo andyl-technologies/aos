@@ -1,0 +1,12 @@
+{"written": [],
+ "steps":
+ [{"accepted": true},
+  {"accepted": true},
+  {"reason": "fenced", "accepted": false},
+  {"reason": "fenced", "accepted": false},
+  {"reason": "noSuchDeployment", "accepted": false}],
+ "receipts": [],
+ "incarnation": 1,
+ "handled": [],
+ "granted": [],
+ "executions": []}

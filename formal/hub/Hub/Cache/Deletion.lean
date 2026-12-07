@@ -90,6 +90,12 @@ inventory, or an operator's write-off, either of which returns the
 location's quota charge only when the location is found empty
 (`Hub.Cache.Protocol`).
 
+A location has at most one open leak record (`recordLeaks`). If a job dies
+at a location that already has one, the new record replaces it: the record
+says how many bytes the location is charged for a deletion that was given
+up, and that is one number per location, so a sum over the open records
+counts no location twice.
+
 ## Byte accounting
 
 Totals are sums over job rows, never counters incremented by a handler:
@@ -111,6 +117,12 @@ job that was abandoned.
 * `markDeleting_cases`: an apply changes a presence row only from `present`
   to `deleting` with the same identity.
 * `openReceipt_spec`, `openReceipt_has`: what claiming does to the receipts.
+* `leakRow_some`: what a written leak record says of its job.
+* `jobLeaks_quiet`: only a step that can make a job dead writes a leak
+  record.
+* `recordLeaks_nil`, `mem_recordLeaks_new`, `mem_recordLeaks`,
+  `recordLeaks_keeps`: a new leak record replaces the open record of its
+  location and no other; a leaked location stays on record.
 * `reclaimed_append`, `leaked_append`: totals add over the table.
 * `shrink_touch`, `keeps_claim`, `keeps_beat`, `keeps_complete`, `keeps_fail`,
   `keeps_lapse`, `keeps_abandon`, `keeps_release`, `keeps_cascade`: each row
@@ -120,6 +132,8 @@ job that was abandoned.
 -/
 
 namespace Hub.Cache
+
+variable [Placements]
 
 open Hub.Job (Phase)
 
@@ -670,17 +684,87 @@ def deathRow (tm : Hub.Job.Timing) (jobs : List DelJob) : JobEvent → DelJob �
   | .abandon id now => Hub.Job.touch id (Hub.Job.abandonRow now)
   | _ => id
 
+/-- The leak record a step on the job table writes for one row: a record
+with the job's identity, its payload's size, and the reason, if the step
+makes the row dead and it was not dead before. -/
+def leakRow (tm : Hub.Job.Timing) (jobs : List DelJob) (e : JobEvent) (j : DelJob) :
+    Option Leak :=
+  match (deathRow tm jobs e j).phase with
+  | .dead reason => if j.phase.isDead then none else some ⟨j.id, j.payload.size, reason⟩
+  | _ => none
+
 /-- The leak records a step on the job table writes: one for each job the
 step makes dead. -/
 def jobLeaks (tm : Hub.Job.Timing) (jobs : List DelJob) (e : JobEvent) : List Leak :=
-  jobs.filterMap fun j =>
-    match (deathRow tm jobs e j).phase with
-    | .dead reason => if j.phase.isDead then none else some ⟨j.id, j.payload.size, reason⟩
-    | _ => none
+  jobs.filterMap (leakRow tm jobs e)
+
+/-- What a written leak record says: the row was not dead, the step made it
+dead, and the record carries the row's identity and its payload's size. -/
+theorem leakRow_some {tm : Hub.Job.Timing} {jobs : List DelJob} {e : JobEvent} {j : DelJob}
+    {x : Leak} (made : leakRow tm jobs e j = some x) :
+    j.phase.isDead = false ∧ x.job = j.id ∧ x.bytes = j.payload.size ∧
+      (deathRow tm jobs e j).phase = .dead x.reason := by
+  unfold leakRow at made
+  cases hp : (deathRow tm jobs e j).phase with
+  | dead reason =>
+    simp only [hp] at made
+    cases alive : j.phase.isDead with
+    | true => simp [alive] at made
+    | false =>
+      simp only [alive, Bool.false_eq_true, ite_false, Option.some.injEq] at made
+      subst made
+      exact ⟨rfl, rfl, rfl, rfl⟩
+  | _ => simp [hp] at made
+
+/-- A step that is not a failure, a lapse, a cascade, or an abandon makes no
+job dead and writes no leak record. -/
+theorem jobLeaks_quiet {tm : Hub.Job.Timing} {jobs : List DelJob} {e : JobEvent}
+    (quiet : ∀ j, deathRow tm jobs e j = j) : jobLeaks tm jobs e = [] := by
+  refine List.filterMap_eq_nil_iff.mpr fun j _ => ?_
+  unfold leakRow
+  rw [quiet j]
+  cases hp : j.phase <;> simp [Phase.isDead]
 
 /-- Whether some leak record names a location. -/
 def leakedAt (leaks : List Leak) (loc : Loc) : Bool :=
   leaks.any fun x => decide (x.job.loc = loc)
+
+/-- The leak records after a step that makes jobs dead. A location has at
+most one open record: a new record replaces the open record of its location,
+and every other record is kept. -/
+def recordLeaks (leaks new : List Leak) : List Leak :=
+  (leaks.filter fun x => !leakedAt new x.job.loc) ++ new
+
+/-- A step that makes no job dead leaves the leak records alone. -/
+@[simp] theorem recordLeaks_nil (leaks : List Leak) : recordLeaks leaks [] = leaks := by
+  simp [recordLeaks, leakedAt]
+
+/-- Every new record is written. -/
+theorem mem_recordLeaks_new {leaks new : List Leak} {x : Leak} (mem : x ∈ new) :
+    x ∈ recordLeaks leaks new :=
+  List.mem_append_right _ mem
+
+/-- A record after the step is a new one, or an old one whose location has
+no new record. -/
+theorem mem_recordLeaks {leaks new : List Leak} {x : Leak} (mem : x ∈ recordLeaks leaks new) :
+    (x ∈ leaks ∧ ∀ y ∈ new, y.job.loc ≠ x.job.loc) ∨ x ∈ new := by
+  rcases List.mem_append.mp mem with old | fresh
+  · obtain ⟨was, apart⟩ := List.mem_filter.mp old
+    simp only [leakedAt, Bool.not_eq_true', List.any_eq_false, decide_eq_true_eq] at apart
+    exact .inl ⟨was, apart⟩
+  · exact .inr fresh
+
+/-- **A leaked location stays on record.** A location with a leak record
+before the step has one after it: the old record, or the new one that
+replaced it. -/
+theorem recordLeaks_keeps {leaks new : List Leak} {x : Leak} (mem : x ∈ leaks) :
+    ∃ y ∈ recordLeaks leaks new, y.job.loc = x.job.loc := by
+  cases replaced : leakedAt new x.job.loc with
+  | false => exact ⟨x, List.mem_append_left _ (List.mem_filter.mpr ⟨mem, by simp [replaced]⟩), rfl⟩
+  | true =>
+    simp only [leakedAt, List.any_eq_true, decide_eq_true_eq] at replaced
+    obtain ⟨y, hy, same⟩ := replaced
+    exact ⟨y, List.mem_append_right _ hy, same⟩
 
 /-- The bytes recorded as leaked. -/
 def leakedBytes (leaks : List Leak) : Nat :=

@@ -1,0 +1,5 @@
+{"budget": 3, "pass": [], "due": [4, 5, 6, 7], "watch": 7, "events": [
+  {"op": "sweep"},
+  {"op": "sweep"},
+  {"op": "sweep"}
+]}

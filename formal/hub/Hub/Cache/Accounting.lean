@@ -107,6 +107,8 @@ returns committed bytes when an object is deleted.
 
 namespace Hub.Cache
 
+variable [Placements]
+
 variable {w : World} {tm : Timing} {s : State}
 
 /-! ## One winner per epoch -/
@@ -335,8 +337,9 @@ structure QuotaInv (w : World) (s : State) : Prop where
   reserved : s.reserved = reservedOf s.tickets
   /-- Ticket identities are distinct. -/
   distinct : s.tickets.Pairwise fun a b => a.id ≠ b.id
-  /-- Reserved and committed bytes together never exceed the quota. -/
-  bounded : s.reserved + s.used ≤ w.quota
+  /-- Reserved, committed, and held bytes together never exceed the
+  quota. -/
+  bounded : s.reserved + s.used + s.held ≤ w.quota
   /-- The committed counter is exactly what the ledger charges. -/
   ledger : s.used = charged s.ledger
 
@@ -452,24 +455,25 @@ theorem reservedOf_release {f : Ticket → Ticket} :
       rw [other]
       omega
 
-/-- A step that leaves the tickets and both counters alone preserves the
+/-- A step that leaves the tickets and the counters alone preserves the
 quota invariant. -/
 theorem QuotaInv.still (inv : QuotaInv w s) {s' : State} (tickets : s'.tickets = s.tickets)
     (reserved : s'.reserved = s.reserved) (used : s'.used = s.used)
-    (ledger : s'.ledger = s.ledger) : QuotaInv w s' :=
+    (ledger : s'.ledger = s.ledger) (held : s'.held = s.held := by rfl) : QuotaInv w s' :=
   { reserved := by rw [reserved, tickets]; exact inv.reserved
     distinct := by rw [tickets]; exact inv.distinct
-    bounded := by rw [reserved, used]; exact inv.bounded
+    bounded := by rw [reserved, used, held]; exact inv.bounded
     ledger := by rw [used, ledger]; exact inv.ledger }
 
 /-- A step that only discharges a location preserves the quota invariant. -/
 theorem QuotaInv.discharged (inv : QuotaInv w s) {s' : State} (loc : Loc)
     (tickets : s'.tickets = s.tickets) (reserved : s'.reserved = s.reserved)
     (used : s'.used = s.used - chargeAt s.ledger loc)
-    (ledger : s'.ledger = discharge s.ledger loc) : QuotaInv w s' :=
+    (ledger : s'.ledger = discharge s.ledger loc) (held : s'.held = s.held := by rfl) :
+    QuotaInv w s' :=
   { reserved := by rw [reserved, tickets]; exact inv.reserved
     distinct := by rw [tickets]; exact inv.distinct
-    bounded := by have := inv.bounded; rw [reserved, used]; omega
+    bounded := by have := inv.bounded; rw [reserved, used, held]; omega
     ledger := by rw [used, ledger]; exact discharge_exact inv.ledger loc }
 
 /-- Rewriting the rows with one identity keeps identities distinct when the
@@ -492,14 +496,15 @@ theorem QuotaInv.release (inv : QuotaInv w s) {s' : State} {t : Ticket} {f : Tic
     (keeps : ∀ t, (f t).id = t.id)
     (tickets : s'.tickets = s.tickets.map (Ticket.touch t.id f))
     (reserved : s'.reserved = s.reserved - t.size) (used : s'.used ≤ s.used + t.size)
-    (ledger : s'.used = charged s'.ledger) : QuotaInv w s' := by
+    (ledger : s'.used = charged s'.ledger) (held : s'.held = s.held := by rfl) :
+    QuotaInv w s' := by
   have total := reservedOf_release (f := f) inv.distinct ht act released
   have was := inv.reserved
   have bound := inv.bounded
   exact
     { reserved := by rw [reserved, tickets]; omega
       distinct := by rw [tickets]; exact distinct_touch keeps _ inv.distinct
-      bounded := by rw [reserved]; omega
+      bounded := by rw [reserved, held]; omega
       ledger := ledger }
 
 /-- **Every step preserves the quota invariant.** -/
@@ -640,6 +645,22 @@ theorem QuotaInv.step {t : State} (inv : QuotaInv w s) (step : Step w tm s t) : 
     | submit | release | heartbeat | fail | lapse | cascade | abandon | prune
     | crash => exact inv.still rfl rfl rfl rfl
   | writeOff loc => exact inv.discharged loc rfl rfl rfl rfl
+  | hold bytes =>
+    simp only [allowed, decide_eq_true_eq] at ok
+    exact
+      { reserved := inv.reserved, distinct := inv.distinct
+        bounded := by
+          show s.reserved + s.used + (s.held + bytes) ≤ w.quota
+          omega
+        ledger := inv.ledger }
+  | unhold bytes =>
+    exact
+      { reserved := inv.reserved, distinct := inv.distinct
+        bounded := by
+          have was := inv.bounded
+          show s.reserved + s.used + (s.held - bytes) ≤ w.quota
+          omega
+        ledger := inv.ledger }
   | inventoryBegin | inventoryHeartbeat | inventoryScan | inventoryFail | inventoryReap | root
   | markBegin | markFail | acknowledge | planPrune | claimPrune | close | receiptPrune
   | reap => exact inv.still rfl rfl rfl rfl
@@ -650,11 +671,12 @@ theorem QuotaInv.reach (reach : Reachable w tm s) : QuotaInv w s :=
     (QuotaInv.initial w)
 
 /-- **Quota conservation.** In every reachable state the bytes reserved by
-active tickets plus the bytes committed by finished ones are within the
+active tickets, the bytes committed by finished ones, and the bytes held for
+provider uploads whose abort could not be confirmed are together within the
 quota, and the reservation is exactly the active tickets' sizes: no
 reservation is lost or released twice. -/
 theorem quota_never_exceeded (reach : Reachable w tm s) :
-    reservedOf s.tickets + s.used ≤ w.quota := by
+    reservedOf s.tickets + s.used + s.held ≤ w.quota := by
   have inv := QuotaInv.reach reach
   rw [← inv.reserved]
   exact inv.bounded

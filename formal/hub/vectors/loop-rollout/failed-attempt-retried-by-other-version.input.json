@@ -1,0 +1,51 @@
+{
+ "workers": [
+  {
+   "worker": "old-1",
+   "version": "v1"
+  },
+  {
+   "worker": "new-1",
+   "version": "v2"
+  }
+ ],
+ "steps": [
+  {
+   "op": "submit",
+   "id": "a",
+   "payload": "a",
+   "needs": []
+  },
+  {
+   "op": "claim",
+   "id": "a",
+   "worker": "old-1",
+   "now": 100
+  },
+  {
+   "op": "fail",
+   "id": "a",
+   "claim": 1,
+   "now": 101
+  },
+  {
+   "op": "claim",
+   "id": "a",
+   "worker": "new-1",
+   "now": 105
+  },
+  {
+   "op": "claim",
+   "id": "a",
+   "worker": "new-1",
+   "now": 121
+  },
+  {
+   "op": "complete",
+   "id": "a",
+   "claim": 2,
+   "result": "ok",
+   "now": 122
+  }
+ ]
+}

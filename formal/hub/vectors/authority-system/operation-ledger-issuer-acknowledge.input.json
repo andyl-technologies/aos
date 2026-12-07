@@ -1,0 +1,100 @@
+{
+  "steps": [
+    {
+      "op": "decide",
+      "expectedGeneration": 1,
+      "expected": {
+        "state": "blocked",
+        "digest": 0
+      },
+      "decision": {
+        "state": "admitted",
+        "digest": 1
+      }
+    },
+    {
+      "op": "publish",
+      "publication": {
+        "generation": 2,
+        "state": "admitted",
+        "digest": 1,
+        "expectedGeneration": 1,
+        "expected": {
+          "state": "blocked",
+          "digest": 0
+        },
+        "validUntil": 1000,
+        "claims": []
+      }
+    },
+    {
+      "op": "elapse",
+      "seconds": 10
+    },
+    {
+      "op": "issuerPublish",
+      "publication": {
+        "generation": 2,
+        "state": "admitted",
+        "digest": 1,
+        "expectedGeneration": 1,
+        "expected": {
+          "state": "blocked",
+          "digest": 0
+        },
+        "validUntil": 1000,
+        "claims": []
+      },
+      "clock": {
+        "observedAt": 10,
+        "uncertainty": 0
+      }
+    },
+    {
+      "op": "probe"
+    },
+    {
+      "op": "answer",
+      "nonce": 0
+    },
+    {
+      "op": "acknowledge",
+      "nonce": 0,
+      "remote": {
+        "generation": 2,
+        "state": "admitted",
+        "digest": 1
+      }
+    },
+    {
+      "op": "issue",
+      "head": {
+        "generation": 2,
+        "state": "admitted",
+        "digest": 1
+      },
+      "cohort": 0,
+      "purposes": [],
+      "keyId": 0,
+      "requestedNotAfter": 100,
+      "clock": {
+        "observedAt": 10,
+        "uncertainty": 0
+      }
+    },
+    {
+      "op": "release",
+      "lease": {
+        "generation": 2,
+        "state": "admitted",
+        "digest": 1,
+        "cohort": 0,
+        "purposes": [],
+        "keyId": 0,
+        "issuedAt": 10,
+        "notAfter": 100,
+        "sequence": 1
+      }
+    }
+  ]
+}

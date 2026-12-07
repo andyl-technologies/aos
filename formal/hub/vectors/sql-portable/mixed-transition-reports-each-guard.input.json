@@ -1,0 +1,30 @@
+{
+ "guards": [
+  {
+   "transition": "apply",
+   "guard": "epoch unchanged",
+   "row": "cache_gc_state.epoch",
+   "backing": "compare-and-swap"
+  },
+  {
+   "transition": "apply",
+   "guard": "no active ticket",
+   "row": "cache_gc_state",
+   "backing": "shared-guard-row",
+   "lockingRead": false,
+   "share": "lock"
+  },
+  {
+   "transition": "apply",
+   "guard": "plan row exists",
+   "row": "cache_gc_plans",
+   "backing": "stable-fact"
+  },
+  {
+   "transition": "apply",
+   "guard": "no newer plan",
+   "row": "cache_gc_plans",
+   "backing": "observed"
+  }
+ ]
+}

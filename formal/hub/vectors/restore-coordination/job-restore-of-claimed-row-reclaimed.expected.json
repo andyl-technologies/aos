@@ -1,0 +1,19 @@
+{"steps":
+ [{"accepted": true},
+  {"accepted": true},
+  {"accepted": true},
+  {"accepted": true},
+  {"reason": "staleIncarnation", "accepted": false},
+  {"reason": "stillClaimed", "accepted": false},
+  {"reason": "reclaimable", "accepted": false},
+  {"accepted": true},
+  {"accepted": true}],
+ "snapshots": 1,
+ "jobs":
+ [{"recorded": [2],
+   "phase": "succeeded",
+   "owner": null,
+   "id": 1,
+   "claims": 2,
+   "attempt": 0}],
+ "incarnation": 1}

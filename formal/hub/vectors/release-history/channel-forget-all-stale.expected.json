@@ -1,0 +1,22 @@
+{"timestamp_version": 0,
+ "steps": [],
+ "release_timestamp_publications": [],
+ "release_channel_advances": [],
+ "release_bundles": [],
+ "publications": [],
+ "ledger_generation": 0,
+ "channel":
+ {"steps":
+  [{"accepted": true},
+   {"accepted": true},
+   {"accepted": true},
+   {"accepted": true},
+   {"accepted": true},
+   {"accepted": true},
+   {"accepted": true},
+   {"reason": "isFrontier", "accepted": false},
+   {"reason": "stillEligible", "accepted": false},
+   {"accepted": true},
+   {"accepted": true}],
+  "channels": {"resource_version": 2, "frontier": 4, "floor": 4},
+  "attested": [4]}}

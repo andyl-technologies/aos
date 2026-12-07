@@ -1,0 +1,15 @@
+{"budget": 2, "pass": [1, 2, 3], "due": [1, 2, 3, 4, 5], "watch": 5, "events": [
+  {"op": "arrive", "session": 6},
+  {"op": "arrive", "session": 7},
+  {"op": "sweep"},
+  {"op": "arrive", "session": 8},
+  {"op": "arrive", "session": 9},
+  {"op": "sweep"},
+  {"op": "arrive", "session": 10},
+  {"op": "arrive", "session": 11},
+  {"op": "sweep"},
+  {"op": "arrive", "session": 12},
+  {"op": "sweep"},
+  {"op": "arrive", "session": 13},
+  {"op": "sweep"}
+]}

@@ -1,0 +1,4 @@
+{"route": "admitted",
+ "operation": "token",
+ "class": "oci",
+ "action": "exchange"}

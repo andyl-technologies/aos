@@ -1,0 +1,108 @@
+{
+ "steps": [
+  {
+   "part": "data",
+   "op": "openUpload",
+   "deployment": 0,
+   "session": 9
+  },
+  {
+   "part": "data",
+   "op": "promote",
+   "deployment": 0,
+   "session": 9,
+   "object": 1
+  },
+  {
+   "op": "capture",
+   "deployment": 0
+  },
+  {
+   "part": "data",
+   "op": "publish",
+   "deployment": 0,
+   "object": 1
+  },
+  {
+   "part": "data",
+   "op": "point",
+   "deployment": 0,
+   "object": 1
+  },
+  {
+   "part": "job",
+   "op": "submit",
+   "id": 1,
+   "needs": []
+  },
+  {
+   "op": "restore",
+   "snapshot": 0,
+   "leaseFloor": 0,
+   "epochFloor": 0
+  },
+  {
+   "part": "data",
+   "op": "openUpload",
+   "deployment": 1,
+   "session": 4
+  },
+  {
+   "part": "data",
+   "op": "migrate",
+   "deployment": 1
+  },
+  {
+   "part": "data",
+   "op": "reconcile",
+   "deployment": 1
+  },
+  {
+   "part": "data",
+   "op": "openUpload",
+   "deployment": 1,
+   "session": 4
+  },
+  {
+   "part": "data",
+   "op": "plan",
+   "deployment": 1,
+   "job": 5,
+   "object": 1
+  },
+  {
+   "part": "data",
+   "op": "unpublish",
+   "deployment": 1,
+   "object": 1
+  },
+  {
+   "part": "lease",
+   "op": "acquire",
+   "actor": 3,
+   "now": 0,
+   "token": 1
+  },
+  {
+   "part": "job",
+   "op": "submit",
+   "id": 2,
+   "needs": []
+  },
+  {
+   "part": "job",
+   "op": "claim",
+   "id": 2,
+   "worker": 7,
+   "now": 0
+  },
+  {
+   "part": "job",
+   "op": "heartbeat",
+   "id": 2,
+   "claim": 1,
+   "now": 5,
+   "incarnation": 1
+  }
+ ]
+}

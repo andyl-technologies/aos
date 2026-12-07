@@ -1,0 +1,4 @@
+{"methods": [
+  {"service": "TopologyControllerService", "method": "ReportWriteAuthority"},
+  {"service": "RouteControllerService", "method": "CompleteRouteProbe"},
+  {"service": "BinaryCacheUploadControllerService", "method": "ReportCacheUpload"}]}

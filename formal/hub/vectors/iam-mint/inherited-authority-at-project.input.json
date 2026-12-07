@@ -1,0 +1,24 @@
+{
+  "minter": [
+    {
+      "scope": "org:00000000000000000000000000000001",
+      "role": "owner"
+    }
+  ],
+  "owner": [
+    {
+      "scope": "project:00000000000000000000000000000002",
+      "role": "maintainer"
+    }
+  ],
+  "whom": "serviceAccount",
+  "perms": [
+    "publish"
+  ],
+  "target": "project:00000000000000000000000000000002",
+  "ancestors": [
+    "project:00000000000000000000000000000002",
+    "org:00000000000000000000000000000001",
+    "instance"
+  ]
+}

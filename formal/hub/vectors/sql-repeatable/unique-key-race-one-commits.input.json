@@ -1,0 +1,57 @@
+{
+ "rows": [],
+ "transactions": [
+  {
+   "name": "first",
+   "locks": [],
+   "observe": [],
+   "lockingRead": false,
+   "statements": [
+    {
+     "op": "insert",
+     "table": "keys",
+     "key": "k7",
+     "value": "first",
+     "when": [],
+     "expect": 1
+    }
+   ]
+  },
+  {
+   "name": "second",
+   "locks": [],
+   "observe": [],
+   "lockingRead": false,
+   "statements": [
+    {
+     "op": "insert",
+     "table": "keys",
+     "key": "k7",
+     "value": "second",
+     "when": [],
+     "expect": 1
+    }
+   ]
+  }
+ ],
+ "schedule": [
+  {
+   "open": "first"
+  },
+  {
+   "open": "second"
+  },
+  {
+   "begin": "first"
+  },
+  {
+   "begin": "second"
+  },
+  {
+   "commit": "second"
+  },
+  {
+   "commit": "first"
+  }
+ ]
+}

@@ -1,0 +1,27 @@
+{
+  "request": {
+    "mutating": false,
+    "authorization": false
+  },
+  "url": {
+    "origin": "https://a.example.com",
+    "credentials": false,
+    "fragment": false,
+    "path": 0
+  },
+  "responses": [
+    {
+      "status": 307,
+      "location": {
+        "origin": "https://b.example.net",
+        "credentials": false,
+        "fragment": false,
+        "path": 1
+      }
+    },
+    {
+      "status": 200,
+      "location": null
+    }
+  ]
+}

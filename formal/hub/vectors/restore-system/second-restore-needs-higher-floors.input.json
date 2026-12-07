@@ -1,0 +1,91 @@
+{
+ "steps": [
+  {
+   "op": "capture",
+   "deployment": 0
+  },
+  {
+   "part": "lease",
+   "op": "acquire",
+   "actor": 1,
+   "now": 0,
+   "token": 1
+  },
+  {
+   "part": "epoch",
+   "op": "mutate",
+   "add": true,
+   "object": 1,
+   "expect": null
+  },
+  {
+   "op": "restore",
+   "snapshot": 0,
+   "leaseFloor": 1,
+   "epochFloor": 1
+  },
+  {
+   "part": "lease",
+   "op": "acquire",
+   "actor": 2,
+   "now": 0,
+   "token": 2
+  },
+  {
+   "part": "lease",
+   "op": "release",
+   "actor": 2
+  },
+  {
+   "op": "capture",
+   "deployment": 0
+  },
+  {
+   "op": "restore",
+   "snapshot": 0,
+   "leaseFloor": 1,
+   "epochFloor": 1
+  },
+  {
+   "op": "restore",
+   "snapshot": 1,
+   "leaseFloor": 2,
+   "epochFloor": 2
+  },
+  {
+   "op": "restore",
+   "snapshot": 0,
+   "leaseFloor": 2,
+   "epochFloor": 3
+  },
+  {
+   "part": "job",
+   "op": "submit",
+   "id": 1,
+   "needs": []
+  },
+  {
+   "part": "job",
+   "op": "claim",
+   "id": 1,
+   "worker": 7,
+   "now": 0
+  },
+  {
+   "part": "job",
+   "op": "fail",
+   "id": 1,
+   "claim": 1,
+   "now": 1,
+   "incarnation": 2
+  },
+  {
+   "part": "job",
+   "op": "fail",
+   "id": 1,
+   "claim": 1,
+   "now": 1,
+   "incarnation": 3
+  }
+ ]
+}

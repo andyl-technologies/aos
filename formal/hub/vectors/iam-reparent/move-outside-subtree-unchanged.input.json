@@ -1,0 +1,114 @@
+{
+  "steps": [
+    {
+      "op": "createOrg",
+      "org": 1,
+      "scope": "org:00000000000000000000000000000001"
+    },
+    {
+      "op": "addScope",
+      "scope": "project:00000000000000000000000000000002",
+      "parent": "org:00000000000000000000000000000001"
+    },
+    {
+      "op": "addScope",
+      "scope": "project:00000000000000000000000000000003",
+      "parent": "org:00000000000000000000000000000001"
+    },
+    {
+      "op": "addScope",
+      "scope": "registry:00000000000000000000000000000004",
+      "parent": "project:00000000000000000000000000000002"
+    },
+    {
+      "op": "createPrincipal",
+      "id": 7
+    },
+    {
+      "op": "createPrincipal",
+      "id": 8
+    },
+    {
+      "op": "issueToken",
+      "id": 1,
+      "owner": 7,
+      "scope": "instance",
+      "perms": [
+        "publish"
+      ]
+    },
+    {
+      "op": "issueToken",
+      "id": 2,
+      "owner": 8,
+      "scope": "instance",
+      "perms": [
+        "publish"
+      ]
+    },
+    {
+      "op": "grant",
+      "principal": 7,
+      "scope": "project:00000000000000000000000000000002",
+      "role": "maintainer"
+    },
+    {
+      "op": "grant",
+      "principal": 8,
+      "scope": "project:00000000000000000000000000000003",
+      "role": "maintainer"
+    },
+    {
+      "op": "addScope",
+      "scope": "registry:00000000000000000000000000000006",
+      "parent": "project:00000000000000000000000000000002"
+    },
+    {
+      "op": "gate",
+      "token": 1,
+      "claims": {
+        "scope": "instance",
+        "perms": [
+          "publish"
+        ]
+      },
+      "expires": 100,
+      "clock": 0,
+      "permission": "publish",
+      "target": "registry:00000000000000000000000000000006"
+    },
+    {
+      "op": "move",
+      "scope": "registry:00000000000000000000000000000004",
+      "parent": "project:00000000000000000000000000000003"
+    },
+    {
+      "op": "gate",
+      "token": 1,
+      "claims": {
+        "scope": "instance",
+        "perms": [
+          "publish"
+        ]
+      },
+      "expires": 100,
+      "clock": 0,
+      "permission": "publish",
+      "target": "registry:00000000000000000000000000000006"
+    },
+    {
+      "op": "gate",
+      "token": 1,
+      "claims": {
+        "scope": "instance",
+        "perms": [
+          "publish"
+        ]
+      },
+      "expires": 100,
+      "clock": 0,
+      "permission": "publish",
+      "target": "project:00000000000000000000000000000002"
+    }
+  ]
+}

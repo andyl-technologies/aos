@@ -1,0 +1,53 @@
+{"steps":
+ [{"reply": "replayed",
+   "receipts":
+   [{"state": "admitted", "generation": 2, "digest": 1},
+    {"state": "blocked", "generation": 1, "digest": 0}],
+   "journal":
+   {"validUntil": 1000,
+    "state": "admitted",
+    "lastSequence": 3,
+    "largestIssuedExpiry": 100,
+    "generation": 2,
+    "digest": 1,
+    "clockFloor": 10}},
+  {"reply": "applied",
+   "receipts":
+   [{"state": "blocked", "generation": 3, "digest": 2},
+    {"state": "admitted", "generation": 2, "digest": 1},
+    {"state": "blocked", "generation": 1, "digest": 0}],
+   "journal":
+   {"validUntil": 0,
+    "state": "blocked",
+    "lastSequence": 3,
+    "largestIssuedExpiry": 100,
+    "generation": 3,
+    "digest": 2,
+    "clockFloor": 10}},
+  {"reply": "replayed",
+   "receipts":
+   [{"state": "blocked", "generation": 3, "digest": 2},
+    {"state": "admitted", "generation": 2, "digest": 1},
+    {"state": "blocked", "generation": 1, "digest": 0}],
+   "journal":
+   {"validUntil": 0,
+    "state": "blocked",
+    "lastSequence": 3,
+    "largestIssuedExpiry": 100,
+    "generation": 3,
+    "digest": 2,
+    "clockFloor": 10}},
+  {"reply": "replayed",
+   "receipts":
+   [{"state": "blocked", "generation": 3, "digest": 2},
+    {"state": "admitted", "generation": 2, "digest": 1},
+    {"state": "blocked", "generation": 1, "digest": 0}],
+   "journal":
+   {"validUntil": 0,
+    "state": "blocked",
+    "lastSequence": 3,
+    "largestIssuedExpiry": 100,
+    "generation": 3,
+    "digest": 2,
+    "clockFloor": 10}}],
+ "keys": []}

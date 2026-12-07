@@ -1,0 +1,14 @@
+{"steps":
+ [{"accepted": true},
+  {"accepted": true},
+  {"accepted": true},
+  {"accepted": true},
+  {"accepted": true},
+  {"reason": "staleEpoch", "accepted": false},
+  {"accepted": true},
+  {"reason": "planInvalid", "accepted": false},
+  {"accepted": true},
+  {"accepted": true}],
+ "resource": [2, 1],
+ "epoch": 4,
+ "applied": [{"valid": true, "plan": 3, "epoch": 3, "collector": 0}]}

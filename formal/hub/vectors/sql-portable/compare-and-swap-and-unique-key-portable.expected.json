@@ -1,0 +1,13 @@
+{"portable": true,
+ "guards":
+ [{"transition": "apply",
+   "transactionSnapshot": true,
+   "statementSnapshot": true,
+   "serial": true,
+   "guard": "epoch unchanged"},
+  {"transition": "apply",
+   "transactionSnapshot": true,
+   "statementSnapshot": true,
+   "serial": true,
+   "guard": "plan not applied"}],
+ "allBacked": true}

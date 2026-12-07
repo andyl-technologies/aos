@@ -1,0 +1,159 @@
+{
+ "placements": [
+  1
+ ],
+ "steps": [
+  {
+   "op": "prune",
+   "id": 9
+  },
+  {
+   "op": "pin",
+   "id": 9
+  },
+  {
+   "op": "create",
+   "id": 3,
+   "parent": null,
+   "required": [
+    1
+   ],
+   "now": 0
+  },
+  {
+   "op": "pin",
+   "id": 3
+  },
+  {
+   "op": "prune",
+   "id": 3
+  },
+  {
+   "op": "abort",
+   "id": 3,
+   "token": 0
+  },
+  {
+   "op": "retire",
+   "id": 3
+  },
+  {
+   "op": "create",
+   "id": 4,
+   "parent": null,
+   "required": [
+    1
+   ],
+   "now": 0
+  },
+  {
+   "op": "openPointers",
+   "id": 4,
+   "now": 0
+  },
+  {
+   "op": "beginAdvance",
+   "id": 4,
+   "token": 1,
+   "placement": 1
+  },
+  {
+   "op": "dispatch",
+   "id": 4,
+   "token": 1,
+   "placement": 1
+  },
+  {
+   "op": "land",
+   "placement": 1
+  },
+  {
+   "op": "settle",
+   "placement": 1
+  },
+  {
+   "op": "finalize",
+   "id": 4,
+   "token": 1,
+   "placement": 1
+  },
+  {
+   "op": "commit",
+   "id": 4,
+   "token": 1
+  },
+  {
+   "op": "prune",
+   "id": 4
+  },
+  {
+   "op": "pin",
+   "id": 4
+  },
+  {
+   "op": "create",
+   "id": 5,
+   "parent": 4,
+   "required": [
+    1
+   ],
+   "now": 0
+  },
+  {
+   "op": "openPointers",
+   "id": 5,
+   "now": 0
+  },
+  {
+   "op": "beginAdvance",
+   "id": 5,
+   "token": 2,
+   "placement": 1
+  },
+  {
+   "op": "dispatch",
+   "id": 5,
+   "token": 2,
+   "placement": 1
+  },
+  {
+   "op": "land",
+   "placement": 1
+  },
+  {
+   "op": "settle",
+   "placement": 1
+  },
+  {
+   "op": "finalize",
+   "id": 5,
+   "token": 2,
+   "placement": 1
+  },
+  {
+   "op": "commit",
+   "id": 5,
+   "token": 2
+  },
+  {
+   "op": "prune",
+   "id": 4
+  },
+  {
+   "op": "unpin",
+   "id": 4
+  },
+  {
+   "op": "unpin",
+   "id": 4
+  },
+  {
+   "op": "prune",
+   "id": 4
+  },
+  {
+   "op": "prune",
+   "id": 3
+  }
+ ]
+}

@@ -1,0 +1,22 @@
+{"transactionSnapshot":
+ {"waited": [],
+  "rows":
+  [{"version": 6, "value": "apply", "table": "gc_state", "key": "c1"},
+   {"version": 1, "value": "delete", "table": "jobs", "key": "k1"}],
+  "committed": ["apply"],
+  "aborted": ["ticket"]},
+ "statementSnapshot":
+ {"waited": [],
+  "rows":
+  [{"version": 6, "value": "apply", "table": "gc_state", "key": "c1"},
+   {"version": 1, "value": "delete", "table": "jobs", "key": "k1"}],
+  "committed": ["apply"],
+  "aborted": ["ticket"]},
+ "serializable":
+ {"waited": [],
+  "rows":
+  [{"version": 6, "value": "apply", "table": "gc_state", "key": "c1"},
+   {"version": 1, "value": "delete", "table": "jobs", "key": "k1"}],
+  "committed": ["apply"],
+  "aborted": ["ticket"]},
+ "agree": true}

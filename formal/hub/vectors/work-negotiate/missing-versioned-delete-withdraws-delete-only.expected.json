@@ -1,0 +1,10 @@
+{"protocol": {"version": 1, "outcome": "agreed"},
+ "pairing": "ready",
+ "operations":
+ [{"version": 1, "outcome": "agreed", "name": "head"},
+  {"version": 1, "outcome": "agreed", "name": "inspect_metadata_objects"},
+  {"outcome": "missingCapability",
+   "name": "delete_if_matches",
+   "capability": "gcIncarnation"},
+  {"version": 1, "outcome": "agreed", "name": "put_metadata"}],
+ "console": null}

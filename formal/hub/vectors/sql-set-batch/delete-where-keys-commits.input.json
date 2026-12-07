@@ -1,0 +1,44 @@
+{
+ "rows": [
+  {
+   "table": "tickets",
+   "key": "t1",
+   "version": 1,
+   "value": "active"
+  },
+  {
+   "table": "tickets",
+   "key": "t2",
+   "version": 4,
+   "value": "active"
+  },
+  {
+   "table": "tickets",
+   "key": "t3",
+   "version": 2,
+   "value": "done"
+  },
+  {
+   "table": "gc_state",
+   "key": "c1",
+   "version": 5,
+   "value": "idle"
+  }
+ ],
+ "statements": [
+  {
+   "op": "delete-where",
+   "table": "tickets",
+   "match": [
+    {
+     "keys": [
+      "t1",
+      "t3"
+     ]
+    }
+   ],
+   "when": [],
+   "expect": 2
+  }
+ ]
+}

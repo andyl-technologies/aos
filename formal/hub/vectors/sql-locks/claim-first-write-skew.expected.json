@@ -1,0 +1,21 @@
+{"waited": [],
+ "victims": [],
+ "transactions":
+ [{"waitsFor": null,
+   "statementsRun": 0,
+   "ordered": false,
+   "name": "apply",
+   "holds": [],
+   "deadlocked": false},
+  {"waitsFor": null,
+   "statementsRun": 0,
+   "ordered": true,
+   "name": "ticket",
+   "holds": [],
+   "deadlocked": false}],
+ "rows":
+ [{"version": 6, "value": "apply", "table": "gc_state", "key": "c1"},
+  {"version": 1, "value": "t1", "table": "tickets", "key": "k1"},
+  {"version": 1, "value": "delete", "table": "jobs", "key": "k1"}],
+ "committed": ["ticket", "apply"],
+ "aborted": []}

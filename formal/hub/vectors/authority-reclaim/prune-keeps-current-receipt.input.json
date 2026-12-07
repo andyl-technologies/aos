@@ -1,0 +1,88 @@
+{
+  "store": {
+    "journal": {
+      "generation": 2,
+      "state": "admitted",
+      "digest": 1,
+      "validUntil": 1000,
+      "lastSequence": 3,
+      "largestIssuedExpiry": 100,
+      "clockFloor": 10
+    },
+    "receipts": [
+      {
+        "generation": 2,
+        "state": "admitted",
+        "digest": 1
+      },
+      {
+        "generation": 1,
+        "state": "blocked",
+        "digest": 0
+      }
+    ]
+  },
+  "steps": [
+    {
+      "op": "publish",
+      "publication": {
+        "generation": 3,
+        "state": "blocked",
+        "digest": 2,
+        "expectedGeneration": 2,
+        "expected": {
+          "state": "admitted",
+          "digest": 1
+        },
+        "validUntil": 0,
+        "claims": []
+      },
+      "clock": {
+        "observedAt": 10,
+        "uncertainty": 0
+      }
+    },
+    {
+      "op": "prune",
+      "below": 3
+    },
+    {
+      "op": "publish",
+      "publication": {
+        "generation": 3,
+        "state": "blocked",
+        "digest": 2,
+        "expectedGeneration": 2,
+        "expected": {
+          "state": "admitted",
+          "digest": 1
+        },
+        "validUntil": 0,
+        "claims": []
+      },
+      "clock": {
+        "observedAt": 10,
+        "uncertainty": 0
+      }
+    },
+    {
+      "op": "publish",
+      "publication": {
+        "generation": 2,
+        "state": "admitted",
+        "digest": 1,
+        "expectedGeneration": 1,
+        "expected": {
+          "state": "blocked",
+          "digest": 0
+        },
+        "validUntil": 1000,
+        "claims": []
+      },
+      "clock": {
+        "observedAt": 10,
+        "uncertainty": 0
+      }
+    }
+  ]
+}

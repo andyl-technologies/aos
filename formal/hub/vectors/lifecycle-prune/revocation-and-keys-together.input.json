@@ -1,0 +1,57 @@
+{
+ "revocation": {
+  "skew": 0,
+  "steps": [
+   {
+    "op": "issue",
+    "image": 0,
+    "id": 7,
+    "expires": 100
+   },
+   {
+    "op": "revoke",
+    "image": 0,
+    "id": 7,
+    "expires": 100
+   },
+   {
+    "op": "prune",
+    "now": 100,
+    "id": 7,
+    "expires": 100
+   }
+  ]
+ },
+ "keys": {
+  "active": 3,
+  "steps": [
+   {
+    "op": "seal"
+   },
+   {
+    "op": "rotate",
+    "key": 4
+   },
+   {
+    "op": "seal"
+   },
+   {
+    "op": "capture"
+   },
+   {
+    "op": "reseal"
+   },
+   {
+    "op": "dropKey",
+    "key": 3
+   },
+   {
+    "op": "expire"
+   },
+   {
+    "op": "dropKey",
+    "key": 3
+   }
+  ]
+ }
+}

@@ -1,0 +1,17 @@
+{
+  "op": "classify",
+  "direction": "origin_response",
+  "connection": [],
+  "names": [
+    "ETag",
+    "Content-Length",
+    "Content-Range",
+    "Cache-Control",
+    "Set-Cookie",
+    "WWW-Authenticate",
+    "Location",
+    "x-amz-request-id",
+    "Server",
+    "Keep-Alive"
+  ]
+}

@@ -1,0 +1,48 @@
+{
+  "steps": [
+    {
+      "op": "elapse",
+      "seconds": 10
+    },
+    {
+      "op": "publish",
+      "publication": {
+        "generation": 2,
+        "state": "admitted",
+        "digest": 1,
+        "expectedGeneration": 1,
+        "expected": {
+          "state": "blocked",
+          "digest": 0
+        },
+        "validUntil": 1000,
+        "claims": []
+      },
+      "clock": {
+        "observedAt": 12,
+        "uncertainty": 2
+      }
+    },
+    {
+      "op": "crash"
+    },
+    {
+      "op": "recover",
+      "clock": {
+        "observedAt": 12,
+        "uncertainty": 2
+      }
+    },
+    {
+      "op": "elapse",
+      "seconds": 4
+    },
+    {
+      "op": "recover",
+      "clock": {
+        "observedAt": 14,
+        "uncertainty": 0
+      }
+    }
+  ]
+}

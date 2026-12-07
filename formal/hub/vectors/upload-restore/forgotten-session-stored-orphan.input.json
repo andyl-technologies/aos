@@ -1,0 +1,14 @@
+{"steps": [
+  {"op": "snapshot"},
+  {"op": "admit", "body": 7},
+  {"op": "verify"},
+  {"op": "reserve"},
+  {"op": "permit"},
+  {"op": "promote", "body": 7},
+  {"op": "land"},
+  {"op": "restore", "index": 0},
+  {"op": "release"},
+  {"op": "orphan"},
+  {"op": "admit", "body": 7},
+  {"op": "commit"}
+]}

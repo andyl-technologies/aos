@@ -1,0 +1,10 @@
+{
+  "path": "v2/App/tags/list",
+  "method": "GET",
+  "route": {
+    "serves_oci": true,
+    "root_path": true,
+    "registry": true,
+    "mode": "proxy"
+  }
+}

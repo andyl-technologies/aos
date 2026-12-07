@@ -1,0 +1,42 @@
+{
+  "steps": [
+    {
+      "op": "setPolicy",
+      "policy": "open"
+    },
+    {
+      "op": "createOrg",
+      "org": 1,
+      "user": 7
+    },
+    {
+      "op": "createOrg",
+      "org": 2,
+      "user": 8
+    },
+    {
+      "op": "capture",
+      "domain": 9,
+      "org": 1,
+      "enforce": true
+    },
+    {
+      "op": "mayUse",
+      "user": 7,
+      "domain": 9,
+      "method": "magicLink"
+    },
+    {
+      "op": "mayUse",
+      "user": 8,
+      "domain": 9,
+      "method": "magicLink"
+    },
+    {
+      "op": "mayUse",
+      "user": 7,
+      "domain": 9,
+      "method": "password"
+    }
+  ]
+}

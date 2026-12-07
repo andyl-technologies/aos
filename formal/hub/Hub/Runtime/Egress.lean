@@ -40,7 +40,9 @@ request again: `Hub.Iam.Nonce.eager_prune_admits_replay` is that run, and
 `Hub.Runtime.Counterexample.eager_gateway_sends_twice` carries it through
 to two upstream calls. A file-backed table private to one replica is a
 process-local mechanism and is admissible only for a single gateway
-(`Hub.Runtime.Topology`).
+(`Hub.Runtime.Topology`). `Hub.Runtime.EgressRules` makes the margin a
+switch, so that the specified and the eager gateway can be replayed side by
+side.
 
 ## What backs each guard
 

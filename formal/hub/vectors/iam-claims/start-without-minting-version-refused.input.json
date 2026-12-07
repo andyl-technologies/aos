@@ -1,0 +1,31 @@
+{
+  "steps": [
+    {
+      "op": "join",
+      "id": 1,
+      "accepts": [
+        2
+      ]
+    },
+    {
+      "op": "start",
+      "id": 1,
+      "clock": 0
+    },
+    {
+      "op": "learn",
+      "id": 1,
+      "version": 1
+    },
+    {
+      "op": "start",
+      "id": 1,
+      "clock": 0
+    },
+    {
+      "op": "start",
+      "id": 5,
+      "clock": 0
+    }
+  ]
+}

@@ -38,8 +38,11 @@ writers and assigns each to one of the two.
    in flight.
 3. `catalog`: insert the blob row. Only the claim holder can, only for
    placements it wrote under this claim, and only if every child the manifest
-   names is catalogued, active, and present on the same placements. The claim
-   is released in the same transaction.
+   names is catalogued, active, and present on the same placements. The row
+   names at least one placement: a collection run removes a row by deleting
+   its objects, so a row on no placement could never be removed
+   (`Hub.Oci.unplaced_row_is_restored`). The claim is released in the same
+   transaction.
 
 The upload session that drives these steps, its staging objects, its quota,
 and its completion lease are `Hub.Oci.Upload`.
@@ -232,7 +235,7 @@ def collectable (s : State) (run : Run) (now : Nat) (d : Nat) : Bool :=
 * `put`: the claim exists. `latePut`: always; it is the provider acting.
 * `catalog`: unlocked; the claim exists and records a write on every
   placement named; every child is catalogued, active, and recorded on every
-  placement named.
+  placement named; and at least one placement is named.
 * `releaseClaim`: the claim exists.
 * `addRoot`: unlocked; a catalog-owned root names a catalogued digest.
 * `dropRoot`: the root exists.
@@ -263,11 +266,12 @@ def guard (s : State) : Event → Bool
       match s.claims d with
       | some wrote =>
         placed.all (fun p => wrote.any fun w => w.1 == p) &&
-          children.all fun c =>
+          (children.all fun c =>
             match s.blobs c with
             | some child =>
               child.lifecycle == .active && placed.all fun p => child.placed.contains p
-            | none => false
+            | none => false) &&
+          !placed.isEmpty
       | none => false
   | .releaseClaim d => (s.claims d).isSome
   | .addRoot kind _ d => s.unlocked && (!kind.catalogOwned || (s.blobs d).isSome)
@@ -511,6 +515,9 @@ inductive Refusal where
   /-- Catalog: a child is not catalogued, not active, or not on a placement
   the row names. -/
   | childMissing
+  /-- Catalog: the row names no placement. A row recorded on no placement has
+  no object for a collection run to delete, so no run could ever remove it. -/
+  | noPlacement
   /-- A catalog-owned root names a digest that is not catalogued. -/
   | targetMissing
   /-- Drop: there is no such root. -/
@@ -609,7 +616,8 @@ def reason (s : State) : Event → Refusal
       match s.claims d with
       | none => .noClaim
       | some wrote =>
-        if placed.all (fun p => wrote.any fun w => w.1 == p) then .childMissing
+        if placed.isEmpty then .noPlacement
+        else if placed.all (fun p => wrote.any fun w => w.1 == p) then .childMissing
         else .notMaterialized
   | .releaseClaim _ => .noClaim
   | .addRoot _ _ _ => if !s.unlocked then s.heldReason else .targetMissing

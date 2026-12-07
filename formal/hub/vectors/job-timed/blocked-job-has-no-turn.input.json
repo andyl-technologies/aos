@@ -1,0 +1,38 @@
+{
+  "clocks": [
+    {
+      "actor": "w1",
+      "reading": 1000
+    }
+  ],
+  "steps": [
+    {
+      "op": "submit",
+      "id": "a",
+      "payload": "p",
+      "needs": []
+    },
+    {
+      "op": "submit",
+      "id": "b",
+      "payload": "p",
+      "needs": [
+        "a"
+      ]
+    }
+  ],
+  "ask": [
+    {
+      "id": "a",
+      "worker": "w1"
+    },
+    {
+      "id": "b",
+      "worker": "w1"
+    },
+    {
+      "id": "missing",
+      "worker": "w1"
+    }
+  ]
+}

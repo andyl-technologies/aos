@@ -1,0 +1,14 @@
+{"transient": [],
+ "steps":
+ [{"accepted": true},
+  {"accepted": true},
+  {"accepted": true},
+  {"accepted": true},
+  {"accepted": true},
+  {"reason": "noSuchSession", "accepted": false}],
+ "snapshots": 1,
+ "rows": [],
+ "log": [],
+ "issued": 0,
+ "epoch": 0,
+ "applied": 0}

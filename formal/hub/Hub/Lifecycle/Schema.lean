@@ -102,6 +102,20 @@ check fails it stops serving and abandons open work. It begins work only
 within `Timing.interval` of its last successful check, by its own monotonic
 clock; no clock is shared.
 
+## Continued elsewhere
+
+Three matters this module leaves open are specified in their own modules.
+`Hub.Lifecycle.Registration` separates the two ways a registration ends
+(eviction by an operator, and lapse on the registry's clock), gives a
+transaction a deadline, and makes the step that raises the floor wait, so
+that the commit guard here never has to abort open work;
+`Hub.Lifecycle.Fleet` runs that machine and this one as one.
+`Hub.Lifecycle.Ledger` records migration progress per statement, for an
+engine whose schema statements commit one at a time: it does not need the
+assumption made here that every statement is safe to replay, and it resumes
+an interrupted initialization. `Hub.Lifecycle.Backup` says which schema
+generations of a backup a binary can restore.
+
 ## Theorems
 
 * `State.put_same`, `State.put_other`: what a lookup returns after one
@@ -404,7 +418,8 @@ def State.put (s : State) (r : Nat) (x : Replica) : State :=
   { s with replicas := fun j => if j = r then x else s.replicas j }
 
 /-- The replica just written is the one read back. -/
-@[simp] theorem State.put_same (s : State) (r : Nat) (x : Replica) : (s.put r x).replicas r = x := by
+@[simp] theorem State.put_same (s : State) (r : Nat) (x : Replica) :
+    (s.put r x).replicas r = x := by
   simp [State.put]
 
 /-- Writing one replica leaves the others alone. -/
@@ -647,7 +662,8 @@ def check (cat : Catalogue) (tm : Timing) (s : State) : Event → Option Refusal
          (decide ((s.replicas r).cursor = cat.length (w.generation + 1)), .scriptIncomplete)]
   | .register r _ =>
     match s.row with
-    | none => firstFailure [(decide ((s.replicas r).phase ≠ .down), .notRunning), (false, .noSchema)]
+    | none =>
+      firstFailure [(decide ((s.replicas r).phase ≠ .down), .notRunning), (false, .noSchema)]
     | some w =>
       firstFailure
         [(decide ((s.replicas r).phase ≠ .down), .notRunning),

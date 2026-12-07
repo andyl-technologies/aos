@@ -1,0 +1,10 @@
+{"written": [],
+ "steps":
+ [{"reason": "base:noSuchSnapshot", "accepted": false},
+  {"reason": "base:notReconciling", "accepted": false},
+  {"reason": "base:noSuchDeployment", "accepted": false}],
+ "receipts": [],
+ "incarnation": 0,
+ "handled": [],
+ "granted": [],
+ "executions": []}

@@ -1,0 +1,11 @@
+{
+  "selector": {
+    "channel_targets": {
+      "all": true
+    },
+    "recent_releases": {
+      "count": 100,
+      "include_prereleases": true
+    }
+  }
+}

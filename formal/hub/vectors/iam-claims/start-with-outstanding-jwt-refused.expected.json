@@ -1,0 +1,13 @@
+{"steps":
+ [{"accepted": true},
+  {"accepted": true},
+  {"accepted": true},
+  {"accepted": true},
+  {"reason": "outstanding", "accepted": false},
+  {"read": null},
+  {"accepted": true}],
+ "replicas":
+ [{"serving": true, "id": 0, "clock": 0, "accepts": [2, 1]},
+  {"serving": true, "id": 1, "clock": 3706, "accepts": [2]}],
+ "minting": 2,
+ "minted": [{"version": 1, "expires": 3700, "claims": 7}]}

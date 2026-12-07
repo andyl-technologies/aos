@@ -1,0 +1,74 @@
+{
+ "plan": {
+  "baseline": 4,
+  "target": 5,
+  "lengths": [
+   {
+    "generation": 5,
+    "length": 2
+   }
+  ]
+ },
+ "steps": [
+  {
+   "op": "acquire",
+   "session": 1
+  },
+  {
+   "op": "createLedger",
+   "session": 1
+  },
+  {
+   "op": "insertRow",
+   "session": 1
+  },
+  {
+   "op": "start",
+   "session": 1
+  },
+  {
+   "op": "execute",
+   "session": 1
+  },
+  {
+   "op": "record",
+   "session": 1
+  },
+  {
+   "op": "execute",
+   "session": 1
+  },
+  {
+   "op": "record",
+   "session": 1
+  },
+  {
+   "op": "crash",
+   "session": 1
+  },
+  {
+   "op": "acquire",
+   "session": 2
+  },
+  {
+   "op": "start",
+   "session": 2
+  },
+  {
+   "op": "execute",
+   "session": 2
+  },
+  {
+   "op": "record",
+   "session": 2
+  },
+  {
+   "op": "finish",
+   "session": 2
+  },
+  {
+   "op": "finish",
+   "session": 2
+  }
+ ]
+}

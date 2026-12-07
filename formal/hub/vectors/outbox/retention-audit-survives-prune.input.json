@@ -1,0 +1,56 @@
+{
+ "steps": [],
+ "retention": {
+  "steps": [
+   {
+    "op": "commit",
+    "discipline": "inline",
+    "now": 0
+   },
+   {
+    "op": "commit",
+    "discipline": "derived",
+    "now": 1
+   },
+   {
+    "op": "materialize",
+    "id": 0,
+    "now": 2,
+    "webhooks": []
+   },
+   {
+    "op": "materialize",
+    "id": 1,
+    "now": 3,
+    "webhooks": [
+     "hook-1"
+    ]
+   },
+   {
+    "op": "finish",
+    "webhook": "hook-1",
+    "id": 1,
+    "outcome": "delivered"
+   },
+   {
+    "op": "prune",
+    "id": 0,
+    "now": 12
+   },
+   {
+    "op": "prune",
+    "id": 1,
+    "now": 12
+   },
+   {
+    "op": "prune",
+    "id": 1,
+    "now": 13
+   }
+  ],
+  "timing": {
+   "retention": 10,
+   "resolvedRetention": 20
+  }
+ }
+}

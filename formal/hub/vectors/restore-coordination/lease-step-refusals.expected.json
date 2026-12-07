@@ -1,0 +1,13 @@
+{"steps":
+ [{"reason": "tokenNotNext", "accepted": false},
+  {"accepted": true},
+  {"reason": "held", "accepted": false},
+  {"reason": "notHolding", "accepted": false},
+  {"accepted": true},
+  {"accepted": true},
+  {"reason": "notHolding", "accepted": false}],
+ "resource": 0,
+ "log": [],
+ "holder": null,
+ "grants": [{"token": 1, "generation": 1, "actor": 1}],
+ "generation": 1}

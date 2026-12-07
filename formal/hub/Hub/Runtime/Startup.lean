@@ -20,8 +20,9 @@ A native process opens its listener only after two checks, in this order.
 `pair` is the startup instance of the general rule in
 `Hub.Lifecycle.Versions`: a capability the peer did not advertise is never
 assumed (`negotiate`), and an operation is issued only at a version both
-sides speak. That module covers per-operation negotiation and rolling
-upgrades; this one covers only the readiness gate.
+sides speak. `Hub.Runtime.Negotiation` proves that correspondence
+(`pair_is_negotiation`) and covers per-plan negotiation and rolling
+upgrades; this module covers only the readiness gate.
 
 The check is made once per process start. A Worker redeployed afterwards is
 caught by per-operation negotiation, not by this gate.

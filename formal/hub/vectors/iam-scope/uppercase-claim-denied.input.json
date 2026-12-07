@@ -1,0 +1,26 @@
+{
+  "keys": [],
+  "check": {
+    "permission": "publish",
+    "target": "org:0000000000000000000000000000000a",
+    "ancestors": [
+      "org:0000000000000000000000000000000a",
+      "instance"
+    ],
+    "perms": [
+      "publish",
+      "read"
+    ],
+    "stored": [
+      "publish",
+      "read"
+    ],
+    "grants": [
+      {
+        "scope": "org:0000000000000000000000000000000a",
+        "role": "owner"
+      }
+    ],
+    "claim": "org:0000000000000000000000000000000A"
+  }
+}

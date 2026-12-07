@@ -1,0 +1,12 @@
+{"used": [5, 2, 1],
+ "steps":
+ [{"reason": "ceilingReached", "accepted": false},
+  {"accepted": true},
+  {"accepted": true},
+  {"accepted": true},
+  {"accepted": true},
+  {"reason": "ceilingReached", "accepted": false},
+  {"accepted": true},
+  {"accepted": true}],
+ "counter": 5,
+ "ceiling": 8}

@@ -1,0 +1,148 @@
+{
+ "placements": [
+  1,
+  2
+ ],
+ "steps": [
+  {
+   "op": "catchBegin",
+   "placement": 2
+  },
+  {
+   "op": "copyObject",
+   "placement": 2,
+   "object": 7
+  },
+  {
+   "op": "create",
+   "id": 1,
+   "parent": null,
+   "required": [
+    1
+   ],
+   "now": 0
+  },
+  {
+   "op": "declare",
+   "id": 1,
+   "object": 7
+  },
+  {
+   "op": "present",
+   "id": 1,
+   "placement": 1,
+   "object": 7
+  },
+  {
+   "op": "openPointers",
+   "id": 1,
+   "now": 0
+  },
+  {
+   "op": "beginAdvance",
+   "id": 1,
+   "token": 1,
+   "placement": 1
+  },
+  {
+   "op": "dispatch",
+   "id": 1,
+   "token": 1,
+   "placement": 1
+  },
+  {
+   "op": "land",
+   "placement": 1
+  },
+  {
+   "op": "settle",
+   "placement": 1
+  },
+  {
+   "op": "finalize",
+   "id": 1,
+   "token": 1,
+   "placement": 1
+  },
+  {
+   "op": "commit",
+   "id": 1,
+   "token": 1
+  },
+  {
+   "op": "copyObject",
+   "placement": 2,
+   "object": 9
+  },
+  {
+   "op": "copyObject",
+   "placement": 5,
+   "object": 7
+  },
+  {
+   "op": "catchBegin",
+   "placement": 5
+  },
+  {
+   "op": "catchBegin",
+   "placement": 1
+  },
+  {
+   "op": "catchDispatch",
+   "placement": 2
+  },
+  {
+   "op": "catchFinish",
+   "placement": 2
+  },
+  {
+   "op": "catchAbort",
+   "placement": 2
+  },
+  {
+   "op": "catchLand",
+   "placement": 2
+  },
+  {
+   "op": "catchLose",
+   "placement": 2
+  },
+  {
+   "op": "catchSettle",
+   "placement": 2
+  },
+  {
+   "op": "copyObject",
+   "placement": 2,
+   "object": 7
+  },
+  {
+   "op": "catchBegin",
+   "placement": 2
+  },
+  {
+   "op": "catchBegin",
+   "placement": 2
+  },
+  {
+   "op": "catchDispatch",
+   "placement": 2
+  },
+  {
+   "op": "catchDispatch",
+   "placement": 2
+  },
+  {
+   "op": "catchFinish",
+   "placement": 2
+  },
+  {
+   "op": "catchAbort",
+   "placement": 2
+  },
+  {
+   "op": "catchSettle",
+   "placement": 2
+  }
+ ]
+}

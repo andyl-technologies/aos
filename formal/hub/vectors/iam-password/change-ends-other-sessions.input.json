@@ -1,0 +1,41 @@
+{
+  "steps": [
+    {
+      "op": "reset",
+      "password": 42
+    },
+    {
+      "op": "recover"
+    },
+    {
+      "op": "recover"
+    },
+    {
+      "op": "recover"
+    },
+    {
+      "op": "change",
+      "session": 2,
+      "old": 42,
+      "new": 43
+    },
+    {
+      "op": "reserve",
+      "clock": 1
+    },
+    {
+      "op": "finish",
+      "ticket": 2,
+      "guess": 42
+    },
+    {
+      "op": "reserve",
+      "clock": 2
+    },
+    {
+      "op": "finish",
+      "ticket": 2,
+      "guess": 43
+    }
+  ]
+}

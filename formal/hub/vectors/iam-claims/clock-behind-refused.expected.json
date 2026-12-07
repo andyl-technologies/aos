@@ -1,0 +1,11 @@
+{"steps":
+ [{"accepted": true},
+  {"accepted": true},
+  {"accepted": true},
+  {"reason": "clockBehind", "accepted": false},
+  {"accepted": true},
+  {"reason": "clockBehind", "accepted": false},
+  {"accepted": true}],
+ "replicas": [{"serving": true, "id": 0, "clock": 60, "accepts": [2]}],
+ "minting": 2,
+ "minted": []}

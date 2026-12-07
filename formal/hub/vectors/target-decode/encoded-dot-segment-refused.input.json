@@ -1,0 +1,17 @@
+{
+  "target": "/pkgs/%2e%2e/secret",
+  "routes": [
+    {
+      "id": 1,
+      "base_path": "/"
+    },
+    {
+      "id": 2,
+      "base_path": "/pkgs"
+    },
+    {
+      "id": 3,
+      "base_path": "/café"
+    }
+  ]
+}

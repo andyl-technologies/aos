@@ -1,0 +1,21 @@
+{"catalogue":
+ {"steps":
+  [{"accepted": true},
+   {"accepted": true},
+   {"reason": "lastRestorable", "accepted": false},
+   {"accepted": true},
+   {"reason": "lastRestorable", "accepted": false},
+   {"accepted": true},
+   {"accepted": true},
+   {"reason": "retained", "accepted": false},
+   {"reason": "archiveExists", "accepted": false}],
+  "release": {"oldest": 0, "newest": 3},
+  "generation": 3,
+  "covered": true,
+  "archives":
+  [{"verified": true,
+    "takenAt": 604800,
+    "restorable": true,
+    "id": 2,
+    "generation": 3}]},
+ "archives": []}

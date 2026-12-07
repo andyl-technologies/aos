@@ -1,0 +1,21 @@
+{"transient": [],
+ "steps":
+ [{"accepted": true},
+  {"accepted": true},
+  {"accepted": true},
+  {"accepted": true},
+  {"accepted": true},
+  {"accepted": true},
+  {"accepted": true},
+  {"accepted": true},
+  {"accepts": false},
+  {"accepts": true}],
+ "snapshots": 1,
+ "rows":
+ [{"owner": 1, "kind": "principal", "id": 1},
+  {"owner": 1, "kind": "credential", "id": 2},
+  {"owner": 1, "kind": "credential", "id": 4}],
+ "log": [3],
+ "issued": 4,
+ "epoch": 1,
+ "applied": 1}

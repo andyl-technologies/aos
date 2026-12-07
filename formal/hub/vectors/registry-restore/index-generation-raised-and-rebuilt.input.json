@@ -1,0 +1,81 @@
+{
+ "placements": [
+  1
+ ],
+ "writer": {
+  "placement": 1,
+  "spec": 0,
+  "binding": 0
+ },
+ "steps": [
+  {
+   "row": "index",
+   "op": "install",
+   "base": 0,
+   "candidate": {
+    "source": 0,
+    "content": 7,
+    "roster": 1,
+    "rosterChained": true,
+    "tagsVerified": true
+   }
+  },
+  {
+   "op": "capture"
+  },
+  {
+   "row": "index",
+   "op": "install",
+   "base": 1,
+   "candidate": {
+    "source": 0,
+    "content": 8,
+    "roster": 1,
+    "rosterChained": true,
+    "tagsVerified": true
+   }
+  },
+  {
+   "op": "restore"
+  },
+  {
+   "op": "reconcile"
+  },
+  {
+   "op": "attest",
+   "release": 3,
+   "incarnation": 1
+  },
+  {
+   "row": "index",
+   "op": "install",
+   "base": 1,
+   "candidate": {
+    "source": 0,
+    "content": 9,
+    "roster": 1,
+    "rosterChained": true,
+    "tagsVerified": true
+   },
+   "incarnation": 1
+  },
+  {
+   "row": "index",
+   "op": "install",
+   "base": 2,
+   "candidate": {
+    "source": 0,
+    "content": 9,
+    "roster": 1,
+    "rosterChained": true,
+    "tagsVerified": true
+   },
+   "incarnation": 1
+  },
+  {
+   "op": "attest",
+   "release": 3,
+   "incarnation": 1
+  }
+ ]
+}

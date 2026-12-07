@@ -1,0 +1,63 @@
+{
+ "pattern": "epoch",
+ "resource": [
+  1
+ ],
+ "steps": [
+  {
+   "op": "mutate",
+   "add": true,
+   "object": 2,
+   "expect": null
+  },
+  {
+   "op": "mutate",
+   "add": true,
+   "object": 3,
+   "expect": 0
+  },
+  {
+   "op": "restore",
+   "resource": [
+    1
+   ],
+   "epoch": 0,
+   "floor": 0
+  },
+  {
+   "op": "mutate",
+   "add": true,
+   "object": 3,
+   "expect": 1
+  },
+  {
+   "op": "restore",
+   "resource": [
+    1
+   ],
+   "epoch": 0,
+   "floor": 2
+  },
+  {
+   "op": "mutate",
+   "add": true,
+   "object": 4,
+   "expect": 2
+  },
+  {
+   "op": "mutate",
+   "add": true,
+   "object": 4,
+   "expect": 3
+  },
+  {
+   "op": "apply",
+   "collector": 0
+  },
+  {
+   "op": "plan",
+   "collector": 0,
+   "object": 9
+  }
+ ]
+}

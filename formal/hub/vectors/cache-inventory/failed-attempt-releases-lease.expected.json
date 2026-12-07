@@ -51,6 +51,7 @@
  "object_deletion_leaks": [],
  "inventory":
  {"inventory_generation": 1, "building": null, "attempts_begun": 2},
+ "held": 0,
  "epoch": 3,
  "cache_write_tickets":
  [{"written": true,

@@ -1,0 +1,41 @@
+{
+  "steps": [
+    {
+      "op": "learn",
+      "id": 0,
+      "version": 2
+    },
+    {
+      "op": "mint",
+      "claims": 7,
+      "clock": 100
+    },
+    {
+      "op": "setMinting",
+      "version": 2
+    },
+    {
+      "op": "join",
+      "id": 1,
+      "accepts": [
+        2
+      ]
+    },
+    {
+      "op": "start",
+      "id": 1,
+      "clock": 200
+    },
+    {
+      "op": "read",
+      "replica": 1,
+      "version": 1,
+      "claims": 7
+    },
+    {
+      "op": "start",
+      "id": 1,
+      "clock": 3706
+    }
+  ]
+}

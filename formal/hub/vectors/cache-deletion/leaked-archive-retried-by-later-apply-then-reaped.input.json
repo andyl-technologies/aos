@@ -1,0 +1,327 @@
+{
+ "timing": {
+  "unreferencedGrace": 10,
+  "planTtl": 100,
+  "tombstoneRetention": 100,
+  "planRetention": 50,
+  "job": {
+   "lease": 30,
+   "backoffBase": 5,
+   "backoffCap": 60,
+   "retention": 50
+  }
+ },
+ "hashes": [
+  3
+ ],
+ "steps": [
+  {
+   "op": "ticketBegin",
+   "id": 1,
+   "key": {
+    "kind": "nar",
+    "nar": 3
+   },
+   "placement": "primary",
+   "size": 100,
+   "now": 1
+  },
+  {
+   "op": "upload",
+   "id": 1,
+   "etag": 503
+  },
+  {
+   "op": "ticketComplete",
+   "id": 1,
+   "now": 2
+  },
+  {
+   "op": "ticketBegin",
+   "id": 2,
+   "key": {
+    "kind": "narinfo",
+    "hash": 3
+   },
+   "placement": "primary",
+   "size": 10,
+   "now": 3
+  },
+  {
+   "op": "upload",
+   "id": 2,
+   "etag": 103
+  },
+  {
+   "op": "ticketComplete",
+   "id": 2,
+   "now": 4
+  },
+  {
+   "op": "inventoryBegin",
+   "now": 50
+  },
+  {
+   "op": "inventoryScan",
+   "token": 1,
+   "placement": "primary"
+  },
+  {
+   "op": "inventoryScan",
+   "token": 1,
+   "placement": "replica"
+  },
+  {
+   "op": "inventoryPublish",
+   "token": 1,
+   "now": 55
+  },
+  {
+   "op": "markBegin",
+   "id": 1,
+   "now": 100
+  },
+  {
+   "op": "markComplete",
+   "id": 1,
+   "marks": [],
+   "errors": []
+  },
+  {
+   "op": "planCreate",
+   "id": 1,
+   "candidates": [
+    {
+     "hash": 3,
+     "version": 1,
+     "since": 100
+    }
+   ],
+   "now": 110
+  },
+  {
+   "op": "acknowledge",
+   "plan": 1,
+   "now": 111
+  },
+  {
+   "op": "markBegin",
+   "id": 2,
+   "now": 120
+  },
+  {
+   "op": "markComplete",
+   "id": 2,
+   "marks": [],
+   "errors": []
+  },
+  {
+   "op": "planCreate",
+   "id": 2,
+   "candidates": [
+    {
+     "hash": 3,
+     "version": 1,
+     "since": 100
+    }
+   ],
+   "now": 121
+  },
+  {
+   "op": "gcApply",
+   "plan": 2,
+   "now": 122
+  },
+  {
+   "op": "job",
+   "event": {
+    "op": "claim",
+    "id": {
+     "placement": "primary",
+     "key": {
+      "kind": "narinfo",
+      "hash": 3
+     },
+     "epoch": 4
+    },
+    "worker": 1,
+    "now": 200
+   }
+  },
+  {
+   "op": "land",
+   "id": {
+    "placement": "primary",
+    "key": {
+     "kind": "narinfo",
+     "hash": 3
+    },
+    "epoch": 4
+   },
+   "attempt": 0
+  },
+  {
+   "op": "job",
+   "event": {
+    "op": "abandon",
+    "id": {
+     "placement": "primary",
+     "key": {
+      "kind": "narinfo",
+      "hash": 3
+     },
+     "epoch": 4
+    },
+    "now": 201
+   }
+  },
+  {
+   "op": "job",
+   "event": {
+    "op": "cascade",
+    "id": {
+     "placement": "primary",
+     "key": {
+      "kind": "nar",
+      "nar": 3
+     },
+     "epoch": 4
+    },
+    "now": 202
+   }
+  },
+  {
+   "op": "close",
+   "id": {
+    "placement": "primary",
+    "key": {
+     "kind": "narinfo",
+     "hash": 3
+    },
+    "epoch": 4
+   },
+   "attempt": 0
+  },
+  {
+   "op": "inventoryBegin",
+   "now": 300
+  },
+  {
+   "op": "inventoryScan",
+   "token": 2,
+   "placement": "primary"
+  },
+  {
+   "op": "inventoryScan",
+   "token": 2,
+   "placement": "replica"
+  },
+  {
+   "op": "inventoryPublish",
+   "token": 2,
+   "now": 305
+  },
+  {
+   "op": "reap",
+   "hash": 3,
+   "now": 400
+  },
+  {
+   "op": "markBegin",
+   "id": 3,
+   "now": 400
+  },
+  {
+   "op": "markComplete",
+   "id": 3,
+   "marks": [],
+   "errors": []
+  },
+  {
+   "op": "planCreate",
+   "id": 3,
+   "candidates": [],
+   "now": 401
+  },
+  {
+   "op": "gcApply",
+   "plan": 3,
+   "now": 402
+  },
+  {
+   "op": "job",
+   "event": {
+    "op": "claim",
+    "id": {
+     "placement": "primary",
+     "key": {
+      "kind": "nar",
+      "nar": 3
+     },
+     "epoch": 6
+    },
+    "worker": 2,
+    "now": 410
+   }
+  },
+  {
+   "op": "land",
+   "id": {
+    "placement": "primary",
+    "key": {
+     "kind": "nar",
+     "nar": 3
+    },
+    "epoch": 6
+   },
+   "attempt": 0
+  },
+  {
+   "op": "respond",
+   "id": {
+    "placement": "primary",
+    "key": {
+     "kind": "nar",
+     "nar": 3
+    },
+    "epoch": 6
+   },
+   "claim": 1,
+   "answer": "deleted"
+  },
+  {
+   "op": "job",
+   "event": {
+    "op": "complete",
+    "id": {
+     "placement": "primary",
+     "key": {
+      "kind": "nar",
+      "nar": 3
+     },
+     "epoch": 6
+    },
+    "claim": 1,
+    "result": "deleted",
+    "now": 411
+   }
+  },
+  {
+   "op": "close",
+   "id": {
+    "placement": "primary",
+    "key": {
+     "kind": "nar",
+     "nar": 3
+    },
+    "epoch": 6
+   },
+   "attempt": 0
+  },
+  {
+   "op": "reap",
+   "hash": 3,
+   "now": 412
+  }
+ ]
+}

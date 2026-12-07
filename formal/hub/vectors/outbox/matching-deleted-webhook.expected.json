@@ -1,0 +1,38 @@
+{"webhooks": [],
+ "webhook_deliveries": [],
+ "topology_event_outbox": [],
+ "steps": [],
+ "matching":
+ {"webhook_subscriptions":
+  [{"webhook": "hook-1",
+    "since_seq": 0,
+    "scope": ["acme"],
+    "id": 1,
+    "events": [],
+    "closed_seq": 1},
+   {"webhook": "hook-2",
+    "since_seq": 0,
+    "scope": ["acme"],
+    "id": 2,
+    "events": [],
+    "closed_seq": null}],
+  "unsettled": [],
+  "steps":
+  [{"accepted": true},
+   {"accepted": true},
+   {"accepted": true},
+   {"accepted": true},
+   {"accepted": true},
+   {"reason": "noSuchEvent", "accepted": false},
+   {"reason": "webhookDeleted", "accepted": false},
+   {"reason": "webhookDeleted", "accepted": false},
+   {"accepted": true},
+   {"accepted": true}],
+  "next_seq": 2,
+  "fanout":
+  [{"webhooks": ["hook-2"], "outbox_event_id": 0},
+   {"webhooks": ["hook-2"], "outbox_event_id": 1}],
+  "deleted_webhooks": ["hook-1"],
+  "answers":
+  [{"receivers": ["hook-1", "hook-2"], "live_receivers": ["hook-2"]}]},
+ "audit_log": []}

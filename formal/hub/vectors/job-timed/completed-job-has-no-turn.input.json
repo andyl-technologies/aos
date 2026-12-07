@@ -1,0 +1,38 @@
+{
+  "clocks": [
+    {
+      "actor": "w1",
+      "reading": 1000
+    }
+  ],
+  "steps": [
+    {
+      "op": "submit",
+      "id": "j",
+      "payload": "p",
+      "needs": []
+    },
+    {
+      "op": "claim",
+      "id": "j",
+      "worker": "w1"
+    },
+    {
+      "op": "elapse",
+      "seconds": 3
+    },
+    {
+      "op": "complete",
+      "id": "j",
+      "claim": 1,
+      "result": "ok",
+      "by": "w1"
+    }
+  ],
+  "ask": [
+    {
+      "id": "j",
+      "worker": "w1"
+    }
+  ]
+}

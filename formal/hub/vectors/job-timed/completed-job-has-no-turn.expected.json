@@ -1,0 +1,28 @@
+{"steps":
+ [{"accepted": true},
+  {"accepted": true},
+  {"accepted": true},
+  {"accepted": true}],
+ "jobs":
+ [{"result": "ok",
+   "request": {"job": "j", "attempt": 0},
+   "reason": null,
+   "phase": "succeeded",
+   "payload": "p",
+   "owner": null,
+   "needs": [],
+   "id": "j",
+   "finished": 1003,
+   "expires": null,
+   "claims": 1,
+   "attempt": 0,
+   "after": null}],
+ "clocks":
+ [{"reading": 1003, "actor": "w1"}, {"reading": 3, "actor": "scheduler"}],
+ "answers":
+ [{"worker": "w1",
+   "turn": null,
+   "reading": 1003,
+   "rank": [34, 0],
+   "id": "j",
+   "claimable": false}]}

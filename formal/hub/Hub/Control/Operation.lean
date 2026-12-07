@@ -108,6 +108,8 @@ unique keys.
   successor.
 * `can_cancel`, `claimable_can_succeed`, `running_can_exit`,
   `terminal_can_be_pruned`: every operation has an exit.
+* `work_cannot_submit_or_abandon`: a controller step can neither create nor
+  cancel an operation; those have their own keyed steps.
 -/
 
 namespace Hub.Control.Operation
@@ -808,5 +810,19 @@ theorem terminal_can_be_pruned {s : State κ ω ι} (inv : Inv tm s)
   have isJ : j' = j := Job.unique_row inv.rows.ids_unique hj'.1 hj same
   subst isJ
   simp [can] at hj'
+
+/-! ## What a controller cannot do through its own steps -/
+
+omit [DecidableEq κ] [DecidableEq ι] in
+/-- Creating and cancelling an operation are not controller steps. A raw job
+submit or abandon presented as controller work is refused in every state, so
+an operation is only ever created by `submit` or `retry` under the next id,
+and only ever cancelled by `cancel` under an idempotency key that records
+it. -/
+theorem work_cannot_submit_or_abandon (tm : Job.Timing) (s : State κ ω ι) (id : Nat) :
+    (∀ now, ¬ Allowed tm s (.work (.abandon id now))) ∧
+      ∀ payload needs, ¬ Allowed tm s (.work (.submit id payload needs)) :=
+  ⟨fun _ allowed => by simp [Allowed, workerStep] at allowed,
+    fun _ _ allowed => by simp [Allowed, workerStep] at allowed⟩
 
 end Hub.Control.Operation

@@ -32,7 +32,10 @@ current one, one read before a restore, a retry, a forgery by a restored
 database), and `acknowledge` and `adopt` carry any watermark the ledger ever
 had (a fresh one, or one that went stale in transit). A crash between any two
 steps is therefore just a run in which the later step happens later or never.
-The theorems hold for every such run.
+The theorems hold for every such run. `Hub.Authority.Control` is the same
+system with the issuer added and with the specified restriction that an
+acknowledged or adopted watermark is freshly read; everything proved here of
+arbitrary watermarks holds there too.
 
 **Restore.** `Event.restore` replaces the database's admission rows by an
 earlier image. The ledger is untouched. Three things follow, and they are the

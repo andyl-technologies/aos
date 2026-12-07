@@ -1,0 +1,44 @@
+{
+ "channel": [
+  {
+   "op": "attest",
+   "release": 3
+  },
+  {
+   "op": "attest",
+   "release": 5
+  },
+  {
+   "op": "attest",
+   "release": 7
+  },
+  {
+   "op": "advance",
+   "source": "projection",
+   "expected": 0,
+   "target": 5
+  },
+  {
+   "op": "advance",
+   "source": "projection",
+   "expected": 1,
+   "target": 3
+  },
+  {
+   "op": "forget",
+   "release": 3
+  },
+  {
+   "op": "advance",
+   "source": "projection",
+   "expected": 1,
+   "target": 3
+  },
+  {
+   "op": "advance",
+   "source": "ledger",
+   "expected": 1,
+   "target": 7
+  }
+ ]
+}

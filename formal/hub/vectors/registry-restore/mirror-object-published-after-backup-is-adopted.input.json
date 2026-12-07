@@ -1,0 +1,63 @@
+{
+ "placements": [
+  1
+ ],
+ "writer": {
+  "placement": 1,
+  "spec": 0,
+  "binding": 0
+ },
+ "steps": [
+  {
+   "row": "mirror",
+   "op": "acquire",
+   "now": 0
+  },
+  {
+   "row": "mirror",
+   "op": "admit",
+   "token": 1
+  },
+  {
+   "row": "mirror",
+   "op": "stage",
+   "token": 1
+  },
+  {
+   "op": "capture"
+  },
+  {
+   "row": "mirror",
+   "op": "publish",
+   "token": 1
+  },
+  {
+   "row": "mirror",
+   "op": "commit",
+   "token": 1
+  },
+  {
+   "op": "restore"
+  },
+  {
+   "op": "reconcile"
+  },
+  {
+   "row": "mirror",
+   "op": "commit",
+   "token": 1
+  },
+  {
+   "row": "mirror",
+   "op": "commit",
+   "token": 1,
+   "incarnation": 1
+  },
+  {
+   "row": "mirror",
+   "op": "retire",
+   "token": 1,
+   "incarnation": 1
+  }
+ ]
+}

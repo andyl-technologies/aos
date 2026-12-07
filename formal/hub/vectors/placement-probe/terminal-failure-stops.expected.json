@@ -1,0 +1,4 @@
+{"status": 502,
+ "reason": "origin_refused",
+ "candidates": [1, 2],
+ "answer": "failure"}

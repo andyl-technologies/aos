@@ -1,0 +1,54 @@
+{
+ "steps": [
+  {
+   "op": "boot",
+   "generation": 1,
+   "replica": 1
+  },
+  {
+   "op": "heartbeat",
+   "replica": 1,
+   "sent": 0,
+   "now": 0,
+   "ack": true
+  },
+  {
+   "op": "begin",
+   "now": 0,
+   "replica": 1
+  },
+  {
+   "op": "elapse",
+   "seconds": 30
+  },
+  {
+   "op": "commit",
+   "now": 30,
+   "replica": 1
+  },
+  {
+   "op": "commit",
+   "now": 29,
+   "replica": 1
+  },
+  {
+   "op": "abort",
+   "replica": 1
+  },
+  {
+   "op": "begin",
+   "now": 30,
+   "replica": 1
+  },
+  {
+   "op": "commit",
+   "now": 40,
+   "replica": 1
+  },
+  {
+   "op": "commit",
+   "now": 32,
+   "replica": 1
+  }
+ ]
+}

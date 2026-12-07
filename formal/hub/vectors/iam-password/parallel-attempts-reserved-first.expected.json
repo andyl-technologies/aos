@@ -1,0 +1,19 @@
+{"steps":
+ [{"accepted": true},
+  {"accepted": true},
+  {"accepted": true},
+  {"reason": "locked", "accepted": false},
+  {"accepted": true},
+  {"accepted": true},
+  {"reason": "noSuchTicket", "accepted": false}],
+ "account":
+ {"tickets": [],
+  "sessions": [],
+  "salt": 1,
+  "resets": 1,
+  "reserved": 2,
+  "lastAttempt": 1,
+  "generation": 1,
+  "failures": 2,
+  "evaluated": 2,
+  "digest": 1042}}

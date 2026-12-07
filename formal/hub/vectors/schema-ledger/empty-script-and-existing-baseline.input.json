@@ -1,0 +1,41 @@
+{
+ "plan": {
+  "baseline": 3,
+  "target": 4,
+  "lengths": []
+ },
+ "steps": [
+  {
+   "op": "acquire",
+   "session": 1
+  },
+  {
+   "op": "createLedger",
+   "session": 1
+  },
+  {
+   "op": "insertRow",
+   "session": 1
+  },
+  {
+   "op": "start",
+   "session": 1
+  },
+  {
+   "op": "execute",
+   "session": 1
+  },
+  {
+   "op": "finish",
+   "session": 1
+  },
+  {
+   "op": "start",
+   "session": 1
+  },
+  {
+   "op": "release",
+   "session": 1
+  }
+ ]
+}

@@ -1,0 +1,22 @@
+{"steps": [
+  {"op": "createBegin"},
+  {"op": "createLand"},
+  {"op": "createFinish"},
+  {"op": "grant", "part": 1, "checksum": 7, "jnow": 0},
+  {"op": "partLand", "content": {"digest": 7, "size": 100}},
+  {"op": "sweepBegin", "jnow": 9999},
+  {"op": "abort"},
+  {"op": "sweepBegin", "jnow": 9999},
+  {"op": "recordLeak", "size": 100},
+  {"op": "cleanBegin", "jnow": 0},
+  {"op": "finish"},
+  {"op": "sweepBegin", "jnow": 0},
+  {"op": "sweepFinish"},
+  {"op": "tick", "elapsed": 606},
+  {"op": "sweepBegin", "jnow": 606},
+  {"op": "sweepGiveUp"},
+  {"op": "sweepFinish"},
+  {"op": "sweepLand"},
+  {"op": "sweepFinish"},
+  {"op": "sweepBegin", "jnow": 606}
+]}

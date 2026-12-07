@@ -1,0 +1,10 @@
+{"document":
+ {"semver": null,
+  "release_tags": ["v1.0.0", "v2.0.0"],
+  "recent_releases": null,
+  "current_catalog": true,
+  "channel_targets": null,
+  "all_releases": false},
+ "canonical_json":
+ "{\"currentCatalog\":true,\"releaseTags\":[\"v1.0.0\",\"v2.0.0\"]}",
+ "canonical": false}

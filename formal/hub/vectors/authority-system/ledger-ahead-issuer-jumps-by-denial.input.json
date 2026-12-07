@@ -1,0 +1,164 @@
+{
+  "steps": [
+    {
+      "op": "decide",
+      "expectedGeneration": 1,
+      "expected": {
+        "state": "blocked",
+        "digest": 0
+      },
+      "decision": {
+        "state": "admitted",
+        "digest": 1
+      }
+    },
+    {
+      "op": "publish",
+      "publication": {
+        "generation": 2,
+        "state": "admitted",
+        "digest": 1,
+        "expectedGeneration": 1,
+        "expected": {
+          "state": "blocked",
+          "digest": 0
+        },
+        "validUntil": 1000,
+        "claims": []
+      }
+    },
+    {
+      "op": "elapse",
+      "seconds": 10
+    },
+    {
+      "op": "issuerPublish",
+      "publication": {
+        "generation": 2,
+        "state": "admitted",
+        "digest": 1,
+        "expectedGeneration": 1,
+        "expected": {
+          "state": "blocked",
+          "digest": 0
+        },
+        "validUntil": 1000,
+        "claims": []
+      },
+      "clock": {
+        "observedAt": 10,
+        "uncertainty": 0
+      }
+    },
+    {
+      "op": "probe"
+    },
+    {
+      "op": "answer",
+      "nonce": 0
+    },
+    {
+      "op": "acknowledge",
+      "nonce": 0,
+      "remote": {
+        "generation": 2,
+        "state": "admitted",
+        "digest": 1
+      }
+    },
+    {
+      "op": "decide",
+      "expectedGeneration": 2,
+      "expected": {
+        "state": "admitted",
+        "digest": 1
+      },
+      "decision": {
+        "state": "blocked",
+        "digest": 2
+      }
+    },
+    {
+      "op": "publish",
+      "publication": {
+        "generation": 3,
+        "state": "blocked",
+        "digest": 2,
+        "expectedGeneration": 2,
+        "expected": {
+          "state": "admitted",
+          "digest": 1
+        },
+        "validUntil": 0,
+        "claims": []
+      }
+    },
+    {
+      "op": "decide",
+      "expectedGeneration": 3,
+      "expected": {
+        "state": "blocked",
+        "digest": 2
+      },
+      "decision": {
+        "state": "blocked",
+        "digest": 4
+      }
+    },
+    {
+      "op": "publish",
+      "publication": {
+        "generation": 4,
+        "state": "blocked",
+        "digest": 4,
+        "expectedGeneration": 3,
+        "expected": {
+          "state": "blocked",
+          "digest": 2
+        },
+        "validUntil": 0,
+        "claims": []
+      }
+    },
+    {
+      "op": "issuerDenyGap",
+      "publication": {
+        "generation": 4,
+        "state": "blocked",
+        "digest": 4,
+        "expectedGeneration": 3,
+        "expected": {
+          "state": "blocked",
+          "digest": 2
+        },
+        "validUntil": 0,
+        "claims": []
+      },
+      "expectedRemote": {
+        "generation": 2,
+        "state": "admitted",
+        "digest": 1
+      },
+      "clock": {
+        "observedAt": 10,
+        "uncertainty": 0
+      }
+    },
+    {
+      "op": "probe"
+    },
+    {
+      "op": "answer",
+      "nonce": 1
+    },
+    {
+      "op": "acknowledge",
+      "nonce": 1,
+      "remote": {
+        "generation": 4,
+        "state": "blocked",
+        "digest": 4
+      }
+    }
+  ]
+}

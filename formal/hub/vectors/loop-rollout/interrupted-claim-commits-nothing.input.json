@@ -1,0 +1,30 @@
+{
+ "workers": [
+  {
+   "worker": "old-1",
+   "version": "v1"
+  },
+  {
+   "worker": "new-1",
+   "version": "v2"
+  }
+ ],
+ "steps": [
+  {
+   "op": "submit",
+   "id": "a",
+   "payload": "a",
+   "needs": []
+  },
+  {
+   "op": "claim",
+   "id": "a",
+   "worker": "old-1",
+   "now": 100
+  },
+  {
+   "op": "crash",
+   "worker": "old-1"
+  }
+ ]
+}

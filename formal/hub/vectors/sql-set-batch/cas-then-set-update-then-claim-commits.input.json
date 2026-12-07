@@ -1,0 +1,78 @@
+{
+ "rows": [
+  {
+   "table": "tickets",
+   "key": "t1",
+   "version": 1,
+   "value": "active"
+  },
+  {
+   "table": "tickets",
+   "key": "t2",
+   "version": 4,
+   "value": "active"
+  },
+  {
+   "table": "tickets",
+   "key": "t3",
+   "version": 2,
+   "value": "done"
+  },
+  {
+   "table": "gc_state",
+   "key": "c1",
+   "version": 5,
+   "value": "idle"
+  }
+ ],
+ "statements": [
+  {
+   "op": "update",
+   "table": "gc_state",
+   "key": "c1",
+   "value": "apply",
+   "when": [
+    {
+     "is": "version",
+     "table": "gc_state",
+     "key": "c1",
+     "version": 5
+    }
+   ],
+   "expect": 1
+  },
+  {
+   "op": "update-where",
+   "table": "tickets",
+   "match": [
+    {
+     "value": "active"
+    },
+    {
+     "keys": [
+      "t1",
+      "t2"
+     ]
+    }
+   ],
+   "when": [
+    {
+     "is": "value",
+     "table": "gc_state",
+     "key": "c1",
+     "value": "apply"
+    }
+   ],
+   "expect": 2,
+   "value": "cancelled"
+  },
+  {
+   "op": "insert",
+   "table": "claims",
+   "key": "p1",
+   "value": "apply",
+   "when": [],
+   "expect": 1
+  }
+ ]
+}

@@ -1,0 +1,6 @@
+{"scheme": "http",
+ "port": 80,
+ "host_kind": "dns",
+ "host": "cache.example.com",
+ "canonical": "http://cache.example.com",
+ "admission": "cleartext_not_acknowledged"}

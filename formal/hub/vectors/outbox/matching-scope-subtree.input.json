@@ -1,0 +1,102 @@
+{
+ "steps": [],
+ "matching": {
+  "steps": [
+   {
+    "op": "subscribe",
+    "id": 1,
+    "webhook": "root-hook",
+    "scope": [],
+    "kinds": []
+   },
+   {
+    "op": "subscribe",
+    "id": 2,
+    "webhook": "acme-hook",
+    "scope": [
+     "acme"
+    ],
+    "kinds": []
+   },
+   {
+    "op": "subscribe",
+    "id": 3,
+    "webhook": "web-hook",
+    "scope": [
+     "acme",
+     "web"
+    ],
+    "kinds": []
+   },
+   {
+    "op": "subscribe",
+    "id": 4,
+    "webhook": "api-hook",
+    "scope": [
+     "acme",
+     "api"
+    ],
+    "kinds": []
+   },
+   {
+    "op": "subscribe",
+    "id": 5,
+    "webhook": "globex-hook",
+    "scope": [
+     "globex"
+    ],
+    "kinds": []
+   },
+   {
+    "op": "commit",
+    "scope": [
+     "acme",
+     "web"
+    ],
+    "kind": "release.published"
+   },
+   {
+    "op": "commit",
+    "scope": [
+     "acme"
+    ],
+    "kind": "project.created"
+   },
+   {
+    "op": "commit",
+    "scope": [
+     "acme",
+     "api",
+     "v2"
+    ],
+    "kind": "release.published"
+   },
+   {
+    "op": "materialize",
+    "seq": 0
+   },
+   {
+    "op": "materialize",
+    "seq": 1
+   },
+   {
+    "op": "materialize",
+    "seq": 2
+   }
+  ],
+  "ask": [
+   {
+    "scope": [
+     "globex"
+    ],
+    "kind": "release.published",
+    "seq": 3
+   },
+   {
+    "scope": [],
+    "kind": "release.published",
+    "seq": 3
+   }
+  ]
+ }
+}

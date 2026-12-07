@@ -1,0 +1,42 @@
+{
+ "pattern": "lease",
+ "steps": [
+  {
+   "op": "acquire",
+   "actor": 1,
+   "now": 0,
+   "token": 5
+  },
+  {
+   "op": "acquire",
+   "actor": 1,
+   "now": 0,
+   "token": 1
+  },
+  {
+   "op": "acquire",
+   "actor": 2,
+   "now": 10,
+   "token": 2
+  },
+  {
+   "op": "write",
+   "actor": 2,
+   "now": 10,
+   "value": 3
+  },
+  {
+   "op": "renew",
+   "actor": 1,
+   "now": 60
+  },
+  {
+   "op": "release",
+   "actor": 1
+  },
+  {
+   "op": "release",
+   "actor": 1
+  }
+ ]
+}

@@ -1,0 +1,6 @@
+{"protocol": {"version": 2, "outcome": "agreed"},
+ "pairing": "ready",
+ "operations":
+ [{"version": 2, "outcome": "agreed", "name": "head"},
+  {"version": 2, "outcome": "agreed", "name": "list_page"}],
+ "console": null}

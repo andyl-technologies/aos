@@ -1,0 +1,20 @@
+{
+ "pattern": "counter",
+ "rules": "unfloored",
+ "steps": [
+  {
+   "op": "reserve",
+   "block": 4
+  },
+  {
+   "op": "bump"
+  },
+  {
+   "op": "restore",
+   "image": 0
+  },
+  {
+   "op": "bump"
+  }
+ ]
+}

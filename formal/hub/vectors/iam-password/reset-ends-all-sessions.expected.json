@@ -1,0 +1,18 @@
+{"steps":
+ [{"accepted": true},
+  {"accepted": true},
+  {"accepted": true},
+  {"accepted": true},
+  {"accepted": true},
+  {"accepted": true}],
+ "account":
+ {"tickets": [],
+  "sessions": [3],
+  "salt": 2,
+  "resets": 5,
+  "reserved": 1,
+  "lastAttempt": 1,
+  "generation": 2,
+  "failures": 0,
+  "evaluated": 1,
+  "digest": 2050}}

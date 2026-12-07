@@ -1,0 +1,14 @@
+{"written": [],
+ "steps":
+ [{"accepted": true},
+  {"accepted": true},
+  {"accepted": true},
+  {"reason": "base:fenced", "accepted": false},
+  {"accepted": true},
+  {"accepted": true},
+  {"accepted": true}],
+ "receipts": [9, 10],
+ "incarnation": 1,
+ "handled": [],
+ "granted": [],
+ "executions": [9, 10]}

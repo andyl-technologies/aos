@@ -1,0 +1,10 @@
+{
+ "guards": [
+  {
+   "transition": "apply",
+   "guard": "plan row exists",
+   "row": "cache_gc_plans",
+   "backing": "stable-fact"
+  }
+ ]
+}

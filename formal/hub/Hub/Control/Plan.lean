@@ -1,4 +1,4 @@
-import Hub.Control.Version
+import Hub.Control.VersionSet
 
 /-!
 # Plan and apply: state and steps
@@ -26,8 +26,10 @@ A plan binds, immutably:
 * the **actor** and the actor's **incarnation** at planning time, so a plan
   made by a deleted and recreated principal cannot be applied by its
   namesake;
-* the **change**: one typed write with the resource version it expects
-  (`Hub.Control.Version.Event`);
+* the **change set**: one or more typed writes, each with the resource
+  version it expects (`Hub.Control.Version.Event`), on distinct resources
+  (`Hub.Control.Version.AllowedAll`). A plan over one resource is a set of
+  one;
 * an **expiry** on the planner's clock;
 * a **confirmation hash**, the digest of the canonical bytes of all of the
   above. The reviewer is shown this hash and apply must present it.
@@ -41,12 +43,13 @@ that plan is returned and nothing else is read or written, whatever has
 since happened to the resource: an exact retry gets the original plan even
 after the plan was applied and the resource it names was changed or deleted
 (`plan_retry_returns_original`). A key that names a plan for a different
-request is refused. Only a new key reads the resource, and then the change
-must be valid against the current version, so a plan is never born stale.
+request is refused. Only a new key reads the resources, and then every
+write of the set must be valid against its resource's current version, so a
+plan is never born stale.
 
 **Apply carries no intent.** The apply request is a plan id, the
-confirmation hash, and an apply idempotency key. The change is loaded from
-the stored plan and executed as stored. Nothing is recomputed from current
+confirmation hash, and an apply idempotency key. The change set is loaded
+from the stored plan and executed as stored. Nothing is recomputed from current
 state, so apply cannot do something the reviewer did not see
 (`Hub.Control.Plan.store_changes_only_as_planned`).
 
@@ -56,10 +59,13 @@ reserve again, which is how a client that crashed after reserving resumes.
 
 **The commit is one transaction, for every kind of plan.** `commit` moves
 `reserved(key)` to `applied(key, result)` by compare-and-swap and, in the
-same checked batch, performs the change against the expected version and
-appends the effect record, which stands for the audit record and the outbox
+same checked batch, performs every write of the change set against its
+expected version and appends the effect record, which stands for the audit record and the outbox
 event of the mutation (`Hub.Control.Outbox`). All of it commits or none of
-it does. Two processes that reserved with the same key and race to commit
+it does: one resource of the set that has moved refuses the whole commit
+(`Hub.Control.Version.stale_member_refuses_all`), and of two plans from the
+same versions that share a resource only the first to commit applies
+(`Hub.Control.Plan.racing_plans_one_winner`). Two processes that reserved with the same key and race to commit
 are serialized by the status comparison: one commits, the other's batch
 affects no row and does nothing. There is no state in which the change has
 happened and the plan does not say so
@@ -152,8 +158,9 @@ structure Body (κ ν α : Type) where
   actor : α
   /-- That principal's incarnation at planning time. -/
   incarnation : Nat
-  /-- The reviewed write, with the resource version it expects. -/
-  change : Version.Event κ ν
+  /-- The reviewed writes, each with the resource version it expects, on
+  distinct resources. -/
+  changes : List (Version.Event κ ν)
   /-- When the plan stops being applicable, on the planner's clock. -/
   expires : Nat
   deriving DecidableEq
@@ -164,9 +171,10 @@ inductive Status (ι : Type) where
   | planned
   /-- Claimed by the apply request with this idempotency key. -/
   | reserved (key : ι)
-  /-- Applied by this key, with the recorded result: the resource's version
-  after the change, or none after a delete. Terminal. -/
-  | applied (key : ι) (result : Option Version.Token)
+  /-- Applied by this key, with the recorded result: for each write of the
+  set, in order, the resource's version after it, or none after a delete.
+  Terminal. -/
+  | applied (key : ι) (result : List (Option Version.Token))
   /-- Recorded as expired without having been applied. Terminal. -/
   | expired
   deriving DecidableEq, Repr
@@ -183,7 +191,7 @@ def Status.appliedBy {ι : Type} [DecidableEq ι] (key : ι) : Status ι → Boo
   | _ => false
 
 /-- The recorded result of an applied plan. -/
-def Status.result {ι : Type} : Status ι → Option (Option Version.Token)
+def Status.result {ι : Type} : Status ι → Option (List (Option Version.Token))
   | .applied _ r => some r
   | _ => none
 
@@ -219,8 +227,8 @@ structure Effect (κ ν α ι : Type) where
   key : ι
   /-- What was applied. -/
   body : Body κ ν α
-  /-- The recorded result. -/
-  result : Option Version.Token
+  /-- The recorded result, one version per write. -/
+  result : List (Option Version.Token)
 
 /-- The control plane's plan state. -/
 structure State (κ ν α ι : Type) where
@@ -252,7 +260,7 @@ the actor's own. -/
 inductive Event (κ ν α ι : Type) where
   /-- A plan request with its idempotency key. A new key stores a plan; a
   repeated key with the same actor and change returns the stored plan. -/
-  | plan (key : ι) (actor : α) (change : Version.Event κ ν) (now : Nat)
+  | plan (key : ι) (actor : α) (changes : List (Version.Event κ ν)) (now : Nat)
   /-- An apply request claims the plan for its idempotency key. -/
   | reserve (plan : Nat) (key : ι) (confirm : Nat) (actor : α) (now : Nat)
   /-- The apply transaction: the change, the plan's `applied` status and
@@ -276,14 +284,14 @@ variable {κ ν α ι : Type} [DecidableEq κ] [DecidableEq ν] [DecidableEq α]
 
 /-- The stored plan a plan request with a used key refers to, when it is the
 same request: same actor, same change. -/
-def original (s : State κ ν α ι) (key : ι) (actor : α) (change : Version.Event κ ν) :
+def original (s : State κ ν α ι) (key : ι) (actor : α) (changes : List (Version.Event κ ν)) :
     Option Nat :=
   match s.requests key with
   | none => none
   | some pid =>
     match s.plans pid with
     | none => none
-    | some p => if p.body.actor = actor ∧ p.body.change = change then some pid else none
+    | some p => if p.body.actor = actor ∧ p.body.changes = changes then some pid else none
 
 /-- The caller presents the plan's hash and is the planning actor. -/
 def Presented (digest : Body κ ν α → Nat) (p : Plan κ ν α ι) (confirm : Nat) (actor : α) : Prop :=
@@ -305,24 +313,24 @@ def prunable (tm : Timing) (now : Nat) (p : Plan κ ν α ι) : Bool :=
 
 /-- When a step may happen.
 
-* `plan`, new key: the actor is permitted and the change is valid against the
-  resource's current version. Repeated key: the stored plan is for the same
-  actor and change.
+* `plan`, new key: the actor is permitted and the change set is separate and
+  every write is valid against its resource's current version. Repeated key:
+  the stored plan is for the same actor and change set.
 * `reserve`: the hash and actor match, the actor is fresh, and the plan is
   `planned`, or already `reserved` by this same key.
 * `commit`: the hash and actor match, and either the plan is `reserved` by
-  this key, the actor is fresh, and the change is valid against the
-  resource's current version; or the plan was already applied by this key.
+  this key, the actor is fresh, and every write of the set is valid against
+  its resource's current version; or the plan was already applied by this key.
 * `expire`: the plan is not terminal and its expiry has passed by the
   reaper's clock.
 * `prune`: the plan is terminal and past its retention.
 * `retire`, `permit`, `crash`: always. -/
 def Allowed (tm : Timing) (digest : Body κ ν α → Nat) (s : State κ ν α ι) :
     Event κ ν α ι → Prop
-  | .plan key actor change _ =>
+  | .plan key actor changes _ =>
     (s.requests key = none ∧ (s.actors actor).permitted = true ∧
-        Version.Allowed s.store change) ∨
-      (original s key actor change).isSome = true
+        Version.AllowedAll s.store changes) ∨
+      (original s key actor changes).isSome = true
   | .reserve pid key confirm actor now =>
     match s.plans pid with
     | none => False
@@ -334,7 +342,7 @@ def Allowed (tm : Timing) (digest : Body κ ν α → Nat) (s : State κ ν α �
     | none => False
     | some p =>
       Presented digest p confirm actor ∧
-        ((p.status = .reserved key ∧ Fresh s p now ∧ Version.Allowed s.store p.body.change) ∨
+        ((p.status = .reserved key ∧ Fresh s p now ∧ Version.AllowedAll s.store p.body.changes) ∨
           p.status.appliedBy key = true)
   | .expire pid now =>
     match s.plans pid with
@@ -358,10 +366,10 @@ instance (tm : Timing) (digest : Body κ ν α → Nat) (s : State κ ν α ι) 
 /-! ## Effects -/
 
 /-- The state after a new plan is stored under the next plan id. -/
-def store (tm : Timing) (s : State κ ν α ι) (key : ι) (actor : α) (change : Version.Event κ ν)
-    (now : Nat) : State κ ν α ι :=
+def store (tm : Timing) (s : State κ ν α ι) (key : ι) (actor : α)
+    (changes : List (Version.Event κ ν)) (now : Nat) : State κ ν α ι :=
   let body : Body κ ν α :=
-    { actor := actor, incarnation := (s.actors actor).incarnation, change := change,
+    { actor := actor, incarnation := (s.actors actor).incarnation, changes := changes,
       expires := now + tm.ttl }
   { s with
     plans := s.plans.set s.next
@@ -370,22 +378,22 @@ def store (tm : Timing) (s : State κ ν α ι) (key : ι) (actor : α) (change 
     requests := s.requests.set key s.next
     issued := s.issued.set s.next body }
 
-/-- The state after the apply transaction commits a reserved plan: the
-change, the status, and the effect record together. -/
+/-- The state after the apply transaction commits a reserved plan: every
+write of the change set, the status, and the effect record together. -/
 def settle (s : State κ ν α ι) (pid : Nat) (p : Plan κ ν α ι) (key : ι) (now : Nat) :
     State κ ν α ι :=
   { s with
-    store := Version.apply s.store p.body.change
+    store := Version.applyAll s.store p.body.changes
     plans := s.plans.set pid
-      { p with status := .applied key (Version.outcome p.body.change), finished := some now }
-    effects := ⟨pid, key, p.body, Version.outcome p.body.change⟩ :: s.effects }
+      { p with status := .applied key (Version.outcomes p.body.changes), finished := some now }
+    effects := ⟨pid, key, p.body, Version.outcomes p.body.changes⟩ :: s.effects }
 
 /-- What a step does. A repeated plan request and a repeated commit change
 nothing. -/
 def apply (tm : Timing) (s : State κ ν α ι) : Event κ ν α ι → State κ ν α ι
-  | .plan key actor change now =>
+  | .plan key actor changes now =>
     match s.requests key with
-    | none => store tm s key actor change now
+    | none => store tm s key actor changes now
     | some _ => s
   | .reserve pid key _ _ _ =>
     match s.plans pid with
@@ -420,13 +428,14 @@ def Step (tm : Timing) (digest : Body κ ν α → Nat) (s t : State κ ν α ι
 
 /-- What a plan request is answered with: the id of the plan it created or
 the stored plan it repeated. -/
-def planAnswer (s : State κ ν α ι) (key : ι) (actor : α) (change : Version.Event κ ν) : Nat :=
-  (original s key actor change).getD s.next
+def planAnswer (s : State κ ν α ι) (key : ι) (actor : α) (changes : List (Version.Event κ ν)) :
+    Nat :=
+  (original s key actor changes).getD s.next
 
 /-- What a commit is answered with after it is accepted: the plan's recorded
 result. -/
 def commitAnswer (tm : Timing) (s : State κ ν α ι) (e : Event κ ν α ι) :
-    Option (Option Version.Token) :=
+    Option (List (Option Version.Token)) :=
   match e with
   | .commit pid _ _ _ _ => ((apply tm s e).plans pid).bind (·.status.result)
   | _ => none
@@ -434,8 +443,8 @@ def commitAnswer (tm : Timing) (s : State κ ν α ι) (e : Event κ ν α ι) :
 omit [DecidableEq ν] in
 /-- A plan request whose key was used changes nothing. -/
 theorem plan_retry_no_effect (tm : Timing) (s : State κ ν α ι) {key : ι} {pid : Nat}
-    (used : s.requests key = some pid) (actor : α) (change : Version.Event κ ν) (now : Nat) :
-    apply tm s (.plan key actor change now) = s := by
+    (used : s.requests key = some pid) (actor : α) (changes : List (Version.Event κ ν))
+    (now : Nat) : apply tm s (.plan key actor changes now) = s := by
   simp [apply, used]
 
 omit [DecidableEq ν] in
@@ -456,8 +465,11 @@ inductive Refusal where
   | keyReused
   /-- Plan: the actor lacks the permission. -/
   | notPermitted
-  /-- Plan or commit: the change is not valid against the resource's current
-  version. -/
+  /-- Plan: the change set names one resource twice or allocates one stable
+  identity twice. -/
+  | overlapping
+  /-- Plan or commit: a write of the set is not valid against its resource's
+  current version; the reason is that of the first such write. -/
   | stale (why : Version.Refusal)
   /-- No plan has this id. -/
   | noSuchPlan
@@ -499,10 +511,11 @@ def staleness (s : State κ ν α ι) (p : Plan κ ν α ι) (now : Nat) : Optio
 
 /-- The reason a refused step is refused: the first condition that fails. -/
 def reason (digest : Body κ ν α → Nat) (s : State κ ν α ι) : Event κ ν α ι → Refusal
-  | .plan key actor change _ =>
+  | .plan key actor changes _ =>
     if s.requests key ≠ none then .keyReused
     else if (s.actors actor).permitted = false then .notPermitted
-    else .stale (Version.reason s.store change)
+    else if Version.separate changes = false then .overlapping
+    else .stale (Version.firstReason s.store changes)
   | .reserve pid key confirm actor now =>
     match s.plans pid with
     | none => .noSuchPlan
@@ -528,7 +541,7 @@ def reason (digest : Body κ ν α → Nat) (s : State κ ν α ι) : Event κ �
         | .applied _ _ => .reservedByOther
         | .reserved k =>
           if k ≠ key then .reservedByOther
-          else (staleness s p now).getD (.stale (Version.reason s.store p.body.change))
+          else (staleness s p now).getD (.stale (Version.firstReason s.store p.body.changes))
   | .expire pid _ =>
     match s.plans pid with
     | none => .noSuchPlan
@@ -589,13 +602,13 @@ inductive Answer where
   | done
   /-- A plan request: the id of the plan created or repeated. -/
   | plan (id : Nat)
-  /-- A commit: the plan's recorded result, the resource's version after the
-  change or none after a delete. -/
-  | result (version : Option Version.Token)
+  /-- A commit: the plan's recorded result, for each write the resource's
+  version after it or none after a delete. -/
+  | result (versions : List (Option Version.Token))
 
 /-- The answer to an accepted step taken from a state. -/
 def answer (tm : Timing) (s : State κ ν α ι) : Event κ ν α ι → Answer
-  | .plan key actor change _ => .plan (planAnswer s key actor change)
+  | .plan key actor changes _ => .plan (planAnswer s key actor changes)
   | .commit pid key confirm actor now =>
     match commitAnswer tm s (.commit pid key confirm actor now) with
     | some result => .result result
@@ -633,8 +646,8 @@ def guards : List GuardDecl :=
       backing := .uniqueKey, row := "topology_plans (actor, plan_kind, request_idempotency_key)" },
     { transition := "plan", guard := "the actor is permitted",
       backing := .lockedRow, row := "principal row, locked by the planning transaction" },
-    { transition := "plan", guard := "the change is valid against the current version",
-      backing := .lockedRow, row := "resource row, locked by the planning transaction" },
+    { transition := "plan", guard := "every write is valid against its resource's current version",
+      backing := .lockedRow, row := "each resource row, locked by the planning transaction" },
     { transition := "reserve", guard := "the plan is planned, or reserved by this key",
       backing := .compareAndSwap, row := "topology_plans.apply_idempotency_key" },
     { transition := "reserve", guard := "the hash, actor, and expiry match",
@@ -647,8 +660,8 @@ def guards : List GuardDecl :=
       backing := .compareAndSwap, row := "topology_plans (immutable columns of the row written)" },
     { transition := "commit", guard := "the actor incarnation is current and permitted",
       backing := .lockedRow, row := "principal row" },
-    { transition := "commit", guard := "the resource is at the expected version",
-      backing := .compareAndSwap, row := "resource (incarnation, revision)" },
+    { transition := "commit", guard := "every resource of the set is at its expected version",
+      backing := .compareAndSwap, row := "each resource (incarnation, revision), one checked batch" },
     { transition := "expire", guard := "the plan is not terminal and past its expiry",
       backing := .compareAndSwap, row := "topology_plans (applied_at, expired_at, expires_at)" },
     { transition := "prune", guard := "the plan is terminal and past its retention",

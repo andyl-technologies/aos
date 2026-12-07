@@ -1,0 +1,28 @@
+{
+ "steps": [
+  {
+   "op": "admit",
+   "token": 0
+  },
+  {
+   "op": "admit",
+   "token": 1
+  },
+  {
+   "op": "abort",
+   "token": 0
+  },
+  {
+   "op": "acquire",
+   "now": 0
+  },
+  {
+   "op": "admit",
+   "token": 0
+  },
+  {
+   "op": "admit",
+   "token": 1
+  }
+ ]
+}

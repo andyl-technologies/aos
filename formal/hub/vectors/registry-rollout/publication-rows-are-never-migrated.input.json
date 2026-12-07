@@ -1,0 +1,107 @@
+{
+ "placements": [
+  1
+ ],
+ "writer": {
+  "placement": 1,
+  "spec": 0,
+  "binding": 0
+ },
+ "formats": [
+  {
+   "kind": "publication",
+   "known": [
+    0,
+    1
+   ],
+   "written": [
+    {
+     "version": 0,
+     "members": [
+      1
+     ]
+    },
+    {
+     "version": 1,
+     "members": [
+      2
+     ]
+    }
+   ],
+   "schemas": [
+    {
+     "release": 1,
+     "version": 0,
+     "required": [
+      1
+     ],
+     "permitted": []
+    },
+    {
+     "release": 2,
+     "version": 0,
+     "required": [
+      1
+     ],
+     "permitted": []
+    },
+    {
+     "release": 2,
+     "version": 1,
+     "required": [
+      2
+     ],
+     "permitted": []
+    },
+    {
+     "release": 3,
+     "version": 1,
+     "required": [
+      2
+     ],
+     "permitted": []
+    }
+   ]
+  }
+ ],
+ "steps": [
+  {
+   "op": "join",
+   "release": 1
+  },
+  {
+   "op": "migrate",
+   "release": 1,
+   "kind": "publication",
+   "version": 0
+  },
+  {
+   "op": "migrate",
+   "release": 1,
+   "kind": "manifest",
+   "version": 0
+  },
+  {
+   "op": "migrate",
+   "release": 9,
+   "kind": "index",
+   "version": 0
+  },
+  {
+   "op": "migrate",
+   "release": 1,
+   "kind": "index",
+   "version": 4
+  },
+  {
+   "op": "retireFormat",
+   "kind": "index",
+   "version": 7
+  },
+  {
+   "op": "retireFormat",
+   "kind": "index",
+   "version": 0
+  }
+ ]
+}

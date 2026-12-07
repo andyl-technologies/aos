@@ -87,6 +87,8 @@ no-op rescan.
 
 namespace Hub.Cache
 
+variable [Placements]
+
 /-- One inventory attempt's private staging area. -/
 structure Build where
   /-- The attempt number, which is also the scanner's owner token. -/

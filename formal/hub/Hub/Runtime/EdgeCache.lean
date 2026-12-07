@@ -69,7 +69,9 @@ marked it for origin-independent delivery (`servable`). It never serves an
 expired entry, and it never authorizes anything new.
 
 A cache is an optimization: `purge` empties it at any time and nothing
-else changes.
+else changes. Targeted purges sent on a publication commit or a route
+change, and what happens when one is lost or late, are in
+`Hub.Runtime.EdgePurge`.
 
 ## What backs each guard
 

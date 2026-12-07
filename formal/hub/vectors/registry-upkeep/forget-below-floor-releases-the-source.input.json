@@ -1,0 +1,240 @@
+{
+ "placements": [
+  1
+ ],
+ "writer": {
+  "placement": 1,
+  "spec": 0,
+  "binding": 0
+ },
+ "steps": [
+  {
+   "row": "authority",
+   "op": "fence",
+   "placement": 1,
+   "generation": 1
+  },
+  {
+   "row": "authority",
+   "op": "recordFence",
+   "generation": 1
+  },
+  {
+   "row": "authority",
+   "op": "confirm",
+   "generation": 1
+  },
+  {
+   "row": "publication",
+   "op": "create",
+   "id": 1,
+   "parent": null,
+   "required": [
+    1
+   ],
+   "now": 0
+  },
+  {
+   "row": "manifest",
+   "publication": 1,
+   "op": "begin",
+   "now": 0,
+   "manifest": []
+  },
+  {
+   "row": "manifest",
+   "publication": 1,
+   "op": "seal",
+   "token": 1,
+   "required": [
+    1
+   ]
+  },
+  {
+   "row": "publication",
+   "op": "openPointers",
+   "id": 1,
+   "now": 0
+  },
+  {
+   "row": "publication",
+   "op": "beginAdvance",
+   "id": 1,
+   "token": 1,
+   "placement": 1
+  },
+  {
+   "row": "publication",
+   "op": "dispatch",
+   "id": 1,
+   "token": 1,
+   "placement": 1
+  },
+  {
+   "row": "publication",
+   "op": "land",
+   "placement": 1
+  },
+  {
+   "row": "publication",
+   "op": "settle",
+   "placement": 1
+  },
+  {
+   "row": "publication",
+   "op": "finalize",
+   "id": 1,
+   "token": 1,
+   "placement": 1
+  },
+  {
+   "row": "publication",
+   "op": "commit",
+   "id": 1,
+   "token": 1
+  },
+  {
+   "row": "index",
+   "op": "install",
+   "base": 0,
+   "candidate": {
+    "source": 1,
+    "content": 101,
+    "roster": 1,
+    "rosterChained": true,
+    "tagsVerified": true
+   }
+  },
+  {
+   "op": "attest",
+   "release": 3
+  },
+  {
+   "op": "attest",
+   "release": 5
+  },
+  {
+   "op": "advance",
+   "expected": 0,
+   "target": 3
+  },
+  {
+   "row": "publication",
+   "op": "create",
+   "id": 2,
+   "parent": 1,
+   "required": [
+    1
+   ],
+   "now": 0
+  },
+  {
+   "row": "manifest",
+   "publication": 2,
+   "op": "begin",
+   "now": 0,
+   "manifest": []
+  },
+  {
+   "row": "manifest",
+   "publication": 2,
+   "op": "seal",
+   "token": 1,
+   "required": [
+    1
+   ]
+  },
+  {
+   "row": "publication",
+   "op": "openPointers",
+   "id": 2,
+   "now": 0
+  },
+  {
+   "row": "publication",
+   "op": "beginAdvance",
+   "id": 2,
+   "token": 2,
+   "placement": 1
+  },
+  {
+   "row": "publication",
+   "op": "dispatch",
+   "id": 2,
+   "token": 2,
+   "placement": 1
+  },
+  {
+   "row": "publication",
+   "op": "land",
+   "placement": 1
+  },
+  {
+   "row": "publication",
+   "op": "settle",
+   "placement": 1
+  },
+  {
+   "row": "publication",
+   "op": "finalize",
+   "id": 2,
+   "token": 2,
+   "placement": 1
+  },
+  {
+   "row": "publication",
+   "op": "commit",
+   "id": 2,
+   "token": 2
+  },
+  {
+   "row": "index",
+   "op": "install",
+   "base": 1,
+   "candidate": {
+    "source": 2,
+    "content": 102,
+    "roster": 1,
+    "rosterChained": true,
+    "tagsVerified": true
+   }
+  },
+  {
+   "op": "attest",
+   "release": 5
+  },
+  {
+   "op": "attest",
+   "release": 7
+  },
+  {
+   "op": "advance",
+   "expected": 1,
+   "target": 5
+  },
+  {
+   "op": "prune",
+   "id": 1
+  },
+  {
+   "op": "forget",
+   "release": 5
+  },
+  {
+   "op": "forget",
+   "release": 4
+  },
+  {
+   "op": "forget",
+   "release": 7
+  },
+  {
+   "op": "forget",
+   "release": 3
+  },
+  {
+   "op": "prune",
+   "id": 1
+  }
+ ]
+}

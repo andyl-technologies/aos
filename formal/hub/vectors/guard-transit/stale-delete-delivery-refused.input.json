@@ -1,0 +1,17 @@
+{
+ "steps": [
+  {
+   "op": "send",
+   "id": 30,
+   "kind": "delete",
+   "reviewed": 5
+  },
+  {
+   "op": "deliver",
+   "id": 30,
+   "kind": "delete",
+   "reviewed": 5,
+   "sent": 0
+  }
+ ]
+}

@@ -1,0 +1,16 @@
+{"steps":
+ [{"accepted": true},
+  {"accepted": true},
+  {"accepted": true},
+  {"accepted": true},
+  {"reason": "scriptDone", "accepted": false},
+  {"accepted": true},
+  {"reason": "atTarget", "accepted": false},
+  {"accepted": true}],
+ "row": {"started": false, "generation": 4, "done": 0},
+ "records": [4],
+ "lock": null,
+ "legacy": null,
+ "ledger": true,
+ "effects": [],
+ "applications": []}

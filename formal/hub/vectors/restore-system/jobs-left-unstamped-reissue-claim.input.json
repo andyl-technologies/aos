@@ -1,0 +1,44 @@
+{
+ "rules": "jobsUnstamped",
+ "steps": [
+  {
+   "part": "job",
+   "op": "submit",
+   "id": 1,
+   "needs": []
+  },
+  {
+   "op": "capture",
+   "deployment": 0
+  },
+  {
+   "part": "job",
+   "op": "claim",
+   "id": 1,
+   "worker": 7,
+   "now": 0
+  },
+  {
+   "op": "restore",
+   "snapshot": 0,
+   "leaseFloor": 0,
+   "epochFloor": 0
+  },
+  {
+   "part": "job",
+   "op": "claim",
+   "id": 1,
+   "worker": 8,
+   "now": 0
+  },
+  {
+   "part": "job",
+   "op": "complete",
+   "id": 1,
+   "claim": 1,
+   "result": 99,
+   "now": 0,
+   "incarnation": 0
+  }
+ ]
+}

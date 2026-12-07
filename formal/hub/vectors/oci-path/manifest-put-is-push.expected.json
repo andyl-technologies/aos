@@ -1,0 +1,6 @@
+{"route": "admitted",
+ "reference": "v1.2",
+ "operation": "manifest",
+ "name": "org/app",
+ "class": "oci",
+ "action": "push"}

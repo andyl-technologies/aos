@@ -1,0 +1,34 @@
+{
+  "steps": [
+    {
+      "op": "reset",
+      "password": 42
+    },
+    {
+      "op": "reserve",
+      "clock": 100
+    },
+    {
+      "op": "reserve",
+      "clock": 101
+    },
+    {
+      "op": "expire",
+      "clock": 1000
+    },
+    {
+      "op": "expire",
+      "clock": 1001
+    },
+    {
+      "op": "reserve",
+      "clock": 1002
+    },
+    {
+      "op": "finish",
+      "ticket": 1,
+      "guess": 42
+    }
+  ],
+  "limit": 2
+}

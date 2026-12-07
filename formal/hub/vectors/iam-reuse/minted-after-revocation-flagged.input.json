@@ -1,0 +1,7 @@
+{
+  "mintedAt": 3000,
+  "minterAtRevoke": 2000,
+  "revokedAt": 2000,
+  "verifierNow": 6000,
+  "revokerNow": 6000
+}

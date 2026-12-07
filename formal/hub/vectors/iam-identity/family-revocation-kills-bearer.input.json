@@ -1,0 +1,144 @@
+{
+  "steps": [
+    {
+      "op": "createPrincipal",
+      "id": 7,
+      "human": true
+    },
+    {
+      "op": "createOrg",
+      "org": 1,
+      "founder": 7
+    },
+    {
+      "op": "issueToken",
+      "minter": 7,
+      "owner": 7,
+      "scope": "org:00000000000000000000000000000001",
+      "perms": [
+        "publish",
+        "read"
+      ]
+    },
+    {
+      "op": "startFamily",
+      "token": 1
+    },
+    {
+      "op": "admit",
+      "credential": {
+        "bearer": 1
+      },
+      "claims": {
+        "scope": "instance",
+        "perms": [
+          "publish"
+        ]
+      },
+      "expires": 100,
+      "clock": 0,
+      "permission": "publish",
+      "target": "org:00000000000000000000000000000001"
+    },
+    {
+      "op": "admit",
+      "credential": {
+        "refreshed": 2
+      },
+      "claims": {
+        "scope": "instance",
+        "perms": [
+          "publish"
+        ]
+      },
+      "expires": 100,
+      "clock": 0,
+      "permission": "publish",
+      "target": "org:00000000000000000000000000000001"
+    },
+    {
+      "op": "revokeFamily",
+      "family": 9
+    },
+    {
+      "op": "pruneFamily",
+      "family": 2
+    },
+    {
+      "op": "revokeFamily",
+      "family": 2
+    },
+    {
+      "op": "admit",
+      "credential": {
+        "bearer": 1
+      },
+      "claims": {
+        "scope": "instance",
+        "perms": [
+          "publish"
+        ]
+      },
+      "expires": 100,
+      "clock": 0,
+      "permission": "publish",
+      "target": "org:00000000000000000000000000000001"
+    },
+    {
+      "op": "admit",
+      "credential": {
+        "refreshed": 2
+      },
+      "claims": {
+        "scope": "instance",
+        "perms": [
+          "publish"
+        ]
+      },
+      "expires": 100,
+      "clock": 0,
+      "permission": "publish",
+      "target": "org:00000000000000000000000000000001"
+    },
+    {
+      "op": "pruneFamily",
+      "family": 2
+    },
+    {
+      "op": "pruneToken",
+      "id": 1
+    },
+    {
+      "op": "admit",
+      "credential": {
+        "refreshed": 2
+      },
+      "claims": {
+        "scope": "instance",
+        "perms": [
+          "publish"
+        ]
+      },
+      "expires": 100,
+      "clock": 0,
+      "permission": "publish",
+      "target": "org:00000000000000000000000000000001"
+    },
+    {
+      "op": "admit",
+      "credential": {
+        "bearer": 1
+      },
+      "claims": {
+        "scope": "instance",
+        "perms": [
+          "publish"
+        ]
+      },
+      "expires": 100,
+      "clock": 0,
+      "permission": "publish",
+      "target": "org:00000000000000000000000000000001"
+    }
+  ]
+}

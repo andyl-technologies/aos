@@ -1,0 +1,23 @@
+{"steps":
+ [{"accepted": true},
+  {"accepted": true},
+  {"accepted": true},
+  {"reason": "notDue", "accepted": false},
+  {"accepted": true},
+  {"accepted": true}],
+ "log": ["v2:a"],
+ "jobs":
+ [{"result": "ok",
+   "request": {"job": "a", "attempt": 1},
+   "reason": null,
+   "phase": "succeeded",
+   "payload": "a",
+   "owner": null,
+   "needs": [],
+   "id": "a",
+   "finished": 122,
+   "expires": null,
+   "claims": 2,
+   "attempt": 1,
+   "after": null}],
+ "applied": [{"version": "v2", "job": "a"}]}

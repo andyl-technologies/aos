@@ -436,10 +436,10 @@ theorem guard_catalog {d : Nat} {children placed : List Nat} {size now : Nat}
     simp only [hc, Bool.and_eq_true, List.all_eq_true, List.any_eq_true, beq_iff_eq] at rest
     refine ⟨free, wrote, rfl, ?_, ?_⟩
     · intro p hp
-      obtain ⟨w, hw, eq⟩ := rest.1 p hp
+      obtain ⟨w, hw, eq⟩ := rest.1.1 p hp
       exact ⟨w.2, by rw [← eq]; exact hw⟩
     · intro c hcm
-      have := rest.2 c hcm
+      have := rest.1.2 c hcm
       cases hb : s.blobs c with
       | none => simp [hb] at this
       | some child =>

@@ -1,0 +1,9 @@
+{"protocol": {"outcome": "missingCapability", "capability": "metadataBatch"},
+ "pairing": "capability:metadataBatch",
+ "operations":
+ [{"version": 1, "outcome": "agreed", "name": "head"},
+  {"outcome": "missingCapability",
+   "name": "inspect_metadata_objects",
+   "capability": "metadataBatch"},
+  {"version": 1, "outcome": "agreed", "name": "delete_if_matches"}],
+ "console": null}

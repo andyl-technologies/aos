@@ -1,0 +1,2 @@
+{"now": 100, "steps": [
+  {"op": "admit", "nonce": 1, "expires": 100, "clock": 100}]}

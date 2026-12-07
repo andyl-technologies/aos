@@ -1,0 +1,23 @@
+{"revocation":
+ {"steps": [{"accepted": true}, {"accepted": true}, {"accepted": true}],
+  "pruned": [{"id": 7, "expires": 100}],
+  "log": [],
+  "images": [{"image": 0, "credentials": [], "applied": 1}],
+  "horizon": 100,
+  "epoch": 1},
+ "keys":
+ {"undecryptable": [],
+  "steps":
+  [{"accepted": true},
+   {"accepted": true},
+   {"accepted": true},
+   {"accepted": true},
+   {"accepted": true},
+   {"reason": "archiveUsesKey", "accepted": false},
+   {"accepted": true},
+   {"accepted": true}],
+  "rows": [4, 4],
+  "retired": [3],
+  "keyring": [4],
+  "archives": [],
+  "active": 4}}

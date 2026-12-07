@@ -1,0 +1,37 @@
+{
+  "steps": [
+    {
+      "op": "setPolicy",
+      "policy": "open"
+    },
+    {
+      "op": "createOrg",
+      "org": 1,
+      "user": 7
+    },
+    {
+      "op": "addOwner",
+      "org": 1,
+      "user": 8
+    },
+    {
+      "op": "createOrg",
+      "org": 2,
+      "user": 8
+    },
+    {
+      "op": "purgeOrg",
+      "org": 1
+    },
+    {
+      "op": "purgeOrg",
+      "org": 1
+    },
+    {
+      "op": "createOrg",
+      "org": 3,
+      "user": 8
+    }
+  ],
+  "cap": 2
+}

@@ -1,0 +1,70 @@
+{
+  "scopes": [
+    {
+      "scope": "org:00000000000000000000000000000001",
+      "ancestors": [
+        "org:00000000000000000000000000000001",
+        "instance"
+      ]
+    },
+    {
+      "scope": "project:00000000000000000000000000000002",
+      "ancestors": [
+        "project:00000000000000000000000000000002",
+        "org:00000000000000000000000000000001",
+        "instance"
+      ]
+    }
+  ],
+  "memberships": [
+    {
+      "principal": 1,
+      "scope": "org:00000000000000000000000000000001",
+      "role": "owner"
+    },
+    {
+      "principal": 7,
+      "scope": "org:00000000000000000000000000000001",
+      "role": "admin"
+    },
+    {
+      "principal": 8,
+      "scope": "org:00000000000000000000000000000001",
+      "role": "developer"
+    },
+    {
+      "principal": 9,
+      "scope": "org:00000000000000000000000000000001",
+      "role": "maintainer"
+    }
+  ],
+  "steps": [
+    {
+      "op": "set",
+      "actor": 1,
+      "principal": 20,
+      "scope": "org:00000000000000000000000000000001",
+      "role": "admin"
+    },
+    {
+      "op": "set",
+      "actor": 1,
+      "principal": 21,
+      "scope": "project:00000000000000000000000000000002",
+      "role": "maintainer"
+    },
+    {
+      "op": "set",
+      "actor": 1,
+      "principal": 22,
+      "scope": "org:00000000000000000000000000000001",
+      "role": "owner"
+    },
+    {
+      "op": "remove",
+      "actor": 1,
+      "principal": 22,
+      "scope": "org:00000000000000000000000000000001"
+    }
+  ]
+}

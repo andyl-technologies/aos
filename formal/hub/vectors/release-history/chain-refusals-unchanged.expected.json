@@ -1,0 +1,23 @@
+{"timestamp_version": 0,
+ "steps":
+ [{"reason": "publicationNotCommitted", "accepted": false},
+  {"accepted": true},
+  {"reason": "publicationSettled", "accepted": false},
+  {"accepted": true},
+  {"reason": "bundleExists", "accepted": false},
+  {"reason": "missingPredecessor", "accepted": false},
+  {"reason": "notPromoted", "accepted": false},
+  {"reason": "publicationNotCommitted", "accepted": false},
+  {"accepted": true},
+  {"reason": "publicationSettled", "accepted": false}],
+ "release_timestamp_publications": [],
+ "release_channel_advances": [],
+ "release_bundles": [{"stage": "admitted", "bundle": 7}],
+ "publications":
+ [{"state": "committed", "publication": 1},
+  {"state": "failed", "publication": 2}],
+ "ledger_generation": 0,
+ "channel":
+ {"steps": [],
+  "channels": {"resource_version": 0, "frontier": null, "floor": 0},
+  "attested": []}}

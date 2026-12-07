@@ -1,0 +1,53 @@
+{
+ "placements": [
+  1
+ ],
+ "steps": [
+  {
+   "op": "create",
+   "id": 1,
+   "parent": null,
+   "required": [
+    1
+   ],
+   "now": 0
+  },
+  {
+   "op": "declare",
+   "id": 1,
+   "object": 10
+  },
+  {
+   "op": "capture"
+  },
+  {
+   "op": "present",
+   "id": 1,
+   "placement": 1,
+   "object": 10
+  },
+  {
+   "op": "restore"
+  },
+  {
+   "op": "reconcile"
+  },
+  {
+   "op": "declare",
+   "id": 1,
+   "object": 11,
+   "incarnation": 1
+  },
+  {
+   "op": "openPointers",
+   "id": 1,
+   "now": 0,
+   "incarnation": 1
+  },
+  {
+   "op": "retire",
+   "id": 1,
+   "incarnation": 1
+  }
+ ]
+}

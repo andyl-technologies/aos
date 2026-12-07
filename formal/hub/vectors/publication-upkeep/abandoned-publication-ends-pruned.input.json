@@ -1,0 +1,61 @@
+{
+ "placements": [
+  1
+ ],
+ "steps": [
+  {
+   "op": "create",
+   "id": 1,
+   "parent": null,
+   "required": [
+    1
+   ],
+   "now": 0
+  },
+  {
+   "op": "declare",
+   "id": 1,
+   "object": 5
+  },
+  {
+   "op": "prune",
+   "id": 1
+  },
+  {
+   "op": "expire",
+   "id": 1,
+   "now": 10
+  },
+  {
+   "op": "expire",
+   "id": 1,
+   "now": 86400
+  },
+  {
+   "op": "prune",
+   "id": 1
+  },
+  {
+   "op": "retire",
+   "id": 1
+  },
+  {
+   "op": "prune",
+   "id": 1
+  },
+  {
+   "op": "commit",
+   "id": 1,
+   "token": 0
+  },
+  {
+   "op": "create",
+   "id": 1,
+   "parent": null,
+   "required": [
+    1
+   ],
+   "now": 0
+  }
+ ]
+}

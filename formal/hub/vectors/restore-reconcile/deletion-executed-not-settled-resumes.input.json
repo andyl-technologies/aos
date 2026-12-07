@@ -1,0 +1,86 @@
+{
+ "steps": [
+  {
+   "op": "openUpload",
+   "deployment": 0,
+   "session": 9
+  },
+  {
+   "op": "promote",
+   "deployment": 0,
+   "session": 9,
+   "object": 1
+  },
+  {
+   "op": "openUpload",
+   "deployment": 0,
+   "session": 8
+  },
+  {
+   "op": "promote",
+   "deployment": 0,
+   "session": 8,
+   "object": 2
+  },
+  {
+   "op": "plan",
+   "job": 5,
+   "object": 1,
+   "deployment": 0
+  },
+  {
+   "op": "plan",
+   "job": 6,
+   "object": 2,
+   "deployment": 0
+  },
+  {
+   "op": "capture",
+   "deployment": 0
+  },
+  {
+   "op": "execute",
+   "job": 5,
+   "object": 1,
+   "deployment": 0
+  },
+  {
+   "op": "restore",
+   "snapshot": 0
+  },
+  {
+   "op": "reconcile",
+   "deployment": 1
+  },
+  {
+   "op": "execute",
+   "job": 5,
+   "object": 1,
+   "deployment": 1
+  },
+  {
+   "op": "execute",
+   "job": 6,
+   "object": 2,
+   "deployment": 1
+  },
+  {
+   "op": "execute",
+   "job": 6,
+   "object": 2,
+   "deployment": 1
+  },
+  {
+   "op": "settle",
+   "job": 6,
+   "object": 2,
+   "deployment": 1
+  },
+  {
+   "op": "settle",
+   "job": 5,
+   "object": 1,
+   "deployment": 1
+  }
+ ]
+}

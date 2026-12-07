@@ -1,0 +1,48 @@
+{
+  "steps": [
+    {
+      "op": "join",
+      "id": 1,
+      "accepts": [
+        1
+      ]
+    },
+    {
+      "op": "start",
+      "id": 1,
+      "clock": 0
+    },
+    {
+      "op": "learn",
+      "id": 0,
+      "version": 2
+    },
+    {
+      "op": "setMinting",
+      "version": 2
+    },
+    {
+      "op": "stop",
+      "id": 1
+    },
+    {
+      "op": "setMinting",
+      "version": 2
+    },
+    {
+      "op": "start",
+      "id": 1,
+      "clock": 0
+    },
+    {
+      "op": "learn",
+      "id": 1,
+      "version": 2
+    },
+    {
+      "op": "start",
+      "id": 1,
+      "clock": 0
+    }
+  ]
+}

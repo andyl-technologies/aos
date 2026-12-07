@@ -1,5 +1,3 @@
-import Hub.Runtime.Topology
-import Hub.Runtime.Startup
 import Hub.Runtime.Ingress
 import Hub.Runtime.WorkPlan
 import Hub.Runtime.Result
@@ -7,22 +5,34 @@ import Hub.Runtime.Loops
 import Hub.Runtime.Placement
 import Reference.Coordination
 import Reference.Runtime.EdgeCache
+import Reference.Runtime.Egress
+import Reference.Runtime.Deployment
+import Reference.Runtime.Negotiation
+import Reference.Runtime.Restore
+import Reference.Runtime.EdgePurge
+import Reference.Runtime.LoopRollout
+import Reference.Runtime.PlacementDrain
 import Reference.Json
 import Reference.Run
 
 /-!
 # Reference commands: runtime
 
-`deployment`, `ingress`, `work-plan`, `work-result`, `queue-job`,
-`placement-scan`, and `edge-cache`: the deployment admissibility rule and
-the protocols between the Hub's components. Each command parses its input,
+`deployment`, `mechanism-evidence`, `ingress`, `egress`, `work-plan`,
+`work-negotiate`, `work-result`, `queue-job`, `loop-rollout`,
+`placement-scan`, `placement-drain`, `edge-cache`, `edge-purge`, and
+`runtime-restore`: the deployment admissibility rule and the protocols
+between the Hub's components. Each command parses its input,
 calls the definitions of `Hub.Runtime`, and prints what they return. A
 command that replays steps prints, for every step, whether the model
 accepted it and the reason if not; a refused step changes nothing and the
 replay continues.
 
-The `edge-cache` command and the helpers shared by all seven are in
-`Reference.Runtime.EdgeCache`.
+The `edge-cache` command and the helpers shared by every command are in
+`Reference.Runtime.EdgeCache`; `deployment` and `mechanism-evidence` are in
+`Reference.Runtime.Deployment`; `egress`, `work-negotiate`,
+`runtime-restore`, `edge-purge`, `loop-rollout`, and `placement-drain` are
+each in the file of `Reference/Runtime/` named after their subject.
 
 Identifiers (authorities, paths, keys, placements, workers, edges) are
 strings. Every clock reading is the reading of the actor taking the step
@@ -34,173 +44,6 @@ open Lean
 namespace Reference.Runtime
 
 open Reference.Coordination (strings stringsJson)
-
-/-! ## `deployment`
-
-```text
-input:  {"build": "specified" | "reported",
-         "overrides": [{"database": DB, "mechanism": MECH, "strength": STRENGTH}, ...],
-         "mode": MODE, "database": DB, "localFiles": B,
-         "needs": {"protocol": N, "capabilities": [CAP, ...], "consoleAsset": N | null},
-         "peer": {"protocols": [N, ...], "capabilities": [CAP, ...], "consoleAsset": N | null}
-                 | null}
-MODE:     "native" | "replicated" | "workerOnly" | "hybrid"
-DB:       "sqlite" | "postgres" | "mysql" | "durableObject"
-STRENGTH: "fenced" | "admissionOnly" | "processLocal" | "missing"
-CAP:      "storageWork" | "metadataBatch" | "gcIncarnation"
-output: {"admissible": B, "shape": [S, ...], "offenders": [MECH, ...],
-         "mechanisms": [{"mechanism": MECH, "role": "exclusion" | "optimization",
-                         "inPlay": B, "strength": STRENGTH}, ...],
-         "pairing": "ready" | "unreachable" | "protocol" | "capability:CAP" | "console"
-                    | "notRequired"}
-```
-
-`build` defaults to `specified`; each override replaces the strength of one
-mechanism on one database. `admissible` is `Topology.admissible`, `shape`
-and `offenders` are why not. `pairing` is `Startup.pair` on `needs` and
-`peer` in hybrid mode and `notRequired` otherwise. MECH is one of
-`publishLease`, `controllerLease`, `scanClaim`, `jobClaim`, `queueExecution`,
-`keyGuard`, `ingressNonce`, `egressNonce`, `localDeleteLock`,
-`snapshotMutex`, `rateLimiter`, `packValidationGate`, `reaperCursor`,
-`inventoryContinuation`. -/
-
-namespace Deployment
-
-open Hub.Runtime.Topology
-open Hub.Runtime.Startup (Capability Needs Peer PairRefusal)
-
-/-- The name of a mechanism. -/
-def mechanismName : Mechanism → String
-  | .publishLease => "publishLease"
-  | .controllerLease => "controllerLease"
-  | .scanClaim => "scanClaim"
-  | .jobClaim => "jobClaim"
-  | .queueExecution => "queueExecution"
-  | .keyGuard => "keyGuard"
-  | .ingressNonce => "ingressNonce"
-  | .egressNonce => "egressNonce"
-  | .localDeleteLock => "localDeleteLock"
-  | .snapshotMutex => "snapshotMutex"
-  | .rateLimiter => "rateLimiter"
-  | .packValidationGate => "packValidationGate"
-  | .reaperCursor => "reaperCursor"
-  | .inventoryContinuation => "inventoryContinuation"
-
-/-- The name of a strength. -/
-def strengthName : Strength → String
-  | .fenced => "fenced"
-  | .admissionOnly => "admissionOnly"
-  | .processLocal => "processLocal"
-  | .missing => "missing"
-
-/-- The name of a shape problem. -/
-def shapeName : ShapeProblem → String
-  | .unsupportedDatabase => "unsupportedDatabase"
-  | .sharedLocalFiles => "sharedLocalFiles"
-
-/-- A mode by name. -/
-def parseMode : String → Except String Mode
-  | "native" => .ok .native
-  | "replicated" => .ok .replicated
-  | "workerOnly" => .ok .workerOnly
-  | "hybrid" => .ok .hybrid
-  | other => .error s!"unknown mode: {other}"
-
-/-- A database by name. -/
-def parseDatabase : String → Except String Database
-  | "sqlite" => .ok .sqlite
-  | "postgres" => .ok .postgres
-  | "mysql" => .ok .mysql
-  | "durableObject" => .ok .durableObject
-  | other => .error s!"unknown database: {other}"
-
-/-- A strength by name. -/
-def parseStrength (name : String) : Except String Strength :=
-  match [Strength.fenced, .admissionOnly, .processLocal, .missing].find?
-      (fun s => strengthName s == name) with
-  | some s => .ok s
-  | none => .error s!"unknown strength: {name}"
-
-/-- A mechanism by name. -/
-def parseMechanism (name : String) : Except String Mechanism :=
-  match Mechanism.all.find? (fun m => mechanismName m == name) with
-  | some m => .ok m
-  | none => .error s!"unknown mechanism: {name}"
-
-/-- A capability by name. -/
-def parseCapability : String → Except String Capability
-  | "storageWork" => .ok .storageWork
-  | "metadataBatch" => .ok .metadataBatch
-  | "gcIncarnation" => .ok .gcIncarnation
-  | other => .error s!"unknown capability: {other}"
-
-/-- The name of a capability. -/
-def capabilityName : Capability → String
-  | .storageWork => "storageWork"
-  | .metadataBatch => "metadataBatch"
-  | .gcIncarnation => "gcIncarnation"
-
-/-- The name of a pairing verdict. -/
-def pairName : Option PairRefusal → String
-  | none => "ready"
-  | some .unreachable => "unreachable"
-  | some .protocol => "protocol"
-  | some (.capability c) => s!"capability:{capabilityName c}"
-  | some .console => "console"
-
-/-- The build an input names, with its overrides applied. -/
-def parseBuild (j : Json) : Except String Build := do
-  let base ← match fieldOr String j "build" "specified" with
-    | "specified" => pure Build.specified
-    | "reported" => pure Build.reported
-    | other => throw s!"unknown build: {other}"
-  let overrides ← (items j "overrides").mapM fun o => do
-    let database ← parseDatabase (← field String o "database")
-    let mechanism ← parseMechanism (← field String o "mechanism")
-    let strength ← parseStrength (← field String o "strength")
-    pure (database, mechanism, strength)
-  return fun database m =>
-    match overrides.find? (fun o => o.1 == database && o.2.1 == m) with
-    | some o => o.2.2
-    | none => base database m
-
-/-- Evaluates the admissibility rule and the pairing check. -/
-def run (j : Json) : Except String Json := do
-  let build ← parseBuild j
-  let d : Hub.Runtime.Topology.Deployment :=
-    { mode := ← parseMode (← field String j "mode")
-      database := ← parseDatabase (← field String j "database")
-      localFiles := flag j "localFiles" }
-  let needsJson := sub j "needs"
-  let needs : Needs :=
-    { protocol := fieldOr Nat needsJson "protocol" 1
-      capabilities := ← (strings needsJson "capabilities").mapM parseCapability
-      consoleAsset := fieldOpt Nat needsJson "consoleAsset" }
-  let peerJson := sub j "peer"
-  let peer : Option Peer ←
-    if peerJson.isNull then pure none
-    else do
-      let capabilities ← (strings peerJson "capabilities").mapM parseCapability
-      pure (some
-        { protocols := fieldOr (List Nat) peerJson "protocols" []
-          capabilities := capabilities
-          consoleAsset := fieldOpt Nat peerJson "consoleAsset" })
-  let pairing :=
-    if d.mode = .hybrid then pairName (Hub.Runtime.Startup.pair needs peer) else "notRequired"
-  let row (m : Mechanism) : Json :=
-    Json.mkObj
-      [("mechanism", mechanismName m),
-       ("role", if m.role = .exclusion then "exclusion" else "optimization"),
-       ("inPlay", Json.bool (inPlay d m)),
-       ("strength", strengthName (build d.database m))]
-  return Json.mkObj
-    [("admissible", Json.bool (admissible build d)),
-     ("shape", stringsJson ((shapeProblems d).map shapeName)),
-     ("offenders", stringsJson ((offenders build d).map mechanismName)),
-     ("mechanisms", listJson row Mechanism.all),
-     ("pairing", pairing)]
-
-end Deployment
 
 /-! ## `ingress`
 
@@ -851,6 +694,10 @@ end PlacementScan
 def commands : List Reference.Command :=
   [("deployment", Deployment.run), ("ingress", Ingress.run), ("work-plan", WorkPlan.run),
    ("work-result", WorkResult.run), ("queue-job", QueueJob.run),
-   ("placement-scan", PlacementScan.run), ("edge-cache", EdgeCache.run)]
+   ("placement-scan", PlacementScan.run), ("edge-cache", EdgeCache.run),
+   ("egress", Egress.run), ("mechanism-evidence", MechanismEvidence.run),
+   ("work-negotiate", WorkNegotiate.run), ("runtime-restore", RuntimeRestore.run),
+   ("edge-purge", EdgePurge.run), ("loop-rollout", LoopRollout.run),
+   ("placement-drain", PlacementDrain.run)]
 
 end Reference.Runtime

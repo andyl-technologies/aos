@@ -1,0 +1,12 @@
+{
+  "selector": {
+    "channel_targets": {
+      "all": false,
+      "names": [
+        "stable",
+        "beta",
+        "stable"
+      ]
+    }
+  }
+}

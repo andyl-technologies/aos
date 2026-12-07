@@ -1,0 +1,2 @@
+{"condition": [{"weak": true, "opaque": "a,b"}, {"weak": false, "opaque": "c"}],
+ "canonical": "W/\"a,b\", \"c\""}

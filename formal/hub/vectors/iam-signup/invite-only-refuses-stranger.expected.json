@@ -1,0 +1,10 @@
+{"steps":
+ [{"reason": "inviteOnly", "accepted": false},
+  {"accepted": true},
+  {"accepted": true},
+  {"accepted": true}],
+ "policy": "inviteOnly",
+ "owns": [{"user": 7, "org": 1}, {"user": 7, "org": 2}],
+ "orgs": [1, 2],
+ "counters": [{"user": 7, "owned": 2}],
+ "captures": []}

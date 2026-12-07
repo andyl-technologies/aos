@@ -1,4 +1,7 @@
+import Hub.Authority.Continuation
+import Hub.Authority.Reclaim
 import Hub.Authority.Reconcile
+import Hub.Authority.System
 import Hub.Authority.Verifier
 import Reference.Json
 import Reference.Run
@@ -6,8 +9,9 @@ import Reference.Run
 /-!
 # Reference commands: physical storage authority
 
-`authority-admission`, `authority-ledger`, `authority-issuer`, and
-`authority-lease`. Each replays a list of steps through the model's own
+`authority-admission`, `authority-ledger`, `authority-issuer`,
+`authority-lease`, `authority-system`, `authority-session`, and
+`authority-reclaim`. Each replays a list of steps through the model's own
 definitions and prints what the model decided at every step, then the final
 state. A refused step changes nothing and the replay continues, so one vector
 can show a refusal and the work carrying on.
@@ -369,6 +373,7 @@ end AdmissionCommand
 ```text
 input:  {"timing": TIMING, "used": B, "journal": JOURNAL | null, "steps": [STEP, ...]}
 STEP:   {"op": "install", "publication": PUB, "clock": CLOCK}
+      | {"op": "attach", "publication": PUB, "clock": CLOCK}
       | {"op": "publish", "publication": PUB, "clock": CLOCK}
       | {"op": "denyGap", "publication": PUB, "expectedRemote": MARK | null, "clock": CLOCK}
       | {"op": "issue", "head": MARK, "cohort": N, "purposes": [S, ...], "keyId": N,
@@ -391,7 +396,9 @@ Replays commands against the issuer's journal. Every accepted command prints
 the exact compare-and-swap it asks of storage, as the implementation's
 `IssuerTransition` does, and the replay then continues from `next`. `install`
 starts a journal where there is none; `used` is the authority's
-reused-namespace flag. For `issue`, `lease` is the lease to sign. `lost`
+reused-namespace flag. `attach` is `Hub.Authority.Continuation.attach`: it
+continues the journal that is there, keeping its sequence and largest expiry,
+and installs only where there is none and the namespace is unused. For `issue`, `lease` is the lease to sign. `lost`
 marks a crash after the journal write and before the token is returned: the
 transition still applies and `returned` is false. `crash` shows that a crash
 leaves the journal as it is. `cutoff` reports the journal's admission cutoff
@@ -465,6 +472,11 @@ def answer (tm : Timing) (used : Bool) (current : Option Journal) (j : Json) :
   | "crash", _ =>
     return (Json.mkObj [("accepted", Json.bool true), ("journal", optJson journalJson current)],
       current)
+  | "attach", _ =>
+    match Continuation.attach tm current used (← parsePublication (← field Json j "publication"))
+        (parseClock j) with
+    | .ok next => return (transitionJson current next none false, some next)
+    | .error why => return (refusedJson (refusalName why), current)
   | "install", _ =>
     match installInto tm current used (← parsePublication (← field Json j "publication"))
         (parseClock j) with
@@ -600,9 +612,436 @@ def run (j : Json) : Except String Json := do
 
 end LeaseCommand
 
+/-! ## `authority-system`
+
+```text
+input:  {"timing": TIMING, "rules": RULES, "steps": [STEP, ...]}
+RULES:  {"ordered": B, "freshWatermark": B, "requireCutoff": B, "persistFirst": B,
+         "durableFloor": B}                       each defaults to true
+STEP:   database and ledger
+        {"op": "decide", "expectedGeneration": N, "expected": DECISION | null, "decision": DECISION}
+      | {"op": "publish", "publication": PUB}
+      | {"op": "deny", "publication": PUB, "expectedRemote": MARK | null}
+      | {"op": "probe"} | {"op": "answer", "nonce": N}
+      | {"op": "acknowledge", "nonce": N, "remote": MARK}
+      | {"op": "adopt", "nonce": N, "remote": MARK}
+      | {"op": "reconcilerCrash"} | {"op": "backup"}
+      | {"op": "restore", "index": N} | {"op": "expire", "index": N}
+      | {"op": "pruneLedger", "below": N} | {"op": "pruneSql", "below": N}
+        issuer, other guards, and time
+      | {"op": "elapse", "seconds": N}
+      | {"op": "issuerPublish", "publication": PUB, "clock": CLOCK}
+      | {"op": "issuerDenyGap", "publication": PUB, "expectedRemote": MARK | null, "clock": CLOCK}
+      | {"op": "issue", "head": MARK, "cohort": N, "purposes": [S, ...], "keyId": N,
+         "requestedNotAfter": N, "clock": CLOCK}
+      | {"op": "release", "lease": LEASE} | {"op": "issuerCrash"}
+      | {"op": "check", "lease": LEASE, "clock": CLOCK}
+      | {"op": "guardDispatch", "generation": N, "notAfter": N, "checkedAt": N}
+      | {"op": "forceOpen", "publication": PUB, "clock": CLOCK}
+      | {"op": "leak", "requestedNotAfter": N, "clock": CLOCK}
+        this key's guard
+      | {"op": "begin", "lease": LEASE, "clock": CLOCK, "id": N, "kind": KIND}
+      | {"op": "dispatch"} | {"op": "land", "attempt": N} | {"op": "drop", "attempt": N}
+      | {"op": "keyAcknowledge"} | {"op": "settle"} | {"op": "keyCrash"}
+      | {"op": "advance", "elapsed": N}
+      | {"op": "observeDenial", "head": MARK, "clock": CLOCK} | {"op": "forget"}
+KIND:   {"put": {"digest": N, "size": N}} | {"delete": N}
+output: {"steps": [{"accepted": B, "reason": S, "ledger": S, "usable": B,
+                    "ackOnlyUsable": B, "watermark": MARK | null, "acknowledged": MARK | null, "issuer": MARK,
+                    "cutoff": N, "instant": N}, ...],
+         "revisions": [MARK, ...], "receipts": [MARK, ...], "recorded": [MARK, ...],
+         "images": N, "journal": JOURNAL, "issued": [LEASE, ...],
+         "dispatches": [{"generation": N, "notAfter": N, "sentAt": N}, ...],
+         "openings": [{"generation": N, "openedAt": N}, ...],
+         "floor": FLOOR, "history": [N, ...], "mutations": [N, ...], "pending": B}
+```
+
+Replays `Hub.Authority.System`: the database, the ledger, the issuer with its
+leases, one key's guard, and time, from a freshly installed authority
+(generation one, blocked, in all three stores). `rules` switches rules off
+for the counterexample vectors; the specified rules are all true. After each
+step: whether it was accepted, the reason if not, the ledger's verdict for a
+message to the ledger, whether admission is usable (and what the rejected
+acknowledgement-only rule of `authority-admission` would say), the ledger's watermark,
+the database's acknowledgement, the issuer journal's mark and cutoff, and the
+true instant. Lists are oldest first.
+
+Reasons: a database reason of `authority-admission`; an issuer journal reason
+of `authority-issuer`; `issuerRefused` (the issuer's step guard failed for
+another cause: an unqualified reading, a lease not prepared or not returned,
+an expired lease, a dispatch after the pause, or a step the rules forbid);
+`notRecorded`; `unknownNonce`; `emptyLedger`; `staleWatermark`;
+`issuerBehind`; `noSuchImage`; `aboveIssuer`; `aboveHead`; `unacknowledged`;
+a lease reason of `authority-lease`; a key guard reason (`busy`, `terminal`,
+`finished`, `stale`, `noIntent`, `alreadyDispatched`, `notRunning`,
+`noFlight`, `tooLate`, `noReply`, `noReceipt`, `changed`, `tooEarly`,
+`notFinished`, `alreadyReleased`, `notReleased`); `needsLease`;
+`durableFloor`; and `noCheck`. -/
+
+namespace SystemCommand
+
+open Hub.Authority.System
+
+/-- The name of a key guard refusal. -/
+def effectRefusalName : Hub.Effect.Refusal → String
+  | .busy => "busy"
+  | .terminal => "terminal"
+  | .finished => "finished"
+  | .stale => "stale"
+  | .noIntent => "noIntent"
+  | .alreadyDispatched => "alreadyDispatched"
+  | .notRunning => "notRunning"
+  | .noFlight => "noFlight"
+  | .tooLate => "tooLate"
+  | .noReply => "noReply"
+  | .noReceipt => "noReceipt"
+  | .changed => "changed"
+  | .tooEarly => "tooEarly"
+  | .notFinished => "notFinished"
+  | .alreadyReleased => "alreadyReleased"
+  | .notReleased => "notReleased"
+
+/-- The name of a refusal. -/
+def refusalName : Refusal → String
+  | .control (.sql why) => AdmissionCommand.refusalName (.sql why)
+  | .control (.issuer (some why)) => IssuerCommand.refusalName why
+  | .control (.issuer none) => "issuerRefused"
+  | .control .notRecorded => "notRecorded"
+  | .control .unknownNonce => "unknownNonce"
+  | .control .emptyLedger => "emptyLedger"
+  | .control .staleWatermark => "staleWatermark"
+  | .control .issuerBehind => "issuerBehind"
+  | .control .noSuchImage => "noSuchImage"
+  | .control .aboveIssuer => "aboveIssuer"
+  | .control .aboveHead => "aboveHead"
+  | .control .unacknowledged => "unacknowledged"
+  | .key (.lease why) => LeaseCommand.refusalName why
+  | .key (.guard why) => effectRefusalName why
+  | .key .needsLease => "needsLease"
+  | .key .durable => "durableFloor"
+  | .noCheck => "noCheck"
+  | .joint => "joint"
+
+/-- The rules an input names; each defaults to the specified rule. -/
+def parseRules (j : Json) : Rules :=
+  let r := fieldOr Json j "rules" Json.null
+  { control :=
+      { ordered := fieldOr Bool r "ordered" true
+        freshWatermark := fieldOr Bool r "freshWatermark" true
+        issuer := ⟨fieldOr Bool r "requireCutoff" true, fieldOr Bool r "persistFirst" true⟩ }
+    durableFloor := fieldOr Bool r "durableFloor" true }
+
+/-- What a key operation does. -/
+def parseKind (j : Json) : Except String Hub.Effect.Kind :=
+  match fieldOpt Json j "put" with
+  | none | some Json.null =>
+    match fieldOpt Nat j "delete" with
+    | some reviewed => pure (.delete reviewed)
+    | none => throw "kind needs put or delete"
+  | some body => pure (.put ⟨nat body "digest", nat body "size"⟩)
+
+/-- One step of the input. -/
+def parseStep (j : Json) : Except String Event := do
+  let op ← field String j "op"
+  let pub := do parsePublication (← field Json j "publication")
+  let issuer (e : Revocation.Event) : Event := .control (.issuer e)
+  let guard (e : Hub.Effect.Event) : Event := .key (.guard e)
+  match op with
+  | "decide" =>
+    return .control (.decide (nat j "expectedGeneration") (← parseDecisionOpt j "expected")
+      (← parseDecision (← field Json j "decision")))
+  | "publish" => return .control (.publish (← pub))
+  | "deny" => return .control (.deny (← pub) (← parseMarkOpt j "expectedRemote"))
+  | "probe" => return .control .probe
+  | "answer" => return .control (.answer (nat j "nonce"))
+  | "acknowledge" =>
+    return .control (.acknowledge (nat j "nonce") (← parseMark (← field Json j "remote")))
+  | "adopt" => return .control (.adopt (nat j "nonce") (← parseMark (← field Json j "remote")))
+  | "reconcilerCrash" => return .control .reconcilerCrash
+  | "backup" => return .control .backup
+  | "restore" => return .control (.restore (nat j "index"))
+  | "expire" => return .control (.expire (nat j "index"))
+  | "pruneLedger" => return .control (.pruneLedger (nat j "below"))
+  | "pruneSql" => return .control (.pruneSql (nat j "below"))
+  | "elapse" => return issuer (.elapse (nat j "seconds"))
+  | "issuerPublish" => return issuer (.command (.publish (← pub) (parseClock j)))
+  | "issuerDenyGap" =>
+    return issuer (.command (.denyGap (← pub) (← parseMarkOpt j "expectedRemote") (parseClock j)))
+  | "issue" => return issuer (.command (← IssuerCommand.parseCommand "issue" j))
+  | "release" => return issuer (.release (← parseLease (← field Json j "lease")))
+  | "issuerCrash" => return issuer .crash
+  | "check" => return issuer (.check (← parseLease (← field Json j "lease")) (parseClock j))
+  | "guardDispatch" =>
+    return issuer (.dispatch ⟨nat j "generation", nat j "notAfter", nat j "checkedAt"⟩)
+  | "forceOpen" => return issuer (.forceOpen (← pub) (parseClock j))
+  | "leak" => return issuer (.leak (nat j "requestedNotAfter") (parseClock j))
+  | "begin" =>
+    let lease ← parseLease (← field Json j "lease")
+    return .begin (← LeaseCommand.parseExpected j lease) lease (parseClock j) (nat j "id")
+      (← parseKind (← field Json j "kind"))
+  | "dispatch" => return .dispatch
+  | "land" => return guard (.land (nat j "attempt"))
+  | "drop" => return guard (.drop (nat j "attempt"))
+  | "keyAcknowledge" => return guard .acknowledge
+  | "settle" => return guard .settle
+  | "keyCrash" => return guard .crash
+  | "advance" => return guard (.advance (nat j "elapsed"))
+  | "observeDenial" =>
+    return .key (.observeDenial (← parseMark (← field Json j "head")) (parseClock j))
+  | "forget" => return .key .forget
+  | other => throw s!"unknown system step: {other}"
+
+/-- The ledger's verdict on a message, for the steps that send one. -/
+def ledgerVerdict (s : State) : Event → Option String
+  | .control (.publish p) =>
+    AdmissionCommand.ledgerVerdict ⟨s.control.sql, s.control.ledger, []⟩ (.publish p)
+  | .control (.deny p remote) =>
+    AdmissionCommand.ledgerVerdict ⟨s.control.sql, s.control.ledger, []⟩ (.deny p remote)
+  | _ => none
+
+/-- What is printed after a step. -/
+def stepJson (tm : Timing) (why : Option Refusal) (ledger : Option String) (s : State) : Json :=
+  let head :=
+    match why with
+    | none => [("accepted", Json.bool true)]
+    | some reason => [("accepted", Json.bool false), ("reason", Json.str (refusalName reason))]
+  Json.mkObj (head ++ (ledger.map fun v => [("ledger", Json.str v)]).getD [] ++
+    [("usable", Json.bool (Control.usable s.control)),
+     ("ackOnlyUsable", Json.bool (Reconcile.ackOnlyUsable s.control.sql)),
+     ("watermark", optJson markJson s.control.ledger.head),
+     ("acknowledged", optJson markJson s.control.sql.acked),
+     ("issuer", markJson s.control.issuer.journal.mark),
+     ("cutoff", toJson (Issuer.cutoff tm s.control.issuer.journal)),
+     ("instant", toJson s.control.issuer.instant)])
+
+/-- Replays steps in order. -/
+def replay (cfg : Hub.Effect.Timing) (tm : Timing) (rules : Rules) (s : State) :
+    List Event → List Json × State
+  | [] => ([], s)
+  | e :: rest =>
+    let ledger := ledgerVerdict s e
+    match step cfg tm rules s e with
+    | .ok next =>
+      let (outs, final) := replay cfg tm rules next rest
+      (stepJson tm none ledger next :: outs, final)
+    | .error why =>
+      let (outs, final) := replay cfg tm rules s rest
+      (stepJson tm (some why) ledger s :: outs, final)
+
+/-- Replays the composite. -/
+def run (j : Json) : Except String Json := do
+  let tm := parseTiming j
+  let events ← (items j "steps").mapM parseStep
+  let (outs, final) := replay Hub.Effect.Timing.standard tm (parseRules j) State.init events
+  let issuer := final.control.issuer
+  return Json.mkObj
+    [("steps", Json.arr outs.toArray),
+     ("revisions", listJson markJson final.control.sql.revisions.reverse),
+     ("receipts", listJson markJson (Reconcile.watermarks final.control.ledger).reverse),
+     ("recorded", listJson markJson final.control.recorded.reverse),
+     ("images", final.control.images.length),
+     ("journal", IssuerCommand.journalJson issuer.journal),
+     ("issued", listJson leaseJson issuer.issued.reverse),
+     ("dispatches", listJson (fun (d : Revocation.Dispatch) =>
+        Json.mkObj [("generation", d.generation), ("notAfter", d.notAfter), ("sentAt", d.sentAt)])
+        issuer.dispatches.reverse),
+     ("openings", listJson (fun (a : Revocation.Opening) =>
+        Json.mkObj [("generation", a.generation), ("openedAt", a.openedAt)])
+        issuer.openings.reverse),
+     ("floor", LeaseCommand.floorJson final.key.verifier.floor),
+     ("history", listJson (fun (g : Nat) => toJson g) final.key.verifier.history.reverse),
+     ("mutations", listJson (fun (g : Nat) => toJson g) final.key.mutations.reverse),
+     ("pending", Json.bool final.key.effect.pending.isSome)]
+
+end SystemCommand
+
+/-! ## `authority-session`
+
+```text
+input:  {"timing": TIMING, "rules": {"requireResolution": B}, "steps": [STEP, ...]}
+STEP:   {"op": "elapse", "seconds": N}
+      | {"op": "publish" | "denyGap" | "issue", ...}       as in `authority-issuer`
+      | {"op": "shutdown"} | {"op": "crash"} | {"op": "blindStart"}
+      | {"op": "start", "clock": CLOCK} | {"op": "recover", "clock": CLOCK}
+output: {"steps": [{"accepted": B, "reason": S, "session": N, "serving": B, "clean": B,
+                    "ceiling": N, "instant": N, "journal": JOURNAL}, ...],
+         "signed": [{"session": N, "lease": LEASE}, ...]}
+```
+
+Replays `Hub.Authority.Continuation`: the issuer's journal with its clock
+session, from a freshly installed issuer serving in session zero.
+`requireResolution` defaults to true. Reasons are `notServing`,
+`alreadyServing`, `unqualifiedClock`, `uncleanSession`, `cleanSession`,
+`clock`, `beforeRecordedExpiry`, `resolutionRequired`, and the journal's
+reasons of `authority-issuer`. `signed` lists every lease committed, oldest
+first, with the session it was issued in. -/
+
+namespace SessionCommand
+
+open Hub.Authority.Continuation
+
+/-- The name of a refusal. -/
+def refusalName : Refusal → String
+  | .notServing => "notServing"
+  | .alreadyServing => "alreadyServing"
+  | .unqualifiedClock => "unqualifiedClock"
+  | .journal why => IssuerCommand.refusalName why
+  | .uncleanSession => "uncleanSession"
+  | .cleanSession => "cleanSession"
+  | .clock => "clock"
+  | .beforeRecordedExpiry => "beforeRecordedExpiry"
+  | .resolutionRequired => "resolutionRequired"
+
+/-- One step of the input. -/
+def parseStep (j : Json) : Except String Event := do
+  let op ← field String j "op"
+  match op with
+  | "elapse" => return .elapse (nat j "seconds")
+  | "shutdown" => return .shutdown
+  | "crash" => return .crash
+  | "blindStart" => return .blindStart
+  | "start" => return .start (parseClock j)
+  | "recover" => return .recover (parseClock j)
+  | other => return .command (← IssuerCommand.parseCommand other j)
+
+/-- What is printed after a step. -/
+def stepJson (why : Option Refusal) (s : State) : Json :=
+  let head :=
+    match why with
+    | none => [("accepted", Json.bool true)]
+    | some reason => [("accepted", Json.bool false), ("reason", Json.str (refusalName reason))]
+  Json.mkObj (head ++
+    [("session", toJson s.session), ("serving", Json.bool s.serving), ("clean", Json.bool s.clean),
+     ("ceiling", toJson s.ceiling), ("instant", toJson s.instant),
+     ("journal", IssuerCommand.journalJson s.journal)])
+
+/-- Replays steps in order. -/
+def replay (tm : Timing) (policy : Policy) (s : State) : List Event → List Json × State
+  | [] => ([], s)
+  | e :: rest =>
+    match step tm policy s e with
+    | .ok next =>
+      let (outs, final) := replay tm policy next rest
+      (stepJson none next :: outs, final)
+    | .error why =>
+      let (outs, final) := replay tm policy s rest
+      (stepJson (some why) s :: outs, final)
+
+/-- Replays the issuer's clock sessions. -/
+def run (j : Json) : Except String Json := do
+  let rules := fieldOr Json j "rules" Json.null
+  let events ← (items j "steps").mapM parseStep
+  let (outs, final) :=
+    replay (parseTiming j) ⟨fieldOr Bool rules "requireResolution" true⟩ State.init events
+  return Json.mkObj
+    [("steps", Json.arr outs.toArray),
+     ("signed", listJson (fun (x : Signed) =>
+        Json.mkObj [("session", x.session), ("lease", leaseJson x.lease)]) final.signed.reverse)]
+
+end SessionCommand
+
+/-! ## `authority-reclaim`
+
+```text
+input:  {"timing": TIMING, "store": {"journal": JOURNAL, "receipts": [MARK, ...]},
+         "steps": [STEP, ...], "keys": [KEYSTEP, ...]}
+STEP:   {"op": "publish" | "denyGap" | "issue", ...}       as in `authority-issuer`
+      | {"op": "prune", "below": N}
+KEYSTEP: {"op": "elapse", "seconds": N} | {"op": "sign", "notAfter": N} | {"op": "receipt"}
+       | {"op": "dropReceipt", "index": N} | {"op": "rotate"}
+       | {"op": "pruneKey", "keyId": N, "clock": CLOCK}
+output: {"steps": [{"reply": "replayed" | "applied" | "refused" | "pruned", "reason": S,
+                    "journal": JOURNAL, "receipts": [MARK, ...]}, ...],
+         "keys": [{"accepted": B, "current": KEY, "retired": [KEY, ...], "receipts": [N, ...],
+                   "instant": N}, ...]}
+KEY:    {"keyId": N, "lastExpiry": N}
+```
+
+Replays `Hub.Authority.Reclaim`. `steps` runs commands against the issuer's
+storage (its journal and the receipts of the control operations it applied)
+and prunes receipts; each answer shows whether a retained receipt answered
+the command, the journal applied it, or the journal refused it. `keys` runs
+the published key record from an issuer with one key: signing raises the
+current key's largest expiry, `rotate` retires it, and `pruneKey` is accepted
+only for a retired key whose largest expiry the reading's lower bound has
+reached and which no retained receipt names. Receipts are newest first. -/
+
+namespace ReclaimCommand
+
+open Hub.Authority.Reclaim
+
+/-- Processes one store step. -/
+def answer (tm : Timing) (st : Store) (j : Json) : Except String (Json × Store) := do
+  let op ← field String j "op"
+  let shown (reply : String) (reason : Option String) (next : Store) : Json :=
+    Json.mkObj ([("reply", Json.str reply)] ++
+      (reason.map fun why => [("reason", Json.str why)]).getD [] ++
+      [("journal", IssuerCommand.journalJson next.journal),
+       ("receipts", listJson markJson next.receipts)])
+  if op == "prune" then
+    let next := st.prune (nat j "below")
+    return (shown "pruned" none next, next)
+  let c ← IssuerCommand.parseCommand op j
+  let next := st.apply tm c
+  match st.reply tm c with
+  | .replayed => return (shown "replayed" none next, next)
+  | .applied _ => return (shown "applied" none next, next)
+  | .refused why => return (shown "refused" (some (IssuerCommand.refusalName why)) next, next)
+
+/-- Replays store steps in order. -/
+def replay (tm : Timing) (st : Store) : List Json → Except String (List Json)
+  | [] => pure []
+  | j :: rest => do
+    let (out, next) ← answer tm st j
+    return out :: (← replay tm next rest)
+
+/-- One step of the key record. -/
+def parseKeyStep (j : Json) : Except String KeyEvent := do
+  let op ← field String j "op"
+  match op with
+  | "elapse" => return .elapse (nat j "seconds")
+  | "sign" => return .sign (nat j "notAfter")
+  | "receipt" => return .receipt
+  | "dropReceipt" => return .dropReceipt (nat j "index")
+  | "rotate" => return .rotate
+  | "pruneKey" => return .prune (nat j "keyId") (parseClock j)
+  | other => throw s!"unknown key step: {other}"
+
+/-- A key record as JSON. -/
+def keyJson (k : KeyRecord) : Json :=
+  Json.mkObj [("keyId", k.keyId), ("lastExpiry", k.lastExpiry)]
+
+/-- Replays key steps in order. A refused step changes nothing. -/
+def replayKeys (s : Keys) : List KeyEvent → List Json
+  | [] => []
+  | e :: rest =>
+    let accepted := decide (s.Allowed e)
+    let next := if accepted then s.apply e else s
+    Json.mkObj [("accepted", Json.bool accepted), ("current", keyJson next.current),
+      ("retired", listJson keyJson next.retired),
+      ("receipts", listJson (fun (k : Nat) => toJson k) next.receipts),
+      ("instant", toJson next.instant)] :: replayKeys next rest
+
+/-- Replays the reclaim rules. -/
+def run (j : Json) : Except String Json := do
+  let store := fieldOr Json j "store" Json.null
+  let journal ←
+    match fieldOpt Json store "journal" with
+    | none | some Json.null => pure (⟨1, ⟨.blocked, 0⟩, 0, 0, 0, 0⟩ : Issuer.Journal)
+    | some value => IssuerCommand.parseJournal value
+  let receipts ← (items store "receipts").mapM parseMark
+  let steps ← replay (parseTiming j) ⟨journal, receipts⟩ (items j "steps")
+  let keys ← (items j "keys").mapM parseKeyStep
+  return Json.mkObj
+    [("steps", Json.arr steps.toArray), ("keys", Json.arr (replayKeys Keys.init keys).toArray)]
+
+end ReclaimCommand
+
 /-- The commands this module adds to `hub-model`. -/
 def commands : List Reference.Command :=
   [("authority-admission", AdmissionCommand.run), ("authority-ledger", LedgerCommand.run),
-   ("authority-issuer", IssuerCommand.run), ("authority-lease", LeaseCommand.run)]
+   ("authority-issuer", IssuerCommand.run), ("authority-lease", LeaseCommand.run),
+   ("authority-system", SystemCommand.run), ("authority-session", SessionCommand.run),
+   ("authority-reclaim", ReclaimCommand.run)]
 
 end Reference.Authority

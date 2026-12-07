@@ -1,0 +1,42 @@
+{
+ "hashes": [
+  3
+ ],
+ "rules": {
+  "abortWaitsCreate": false
+ },
+ "steps": [
+  {
+   "op": "begin",
+   "id": 1,
+   "key": {
+    "kind": "nar",
+    "nar": 3
+   },
+   "placement": "primary",
+   "size": 100,
+   "now": 1
+  },
+  {
+   "op": "abortSend",
+   "id": 1
+  },
+  {
+   "op": "abortLand",
+   "id": 1
+  },
+  {
+   "op": "abortConfirm",
+   "id": 1
+  },
+  {
+   "op": "ticketAbort",
+   "id": 1,
+   "now": 5
+  },
+  {
+   "op": "createLand",
+   "id": 1
+  }
+ ]
+}

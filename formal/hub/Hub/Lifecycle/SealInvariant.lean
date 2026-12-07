@@ -662,7 +662,8 @@ theorem views_follow_slot {s : State} (reach : Star Step State.initial s) :
 /-- Any two replicas use the same value, whichever of them stored it. -/
 theorem replicas_converge {s : State} (reach : Star Step State.initial s) {r q v u : Nat}
     (mine : s.views r = some v) (theirs : s.views q = some u) : v = u :=
-  Option.some.inj ((views_follow_slot reach r v mine).symm.trans (views_follow_slot reach q u theirs))
+  Option.some.inj
+    ((views_follow_slot reach r v mine).symm.trans (views_follow_slot reach q u theirs))
 
 /-- Any replica can always obtain the value: it inserts a candidate and reads
 back. -/

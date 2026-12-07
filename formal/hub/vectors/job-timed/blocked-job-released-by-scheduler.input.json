@@ -1,0 +1,67 @@
+{
+  "clocks": [
+    {
+      "actor": "w1",
+      "reading": 1000
+    },
+    {
+      "actor": "scheduler",
+      "reading": 1002
+    }
+  ],
+  "steps": [
+    {
+      "op": "submit",
+      "id": "a",
+      "payload": "p",
+      "needs": []
+    },
+    {
+      "op": "submit",
+      "id": "b",
+      "payload": "p",
+      "needs": [
+        "a"
+      ]
+    },
+    {
+      "op": "claim",
+      "id": "b",
+      "worker": "w1"
+    },
+    {
+      "op": "release",
+      "id": "b"
+    },
+    {
+      "op": "claim",
+      "id": "a",
+      "worker": "w1"
+    },
+    {
+      "op": "complete",
+      "id": "a",
+      "claim": 1,
+      "result": "ok",
+      "by": "w1"
+    },
+    {
+      "op": "cascade",
+      "id": "b"
+    },
+    {
+      "op": "release",
+      "id": "b"
+    }
+  ],
+  "ask": [
+    {
+      "id": "a",
+      "worker": "w1"
+    },
+    {
+      "id": "b",
+      "worker": "w1"
+    }
+  ]
+}

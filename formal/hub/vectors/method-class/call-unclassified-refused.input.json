@@ -1,0 +1,6 @@
+{"methods": [{"service": "RegistryService", "method": "DropRegistryNow"}],
+ "calls": [
+   {"op": "call", "service": "RegistryService", "method": "DropRegistryNow"},
+   {"op": "call", "service": "ChangeRequestService", "method": "AddComment"},
+   {"op": "commit", "discipline": "inline"},
+   {"op": "call", "service": "RegistryService", "method": "CreateRegistry"}]}

@@ -1,0 +1,151 @@
+{
+ "placements": [
+  1,
+  2
+ ],
+ "steps": [
+  {
+   "op": "create",
+   "id": 1,
+   "parent": null,
+   "required": [
+    1
+   ],
+   "now": 0
+  },
+  {
+   "op": "openPointers",
+   "id": 1,
+   "now": 0
+  },
+  {
+   "op": "beginAdvance",
+   "id": 1,
+   "token": 1,
+   "placement": 1
+  },
+  {
+   "op": "dispatch",
+   "id": 1,
+   "token": 1,
+   "placement": 1
+  },
+  {
+   "op": "land",
+   "placement": 1
+  },
+  {
+   "op": "settle",
+   "placement": 1
+  },
+  {
+   "op": "finalize",
+   "id": 1,
+   "token": 1,
+   "placement": 1
+  },
+  {
+   "op": "commit",
+   "id": 1,
+   "token": 1
+  },
+  {
+   "op": "catchBegin",
+   "placement": 2
+  },
+  {
+   "op": "create",
+   "id": 2,
+   "parent": 1,
+   "required": [
+    1,
+    2
+   ],
+   "now": 0
+  },
+  {
+   "op": "openPointers",
+   "id": 2,
+   "now": 0
+  },
+  {
+   "op": "beginAdvance",
+   "id": 2,
+   "token": 2,
+   "placement": 2
+  },
+  {
+   "op": "catchDispatch",
+   "placement": 2
+  },
+  {
+   "op": "catchLand",
+   "placement": 2
+  },
+  {
+   "op": "catchSettle",
+   "placement": 2
+  },
+  {
+   "op": "catchFinish",
+   "placement": 2
+  },
+  {
+   "op": "beginAdvance",
+   "id": 2,
+   "token": 2,
+   "placement": 2
+  },
+  {
+   "op": "dispatch",
+   "id": 2,
+   "token": 2,
+   "placement": 2
+  },
+  {
+   "op": "land",
+   "placement": 2
+  },
+  {
+   "op": "settle",
+   "placement": 2
+  },
+  {
+   "op": "finalize",
+   "id": 2,
+   "token": 2,
+   "placement": 2
+  },
+  {
+   "op": "beginAdvance",
+   "id": 2,
+   "token": 2,
+   "placement": 1
+  },
+  {
+   "op": "dispatch",
+   "id": 2,
+   "token": 2,
+   "placement": 1
+  },
+  {
+   "op": "land",
+   "placement": 1
+  },
+  {
+   "op": "settle",
+   "placement": 1
+  },
+  {
+   "op": "finalize",
+   "id": 2,
+   "token": 2,
+   "placement": 1
+  },
+  {
+   "op": "commit",
+   "id": 2,
+   "token": 2
+  }
+ ]
+}

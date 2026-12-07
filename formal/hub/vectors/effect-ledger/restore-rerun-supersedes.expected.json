@@ -1,0 +1,5 @@
+{"total": 9,
+ "steps":
+ [{"verdict": "superseded", "charge": 9}, {"verdict": "stale", "charge": 9}],
+ "effects": 2,
+ "charges": [{"op": 10, "attempt": 1, "amount": 9}]}

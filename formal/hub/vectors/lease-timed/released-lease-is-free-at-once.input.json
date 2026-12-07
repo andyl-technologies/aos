@@ -1,0 +1,36 @@
+{
+  "clocks": [
+    {
+      "actor": "a",
+      "reading": 100
+    },
+    {
+      "actor": "b",
+      "reading": 100
+    }
+  ],
+  "steps": [
+    {
+      "op": "acquire",
+      "actor": "a",
+      "token": "t1"
+    },
+    {
+      "op": "release",
+      "actor": "a"
+    },
+    {
+      "op": "acquire",
+      "actor": "b",
+      "token": "t2"
+    }
+  ],
+  "ask": [
+    {
+      "actor": "a"
+    },
+    {
+      "actor": "b"
+    }
+  ]
+}

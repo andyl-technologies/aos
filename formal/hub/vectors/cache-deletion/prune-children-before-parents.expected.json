@@ -81,6 +81,7 @@
  "object_deletion_jobs": [],
  "object_deletion_attempts": [],
  "leaked_bytes": 0,
+ "held": 0,
  "epoch": 5,
  "cache_orphans": [],
  "cache_objects":

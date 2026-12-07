@@ -1,0 +1,20 @@
+{"steps":
+ [{"accepted": true},
+  {"accepted": true},
+  {"accepted": true},
+  {"accepted": true},
+  {"accepted": true},
+  {"reason": "tokenReused", "accepted": false},
+  {"accepted": true},
+  {"accepted": true},
+  {"reason": "superseded", "accepted": false}],
+ "resource": 8,
+ "log":
+ [{"value": 8, "token": 3, "generation": 3, "actor": 3},
+  {"value": 4, "token": 2, "generation": 2, "actor": 2}],
+ "holder": {"token": 3, "expires": 330},
+ "grants":
+ [{"token": 3, "generation": 3, "actor": 3},
+  {"token": 2, "generation": 2, "actor": 2},
+  {"token": 1, "generation": 1, "actor": 1}],
+ "generation": 3}

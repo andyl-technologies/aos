@@ -1,0 +1,28 @@
+{"timestamp_version": 0,
+ "steps":
+ [{"accepted": true},
+  {"accepted": true},
+  {"accepted": true},
+  {"accepted": true},
+  {"accepted": true},
+  {"accepted": true},
+  {"accepted": true},
+  {"accepted": true},
+  {"accepted": true},
+  {"accepted": true},
+  {"accepted": true},
+  {"accepted": true},
+  {"reason": "staleGeneration", "accepted": false},
+  {"accepted": true}],
+ "release_timestamp_publications": [],
+ "release_channel_advances":
+ [{"prior_generation": 1, "new_generation": 2, "bundle": 7},
+  {"prior_generation": 2, "new_generation": 3, "bundle": 8}],
+ "release_bundles":
+ [{"stage": "promoted", "bundle": 7}, {"stage": "promoted", "bundle": 8}],
+ "publications": [{"state": "committed", "publication": 1}],
+ "ledger_generation": 3,
+ "channel":
+ {"steps": [],
+  "channels": {"resource_version": 0, "frontier": null, "floor": 0},
+  "attested": []}}

@@ -1,0 +1,121 @@
+{
+  "steps": [
+    {
+      "op": "elapse",
+      "seconds": 10
+    },
+    {
+      "op": "publish",
+      "publication": {
+        "generation": 2,
+        "state": "admitted",
+        "digest": 1,
+        "expectedGeneration": 1,
+        "expected": {
+          "state": "blocked",
+          "digest": 0
+        },
+        "validUntil": 1000,
+        "claims": []
+      },
+      "clock": {
+        "observedAt": 10,
+        "uncertainty": 0
+      }
+    },
+    {
+      "op": "issue",
+      "head": {
+        "generation": 2,
+        "state": "admitted",
+        "digest": 1
+      },
+      "cohort": 0,
+      "purposes": [],
+      "keyId": 0,
+      "requestedNotAfter": 100,
+      "clock": {
+        "observedAt": 10,
+        "uncertainty": 0
+      }
+    },
+    {
+      "op": "crash"
+    },
+    {
+      "op": "start",
+      "clock": {
+        "observedAt": 10,
+        "uncertainty": 0
+      }
+    },
+    {
+      "op": "issue",
+      "head": {
+        "generation": 2,
+        "state": "admitted",
+        "digest": 1
+      },
+      "cohort": 0,
+      "purposes": [],
+      "keyId": 0,
+      "requestedNotAfter": 100,
+      "clock": {
+        "observedAt": 10,
+        "uncertainty": 0
+      }
+    },
+    {
+      "op": "recover",
+      "clock": {
+        "observedAt": 10,
+        "uncertainty": 0
+      }
+    },
+    {
+      "op": "elapse",
+      "seconds": 92
+    },
+    {
+      "op": "recover",
+      "clock": {
+        "observedAt": 102,
+        "uncertainty": 3
+      }
+    },
+    {
+      "op": "recover",
+      "clock": {
+        "observedAt": 104,
+        "uncertainty": 2
+      }
+    },
+    {
+      "op": "recover",
+      "clock": {
+        "observedAt": 104,
+        "uncertainty": 2
+      }
+    },
+    {
+      "op": "elapse",
+      "seconds": 2
+    },
+    {
+      "op": "issue",
+      "head": {
+        "generation": 2,
+        "state": "admitted",
+        "digest": 1
+      },
+      "cohort": 0,
+      "purposes": [],
+      "keyId": 0,
+      "requestedNotAfter": 300,
+      "clock": {
+        "observedAt": 104,
+        "uncertainty": 0
+      }
+    }
+  ]
+}

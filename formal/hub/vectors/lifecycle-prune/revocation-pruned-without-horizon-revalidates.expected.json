@@ -1,0 +1,16 @@
+{"revocation":
+ {"steps":
+  [{"accepted": true},
+   {"accepted": true},
+   {"accepted": true},
+   {"accepted": true},
+   {"accepted": true},
+   {"accepted": true}],
+  "pruned": [{"id": 7, "expires": 100}],
+  "log": [],
+  "images":
+  [{"image": 0, "credentials": [], "applied": 1},
+   {"image": 1, "credentials": [{"id": 7, "expires": 100}], "applied": 1}],
+  "horizon": 100,
+  "epoch": 1},
+ "keys": null}

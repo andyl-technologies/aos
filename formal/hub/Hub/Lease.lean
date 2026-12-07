@@ -2,6 +2,7 @@ import Hub.Lease.Protocol
 import Hub.Lease.Invariant
 import Hub.Lease.Acting
 import Hub.Lease.Counterexample
+import Hub.Lease.Timed
 
 /-!
 # The fenced lease
@@ -94,6 +95,9 @@ protocol with one rule dropped (`Rules`), with a run that reaches the failure.
 * `Hub.Lease.Invariant`: the invariant, the safety theorems, and the exits.
 * `Hub.Lease.Acting`: the rule for effects the database cannot fence.
 * `Hub.Lease.Counterexample`: the three weaker designs and their failures.
+* `Hub.Lease.Timed`: the lease beside the actors' clocks: when a crashed
+  holder's lease can be taken over, and that it is taken over on every run in
+  which time passes and a replica keeps trying.
 
 ## Theorems
 
@@ -134,4 +138,9 @@ protocol with one rule dropped (`Rules`), with a run that reaches the failure.
   protocol.
 * `admission_only_double_write`, `no_expiry_stuck`,
   `reused_token_double_write`: the three counterexamples.
+* `Timed.takeover_by`, `Timed.takeover_not_before`: a crashed holder's lease
+  can be taken by every replica `ttl + skew` seconds after its last renewal,
+  and by none earlier than `ttl - skew`.
+* `Timed.reacquired_eventually`: an orphaned lease is acquired again on every
+  run in which time passes and one replica keeps trying.
 -/

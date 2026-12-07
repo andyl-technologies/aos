@@ -1,0 +1,18 @@
+{
+  "target": "/caf%C3%A9/HEAD",
+  "surface": "registry",
+  "routes": [
+    {
+      "id": 1,
+      "base_path": "/"
+    },
+    {
+      "id": 2,
+      "base_path": "/pkgs"
+    },
+    {
+      "id": 3,
+      "base_path": "/café"
+    }
+  ]
+}

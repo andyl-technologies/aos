@@ -1,0 +1,32 @@
+{
+  "steps": [
+    {
+      "op": "learn",
+      "id": 0,
+      "version": 2
+    },
+    {
+      "op": "mint",
+      "claims": 7,
+      "clock": 0
+    },
+    {
+      "op": "setMinting",
+      "version": 2
+    },
+    {
+      "op": "forget",
+      "id": 0,
+      "version": 1,
+      "clock": 12
+    },
+    {
+      "op": "forget",
+      "id": 0,
+      "version": 1,
+      "clock": 13
+    }
+  ],
+  "lifetime": 10,
+  "skew": 2
+}

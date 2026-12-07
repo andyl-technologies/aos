@@ -1,0 +1,23 @@
+{
+  "namespaces": [
+    {
+      "slug": "acme",
+      "registry": 1
+    },
+    {
+      "slug": "acme/infra",
+      "registry": 2
+    }
+  ],
+  "default_registry": 9,
+  "default_repositories": [
+    "tools/cli"
+  ],
+  "existing": [
+    "acme/web/api"
+  ],
+  "enable": {
+    "slug": "acme/web",
+    "registry": 3
+  }
+}

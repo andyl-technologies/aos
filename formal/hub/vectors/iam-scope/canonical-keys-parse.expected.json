@@ -1,0 +1,12 @@
+{"keys":
+ [{"scope": "instance", "key": "instance"},
+  {"scope": "org:00000000000000000000000000000001",
+   "key": "org:00000000000000000000000000000001"},
+  {"scope": "project:00000000000000000000000000000002",
+   "key": "project:00000000000000000000000000000002"},
+  {"scope": "registry:00000000000000000000000000000004",
+   "key": "registry:00000000000000000000000000000004"},
+  {"scope": "cache:00000000000000000000000000000007",
+   "key": "cache:00000000000000000000000000000007"},
+  {"scope": "org:ffffffffffffffffffffffffffffffff",
+   "key": "org:ffffffffffffffffffffffffffffffff"}]}
