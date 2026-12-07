@@ -58,7 +58,6 @@ the root of your repository (or `~/.config/aos-sandbox/profiles.json`):
 {
   "profiles": {
     "rust-dev": {
-      "store": "closure",
       "limits": { "memory": 2147483648, "cpu": 400, "tasks": 512, "disk": 4294967296 },
       "network": { "dns": true, "allow": [] },
       "workdir": "/work"
@@ -151,8 +150,8 @@ aos sandbox attach --noexec --subpath bin --domain private/team-a consumer tools
 # Atomically hot-swap a live Terrane attachment to the ref's latest commit
 aos sandbox refresh consumer art
 
-# Seed a new sandbox from Terrane with an isolated local writable /nix/store
-aos sandbox create worker --store local --seed terrane:heads/artifacts
+# Seed a new sandbox from Terrane (each sandbox gets its own local writable /nix/store)
+aos sandbox create worker --seed terrane:heads/artifacts
 
 # Short aliases for everyday operations
 aos sandbox ls

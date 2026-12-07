@@ -116,11 +116,6 @@ def parseEnv (j : Json) : Except String (Text × Text) := do
 
 def parseSpec (j : Json) : Except String Spec.Spec := do
   let limits ← j.getObjVal? "limits"
-  let store ← match fieldOr String j "store" "closure" with
-    | "closure" => pure Proxy.Mode.closure
-    | "open" => pure Proxy.Mode.open
-    | "local" => pure Proxy.Mode.local
-    | other => throw s!"unknown store mode {other}"
   let network ← match j.getObjVal? "network" with
     | .ok network => parseNetwork network
     | .error _ => pure ⟨false, [], []⟩
@@ -128,7 +123,6 @@ def parseSpec (j : Json) : Except String Spec.Spec := do
     version := ← j.getObjValAs? Nat "version"
     name := ← textField j "name"
     base := ← textField j "base"
-    store
     roots := textItems j "roots"
     limits := ⟨← limits.getObjValAs? Nat "memory", ← limits.getObjValAs? Nat "cpu",
       ← limits.getObjValAs? Nat "tasks", ← limits.getObjValAs? Nat "disk"⟩

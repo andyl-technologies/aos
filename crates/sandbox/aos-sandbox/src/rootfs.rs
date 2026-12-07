@@ -151,12 +151,9 @@ fn cmd_up(id: u64, job: &Value) -> Result<(), (i32, String)> {
     let store_dir = PathBuf::from(Runtime::Store.path(id));
     let mnt_dir = PathBuf::from(Runtime::Mnt.path(id));
     if is_mountpoint(&root_dir) {
-        // Only treat `up` as already complete when `/work` and both shared staging
-        // directories are also mounted; otherwise clean up partial crash residue first.
-        if is_mountpoint(&root_dir.join("work"))
-            && is_mountpoint(&store_dir)
-            && is_mountpoint(&mnt_dir)
-        {
+        // Only treat `up` as already complete when `/work` and `/mnt` staging
+        // are also mounted; otherwise clean up partial crash residue first.
+        if is_mountpoint(&root_dir.join("work")) && is_mountpoint(&mnt_dir) {
             return Ok(());
         }
         unmount_all_under(&rdir);
@@ -180,19 +177,6 @@ fn cmd_up(id: u64, job: &Value) -> Result<(), (i32, String)> {
     let _ = fs::set_permissions(&rdir, fs::Permissions::from_mode(0o755));
     let _ = fs::set_permissions(&store_dir, fs::Permissions::from_mode(0o755));
     let _ = fs::set_permissions(&mnt_dir, fs::Permissions::from_mode(0o755));
-
-    // Pre-create the empty mountpoint for `policy.init` inside the closure-mode
-    // `/nix/store` staging directory so `systemd-nspawn` can bind-mount `init`
-    // after mounting `store` read-only at `/nix/store`.
-    if let Some(init_path) = job.get("init").and_then(Value::as_str)
-        && let Some(init_name) = Path::new(init_path).file_name()
-    {
-        let mp = store_dir.join(init_name);
-        if !mp.exists() {
-            fs::write(&mp, b"").map_err(|e| (1, format!("touch store init mountpoint: {e}")))?;
-            let _ = fs::set_permissions(&mp, fs::Permissions::from_mode(0o444));
-        }
-    }
 
     // Create the slot's userns FD for ID-mapped mounts (`0..65536 -> uid_first`).
     let uid_first = host_uid(uid_base, slot, 0);
@@ -277,10 +261,6 @@ fn cmd_up(id: u64, job: &Value) -> Result<(), (i32, String)> {
         let resolv_target = root_dir.join("etc/resolv.conf");
         if !resolv_target.exists() {
             let _ = fs::write(&resolv_target, b"");
-        }
-        let nix_sock_target = root_dir.join("nix/var/nix/daemon-socket/socket");
-        if !nix_sock_target.exists() {
-            let _ = fs::write(&nix_sock_target, b"");
         }
         Ok(())
     })
@@ -396,15 +376,13 @@ fn cmd_up(id: u64, job: &Value) -> Result<(), (i32, String)> {
         }
     }
 
-    // 6. Make `store` and `mnt` staging directories shared mounts in their own
-    //    dedicated peer groups (`--make-private` detaches from `/run`'s shared group
-    //    before `--make-shared` creates a fresh group for this sandbox alone).
-    for staging in [&store_dir, &mnt_dir] {
-        let s = staging.to_string_lossy();
-        run_mount_cmd(&["--bind", &s, &s])?;
-        run_mount_cmd(&["--make-private", &s])?;
-        run_mount_cmd(&["--make-shared", &s])?;
-    }
+    // 6. Make the `mnt` staging directory a shared mount in its own dedicated
+    //    peer group (`--make-private` detaches from `/run`'s shared group before
+    //    `--make-shared` creates a fresh group for this sandbox alone).
+    let m = mnt_dir.to_string_lossy();
+    run_mount_cmd(&["--bind", &m, &m])?;
+    run_mount_cmd(&["--make-private", &m])?;
+    run_mount_cmd(&["--make-shared", &m])?;
 
     Ok(())
 }

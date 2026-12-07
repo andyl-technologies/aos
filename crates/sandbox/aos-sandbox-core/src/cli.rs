@@ -255,8 +255,6 @@ pub enum ValueKind {
     Phase,
     /// `on` or `off`.
     Switch,
-    /// `closure` or `open`.
-    StoreMode,
     /// Signal number (`1..=64`) or POSIX signal name (`TERM`, `SIGKILL`, ...).
     Signal,
     /// Any string.
@@ -313,7 +311,6 @@ pub fn accepts(kind: ValueKind, raw: &str) -> bool {
         },
         ValueKind::Phase => matches!(raw, "stopped" | "running" | "frozen" | "removed"),
         ValueKind::Switch => matches!(raw, "on" | "off"),
-        ValueKind::StoreMode => matches!(raw, "closure" | "open" | "local"),
         ValueKind::Signal => parse_signal(raw).is_some(),
         ValueKind::Free => true,
     }
@@ -371,7 +368,6 @@ const fn flag_switch(long: &'static str) -> FlagDef {
 
 const CONFIGURE_FLAGS: &[FlagDef] = &[
     flag_one("image", ValueKind::StorePath),
-    flag_one("store", ValueKind::StoreMode),
     flag_many("root", ValueKind::StorePath),
     flag_one("memory", ValueKind::Size),
     flag_one("cpu", ValueKind::Number),
@@ -395,7 +391,6 @@ const CONFIGURE_FLAGS: &[FlagDef] = &[
 
 const CREATE_FLAGS: &[FlagDef] = &[
     flag_one("image", ValueKind::StorePath),
-    flag_one("store", ValueKind::StoreMode),
     flag_many("root", ValueKind::StorePath),
     flag_one("memory", ValueKind::Size),
     flag_one("cpu", ValueKind::Number),

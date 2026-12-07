@@ -43,23 +43,25 @@ on the host side inside `aos-sandboxd` and `aos-sbx-bind`:
   sandbox's project quota) and prune obsolete commit directories automatically
   on refresh, detach, and stop.
 
-## In-sandbox builds (`StoreMode::Local`)
+## Unified local `/nix/store` and in-sandbox builds
 
-Sandboxes support three store modes: `closure`, `open`, and `local`:
+Every sandbox uses one unified, self-contained Nix store model — there is no
+host `nix-daemon` proxy (`aos-sbx-nixproxy` is retired) and no `--store` mode
+switching:
 
-- **`--store local`** mounts a writable, XFS-quota-charged `/nix/store` and
+- `aos-sbx-store` mounts a writable, XFS-quota-charged `/nix/store` and
   `/nix/var` directly inside the sandbox, bind-mounts registered read-only
-  closure dependencies into `/nix/store/<hash>-<name>`, seeds the sandbox-local
-  Nix SQLite database from the lower closure, and **never binds the host
-  `nix-daemon` socket** (proved in `Sandbox.Unit.argv_store_mode`).
+  closure dependencies into `/nix/store/<hash>-<name>` with `MS_SHARED` live
+  propagation, seeds the sandbox-local Nix SQLite database from the lower
+  closure, and **never binds the host `nix-daemon` socket** (proved
+  unconditionally in `Sandbox.Unit.argv_no_host_nix_daemon`).
 - All in-sandbox builds execute inside the sandbox's own cgroup (`MemoryMax`,
   `CPUQuota`, `TasksMax`), XFS project quota (`maxDisk`), and network namespace
-  (`nftables` egress rules, including Fixed-Output Derivations). Removing the
-  sandbox reclaims 100% of un-promoted transient build artifacts immediately.
-- In proxy-backed modes (`closure` / `open`), `Sandbox.NixProxy` refuses
-  `QueryAllValidPaths` (op 23) and `NarFromPath` (op 38) fail-closed so a
-  sandbox cannot enumerate or read arbitrary host `/nix/store` paths outside
-  its closure.
+  (`nftables` egress rules, including Fixed-Output Derivations). Nothing a
+  sandbox builds can mutate the host `/nix/store`, and removing the sandbox
+  reclaims 100% of un-promoted transient build artifacts immediately.
+- Outputs that should outlive the sandbox are promoted explicitly to Terrane
+  (`aos sandbox export terrane`) or immutable workspace exports.
 
 ## Formal invariants
 
@@ -70,8 +72,7 @@ The Sandbox Lean model (`formal/sandbox/`) verifies:
 | `Sandbox.Spec` | `valid_terrane_attachments` | Every Terrane attachment uses canonical `public` or `private/<name>` disclosure domains, a valid ref or digest, clean subpath, and `write = false`. |
 | `Sandbox.HostPolicy` | `permits_terrane` | Host policy accepts a Terrane attachment only when Terrane is enabled, a store URL is configured, and the domain is permitted. |
 | `Sandbox.Attach` | `terrane_read_only` | `openOne` refuses every writable Terrane mount (`write = true`) regardless of host policy. |
-| `Sandbox.Unit` | `argv_store_mode` | `StoreMode.local` never emits `--bind=...:/nix/var/nix/daemon-socket/socket`. |
-| `Sandbox.NixProxy` | `classify_closed` | Closed worker-protocol allowlist refusing `QueryAllValidPaths`, `NarFromPath`, and all admin ops. |
+| `Sandbox.Unit` | `argv_no_host_nix_daemon` | `Unit.argv` never emits `--bind=...:/nix/var/nix/daemon-socket/socket` for any spec. |
 
 ## Host configuration
 

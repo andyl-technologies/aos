@@ -252,7 +252,7 @@ def effectText : Effect → String
 
 /-- A spec that stands in where a procedure does not depend on it. -/
 def anySpec : Spec.Spec :=
-  { version := 1, name := t!"x", base := t!"/nix/store/x", store := .closure, roots := [],
+  { version := 1, name := t!"x", base := t!"/nix/store/x", roots := [],
     limits := ⟨0, 0, 0, 0⟩, fuse := false, network := ⟨false, [], []⟩, attachments := [],
     secrets := [], sockets := [], caches := [], user := 0, group := 0, workdir := t!"/work",
     env := [] }
@@ -352,26 +352,6 @@ def reply (j : Json) : Except String Json := do
 
 end Frames
 
-/-! ## `proxy`: the Nix proxy's table
-
-```text
-input:  {"ops": [N, ...]}
-output: {"classes": ["query" | "realize" | "settings" | "refuse", ...]}
-``` -/
-
-namespace ProxyTable
-
-def run (j : Json) : Except String Json := do
-  let classes := (← j.getObjValAs? (List Nat) "ops").map fun op =>
-    match NixProxy.classify op with
-    | .query => "query"
-    | .realize => "realize"
-    | .settings => "settings"
-    | .refuse => "refuse"
-  return Json.mkObj [("classes", toJson classes)]
-
-end ProxyTable
-
 /-! ## `tree`: what an export keeps
 
 ```text
@@ -446,7 +426,6 @@ def run (j : Json) : Except String Json := do
     ("store", textJson (Runtime.path id .store)),
     ("mnt", textJson (Runtime.path id .mnt)),
     ("execSocket", textJson (Runtime.path id .execSocket)),
-    ("nixSocket", textJson (Runtime.path id .nixSocket)),
     ("secret", textJson (Runtime.path id (.secret name))),
     ("socket", textJson (Runtime.path id (.socket name))),
     ("resolvConf", textJson (Runtime.path id .resolvConf)),
@@ -455,7 +434,6 @@ def run (j : Json) : Except String Json := do
     ("unit", textJson (unit id)),
     ("publishUnit", textJson (publishUnit id index)),
     ("socketUnit", textJson (socketUnit id name)),
-    ("proxyUnit", textJson (proxyUnit id)),
     ("interface", textJson (interface id)),
     ("egressChain", textJson (Firewall.egressChain id)),
     ("hostChain", textJson (Firewall.hostChain id))]

@@ -27,6 +27,7 @@
   };
 
   baseImage = "${pkgs.aos-sandbox-base-image}";
+  pythonPkg = "${pkgs.python3}";
   pythonBin = "${pkgs.python3}/bin/python3";
 in
   testing.mkVMTest {
@@ -43,6 +44,7 @@ in
       import time
 
       BASE_IMAGE = ${builtins.toJSON baseImage}
+      PY_PKG = ${builtins.toJSON pythonPkg}
       PY = ${builtins.toJSON pythonBin}
 
       USERS = {
@@ -176,17 +178,17 @@ in
       #    for Alice, plus `gamma` for Bob.
       alpha_id = int(run_as(
           "alice",
-          f"aos-sandbox create alpha --image {shlex.quote(BASE_IMAGE)} --store open "
+          f"aos-sandbox create alpha --image {shlex.quote(BASE_IMAGE)} --root {shlex.quote(PY_PKG)} "
           "--dns off --disk 32M --memory 256M --cpu 100 --tasks 64",
       ).strip())
       beta_id = int(run_as(
           "alice",
-          f"aos-sandbox create beta --image {shlex.quote(BASE_IMAGE)} --store open "
+          f"aos-sandbox create beta --image {shlex.quote(BASE_IMAGE)} --root {shlex.quote(PY_PKG)} "
           "--dns on --publish 127.0.0.1:18080:8000 --disk 32M --memory 256M --cpu 100 --tasks 64",
       ).strip())
       gamma_id = int(run_as(
           "bob",
-          f"aos-sandbox create gamma --image {shlex.quote(BASE_IMAGE)} --store open "
+          f"aos-sandbox create gamma --image {shlex.quote(BASE_IMAGE)} --root {shlex.quote(PY_PKG)} "
           "--dns off --disk 32M --memory 256M --cpu 100 --tasks 64",
       ).strip())
 
@@ -431,7 +433,7 @@ in
       # Admin publishing non-loopback `0.0.0.0:18082:8000` is allowed!
       run_as(
           "admin",
-          f"aos-sandbox create admpub --image {shlex.quote(BASE_IMAGE)} --store open --publish 0.0.0.0:18082:8000",
+          f"aos-sandbox create admpub --image {shlex.quote(BASE_IMAGE)} --publish 0.0.0.0:18082:8000",
       )
       run_as("admin", "aos-sandbox start admpub")
       run_as("admin", "aos-sandbox stop admpub")

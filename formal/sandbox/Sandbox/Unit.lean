@@ -97,8 +97,8 @@ inductive Key where
   | resolvConf
   | timezone
   | linkJournal
-  | bindRo
   | bind
+  | bindRo
   | loadCredential
   /-- `--`: the end of options. -/
   | endOfOptions
@@ -122,8 +122,8 @@ def Key.text : Key → Text
   | .resolvConf => t!"resolv-conf"
   | .timezone => t!"timezone"
   | .linkJournal => t!"link-journal"
-  | .bindRo => t!"bind-ro"
   | .bind => t!"bind"
+  | .bindRo => t!"bind-ro"
   | .loadCredential => t!"load-credential"
   | .endOfOptions => t!""
 
@@ -164,16 +164,9 @@ def placement (host : Host) (spec : Spec) : List Opt :=
    ⟨.timezone, some t!"off"⟩,
    ⟨.linkJournal, some t!"no"⟩,
    ⟨.bindRo, some (Runtime.path host.id .resolvConf ++ t!":/etc/resolv.conf")⟩,
+   ⟨.bind, some (Runtime.path host.id .store ++ t!":/nix/store")⟩,
    ⟨.bindRo, some host.init⟩,
    ⟨.bindRo, some (Runtime.path host.id .mnt ++ t!":/mnt")⟩] ++
-  (match spec.store with
-   | .closure =>
-     [⟨.bind, some (Runtime.path host.id .nixSocket ++ t!":/nix/var/nix/daemon-socket/socket")⟩,
-      ⟨.bindRo, some (Runtime.path host.id .store ++ t!":/nix/store")⟩]
-   | .open =>
-     [⟨.bind, some (Runtime.path host.id .nixSocket ++ t!":/nix/var/nix/daemon-socket/socket")⟩,
-      ⟨.bindRo, some t!"/nix/store"⟩]
-   | .local => []) ++
   (if spec.sockets.isEmpty then []
    else [⟨.bindRo, some (Runtime.path host.id .sockets ++ t!":/run/host/sockets")⟩]) ++
   spec.secrets.map fun secret =>
@@ -253,38 +246,46 @@ theorem argv_confinement_flags (host : Host) (spec : Spec) :
   · simpa [Opt.render, Key.text] using argv_hardened host spec
       ⟨.restrictAddressFamilies, some (join t!" " Confine.families)⟩ (by simp [hardening])
 
-/-- In closure mode, `/nix/store` is bound read-only from the sandbox's own
-store staging directory; in open mode, from the host `/nix/store`; in local
-mode, the host `nix-daemon` socket option is never emitted. -/
-theorem argv_store_mode (host : Host) (spec : Spec) :
-    (spec.store = .closure →
-      (t!"--bind-ro=" ++ Runtime.path host.id .store ++ t!":/nix/store") ∈ argv host spec) ∧
-    (spec.store = .open → t!"--bind-ro=/nix/store" ∈ argv host spec) ∧
-    (spec.store = .local →
-      ⟨.bind, some (Runtime.path host.id .nixSocket ++ t!":/nix/var/nix/daemon-socket/socket")⟩ ∉
-        options host spec) := by
-  have mem_of_placement : ∀ opt, opt ∈ placement host spec → opt.render ∈ argv host spec := by
-    intro opt mem
-    simp only [argv, options, List.map_append, List.mem_append, List.mem_map]
-    exact .inl (.inl (.inr ⟨opt, mem, rfl⟩))
-  refine ⟨?_, ?_, ?_⟩
-  · intro hmode
-    have h := mem_of_placement ⟨.bindRo, some (Runtime.path host.id .store ++ t!":/nix/store")⟩
-      (by simp [placement, hmode])
-    simpa [Opt.render, Key.text, List.append_assoc] using h
-  · intro hmode
-    have h := mem_of_placement ⟨.bindRo, some t!"/nix/store"⟩ (by simp [placement, hmode])
-    simpa [Opt.render, Key.text] using h
-  · intro hmode hmem
-    simp only [options, hardening, placement, hmode, List.mem_append, List.mem_cons,
+/-- No sandbox ever receives a host `/nix/store` bind mount or a host
+`nix-daemon` socket: the only read-write `--bind` is the sandbox's own isolated
+XFS-quota store staging mount (`Runtime.store`), never the host daemon socket. -/
+theorem argv_no_host_nix_daemon (host : Host) (spec : Spec)
+    (hinit : host.init ≠ t!"/nix/store") :
+    ⟨.bindRo, some t!"/nix/store"⟩ ∉ options host spec ∧
+    ∀ opt ∈ options host spec, opt.key = .bind →
+      opt.value = some (Runtime.path host.id .store ++ t!":/nix/store") := by
+  have hnot : ⟨.bindRo, some t!"/nix/store"⟩ ∉ options host spec := by
+    intro hmem
+    simp only [options, hardening, placement, List.mem_append, List.mem_cons,
       List.not_mem_nil, List.mem_map, or_false] at hmem
     rcases hmem with ((h1 | h2) | h3)
     · simp at h1
     · rcases h2 with ((h | h) | h)
-      · simp at h
-      · split at h <;> simp at h
+      · rcases h with h | h | h | h | h | h | h | h | h | h | h
+        all_goals try (simp [Runtime.path, runDir, runRoot, Runtime.relative] at h)
+        exact hinit h.symm
+      · split at h <;> simp [Runtime.path, runDir, runRoot, Runtime.relative] at h
       · rcases h with ⟨_, _, h⟩
         simp at h
     · simp at h3
+  have hbind : ∀ opt ∈ options host spec, opt.key = .bind →
+      opt.value = some (Runtime.path host.id .store ++ t!":/nix/store") := by
+    intro opt hmem hkey
+    simp only [options, hardening, placement, List.mem_append, List.mem_cons,
+      List.not_mem_nil, List.mem_map, or_false] at hmem
+    rcases hmem with ((h1 | h2) | h3)
+    · rcases h1 with h | h | h | h | h | h | h | h | h <;> subst h <;> simp at hkey
+    · rcases h2 with ((h | h) | h)
+      · rcases h with h | h | h | h | h | h | h | h | h | h | h
+        all_goals subst h
+        all_goals try simp at hkey
+        rfl
+      · split at h
+        · simp at h
+        · simp at h; subst h; simp at hkey
+      · rcases h with ⟨_, _, rfl⟩
+        simp at hkey
+    · subst h3; simp at hkey
+  exact ⟨hnot, hbind⟩
 
 end Sandbox.Unit

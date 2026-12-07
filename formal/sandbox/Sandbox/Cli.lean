@@ -223,8 +223,6 @@ inductive Kind where
   | phase
   /-- `on` or `off`. -/
   | switch
-  /-- `closure` or `open`. -/
-  | storeMode
   /-- Signal number (`1..64`) or POSIX signal name (`TERM`, `SIGKILL`, ...). -/
   | signal
   /-- Anything. -/
@@ -276,7 +274,6 @@ def accepts : Kind → Text → Bool
     | none => false
   | .phase, raw => [t!"stopped", t!"running", t!"frozen", t!"removed"].contains raw
   | .switch, raw => raw = t!"on" || raw = t!"off"
-  | .storeMode, raw => raw = t!"closure" || raw = t!"open" || raw = t!"local"
   | .signal, raw => (signal? raw).isSome
   | .free, _ => true
 
@@ -316,7 +313,7 @@ def switch (long : Text) : Flag := ⟨long, none, false⟩
 
 /-- The flags that set a spec, shared by `create` and `configure`. -/
 def specFlags : List Flag :=
-  [one t!"image" .storePath, one t!"store" .storeMode, many t!"root" .storePath,
+  [one t!"image" .storePath, many t!"root" .storePath,
    one t!"memory" .size, one t!"cpu" .number, one t!"tasks" .number, one t!"disk" .size,
    one t!"fuse" .switch, one t!"dns" .switch, many t!"allow" .rule, many t!"publish" .publish,
    many t!"cache" .free, many t!"secret-file" .assign, many t!"secret-supplied" .name,

@@ -1,5 +1,4 @@
 import Sandbox.Addr
-import Sandbox.Proxy
 
 /-!
 # The sandbox spec
@@ -146,8 +145,6 @@ structure Spec where
   name : Text
   /-- The store path of the read-only base image. -/
   base : Text
-  /-- How the sandbox sees `/nix/store`. Fixed at creation. -/
-  store : Proxy.Mode
   /-- The store paths the sandbox asked for. -/
   roots : List Text
   limits : Limits

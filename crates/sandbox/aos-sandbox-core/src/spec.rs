@@ -69,32 +69,6 @@ pub enum SchemaError {
     },
 }
 
-/// How `/nix/store` is exposed inside a sandbox.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum StoreMode {
-    /// Only the closure of the sandbox's roots is visible.
-    #[default]
-    Closure,
-    /// Whole host store is visible read-only; proxy still registers GC roots.
-    Open,
-    /// Writable OverlayFS `/nix/store` over read-only lower closure with in-sandbox
-    /// Nix builds charged to the sandbox cgroup, XFS quota, and network namespace.
-    Local,
-}
-
-impl StoreMode {
-    /// Canonical lowercase wire string.
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Closure => "closure",
-            Self::Open => "open",
-            Self::Local => "local",
-        }
-    }
-}
-
 /// Transport protocol matched by a network allow rule.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -261,8 +235,6 @@ pub struct Spec {
     pub name: String,
     /// Store path of the read-only EROFS base image.
     pub base: String,
-    /// `/nix/store` visibility mode.
-    pub store: StoreMode,
     /// Requested Nix store roots.
     pub roots: Vec<String>,
     /// Resource limits.
@@ -718,13 +690,6 @@ impl Spec {
             .ok_or_else(|| field_err("limits", "missing"))?;
         let limits_obj = as_object(limits_val, "limits")?;
 
-        let store = match get_opt_str(obj, "store")? {
-            None | Some("closure") => StoreMode::Closure,
-            Some("open") => StoreMode::Open,
-            Some("local") => StoreMode::Local,
-            Some(other) => return Err(field_err("store", &format!("unknown store mode {other}"))),
-        };
-
         let network = match obj.get("network") {
             Some(net_val) if !net_val.is_null() => Network::from_json(net_val)?,
             _ => Network::default(),
@@ -734,7 +699,6 @@ impl Spec {
             version: get_u64(obj, "version")?,
             name: get_str(obj, "name")?.to_string(),
             base: get_str(obj, "base")?.to_string(),
-            store,
             roots: get_str_list(obj, "roots")?,
             limits: Limits {
                 memory: get_u64(limits_obj, "memory")?,
@@ -777,7 +741,6 @@ impl Spec {
         obj.insert("version".to_string(), Value::from(self.version));
         obj.insert("name".to_string(), Value::from(self.name.clone()));
         obj.insert("base".to_string(), Value::from(self.base.clone()));
-        obj.insert("store".to_string(), Value::from(self.store.as_str()));
         obj.insert("roots".to_string(), Value::from(self.roots.clone()));
         obj.insert(
             "limits".to_string(),

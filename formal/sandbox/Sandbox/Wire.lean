@@ -305,7 +305,7 @@ theorem verb_known (request : Request) : request.verb ∈ verbs := by
 /-- Every verb in `verbs` corresponds to at least one `Request` constructor. -/
 theorem verbs_surjective (v : Text) (mem : v ∈ verbs) : ∃ r : Request, r.verb = v := by
   let emptySpec : Spec :=
-    { version := 1, name := [], base := [], store := .closure, roots := [],
+    { version := 1, name := [], base := [], roots := [],
       limits := ⟨0, 0, 0, 0⟩, fuse := false, network := ⟨false, [], []⟩,
       attachments := [], secrets := [], sockets := [], caches := [],
       user := 0, group := 0, workdir := [], env := [] }

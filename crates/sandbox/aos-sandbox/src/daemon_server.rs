@@ -8,7 +8,7 @@
 use std::collections::BTreeMap;
 use std::ffi::CString;
 use std::fs;
-use std::io::{self, BufRead, BufReader, Write};
+use std::io::{self, Write};
 use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
@@ -30,14 +30,12 @@ use aos_sandbox_core::helpers::HelperCall;
 use aos_sandbox_core::host_policy::HostPolicy;
 use aos_sandbox_core::init_proto::{Account, EnvValue, environment, identity, workdir};
 use aos_sandbox_core::layout::{
-    Item, POLICY_PATH, RUN_ROOT, Runtime, SLICE, STATE_ROOT, daemon_socket, netns, proxy_unit,
+    Item, POLICY_PATH, RUN_ROOT, Runtime, SLICE, STATE_ROOT, daemon_socket, netns,
     publish_unit, sandbox_dir, socket_unit, unit,
 };
 use aos_sandbox_core::lifecycle::{Op, Phase, next};
 use aos_sandbox_core::report::{AuditRecord, Status, UnitState, observe_phase};
-use aos_sandbox_core::spec::{
-    AttachSource, SecretSource, Spec, StoreMode, Target, valid_store_path,
-};
+use aos_sandbox_core::spec::{AttachSource, SecretSource, Spec, Target};
 use aos_sandbox_core::unit::UnitHost;
 use aos_sandbox_core::wire::{JobAction, Request, RequestKind, WireResult, grant_to_json};
 use base64::Engine;
@@ -76,8 +74,6 @@ pub struct DaemonConfig {
     pub socket_proxyd_bin: String,
     /// Fixed PATH for helper executables.
     pub helper_path: String,
-    /// Unprivileged user name used to run `aos-sbx-nixproxy`.
-    pub nix_proxy_user: String,
 }
 
 impl DaemonConfig {
@@ -102,8 +98,6 @@ impl DaemonConfig {
             helper_path: std::env::var("AOS_SANDBOX_HELPER_PATH")
                 .or_else(|_| std::env::var("PATH"))
                 .unwrap_or_else(|_| "/run/current-system/sw/bin".to_string()),
-            nix_proxy_user: std::env::var("AOS_SANDBOX_NIX_PROXY_USER")
-                .unwrap_or_else(|_| "nobody".to_string()),
         }
     }
 }
@@ -196,9 +190,6 @@ async fn run_startup_recovery(config: &DaemonConfig, systemd: &SystemdClient) {
                 let _ = run_net_rules_helper(config, pol, &sbx, &all);
                 let _ = run_store_sync_helper(config, pol, &sbx);
                 let _ = run_bind_sync_helper(config, pol, &sbx);
-                if sbx.spec.store != StoreMode::Local && helper_exists(config, "aos-sbx-nixproxy") {
-                    spawn_nix_proxy_sync_listener(*id, config.clone(), pol.clone());
-                }
             }
         } else {
             let _ = stop_sandbox_resources(config, systemd, policy.as_ref(), *id).await;
@@ -2418,7 +2409,7 @@ async fn start_sandbox_resources(
     // 3. store (`aos-sbx-store sync`)
     if helper_exists(config, "aos-sbx-store") {
         run_store_sync_helper(config, policy, sbx).map_err(|m| ("store", m))?;
-    } else if sbx.spec.store == StoreMode::Closure && !sbx.spec.roots.is_empty() {
+    } else if !sbx.spec.roots.is_empty() {
         return Err(("store", "aos-sbx-store helper not installed".to_string()));
     }
 
@@ -2462,7 +2453,7 @@ async fn start_sandbox_resources(
             .map_err(|e| ("publish", e))?;
     }
 
-    // 6. unit: stage secrets -> start proxy -> start sockets -> start sandbox -> unstage secrets
+    // 6. unit: stage secrets -> start sockets -> start sandbox -> unstage secrets
     stage_secrets(
         policy,
         sbx,
@@ -2472,61 +2463,6 @@ async fn start_sandbox_resources(
         supplied_secrets,
     )
     .map_err(|e| ("stage", e))?;
-
-    // Start unprivileged Nix proxy unit with daemon-bound listener (FD 3) and
-    // per-sandbox realization sync socketpair (FD 4).
-    let nix_sock_path = Runtime::NixSocket.path(id);
-    if sbx.spec.store != StoreMode::Local && helper_exists(config, "aos-sbx-nixproxy") {
-        let _ = fs::remove_file(&nix_sock_path);
-        let nix_listener = UnixListener::bind(&nix_sock_path)
-            .map_err(|e| ("proxy", format!("bind nix.sock: {e}")))?;
-        fs::set_permissions(&nix_sock_path, fs::Permissions::from_mode(0o666))
-            .map_err(|e| ("proxy", format!("chmod nix.sock: {e}")))?;
-        let nix_listener_fd = OwnedFd::from(nix_listener);
-
-        let (sync_parent, sync_child) =
-            UnixStream::pair().map_err(|e| ("proxy", format!("create nixproxy sync pair: {e}")))?;
-        let sync_child_fd = OwnedFd::from(sync_child);
-
-        let sync_sock_path = nix_sync_socket_path(id);
-        spawn_nix_proxy_sync_listener(id, config.clone(), policy.clone());
-
-        let proxy_bin = resolve_helper_path(config, "aos-sbx-nixproxy");
-        let proxy_args = vec![
-            proxy_bin.clone(),
-            format!("--id={id}"),
-            format!("--mode={}", sbx.spec.store.as_str()),
-            format!("--listen={nix_sock_path}"),
-            format!("--sync-socket={}", sync_sock_path.display()),
-        ];
-        systemd
-            .start_transient_service_with_fds(
-                &proxy_unit(id),
-                &format!("AOS sandbox {id} Nix proxy"),
-                SLICE,
-                &proxy_bin,
-                proxy_args,
-                vec![(
-                    "User".to_string(),
-                    zbus::zvariant::Value::from(config.nix_proxy_user.clone()),
-                )],
-                vec![
-                    (nix_listener_fd, "nix-listen".to_string()),
-                    (sync_child_fd, "daemon-sync".to_string()),
-                ],
-            )
-            .await
-            .map_err(|e| ("proxy", e))?;
-
-        let cfg_clone = config.clone();
-        let pol_clone = policy.clone();
-        std::thread::spawn(move || {
-            serve_nix_proxy_sync_channel(id, cfg_clone, pol_clone, sync_parent);
-        });
-    } else {
-        let _ = fs::remove_file(&nix_sock_path);
-        let _ = UnixListener::bind(&nix_sock_path);
-    }
 
     // Start forwarded Unix socket proxies (running as the sandbox owner).
     if !sbx.spec.sockets.is_empty() {
@@ -2643,7 +2579,6 @@ async fn stop_sandbox_resources(
             let _ = systemd.stop_unit(&name).await;
         }
     }
-    let _ = systemd.stop_unit(&proxy_unit(id)).await;
     unstage_secrets(id);
 
     // 2. publish
@@ -4990,7 +4925,6 @@ fn run_store_sync_helper(
         return Ok(());
     }
     let job = json!({
-        "mode": sbx.spec.store.as_str(),
         "desired": sbx.spec.roots,
         "init": policy.init,
         "base": sbx.spec.base,
@@ -4998,140 +4932,6 @@ fn run_store_sync_helper(
         "uidBase": policy.uid_base,
     });
     run_helper(config, &HelperCall::StoreSync(sbx.meta.id), &job, None).map(|_| ())
-}
-
-fn nix_sync_socket_path(id: u64) -> PathBuf {
-    PathBuf::from(aos_sandbox_core::layout::run_dir(id)).join("nix-sync.sock")
-}
-
-fn spawn_nix_proxy_sync_listener(id: u64, config: DaemonConfig, policy: HostPolicy) {
-    let sock_path = nix_sync_socket_path(id);
-    if let Some(parent) = sock_path.parent() {
-        let _ = fs::create_dir_all(parent);
-    }
-    let _ = fs::remove_file(&sock_path);
-    let Ok(listener) = UnixListener::bind(&sock_path) else {
-        return;
-    };
-    let _ = fs::set_permissions(&sock_path, fs::Permissions::from_mode(0o666));
-    let expected_uid = crate::sys::lookup_uid_by_name(&config.nix_proxy_user).ok();
-
-    std::thread::spawn(move || {
-        for incoming in listener.incoming() {
-            let Ok(stream) = incoming else {
-                break;
-            };
-            let allowed = peer_cred(stream.as_fd())
-                .is_ok_and(|cred| cred.uid == 0 || expected_uid.is_some_and(|u| cred.uid == u));
-            if !allowed {
-                continue;
-            }
-            let cfg = config.clone();
-            let pol = policy.clone();
-            std::thread::spawn(move || {
-                serve_nix_proxy_sync_channel(id, cfg, pol, stream);
-            });
-        }
-    });
-}
-
-fn serve_nix_proxy_sync_channel(
-    id: u64,
-    config: DaemonConfig,
-    policy: HostPolicy,
-    mut stream: UnixStream,
-) {
-    let reader_stream = match stream.try_clone() {
-        Ok(s) => s,
-        Err(_) => return,
-    };
-    let mut reader = BufReader::new(reader_stream);
-    let mut line = String::new();
-
-    loop {
-        line.clear();
-        let n = match reader.read_line(&mut line) {
-            Ok(n) => n,
-            Err(_) => break,
-        };
-        if n == 0 {
-            break;
-        }
-
-        let res = handle_nix_proxy_sync_line(id, &config, &policy, line.trim());
-        let reply = match res {
-            Ok(()) => "ok\n".to_string(),
-            Err(msg) => format!("err:{msg}\n"),
-        };
-        if stream.write_all(reply.as_bytes()).is_err() || stream.flush().is_err() {
-            break;
-        }
-    }
-}
-
-fn handle_nix_proxy_sync_line(
-    id: u64,
-    config: &DaemonConfig,
-    policy: &HostPolicy,
-    raw_line: &str,
-) -> Result<(), String> {
-    let parsed: Value =
-        serde_json::from_str(raw_line).map_err(|e| format!("parse sync json: {e}"))?;
-    let raw_paths: Vec<String> = parsed
-        .get("paths")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter_map(|v| v.as_str().map(str::to_string))
-        .collect();
-
-    let mut resolved = Vec::new();
-    for path in raw_paths {
-        if !valid_store_path(&path) {
-            continue;
-        }
-        if path.ends_with(".drv") {
-            if let Ok(out) = Command::new("nix-store")
-                .args(["--query", "--outputs", &path])
-                .env("PATH", &config.helper_path)
-                .stdin(Stdio::null())
-                .stderr(Stdio::null())
-                .output()
-                && out.status.success()
-            {
-                for line in String::from_utf8_lossy(&out.stdout).lines() {
-                    let trimmed = line.trim();
-                    if valid_store_path(trimmed) {
-                        resolved.push(trimmed.to_string());
-                    }
-                }
-            }
-        } else {
-            resolved.push(path);
-        }
-    }
-
-    if resolved.is_empty() {
-        return Ok(());
-    }
-
-    let _lock = FileLock::lock_exclusive(Path::new(&Item::Lock.path(id)))
-        .map_err(|e| format!("lock {id}: {e}"))?;
-    let Some(mut sbx) = load_sandbox(id).map_err(|e| format!("load {id}: {e}"))? else {
-        return Err(format!("sandbox {id} no longer exists"));
-    };
-
-    let mut changed = false;
-    for path in resolved {
-        if !sbx.spec.roots.contains(&path) {
-            sbx.spec.roots.push(path);
-            changed = true;
-        }
-    }
-    if changed {
-        write_spec(id, &sbx.spec).map_err(|e| format!("write spec: {e}"))?;
-    }
-    run_store_sync_helper(config, policy, &sbx)
 }
 
 fn run_bind_sync_helper(
