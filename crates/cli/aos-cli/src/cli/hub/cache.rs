@@ -567,6 +567,7 @@ pub enum HubCacheGcCmd {
 }
 
 #[derive(Subcommand)]
+#[allow(clippy::large_enum_variant)]
 pub enum HubCacheGcPolicyCmd {
     /// Show cache-global collection policy
     Show {

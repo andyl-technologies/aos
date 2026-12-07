@@ -98,17 +98,20 @@ pub const MAX_ROWS: usize = 50_000;
 pub fn human_size(bytes: i64) -> String {
     let bytes = bytes.max(0) as u64;
     const UNITS: [&str; 4] = ["B", "KiB", "MiB", "GiB"];
-    let mut value = bytes as f64;
-    let mut unit = 0;
-    while value >= 1024.0 && unit < UNITS.len() - 1 {
-        value /= 1024.0;
+    if bytes < 1024 {
+        return format!("{bytes} B");
+    }
+    let mut divisor: u128 = 1024;
+    let mut unit = 1;
+    let bytes128 = u128::from(bytes);
+    while unit + 1 < UNITS.len() && bytes128 >= divisor * 1024 {
+        divisor *= 1024;
         unit += 1;
     }
-    if unit == 0 {
-        format!("{bytes} B")
-    } else {
-        format!("{value:.1} {}", UNITS[unit])
-    }
+    let scaled_tenths = (bytes128 * 10 + divisor / 2) / divisor;
+    let whole = scaled_tenths / 10;
+    let tenths = scaled_tenths % 10;
+    format!("{whole}.{tenths} {}", UNITS[unit])
 }
 
 /// Build the [`ClosureView`] for a closure rooted at `root_hash`.

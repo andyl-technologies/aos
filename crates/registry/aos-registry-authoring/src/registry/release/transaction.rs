@@ -738,6 +738,7 @@ impl RegistryReleaseTransaction {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn prepare_registry(
     intent: &RegistryReleaseIntent,
     source_registry: &Path,
@@ -1105,13 +1106,12 @@ impl PreparedRegistryRelease {
             })
             .transpose()?;
         let mut parents = vec![&parent];
-        if let Some(predecessor) = &predecessor {
-            if parent.id() != predecessor.id()
+        if let Some(predecessor) = &predecessor
+            && parent.id() != predecessor.id()
                 && !repository.graph_descendant_of(parent.id(), predecessor.id())?
             {
                 parents.push(predecessor);
             }
-        }
         let commit_buffer = repository
             .commit_create_buffer(&signature, &signature, &message, &tree, &parents)
             .context("building unsigned registry release commit")?;
@@ -1246,14 +1246,14 @@ impl PreparedRegistryRelease {
 
 
 pub(super) struct AuthoringLock {
-    _file: File,
+    _lock: aos_fs::FileLock,
 }
 
 impl AuthoringLock {
     pub(super) fn acquire(source_registry: &Path) -> Result<Self> {
         let repository = Repository::open(source_registry)?;
         let path = repository.path().join("aos-release-authoring.lock");
-        let mut file = OpenOptions::new()
+        let file = OpenOptions::new()
             .write(true)
             .create(true)
             .truncate(false)
@@ -1264,11 +1264,11 @@ impl AuthoringLock {
                     path.display()
                 )
             })?;
-        rustix::fs::flock(&file, rustix::fs::FlockOperation::NonBlockingLockExclusive)
+        let mut lock = aos_fs::FileLock::try_lock_exclusive(file)
             .context("another registry author holds the advisory lock")?;
-        file.set_len(0)?;
-        writeln!(file, "pid={}", std::process::id())?;
-        Ok(Self { _file: file })
+        lock.file_mut().set_len(0)?;
+        writeln!(lock.file_mut(), "pid={}", std::process::id())?;
+        Ok(Self { _lock: lock })
     }
 }
 

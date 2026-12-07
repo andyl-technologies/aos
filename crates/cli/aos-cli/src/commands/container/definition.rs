@@ -308,6 +308,8 @@ pub(super) fn atomic_copy(source: &Path, output: &Path) -> Result<()> {
         .persist(output)
         .map_err(|error| error.error)
         .with_context(|| format!("persisting {}", output.display()))?;
+    aos_fs::sync_directory(parent)
+        .with_context(|| format!("syncing output directory {}", parent.display()))?;
     Ok(())
 }
 

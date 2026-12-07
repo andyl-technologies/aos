@@ -200,6 +200,7 @@ impl EvaluationInputs {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn apply_profile(
     command: &NativeDeploymentCommand,
     path: &Path,

@@ -44,7 +44,7 @@ use crate::progress::CacheReporter;
 /// Returns an error if derivation resolution or FOD discovery fails, if
 /// the cache missing-query fails, or if compressing or uploading a
 /// realised source fails.
-#[allow(clippy::too_many_arguments, clippy::disallowed_methods)]
+#[allow(clippy::too_many_arguments)]
 pub async fn run_prefetch(
     printer: &dyn CacheReporter,
     backend: &dyn CacheBackend,

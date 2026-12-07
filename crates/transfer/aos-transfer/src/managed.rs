@@ -483,10 +483,10 @@ async fn finish_download(
     checkpoint_path: &Path,
 ) -> Result<(u64, Option<String>)> {
     let bytes = existing_length(partial).await?;
-    if let Some(expected_size) = request.expected_size {
-        if bytes != expected_size {
-            bail!("downloaded {bytes} bytes, expected {expected_size}");
-        }
+    if let Some(expected_size) = request.expected_size
+        && bytes != expected_size
+    {
+        bail!("downloaded {bytes} bytes, expected {expected_size}");
     }
 
     let hash = if let Some(expected) = request.hash.as_ref() {
@@ -523,10 +523,10 @@ async fn discard_complete_invalid_partial(
     if existing_length(partial).await? != expected_size {
         return Ok(());
     }
-    if let Some(hash) = request.hash.as_ref() {
-        if !file_hash_matches(partial, hash).await? {
-            discard_partial(partial, checkpoint_path).await?;
-        }
+    if let Some(hash) = request.hash.as_ref()
+        && !file_hash_matches(partial, hash).await?
+    {
+        discard_partial(partial, checkpoint_path).await?;
     }
     Ok(())
 }

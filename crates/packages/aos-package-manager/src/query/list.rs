@@ -55,11 +55,10 @@ pub async fn list(
     let mut listed_installed_sources: HashSet<(String, String)> = HashSet::new();
 
     for reg in registries.registries() {
-        if let Some(filter) = registry_filter {
-            if reg.config.name != filter {
+        if let Some(filter) = registry_filter
+            && reg.config.name != filter {
                 continue;
             }
-        }
 
         let mut names: Vec<&str> = reg.names();
         names.sort();
@@ -174,11 +173,10 @@ pub async fn list(
             let Some(apm) = meta.apm.as_ref() else {
                 continue;
             };
-            if let Some(filter) = registry_filter {
-                if apm.registry != filter {
+            if let Some(filter) = registry_filter
+                && apm.registry != filter {
                     continue;
                 }
-            }
             if held_only && !apm.held {
                 continue;
             }

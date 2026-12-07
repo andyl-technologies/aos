@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+aos-core.workspace = true
 aos-fs = { workspace = true, features = ["sqlite"] }
 aos-nar.workspace = true
 aos-nix.workspace = true
@@ -21,7 +22,6 @@ uuid = { workspace = true }
 rand = { workspace = true }
 zstd = { workspace = true }
 tokio-stream = { workspace = true }
-humantime = { workspace = true }
 humantime-serde = { workspace = true }
 sha2 = { workspace = true }
 hex = { workspace = true }
@@ -32,7 +32,6 @@ futures-util = { workspace = true }
 tracing = { workspace = true }
 tempfile = { workspace = true }
 connectrpc = { workspace = true }
-futures = { workspace = true }
 rustls = { workspace = true }
 rustls-pemfile = { workspace = true }
 rustls-pki-types = { workspace = true }
@@ -46,7 +45,9 @@ tempfile = { workspace = true }
 tower = { workspace = true }
 
 [lints.clippy]
+all = { level = "deny", priority = -1 }
 disallowed_methods = "allow"
 disallowed_types = "allow"
 expect_used = "deny"
+float_arithmetic = "deny"
 unwrap_used = "deny"

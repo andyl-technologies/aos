@@ -1,8 +1,7 @@
 //! Tests for registry selection, committed configuration, upload defaults, and display formatting.
 
 use super::{
-    format_size, registry_upload_auth_config, resolve_effective_release_cache_url,
-    resolve_upload_urls,
+    registry_upload_auth_config, resolve_effective_release_cache_url, resolve_upload_urls,
 };
 use crate::registry_ops::test_support::test_registry_config;
 use aos_registry_client::config::ApmConfig;
@@ -100,12 +99,4 @@ fn registry_upload_auth_config_selects_requested_registry() {
     let selected = registry_upload_auth_config(&config, "core").expect("core auth config");
     assert_eq!(selected, &config_auth);
     assert!(registry_upload_auth_config(&config, "missing").is_none());
-}
-
-#[test]
-fn format_size_values() {
-    assert_eq!(format_size(500), "500 B");
-    assert_eq!(format_size(2048), "2.0 KiB");
-    assert_eq!(format_size(3_300_000), "3.1 MiB");
-    assert_eq!(format_size(2_147_483_648), "2.0 GiB");
 }

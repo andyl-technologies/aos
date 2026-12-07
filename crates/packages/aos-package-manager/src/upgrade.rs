@@ -260,8 +260,8 @@ pub async fn run(
     collect_closure_secondary_artifacts(&upgrade_closures, &mut secondary_artifacts)?;
 
     // Sysroot-lock check for upgraded packages.
-    if !matches!(ignore_lock, IgnoreSysrootLock::All) {
-        if let Some((sysroot_refs, sys_name, sys_version)) =
+    if !matches!(ignore_lock, IgnoreSysrootLock::All)
+        && let Some((sysroot_refs, sys_name, sys_version)) =
             sysroot_lock::get_sysroot_references(config)?
         {
             let lookup = sysroot_lock::build_registry_lookup(config)?;
@@ -282,7 +282,6 @@ pub async fn run(
                 }
             }
         }
-    }
 
     // Trust-graph totality: seed from the WHOLE graph closure
     // of each upgraded root, so the check covers every reachable member
@@ -493,8 +492,8 @@ pub async fn run(
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs() as i64;
-    let now_iso = format_iso8601(now);
-    let installed_flags = installed_flags_by_name(&installed);
+    let now_iso = aos_core::time::format_iso8601_utc_signed(now);
+    let installed_flags = crate::install::installed_flags_by_name(&installed);
 
     // Carry forward metadata for non-upgraded packages.
     for hash in &obsolete_hashes {
@@ -635,38 +634,6 @@ pub fn find_upgradable(
     candidates
 }
 
-/// The per-package flags carried forward across an upgrade.
-#[derive(Clone, Copy, Default)]
-struct InstalledFlags {
-    explicit: bool,
-    held: bool,
-}
-
-/// Index the explicit/held flags of installed packages by name, so upgraded
-/// entries keep their previous flags.
-fn installed_flags_by_name(installed: &[InstalledPackageRecord]) -> HashMap<&str, InstalledFlags> {
-    let mut flags: HashMap<&str, InstalledFlags> = HashMap::new();
-
-    for meta in installed {
-        let Some(apm) = meta.apm.as_ref() else {
-            continue;
-        };
-        let incoming = InstalledFlags {
-            explicit: apm.explicit,
-            held: apm.held,
-        };
-        match flags.get(apm.name.as_str()) {
-            Some(current) if current.explicit => {}
-            Some(_) if !incoming.explicit => {}
-            _ => {
-                flags.insert(apm.name.as_str(), incoming);
-            }
-        }
-    }
-
-    flags
-}
-
 /// Compute the set of store-path hashes the profile still needs after the
 /// upgrade: every new closure member plus the live closures of all explicit
 /// packages that are not being upgraded.
@@ -774,6 +741,7 @@ pub fn filter_held_and_excluded(
 
 /// Build the JSON document for `apm upgrade` (planned, held_back, current,
 /// or upgraded).
+#[allow(clippy::too_many_arguments)]
 fn upgrade_result_json(
     status: &str,
     packages: &[String],
@@ -946,11 +914,6 @@ fn collect_closure_secondary_artifacts(
         }
     }
     Ok(())
-}
-
-/// Format a Unix timestamp as ISO 8601 UTC (`YYYY-MM-DDTHH:MM:SSZ`).
-fn format_iso8601(epoch_secs: i64) -> String {
-    aos_core::time::format_iso8601_utc_signed(epoch_secs)
 }
 
 #[cfg(test)]
@@ -1212,48 +1175,6 @@ references = []
 
         let candidates = find_upgradable(&installed, &set, &[]);
         assert!(candidates.is_empty());
-    }
-
-    #[test]
-    fn installed_flags_by_name_preserves_explicit_and_held_state() {
-        let installed = vec![
-            sample_installed_with_flags("tool", "1.0.0", "hash1", "aos-core", true, true),
-            sample_installed_with_flags("runtime", "1.0.0", "hash2", "aos-core", false, false),
-        ];
-
-        let flags = installed_flags_by_name(&installed);
-
-        assert!(flags["tool"].explicit);
-        assert!(flags["tool"].held);
-        assert!(!flags["runtime"].explicit);
-        assert!(!flags["runtime"].held);
-    }
-
-    #[test]
-    fn installed_flags_by_name_prefers_explicit_duplicate_name() {
-        let installed = vec![
-            sample_installed_with_flags(
-                "priority-tool",
-                "2.0.0",
-                "highhash",
-                "high-priority",
-                true,
-                true,
-            ),
-            sample_installed_with_flags(
-                "priority-tool",
-                "9.0.0",
-                "lowhash",
-                "low-priority",
-                false,
-                false,
-            ),
-        ];
-
-        let flags = installed_flags_by_name(&installed);
-        let entry = flags.get("priority-tool").unwrap();
-        assert!(entry.explicit);
-        assert!(entry.held);
     }
 
     #[test]

@@ -6,6 +6,7 @@ use std::path::PathBuf;
 
 /// Registry workspace and authoring commands exposed by `apr`.
 #[derive(Subcommand)]
+#[allow(clippy::large_enum_variant)]
 pub enum RegistryCommand {
     // ----- Registry Lifecycle -----
     /// Initialize a new empty registry
@@ -934,6 +935,7 @@ pub enum StoreCommand {
 
 /// Static cache subcommands.
 #[derive(Subcommand)]
+#[allow(clippy::large_enum_variant)]
 pub enum CacheCommand {
     /// Generate static narinfo/NAR files for every registry store path
     Generate {

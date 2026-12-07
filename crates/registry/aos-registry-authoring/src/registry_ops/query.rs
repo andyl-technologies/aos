@@ -619,11 +619,10 @@ pub async fn verify(
         }
     }
 
-    if let Some(filter) = package {
-        if !matched_package_filter {
+    if let Some(filter) = package
+        && !matched_package_filter {
             bail!("package '{filter}' not found in registry");
         }
-    }
 
     if fix {
         let content_addressed = registry_content_addressed(&dir);

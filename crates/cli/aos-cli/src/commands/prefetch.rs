@@ -193,32 +193,26 @@ fn update_package_hash(
         return Ok(false);
     }
 
+    // When the old hash is known, match it specifically to avoid updating
+    // the wrong field in files with multiple hashes (e.g. per-arch).
+    let re = if let Some(old) = old_hash {
+        let old_pattern = format!(r#"hash\s*=\s*"{}""#, regex::escape(old));
+        Regex::new(&old_pattern)
+            .with_context(|| format!("compiling hash regex for '{name}'"))?
+    } else {
+        Regex::new(r#"hash\s*=\s*"[^"]*""#).context("compiling default hash update regex")?
+    };
+    let replacement = format!(r#"hash = "{new_hash}""#);
+
     let mut updated_any = false;
     for path in &matches {
         let content =
             std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
 
-        // When the old hash is known, match it specifically to avoid updating
-        // the wrong field in files with multiple hashes (e.g. per-arch).
-        let new_content = if let Some(old) = old_hash {
-            let old_pattern = format!(r#"hash\s*=\s*"{}""#, regex::escape(old));
-            let re = Regex::new(&old_pattern)
-                .with_context(|| format!("compiling hash regex for '{name}'"))?;
-            if re.is_match(&content) {
-                let replacement = format!(r#"hash = "{new_hash}""#);
-                re.replace(&content, replacement.as_str()).to_string()
-            } else {
-                continue;
-            }
+        let new_content = if re.is_match(&content) {
+            re.replace(&content, replacement.as_str()).to_string()
         } else {
-            let re = Regex::new(r#"hash\s*=\s*"[^"]*""#)
-                .context("compiling default hash update regex")?;
-            if re.is_match(&content) {
-                let replacement = format!(r#"hash = "{new_hash}""#);
-                re.replace(&content, replacement.as_str()).to_string()
-            } else {
-                continue;
-            }
+            continue;
         };
 
         if new_content != content {
@@ -274,6 +268,7 @@ pub(crate) fn validate_args(packages: &[String], all: bool, jobs: usize) -> Resu
 /// the package set fails, if none of the requested packages have `fetchurl`
 /// sources, or if any source fails to download from all of its mirrors (the
 /// remaining sources are still fetched and reported first).
+#[allow(clippy::too_many_arguments)]
 pub async fn run(
     nix: &NixRunner,
     printer: &Printer,

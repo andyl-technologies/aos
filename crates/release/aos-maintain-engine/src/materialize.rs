@@ -7,7 +7,6 @@ use std::io::Write as _;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::Path;
 use std::process::{Command, Stdio};
-use std::sync::Arc;
 
 use anyhow::{Context as _, Result, bail};
 use aos_cli_ui::output::Printer;
@@ -842,67 +841,19 @@ async fn resolve_source(
     Err(last_error.unwrap_or_else(|| anyhow::anyhow!("source intent has no usable URL")))
 }
 
-fn is_allowed_source_transport(url: &Url) -> bool {
-    if url.scheme() == "https" {
-        return true;
-    }
-    #[cfg(test)]
-    if url.scheme() == "http" && matches!(url.host_str(), Some("127.0.0.1" | "localhost" | "[::1]"))
-    {
-        return true;
-    }
-    false
-}
-
 async fn hash_url(
     url: &str,
     redirect_hosts: &[String],
     capture_dir: Option<&Path>,
 ) -> Result<HashedDownload> {
     let parsed = Url::parse(url).context("parsing planned source URL")?;
-    if !is_allowed_source_transport(&parsed)
-        || !parsed.username().is_empty()
-        || parsed.password().is_some()
-    {
-        bail!("planned source URL violates HTTPS-only uncredentialed transport policy");
-    }
-    let initial_host = parsed
-        .host_str()
-        .ok_or_else(|| anyhow::anyhow!("planned source URL has no host"))?
-        .to_ascii_lowercase();
-    let mut hosts = redirect_hosts
-        .iter()
-        .map(|h| h.to_ascii_lowercase())
-        .collect::<BTreeSet<_>>();
-    hosts.insert(initial_host);
-    let hosts = Arc::new(hosts);
-    let policy_hosts = Arc::clone(&hosts);
-    let builder = reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::custom(move |attempt| {
-            let target = attempt.url();
-            if attempt.previous().len() >= 10 {
-                return attempt.error("source redirect limit exceeded");
-            }
-            let safe = is_allowed_source_transport(target)
-                && target.username().is_empty()
-                && target.password().is_none()
-                && target
-                    .host_str()
-                    .is_some_and(|host| policy_hosts.contains(&host.to_ascii_lowercase()));
-            if safe {
-                attempt.follow()
-            } else {
-                attempt.error("source redirect escaped its planned HTTPS host allowlist")
-            }
-        }))
-        .user_agent("aos-maintain/0.1 (+https://github.com/andyl-technologies/aos/issues)");
-    #[cfg(test)]
-    let builder = if matches!(parsed.host_str(), Some("127.0.0.1" | "localhost" | "[::1]")) {
-        builder.no_proxy()
-    } else {
-        builder
-    };
-    let client = builder.build()?;
+    let client = crate::http::allowlisted_https_client(
+        &parsed,
+        redirect_hosts,
+        None,
+        None,
+        "planned source",
+    )?;
     let response = client.get(parsed).send().await?.error_for_status()?;
     if response
         .content_length()
@@ -1007,22 +958,8 @@ fn apply_mutations(root: &Path, unit_id: &str, mutations: &[SemanticMutation]) -
 }
 
 fn replace_file(path: &Path, mode: u32, contents: &[u8]) -> Result<()> {
-    let parent = path
-        .parent()
-        .ok_or_else(|| anyhow::anyhow!("package owner has no parent"))?;
-    let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
-    temporary
-        .as_file_mut()
-        .set_permissions(fs::Permissions::from_mode(mode))?;
-    temporary.write_all(contents)?;
-    temporary.as_file_mut().sync_all()?;
-    temporary.persist(path).map_err(|error| error.error)?;
-    sync_directory(parent)
-}
-
-fn sync_directory(path: &Path) -> Result<()> {
-    fs::File::open(path)?.sync_all()?;
-    Ok(())
+    aos_fs::write_atomic(path, contents, aos_fs::AtomicWriteOptions::new().mode(mode))
+        .with_context(|| format!("replacing package owner {}", path.display()))
 }
 
 pub(super) fn verify_post_inventory(

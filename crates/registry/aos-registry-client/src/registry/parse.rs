@@ -104,15 +104,18 @@ pub fn parse_registry(
 ///
 /// Returns an error if a directory cannot be read or any package TOML file
 /// fails to parse.
+/// Parsed package selection: `(by_name, by_store_path, all_versions)`.
+pub type ParsedRegistryPackages = (
+    HashMap<String, PackageMeta>,
+    HashMap<String, PackageMeta>,
+    Vec<PackageMeta>,
+);
+
 pub fn parse_registry_matching(
     dir: &Path,
     platform: &str,
     version_req: Option<&semver::VersionReq>,
-) -> Result<(
-    HashMap<String, PackageMeta>,
-    HashMap<String, PackageMeta>,
-    Vec<PackageMeta>,
-)> {
+) -> Result<ParsedRegistryPackages> {
     parse_registry_selection(
         dir,
         Some(platform),
@@ -138,11 +141,7 @@ fn parse_registry_selection(
     platform: Option<&str>,
     version_req: Option<&semver::VersionReq>,
     validate_meta: PackageMetaValidator,
-) -> Result<(
-    HashMap<String, PackageMeta>,
-    HashMap<String, PackageMeta>,
-    Vec<PackageMeta>,
-)> {
+) -> Result<ParsedRegistryPackages> {
     let packages_dir = dir.join("packages");
     let mut packages = HashMap::new();
     let mut all_versions = Vec::new();

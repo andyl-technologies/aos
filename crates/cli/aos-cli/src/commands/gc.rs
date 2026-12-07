@@ -140,23 +140,29 @@ pub async fn run_remote(
     } else {
         printer.header(&format!("Eviction candidates ({} total):", resp.evicted));
         for c in &resp.eviction_candidates {
-            let size_mb = c.unique_size as f64 / (1024.0 * 1024.0);
+            let size_mb = format_mib_tenths(c.unique_size);
             printer.plain(&format!(
-                "  {}: score={:.0} age={:.1}d unique={size_mb:.1}MB {}",
+                "  {}: score={:.0} age={:.1}d unique={size_mb}MB {}",
                 c.hash, c.score, c.age_days, c.store_path
             ));
         }
     }
 
     if let Some(freed) = resp.collected_bytes {
-        let freed_mb = freed as f64 / (1024.0 * 1024.0);
+        let freed_mb = format_mib_tenths(freed);
         printer.info(&format!(
-            "Collected: {freed_mb:.1} MB freed by nix-store --gc"
+            "Collected: {freed_mb} MB freed by nix-store --gc"
         ));
     }
 
     printer.success("Remote GC complete");
     Ok(())
+}
+
+fn format_mib_tenths(bytes: u64) -> String {
+    const MIB: u128 = 1024 * 1024;
+    let tenths = (u128::from(bytes) * 10 + MIB / 2) / MIB;
+    format!("{}.{}", tenths / 10, tenths % 10)
 }
 
 /// View-local GC: expire TTL roots, then either remove all roots
@@ -284,10 +290,10 @@ fn run_view_gc(
         } else {
             printer.header("Eviction candidates (highest score first):");
             for c in &candidates {
-                let size_mb = c.unique_size as f64 / (1024.0 * 1024.0);
+                let size_mb = format_mib_tenths(c.unique_size);
                 printer.plain(&format!(
-                    "  {}: score={:.0} age={:.1}d unique={:.1}MB {}",
-                    c.hash, c.score, c.age_days, size_mb, c.store_path
+                    "  {}: score={:.0} age={:.1}d unique={size_mb}MB {}",
+                    c.hash, c.score, c.age_days, c.store_path
                 ));
             }
         }

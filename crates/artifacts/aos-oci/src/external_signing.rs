@@ -8,7 +8,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
-use std::io::{Read, Write as _};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, ensure};
@@ -733,23 +733,21 @@ fn dsse_pae(payload: &[u8]) -> Vec<u8> {
 }
 
 fn read_regular_bounded(path: &Path, label: &str, limit: usize) -> Result<Vec<u8>> {
-    let metadata = fs::symlink_metadata(path)
-        .with_context(|| format!("reading {label} metadata {}", path.display()))?;
-    ensure!(metadata.is_file(), "{label} must be a regular file");
-    let mut file = File::open(path).with_context(|| format!("opening {label} {}", path.display()))?;
+    let mut file = aos_fs::open_regular_nofollow(path, false)
+        .with_context(|| format!("opening {label} {}", path.display()))?;
     aos_fs::read_bounded(&mut file, limit)
         .with_context(|| format!("reading {label} {}", path.display()))
 }
 
 fn write_new_file(path: &Path, bytes: &[u8]) -> Result<()> {
-    let mut file = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(path)
-        .with_context(|| format!("creating {}", path.display()))?;
-    file.write_all(bytes)?;
-    file.sync_all()?;
-    Ok(())
+    aos_fs::write_atomic(
+        path,
+        bytes,
+        aos_fs::AtomicWriteOptions::new()
+            .mode(0o644)
+            .overwrite(aos_fs::OverwritePolicy::FailIfExists),
+    )
+    .with_context(|| format!("creating {}", path.display()))
 }
 
 fn sync_directory(path: &Path) -> Result<()> {

@@ -1,8 +1,7 @@
 //! Prepared and finalized registry releases through external SSHSIG providers.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::{self, File};
-use std::io::Write as _;
+use std::fs;
 use std::path::Path;
 use std::time::Duration;
 
@@ -574,14 +573,10 @@ fn write_new_file(path: &Path, bytes: &[u8]) -> Result<()> {
         .filter(|parent| !parent.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
     fs::create_dir_all(parent)?;
-    let mut temporary = tempfile::NamedTempFile::new_in(parent)
-        .with_context(|| format!("creating finalization result beside {}", path.display()))?;
-    temporary.write_all(bytes)?;
-    temporary.as_file_mut().sync_all()?;
-    temporary
-        .persist_noclobber(path)
-        .map_err(|error| error.error)
-        .with_context(|| format!("installing registry finalization result {}", path.display()))?;
-    File::open(parent)?.sync_all()?;
-    Ok(())
+    aos_fs::write_atomic(
+        path,
+        bytes,
+        aos_fs::AtomicWriteOptions::new().overwrite(aos_fs::OverwritePolicy::FailIfExists),
+    )
+    .with_context(|| format!("installing registry finalization result {}", path.display()))
 }

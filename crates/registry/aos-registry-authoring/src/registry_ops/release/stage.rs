@@ -21,6 +21,7 @@ pub(super) fn print_stage_record(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn stage_registry_release(
     dir: &Path,
     registry: &str,

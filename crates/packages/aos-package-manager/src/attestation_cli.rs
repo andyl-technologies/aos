@@ -105,9 +105,10 @@ pub(crate) fn read_attestation_measurement(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn run_verify_package_attestation(
     config: &config::ApmConfig,
-    event_log: &PathBuf,
+    event_log: &Path,
     measurement: AttestationMeasurement,
     catalog_files: &[PathBuf],
     pcr15_baseline: &Option<String>,
@@ -295,54 +296,17 @@ pub(crate) fn clear_attestation_result(path: &Path) -> Result<()> {
 }
 
 pub(crate) fn write_attestation_result(path: &Path, value: &serde_json::Value) -> Result<()> {
-    use std::io::Write;
-    use std::os::unix::fs::PermissionsExt;
-
-    let parent = path
-        .parent()
+    path.parent()
         .filter(|parent| !parent.as_os_str().is_empty())
         .context("package attestation result path must have a parent directory")?;
     let mut bytes = serde_json::to_vec(value).context("encoding package attestation result")?;
     bytes.push(b'\n');
 
-    let mut temporary = tempfile::NamedTempFile::new_in(parent).with_context(|| {
-        format!(
-            "creating package attestation result beside {}",
-            path.display()
-        )
-    })?;
-    temporary
-        .as_file()
-        .set_permissions(std::fs::Permissions::from_mode(0o644))
-        .with_context(|| {
-            format!(
-                "setting package attestation result mode for {}",
-                path.display()
-            )
-        })?;
-    temporary
-        .write_all(&bytes)
-        .with_context(|| format!("writing package attestation result for {}", path.display()))?;
-    temporary
-        .as_file()
-        .sync_all()
-        .with_context(|| format!("syncing package attestation result for {}", path.display()))?;
-    temporary
-        .persist(path)
-        .map_err(|error| error.error)
+    aos_fs::write_atomic(path, &bytes, aos_fs::AtomicWriteOptions::new().mode(0o644))
         .with_context(|| {
             format!(
                 "atomically replacing package attestation result {}",
                 path.display()
-            )
-        })?;
-
-    std::fs::File::open(parent)
-        .and_then(|directory| directory.sync_all())
-        .with_context(|| {
-            format!(
-                "syncing package attestation result directory {}",
-                parent.display()
             )
         })
 }
@@ -532,7 +496,7 @@ pub(crate) fn read_attestation_nonce(nonce: &Option<String>, nonce_file: &Option
 
 pub(crate) fn run_produce_package_attestation_quote(
     nonce: &str,
-    output_dir: &PathBuf,
+    output_dir: &Path,
     printer: &Printer,
 ) -> Result<()> {
     let quote = package_attestation::produce_package_quote(nonce, output_dir)?;
@@ -551,11 +515,11 @@ pub(crate) fn run_produce_package_attestation_quote(
 }
 
 pub(crate) fn run_enroll_package_attestation_quote(
-    quote_dir: &PathBuf,
-    catalog_file: &PathBuf,
+    quote_dir: &Path,
+    catalog_file: &Path,
     label: &str,
     method: AttestEnrollmentMethod,
-    evidence_file: &PathBuf,
+    evidence_file: &Path,
     printer: &Printer,
 ) -> Result<()> {
     let enrollment = package_attestation::enroll_quote_identity(

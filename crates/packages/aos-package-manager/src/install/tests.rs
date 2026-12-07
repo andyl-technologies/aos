@@ -94,37 +94,6 @@ fn install_summary_reports_unknown_download_sizes_instead_of_zero() {
 }
 
 #[test]
-fn format_size_bytes() {
-    assert_eq!(format_size(500), "500 B");
-}
-
-#[test]
-fn format_size_zero() {
-    assert_eq!(format_size(0), "0 B");
-}
-
-#[test]
-fn format_size_kib() {
-    assert_eq!(format_size(2048), "2.0 KiB");
-}
-
-#[test]
-fn format_size_mib() {
-    assert_eq!(format_size(3_300_000), "3.1 MiB");
-}
-
-#[test]
-fn format_size_gib() {
-    assert_eq!(format_size(2_147_483_648), "2.0 GiB");
-}
-
-#[test]
-fn format_size_boundary_1024() {
-    // Exactly 1024 bytes should display as KiB.
-    assert_eq!(format_size(1024), "1.0 KiB");
-}
-
-#[test]
 fn platform_returns_valid() {
     let p = native_platform();
     aos_registry_format::consumer::validate_platform_name(&p).unwrap();
@@ -976,21 +945,6 @@ fn obsolete_installed_hashes_drops_entries_outside_needed_set() {
 }
 
 #[test]
-fn chrono_iso8601_epoch() {
-    let result = chrono_iso8601(0);
-    assert_eq!(result, "1970-01-01T00:00:00Z");
-}
-
-#[test]
-fn chrono_iso8601_known_date() {
-    // 2026-02-16T00:00:00Z = 1771200000 (approximate, we just check format).
-    let result = chrono_iso8601(1771200000);
-    assert!(result.starts_with("2026-"));
-    assert!(result.ends_with('Z'));
-    assert_eq!(result.len(), 20); // "YYYY-MM-DDTHH:MM:SSZ"
-}
-
-#[test]
 fn copy_roots_copies_symlinks() {
     let tmp = TempDir::new().unwrap();
 
@@ -1167,19 +1121,5 @@ fn copy_roots_except_hashes_skips_replaced_roots() {
             .join("src/cccccccccccccccccccccccccccccccc")
             .symlink_metadata()
             .is_ok()
-    );
-}
-
-#[test]
-fn days_to_ymd_epoch() {
-    assert_eq!(aos_core::time::format_iso8601_utc(0), "1970-01-01T00:00:00Z");
-}
-
-#[test]
-fn days_to_ymd_known_date() {
-    // 2000-01-01 is day 10957 since epoch.
-    assert_eq!(
-        aos_core::time::format_iso8601_utc(10_957 * 86_400),
-        "2000-01-01T00:00:00Z"
     );
 }

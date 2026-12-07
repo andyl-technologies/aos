@@ -7,6 +7,7 @@ mod discovery;
 mod dispatch;
 mod git;
 mod hash_refresh;
+mod http;
 mod inventory;
 mod lifecycle;
 mod materialize;

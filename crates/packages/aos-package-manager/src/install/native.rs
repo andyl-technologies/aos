@@ -66,6 +66,7 @@ pub(crate) async fn realize_modules(
     .await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn discover_modules(
     config: &ApmConfig,
     registries: &RegistrySet,
@@ -639,6 +640,7 @@ pub(crate) fn validate_package_envelopes(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn prepare(
     config: &ApmConfig,
     profile: &Profile,
@@ -664,6 +666,7 @@ pub(crate) fn prepare(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn prepare_with_inputs(
     config: &ApmConfig,
     profile: &Profile,
@@ -1057,7 +1060,7 @@ pub fn reconfigure_at(
         .current_generation()?
         .context("native configuration requires an active profile")?;
     let base = crate::profile::deployment::committed_generation(&profile.path, current.number)?;
-    let installed = crate::profile::meta::list_meta(&profile)?;
+    let installed = crate::profile::meta::list_meta(profile)?;
     let (_, mut descriptor) = crate::native_deployment::read_retained_evaluation_in(
         &current.path.join("evaluation.json"),
         &base.deployment,
@@ -1098,7 +1101,7 @@ pub fn reconfigure_at(
     let packages = configuration::acquire(config, names, &installed, printer)?;
     let prepared = prepare_with_inputs(
         config,
-        &profile,
+        profile,
         &packages.registries,
         &installed,
         &packages.closures,
@@ -1137,7 +1140,7 @@ pub fn reconfigure_at(
     let generation = profile.new_generation()?;
     configuration::stage(&generation, profile, &installed, &packages, &prepared)?;
     crate::profile::merge::build_generation_fhs_tree(&generation, printer)?;
-    prepared.commit(&profile, &generation)?;
+    prepared.commit(profile, &generation)?;
     printer.success(&format!("Configured generation {}.", generation.number));
     Ok(())
 }

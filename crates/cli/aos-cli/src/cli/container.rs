@@ -30,6 +30,7 @@ impl From<ContainerFormat> for aos_oci::ArtifactFormat {
 }
 
 #[derive(Subcommand)]
+#[allow(clippy::large_enum_variant)]
 pub enum ContainerCommand {
     /// List Nix-defined container images
     List,

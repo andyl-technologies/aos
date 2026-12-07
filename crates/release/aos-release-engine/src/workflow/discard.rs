@@ -6,8 +6,7 @@
 //! publication has already started (`releasing` or `released`) or whose
 //! revision disagrees with `--stage-revision`.
 
-use std::fs::{self, File};
-use std::io::Write as _;
+use std::fs;
 use std::path::Path;
 
 use anyhow::{Context as _, Result, bail, ensure};
@@ -114,20 +113,9 @@ fn validate_discardable(
 
 /// Atomically replaces `stage.json` with canonical JSON bytes.
 fn persist_stage_record(path: &Path, record: &StageRecord) -> Result<()> {
-    let parent = path
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
     let bytes = canonical::to_vec(record)?;
-    let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
-    temporary.write_all(&bytes)?;
-    temporary.as_file_mut().sync_all()?;
-    temporary
-        .persist(path)
-        .map_err(|error| error.error)
-        .with_context(|| format!("updating {}", path.display()))?;
-    File::open(parent)?.sync_all()?;
-    Ok(())
+    aos_fs::write_atomic(path, &bytes, aos_fs::AtomicWriteOptions::new())
+        .with_context(|| format!("updating {}", path.display()))
 }
 
 #[cfg(test)]

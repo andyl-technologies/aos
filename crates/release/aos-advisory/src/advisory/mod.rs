@@ -16,7 +16,6 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context as _, Result, bail};
 use aos_cli_ui::output::Printer;
@@ -95,7 +94,7 @@ impl CalendarDate {
         if !(1..=12).contains(&month) {
             bail!("month out of range in date {value:?}");
         }
-        let max_day = days_in_month(year, month);
+        let max_day = aos_core::time::days_in_month(i64::from(year), u32::from(month)) as u8;
         if day < 1 || day > max_day {
             bail!("day out of range in date {value:?}");
         }
@@ -103,41 +102,23 @@ impl CalendarDate {
     }
 
     fn today_utc() -> Result<Self> {
-        let elapsed = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .context("system clock is earlier than UNIX epoch")?;
-        let days =
-            i64::try_from(elapsed.as_secs() / 86_400).context("UTC calendar day count overflow")?;
+        let days = i64::try_from(aos_core::time::unix_now_secs() / 86_400)
+            .context("UTC calendar day count overflow")?;
         Ok(Self::from_days_since_epoch(days))
     }
 
-    /// Converts a Gregorian calendar date to days since 1970-01-01 using
-    /// Howard Hinnant's civil-calendar algorithm.
     fn days_since_epoch(self) -> i64 {
-        let year = i64::from(self.year) - i64::from(self.month <= 2);
-        let era = year.div_euclid(400);
-        let year_of_era = year - era * 400;
-        let month = i64::from(self.month);
-        let day = i64::from(self.day);
-        let day_of_year = (153 * (month + if month > 2 { -3 } else { 9 }) + 2) / 5 + day - 1;
-        let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
-        era * 146_097 + day_of_era - 719_468
+        aos_core::time::days_from_civil(
+            i64::from(self.year),
+            u32::from(self.month),
+            u32::from(self.day),
+        )
     }
 
     fn from_days_since_epoch(days: i64) -> Self {
-        let z = days + 719_468;
-        let era = z.div_euclid(146_097);
-        let day_of_era = z - era * 146_097;
-        let year_of_era =
-            (day_of_era - day_of_era / 1_460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
-        let year = year_of_era + era * 400;
-        let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
-        let mp = (5 * day_of_year + 2) / 153;
-        let day = day_of_year - (153 * mp + 2) / 5 + 1;
-        let month = mp + if mp < 10 { 3 } else { -9 };
-        let year = year + i64::from(month <= 2);
+        let (year, month, day) = aos_core::time::civil_from_days(days);
         Self {
-            year: year as i32,
+            year,
             month: month as u8,
             day: day as u8,
         }
@@ -161,21 +142,6 @@ impl fmt::Display for CalendarDate {
             "{:04}-{:02}-{:02}",
             self.year, self.month, self.day
         )
-    }
-}
-
-fn days_in_month(year: i32, month: u8) -> u8 {
-    match month {
-        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
-        4 | 6 | 9 | 11 => 30,
-        2 => {
-            if (year % 4 == 0 && year % 100 != 0) || year % 400 == 0 {
-                29
-            } else {
-                28
-            }
-        }
-        _ => 0,
     }
 }
 

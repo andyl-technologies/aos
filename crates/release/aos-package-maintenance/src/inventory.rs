@@ -561,6 +561,57 @@ pub enum ManifestSignatureFormat {
     Openpgp,
 }
 
+impl ManifestSignatureFormat {
+    /// Validates the authentication fields paired with a `SignedSha256Sums`
+    /// specification or rendered plan intent.
+    pub(crate) fn validate_manifest_auth(
+        self,
+        namespace: Option<&str>,
+        trusted_keys: &[String],
+        keyring_path: Option<&str>,
+        unit_id: &UnitId,
+    ) -> Result<()> {
+        match self {
+            Self::Sshsig => {
+                let ns = namespace.ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "unit {unit_id} signed-sha256sums with sshsig requires a namespace"
+                    )
+                })?;
+                validate_sshsig_namespace(ns, unit_id)?;
+                validate_trusted_ed25519_keys(trusted_keys, unit_id)?;
+                if keyring_path.is_some() {
+                    bail!(
+                        "unit {unit_id} signed-sha256sums with sshsig cannot declare keyringPath"
+                    );
+                }
+            }
+            Self::Ed25519 => {
+                if namespace.is_some() || keyring_path.is_some() {
+                    bail!(
+                        "unit {unit_id} signed-sha256sums with ed25519 cannot declare namespace or keyringPath"
+                    );
+                }
+                validate_trusted_ed25519_keys(trusted_keys, unit_id)?;
+            }
+            Self::Openpgp => {
+                if namespace.is_some() || !trusted_keys.is_empty() {
+                    bail!(
+                        "unit {unit_id} signed-sha256sums with openpgp cannot declare namespace or trustedKeys"
+                    );
+                }
+                let path = keyring_path.ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "unit {unit_id} signed-sha256sums with openpgp requires keyringPath"
+                    )
+                })?;
+                validate_keyring_path(path, unit_id)?;
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Declares upstream cryptographic authenticity verification for one source slot.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(
@@ -694,48 +745,12 @@ impl SourceVerificationSpec {
                     slot_id,
                     components,
                 )?;
-                match signature_format {
-                    ManifestSignatureFormat::Sshsig => {
-                        let ns = namespace.as_deref().ok_or_else(|| {
-                            anyhow::anyhow!(
-                                "unit {unit_id} signed-sha256sums with sshsig requires a namespace"
-                            )
-                        })?;
-                        validate_sshsig_namespace(ns, unit_id)?;
-                        validate_trusted_ed25519_keys(trusted_keys, unit_id)?;
-                        if keyring_path.is_some() {
-                            bail!(
-                                "unit {unit_id} signed-sha256sums with sshsig cannot declare keyringPath"
-                            );
-                        }
-                    }
-                    ManifestSignatureFormat::Ed25519 => {
-                        if namespace.is_some() {
-                            bail!(
-                                "unit {unit_id} signed-sha256sums with ed25519 cannot declare namespace"
-                            );
-                        }
-                        validate_trusted_ed25519_keys(trusted_keys, unit_id)?;
-                        if keyring_path.is_some() {
-                            bail!(
-                                "unit {unit_id} signed-sha256sums with ed25519 cannot declare keyringPath"
-                            );
-                        }
-                    }
-                    ManifestSignatureFormat::Openpgp => {
-                        if namespace.is_some() || !trusted_keys.is_empty() {
-                            bail!(
-                                "unit {unit_id} signed-sha256sums with openpgp cannot declare namespace or trustedKeys"
-                            );
-                        }
-                        let path = keyring_path.as_deref().ok_or_else(|| {
-                            anyhow::anyhow!(
-                                "unit {unit_id} signed-sha256sums with openpgp requires keyringPath"
-                            )
-                        })?;
-                        validate_keyring_path(path, unit_id)?;
-                    }
-                }
+                signature_format.validate_manifest_auth(
+                    namespace.as_deref(),
+                    trusted_keys,
+                    keyring_path.as_deref(),
+                    unit_id,
+                )?;
                 if let Some(segment) = artifact_name {
                     validate_url_segment(segment, unit_id, component_id, slot_id, components)?;
                 }
@@ -1382,8 +1397,9 @@ fn validate_repository_path(path: &str, label: &str) -> Result<()> {
     Ok(())
 }
 
-fn validate_owner(owner: &str) -> Result<()> {
+pub(crate) fn validate_owner(owner: &str) -> Result<()> {
     if owner.is_empty()
+        || owner.len() > 4096
         || owner.starts_with('/')
         || owner.ends_with('/')
         || owner

@@ -167,8 +167,7 @@ fn extract_language_ref(entries: &mut Vec<DocEntry>) {
                     .name
                     .to_ascii_lowercase()
                     .replace(' ', "-")
-                    .replace('(', "")
-                    .replace(')', "")
+                    .replace(['(', ')'], "")
             );
             entries.push(DocEntry {
                 path: doc_path,

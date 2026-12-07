@@ -67,7 +67,8 @@ rustix = { workspace = true, features = ["process"] }
 aos-module-format = { workspace = true, optional = true }
 aos-activation = { workspace = true }
 aos-core = { workspace = true }
-aos-transfer = { workspace = true, features = ["direct-upload"] }
+aos-fs = { workspace = true }
+aos-transfer = { workspace = true, features = ["direct-upload", "transfer"] }
 aos-oci = { workspace = true }
 aos-oci-types = { workspace = true }
 aos-build-server = { workspace = true }
@@ -134,7 +135,9 @@ uuid = { workspace = true }
 zstd = { workspace = true }
 
 [lints.clippy]
+all = { level = "deny", priority = -1 }
 disallowed_methods = "allow"
 disallowed_types = "allow"
 expect_used = "deny"
+float_arithmetic = "deny"
 unwrap_used = "deny"

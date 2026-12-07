@@ -20,7 +20,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use anyhow::{Context, Result};
 use rand::Rng;
 use rusqlite::{Connection, OptionalExtension, params};
-use sha2::{Digest, Sha256};
+use aos_core::Sha256Digest;
 
 /// One hour in seconds, used as the grace period during token rotation.
 const ROTATION_GRACE_SECS: i64 = 3600;
@@ -234,11 +234,11 @@ impl TokenStore {
         }
 
         // Expired tokens are invalid.
-        if let Some(exp) = raw.expires_at {
-            if now >= exp {
-                tracing::warn!(token_id = %raw.id, "token validation failed: expired");
-                return Ok(None);
-            }
+        if let Some(exp) = raw.expires_at
+            && now >= exp
+        {
+            tracing::warn!(token_id = %raw.id, "token validation failed: expired");
+            return Ok(None);
         }
 
         Ok(Some(raw.into_record()?))
@@ -477,9 +477,7 @@ impl RawRow {
 
 /// Compute the lowercase hex SHA-256 digest of a string.
 fn sha256_hex(input: &str) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(input.as_bytes());
-    hex::encode(hasher.finalize())
+    Sha256Digest::of_bytes(input.as_bytes()).hex()
 }
 
 #[cfg(test)]

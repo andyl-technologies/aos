@@ -44,7 +44,7 @@ use crate::types::{RegistryFile, RegistryState, RegistryUploadAuthConfig, Signin
 /// registries, so independent registries remain concurrent.
 #[derive(Debug)]
 pub struct RegistryStateLock {
-    _file: File,
+    _lock: aos_fs::FileLock,
 }
 
 impl RegistryStateLock {
@@ -91,10 +91,10 @@ fn acquire_lock(lock_path: &Path) -> Result<RegistryStateLock> {
         .write(true)
         .open(lock_path)
         .with_context(|| format!("opening {}", lock_path.display()))?;
-    rustix::fs::flock(&file, rustix::fs::FlockOperation::LockExclusive)
+    let lock = aos_fs::FileLock::lock_exclusive(file)
         .with_context(|| format!("locking {}", lock_path.display()))?;
 
-    Ok(RegistryStateLock { _file: file })
+    Ok(RegistryStateLock { _lock: lock })
 }
 
 // ---------------------------------------------------------------------------

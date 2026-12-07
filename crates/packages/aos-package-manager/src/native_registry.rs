@@ -485,6 +485,7 @@ impl<'a> NativeRegistry<'a> {
         self.admission
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn resolve_scope(
         &mut self,
         system: &str,

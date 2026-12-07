@@ -28,6 +28,7 @@ rust_library(
     proc_macro_deps = ["@aos_crates//:async-trait"],
     deps = [
         "//crates/artifacts/aos-nar:aos_nar",
+        "//crates/core/aos-fs:aos_fs",
         "//crates/hub/aos-hub-api:aos_hub_api",
         "//crates/hub/aos-hub-client:aos_hub_client",
         "//crates/nix/aos-nix:aos_nix",

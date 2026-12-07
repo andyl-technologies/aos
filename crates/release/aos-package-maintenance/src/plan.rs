@@ -20,7 +20,7 @@ use crate::inventory::{
     ArtifactInput, ArtifactMaterializer, ArtifactOutput, ComponentVersion, HashMode,
     ManifestSignatureFormat, ProjectionField, RiskLevel, SourceFetcher, SourceVerificationSpec,
     UrlPart, UrlScheme, UrlSegment, UrlTemplate, VersionProjection, validate_keyring_path,
-    validate_sshsig_namespace, validate_trusted_ed25519_keys,
+    validate_owner, validate_sshsig_namespace, validate_trusted_ed25519_keys,
 };
 use crate::workflow::DiscoveryDecision;
 
@@ -1045,43 +1045,12 @@ fn validate_verification_intent(intent: &SourceVerificationIntent, unit_id: &Uni
         } => {
             validate_https_url_list(manifest_urls, "manifest")?;
             validate_https_url_list(signature_urls, "signature")?;
-            match signature_format {
-                ManifestSignatureFormat::Sshsig => {
-                    let ns = namespace.as_deref().ok_or_else(|| {
-                        anyhow::anyhow!(
-                            "unit {unit_id} signed-sha256-sums with sshsig requires namespace"
-                        )
-                    })?;
-                    validate_sshsig_namespace(ns, unit_id)?;
-                    validate_trusted_ed25519_keys(trusted_keys, unit_id)?;
-                    if keyring_path.is_some() {
-                        bail!(
-                            "unit {unit_id} signed-sha256-sums with sshsig cannot declare keyringPath"
-                        );
-                    }
-                }
-                ManifestSignatureFormat::Ed25519 => {
-                    if namespace.is_some() || keyring_path.is_some() {
-                        bail!(
-                            "unit {unit_id} signed-sha256-sums with ed25519 cannot declare namespace or keyringPath"
-                        );
-                    }
-                    validate_trusted_ed25519_keys(trusted_keys, unit_id)?;
-                }
-                ManifestSignatureFormat::Openpgp => {
-                    if namespace.is_some() || !trusted_keys.is_empty() {
-                        bail!(
-                            "unit {unit_id} signed-sha256-sums with openpgp cannot declare namespace or trustedKeys"
-                        );
-                    }
-                    let path = keyring_path.as_deref().ok_or_else(|| {
-                        anyhow::anyhow!(
-                            "unit {unit_id} signed-sha256-sums with openpgp requires keyringPath"
-                        )
-                    })?;
-                    validate_keyring_path(path, unit_id)?;
-                }
-            }
+            signature_format.validate_manifest_auth(
+                namespace.as_deref(),
+                trusted_keys,
+                keyring_path.as_deref(),
+                unit_id,
+            )?;
             if let Some(name) = artifact_name {
                 validate_artifact_name(name)?;
             }
@@ -1150,26 +1119,6 @@ fn component_mutation(
         expected: expected.to_string(),
         replacement: replacement.to_string(),
     }
-}
-
-fn validate_owner(owner: &str) -> Result<()> {
-    let path = std::path::Path::new(owner);
-    if owner.is_empty()
-        || owner.len() > 4096
-        || path.is_absolute()
-        || !owner.starts_with("pkgs/")
-        || path.components().any(|component| {
-            matches!(
-                component,
-                std::path::Component::ParentDir
-                    | std::path::Component::CurDir
-                    | std::path::Component::RootDir
-            )
-        })
-    {
-        bail!("plan owner path is unsafe");
-    }
-    Ok(())
 }
 
 #[derive(Serialize)]

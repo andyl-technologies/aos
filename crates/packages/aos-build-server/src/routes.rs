@@ -74,6 +74,7 @@ use tracing;
 /// View names become filesystem path components under `gcroots/` and
 /// `meta/`, so names containing path traversal sequences (`..`), directory
 /// separators, or null bytes are rejected with `400 Bad Request`.
+#[allow(clippy::result_large_err)]
 fn validate_view_name(name: &str) -> Result<(), Response> {
     if crate::views::validate_view_name(name).is_err() {
         tracing::warn!(view = %name, "rejected invalid view name");
@@ -83,6 +84,7 @@ fn validate_view_name(name: &str) -> Result<(), Response> {
 }
 
 /// Parses a canonical store hash from an HTTP path component.
+#[allow(clippy::result_large_err)]
 fn parse_store_hash(value: &str) -> Result<StoreHash, Response> {
     value.parse().map_err(|error| {
         tracing::warn!(hash = %value, %error, "rejected invalid store hash");
@@ -229,15 +231,14 @@ fn build_connectrpc_router(
     let router = cache_svc.register(router);
     let router = build_svc.register(router);
     let router = gc_svc.register(router);
-    let router = auth_svc.register(router);
-
-    router
+    auth_svc.register(router)
 }
 
 // ---------------------------------------------------------------------------
 // Read-only endpoints (respect anonymous_read)
 // ---------------------------------------------------------------------------
 
+#[allow(clippy::result_large_err)]
 fn require_rest_read_access(
     auth: &AuthResult,
     view: &str,
@@ -542,10 +543,10 @@ fn invalid_range_response(total: Option<u64>) -> Response {
     response
         .headers_mut()
         .insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
-    if let Some(total) = total {
-        if let Ok(value) = HeaderValue::from_str(&format!("bytes */{total}")) {
-            response.headers_mut().insert(header::CONTENT_RANGE, value);
-        }
+    if let Some(total) = total
+        && let Ok(value) = HeaderValue::from_str(&format!("bytes */{total}"))
+    {
+        response.headers_mut().insert(header::CONTENT_RANGE, value);
     }
     response
 }
@@ -854,10 +855,10 @@ async fn build_handler(
     let live_stream = BroadcastStream::new(rx).filter_map(move |result| match result {
         Ok(event) => {
             // Skip events we already replayed.
-            if let Some(max_id) = highest_replayed {
-                if event.id <= max_id {
-                    return None;
-                }
+            if let Some(max_id) = highest_replayed
+                && event.id <= max_id
+            {
+                return None;
             }
             Some(Ok::<_, Infallible>(event.to_sse()))
         }
@@ -981,8 +982,7 @@ async fn build_closure_handler(
     }
     drop(merged_tx); // Close when all spawned tasks finish.
 
-    let stream =
-        tokio_stream::wrappers::ReceiverStream::new(merged_rx).map(|s| Ok::<_, Infallible>(s));
+    let stream = tokio_stream::wrappers::ReceiverStream::new(merged_rx).map(Ok::<_, Infallible>);
 
     let body = Body::from_stream(stream);
 

@@ -160,6 +160,7 @@ impl Deref for Cli {
 }
 
 #[derive(Subcommand)]
+#[allow(clippy::large_enum_variant)]
 pub enum ApmCommand {
     #[command(flatten)]
     Package(aos_package_manager::PackageCommand),
@@ -213,6 +214,7 @@ impl Deref for ApmCli {
 }
 
 #[derive(Subcommand)]
+#[allow(clippy::large_enum_variant)]
 pub enum AprCommand {
     #[command(flatten)]
     Registry(aos_registry_authoring::RegistryCommand),

@@ -186,20 +186,6 @@ fn resolve_dependency_names_unknown_stays_hash() {
     }
 }
 
-// 6. format_size_units
-#[test]
-fn format_size_units() {
-    assert_eq!(format_size(0), "0 B");
-    assert_eq!(format_size(512), "512 B");
-    assert_eq!(format_size(1023), "1023 B");
-    assert_eq!(format_size(1024), "1.0 KiB");
-    assert_eq!(format_size(1536), "1.5 KiB");
-    assert_eq!(format_size(1048576), "1.0 MiB");
-    assert_eq!(format_size(14_893_056), "14.2 MiB");
-    assert_eq!(format_size(1_073_741_824), "1.0 GiB");
-    assert_eq!(format_size(2_684_354_560), "2.5 GiB");
-}
-
 // 7. list_installed_filters_correctly
 #[test]
 fn list_installed_filters_correctly() {

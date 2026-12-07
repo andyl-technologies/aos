@@ -9,10 +9,10 @@
 //! {"upload_id":"provider-id","part_size":8388608,"parts":[[1,"etag"]]}
 //! ```
 
-use std::io::Write as _;
 use std::path::PathBuf;
 
 use anyhow::{Context as _, Result};
+use aos_fs::{AtomicWriteOptions, FileLock, write_atomic};
 use aos_transfer::MultipartSource;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
@@ -25,30 +25,10 @@ pub(crate) struct Checkpoint {
     pub(crate) parts: Vec<(u32, String)>,
 }
 
-/// Releases transfer ownership even if a subprocess inherited the descriptor.
-pub(crate) struct TransferLock {
-    file: std::fs::File,
-}
-
-impl TransferLock {
-    pub(crate) fn acquire(file: std::fs::File) -> Result<Self> {
-        file.try_lock()?;
-        Ok(Self { file })
-    }
-}
-
-impl Drop for TransferLock {
-    fn drop(&mut self) {
-        // Closing only this descriptor can leave a forked child holding the
-        // same open-file description until exec. Ownership ends with the guard.
-        let _ = self.file.unlock();
-    }
-}
-
 /// Holds an OS advisory lock until this transfer finishes or its process exits.
 pub(crate) struct ResumeJournal {
     path: PathBuf,
-    _lock: TransferLock,
+    _lock: FileLock,
 }
 
 impl ResumeJournal {
@@ -82,7 +62,7 @@ impl ResumeJournal {
             .read(true)
             .write(true)
             .open(root.join(format!("{key}.lock")))?;
-        let lock = TransferLock::acquire(lock)
+        let lock = FileLock::try_lock_exclusive(lock)
             .context("another process is transferring this exact object")?;
         Ok(Self {
             path: root.join(format!("{key}.json")),
@@ -101,14 +81,9 @@ impl ResumeJournal {
     }
 
     pub(crate) fn write(&self, checkpoint: &Checkpoint) -> Result<()> {
-        let parent = self.path.parent().context("upload journal has no parent")?;
-        let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
-        temporary.write_all(&serde_json::to_vec(checkpoint)?)?;
-        temporary.as_file().sync_all()?;
-        temporary
-            .persist(&self.path)
+        let bytes = serde_json::to_vec(checkpoint)?;
+        write_atomic(&self.path, &bytes, AtomicWriteOptions::new().mode(0o600))
             .context("replacing durable multipart checkpoint")?;
-        std::fs::File::open(parent)?.sync_all()?;
         Ok(())
     }
 
@@ -177,23 +152,22 @@ mod tests {
     use super::*;
 
     #[test]
-    fn transfer_lock_releases_ownership_despite_a_retained_descriptor() {
-        let file = tempfile::NamedTempFile::new().unwrap();
-        let open = || {
-            std::fs::File::options()
-                .read(true)
-                .write(true)
-                .open(file.path())
-                .unwrap()
-        };
-        let lock = TransferLock::acquire(open()).unwrap();
-        let inherited = lock.file.try_clone().unwrap();
+    fn resume_journal_releases_lock_despite_a_retained_descriptor() {
+        let dir = tempfile::tempdir().unwrap();
+        let journal =
+            ResumeJournal::open_at(dir.path().to_path_buf(), "ns", "obj.nar", 42, "abc").unwrap();
+        let inherited = journal._lock.file().try_clone().unwrap();
 
-        assert!(TransferLock::acquire(open()).is_err());
-        drop(lock);
+        assert!(
+            ResumeJournal::open_at(dir.path().to_path_buf(), "ns", "obj.nar", 42, "abc").is_err()
+        );
+        drop(journal);
 
-        let next = TransferLock::acquire(open()).unwrap();
-        assert!(TransferLock::acquire(open()).is_err());
+        let next =
+            ResumeJournal::open_at(dir.path().to_path_buf(), "ns", "obj.nar", 42, "abc").unwrap();
+        assert!(
+            ResumeJournal::open_at(dir.path().to_path_buf(), "ns", "obj.nar", 42, "abc").is_err()
+        );
         drop(next);
         drop(inherited);
     }

@@ -14,7 +14,6 @@ use aos_package_maintenance::discovery::{
 use aos_package_maintenance::envelope::InventoryEnvelopeV1;
 use aos_package_maintenance::inventory::{Component, DiscoveryProvider, VersionScheme};
 use aos_package_maintenance::workflow::TaskStatus;
-use futures_util::StreamExt as _;
 use reqwest::header::{ACCEPT, LINK, USER_AGENT};
 use serde_json::Value;
 use url::Url;
@@ -88,23 +87,8 @@ pub(super) async fn scan(
     let mut repology_fallbacks = 0_u64;
     let mut last_repology_request = None;
     let mut fallback_limit_reported = false;
-    let client = reqwest::Client::builder()
-        .connect_timeout(UPSTREAM_CONNECT_TIMEOUT)
-        .timeout(UPSTREAM_REQUEST_TIMEOUT)
-        .redirect(reqwest::redirect::Policy::custom(|attempt| {
-            let same_origin = attempt.previous().first().is_none_or(|initial| {
-                initial.scheme() == attempt.url().scheme()
-                    && initial.host_str() == attempt.url().host_str()
-                    && initial.port_or_known_default() == attempt.url().port_or_known_default()
-            });
-            if attempt.previous().len() >= 5 || !same_origin {
-                attempt.stop()
-            } else {
-                attempt.follow()
-            }
-        }))
-        .build()
-        .context("constructing upstream HTTP client")?;
+    let client =
+        crate::http::same_origin_client(UPSTREAM_CONNECT_TIMEOUT, UPSTREAM_REQUEST_TIMEOUT)?;
 
     let mut units = Vec::with_capacity(envelope.inventory.units.len());
     let total_units = u64::try_from(envelope.inventory.units.len()).unwrap_or(u64::MAX);
@@ -1159,19 +1143,7 @@ fn repology_version_is_relevant(
 }
 
 async fn bounded_body(response: reqwest::Response) -> Result<Vec<u8>> {
-    if response
-        .content_length()
-        .is_some_and(|length| length > MAX_RESPONSE_BYTES as u64)
-    {
-        bail!("provider response exceeds byte limit");
-    }
-    let mut stream = response.bytes_stream();
-    let mut bytes = Vec::new();
-    while let Some(chunk) = stream.next().await {
-        let chunk = chunk.context("reading provider response")?;
-        append_response(&mut bytes, &chunk)?;
-    }
-    Ok(bytes)
+    crate::http::read_bounded_body(response, MAX_RESPONSE_BYTES, "provider response").await
 }
 
 fn append_response(output: &mut Vec<u8>, bytes: &[u8]) -> Result<()> {

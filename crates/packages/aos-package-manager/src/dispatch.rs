@@ -127,11 +127,10 @@ pub async fn run(
     } = command
     {
         let generation = profile::deployment::current_committed_generation(profile)?;
-        if !*committed_during_recovery {
-            if let Some(generation) = generation {
+        if !*committed_during_recovery
+            && let Some(generation) = generation {
                 profile::deployment::committed_generation(profile, generation)?;
             }
-        }
         println!("{}", serde_json::json!({"generation": generation}));
         return Ok(());
     }

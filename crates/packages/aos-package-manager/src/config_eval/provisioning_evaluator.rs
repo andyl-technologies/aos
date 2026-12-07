@@ -89,7 +89,7 @@ pub(crate) fn evaluate(
     temporary_roots.retain(projection_source_roots(&descriptor)?, cancellation)?;
     let (library_root, _) = aos_deployment::nix::store_root_and_suffix(&descriptor.library)?;
     ensure!(
-        library_root == PathBuf::from(&authorized.base_library.store_path),
+        library_root == authorized.base_library.store_path,
         "native evaluator library differs from the admitted authorization library"
     );
     let (library_hash, _) =
@@ -244,7 +244,6 @@ fn marker_uuid_for_source(
 
 fn generate_marker_uuid() -> String {
     let mut bytes = [0_u8; 16];
-    #[allow(clippy::disallowed_methods)]
     rand::rng().fill_bytes(&mut bytes);
     bytes[6] = (bytes[6] & 0x0f) | 0x40;
     bytes[8] = (bytes[8] & 0x3f) | 0x80;

@@ -13,6 +13,7 @@ test-support = ["signing"]
 thiserror.workspace = true
 aos-nar.workspace = true
 aos-core = { workspace = true }
+aos-fs = { workspace = true }
 aos-sshsig = { workspace = true }
 aos-transfer = { workspace = true, features = ["transfer"] }
 aos-hub-client = { workspace = true }
@@ -42,7 +43,9 @@ ssh-key = { workspace = true }
 flate2 = { workspace = true }
 
 [lints.clippy]
+all = { level = "deny", priority = -1 }
 disallowed_methods = "allow"
 disallowed_types = "allow"
 expect_used = "deny"
+float_arithmetic = "deny"
 unwrap_used = "deny"

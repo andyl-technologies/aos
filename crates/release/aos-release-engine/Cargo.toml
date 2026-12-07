@@ -11,6 +11,7 @@ clap = ["dep:clap"]
 [dependencies]
 anyhow.workspace = true
 aos-cli-ui.workspace = true
+aos-fs.workspace = true
 aos-hub-api.workspace = true
 aos-hub-client.workspace = true
 aos-image-finalizer.workspace = true
@@ -47,7 +48,9 @@ aos-release-format = { workspace = true, features = ["test-support"] }
 zstd.workspace = true
 
 [lints.clippy]
+all = { level = "deny", priority = -1 }
 disallowed_methods = "allow"
 disallowed_types = "allow"
 expect_used = "deny"
+float_arithmetic = "deny"
 unwrap_used = "deny"

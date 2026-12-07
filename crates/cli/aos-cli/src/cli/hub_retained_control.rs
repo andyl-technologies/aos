@@ -383,6 +383,7 @@ pub enum HubInvitationCmd {
 }
 
 #[derive(Subcommand)]
+#[allow(clippy::large_enum_variant)]
 pub enum HubIdentityProviderCmd {
     /// Show the redacted identity-provider configuration.
     Show {
@@ -403,6 +404,7 @@ pub enum HubIdentityProviderCmd {
 }
 
 #[derive(Subcommand)]
+#[allow(clippy::large_enum_variant)]
 pub enum HubIdentityProviderSetCmd {
     /// Create and print an immutable replacement plan.
     Plan {

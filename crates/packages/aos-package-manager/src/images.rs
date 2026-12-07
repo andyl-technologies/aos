@@ -14,7 +14,6 @@
 
 use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
-use std::io::Write;
 use std::path::Path;
 
 use anyhow::{Context, Result, ensure};
@@ -145,7 +144,7 @@ pub async fn list(
         .write(true)
         .open(root.join("lock"))
         .context("opening image catalog lock")?;
-    rustix::fs::flock(&lock, rustix::fs::FlockOperation::NonBlockingLockExclusive)
+    let _lock = aos_fs::FileLock::try_lock_exclusive(lock)
         .context("image catalog is busy; retry when the other registry query finishes")?;
     let state_path = root.join("state.json");
     let mut saved = read_state(&state_path)?;
@@ -303,18 +302,9 @@ fn read_state(path: &Path) -> Result<CatalogState> {
 }
 
 fn write_state(path: &Path, state: &CatalogState) -> Result<()> {
-    let parent = path
-        .parent()
-        .context("image trust state has no directory")?;
-    let mut output =
-        tempfile::NamedTempFile::new_in(parent).context("creating image trust state")?;
-    output.write_all(&serde_json::to_vec(state)?)?;
-    output.as_file().sync_all()?;
-    output
-        .persist(path)
-        .context("persisting image trust state")?;
-    fs::File::open(parent)?.sync_all()?;
-    Ok(())
+    let bytes = serde_json::to_vec(state)?;
+    aos_fs::write_atomic(path, &bytes, aos_fs::AtomicWriteOptions::new())
+        .context("persisting image trust state")
 }
 
 /// Preserves the stricter counters while leaving exact release selection local.

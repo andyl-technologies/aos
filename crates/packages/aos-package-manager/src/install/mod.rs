@@ -124,6 +124,7 @@ struct PlannedInstall {
     resolved: Vec<ResolvedDownload>,
 }
 
+#[allow(clippy::large_enum_variant)]
 enum InstallPlanOutcome {
     EarlyReturn,
     Ready(PlannedInstall),
@@ -710,7 +711,7 @@ async fn commit_install(
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs() as i64;
-    let now_iso = chrono_iso8601(now);
+    let now_iso = aos_core::time::format_iso8601_utc_signed(now);
     let installed_flags_by_hash = installed_flags_by_hash(&installed);
     let installed_flags_by_name = installed_flags_by_name(&installed);
 
@@ -834,6 +835,7 @@ async fn commit_install(
 /// Build the machine-readable result object emitted in JSON output mode:
 /// action/status, the requested roots, the deduplicated closure, and
 /// download/import counters.
+#[allow(clippy::too_many_arguments)]
 fn install_result_json(
     status: &str,
     packages: &[String],
@@ -1496,9 +1498,9 @@ fn installed_apm_for_hash<'a>(
 /// The user-controlled flags carried across reinstalls: whether the package
 /// was explicitly installed and whether it is held from upgrades.
 #[derive(Clone, Copy, Default)]
-struct InstalledFlags {
-    explicit: bool,
-    held: bool,
+pub(crate) struct InstalledFlags {
+    pub(crate) explicit: bool,
+    pub(crate) held: bool,
 }
 
 /// Index existing explicit/held flags by store-path hash, so an unchanged
@@ -1521,7 +1523,9 @@ fn installed_flags_by_hash(installed: &[InstalledPackageRecord]) -> HashMap<&str
 
 /// Index existing explicit/held flags by package name, so a package whose
 /// store path changed (reinstall from another registry) still keeps them.
-fn installed_flags_by_name(installed: &[InstalledPackageRecord]) -> HashMap<&str, InstalledFlags> {
+pub(crate) fn installed_flags_by_name(
+    installed: &[InstalledPackageRecord],
+) -> HashMap<&str, InstalledFlags> {
     let mut flags: HashMap<&str, InstalledFlags> = HashMap::new();
 
     for meta in installed {
@@ -1911,11 +1915,6 @@ fn build_download_requests(
     }
 
     Ok(requests)
-}
-
-/// Format a Unix timestamp as an ISO 8601 UTC string (`YYYY-MM-DDTHH:MM:SSZ`).
-pub fn chrono_iso8601(epoch_secs: i64) -> String {
-    aos_core::time::format_iso8601_utc_signed(epoch_secs)
 }
 
 #[cfg(test)]

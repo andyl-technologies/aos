@@ -64,7 +64,6 @@ pub(super) async fn request_images(
 }
 
 /// Reads ambient credentials only after the caller selected Hub discovery.
-
 pub(super) async fn request_images_once(
     selection: &ImageSelectionArgs,
     resolve: bool,

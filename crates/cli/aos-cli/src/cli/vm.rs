@@ -5,6 +5,7 @@ use std::path::PathBuf;
 use clap::{Args, Subcommand, ValueEnum};
 
 #[derive(Subcommand)]
+#[allow(clippy::large_enum_variant)]
 pub enum VmCommand {
     /// Prepare and run an AOS image with QEMU.
     Run(VmRunArgs),

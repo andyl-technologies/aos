@@ -154,10 +154,10 @@ impl RegistryTransport {
 
     fn object_url(&self, relative: &str) -> Result<String> {
         validate_relative_path(relative)?;
-        if relative == "HEAD" {
-            if let Some(head_url) = &self.head_url {
-                return Ok(head_url.to_string());
-            }
+        if relative == "HEAD"
+            && let Some(head_url) = &self.head_url
+        {
+            return Ok(head_url.to_string());
         }
         // Append individual segments so '?' and '#' remain literal filename
         // bytes rather than changing the origin's query or fragment.

@@ -73,6 +73,7 @@ struct ProducerImageInfo {
 const MAX_IMAGE_INFO_BYTES: u64 = 1024 * 1024;
 
 /// Validates generic artifact identities without interpreting provider fields.
+#[allow(clippy::too_many_arguments)]
 pub(in crate::registry_ops) fn inspect_published_image(
     format: &str,
     payload: StorePathInfo,
@@ -193,7 +194,7 @@ pub(in crate::registry_ops) fn inspect_published_image(
     if published_info_bytes != info_bytes {
         bail!("explicit image contract output does not match the provider artifact set");
     }
-    let info_sha256 = sha256_hex(&published_info_bytes);
+    let info_sha256 = aos_core::Sha256Digest::of_bytes(&published_info_bytes).hex();
     canonical_info_file.seek(SeekFrom::Start(0))?;
 
     let delivery = ImageDelivery {
@@ -297,12 +298,6 @@ fn read_bounded_document(
         bail!("image document contains a private build or filesystem path");
     }
     Ok(bytes)
-}
-
-fn sha256_hex(bytes: &[u8]) -> String {
-    use sha2::{Digest as _, Sha256};
-
-    format!("{:x}", Sha256::digest(bytes))
 }
 
 impl PublishedImage {

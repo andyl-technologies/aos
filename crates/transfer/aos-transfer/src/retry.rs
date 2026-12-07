@@ -244,7 +244,7 @@ pub fn compute_retry_delay(config: &RetryConfig, attempt: u32) -> Duration {
 ///
 /// Uses checked/clamped arithmetic so extreme `attempt` counts or non-finite /
 /// non-positive `backoff_factor` values never panic in [`Duration`].
-#[allow(clippy::disallowed_methods)]
+#[allow(clippy::float_arithmetic)]
 fn compute_delay(config: &RetryConfig, attempt: u32) -> Duration {
     let max_nanos = config.max_delay.as_nanos();
     let initial_nanos = config.initial_delay.as_nanos().min(max_nanos);

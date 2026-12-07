@@ -506,17 +506,17 @@ pub(super) async fn resolve_best_version_tag(
         if tag.is_empty() {
             continue;
         }
-        if let Some(ver) = parse_tag_as_semver(tag) {
-            if req.matches(&ver) {
-                match &best {
-                    Some((best_ver, _)) if ver > *best_ver => {
-                        best = Some((ver, tag.to_string()));
-                    }
-                    None => {
-                        best = Some((ver, tag.to_string()));
-                    }
-                    _ => {}
+        if let Some(ver) = parse_tag_as_semver(tag)
+            && req.matches(&ver)
+        {
+            match &best {
+                Some((best_ver, _)) if ver > *best_ver => {
+                    best = Some((ver, tag.to_string()));
                 }
+                None => {
+                    best = Some((ver, tag.to_string()));
+                }
+                _ => {}
             }
         }
     }

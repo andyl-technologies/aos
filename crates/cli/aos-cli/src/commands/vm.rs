@@ -955,11 +955,8 @@ fn hash_file(path: &Path, printer: &Printer) -> Result<String> {
 }
 
 fn write_manifest(path: &Path, manifest: &VmStateManifest) -> Result<()> {
-    let temporary = path.with_extension("json.aos-part");
     let encoded = serde_json::to_vec_pretty(manifest).context("encoding VM state metadata")?;
-    fs::write(&temporary, encoded).with_context(|| format!("writing {}", temporary.display()))?;
-    set_private_file_permissions(&temporary)?;
-    fs::rename(&temporary, path)
+    aos_fs::write_atomic(path, &encoded, aos_fs::AtomicWriteOptions::new().mode(0o600))
         .with_context(|| format!("installing VM state metadata {}", path.display()))
 }
 

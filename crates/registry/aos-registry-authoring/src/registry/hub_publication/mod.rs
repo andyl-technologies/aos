@@ -155,6 +155,7 @@ pub async fn prepare_registry_publication_with_options(
     .await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn upload_registry_publication_with_commit(
     access: &PublicationAccess,
     registry: &str,
@@ -634,7 +635,7 @@ async fn upload_publication_object_class<'objects>(
                 .iter()
                 .enumerate()
                 .filter(|(index, _)| Some(*index) != leading)
-                .map(|(_, object)| upload_one(*object)),
+                .map(|(_, object)| upload_one(object)),
         )
         .buffer_unordered(request_concurrency)
         .try_collect::<Vec<()>>()

@@ -442,27 +442,4 @@ mod tests {
         assert_eq!(cleaned.freed_bytes, 0);
         assert_eq!(cleaned.files_removed, 0);
     }
-
-    #[test]
-    fn format_size_bytes() {
-        assert_eq!(format_size(0), "0 B");
-        assert_eq!(format_size(512), "512 B");
-    }
-
-    #[test]
-    fn format_size_kib() {
-        assert_eq!(format_size(1024), "1.0 KiB");
-        assert_eq!(format_size(1536), "1.5 KiB");
-    }
-
-    #[test]
-    fn format_size_mib() {
-        assert_eq!(format_size(1048576), "1.0 MiB");
-        assert_eq!(format_size(10 * 1048576), "10.0 MiB");
-    }
-
-    #[test]
-    fn format_size_gib() {
-        assert_eq!(format_size(1073741824), "1.0 GiB");
-    }
 }

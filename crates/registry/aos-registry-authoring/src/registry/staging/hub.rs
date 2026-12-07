@@ -45,11 +45,11 @@ pub async fn target(destination: &str, registry: &str) -> Result<Option<HubTarge
         "Hub upload URL cannot contain credentials, a query, or a fragment"
     );
     let origin = parsed.origin().ascii_serialization();
-    let client = reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .connect_timeout(Duration::from_secs(15))
-        .timeout(Duration::from_secs(30))
-        .build()?;
+    let http_config = aos_transfer::http_client::HttpClientConfig::default()
+        .with_redirect_policy(aos_transfer::http_client::RedirectPolicy::None)
+        .with_connect_timeout(Duration::from_secs(15))
+        .with_timeout(Some(Duration::from_secs(30)));
+    let client = aos_transfer::http_client::build_client(&http_config)?;
     let mut response = client
         .get(format!("{origin}/.well-known/aos-deployment"))
         .send()

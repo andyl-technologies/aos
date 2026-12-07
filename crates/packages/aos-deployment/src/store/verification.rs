@@ -260,10 +260,6 @@ pub fn live_store_command(executable: Option<&Path>) -> anyhow::Result<Command> 
     Ok(command)
 }
 
-#[allow(
-    clippy::disallowed_methods,
-    reason = "nix-store subprocess deadlines use host monotonic time outside replayable ability state"
-)]
 fn wait_for_store_command(
     mut child: std::process::Child,
 ) -> anyhow::Result<(std::process::ExitStatus, Vec<u8>)> {

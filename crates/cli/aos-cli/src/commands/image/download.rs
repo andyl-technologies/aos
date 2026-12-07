@@ -4,8 +4,6 @@
 use std::ffi::OsString;
 use std::fs;
 use std::io::Read as _;
-#[cfg(unix)]
-use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -582,38 +580,38 @@ pub(super) fn prepare_partial_identity(
         );
     }
 
-    let parent = identity_path
-        .parent()
-        .filter(|path| !path.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    let mut temporary = tempfile::NamedTempFile::new_in(parent)
-        .with_context(|| format!("creating download identity in {}", parent.display()))?;
-    serde_json::to_writer(temporary.as_file_mut(), &expected)
-        .context("encoding partial download identity")?;
-    use std::io::Write as _;
-    temporary.as_file_mut().write_all(b"\n")?;
-    temporary.as_file_mut().sync_all()?;
-    temporary
-        .persist_noclobber(&identity_path)
-        .map_err(|error| error.error)
-        .with_context(|| format!("installing {}", identity_path.display()))?;
+    let mut encoded =
+        serde_json::to_vec(&expected).context("encoding partial download identity")?;
+    encoded.push(b'\n');
+    aos_fs::write_atomic(
+        &identity_path,
+        &encoded,
+        aos_fs::AtomicWriteOptions::new().overwrite(aos_fs::OverwritePolicy::FailIfExists),
+    )
+    .with_context(|| format!("installing {}", identity_path.display()))?;
     Ok(())
 }
 
 pub(super) fn read_partial_identity(path: &Path) -> Result<Option<PartialDownloadIdentity>> {
-    let metadata = match fs::symlink_metadata(path) {
-        Ok(metadata) => metadata,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(error).with_context(|| format!("inspecting {}", path.display())),
+    let mut file = match aos_fs::open_regular_nofollow(path, true) {
+        Ok(file) => file,
+        Err(aos_fs::FsError::Io { source, .. })
+            if source.kind() == std::io::ErrorKind::NotFound =>
+        {
+            return Ok(None);
+        }
+        Err(aos_fs::FsError::MultipleHardLinks { .. }) => {
+            bail!("partial download identity must not be hard-linked");
+        }
+        Err(aos_fs::FsError::NotRegularFile) => {
+            bail!("partial download identity must be a regular non-symlink file");
+        }
+        Err(error) => {
+            return Err(error).with_context(|| format!("opening {}", path.display()));
+        }
     };
-    if !metadata.file_type().is_file() {
-        bail!("partial download identity must be a regular non-symlink file");
-    }
-    #[cfg(unix)]
-    if metadata.nlink() != 1 {
-        bail!("partial download identity must not be hard-linked");
-    }
-    let bytes = fs::read(path).with_context(|| format!("reading {}", path.display()))?;
+    let bytes = aos_fs::read_bounded(&mut file, 64 * 1024)
+        .with_context(|| format!("reading {}", path.display()))?;
     serde_json::from_slice(&bytes)
         .with_context(|| format!("decoding {}", path.display()))
         .map(Some)

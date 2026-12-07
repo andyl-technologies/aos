@@ -25,7 +25,7 @@ use aos_registry_format::staging::{
     STAGE_SCHEMA, StageObject, StagePointer, StageRecord, StageRevision, StageState,
     inventory_digest,
 };
-use std::io::{Read as _, Write as _};
+use std::io::Read as _;
 use std::path::Path;
 
 use anyhow::{Context as _, Result, bail};
@@ -658,14 +658,8 @@ fn persist_stage_record(output: &Path, record: &StageRecord) -> Result<()> {
 fn persist_stage_file(path: &Path, bytes: &[u8]) -> Result<()> {
     let parent = path.parent().context("candidate state has no parent")?;
     std::fs::create_dir_all(parent)?;
-    let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
-    temporary.write_all(bytes)?;
-    temporary.as_file().sync_all()?;
-    temporary
-        .persist(path)
-        .context("persisting candidate state")?;
-    std::fs::File::open(parent)?.sync_all()?;
-    Ok(())
+    aos_fs::write_atomic(path, bytes, aos_fs::AtomicWriteOptions::new())
+        .context("persisting candidate state")
 }
 
 /// Verifies a composed surface's TUF chain and returns its exact additions.

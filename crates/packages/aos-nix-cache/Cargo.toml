@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+aos-fs.workspace = true
 aos-nar.workspace = true
 aos-nix.workspace = true
 aos-transfer = { workspace = true, features = ["transfer", "direct-upload"] }
@@ -25,7 +26,9 @@ base64 = { workspace = true }
 tempfile = { workspace = true }
 
 [lints.clippy]
+all = { level = "deny", priority = -1 }
 disallowed_methods = "allow"
 disallowed_types = "allow"
 expect_used = "deny"
+float_arithmetic = "deny"
 unwrap_used = "deny"

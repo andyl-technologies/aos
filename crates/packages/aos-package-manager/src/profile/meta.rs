@@ -168,11 +168,10 @@ pub fn list_meta(profile: &Profile) -> Result<Vec<InstalledPackageRecord>> {
 
 /// Reads immutable native snapshots through the same atomic pointer as payloads.
 fn metadata_directory(profile: &Profile) -> Result<std::path::PathBuf> {
-    if let Some(generation) = profile.current_generation()? {
-        if generation.path.join("native-deployment.json").is_file() {
+    if let Some(generation) = profile.current_generation()?
+        && generation.path.join("native-deployment.json").is_file() {
             return Ok(generation.path.join("meta"));
         }
-    }
     Ok(profile.path.join("meta"))
 }
 
@@ -193,12 +192,11 @@ fn apply_current_flags(profile: &Profile, meta: &mut InstalledPackageRecord) -> 
         return Ok(());
     }
     let current = read_and_parse(&path)?;
-    if current.store_path == meta.store_path {
-        if let (Some(current), Some(snapshot)) = (current.apm, &mut meta.apm) {
+    if current.store_path == meta.store_path
+        && let (Some(current), Some(snapshot)) = (current.apm, &mut meta.apm) {
             snapshot.held = current.held;
             snapshot.explicit = current.explicit;
         }
-    }
     Ok(())
 }
 
@@ -272,14 +270,12 @@ pub fn set_held(profile: &Profile, hash: &str, held: bool) -> Result<()> {
 
     write_meta(profile, hash, &meta)?;
 
-    if let Some(generation) = profile.current_generation()? {
-        if let Some(mut generation_meta) = read_generation_meta(&generation, hash)? {
-            if let Some(ref mut apm) = generation_meta.apm {
+    if let Some(generation) = profile.current_generation()?
+        && let Some(mut generation_meta) = read_generation_meta(&generation, hash)?
+            && let Some(ref mut apm) = generation_meta.apm {
                 apm.held = held;
                 write_generation_meta(&generation, hash, &generation_meta)?;
             }
-        }
-    }
 
     Ok(())
 }

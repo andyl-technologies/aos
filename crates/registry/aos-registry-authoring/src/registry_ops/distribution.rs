@@ -122,8 +122,8 @@ pub async fn run_cache(
 
             let mut cache_pointer_updated = false;
             let mut committed = false;
-            if let Some(cache_url) = cache_url {
-                if nixcache::upsert_registry_cache(&dir, cache_url, *priority)? {
+            if let Some(cache_url) = cache_url
+                && nixcache::upsert_registry_cache(&dir, cache_url, *priority)? {
                     cache_pointer_updated = true;
                     printer.info(&format!("Updated registry.toml [caches] -> {cache_url}"));
                     if !*no_commit {
@@ -144,7 +144,6 @@ pub async fn run_cache(
                         committed = true;
                     }
                 }
-            }
 
             if printer.mode() == OutputMode::Json {
                 printer.json(&serde_json::json!({

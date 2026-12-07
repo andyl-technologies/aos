@@ -9,7 +9,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use anyhow::{Context as _, Result, bail};
 use aos_assessment::bundle::{AssessmentBundleV1, UpdateIntentV1};
@@ -32,7 +32,6 @@ use aos_package_maintenance::inventory::{
 use aos_package_maintenance::presentation::{
     CommandCompletion, CommandData, CommandDisposition, DiagnosticSeverity, PrimaryValue,
 };
-use futures_util::StreamExt as _;
 use reqwest::header::{ACCEPT, AUTHORIZATION, USER_AGENT};
 
 use crate::options::{
@@ -528,20 +527,11 @@ fn parse_fail_on(raw: Option<&str>, min_severity: &str) -> Result<FailOnPolicy> 
 }
 
 fn current_timestamp() -> Result<Timestamp> {
-    #[allow(clippy::disallowed_methods)] // CLI boundary reads host clock once per invocation.
-    let seconds = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .context("host clock precedes Unix epoch")?
-        .as_secs();
-    Timestamp::from_unix_seconds(seconds)
+    Timestamp::from_unix_seconds(aos_core::time::unix_now_secs())
 }
 
 fn build_http_client() -> Result<reqwest::Client> {
-    reqwest::Client::builder()
-        .connect_timeout(CONNECT_TIMEOUT)
-        .timeout(REQUEST_TIMEOUT)
-        .user_agent(USER_AGENT_VALUE)
-        .build()
+    crate::http::same_origin_client(CONNECT_TIMEOUT, REQUEST_TIMEOUT)
         .context("initializing assessment HTTP client")
 }
 
@@ -560,20 +550,7 @@ async fn fetch_bounded_get(
         .with_context(|| format!("GET {url}"))?
         .error_for_status()
         .with_context(|| format!("HTTP error from {url}"))?;
-    read_bounded_body(response).await
-}
-
-async fn read_bounded_body(response: reqwest::Response) -> Result<Vec<u8>> {
-    let mut stream = response.bytes_stream();
-    let mut buffer = Vec::new();
-    while let Some(chunk) = stream.next().await {
-        let chunk = chunk.context("reading HTTP response body")?;
-        if buffer.len().saturating_add(chunk.len()) > MAX_PROVIDER_PAYLOAD_BYTES {
-            bail!("provider response exceeded {MAX_PROVIDER_PAYLOAD_BYTES} bytes");
-        }
-        buffer.extend_from_slice(&chunk);
-    }
-    Ok(buffer)
+    crate::http::read_bounded_body(response, MAX_PROVIDER_PAYLOAD_BYTES, "provider response").await
 }
 
 async fn fetch_upstream_observation(
@@ -740,9 +717,13 @@ async fn fetch_advisories_for_subjects(
             .and_then(reqwest::Response::error_for_status);
 
         match batch_result {
-            Ok(resp) => match read_bounded_body(resp)
-                .await
-                .and_then(|bytes| parse_osv_batch_response(&bytes))
+            Ok(resp) => match crate::http::read_bounded_body(
+                resp,
+                MAX_PROVIDER_PAYLOAD_BYTES,
+                "provider response",
+            )
+            .await
+            .and_then(|bytes| parse_osv_batch_response(&bytes))
             {
                 Ok(id_lists) => {
                     let unique_ids: BTreeSet<String> = id_lists.into_iter().flatten().collect();

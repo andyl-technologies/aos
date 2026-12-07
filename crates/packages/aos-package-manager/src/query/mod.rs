@@ -71,11 +71,10 @@ pub async fn search(
     let mut results: Vec<(String, String, String, String)> = Vec::new();
 
     for reg in registries.registries() {
-        if let Some(filter) = registry_filter {
-            if reg.config.name != filter {
+        if let Some(filter) = registry_filter
+            && reg.config.name != filter {
                 continue;
             }
-        }
 
         let matches = reg.search(pattern, names_only);
 
@@ -140,11 +139,10 @@ async fn search_installed(
         let Some(apm) = meta.apm.as_ref() else {
             continue;
         };
-        if let Some(filter) = registry_filter {
-            if apm.registry != filter {
+        if let Some(filter) = registry_filter
+            && apm.registry != filter {
                 continue;
             }
-        }
 
         let description = installed_description(registries, &apm.registry, &meta.store_path);
         let name_match = apm.name.to_lowercase().contains(&pattern_lower);
@@ -228,11 +226,10 @@ pub async fn show(
     let meta_list = list_meta(&profile)?;
 
     if let Some(filter) = registry_filter {
-        if let Some(reg) = registries.get_registry(filter) {
-            if let Some(meta) = reg.get(package) {
+        if let Some(reg) = registries.get_registry(filter)
+            && let Some(meta) = reg.get(package) {
                 return show_registry_package(config, reg, meta, &meta_list, printer);
             }
-        }
 
         if let Some(installed) = find_installed_package(&meta_list, package, Some(filter)) {
             return show_installed_unavailable(installed, &meta_list, config.scope, printer).await;
@@ -342,8 +339,8 @@ fn show_registry_package(
         crate::sysroot_info::show_sysroot_info(meta, printer);
 
         // Show sysroot-lock violations if installed.
-        if is_installed {
-            if let Some((sysroot_refs, _sys_name, _sys_version)) =
+        if is_installed
+            && let Some((sysroot_refs, _sys_name, _sys_version)) =
                 sysroot_lock::get_sysroot_references(config)?
             {
                 let lookup = sysroot_lock::build_registry_lookup(config)?;
@@ -367,7 +364,6 @@ fn show_registry_package(
                     }
                 }
             }
-        }
     }
 
     Ok(())

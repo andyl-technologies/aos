@@ -39,7 +39,7 @@ pub(super) struct StateStore {
 /// The file descriptor intentionally has no public operations: retaining this
 /// value is the lease, and dropping it releases the kernel lock.
 pub(super) struct OperationLease {
-    _file: File,
+    _lock: aos_fs::FileLock,
 }
 
 /// Durable owner preimage written before deterministic materialization edits.
@@ -1155,8 +1155,8 @@ impl StateStore {
             .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
             .open(&lock_path)
             .context("opening maintenance controller lock")?;
-        rustix::fs::flock(&lock, rustix::fs::FlockOperation::LockExclusive)
-            .context("locking maintenance repository")?;
+        let _guard =
+            aos_fs::FileLock::lock_exclusive(lock).context("locking maintenance repository")?;
         operation()
     }
 
@@ -1179,9 +1179,9 @@ impl StateStore {
             .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
             .open(path)
             .context("opening maintenance operation lease")?;
-        rustix::fs::flock(&file, rustix::fs::FlockOperation::LockExclusive)
+        let lock = aos_fs::FileLock::lock_exclusive(file)
             .context("locking maintenance plan operation")?;
-        Ok(OperationLease { _file: file })
+        Ok(OperationLease { _lock: lock })
     }
 
     /// Records a provider response's identities with one atomic index update.
@@ -1373,8 +1373,7 @@ impl StateStore {
             .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
             .open(&lock_path)
             .context("opening provider-state lock")?;
-        rustix::fs::flock(&lock, rustix::fs::FlockOperation::LockExclusive)
-            .context("locking provider state")?;
+        let _guard = aos_fs::FileLock::lock_exclusive(lock).context("locking provider state")?;
         operation()
     }
 }
@@ -1697,29 +1696,19 @@ mod tests {
         };
 
         let lease = store.acquire_operation_lease("plan-one")?;
-        let same = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(store.repository.join("operation-locks/plan-one.lock"))?;
-        assert!(
-            rustix::fs::flock(&same, rustix::fs::FlockOperation::NonBlockingLockExclusive).is_err()
-        );
+        let open_same = || {
+            OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(store.repository.join("operation-locks/plan-one.lock"))
+        };
+        assert!(aos_fs::FileLock::try_lock_exclusive(open_same()?).is_err());
         let other = store.acquire_operation_lease("plan-two")?;
 
         drop(other);
         drop(lease);
-        // Parallel tests spawning subprocesses can briefly inherit the open
-        // file descriptor between `fork()` and `O_CLOEXEC` `execve()`.
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
-        loop {
-            match rustix::fs::flock(&same, rustix::fs::FlockOperation::NonBlockingLockExclusive) {
-                Ok(()) => break,
-                Err(rustix::io::Errno::AGAIN) if std::time::Instant::now() < deadline => {
-                    std::thread::sleep(std::time::Duration::from_millis(5));
-                }
-                Err(error) => return Err(error.into()),
-            }
-        }
+        let reacquired = aos_fs::FileLock::try_lock_exclusive(open_same()?)?;
+        drop(reacquired);
         Ok(())
     }
 

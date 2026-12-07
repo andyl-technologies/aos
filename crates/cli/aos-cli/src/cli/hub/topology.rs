@@ -6,6 +6,7 @@ use super::{HubAccessArgs, HubAccessPolicyArgs, ReviewedCmd};
 use crate::cli::{HubInstanceSettingsSectionCmd, HubReviewedPlanArgs};
 
 #[derive(Subcommand)]
+#[allow(clippy::large_enum_variant)]
 pub enum HubInstanceCmd {
     /// Manage identity, signup, and session settings
     Identity {

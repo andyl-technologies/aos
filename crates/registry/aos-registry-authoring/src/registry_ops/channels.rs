@@ -13,8 +13,6 @@ use anyhow::{Context, Result};
 use aos_cli_ui::output::{OutputMode, Printer};
 use aos_registry_client::config::ApmConfig;
 use aos_registry_client::registry::channel::PartitionMap;
-#[cfg(test)]
-use aos_registry_format::channel::parse_partition_list;
 use aos_registry_format::channel::{PartitionTag, parse_partition_target};
 pub(in crate::registry_ops) use aos_registry_format::channel::{
     ensure_channel_advance_fix_forward, select_partitions_for_advance,
@@ -158,6 +156,7 @@ async fn channel_init(
 
 /// `apr channel advance`: re-sign the selected partitions of an existing
 /// channel against a newer release and recompute the frontier.
+#[allow(clippy::too_many_arguments)]
 async fn channel_advance(
     config: &ApmConfig,
     channel_name: &str,
