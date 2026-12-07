@@ -21,16 +21,11 @@ use std::error::Error;
 use std::ffi::OsString;
 use std::fmt::{self, Debug, Display};
 use std::marker::PhantomData;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::result::Result as StdResult;
-use std::str;
 
 /// Result type returned by compiler argument parsers.
 pub type ArgParseResult<T> = StdResult<T, ArgParseError>;
-/// Result type returned when converting a parsed argument to a UTF-8 string.
-pub type ArgToStringResult = StdResult<String, ArgToStringError>;
-/// Callback transforming host paths during argument stringification.
-pub type PathTransformerFn<'a> = &'a mut dyn FnMut(&Path) -> Option<String>;
 
 /// Error returned when a compiler argument cannot be parsed.
 #[derive(Debug, PartialEq, Eq)]
@@ -60,35 +55,6 @@ impl Error for ArgParseError {
     }
 }
 
-/// Error returned when converting a parsed argument back to a UTF-8 string.
-#[derive(Debug, PartialEq, Eq)]
-pub enum ArgToStringError {
-    /// The caller-provided path transformer rejected a path argument.
-    FailedPathTransform(PathBuf),
-    /// The argument contained non-UTF-8 bytes.
-    InvalidUnicode(OsString),
-}
-
-impl Display for ArgToStringError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let s = match self {
-            ArgToStringError::FailedPathTransform(p) => {
-                format!("Path {:?} could not be transformed", p)
-            }
-            ArgToStringError::InvalidUnicode(s) => {
-                format!("String {:?} contained invalid unicode", s)
-            }
-        };
-        write!(f, "{}", s)
-    }
-}
-
-impl Error for ArgToStringError {
-    fn source(&self) -> Option<&(dyn Error + 'static)> {
-        None
-    }
-}
-
 /// Optional ASCII byte separating a flag name from its concatenated value (for example `b'='`).
 pub type Delimiter = Option<u8>;
 
@@ -114,13 +80,13 @@ pub enum Argument<T> {
 /// How a value is passed to an argument with a value.
 #[derive(PartialEq, Eq, Clone, Debug)]
 pub enum ArgDisposition {
-    /// As "-arg value"
+    /// As `"-arg value"`.
     Separated,
-    /// As "-arg value", but "-arg<delimiter>value" would be valid too
+    /// As `"-arg value"`, but `"-arg<delimiter>value"` would be valid too.
     CanBeConcatenated(Delimiter),
-    /// As "-arg<delimiter>value", but "-arg value" would be valid too
+    /// As `"-arg<delimiter>value"`, but `"-arg value"` would be valid too.
     CanBeSeparated(Delimiter),
-    /// As "-arg<delimiter>value"
+    /// As `"-arg<delimiter>value"`.
     Concatenated(Delimiter),
 }
 
@@ -182,19 +148,6 @@ impl<T: ArgumentValue> Argument<T> {
             emitted: 0,
         }
     }
-
-    /// Transforms a parsed argument into an iterator over strings, with transformed paths.
-    #[cfg(feature = "dist-client")]
-    pub fn iter_strings<F: FnMut(&Path) -> Option<String>>(
-        &self,
-        path_transformer: F,
-    ) -> IterStrings<'_, T, F> {
-        IterStrings {
-            arg: self,
-            emitted: 0,
-            path_transformer,
-        }
-    }
 }
 
 /// Iterator yielding the argv [`OsString`] elements represented by an [`Argument`].
@@ -223,9 +176,8 @@ impl<T: ArgumentValue> Iterator for Iter<'_, T> {
                     if let Some(d) = d
                         && !v.is_empty()
                     {
-                        s.push(OsString::from(
-                            str::from_utf8(&[d]).expect("delimiter should be ascii"),
-                        ));
+                        let mut delimiter_buf = [0_u8; 4];
+                        s.push(char::from(d).encode_utf8(&mut delimiter_buf));
                     }
                     s.push(v);
                     Some(s)
@@ -235,59 +187,6 @@ impl<T: ArgumentValue> Iterator for Iter<'_, T> {
                 }
                 (1, &ArgDisposition::Separated) | (1, &ArgDisposition::CanBeConcatenated(_)) => {
                     Some(v.clone().into_arg_os_string())
-                }
-                _ => None,
-            },
-        };
-        if result.is_some() {
-            self.emitted += 1;
-        }
-        result
-    }
-}
-
-/// Iterator yielding UTF-8 stringified argv elements with path transformation applied.
-#[cfg(feature = "dist-client")]
-pub struct IterStrings<'a, T, F> {
-    arg: &'a Argument<T>,
-    emitted: usize,
-    path_transformer: F,
-}
-
-#[cfg(feature = "dist-client")]
-impl<T: ArgumentValue, F: FnMut(&Path) -> Option<String>> Iterator for IterStrings<'_, T, F> {
-    type Item = ArgToStringResult;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        let result: Option<Self::Item> = match *self.arg {
-            Argument::Raw(ref s) | Argument::UnknownFlag(ref s) => match self.emitted {
-                0 => Some(s.clone().into_arg_string(&mut self.path_transformer)),
-                _ => None,
-            },
-            Argument::Flag(s, _) => match self.emitted {
-                0 => Some(Ok(s.to_owned())),
-                _ => None,
-            },
-            Argument::WithValue(s, ref v, ref d) => match (self.emitted, d) {
-                (0, &ArgDisposition::CanBeSeparated(d)) | (0, &ArgDisposition::Concatenated(d)) => {
-                    let mut s = s.to_owned();
-                    let v = match v.clone().into_arg_string(&mut self.path_transformer) {
-                        Ok(s) => s,
-                        Err(e) => return Some(Err(e)),
-                    };
-                    if let Some(d) = d
-                        && !v.is_empty()
-                    {
-                        s.push_str(str::from_utf8(&[d]).expect("delimiter should be ascii"));
-                    }
-                    s.push_str(&v);
-                    Some(Ok(s))
-                }
-                (0, &ArgDisposition::Separated) | (0, &ArgDisposition::CanBeConcatenated(_)) => {
-                    Some(Ok(s.to_owned()))
-                }
-                (1, &ArgDisposition::Separated) | (1, &ArgDisposition::CanBeConcatenated(_)) => {
-                    Some(v.clone().into_arg_string(&mut self.path_transformer))
                 }
                 _ => None,
             },
@@ -328,15 +227,14 @@ macro_rules! ArgData {
             fn into_arg_os_string(self) -> OsString {
                 ArgData!{ __matchify self into_arg_os_string () () $($tok)+ }
             }
-            fn into_arg_string(self, transformer: PathTransformerFn<'_>) -> ArgToStringResult {
-                ArgData!{ __matchify self into_arg_string (transformer) () $($tok)+ }
-            }
         }
     };
 
     // PartialEq necessary for tests
     { pub $( $tok:tt )+ } => {
+        /// Parsed payload associated with a known compiler flag.
         #[derive(Clone, Debug, PartialEq, Eq)]
+        #[allow(missing_docs)]
         pub enum ArgData {
             $($tok)+
         }
@@ -371,13 +269,6 @@ pub trait FromArg: Sized {
 pub trait IntoArg: Sized {
     /// Converts `self` back into a raw [`OsString`] argv element.
     fn into_arg_os_string(self) -> OsString;
-
-    /// Converts `self` into a UTF-8 string, transforming paths via `transformer`.
-    ///
-    /// # Errors
-    ///
-    /// Returns an [`ArgToStringError`] if UTF-8 decoding or path transformation fails.
-    fn into_arg_string(self, transformer: PathTransformerFn<'_>) -> ArgToStringResult;
 }
 
 impl FromArg for OsString {
@@ -400,32 +291,20 @@ impl IntoArg for OsString {
     fn into_arg_os_string(self) -> OsString {
         self
     }
-    fn into_arg_string(self, _transformer: PathTransformerFn<'_>) -> ArgToStringResult {
-        self.into_string().map_err(ArgToStringError::InvalidUnicode)
-    }
 }
 impl IntoArg for PathBuf {
     fn into_arg_os_string(self) -> OsString {
         self.into()
-    }
-    fn into_arg_string(self, transformer: PathTransformerFn<'_>) -> ArgToStringResult {
-        transformer(&self).ok_or(ArgToStringError::FailedPathTransform(self))
     }
 }
 impl IntoArg for String {
     fn into_arg_os_string(self) -> OsString {
         self.into()
     }
-    fn into_arg_string(self, _transformer: PathTransformerFn<'_>) -> ArgToStringResult {
-        Ok(self)
-    }
 }
 impl IntoArg for () {
     fn into_arg_os_string(self) -> OsString {
         OsString::new()
-    }
-    fn into_arg_string(self, _transformer: PathTransformerFn<'_>) -> ArgToStringResult {
-        Ok(String::new())
     }
 }
 
@@ -576,10 +455,12 @@ where
     None
 }
 
-/// Trait for generically search over a "set" of ArgInfos.
+/// Trait for generically searching over a set of [`ArgInfo`] entries.
 pub trait SearchableArgInfo<T> {
+    /// Looks up the matching [`ArgInfo`] entry for `key`, if any.
     fn search(&self, key: &str) -> Option<&ArgInfo<T>>;
 
+    /// Verifies in debug builds that the underlying argument table is strictly sorted.
     #[cfg(debug_assertions)]
     fn check(&self) -> bool;
 }

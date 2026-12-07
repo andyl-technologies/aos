@@ -202,7 +202,7 @@ impl TransferEngine {
                 tokio::time::sleep(delay).await;
             }
 
-            let _permit = self.pool.acquire(&host).await;
+            let _permit = self.pool.acquire(&host).await?;
             let credential = self.auth.get(&url);
 
             // Use the streaming path for GET requests, legacy path for others.
@@ -555,7 +555,7 @@ impl TransferEngine {
         let credential = self.auth.get(url);
         let proto = self.protocol_for_url(url)?;
 
-        let _permit = self.pool.acquire(&host).await;
+        let _permit = self.pool.acquire(&host).await?;
 
         let mut result = proto.execute(request, credential.as_ref()).await?;
 

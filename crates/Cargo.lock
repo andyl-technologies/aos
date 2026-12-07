@@ -1141,6 +1141,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "url",
+ "xz2",
  "zstd",
 ]
 

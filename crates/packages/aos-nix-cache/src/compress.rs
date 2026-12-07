@@ -1,9 +1,9 @@
 //! NAR (de)compression and Nix store import/export pipelines.
 //!
 //! These helpers shell out to `nix-store` (`--dump`, `--export`,
-//! `--import`) and to external compressors (`zstd`, `xz`), wiring them
-//! together with pipes so the uncompressed NAR never has to be fully
-//! buffered in memory on the compression side.
+//! `--import`) and to external compressors on the streaming push path,
+//! while [`decompress_nar`] decodes `zstd` and `xz` streams in-process
+//! with explicit output and decoder-memory bounds.
 //!
 //! Two wire formats are involved:
 //!
@@ -175,50 +175,68 @@ pub fn streaming_import_with_buffer_size(
         .collect())
 }
 
+/// Maximum decompressed NAR payload buffered in memory by [`decompress_nar`].
+///
+/// Matches the repository-wide 2 GiB NAR ceiling so a crafted compressed
+/// stream cannot exhaust host memory during in-memory decompression.
+const MAX_DECOMPRESSED_NAR_BYTES: usize = 2 * 1024 * 1024 * 1024;
+
+/// Maximum dictionary memory permitted for in-process `xz` decoding.
+const MAX_XZ_DECODER_MEMORY_BYTES: u64 = 256 * 1024 * 1024;
+
 /// Decompresses NAR data according to the narinfo `Compression` field.
 ///
-/// `compression` may be `"zstd"` (decoded in-process), `"xz"` (piped
-/// through the external `xz -d` binary), or `"none"` / `""` (returned
-/// as-is, copied).
+/// `compression` may be `"zstd"` or `"xz"` (both decoded in-process with
+/// streaming byte limits), or `"none"` / `""` (copied as-is up to the same
+/// byte limit). Output is capped at 2 GiB to prevent decompression bombs
+/// from exhausting host memory.
 ///
 /// # Errors
 ///
-/// Returns an error if `compression` is unrecognised, if the data is not
-/// valid for the named codec, or if the `xz` subprocess cannot be
-/// spawned or exits with a non-zero status.
+/// Returns an error if `compression` is unrecognised, if the compressed data
+/// is invalid for the named codec, if an `xz` stream exceeds the decoder
+/// memory limit, or if the decompressed payload exceeds the 2 GiB limit.
 pub fn decompress_nar(data: &[u8], compression: &str) -> Result<Vec<u8>> {
+    decompress_nar_bounded(data, compression, MAX_DECOMPRESSED_NAR_BYTES)
+}
+
+fn decompress_nar_bounded(data: &[u8], compression: &str, max_bytes: usize) -> Result<Vec<u8>> {
     match compression {
         "zstd" => {
-            let mut decoder = zstd::Decoder::new(data)?;
-            let mut decompressed = Vec::new();
-            decoder.read_to_end(&mut decompressed)?;
-            Ok(decompressed)
+            let decoder = zstd::Decoder::new(data).context("opening zstd NAR decoder")?;
+            read_to_end_bounded(decoder, max_bytes)
         }
         "xz" => {
-            let mut child = Command::new("xz")
-                .args(["-d", "-c"])
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .spawn()
-                .context("spawning xz -d")?;
-
-            {
-                let stdin = child
-                    .stdin
-                    .as_mut()
-                    .context("failed to get stdin of xz decompression process")?;
-                stdin.write_all(data)?;
-            }
-
-            let output = child.wait_with_output()?;
-            if !output.status.success() {
-                anyhow::bail!("xz decompression failed");
-            }
-            Ok(output.stdout)
+            // Enable CONCATENATED so multi-stream .nar.xz archives match
+            // `xz -d -c`, while bounding liblzma's dictionary memory.
+            let stream = xz2::stream::Stream::new_stream_decoder(
+                MAX_XZ_DECODER_MEMORY_BYTES,
+                xz2::stream::CONCATENATED,
+            )
+            .context("opening bounded xz NAR decoder")?;
+            let decoder = xz2::read::XzDecoder::new_stream(data, stream);
+            read_to_end_bounded(decoder, max_bytes)
         }
-        "none" | "" => Ok(data.to_vec()),
+        "none" | "" => {
+            if data.len() > max_bytes {
+                anyhow::bail!("NAR exceeds the {max_bytes}-byte decompression limit");
+            }
+            Ok(data.to_vec())
+        }
         other => anyhow::bail!("unsupported decompression: {other}"),
     }
+}
+
+fn read_to_end_bounded<R: Read>(reader: R, max_bytes: usize) -> Result<Vec<u8>> {
+    let mut decompressed = Vec::new();
+    reader
+        .take((max_bytes as u64).saturating_add(1))
+        .read_to_end(&mut decompressed)
+        .context("decompressing NAR")?;
+    if decompressed.len() > max_bytes {
+        anyhow::bail!("decompressed NAR exceeds the {max_bytes}-byte decompression limit");
+    }
+    Ok(decompressed)
 }
 
 /// Returns the value to write into the narinfo `Compression` field for a
@@ -240,5 +258,89 @@ pub fn compression_ext(algorithm: &str) -> &str {
         "xz" => "nar.xz",
         "none" => "nar",
         _ => "nar",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn compress_zstd(data: &[u8]) -> Vec<u8> {
+        let mut encoder = zstd::Encoder::new(Vec::new(), 1).expect("zstd encoder");
+        encoder.write_all(data).expect("zstd write");
+        encoder.finish().expect("zstd finish")
+    }
+
+    fn compress_xz(data: &[u8]) -> Vec<u8> {
+        let mut encoder = xz2::write::XzEncoder::new(Vec::new(), 1);
+        encoder.write_all(data).expect("xz write");
+        encoder.finish().expect("xz finish")
+    }
+
+    #[test]
+    fn decompress_nar_round_trips_zstd_and_xz_larger_than_pipe_buffer() {
+        // Larger than a typical 64 KiB OS pipe buffer so an unpiped subprocess
+        // implementation would have deadlocked.
+        let payload: Vec<u8> = (0..200_000_usize).map(|index| (index % 251) as u8).collect();
+
+        let zstd_compressed = compress_zstd(&payload);
+        assert_eq!(
+            decompress_nar(&zstd_compressed, "zstd").expect("zstd round-trip"),
+            payload
+        );
+
+        let xz_compressed = compress_xz(&payload);
+        assert_eq!(
+            decompress_nar(&xz_compressed, "xz").expect("xz round-trip"),
+            payload
+        );
+    }
+
+    #[test]
+    fn decompress_nar_handles_concatenated_xz_streams() {
+        let mut combined = compress_xz(b"first-part-");
+        combined.extend_from_slice(&compress_xz(b"second-part"));
+
+        let decoded = decompress_nar(&combined, "xz").expect("concatenated xz");
+        assert_eq!(decoded, b"first-part-second-part");
+    }
+
+    #[test]
+    fn decompress_nar_bounded_enforces_exact_limit_for_zstd_xz_and_none() {
+        let payload = vec![b'a'; 1024];
+        let zstd_compressed = compress_zstd(&payload);
+        let xz_compressed = compress_xz(&payload);
+
+        // Exact limit succeeds for every codec.
+        assert_eq!(
+            decompress_nar_bounded(&zstd_compressed, "zstd", payload.len()).expect("zstd at cap"),
+            payload
+        );
+        assert_eq!(
+            decompress_nar_bounded(&xz_compressed, "xz", payload.len()).expect("xz at cap"),
+            payload
+        );
+        assert_eq!(
+            decompress_nar_bounded(&payload, "none", payload.len()).expect("none at cap"),
+            payload
+        );
+        assert_eq!(
+            decompress_nar_bounded(&payload, "", payload.len()).expect("empty at cap"),
+            payload
+        );
+
+        // One byte over the limit is rejected for every codec.
+        let over_cap = payload.len() - 1;
+        assert!(decompress_nar_bounded(&zstd_compressed, "zstd", over_cap).is_err());
+        assert!(decompress_nar_bounded(&xz_compressed, "xz", over_cap).is_err());
+        assert!(decompress_nar_bounded(&payload, "none", over_cap).is_err());
+        assert!(decompress_nar_bounded(&payload, "", over_cap).is_err());
+    }
+
+    #[test]
+    fn decompress_nar_rejects_corrupt_and_unsupported_inputs() {
+        assert!(decompress_nar(b"not valid zstd", "zstd").is_err());
+        assert!(decompress_nar(b"not valid xz", "xz").is_err());
+        assert!(decompress_nar(b"raw", "lz4").is_err());
     }
 }

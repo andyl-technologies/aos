@@ -499,6 +499,12 @@ pub(super) fn checkpoint_name(reference: &RegistryReference, digest: &Sha256Dige
     format!("{}.json", hex::encode(hasher.finalize()))
 }
 
+/// Maximum bytes read from a single persisted upload checkpoint file.
+const MAX_CHECKPOINT_BYTES: usize = 64 * 1024;
+
+/// Maximum bytes read from the `.aos-oci-upload-state` directory ownership marker.
+const MAX_STATE_MARKER_BYTES: usize = 4096;
+
 pub(super) fn load_checkpoint(directory: &File, name: &str) -> Result<Option<UploadCheckpoint>> {
     let descriptor = match rustix::fs::openat(
         directory,
@@ -517,7 +523,7 @@ pub(super) fn load_checkpoint(directory: &File, name: &str) -> Result<Option<Upl
         "upload checkpoint is not a regular file"
     );
     ensure!(
-        metadata.len() <= 64 * 1024,
+        metadata.len() <= MAX_CHECKPOINT_BYTES as u64,
         "upload checkpoint is oversized"
     );
     #[cfg(unix)]
@@ -528,10 +534,10 @@ pub(super) fn load_checkpoint(directory: &File, name: &str) -> Result<Option<Upl
             "upload checkpoint must not be hard-linked"
         );
     }
-    let mut bytes = Vec::with_capacity(metadata.len() as usize);
-    file.read_to_end(&mut bytes)
-        .context("reading upload checkpoint")?;
-    ensure!(bytes.len() <= 64 * 1024, "upload checkpoint grew oversized");
+    // Bound the read itself so concurrent file growth after `metadata()` cannot
+    // exhaust memory before the size check runs.
+    let bytes =
+        aos_fs::read_bounded(&mut file, MAX_CHECKPOINT_BYTES).context("reading upload checkpoint")?;
     let checkpoint: UploadCheckpoint =
         serde_json::from_slice(&bytes).context("decoding upload checkpoint")?;
     ensure!(
@@ -697,7 +703,7 @@ pub(super) fn open_state_marker(directory: &File) -> Result<Option<Vec<u8>>> {
     let metadata = file.metadata()?;
     ensure!(metadata.is_file(), "OCI upload-state marker is not regular");
     ensure!(
-        metadata.len() <= 4096,
+        metadata.len() <= MAX_STATE_MARKER_BYTES as u64,
         "OCI upload-state marker is oversized"
     );
     #[cfg(unix)]
@@ -708,12 +714,8 @@ pub(super) fn open_state_marker(directory: &File) -> Result<Option<Vec<u8>>> {
             "OCI upload-state marker must not be hard-linked"
         );
     }
-    let mut bytes = Vec::with_capacity(metadata.len() as usize);
-    file.read_to_end(&mut bytes)?;
-    ensure!(
-        bytes.len() <= 4096,
-        "OCI upload-state marker grew oversized"
-    );
+    let bytes = aos_fs::read_bounded(&mut file, MAX_STATE_MARKER_BYTES)
+        .context("reading OCI upload-state marker")?;
     Ok(Some(bytes))
 }
 
@@ -733,4 +735,36 @@ pub(super) fn write_new_state_marker(directory: &File, bytes: &[u8]) -> Result<(
     file.write_all(bytes)?;
     file.sync_all()?;
     Ok(())
+}
+
+#[cfg(test)]
+mod bounded_read_tests {
+    use super::*;
+
+    #[test]
+    fn load_checkpoint_and_state_marker_enforce_byte_bounds() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let dir = File::open(temp.path()).expect("open dir");
+
+        fs::write(
+            temp.path().join("oversized.json"),
+            vec![b' '; MAX_CHECKPOINT_BYTES + 1],
+        )
+        .expect("write oversized checkpoint");
+        assert!(load_checkpoint(&dir, "oversized.json").is_err());
+
+        fs::write(
+            temp.path().join(".aos-oci-upload-state"),
+            vec![b'a'; MAX_STATE_MARKER_BYTES + 1],
+        )
+        .expect("write oversized marker");
+        assert!(open_state_marker(&dir).is_err());
+
+        fs::write(temp.path().join(".aos-oci-upload-state"), b"valid-marker")
+            .expect("write valid marker");
+        assert_eq!(
+            open_state_marker(&dir).expect("read valid marker"),
+            Some(b"valid-marker".to_vec())
+        );
+    }
 }

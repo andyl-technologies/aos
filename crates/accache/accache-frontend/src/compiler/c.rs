@@ -16,7 +16,7 @@
 
 //! Shared C and C++ compilation metadata and parsed argument structures.
 
-use std::{collections::HashMap, ffi::OsString, path::PathBuf};
+use std::{collections::BTreeMap, ffi::OsString, path::PathBuf};
 use super::{ColorMode,Language};
 
 /// Artifact produced by a C/C++ compiler.
@@ -43,7 +43,7 @@ pub struct ParsedArguments {
     /// The file in which to generate dependencies.
     pub depfile: Option<PathBuf>,
     /// Output files and whether it's optional, keyed by a simple name, like "obj".
-    pub outputs: HashMap<&'static str, ArtifactDescriptor>,
+    pub outputs: BTreeMap<&'static str, ArtifactDescriptor>,
     /// Commandline arguments for dependency generation.
     pub dependency_args: Vec<OsString>,
     /// Commandline arguments for the preprocessor (not including common_args).

@@ -6,5 +6,11 @@ members = ["accache", "accache-frontend"]
 [workspace.package]
 edition = "2024"
 
+[workspace.lints.clippy]
+all = { level = "deny", priority = -1 }
+disallowed_methods = "allow"
+expect_used = "deny"
+unwrap_used = "deny"
+
 [profile.release]
 strip = true

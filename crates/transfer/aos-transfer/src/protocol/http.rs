@@ -513,26 +513,20 @@ impl HttpProtocol {
         }
     }
 
-    /// PUT with a bytes or streamed-from-file body. Sets an explicit
-    /// `Content-Length`; `TransferBody::Stream` is rejected on this
-    /// path (the engine handles streamed uploads).
-    async fn do_put(
-        &self,
-        request: &TransferRequest,
-        auth: Option<&Credential>,
-    ) -> Result<TransferResult> {
-        let mut builder = self.client()?.put(&request.url);
-        builder = self.apply_headers_and_auth(builder, request, auth);
-
-        // Set the request body.
-        match &request.body {
+    /// Attaches a `TransferBody` (in-memory bytes or streamed file) to a
+    /// request builder.
+    async fn attach_request_body(
+        builder: reqwest::RequestBuilder,
+        body: Option<&TransferBody>,
+    ) -> Result<reqwest::RequestBuilder> {
+        match body {
             Some(TransferBody::Bytes(data)) => {
                 // reqwest derives Content-Length from a sized in-memory body.
                 // Setting it manually too emits a *duplicate* Content-Length
                 // header, which strict edges (Cloudflare) reject with 400. Let
                 // reqwest set it. (The File arm below keeps an explicit length
                 // because its wrapped stream has no inherent size.)
-                builder = builder.body(data.clone());
+                Ok(builder.body(data.clone()))
             }
             Some(TransferBody::File(path)) => {
                 let file = tokio::fs::File::open(path)
@@ -542,20 +536,33 @@ impl HttpProtocol {
                 let file_len = metadata.len();
                 let stream = tokio_util::io::ReaderStream::new(file);
                 let body = reqwest::Body::wrap_stream(stream);
-                builder = builder
+                Ok(builder
                     .header("Content-Length", file_len.to_string())
-                    .body(body);
+                    .body(body))
             }
             Some(TransferBody::Stream(_reader)) => {
                 // We cannot consume the reader through a shared reference, so for
-                // the direct protocol path we fall back to reading to bytes.
+                // the direct protocol path we reject streamed readers here.
                 // The transfer engine's streaming path handles this properly.
                 anyhow::bail!(
                     "stream body upload not directly supported via Protocol::execute(); use TransferEngine"
                 );
             }
-            None => {}
+            None => Ok(builder),
         }
+    }
+
+    /// PUT with a bytes or streamed-from-file body. Sets an explicit
+    /// `Content-Length`; `TransferBody::Stream` is rejected on this
+    /// path (the engine handles streamed uploads).
+    async fn do_put(
+        &self,
+        request: &TransferRequest,
+        auth: Option<&Credential>,
+    ) -> Result<TransferResult> {
+        let builder = self.client()?.put(&request.url);
+        let builder = self.apply_headers_and_auth(builder, request, auth);
+        let builder = Self::attach_request_body(builder, request.body.as_ref()).await?;
 
         let response = builder
             .send()
@@ -595,37 +602,9 @@ impl HttpProtocol {
         request: &TransferRequest,
         auth: Option<&Credential>,
     ) -> Result<TransferResult> {
-        let mut builder = self.client()?.post(&request.url);
-        builder = self.apply_headers_and_auth(builder, request, auth);
-
-        match &request.body {
-            Some(TransferBody::Bytes(data)) => {
-                // reqwest derives Content-Length from a sized in-memory body.
-                // Setting it manually too emits a *duplicate* Content-Length
-                // header, which strict edges (Cloudflare) reject with 400. Let
-                // reqwest set it. (The File arm below keeps an explicit length
-                // because its wrapped stream has no inherent size.)
-                builder = builder.body(data.clone());
-            }
-            Some(TransferBody::File(path)) => {
-                let file = tokio::fs::File::open(path)
-                    .await
-                    .with_context(|| format!("opening file {}", path.display()))?;
-                let metadata = file.metadata().await?;
-                let file_len = metadata.len();
-                let stream = tokio_util::io::ReaderStream::new(file);
-                let body = reqwest::Body::wrap_stream(stream);
-                builder = builder
-                    .header("Content-Length", file_len.to_string())
-                    .body(body);
-            }
-            Some(TransferBody::Stream(_reader)) => {
-                anyhow::bail!(
-                    "stream body upload not directly supported via Protocol::execute(); use TransferEngine"
-                );
-            }
-            None => {}
-        }
+        let builder = self.client()?.post(&request.url);
+        let builder = self.apply_headers_and_auth(builder, request, auth);
+        let builder = Self::attach_request_body(builder, request.body.as_ref()).await?;
 
         let response = builder
             .send()
@@ -636,9 +615,7 @@ impl HttpProtocol {
         let headers = collect_headers(&response);
         let content_length = response.content_length();
 
-        let body = if status < 400 {
-            response.bytes().await.ok().map(|b| b.to_vec())
-        } else if status == 404 {
+        if status >= 400 {
             let body = bounded_error_body(response, request.maximum_bytes).await;
             return Err(HttpStatusError {
                 status,
@@ -646,10 +623,8 @@ impl HttpProtocol {
                 body,
             }
             .into());
-        } else {
-            let text = response.text().await.unwrap_or_default();
-            anyhow::bail!("HTTP {} for POST {}: {}", status, request.url, text);
-        };
+        }
+        let body = Some(bounded_response_body(response, request.maximum_bytes).await?);
 
         Ok(TransferResult {
             status,
@@ -693,7 +668,7 @@ impl HttpProtocol {
         })
     }
 
-    /// DELETE request. Fails with an error on 4xx/5xx statuses.
+    /// DELETE request. Fails with an [`HttpStatusError`] on 4xx/5xx statuses.
     async fn do_delete(
         &self,
         request: &TransferRequest,
@@ -711,8 +686,13 @@ impl HttpProtocol {
         let headers = collect_headers(&response);
 
         if status >= 400 {
-            let text = response.text().await.unwrap_or_default();
-            anyhow::bail!("HTTP {} for DELETE {}: {}", status, request.url, text);
+            let body = bounded_error_body(response, request.maximum_bytes).await;
+            return Err(HttpStatusError {
+                status,
+                url: request.url.clone(),
+                body,
+            }
+            .into());
         }
 
         Ok(TransferResult {
@@ -857,4 +837,96 @@ fn collect_headers(response: &reqwest::Response) -> Vec<(String, String)> {
             )
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    async fn spawn_single_response_server(status_line: &'static str, body: Vec<u8>) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback");
+        let addr = listener.local_addr().expect("local addr");
+
+        tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.expect("accept connection");
+            let mut request_buf = [0_u8; 4096];
+            let _ = stream.read(&mut request_buf).await;
+
+            let header = format!(
+                "HTTP/1.1 {status_line}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = stream.write_all(header.as_bytes()).await;
+            let _ = stream.write_all(&body).await;
+            let _ = stream.shutdown().await;
+        });
+
+        format!("http://{addr}/object")
+    }
+
+    fn test_protocol() -> HttpProtocol {
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .expect("build test client");
+        HttpProtocol::with_client(client)
+    }
+
+    #[tokio::test]
+    async fn do_post_enforces_maximum_bytes_on_success() {
+        let protocol = test_protocol();
+
+        let ok_url = spawn_single_response_server("200 OK", b"hello".to_vec()).await;
+        let ok_req = TransferRequest::post(&ok_url, b"payload".to_vec()).with_maximum_bytes(5);
+        let result = protocol.execute(&ok_req, None).await.expect("within cap");
+        assert_eq!(result.status, 200);
+        assert_eq!(result.body.as_deref(), Some(b"hello".as_slice()));
+
+        let over_url = spawn_single_response_server("200 OK", b"hello!".to_vec()).await;
+        let over_req = TransferRequest::post(&over_url, b"payload".to_vec()).with_maximum_bytes(5);
+        let err = protocol
+            .execute(&over_req, None)
+            .await
+            .expect_err("oversized POST response must fail");
+        assert!(err.to_string().contains("exceeds the 5 byte limit"));
+    }
+
+    #[tokio::test]
+    async fn do_post_returns_typed_http_status_error_with_bounded_body() {
+        let protocol = test_protocol();
+        let url = spawn_single_response_server("429 Too Many Requests", vec![b'x'; 20_000]).await;
+        let request = TransferRequest::post(&url, b"body".to_vec()).with_maximum_bytes(128);
+
+        let err = protocol
+            .execute(&request, None)
+            .await
+            .expect_err("429 must fail");
+        let status_err = err
+            .downcast_ref::<HttpStatusError>()
+            .expect("POST error must be typed HttpStatusError");
+        assert_eq!(status_err.status, 429);
+        assert_eq!(status_err.body.len(), 128);
+    }
+
+    #[tokio::test]
+    async fn do_delete_returns_typed_http_status_error_with_bounded_body() {
+        let protocol = test_protocol();
+        let url = spawn_single_response_server("503 Service Unavailable", vec![b'y'; 20_000]).await;
+        let mut request = TransferRequest::head(&url).with_maximum_bytes(64);
+        request.method = Method::Delete;
+
+        let err = protocol
+            .execute(&request, None)
+            .await
+            .expect_err("503 must fail");
+        let status_err = err
+            .downcast_ref::<HttpStatusError>()
+            .expect("DELETE error must be typed HttpStatusError");
+        assert_eq!(status_err.status, 503);
+        assert_eq!(status_err.body.len(), 64);
+    }
 }

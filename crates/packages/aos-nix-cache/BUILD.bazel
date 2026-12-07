@@ -42,6 +42,7 @@ rust_library(
         "@aos_crates//:tempfile",
         "@aos_crates//:tokio",
         "@aos_crates//:url",
+        "@aos_crates//:xz2",
         "@aos_crates//:zstd",
     ],
 )
