@@ -322,6 +322,8 @@ async fn spawn_hub_with_rollout(
         route_reservation_keyring: None,
         container_rollout,
         release_evidence: None,
+        supervisor: None,
+        maintenance_jobs: None,
     });
     let app = router(state).await;
     let server = tokio::spawn(async move {
@@ -460,6 +462,7 @@ async fn direct_connect_requests_cannot_bypass_container_rollout_gates() {
                 &pb::ListContainerGcBlockersRequest {
                     registry: hub.registry.clone(),
                     run_id: "gc-run".to_string(),
+                    ..Default::default()
                 },
             )
             .await
@@ -1147,6 +1150,7 @@ async fn reviewed_container_administration_is_private_actor_bound_and_idempotent
     let gc_blockers = pb::ListContainerGcBlockersRequest {
         registry: hub.registry.clone(),
         run_id: "missing-gc-run".to_string(),
+        ..Default::default()
     };
     let gc_actions = pb::ListContainerGcPlacementActionsRequest {
         registry: hub.registry.clone(),
@@ -1374,6 +1378,7 @@ async fn reviewed_container_administration_is_private_actor_bound_and_idempotent
             &pb::ListContainerGcBlockersRequest {
                 registry: hub.registry.clone(),
                 run_id: gc_run.run_id.clone(),
+                ..Default::default()
             },
         )
         .await;

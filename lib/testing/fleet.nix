@@ -203,6 +203,11 @@
         ++ lib.optional (m.bakesAgent && m.system.config.aos.packages ? aos-test-agent) {
           aos.packages.aos-test-agent.bundle = lib.mkForce false;
         }
+        ++ lib.optional (m.bootMode == "image") {
+          # Fleet guests immediately decode these disks. Maximum compression
+          # adds minutes per machine without helping their boot or assertions.
+          aos.image.deliveryCompressionLevel = lib.mkDefault 1;
+        }
         ++ m.extraModules;
     };
 
@@ -223,23 +228,7 @@
         # Every machine bakes per-VM identity into its image /etc. A test may
         # independently attach provisioning input through the metadata channel.
         effectiveSystem = mkEffectiveSystem {inherit m hostsEntries sshAuthorizedKey;};
-        # Fleet guests immediately decode these disks. Maximum compression
-        # adds minutes per machine without helping their boot or assertions.
-        compressedImage = effectiveSystem.config.system.build.image.raw.overrideAttrs (previous: {
-          phases = map (phase:
-            if phase.name == "install"
-            then let
-              deliveryCompression = "zstd --ultra -22 --long=27 -T1 --no-progress";
-              fleetCompression = "zstd --ultra -1 --long=27 -T1 --no-progress";
-            in
-              assert builtins.length (lib.splitString deliveryCompression phase.script) == 2;
-                phase
-                // {
-                  script = builtins.replaceStrings [deliveryCompression] [fleetCompression] phase.script;
-                }
-            else phase)
-          previous.phases;
-        });
+        compressedImage = effectiveSystem.config.system.build.image.raw;
         compressedImageName = "aos-${effectiveSystem.config.aos.system.name}.img.zst";
         imageDisk =
           pkgs.runCommand "aos-fleet-${m.name}-image-disk" {

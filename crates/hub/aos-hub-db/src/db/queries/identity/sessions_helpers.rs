@@ -57,13 +57,15 @@ impl Database {
             return Ok(None);
         }
 
-        // Same-second reads avoid a bookkeeping write. Every actual update
-        // remains tied to the original session UUID and live account UUID.
+        // Same-second or slower-clock reads avoid a bookkeeping write and never
+        // move `last_seen_at` backwards. Every actual update remains tied to
+        // the original session UUID and live account UUID.
         self.backend
             .execute(
                 "UPDATE sessions SET last_seen_at = ?2
              WHERE id_hash = ?1 AND user_id = ?3 AND created_at = ?4
-               AND expires_at = ?5 AND owner_incarnation = ?6 AND last_seen_at != ?2
+               AND expires_at = ?5 AND owner_incarnation = ?6
+               AND (last_seen_at IS NULL OR last_seen_at < ?2)
                AND EXISTS (SELECT 1 FROM users u WHERE u.id = sessions.user_id
                  AND u.deleted_at IS NULL AND u.principal_incarnation = ?6)",
                 &vals![

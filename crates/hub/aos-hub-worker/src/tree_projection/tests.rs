@@ -54,6 +54,7 @@ fn plan(oid: Oid, names: Vec<String>, cursor: Option<GitTreeCursor>) -> StorageW
     StorageWorkPlan {
         version: 1,
         plan_id: "a".repeat(32),
+        operation_id: None,
         deployment_id: "tree-fixture".into(),
         issued_at: 100,
         expires_at: 130,

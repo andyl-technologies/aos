@@ -239,29 +239,50 @@ impl Database {
         let mut items = Vec::with_capacity(rows.len());
         for row in &rows {
             let mut item = row_to_candidate(row)?;
-            let repository_rows = self
-                .backend
-                .query(
-                    "SELECT repository_name
-                     FROM oci_gc_candidate_repositories
-                     WHERE run_id = ?1 AND digest = ?2
-                     ORDER BY repository_name, repository_id LIMIT ?3",
-                    &vals![
-                        item.generation_id,
-                        item.digest.to_string(),
-                        i64::try_from(super::OCI_GC_MAX_OBJECTS + 1)?
-                    ],
-                )
-                .await?;
-            if repository_rows.len() > super::OCI_GC_MAX_OBJECTS {
-                bail!("OCI GC candidate repository set exceeds the bounded read limit");
+            let mut repositories = Vec::new();
+            let mut repo_cursor: Option<(String, i64)> = None;
+            let repo_page_limit = i64::try_from(super::OCI_GC_SCAN_PAGE_SIZE)?;
+            loop {
+                let (after_name, after_id) = match &repo_cursor {
+                    Some((name, id)) => (Some(name.as_str()), Some(*id)),
+                    None => (None, None),
+                };
+                let repository_rows = self
+                    .backend
+                    .query(
+                        "SELECT repository_name, repository_id
+                         FROM oci_gc_candidate_repositories
+                         WHERE run_id = ?1 AND digest = ?2
+                           AND (CAST(?3 AS VARCHAR) IS NULL
+                             OR repository_name > ?3
+                             OR (repository_name = ?3 AND repository_id > ?4))
+                         ORDER BY repository_name, repository_id LIMIT ?5",
+                        &vals![
+                            item.generation_id,
+                            item.digest.to_string(),
+                            after_name,
+                            after_id,
+                            repo_page_limit
+                        ],
+                    )
+                    .await?;
+                if repository_rows.is_empty() {
+                    break;
+                }
+                for repository in &repository_rows {
+                    let repo_name: String = repository.get(0)?;
+                    let repo_id: i64 = repository.get(1)?;
+                    repo_cursor = Some((repo_name.clone(), repo_id));
+                    repositories.push(RepositoryName::parse(&repo_name)?);
+                    if repositories.len() > super::OCI_GC_MAX_OBJECTS {
+                        bail!("OCI GC candidate repository set exceeds the bounded read limit");
+                    }
+                }
+                if repository_rows.len() < super::OCI_GC_SCAN_PAGE_SIZE {
+                    break;
+                }
             }
-            item.repositories = repository_rows
-                .iter()
-                .map(|repository| -> Result<_> {
-                    RepositoryName::parse(&repository.get::<String>(0)?).map_err(Into::into)
-                })
-                .collect::<Result<Vec<_>>>()?;
+            item.repositories = repositories;
             items.push(item);
         }
         finish_page(items, limit, &context, |item| {

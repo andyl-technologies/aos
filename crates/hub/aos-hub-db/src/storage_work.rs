@@ -504,6 +504,12 @@ pub struct StorageWorkPlan {
     pub version: u8,
     /// Stable request and retry identity.
     pub plan_id: String,
+    /// Optional durable operation identity preserved across reissued plans.
+    ///
+    /// Mutating operations use this identifier as their per-key guard
+    /// deduplication key instead of the per-attempt `plan_id`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operation_id: Option<String>,
     /// Shared edge and Native deployment identity.
     pub deployment_id: String,
     /// Unix time when the Native Hub issued the plan.
@@ -957,6 +963,15 @@ impl StorageWorkKey {
 }
 
 impl StorageWorkPlan {
+    /// Returns the durable operation identity for per-key guard deduplication.
+    ///
+    /// Falls back to `plan_id` when an older caller did not supply a separate
+    /// cross-attempt operation identity.
+    #[must_use]
+    pub fn effective_operation_id(&self) -> &str {
+        self.operation_id.as_deref().unwrap_or(&self.plan_id)
+    }
+
     /// Validates one plan before issuing or executing it.
     ///
     /// # Errors
@@ -988,6 +1003,13 @@ impl StorageWorkPlan {
         if self.version != 1
             || self.plan_id.len() != 32
             || !self.plan_id.bytes().all(|byte| byte.is_ascii_hexdigit())
+            || self.operation_id.as_ref().is_some_and(|id| {
+                id.is_empty()
+                    || id.len() > 128
+                    || !id.bytes().all(|b| {
+                        b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':')
+                    })
+            })
             || !matches!(self.binding_kind.as_str(), "deployment_r2" | "s3" | "r2")
             || self.placement_id <= 0
             || self.placement_resource_version <= 0
@@ -1731,6 +1753,7 @@ mod tests {
         StorageWorkPlan {
             version: 1,
             plan_id: "a".repeat(32),
+            operation_id: None,
             deployment_id: "deployment-1".into(),
             issued_at: now,
             expires_at: now + 30,
@@ -2491,5 +2514,45 @@ mod tests {
             work.validate("deployment-1", 101),
             Err(StorageWorkError::InvalidPlan)
         );
+    }
+
+    #[test]
+    fn storage_work_plan_operation_id_is_validated_and_preferred_for_dedup() {
+        let mut work = plan(100);
+        // Legacy plans without operation_id fall back to plan_id and omit the
+        // optional field from JSON so older canonical fixtures stay identical.
+        assert_eq!(work.effective_operation_id(), work.plan_id.as_str());
+        let encoded_without = serde_json::to_string(&work).unwrap();
+        assert!(!encoded_without.contains("operation_id"));
+        let decoded_legacy: StorageWorkPlan = serde_json::from_str(&encoded_without).unwrap();
+        assert_eq!(decoded_legacy.operation_id, None);
+        assert_eq!(
+            decoded_legacy.effective_operation_id(),
+            decoded_legacy.plan_id.as_str()
+        );
+
+        // Reissuing a plan with a new plan_id keeps the same effective_operation_id.
+        work.operation_id = Some("probe-put:stable-op-1".into());
+        assert!(work.validate("deployment-1", 101).is_ok());
+        assert_eq!(work.effective_operation_id(), "probe-put:stable-op-1");
+
+        let mut reissued = work.clone();
+        reissued.plan_id = "b".repeat(32);
+        assert_ne!(work.plan_id, reissued.plan_id);
+        assert_eq!(
+            work.effective_operation_id(),
+            reissued.effective_operation_id()
+        );
+
+        // Invalid operation_id values are rejected.
+        for bad in ["", "bad space", "bad/slash", &"x".repeat(129)] {
+            let mut invalid = work.clone();
+            invalid.operation_id = Some(bad.into());
+            assert_eq!(
+                invalid.validate("deployment-1", 101),
+                Err(StorageWorkError::InvalidPlan),
+                "expected {bad:?} to be rejected"
+            );
+        }
     }
 }

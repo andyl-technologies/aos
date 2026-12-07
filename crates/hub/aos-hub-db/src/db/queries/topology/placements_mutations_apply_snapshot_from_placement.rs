@@ -1108,7 +1108,18 @@ impl Database {
                          AND o.primary_target_stable_id = ?2)
                        OR EXISTS (SELECT 1 FROM operation_secondary_targets t
                          WHERE t.operation_id = o.operation_id
-                           AND t.target_kind = 'placement' AND t.stable_id = ?2)))",
+                           AND t.target_kind = 'placement' AND t.stable_id = ?2))),
+                   EXISTS (SELECT 1 FROM direct_upload_sessions s
+                     WHERE s.state NOT IN ('committed', 'aborted')
+                       AND (EXISTS (SELECT 1 FROM direct_upload_session_placements p
+                         WHERE p.session_id = s.session_id AND p.deployment_id = s.deployment_id
+                           AND p.placement_id = ?1)
+                         OR EXISTS (SELECT 1 FROM direct_upload_baselines b
+                           WHERE b.session_id = s.session_id AND b.deployment_id = s.deployment_id
+                             AND b.placement_id = ?1)))
+                     OR EXISTS (SELECT 1 FROM native_direct_uploads n
+                       WHERE n.materialization_placement_id = ?1
+                         AND n.state NOT IN ('committed', 'aborted'))",
                 &vals![id, placement_target_id],
             )
             .await?
@@ -1120,6 +1131,7 @@ impl Database {
             object_presence: row.get(3)?,
             publication: row.get(4)?,
             active_publication: row.get(5)?,
+            active_direct_upload: row.get(8)?,
             deletion_job: row.get(6)?,
             topology_operation: row.get(7)?,
         })
@@ -1226,51 +1238,127 @@ impl Database {
         updated.context("updated placement disappeared")
     }
 
-    /// Deletes a placement at an expected version.
+    /// Deletes a placement at an expected version, retiring terminal direct
+    /// upload history referencing the placement inside the same transaction.
+    ///
+    /// Non-terminal direct upload sessions remain a hard deletion blocker.
     ///
     /// # Errors
     ///
     /// Returns an error on database failure or when routes/policies still reference it.
     pub async fn delete_surface_placement(&self, id: i64, expected_version: i64) -> Result<bool> {
+        use crate::db::direct_upload::cleanup;
+
         let placement_target_id = self.surface_placement_operation_target_id(id).await?;
-        Ok(self
+        let no_active_direct =
+            cleanup::no_active_direct_sessions_guard(cleanup::PLACEMENT_SESSION_FILTER);
+        let guard = format!(
+            "id = ?1 AND resource_version = ?2
+               AND NOT EXISTS (SELECT 1 FROM surface_write_authorities a
+                 WHERE a.desired_placement_id = ?1 OR a.observed_placement_id = ?1)
+               AND NOT EXISTS (SELECT 1 FROM cache_write_tickets ticket
+                 WHERE ticket.placement_id = ?1 AND (ticket.active_cache_slot = 1 OR
+                   (ticket.state = 'completed'
+                     AND ticket.covered_inventory_generation IS NULL)))
+               AND NOT EXISTS (SELECT 1 FROM object_deletion_jobs job
+                 WHERE job.placement_id = ?1 AND job.active_slot = 1)
+               AND NOT EXISTS (SELECT 1 FROM cache_inventory_placement_scans scan
+                 WHERE scan.placement_id = ?1 AND scan.completed_at IS NULL)
+               AND NOT EXISTS (SELECT 1
+                 FROM registry_publication_multipart_uploads upload
+                 JOIN registry_publication_multipart_backends backend
+                   ON backend.upload_id = upload.upload_id
+                 WHERE backend.placement_id = ?1 AND upload.active_object_slot = 1)
+               AND NOT EXISTS (SELECT 1 FROM topology_operations o
+                 WHERE o.state IN ('pending', 'running') AND (
+                   (o.primary_target_kind = 'placement'
+                     AND o.primary_target_stable_id = ?3)
+                   OR EXISTS (SELECT 1 FROM operation_secondary_targets t
+                     WHERE t.operation_id = o.operation_id
+                       AND t.target_kind = 'placement' AND t.stable_id = ?3)))
+               AND NOT EXISTS (SELECT 1 FROM oci_gc_registry_locks registry_lock
+                 JOIN surface_placements gc_placement
+                   ON gc_placement.registry_id = registry_lock.registry_id
+                 WHERE gc_placement.id = ?1)
+               AND NOT EXISTS (SELECT 1 FROM oci_gc_placement_snapshots snapshot
+                 JOIN oci_gc_runs run ON run.id = snapshot.run_id
+                 WHERE snapshot.placement_id = ?1 AND run.state = 'applying')
+               AND {no_active_direct}
+               AND NOT EXISTS (SELECT 1 FROM native_direct_uploads n
+                 WHERE n.materialization_placement_id = ?1
+                   AND n.state NOT IN ('committed', 'aborted'))"
+        );
+        let values = vals![id, expected_version, placement_target_id].to_vec();
+
+        if self
             .backend
-            .execute(
-                "DELETE FROM surface_placements
-                 WHERE id = ?1 AND resource_version = ?2
-                   AND NOT EXISTS (SELECT 1 FROM surface_write_authorities a
-                     WHERE a.desired_placement_id = ?1 OR a.observed_placement_id = ?1)
-                   AND NOT EXISTS (SELECT 1 FROM cache_write_tickets ticket
-                     WHERE ticket.placement_id = ?1 AND (ticket.active_cache_slot = 1 OR
-                       (ticket.state = 'completed'
-                         AND ticket.covered_inventory_generation IS NULL)))
-                   AND NOT EXISTS (SELECT 1 FROM object_deletion_jobs job
-                     WHERE job.placement_id = ?1 AND job.active_slot = 1)
-                   AND NOT EXISTS (SELECT 1 FROM cache_inventory_placement_scans scan
-                     WHERE scan.placement_id = ?1 AND scan.completed_at IS NULL)
-                   AND NOT EXISTS (SELECT 1
-                     FROM registry_publication_multipart_uploads upload
-                     JOIN registry_publication_multipart_backends backend
-                       ON backend.upload_id = upload.upload_id
-                     WHERE backend.placement_id = ?1 AND upload.active_object_slot = 1)
-                   AND NOT EXISTS (SELECT 1 FROM topology_operations o
-                     WHERE o.state IN ('pending', 'running') AND (
-                       (o.primary_target_kind = 'placement'
-                         AND o.primary_target_stable_id = ?3)
-                       OR EXISTS (SELECT 1 FROM operation_secondary_targets t
-                         WHERE t.operation_id = o.operation_id
-                           AND t.target_kind = 'placement' AND t.stable_id = ?3)))
-                   AND NOT EXISTS (SELECT 1 FROM oci_gc_registry_locks registry_lock
-                     JOIN surface_placements gc_placement
-                       ON gc_placement.registry_id = registry_lock.registry_id
-                     WHERE gc_placement.id = ?1)
-                   AND NOT EXISTS (SELECT 1 FROM oci_gc_placement_snapshots snapshot
-                     JOIN oci_gc_runs run ON run.id = snapshot.run_id
-                     WHERE snapshot.placement_id = ?1 AND run.state = 'applying')",
-                &vals![id, expected_version, placement_target_id],
+            .query_opt(
+                &format!("SELECT 1 FROM surface_placements WHERE {guard}"),
+                &values,
             )
             .await?
-            == 1)
+            .is_none()
+        {
+            return Ok(false);
+        }
+
+        let mut statements = vec![Statement::new(
+            format!("UPDATE surface_placements SET updated_at = updated_at WHERE {guard}"),
+            values.clone(),
+        )
+        .expecting(1)];
+        statements.extend(cleanup::delete_terminal_direct_upload_sessions_statements(
+            cleanup::PLACEMENT_SESSION_FILTER,
+            None,
+            &vals![id],
+        ));
+        statements.push(
+            Statement::new(
+                "DELETE FROM native_direct_uploads
+                 WHERE state IN ('committed', 'aborted')
+                   AND materialization_placement_id = ?1",
+                vals![id],
+            )
+            .unchecked(),
+        );
+        statements.push(
+            Statement::new(
+                "DELETE FROM cache_write_tickets
+                 WHERE placement_id = ?1
+                   AND active_cache_slot IS NULL
+                   AND (state IN ('aborted', 'failed')
+                     OR (state = 'completed'
+                       AND covered_inventory_generation IS NOT NULL))",
+                vals![id],
+            )
+            .unchecked(),
+        );
+        statements.push(
+            Statement::new(
+                format!("DELETE FROM surface_placements WHERE {guard}"),
+                values.clone(),
+            )
+            .expecting(1),
+        );
+
+        match self.backend.checked_batch(&statements).await {
+            Ok(()) => Ok(true),
+            Err(error) => {
+                let still_eligible = self
+                    .backend
+                    .query_opt(
+                        &format!("SELECT 1 FROM surface_placements WHERE {guard}"),
+                        &values,
+                    )
+                    .await?
+                    .is_some();
+                if !still_eligible {
+                    Ok(false)
+                } else {
+                    Err(error)
+                }
+            }
+        }
     }
 
     /// Deletes a registry placement and its terminal placement-scoped history.
@@ -1290,8 +1378,13 @@ impl Database {
         id: i64,
         expected_version: i64,
     ) -> Result<bool> {
+        use crate::db::direct_upload::cleanup;
+
         let placement_target_id = self.surface_placement_operation_target_id(id).await?;
-        let guard = "id = ?1 AND resource_version = ?2 AND registry_id IS NOT NULL
+        let no_active_direct =
+            cleanup::no_active_direct_sessions_guard(cleanup::PLACEMENT_SESSION_FILTER);
+        let guard = format!(
+            "id = ?1 AND resource_version = ?2 AND registry_id IS NOT NULL
           AND NOT EXISTS (SELECT 1 FROM surface_write_authorities a
             WHERE a.desired_placement_id = ?1 OR a.observed_placement_id = ?1)
           AND NOT EXISTS (SELECT 1 FROM registry_publication_placements progress
@@ -1310,7 +1403,16 @@ impl Database {
                 AND o.primary_target_stable_id = ?3)
               OR EXISTS (SELECT 1 FROM operation_secondary_targets t
                 WHERE t.operation_id = o.operation_id
-                  AND t.target_kind = 'placement' AND t.stable_id = ?3)))";
+                  AND t.target_kind = 'placement' AND t.stable_id = ?3)))
+          AND NOT EXISTS (SELECT 1 FROM oci_upload_sessions upload
+            WHERE (upload.staging_placement_id = ?1
+                OR upload.materialization_placement_id = ?1)
+              AND upload.state IN ('active', 'completing'))
+          AND {no_active_direct}
+          AND NOT EXISTS (SELECT 1 FROM native_direct_uploads n
+            WHERE n.materialization_placement_id = ?1
+              AND n.state NOT IN ('committed', 'aborted'))"
+        );
         let values = vals![id, expected_version, placement_target_id].to_vec();
 
         if self
@@ -1325,78 +1427,102 @@ impl Database {
             return Ok(false);
         }
 
-        self.backend
-            .checked_batch(&[
-                Statement::new(
-                    format!(
-                        "DELETE FROM registry_publication_multipart_parts
-                         WHERE placement_id = ?1 AND EXISTS (
-                           SELECT 1 FROM surface_placements WHERE {guard})"
-                    ),
-                    values.clone(),
-                )
-                .unchecked(),
-                Statement::new(
-                    format!(
-                        "DELETE FROM registry_publication_multipart_backends
-                         WHERE placement_id = ?1 AND EXISTS (
-                           SELECT 1 FROM surface_placements WHERE {guard})"
-                    ),
-                    values.clone(),
-                )
-                .unchecked(),
-                Statement::new(
-                    format!(
-                        "DELETE FROM direct_route_evidence
-                         WHERE placement_id = ?1 AND EXISTS (
-                           SELECT 1 FROM surface_placements WHERE {guard})"
-                    ),
-                    values.clone(),
-                )
-                .unchecked(),
-                Statement::new(
-                    format!(
-                        "DELETE FROM placement_delivery_manifest_heads
-                         WHERE placement_id = ?1 AND EXISTS (
-                           SELECT 1 FROM surface_placements WHERE {guard})"
-                    ),
-                    values.clone(),
-                )
-                .unchecked(),
-                Statement::new(
-                    format!(
-                        "DELETE FROM placement_delivery_manifests
-                         WHERE placement_id = ?1 AND EXISTS (
-                           SELECT 1 FROM surface_placements WHERE {guard})"
-                    ),
-                    values.clone(),
-                )
-                .unchecked(),
-                Statement::new(
-                    format!(
-                        "DELETE FROM registry_publication_placements
-                         WHERE placement_id = ?1 AND EXISTS (
-                           SELECT 1 FROM surface_placements WHERE {guard})"
-                    ),
-                    values.clone(),
-                )
-                .unchecked(),
-                Statement::new(
-                    format!(
-                        "DELETE FROM object_placements
-                         WHERE placement_id = ?1 AND EXISTS (
-                           SELECT 1 FROM surface_placements WHERE {guard})"
-                    ),
-                    values.clone(),
-                )
-                .unchecked(),
-                Statement::new(
-                    format!("DELETE FROM surface_placements WHERE {guard}"),
-                    values,
-                )
-                .expecting(1),
-            ])
-            .await?;
+        let mut statements = vec![Statement::new(
+            format!("UPDATE surface_placements SET updated_at = updated_at WHERE {guard}"),
+            values.clone(),
+        )
+        .expecting(1)];
+        statements.extend(cleanup::delete_terminal_direct_upload_sessions_statements(
+            cleanup::PLACEMENT_SESSION_FILTER,
+            None,
+            &vals![id],
+        ));
+        statements.extend([
+            Statement::new(
+                "DELETE FROM native_direct_uploads
+                 WHERE state IN ('committed', 'aborted')
+                   AND materialization_placement_id = ?1",
+                vals![id],
+            )
+            .unchecked(),
+            Statement::new(
+                "DELETE FROM oci_upload_sessions
+                 WHERE state IN ('complete', 'cancelled', 'failed')
+                   AND (staging_placement_id = ?1
+                     OR materialization_placement_id = ?1)",
+                vals![id],
+            )
+            .unchecked(),
+            Statement::new(
+                format!(
+                    "DELETE FROM registry_publication_multipart_parts
+                     WHERE placement_id = ?1 AND EXISTS (
+                       SELECT 1 FROM surface_placements WHERE {guard})"
+                ),
+                values.clone(),
+            )
+            .unchecked(),
+            Statement::new(
+                format!(
+                    "DELETE FROM registry_publication_multipart_backends
+                     WHERE placement_id = ?1 AND EXISTS (
+                       SELECT 1 FROM surface_placements WHERE {guard})"
+                ),
+                values.clone(),
+            )
+            .unchecked(),
+            Statement::new(
+                format!(
+                    "DELETE FROM direct_route_evidence
+                     WHERE placement_id = ?1 AND EXISTS (
+                       SELECT 1 FROM surface_placements WHERE {guard})"
+                ),
+                values.clone(),
+            )
+            .unchecked(),
+            Statement::new(
+                format!(
+                    "DELETE FROM placement_delivery_manifest_heads
+                     WHERE placement_id = ?1 AND EXISTS (
+                       SELECT 1 FROM surface_placements WHERE {guard})"
+                ),
+                values.clone(),
+            )
+            .unchecked(),
+            Statement::new(
+                format!(
+                    "DELETE FROM placement_delivery_manifests
+                     WHERE placement_id = ?1 AND EXISTS (
+                       SELECT 1 FROM surface_placements WHERE {guard})"
+                ),
+                values.clone(),
+            )
+            .unchecked(),
+            Statement::new(
+                format!(
+                    "DELETE FROM registry_publication_placements
+                     WHERE placement_id = ?1 AND EXISTS (
+                       SELECT 1 FROM surface_placements WHERE {guard})"
+                ),
+                values.clone(),
+            )
+            .unchecked(),
+            Statement::new(
+                format!(
+                    "DELETE FROM object_placements
+                     WHERE placement_id = ?1 AND EXISTS (
+                       SELECT 1 FROM surface_placements WHERE {guard})"
+                ),
+                values.clone(),
+            )
+            .unchecked(),
+            Statement::new(
+                format!("DELETE FROM surface_placements WHERE {guard}"),
+                values,
+            )
+            .expecting(1),
+        ]);
+        self.backend.checked_batch(&statements).await?;
         Ok(true)
     }
 

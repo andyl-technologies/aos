@@ -45,9 +45,9 @@ async fn future_authority_waits_without_admission_or_changing_the_original() {
 
     assert!(futures_util::poll!(&mut checked).is_pending());
     assert_eq!(waited.get(), Some(Duration::from_secs(1)));
-    assert!(original
-        .validate(DEPLOYMENT, NAMESPACE, clock.get())
-        .is_err());
+    // Direct validation allows +5s skew and rejects +6s skew.
+    original.validate(DEPLOYMENT, NAMESPACE, 95).unwrap();
+    assert!(original.validate(DEPLOYMENT, NAMESPACE, 94).is_err());
 
     clock.set(100);
     resume.send(()).unwrap();

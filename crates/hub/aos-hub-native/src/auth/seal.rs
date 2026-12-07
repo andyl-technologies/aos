@@ -31,31 +31,219 @@ use zeroize::Zeroizing;
 
 pub use aos_hub_model::auth::seal::dev_sealer;
 pub use aos_hub_model::auth::seal::parse_key;
+pub use aos_hub_model::auth::seal::parse_keyring_or_single_key;
+pub use aos_hub_model::auth::seal::sealed_key_id;
+pub use aos_hub_model::auth::seal::validate_key_id;
 pub use aos_hub_model::auth::seal::AesGcmSealer;
 pub use aos_hub_model::auth::seal::SecretSealer;
 pub use aos_hub_model::auth::seal::XorSealer;
+pub use aos_hub_model::auth::seal::DEFAULT_KEY_ID;
 pub use aos_hub_model::auth::seal::KEY_LEN;
 
 const MAX_SECRET_FILE_BYTES: u64 = 1024 * 1024;
 
-/// Loads or creates the per-instance key and returns an [`AesGcmSealer`].
+/// Summary returned by [`reseal_database_secrets`].
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct ResealReport {
+    /// Rows re-encrypted under the active sealing key.
+    pub rotated: usize,
+    /// Rows already encrypted under the active sealing key ID and skipped.
+    pub already_current: usize,
+    /// Rows skipped because a concurrent writer modified `resource_version`.
+    pub skipped_concurrent: usize,
+}
+
+/// Loads or creates the per-instance key (or multi-key keyring) and returns an
+/// [`AesGcmSealer`].
 ///
-/// The key is read from `AOS_HUB_SECRET_KEY_FILE` if that environment variable
-/// is set, otherwise from `{root}/secret.key`, which is generated with `0600`
-/// permissions on first call when absent. See the [module docs](self) for the
-/// key-sourcing rules.
+/// The key material is read from `AOS_HUB_SECRET_KEY_FILE` if that environment
+/// variable is set, otherwise from `{root}/secret.key`, which is generated with
+/// `0600` permissions on first call when absent. Both legacy single-key files
+/// (32 raw bytes or 64 hex characters) and JSON keyring documents
+/// (`{"activeKeyId": "...", "keys": {...}}`) are supported.
 ///
 /// # Errors
 ///
 /// Returns an error if the configured key file cannot be read or parsed, if a
-/// new key cannot be written, or if the loaded key is not exactly 32 bytes
-/// (or 64 hex characters).
+/// new key cannot be written, or if any loaded key is invalid.
 pub fn instance_sealer(root: &Path) -> Result<Box<dyn SecretSealer>> {
-    let key = load_or_create_key(root)?;
-    Ok(Box::new(AesGcmSealer::new(&key)?))
+    if let Some(path) = std::env::var_os("AOS_HUB_SECRET_KEY_FILE") {
+        let path = Path::new(&path);
+        return sealer_from_file(path);
+    }
+
+    let path = root.join("secret.key");
+    if path.exists() {
+        sealer_from_file(&path)
+    } else {
+        let key: [u8; KEY_LEN] = rand::rng().random();
+        match write_key_0600(&path, &key) {
+            Ok(()) => Ok(Box::new(AesGcmSealer::new(&key)?)),
+            Err(error) if is_already_exists(&error) => sealer_from_file(&path),
+            Err(error) => Err(error),
+        }
+    }
+}
+
+/// Loads an [`AesGcmSealer`] from an explicit single-key or keyring file.
+///
+/// # Errors
+///
+/// Returns an error if the file violates secret-file custody or does not parse
+/// as a valid single 256-bit key or JSON keyring.
+pub fn sealer_from_file(path: &Path) -> Result<Box<dyn SecretSealer>> {
+    let raw = read_secret_file_zeroizing(path)
+        .with_context(|| format!("reading sealing key at {}", path.display()))?;
+    let sealer = parse_keyring_or_single_key(&raw)
+        .with_context(|| format!("parsing sealing key at {}", path.display()))?;
+    Ok(Box::new(sealer))
+}
+
+/// Loads or creates a persisted 256-bit HS256 JWT signing secret at
+/// `{root}/jwt.key` with `0600` permissions.
+///
+/// Used when `aos-hub serve` is started in non-dev mode without an explicit
+/// `--jwt-secret-file` so minted access tokens survive routine restarts.
+///
+/// # Errors
+///
+/// Returns an error if `{root}/jwt.key` cannot be created or read safely, or if
+/// an existing file contains fewer than 32 bytes.
+pub fn load_or_create_jwt_secret(root: &Path) -> Result<Vec<u8>> {
+    let path = root.join("jwt.key");
+    if path.exists() {
+        let raw = read_secret_file(&path)
+            .with_context(|| format!("reading persisted JWT secret at {}", path.display()))?;
+        anyhow::ensure!(
+            raw.len() >= KEY_LEN,
+            "persisted JWT signing secret at {} must contain at least {KEY_LEN} bytes",
+            path.display()
+        );
+        return Ok(raw);
+    }
+    let key: [u8; KEY_LEN] = rand::rng().random();
+    match write_key_0600(&path, &key) {
+        Ok(()) => Ok(key.to_vec()),
+        Err(error) if is_already_exists(&error) => read_secret_file(&path)
+            .with_context(|| format!("reading persisted JWT secret at {}", path.display())),
+        Err(error) => Err(error),
+    }
+}
+
+/// Atomically creates an owner-private (`0600`) file at `path` if absent.
+///
+/// Returns `Ok(true)` if the file was newly created, or `Ok(false)` if a file
+/// already existed at `path`.
+///
+/// # Errors
+///
+/// Returns an error if parent custody checks or file creation fail for reasons
+/// other than the file already existing.
+pub fn write_private_file_if_missing(path: &Path, bytes: &[u8]) -> Result<bool> {
+    if path.exists() {
+        return Ok(false);
+    }
+    match write_key_0600(path, bytes) {
+        Ok(()) => Ok(true),
+        Err(error) if is_already_exists(&error) => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+/// Re-seals all at-rest sealed database secrets from `decrypt_sealer` to
+/// `encrypt_sealer`.
+///
+/// Covers all three sealed surfaces:
+/// - `org_idp_configs.client_secret_enc` (CAS on `resource_version`),
+/// - `instance_config` key `draft_signing_key` (CAS on ciphertext), and
+/// - live `invitations.secret_enc` rows (CAS on ciphertext and live state).
+///
+/// Rows already framed under `encrypt_sealer.active_key_id()` are skipped
+/// unless `force` is `true`.
+///
+/// # Errors
+///
+/// Returns an error if reading/writing the database fails, or if any row
+/// cannot be unsealed by `decrypt_sealer` or re-sealed by `encrypt_sealer`.
+pub async fn reseal_database_secrets(
+    db: &crate::db::Database,
+    decrypt_sealer: &dyn SecretSealer,
+    encrypt_sealer: &dyn SecretSealer,
+    force: bool,
+) -> Result<ResealReport> {
+    let target_kid = encrypt_sealer.active_key_id();
+    let mut report = ResealReport::default();
+
+    // 1. Re-seal OIDC IdP client secrets.
+    let idp_rows = db.list_sealed_idp_secrets().await?;
+    for (org_id, sealed, resource_version) in idp_rows {
+        if !force && target_kid.is_some() && sealed_key_id(&sealed) == target_kid {
+            report.already_current += 1;
+            continue;
+        }
+        let plaintext = decrypt_sealer
+            .unseal(&sealed)
+            .with_context(|| format!("unsealing org_idp_configs client secret for org {org_id}"))?;
+        let re_sealed = encrypt_sealer.seal(&plaintext).with_context(|| {
+            format!("re-sealing org_idp_configs client secret for org {org_id}")
+        })?;
+        if db
+            .reseal_idp_secret(org_id, resource_version, &re_sealed)
+            .await?
+        {
+            report.rotated += 1;
+        } else {
+            report.skipped_concurrent += 1;
+        }
+    }
+
+    // 2. Re-seal the per-instance draft-signing key, if initialized.
+    if let Some(sealed) = db.sealed_draft_signing_key().await? {
+        if !force && target_kid.is_some() && sealed_key_id(&sealed) == target_kid {
+            report.already_current += 1;
+        } else {
+            let plaintext = decrypt_sealer
+                .unseal(&sealed)
+                .context("unsealing instance_config draft_signing_key")?;
+            let re_sealed = encrypt_sealer
+                .seal(&plaintext)
+                .context("re-sealing instance_config draft_signing_key")?;
+            if db.reseal_draft_signing_key(&sealed, &re_sealed).await? {
+                report.rotated += 1;
+            } else {
+                report.skipped_concurrent += 1;
+            }
+        }
+    }
+
+    // 3. Re-seal live invitation recovery secrets.
+    let invitation_rows = db.list_sealed_invitation_secrets().await?;
+    for (invitation_id, sealed) in invitation_rows {
+        if !force && target_kid.is_some() && sealed_key_id(&sealed) == target_kid {
+            report.already_current += 1;
+            continue;
+        }
+        let plaintext = decrypt_sealer.unseal(&sealed).with_context(|| {
+            format!("unsealing invitations.secret_enc for invitation {invitation_id}")
+        })?;
+        let re_sealed = encrypt_sealer.seal(&plaintext).with_context(|| {
+            format!("re-sealing invitations.secret_enc for invitation {invitation_id}")
+        })?;
+        if db
+            .reseal_invitation_secret(invitation_id, &sealed, &re_sealed)
+            .await?
+        {
+            report.rotated += 1;
+        } else {
+            report.skipped_concurrent += 1;
+        }
+    }
+
+    Ok(report)
 }
 
 /// Resolves the 32-byte instance key per the [module docs](self) ordering.
+#[cfg(test)]
 fn load_or_create_key(root: &Path) -> Result<Vec<u8>> {
     if let Some(path) = std::env::var_os("AOS_HUB_SECRET_KEY_FILE") {
         let path = Path::new(&path);
@@ -800,5 +988,238 @@ mod tests {
             fs::rename(&parked, &key).unwrap();
         }
         assert_eq!(read_secret_file(&key).unwrap(), [17_u8; KEY_LEN]);
+    }
+
+    #[test]
+    fn load_or_create_jwt_secret_persists_with_0600() {
+        let dir = private_tempdir();
+        let first = load_or_create_jwt_secret(dir.path()).unwrap();
+        assert_eq!(first.len(), KEY_LEN);
+        let second = load_or_create_jwt_secret(dir.path()).unwrap();
+        assert_eq!(first, second);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = fs::metadata(dir.path().join("jwt.key"))
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+    }
+
+    #[tokio::test]
+    async fn reseal_rotates_legacy_and_old_key_rows_without_touching_current() {
+        use std::collections::BTreeMap;
+
+        let db = crate::db::Database::open_in_memory().await.unwrap();
+        let org1 = db.create_org("org-one", "Org One").await.unwrap();
+        let org2 = db.create_org("org-two", "Org Two").await.unwrap();
+
+        let key1 = [11u8; KEY_LEN];
+        let key2 = [22u8; KEY_LEN];
+        let k1 = AesGcmSealer::with_key_id("k1", &key1).unwrap();
+        let mut keys = BTreeMap::new();
+        keys.insert("k1".to_string(), key1.to_vec());
+        keys.insert("k2".to_string(), key2.to_vec());
+        let keyring = AesGcmSealer::with_keyring("k2", keys).unwrap();
+
+        let mut cfg1 = aos_hub_model::identity::IdpConfigRecord {
+            org_id: org1,
+            issuer: "https://idp1.example.test".into(),
+            authorization_endpoint: "https://idp1.example.test/auth".into(),
+            token_endpoint: "https://idp1.example.test/token".into(),
+            jwks_uri: "https://idp1.example.test/jwks".into(),
+            client_id: "cid-1".into(),
+            client_secret_enc: Some(k1.seal("secret-one").unwrap()),
+            scopes: "openid email".into(),
+            groups_claim: None,
+            role_map_json: "{}".into(),
+            allow_jit: true,
+            enforce_sso: false,
+            default_role: "viewer".into(),
+            resource_version: 1,
+            incarnation_id: None,
+            mutation_plan_id: None,
+        };
+        db.upsert_idp_config(&cfg1).await.unwrap();
+
+        cfg1.org_id = org2;
+        cfg1.issuer = "https://idp2.example.test".into();
+        cfg1.client_secret_enc = Some(keyring.seal("secret-two").unwrap());
+        db.upsert_idp_config(&cfg1).await.unwrap();
+
+        let report = reseal_database_secrets(&db, &keyring, &keyring, false)
+            .await
+            .unwrap();
+        assert_eq!(report.rotated, 1);
+        assert_eq!(report.already_current, 1);
+        assert_eq!(report.skipped_concurrent, 0);
+
+        let updated1 = db.idp_config(org1).await.unwrap().unwrap();
+        let enc1 = updated1.client_secret_enc.as_deref().unwrap();
+        assert_eq!(sealed_key_id(enc1), Some("k2"));
+        assert_eq!(keyring.unseal(enc1).unwrap(), "secret-one");
+
+        // Second pass is a no-op because both rows are now under k2.
+        let second = reseal_database_secrets(&db, &keyring, &keyring, false)
+            .await
+            .unwrap();
+        assert_eq!(second.rotated, 0);
+        assert_eq!(second.already_current, 2);
+    }
+
+    #[tokio::test]
+    async fn reseal_rotates_draft_signing_key_and_live_invitations_so_old_key_can_retire() {
+        use std::collections::BTreeMap;
+
+        let dir = private_tempdir();
+        let db_path = dir.path().join("hub.sqlite");
+        let db = crate::db::Database::open(&db_path).await.unwrap();
+        let org_id = db.create_org("rotate-org", "Rotate Org").await.unwrap();
+        let org = db.org_by_id(org_id).await.unwrap().unwrap();
+
+        let key1 = [31u8; KEY_LEN];
+        let key2 = [42u8; KEY_LEN];
+        let k1 = AesGcmSealer::with_key_id("k1", &key1).unwrap();
+        let k2_only = AesGcmSealer::with_key_id("k2", &key2).unwrap();
+        let mut keys = BTreeMap::new();
+        keys.insert("k1".to_string(), key1.to_vec());
+        keys.insert("k2".to_string(), key2.to_vec());
+        let keyring = AesGcmSealer::with_keyring("k2", keys).unwrap();
+
+        // 1. Seed draft_signing_key under k1.
+        let (original_key, original_pub) = db.get_or_create_draft_signing_key(&k1).await.unwrap();
+
+        // 2. Seed an org IdP secret under k1.
+        let idp_cfg = aos_hub_model::identity::IdpConfigRecord {
+            org_id,
+            issuer: "https://idp-rotate.example.test".into(),
+            authorization_endpoint: "https://idp-rotate.example.test/auth".into(),
+            token_endpoint: "https://idp-rotate.example.test/token".into(),
+            jwks_uri: "https://idp-rotate.example.test/jwks".into(),
+            client_id: "cid-rotate".into(),
+            client_secret_enc: Some(k1.seal("idp-secret").unwrap()),
+            scopes: "openid email".into(),
+            groups_claim: None,
+            role_map_json: "{}".into(),
+            allow_jit: true,
+            enforce_sso: false,
+            default_role: "viewer".into(),
+            resource_version: 1,
+            incarnation_id: None,
+            mutation_plan_id: None,
+        };
+        db.upsert_idp_config(&idp_cfg).await.unwrap();
+
+        // 3. Seed two live invitations (one k1, one already k2) and one expired
+        //    invitation (which must not be rotated).
+        let now = aos_hub_model::clock::now_unix_secs();
+        let inv1 = db
+            .create_invitation(
+                org_id,
+                "alice@example.test",
+                &org.stable_id,
+                "viewer",
+                &"1".repeat(64),
+                now + 3600,
+            )
+            .await
+            .unwrap();
+        let inv2 = db
+            .create_invitation(
+                org_id,
+                "bob@example.test",
+                &org.stable_id,
+                "viewer",
+                &"2".repeat(64),
+                now + 3600,
+            )
+            .await
+            .unwrap();
+        let expired_inv = db
+            .create_invitation(
+                org_id,
+                "expired@example.test",
+                &org.stable_id,
+                "viewer",
+                &"3".repeat(64),
+                now - 60,
+            )
+            .await
+            .unwrap();
+        {
+            let conn = rusqlite::Connection::open(&db_path).unwrap();
+            conn.execute(
+                "UPDATE invitations SET secret_enc = ?1 WHERE id = ?2",
+                rusqlite::params![k1.seal("invite-secret-one").unwrap(), inv1],
+            )
+            .unwrap();
+            conn.execute(
+                "UPDATE invitations SET secret_enc = ?1 WHERE id = ?2",
+                rusqlite::params![k2_only.seal("invite-secret-two").unwrap(), inv2],
+            )
+            .unwrap();
+            conn.execute(
+                "UPDATE invitations SET secret_enc = ?1 WHERE id = ?2",
+                rusqlite::params![k1.seal("expired-secret").unwrap(), expired_inv],
+            )
+            .unwrap();
+        }
+
+        // Rotate under the k1+k2 keyring (active k2).
+        let report = reseal_database_secrets(&db, &keyring, &keyring, false)
+            .await
+            .unwrap();
+        assert_eq!(report.rotated, 3);
+        assert_eq!(report.already_current, 1);
+        assert_eq!(report.skipped_concurrent, 0);
+
+        // Retire k1 completely: k2_only must unseal all live secrets identically.
+        let (rotated_key, rotated_pub) = db
+            .get_or_create_draft_signing_key(&k2_only)
+            .await
+            .unwrap();
+        assert_eq!(rotated_key.to_bytes(), original_key.to_bytes());
+        assert_eq!(rotated_pub, original_pub);
+
+        let inv1_sealed = db
+            .recoverable_invitation_sealed_secret(inv1)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(sealed_key_id(&inv1_sealed), Some("k2"));
+        assert_eq!(k2_only.unseal(&inv1_sealed).unwrap(), "invite-secret-one");
+
+        let inv2_sealed = db
+            .recoverable_invitation_sealed_secret(inv2)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(sealed_key_id(&inv2_sealed), Some("k2"));
+        assert_eq!(k2_only.unseal(&inv2_sealed).unwrap(), "invite-secret-two");
+
+        let idp_after = db.idp_config(org_id).await.unwrap().unwrap();
+        let idp_enc = idp_after.client_secret_enc.as_deref().unwrap();
+        assert_eq!(sealed_key_id(idp_enc), Some("k2"));
+        assert_eq!(k2_only.unseal(idp_enc).unwrap(), "idp-secret");
+
+        // Stale CAS updates must return false and preserve persisted secrets.
+        assert!(!db
+            .reseal_draft_signing_key("stale-ciphertext", "clobber")
+            .await
+            .unwrap());
+        assert!(!db
+            .reseal_invitation_secret(inv1, "stale-ciphertext", "clobber")
+            .await
+            .unwrap());
+
+        // Second reseal pass is a complete no-op across all 3 tables.
+        let second = reseal_database_secrets(&db, &k2_only, &k2_only, false)
+            .await
+            .unwrap();
+        assert_eq!(second.rotated, 0);
+        assert_eq!(second.already_current, 4);
+        assert_eq!(second.skipped_concurrent, 0);
     }
 }

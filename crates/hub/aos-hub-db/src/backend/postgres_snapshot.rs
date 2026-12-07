@@ -27,6 +27,19 @@ mod paging;
 
 pub use paging::PostgresSnapshotTable;
 
+/// Minimum supported PostgreSQL `server_version_num` (PostgreSQL 16.0).
+pub const MIN_SUPPORTED_POSTGRES_VERSION_NUM: u32 = 160_000;
+
+/// First PostgreSQL `server_version_num` supporting `SET LOCAL transaction_timeout`
+/// (PostgreSQL 17.0).
+pub const POSTGRES_TRANSACTION_TIMEOUT_MIN_VERSION_NUM: u32 = 170_000;
+
+/// Reports whether a PostgreSQL `server_version_num` is supported (`>= 16.0`).
+#[must_use]
+pub fn is_supported_postgres_version(version_num: u32) -> bool {
+    version_num >= MIN_SUPPORTED_POSTGRES_VERSION_NUM
+}
+
 /// Bounds on source work for one held PostgreSQL capture.
 #[derive(Debug, Clone, Copy)]
 pub struct PostgresSnapshotLimits {
@@ -109,7 +122,7 @@ impl PostgresSnapshotReader {
     ///
     /// The connection string is used only for this dedicated pool. Errors omit
     /// connection/SQL diagnostics, which can otherwise contain private details.
-    /// PostgreSQL major versions other than 18 fail closed before catalogue SQL.
+    /// PostgreSQL major versions older than 16 fail closed before catalogue SQL.
     ///
     /// # Errors
     ///
@@ -146,22 +159,32 @@ impl PostgresSnapshotReader {
             "SET LOCAL search_path TO pg_catalog, public; \
              SET LOCAL statement_timeout TO '{}ms'; \
              SET LOCAL lock_timeout TO '{}ms'; \
-             SET LOCAL idle_in_transaction_session_timeout TO '{}ms'; \
-             SET LOCAL transaction_timeout TO '{}ms'",
+             SET LOCAL idle_in_transaction_session_timeout TO '{}ms'",
             limits.statement_timeout.as_millis(),
             limits.lock_timeout.as_millis(),
             limits.max_duration.as_millis(),
-            limits.max_duration.as_millis()
         ))
         .execute(&mut *transaction)
         .await?;
         let version: String = sqlx::query_scalar("SHOW server_version_num")
             .fetch_one(&mut *transaction)
             .await?;
+        let version_num = version.parse::<u32>()?;
         ensure!(
-            (180_000..190_000).contains(&version.parse::<u32>()?),
-            "unsupported PostgreSQL major"
+            is_supported_postgres_version(version_num),
+            "unsupported PostgreSQL major version (requires PostgreSQL 16 or newer)"
         );
+        // `transaction_timeout` was introduced in PostgreSQL 17; apply it when
+        // available while relying on `statement_timeout`,
+        // `idle_in_transaction_session_timeout`, and the client deadline on PG 16.
+        if version_num >= POSTGRES_TRANSACTION_TIMEOUT_MIN_VERSION_NUM {
+            sqlx::raw_sql(&format!(
+                "SET LOCAL transaction_timeout TO '{}ms'",
+                limits.max_duration.as_millis()
+            ))
+            .execute(&mut *transaction)
+            .await?;
+        }
 
         // Length-first budgets describe the bytes returned to the Rust client.
         // Cross-encoding conversion could expand text after octet_length checks.
@@ -330,6 +353,236 @@ async fn refresh_timeout(
     Ok(())
 }
 
+/// Imports all retained tables from an already-verified SQLite staging database
+/// into a fresh empty PostgreSQL schema (`>= 16.0`) inside a single atomic
+/// transaction.
+///
+/// The caller must supply `ordered_tables` in parent-before-child foreign-key
+/// order (`(table_name, columns)`). Fails closed if the PostgreSQL server is
+/// older than 16, the target schema is non-empty, any row insert fails, or
+/// final row counts / schema lineage markers disagree.
+///
+/// # Errors
+///
+/// Returns an error on connection failure, unsupported PostgreSQL version,
+/// non-empty target schema, DDL/DML error, or verification mismatch.
+pub async fn restore_postgres_from_verified_sqlite(
+    database_url: &str,
+    verified_sqlite_path: &std::path::Path,
+    ordered_tables: &[(String, Vec<String>)],
+) -> Result<u64> {
+    use crate::backend::sqlite_snapshot::{SqliteSnapshotLimits, SqliteSnapshotReader};
+    use crate::db::{HISTORICAL_SCHEMA_IDENTITY, MIGRATIONS, SCHEMA_IDENTITY, SCHEMA_VERSION_DDL};
+    use crate::dialect::Dialect;
+    use crate::value::Value;
+
+    const MIGRATION_LOCK: i64 = 0x414f_535f_5343_484d;
+
+    let pool = PgPoolOptions::new()
+        .max_connections(1)
+        .test_before_acquire(false)
+        .connect(database_url)
+        .await?;
+
+    let result = async {
+        let mut tx = pool.begin().await?;
+        sqlx::query("SELECT pg_advisory_xact_lock($1)")
+            .bind(MIGRATION_LOCK)
+            .execute(&mut *tx)
+            .await?;
+
+        let version: String = sqlx::query_scalar("SHOW server_version_num")
+            .fetch_one(&mut *tx)
+            .await?;
+        let version_num = version.parse::<u32>()?;
+        ensure!(
+            is_supported_postgres_version(version_num),
+            "unsupported PostgreSQL major version (requires PostgreSQL 16 or newer)"
+        );
+
+        let selected: String = sqlx::query_scalar("SELECT current_schema()::text")
+            .fetch_one(&mut *tx)
+            .await?;
+        ensure!(
+            !selected.is_empty() && selected.len() <= 255,
+            "invalid PostgreSQL target schema"
+        );
+        sqlx::query("SELECT set_config('search_path', quote_ident($1), true)")
+            .bind(&selected)
+            .execute(&mut *tx)
+            .await?;
+
+        // Refuse to restore into a non-empty PostgreSQL schema.
+        let empty: bool = sqlx::query_scalar(
+            "SELECT NOT EXISTS (
+               SELECT 1 FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname=current_schema()
+               UNION ALL
+               SELECT 1 FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace WHERE n.nspname=current_schema()
+               UNION ALL
+               SELECT 1 FROM pg_type t JOIN pg_namespace n ON n.oid=t.typnamespace WHERE n.nspname=current_schema()
+             )",
+        )
+        .fetch_one(&mut *tx)
+        .await?;
+        ensure!(empty, "PostgreSQL restore target schema must be empty");
+
+        // Initialize the canonical PostgreSQL schema inside the same transaction.
+        sqlx::query(&Dialect::Postgres.translate(SCHEMA_VERSION_DDL)?.sql)
+            .execute(&mut *tx)
+            .await?;
+        for script in MIGRATIONS {
+            for statement in crate::backend::split_statements(script) {
+                sqlx::query(&Dialect::Postgres.translate(&statement)?.sql)
+                    .execute(&mut *tx)
+                    .await?;
+            }
+        }
+        let stamped = sqlx::query("UPDATE hub_schema_identity SET identity=$1 WHERE identity=$2")
+            .bind(SCHEMA_IDENTITY)
+            .bind(HISTORICAL_SCHEMA_IDENTITY)
+            .execute(&mut *tx)
+            .await?;
+        ensure!(
+            stamped.rows_affected() == 1,
+            "PostgreSQL restore schema identity did not settle"
+        );
+        sqlx::query("INSERT INTO schema_version(version) VALUES ($1)")
+            .bind(i64::try_from(MIGRATIONS.len())?)
+            .execute(&mut *tx)
+            .await?;
+
+        // Clear any default seed rows created by migrations before streaming exact rows.
+        for (table, _) in ordered_tables.iter().rev() {
+            sqlx::query(&format!("DELETE FROM {}", quote(table)))
+                .execute(&mut *tx)
+                .await?;
+        }
+
+        let mut reader = SqliteSnapshotReader::open(verified_sqlite_path).await?;
+        let page_limits = SqliteSnapshotLimits::default();
+        let mut total_restored = 0_u64;
+
+        for (table_name, columns) in ordered_tables {
+            let col_list = columns
+                .iter()
+                .map(|c| quote(c))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let placeholders = (1..=columns.len())
+                .map(|i| format!("${i}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let insert_sql = format!(
+                "INSERT INTO {} ({col_list}) VALUES ({placeholders})",
+                quote(table_name)
+            );
+            let mut expected_table_rows = 0_u64;
+            let mut cursor = reader.table(table_name)?;
+            loop {
+                let page = cursor.next_page(page_limits).await?;
+                for row in page.rows {
+                    let mut query = sqlx::query(&insert_sql);
+                    for idx in 0..row.len() {
+                        let val = row
+                            .value(idx)
+                            .ok_or_else(|| anyhow::anyhow!("missing verified snapshot cell"))?;
+                        query = match val {
+                            Value::Null => query.bind(Option::<String>::None),
+                            Value::Int(v) => query.bind(*v),
+                            Value::Real(v) => query.bind(*v),
+                            Value::Text(v) => query.bind(v.as_str()),
+                            Value::Bytes(v) => query.bind(v.as_slice()),
+                        };
+                    }
+                    query.execute(&mut *tx).await?;
+                    expected_table_rows += 1;
+                    total_restored += 1;
+                }
+                if page.finished {
+                    break;
+                }
+            }
+
+            let pg_count: i64 = sqlx::query_scalar(&format!(
+                "SELECT COUNT(*)::bigint FROM {}",
+                quote(table_name)
+            ))
+            .fetch_one(&mut *tx)
+            .await?;
+            ensure!(
+                u64::try_from(pg_count).ok() == Some(expected_table_rows),
+                "PostgreSQL restore row count mismatch on {table_name}"
+            );
+
+            // Synchronize any serial/identity sequence attached to `id`.
+            if columns.iter().any(|c| c == "id") {
+                let seq: Option<String> =
+                    sqlx::query_scalar("SELECT pg_get_serial_sequence($1, 'id')")
+                        .bind(table_name)
+                        .fetch_one(&mut *tx)
+                        .await?;
+                if let Some(seq_name) = seq {
+                    let max_id: Option<i64> = sqlx::query_scalar(&format!(
+                        "SELECT MAX(id)::bigint FROM {}",
+                        quote(table_name)
+                    ))
+                    .fetch_one(&mut *tx)
+                    .await?;
+                    if let Some(max_id) = max_id {
+                        sqlx::query("SELECT setval($1::regclass, $2, true)")
+                            .bind(&seq_name)
+                            .bind(max_id)
+                            .execute(&mut *tx)
+                            .await?;
+                    }
+                }
+            }
+        }
+
+        reader.close().await?;
+
+        let identity_ok: bool = sqlx::query_scalar(
+            "SELECT COUNT(*)=1 AND bool_and(identity=$1) FROM hub_schema_identity",
+        )
+        .bind(SCHEMA_IDENTITY)
+        .fetch_one(&mut *tx)
+        .await?;
+        let version_ok: bool = sqlx::query_scalar(
+            "SELECT COUNT(*)=1 AND MIN(version)=$1 AND MAX(version)=$1 FROM schema_version",
+        )
+        .bind(i64::try_from(MIGRATIONS.len())?)
+        .fetch_one(&mut *tx)
+        .await?;
+        ensure!(
+            identity_ok && version_ok,
+            "PostgreSQL restore lineage verification failed"
+        );
+
+        tx.commit().await?;
+        Ok(total_restored)
+    }
+    .await;
+
+    pool.close().await;
+    result
+}
+
 #[cfg(test)]
 #[path = "postgres_snapshot/tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod version_tests {
+    use super::*;
+
+    #[test]
+    fn accepts_postgresql_16_through_18_and_newer_and_rejects_older() {
+        assert!(!is_supported_postgres_version(150_009));
+        assert!(!is_supported_postgres_version(159_999));
+        assert!(is_supported_postgres_version(160_000));
+        assert!(is_supported_postgres_version(160_006));
+        assert!(is_supported_postgres_version(170_000));
+        assert!(is_supported_postgres_version(180_000));
+        assert!(is_supported_postgres_version(190_000));
+    }
+}

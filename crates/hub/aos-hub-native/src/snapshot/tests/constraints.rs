@@ -245,13 +245,24 @@ async fn scratch_work_limits_refuse_capture_publication_and_existing_verify() {
 
 #[test]
 fn unsupported_scratch_limits_are_refused_before_path_or_key_reads() {
+    // Temp-file-backed scratch verification admits databases larger than 256 MiB.
+    assert!(
+        crate::snapshot::workflow::SnapshotBudget::new(Duration::from_secs(60), 1024 * 1024)
+            .unwrap()
+            .with_scratch_limits(SnapshotScratchLimits {
+                max_database_bytes: 512 * 1024 * 1024,
+                ..Default::default()
+            })
+            .is_ok()
+    );
+
     for limits in [
         SnapshotScratchLimits {
             max_database_bytes: 4095,
             ..Default::default()
         },
         SnapshotScratchLimits {
-            max_database_bytes: 256 * 1024 * 1024 + 1,
+            max_database_bytes: crate::snapshot::scratch::MAX_SCRATCH_DATABASE_BYTES + 1,
             ..Default::default()
         },
         SnapshotScratchLimits {

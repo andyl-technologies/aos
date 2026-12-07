@@ -51,7 +51,7 @@ mod error;
 mod plan_inputs;
 mod reservation_keys;
 
-pub use error::RpcError;
+pub use error::{RpcError, RpcErrorCode, RpcErrorDetail, RpcErrorReason};
 use plan_inputs::*;
 pub use reservation_keys::{
     ConfiguredRouteReservationKeyring, RouteReservationKey, RouteReservationKeyring,
@@ -2085,12 +2085,16 @@ fn control_audit_event_id(kind: &str, plan_id: &str) -> String {
     hex::encode(Sha256::digest(format!("{kind}:{plan_id}").as_bytes()))
 }
 
+pub(in crate::service) fn is_absent_resource_version(value: &str) -> bool {
+    value.is_empty() || value == "absent"
+}
+
 fn require_absent_resource_version(value: &str) -> Result<(), RpcError> {
-    if value.is_empty() {
+    if is_absent_resource_version(value) {
         Ok(())
     } else {
         Err(RpcError::FailedPrecondition(
-            "new resource requires an empty expected_resource_version".to_string(),
+            "new resource requires an empty or \"absent\" expected_resource_version".to_string(),
         ))
     }
 }

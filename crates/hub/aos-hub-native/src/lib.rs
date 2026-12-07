@@ -121,6 +121,7 @@ pub mod signing;
 pub mod oci_sdk_emulation;
 pub mod snapshot;
 pub mod storage_work;
+pub mod supervisor;
 /// The cache-stack node model, re-exported from [`aos_hub_service::stack`]
 /// so the Worker shares it; keeps `crate::stack::…` stable.
 pub use aos_hub_service::stack;

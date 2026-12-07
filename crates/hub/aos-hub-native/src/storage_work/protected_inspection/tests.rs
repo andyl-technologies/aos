@@ -83,6 +83,7 @@ fn plan(binding: &BindingRecord) -> StorageWorkPlan {
     StorageWorkPlan {
         version: 1,
         plan_id: "a".repeat(32),
+        operation_id: None,
         deployment_id: "deployment-1".into(),
         issued_at: now,
         expires_at: now + 30,

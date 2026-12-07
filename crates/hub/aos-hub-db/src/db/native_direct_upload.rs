@@ -315,6 +315,253 @@ impl Database {
         self.backend.checked_batch(&statements).await?;
         Ok(record.clone())
     }
+
+    /// Lists one bounded, cursor-ordered page of non-terminal
+    /// `native_direct_uploads` rows after `after_session_id`.
+    ///
+    /// Pass `""` for the initial page, then advance using the last returned
+    /// record's `session_id`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for an invalid page limit (`1..=256`), database
+    /// failure, or malformed persisted progress.
+    pub async fn list_non_terminal_native_direct_uploads(
+        &self,
+        after_session_id: &str,
+        limit: u32,
+    ) -> Result<Vec<NativeDirectUploadRecord>> {
+        ensure!(
+            (1..=super::MAX_DIRECT_UPLOAD_REAP_PAGE).contains(&limit),
+            "Native direct upload page limit must be between 1 and 256"
+        );
+        self.backend
+            .query(
+                &format!(
+                    "SELECT {COLUMNS} FROM native_direct_uploads \
+                     WHERE state NOT IN ('committed', 'aborted') \
+                       AND session_id > ?1 \
+                     ORDER BY session_id \
+                     LIMIT ?2"
+                ),
+                &vals![after_session_id, i64::from(limit)],
+            )
+            .await?
+            .iter()
+            .map(decode)
+            .collect()
+    }
+
+    /// Atomically fences one expired non-terminal `native_direct_uploads` row
+    /// into `'aborting'` (or preserves `'blocked_unknown'`) and increments
+    /// `resource_version` before any external provider cleanup hook executes.
+    ///
+    /// Returns `Ok(Some(claimed))` with the updated state and incremented
+    /// `resource_version` when this call won the CAS fence, or `Ok(None)` if a
+    /// concurrent commit, abort, or sibling reaper already modified the row.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for invalid inputs, malformed journal JSON, or an
+    /// unrecoverable database failure while the row remains unmodified.
+    pub async fn claim_expired_native_direct_upload_for_abort(
+        &self,
+        record: &NativeDirectUploadRecord,
+    ) -> Result<Option<NativeDirectUploadRecord>> {
+        record.validate()?;
+        ensure!(
+            !matches!(record.state.as_str(), "committed" | "aborted"),
+            "Native direct upload is already terminal"
+        );
+        let next_version = record
+            .resource_version
+            .checked_add(1)
+            .context("Native direct upload revision exhausted")?;
+
+        let next_state = if record.state == "blocked_unknown" {
+            "blocked_unknown"
+        } else {
+            "aborting"
+        };
+        let mut json: serde_json::Value = serde_json::from_str(&record.state_json)
+            .context("Native direct upload progress is malformed")?;
+        if let Some(object) = json.as_object_mut() {
+            if next_state == "aborting" && object.contains_key("state") {
+                object.insert("state".into(), serde_json::Value::String("aborting".into()));
+            }
+            if object.contains_key("pending") {
+                object.insert("pending".into(), serde_json::Value::Null);
+            }
+        }
+        let next_state_json = serde_json::to_string(&json)?;
+        ensure!(
+            next_state_json.len() <= MAX_STATE_BYTES,
+            "Native direct upload claimed abort progress exceeds bound"
+        );
+
+        let statements = [Statement::new(
+            "UPDATE native_direct_uploads
+             SET state = ?4, state_json = ?5, resource_version = ?6
+             WHERE deployment_id = ?1 AND session_id = ?2
+               AND resource_version = ?3
+               AND state NOT IN ('committed', 'aborted')",
+            vals![
+                &record.deployment_id,
+                &record.session_id,
+                record.resource_version,
+                next_state,
+                &next_state_json,
+                next_version
+            ],
+        )
+        .expecting(1)];
+
+        match self.backend.checked_batch(&statements).await {
+            Ok(()) => {
+                let mut claimed = record.clone();
+                claimed.state = next_state.to_owned();
+                claimed.state_json = next_state_json;
+                claimed.resource_version = next_version;
+                Ok(Some(claimed))
+            }
+            Err(error) => {
+                let still_same = self
+                    .backend
+                    .query_opt(
+                        "SELECT 1 FROM native_direct_uploads
+                         WHERE deployment_id = ?1 AND session_id = ?2
+                           AND resource_version = ?3
+                           AND state NOT IN ('committed', 'aborted')",
+                        &vals![
+                            &record.deployment_id,
+                            &record.session_id,
+                            record.resource_version
+                        ],
+                    )
+                    .await?
+                    .is_some();
+                if still_same {
+                    Err(error).context("claiming expired Native direct upload for abort")
+                } else {
+                    Ok(None)
+                }
+            }
+        }
+    }
+
+    /// Atomically transitions one expired non-terminal `native_direct_uploads`
+    /// row to `aborted` and releases its held cache write ticket or OCI upload
+    /// reservation inside one checked batch.
+    ///
+    /// Returns `Ok(true)` if this call transitioned the upload to `aborted`,
+    /// or `Ok(false)` if a concurrent commit or abort won the CAS race.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for invalid inputs, malformed journal JSON, or an
+    /// unrecoverable database failure when the row remains non-terminal.
+    pub async fn reap_expired_native_direct_upload(
+        &self,
+        record: &NativeDirectUploadRecord,
+        cache_ticket_id: Option<&str>,
+        now: i64,
+    ) -> Result<bool> {
+        record.validate()?;
+        ensure!(now > 0, "Native direct upload reap time is invalid");
+        ensure!(
+            !matches!(record.state.as_str(), "committed" | "aborted"),
+            "Native direct upload is already terminal"
+        );
+        let next_version = record
+            .resource_version
+            .checked_add(1)
+            .context("Native direct upload revision exhausted")?;
+
+        let mut json: serde_json::Value = serde_json::from_str(&record.state_json)
+            .context("Native direct upload progress is malformed")?;
+        if let Some(object) = json.as_object_mut() {
+            if object.contains_key("state") {
+                object.insert("state".into(), serde_json::Value::String("aborted".into()));
+            }
+            if object.contains_key("pending") {
+                object.insert("pending".into(), serde_json::Value::Null);
+            }
+        }
+        let next_state_json = serde_json::to_string(&json)?;
+        ensure!(
+            next_state_json.len() <= MAX_STATE_BYTES,
+            "Native direct upload reaped progress exceeds bound"
+        );
+
+        let mut statements = vec![Statement::new(
+            "UPDATE native_direct_uploads
+             SET state = 'aborted', state_json = ?4, resource_version = ?5
+             WHERE deployment_id = ?1 AND session_id = ?2
+               AND resource_version = ?3
+               AND state NOT IN ('committed', 'aborted')",
+            vals![
+                &record.deployment_id,
+                &record.session_id,
+                record.resource_version,
+                &next_state_json,
+                next_version
+            ],
+        )
+        .expecting(1)];
+
+        if let Some(ticket_id) = cache_ticket_id {
+            if let Some(ticket) = self.cache_write_ticket(ticket_id).await? {
+                if matches!(ticket.state.as_str(), "observing" | "active" | "completing") {
+                    statements.extend(Self::reap_cache_write_ticket_statements(
+                        ticket_id,
+                        ticket.resource_version,
+                        now,
+                    ));
+                }
+            }
+        }
+
+        if let Some(upload_id) = &record.oci_upload_id {
+            let active_oci = self
+                .backend
+                .query_opt(
+                    "SELECT state FROM oci_upload_sessions WHERE id = ?1",
+                    &vals![upload_id],
+                )
+                .await?
+                .map(|row| row.get::<String>(0))
+                .transpose()?;
+            if matches!(active_oci.as_deref(), Some("active" | "completing")) {
+                statements.extend(Self::reap_direct_oci_upload_statements(upload_id, now));
+            }
+        }
+
+        match self.backend.checked_batch(&statements).await {
+            Ok(()) => Ok(true),
+            Err(error) => {
+                let still_same = self
+                    .backend
+                    .query_opt(
+                        "SELECT 1 FROM native_direct_uploads
+                         WHERE deployment_id = ?1 AND session_id = ?2
+                           AND resource_version = ?3
+                           AND state NOT IN ('committed', 'aborted')",
+                        &vals![
+                            &record.deployment_id,
+                            &record.session_id,
+                            record.resource_version
+                        ],
+                    )
+                    .await?
+                    .is_some();
+                if still_same {
+                    Err(error).context("reaping expired Native direct upload")
+                } else {
+                    Ok(false)
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]

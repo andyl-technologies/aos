@@ -129,9 +129,9 @@ pub(crate) struct PendingPlan {
 /// The returned epoch lets an asynchronous planning request discard a response
 /// when the draft changed while the request was in flight.
 #[cfg(target_arch = "wasm32")]
-pub(crate) fn watch_draft(
+pub(crate) fn watch_draft<T: Send + Sync + 'static>(
     observe: impl Fn() + 'static,
-    pending: RwSignal<Option<PendingPlan>>,
+    pending: RwSignal<Option<T>>,
     error: RwSignal<Option<String>>,
 ) -> RwSignal<u64> {
     let epoch = RwSignal::new(0_u64);

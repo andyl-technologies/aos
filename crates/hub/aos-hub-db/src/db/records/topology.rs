@@ -308,6 +308,8 @@ pub struct SurfacePlacementBlockers {
     pub publication: bool,
     /// Active registry-publication progress exists for the placement.
     pub active_publication: bool,
+    /// Non-terminal direct-upload sessions reference the placement.
+    pub active_direct_upload: bool,
     /// Object-deletion jobs refer to the placement.
     pub deletion_job: bool,
     /// A topology operation refers to the placement.
@@ -1045,6 +1047,7 @@ impl SurfacePlacementBlockers {
             || self.object_presence
             || self.publication
             || self.active_publication
+            || self.active_direct_upload
             || self.deletion_job
             || self.topology_operation
     }

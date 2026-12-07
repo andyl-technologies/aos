@@ -36,12 +36,16 @@ mod fixture;
 
 use budget::WorkBudget;
 
+/// Maximum primary scratch SQLite database size (64 GiB), backed by an
+/// owner-private temporary file so production captures larger than 256 MiB can
+/// be verified without exhausting host RAM.
+pub const MAX_SCRATCH_DATABASE_BYTES: u64 = 64 * 1024 * 1024 * 1024;
+
 /// Explicit limits for private SQLite replay, separate from source capture limits.
 #[derive(Debug, Clone, Copy)]
 pub struct ScratchVerificationLimits {
-    /// Maximum primary in-memory database pages, expressed as bytes.
-    ///
-    /// The supported ceiling is 256 MiB. This is not a total heap bound.
+    /// Maximum primary scratch database pages, expressed as bytes (4096 through
+    /// [`MAX_SCRATCH_DATABASE_BYTES`]).
     pub max_database_bytes: u64,
     /// Maximum retained rows accepted from provisional callbacks.
     pub max_retained_rows: u64,
@@ -70,7 +74,7 @@ impl Default for ScratchVerificationLimits {
 
 impl ScratchVerificationLimits {
     fn validate(self) -> ScratchResult<()> {
-        if !(4096..=256 * 1024 * 1024).contains(&self.max_database_bytes)
+        if !(4096..=MAX_SCRATCH_DATABASE_BYTES).contains(&self.max_database_bytes)
             || !(1..=10_000_000).contains(&self.max_retained_rows)
             || !(1..=1024 * 1024 * 1024).contains(&self.max_value_bytes)
             || self.max_duration.is_zero()

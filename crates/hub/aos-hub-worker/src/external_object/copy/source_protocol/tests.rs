@@ -13,6 +13,7 @@ fn fixture() -> (Request, CopySourceClosure) {
     let plan = StorageWorkPlan {
         version: 1,
         plan_id: "b".repeat(32),
+        operation_id: None,
         deployment_id: original.deployment_id.clone(),
         issued_at: 100,
         expires_at: 130,

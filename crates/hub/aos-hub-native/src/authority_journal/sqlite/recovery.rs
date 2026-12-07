@@ -5,11 +5,12 @@ use aos_hub_db::storage_authority::lease::LeaseClock;
 use aos_hub_db::storage_authority::lease::LeaseInteger;
 use rusqlite::{params, Transaction, TransactionBehavior};
 
+use crate::authority_journal::filesystem::REBIND_SUFFIX;
 use crate::authority_journal::recovery::{
     self as wire, ClockRecoveryPlan, ClockRecoveryPolicy, ClockRecoveryReceipt,
-    ClockRecoveryReview, MAX_CLOCK_RECOVERY_BYTES,
+    ClockRecoveryReview, JournalRebindRecord, MAX_CLOCK_RECOVERY_BYTES,
 };
-use crate::authority_journal::{AuthorityJournal, IssuerLiveState};
+use crate::authority_journal::{AuthorityJournal, IssuerInstallation, IssuerLiveState};
 
 pub(super) const SCHEMA: &[(&str, &str, &str)] = &[
     ("table", "authority_clock", "CREATE TABLE authority_clock (singleton INTEGER PRIMARY KEY CHECK (singleton = 1), floor TEXT NOT NULL, session TEXT, ceiling TEXT NOT NULL)"),
@@ -65,6 +66,10 @@ pub(crate) fn installed_policy(transaction: &Transaction<'_>) -> Result<ClockRec
     Ok(policy)
 }
 
+pub(super) fn read_ceiling(transaction: &Transaction<'_>) -> Result<LeaseInteger> {
+    ceiling(transaction)
+}
+
 fn ceiling(transaction: &Transaction<'_>) -> Result<LeaseInteger> {
     let value: String = transaction.query_row("SELECT ceiling FROM authority_clock WHERE singleton = 1 AND length(ceiling) BETWEEN 1 AND 19", [], |row| row.get(0))?;
     let parsed = value.parse::<i64>()?;
@@ -73,6 +78,27 @@ fn ceiling(transaction: &Transaction<'_>) -> Result<LeaseInteger> {
         "noncanonical retained clock ceiling"
     );
     LeaseInteger::new(parsed)
+}
+
+fn valid_rebind_matches(
+    adapter: &AuthorityJournal,
+    installation: &IssuerInstallation,
+    original_file: &wire::ClockRecoveryFile,
+) -> Result<bool> {
+    let Some(bytes) = adapter
+        .file
+        .read_private_sidecar(REBIND_SUFFIX, MAX_CLOCK_RECOVERY_BYTES)?
+    else {
+        return Ok(false);
+    };
+    let record: JournalRebindRecord = wire::decode(&bytes)?;
+    let expected_uuid = wire::journal_uuid(installation)?;
+    let expected_digest = wire::canonical_digest(installation)?;
+    Ok(record.version == 1
+        && record.journal_uuid == expected_uuid
+        && record.installation_digest == expected_digest
+        && record.original_file == *original_file
+        && record.rebound_file == adapter.file.recovery_identity())
 }
 
 pub(super) fn validate_retained_clock(
@@ -88,7 +114,8 @@ pub(super) fn validate_retained_clock(
         1024,
     )?)?;
     ensure!(
-        original_file == adapter.file.recovery_identity(),
+        original_file == adapter.file.recovery_identity()
+            || valid_rebind_matches(adapter, &state.installation, &original_file)?,
         "clock recovery journal was copied, replaced or moved to another durable resource"
     );
     ensure!(
@@ -164,22 +191,76 @@ pub(crate) fn verify_policy(
     adapter: &AuthorityJournal,
     expected: Option<&ClockRecoveryPolicy>,
 ) -> Result<()> {
-    let mut connection = super::connection(adapter)?;
-    let transaction = connection.transaction()?;
-    super::load_transaction(&transaction, adapter)?;
-    let version: i32 = transaction.pragma_query_value(None, "user_version", |row| row.get(0))?;
-    match expected {
-        Some(expected) => ensure!(
-            installed_policy(&transaction)? == *expected,
-            "configured recovery policy differs from immutable installation"
-        ),
-        None => ensure!(
-            version == 2,
-            "journal format 3 requires its exact recovery configuration"
-        ),
-    }
-    super::commit_observed(adapter, transaction, "recovery_read_only")?;
-    adapter.file.validate_current()
+    super::with_connection(adapter, |connection| {
+        let transaction = connection.transaction()?;
+        super::load_transaction(&transaction, adapter)?;
+        let version: i32 =
+            transaction.pragma_query_value(None, "user_version", |row| row.get(0))?;
+        match expected {
+            Some(expected) => ensure!(
+                installed_policy(&transaction)? == *expected,
+                "configured recovery policy differs from immutable installation"
+            ),
+            None => ensure!(
+                version == 2,
+                "journal format 3 requires its exact recovery configuration"
+            ),
+        }
+        super::commit_observed(adapter, transaction, "recovery_read_only")?;
+        adapter.file.validate_current()
+    })
+}
+
+/// Explicitly rebinds a migrated format 3 journal to its new filesystem
+/// `(st_dev, st_ino)` after verifying the embedded `installation_marker` and
+/// deterministic journal UUID.
+pub(crate) fn rebind(
+    adapter: &AuthorityJournal,
+    expected_uuid: &str,
+) -> Result<JournalRebindRecord> {
+    let record = super::with_connection(adapter, |connection| {
+        let transaction = connection.transaction()?;
+        require_format(&transaction)?;
+        let marker: IssuerInstallation = super::decode(
+            &super::bounded_blob(
+                &transaction,
+                "SELECT length(marker), marker FROM installation_marker WHERE singleton = 1",
+                [],
+                super::MARKER_LIMIT,
+            )?,
+            super::MARKER_LIMIT,
+        )?;
+        marker.validate()?;
+        ensure!(
+            marker == adapter.marker,
+            "issuer installation marker differs from configuration"
+        );
+        let actual_uuid = wire::journal_uuid(&marker)?;
+        ensure!(
+            actual_uuid == expected_uuid,
+            "journal UUID does not match expected installation UUID"
+        );
+        let original_file: wire::ClockRecoveryFile = wire::decode(&super::bounded_blob(
+            &transaction,
+            "SELECT length(file), file FROM clock_recovery_policy WHERE singleton = 1",
+            [],
+            1024,
+        )?)?;
+        let record = JournalRebindRecord {
+            version: 1,
+            journal_uuid: actual_uuid,
+            installation_digest: wire::canonical_digest(&marker)?,
+            original_file,
+            rebound_file: adapter.file.recovery_identity(),
+        };
+        super::commit_observed(adapter, transaction, "rebind_read_only")?;
+        Ok(record)
+    })?;
+    let bytes = wire::encode(&record)?;
+    adapter.file.write_private_sidecar(REBIND_SUFFIX, &bytes)?;
+    // Verify the rebound journal now passes full integrity and policy checks.
+    super::load(adapter)?;
+    Ok(record)
 }
 
 pub(crate) fn inspect(
@@ -187,35 +268,36 @@ pub(crate) fn inspect(
     policy: &ClockRecoveryPolicy,
     now: i64,
 ) -> Result<ClockRecoveryPlan> {
-    let mut connection = super::connection(adapter)?;
-    let transaction = connection.transaction()?;
-    let state = super::load_transaction(&transaction, adapter)?;
-    ensure!(
-        installed_policy(&transaction)? == *policy,
-        "recovery policy differs"
-    );
-    let session = super::read_clock_session(&transaction)?
-        .context("fresh journal has no unresolved clock session")?;
-    let plan = ClockRecoveryPlan {
-        version: 1,
-        file: adapter.file.recovery_identity(),
-        expected_head: state.head()?,
-        expected_session: session,
-        expected_floor: super::read_clock_floor(&transaction)?,
-        expected_ceiling: ceiling(&transaction)?,
-        policy_digest: wire::canonical_digest(policy)?,
-        successor_session: random_identity()?,
-        nonce: random_identity()?,
-        issued_at: LeaseInteger::new(now)?,
-        expires_at: LeaseInteger::new(
-            now.checked_add(policy.maximum_review_seconds.get())
-                .context("review deadline overflow")?,
-        )?,
-    };
-    plan.validate(policy)?;
-    super::commit_observed(adapter, transaction, "recovery_read_only")?;
-    adapter.file.validate_current()?;
-    Ok(plan)
+    super::with_connection(adapter, |connection| {
+        let transaction = connection.transaction()?;
+        let state = super::load_transaction(&transaction, adapter)?;
+        ensure!(
+            installed_policy(&transaction)? == *policy,
+            "recovery policy differs"
+        );
+        let session = super::read_clock_session(&transaction)?
+            .context("fresh journal has no unresolved clock session")?;
+        let plan = ClockRecoveryPlan {
+            version: 1,
+            file: adapter.file.recovery_identity(),
+            expected_head: state.head()?,
+            expected_session: session,
+            expected_floor: super::read_clock_floor(&transaction)?,
+            expected_ceiling: ceiling(&transaction)?,
+            policy_digest: wire::canonical_digest(policy)?,
+            successor_session: random_identity()?,
+            nonce: random_identity()?,
+            issued_at: LeaseInteger::new(now)?,
+            expires_at: LeaseInteger::new(
+                now.checked_add(policy.maximum_review_seconds.get())
+                    .context("review deadline overflow")?,
+            )?,
+        };
+        plan.validate(policy)?;
+        super::commit_observed(adapter, transaction, "recovery_read_only")?;
+        adapter.file.validate_current()?;
+        Ok(plan)
+    })
 }
 
 fn compare_original(
@@ -244,98 +326,100 @@ pub(crate) fn resolve(
 ) -> Result<ClockRecoveryReceipt> {
     review.validate(policy)?;
     wire::validate_observation(&review.plan, policy, observed_at)?;
-    let mut connection = super::connection(adapter)?;
-    let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    ensure!(
-        installed_policy(&transaction)? == *policy,
-        "recovery policy differs"
-    );
-    compare_original(&transaction, adapter, &review.plan)?;
-    let exists: bool = transaction.query_row(
-        "SELECT EXISTS(SELECT 1 FROM clock_resolutions WHERE plan_digest = ?1)",
-        [&review.plan_digest],
-        |row| row.get(0),
-    )?;
-    let receipt = if exists {
-        let receipt = read_receipt(&transaction, &review.plan_digest, policy)?;
+    super::with_connection(adapter, |connection| {
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         ensure!(
-            receipt.review == *review,
-            "clock recovery replay changed original review"
+            installed_policy(&transaction)? == *policy,
+            "recovery policy differs"
         );
-        ensure!(
-            observed_at >= receipt.observed_at.get(),
-            "recovery replay clock rolled back"
-        );
-        receipt
-    } else {
-        let used: bool = transaction.query_row(
-            "SELECT EXISTS(SELECT 1 FROM clock_resolutions WHERE previous_session = ?1 OR successor_session = ?1)",
-            [&review.plan.successor_session], |row| row.get(0),
+        compare_original(&transaction, adapter, &review.plan)?;
+        let exists: bool = transaction.query_row(
+            "SELECT EXISTS(SELECT 1 FROM clock_resolutions WHERE plan_digest = ?1)",
+            [&review.plan_digest],
+            |row| row.get(0),
         )?;
-        ensure!(
-            !used,
-            "clock successor identity was already used in retained history"
-        );
-        let receipt = ClockRecoveryReceipt {
-            version: 1,
-            review: review.clone(),
-            observed_at: LeaseInteger::new(observed_at)?,
-            uncertainty: LeaseInteger::new(policy.total_uncertainty()?)?,
+        let receipt = if exists {
+            let receipt = read_receipt(&transaction, &review.plan_digest, policy)?;
+            ensure!(
+                receipt.review == *review,
+                "clock recovery replay changed original review"
+            );
+            ensure!(
+                observed_at >= receipt.observed_at.get(),
+                "recovery replay clock rolled back"
+            );
+            receipt
+        } else {
+            let used: bool = transaction.query_row(
+                "SELECT EXISTS(SELECT 1 FROM clock_resolutions WHERE previous_session = ?1 OR successor_session = ?1)",
+                [&review.plan.successor_session], |row| row.get(0),
+            )?;
+            ensure!(
+                !used,
+                "clock successor identity was already used in retained history"
+            );
+            let receipt = ClockRecoveryReceipt {
+                version: 1,
+                review: review.clone(),
+                observed_at: LeaseInteger::new(observed_at)?,
+                uncertainty: LeaseInteger::new(policy.total_uncertainty()?)?,
+            };
+            receipt.validate(policy)?;
+            transaction.execute(
+                "INSERT INTO clock_resolutions VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![
+                    review.plan_digest,
+                    review.plan.expected_session,
+                    review.plan.successor_session,
+                    wire::encode(review)?,
+                    wire::encode(&receipt)?
+                ],
+            )?;
+            receipt
         };
-        receipt.validate(policy)?;
-        transaction.execute(
-            "INSERT INTO clock_resolutions VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![
-                review.plan_digest,
-                review.plan.expected_session,
-                review.plan.successor_session,
-                wire::encode(review)?,
-                wire::encode(&receipt)?
-            ],
-        )?;
-        receipt
-    };
-    super::commit_observed(adapter, transaction, "clock_resolution")
-        .context("committing explicit clock resolution; outcome may be indeterminate")?;
-    adapter.file.validate_current()?;
-    Ok(receipt)
+        super::commit_observed(adapter, transaction, "clock_resolution")
+            .context("committing explicit clock resolution; outcome may be indeterminate")?;
+        adapter.file.validate_current()?;
+        Ok(receipt)
+    })
 }
 
 pub(crate) fn consume(adapter: &AuthorityJournal, expected: &ClockRecoveryReceipt) -> Result<()> {
-    let mut connection = super::connection(adapter)?;
-    let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let policy = installed_policy(&transaction)?;
-    expected.validate(&policy)?;
-    compare_original(&transaction, adapter, &expected.review.plan)?;
-    ensure!(
-        read_receipt(&transaction, &expected.review.plan_digest, &policy)? == *expected,
-        "clock resolution receipt differs from retained positive"
-    );
-    ensure!(
+    super::with_connection(adapter, |connection| {
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let policy = installed_policy(&transaction)?;
+        expected.validate(&policy)?;
+        compare_original(&transaction, adapter, &expected.review.plan)?;
+        ensure!(
+            read_receipt(&transaction, &expected.review.plan_digest, &policy)? == *expected,
+            "clock resolution receipt differs from retained positive"
+        );
+        ensure!(
+            transaction.execute(
+                "UPDATE authority_clock SET session = ?1 WHERE singleton = 1 AND session = ?2",
+                params![
+                    expected.review.plan.successor_session,
+                    expected.review.plan.expected_session
+                ]
+            )? == 1,
+            "clock successor CAS failed"
+        );
         transaction.execute(
-            "UPDATE authority_clock SET session = ?1 WHERE singleton = 1 AND session = ?2",
-            params![
-                expected.review.plan.successor_session,
-                expected.review.plan.expected_session
-            ]
-        )? == 1,
-        "clock successor CAS failed"
-    );
-    transaction.execute(
-        "INSERT INTO clock_resolution_consumptions VALUES (?1)",
-        [&expected.review.plan_digest],
-    )?;
-    super::retain_clock_floor(&transaction, expected.observed_at)?;
-    retain_observation_ceiling(
-        &transaction,
-        LeaseClock {
-            observed_at: expected.observed_at.get(),
-            uncertainty: expected.uncertainty.get(),
-        },
-    )?;
-    super::commit_observed(adapter, transaction, "clock_resolution_consume")
-        .context("consuming clock resolution once; outcome may be indeterminate")?;
-    adapter.file.validate_current()
+            "INSERT INTO clock_resolution_consumptions VALUES (?1)",
+            [&expected.review.plan_digest],
+        )?;
+        super::retain_clock_floor(&transaction, expected.observed_at)?;
+        retain_observation_ceiling(
+            &transaction,
+            LeaseClock {
+                observed_at: expected.observed_at.get(),
+                uncertainty: expected.uncertainty.get(),
+            },
+        )?;
+        super::commit_observed(adapter, transaction, "clock_resolution_consume")
+            .context("consuming clock resolution once; outcome may be indeterminate")?;
+        adapter.file.validate_current()
+    })
 }
 
 fn read_receipt(

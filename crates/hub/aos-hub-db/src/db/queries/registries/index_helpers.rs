@@ -795,6 +795,35 @@ impl Database {
             ]
             .to_vec(),
         ));
+        // Advance cache_gc_state.epoch for any binary cache linked to this
+        // registry inside the same transaction so pre-advance GC plans cannot
+        // apply and collect objects newly rooted by this index snapshot.
+        let gc_epoch_owner = hex::encode(sha2::Sha256::digest(
+            format!(
+                "aos-hub/registry-index-advance/v1\0{registry_id}\0{}\0{index_digest}\0{indexed_at}",
+                snapshot.commit
+            )
+            .as_bytes(),
+        ));
+        stmts.push(Statement::new(
+            "UPDATE cache_gc_state
+             SET epoch = epoch + 1,
+                 root_generation = root_generation + 1,
+                 epoch_owner_token = ?2,
+                 resource_version = resource_version + 1
+             WHERE EXISTS (
+                 SELECT 1 FROM cache_retention_subscriptions subscription
+                 WHERE subscription.cache_id = cache_gc_state.cache_id
+                   AND subscription.registry_id = ?1
+                   AND subscription.retired_at IS NULL
+               )
+               OR EXISTS (
+                 SELECT 1 FROM registry_cache_stack_entries entry
+                 WHERE entry.cache_id = cache_gc_state.cache_id
+                   AND entry.registry_id = ?1
+               )",
+            vals![registry_id, gc_epoch_owner].to_vec(),
+        ));
         stmts.push(Statement::new(
             "INSERT INTO registry_public_catalog_heads(registry_id, source_commit, release_tag)
              VALUES (?1, ?2, ?3)

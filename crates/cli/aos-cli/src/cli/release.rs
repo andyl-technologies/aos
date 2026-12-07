@@ -159,6 +159,9 @@ pub struct ReleaseAdvanceArgs {
     /// Maintainer configuration [default: $AOS_RELEASE_CONFIG or the standard search]
     #[arg(long)]
     pub config: Option<PathBuf>,
+
+    #[command(flatten)]
+    pub direct_upload: super::DirectUploadArgs,
 }
 
 #[derive(Args)]
@@ -178,6 +181,9 @@ pub struct ReleaseDestinationArgs {
     /// Maintainer configuration [default: $AOS_RELEASE_CONFIG or the standard search]
     #[arg(long)]
     pub config: Option<PathBuf>,
+
+    #[command(flatten)]
+    pub direct_upload: super::DirectUploadArgs,
 }
 
 #[derive(Args)]
@@ -677,6 +683,9 @@ pub struct ReleaseBootstrapArgs {
     /// New bootstrap evidence directory; existing paths are never replaced
     #[arg(long)]
     pub output: PathBuf,
+
+    #[command(flatten)]
+    pub direct_upload: super::DirectUploadArgs,
 }
 
 #[derive(Subcommand)]
@@ -736,6 +745,9 @@ pub struct ReleaseTimestampPublishArgs {
     /// New timestamp publication evidence directory
     #[arg(long)]
     pub output: PathBuf,
+
+    #[command(flatten)]
+    pub direct_upload: super::DirectUploadArgs,
 }
 
 #[derive(Args)]
@@ -1373,6 +1385,9 @@ pub struct ReleasePublishArgs {
     /// New receipt-and-journal directory; existing paths are never replaced
     #[arg(long)]
     pub output: PathBuf,
+
+    #[command(flatten)]
+    pub direct_upload: super::DirectUploadArgs,
 }
 
 #[derive(Args, Clone)]

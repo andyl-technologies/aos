@@ -336,3 +336,69 @@ fn closed_json_refuses_secret_fields_and_ambiguous_registry_coordinates() {
         )
     );
 }
+
+#[test]
+fn in_flight_grace_covers_rotation_boundary_without_weakening_strict_producer_window() {
+    let (artifact, reviewer) = fixtures::direct_worker_qualification_fixture();
+    let valid_until = artifact.evidence.valid_until.get();
+    let uncertainty = artifact.evidence.clock.uncertainty_seconds.get();
+    let grace = 3_600_u64;
+
+    // Strict verify fails right at the uncertainty cliff before valid_until.
+    let cliff = valid_until - uncertainty;
+    assert!(artifact
+        .verify("deployment-1", "https://hub.example.test", &reviewer, cliff)
+        .is_err());
+
+    // In-flight grace smoothly covers active time, the uncertainty cliff, and
+    // post-expiry rotation grace up to valid_until + grace - uncertainty - 1.
+    for t in [
+        100,
+        cliff,
+        valid_until,
+        valid_until + grace - uncertainty - 1,
+    ] {
+        artifact
+            .verify_in_flight_grace(
+                "deployment-1",
+                "https://hub.example.test",
+                &reviewer,
+                t,
+                grace,
+            )
+            .unwrap();
+    }
+
+    // Past the bounded grace window, before issued_at, or with tampered
+    // signature, in-flight grace still fails closed.
+    assert!(artifact
+        .verify_in_flight_grace(
+            "deployment-1",
+            "https://hub.example.test",
+            &reviewer,
+            valid_until + grace - uncertainty,
+            grace,
+        )
+        .is_err());
+    assert!(artifact
+        .verify_in_flight_grace(
+            "deployment-1",
+            "https://hub.example.test",
+            &reviewer,
+            artifact.evidence.issued_at.get().saturating_sub(1),
+            grace,
+        )
+        .is_err());
+
+    let mut tampered = artifact.clone();
+    tampered.signature.replace_range(..2, "00");
+    assert!(tampered
+        .verify_in_flight_grace(
+            "deployment-1",
+            "https://hub.example.test",
+            &reviewer,
+            valid_until,
+            grace,
+        )
+        .is_err());
+}

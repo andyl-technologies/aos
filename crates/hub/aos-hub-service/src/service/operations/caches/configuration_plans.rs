@@ -132,6 +132,18 @@ impl RpcService {
             }
         }
         Self::validate_binary_cache_spec(&desired)?;
+        if desired.visibility != "public"
+            && self
+                .db
+                .surface_has_enabled_public_route(SurfaceTarget::BinaryCache(cache.id))
+                .await
+                .map_err(RpcError::internal)?
+        {
+            return Err(RpcError::FailedPrecondition(
+                "disable or restrict enabled public routes before narrowing binary-cache visibility"
+                    .to_string(),
+            ));
+        }
         req.desired = Some(desired);
         if req.expected_resource_version.is_empty() {
             return Err(RpcError::invalid("expectedResourceVersion is required"));

@@ -306,6 +306,28 @@ impl RpcService {
         path: &str,
         image_request: crate::image_http::ImageHttpRequest<'_>,
     ) -> Result<RegistryServeOutcome, RpcError> {
+        self.registry_serve_with_cache_policy(auth, registry, path, image_request, true)
+            .await
+    }
+
+    /// Serves one registry machine object with an explicit route-level shared
+    /// cacheability decision.
+    ///
+    /// A response is shared-cacheable only when the route posture is anonymous
+    /// with no ingress assertion (`route_allows_shared_cache == true`), the
+    /// surface is public, and the request carried no Hub credential.
+    ///
+    /// # Errors
+    ///
+    /// Same as [`Self::registry_serve`].
+    pub(crate) async fn registry_serve_with_cache_policy(
+        &self,
+        auth: ReadAuthorization<'_>,
+        registry: &RegistryRecord,
+        path: &str,
+        image_request: crate::image_http::ImageHttpRequest<'_>,
+        route_allows_shared_cache: bool,
+    ) -> Result<RegistryServeOutcome, RpcError> {
         let signed_image_path = path.starts_with("images/");
         if !signed_image_path && !keymap::is_machine_path(path) {
             return Ok(RegistryServeOutcome::NotFound);
@@ -320,7 +342,8 @@ impl RpcService {
             .map_err(RpcError::internal)?
             .ok_or_else(|| RpcError::not_found("registry"))?;
         self.require_registry_stream_read(auth, &registry).await?;
-        let cacheable = registry.visibility == "public"
+        let cacheable = route_allows_shared_cache
+            && registry.visibility == "public"
             && matches!(auth, ReadAuthorization::AuthorizationHeader(None));
         if signed_image_path {
             return self
@@ -871,9 +894,55 @@ impl RpcService {
             }
             if publication.state == "ready" {
                 // A retry is also the explicit recovery path when publication
-                // succeeded but its derived index did not. Returning immediately
-                // here would leave operators waiting for a periodic reconciliation
-                // even though the commit request is safe and idempotent.
+                // became ready before head promotion, lease release, or index
+                // refresh finished. Promote the head idempotently when no newer
+                // publication has superseded it, and release any stranded lease.
+                let head_state = self
+                    .db
+                    .registry_publication_state(registry.id)
+                    .await
+                    .map_err(RpcError::internal)?;
+                match head_state {
+                    None if publication.parent_publication_id.is_none() => {
+                        self.db
+                            .set_current_registry_publication(
+                                registry.id,
+                                &req.publication_id,
+                                None,
+                            )
+                            .await
+                            .map_err(|error| RpcError::FailedPrecondition(format!("{error:#}")))?;
+                        publication_observation::completed(
+                            &req.publication_id,
+                            Phase::CurrentHeadSet,
+                            0,
+                            &(registry.id, 0_i64, &req.publication_id),
+                        );
+                    }
+                    Some(state)
+                        if state.current_publication_id.as_deref()
+                            != Some(req.publication_id.as_str())
+                            && state.current_publication_id
+                                == publication.parent_publication_id =>
+                    {
+                        self.db
+                            .set_current_registry_publication(
+                                registry.id,
+                                &req.publication_id,
+                                Some(state.resource_version),
+                            )
+                            .await
+                            .map_err(|error| RpcError::FailedPrecondition(format!("{error:#}")))?;
+                        publication_observation::completed(
+                            &req.publication_id,
+                            Phase::CurrentHeadSet,
+                            0,
+                            &(registry.id, state.resource_version, &req.publication_id),
+                        );
+                    }
+                    _ => {}
+                }
+                self.lease.release(registry.id, &req.publication_id).await;
                 self.db
                     .restore_ready_registry_publication_object_evidence(
                         &req.publication_id,
@@ -1066,27 +1135,6 @@ impl RpcService {
                 .promote_registry_publication_mutable_objects(&req.publication_id)
                 .await
                 .map_err(RpcError::internal)?;
-            if !self
-                .db
-                .advance_registry_publication(
-                    &req.publication_id,
-                    "writing_pointers",
-                    "ready",
-                    clock::now_unix_secs(),
-                )
-                .await
-                .map_err(RpcError::internal)?
-            {
-                return Err(RpcError::FailedPrecondition(
-                    "publication could not become ready".into(),
-                ));
-            }
-            publication_observation::completed(
-                &req.publication_id,
-                Phase::PublicationReady,
-                0,
-                &req.publication_id,
-            );
             let state = self
                 .db
                 .registry_publication_state(registry.id)
@@ -1094,13 +1142,20 @@ impl RpcService {
                 .map_err(RpcError::internal)?
                 .ok_or_else(|| RpcError::Internal)?;
             self.db
-                .set_current_registry_publication(
+                .commit_ready_registry_publication(
                     registry.id,
                     &req.publication_id,
-                    Some(state.resource_version),
+                    state.resource_version,
+                    clock::now_unix_secs(),
                 )
                 .await
                 .map_err(|error| RpcError::FailedPrecondition(format!("{error:#}")))?;
+            publication_observation::completed(
+                &req.publication_id,
+                Phase::PublicationReady,
+                0,
+                &req.publication_id,
+            );
             publication_observation::completed(
                 &req.publication_id,
                 Phase::CurrentHeadSet,

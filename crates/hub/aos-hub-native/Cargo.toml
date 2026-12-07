@@ -84,9 +84,6 @@ aos-hub-client = { workspace = true }
 # to *encode* the signed id_tokens its fake IdP serves, so it stays as a
 # dev-dependency only.
 jsonwebtoken = { workspace = true }
-# Migration tests stage old-schema sqlite files with raw rusqlite, then reopen
-# them through the sqlx Database to assert the upgrade path.
-rusqlite = { workspace = true }
 sqlx = { workspace = true, features = ["postgres", "mysql"] }
 tower = { workspace = true }
 http = { workspace = true }
@@ -117,6 +114,10 @@ path = "src/bin/aos-hub-direct-review.rs"
 [[bin]]
 name = "aos-hub-provider-conformance"
 path = "src/bin/aos-hub-provider-conformance.rs"
+
+[[bin]]
+name = "aos-hub-provider-readback"
+path = "src/bin/aos-hub-provider-readback.rs"
 
 [package.metadata.aos]
 test_source_inputs = ["tests/vm/hub-native-operations.nix"]

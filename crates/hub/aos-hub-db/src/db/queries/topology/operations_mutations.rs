@@ -86,13 +86,16 @@ impl Database {
                 actor_label, scope, input_versions_json, effects_json, warnings_json,
                 confirmation_hash, request_idempotency_key, request_digest,
                 created_at, expires_at, actor_incarnation)
-             SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15
-             WHERE ?15 IS NULL
+             SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14,
+                    CAST(?15 AS TEXT)
+             WHERE CAST(?15 AS TEXT) IS NULL
                OR (?3 = 'user' AND EXISTS (SELECT 1 FROM users u
-                   WHERE u.id = ?4 AND u.deleted_at IS NULL AND u.principal_incarnation = ?15))
+                   WHERE u.id = ?4 AND u.deleted_at IS NULL
+                     AND u.principal_incarnation = CAST(?15 AS TEXT)))
                OR (?3 = 'service_account' AND EXISTS (SELECT 1 FROM service_accounts s
                    JOIN orgs o ON o.id = s.org_id WHERE s.id = ?4
-                     AND o.deleted_at IS NULL AND s.principal_incarnation = ?15))",
+                     AND o.deleted_at IS NULL
+                     AND s.principal_incarnation = CAST(?15 AS TEXT)))",
                 &vals![
                     input.plan_id,
                     input.plan_kind,

@@ -16,6 +16,190 @@ use aos_hub_db::direct_upload::*;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 
+/// Maximum benign isolate clock regression (in seconds) tolerated by clamping
+/// to the persisted monotonic `clock_floor`. Larger regressions fail closed.
+pub(crate) const MAX_BENIGN_CLOCK_REGRESSION_SECONDS: u64 = 5;
+
+/// Receipt-replay retention grace (24 hours) after terminal `committed` or
+/// `aborted` settlement before a `HybridDirectUpload` DO deletes its storage.
+pub(crate) const TERMINAL_REPLAY_GRACE_SECONDS: u64 = 24 * 60 * 60;
+
+/// Grace period (24 hours) past `admission.expires_at` before an abandoned
+/// `HybridDirectUpload` DO deletes its storage.
+pub(crate) const ABANDONED_CLEANUP_GRACE_SECONDS: u64 = 24 * 60 * 60;
+
+/// Retry delay (1 hour) when a cleanup alarm is due but the journal is not yet
+/// settled or still fences a pending/unknown effect.
+pub(crate) const CLEANUP_RETRY_DELAY_SECONDS: u64 = 60 * 60;
+
+/// Terminal outcome recorded when a journal is marked settled.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum JournalOutcome {
+    /// Session committed cleanly and its terminal receipt is retained.
+    Committed,
+    /// Session aborted cleanly and staging cleanup settled.
+    Aborted,
+}
+
+/// Resolves the effective monotonic turn timestamp against a persisted floor.
+///
+/// Small isolate clock regressions (`<= MAX_BENIGN_CLOCK_REGRESSION_SECONDS`)
+/// clamp to `floor` without rolling the persisted floor backwards. Regressions
+/// strictly exceeding `MAX_BENIGN_CLOCK_REGRESSION_SECONDS` fail closed.
+///
+/// Returns `(effective_now, should_persist_clock)`.
+///
+/// # Errors
+///
+/// Returns `"direct durable clock regressed"` when `now` trails `floor` by
+/// more than [`MAX_BENIGN_CLOCK_REGRESSION_SECONDS`].
+pub(crate) fn resolve_turn_clock(floor: Option<u64>, now: u64) -> Result<(u64, bool)> {
+    let Some(floor) = floor else {
+        return Ok((now, true));
+    };
+    if now > floor {
+        return Ok((now, true));
+    }
+    if now == floor {
+        return Ok((floor, false));
+    }
+    let regression = floor - now;
+    ensure!(
+        regression <= MAX_BENIGN_CLOCK_REGRESSION_SECONDS,
+        "direct durable clock regressed"
+    );
+    Ok((floor, false))
+}
+
+/// Action taken by [`HybridDirectUpload`](super::storage::HybridDirectUpload)
+/// when its cleanup alarm fires.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CleanupAlarmAction {
+    /// No upload session metadata exists in this DO (for example, a fixture or
+    /// already-evicted object); leave storage untouched.
+    Ignore,
+    /// The cleanup deadline has not yet elapsed; reschedule the alarm.
+    Reschedule {
+        /// Seconds until the cleanup deadline (`>= 1`).
+        delay_seconds: u64,
+    },
+    /// The cleanup deadline has elapsed; call `storage.delete_all()`.
+    DeleteAll,
+}
+
+/// Computes the cleanup deadline for an admitted session if it is abandoned.
+#[must_use]
+pub(crate) fn abandoned_cleanup_at(admission_expires_at: u64) -> u64 {
+    admission_expires_at.saturating_add(ABANDONED_CLEANUP_GRACE_SECONDS)
+}
+
+/// Computes the cleanup deadline after terminal `committed` or `aborted`
+/// settlement, preserving a bounded replay grace window.
+#[must_use]
+pub(crate) fn terminal_cleanup_at(settled_at: u64) -> u64 {
+    settled_at.saturating_add(TERMINAL_REPLAY_GRACE_SECONDS)
+}
+
+/// Computes a positive alarm delay (in seconds) from `now` to `cleanup_at`.
+#[must_use]
+pub(crate) fn cleanup_alarm_delay(now: u64, cleanup_at: u64) -> u64 {
+    cleanup_at.saturating_sub(now).max(1)
+}
+
+/// Decides whether an alarm firing at `now` should delete all DO storage,
+/// reschedule, or ignore the object.
+///
+/// Deletion requires BOTH a persisted settled marker (`settled == true`) AND
+/// zero pending/unknown effects (`pending_effects == 0`). When the deadline
+/// has passed but either guard fails, the alarm reschedules instead of erasing
+/// an active effect fence.
+#[must_use]
+pub(crate) fn evaluate_cleanup_alarm(
+    now: u64,
+    cleanup_at: Option<u64>,
+    admission_expires_at: Option<u64>,
+    settled: bool,
+    pending_effects: usize,
+) -> CleanupAlarmAction {
+    let Some(deadline) = cleanup_at.or_else(|| admission_expires_at.map(abandoned_cleanup_at))
+    else {
+        return CleanupAlarmAction::Ignore;
+    };
+    if now < deadline {
+        return CleanupAlarmAction::Reschedule {
+            delay_seconds: cleanup_alarm_delay(now, deadline),
+        };
+    }
+    if settled && pending_effects == 0 {
+        CleanupAlarmAction::DeleteAll
+    } else {
+        CleanupAlarmAction::Reschedule {
+            delay_seconds: CLEANUP_RETRY_DELAY_SECONDS,
+        }
+    }
+}
+
+/// Validates that `Operation::Freeze` does not conflict with a retained abort
+/// or an aborted settlement.
+///
+/// # Errors
+///
+/// Returns an error if `abort/v1` is already retained or the journal is
+/// settled as aborted.
+pub(crate) fn check_freeze_allowed(has_abort: bool, settled: Option<JournalOutcome>) -> Result<()> {
+    ensure!(
+        !has_abort && settled != Some(JournalOutcome::Aborted),
+        "direct abort already retained"
+    );
+    Ok(())
+}
+
+/// Validates that `Operation::RetainAbort` does not conflict with a frozen
+/// `Complete` or a committed settlement.
+///
+/// # Errors
+///
+/// Returns an error if `complete/v1` is already retained or the journal is
+/// settled as committed.
+pub(crate) fn check_retain_abort_allowed(
+    has_complete: bool,
+    settled: Option<JournalOutcome>,
+) -> Result<()> {
+    ensure!(
+        !has_complete && settled != Some(JournalOutcome::Committed),
+        "direct complete already retained"
+    );
+    Ok(())
+}
+
+/// Validates terminal marker presence and mutation quiescence before
+/// recording settlement in `Operation::MarkSettled`.
+///
+/// # Errors
+///
+/// Returns an error if any mutation effect is still pending, if neither
+/// `complete/v1` nor `abort/v1` is present, if both conflict, or if an
+/// existing settlement disagrees with the markers.
+pub(crate) fn resolve_settlement_outcome(
+    has_complete: bool,
+    has_abort: bool,
+    pending_mutations: usize,
+    existing_settled: Option<JournalOutcome>,
+) -> Result<JournalOutcome> {
+    ensure!(pending_mutations == 0, "direct journal has pending effects");
+    let outcome = match (has_complete, has_abort) {
+        (true, false) => JournalOutcome::Committed,
+        (false, true) => JournalOutcome::Aborted,
+        (false, false) => anyhow::bail!("direct settlement lacks terminal marker"),
+        (true, true) => anyhow::bail!("direct settlement markers conflict"),
+    };
+    if let Some(existing) = existing_settled {
+        ensure!(existing == outcome, "direct settled outcome changed");
+    }
+    Ok(outcome)
+}
+
 /// Acquires one journal turn and checks its original transport deadline.
 ///
 /// # Errors
@@ -46,6 +230,12 @@ pub(crate) fn refusal_category(error: &anyhow::Error) -> &'static str {
         "direct grant absent" => "grant_absent",
         "direct reported original part differs" => "report_changed",
         "direct reports frozen" => "reports_frozen",
+        "direct abort already retained" => "abort_retained",
+        "direct complete already retained" => "complete_retained",
+        "direct journal has pending effects" => "effect_busy",
+        "direct settlement lacks terminal marker" => "marker_missing",
+        "direct settlement markers conflict" => "marker_conflict",
+        "direct settled outcome changed" => "outcome_changed",
         _ => "other",
     }
 }
@@ -407,5 +597,163 @@ mod tests {
             .is_err());
         let changed = Effect::new("11".repeat(32), &"replacement-incarnation", true).unwrap();
         assert!(second.begin(&changed, &"44".repeat(32)).is_err());
+    }
+
+    #[test]
+    fn turn_clock_clamps_small_isolate_regressions_and_rejects_large_ones() {
+        assert_eq!(resolve_turn_clock(None, 1_000).unwrap(), (1_000, true));
+        assert_eq!(
+            resolve_turn_clock(Some(1_000), 1_000).unwrap(),
+            (1_000, false)
+        );
+        assert_eq!(
+            resolve_turn_clock(Some(1_000), 1_005).unwrap(),
+            (1_005, true)
+        );
+
+        // Benign isolate clock jitter (1..=5s) clamps to the persisted floor.
+        assert_eq!(
+            resolve_turn_clock(Some(1_000), 999).unwrap(),
+            (1_000, false)
+        );
+        assert_eq!(
+            resolve_turn_clock(Some(1_000), 995).unwrap(),
+            (1_000, false)
+        );
+
+        // Large regressions (> 5s) fail closed with the canonical refusal reason.
+        let err = resolve_turn_clock(Some(1_000), 994).unwrap_err();
+        assert_eq!(refusal_category(&err), "clock_regressed");
+        assert!(resolve_turn_clock(Some(1_000), 900).is_err());
+    }
+
+    #[test]
+    fn cleanup_alarm_policy_requires_settlement_and_zero_pending_effects() {
+        assert_eq!(
+            evaluate_cleanup_alarm(1_000, None, None, false, 0),
+            CleanupAlarmAction::Ignore
+        );
+
+        // Abandoned unsettled session reschedules before deadline AND refuses
+        // deletion after deadline until settled.
+        let expires_at = 2_000;
+        let abandoned_deadline = abandoned_cleanup_at(expires_at);
+        assert_eq!(
+            abandoned_deadline,
+            expires_at + ABANDONED_CLEANUP_GRACE_SECONDS
+        );
+        assert_eq!(
+            evaluate_cleanup_alarm(abandoned_deadline - 10, None, Some(expires_at), false, 0),
+            CleanupAlarmAction::Reschedule { delay_seconds: 10 }
+        );
+        assert_eq!(
+            evaluate_cleanup_alarm(abandoned_deadline, None, Some(expires_at), false, 0),
+            CleanupAlarmAction::Reschedule {
+                delay_seconds: CLEANUP_RETRY_DELAY_SECONDS
+            }
+        );
+
+        // Terminal settlement schedules a 24h receipt-replay grace window.
+        let settled_at = 1_500;
+        let terminal_deadline = terminal_cleanup_at(settled_at);
+        assert_eq!(
+            terminal_deadline,
+            settled_at + TERMINAL_REPLAY_GRACE_SECONDS
+        );
+        assert_eq!(
+            evaluate_cleanup_alarm(
+                terminal_deadline - 1,
+                Some(terminal_deadline),
+                Some(expires_at),
+                true,
+                0,
+            ),
+            CleanupAlarmAction::Reschedule { delay_seconds: 1 }
+        );
+
+        // Due + settled + pending effect MUST NOT delete (keeps effect fence).
+        assert_eq!(
+            evaluate_cleanup_alarm(
+                terminal_deadline,
+                Some(terminal_deadline),
+                Some(expires_at),
+                true,
+                1,
+            ),
+            CleanupAlarmAction::Reschedule {
+                delay_seconds: CLEANUP_RETRY_DELAY_SECONDS
+            }
+        );
+
+        // Due + unsettled + zero pending effects MUST NOT delete.
+        assert_eq!(
+            evaluate_cleanup_alarm(
+                terminal_deadline,
+                Some(terminal_deadline),
+                Some(expires_at),
+                false,
+                0,
+            ),
+            CleanupAlarmAction::Reschedule {
+                delay_seconds: CLEANUP_RETRY_DELAY_SECONDS
+            }
+        );
+
+        // Due + settled + zero pending effects deletes storage cleanly.
+        assert_eq!(
+            evaluate_cleanup_alarm(
+                terminal_deadline,
+                Some(terminal_deadline),
+                Some(expires_at),
+                true,
+                0,
+            ),
+            CleanupAlarmAction::DeleteAll
+        );
+    }
+
+    #[test]
+    fn marker_ordering_guards_prevent_freeze_abort_and_settlement_conflicts() {
+        // Freeze allowed only without abort/v1 or aborted settlement.
+        check_freeze_allowed(false, None).unwrap();
+        check_freeze_allowed(false, Some(JournalOutcome::Committed)).unwrap();
+        let err = check_freeze_allowed(true, None).unwrap_err();
+        assert_eq!(refusal_category(&err), "abort_retained");
+        assert!(check_freeze_allowed(false, Some(JournalOutcome::Aborted)).is_err());
+
+        // RetainAbort allowed only without complete/v1 or committed settlement.
+        check_retain_abort_allowed(false, None).unwrap();
+        check_retain_abort_allowed(false, Some(JournalOutcome::Aborted)).unwrap();
+        let err = check_retain_abort_allowed(true, None).unwrap_err();
+        assert_eq!(refusal_category(&err), "complete_retained");
+        assert!(check_retain_abort_allowed(false, Some(JournalOutcome::Committed)).is_err());
+
+        // MarkSettled requires terminal marker (complete or abort), zero pending
+        // mutations, and no conflicting existing settlement.
+        let err = resolve_settlement_outcome(false, false, 0, None).unwrap_err();
+        assert_eq!(refusal_category(&err), "marker_missing");
+        let err = resolve_settlement_outcome(true, true, 0, None).unwrap_err();
+        assert_eq!(refusal_category(&err), "marker_conflict");
+        let err = resolve_settlement_outcome(true, false, 1, None).unwrap_err();
+        assert_eq!(refusal_category(&err), "effect_busy");
+        let err = resolve_settlement_outcome(false, true, 2, None).unwrap_err();
+        assert_eq!(refusal_category(&err), "effect_busy");
+
+        assert_eq!(
+            resolve_settlement_outcome(true, false, 0, None).unwrap(),
+            JournalOutcome::Committed
+        );
+        assert_eq!(
+            resolve_settlement_outcome(false, true, 0, None).unwrap(),
+            JournalOutcome::Aborted
+        );
+        // Exact replay of matching settlement succeeds; conflicting replay fails.
+        assert_eq!(
+            resolve_settlement_outcome(true, false, 0, Some(JournalOutcome::Committed)).unwrap(),
+            JournalOutcome::Committed
+        );
+        let err =
+            resolve_settlement_outcome(true, false, 0, Some(JournalOutcome::Aborted)).unwrap_err();
+        assert_eq!(refusal_category(&err), "outcome_changed");
     }
 }

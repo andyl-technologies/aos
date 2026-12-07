@@ -192,7 +192,35 @@ impl Database {
                 "direct cache baseline accounting activation unavailable"
             );
         }
-        let mut statements = vec![current_guard(record, now)?];
+        integer(record.resource_version)?
+            .checked_add(1)
+            .context("direct resource version exhausted")?;
+        let mut statements = vec![
+            current_guard(record, now)?,
+            // Advance resource_version atomically with baseline retention so
+            // any concurrent abort or reaper reading the prior version fails
+            // CAS, and the retained baselines latch the session into promotion.
+            Statement::new(
+                "UPDATE direct_upload_sessions
+                 SET updated_at = CASE WHEN ?4 >= created_at THEN ?4 ELSE created_at END,
+                     resource_version = resource_version + 1
+                 WHERE deployment_id = ?1 AND session_id = ?2
+                   AND resource_version = ?3
+                   AND state = 'staged_verified'
+                   AND expires_at > ?4
+                   AND NOT EXISTS (
+                     SELECT 1 FROM direct_upload_baselines
+                     WHERE deployment_id = ?1 AND session_id = ?2
+                   )",
+                vals![
+                    deployment,
+                    record.admission.session_id,
+                    integer(record.resource_version)?,
+                    now
+                ],
+            )
+            .expecting(1),
+        ];
         statements.extend(authority_statements.iter().cloned());
         for item in evidence.iter() {
             statements.push(

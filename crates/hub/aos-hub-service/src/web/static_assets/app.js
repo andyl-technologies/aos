@@ -403,101 +403,6 @@
     renderHighlight();
   }
 
-  // Storage-binding create form: show the S3/R2 origin fields only when an
-  // object-store kind is selected. Without JS every field is visible (the
-  // server ignores origin fields for local_fs), so this is pure enhancement.
-  function initBindingForm(form) {
-    var kindSel = form.querySelector("select[name=kind]");
-    var accessSel = form.querySelector("select[name=access]");
-    if (!kindSel) return;
-    function sync() {
-      var isObjectStore = kindSel.value === "s3" || kindSel.value === "r2";
-      form.querySelectorAll(".s3-only").forEach(function (el) {
-        el.style.display = isObjectStore ? "" : "none";
-      });
-      form.querySelectorAll(".local-only").forEach(function (el) {
-        el.style.display = isObjectStore ? "none" : "";
-      });
-      if (isObjectStore && accessSel) {
-        var isPrivate = accessSel.value !== "public";
-        form.querySelectorAll(".private-only").forEach(function (el) {
-          el.style.display = isPrivate ? "" : "none";
-        });
-      }
-    }
-    kindSel.addEventListener("change", sync);
-    if (accessSel) accessSel.addEventListener("change", sync);
-    sync();
-  }
-
-  // The ordered [caches] editor in the structured config form. Row order is
-  // preference (priority is derived from order). Clones the last row to add
-  // another, and removes a row on its × button. No-JS fallback: the server
-  // renders the existing rows plus one blank, all editable.
-  function initCacheRows(form) {
-    var container = form.querySelector("[data-cache-rows]");
-    var addBtn = form.querySelector("[data-add-cache]");
-    if (!container) return;
-    function bindDel(row) {
-      var del = row.querySelector(".row-del");
-      if (!del) return;
-      del.addEventListener("click", function () {
-        // Never remove the final row — keep one for adding/cloning.
-        if (container.querySelectorAll(".cache-row").length > 1) {
-          row.parentNode.removeChild(row);
-        } else {
-          row.querySelectorAll("input").forEach(function (i) {
-            i.value = "";
-          });
-        }
-      });
-    }
-    container.querySelectorAll(".cache-row").forEach(bindDel);
-    // Add a row, optionally pre-filled with `value`. Reuses the trailing blank
-    // row when empty; otherwise clones it. Returns the row's URL input.
-    function addRow(value) {
-      var rows = container.querySelectorAll(".cache-row");
-      var last = rows[rows.length - 1];
-      var lastUrl = last.querySelector("input[name=cache_url]");
-      var target;
-      if (lastUrl && !lastUrl.value) {
-        target = last; // fill the existing blank row
-      } else {
-        target = last.cloneNode(true);
-        target.querySelectorAll("input").forEach(function (i) {
-          i.value = "";
-        });
-        bindDel(target);
-        container.appendChild(target);
-      }
-      var url = target.querySelector("input[name=cache_url]");
-      if (url && value != null) url.value = value;
-      return url;
-    }
-    if (addBtn) {
-      addBtn.addEventListener("click", function () {
-        var url = addRow(null);
-        if (url) url.focus();
-      });
-    }
-    // Autofill: a linked cache's "add" button inserts its consumer URL, marks
-    // itself done, and flips a present indicator so the panel stays live.
-    form.querySelectorAll("[data-add-cache-url]").forEach(function (btn) {
-      btn.addEventListener("click", function () {
-        addRow(btn.getAttribute("data-add-cache-url"));
-        var item = btn.closest("li");
-        if (item) {
-          var chip = item.querySelector(".chip");
-          if (chip) {
-            chip.textContent = "in config";
-            chip.classList.remove("warn");
-          }
-        }
-        btn.parentNode.removeChild(btn);
-      });
-    });
-  }
-
   // Attached help (web/help.rs): turn a `?` marker's hidden segmented card into
   // a positioned popover. Hover + focus open it; click pins it; Esc / click-away
   // close. Position is fixed coords measured from the marker, flipped/clamped to
@@ -661,12 +566,19 @@
     document.addEventListener("click", function (event) {
       var button = event.target.closest && event.target.closest("[data-copy-value]");
       if (!button) return;
-      navigator.clipboard.writeText(button.getAttribute("data-copy-value")).then(function () {
+      var value = button.getAttribute("data-copy-value");
+      if (value == null) return;
+      var prevAria = button.getAttribute("aria-label") || "Copy value";
+      var hasTextLabel = button.classList.contains("copy-btn") && !button.querySelector("svg");
+      var prevText = hasTextLabel ? button.textContent : null;
+      navigator.clipboard.writeText(value).then(function () {
         button.classList.add("copied");
         button.setAttribute("aria-label", "Copied");
+        if (hasTextLabel) button.textContent = "Copied";
         setTimeout(function () {
           button.classList.remove("copied");
-          button.setAttribute("aria-label", "Copy full hash");
+          button.setAttribute("aria-label", prevAria);
+          if (hasTextLabel && prevText != null) button.textContent = prevText;
         }, 1200);
       });
     });
@@ -676,8 +588,6 @@
   document.querySelectorAll(".code-editor").forEach(initCodeEditor);
   document.querySelectorAll("[data-copy-target]").forEach(initCopyButton);
   document.querySelectorAll("[data-filter-widget]").forEach(initFilterBox);
-  document.querySelectorAll("form[data-binding-kind]").forEach(initBindingForm);
-  document.querySelectorAll("form[data-config-form]").forEach(initCacheRows);
   initHelp();
   initHashControls();
 })();

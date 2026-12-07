@@ -8,15 +8,15 @@ use std::io::Write as _;
 use std::path::Path;
 
 use aos_oci_types::{
-    Annotations, CONTAINER_RELEASE_SCHEMA_VERSION, CONTAINER_SIGNATURE_INPUT_MEDIA_TYPE,
-    CONTAINER_SIGNATURE_INPUT_SCHEMA, ContainerNixProvenance, ContainerOciRelease,
+    to_canonical_json, Annotations, ContainerNixProvenance, ContainerOciRelease,
     ContainerReferrers, ContainerRelease, ContainerReleaseIdentity, ContainerSignatureInput,
     ContainerSignatureInputEvidence, Descriptor, HistoryEntry, ImageConfig, ImageIndex,
     ImageManifest, ImageRuntimeConfig, MediaType, NixDefinitionIdentity, NixOutputIdentity,
-    Platform, RootFs, RootFsType, Sha256Digest, to_canonical_json,
+    Platform, RootFs, RootFsType, Sha256Digest, CONTAINER_RELEASE_SCHEMA_VERSION,
+    CONTAINER_SIGNATURE_INPUT_MEDIA_TYPE, CONTAINER_SIGNATURE_INPUT_SCHEMA,
 };
-use flate2::Compression;
 use flate2::write::GzEncoder;
+use flate2::Compression;
 use tempfile::TempDir;
 
 pub struct Fixture {

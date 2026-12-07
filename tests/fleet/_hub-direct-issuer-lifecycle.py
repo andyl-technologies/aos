@@ -250,7 +250,10 @@ def observe_direct_issuer_cold_refusal(native, tools, original, signed_head, *,
         try:
             if pin(process_root) != selected['original']['startTicks']:
                 raise ValueError('original issuer lifetime changed before stop')
-            signal.pidfd_send_signal(descriptor, signal.SIGTERM)
+            # Simulate an unclean crash so the unresolved clock session persists
+            # and forces explicit reviewed cold recovery; SIGTERM now performs a
+            # clean shutdown that permits auto-resume.
+            signal.pidfd_send_signal(descriptor, signal.SIGKILL)
         finally:
             os.close(descriptor)
         deadline = time.monotonic() + 20

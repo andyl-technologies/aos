@@ -1441,6 +1441,8 @@ message ListContainerGcCandidatesRequest {
 message ListContainerGcBlockersRequest {
   string registry = 1;
   string run_id = 2;
+  uint32 page_size = 3;
+  string page_token = 4;
 }
 
 message ListContainerGcPlacementActionsRequest {
@@ -1587,6 +1589,7 @@ message ListContainerGcCandidatesResponse {
 message ListContainerGcBlockersResponse {
   repeated ContainerGcBlocker blockers = 1;
   string mutation_epoch = 2;
+  string next_page_token = 3;
 }
 
 message ListContainerGcPlacementActionsResponse {
@@ -2829,9 +2832,15 @@ message InstanceOciRoute {
 
 message InstanceOciRouteResponse { InstanceOciRoute route = 1; }
 
-message ListInstanceOciRoutesRequest {}
+message ListInstanceOciRoutesRequest {
+  uint32 page_size = 1;
+  string page_token = 2;
+}
 
-message ListInstanceOciRoutesResponse { repeated InstanceOciRoute routes = 1; }
+message ListInstanceOciRoutesResponse {
+  repeated InstanceOciRoute routes = 1;
+  string next_page_token = 2;
+}
 
 message PlanInstanceOciRouteMutationRequest {
   string stable_id = 1;
@@ -4331,6 +4340,8 @@ service IdentityService {
   // Apply one reviewed service-account deletion plan exactly once.
   rpc DeleteServiceAccount(ApplyTopologyPlanRequest)
       returns (DeleteTopologyResourceResponse);
+  // List direct membership grants at one authorization scope.
+  rpc ListMemberships(ListMembershipsRequest) returns (ListMembershipsResponse);
   // Read one direct membership grant and its exact resource version.
   rpc GetMembership(GetMembershipRequest) returns (MembershipResponse);
   // Plan an exact membership replacement. An empty role removes the grant.
@@ -4520,6 +4531,31 @@ message PlanDeleteServiceAccountRequest {
   string name = 2;
   string expected_resource_version = 3;
   string idempotency_key = 4;
+}
+
+// Structured error detail attached to Connect error envelopes when a
+// machine-readable reason or retry hint is available.
+message ErrorDetail {
+  // Stable machine-readable reason code (e.g. STALE_RESOURCE_VERSION,
+  // PLAN_EXPIRED, CONFIRMATION_HASH_MISMATCH, BLOCKED, IDEMPOTENCY_CONFLICT,
+  // RATE_LIMITED).
+  string reason = 1;
+  // Optional client backoff hint in seconds.
+  uint64 retry_after_seconds = 2;
+}
+
+message ListMembershipsRequest {
+  // Canonical scope: "" (instance root), "<org>", or "<org>/<registry>".
+  string scope = 1;
+  // Optional principal kind filter: "" (all), "user", or "service_account".
+  string principal_kind = 2;
+  uint32 page_size = 3;
+  string page_token = 4;
+}
+
+message ListMembershipsResponse {
+  repeated MembershipResponse memberships = 1;
+  string next_page_token = 2;
 }
 
 message GetMembershipRequest {

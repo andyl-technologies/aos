@@ -24,6 +24,67 @@ pub(crate) mod tests;
 /// Maximum canonical plan, review or receipt size.
 pub const MAX_CLOCK_RECOVERY_BYTES: usize = 32 * 1024;
 
+/// Single-use clean-shutdown attestation written on graceful `SIGTERM`/`SIGINT`.
+///
+/// Allows routine clean restarts and upgrades to resume automatically without
+/// running the 3-step manual signed offline recovery ceremony, while preserving
+/// fail-closed manual recovery for unclean crashes or clock rollback anomalies.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CleanShutdownMarker {
+    /// Closed marker format version, currently one.
+    pub version: u8,
+    /// Active session identity that shut down cleanly.
+    pub session: String,
+    /// Retained observation floor at shutdown.
+    pub expected_floor: LeaseInteger,
+    /// Retained observation ceiling at shutdown (present for format 3 journals).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_ceiling: Option<LeaseInteger>,
+    /// Exact issuer head at shutdown.
+    pub expected_head: IssuerHead,
+    /// Wall-clock timestamp recorded at clean shutdown.
+    pub shutdown_at: LeaseInteger,
+}
+
+/// Explicit operator rebind record linking a migrated journal's immutable
+/// installation identity and UUID to its new filesystem `(st_dev, st_ino)`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct JournalRebindRecord {
+    /// Closed rebind format version, currently one.
+    pub version: u8,
+    /// Stable deterministic UUID derived from the journal's `IssuerInstallation`.
+    pub journal_uuid: String,
+    /// Canonical SHA-256 digest of `IssuerInstallation`.
+    pub installation_digest: String,
+    /// Original pinned filesystem coordinates stored in `clock_recovery_policy`.
+    pub original_file: ClockRecoveryFile,
+    /// New filesystem coordinates explicitly bound by the operator.
+    pub rebound_file: ClockRecoveryFile,
+}
+
+/// Derives the stable deterministic UUID identifying an authority journal's
+/// immutable [`IssuerInstallation`](super::IssuerInstallation).
+///
+/// # Errors
+///
+/// Returns an error if the installation cannot be canonically encoded.
+pub fn journal_uuid(installation: &super::IssuerInstallation) -> Result<String> {
+    installation.validate()?;
+    let canonical = encode(installation)?;
+    let mut hasher = Sha256::new();
+    hasher.update(b"aos.hub.authority-journal-uuid.v1\0");
+    hasher.update(&canonical);
+    let digest = hasher.finalize();
+    let mut bytes = [0_u8; 16];
+    bytes.copy_from_slice(&digest[..16]);
+    // Set RFC 4122 version 5 and variant bits.
+    bytes[6] = (bytes[6] & 0x0f) | 0x50;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    Ok(uuid::Uuid::from_bytes(bytes).to_string())
+}
+
 /// Immutable reviewer and deployment qualification selected at fresh installation.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

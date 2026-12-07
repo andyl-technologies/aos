@@ -9,7 +9,7 @@ use std::path::PathBuf;
 use clap::{Parser, Subcommand};
 
 #[derive(Parser)]
-#[command(name = "aos-hub-provider-conformance")]
+#[command(name = "aos-hub-provider-conformance", version)]
 struct Cli {
     #[command(subcommand)]
     command: Command,
@@ -17,11 +17,13 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Compute the canonical digest for a closed external provider profile.
     ProfileDigest {
         /// Read the exact closed canonical external profile; no authentication is granted.
         #[arg(long)]
         profile_file: PathBuf,
     },
+    /// Project initial provider copy capacity from a signed Direct runtime artifact.
     CopyCapacity {
         /// Read the actual signed Direct runtime qualification artifact.
         #[arg(long)]
@@ -36,6 +38,7 @@ enum Command {
         #[arg(long)]
         output: PathBuf,
     },
+    /// Derive a provider copy transport-facts contract from a completed observation report.
     CopyContract {
         /// Read the actual complete bounded provider observation report.
         #[arg(long)]
@@ -47,6 +50,7 @@ enum Command {
         #[arg(long)]
         output: PathBuf,
     },
+    /// Execute a bounded private-prefix provider conformance experiment.
     Run {
         /// Read the explicit operator target and protected input file paths.
         #[arg(long)]
@@ -58,6 +62,7 @@ enum Command {
         #[arg(long)]
         output: PathBuf,
     },
+    /// Inspect retained conformance journal state without contacting a provider.
     Status {
         /// Read retained originals and outcomes without provider requests.
         #[arg(long)]

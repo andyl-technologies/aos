@@ -184,5 +184,93 @@ async fn concurrent_fresh_starters_share_actual_file_lock() {
     assert_eq!(rows[0].get::<i64>(0).unwrap(), MIGRATIONS.len() as i64);
 }
 
+#[tokio::test]
+async fn forward_migration_upgrades_matching_identity_from_earlier_versions_preserving_data() {
+    let earlier_versions = [1usize, MIGRATIONS.len().saturating_sub(1)];
+    for start_version in earlier_versions {
+        let backend = SqlxBackend::connect_sqlite(":memory:").await.unwrap();
+        seed(
+            &backend,
+            &MIGRATIONS[..start_version],
+            i64::try_from(start_version).unwrap(),
+        )
+        .await;
+        backend
+            .execute(
+                "UPDATE hub_schema_identity SET identity = ?1 WHERE identity = ?2",
+                &[
+                    crate::value::Value::Text(SCHEMA_IDENTITY.into()),
+                    crate::value::Value::Text(HISTORICAL_SCHEMA_IDENTITY.into()),
+                ],
+            )
+            .await
+            .unwrap();
+        backend
+            .execute(
+                "INSERT INTO users (email, display_name, created_at) VALUES (?1, ?2, ?3)",
+                &[
+                    crate::value::Value::Text("preserved@example.test".into()),
+                    crate::value::Value::Text("Preserved".into()),
+                    crate::value::Value::Int(1_700_000_000),
+                ],
+            )
+            .await
+            .unwrap();
+
+        backend
+            .migrate_schema()
+            .await
+            .expect("matching-identity forward migration must succeed");
+
+        let version = backend
+            .query("SELECT version FROM schema_version", &[])
+            .await
+            .unwrap();
+        assert_eq!(version.len(), 1);
+        assert_eq!(version[0].get::<i64>(0).unwrap(), MIGRATIONS.len() as i64);
+
+        let identity = backend
+            .query("SELECT identity FROM hub_schema_identity", &[])
+            .await
+            .unwrap();
+        assert_eq!(identity.len(), 1);
+        assert_eq!(identity[0].get::<String>(0).unwrap(), SCHEMA_IDENTITY);
+
+        let users = backend
+            .query("SELECT email FROM users ORDER BY id", &[])
+            .await
+            .unwrap();
+        assert_eq!(users.len(), 1);
+        assert_eq!(users[0].get::<String>(0).unwrap(), "preserved@example.test");
+
+        // Re-running migration at current version is a no-op.
+        let before = fingerprint(&backend).await;
+        backend.migrate_schema().await.unwrap();
+        assert_eq!(fingerprint(&backend).await, before);
+    }
+}
+
+#[tokio::test]
+async fn downgrade_and_zero_version_refuse_without_any_write() {
+    for bad_version in [0_i64, i64::try_from(MIGRATIONS.len() + 1).unwrap()] {
+        let backend = SqlxBackend::connect_sqlite(":memory:").await.unwrap();
+        backend.migrate_schema().await.unwrap();
+        backend
+            .execute(
+                "UPDATE schema_version SET version = ?1",
+                &[crate::value::Value::Int(bad_version)],
+            )
+            .await
+            .unwrap();
+        let before = fingerprint(&backend).await;
+
+        assert!(
+            backend.migrate_schema().await.is_err(),
+            "version {bad_version} must be rejected"
+        );
+        assert_eq!(fingerprint(&backend).await, before);
+    }
+}
+
 #[cfg(any(feature = "postgres", feature = "mysql"))]
 mod dialects;

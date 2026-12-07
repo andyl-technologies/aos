@@ -2394,8 +2394,8 @@ pub async fn api_package_options(
                 owner: query.owner.clone().unwrap_or_default(),
                 r#type: query.option_type.clone().unwrap_or_default(),
                 extensible: query.extensible,
-                page_size: 1_000,
-                page_token: String::new(),
+                page_size: query.page_size.unwrap_or(1_000),
+                page_token: query.page_token.clone().unwrap_or_default(),
             },
             query.release.as_deref(),
         )

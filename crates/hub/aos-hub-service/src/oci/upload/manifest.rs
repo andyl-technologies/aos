@@ -22,9 +22,9 @@ use uuid::Uuid;
 
 use super::{
     add_distribution_version, cleanup_upload_staging, completed_upload_response,
-    distribution_error_response, exact_upload_placement, now, unavailable_response,
-    DistributionErrorCode, OciRepositoryRecord, RpcService, SurfaceTarget,
-    COMPLETION_LEASE_SECONDS, UPLOAD_SESSION_SECONDS,
+    distribution_error_response, exact_upload_placement, now, run_with_completion_lease_heartbeat,
+    unavailable_response, DistributionErrorCode, OciRepositoryRecord, RpcService, SurfaceTarget,
+    COMPLETION_LEASE_HEARTBEAT_SECONDS, COMPLETION_LEASE_SECONDS, UPLOAD_SESSION_SECONDS,
 };
 use aos_hub_db::db::oci_blob_object_key;
 use aos_hub_db::db::AppendOciUploadChunk;
@@ -569,6 +569,18 @@ impl RpcService {
         .await
         .map_err(|_| unavailable_response("frozen manifest writer is unavailable", false))?;
 
+        let is_external_oci = if self.hybrid_delivery {
+            self.db
+                .binding(materialization_revision.binding_id)
+                .await
+                .map_err(|_| unavailable_response("materialization binding is unavailable", false))?
+                .is_some_and(|binding| {
+                    !binding.is_instance_default && matches!(binding.kind.as_str(), "s3" | "r2")
+                })
+        } else {
+            false
+        };
+        let mut claimed_resource_version = claimed.resource_version;
         let (evidence, provider_upload_id) = match outcome {
             OciBlobClaimOutcome::AlreadyPresent => {
                 let evidence = self
@@ -610,19 +622,28 @@ impl RpcService {
                         .map_err(|_| {
                             unavailable_response("frozen manifest staging is unavailable", false)
                         })?;
-                        self.materialize_blob(
-                            claimed.registry_id,
-                            &materialization,
-                            &materialization_revision,
-                            Some(&staging),
+                        let (materialized, latest_version) = run_with_completion_lease_heartbeat(
+                            &self.db,
+                            &claimed,
                             digest,
-                            claimed.uploaded_size,
-                            chunks,
-                            managed_effect,
-                            Some((&claimed, authenticated, registry, repository)),
+                            !is_external_oci,
+                            Duration::from_secs(COMPLETION_LEASE_HEARTBEAT_SECONDS as u64),
+                            COMPLETION_LEASE_SECONDS,
+                            self.materialize_blob(
+                                claimed.registry_id,
+                                &materialization,
+                                &materialization_revision,
+                                Some(&staging),
+                                digest,
+                                claimed.uploaded_size,
+                                chunks,
+                                managed_effect,
+                                Some((&claimed, authenticated, registry, repository)),
+                            ),
                         )
-                        .await
-                        .map_err(|_| {
+                        .await;
+                        claimed_resource_version = latest_version;
+                        materialized.map_err(|_| {
                             unavailable_response("manifest bytes could not be materialized", false)
                         })?
                     }
@@ -654,7 +675,7 @@ impl RpcService {
                     upload_id: claimed.id.clone(),
                     writer_id: owner.to_string(),
                     token_id: owner.to_string(),
-                    expected_resource_version: claimed.resource_version,
+                    expected_resource_version: claimed_resource_version,
                     digest,
                     byte_size: claimed.uploaded_size,
                     surface_object_id: evidence.surface_object_id,

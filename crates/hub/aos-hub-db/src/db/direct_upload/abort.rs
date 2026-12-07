@@ -48,7 +48,8 @@ impl Database {
             matches!(
                 record.state,
                 DirectSessionState::Creating | DirectSessionState::StagedVerified
-            ) && record.resource_version == intent.expected_resource_version,
+            ) && record.baselines.is_empty()
+                && record.resource_version == intent.expected_resource_version,
             DirectUploadRefusal {
                 code: DirectItemErrorCode::Conflict
             }
@@ -79,7 +80,12 @@ impl Database {
                     "UPDATE direct_upload_sessions SET state = 'abort_pending', updated_at = ?4,
                    resource_version = resource_version + 1
                  WHERE deployment_id = ?1 AND session_id = ?2 AND resource_version = ?3
-                   AND state IN('admitted', 'staged_verified')",
+                   AND state IN('admitted', 'staged_verified')
+                   AND NOT EXISTS (
+                     SELECT 1 FROM direct_upload_baselines b
+                     WHERE b.deployment_id = direct_upload_sessions.deployment_id
+                       AND b.session_id = direct_upload_sessions.session_id
+                   )",
                     vals![
                         deployment,
                         intent.session.session_id,

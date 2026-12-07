@@ -690,6 +690,44 @@ async fn draft_signing_key_is_generated_once_and_persists() {
 }
 
 #[tokio::test]
+async fn concurrent_draft_signing_key_init_returns_single_persisted_key() {
+    use std::sync::Arc;
+
+    let db = Arc::new(Database::open_in_memory().await.unwrap());
+    let sealer: Arc<dyn aos_hub_model::auth::seal::SecretSealer> =
+        Arc::from(aos_hub_model::auth::seal::dev_sealer());
+
+    let mut handles = Vec::new();
+    for _ in 0..8 {
+        let db = Arc::clone(&db);
+        let sealer = Arc::clone(&sealer);
+        handles.push(tokio::spawn(async move {
+            db.get_or_create_draft_signing_key(sealer.as_ref())
+                .await
+                .unwrap()
+        }));
+    }
+
+    let mut results = Vec::new();
+    for handle in handles {
+        results.push(handle.await.unwrap());
+    }
+    let (first_key, first_line) = &results[0];
+    for (key, line) in &results[1..] {
+        assert_eq!(key.to_bytes(), first_key.to_bytes());
+        assert_eq!(line, first_line);
+    }
+
+    // Re-reading agrees with the winning key.
+    let (persisted_key, persisted_line) = db
+        .get_or_create_draft_signing_key(sealer.as_ref())
+        .await
+        .unwrap();
+    assert_eq!(persisted_key.to_bytes(), first_key.to_bytes());
+    assert_eq!(persisted_line, *first_line);
+}
+
+#[tokio::test]
 async fn close_reopen_preserves_draft_auto_merge() {
     let db = Database::open_in_memory().await.unwrap();
     db.create_git_changeset(
@@ -842,8 +880,14 @@ async fn device_flow_full_path_with_scope_clamping() {
     assert!(grant.auth.permissions.contains(&Permission::Publish));
     assert!(!grant.auth.permissions.contains(&Permission::MembersManage));
 
-    // Refresh credentials rotate once. Reuse revokes the complete family,
-    // including the credential most recently returned to the client.
+    // Refresh credentials rotate once. Reuse revokes the complete family and
+    // its backing access token so existing access JWTs fail live provenance
+    // checks immediately.
+    assert!(db
+        .revalidate_token(&grant.auth.token_id)
+        .await
+        .unwrap()
+        .is_some());
     let rotated = db.rotate_refresh_token(&grant.refresh_token).await.unwrap();
     let RefreshTokenResult::Rotated(next) = rotated else {
         panic!("expected refresh rotation, got {rotated:?}");
@@ -856,6 +900,50 @@ async fn device_flow_full_path_with_scope_clamping() {
         db.rotate_refresh_token(&next.refresh_token).await.unwrap(),
         RefreshTokenResult::Invalid
     ));
+    assert!(
+        db.revalidate_token(&grant.auth.token_id)
+            .await
+            .unwrap()
+            .is_none(),
+        "refresh-token reuse must revoke the backing tokens row immediately"
+    );
+}
+
+#[tokio::test]
+async fn explicit_refresh_revocation_revokes_backing_token() {
+    use aos_hub_model::domain::{Permission, Principal, Role, Scope};
+
+    let db = Database::open_in_memory().await.unwrap();
+    let user = db
+        .create_user("revoke-family@acme.com", None)
+        .await
+        .unwrap();
+    db.grant_membership("user", user, Scope::root().as_str(), Role::Admin.as_str())
+        .await
+        .unwrap();
+    let grants = db.effective_scopes(Principal::user(user)).await.unwrap();
+    let (device_code, user_code, _) = db
+        .start_device_authorization("instance", &[Permission::Read])
+        .await
+        .unwrap();
+    assert!(db
+        .approve_device(&user_code, Principal::user(user), &grants)
+        .await
+        .unwrap());
+    let DevicePollResult::Approved(grant) = db.poll_device(&device_code).await.unwrap() else {
+        panic!("expected approved device grant");
+    };
+    assert!(db
+        .revalidate_token(&grant.auth.token_id)
+        .await
+        .unwrap()
+        .is_some());
+    assert!(db.revoke_refresh_token(&grant.refresh_token).await.unwrap());
+    assert!(db
+        .revalidate_token(&grant.auth.token_id)
+        .await
+        .unwrap()
+        .is_none());
 }
 
 #[tokio::test]

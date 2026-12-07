@@ -6,7 +6,7 @@
 use leptos::ev::SubmitEvent;
 use leptos::prelude::*;
 
-use crate::components::{InlineError, ReviewedPlanCard};
+use crate::components::{CopyButton, InlineError, ReviewedPlanCard};
 use crate::mutation::{
     idempotency_key, spawn_workflow_task as spawn_local, watch_draft, PendingPlan,
 };
@@ -217,7 +217,10 @@ fn MetadataEditor(
             <div class="notice" role="status">
                 <h3>"Metadata draft created"</h3>
                 <p>"A maintainer must run this command with a registry signing key to publish the change:"</p>
-                <pre>{response.merge_command}</pre>
+                <div class="copy-row">
+                    <pre>{response.merge_command.clone()}</pre>
+                    <CopyButton value=response.merge_command label="Copy command" aria_label="Copy merge command"/>
+                </div>
                 <p>"The registry details will update after the merged publication is indexed."</p>
             </div>
         })}

@@ -169,7 +169,7 @@ async fn handle(request: &mut Request, env: &Env, state: &State) -> Result<Reply
                 });
             }
             ensure!(
-                !owner.native_committed,
+                !owner.is_released(),
                 "direct guard publication already released"
             );
             if matches!(placement.physical, DirectPhysicalContext::External { .. }) {
@@ -201,7 +201,7 @@ async fn handle(request: &mut Request, env: &Env, state: &State) -> Result<Reply
             ensure!(
                 matches!(placement.physical, DirectPhysicalContext::External { .. })
                     && owner.final_record.is_none()
-                    && !owner.native_committed,
+                    && !owner.is_released(),
                 "direct copy progress requires its held external owner"
             );
             if matches!(turn.operation, Operation::AcknowledgeCopyProgress { .. }) {
@@ -267,6 +267,10 @@ async fn handle(request: &mut Request, env: &Env, state: &State) -> Result<Reply
                 evidence: placement_evidence(placement, &record),
                 record,
             })
+        }
+        Operation::ReleaseAborted => {
+            release_aborted(env, &storage, &turn, placement).await?;
+            Ok(Reply::Acknowledged)
         }
     }
 }
@@ -363,6 +367,12 @@ async fn historical_metadata(env: &Env, state: &State, turn: &Turn) -> Result<Re
                 reply_signature,
             )
             .await?;
+            write(
+                &storage,
+                &closed_session_key(&owner.admission.session_id)?,
+                &true,
+            )
+            .await?;
             write(&storage, OWNER, &committed).await?;
             Ok(Reply::Acknowledged)
         }
@@ -448,8 +458,18 @@ async fn reserve(
         )
         .await?;
     }
-    let mut owner = match existing {
-        Some(owner) if !owner.native_committed || owner.complete == turn.complete => {
+    let session_closed = read::<bool>(storage, &closed_session_key(&turn.admission.session_id)?)
+        .await?
+        .unwrap_or(false);
+    let decision = super::state::evaluate_reserve(
+        existing.as_ref(),
+        &turn.admission.session_id,
+        session_closed,
+    )?;
+    let mut owner = match decision {
+        super::state::ReserveDecision::ReuseActive => {
+            let owner = existing
+                .ok_or_else(|| anyhow::anyhow!("direct reservation active owner absent"))?;
             check_originals(&owner, turn, &selected)?;
             ensure!(
                 owner.source == source_identity(&source),
@@ -457,7 +477,8 @@ async fn reserve(
             );
             owner
         }
-        old => {
+        super::state::ReserveDecision::AcquireNew => {
+            let old = existing;
             ensure!(
                 read::<serde_json::Value>(storage, "pending-mutation")
                     .await?
@@ -510,6 +531,7 @@ async fn reserve(
                 baseline: None,
                 final_record: None,
                 native_committed: false,
+                aborted: false,
             };
             owner.validate()?;
             // This first durable owner write excludes every legacy mutation
@@ -528,7 +550,7 @@ async fn reserve(
         }
     };
     ensure!(
-        owner.final_record.is_none() && !owner.native_committed,
+        owner.final_record.is_none() && !owner.is_released(),
         "direct baseline already published"
     );
     let state = match placement.physical {
@@ -864,13 +886,61 @@ pub(super) fn placement_evidence(
 /// Returns an error for a held owner, an unknown inline write or an
 /// unreadable durable record.
 pub(crate) async fn deny_legacy(storage: &Storage) -> Result<()> {
+    let owner = read::<Reservation>(storage, OWNER).await?;
     ensure!(
-        read::<Reservation>(storage, OWNER)
-            .await?
-            .is_none_or(|owner| owner.native_committed),
+        super::state::allows_legacy(owner.as_ref()),
         "direct publication reservation remains held"
     );
     super::inline::ensure_settled(storage).await
+}
+
+fn closed_session_key(session_id: &str) -> Result<String> {
+    Ok(format!(
+        "direct-guard/closed-session/v1/{}",
+        journal::digest(&session_id)?
+    ))
+}
+
+async fn release_aborted(
+    env: &Env,
+    storage: &Storage,
+    turn: &Turn,
+    placement: &DirectPlacement,
+) -> Result<()> {
+    ensure!(
+        turn.complete.session.session_id == turn.admission.session_id
+            && turn.complete.session.logical_fingerprint == turn.admission.logical_fingerprint,
+        "direct guard abort release session differs"
+    );
+    recover_known_pending(storage).await?;
+    ensure!(
+        read::<Effect>(storage, "direct-guard/pending/v1")
+            .await?
+            .is_none(),
+        "direct guard provider effect remains unknown"
+    );
+    if matches!(placement.physical, DirectPhysicalContext::External { .. }) {
+        crate::external_object::check_direct_available(
+            env,
+            storage,
+            &turn.admission,
+            turn.placement_id,
+        )
+        .await?;
+    }
+    let existing: Option<Reservation> = read(storage, OWNER).await?;
+    let closed_key = closed_session_key(&turn.admission.session_id)?;
+    if let Some(owner) = existing {
+        if owner.admission.session_id == turn.admission.session_id {
+            let released = owner.release_aborted(&turn.complete.session)?;
+            write(storage, &closed_key, &true).await?;
+            write(storage, OWNER, &released).await?;
+            return Ok(());
+        }
+    }
+    // Session never reserved (or was already superseded after release): still
+    // close its book so a late Reserve for this aborted session is refused.
+    write(storage, &closed_key, &true).await
 }
 
 #[derive(Serialize, Deserialize)]
@@ -904,7 +974,7 @@ pub(crate) async fn check_external_stage(
     let Some(owner) = read::<Reservation>(storage, OWNER).await? else {
         return Ok(None);
     };
-    if owner.native_committed {
+    if owner.is_released() {
         return Ok(None);
     }
     ensure!(

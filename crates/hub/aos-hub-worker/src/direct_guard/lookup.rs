@@ -689,7 +689,7 @@ async fn read_physical(
     ensure!(
         owner.admission == *admission
             && owner.complete == *complete
-            && !owner.native_committed
+            && !owner.is_released()
             && owner.final_record.is_none()
             && owner.baseline.as_ref() == Some(evidence),
         "direct baseline reservation no longer held"
@@ -749,7 +749,7 @@ async fn read_retained_final(
     ensure!(
         owner.admission == challenge.admission
             && owner.complete == challenge.complete
-            && !owner.native_committed
+            && !owner.is_released()
             && owner.final_record.as_ref() == Some(&challenge.expected),
         "direct retained final owner released or originals changed"
     );

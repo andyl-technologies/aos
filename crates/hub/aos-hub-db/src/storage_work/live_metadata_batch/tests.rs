@@ -29,6 +29,7 @@ fn plan(targets: Vec<HybridLiveDeliveryTarget>) -> StorageWorkPlan {
     StorageWorkPlan {
         version: 1,
         plan_id: "a".repeat(32),
+        operation_id: None,
         deployment_id: "deployment".into(),
         issued_at: 100,
         expires_at: 130,

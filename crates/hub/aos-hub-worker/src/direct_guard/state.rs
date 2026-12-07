@@ -134,9 +134,72 @@ pub(crate) struct Reservation {
     pub(crate) final_record: Option<DirectFinalGuardRecord>,
     /// Release flag set only after authenticated durable Native target commit.
     pub(crate) native_committed: bool,
+    /// Release flag set when the reservation is explicitly closed on abort
+    /// without any final publication.
+    #[serde(default)]
+    pub(crate) aborted: bool,
+}
+
+/// Decision for a `Reserve` turn given the retained `OWNER` and closed-session book.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ReserveDecision {
+    /// Reuse the active, unreleased reservation held by this same session.
+    ReuseActive,
+    /// Acquire a fresh reservation (no active owner, or prior owner released).
+    AcquireNew,
+}
+
+/// Reports whether a legacy write may proceed on a key with optional direct `owner`.
+#[must_use]
+pub(crate) fn allows_legacy(owner: Option<&Reservation>) -> bool {
+    owner.is_none_or(Reservation::is_released)
+}
+
+/// Evaluates whether `session_id` may reuse or acquire the physical reservation.
+///
+/// Closed sessions (committed or aborted) are permanently barred from
+/// re-reserving the final key, while a later session may acquire the key once
+/// the previous holder is released.
+///
+/// # Errors
+///
+/// Returns an error if `session_closed` is true, if `session_id` already
+/// released its reservation, or if another session still holds an unreleased
+/// reservation.
+pub(crate) fn evaluate_reserve(
+    existing: Option<&Reservation>,
+    session_id: &str,
+    session_closed: bool,
+) -> Result<ReserveDecision> {
+    ensure!(
+        !session_closed,
+        "direct guard session reservation already closed"
+    );
+    let Some(owner) = existing else {
+        return Ok(ReserveDecision::AcquireNew);
+    };
+    if owner.admission.session_id == session_id {
+        ensure!(
+            !owner.is_released(),
+            "direct guard session reservation already closed"
+        );
+        return Ok(ReserveDecision::ReuseActive);
+    }
+    ensure!(
+        owner.is_released(),
+        "direct publication reservation remains held"
+    );
+    Ok(ReserveDecision::AcquireNew)
 }
 
 impl Reservation {
+    /// Reports whether this reservation has reached a terminal released state
+    /// (either committed in Native or explicitly released on abort).
+    #[must_use]
+    pub(crate) fn is_released(&self) -> bool {
+        self.native_committed || self.aborted
+    }
+
     /// Checks the complete retained reservation without inferring settlement.
     ///
     /// # Errors
@@ -195,8 +258,16 @@ impl Reservation {
             self.validate_final(record)?;
         }
         ensure!(
+            !(self.native_committed && self.aborted),
+            "direct guard reservation cannot be both committed and aborted"
+        );
+        ensure!(
             !self.native_committed || self.final_record.is_some(),
             "direct guard Native commit lacks publication"
+        );
+        ensure!(
+            !self.aborted || self.final_record.is_none(),
+            "direct guard aborted reservation cannot retain publication"
         );
         Ok(())
     }
@@ -237,7 +308,7 @@ impl Reservation {
             "direct guard first baseline changed"
         );
         ensure!(
-            self.final_record.is_none() && !self.native_committed,
+            self.final_record.is_none() && !self.is_released(),
             "direct guard baseline publication already closed"
         );
         let mut next = self.clone();
@@ -251,6 +322,7 @@ impl Reservation {
     /// Returns an error for another source, final incarnation, or absent baseline.
     pub(crate) fn acknowledge_publication(&self, record: DirectFinalGuardRecord) -> Result<Self> {
         self.validate_final(&record)?;
+        ensure!(!self.aborted, "direct guard reservation already aborted");
         ensure!(
             self.baseline.is_some(),
             "direct guard publication lacks original baseline"
@@ -274,11 +346,35 @@ impl Reservation {
     pub(crate) fn acknowledge_native(&self, expected: &DirectFinalGuardRecord) -> Result<Self> {
         self.validate()?;
         ensure!(
-            self.final_record.as_ref() == Some(expected),
+            !self.aborted && self.final_record.as_ref() == Some(expected),
             "direct guard Native acknowledgement publication differs"
         );
         let mut next = self.clone();
         next.native_committed = true;
+        Ok(next)
+    }
+
+    /// Releases a held reservation when its session aborts without publishing.
+    ///
+    /// Idempotent when the reservation was already released as aborted for the
+    /// same session. Refuses if the session identity differs or if a final
+    /// publication or Native commit was already recorded.
+    ///
+    /// # Errors
+    /// Returns an error for a mismatched session, an invalid reservation, or a
+    /// reservation that already recorded a final publication or Native commit.
+    pub(crate) fn release_aborted(&self, session: &DirectSessionRef) -> Result<Self> {
+        self.validate()?;
+        ensure!(
+            &self.complete.session == session && self.admission.session_id == session.session_id,
+            "direct guard abort release session differs"
+        );
+        ensure!(
+            self.final_record.is_none() && !self.native_committed,
+            "direct guard published reservation cannot release as aborted"
+        );
+        let mut next = self.clone();
+        next.aborted = true;
         Ok(next)
     }
 

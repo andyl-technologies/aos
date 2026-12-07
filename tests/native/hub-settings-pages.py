@@ -38,7 +38,7 @@ INSTANCE_SUFFIXES = (
 )
 ORGANIZATION_SUFFIXES = (
     "", "projects", "projects/new", "registries", "registries/new", "caches",
-    "caches/new", "bindings", "bindings/new", "domains", "domains/new",
+    "caches/new", "setup", "bindings", "bindings/new", "domains", "domains/new",
     "network-policies", "network-policies/new", "endpoints", "endpoints/new",
     "gateways", "gateways/new", "topology-defaults", "identity-and-access",
     "members", "sso", "signing-keys", "tokens", "webhooks", "operations",
@@ -209,7 +209,7 @@ class Audit:
         canonical_paths += paths("/-/org/workflow-test", ORGANIZATION_SUFFIXES)
         canonical_paths += paths("/workflow-test/main/-/settings", REGISTRY_SUFFIXES)
         canonical_paths += paths("/-/org/workflow-test/caches/builds", CACHE_SUFFIXES)
-        self.check(len(canonical_paths) == 73, "canonical route matrix contains all 73 settings pages")
+        self.check(len(canonical_paths) == 74, "canonical route matrix contains all 74 settings pages")
         for path in canonical_paths:
             self.inspect(path)
         catalog_redirects = {

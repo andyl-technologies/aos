@@ -14,6 +14,7 @@ pub(super) fn refusal_reason(error: &anyhow::Error) -> &'static str {
         "external baseline provider effect remains unknown" => "baseline_unknown",
         "external former destination session remains active" => "destination_active",
         "direct baseline already published" => "already_published",
+        "direct guard session reservation already closed" => "reservation_closed",
         "lease not yet valid or expired under qualified uncertainty" => "lease_time",
         "unqualified or rolled-back clock" => "clock_regressed",
         "cohort is not independently configured" => "cohort_absent",

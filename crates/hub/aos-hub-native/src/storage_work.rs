@@ -767,6 +767,27 @@ impl RemoteStorageWorkClient {
         operation: StorageWorkOperation,
         now: i64,
     ) -> Result<StorageWorkPlan> {
+        self.plan_for_placement_with_operation_id(placement, binding, operation, None, now)
+    }
+
+    /// Builds one short-lived plan with an explicit cross-attempt operation id.
+    ///
+    /// Mutating operations that may be reissued after a lost reply supply a
+    /// stable `operation_id` so the Worker's per-key guard deduplicates retries
+    /// even when `plan_id` rotates.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the placement and binding differ, the binding is
+    /// unsupported, or the resulting selector is invalid.
+    pub fn plan_for_placement_with_operation_id(
+        &self,
+        placement: &SurfacePlacementRecord,
+        binding: &BindingRecord,
+        operation: StorageWorkOperation,
+        operation_id: Option<String>,
+        now: i64,
+    ) -> Result<StorageWorkPlan> {
         anyhow::ensure!(
             placement.binding_id == binding.id,
             "storage work binding differs from its placement"
@@ -812,9 +833,14 @@ impl RemoteStorageWorkClient {
         } else {
             Vec::new()
         };
+        let resolved_operation_id = operation_id.or_else(|| match &operation {
+            StorageWorkOperation::DeleteIfMatches { claim_id, .. } => Some(claim_id.clone()),
+            _ => None,
+        });
         let plan = StorageWorkPlan {
             version: 1,
             plan_id: uuid::Uuid::new_v4().simple().to_string(),
+            operation_id: resolved_operation_id,
             deployment_id: self.deployment_id.clone(),
             issued_at: now,
             expires_at: now
@@ -1001,26 +1027,9 @@ impl RemoteStorageWorkClient {
                 .body(body.clone());
             if matches!(
                 &plan.operation,
-                StorageWorkOperation::ComposeOciBlob { .. }
-                    | StorageWorkOperation::InspectMirrorPack { .. }
-                    | StorageWorkOperation::InspectMirrorMembership { .. }
-                    | StorageWorkOperation::InspectStoredGitPack { .. }
-                    | StorageWorkOperation::FilterStoredGitPackTree { .. }
+                StorageWorkOperation::InspectMirrorMembership { .. }
                     | StorageWorkOperation::InspectMirrorTreeInventory { .. }
-            ) || matches!(&plan.operation, StorageWorkOperation::MirrorTransferBatch { items }
-                    if items.iter().any(|item| matches!(item.step, aos_hub_db::mirror_work::MirrorStep::VerifyStage)))
-                || matches!(
-                    &plan.operation,
-                    StorageWorkOperation::MirrorTransfer {
-                        step: aos_hub_db::mirror_work::MirrorStep::VerifyStage,
-                        ..
-                    }
-                )
-                || matches!(
-                    &plan.operation,
-                    StorageWorkOperation::InspectSha256 { max_source_bytes, .. }
-                        if *max_source_bytes > 64 * 1024 * 1024
-                )
+            ) || long_running_storage_operation(&plan.operation)
             {
                 request = request.timeout(Duration::from_secs(10 * 60));
             }
@@ -1403,9 +1412,35 @@ pub fn validate_result_for_test(plan: &StorageWorkPlan, result: &StorageWorkResu
     validate_result(plan, result)
 }
 
-// Live acceptance is separate from pure retained-result validation. A cached
-// page retains its original short plan; a cold immutable verification has one
-// finite horizon derived from the original issue time, never from reply arrival.
+fn long_running_storage_operation(operation: &StorageWorkOperation) -> bool {
+    matches!(
+        operation,
+        StorageWorkOperation::ComposeOciBlob { .. }
+            | StorageWorkOperation::InspectMirrorPack { .. }
+            | StorageWorkOperation::InspectStoredGitPack { .. }
+            | StorageWorkOperation::FilterStoredGitPackTree { .. }
+    ) || matches!(
+        operation,
+        StorageWorkOperation::MirrorTransferBatch { items }
+            if items
+                .iter()
+                .any(|item| matches!(item.step, aos_hub_db::mirror_work::MirrorStep::VerifyStage))
+    ) || matches!(
+        operation,
+        StorageWorkOperation::MirrorTransfer {
+            step: aos_hub_db::mirror_work::MirrorStep::VerifyStage,
+            ..
+        }
+    ) || matches!(
+        operation,
+        StorageWorkOperation::InspectSha256 { max_source_bytes, .. }
+            if *max_source_bytes > 64 * 1024 * 1024
+    )
+}
+
+// Live acceptance is separate from pure retained-result validation. Every
+// storage-work operation enforces a finite acceptance horizon derived from the
+// original plan issue/expiry time on Native's clock, never from reply arrival.
 fn validate_result_acceptance_at(
     plan: &StorageWorkPlan,
     result: &StorageWorkResult,
@@ -1419,27 +1454,42 @@ fn validate_result_acceptance_at(
         anyhow::ensure!(now < plan.expires_at, "live metadata batch reply expired");
         return Ok(());
     }
-    if !matches!(
+    if matches!(
         plan.operation,
         StorageWorkOperation::InspectMirrorMembership { .. }
             | StorageWorkOperation::InspectMirrorTreeInventory { .. }
     ) {
+        if result.source_bytes == 0 {
+            plan.validate(&plan.deployment_id, now)?;
+            return Ok(());
+        }
+
+        let cutoff = plan
+            .issued_at
+            .checked_add(600)
+            .context("immutable verification cutoff overflow")?;
+        anyhow::ensure!(
+            now >= plan.issued_at && now < cutoff,
+            "immutable verification response expired or clock regressed"
+        );
         return Ok(());
     }
 
-    if result.source_bytes == 0 {
-        plan.validate(&plan.deployment_id, now)?;
+    if long_running_storage_operation(&plan.operation) {
+        plan.validate_observation_shape(&plan.deployment_id)?;
+        let cutoff = plan
+            .issued_at
+            .checked_add(600)
+            .context("long-running storage work cutoff overflow")?;
+        anyhow::ensure!(
+            now >= plan.issued_at && now < cutoff,
+            "long-running storage work reply expired or clock regressed"
+        );
         return Ok(());
     }
 
-    let cutoff = plan
-        .issued_at
-        .checked_add(600)
-        .context("immutable verification cutoff overflow")?;
-    anyhow::ensure!(
-        now >= plan.issued_at && now < cutoff,
-        "immutable verification response expired or clock regressed"
-    );
+    plan.validate(&plan.deployment_id, now)?;
+    anyhow::ensure!(now < plan.expires_at, "storage work reply expired");
     Ok(())
 }
 
@@ -3761,13 +3811,22 @@ async fn write_hybrid_probe(
     bytes: &[u8],
 ) -> Result<()> {
     anyhow::ensure!(bytes.len() <= 4 * 1024, "hybrid probe body is too large");
-    let plan = work.plan_for_placement(
+    let mut hasher = sha2::Sha256::new();
+    hasher.update(b"aos-hybrid-probe-put-v1\0");
+    hasher.update(placement.id.to_be_bytes());
+    hasher.update(binding.id.to_be_bytes());
+    hasher.update(path.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(bytes);
+    let operation_id = format!("probe-put:{}", hex::encode(hasher.finalize()));
+    let plan = work.plan_for_placement_with_operation_id(
         placement,
         binding,
         StorageWorkOperation::PutProbe {
             path: path.into(),
             content_base64: base64::engine::general_purpose::STANDARD.encode(bytes),
         },
+        Some(operation_id),
         aos_hub_model::clock::now_unix_secs(),
     )?;
     let result = work.execute(&plan).await?;
@@ -3812,6 +3871,7 @@ mod tests {
         let plan = StorageWorkPlan {
             version: 1,
             plan_id: "a".repeat(32),
+            operation_id: None,
             deployment_id: "deployment-1".into(),
             issued_at,
             expires_at: issued_at + 30,
@@ -3919,6 +3979,7 @@ mod tests {
         let mut plan = StorageWorkPlan {
             version: 1,
             plan_id: "a".repeat(32),
+            operation_id: None,
             deployment_id: "deployment-1".into(),
             issued_at,
             expires_at: issued_at + 30,
@@ -4178,6 +4239,7 @@ mod tests {
         let plan = StorageWorkPlan {
             version: 1,
             plan_id: "b".repeat(32),
+            operation_id: None,
             deployment_id: "deployment-1".into(),
             issued_at: 100,
             expires_at: 130,
@@ -4323,6 +4385,7 @@ mod tests {
         let plan = StorageWorkPlan {
             version: 1,
             plan_id: "a".repeat(32),
+            operation_id: None,
             deployment_id: "deployment-1".into(),
             issued_at: 100,
             expires_at: 130,
@@ -4384,6 +4447,7 @@ mod tests {
         let plan = StorageWorkPlan {
             version: 1,
             plan_id: "a".repeat(32),
+            operation_id: None,
             deployment_id: "deployment-1".into(),
             issued_at: 100,
             expires_at: 130,
@@ -4432,6 +4496,7 @@ mod tests {
         let plan = StorageWorkPlan {
             version: 1,
             plan_id: "a".repeat(32),
+            operation_id: None,
             deployment_id: "deployment-1".into(),
             issued_at: 100,
             expires_at: 130,
@@ -4501,6 +4566,7 @@ mod tests {
         let plan = StorageWorkPlan {
             version: 1,
             plan_id: "a".repeat(32),
+            operation_id: None,
             deployment_id: "deployment-1".into(),
             issued_at: 100,
             expires_at: 130,
@@ -4558,6 +4624,7 @@ mod tests {
         let plan = StorageWorkPlan {
             version: 1,
             plan_id: "a".repeat(32),
+            operation_id: None,
             deployment_id: "deployment-1".into(),
             issued_at: 100,
             expires_at: 130,
@@ -4617,6 +4684,7 @@ mod tests {
         let plan = StorageWorkPlan {
             version: 1,
             plan_id: "a".repeat(32),
+            operation_id: None,
             deployment_id: "deployment-1".into(),
             issued_at: 100,
             expires_at: 130,
@@ -4668,6 +4736,7 @@ mod tests {
         let plan = StorageWorkPlan {
             version: 1,
             plan_id: "a".repeat(32),
+            operation_id: None,
             deployment_id: "deployment-1".into(),
             issued_at: 100,
             expires_at: 130,
@@ -4721,6 +4790,7 @@ mod tests {
         let plan = StorageWorkPlan {
             version: 1,
             plan_id: "a".repeat(32),
+            operation_id: None,
             deployment_id: "deployment-1".into(),
             issued_at: 100,
             expires_at: 130,

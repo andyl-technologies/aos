@@ -102,6 +102,8 @@ pub(super) struct SurfaceCredentials {
     pub(super) token: Option<String>,
     /// Static-origin transport credentials.
     pub(super) auth: aos_nix_cache::backend::AuthOptions,
+    /// Optional Hub direct-upload policy/journal overrides.
+    pub(super) direct_upload: crate::cli::DirectUploadArgs,
 }
 
 /// One Ed25519 signer key with its pinned provider identity.
@@ -317,6 +319,7 @@ pub(super) async fn surface_client(
             planned.clone(),
             registry,
             credentials.token,
+            credentials.direct_upload,
         )?)),
         SurfaceKind::Static => Ok(Box::new(
             static_::StaticSurface::connect(planned.clone(), registry, &credentials.auth, signers)

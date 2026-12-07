@@ -761,6 +761,14 @@ enum HubTopologyMethod {
     UpdateServiceAccount,
     PlanDeleteServiceAccount,
     DeleteServiceAccount,
+    /// Selects paginated direct membership listing at one authorization scope.
+    ListMemberships,
+    /// Selects reading one physical storage-authority projection.
+    GetStorageAuthority,
+    /// Selects planning a physical storage-authority decision.
+    PlanStorageAuthorityDecision,
+    /// Selects applying a reviewed physical storage-authority decision plan.
+    StorageAuthorityDecision,
     GetMembership,
     PlanSetMembership,
     SetMembership,
@@ -1349,6 +1357,14 @@ impl HubTopologyMethod {
             UpdateServiceAccount => "aos.hub.v1.IdentityService/UpdateServiceAccount",
             PlanDeleteServiceAccount => "aos.hub.v1.IdentityService/PlanDeleteServiceAccount",
             DeleteServiceAccount => "aos.hub.v1.IdentityService/DeleteServiceAccount",
+            ListMemberships => "aos.hub.v1.IdentityService/ListMemberships",
+            GetStorageAuthority => "aos.hub.v1.StorageAuthorityService/GetAuthority",
+            PlanStorageAuthorityDecision => {
+                "aos.hub.v1.StorageAuthorityService/PlanStorageAuthorityDecision"
+            }
+            StorageAuthorityDecision => {
+                "aos.hub.v1.StorageAuthorityService/StorageAuthorityDecision"
+            }
             GetMembership => "aos.hub.v1.IdentityService/GetMembership",
             PlanSetMembership => "aos.hub.v1.IdentityService/PlanSetMembership",
             SetMembership => "aos.hub.v1.IdentityService/SetMembership",
@@ -1885,6 +1901,10 @@ pub mod hub_rpc {
         UpdateServiceAccount: ApplyTopologyPlanRequest => ServiceAccountResponse;
         PlanDeleteServiceAccount: PlanDeleteServiceAccountRequest => TopologyPlanResponse;
         DeleteServiceAccount: ApplyTopologyPlanRequest => DeleteTopologyResourceResponse;
+        ListMemberships: ListMembershipsRequest => ListMembershipsResponse;
+        GetStorageAuthority: GetStorageAuthorityRequest => StorageAuthorityProjection;
+        PlanStorageAuthorityDecision: PlanStorageAuthorityDecisionRequest => TopologyPlanResponse;
+        StorageAuthorityDecision: ApplyStorageAuthorityDecisionRequest => StorageAuthorityDecisionResponse;
         GetMembership: GetMembershipRequest => MembershipResponse;
         PlanSetMembership: PlanSetMembershipRequest => TopologyPlanResponse;
         SetMembership: ApplyTopologyPlanRequest => MembershipResponse;

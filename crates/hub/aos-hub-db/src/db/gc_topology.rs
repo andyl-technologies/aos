@@ -2775,6 +2775,52 @@ impl Database {
         ])
     }
 
+    /// Builds quota and slot release statements for background reaping of an
+    /// abandoned direct cache upload, including tickets left in `completing`.
+    ///
+    /// The caller must fence the owning `direct_upload_sessions` or
+    /// `native_direct_uploads` row in the same checked batch.
+    pub(crate) fn reap_cache_write_ticket_statements(
+        ticket_id: &str,
+        expected_version: i64,
+        now: i64,
+    ) -> Vec<CheckedStatement> {
+        vec![
+            Statement::new(
+                "UPDATE org_usage
+                     SET used_bytes = CASE
+                           WHEN used_bytes - (SELECT quota_delta_bytes
+                             FROM cache_write_tickets WHERE ticket_id = ?1) < 0
+                           THEN 0 ELSE used_bytes - (SELECT quota_delta_bytes
+                             FROM cache_write_tickets WHERE ticket_id = ?1) END,
+                         object_count = CASE
+                           WHEN object_count - (SELECT quota_delta_objects
+                             FROM cache_write_tickets WHERE ticket_id = ?1) < 0
+                           THEN 0 ELSE object_count - (SELECT quota_delta_objects
+                             FROM cache_write_tickets WHERE ticket_id = ?1) END,
+                         updated_at = ?3
+                     WHERE org_id = (SELECT quota_org_id FROM cache_write_tickets
+                       WHERE ticket_id = ?1 AND resource_version = ?2
+                         AND state IN ('observing', 'active', 'completing')
+                         AND quota_state = 'reserved')",
+                vals![ticket_id, expected_version, now],
+            )
+            .unchecked(),
+            Statement::new(
+                "UPDATE cache_write_tickets SET state = 'aborted',
+                   quota_state = CASE WHEN quota_state IN ('pending', 'reserved')
+                     THEN 'released' ELSE quota_state END,
+                   active_cache_slot = NULL, finished_at = ?3,
+                   resource_version = resource_version + 1
+                 WHERE ticket_id = ?1 AND resource_version = ?2
+                   AND state IN ('observing', 'active', 'completing')
+                   AND active_cache_slot = 1",
+                vals![ticket_id, expected_version, now],
+            )
+            .expecting(1),
+        ]
+    }
+
     async fn cache_gc_generation_topology_digest(
         &self,
         cache_id: i64,
@@ -4159,6 +4205,18 @@ impl Database {
         completed_at: i64,
     ) -> Result<()> {
         validate_stable_key(generation_id, "cache GC generation id")?;
+        let Some(row) = self
+            .backend
+            .query_opt(
+                "SELECT cutoff_at FROM cache_gc_generations
+                 WHERE cache_id = ?1 AND generation_id = ?2",
+                &vals![cache_id, generation_id],
+            )
+            .await?
+        else {
+            bail!("cache GC generation not found");
+        };
+        let cutoff_at: i64 = row.get(0)?;
         let statements = vec![
             Statement::new(
                 format!(
@@ -4175,6 +4233,7 @@ impl Database {
                      WHERE cache_id = ?1 AND generation_id = ?2),
                    completed_at = ?3
                  WHERE cache_id = ?1 AND generation_id = ?2 AND state = 'building'
+                   AND cutoff_at = ?4
                    AND EXISTS (SELECT 1 FROM cache_gc_state state
                      JOIN cache_gc_policies policy ON policy.cache_id = state.cache_id
                      WHERE state.cache_id = ?1
@@ -4290,10 +4349,10 @@ impl Database {
                      WHERE mark.cache_id = ?1 AND mark.generation_id = ?2
                        AND (referenced.id IS NULL
                          OR referenced_mark.cache_object_id IS NULL))",
-                    staged_seeds = staged_cache_seeds("?1", "cache_gc_generations.cutoff_at"),
-                    staged_closure = staged_store_closure("?1", "cache_gc_generations.cutoff_at"),
+                    staged_seeds = staged_cache_seeds("?1", "?4"),
+                    staged_closure = staged_store_closure("?1", "?4"),
                 ),
-                vals![cache_id, generation_id, completed_at],
+                vals![cache_id, generation_id, completed_at, cutoff_at],
             )
             .expecting(1),
             Statement::new(
@@ -5260,6 +5319,215 @@ impl Database {
         self.backend.checked_batch(&statements).await
     }
 
+    /// Stages one placement observation idempotently under a building generation.
+    ///
+    /// If the `(cache_id, generation, placement_id, object_key)` observation
+    /// was already staged earlier in the same building generation (for instance
+    /// across bounded rescan invocations), this verifies that the persisted
+    /// observation matches the exact supplied evidence instead of failing on
+    /// duplicate insert.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for malformed state, missing/cross-cache resources, a
+    /// conflicting prior observation, a non-building generation, or database
+    /// failure.
+    pub async fn stage_cache_object_presence_idempotent(
+        &self,
+        owner_token: &str,
+        input: &CacheObjectPresenceObservation,
+    ) -> Result<()> {
+        validate_stable_key(owner_token, "cache inventory owner token")?;
+        if !matches!(
+            input.state.as_str(),
+            "present" | "copying" | "missing" | "corrupt" | "deleting"
+        ) || input.cache_id <= 0
+            || input.object_key.is_empty()
+            || input.object_key.len() > 512
+            || input.placement_id <= 0
+            || input.inventory_generation <= 0
+            || input.observed_size.is_some_and(|size| size < 0)
+        {
+            bail!("cache presence observation is malformed");
+        }
+        if input.state == "present"
+            && (input.observed_hash.is_none() || input.observed_size.is_none())
+        {
+            bail!("present cache objects require an observed hash and size");
+        }
+        validate_optional_provider_version(input.provider_version.as_deref())?;
+        let statements = vec![
+            Statement::new(
+                "UPDATE cache_inventory_placement_scans
+                 SET selected_at = selected_at
+                 WHERE cache_id = ?1 AND generation = ?2 AND placement_id = ?3
+                   AND completed_at IS NULL
+                   AND EXISTS (SELECT 1 FROM cache_inventory_generations inventory
+                     WHERE inventory.cache_id = ?1 AND inventory.generation = ?2
+                       AND inventory.state = 'building' AND inventory.owner_token = ?4)",
+                vals![
+                    input.cache_id,
+                    input.inventory_generation,
+                    input.placement_id,
+                    owner_token
+                ],
+            )
+            .expecting(1),
+            Statement::new(
+                "INSERT INTO cache_inventory_object_observations
+                 (object_key, cache_id, generation, placement_id,
+                  state, observed_hash, observed_size, etag, observed_at, provider_version)
+                 SELECT staged.object_key, ?3, ?4, placement.id, ?5, ?6, ?7, ?8, ?9, ?11
+                 FROM cache_inventory_staged_surface_objects staged
+                 JOIN surface_placements placement ON placement.id = ?2
+                 JOIN cache_inventory_generations inventory
+                   ON inventory.cache_id = ?3 AND inventory.generation = ?4
+                 JOIN cache_inventory_placement_scans scan
+                   ON scan.cache_id = inventory.cache_id
+                  AND scan.generation = inventory.generation
+                  AND scan.placement_id = placement.id
+                 WHERE staged.object_key = ?1 AND staged.cache_id = ?3
+                   AND staged.generation = ?4 AND staged.placement_id = ?2
+                   AND placement.cache_id = ?3 AND inventory.state = 'building'
+                   AND inventory.owner_token = ?10
+                   AND scan.completed_at IS NULL
+                   AND scan.placement_resource_version = placement.resource_version
+                   AND (?5 <> 'present' OR (staged.content_hash = ?6
+                     AND staged.size = ?7))
+                 ON CONFLICT(cache_id, generation, placement_id, object_key) DO NOTHING",
+                vals![
+                    input.object_key,
+                    input.placement_id,
+                    input.cache_id,
+                    input.inventory_generation,
+                    input.state,
+                    input.observed_hash,
+                    input.observed_size,
+                    input.etag,
+                    input.observed_at,
+                    owner_token,
+                    input.provider_version
+                ],
+            )
+            .unchecked(),
+            Statement::new(
+                "UPDATE cache_inventory_object_observations
+                 SET state = state
+                 WHERE cache_id = ?1 AND generation = ?2 AND placement_id = ?3
+                   AND object_key = ?4 AND state = ?5
+                   AND (observed_hash = ?6
+                     OR (observed_hash IS NULL AND CAST(?6 AS VARCHAR) IS NULL))
+                   AND (observed_size = ?7
+                     OR (observed_size IS NULL AND CAST(?7 AS BIGINT) IS NULL))
+                   AND (etag = ?8
+                     OR (etag IS NULL AND CAST(?8 AS VARCHAR) IS NULL))
+                   AND (provider_version = ?9
+                     OR (provider_version IS NULL AND CAST(?9 AS VARCHAR) IS NULL))",
+                vals![
+                    input.cache_id,
+                    input.inventory_generation,
+                    input.placement_id,
+                    input.object_key,
+                    input.state,
+                    input.observed_hash,
+                    input.observed_size,
+                    input.etag,
+                    input.provider_version
+                ],
+            )
+            .expecting(1),
+        ];
+        self.backend.checked_batch(&statements).await
+    }
+
+    /// Returns whether a cache inventory generation is still building for `owner_token`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for a malformed owner token or database failure.
+    pub async fn cache_inventory_generation_building_owned(
+        &self,
+        cache_id: i64,
+        generation: i64,
+        owner_token: &str,
+    ) -> Result<bool> {
+        validate_stable_key(owner_token, "cache inventory owner token")?;
+        if cache_id <= 0 || generation <= 0 {
+            bail!("cache inventory generation selector is invalid");
+        }
+        Ok(self
+            .backend
+            .query_opt(
+                "SELECT 1 FROM cache_inventory_generations
+                 WHERE cache_id = ?1 AND generation = ?2
+                   AND state = 'building' AND owner_token = ?3",
+                &vals![cache_id, generation, owner_token],
+            )
+            .await?
+            .is_some())
+    }
+
+    /// Reads one keyset-ordered page of listed objects staged for a building generation.
+    ///
+    /// Bounded rescan finalization uses this to compute each placement's exact
+    /// deterministic manifest digest and object count without retaining the
+    /// entire keyset across invocations.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for invalid bounds, malformed persisted rows, or
+    /// database failure.
+    pub async fn list_cache_inventory_listed_objects_page(
+        &self,
+        cache_id: i64,
+        generation: i64,
+        placement_id: i64,
+        owner_token: &str,
+        after_key: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<CacheInventoryListedObject>> {
+        validate_stable_key(owner_token, "cache inventory owner token")?;
+        if cache_id <= 0 || generation <= 0 || placement_id <= 0 || limit == 0 || limit > 1_000 {
+            bail!("cache inventory listed-object page selector is invalid");
+        }
+        let rows = self
+            .backend
+            .query(
+                "SELECT listed.object_key, listed.observed_sha256, listed.observed_size,
+                        listed.etag, listed.provider_version
+                 FROM cache_inventory_listed_objects listed
+                 JOIN cache_inventory_generations inventory
+                   ON inventory.cache_id = listed.cache_id
+                  AND inventory.generation = listed.generation
+                 WHERE listed.cache_id = ?1 AND listed.generation = ?2
+                   AND listed.placement_id = ?3
+                   AND inventory.state = 'building' AND inventory.owner_token = ?4
+                   AND (CAST(?5 AS VARCHAR) IS NULL OR listed.object_key > ?5)
+                 ORDER BY listed.object_key
+                 LIMIT ?6",
+                &vals![
+                    cache_id,
+                    generation,
+                    placement_id,
+                    owner_token,
+                    after_key,
+                    i64::try_from(limit)?
+                ],
+            )
+            .await?;
+        rows.iter()
+            .map(|row| {
+                Ok(CacheInventoryListedObject {
+                    object_key: row.get(0)?,
+                    observed_sha256: row.get(1)?,
+                    observed_size: row.get(2)?,
+                    etag: row.get(3)?,
+                    provider_version: row.get(4)?,
+                })
+            })
+            .collect()
+    }
+
     /// Begins the next cache-wide inventory generation under epoch CAS.
     ///
     /// # Errors
@@ -5909,11 +6177,17 @@ impl Database {
         Ok((row.get(0)?, row.get(1)?, row.get(2)?))
     }
 
-    /// Publishes one complete cache-wide inventory and advances the GC epoch.
+    /// Publishes one complete cache-wide inventory and advances the GC epoch
+    /// only when the observed graph, physical presence, write-ticket coverage,
+    /// or placement scan set changed.
     ///
     /// Every placement selected when the generation began must complete its
     /// own manifest. Placement manifests may differ for sharded caches; the
     /// supplied digest identifies the deterministic cache-wide aggregate.
+    /// Superseded published `cache_inventory_*` staging rows (generations
+    /// `< generation` with `state = 'published'`) are pruned in foreign-key
+    /// order while preserving any generation row still pinned by live foreign
+    /// keys.
     ///
     /// # Errors
     ///
@@ -5935,9 +6209,21 @@ impl Database {
         if generation <= 0 || expected_epoch < 0 || content_digest.is_empty() {
             bail!("cache inventory generation, epoch, or digest is invalid");
         }
-        let statements = vec![
-            Statement::new(
-                "UPDATE cache_inventory_generations
+        let state = self
+            .cache_gc_topology_state(cache_id)
+            .await?
+            .context("cache GC topology is not initialized")?;
+        let has_changes = self
+            .cache_inventory_publication_has_changes(
+                cache_id,
+                generation,
+                owner_token,
+                state.inventory_generation,
+            )
+            .await?;
+
+        let mut statements = vec![Statement::new(
+            "UPDATE cache_inventory_generations
                  SET state = 'published', content_digest = ?3, published_at = ?4
                  WHERE cache_id = ?1 AND generation = ?2 AND state = 'building'
                    AND owner_token = ?5
@@ -6073,231 +6359,457 @@ impl Database {
                          FROM cache_inventory_placement_scans scan
                          WHERE scan.cache_id = ?1 AND scan.generation = ?2
                            AND scan.placement_id = placement.id))",
-                vals![cache_id, generation, content_digest, published_at, owner_token],
-            )
-            .expecting(1),
-            Statement::new(
-                "INSERT INTO surface_objects
-                   (cache_id, object_key, object_kind, partition_key,
-                    content_hash, size, lifecycle_state, created_at, updated_at)
-                 SELECT staged.cache_id, staged.object_key, 'immutable',
-                        staged.partition_key, staged.content_hash, staged.size,
-                        'active', ?3, ?3
-                 FROM cache_inventory_staged_surface_objects staged
-                 WHERE staged.cache_id = ?1 AND staged.generation = ?2
-                   AND staged.placement_id = (SELECT MIN(canonical.placement_id)
-                     FROM cache_inventory_staged_surface_objects canonical
-                     WHERE canonical.cache_id = staged.cache_id
-                       AND canonical.generation = staged.generation
-                       AND canonical.object_key = staged.object_key)
-                   AND NOT EXISTS (SELECT 1 FROM surface_objects object
-                     WHERE object.cache_id = staged.cache_id
-                       AND object.object_key = staged.object_key)",
-                vals![cache_id, generation, published_at],
-            )
-            .unchecked(),
-            Statement::new(
-                "INSERT INTO cache_nar_objects
-                   (cache_id, nar_surface_object_id, nar_hash, nar_size,
-                    file_hash, file_size, compression, resource_version)
-                 SELECT candidate.cache_id, nar.id,
-                        candidate.nar_hash, candidate.nar_size,
-                        candidate.file_hash, candidate.file_size,
-                        candidate.compression, 1
-                 FROM cache_inventory_narinfo_candidates candidate
-                 JOIN surface_objects nar
-                   ON nar.cache_id = candidate.cache_id
-                  AND nar.object_key = candidate.nar_object_key
-                 WHERE candidate.cache_id = ?1 AND candidate.generation = ?2
-                   AND candidate.placement_id = (SELECT MIN(canonical.placement_id)
-                     FROM cache_inventory_narinfo_candidates canonical
-                     WHERE canonical.cache_id = candidate.cache_id
-                       AND canonical.generation = candidate.generation
-                       AND canonical.store_hash = candidate.store_hash)
-                 ON CONFLICT(cache_id, nar_surface_object_id) DO NOTHING",
-                vals![cache_id, generation],
-            )
-            .unchecked(),
-            Statement::new(
-                "UPDATE surface_objects
-                 SET lifecycle_state = 'active', tombstoned_at = NULL,
-                     updated_at = ?3, resource_version = resource_version + 1
-                 WHERE cache_id = ?1 AND lifecycle_state = 'tombstoned'
-                   AND object_key IN (
-                     SELECT narinfo_object_key
-                     FROM cache_inventory_narinfo_candidates
-                     WHERE cache_id = ?1 AND generation = ?2
-                     UNION
-                     SELECT nar_object_key
-                     FROM cache_inventory_narinfo_candidates
-                     WHERE cache_id = ?1 AND generation = ?2)",
-                vals![cache_id, generation, published_at],
-            )
-            .unchecked(),
-            Statement::new(
-                "UPDATE cache_objects
-                 SET lifecycle_state = 'active', tombstoned_at = NULL,
-                     unreferenced_since = NULL,
-                     published_at = ?3,
-                     resource_version = resource_version + 1
-                 WHERE cache_id = ?1 AND lifecycle_state = 'tombstoned'
-                   AND EXISTS (SELECT 1
+            vals![cache_id, generation, content_digest, published_at, owner_token],
+        )
+        .expecting(1)];
+
+        if has_changes {
+            statements.extend([
+                Statement::new(
+                    "INSERT INTO surface_objects
+                       (cache_id, object_key, object_kind, partition_key,
+                        content_hash, size, lifecycle_state, created_at, updated_at)
+                     SELECT staged.cache_id, staged.object_key, 'immutable',
+                            staged.partition_key, staged.content_hash, staged.size,
+                            'active', ?3, ?3
+                     FROM cache_inventory_staged_surface_objects staged
+                     WHERE staged.cache_id = ?1 AND staged.generation = ?2
+                       AND staged.placement_id = (SELECT MIN(canonical.placement_id)
+                         FROM cache_inventory_staged_surface_objects canonical
+                         WHERE canonical.cache_id = staged.cache_id
+                           AND canonical.generation = staged.generation
+                           AND canonical.object_key = staged.object_key)
+                       AND NOT EXISTS (SELECT 1 FROM surface_objects object
+                         WHERE object.cache_id = staged.cache_id
+                           AND object.object_key = staged.object_key)",
+                    vals![cache_id, generation, published_at],
+                )
+                .unchecked(),
+                Statement::new(
+                    "INSERT INTO cache_nar_objects
+                       (cache_id, nar_surface_object_id, nar_hash, nar_size,
+                        file_hash, file_size, compression, resource_version)
+                     SELECT candidate.cache_id, nar.id,
+                            candidate.nar_hash, candidate.nar_size,
+                            candidate.file_hash, candidate.file_size,
+                            candidate.compression, 1
                      FROM cache_inventory_narinfo_candidates candidate
+                     JOIN surface_objects nar
+                       ON nar.cache_id = candidate.cache_id
+                      AND nar.object_key = candidate.nar_object_key
                      WHERE candidate.cache_id = ?1 AND candidate.generation = ?2
-                       AND candidate.store_hash = cache_objects.store_hash
                        AND candidate.placement_id = (SELECT MIN(canonical.placement_id)
                          FROM cache_inventory_narinfo_candidates canonical
                          WHERE canonical.cache_id = candidate.cache_id
                            AND canonical.generation = candidate.generation
-                           AND canonical.store_hash = candidate.store_hash))",
-                vals![cache_id, generation, published_at],
-            )
-            .unchecked(),
-            Statement::new(
-                "INSERT INTO cache_objects
-                   (id, cache_id, store_hash, store_name,
-                    narinfo_surface_object_id, nar_surface_object_id,
-                    nar_hash, nar_size, file_hash, file_size, compression,
-                    deriver, signature, content_address, reference_count,
-                    lifecycle_state, published_at, resource_version)
-                 SELECT narinfo.id, candidate.cache_id,
-                        candidate.store_hash, candidate.store_name,
-                        narinfo.id, nar.id,
-                        candidate.nar_hash, candidate.nar_size,
-                        candidate.file_hash, candidate.file_size, candidate.compression,
-                        candidate.deriver, candidate.signature, candidate.content_address,
-                        (SELECT COUNT(*) FROM cache_inventory_candidate_references reference
-                         WHERE reference.cache_id = candidate.cache_id
-                           AND reference.generation = candidate.generation
-                           AND reference.store_hash = candidate.store_hash
-                           AND reference.placement_id = candidate.placement_id),
-                        'active', candidate.published_at, 1
-                 FROM cache_inventory_narinfo_candidates candidate
-                 JOIN surface_objects narinfo
-                   ON narinfo.cache_id = candidate.cache_id
-                  AND narinfo.object_key = candidate.narinfo_object_key
-                 JOIN surface_objects nar
-                   ON nar.cache_id = candidate.cache_id
-                  AND nar.object_key = candidate.nar_object_key
-                 WHERE candidate.cache_id = ?1 AND candidate.generation = ?2
-                   AND candidate.placement_id = (SELECT MIN(canonical.placement_id)
-                     FROM cache_inventory_narinfo_candidates canonical
-                     WHERE canonical.cache_id = candidate.cache_id
-                       AND canonical.generation = candidate.generation
-                       AND canonical.store_hash = candidate.store_hash)
-                   AND NOT EXISTS (SELECT 1 FROM cache_objects object
-                     WHERE object.cache_id = candidate.cache_id
-                       AND object.store_hash = candidate.store_hash)",
-                vals![cache_id, generation],
-            )
-            .unchecked(),
-            Statement::new(
-                "INSERT INTO cache_object_references
-                   (cache_id, cache_object_id, referenced_store_hash,
-                    referenced_cache_object_id)
-                 SELECT reference.cache_id, object.id,
-                        reference.referenced_store_hash, target.id
-                 FROM cache_inventory_candidate_references reference
-                 JOIN cache_inventory_narinfo_candidates candidate
-                   ON candidate.cache_id = reference.cache_id
-                  AND candidate.generation = reference.generation
-                  AND candidate.store_hash = reference.store_hash
-                  AND candidate.placement_id = reference.placement_id
-                 JOIN cache_objects object
-                   ON object.cache_id = reference.cache_id
-                  AND object.store_hash = reference.store_hash
-                 LEFT JOIN cache_objects target
-                   ON target.cache_id = reference.cache_id
-                  AND target.store_hash = reference.referenced_store_hash
-                  AND target.lifecycle_state = 'active'
-                 WHERE reference.cache_id = ?1 AND reference.generation = ?2
-                   AND reference.placement_id = (SELECT MIN(canonical.placement_id)
-                     FROM cache_inventory_narinfo_candidates canonical
-                     WHERE canonical.cache_id = reference.cache_id
-                       AND canonical.generation = reference.generation
-                       AND canonical.store_hash = reference.store_hash)
-                 ON CONFLICT(cache_id, cache_object_id, referenced_store_hash) DO NOTHING",
-                vals![cache_id, generation],
-            )
-            .unchecked(),
-            Statement::new(
-                "UPDATE cache_object_references
-                 SET referenced_cache_object_id = (SELECT target.id
-                   FROM cache_objects target
-                   WHERE target.cache_id = cache_object_references.cache_id
-                     AND target.store_hash = cache_object_references.referenced_store_hash
-                     AND target.lifecycle_state = 'active')
-                 WHERE cache_id = ?1 AND referenced_cache_object_id IS NULL
-                   AND EXISTS (SELECT 1 FROM cache_objects target
-                     WHERE target.cache_id = cache_object_references.cache_id
-                       AND target.store_hash = cache_object_references.referenced_store_hash
-                       AND target.lifecycle_state = 'active')",
-                vals![cache_id],
-            )
-            .unchecked(),
-            Statement::new(
-                "DELETE FROM object_placements
-                 WHERE cache_id = ?1
-                   AND placement_id IN (SELECT placement_id
-                     FROM cache_inventory_placement_scans
-                     WHERE cache_id = ?1 AND generation = ?2)",
-                vals![cache_id, generation],
-            )
-            .unchecked(),
-            Statement::new(
-                "INSERT INTO object_placements
-                 (surface_object_id, cache_id, registry_id, placement_id,
-                  state, observed_hash, observed_size, etag,
-                  observed_inventory_generation, observed_at,
-                  catalog_object_resource_version, provider_version)
-                 SELECT object.id, observation.cache_id,
-                        NULL, observation.placement_id, observation.state,
-                        observation.observed_hash, observation.observed_size,
-                        observation.etag, observation.generation,
-                        observation.observed_at, object.resource_version, observation.provider_version
-                 FROM cache_inventory_object_observations observation
-                 JOIN surface_objects object
-                   ON object.cache_id = observation.cache_id
-                  AND object.object_key = observation.object_key
-                 WHERE observation.cache_id = ?1
-                   AND observation.generation = ?2",
-                vals![cache_id, generation],
-            )
-            .unchecked(),
-            Statement::new(
-                "UPDATE cache_write_tickets
-                 SET covered_inventory_generation = ?2,
-                     resource_version = resource_version + 1
-                 WHERE cache_id = ?1 AND state = 'completed'
-                   AND covered_inventory_generation IS NULL
-                   AND finished_at <= (SELECT created_at
-                     FROM cache_inventory_generations
-                     WHERE cache_id = ?1 AND generation = ?2
-                       AND state = 'published')",
-                vals![cache_id, generation],
-            )
-            .unchecked(),
-            epoch_update_statement(
-                cache_id,
-                expected_epoch,
-                mutation_id,
-                &format!(
-                    "inventory_generation = {generation}, object_graph_generation = object_graph_generation + 1"
+                           AND canonical.store_hash = candidate.store_hash)
+                     ON CONFLICT(cache_id, nar_surface_object_id) DO NOTHING",
+                    vals![cache_id, generation],
+                )
+                .unchecked(),
+                Statement::new(
+                    "UPDATE surface_objects
+                     SET lifecycle_state = 'active', tombstoned_at = NULL,
+                         updated_at = ?3, resource_version = resource_version + 1
+                     WHERE cache_id = ?1 AND lifecycle_state = 'tombstoned'
+                       AND object_key IN (
+                         SELECT narinfo_object_key
+                         FROM cache_inventory_narinfo_candidates
+                         WHERE cache_id = ?1 AND generation = ?2
+                         UNION
+                         SELECT nar_object_key
+                         FROM cache_inventory_narinfo_candidates
+                         WHERE cache_id = ?1 AND generation = ?2)",
+                    vals![cache_id, generation, published_at],
+                )
+                .unchecked(),
+                Statement::new(
+                    "UPDATE cache_objects
+                     SET lifecycle_state = 'active', tombstoned_at = NULL,
+                         unreferenced_since = NULL,
+                         published_at = ?3,
+                         resource_version = resource_version + 1
+                     WHERE cache_id = ?1 AND lifecycle_state = 'tombstoned'
+                       AND EXISTS (SELECT 1
+                         FROM cache_inventory_narinfo_candidates candidate
+                         WHERE candidate.cache_id = ?1 AND candidate.generation = ?2
+                           AND candidate.store_hash = cache_objects.store_hash
+                           AND candidate.placement_id = (SELECT MIN(canonical.placement_id)
+                             FROM cache_inventory_narinfo_candidates canonical
+                             WHERE canonical.cache_id = candidate.cache_id
+                               AND canonical.generation = candidate.generation
+                               AND canonical.store_hash = candidate.store_hash))",
+                    vals![cache_id, generation, published_at],
+                )
+                .unchecked(),
+                Statement::new(
+                    "INSERT INTO cache_objects
+                       (id, cache_id, store_hash, store_name,
+                        narinfo_surface_object_id, nar_surface_object_id,
+                        nar_hash, nar_size, file_hash, file_size, compression,
+                        deriver, signature, content_address, reference_count,
+                        lifecycle_state, published_at, resource_version)
+                     SELECT narinfo.id, candidate.cache_id,
+                            candidate.store_hash, candidate.store_name,
+                            narinfo.id, nar.id,
+                            candidate.nar_hash, candidate.nar_size,
+                            candidate.file_hash, candidate.file_size, candidate.compression,
+                            candidate.deriver, candidate.signature, candidate.content_address,
+                            (SELECT COUNT(*) FROM cache_inventory_candidate_references reference
+                             WHERE reference.cache_id = candidate.cache_id
+                               AND reference.generation = candidate.generation
+                               AND reference.store_hash = candidate.store_hash
+                               AND reference.placement_id = candidate.placement_id),
+                            'active', candidate.published_at, 1
+                     FROM cache_inventory_narinfo_candidates candidate
+                     JOIN surface_objects narinfo
+                       ON narinfo.cache_id = candidate.cache_id
+                      AND narinfo.object_key = candidate.narinfo_object_key
+                     JOIN surface_objects nar
+                       ON nar.cache_id = candidate.cache_id
+                      AND nar.object_key = candidate.nar_object_key
+                     WHERE candidate.cache_id = ?1 AND candidate.generation = ?2
+                       AND candidate.placement_id = (SELECT MIN(canonical.placement_id)
+                         FROM cache_inventory_narinfo_candidates canonical
+                         WHERE canonical.cache_id = candidate.cache_id
+                           AND canonical.generation = candidate.generation
+                           AND canonical.store_hash = candidate.store_hash)
+                       AND NOT EXISTS (SELECT 1 FROM cache_objects object
+                         WHERE object.cache_id = candidate.cache_id
+                           AND object.store_hash = candidate.store_hash)",
+                    vals![cache_id, generation],
+                )
+                .unchecked(),
+                Statement::new(
+                    "INSERT INTO cache_object_references
+                       (cache_id, cache_object_id, referenced_store_hash,
+                        referenced_cache_object_id)
+                     SELECT reference.cache_id, object.id,
+                            reference.referenced_store_hash, target.id
+                     FROM cache_inventory_candidate_references reference
+                     JOIN cache_inventory_narinfo_candidates candidate
+                       ON candidate.cache_id = reference.cache_id
+                      AND candidate.generation = reference.generation
+                      AND candidate.store_hash = reference.store_hash
+                      AND candidate.placement_id = reference.placement_id
+                     JOIN cache_objects object
+                       ON object.cache_id = reference.cache_id
+                      AND object.store_hash = reference.store_hash
+                     LEFT JOIN cache_objects target
+                       ON target.cache_id = reference.cache_id
+                      AND target.store_hash = reference.referenced_store_hash
+                      AND target.lifecycle_state = 'active'
+                     WHERE reference.cache_id = ?1 AND reference.generation = ?2
+                       AND reference.placement_id = (SELECT MIN(canonical.placement_id)
+                         FROM cache_inventory_narinfo_candidates canonical
+                         WHERE canonical.cache_id = reference.cache_id
+                           AND canonical.generation = reference.generation
+                           AND canonical.store_hash = reference.store_hash)
+                     ON CONFLICT(cache_id, cache_object_id, referenced_store_hash) DO NOTHING",
+                    vals![cache_id, generation],
+                )
+                .unchecked(),
+                Statement::new(
+                    "UPDATE cache_object_references
+                     SET referenced_cache_object_id = (SELECT target.id
+                       FROM cache_objects target
+                       WHERE target.cache_id = cache_object_references.cache_id
+                         AND target.store_hash = cache_object_references.referenced_store_hash
+                         AND target.lifecycle_state = 'active')
+                     WHERE cache_id = ?1 AND referenced_cache_object_id IS NULL
+                       AND EXISTS (SELECT 1 FROM cache_objects target
+                         WHERE target.cache_id = cache_object_references.cache_id
+                           AND target.store_hash = cache_object_references.referenced_store_hash
+                           AND target.lifecycle_state = 'active')",
+                    vals![cache_id],
+                )
+                .unchecked(),
+                Statement::new(
+                    "DELETE FROM object_placements
+                     WHERE cache_id = ?1
+                       AND placement_id IN (SELECT placement_id
+                         FROM cache_inventory_placement_scans
+                         WHERE cache_id = ?1 AND generation = ?2)",
+                    vals![cache_id, generation],
+                )
+                .unchecked(),
+                Statement::new(
+                    "INSERT INTO object_placements
+                     (surface_object_id, cache_id, registry_id, placement_id,
+                      state, observed_hash, observed_size, etag,
+                      observed_inventory_generation, observed_at,
+                      catalog_object_resource_version, provider_version)
+                     SELECT object.id, observation.cache_id,
+                            NULL, observation.placement_id, observation.state,
+                            observation.observed_hash, observation.observed_size,
+                            observation.etag, observation.generation,
+                            observation.observed_at, object.resource_version, observation.provider_version
+                     FROM cache_inventory_object_observations observation
+                     JOIN surface_objects object
+                       ON object.cache_id = observation.cache_id
+                      AND object.object_key = observation.object_key
+                     WHERE observation.cache_id = ?1
+                       AND observation.generation = ?2",
+                    vals![cache_id, generation],
+                )
+                .unchecked(),
+                Statement::new(
+                    "UPDATE cache_write_tickets
+                     SET covered_inventory_generation = ?2,
+                         resource_version = resource_version + 1
+                     WHERE cache_id = ?1 AND state = 'completed'
+                       AND covered_inventory_generation IS NULL
+                       AND finished_at <= (SELECT created_at
+                         FROM cache_inventory_generations
+                         WHERE cache_id = ?1 AND generation = ?2
+                           AND state = 'published')",
+                    vals![cache_id, generation],
+                )
+                .unchecked(),
+                epoch_update_statement(
+                    cache_id,
+                    expected_epoch,
+                    mutation_id,
+                    &format!(
+                        "inventory_generation = {generation}, object_graph_generation = object_graph_generation + 1"
+                    ),
                 ),
-            ),
-            epoch_assertion_statement(
-                mutation_id,
-                cache_id,
-                expected_epoch,
-                "inventory",
-                published_at,
-                &format!(
-                    "EXISTS (SELECT 1 FROM cache_inventory_generations WHERE cache_id = {} AND generation = {} AND state = 'published')",
-                    cache_id, generation
+                epoch_assertion_statement(
+                    mutation_id,
+                    cache_id,
+                    expected_epoch,
+                    "inventory",
+                    published_at,
+                    &format!(
+                        "EXISTS (SELECT 1 FROM cache_inventory_generations WHERE cache_id = {} AND generation = {} AND state = 'published')",
+                        cache_id, generation
+                    ),
                 ),
-            ),
-        ];
+            ]);
+        } else {
+            // Nothing in the logical graph, physical presence, placement scans,
+            // or write-ticket coverage changed. Advance the inventory pointer
+            // and observation freshness without bumping `epoch`,
+            // `object_graph_generation`, or `resource_version` so reviewed GC
+            // plans remain valid across scheduled no-op rescans.
+            statements.extend([
+                Statement::new(
+                    "UPDATE object_placements
+                     SET observed_inventory_generation = ?2, observed_at = ?3
+                     WHERE cache_id = ?1
+                       AND placement_id IN (SELECT placement_id
+                         FROM cache_inventory_placement_scans
+                         WHERE cache_id = ?1 AND generation = ?2)",
+                    vals![cache_id, generation, published_at],
+                )
+                .unchecked(),
+                Statement::new(
+                    "UPDATE cache_gc_state
+                     SET inventory_generation = ?3
+                     WHERE cache_id = ?1 AND epoch = ?2
+                       AND inventory_generation = ?4
+                       AND NOT EXISTS (SELECT 1 FROM cache_write_tickets ticket
+                         WHERE ticket.cache_id = ?1 AND ticket.state = 'completed'
+                           AND ticket.covered_inventory_generation IS NULL
+                           AND ticket.finished_at <= (SELECT created_at
+                             FROM cache_inventory_generations
+                             WHERE cache_id = ?1 AND generation = ?3
+                               AND state = 'published'))",
+                    vals![
+                        cache_id,
+                        expected_epoch,
+                        generation,
+                        state.inventory_generation
+                    ],
+                )
+                .expecting(1),
+            ]);
+        }
+
+        statements.extend(prune_superseded_cache_inventory_statements(
+            cache_id, generation,
+        ));
         self.backend.checked_batch(&statements).await
+    }
+
+    /// Returns whether a building cache inventory differs from the live cache
+    /// graph, physical placement presence, placement scans, or write-ticket
+    /// coverage.
+    async fn cache_inventory_publication_has_changes(
+        &self,
+        cache_id: i64,
+        generation: i64,
+        owner_token: &str,
+        previous_inventory_generation: i64,
+    ) -> Result<bool> {
+        let row = self
+            .backend
+            .query_opt(
+                "SELECT CASE WHEN
+                   EXISTS (
+                     SELECT 1 FROM cache_inventory_staged_surface_objects staged
+                     WHERE staged.cache_id = ?1 AND staged.generation = ?2
+                       AND NOT EXISTS (
+                         SELECT 1 FROM surface_objects object
+                         WHERE object.cache_id = staged.cache_id
+                           AND object.object_key = staged.object_key
+                       )
+                   )
+                   OR EXISTS (
+                     SELECT 1 FROM surface_objects object
+                     WHERE object.cache_id = ?1 AND object.lifecycle_state = 'tombstoned'
+                       AND object.object_key IN (
+                         SELECT narinfo_object_key
+                         FROM cache_inventory_narinfo_candidates
+                         WHERE cache_id = ?1 AND generation = ?2
+                         UNION
+                         SELECT nar_object_key
+                         FROM cache_inventory_narinfo_candidates
+                         WHERE cache_id = ?1 AND generation = ?2
+                       )
+                   )
+                   OR EXISTS (
+                     SELECT 1 FROM cache_inventory_narinfo_candidates candidate
+                     JOIN surface_objects nar
+                       ON nar.cache_id = candidate.cache_id
+                      AND nar.object_key = candidate.nar_object_key
+                     WHERE candidate.cache_id = ?1 AND candidate.generation = ?2
+                       AND NOT EXISTS (
+                         SELECT 1 FROM cache_nar_objects existing
+                         WHERE existing.cache_id = candidate.cache_id
+                           AND existing.nar_surface_object_id = nar.id
+                       )
+                   )
+                   OR EXISTS (
+                     SELECT 1 FROM cache_objects object
+                     WHERE object.cache_id = ?1 AND object.lifecycle_state = 'tombstoned'
+                       AND EXISTS (
+                         SELECT 1 FROM cache_inventory_narinfo_candidates candidate
+                         WHERE candidate.cache_id = ?1 AND candidate.generation = ?2
+                           AND candidate.store_hash = object.store_hash
+                       )
+                   )
+                   OR EXISTS (
+                     SELECT 1 FROM cache_inventory_narinfo_candidates candidate
+                     WHERE candidate.cache_id = ?1 AND candidate.generation = ?2
+                       AND NOT EXISTS (
+                         SELECT 1 FROM cache_objects object
+                         WHERE object.cache_id = candidate.cache_id
+                           AND object.store_hash = candidate.store_hash
+                       )
+                   )
+                   OR EXISTS (
+                     SELECT 1 FROM cache_inventory_candidate_references reference
+                     JOIN cache_objects object
+                       ON object.cache_id = reference.cache_id
+                      AND object.store_hash = reference.store_hash
+                     WHERE reference.cache_id = ?1 AND reference.generation = ?2
+                       AND NOT EXISTS (
+                         SELECT 1 FROM cache_object_references edge
+                         WHERE edge.cache_id = reference.cache_id
+                           AND edge.cache_object_id = object.id
+                           AND edge.referenced_store_hash = reference.referenced_store_hash
+                       )
+                   )
+                   OR EXISTS (
+                     SELECT 1 FROM cache_object_references edge
+                     WHERE edge.cache_id = ?1 AND edge.referenced_cache_object_id IS NULL
+                       AND EXISTS (
+                         SELECT 1 FROM cache_objects target
+                         WHERE target.cache_id = edge.cache_id
+                           AND target.store_hash = edge.referenced_store_hash
+                           AND target.lifecycle_state = 'active'
+                       )
+                   )
+                   OR EXISTS (
+                     SELECT 1 FROM cache_inventory_object_observations obs
+                     WHERE obs.cache_id = ?1 AND obs.generation = ?2
+                       AND NOT EXISTS (
+                         SELECT 1 FROM object_placements op
+                         JOIN surface_objects so
+                           ON so.id = op.surface_object_id
+                          AND so.cache_id = op.cache_id
+                         WHERE op.cache_id = obs.cache_id
+                           AND op.placement_id = obs.placement_id
+                           AND so.object_key = obs.object_key
+                           AND op.state = obs.state
+                           AND (op.observed_hash = obs.observed_hash
+                             OR (op.observed_hash IS NULL AND obs.observed_hash IS NULL))
+                           AND (op.observed_size = obs.observed_size
+                             OR (op.observed_size IS NULL AND obs.observed_size IS NULL))
+                           AND (op.etag = obs.etag
+                             OR (op.etag IS NULL AND obs.etag IS NULL))
+                           AND (op.provider_version = obs.provider_version
+                             OR (op.provider_version IS NULL AND obs.provider_version IS NULL))
+                       )
+                   )
+                   OR EXISTS (
+                     SELECT 1 FROM object_placements op
+                     JOIN surface_objects so
+                       ON so.id = op.surface_object_id
+                      AND so.cache_id = op.cache_id
+                     WHERE op.cache_id = ?1
+                       AND op.placement_id IN (
+                         SELECT scan.placement_id
+                         FROM cache_inventory_placement_scans scan
+                         WHERE scan.cache_id = ?1 AND scan.generation = ?2
+                       )
+                       AND NOT EXISTS (
+                         SELECT 1 FROM cache_inventory_object_observations obs
+                         WHERE obs.cache_id = ?1 AND obs.generation = ?2
+                           AND obs.placement_id = op.placement_id
+                           AND obs.object_key = so.object_key
+                       )
+                   )
+                   OR EXISTS (
+                     SELECT 1 FROM cache_write_tickets ticket
+                     WHERE ticket.cache_id = ?1 AND ticket.state = 'completed'
+                       AND ticket.covered_inventory_generation IS NULL
+                       AND ticket.finished_at <= inventory.created_at
+                   )
+                   OR EXISTS (
+                     SELECT 1 FROM cache_inventory_placement_scans curr
+                     WHERE curr.cache_id = ?1 AND curr.generation = ?2
+                       AND NOT EXISTS (
+                         SELECT 1 FROM cache_inventory_placement_scans prev
+                         WHERE prev.cache_id = ?1 AND prev.generation = ?4
+                           AND prev.placement_id = curr.placement_id
+                           AND prev.placement_resource_version = curr.placement_resource_version
+                           AND prev.binding_id = curr.binding_id
+                           AND prev.binding_resource_version = curr.binding_resource_version
+                           AND (prev.content_digest = curr.content_digest
+                             OR (prev.content_digest IS NULL AND curr.content_digest IS NULL))
+                           AND (prev.object_count = curr.object_count
+                             OR (prev.object_count IS NULL AND curr.object_count IS NULL))
+                       )
+                   )
+                   OR EXISTS (
+                     SELECT 1 FROM cache_inventory_placement_scans prev
+                     WHERE prev.cache_id = ?1 AND prev.generation = ?4
+                       AND NOT EXISTS (
+                         SELECT 1 FROM cache_inventory_placement_scans curr
+                         WHERE curr.cache_id = ?1 AND curr.generation = ?2
+                           AND curr.placement_id = prev.placement_id
+                       )
+                   )
+                 THEN 1 ELSE 0 END
+                 FROM cache_inventory_generations inventory
+                 WHERE inventory.cache_id = ?1 AND inventory.generation = ?2
+                   AND inventory.state = 'building' AND inventory.owner_token = ?3",
+                &vals![
+                    cache_id,
+                    generation,
+                    owner_token,
+                    previous_inventory_generation
+                ],
+            )
+            .await?;
+        let Some(row) = row else {
+            // Let the checked publication batch reject a missing or non-building
+            // generation with its canonical error path.
+            return Ok(true);
+        };
+        Ok(row.get::<i64>(0)? != 0)
     }
 
     /// Applies one immutable reviewed GC manifest exactly once.
@@ -6556,252 +7068,8 @@ impl Database {
             bail!("persisted cache GC plan digests do not match their relational manifest");
         }
 
-        let mut statements = vec![
-            Statement::new(
-                format!(
-                    "INSERT INTO cache_gc_apply_claims
-                 (cache_id, plan_id, claim_id, expected_epoch,
-                  manifest_digest, actor_scope_digest, confirmation_hash,
-                  claimed_at)
-                 SELECT plan.cache_id, plan.plan_id, ?2, plan.expected_epoch,
-                        plan.manifest_digest, plan.actor_scope_digest,
-                        plan.confirmation_hash, ?5
-                 FROM cache_gc_plans plan
-                 JOIN cache_gc_generations generation
-                   ON generation.generation_id = plan.generation_id
-                  AND generation.cache_id = plan.cache_id
-                 JOIN cache_gc_state state ON state.cache_id = plan.cache_id
-                 JOIN cache_gc_heads head ON head.cache_id = state.cache_id
-                 JOIN cache_gc_policies policy ON policy.cache_id = plan.cache_id
-                 WHERE plan.plan_id = ?1 AND plan.applied_at IS NULL
-                   AND plan.expires_at > ?5 AND plan.actor_scope_digest = ?3
-                   AND plan.confirmation_hash = ?4
-                   AND generation.state = 'complete'
-                   AND generation.coverage_error_count = 0
-                   AND head.current_mark_generation_id = generation.generation_id
-                   AND state.destructive_enabled = 1
-                   AND NOT EXISTS (
-                     SELECT 1 FROM surface_placement_effective placement
-                     LEFT JOIN bindings binding
-                       ON binding.id = placement.binding_id
-                     LEFT JOIN binding_write_revisions revision
-                       ON revision.binding_id = placement.binding_id
-                      AND revision.revision = placement.authority_observed_binding_write_revision
-                     LEFT JOIN binding_write_state write_state
-                       ON write_state.binding_id = placement.binding_id
-                     LEFT JOIN oci_conditional_delete_capabilities capability
-                       ON capability.binding_id = placement.binding_id
-                      AND capability.binding_write_revision =
-                        write_state.current_write_revision
-                     WHERE placement.cache_id = plan.cache_id
-                       AND (COALESCE(binding.kind, '') = 'r2'
-                         OR (COALESCE(binding.kind, '') <> 'deployment_r2'
-                           AND (placement.requires_conditional_writes <> 1
-                             OR COALESCE(revision.conditional_writes_supported, 0) <> 1))
-                         OR (binding.kind = 'deployment_r2'
-                           AND (COALESCE(capability.state, '') <> 'valid'
-                             OR capability.binding_resource_version <>
-                               binding.resource_version
-                             OR capability.observed_at < ?6))))
-                   AND state.epoch = plan.expected_epoch
-                   AND state.epoch = generation.expected_epoch
-                   AND state.root_generation = generation.root_generation
-                   AND state.object_graph_generation = generation.object_graph_generation
-                   AND state.inventory_generation = generation.inventory_generation
-                   AND state.topology_generation = generation.topology_version
-                   AND policy.resource_version = generation.gc_policy_version
-                   AND NOT EXISTS ({staged_roots}
-                     SELECT 1 FROM retained
-                     JOIN cache_gc_plan_objects staged_candidate
-                       ON staged_candidate.cache_object_id = retained.cache_object_id
-                     WHERE staged_candidate.cache_id = plan.cache_id
-                       AND staged_candidate.plan_id = plan.plan_id)
-                   AND NOT EXISTS (SELECT 1 FROM cache_write_tickets ticket
-                     WHERE ticket.cache_id = plan.cache_id AND (
-                       ticket.active_cache_slot = 1 OR
-                       (ticket.state = 'completed'
-                         AND ticket.covered_inventory_generation IS NULL)))
-                   AND NOT EXISTS (
-                     SELECT 1 FROM cache_retention_subscriptions subscription
-                     LEFT JOIN registry_index registry
-                       ON registry.registry_id = subscription.registry_id
-                     LEFT JOIN cache_retention_refresh_heads refresh_head
-                       ON refresh_head.subscription_id = subscription.id
-                     LEFT JOIN cache_retention_refreshes refresh
-                       ON refresh.refresh_id = refresh_head.current_refresh_id
-                      AND refresh.subscription_id = subscription.id
-                     WHERE subscription.cache_id = plan.cache_id
-                       AND subscription.enabled = 1
-                       AND subscription.retired_at IS NULL
-                       AND (subscription.refresh_state <> 'fresh'
-                         OR subscription.last_successful_revision IS NULL
-                         OR registry.state <> 'fresh'
-                         OR registry.last_indexed_commit IS NULL
-                         OR subscription.last_successful_revision
-                           <> registry.last_indexed_commit
-                         OR refresh.refresh_id IS NULL
-                         OR refresh.state <> 'complete'
-                         OR refresh.registry_source_revision
-                           <> registry.last_indexed_commit
-                         OR refresh.registry_index_generation <> registry.generation
-                         OR refresh.registry_index_digest <> registry.content_digest))
-                   AND NOT EXISTS (SELECT 1
-                     FROM cache_gc_generation_placements captured
-                     LEFT JOIN surface_placements placement
-                       ON placement.id = captured.placement_id
-                      AND placement.cache_id = captured.cache_id
-                     LEFT JOIN bindings binding
-                       ON binding.id = placement.binding_id
-                     WHERE captured.cache_id = plan.cache_id
-                       AND captured.generation_id = plan.generation_id
-                       AND (placement.id IS NULL
-                         OR placement.resource_version
-                           <> captured.placement_resource_version
-                         OR placement.name <> captured.placement_name
-                         OR placement.binding_id
-                           <> captured.binding_id
-                         OR COALESCE(binding.stable_id, '')
-                           <> captured.binding_stable_id
-                         OR binding.resource_version
-                           <> captured.binding_resource_version
-                         OR placement.prefix <> captured.prefix
-                         OR placement.kind <> captured.placement_kind
-                         OR placement.desired_state <> captured.desired_state
-                         OR placement.write_spec_version
-                           <> captured.write_spec_version
-                         OR placement.requires_conditional_writes
-                           <> captured.requires_conditional_writes))
-                   AND NOT EXISTS (SELECT 1 FROM surface_placements placement
-                     WHERE placement.cache_id = plan.cache_id
-                       AND NOT EXISTS (SELECT 1
-                         FROM cache_gc_generation_placements captured
-                         WHERE captured.cache_id = plan.cache_id
-                           AND captured.generation_id = plan.generation_id
-                           AND captured.placement_id = placement.id))
-                   AND NOT EXISTS (
-                     SELECT 1 FROM cache_gc_plan_objects candidate
-                     JOIN cache_objects object ON object.id = candidate.cache_object_id
-                       AND object.cache_id = candidate.cache_id
-                     WHERE candidate.cache_id = plan.cache_id
-                       AND candidate.plan_id = plan.plan_id
-                       AND (object.lifecycle_state <> 'active'
-                         OR object.resource_version <> candidate.expected_object_version
-                         OR object.unreferenced_since <> candidate.expected_unreferenced_since
-                         OR EXISTS (SELECT 1 FROM cache_gc_marks mark
-                           WHERE mark.cache_id = plan.cache_id
-                             AND mark.generation_id = plan.generation_id
-                             AND mark.cache_object_id = object.id)
-                         OR EXISTS (SELECT 1 FROM cache_object_mutation_fences fence
-                           WHERE fence.cache_id = plan.cache_id
-                             AND fence.store_hash = object.store_hash
-                             AND fence.state = 'active')))
-                   AND NOT EXISTS (
-                     SELECT 1 FROM cache_gc_plan_actions action
-                     LEFT JOIN object_placements presence
-                       ON presence.surface_object_id = action.surface_object_id
-                      AND presence.placement_id = action.placement_id
-                      AND presence.cache_id = action.cache_id
-                     LEFT JOIN surface_placements placement
-                       ON placement.id = action.placement_id
-                      AND placement.cache_id = action.cache_id
-                     LEFT JOIN bindings binding
-                       ON binding.id = action.binding_id
-                     LEFT JOIN binding_credential_revisions credential
-                       ON credential.binding_id = action.binding_id
-                      AND credential.purpose = 'delete'
-                      AND credential.generation = action.delete_credential_generation
-                     LEFT JOIN binding_credential_heads credential_head
-                       ON credential_head.binding_id = action.binding_id
-                      AND credential_head.purpose = 'delete'
-                     LEFT JOIN binding_write_state write_state
-                       ON write_state.binding_id = binding.id
-                     LEFT JOIN oci_conditional_delete_capabilities capability
-                       ON capability.binding_id = binding.id
-                      AND capability.binding_write_revision =
-                        write_state.current_write_revision
-                     WHERE action.cache_id = plan.cache_id
-                       AND action.plan_id = plan.plan_id
-                       AND (presence.surface_object_id IS NULL
-                         OR placement.id IS NULL
-                         OR binding.id IS NULL
-                         OR placement.binding_id <> action.binding_id
-                         OR binding.resource_version <> action.binding_resource_version
-                         OR NOT (
-                           (binding.kind = 's3'
-                             AND binding.is_instance_default = 0
-                             AND credential.generation IS NOT NULL
-                             AND credential.validation_state = 'valid'
-                             AND credential_head.current_generation =
-                               action.delete_credential_generation)
-                           OR
-                           (binding.kind = 'deployment_r2'
-                             AND binding.is_instance_default = 1
-                             AND action.expected_provider_version IS NOT NULL
-                             AND length(action.expected_provider_version) > 0
-                             AND action.delete_credential_generation = 1
-                             AND COALESCE(capability.state, '') = 'valid'
-                             AND capability.binding_resource_version =
-                               binding.resource_version
-                             AND capability.delete_credential_purpose IS NULL
-                             AND capability.delete_credential_generation IS NULL
-                             AND capability.observed_at >= ?6))
-                         OR presence.observed_inventory_generation
-                           <> action.expected_inventory_generation
-                         OR NOT (presence.observed_hash = action.expected_hash
-                           OR (presence.observed_hash IS NULL
-                             AND action.expected_hash IS NULL))
-                         OR NOT (presence.observed_size = action.expected_size
-                           OR (presence.observed_size IS NULL
-                             AND action.expected_size IS NULL))
-                         OR NOT (presence.etag = action.expected_etag
-                           OR (presence.etag IS NULL AND action.expected_etag IS NULL))
-                         OR COALESCE(presence.provider_version, '')
-                           <> COALESCE(action.expected_provider_version, '')
-                         OR (presence.state NOT IN ('present', 'corrupt') AND NOT (
-                           presence.state = 'deleting' AND EXISTS (
-                             SELECT 1 FROM object_deletion_jobs existing
-                             WHERE existing.surface_object_id = action.surface_object_id
-                               AND existing.placement_id = action.placement_id
-                               AND existing.active_slot = 1
-                               AND existing.phase = action.phase
-                               AND (existing.expected_etag = action.expected_etag
-                                 OR (existing.expected_etag IS NULL
-                                   AND action.expected_etag IS NULL))
-                               AND (existing.expected_provider_version = action.expected_provider_version
-                                 OR (existing.expected_provider_version IS NULL
-                                   AND action.expected_provider_version IS NULL))
-                               AND (existing.expected_hash = action.expected_hash
-                                 OR (existing.expected_hash IS NULL
-                                   AND action.expected_hash IS NULL))
-                               AND (existing.expected_size = action.expected_size
-                                 OR (existing.expected_size IS NULL
-                                   AND action.expected_size IS NULL))
-                               AND existing.expected_inventory_generation
-                                 = action.expected_inventory_generation)))))",
-                    staged_roots = staged_store_closure("plan.cache_id", "?5"),
-                ),
-                vals![
-                    input.plan_id,
-                    input.claim_id,
-                    input.actor_scope_digest,
-                    input.confirmation_hash,
-                    input.now,
-                    input.now.saturating_sub(DELETE_CAPABILITY_MAX_AGE_SECS)
-                ],
-            )
-            .expecting(1),
-            Statement::new(
-                "UPDATE cache_gc_state
-                 SET epoch = epoch + 1, epoch_owner_token = ?3,
-                     object_graph_generation = object_graph_generation + 1,
-                     destructive_enabled = 1,
-                     resource_version = resource_version + 1
-                 WHERE cache_id = ?1 AND epoch = ?2
-                   AND EXISTS (SELECT 1 FROM cache_gc_apply_claims
-                     WHERE cache_id = ?1 AND plan_id = ?4 AND claim_id = ?3)",
-                vals![cache_id, expected_epoch, input.claim_id, input.plan_id],
-            )
-            .expecting(1),
+        let mut statements = cache_gc_plan_apply_prefix_statements(cache_id, expected_epoch, input);
+        statements.extend([
             Statement::new(
                 "UPDATE cache_objects SET lifecycle_state = 'tombstoned',
                    tombstoned_at = ?3, resource_version = resource_version + 1
@@ -6908,7 +7176,7 @@ impl Database {
                 ],
             )
             .expecting(1),
-        ];
+        ]);
 
         for row in &actions {
             let action_id: String = row.get(0)?;
@@ -7262,7 +7530,7 @@ impl Database {
                        AND state = 'running' AND resource_version = ?3)
                    AND placement_id = (SELECT placement_id
                      FROM object_deletion_jobs WHERE cache_id = ?1 AND job_id = ?2)
-                   AND observed_inventory_generation = (SELECT expected_inventory_generation
+                   AND observed_inventory_generation >= (SELECT expected_inventory_generation
                      FROM object_deletion_jobs WHERE cache_id = ?1 AND job_id = ?2)
                    AND (observed_hash = (SELECT expected_hash FROM object_deletion_jobs
                          WHERE cache_id = ?1 AND job_id = ?2)
@@ -8937,6 +9205,105 @@ impl Database {
             .collect()
     }
 
+    /// Lists logical surface objects owned by a binary cache for an exact page of keys.
+    ///
+    /// Bounded cache rescans use this instead of loading every `surface_objects`
+    /// row for the whole cache into memory.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for an oversized key batch, database failure, or
+    /// malformed persisted data.
+    pub async fn list_cache_surface_objects_by_keys(
+        &self,
+        cache_id: i64,
+        object_keys: &[String],
+    ) -> Result<Vec<SurfaceObjectRecord>> {
+        if object_keys.is_empty() {
+            return Ok(Vec::new());
+        }
+        if object_keys.len() > 500 {
+            bail!("cache surface-object key lookup exceeds 500 keys");
+        }
+        let placeholders = (0..object_keys.len())
+            .map(|index| format!("?{}", index + 2))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let mut params = Vec::with_capacity(object_keys.len() + 1);
+        params.push(crate::value::Value::Int(cache_id));
+        for key in object_keys {
+            params.push(crate::value::Value::Text(key.clone()));
+        }
+        self.backend
+            .query(
+                &format!(
+                    "SELECT {} FROM surface_objects
+                     WHERE cache_id = ?1 AND object_key IN ({placeholders})
+                     ORDER BY id",
+                    super::SURFACE_OBJECT_COLUMNS
+                ),
+                &params,
+            )
+            .await?
+            .iter()
+            .map(super::row_to_surface_object)
+            .collect()
+    }
+
+    /// Lists prior placement evidence for an exact page of surface object ids.
+    ///
+    /// Bounded cache rescans use this to check reuse criteria without retaining
+    /// the entire placement's `object_placements` table in memory.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for an oversized object-id batch, database failure, or
+    /// malformed persisted data.
+    pub async fn reusable_placement_scan_evidence_for_objects(
+        &self,
+        placement_id: i64,
+        surface_object_ids: &[i64],
+    ) -> Result<Vec<super::ReusablePlacementEvidence>> {
+        if surface_object_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        if surface_object_ids.len() > 500 {
+            bail!("reusable placement evidence lookup exceeds 500 objects");
+        }
+        let placeholders = (0..surface_object_ids.len())
+            .map(|index| format!("?{}", index + 2))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let mut params = Vec::with_capacity(surface_object_ids.len() + 1);
+        params.push(crate::value::Value::Int(placement_id));
+        for id in surface_object_ids {
+            params.push(crate::value::Value::Int(*id));
+        }
+        self.backend
+            .query(
+                &format!(
+                    "SELECT surface_object_id, state, observed_hash, observed_size, etag, provider_version
+                     FROM object_placements
+                     WHERE placement_id = ?1 AND surface_object_id IN ({placeholders})
+                     ORDER BY surface_object_id"
+                ),
+                &params,
+            )
+            .await?
+            .iter()
+            .map(|row| {
+                Ok(super::ReusablePlacementEvidence {
+                    surface_object_id: row.get(0)?,
+                    state: row.get(1)?,
+                    observed_hash: row.get(2)?,
+                    observed_size: row.get(3)?,
+                    etag: row.get(4)?,
+                    provider_version: row.get(5)?,
+                })
+            })
+            .collect()
+    }
+
     /// Records a debounced serving-path access observation for a cache object.
     ///
     /// Access recency is advisory input to future eviction ordering; retention
@@ -10309,6 +10676,266 @@ fn epoch_update_statement(
     .expecting(1)
 }
 
+/// Builds the leading statements of `apply_cache_gc_plan_topology`.
+///
+/// The `UPDATE cache_gc_state` row lock and epoch advance MUST run first so
+/// PostgreSQL `READ COMMITTED` serializes apply against concurrent
+/// `begin_cache_write_ticket` transactions before reading `cache_write_tickets`.
+fn cache_gc_plan_apply_prefix_statements(
+    cache_id: i64,
+    expected_epoch: i64,
+    input: &ApplyCacheGcPlan,
+) -> Vec<CheckedStatement> {
+    vec![
+        Statement::new(
+            "UPDATE cache_gc_state
+             SET epoch = epoch + 1, epoch_owner_token = ?3,
+                 object_graph_generation = object_graph_generation + 1,
+                 destructive_enabled = 1,
+                 resource_version = resource_version + 1
+             WHERE cache_id = ?1 AND epoch = ?2
+               AND destructive_enabled = 1",
+            vals![cache_id, expected_epoch, input.claim_id],
+        )
+        .expecting(1),
+        Statement::new(
+            format!(
+                "INSERT INTO cache_gc_apply_claims
+                 (cache_id, plan_id, claim_id, expected_epoch,
+                  manifest_digest, actor_scope_digest, confirmation_hash,
+                  claimed_at)
+                 SELECT plan.cache_id, plan.plan_id, ?2, plan.expected_epoch,
+                        plan.manifest_digest, plan.actor_scope_digest,
+                        plan.confirmation_hash, ?5
+                 FROM cache_gc_plans plan
+                 JOIN cache_gc_generations generation
+                   ON generation.generation_id = plan.generation_id
+                  AND generation.cache_id = plan.cache_id
+                 JOIN cache_gc_state state ON state.cache_id = plan.cache_id
+                 JOIN cache_gc_heads head ON head.cache_id = state.cache_id
+                 JOIN cache_gc_policies policy ON policy.cache_id = plan.cache_id
+                 WHERE plan.plan_id = ?1 AND plan.cache_id = ?7 AND plan.applied_at IS NULL
+                   AND plan.expires_at > ?5 AND plan.actor_scope_digest = ?3
+                   AND plan.confirmation_hash = ?4
+                   AND generation.state = 'complete'
+                   AND generation.coverage_error_count = 0
+                   AND head.current_mark_generation_id = generation.generation_id
+                   AND state.destructive_enabled = 1
+                   AND NOT EXISTS (
+                     SELECT 1 FROM surface_placement_effective placement
+                     LEFT JOIN bindings binding
+                       ON binding.id = placement.binding_id
+                     LEFT JOIN binding_write_revisions revision
+                       ON revision.binding_id = placement.binding_id
+                      AND revision.revision = placement.authority_observed_binding_write_revision
+                     LEFT JOIN binding_write_state write_state
+                       ON write_state.binding_id = placement.binding_id
+                     LEFT JOIN oci_conditional_delete_capabilities capability
+                       ON capability.binding_id = placement.binding_id
+                      AND capability.binding_write_revision =
+                        write_state.current_write_revision
+                     WHERE placement.cache_id = plan.cache_id
+                       AND (COALESCE(binding.kind, '') = 'r2'
+                         OR (COALESCE(binding.kind, '') <> 'deployment_r2'
+                           AND (placement.requires_conditional_writes <> 1
+                             OR COALESCE(revision.conditional_writes_supported, 0) <> 1))
+                         OR (binding.kind = 'deployment_r2'
+                           AND (COALESCE(capability.state, '') <> 'valid'
+                             OR capability.binding_resource_version <>
+                               binding.resource_version
+                             OR capability.observed_at < ?6))))
+                   AND state.epoch = plan.expected_epoch + 1
+                   AND state.epoch = generation.expected_epoch + 1
+                   AND state.epoch_owner_token = ?2
+                   AND state.root_generation = generation.root_generation
+                   AND state.object_graph_generation = generation.object_graph_generation + 1
+                   AND state.inventory_generation >= generation.inventory_generation
+                   AND state.topology_generation = generation.topology_version
+                   AND policy.resource_version = generation.gc_policy_version
+                   AND NOT EXISTS ({staged_roots}
+                     SELECT 1 FROM retained
+                     JOIN cache_gc_plan_objects staged_candidate
+                       ON staged_candidate.cache_object_id = retained.cache_object_id
+                     WHERE staged_candidate.cache_id = plan.cache_id
+                       AND staged_candidate.plan_id = plan.plan_id)
+                   AND NOT EXISTS (SELECT 1 FROM cache_write_tickets ticket
+                     WHERE ticket.cache_id = plan.cache_id AND (
+                       ticket.active_cache_slot = 1 OR
+                       (ticket.state = 'completed'
+                         AND ticket.covered_inventory_generation IS NULL)))
+                   AND NOT EXISTS (
+                     SELECT 1 FROM cache_retention_subscriptions subscription
+                     LEFT JOIN registry_index registry
+                       ON registry.registry_id = subscription.registry_id
+                     LEFT JOIN cache_retention_refresh_heads refresh_head
+                       ON refresh_head.subscription_id = subscription.id
+                     LEFT JOIN cache_retention_refreshes refresh
+                       ON refresh.refresh_id = refresh_head.current_refresh_id
+                      AND refresh.subscription_id = subscription.id
+                     WHERE subscription.cache_id = plan.cache_id
+                       AND subscription.enabled = 1
+                       AND subscription.retired_at IS NULL
+                       AND (subscription.refresh_state <> 'fresh'
+                         OR subscription.last_successful_revision IS NULL
+                         OR registry.state <> 'fresh'
+                         OR registry.last_indexed_commit IS NULL
+                         OR subscription.last_successful_revision
+                           <> registry.last_indexed_commit
+                         OR refresh.refresh_id IS NULL
+                         OR refresh.state <> 'complete'
+                         OR refresh.registry_source_revision
+                           <> registry.last_indexed_commit
+                         OR refresh.registry_index_generation <> registry.generation
+                         OR refresh.registry_index_digest <> registry.content_digest))
+                   AND NOT EXISTS (SELECT 1
+                     FROM cache_gc_generation_placements captured
+                     LEFT JOIN surface_placements placement
+                       ON placement.id = captured.placement_id
+                      AND placement.cache_id = captured.cache_id
+                     LEFT JOIN bindings binding
+                       ON binding.id = placement.binding_id
+                     WHERE captured.cache_id = plan.cache_id
+                       AND captured.generation_id = plan.generation_id
+                       AND (placement.id IS NULL
+                         OR placement.resource_version
+                           <> captured.placement_resource_version
+                         OR placement.name <> captured.placement_name
+                         OR placement.binding_id
+                           <> captured.binding_id
+                         OR COALESCE(binding.stable_id, '')
+                           <> captured.binding_stable_id
+                         OR binding.resource_version
+                           <> captured.binding_resource_version
+                         OR placement.prefix <> captured.prefix
+                         OR placement.kind <> captured.placement_kind
+                         OR placement.desired_state <> captured.desired_state
+                         OR placement.write_spec_version
+                           <> captured.write_spec_version
+                         OR placement.requires_conditional_writes
+                           <> captured.requires_conditional_writes))
+                   AND NOT EXISTS (SELECT 1 FROM surface_placements placement
+                     WHERE placement.cache_id = plan.cache_id
+                       AND NOT EXISTS (SELECT 1
+                         FROM cache_gc_generation_placements captured
+                         WHERE captured.cache_id = plan.cache_id
+                           AND captured.generation_id = plan.generation_id
+                           AND captured.placement_id = placement.id))
+                   AND NOT EXISTS (
+                     SELECT 1 FROM cache_gc_plan_objects candidate
+                     JOIN cache_objects object ON object.id = candidate.cache_object_id
+                       AND object.cache_id = candidate.cache_id
+                     WHERE candidate.cache_id = plan.cache_id
+                       AND candidate.plan_id = plan.plan_id
+                       AND (object.lifecycle_state <> 'active'
+                         OR object.resource_version <> candidate.expected_object_version
+                         OR object.unreferenced_since <> candidate.expected_unreferenced_since
+                         OR EXISTS (SELECT 1 FROM cache_gc_marks mark
+                           WHERE mark.cache_id = plan.cache_id
+                             AND mark.generation_id = plan.generation_id
+                             AND mark.cache_object_id = object.id)
+                         OR EXISTS (SELECT 1 FROM cache_object_mutation_fences fence
+                           WHERE fence.cache_id = plan.cache_id
+                             AND fence.store_hash = object.store_hash
+                             AND fence.state = 'active')))
+                   AND NOT EXISTS (
+                     SELECT 1 FROM cache_gc_plan_actions action
+                     LEFT JOIN object_placements presence
+                       ON presence.surface_object_id = action.surface_object_id
+                      AND presence.placement_id = action.placement_id
+                      AND presence.cache_id = action.cache_id
+                     LEFT JOIN surface_placements placement
+                       ON placement.id = action.placement_id
+                      AND placement.cache_id = action.cache_id
+                     LEFT JOIN bindings binding
+                       ON binding.id = action.binding_id
+                     LEFT JOIN binding_credential_revisions credential
+                       ON credential.binding_id = action.binding_id
+                      AND credential.purpose = 'delete'
+                      AND credential.generation = action.delete_credential_generation
+                     LEFT JOIN binding_credential_heads credential_head
+                       ON credential_head.binding_id = action.binding_id
+                      AND credential_head.purpose = 'delete'
+                     LEFT JOIN binding_write_state write_state
+                       ON write_state.binding_id = binding.id
+                     LEFT JOIN oci_conditional_delete_capabilities capability
+                       ON capability.binding_id = binding.id
+                      AND capability.binding_write_revision =
+                        write_state.current_write_revision
+                     WHERE action.cache_id = plan.cache_id
+                       AND action.plan_id = plan.plan_id
+                       AND (presence.surface_object_id IS NULL
+                         OR placement.id IS NULL
+                         OR binding.id IS NULL
+                         OR placement.binding_id <> action.binding_id
+                         OR binding.resource_version <> action.binding_resource_version
+                         OR NOT (
+                           (binding.kind = 's3'
+                             AND binding.is_instance_default = 0
+                             AND credential.generation IS NOT NULL
+                             AND credential.validation_state = 'valid'
+                             AND credential_head.current_generation =
+                               action.delete_credential_generation)
+                           OR
+                           (binding.kind = 'deployment_r2'
+                             AND binding.is_instance_default = 1
+                             AND action.expected_provider_version IS NOT NULL
+                             AND length(action.expected_provider_version) > 0
+                             AND action.delete_credential_generation = 1
+                             AND COALESCE(capability.state, '') = 'valid'
+                             AND capability.binding_resource_version =
+                               binding.resource_version
+                             AND capability.delete_credential_purpose IS NULL
+                             AND capability.delete_credential_generation IS NULL
+                             AND capability.observed_at >= ?6))
+                         OR presence.observed_inventory_generation
+                           < action.expected_inventory_generation
+                         OR NOT (presence.observed_hash = action.expected_hash
+                           OR (presence.observed_hash IS NULL
+                             AND action.expected_hash IS NULL))
+                         OR NOT (presence.observed_size = action.expected_size
+                           OR (presence.observed_size IS NULL
+                             AND action.expected_size IS NULL))
+                         OR NOT (presence.etag = action.expected_etag
+                           OR (presence.etag IS NULL AND action.expected_etag IS NULL))
+                         OR COALESCE(presence.provider_version, '')
+                           <> COALESCE(action.expected_provider_version, '')
+                         OR (presence.state NOT IN ('present', 'corrupt') AND NOT (
+                           presence.state = 'deleting' AND EXISTS (
+                             SELECT 1 FROM object_deletion_jobs existing
+                             WHERE existing.surface_object_id = action.surface_object_id
+                               AND existing.placement_id = action.placement_id
+                               AND existing.active_slot = 1
+                               AND existing.phase = action.phase
+                               AND (existing.expected_etag = action.expected_etag
+                                 OR (existing.expected_etag IS NULL
+                                   AND action.expected_etag IS NULL))
+                               AND (existing.expected_provider_version = action.expected_provider_version
+                                 OR (existing.expected_provider_version IS NULL
+                                   AND action.expected_provider_version IS NULL))
+                               AND (existing.expected_hash = action.expected_hash
+                                 OR (existing.expected_hash IS NULL
+                                   AND action.expected_hash IS NULL))
+                               AND (existing.expected_size = action.expected_size
+                                 OR (existing.expected_size IS NULL
+                                   AND action.expected_size IS NULL))
+                               AND existing.expected_inventory_generation
+                                 = action.expected_inventory_generation)))))",
+                staged_roots = staged_store_closure("?7", "?5"),
+            ),
+            vals![
+                input.plan_id,
+                input.claim_id,
+                input.actor_scope_digest,
+                input.confirmation_hash,
+                input.now,
+                input.now.saturating_sub(DELETE_CAPABILITY_MAX_AGE_SECS),
+                cache_id
+            ],
+        )
+        .expecting(1),
+    ]
+}
+
 fn epoch_assertion_statement(
     mutation_id: &str,
     cache_id: i64,
@@ -10331,6 +10958,124 @@ fn epoch_assertion_statement(
         vals![mutation_id, cache_id, expected_epoch, mutation_kind, now],
     )
     .expecting(1)
+}
+
+/// Builds foreign-key-ordered cleanup statements for superseded published cache
+/// inventory generations (`< generation` with `state = 'published'`).
+///
+/// The current `cache_gc_state.inventory_generation` row and any generation
+/// still pinned by `placement_delivery_manifest_heads` or
+/// `direct_route_evidence` via `placement_delivery_manifests` are preserved.
+fn prune_superseded_cache_inventory_statements(
+    cache_id: i64,
+    generation: i64,
+) -> Vec<CheckedStatement> {
+    vec![
+        Statement::new(
+            "DELETE FROM cache_inventory_candidate_references
+             WHERE cache_id = ?1 AND generation < ?2
+               AND EXISTS (
+                 SELECT 1 FROM cache_inventory_generations g
+                 WHERE g.cache_id = cache_inventory_candidate_references.cache_id
+                   AND g.generation = cache_inventory_candidate_references.generation
+                   AND g.state = 'published'
+               )",
+            vals![cache_id, generation],
+        )
+        .unchecked(),
+        Statement::new(
+            "DELETE FROM cache_inventory_narinfo_candidates
+             WHERE cache_id = ?1 AND generation < ?2
+               AND EXISTS (
+                 SELECT 1 FROM cache_inventory_generations g
+                 WHERE g.cache_id = cache_inventory_narinfo_candidates.cache_id
+                   AND g.generation = cache_inventory_narinfo_candidates.generation
+                   AND g.state = 'published'
+               )",
+            vals![cache_id, generation],
+        )
+        .unchecked(),
+        Statement::new(
+            "DELETE FROM cache_inventory_object_observations
+             WHERE cache_id = ?1 AND generation < ?2
+               AND EXISTS (
+                 SELECT 1 FROM cache_inventory_generations g
+                 WHERE g.cache_id = cache_inventory_object_observations.cache_id
+                   AND g.generation = cache_inventory_object_observations.generation
+                   AND g.state = 'published'
+               )",
+            vals![cache_id, generation],
+        )
+        .unchecked(),
+        Statement::new(
+            "DELETE FROM cache_inventory_staged_surface_objects
+             WHERE cache_id = ?1 AND generation < ?2
+               AND EXISTS (
+                 SELECT 1 FROM cache_inventory_generations g
+                 WHERE g.cache_id = cache_inventory_staged_surface_objects.cache_id
+                   AND g.generation = cache_inventory_staged_surface_objects.generation
+                   AND g.state = 'published'
+               )",
+            vals![cache_id, generation],
+        )
+        .unchecked(),
+        Statement::new(
+            "DELETE FROM cache_inventory_listed_objects
+             WHERE cache_id = ?1 AND generation < ?2
+               AND EXISTS (
+                 SELECT 1 FROM cache_inventory_generations g
+                 WHERE g.cache_id = cache_inventory_listed_objects.cache_id
+                   AND g.generation = cache_inventory_listed_objects.generation
+                   AND g.state = 'published'
+               )",
+            vals![cache_id, generation],
+        )
+        .unchecked(),
+        Statement::new(
+            "DELETE FROM cache_inventory_placement_scans
+             WHERE cache_id = ?1 AND generation < ?2
+               AND generation <> (
+                 SELECT inventory_generation FROM cache_gc_state WHERE cache_id = ?1
+               )
+               AND EXISTS (
+                 SELECT 1 FROM cache_inventory_generations g
+                 WHERE g.cache_id = cache_inventory_placement_scans.cache_id
+                   AND g.generation = cache_inventory_placement_scans.generation
+                   AND g.state = 'published'
+               )",
+            vals![cache_id, generation],
+        )
+        .unchecked(),
+        Statement::new(
+            "DELETE FROM cache_inventory_generations
+             WHERE cache_id = ?1 AND generation < ?2
+               AND state = 'published'
+               AND generation <> (
+                 SELECT inventory_generation FROM cache_gc_state WHERE cache_id = ?1
+               )
+               AND NOT EXISTS (
+                 SELECT 1 FROM placement_delivery_manifests manifest
+                 WHERE manifest.cache_id = cache_inventory_generations.cache_id
+                   AND manifest.cache_inventory_generation = cache_inventory_generations.generation
+                   AND (
+                     EXISTS (
+                       SELECT 1 FROM placement_delivery_manifest_heads head
+                       WHERE head.manifest_id = manifest.manifest_id
+                         AND head.placement_id = manifest.placement_id
+                         AND head.cache_id = manifest.cache_id
+                     )
+                     OR EXISTS (
+                       SELECT 1 FROM direct_route_evidence evidence
+                       WHERE evidence.publication_manifest_id = manifest.manifest_id
+                         AND evidence.placement_id = manifest.placement_id
+                         AND evidence.cache_id = manifest.cache_id
+                     )
+                   )
+               )",
+            vals![cache_id, generation],
+        )
+        .unchecked(),
+    ]
 }
 
 fn sql_literal(value: &str) -> String {
@@ -13213,5 +13958,329 @@ mod tests {
             .unwrap();
         assert_eq!(edge.get::<String>(0).unwrap(), "abc123");
         assert_eq!(edge.get::<Option<i64>>(1).unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn repeated_inventory_publications_prune_superseded_staging_rows() {
+        async fn count_rows(db: &Database, table: &str) -> i64 {
+            db.backend
+                .query_opt(
+                    &format!("SELECT COUNT(*) FROM {table} WHERE cache_id = 1"),
+                    &[],
+                )
+                .await
+                .unwrap()
+                .unwrap()
+                .get::<i64>(0)
+                .unwrap()
+        }
+
+        let db = gc_fixture().await;
+        install_inventory_placement(&db).await;
+
+        for generation in 2_i64..=4 {
+            let state = db.cache_gc_topology_state(1).await.unwrap().unwrap();
+            db.begin_cache_inventory_topology(
+                1,
+                generation,
+                state.epoch,
+                "inventory-owner",
+                generation * 10,
+                generation * 10 + 100,
+            )
+            .await
+            .unwrap();
+            db.stage_cache_inventory_listed_objects(
+                1,
+                generation,
+                1,
+                "inventory-owner",
+                &[CacheInventoryListedObject {
+                    object_key: "nar/abc123.nar.zst".into(),
+                    observed_sha256: "b".repeat(64),
+                    observed_size: 20,
+                    etag: Some("etag-1".into()),
+                    provider_version: None,
+                }],
+            )
+            .await
+            .unwrap();
+            stage_test_inventory_candidate_with_version(&db, generation, 1, "same-hash", None)
+                .await;
+            db.publish_cache_inventory_topology(
+                1,
+                generation,
+                "inventory-owner",
+                "same-aggregate",
+                state.epoch,
+                &format!("mutation-{generation}"),
+                generation * 10 + 5,
+            )
+            .await
+            .unwrap();
+        }
+
+        // Only generation 4 remains across every cache_inventory_* table.
+        assert_eq!(count_rows(&db, "cache_inventory_generations").await, 1);
+        assert_eq!(count_rows(&db, "cache_inventory_placement_scans").await, 1);
+        assert_eq!(count_rows(&db, "cache_inventory_listed_objects").await, 1);
+        assert_eq!(
+            count_rows(&db, "cache_inventory_staged_surface_objects").await,
+            2
+        );
+        assert_eq!(
+            count_rows(&db, "cache_inventory_object_observations").await,
+            2
+        );
+        assert_eq!(
+            count_rows(&db, "cache_inventory_narinfo_candidates").await,
+            1
+        );
+
+        // Pin generation 4's delivery manifest in placement_delivery_manifest_heads;
+        // publishing generation 5 must still prune generation 4's staging tables
+        // while preserving the pinned generation 4 row without FK violation.
+        let manifest_id: String = db
+            .backend
+            .query_opt(
+                "SELECT manifest_id FROM placement_delivery_manifests
+                 WHERE cache_id = 1 AND cache_inventory_generation = 4",
+                &[],
+            )
+            .await
+            .unwrap()
+            .unwrap()
+            .get(0)
+            .unwrap();
+        db.backend
+            .execute(
+                "INSERT INTO placement_delivery_manifest_heads
+                 (placement_id, cache_id, manifest_id, updated_at)
+                 VALUES (1, 1, ?1, 50)",
+                &vals![manifest_id],
+            )
+            .await
+            .unwrap();
+
+        let state = db.cache_gc_topology_state(1).await.unwrap().unwrap();
+        db.begin_cache_inventory_topology(1, 5, state.epoch, "inventory-owner", 60, 160)
+            .await
+            .unwrap();
+        stage_test_inventory_candidate_with_version(&db, 5, 1, "same-hash", None).await;
+        db.publish_cache_inventory_topology(
+            1,
+            5,
+            "inventory-owner",
+            "same-aggregate",
+            state.epoch,
+            "mutation-5",
+            65,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(count_rows(&db, "cache_inventory_generations").await, 2);
+        assert_eq!(count_rows(&db, "cache_inventory_placement_scans").await, 1);
+        assert_eq!(
+            count_rows(&db, "cache_inventory_staged_surface_objects").await,
+            2
+        );
+        assert_eq!(
+            count_rows(&db, "cache_inventory_object_observations").await,
+            2
+        );
+        assert_eq!(
+            count_rows(&db, "cache_inventory_narinfo_candidates").await,
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn noop_inventory_preserves_gc_epoch_while_real_change_bumps_epoch() {
+        let db = gc_fixture().await;
+        install_inventory_placement(&db).await;
+
+        // First real scan (gen 2): adds abc123 -> bumps epoch 0 -> 1.
+        db.begin_cache_inventory_topology(1, 2, 0, "inventory-owner", 10, 110)
+            .await
+            .unwrap();
+        stage_test_inventory_candidate(&db, 2, 1, "hash-a").await;
+        db.publish_cache_inventory_topology(1, 2, "inventory-owner", "agg-a", 0, "mut-2", 15)
+            .await
+            .unwrap();
+        let after_first = db.cache_gc_topology_state(1).await.unwrap().unwrap();
+        assert_eq!(after_first.epoch, 1);
+        assert_eq!(after_first.object_graph_generation, 1);
+        assert_eq!(after_first.inventory_generation, 2);
+
+        // Second scan (gen 3): identical state -> no-op! Must advance
+        // inventory_generation without bumping epoch, object_graph_generation,
+        // or resource_version.
+        db.begin_cache_inventory_topology(1, 3, after_first.epoch, "inventory-owner", 20, 120)
+            .await
+            .unwrap();
+        stage_test_inventory_candidate(&db, 3, 1, "hash-a").await;
+        db.publish_cache_inventory_topology(
+            1,
+            3,
+            "inventory-owner",
+            "agg-a",
+            after_first.epoch,
+            "mut-3",
+            25,
+        )
+        .await
+        .unwrap();
+        let after_noop = db.cache_gc_topology_state(1).await.unwrap().unwrap();
+        assert_eq!(after_noop.epoch, after_first.epoch);
+        assert_eq!(
+            after_noop.object_graph_generation,
+            after_first.object_graph_generation
+        );
+        assert_eq!(after_noop.resource_version, after_first.resource_version);
+        assert_eq!(after_noop.inventory_generation, 3);
+
+        // Third scan (gen 4): introduces a new store path -> MUST bump epoch!
+        db.begin_cache_inventory_topology(1, 4, after_noop.epoch, "inventory-owner", 30, 130)
+            .await
+            .unwrap();
+        db.stage_cache_surface_object_identity(
+            1,
+            4,
+            1,
+            "inventory-owner",
+            "def456.narinfo",
+            &"c".repeat(64),
+            12,
+        )
+        .await
+        .unwrap();
+        db.stage_cache_surface_object_identity(
+            1,
+            4,
+            1,
+            "inventory-owner",
+            "nar/def456.nar.zst",
+            &"d".repeat(64),
+            24,
+        )
+        .await
+        .unwrap();
+        for (key, hash, size) in [
+            ("def456.narinfo", "c".repeat(64), 12),
+            ("nar/def456.nar.zst", "d".repeat(64), 24),
+        ] {
+            db.stage_cache_object_presence(
+                "inventory-owner",
+                &CacheObjectPresenceObservation {
+                    cache_id: 1,
+                    object_key: key.into(),
+                    placement_id: 1,
+                    state: "present".into(),
+                    observed_hash: Some(hash),
+                    observed_size: Some(size),
+                    etag: Some("etag-2".into()),
+                    provider_version: None,
+                    inventory_generation: 4,
+                    observed_at: 30,
+                },
+            )
+            .await
+            .unwrap();
+        }
+        db.stage_cache_inventory_narinfo_candidate(
+            "inventory-owner",
+            &CacheInventoryNarinfoCandidate {
+                cache_id: 1,
+                generation: 4,
+                placement_id: 1,
+                store_hash: "def456".into(),
+                store_name: "pkg-b".into(),
+                identity_digest: "b".repeat(64),
+                narinfo_object_key: "def456.narinfo".into(),
+                nar_object_key: "nar/def456.nar.zst".into(),
+                nar_hash: "sha256:nar-b".into(),
+                nar_size: 48,
+                file_hash: "d".repeat(64),
+                file_size: 24,
+                compression: "zstd".into(),
+                deriver: None,
+                signature: None,
+                content_address: None,
+                references: Vec::new(),
+                published_at: 30,
+            },
+        )
+        .await
+        .unwrap();
+        stage_test_inventory_candidate(&db, 4, 1, "hash-a").await;
+        db.publish_cache_inventory_topology(
+            1,
+            4,
+            "inventory-owner",
+            "agg-ab",
+            after_noop.epoch,
+            "mut-4",
+            35,
+        )
+        .await
+        .unwrap();
+        let after_change = db.cache_gc_topology_state(1).await.unwrap().unwrap();
+        assert_eq!(after_change.epoch, after_noop.epoch + 1);
+        assert_eq!(
+            after_change.object_graph_generation,
+            after_noop.object_graph_generation + 1
+        );
+        assert_eq!(after_change.inventory_generation, 4);
+    }
+
+    #[test]
+    fn apply_cache_gc_plan_locks_gc_state_before_reading_write_tickets() {
+        let input = ApplyCacheGcPlan {
+            plan_id: "plan-1".into(),
+            claim_id: "claim-1".into(),
+            operation_id: "op-1".into(),
+            actor_scope_digest: "actor-digest".into(),
+            confirmation_hash: "confirm-hash".into(),
+            now: 1000,
+        };
+        let prefix = cache_gc_plan_apply_prefix_statements(1, 7, &input);
+        assert_eq!(prefix.len(), 2);
+
+        let lock_stmt = &prefix[0];
+        assert!(
+            lock_stmt.statement.sql.starts_with("UPDATE cache_gc_state"),
+            "first statement must lock cache_gc_state: {}",
+            lock_stmt.statement.sql
+        );
+        assert!(
+            lock_stmt.statement.sql.contains("epoch = epoch + 1"),
+            "first statement must bump cache_gc_state.epoch"
+        );
+        assert_eq!(lock_stmt.expected_rows, Some(1));
+        assert!(
+            !lock_stmt.statement.sql.contains("cache_write_tickets"),
+            "row-lock statement must precede any cache_write_tickets read"
+        );
+
+        let claim_stmt = &prefix[1];
+        assert!(
+            claim_stmt
+                .statement
+                .sql
+                .starts_with("INSERT INTO cache_gc_apply_claims"),
+            "second statement must insert apply claim: {}",
+            claim_stmt.statement.sql
+        );
+        assert!(claim_stmt.statement.sql.contains("cache_write_tickets"));
+        assert!(claim_stmt
+            .statement
+            .sql
+            .contains("state.epoch = plan.expected_epoch + 1"));
+        assert!(claim_stmt
+            .statement
+            .sql
+            .contains("state.object_graph_generation = generation.object_graph_generation + 1"));
+        assert_eq!(claim_stmt.expected_rows, Some(1));
     }
 }

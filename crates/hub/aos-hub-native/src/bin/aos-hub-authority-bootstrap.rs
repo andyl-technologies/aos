@@ -184,7 +184,7 @@ async fn run(args: Args) -> Result<()> {
     );
     let db = bootstrap::open_existing(database_url)
         .await
-        .map_err(|_| anyhow::anyhow!("opening live operator database failed"))?;
+        .context("opening live operator database failed")?;
     match args.operation {
         Operation::ExportDeleteCohort {
             authority_id,

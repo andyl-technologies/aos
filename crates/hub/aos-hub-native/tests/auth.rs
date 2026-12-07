@@ -77,6 +77,8 @@ async fn seed_at(
         route_reservation_keyring: None,
         container_rollout: aos_hub_service::container_rollout::ContainerRollout::all_enabled(),
         release_evidence: None,
+        supervisor: None,
+        maintenance_jobs: None,
     });
     (router(state).await, db, keys, secret, scope, owner_id)
 }

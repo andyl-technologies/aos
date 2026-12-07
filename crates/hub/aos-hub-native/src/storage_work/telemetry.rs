@@ -345,6 +345,7 @@ pub(super) mod tests {
         StorageWorkPlan {
             version: 1,
             plan_id: "11111111111111111111111111111111".into(),
+            operation_id: None,
             deployment_id: "exchange-deployment".into(),
             issued_at: now,
             expires_at: now + 30,

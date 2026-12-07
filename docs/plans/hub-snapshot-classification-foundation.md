@@ -1,6 +1,7 @@
 # Logical Hub snapshot row classification foundation
 
-This implementation is an internal prerequisite for hybrid Hub state portability.
+This implementation is an internal prerequisite for hybrid Hub
+[state portability](../engineering/hub/hybrid/state-deployment-and-portability.md).
 It classifies one bounded database row into retained metadata and exact-cell
 private dependencies. It does not write an archive, implement a CLI, import
 state, authenticate an artifact, fetch secrets, copy objects, or activate a Hub.

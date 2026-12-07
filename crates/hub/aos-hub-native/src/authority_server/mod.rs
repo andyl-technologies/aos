@@ -212,6 +212,10 @@ impl AuthorityServer {
 
     /// Binds the explicitly configured private listener and serves this installation.
     ///
+    /// Listens on both `SIGTERM` and `SIGINT` for graceful request draining;
+    /// once drained cleanly with intact clock continuity, persists a single-use
+    /// clean-shutdown marker so routine restarts resume automatically.
+    ///
     /// Non-loopback listeners require configured Native TLS and exact SNI.
     /// This establishes no hosted volume, ingress, clock or provider readiness.
     ///
@@ -220,7 +224,7 @@ impl AuthorityServer {
     /// insecure TLS key, invalid certificate/key or server transport failure.
     pub async fn serve(&self) -> Result<()> {
         self.load().await?;
-        if let Some(tls) = &self.inner.tls {
+        let serve_result = if let Some(tls) = &self.inner.tls {
             // Reuse the existing secure private-file reader before the Native
             // listener consumes PEM material. No secret value is logged.
             let _private = crate::auth::seal::read_secret_file_zeroizing(&tls.private_key_file)?;
@@ -233,29 +237,37 @@ impl AuthorityServer {
                 &tls.private_key_file,
                 tls.expected_server_name.clone(),
             )?;
-            if self.inner.observation.is_some() {
-                axum::serve(listener, self.router())
-                    .with_graceful_shutdown(local_observation_shutdown())
-                    .await?;
-            } else {
-                axum::serve(listener, self.router()).await?;
-            }
+            axum::serve(listener, self.router())
+                .with_graceful_shutdown(crate::supervisor::shutdown_signal())
+                .await
         } else {
             let listener = tokio::net::TcpListener::bind(self.inner.listen)
                 .await
                 .context("binding private authority listener")?;
-            if self.inner.observation.is_some() {
-                axum::serve(listener, self.router())
-                    .with_graceful_shutdown(local_observation_shutdown())
-                    .await?;
-            } else {
-                axum::serve(listener, self.router()).await?;
-            }
-        }
+            axum::serve(listener, self.router())
+                .with_graceful_shutdown(crate::supervisor::shutdown_signal())
+                .await
+        };
         if let Some(observer) = &self.inner.observation {
             observer.finish()?;
         }
+        serve_result?;
+        // Persist the clean-shutdown attestation only after the listener and
+        // every in-flight request have drained cleanly.
+        self.mark_clean_shutdown().await?;
         Ok(())
+    }
+
+    /// Acquires the request gate and persists a single-use clean-shutdown
+    /// attestation for this authority instance.
+    ///
+    /// # Errors
+    /// Returns an error if clock continuity has already failed or writing the
+    /// clean-shutdown attestation fails.
+    pub async fn mark_clean_shutdown(&self) -> Result<()> {
+        let _gate = self.inner.gate.lock().await;
+        let clock = Arc::clone(&self.inner.clock);
+        tokio::task::spawn_blocking(move || clock.mark_clean_shutdown()).await?
     }
 
     async fn execute(&self, request: &IssuerRequest) -> Result<Vec<u8>> {
@@ -564,12 +576,4 @@ async fn handle_inner(
         None => server.execute(&request).await,
     };
     result.map_err(|_| StatusCode::CONFLICT)
-}
-
-async fn local_observation_shutdown() {
-    // Only the explicit local recorder selects this orderly shutdown path. A
-    // failed signal subscription makes its terminal sample unavailable.
-    if tokio::signal::ctrl_c().await.is_err() {
-        std::future::pending::<()>().await;
-    }
 }

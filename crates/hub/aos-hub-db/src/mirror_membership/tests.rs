@@ -149,6 +149,7 @@ fn controlled_query_cannot_authenticate_production_or_producer_operations() {
     let mut plan = StorageWorkPlan {
         version: 1,
         plan_id: "a".repeat(32),
+        operation_id: None,
         deployment_id: "candidate-deployment".into(),
         issued_at: 100,
         expires_at: 130,

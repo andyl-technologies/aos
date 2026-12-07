@@ -190,11 +190,11 @@ impl RpcService {
     ///
     /// # Errors
     ///
-    /// Returns authentication, authorization, or database errors.
+    /// Returns authentication, authorization, pagination, or database errors.
     pub async fn list_instance_oci_routes(
         &self,
         auth: Option<&str>,
-        _req: pb::ListInstanceOciRoutesRequest,
+        req: pb::ListInstanceOciRoutesRequest,
     ) -> Result<pb::ListInstanceOciRoutesResponse, RpcError> {
         self.require_instance_admin(auth).await?;
         let routes = self
@@ -205,7 +205,11 @@ impl RpcService {
             .into_iter()
             .map(Self::instance_oci_route_message)
             .collect::<Result<Vec<_>, _>>()?;
-        Ok(pb::ListInstanceOciRoutesResponse { routes })
+        let (routes, next_page_token) = super::paginate(routes, req.page_size, &req.page_token)?;
+        Ok(pb::ListInstanceOciRoutesResponse {
+            routes,
+            next_page_token,
+        })
     }
 
     /// Returns one instance OCI route by stable identity.
@@ -246,7 +250,9 @@ impl RpcService {
         req: pb::PlanInstanceOciRouteMutationRequest,
     ) -> Result<pb::TopologyPlanResponse, RpcError> {
         let claims = self.require_instance_admin(auth).await?;
-        if !req.expected_resource_version.is_empty() || !req.update_mask.is_empty() {
+        if !super::is_absent_resource_version(&req.expected_resource_version)
+            || !req.update_mask.is_empty()
+        {
             return Err(RpcError::invalid(
                 "instance OCI route creation forbids expectedResourceVersion and updateMask",
             ));

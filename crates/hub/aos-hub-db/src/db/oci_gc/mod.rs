@@ -38,14 +38,17 @@ pub use worker::*;
 /// Maximum records returned by one GC read-model page.
 pub const OCI_GC_MAX_PAGE_SIZE: u32 = 250;
 
+/// Keyset page size used by chunked OCI GC inventory and planning scans.
+pub const OCI_GC_SCAN_PAGE_SIZE: usize = 500;
+
 /// Maximum candidate graph size accepted by one plan.
-pub const OCI_GC_MAX_OBJECTS: usize = 2_000;
+pub const OCI_GC_MAX_OBJECTS: usize = 200_000;
 
 /// Maximum candidates materialized by one synchronous reviewed plan.
 pub const OCI_GC_MAX_CANDIDATES: usize = 100;
 
 /// Maximum descriptor/referrer edges traversed by one plan.
-pub const OCI_GC_MAX_EDGES: usize = 4_096;
+pub const OCI_GC_MAX_EDGES: usize = 400_000;
 
 /// Maximum physical placement actions materialized by one synchronous plan.
 pub const OCI_GC_MAX_ACTIONS: usize = 500;
@@ -68,11 +71,11 @@ pub const OCI_GC_PLAN_TTL_SECONDS: i64 = 15 * 60;
 /// Maximum provider inventory entries accepted per append call.
 pub const OCI_GC_INVENTORY_BATCH_SIZE: usize = 500;
 
-/// Maximum canonical keys accepted by one synchronous provider inventory.
-pub const OCI_GC_MAX_INVENTORY_OBJECTS: usize = 2_000;
+/// Maximum canonical keys accepted by one provider inventory generation.
+pub const OCI_GC_MAX_INVENTORY_OBJECTS: usize = 200_000;
 
 /// Maximum aggregate UTF-8 key bytes accepted by one provider inventory.
-pub const OCI_GC_MAX_INVENTORY_KEY_BYTES: usize = 1_048_576;
+pub const OCI_GC_MAX_INVENTORY_KEY_BYTES: usize = 104_857_600;
 
 /// One cursor-bound page from the OCI GC read model.
 #[derive(Debug, Clone, PartialEq, Eq)]

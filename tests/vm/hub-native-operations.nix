@@ -307,7 +307,10 @@ in
         case "$1:$2:$3:$4" in
           cache:gc:policy:set|cache:gc:jobs:retry|cache:gc:jobs:abandon)
             echo 4
+            return
             ;;
+        esac
+        case "$1:$2:$3" in
           org:project:create|org:project:delete|\
           org:webhook:create|org:webhook:delete|\
           org:topology-defaults:set|org:topology-defaults:clear|\
@@ -1480,11 +1483,15 @@ in
       retained_apply resource-defaults-update instance resource-defaults update \
         >/tmp/resource-defaults-update.json
 
-      # Native Hubs run maintenance on their own schedule and have no durable
-      # queue for on-demand jobs, so an administrator's trigger is refused.
-      expect_hub_error maintenance-trigger-unavailable \
-        'cannot schedule maintenance on demand' \
-        instance maintenance trigger --job run_topology_probes
+      # Native Hubs dispatch supported maintenance jobs directly through the
+      # background maintenance supervisor and reject unknown job names.
+      hub_cli instance maintenance trigger --job run_topology_probes \
+        >/tmp/maintenance-trigger.json
+      ${pkgs.jq}/bin/jq -e '.data.job == "run_topology_probes"' \
+        /tmp/maintenance-trigger.json >/dev/null
+      expect_hub_error maintenance-trigger-unknown \
+        'unknown|unsupported|invalid' \
+        instance maintenance trigger --job nonexistent_maintenance_job
 
       echo '==> Exercise instance and organization topology-default inheritance'
       hub_cli instance topology-defaults show >/tmp/instance-topology-defaults.json
@@ -1548,7 +1555,7 @@ in
               and .data.operation.operation.state == "failed"' \
           /tmp/domain-verify-watch.json >/dev/null
         ${pkgs.grep}/bin/grep -Fq \
-          'domain verification requires exactly one desired HTTPS/443 terminator' \
+          'operation failed; detail redacted; fingerprint=' \
           /tmp/domain-verify-watch.json
       fi
 
@@ -1874,6 +1881,9 @@ in
         --scope "$org_scope" --role viewer --if-version absent \
         --idempotency-key member-set-role-plan
       retained_apply member-set-role org member set-role >/tmp/member-set-role.json
+      hub_cli org member list --scope "$org_scope" >/tmp/member-list.json
+      ${pkgs.jq}/bin/jq -e '.data.memberships | any(.principal_ref == "operations/publisher-bot" and .role == "viewer")' \
+        /tmp/member-list.json >/dev/null
       hub_cli org member show --principal-kind service_account \
         --principal "$service_account_ref" --scope "$org_scope" \
         >/tmp/member-show.json
@@ -2088,6 +2098,9 @@ in
       ${pkgs.aos}/bin/aos --json hub instance resource-defaults show \
         --hub "$hub_url" --token "$token" \
         | ${pkgs.jq}/bin/jq -e '.data | type == "object"' >/dev/null
+      hub_cli doctor >/tmp/hub-doctor.json
+      ${pkgs.jq}/bin/jq -e '.data.healthy == true and (.data.checks | length) >= 2' \
+        /tmp/hub-doctor.json >/dev/null
 
       hub_cli registry show operations/maintenance \
         >/tmp/registry-before-update.json
@@ -2114,6 +2127,23 @@ in
       ${pkgs.aos}/bin/aos --json hub org project list operations \
         --hub "$hub_url" --token "$token" \
         | ${pkgs.jq}/bin/jq -e '(.data.projects // []) == []' >/dev/null
+
+      echo '==> Exercise online SQLite backup via VACUUM INTO while serving'
+      ${pkgs.coreutils}/bin/install -d -m 0700 -o 65534 -g 65534 /tmp/hub-backup
+      $hub_exec snapshot backup-sqlite \
+        --source-sqlite "$hub_root/hub.db" \
+        --output-sqlite /tmp/hub-backup/online-backup.db \
+        >/tmp/hub-online-backup.json
+      test -s /tmp/hub-backup/online-backup.db
+      ${pkgs.jq}/bin/jq -e '.operation == "backup_sqlite"' \
+        /tmp/hub-online-backup.json >/dev/null
+      if $hub_exec snapshot backup-sqlite \
+        --source-sqlite "$hub_root/hub.db" \
+        --output-sqlite /tmp/hub-backup/online-backup.db \
+        >/tmp/hub-online-backup-overwrite.out 2>&1; then
+        echo 'backup-sqlite unexpectedly overwrote an existing output file' >&2
+        exit 1
+      fi
 
       kill "$hub_pid"
       wait "$hub_pid" || true

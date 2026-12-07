@@ -3,12 +3,13 @@
 use anyhow::{bail, Context, Result};
 use aos_oci_types::Sha256Digest;
 use serde::Serialize;
+use sha2::Digest as _;
 use uuid::Uuid;
 
 use super::inventory_model::{
     inventory_entry_statements, validate_capability_input, validate_inventory_page,
 };
-use super::OCI_GC_MAX_INVENTORY_OBJECTS;
+use super::{OCI_GC_INVENTORY_BATCH_SIZE, OCI_GC_MAX_INVENTORY_OBJECTS, OCI_GC_SCAN_PAGE_SIZE};
 use crate::backend::Statement;
 use crate::db::validate_key_bytes;
 use crate::db::Database;
@@ -145,6 +146,23 @@ pub struct BeginOciProviderInventory {
     pub idempotency_key: String,
     /// Collection start time in Unix seconds.
     pub now: i64,
+}
+
+/// Verified provider-inventory entry reusable when provider identity is unchanged.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReusableOciInventoryEntry {
+    /// Canonical `oci/blobs/sha256/...` object key.
+    pub object_key: String,
+    /// Digest encoded by the object key.
+    pub object_digest: Sha256Digest,
+    /// SHA-256 verified from exact provider bytes in the prior generation.
+    pub observed_hash: Sha256Digest,
+    /// Exact byte length observed in the prior generation.
+    pub byte_size: u64,
+    /// Strong provider entity tag observed in the prior generation.
+    pub strong_etag: String,
+    /// Provider upload incarnation observed in the prior generation.
+    pub provider_version: Option<String>,
 }
 
 /// One canonical OCI object returned by a complete provider enumeration.
@@ -837,12 +855,11 @@ impl Database {
             let object = &progress.object;
             let entry = input
                 .entries
-                .first()
-                .context("partial inventory page lost its sole entry")?;
+                .iter()
+                .find(|entry| entry.object_key == object.object_key)
+                .context("partial inventory page lost its completed durable object")?;
             let observed_hash = object.sha_state()?.final_digest()?;
-            if input.entries.len() != 1
-                || input.last_listed_key.as_deref() != Some(object.object_key.as_str())
-                || input.next_provider_cursor != progress.next_provider_cursor
+            if input.next_provider_cursor != progress.next_provider_cursor
                 || object.next_offset != object.expected_size
                 || entry.object_key != object.object_key
                 || entry.object_digest.to_string() != object.object_digest
@@ -981,43 +998,69 @@ impl Database {
                 bail!("OCI provider inventory completion checkpoint conflicts");
             }
         }
-        let entries = self
-            .backend
-            .query(
-                "SELECT object_key, object_digest, observed_hash, byte_size,
-                        strong_etag, classification, provider_version
-                 FROM oci_provider_inventory_entries
-                 WHERE generation_id = ?1 ORDER BY object_key LIMIT ?2",
-                &vals![
-                    input.generation_id,
-                    i64::try_from(OCI_GC_MAX_INVENTORY_OBJECTS + 1)?
-                ],
-            )
-            .await?;
-        if entries.len() > OCI_GC_MAX_INVENTORY_OBJECTS {
-            bail!("OCI provider inventory exceeds the synchronous object bound");
-        }
-        let mut digest_entries = Vec::with_capacity(entries.len());
+        // Stream persisted inventory entries in bounded keyset pages so sealing
+        // computes the exact canonical JSON array SHA-256 in O(1) memory even
+        // when a placement holds far more than 2,000 blobs.
+        let mut digest_hasher = sha2::Sha256::new();
+        digest_hasher.update(b"[");
+        let mut object_count = 0_u64;
         let mut byte_count = 0_u64;
         let mut untracked = 0_u64;
-        for row in &entries {
-            let byte_size = u64::try_from(row.get::<i64>(3)?)
-                .context("persisted OCI provider byte size is negative")?;
-            byte_count = byte_count
-                .checked_add(byte_size)
-                .context("OCI provider inventory byte count overflowed")?;
-            untracked += u64::from(row.get::<String>(5)? == "untracked");
-            digest_entries.push(PersistedInventoryDigestEntry {
-                object_key: row.get(0)?,
-                object_digest: row.get(1)?,
-                observed_hash: row.get(2)?,
-                byte_size,
-                strong_etag: row.get(4)?,
-                provider_version: row.get(6)?,
-            });
+        let mut after_key: Option<String> = None;
+        loop {
+            let page = self
+                .backend
+                .query(
+                    "SELECT object_key, object_digest, observed_hash, byte_size,
+                            strong_etag, classification, provider_version
+                     FROM oci_provider_inventory_entries
+                     WHERE generation_id = ?1
+                       AND (CAST(?2 AS VARCHAR) IS NULL OR object_key > ?2)
+                     ORDER BY object_key LIMIT ?3",
+                    &vals![
+                        input.generation_id,
+                        after_key.as_deref(),
+                        i64::try_from(OCI_GC_SCAN_PAGE_SIZE)?
+                    ],
+                )
+                .await?;
+            if page.is_empty() {
+                break;
+            }
+            for row in &page {
+                if object_count >= u64::try_from(OCI_GC_MAX_INVENTORY_OBJECTS)? {
+                    bail!("OCI provider inventory exceeds the {OCI_GC_MAX_INVENTORY_OBJECTS}-object bound");
+                }
+                let object_key: String = row.get(0)?;
+                let byte_size = u64::try_from(row.get::<i64>(3)?)
+                    .context("persisted OCI provider byte size is negative")?;
+                byte_count = byte_count
+                    .checked_add(byte_size)
+                    .context("OCI provider inventory byte count overflowed")?;
+                untracked += u64::from(row.get::<String>(5)? == "untracked");
+                let entry = PersistedInventoryDigestEntry {
+                    object_key: object_key.clone(),
+                    object_digest: row.get(1)?,
+                    observed_hash: row.get(2)?,
+                    byte_size,
+                    strong_etag: row.get(4)?,
+                    provider_version: row.get(6)?,
+                };
+                if object_count > 0 {
+                    digest_hasher.update(b",");
+                }
+                digest_hasher.update(serde_json::to_vec(&entry)?);
+                object_count = object_count
+                    .checked_add(1)
+                    .context("inventory count overflowed")?;
+                after_key = Some(object_key);
+            }
+            if page.len() < OCI_GC_SCAN_PAGE_SIZE {
+                break;
+            }
         }
-        let digest = Sha256Digest::digest(&serde_json::to_vec(&digest_entries)?);
-        let object_count = u64::try_from(entries.len()).context("inventory count overflowed")?;
+        digest_hasher.update(b"]");
+        let digest = Sha256Digest::from_bytes(digest_hasher.finalize().into());
         let object_count_i64 =
             i64::try_from(object_count).context("inventory count exceeds int64")?;
         let byte_count_i64 = i64::try_from(byte_count).context("inventory bytes exceed int64")?;
@@ -1116,6 +1159,74 @@ impl Database {
         self.oci_provider_inventory_generation(&input.generation_id)
             .await?
             .context("OCI provider inventory disappeared after completion")
+    }
+
+    /// Loads verified entries from one completed inventory generation for exact keys.
+    ///
+    /// Only non-deleted entries from a `complete` generation whose
+    /// `observed_hash` matches `object_digest` are returned, allowing the
+    /// inventory controller to reuse verified SHA-256 digests when the
+    /// provider's `(object_key, provider_version, strong_etag, byte_size)`
+    /// remain unchanged.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for invalid generation identity, an oversized key
+    /// batch, malformed persisted data, or database failure.
+    pub async fn list_reusable_oci_provider_inventory_entries(
+        &self,
+        generation_id: &str,
+        object_keys: &[String],
+    ) -> Result<Vec<ReusableOciInventoryEntry>> {
+        validate_key_bytes(generation_id, "OCI provider inventory id", 64)?;
+        if object_keys.is_empty() {
+            return Ok(Vec::new());
+        }
+        if object_keys.len() > OCI_GC_INVENTORY_BATCH_SIZE {
+            bail!(
+                "reusable OCI provider inventory lookup exceeds {OCI_GC_INVENTORY_BATCH_SIZE} keys"
+            );
+        }
+        let placeholders = (0..object_keys.len())
+            .map(|index| format!("?{}", index + 2))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let mut params = Vec::with_capacity(object_keys.len() + 1);
+        params.push(crate::value::Value::Text(generation_id.to_string()));
+        for key in object_keys {
+            params.push(crate::value::Value::Text(key.clone()));
+        }
+        self.backend
+            .query(
+                &format!(
+                    "SELECT entry.object_key, entry.object_digest, entry.observed_hash,
+                            entry.byte_size, entry.strong_etag, entry.provider_version
+                     FROM oci_provider_inventory_entries entry
+                     JOIN oci_provider_inventory_generations generation
+                       ON generation.id = entry.generation_id
+                     WHERE entry.generation_id = ?1
+                       AND generation.state = 'complete'
+                       AND entry.deleted_at IS NULL
+                       AND entry.observed_hash = entry.object_digest
+                       AND entry.object_key IN ({placeholders})
+                     ORDER BY entry.object_key"
+                ),
+                &params,
+            )
+            .await?
+            .iter()
+            .map(|row| {
+                Ok(ReusableOciInventoryEntry {
+                    object_key: row.get(0)?,
+                    object_digest: Sha256Digest::parse(&row.get::<String>(1)?)?,
+                    observed_hash: Sha256Digest::parse(&row.get::<String>(2)?)?,
+                    byte_size: u64::try_from(row.get::<i64>(3)?)
+                        .context("persisted reusable OCI inventory byte size is negative")?,
+                    strong_etag: row.get(4)?,
+                    provider_version: row.get(5)?,
+                })
+            })
+            .collect()
     }
 
     /// Returns one provider inventory generation.

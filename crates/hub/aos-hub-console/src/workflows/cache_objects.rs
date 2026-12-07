@@ -6,10 +6,10 @@
 
 use std::{cell::RefCell, rc::Rc};
 
+use crate::mutation::spawn_workflow_task as spawn_local;
 use futures::{channel::oneshot, future::AbortHandle};
 use leptos::ev::{Event, MouseEvent, SubmitEvent};
 use leptos::prelude::*;
-use leptos::task::spawn_local;
 
 use crate::cache_upload_lifecycle_model::run_owned;
 use crate::components::{HashValue, HelpTooltip, InlineError, StatusBadge};
@@ -94,16 +94,29 @@ fn ObjectUpload(client: ApiClient, cache_id: String) -> impl IntoView {
     let status = RwSignal::new(None::<String>);
     let status_positive = RwSignal::new(false);
     let original_source = RwSignal::new(None::<(String, u64)>);
+    let progress = RwSignal::new(None::<direct::UploadProgress>);
     let error = RwSignal::new(None::<String>);
     let busy = RwSignal::new(false);
     let action_busy = RwSignal::new(false);
     let can_start_new = RwSignal::new(false);
+    let checkpoints_tick = RwSignal::new(0_u64);
+    let checkpoints_cache = cache_id.clone();
+    let saved_checkpoints = LocalResource::new(move || {
+        let _ = checkpoints_tick.get();
+        let cache_id = checkpoints_cache.clone();
+        async move { load_saved_checkpoints(&cache_id).await }
+    });
     let transfer = Rc::new(RefCell::new(LocalTransfers::default()));
     let upload_client = client.clone();
     let upload_cache = cache_id.clone();
     let upload_transfer = transfer.clone();
 
     let on_file = move |event: Event| {
+        let input = event_target::<leptos::web_sys::HtmlInputElement>(&event);
+        let file = input.files().and_then(|files| files.get(0));
+        // Always clear the native input so choosing the exact same file again
+        // to resume an interrupted upload fires the change event.
+        input.set_value("");
         if busy.get_untracked() || action_busy.get_untracked() {
             return;
         }
@@ -114,8 +127,7 @@ fn ObjectUpload(client: ApiClient, cache_id: String) -> impl IntoView {
             ));
             return;
         }
-        let input = event_target::<leptos::web_sys::HtmlInputElement>(&event);
-        let Some(file) = input.files().and_then(|files| files.get(0)) else {
+        let Some(file) = file else {
             return;
         };
         let object_path = path.get_untracked().trim().to_string();
@@ -139,17 +151,19 @@ fn ObjectUpload(client: ApiClient, cache_id: String) -> impl IntoView {
         status.set(None);
         original_source.set(None);
         status_positive.set(false);
+        progress.set(None);
         error.set(None);
         can_start_new.set(false);
         busy.set(true);
         spawn_local(async move {
             let result = run_owned(
-                upload_cache_file(client, cache_id, object_path, file),
+                upload_cache_file(client, cache_id, object_path, file, progress),
                 registration,
                 stopped,
             )
             .await;
             transfer.borrow_mut().running.take();
+            progress.set(None);
             match result {
                 Ok(Ok(detail)) => {
                     status_positive.set(true);
@@ -161,6 +175,7 @@ fn ObjectUpload(client: ApiClient, cache_id: String) -> impl IntoView {
                         .into(),
                 )),
             }
+            checkpoints_tick.update(|tick| *tick = tick.wrapping_add(1));
             busy.set(false);
         });
     };
@@ -230,6 +245,7 @@ fn ObjectUpload(client: ApiClient, cache_id: String) -> impl IntoView {
                     }
                     Err(detail) => error.set(Some(detail)),
                 }
+                checkpoints_tick.update(|tick| *tick = tick.wrapping_add(1));
                 action_busy.set(false);
             });
         }
@@ -305,6 +321,25 @@ fn ObjectUpload(client: ApiClient, cache_id: String) -> impl IntoView {
                 "Start a new upload"
             </button>
         </div>
+        {move || progress.get().map(|current| {
+            let percent = current.percent();
+            view! {
+                <div class="upload-progress" role="status" aria-live="polite">
+                    <p class="field-note">
+                        {format!(
+                            "{}: {} / {} parts · {} / {} bytes ({}%)",
+                            current.phase,
+                            current.parts_completed,
+                            current.parts_total,
+                            current.bytes_uploaded,
+                            current.bytes_total,
+                            percent,
+                        )}
+                    </p>
+                    <progress value=percent.to_string() max="100"></progress>
+                </div>
+            }
+        })}
         {move || original_source.get().map(|(sha256, byte_size)| view! {
             <p class="field-note">
                 "Saved original: "<HashValue value=sha256/>" · "{byte_size}" bytes"
@@ -314,7 +349,99 @@ fn ObjectUpload(client: ApiClient, cache_id: String) -> impl IntoView {
             <StatusBadge state=value positive=status_positive.get()/>
         })}
         {move || error.get().map(|detail| view! { <InlineError detail=detail/> })}
+        <Suspense fallback=|| ()>
+            {move || Suspend::new(async move {
+                match saved_checkpoints.await.as_ref() {
+                    Ok(items) if !items.is_empty() => view! {
+                        <div class="subworkflow">
+                            <div class="section-heading">
+                                <h4>"Saved uploads in this browser"</h4>
+                                <button
+                                    class="table-action"
+                                    type="button"
+                                    disabled=move || busy.get() || action_busy.get()
+                                    on:click=move |_| checkpoints_tick.update(|tick| *tick = tick.wrapping_add(1))
+                                >
+                                    "Refresh"
+                                </button>
+                            </div>
+                            <p class="field-note">
+                                "Select a saved checkpoint to populate its cache-relative path, then check, resume with the original file, or stop it."
+                            </p>
+                            <div class="compact-list">
+                                {items.iter().cloned().map(|item| {
+                                    let select_path = item.path.clone();
+                                    let positive = item.state == "committed";
+                                    view! {
+                                        <div class="compact-list-row">
+                                            <div>
+                                                <code>{item.path}</code>
+                                                <HashValue value=item.sha256/>
+                                                <span>{format!("{} bytes", item.byte_size)}</span>
+                                            </div>
+                                            <div class="form-actions">
+                                                <StatusBadge state=item.state positive=positive/>
+                                                <button
+                                                    class="table-action"
+                                                    type="button"
+                                                    disabled=move || busy.get() || action_busy.get()
+                                                    on:click=move |_| {
+                                                        path.set(select_path.clone());
+                                                        can_start_new.set(false);
+                                                        original_source.set(None);
+                                                        status.set(None);
+                                                        error.set(None);
+                                                        status_positive.set(false);
+                                                    }
+                                                >
+                                                    "Use path"
+                                                </button>
+                                            </div>
+                                        </div>
+                                    }
+                                }).collect_view()}
+                            </div>
+                        </div>
+                    }.into_any(),
+                    _ => ().into_any(),
+                }
+            })}
+        </Suspense>
     }
+}
+
+#[derive(Clone)]
+struct SavedCacheCheckpoint {
+    path: String,
+    sha256: String,
+    byte_size: u64,
+    state: String,
+}
+
+async fn load_saved_checkpoints(cache_id: &str) -> Result<Vec<SavedCacheCheckpoint>, String> {
+    let checkpoint = direct::checkpoint::Checkpoint::open().await?;
+    let heads = checkpoint.list_active_cache_heads(cache_id).await?;
+    Ok(heads
+        .into_iter()
+        .filter_map(|head| {
+            let aos_hub_api::direct_upload::DirectUploadTarget::CacheObject { path, .. } =
+                head.intent.target
+            else {
+                return None;
+            };
+            let state = head
+                .session
+                .as_ref()
+                .map(|session| format!("{:?}", session.state).to_lowercase())
+                .unwrap_or_else(|| "pending".to_string());
+            Some(SavedCacheCheckpoint {
+                path,
+                sha256: head.intent.expected_sha256,
+                byte_size: head.intent.byte_size.get(),
+                state,
+            })
+        })
+        .collect())
 }
 
 async fn upload_cache_file(
@@ -322,6 +449,7 @@ async fn upload_cache_file(
     cache_id: String,
     path: String,
     file: leptos::web_sys::File,
+    progress: RwSignal<Option<direct::UploadProgress>>,
 ) -> Result<String, String> {
     let target = aos_hub_api::direct_upload::DirectCapabilitiesTarget::Cache {
         cache_id: cache_id.clone(),
@@ -330,7 +458,7 @@ async fn upload_cache_file(
         "Authenticated upload discovery failed; no file bytes were sent".to_string()
     })?;
     if let Some(capabilities) = capabilities {
-        return direct::upload(client, capabilities, path, file).await;
+        return direct::upload(client, capabilities, path, file, Some(progress)).await;
     }
     // Positive legacy policy is rechecked for each actual captured upload token;
     // shared session refresh cannot switch this body path to a required actor.
@@ -351,6 +479,13 @@ async fn upload_cache_file(
         .await
         .map_err(|failure| failure.to_string())?;
     if !admission.upload_url.is_empty() {
+        progress.set(Some(direct::UploadProgress {
+            phase: "Uploading object".to_string(),
+            parts_completed: 0,
+            parts_total: 1,
+            bytes_uploaded: 0,
+            bytes_total: byte_size,
+        }));
         let body = file
             .slice()
             .map_err(|_| "the browser could not read the selected file".to_string())?;
@@ -358,10 +493,17 @@ async fn upload_cache_file(
             .put_cache_object(&admission.upload_url, &body)
             .await
             .map_err(|failure| failure.to_string())?;
+        progress.set(Some(direct::UploadProgress {
+            phase: "Uploaded object".to_string(),
+            parts_completed: 1,
+            parts_total: 1,
+            bytes_uploaded: byte_size,
+            bytes_total: byte_size,
+        }));
         return Ok(format!("Uploaded {byte_size} bytes"));
     }
 
-    upload_cache_file_multipart(client, cache_id, path, file, byte_size).await
+    upload_cache_file_multipart(client, cache_id, path, file, byte_size, progress).await
 }
 
 async fn upload_cache_file_multipart(
@@ -370,6 +512,7 @@ async fn upload_cache_file_multipart(
     path: String,
     file: leptos::web_sys::File,
     byte_size: u64,
+    progress: RwSignal<Option<direct::UploadProgress>>,
 ) -> Result<String, String> {
     let upload = client
         .call::<_, aos_hub_api::BeginCacheMultipartUploadResponse>(
@@ -388,7 +531,7 @@ async fn upload_cache_file_multipart(
         return Err("the Hub returned an incomplete multipart upload".to_string());
     }
 
-    let result = upload_cache_parts(&client, &file, byte_size, &upload).await;
+    let result = upload_cache_parts(&client, &file, byte_size, &upload, progress).await;
     let parts = match result {
         Ok(parts) => parts,
         Err(detail) => {
@@ -421,7 +564,16 @@ async fn upload_cache_parts(
     file: &leptos::web_sys::File,
     byte_size: u64,
     upload: &aos_hub_api::BeginCacheMultipartUploadResponse,
+    progress: RwSignal<Option<direct::UploadProgress>>,
 ) -> Result<Vec<aos_hub_api::CacheMultipartPart>, String> {
+    let total_parts = byte_size.div_ceil(upload.part_size).max(1) as u32;
+    progress.set(Some(direct::UploadProgress {
+        phase: "Uploading parts".to_string(),
+        parts_completed: 0,
+        parts_total: total_parts,
+        bytes_uploaded: 0,
+        bytes_total: byte_size,
+    }));
     let mut parts = Vec::new();
     let mut start = 0_u64;
     let mut part_number = 1_u32;
@@ -443,6 +595,13 @@ async fn upload_cache_parts(
             return Err("the Hub returned an invalid uploaded part receipt".to_string());
         }
         parts.push(part);
+        progress.set(Some(direct::UploadProgress {
+            phase: "Uploading parts".to_string(),
+            parts_completed: part_number,
+            parts_total: total_parts,
+            bytes_uploaded: end,
+            bytes_total: byte_size,
+        }));
         start = end;
         part_number = part_number
             .checked_add(1)

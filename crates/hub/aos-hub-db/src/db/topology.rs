@@ -961,7 +961,11 @@ impl Database {
                 "UPDATE binary_caches SET name = ?3, visibility = ?4, priority = ?5,
              compression = ?6, want_mass_query = ?7,
              resource_version = resource_version + 1, updated_at = ?8
-             WHERE id = ?1 AND resource_version = ?2 AND deleted_at IS NULL",
+             WHERE id = ?1 AND resource_version = ?2 AND deleted_at IS NULL
+               AND (?4 = 'public' OR NOT EXISTS (
+                 SELECT 1 FROM routes r
+                 WHERE r.cache_id = ?1 AND r.enabled = 1
+                   AND r.access_policy_kind = 'public'))",
                 &vals![
                     id,
                     expected_version,
@@ -975,6 +979,59 @@ impl Database {
             )
             .await?
             == 1)
+    }
+
+    /// Returns whether a registry or binary-cache surface currently has
+    /// `public` visibility.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error on database failure.
+    pub async fn surface_is_public(&self, surface: SurfaceTarget) -> Result<bool> {
+        match surface {
+            SurfaceTarget::Registry(registry_id) => Ok(self
+                .registry_by_id(registry_id)
+                .await?
+                .is_some_and(|registry| registry.visibility == "public")),
+            SurfaceTarget::BinaryCache(cache_id) => Ok(self
+                .binary_cache_by_id(cache_id)
+                .await?
+                .is_some_and(|cache| cache.visibility == "public")),
+        }
+    }
+
+    /// Returns whether a surface currently has at least one enabled route with
+    /// an anonymous (`public`) access policy.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error on database failure.
+    pub async fn surface_has_enabled_public_route(&self, surface: SurfaceTarget) -> Result<bool> {
+        let row = match surface {
+            SurfaceTarget::Registry(registry_id) => {
+                self.backend
+                    .query_opt(
+                        "SELECT 1 FROM routes
+                         WHERE registry_id = ?1 AND enabled = 1
+                           AND access_policy_kind = 'public'
+                         LIMIT 1",
+                        &vals![registry_id],
+                    )
+                    .await?
+            }
+            SurfaceTarget::BinaryCache(cache_id) => {
+                self.backend
+                    .query_opt(
+                        "SELECT 1 FROM routes
+                         WHERE cache_id = ?1 AND enabled = 1
+                           AND access_policy_kind = 'public'
+                         LIMIT 1",
+                        &vals![cache_id],
+                    )
+                    .await?
+            }
+        };
+        Ok(row.is_some())
     }
 
     /// Tombstones an unreferenced binary cache with optimistic concurrency.
@@ -1003,7 +1060,12 @@ impl Database {
                AND NOT EXISTS (SELECT 1 FROM cache_write_tickets ticket
                  WHERE ticket.cache_id = ?1 AND (ticket.active_cache_slot = 1 OR
                    (ticket.state = 'completed'
-                     AND ticket.covered_inventory_generation IS NULL)))",
+                     AND ticket.covered_inventory_generation IS NULL)))
+               AND NOT EXISTS (SELECT 1 FROM direct_upload_sessions session
+                 WHERE session.state NOT IN ('committed', 'aborted')
+                   AND (session.cache_id = ?1
+                     OR session.cache_ticket_id IN (
+                       SELECT ticket_id FROM cache_write_tickets WHERE cache_id = ?1)))",
                 &vals![id, expected_version, now],
             )
             .await?
@@ -2960,6 +3022,12 @@ impl Database {
         .to_string();
         let reservation_id = format!("route-url:{}", Uuid::new_v4().simple());
         let (registry_id, cache_id) = surface.ids();
+        if spec.enabled
+            && spec.access_policy_kind == "public"
+            && !self.surface_is_public(surface).await?
+        {
+            bail!("an enabled public route requires a public surface");
+        }
         let now = unix_now();
         let endpoint = self
             .endpoint(&spec.endpoint_id)
@@ -3000,10 +3068,19 @@ impl Database {
         );
         self.backend
             .checked_batch(&[
+                // Lock the owning surface row while admitting an enabled route
+                // so concurrent visibility narrowing and route creation
+                // serialize on the same row.
                 Statement::new(
                     "UPDATE registries SET updated_at = updated_at
-                     WHERE id = ?1 AND ?2 = 1 AND ?3 = 1",
-                    vals![registry_id, spec.serves_oci, spec.enabled],
+                     WHERE id = ?1 AND ?2 = 1",
+                    vals![registry_id, spec.enabled],
+                )
+                .unchecked(),
+                Statement::new(
+                    "UPDATE binary_caches SET updated_at = updated_at
+                     WHERE id = ?1 AND ?2 = 1",
+                    vals![cache_id, spec.enabled],
                 )
                 .unchecked(),
                 reservation_statement.unchecked(),
@@ -3034,7 +3111,15 @@ impl Database {
                      SELECT 1 FROM routes active
                      JOIN route_oci_capabilities capability
                        ON capability.route_id = active.id
-                     WHERE active.registry_id = ?13 AND active.enabled = 1))",
+                     WHERE active.registry_id = ?13 AND active.enabled = 1))
+                   AND (?31 = 0 OR ?16 != 'public'
+                     OR EXISTS (
+                       SELECT 1 FROM registries surface
+                       WHERE surface.id = ?13 AND surface.visibility = 'public')
+                     OR EXISTS (
+                       SELECT 1 FROM binary_caches surface
+                       WHERE surface.id = ?14 AND surface.visibility = 'public'
+                         AND surface.deleted_at IS NULL))",
                     vals![
                         id,
                         reservation_id,
@@ -3522,7 +3607,13 @@ impl Database {
         })
         .to_string();
         let now = unix_now();
-        let (registry_id, _) = existing.surface.ids();
+        let (registry_id, cache_id) = existing.surface.ids();
+        if spec.enabled
+            && spec.access_policy_kind == "public"
+            && !self.surface_is_public(existing.surface).await?
+        {
+            bail!("an enabled public route requires a public surface");
+        }
         let endpoint = self
             .endpoint(&spec.endpoint_id)
             .await?
@@ -3538,10 +3629,19 @@ impl Database {
         }))?;
         self.backend
             .checked_batch(&[
+                // Lock the owning surface row while enabling/updating a route
+                // so concurrent visibility narrowing and route updates
+                // serialize on the same row.
                 Statement::new(
                     "UPDATE registries SET updated_at = updated_at
-                     WHERE id = ?1 AND ?2 = 1 AND ?3 = 1",
-                    vals![registry_id, spec.serves_oci, spec.enabled],
+                     WHERE id = ?1 AND ?2 = 1",
+                    vals![registry_id, spec.enabled],
+                )
+                .unchecked(),
+                Statement::new(
+                    "UPDATE binary_caches SET updated_at = updated_at
+                     WHERE id = ?1 AND ?2 = 1",
+                    vals![cache_id, spec.enabled],
                 )
                 .unchecked(),
                 Statement::new(
@@ -3635,6 +3735,16 @@ impl Database {
                  WHERE id = ?1 AND resource_version = ?31
                    AND (?32 = 0 OR EXISTS (
                      SELECT 1 FROM route_oci_capabilities WHERE route_id = ?1))
+                   AND (?29 = 0 OR ?14 != 'public'
+                     OR EXISTS (
+                       SELECT 1 FROM registries surface
+                       WHERE surface.id = routes.registry_id
+                         AND surface.visibility = 'public')
+                     OR EXISTS (
+                       SELECT 1 FROM binary_caches surface
+                       WHERE surface.id = routes.cache_id
+                         AND surface.visibility = 'public'
+                         AND surface.deleted_at IS NULL))
                    AND EXISTS (
                    SELECT 1 FROM route_configurations WHERE route_id = ?1
                      AND configuration_generation = ?2 AND configuration_digest = ?3)",

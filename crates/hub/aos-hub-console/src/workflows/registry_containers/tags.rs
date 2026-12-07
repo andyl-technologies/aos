@@ -1,13 +1,14 @@
 //! Mutable tag pointers and append-only tag history.
 
+use crate::mutation::spawn_workflow_task as spawn_local;
 use leptos::ev::SubmitEvent;
 use leptos::prelude::*;
-use leptos::task::spawn_local;
 
 use crate::app::refresh;
 use crate::components::{HashValue, InlineError, ReviewedPlanCard, StatusBadge};
 use crate::mutation::{
-    container_tag_controls_visible, container_tag_is_manually_mutable, idempotency_key, PendingPlan,
+    container_tag_controls_visible, container_tag_is_manually_mutable, idempotency_key,
+    watch_draft, PendingPlan,
 };
 use crate::transport::ApiClient;
 
@@ -244,9 +245,22 @@ fn ManualTagEditor(client: ApiClient, registry: String, repository: String) -> i
     let pending = RwSignal::new(None::<(PendingPlan, bool)>);
     let error = RwSignal::new(None::<String>);
     let busy = RwSignal::new(false);
+    let draft_epoch = watch_draft(
+        move || {
+            let _ = tag.get();
+            let _ = digest.get();
+            let _ = expected_version.get();
+            let _ = expected_digest.get();
+            let _ = unset.get();
+        },
+        pending,
+        error,
+    );
     let plan_client = client.clone();
     let on_plan = move |event: SubmitEvent| {
         event.prevent_default();
+        pending.set(None);
+        let planned_epoch = draft_epoch.get_untracked();
         let client = plan_client.clone();
         let is_unset = unset.get_untracked();
         let key = idempotency_key(if is_unset {
@@ -297,7 +311,10 @@ fn ManualTagEditor(client: ApiClient, registry: String, repository: String) -> i
                 .map_err(|failure| failure.to_string())
                 .and_then(|response| PendingPlan::from_response(response, key))
             {
-                Ok(reviewed) => pending.set(Some((reviewed, is_unset))),
+                Ok(reviewed) if draft_epoch.get_untracked() == planned_epoch => {
+                    pending.set(Some((reviewed, is_unset)));
+                }
+                Ok(_) => {}
                 Err(detail) => error.set(Some(detail)),
             }
             busy.set(false);

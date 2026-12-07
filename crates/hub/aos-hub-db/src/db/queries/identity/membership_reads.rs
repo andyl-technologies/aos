@@ -31,6 +31,79 @@ impl Database {
             .transpose()
     }
 
+    /// Lists live direct memberships at `scope`, optionally filtered by
+    /// `principal_kind` (`"user"` or `"service_account"`).
+    ///
+    /// Deleted users and service accounts belonging to deleted organizations
+    /// are excluded. Results are ordered deterministically by
+    /// `(principal_kind, principal_ref)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error on database failure or malformed persisted data.
+    pub async fn list_memberships_at_scope(
+        &self,
+        scope: &str,
+        principal_kind: Option<&str>,
+    ) -> Result<Vec<ScopeMembershipRecord>> {
+        let mut records = Vec::new();
+        if principal_kind.is_none() || principal_kind == Some("user") {
+            let rows = self
+                .backend
+                .query(
+                    "SELECT u.email, m.scope_key, m.role
+                       FROM memberships m
+                       JOIN users u ON u.id = m.principal_id
+                      WHERE m.scope_key = ?1
+                        AND m.principal_kind = 'user'
+                        AND u.deleted_at IS NULL
+                      ORDER BY u.email ASC, m.id ASC",
+                    &vals![scope],
+                )
+                .await?;
+            for row in rows {
+                records.push(ScopeMembershipRecord {
+                    principal_kind: "user".to_string(),
+                    principal_ref: row.get(0)?,
+                    scope: row.get(1)?,
+                    role: row.get(2)?,
+                });
+            }
+        }
+        if principal_kind.is_none() || principal_kind == Some("service_account") {
+            let rows = self
+                .backend
+                .query(
+                    "SELECT o.slug, s.name, m.scope_key, m.role
+                       FROM memberships m
+                       JOIN service_accounts s ON s.id = m.principal_id
+                       JOIN orgs o ON o.id = s.org_id
+                      WHERE m.scope_key = ?1
+                        AND m.principal_kind = 'service_account'
+                        AND o.deleted_at IS NULL
+                      ORDER BY o.slug ASC, s.name ASC, m.id ASC",
+                    &vals![scope],
+                )
+                .await?;
+            for row in rows {
+                let org_slug: String = row.get(0)?;
+                let name: String = row.get(1)?;
+                records.push(ScopeMembershipRecord {
+                    principal_kind: "service_account".to_string(),
+                    principal_ref: format!("{org_slug}/{name}"),
+                    scope: row.get(2)?,
+                    role: row.get(3)?,
+                });
+            }
+        }
+        records.sort_by(|left, right| {
+            left.principal_kind
+                .cmp(&right.principal_kind)
+                .then_with(|| left.principal_ref.cmp(&right.principal_ref))
+        });
+        Ok(records)
+    }
+
     /// Whether a live (unexpired, unaccepted) invitation exists for `email`.
     ///
     /// Used by the `invite_only` signup gate. A user invited to any org may
