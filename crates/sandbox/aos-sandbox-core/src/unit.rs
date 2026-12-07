@@ -6,7 +6,7 @@
 use crate::alloc::host_uid;
 use crate::confine::{DENIED_SYSCALLS, DROPPED_CAPS, FAMILIES};
 use crate::layout::{Runtime, SLICE, netns};
-use crate::spec::{Spec, StoreMode};
+use crate::spec::Spec;
 
 /// Host-supplied parameters for rendering a sandbox's transient unit.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -85,30 +85,10 @@ pub fn argv(host: &UnitHost, spec: &Spec) -> Vec<String> {
             "--bind-ro={}:/etc/resolv.conf",
             Runtime::ResolvConf.path(host.id)
         ),
+        format!("--bind={}:/nix/store", Runtime::Store.path(host.id)),
         format!("--bind-ro={}", host.init),
         format!("--bind-ro={}:/mnt", Runtime::Mnt.path(host.id)),
     ];
-
-    match spec.store {
-        StoreMode::Closure => {
-            args.push(format!(
-                "--bind={}:/nix/var/nix/daemon-socket/socket",
-                Runtime::NixSocket.path(host.id)
-            ));
-            args.push(format!(
-                "--bind-ro={}:/nix/store",
-                Runtime::Store.path(host.id)
-            ));
-        }
-        StoreMode::Open => {
-            args.push(format!(
-                "--bind={}:/nix/var/nix/daemon-socket/socket",
-                Runtime::NixSocket.path(host.id)
-            ));
-            args.push("--bind-ro=/nix/store".to_string());
-        }
-        StoreMode::Local => {}
-    }
 
     if !spec.sockets.is_empty() {
         args.push(format!(

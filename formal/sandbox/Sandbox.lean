@@ -4,7 +4,6 @@ import Sandbox.Store.Reconcile
 import Sandbox.Store.Update
 import Sandbox.Lifecycle
 import Sandbox.Authz
-import Sandbox.Proxy
 import Sandbox.Layers
 import Sandbox.Activation
 import Sandbox.Alloc
@@ -32,7 +31,6 @@ import Sandbox.Tree
 import Sandbox.Ids
 import Sandbox.Helpers
 import Sandbox.Init
-import Sandbox.NixProxy
 import Sandbox.Daemon
 import Sandbox.Report
 import Sandbox.Disclosure
@@ -53,13 +51,13 @@ design and lists its theorems.
 | --- | --- | --- |
 | Identity & access | `SO_PEERCRED` host users, owner/operator/viewer roles, non-reused IDs, slot-derived UID/project/IP spaces. | `Authz`, `Lifecycle`, `System`, `Alloc`, `Ids`, `Disclosure` |
 | Confinement | Private 65536-ID user namespace, closed device policy, capability drops, two seccomp filters, PID 1 command relay. | `Confine`, `Unit`, `Init`, `Exec` |
-| Store & proxy | Closure-mode read-only `/nix/store` staging mounts, indirect GC roots, unprivileged worker-protocol proxy. | `Store.Closure`, `Store.Reconcile`, `Store.Update`, `Proxy`, `NixProxy` |
+| Store | Unified sandbox-local writable `/nix/store` over read-only closure mounts, indirect host GC roots, no host daemon socket. | `Store.Closure`, `Store.Reconcile`, `Store.Update` |
 | Network | Per-sandbox network namespace, `inet aos_sbx` nftables table, anti-spoofing, same-owner peer rules, loopback publishing. | `Addr`, `Net`, `Firewall`, `HostPolicy` |
 | Filesystem & secrets | ID-mapped overlayfs, snapshots/forks with pinned roots, sanitized exports, `MOVE_MOUNT_BENEATH` attachments, memory-only secrets, isolated cache layers. | `Layers`, `Exports`, `Attach`, `Secrets`, `Caches`, `Tree`, `Limits` |
 
 ## What to build
 
-`Sandbox.Programs.programs` is the table of eleven programs: for each, its
+`Sandbox.Programs.programs` is the table of ten programs: for each, its
 role, the identity it runs as, the modules that specify it, the `sandbox-model`
 commands whose vectors it must reproduce, and the host capabilities it must
 never hold. `tests/formal/default.nix` mechanically checks that
@@ -74,9 +72,8 @@ directories under `vectors/`.
 | `aos-sbx-rootfs` | root | Persistent directories, XFS project quotas, ID-mapped overlayfs, snapshots, forks, cache layers. |
 | `aos-sbx-tree` | root | Untrusted NAR seed unpack, sanitized immutable exports, read-only no-exec host views. |
 | `aos-sbx-net` | root | Sole writer of `inet aos_sbx`: netns, veth, conntrack flush, guest sysctls. |
-| `aos-sbx-store` | root | Closure planner, per-sandbox indirect GC roots, dependency-ordered `/nix/store` mounts. |
+| `aos-sbx-store` | root | Closure planner, per-sandbox indirect GC roots, writable local `/nix/store` + dependency-ordered closure mounts. |
 | `aos-sbx-bind` | root | Owner-credential open and `MOVE_MOUNT_BENEATH` attachment reconciliation. |
-| `aos-sbx-nixproxy` | `nobody` | Unprivileged Nix worker-protocol proxy: closed op whitelist, `SetOptions` sanitization, post-build sync. |
 | `aos-sbx-exec` | root | Relays exec/job requests to PID 1, checks `devpts` PTY master, builds command env, dials loopback ports. |
 | `aos-sbx-logs` | root | Read-only reader of `aos-sandbox` console and `aos-audit` journals. |
 
@@ -95,8 +92,8 @@ interfaces (`Firewall`).
 3. `Lifecycle`, `Authz`, `Alloc`, `System`, `Ids`, `Observe`, `Disclosure`,
    `Wire`, `Daemon`: request authorization, multi-tenant non-interference,
    slot/ID accounting, lock ordering, audit trail, and daemon procedures.
-4. `Activation`, `Helpers`, `Store.*`, `Proxy`, `NixProxy`: crash-safe start/stop,
-   helper contracts, concurrent-GC-safe store reconciliation, and the Nix proxy.
+4. `Activation`, `Helpers`, `Store.*`: crash-safe start/stop, helper contracts,
+   and concurrent-GC-safe store reconciliation.
 5. `Net`, `Firewall`, `Confine`, `Unit`, `Init`, `Exec`: packet filtering and
    refinement, confinement profile, nspawn arguments, PID 1 protocol, and jobs.
 6. `Layers`, `Exports`, `Attach`, `Secrets`, `Caches`, `Tree`, `Limits`,
@@ -170,7 +167,6 @@ three. Every row below is checked by VM tests (`checks.vm.sandbox-*`):
 | Mounting an fd opened as owner mounts that object even if the path is replaced. | `Attach.Opens` |
 | Nix fixes a path's references when valid; reference graphs have no non-self cycles. | `Store.Graph`, `Store.Ranked` |
 | Nix GC deletes no path a registered indirect root reaches; realization holds a temp root until permanent registration. | `Store.Concurrent.collect`, `Store.Effect.addRoot` |
-| Nix daemon ignores trusted build settings from untrusted user `nobody`. | `Proxy.forwards`, `Programs.nixproxy_unprivileged` |
 | `SO_PEERCRED` reports real host UID; sandbox userns processes report UID ≥ `sandboxUids`; daemon holds host/sandbox `flock`s. | `Authz.Peer`, `Daemon.procedure_lock_order` |
 | Frozen units can be thawed and stopped; stop kills all processes; transient units do not survive reboot. | `Lifecycle.next`, `exit`, `boot` |
 | Reflink copies share no later writes; XFS project quotas enforce hard limits and userns cannot change project IDs. | `Layers.Image`, `Limits.used_within` |
@@ -178,7 +174,6 @@ three. Every row below is checked by VM tests (`checks.vm.sandbox-*`):
 | Children of PID 1 inherit namespaces, cgroup, capability bounding set, `no_new_privs`, and seccomp filters unloosened. | `Confine.star_spawn_hardened`, `Exec` |
 | `systemd-nspawn` applies every profile argument as documented and ignores settings files / inherited env switches. | `Unit.argv`, `Unit.argv_confinement_flags` |
 | `nftables` applies `nft -f -` atomically, evaluates rules in order, dispatches vmaps by real `iifname`, and drops are final. | `Firewall.eval`, `Net.Step` |
-| Nix worker-protocol op numbers match packaged Nix 2.24.12. | `NixProxy.table` |
 | No sandbox process can reach `exec.sock`; `fstat`/`fstatfs` identifies `devpts` `(5, 2)` PTY masters. | `Exec.forward`, `Init.acceptPty` |
 | Journal sets `_SYSTEMD_UNIT` and `_UID` from sender credentials; unprivileged users cannot write `aos-audit`. | `Observe.Sender`, `Report.trustedMatch` |
 | Secrets credentials tmpfs is outside the upper layer and never logged. | `Secrets.State.delivered`, `Disclosure` |

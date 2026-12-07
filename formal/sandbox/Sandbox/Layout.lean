@@ -44,11 +44,10 @@ On the host's `/run`; gone at reboot.
 | --- | --- |
 | `daemon.sock` | The daemon's socket (`Wire`), mode 0666: identity comes from the kernel, not from file permissions. |
 | `netns/ID` | The sandbox's network namespace, bind-mounted. |
-| `ID/root/` | The mounted root filesystem nspawn starts from. |
-| `ID/store/` | Store staging: one bind mount per visible store path; slave-bound at `/nix/store`. |
+| `ID/root/` | The mounted root filesystem nspawn starts from (including local `/nix/var`). |
+| `ID/store/` | Writable XFS-quota `/nix/store` staging mount with read-only lower closure submounts; slave-bound at `/nix/store`. |
 | `ID/mnt/` | Attachment staging: one mount per attachment; slave-bound at `/mnt`. |
 | `ID/exec.sock` | PID 1's command socket (`Init`), mode 0600, never visible inside. |
-| `ID/nix.sock` | The Nix proxy's socket, bound at `/nix/var/nix/daemon-socket/socket`. |
 | `ID/secrets/NAME` | A secret value staged for one start; removed once the unit is active. |
 | `ID/sockets/NAME` | A forwarded socket's listener; the directory is bound at `/run/host/sockets`. |
 | `ID/resolv.conf` | Names the gateway when the spec has `dns`; empty otherwise. |
@@ -62,7 +61,6 @@ On the host's `/run`; gone at reboot.
 | `aos-sandbox-ID.service` | The sandbox: a transient unit running `systemd-nspawn` (`Unit`). |
 | `aos-sandbox-ID-pub-N.socket`, `.service` | The spec's Nth published port. |
 | `aos-sandbox-ID-sock-NAME.socket`, `.service` | One forwarded socket. |
-| `aos-sandbox-ID-nix.service` | `aos-sbx-nixproxy` for this sandbox. |
 | `sbxID` | The host end of the sandbox's interface; the sandbox end is `host0`. |
 
 Identifiers are never reused, so a unit name, an interface name, and a
@@ -130,7 +128,6 @@ inductive Runtime where
   | store
   | mnt
   | execSocket
-  | nixSocket
   | secrets
   | secret (name : Text)
   | sockets
@@ -142,7 +139,6 @@ def Runtime.relative : Runtime → Text
   | .store => t!"store"
   | .mnt => t!"mnt"
   | .execSocket => t!"exec.sock"
-  | .nixSocket => t!"nix.sock"
   | .secrets => t!"secrets"
   | .secret name => t!"secrets/" ++ name
   | .sockets => t!"sockets"
@@ -183,10 +179,6 @@ def publishUnit (id index : Nat) : Text :=
 /-- The units of a forwarded socket, without their suffix. -/
 def socketUnit (id : Nat) (name : Text) : Text :=
   t!"aos-sandbox-" ++ decimal id ++ t!"-sock-" ++ name
-
-/-- A sandbox's Nix proxy unit. -/
-def proxyUnit (id : Nat) : Text :=
-  t!"aos-sandbox-" ++ decimal id ++ t!"-nix.service"
 
 /-- The host end of a sandbox's interface. -/
 def interface (id : Nat) : Text :=
@@ -235,40 +227,6 @@ theorem netns_injective {a b : Nat} (small : a < maxId) (small' : b < maxId)
     (same : netns a = netns b) : a = b :=
   decimal_injective (List.append_cancel_left same) (Nat.lt_of_lt_of_le small maxId_digits)
     (Nat.lt_of_lt_of_le small' maxId_digits)
-
-/-- Two sandboxes never share a Nix proxy unit name. -/
-theorem proxyUnit_injective {a b : Nat} (small : a < maxId) (small' : b < maxId)
-    (same : proxyUnit a = proxyUnit b) : a = b := by
-  have inner : decimal a = decimal b := by simpa [proxyUnit] using same
-  exact decimal_injective inner (Nat.lt_of_lt_of_le small maxId_digits)
-    (Nat.lt_of_lt_of_le small' maxId_digits)
-
-/-- A sandbox unit name and a Nix proxy unit name never collide, for any two
-sandbox identifiers. -/
-theorem unit_ne_proxyUnit (a b : Nat) : unit a ≠ proxyUnit b := by
-  intro eq
-  simp only [unit, proxyUnit, List.append_assoc] at eq
-  have tail : decimal a ++ t!".service" = decimal b ++ t!"-nix.service" :=
-    List.append_cancel_left eq
-  have hrev := congrArg List.reverse tail
-  simp only [List.reverse_append] at hrev
-  have hdrop : (t!".service").reverse ++ (decimal a).reverse =
-      (t!".service").reverse ++ ((t!"-nix").reverse ++ (decimal b).reverse) := by
-    simpa [List.append_assoc] using hrev
-  have hc := List.append_cancel_left hdrop
-  cases ha : (decimal a).reverse with
-  | nil =>
-    have := digitsRev_ne_nil a
-    simp [decimal] at ha
-    exact this ha
-  | cons ch rest =>
-    rw [ha] at hc
-    simp only [List.reverse_cons, List.reverse_nil, List.nil_append, List.cons_append,
-      List.cons.injEq] at hc
-    have hmem : ch ∈ decimal a := List.mem_reverse.mp (by simp [ha])
-    have hdig := decimal_digits a ch hmem
-    rw [hc.1] at hdig
-    simp [digitValue] at hdig
 
 /-- Distinct sandboxes never share any persistent item path (even across
 different items, because the sandbox directory component is decimal-only and

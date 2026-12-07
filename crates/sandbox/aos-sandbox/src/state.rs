@@ -309,7 +309,7 @@ pub fn detect_residue_with_units(id: u64, live_units: &[String]) -> Vec<Residue>
     if Path::new(&netns(id)).exists() {
         out.push(Residue::Net);
     }
-    if Path::new(&Runtime::Store.path(id)).exists() {
+    if crate::rootfs::is_mountpoint(Path::new(&Runtime::Store.path(id))) {
         out.push(Residue::Store);
     }
     if Path::new(&Runtime::Mnt.path(id)).exists() {

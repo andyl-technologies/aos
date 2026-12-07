@@ -40,17 +40,16 @@ use aos_sandbox_core::init_proto::{
     accept_pty, environment, exit_status, identity, workdir,
 };
 use aos_sandbox_core::layout::{
-    Item, MAX_ID, Runtime, interface, netns, proxy_unit, publish_unit, run_dir, sandbox_dir,
+    Item, MAX_ID, Runtime, interface, netns, publish_unit, run_dir, sandbox_dir,
     socket_unit, take_id, unit, view,
 };
 use aos_sandbox_core::lifecycle::{Op, Phase, next as phase_next};
-use aos_sandbox_core::nix_proxy::classify;
 use aos_sandbox_core::report::{AuditRecord, TRUSTED_MATCH, UnitState, console_match, observe_phase};
 use aos_sandbox_core::spec::{
-    Allow, AttachSource, Attachment, Limits, Network, Spec, StoreMode, Target, parse_env_entry,
+    Allow, AttachSource, Attachment, Limits, Network, Spec, Target, parse_env_entry,
 };
 use aos_sandbox_core::store_plan::{
-    StoreAction, StoreGraph, closure as store_closure, procedure as store_procedure,
+    StoreGraph, closure as store_closure, procedure as store_procedure,
 };
 use aos_sandbox_core::text::{parse_number, valid_name};
 use aos_sandbox_core::tree::{Copied, Node, export_node, valid_entry};
@@ -134,8 +133,8 @@ fn replays_all_formal_conformance_vectors() {
         failures.join("\n\n")
     );
     assert_eq!(
-        total_vectors, 266,
-        "expected all 266 formal conformance vectors to be replayed"
+        total_vectors, 261,
+        "expected all 261 formal conformance vectors to be replayed"
     );
 }
 
@@ -162,8 +161,6 @@ fn dispatch_vector(command: &str, input: &Value) -> Value {
         "ports" => run_ports_vector(input),
         "procedure" => run_procedure_vector(input),
         "programs" => run_programs_vector(),
-        "proxy" => run_proxy_vector(input),
-        "proxy-session" => run_proxy_session_vector(input),
         "quota" => run_quota_vector(input),
         "reply" => run_reply_vector(input),
         "report" => run_report_vector(input),
@@ -864,16 +861,6 @@ fn run_request_vector(input: &Value) -> Value {
     }
 }
 
-fn run_proxy_vector(input: &Value) -> Value {
-    let classes: Vec<&str> = input["ops"]
-        .as_array()
-        .expect("ops")
-        .iter()
-        .map(|v| classify(v.as_u64().expect("op")).as_str())
-        .collect();
-    json!({"classes": classes})
-}
-
 fn run_tree_vector(input: &Value) -> Value {
     let copied: Vec<Value> = input["nodes"]
         .as_array()
@@ -930,7 +917,6 @@ fn run_layout_vector(input: &Value) -> Value {
         "store": Runtime::Store.path(id),
         "mnt": Runtime::Mnt.path(id),
         "execSocket": Runtime::ExecSocket.path(id),
-        "nixSocket": Runtime::NixSocket.path(id),
         "secret": Runtime::Secret(name).path(id),
         "socket": Runtime::Socket(name).path(id),
         "resolvConf": Runtime::ResolvConf.path(id),
@@ -939,7 +925,6 @@ fn run_layout_vector(input: &Value) -> Value {
         "unit": unit(id),
         "publishUnit": publish_unit(id, index),
         "socketUnit": socket_unit(id, name),
-        "proxyUnit": proxy_unit(id),
         "interface": interface(id),
         "egressChain": egress_chain(id),
         "hostChain": host_chain(id),
@@ -1185,7 +1170,6 @@ fn dummy_request(verb: &str, id: u64, fresh: u64, name: String, seed: bool) -> R
         version: 1,
         name: "x".to_string(),
         base: "/nix/store/x".to_string(),
-        store: StoreMode::Closure,
         roots: Vec::new(),
         limits: Limits {
             memory: 0,
@@ -1304,9 +1288,9 @@ fn run_programs_vector() -> Value {
         serde_json::from_str(&fs::read_to_string(&expected_path).expect("read programs table"))
             .expect("parse programs table");
     let programs = table["programs"].as_array().expect("programs array");
-    assert_eq!(programs.len(), 11, "expected all 11 runtime binaries");
+    assert_eq!(programs.len(), 10, "expected all 10 runtime binaries");
     let commands = table["commands"].as_array().expect("commands array");
-    assert_eq!(commands.len(), 34, "expected all 34 vector commands");
+    assert_eq!(commands.len(), 32, "expected all 32 vector commands");
     table
 }
 
@@ -1819,93 +1803,4 @@ fn run_caches_vector(input: &Value) -> Value {
         .collect();
 
     json!({"views": views})
-}
-
-fn run_proxy_session_vector(input: &Value) -> Value {
-    let mode = match input["mode"].as_str().expect("mode") {
-        "closure" => StoreMode::Closure,
-        "open" => StoreMode::Open,
-        other => panic!("unknown mode {other}"),
-    };
-    let graph_entries: Vec<(String, Vec<String>)> = input["graph"]
-        .as_array()
-        .expect("graph")
-        .iter()
-        .map(|e| (e["path"].as_str().expect("path").to_string(), str_vec(&e["refs"])))
-        .collect();
-    let fuel = graph_entries
-        .iter()
-        .fold(16usize, |n, (_, refs)| n + 1 + refs.len());
-    let graph = StoreGraph::from_entries(graph_entries);
-    let mut desired = str_vec(&input["desired"]);
-    let mut roots = str_vec(&input["roots"]);
-    let mut mounted = str_vec(&input["mounted"]);
-    let mut replies = Vec::new();
-
-    for req in input["requests"].as_array().expect("requests") {
-        let reply = match req["kind"].as_str().expect("kind") {
-            "query" => "ok",
-            "administer" | "override" => "refused",
-            "realize" => {
-                let outputs = str_vec(&req["outputs"]);
-                let mut next_desired = desired.clone();
-                for out in outputs {
-                    if !next_desired.contains(&out) {
-                        next_desired.push(out);
-                    }
-                }
-                match mode {
-                    StoreMode::Open => {
-                        desired = next_desired.clone();
-                        roots = next_desired;
-                        mounted.clear();
-                        "ok"
-                    }
-                    StoreMode::Closure | StoreMode::Local => {
-                        if let Some(target) = store_closure(&graph, &next_desired, fuel) {
-                            if let Some(actions) =
-                                store_procedure(&graph, &roots, &mounted, &next_desired, &target)
-                            {
-                                let mut next_roots = roots.clone();
-                                let mut next_mounted = mounted.clone();
-                                for act in actions {
-                                    match act {
-                                        StoreAction::AddRoot(p) => next_roots.push(p),
-                                        StoreAction::DropRoot(p) => {
-                                            next_roots.retain(|q| q != &p);
-                                        }
-                                        StoreAction::Mount(p) => {
-                                            if !next_mounted.contains(&p) {
-                                                next_mounted.push(p);
-                                            }
-                                        }
-                                        StoreAction::Unmount(p) => {
-                                            next_mounted.retain(|q| q != &p);
-                                        }
-                                    }
-                                }
-                                desired = next_desired;
-                                roots = next_roots;
-                                mounted = next_mounted;
-                                "ok"
-                            } else {
-                                "failed"
-                            }
-                        } else {
-                            "failed"
-                        }
-                    }
-                }
-            }
-            other => panic!("unknown proxy request {other}"),
-        };
-        replies.push(reply);
-    }
-
-    json!({
-        "replies": replies,
-        "desired": desired,
-        "roots": roots,
-        "mounted": mounted,
-    })
 }

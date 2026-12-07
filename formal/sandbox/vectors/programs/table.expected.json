@@ -21,8 +21,6 @@
     "ports",
     "procedure",
     "programs",
-    "proxy",
-    "proxy-session",
     "quota",
     "reply",
     "report",
@@ -58,11 +56,9 @@
     "Sandbox.Lifecycle",
     "Sandbox.Limits",
     "Sandbox.Net",
-    "Sandbox.NixProxy",
     "Sandbox.Observe",
     "Sandbox.Policy",
     "Sandbox.Programs",
-    "Sandbox.Proxy",
     "Sandbox.Relation",
     "Sandbox.Report",
     "Sandbox.Secrets",
@@ -313,32 +309,6 @@
       "vectors": [
         "attach",
         "layout"
-      ]
-    },
-    {
-      "denied": [
-        "hostRoot",
-        "nftablesWrite",
-        "storeMount",
-        "bindMount",
-        "rootfsWrite",
-        "secretRead",
-        "auditWrite",
-        "unitControl",
-        "network"
-      ],
-      "identity": {
-        "system": "nobody"
-      },
-      "modules": [
-        "Sandbox.NixProxy",
-        "Sandbox.Proxy"
-      ],
-      "name": "aos-sbx-nixproxy",
-      "role": "Unprivileged Nix worker-protocol proxy: refuses administrative ops, strips SetOptions overrides, and triggers store sync after realizations.",
-      "vectors": [
-        "proxy",
-        "proxy-session"
       ]
     },
     {

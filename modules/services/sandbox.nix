@@ -509,7 +509,6 @@ in {
           AOS_SANDBOX_HELPER_PATH = helperPath;
           AOS_SANDBOX_NSPAWN = "${pkgs.systemd}/bin/systemd-nspawn";
           AOS_SANDBOX_SOCKET_PROXYD = "${pkgs.systemd}/lib/systemd/systemd-socket-proxyd";
-          AOS_SANDBOX_NIX_PROXY_USER = "nobody";
           PATH = helperPath;
         };
         serviceConfig = {

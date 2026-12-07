@@ -26,7 +26,7 @@ use aos_sandbox_core::init_proto::{Control, DEFAULT_LIMIT, Reply, exit_status};
 use aos_sandbox_core::layout::daemon_socket;
 use aos_sandbox_core::spec::{
     Allow, AttachSource, Attachment, Cache, Limits, Network, Secret, SecretSource, Socket, Spec,
-    StoreMode, Target,
+    Target,
 };
 use aos_sandbox_core::wire::{WireResult, grant_to_json};
 use base64::Engine;
@@ -1490,7 +1490,6 @@ fn build_spec_from_flags(
                 version: 1,
                 name: st["name"].as_str().unwrap_or("sandbox").to_string(),
                 base: String::new(),
-                store: StoreMode::Closure,
                 roots: Vec::new(),
                 limits: Limits {
                     memory: 512 * 1024 * 1024,
@@ -1524,7 +1523,6 @@ fn build_spec_from_flags(
             version: 1,
             name: inv.args[0].clone(),
             base: default_image.to_string(),
-            store: StoreMode::Closure,
             roots: Vec::new(),
             limits: Limits {
                 memory: 512 * 1024 * 1024,
@@ -1564,13 +1562,6 @@ fn build_spec_from_flags(
 
     if let Some(img) = flag_value(inv, "image") {
         spec.base = img.to_string();
-    }
-    if let Some(store_raw) = flag_value(inv, "store") {
-        spec.store = match store_raw {
-            "open" => StoreMode::Open,
-            "local" => StoreMode::Local,
-            _ => StoreMode::Closure,
-        };
     }
     let root_vals = flag_values(inv, "root");
     if !root_vals.is_empty() {
@@ -2455,14 +2446,6 @@ fn apply_spec_overlay(spec: &mut Spec, overlay: &Value) -> Result<(), (i32, Stri
         .and_then(Value::as_str)
     {
         spec.base = base.to_string();
-    }
-    if let Some(store) = obj.get("store").and_then(Value::as_str) {
-        spec.store = match store {
-            "open" => StoreMode::Open,
-            "local" => StoreMode::Local,
-            "closure" => StoreMode::Closure,
-            other => return Err((2, format!("invalid store mode `{other}` in spec/profile"))),
-        };
     }
     if let Some(roots) = obj.get("roots").and_then(Value::as_array) {
         spec.roots = roots

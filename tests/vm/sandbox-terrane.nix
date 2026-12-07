@@ -12,9 +12,9 @@
 ##!    stripping (`0555`), `--noexec`, and atomic `MOVE_MOUNT_BENEATH` refresh
 ##!    via `aos-sandbox refresh`.
 ##! 4. Workspace seeding via `--seed terrane:<ref>`.
-##! 5. In-sandbox `StoreMode::Local` (`--store local`): writable XFS-quota
-##!    `/nix/store` + `/nix/var` with NO host `nix-daemon` socket bound into
-##!    the sandbox, running builds inside the sandbox's own cgroup & quota.
+##! 5. Unified local store: writable XFS-quota `/nix/store` + `/nix/var` with
+##!    NO host `nix-daemon` socket bound into the sandbox, running builds inside
+##!    the sandbox's own cgroup & quota.
 ##! 6. Online two-mark `terrane-gc --fs-root /var/lib/terrane/store --once`.
 ##! 7. `aos-sandbox rm` / `ls` CLI aliases and formal-model policy enforcement.
 {
@@ -249,11 +249,11 @@ in
       assert run_as("alice", "aos-sandbox exec consumer -- cat /mnt/art/data.txt").strip() == "v2"
       assert run_as("alice", "aos-sandbox exec consumer -- /mnt/art/tool.sh").strip() == "tool-ran-v2"
 
-      # 8. Seed a brand-new sandbox using `--seed terrane:heads/artifacts` AND `--store local`!
+      # 8. Seed a brand-new sandbox using `--seed terrane:heads/artifacts`!
       #    Verify writable in-sandbox `/nix/store` (XFS-quota-backed) and NO host nix-daemon socket!
       run_as(
           "alice",
-          f"aos-sandbox create seeded --store local --image {shlex.quote(BASE_IMAGE)} --seed terrane:heads/artifacts",
+          f"aos-sandbox create seeded --image {shlex.quote(BASE_IMAGE)} --seed terrane:heads/artifacts",
       )
       run_as("alice", "aos-sandbox start seeded")
       assert run_as("alice", "aos-sandbox exec seeded -- cat /work/data.txt").strip() == "v2"

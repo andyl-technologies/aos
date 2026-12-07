@@ -21,6 +21,7 @@
   };
 
   baseImage = "${pkgs.aos-sandbox-base-image}";
+  pythonPkg = "${pkgs.python3}";
   pythonBin = "${pkgs.python3}/bin/python3";
 in
   testing.mkVMTest {
@@ -36,6 +37,7 @@ in
       import textwrap
 
       BASE_IMAGE = ${builtins.toJSON baseImage}
+      PY_PKG = ${builtins.toJSON pythonPkg}
       PY = ${builtins.toJSON pythonBin}
 
       USERS = {
@@ -269,7 +271,7 @@ in
 
       sec_id = int(run_as(
           "alice",
-          f"aos-sandbox create secbox --image {shlex.quote(BASE_IMAGE)} --store open "
+          f"aos-sandbox create secbox --image {shlex.quote(BASE_IMAGE)} --root {shlex.quote(PY_PKG)} "
           "--secret-file API_KEY=/var/home/alice/api.key "
           "--secret-supplied tok "
           "--socket AGENT_SOCK=/var/home/alice/agent.sock "
