@@ -1,6 +1,0 @@
-{"steps": [
- {"op": "claimScan", "deployment": 0, "placement": 7},
- {"op": "writeScan", "deployment": 0, "placement": 7, "incarnation": 0, "claim": 1},
- {"op": "claimScan", "deployment": 0, "placement": 7},
- {"op": "writeScan", "deployment": 0, "placement": 7, "incarnation": 0, "claim": 1},
- {"op": "writeScan", "deployment": 0, "placement": 7, "incarnation": 0, "claim": 2}]}

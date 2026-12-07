@@ -1,7 +1,0 @@
-{"route": "admitted",
- "operation": "blob",
- "name": "app",
- "digest":
- "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
- "class": "oci",
- "action": "pull"}

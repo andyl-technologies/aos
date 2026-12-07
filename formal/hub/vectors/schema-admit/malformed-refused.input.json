@@ -1,9 +1,0 @@
-{
- "binary": {
-  "lineage": 7,
-  "oldest": 0,
-  "newest": 27
- },
- "database": "malformed",
- "steps": []
-}

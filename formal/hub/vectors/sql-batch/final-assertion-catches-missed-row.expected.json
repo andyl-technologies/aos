@@ -1,7 +1,0 @@
-{"statement": 4,
- "rows":
- [{"version": 5, "value": "idle", "table": "gc_state", "key": "cache1"},
-  {"version": 1, "value": "planned", "table": "plans", "key": "p1"},
-  {"version": 3, "value": "active", "table": "objects", "key": "o1"}],
- "reason": "check-failed",
- "committed": false}

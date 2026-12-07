@@ -1,9 +1,0 @@
-{"unreferenced": [7],
- "steps":
- [{"accepted": true},
-  {"accepted": true},
-  {"reason": "notLinked", "accepted": false}],
- "oci_tags": [],
- "oci_tag_history": [],
- "oci_repository_objects": [],
- "oci_release_roots": []}

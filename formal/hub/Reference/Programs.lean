@@ -8,7 +8,7 @@ import Reference.Run
 `programs` prints `Hub.Programs`: every program with its modules, commands,
 and denied capabilities, plus the sorted lists of every module and every
 command. The project's check compares those two lists with the files under
-`Hub/` and the directories under `vectors/`.
+`Hub/` and the files under `vectors/`.
 
 ```text
 input:  {}

@@ -1,5 +1,0 @@
-{"steps": [{"accepted": true}, {"accepted": true}],
- "org_usage": [{"used": 100, "owed": 100, "meter": "org-1/bytes", "cap": 100}],
- "charges":
- [{"reserved_until": null, "meter": "org-1/bytes", "id": 1, "amount": 40},
-  {"reserved_until": null, "meter": "org-1/bytes", "id": 2, "amount": 60}]}

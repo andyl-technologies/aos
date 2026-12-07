@@ -43,7 +43,7 @@ every command is assigned to a program and no name is listed twice. Outside
 it, the `hub-model` command `programs` prints the table, with `modules` the
 sorted `allModules` and `commands` the sorted `allCommands`; the project's
 check compares the first with the files under `Hub/` and the second with the
-directories under `vectors/`, and fails on any difference. A module is
+files under `vectors/`, and fails on any difference. A module is
 therefore assigned to a program or to `shared`, or the check fails.
 
 ## Theorems
@@ -105,7 +105,7 @@ structure Program where
   deriving DecidableEq, Repr
 
 /-- Every model command an implementation must reproduce, named after its
-directory under `vectors/`. -/
+file under `vectors/`. -/
 def modelCommands : List String :=
   ["authority-admission", "authority-issuer", "authority-lease", "authority-ledger",
    "authority-reclaim", "authority-session", "authority-system", "backup-verify", "cache-deletion",
@@ -137,7 +137,7 @@ program has to reproduce it. -/
 def tableCommand : String := "programs"
 
 /-- Every command of `hub-model`. The project's check compares this, sorted,
-with the directories under `vectors/`. -/
+with the files under `vectors/`. -/
 def allCommands : List String :=
   modelCommands ++ [tableCommand]
 

@@ -537,16 +537,18 @@ confirm each with a test against the real system. The two that matter most:
 ## Conformance vectors
 
 `hub-model COMMAND INPUT` prints the model's answer to one JSON input,
-computed by the definitions the theorems are about. `vectors/COMMAND/` holds
-checked-in pairs `NAME.input.json` and `NAME.expected.json`. To add one, write
-the input, generate the expected file with `hub-model`, and review it before
-committing: an answer that surprises is a defect in the model or the adapter.
+computed by the definitions the theorems are about. `vectors/COMMAND.json`
+holds that command's cases, each a name, an input, and the expected answer.
+`hub-model replay vectors` checks them all. To add a case, write its name and
+input, run `hub-model record vectors` to fill in the answer, and review it
+before committing: an answer that surprises is a defect in the model or the
+adapter.
 
 ## Building and checking
 
 `nix-build -A checks.formal.hub` builds the library with warnings as errors,
 runs the axiom audit, replays every vector, and compares `Hub.Programs` with
-the files under `Hub/` and the directories under `vectors/`.
+the files under `Hub/` and the files under `vectors/`.
 
 Change a definition and its theorems in the same commit as the design change
 they describe. A new platform fact becomes a definition or a hypothesis,

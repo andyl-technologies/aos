@@ -1,6 +1,0 @@
-{
-  "lease": {
-    "ttl": 125,
-    "heartbeat": 60
-  }
-}

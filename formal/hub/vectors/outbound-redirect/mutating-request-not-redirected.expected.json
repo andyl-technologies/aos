@@ -1,3 +1,0 @@
-{"result": "refused",
- "requested": ["https://a.example.com#0"],
- "reason": "mutating_redirect"}

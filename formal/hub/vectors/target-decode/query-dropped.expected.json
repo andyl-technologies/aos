@@ -1,6 +1,0 @@
-{"route": 2,
- "relative_path": "nix-cache-info",
- "path": "/pkgs/nix-cache-info",
- "class": "nix_cache",
- "canonical_hex": "2f706b67732f6e69782d63616368652d696e666f",
- "base_path": "/pkgs"}

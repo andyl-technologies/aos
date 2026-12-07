@@ -1,4 +1,0 @@
-{"rows":
- [{"version": 4, "value": "active", "table": "tickets", "key": "t2"},
-  {"version": 5, "value": "idle", "table": "gc_state", "key": "c1"}],
- "committed": true}

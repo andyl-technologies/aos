@@ -30,7 +30,7 @@ vectors for the commands that cover it.
 
 The library is 401 modules with 6,450 theorems (6,404 not counting rewrite
 lemmas marked `@[simp]`). Its executable has 130 model commands plus
-`programs`, and 1,642 checked-in vector pairs. The axiom audit covers 73,251
+`programs`, and 1,642 checked-in vectors. The axiom audit covers 73,251
 declarations.
 
 The model uses only Lean's core library. It is built by the AOS
@@ -591,13 +591,15 @@ states what is proved; this list is what is open.
 
 `hub-model COMMAND INPUT` reads one JSON input and prints the model's answer,
 computed by the definitions the theorems are about.
-`formal/hub/vectors/COMMAND/` holds inputs and the model's answers for that
-command: `NAME.input.json` and `NAME.expected.json`.
+`formal/hub/vectors/COMMAND.json` holds that command's cases. Each case has a
+`name`, an `input`, and the `expected` answer. `hub-model replay vectors`
+checks every case, and `hub-model record vectors` rewrites the answers in one
+standard layout, so a recorded file changes only where an answer changed.
 
 The second column names the programs that must reproduce the command's
 vectors, as `Hub.Programs` assigns them. Beside these 130 commands,
 `programs` has one vector: the program table, which the project check
-(`tests/formal`) compares with the modules and vector directories in the
+(`tests/formal`) compares with the modules and vector files in the
 tree.
 
 **SQL transactions** (6 commands, 64 vectors)
@@ -865,7 +867,7 @@ To iterate, build the Lean package once and run Lake in the project:
 lean=$(nix-build -A pkgs.lean4 --no-out-link)
 cd formal/hub
 PATH="$lean/bin:$PATH" lake build
-.lake/build/bin/hub-model lease vectors/lease/takeover-fences-old-holder.input.json
+.lake/build/bin/hub-model replay vectors
 ```
 
 ## Changing the model

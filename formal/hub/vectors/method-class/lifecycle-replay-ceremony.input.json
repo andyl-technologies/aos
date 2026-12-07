@@ -1,8 +1,0 @@
-{"methods": [
-  {"service": "OperationService", "method": "CancelOperation"},
-  {"service": "OperationService", "method": "RetryOperation"},
-  {"service": "DeliveryService", "method": "ResumeDeliveryDestination"},
-  {"service": "ContainerService", "method": "CancelContainerGcRun"},
-  {"service": "ContainerService", "method": "RequeueContainerGcPlacementAction"},
-  {"service": "InstanceService", "method": "TriggerInstanceMaintenance"},
-  {"service": "IdentityService", "method": "AcceptInvitation"}]}

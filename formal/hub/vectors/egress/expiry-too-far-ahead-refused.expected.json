@@ -1,5 +1,0 @@
-{"steps":
- [{"reason": "nonce:tooFarAhead", "accepted": false}, {"accepted": true}],
- "sent": [],
- "ready": [{"nonce": 1, "expires": 165}],
- "nonces": [{"nonce": 1, "expires": 165}]}

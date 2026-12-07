@@ -1,9 +1,0 @@
-{"steps": [
- {"op": "capture", "deployment": 0},
- {"op": "claimScan", "deployment": 0, "placement": 7},
- {"op": "restore", "snapshot": 0},
- {"op": "writeScan", "deployment": 0, "placement": 7, "incarnation": 0, "claim": 1},
- {"op": "reconcile", "deployment": 1},
- {"op": "claimScan", "deployment": 1, "placement": 7},
- {"op": "writeScan", "deployment": 1, "placement": 7, "incarnation": 0, "claim": 1},
- {"op": "writeScan", "deployment": 1, "placement": 7, "incarnation": 1, "claim": 1}]}

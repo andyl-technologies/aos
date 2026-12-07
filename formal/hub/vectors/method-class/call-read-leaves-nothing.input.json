@@ -1,6 +1,0 @@
-{"methods": [{"service": "RegistryService", "method": "GetRegistry"}],
- "listing": false,
- "calls": [
-   {"op": "call", "service": "RegistryService", "method": "GetRegistry"},
-   {"op": "call", "service": "IdentityService", "method": "ListMemberships"},
-   {"op": "read"}]}

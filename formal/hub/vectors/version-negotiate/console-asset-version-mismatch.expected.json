@@ -1,8 +1,0 @@
-{"operations":
- [{"outcome": "missingCapability",
-   "name": "serve-console",
-   "capability": "console_asset_version:3f9a"},
-  {"version": 2, "outcome": "agreed", "name": "inventory"}],
- "messages": [],
- "failClosed": ["serve-console"],
- "deletes": []}

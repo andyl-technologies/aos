@@ -1,8 +1,0 @@
-{"steps": [],
- "row": null,
- "replicas": [],
- "registry": [],
- "lock": null,
- "finished": [],
- "commits": [],
- "admission": {"verdict": "foreignLineage", "plan": []}}

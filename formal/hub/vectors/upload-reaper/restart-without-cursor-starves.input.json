@@ -1,6 +1,0 @@
-{"sessions": [{"session": 1, "admit": {"declared": {"digest": 7, "size": 100}, "pins": 1, "expiresAt": 100}, "history": [{"op": "freeze", "expected": 1, "current": 1, "now": 20}, {"op": "stageVerified", "expected": 2, "current": 1, "now": 25}, {"op": "permit", "expected": 3, "current": 1, "now": 30}]}, {"session": 2, "admit": {"declared": {"digest": 7, "size": 100}, "pins": 1, "expiresAt": 100}, "history": [{"op": "freeze", "expected": 1, "current": 1, "now": 20}, {"op": "stageVerified", "expected": 2, "current": 1, "now": 25}, {"op": "permit", "expected": 3, "current": 1, "now": 30}]}, {"session": 3, "admit": {"declared": {"digest": 7, "size": 100}, "pins": 1, "expiresAt": 100}, "history": []}, {"session": 4, "admit": {"declared": {"digest": 7, "size": 100}, "pins": 1, "expiresAt": 100}, "history": []}, {"session": 5, "admit": {"declared": {"digest": 7, "size": 100}, "pins": 1, "expiresAt": 100}, "history": []}],
- "steps": [
-  {"op": "sweep", "replica": "boot-1", "now": 5000},
-  {"op": "sweep", "replica": "boot-2", "now": 5000},
-  {"op": "sweep", "replica": "boot-3", "now": 5000}
-]}

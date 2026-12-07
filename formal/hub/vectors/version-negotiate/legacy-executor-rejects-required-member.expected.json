@@ -1,8 +1,0 @@
-{"operations": [],
- "messages": [],
- "failClosed": [],
- "deletes":
- [{"effect": "rejected"},
-  {"effect": "rejected"},
-  {"effect": "rejected"},
-  {"effect": "rejected"}]}

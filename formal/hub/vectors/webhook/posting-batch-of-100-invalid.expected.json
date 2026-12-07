@@ -1,7 +1,0 @@
-{"webhook_deliveries": [],
- "verify": [],
- "steps": [],
- "posts": [],
- "posting": {"valid": false, "may_post": [true, true, false]},
- "deleted_webhooks": [],
- "backoff_secs": []}

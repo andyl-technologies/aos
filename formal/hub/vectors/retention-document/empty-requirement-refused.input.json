@@ -1,8 +1,0 @@
-{
-  "selector": {
-    "semver": {
-      "requirement": "",
-      "include_prereleases": true
-    }
-  }
-}

@@ -1,4 +1,0 @@
-{"protocol": {"version": 1, "outcome": "agreed"},
- "pairing": "console",
- "operations": [{"version": 1, "outcome": "agreed", "name": "head"}],
- "console": {"outcome": "noCommonVersion"}}

@@ -1,7 +1,0 @@
-{"operations":
- [{"outcome": "noCommonVersion", "name": "versioned-gc"},
-  {"outcome": "noCommonVersion", "name": "inventory"},
-  {"version": 3, "outcome": "agreed", "name": "serve-console"}],
- "messages": [],
- "failClosed": ["versioned-gc", "inventory"],
- "deletes": []}

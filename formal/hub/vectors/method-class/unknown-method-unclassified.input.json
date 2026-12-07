@@ -1,4 +1,0 @@
-{"methods": [
-  {"service": "RegistryService", "method": "DropRegistryNow"},
-  {"service": "ChangeRequestService", "method": "AddComment"},
-  {"service": "RegistryService", "method": "GetRegistry"}]}

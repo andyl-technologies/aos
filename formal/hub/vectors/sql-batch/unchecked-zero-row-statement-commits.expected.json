@@ -1,4 +1,0 @@
-{"rows":
- [{"version": 4, "value": "carol", "table": "leases", "key": "r1"},
-  {"version": 1, "value": "takeover", "table": "audit", "key": "e1"}],
- "committed": true}

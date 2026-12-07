@@ -1,2 +1,0 @@
-{"manifest": "specified", "mode": "replicated", "database": "postgres", "localFiles": false,
- "overrides": [{"database": "postgres", "mechanism": "jobClaim", "present": true, "durable": true, "carriesToken": true, "guards": []}]}

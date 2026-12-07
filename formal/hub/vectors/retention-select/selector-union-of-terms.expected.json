@@ -1,6 +1,0 @@
-{"roots":
- [{"kind": "catalog"},
-  {"release_id": 5, "kind": "release"},
-  {"release_id": 3, "kind": "release"},
-  {"release_id": 2, "kind": "channel", "channel": "stable"},
-  {"release_id": 1, "kind": "channel", "channel": "stable"}]}

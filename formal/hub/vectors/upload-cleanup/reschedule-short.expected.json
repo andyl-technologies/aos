@@ -1,5 +1,0 @@
-{"specified": {"delaySeconds": 10, "action": "reschedule"},
- "deadlines": {"terminal": 286390, "abort": 286390, "abandoned": 87400},
- "deadline": 200000,
- "current": {"delaySeconds": 10, "action": "reschedule"},
- "admissible": false}

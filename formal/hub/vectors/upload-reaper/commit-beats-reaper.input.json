@@ -1,9 +1,0 @@
-{"sessions": [{"session": 1, "admit": {"declared": {"digest": 7, "size": 100}, "pins": 1, "expiresAt": 100}, "history": [{"op": "freeze", "expected": 1, "current": 1, "now": 20}, {"op": "stageVerified", "expected": 2, "current": 1, "now": 25}, {"op": "permit", "expected": 3, "current": 1, "now": 30}]}, {"session": 2, "admit": {"declared": {"digest": 7, "size": 100}, "pins": 1, "expiresAt": 100}, "history": [{"op": "freeze", "expected": 1, "current": 1, "now": 20}, {"op": "stageVerified", "expected": 2, "current": 1, "now": 25}]}],
- "steps": [
-  {"op": "sweep", "replica": "a", "now": 400},
-  {"op": "row", "session": 1, "transition": {"op": "commit", "expected": 4, "incarnation": 1, "upload": 0}},
-  {"op": "claim", "session": 1, "expected": 4, "now": 400},
-  {"op": "row", "session": 2, "transition": {"op": "abort", "expected": 3}},
-  {"op": "claim", "session": 2, "expected": 3, "now": 400},
-  {"op": "sweep", "replica": "a", "now": 400}
-]}

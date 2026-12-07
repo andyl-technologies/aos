@@ -1,1 +1,0 @@
-{"rule": "roundRobin", "budget": 2, "pass": [1, 5], "watch": 1, "rounds": 2}

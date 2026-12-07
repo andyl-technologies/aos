@@ -1,8 +1,0 @@
-{"portable": true,
- "guards":
- [{"transition": "ticket-begin",
-   "transactionSnapshot": true,
-   "statementSnapshot": true,
-   "serial": true,
-   "guard": "no active deletion job"}],
- "allBacked": true}

@@ -1,8 +1,0 @@
-{"catalogue": null,
- "archives":
- [{"reason": "digestMismatch", "accepted": false},
-  {"reason": "countMismatch", "accepted": false},
-  {"reason": "countMismatch", "accepted": false},
-  {"reason": "generationMismatch", "accepted": false},
-  {"reason": "foreignLineage", "accepted": false},
-  {"reason": "keyMissing", "accepted": false}]}

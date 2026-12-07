@@ -1,7 +1,0 @@
-{"now": 100, "steps": [
-  {"op": "admit", "nonce": 1, "expires": 103, "clock": 100},
-  {"op": "send", "nonce": 1, "expires": 103},
-  {"op": "prune", "clock": 105},
-  {"op": "tick", "elapsed": 3},
-  {"op": "prune", "clock": 108},
-  {"op": "admit", "nonce": 1, "expires": 103, "clock": 103}]}

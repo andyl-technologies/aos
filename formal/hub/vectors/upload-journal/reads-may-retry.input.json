@@ -1,8 +1,0 @@
-{"turns": [
-  {"now": 10, "op": "admit", "expiresAt": 1000},
-  {"now": 11, "op": "begin", "effect": 3, "read": true, "side": "completion", "nonce": 1},
-  {"now": 12, "op": "begin", "effect": 3, "read": true, "side": "completion", "nonce": 2},
-  {"now": 13, "op": "finish", "effect": 3, "nonce": 1, "receipt": 5},
-  {"now": 14, "op": "finish", "effect": 3, "nonce": 2, "receipt": 5},
-  {"now": 15, "op": "begin", "effect": 3, "read": true, "side": "completion", "nonce": 3}
-]}

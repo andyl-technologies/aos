@@ -49,35 +49,16 @@
             grep -E '^info: .*audited [0-9]+ ${library} declarations$' build.log
 
             mkdir -p "$out"
-            # Each directory of vectors is named after the command that replays it.
-            for input in vectors/*/*.input.json; do
-              command=$(basename "$(dirname "$input")")
-              vector=$(basename "$input" .input.json)
-              expected="vectors/$command/$vector.expected.json"
-
-              .lake/build/bin/${executable} "$command" "$input" | jq -S . > actual.json
-              jq -S . "$expected" > expected.json
-              if ! cmp -s actual.json expected.json; then
-                echo "${name} model vector $command/$vector differs from its expected output" >&2
-                diff -u expected.json actual.json >&2 || true
-                exit 1
-              fi
-              echo "$command/$vector" >> "$out/vectors"
-            done
-
-            # An expected file with no input would never be replayed.
-            for expected in vectors/*/*.expected.json; do
-              if [ ! -f "''${expected%.expected.json}.input.json" ]; then
-                echo "${name} model vector $expected has no input" >&2
-                exit 1
-              fi
-            done
+            # One file per command holds its cases. The executable replays
+            # them all and fails on a differing answer, a file with no
+            # command, or a command with no file.
+            .lake/build/bin/${executable} replay vectors | tee "$out/vectors"
 
             # The program table names modules and commands as text, so nothing
-            # in Lean ties it to the tree. A module or vector directory missing
+            # in Lean ties it to the tree. A module or vector file missing
             # from the table would be a part no program is told to implement.
-            table=vectors/programs/table.expected.json
-            jq -r '.modules[]' "$table" | sort > table-modules
+            table=vectors/programs.json
+            jq -r '.[0].expected.modules[]' "$table" | sort > table-modules
             find ${library} -name '*.lean' | sed -e 's#/#.#g' -e 's#\.lean$##' | sort > tree-modules
             if ! cmp -s table-modules tree-modules; then
               echo "${library}.Programs does not list exactly the model's modules" >&2
@@ -85,8 +66,8 @@
               exit 1
             fi
 
-            jq -r '.commands[]' "$table" | sort > table-commands
-            ls vectors | sort > tree-commands
+            jq -r '.[0].expected.commands[]' "$table" | sort > table-commands
+            ls vectors | sed -e 's#\.json$##' | sort > tree-commands
             if ! cmp -s table-commands tree-commands; then
               echo "${library}.Programs does not list exactly the vector commands" >&2
               diff -u table-commands tree-commands >&2 || true

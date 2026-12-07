@@ -1,9 +1,0 @@
-{"total": 16,
- "steps":
- [{"verdict": "stale", "charge": 9},
-  {"verdict": "duplicate", "charge": 9},
-  {"verdict": "duplicate", "charge": 7},
-  {"verdict": "duplicate", "charge": 9}],
- "effects": 3,
- "charges":
- [{"op": 10, "attempt": 1, "amount": 9}, {"op": 20, "attempt": 2, "amount": 7}]}

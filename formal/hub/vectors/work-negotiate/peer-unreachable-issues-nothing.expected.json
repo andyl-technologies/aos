@@ -1,8 +1,0 @@
-{"protocol": null,
- "pairing": "unreachable",
- "operations":
- [{"outcome": "missingCapability", "name": "head", "capability": "storageWork"},
-  {"outcome": "missingCapability",
-   "name": "delete_if_matches",
-   "capability": "storageWork"}],
- "console": null}

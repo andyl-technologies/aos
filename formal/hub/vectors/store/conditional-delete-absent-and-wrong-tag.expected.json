@@ -1,9 +1,0 @@
-{"objects": [{"object": null, "key": "k"}],
- "now": 0,
- "nextUpload": 1,
- "answers":
- [{"answer": "absent"},
-  {"upload": 0, "etag": 7, "answer": "stored"},
-  {"answer": "preconditionFailed"},
-  {"answer": "deleted"},
-  {"answer": "absent"}]}

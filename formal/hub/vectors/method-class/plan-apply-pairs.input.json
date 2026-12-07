@@ -1,9 +1,0 @@
-{"methods": [
-  {"service": "RegistryService", "method": "PlanCreateRegistry"},
-  {"service": "RegistryService", "method": "CreateRegistry"},
-  {"service": "RegistryService", "method": "DeleteRegistry"},
-  {"service": "DeliveryService", "method": "PlanDeliveryDestination"},
-  {"service": "DeliveryService", "method": "ApplyDeliveryDestination"},
-  {"service": "ContainerService", "method": "PlanRepairContainerUntrackedObject"},
-  {"service": "ContainerService", "method": "RepairContainerUntrackedObject"},
-  {"service": "ContainerService", "method": "ApplyContainerRegistryPurgeFence"}]}

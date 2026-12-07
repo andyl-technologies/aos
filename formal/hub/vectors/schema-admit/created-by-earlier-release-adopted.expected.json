@@ -1,9 +1,0 @@
-{"steps": [],
- "row": null,
- "replicas": [],
- "registry": [],
- "lock": null,
- "legacy": {"admitted": false},
- "finished": [],
- "commits": [],
- "admission": {"verdict": "adopt", "plan": [26, 27]}}

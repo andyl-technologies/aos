@@ -1,9 +1,0 @@
-{
-  "op": "authorize",
-  "visibility": "private",
-  "posture": "public",
-  "caller": {
-    "principal": null,
-    "attested": false
-  }
-}

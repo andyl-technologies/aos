@@ -1,7 +1,0 @@
-{"catalogue":
- {"steps": [{"accepted": true}, {"accepted": true}, {"accepted": true}],
-  "release": {"oldest": 0, "newest": 3},
-  "generation": 3,
-  "covered": false,
-  "archives": []},
- "archives": []}

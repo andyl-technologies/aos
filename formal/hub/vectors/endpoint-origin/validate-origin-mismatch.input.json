@@ -1,9 +1,0 @@
-{
-  "op": "validate",
-  "endpoint": "https://cache.example.com",
-  "listener": "https",
-  "authority": "cache.example.com:8443",
-  "tls": {
-    "sni": "cache.example.com"
-  }
-}

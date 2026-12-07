@@ -1,6 +1,0 @@
-{"route": 1,
- "relative_path": "v2/app/tags/list",
- "path": "/v2/app/tags/list",
- "class": "oci",
- "canonical_hex": "2f76322f6170702f746167732f6c697374",
- "base_path": "/"}

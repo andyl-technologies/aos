@@ -1,9 +1,0 @@
-{
-  "selector": {
-    "release_tags": [
-      "v1\"x",
-      "a\\b\n"
-    ],
-    "all_releases": true
-  }
-}

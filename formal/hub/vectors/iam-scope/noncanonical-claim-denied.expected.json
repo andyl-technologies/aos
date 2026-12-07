@@ -1,8 +1,0 @@
-{"keys": [{"scope": null, "key": "org:1"}, {"scope": null, "key": "org:01"}],
- "check":
- {"tokenAllows": false,
-  "grantsRead":
-  [{"scope": "org:00000000000000000000000000000001", "role": "owner"}],
-  "context": "ok",
-  "authorize": false,
-  "allow": true}}

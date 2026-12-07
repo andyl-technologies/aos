@@ -1,2 +1,0 @@
-{"needs": {"protocol": 1, "capabilities": ["storageWork"], "consoleAsset": null},
- "peer": null, "operations": ["head", "delete_if_matches"]}

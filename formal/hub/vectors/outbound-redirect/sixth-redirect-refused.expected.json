@@ -1,9 +1,0 @@
-{"result": "refused",
- "requested":
- ["https://a.example.com#0",
-  "https://a.example.com#1",
-  "https://a.example.com#2",
-  "https://a.example.com#3",
-  "https://a.example.com#4",
-  "https://a.example.com#5"],
- "reason": "too_many_redirects"}

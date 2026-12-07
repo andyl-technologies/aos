@@ -1,3 +1,0 @@
-{"dispositions":
- [{"strip": "hop_by_hop", "name": "Content-Length"},
-  {"verify": "etag", "name": "ETag"}]}

@@ -1,8 +1,0 @@
-{"protocol": {"version": 1, "outcome": "agreed"},
- "pairing": "ready",
- "operations":
- [{"version": 1, "outcome": "agreed", "name": "head"},
-  {"version": 1, "outcome": "agreed", "name": "inspect_metadata_objects"},
-  {"version": 1, "outcome": "agreed", "name": "delete_if_matches"},
-  {"version": 1, "outcome": "agreed", "name": "copy_object"}],
- "console": {"version": 41, "outcome": "agreed"}}

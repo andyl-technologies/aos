@@ -1,7 +1,0 @@
-{"steps": [
- {"op": "capture", "deployment": 0},
- {"op": "accept", "deployment": 0, "incarnation": 0, "request": 5},
- {"op": "restore", "snapshot": 0},
- {"op": "reconcile", "deployment": 1},
- {"op": "accept", "deployment": 1, "incarnation": 0, "request": 5},
- {"op": "accept", "deployment": 1, "incarnation": 1, "request": 5}]}

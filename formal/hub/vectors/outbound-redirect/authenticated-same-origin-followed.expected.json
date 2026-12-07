@@ -1,4 +1,0 @@
-{"url": "https://a.example.com#9",
- "status": 200,
- "result": "answered",
- "requested": ["https://a.example.com#0", "https://a.example.com#9"]}

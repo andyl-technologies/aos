@@ -1,6 +1,0 @@
-{"route": 2,
- "relative_path": "nar/x.nar.xz",
- "path": "/pkgs/nar/x.nar.xz",
- "class": "nix_cache",
- "canonical_hex": "2f706b67732f6e61722f782e6e61722e787a",
- "base_path": "/pkgs"}

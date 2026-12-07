@@ -1,9 +1,0 @@
-{"steps":
- [{"accepted": true},
-  {"accepted": true},
-  {"reason": "notReserved", "accepted": false},
-  {"reason": "noSuchCharge", "accepted": false},
-  {"reason": "notExpired", "accepted": false}],
- "org_usage": [{"used": 70, "owed": 70, "meter": "org-1/bytes", "cap": 100}],
- "charges":
- [{"reserved_until": null, "meter": "org-1/bytes", "id": 1, "amount": 70}]}

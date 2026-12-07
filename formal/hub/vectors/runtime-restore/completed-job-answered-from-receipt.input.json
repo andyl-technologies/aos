@@ -1,8 +1,0 @@
-{"steps": [
- {"op": "capture", "deployment": 0},
- {"op": "runJob", "deployment": 0, "job": 9},
- {"op": "restore", "snapshot": 0},
- {"op": "runJob", "deployment": 0, "job": 9},
- {"op": "reconcile", "deployment": 1},
- {"op": "runJob", "deployment": 1, "job": 9},
- {"op": "runJob", "deployment": 1, "job": 10}]}

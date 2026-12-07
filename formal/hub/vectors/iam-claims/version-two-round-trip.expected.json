@@ -1,9 +1,0 @@
-{"steps":
- [{"accepted": true},
-  {"accepted": true},
-  {"accepted": true},
-  {"read": 11},
-  {"read": 11}],
- "replicas": [{"serving": true, "id": 0, "clock": 0, "accepts": [2, 1]}],
- "minting": 2,
- "minted": [{"version": 2, "expires": 3600, "claims": 11}]}

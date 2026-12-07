@@ -1,9 +1,0 @@
-{"document":
- {"semver": null,
-  "release_tags": [],
-  "recent_releases": null,
-  "current_catalog": false,
-  "channel_targets": {"names": ["beta", "stable"], "all": false},
-  "all_releases": false},
- "canonical_json": "{\"channelTargets\":{\"names\":[\"beta\",\"stable\"]}}",
- "canonical": false}

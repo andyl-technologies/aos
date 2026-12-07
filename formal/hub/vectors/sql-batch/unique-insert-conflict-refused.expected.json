@@ -1,4 +1,0 @@
-{"statement": 0,
- "rows": [{"version": 1, "value": "claim-a", "table": "claims", "key": "p1"}],
- "reason": "unique-violation",
- "committed": false}

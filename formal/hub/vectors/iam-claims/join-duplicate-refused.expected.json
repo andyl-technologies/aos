@@ -1,9 +1,0 @@
-{"steps":
- [{"reason": "replicaExists", "accepted": false},
-  {"accepted": true},
-  {"reason": "replicaExists", "accepted": false}],
- "replicas":
- [{"serving": true, "id": 0, "clock": 0, "accepts": [1]},
-  {"serving": false, "id": 1, "clock": 0, "accepts": [1]}],
- "minting": 1,
- "minted": []}

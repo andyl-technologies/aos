@@ -1,9 +1,0 @@
-{
-  "path": "v2/app/tags/list",
-  "route": {
-    "serves_oci": true,
-    "root_path": true,
-    "registry": true,
-    "mode": "redirect"
-  }
-}

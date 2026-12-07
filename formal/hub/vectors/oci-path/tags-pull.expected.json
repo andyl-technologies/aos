@@ -1,5 +1,0 @@
-{"route": "admitted",
- "operation": "tags",
- "name": "org/app",
- "class": "oci",
- "action": "pull"}

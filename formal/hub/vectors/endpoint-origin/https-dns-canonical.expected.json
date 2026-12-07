@@ -1,8 +1,0 @@
-{"scheme": "https",
- "port": 443,
- "identity_input":
- "616f732d6875622d64656c69766572792d656e64706f696e742d76310002010000001163616368652e6578616d706c652e636f6d01bb1111111111111111111111111111111111111111111111111111111111111111",
- "host_kind": "dns",
- "host": "cache.example.com",
- "canonical": "https://cache.example.com",
- "admission": "admitted"}

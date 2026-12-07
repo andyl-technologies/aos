@@ -1,9 +1,0 @@
-{"steps": [
-  {"op": "snapshot"},
-  {"op": "admit", "body": 7},
-  {"op": "verify"},
-  {"op": "reserve"},
-  {"op": "restore", "index": 0},
-  {"op": "abortSettled"},
-  {"op": "release"}
-]}

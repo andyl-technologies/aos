@@ -1,5 +1,0 @@
-{"methods": [
-  {"service": "RegistryService", "method": "GetRegistry"},
-  {"service": "AuditService", "method": "ListAudit"},
-  {"service": "OperationService", "method": "GetOperation"},
-  {"service": "IdentityService", "method": "ListMemberships"}]}

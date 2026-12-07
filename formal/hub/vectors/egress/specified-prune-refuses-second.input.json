@@ -1,6 +1,0 @@
-{"now": 100, "rules": {"skewMargin": true}, "steps": [
-  {"op": "admit", "nonce": 1, "expires": 103, "clock": 100},
-  {"op": "send", "nonce": 1, "expires": 103},
-  {"op": "prune", "clock": 105},
-  {"op": "admit", "nonce": 1, "expires": 103, "clock": 101},
-  {"op": "send", "nonce": 1, "expires": 103}]}

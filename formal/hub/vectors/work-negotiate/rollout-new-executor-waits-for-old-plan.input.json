@@ -1,9 +1,0 @@
-{"needs": {"protocol": 1, "capabilities": ["storageWork"], "consoleAsset": null},
- "peer": {"protocols": [1], "capabilities": ["storageWork"], "consoleAsset": null}, "operations": [],
- "rollout": {"releases": [{"release": 0, "accepts": [1]}, {"release": 1, "accepts": [1, 2]}, {"release": 2, "accepts": [2]}], "steps": [
-  {"op": "join", "release": 1}, {"op": "issue", "version": 1},
-  {"op": "join", "release": 2},
-  {"op": "deliver", "release": 2, "version": 1},
-  {"op": "expire", "version": 1}, {"op": "join", "release": 2},
-  {"op": "issue", "version": 1}, {"op": "issue", "version": 2},
-  {"op": "deliver", "release": 2, "version": 2}]}}

@@ -1,3 +1,0 @@
-{"needs": {"protocol": 1, "capabilities": ["storageWork", "metadataBatch", "gcIncarnation"], "consoleAsset": null},
- "peer": {"protocols": [1], "capabilities": ["storageWork", "gcIncarnation"], "consoleAsset": null},
- "operations": ["head", "inspect_metadata_objects", "delete_if_matches"]}
