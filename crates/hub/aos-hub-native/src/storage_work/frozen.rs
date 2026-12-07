@@ -88,6 +88,7 @@ impl FrozenR2Surface {
         let plan = StorageWorkPlan {
             version: 1,
             plan_id: uuid::Uuid::new_v4().simple().to_string(),
+            operation_id: None,
             deployment_id: self.work.deployment_id.clone(),
             issued_at: now,
             expires_at: now

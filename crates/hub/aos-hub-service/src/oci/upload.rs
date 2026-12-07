@@ -39,6 +39,7 @@ use aos_hub_db::db::OciRepositoryRecord;
 use aos_hub_db::db::OciUploadChunkRecord;
 use aos_hub_db::db::OciUploadCleanupRecord;
 use aos_hub_db::db::OciUploadRecord;
+use aos_hub_db::db::RenewOciUploadCompletionLease;
 use aos_hub_db::db::SurfacePlacementRecord;
 use aos_hub_db::db::SurfaceTarget;
 use aos_hub_db::db::OCI_MAX_SESSION_SECONDS;
@@ -60,6 +61,59 @@ const MULTIPART_PART_BYTES: usize = 8 * 1024 * 1024;
 const UPLOAD_SESSION_SECONDS: i64 = OCI_MAX_SESSION_SECONDS;
 /// Lease granted to a finalizer before another process may expire its work.
 const COMPLETION_LEASE_SECONDS: i64 = 15 * 60;
+/// Heartbeat cadence for renewing an active completion claim during materialization.
+const COMPLETION_LEASE_HEARTBEAT_SECONDS: i64 = 60;
+
+/// Drives one completion work future while periodically renewing the upload's
+/// completion lease and tracking its advancing `resource_version`.
+///
+/// External OCI uploads freeze `resource_version` and `expires_at` in
+/// `OciUploadOriginal` across Worker phases, so callers pass `enabled = false`
+/// for External OCI materialization to preserve those immutable pins.
+async fn run_with_completion_lease_heartbeat<F, T>(
+    db: &Database,
+    upload: &OciUploadRecord,
+    digest: Sha256Digest,
+    enabled: bool,
+    heartbeat: std::time::Duration,
+    lease_seconds: i64,
+    work: F,
+) -> (T, i64)
+where
+    F: std::future::Future<Output = T>,
+{
+    let mut resource_version = upload.resource_version;
+    if !enabled {
+        return (work.await, resource_version);
+    }
+    let mut work = Box::pin(work);
+    loop {
+        let tick = Box::pin(aos_hub_model::clock::sleep(heartbeat));
+        match futures_util::future::select(work, tick).await {
+            futures_util::future::Either::Left((output, _)) => {
+                return (output, resource_version);
+            }
+            futures_util::future::Either::Right((_, pending_work)) => {
+                work = pending_work;
+                let renew_now = now();
+                if let Ok(renewed) = db
+                    .renew_oci_upload_completion_lease(&RenewOciUploadCompletionLease {
+                        upload_id: upload.id.clone(),
+                        writer_id: upload.writer_id.clone(),
+                        token_id: upload.token_id.clone(),
+                        expected_resource_version: resource_version,
+                        digest,
+                        now: renew_now,
+                        lease_expires_at: renew_now.saturating_add(lease_seconds),
+                    })
+                    .await
+                {
+                    resource_version = renewed.resource_version;
+                }
+            }
+        }
+    }
+}
 
 /// Outcome of one bounded OCI upload/publication recovery pass.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1529,19 +1583,26 @@ impl RpcService {
             };
         let claim_now = now();
         let completion_expires_at = claim_now + COMPLETION_LEASE_SECONDS;
-        // External physical originals own the initial upload cutoff. Entering
-        // completing must never turn a near-expiry upload into fresh permission,
-        // including empty blobs that have no private chunk reservation.
-        let completion_expires_at = if self.hybrid_delivery {
+        // External physical originals own the initial upload cutoff and pin
+        // resource_version/expires_at across Worker phases. Entering completing
+        // must never turn a near-expiry upload into fresh permission, including
+        // empty blobs that have no private chunk reservation.
+        let (is_external_oci, completion_expires_at) = if self.hybrid_delivery {
             match self.db.binding(materialization_revision.binding_id).await {
-                Ok(Some(binding)) if binding.kind != "deployment_r2" => {
-                    completion_expires_at.min(upload.expires_at)
+                Ok(Some(binding))
+                    if !binding.is_instance_default
+                        && matches!(binding.kind.as_str(), "s3" | "r2") =>
+                {
+                    (true, completion_expires_at.min(upload.expires_at))
                 }
-                Ok(Some(_)) => completion_expires_at,
+                Ok(Some(binding)) if binding.kind != "deployment_r2" => {
+                    (false, completion_expires_at.min(upload.expires_at))
+                }
+                Ok(Some(_)) => (false, completion_expires_at),
                 _ => return unavailable_response("materialization binding is unavailable", false),
             }
         } else {
-            completion_expires_at
+            (false, completion_expires_at)
         };
         let claim = match self
             .db
@@ -1607,6 +1668,7 @@ impl RpcService {
             Ok(chunks) => chunks,
             Err(_) => return unavailable_response("upload state is unavailable", false),
         };
+        let mut claimed_resource_version = claimed.resource_version;
         let (evidence, provider_upload_id) = match claim {
             OciBlobClaimOutcome::AlreadyPresent => match self
                 .db
@@ -1682,25 +1744,36 @@ impl RpcService {
                                         false,
                                     );
                                 }
-                                match self
-                                    .materialize_blob(
-                                        claimed.registry_id,
-                                        &placement,
-                                        &revision,
-                                        staging.as_ref().map(|(placement, _)| placement),
+                                let (materialized, latest_version) =
+                                    run_with_completion_lease_heartbeat(
+                                        &self.db,
+                                        &claimed,
                                         digest,
-                                        claimed.uploaded_size,
-                                        &chunks,
-                                        None,
-                                        Some((
-                                            &claimed,
-                                            authenticated.as_ref(),
-                                            registry,
-                                            repository,
-                                        )),
+                                        !is_external_oci,
+                                        std::time::Duration::from_secs(
+                                            COMPLETION_LEASE_HEARTBEAT_SECONDS as u64,
+                                        ),
+                                        COMPLETION_LEASE_SECONDS,
+                                        self.materialize_blob(
+                                            claimed.registry_id,
+                                            &placement,
+                                            &revision,
+                                            staging.as_ref().map(|(placement, _)| placement),
+                                            digest,
+                                            claimed.uploaded_size,
+                                            &chunks,
+                                            None,
+                                            Some((
+                                                &claimed,
+                                                authenticated.as_ref(),
+                                                registry,
+                                                repository,
+                                            )),
+                                        ),
                                     )
-                                    .await
-                                {
+                                    .await;
+                                claimed_resource_version = latest_version;
+                                match materialized {
                                     Ok(materialized) => materialized,
                                     Err(()) => {
                                         return unavailable_response(
@@ -1746,7 +1819,7 @@ impl RpcService {
                     upload_id: upload_id.to_string(),
                     writer_id: owner.to_string(),
                     token_id: owner.to_string(),
-                    expected_resource_version: claimed.resource_version,
+                    expected_resource_version: claimed_resource_version,
                     digest,
                     byte_size: claimed.uploaded_size,
                     surface_object_id: evidence.surface_object_id,
@@ -2452,5 +2525,11 @@ mod tests {
         assert!(content_range_matches(&headers, 4, 4));
         assert!(!content_range_matches(&headers, 3, 4));
         assert!(!content_range_matches(&headers, 4, 3));
+    }
+
+    #[test]
+    fn completion_lease_heartbeat_satisfies_two_beat_renewal_margin() {
+        assert!(COMPLETION_LEASE_HEARTBEAT_SECONDS > 0);
+        assert!(2 * COMPLETION_LEASE_HEARTBEAT_SECONDS <= COMPLETION_LEASE_SECONDS);
     }
 }

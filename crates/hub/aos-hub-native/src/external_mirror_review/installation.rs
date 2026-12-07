@@ -190,7 +190,7 @@ pub(super) fn validate_namespace(
                 && rows[0].worker_name == namespace.source_worker_name
                 && !rows[0].namespace_key.is_empty()
                 && rows[0].namespace_key.len() <= 512
-                && rows[0].object_ids.len() <= 1024
+                && rows[0].object_ids.len() <= 8192
                 && rows[0].object_ids.iter().all(|id| valid_direct_digest(id)),
             "Mirror observed External physical namespace differs"
         );

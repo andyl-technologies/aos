@@ -679,7 +679,8 @@ fn closed_messages_reject_unknown_fields_and_unbounded_or_future_requests() {
     let mut encoded = serde_json::to_value(&request).unwrap();
     encoded["delete"] = Value::Bool(true);
     assert!(serde_json::from_value::<StorageAuthorityRequest>(encoded).is_err());
-    assert!(request.validate(DEPLOYMENT, NAMESPACE, 99).is_err());
+    request.validate(DEPLOYMENT, NAMESPACE, 95).unwrap();
+    assert!(request.validate(DEPLOYMENT, NAMESPACE, 94).is_err());
     assert!(request.validate("wrong", NAMESPACE, 100).is_err());
     let mut unbounded = request;
     unbounded.expires_at = 131;

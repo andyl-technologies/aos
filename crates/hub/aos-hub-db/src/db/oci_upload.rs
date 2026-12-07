@@ -935,6 +935,61 @@ impl Database {
             .context("claimed OCI upload outcome disappeared")
     }
 
+    /// Renews the completion lease for a live `completing` upload session.
+    ///
+    /// Renewal is fenced by `expected_resource_version` so a superseded or
+    /// expired holder cannot extend a claim after takeover or sweeper failure.
+    /// Hybrid manifest uploads retain their original actor cutoff when smaller
+    /// than the requested lease extension.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for invalid times or version, a stale/expired/missing
+    /// completion claim, digest mismatch, or database failure.
+    pub async fn renew_oci_upload_completion_lease(
+        &self,
+        input: &RenewOciUploadCompletionLease,
+    ) -> Result<OciUploadRecord> {
+        validate_session_times(input.now, input.lease_expires_at)?;
+        if input.expected_resource_version < 1 {
+            bail!("OCI upload renewal version is invalid");
+        }
+        let statements = vec![Statement::new(
+            "UPDATE oci_upload_sessions
+             SET expires_at = CASE
+                   WHEN idempotency_key LIKE 'manifest-hybrid-%' AND expires_at < ?7 THEN expires_at
+                   WHEN expires_at >= ?7 THEN expires_at
+                   ELSE ?7
+                 END,
+                 resource_version = resource_version + 1
+             WHERE id = ?1 AND writer_id = ?2 AND token_id = ?3
+               AND state = 'completing' AND resource_version = ?4
+               AND final_digest = ?5 AND expires_at > ?6",
+            vals![
+                input.upload_id,
+                input.writer_id,
+                input.token_id,
+                input.expected_resource_version,
+                input.digest.to_string(),
+                input.now,
+                input.lease_expires_at
+            ],
+        )
+        .expecting(1)];
+        self.backend
+            .checked_batch(&statements)
+            .await
+            .context("renewing OCI upload completion lease")?;
+        self.oci_upload(
+            &input.upload_id,
+            &input.writer_id,
+            &input.token_id,
+            input.now,
+        )
+        .await?
+        .context("renewed OCI upload disappeared")
+    }
+
     /// Records exact immutable bytes observed immediately after a successful
     /// write to one registry placement.
     ///

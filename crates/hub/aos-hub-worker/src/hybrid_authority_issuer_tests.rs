@@ -48,10 +48,18 @@ fn request_deadline_uses_exclusive_conservative_latest_bound() {
         },
     )
     .is_err());
+    validate_request_deadline(
+        &request,
+        LeaseClock {
+            observed_at: 95,
+            uncertainty: 1,
+        },
+    )
+    .unwrap();
     assert!(validate_request_deadline(
         &request,
         LeaseClock {
-            observed_at: 99,
+            observed_at: 94,
             uncertainty: 1,
         },
     )

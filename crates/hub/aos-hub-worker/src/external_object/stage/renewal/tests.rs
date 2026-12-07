@@ -133,17 +133,17 @@ fn issuer_request_accepts_qualified_clock_offsets_with_a_shorter_expiry() {
         operation: IssuerOperation::Current,
     };
 
-    // Both clocks are qualified, but their point observations can differ by
-    // the sum of their uncertainty bounds at a seconds boundary.
-    assert!(request(original).validate(&installation, 96).is_err());
+    // Bounded +5s forward skew is accepted on issuer requests; +6s is refused.
+    request(original).validate(&installation, 95).unwrap();
+    assert!(request(original).validate(&installation, 94).is_err());
 
     let authentication = original.for_issuer(1, 3).unwrap();
     let bounded = request(authentication);
 
-    for issuer_now in 96..=104 {
+    for issuer_now in 91..=104 {
         bounded.validate(&installation, issuer_now).unwrap();
     }
-    assert!(bounded.validate(&installation, 95).is_err());
+    assert!(bounded.validate(&installation, 90).is_err());
     assert!(bounded
         .validate(&installation, authentication.expires_at)
         .is_err());

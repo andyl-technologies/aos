@@ -256,6 +256,7 @@ fn delete_plan(request: &StorageFrozenDeleteCustodyRequest) -> Result<StorageWor
     let plan = StorageWorkPlan {
         version: 1,
         plan_id: claim.request_id.clone(),
+        operation_id: None,
         deployment_id: snapshot.deployment_id.clone(),
         issued_at: claim.issued_at,
         expires_at: claim.expires_at,

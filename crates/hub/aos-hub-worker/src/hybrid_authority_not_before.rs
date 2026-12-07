@@ -48,6 +48,12 @@ where
         // Actual admission always uses the fresh receiver clock below.
         request.validate(deployment, namespace, request.issued_at)?;
         sleep(Duration::from_secs(u64::try_from(remaining)?)).await;
+        let current = clock();
+        ensure!(
+            current >= request.issued_at,
+            "authority receiver clock remained behind request not-before"
+        );
+        return request.validate(deployment, namespace, current);
     }
 
     request.validate(deployment, namespace, clock())
