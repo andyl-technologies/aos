@@ -1,3 +1,4 @@
+import Hub.Machine
 import Hub.Upload.Session
 
 /-!
@@ -431,28 +432,13 @@ theorem check_iff (s : State) (e : Event) : check s e = .ok () ↔ Allowed s e :
 
 /-- Runs steps in order. A refused step changes nothing and the run
 continues, so the result has a verdict for every step. -/
-def run (s : State) : List Event → List (Option Refusal) × State
-  | [] => ([], s)
-  | e :: rest =>
-    match check s e with
-    | .ok () =>
-      let out := run (apply s e) rest
-      (none :: out.1, out.2)
-    | .error why =>
-      let out := run s rest
-      (some why :: out.1, out.2)
+def run (s : State) (events : List Event) :
+    List (Option Refusal) × State :=
+  replay check apply s events
 
 /-- A replay takes only steps of the protocol. -/
-theorem run_reaches (s : State) (events : List Event) : Star Step s (run s events).2 := by
-  induction events generalizing s with
-  | nil => exact .refl s
-  | cons e rest ih =>
-    simp only [run]
-    cases verdict : check s e with
-    | error why => exact ih s
-    | ok u =>
-      cases u
-      exact .head ⟨e, (check_iff s e).mp verdict, rfl⟩ (ih _)
+theorem run_reaches (s : State) (events : List Event) : Star Step s (run s events).2 :=
+  replay_reaches (fun s e => (check_iff s e).mp) s events
 
 /-- A restore replaces the row with the backup's and leaves the guard's
 book, the final key, the signed tokens, the journal, and the backups exactly

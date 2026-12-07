@@ -1,3 +1,4 @@
+import Hub.Machine
 import Hub.Upload.Session
 import Hub.Upload.Reservation
 
@@ -623,30 +624,15 @@ theorem check_iff (cfg : Config) (s : State) (e : Event) :
 
 /-- Runs steps in order. A refused step changes nothing and the run
 continues, so the result has a verdict for every step. -/
-def run (cfg : Config) (s : State) : List Event → List (Except Denial Unit) × State
-  | [] => ([], s)
-  | e :: rest =>
-    match check cfg s e with
-    | .ok () =>
-      let out := run cfg (apply cfg s e) rest
-      (.ok () :: out.1, out.2)
-    | .error why =>
-      let out := run cfg s rest
-      (.error why :: out.1, out.2)
+def run (cfg : Config) (s : State) (events : List Event) :
+    List (Except Denial Unit) × State :=
+  traceWith (check cfg) (apply cfg) s events
 
 /-- A replay takes only steps of the protocol: its final state is reachable
 from its first. -/
 theorem run_reaches (cfg : Config) (s : State) (events : List Event) :
-    Star (Step cfg) s (run cfg s events).2 := by
-  induction events generalizing s with
-  | nil => exact .refl s
-  | cons e rest ih =>
-    simp only [run]
-    cases verdict : check cfg s e with
-    | error why => exact ih s
-    | ok u =>
-      cases u
-      exact .head ⟨e, (check_iff cfg s e).mp verdict, rfl⟩ (ih _)
+    Star (Step cfg) s (run cfg s events).2 :=
+  traceWith_reaches (fun s e => (check_iff cfg s e).mp) s events
 
 /-! ## What backs the cross-store conditions -/
 

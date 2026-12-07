@@ -1,3 +1,4 @@
+import Hub.Machine
 import Hub.Runtime.EdgeCache
 
 /-!
@@ -233,21 +234,14 @@ theorem check_iff {s : State ι ε} {e : Event ι ε} : check s e = .ok () ↔ A
 
 /-- Replays steps, recording for each whether it was accepted. A refused
 step changes nothing and the replay continues. -/
-def run (s : State ι ε) : List (Event ι ε) → List (Option Refusal) × State ι ε
-  | [] => ([], s)
-  | e :: rest =>
-    match check s e with
-    | .ok () => (none :: (run (apply s e) rest).1, (run (apply s e) rest).2)
-    | .error why => (some why :: (run s rest).1, (run s rest).2)
+def run (s : State ι ε) (events : List (Event ι ε)) :
+    List (Option Refusal) × State ι ε :=
+  replay check apply s events
 
 /-- A replay takes only steps of the protocol. -/
-theorem run_reaches : ∀ (events : List (Event ι ε)) (s : State ι ε), Star Step s (run s events).2
-  | [], s => .refl s
-  | e :: rest, s => by
-    simp only [run]
-    split
-    · next accepted => exact Star.head ⟨e, check_iff.mp accepted, rfl⟩ (run_reaches rest _)
-    · exact run_reaches rest s
+theorem run_reaches (events : List (Event ι ε)) (s : State ι ε) :
+    Star Step s (run s events).2 :=
+  replay_reaches (fun _ _ => check_iff.mp) s events
 
 /-! ## The invariant -/
 

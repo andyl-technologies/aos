@@ -1,3 +1,4 @@
+import Hub.Machine
 import Hub.Upload.Cleanup
 
 /-!
@@ -435,29 +436,13 @@ theorem check_iff (tm : Timing) (s : State) (turn : Turn) :
 
 /-- Runs turns in order. A refused turn changes nothing and the run
 continues. -/
-def run (tm : Timing) (s : State) : List Turn → List (Except Refusal Unit) × State
-  | [] => ([], s)
-  | turn :: rest =>
-    match check tm s turn with
-    | .ok () =>
-      let out := run tm (apply tm s turn) rest
-      (.ok () :: out.1, out.2)
-    | .error why =>
-      let out := run tm s rest
-      (.error why :: out.1, out.2)
+def run (tm : Timing) (s : State) (turns : List Turn) : List (Except Refusal Unit) × State :=
+  traceWith (check tm) (apply tm) s turns
 
 /-- A replay takes only turns of the journal. -/
 theorem run_reaches (tm : Timing) (s : State) (turns : List Turn) :
-    Star (Step tm) s (run tm s turns).2 := by
-  induction turns generalizing s with
-  | nil => exact .refl s
-  | cons turn rest ih =>
-    simp only [run]
-    cases verdict : check tm s turn with
-    | error why => exact ih s
-    | ok u =>
-      cases u
-      exact .head ⟨turn, (check_iff tm s turn).mp verdict, rfl⟩ (ih _)
+    Star (Step tm) s (run tm s turns).2 :=
+  traceWith_reaches (fun s turn => (check_iff tm s turn).mp) s turns
 
 /-! ## The invariant -/
 

@@ -1,3 +1,4 @@
+import Hub.Machine
 import Hub.Job
 import Hub.Upload.Safety
 
@@ -292,29 +293,14 @@ theorem check_iff (tm : Timing) (s : State) (e : Event) :
 
 /-- Runs steps in order. A refused step changes nothing and the run
 continues. -/
-def run (tm : Timing) (s : State) : List Event → List (Except Denial Unit) × State
-  | [] => ([], s)
-  | e :: rest =>
-    match check tm s e with
-    | .ok () =>
-      let out := run tm (apply tm s e) rest
-      (.ok () :: out.1, out.2)
-    | .error why =>
-      let out := run tm s rest
-      (.error why :: out.1, out.2)
+def run (tm : Timing) (s : State) (events : List Event) :
+    List (Except Denial Unit) × State :=
+  traceWith (check tm) (apply tm) s events
 
 /-- A replay takes only steps of the table. -/
 theorem run_reaches (tm : Timing) (s : State) (events : List Event) :
-    Star (Step tm) s (run tm s events).2 := by
-  induction events generalizing s with
-  | nil => exact .refl s
-  | cons e rest ih =>
-    simp only [run]
-    cases verdict : check tm s e with
-    | error why => exact ih s
-    | ok u =>
-      cases u
-      exact .head ⟨e, (check_iff tm s e).mp verdict, rfl⟩ (ih _)
+    Star (Step tm) s (run tm s events).2 :=
+  traceWith_reaches (fun s e => (check_iff tm s e).mp) s events
 
 /-! ## Exclusion -/
 

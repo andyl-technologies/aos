@@ -395,24 +395,14 @@ theorem check_iff [DecidableEq ι] [DecidableEq κ] {cfg : Config} {s : State ι
 
 /-- Replays steps, recording for each whether it was accepted. A refused
 step changes nothing and the replay continues. -/
-def run [DecidableEq ι] [DecidableEq κ] (cfg : Config) (s : State ι κ ν) :
-    List (Event ι κ ν) → List (Option Refusal) × State ι κ ν
-  | [] => ([], s)
-  | e :: rest =>
-    match check cfg s e with
-    | .ok () => (none :: (run cfg (apply cfg s e) rest).1, (run cfg (apply cfg s e) rest).2)
-    | .error why => (some why :: (run cfg s rest).1, (run cfg s rest).2)
+def run [DecidableEq ι] [DecidableEq κ] (cfg : Config) (s : State ι κ ν) (events : List (Event ι κ ν)) :
+    List (Option Refusal) × State ι κ ν :=
+  replay (check cfg) (apply cfg) s events
 
 /-- A replay takes only steps of the protocol. -/
-theorem run_reaches [DecidableEq ι] [DecidableEq κ] (cfg : Config) :
-    ∀ (events : List (Event ι κ ν)) (s : State ι κ ν), Star (Step cfg) s (run cfg s events).2
-  | [], s => .refl s
-  | e :: rest, s => by
-    simp only [run]
-    split
-    · next accepted =>
-      exact Star.head ⟨e, check_iff.mp accepted, rfl⟩ (run_reaches cfg rest _)
-    · exact run_reaches cfg rest s
+theorem run_reaches [DecidableEq ι] [DecidableEq κ] (cfg : Config) (events : List (Event ι κ ν)) (s : State ι κ ν) :
+    Star (Step cfg) s (run cfg s events).2 :=
+  replay_reaches (fun _ _ => check_iff.mp) s events
 
 /-! ## The invariant -/
 

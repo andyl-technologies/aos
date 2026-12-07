@@ -1,3 +1,4 @@
+import Hub.Machine
 import Hub.Upload.Complete
 
 /-!
@@ -502,29 +503,14 @@ theorem check_iff (su : Setup) (s : State) (e : Event) : check su s e = .ok () �
 
 /-- Runs steps in order. A refused step changes nothing and the run
 continues, so the result has a verdict for every step. -/
-def run (su : Setup) (s : State) : List Event → List (Option Refusal) × State
-  | [] => ([], s)
-  | e :: rest =>
-    match check su s e with
-    | .ok () =>
-      let out := run su (apply su s e) rest
-      (none :: out.1, out.2)
-    | .error why =>
-      let out := run su s rest
-      (some why :: out.1, out.2)
+def run (su : Setup) (s : State) (events : List Event) :
+    List (Option Refusal) × State :=
+  replay (check su) (apply su) s events
 
 /-- A replay takes only steps of the protocol. -/
 theorem run_reaches (su : Setup) (s : State) (events : List Event) :
-    Star (Step su) s (run su s events).2 := by
-  induction events generalizing s with
-  | nil => exact .refl s
-  | cons e rest ih =>
-    simp only [run]
-    cases verdict : check su s e with
-    | error why => exact ih s
-    | ok u =>
-      cases u
-      exact .head ⟨e, (check_iff su s e).mp verdict, rfl⟩ (ih _)
+    Star (Step su) s (run su s events).2 :=
+  replay_reaches (fun s e => (check_iff su s e).mp) s events
 
 /-! ## What backs each guard -/
 

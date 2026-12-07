@@ -373,23 +373,14 @@ theorem check_iff {tm : Hub.Job.Timing} {s : State π κ ω} {e : Event π κ ω
 
 /-- Replays steps, recording for each whether it was accepted. A refused
 step changes nothing and the replay continues. -/
-def run (tm : Hub.Job.Timing) (s : State π κ ω) :
-    List (Event π κ ω) → List (Option Refusal) × State π κ ω
-  | [] => ([], s)
-  | e :: rest =>
-    match check tm s e with
-    | .ok () => (none :: (run tm (apply tm s e) rest).1, (run tm (apply tm s e) rest).2)
-    | .error why => (some why :: (run tm s rest).1, (run tm s rest).2)
+def run (tm : Hub.Job.Timing) (s : State π κ ω) (events : List (Event π κ ω)) :
+    List (Option Refusal) × State π κ ω :=
+  replay (check tm) (apply tm) s events
 
 /-- A replay takes only steps of the protocol. -/
-theorem run_reaches (tm : Hub.Job.Timing) :
-    ∀ (events : List (Event π κ ω)) (s : State π κ ω), Star (Step tm) s (run tm s events).2
-  | [], s => .refl s
-  | e :: rest, s => by
-    simp only [run]
-    split
-    · next accepted => exact Star.head ⟨e, check_iff.mp accepted, rfl⟩ (run_reaches tm rest _)
-    · exact run_reaches tm rest s
+theorem run_reaches (tm : Hub.Job.Timing) (events : List (Event π κ ω)) (s : State π κ ω) :
+    Star (Step tm) s (run tm s events).2 :=
+  replay_reaches (fun _ _ => check_iff.mp) s events
 
 /-! ## The invariant -/
 
