@@ -652,30 +652,7 @@
       }
   ) (builtins.length archives);
 
-  auditSourceScript = builtins.toFile "bazel-maven-audit-source.py" ''
-    from pathlib import Path
-    import sys
-
-    compiled_signatures = {
-        bytes.fromhex(value)
-        for value in (
-            "7f454c46",  # ELF
-            "cafebabe",  # Java class or Mach-O universal binary
-            "feedface", "cefaedfe", "feedfacf", "cffaedfe",  # Mach-O
-            "0061736d",  # WebAssembly
-            "213c617263683e0a",  # ar archive
-            "4d5a",  # PE executable
-            "504b0304", "504b0506",  # nested ZIP archives
-        )
-    }
-    for path in Path(sys.argv[1]).rglob("*"):
-        if not path.is_file():
-            continue
-        with path.open("rb") as input_file:
-            header = input_file.read(8)
-        if any(header.startswith(signature) for signature in compiled_signatures):
-            raise SystemExit(f"Compiled payload in source archive: {path}")
-  '';
+  mavenPatches = ./maven-patches.py;
 
   unpackSources = builtins.concatStringsSep "\n" (builtins.map (source: ''
       mkdir -p source-${toString source.index}
@@ -689,25 +666,13 @@
         echo "Compiled payload in ${source.target} source archive" >&2
         exit 1
       fi
-      python3 ${auditSourceScript} source-${toString source.index}
+      python3 ${mavenPatches} audit-source source-${toString source.index}
       ${
         if source.legacyEnumPackage or false
         then ''
           # Java 5 reserved "enum" as a keyword. Compile under an equal-length
           # temporary package name, then restore the original class identity.
-          python3 - source-${toString source.index} <<'PY'
-          from pathlib import Path
-          import sys
-
-          for path in Path(sys.argv[1]).rglob("*.java"):
-              original = path.read_bytes()
-              updated = original.replace(
-                  b"org.apache.commons.lang.enum",
-                  b"org.apache.commons.lang.en_m",
-              )
-              if updated != original:
-                  path.write_bytes(updated)
-          PY
+          python3 ${mavenPatches} legacy-enum-source source-${toString source.index}
         ''
         else ""
       }
@@ -721,29 +686,7 @@
         then ''
           # Protobuf 36 removed FileDescriptor.Syntax; its serialized syntax
           # field retains the same proto2/proto3 distinction used by Truth.
-          python3 - source-${toString source.index} <<'PY'
-          from pathlib import Path
-          import sys
-
-          root = Path(sys.argv[1]) / "com/google/common/truth/extensions/proto"
-          changes = {
-              "FieldDescriptorValidator.java": (
-                  "fieldDescriptor.getContainingType().getFile().getSyntax() != Syntax.PROTO3",
-                  '!"proto3".equals(fieldDescriptor.getContainingType().getFile().toProto().getSyntax())',
-              ),
-              "ProtoTruthMessageDifferencer.java": (
-                  "fieldDescriptor.getFile().getSyntax() == Syntax.PROTO3",
-                  '"proto3".equals(fieldDescriptor.getFile().toProto().getSyntax())',
-              ),
-          }
-          old_import = "import com.google.protobuf.Descriptors.FileDescriptor.Syntax;\n"
-          for name, (old, new) in changes.items():
-              path = root / name
-              source = path.read_text()
-              if source.count(old_import) != 1 or source.count(old) != 1:
-                  raise SystemExit(f"Unexpected Truth Protobuf source: {path}")
-              path.write_text(source.replace(old_import, "").replace(old, new))
-          PY
+          python3 "$maven_patches" repair-protobuf-syntax source-${toString source.index}
         ''
         else ""
       }
@@ -752,23 +695,7 @@
         then ''
           # Hamcrest 1.3 predates modern javac's wildcard inference. Spell
           # out the existing generic types without changing matcher behavior.
-          python3 - source-${toString source.index} <<'PY'
-          from pathlib import Path
-          import sys
-
-          root = Path(sys.argv[1]) / "org/hamcrest/core"
-          for name, method in (("AnyOf.java", "anyOf"), ("AllOf.java", "allOf")):
-              path = root / name
-              original = f"return {method}(Arrays.asList(matchers));"
-              replacement = (
-                  f"return {name[:-5]}.<T>{method}("
-                  "Arrays.<Matcher<? super T>>asList(matchers));"
-              )
-              source = path.read_text()
-              if source.count(original) != 1:
-                  raise SystemExit(f"Unexpected Hamcrest source: {path}")
-              path.write_text(source.replace(original, replacement))
-          PY
+          python3 "$maven_patches" repair-hamcrest-generics source-${toString source.index}
         ''
         else ""
       }
@@ -777,32 +704,7 @@
         then ''
           # Compile Testing 0.18 predates Truth's non-generic Subject API.
           # Upstream made these same four declaration changes in 0.19.
-          python3 - source-${toString source.index} <<'PY'
-          from pathlib import Path
-          import sys
-
-          root = Path(sys.argv[1]) / "com/google/testing/compile"
-          changes = {
-              "CompilationSubject.java": [
-                  ("extends Subject<CompilationSubject, Compilation>", "extends Subject"),
-              ],
-              "JavaFileObjectSubject.java": [
-                  ("extends Subject<JavaFileObjectSubject, JavaFileObject>", "extends Subject"),
-              ],
-              "JavaSourcesSubject.java": [
-                  ("extends Subject<JavaSourcesSubject, Iterable<? extends JavaFileObject>>", "extends Subject"),
-                  ("extends Subject<SingleSourceAdapter, JavaFileObject>", "extends Subject"),
-              ],
-          }
-          for name, replacements in changes.items():
-              path = root / name
-              contents = path.read_text()
-              for old, new in replacements:
-                  if contents.count(old) != 1:
-                      raise SystemExit(f"Unexpected Compile Testing source: {path}")
-                  contents = contents.replace(old, new)
-              path.write_text(contents)
-          PY
+          python3 "$maven_patches" repair-truth-subject-generics source-${toString source.index}
         ''
         else ""
       }
@@ -864,26 +766,7 @@
       ${
         if source.legacyEnumPackage or false
         then ''
-          python3 - classes-${toString source.index} <<'PY'
-          from pathlib import Path
-          import sys
-
-          root = Path(sys.argv[1])
-          for path in root.rglob("*.class"):
-              original = path.read_bytes()
-              updated = original.replace(
-                  b"org/apache/commons/lang/en_m",
-                  b"org/apache/commons/lang/enum",
-              ).replace(
-                  b"org.apache.commons.lang.en_m",
-                  b"org.apache.commons.lang.enum",
-              )
-              if updated != original:
-                  path.write_bytes(updated)
-
-          temporary = root / "org/apache/commons/lang/en_m"
-          temporary.rename(root / "org/apache/commons/lang/enum")
-          PY
+          python3 "$maven_patches" legacy-enum-classes classes-${toString source.index}
         ''
         else ""
       }
@@ -973,6 +856,7 @@ in
           export JAVA_HOME="${buildJdk}"
           export PATH="${buildJdk}/bin:$PATH"
           classpath=
+          maven_patches="${mavenPatches}"
           cglib_classpath="${cglibBuildClasspath}"
           protobuf_java_classpath="${protobufJava}/share/java/protobuf-java-${protobufJava.version}.jar"
           zstd_jni_classpath="${bazelZstdJni155}/maven/com/github/luben/zstd-jni/1.5.5-11/zstd-jni-1.5.5-11.jar"

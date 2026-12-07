@@ -63,7 +63,7 @@ backed by handlers in
 [`registry_ops/`](../../../crates/registry/aos-registry-authoring/src/registry_ops/)
 (re-exported by
 [`registry_ops.rs`](../../../crates/registry/aos-registry-authoring/src/registry_ops.rs)).
-All Git operations run in-process via libgit2 (`aos_registry_client::registry::porcelain`).
+All Git operations run in-process via libgit2 (`aos_registry_client::registry::git` and `aos_registry_client::registry::repo`).
 
 **`--dry-run` barrier:** Every mutating `apr` subcommand accepts `--dry-run`
 (`apr release` takes `--dry-run` after the subcommand; read-only subcommands

@@ -25,6 +25,7 @@
   openjdk-24,
   bootstrapTools,
 }: let
+  darwinToolsLib = import ./_darwin-tools;
   isDarwinCross = stdenv.isCross && stdenv.hostPlatform.isDarwin;
   isLinuxCross = stdenv.isCross && stdenv.hostPlatform.isLinux;
   isLinuxArmCross = stdenv.isCross && stdenv.hostPlatform.isLinux && stdenv.hostPlatform.isAarch64;
@@ -333,106 +334,21 @@ in
                         ! grep -R -Fq --include='*.gmk' \
                           '          -framework ExceptionHandling \' make
 
-                        # OpenJDK clears Finder/resource-fork attributes from copied
-                        # image files. The build runs on Linux, so implement the same
-                        # list/clear operations through Python's native xattr API.
+                        # Install Linux-hosted Darwin shims (xattr, SetFile, build-clang*).
                         darwinTools=$TMPDIR/darwin-tools
                         mkdir -p "$darwinTools"
-                        cat > "$darwinTools/xattr" <<'EOF'
-            #!${buildTools.python3}/bin/python3
-            import os
-            import sys
-
-
-            def main():
-                flags = sys.argv[1] if len(sys.argv) > 1 else ""
-                operations = set(flags[1:]) if flags.startswith("-") else set()
-                if (
-                    len(sys.argv) != 3
-                    or not operations.intersection({"c", "l"})
-                    or not operations.issubset({"c", "l", "s"})
-                ):
-                    print("usage: xattr -c|-l [-s] path", file=sys.stderr)
-                    return 2
-
-                path = sys.argv[2]
-                follow_symlinks = "s" not in operations
-                try:
-                    names = os.listxattr(path, follow_symlinks=follow_symlinks)
-                    if "l" in operations:
-                        for name in names:
-                            value = os.getxattr(
-                                path, name, follow_symlinks=follow_symlinks
-                            )
-                            print(f"{name}: {value!r}")
-                    else:
-                        for name in names:
-                            os.removexattr(
-                                path, name, follow_symlinks=follow_symlinks
-                            )
-                except OSError as error:
-                    print(f"xattr: {path}: {error}", file=sys.stderr)
-                    return 1
-                return 0
-
-
-            if __name__ == "__main__":
-                sys.exit(main())
-            EOF
-                        chmod +x "$darwinTools/xattr"
-
-                        # OpenJDK marks its .app directories with Finder's bundle bit.
-                        # Nix's Linux store serialization cannot represent macOS
-                        # FinderInfo xattrs, while the complete .app directory layout is
-                        # retained. Accept only that non-serializable metadata operation;
-                        # fail closed if a future build needs any other SetFile behavior.
-                        cat > "$darwinTools/SetFile" <<'EOF'
-            #!${buildTools.bash}/bin/bash
-            if [ "$#" -ne 3 ] || [ "$1" != "-a" ] || [ "$2" != "B" ]; then
-              printf '%s\n' 'SetFile: only -a B <directory> is supported' >&2
-              exit 2
-            fi
-            if [ ! -d "$3" ]; then
-              printf 'SetFile: not a directory: %s\n' "$3" >&2
-              exit 1
-            fi
-            exit 0
-            EOF
-                        chmod +x "$darwinTools/SetFile"
-
-                        # OpenJDK requires its native BuildC compiler to match the target
-                        # Clang toolchain. Wrap AOS Clang with the same hermetic glibc and
-                        # GCC discovery that the native cc wrapper supplies to GCC.
-                        for compiler in clang clang++; do
-                          cat > "$darwinTools/build-$compiler" <<EOF
-            #!${buildTools.bash}/bin/bash
-            set -eu
-            real_libc=\$(cat ${buildTools.bootstrapTools}/nix-support/orig-libc)
-            real_libc_dev=\$(cat ${buildTools.bootstrapTools}/nix-support/orig-libc-dev)
-            dynamic_linker=\$(cat ${buildTools.bootstrapTools}/nix-support/dynamic-linker)
-            gcc_dir=\$(dirname "\$(${buildTools.gcc}/bin/gcc -print-libgcc-file-name)")
-            linking=true
-            for arg in "\$@"; do
-              case "\$arg" in
-                -c|-E|-S|-fsyntax-only) linking=false ;;
-              esac
-            done
-            link_flags=()
-            if \$linking; then
-              link_flags=(
-                -L"\$real_libc/lib"
-                -Wl,-dynamic-linker="\$dynamic_linker"
-                -Wl,-rpath,"\$real_libc/lib"
-              )
-            fi
-            exec ${buildTools.llvm}/bin/$compiler \
-              --gcc-install-dir="\$gcc_dir" \
-              -idirafter "\$real_libc_dev/include" \
-              -B"\$real_libc/lib" -B"\$gcc_dir" \
-              "\''${link_flags[@]}" "\$@"
-            EOF
-                          chmod +x "$darwinTools/build-$compiler"
-                        done
+                        ${darwinToolsLib.installXattr {
+              inherit buildTools;
+              dest = "$darwinTools/xattr";
+            }}
+                        ${darwinToolsLib.installSetFile {
+              inherit buildTools;
+              dest = "$darwinTools/SetFile";
+            }}
+                        ${darwinToolsLib.installBuildClangWrappers {
+              inherit buildTools;
+              dir = "$darwinTools";
+            }}
 
                         # LLVM supplies native inspectors/editors for emitted Mach-O files.
                         ln -s ${buildTools.llvm}/bin/llvm-otool "$darwinTools/otool"

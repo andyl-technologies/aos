@@ -209,7 +209,7 @@ apr origin upload --registry acme \
 
 Start from a maintainer branch in the authoring clone. Default and channel
 branch names are reserved; the stage binds the ordinary source branch and the
-exact prepared commit. Use the same release porcelain with a stable stage id
+exact prepared commit. Use the same `apr release` command with a stable stage id
 when the candidate needs inspection before finalization:
 
 ```sh

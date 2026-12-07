@@ -8,6 +8,12 @@ import unittest
 from pathlib import Path
 
 
+_SUPPORT_ROOT = Path(__file__).resolve().parent
+if (_SUPPORT_ROOT / "aos_qualification").is_dir() and str(_SUPPORT_ROOT) not in sys.path:
+    sys.path.insert(0, str(_SUPPORT_ROOT))
+
+from aos_qualification.common import canonical as _common_canonical
+
 specification = importlib.util.spec_from_file_location("native_image", Path(sys.argv[1]))
 if specification is None or specification.loader is None:
     raise RuntimeError("cannot load native image validation")
@@ -16,7 +22,7 @@ specification.loader.exec_module(NATIVE)
 
 
 def canonical(value):
-    return json.dumps(value, sort_keys=True, separators=(",", ":")).encode()
+    return _common_canonical(value, ensure_ascii=True)
 
 
 class NativeImageTests(unittest.TestCase):

@@ -25,37 +25,8 @@ SQL
 run_multi_registry_priority() {
 echo "==> Test: real multi-registry priority resolution and install"
 
-delete_store_path() {
-  path="$1"
-  label="$2"
-  local -a referring_paths
-  local referrers_file="/tmp/priority-referrers-$label"
-  nix-store --query --referrers-closure "$path" > "$referrers_file"
-  mapfile -t referring_paths < "$referrers_file"
-  rm -f "$referrers_file"
-  nix-store --delete --ignore-liveness "${referring_paths[@]}" > "/tmp/delete-$label.out" 2>&1 || {
-    cat "/tmp/delete-$label.out"
-    fail "deleted $label before apm download"
-    return
-  }
-  if nix-store --check-validity "$path" > "/tmp/valid-$label.out" 2>&1; then
-    cat "/tmp/valid-$label.out"
-    fail "$label should be missing before apm download"
-  else
-    pass "$label missing before apm download"
-  fi
-}
-
-assert_store_valid() {
-  path="$1"
-  label="$2"
-  if nix-store --check-validity "$path" > "/tmp/valid-after-$label.out" 2>&1; then
-    pass "$label valid after apm import"
-  else
-    cat "/tmp/valid-after-$label.out"
-    fail "$label should be valid after apm import"
-  fi
-}
+APM_STORE_LOG_PREFIX="priority"
+APM_DELETE_REFERRERS=1
 
 maintainer_apr() {
   HOME=/tmp \

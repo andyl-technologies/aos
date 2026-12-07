@@ -8,8 +8,8 @@ of the [canonical release coordinator](canonical-releases.md) reference.
 
 ## Step commands
 
-Every `step` subcommand takes explicit inputs, verifies everything it consumes,
-and writes new outputs atomically without replacing existing paths.
+Each `step` subcommand verifies explicit inputs and writes outputs atomically
+without overwriting existing paths.
 
 | Command | Operation |
 | --- | --- |
@@ -36,25 +36,24 @@ and writes new outputs atomically without replacing existing paths.
 
 ### Prepare a plan request
 
-`aos maintain release new` derives the request automatically. For manual
-planning, supply a canonical `aos.release.plan-request/v1` JSON object (unknown
-and duplicate fields fail closed) with: release ID, calendar version/class,
-authorized registry ([`registries.md`](registries.md)) with exact base commit
-and generation, protected source branch, unused source tag, contributor
-authorization summary SHA-256 (separate public file; never commit private
-records), decisions for both Linux image targets, signer roles/thresholds,
-supported [staging/production surface pair](release-static-surfaces.md#supported-surface-pairs),
-contract-matching destinations, change scope, profile overrides, retention
-policy, and policy digests.
+`aos maintain release new` derives the request automatically. Manual planning
+takes canonical `aos.release.plan-request/v1` JSON (unknown/duplicate fields
+fail closed): release ID, calendar version/class, authorized registry
+([`registries.md`](registries.md)) with base commit and generation, protected
+branch, unused source tag, contributor authorization summary SHA-256 (public
+file; never commit private records), Linux image decisions, signer
+roles/thresholds, [surface pair](release-static-surfaces.md#supported-surface-pairs),
+destinations, change scope, profile overrides, retention policy, and policy
+digests.
 
-Package eligibility is derived from recipe `platformSupport` via
-[`pkgs/_target-policy.nix`](../../pkgs/_target-policy.nix) (packages across all
-four `{x86_64,aarch64}-{linux,darwin}` platforms; disk images for Linux only).
-Any `soak` destination rejects blocked cells. Platforms in
+Package eligibility comes from `platformSupport` via
+[`pkgs/_target-policy.nix`](../../pkgs/_target-policy.nix) (packages on all
+four `{x86_64,aarch64}-{linux,darwin}` targets; disk images on Linux only).
+`soak` rejects blocked cells. Platforms in
 [`qualification/deferred-platforms.nix`](../../qualification/deferred-platforms.nix)
 (currently empty) block package cells with `platform-release-deferred`, require
-blocked/not-applicable image cells binding a retained deferral-note digest, and
-forbid `soak`:
+blocked/not-applicable image cells binding a deferral-note digest, and forbid
+`soak`:
 
 ```json
 {"platform": "aarch64-linux",
@@ -65,7 +64,7 @@ forbid `soak`:
 
 ### Generate the plan
 
-Run from a clean checkout on the designated maintainer host:
+Run from a clean checkout on the maintainer host:
 
 ```sh
 aos maintain release step plan --request release-request.json \
@@ -74,25 +73,22 @@ aos maintain release step plan --request release-request.json \
 ```
 
 - **Change scope & overrides:** `--predecessor-manifest` computes change scope
-  (omitting it marks every target affected). For
-  [profile overrides](qualification.md#profile-overrides), pass repeatable
-  `--override DIR` and `--override-key KEY_ID=PATH`.
-- **Source branch & tag:** Checkout must equal the protected branch head (or,
-  with an accepted override, a reviewed `<prefix>hotfix-*` branch reachable
-  from it; prefix resolves from `--branch-prefix`, `AOS_BRANCH_PREFIX`,
-  maintainer `branch_prefix`, or git config `aos.branchPrefix` /
-  `spice.branchCreate.prefix` / `github.user`). Source tag must be unused,
-  except main and experimental edge releases of the same version share one
-  `release/<version>` tag on the same protected commit.
-- **Immutability:** Read-only except `--output`, refuses dirty checkouts, never
+  (omitting it marks all targets affected). Pass repeatable `--override DIR`
+  and `--override-key KEY_ID=PATH` for [profile overrides](qualification.md#profile-overrides).
+- **Source branch & tag:** Checkout must equal the protected branch head (or an
+  overridden `<prefix>hotfix-*` branch reachable from it; prefix resolves from
+  `--branch-prefix`, `AOS_BRANCH_PREFIX`, maintainer `branch_prefix`, or git
+  config `aos.branchPrefix` / `spice.branchCreate.prefix` / `github.user`).
+  Source tags must be unused, except main and experimental edge releases of the
+  same version share `release/<version>` on the same commit.
+- **Immutability:** Read-only except `--output`, refuses dirty trees, never
   overwrites; its SHA-256 binds every later step.
 
 ### Create a first qualification predecessor
 
-When a registry has no prior signed release, build one retained, non-public
-qualification snapshot from an older protected commit and calendar version.
-Omit `qualification_predecessor` and set these reserved request fields
-(retaining all other required fields):
+When a registry has no prior signed release, build a non-public qualification
+snapshot from an older protected commit. Omit `qualification_predecessor` and
+set:
 
 ```json
 {
@@ -105,14 +101,13 @@ Omit `qualification_predecessor` and set these reserved request fields
 
 Snapshots do not use `new`. Run `step plan`, `build`, `finalize-image`,
 `prepare-registry`/`finalize-registry`, `finalize-cache`, `assemble`/`finalize`,
-`tuf`, `timestamp refresh`, and `compose-surface` with normal contract
-authorities. Do **not** run `bootstrap`, `publish`, `qualify-run`, `record`,
-`timestamp publish`, or `channel` (they reject snapshots before surface
-effects). Verify offline (`aos --json maintain release step verify ... >
-qualification-snapshot-verification.json`) and copy `verification.release_id`
-and `verification.manifest_digest` into the first public plan's
-`qualification_predecessor`. Retain the closed bundle, journal, verification
-JSON, keys, and tag so image update executors can re-verify exact bytes.
+`tuf`, `timestamp refresh`, and `compose-surface`. Do **not** run `bootstrap`,
+`publish`, `qualify-run`, `record`, `timestamp publish`, or `channel` (all
+reject snapshots). Verify offline (`aos --json maintain release step verify ... >
+qualification-snapshot-verification.json`), copy `verification.release_id` and
+`verification.manifest_digest` into the first public plan's
+`qualification_predecessor`, and retain the closed bundle, journal, verification
+JSON, keys, and tag.
 
 ### Build the frozen package matrix
 
@@ -120,14 +115,14 @@ JSON, keys, and tag so image update executors can re-verify exact bytes.
 aos maintain release step build --plan release-plan.json --output release-build --started-at 2026-09-03T10:00:00Z
 ```
 
-Realizes exact frozen named outputs, refuses deriver/store-path drift, binds
-upstream source NARs (or protected repo source for internal packages), and
-writes `release-plan.json`, `evidence/build-report.json`,
-`evidence/sbom.spdx.json`, and `release-journal.jsonl`.
+Realizes exact frozen outputs, refuses deriver/store-path drift, binds upstream
+source NARs (or repo source for internal packages), and writes
+`release-plan.json`, `evidence/build-report.json`, `evidence/sbom.spdx.json`,
+and `release-journal.jsonl`.
 
-- **Production tier (`andyl/main`):** runs Nix `--check` on every planned
-  derivation; `step assemble` accepts only `reproduced` outputs (nondeterminism
-  evidence on one maintainer machine, not an independent SLSA builder).
+- **Production tier (`andyl/main`):** runs Nix `--check` on every derivation;
+  `step assemble` requires `reproduced` (single-host nondeterminism check, not
+  an independent SLSA builder).
 - **Testing tier (`andyl/experimental` and epochs):** skips `--check` and
   records `not-checked` (`step assemble` accepts `not-checked`/`not-reproduced`).
 
@@ -135,16 +130,15 @@ writes `release-plan.json`, `evidence/build-report.json`,
 
 Signing steps take `--signer-executable` (`--authority-executable` for
 `qualify-run`, `--executable` for `signer invoke`) and `--signer-config`
-(forwarded via `AOS_RELEASE_SIGNER_CONFIG`). Executables must be absolute,
-single-linked (read-only Nix store files may share optimization links), and not
-group/world-writable.
+(`AOS_RELEASE_SIGNER_CONFIG`). Executables must be absolute, single-linked
+(Nix store links excepted), and not group/world-writable.
 
 `sign-exchange-v1` sends `aos.release.signer-exchange/v1\0` + length-prefixed
-canonical request JSON + payload bytes on stdin, and expects
+canonical request JSON + payload on stdin, expecting
 `aos.release.signer-exchange-response/v1\0` + response JSON + transformed bytes
-(`0` length for detached signatures) on stdout. The coordinator checks request
-digest, role, operation, key ID, provider revision, public material digest, and
-Ed25519 signature, and never passes private-key paths.
+(`0` length for detached signatures) on stdout. The coordinator validates
+request digest, role, operation, key ID, provider revision, public material
+digest, and signature without ever passing private-key paths.
 
 ```sh
 aos maintain release step signer invoke --executable /opt/aos-signers/bin/provider-adapter \
@@ -154,20 +148,18 @@ aos maintain release step signer invoke --executable /opt/aos-signers/bin/provid
 
 #### File-backed signer for registries without an HSM
 
-`aos-release-signer` (bundled in `release-tooling` and on `PATH` inside
-`nix develop .#release`) implements `sign-exchange-v1` for file-custody
-deployments (`andyl/experimental`). Leave `[signer] executable` unset and set
-`[signer] config` to the restricted JSON config mapping key IDs to private
-keys, allowed roles, and pinned verification identities (never place config or
-private keys in the repo or Nix store).
+`aos-release-signer` (bundled in `release-tooling` and `nix develop .#release`)
+implements `sign-exchange-v1` for file-custody deployments
+(`andyl/experimental`). Leave `[signer] executable` unset and set `[signer]
+config` to the restricted JSON config mapping key IDs to private keys, roles,
+and verification identities (never place keys or config in the repo or Nix
+store).
 
-Signs Ed25519 requests in-process, OpenSSH SSHSIG (`registry`/`provenance`),
-RSA PCR policies/recovery manifests, and delegates Authenticode/kernel modules
-to configured `sbsign`/`openssl` tools (`verification_material_digest` is the
-SHA-256 of the configured public file or trust line). Helpers:
-`aos-release-signer show` (list public identities) and
+Signs Ed25519 in-process, OpenSSH SSHSIG (`registry`/`provenance`), RSA PCR
+policies/recovery manifests, and delegates Authenticode/kernel modules to
+`sbsign`/`openssl`. Helpers: `aos-release-signer show` and
 `aos-release-signer sign-evidence --key-id KEY --payload intent.json --output approval.json`
-(wrap canonical approvals in `aos.hub.signed-release-evidence/v1`).
+(`aos.hub.signed-release-evidence/v1`).
 
 ### Finalize each Linux image
 
@@ -181,17 +173,15 @@ aos maintain release step finalize-image --plan release-plan.json --assembly /ni
 ```
 
 `--work` must be an absolute nonexistent path (created `0700`). Captures inputs
-no-follow, pins helper executables to owning store NAR hashes, binds each
-signer request with a fresh 256-bit nonce, and accepts disk formats only after
-raw, QCOW2, stream-optimized VMDK, and dynamic VHD reconstruct identical
-logical GPT bytes. Emits `WORK/finalized` (`unsigned-image-assembly.json`,
+no-follow, pins helpers to store NAR hashes, binds each signer request with a
+256-bit nonce, and accepts raw/QCOW2/VMDK/VHD only after all four decode to
+identical logical GPT bytes. Emits `WORK/finalized` (`unsigned-image-assembly.json`,
 `finalized-image-set.json`, and artifacts); failures leave no `finalized/`.
 
 ### Prepare and finalize the isolated registry
 
-Author once (`step prepare-registry`), review `aos.registry-release-transaction/v1`
-and the uncommitted clone diff without editing either, then sign and commit
-(`step finalize-registry`):
+Run `step prepare-registry`, review `aos.registry-release-transaction/v1` and
+the clone diff without editing either, then run `step finalize-registry`:
 
 ```sh
 aos maintain release step prepare-registry --plan release-plan.json \
@@ -205,21 +195,18 @@ aos maintain release step finalize-registry --plan release-plan.json \
   --git-name "AOS Release" --git-email release@aos.andyl.org --git-unix-seconds 1788436800 --git-offset-minutes 0
 ```
 
-- **Review & immutability:** Source clone must be clean at the exact plan base
-  without the release tag. When a profile requires transaction review, `advance`
-  pauses until `--accept-transaction`. Finalization revalidates plan, build
-  report, OCI input, store graph, base ref, and catalog/store-graph/policy
-  digests before requesting Git signatures, and never mutates the authoring ref.
-- **Outputs & support:** Each package/platform coordinate must have one `out`
-  output; extra outputs bind in `named_outputs` with their own store-graph and
-  cache roots. Optional `support` writes `registry.toml` `[support]` for the
-  release's own train (and rolling `default` only from the newest train). Omit
-  container flags when no OCI artifact applies.
-- **Signing & catalog TUF:** Provenance (`aos-package-provenance-dsse-v1`),
-  Git commit/tag (`git`), and catalog TUF (`aos-registry-tuf-v1`) use single-key
-  threshold-1 `<local-alias>:Ed25519:<base64>` trust lines (`andyl` or
-  `andyl-experimental`). Catalog TUF enforces monotonic role version floors
-  across all published tags, including hotfixes on older release lines.
+- **Review & immutability:** Source clone must be clean at the plan base without
+  the release tag. Profiles requiring review pause `advance` until
+  `--accept-transaction`. Finalization revalidates all inputs and digests before
+  signing and never mutates the authoring ref.
+- **Outputs & support:** Each package/platform requires one `out` output; extra
+  outputs bind in `named_outputs`. Optional `support` updates `registry.toml`
+  `[support]` for the release's train (and `default` only from the newest train).
+  Omit container flags when no OCI artifact applies.
+- **Signing & catalog TUF:** Provenance (`aos-package-provenance-dsse-v1`), Git
+  (`git`), and catalog TUF (`aos-registry-tuf-v1`) use single-key threshold-1
+  `<local-alias>:Ed25519:<base64>` trust lines (`andyl` or `andyl-experimental`).
+  Catalog TUF enforces monotonic version floors across all published tags.
 
 ### Generate and sign the static cache
 
@@ -230,22 +217,19 @@ aos maintain release step finalize-cache --plan release-plan.json \
   --priority 40 --jobs 8 --output "$WORK/cache"
 ```
 
-Verifies every built coordinate in the finalized isolated registry, expands the
-blessed store-graph closure, writes deterministic compressed NARs, signs each
-canonical Nix fingerprint under the single threshold-1 `cache` role, verifies
-every returned signature, and atomically publishes `--output`.
+Verifies every built coordinate in the finalized registry, expands the blessed
+store-graph closure, writes deterministic compressed NARs, signs each Nix
+fingerprint under the threshold-1 `cache` role, verifies signatures, and
+publishes `--output` atomically.
 
 ### Publish the downstream toolchain closures
 
-Downstream flakes consume compilers and build tools from the published cache
+Downstream flakes consume compilers and build tools from the cache
 ([`lib/downstream-toolchains.nix`](../../lib/downstream-toolchains.nix);
-[toolchain set](../engineering/downstream/flake-api.md#toolchain-set)). Every
-member is a public package planned on both Linux platforms (`aarch64-linux` via
-`crossSystem` from `x86_64-linux`) and enforced by
-`checks.downstream.toolchain-release`.
-
-After publishing, verify from the clean planned checkout that an empty store
-realizes both Linux platforms with zero local builds:
+[toolchain set](../engineering/downstream/flake-api.md#toolchain-set)), planned
+on both Linux platforms (`aarch64-linux` via `crossSystem`) and enforced by
+`checks.downstream.toolchain-release`. Verify an empty store realizes both
+platforms with zero local builds:
 
 ```sh
 store=$(mktemp -d)
@@ -257,21 +241,19 @@ chmod -R u+w "$store" && rm -rf "$store"
 
 ### Close and sign the bundle
 
-Prepare canonical `aos.release.advisory-disposition/v1` binding plan and SBOM
-(`unresolved_advisories` must be empty for `andyl/main`; `andyl/experimental`
-accepts listed unresolved advisories; see [dependency advisories](dependency-advisories.md)):
+Author canonical `aos.release.advisory-disposition/v1` binding plan and SBOM
+(`unresolved_advisories` must be empty for `andyl/main`; allowed for
+`andyl/experimental`; see [dependency advisories](dependency-advisories.md)):
 
 ```json
 {"authority_id":"release-security-review","plan_digest":"sha256:...","reviewed_at":"2026-09-03T13:30:00Z","sbom_digest":"sha256:...","schema_version":"aos.release.advisory-disposition/v1","sources":[{"name":"osv","snapshot":"sha256:..."}],"unresolved_advisories":[]}
 ```
 
-Run `step assemble` (verifies every narinfo signature, compressed/uncompressed
-NAR hash, transitive `authenticated-by` closure, finalized images, and OCI
-graph; preserves finalized author `HEAD` at `evidence/registry-head` while
-setting `registry/HEAD` to `registry_base_commit` so discovery stays pinned
-until channel advance; keeps TUF outside the manifest payload) then
-`step finalize` (threshold-signs the manifest envelope and appends the
-`finalized` journal entry):
+Run `step assemble` (verifies narinfos, NAR hashes, `authenticated-by` closure,
+finalized images, and OCI graph; records finalized `HEAD` at
+`evidence/registry-head` while pinning `registry/HEAD` to `registry_base_commit`
+until channel advance; keeps TUF outside the manifest) then `step finalize`
+(threshold-signs the manifest and appends `finalized` to the journal):
 
 ```sh
 aos maintain release step assemble --plan release-plan.json --build-report release-build/evidence/build-report.json \
@@ -286,29 +268,27 @@ aos maintain release step finalize --plan release-plan.json --payload release-as
   --recorded-at 2026-09-03T14:00:00Z --output "$WORK/finalized"
 ```
 
-For asynchronous multi-party finalization, pass `step finalize --prepare-only`
-to emit `aos.release.threshold-signing-request/v1`, collect verified
-`aos.release.signature-share/v1` files via `step sign-share --request ...
---key-id ... --config ... --output share.json`, and rerun `step finalize` with
-repeatable `--signature-share PATH`.
+For multi-party signing, run `step finalize --prepare-only`
+(`aos.release.threshold-signing-request/v1`), collect
+`aos.release.signature-share/v1` via `step sign-share`, and rerun `step finalize`
+with repeatable `--signature-share PATH`.
 
 ### Verify a captured bundle offline
 
-On any offline machine with independently obtained public keys (never keys
-copied only from the bundle):
+On any offline machine with independently obtained public keys:
 
 ```sh
 aos maintain release step verify ./release-bundle --trusted-key release-2026=/media/keys/release-2026.pub --journal ./release-journal.jsonl
 ```
 
 Streams artifact digests, rejects links/hard-links/path-escapes/non-canonical
-JSON/digest mismatches/incomplete matrices, and validates journal ordering
-(including destination `after` prerequisites).
+JSON/mismatches/incomplete matrices, and checks journal ordering and `after`
+prerequisites.
 
 ### Construct immutable TUF metadata
 
-Run after `step finalize` (and after `step record` on production surfaces) with
-an independently trusted root (plus predecessor root on rotation):
+Run after `step finalize` (and `step record` on production) with an
+independently trusted root (plus predecessor root on rotation):
 
 ```sh
 aos maintain release step tuf --plan release-plan.json --bundle finalized/bundle \
@@ -318,19 +298,17 @@ aos maintain release step tuf --plan release-plan.json --bundle finalized/bundle
   --snapshot-expires 2026-12-03T00:00:00Z --now 2026-09-03T14:30:00Z --output finalized-tuf
 ```
 
-Binds delegated targets to the exact signed `release-manifest.json` (and
-`--release-record` on production) and re-verifies against root trust before
-atomic rename. For asynchronous multi-party signing, run two `--prepare-only`
-rounds: (1) emit `targets` + delegated requests and collect shares; (2) rerun
-`--prepare-only --signature-share ...` to emit `snapshot-signing-request.json`;
-(3) rerun `step tuf` with all shares (passing `--to <destination>` consistently).
+Binds delegated targets to `release-manifest.json` (and `--release-record` on
+production) and re-verifies against root trust before atomic rename. Multi-party
+signing uses two `--prepare-only` rounds (round 1: targets + delegated; round 2:
+snapshot with round-1 shares; final: rerun `step tuf` with all shares and
+consistent `--to`).
 
 ### Compose the public release record
 
-For the first production destination published on a surface (staging carries no
-record; later destinations on the same surface reuse it), derive
-`aos.release-record/v1` from verified staging evidence and pass it to
-`step tuf --release-record` and `step compose-surface --release-record`
+For the first production destination on a surface (staging has none; later
+destinations reuse it), derive `aos.release-record/v1` from verified staging
+evidence and pass `--release-record` to `step tuf` and `step compose-surface`
 (served at `releases/<class>/<version>/release-record.json`):
 
 ```sh
@@ -345,7 +323,7 @@ aos maintain release step record --to production/candidate --bundle release-fina
 ### Refresh TUF timestamp metadata
 
 Refresh `tuf/timestamp.json` (`<= 48h` window, supports `--prepare-only` +
-`step sign-share`), compose the closed surface, and publish:
+`step sign-share`), compose the surface, and publish:
 
 ```sh
 aos maintain release step timestamp refresh --to production/stable --plan release-plan.json \
@@ -362,39 +340,36 @@ aos maintain release step timestamp publish --to production/stable --plan releas
   --registry-surface complete-registry-surface --output timestamp-publication-87
 ```
 
-Continuity (`--version` must equal prior + 1; expired prior timestamps remain
-verifiable at issuance time so recovery never resets versions):
+Version continuity (`--version` must equal prior + 1; expired prior timestamps
+stay verifiable at issuance time):
 
 | Prior timestamp | Snapshot supplied | Valid new timestamp |
 | --- | --- | --- |
-| None (first publication on surface) | Any authorized snapshot | Version 1 |
-| Names same snapshot | Same snapshot | Version `N+1` (freshness renewal) |
-| Names older snapshot | Newer authorized snapshot | Version `N+1` (new release on surface) |
+| None (first publication) | Any authorized snapshot | Version 1 |
+| Same snapshot | Same snapshot | Version `N+1` (freshness renewal) |
+| Older snapshot | Newer authorized snapshot | Version `N+1` (new release) |
 
-On a Hub surface, `timestamp publish` uploads an invisible preparing
-publication and reserves the next version atomically via RPC (safe to retry on
-lost response); on a static surface it uses
-[compare-and-swap](release-static-surfaces.md#static-surfaces) followed by full
+Hub surfaces reserve the next version atomically via RPC (retry-safe); static
+surfaces use [compare-and-swap](release-static-surfaces.md#static-surfaces) plus
 anonymous read-back.
 
 ### Bootstrap the first registry base
 
-One-time step for a new empty surface so the first release does not
-self-authorize its compare-and-swap parent:
+One-time setup for a new empty surface so the first release does not
+self-authorize its CAS parent:
 
-1. Create empty registry topology (`aos hub registry create` or static `.aos-surface`).
+1. Create empty topology (`aos hub registry create` or static `.aos-surface`).
 2. Plan via [`new --first-release --source-registry`](release-commands.md#plan-a-registrys-first-release).
-3. Author one canonical `aos.release.registry-bootstrap-intent/v1` per
-   environment (fixed `authority_id` and `approved_at`) and threshold-sign
-   identical bytes with `release-evidence` (`aos-release-signer sign-evidence`):
+3. Author one `aos.release.registry-bootstrap-intent/v1` per environment and
+   threshold-sign identical bytes with `release-evidence` (`aos-release-signer sign-evidence`):
 
    ```json
    {"schema_version":"aos.release.registry-bootstrap-intent/v1","environment":"staging","deployment_id":"staging-2026-09","registry":"andyl/experimental","base_commit":"<plan base_commit>","plan_digest":"sha256:<plan digest>","authority_id":"andyl-release-evidence","approved_at":"2026-10-02T12:00:00Z"}
    ```
 
 4. Export root commit (`apr origin upload --registry <alias> --upload-url file:///.../base-registry-surface`).
-5. Run `step bootstrap` for `staging` (`$WORK/bootstrap/staging`) then
-   `production` (`$WORK/bootstrap/production`), copy the clean clone to
+5. Run `step bootstrap` for `staging` (`$WORK/bootstrap/staging`) then `production`
+   (`$WORK/bootstrap/production`), copy the clean clone to
    `$WORK/inputs/source-registry/`, and continue with `advance`:
 
 ```sh
@@ -408,11 +383,10 @@ full + ranged public read-back, and writes `bootstrap-evidence.json`.
 
 ### Publish to a destination
 
-Dispatches on surface kind (`hub` or
-[static](release-static-surfaces.md#static-surfaces)). Staging (`build`
-profile) rejects `--evidence` and `--predecessor-receipt`; production requires
-the staging receipt, signed staging qualification, and fresh fitness
-attestations (`--fitness` + live bindings, or `--config`):
+Dispatches on `hub` or [static](release-static-surfaces.md#static-surfaces).
+Staging (`build` profile) rejects `--evidence`/`--predecessor-receipt`;
+production requires the staging receipt, signed qualification, and fresh fitness
+attestations (`--fitness` or `--config`):
 
 ```sh
 aos maintain release step publish --to production/candidate --bundle release-bundle \
@@ -424,23 +398,20 @@ aos maintain release step publish --to production/candidate --bundle release-bun
   --fitness /var/lib/aos-release-coordinator/fitness --output release-production-candidate
 ```
 
-Verifies bundle, threshold, `after` prerequisites, TUF chain, surface identity
-before/after upload, and full anonymous read-back (including prefix/suffix HTTP
-byte ranges). Keep staging and production credentials in separate steps; Hub
-auth uses `--token`/`AOS_TOKEN`, `token_credential`, or auto-refreshed
-`aos hub` login ([Hub credentials](release-maintainer-machine.md#hub-credentials)).
-Re-verifies via read-back without re-uploading when the surface already holds
-this release. Emits `receipt.json` and successor `release-journal.jsonl`.
+Verifies bundle, threshold, `after` prerequisites, TUF chain, surface identity,
+and full + ranged anonymous read-back (re-verifying without re-uploading when
+already present). Keep staging and production credentials separate; Hub auth
+follows [Hub credentials](release-maintainer-machine.md#hub-credentials). Emits
+`receipt.json` and successor `release-journal.jsonl`.
 
 ### Run the native qualification matrix
 
-Install each Linux executor host's reviewed assessment at
+Install each Linux host's reviewed assessment at
 `/etc/aos-release/qualification-assessments/<target-id>.json` (matching
 `environment_profile_digests` from `step qualification cases --to <dest>`).
-Each platform adapter reads one canonical request on stdin, writes
-`aos.release.qualification-executor-response/v1` on stdout (no extra
-diagnostics), and hash-verifies anonymous public downloads (plus retained
-`--predecessor-bundle` for image updates).
+Adapters read one canonical request on stdin, write
+`aos.release.qualification-executor-response/v1` on stdout, and hash-verify
+public downloads (plus `--predecessor-bundle` for image updates).
 
 ```sh
 aos maintain release step qualify-run --to production/candidate --phase staging --bundle release-bundle \
@@ -451,17 +422,16 @@ aos maintain release step qualify-run --to production/candidate --phase staging 
 ```
 
 Review `qualification-prepared/qualification-report.json`, then rerun without
-`--prepare-only`/`--predecessor-bundle` passing `--report-input` and repeatable
+`--prepare-only`/`--predecessor-bundle` using `--report-input` and repeatable
 `--review-receipt`
 ([collect, review, and sign](qualification-results.md#collect-review-and-sign)).
-`rollout` adds `--ring N --prior-generation G --journal` and `complete` adds
-`--journal` against `--publication-receipt`. `--qualified-at now` resolves
-after collection.
+`rollout` adds `--ring N --prior-generation G --journal`; `complete` adds
+`--journal` against `--publication-receipt`.
 
 ### Advance a planned channel ring
 
 1-indexed rings in profile order; requires previous ring's `observe_seconds`
-elapsed and (when the profile has a rollout gate) a signed `rollout` report:
+elapsed and (when gated) a signed `rollout` report:
 
 ```sh
 aos maintain release step channel advance --to production/stable --ring 2 --prior-generation 7 \
@@ -471,16 +441,16 @@ aos maintain release step channel advance --to production/stable --ring 2 --prio
 ```
 
 Omit `--qualification` for `build`/`smoke`; static surfaces may omit
-`--prior-generation`. Commits generation/frontier/partitions atomically (Hub
-transaction or static CAS; [channels and receipts](release-static-surfaces.md#channels-and-receipts)),
-reads every selected public partition back, and appends `rolling` (marking
-non-`soak` destinations `complete` on their final ring).
+`--prior-generation`. Commits generation/frontier/partitions atomically
+([channels and receipts](release-static-surfaces.md#channels-and-receipts)),
+reads public partitions back, and appends `rolling` (or `complete` on the final
+ring of non-`soak` destinations).
 
 ### Complete a rollout
 
-Only for `soak` destinations (no surface mutation, no access token). Collect
-threshold `aos.release.completion-receipt/v1` approvals via `review` plus the
-post-soak `complete` qualification report:
+`soak` destinations only (no surface mutation or token). Collect threshold
+`aos.release.completion-receipt/v1` approvals via `review` plus the post-soak
+`complete` qualification report:
 
 ```sh
 aos maintain release step channel complete --to production/stable --qualification qualification-stable-complete \
@@ -489,9 +459,8 @@ aos maintain release step channel complete --to production/stable --qualificatio
   --completion-receipt approvals/completion-release-evidence-1.json --output release-stable-complete
 ```
 
-Verifies every planned ring receipt against the journal with zero generation
-gaps, checks anonymous public partitions, verifies identical completion bytes
-across signers, and appends `rolling → complete`.
+Verifies every ring receipt with zero generation gaps, checks public partitions,
+verifies identical completion bytes across signers, and appends `rolling → complete`.
 
 ### Inspect a captured journal
 
