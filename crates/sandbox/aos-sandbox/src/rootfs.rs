@@ -183,25 +183,23 @@ fn cmd_up(id: u64, job: &Value) -> Result<(), (i32, String)> {
     let userns_fd = create_idmap_userns(uid_first, UID_SPAN)
         .map_err(|e| (1, format!("create idmap userns: {e}")))?;
 
-    // 1. Mount base image (EROFS image file or read-only directory store path).
+    // 1. Bind-mount read-only base image directory from `/nix/store` and ID-map
+    //    it to the sandbox's slot UID range. When host `/nix/store` sits on a
+    //    filesystem without `MOUNT_ATTR_IDMAP` support (e.g. composefs/overlayfs),
+    //    stage a shared read-only copy once under `<STATE_ROOT>/.bases/<name>` on
+    //    the XFS pool, which supports ID-mapped mounts natively without EROFS or
+    //    loop devices.
     let base_path = Path::new(base);
-    if base_path.is_file() {
-        run_mount_cmd(&[
-            "-t",
-            "erofs",
-            "-o",
-            "ro,loop",
-            base,
-            &lower_raw.to_string_lossy(),
-        ])?;
-    } else if base_path.is_dir() {
-        run_mount_cmd(&["--bind", base, &lower_raw.to_string_lossy()])?;
-        run_mount_cmd(&["-o", "remount,ro,bind", &lower_raw.to_string_lossy()])?;
-    } else {
-        return Err((1, format!("base image `{base}` not found")));
+    if !base_path.is_dir() {
+        return Err((
+            1,
+            format!("base image directory `{base}` not found or not a directory"),
+        ));
     }
+    run_mount_cmd(&["--bind", base, &lower_raw.to_string_lossy()])?;
+    run_mount_cmd(&["-o", "remount,ro,bind", &lower_raw.to_string_lossy()])?;
 
-    mount_idmapped_bind(
+    if let Err(err) = mount_idmapped_bind(
         &lower_raw,
         &lower_mapped,
         Some(userns_fd.as_fd()),
@@ -209,8 +207,34 @@ fn cmd_up(id: u64, job: &Value) -> Result<(), (i32, String)> {
         false,
         false,
         false,
-    )
-    .map_err(|e| (1, format!("idmap lower: {e}")))?;
+    ) {
+        if matches!(
+            err.raw_os_error(),
+            Some(libc::EINVAL | libc::EOPNOTSUPP | libc::ENOSYS)
+        ) {
+            unmount_all_under(&lower_raw);
+            let staged = ensure_xfs_base_dir(base_path)
+                .map_err(|e| (1, format!("stage XFS base image `{base}`: {e}")))?;
+            run_mount_cmd(&[
+                "--bind",
+                &staged.to_string_lossy(),
+                &lower_raw.to_string_lossy(),
+            ])?;
+            run_mount_cmd(&["-o", "remount,ro,bind", &lower_raw.to_string_lossy()])?;
+            mount_idmapped_bind(
+                &lower_raw,
+                &lower_mapped,
+                Some(userns_fd.as_fd()),
+                true,
+                false,
+                false,
+                false,
+            )
+            .map_err(|e| (1, format!("idmap staged lower: {e}")))?;
+        } else {
+            return Err((1, format!("idmap lower: {err}")));
+        }
+    }
 
     // 2. ID-map sandbox persistent dir onto `rw_mapped` so upper/work/caches share one mount.
     let sbx_dir = PathBuf::from(sandbox_dir(id));
@@ -705,6 +729,74 @@ fn run_mount_cmd(args: &[&str]) -> Result<(), (i32, String)> {
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
         return Err((1, format!("mount {} failed: {stderr}", args.join(" "))));
+    }
+    Ok(())
+}
+
+fn ensure_xfs_base_dir(base_path: &Path) -> io::Result<PathBuf> {
+    let store_name = base_path
+        .file_name()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "base path has no file name"))?;
+    let bases_dir = Path::new(STATE_ROOT).join(".bases");
+    let target = bases_dir.join(store_name);
+    if target.is_dir() {
+        return Ok(target);
+    }
+
+    fs::create_dir_all(&bases_dir)?;
+    let tmp = bases_dir.join(format!(
+        ".{}.tmp.{}",
+        store_name.to_string_lossy(),
+        std::process::id()
+    ));
+    if tmp.exists() {
+        make_tree_removable(&tmp);
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    if let Err(err) = copy_base_tree(base_path, &tmp) {
+        make_tree_removable(&tmp);
+        let _ = fs::remove_dir_all(&tmp);
+        return Err(err);
+    }
+
+    match fs::rename(&tmp, &target) {
+        Ok(()) => Ok(target),
+        Err(_) if target.is_dir() => {
+            make_tree_removable(&tmp);
+            let _ = fs::remove_dir_all(&tmp);
+            Ok(target)
+        }
+        Err(err) => {
+            make_tree_removable(&tmp);
+            let _ = fs::remove_dir_all(&tmp);
+            Err(err)
+        }
+    }
+}
+
+fn copy_base_tree(src: &Path, dst: &Path) -> io::Result<()> {
+    let meta = fs::symlink_metadata(src)?;
+    let ft = meta.file_type();
+    if ft.is_dir() {
+        fs::create_dir_all(dst)?;
+        fs::set_permissions(dst, fs::Permissions::from_mode(0o755))?;
+        for entry in fs::read_dir(src)? {
+            let entry = entry?;
+            copy_base_tree(&entry.path(), &dst.join(entry.file_name()))?;
+        }
+        fs::set_permissions(dst, meta.permissions())?;
+    } else if ft.is_symlink() {
+        let link_target = fs::read_link(src)?;
+        std::os::unix::fs::symlink(link_target, dst)?;
+    } else if ft.is_file() {
+        fs::copy(src, dst)?;
+        fs::set_permissions(dst, meta.permissions())?;
+    } else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("unsupported entry type in base image: {}", src.display()),
+        ));
     }
     Ok(())
 }

@@ -233,7 +233,7 @@ pub struct Spec {
     pub version: u64,
     /// Owner-unique sandbox label.
     pub name: String,
-    /// Store path of the read-only EROFS base image.
+    /// Store path of the read-only base image directory.
     pub base: String,
     /// Requested Nix store roots.
     pub roots: Vec<String>,

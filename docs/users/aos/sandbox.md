@@ -140,7 +140,7 @@ and Terrane store commands are available under `aos terrane`:
 aos sandbox limits --json
 aos terrane status --store file:///var/lib/terrane/store --ref heads/artifacts --json
 
-# Publish a sandbox workspace (or subpath) to a Terrane ref (NAR-sanitized, Ed25519-signed)
+# Publish a sandbox workspace (or subpath) to a Terrane ref (canonical Terrane tree, Ed25519-signed)
 aos sandbox export terrane --freeze --subpath out producer heads/artifacts
 
 # Attach a Terrane ref or commit read-only inside a running sandbox

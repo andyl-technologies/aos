@@ -188,7 +188,7 @@ def rootfs : Program where
 /-- The seed unpack and export sanitization helper. -/
 def tree : Program where
   name := "aos-sbx-tree"
-  role := "Unpacks client workspace seed NARs into work/ and creates sanitized immutable " ++
+  role := "Unpacks client workspace Terrane seed packs into work/ and creates sanitized immutable " ++
     "exports and read-only no-exec host views."
   identity := .root
   modules := ["Sandbox.Helpers", "Sandbox.Tree", "Sandbox.Exports", "Sandbox.Layout"]

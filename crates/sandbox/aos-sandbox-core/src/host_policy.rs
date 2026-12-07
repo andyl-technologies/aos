@@ -90,7 +90,7 @@ pub struct HostPolicy {
     pub max_cpu: u64,
     /// Maximum per-sandbox tasks limit.
     pub max_tasks: u64,
-    /// Allowed EROFS base image store paths.
+    /// Allowed read-only base image directory store paths.
     pub images: Vec<String>,
     /// Allowed host roots for attachments and cache seeds.
     pub attach_roots: Vec<Root>,

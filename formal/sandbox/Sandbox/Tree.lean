@@ -10,13 +10,13 @@ directories, regular files with one executable bit, and symbolic links.
 Everything else a hostile writer can craft is dropped at the boundary.
 
 **Seed** (`aos-sbx-tree seed`). The CLI walks the directory as the calling
-user and streams it to the daemon as a NAR, which already has exactly this
-data model. The helper unpacks the stream into a fresh `work/` with
-`openat(O_CREAT | O_EXCL | O_NOFOLLOW)` beneath a directory file descriptor,
-owned by the spec's user and group, with `seedMode`. No privileged process
-ever walks a directory a client controls. Entry names are checked with
-`validEntry`; a stream that fails, or exceeds the sandbox's quota, fails the
-create and leaves nothing.
+user and streams it to the daemon as a BLAKE3-verified Terrane pack, which has
+exactly this tree data model. The helper verifies and unpacks the pack into a
+fresh `work/` with `openat(O_CREAT | O_EXCL | O_NOFOLLOW)` beneath a directory
+file descriptor, owned by the spec's user and group, with `seedMode`. No
+privileged process ever walks a directory a client controls. Entry names are
+checked with `validEntry`; a stream that fails, or exceeds the sandbox's quota,
+fails the create and leaves nothing.
 
 **Export** (`aos-sbx-tree export`). The helper walks `work/SUBPATH` on the
 pool as root, never through a sandbox mount, with directory file descriptors
@@ -68,7 +68,7 @@ def exportNode : Node → Option Copied
   | .symlink => some .symlink
   | .device | .fifo | .socket => none
 
-/-- What a seed writes for a NAR entry: directories `0o755`, files `0o755` if
+/-- What a seed writes for a tree entry: directories `0o755`, files `0o755` if
 marked executable and `0o644` otherwise. -/
 def seedMode (isExecutable : Bool) : Nat :=
   if isExecutable then 493 else 420

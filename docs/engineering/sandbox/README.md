@@ -43,7 +43,7 @@ host owns.
 | --- | --- |
 | `aos-sandbox` | Unprivileged CLI. Speaks only the daemon socket; copies a command's bytes and forwards ports itself. |
 | `aos-sandboxd` | Socket-activated root daemon. Identifies clients with `SO_PEERCRED`, authorizes, serializes requests per sandbox with `flock`, writes specs, drives systemd, and writes the audit record. |
-| `aos-sbx-rootfs` | Mounts the EROFS base image under an overlay whose upper layer sits on XFS with a per-sandbox project quota, the workspace, and cache layers; reflink-copies for snapshots, restores, and forks. |
+| `aos-sbx-rootfs` | Mounts the read-only base rootfs directory under an overlay whose upper layer sits on XFS with a per-sandbox project quota, the workspace, and cache layers; reflink-copies for snapshots, restores, and forks. |
 | `aos-sbx-tree` | Unpacks a workspace seed and copies an export. |
 | `aos-sbx-net` | Creates the network namespace and interface and writes the sandbox's filter chain. |
 | `aos-sbx-store` | Registers host GC roots, mounts the sandbox's writable XFS-quota `/nix/store` and `/nix/var`, and keeps lower read-only closure mounts equal to its roots. |

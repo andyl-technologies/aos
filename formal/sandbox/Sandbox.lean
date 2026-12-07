@@ -70,7 +70,7 @@ directories under `vectors/`.
 | `aos-sandboxd` | root | Socket-activated daemon: authz, policy, admission, audit journal, unit lifecycle, recovery. |
 | `aos-sbx-init` | payload | PID 1 inside the sandbox: seccomp filter, command reaping, bounded capture, 8-byte replies. |
 | `aos-sbx-rootfs` | root | Persistent directories, XFS project quotas, ID-mapped overlayfs, snapshots, forks, cache layers. |
-| `aos-sbx-tree` | root | Untrusted NAR seed unpack, sanitized immutable exports, read-only no-exec host views. |
+| `aos-sbx-tree` | root | Untrusted Terrane seed pack unpack, sanitized immutable exports, read-only no-exec host views. |
 | `aos-sbx-net` | root | Sole writer of `inet aos_sbx`: netns, veth, conntrack flush, guest sysctls. |
 | `aos-sbx-store` | root | Closure planner, per-sandbox indirect GC roots, writable local `/nix/store` + dependency-ordered closure mounts. |
 | `aos-sbx-bind` | root | Owner-credential open and `MOVE_MOUNT_BENEATH` attachment reconciliation. |
