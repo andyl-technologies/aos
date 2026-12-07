@@ -1,4 +1,4 @@
-//! Fail-closed local confinement for candidate evaluation and repair workers.
+//! Fail-closed Linux local confinement for candidate evaluation and repair workers.
 //!
 //! Linux execution composes private user, mount, PID, IPC, UTS, and network
 //! namespaces with the AOS-owned Landlock wrapper. The controller supplies an
@@ -8,8 +8,7 @@
 use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, ExitStatus, Output};
-use std::time::Duration;
+use std::process::{Command, Output};
 
 #[cfg(target_os = "linux")]
 use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _};
@@ -18,12 +17,24 @@ use anyhow::{Context as _, Result, bail};
 use aos_core::Sha256Digest;
 use aos_package_maintenance::run::ConfinementEvidence;
 use serde::Serialize;
-use tokio::time::Instant;
+
+use super::{ConfinementBackend, ConfinementProfile, ConfinementProvider};
 
 const MINIMUM_LANDLOCK_ABI: u32 = 4;
 
+/// Production [`ConfinementProvider`] backed by Linux user namespaces and Landlock.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct LinuxConfinementProvider;
+
+impl ConfinementProvider for LinuxConfinementProvider {
+    fn detect(&self) -> Result<Box<dyn ConfinementBackend>> {
+        let backend = Backend::detect()?;
+        Ok(Box::new(backend))
+    }
+}
+
 /// A verified Linux candidate-execution boundary.
-pub(super) struct Backend {
+struct Backend {
     unshare: PathBuf,
     prlimit: PathBuf,
     landlock: PathBuf,
@@ -43,24 +54,24 @@ struct FilesystemPolicy<'a> {
 /// Process resource ceilings enforced before the confined executable starts.
 #[derive(Clone, Copy, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub(super) struct ResourceLimits {
+struct ResourceLimits {
     /// Maximum processes visible to the worker user.
-    pub(super) processes: u64,
+    processes: u64,
     /// Maximum open descriptors per worker process.
-    pub(super) open_files: u64,
+    open_files: u64,
     /// Maximum size of one file created by a worker process.
-    pub(super) file_bytes: u64,
+    file_bytes: u64,
     /// Maximum virtual address space per worker process.
-    pub(super) address_bytes: u64,
+    address_bytes: u64,
     /// Maximum CPU seconds per worker process.
-    pub(super) cpu_seconds: u64,
+    cpu_seconds: u64,
     /// Maximum controller wall seconds before killing the namespace supervisor.
-    pub(super) wall_seconds: u64,
+    wall_seconds: u64,
 }
 
 impl ResourceLimits {
     /// Returns ceilings suitable for controller-owned Nix gate clients.
-    pub(super) const fn gates() -> Self {
+    const fn gates() -> Self {
         Self {
             processes: 1_024,
             open_files: 4_096,
@@ -72,7 +83,7 @@ impl ResourceLimits {
     }
 
     /// Returns stricter ceilings suitable for an untrusted repair adapter.
-    pub(super) const fn agent() -> Self {
+    const fn agent() -> Self {
         Self {
             processes: 64,
             open_files: 256,
@@ -82,45 +93,39 @@ impl ResourceLimits {
             wall_seconds: 60 * 60,
         }
     }
+
+    const fn for_profile(profile: ConfinementProfile) -> Self {
+        match profile {
+            ConfinementProfile::Gates => Self::gates(),
+            ConfinementProfile::Agent => Self::agent(),
+        }
+    }
 }
 
-/// Waits for a confined namespace supervisor with a hard wall-time ceiling.
-///
-/// # Errors
-///
-/// Returns an error when process observation or termination fails.
-pub(super) fn wait_with_timeout(
-    child: &mut Child,
-    wall_seconds: u64,
-) -> Result<(ExitStatus, bool)> {
-    let deadline = Instant::now()
-        .checked_add(Duration::from_secs(wall_seconds))
-        .ok_or_else(|| anyhow::anyhow!("confinement wall-time deadline overflow"))?;
-    loop {
-        if let Some(status) = child.try_wait().context("observing confined worker")? {
-            return Ok((status, false));
-        }
-        if Instant::now() >= deadline {
-            child
-                .kill()
-                .context("terminating timed-out confined worker")?;
-            return child
-                .wait()
-                .context("reaping timed-out confined worker")
-                .map(|status| (status, true));
-        }
-        std::thread::sleep(Duration::from_millis(100));
+impl ConfinementBackend for Backend {
+    fn command(
+        &self,
+        executable: &Path,
+        arguments: &[OsString],
+        read_only: &[PathBuf],
+        read_write: &[PathBuf],
+        allow_nix_daemon: bool,
+        profile: ConfinementProfile,
+    ) -> Result<(Command, ConfinementEvidence)> {
+        self.build_command(
+            executable,
+            arguments,
+            read_only,
+            read_write,
+            allow_nix_daemon,
+            ResourceLimits::for_profile(profile),
+        )
     }
 }
 
 impl Backend {
     /// Resolves and probes the project-owned confinement executables.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error unless Linux, the configured executables, Landlock ABI
-    /// 4, and unprivileged namespace creation are all available.
-    pub(super) fn detect() -> Result<Self> {
+    fn detect() -> Result<Self> {
         #[cfg(not(target_os = "linux"))]
         bail!("no verified local maintenance confinement backend is available on this platform");
 
@@ -162,12 +167,7 @@ impl Backend {
     ///
     /// The returned command has no inherited environment. Callers add only the
     /// variables required by the exact operation before spawning it.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error for missing, relative, symlinked, or overlapping grant
-    /// paths, or when the executable cannot be resolved safely.
-    pub(super) fn command(
+    fn build_command(
         &self,
         executable: &Path,
         arguments: impl IntoIterator<Item = impl AsRef<OsStr>>,
@@ -272,7 +272,7 @@ impl Backend {
 
     fn probe_namespaces(&self) -> Result<()> {
         let executable = checked_existing_path(&self.unshare, "namespace probe executable")?;
-        let (mut command, _) = self.command(
+        let (mut command, _) = self.build_command(
             &executable,
             [OsStr::new("--version")],
             &[],

@@ -1,10 +1,12 @@
-//! Confinement hook traits decoupling maintenance orchestration from the
-//! host-specific local confinement backend.
+//! Confinement hook traits and Linux namespace + Landlock backend for
+//! maintenance orchestration.
 //!
-//! Callers (such as `aos-cli`) inject a concrete [`ConfinementProvider`]
-//! backed by Linux namespaces + Landlock so candidate evaluation, gate runs,
-//! and repair workers remain fail-closed without coupling this crate to
-//! platform-specific wrapper implementations.
+//! Production callers use [`LinuxConfinementProvider`] (directly or through
+//! [`crate::run_default`]) so candidate evaluation, gate runs, and repair
+//! workers fail closed under Linux namespaces and Landlock. Unit tests can
+//! inject a custom [`ConfinementProvider`] through [`crate::run`].
+
+mod linux;
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -14,6 +16,8 @@ use std::time::Duration;
 use anyhow::{Context as _, Result};
 use aos_package_maintenance::run::ConfinementEvidence;
 use tokio::time::Instant;
+
+pub use linux::LinuxConfinementProvider;
 
 /// Named resource-ceiling profiles enforced on confined worker processes.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

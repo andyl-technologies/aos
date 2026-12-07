@@ -13,7 +13,6 @@ serde_json = { workspace = true }
 ratatui = { workspace = true }
 crossterm = { workspace = true }
 tokio = { workspace = true }
-regex = { workspace = true }
 
 [lints.clippy]
 disallowed_methods = "allow"

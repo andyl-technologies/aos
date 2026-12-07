@@ -107,7 +107,7 @@ pub(super) async fn run(args: &ReleasePublishArgs, printer: &Printer) -> Result<
         args.token.as_deref(),
         args.config.as_deref(),
         SignerNeed::Receipts,
-        args.direct_upload.clone(),
+        args.direct_upload.options(),
     )
     .await?;
     let receipt_keys = key_map(&args.receipt_keys)?;

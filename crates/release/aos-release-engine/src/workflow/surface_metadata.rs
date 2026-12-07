@@ -891,7 +891,9 @@ impl Driver<'_> {
                 token: None,
                 config: Some(session.config_path.clone()),
                 output: work.timestamp_publication(name),
-                direct_upload: session.direct_upload.clone(),
+                direct_upload: crate::options::ReleaseDirectUploadArgs::from_options(
+                    &session.direct_upload,
+                ),
             }),
             self.printer,
         )

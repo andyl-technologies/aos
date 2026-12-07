@@ -106,7 +106,7 @@ async fn publish(args: &ReleaseTimestampPublishArgs, printer: &Printer) -> Resul
         args.token.as_deref(),
         args.config.as_deref(),
         SignerNeed::Credentials,
-        args.direct_upload.clone(),
+        args.direct_upload.options(),
     )
     .await?;
     client.verify_identity().await?;

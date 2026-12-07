@@ -28,7 +28,6 @@ rust_library(
         "@aos_crates//:anyhow",
         "@aos_crates//:crossterm",
         "@aos_crates//:ratatui",
-        "@aos_crates//:regex",
         "@aos_crates//:serde",
         "@aos_crates//:serde_json",
         "@aos_crates//:tokio",

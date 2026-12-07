@@ -8,8 +8,12 @@ license.workspace = true
 # Enables the native fleet fixture and runtime audit binaries in the
 # separately retained testSupport output.
 release-fleet-fixture = [
-    "aos-release-format/test-support",
+    "dep:aos-image-finalizer",
     "dep:aos-module-format",
+    "dep:aos-release-format",
+    "aos-release-format?/test-support",
+    "dep:ed25519-dalek",
+    "dep:futures-util",
     "dep:rustls-pemfile",
 ]
 
@@ -49,14 +53,12 @@ path = "tests/support/ability_authority_audit.rs"
 required-features = ["release-fleet-fixture"]
 
 [dependencies]
-aos-fs.workspace = true
-aos-sshsig.workspace = true
 aos-registry-client.workspace = true
 aos-registry-authoring.workspace = true
 aos-deployment-format.workspace = true
 aos-deployment.workspace = true
 thiserror.workspace = true
-aos-release-engine.workspace = true
+aos-release-engine = { workspace = true, features = ["clap"] }
 aos-nar = { workspace = true, features = ["compression"] }
 aos-nix.workspace = true
 aos-cli-ui.workspace = true
@@ -79,9 +81,9 @@ aos-image-rollout = { workspace = true }
 aos-package-manager = { workspace = true }
 aos-registry-format = { workspace = true }
 aos-package-maintenance = { workspace = true }
-aos-maintain-engine.workspace = true
-aos-release-format = { workspace = true }
-aos-image-finalizer = { workspace = true }
+aos-maintain-engine = { workspace = true, features = ["clap"] }
+aos-release-format = { workspace = true, optional = true }
+aos-image-finalizer = { workspace = true, optional = true }
 aos-closure-analysis = { workspace = true }
 aos-sandbox = { workspace = true }
 aos-sandbox-core = { workspace = true }
@@ -94,7 +96,7 @@ serde_json = { workspace = true }
 tokio = { workspace = true }
 reqwest = { workspace = true }
 humantime = { workspace = true }
-futures-util = { workspace = true }
+futures-util = { workspace = true, optional = true }
 indicatif = { workspace = true }
 console = { workspace = true }
 ignore = { workspace = true }
@@ -113,7 +115,7 @@ rustls-pemfile = { workspace = true, optional = true }
 tokio-util = { workspace = true }
 hyper-util = { workspace = true }
 libc = { workspace = true }
-ed25519-dalek = { workspace = true }
+ed25519-dalek = { workspace = true, optional = true }
 url = { workspace = true }
 tempfile = { workspace = true }
 toml = { workspace = true }
@@ -121,10 +123,12 @@ toml = { workspace = true }
 [dev-dependencies]
 aos-module-format = { workspace = true }
 aos-registry-authoring = { workspace = true, features = ["test-support"] }
+aos-release-format = { workspace = true }
 aos-hub-native = { workspace = true }
 aos-hub-db = { workspace = true }
 aos-hub-model = { workspace = true }
 aos-hub-service = { workspace = true, features = ["test-fixtures"] }
+ed25519-dalek = { workspace = true }
 tar = { workspace = true }
 uuid = { workspace = true }
 zstd = { workspace = true }
