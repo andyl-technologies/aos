@@ -1,11 +1,15 @@
 //! End-to-end coverage for `apr keys register`.
 
-use std::fs;
-use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+#[path = "support/cli_harness.rs"]
+mod cli_harness;
+#[path = "support/registry_fixture.rs"]
+mod registry_fixture;
 
-use anyhow::{Context, Result, bail};
-use aos_registry_authoring::sshkey::Ed25519Keypair;
+use std::fs;
+
+use anyhow::{Context, Result};
+use cli_harness::{output_text, run_apr, run_apr_err};
+use registry_fixture::{write_ed25519_keypair as write_keypair, write_registry_config};
 
 #[test]
 fn apr_keys_register_requires_registry_config_before_running_key_command() -> Result<()> {
@@ -163,75 +167,4 @@ fn apr_keys_register_tolerates_key_command_trailing_newline() -> Result<()> {
     assert!(output.contains(&trust_key), "{output}");
 
     Ok(())
-}
-
-fn write_keypair(
-    home: &Path,
-    registry: &str,
-    seed: [u8; 32],
-    name: &str,
-) -> Result<(String, PathBuf)> {
-    let keypair = Ed25519Keypair::from_seed(seed);
-    let dir = home.join("fixture-keys");
-    fs::create_dir_all(&dir)?;
-    let path = dir.join(format!("{registry}-{name}.key"));
-    fs::write(&path, keypair.to_openssh_private_key(name))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
-    }
-    Ok((keypair.trust_key_line(registry), path))
-}
-
-fn write_registry_config(home: &Path, name: &str) -> Result<()> {
-    let dir = home.join(".config/apm/registries.d");
-    fs::create_dir_all(&dir)?;
-    fs::write(
-        dir.join(format!("{name}.toml")),
-        format!("[registry]\nname = \"{name}\"\nurl = \"file:///dev/null\"\n"),
-    )?;
-    Ok(())
-}
-
-/// Spawn `apr` against an isolated `HOME`.
-fn apr_command(home: &Path) -> Command {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_apr"));
-    cmd.env("HOME", home);
-    cmd
-}
-
-fn run_apr(home: &Path, args: &[&str]) -> Result<String> {
-    let output = apr_command(home)
-        .args(args)
-        .output()
-        .with_context(|| format!("running apr {}", args.join(" ")))?;
-    if !output.status.success() {
-        bail!(
-            "apr {} failed:\nstdout:\n{}\nstderr:\n{}",
-            args.join(" "),
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr),
-        );
-    }
-    Ok(output_text(&output))
-}
-
-fn run_apr_err(home: &Path, args: &[&str]) -> Result<Output> {
-    let output = apr_command(home)
-        .args(args)
-        .output()
-        .with_context(|| format!("running apr {}", args.join(" ")))?;
-    if output.status.success() {
-        bail!("apr {} unexpectedly succeeded", args.join(" "));
-    }
-    Ok(output)
-}
-
-fn output_text(output: &Output) -> String {
-    format!(
-        "{}{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr),
-    )
 }

@@ -1,6 +1,6 @@
 //! Timestamp freshness, continuity, and snapshot-binding verification.
 
-use anyhow::{Context as _, Result, bail};
+use anyhow::{Result, bail};
 
 use super::metadata::{
     RootMetadataV1, SnapshotMetadataV1, TimestampMetadataV1, TufEnvelopeV1,
@@ -51,32 +51,6 @@ pub fn verify_timestamp(
         bail!("TUF timestamp does not name the exact authorized snapshot");
     }
     Ok(())
-}
-
-/// Verifies a prior timestamp for monotonic refresh even after its expiry.
-///
-/// This is [`verify_prior_timestamp_for_continuity`] in
-/// [`TimestampContinuity::SameSnapshot`] mode. The prior envelope is checked
-/// at its own issuance instant, including its signature threshold, 48-hour
-/// validity window, and exact snapshot binding. This permits recovery from an
-/// expired freshness pointer without permitting rollback or authorizing a
-/// different snapshot.
-///
-/// # Errors
-///
-/// Returns an error for malformed time, signature or role-policy failure, or
-/// when the prior timestamp does not name `snapshot` exactly.
-pub fn verify_prior_timestamp_for_refresh(
-    timestamp: &TufEnvelopeV1<TimestampMetadataV1>,
-    root: &RootMetadataV1,
-    snapshot: &TufEnvelopeV1<SnapshotMetadataV1>,
-) -> Result<()> {
-    verify_prior_timestamp_for_continuity(
-        timestamp,
-        root,
-        snapshot,
-        TimestampContinuity::SameSnapshot,
-    )
 }
 
 /// How a new timestamp continues the timestamp a surface currently serves.
@@ -237,13 +211,9 @@ pub(super) fn validate_timestamp_freshness(
     timestamp: &TimestampMetadataV1,
     now: std::time::SystemTime,
 ) -> Result<()> {
-    if !timestamp.issued_at.ends_with('Z') || !timestamp.expires.ends_with('Z') {
-        bail!("TUF timestamp times must be RFC 3339 UTC");
-    }
-    let issued = humantime::parse_rfc3339(&timestamp.issued_at)
-        .context("parsing TUF timestamp issuance time")?;
-    let expiry =
-        humantime::parse_rfc3339(&timestamp.expires).context("parsing TUF timestamp expiry")?;
+    let issued =
+        crate::validation::parse_utc_rfc3339(&timestamp.issued_at, "TUF timestamp issuance time")?;
+    let expiry = crate::validation::parse_utc_rfc3339(&timestamp.expires, "TUF timestamp expiry")?;
     if issued > now
         || expiry <= issued
         || expiry.duration_since(issued)? > std::time::Duration::from_secs(48 * 60 * 60)

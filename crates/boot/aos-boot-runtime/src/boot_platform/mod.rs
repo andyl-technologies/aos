@@ -20,9 +20,10 @@ mod tests;
 use std::ffi::OsString;
 use std::fs;
 use std::io::Read as _;
-use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
+
+use aos_nix::executable::validate_store_executable;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail, ensure};
@@ -654,47 +655,4 @@ fn run(executable: &Path, arguments: &[&str], action: &str) -> Result<()> {
         .with_context(|| action.to_string())?;
     ensure!(status.success(), "{action} failed with {status}");
     Ok(())
-}
-
-
-fn validate_store_executable(path: &Path, label: &str) -> Result<PathBuf> {
-    ensure!(path.is_absolute(), "{label} path is not absolute");
-    ensure!(
-        path.components()
-            .all(|component| matches!(component, Component::RootDir | Component::Normal(_))),
-        "{label} path is not normalized"
-    );
-
-    let store = Path::new("/nix/store");
-    let relative = path
-        .strip_prefix(store)
-        .with_context(|| format!("{label} is outside the immutable store"))?;
-    let package = relative
-        .components()
-        .next()
-        .and_then(|component| match component {
-            Component::Normal(package) => Some(package),
-            _ => None,
-        })
-        .with_context(|| format!("{label} store path has no package identity"))?;
-    ensure!(
-        relative.components().count() > 1,
-        "{label} does not name a file inside its package"
-    );
-
-    let package_root = fs::canonicalize(store.join(package))
-        .with_context(|| format!("resolving {label} package root"))?;
-    let executable = fs::canonicalize(path).with_context(|| format!("resolving {label}"))?;
-    ensure!(
-        executable.starts_with(package_root),
-        "{label} escapes its selected package"
-    );
-    let metadata = fs::metadata(&executable).with_context(|| format!("inspecting {label}"))?;
-    ensure!(metadata.is_file(), "{label} is not a regular file");
-    ensure!(
-        metadata.permissions().mode() & 0o111 != 0,
-        "{label} is not executable"
-    );
-
-    Ok(executable)
 }

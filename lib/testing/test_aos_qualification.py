@@ -1,0 +1,218 @@
+"""Unit tests for shared aos_qualification NAR and scenario helpers."""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+import io
+import pathlib
+import struct
+import tempfile
+import unittest
+
+from aos_qualification.common import digest
+from aos_qualification.nar import (
+    EXPORT_MAGIC,
+    NIX_BASE32,
+    NarInfo,
+    canonical_sha256,
+    decode_nix_base32,
+    one,
+    resolve_nar_closure,
+    write_export_trailer,
+    write_nix_string,
+)
+from aos_qualification.scenario import (
+    build_scenario_report,
+    index_manifest_artifacts,
+    validate_downloaded_object,
+    validate_manifest_binding,
+    validate_staging_hub_url,
+)
+
+
+def encode_nix_base32(raw: bytes) -> str:
+    """Encodes bytes into Nix's reverse-digit base32 representation for tests."""
+
+    length = (len(raw) * 8 - 1) // 5 + 1
+    chars: list[str] = []
+    for index in range(length - 1, -1, -1):
+        bit = index * 5
+        byte_index, shift = divmod(bit, 8)
+        value = raw[byte_index] >> shift
+        if byte_index + 1 < len(raw) and shift > 3:
+            value |= raw[byte_index + 1] << (8 - shift)
+        chars.append(NIX_BASE32[value & 0x1F])
+    return "".join(chars)
+
+
+class NarHelperTests(unittest.TestCase):
+    def test_canonical_sha256_accepts_hex_sri_and_nix_base32(self) -> None:
+        raw = hashlib.sha256(b"aos-qualification-nar").digest()
+        expected = "sha256:" + raw.hex()
+        sri = "sha256-" + base64.b64encode(raw).decode("ascii")
+        nix32 = "sha256:" + encode_nix_base32(raw)
+
+        self.assertEqual(canonical_sha256(expected), expected)
+        self.assertEqual(canonical_sha256(sri), expected)
+        self.assertEqual(canonical_sha256(nix32), expected)
+        self.assertEqual(decode_nix_base32(encode_nix_base32(raw)), raw)
+
+    def test_canonical_sha256_rejects_malformed_values(self) -> None:
+        for bad in ("md5:1234", "sha256:abcd", "sha256-not!valid", "sha256:" + "e" * 52):
+            with self.subTest(bad=bad), self.assertRaises(RuntimeError):
+                canonical_sha256(bad)
+
+    def test_write_export_trailer_alignment_and_fields(self) -> None:
+        buf = io.BytesIO()
+        store_path = "/nix/store/" + "0" * 32 + "-demo"
+        write_export_trailer(buf, store_path, [store_path], "")
+        data = buf.getvalue()
+        magic = struct.unpack_from("<Q", data, 0)[0]
+        self.assertEqual(magic, EXPORT_MAGIC)
+        self.assertEqual(len(data) % 8, 0)
+
+        str_buf = io.BytesIO()
+        write_nix_string(str_buf, "abc")
+        self.assertEqual(str_buf.getvalue(), struct.pack("<Q", 3) + b"abc\0\0\0\0\0")
+
+    def test_narinfo_parse_and_resolve_closure(self) -> None:
+        raw_hash = "sha256:" + hashlib.sha256(b"payload").hexdigest()
+        store_path = "/nix/store/" + "a" * 32 + "-pkg"
+        with tempfile.TemporaryDirectory() as tmp:
+            narinfo_path = pathlib.Path(tmp) / "pkg.narinfo"
+            narinfo_path.write_text(
+                "\n".join(
+                    [
+                        f"StorePath: {store_path}",
+                        f"NarHash: {raw_hash}",
+                        "NarSize: 128",
+                        f"References: {'a' * 32}-pkg",
+                        "Deriver: unknown-deriver",
+                        "Compression: zstd",
+                        "",
+                    ]
+                ),
+                encoding="utf-8",
+            )
+            info = NarInfo.parse(narinfo_path)
+            self.assertEqual(info.store_path, store_path)
+            self.assertEqual(info.nar_size, 128)
+            self.assertEqual(info.references, (store_path,))
+            self.assertIsNone(info.deriver)
+
+            artifacts = {
+                "nar": {
+                    "id": "nar",
+                    "media_type": "application/x-nix-nar",
+                    "compression": "zstd",
+                    "store_path": store_path,
+                    "relationships": [
+                        {"relation": "authenticated-by", "target": "info"},
+                        {"relation": "contains", "target": "nar"},
+                    ],
+                },
+                "info": {"id": "info", "kind": "nar-info"},
+            }
+            infos, ids = resolve_nar_closure(
+                artifacts,
+                {"info": str(narinfo_path), "nar": str(narinfo_path)},
+                ["nar"],
+                allow_self_reference=True,
+            )
+            self.assertEqual(list(infos), [store_path])
+            self.assertEqual(ids[store_path], "nar")
+
+    def test_one_rejects_empty_or_multiple(self) -> None:
+        self.assertEqual(one(["x"], "item"), "x")
+        with self.assertRaises(RuntimeError):
+            one([], "item")
+        with self.assertRaises(RuntimeError):
+            one(["x", "y"], "item")
+
+
+class ScenarioHelperTests(unittest.TestCase):
+    def test_validate_staging_hub_url(self) -> None:
+        self.assertEqual(
+            validate_staging_hub_url("https://staging.example.test/", "andyl/main"),
+            ("andyl", "https://staging.example.test/andyl/main/"),
+        )
+        self.assertEqual(
+            validate_staging_hub_url("https://staging.example.test", "acme/prod"),
+            ("acme-prod", "https://staging.example.test/acme/prod/"),
+        )
+        for bad_url in (
+            "http://staging.example.test",
+            "https://user:pass@staging.example.test",
+            "https://staging.example.test/extra",
+            "https://staging.example.test?q=1",
+        ):
+            with self.subTest(bad_url=bad_url), self.assertRaises(RuntimeError):
+                validate_staging_hub_url(bad_url, "andyl/main")
+
+    def test_manifest_binding_and_object_validation(self) -> None:
+        payload = {
+            "registry": "andyl/main",
+            "release_id": "rel-1",
+            "artifacts": [{"id": "a1", "size_bytes": 5, "sha256": ""}],
+        }
+        payload_digest = digest("aos.release.manifest/v1", payload)
+        manifest = {"payload": payload, "payload_digest": payload_digest}
+
+        self.assertIs(
+            validate_manifest_binding(
+                manifest,
+                expected_registry="andyl/main",
+                expected_release_id="rel-1",
+                expected_digest=payload_digest,
+                label="mismatch",
+                verify_payload_digest=True,
+            ),
+            payload,
+        )
+        self.assertEqual(list(index_manifest_artifacts(manifest)), ["a1"])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            obj = pathlib.Path(tmp) / "obj.bin"
+            obj.write_bytes(b"hello")
+            artifact = {
+                "id": "a1",
+                "size_bytes": 5,
+                "sha256": "sha256:" + hashlib.sha256(b"hello").hexdigest(),
+            }
+            self.assertEqual(validate_downloaded_object({"a1": str(obj)}, artifact), obj)
+            with self.assertRaises(RuntimeError):
+                validate_downloaded_object(
+                    {"a1": str(obj)}, {**artifact, "size_bytes": 6}
+                )
+
+    def test_build_scenario_report_envelope(self) -> None:
+        request = {
+            "registry": "andyl/main",
+            "release_id": "rel-1",
+            "staging_receipt_digest": "sha256:" + "0" * 64,
+            "manifest_digest": "sha256:" + "1" * 64,
+        }
+        case = {"id": "case-1"}
+        report = build_scenario_report(
+            request=request,
+            case=case,
+            started_at="2026-01-01T00:00:00Z",
+            finished_at="2026-01-01T00:00:05Z",
+            observed_seconds=5,
+            checks={"c": {"passed": True, "detail": "ok"}},
+            operations={"runs": 1},
+            environment={"platform": "x86_64-linux"},
+            extra={"custom": True},
+        )
+        self.assertEqual(
+            report["schema_version"], "aos.release.qualification-scenario-report/v1"
+        )
+        self.assertEqual(
+            report["case_digest"], digest("aos.release.qualification-case/v2", case)
+        )
+        self.assertTrue(report["custom"])
+
+
+if __name__ == "__main__":
+    unittest.main()

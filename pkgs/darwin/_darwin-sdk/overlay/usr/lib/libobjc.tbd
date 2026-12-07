@@ -1,0 +1,99 @@
+--- !tapi-tbd
+tbd-version: 4
+targets: [ x86_64-macos, arm64-macos ]
+install-name: '/usr/lib/libobjc.A.dylib'
+current-version: 228.0.0
+compatibility-version: 1.0.0
+exports:
+  - targets: [ x86_64-macos, arm64-macos ]
+    symbols:
+      - ___objc_personality_v0
+      - __objc_empty_cache
+      - _class_addIvar
+      - _class_addMethod
+      - _class_conformsToProtocol
+      - _class_copyIvarList
+      - _class_copyMethodList
+      - _class_copyPropertyList
+      - _class_copyProtocolList
+      - _class_getClassMethod
+      - _class_getImageName
+      - _class_getInstanceMethod
+      - _class_getInstanceSize
+      - _class_getInstanceVariable
+      - _class_getName
+      - _class_getProperty
+      - _class_getSuperclass
+      - _class_isMetaClass
+      - _class_createInstance
+      - _class_respondsToSelector
+      - _ivar_getName
+      - _ivar_getOffset
+      - _ivar_getTypeEncoding
+      - _method_copyArgumentType
+      - _method_copyReturnType
+      - _method_getImplementation
+      - _method_getName
+      - _method_getTypeEncoding
+      - _method_setImplementation
+      - _objc_alloc
+      - _objc_alloc_init
+      - _objc_allocateClassPair
+      - _objc_autorelease
+      - _objc_autoreleasePoolPop
+      - _objc_autoreleasePoolPush
+      - _objc_autoreleaseReturnValue
+      - _objc_begin_catch
+      - _objc_copyClassList
+      - _objc_copyProtocolList
+      - _objc_copyStruct
+      - _objc_copyWeak
+      - _objc_destroyWeak
+      - _objc_disposeClassPair
+      - _objc_enumerationMutation
+      - _objc_end_catch
+      - _objc_ehtype_vtable
+      - _objc_exception_throw
+      # objc4's pinned public exception ABI declares this as
+      # `OBJC_EXPORT OBJC_NORETURN void objc_exception_rethrow(void)`.
+      - _objc_exception_rethrow
+      - _objc_getClass
+      - _objc_getProperty
+      - _objc_getMetaClass
+      - _objc_getProtocol
+      - _objc_initWeak
+      - _objc_loadWeakRetained
+      - _objc_lookUpClass
+      - _objc_msgSend
+      - _objc_msgSendSuper
+      - _objc_msgSendSuper2
+      - _objc_moveWeak
+      - _objc_registerClassPair
+      - _objc_registerProtocol
+      - _objc_release
+      - _objc_retain
+      - _objc_retainAutoreleaseReturnValue
+      - _objc_retainAutoreleasedReturnValue
+      - _objc_storeStrong
+      - _objc_storeWeak
+      - _objc_setProperty_nonatomic
+      - _objc_setProperty_atomic
+      - _objc_sync_enter
+      - _objc_sync_exit
+      - _objc_terminate
+      - _object_getClass
+      - _object_getInstanceVariable
+      - _object_setClass
+      - _object_setInstanceVariable
+      - _protocol_addMethodDescription
+      - _protocol_addProtocol
+      - _protocol_copyProtocolList
+      - _protocol_getName
+      - _sel_getName
+      - _sel_getUid
+      - _sel_registerName
+  - targets: [ x86_64-macos ]
+    symbols:
+      - _objc_msgSend_stret
+      - _objc_msgSendSuper2_stret
+...

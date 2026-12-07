@@ -13,6 +13,27 @@ PACKAGE = aos_rust_package(
     description = "Dependency advisory inspection, live OSV/GHSA scanning, native-inventory refresh, and release disposition verification",
 )
 
+COMMON_DEPS = [
+    "//crates/cli/aos-cli-ui:aos_cli_ui",
+    "//crates/core/aos-core:aos_core",
+    "//crates/core/aos-fs:aos_fs",
+    "//crates/release/aos-package-maintenance:aos_package_maintenance",
+    "@aos_crates//:anyhow",
+    "@aos_crates//:clap",
+    "@aos_crates//:futures-util",
+    "@aos_crates//:hex",
+    "@aos_crates//:humantime",
+    "@aos_crates//:regex",
+    "@aos_crates//:reqwest",
+    "@aos_crates//:rnix",
+    "@aos_crates//:serde",
+    "@aos_crates//:serde_json",
+    "@aos_crates//:sha2",
+    "@aos_crates//:tokio",
+    "@aos_crates//:toml",
+    "@aos_crates//:url",
+]
+
 rust_library(
     name = "aos_advisory",
     crate_name = "aos_advisory",
@@ -22,25 +43,8 @@ rust_library(
     ),
     crate_root = "src/lib.rs",
     package = PACKAGE,
-    deps = [
-        "//crates/cli/aos-cli-ui:aos_cli_ui",
-        "//crates/core/aos-fs:aos_fs",
-        "//crates/release/aos-package-maintenance:aos_package_maintenance",
+    deps = COMMON_DEPS + [
         "//crates/release/aos-release-format:aos_release_format",
-        "@aos_crates//:anyhow",
-        "@aos_crates//:clap",
-        "@aos_crates//:futures-util",
-        "@aos_crates//:hex",
-        "@aos_crates//:humantime",
-        "@aos_crates//:regex",
-        "@aos_crates//:reqwest",
-        "@aos_crates//:rnix",
-        "@aos_crates//:serde",
-        "@aos_crates//:serde_json",
-        "@aos_crates//:sha2",
-        "@aos_crates//:tokio",
-        "@aos_crates//:toml",
-        "@aos_crates//:url",
     ],
 )
 
@@ -62,12 +66,14 @@ rust_binary(
 
 rust_test(
     name = "aos_advisory_test",
-    compile_data = [
-        "//crates/release/aos-release-format:test_support_srcs",
-    ],
-    crate = ":aos_advisory",
-    deps = [
-        "//crates/core/aos-core:aos_core",
+    srcs = glob(
+        ["src/**/*.rs"],
+        exclude = ["src/bin/**"],
+    ),
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    deps = COMMON_DEPS + [
+        "//crates/release/aos-release-format:aos_release_format_test_support",
         "@aos_crates//:tempfile",
     ],
 )

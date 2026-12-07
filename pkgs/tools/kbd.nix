@@ -24,52 +24,26 @@
   version = "2.10.0";
 in
   mkDerivation {
-    platformSupport = {
-      build = [{abi = ["gnu"]; os = ["linux"];}];
-      host = [{abi = ["gnu"]; cpu = ["x86_64" "aarch64"]; os = ["linux"];}];
-      target = [];
-      role = "public-package";
-    };
+    platformSupport = lib.packagePlatform.presets.linuxPublic;
     pname = "kbd";
-    smokeTest = lib.qualification.commandProbe {
-      "primary" = {
-        "artifacts" = [];
-        "expected" = "loadkeys accepts the mapping and emits its compiled table representation.";
-        "files" = {
+    smokeTest = lib.qualification.singleCommandProbe {
+      primary = {
+        input = "A minimal Linux console keymap binding keycode 1 to Escape.";
+        operation = "Parse the keymap and translate it into C tables with loadkeys.";
+        expected = "loadkeys accepts the mapping and emits its compiled table representation.";
+        argv = ["@out@/bin/loadkeys" "-m" "answer.map"];
+        files = {
           "answer.map" = "keymaps 0\nkeycode 1 = Escape\n";
         };
-        "input" = "A minimal Linux console keymap binding keycode 1 to Escape.";
-        "operation" = "Parse the keymap and translate it into C tables with loadkeys.";
-        "steps" = [
-          {
-            "argv" = [
-              "@out@/bin/loadkeys"
-              "-m"
-              "answer.map"
-            ];
-            "exit_code" = 0;
-          }
-        ];
       };
-      "badInput" = {
-        "artifacts" = [];
-        "expected" = "loadkeys rejects the invalid keycode with a non-success status.";
-        "files" = {
+      badInput = {
+        input = "A keymap declaration whose keycode is not numeric.";
+        operation = "Parse the malformed mapping through loadkeys.";
+        expected = "loadkeys rejects the invalid keycode with a non-success status.";
+        argv = ["@out@/bin/loadkeys" "-m" "invalid.map"];
+        files = {
           "invalid.map" = "keymaps 0\nkeycode not-a-number = Escape\n";
         };
-        "input" = "A keymap declaration whose keycode is not numeric.";
-        "operation" = "Parse the malformed mapping through loadkeys.";
-        "steps" = [
-          {
-            "argv" = [
-              "@out@/bin/loadkeys"
-              "-m"
-              "invalid.map"
-            ];
-            "exit_code" = 1;
-            "observes_rejection" = true;
-          }
-        ];
       };
     };
 

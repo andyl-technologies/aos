@@ -307,14 +307,6 @@ pub use crate::manifest::AttestationMeta;
 
 pub use crate::manifest::{FEATURE_NATIVE_PACKAGE_MODULES_V1, NativeArtifactMeta};
 
-/// Returns the top-level root segment of a dotted option path.
-///
-/// `"firewall.allowedTCPPorts"` → `"firewall"`; a path with no `.` is its own
-/// root.
-pub fn option_path_root(path: &str) -> &str {
-    path.split('.').next().unwrap_or(path)
-}
-
 /// Validate that a package metadata entry can be safely consumed.
 ///
 /// # Errors
@@ -918,9 +910,8 @@ impl RegistryConfig {
     ///
     /// Returns `Git` for `git://`, `git+https://`, or `git+ssh://` URLs.
     /// Returns `Http` for all other URLs (including `https://` and
-    /// `http://`).  Bare scheme-only URLs (e.g. `https://` with no host)
-    /// are not rejected here — callers that need a reachable URL should
-    /// validate separately via [`Self::validate_url`].
+    /// `http://`). Bare scheme-only URLs (e.g. `https://` with no host)
+    /// are not rejected here.
     pub fn transport(&self) -> Transport {
         if self.url.starts_with("git://")
             || self.url.starts_with("git+https://")
@@ -930,32 +921,6 @@ impl RegistryConfig {
         } else {
             Transport::Http
         }
-    }
-
-    /// Basic validation that `self.url` has meaningful content after the
-    /// scheme (i.e. it is not just `"https://"` or empty).
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when the URL is empty or contains only a scheme with
-    /// no host.
-    pub fn validate_url(&self) -> Result<()> {
-        if self.url.is_empty() {
-            bail!("registry URL is empty");
-        }
-        // Strip the scheme prefix and check that something remains.
-        let after_scheme = self
-            .url
-            .find("://")
-            .map(|pos| &self.url[pos + 3..])
-            .unwrap_or(&self.url);
-        if after_scheme.is_empty() || after_scheme == "/" {
-            bail!(
-                "registry URL {:?} contains only a scheme with no host",
-                self.url
-            );
-        }
-        Ok(())
     }
 
     /// Resolve the tracking mode from the config fields.

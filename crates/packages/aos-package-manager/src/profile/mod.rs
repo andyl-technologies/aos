@@ -34,9 +34,7 @@ use serde::{Deserialize, Serialize};
 
 use aos_registry_client::types::ProfileScope;
 
-// ---------------------------------------------------------------------------
 // Profile — a system or per-user profile directory
-// ---------------------------------------------------------------------------
 
 /// A profile (system-package or per-user) that manages installed packages.
 ///
@@ -87,9 +85,7 @@ impl Default for ProfileState {
     }
 }
 
-// ---------------------------------------------------------------------------
 // Profile methods
-// ---------------------------------------------------------------------------
 
 impl Profile {
     /// Open or initialize a profile directory.
@@ -368,20 +364,9 @@ impl Profile {
     }
 }
 
-// ---------------------------------------------------------------------------
 // Generation methods
-// ---------------------------------------------------------------------------
 
 impl Generation {
-    /// Check if this generation has a `usr/` directory with at least one root.
-    pub fn has_roots(&self) -> bool {
-        let usr_dir = self.path.join("usr");
-        match std::fs::read_dir(&usr_dir) {
-            Ok(mut entries) => entries.next().is_some(),
-            Err(_) => false,
-        }
-    }
-
     /// List all `usr/{hash}` roots in this generation.
     ///
     /// Returns `Vec<(hash, symlink_target_path)>`.
@@ -407,9 +392,7 @@ impl Generation {
     }
 }
 
-// ---------------------------------------------------------------------------
 // Helpers
-// ---------------------------------------------------------------------------
 
 /// Parse a generation number from a directory name like `gen-3`.
 fn parse_gen_number(name: &str) -> Result<u32> {
@@ -452,10 +435,6 @@ pub(crate) fn atomic_write(path: &Path, data: &[u8]) -> Result<()> {
     aos_fs::write_atomic(path, data, aos_fs::AtomicWriteOptions::new().mode(0o644))
         .with_context(|| format!("atomically writing {}", path.display()))
 }
-
-// ---------------------------------------------------------------------------
-// Tests
-// ---------------------------------------------------------------------------
 
 #[cfg(test)]
 mod tests {
@@ -652,16 +631,6 @@ mod tests {
         let state = profile.state().unwrap();
         assert_eq!(state.current_generation, 1);
         assert_eq!(state.next_generation, 2);
-    }
-
-    // 11. Generation::has_roots returns false for empty gen
-    #[test]
-    fn has_roots_empty_generation() {
-        let tmp = TempDir::new().unwrap();
-        let profile = test_profile(&tmp);
-        let g1 = profile.new_generation().unwrap();
-
-        assert!(!g1.has_roots());
     }
 
     // 12. Generation::roots lists usr/ entries

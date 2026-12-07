@@ -8,15 +8,18 @@
 use std::collections::BTreeMap;
 
 use anyhow::{Context as _, Result, bail};
-use base64::{Engine as _, engine::general_purpose::STANDARD};
-use ed25519_dalek::{Signature, Verifier as _, VerifyingKey};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
 use crate::artifact::require_identifier;
+use crate::crypto::verify_domain_ed25519_base64;
 use crate::digest::Sha256Digest;
 use crate::evidence::Outcome;
 use crate::registry::registry_policy;
+use crate::validation::{
+    require_lowercase_hex_bytes, require_schema, require_strictly_sorted_unique,
+    require_utc_rfc3339,
+};
 
 mod surface;
 
@@ -47,22 +50,6 @@ pub struct SignedEnvelope {
     pub payload: serde_json::Value,
     /// Standard-base64 Ed25519 signature.
     pub signature_base64: String,
-}
-
-/// Verifies and decodes a canonical signed receipt envelope.
-///
-/// # Errors
-///
-/// Returns an error for noncanonical JSON, unknown keys, malformed payloads or
-/// signatures, or a failed domain-separated Ed25519 verification.
-pub fn verify_signed_receipt<T>(
-    envelope_bytes: &[u8],
-    trusted_keys: &BTreeMap<String, [u8; 32]>,
-) -> Result<T>
-where
-    T: DeserializeOwned + Serialize,
-{
-    verify_signed_receipt_with_key(envelope_bytes, trusted_keys).map(|(_, receipt)| receipt)
 }
 
 /// Verifies and decodes a canonical signed receipt envelope with its key id.
@@ -97,16 +84,13 @@ where
     let public = trusted_keys
         .get(&envelope.key_id)
         .context("release receipt signer is not trusted")?;
-    let key = VerifyingKey::from_bytes(public).context("parsing release receipt public key")?;
-    let signature = Signature::from_slice(
-        &STANDARD
-            .decode(&envelope.signature_base64)
-            .context("decoding release receipt signature")?,
-    )
-    .context("parsing release receipt signature")?;
-    let digest = Sha256Digest::separated(RECEIPT_SIGNATURE_DOMAIN, payload);
-    key.verify(digest.as_bytes(), &signature)
-        .context("verifying release receipt signature")?;
+    verify_domain_ed25519_base64(
+        public,
+        RECEIPT_SIGNATURE_DOMAIN,
+        &payload,
+        &envelope.signature_base64,
+        "release receipt",
+    )?;
     Ok((envelope.key_id, receipt))
 }
 
@@ -150,9 +134,11 @@ impl RegistryBootstrapIntent {
     /// Returns an error for an unsupported schema, malformed identities,
     /// noncanonical registry or commit identity, or non-UTC approval time.
     pub fn validate(&self) -> Result<()> {
-        if self.schema_version != REGISTRY_BOOTSTRAP_INTENT {
-            bail!("unsupported registry bootstrap intent schema");
-        }
+        require_schema(
+            &self.schema_version,
+            REGISTRY_BOOTSTRAP_INTENT,
+            "registry bootstrap intent",
+        )?;
         require_identifier(&self.deployment_id, "bootstrap deployment id")?;
         require_identifier(&self.authority_id, "bootstrap authority id")?;
         registry_policy(&self.registry)?;
@@ -164,11 +150,7 @@ impl RegistryBootstrapIntent {
         {
             bail!("registry bootstrap commit is not lowercase Git hex");
         }
-        if !self.approved_at.ends_with('Z') || humantime::parse_rfc3339(&self.approved_at).is_err()
-        {
-            bail!("registry bootstrap approval time must be RFC 3339 UTC");
-        }
-        Ok(())
+        require_utc_rfc3339(&self.approved_at, "registry bootstrap approval time")
     }
 }
 
@@ -210,28 +192,14 @@ impl StagingTestApproval {
     /// Returns an error for an unsupported schema, malformed identity or
     /// nonce, a non-passing gate, or a non-UTC timestamp.
     pub fn validate(&self) -> Result<()> {
-        if self.schema_version != QUALIFICATION_RECEIPT {
-            bail!("unsupported qualification receipt schema");
-        }
+        require_schema(&self.schema_version, QUALIFICATION_RECEIPT, "qualification receipt")?;
         require_identifier(&self.policy_id, "qualification policy id")?;
         require_identifier(&self.authority_id, "qualification authority id")?;
-        if self.nonce.len() != 64
-            || !self
-                .nonce
-                .bytes()
-                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-        {
-            bail!("qualification nonce must be 32 bytes of lowercase hexadecimal");
-        }
+        require_lowercase_hex_bytes(&self.nonce, 32, "qualification nonce")?;
         if self.result != Outcome::Passed {
             bail!("qualification receipt is not passing");
         }
-        if !self.qualified_at.ends_with('Z')
-            || humantime::parse_rfc3339(&self.qualified_at).is_err()
-        {
-            bail!("qualification timestamp must be RFC 3339 UTC");
-        }
-        Ok(())
+        require_utc_rfc3339(&self.qualified_at, "qualification timestamp")
     }
 }
 
@@ -276,35 +244,35 @@ impl CompletionReceipt {
     /// missing or unordered channel evidence, a failed retention/handoff
     /// decision, or a non-UTC completion time.
     pub fn validate(&self) -> Result<()> {
-        if self.schema_version != COMPLETION_RECEIPT {
-            bail!("unsupported release completion receipt schema");
-        }
+        require_schema(
+            &self.schema_version,
+            COMPLETION_RECEIPT,
+            "release completion receipt",
+        )?;
         require_identifier(&self.release_id, "completion release id")?;
         require_identifier(&self.retention_policy_id, "completion retention policy id")?;
         require_identifier(&self.authority_id, "completion authority id")?;
         if self.channel_receipt_digests.is_empty()
-            || self
-                .channel_receipt_digests
-                .windows(2)
-                .any(|pair| pair[0] >= pair[1])
+            || require_strictly_sorted_unique(
+                &self.channel_receipt_digests,
+                |digest| *digest,
+                "completion channel receipt digests",
+            )
+            .is_err()
         {
             bail!("completion channel receipt digests must be nonempty, unique, and sorted");
         }
         if !self.corresponding_source_retained || !self.operational_handoff_complete {
             bail!("release completion retention and handoff must both pass");
         }
-        if !self.completed_at.ends_with('Z')
-            || humantime::parse_rfc3339(&self.completed_at).is_err()
-        {
-            bail!("release completion timestamp must be RFC 3339 UTC");
-        }
-        Ok(())
+        require_utc_rfc3339(&self.completed_at, "release completion timestamp")
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
     use ed25519_dalek::{Signer as _, SigningKey};
 
     fn channel_receipt(channel: &str) -> ChannelReceipt {
@@ -339,13 +307,15 @@ mod tests {
         };
         let bytes = crate::canonical::to_vec(&envelope).unwrap();
         let keys = BTreeMap::from([("receipt-key".into(), key.verifying_key().to_bytes())]);
-        let verified: ChannelReceipt = verify_signed_receipt(&bytes, &keys).unwrap();
+        let (key_id, verified): (String, ChannelReceipt) =
+            verify_signed_receipt_with_key(&bytes, &keys).unwrap();
+        assert_eq!(key_id, "receipt-key");
         assert_eq!(verified, receipt);
 
         let mut changed: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
         changed["payload"]["last_partition"] = serde_json::json!(4);
         let changed = crate::canonical::to_vec(&changed).unwrap();
-        assert!(verify_signed_receipt::<ChannelReceipt>(&changed, &keys).is_err());
+        assert!(verify_signed_receipt_with_key::<ChannelReceipt>(&changed, &keys).is_err());
     }
 
     #[test]

@@ -231,6 +231,12 @@ impl Stream for ManagedNarStream {
     }
 }
 
+/// Streams a `nix-store --dump` NAR for `store_path` with the requested `compression`.
+///
+/// # Errors
+///
+/// Returns an error if spawning `nix-store` or the compressor subprocess fails,
+/// or if child standard I/O pipes cannot be attached.
 pub async fn nar_stream(store_path: &str, compression: Compression) -> Result<Body> {
     match compression {
         Compression::None => {
@@ -361,7 +367,7 @@ pub async fn nar_stream(store_path: &str, compression: Compression) -> Result<Bo
 /// emit for the given [`Compression`].
 ///
 /// Used to populate the `FileHash` / `FileSize` fields of the narinfo
-/// response ([`crate::narinfo::format_narinfo`]); the corresponding
+/// response ([`crate::narinfo::build_narinfo`]); the corresponding
 /// `NarHash` / `NarSize` come from the Nix DB and describe the uncompressed
 /// NAR instead. The returned hash is formatted as `sha256:{base16}`.
 ///

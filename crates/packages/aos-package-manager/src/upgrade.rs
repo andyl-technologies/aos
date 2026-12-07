@@ -28,7 +28,6 @@ use super::download::{
     fetch_narinfo_closure_for_trust, resolve_mirror_chain, resolved_downloads_json,
     split_mirror_chain,
 };
-use super::platform::native_platform;
 use super::profile::Profile;
 use super::profile::merge::build_generation_fhs_tree;
 use super::profile::meta::{delete_meta, list_meta, write_meta};
@@ -42,20 +41,16 @@ use aos_cli_ui::output::{OutputMode, Printer};
 use aos_deployment_format::inventory::{InstalledPackageRecord, PackageInventoryDetails};
 use aos_registry_format::consumer::PackageMeta;
 
+use crate::install::{
+    SecondaryArtifactDownload, build_secondary_artifact_download_requests,
+    dedupe_download_requests, load_registries, push_secondary_artifact,
+    verify_secondary_artifact_downloads,
+};
+use aos_cli_ui::format_size;
+
 mod module_upgrade;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct SecondaryArtifactDownload {
-    registry_name: String,
-    store_path: String,
-    nar_hash: String,
-    trust_graph_root: bool,
-    requires_empty_references: bool,
-}
-
-// ---------------------------------------------------------------------------
 // Public types
-// ---------------------------------------------------------------------------
 
 /// An upgrade candidate: a package with a newer root.
 pub struct UpgradeCandidate {
@@ -73,9 +68,7 @@ pub struct UpgradeCandidate {
     pub registry: String,
 }
 
-// ---------------------------------------------------------------------------
 // Public API
-// ---------------------------------------------------------------------------
 
 /// Run `apm upgrade [packages]`.
 ///
@@ -105,7 +98,7 @@ pub async fn run(
     printer: &Printer,
 ) -> Result<()> {
     let json_mode = printer.mode() == OutputMode::Json;
-    // Step 1: Inspect profile and load installed metadata.
+    // Inspect profile and load installed metadata.
     printer.step(1, 7, "Loading installed packages...");
     let inspect_profile = Profile::open_readonly(config.scope);
     let _profile_guard = if !dry_run {
@@ -118,14 +111,14 @@ pub async fn run(
     }
     let installed = list_meta(&inspect_profile)?;
 
-    // Step 2: Load registries from cache.
+    // Load registries from cache.
     printer.step(2, 7, "Loading registries...");
     let registries = load_registries(config)?;
 
-    // Step 3: Find upgradable packages.
+    // Find upgradable packages.
     let candidates = find_upgradable(&installed, &registries, packages);
 
-    // Step 4: Filter held and excluded packages.
+    // Filter held and excluded packages.
     let (to_upgrade, held_back) = filter_held_and_excluded(candidates, &installed, exclude);
     let allowed_names = module_upgrade::refresh_names(&installed, packages, exclude);
 
@@ -221,10 +214,10 @@ pub async fn run(
         );
     }
 
-    // Step 5: Print upgrade summary.
+    // Print upgrade summary.
     print_upgrade_summary(&to_upgrade, &held_back, printer);
 
-    // Step 6: Resolve new closures for each upgraded package.
+    // Resolve new closures for each upgraded package.
     printer.step(3, 7, "Resolving dependencies...");
     let mut all_new_metas: Vec<PackageMeta> = Vec::new();
     let mut upgrade_closures: Vec<(String, Vec<PackageMeta>)> = Vec::new();
@@ -343,6 +336,7 @@ pub async fn run(
         &registries,
         &secondary_artifacts,
         &missing,
+        false,
         config,
     )?);
     dedupe_download_requests(&mut requests);
@@ -379,7 +373,7 @@ pub async fn run(
         return Ok(());
     }
 
-    // Step 7: Prompt for confirmation (unless --yes).
+    // Prompt for confirmation (unless --yes).
     if !yes && !config.settings.assume_yes {
         crate::confirm::confirm()?;
     }
@@ -447,7 +441,7 @@ pub async fn run(
         .await?,
     );
 
-    // Step 8: Create new generation.
+    // Create new generation.
     printer.step(6, 7, "Updating profile...");
     let profile = Profile::open(config.scope)?;
     let prev_gen = profile.current_generation()?;
@@ -587,9 +581,7 @@ pub async fn run(
     Ok(())
 }
 
-// ---------------------------------------------------------------------------
 // Upgrade detection
-// ---------------------------------------------------------------------------
 
 /// Compare installed packages against registries to find upgradable ones.
 ///
@@ -776,9 +768,7 @@ pub fn filter_held_and_excluded(
     (to_upgrade, held_back)
 }
 
-// ---------------------------------------------------------------------------
 // Helpers
-// ---------------------------------------------------------------------------
 
 /// Build the JSON document for `apm upgrade` (planned, held_back, current,
 /// or upgraded).
@@ -828,32 +818,6 @@ fn upgrade_candidate_json(candidate: &UpgradeCandidate) -> serde_json::Value {
         "nar_size": candidate.new_meta.nar_size,
         "closure_size": candidate.new_meta.closure_size,
     })
-}
-
-/// Load registries from the config's cache directory.
-fn load_registries(config: &ApmConfig) -> Result<RegistrySet> {
-    let reg_configs = config.enabled_registries();
-    RegistrySet::load_for_package_operations(&config.cache_path(), &reg_configs, &native_platform())
-}
-
-/// Format a byte size as a human-readable string.
-fn format_size(bytes: u64) -> String {
-    if bytes < 1024 {
-        return format!("{bytes} B");
-    }
-
-    let kib = bytes as f64 / 1024.0;
-    if kib < 1024.0 {
-        return format!("{kib:.1} KiB");
-    }
-
-    let mib = kib / 1024.0;
-    if mib < 1024.0 {
-        return format!("{mib:.1} MiB");
-    }
-
-    let gib = mib / 1024.0;
-    format!("{gib:.1} GiB")
 }
 
 /// Print upgrade summary.
@@ -982,122 +946,10 @@ fn collect_closure_secondary_artifacts(
     Ok(())
 }
 
-fn push_secondary_artifact(
-    artifacts: &mut Vec<SecondaryArtifactDownload>,
-    seen: &mut HashMap<String, usize>,
-    registry_name: &str,
-    store_path: &str,
-    nar_hash: &str,
-    trust_graph_root: bool,
-    requires_empty_references: bool,
-) -> Result<()> {
-    if let Some(previous_index) = seen.get(store_path).copied() {
-        let previous = &artifacts[previous_index];
-        if previous.nar_hash != nar_hash {
-            anyhow::bail!(
-                "secondary artifact store path '{}' has conflicting signed NAR hashes",
-                store_path
-            );
-        }
-        if previous.trust_graph_root != trust_graph_root
-            || previous.requires_empty_references != requires_empty_references
-        {
-            anyhow::bail!(
-                "secondary artifact store path '{}' is declared with incompatible roles",
-                store_path
-            );
-        }
-        return Ok(());
-    }
-    seen.insert(store_path.to_string(), artifacts.len());
-    artifacts.push(SecondaryArtifactDownload {
-        registry_name: registry_name.to_string(),
-        store_path: store_path.to_string(),
-        nar_hash: nar_hash.to_string(),
-        trust_graph_root,
-        requires_empty_references,
-    });
-    Ok(())
-}
-
-fn verify_secondary_artifact_downloads(
-    results: &[super::download::DownloadResult],
-    artifacts: &[SecondaryArtifactDownload],
-) -> Result<()> {
-    let expected = artifacts
-        .iter()
-        .map(|artifact| (artifact.store_path.as_str(), artifact))
-        .collect::<HashMap<_, _>>();
-
-    for result in results {
-        let Some(artifact) = expected.get(result.store_path.as_str()) else {
-            continue;
-        };
-        if artifact.requires_empty_references && !result.references.is_empty() {
-            anyhow::bail!(
-                "secondary artifact '{}' must have an empty reference set",
-                result.store_path
-            );
-        }
-        crate::verify::verify_nar_hash_with_compression(
-            &result.local_path,
-            &artifact.nar_hash,
-            &result.compression,
-        )
-        .with_context(|| format!("verifying signed NAR for {}", result.store_path))?;
-    }
-
-    Ok(())
-}
-
-/// Build NAR download requests for missing package contract artifacts.
-fn build_secondary_artifact_download_requests(
-    registries: &RegistrySet,
-    artifacts: &[SecondaryArtifactDownload],
-    missing_store_paths: &[String],
-    config: &ApmConfig,
-) -> Result<Vec<DownloadRequest>> {
-    let missing = missing_store_paths
-        .iter()
-        .map(String::as_str)
-        .collect::<HashSet<_>>();
-    let mut requests = Vec::new();
-
-    for artifact in artifacts {
-        if !missing.contains(artifact.store_path.as_str()) {
-            continue;
-        }
-        let registry = registries
-            .get_registry(&artifact.registry_name)
-            .with_context(|| format!("registry '{}' not loaded", artifact.registry_name))?;
-        let chain = crate::download::resolve_mirror_chain(
-            &config.scope.registries_path(),
-            &registry.config,
-        );
-        requests.push(DownloadRequest {
-            store_path: artifact.store_path.clone(),
-            mirror_url: chain.first().cloned().unwrap_or_default(),
-            fallback_mirrors: chain.into_iter().skip(1).collect(),
-        });
-    }
-
-    Ok(requests)
-}
-
-/// Deduplicate download requests by store path while preserving first-seen order.
-fn dedupe_download_requests(requests: &mut Vec<DownloadRequest>) {
-    let mut seen = HashSet::new();
-    requests.retain(|request| seen.insert(request.store_path.clone()));
-}
-
 /// Format a Unix timestamp as ISO 8601 UTC (`YYYY-MM-DDTHH:MM:SSZ`).
 fn format_iso8601(epoch_secs: i64) -> String {
     aos_core::time::format_iso8601_utc_signed(epoch_secs)
 }
-
-// ---------------------------------------------------------------------------
-// Tests
-// ---------------------------------------------------------------------------
 
 #[cfg(test)]
 mod tests {

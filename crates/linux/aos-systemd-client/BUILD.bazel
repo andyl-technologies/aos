@@ -25,7 +25,6 @@ rust_library(
         "@aos_crates//:serde",
         "@aos_crates//:thiserror",
         "@aos_crates//:tokio",
-        "@aos_crates//:tracing",
         "@aos_crates//:zbus",
     ],
 )

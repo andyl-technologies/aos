@@ -1,4 +1,4 @@
-"""Shared canonical JSON, hashing, and subprocess helpers for AOS qualification."""
+"""Shared canonical JSON, NAR, hashing, and scenario helpers for AOS qualification."""
 
 from .common import (
     canonical,
@@ -10,14 +10,60 @@ from .common import (
     run_bytes,
     sha256_file,
 )
+from .nar import (
+    EXPORT_MAGIC,
+    NIX_BASE32,
+    STORE_PATH,
+    NarInfo,
+    canonical_sha256,
+    decode_nix_base32,
+    one,
+    resolve_nar_closure,
+    write_export_trailer,
+    write_nix_string,
+    write_u64,
+)
+from .scenario import (
+    MANIFEST_OBJECT,
+    SCENARIO_REPORT_SCHEMA,
+    build_scenario_report,
+    generate_ed25519_keypair,
+    index_manifest_artifacts,
+    utc_now,
+    utc_timestamp,
+    validate_downloaded_object,
+    validate_manifest_binding,
+    validate_staging_hub_url,
+)
 
 __all__ = [
+    "EXPORT_MAGIC",
+    "MANIFEST_OBJECT",
+    "NIX_BASE32",
+    "SCENARIO_REPORT_SCHEMA",
+    "STORE_PATH",
+    "NarInfo",
+    "build_scenario_report",
     "canonical",
+    "canonical_sha256",
+    "decode_nix_base32",
     "digest",
+    "generate_ed25519_keypair",
     "hash_file",
+    "index_manifest_artifacts",
+    "one",
     "raw_digest",
     "read_json",
+    "resolve_nar_closure",
     "run",
     "run_bytes",
     "sha256_file",
+    "utc_now",
+    "utc_timestamp",
+    "validate_downloaded_object",
+    "validate_manifest_binding",
+    "validate_staging_hub_url",
+    "write_export_trailer",
+    "write_nix_string",
+    "write_u64",
 ]

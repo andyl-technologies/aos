@@ -63,6 +63,40 @@
     if !builtins.isString role || !(builtins.elem role packageRoles)
     then invalid context "must be one of ${builtins.toJSON packageRoles}"
     else role;
+
+  linuxBuild = [
+    {
+      abi = ["gnu"];
+      os = ["linux"];
+    }
+  ];
+  linuxHost = [
+    {
+      abi = ["gnu"];
+      cpu = ["x86_64" "aarch64"];
+      os = ["linux"];
+    }
+  ];
+  darwinHost = [
+    {
+      abi = ["darwin"];
+      cpu = ["x86_64" "aarch64"];
+      os = ["darwin"];
+    }
+  ];
+  linuxAndDarwinHost = linuxHost ++ darwinHost;
+  linuxAndDarwinX86Host = [
+    {
+      abi = ["gnu"];
+      cpu = ["x86_64"];
+      os = ["linux"];
+    }
+    {
+      abi = ["darwin"];
+      cpu = ["x86_64"];
+      os = ["darwin"];
+    }
+  ];
 in rec {
   schema = "aos.package-platform-support/v1";
 
@@ -86,6 +120,79 @@ in rec {
       target = normalizeConstraints "${context}.target" declaration.target;
       role = normalizeRole "${context}.role" declaration.role;
     };
+
+  # Common package-owned platform declarations reused across `pkgs/`.
+  presets = {
+    linuxPublic = {
+      build = linuxBuild;
+      host = linuxHost;
+      target = [];
+      role = "public-package";
+    };
+    linuxBuildInput = {
+      build = linuxBuild;
+      host = linuxHost;
+      target = [];
+      role = "build-input";
+    };
+    linuxToolchain = {
+      build = linuxBuild;
+      host = linuxHost;
+      target = linuxHost;
+      role = "public-package";
+    };
+    linuxAndDarwinPublic = {
+      build = linuxBuild;
+      host = linuxAndDarwinHost;
+      target = [];
+      role = "public-package";
+    };
+    linuxAndDarwinToolchain = {
+      build = linuxBuild;
+      host = linuxAndDarwinHost;
+      target = linuxAndDarwinHost;
+      role = "public-package";
+    };
+    linuxAndDarwinX86Toolchain = {
+      build = linuxBuild;
+      host = linuxAndDarwinX86Host;
+      target = linuxAndDarwinX86Host;
+      role = "public-package";
+    };
+    linuxAndDarwinPortablePublic = {
+      build = [{os = ["linux" "darwin"];}];
+      host = [{os = ["linux" "darwin"];}];
+      target = [];
+      role = "public-package";
+    };
+    linuxAndDarwinAnyCpuPublic = {
+      build = linuxBuild;
+      host = [
+        {
+          abi = ["gnu"];
+          os = ["linux"];
+        }
+        {
+          abi = ["darwin"];
+          os = ["darwin"];
+        }
+      ];
+      target = [];
+      role = "public-package";
+    };
+    darwinPublic = {
+      build = linuxBuild;
+      host = darwinHost;
+      target = [];
+      role = "public-package";
+    };
+    anyHostPublic = {
+      build = linuxBuild;
+      host = [];
+      target = [];
+      role = "public-package";
+    };
+  };
 
   supports = platformIdentity: constraints: let
     normalized = normalizeConstraints "package platform constraints" constraints;

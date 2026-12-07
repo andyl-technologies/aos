@@ -13,6 +13,58 @@ pub fn is_nix_base32_byte(byte: u8) -> bool {
     decode_digit(byte).is_some()
 }
 
+/// Reports whether `hash` is a 32-character Nix store hash in [`NIX_BASE32`].
+#[must_use]
+pub fn is_store_hash(hash: &str) -> bool {
+    hash.len() == 32 && hash.bytes().all(is_nix_base32_byte)
+}
+
+/// Reports whether `name` is a valid Nix store object name (the portion after
+/// `<32-char-hash>-`).
+#[must_use]
+pub fn is_valid_store_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 211
+        && name.bytes().all(|byte| {
+            byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'-' | b'.' | b'_' | b'?' | b'=')
+        })
+}
+
+/// Reports whether `entry` is a valid `<32-nix32-hash>-<name>` store basename.
+#[must_use]
+pub fn validate_store_entry_name(entry: &str) -> bool {
+    let Some((hash, name)) = entry.split_once('-') else {
+        return false;
+    };
+    is_store_hash(hash) && is_valid_store_name(name)
+}
+
+/// Reports whether `path` is a canonical `/nix/store/<32-nix32-hash>-<name>`
+/// store object root (no trailing slash or nested path components).
+#[must_use]
+pub fn validate_store_path(path: &str) -> bool {
+    path.strip_prefix("/nix/store/")
+        .is_some_and(validate_store_entry_name)
+}
+
+/// Reports whether `path` is a canonical path beneath a Nix store root,
+/// `/nix/store/<32-nix32-hash>-<name>/<relative-path>`, with no empty, `.`, or
+/// `..` segments.
+#[must_use]
+pub fn validate_store_subpath(path: &str) -> bool {
+    let Some(rest) = path.strip_prefix("/nix/store/") else {
+        return false;
+    };
+    let Some((entry, suffix)) = rest.split_once('/') else {
+        return false;
+    };
+    validate_store_entry_name(entry)
+        && !suffix.is_empty()
+        && suffix
+            .split('/')
+            .all(|component| !component.is_empty() && component != "." && component != "..")
+}
+
 /// Encodes bytes in Nix's base32 variant: little-endian bit order,
 /// most-significant digit first, using the [`NIX_BASE32`] alphabet.
 ///
@@ -136,5 +188,36 @@ mod tests {
         assert!(decode_nix_base32("1").is_none());
         assert!(decode_nix_base32("111").is_none());
         assert!(decode_nix_base32("é").is_none());
+    }
+
+    #[test]
+    fn validate_store_path_and_subpath_enforce_canonical_grammar() {
+        let valid_root = "/nix/store/0123456789abcdfghijklmnpqrsvwxyz-foo-1.2+bar_baz=qux";
+        assert!(validate_store_path(valid_root));
+        assert!(!validate_store_subpath(valid_root));
+
+        let valid_sub = "/nix/store/0123456789abcdfghijklmnpqrsvwxyz-foo/bin/tool";
+        assert!(!validate_store_path(valid_sub));
+        assert!(validate_store_subpath(valid_sub));
+
+        for invalid in [
+            "",
+            "/tmp/0123456789abcdfghijklmnpqrsvwxyz-foo",
+            "/nix/store/0123456789abcdfghijklmnpqrsvwxyz",
+            "/nix/store/0123456789abcdfghijklmnpqrsvwxyz-",
+            "/nix/store/0123456789abcdfghijklmnpqrsvwxy-foo",
+            "/nix/store/e123456789abcdfghijklmnpqrsvwxyz-foo",
+            "/nix/store/0123456789abcdfghijklmnpqrsvwxyz-foo/",
+            "/nix/store/0123456789abcdfghijklmnpqrsvwxyz-foo/bin/../etc",
+            "/nix/store/0123456789abcdfghijklmnpqrsvwxyz-foo/./bin",
+            "/nix/store/0123456789abcdfghijklmnpqrsvwxyz-foo//bin",
+            "/nix/store/0123456789abcdfghijklmnpqrsvwxyz-bad name",
+        ] {
+            assert!(!validate_store_path(invalid), "path should fail: {invalid}");
+            assert!(
+                !validate_store_subpath(invalid),
+                "subpath should fail: {invalid}"
+            );
+        }
     }
 }

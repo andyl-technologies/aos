@@ -6,4 +6,4 @@
 
 pub(crate) mod provisioning_evaluator;
 pub mod provisioning_evaluator_provider;
-pub(crate) mod provisioning_sources;
+pub mod provisioning_sources;

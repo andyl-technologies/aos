@@ -1,7 +1,7 @@
 [package]
 name = "aos-build-client"
 version = "0.1.0"
-edition = "2024"
+edition.workspace = true
 license.workspace = true
 description = "Typed client for AOS build server, Nix cache, garbage collection, and authentication"
 
@@ -12,9 +12,7 @@ aos-build-api = { workspace = true }
 aos-transfer = { workspace = true, features = ["tls"] }
 anyhow = { workspace = true }
 connectrpc = { workspace = true }
-buffa = { workspace = true }
 http = { workspace = true }
-prost = { workspace = true }
 tokio = { workspace = true }
 tokio-stream = { workspace = true }
 

@@ -309,26 +309,20 @@ pub async fn oauth2_token_handler(
     State(state): State<Arc<AppState>>,
     parts: axum::http::Request<axum::body::Body>,
 ) -> Response {
-    let auth_header = match parts
+    let Some(auth_header) = parts
         .headers()
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
-    {
-        Some(h) => h.to_string(),
-        None => {
-            return (StatusCode::UNAUTHORIZED, "missing Authorization header").into_response();
-        }
+    else {
+        return (StatusCode::UNAUTHORIZED, "missing Authorization header").into_response();
     };
 
-    let secret = match auth_header.strip_prefix("Bearer ") {
-        Some(s) => s,
-        None => {
-            return (
-                StatusCode::UNAUTHORIZED,
-                "Authorization header must start with Bearer",
-            )
-                .into_response();
-        }
+    let Some(secret) = auth_header.strip_prefix("Bearer ") else {
+        return (
+            StatusCode::UNAUTHORIZED,
+            "Authorization header must start with Bearer",
+        )
+            .into_response();
     };
 
     let issued = match crate::ops::exchange_provisioning_token(&state, secret) {

@@ -12,7 +12,6 @@ use aos_registry_client::config;
 use crate::cli::RuntimeConfigCommand;
 use crate::{
     install, native_deployment, profile, runtime_authoring, runtime_boundary, runtime_modules,
-    sysroot,
 };
 
 fn acquire_runtime_config_lock(worktree: &Path) -> Result<std::fs::File> {
@@ -46,9 +45,6 @@ fn validate_runtime_module_name(name: &str) -> Result<()> {
 }
 
 pub(crate) fn publish_runtime_module(source: &Path, destination: &Path, replace: bool) -> Result<()> {
-    use std::io::Write as _;
-    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-
     let bytes = std::fs::read(source)
         .with_context(|| format!("reading runtime module {}", source.display()))?;
     std::str::from_utf8(&bytes).context("runtime module source is not UTF-8")?;
@@ -62,20 +58,12 @@ pub(crate) fn publish_runtime_module(source: &Path, destination: &Path, replace:
         .parent()
         .context("runtime module destination has no parent")?;
     std::fs::create_dir_all(parent)?;
-    let temporary = parent.join(format!(".module.tmp.{}", std::process::id()));
-    let mut output = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&temporary)?;
-    // Set the final mode on the open file before publication, independently of
-    // the caller's umask and the input file's permissions.
-    output.set_permissions(std::fs::Permissions::from_mode(0o600))?;
-    output.write_all(&bytes)?;
-    output.sync_all()?;
-    std::fs::rename(&temporary, destination)?;
-    std::fs::File::open(parent)?.sync_all()?;
-    Ok(())
+    aos_fs::write_atomic(
+        destination,
+        &bytes,
+        aos_fs::AtomicWriteOptions::new().mode(0o600),
+    )
+    .with_context(|| format!("installing runtime module {}", destination.display()))
 }
 
 pub(crate) async fn run_runtime_config_command(
@@ -84,9 +72,8 @@ pub(crate) async fn run_runtime_config_command(
     printer: &Printer,
 ) -> Result<()> {
     match command {
-        RuntimeConfigCommand::Rollback { generation, list } => {
-            let config = config::ApmConfig::load(runtime_boundary::configuration_scope())?;
-            sysroot::rollback_system(&config, *generation, *list, dry_run, printer).await
+        RuntimeConfigCommand::Rollback { .. } => {
+            bail!("configuration rollback commands must be dispatched through aos-image-rollout")
         }
         RuntimeConfigCommand::Status { worktree } => {
             let descriptor = runtime_boundary::configuration_scope()

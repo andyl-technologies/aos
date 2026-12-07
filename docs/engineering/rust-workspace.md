@@ -148,14 +148,13 @@ the exception.
 
 ## Inventory
 
-The workspace has 80 member packages. Packages inherit the workspace
+The workspace has 90 member packages. Packages inherit the workspace
 `Apache-2.0` license unless the table lists another one.
 
 | Package | Directory | Responsibility |
 |---|---|---|
 | `aos-activation` | [activation/aos-activation](../../crates/activation/aos-activation/Cargo.toml) | Durable activation and recovery of native module operation graphs |
-| `aos-activation-bpf-lsm` | [activation/aos-activation-bpf-lsm](../../crates/activation/aos-activation-bpf-lsm/Cargo.toml) | Checked Linux realization of package-selected BPF-LSM policy resources |
-| `aos-activation-bpf-network` | [activation/aos-activation-bpf-network](../../crates/activation/aos-activation-bpf-network/Cargo.toml) | Checked Linux realization of package-selected BPF network policy resources |
+| `aos-activation-bpf` | [activation/aos-activation-bpf](../../crates/activation/aos-activation-bpf/Cargo.toml) | Checked Linux realization of package-selected BPF-LSM and BPF network policy resources |
 | `aos-activation-config-files` | [activation/aos-activation-config-files](../../crates/activation/aos-activation-config-files/Cargo.toml) | Reconciles portable configuration files through durable ownership receipts |
 | `aos-activation-crucible` | [activation/aos-activation-crucible](../../crates/activation/aos-activation-crucible/Cargo.toml) | Crucible instrumentation adapters for activation execution |
 | `aos-activation-filesystem` | [activation/aos-activation-filesystem](../../crates/activation/aos-activation-filesystem/Cargo.toml) | Validated storage allocation and filesystem views for activation |
@@ -183,6 +182,8 @@ The workspace has 80 member packages. Packages inherit the workspace
 | `aos-closure-analysis` | [cli/aos-closure-analysis](../../crates/cli/aos-closure-analysis/Cargo.toml) | Image and closure profiler for AOS production artifacts |
 | `aos-nix-docs` | [cli/aos-nix-docs](../../crates/cli/aos-nix-docs/Cargo.toml) | Nix package and module documentation discovery and browsing |
 | `aos-core` | [core/aos-core](../../crates/core/aos-core/Cargo.toml) | Portable strict JSON, content identities, decoding limits, and scoped names |
+| `aos-fs` | [core/aos-fs](../../crates/core/aos-fs/Cargo.toml) | Host-side atomic filesystem, bounded reading, and SQLite hardening primitives |
+| `aos-sshsig` | [core/aos-sshsig](../../crates/core/aos-sshsig/Cargo.toml) | Pure-Rust, wasm32-clean Ed25519 OpenSSH SSHSIG parsing, signing, and verification |
 | `crucible-campaign` | [crucible/crucible-campaign](../../crates/crucible/crucible-campaign/Cargo.toml) | Canonical campaign identities, facts, planning state, and component contracts |
 | `crucible-cli` | [crucible/crucible-cli](../../crates/crucible/crucible-cli/Cargo.toml) | The `crucible` program: command parsing and presentation for the control plane |
 | `crucible-control-api` | [crucible/crucible-control-api](../../crates/crucible/crucible-control-api/Cargo.toml) | Native transport-independent control contracts and canonical codecs |
@@ -221,16 +222,24 @@ The workspace has 80 member packages. Packages inherit the workspace
 | `aos-build-server` | [packages/aos-build-server](../../crates/packages/aos-build-server/Cargo.toml) | Build and binary cache server |
 | `aos-deployment` | [packages/aos-deployment](../../crates/packages/aos-deployment/Cargo.toml) | Authenticated module evaluation, store retention, and journaled activation |
 | `aos-deployment-format` | [packages/aos-deployment-format](../../crates/packages/aos-deployment-format/Cargo.toml) | Portable deployment envelopes, resolution locks, and admission documents |
+| `aos-image-rollout` | [packages/aos-image-rollout](../../crates/packages/aos-image-rollout/Cargo.toml) | A/B system image rollout, boot configuration adoption, and rollout handlers |
 | `aos-nix-cache` | [packages/aos-nix-cache](../../crates/packages/aos-nix-cache/Cargo.toml) | Native Nix binary-cache queries, acquisition, and upload |
+| `aos-package-attestation` | [packages/aos-package-attestation](../../crates/packages/aos-package-attestation/Cargo.toml) | Runtime TPM PCR 15 package-set measurement, CEL logging, and quote verification |
 | `aos-package-manager` | [packages/aos-package-manager](../../crates/packages/aos-package-manager/Cargo.toml) | Package installation, profiles, native admission, and APM/APR adapters |
+| `aos-reapi-local` | [packages/aos-reapi-local](../../crates/packages/aos-reapi-local/Cargo.toml) | Local REAPI v2 Unix-domain-socket cache and isolated execution daemon |
 | `aos-registry-authoring` | [registry/aos-registry-authoring](../../crates/registry/aos-registry-authoring/Cargo.toml) | Registry authoring, signed release transactions, staging, and static publication |
 | `aos-registry-client` | [registry/aos-registry-client](../../crates/registry/aos-registry-client/Cargo.toml) | Native registry acquisition, verified catalog reads, trust pins, and provenance verification |
 | `aos-registry-format` | [registry/aos-registry-format](../../crates/registry/aos-registry-format/Cargo.toml) | Portable, I/O-free registry contracts, Git object formats, and signature verification |
 | `aos-registry-web` | [registry/aos-registry-web](../../crates/registry/aos-registry-web/Cargo.toml) | Browser registry navigation and verification of published static surfaces |
+| `aos-advisory` | [release/aos-advisory](../../crates/release/aos-advisory/Cargo.toml) | Dependency advisory inspection, live OSV/GHSA scanning, native-inventory refresh, and release disposition verification |
 | `aos-assessment` | [release/aos-assessment](../../crates/release/aos-assessment/Cargo.toml) | Pure deterministic package update and vulnerability assessment engine |
 | `aos-image-finalizer` | [release/aos-image-finalizer](../../crates/release/aos-image-finalizer/Cargo.toml) | External final-byte assembly and verification for release images |
+| `aos-maintain-engine` | [release/aos-maintain-engine](../../crates/release/aos-maintain-engine/Cargo.toml) | Local foreground package-maintenance controller and process-boundary renderer |
 | `aos-package-maintenance` | [release/aos-package-maintenance](../../crates/release/aos-package-maintenance/Cargo.toml) | Pure contracts and policy for local package maintenance |
 | `aos-release-coordinator` | [release/aos-release-coordinator](../../crates/release/aos-release-coordinator/Cargo.toml) | Verified publication preparation, durable release journals, and external signing coordination |
+| `aos-release-engine` | [release/aos-release-engine](../../crates/release/aos-release-engine/Cargo.toml) | Canonical release workflow orchestration and explicit step operations |
 | `aos-release-format` | [release/aos-release-format](../../crates/release/aos-release-format/Cargo.toml) | Pure release contracts and offline verification for canonical publication |
 | `aos-release-signer` | [release/aos-release-signer](../../crates/release/aos-release-signer/Cargo.toml) | File-backed signing process for the release signer-exchange protocol |
+| `aos-sandbox` | [sandbox/aos-sandbox](../../crates/sandbox/aos-sandbox/Cargo.toml) | Local isolated sandbox runtime, helper processes, and CLI execution |
+| `aos-sandbox-core` | [sandbox/aos-sandbox-core](../../crates/sandbox/aos-sandbox-core/Cargo.toml) | Pure sandbox domain model, policy, and formal-conformance logic |
 | `aos-transfer` | [transfer/aos-transfer](../../crates/transfer/aos-transfer/Cargo.toml) | Reusable HTTP, streaming transfer, and transport utilities |

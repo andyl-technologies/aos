@@ -43,8 +43,7 @@ pub mod push;
 pub mod resolve;
 
 pub use backend::{
-    AuthOptions, CacheBackend, ConditionalObjectStore, HubUploadCache, NixBinaryCache, ObjectStore,
-    PackUploadCache, TransferOptions, from_url, from_url_with_options,
+    AuthOptions, CacheBackend, HubUploadCache, TransferOptions, from_url, from_url_with_options,
 };
 pub use list::run_list;
 pub use prefetch::run_prefetch;

@@ -96,7 +96,7 @@
 use aos_core::Sha256Digest;
 use serde::{Deserialize, Serialize};
 
-use crate::document::{PlatformIdentity, RequiredFeature, VersionedDocument};
+use crate::document::{DocumentError, PlatformIdentity, RequiredFeature, encode_canonical};
 use crate::identity::ArtifactReference;
 use crate::identity::LocalKey;
 
@@ -314,14 +314,16 @@ pub struct ArtifactConsumptionEvidenceDocument {
     pub observation: ArtifactConsumptionObservation,
 }
 
-impl VersionedDocument for ArtifactConsumptionEvidenceDocument {
-    const SCHEMA: &'static str = ARTIFACT_CONSUMPTION_EVIDENCE_SCHEMA;
-
-    fn schema(&self) -> &str {
-        &self.schema
-    }
-
-    fn required_features(&self) -> &[RequiredFeature] {
-        &self.required_features
+impl ArtifactConsumptionEvidenceDocument {
+    /// Computes the exact domain-separated identity of the canonical document.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the document violates the canonical JSON dialect.
+    pub fn content_digest(&self) -> Result<Sha256Digest, DocumentError> {
+        Ok(Sha256Digest::separated(
+            ARTIFACT_CONSUMPTION_EVIDENCE_SCHEMA,
+            encode_canonical(self)?,
+        ))
     }
 }

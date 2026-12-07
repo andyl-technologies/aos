@@ -13,23 +13,7 @@
   loaderSource = ./aos-ebpf-net-policy.c;
 in
   mkAosBazelPackage {
-    platformSupport = {
-      build = [
-        {
-          abi = ["gnu"];
-          os = ["linux"];
-        }
-      ];
-      host = [
-        {
-          abi = ["gnu"];
-          cpu = ["x86_64" "aarch64"];
-          os = ["linux"];
-        }
-      ];
-      target = [];
-      role = "public-package";
-    };
+    platformSupport = lib.packagePlatform.presets.linuxPublic;
     pname = "aos-ebpf-net-policy";
     inherit version;
     packageLabel = "//crates/activation/aos-activation-bpf:network_package";

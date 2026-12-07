@@ -22,7 +22,7 @@
 //!    switch the profile's `current` link.
 //!
 //! Image/sysroot installs (`apm image install`) are handled by
-//! [`crate::sysroot`]. Profile installs handled here can still target the
+//! `aos-image-rollout`. Profile installs handled here can still target the
 //! system profile.
 
 use std::collections::{HashMap, HashSet};
@@ -58,15 +58,15 @@ use aos_registry_format::consumer::{
 };
 
 pub(crate) mod acquire;
-pub(crate) mod native;
+pub mod native;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct SecondaryArtifactDownload {
-    registry_name: String,
-    store_path: String,
-    nar_hash: String,
-    trust_graph_root: bool,
-    requires_empty_references: bool,
+pub(crate) struct SecondaryArtifactDownload {
+    pub(crate) registry_name: String,
+    pub(crate) store_path: String,
+    pub(crate) nar_hash: String,
+    pub(crate) trust_graph_root: bool,
+    pub(crate) requires_empty_references: bool,
 }
 
 static ENFORCE_SYSROOT_LOCK: IgnoreSysrootLock = IgnoreSysrootLock::Enforce;
@@ -140,9 +140,7 @@ enum AcquireOutcome {
     Acquired(AcquiredInstall),
 }
 
-// ---------------------------------------------------------------------------
 // Public API
-// ---------------------------------------------------------------------------
 
 /// Run `apm install <packages>`.
 ///
@@ -208,7 +206,7 @@ async fn plan_install(
         return Ok(InstallPlanOutcome::EarlyReturn);
     }
 
-    // Step 1: Load registries from cache.
+    // Load registries from cache.
     printer.step(1, 7, "Loading registries...");
     let registries = load_registries(config)?;
 
@@ -226,7 +224,7 @@ async fn plan_install(
         ensure_reinstall_targets_installed(packages, &installed)?;
     }
 
-    // Step 2: Resolve closures for all requested packages.
+    // Resolve closures for all requested packages.
     printer.step(2, 7, "Resolving dependencies...");
     let mut closures = resolve_install_closures(
         &registries,
@@ -252,7 +250,7 @@ async fn plan_install(
 
     // Base-provided roots need no profile entry, but must not skip other requested packages.
     let provided = partition_base_provided_closures(&mut closures, |closure| {
-        let (name, version) = crate::sysroot::check_sysroot_containment(&closure.root, config)?;
+        let (name, version) = crate::sysroot_info::check_sysroot_containment(&closure.root, config)?;
         if !json_mode {
             printer.info(&format!(
                 "{} {} already provided by sysroot {} {}",
@@ -831,9 +829,7 @@ async fn commit_install(
     Ok(())
 }
 
-// ---------------------------------------------------------------------------
 // Helper functions
-// ---------------------------------------------------------------------------
 
 /// Build the machine-readable result object emitted in JSON output mode:
 /// action/status, the requested roots, the deduplicated closure, and
@@ -924,7 +920,7 @@ fn install_package_json(registry: &str, meta: &PackageMeta, explicit: bool) -> s
 }
 
 /// Load registries from the config's cache directory.
-pub(crate) fn load_registries(config: &ApmConfig) -> Result<RegistrySet> {
+pub fn load_registries(config: &ApmConfig) -> Result<RegistrySet> {
     let reg_configs = config.enabled_registries();
     RegistrySet::load_for_package_operations(&config.cache_path(), &reg_configs, &native_platform())
 }
@@ -959,7 +955,7 @@ fn collect_secondary_artifacts(
     Ok(artifacts)
 }
 
-fn push_secondary_artifact(
+pub(crate) fn push_secondary_artifact(
     artifacts: &mut Vec<SecondaryArtifactDownload>,
     seen: &mut HashMap<String, usize>,
     registry_name: &str,
@@ -997,7 +993,7 @@ fn push_secondary_artifact(
     Ok(())
 }
 
-fn verify_secondary_artifact_downloads(
+pub(crate) fn verify_secondary_artifact_downloads(
     results: &[super::download::DownloadResult],
     artifacts: &[SecondaryArtifactDownload],
 ) -> Result<()> {
@@ -1318,7 +1314,7 @@ fn ensure_safe_provenance_ref(path: &str) -> Result<()> {
 }
 
 /// Build NAR download requests for missing secondary artifacts.
-fn build_secondary_artifact_download_requests(
+pub(crate) fn build_secondary_artifact_download_requests(
     registries: &RegistrySet,
     artifacts: &[SecondaryArtifactDownload],
     missing_store_paths: &[String],
@@ -1353,7 +1349,7 @@ fn build_secondary_artifact_download_requests(
 }
 
 /// Deduplicate download requests by store path while preserving first-seen order.
-fn dedupe_download_requests(requests: &mut Vec<DownloadRequest>) {
+pub(crate) fn dedupe_download_requests(requests: &mut Vec<DownloadRequest>) {
     let mut seen = HashSet::new();
     requests.retain(|request| seen.insert(request.store_path.clone()));
 }
@@ -1451,8 +1447,7 @@ fn requested_closures_already_installed(
     closures.iter().all(|closure| {
         let root_hash = store_path_hash(&closure.root.store_path);
         let root_explicit = installed_apm_for_hash(installed, root_hash)
-            .map(|apm| apm.explicit)
-            .unwrap_or(false);
+            .is_some_and(|apm| apm.explicit);
 
         root_explicit
             && closure.closure.iter().all(|meta| {
@@ -1771,98 +1766,8 @@ pub(crate) fn copy_roots_except_hashes(
     Ok(())
 }
 
-/// Copy GC root symlinks from a previous generation to a new one,
-/// skipping roots for packages being upgraded.
-///
-/// Used by the upgrade module to carry forward non-upgraded packages while
-/// replacing the old store paths of upgraded ones with new ones. Existing
-/// links in the destination generation are never overwritten.
-///
-/// # Errors
-///
-/// Returns an error when the destination `usr/`/`src/` directories cannot be
-/// created, a source entry cannot be read as a symlink, or creating a
-/// destination symlink fails.
-pub fn copy_roots_for_upgrade(
-    from: &super::profile::Generation,
-    to: &super::profile::Generation,
-    to_upgrade: &[super::upgrade::UpgradeCandidate],
-) -> Result<()> {
-    use std::os::unix::fs::symlink;
-
-    let skip_hashes: HashSet<&str> = to_upgrade
-        .iter()
-        .map(|c| c.old_store_hash.as_str())
-        .collect();
-
-    // Copy usr/ roots, skipping upgraded packages.
-    let from_usr = from.path.join("usr");
-    let to_usr = to.path.join("usr");
-    std::fs::create_dir_all(&to_usr).with_context(|| format!("creating {}", to_usr.display()))?;
-
-    if from_usr.is_dir() {
-        for entry in std::fs::read_dir(&from_usr)? {
-            let entry = entry?;
-            let name = entry.file_name();
-            let name_str = name.to_string_lossy();
-            if skip_hashes.contains(name_str.as_ref()) {
-                continue;
-            }
-            let target = std::fs::read_link(entry.path())?;
-            let dest = to_usr.join(&name);
-            if !dest.symlink_metadata().is_ok() {
-                symlink(&target, &dest).with_context(|| {
-                    format!("copying root {} -> {}", dest.display(), target.display())
-                })?;
-            }
-        }
-    }
-
-    // Copy src/ roots, skipping upgraded packages.
-    let from_src = from.path.join("src");
-    let to_src = to.path.join("src");
-    std::fs::create_dir_all(&to_src).with_context(|| format!("creating {}", to_src.display()))?;
-
-    if from_src.is_dir() {
-        for entry in std::fs::read_dir(&from_src)? {
-            let entry = entry?;
-            let name = entry.file_name();
-            let name_str = name.to_string_lossy();
-            if skip_hashes.contains(name_str.as_ref()) {
-                continue;
-            }
-            let target = std::fs::read_link(entry.path())?;
-            let dest = to_src.join(&name);
-            if !dest.symlink_metadata().is_ok() {
-                symlink(&target, &dest).with_context(|| {
-                    format!("copying root {} -> {}", dest.display(), target.display())
-                })?;
-            }
-        }
-    }
-
-    Ok(())
-}
-
 /// Format a byte size as a human-readable string.
-fn format_size(bytes: u64) -> String {
-    if bytes < 1024 {
-        return format!("{bytes} B");
-    }
-
-    let kib = bytes as f64 / 1024.0;
-    if kib < 1024.0 {
-        return format!("{kib:.1} KiB");
-    }
-
-    let mib = kib / 1024.0;
-    if mib < 1024.0 {
-        return format!("{mib:.1} MiB");
-    }
-
-    let gib = mib / 1024.0;
-    format!("{gib:.1} GiB")
-}
+use aos_cli_ui::format_size;
 
 /// Print the install summary showing what will be installed.
 fn print_summary(
@@ -2009,7 +1914,7 @@ fn build_download_requests(
 }
 
 /// Format a Unix timestamp as an ISO 8601 UTC string (`YYYY-MM-DDTHH:MM:SSZ`).
-pub(crate) fn chrono_iso8601(epoch_secs: i64) -> String {
+pub fn chrono_iso8601(epoch_secs: i64) -> String {
     aos_core::time::format_iso8601_utc_signed(epoch_secs)
 }
 

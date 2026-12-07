@@ -14,11 +14,10 @@ use crate::attestation_cli::{
 };
 use crate::cli::{ApmRegistryCommand, AttestCommand, ImageCommand, PackageCommand, TrustCommand};
 use crate::runtime_config::{apply_runtime_worktree, run_runtime_config_command};
-use crate::sysroot::SystemTransitionMode;
 use crate::{
     cancellation, clean, container_environment, container_runtime, credential, deployment, deps,
     desired, documentation, hold, install, native_deployment, profile, query, remove, rollback,
-    runtime_boundary, source, sysroot, sysroot_lock, update, upgrade,
+    runtime_boundary, source, sysroot_lock, update, upgrade,
 };
 
 /// Validates transition flags before loading package-manager state.
@@ -27,7 +26,12 @@ use crate::{
 /// reboot. Kexec cannot select the newly written root slot, and a userspace-only
 /// switch would violate the image/config authority split. Configuration-axis
 /// rollback has no boot transition at all.
-pub(crate) fn validate_system_transition_options(command: &PackageCommand) -> Result<()> {
+///
+/// # Errors
+///
+/// Returns an error if unsupported transition flags (`--kexec`, `--live`, or
+/// `--drain` without `--reboot`) are supplied for an image transition.
+pub fn validate_system_transition_options(command: &PackageCommand) -> Result<()> {
     let validate_image_transition = |kexec: bool, reboot: bool, live: bool, drain: bool| {
         if kexec {
             bail!(
@@ -62,13 +66,20 @@ pub(crate) fn validate_system_transition_options(command: &PackageCommand) -> Re
     Ok(())
 }
 
-/// Converts a validated reboot flag into a system transition mode.
-pub(crate) fn parse_system_transition_mode(reboot: bool) -> SystemTransitionMode {
-    if reboot {
-        SystemTransitionMode::Reboot
-    } else {
-        SystemTransitionMode::Advisory
+/// Validates runtime boundaries and prepares container environment state for a command.
+///
+/// # Errors
+///
+/// Returns an error when runtime environment, container read-only checks, or
+/// command runtime requirements fail.
+pub fn prepare_command_environment(command: &PackageCommand) -> Result<()> {
+    runtime_boundary::validate_environment(command)?;
+    if !command.is_runtime_internal() {
+        container_environment::prepare()?;
     }
+    runtime_boundary::validate(command)?;
+    command.runtime_requirement().validate()?;
+    Ok(())
 }
 
 
@@ -97,12 +108,7 @@ pub async fn run(
     yes: bool,
     printer: &Printer,
 ) -> Result<()> {
-    runtime_boundary::validate_environment(command)?;
-    if !command.is_runtime_internal() {
-        container_environment::prepare()?;
-    }
-    runtime_boundary::validate(command)?;
-    command.runtime_requirement().validate()?;
+    prepare_command_environment(command)?;
 
     if let PackageCommand::ContainerStartup(arguments) = command {
         let cancellation = cancellation::AbilityCancellationGuard::install()?;
@@ -243,29 +249,8 @@ pub async fn run(
     let config = config::ApmConfig::load(scope)?;
 
     match command {
-        PackageCommand::Image {
-            command:
-                ImageCommand::Prepare {
-                    package,
-                    registry,
-                    qualified,
-                },
-        } => {
-            let options = sysroot::ImagePrepareOptions {
-                package: package.clone(),
-                registry: registry.clone(),
-                purpose: if *qualified {
-                    sysroot::ImagePreparationPurpose::Qualified
-                } else {
-                    sysroot::ImagePreparationPurpose::Ordinary
-                },
-                dry_run,
-                yes,
-            };
-            if let Some(candidate) = sysroot::prepare_image(&config, &options, printer).await? {
-                printer.json(&serde_json::to_value(candidate)?);
-            }
-            Ok(())
+        PackageCommand::Image { .. } => {
+            bail!("image rollout commands must be dispatched through aos-image-rollout")
         }
         PackageCommand::Install {
             packages,
@@ -297,87 +282,6 @@ pub async fn run(
         PackageCommand::Apply { from, .. } => {
             desired::reconcile_from_file(&config, from, dry_run, yes, printer).await
         }
-        PackageCommand::Image { command } => match command {
-            ImageCommand::Prepare { .. } => unreachable!("Image preparation is handled above"),
-            ImageCommand::Install {
-                package,
-                registry,
-                transition,
-            } => {
-                sysroot::install_system(
-                    &config,
-                    std::slice::from_ref(package),
-                    registry.as_deref(),
-                    None,
-                    None,
-                    dry_run,
-                    yes,
-                    parse_system_transition_mode(transition.reboot),
-                    transition.drain,
-                    printer,
-                )
-                .await
-            }
-            ImageCommand::Download {
-                package,
-                registry,
-                format,
-                output,
-                ..
-            } => {
-                sysroot::install_system(
-                    &config,
-                    std::slice::from_ref(package),
-                    registry.as_deref(),
-                    Some(format),
-                    output.as_deref(),
-                    dry_run,
-                    yes,
-                    SystemTransitionMode::Advisory,
-                    false,
-                    printer,
-                )
-                .await
-            }
-            ImageCommand::Upgrade { transition } => {
-                sysroot::upgrade_system(
-                    &config,
-                    dry_run,
-                    yes,
-                    parse_system_transition_mode(transition.reboot),
-                    transition.drain,
-                    printer,
-                )
-                .await
-            }
-            ImageCommand::Rollback {
-                generation,
-                transition,
-            } => {
-                sysroot::rollback_image_generation(
-                    &config,
-                    *generation,
-                    false,
-                    dry_run,
-                    parse_system_transition_mode(transition.reboot),
-                    transition.drain,
-                    printer,
-                )
-                .await
-            }
-            ImageCommand::List => {
-                sysroot::rollback_image_generation(
-                    &config,
-                    None,
-                    true,
-                    dry_run,
-                    SystemTransitionMode::Advisory,
-                    false,
-                    printer,
-                )
-                .await
-            }
-        },
         PackageCommand::Remove {
             packages,
             autoremove,
@@ -593,9 +497,7 @@ pub async fn run(
 }
 
 
-// ---------------------------------------------------------------------------
 // Registry subcommands
-// ---------------------------------------------------------------------------
 
 /// Dispatches an `apm registry` consumer command through `aos-registry-client`.
 async fn run_apm_registry(
@@ -655,7 +557,7 @@ async fn run_apm_registry(
                 printer.kv("Status", status);
                 printer.kv("Transport", &summary.transport);
                 printer.kv("Tracking", &summary.tracking);
-                printer.kv("Packages", &format!("{}", summary.packages));
+                printer.kv("Packages", &summary.packages.to_string());
                 if summary.last_update.is_some() || summary.last_commit.is_some() {
                     if let Some(ref ts) = summary.last_update {
                         printer.kv("Last update", ts);

@@ -1,6 +1,7 @@
 ##! Shared builder for LLVM toolchain versions.
 ##! Underscore prefix = not auto-discovered. Imported by llvm-XX.nix files.
 {
+  lib,
   mkDerivation,
   fetchurl,
   gnumake,
@@ -14,7 +15,7 @@
 }: {
   version,
   srcHash,
-  platformSupport,
+  platformSupport ? lib.packagePlatform.presets.linuxAndDarwinToolchain,
   # Projects (LLVM_ENABLE_PROJECTS)
   projects ? [
     "clang"
@@ -41,7 +42,29 @@
   needsGccIteratorCompat ? false,
   extraRuntimeDeps ? [],
   extraCmakeFlags ? [],
-  smokeTest ? null,
+  smokeTest ?
+    lib.qualification.singleCommandProbe {
+      primary = {
+        input = "A well-formed LLVM IR module whose main function returns zero.";
+        operation = "Assemble the textual module into LLVM bitcode.";
+        expected = "llvm-as accepts the typed IR and writes the bitcode output.";
+        argv = ["@out@/bin/llvm-as" "answer.ll" "-o" "answer.bc"];
+        files = {
+          "answer.ll" = "define i32 @main() {\n  ret i32 0\n}\n";
+        };
+        stdout = "";
+        stderr = "";
+      };
+      badInput = {
+        input = "LLVM IR whose i32 function returns an i8 value.";
+        operation = "Assemble the ill-typed textual module.";
+        expected = "llvm-as rejects the type mismatch with its parse-failure status.";
+        argv = ["@out@/bin/llvm-as" "invalid.ll" "-o" "invalid.bc"];
+        files = {
+          "invalid.ll" = "define i32 @main() {\n  ret i8 0\n}\n";
+        };
+      };
+    },
 }: let
   mkLlvmDerivation = attrs:
     mkDerivation (attrs

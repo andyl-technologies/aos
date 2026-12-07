@@ -1,7 +1,9 @@
 //! Typed SHA-256 identities and signature-domain separation.
 
 use std::fmt;
+use std::fs::File;
 use std::io::{self, Read};
+use std::path::Path;
 use std::str::FromStr;
 
 use anyhow::Result;
@@ -45,22 +47,53 @@ impl Sha256Digest {
         Self(Sha256::digest(bytes.as_ref()).into())
     }
 
+    /// Streams all bytes from `reader` and returns `(byte_count, digest)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns any I/O error raised while reading from `reader`.
+    pub fn from_reader_counted(reader: &mut impl Read) -> io::Result<(u64, Self)> {
+        let mut hasher = Sha256::new();
+        let mut buffer = [0_u8; 64 * 1024];
+        let mut total = 0_u64;
+        loop {
+            let count = reader.read(&mut buffer)?;
+            if count == 0 {
+                break;
+            }
+            total = total.saturating_add(count as u64);
+            hasher.update(&buffer[..count]);
+        }
+        Ok((total, Self(hasher.finalize().into())))
+    }
+
     /// Streams all bytes from `reader` and computes their SHA-256 identity.
     ///
     /// # Errors
     ///
     /// Returns any I/O error raised while reading from `reader`.
     pub fn from_reader(reader: &mut impl Read) -> io::Result<Self> {
-        let mut hasher = Sha256::new();
-        let mut buffer = [0_u8; 64 * 1024];
-        loop {
-            let count = reader.read(&mut buffer)?;
-            if count == 0 {
-                break;
-            }
-            hasher.update(&buffer[..count]);
-        }
-        Ok(Self(hasher.finalize().into()))
+        Self::from_reader_counted(reader).map(|(_, digest)| digest)
+    }
+
+    /// Streams `path` from disk and computes its SHA-256 identity.
+    ///
+    /// # Errors
+    ///
+    /// Returns any I/O error raised while opening or reading `path`.
+    pub fn of_file(path: &Path) -> io::Result<Self> {
+        let mut file = File::open(path)?;
+        Self::from_reader(&mut file)
+    }
+
+    /// Streams `path` from disk and returns `(byte_count, digest)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns any I/O error raised while opening or reading `path`.
+    pub fn of_file_counted(path: &Path) -> io::Result<(u64, Self)> {
+        let mut file = File::open(path)?;
+        Self::from_reader_counted(&mut file)
     }
 
     /// Computes a domain-separated identity over exact bytes.

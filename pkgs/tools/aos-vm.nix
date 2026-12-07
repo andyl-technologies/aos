@@ -26,60 +26,22 @@
   );
 in
   mkDerivation {
-    platformSupport = {
-      build = [{abi = ["gnu"]; os = ["linux"];}];
-      host = [{abi = ["gnu"]; cpu = ["x86_64" "aarch64"]; os = ["linux"];} {abi = ["darwin"]; cpu = ["x86_64" "aarch64"]; os = ["darwin"];}];
-      target = [{abi = ["gnu"]; cpu = ["x86_64" "aarch64"]; os = ["linux"];} {abi = ["darwin"]; cpu = ["x86_64" "aarch64"]; os = ["darwin"];}];
-      role = "public-package";
-    };
+    platformSupport = lib.packagePlatform.presets.linuxAndDarwinToolchain;
     pname = "aos-vm";
-    smokeTest = lib.qualification.commandProbe {
-      "primary" = {
-        "artifacts" = [];
-        "expected" = "The wrapper returns success and describes its VM operations.";
-        "files" = {};
-        "input" = "The host VM wrapper's command-line interface.";
-        "operation" = "Request VM subcommand help without starting an emulator.";
-        "steps" = [
-          {
-            "argv" = [
-              "@python@"
-              "-c"
-              "import subprocess\nresult = subprocess.run([\"@out@/bin/aos\", \"vm\", \"--help\"], capture_output=True, text=True)\nassert result.returncode == 0 and \"Usage\" in result.stdout\nprint(\"aos-vm operation passed\")\n"
-            ];
-            "exit_code" = 0;
-            "stderr" = {
-              "exact" = "";
-            };
-            "stdout" = {
-              "exact" = "aos-vm operation passed\n";
-            };
-          }
-        ];
+    smokeTest = lib.qualification.pythonScriptProbe {
+      primary = {
+        input = "The host VM wrapper's command-line interface.";
+        operation = "Request VM subcommand help without starting an emulator.";
+        expected = "The wrapper returns success and describes its VM operations.";
+        script = "import subprocess\nresult = subprocess.run([\"@out@/bin/aos\", \"vm\", \"--help\"], capture_output=True, text=True)\nassert result.returncode == 0 and \"Usage\" in result.stdout\nprint(\"aos-vm operation passed\")\n";
+        stdout = "aos-vm operation passed\n";
       };
-      "badInput" = {
-        "artifacts" = [];
-        "expected" = "The wrapper rejects the operation before starting QEMU.";
-        "files" = {};
-        "input" = "A VM wrapper invocation containing an unknown operation.";
-        "operation" = "Parse the unknown operation.";
-        "steps" = [
-          {
-            "argv" = [
-              "@python@"
-              "-c"
-              "import subprocess, sys\nresult = subprocess.run([\"@out@/bin/aos\", \"vm\", \"not-an-operation\"], capture_output=True, text=True)\nassert result.returncode != 0, (result.returncode, result.stdout, result.stderr)\nsys.stderr.write(\"aos-vm rejected invalid input\\n\")\nraise SystemExit(7)\n"
-            ];
-            "exit_code" = 7;
-            "observes_rejection" = true;
-            "stderr" = {
-              "exact" = "aos-vm rejected invalid input\n";
-            };
-            "stdout" = {
-              "exact" = "";
-            };
-          }
-        ];
+      badInput = {
+        input = "A VM wrapper invocation containing an unknown operation.";
+        operation = "Parse the unknown operation.";
+        expected = "The wrapper rejects the operation before starting QEMU.";
+        script = "import subprocess, sys\nresult = subprocess.run([\"@out@/bin/aos\", \"vm\", \"not-an-operation\"], capture_output=True, text=True)\nassert result.returncode != 0, (result.returncode, result.stdout, result.stderr)\nsys.stderr.write(\"aos-vm rejected invalid input\\n\")\nraise SystemExit(7)\n";
+        stderr = "aos-vm rejected invalid input\n";
       };
     };
 

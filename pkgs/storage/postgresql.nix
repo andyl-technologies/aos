@@ -186,88 +186,40 @@
   '';
 in
   mkDerivation {
-    platformSupport = {
-      build = [
-        {
-          abi = ["gnu"];
-          os = ["linux"];
-        }
-      ];
-      host = [
-        {
-          abi = ["gnu"];
-          cpu = ["x86_64" "aarch64"];
-          os = ["linux"];
-        }
-        {
-          abi = ["darwin"];
-          cpu = ["x86_64" "aarch64"];
-          os = ["darwin"];
-        }
-      ];
-      target = [
-        {
-          abi = ["gnu"];
-          cpu = ["x86_64" "aarch64"];
-          os = ["linux"];
-        }
-        {
-          abi = ["darwin"];
-          cpu = ["x86_64" "aarch64"];
-          os = ["darwin"];
-        }
-      ];
-      role = "public-package";
-    };
+    platformSupport = lib.packagePlatform.presets.linuxAndDarwinToolchain;
     pname = "postgresql";
-    smokeTest = lib.qualification.commandProbe {
-      "primary" = {
-        "artifacts" = [
-          {
-            "path" = "database/PG_VERSION";
-            "text" = "18\n";
-          }
+    smokeTest = lib.qualification.singleCommandProbe {
+      primary = {
+        input = "An empty directory for a UTF-8 PostgreSQL cluster using trust authentication.";
+        operation = "Initialize the cluster locally through initdb without locale discovery.";
+        expected = "PostgreSQL creates a version 18 data directory.";
+        argv = [
+          "@out@/bin/initdb"
+          "--no-locale"
+          "--encoding=UTF8"
+          "--auth=trust"
+          "-D"
+          "@work@/primary/database"
         ];
-        "expected" = "PostgreSQL creates a version 18 data directory.";
-        "files" = {};
-        "input" = "An empty directory for a UTF-8 PostgreSQL cluster using trust authentication.";
-        "operation" = "Initialize the cluster locally through initdb without locale discovery.";
-        "steps" = [
+        artifacts = [
           {
-            "argv" = [
-              "@out@/bin/initdb"
-              "--no-locale"
-              "--encoding=UTF8"
-              "--auth=trust"
-              "-D"
-              "@work@/primary/database"
-            ];
-            "exit_code" = 0;
+            path = "database/PG_VERSION";
+            text = "18\n";
           }
         ];
       };
-      "badInput" = {
-        "artifacts" = [];
-        "expected" = "PostgreSQL rejects the authentication method with status 1.";
-        "files" = {};
-        "input" = "A cluster request naming an unsupported local authentication method.";
-        "operation" = "Initialize the cluster through initdb with the invalid authentication method.";
-        "steps" = [
-          {
-            "argv" = [
-              "@out@/bin/initdb"
-              "--no-locale"
-              "--auth=qualification-invalid"
-              "-D"
-              "@work@/bad-input/database"
-            ];
-            "exit_code" = 1;
-            "observes_rejection" = true;
-            "stdout" = {
-              "exact" = "";
-            };
-          }
+      badInput = {
+        input = "A cluster request naming an unsupported local authentication method.";
+        operation = "Initialize the cluster through initdb with the invalid authentication method.";
+        expected = "PostgreSQL rejects the authentication method with status 1.";
+        argv = [
+          "@out@/bin/initdb"
+          "--no-locale"
+          "--auth=qualification-invalid"
+          "-D"
+          "@work@/bad-input/database"
         ];
+        stdout = "";
       };
     };
 

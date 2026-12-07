@@ -8,27 +8,15 @@
 ##!   - **Shared / extension roots** — neutral roots (`firewall.*`, `nginx.*`)
 ##!     declared by one owner. The owner curates a *package extension
 ##!     surface* (F3-B) by setting `extensible = true` on the
-##!     `mkOption` declarations non-owners may write into. [`optionSurface`]
-##!     and [`extensibleSurface`] read that surface off an evaluated module
-##!     set. The evaluator enforces that surface directly from provenance.
+##!     `mkOption` declarations non-owners may write into. [`extensibleSurface`]
+##!     reads that surface off an evaluated module set. The evaluator enforces
+##!     that surface directly from provenance.
 ##!
-##! Both functions are pure data over an already-evaluated module set. Neither
+##! This function is pure data over an already-evaluated module set. It never
 ##! forces `config` or changes merge semantics. Publication also consumes the
 ##! surface as derived metadata.
-_: rec {
-  ## Extract the declared option surface from an `evalModules` result.
-  ##
-  ## Returns the list of `{ path, pathStr, extensible }` records the
-  ## engine exposes as `result._optionDecls` — one per declared option path,
-  ## derived purely from option *declarations* (it never forces any `config`
-  ## value). This is the input to the publish-time options-only eval that
-  ## builds the registry `option-path → package@version` inverted index.
-  ##
-  ## # Type
-  ## `evaluatedModules -> [{ path = [string]; pathStr = string; extensible = bool; }]`
-  optionSurface = evaluated: evaluated._optionDecls or [];
-
-  ## The subset of [`optionSurface`] a non-owner package is allowed to write
+_: {
+  ## The subset of declared option paths a non-owner package is allowed to write
   ## into (F3-B): the option paths whose owner declared `extensible =
   ## true`. The resolver authorizes a foreign write iff the def-path is at or
   ## below one of these paths (with `attrsOf` dynamic segments matching any
@@ -40,5 +28,5 @@ _: rec {
   ## # Type
   ## `evaluatedModules -> [{ path = [string]; pathStr = string; extensible = bool; }]`
   extensibleSurface = evaluated:
-    builtins.filter (d: d.extensible) (optionSurface evaluated);
+    builtins.filter (d: d.extensible) (evaluated._optionDecls or []);
 }

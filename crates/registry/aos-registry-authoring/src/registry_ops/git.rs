@@ -1,65 +1,26 @@
-//! Registry Git commands, commit identities, signed commits, and index refresh.
+//! Registry Git operations, commit identities, signed commits, and index refresh.
 
-use crate::registry_ops::images::receipts::persist_image_publication_receipt;
+mod ops;
+
+pub(in crate::registry_ops) use ops::{
+    add_remote, commit_index_unsigned, config_get, config_set, create_branch, current_git_branch,
+    delete_branch, diff_name_status, diff_text, fetch_refspecs, index_files_with_prefix, init_repo,
+    is_ancestor, is_bare_repo, is_inside_work_tree, list_branches, list_refs, log_commits,
+    merge_branch, pull_origin, push_branch, read_tree_or_index_blob, ref_exists, remote_names,
+    remote_url, reset_worktree_to_tree, resolve_commit_oid, rev_parse_oid, rev_parse_optional,
+    set_head_symbolic, stage_paths, staged_changed_paths, status_entries, switch_branch, tag_names,
+    tree_files_with_prefix, unpushed_commit_count, untracked_files, update_ref, upstream_branch,
+};
+
 use crate::registry::objectstore;
-
+use crate::registry_ops::images::receipts::persist_image_publication_receipt;
 use crate::registry_ops::provenance::staged::{
-    staged_package_provenance_transparency_validation_needed,
-    validate_staged_package_provenance_transparency_log,
-    validate_staged_package_toml_provenance_requirements,
+    staged_transparency_validation_needed, validate_staged_toml_requirements,
+    validate_staged_transparency_log,
 };
 use crate::registry_ops::publish::RegistryPublishLock;
 use anyhow::{Context, Result, bail};
 use std::path::{Path, PathBuf};
-
-/// Run a git command in the registry directory, returning stdout.
-///
-/// Runs hermetically (see [`aos_registry_client::registry::porcelain`]): host git configuration is
-/// hidden. Network transport commands must use [`git_transport`] instead.
-pub(in crate::registry_ops) fn git(dir: &Path, args: &[&str]) -> Result<String> {
-    let output = aos_registry_client::registry::porcelain::dispatch(dir, args)
-        .with_context(|| format!("running git {} in {}", args.join(" "), dir.display()))?;
-    if !output.success {
-        bail!("git {} failed: {}", args.join(" "), output.stderr);
-    }
-    Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
-}
-
-/// Run a git network-transport command (push, pull) in the registry
-/// directory, returning stdout.
-///
-/// Unlike [`git`], the host configuration stays visible: credential
-/// helpers, proxies, and URL rewrites live there.
-pub(in crate::registry_ops) fn git_transport(dir: &Path, args: &[&str]) -> Result<String> {
-    let output = aos_registry_client::registry::porcelain::dispatch(dir, args)
-        .with_context(|| format!("running git {} in {}", args.join(" "), dir.display()))?;
-    if !output.success {
-        bail!("git {} failed: {}", args.join(" "), output.stderr);
-    }
-    Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
-}
-
-/// Run a git command in the registry directory, returning raw stdout bytes.
-pub(in crate::registry_ops) fn git_raw(dir: &Path, args: &[&str]) -> Result<Vec<u8>> {
-    let output = aos_registry_client::registry::porcelain::dispatch(dir, args)
-        .with_context(|| format!("running git {} in {}", args.join(" "), dir.display()))?;
-    if !output.success {
-        bail!("git {} failed: {}", args.join(" "), output.stderr);
-    }
-    Ok(output.stdout)
-}
-
-/// Run a git command that is allowed to fail, returning (success, stdout, stderr).
-#[allow(dead_code)]
-pub(in crate::registry_ops) fn git_try(
-    dir: &Path,
-    args: &[&str],
-) -> Result<(bool, String, String)> {
-    let output = aos_registry_client::registry::porcelain::dispatch(dir, args)
-        .with_context(|| format!("running git {} in {}", args.join(" "), dir.display()))?;
-    let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    Ok((output.success, stdout, output.stderr.trim().to_string()))
-}
 
 /// Whether the `GIT_AUTHOR_*`/`GIT_COMMITTER_*` environment variables fully
 /// specify a commit identity. They take precedence over any git config and
@@ -134,9 +95,9 @@ pub(in crate::registry_ops) fn require_commit_identity() -> Result<()> {
 
 /// Ensure the maintainer's identity is available for commits in `dir`.
 ///
-/// Registry git invocations are hermetic (see [`aos_registry_client::registry::porcelain`]), so an
-/// identity living only in the maintainer's global config is invisible to
-/// them; capture it into the clone, preserving commit attribution.
+/// Registry git operations run hermetically via libgit2, so an identity
+/// living only in the maintainer's global config is invisible to them;
+/// capture it into the clone, preserving commit attribution.
 ///
 /// # Errors
 ///
@@ -148,11 +109,11 @@ pub(in crate::registry_ops) fn ensure_commit_identity(dir: &Path) -> Result<()> 
     }
 
     for key in ["user.email", "user.name"] {
-        if git(dir, &["config", key]).is_ok() {
+        if config_get(dir, key)?.is_some() {
             continue;
         }
         let host = host_identity_value(key)?;
-        git(dir, &["config", key, &host])?;
+        config_set(dir, key, &host)?;
     }
     Ok(())
 }
@@ -176,15 +137,15 @@ pub(in crate::registry_ops) fn commit_staged_registry(
     signing_key: Option<&str>,
 ) -> Result<()> {
     let _commit_lock = RegistryPublishLock::acquire_or_join_current_process(dir)?;
-    validate_staged_package_toml_provenance_requirements(dir)?;
-    if staged_package_provenance_transparency_validation_needed(dir)? {
-        validate_staged_package_provenance_transparency_log(dir)?;
+    validate_staged_toml_requirements(dir)?;
+    if staged_transparency_validation_needed(dir)? {
+        validate_staged_transparency_log(dir)?;
     }
 
     match signing_key {
         Some(key) => create_signed_commit(dir, message, key)?,
         None => {
-            git(dir, &["commit", "-m", message])?;
+            commit_index_unsigned(dir, message)?;
         }
     }
     Ok(())
@@ -193,9 +154,9 @@ pub(in crate::registry_ops) fn commit_staged_registry(
 /// Applies the deep staged-index checks shared by legacy APR commits and the
 /// canonical isolated release transaction.
 pub(crate) fn validate_canonical_release_registry_index(dir: &Path) -> Result<()> {
-    validate_staged_package_toml_provenance_requirements(dir)?;
-    if staged_package_provenance_transparency_validation_needed(dir)? {
-        validate_staged_package_provenance_transparency_log(dir)?;
+    validate_staged_toml_requirements(dir)?;
+    if staged_transparency_validation_needed(dir)? {
+        validate_staged_transparency_log(dir)?;
     }
     Ok(())
 }
@@ -206,6 +167,7 @@ pub(crate) fn validate_canonical_release_registry_index(dir: &Path) -> Result<()
 /// The signed payload is the commit object without the signature header, which
 /// is exactly what [`aos_registry_client::security::verify_commit_signature`] reconstructs.
 fn create_signed_commit(dir: &Path, message: &str, signing_key: &str) -> Result<()> {
+    aos_registry_client::dry_run::refuse_mutation("create a signed commit")?;
     let repo = git2::Repository::open(dir)
         .with_context(|| format!("opening git repository at {}", dir.display()))?;
     let mut index = repo.index().context("opening index")?;
@@ -291,11 +253,10 @@ pub(in crate::registry_ops) fn commit_registry_paths(
         .map(|path| registry_relative_path(dir, path))
         .collect::<Result<Vec<_>>>()?;
 
-    let mut args: Vec<&str> = vec!["add", "-A", "--"];
-    args.extend(relative_paths.iter().map(String::as_str));
-    git(dir, &args).with_context(|| {
+    let specs: Vec<&str> = relative_paths.iter().map(String::as_str).collect();
+    stage_paths(dir, &specs).with_context(|| {
         format!(
-            "running git add for {} constrained path(s) in {}",
+            "staging {} constrained path(s) in {}",
             relative_paths.len(),
             dir.display()
         )
@@ -318,7 +279,7 @@ pub(in crate::registry_ops) fn commit_registry(
 ) -> Result<()> {
     let _commit_lock = RegistryPublishLock::acquire_or_join_current_process(dir)?;
     ensure_commit_identity(dir)?;
-    git(dir, &["add", "-A"])?;
+    stage_paths(dir, &["*"])?;
     commit_staged_registry(dir, message, signing_key)
 }
 
@@ -342,13 +303,13 @@ pub(crate) fn refresh_registry_object_store(dir: &Path) -> Result<()> {
 /// List the registry's release versions: every git tag whose name parses
 /// as semver, sorted ascending and deduplicated.
 pub(crate) fn semver_tag_versions(dir: &Path) -> Result<Vec<semver::Version>> {
-    let tags = git(dir, &["tag", "--list"])?;
-    Ok(semver_versions_from_tag_list(&tags))
+    let tags = tag_names(dir)?;
+    Ok(semver_versions_from_tag_names(tags.iter().map(String::as_str)))
 }
 
-fn semver_versions_from_tag_list(tags: &str) -> Vec<semver::Version> {
+fn semver_versions_from_tag_names<'a>(tags: impl IntoIterator<Item = &'a str>) -> Vec<semver::Version> {
     let mut versions: Vec<semver::Version> = tags
-        .lines()
+        .into_iter()
         .filter_map(|tag| semver::Version::parse(tag.trim()).ok())
         .collect();
     versions.sort();
@@ -357,7 +318,7 @@ fn semver_versions_from_tag_list(tags: &str) -> Vec<semver::Version> {
 }
 
 pub(in crate::registry_ops) fn current_git_head(dir: &Path) -> Result<String> {
-    git(dir, &["rev-parse", "HEAD"])
+    rev_parse_oid(dir, "HEAD")
 }
 
 #[cfg(test)]

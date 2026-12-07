@@ -9,56 +9,26 @@
   version = "26.2.1";
 in
   mkDerivation {
-    platformSupport = {
-      build = [{abi = ["gnu"]; os = ["linux"];}];
-      host = [{abi = ["gnu"]; cpu = ["x86_64" "aarch64"]; os = ["linux"];} {abi = ["darwin"]; cpu = ["x86_64" "aarch64"]; os = ["darwin"];}];
-      target = [{abi = ["gnu"]; cpu = ["x86_64" "aarch64"]; os = ["linux"];} {abi = ["darwin"]; cpu = ["x86_64" "aarch64"]; os = ["darwin"];}];
-      role = "public-package";
-    };
+    platformSupport = lib.packagePlatform.presets.linuxAndDarwinToolchain;
     pname = "pip";
-    smokeTest = lib.qualification.commandProbe {
-      "primary" = {
-        "artifacts" = [];
-        "expected" = "Pip prints the exact SHA-256 requirement fragment.";
-        "files" = {
+    smokeTest = lib.qualification.singleCommandProbe {
+      primary = {
+        input = "A local file containing the bytes answer=42 followed by a newline.";
+        operation = "Hash the file through pip hash.";
+        expected = "Pip prints the exact SHA-256 requirement fragment.";
+        argv = ["@out@/bin/pip" "hash" "answer.txt"];
+        files = {
           "answer.txt" = "answer=42\n";
         };
-        "input" = "A local file containing the bytes answer=42 followed by a newline.";
-        "operation" = "Hash the file through pip hash.";
-        "steps" = [
-          {
-            "argv" = [
-              "@out@/bin/pip"
-              "hash"
-              "answer.txt"
-            ];
-            "exit_code" = 0;
-            "stderr" = {
-              "exact" = "";
-            };
-            "stdout" = {
-              "exact" = "answer.txt:\n--hash=sha256:24cab0d01b67b184d0a737de3a5b5d47b8b69b36203273296d5ef763f7fdcf68\n";
-            };
-          }
-        ];
+        stdout = "answer.txt:\n--hash=sha256:24cab0d01b67b184d0a737de3a5b5d47b8b69b36203273296d5ef763f7fdcf68\n";
+        stderr = "";
       };
-      "badInput" = {
-        "artifacts" = [];
-        "expected" = "Pip rejects the missing input with status 2.";
-        "files" = {};
-        "input" = "A pathname that does not exist.";
-        "operation" = "Hash the missing file through pip hash.";
-        "steps" = [
-          {
-            "argv" = [
-              "@out@/bin/pip"
-              "hash"
-              "missing-qualification-file"
-            ];
-            "exit_code" = 2;
-            "observes_rejection" = true;
-          }
-        ];
+      badInput = {
+        input = "A pathname that does not exist.";
+        operation = "Hash the missing file through pip hash.";
+        expected = "Pip rejects the missing input with status 2.";
+        argv = ["@out@/bin/pip" "hash" "missing-qualification-file"];
+        exitCode = 2;
       };
     };
 

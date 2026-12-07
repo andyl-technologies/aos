@@ -14,95 +14,12 @@ use std::path::Path;
 
 use anyhow::{Context as _, Result};
 
-use crate::sysroot;
+use crate::sysroot_info as sysroot;
 use aos_registry_client::config::ApmConfig;
 use aos_registry_client::registry::store_path_hash;
 use aos_registry_format::platform::native_platform;
 
-// ---------------------------------------------------------------------------
-// Store path parsing
-// ---------------------------------------------------------------------------
-
-/// Parsed components of a Nix store path reference.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct StoreRef {
-    /// The store-path hash (everything before the first hyphen).
-    pub hash: String,
-    /// Package name (may itself contain hyphens).
-    pub name: String,
-    /// Version string; empty when the basename has no version component.
-    pub version: String,
-}
-
-/// Parse a store path reference like `"abc123-openssl-3.2.1"` into its
-/// components: `(hash, name, version)`.
-///
-/// The format is `{hash}-{name}-{version}` where:
-/// - `hash` is everything before the first hyphen
-/// - `version` starts at the first hyphen-separated component (after the
-///   hash) that begins with a digit
-/// - `name` is everything between hash and version
-///
-/// Full store paths like `/nix/store/abc123-openssl-3.2.1` are handled
-/// by stripping the directory prefix first.
-///
-/// Returns `None` if the reference cannot be parsed (e.g. no version
-/// component found).
-pub fn parse_store_ref(reference: &str) -> Option<StoreRef> {
-    // Strip the store path prefix if present.
-    let basename = reference.rsplit('/').next().unwrap_or(reference);
-
-    // Split on hyphens: first component is the hash, rest form name-version.
-    let parts: Vec<&str> = basename.splitn(2, '-').collect();
-    if parts.len() < 2 {
-        return None;
-    }
-
-    let hash = parts[0].to_string();
-    let rest = parts[1];
-
-    // Find where the version starts: the first hyphen-delimited component
-    // that begins with a digit.
-    let components: Vec<&str> = rest.split('-').collect();
-    let mut version_start_idx = None;
-    for (i, component) in components.iter().enumerate() {
-        if component
-            .chars()
-            .next()
-            .map(|c| c.is_ascii_digit())
-            .unwrap_or(false)
-        {
-            version_start_idx = Some(i);
-            break;
-        }
-    }
-
-    match version_start_idx {
-        Some(idx) if idx > 0 => {
-            let name = components[..idx].join("-");
-            let version = components[idx..].join("-");
-            Some(StoreRef {
-                hash,
-                name,
-                version,
-            })
-        }
-        _ => {
-            // No version component found, or version is the very first
-            // component (no name). Treat the entire rest as the name with
-            // no version.
-            Some(StoreRef {
-                hash,
-                name: rest.to_string(),
-                version: String::new(),
-            })
-        }
-    }
-}
-
-// ---------------------------------------------------------------------------
 // Sysroot-lock violation
-// ---------------------------------------------------------------------------
 
 /// A single sysroot-lock violation: a package name appears in both the
 /// sysroot's closure and the to-be-installed package's closure, but at
@@ -175,9 +92,7 @@ fn build_name_map(
     map
 }
 
-// ---------------------------------------------------------------------------
 // Integration helpers
-// ---------------------------------------------------------------------------
 
 /// Parse the `--ignore-sysroot-lock` flag value.
 ///
@@ -386,93 +301,11 @@ pub fn format_violation_error(
     msg
 }
 
-// ---------------------------------------------------------------------------
-// Tests
-// ---------------------------------------------------------------------------
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    // -----------------------------------------------------------------------
-    // parse_store_ref
-    // -----------------------------------------------------------------------
-
-    #[test]
-    fn parse_store_ref_openssl() {
-        let r = parse_store_ref("abc123-openssl-3.2.1").unwrap();
-        assert_eq!(r.hash, "abc123");
-        assert_eq!(r.name, "openssl");
-        assert_eq!(r.version, "3.2.1");
-    }
-
-    #[test]
-    fn parse_store_ref_libstdcpp() {
-        let r = parse_store_ref("def456-libstdc++-14.3.0").unwrap();
-        assert_eq!(r.hash, "def456");
-        assert_eq!(r.name, "libstdc++");
-        assert_eq!(r.version, "14.3.0");
-    }
-
-    #[test]
-    fn parse_store_ref_linux() {
-        let r = parse_store_ref("ghi789-linux-6.12.1").unwrap();
-        assert_eq!(r.hash, "ghi789");
-        assert_eq!(r.name, "linux");
-        assert_eq!(r.version, "6.12.1");
-    }
-
-    #[test]
-    fn parse_store_ref_glibc() {
-        let r = parse_store_ref("jkl012-glibc-2.39").unwrap();
-        assert_eq!(r.hash, "jkl012");
-        assert_eq!(r.name, "glibc");
-        assert_eq!(r.version, "2.39");
-    }
-
-    #[test]
-    fn parse_store_ref_full_path() {
-        let r = parse_store_ref("/nix/store/abc123-openssl-3.2.1").unwrap();
-        assert_eq!(r.hash, "abc123");
-        assert_eq!(r.name, "openssl");
-        assert_eq!(r.version, "3.2.1");
-    }
-
-    #[test]
-    fn parse_store_ref_var_lib_store() {
-        let r = parse_store_ref("/var/lib/store/h7j3k8l2m9n4-curl-8.5.0").unwrap();
-        assert_eq!(r.hash, "h7j3k8l2m9n4");
-        assert_eq!(r.name, "curl");
-        assert_eq!(r.version, "8.5.0");
-    }
-
-    #[test]
-    fn parse_store_ref_no_version() {
-        // A package with no version component: just a name.
-        let r = parse_store_ref("abc123-bootstrap-tools").unwrap();
-        assert_eq!(r.hash, "abc123");
-        assert_eq!(r.name, "bootstrap-tools");
-        assert_eq!(r.version, "");
-    }
-
-    #[test]
-    fn parse_store_ref_multi_hyphen_name() {
-        let r = parse_store_ref("abc123-my-cool-lib-1.2.3").unwrap();
-        assert_eq!(r.hash, "abc123");
-        assert_eq!(r.name, "my-cool-lib");
-        assert_eq!(r.version, "1.2.3");
-    }
-
-    #[test]
-    fn parse_store_ref_hash_only() {
-        // Just a hash with no hyphen.
-        let r = parse_store_ref("abc123");
-        assert!(r.is_none());
-    }
-
-    // -----------------------------------------------------------------------
     // check_sysroot_lock
-    // -----------------------------------------------------------------------
 
     fn make_lookup() -> HashMap<String, (String, String, String)> {
         let mut m = HashMap::new();
@@ -594,9 +427,7 @@ mod tests {
         assert!(violations.is_empty());
     }
 
-    // -----------------------------------------------------------------------
     // IgnoreSysrootLock
-    // -----------------------------------------------------------------------
 
     #[test]
     fn ignore_parse_none_is_enforce() {
@@ -693,9 +524,7 @@ mod tests {
         assert_eq!(filtered[0].name, "zlib");
     }
 
-    // -----------------------------------------------------------------------
     // format_violation_error
-    // -----------------------------------------------------------------------
 
     #[test]
     fn format_violation_error_message() {

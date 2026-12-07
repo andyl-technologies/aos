@@ -13,10 +13,19 @@ PACKAGE = aos_rust_package(
     description = "Pure release contracts and offline verification for canonical AOS publication",
 )
 
-filegroup(
-    name = "test_support_srcs",
-    srcs = glob(["src/test_support/**/*.rs"]),
-)
+COMMON_DEPS = [
+    "//crates/core/aos-core:aos_core",
+    "//crates/modules/aos-module-format:aos_module_format",
+    "//crates/registry/aos-registry-format:aos_registry_format",
+] + aos_crates_deps([
+    "anyhow",
+    "base64",
+    "ed25519-dalek",
+    "humantime",
+    "semver",
+    "serde",
+    "serde_json",
+])
 
 rust_library(
     name = "aos_release_format",
@@ -24,35 +33,31 @@ rust_library(
     srcs = glob(["src/**/*.rs"]),
     crate_root = "src/lib.rs",
     package = PACKAGE,
-    deps = [
-        "//crates/core/aos-core:aos_core",
-        "//crates/modules/aos-module-format:aos_module_format",
-        "//crates/registry/aos-registry-format:aos_registry_format",
-    ] + aos_crates_deps([
-        "anyhow",
-        "base64",
-        "ed25519-dalek",
-        "humantime",
-        "semver",
-        "serde",
-        "serde_json",
-        "sha2",
-    ]),
+    deps = COMMON_DEPS,
+)
+
+rust_library(
+    name = "aos_release_format_test_support",
+    crate_name = "aos_release_format",
+    crate_features = ["test-support"],
+    srcs = glob(["src/**/*.rs"]),
+    crate_root = "src/lib.rs",
+    package = PACKAGE,
+    deps = COMMON_DEPS,
 )
 
 rust_test(
     name = "aos_release_format_test",
     crate = ":aos_release_format",
-    deps = ["@aos_crates//:tempfile"],
 )
 
 rust_test(
     name = "qualification_test",
-    srcs = ["tests/qualification.rs"] + glob(["src/test_support/**/*.rs"]),
+    srcs = ["tests/qualification.rs"],
     crate_root = "tests/qualification.rs",
     edition = "2024",
     deps = [
-        ":aos_release_format",
+        ":aos_release_format_test_support",
         "//crates/core/aos-core:aos_core",
         "@aos_crates//:anyhow",
         "@aos_crates//:serde_json",

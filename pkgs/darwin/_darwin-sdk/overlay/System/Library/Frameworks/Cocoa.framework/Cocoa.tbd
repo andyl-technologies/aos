@@ -1,0 +1,26 @@
+--- !tapi-tbd
+tbd-version: 4
+targets: [ x86_64-macos, arm64-macos ]
+install-name: '/System/Library/Frameworks/Cocoa.framework/Versions/A/Cocoa'
+current-version: 24.0.0
+compatibility-version: 1.0.0
+reexported-libraries:
+  - targets: [ x86_64-macos, arm64-macos ]
+    libraries:
+      - '/System/Library/Frameworks/AppKit.framework/Versions/C/AppKit'
+      - '/System/Library/Frameworks/Foundation.framework/Versions/C/Foundation'
+exports:
+  - targets: [ x86_64-macos, arm64-macos ]
+    symbols:
+      - '_OBJC_CLASS_$_NSArray'
+      - '_OBJC_CLASS_$_NSBundle'
+      - '_OBJC_CLASS_$_NSDictionary'
+      - '_OBJC_CLASS_$_NSImage'
+      - '_OBJC_CLASS_$_NSMutableDictionary'
+      - '_OBJC_CLASS_$_NSObject'
+      - '_OBJC_CLASS_$_NSString'
+      - '_OBJC_CLASS_$_NSUserNotification'
+      - '_OBJC_CLASS_$_NSUserNotificationCenter'
+      - '_OBJC_METACLASS_$_NSObject'
+      - '_OBJC_PROTOCOL_$_NSUserNotificationCenterDelegate'
+...

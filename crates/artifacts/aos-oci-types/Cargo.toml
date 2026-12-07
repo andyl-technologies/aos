@@ -1,7 +1,7 @@
 [package]
 name = "aos-oci-types"
 version = "0.1.0"
-edition = "2024"
+edition.workspace = true
 license.workspace = true
 description = "Wasm-friendly OCI image and Distribution contracts for AOS"
 publish = false

@@ -1,10 +1,13 @@
 //! End-to-end release staging, publication, and command ownership contracts.
 
+#[path = "support/cli_harness.rs"]
+mod cli_harness;
+
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::Output;
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result};
 use aos_registry_authoring::registry::staging::LocalStageStore;
 use aos_registry_authoring::sshkey::Ed25519Keypair;
 use aos_registry_client::registry::{keys, state};
@@ -12,6 +15,9 @@ use aos_release_format::RELEASE_JOURNAL_ENTRY;
 use aos_release_format::canonical;
 use aos_release_format::digest::Sha256Digest;
 use aos_release_format::state::{JournalEntry, ReleaseState};
+use cli_harness::{
+    copy_directory, isolated_command, output_text, path_str as path_text, restrict_private_key,
+};
 use serde_json::Value;
 use tempfile::TempDir;
 
@@ -768,71 +774,12 @@ fn advertised_release(origin: &Path, version: &str) -> Result<Option<(String, St
     }
 }
 
-fn isolated_command(binary: &str, home: &Path) -> Command {
-    let mut command = Command::new(binary);
-    command
-        .env("HOME", home)
-        .env("XDG_CACHE_HOME", home.join(".cache"))
-        .env("APM_SYSTEM_CONFIG_DIR", home.join("system-config"))
-        .env("USER", "registry-test")
-        .env("LOGNAME", "registry-test")
-        .env("GIT_AUTHOR_NAME", "Registry Test")
-        .env("GIT_AUTHOR_EMAIL", "registry@example.com")
-        .env("GIT_COMMITTER_NAME", "Registry Test")
-        .env("GIT_COMMITTER_EMAIL", "registry@example.com")
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env("GIT_CONFIG_SYSTEM", "/dev/null")
-        .env_remove("XDG_CONFIG_HOME")
-        .env_remove("XDG_DATA_HOME");
-    command
-}
-
 fn require_success(output: &Output, arguments: &[&str]) -> Result<()> {
-    ensure!(
-        output.status.success(),
-        "{} failed: {}",
-        arguments.join(" "),
-        output_text(output)
-    );
-    Ok(())
-}
-
-fn output_text(output: &Output) -> String {
-    format!(
-        "stdout:\n{}\nstderr:\n{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    )
+    cli_harness::require_success(output, &arguments.join(" "))
 }
 
 fn git_output(registry: &Path, arguments: &[&str]) -> Result<String> {
-    let output = Command::new("git")
-        .arg("-C")
-        .arg(registry)
-        .args(arguments)
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env("GIT_CONFIG_SYSTEM", "/dev/null")
-        .output()?;
-    require_success(&output, arguments)?;
-    Ok(String::from_utf8(output.stdout)?.trim().to_owned())
-}
-
-fn path_text(path: &Path) -> Result<&str> {
-    path.to_str().context("fixture path is not UTF-8")
-}
-
-fn copy_directory(source: &Path, destination: &Path) -> Result<()> {
-    fs::create_dir_all(destination)?;
-    for entry in fs::read_dir(source)? {
-        let entry = entry?;
-        let target = destination.join(entry.file_name());
-        if entry.file_type()?.is_dir() {
-            copy_directory(&entry.path(), &target)?;
-        } else {
-            fs::copy(entry.path(), target)?;
-        }
-    }
-    Ok(())
+    cli_harness::git_stdout(registry, arguments, &format!("git {}", arguments.join(" ")))
 }
 
 fn stage_revision(document: &Value) -> Result<u64> {
@@ -861,13 +808,4 @@ fn directory_permissions(directory: &Path) -> Result<Vec<(PathBuf, fs::Permissio
         }
     }
     Ok(permissions)
-}
-
-fn restrict_private_key(path: &Path) -> Result<()> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
-    }
-    Ok(())
 }

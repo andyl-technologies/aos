@@ -36,18 +36,14 @@ use std::path::Path;
 
 use anyhow::{Result, bail};
 
-#[allow(unused_imports)]
-use sign::{build_tag_payload, request_signature};
-#[allow(unused_imports)]
-use transaction::{AuthoringLock, is_native_companion, prepare_registry, validate_publication, validate_release_identity_and_entries};
-#[allow(unused_imports)]
+use sign::build_tag_payload;
 use verify_surface::{
-    collect_files, container_release_parent, digest_roots, is_identifier_byte, is_lower_hex,
-    is_output_name_byte, registry_surface_digests, require_clean, require_git_oid, require_head,
-    require_sha256, require_single_link, require_worktree_changes, set_container_release,
-    sha256_bytes, sha256_file, validate_container_graph, validate_materialized_entries,
-    validate_registry_identity, validate_source, verify_catalog_metadata,
+    registry_surface_digests, require_clean, require_git_oid, require_sha256, sha256_file,
+    validate_container_graph, validate_materialized_entries, verify_catalog_metadata,
 };
+
+#[cfg(test)]
+use verify_surface::{require_head, require_worktree_changes, set_container_release};
 
 /// Coordinates shared pack generation and publication after role-bound signing.
 pub struct RegistryReleaseLifecycle;

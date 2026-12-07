@@ -23,87 +23,22 @@
   };
 in
   mkCargoPackage {
-    platformSupport = {
-      build = [
-        {
-          abi = ["gnu"];
-          os = ["linux"];
-        }
-      ];
-      host = [
-        {
-          abi = ["gnu"];
-          cpu = ["x86_64" "aarch64"];
-          os = ["linux"];
-        }
-        {
-          abi = ["darwin"];
-          cpu = ["x86_64" "aarch64"];
-          os = ["darwin"];
-        }
-      ];
-      target = [
-        {
-          abi = ["gnu"];
-          cpu = ["x86_64" "aarch64"];
-          os = ["linux"];
-        }
-        {
-          abi = ["darwin"];
-          cpu = ["x86_64" "aarch64"];
-          os = ["darwin"];
-        }
-      ];
-      role = "public-package";
-    };
+    platformSupport = lib.packagePlatform.presets.linuxAndDarwinToolchain;
     pname = "garage";
-    smokeTest = lib.qualification.commandProbe {
-      "primary" = {
-        "artifacts" = [];
-        "expected" = "Garage returns success and reports its version.";
-        "files" = {};
-        "input" = "The packaged Garage server's release identity.";
-        "operation" = "Request its version without opening storage or network listeners.";
-        "steps" = [
-          {
-            "argv" = [
-              "@python@"
-              "-c"
-              "import subprocess\nresult = subprocess.run([\"@out@/bin/garage\", \"--version\"], capture_output=True, text=True)\nassert result.returncode == 0 and \"garage\" in (result.stdout + result.stderr).lower(), (result.returncode, result.stdout, result.stderr)\nprint(\"garage operation passed\")\n"
-            ];
-            "exit_code" = 0;
-            "stderr" = {
-              "exact" = "";
-            };
-            "stdout" = {
-              "exact" = "garage operation passed\n";
-            };
-          }
-        ];
+    smokeTest = lib.qualification.pythonScriptProbe {
+      primary = {
+        input = "The packaged Garage server's release identity.";
+        operation = "Request its version without opening storage or network listeners.";
+        expected = "Garage returns success and reports its version.";
+        script = "import subprocess\nresult = subprocess.run([\"@out@/bin/garage\", \"--version\"], capture_output=True, text=True)\nassert result.returncode == 0 and \"garage\" in (result.stdout + result.stderr).lower(), (result.returncode, result.stdout, result.stderr)\nprint(\"garage operation passed\")\n";
+        stdout = "garage operation passed\n";
       };
-      "badInput" = {
-        "artifacts" = [];
-        "expected" = "Garage rejects the unsupported command.";
-        "files" = {};
-        "input" = "A Garage invocation naming an unknown command.";
-        "operation" = "Parse the unsupported command without opening storage.";
-        "steps" = [
-          {
-            "argv" = [
-              "@python@"
-              "-c"
-              "import subprocess, sys\nresult = subprocess.run([\"@out@/bin/garage\", \"aos-invalid-command\"], capture_output=True, text=True)\nassert result.returncode != 0, (result.returncode, result.stdout, result.stderr)\nsys.stderr.write(\"garage rejected invalid input\\n\")\nraise SystemExit(7)\n"
-            ];
-            "exit_code" = 7;
-            "observes_rejection" = true;
-            "stderr" = {
-              "exact" = "garage rejected invalid input\n";
-            };
-            "stdout" = {
-              "exact" = "";
-            };
-          }
-        ];
+      badInput = {
+        input = "A Garage invocation naming an unknown command.";
+        operation = "Parse the unsupported command without opening storage.";
+        expected = "Garage rejects the unsupported command.";
+        script = "import subprocess, sys\nresult = subprocess.run([\"@out@/bin/garage\", \"aos-invalid-command\"], capture_output=True, text=True)\nassert result.returncode != 0, (result.returncode, result.stdout, result.stderr)\nsys.stderr.write(\"garage rejected invalid input\\n\")\nraise SystemExit(7)\n";
+        stderr = "garage rejected invalid input\n";
       };
     };
 

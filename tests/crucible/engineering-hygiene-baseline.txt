@@ -304,17 +304,12 @@ shape-line|crates/packages/aos-build-server/src/tokens.rs|614
 shape-line|crates/linux/aos-systemd-client/src/client.rs|729
 shape-line|crates/cli/aos-cli/src/cli/hub.rs|3732
 shape-line|crates/cli/aos-cli/src/cli/hub_retained_control.rs|713
-shape-line|crates/cli/aos-cli/src/commands/hub_cutover_verify/bundle.rs|3439
-shape-line|crates/cli/aos-cli/src/commands/hub_cutover_verify/fixtures.rs|699
-shape-line|crates/cli/aos-cli/src/commands/hub_cutover_verify/schema.rs|721
-shape-line|crates/cli/aos-cli/src/commands/hub_cutover_verify/semantics.rs|2765
 shape-line|crates/cli/aos-cli/src/commands/image.rs|1689
 shape-line|crates/cli/aos-cli/src/commands/vm.rs|684
 shape-line|crates/cli/aos-cli/tests/apm_profile_lifecycle_cli.rs|995
 shape-line|crates/cli/aos-cli/tests/apm_system_config_dir.rs|1085
 shape-line|crates/cli/aos-cli/tests/apr_cache_cli.rs|1848
 shape-line|crates/cli/aos-cli/tests/apr_origin_config_cli.rs|1198
-shape-line|crates/cli/aos-cli/tests/hub_topology_cutover.rs|819
 shape-line|crates/crucible/crucible-control-server/src/debug_gateway.rs|923
 shape-line|crates/crucible/crucible-control-api/src/open_set.rs|722
 shape-line|crates/crucible/crucible-control-api/src/rpc_abi.rs|642

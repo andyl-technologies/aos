@@ -1,0 +1,48 @@
+[package]
+name = "aos-release-engine"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+description = "Canonical AOS release orchestration, workflow planning, verification, and publication engine"
+
+[dependencies]
+anyhow.workspace = true
+aos-cli-ui.workspace = true
+aos-hub-api.workspace = true
+aos-hub-client.workspace = true
+aos-image-finalizer.workspace = true
+aos-nar = { workspace = true, features = ["compression"] }
+aos-nix.workspace = true
+aos-nix-cache.workspace = true
+aos-oci-types.workspace = true
+aos-registry-authoring.workspace = true
+aos-registry-client.workspace = true
+aos-registry-format.workspace = true
+aos-release-coordinator.workspace = true
+aos-release-format.workspace = true
+async-trait.workspace = true
+base64.workspace = true
+ed25519-dalek.workspace = true
+hex.workspace = true
+humantime.workspace = true
+rand.workspace = true
+reqwest.workspace = true
+rustix = { workspace = true, features = ["process"] }
+semver.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tempfile.workspace = true
+tokio.workspace = true
+toml.workspace = true
+url.workspace = true
+
+[dev-dependencies]
+aos-release-format = { workspace = true, features = ["test-support"] }
+zstd.workspace = true
+
+[lints.clippy]
+disallowed_methods = "allow"
+disallowed_types = "allow"
+expect_used = "deny"
+unwrap_used = "deny"

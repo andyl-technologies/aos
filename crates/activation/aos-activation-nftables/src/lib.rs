@@ -8,31 +8,27 @@
 #![forbid(unsafe_code)]
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::{self, File, OpenOptions};
-use std::io::{Read as _, Write as _};
-use std::os::unix::fs::OpenOptionsExt as _;
-use std::path::{Path, PathBuf};
+use std::fs;
+use std::path::PathBuf;
 use std::process::{Command, Output};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result, bail, ensure};
 use aos_activation::activation::{Action, Invocation};
 use aos_activation::provider::{
-    LockMode, NativeProvider, StateDirLock, run_command_bounded, validate_purpose_action,
+    JsonMarkerEncoding, JsonMarkerStore, LockMode, NativeProvider, StateDirLock,
+    run_command_bounded, validate_purpose_action,
 };
 use aos_core::Sha256Digest;
-use rustix::fs::OFlags;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 const STATE_ROOT: &str = "/var/lib/aos/network-ruleset";
 const TABLE_FAMILY: &str = "inet";
 const TABLE_NAME: &str = "aos_filter";
-const MAX_MARKER_BYTES: u64 = 1024 * 1024;
+const MAX_MARKER_BYTES: usize = 1024 * 1024;
 const MAX_OBSERVATION_BYTES: usize = 8 * 1024 * 1024;
 const MAX_STDERR_BYTES: u64 = 256 * 1024;
-static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 const NFT_EXECUTABLE: &str = match option_env!("AOS_NFT_EXECUTABLE") {
     Some(path) => path,
     None => "/nonexistent/aos-nft",
@@ -310,43 +306,17 @@ impl NetworkRulesetProvider {
         .context("running nftables executable")
     }
 
+    fn marker_store(&self) -> JsonMarkerStore<StateMarker> {
+        JsonMarkerStore::new(&self.state_root, MAX_MARKER_BYTES, "ruleset receipt")
+            .with_encoding(JsonMarkerEncoding::Standard)
+    }
+
     fn read_marker(&self) -> Result<Option<StateMarker>> {
-        let file = match OpenOptions::new()
-            .read(true)
-            .custom_flags(OFlags::NOFOLLOW.bits() as i32)
-            .open(self.state_root.join("claim.json"))
-        {
-            Ok(file) => file,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(error) => return Err(error).context("reading ruleset receipt"),
-        };
-        ensure!(
-            file.metadata()?.is_file(),
-            "ruleset receipt is not a regular file"
-        );
-        let mut bytes = Vec::new();
-        file.take(MAX_MARKER_BYTES + 1).read_to_end(&mut bytes)?;
-        ensure!(
-            u64::try_from(bytes.len())? <= MAX_MARKER_BYTES,
-            "receipt exceeds bound"
-        );
-        Ok(Some(serde_json::from_slice(&bytes)?))
+        self.marker_store().read("claim.json")
     }
 
     fn write_marker(&self, marker: &StateMarker) -> Result<()> {
-        let bytes = serde_json::to_vec(marker)?;
-        let (temporary, mut file) = create_temporary(&self.state_root, "claim")?;
-        let result = (|| -> Result<()> {
-            file.write_all(&bytes)?;
-            file.sync_all()?;
-            fs::rename(&temporary, self.state_root.join("claim.json"))?;
-            fs::File::open(&self.state_root)?.sync_all()?;
-            Ok(())
-        })();
-        if result.is_err() {
-            let _ = fs::remove_file(&temporary);
-        }
-        result
+        self.marker_store().write("claim.json", marker)
     }
 }
 
@@ -354,25 +324,6 @@ impl NativeProvider for NetworkRulesetProvider {
     fn handle(&self, purpose: &str, input: &[u8]) -> Result<Vec<u8>> {
         Self::handle(self, purpose, input)
     }
-}
-
-fn create_temporary(root: &Path, prefix: &str) -> Result<(PathBuf, File)> {
-    for _ in 0..1024 {
-        let sequence = TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed);
-        let temporary = root.join(format!(".{prefix}.{}.{sequence}.tmp", std::process::id()));
-        match OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .custom_flags(OFlags::NOFOLLOW.bits() as i32)
-            .open(&temporary)
-        {
-            Ok(file) => return Ok((temporary, file)),
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(error) => return Err(error).context("creating ruleset receipt temporary"),
-        }
-    }
-    bail!("ruleset receipt temporary names exhausted")
 }
 
 // Receipts bind mutations to the current or explicitly retained previous

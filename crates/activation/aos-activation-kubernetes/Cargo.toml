@@ -1,11 +1,12 @@
 [package]
 name = "aos-activation-kubernetes"
 version = "0.1.0"
-edition = "2024"
+edition.workspace = true
 license.workspace = true
 
 [dependencies]
 aos-core.workspace = true
+aos-fs.workspace = true
 aos-activation.workspace = true
 serde.workspace = true
 serde_json.workspace = true

@@ -62,7 +62,6 @@ members = [
     "hub/aos-hub-api",
     "hub/aos-hub-client",
     "hub/aos-hub-console",
-    "hub/aos-hub-cutover",
     "hub/aos-hub-db",
     "hub/aos-hub-model",
     "hub/aos-hub-native",
@@ -83,7 +82,9 @@ members = [
     "packages/aos-build-server",
     "packages/aos-deployment",
     "packages/aos-deployment-format",
+    "packages/aos-image-rollout",
     "packages/aos-nix-cache",
+    "packages/aos-package-attestation",
     "packages/aos-package-manager",
     "packages/aos-reapi-local",
 
@@ -95,8 +96,10 @@ members = [
     "release/aos-advisory",
     "release/aos-assessment",
     "release/aos-image-finalizer",
+    "release/aos-maintain-engine",
     "release/aos-package-maintenance",
     "release/aos-release-coordinator",
+    "release/aos-release-engine",
     "release/aos-release-format",
     "release/aos-release-signer",
 
@@ -107,6 +110,7 @@ members = [
 ]
 
 [workspace.package]
+edition = "2024"
 license = "Apache-2.0"
 
 [workspace.dependencies]
@@ -269,6 +273,7 @@ aos-activation = { path = "activation/aos-activation" }
 aos-activation-crucible = { path = "activation/aos-activation-crucible" }
 aos-assessment = { path = "release/aos-assessment" }
 aos-package-maintenance = { path = "release/aos-package-maintenance" }
+aos-maintain-engine = { path = "release/aos-maintain-engine" }
 crucible-store = { path = "crucible/crucible-store" }
 aos-linux-project-quota = { path = "linux/aos-linux-project-quota" }
 crucible-store-s3 = { path = "crucible/crucible-store-s3" }
@@ -288,6 +293,8 @@ aos-nix-cache = { path = "packages/aos-nix-cache" }
 aos-build-client = { path = "packages/aos-build-client" }
 aos-nix-docs = { path = "cli/aos-nix-docs" }
 aos-module-docs = { path = "modules/aos-module-docs" }
+aos-package-attestation = { path = "packages/aos-package-attestation" }
+aos-image-rollout = { path = "packages/aos-image-rollout" }
 aos-package-manager = { path = "packages/aos-package-manager" }
 aos-platform-metadata = { path = "boot/aos-platform-metadata" }
 aos-storage-layout = { path = "boot/aos-storage-layout" }
@@ -312,6 +319,7 @@ aos-nix = { path = "nix/aos-nix" }
 aos-cli-ui = { path = "cli/aos-cli-ui" }
 aos-boot-runtime = { path = "boot/aos-boot-runtime" }
 aos-release-coordinator = { path = "release/aos-release-coordinator" }
+aos-release-engine = { path = "release/aos-release-engine" }
 aos-deployment-format = { path = "packages/aos-deployment-format" }
 aos-deployment = { path = "packages/aos-deployment" }
 aos-registry-client = { path = "registry/aos-registry-client" }
@@ -319,7 +327,6 @@ aos-registry-authoring = { path = "registry/aos-registry-authoring" }
 aos-hub-model = { path = "hub/aos-hub-model" }
 aos-hub-db = { path = "hub/aos-hub-db" }
 aos-hub-client = { path = "hub/aos-hub-client" }
-aos-hub-cutover = { path = "hub/aos-hub-cutover" }
 crucible-control-client = { path = "crucible/crucible-control-client" }
 crucible-control-server = { path = "crucible/crucible-control-server" }
 aos-sandbox-core = { path = "sandbox/aos-sandbox-core" }
@@ -335,11 +342,3 @@ disallowed_types = "deny"
 expect_used = "deny"
 float_arithmetic = "deny"
 unwrap_used = "deny"
-
-# The topology-cutover E2E authenticates and bundles the actual `aos` test
-# executable. Full dependency debug information makes that binary hundreds of
-# MiB and unlike the release artifact operators deploy; tests keep assertions
-# and backtraces while omitting linked DWARF from the executable under test.
-[profile.test]
-debug = 0
-opt-level = "s"

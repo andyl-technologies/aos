@@ -10,71 +10,22 @@
   version = "1.17.3";
 in
   mkDerivation {
-    platformSupport = {
-      build = [
-        {
-          abi = ["gnu"];
-          os = ["linux"];
-        }
-      ];
-      host = [
-        {
-          abi = ["gnu"];
-          cpu = ["x86_64" "aarch64"];
-          os = ["linux"];
-        }
-      ];
-      target = [];
-      role = "public-package";
-    };
+    platformSupport = lib.packagePlatform.presets.linuxPublic;
     pname = "cilium";
-    smokeTest = lib.qualification.commandProbe {
-      "primary" = {
-        "artifacts" = [];
-        "expected" = "The client returns success and identifies Cilium.";
-        "files" = {};
-        "input" = "The packaged Cilium debugging client's version command.";
-        "operation" = "Print local version information without contacting an agent.";
-        "steps" = [
-          {
-            "argv" = [
-              "@python@"
-              "-c"
-              "import subprocess\nresult = subprocess.run([\"@out@/bin/cilium-dbg\", \"version\"], capture_output=True, text=True)\nassert result.returncode == 0 and \"cilium\" in (result.stdout + result.stderr).lower(), (result.returncode, result.stdout, result.stderr)\nprint(\"cilium operation passed\")\n"
-            ];
-            "exit_code" = 0;
-            "stderr" = {
-              "exact" = "";
-            };
-            "stdout" = {
-              "exact" = "cilium operation passed\n";
-            };
-          }
-        ];
+    smokeTest = lib.qualification.pythonScriptProbe {
+      primary = {
+        input = "The packaged Cilium debugging client's version command.";
+        operation = "Print local version information without contacting an agent.";
+        expected = "The client returns success and identifies Cilium.";
+        script = "import subprocess\nresult = subprocess.run([\"@out@/bin/cilium-dbg\", \"version\"], capture_output=True, text=True)\nassert result.returncode == 0 and \"cilium\" in (result.stdout + result.stderr).lower(), (result.returncode, result.stdout, result.stderr)\nprint(\"cilium operation passed\")\n";
+        stdout = "cilium operation passed\n";
       };
-      "badInput" = {
-        "artifacts" = [];
-        "expected" = "The client rejects the unsupported operation.";
-        "files" = {};
-        "input" = "A cilium-dbg invocation naming an unknown operation.";
-        "operation" = "Parse the unsupported operation without contacting an agent.";
-        "steps" = [
-          {
-            "argv" = [
-              "@python@"
-              "-c"
-              "import subprocess, sys\nresult = subprocess.run([\"@out@/bin/cilium-dbg\", \"aos-invalid-operation\"], capture_output=True, text=True)\nassert result.returncode != 0, (result.returncode, result.stdout, result.stderr)\nsys.stderr.write(\"cilium rejected invalid input\\n\")\nraise SystemExit(7)\n"
-            ];
-            "exit_code" = 7;
-            "observes_rejection" = true;
-            "stderr" = {
-              "exact" = "cilium rejected invalid input\n";
-            };
-            "stdout" = {
-              "exact" = "";
-            };
-          }
-        ];
+      badInput = {
+        input = "A cilium-dbg invocation naming an unknown operation.";
+        operation = "Parse the unsupported operation without contacting an agent.";
+        expected = "The client rejects the unsupported operation.";
+        script = "import subprocess, sys\nresult = subprocess.run([\"@out@/bin/cilium-dbg\", \"aos-invalid-operation\"], capture_output=True, text=True)\nassert result.returncode != 0, (result.returncode, result.stdout, result.stderr)\nsys.stderr.write(\"cilium rejected invalid input\\n\")\nraise SystemExit(7)\n";
+        stderr = "cilium rejected invalid input\n";
       };
     };
 

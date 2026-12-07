@@ -25,9 +25,8 @@ use tokio::sync::Semaphore;
 use aos_transfer::{TransferEngine, TransferRequest};
 
 use super::{
-    AuthOptions, CacheBackend, ConditionalObjectStore, HubUploadCache, NixBinaryCache,
-    ObjectStore, ObjectUploadAdmission, PackUploadCache, StaticFileIdentity, TransferOptions,
-    UploadedNarinfo,
+    AuthOptions, CacheBackend, HubUploadCache, ObjectUploadAdmission, StaticFileIdentity,
+    TransferOptions, UploadedNarinfo,
 };
 
 /// Active HTTP protocol mode negotiated for an [`HttpBackend`].
@@ -203,7 +202,7 @@ impl HttpBackend {
 }
 
 #[async_trait]
-impl ObjectStore for HttpBackend {
+impl CacheBackend for HttpBackend {
     async fn exists(&self, relative_path: &str) -> Result<bool> {
         generic::exists(&self.transport, relative_path).await
     }
@@ -281,13 +280,6 @@ impl ObjectStore for HttpBackend {
         )
         .await
     }
-}
-
-#[async_trait]
-impl ConditionalObjectStore for HttpBackend {}
-
-#[async_trait]
-impl NixBinaryCache for HttpBackend {
     async fn has_narinfo(&self, store_hash: &str) -> Result<bool> {
         generic::has_narinfo(&self.transport, store_hash).await
     }
@@ -361,12 +353,28 @@ impl NixBinaryCache for HttpBackend {
             HttpMode::Generic => generic::put_cache_info(&self.transport, content).await,
         }
     }
-}
-
-#[async_trait]
-impl PackUploadCache for HttpBackend {
     async fn upload_pack(&self, data: &[u8]) -> Result<Vec<String>> {
         aos_server::upload_pack(&self.transport, data).await
+    }
+
+    fn transfer_manager(&self) -> Option<&TransferEngine> {
+        Some(self.transport.engine.as_ref())
+    }
+
+    fn transfer_options(&self) -> TransferOptions {
+        self.transport.transfer.clone()
+    }
+
+    fn supports_pack(&self) -> bool {
+        matches!(self.current_mode(), HttpMode::AosServer)
+    }
+
+    fn as_hub_upload(&self) -> Option<&dyn HubUploadCache> {
+        match self.current_mode() {
+            HttpMode::Hub { .. } => Some(self as &dyn HubUploadCache),
+            HttpMode::Generic if self.has_auth => Some(self as &dyn HubUploadCache),
+            HttpMode::Generic | HttpMode::AosServer => None,
+        }
     }
 }
 
@@ -461,29 +469,6 @@ impl HubUploadCache for HttpBackend {
 
     async fn abort_multipart(&self, nar_path: &str, upload_id: &str) -> Result<()> {
         hub::abort_multipart(&self.transport, nar_path, upload_id).await
-    }
-}
-
-#[async_trait]
-impl CacheBackend for HttpBackend {
-    fn transfer_manager(&self) -> Option<&TransferEngine> {
-        Some(self.transport.engine.as_ref())
-    }
-
-    fn transfer_options(&self) -> TransferOptions {
-        self.transport.transfer.clone()
-    }
-
-    fn as_pack_upload(&self) -> Option<&dyn PackUploadCache> {
-        matches!(self.current_mode(), HttpMode::AosServer).then_some(self as &dyn PackUploadCache)
-    }
-
-    fn as_hub_upload(&self) -> Option<&dyn HubUploadCache> {
-        match self.current_mode() {
-            HttpMode::Hub { .. } => Some(self as &dyn HubUploadCache),
-            HttpMode::Generic if self.has_auth => Some(self as &dyn HubUploadCache),
-            HttpMode::Generic | HttpMode::AosServer => None,
-        }
     }
 }
 

@@ -191,7 +191,7 @@ impl BuildState {
                 if let Ok(builds) = std::fs::read_dir(&builds_dir) {
                     for build_entry in builds.flatten() {
                         let path = build_entry.path();
-                        if path.extension().map(|e| e == "json").unwrap_or(false) {
+                        if path.extension().is_some_and(|e| e == "json") {
                             if let Ok(data) = std::fs::read_to_string(&path) {
                                 if let Ok(state) = serde_json::from_str::<BuildState>(&data) {
                                     if state.status == "building" || state.status == "queued" {

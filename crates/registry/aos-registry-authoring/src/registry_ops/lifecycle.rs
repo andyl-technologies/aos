@@ -2,8 +2,9 @@
 
 use crate::registry::{keys, objectstore};
 use crate::registry_ops::git::{
-    commit_registry, current_git_head, ensure_commit_identity, git, refresh_registry_object_store,
-    require_commit_identity,
+    add_remote, commit_registry, current_git_head, ensure_commit_identity, init_repo,
+    refresh_registry_object_store, remote_names, remote_url, require_commit_identity,
+    set_head_symbolic, status_entries, unpushed_commit_count,
 };
 use crate::registry_ops::signing::resolve_producer_signing_key;
 use crate::registry_ops::trust::validate_roster_key_id;
@@ -58,7 +59,7 @@ pub fn local_registries(registries_path: &Path, configured: &[&str]) -> Vec<Loca
         if configured.contains(&name.as_str()) {
             continue;
         }
-        let origin = git(&path, &["remote", "get-url", "origin"]).ok();
+        let origin = remote_url(&path, "origin").ok().flatten();
         let packages = count_package_tomls(&path.join("packages"));
         found.push(LocalRegistry {
             name,
@@ -106,24 +107,17 @@ pub fn authoring_clone_precious(dir: &Path) -> Result<Option<String>> {
         return Ok(None);
     }
 
-    let status = git(dir, &["status", "--porcelain"])?;
-    if !status.is_empty() {
+    if !status_entries(dir)?.is_empty() {
         return Ok(Some("uncommitted changes".to_string()));
     }
 
-    if git(dir, &["remote"])?.is_empty() {
+    if remote_names(dir)?.is_empty() {
         return Ok(Some(
             "commits that exist nowhere else (no remote is configured)".to_string(),
         ));
     }
 
-    let unpushed = git(
-        dir,
-        &["rev-list", "--count", "--branches", "--not", "--remotes"],
-    )?;
-    let unpushed: u64 = unpushed
-        .parse()
-        .with_context(|| format!("parsing unpushed commit count {unpushed:?}"))?;
+    let unpushed = unpushed_commit_count(dir)?;
     if unpushed > 0 {
         return Ok(Some(format!(
             "{unpushed} commit{} not pushed to any remote",
@@ -343,8 +337,8 @@ pub async fn create(
 
     printer.info(&format!("Initializing registry '{name}'..."));
 
-    git(&dir, &["init", "--object-format=sha256"])?;
-    git(&dir, &["symbolic-ref", "HEAD", "refs/heads/stable"])?;
+    init_repo(&dir, true, false, None)?;
+    set_head_symbolic(&dir, "refs/heads/stable")?;
     objectstore::assert_sha256(&dir)?;
 
     ensure_commit_identity(&dir)?;
@@ -381,7 +375,7 @@ description = ""
 
     // Set remote if specified.
     if let Some(url) = remote {
-        git(&dir, &["remote", "add", "origin", url])?;
+        add_remote(&dir, "origin", url)?;
         printer.kv("Remote", url);
     }
 

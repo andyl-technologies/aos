@@ -288,16 +288,10 @@
       inherit
         (platformMod)
         mkPlatform
-        cpus
-        kernels
         satisfies
         canRun
-        canBuildOn
         platformIsCompatible
         constraintsCompatible
-        executionTargets
-        resolveTarget
-        mkPlatformFromConstraints
         ;
       platform = platformMod.mkPlatform system;
       inherit
@@ -365,7 +359,6 @@
       # Declaration-derived option extension helpers.
       inherit
         (namespacing)
-        optionSurface
         extensibleSurface
         ;
 

@@ -1,7 +1,7 @@
 [package]
 name = "aos-advisory"
 version = "0.1.0"
-edition = "2024"
+edition.workspace = true
 license.workspace = true
 description = "Dependency advisory inspection, live OSV/GHSA scanning, native-inventory refresh, and release disposition verification"
 
@@ -12,6 +12,7 @@ path = "src/bin/aos-advisory-gate.rs"
 [dependencies]
 anyhow.workspace = true
 aos-cli-ui.workspace = true
+aos-core.workspace = true
 aos-fs.workspace = true
 aos-package-maintenance.workspace = true
 aos-release-format.workspace = true
@@ -30,7 +31,7 @@ toml.workspace = true
 url.workspace = true
 
 [dev-dependencies]
-aos-core.workspace = true
+aos-release-format = { workspace = true, features = ["test-support"] }
 tempfile.workspace = true
 
 [lints.clippy]
