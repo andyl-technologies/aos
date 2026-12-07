@@ -203,8 +203,12 @@ makes it. The [code style guide](code-style.md#documentation) gives the rules.
 - [Formal model](hub/formal-model.md) covers the Lean specification of the
   Hub as a distributed system, the longevity rules it holds every protocol
   to, its platform assumptions, and the conformance vectors.
-- [Formal model: what is proved](hub/formal-model-theorems.md) lists the
-  model's theorems, exits, and counterexamples by area.
+- [Formal model: platform assumptions](hub/formal-model-assumptions.md) lists
+  the platform facts the model takes as given and how an implementation
+  confirms each.
+- [Formal model: what is proved](hub/formal-model-theorems/README.md) lists the
+  model's headline theorems and, on one page per area, every module with its
+  theorems, exits, and counterexamples.
 - [Formal model: conformance](hub/formal-model-conformance/README.md) records where
   the implementation differs from the specification today, as a work list.
 

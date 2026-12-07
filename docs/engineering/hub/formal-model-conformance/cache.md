@@ -7,9 +7,16 @@ the code and the model, not reproduced on a running system.
 
 What the model does not yet prove for this area is listed under
 [Limits](../formal-model.md#limits). `GT` is
-`crates/hub/aos-hub-db/src/db/gc_topology.rs`, `RP` is `crates/hub/aos-hub-db/src/db/retention_prune.rs`, and
-`SCHEMA` is `crates/hub/aos-hub-db/src/db/schema.sql`. The design pages were
-not consulted for this area.
+`crates/hub/aos-hub-db/src/db/gc_topology.rs`, `RP` is `crates/hub/aos-hub-db/src/db/retention_prune.rs`,
+`SCHEMA` is `crates/hub/aos-hub-db/src/db/schema.sql`, and `UH` is
+`crates/hub/aos-hub-service/src/service/operations/caches/uploads_helpers.rs`.
+The design pages were not consulted for this area.
+
+The entries are grouped as the model is: the [pipeline](#pipeline) from
+upload to physical deletion, [replication](#replication) between
+placements, and [multipart uploads](#multipart-uploads).
+
+## Pipeline
 
 ### CACHE-1 Apply and ticket begin: the cache adopts lock-first
 
@@ -20,13 +27,16 @@ not consulted for this area.
   every admitted upload.
 - **Code today.** As [SQL-1](sql.md#sql-1-collection-apply-and-ticket-begin-share-no-backed-exclusion):
   begin takes a no-op lock (`GT:1236`); apply's first statement
-  (`GT:7071-7305`) reads tickets (`GT:7131-7135`) before the epoch
-  compare-and-swap (`GT:7306-7316`).
+  (`GT:7071-7305`) reads tickets (`GT:7131-7135`) and checks the epoch
+  (`GT:7117`) before the epoch compare-and-swap (`GT:7306-7316`). The
+  transactions run at PostgreSQL's default isolation
+  (`crates/hub/aos-hub-db/src/backend/sqlx.rs:804-808`, `871-874`).
 - **Status.** confirmed.
 - **Consequence.** A begin that commits between apply's read and its swap is
   not detected; a narinfo can end up served with its NAR deleted.
-- **Support.** counterexample `skew_serves_narinfo_without_nar`;
-  `lockFirst_exclusive`.
+- **Support.** counterexample `skew_serves_narinfo_without_nar` and
+  `skew_refused`; `lockFirst_exclusive`; `guards_backed`; vector
+  `cache-gc/write-skew-apply-ignores-ticket-weak`.
 - **Kind.** correctness.
 
 ### CACHE-2 Scan and deletion overlap
@@ -36,13 +46,16 @@ not consulted for this area.
   no apply or job claim happens while an inventory builds.
 - **Code today.** Inventory begin checks only active tickets
   (`GT:5551-5596`). Publish refuses while a deletion job is unfinished
-  (`GT:6233-6234`). A stale scan reactivates rows (`GT:6410-6444`). There is
-  no receipt-in-flight condition, and nothing stops a claim or an apply while
-  a scan is staging.
+  (`GT:6233-6234`, `SCHEMA:3431-3433`). A stale scan reactivates rows
+  (`GT:6410-6444`). There is no receipt-in-flight condition, and nothing
+  stops a claim or an apply while a scan is staging.
 - **Status.** confirmed.
 - **Consequence.** A scan that observed an object before its delete landed
   reactivates the row; the catalog then lists an object that is gone.
-- **Support.** counterexample `stale_scan_resurrects`.
+- **Support.** counterexample `stale_scan_resurrects` and
+  `stale_scan_refused`; vectors `cache-inventory/stale-scan-resurrects-weak`,
+  `cache-inventory/stale-scan-strict-refused`, and
+  `cache-inventory/inventory-waits-for-deletion-to-drain`.
 - **Kind.** correctness.
 
 ### CACHE-4 Finished tickets are pruned whether or not an inventory covered them
@@ -53,8 +66,10 @@ not consulted for this area.
 - **Status.** confirmed.
 - **Consequence.** An upload whose ticket was pruned before any inventory
   covered it is accounted for by nothing.
-- **Support.** counterexample `pruned_ticket_orphans_upload`;
-  `Ticket.prunable_not_holds`.
+- **Support.** counterexample `pruned_ticket_orphans_upload` and
+  `prune_uncovered_refused`; `Ticket.prunable_not_holds`; vectors
+  `cache-tickets/prune-uncovered-accepted-weak` and
+  `cache-tickets/prune-uncovered-refused`.
 - **Kind.** correctness.
 
 ### CACHE-7 Running deletion jobs have no owner or lease
@@ -68,8 +83,10 @@ not consulted for this area.
 - **Status.** confirmed.
 - **Consequence.** A job whose worker died stays running and cannot be
   abandoned; see [CO-13](coordination.md#co-13-claimed-rows-without-an-owner-or-a-reclaim-path).
-- **Support.** `deletion_can_drain`, `claim_accepted`; `claimed_can_exit` in
-  `Hub.Job`.
+- **Support.** `deletion_can_drain`, `claim_accepted`, `job_step`,
+  `claimed_receipt`; `claimed_can_exit` in `Hub.Job`; vectors
+  `cache-deletion/crash-after-send-reclaims-same-request` and
+  `cache-deletion/stale-owner-refused-after-takeover`.
 - **Kind.** lifetime.
 
 ### CACHE-8 A NAR job runs once its narinfo jobs are merely terminal
@@ -84,8 +101,10 @@ not consulted for this area.
   rule.
 - **Consequence.** A NAR is deleted while a narinfo that names it is still
   served.
-- **Support.** counterexample `lax_dependency_serves_narinfo_without_nar`;
-  `served_narinfo_has_nar`.
+- **Support.** counterexample `lax_dependency_serves_narinfo_without_nar` and
+  `lax_dependency_refused`; `served_narinfo_has_nar`; vectors
+  `cache-deletion/abandoned-narinfo-lax-dependency-orphans-narinfo` and
+  `cache-gc/shared-nar-waits-for-every-sharer`.
 - **Kind.** correctness.
 
 ### CACHE-13 A registry index advance does not advance the cache epoch
@@ -97,7 +116,8 @@ not consulted for this area.
 - **Status.** confirmed.
 - **Consequence.** A plan computed before the index advance can apply after
   it and collect an object the new index roots.
-- **Support.** `root_change_then_apply_refused`.
+- **Support.** `root_change_then_apply_refused`, `Roots.quiet_active`; vector
+  `cache-gc/root-change-beats-apply`.
 - **Kind.** correctness.
 
 ### CACHE-14 Plan pruning misses child tables
@@ -114,11 +134,15 @@ not consulted for this area.
 
 ### CACHE-18 Deleted bytes are never returned to quota
 
-- **Requires.** Committed quota is the total of a per-location ledger. The
-  step that records a confirmed deletion discharges the location. Abandoned
-  bytes stay charged until the location is found empty, by an inventory or
-  by an operator's write-off; see
+- **Requires.** Committed quota is the total of a per-location ledger. A
+  written ticket charges its location on completion, replacing the previous
+  charge; an unwritten recovery charges nothing. The step that records a
+  confirmed deletion discharges the location. Abandoned bytes stay charged
+  until the location is found empty, by an inventory or by an operator's
+  write-off; see
   [CACHE-26](#cache-26-a-dead-deletion-job-leaves-no-durable-leak-record).
+  Every location with no upload in progress is charged exactly the size of
+  the object stored there.
 - **Code today.** Usage is adjusted at completion (`GT:1987`), abort
   (`GT:2746`), and ticket reap (`GT:2790`) only;
   `succeed_cache_gc_deletion_job` (`GT:7734`) does not touch it.
@@ -126,7 +150,10 @@ not consulted for this area.
 - **Consequence.** Bytes a collection deleted are charged to the organization
   forever.
 - **Support.** `confirmed_deletion_discharges_once`,
-  `unconfirmed_keeps_charge`, `quota_never_exceeded`, `charge_explained`.
+  `unconfirmed_keeps_charge`, `quota_never_exceeded`, `charge_explained`,
+  `charge_exact`, `quota_equation`, `quota_exact`, `succeeded_cleared`;
+  vectors `cache-deletion/confirmed-deletion-returns-quota-once` and
+  `cache-deletion/landed-delete-charged-until-recorded`.
 - **Kind.** lifetime.
 
 ### CACHE-19 A steady stream of uploads starves the inventory
@@ -139,7 +166,10 @@ not consulted for this area.
 - **Status.** confirmed.
 - **Consequence.** Under continuous uploads no inventory ever begins, so
   nothing downstream of it (coverage, marks, collection) proceeds.
-- **Support.** `publish_reachable`, `begin_ignores_inventory`.
+- **Support.** `publish_reachable`, `inventory_begin_reachable`,
+  `begin_ignores_inventory`; vectors
+  `cache-inventory/publish-with-active-ticket-carries-over` and
+  `cache-inventory/late-ticket-covered-by-next-generation`.
 - **Kind.** lifetime.
 
 ### CACHE-22 Nothing orders a dependency's deletion after its referrers
@@ -157,8 +187,8 @@ not consulted for this area.
   stored. If the referrer's deletion is then abandoned, the next inventory
   makes the referrer an active, served path with a missing dependency.
 - **Support.** `dependency_deleted_last`, `served_closure_present`;
-  counterexample `bottom_up_serves_broken_closure`; vector
-  `cache-deletion/dependency-deleted-after-referrer`.
+  counterexample `bottom_up_serves_broken_closure` and `bottom_up_refused`;
+  vector `cache-deletion/dependency-deleted-after-referrer`.
 - **Kind.** correctness.
 
 ### CACHE-23 Apply waits for every ticket in the cache
@@ -171,8 +201,10 @@ not consulted for this area.
 - **Status.** confirmed.
 - **Consequence.** Under a steady stream of uploads no apply is ever
   admitted, so nothing is collected.
-- **Support.** `apply_never_waits_for_tickets`, `collection_can_apply`;
-  vector `cache-gc/apply-skips-ticketed-candidate-and-its-references`.
+- **Support.** `apply_never_waits_for_tickets`, `collection_can_apply`,
+  `unrooted_can_be_reclaimed`; vectors
+  `cache-gc/apply-skips-ticketed-candidate-and-its-references` and
+  `cache-gc/mark-with-active-ticket`.
 - **Kind.** lifetime.
 
 ### CACHE-24 Top-down deletion is not in the job graph
@@ -198,8 +230,10 @@ not consulted for this area.
   an inventory may not begin while a deletion job is unfinished. The edge
   and the cascade are what let deletion drain without an operator.
 - **Support.** `Sched.reach`, `claim_accepted`, `deletion_can_drain`,
-  `inventory_begin_reachable`; vector
-  `cache-deletion/dependency-deleted-after-referrer`.
+  `jobs_can_succeed`, `inventory_begin_reachable`, `keyJobs_cover`,
+  `sweep_cover`, `tombstones_can_be_reaped`; vectors
+  `cache-deletion/dependency-deleted-after-referrer` and
+  `cache-deletion/leaked-archive-retried-by-later-apply-then-reaped`.
 - **Kind.** design change.
 
 ### CACHE-25 Orphan archives are never recorded or reclaimed
@@ -216,8 +250,9 @@ not consulted for this area.
   sharer was reaped while the archive's own deletion was given up, stays
   stored and charged, and marking can never find it.
 - **Support.** `mem_publishOrphans`, `publishOrphans_kept`,
-  `publishOrphans_found`, `ticketed_orphan_kept`, `apply_jobs_condemned`;
-  vectors `cache-inventory/orphan-archive-recorded-until-adopted` and
+  `publishOrphans_found`, `ticketed_orphan_kept`, `apply_jobs_condemned`,
+  `apply_jobs_observed`, `orphans_can_be_reclaimed`; vectors
+  `cache-inventory/orphan-archive-recorded-until-adopted` and
   `cache-deletion/orphan-archives-collected-after-grace`.
 - **Kind.** lifetime.
 
@@ -229,6 +264,9 @@ not consulted for this area.
   location: a publication that observed the location with no ticket on the
   key since, which returns the charge only if it found the location empty,
   or an operator's write-off, which is refused unless the location is empty.
+  Every location an apply marked for deletion then has an unfinished job, a
+  leak record, nothing stored and nothing charged, or an upload on its key,
+  on each placement separately.
 - **Code today.** Reported to have no leak record; no deletion path returns
   quota, as
   [CACHE-18](#cache-18-deleted-bytes-are-never-returned-to-quota).
@@ -237,7 +275,8 @@ not consulted for this area.
   its bytes are charged, and a write-off keyed on the job row alone could
   return the charge of bytes that are still stored.
 - **Support.** `death_writes_leak`, `leak_outlives_job`,
-  `prune_keeps_charges`, `charge_explained`, `write_off_needs_leak`; vector
+  `prune_keeps_charges`, `charge_explained`, `write_off_needs_leak`,
+  `deleting_followed`, `given_up_leaves_leak`; vector
   `cache-deletion/leak-settled-by-write-off-or-inventory`.
 - **Kind.** lifetime.
 
@@ -253,22 +292,46 @@ not consulted for this area.
 - **Consequence.** One upload anywhere in the cache holds back the whole
   collection.
 - **Support.** `apply_spares_ticketed`, `apply_leaves_no_dangling`,
-  `apply_never_waits_for_tickets`, `apply_takes_whole_plan`; vector
+  `apply_never_waits_for_tickets`, `apply_takes_whole_plan`,
+  `apply_spares_held_keys`; vector
   `cache-gc/apply-skips-ticketed-candidate-and-its-references`.
+- **Kind.** design change.
+
+### CACHE-29 The leak table needs one open record per location
+
+- **Requires.** The leak table has one open record per placement and key.
+  The transaction that records a job dead upserts it: a record already open
+  for the location is replaced, with the dying job's reviewed size. The
+  record is what the location is still charged for a deletion that was
+  given up, one number per location, so that a sum over the table counts no
+  location twice. Under the specification the upsert never finds a record
+  to replace, because a location with an open leak record has no unfinished
+  deletion job; the unique key makes an implementation correct without
+  relying on that.
+- **Code today.** Reported to have no leak record, as
+  [CACHE-26](#cache-26-a-dead-deletion-job-leaves-no-durable-leak-record).
+- **Status.** reported.
+- **Consequence.** With two open records for one location, the bytes owed
+  for given-up deletions are counted twice, and the committed counter cannot
+  be checked against stored bytes, open leak records, and deletions in
+  progress.
+- **Support.** `leak_unique`, `leak_excludes_job`, `residual_exact`,
+  `charge_split`, `quota_exact`, `mem_recordLeaks`, `recordLeaks_keeps`;
+  vector `cache-deletion/leak-record-carries-the-residual-charge`.
 - **Kind.** design change.
 
 Smaller items:
 
 | Item | Requires | Code today | Status | Kind |
 | --- | --- | --- | --- | --- |
-| CACHE-3 | A ticket is covered by an inventory attempt that began after it completed, compared by attempt counter. | Compared by wall clock, `finished_at <= created_at` (`GT:6556-6568`): two clocks. | confirmed | correctness |
-| CACHE-5 | A delete is conditional on the upload version (`etag_only_deletes_fresh_upload`). | External and R2 deletes are reported to require a provider version and a strong ETag (`GT:10003-10006`); other backends fall back to ETag, hash, and size (`crates/hub/aos-hub-service/src/surface_write.rs:50-59`). See [EFF-5](effects.md#eff-5-read-compare-delete-is-safe-only-under-the-keys-guard). | reported | correctness |
-| CACHE-6 | Mark completion compares the epoch its roots were read at; a mark with coverage errors stamps nothing (`live_root_query_collects_rooted`). | Reported to mark against the live root query. | reported | correctness |
-| CACHE-9 | A narinfo ticket is admitted only if its NAR is stored on the placement and not being deleted (`served_narinfo_has_nar`). | Whether the code checks this was not established. | reported | correctness |
-| CACHE-10 | Ticket begin is refused for a key with an unfinished deletion job or a delete request in flight. | Whether the code checks this was not established. | reported | correctness |
+| CACHE-3 | A ticket is covered by an inventory attempt that began after it completed, compared by attempt counter (`Stamped.reach`). | Compared by wall clock, `finished_at <= created_at` (`GT:6556-6568`): two clocks. | confirmed | correctness |
+| CACHE-5 | A delete is conditional on the upload version (`etag_only_deletes_fresh_upload`, `exact_identity_spares_fresh_upload`). | External and R2 deletes are reported to require a provider version and a strong ETag (`crates/hub/aos-hub-native/src/storage_work/external_delete.rs`, `GT:10003-10006`); other backends fall back to ETag, hash, and size (`crates/hub/aos-hub-service/src/surface_write.rs:50-59`). See [EFF-5](effects.md#eff-5-read-compare-delete-is-safe-only-under-the-keys-guard). | reported | correctness |
+| CACHE-6 | Mark completion compares the epoch its roots were read at; a mark with coverage errors may complete but stamps nothing and supports no plan or apply (`live_root_query_collects_rooted`, `tombstoned_root_blocks_apply`). | Reported to mark against the live root query. | reported | correctness |
+| CACHE-9 | A narinfo ticket is admitted only if its NAR is stored on the placement and not being deleted, and the ticket guards its own key and the NAR it names (`served_narinfo_has_nar`). | Whether the code checks this was not established. | reported | correctness |
+| CACHE-10 | Ticket begin is refused for a key, and for a narinfo's NAR key, with an unfinished deletion job or a delete request in flight. | Whether the code checks this was not established. | reported | correctness |
 | CACHE-11 | Collection is top-down: a plan is refused if an active object outside the plan refers to a candidate, and an apply tombstones only a set closed in the same sense (`apply_leaves_no_dangling`). | Whether the code checks this was not established. | reported | correctness |
 | CACHE-12 | A retention refresh holds a lease and is reaped on expiry (`Roots.crashed_refresh_can_be_reaped`). | No lease, owner, or expiry column (`SCHEMA:2122-2160`). | confirmed | lifetime |
-| CACHE-15 | Publication computes the catalog from staged observations plus covered tickets; the scanner supplies no object list. | Reported scanner-supplied. | reported | correctness |
+| CACHE-15 | Publication computes the catalog from staged observations plus covered tickets; the scanner supplies no object list (`discovered_catalogued`). | Reported scanner-supplied. | reported | correctness |
 | CACHE-16 | A root on a tombstoned object is accepted, revives nothing, and makes every later mark unclean until the path is republished or the root removed (`tombstoned_root_blocks_apply`). This stalls collection for the whole cache. | Unspecified. | reported | design change |
 | CACHE-17 | Reclaimed and leaked bytes are sums over job rows (`counted_at_most_once`). | Reported to be counters. | reported | design change |
 | CACHE-20 | A narinfo ticket is admitted only if its NAR and the narinfo of every other store path it refers to are stored on the placement and not being deleted, and the ticket guards all of those keys. A dependency that is only ticketed does not count: bytes first (`begin_checks_references`, `served_closure_present`). | Whether the code checks this was not established. | reported | correctness |
@@ -276,7 +339,298 @@ Smaller items:
 | CACHE-28 | A plan lists its candidates referrers first and is refused otherwise; closure from above is checked at plan time only, and the apply computes its own closed set (`referrersFirst_iff`, `applicable_closed`, `byRank_referrersFirst`). | Whether the code checks this was not established. | reported | design change |
 
 The cache constants in `Hub.Cache.Timing.standard` were read from the code
-(confirmed): inventory lease 900 s and heartbeat 300 s, unreferenced grace 7
-days, tombstone retention 30 days, plan lifetime 900 s, presign lifetime
-300 s with a 60 s grace, ticket lifetime 360 s, and prune horizons of 14 and
-30 days.
+(confirmed): inventory lease 900 s and heartbeat 300 s, cleanup page 128,
+unreferenced grace 7 days, tombstone retention 30 days, deletion retry delays
+from 60 s to 3600 s with at most 10 attempts, plan lifetime 900 s, presign
+lifetime 300 s with a 60 s grace, ticket lifetime 360 s, and prune horizons
+of 14 and 30 days.
+
+## Replication
+
+For this group the definition of the `CopyObject` storage-work operation
+(`crates/hub/aos-hub-db/src/storage_work.rs:282-300`: source placement and
+resource version, path, expected size, expected ETag) and the header of
+`crates/hub/aos-hub-db/src/storage_authority/external_object/copy.rs:1-22`
+(the retained original of a placement copy: source object version, tag,
+bytes, optional guard stamp) were opened and read. Nothing else in the copy
+code was read, so every entry below is **reported**: what the specification
+requires is known, and whether the code differs is not.
+
+One decision of the specification already matches what was read: a transfer
+compares the source with the identity the inventory reviewed, and the
+operation carries an expected tag and size the worker must observe. The
+model proves the comparison cannot fail while the Hub is the only writer
+(`source_unchanged`, `transfer_enabled`); it is kept as a guard against a
+foreign writer.
+
+### CACHE-31 A placement copy is not known to hold a write ticket on its destination
+
+- **Requires.** A copy is an upload under a write ticket on the destination:
+  beginning a copy is a ticket begin on the destination key plus a copy
+  row, the transfer is the upload under that ticket, and completion,
+  recovery, and abort are the ticket's own. Repair of a placement that lost
+  an object is the same copy; there is no separate repair path.
+- **Code today.** A copy is a storage-work operation with an expected source
+  tag and size (`crates/hub/aos-hub-db/src/storage_work.rs:282-300`).
+  Whether it takes a row in `cache_write_tickets`, or any equivalent fence
+  on the destination key, was not established.
+- **Status.** reported. The operation's definition was read; the fence was
+  not looked for.
+- **Consequence.** Without the ticket nothing excludes collection from a key
+  being copied: a deletion job for the destination key can be created or
+  can land while the copy writes it, and none of the pipeline's guarantees
+  is known to hold of the copied bytes.
+- **Support.** `cache_reachable`, `copy_never_breaks_closure`,
+  `copy_within_quota`, `copy_ticket_fences`, `object_can_be_repaired`;
+  vectors `cache-replication/copy-crash-after-transfer-recovered`,
+  `cache-replication/copy-aborted-then-retried`, and
+  `cache-replication/repair-after-landed-deletion-and-revival`.
+- **Kind.** correctness.
+
+### CACHE-32 The order of a placement copy's objects is not established
+
+- **Requires.** A copied narinfo is admitted only after its archive and the
+  narinfo of every store path it refers to are stored on the destination and
+  not being deleted. A store path is therefore copied archive first and
+  references first.
+- **Code today.** The ordering of a placement copy's objects was not
+  established.
+- **Status.** reported.
+- **Consequence.** A reader of the destination is told of an archive, or of
+  a reference, that the destination cannot serve.
+- **Support.** counterexample `bare_copy_serves_narinfo_without_nar` and
+  `bare_copy_refused`; `copy_never_breaks_closure`,
+  `closure_can_be_repaired`; vectors
+  `cache-replication/narinfo-before-archive-refused`,
+  `cache-replication/narinfo-before-archive-weak`, and
+  `cache-replication/closure-of-two-paths-repaired-onto-third-placement`.
+- **Kind.** correctness.
+
+### CACHE-33 A copy is not known to reserve or be charged quota
+
+- **Requires.** The destination ticket reserves the source object's size,
+  and completion charges the destination location. Quota is charged per
+  location, as in the pipeline: bytes on a second placement are bytes
+  stored.
+- **Code today.** Not established. A deployment that bills per logical
+  object and not per placement needs a different ledger from the one the
+  model specifies.
+- **Status.** reported.
+- **Consequence.** Replicated bytes are stored outside the quota, and the
+  committed counter does not equal what the locations hold.
+- **Support.** `copy_within_quota`, `quota_exact`; vector
+  `cache-replication/copy-over-quota-refused`.
+- **Kind.** design change.
+
+### CACHE-34 A copy's source is not read from the inventory's verdict
+
+- **Requires.** A copy begins only when the source's presence row is
+  `present` and no ticket may have changed the key since, so the copy has a
+  reviewed identity to compare. Two copies of one key therefore wait for an
+  inventory between them: one writer per key until covered.
+- **Code today.** The operation freezes a listed source tag and size
+  (`crates/hub/aos-hub-db/src/storage_work.rs:282-300`). What it requires of
+  pending writers of the key was not established.
+- **Status.** reported. The frozen tag and size were read; the condition on
+  pending writers was not looked for.
+- **Consequence.** A copy can start from a source an upload is still
+  changing, and the destination then holds content no inventory reviewed.
+- **Support.** `transferred_is_source`, `source_unchanged`,
+  `copy_can_complete`; vectors `cache-replication/copy-begin-refusals` and
+  `cache-replication/three-placements-fan-out`.
+- **Kind.** design change.
+
+### CACHE-35 A client upload under a copy's ticket is not known to be refused
+
+- **Requires.** An upload under a ticket that has a copy row is refused: no
+  client holds a capability to write under a copy's ticket.
+- **Code today.** Not established.
+- **Status.** reported.
+- **Consequence.** The destination can end up holding bytes that are not the
+  source's under a ticket recorded as a copy.
+- **Support.** `transferred_is_source`; vector
+  `cache-replication/copy-ticket-takes-no-client-upload`.
+- **Kind.** correctness.
+
+### CACHE-36 The lifetime of a copy's record is not tied to its ticket
+
+- **Requires.** The copy row lives exactly as long as its ticket is active:
+  the transaction that takes the ticket out of `active` deletes the row.
+- **Code today.** The copy's original is retained
+  (`crates/hub/aos-hub-db/src/storage_authority/external_object/copy.rs:1-22`).
+  How long it is kept was not established.
+- **Status.** reported. The header was read; the record's lifetime was not.
+- **Consequence.** A row that outlives its ticket could attach to a later
+  ticket that reuses the identity after pruning.
+- **Support.** `copies_can_end`, `Inv.reach` in
+  `Hub.Cache.ReplicateInvariant`; vector
+  `cache-replication/copy-aborted-then-retried`.
+- **Kind.** lifetime.
+
+### CACHE-37 Completeness marks are not known to be dropped with the object
+
+- **Requires.** A placement is marked complete for a store path only when
+  the path is an active object, its narinfo's presence row on that placement
+  is `present`, and no ticket may have changed it. Every pipeline
+  transaction removes the marks it invalidates: the path is not
+  active, or its narinfo is recorded missing on that placement. One mark
+  per store path is enough because a narinfo is stored only beside its
+  whole closure.
+- **Code today.** How a placement is recorded as complete for a store path
+  was not established.
+- **Status.** reported.
+- **Consequence.** A placement stays marked complete for a store path it no
+  longer holds, and a reader routed by the mark is sent to a placement that
+  cannot serve the path.
+- **Support.** `complete_holds_closure`, `mark_dropped_with_object`;
+  counterexample `kept_mark_outlives_narinfo` and `strict_drops_mark`;
+  vectors `cache-replication/mark-only-when-present-and-clean`,
+  `cache-replication/mark-dropped-at-tombstone`, and
+  `cache-replication/mark-kept-across-revival-weak`.
+- **Kind.** correctness.
+
+## Multipart uploads
+
+### CACHE-38 The cache has no multipart upload row
+
+- **Requires.** A multipart upload to the cache is journaled by a
+  cache-side upload row beside its write ticket. The row records the
+  provider session, the declared parts, and the create and complete
+  requests in flight. The ticket is the pipeline's ticket, and its
+  completion, recovery, and abort are refused until the row is settled
+  (completed or aborted with no session) or given up with a part-leak
+  record. Ticket expiry only makes recovery eligible. A ticket identity is
+  not reused while its upload row exists. The table and column names in the
+  model's guard table are proposed names.
+- **Code today.** The multipart tables belong to registry publications
+  (`SCHEMA:4042-4066`, `registry_publication_multipart_uploads`;
+  `SCHEMA:4773-4782`, parts; `SCHEMA:4784-4795`, backends). The cache upload
+  path has `upload_kind IN ('single','multipart','presigned')`
+  (`SCHEMA:3178`) and no cache multipart row.
+- **Status.** confirmed.
+- **Consequence.** A provider session's parts are bytes stored for the
+  organization that no cache row names. If the ticket expires and is
+  recovered while the session exists, the parts stay stored with nothing
+  reserved and nothing on record.
+- **Support.** `session_covered`, `stored_le`, `stored_within_quota`,
+  `unsettled_refuses_release`, `released_of_settled`, `upload_can_settle`;
+  counterexample `expired_release_strands_parts` and
+  `expired_release_refused`; vectors `cache-multipart/accepted-path`,
+  `cache-multipart/expired-ticket-held-until-settled`, and
+  `cache-multipart/relaxed-expired-release-strands-parts`.
+- **Kind.** lifetime.
+
+### CACHE-39 A lost create reply leaves an upload that cannot be aborted
+
+- **Requires.** An upload whose create reply was lost is settled, not
+  refused: wait until the create request cannot land, abort whatever
+  session exists, and confirm the abort only once no session can appear.
+- **Code today.** Abort is allowed only in `active` or `completing` and is
+  refused with "backend creation is unresolved" when fewer backends are
+  recorded than required (`UH:276-372`, at `UH:293` and `UH:323-328`).
+- **Status.** confirmed.
+- **Consequence.** A lost create reply leaves an upload that holds its
+  resources and that no step can abort.
+- **Support.** `upload_can_settle`, `settled_can_prune`; counterexample
+  `early_confirm_leaves_session` and `early_confirm_refused`; vectors
+  `cache-multipart/lost-create-reply-settled-by-abort` and
+  `cache-multipart/relaxed-early-confirm-leaves-session`.
+- **Kind.** lifetime.
+
+### CACHE-40 An abort that may have raced a completion is refused
+
+- **Requires.** The race between an abort and a completion is decided by the
+  ticket. If the completion landed, the object is written under the
+  still-active ticket and is charged when the ticket is completed or
+  recovered. If it did not, the completion finds no session. A completion
+  consumes its session and its request, so it writes at most once, and a
+  lost completion reply is resolved by observing the written ticket, with no
+  second write.
+- **Code today.** An abort outcome of `PossiblyCompleted` is refused
+  (`UH:355-359`; `crates/hub/aos-hub-model/src/storage.rs:71`).
+- **Status.** confirmed.
+- **Consequence.** An upload whose abort raced a completion stays
+  unresolved: neither aborted nor recorded as completed.
+- **Support.** `completeLand_consumes`, `completeLand_once`,
+  `written_refuses_completeLand`, `completed_after_land`,
+  `upload_can_settle`; counterexample `unconsumed_completion_writes_twice`
+  and `unconsumed_completion_refused`; vectors
+  `cache-multipart/abort-races-completion-completion-first`,
+  `cache-multipart/abort-races-completion-abort-first`, and
+  `cache-multipart/lost-complete-reply-retried`.
+- **Kind.** lifetime.
+
+### CACHE-41 An abort that cannot be confirmed is not held against the quota
+
+- **Requires.** The quota is enforced in one place, the pipeline. Its state
+  has a counter of held bytes: bytes of provider uploads whose abort could
+  not be confirmed. Giving an upload up holds the row's size, writes a
+  part-leak record, and recovers the ticket, and is refused unless reserved
+  plus committed plus held bytes plus the row's size fits the quota. It also
+  requires both requests closed, so nothing lands under the released
+  ticket. Every admission counts held bytes. Settling the record, once the
+  session is observed gone, returns them. Held bytes change by no other
+  step.
+- **Code today.** Not in the code: there is no cache multipart row
+  ([CACHE-38](#cache-38-the-cache-has-no-multipart-upload-row)), and no
+  held-bytes counter was looked for.
+- **Status.** reported.
+- **Consequence.** Parts of an upload whose abort the provider never
+  confirmed are stored and counted by nothing, so admissions can take the
+  organization past its quota in stored bytes.
+- **Support.** `accounted`, `stored_within_quota`, `leak_can_settle`,
+  `held_same`, `spend_le`, `quota_never_exceeded`; vectors
+  `cache-multipart/give-up-leak-then-settle`,
+  `cache-multipart/give-up-needs-headroom`, and
+  `cache-tickets/held-bytes-fill-quota`.
+- **Kind.** design change.
+
+### CACHE-42 Closing a create or complete request is not a clock guard
+
+- **Requires.** The upload row records when the signatures of its create
+  and complete requests expire: the dispatch reading plus the request
+  lifetime. Closing either request carries the closer's own reading and is
+  refused until that reading is at least the expiry plus the skew bound.
+  The Hub never re-sends either request under another signature. Recording
+  a completion does not close the complete request, so a completed row is
+  pruned only after that request's signature has expired.
+- **Code today.** Not in the code. Whether signed complete requests carry
+  an expiry the provider enforces was not established.
+- **Status.** reported.
+- **Consequence.** A request closed early can still land: a create leaves a
+  session no row will abort, and a completion writes an object under a
+  ticket already released.
+- **Support.** `early_confirm_leaves_session`, `early_confirm_refused`,
+  `settled_can_prune`, `Timing.standard_valid`; vectors
+  `cache-multipart/lost-create-reply-settled-by-abort` and
+  `cache-multipart/abort-races-completion-abort-first`.
+- **Kind.** design change.
+
+### CACHE-43 Declared parts are not bounded by the ticket's reservation
+
+- **Requires.** A part is declared, with its size and digest, before its
+  URL is issued, and the declared sizes of an upload are bounded by the
+  ticket's reservation at issue. The reservation therefore covers the whole
+  session with no quota operation per part. A completion is accepted only
+  when the session holds exactly the declared parts.
+- **Code today.** Not in the code, as
+  [CACHE-38](#cache-38-the-cache-has-no-multipart-upload-row).
+- **Status.** reported.
+- **Consequence.** A session can hold more bytes than its ticket reserved,
+  or a completion can assemble an object from a part that was never
+  declared.
+- **Support.** `session_covered`, `stored_le`, `ready_can_complete`;
+  counterexample `unbound_digest_stores_undeclared`,
+  `unbound_digest_completes`, and `unbound_digest_refused`; vectors
+  `cache-multipart/refusals-begin-and-parts`,
+  `cache-multipart/wrong-digest-part`, and
+  `cache-multipart/relaxed-unbound-digest-completes`.
+- **Kind.** design change.
+
+The multipart lifetimes in `Hub.Cache.Multipart.Timing.standard` were read
+from the registry publication constants (confirmed): upload lifetime
+86400 s (`REGISTRY_PUBLICATION_UPLOAD_TTL_SECS`,
+`crates/hub/aos-hub-service/src/service.rs:1251`) and signed-request
+lifetime 3600 s (`INTERNAL_UPLOAD_AUTH_TTL_SECS`, `service.rs:136`). The
+part-count limit of 10000 (`service.rs:1252`) and the part claim time of
+300 s (`service.rs:1253`) are not modelled.
