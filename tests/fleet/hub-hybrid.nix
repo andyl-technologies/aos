@@ -847,6 +847,7 @@
       ++ lib.optionals externalDirect [
         pkgs.openssl
         s3PublicTrust
+        pkgs.aos-hub.src
         workerDist.src
         alternateRevision.source
         alternateRevision.distribution
@@ -880,6 +881,7 @@
         sqlObserver
       ]
       ++ lib.optional (nativeBodyObservationTools != null) nativeBodyObservationTools
+      ++ lib.optional (runtimeSource != null) runtimeSource
       ++ lib.optionals packMemoryEnabled [packMemoryModules packMemoryExporter packMemorySourceDescriptor]
     );
   };
