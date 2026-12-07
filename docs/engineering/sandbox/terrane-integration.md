@@ -43,18 +43,42 @@ on the host side inside `aos-sandboxd` and `aos-sbx-bind`:
   sandbox's project quota) and prune obsolete commit directories automatically
   on refresh, detach, and stop.
 
-## Unified local `/nix/store` and in-sandbox builds
+## Unified local `/nix/store`, guest `systemd` PID 1, and in-sandbox `nix-daemon`
 
-Every sandbox uses one unified, self-contained Nix store model — there is no
-host `nix-daemon` proxy (`aos-sbx-nixproxy` is retired) and no `--store` mode
-switching:
+Every sandbox uses one unified, self-contained Nix store model and boots guest
+`systemd` as PID 1 — there is no host `nix-daemon` proxy (`aos-sbx-nixproxy` is
+retired) and no `--store` mode switching:
 
-- `aos-sbx-store` mounts a writable, XFS-quota-charged `/nix/store` and
-  `/nix/var` directly inside the sandbox, bind-mounts registered read-only
-  closure dependencies into `/nix/store/<hash>-<name>` with `MS_SHARED` live
-  propagation, seeds the sandbox-local Nix SQLite database from the lower
-  closure, and **never binds the host `nix-daemon` socket** (proved
-  unconditionally in `Sandbox.Unit.argv_no_host_nix_daemon`).
+- **Static seccomp trampoline + guest `systemd` PID 1.** `aos-sbx-init`
+  (statically linked with `allowedReferences = []`) installs the 3-rule BPF
+  seccomp filter first, forks its `exec.sock` (FD 3) command/PTY agent into
+  `/sys/fs/cgroup/aos-agent.scope` (preventing cgroupv2 `EBUSY` on root
+  `cgroup.subtree_control`), closes FD 3, and `execve`s `/lib/systemd/systemd`
+  as PID 1. `systemd-nspawn` runs with `--notify-ready=yes` (host `Type=notify`
+  waits until guest `multi-user.target` is ready) and
+  `--kill-signal=SIGRTMIN+3` (clean guest `poweroff.target` on `stop`).
+- **Multi-user guest services and in-sandbox `nix-daemon`.** The default base
+  image (`pkgs.aos-sandbox-base-image`) ships `root`, `sandbox` (UID 1000),
+  `systemd-journal`, `nixbld1..32` (UIDs 30001..30032, group `nixbld` GID
+  30000), and `nobody`, alongside `systemd-journald` and socket-activated
+  `nix-daemon.socket` / `nix-daemon.service`. `nix-daemon.service` runs under
+  `PrivateMounts=yes` via `aos-sandbox-nix-daemon`, which unmounts container
+  `/proc/*` submounts only inside its private mount namespace and launches
+  `nix-daemon` inside an identity-mapped (`0..65535`) child user namespace so
+  per-derivation `sandbox = true` builds (`sandbox-fallback = false`,
+  `build-users-group = nixbld`) can mount isolated per-build `procfs` and
+  configure loopback inside their own nested build namespaces while keeping
+  outer sandbox `/proc` masks intact, `CAP_NET_ADMIN` absent on the sandbox's
+  outer network namespace, and all seccomp rules (`NETLINK_NETFILTER` blocked)
+  enforced.
+- **Writable XFS-quota `/nix/store` + live closure propagation.**
+  `aos-sbx-store` mounts a writable, XFS-quota-charged `/nix/store` staging
+  directory (`/run/aos-sandbox/<id>/store`, owned by container `0:30000` mode
+  `1775`, slave-bound into the container via `--bind=...:/nix/store`), mounts
+  registered read-only closure dependencies and base-image closures
+  (`/etc/aos-sandbox-roots`) underneath it with `MS_SHARED` live propagation,
+  seeds `/nix/var/nix/db/db.sqlite`, and **never binds the host `nix-daemon`
+  socket** (proved unconditionally in `Sandbox.Unit.argv_no_host_nix_daemon`).
 - All in-sandbox builds execute inside the sandbox's own cgroup (`MemoryMax`,
   `CPUQuota`, `TasksMax`), XFS project quota (`maxDisk`), and network namespace
   (`nftables` egress rules, including Fixed-Output Derivations). Nothing a

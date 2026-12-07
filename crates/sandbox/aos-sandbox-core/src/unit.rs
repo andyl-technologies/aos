@@ -75,6 +75,8 @@ pub fn argv(host: &UnitHost, spec: &Spec) -> Vec<String> {
         format!("--system-call-filter=~{}", DENIED_SYSCALLS.join(" ")),
         format!("--restrict-address-families={}", FAMILIES.join(" ")),
         "--quiet".to_string(),
+        "--notify-ready=yes".to_string(),
+        "--kill-signal=SIGRTMIN+3".to_string(),
         "--console=pipe".to_string(),
         format!("--directory={}", Runtime::Root.path(host.id)),
         format!("--machine=aos-sandbox-{}", host.id),

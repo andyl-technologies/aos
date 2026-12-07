@@ -1,42 +1,43 @@
-##! aos-sandbox-base-image — Minimal self-contained EROFS rootfs image for AOS local sandboxes.
+##! aos-sandbox-base-image — EROFS rootfs image for AOS local sandboxes with
+##! guest systemd PID 1, multi-user accounts, and in-sandbox nix-daemon.
 ##!
-##! Produces a single immutable EROFS image file directly at `$out` so its path
-##! satisfies `Spec.validStorePath` (`["", "nix", "store", name]`). Every ELF
-##! executable inside the image is patched to load its shared libraries from
-##! `/lib64` inside the image, allowing closure-mode sandboxes to boot cleanly
-##! with an empty `/nix/store`.
+##! Produces a single uncompressed EROFS image file directly at `$out` so its
+##! path satisfies `Spec.validStorePath` (`["", "nix", "store", name]`). The
+##! image declares its required `/nix/store` runtime closures in
+##! `/etc/aos-sandbox-roots` (systemd, nix, bash, coreutils, grep, sed,
+##! findutils, util-linux). Leaving the EROFS image uncompressed lets Nix track
+##! those store references natively, while `aos-sbx-store` bind-mounts their
+##! read-only closures into each sandbox's local `/nix/store` and seeds the
+##! sandbox-local SQLite Nix DB before guest systemd boots.
 {
-  lib,
-  stdenv,
   mkDerivation,
   bash,
-  binutils,
   coreutils,
   erofs-utils,
   findutils,
-  gcc-libs,
-  glibc,
   grep,
-  patchelf,
-  remove-references-to,
+  nix,
   sed,
+  systemd,
+  util-linux,
 }: let
-  version = "0.1.0";
-  ldSoName =
-    if stdenv.hostPlatform.isAarch64
-    then "ld-linux-aarch64.so.1"
-    else "ld-linux-x86-64.so.2";
-  libDirName =
-    if stdenv.hostPlatform.isAarch64
-    then "lib"
-    else "lib64";
+  version = "0.2.0";
+  baseRoots = [
+    systemd
+    nix
+    bash
+    coreutils
+    grep
+    sed
+    findutils
+    util-linux
+  ];
 in
   mkDerivation {
     pname = "aos-sandbox-base-image";
     inherit version;
     src = null;
     dontPatchELF = true;
-    allowedReferences = [];
     platformSupport = {
       build = [
         {
@@ -56,205 +57,418 @@ in
     };
     buildDeps = [
       bash
-      binutils
       coreutils
       erofs-utils
-      findutils
-      grep
-      patchelf
-      remove-references-to
-      sed
     ];
-    runtimeDeps = [];
+    runtimeDeps = baseRoots;
     phases = [
       {
         name = "install";
         script = ''
-                    set -eu
-                    root="$TMPDIR/rootfs"
-                    mkdir -p \
-                      "$root/bin" \
-                      "$root/usr/bin" \
-                      "$root/lib" \
-                      "$root/lib64" \
-                      "$root/etc" \
-                      "$root/dev" \
-                      "$root/proc" \
-                      "$root/sys" \
-                      "$root/run" \
-                      "$root/tmp" \
-                      "$root/var/tmp" \
-                      "$root/work" \
-                      "$root/nix/store" \
-                      "$root/root" \
-                      "$root/home/sandbox"
-                    chmod 1777 "$root/tmp" "$root/var/tmp"
+          set -eu
+          root="$TMPDIR/rootfs"
+          mkdir -p \
+            "$root/usr/bin" \
+            "$root/usr/local/bin" \
+            "$root/usr/lib/systemd" \
+            "$root/etc/nix" \
+            "$root/etc/systemd/system-generators" \
+            "$root/etc/systemd/system/sysinit.target.wants" \
+            "$root/etc/systemd/system/sockets.target.wants" \
+            "$root/etc/systemd/system/multi-user.target.wants" \
+            "$root/dev" \
+            "$root/proc" \
+            "$root/sys" \
+            "$root/run" \
+            "$root/tmp" \
+            "$root/var/tmp" \
+            "$root/var/empty" \
+            "$root/work" \
+            "$root/nix/store" \
+            "$root/nix/var/nix/daemon-socket" \
+            "$root/nix/var/nix/builds" \
+            "$root/root" \
+            "$root/home/sandbox"
+          chmod 1777 "$root/tmp" "$root/var/tmp"
+          chmod 0555 "$root/var/empty"
 
-                    # Copy minimal POSIX userland binaries into /bin.
-                    cp -L ${bash}/bin/bash "$root/bin/bash"
-                    ln -s bash "$root/bin/sh"
+          # Merged-usr layout matching systemd's default service PATH and zero taint.
+          ln -s usr/bin "$root/bin"
+          ln -s usr/bin "$root/sbin"
+          ln -s bin "$root/usr/sbin"
+          ln -s usr/lib "$root/lib"
+          ln -s ../run "$root/var/run"
 
-                    for tool_dir in ${coreutils}/bin ${grep}/bin ${sed}/bin ${findutils}/bin; do
-                      for bin in "$tool_dir"/*; do
-                        [ -e "$bin" ] || continue
-                        name="$(basename "$bin")"
-                        [ -e "$root/bin/$name" ] && continue
-                        if [ -L "$bin" ]; then
-                          target="$(readlink "$bin")"
-                          # Preserve relative intra-directory symlinks (e.g. multicall coreutils)
-                          # instead of duplicating the target binary 100 times.
-                          case "$target" in
-                            */*) cp -L "$bin" "$root/bin/$name" ;;
-                            *) ln -s "$target" "$root/bin/$name" ;;
-                          esac
-                        elif [ -f "$bin" ]; then
-                          cp -L "$bin" "$root/bin/$name"
-                        fi
-                      done
-                    done
+          # Declare base-image store closures mounted read-only by `aos-sbx-store`.
+          cat > "$root/etc/aos-sandbox-roots" << 'EOF'
+          ${systemd}
+          ${nix}
+          ${bash}
+          ${coreutils}
+          ${grep}
+          ${sed}
+          ${findutils}
+          ${util-linux}
+          EOF
 
-                    # Expose /usr/bin/env -> /bin/env for scripts using standard paths.
-                    if [ -e "$root/bin/env" ]; then
-                      ln -s /bin/env "$root/usr/bin/env"
-                    fi
+          # Wire guest systemd as `/usr/lib/systemd/systemd` (`/lib/systemd/systemd`) and `/sbin/init`.
+          ln -s "${systemd}/lib/systemd/systemd" "$root/usr/lib/systemd/systemd"
+          ln -s /lib/systemd/systemd "$root/usr/bin/init"
 
-                    # Collect all shared library dependencies from /bin executables into /${libDirName}.
-                    cp -L "${glibc}/lib/${ldSoName}" "$root/${libDirName}/${ldSoName}"
-                    chmod 0755 "$root/${libDirName}/${ldSoName}"
+          # Symlink core POSIX userland, systemd CLI, and Nix CLI into `/usr/bin` (`/bin`).
+          ln -s "${bash}/bin/bash" "$root/usr/bin/bash"
+          ln -s bash "$root/usr/bin/sh"
 
-                    lib_search_dirs="${glibc}/lib ${gcc-libs}/lib"
-                    for pkg in ${bash} ${coreutils} ${grep} ${sed} ${findutils}; do
-                      for rpath_dir in $(find "$pkg" -maxdepth 2 -type d -name lib 2>/dev/null || true); do
-                        lib_search_dirs="$lib_search_dirs $rpath_dir"
-                      done
-                    done
+          for tool_dir in \
+            "${coreutils}/bin" \
+            "${grep}/bin" \
+            "${sed}/bin" \
+            "${findutils}/bin" \
+            "${util-linux}/bin" \
+            "${systemd}/bin" \
+            "${nix}/bin"
+          do
+            for bin in "$tool_dir"/*; do
+              [ -e "$bin" ] || continue
+              name="$(basename "$bin")"
+              [ -e "$root/usr/bin/$name" ] && continue
+              ln -s "$bin" "$root/usr/bin/$name"
+            done
+          done
 
-                    # Record all Nix store directories referenced by copied ELF files so
-                    # remove-references-to scrubs every compiled-in store path cleanly.
-                    refs_file="$TMPDIR/store-refs.txt"
-                    : > "$refs_file"
-                    for pkg in ${bash} ${coreutils} ${grep} ${sed} ${findutils} ${glibc} ${gcc-libs}; do
-                      printf '%s\n' "$pkg" >> "$refs_file"
-                    done
-
-                    # Iteratively resolve NEEDED libraries (including transitive store rpaths).
-                    copy_needed_libs() {
-                      elf="$1"
-                      rpaths="$(readelf -d "$elf" 2>/dev/null | sed -n 's/.*(\(RPATH\|RUNPATH\)).*\[\(.*\)\]/\2/p' | tr ':' ' ' || true)"
-                      for rp in $rpaths; do
-                        case "$rp" in
-                          /nix/store/*)
-                            printf '%s\n' "$(printf '%s\n' "$rp" | cut -d/ -f1-4)" >> "$refs_file"
-                            ;;
-                        esac
-                      done
-                      needed="$(readelf -d "$elf" 2>/dev/null | sed -n 's/.*(NEEDED).*Shared library: \[\(.*\)\]/\1/p' || true)"
-                      for soname in $needed; do
-                        [ -e "$root/${libDirName}/$soname" ] && continue
-                        found=""
-                        for dir in $rpaths $lib_search_dirs; do
-                          if [ -f "$dir/$soname" ]; then
-                            found="$dir/$soname"
-                            break
-                          fi
-                        done
-                        if [ -n "$found" ]; then
-                          cp -L "$found" "$root/${libDirName}/$soname"
-                          chmod 0755 "$root/${libDirName}/$soname"
-                          case "$found" in
-                            /nix/store/*)
-                              printf '%s\n' "$(printf '%s\n' "$found" | cut -d/ -f1-4)" >> "$refs_file"
-                              ;;
-                          esac
-                        fi
-                      done
-                    }
-
-                    # Three passes resolve transitive shared library dependencies cleanly.
-                    for pass in 1 2 3; do
-                      for f in "$root/bin"/* "$root/${libDirName}"/*.so*; do
-                        [ -f "$f" ] && [ ! -L "$f" ] || continue
-                        if readelf -h "$f" >/dev/null 2>&1; then
-                          copy_needed_libs "$f"
-                        fi
-                      done
-                    done
-
-                    # Ensure standard nss_files library is present for /etc/passwd lookups.
-                    if [ -f "${glibc}/lib/libnss_files.so.2" ]; then
-                      cp -L "${glibc}/lib/libnss_files.so.2" "$root/${libDirName}/libnss_files.so.2"
-                      chmod 0755 "$root/${libDirName}/libnss_files.so.2"
-                    fi
-
-                    # Also capture any remaining /nix/store/<hash>-<name> string references
-                    # embedded in the binaries (e.g. locale or terminfo paths).
-                    for f in "$root/bin"/* "$root/${libDirName}"/*.so*; do
-                      [ -f "$f" ] && [ ! -L "$f" ] || continue
-                      grep -aoE '/nix/store/[a-z0-9]{32}-[A-Za-z0-9._+-]+' "$f" 2>/dev/null >> "$refs_file" || true
-                    done
-                    ref_args=""
-                    for ref in $(sort -u "$refs_file"); do
-                      ref_args="$ref_args -t $ref"
-                    done
-
-                    # Patch every ELF binary and shared library to use in-image /${libDirName},
-                    # strip debug symbols, and scrub compiled-in Nix store path strings so
-                    # the EROFS image is completely self-contained.
-                    for f in "$root/bin"/*; do
-                      [ -f "$f" ] && [ ! -L "$f" ] || continue
-                      chmod u+w "$f"
-                      if readelf -l "$f" 2>/dev/null | grep -q INTERP; then
-                        patchelf --set-interpreter "/${libDirName}/${ldSoName}" --set-rpath "/${libDirName}" "$f"
-                      fi
-                      strip --strip-all "$f" 2>/dev/null || true
-                      # shellcheck disable=SC2086
-                      remove-references-to $ref_args "$f" 2>/dev/null || true
-                    done
-                    for f in "$root/${libDirName}"/*.so*; do
-                      [ -f "$f" ] && [ ! -L "$f" ] || continue
-                      chmod u+w "$f"
-                      if [ "$(basename "$f")" != "${ldSoName}" ]; then
-                        patchelf --set-rpath "/${libDirName}" "$f" 2>/dev/null || true
-                        strip --strip-unneeded "$f" 2>/dev/null || true
-                      fi
-                      # shellcheck disable=SC2086
-                      remove-references-to $ref_args "$f" 2>/dev/null || true
-                    done
-
-                    # Populate minimal /etc files inside the base image.
-                    cat > "$root/etc/passwd" << 'EOF'
+          # Multi-user guest accounts: root, systemd-journal, sandbox (UID 1000),
+          # nixbld1..32 (UID 30001..30032, GID 30000), and nobody.
+          cat > "$root/etc/passwd" << 'EOF'
           root:x:0:0:root:/root:/bin/sh
+          systemd-journal:x:190:190:systemd-journal:/:/bin/false
           sandbox:x:1000:1000:sandbox:/home/sandbox:/bin/sh
           nobody:x:65534:65534:nobody:/:/bin/false
           EOF
-                    cat > "$root/etc/group" << 'EOF'
+
+          nixbld_members=""
+          i=1
+          while [ "$i" -le 32 ]; do
+            uid=$((30000 + i))
+            printf 'nixbld%d:x:%d:30000:Nix build user %d:/var/empty:/bin/false\n' \
+              "$i" "$uid" "$i" >> "$root/etc/passwd"
+            if [ -n "$nixbld_members" ]; then
+              nixbld_members="$nixbld_members,nixbld$i"
+            else
+              nixbld_members="nixbld$i"
+            fi
+            i=$((i + 1))
+          done
+
+          cat > "$root/etc/group" << EOF
           root:x:0:
+          systemd-journal:x:190:
           sandbox:x:1000:
+          nixbld:x:30000:$nixbld_members
           nogroup:x:65534:
           EOF
-                    cat > "$root/etc/nsswitch.conf" << 'EOF'
+
+          cat > "$root/etc/nsswitch.conf" << 'EOF'
           passwd: files
           group: files
           hosts: files dns
           EOF
-                    cat > "$root/etc/hosts" << 'EOF'
+
+          cat > "$root/etc/hosts" << 'EOF'
           127.0.0.1 localhost
           ::1 localhost
           EOF
-                    cat > "$root/etc/os-release" << 'EOF'
+
+          cat > "$root/etc/os-release" << 'EOF'
           NAME="AOS Sandbox"
           ID=aos-sandbox
-          VERSION_ID="0.1"
+          VERSION_ID="0.2"
           PRETTY_NAME="AOS Sandbox Base Image"
           EOF
 
-                    rm -rf "$out"
-                    mkfs.erofs -zlz4hc --all-root -T0 "$out" "$root"
+          # Empty machine-id mountpoint so guest systemd initializes a fresh ephemeral ID.
+          : > "$root/etc/machine-id"
+
+          # In-sandbox Nix configuration: multi-user daemon with nixbld build users
+          # and mandatory per-derivation mount/net/pid sub-sandboxing (`sandbox = true`).
+          cat > "$root/etc/nix/nix.conf" << 'EOF'
+          build-users-group = nixbld
+          sandbox = true
+          sandbox-fallback = false
+          experimental-features = nix-command flakes
+          trusted-users = root
+          allowed-users = *
+          EOF
+
+          cat > "$root/etc/systemd/system.conf" << 'EOF'
+          [Manager]
+          DefaultEnvironment="PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+          DefaultTimeoutStartSec=30s
+          DefaultTimeoutStopSec=15s
+          EOF
+
+          cat > "$root/etc/systemd/journald.conf" << 'EOF'
+          [Journal]
+          Storage=volatile
+          RuntimeMaxUse=16M
+          Audit=no
+          EOF
+
+          # Minimal, container-native guest systemd unit graph.
+          u="$root/etc/systemd/system"
+
+          cat > "$u/local-fs-pre.target" << 'EOF'
+          [Unit]
+          Description=Preparation for Local File Systems
+          DefaultDependencies=no
+          EOF
+
+          cat > "$u/local-fs.target" << 'EOF'
+          [Unit]
+          Description=Local File Systems
+          DefaultDependencies=no
+          After=local-fs-pre.target
+          EOF
+
+          cat > "$u/sandbox-setup.service" << 'EOF'
+          [Unit]
+          Description=Initialize sandbox guest user directories
+          DefaultDependencies=no
+          After=local-fs.target
+          Before=sysinit.target sockets.target
+
+          [Service]
+          Type=oneshot
+          RemainAfterExit=yes
+          ExecStart=/bin/sh -c 'mkdir -p /home/sandbox /var/empty /nix/var/nix/daemon-socket /nix/var/nix/builds && chown 1000:1000 /home/sandbox && chmod 0555 /var/empty'
+          EOF
+
+          cat > "$u/systemd-journald.socket" << 'EOF'
+          [Unit]
+          Description=Journal Sockets
+          DefaultDependencies=no
+          Before=sockets.target
+          IgnoreOnIsolate=yes
+
+          [Socket]
+          ListenDatagram=/run/systemd/journal/socket
+          ListenStream=/run/systemd/journal/stdout
+          PassCredentials=yes
+          PassSecurity=yes
+          Service=systemd-journald.service
+          SocketMode=0666
+          DeferTrigger=yes
+          EOF
+
+          cat > "$u/systemd-journald-dev-log.socket" << 'EOF'
+          [Unit]
+          Description=Journal Socket (/dev/log)
+          DefaultDependencies=no
+          Before=sockets.target
+          IgnoreOnIsolate=yes
+
+          [Socket]
+          ListenDatagram=/run/systemd/journal/dev-log
+          PassCredentials=yes
+          PassSecurity=yes
+          Service=systemd-journald.service
+          SocketMode=0666
+          Symlinks=/dev/log
+          DeferTrigger=yes
+          EOF
+
+          cat > "$u/systemd-journald.service" << 'EOF'
+          [Unit]
+          Description=Journal Service
+          DefaultDependencies=no
+          Requires=systemd-journald.socket
+          After=systemd-journald.socket systemd-journald-dev-log.socket
+          Before=sysinit.target
+          IgnoreOnIsolate=yes
+
+          [Service]
+          ExecStart=${systemd}/lib/systemd/systemd-journald
+          FileDescriptorStoreMax=4224
+          Type=notify-reload
+          Restart=always
+          RestartSec=0
+          RuntimeDirectory=systemd/journal
+          RuntimeDirectoryPreserve=yes
+          Sockets=systemd-journald.socket systemd-journald-dev-log.socket
+          StandardOutput=null
+          EOF
+
+          cat > "$u/nix-daemon.socket" << 'EOF'
+          [Unit]
+          Description=Nix Daemon Socket (in-sandbox)
+          DefaultDependencies=no
+          After=sandbox-setup.service
+          Before=sockets.target shutdown.target
+          Conflicts=shutdown.target
+
+          [Socket]
+          ListenStream=/nix/var/nix/daemon-socket/socket
+          SocketMode=0666
+
+          [Install]
+          WantedBy=sockets.target
+          EOF
+
+          cat > "$root/usr/bin/aos-sandbox-nix-daemon" << 'EOF'
+          #!/bin/sh
+          set -eu
+
+          # Unmount all container-userns /proc/* submounts inside nix-daemon's
+          # PrivateMounts=yes namespace (including /proc/kmsg and
+          # /proc/sys/kernel/random/boot_id) so Linux's mnt_already_visible()
+          # permits per-derivation CLONE_NEWPID procfs mounts (`sandbox = true`).
+          # Other sandbox processes keep their masked /proc view untouched.
+          for pass in 1 2; do
+            for m in $(sed -n 's|^[^ ]* [^ ]* [^ ]* [^ ]* \(/proc/[^ ]*\) .*|\1|p' /proc/self/mountinfo | sort -ru); do
+              umount -l "$m" 2>/dev/null || true
+            done
+          done
+          rem="$(sed -n 's|^[^ ]* [^ ]* [^ ]* [^ ]* \(/proc/[^ ]*\) .*|\1|p' /proc/self/mountinfo || true)"
+          if [ -n "$rem" ]; then
+            echo "aos-sandbox-nix-daemon: remaining /proc submounts: $rem" >&2
+          fi
+
+          # Spawn nix-daemon in an identity-mapped child user namespace (0..65535) so
+          # per-derivation CLONE_NEWNET build sandboxes can bring up loopback `lo`
+          # while CAP_NET_ADMIN remains absent on the sandbox's outer network namespace
+          # and all seccomp filters (including NETLINK_NETFILTER denial) stay enforced.
+          fifo="/run/nix-daemon-userns.fifo"
+          rm -f "$fifo"
+          mkfifo -m 0600 "$fifo"
+
+          unshare -U --keep-caps /bin/sh -c 'read _ < "$1"; rm -f "$1"; export LISTEN_PID=$$; exec "$2" --daemon' _ "$fifo" "${nix}/bin/nix-daemon" &
+          child=$!
+
+          self_ns="$(readlink /proc/$$/ns/user)"
+          i=0
+          while [ "$i" -lt 200 ]; do
+            child_ns="$(readlink "/proc/$child/ns/user" 2>/dev/null || true)"
+            if [ -n "$child_ns" ] && [ "$child_ns" != "$self_ns" ]; then
+              break
+            fi
+            sleep 0.01
+            i=$((i + 1))
+          done
+
+          printf '0 0 65536\n' > "/proc/$child/uid_map"
+          printf '0 0 65536\n' > "/proc/$child/gid_map"
+          printf 'go\n' > "$fifo"
+
+          trap 'kill -TERM "$child" 2>/dev/null || true' TERM INT
+          wait "$child"
+          EOF
+          chmod 0755 "$root/usr/bin/aos-sandbox-nix-daemon"
+
+          cat > "$u/nix-daemon.service" << 'EOF'
+          [Unit]
+          Description=Nix Daemon (in-sandbox)
+          Requires=nix-daemon.socket
+          After=nix-daemon.socket
+
+          [Service]
+          ExecStart=/usr/bin/aos-sandbox-nix-daemon
+          PrivateMounts=yes
+          KillMode=control-group
+          TasksMax=infinity
+          LimitNOFILE=1048576
+          Environment=NIX_REMOTE=
+          Environment=PATH=${nix}/bin:/usr/bin:/bin
+          EOF
+
+          cat > "$u/sysinit.target" << 'EOF'
+          [Unit]
+          Description=System Initialization
+          DefaultDependencies=no
+          Requires=local-fs.target
+          After=local-fs.target
+          EOF
+
+          cat > "$u/sockets.target" << 'EOF'
+          [Unit]
+          Description=Socket Units
+          DefaultDependencies=no
+          EOF
+
+          cat > "$u/basic.target" << 'EOF'
+          [Unit]
+          Description=Basic System
+          DefaultDependencies=no
+          Requires=sysinit.target
+          After=sysinit.target
+          Wants=sockets.target
+          After=sockets.target
+          EOF
+
+          cat > "$u/multi-user.target" << 'EOF'
+          [Unit]
+          Description=Multi-User System
+          DefaultDependencies=no
+          Requires=basic.target
+          After=basic.target
+          AllowIsolate=yes
+          EOF
+
+          cat > "$u/shutdown.target" << 'EOF'
+          [Unit]
+          Description=System Shutdown
+          DefaultDependencies=no
+          EOF
+
+          cat > "$u/umount.target" << 'EOF'
+          [Unit]
+          Description=Unmount All Filesystems
+          DefaultDependencies=no
+          EOF
+
+          cat > "$u/final.target" << 'EOF'
+          [Unit]
+          Description=Final Step
+          DefaultDependencies=no
+          After=shutdown.target umount.target
+          EOF
+
+          cat > "$u/systemd-poweroff.service" << 'EOF'
+          [Unit]
+          Description=System Power Off
+          DefaultDependencies=no
+          Requires=shutdown.target umount.target final.target
+          After=shutdown.target umount.target final.target
+          SuccessAction=poweroff-force
+          EOF
+
+          cat > "$u/poweroff.target" << 'EOF'
+          [Unit]
+          Description=System Power Off
+          DefaultDependencies=no
+          Requires=systemd-poweroff.service
+          After=systemd-poweroff.service
+          AllowIsolate=yes
+          EOF
+
+          ln -s multi-user.target "$u/default.target"
+          ln -s poweroff.target "$u/sigpwr.target"
+          ln -s poweroff.target "$u/halt.target"
+          ln -s poweroff.target "$u/reboot.target"
+          ln -s poweroff.target "$u/exit.target"
+
+          ln -s ../sandbox-setup.service "$u/sysinit.target.wants/sandbox-setup.service"
+          ln -s ../systemd-journald.service "$u/sysinit.target.wants/systemd-journald.service"
+          ln -s ../systemd-journald.socket "$u/sockets.target.wants/systemd-journald.socket"
+          ln -s ../systemd-journald-dev-log.socket "$u/sockets.target.wants/systemd-journald-dev-log.socket"
+          ln -s ../nix-daemon.socket "$u/sockets.target.wants/nix-daemon.socket"
+
+          rm -rf "$out"
+          # Uncompressed EROFS preserves store path strings for Nix runtime reference scanning.
+          mkfs.erofs --all-root -T0 "$out" "$root"
         '';
       }
     ];
     meta = {
-      description = "Minimal self-contained EROFS base image for AOS local sandboxes";
+      description = "EROFS base image with guest systemd PID 1 and in-sandbox nix-daemon for AOS local sandboxes";
       homepage = "https://github.com/andyl/andyl-os";
       license = "Apache-2.0";
     };
