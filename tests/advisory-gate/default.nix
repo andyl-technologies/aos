@@ -16,7 +16,7 @@ in
     pname = "aos-advisory-gate";
     version = "1";
     src = null;
-    buildDeps = [pkgs.cargo-deny pkgs.git-minimal pkgs.python3 pkgs.rust];
+    buildDeps = [pkgs.aos pkgs.cargo-deny pkgs.git-minimal pkgs.python3 pkgs.rust];
     phases = [
       {
         name = "check";
@@ -29,7 +29,6 @@ in
             "$repository/pkgs/networking" \
             "$repository/pkgs/compression" \
             "$repository/security/advisories" \
-            "$repository/tools" \
             "$repository/tests/advisory-gate"
           cp -R ${../../crates}/. "$repository/crates/"
           cp ${../../pkgs/security/openssl.nix} "$repository/pkgs/security/openssl.nix"
@@ -42,8 +41,6 @@ in
           cp ${../../security/advisories/exceptions.json} "$repository/security/advisories/exceptions.json"
           cp ${../../security/advisories/native-inventory.json} "$repository/security/advisories/native-inventory.json"
           cp ${../../security/advisories/snapshot.json} "$repository/security/advisories/snapshot.json"
-          cp ${../../tools/advisory-gate.py} "$repository/tools/advisory-gate.py"
-          cp ${./test_advisory_gate.py} "$repository/tests/advisory-gate/test_advisory_gate.py"
           cp ${./test_libgit2_ssh_command.py} "$repository/tests/advisory-gate/test_libgit2_ssh_command.py"
           chmod -R u+w "$repository"
 
@@ -121,8 +118,8 @@ in
           # Run hermetically inside the cached Nix derivation so build results do
           # not depend on wall-clock time. Live snapshot freshness and exception
           # expiry against the current UTC date are enforced by
-          # `aos maintain advisory check` (or `tools/advisory-gate.py --today`).
-          python3 tools/advisory-gate.py \
+          # `aos maintain advisory check` (or `aos-advisory-gate check --today`).
+          ${pkgs.aos}/bin/aos-advisory-gate check \
             --repository "$repository" \
             --snapshot security/advisories/snapshot.json \
             --exceptions security/advisories/exceptions.json \

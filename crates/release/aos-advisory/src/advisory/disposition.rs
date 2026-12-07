@@ -81,6 +81,7 @@ pub struct VerifyDispositionReport {
 /// Returns an error if the authority identifier is invalid, inputs fail
 /// canonical validation, live queries fail, unresolved advisories are disallowed,
 /// or writing the disposition fails.
+#[allow(clippy::too_many_arguments)]
 pub async fn generate_disposition(
     repo: &Path,
     plan_path: &Path,

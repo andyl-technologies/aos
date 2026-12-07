@@ -144,7 +144,7 @@
   # Build both command surfaces in one feature-unified Cargo invocation so
   # their shared dependencies are compiled only once.
   releaseBuildCommands = [
-    "build --release --frozen --offline -j$NIX_BUILD_CORES -p aos-cli -p aos-package-manager -p aos-image-rollout -p aos-package-attestation -p aos-image-finalizer --bins --features aos-cli/release-fleet-fixture"
+    "build --release --frozen --offline -j$NIX_BUILD_CORES -p aos-cli -p aos-package-manager -p aos-image-rollout -p aos-package-attestation -p aos-image-finalizer -p aos-advisory --bins --features aos-cli/release-fleet-fixture"
   ];
   cargoDeps = aosWorkspaceVendor;
   cargoArtifactContract = {
@@ -626,6 +626,7 @@
         mv "$out/bin/aos-ability-authority-audit" "$testSupport/bin/"
         test -x "$testSupport/bin/aos-ability-interruption-audit"
         test -x "$testSupport/bin/aos-ability-authority-audit"
+        test -x "$out/bin/aos-advisory-gate"
 
         # The common fixup phase visits only the primary output. Strip every
         # shipped executable here so the split-output closure checks inspect
@@ -688,6 +689,13 @@
     inherit version;
     smokeTest = commonSmokeTest;
     packageLabel = "//crates/cli/aos-cli:distribution";
+    extraPackages = [
+      {
+        label = "//crates/release/aos-advisory:package";
+        name = "aos-advisory";
+        inherit version;
+      }
+    ];
     outputs = ["out" "apm" "apr" "packageRuntime" "testSupport"];
     outputPackages = commonOutputPackages;
     module = ./_abilities;

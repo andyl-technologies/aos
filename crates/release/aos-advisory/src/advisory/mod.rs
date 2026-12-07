@@ -300,6 +300,8 @@ pub struct RepologyVulnerableUnit {
 pub struct AdvisoryCheckReport {
     pub today: String,
     pub offline: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub hermetic: bool,
     pub passed: bool,
     pub checks: Vec<CheckItemResult>,
     pub failures: Vec<CheckFailure>,
@@ -454,7 +456,10 @@ mod render;
 #[cfg(test)]
 mod tests;
 
-pub use check::evaluate_check;
+pub use check::{
+    CheckOptions, evaluate_check, evaluate_check_with_options, parse_cargo_deny_jsonl,
+    parse_cargo_deny_reports,
+};
 pub use render::{
     render_check_human, render_generate_human, render_refresh_human,
     render_refresh_snapshot_human, render_status_human, render_verify_human,

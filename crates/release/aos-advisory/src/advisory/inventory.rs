@@ -79,8 +79,17 @@ pub struct InventoryDriftChange {
 /// Returns an error if the file cannot be read or parsed, has an unsupported
 /// schema version, or lists no components.
 pub fn load_native_inventory(repo: &Path) -> Result<(NativeInventoryFile, Vec<u8>)> {
-    let path = repo.join(NATIVE_INVENTORY_REL_PATH);
-    let bytes = fs::read(&path)
+    load_native_inventory_from_path(&repo.join(NATIVE_INVENTORY_REL_PATH))
+}
+
+/// Loads and validates a native advisory inventory JSON file from an explicit `path`.
+///
+/// # Errors
+///
+/// Returns an error if the file cannot be read or parsed, has an unsupported
+/// schema version, or lists no components.
+pub fn load_native_inventory_from_path(path: &Path) -> Result<(NativeInventoryFile, Vec<u8>)> {
+    let bytes = fs::read(path)
         .with_context(|| format!("reading native advisory inventory {}", path.display()))?;
     let inventory: NativeInventoryFile = serde_json::from_slice(&bytes)
         .with_context(|| format!("parsing native advisory inventory {}", path.display()))?;
@@ -209,8 +218,7 @@ pub(crate) fn resolve_repo_relative_path(repo: &Path, relative: &str, context: &
 
 #[derive(Deserialize)]
 struct CargoLockFile {
-    #[serde(default)]
-    package: Vec<CargoLockPackage>,
+    package: Option<Vec<CargoLockPackage>>,
 }
 
 #[derive(Deserialize)]
@@ -219,20 +227,55 @@ struct CargoLockPackage {
     version: String,
 }
 
-pub(crate) fn load_cargo_lock_packages(repo: &Path, lock_rel: &str) -> Result<BTreeMap<String, Vec<String>>> {
-    let lock_path = resolve_repo_relative_path(repo, lock_rel, "Cargo lockfile path")?;
+pub(crate) fn load_cargo_lock_packages_with_context(
+    repo: &Path,
+    lock_rel: &str,
+    context: &str,
+) -> Result<(String, BTreeMap<String, Vec<String>>)> {
+    let lock_path = resolve_repo_relative_path(repo, lock_rel, context)?;
+    let canonical_repo = repo
+        .canonicalize()
+        .with_context(|| format!("canonicalizing repository root {}", repo.display()))?;
+    let normalized_key = lock_path
+        .strip_prefix(&canonical_repo)
+        .map(|p| p.to_string_lossy().replace('\\', "/"))
+        .unwrap_or_else(|_| lock_rel.to_string());
     let source = fs::read_to_string(&lock_path)
         .with_context(|| format!("reading Cargo lockfile {}", lock_path.display()))?;
     let parsed: CargoLockFile = toml::from_str(&source)
         .with_context(|| format!("parsing Cargo lockfile {}", lock_path.display()))?;
+    let Some(lock_packages) = parsed.package else {
+        bail!("{} has no package array", lock_path.display());
+    };
     let mut packages: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    for pkg in parsed.package {
+    for (index, pkg) in lock_packages.into_iter().enumerate() {
+        if pkg.name.trim().is_empty() {
+            bail!(
+                "{} package {index}.name must be a non-empty string",
+                lock_path.display()
+            );
+        }
+        if pkg.version.trim().is_empty() {
+            bail!(
+                "{} package {index}.version must be a non-empty string",
+                lock_path.display()
+            );
+        }
         packages.entry(pkg.name).or_default().push(pkg.version);
     }
     for versions in packages.values_mut() {
         versions.sort();
         versions.dedup();
     }
+    Ok((normalized_key, packages))
+}
+
+pub(crate) fn load_cargo_lock_packages(
+    repo: &Path,
+    lock_rel: &str,
+) -> Result<BTreeMap<String, Vec<String>>> {
+    let (_, packages) =
+        load_cargo_lock_packages_with_context(repo, lock_rel, "Cargo lockfile path")?;
     Ok(packages)
 }
 
@@ -254,17 +297,36 @@ pub(crate) fn verify_component_integrity(
     component: &NativeComponentFile,
     lock_cache: &mut BTreeMap<String, BTreeMap<String, Vec<String>>>,
 ) -> ComponentStatus {
+    verify_component_integrity_with_locks(repo, component, lock_cache, None)
+}
+
+pub(crate) fn verify_component_integrity_with_locks(
+    repo: &Path,
+    component: &NativeComponentFile,
+    lock_cache: &mut BTreeMap<String, BTreeMap<String, Vec<String>>>,
+    allowed_locks: Option<&BTreeSet<String>>,
+) -> ComponentStatus {
     let mut issues = Vec::new();
     let mut observed_version = None;
     let mut version_ok = false;
     let mut recipe_path = None;
+
+    if component.name.trim().is_empty() {
+        issues.push("native component name must be a non-empty string".to_string());
+    }
+    if component.version.trim().is_empty() {
+        issues.push(format!(
+            "native component {} version must be a non-empty string",
+            component.name
+        ));
+    }
 
     match component.kind.as_str() {
         "nix-literal" => {
             let path = component.path.as_deref().unwrap_or("");
             let field = component.field.as_deref().unwrap_or("");
             let occurrence = component.occurrence.unwrap_or(1);
-            if path.is_empty() || field.is_empty() {
+            if path.trim().is_empty() || field.trim().is_empty() {
                 issues.push(format!(
                     "native component {} is missing required nix-literal path or field",
                     component.name
@@ -290,9 +352,17 @@ pub(crate) fn verify_component_integrity(
             let lock = component.lock.as_deref().unwrap_or("");
             let package = component.package.as_deref().unwrap_or("");
             let expected_pkg_ver = component.package_version.as_deref().unwrap_or("");
-            if lock.is_empty() || package.is_empty() || expected_pkg_ver.is_empty() {
+            if lock.trim().is_empty()
+                || package.trim().is_empty()
+                || expected_pkg_ver.trim().is_empty()
+            {
                 issues.push(format!(
                     "native component {} is missing required cargo-package fields",
+                    component.name
+                ));
+            } else if allowed_locks.is_some_and(|declared| !declared.contains(lock)) {
+                issues.push(format!(
+                    "native component {} names unknown lockfile {lock}",
                     component.name
                 ));
             } else {
