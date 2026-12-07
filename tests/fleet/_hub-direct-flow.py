@@ -154,6 +154,7 @@ def install_direct_guest_file(machine, python, path, body):
         import hashlib, os
         from pathlib import Path
 
+        os.umask(0o077)
         destination = Path(selected['path'])
         destination.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         body = base64.b64decode(selected['body'], validate=True)
