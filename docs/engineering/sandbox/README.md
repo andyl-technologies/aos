@@ -49,7 +49,7 @@ host owns.
 | `aos-sbx-store` | Registers host GC roots, mounts the sandbox's writable XFS-quota `/nix/store` and `/nix/var`, and keeps lower read-only closure mounts equal to its roots. |
 | `aos-sbx-bind` | Opens attachment sources as the owner and keeps the attachment mounts equal to the spec. |
 | `aos-sbx-exec` | Hands a command request and fresh pipe ends to a sandbox's PID 1. |
-| `aos-sbx-init` | PID 1 inside a sandbox. Installs the seccomp filter, then starts every command. |
+| `aos-sbx-init` | Confined seccomp trampoline and command/PTY agent inside a sandbox: installs the seccomp filter first, forks the exec agent into `/sys/fs/cgroup/aos-agent.scope`, and hands PID 1 to guest `/lib/systemd/systemd` when present. |
 
 ## Confinement
 

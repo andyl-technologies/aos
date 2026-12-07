@@ -150,8 +150,12 @@ aos sandbox attach --noexec --subpath bin --domain private/team-a consumer tools
 # Atomically hot-swap a live Terrane attachment to the ref's latest commit
 aos sandbox refresh consumer art
 
-# Seed a new sandbox from Terrane (each sandbox gets its own local writable /nix/store)
+# Seed a new sandbox from Terrane (boots guest systemd PID 1 + local in-sandbox nix-daemon)
 aos sandbox create worker --seed terrane:heads/artifacts
+
+# Manage guest services and run sandboxed Nix builds inside the sandbox as `sandbox` (UID 1000)
+aos sandbox exec worker -- systemctl is-system-running
+aos sandbox exec --user 1000 --group 1000 worker -- nix-build ./default.nix --no-out-link
 
 # Short aliases for everyday operations
 aos sandbox ls

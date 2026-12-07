@@ -23,6 +23,8 @@
   };
 
   baseImage = "${pkgs.aos-sandbox-base-image}";
+  bashPkg = "${pkgs.bash}";
+  coreutilsPkg = "${pkgs.coreutils}";
   jqPkg = "${pkgs.jq}";
   nixPkg = "${pkgs.nix}";
   pythonPkg = "${pkgs.python3}";
@@ -40,6 +42,8 @@ in
       import textwrap
 
       BASE_IMAGE = ${builtins.toJSON baseImage}
+      BASH_PKG = ${builtins.toJSON bashPkg}
+      COREUTILS_PKG = ${builtins.toJSON coreutilsPkg}
       JQ_PKG = ${builtins.toJSON jqPkg}
       NIX_PKG = ${builtins.toJSON nixPkg}
       PYTHON_PKG = ${builtins.toJSON pythonPkg}
@@ -121,24 +125,67 @@ in
 
       vm.wait_until_succeeds("systemctl is-active --quiet aos-sandboxd.service")
 
-      # 2. Create a sandbox seeded with `--root <nix>` ONLY.
+      # 2. Create a sandbox with no extra `--root` flags (systemd + nix come from base image).
       sbx_id = int(run_as(
           "alice",
           f"aos-sandbox create alpha --image {shlex.quote(BASE_IMAGE)} "
-          f"--root {shlex.quote(NIX_PKG)} "
-          "--disk 64M --memory 256M --cpu 100 --tasks 64",
+          "--disk 128M --memory 384M --cpu 100 --tasks 128",
       ).strip())
-      run_as("alice", "aos-sandbox start alpha")
+      try:
+          run_as("alice", "aos-sandbox start alpha")
+      except Exception:
+          print("=== systemctl status aos-sandbox-1.service ===")
+          print(vm.execute("systemctl status aos-sandbox-1.service --no-pager || true")[1])
+          print("=== journalctl --namespace=aos-sandbox ===")
+          print(vm.execute("journalctl --namespace=aos-sandbox --no-pager -n 80 || true")[1])
+          raise
 
-      # Verify NO host nix-daemon proxy unit or socket exists for the sandbox!
+      # Verify NO host nix-daemon proxy unit exists on the host!
       vm.fail(f"systemctl is-active --quiet aos-sandbox-{sbx_id}-nix.service")
-      fail_as("alice", "aos-sandbox exec alpha -- test -S /nix/var/nix/daemon-socket/socket")
 
-      # 3. Closure isolation: `nix` is visible inside `/nix/store`, while `jq` and `python3` are NOT!
+      # 2b. Verify guest PID 1 IS systemd and system reached clean `running` state!
+      pid1_comm = run_as("alice", "aos-sandbox exec alpha -- cat /proc/1/comm").strip()
+      assert pid1_comm == "systemd", f"expected guest PID 1 systemd, got {pid1_comm!r}"
+      rc, sys_state_raw, _ = vm.execute(_as_cmd("alice", "aos-sandbox exec alpha -- systemctl is-system-running"))
+      sys_state = (sys_state_raw.decode() if isinstance(sys_state_raw, bytes) else sys_state_raw).strip()
+      if sys_state != "running":
+          print("=== guest systemctl --failed ===")
+          print(vm.execute(_as_cmd("alice", "aos-sandbox exec alpha -- systemctl --failed --no-pager || true"))[1])
+          print("=== guest systemctl list-units --all ===")
+          print(vm.execute(_as_cmd("alice", "aos-sandbox exec alpha -- systemctl list-units --all --no-pager || true"))[1])
+          print("=== guest journalctl ===")
+          print(vm.execute(_as_cmd("alice", "aos-sandbox exec alpha -- journalctl --no-pager -n 60 || true"))[1])
+          print("=== host aos-sandbox journal ===")
+          print(vm.execute("journalctl --namespace=aos-sandbox --no-pager -n 60 || true")[1])
+      assert sys_state == "running", f"expected guest systemd running, got {sys_state!r}"
+
+      # Verify in-sandbox `nix-daemon.socket` is listening inside the sandbox.
+      sock_state = run_as("alice", "aos-sandbox exec alpha -- systemctl is-active nix-daemon.socket").strip()
+      assert sock_state == "active", sock_state
+      run_as("alice", "aos-sandbox exec alpha -- test -S /nix/var/nix/daemon-socket/socket")
+
+      # 2c. Multi-user guest services via `systemctl` (custom service running as `User=sandbox`).
       run_as(
           "alice",
-          f"aos-sandbox exec alpha -- {shlex.quote(NIX_PKG)}/bin/nix-store --version",
+          "aos-sandbox exec alpha -- /bin/sh -c '"
+          "cat > /etc/systemd/system/sandbox-worker.service << \"UNIT\"\n"
+          "[Unit]\n"
+          "Description=Custom unprivileged guest worker\n\n"
+          "[Service]\n"
+          "Type=oneshot\n"
+          "RemainAfterExit=yes\n"
+          "User=sandbox\n"
+          "Group=sandbox\n"
+          "ExecStart=/bin/sh -c \"id -u > /home/sandbox/worker.uid && id -g > /home/sandbox/worker.gid\"\n"
+          "UNIT\n"
+          "systemctl daemon-reload && systemctl start sandbox-worker.service'",
       )
+      assert run_as("alice", "aos-sandbox exec alpha -- systemctl is-active sandbox-worker.service").strip() == "active"
+      assert run_as("alice", "aos-sandbox exec alpha -- cat /home/sandbox/worker.uid").strip() == "1000"
+      assert run_as("alice", "aos-sandbox exec alpha -- cat /home/sandbox/worker.gid").strip() == "1000"
+
+      # 3. Closure isolation: `nix` is visible inside `/nix/store`, while `jq` and `python3` are NOT!
+      run_as("alice", "aos-sandbox exec alpha -- nix-store --version")
       fail_as("alice", f"aos-sandbox exec alpha -- test -e {shlex.quote(JQ_PKG)}")
       fail_as("alice", f"aos-sandbox exec alpha -- test -e {shlex.quote(PYTHON_PKG)}")
 
@@ -179,23 +226,72 @@ in
       )
       assert JQ_PKG in reqs, reqs
 
-      #    b) `nix-store --add` inside the sandbox writes to the sandbox's own XFS-quota
-      #       `/nix/store` + local DB and NEVER leaks into the host `/nix/store`.
-      local_added = run_as(
+      #    b) Real multi-derivation `nix-build` as unprivileged `sandbox` user (UID 1000)
+      #       talking to in-sandbox `nix-daemon` with `sandbox = true`, `sandbox-fallback = false`,
+      #       and `build-users-group = nixbld`. Proves real per-derivation mount/net/pid
+      #       sub-sandboxing, `nixbld` UID isolation, and zero host `/nix/store` mutation!
+      dep_script = (
+          'export PATH="$coreutils/bin"; '
+          'uid="$(id -u)"; '
+          'read inner outer len < /proc/self/uid_map; '
+          'if [ "$uid" -ne 1000 ] || [ "$inner" -ne 1000 ] || [ "$outer" -lt 30001 ] || [ "$outer" -gt 30032 ]; then '
+          'echo "unexpected nixbld uid_map: uid=$uid map=$inner:$outer:$len" >&2; exit 1; fi; '
+          'if [ -e /work ] || [ -e /etc/aos-sandbox-roots ]; then '
+          'echo "sandbox = true isolation failed" >&2; exit 1; fi; '
+          'printf "dep-ok-uid-%s" "$outer" > "$out"'
+      )
+      app_script = (
+          'export PATH="$coreutils/bin"; '
+          'printf "%s+app-ok\\n" "$(cat "$dep")" > "$out"'
+      )
+      build_expr = textwrap.dedent(f"""
+          let
+            system = builtins.currentSystem;
+            bash = (builtins.storePath "{BASH_PKG}") + "/bin/bash";
+            coreutils = builtins.storePath "{COREUTILS_PKG}";
+            dep = derivation {{
+              name = "sandbox-dep";
+              inherit system coreutils;
+              builder = bash;
+              args = ["-eu" "-c" {json.dumps(dep_script)}];
+            }};
+          in
+            derivation {{
+              name = "sandbox-app";
+              inherit system coreutils dep;
+              builder = bash;
+              args = ["-eu" "-c" {json.dumps(app_script)}];
+            }}
+      """).strip()
+      run_as(
           "alice",
-          f"aos-sandbox exec --env HOME=/tmp alpha -- "
-          f"/bin/sh -c 'printf \"isolated-local-build\\n\" > /tmp/local.txt && "
-          f"p=$({shlex.quote(NIX_PKG)}/bin/nix-store --add /tmp/local.txt) && "
-          "echo \"$p\" && cat \"$p\"'",
-      ).strip().splitlines()
-      assert len(local_added) == 2 and local_added[0].startswith("/nix/store/"), local_added
-      assert local_added[1] == "isolated-local-build", local_added
-      vm.fail(f"test -e {shlex.quote(local_added[0])}")
+          f"aos-sandbox exec alpha -- /bin/sh -c {shlex.quote('cat > /home/sandbox/build.nix << \"NIXEOF\"\n' + build_expr + '\nNIXEOF\nchown 1000:1000 /home/sandbox/build.nix')}",
+      )
+      try:
+          built_out = run_as(
+              "alice",
+              "aos-sandbox exec --user 1000 --group 1000 "
+              "--env HOME=/home/sandbox --env NIX_REMOTE=daemon alpha -- "
+              'nix-build /home/sandbox/build.nix --option substituters "" --no-out-link',
+          ).strip().splitlines()[-1]
+      except Exception:
+          print("=== guest nix-daemon status & journal ===")
+          print(vm.execute(_as_cmd("alice", "aos-sandbox exec alpha -- systemctl status nix-daemon.service --no-pager || true"))[1])
+          print(vm.execute(_as_cmd("alice", "aos-sandbox exec alpha -- journalctl -u nix-daemon.service --no-pager -n 60 || true"))[1])
+          raise
+      assert built_out.startswith("/nix/store/") and built_out.endswith("-sandbox-app"), built_out
+      built_content = run_as("alice", f"aos-sandbox exec alpha -- cat {shlex.quote(built_out)}").strip()
+      assert built_content.startswith("dep-ok-uid-300") and built_content.endswith("+app-ok"), built_content
+      # Confirm in-sandbox nix-daemon ran inside the sandbox and NEVER touched host `/nix/store`!
+      assert run_as("alice", "aos-sandbox exec alpha -- systemctl is-active nix-daemon.service").strip() == "active"
+      vm.fail(f"test -e {shlex.quote(built_out)}")
 
-      # 8. Stop & restart preserves both lower roots and persistent local `/nix/store` outputs!
+      # 8. Clean SIGRTMIN+3 stop & restart preserves both lower roots and local `/nix/store` builds!
       run_as("alice", "aos-sandbox stop alpha")
       run_as("alice", "aos-sandbox start alpha")
-      assert run_as("alice", f"aos-sandbox exec alpha -- cat {shlex.quote(local_added[0])}").strip() == "isolated-local-build"
+      assert run_as("alice", "aos-sandbox exec alpha -- cat /proc/1/comm").strip() == "systemd"
+      assert run_as("alice", "aos-sandbox exec alpha -- systemctl is-system-running").strip() == "running"
+      assert run_as("alice", f"aos-sandbox exec alpha -- cat {shlex.quote(built_out)}").strip() == built_content
       jq_after = run_as(
           "alice",
           f"aos-sandbox exec alpha -- {shlex.quote(JQ_PKG)}/bin/jq -n '{{restarted: true}}'",

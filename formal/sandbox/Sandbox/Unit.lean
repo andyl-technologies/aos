@@ -84,6 +84,8 @@ inductive Key where
   | settings
   | register
   | keepUnit
+  | notifyReady
+  | killSignal
   | quiet
   | console
   | directory
@@ -109,6 +111,8 @@ def Key.text : Key → Text
   | .settings => t!"settings"
   | .register => t!"register"
   | .keepUnit => t!"keep-unit"
+  | .notifyReady => t!"notify-ready"
+  | .killSignal => t!"kill-signal"
   | .quiet => t!"quiet"
   | .console => t!"console"
   | .directory => t!"directory"
@@ -157,6 +161,8 @@ def hardening (host : Host) : List Opt :=
 files it sees. -/
 def placement (host : Host) (spec : Spec) : List Opt :=
   [⟨.quiet, none⟩,
+   ⟨.notifyReady, some t!"yes"⟩,
+   ⟨.killSignal, some t!"SIGRTMIN+3"⟩,
    ⟨.console, some t!"pipe"⟩,
    ⟨.directory, some (Runtime.path host.id .root)⟩,
    ⟨.machine, some (t!"aos-sandbox-" ++ decimal host.id)⟩,
@@ -261,7 +267,7 @@ theorem argv_no_host_nix_daemon (host : Host) (spec : Spec)
     rcases hmem with ((h1 | h2) | h3)
     · simp at h1
     · rcases h2 with ((h | h) | h)
-      · rcases h with h | h | h | h | h | h | h | h | h | h | h
+      · rcases h with h | h | h | h | h | h | h | h | h | h | h | h | h
         all_goals try (simp [Runtime.path, runDir, runRoot, Runtime.relative] at h)
         exact hinit h.symm
       · split at h <;> simp [Runtime.path, runDir, runRoot, Runtime.relative] at h
@@ -276,7 +282,7 @@ theorem argv_no_host_nix_daemon (host : Host) (spec : Spec)
     rcases hmem with ((h1 | h2) | h3)
     · rcases h1 with h | h | h | h | h | h | h | h | h <;> subst h <;> simp at hkey
     · rcases h2 with ((h | h) | h)
-      · rcases h with h | h | h | h | h | h | h | h | h | h | h
+      · rcases h with h | h | h | h | h | h | h | h | h | h | h | h | h
         all_goals subst h
         all_goals try simp at hkey
         rfl

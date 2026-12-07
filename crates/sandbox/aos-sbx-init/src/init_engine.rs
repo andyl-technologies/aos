@@ -1,15 +1,22 @@
-//! Confined sandbox PID 1 (`aos-sbx-init`).
+//! Confined sandbox PID 1 trampoline and exec agent (`aos-sbx-init`).
 //!
 //! Installs the fixed 3-rule seccomp filter (`Confine.initRules`) before
-//! reading any input, links `/run/secrets -> /run/host/credentials`, reaps all
-//! zombie children, and serves `SOCK_SEQPACKET` command requests on inherited
-//! file descriptor 3.
+//! reading any input and links `/run/secrets -> /run/host/credentials`.
+//!
+//! When the base image provides `/lib/systemd/systemd` and `aos-sbx-init` runs
+//! as PID 1, it forks a dedicated exec agent child into
+//! `/sys/fs/cgroup/aos-agent.scope` (preserving FD 3 `exec.sock`) and then
+//! `execve`s `/lib/systemd/systemd` as PID 1 so the sandbox boots full guest
+//! systemd under the inherited seccomp profile. For minimal non-systemd images
+//! (or non-PID-1 unit tests), it notifies `NOTIFY_SOCKET` directly and serves
+//! `exec.sock` in-process.
 
 use std::collections::BTreeMap;
 use std::ffi::CString;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
+use std::os::unix::net::UnixDatagram;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -24,6 +31,8 @@ use crate::sys::{
 const LISTEN_FD: RawFd = 3;
 const MAX_REQ_BYTES: usize = 65_536;
 const JOBS_DIR: &str = "/run/aos/jobs";
+const GUEST_SYSTEMD_PATH: &str = "/lib/systemd/systemd";
+const AGENT_CGROUP_SCOPE: &str = "/sys/fs/cgroup/aos-agent.scope";
 
 struct AttachedProc {
     pid: libc::pid_t,
@@ -95,7 +104,8 @@ pub fn run_init_with_config(
 ) -> io::Result<()> {
     verify_seqpacket_listener(listen_fd)?;
 
-    // Hardening MUST happen before reading any byte controlled by the payload.
+    // Hardening MUST happen before reading any byte controlled by the payload,
+    // and before forking the exec agent or exec'ing guest systemd.
     install_init_seccomp_filter()?;
 
     if link_secrets {
@@ -104,6 +114,130 @@ pub fn run_init_with_config(
     }
     let _ = fs::create_dir_all(jobs_dir);
 
+    if link_secrets && std::process::id() == 1 && Path::new(GUEST_SYSTEMD_PATH).exists() {
+        return handoff_to_systemd(listen_fd, jobs_dir);
+    }
+
+    if std::process::id() == 1 {
+        notify_systemd_ready();
+    }
+
+    run_agent_loop(listen_fd, jobs_dir)
+}
+
+/// Forks the exec/job agent into a dedicated leaf cgroup scope
+/// (`/sys/fs/cgroup/aos-agent.scope`) so guest `systemd` can enable controllers
+/// on the root cgroup without hitting Linux cgroupv2 `EBUSY`, then replaces
+/// PID 1 with `/lib/systemd/systemd` under the inherited seccomp filter.
+fn handoff_to_systemd(listen_fd: RawFd, jobs_dir: &Path) -> io::Result<()> {
+    let (sync_r, sync_w) = create_pipe()?;
+
+    // SAFETY: Single-threaded PID 1 forking the exec agent before exec'ing guest systemd.
+    let pid = unsafe { libc::fork() };
+    if pid < 0 {
+        return Err(io::Error::last_os_error());
+    }
+
+    if pid == 0 {
+        drop(sync_r);
+        // SAFETY: Ensure the agent exits cleanly if PID 1 guest systemd terminates.
+        unsafe {
+            let _ = libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM, 0, 0, 0);
+            if libc::getppid() != 1 {
+                libc::_exit(0);
+            }
+        }
+
+        // Move out of the root cgroup before guest systemd inspects `cgroup.procs`.
+        let scope = Path::new(AGENT_CGROUP_SCOPE);
+        if fs::create_dir_all(scope).is_ok() {
+            let _ = fs::write(
+                scope.join("cgroup.procs"),
+                format!("{}\n", std::process::id()),
+            );
+        }
+
+        let ready = [1u8];
+        // SAFETY: Signaling PID 1 over CLOEXEC sync pipe that cgroup placement is complete.
+        let _ = unsafe { libc::write(sync_w.as_raw_fd(), ready.as_ptr().cast(), ready.len()) };
+        drop(sync_w);
+
+        let code = match run_agent_loop(listen_fd, jobs_dir) {
+            Ok(()) => 0,
+            Err(_) => 1,
+        };
+        // SAFETY: Exiting forked agent child without unwinding into PID 1 path.
+        unsafe { libc::_exit(code) };
+    }
+
+    drop(sync_w);
+    let mut ack = [0u8; 1];
+    // SAFETY: Waiting for the agent child to move into its leaf cgroup scope.
+    let _ = unsafe { libc::read(sync_r.as_raw_fd(), ack.as_mut_ptr().cast(), ack.len()) };
+    drop(sync_r);
+
+    // Guest systemd must not inherit `exec.sock` (FD 3) or socket-activation env vars.
+    // SAFETY: Closing `listen_fd` in PID 1; the forked agent retains ownership.
+    unsafe {
+        let _ = libc::close(listen_fd);
+    }
+
+    let c_systemd = CString::new(GUEST_SYSTEMD_PATH)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid systemd path"))?;
+    let argv_ptrs = [c_systemd.as_ptr(), std::ptr::null()];
+
+    let mut env_cstrings: Vec<CString> = Vec::new();
+    for (k, v) in std::env::vars() {
+        if matches!(
+            k.as_str(),
+            "LISTEN_FDS"
+                | "LISTEN_PID"
+                | "LISTEN_FDNAMES"
+                | "SYSTEMD_UNIT_PATH"
+                | "SYSTEMD_GENERATOR_PATH"
+                | "PATH"
+        ) {
+            continue;
+        }
+        if let Ok(pair) = CString::new(format!("{k}={v}")) {
+            env_cstrings.push(pair);
+        }
+    }
+    if let Ok(unit_path) = CString::new("SYSTEMD_UNIT_PATH=/etc/systemd/system:/run/systemd/system")
+    {
+        env_cstrings.push(unit_path);
+    }
+    if let Ok(gen_path) = CString::new("SYSTEMD_GENERATOR_PATH=/etc/systemd/system-generators") {
+        env_cstrings.push(gen_path);
+    }
+    if let Ok(path_env) = CString::new("PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin") {
+        env_cstrings.push(path_env);
+    }
+    let mut envp_ptrs: Vec<*const libc::c_char> = env_cstrings.iter().map(|s| s.as_ptr()).collect();
+    envp_ptrs.push(std::ptr::null());
+
+    // SAFETY: `c_systemd`, `argv_ptrs`, and `envp_ptrs` are NUL-terminated and valid.
+    unsafe {
+        libc::execve(c_systemd.as_ptr(), argv_ptrs.as_ptr(), envp_ptrs.as_ptr());
+    }
+    Err(io::Error::last_os_error())
+}
+
+/// Sends `READY=1` to `NOTIFY_SOCKET` when running as PID 1 without guest systemd
+/// so `systemd-nspawn --notify-ready=yes` completes activation cleanly.
+fn notify_systemd_ready() {
+    let Some(sock_path) = std::env::var_os("NOTIFY_SOCKET") else {
+        return;
+    };
+    if sock_path.is_empty() {
+        return;
+    }
+    if let Ok(sock) = UnixDatagram::unbound() {
+        let _ = sock.send_to(b"READY=1\n", Path::new(&sock_path));
+    }
+}
+
+fn run_agent_loop(listen_fd: RawFd, jobs_dir: &Path) -> io::Result<()> {
     let sig_fd = setup_signalfd()?;
     set_nonblocking(listen_fd)?;
 
@@ -298,6 +432,7 @@ fn setup_signalfd() -> io::Result<OwnedFd> {
         libc::sigaddset(mask.as_mut_ptr(), libc::SIGCHLD);
         libc::sigaddset(mask.as_mut_ptr(), libc::SIGTERM);
         libc::sigaddset(mask.as_mut_ptr(), libc::SIGINT);
+        libc::sigaddset(mask.as_mut_ptr(), libc::SIGRTMIN() + 3);
         if libc::sigprocmask(libc::SIG_BLOCK, mask.as_ptr(), std::ptr::null_mut()) != 0 {
             return Err(io::Error::last_os_error());
         }
@@ -364,7 +499,7 @@ fn drain_signals(sig_fd: BorrowedFd<'_>, state: &mut InitState) {
         }
         // SAFETY: `read` returned full struct.
         let sig = unsafe { info.assume_init() }.ssi_signo as i32;
-        if sig == libc::SIGTERM || sig == libc::SIGINT {
+        if sig == libc::SIGTERM || sig == libc::SIGINT || sig == libc::SIGRTMIN() + 3 {
             state.exit_requested = true;
         }
     }
