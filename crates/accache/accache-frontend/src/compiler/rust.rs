@@ -14,11 +14,14 @@
 
 // Adapted from sccache 8396f0209d74d496b7cb27cdf323cd3ff8d4a291.
 
+//! `rustc` command-line flag parsing, response-file expansion, and cacheability checks.
+
 use super::args::*;
 use super::{ColorMode, CompilerArguments};
 use crate::util::OsStrExt;
 use std::{collections::HashSet, ffi::OsString, fmt, fs::{self,File}, io::{Read, BufReader}, path::{Path,PathBuf}, sync::LazyLock};
 
+/// Parsed cacheable `rustc` invocation arguments and extracted metadata.
 #[derive(Debug,PartialEq)]
 pub struct ParsedArguments {
     /// The full commandline, with all parsed arguments
@@ -68,10 +71,12 @@ pub struct ParsedArguments {
     pub target_json: Option<PathBuf>,
 }
 
-// The selection of crate types for this compilation
+/// Selection of cacheable crate types requested by a `rustc` invocation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CrateTypes {
+    /// Whether an `rlib` output was requested.
     pub rlib: bool,
+    /// Whether a `staticlib` output was requested.
     pub staticlib: bool,
 }
 
@@ -436,6 +441,7 @@ struct ResponseArgument {
     literal: bool,
 }
 
+/// Iterator expanding `rustc` `@file` and `@shell:file` response-file arguments.
 pub struct ExpandResponseFile<'a> {
     cwd: &'a Path,
     stack: Vec<ResponseArgument>,
@@ -444,6 +450,7 @@ pub struct ExpandResponseFile<'a> {
 }
 
 impl<'a> ExpandResponseFile<'a> {
+    /// Creates an iterator expanding response files in `args` relative to `cwd`.
     pub fn new(cwd: &'a Path, args: &[OsString]) -> Self {
         ExpandResponseFile {
             stack: args.iter().rev().map(|arg| ResponseArgument {
@@ -484,9 +491,8 @@ impl Iterator for ExpandResponseFile<'_> {
             if literal {
                 return Some(self.observed_argument(arg));
             }
-            let path = match arg.split_prefix("@") {
-                Some(path) => path,
-                None => return Some(self.observed_argument(arg)),
+            let Some(path) = arg.split_prefix("@") else {
+                return Some(self.observed_argument(arg));
             };
 
             if self.shell_argfiles
@@ -530,6 +536,7 @@ impl Iterator for ExpandResponseFile<'_> {
     }
 }
 
+/// Parses a `rustc` command line and classifies whether the invocation is cacheable.
 pub fn parse_arguments(arguments: &[OsString], cwd: &Path) -> CompilerArguments<ParsedArguments> {
     let mut args = vec![];
 

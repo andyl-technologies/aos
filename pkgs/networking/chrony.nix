@@ -15,81 +15,26 @@
   isDarwin = stdenv.hostPlatform.isDarwin;
 in
   mkDerivation {
-    platformSupport = {
-      build = [
-        {
-          abi = ["gnu"];
-          os = ["linux"];
-        }
-      ];
-      host = [
-        {
-          abi = ["gnu"];
-          cpu = ["x86_64" "aarch64"];
-          os = ["linux"];
-        }
-        {
-          abi = ["darwin"];
-          cpu = ["x86_64" "aarch64"];
-          os = ["darwin"];
-        }
-      ];
-      target = [
-        {
-          abi = ["gnu"];
-          cpu = ["x86_64" "aarch64"];
-          os = ["linux"];
-        }
-        {
-          abi = ["darwin"];
-          cpu = ["x86_64" "aarch64"];
-          os = ["darwin"];
-        }
-      ];
-      role = "public-package";
-    };
+    platformSupport = lib.packagePlatform.presets.linuxAndDarwinToolchain;
     pname = "chrony";
-    smokeTest = lib.qualification.commandProbe {
-      "primary" = {
-        "artifacts" = [];
-        "expected" = "Chronyd accepts and normalizes all directives.";
-        "files" = {
+    smokeTest = lib.qualification.singleCommandProbe {
+      primary = {
+        input = "An offline chronyd configuration with a server and step threshold.";
+        operation = "Parse and print the configuration without starting chronyd.";
+        expected = "Chronyd accepts and normalizes all directives.";
+        argv = ["@out@/sbin/chronyd" "-p" "-f" "chrony.conf"];
+        files = {
           "chrony.conf" = "server 192.0.2.1 iburst offline\nmakestep 1.0 3\ndriftfile @work@/primary/chrony.drift\n";
         };
-        "input" = "An offline chronyd configuration with a server and step threshold.";
-        "operation" = "Parse and print the configuration without starting chronyd.";
-        "steps" = [
-          {
-            "argv" = [
-              "@out@/sbin/chronyd"
-              "-p"
-              "-f"
-              "chrony.conf"
-            ];
-            "exit_code" = 0;
-          }
-        ];
       };
-      "badInput" = {
-        "artifacts" = [];
-        "expected" = "Chronyd rejects the unknown directive with status 1.";
-        "files" = {
+      badInput = {
+        input = "A chronyd configuration containing an unknown directive.";
+        operation = "Parse the malformed configuration without starting chronyd.";
+        expected = "Chronyd rejects the unknown directive with status 1.";
+        argv = ["@out@/sbin/chronyd" "-p" "-f" "invalid.conf"];
+        files = {
           "invalid.conf" = "aos_unknown_directive 42\n";
         };
-        "input" = "A chronyd configuration containing an unknown directive.";
-        "operation" = "Parse the malformed configuration without starting chronyd.";
-        "steps" = [
-          {
-            "argv" = [
-              "@out@/sbin/chronyd"
-              "-p"
-              "-f"
-              "invalid.conf"
-            ];
-            "exit_code" = 1;
-            "observes_rejection" = true;
-          }
-        ];
       };
     };
 

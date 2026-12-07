@@ -41,9 +41,7 @@ use channel_sync::*;
 use extract::*;
 use trust::*;
 
-// ---------------------------------------------------------------------------
 // Types
-// ---------------------------------------------------------------------------
 
 /// A tracking target resolved to a concrete commit, plus the release tag
 /// it came from when the target was tag-shaped.
@@ -63,9 +61,7 @@ pub(super) const DEFAULT_CHANNEL_MAX_STALENESS_SECONDS: u64 = 14 * 24 * 60 * 60;
 /// multiplying a CDN miss latency across several serial waves.
 pub(super) const CHANNEL_PARTITION_FETCH_CONCURRENCY: usize = channel::PARTITION_COUNT;
 
-// ---------------------------------------------------------------------------
 // Main sync flow
-// ---------------------------------------------------------------------------
 
 /// Sync a git-transport registry.
 ///
@@ -157,7 +153,7 @@ pub async fn sync_git_with_continuity(
     let repo_dir = cache_dir.join(&config.name).join("repo.git");
     let progress = observer.transfer(&format!("Updating registry '{}'", config.name), 0);
 
-    // Step 1: Ensure repo; assemble the trusted key set.
+    // Ensure repo; assemble the trusted key set.
     progress.activity_phase("Preparing registry update");
     let key_store = KeyStore::new(trusted_keys_dirs.to_vec());
     let enforcing = signing_enforced(config);
@@ -204,7 +200,7 @@ pub async fn sync_git_with_continuity(
     // Reuse prior graph checks only when all object database bytes still match.
     let mut verified_objects = repo::VerifiedObjectGraph::load(&repo_dir).await;
 
-    // Step 2: Fetch refs.
+    // Fetch refs.
     progress.phase("Fetching registry objects");
     let fetch_roster_head = enforcing && uses_remote_head_roster(tracking_mode);
     let fetched_roster_head = if matches!(tracking_mode, TrackingMode::Channel(_)) {
@@ -256,7 +252,7 @@ pub async fn sync_git_with_continuity(
         None
     };
 
-    // Step 3: Resolve the current roster head separately from the selected
+    // Resolve the current roster head separately from the selected
     // release. Tag, version, and channel tracking may keep package contents
     // pinned to an old release while trust metadata continues to advance on
     // the registry head.
@@ -276,7 +272,7 @@ pub async fn sync_git_with_continuity(
             .unwrap_or_default()
     };
 
-    // Step 4: Pin the verified roster. The roster cursor has its own
+    // Pin the verified roster. The roster cursor has its own
     // anti-rollback state because selected release commits can remain fixed
     // under tag/version/channel tracking.
     let mut post_pin_trusted_keys = trusted_keys.clone();
@@ -298,7 +294,7 @@ pub async fn sync_git_with_continuity(
         pending_roster = Some(roster);
     }
 
-    // Step 5: Determine the selected release commit.
+    // Determine the selected release commit.
     let mut record_successful_freshness = true;
     let resolved_head = if let TrackingMode::Channel(channel_name) = tracking_mode {
         progress.activity_phase("Resolving signed release channel");
@@ -383,7 +379,7 @@ pub async fn sync_git_with_continuity(
         verify_head_commit(&repo_dir, &new_commit, selected_trusted_keys)?;
     }
 
-    // Step 6: Enforce selected-release fast-forward.
+    // Enforce selected-release fast-forward.
     if let Some(ref old_commit) = state.last_commit {
         enforce_fast_forward(&repo_dir, old_commit, &new_commit).await?;
     }
@@ -440,7 +436,7 @@ pub async fn sync_git_with_continuity(
         None
     };
 
-    // Step 7: Extract authenticated tree files used by consumers.
+    // Extract authenticated tree files used by consumers.
     progress.activity_phase("Installing registry catalog");
     let registry_cache_dir = cache_dir.join(&config.name);
     let packages_dir = registry_cache_dir.join("packages");

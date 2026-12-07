@@ -36,28 +36,7 @@
   pythonPath = map (dep: "${dep}/${sitePackages}") pythonDeps;
 in
   mkDerivation {
-    platformSupport = {
-      build = [
-        {
-          abi = ["gnu"];
-          os = ["linux"];
-        }
-      ];
-      host = [
-        {
-          abi = ["gnu"];
-          cpu = ["x86_64" "aarch64"];
-          os = ["linux"];
-        }
-        {
-          abi = ["darwin"];
-          cpu = ["x86_64" "aarch64"];
-          os = ["darwin"];
-        }
-      ];
-      target = [];
-      role = "public-package";
-    };
+    platformSupport = lib.packagePlatform.presets.linuxAndDarwinPublic;
 
     pname = "ansible-core";
     # ansible-core minor releases may remove deprecated features; patch
@@ -177,11 +156,12 @@ in
         }
       ];
 
-    smokeTest = lib.qualification.commandProbe {
+    smokeTest = lib.qualification.singleCommandProbe {
       primary = {
         input = "A local playbook that templates a file from inventory variables.";
         operation = "Run the playbook against localhost with the local connection.";
         expected = "The rendered file contains the templated value.";
+        argv = ["@python@" "probe.py"];
         files = {
           "inventory.ini" = "localhost ansible_connection=local greeting=aos\n";
           "play.yml" = ''
@@ -206,20 +186,14 @@ in
             print("ansible playbook passed")
           '';
         };
-        steps = [
-          {
-            argv = ["@python@" "probe.py"];
-            exit_code = 0;
-            stdout.exact = "ansible playbook passed\n";
-            stderr.exact = "";
-          }
-        ];
-        artifacts = [];
+        stdout = "ansible playbook passed\n";
+        stderr = "";
       };
       badInput = {
         input = "A playbook whose YAML has an unterminated flow sequence.";
         operation = "Check the playbook syntax.";
         expected = "ansible-playbook rejects the file before running any task.";
+        argv = ["@python@" "probe.py"];
         files = {
           "play.yml" = "- hosts: [localhost\n";
           "probe.py" = ''
@@ -235,16 +209,9 @@ in
             raise SystemExit(7)
           '';
         };
-        steps = [
-          {
-            argv = ["@python@" "probe.py"];
-            exit_code = 7;
-            observes_rejection = true;
-            stdout.exact = "";
-            stderr.exact = "ansible rejected invalid input\n";
-          }
-        ];
-        artifacts = [];
+        exitCode = 7;
+        stdout = "";
+        stderr = "ansible rejected invalid input\n";
       };
     };
 

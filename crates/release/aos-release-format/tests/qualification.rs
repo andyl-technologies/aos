@@ -13,9 +13,7 @@ use aos_release_format::{
     registry::{RegistryTier, channel_kind},
 };
 
-#[path = "../src/test_support/qualification/mod.rs"]
-#[allow(dead_code)]
-mod qualification_fixture;
+use aos_release_format::test_support::qualification as qualification_fixture;
 
 fn contract() -> QualificationContract {
     qualification_fixture::contract().unwrap()

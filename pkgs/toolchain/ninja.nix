@@ -12,84 +12,32 @@
   shellPatch = ./ninja-aos-shell.patch;
 in
   mkDerivation {
-    platformSupport = {
-      build = [
-        {
-          abi = ["gnu"];
-          os = ["linux"];
-        }
-      ];
-      host = [
-        {
-          abi = ["gnu"];
-          cpu = ["x86_64" "aarch64"];
-          os = ["linux"];
-        }
-        {
-          abi = ["darwin"];
-          cpu = ["x86_64" "aarch64"];
-          os = ["darwin"];
-        }
-      ];
-      target = [
-        {
-          abi = ["gnu"];
-          cpu = ["x86_64" "aarch64"];
-          os = ["linux"];
-        }
-        {
-          abi = ["darwin"];
-          cpu = ["x86_64" "aarch64"];
-          os = ["darwin"];
-        }
-      ];
-      role = "public-package";
-    };
+    platformSupport = lib.packagePlatform.presets.linuxAndDarwinToolchain;
     pname = "ninja";
-    smokeTest = lib.qualification.commandProbe {
-      "primary" = {
-        "artifacts" = [
-          {
-            "path" = "answer.txt";
-            "text" = "answer=42";
-          }
-        ];
-        "expected" = "Ninja creates the exact declared output artifact.";
-        "files" = {
+    smokeTest = lib.qualification.singleCommandProbe {
+      primary = {
+        input = "A Ninja graph whose sole rule writes answer=42.";
+        operation = "Execute the default edge through Ninja.";
+        expected = "Ninja creates the exact declared output artifact.";
+        argv = ["@out@/bin/ninja" "-f" "build.ninja"];
+        files = {
           "build.ninja" = "rule answer\n  command = @bash@ -c \"printf answer=42 > $out\"\nbuild answer.txt: answer\ndefault answer.txt\n";
         };
-        "input" = "A Ninja graph whose sole rule writes answer=42.";
-        "operation" = "Execute the default edge through Ninja.";
-        "steps" = [
+        artifacts = [
           {
-            "argv" = [
-              "@out@/bin/ninja"
-              "-f"
-              "build.ninja"
-            ];
-            "exit_code" = 0;
+            path = "answer.txt";
+            text = "answer=42";
           }
         ];
       };
-      "badInput" = {
-        "artifacts" = [];
-        "expected" = "Ninja rejects the graph with status 1.";
-        "files" = {
+      badInput = {
+        input = "A Ninja build edge missing the colon after its output.";
+        operation = "Parse the malformed build graph through Ninja.";
+        expected = "Ninja rejects the graph with status 1.";
+        argv = ["@out@/bin/ninja" "-f" "build.ninja"];
+        files = {
           "build.ninja" = "build answer.txt answer\n";
         };
-        "input" = "A Ninja build edge missing the colon after its output.";
-        "operation" = "Parse the malformed build graph through Ninja.";
-        "steps" = [
-          {
-            "argv" = [
-              "@out@/bin/ninja"
-              "-f"
-              "build.ninja"
-            ];
-            "exit_code" = 1;
-            "observes_rejection" = true;
-          }
-        ];
       };
     };
 

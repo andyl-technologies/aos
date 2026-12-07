@@ -1,15 +1,18 @@
 //! Staged package and store provenance validation before registry commits.
 
-use crate::registry_ops::git::{git, git_raw, git_try, registry_relative_path};
+use crate::registry_ops::git::{
+    index_files_with_prefix, read_tree_or_index_blob, registry_relative_path, staged_changed_paths,
+    tree_files_with_prefix,
+};
 use crate::registry_ops::provenance::statement::{
     ensure_safe_git_index_path, ensure_safe_git_jsonl_index_path,
     ensure_safe_package_provenance_statement_path,
-    validate_package_provenance_transparency_statement,
+    validate_transparency_statement,
 };
 use crate::registry_ops::provenance::{
     PACKAGE_PROVENANCE_TRANSPARENCY_LOG, PackageProvenanceTransparencyLogEntry,
     PackageTomlPlatformKey, StagedPackageProvenanceMeta,
-    ensure_package_provenance_transparency_bytes_extend_head,
+    ensure_transparency_bytes_extend_head,
     head_package_provenance_transparency_log, package_provenance_trusted_keys,
     parse_package_provenance_transparency_log,
 };
@@ -36,54 +39,45 @@ pub(in crate::registry_ops) fn git_tree_file_bytes(
     treeish: &str,
     path: &str,
 ) -> Result<Option<Vec<u8>>> {
-    let spec = if treeish.is_empty() {
-        format!(":{path}")
-    } else {
-        format!("{treeish}:{path}")
-    };
-    let (exists, _, _) = git_try(dir, &["cat-file", "-e", &spec])?;
-    if !exists {
-        return Ok(None);
-    }
-    git_raw(dir, &["show", &spec]).map(Some)
+    read_tree_or_index_blob(dir, treeish, path)
 }
 
-pub(in crate::registry_ops) fn staged_package_provenance_transparency_validation_needed(
+pub(in crate::registry_ops) fn staged_transparency_validation_needed(
     dir: &Path,
 ) -> Result<bool> {
-    let changed = git(dir, &["diff", "--cached", "--name-only"])?;
+    let changed = staged_changed_paths(dir)?;
     let log_changed = changed
-        .lines()
-        .any(|line| line.trim() == PACKAGE_PROVENANCE_TRANSPARENCY_LOG);
+        .iter()
+        .any(|path| path.trim() == PACKAGE_PROVENANCE_TRANSPARENCY_LOG);
     if log_changed {
         return Ok(true);
     }
     if !staged_package_toml_provenance_entries(dir)?.is_empty() {
         return Ok(true);
     }
-    let provenance_statement_changed = changed.lines().any(|line| {
-        let path = line.trim();
+    let provenance_statement_changed = changed.iter().any(|path| {
+        let path = path.trim();
         path.starts_with("provenance/") && path.ends_with(".intoto.jsonl")
     });
     if provenance_statement_changed {
         return Ok(true);
     }
     let store_record_changed = changed
-        .lines()
-        .any(|line| line.trim().starts_with("store/"));
+        .iter()
+        .any(|path| path.trim().starts_with("store/"));
     if store_record_changed && !indexed_package_toml_provenance_entries(dir)?.is_empty() {
         return Ok(true);
     }
     Ok(false)
 }
 
-pub(in crate::registry_ops) fn validate_staged_package_provenance_transparency_log(
+pub(in crate::registry_ops) fn validate_staged_transparency_log(
     dir: &Path,
 ) -> Result<()> {
     let log = git_index_file_bytes(dir, PACKAGE_PROVENANCE_TRANSPARENCY_LOG)?
         .context("staged package provenance transparency log is missing")?;
     if let Some(head_log) = head_package_provenance_transparency_log(dir)? {
-        ensure_package_provenance_transparency_bytes_extend_head(
+        ensure_transparency_bytes_extend_head(
             dir,
             &log,
             &head_log,
@@ -144,7 +138,7 @@ pub(in crate::registry_ops) fn validate_staged_package_provenance_transparency_l
                 entry.body.statement.path
             )
         })?;
-        validate_package_provenance_transparency_statement(
+        validate_transparency_statement(
             entry,
             &statement,
             &registry_name,
@@ -165,7 +159,7 @@ fn validate_staged_package_toml_provenance_entries(
     Ok(())
 }
 
-pub(in crate::registry_ops) fn validate_staged_package_toml_provenance_requirements(
+pub(in crate::registry_ops) fn validate_staged_toml_requirements(
     dir: &Path,
 ) -> Result<()> {
     for path in staged_changed_paths(dir)? {
@@ -821,38 +815,12 @@ fn ensure_staged_package_source(
     Ok(())
 }
 
-fn staged_changed_paths(dir: &Path) -> Result<Vec<String>> {
-    Ok(git(dir, &["diff", "--cached", "--name-only"])?
-        .lines()
-        .map(str::trim)
-        .filter(|path| !path.is_empty())
-        .map(ToString::to_string)
-        .collect())
-}
-
 fn git_ls_files(dir: &Path, pathspec: &str) -> Result<Vec<String>> {
-    Ok(git(dir, &["ls-files", "--", pathspec])?
-        .lines()
-        .map(str::trim)
-        .filter(|path| !path.is_empty())
-        .map(ToString::to_string)
-        .collect())
+    index_files_with_prefix(dir, pathspec)
 }
 
 fn git_ls_tree_files(dir: &Path, treeish: &str, pathspec: &str) -> Result<Vec<String>> {
-    let (ok, stdout, _) = git_try(
-        dir,
-        &["ls-tree", "-r", "--name-only", treeish, "--", pathspec],
-    )?;
-    if !ok {
-        return Ok(Vec::new());
-    }
-    Ok(stdout
-        .lines()
-        .map(str::trim)
-        .filter(|path| !path.is_empty())
-        .map(ToString::to_string)
-        .collect())
+    tree_files_with_prefix(dir, treeish, pathspec)
 }
 
 fn is_package_toml_path(path: &str) -> bool {

@@ -64,39 +64,7 @@
   };
 in
   mkGoPackage {
-    platformSupport = {
-      build = [
-        {
-          abi = ["gnu"];
-          os = ["linux"];
-        }
-      ];
-      host = [
-        {
-          abi = ["gnu"];
-          cpu = ["x86_64" "aarch64"];
-          os = ["linux"];
-        }
-        {
-          abi = ["darwin"];
-          cpu = ["x86_64" "aarch64"];
-          os = ["darwin"];
-        }
-      ];
-      target = [
-        {
-          abi = ["gnu"];
-          cpu = ["x86_64" "aarch64"];
-          os = ["linux"];
-        }
-        {
-          abi = ["darwin"];
-          cpu = ["x86_64" "aarch64"];
-          os = ["darwin"];
-        }
-      ];
-      role = "public-package";
-    };
+    platformSupport = lib.packagePlatform.presets.linuxAndDarwinToolchain;
 
     pname = "actionlint";
     inherit version src goModules;
@@ -116,11 +84,12 @@ in
       cp LICENSE.txt "$out/share/licenses/actionlint/"
     '';
 
-    smokeTest = lib.qualification.commandProbe {
+    smokeTest = lib.qualification.singleCommandProbe {
       primary = {
         input = "A valid GitHub Actions workflow file.";
         operation = "Lint the workflow file with external shellcheck and pyflakes integrations disabled.";
         expected = "actionlint accepts the valid workflow with no diagnostics.";
+        argv = ["@out@/bin/actionlint" "-no-color" "-shellcheck=" "-pyflakes=" "workflow.yml"];
         files = {
           "workflow.yml" = ''
             name: CI
@@ -132,26 +101,14 @@ in
                   - run: echo ok
           '';
         };
-        steps = [
-          {
-            argv = [
-              "@out@/bin/actionlint"
-              "-no-color"
-              "-shellcheck="
-              "-pyflakes="
-              "workflow.yml"
-            ];
-            exit_code = 0;
-            stdout.exact = "";
-            stderr.exact = "";
-          }
-        ];
-        artifacts = [];
+        stdout = "";
+        stderr = "";
       };
       badInput = {
         input = "A GitHub Actions workflow referencing an undefined job in needs.";
         operation = "Lint the broken workflow with actionlint.";
         expected = "actionlint reports the error and exits with status 1.";
+        argv = ["@out@/bin/actionlint" "-no-color" "-shellcheck=" "-pyflakes=" "broken.yml"];
         files = {
           "broken.yml" = ''
             name: Broken
@@ -164,21 +121,7 @@ in
                   - run: echo nope
           '';
         };
-        steps = [
-          {
-            argv = [
-              "@out@/bin/actionlint"
-              "-no-color"
-              "-shellcheck="
-              "-pyflakes="
-              "broken.yml"
-            ];
-            exit_code = 1;
-            observes_rejection = true;
-            stderr.exact = "";
-          }
-        ];
-        artifacts = [];
+        stderr = "";
       };
     };
 

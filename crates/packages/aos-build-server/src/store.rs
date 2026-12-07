@@ -36,21 +36,6 @@ pub struct DbPathInfo {
     pub refs: Vec<String>,
 }
 
-impl DbPathInfo {
-    /// Converts to the canonical `aos_nix::PathInfo` type, dropping
-    /// the DB-specific `id`.
-    pub fn to_path_info(&self) -> aos_nix::PathInfo {
-        aos_nix::PathInfo {
-            path: self.path.clone(),
-            nar_hash: self.nar_hash.clone(),
-            nar_size: u64::try_from(self.nar_size).unwrap_or(0),
-            references: self.refs.clone(),
-            deriver: self.deriver.clone(),
-            signatures: self.sigs.clone(),
-        }
-    }
-}
-
 /// Read-only handle to the Nix store SQLite database.
 ///
 /// The connection is wrapped in an `Arc<Mutex<_>>` because
@@ -106,20 +91,6 @@ impl NixStore {
         tokio::task::spawn_blocking(move || store.path_info(&store_path))
             .await
             .context("path_info blocking task failed")?
-    }
-
-    /// Async wrapper around [`Self::is_valid_path_or_hash`] offloaded via
-    /// [`tokio::task::spawn_blocking`].
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the blocking task fails or the underlying SQLite
-    /// query returns an error.
-    pub async fn is_valid_path_or_hash_async(&self, path_or_hash: String) -> Result<bool> {
-        let store = self.clone();
-        tokio::task::spawn_blocking(move || store.is_valid_path_or_hash(&path_or_hash))
-            .await
-            .context("is_valid_path_or_hash blocking task failed")?
     }
 
     /// Looks up a store path by its full path string.
@@ -368,7 +339,7 @@ mod tests {
             .path_info("/var/lib/aos/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-demo-1.0")?
             .expect("path must exist");
         assert!(info.sigs.is_empty());
-        assert_eq!(info.to_path_info().nar_size, 123);
+        assert_eq!(info.nar_size, 123);
 
         Ok(())
     }

@@ -20,8 +20,8 @@ use super::conditional::{
     outcome_with_reported_versions, read_small_object, send_conditional_put, validate_relative_path,
 };
 use super::{
-    CacheBackend, ConditionalObjectStore, ConditionalOutcome, Expectation, NixBinaryCache,
-    ObjectStore, ObjectVersion, TransferOptions, add_static_metadata_headers,
+    CacheBackend, ConditionalOutcome, Expectation, ObjectVersion, TransferOptions,
+    add_static_metadata_headers,
 };
 
 /// SFTP cache backend.
@@ -80,7 +80,7 @@ impl SftpBackend {
 }
 
 #[async_trait]
-impl ObjectStore for SftpBackend {
+impl CacheBackend for SftpBackend {
     async fn exists(&self, relative_path: &str) -> Result<bool> {
         let url = self.remote_url(relative_path.trim_start_matches('/'));
         let result = self.engine.head(&url).await?;
@@ -133,10 +133,6 @@ impl ObjectStore for SftpBackend {
             .with_context(|| format!("uploading static file via SFTP: {url}"))?;
         Ok(())
     }
-}
-
-#[async_trait]
-impl ConditionalObjectStore for SftpBackend {
     async fn get_static_object(
         &self,
         relative_path: &str,
@@ -174,10 +170,6 @@ impl ConditionalObjectStore for SftpBackend {
         .await?;
         outcome_with_reported_versions(&url, response)
     }
-}
-
-#[async_trait]
-impl NixBinaryCache for SftpBackend {
     async fn has_narinfo(&self, store_hash: &str) -> Result<bool> {
         let url = self.narinfo_url(store_hash);
         let result = self.engine.head(&url).await?;
@@ -275,10 +267,6 @@ impl NixBinaryCache for SftpBackend {
             .context("writing nix-cache-info via SFTP")?;
         Ok(())
     }
-}
-
-#[async_trait]
-impl CacheBackend for SftpBackend {
     fn transfer_manager(&self) -> Option<&TransferEngine> {
         Some(self.engine.as_ref())
     }

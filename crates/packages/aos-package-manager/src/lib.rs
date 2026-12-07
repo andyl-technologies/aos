@@ -15,17 +15,17 @@
 //! [`install`], [`remove`], [`upgrade`], and [`rollback`] implement profile
 //! mutations; [`update`], [`query`], [`deps`], [`hold`], [`clean`], [`verify`],
 //! and [`source`] provide acquisition, discovery, and maintenance operations.
-//! [`sysroot`] owns image generations and boot transitions.
+//! Immutable image rollout and boot-configuration adoption live in
+//! `aos-image-rollout`; shared read-only sysroot helpers live in [`sysroot_info`].
 
 pub mod attestation;
-pub mod boot_configuration;
 mod cancellation;
 pub use cancellation::AbilityCancellationGuard;
 pub mod clean;
-pub(crate) mod confirm;
+pub mod confirm;
 use aos_registry_client::config;
 pub mod config_eval;
-pub mod config_trust;
+pub use aos_platform_metadata::trust as config_trust;
 mod container_environment;
 pub mod container_init_sync;
 mod container_runtime;
@@ -43,9 +43,9 @@ pub mod images;
 pub mod install;
 
 pub mod native_deployment;
-mod native_registry;
-pub(crate) mod package_attestation;
-pub use package_attestation::PackageQuoteArtifacts;
+pub mod native_registry;
+pub(crate) use aos_package_attestation as package_attestation;
+pub use aos_package_attestation::PackageQuoteArtifacts;
 
 /// Reports whether the configured local attestation terminal can address a TPM.
 ///
@@ -80,11 +80,11 @@ pub mod resolve;
 pub mod rollback;
 mod runtime_authoring;
 pub mod runtime_boundary;
-pub(crate) mod runtime_modules;
+pub mod runtime_modules;
 use aos_registry_client::security;
 pub mod source;
 pub mod store;
-pub mod sysroot;
+pub mod sysroot_info;
 pub mod sysroot_lock;
 pub mod types;
 pub mod update;
@@ -103,7 +103,7 @@ pub use cli::{
     ImageCommand, ImageTransitionOptions, OptionsCommand, PackageCommand, RuntimeConfigCommand,
     TrustCommand,
 };
-pub use dispatch::run;
+pub use dispatch::{prepare_command_environment, run, validate_system_transition_options};
 #[cfg(test)]
 pub(crate) use runtime_config::run_runtime_config_command;
 

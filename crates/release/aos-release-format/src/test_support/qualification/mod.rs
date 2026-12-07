@@ -4,7 +4,7 @@
 
 use std::collections::BTreeMap;
 
-use anyhow::Result;
+use anyhow::{Context as _, Result, bail};
 use aos_release_format::digest::Sha256Digest;
 use aos_release_format::qualification::capabilities::{
     CapabilityEvidence, ImageCapabilities, StageCapabilities,
@@ -13,19 +13,66 @@ use aos_release_format::qualification::claims::{AssessmentReference, Compatibili
 use aos_release_format::qualification::environment::{
     Backend, CpuIdentity, DeviceInventory, EnvironmentInventory, LayerInventory,
 };
-use aos_release_format::release_tests::{NativeAdapterMatrixSpec, ReleaseTest};
+use aos_release_format::release_tests::{
+    CheckResult, NATIVE_ADAPTER_MATRIX_ENVIRONMENT_V1, NATIVE_ADAPTER_MATRIX_OBSERVATION_V1,
+    NativeAdapterCellObservation, NativeAdapterMatrixComponentIdentity,
+    NativeAdapterMatrixEnvironment, NativeAdapterMatrixEnvironmentStatus,
+    NativeAdapterMatrixObservation, NativeAdapterMatrixSpec, NativeAdapterPostconditionProbe,
+    NativeOperationCohortObservation, NativeOperationCohortSpec, NativeOperationQualificationSpec,
+    ReleaseTest, native_adapter_applicable_cells, native_adapter_expected_disposition,
+};
 use serde_json::{Value, json};
 
 mod contract;
 
 pub use contract::contract;
 
+/// Synthetic native-adapter matrix environment and observation for one test case.
+pub struct SyntheticNativeAdapterMatrix {
+    /// Canonical digest of `observation.environment`.
+    pub environment_digest: Sha256Digest,
+    /// Passing observation covering every authored cohort and applicable cell.
+    pub observation: NativeAdapterMatrixObservation,
+    /// Total applicable cells reported across all cohorts.
+    pub cell_count: u64,
+    /// Total postconditions reported across all applicable cells.
+    pub postcondition_count: u64,
+}
+
+/// Maps a native-adapter matrix postcondition identifier to its required probe kind.
+///
+/// # Errors
+///
+/// Returns an error if `postcondition` is not in the closed native-adapter probe table.
+pub fn native_adapter_matrix_probe_kind(postcondition: &str) -> Result<&'static str> {
+    Ok(match postcondition {
+        "durable-attempt-state-classified" => "journal-timeline",
+        "at-most-one-resource-owner" => "ownership-inventory",
+        "foreign-resources-unchanged" => "foreign-resource-snapshot",
+        "dependent-effects-not-executed" => "dependency-barrier",
+        "fresh-receiving-authority" => "authority-incarnation",
+        "compatible-state-adopted" => "state-adoption",
+        "exactly-one-resource-owner" => "exact-ownership-inventory",
+        "transfer-rejected-before-candidate-effect" => "transfer-rejection",
+        "predecessor-remains-sole-owner" => "predecessor-ownership",
+        "current-grants-reauthorized" => "authority-grants",
+        "retained-target-identity-preserved" => "target-identity",
+        "prerequisite-failure-recorded" => "prerequisite-failure",
+        "foreign-attempt-rejected-before-mutation" => "foreign-attempt-rejection",
+        _ => bail!("matrix fixture has an unknown postcondition: {postcondition}"),
+    })
+}
+
 /// Builds the smallest matrix fixture that exercises cross-adapter references.
 ///
 /// Two adapters make ordering, duplicate-reference, and cross-cell replay tests
 /// meaningful. The qualification contract and focused matrix tests share this
 /// constructor so the synthetic matrix is authored only once.
-pub(crate) fn native_adapter_matrix_spec() -> NativeAdapterMatrixSpec {
+///
+/// # Errors
+///
+/// Returns an error if the synthetic specification cannot be serialized or decoded.
+pub fn native_adapter_matrix_spec() -> Result<NativeAdapterMatrixSpec> {
     let applicability = json!({
         "required_actions": [],
         "required_resource_lifetimes": [],
@@ -56,15 +103,16 @@ pub(crate) fn native_adapter_matrix_spec() -> NativeAdapterMatrixSpec {
             })
         })
         .collect::<Vec<_>>();
-    let adapters = ["fixture-a", "fixture-z"].map(|name| {
+    let mut adapters = Vec::with_capacity(2);
+    for name in ["fixture-a", "fixture-z"] {
         let identity = vec!["fixture", "host", name, "fixture", name, "subject"];
-        let identity_digest = Sha256Digest::of_bytes(
-            aos_release_format::canonical::to_vec(&identity).expect("synthetic effect identity serializes")
-        ).to_string();
-        let effect_id = identity_digest.strip_prefix("sha256:")
-            .expect("canonical digest contains its algorithm");
+        let identity_digest =
+            Sha256Digest::of_bytes(aos_release_format::canonical::to_vec(&identity)?).to_string();
+        let effect_id = identity_digest
+            .strip_prefix("sha256:")
+            .context("canonical digest lacks sha256 prefix")?;
         let artifact = format!("/nix/store/0123456789abcdfghijklmnpqrsvwxyz-{name}-handler");
-        json!({
+        adapters.push(json!({
             "adapter": name,
             "conformance_families": ["durability-recovery"],
             "operation": {
@@ -81,15 +129,15 @@ pub(crate) fn native_adapter_matrix_spec() -> NativeAdapterMatrixSpec {
                 "state_format": format!("sha256:{}", "b".repeat(64)),
             },
             "scope": ["fixture","host"],
-        })
-    });
+        }));
+    }
     let cells = adapters
         .iter()
         .map(|adapter| {
             let name = adapter["adapter"]
                 .as_str()
-                .expect("synthetic adapter name is a string");
-            json!({
+                .context("synthetic adapter name is not a string")?;
+            Ok(json!({
                 "id": format!(
                     "{name}/fixture/{name}/apply/durability-recovery/interrupt-before-acquisition"
                 ),
@@ -108,9 +156,9 @@ pub(crate) fn native_adapter_matrix_spec() -> NativeAdapterMatrixSpec {
                 "postconditions": postcondition_names,
                 "postcondition_kinds": postcondition_kinds,
                 "invalidated_by": ["subject", "policy", "executor", "environment"],
-            })
+            }))
         })
-        .collect::<Vec<_>>();
+        .collect::<Result<Vec<_>>>()?;
     let applicable_cell_ids = cells
         .iter()
         .map(|cell| cell["id"].clone())
@@ -148,9 +196,14 @@ pub(crate) fn native_adapter_matrix_spec() -> NativeAdapterMatrixSpec {
         },
     });
 
-    serde_json::from_value(value).expect("the synthetic native adapter matrix is valid")
+    serde_json::from_value(value).context("decoding synthetic native adapter matrix spec")
 }
 
+/// Builds synthetic `aos.image.metadata/v2` JSON with minimal capabilities for tests.
+///
+/// # Errors
+///
+/// Returns an error if the synthetic metadata cannot be constructed.
 pub fn metadata() -> Result<Value> {
     let capabilities = ImageCapabilities {
         configuration: Vec::new(),
@@ -177,6 +230,11 @@ pub fn metadata() -> Result<Value> {
     )
 }
 
+/// Builds synthetic image capability evidence when `case` targets an image.
+///
+/// # Errors
+///
+/// Returns an error if synthetic metadata construction fails.
 pub fn capabilities(case: &ReleaseTest) -> Result<Option<CapabilityEvidence>> {
     if !case
         .target
@@ -196,6 +254,11 @@ pub fn capabilities(case: &ReleaseTest) -> Result<Option<CapabilityEvidence>> {
         .transpose()
 }
 
+/// Builds a synthetic [`EnvironmentInventory`] matching the test case target scope.
+///
+/// # Errors
+///
+/// Returns an error if capability metadata decoding or digesting fails.
 pub fn environment(case: &ReleaseTest) -> Result<Option<EnvironmentInventory>> {
     let Some(scope) = case.target.as_ref().map(|target| &target.environment) else {
         return Ok(None);
@@ -278,6 +341,7 @@ pub fn environment(case: &ReleaseTest) -> Result<Option<EnvironmentInventory>> {
     }))
 }
 
+/// Returns baseline synthetic measurement counters satisfying contract floors.
 pub fn measurements() -> BTreeMap<String, u64> {
     [
         ("reboot_cycles", 10),
@@ -292,6 +356,11 @@ pub fn measurements() -> BTreeMap<String, u64> {
     .collect()
 }
 
+/// Builds a synthetic [`CompatibilityAssessment`] bound to the target environment profile.
+///
+/// # Errors
+///
+/// Returns an error if canonical digest computation for the environment profile fails.
 pub fn assessment(case: &ReleaseTest) -> Result<Option<CompatibilityAssessment>> {
     case.target
         .as_ref()
@@ -315,51 +384,209 @@ pub fn assessment(case: &ReleaseTest) -> Result<Option<CompatibilityAssessment>>
 }
 
 /// Builds an authored one-cohort qualification specification for protocol tests.
-pub(crate) fn native_operation_spec()
--> aos_release_format::release_tests::NativeOperationQualificationSpec {
-    let matrix_spec = native_adapter_matrix_spec();
-    aos_release_format::release_tests::NativeOperationQualificationSpec {
+///
+/// # Errors
+///
+/// Returns an error if the underlying synthetic matrix specification cannot be built.
+pub fn native_operation_spec() -> Result<NativeOperationQualificationSpec> {
+    let matrix_spec = native_adapter_matrix_spec()?;
+    Ok(NativeOperationQualificationSpec {
         schema: "aos.qualification.native-operation-spec".into(),
         required_operations: matrix_spec.required_operations.clone(),
-        cohorts: vec![
-            aos_release_format::release_tests::NativeOperationCohortSpec {
-                id: "synthetic-cohort".into(),
-                matrix_spec,
-                selected_evaluation: aos_release_format::release_tests::NativeSelectedEvaluation {
-                    role:
-                        aos_release_format::release_tests::NativeEvaluationRole::CandidateBaseline,
-                    locator: "/nix/store/0123456789abcdfghijklmnpqrsvwxyz-synthetic-evaluation"
-                        .into(),
-                    scenario_sources: Vec::new(),
-                },
-                adoption_evaluation: aos_release_format::release_tests::NativeSelectedEvaluation {
-                    role:
-                        aos_release_format::release_tests::NativeEvaluationRole::CandidateBaseline,
-                    locator: "/nix/store/0123456789abcdfghijklmnpqrsvwxyz-synthetic-evaluation"
-                        .into(),
-                    scenario_sources: Vec::new(),
-                },
+        cohorts: vec![NativeOperationCohortSpec {
+            id: "synthetic-cohort".into(),
+            matrix_spec,
+            selected_evaluation: aos_release_format::release_tests::NativeSelectedEvaluation {
+                role: aos_release_format::release_tests::NativeEvaluationRole::CandidateBaseline,
+                locator: "/nix/store/0123456789abcdfghijklmnpqrsvwxyz-synthetic-evaluation".into(),
+                scenario_sources: Vec::new(),
             },
-        ],
-    }
+            adoption_evaluation: aos_release_format::release_tests::NativeSelectedEvaluation {
+                role: aos_release_format::release_tests::NativeEvaluationRole::CandidateBaseline,
+                locator: "/nix/store/0123456789abcdfghijklmnpqrsvwxyz-synthetic-evaluation".into(),
+                scenario_sources: Vec::new(),
+            },
+        }],
+    })
 }
 
 /// Retains an observation in its exact synthetic authored cohort context.
-pub(crate) fn native_cohort_observation(
-    authored: &aos_release_format::release_tests::NativeOperationCohortSpec,
-    cells: Vec<aos_release_format::release_tests::NativeAdapterCellObservation>,
-) -> aos_release_format::release_tests::NativeOperationCohortObservation {
-    aos_release_format::release_tests::NativeOperationCohortObservation {
+///
+/// # Errors
+///
+/// Returns an error if the authored matrix specification fails canonical serialization.
+pub fn native_cohort_observation(
+    authored: &NativeOperationCohortSpec,
+    cells: Vec<NativeAdapterCellObservation>,
+) -> Result<NativeOperationCohortObservation> {
+    Ok(NativeOperationCohortObservation {
         id: authored.id.clone(),
         matrix_spec: authored.matrix_spec.clone(),
         selected_evaluation: authored.selected_evaluation.clone(),
         adoption_evaluation: authored.adoption_evaluation.clone(),
-        spec_digest: Sha256Digest::of_bytes(
-            aos_release_format::canonical::to_vec(&authored.matrix_spec)
-                .expect("synthetic matrix serializes"),
-        ),
+        spec_digest: Sha256Digest::of_bytes(aos_release_format::canonical::to_vec(
+            &authored.matrix_spec,
+        )?),
         adoption_digest: aos_core::Sha256Digest::of_bytes("synthetic adopted baseline"),
-        candidate_digest: Sha256Digest::of_bytes("synthetic candidate bytes"),
+        candidate_digest: aos_core::Sha256Digest::of_bytes("synthetic candidate bytes"),
         cells,
-    }
+    })
+}
+
+/// Builds a complete passing synthetic [`NativeAdapterMatrixObservation`] for `case`.
+///
+/// Shared by `aos-release-format` verifier/matrix tests and the `aos-cli` fleet
+/// fixture so synthetic native-adapter matrix observations stay aligned with
+/// `validate_native_adapter_matrix_observation`.
+///
+/// # Errors
+///
+/// Returns an error if `case` omits its `native_operation_spec` or `predecessor`,
+/// contains an unrecognized scenario or postcondition, or fails canonical serialization.
+pub fn synthetic_native_adapter_matrix(
+    case: &ReleaseTest,
+    executor_digest: Sha256Digest,
+    cohort_label: &str,
+    postcondition_detail: &str,
+) -> Result<SyntheticNativeAdapterMatrix> {
+    let qualification = case
+        .native_operation_spec
+        .as_ref()
+        .context("matrix fixture case lacks its exact specification")?;
+    let predecessor = case
+        .predecessor
+        .as_ref()
+        .context("matrix fixture case lacks its frozen predecessor")?;
+    let component = |name: &str, label: &str| NativeAdapterMatrixComponentIdentity {
+        name: name.into(),
+        version: "fixture-v1".into(),
+        digest: Sha256Digest::of_bytes(label),
+    };
+    let environment = NativeAdapterMatrixEnvironment {
+        schema_version: NATIVE_ADAPTER_MATRIX_ENVIRONMENT_V1.into(),
+        status: NativeAdapterMatrixEnvironmentStatus::Production,
+        platform: aos_release_format::platform::Platform::X86_64Linux,
+        scenario_registry_digest: executor_digest,
+        candidate_subjects_digest: case.subjects_digest,
+        predecessor_manifest_digest: predecessor.manifest_digest,
+        unqualified_reason: None,
+        cohort: Some(cohort_label.into()),
+        qemu: Some(component("qemu", "fixture-matrix-qemu")),
+        firmware: Some(component("firmware", "fixture-matrix-firmware")),
+        guest_kernel: Some(component("guest-kernel", "fixture-matrix-kernel")),
+        fault_injection_tool: Some(component("fault-injection-tool", "fixture-matrix-fault-tool")),
+        harness: Some(component("matrix-harness", "fixture-matrix-harness")),
+    };
+    let environment_digest =
+        Sha256Digest::of_bytes(aos_release_format::canonical::to_vec(&environment)?);
+
+    let cohorts = qualification
+        .cohorts
+        .iter()
+        .map(|authored| {
+            let cells = native_adapter_applicable_cells(&authored.matrix_spec)
+                .into_iter()
+                .map(|cell| {
+                    let cell_digest =
+                        Sha256Digest::of_bytes(aos_release_format::canonical::to_vec(cell)?);
+                    let disposition = native_adapter_expected_disposition(cell)
+                        .context("matrix fixture has an unknown scenario")?;
+                    let cohort_subject = json!({
+                        "schema": "aos.release.native-adapter-cell-cohort-subject/v1",
+                        "cell_id": cell.id,
+                        "cell_digest": cell_digest,
+                        "boundary": cell.boundary,
+                        "failure": cell.failure,
+                        "candidate": cell.candidate,
+                        "predecessor": cell.predecessor,
+                        "subject": {
+                            "schema": "aos.test.native-adapter-cohort-subject/v1",
+                            "cohort": authored.id,
+                            "operation": cell.id,
+                        },
+                    });
+                    let cohort_subject_digest = Sha256Digest::of_bytes(
+                        aos_release_format::canonical::to_vec(&cohort_subject)?,
+                    );
+                    let probes = cell
+                        .postconditions
+                        .iter()
+                        .map(|postcondition| {
+                            let observations = BTreeMap::from([(
+                                "fixture-observation".into(),
+                                json!(format!("{}:{}:{postcondition}", authored.id, cell.id)),
+                            )]);
+                            let observation_digest = Sha256Digest::of_bytes(
+                                aos_release_format::canonical::to_vec(&observations)?,
+                            );
+                            let kind = match cell.postcondition_kinds.get(postcondition) {
+                                Some(authored_kind) => authored_kind.clone(),
+                                None => native_adapter_matrix_probe_kind(postcondition)?.into(),
+                            };
+                            Ok((
+                                postcondition.clone(),
+                                NativeAdapterPostconditionProbe {
+                                    schema_version:
+                                        "aos.release.native-adapter-postcondition-probe/v1".into(),
+                                    kind,
+                                    cell_id: cell.id.clone(),
+                                    cell_digest,
+                                    disposition: disposition.into(),
+                                    subject_digest: case.subjects_digest,
+                                    cohort_subject_digest,
+                                    observation_digest,
+                                    observations,
+                                },
+                            ))
+                        })
+                        .collect::<Result<BTreeMap<_, _>>>()?;
+                    Ok(NativeAdapterCellObservation {
+                        id: cell.id.clone(),
+                        cell_digest,
+                        environment_digest,
+                        cohort_subject: Some(cohort_subject),
+                        postconditions: cell
+                            .postconditions
+                            .iter()
+                            .map(|postcondition| {
+                                (
+                                    postcondition.clone(),
+                                    CheckResult {
+                                        passed: true,
+                                        detail: postcondition_detail.into(),
+                                    },
+                                )
+                            })
+                            .collect(),
+                        probes,
+                    })
+                })
+                .collect::<Result<Vec<_>>>()?;
+            native_cohort_observation(authored, cells)
+        })
+        .collect::<Result<Vec<_>>>()?;
+
+    let cell_count = u64::try_from(
+        cohorts
+            .iter()
+            .map(|cohort| cohort.cells.len())
+            .sum::<usize>(),
+    )?;
+    let postcondition_count = cohorts
+        .iter()
+        .flat_map(|cohort| &cohort.cells)
+        .try_fold(0_u64, |count, cell| {
+            Ok::<_, std::num::TryFromIntError>(count + u64::try_from(cell.postconditions.len())?)
+        })?;
+
+    Ok(SyntheticNativeAdapterMatrix {
+        environment_digest,
+        observation: NativeAdapterMatrixObservation {
+            schema_version: NATIVE_ADAPTER_MATRIX_OBSERVATION_V1.into(),
+            environment,
+            cohorts,
+        },
+        cell_count,
+        postcondition_count,
+    })
 }

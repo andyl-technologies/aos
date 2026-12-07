@@ -21,7 +21,6 @@ import subprocess
 import sys
 import time
 import tomllib
-import urllib.parse
 from typing import Any
 
 _SUPPORT_ROOT = pathlib.Path(__file__).resolve().parent
@@ -29,6 +28,17 @@ if (_SUPPORT_ROOT / "aos_qualification").is_dir() and str(_SUPPORT_ROOT) not in 
     sys.path.insert(0, str(_SUPPORT_ROOT))
 
 from aos_qualification.common import canonical, digest, raw_digest, read_json, sha256_file
+from aos_qualification.nar import one
+from aos_qualification.scenario import (
+    MANIFEST_OBJECT,
+    build_scenario_report,
+    generate_ed25519_keypair,
+    index_manifest_artifacts,
+    utc_timestamp,
+    validate_downloaded_object,
+    validate_manifest_binding,
+    validate_staging_hub_url,
+)
 
 
 ROOT = pathlib.Path.cwd()
@@ -65,7 +75,6 @@ IMAGE_SUPPORT = pathlib.Path(os.environ["AOS_QUALIFICATION_IMAGE_SUPPORT"])
 NAR_SUPPORT = pathlib.Path(os.environ["AOS_QUALIFICATION_NAR_SUPPORT"])
 
 IMAGE_VARIANT = "server"
-MANIFEST_OBJECT = "control/release-manifest-envelope"
 ASSEMBLY_MEDIA_TYPE = "application/vnd.aos.image.unsigned-assembly.v3+json"
 FINALIZED_SET_MEDIA_TYPE = "application/vnd.aos.image.finalized-set.v1+json"
 
@@ -99,14 +108,6 @@ MATRIX_COHORT = (
 )
 
 
-def one(values: list[Any], label: str) -> Any:
-    """Selects one structurally unique value or rejects the input."""
-
-    if len(values) != 1:
-        raise RuntimeError(f"expected one {label}, found {len(values)}")
-    return values[0]
-
-
 def local_artifact_id(identity: str) -> str:
     """Returns the stable finalizer-local suffix of an artifact identity."""
 
@@ -128,91 +129,6 @@ class PublishedImageMachine(IMAGE.VirtualMachine):
         self.metadata_free_reboots = 0
         self.expected_image_role = "candidate"
         self.rollout_branch = ""
-
-    def _ssh_arguments(self, command: str) -> list[str]:
-        return [
-            IMAGE.SSH,
-            "-i",
-            str(self.ssh_key),
-            "-p",
-            str(self.port),
-            "-o",
-            "BatchMode=yes",
-            "-o",
-            "IdentitiesOnly=yes",
-            "-o",
-            "StrictHostKeyChecking=no",
-            "-o",
-            "UserKnownHostsFile=/dev/null",
-            "-o",
-            "LogLevel=ERROR",
-            "root@127.0.0.1",
-            command,
-        ]
-
-    def execute(self, command: str, timeout: float = 600) -> tuple[int, str, str]:
-        print(f"[{self.name}] {command.splitlines()[0][:160]}", flush=True)
-        result = subprocess.run(
-            self._ssh_arguments(command),
-            check=False,
-            text=True,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            timeout=timeout,
-        )
-        return result.returncode, result.stdout, result.stderr
-
-    def succeed(self, *commands: str, timeout: float = 600) -> str:
-        output = ""
-        for command in commands:
-            status, output, error = self.execute(command, timeout=timeout)
-            if status != 0:
-                raise RuntimeError(
-                    f"guest command failed ({status}): {command}\n"
-                    + output
-                    + error
-                )
-        return output
-
-    def fail(self, *commands: str, timeout: float = 600) -> str:
-        output = ""
-        for command in commands:
-            status, output, error = self.execute(command, timeout=timeout)
-            if status == 0:
-                raise RuntimeError(f"guest command unexpectedly succeeded: {command}")
-            if status == 255:
-                raise RuntimeError(
-                    f"SSH transport failed while expecting guest rejection: {command}\n"
-                    + output
-                    + error
-                )
-        return output
-
-    def wait_until_succeeds(
-        self, command: str, timeout: float = 60, poll: float = 0.5
-    ) -> str:
-        deadline = time.monotonic() + timeout
-        last = (1, "", "")
-        while time.monotonic() < deadline:
-            try:
-                last = self.execute(command, timeout=min(30, timeout))
-            except (OSError, subprocess.TimeoutExpired) as error:
-                last = (1, "", str(error))
-            if last[0] == 0:
-                return last[1]
-            time.sleep(poll)
-        raise RuntimeError(
-            f"guest command did not succeed within {timeout}s: {command}\n"
-            + last[1]
-            + last[2]
-        )
-
-    def wait_for_unit(
-        self, unit: str, state: str = "active", timeout: float = 60
-    ) -> None:
-        self.wait_until_succeeds(
-            f"systemctl is-active --quiet {unit}", timeout=timeout
-        )
 
     def guest_tool(self, name: str) -> str:
         try:
@@ -269,25 +185,11 @@ class PublishedImageMachine(IMAGE.VirtualMachine):
         self.scenario.assert_running_published_boot(self)
         return self.scenario.boot_identity, canonical(self.scenario.initrd_contract)
 
-    def _stop_after_exit(self) -> None:
-        if self.serial is not None:
-            self.serial.close()
-            self.serial = None
-        if self.swtpm is not None and self.swtpm.poll() is None:
-            self.swtpm.terminate()
-            try:
-                self.swtpm.wait(timeout=20)
-            except subprocess.TimeoutExpired:
-                self.swtpm.kill()
-                self.swtpm.wait(timeout=20)
-        self.qemu = None
-        self.swtpm = None
-
     def reboot_without_metadata(self, timeout: float = 600) -> None:
         self.attach_host_config = False
         self.ssh("systemctl poweroff", timeout=30, check=False)
         self._wait_exit(int(timeout))
-        self._stop_after_exit()
+        self.stop_processes()
         self.start()
         self.metadata_free_reboots += 1
         self.counts.reboot_cycles += 1
@@ -306,7 +208,7 @@ class PublishedImageMachine(IMAGE.VirtualMachine):
             previous.wait(timeout=min(timeout, 30))
         except subprocess.TimeoutExpired as error:
             raise RuntimeError("QEMU survived the hard power cut") from error
-        self._stop_after_exit()
+        self.stop_processes()
         self.start()
         self.hard_power_cycles += 1
         self.counts.cold_boot_cycles += 1
@@ -322,9 +224,7 @@ class Scenario:
         self.objects: dict[str, str] = read_json(OBJECTS)
         self.predecessor_objects: dict[str, str] = read_json(PREDECESSOR_OBJECTS)
         self.started = time.time()
-        self.started_at = time.strftime(
-            "%Y-%m-%dT%H:%M:%SZ", time.gmtime(self.started)
-        )
+        self.started_at = utc_timestamp(self.started)
         self.machine: PublishedImageMachine | None = None
         self.boot_assertions = 0
         self.boot_ids: set[str] = set()
@@ -351,10 +251,7 @@ class Scenario:
         self.work.mkdir()
         self.candidate_export = self.work / "candidate-tools.export"
         self.key = self.work / "ssh-key"
-        IMAGE.run(
-            [IMAGE.SSH_KEYGEN, "-q", "-t", "ed25519", "-N", "", "-f", str(self.key)]
-        )
-        public_key = self.key.with_suffix(".pub").read_text(encoding="ascii").strip()
+        public_key = generate_ed25519_keypair(IMAGE.SSH_KEYGEN, self.key)
         self.host_config = self.work / "host.nix"
         self.host_config.write_text(self._host_config(public_key), encoding="utf-8")
 
@@ -541,21 +438,17 @@ class Scenario:
             raise RuntimeError("qualification carries an undeclared predecessor image input")
 
         manifest = read_json(pathlib.Path(self.objects[MANIFEST_OBJECT]))
-        payload = manifest["payload"]
-        if (
-            payload["registry"] != self.request["registry"]
-            or payload["release_id"] != self.request["release_id"]
-            or manifest["payload_digest"] != self.request["manifest_digest"]
-            or digest("aos.release.manifest/v1", payload)
-            != self.request["manifest_digest"]
-        ):
-            raise RuntimeError("release manifest differs from the executor request")
+        payload = validate_manifest_binding(
+            manifest,
+            expected_registry=self.request["registry"],
+            expected_release_id=self.request["release_id"],
+            expected_digest=self.request["manifest_digest"],
+            label="release manifest differs from the executor request",
+            verify_payload_digest=True,
+        )
         self.manifest = manifest
         self.payload = payload
-        manifest_artifacts = payload["artifacts"]
-        self.artifacts = {artifact["id"]: artifact for artifact in manifest_artifacts}
-        if len(self.artifacts) != len(manifest_artifacts):
-            raise RuntimeError("release manifest repeats an artifact identity")
+        self.artifacts = index_manifest_artifacts(manifest)
 
         image = one(
             [
@@ -618,19 +511,17 @@ class Scenario:
             raise RuntimeError("predecessor bundle lacks its manifest envelope")
         manifest = read_json(pathlib.Path(manifest_path))
         expected = self.case["predecessor"]
-        payload = manifest["payload"]
-        if (
-            payload["registry"] != expected["registry"]
-            or payload["release_id"] != expected["release_id"]
-            or manifest["payload_digest"] != expected["manifest_digest"]
-            or digest("aos.release.manifest/v1", payload)
-            != expected["manifest_digest"]
-        ):
-            raise RuntimeError("predecessor manifest differs from the frozen case")
-
-        artifacts = {entry["id"]: entry for entry in payload["artifacts"]}
-        if len(artifacts) != len(payload["artifacts"]):
-            raise RuntimeError("predecessor manifest repeats an artifact identity")
+        payload = validate_manifest_binding(
+            manifest,
+            expected_registry=expected["registry"],
+            expected_release_id=expected["release_id"],
+            expected_digest=expected["manifest_digest"],
+            label="predecessor manifest differs from the frozen case",
+            verify_payload_digest=True,
+        )
+        artifacts = index_manifest_artifacts(
+            manifest, label="predecessor manifest repeats an artifact identity"
+        )
         image = one(
             [
                 entry
@@ -680,17 +571,11 @@ class Scenario:
             )
 
         def validate_object(artifact: dict[str, Any]) -> pathlib.Path:
-            path = pathlib.Path(self.predecessor_objects[artifact["id"]])
-            if path.is_symlink() or not path.is_file():
-                raise RuntimeError("predecessor image object is not a regular file")
-            if (
-                path.stat().st_size != artifact["size_bytes"]
-                or sha256_file(path) != artifact["sha256"]
-            ):
-                raise RuntimeError(
-                    f"predecessor object differs from {artifact['id']}"
-                )
-            return path
+            return validate_downloaded_object(
+                self.predecessor_objects,
+                artifact,
+                label="predecessor object",
+            )
 
         qcow2 = cell_artifact("qcow2-image", "qcow2")
         uki = cell_artifact("uki", "uki-a")
@@ -981,18 +866,7 @@ class Scenario:
         return artifact
 
     def _validate_object(self, artifact: dict[str, Any]) -> None:
-        identity = artifact["id"]
-        object_path = self.objects.get(identity)
-        if object_path is None:
-            raise RuntimeError(f"downloaded object {identity} is missing")
-        path = pathlib.Path(object_path)
-        if path.is_symlink() or not path.is_file():
-            raise RuntimeError(f"downloaded object {identity} is not a regular file")
-        if (
-            path.stat().st_size != artifact["size_bytes"]
-            or sha256_file(path) != artifact["sha256"]
-        ):
-            raise RuntimeError(f"downloaded object differs from {artifact['id']}")
+        validate_downloaded_object(self.objects, artifact)
 
     def _validate_image_controls(self) -> None:
         if (
@@ -1261,25 +1135,9 @@ class Scenario:
     def stage_candidate_registry(self, machine: PublishedImageMachine) -> None:
         """Pins the guest registry to the exact candidate release in staging."""
 
-        registry_name = self.request["registry"]
-        registry_client = (
-            "andyl"
-            if registry_name == "andyl/main"
-            else registry_name.replace("/", "-")
+        registry_client, staging_url = validate_staging_hub_url(
+            STAGING_HUB_URL, self.request["registry"]
         )
-        if re.fullmatch(r"[A-Za-z0-9_-]+", registry_client) is None:
-            raise RuntimeError("request registry does not map to a safe client name")
-        staging_hub = urllib.parse.urlsplit(STAGING_HUB_URL)
-        if (
-            staging_hub.scheme != "https"
-            or not staging_hub.hostname
-            or staging_hub.username is not None
-            or staging_hub.password is not None
-            or staging_hub.query
-            or staging_hub.fragment
-            or staging_hub.path not in {"", "/"}
-        ):
-            raise RuntimeError("staging Hub URL is not a bounded HTTPS origin")
 
         config_path = f"/etc/apm/registries.d/{registry_client}.toml"
         source = machine.succeed(f"cat {shlex.quote(config_path)}")
@@ -1309,8 +1167,6 @@ class Scenario:
                 "baked registry does not have the expected URL and channel selector"
             )
 
-        registry_path = urllib.parse.quote(registry_name, safe="/")
-        staging_url = STAGING_HUB_URL.rstrip("/") + f"/{registry_path}/"
         lines[url_lines[0]] = f"url = {json.dumps(staging_url)}"
         lines[channel_lines[0]] = f"tag = {json.dumps(self.payload['version'])}"
 
@@ -1594,35 +1450,31 @@ class Scenario:
         cell_count = sum(len(cohort["cells"]) for cohort in observed_cohorts)
 
         finished = time.time()
-        report = {
-            "schema_version": "aos.release.qualification-scenario-report/v1",
-            "registry": self.request["registry"],
-            "release_id": self.request["release_id"],
-            "staging_receipt_digest": self.request["staging_receipt_digest"],
-            "manifest_digest": self.request["manifest_digest"],
-            "case_digest": digest("aos.release.qualification-case/v2", self.case),
-            "started_at": self.started_at,
-            "finished_at": time.strftime(
-                "%Y-%m-%dT%H:%M:%SZ", time.gmtime(finished)
-            ),
-            "observed_seconds": int(finished - self.started),
-            "checks": {
+        report = build_scenario_report(
+            request=self.request,
+            case=self.case,
+            started_at=self.started_at,
+            finished_at=utc_timestamp(finished),
+            observed_seconds=int(finished - self.started),
+            checks={
                 check: {"passed": True, "detail": check_detail(check)}
                 for check in self.case["checks"]
                 if check != "native-adapter-matrix"
             },
-            "operations": {
+            operations={
                 "matrix_cells_reported": cell_count,
                 "matrix_postconditions_reported": postcondition_count,
                 "native_framework_checks": 6,
             },
-            "environment": environment,
-            "native_adapter_matrix": {
-                "schema_version": "aos.release.native-adapter-matrix-observation/v1",
-                "environment": environment,
-                "cohorts": observed_cohorts,
+            environment=environment,
+            extra={
+                "native_adapter_matrix": {
+                    "schema_version": "aos.release.native-adapter-matrix-observation/v1",
+                    "environment": environment,
+                    "cohorts": observed_cohorts,
+                },
             },
-        }
+        )
         return canonical(report)
 
     def build_report(self, guest_kernel_release: str) -> bytes:
@@ -1738,20 +1590,14 @@ class Scenario:
                 },
             }
         finished = time.time()
-        report = {
-            "schema_version": "aos.release.qualification-scenario-report/v1",
-            "registry": self.request["registry"],
-            "release_id": self.request["release_id"],
-            "staging_receipt_digest": self.request["staging_receipt_digest"],
-            "manifest_digest": self.request["manifest_digest"],
-            "case_digest": digest("aos.release.qualification-case/v2", self.case),
-            "started_at": self.started_at,
-            "finished_at": time.strftime(
-                "%Y-%m-%dT%H:%M:%SZ", time.gmtime(finished)
-            ),
-            "observed_seconds": int(finished - self.started),
-            "checks": details,
-            "operations": {
+        report = build_scenario_report(
+            request=self.request,
+            case=self.case,
+            started_at=self.started_at,
+            finished_at=utc_timestamp(finished),
+            observed_seconds=int(finished - self.started),
+            checks=details,
+            operations={
                 "published_boot_assertions": self.boot_assertions,
                 "initrd_handoff_assertions": self.handoff_assertions,
                 "warm_reboots": self.total_warm_reboots,
@@ -1761,8 +1607,8 @@ class Scenario:
                     len(self.fixture_namespaces) if release_transition else 0
                 ),
             },
-            "environment": environment,
-        }
+            environment=environment,
+        )
         return canonical(report)
 
     def run(self) -> None:

@@ -24,14 +24,17 @@
 #![forbid(unsafe_code)]
 
 pub mod consumption;
-pub mod diagnostic;
+/// Stable failure codes for canonical evidence admission.
+pub mod diagnostic {
+    pub use aos_core::diagnostic::DiagnosticCode;
+}
 pub mod document;
 pub mod identity;
 pub mod limits;
 pub mod model;
 
 pub use diagnostic::DiagnosticCode;
-pub use document::{RequiredFeature, VersionedDocument, decode_canonical, encode_canonical};
+pub use document::{RequiredFeature, decode_canonical, encode_canonical};
 pub use identity::*;
 pub use limits::{EVIDENCE_LIMITS_V1, LimitProfile};
 pub use model::*;

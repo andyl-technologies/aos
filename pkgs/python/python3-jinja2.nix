@@ -8,83 +8,39 @@
   python3-markupsafe,
 }:
 mkDerivation {
-  platformSupport = {
-    build = [
-      {
-        abi = ["gnu"];
-        os = ["linux"];
-      }
-    ];
-    host = [
-      {
-        abi = ["gnu"];
-        cpu = ["x86_64" "aarch64"];
-        os = ["linux"];
-      }
-      {
-        abi = ["darwin"];
-        cpu = ["x86_64" "aarch64"];
-        os = ["darwin"];
-      }
-    ];
-    target = [];
-    role = "public-package";
-  };
+  platformSupport = lib.packagePlatform.presets.linuxAndDarwinPublic;
   pname = "python3-jinja2";
-  smokeTest = lib.qualification.commandProbe {
+  smokeTest = lib.qualification.pythonScriptProbe {
     primary = {
       input = "A template variable containing HTML markup.";
       operation = "Render the template with Jinja2 autoescaping enabled.";
       expected = "The markup is escaped in the rendered output.";
-      files = {};
-      artifacts = [];
-      steps = [
-        {
-          argv = [
-            "@python@"
-            "-c"
-            ''
-              from jinja2 import Environment
+      script = ''
+        from jinja2 import Environment
 
-              template = Environment(autoescape=True).from_string("Hello {{ name }}")
-              assert template.render(name="<AOS>") == "Hello &lt;AOS&gt;"
-              print("jinja2 escaped template passed")
-            ''
-          ];
-          exit_code = 0;
-          stdout.exact = "jinja2 escaped template passed\n";
-          stderr.exact = "";
-        }
-      ];
+        template = Environment(autoescape=True).from_string("Hello {{ name }}")
+        assert template.render(name="<AOS>") == "Hello &lt;AOS&gt;"
+        print("jinja2 escaped template passed")
+      '';
+      stdout = "jinja2 escaped template passed\n";
     };
     badInput = {
       input = "A template with an unterminated expression.";
       operation = "Parse the malformed template through Jinja2.";
       expected = "Jinja2 rejects it with TemplateSyntaxError.";
-      files = {};
-      artifacts = [];
-      steps = [
-        {
-          argv = [
-            "@python@"
-            "-c"
-            ''
-              from jinja2 import Environment, TemplateSyntaxError
+      script = ''
+        from jinja2 import Environment, TemplateSyntaxError
 
-              try:
-                  Environment().from_string("{{ name")
-              except TemplateSyntaxError:
-                  print("jinja2 rejected malformed template")
-              else:
-                  raise SystemExit(1)
-            ''
-          ];
-          exit_code = 0;
-          observes_rejection = true;
-          stdout.exact = "jinja2 rejected malformed template\n";
-          stderr.exact = "";
-        }
-      ];
+        try:
+            Environment().from_string("{{ name")
+        except TemplateSyntaxError:
+            print("jinja2 rejected malformed template")
+        else:
+            raise SystemExit(1)
+      '';
+      exitCode = 0;
+      stdout = "jinja2 rejected malformed template\n";
+      stderr = "";
     };
   };
   # Pallets feature releases can remove previously deprecated public APIs.

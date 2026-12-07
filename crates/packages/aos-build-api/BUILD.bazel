@@ -49,8 +49,6 @@ rust_library(
         "@aos_crates//:connectrpc",
         "@aos_crates//:futures",
         "@aos_crates//:http-body",
-        "@aos_crates//:prost",
-        "@aos_crates//:prost-types",
         "@aos_crates//:serde",
     ],
 )

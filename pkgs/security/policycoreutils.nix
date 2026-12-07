@@ -15,60 +15,24 @@
   version = "3.11";
 in
   mkDerivation {
-    platformSupport = {
-      build = [{abi = ["gnu"]; os = ["linux"];}];
-      host = [{abi = ["gnu"]; cpu = ["x86_64" "aarch64"]; os = ["linux"];}];
-      target = [];
-      role = "public-package";
-    };
+    platformSupport = lib.packagePlatform.presets.linuxPublic;
     pname = "policycoreutils";
-    smokeTest = lib.qualification.commandProbe {
-      "primary" = {
-        "artifacts" = [];
-        "expected" = "Secon prints system_u exactly.";
-        "files" = {};
-        "input" = "The SELinux context system_u:system_r:init_t:s0.";
-        "operation" = "Extract its user component through secon.";
-        "steps" = [
-          {
-            "argv" = [
-              "@out@/bin/secon"
-              "-u"
-              "system_u:system_r:init_t:s0"
-            ];
-            "exit_code" = 0;
-            "stderr" = {
-              "exact" = "";
-            };
-            "stdout" = {
-              "exact" = "system_u\n";
-            };
-          }
-        ];
+    smokeTest = lib.qualification.singleCommandProbe {
+      primary = {
+        input = "The SELinux context system_u:system_r:init_t:s0.";
+        operation = "Extract its user component through secon.";
+        expected = "Secon prints system_u exactly.";
+        argv = ["@out@/bin/secon" "-u" "system_u:system_r:init_t:s0"];
+        stdout = "system_u\n";
+        stderr = "";
       };
-      "badInput" = {
-        "artifacts" = [];
-        "expected" = "Secon rejects the malformed context with status 1.";
-        "files" = {};
-        "input" = "A security context containing only one field.";
-        "operation" = "Extract its user through secon.";
-        "steps" = [
-          {
-            "argv" = [
-              "@out@/bin/secon"
-              "-u"
-              "missing-fields"
-            ];
-            "exit_code" = 1;
-            "observes_rejection" = true;
-            "stderr" = {
-              "exact" = "secon: Couldn't create context from: missing-fields\n";
-            };
-            "stdout" = {
-              "exact" = "";
-            };
-          }
-        ];
+      badInput = {
+        input = "A security context containing only one field.";
+        operation = "Extract its user through secon.";
+        expected = "Secon rejects the malformed context with status 1.";
+        argv = ["@out@/bin/secon" "-u" "missing-fields"];
+        stdout = "";
+        stderr = "secon: Couldn't create context from: missing-fields\n";
       };
     };
 

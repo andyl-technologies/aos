@@ -105,7 +105,7 @@ page linked from its entry.
 | Plan | The frozen, reviewed description of one release; its digest is bound by every later step. |
 | Bundle | The closed, signed set of release artifacts and its manifest. |
 | Journal | The append-only, hash-chained record of a release's states. |
-| Porcelain, step | `aos maintain release new`, `advance`, and their siblings are the porcelain; `aos maintain release step ...` exposes each underlying operation. |
+| Workflow, step | `aos maintain release new`, `advance`, and their siblings are the workflow commands; `aos maintain release step ...` exposes each underlying operation. |
 | Predecessor | The verified signed bundle of the preceding release, used for update tests and change scoping. |
 | Trust-root epoch | One generation of a registry's out-of-band root; a new epoch is a new registry identity such as `andyl/experimental-v2`. |
 | TUF | The Update Framework: the root, targets, snapshot, and timestamp metadata that authorize a release. |

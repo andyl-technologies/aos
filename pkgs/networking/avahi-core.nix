@@ -1,5 +1,6 @@
 ##! avahi-core — Multicast DNS libraries and daemon without desktop frontends
 {
+  lib,
   mkDerivation,
   fetchurl,
   gnumake,
@@ -19,23 +20,7 @@
 in
   mkDerivation {
     # The daemon closure includes Linux capabilities and requires ELF libraries.
-    platformSupport = {
-      build = [
-        {
-          abi = ["gnu"];
-          os = ["linux"];
-        }
-      ];
-      host = [
-        {
-          abi = ["gnu"];
-          cpu = ["x86_64" "aarch64"];
-          os = ["linux"];
-        }
-      ];
-      target = [];
-      role = "public-package";
-    };
+    platformSupport = lib.packagePlatform.presets.linuxPublic;
 
     pname = "avahi-core";
     inherit version;

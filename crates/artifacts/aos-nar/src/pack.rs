@@ -33,9 +33,6 @@ pub struct PackPath {
     pub nar_data: Vec<u8>,
 }
 
-/// Alias for [`PackPath`] used by server-side pack consumers.
-pub type PackEntry = PackPath;
-
 /// Serializes a list of store paths into a single `AOSP` pack.
 ///
 /// The entire pack is assembled in memory; callers streaming very large

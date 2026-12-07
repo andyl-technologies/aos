@@ -2,15 +2,23 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
 
-use anyhow::{Context, Result, bail};
-use aos_registry_authoring::sshkey::Ed25519Keypair;
+use anyhow::{Context, Result};
 use aos_registry_client::registry::keys;
 use aos_registry_client::security::parse_signing_key;
 
+#[path = "support/cli_harness.rs"]
+mod cli_harness;
 #[path = "support/git_ssh.rs"]
 mod git_ssh;
+#[path = "support/registry_fixture.rs"]
+mod registry_fixture;
+
+use cli_harness::{output_text, run_apr, run_apr_err};
+use registry_fixture::{
+    extract_public_key, init_sha256_registry, write_ed25519_keypair as write_keypair,
+    write_registry_config,
+};
 
 #[test]
 fn apr_keys_generate_creates_key_material_and_config() -> Result<()> {
@@ -147,154 +155,15 @@ fn apr_keys_generate_add_on_empty_roster_directs_to_create() -> Result<()> {
     Ok(())
 }
 
-/// Extract the printed `registry:Ed25519:<base64>` public key line.
-fn extract_public_key(output: &str) -> Result<String> {
-    output
-        .lines()
-        .filter_map(|line| {
-            let value = line.split_whitespace().last()?;
-            parse_signing_key(value).ok().map(|_| value.to_string())
-        })
-        .next()
-        .with_context(|| format!("no public key line in output:\n{output}"))
-}
-
-fn write_keypair(
-    home: &Path,
-    registry: &str,
-    seed: [u8; 32],
-    name: &str,
-) -> Result<(String, PathBuf)> {
-    let keypair = Ed25519Keypair::from_seed(seed);
-    let dir = home.join("fixture-keys");
-    fs::create_dir_all(&dir)?;
-    let path = dir.join(format!("{registry}-{name}.key"));
-    fs::write(&path, keypair.to_openssh_private_key(name))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
-    }
-    Ok((keypair.trust_key_line(registry), path))
-}
-
-fn write_registry_config(home: &Path, name: &str) -> Result<()> {
-    let dir = home.join(".config/apm/registries.d");
-    fs::create_dir_all(&dir)?;
-    fs::write(
-        dir.join(format!("{name}.toml")),
-        format!("[registry]\nname = \"{name}\"\nurl = \"file:///dev/null\"\n"),
-    )?;
-    Ok(())
-}
-
 fn init_registry(
     home: &Path,
     name: &str,
     initial: Option<&(String, PathBuf)>,
 ) -> Result<Option<PathBuf>> {
-    let registry_dir = home.join(".local/share/apm/registries").join(name);
-    fs::create_dir_all(&registry_dir)?;
-
-    let init = Command::new("git")
-        .args(["init", "--object-format=sha256"])
-        .current_dir(&registry_dir)
-        .output()
-        .context("running git init --object-format=sha256")?;
-    if !init.status.success() {
-        return Ok(None);
-    }
-
-    fs::write(
-        registry_dir.join("registry.toml"),
-        format!("[registry]\nname = \"{name}\"\n"),
-    )?;
-    let keys_toml = match initial {
-        Some((trust_key, _)) => {
-            format!("schema = 1\n\n[[keys]]\nid = \"initial\"\nkey = \"{trust_key}\"\n")
-        }
-        None => "schema = 1\n".to_string(),
-    };
-    fs::write(registry_dir.join("keys.toml"), keys_toml)?;
-    git(&registry_dir, &["add", "-A"])?;
-    git(&registry_dir, &["commit", "-m", "initial registry"])?;
-    Ok(Some(registry_dir))
-}
-
-/// Spawn `apr` against an isolated `HOME`, with a committer identity in the
-/// environment: registry commits refuse to run without one.
-fn apr_command(home: &Path) -> Command {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_apr"));
-    cmd.env("HOME", home)
-        .env("USER", "registry-test")
-        .env("LOGNAME", "registry-test")
-        .env("GIT_AUTHOR_NAME", "Registry Test")
-        .env("GIT_AUTHOR_EMAIL", "registry@example.com")
-        .env("GIT_COMMITTER_NAME", "Registry Test")
-        .env("GIT_COMMITTER_EMAIL", "registry@example.com");
-    cmd
-}
-
-fn run_apr(home: &Path, args: &[&str]) -> Result<String> {
-    let output = apr_command(home)
-        .args(args)
-        .output()
-        .with_context(|| format!("running apr {}", args.join(" ")))?;
-    if !output.status.success() {
-        bail!(
-            "apr {} failed:\nstdout:\n{}\nstderr:\n{}",
-            args.join(" "),
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr),
-        );
-    }
-    Ok(output_text(&output))
-}
-
-fn run_apr_err(home: &Path, args: &[&str]) -> Result<Output> {
-    let output = apr_command(home)
-        .args(args)
-        .output()
-        .with_context(|| format!("running apr {}", args.join(" ")))?;
-    if output.status.success() {
-        bail!("apr {} unexpectedly succeeded", args.join(" "));
-    }
-    Ok(output)
-}
-
-/// Run a fixture git command insulated from the host's git configuration.
-fn git(dir: &Path, args: &[&str]) -> Result<String> {
-    let mut command = Command::new("git");
-    command
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env("GIT_CONFIG_SYSTEM", "/dev/null")
-        .env("USER", "registry-test")
-        .env("LOGNAME", "registry-test")
-        .env("GIT_AUTHOR_NAME", "Registry Test")
-        .env("GIT_AUTHOR_EMAIL", "registry@example.com")
-        .env("GIT_COMMITTER_NAME", "Registry Test")
-        .env("GIT_COMMITTER_EMAIL", "registry@example.com")
-        .args(args)
-        .current_dir(dir);
-    git_ssh::apply_git_ssh_program_env(&mut command);
-    let output = command
-        .output()
-        .with_context(|| format!("running git {}", args.join(" ")))?;
-    if !output.status.success() {
-        bail!(
-            "git {} failed:\nstdout:\n{}\nstderr:\n{}",
-            args.join(" "),
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr),
-        );
-    }
-    Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
-}
-
-fn output_text(output: &Output) -> String {
-    format!(
-        "{}{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr),
+    init_sha256_registry(
+        home,
+        name,
+        initial.map(|(trust_key, _)| trust_key.as_str()),
+        git_ssh::apply_git_ssh_program_env,
     )
 }

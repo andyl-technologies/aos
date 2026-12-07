@@ -25,6 +25,120 @@ in rec {
     pkgs.openssh
   ];
 
+  # Shared Nix CLI runtime libraries required inside headless Firecracker VMs.
+  nixRuntimeDeps = [
+    pkgs.nix
+    pkgs.brotli
+    pkgs.curl
+    pkgs.openssl
+    pkgs.sqlite
+    pkgs.boost
+    pkgs.editline
+    pkgs.libsodium
+    pkgs.libarchive
+    pkgs.gc
+    pkgs.lowdown
+    pkgs.bzip2
+    pkgs.zlib
+  ];
+
+  nixLibPath = builtins.concatStringsSep ":" (map (pkg: "${pkg}/lib") nixRuntimeDeps);
+
+  # Initializes an isolated local Nix store backed by the VM rootfs registration DB.
+  mkSetupNixEnv = {
+    extraNixConf ? "",
+    loadRegistration ? true,
+  }: ''
+    export NIX_REMOTE=""
+    export NIX_CONF_DIR=/tmp/nix-conf
+    export LD_LIBRARY_PATH="${nixLibPath}''${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+    mkdir -p "$NIX_CONF_DIR" /nix/var/nix/db /nix/var/nix/gcroots
+    cat > "$NIX_CONF_DIR/nix.conf" << 'NIXCONF'
+    experimental-features = nix-command
+    sandbox = false
+    ${extraNixConf}NIXCONF
+    nix-store --init || true
+    ${
+      if loadRegistration
+      then "nix-store --load-db < /usr/lib/aos/nix-registration"
+      else ""
+    }
+  '';
+
+  setupNixEnv = mkSetupNixEnv {};
+
+  # Initializes an alternate-root Nix state directory while removing /nix/var/nix.
+  mkSetupAltNixEnv = {
+    aosRoot ? "/tmp/aos-alt-root",
+    storeDir ? "/nix/store",
+    stateDir ? "/tmp/apm-alt-nix-state/var/nix",
+    loadRegistration ? true,
+  }: ''
+    export AOS_ROOT=${aosRoot}
+    export AOS_NIX_STORE_DIR=${storeDir}
+    export AOS_NIX_STATE_DIR=${stateDir}
+    export NIX_REMOTE=""
+    export NIX_CONF_DIR=/tmp/nix-conf
+    export LD_LIBRARY_PATH="${nixLibPath}''${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+    rm -rf /nix/var/nix
+    mkdir -p "$NIX_CONF_DIR" "$AOS_NIX_STORE_DIR" "$AOS_NIX_STATE_DIR/db" "$AOS_NIX_STATE_DIR/gcroots"
+    cat > "$NIX_CONF_DIR/nix.conf" << 'NIXCONF'
+    experimental-features = nix-command
+    sandbox = false
+    substituters =
+    NIXCONF
+    NIX_STORE_DIR="$AOS_NIX_STORE_DIR" NIX_STATE_DIR="$AOS_NIX_STATE_DIR" \
+      nix-store --init || true
+    ${
+      if loadRegistration
+      then ''
+        NIX_STORE_DIR="$AOS_NIX_STORE_DIR" NIX_STATE_DIR="$AOS_NIX_STATE_DIR" \
+          nix-store --load-db < /usr/lib/aos/nix-registration
+      ''
+      else ""
+    }
+  '';
+
+  # Builds a minimal executable fixture package for APM/APR VM lifecycle tests.
+  mkDummyPkg = {
+    pname,
+    version ? "1.0.0",
+    program ? pname,
+    body ? null,
+    shebang ? "#!${pkgs.bash}/bin/bash",
+    runtimeDeps ? [],
+    extraScript ? "",
+    extraAttrs ? {},
+  }: let
+    scriptBody =
+      if body != null
+      then body
+      else "printf '${pname} ${version}\\n'";
+  in
+    pkgs.mkDerivation ({
+        inherit pname version runtimeDeps;
+        src = null;
+        buildDeps = [
+          pkgs.coreutils
+          pkgs.bash
+        ];
+        phases = [
+          {
+            name = "build";
+            script = ''
+              mkdir -p "$out/bin"
+              printf '%s\n' \
+                '${shebang}' \
+                ${pkgs.lib.escapeShellArg scriptBody} \
+                > "$out/bin/${program}"
+              chmod +x "$out/bin/${program}"
+              ${extraScript}
+            '';
+          }
+        ];
+      }
+      // extraAttrs);
+
   # Shell preamble that sets up the test environment.
   # Creates a local git registry, configures apm to use it, and
   # provides helper functions for the test scripts.
@@ -68,6 +182,25 @@ in rec {
         fail "$3 (pattern '$2' not found in $1)"
         cat "$1" 2>/dev/null || true
       fi
+    }
+
+    assert_file_not_contains() {
+      if grep -q "$2" "$1" 2>/dev/null; then
+        fail "$3 (pattern '$2' unexpectedly found in $1)"
+        cat "$1" 2>/dev/null || true
+      else
+        pass "$3"
+      fi
+    }
+
+    start_http_server() {
+      local dir="$1"
+      local port="$2"
+      local log="''${3:-/tmp/http-$port.log}"
+      python3 -m http.server "$port" --bind 127.0.0.1 --directory "$dir" \
+        > "$log" 2>&1 &
+      HTTP_SERVER_PID=$!
+      sleep 1
     }
 
     assert_file_not_exists() {

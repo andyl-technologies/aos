@@ -57,7 +57,7 @@ useful without Hub, and Hub accepts conforming OCI clients without running Nix.
 | `pkgs/containers/_aos-oci-backend/oci/` | Byte-level builders: closure layers, metadata layer, image layout, multi-platform index, Docker archive |
 | `crates/artifacts/aos-oci-types` | I/O-free OCI wire contracts shared by the CLI, native Hub, Worker, and browser console |
 | `crates/artifacts/aos-oci` | Verified OCI layout, archive, and Distribution client operations |
-| `crates/cli/aos-cli/src/commands/container.rs` | `aos container` build, inspect, pull, push, signing, and publish commands |
+| `crates/cli/aos-cli/src/commands/container/` | `aos container` build, inspect, pull, push, signing, and publish commands |
 | `crates/hub/aos-hub-service/src/oci*.rs` | Hub Distribution routing, tokens, uploads, inventory, and GC controllers |
 | `crates/hub/aos-hub-db/src/db/oci*` | OCI catalog, quota, retention, and GC persistence |
 | `crates/packages/aos-package-manager/src/container_*.rs` | Container runtime detection, readiness admission, and startup for APM |

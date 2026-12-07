@@ -1,507 +1,214 @@
 # Registry HTTP and object-store layout
 
-This page is the canonical description of *what bytes live at what URLs* on an
-AOS registry origin — a bare sha256 git repository published as static files
-over dumb HTTP — and *how a CDN must cache each path*. It does not re-derive the
-ref and trust model, the rollout semantics, or the pack/delta pipeline; those
-live in sibling pages:
-
-| Concern | Document |
-|---|---|
-| Big-picture architecture, three ref layers, asymmetric cost | [`architecture.md`](architecture.md) |
-| Crate and module map | [`implementation.md`](implementation.md) |
-| Semver, channels-as-branches, 256-partition rollout, frontier | [`versioning-and-channels.md`](versioning-and-channels.md) |
-| Pack-objects, thin vs full packs, delta graph, zstd | [`packs-and-deltas.md`](packs-and-deltas.md) |
-| Signed tag objects, name-binding, `tag→tag→commit`, trust | [`signing-and-trust.md`](signing-and-trust.md) |
-| The producer publish pipeline end-to-end | [`publishing.md`](publishing.md) |
-| Nix binary-cache superset (`registry.toml` `[caches]`, narinfo, `nar/`) | [`nix-cache.md`](nix-cache.md) |
-| Unpublished candidates and what a known URL can still expose | [`release-stages.md`](release-stages.md) |
-
-CDN is the content delivery network in front of the origin; TTL is the
-time-to-live a cache may keep a response.
+This page specifies *what bytes live at what URLs* on an AOS registry origin —
+a bare sha256 Git repository published as static files over dumb HTTP — and
+*how a CDN must cache each path*. Sibling pages cover the rest of the model:
+[`architecture.md`](architecture.md) (three ref layers, asymmetric cost),
+[`repository-layout.md`](repository-layout.md) (committed tree schema),
+[`versioning-and-channels.md`](versioning-and-channels.md) (semver, channels,
+256-partition rollout), [`packs-and-deltas.md`](packs-and-deltas.md) (pack and
+delta graph), [`signing-and-trust.md`](signing-and-trust.md) (signatures and
+trust), [`publishing.md`](publishing.md) (publish pipeline),
+[`nix-cache.md`](nix-cache.md) (static Nix cache superset),
+[`release-stages.md`](release-stages.md) (unpublished candidates), and
+[`implementation.md`](implementation.md) (crate map).
 
 ---
 
-## 2. Transport floor and producer/consumer responsibilities
+## 1. Transport floor and producer/consumer responsibilities
 
-Neither `apr` nor `apm` runs a `git` process. The producer creates sha256
+Neither `apr` nor `apm` shells out to `git`. The producer creates sha256
 repositories through libgit2, writes `info/refs` and `objects/info/packs` in
-the layout `git update-server-info` produces (`refresh_server_info`,
+`git update-server-info` format (`refresh_server_info` in
 `crates/registry/aos-registry-client/src/registry/objectstore.rs`), and writes
 host-independent relative `objects/info/alternates` entries.
 
-`apm update` syncs into a local bare sha256 repository that it manages through
-libgit2. libgit2 implements only the smart protocol, so a static `http(s)://`
-origin is read by a pure-Rust static reader
-(`crates/registry/aos-registry-client/src/registry/dumb_http.rs`), which also
-reads exported local `file://` copies of the same layout; `git://` and
-`ssh://` origins use libgit2's smart transport.
+`apm update` syncs into a local bare sha256 repository managed through libgit2.
+Because libgit2 implements only the smart protocol, static `http(s)://` and
+exported local `file://` origins are read by a pure-Rust static reader
+(`crates/registry/aos-registry-client/src/registry/dumb_http.rs`), while
+`git://` and `ssh://` origins use libgit2's smart transport.
 
-Plain `http(s)://` origins are first checked for the git-native dumb-HTTP files
-`HEAD` and `info/refs`. If those files are absent but a `bundle-list.toml` is
-present, the consumer rejects the origin with a bundle-mode error: that
-bundle layout is not supported. If both are present, the git-native files win.
+Plain `http(s)://` origins are first checked for `HEAD` and `info/refs`. If
+those are absent but `bundle-list.toml` is present, the consumer rejects the
+origin with a bundle-mode error (bundle layouts are not supported). If both
+exist, the git-native files win.
 
-A Git version floor applies only to people who use stock `git` against the
-origin. Dumb HTTP cannot negotiate the object format, so stock `git clone`
-needs a sha256-capable Git; the supported floor is **Git 2.42.0**. The VM
-check `checks.vm.apm.registry-validation-stock-git-matrix` serves a sha256
-bare registry over dumb HTTP and clones it with the pinned minimum Git 2.42.0
-package (`pkgs/tools/git-2_42.nix`) and the repository's current Git package.
+A Git version floor applies only to stock `git` users: because dumb HTTP has no
+capability negotiation, stock `git clone` requires a sha256-capable Git with a
+minimum floor of **Git 2.42.0** (verified by
+`checks.vm.apm.registry-validation-stock-git-matrix` against
+`pkgs/tools/git-2_42.nix` and the current Git package).
 
-The AOS-specific `/channels/<name>/00..ff` partition files are produced by
-`apr channel init/advance`, and channel consumers verify those signed tag objects
-before resolving the release commit. The release pack layout in §4 is implemented
-by `registry::pack`, and channel consumers use `registry::fetch` to prefer AOS
-thin deltas, fall back to release full-pack anchors, then fall through to the
-dumb-HTTP loose-object fetch. Static-origin upload classifies immutable payloads
-and replaceable pointer/index files with the content types and cache-control
-values described below; `checks.vm.apm.registry-validation-origin-cdn-layout`
-uploads the static origin to an S3-compatible endpoint and checks the recorded
-metadata and upload ordering.
+`/channels/<name>/00..ff` partition tags are written by `apr channel
+init/advance`. Release packs are built by `registry::pack`, and channel
+consumers fetch via `registry::fetch` (preferring AOS thin deltas, falling back
+to release full-pack anchors, then loose objects). Static-origin uploads apply
+the content types and `Cache-Control` headers below (verified by
+`checks.vm.apm.registry-validation-origin-cdn-layout`).
 
 ---
 
-## 3. Layout — the bare git repo over dumb HTTP
+## 2. Origin layout
 
-The registry origin is a **bare git repository in sha256 object format**,
-served as plain static files. Stock git's
-"dumb HTTP" transport reads exactly these paths; the AOS client reads the same
-paths plus an additive `/channels` and per-release object layer.
-
-```
-/                                  ← bare git repo root (dumb HTTP)
-  HEAD                             ← "ref: refs/heads/<default-channel>" (e.g. stable)   [low TTL]
-  info/refs                        ← update-server-info: refs/heads/<channels> + refs/tags/<semvers> [low TTL]
+```text
+/                                  ← bare sha256 git repo root (dumb HTTP)
+  HEAD                             ← "ref: refs/heads/<default-channel>"        [low TTL]
+  info/refs                        ← update-server-info: channels + semver tags [low TTL]
   objects/
-    info/packs                     ← typically empty (full packs live per-release)        [low TTL]
-    info/alternates                ← RELATIVE "../releases/*/objects/" dirs, newest→oldest [low TTL]
-                                       (pack discovery + the full release index)
-    <xx>/<62-hex>                  ← ALL loose objects, sha256 2/62 split (dumb HTTP)     [low TTL, revalidated]
+    info/packs                     ← typically empty (full packs live per-release) [low TTL]
+    info/alternates                ← relative "../releases/*/objects/", newest→oldest [low TTL]
+    <xx>/<62-hex>                  ← ALL loose objects, sha256 2/62 split       [low TTL]
   channels/
-    <name>/                                                                              [low TTL]
-      00 .. ff                     ← 256 SIGNED tag objects (tag name == <name>),
-                                       each → a semver tag (rollout partitions)
+    <name>/00 .. ff                ← 256 signed tag objects (tag name == <name>),
+                                     each targeting a semver tag                [low TTL]
   releases/
-    <major>/<minor>/<patch[-prerelease][+build]>/
-      objects/                               ← PACK-ONLY (no loose objects, no info/alternates)
-        info/packs                           ← lists this release's full pack(s)           [low TTL]
-        pack/pack-<sha256>.pack              ← self-contained "full" pack at X.Y.0 anchors [immutable]
-        pack/pack-<sha256>.idx               ← its index, for stock git                    [low TTL]
-        pack/delta-<from-semver>.pack.zst     ← THIN deltas; AOS-only; NOT in info/packs    [immutable]
+    <major>/<minor>/<patch[-pre][+build]>/
+      objects/                     ← PACK-ONLY (no loose objects, no alternates)
+        info/packs                 ← lists this release's full pack(s)          [low TTL]
+        pack/pack-<sha256>.pack    ← self-contained full pack at X.Y.0 anchors  [immutable]
+        pack/pack-<sha256>.idx     ← pack index for stock git                   [low TTL]
+        pack/delta-<from>.pack.zst ← thin AOS-only delta (never in info/packs)  [immutable]
 ```
 
-The tree above is the git layout. The same origin can carry further paths,
-listed in §6.1.
+Three structural invariants hold by construction:
 
-Three properties hold by construction:
-
-1. **It is a superset of git dumb HTTP.** A stock `git clone <url>` works: channels
-   are branches, releases are tags, fetched from loose objects + conventionally-named
-   full packs. See §7.
-2. **It is a superset of the Nix binary cache.** The origin MAY additionally
-   serve `nix-cache-info`, `*.narinfo`, and `nar/` for stock nix; a separate
-   cache-role Ed25519 key signs narinfo. The cache location lives in the
-   committed repo-root `registry.toml` `[caches]` stack (a tree file
-   authenticated transitively by the signed tag), with the consumer's
-   client-side `registries.d` as an optional supplement — it is **not**
-   advertised in the signed tag itself. Those files are documented in
-   [`nix-cache.md`](nix-cache.md); they are orthogonal to the git-object layout
-   here.
-3. **The AOS layer is additive.** `/channels/<name>/00..ff` and the thin
-   `delta-*.pack`s ride alongside the standard git layout without conflicting
-   (they are not git refs and are not listed in `info/packs`).
+1. **Superset of Git dumb HTTP:** stock `git clone <url>` resolves channel
+   branches and semver tags using loose objects and full packs.
+2. **Superset of the Nix binary cache:** the same origin may serve
+   `nix-cache-info`, `<storehash>.narinfo`, and `nar/` signed by a separate
+   cache-role Ed25519 key ([`nix-cache.md`](nix-cache.md)); cache URLs live in
+   the committed `registry.toml` `[caches]` stack (plus optional client
+   `registries.d`), never inside signed tags.
+3. **Purely additive AOS extensions:** `/channels/<name>/00..ff` and thin
+   `delta-*.pack.zst` files stay outside `info/refs` and `info/packs`, so stock
+   Git ignores them cleanly.
 
 ---
 
-## 4. The object store
+## 3. Object store and refs
 
-### 4.1 sha256, loose objects, and the 2/62 split
+### 3.1 sha256 loose objects (completeness guarantee)
 
-The repository uses the **sha256** object format. A git object id is therefore a
-64-hex-character string, and the loose-object path is the first **2** hex characters
-as a directory and the remaining **62** as the filename:
+All Git object IDs are 64-hex-character sha256 hashes, stored loose at
+`objects/<xx>/<62-hex>` (2-char fan-out directory, 62-char filename). **Every
+object any published release needs exists loose at the single root store**;
+per-release `releases/<…>/objects/` directories are pack-only. Any client can
+always reconstruct any commit via plain HTTP GETs of loose objects, making
+packs a pure performance layer.
 
-```
-objects/<xx>/<62-hex>
-        └┬┘ └──┬───┘
-         │     └─ remaining 62 hex chars of the sha256
-         └─────── first 2 hex chars (fan-out directory)
-```
+The committed Git tree (`registry.toml`, `keys.toml`, `packages/`, `store/`,
+`.gitattributes`) is stored inside `/objects` rather than served at literal HTTP
+paths; see [`repository-layout.md`](repository-layout.md).
 
-Example: object `3a7f…` (64 chars) → `objects/3a/7f…` (the trailing 62 chars).
+### 3.2 Per-release pack stores and `objects/info/alternates`
 
-> **Contrast with the default sha1 format** (used by stock repos): sha1 ids are 40
-> hex chars, split 2/38. AOS uses sha256 throughout, so every fan-out file name is
-> 62 hex chars. A client git that does not understand sha256 cannot clone — see §7.5.
+Full and thin packs are segregated per release under
+`releases/<major>/<minor>/<patch[-pre][+build]>/objects/` (for example,
+`1.0.0-beta+exp.sha.5114f85` maps to
+`/releases/1/0/0-beta+exp.sha.5114f85/`).
 
-### 4.2 Completeness guarantee: every object exists loose
+- Root `objects/info/alternates` lists every release's `objects/` directory
+  newest-first using one **relative** path per line (`../releases/1/2/0/objects/`).
+  Git resolves relative alternates against `objects/`, so one `../` lands at
+  the repo root. Because no hostname is embedded, the file is byte-identical
+  across CDN, mirror, and localhost and serves both HTTP (via `http-alternates`
+  fallback) and local-FS transports.
+- `objects/info/alternates` also doubles as the complete ordered release index.
+- Per-release `objects/` directories carry their own `info/packs` and **no**
+  `info/alternates` (they are pack-only leaves).
 
-**Every object that any release needs exists as a loose object** under the single
-root store `objects/<xx>/<…>`. All loose objects for every release are centralized
-here; the per-release `releases/<…>/objects/` dirs are **pack-only** and hold no loose
-objects. This is the guaranteed-correctness fallback: a client that cannot or will not
-use packs can always reconstruct any commit by walking the root loose store over plain
-HTTP GETs. Packs (§4.4) are a pure efficiency layer *on top of* the loose store, never
-a replacement for it.
-
-> **What lives inside these objects.** The registry's committed git **tree**
-> (`registry.toml`, `keys.toml`, `packages/<x>/<name>.toml`, `store/<2-char>/<ia>`,
-> `.gitattributes`) is **not** served at literal HTTP paths — it is **encoded inside
-> the `/objects` store** (as blob/tree/commit objects, loose and/or packed). A consumer
-> resolves a channel bucket → semver tag → commit, reconstructs the commit's tree from
-> the fetched objects, and only then reads those files. That committed-tree content,
-> and its tree ↔ HTTP mapping, is documented in
-> [`repository-layout.md`](repository-layout.md).
-
-### 4.3 Distributed pack store: per-release pack dirs + `info/alternates`
-
-This section is the canonical description of `info/alternates`; other pages
-link here. The **packs** are **split across one directory per release** so that
-an immutable release's pack can be cached forever while the root store's index
-stays small and churny. (All *loose* objects already live centralized at the
-root — §4.2; the per-release dirs are pack-only.) The root store stitches the
-per-release pack stores together into one logical store via a git
-**alternates** mechanism:
-
-- `objects/info/alternates` lists **every** `releases/<…>/objects/` directory, newest
-  release first. One **relative** path per line, each ending in
-  `/objects/`. Git's fetcher (HTTP and local-FS) follows each entry as an additional
-  object store, so pack discovery falls through to the per-release stores.
-- This file **doubles as the full release index**: because it lists every release's
-  object dir newest→oldest, reading it tells a client (or a human) the complete,
-  ordered set of published releases without parsing refs.
-
-The entries are **relative paths**, e.g. `../releases/1/2/0/objects/`. Git resolves a
-relative alternate against the repo's own `objects/` URL, and each `../` strips one
-path segment — so `../` strips the `objects` segment to land at the repo root,
-meaning the correct depth is **one** `../`. Because the entries bake in no hostname,
-the file is **host-independent**: byte-identical across CDN, mirror, and localhost.
-
-The dumb-HTTP walker reads `info/http-alternates` first and falls back to
-`info/alternates`; because the relative form is valid for both HTTP and local-FS, a
-single `info/alternates` serves every transport — no separate `http-alternates` file
-is needed.
-
-Because all loose objects are centralized at the root (§4.2), `info/alternates`
-serves **pack discovery and the release index**, *not* object completeness.
-
-```
-# objects/info/alternates  (newest release first, relative paths)
-../releases/1/2/0/objects/
-../releases/1/1/3/objects/
-../releases/1/1/2/objects/
-../releases/1/1/0/objects/
-../releases/1/0/0/objects/
-```
-
-Each per-release `objects/` directory has its own `info/packs` so that a release
-subtree describes its own pack(s). Per-release dirs carry **no** `info/alternates`
-(they are pack-only leaves; delta-base discovery is driven by the root index, not by
-chained per-release alternates).
-
-### 4.4 Packs: full vs thin
-
-Two kinds of pack files live under each release's `objects/pack/`:
+### 3.3 Full packs vs. thin delta packs
 
 | Pack | Filename | Self-contained? | In `info/packs`? | Audience |
 |---|---|---|---|---|
 | **Full pack** | `pack-<sha256>.pack` (+ `.idx`) | yes | **yes** | stock git + AOS |
-| **Thin delta pack** | `delta-<from-semver>.pack.zst` | no (references base) | **no** | AOS only |
+| **Thin delta pack** | `delta-<from-semver>.pack.zst` | no (needs base) | **no** | AOS only |
 
-- A **full pack** is emitted at every `X.Y.0` (major/minor) anchor release. It is
-  self-contained, conventionally named `pack-<sha256>.pack`, ships with a
-  producer-generated `.idx` for stock dumb Git, and **is** listed in
-  `info/packs`. AOS clients regenerate and verify the pack index locally instead
-  of downloading or trusting the server-published `.idx`.
-- A **thin delta pack** carries only the objects introduced between two release
-  commits and may reference the base release's objects. It is named
-  `delta-<from-semver>.pack.zst`, ships **without** an `.idx` (the client
-  rebuilds it with libgit2 pack indexing after decompression), and is **never**
-  listed in `info/packs` (a stock dumb client cannot apply a thin pack). AOS
-  clients discover delta packs by the `delta-<semver>` naming convention, not via
-  `info/packs`.
+Full packs are emitted at every `X.Y.0` anchor release with a companion `.idx`
+for stock Git; AOS clients rebuild and verify `.idx` locally instead of
+trusting the server copy. Thin delta packs are never listed in `info/packs`
+(stock dumb Git cannot apply them); AOS clients discover them by filename,
+decompress, and complete them with local libgit2 pack indexing
+([`packs-and-deltas.md`](packs-and-deltas.md)).
 
-The delta graph the producer guarantees, the libgit2/thin-pack/zstd details,
-and client resolution/retention all live in
-[`packs-and-deltas.md`](packs-and-deltas.md). The only layout fact that matters here:
-**`info/packs` lists full packs only.**
+### 3.4 `HEAD`, `info/refs`, and `/channels`
 
-### 4.5 `info/refs` and `HEAD`
-
-`info/refs` and `HEAD` make the repo a valid dumb-HTTP bare repo:
-
-- `HEAD` is a symref text file: `ref: refs/heads/<default-channel>` (e.g.
-  `ref: refs/heads/stable`). It selects what a bare `git clone` checks out and what
-  branch a stock pull tracks.
-- `info/refs` is the advertised ref list, rewritten in `git update-server-info`
-  format on **every publish**. It contains the channel branches
-  (`refs/heads/<channel>`) and the release tags (`refs/tags/<semver>`). The 256
-  partition tag objects are **not** refs and do **not** appear here — they live
-  at `/channels/*` (§5) outside the ref namespace.
-
-```
-# info/refs (sha256 ids; one ref per line, TAB-separated)
-<commit-sha256>\trefs/heads/stable
-<commit-sha256>\trefs/heads/testing
-<tag-sha256>\trefs/tags/1.0.0
-<tag-sha256>\trefs/tags/1.1.0
-<tag-sha256>\trefs/tags/1.1.0^{}      ← peeled tag → commit
-<tag-sha256>\trefs/tags/1.2.0
-```
-
-`info/refs`, `info/packs`, `info/alternates`, and `HEAD` are the pointer files
-every publish rewrites, so they must be low-TTL (§6).
+- `HEAD` is `ref: refs/heads/<default-channel>` (e.g. `stable`).
+- `info/refs` is rewritten on every publish in `git update-server-info` format
+  with channel branches (`refs/heads/<channel>`) and peeled release tags
+  (`refs/tags/<semver>` and `refs/tags/<semver>^{}`).
+- `/channels/<name>/00`…`ff` are **256 signed annotated Git tag objects**
+  served outside `info/refs`. Each raw tag object has tag-name `<name>` and
+  targets a semver tag (`tag → tag → commit`), verified for both signature and
+  name binding ([`signing-and-trust.md`](signing-and-trust.md),
+  [`versioning-and-channels.md`](versioning-and-channels.md)).
+- A qualified release may also serve
+  `releases/<class>/<version>/release-record.json` (`aos.release-record/v1`),
+  authorized by the same delegated TUF role, carrying qualification outcome,
+  per-claim assurance, train support statement, provenance digests, and the
+  signed qualification envelope.
 
 ---
 
-## 5. The `/channels` partition layer (AOS-only)
+## 4. CDN cache policy
 
-`/channels/<name>/00` … `/channels/<name>/ff` are **256 signed git tag objects** served
-as static files, *outside* the git ref namespace. Each file is a single annotated,
-SSH-Ed25519-signed git tag object whose **tag-name field equals the channel name**
-(`<name>`), pointing at a semver tag (which in turn points at a commit) — the
-`tag → tag → commit` chain.
-
-- There must always be exactly **256** files (`00`–`ff`); a consumer self-selects one
-  bucket deterministically. The publisher advances buckets independently to control
-  rollout. The full rollout/frontier/anti-rollback semantics live in
-  [`versioning-and-channels.md`](versioning-and-channels.md); the trust chain and
-  the name-binding check (signature valid **and** embedded tag-name == `<name>`) live
-  in [`signing-and-trust.md`](signing-and-trust.md).
-- These files are **layout, not refs**: they are not in `info/refs`, so a stock
-  `git clone` never sees them. That is intentional — rollout is an AOS-fleet concept.
-- They change frequently (every rollout advance), so `/channels/**` is **low
-  TTL** (§6). Partition freshness comes from that low CDN TTL combined with the
-  consumer's own max-staleness policy and the monotonic anti-rollback floor.
-  Moving-ref release metadata freshness is separately required and signed in
-  `tuf/timestamp.json`, part of the AOS-TUF (The Update Framework) metadata. A
-  qualified release may also serve
-  `releases/<class>/<version>/release-record.json` beside its manifest: the
-  public release record (`aos.release-record/v1`) authorized by the same
-  delegated role, carrying the qualification outcome, per-claim assurance, the
-  train's support statement, provenance digests, and the signed qualification
-  envelope.
-
-A single partition file is just the raw bytes of a git tag object; a client fetches
-`/channels/stable/<bucket>`, verifies the signature and the name binding, follows the
-embedded target semver, and resolves the release subtree under `/releases/<…>/`.
-
----
-
-## 6. CDN cache policy
-
-The single most important operational property of this layout is that **what changes
-on publish is small and segregated from what is immutable**. Every path gets one
-of two `Cache-Control` values, chosen by `cache_control` in
-`crates/registry/aos-registry-format/src/keymap.rs` and applied by the
-static-origin uploader
-(`crates/registry/aos-registry-authoring/src/registry/static_upload.rs`):
+Mutable pointer/index paths are small and separated from immutable bulk
+payloads. `cache_control` in `crates/registry/aos-registry-format/src/keymap.rs`
+assigns every path one of two `Cache-Control` values, applied by
+`crates/registry/aos-registry-authoring/src/registry/static_upload.rs`:
 
 | Class | `Cache-Control` |
 |---|---|
 | immutable | `public, max-age=31536000, immutable` |
 | replaceable (low TTL) | `public, max-age=60, must-revalidate` |
 
-| Path glob | Class | Rationale |
-|---|---|---|
-| `/channels/**` | **low TTL** | Rollout advances must propagate fast; partition tags repoint frequently. |
-| `/HEAD`, `/info/refs` | **low TTL** | Rewritten on every publish. |
-| `/objects/info/**` (`packs`, `alternates`) | **low TTL** | The pack list and release index change on every publish. |
-| per-release `releases/**/objects/info/**` | **low TTL** | Same reason, scoped to a release subtree. |
-| `/objects/<xx>/<…>` (root loose objects) | **low TTL** | The path names the *decompressed* object, not its zlib bytes, so a publisher may replace the file with an equivalent encoding. |
-| `pack-<sha256>.idx` (root or per-release) | **low TTL** | The name identifies the companion pack, not the index encoding; different Git implementations produce different but equivalent `.idx` bytes. |
-| `pack-<sha256>.pack`, `delta-*.pack.zst`, and the rest of `/releases/**` | **immutable** | Pack payloads are byte-addressed and releases never mutate. |
-
-Two rules summarise it:
-
-1. **Replaceable ⇒ low TTL.** The root index paths (`HEAD`, `info/refs`,
-   `objects/info/packs`, `objects/info/alternates`), each release's
-   `objects/info/`, the whole `/channels/**` tree, loose objects, and pack
-   indexes. A loose object or `.idx` never changes *meaning*, and clients verify
-   both by content, but the bytes at the URL may be re-encoded.
-2. **Byte-addressed ⇒ immutable.** Pack and thin-delta payloads under a
-   published `/releases/<…>/` subtree.
-
-This is the asymmetric-cost philosophy realised at the cache edge: publishing
-rewrites a handful of small files, while the bulk transfer path (packs and
-deltas) is immutable and served from cache near-permanently.
-
-The low CDN TTL on `/channels` (and `info/refs`, `objects/info`) is the
-**pointer freshness mechanism** for rollout refs. Moving-ref release metadata
-must also carry signed freshness in `tuf/timestamp.json`; consumers verify that
-timestamp before extracting the package catalog. Explicit commit/tag/version pins
-still verify signed metadata and catalog hashes when present without expiring old
-immutable release snapshots.
-
-```
-                 publish event
-                      │
-        ┌─────────────┴──────────────┐
-        ▼                            ▼
-  LOW TTL (replaceable)             IMMUTABLE
-  HEAD                              releases/<…>/objects/pack/*.pack
-  info/refs                         releases/<…>/objects/pack/*.pack.zst
-  objects/info/packs
-  objects/info/alternates
-  objects/<xx>/<…>
-  releases/<…>/objects/info/packs
-  releases/<…>/objects/pack/*.idx
-  channels/<name>/00..ff
-```
-
-### 6.1 Other paths on the same origin
-
-The same key map classifies the non-git paths an origin may carry:
-
 | Path | Contents | Class |
 |---|---|---|
-| `/objects/aos-index-v1/<xx>`, `/objects/aos-index-v1/all` | Optional bundles of loose objects, one per leading object-id byte plus an aggregate (`object_bundle.rs`). A transport optimization only: consumers hash-check every object and fall back to the canonical loose path. | low TTL |
-| `/nar/**` | Compressed Nix archive (NAR) files of the static Nix cache ([`nix-cache.md`](nix-cache.md)). | immutable |
-| `/<storehash>.narinfo`, `/nix-cache-info` | Static Nix-cache metadata. | low TTL |
-| `/tuf/**` | AOS-TUF metadata. Versioned files are immutable; `tuf/timestamp.json` is the one replaceable pointer. | immutable, except `timestamp.json` |
-| `/publication-receipts/<commit>.json` | Image publication receipt for one commit: the durable marker that the immutable upload phases completed. | immutable |
-| `/index.html`, `/browse/**`, `/web/config.json`, `/web/index.json`, `/web/packages/**` | Generated web pages and JSON snapshots ([`web-surface.md`](web-surface.md)). | low TTL |
-| other `/web/**` files | Hash-named SPA assets. | immutable |
+| `/HEAD`, `/info/refs` | Default channel symref and advertised refs | low TTL |
+| `/objects/info/**`, `releases/**/objects/info/**` | Pack indices and release alternates list | low TTL |
+| `/objects/<xx>/<62-hex>` | Root loose objects (path names decompressed object, not zlib encoding) | low TTL |
+| `pack-<sha256>.idx` | Pack index (encoding may vary across Git versions) | low TTL |
+| `/channels/**` | 256 signed rollout partition tag objects per channel | low TTL |
+| `pack-<sha256>.pack`, `delta-*.pack.zst`, other `/releases/**` | Immutable pack, delta, and release-record payloads | immutable |
+| `/objects/aos-index-v1/<xx>`, `/objects/aos-index-v1/all` | Optional loose-object transport bundles (`object_bundle.rs`); clients hash-check every object and fall back to loose paths | low TTL |
+| `/nar/**` | Compressed NAR blobs ([`nix-cache.md`](nix-cache.md)) | immutable |
+| `/<storehash>.narinfo`, `/nix-cache-info` | Static Nix binary-cache metadata | low TTL |
+| `/tuf/**` | AOS-TUF metadata: versioned files immutable; `tuf/timestamp.json` replaceable | immutable, except `timestamp.json` |
+| `/publication-receipts/<commit>.json` | Durable marker that immutable upload phases completed for a commit | immutable |
+| `/index.html`, `/browse/**`, `/web/config.json`, `/web/index.json`, `/web/packages/**` | Generated web pages and JSON snapshots ([`web-surface.md`](web-surface.md)) | low TTL |
+| other `/web/**` | Hash-named SPA assets | immutable |
+
+Low CDN TTL on `/channels`, `info/refs`, and `objects/info` bounds rollout
+pointer propagation; moving-ref catalog freshness is enforced cryptographically
+via `tuf/timestamp.json` (while explicit commit/tag/version pins verify signed
+metadata and catalog hashes without expiring historical snapshots).
 
 ---
 
-## 7. Stock git dumb-HTTP compatibility
+## 5. Stock Git compatibility and worked example
 
-The repo is a **valid bare dumb-HTTP git repository**; the AOS layer is purely
-additive. A stock `git clone <url>` and `git fetch` work with no AOS tooling.
+Because `HEAD`, `info/refs`, `objects/info/alternates`, loose objects, and
+per-release `pack-<sha256>.pack` (+ `.idx`) follow standard dumb HTTP:
 
-### 7.1 The dumb-HTTP shim
+- **Stock `git clone <url>`** checks out the default channel branch (the
+  rollout **frontier**, with no cohort gating), fetches the `X.Y.0` full pack
+  via `info/alternates` plus any newer patch loose objects from root `objects/`,
+  ignores `delta-*.pack.zst` and `/channels/**`, and can verify releases with
+  `git verify-tag <semver>`.
+- **Requirement:** stock Git must support sha256 (Git 2.42.0+); there is no
+  sha1 fallback.
 
-To be transparently clonable, the origin serves the standard dumb-HTTP triad,
-regenerated on every publish:
+**Worked mid-rollout example** (`1.0.0` and `1.1.0` published; `stable` rolling
+`1.1.0` to buckets `00`–`03`, holding `04`–`ff` on `1.0.0`):
 
-- **`HEAD`** — symref to the default channel branch (e.g.
-  `ref: refs/heads/stable`). Determines the default checkout for `git clone`.
-- **`info/refs`** — the advertised ref list in `git update-server-info` format:
-  channel branches and release tags (peeled).
-- **`objects/info/alternates`** — the distributed pack store as relative paths, so
-  git's fetcher (HTTP via `http-alternates` fallback, or local-FS) resolves
-  per-release object dirs as one logical store (§4.3).
-
-A stock client reads `HEAD` + `info/refs` to learn the refs, then fetches objects
-from the root loose store and the full packs listed in `info/packs`, following
-`info/alternates` into the per-release pack stores as needed.
-
-### 7.2 Pack naming: `pack-<sha256>.pack`, no `full.pack`
-
-The self-contained full pack is named **`pack-<sha256>.pack`**, ships with
-`pack-<sha256>.idx`, and is listed in that **release's** `objects/info/packs`,
-discovered by the client following the root `objects/info/alternates` into the
-per-release pack store. There is **no** separate semantic `full.pack` name, so
-there is no duplicate file and no special-casing. AOS clients rebuild the
-`.idx` locally after download instead of trusting the server copy.
-
-### 7.3 Thin delta packs are invisible to stock git
-
-Thin `delta-*.pack.zst`s are **not** listed in `info/packs`. A stock dumb client
-cannot apply a thin pack (it references objects it may not have indexed), so it
-must never be told one exists. AOS clients find them by the
-`delta-<from-semver>` naming convention, decompress them, and complete them with
-local pack indexing. Result: thin packs help AOS and are completely transparent
-to stock git.
-
-### 7.4 Channels-as-branches, releases-as-tags, graceful degradation
-
-- **Channels are branches** (`refs/heads/<channel>`); their head is the rollout
-  **frontier** (the newest release any partition targets). A stock `git pull
-  <channel>` therefore always gets the frontier — there is **no rollout protection
-  for stock clients**, which is acceptable because rollout is an AOS-fleet concept
-  (see [`versioning-and-channels.md`](versioning-and-channels.md)).
-- **Releases are tags** (`refs/tags/<semver>`), each a signed annotated tag, so a
-  stock user can `git verify-tag <semver>` even without AOS tooling — the release
-  tags are the signed objects in the trust chain
-  ([`signing-and-trust.md`](signing-and-trust.md)).
-- **`HEAD` = the default channel** (e.g. `stable`); the 256 partition tag objects
-  live outside the ref namespace at `/channels/*` and are AOS-only (§5).
-- **Graceful degradation for patch releases:** a stock dumb clone of a *patch*
-  release (which ships no full pack) pulls the minor-base full pack via
-  `info/alternates` plus the patch's loose new objects from the root store — **no
-  thin packs needed**.
-- **Loose objects guarantee correctness** for any stock client; the
-  conventionally-named full packs restore speed. Worst case, a client degrades to
-  fetching loose objects one GET at a time, which is always correct (§4.2).
-
-### 7.5 sha256 caveat
-
-Dumb HTTP has **no capability negotiation** — there is no handshake in which the
-server can advertise that it speaks sha256. Therefore a stock client *must* be a git
-build that supports the sha256 object format, or the clone fails. This is a hard
-requirement of the dumb protocol, not a choice; the supported floor is Git
-2.42.0 (§2). There is no sha1
-fallback served from the same origin.
-
----
-
-## 8. Worked example: one origin, two releases, mid-rollout
-
-A registry `aos-core` with releases `1.0.0` and `1.1.0` published, the `stable`
-channel rolling `1.1.0` out to 4/256 of the fleet (buckets `00`–`03` advanced,
-`04`–`ff` still on `1.0.0`):
-
-```
-/
-  HEAD                                   "ref: refs/heads/stable"            [low]
-  info/refs                              stable, testing, 1.0.0, 1.1.0       [low]
-  objects/
-    info/packs                           (root packs, if any)               [low]
-    info/alternates                      ../releases/1/1/0/objects/          [low]
-                                         ../releases/1/0/0/objects/
-    a3/7f…                               (ALL loose objects, both releases) [low]
-  channels/
-    stable/
-      00 → tag(name=stable) → 1.1.0       (advanced)                        [low]
-      01 → tag(name=stable) → 1.1.0       (advanced)                        [low]
-      02 → tag(name=stable) → 1.1.0       (advanced)                        [low]
-      03 → tag(name=stable) → 1.1.0       (advanced)                        [low]
-      04 → tag(name=stable) → 1.0.0       (held back)                       [low]
-      …                                                                     [low]
-      ff → tag(name=stable) → 1.0.0       (held back)                       [low]
-  releases/                               (PACK-ONLY — no loose, no alternates)
-    1/0/0/objects/
-      info/packs                         pack-<sha>.pack                    [low]
-      pack/pack-<sha256>.pack            self-contained full pack          [immutable]
-      pack/pack-<sha256>.idx             its index                          [low]
-    1/1/0/objects/
-      info/packs                         pack-<sha>.pack                    [low]
-      pack/pack-<sha256>.pack            full pack at the 1.1.0 minor      [immutable]
-      pack/pack-<sha256>.idx             its index                          [low]
-      pack/delta-1.0.0.pack.zst          thin delta from 1.0.0 (AOS-only)  [immutable]
-```
-
-Reading the example:
-
-- **Stock `git clone <url>`** checks out `stable` (= `1.1.0`, the frontier), pulls
-  the `1.1.0` full pack from `releases/1/1/0/objects/pack/`, ignores
-  `delta-1.0.0.pack.zst` (not in `info/packs`), and can `git verify-tag 1.1.0`.
-- **An AOS host in bucket `b7`** fetches `/channels/stable/b7`, verifies it, sees it
-  targets `1.0.0`, and stays on `1.0.0` — held back from the rollout.
-- **An AOS host in bucket `01` already on `1.0.0`** fetches `/channels/stable/01`, sees
-  `1.1.0`, and fetches the thin `delta-1.0.0.pack.zst` (small) instead of a full
-  pack, completing it with local pack indexing.
-
-A worked split of a prerelease/build version into its `/releases/<…>/` path:
-`1.0.0-beta+exp.sha.5114f85` → `/releases/1/0/0-beta+exp.sha.5114f85/` (the third path
-segment is everything after `major.minor`).
-
----
-
-## 9. Quick reference: paths, mutability, TTL
-
-| Path | Contents | Mutable on publish? | TTL |
-|---|---|---|---|
-| `/HEAD` | symref → default channel branch | yes | low |
-| `/info/refs` | channel branches + release tags | yes | low |
-| `/objects/info/packs` | full packs only | yes | low |
-| `/objects/info/alternates` | relative per-release object dirs, newest→oldest; pack discovery + release index | yes | low |
-| `/objects/<xx>/<62-hex>` | ALL loose objects, every release (sha256) | encoding only (same object) | low |
-| `/channels/<name>/00..ff` | 256 signed partition tag objects | yes | low |
-| `/releases/<M>/<m>/<patch…>/objects/info/packs` | per-release pack index | yes | low |
-| `/releases/<M>/<m>/<patch…>/objects/pack/pack-<sha>.pack` | self-contained full pack (X.Y.0 anchors) | no | immutable |
-| `/releases/<M>/<m>/<patch…>/objects/pack/pack-<sha>.idx` | index for that pack | encoding only (same pack) | low |
-| `/releases/<M>/<m>/<patch…>/objects/pack/delta-<from>.pack.zst` | thin AOS-only delta | no | immutable |
+- `HEAD` → `ref: refs/heads/stable`; `info/refs` advertises `stable` (at
+  `1.1.0`), `1.0.0`, and `1.1.0`.
+- `objects/info/alternates` lists `../releases/1/1/0/objects/` then
+  `../releases/1/0/0/objects/`.
+- `channels/stable/00..03` → signed tag `stable` → `1.1.0`; `04..ff` → `1.0.0`.
+- `releases/1/1/0/objects/pack/` holds `pack-<sha256>.pack` (+ `.idx`, in
+  `info/packs`) and `delta-1.0.0.pack.zst` (omitted from `info/packs`).
+- An AOS host in bucket `b7` stays on `1.0.0`; a host in bucket `01` already on
+  `1.0.0` fetches `delta-1.0.0.pack.zst`; a stock `git clone` gets `1.1.0` from
+  the full pack.

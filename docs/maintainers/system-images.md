@@ -100,11 +100,10 @@ initrd, bootloader, TPM state, or disk layout. Container-specific assertions
 are enforced by the same system evaluation and also when the container output
 is forced directly.
 
-`modules/image/container.nix` owns the OCI projection and imports the shared
-base-container recipe from `modules/image/_container-definition.nix`. The
-underscore-prefixed helper is excluded from automatic module discovery. It
-combines the owning system's userland with explicit runtime, shell, and CLI
-roots, and defines the OCI layers and runtime defaults.
+`modules/image/container.nix` owns the target-neutral OCI projection and
+delegates container assembly to `pkgs/containers/_aos-oci-backend/`. The
+backend combines the owning system's userland with explicit runtime, shell, and
+CLI roots, and defines the OCI layers and runtime defaults.
 
 The public `aos-experimental` system demonstrates the pattern. Its disk and OCI
 artifacts contain exactly one `andyl/experimental` registry seed, select `edge`, and

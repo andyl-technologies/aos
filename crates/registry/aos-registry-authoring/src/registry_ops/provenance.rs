@@ -9,7 +9,7 @@
 //! ```
 
 use crate::provenance::{ProvenanceSignature, ProvenanceSigner};
-use crate::registry_ops::git::{git_try, registry_relative_path};
+use crate::registry_ops::git::{is_inside_work_tree, ref_exists, registry_relative_path};
 use crate::registry_ops::provenance::staged::git_tree_file_bytes;
 use crate::registry_ops::provenance::statement::{
     ensure_safe_package_provenance_statement_path, package_provenance_transparency_entry_hash,
@@ -300,7 +300,7 @@ pub(in crate::registry_ops) fn append_package_provenance_transparency_log(
     provenance_file_path: &Path,
 ) -> Result<PathBuf> {
     let path = dir.join(PACKAGE_PROVENANCE_TRANSPARENCY_LOG);
-    ensure_package_provenance_transparency_log_extends_head(dir, &path)?;
+    ensure_transparency_log_extends_head(dir, &path)?;
     let (sequence, previous_entry_hash) = read_package_provenance_transparency_log_state(&path)?;
     let root_digest = artifact
         .attestation
@@ -493,7 +493,7 @@ pub(in crate::registry_ops) fn parse_package_provenance_transparency_log(
     Ok((next_sequence, previous_entry_hash, entries))
 }
 
-fn ensure_package_provenance_transparency_log_extends_head(dir: &Path, path: &Path) -> Result<()> {
+fn ensure_transparency_log_extends_head(dir: &Path, path: &Path) -> Result<()> {
     let Some(head_log) = head_package_provenance_transparency_log(dir)? else {
         return Ok(());
     };
@@ -502,7 +502,7 @@ fn ensure_package_provenance_transparency_log_extends_head(dir: &Path, path: &Pa
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Vec::new(),
         Err(err) => return Err(err).with_context(|| format!("reading {}", path.display())),
     };
-    ensure_package_provenance_transparency_bytes_extend_head(
+    ensure_transparency_bytes_extend_head(
         dir,
         &current,
         &head_log,
@@ -510,7 +510,7 @@ fn ensure_package_provenance_transparency_log_extends_head(dir: &Path, path: &Pa
     )
 }
 
-pub(in crate::registry_ops) fn ensure_package_provenance_transparency_bytes_extend_head(
+pub(in crate::registry_ops) fn ensure_transparency_bytes_extend_head(
     dir: &Path,
     current: &[u8],
     head_log: &[u8],
@@ -539,12 +539,7 @@ pub(in crate::registry_ops) fn ensure_package_provenance_transparency_bytes_exte
 pub(in crate::registry_ops) fn head_package_provenance_transparency_log(
     dir: &Path,
 ) -> Result<Option<Vec<u8>>> {
-    let (is_repo, _, _) = git_try(dir, &["rev-parse", "--is-inside-work-tree"])?;
-    if !is_repo {
-        return Ok(None);
-    }
-    let (has_head, _, _) = git_try(dir, &["rev-parse", "--verify", "HEAD"])?;
-    if !has_head {
+    if !is_inside_work_tree(dir) || !ref_exists(dir, "HEAD")? {
         return Ok(None);
     }
     git_tree_file_bytes(dir, "HEAD", PACKAGE_PROVENANCE_TRANSPARENCY_LOG)

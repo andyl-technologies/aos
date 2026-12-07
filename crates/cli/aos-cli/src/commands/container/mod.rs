@@ -35,6 +35,12 @@ fn resolve_token_with_legacy_fallback(token: Option<&str>) -> Option<String> {
     crate::commands::auth::resolve_env_token(token, None)
 }
 
+/// Dispatches an `aos container` subcommand.
+///
+/// # Errors
+///
+/// Returns an error when Nix evaluation, OCI inspection, signing, archive
+/// conversion, or registry transfer fails.
 pub async fn run(command: &ContainerCommand, verbose: u8, printer: &Printer) -> Result<()> {
     match command {
         ContainerCommand::List => list(verbose, printer),

@@ -14,60 +14,22 @@
   };
 in
   mkCargoPackage {
-    platformSupport = {
-      build = [{abi = ["gnu"]; os = ["linux"];}];
-      host = [{abi = ["gnu"]; cpu = ["x86_64" "aarch64"]; os = ["linux"];} {abi = ["darwin"]; cpu = ["x86_64" "aarch64"]; os = ["darwin"];}];
-      target = [{abi = ["gnu"]; cpu = ["x86_64" "aarch64"]; os = ["linux"];} {abi = ["darwin"]; cpu = ["x86_64" "aarch64"]; os = ["darwin"];}];
-      role = "public-package";
-    };
+    platformSupport = lib.packagePlatform.presets.linuxAndDarwinToolchain;
     pname = "cargo-hakari";
-    smokeTest = lib.qualification.commandProbe {
-      "primary" = {
-        "artifacts" = [];
-        "expected" = "Cargo-hakari returns success and lists workspace-hack operations.";
-        "files" = {};
-        "input" = "The cargo-hakari command-line interface.";
-        "operation" = "Request its offline help text.";
-        "steps" = [
-          {
-            "argv" = [
-              "@python@"
-              "-c"
-              "import subprocess\nresult = subprocess.run([\"@out@/bin/cargo-hakari\", \"--help\"], capture_output=True, text=True)\nassert result.returncode == 0 and \"workspace-hack\" in result.stdout\nprint(\"cargo-hakari operation passed\")\n"
-            ];
-            "exit_code" = 0;
-            "stderr" = {
-              "exact" = "";
-            };
-            "stdout" = {
-              "exact" = "cargo-hakari operation passed\n";
-            };
-          }
-        ];
+    smokeTest = lib.qualification.pythonScriptProbe {
+      primary = {
+        input = "The cargo-hakari command-line interface.";
+        operation = "Request its offline help text.";
+        expected = "Cargo-hakari returns success and lists workspace-hack operations.";
+        script = "import subprocess\nresult = subprocess.run([\"@out@/bin/cargo-hakari\", \"--help\"], capture_output=True, text=True)\nassert result.returncode == 0 and \"workspace-hack\" in result.stdout\nprint(\"cargo-hakari operation passed\")\n";
+        stdout = "cargo-hakari operation passed\n";
       };
-      "badInput" = {
-        "artifacts" = [];
-        "expected" = "Cargo-hakari rejects the operation without reading a workspace.";
-        "files" = {};
-        "input" = "A cargo-hakari invocation naming an unknown operation.";
-        "operation" = "Parse the unknown operation.";
-        "steps" = [
-          {
-            "argv" = [
-              "@python@"
-              "-c"
-              "import subprocess, sys\nresult = subprocess.run([\"@out@/bin/cargo-hakari\", \"not-an-operation\"], capture_output=True, text=True)\nassert result.returncode != 0, (result.returncode, result.stdout, result.stderr)\nsys.stderr.write(\"cargo-hakari rejected invalid input\\n\")\nraise SystemExit(7)\n"
-            ];
-            "exit_code" = 7;
-            "observes_rejection" = true;
-            "stderr" = {
-              "exact" = "cargo-hakari rejected invalid input\n";
-            };
-            "stdout" = {
-              "exact" = "";
-            };
-          }
-        ];
+      badInput = {
+        input = "A cargo-hakari invocation naming an unknown operation.";
+        operation = "Parse the unknown operation.";
+        expected = "Cargo-hakari rejects the operation without reading a workspace.";
+        script = "import subprocess, sys\nresult = subprocess.run([\"@out@/bin/cargo-hakari\", \"not-an-operation\"], capture_output=True, text=True)\nassert result.returncode != 0, (result.returncode, result.stdout, result.stderr)\nsys.stderr.write(\"cargo-hakari rejected invalid input\\n\")\nraise SystemExit(7)\n";
+        stderr = "cargo-hakari rejected invalid input\n";
       };
     };
 

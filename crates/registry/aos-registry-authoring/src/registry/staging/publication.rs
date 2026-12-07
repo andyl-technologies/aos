@@ -21,7 +21,8 @@ impl LocalStageStore {
     /// # Errors
     ///
     /// Returns an error for stale revisions, corrupt inventory, or failed writes.
-    pub fn materialize_surface(&self, id: &str, revision: u64) -> Result<PathBuf> {
+    #[cfg(test)]
+    pub(super) fn materialize_surface(&self, id: &str, revision: u64) -> Result<PathBuf> {
         let _lock = self.lock()?;
         let candidate = self.verify_inventory(id, revision)?;
         self.materialize_revision(&candidate)

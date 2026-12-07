@@ -9,7 +9,6 @@
 //! ```
 
 use std::fs;
-use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context as _, Result, bail};
@@ -75,14 +74,7 @@ pub(super) fn write(receipt: &SignedFinalizationReceipt) -> Result<()> {
         }
         return Ok(());
     }
-    let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
-    temporary.write_all(&bytes)?;
-    temporary.as_file().sync_all()?;
-    temporary
-        .persist_noclobber(&path)
-        .map_err(|error| error.error)?;
-    fs::File::open(parent)?.sync_all()?;
-    Ok(())
+    crate::registry::publication_surface::write_new_durable(&path, &bytes)
 }
 
 /// Checks all immutable evidence before changing either candidate ref.

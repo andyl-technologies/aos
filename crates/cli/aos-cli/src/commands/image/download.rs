@@ -22,7 +22,7 @@ use aos_package_manager::download::{
     fetch_narinfos,
 };
 use aos_transfer::{
-    TransferEvent, TransferManager, TransferManagerConfig, TransferObserver, TransferOutput,
+    TransferEngine, TransferEngineConfig, TransferEvent, TransferObserver, TransferOutput,
     TransferRequest, TransferSink,
 };
 use serde::{Deserialize, Serialize};
@@ -275,7 +275,7 @@ async fn download_image_bytes(
         .map(reqwest::Url::parse)
         .transpose()
         .context("invalid Hub URL")?;
-    let mut config = TransferManagerConfig::default();
+    let mut config = TransferEngineConfig::default();
     config.pool.connect_timeout = Duration::from_secs(15);
     config.retry.max_attempts = args.retries.saturating_add(1).max(1);
     config.retry.initial_delay = RETRY_BASE_DELAY;
@@ -283,7 +283,7 @@ async fn download_image_bytes(
     config.retry.backoff_factor = 2.0;
     config.retry.jitter = false;
     config.follow_http_redirects = false;
-    let manager = TransferManager::new(config);
+    let manager = TransferEngine::new(config);
 
     let sink = destination.take_sink(image.byte_size)?;
     let output_sink: Arc<dyn TransferSink> = sink.clone();

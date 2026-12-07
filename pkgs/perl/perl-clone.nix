@@ -16,78 +16,20 @@
   runtimeClosureManifest = builtins.toString perl;
 in
   mkDerivation {
-    platformSupport = {
-      build = [
-        {
-          abi = ["gnu"];
-          os = ["linux"];
-        }
-      ];
-      host = [
-        {
-          abi = ["gnu"];
-          cpu = ["x86_64" "aarch64"];
-          os = ["linux"];
-        }
-        {
-          abi = ["darwin"];
-          cpu = ["x86_64" "aarch64"];
-          os = ["darwin"];
-        }
-      ];
-      target = [];
-      role = "public-package";
-    };
+    platformSupport = lib.packagePlatform.presets.linuxAndDarwinPublic;
     pname = "perl-clone";
-    smokeTest = lib.qualification.commandProbe {
-      "primary" = {
-        "artifacts" = [];
-        "expected" = "The clone is independent and the source array remains unchanged.";
-        "files" = {
-          "probe.pl" = "use strict; use warnings; use Clone qw(clone);\nmy $source = { values => [1, 2] };\nmy $copy = clone($source);\npush @{$copy->{values}}, 3;\ndie \"clone shares nested storage\" unless @{$source->{values}} == 2 && @{$copy->{values}} == 3;\n";
-        };
-        "input" = "A nested hash containing an array reference.";
-        "operation" = "Deep-clone the structure and mutate only the clone.";
-        "steps" = [
-          {
-            "argv" = [
-              "@perl@"
-              "probe.pl"
-            ];
-            "exit_code" = 0;
-            "stderr" = {
-              "exact" = "";
-            };
-            "stdout" = {
-              "exact" = "";
-            };
-          }
-        ];
+    smokeTest = lib.qualification.perlScriptProbe {
+      primary = {
+        input = "A nested hash containing an array reference.";
+        operation = "Deep-clone the structure and mutate only the clone.";
+        expected = "The clone is independent and the source array remains unchanged.";
+        script = "use strict; use warnings; use Clone qw(clone);\nmy $source = { values => [1, 2] };\nmy $copy = clone($source);\npush @{$copy->{values}}, 3;\ndie \"clone shares nested storage\" unless @{$source->{values}} == 2 && @{$copy->{values}} == 3;\n";
       };
-      "badInput" = {
-        "artifacts" = [];
-        "expected" = "Clone rejects the call for having too few arguments.";
-        "files" = {
-          "probe.pl" = "use strict; use warnings; use Clone qw(clone);\neval q{ clone() };\ndie \"missing input accepted\" unless $@ =~ /Not enough arguments/;\n";
-        };
-        "input" = "A clone request with its required scalar argument omitted.";
-        "operation" = "Invoke Clone::clone without an input value.";
-        "steps" = [
-          {
-            "argv" = [
-              "@perl@"
-              "probe.pl"
-            ];
-            "exit_code" = 0;
-            "observes_rejection" = true;
-            "stderr" = {
-              "exact" = "";
-            };
-            "stdout" = {
-              "exact" = "";
-            };
-          }
-        ];
+      badInput = {
+        input = "A clone request with its required scalar argument omitted.";
+        operation = "Invoke Clone::clone without an input value.";
+        expected = "Clone rejects the call for having too few arguments.";
+        script = "use strict; use warnings; use Clone qw(clone);\neval q{ clone() };\ndie \"missing input accepted\" unless $@ =~ /Not enough arguments/;\n";
       };
     };
 

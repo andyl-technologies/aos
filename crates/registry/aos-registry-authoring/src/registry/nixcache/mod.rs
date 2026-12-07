@@ -38,12 +38,12 @@ use futures_util::future::join_all;
 use futures_util::stream::{StreamExt, TryStreamExt};
 use toml::Value as TomlValue;
 
-#[allow(unused_imports)]
+use static_gc::{list_narinfo_files, referenced_nar_files};
+
+#[cfg(test)]
 use closure_discovery::*;
-#[allow(unused_imports)]
+#[cfg(test)]
 use generate::*;
-#[allow(unused_imports)]
-use static_gc::*;
 
 /// Zstandard compression level used for published NARs.
 ///

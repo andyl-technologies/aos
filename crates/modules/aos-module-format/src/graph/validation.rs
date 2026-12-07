@@ -92,17 +92,11 @@ pub(super) fn check_graph(graph: &ModuleGraph) -> Result<()> {
                     .split_once('-')
                     .ok_or_else(|| anyhow::anyhow!("handler artifact has no store digest"))?;
                 ensure!(
-                    digest.len() == 32
-                        && digest
-                            .bytes()
-                            .all(|byte| b"0123456789abcdfghijklmnpqrsvwxyz".contains(&byte)),
+                    aos_core::nix_base32::is_store_hash(digest),
                     "invalid handler store digest"
                 );
                 ensure!(
-                    !name.is_empty()
-                        && name
-                            .bytes()
-                            .all(|byte| byte.is_ascii_alphanumeric() || b"+-._?=".contains(&byte)),
+                    aos_core::nix_base32::is_valid_store_name(name),
                     "invalid handler store name"
                 );
                 let executable_path = Path::new(executable);

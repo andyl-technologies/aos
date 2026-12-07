@@ -7,12 +7,12 @@ use std::path::{Component, Path, PathBuf};
 
 use anyhow::{Context as _, Result, bail};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest as _, Sha256};
 
 use super::nix_recipe::{parse_nix_backports, read_nix_literal_version};
 use super::snapshot::atomic_write_file;
 use super::{ComponentStatus, NATIVE_INVENTORY_REL_PATH, NATIVE_INVENTORY_SCHEMA};
 
+/// Parsed representation of `security/advisories/native-inventory.json`.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct NativeInventoryFile {
@@ -20,6 +20,7 @@ pub struct NativeInventoryFile {
     pub components: Vec<NativeComponentFile>,
 }
 
+/// One tracked native component and its pinned version/patch metadata.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct NativeComponentFile {
@@ -42,6 +43,7 @@ pub struct NativeComponentFile {
     pub patches: Vec<NativePatchFile>,
 }
 
+/// One integrity-pinned security patch associated with a native component.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct NativePatchFile {
@@ -51,7 +53,7 @@ pub struct NativePatchFile {
     pub sha256: String,
 }
 
-
+/// Summary report emitted after checking or updating `native-inventory.json`.
 #[derive(Clone, Debug, Serialize)]
 pub struct InventoryRefreshReport {
     pub check_only: bool,
@@ -61,6 +63,7 @@ pub struct InventoryRefreshReport {
     pub warnings: Vec<String>,
 }
 
+/// Single version or patch-digest discrepancy observed during inventory refresh.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct InventoryDriftChange {
     pub component: String,
@@ -69,7 +72,12 @@ pub struct InventoryDriftChange {
     pub observed: String,
 }
 
-
+/// Loads and validates `security/advisories/native-inventory.json` from `repo`.
+///
+/// # Errors
+///
+/// Returns an error if the file cannot be read or parsed, has an unsupported
+/// schema version, or lists no components.
 pub fn load_native_inventory(repo: &Path) -> Result<(NativeInventoryFile, Vec<u8>)> {
     let path = repo.join(NATIVE_INVENTORY_REL_PATH);
     let bytes = fs::read(&path)
@@ -229,9 +237,9 @@ pub(crate) fn load_cargo_lock_packages(repo: &Path, lock_rel: &str) -> Result<BT
 }
 
 pub(crate) fn sha256_file_hex(path: &Path) -> Result<String> {
-    let bytes = fs::read(path).with_context(|| format!("reading patch file {}", path.display()))?;
-    let digest = Sha256::digest(&bytes);
-    Ok(hex::encode(digest))
+    let digest = aos_core::Sha256Digest::of_file(path)
+        .with_context(|| format!("reading patch file {}", path.display()))?;
+    Ok(digest.hex())
 }
 
 pub(crate) fn is_lower_hex_sha256(value: &str) -> bool {
@@ -469,6 +477,15 @@ pub(crate) fn verify_component_integrity(
 }
 
 
+/// Recomputes native component versions and patch hashes from recipes in `repo`.
+///
+/// When `check_only` is `false` and drift is found, writes the refreshed file
+/// atomically back to `security/advisories/native-inventory.json`.
+///
+/// # Errors
+///
+/// Returns an error if the inventory or any referenced recipe/lock/patch file
+/// cannot be read or parsed, or if atomic writeback fails.
 pub fn refresh_native_inventory(repo: &Path, check_only: bool) -> Result<InventoryRefreshReport> {
     let (mut inventory, _) = load_native_inventory(repo)?;
     let mut lock_cache = BTreeMap::new();

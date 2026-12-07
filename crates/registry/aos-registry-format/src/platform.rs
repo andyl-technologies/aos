@@ -9,7 +9,7 @@
 ///
 /// # Examples
 ///
-/// ```
+/// ```rust
 /// let platform = aos_registry_format::platform::native_platform();
 /// assert!(platform.contains('-'));
 /// ```

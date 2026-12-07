@@ -20,8 +20,3 @@ pub mod sync;
 #[cfg(any(test, feature = "test-support"))]
 pub mod testutil;
 pub mod types;
-
-fn canonical_json_digest(value: &serde_json::Value) -> anyhow::Result<String> {
-    let canonical = aos_core::json::canonical_json(value)?;
-    Ok(aos_core::Sha256Digest::of_bytes(canonical).to_string())
-}

@@ -71,9 +71,17 @@ pub struct StaticFileIdentity {
     pub sha256: String,
 }
 
-/// Raw object existence, identity verification, and static-file uploads.
+/// Unified binary cache storage backend covering raw object operations,
+/// compare-and-swap static writes, Nix binary-cache operations, optional AOS
+/// server pack uploads, and optional Hub control-plane uploads via
+/// [`HubUploadCache`].
+///
+/// Store paths are identified by their *store hash* — the 32-character
+/// base-32 hash prefix of the store path basename — which doubles as the
+/// narinfo key (`<hash>.narinfo`). NAR payloads live under
+/// backend-relative `nar/...` URLs recorded in the narinfo `URL` field.
 #[async_trait]
-pub trait ObjectStore: Send + Sync {
+pub trait CacheBackend: Send + Sync {
     /// Checks whether a backend-relative cache object exists.
     ///
     /// `relative_path` is rooted at the binary cache/origin root, for example
@@ -123,16 +131,12 @@ pub trait ObjectStore: Send + Sync {
         content_disposition: Option<&str>,
         sha256: Option<&str>,
     ) -> Result<()>;
-}
 
-/// Compare-and-swap and verified immutable static-object operations.
-#[async_trait]
-pub trait ConditionalObjectStore: ObjectStore + Send + Sync {
     /// Reads a small static object and its current [`ObjectVersion`].
     ///
     /// Returns `Ok(None)` when no object exists at `relative_path`. The
     /// version is the token to pass back in [`Expectation::Version`] to
-    /// [`put_static_file_conditional`](ConditionalObjectStore::put_static_file_conditional).
+    /// [`put_static_file_conditional`](CacheBackend::put_static_file_conditional).
     /// Objects larger than `max_bytes` are refused rather than buffered:
     /// this is for small records such as channel generation files.
     ///
@@ -231,16 +235,7 @@ pub trait ConditionalObjectStore: ObjectStore + Send + Sync {
         );
         Ok(())
     }
-}
 
-/// Core Nix binary cache operations (`nix-cache-info`, `.narinfo`, `nar/`).
-///
-/// Store paths are identified by their *store hash* — the 32-character
-/// base-32 hash prefix of the store path basename — which doubles as the
-/// narinfo key (`<hash>.narinfo`). NAR payloads live under
-/// backend-relative `nar/...` URLs recorded in the narinfo `URL` field.
-#[async_trait]
-pub trait NixBinaryCache: ObjectStore + Send + Sync {
     /// Checks whether a narinfo exists for a store hash.
     ///
     /// # Errors
@@ -321,18 +316,49 @@ pub trait NixBinaryCache: ObjectStore + Send + Sync {
     ///
     /// Returns an error if the upload fails.
     async fn put_cache_info(&self, content: &str) -> Result<()>;
-}
 
-/// Optional capability for AOS standalone servers that accept batched pack uploads.
-#[async_trait]
-pub trait PackUploadCache: Send + Sync {
     /// Uploads a pack of small NARs in one request and returns the store
-    /// paths the server imported.
+    /// paths the server imported (supported only when [`Self::supports_pack`]
+    /// returns `true`).
     ///
     /// # Errors
     ///
-    /// Returns an error if the upload or server import fails.
-    async fn upload_pack(&self, data: &[u8]) -> Result<Vec<String>>;
+    /// Returns an error if pack uploads are unsupported or the server import
+    /// fails.
+    async fn upload_pack(&self, _data: &[u8]) -> Result<Vec<String>> {
+        anyhow::bail!("pack upload is not supported by this cache backend")
+    }
+
+    /// Returns the shared transfer manager owned by this backend, when exposed.
+    ///
+    /// Higher-level batch and multipart orchestration uses the same manager so
+    /// connection limits and retry policy remain consistent with ordinary
+    /// object operations.
+    fn transfer_manager(&self) -> Option<&TransferEngine> {
+        None
+    }
+
+    /// Returns the transport and streaming tuning options configured for this backend.
+    fn transfer_options(&self) -> TransferOptions {
+        TransferOptions::default()
+    }
+
+    /// Reports whether batched pack uploads via [`Self::upload_pack`] are
+    /// supported.
+    fn supports_pack(&self) -> bool {
+        false
+    }
+
+    /// Returns the optional AOS Hub upload/multipart capability, when supported.
+    fn as_hub_upload(&self) -> Option<&dyn HubUploadCache> {
+        None
+    }
+
+    /// Convenience helper reporting whether Hub multipart uploads are supported.
+    fn supports_multipart(&self) -> bool {
+        self.as_hub_upload()
+            .is_some_and(HubUploadCache::supports_multipart)
+    }
 }
 
 /// Optional capability for AOS Hub backends supporting admitted direct uploads,
@@ -444,48 +470,6 @@ pub trait HubUploadCache: Send + Sync {
     ///
     /// Returns an error if the abort request cannot be confirmed.
     async fn abort_multipart(&self, nar_path: &str, upload_id: &str) -> Result<()>;
-}
-
-/// Unified binary cache storage backend composing [`ConditionalObjectStore`]
-/// and [`NixBinaryCache`], with explicit capability accessors for optional
-/// AOS server pack uploads ([`PackUploadCache`]) and AOS Hub control-plane
-/// uploads ([`HubUploadCache`]).
-#[async_trait]
-pub trait CacheBackend: ConditionalObjectStore + NixBinaryCache + Send + Sync {
-    /// Returns the shared transfer manager owned by this backend, when exposed.
-    ///
-    /// Higher-level batch and multipart orchestration uses the same manager so
-    /// connection limits and retry policy remain consistent with ordinary
-    /// object operations.
-    fn transfer_manager(&self) -> Option<&TransferEngine> {
-        None
-    }
-
-    /// Returns the transport and streaming tuning options configured for this backend.
-    fn transfer_options(&self) -> TransferOptions {
-        TransferOptions::default()
-    }
-
-    /// Returns the optional AOS pack-upload capability, when supported.
-    fn as_pack_upload(&self) -> Option<&dyn PackUploadCache> {
-        None
-    }
-
-    /// Returns the optional AOS Hub upload/multipart capability, when supported.
-    fn as_hub_upload(&self) -> Option<&dyn HubUploadCache> {
-        None
-    }
-
-    /// Convenience helper reporting whether pack uploads are supported.
-    fn supports_pack(&self) -> bool {
-        self.as_pack_upload().is_some()
-    }
-
-    /// Convenience helper reporting whether Hub multipart uploads are supported.
-    fn supports_multipart(&self) -> bool {
-        self.as_hub_upload()
-            .is_some_and(HubUploadCache::supports_multipart)
-    }
 }
 
 /// `Cache-Control` for content-addressed payloads that never change in
@@ -601,7 +585,6 @@ pub(crate) fn add_static_metadata_headers(
 /// All fields are optional; which subset is consulted depends on the URL
 /// scheme of the cache (see [`from_url`]).
 #[derive(Debug, Clone, Default)]
-#[allow(dead_code)]
 pub struct AuthOptions {
     // HTTP
     /// AOS provisioning token. Presence marks the target as an AOS

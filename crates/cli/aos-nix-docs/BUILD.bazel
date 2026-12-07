@@ -16,6 +16,10 @@ rust_library(
     name = "aos_nix_docs",
     crate_name = "aos_nix_docs",
     srcs = glob(["src/**/*.rs"]),
+    compile_data = [
+        "data/builtins.json",
+        "data/language.json",
+    ],
     crate_root = "src/lib.rs",
     package = PACKAGE,
     deps = [
@@ -23,8 +27,6 @@ rust_library(
         "//crates/nix/aos-nix:aos_nix",
         "@aos_crates//:anyhow",
         "@aos_crates//:crossterm",
-        "@aos_crates//:glob",
-        "@aos_crates//:ignore",
         "@aos_crates//:ratatui",
         "@aos_crates//:regex",
         "@aos_crates//:serde",

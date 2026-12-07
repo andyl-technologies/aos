@@ -37,9 +37,7 @@ use ratatui::{
 use crate::model::{DocCategory, DocEntry, DocIndex};
 use crate::search::fuzzy_search;
 
-// ---------------------------------------------------------------------------
 // Public entry point
-// ---------------------------------------------------------------------------
 
 /// Runs the interactive documentation browser until the user quits.
 ///
@@ -79,9 +77,7 @@ fn run_blocking(index: &DocIndex) -> anyhow::Result<()> {
     result
 }
 
-// ---------------------------------------------------------------------------
 // Application state
-// ---------------------------------------------------------------------------
 
 /// The repository-owned top-level tabs, switched with the `1` and `2` keys.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -353,9 +349,7 @@ impl App {
     }
 }
 
-// ---------------------------------------------------------------------------
 // Tree construction helpers
-// ---------------------------------------------------------------------------
 
 /// Builds the Language tab's chapter/topic tree from the static chapter
 /// data, linking each topic to its `LanguageRef` entry when one exists.
@@ -375,12 +369,12 @@ fn build_language_tree(entries: &[DocEntry]) -> TreeState {
             parent: None,
         });
 
-        for topic in chapter.topics {
+        for topic in &chapter.topics {
             let topic_idx = nodes.len();
             // Find matching DocEntry if it exists.
             let entry_idx = entries.iter().position(|entry| {
                 entry.category == DocCategory::LanguageRef
-                    && entry.section.as_deref() == Some(chapter.name)
+                    && entry.section.as_deref() == Some(chapter.name.as_str())
                     && entry.summary == topic.summary
             });
             nodes.push(TreeNode {
@@ -403,7 +397,7 @@ fn build_language_content() -> Vec<(String, String, String, String)> {
     use crate::data::language::chapters;
     let mut content = Vec::new();
     for chapter in chapters() {
-        for topic in chapter.topics {
+        for topic in &chapter.topics {
             content.push((
                 chapter.name.to_string(),
                 topic.name.to_string(),
@@ -503,9 +497,7 @@ fn collect_leaves_recursive(nodes: &[TreeNode], idx: usize, result: &mut Vec<usi
     }
 }
 
-// ---------------------------------------------------------------------------
 // Event loop
-// ---------------------------------------------------------------------------
 
 /// Draw/input loop: renders a frame, then blocks on the next key event.
 ///
@@ -736,9 +728,7 @@ fn handle_pane_right(app: &mut App) {
     }
 }
 
-// ---------------------------------------------------------------------------
 // Drawing
-// ---------------------------------------------------------------------------
 
 /// Renders one frame: tab bar, active tab content, status bar, and the
 /// search overlay when open.
@@ -770,7 +760,7 @@ fn draw_tab_bar(f: &mut Frame, app: &App, area: Rect) {
         .iter()
         .enumerate()
         .map(|(i, t)| {
-            let num = format!("{}", i + 1);
+            let num = (i + 1).to_string();
             Line::from(vec![
                 Span::styled(num, Style::default().bold()),
                 Span::raw(" "),
@@ -811,9 +801,7 @@ fn draw_status_bar(f: &mut Frame, app: &App, area: Rect) {
     f.render_widget(bar, area);
 }
 
-// ---------------------------------------------------------------------------
 // Tab 1: Language
-// ---------------------------------------------------------------------------
 
 /// Renders the Language tab: chapter/topic tree (left), rendered markdown
 /// content (right).
@@ -875,9 +863,7 @@ fn draw_language_tab(f: &mut Frame, app: &mut App, area: Rect) {
     f.render_widget(para, chunks[1]);
 }
 
-// ---------------------------------------------------------------------------
 // Tab 2: Functions
-// ---------------------------------------------------------------------------
 
 /// Renders the Functions tab: module tree, function list (with abbreviated
 /// return types), and entry detail. The focused pane gets a cyan border.
@@ -1001,9 +987,7 @@ fn draw_functions_tab(f: &mut Frame, app: &mut App, area: Rect) {
     f.render_widget(detail_widget, chunks[2]);
 }
 
-// ---------------------------------------------------------------------------
 // Search overlay
-// ---------------------------------------------------------------------------
 
 /// Renders the search overlay anchored to the bottom of the screen, showing
 /// the query line and scored results with the selection highlighted.
@@ -1048,9 +1032,7 @@ fn draw_search_overlay(f: &mut Frame, app: &mut App, area: Rect) {
     f.render_widget(search_widget, overlay_area);
 }
 
-// ---------------------------------------------------------------------------
 // Detail rendering
-// ---------------------------------------------------------------------------
 
 /// Appends the summary and additional prose as formatted Markdown.
 fn append_description(lines: &mut Vec<Line<'static>>, entry: &DocEntry) {
@@ -1169,9 +1151,7 @@ fn render_entry_detail(entry: &DocEntry) -> Text<'static> {
     Text::from(lines)
 }
 
-// ---------------------------------------------------------------------------
 // Simple markdown-to-styled-text renderer
-// ---------------------------------------------------------------------------
 
 /// Converts markdown to styled lines: `#`/`##` headings become bold,
 /// fenced code blocks are dimmed and indented, full-line `**bold**` is

@@ -11,15 +11,16 @@ pub mod exchange;
 use std::collections::BTreeSet;
 
 use anyhow::{Context as _, Result, bail};
-use base64::Engine as _;
-use ed25519_dalek::pkcs8::DecodePublicKey as _;
-use ed25519_dalek::{Signature, Verifier as _, VerifyingKey};
 use serde::{Deserialize, Serialize};
 
 use crate::artifact::{BundlePath, require_identifier};
+use crate::crypto::{
+    parse_ed25519_public_key, validate_ed25519_public_key, verify_ed25519_base64,
+};
 use crate::digest::Sha256Digest;
 use crate::platform::Platform;
 use crate::registry::{channel_kind, registry_policy};
+use crate::validation::require_schema;
 
 /// Payload kinds the static-surface receipt authority may sign.
 pub const SURFACE_RECEIPT_ARTIFACT_KINDS: [&str; 2] = ["publication-receipt", "channel-receipt"];
@@ -631,7 +632,7 @@ impl TrustedEd25519Key {
     pub fn from_encoded(key_id: impl Into<String>, encoded: &[u8]) -> Result<Self> {
         let key_id = key_id.into();
         require_identifier(&key_id, "trusted key id")?;
-        let public_key = parse_public_key(encoded)?;
+        let public_key = parse_ed25519_public_key(encoded)?;
         Ok(Self { key_id, public_key })
     }
 }
@@ -643,7 +644,7 @@ pub(crate) fn validate_trusted_ed25519_keys(keys: &[TrustedEd25519Key]) -> Resul
 
     for key in keys {
         require_identifier(&key.key_id, "trusted key id")?;
-        VerifyingKey::from_bytes(&key.public_key).context("parsing trusted Ed25519 public key")?;
+        validate_ed25519_public_key(&key.public_key, "trusted Ed25519 public key")?;
         if !key_ids.insert(key.key_id.as_str()) {
             bail!("trusted key input contains duplicate key ids");
         }
@@ -653,53 +654,6 @@ pub(crate) fn validate_trusted_ed25519_keys(keys: &[TrustedEd25519Key]) -> Resul
     }
 
     Ok(())
-}
-
-fn parse_public_key(encoded: &[u8]) -> Result<[u8; 32]> {
-    if encoded.len() == 32 {
-        let bytes = encoded
-            .try_into()
-            .map_err(|_| anyhow::anyhow!("Ed25519 public key must contain 32 bytes"))?;
-        VerifyingKey::from_bytes(&bytes).context("parsing Ed25519 public key")?;
-        return Ok(bytes);
-    }
-    let text = std::str::from_utf8(encoded)
-        .context("Ed25519 public key is neither raw bytes nor UTF-8")?
-        .trim();
-    if text.starts_with("-----BEGIN PUBLIC KEY-----") {
-        let body: String = text
-            .lines()
-            .filter(|line| !line.starts_with("-----"))
-            .map(str::trim)
-            .collect();
-        let der = base64::engine::general_purpose::STANDARD
-            .decode(body)
-            .context("decoding Ed25519 public-key PEM")?;
-        let key =
-            VerifyingKey::from_public_key_der(&der).context("parsing Ed25519 public-key PEM")?;
-        return Ok(key.to_bytes());
-    }
-    if text.len() == 64
-        && text
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-    {
-        let mut bytes = [0_u8; 32];
-        for (index, chunk) in text.as_bytes().as_chunks::<2>().0.iter().enumerate() {
-            let pair = std::str::from_utf8(chunk).context("decoding public-key hex")?;
-            bytes[index] = u8::from_str_radix(pair, 16).context("decoding public-key hex")?;
-        }
-        VerifyingKey::from_bytes(&bytes).context("parsing Ed25519 public key")?;
-        return Ok(bytes);
-    }
-    let decoded = base64::engine::general_purpose::STANDARD
-        .decode(text)
-        .context("decoding Ed25519 public-key base64")?;
-    let bytes: [u8; 32] = decoded
-        .try_into()
-        .map_err(|_| anyhow::anyhow!("Ed25519 public key must contain 32 bytes"))?;
-    VerifyingKey::from_bytes(&bytes).context("parsing Ed25519 public key")?;
-    Ok(bytes)
 }
 
 /// Verifies an Ed25519 response against its complete request.
@@ -721,14 +675,12 @@ pub fn verify_ed25519_response(
         bail!("detached Ed25519 response cannot claim a transformed output");
     }
 
-    let bytes = base64::engine::general_purpose::STANDARD
-        .decode(&response.signature_base64)
-        .context("decoding Ed25519 signature")?;
-    let signature = Signature::from_slice(&bytes).context("parsing Ed25519 signature")?;
-    let key = VerifyingKey::from_bytes(&trusted_key.public_key)
-        .context("parsing trusted Ed25519 public key")?;
-    key.verify(response.request_digest.as_bytes(), &signature)
-        .context("verifying Ed25519 signing response")
+    verify_ed25519_base64(
+        &trusted_key.public_key,
+        response.request_digest.as_bytes(),
+        &response.signature_base64,
+        "Ed25519 signing response",
+    )
 }
 
 /// Verifies the non-cryptographic request/response binding shared by adapters.
@@ -746,9 +698,11 @@ pub fn verify_response_binding(
     request: &SigningRequest,
     response: &SignatureResponse,
 ) -> Result<()> {
-    if response.schema_version != "aos.release.signature-response/v1" {
-        bail!("unsupported signature response schema");
-    }
+    require_schema(
+        &response.schema_version,
+        "aos.release.signature-response/v1",
+        "signature response",
+    )?;
     if response.request_digest != request.digest()?
         || response.role != request.role
         || response.key_id != request.key_id

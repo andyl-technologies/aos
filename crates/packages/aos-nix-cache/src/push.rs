@@ -26,9 +26,7 @@ use aos_transfer::{
     MultipartSource, MultipartUploadRequest, TransferEngine, TransferEngineConfig,
 };
 
-use crate::backend::{
-    CacheBackend, HubUploadCache, ObjectUploadAdmission, PackUploadCache, UploadedNarinfo,
-};
+use crate::backend::{CacheBackend, HubUploadCache, ObjectUploadAdmission, UploadedNarinfo};
 use crate::bandwidth;
 use crate::compress::{compression_ext, compression_name, streaming_compress, streaming_export};
 use crate::progress::{CacheReporter, format_bytes};
@@ -154,7 +152,7 @@ pub async fn run_push(
     let mut total_bytes: u64 = 0;
     let uploaded: u64;
 
-    if let Some(pack_upload) = backend.as_pack_upload() {
+    if backend.supports_pack() {
         // AOS pack mode: small NARs are batched into dependency-ordered pack
         // uploads. This accumulation is stateful, so it stays sequential.
         let mut pack_paths: Vec<PackPath> = Vec::new();
@@ -192,10 +190,10 @@ pub async fn run_push(
                 pack_paths.push(pack_path);
                 pack_narinfos.push(pack_narinfo);
             } else {
-                upload_pack_entries(backend, pack_upload, &pack_paths, &pack_narinfos).await?;
+                upload_pack_entries(backend, &pack_paths, &pack_narinfos).await?;
                 pack_paths.clear();
                 pack_narinfos.clear();
-                upload_pack_entries(backend, pack_upload, &[pack_path], &[pack_narinfo]).await?;
+                upload_pack_entries(backend, &[pack_path], &[pack_narinfo]).await?;
             }
 
             total_bytes += file_size;
@@ -203,7 +201,7 @@ pub async fn run_push(
             overall.inc(1);
         }
         // Flush any remaining pack paths.
-        upload_pack_entries(backend, pack_upload, &pack_paths, &pack_narinfos).await?;
+        upload_pack_entries(backend, &pack_paths, &pack_narinfos).await?;
         uploaded = count;
     } else {
         // Direct-upload mode (the common HTTP/Worker path): genuinely
@@ -700,7 +698,6 @@ pub(crate) async fn upload_nar_multipart(
 /// server-side once the pack import registers the paths).
 async fn upload_pack_entries(
     backend: &dyn CacheBackend,
-    pack_upload: &dyn PackUploadCache,
     pack_paths: &[PackPath],
     pack_narinfos: &[(String, String)],
 ) -> Result<()> {
@@ -709,7 +706,7 @@ async fn upload_pack_entries(
     }
 
     let pack_data = pack::create_pack(pack_paths)?;
-    pack_upload.upload_pack(&pack_data).await?;
+    backend.upload_pack(&pack_data).await?;
     for (hash, narinfo_text) in pack_narinfos {
         backend.put_narinfo(hash, narinfo_text).await?;
     }
@@ -826,7 +823,7 @@ mod tests {
     }
 
     #[async_trait::async_trait]
-    impl crate::backend::ObjectStore for MaliciousNegotiationBackend {
+    impl crate::backend::CacheBackend for MaliciousNegotiationBackend {
         async fn exists(&self, _relative_path: &str) -> anyhow::Result<bool> {
             anyhow::bail!("unused test operation")
         }
@@ -849,13 +846,7 @@ mod tests {
         ) -> anyhow::Result<()> {
             anyhow::bail!("unused test operation")
         }
-    }
 
-    #[async_trait::async_trait]
-    impl crate::backend::ConditionalObjectStore for MaliciousNegotiationBackend {}
-
-    #[async_trait::async_trait]
-    impl crate::backend::NixBinaryCache for MaliciousNegotiationBackend {
         async fn get_narinfo(&self, _store_hash: &str) -> anyhow::Result<String> {
             anyhow::bail!("unused test operation")
         }
@@ -882,6 +873,10 @@ mod tests {
 
         async fn put_cache_info(&self, _content: &str) -> anyhow::Result<()> {
             anyhow::bail!("unused test operation")
+        }
+
+        fn as_hub_upload(&self) -> Option<&dyn crate::backend::HubUploadCache> {
+            Some(self)
         }
     }
 
@@ -988,13 +983,6 @@ mod tests {
             self.aborted
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             Ok(())
-        }
-    }
-
-    #[async_trait::async_trait]
-    impl crate::backend::CacheBackend for MaliciousNegotiationBackend {
-        fn as_hub_upload(&self) -> Option<&dyn crate::backend::HubUploadCache> {
-            Some(self)
         }
     }
 

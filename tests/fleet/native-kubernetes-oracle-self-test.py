@@ -4,12 +4,18 @@ import copy
 import importlib.util
 import json
 from pathlib import Path
+import sys
 import tempfile
 from unittest.mock import patch
 from types import SimpleNamespace
 import unittest
 
-SPEC = importlib.util.spec_from_file_location("kubernetes_oracle", Path(__file__).with_name("native-kubernetes-oracle.py"))
+ORACLE_PATH = (
+    Path(sys.argv[1])
+    if len(sys.argv) > 1
+    else Path(__file__).with_name("native-kubernetes-oracle.py")
+)
+SPEC = importlib.util.spec_from_file_location("kubernetes_oracle", ORACLE_PATH)
 ORACLE = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(ORACLE)
 
@@ -96,4 +102,4 @@ class KubernetesOracleTests(unittest.TestCase):
 
 
 if __name__ == "__main__":
-    unittest.main()
+    unittest.main(argv=[sys.argv[0]])

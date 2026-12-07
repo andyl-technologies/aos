@@ -245,12 +245,6 @@ impl SupportPolicy {
     }
 }
 
-/// Formats a train as its `major.minor` key.
-#[must_use]
-pub fn train_key(train: (u64, u64)) -> String {
-    format!("{}.{}", train.0, train.1)
-}
-
 /// Parses `major.minor` without leading zeros.
 #[must_use]
 pub fn parse_train(text: &str) -> Option<(u64, u64)> {
@@ -461,7 +455,6 @@ mod tests {
         );
         assert_eq!(policy.kind((2026, 9)), SupportKind::Lts);
         assert!(policy.has_lts());
-        assert_eq!(train_key((2026, 9)), "2026.9");
         assert_eq!(
             policy.classify((2026, 3), 3, today),
             SupportState::EndOfLife {

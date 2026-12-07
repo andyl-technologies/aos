@@ -1,77 +1,47 @@
 # Registry implementation
 
-This page maps the registry design onto the code: the producer in
-`crates/registry/aos-registry-authoring` (`apr`), the consumer in
-`crates/registry/aos-registry-client` with installation in
-`crates/packages/aos-package-manager` (`apm`), and the shared, wasm-clean wire
-reader in `crates/registry/aos-registry-format`. The design itself is described
-in [`architecture.md`](architecture.md), [`http-layout.md`](http-layout.md),
+This page maps the registry design onto crates, modules, CLI boundaries, and
+persisted client state. Design rationale and protocols live in
+[`architecture.md`](architecture.md), [`http-layout.md`](http-layout.md),
+[`repository-layout.md`](repository-layout.md),
 [`versioning-and-channels.md`](versioning-and-channels.md),
-[`packs-and-deltas.md`](packs-and-deltas.md), and [`nix-cache.md`](nix-cache.md).
-
-All paths below are relative to the repo root unless noted.
-
----
-
-## 1. Registry contents
-
-An AOS registry is a git repository of package metadata:
-
-- `registry.toml` at the repo root contains `[registry]` metadata and the
-  `[caches]` stack of Nix archive (NAR) cache pointers.
-- `keys.toml` is the committed registry trust roster for rotation and
-  revocation.
-- `packages/<letter>/<name>.toml` stores package metadata in the nested
-  `[package]` / `[[versions]]` / `[versions.platforms.<platform>]` shape parsed
-  by `registry/parse.rs`.
-- `store/<2-char>/<ia>` stores the realisation graph: blessed NAR bytes,
-  dependency edges, and content addresses per store path.
-
-The producer creates sha256 git repositories and refreshes the static object
-indexes needed by dumb HTTP. Neither tool runs a `git` binary: repository
-access goes through libgit2 (`registry::repo` for the consumer,
-`registry::porcelain` for the producer), and the `gitcmd` modules that build
-`git` command lines are compiled only for tests.
-
-The consumer syncs `git://` / `git+*://` origins with libgit2's smart
-transport and plain `http(s)://` origins with the pure-Rust static reader in
-`registry::dumb_http`, since libgit2 does not speak dumb HTTP. For plain
-`http(s)://` origins it first checks for the git-native dumb-HTTP files
-(`HEAD` and `info/refs`). Bundle-only origins that expose
-`bundle-list.toml` are rejected; there is no bundle/`creation_token` fallback.
+[`packs-and-deltas.md`](packs-and-deltas.md),
+[`signing-and-trust.md`](signing-and-trust.md),
+[`publishing.md`](publishing.md), [`release-stages.md`](release-stages.md),
+and [`nix-cache.md`](nix-cache.md).
 
 ---
 
-## 2. CLI boundaries
+## 1. Crate ownership and CLI boundaries
 
-Independent `apm` and `apr` parsers call shared library implementations.
-Consumer registry configuration is available below `apm registry`; producer
-operations are available only through `apr`. `aos` has no package subcommand,
-and private on-host lifecycle operations run through `aos-package-runtime`.
-
-| Piece | Location |
+| Crate | Role |
 |---|---|
-| `apm` and `apr` top-level parsers (`ApmCli`, `AprCli`) | `crates/cli/aos-cli/src/cli/mod.rs` |
-| `apr` subcommands (`RegistryCommand`) | `crates/registry/aos-registry-authoring/src/commands.rs` |
-| `apm` subcommands (`PackageCommand`, `ApmRegistryCommand`) | `crates/packages/aos-package-manager/src/lib.rs` |
-| `apr` command handlers | `crates/registry/aos-registry-authoring/src/registry_ops/`, re-exported by `registry_ops.rs` |
+| `crates/registry/aos-registry-format` | Wasm-clean, I/O-free wire contracts (`manifest.rs`, `stack.rs`, `consumer.rs`, `keymap.rs`, TUF, tag verification). |
+| `crates/registry/aos-registry-client` | Consumer sync (`registry/git/`), pure-Rust dumb-HTTP reader (`registry/dumb_http.rs`), libgit2 repo access (`registry/repo.rs`), object store (`registry/objectstore.rs`), pack/delta fetch (`registry/fetch.rs`), key store and SSHSIG verification (`security.rs`, `registry/keys.rs`), and dry-run barrier (`dry_run.rs`). |
+| `crates/registry/aos-registry-authoring` | Producer (`apr`): command parser (`commands.rs`), handlers (`registry_ops/`), pack/thinpack builders (`registry/pack.rs`, `registry/thinpack.rs`), static Nix cache generator (`registry/nixcache/`), and ordered static uploader (`registry/static_upload.rs`). |
+| `crates/packages/aos-package-manager` | Host package installation, narinfo-driven NAR download (`download.rs`), `store/` verification (`verify.rs`), and `apm` subcommands (`lib.rs`). |
+| `crates/artifacts/aos-nar` | Shared `NarInfo` parser/formatter (`info.rs`) and static cache rendering / `NarInfoSigner` (`cache.rs`). |
+| `crates/packages/aos-nix-cache` | Static object upload/download backends (`fs`, `http`, `s3`, `sftp`). |
+| `crates/core/aos-sshsig` | Pure-Rust Ed25519 OpenSSH keygen, signing, and SSHSIG verification. |
 
-AOS-specific release planning and qualification run through
-`aos maintain release`, using shared libraries; there is no `aos release`
-command.
+Independent `apm` and `apr` parsers live in `crates/cli/aos-cli/src/cli/mod.rs`
+(`ApmCli`, `AprCli`). Consumer registry commands live under `apm registry`;
+producer commands exist only in `apr`. `aos` has no package subcommand,
+AOS-specific release orchestration runs under `aos maintain release`, and
+private on-host lifecycle operations run through `aos-package-runtime`.
+
+Neither `apr` nor `apm` executes a `git` binary in production (`registry::repo`
+and `registry::porcelain` use libgit2; `registry::dumb_http` handles plain
+`http(s)://` and rejects `bundle-list.toml` origins). Test-only `gitcmd`
+helpers exist solely for stock-Git interoperability tests.
 
 ---
 
-## 3. Producer
+## 2. Producer module map (`apr`)
 
-What each `apr` command does is described once, in the command table of
-[`publishing.md`](publishing.md) §2; roster maintenance and key selection
-(`--key` / `--key-id`) are specified in
-[`signing-and-trust.md`](signing-and-trust.md) §2.2 and §2.5. This section maps
-the commands onto modules.
-
-Command handlers, under
-`crates/registry/aos-registry-authoring/src/registry_ops/`:
+All handlers live under `crates/registry/aos-registry-authoring/src/registry_ops/`
+(re-exported by `registry_ops.rs`; full command semantics in
+[`publishing.md`](publishing.md)):
 
 | Commands | Module |
 |---|---|
@@ -83,117 +53,35 @@ Command handlers, under
 | `apr tag`, `apr sign` | `tags.rs` |
 | `apr channel ...` | `channels.rs` |
 | `apr cache ...`, `apr origin ...` | `distribution.rs` |
-| `apr release` | `release.rs` |
+| `apr release`, `apr stage ...` | `release.rs` |
 
-Libraries the handlers call:
-
-- `registry::objectstore` (in `aos-registry-client`) owns sha256 object-format
-  checks, release object-dir paths, loose-object path validation, relative
-  alternates, and the `info/refs` / `objects/info/packs` writer. Every command
-  that adds commits or moves refs refreshes these files afterward.
-- `registry::pack` owns the release delta scheme, libgit2 full-pack generation,
-  zstd transport compression for thin deltas, and libgit2 pack indexing for
-  both full packs and completed thin deltas; `registry::thinpack` is the
-  pure-Rust thin-pack writer.
-- `registry::nixcache` generates the static Nix cache for `apr cache generate`
-  and updates the committed `[caches]` pointer; uploads go through
-  `aos-nix-cache` backends.
-- `registry::static_upload` collects and uploads the static git origin for
-  `apr origin upload`: immutable payloads first, replaceable pointers last,
-  with per-path cache-control and content-type metadata where the backend
-  supports it.
-- `apr release <semver>` is the guarded orchestrator over all of the above. It
-  holds a local publisher lock and supports `--dry-run`, `--no-skip`, and
-  `--resume` for interrupted immutable artifact generation.
+Every mutating handler refreshes `info/refs`, `objects/info/packs`, and
+`objects/info/alternates` via `registry::objectstore`. `apr release` holds a
+local publisher lock and coordinates `--stage` / `--from-stage` candidate
+revisions ([`release-stages.md`](release-stages.md)).
 
 ---
 
-### Unpublished release candidates
+## 3. Consumer sync and persisted state (`apm`)
 
-`apr release <version> --stage <id>` retains an isolated candidate with an exact
-inventory. `apr stage list` and `apr stage show <id>` report it;
-`apr stage discard <id> --stage-revision N` checks the observed revision before
-discard. Candidate update, resume, and finalization name `--stage-revision`;
-`--from-stage <id>` selects the reviewed revision for release.
+`apm update` drives `registry::git::sync_git`, which assembles trusted keys
+without TOFU, verifies and fast-forwards the roster head, validates `keys.toml`,
+verifies the selected release (`tag → tag → commit` + AOS-TUF), extracts
+`packages/`, `store/`, provenance, `registry.toml`, `keys.toml`, and
+`.gitattributes`, pins rotated keys last, and persists `[registry.state]`
+([`signing-and-trust.md`](signing-and-trust.md)).
 
-An unfinished stage does not move published default catalogs or channel
-partitions. Maintainer branches are workspaces; configured channel branch
-names reserve the frontier schema. Direct refs/digests/cache URLs may expose
-candidate bytes. Stages work without a Hub, and Hub permissioned views use the
-same inventory and revision contract. See [release stages](release-stages.md).
+Channel sync resolves the persisted bucket with probe-forward fallback and
+fetches objects via `registry::fetch` (thin delta → `X.Y.0` full pack → loose
+fallback; [`packs-and-deltas.md`](packs-and-deltas.md)). Torn-publish e2e tests
+verify that an early partition naming an unpublished release is skipped in
+favor of the prior usable partition/floor and that interleaved stale writes are
+rejected as rollbacks.
 
-## 4. Consumer
-
-`apm update` routes both HTTP and native git transports through
-`registry::git::sync_git`:
-
-1. Normalize the origin URL.
-2. **Assemble the trusted key set** for the registry: every key in
-   `trusted-keys.d` (`KeyStore::lookup_all`, with `# revoked:` exclusions
-   applied), falling back to the `[registry.signing] public_key` config anchor
-   **only when that set is empty**. Signing is enforced unless
-   `[registry.signing] required = false`; if it is enforced and the set is
-   empty, sync **fails closed** with an instruction to pin a key — there is no
-   silent trust-on-first-use.
-3. For plain `http(s)://`, check the git-native dumb-HTTP origin shape.
-4. Ensure the local bare repo exists with sha256 object format.
-5. Resolve the tracking mode; with no tracking field set, discover the
-   origin's default channel from its symbolic `HEAD` and track that channel.
-6. Fetch the refs the tracking mode needs.
-7. **Verify the roster head commit** against the trusted set (any key in the
-   set satisfies the signature) before trusting any tree content.
-8. Enforce fast-forward of the roster head from the last verified roster
-   commit.
-9. **Load and validate the `keys.toml` roster** committed at the verified
-   head. Its active keys become the **post-pin** trusted set. A missing or
-   empty roster under enforcement is a hard error.
-10. Resolve and verify the selected release against the post-pin trusted set:
-    - every mode verifies the selected commit's signature and fast-forward
-      from the previously selected commit;
-    - channel mode verifies the signed partition tag, signed semver tag, and
-      commit chain with name-binding, then fetches the release's objects;
-    - AOS-TUF (The Update Framework) metadata is verified, with timestamp
-      expiry enforced unless the tracking mode is an immutable pin.
-11. Extract `packages/`, `store/`, and declared provenance to the remote
-    metadata cache.
-12. Extract committed root `registry.toml`, `keys.toml`, and `.gitattributes`
-    so the `[caches]` stack is available to NAR mirror resolution and
-    trust-roster helpers can read the authenticated tree after sync.
-13. **Pin the roster**: write its active keys into the writable
-    `trusted-keys.d`, drop pins no longer active, and mask any revoked key
-    still present in a read-only anchor with a `# revoked:` line.
-14. Persist registry state.
-
-Continuity is enforced by steps 7–8 together: a roster change is accepted only
-when the introducing commit fast-forwards the prior head **and** is signed by a
-key the client already trusted, even if the new active set is disjoint from the
-old one. This makes multi-maintainer rotation and revocation reach machines
-in-band on their next sync. First contact is verified out of the box when the
-trust anchor is baked into the image (§6).
-
-Channel tracking resolves a deterministic persisted bucket through
-`/channels/<name>/<bucket>`, probes forward when needed, verifies that partition
-tag object, maps it to a signed semver release tag, checks the anti-rollback
-floor, then invokes `registry::fetch` to resolve objects. That resolver prefers
-an AOS thin delta from a retained base, falls back to the target `X.Y.0`
-full-pack anchor plus a forward delta, and finally falls back to a plain fetch
-of the release tag, the dumb-HTTP loose-object correctness floor
-([`packs-and-deltas.md`](packs-and-deltas.md) §4).
-
-Channel e2e coverage includes torn-publish safety: an early mutable partition
-that names an unpublished release is skipped in favor of the old usable
-partition/floor, and an interleaved stale-publisher overwrite is rejected as a
-rollback while preserving the newer floor.
-
----
-
-## 5. Registry config and state
-
-Per-registry config files live under `registries.d/<name>.toml`, read from
-every configuration layer (`/etc/apm`, `/var/lib/apm/config`, and for user
-scope `~/.config/apm`) and merged per file stem. The mutable
-`[registry.state]` section (`RegistryState`,
-`crates/registry/aos-registry-format/src/consumer.rs`) records:
+Per-registry config files in `registries.d/<name>.toml` are merged across
+`/etc/apm` (overridable via `APM_SYSTEM_CONFIG_DIR`), `/var/lib/apm/config`,
+and (user scope) `~/.config/apm`. Mutable sync state lives in `[registry.state]`
+(`RegistryState` in `crates/registry/aos-registry-format/src/consumer.rs`):
 
 ```toml
 [registry.state]
@@ -211,83 +99,27 @@ tuf_snapshot_version = 41
 tuf_timestamp_version = 977
 ```
 
-| Field | Meaning |
+| Field | Purpose |
 |---|---|
-| `last_commit` | Selected commit of the last sync; the base for the selected-release fast-forward check. |
-| `selected_channel` | The channel being tracked, whether named in config or discovered from `HEAD`. |
-| `default_channel` | Set only when no tracking field is configured: the discovered default channel, kept so a later `HEAD` change does not silently move the host. |
-| `last_roster_commit` | Last verified trust-roster commit, advanced independently of the selected release. |
-| `floor` | The semver anti-rollback floor. |
-| `bucket` | The persisted rollout partition (0-255). |
-| `retained` | Release versions kept locally as delta bases; for a patch release, the minimum `{X.0.0, X.Y.0, X.Y.Z}` set. Other release object directories are pruned. |
-| `last_update` | The local freshness clock. For channel tracking, first sync and semver advancement refresh it; an unchanged but valid signed channel target is accepted only while this timestamp is within `max_staleness_seconds`, and does not refresh it. |
-| `tuf_*_version` | Highest accepted version of each AOS-TUF role's metadata, the floor for the next sync. |
+| `last_commit` | Last verified selected commit (base for selected-release fast-forward check). |
+| `selected_channel` | Tracked channel name (configured or discovered from `HEAD`). |
+| `default_channel` | Persisted `HEAD` channel when no explicit tracking mode is configured. |
+| `last_roster_commit` | Last verified trust-roster commit (fast-forwarded independently of selected release). |
+| `floor` | Monotonic semver anti-rollback floor. |
+| `bucket` | Persisted rollout partition (`0`–`255`). |
+| `retained` | Local delta-base releases kept on disk (minimum `{X.0.0, X.Y.0, X.Y.Z}`); others are pruned. |
+| `last_update` | Local freshness clock; refreshed on first sync and semver advance only, checked against `max_staleness_seconds`. |
+| `tuf_*_version` | Monotonic AOS-TUF metadata version floors per role. |
 
 ---
 
-## 6. Signing and trust
+## 4. Key validation targets
 
-- `security.rs` parses `registry:Ed25519:<base64>` keys, stores trusted keys,
-  and verifies git signatures against a **set** of trusted keys
-  (`verify_commit_signature`/`verify_tag_signature` take `trusted_keys:
-  &[String]` and check the object's SSHSIG (OpenSSH signature) in-process
-  against each key; an empty set is an error). A signature is valid when it
-  matches **any** currently-trusted key, which is what lets overlapping
-  maintainer keys both verify.
-- The trusted-key store is a search path whose first directory is **writable**
-  (roster pins, `apr trust pin`) and the rest **read-only** (the image-baked
-  anchor). `KeyStore::lookup_all` returns every key with `# revoked:` exclusions
-  applied; a revoked key still present in a read-only anchor is masked by a
-  `# revoked:` line in the writable store. The read-only anchor is rooted at
-  `APM_SYSTEM_CONFIG_DIR` (default `/etc/apm`), so a non-empty absolute override
-  redirects its `registries.d` and `trusted-keys.d` for development on non-AOS
-  hosts.
-- Bootstrap trust is delivered **out-of-band**, never by silent
-  trust-on-first-use (TOFU): the `aos.apm.registries` module
-  (`modules/base/apm-registries.nix`) bakes `/etc/apm/registries.d/<name>.toml`
-  and `/etc/apm/trusted-keys.d/<name>.pub` into the image; alternatively an
-  operator runs `apr trust pin`, or sets `[registry.signing] public_key`
-  (consulted only when the store is empty).
-- `registry::keys` parses committed `keys.toml`, and `pin_rotated_keys` writes a
-  verified roster's active set into the writable store during sync (rotation
-  overlap, stale-pin removal, revocation masking).
-- `apr trust pin/list/remove` manages local `trusted-keys.d/<registry>.pub`
-  anchors. Re-running `pin` appends an overlap key; `pin --replace` is the
-  explicit out-of-band re-pin path for compromised-key recovery.
-- `apr keys generate/list/add/retire` is the producer-side roster command set.
-  Roster-modifying commands sign their commits; retirement preserves release
-  identities and rejects lost active-key release trust by default. Release/channel signing can select a committed active key id via
-  `--key-id`, with the local private key path stored outside the registry in
-  `[registry.signing_keys]`.
-- `registry::verify` parses tag objects, enforces name-binding, verifies
-  `tag -> tag -> commit` release chains against the trusted set, and rejects
-  non-semver release names where semver is required.
-- `apr tag --key` and channel partition commands create signed tag objects.
-  `apr sign <tag> --key` is restricted to nonrelease maintenance tags.
-
----
-
-## 7. NAR downloads and Nix-cache compatibility
-
-The `apm` NAR downloader is narinfo-driven:
-
-- It fetches `<store-hash>.narinfo` from the selected cache base.
-- It downloads the NAR path named by the narinfo `URL:` field.
-- It verifies the compressed file against `FileHash` when present, falling back
-  to `NarHash` for uncompressed NARs.
-
-Shared formatting and signing logic lives in `aos_nar::cache`:
-`render_static_narinfo`, `nix_cache_info`, `nar_url`, and `NarInfoSigner`.
-`aos-build-server` calls that shared library for its live cache responses, while
-`apr cache generate` calls the same library offline to write the static cache.
-
-The generated narinfo layout is covered by round-trip tests and a stock-Nix
-fingerprint signature verification test; the producer-side path is covered by
-store-path collection and committed-cache-pointer tests. The VM check
-`checks.vm.apm.registry-validation-stock-nix-backend-array` validates the
-stock-Nix substituter path and mixed cache upload destinations by creating a
-tiny fixed-output path inside the VM, generating signed static cache files,
-and uploading them to `file://`, S3-compatible, and SFTP destinations.
-The lower-level Rust real-Nix e2e remains opt-in behind
-`AOS_PACKAGE_TEST_REAL_NIX_CACHE=1` for local debugging because it mutates the
-host Nix store.
+- `checks.vm.apm.registry-validation-stock-git-matrix` — dumb-HTTP sha256 clone
+  interoperability with pinned Git 2.42.0 and current Git.
+- `checks.vm.apm.registry-validation-origin-cdn-layout` — immutable-first
+  upload ordering and per-path `Cache-Control`/content-type metadata.
+- `checks.vm.apm.registry-validation-stock-nix-backend-array` — static Nix
+  cache (`require-sigs = true`) and mixed `file://`/`s3://`/`sftp://` uploads.
+- `AOS_PACKAGE_TEST_REAL_NIX_CACHE=1` — opt-in host-store-mutating Rust e2e
+  cache tests.

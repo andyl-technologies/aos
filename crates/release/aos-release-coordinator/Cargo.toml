@@ -1,12 +1,14 @@
 [package]
 name = "aos-release-coordinator"
 version = "0.1.0"
-edition = "2024"
+edition.workspace = true
 license.workspace = true
 description = "Verified publication preparation, durable release journals, and external signing coordination"
 
 [dependencies]
 anyhow.workspace = true
+aos-core.workspace = true
+aos-fs.workspace = true
 aos-image-finalizer.workspace = true
 aos-nar.workspace = true
 aos-nix-cache.workspace = true

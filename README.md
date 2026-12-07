@@ -20,7 +20,7 @@ Check the [support-status matrix](docs/users/aos/support-status.md) before plann
 
 ## Projects
 
-- **[AOS](https://github.com/andyl-technologies/aos/blob/master/docs/users/aos/README.md)**
+- **[AOS](docs/users/aos/README.md)**
   is the operating system, package manager, and host operating model.
 - **[AOS Hub](docs/users/aos-hub/)** hosts package registries and binary caches.
   It runs as a native service or as a Cloudflare Worker and exposes a web

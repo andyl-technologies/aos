@@ -78,6 +78,6 @@ pub fn mount() {
 fn console_error_panic_hook_set() {
     use std::panic;
     panic::set_hook(Box::new(|info| {
-        leptos::web_sys::console::error_1(&format!("{info}").into());
+        leptos::web_sys::console::error_1(&info.to_string().into());
     }));
 }

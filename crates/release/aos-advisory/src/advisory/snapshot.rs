@@ -14,6 +14,7 @@ use super::{
     SNAPSHOT_SCHEMA,
 };
 
+/// Parsed representation of `security/advisories/snapshot.json`.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct AdvisorySnapshotFile {
@@ -24,6 +25,7 @@ pub struct AdvisorySnapshotFile {
     pub native_findings: Vec<NativeFindingFile>,
 }
 
+/// One manually recorded native component advisory finding in `snapshot.json`.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct NativeFindingFile {
@@ -33,6 +35,7 @@ pub struct NativeFindingFile {
     pub source: String,
 }
 
+/// Parsed representation of `security/advisories/exceptions.json`.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct AdvisoryExceptionsFile {
@@ -40,6 +43,7 @@ pub struct AdvisoryExceptionsFile {
     pub exceptions: Vec<AdvisoryExceptionFile>,
 }
 
+/// One time-bounded advisory exception entry in `exceptions.json`.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct AdvisoryExceptionFile {
@@ -51,7 +55,7 @@ pub struct AdvisoryExceptionFile {
     pub expires_on: String,
 }
 
-
+/// Summary report emitted after checking or refreshing `snapshot.json`.
 #[derive(Clone, Debug, Serialize)]
 pub struct SnapshotRefreshReport {
     pub check_only: bool,
@@ -65,6 +69,7 @@ pub struct SnapshotRefreshReport {
     pub issues: Vec<String>,
 }
 
+/// One metadata field change recorded while refreshing `snapshot.json`.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct SnapshotFieldChange {
     pub field: String,
@@ -72,7 +77,13 @@ pub struct SnapshotFieldChange {
     pub updated: String,
 }
 
-
+/// Loads and validates `security/advisories/snapshot.json` from `repo`.
+///
+/// # Errors
+///
+/// Returns an error if the snapshot cannot be read or parsed, has an
+/// unsupported schema, has a non-positive max age, has an empty RustSec
+/// revision, or has an invalid `generated_on` date.
 pub fn load_snapshot(repo: &Path) -> Result<(AdvisorySnapshotFile, Vec<u8>)> {
     let path = repo.join(SNAPSHOT_REL_PATH);
     let bytes =
@@ -92,6 +103,12 @@ pub fn load_snapshot(repo: &Path) -> Result<(AdvisorySnapshotFile, Vec<u8>)> {
     Ok((snapshot, bytes))
 }
 
+/// Loads and validates `security/advisories/exceptions.json` from `repo`.
+///
+/// # Errors
+///
+/// Returns an error if the file cannot be read or parsed or uses an
+/// unsupported schema identifier.
 pub fn load_exceptions(repo: &Path) -> Result<AdvisoryExceptionsFile> {
     let path = repo.join(EXCEPTIONS_REL_PATH);
     let bytes = fs::read(&path)
@@ -112,6 +129,12 @@ pub(crate) fn is_lower_hex_sha1(value: &str) -> bool {
             .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
+/// Refreshes metadata fields in `security/advisories/snapshot.json` and checks consistency.
+///
+/// # Errors
+///
+/// Returns an error if repository advisory files cannot be loaded, override
+/// parameters are invalid, or atomic persistence fails.
 pub fn refresh_snapshot(
     repo: &Path,
     today: CalendarDate,
@@ -254,6 +277,7 @@ pub fn refresh_snapshot(
 }
 
 
+/// Normalized vulnerability finding parsed from an external OSV JSON report.
 pub struct OsvFinding {
     pub ecosystem: String,
     pub component: String,
@@ -271,6 +295,12 @@ impl OsvFinding {
     }
 }
 
+/// Parses an external OSV report (`results` or flat `vulnerabilities` layout).
+///
+/// # Errors
+///
+/// Returns an error if `bytes` is not valid JSON or does not match either
+/// supported OSV report structure.
 pub fn parse_osv_report(bytes: &[u8]) -> Result<Vec<OsvFinding>> {
     let value: serde_json::Value =
         serde_json::from_slice(bytes).context("parsing external OSV report JSON")?;
@@ -389,6 +419,11 @@ pub fn parse_osv_report(bytes: &[u8]) -> Result<Vec<OsvFinding>> {
     bail!("unrecognized OSV report structure: expected top-level `results` or `vulnerabilities`");
 }
 
+/// Atomically writes `bytes` to `destination` with `0o644` permissions, creating parent directories.
+///
+/// # Errors
+///
+/// Returns an error if creating parent directories or atomic file persistence fails.
 pub fn atomic_write_file(destination: &Path, bytes: &[u8]) -> Result<()> {
     let parent = destination
         .parent()

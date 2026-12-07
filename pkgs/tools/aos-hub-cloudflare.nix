@@ -29,60 +29,22 @@
   bash,
 }:
 mkDerivation {
-  platformSupport = {
-    build = [{abi = ["gnu"]; os = ["linux"];}];
-    host = [{abi = ["gnu"]; cpu = ["x86_64" "aarch64"]; os = ["linux"];} {abi = ["darwin"]; cpu = ["x86_64" "aarch64"]; os = ["darwin"];}];
-    target = [{abi = ["gnu"]; cpu = ["x86_64" "aarch64"]; os = ["linux"];} {abi = ["darwin"]; cpu = ["x86_64" "aarch64"]; os = ["darwin"];}];
-    role = "public-package";
-  };
+  platformSupport = lib.packagePlatform.presets.linuxAndDarwinToolchain;
   pname = "aos-hub-cloudflare";
-  smokeTest = lib.qualification.commandProbe {
-    "primary" = {
-      "artifacts" = [];
-      "expected" = "The command returns success and documents Usage.";
-      "files" = {};
-      "input" = "The packaged aos-hub-cloudflare command-line interface.";
-      "operation" = "Request its offline help text.";
-      "steps" = [
-        {
-          "argv" = [
-            "@python@"
-            "-c"
-            "import subprocess\nresult = subprocess.run([\"@out@/bin/aos-hub\",\"--help\"], capture_output=True, text=True)\nassert result.returncode == 0 and \"Usage\" in (result.stdout + result.stderr), (result.returncode, result.stdout, result.stderr)\nprint(\"aos-hub-cloudflare operation passed\")\n"
-          ];
-          "exit_code" = 0;
-          "stderr" = {
-            "exact" = "";
-          };
-          "stdout" = {
-            "exact" = "aos-hub-cloudflare operation passed\n";
-          };
-        }
-      ];
+  smokeTest = lib.qualification.pythonScriptProbe {
+    primary = {
+      input = "The packaged aos-hub-cloudflare command-line interface.";
+      operation = "Request its offline help text.";
+      expected = "The command returns success and documents Usage.";
+      script = "import subprocess\nresult = subprocess.run([\"@out@/bin/aos-hub\",\"--help\"], capture_output=True, text=True)\nassert result.returncode == 0 and \"Usage\" in (result.stdout + result.stderr), (result.returncode, result.stdout, result.stderr)\nprint(\"aos-hub-cloudflare operation passed\")\n";
+      stdout = "aos-hub-cloudflare operation passed\n";
     };
-    "badInput" = {
-      "artifacts" = [];
-      "expected" = "The command rejects the unsupported option before performing its main operation.";
-      "files" = {};
-      "input" = "A aos-hub-cloudflare invocation containing an unsupported command-line option.";
-      "operation" = "Parse the unknown option without starting a service or contacting a remote endpoint.";
-      "steps" = [
-        {
-          "argv" = [
-            "@python@"
-            "-c"
-            "import subprocess, sys\nresult = subprocess.run([\"@out@/bin/aos-hub\",\"--aos-invalid-option\"], capture_output=True, text=True)\nassert result.returncode != 0, (result.returncode, result.stdout, result.stderr)\nsys.stderr.write(\"aos-hub-cloudflare rejected invalid input\\n\")\nraise SystemExit(7)\n"
-          ];
-          "exit_code" = 7;
-          "observes_rejection" = true;
-          "stderr" = {
-            "exact" = "aos-hub-cloudflare rejected invalid input\n";
-          };
-          "stdout" = {
-            "exact" = "";
-          };
-        }
-      ];
+    badInput = {
+      input = "A aos-hub-cloudflare invocation containing an unsupported command-line option.";
+      operation = "Parse the unknown option without starting a service or contacting a remote endpoint.";
+      expected = "The command rejects the unsupported option before performing its main operation.";
+      script = "import subprocess, sys\nresult = subprocess.run([\"@out@/bin/aos-hub\",\"--aos-invalid-option\"], capture_output=True, text=True)\nassert result.returncode != 0, (result.returncode, result.stdout, result.stderr)\nsys.stderr.write(\"aos-hub-cloudflare rejected invalid input\\n\")\nraise SystemExit(7)\n";
+      stderr = "aos-hub-cloudflare rejected invalid input\n";
     };
   };
 

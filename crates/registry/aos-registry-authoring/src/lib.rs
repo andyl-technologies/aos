@@ -6,7 +6,6 @@
 //! operations expose domain inputs independently of that presentation.
 
 mod commands;
-mod error;
 
 pub use commands::*;
 
@@ -21,11 +20,10 @@ pub use aos_registry_client::sshkey;
 
 pub mod registry;
 pub mod registry_ops;
+#[cfg(feature = "test-support")]
+pub mod test_fixture;
 use aos_registry_client::config;
 use aos_registry_client::consumer_ops::{self, RegistryAddRequest};
-use error::RegistryAuthoringError;
-#[cfg(test)]
-mod gitcmd;
 #[cfg(test)]
 use aos_registry_client::testutil;
 use anyhow::{Context, Result, bail};
@@ -678,7 +676,7 @@ pub async fn registry_list(config: &config::ApmConfig, printer: &Printer) -> Res
         printer.kv("Status", status);
         printer.kv("Transport", &summary.transport);
         printer.kv("Tracking", &summary.tracking);
-        printer.kv("Packages", &format!("{}", summary.packages));
+        printer.kv("Packages", &summary.packages.to_string());
 
         if summary.last_update.is_some() || summary.last_commit.is_some() {
             if let Some(ref ts) = summary.last_update {
@@ -1109,24 +1107,18 @@ pub async fn registry_remove(
     let clone_dir = config.scope.registries_path().join(name);
 
     if config.find_registry(name).is_none() && !clone_dir.is_dir() {
-        return Err(RegistryAuthoringError::RegistryError {
-            message: format!("registry '{name}' not found"),
-        }
-        .into());
+        bail!("registry error: registry '{name}' not found");
     }
 
     if !keep_local
         && !force
         && let Some(reason) = registry_ops::authoring_clone_precious(&clone_dir)?
     {
-        return Err(RegistryAuthoringError::RegistryError {
-            message: format!(
-                "registry '{name}' has a local authoring clone at {} with {reason}.\n\
-                 Push it first, keep it with --keep-local, or delete it anyway with --force.",
-                clone_dir.display(),
-            ),
-        }
-        .into());
+        bail!(
+            "registry error: registry '{name}' has a local authoring clone at {} with {reason}.\n\
+             Push it first, keep it with --keep-local, or delete it anyway with --force.",
+            clone_dir.display(),
+        );
     }
 
     let outcome = consumer_ops::registry_remove(config, name, keep_local, force)?;

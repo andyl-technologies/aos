@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
+use std::sync::Mutex;
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -121,11 +121,7 @@ struct ResolvedProfile {
     access_token: String,
 }
 
-static ACTIVE_PROFILE: OnceLock<Mutex<Option<ResolvedProfile>>> = OnceLock::new();
-
-fn active_slot() -> &'static Mutex<Option<ResolvedProfile>> {
-    ACTIVE_PROFILE.get_or_init(|| Mutex::new(None))
-}
+static ACTIVE_PROFILE: Mutex<Option<ResolvedProfile>> = Mutex::new(None);
 
 /// Loads the active profile and refreshes it when its access JWT is near expiry.
 ///
@@ -446,8 +442,7 @@ pub async fn logout(origin: Option<&str>) -> Result<String> {
 /// Returns an error when no Hub was supplied and no active profile exists, the
 /// explicit origin is invalid, or the in-process profile lock is poisoned.
 pub fn resolve_access(hub: Option<&str>, token: Option<&str>) -> Result<(String, Option<String>)> {
-    let active = active_slot()
-        .lock()
+    let active = ACTIVE_PROFILE.lock()
         .map_err(|_| anyhow::anyhow!("Hub profile lock is poisoned"))?
         .clone();
     match hub {
@@ -487,8 +482,7 @@ pub fn resolve_registry_access(
     token: Option<&str>,
     default_origin: &str,
 ) -> Result<(String, Option<String>)> {
-    let active = active_slot()
-        .lock()
+    let active = ACTIVE_PROFILE.lock()
         .map_err(|_| anyhow::anyhow!("Hub profile lock is poisoned"))?
         .clone();
     if let Some(hub) = hub {
@@ -532,8 +526,7 @@ fn update_profile_from_grant(
 }
 
 fn replace_active(profile: Option<ResolvedProfile>) -> Result<()> {
-    *active_slot()
-        .lock()
+    *ACTIVE_PROFILE.lock()
         .map_err(|_| anyhow::anyhow!("Hub profile lock is poisoned"))? = profile;
     Ok(())
 }

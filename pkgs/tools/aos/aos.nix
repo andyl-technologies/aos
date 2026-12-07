@@ -144,7 +144,7 @@
   # Build both command surfaces in one feature-unified Cargo invocation so
   # their shared dependencies are compiled only once.
   releaseBuildCommands = [
-    "build --release --frozen --offline -j$NIX_BUILD_CORES -p aos-cli -p aos-package-manager -p aos-image-finalizer --bins --features aos-cli/release-fleet-fixture"
+    "build --release --frozen --offline -j$NIX_BUILD_CORES -p aos-cli -p aos-package-manager -p aos-image-rollout -p aos-package-attestation -p aos-image-finalizer --bins --features aos-cli/release-fleet-fixture"
   ];
   cargoDeps = aosWorkspaceVendor;
   cargoArtifactContract = {
@@ -417,7 +417,6 @@
     // lib.optionalAttrs (!withTests) {
       tests = callPackage ./aos.nix {withTests = true;};
     };
-  bundleRecipeFixture = ../../../crates/cli/aos-cli/hub-topology-cutover/hub-topology-cutover-bundle-generation-v1.fixture.json;
   commonPostInstall = ''
         write_cli_wrapper() {
           name=$1
@@ -682,25 +681,6 @@
         remove-references-to \
           ${referenceRemovalArguments aprForbiddenRuntimeDeps} \
           "$apr/bin/.apr-unwrapped"
-
-        # Exercise the installed wrapper on native builds. The wrapper must
-        # exec .aos-unwrapped so current_exe() materializes exactly the bytes
-        # that the bundled verifier will later execute.
-        ${
-      if isCross
-      then ''
-        echo "deferring installed AOS wrapper execution until target qualification"
-      ''
-      else ''
-        wrapperMaterializerRoot="$NIX_BUILD_TOP/aos-cutover-wrapper-materializer"
-        cp ${bundleRecipeFixture} "$NIX_BUILD_TOP/bundle-recipe.json"
-        mkdir -p "$wrapperMaterializerRoot/bundle/bin"
-        $out/bin/aos hub topology cutover materialize-verifier \
-          --bundle "$wrapperMaterializerRoot/bundle" \
-          --bundle-recipe "$NIX_BUILD_TOP/bundle-recipe.json"
-        cmp $out/bin/.aos-unwrapped "$wrapperMaterializerRoot/bundle/bin/aos"
-      ''
-    }
   '';
   aosBazelPackage = mkAosBazelPackage {
     platformSupport = commonPlatformSupport;
@@ -891,8 +871,6 @@
       # linked dependency DWARF in addition to the workspace's size-optimized
       # test profile. The shipped release artifact is built independently
       # above and is unaffected.
-      # SDK clients load trust roots even when tests use loopback HTTP.
-      export SSL_CERT_FILE="${ca-certificates}/etc/ssl/certs/ca-certificates.crt"
       export CARGO_PROFILE_TEST_STRIP=debuginfo
       export OPENSSL_DIR="${openssl}"
       export OPENSSL_LIB_DIR="${openssl}/lib"

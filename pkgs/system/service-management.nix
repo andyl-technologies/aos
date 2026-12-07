@@ -1,12 +1,10 @@
 ##! Native manager-neutral service interface and shared service configuration.
-{mkDerivation}:
+{
+  lib,
+  mkDerivation,
+}:
 mkDerivation {
-  platformSupport = {
-    build = [{os = ["linux" "darwin"];}];
-    host = [{os = ["linux" "darwin"];}];
-    target = [];
-    role = "public-package";
-  };
+  platformSupport = lib.packagePlatform.presets.linuxAndDarwinPortablePublic;
   pname = "service-management";
   version = "1";
   module = ./_service-management;

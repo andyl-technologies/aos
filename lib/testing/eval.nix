@@ -57,7 +57,6 @@ in {
   module-abi = check "module-library" [
     ../../tests/effects/packages.nix
     ../../tests/effects/types.nix
-    ../../tests/effects/frozen-handler.nix
     ../../tests/effects/platform-replay.nix
   ];
 

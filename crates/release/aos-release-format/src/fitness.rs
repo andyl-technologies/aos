@@ -18,7 +18,7 @@
 //!  "authority_id":"release-evidence-v1"}
 //! ```
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
@@ -28,6 +28,7 @@ use crate::digest::Sha256Digest;
 use crate::plan::{ReleasePlan, SurfaceKind};
 use crate::qualification::{FitnessBinding, FitnessKind, QualificationProfile};
 use crate::registry::registry_policy;
+use crate::validation::{require_exact_key_set, require_schema, require_utc_rfc3339};
 use crate::release_tests::CheckResult;
 use crate::signing::{SignerRole, TrustedEd25519Key, validate_trusted_ed25519_keys};
 
@@ -200,9 +201,11 @@ impl FitnessAttestation {
     /// kind's, a failed or undocumented check, or a null binding other than
     /// `hub-schema`.
     pub fn validate(&self, kind: &FitnessKind) -> Result<()> {
-        if self.schema_version != FITNESS_ATTESTATION {
-            bail!("unsupported fitness attestation schema");
-        }
+        require_schema(
+            &self.schema_version,
+            FITNESS_ATTESTATION,
+            "fitness attestation",
+        )?;
         if self.kind != kind.kind {
             bail!(
                 "fitness attestation is for {}, not {}",
@@ -213,17 +216,13 @@ impl FitnessAttestation {
         registry_policy(&self.registry)?;
         require_identifier(&self.operator, "fitness operator")?;
         require_identifier(&self.authority_id, "fitness authority id")?;
-        if !self.performed_at.ends_with('Z')
-            || humantime::parse_rfc3339(&self.performed_at).is_err()
-        {
-            bail!("fitness attestation time must be RFC 3339 UTC");
-        }
+        require_utc_rfc3339(&self.performed_at, "fitness attestation time")?;
 
-        let required: BTreeSet<&str> = kind.checks.iter().map(String::as_str).collect();
-        let recorded: BTreeSet<&str> = self.checks.keys().map(String::as_str).collect();
-        if required != recorded {
-            bail!("fitness attestation checks differ from kind {}", kind.kind);
-        }
+        require_exact_key_set(
+            kind.checks.iter().map(String::as_str),
+            self.checks.keys().map(String::as_str),
+            &format!("fitness attestation checks differ from kind {}", kind.kind),
+        )?;
         if self
             .checks
             .values()
@@ -232,18 +231,11 @@ impl FitnessAttestation {
             bail!("fitness attestation records a failed or undocumented check");
         }
 
-        let required: BTreeSet<&str> = kind
-            .bindings
-            .iter()
-            .map(|binding| binding.as_str())
-            .collect();
-        let recorded: BTreeSet<&str> = self.bindings.keys().map(String::as_str).collect();
-        if required != recorded {
-            bail!(
-                "fitness attestation bindings differ from kind {}",
-                kind.kind
-            );
-        }
+        require_exact_key_set(
+            kind.bindings.iter().map(|binding| binding.as_str()),
+            self.bindings.keys().map(String::as_str),
+            &format!("fitness attestation bindings differ from kind {}", kind.kind),
+        )?;
         for (name, value) in &self.bindings {
             if value.is_none() && name != FitnessBinding::HubSchema.as_str() {
                 bail!("fitness binding {name} cannot be null");

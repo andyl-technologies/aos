@@ -1,5 +1,6 @@
 ##! Uncompressed MathJax JavaScript sources for offline formula rendering
 {
+  lib,
   mkDerivation,
   fetchurl,
 }: let
@@ -7,17 +8,7 @@
 in
   mkDerivation {
     # The output copies JavaScript sources and fonts without compiling host binaries.
-    platformSupport = {
-      build = [
-        {
-          abi = ["gnu"];
-          os = ["linux"];
-        }
-      ];
-      host = [];
-      target = [];
-      role = "public-package";
-    };
+    platformSupport = lib.packagePlatform.presets.anyHostPublic;
 
     pname = "mathjax";
     inherit version;

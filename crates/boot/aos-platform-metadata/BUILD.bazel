@@ -35,8 +35,6 @@ rust_library(
         "@aos_crates//:anyhow",
         "@aos_crates//:base64",
         "@aos_crates//:hex",
-        "@aos_crates//:rand",
-        "@aos_crates//:reqwest",
         "@aos_crates//:rustix",
         "@aos_crates//:serde",
         "@aos_crates//:serde_json",

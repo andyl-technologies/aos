@@ -1,23 +1,10 @@
 ##! Native module contracts for Kubernetes controllers and add-ons.
-{mkDerivation}:
+{
+  lib,
+  mkDerivation,
+}:
 mkDerivation {
-  platformSupport = {
-    build = [
-      {
-        abi = ["gnu"];
-        os = ["linux"];
-      }
-    ];
-    host = [
-      {
-        abi = ["gnu"];
-        cpu = ["x86_64" "aarch64"];
-        os = ["linux"];
-      }
-    ];
-    target = [];
-    role = "public-package";
-  };
+  platformSupport = lib.packagePlatform.presets.linuxPublic;
   pname = "kubernetes-interface";
   version = "1";
   src = null;

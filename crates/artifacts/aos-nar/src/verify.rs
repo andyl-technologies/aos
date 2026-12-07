@@ -38,10 +38,9 @@ const HASH_BUF_SIZE: usize = 64 * 1024;
 ///
 /// Returns an error if the file cannot be opened or read.
 pub fn sha256_file(path: &Path) -> Result<String> {
-    let file =
-        File::open(path).with_context(|| format!("opening {} for hashing", path.display()))?;
-    let reader = BufReader::new(file);
-    sha256_stream(reader)
+    let digest = aos_core::Sha256Digest::of_file(path)
+        .with_context(|| format!("hashing {}", path.display()))?;
+    Ok(digest.to_string())
 }
 
 /// Compute SHA-256 of a `Read` stream, returning `"sha256:<hex>"` format.
@@ -52,22 +51,9 @@ pub fn sha256_file(path: &Path) -> Result<String> {
 ///
 /// Returns an error if reading from the stream fails.
 pub fn sha256_stream(mut reader: impl Read) -> Result<String> {
-    let mut hasher = Sha256::new();
-    let mut buf = vec![0u8; HASH_BUF_SIZE];
-
-    loop {
-        let n = reader
-            .read(&mut buf)
-            .context("reading stream for hashing")?;
-        if n == 0 {
-            break;
-        }
-        hasher.update(&buf[..n]);
-    }
-
-    let digest = hasher.finalize();
-    let hex = hex::encode(digest);
-    Ok(format!("sha256:{hex}"))
+    let digest = aos_core::Sha256Digest::from_reader(&mut reader)
+        .context("reading stream for hashing")?;
+    Ok(digest.to_string())
 }
 
 /// Convert a SHA-256 hash into a lowercase hex digest.

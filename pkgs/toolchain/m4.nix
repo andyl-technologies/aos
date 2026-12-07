@@ -9,53 +9,24 @@
   version = "1.4.21";
 in
   mkDerivation {
-    platformSupport = {
-      build = [{abi = ["gnu"]; os = ["linux"];}];
-      host = [{abi = ["gnu"]; cpu = ["x86_64" "aarch64"]; os = ["linux"];} {abi = ["darwin"]; cpu = ["x86_64" "aarch64"]; os = ["darwin"];}];
-      target = [];
-      role = "public-package";
-    };
+    platformSupport = lib.packagePlatform.presets.linuxAndDarwinPublic;
     pname = "m4";
-    smokeTest = lib.qualification.commandProbe {
-      "primary" = {
-        "artifacts" = [];
-        "expected" = "m4 emits the macro's exact value 42.";
-        "files" = {};
-        "input" = "An m4 macro definition and invocation.";
-        "operation" = "Expand the macro through the packaged processor.";
-        "steps" = [
-          {
-            "argv" = [
-              "@out@/bin/m4"
-            ];
-            "exit_code" = 0;
-            "stderr" = {
-              "exact" = "";
-            };
-            "stdin" = "define(`ANSWER', `42')dnl\nANSWER\n";
-            "stdout" = {
-              "exact" = "42\n";
-            };
-          }
-        ];
+    smokeTest = lib.qualification.singleCommandProbe {
+      primary = {
+        input = "An m4 macro definition and invocation.";
+        operation = "Expand the macro through the packaged processor.";
+        expected = "m4 emits the macro's exact value 42.";
+        argv = ["@out@/bin/m4"];
+        stdin = "define(`ANSWER', `42')dnl\nANSWER\n";
+        stdout = "42\n";
+        stderr = "";
       };
-      "badInput" = {
-        "artifacts" = [];
-        "expected" = "m4 rejects the unresolved include with a non-success status.";
-        "files" = {};
-        "input" = "An include directive for a file that is absent.";
-        "operation" = "Process the missing include with fatal warnings enabled.";
-        "steps" = [
-          {
-            "argv" = [
-              "@out@/bin/m4"
-              "--fatal-warnings"
-            ];
-            "exit_code" = 1;
-            "observes_rejection" = true;
-            "stdin" = "include(`missing-qualification-file')\n";
-          }
-        ];
+      badInput = {
+        input = "An include directive for a file that is absent.";
+        operation = "Process the missing include with fatal warnings enabled.";
+        expected = "m4 rejects the unresolved include with a non-success status.";
+        argv = ["@out@/bin/m4" "--fatal-warnings"];
+        stdin = "include(`missing-qualification-file')\n";
       };
     };
 

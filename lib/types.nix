@@ -129,6 +129,101 @@
         allNames
       )
     else rhs;
+
+  # Helper: shared implementation for `attrsOf` and `lazyAttrsOf`.
+  attrsOfWith = lazy: elemType: {
+    name = "${
+      if lazy
+      then "lazyAttrsOf"
+      else "attrsOf"
+    }(${elemType.name})";
+    description = "attribute set of ${elemType.description}";
+    # Resolver provenance priority is applied independently to each dynamic
+    # attribute, matching the ordinary mkOverride discharge performed here.
+    # Without this marker a tier-75 host definition of one `/etc` entry would
+    # discard every unrelated package/base entry in the attrsOf option.
+    mergeProvenanceByKey = true;
+    _elementType = elemType;
+    _lazyAttrsOf = lazy;
+    check = v: builtins.isAttrs v && builtins.all elemType.check (builtins.attrValues v);
+    merge = loc: defs: let
+      # Index each definition once. Scanning every definition for every key
+      # makes large dynamic option sets quadratic during system evaluation.
+      definitionsByKey = builtins.groupBy (entry: entry.name) (
+        builtins.concatMap (def:
+          map (name: {
+            inherit name;
+            value =
+              def
+              // {
+                value = def.value.${name};
+                _priority = def._priority or 100;
+              };
+          }) (builtins.attrNames def.value))
+        defs
+      );
+      # For each key, collect its raw defs, unwrap override / mkIf /
+      # mkMerge markers via dischargeProperties, and — critically —
+      # drop keys whose def list became empty after filtering. A key
+      # might be present in the outer attrset only as a `mkIf false`
+      # contribution; in that case the key should not appear in the
+      # final merged value at all, rather than hitting elemType.merge
+      # with `[]` (which crashes any merge using `lastValue`).
+      perKeyEntries = builtins.concatLists (
+        builtins.map (
+          key: let
+            valueDefs = map (entry: entry.value) definitionsByKey.${key};
+            # Unwrap override / mkIf / mkMerge markers at the sub-
+            # attribute level and keep only defs at the winning
+            # priority. This lets
+            #   `some.nested.field = lib.mkDefault "…";`
+            # and
+            #   `some.nested.field = lib.mkIf cond "…";`
+            # work exactly like top-level option definitions.
+            # A container must see every active definition: resolver priority
+            # belongs to the concrete nested leaf, not to the dynamic attr key
+            # as a whole. Filtering here would let a host write to one field
+            # and accidentally erase unrelated package fields, and would make
+            # host priority 75 incorrectly beat a nested package mkForce 50.
+            filteredDefs =
+              if lazy && elemType ? _submodule
+              # Submodule declarations must be available before their guarded
+              # configuration is evaluated. A sibling option may supply the
+              # guard; the nested evaluator discharges it at the concrete leaf.
+              then deferredProperties valueDefs
+              else if elemType.mergeProvenanceByKey or false || elemType ? _submodule
+              then peelProperties valueDefs
+              else dischargeProperties valueDefs;
+          in
+            if !lazy && filteredDefs == []
+            then []
+            else [
+              {
+                name = key;
+                value = let
+                  merged = elemType.merge (loc ++ [key]) filteredDefs;
+                in
+                  if elemType ? _elementType || elemType.check merged
+                  then merged
+                  else throw "The option '${showLoc (loc ++ [key])}' does not satisfy type '${elemType.description}'.";
+              }
+            ]
+        )
+        (builtins.attrNames definitionsByKey)
+      );
+    in
+      builtins.listToAttrs perKeyEntries;
+    _aosDocType = {
+      kind = "attrs-of";
+      value =
+        elemType._aosDocType
+        or {
+          kind = "opaque";
+          signature = elemType.description;
+        };
+      placeholder = "name";
+    };
+  };
 in rec {
   ## # Type construction helpers
   ##
@@ -450,21 +545,6 @@ in rec {
     };
   };
 
-  ## # Network types
-
-  port = {
-    name = "port";
-    description = "TCP/UDP port number (1-65535)";
-    check = v: builtins.isInt v && v >= 1 && v <= 65535;
-    merge = loc: defs: let
-      val = lastValue loc defs;
-    in
-      if val < 1 || val > 65535
-      then throw "The option '${showLoc loc}' must be a port (1-65535), but is ${builtins.toString val}."
-      else val;
-    _aosDocType = {kind = "port";};
-  };
-
   ## # Parameterized types
 
   ## # Type
@@ -684,100 +764,6 @@ in rec {
 
   ## # Type
   ## `type -> type`
-  attrsOfWith = lazy: elemType: {
-    name = "${
-      if lazy
-      then "lazyAttrsOf"
-      else "attrsOf"
-    }(${elemType.name})";
-    description = "attribute set of ${elemType.description}";
-    # Resolver provenance priority is applied independently to each dynamic
-    # attribute, matching the ordinary mkOverride discharge performed here.
-    # Without this marker a tier-75 host definition of one `/etc` entry would
-    # discard every unrelated package/base entry in the attrsOf option.
-    mergeProvenanceByKey = true;
-    _elementType = elemType;
-    _lazyAttrsOf = lazy;
-    check = v: builtins.isAttrs v && builtins.all elemType.check (builtins.attrValues v);
-    merge = loc: defs: let
-      # Index each definition once. Scanning every definition for every key
-      # makes large dynamic option sets quadratic during system evaluation.
-      definitionsByKey = builtins.groupBy (entry: entry.name) (
-        builtins.concatMap (def:
-          map (name: {
-            inherit name;
-            value =
-              def
-              // {
-                value = def.value.${name};
-                _priority = def._priority or 100;
-              };
-          }) (builtins.attrNames def.value))
-        defs
-      );
-      # For each key, collect its raw defs, unwrap override / mkIf /
-      # mkMerge markers via dischargeProperties, and — critically —
-      # drop keys whose def list became empty after filtering. A key
-      # might be present in the outer attrset only as a `mkIf false`
-      # contribution; in that case the key should not appear in the
-      # final merged value at all, rather than hitting elemType.merge
-      # with `[]` (which crashes any merge using `lastValue`).
-      perKeyEntries = builtins.concatLists (
-        builtins.map (
-          key: let
-            valueDefs = map (entry: entry.value) definitionsByKey.${key};
-            # Unwrap override / mkIf / mkMerge markers at the sub-
-            # attribute level and keep only defs at the winning
-            # priority. This lets
-            #   `some.nested.field = lib.mkDefault "…";`
-            # and
-            #   `some.nested.field = lib.mkIf cond "…";`
-            # work exactly like top-level option definitions.
-            # A container must see every active definition: resolver priority
-            # belongs to the concrete nested leaf, not to the dynamic attr key
-            # as a whole. Filtering here would let a host write to one field
-            # and accidentally erase unrelated package fields, and would make
-            # host priority 75 incorrectly beat a nested package mkForce 50.
-            filteredDefs =
-              if lazy && elemType ? _submodule
-              # Submodule declarations must be available before their guarded
-              # configuration is evaluated. A sibling option may supply the
-              # guard; the nested evaluator discharges it at the concrete leaf.
-              then deferredProperties valueDefs
-              else if elemType.mergeProvenanceByKey or false || elemType ? _submodule
-              then peelProperties valueDefs
-              else dischargeProperties valueDefs;
-          in
-            if !lazy && filteredDefs == []
-            then []
-            else [
-              {
-                name = key;
-                value = let
-                  merged = elemType.merge (loc ++ [key]) filteredDefs;
-                in
-                  if elemType ? _elementType || elemType.check merged
-                  then merged
-                  else throw "The option '${showLoc (loc ++ [key])}' does not satisfy type '${elemType.description}'.";
-              }
-            ]
-        )
-        (builtins.attrNames definitionsByKey)
-      );
-    in
-      builtins.listToAttrs perKeyEntries;
-    _aosDocType = {
-      kind = "attrs-of";
-      value =
-        elemType._aosDocType
-        or {
-          kind = "opaque";
-          signature = elemType.description;
-        };
-      placeholder = "name";
-    };
-  };
-
   attrsOf = attrsOfWith false;
 
   ## Keeps syntactically declared keys while resolving their conditions only
@@ -1101,17 +1087,6 @@ in rec {
     };
   };
 
-  ## A string whose merge concatenates all definitions with a separator.
-  ## # Type
-  ## `string -> type`
-  separatedString = sep: {
-    name = "separatedString";
-    description = "string merged with '${sep}'";
-    check = builtins.isString;
-    merge = _loc: defs: builtins.concatStringsSep sep (builtins.map (d: d.value) defs);
-    _aosDocType = str._aosDocType;
-  };
-
   ## A comma-separated string. Multiple definitions concatenate with
   ## commas. Used for mount option lists.
   commas = {
@@ -1123,32 +1098,6 @@ in rec {
   };
 
   ## # Type combinators
-
-  ## # Type
-  ## `type -> (a -> b) -> type -> type`
-  coercedTo = fromType: coercion: toType: {
-    _projectionType = toType;
-    name = "coercedTo(${fromType.name},${toType.name})";
-    description = "${fromType.description} convertible to ${toType.description}";
-    check = v: fromType.check v || toType.check v;
-    merge = loc: defs: let
-      coerced =
-        builtins.map (
-          d:
-            if fromType.check d.value
-            then d // {value = coercion d.value;}
-            else d
-        )
-        defs;
-    in
-      toType.merge loc coerced;
-    _aosDocType =
-      toType._aosDocType
-      or {
-        kind = "opaque";
-        signature = toType.description;
-      };
-  };
 
   ## A conflict-rejecting enumerated scalar: `uniq (enum values)`.
   ##

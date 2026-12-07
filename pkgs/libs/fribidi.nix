@@ -9,59 +9,30 @@
   version = "1.0.16";
 in
   mkDerivation {
-    platformSupport = {
-      build = [
-        {
-          abi = ["gnu"];
-          os = ["linux"];
-        }
-      ];
-      host = [
-        {
-          abi = ["gnu"];
-          cpu = ["x86_64" "aarch64"];
-          os = ["linux"];
-        }
-        {
-          abi = ["darwin"];
-          cpu = ["x86_64" "aarch64"];
-          os = ["darwin"];
-        }
-      ];
-      target = [];
-      role = "public-package";
-    };
+    platformSupport = lib.packagePlatform.presets.linuxAndDarwinPublic;
     pname = "fribidi";
-    smokeTest = lib.qualification.commandProbe {
+    smokeTest = lib.qualification.singleCommandProbe {
       primary = {
         input = "A line containing left-to-right Latin and right-to-left Hebrew text.";
         operation = "Render the logical line in visual order with a left-to-right base direction.";
         expected = "The Hebrew run is reversed while the Latin run remains in order.";
-        files."mixed.txt" = "abc אבג\n";
-        artifacts = [];
-        steps = [
-          {
-            argv = ["@out@/bin/fribidi" "--ltr" "--nopad" "--charset" "UTF-8" "@work@/mixed.txt"];
-            exit_code = 0;
-            stdout.exact = "abc גבא\n";
-            stderr.exact = "";
-          }
-        ];
+        argv = ["@out@/bin/fribidi" "--ltr" "--nopad" "--charset" "UTF-8" "@work@/mixed.txt"];
+        files = {
+          "mixed.txt" = "abc אבג\n";
+        };
+        stdout = "abc גבא\n";
+        stderr = "";
       };
       badInput = {
         input = "An unknown character set name.";
         operation = "Request visual ordering with an unsupported character set.";
         expected = "The command rejects the character set before processing input.";
-        files."plain.txt" = "abc\n";
-        artifacts = [];
-        steps = [
-          {
-            argv = ["@out@/bin/fribidi" "--charset" "AOS-INVALID" "@work@/plain.txt"];
-            exit_code = 255;
-            observes_rejection = true;
-            stdout.exact = "";
-          }
-        ];
+        argv = ["@out@/bin/fribidi" "--charset" "AOS-INVALID" "@work@/plain.txt"];
+        files = {
+          "plain.txt" = "abc\n";
+        };
+        exitCode = 255;
+        stdout = "";
       };
     };
     # Keep module compatibility at this release until a broader policy is reviewed.

@@ -10,53 +10,22 @@
   version = "4.0.5";
 in
   mkDerivation {
-    platformSupport = {
-      build = [{abi = ["gnu"]; os = ["linux"];}];
-      host = [{abi = ["gnu"]; cpu = ["x86_64" "aarch64"]; os = ["linux"];}];
-      target = [];
-      role = "public-package";
-    };
+    platformSupport = lib.packagePlatform.presets.linuxPublic;
     pname = "procps-ng";
-    smokeTest = lib.qualification.commandProbe {
-      "primary" = {
-        "artifacts" = [];
-        "expected" = "The kernel reports the exact operating-system type Linux.";
-        "files" = {};
-        "input" = "The Linux kernel.ostype sysctl key.";
-        "operation" = "Read the value through procps-ng sysctl.";
-        "steps" = [
-          {
-            "argv" = [
-              "@out@/sbin/sysctl"
-              "-n"
-              "kernel.ostype"
-            ];
-            "exit_code" = 0;
-            "stderr" = {
-              "exact" = "";
-            };
-            "stdout" = {
-              "exact" = "Linux\n";
-            };
-          }
-        ];
+    smokeTest = lib.qualification.singleCommandProbe {
+      primary = {
+        input = "The Linux kernel.ostype sysctl key.";
+        operation = "Read the value through procps-ng sysctl.";
+        expected = "The kernel reports the exact operating-system type Linux.";
+        argv = ["@out@/sbin/sysctl" "-n" "kernel.ostype"];
+        stdout = "Linux\n";
+        stderr = "";
       };
-      "badInput" = {
-        "artifacts" = [];
-        "expected" = "Sysctl rejects the key with status 1.";
-        "files" = {};
-        "input" = "A sysctl key absent from the kernel namespace.";
-        "operation" = "Read the unknown key through procps-ng sysctl.";
-        "steps" = [
-          {
-            "argv" = [
-              "@out@/sbin/sysctl"
-              "qualification.key.does.not.exist"
-            ];
-            "exit_code" = 1;
-            "observes_rejection" = true;
-          }
-        ];
+      badInput = {
+        input = "A sysctl key absent from the kernel namespace.";
+        operation = "Read the unknown key through procps-ng sysctl.";
+        expected = "Sysctl rejects the key with status 1.";
+        argv = ["@out@/sbin/sysctl" "qualification.key.does.not.exist"];
       };
     };
 
@@ -73,7 +42,6 @@ in
     buildDeps = [gnumake pkg-config];
     runtimeDeps = [ncurses];
     propagatedDeps = [];
-
 
     phases = [
       {

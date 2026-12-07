@@ -175,7 +175,7 @@ pub async fn run_remote_attr(
         "Remote build: {label} on {remote_url} (view: {view}{target_label})"
     ));
 
-    // Step 1: Evaluate locally to get the .drv path.
+    // Evaluate locally to get the .drv path.
     let spinner = printer.activity(&format!("evaluating {label}"));
     let drv_path = match target {
         Some(target) => nix.instantiate_for_target(attr, target),
@@ -186,14 +186,14 @@ pub async fn run_remote_attr(
     let drv_str = drv_path.to_string_lossy().to_string();
     printer.info(&format!("Derivation: {drv_str}"));
 
-    // Step 2: Authenticate with the remote server.
+    // Authenticate with the remote server.
     let spinner = printer.activity("authenticating");
     let client = AosClient::connect(remote_url, view, token)
         .await
         .context("authenticating with remote server")?;
     spinner.finish_and_clear();
 
-    // Step 3: Query runtime closure and find missing paths.
+    // Query runtime closure and find missing paths.
     let spinner = printer.activity("querying closure");
     let closure_output = nix.store_query(&drv_path, &["-qR"])?;
     let closure: Vec<String> = closure_output
@@ -213,7 +213,7 @@ pub async fn run_remote_attr(
     } else {
         printer.info(&format!("Missing: {} paths to upload", missing.len()));
 
-        // Step 4: Upload missing paths. Partition into small .drv files
+        // Upload missing paths. Partition into small .drv files
         // (pack together) and large sources (upload individually).
         const PACK_SIZE_LIMIT: usize = 1024 * 1024; // 1MB threshold
 
@@ -284,7 +284,7 @@ pub async fn run_remote_attr(
         progress.finish();
     }
 
-    // Step 5: Request remote build and stream events via ConnectRPC.
+    // Request remote build and stream events via ConnectRPC.
     printer.info("Starting remote build...");
 
     let mut message = None;

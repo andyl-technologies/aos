@@ -235,7 +235,7 @@ The dumb fetcher reads `info/refs` and `HEAD`, then resolves objects via
 `objects/info/packs` and `objects/info/alternates` — a host-independent file of
 relative `../releases/<M>/<m>/<patch…>/objects/` entries, newest→oldest, that
 serves pack discovery and the release index (details in
-[`http-layout.md`](http-layout.md) §4.3). Conventionally-named **full packs**
+[`http-layout.md`](http-layout.md)). Conventionally-named **full packs**
 (`pack-<sha256>.pack` + `.idx`, listed in `info/packs`) restore speed; **loose
 objects** guarantee correctness even if no pack helps. AOS clients regenerate
 pack indexes locally rather than trusting server `.idx` files. A stock client
@@ -243,7 +243,7 @@ never touches `/channels/**` or any `delta-*.pack.zst` (thin deltas are
 deliberately *not* listed in `info/packs`, since a dumb client cannot apply a
 thin pack). sha256 + dumb HTTP requires a git client that supports the sha256
 object format (the dumb protocol has no capability negotiation). See
-[`http-layout.md`](http-layout.md) §"stock git compatibility".
+[`http-layout.md`](http-layout.md).
 
 ### 4.2 `apm` (the AOS package manager)
 
@@ -351,7 +351,7 @@ partitions at the new semver tag and leaves the rest on the prior release.
 Aborting a bad rollout is **fix-forward** (publish a newer release and point
 partitions at it), never partition-decrement. The rollout model and the
 fix-forward rule are specified in
-[`versioning-and-channels.md`](versioning-and-channels.md) §6 and §7.
+[`versioning-and-channels.md`](versioning-and-channels.md).
 
 ### 6.3 Anti-rollback at the architectural level
 

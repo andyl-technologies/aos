@@ -9,61 +9,24 @@
   version = "0.19.0";
 in
   mkDerivation {
-    platformSupport = {
-      build = [{abi = ["gnu"]; os = ["linux"];}];
-      host = [{abi = ["gnu"]; cpu = ["x86_64" "aarch64"]; os = ["linux"];}];
-      target = [];
-      role = "public-package";
-    };
+    platformSupport = lib.packagePlatform.presets.linuxPublic;
     pname = "tini";
-    smokeTest = lib.qualification.commandProbe {
-      "primary" = {
-        "artifacts" = [];
-        "expected" = "Tini supervises the child and preserves its output and successful status.";
-        "files" = {};
-        "input" = "A child shell that prints one fixed line.";
-        "operation" = "Run the child under Tini in subreaper mode.";
-        "steps" = [
-          {
-            "argv" = [
-              "@out@/bin/tini"
-              "-s"
-              "--"
-              "@bash@"
-              "-c"
-              "printf 'answer=42\\n'"
-            ];
-            "exit_code" = 0;
-            "stderr" = {
-              "exact" = "";
-            };
-            "stdout" = {
-              "exact" = "answer=42\n";
-            };
-          }
-        ];
+    smokeTest = lib.qualification.singleCommandProbe {
+      primary = {
+        input = "A child shell that prints one fixed line.";
+        operation = "Run the child under Tini in subreaper mode.";
+        expected = "Tini supervises the child and preserves its output and successful status.";
+        argv = ["@out@/bin/tini" "-s" "--" "@bash@" "-c" "printf 'answer=42\\n'"];
+        stdout = "answer=42\n";
+        stderr = "";
       };
-      "badInput" = {
-        "artifacts" = [];
-        "expected" = "Tini reports the spawn failure through status 127.";
-        "files" = {};
-        "input" = "An absolute child path that does not exist.";
-        "operation" = "Ask Tini to spawn the missing child.";
-        "steps" = [
-          {
-            "argv" = [
-              "@out@/bin/tini"
-              "-s"
-              "--"
-              "/qualification/missing-child"
-            ];
-            "exit_code" = 127;
-            "observes_rejection" = true;
-            "stdout" = {
-              "exact" = "";
-            };
-          }
-        ];
+      badInput = {
+        input = "An absolute child path that does not exist.";
+        operation = "Ask Tini to spawn the missing child.";
+        expected = "Tini reports the spawn failure through status 127.";
+        argv = ["@out@/bin/tini" "-s" "--" "/qualification/missing-child"];
+        exitCode = 127;
+        stdout = "";
       };
     };
 

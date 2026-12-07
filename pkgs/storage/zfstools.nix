@@ -17,71 +17,22 @@
   runtimePath = "${zfs}/bin:${zfs}/sbin:${coreutils}/bin:${mariadb}/bin:${postgresql}/bin";
 in
   mkDerivation {
-    platformSupport = {
-      build = [
-        {
-          abi = ["gnu"];
-          os = ["linux"];
-        }
-      ];
-      host = [
-        {
-          abi = ["gnu"];
-          cpu = ["x86_64" "aarch64"];
-          os = ["linux"];
-        }
-      ];
-      target = [];
-      role = "public-package";
-    };
+    platformSupport = lib.packagePlatform.presets.linuxPublic;
     pname = "zfstools";
-    smokeTest = lib.qualification.commandProbe {
-      "primary" = {
-        "artifacts" = [];
-        "expected" = "Zfs-auto-snapshot prints its interval, retention, dry-run, pool, and UTC controls.";
-        "files" = {};
-        "input" = "An invocation without a snapshot interval or retention count.";
-        "operation" = "Request the zfs-auto-snapshot usage contract without accessing a pool.";
-        "steps" = [
-          {
-            "argv" = [
-              "@python@"
-              "-c"
-              "import subprocess\nresult = subprocess.run([\"@out@/bin/zfs-auto-snapshot\"], capture_output=True, text=True)\nassert result.returncode == 0 and result.stdout.startswith(\"Usage:\") and \"INTERVAL\" in result.stdout and \"KEEP\" in result.stdout\nprint(\"zfstools operation passed\")\n"
-            ];
-            "exit_code" = 0;
-            "stderr" = {
-              "exact" = "";
-            };
-            "stdout" = {
-              "exact" = "zfstools operation passed\n";
-            };
-          }
-        ];
+    smokeTest = lib.qualification.pythonScriptProbe {
+      primary = {
+        input = "An invocation without a snapshot interval or retention count.";
+        operation = "Request the zfs-auto-snapshot usage contract without accessing a pool.";
+        expected = "Zfs-auto-snapshot prints its interval, retention, dry-run, pool, and UTC controls.";
+        script = "import subprocess\nresult = subprocess.run([\"@out@/bin/zfs-auto-snapshot\"], capture_output=True, text=True)\nassert result.returncode == 0 and result.stdout.startswith(\"Usage:\") and \"INTERVAL\" in result.stdout and \"KEEP\" in result.stdout\nprint(\"zfstools operation passed\")\n";
+        stdout = "zfstools operation passed\n";
       };
-      "badInput" = {
-        "artifacts" = [];
-        "expected" = "Zfs-auto-snapshot rejects the unknown option.";
-        "files" = {};
-        "input" = "An option outside zfs-auto-snapshot's supported switch set.";
-        "operation" = "Parse the unsupported option before accessing any ZFS pool.";
-        "steps" = [
-          {
-            "argv" = [
-              "@python@"
-              "-c"
-              "import sys\nimport subprocess\nresult = subprocess.run([\"@out@/bin/zfs-auto-snapshot\", \"--qualification-invalid\"], capture_output=True, text=True)\nassert result.returncode != 0 and \"unrecognized option\" in result.stderr\n\nsys.stderr.write(\"zfstools rejected invalid input\\n\")\nraise SystemExit(7)\n"
-            ];
-            "exit_code" = 7;
-            "observes_rejection" = true;
-            "stderr" = {
-              "exact" = "zfstools rejected invalid input\n";
-            };
-            "stdout" = {
-              "exact" = "";
-            };
-          }
-        ];
+      badInput = {
+        input = "An option outside zfs-auto-snapshot's supported switch set.";
+        operation = "Parse the unsupported option before accessing any ZFS pool.";
+        expected = "Zfs-auto-snapshot rejects the unknown option.";
+        script = "import sys\nimport subprocess\nresult = subprocess.run([\"@out@/bin/zfs-auto-snapshot\", \"--qualification-invalid\"], capture_output=True, text=True)\nassert result.returncode != 0 and \"unrecognized option\" in result.stderr\n\nsys.stderr.write(\"zfstools rejected invalid input\\n\")\nraise SystemExit(7)\n";
+        stderr = "zfstools rejected invalid input\n";
       };
     };
 

@@ -9,58 +9,33 @@
   version = "1.12.0";
 in
   mkDerivation {
-    platformSupport = {
-      build = [{abi = ["gnu"]; os = ["linux"];}];
-      host = [{abi = ["gnu"]; cpu = ["x86_64" "aarch64"]; os = ["linux"];} {abi = ["darwin"]; cpu = ["x86_64" "aarch64"]; os = ["darwin"];}];
-      target = [{abi = ["gnu"]; cpu = ["x86_64" "aarch64"]; os = ["linux"];} {abi = ["darwin"]; cpu = ["x86_64" "aarch64"]; os = ["darwin"];}];
-      role = "public-package";
-    };
+    platformSupport = lib.packagePlatform.presets.linuxAndDarwinToolchain;
     pname = "meson";
-    smokeTest = lib.qualification.commandProbe {
-      "primary" = {
-        "artifacts" = [
-          {
-            "path" = "build/answer.txt";
-            "text" = "answer=42\n";
-          }
-        ];
-        "expected" = "Meson creates a build directory containing answer=42.";
-        "files" = {
+    smokeTest = lib.qualification.singleCommandProbe {
+      primary = {
+        input = "A Meson project that configures one text file without a compiler.";
+        operation = "Configure the project through meson setup.";
+        expected = "Meson creates a build directory containing answer=42.";
+        argv = ["@out@/bin/meson" "setup" "build"];
+        files = {
           "answer.in" = "answer=42\n";
           "meson.build" = "project('qualification')\nconfigure_file(input: 'answer.in', output: 'answer.txt', copy: true)\n";
         };
-        "input" = "A Meson project that configures one text file without a compiler.";
-        "operation" = "Configure the project through meson setup.";
-        "steps" = [
+        artifacts = [
           {
-            "argv" = [
-              "@out@/bin/meson"
-              "setup"
-              "build"
-            ];
-            "exit_code" = 0;
+            path = "build/answer.txt";
+            text = "answer=42\n";
           }
         ];
       };
-      "badInput" = {
-        "artifacts" = [];
-        "expected" = "Meson rejects the syntax with status 1.";
-        "files" = {
+      badInput = {
+        input = "A Meson build definition with an unterminated project call.";
+        operation = "Configure the malformed project through meson setup.";
+        expected = "Meson rejects the syntax with status 1.";
+        argv = ["@out@/bin/meson" "setup" "build"];
+        files = {
           "meson.build" = "project('qualification'\n";
         };
-        "input" = "A Meson build definition with an unterminated project call.";
-        "operation" = "Configure the malformed project through meson setup.";
-        "steps" = [
-          {
-            "argv" = [
-              "@out@/bin/meson"
-              "setup"
-              "build"
-            ];
-            "exit_code" = 1;
-            "observes_rejection" = true;
-          }
-        ];
       };
     };
 

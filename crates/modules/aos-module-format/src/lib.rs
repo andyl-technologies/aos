@@ -12,9 +12,22 @@
 
 #![forbid(unsafe_code)]
 
-pub mod diagnostic;
+/// Stable failure codes for portable values and canonical evidence admission.
+pub mod diagnostic {
+    pub use aos_core::diagnostic::DiagnosticCode;
+}
 pub mod graph;
-pub mod identity;
+/// Normalized artifact-relative paths and durable module transaction identities.
+pub mod identity {
+    use serde::{Deserialize, Serialize};
+
+    pub use aos_core::identity::{IdentityError, LocalKey, RelativePath};
+
+    /// Identifies one durable controller allocation for a plan execution.
+    #[derive(Clone, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
+    #[serde(transparent)]
+    pub struct TransactionId(pub LocalKey);
+}
 pub mod limits;
 pub mod option;
 pub mod schema;

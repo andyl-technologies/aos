@@ -1,7 +1,7 @@
 [package]
 name = "aos-activation-systemd"
 version = "0.1.0"
-edition = "2024"
+edition.workspace = true
 license.workspace = true
 description = "Systemd service, identity, listener, watchdog, and credential activation handlers"
 

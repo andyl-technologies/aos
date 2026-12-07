@@ -14,6 +14,8 @@
 
 // Adapted from sccache 8396f0209d74d496b7cb27cdf323cd3ff8d4a291.
 
+//! Macro for defining static arrays with compiler-inferred element counts.
+
 /// Helper macro to create fixed-length arrays without specifying a fixed size
 #[macro_export]
 macro_rules! counted_array {

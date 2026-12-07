@@ -19,7 +19,7 @@ use crate::error::PackageError;
 /// Returns an error if standard input is not a terminal or hits EOF before a
 /// response is entered, if writing the prompt or reading input fails, or
 /// [`PackageError::UserCancelled`] if the caller declines.
-pub(crate) fn confirm() -> Result<()> {
+pub fn confirm() -> Result<()> {
     let stdin = io::stdin();
     let is_terminal = stdin.is_terminal();
     let mut reader = stdin.lock();

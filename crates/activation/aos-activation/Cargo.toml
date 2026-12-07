@@ -1,11 +1,12 @@
 [package]
 name = "aos-activation"
 version = "0.1.0"
-edition = "2024"
+edition.workspace = true
 license.workspace = true
 
 [dependencies]
 aos-core.workspace = true
+aos-fs.workspace = true
 anyhow = { workspace = true }
 aos-module-format.workspace = true
 serde = { workspace = true }

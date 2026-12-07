@@ -1,19 +1,24 @@
-use std::ffi::OsString;
+#[path = "support/cli_harness.rs"]
+mod cli_harness;
+#[path = "support/registry_fixture.rs"]
+mod registry_fixture;
+
 use std::fs;
 use std::io::Write;
-use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use anyhow::{Context, Result, bail};
 use aos_nar::cache::{NarCompression, StaticNarInfoInput, nar_url, render_static_narinfo};
 use aos_nar::export::ExportTrailer;
-use aos_registry_client::security::parse_signing_key;
+use cli_harness::{
+    StaticHttpServer, configure_fixture_git_identity, find_shell, git_stdout, make_executable,
+    nix_command_env, nix_store_command, nix_tool_path, nix_toolchain_available, output_text,
+    prepare_aos_root,
+};
+use registry_fixture::extract_public_key;
 use serde_json::Value;
 use sha2::{Digest as _, Sha256};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
-use tokio::task::JoinHandle;
 
 #[test]
 fn apr_cache_generate_cli_uploads_static_cache() -> Result<()> {
@@ -1296,19 +1301,6 @@ fn executable_store_path_fixture(
     }))
 }
 
-fn extract_public_key(output: &str) -> Result<String> {
-    output
-        .lines()
-        .filter_map(|line| {
-            let value = line.split_whitespace().last()?;
-            parse_signing_key(value).ok().map(|_| value.to_string())
-        })
-        .next()
-        .with_context(|| {
-            format!("apr keys generate output did not contain a public key:\n{output}")
-        })
-}
-
 fn store_path_hash(store_path: &str) -> Result<String> {
     let basename = Path::new(store_path)
         .file_name()
@@ -1424,61 +1416,6 @@ fn register_store_references(
     Ok(())
 }
 
-fn prepare_aos_root(aos_root: &Path) -> Result<()> {
-    fs::create_dir_all(nix_store_dir(aos_root))?;
-    fs::create_dir_all(aos_root.join("var/nix/log/nix"))?;
-    initialize_nix_store(aos_root)?;
-    Ok(())
-}
-
-fn nix_command_env(aos_root: &Path) -> Vec<(&'static str, String)> {
-    let store_dir = nix_store_dir(aos_root);
-    vec![
-        ("AOS_ROOT", aos_root.display().to_string()),
-        ("AOS_NIX_STORE_DIR", store_dir.display().to_string()),
-        ("NIX_STORE_DIR", store_dir.display().to_string()),
-        (
-            "NIX_STATE_DIR",
-            aos_root.join("var/nix").display().to_string(),
-        ),
-        (
-            "NIX_LOG_DIR",
-            aos_root.join("var/nix/log/nix").display().to_string(),
-        ),
-    ]
-}
-
-fn nix_store_dir(aos_root: &Path) -> PathBuf {
-    aos_root
-        .parent()
-        .map(|parent| {
-            // Resolve symlinks in the store's parent: on macOS the temp dir
-            // lives under /var -> /private/var, and `nix-store` refuses a store
-            // whose parent path traverses a symlink.
-            std::fs::canonicalize(parent)
-                .unwrap_or_else(|_| parent.to_path_buf())
-                .join("shared-store")
-        })
-        .unwrap_or_else(|| aos_root.join("store"))
-}
-
-fn initialize_nix_store(aos_root: &Path) -> Result<()> {
-    let output = nix_store_command()?
-        .env_remove("LD_LIBRARY_PATH")
-        .envs(nix_command_env(aos_root))
-        .arg("--init")
-        .output()
-        .context("running nix-store --init")?;
-    if !output.status.success() {
-        bail!(
-            "nix-store --init failed:\nstdout:\n{}\nstderr:\n{}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr),
-        );
-    }
-    Ok(())
-}
-
 fn run_profile_tool(profile_root: &Path, command: &str) -> Result<String> {
     let profile_bin = profile_bin_path(profile_root, command);
     assert!(
@@ -1565,293 +1502,4 @@ fn run_aos_package_json_with_env(
     );
     serde_json::from_slice(&output.stdout)
         .with_context(|| format!("parsing apm {action} JSON from stdout"))
-}
-
-fn configure_fixture_git_identity(registry: &Path) -> Result<()> {
-    git_stdout(
-        registry,
-        &["config", "user.name", "Registry Test"],
-        "configuring fixture git user",
-    )?;
-    git_stdout(
-        registry,
-        &["config", "user.email", "registry@example.com"],
-        "configuring fixture git email",
-    )?;
-    git_stdout(
-        registry,
-        &["config", "commit.gpgsign", "false"],
-        "disabling fixture commit signing",
-    )?;
-    Ok(())
-}
-
-fn git_stdout(cwd: &Path, args: &[&str], context: &str) -> Result<String> {
-    let output = Command::new("git")
-        .args(args)
-        .current_dir(cwd)
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env("GIT_CONFIG_SYSTEM", "/dev/null")
-        .output()
-        .with_context(|| format!("{context}: git {}", args.join(" ")))?;
-    if !output.status.success() {
-        bail!(
-            "{context} failed:\nstdout:\n{}\nstderr:\n{}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr),
-        );
-    }
-    Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
-}
-
-fn output_text(output: &std::process::Output) -> String {
-    format!(
-        "{}{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr),
-    )
-}
-
-fn nix_toolchain_available(context: &str) -> bool {
-    let nix = find_working_tool("nix", "AOS_TEST_NIX");
-    let nix_store = find_working_tool("nix-store", "AOS_TEST_NIX_STORE");
-    if nix.is_some() && nix_store.is_some() {
-        return true;
-    }
-
-    eprintln!("skipping {context}: no working nix/nix-store toolchain is available");
-    false
-}
-
-fn nix_store_command() -> Result<Command> {
-    let path = find_working_tool("nix-store", "AOS_TEST_NIX_STORE")
-        .context("no working nix-store found")?;
-    Ok(Command::new(path))
-}
-
-struct NixToolPath {
-    _tmp: tempfile::TempDir,
-    path: OsString,
-}
-
-fn nix_tool_path() -> Result<NixToolPath> {
-    let tmp = tempfile::Builder::new()
-        .prefix("aos-tools-")
-        .tempdir()
-        .context("creating Nix tool wrapper directory")?;
-    let shell = find_shell()?;
-
-    for (command, override_env) in [("nix", "AOS_TEST_NIX"), ("nix-store", "AOS_TEST_NIX_STORE")] {
-        let real = find_working_tool(command, override_env)
-            .with_context(|| format!("no working {command} found"))?;
-        let wrapper = tmp.path().join(command);
-        fs::write(
-            &wrapper,
-            format!(
-                "#!{}\nunset LD_LIBRARY_PATH\nexec \"{}\" \"$@\"\n",
-                shell.display(),
-                real.display(),
-            ),
-        )
-        .with_context(|| format!("writing {}", wrapper.display()))?;
-        make_executable(&wrapper)?;
-    }
-
-    let mut paths = vec![tmp.path().to_path_buf()];
-    if let Some(current) = std::env::var_os("PATH") {
-        for path in std::env::split_paths(&current) {
-            push_unique_path(&mut paths, path);
-        }
-    }
-
-    Ok(NixToolPath {
-        _tmp: tmp,
-        path: std::env::join_paths(paths).context("joining PATH with Nix wrappers first")?,
-    })
-}
-
-fn push_unique_path(paths: &mut Vec<PathBuf>, path: PathBuf) {
-    if !paths.iter().any(|existing| existing == &path) {
-        paths.push(path);
-    }
-}
-
-fn find_working_tool(command: &str, override_env: &str) -> Option<PathBuf> {
-    let mut candidates = Vec::new();
-    if let Some(path) = std::env::var_os(override_env) {
-        candidates.push(PathBuf::from(path));
-    }
-    for env_var in ["AOS_HOST_PATH", "PATH"] {
-        let Some(path) = std::env::var_os(env_var) else {
-            continue;
-        };
-        for dir in std::env::split_paths(&path) {
-            let candidate = dir.join(command);
-            if !candidates.iter().any(|seen| seen == &candidate) {
-                candidates.push(candidate);
-            }
-        }
-    }
-
-    candidates
-        .into_iter()
-        .find(|candidate| candidate.is_file() && tool_reports_version(candidate))
-}
-
-fn tool_reports_version(candidate: &Path) -> bool {
-    Command::new(candidate)
-        .env_remove("LD_LIBRARY_PATH")
-        .arg("--version")
-        .output()
-        .is_ok_and(|output| output.status.success())
-}
-
-fn find_shell() -> Result<PathBuf> {
-    let path = std::env::var_os("PATH").context("PATH must be set to locate sh")?;
-    for dir in std::env::split_paths(&path) {
-        let candidate = dir.join("sh");
-        if candidate.is_file() {
-            return Ok(candidate);
-        }
-    }
-    bail!("sh not found in PATH");
-}
-
-fn make_executable(path: &Path) -> Result<()> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        fs::set_permissions(path, fs::Permissions::from_mode(0o755))
-            .with_context(|| format!("making {} executable", path.display()))?;
-    }
-    Ok(())
-}
-
-struct StaticHttpServer {
-    addr: SocketAddr,
-    task: JoinHandle<()>,
-}
-
-impl StaticHttpServer {
-    async fn spawn(root: PathBuf) -> Result<Self> {
-        let listener = TcpListener::bind(("127.0.0.1", 0))
-            .await
-            .context("binding static fixture HTTP server")?;
-        let addr = listener.local_addr().context("reading listener address")?;
-        let task = tokio::spawn(async move {
-            while let Ok((stream, _)) = listener.accept().await {
-                let root = root.clone();
-                tokio::spawn(async move {
-                    let _ = serve_one(stream, root).await;
-                });
-            }
-        });
-        Ok(Self { addr, task })
-    }
-
-    fn base_url(&self) -> String {
-        format!("http://{}/", self.addr)
-    }
-}
-
-impl Drop for StaticHttpServer {
-    fn drop(&mut self) {
-        self.task.abort();
-    }
-}
-
-async fn serve_one(mut stream: TcpStream, root: PathBuf) -> Result<()> {
-    let mut buf = vec![0_u8; 8192];
-    let n = stream.read(&mut buf).await.context("reading request")?;
-    if n == 0 {
-        return Ok(());
-    }
-    let request = String::from_utf8_lossy(&buf[..n]);
-    let Some(line) = request.lines().next() else {
-        return Ok(());
-    };
-    let mut parts = line.split_whitespace();
-    let method = parts.next().unwrap_or("");
-    let target = parts.next().unwrap_or("/");
-    if method != "GET" && method != "HEAD" {
-        write_response(&mut stream, 405, "Method Not Allowed", b"").await?;
-        return Ok(());
-    }
-
-    let path = safe_path(&root, target)?;
-    let Ok(metadata) = tokio::fs::metadata(&path).await else {
-        write_response(&mut stream, 404, "Not Found", b"").await?;
-        return Ok(());
-    };
-    if metadata.is_dir() {
-        write_response(&mut stream, 403, "Forbidden", b"").await?;
-        return Ok(());
-    }
-
-    let body = if method == "HEAD" {
-        Vec::new()
-    } else {
-        tokio::fs::read(&path)
-            .await
-            .with_context(|| format!("reading {}", path.display()))?
-    };
-    let length = if method == "HEAD" {
-        metadata.len() as usize
-    } else {
-        body.len()
-    };
-    write_response_with_length(&mut stream, 200, "OK", length, &body).await?;
-    Ok(())
-}
-
-fn safe_path(root: &Path, target: &str) -> Result<PathBuf> {
-    let path = target
-        .split_once('?')
-        .map(|(path, _)| path)
-        .unwrap_or(target);
-    let mut out = root.to_path_buf();
-    for component in path.trim_start_matches('/').split('/') {
-        if component.is_empty() {
-            continue;
-        }
-        if component == "." || component == ".." || component.contains('\\') {
-            bail!("unsafe request path {target}");
-        }
-        out.push(component);
-    }
-    Ok(out)
-}
-
-async fn write_response(
-    stream: &mut TcpStream,
-    status: u16,
-    reason: &str,
-    body: &[u8],
-) -> Result<()> {
-    write_response_with_length(stream, status, reason, body.len(), body).await
-}
-
-async fn write_response_with_length(
-    stream: &mut TcpStream,
-    status: u16,
-    reason: &str,
-    length: usize,
-    body: &[u8],
-) -> Result<()> {
-    stream
-        .write_all(
-            format!(
-                "HTTP/1.1 {status} {reason}\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n"
-            )
-            .as_bytes(),
-        )
-        .await
-        .context("writing response headers")?;
-    if !body.is_empty() {
-        stream
-            .write_all(body)
-            .await
-            .context("writing response body")?;
-    }
-    Ok(())
 }

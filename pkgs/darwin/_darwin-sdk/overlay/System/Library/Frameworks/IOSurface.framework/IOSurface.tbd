@@ -1,0 +1,32 @@
+--- !tapi-tbd
+tbd-version: 4
+targets: [ x86_64-macos, arm64-macos ]
+install-name: '/System/Library/Frameworks/IOSurface.framework/Versions/A/IOSurface'
+current-version: 372.0.0
+compatibility-version: 1.0.0
+reexported-libraries:
+  - targets: [ x86_64-macos, arm64-macos ]
+    libraries: [ '/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation' ]
+exports:
+  - targets: [ x86_64-macos, arm64-macos ]
+    symbols:
+      - _IOSurfaceAlignProperty
+      - _IOSurfaceCreate
+      - _IOSurfaceGetHeight
+      - _IOSurfaceGetHeightOfPlane
+      - _IOSurfaceGetPixelFormat
+      - _IOSurfaceGetPlaneCount
+      - _IOSurfaceGetWidth
+      - _IOSurfaceGetWidthOfPlane
+      - _kIOSurfaceAllocSize
+      - _kIOSurfaceHeight
+      - _kIOSurfacePixelFormat
+      - _kIOSurfacePlaneBytesPerElement
+      - _kIOSurfacePlaneBytesPerRow
+      - _kIOSurfacePlaneHeight
+      - _kIOSurfacePlaneInfo
+      - _kIOSurfacePlaneOffset
+      - _kIOSurfacePlaneSize
+      - _kIOSurfacePlaneWidth
+      - _kIOSurfaceWidth
+...

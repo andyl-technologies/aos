@@ -64,39 +64,7 @@
   };
 in
   mkGoPackage {
-    platformSupport = {
-      build = [
-        {
-          abi = ["gnu"];
-          os = ["linux"];
-        }
-      ];
-      host = [
-        {
-          abi = ["gnu"];
-          cpu = ["x86_64" "aarch64"];
-          os = ["linux"];
-        }
-        {
-          abi = ["darwin"];
-          cpu = ["x86_64" "aarch64"];
-          os = ["darwin"];
-        }
-      ];
-      target = [
-        {
-          abi = ["gnu"];
-          cpu = ["x86_64" "aarch64"];
-          os = ["linux"];
-        }
-        {
-          abi = ["darwin"];
-          cpu = ["x86_64" "aarch64"];
-          os = ["darwin"];
-        }
-      ];
-      role = "public-package";
-    };
+    platformSupport = lib.packagePlatform.presets.linuxAndDarwinToolchain;
 
     pname = "shfmt";
     inherit version src goModules;
@@ -120,42 +88,27 @@ in
       cp LICENSE "$out/share/licenses/shfmt/"
     '';
 
-    smokeTest = lib.qualification.commandProbe {
+    smokeTest = lib.qualification.singleCommandProbe {
       primary = {
         input = "An unindented POSIX shell conditional.";
         operation = "Format the script with two-space indentation via shfmt.";
         expected = "shfmt emits the canonically formatted and indented script.";
-        files = {};
-        steps = [
-          {
-            argv = ["@out@/bin/shfmt" "-i" "2"];
-            stdin = "if [ \"$a\" = 1 ]; then\necho hi\nfi\n";
-            exit_code = 0;
-            stdout.exact = ''
-              if [ "$a" = 1 ]; then
-                echo hi
-              fi
-            '';
-            stderr.exact = "";
-          }
-        ];
-        artifacts = [];
+        argv = ["@out@/bin/shfmt" "-i" "2"];
+        stdin = "if [ \"$a\" = 1 ]; then\necho hi\nfi\n";
+        stdout = ''
+          if [ "$a" = 1 ]; then
+            echo hi
+          fi
+        '';
+        stderr = "";
       };
       badInput = {
         input = "A shell script with an unclosed if statement.";
         operation = "Format the malformed script with shfmt.";
         expected = "shfmt rejects the syntax error with status 1.";
-        files = {};
-        steps = [
-          {
-            argv = ["@out@/bin/shfmt"];
-            stdin = "if [ \"$a\" = 1 ]; then\n";
-            exit_code = 1;
-            observes_rejection = true;
-            stdout.exact = "";
-          }
-        ];
-        artifacts = [];
+        argv = ["@out@/bin/shfmt"];
+        stdin = "if [ \"$a\" = 1 ]; then\n";
+        stdout = "";
       };
     };
 

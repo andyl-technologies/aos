@@ -33,63 +33,28 @@
   };
 in
   mkDerivation {
-    platformSupport = {
-      build = [
-        {
-          abi = ["gnu"];
-          os = ["linux"];
-        }
-      ];
-      host = [
-        {
-          abi = ["gnu"];
-          cpu = ["x86_64" "aarch64"];
-          os = ["linux"];
-        }
-      ];
-      target = [];
-      role = "build-input";
-    };
+    platformSupport = lib.packagePlatform.presets.linuxBuildInput;
     pname = "aos-ability-boundary-observer";
     version = "0.1.0";
     src = null;
 
-    smokeTest = lib.qualification.commandProbe {
+    smokeTest = lib.qualification.singleCommandProbe {
       primary = {
-        artifacts = [];
-        expected = "The installed boundary controller reports its package protocol version.";
-        files = {};
         input = "The package-owned controller executable.";
         operation = "Invoke its version command.";
-        steps = [
-          {
-            argv = ["@out@/bin/aos-ability-boundary-controller" "--version"];
-            exit_code = 0;
-            stderr.exact = "";
-            stdout.exact = "aos-ability-boundary-observer 1\n";
-          }
-        ];
+        expected = "The installed boundary controller reports its package protocol version.";
+        argv = ["@out@/bin/aos-ability-boundary-controller" "--version"];
+        stdout = "aos-ability-boundary-observer 1\n";
+        stderr = "";
       };
       badInput = {
-        artifacts = [];
-        expected = "The controller rejects a non-absolute state root before performing work.";
-        files = {};
         input = "A relative fixture state path.";
         operation = "Attempt to start the controller with that path.";
-        steps = [
-          {
-            argv = [
-              "@out@/bin/aos-ability-boundary-controller"
-              "serve"
-              "--socket"
-              "relative"
-            ];
-            exit_code = 2;
-            observes_rejection = true;
-            stderr.exact = "aos-ability-boundary-observer rejected invalid input: socket path must be absolute and normalized\n";
-            stdout.exact = "";
-          }
-        ];
+        expected = "The controller rejects a non-absolute state root before performing work.";
+        argv = ["@out@/bin/aos-ability-boundary-controller" "serve" "--socket" "relative"];
+        exitCode = 2;
+        stdout = "";
+        stderr = "aos-ability-boundary-observer rejected invalid input: socket path must be absolute and normalized\n";
       };
     };
 

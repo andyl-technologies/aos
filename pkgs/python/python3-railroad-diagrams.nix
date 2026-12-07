@@ -1,44 +1,13 @@
 ##! python3-railroad-diagrams — Railroad syntax diagrams for Python
 {
+  lib,
   mkDerivation,
   fetchurl,
   python3,
   buildPackages,
 }:
 mkDerivation {
-  platformSupport = {
-    build = [
-      {
-        abi = ["gnu"];
-        os = ["linux"];
-      }
-    ];
-    host = [
-      {
-        abi = ["gnu"];
-        cpu = ["x86_64" "aarch64"];
-        os = ["linux"];
-      }
-      {
-        abi = ["darwin"];
-        cpu = ["x86_64" "aarch64"];
-        os = ["darwin"];
-      }
-    ];
-    target = [
-      {
-        abi = ["gnu"];
-        cpu = ["x86_64" "aarch64"];
-        os = ["linux"];
-      }
-      {
-        abi = ["darwin"];
-        cpu = ["x86_64" "aarch64"];
-        os = ["darwin"];
-      }
-    ];
-    role = "public-package";
-  };
+  platformSupport = lib.packagePlatform.presets.linuxAndDarwinToolchain;
 
   pname = "python3-railroad-diagrams";
   version = "3.0.1";

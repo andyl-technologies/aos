@@ -26,9 +26,7 @@ fn format_sync_summary(registry: &str, result: &SyncResult) -> String {
     )
 }
 
-// ---------------------------------------------------------------------------
 // Public entry point
-// ---------------------------------------------------------------------------
 
 /// Run `apm update` — sync all (or one) registry.
 ///

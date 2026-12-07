@@ -6,21 +6,14 @@
 //! without shelling out to `systemctl`. It has no apm- or apr-specific
 //! knowledge and deliberately does not depend on `aos-core`.
 //!
-//! Entry point: [`SystemdClient::connect`].
+//! Entry point: [`PinnedSystemdManager::connect`].
 
 mod client;
 mod error;
 mod manager_proxy;
 
 pub use client::{
-    FailedUnit, FailedUnitsReport, JobOutcome, JobResult, ManagerIncarnation, PinnedSystemdManager,
-    RestartPolicy, SettleOutcome, SystemdClient, SystemdManagerConnection, UnitActiveState,
+    JobOutcome, JobResult, ManagerIncarnation, PinnedSystemdManager, SystemdManagerConnection,
+    UnitActiveState,
 };
 pub use error::{Error, Result};
-pub use manager_proxy::ListUnitsEntry;
-
-// `unit_property` returns a `zbus::zvariant::OwnedValue` in its public
-// signature. Re-export it (and `Value`, needed to inspect the variant) so
-// downstream consumers can name and destructure the result without taking a
-// direct zbus dependency of their own.
-pub use zbus::zvariant::{OwnedValue, Value};

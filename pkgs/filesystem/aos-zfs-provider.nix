@@ -14,23 +14,7 @@
   version = "0.1.0";
 in
   mkAosBazelPackage {
-    platformSupport = {
-      build = [
-        {
-          abi = ["gnu"];
-          os = ["linux"];
-        }
-      ];
-      host = [
-        {
-          abi = ["gnu"];
-          cpu = ["x86_64" "aarch64"];
-          os = ["linux"];
-        }
-      ];
-      target = [];
-      role = "public-package";
-    };
+    platformSupport = lib.packagePlatform.presets.linuxPublic;
     pname = "aos-zfs-provider";
     inherit version;
     packageLabel = "//crates/activation/aos-activation-storage:zfs_package";
@@ -50,14 +34,16 @@ in
     moduleDeps = [service-management smartmontools storage-interface kernel-interface kmod aos-kernel-tunable-provider];
 
     postInstall = ''
+      test -x "$out/bin/aos-storage-activation"
+      if ${buildPackages.patchelf}/bin/patchelf --print-interpreter "$out/bin/aos-storage-activation" \
+          > "$TMPDIR/aos-storage-activation.interpreter" 2>/dev/null; then
+        printf '%s unexpectedly has ELF interpreter: ' aos-storage-activation
+        cat "$TMPDIR/aos-storage-activation.interpreter"
+        exit 1
+      fi
       for provider in aos-zfs-pool-provider aos-zfs-dataset-provider aos-zfs-memory-policy aos-zfs-maintenance; do
+        ln -s aos-storage-activation "$out/bin/$provider"
         test -x "$out/bin/$provider"
-        if ${buildPackages.patchelf}/bin/patchelf --print-interpreter "$out/bin/$provider" \
-            > "$TMPDIR/$provider.interpreter" 2>/dev/null; then
-          printf '%s unexpectedly has ELF interpreter: ' "$provider"
-          cat "$TMPDIR/$provider.interpreter"
-          exit 1
-        fi
       done
     '';
 

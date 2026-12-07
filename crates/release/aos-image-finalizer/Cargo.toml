@@ -1,13 +1,14 @@
 [package]
 name = "aos-image-finalizer"
 version = "0.1.0"
-edition = "2024"
+edition.workspace = true
 license.workspace = true
 description = "External final-byte assembly and verification for AOS release images"
 
 [dependencies]
 anyhow = { workspace = true }
 aos-boot-identity = { workspace = true }
+aos-fs = { workspace = true }
 async-trait = { workspace = true }
 aos-deployment-format = { workspace = true }
 aos-release-format = { workspace = true }

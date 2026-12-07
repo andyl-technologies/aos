@@ -152,7 +152,7 @@ fn prune_package_generations(
             .context("system profile has no parent")?
             .join("image");
         if image_profile.join("state.json").is_file() {
-            let images = crate::sysroot::load_image_generation_state_pub(&image_profile)?;
+            let images = crate::sysroot_info::load_image_generation_state_pub(&image_profile)?;
             crate::store::reconcile_image_gc_roots(&image_profile, &images, &retained_inputs)?;
         }
     }
@@ -302,21 +302,7 @@ fn clear_nar_cache(cache_dir: &Path) -> Result<NarCacheCleanResult> {
 }
 
 /// Format a byte count as a human-readable size string.
-fn format_size(bytes: u64) -> String {
-    const KIB: u64 = 1024;
-    const MIB: u64 = 1024 * KIB;
-    const GIB: u64 = 1024 * MIB;
-
-    if bytes >= GIB {
-        format!("{:.1} GiB", bytes as f64 / GIB as f64)
-    } else if bytes >= MIB {
-        format!("{:.1} MiB", bytes as f64 / MIB as f64)
-    } else if bytes >= KIB {
-        format!("{:.1} KiB", bytes as f64 / KIB as f64)
-    } else {
-        format!("{bytes} B")
-    }
-}
+use aos_cli_ui::format_size;
 
 /// Build the JSON document emitted for `apm clean --generations`.
 fn clean_generations_json(

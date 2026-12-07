@@ -175,6 +175,7 @@
     );
 
   darwinRuntimes = import ../pkgs/darwin/darwin-runtimes.nix {
+    inherit lib;
     mkDerivation = bootstrapMkDerivation;
     inherit (buildStdenv) fetchurl;
     cmake = buildPackages.cmake;

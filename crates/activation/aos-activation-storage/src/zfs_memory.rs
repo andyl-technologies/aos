@@ -7,15 +7,24 @@ use anyhow::{Context as _, Result, bail, ensure};
 
 const MIB: u64 = 1_048_576;
 
+/// Bounded OpenZFS memory allocation percentages and reserve thresholds.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct MemoryPolicy {
+    /// Absolute upper bound on total OpenZFS memory in bytes.
     pub max_bytes: u64,
+    /// Upper bound on total OpenZFS memory as a percentage of host RAM.
     pub max_percent: u64,
+    /// Share of the OpenZFS budget assigned to the ARC cache.
     pub arc_percent: u64,
+    /// Share of the ARC cache assigned to the dnode cache.
     pub dnode_percent: u64,
+    /// Share of the OpenZFS budget used to derive the scrub/resilver divisor.
     pub scrub_percent: u64,
+    /// Share of the OpenZFS budget allowed for dirty transaction data.
     pub dirty_data_percent: u64,
+    /// Minimum free system memory reserve required in bytes.
     pub system_free_reserve: u64,
+    /// Maximum percentage of host memory that may be committed to OpenZFS.
     pub committed_percent_limit: u64,
 }
 
@@ -30,6 +39,12 @@ struct ResolvedPolicy {
 }
 
 impl MemoryPolicy {
+    /// Parses and validates the eight positional numeric policy arguments.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the argument count is not eight, any value fails
+    /// `u64` parsing, or the parsed thresholds violate policy bounds.
     pub fn parse(arguments: &[String]) -> Result<Self> {
         ensure!(
             arguments.len() == 8,
@@ -53,6 +68,12 @@ impl MemoryPolicy {
         Ok(policy)
     }
 
+    /// Applies the resolved OpenZFS memory limits to `/sys/module/zfs/parameters/`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if host memory cannot be inspected, limits cannot be
+    /// resolved, or any sysfs parameter write fails.
     pub fn apply(&self) -> Result<()> {
         let resolved = self.resolve(read_memory_bytes()?)?;
         lower_parameter("/sys/module/zfs/parameters/zfs_arc_max", resolved.arc_max)?;
@@ -82,6 +103,13 @@ impl MemoryPolicy {
         Ok(())
     }
 
+    /// Verifies that live kernel parameters, swap state, and module version match this policy.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if any sysfs parameter exceeds or differs from the
+    /// resolved limit, zvol swap is active, or the running module version
+    /// differs from `package_version`.
     pub fn verify(&self, package_version: &str) -> Result<()> {
         let resolved = self.resolve(read_memory_bytes()?)?;
         check_exact("/sys/module/spl/parameters/spl_kmem_cache_obj_per_slab", 1)?;
@@ -288,6 +316,12 @@ fn verify_module_version(package_version: &str) -> Result<()> {
     Ok(())
 }
 
+/// Dispatches the `apply` or `verify` OpenZFS memory-policy command.
+///
+/// # Errors
+///
+/// Returns an error if the action is missing or unsupported, policy parsing
+/// fails, or applying/verifying the limits fails.
 pub fn run(arguments: &[String], package_version: &str) -> Result<()> {
     let (action, values) = arguments
         .split_first()

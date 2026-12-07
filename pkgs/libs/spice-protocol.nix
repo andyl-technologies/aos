@@ -1,5 +1,6 @@
 ##! spice-protocol — SPICE display and device protocol headers
 {
+  lib,
   mkDerivation,
   fetchurl,
   meson,
@@ -16,17 +17,7 @@
 in
   mkDerivation {
     # Only public protocol headers and pkg-config metadata are installed.
-    platformSupport = {
-      build = [
-        {
-          abi = ["gnu"];
-          os = ["linux"];
-        }
-      ];
-      host = [];
-      target = [];
-      role = "public-package";
-    };
+    platformSupport = lib.packagePlatform.presets.anyHostPublic;
 
     pname = "spice-protocol";
     inherit version;

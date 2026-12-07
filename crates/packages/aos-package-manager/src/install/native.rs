@@ -1021,7 +1021,7 @@ pub(crate) fn reconfigure(
 }
 
 /// Reuses normal native source replacement for an explicit profile owner.
-pub(crate) fn reconfigure_at(
+pub fn reconfigure_at(
     config: &ApmConfig,
     profile: &Profile,
     runtime: &crate::runtime_modules::RuntimeModuleSnapshot,
@@ -1130,7 +1130,7 @@ pub(crate) fn reconfigure_at(
 }
 
 /// Appends an authored operator snapshot after the existing ordered runtime sources.
-pub(crate) fn append_runtime_snapshot(
+pub fn append_runtime_snapshot(
     config: &ApmConfig,
     snapshot: &crate::runtime_modules::RuntimeModuleSnapshot,
     printer: &aos_cli_ui::output::Printer,
@@ -1190,7 +1190,7 @@ pub(crate) fn append_runtime_snapshot(
 }
 
 /// Checks original admission for a retained native rollback target without effects.
-pub(crate) fn probe_rollback(profile: &Profile, target: &Generation) -> Result<Deployment> {
+pub fn probe_rollback(profile: &Profile, target: &Generation) -> Result<Deployment> {
     let committed = crate::profile::deployment::committed_generation(&profile.path, target.number)?;
     let descriptor = target.path.join("evaluation.json");
     let (_, input) = crate::native_deployment::read_retained_evaluation_in(
@@ -1222,7 +1222,7 @@ pub(crate) fn probe_rollback(profile: &Profile, target: &Generation) -> Result<D
 }
 
 /// Reconciles an old checked desired deployment as a new profile transaction.
-pub(crate) fn rollback(
+pub fn rollback(
     profile: &Profile,
     target: &Generation,
     printer: &aos_cli_ui::output::Printer,
@@ -1302,7 +1302,7 @@ pub(crate) fn prune(profile: &Profile, generation: &Generation) -> Result<()> {
     consumer.prune(generation)
 }
 
-pub(crate) fn packaged_path(variable: &str) -> Result<PathBuf> {
+pub fn packaged_path(variable: &str) -> Result<PathBuf> {
     let path = PathBuf::from(
         std::env::var_os(variable)
             .with_context(|| format!("packaged native runtime omitted {variable}"))?,

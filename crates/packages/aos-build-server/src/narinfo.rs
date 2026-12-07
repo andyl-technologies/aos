@@ -5,7 +5,7 @@
 //! size, references, deriver, signatures) and tells the client where to
 //! download the NAR and how it is compressed.
 //!
-//! [`format_narinfo`] renders the final document from path metadata and a
+//! [`build_narinfo`] constructs the structured document from path metadata and a
 //! precomputed compressed-payload measurement. [`measure_nar`] performs that
 //! bounded measurement outside the async request thread.
 //!
@@ -23,7 +23,7 @@ use crate::sign::NarInfoSigner;
 use crate::store::DbPathInfo;
 use anyhow::Context as _;
 use aos_nar::cache::{NarCompression, StaticNarInfoInput, static_narinfo};
-use aos_nar::info::{self, NarInfo};
+use aos_nar::info::NarInfo;
 
 /// Resolves the configured algorithm name to the narinfo `Compression:` enum.
 ///
@@ -134,24 +134,6 @@ pub fn build_narinfo(
     )
 }
 
-/// Formats a [`DbPathInfo`] as a Nix `.narinfo` response body.
-///
-/// Thin wrapper around [`build_narinfo`] and [`aos_nar::info::format`].
-///
-/// # Errors
-///
-/// Returns an error if [`build_narinfo`] fails.
-pub fn format_narinfo(
-    info: &DbPathInfo,
-    store_dir: &str,
-    compression: &CompressionConfig,
-    measured_file: Option<(String, u64)>,
-    signer: Option<&NarInfoSigner>,
-) -> anyhow::Result<String> {
-    let structured = build_narinfo(info, store_dir, compression, measured_file, signer)?;
-    Ok(info::format(&structured))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -184,7 +166,7 @@ mod tests {
             refs: Vec::new(),
         };
 
-        let error = format_narinfo(
+        let error = build_narinfo(
             &info,
             "/nix/store",
             &CompressionConfig::default(),

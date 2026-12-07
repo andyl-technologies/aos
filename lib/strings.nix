@@ -25,11 +25,6 @@ rec {
   concatMapStringsSep = sep: f: list:
     builtins.concatStringsSep sep (builtins.map f list);
 
-  ## Concatenate strings separated by newlines, with a trailing newline.
-  ## # Type
-  ## `[string] -> string`
-  concatLines = list: builtins.concatStringsSep "\n" list + "\n";
-
   ## # Measurement
 
   ## # Type
@@ -250,30 +245,6 @@ rec {
 
   ## # Formatting
 
-  ## Pad a string to a fixed width using a fill character (on the left).
-  ##
-  ## `fixedWidthString 5 "0" "42" == "00042"`
-  ## # Type
-  ## `int -> string -> string -> string`
-  fixedWidthString = width: fill: str: let
-    strLen = builtins.stringLength str;
-    fillLen = builtins.stringLength fill;
-  in
-    if strLen >= width
-    then str
-    else let
-      needed = width - strLen;
-      padding = concatStrings (builtins.genList (_: fill) (needed / fillLen + 1));
-    in
-      builtins.substring (builtins.stringLength padding - needed) needed padding + str;
-
-  ## Format an integer with zero-padding to a fixed width.
-  ##
-  ## `fixedWidthNumber 3 7 == "007"`
-  ## # Type
-  ## `int -> int -> string`
-  fixedWidthNumber = width: n: fixedWidthString width "0" (builtins.toString n);
-
   ## Percent-encode a string for use in URI components and `data:` URLs.
   ##
   ## builtins.replaceStrings scans the input and emits replacements without
@@ -297,21 +268,6 @@ rec {
   ## `[string] -> string`
   escapeShellArgs = args: builtins.concatStringsSep " " (builtins.map escapeShellArg args);
 
-  ## Create a shell variable assignment.
-  ##
-  ## `toShellVar "FOO" "bar baz" == "FOO='bar baz'"`
-  ## # Type
-  ## `string -> string -> string`
-  toShellVar = name: value: "${name}=${escapeShellArg value}";
-
-  ## Create shell variable assignments from an attrset, one per line.
-  ## # Type
-  ## `attrset -> string`
-  toShellVars = vars:
-    builtins.concatStringsSep "\n" (
-      builtins.map (name: toShellVar name (builtins.toString vars.${name})) (builtins.attrNames vars)
-    );
-
   ## # Path construction
 
   ## Construct a colon-separated PATH from a list of derivations or store paths.
@@ -330,10 +286,6 @@ rec {
   ## # Type
   ## `[derivation | string] -> string`
   makeLibraryPath = makeSearchPath "lib";
-
-  ## # Type
-  ## `[derivation | string] -> string`
-  makeIncludePath = makeSearchPath "include";
 
   ## # Type
   ## `[derivation | string] -> string`
@@ -398,30 +350,12 @@ rec {
     then ""
     else builtins.elemAt m 0;
 
-  ## Remove trailing slashes and collapse double slashes in a path string.
-  ## # Type
-  ## `string -> string`
-  normalizePath = path: let
-    # Remove trailing slashes (keep at least one char)
-    withoutTrailing = removeSuffix "/" path;
-    result =
-      if withoutTrailing == ""
-      then "/"
-      else withoutTrailing;
-  in
-    result;
-
   ## Read a file and strip trailing newline.
   ## # Type
   ## `path -> string`
   fileContents = file: removeSuffix "\n" (builtins.readFile file);
 
   ## # Conversion
-
-  ## Convert a value to string using builtins.toString.
-  ## # Type
-  ## `a -> string`
-  toString = builtins.toString;
 
   ## Parse a string as an integer. Throws on invalid input.
   ## # Type
@@ -432,23 +366,4 @@ rec {
     if builtins.isInt parsed
     then parsed
     else throw "toInt: '${str}' is not a valid integer";
-
-  ## # Type
-  ## `float -> string`
-  floatToString = builtins.toString;
-
-  ## # Multi-line
-
-  ## Indent each line of a multi-line string by n spaces.
-  ## # Type
-  ## `int -> string -> string`
-  indent = n: str: let
-    pad = concatStrings (builtins.genList (_: " ") n);
-    lines = splitString "\n" str;
-  in
-    builtins.concatStringsSep "\n" (builtins.map (line:
-      if line == ""
-      then ""
-      else pad + line)
-    lines);
 }

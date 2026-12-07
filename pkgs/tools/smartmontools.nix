@@ -20,76 +20,22 @@
   version = "7.5";
 in
   mkDerivation {
-    platformSupport = {
-      build = [
-        {
-          abi = ["gnu"];
-          os = ["linux"];
-        }
-      ];
-      host = [
-        {
-          abi = ["gnu"];
-          cpu = ["x86_64" "aarch64"];
-          os = ["linux"];
-        }
-        {
-          abi = ["darwin"];
-          cpu = ["x86_64" "aarch64"];
-          os = ["darwin"];
-        }
-      ];
-      target = [];
-      role = "public-package";
-    };
+    platformSupport = lib.packagePlatform.presets.linuxAndDarwinPublic;
     pname = "smartmontools";
-    smokeTest = lib.qualification.commandProbe {
-      "primary" = {
-        "artifacts" = [];
-        "expected" = "Smartctl reports its version and bundled drive database release.";
-        "files" = {};
-        "input" = "The installed smartctl executable and drive database.";
-        "operation" = "Query smartctl's build and database identity without opening a device.";
-        "steps" = [
-          {
-            "argv" = [
-              "@python@"
-              "-c"
-              "import subprocess\nresult = subprocess.run([\"@out@/sbin/smartctl\", \"--version\"], capture_output=True, text=True)\nassert result.returncode == 0 and \"smartctl\" in result.stdout and \"smartmontools\" in result.stdout\nprint(\"smartmontools operation passed\")\n"
-            ];
-            "exit_code" = 0;
-            "stderr" = {
-              "exact" = "";
-            };
-            "stdout" = {
-              "exact" = "smartmontools operation passed\n";
-            };
-          }
-        ];
+    smokeTest = lib.qualification.pythonScriptProbe {
+      primary = {
+        input = "The installed smartctl executable and drive database.";
+        operation = "Query smartctl's build and database identity without opening a device.";
+        expected = "Smartctl reports its version and bundled drive database release.";
+        script = "import subprocess\nresult = subprocess.run([\"@out@/sbin/smartctl\", \"--version\"], capture_output=True, text=True)\nassert result.returncode == 0 and \"smartctl\" in result.stdout and \"smartmontools\" in result.stdout\nprint(\"smartmontools operation passed\")\n";
+        stdout = "smartmontools operation passed\n";
       };
-      "badInput" = {
-        "artifacts" = [];
-        "expected" = "Smartctl rejects the unknown device type.";
-        "files" = {};
-        "input" = "An unsupported smartctl device type for /dev/null.";
-        "operation" = "Validate the device-type selector before issuing any disk command.";
-        "steps" = [
-          {
-            "argv" = [
-              "@python@"
-              "-c"
-              "import sys\nimport subprocess\nresult = subprocess.run([\"@out@/sbin/smartctl\", \"--device\", \"qualification-invalid\", \"/dev/null\"], capture_output=True, text=True)\nassert result.returncode != 0 and \"Unknown device type\" in result.stdout\n\nsys.stderr.write(\"smartmontools rejected invalid input\\n\")\nraise SystemExit(7)\n"
-            ];
-            "exit_code" = 7;
-            "observes_rejection" = true;
-            "stderr" = {
-              "exact" = "smartmontools rejected invalid input\n";
-            };
-            "stdout" = {
-              "exact" = "";
-            };
-          }
-        ];
+      badInput = {
+        input = "An unsupported smartctl device type for /dev/null.";
+        operation = "Validate the device-type selector before issuing any disk command.";
+        expected = "Smartctl rejects the unknown device type.";
+        script = "import sys\nimport subprocess\nresult = subprocess.run([\"@out@/sbin/smartctl\", \"--device\", \"qualification-invalid\", \"/dev/null\"], capture_output=True, text=True)\nassert result.returncode != 0 and \"Unknown device type\" in result.stdout\n\nsys.stderr.write(\"smartmontools rejected invalid input\\n\")\nraise SystemExit(7)\n";
+        stderr = "smartmontools rejected invalid input\n";
       };
     };
 

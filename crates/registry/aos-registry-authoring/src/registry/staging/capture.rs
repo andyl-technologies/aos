@@ -290,7 +290,7 @@ impl LocalStageStore {
             std::io::copy(&mut File::open(source)?, temporary.as_file_mut())?;
             temporary.as_file().sync_all()?;
             temporary.persist_noclobber(&destination)?;
-            File::open(self.objects_path())?.sync_all()?;
+            aos_fs::sync_directory(&self.objects_path())?;
         }
         if hash_file(&destination)? != (byte_size, sha256.clone()) {
             bail!("candidate object changed during capture: {path}");

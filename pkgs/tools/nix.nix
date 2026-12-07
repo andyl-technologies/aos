@@ -77,56 +77,22 @@
     else "";
 in
   mkDerivation {
-    platformSupport = {
-      build = [{abi = ["gnu"]; os = ["linux"];}];
-      host = [{abi = ["gnu"]; cpu = ["x86_64" "aarch64"]; os = ["linux"];} {abi = ["darwin"]; cpu = ["x86_64" "aarch64"]; os = ["darwin"];}];
-      target = [{abi = ["gnu"]; cpu = ["x86_64" "aarch64"]; os = ["linux"];} {abi = ["darwin"]; cpu = ["x86_64" "aarch64"]; os = ["darwin"];}];
-      role = "public-package";
-    };
+    platformSupport = lib.packagePlatform.presets.linuxAndDarwinToolchain;
     pname = "nix";
-    smokeTest = lib.qualification.commandProbe {
-      "primary" = {
-        "artifacts" = [];
-        "expected" = "The evaluator prints the integer value 42.";
-        "files" = {};
-        "input" = "A pure Nix arithmetic expression adding 19 and 23.";
-        "operation" = "Evaluate the expression through nix-instantiate.";
-        "steps" = [
-          {
-            "argv" = [
-              "@out@/bin/nix-instantiate"
-              "--eval"
-              "--expr"
-              "19 + 23"
-            ];
-            "exit_code" = 0;
-            "stderr" = {
-              "exact" = "";
-            };
-            "stdout" = {
-              "exact" = "42\n";
-            };
-          }
-        ];
+    smokeTest = lib.qualification.singleCommandProbe {
+      primary = {
+        input = "A pure Nix arithmetic expression adding 19 and 23.";
+        operation = "Evaluate the expression through nix-instantiate.";
+        expected = "The evaluator prints the integer value 42.";
+        argv = ["@out@/bin/nix-instantiate" "--eval" "--expr" "19 + 23"];
+        stdout = "42\n";
+        stderr = "";
       };
-      "badInput" = {
-        "artifacts" = [];
-        "expected" = "The evaluator exits with its syntax-error status.";
-        "files" = {};
-        "input" = "A Nix let expression with no value after the equals sign.";
-        "operation" = "Parse and evaluate the malformed expression.";
-        "steps" = [
-          {
-            "argv" = [
-              "@out@/bin/nix-instantiate"
-              "--eval"
-              "--expr"
-              "let answer = ; in answer"
-            ];
-            "exit_code" = 1;
-            "observes_rejection" = true;
-          }
-        ];
+      badInput = {
+        input = "A Nix let expression with no value after the equals sign.";
+        operation = "Parse and evaluate the malformed expression.";
+        expected = "The evaluator exits with its syntax-error status.";
+        argv = ["@out@/bin/nix-instantiate" "--eval" "--expr" "let answer = ; in answer"];
       };
     };
 
@@ -186,7 +152,6 @@ in
         else []
       );
     propagatedDeps = [];
-
 
     phases = [
       {

@@ -530,10 +530,7 @@ fn store_path_key(path: &str) -> Result<&str> {
         .split_once('-')
         .context("content-addressed store path has no store key")?;
     ensure!(
-        key.len() == 32
-            && key
-                .bytes()
-                .all(|byte| b"0123456789abcdfghijklmnpqrsvwxyz".contains(&byte)),
+        aos_core::nix_base32::is_store_hash(key),
         "content-addressed store path has an invalid store key"
     );
     Ok(key)

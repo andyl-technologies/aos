@@ -14,14 +14,12 @@ use anyhow::{Context, Result, bail};
 use aos_sshsig::TrustedEd25519Key;
 use base64::Engine;
 use sha2::{Digest, Sha256};
-#[cfg(any(test, feature = "signing", feature = "test-support"))]
+#[cfg(test)]
 use ssh_key::{HashAlg, LineEnding, PrivateKey};
 
 use crate::registry::repo;
 
-// ---------------------------------------------------------------------------
 // Key types
-// ---------------------------------------------------------------------------
 
 /// Where a trusted key came from.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -72,9 +70,7 @@ const REVOKED_LINE_PREFIX: &str = "# revoked:";
 /// image anchors and configuration cannot silently restore removed trust.
 const BOOTSTRAP_DISABLED_LINE: &str = "# bootstrap disabled";
 
-// ---------------------------------------------------------------------------
 // Key store
-// ---------------------------------------------------------------------------
 
 /// Manages trusted signing keys stored on disk.
 ///
@@ -588,74 +584,7 @@ fn parse_revoked_line(line: &str) -> Option<String> {
     Some(format!("{registry}:{algorithm}:{public_key}"))
 }
 
-// ---------------------------------------------------------------------------
-// TOFU decision
-// ---------------------------------------------------------------------------
-
-/// Outcome of a Trust-On-First-Use check.
-#[derive(Debug)]
-pub enum TofuDecision {
-    /// The received key matches a key we already trust.
-    AlreadyTrusted(TrustedKey),
-    /// No key is on file — the caller should prompt the user.
-    NewKey {
-        /// The received key, ready to persist once the user accepts it.
-        key: TrustedKey,
-        /// Whether the caller must obtain confirmation before trusting.
-        needs_confirmation: bool,
-    },
-    /// A different key is already trusted for this registry.
-    KeyMismatch {
-        /// The key currently on file.
-        stored: TrustedKey,
-        /// The conflicting key received from the registry.
-        received: TrustedKey,
-    },
-}
-
-/// Perform a Trust-On-First-Use check.
-///
-/// 1. Parse the `received_key` string (`registry:algorithm:base64key`).
-/// 2. Look up any existing key in `key_store`.
-/// 3. Return the appropriate [`TofuDecision`].
-///
-/// # Errors
-///
-/// Returns an error if `received_key` is malformed or uses an algorithm
-/// other than Ed25519 (see [`parse_signing_key`]).
-pub fn tofu_check(
-    key_store: &KeyStore,
-    registry: &str,
-    received_key: &str,
-) -> Result<TofuDecision> {
-    let (reg, algo, pubkey) = parse_signing_key(received_key)?;
-
-    let received = TrustedKey {
-        registry: reg.clone(),
-        algorithm: algo,
-        public_key: pubkey.clone(),
-        fingerprint: key_fingerprint(&pubkey),
-        source: KeySource::Tofu,
-    };
-
-    match key_store.lookup(registry) {
-        None => Ok(TofuDecision::NewKey {
-            key: received,
-            needs_confirmation: true,
-        }),
-        Some(existing) if existing.public_key == received.public_key => {
-            Ok(TofuDecision::AlreadyTrusted(existing))
-        }
-        Some(existing) => Ok(TofuDecision::KeyMismatch {
-            stored: existing,
-            received,
-        }),
-    }
-}
-
-// ---------------------------------------------------------------------------
 // Commit signature verification
-// ---------------------------------------------------------------------------
 
 /// Parse a `registry:Ed25519:<base64>` trust line into a validated
 /// [`TrustedEd25519Key`].
@@ -741,50 +670,16 @@ pub fn verify_tag_signature(repo_path: &Path, tag: &str, trusted_keys: &[String]
 ///
 /// Returns an error when the file cannot be read or does not contain an
 /// unencrypted OpenSSH private key.
-#[cfg(any(test, feature = "signing", feature = "test-support"))]
-fn read_openssh_private_key(key_path: &Path) -> Result<PrivateKey> {
+#[cfg(test)]
+pub(crate) fn sign_payload_signature(
+    key_path: &Path,
+    namespace: &str,
+    payload: &[u8],
+) -> Result<String> {
     let contents = fs::read_to_string(key_path)
         .with_context(|| format!("reading signing key {}", key_path.display()))?;
-    PrivateKey::from_openssh(contents.trim())
-        .with_context(|| format!("reading signing key {}", key_path.display()))
-}
-
-/// Derives the base64 SSH wire-format public key of an OpenSSH Ed25519 private
-/// key — the `<base64>` field of a `ssh-ed25519 <base64>` line, which is the
-/// material a `registry:Ed25519:<base64>` trust line carries.
-///
-/// # Errors
-///
-/// Returns an error when the key cannot be read, is not Ed25519, or cannot be
-/// encoded.
-#[cfg(any(test, feature = "signing", feature = "test-support"))]
-pub fn public_ed25519_blob(key_path: &Path) -> Result<String> {
-    let key = read_openssh_private_key(key_path)?;
-    let public = key.public_key();
-    if public.algorithm() != ssh_key::Algorithm::Ed25519 {
-        anyhow::bail!("unsupported signing key type; registry keys must be Ed25519");
-    }
-    let openssh = public.to_openssh().context("encoding public key")?;
-    openssh
-        .split_whitespace()
-        .nth(1)
-        .map(ToString::to_string)
-        .context("public key has no key material")
-}
-
-/// Signs an arbitrary payload with an OpenSSH Ed25519 private key.
-///
-/// Produces an armored SSHSIG over `payload` in `namespace` — the same
-/// OpenSSH format (`-----BEGIN SSH SIGNATURE-----`) that `ssh-keygen -Y sign`
-/// emits and that the verification helpers above accept.
-///
-/// # Errors
-///
-/// Returns an error when the private key cannot be read, is not an unencrypted
-/// OpenSSH key, or signing fails.
-#[cfg(any(test, feature = "signing", feature = "test-support"))]
-pub fn sign_payload_signature(key_path: &Path, namespace: &str, payload: &[u8]) -> Result<String> {
-    let key = read_openssh_private_key(key_path)?;
+    let key = PrivateKey::from_openssh(contents.trim())
+        .with_context(|| format!("reading signing key {}", key_path.display()))?;
     let signature = key
         .sign(namespace, HashAlg::Sha512, payload)
         .context("creating SSH signature")?;
@@ -818,9 +713,7 @@ pub fn verify_payload_signature(
     .is_ok())
 }
 
-// ---------------------------------------------------------------------------
 // Downgrade check
-// ---------------------------------------------------------------------------
 
 /// Relationship between two git commits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -870,9 +763,7 @@ pub fn check_downgrade(
     Ok(DowngradeStatus::Diverged)
 }
 
-// ---------------------------------------------------------------------------
 // Key parsing / fingerprinting
-// ---------------------------------------------------------------------------
 
 /// Parse a signing key string in `registry:algorithm:base64key` format.
 ///
@@ -922,10 +813,6 @@ pub fn key_fingerprint(public_key: &str) -> String {
     let full_hex = hex::encode(hash);
     full_hex[..8].to_string()
 }
-
-// ---------------------------------------------------------------------------
-// Tests
-// ---------------------------------------------------------------------------
 
 #[cfg(test)]
 mod tests {
@@ -1226,67 +1113,6 @@ mod tests {
 
         assert!(!store.bootstrap_disabled("core").unwrap());
         assert_eq!(store.lookup_all("core").len(), 1);
-    }
-
-    // -- tofu_check ---------------------------------------------------------
-
-    #[test]
-    fn tofu_new_key() {
-        let tmp = TempDir::new().unwrap();
-        let store = KeyStore::new(vec![tmp.path().to_path_buf()]);
-
-        let decision = tofu_check(&store, "aos-core", "aos-core:Ed25519:Xk9m2base64Qp4=").unwrap();
-        match decision {
-            TofuDecision::NewKey {
-                key,
-                needs_confirmation,
-            } => {
-                assert!(needs_confirmation);
-                assert_eq!(key.registry, "aos-core");
-                assert_eq!(key.public_key, "Xk9m2base64Qp4=");
-            }
-            other => panic!("expected NewKey, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn tofu_already_trusted() {
-        let tmp = TempDir::new().unwrap();
-        let dir = tmp.path().join("keys");
-        fs::create_dir_all(&dir).unwrap();
-        fs::write(
-            dir.join("aos-core.pub"),
-            "aos-core:Ed25519:Xk9m2base64Qp4=\n",
-        )
-        .unwrap();
-
-        let store = KeyStore::new(vec![dir]);
-        let decision = tofu_check(&store, "aos-core", "aos-core:Ed25519:Xk9m2base64Qp4=").unwrap();
-        match decision {
-            TofuDecision::AlreadyTrusted(key) => {
-                assert_eq!(key.registry, "aos-core");
-                assert_eq!(key.public_key, "Xk9m2base64Qp4=");
-            }
-            other => panic!("expected AlreadyTrusted, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn tofu_key_mismatch() {
-        let tmp = TempDir::new().unwrap();
-        let dir = tmp.path().join("keys");
-        fs::create_dir_all(&dir).unwrap();
-        fs::write(dir.join("aos-core.pub"), "aos-core:Ed25519:AAAAAAAAAA==\n").unwrap();
-
-        let store = KeyStore::new(vec![dir]);
-        let decision = tofu_check(&store, "aos-core", "aos-core:Ed25519:BBBBBBBBBB==").unwrap();
-        match decision {
-            TofuDecision::KeyMismatch { stored, received } => {
-                assert_eq!(stored.public_key, "AAAAAAAAAA==");
-                assert_eq!(received.public_key, "BBBBBBBBBB==");
-            }
-            other => panic!("expected KeyMismatch, got {other:?}"),
-        }
     }
 
     // -- multi-key verification ----------------------------------------------

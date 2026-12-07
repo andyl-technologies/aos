@@ -20,10 +20,6 @@
 //! provenance-before-sequence = 42
 //! reason = "planned retirement"
 //! ```
-//!
-//! Revocations are only honoured when vouched for by a *different* active
-//! key ([`effective_revocations`]) so a compromised key cannot revoke the
-//! keys that would supersede it.
 
 use std::fs;
 use std::path::Path;
@@ -155,22 +151,6 @@ pub fn pin_rotated_keys(
     store.sync_registry_keys(registry, &active)
 }
 
-/// Return the revoked ids that are effective when vouched by `vouching_key_id`.
-///
-/// A key cannot credibly revoke itself; self-vouched revocations are ignored.
-pub fn effective_revocations(roster: &KeysToml, vouching_key_id: &str) -> Vec<String> {
-    if active_key_by_id(roster, vouching_key_id).is_none() || is_revoked(roster, vouching_key_id) {
-        return Vec::new();
-    }
-
-    roster
-        .revoked
-        .iter()
-        .filter(|entry| entry.id != vouching_key_id)
-        .map(|entry| entry.id.clone())
-        .collect()
-}
-
 /// Validate the schema version, every active key's format, and every
 /// revoked entry's id.
 fn validate_roster(roster: &KeysToml) -> Result<()> {
@@ -274,60 +254,6 @@ schema = 2
         .unwrap();
         let err = load_keys_toml(tmp.path()).unwrap_err();
         assert!(format!("{err:#}").contains("unsupported keys.toml schema 2"));
-    }
-
-    #[test]
-    fn revocation_honoured_when_vouched_by_survivor() {
-        let roster = KeysToml {
-            active: vec![RosterKey {
-                id: "new".into(),
-                key: KEY2.into(),
-            }],
-            revoked: vec![RevokedKey {
-                id: "old".into(),
-                key: None,
-                provenance_before_sequence: None,
-                reason: None,
-            }],
-            ..KeysToml::default()
-        };
-        assert_eq!(effective_revocations(&roster, "new"), vec!["old"]);
-    }
-
-    #[test]
-    fn revocation_ignored_when_only_self_vouched() {
-        let roster = KeysToml {
-            active: vec![RosterKey {
-                id: "old".into(),
-                key: KEY1.into(),
-            }],
-            revoked: vec![RevokedKey {
-                id: "old".into(),
-                key: None,
-                provenance_before_sequence: None,
-                reason: None,
-            }],
-            ..KeysToml::default()
-        };
-        assert!(effective_revocations(&roster, "old").is_empty());
-    }
-
-    #[test]
-    fn revocation_ignored_when_voucher_not_active() {
-        let roster = KeysToml {
-            active: vec![RosterKey {
-                id: "new".into(),
-                key: KEY2.into(),
-            }],
-            revoked: vec![RevokedKey {
-                id: "old".into(),
-                key: None,
-                provenance_before_sequence: None,
-                reason: None,
-            }],
-            ..KeysToml::default()
-        };
-        assert!(effective_revocations(&roster, "unknown").is_empty());
     }
 
     #[test]

@@ -564,4 +564,125 @@ mod tests {
         assert!(require_canonical(br#"{"a":1,"b":2}"#, "canonical").is_ok());
         assert!(require_canonical(br#"{ "a": 1, "b": 2 }"#, "spaced").is_err());
     }
+
+    #[test]
+    fn bounded_parser_enforces_depth_limit() {
+        let limits = JsonLimits {
+            max_bytes: 4096,
+            max_depth: 3,
+            max_items: 32,
+            max_string_bytes: 64,
+        };
+
+        // Depth 1: root array, depth 2: inner array, depth 3: scalar.
+        assert!(parse_json_bounded(b"[[1]]", &limits, "depth").is_ok());
+        assert!(parse_json_bounded(br#"{"a":{"b":1}}"#, &limits, "depth").is_ok());
+
+        // Depth 4 exceeds max_depth = 3.
+        assert!(parse_json_bounded(b"[[[1]]]", &limits, "depth").is_err());
+        assert!(parse_json_bounded(br#"{"a":{"b":{"c":1}}}"#, &limits, "depth").is_err());
+    }
+
+    #[test]
+    fn bounded_parser_enforces_string_length_for_keys_and_values() {
+        let limits = JsonLimits {
+            max_bytes: 4096,
+            max_depth: 8,
+            max_items: 32,
+            max_string_bytes: 4,
+        };
+
+        assert!(parse_json_bounded(br#"{"abcd":"1234"}"#, &limits, "str").is_ok());
+        assert!(parse_json_bounded(br#"{"abcde":"ok"}"#, &limits, "key").is_err());
+        assert!(parse_json_bounded(br#"{"ok":"12345"}"#, &limits, "val").is_err());
+        assert!(parse_json_bounded(br#"{"ok":"a\nb"}"#, &limits, "escaped").is_ok());
+        assert!(parse_json_bounded(br#"{"ok":"ab\ncd"}"#, &limits, "escaped").is_err());
+    }
+
+    #[test]
+    fn bounded_parser_enforces_item_count_limit() {
+        let limits = JsonLimits {
+            max_bytes: 4096,
+            max_depth: 8,
+            max_items: 3,
+            max_string_bytes: 64,
+        };
+
+        assert!(parse_json_bounded(b"[1,2,3]", &limits, "items").is_ok());
+        assert!(parse_json_bounded(b"[1,2,3,4]", &limits, "items").is_err());
+        assert!(parse_json_bounded(br#"{"a":1,"b":[2]}"#, &limits, "items").is_ok());
+        assert!(parse_json_bounded(br#"{"a":1,"b":[2,3]}"#, &limits, "items").is_err());
+    }
+
+    #[test]
+    fn bounded_parser_rejects_duplicates_floats_and_trailing_data() {
+        let limits = JsonLimits {
+            max_bytes: 4096,
+            max_depth: 16,
+            max_items: 64,
+            max_string_bytes: 256,
+        };
+
+        assert!(parse_json_bounded(br#"{"a":1,"a":2}"#, &limits, "dup").is_err());
+        assert!(parse_json_bounded(br#"{"nested":{"k":1,"k":2}}"#, &limits, "dup").is_err());
+        assert!(parse_json_bounded(br#"{"x":1.5}"#, &limits, "float").is_err());
+        assert!(parse_json_bounded(br#"{"x":1e0}"#, &limits, "exp").is_err());
+        assert!(parse_json_bounded(br#"{} extra"#, &limits, "trailing").is_err());
+    }
+
+    #[test]
+    fn integer_bounds_and_non_ascii_keys() -> Result<()> {
+        let limits = JsonLimits {
+            max_bytes: 4096,
+            max_depth: 16,
+            max_items: 64,
+            max_string_bytes: 256,
+        };
+        let exact_max: i64 = 9_007_199_254_740_991;
+        let exact_min: i64 = -9_007_199_254_740_991;
+
+        // Bounded parser accepts full i64/u64 range; canonical_json enforces I-JSON exactness.
+        let wide = format!(
+            r#"{{"min":{},"max":{},"u64_max":{}}}"#,
+            i64::MIN,
+            i64::MAX,
+            u64::MAX
+        );
+        let parsed = parse_json_bounded(wide.as_bytes(), &limits, "bounds")?;
+        assert!(canonical_json(&parsed).is_err());
+
+        let exact_ok = serde_json::json!({"min": exact_min, "max": exact_max});
+        assert!(canonical_json(&exact_ok).is_ok());
+
+        let above_max = serde_json::json!({"v": exact_max + 1});
+        let below_min = serde_json::json!({"v": exact_min - 1});
+        assert!(canonical_json(&above_max).is_err());
+        assert!(canonical_json(&below_min).is_err());
+
+        // Non-ASCII object member names are rejected by canonical_json; non-ASCII values are valid.
+        let bad_key = serde_json::json!({"café": 1});
+        assert!(canonical_json(&bad_key).is_err());
+        let ok_value = serde_json::json!({"name": "café"});
+        assert!(canonical_json(&ok_value).is_ok());
+        Ok(())
+    }
+
+    #[test]
+    fn placeholder_hashes_are_rejected_recursively() {
+        let zeros = "0".repeat(64);
+        let two_chars = "ab".repeat(32);
+        let real_hash = "0123456789abcdef".repeat(4);
+
+        assert!(reject_placeholder_hashes(&serde_json::json!(zeros), "").is_err());
+        assert!(reject_placeholder_hashes(&serde_json::json!(two_chars), "").is_err());
+        assert!(
+            reject_placeholder_hashes(&serde_json::json!({"nested": [two_chars]}), "").is_err()
+        );
+        assert!(reject_placeholder_hashes(&serde_json::json!({"ok": real_hash}), "").is_ok());
+
+        // Non-hex or non-64-char strings are not treated as placeholder SHA-256 digests.
+        assert!(reject_placeholder_hashes(&serde_json::json!("z".repeat(64)), "").is_ok());
+        assert!(reject_placeholder_hashes(&serde_json::json!("0".repeat(63)), "").is_ok());
+        assert!(reject_placeholder_hashes(&serde_json::json!("0".repeat(65)), "").is_ok());
+    }
 }

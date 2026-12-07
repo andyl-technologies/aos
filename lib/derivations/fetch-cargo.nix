@@ -309,8 +309,6 @@
         inherit system;
       };
     };
-  # ---------------------------------------------------------------------------
-  # fetchGoModules
 in {
   inherit fetchCargoDeps fetchCargoVendor;
 }

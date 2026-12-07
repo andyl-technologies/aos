@@ -14,6 +14,8 @@
 
 // Adapted from sccache 8396f0209d74d496b7cb27cdf323cd3ff8d4a291.
 
+//! Shared C and C++ compilation metadata and parsed argument structures.
+
 use std::{collections::HashMap, ffi::OsString, path::PathBuf};
 use super::{ColorMode,Language};
 
@@ -52,22 +54,14 @@ pub struct ParsedArguments {
     pub arch_args: Vec<OsString>,
     /// Commandline arguments for the preprocessor or the compiler that don't affect the computed hash.
     pub unhashed_args: Vec<OsString>,
-    /// Extra unhashed files that need to be sent along with dist compiles.
-    pub extra_dist_files: Vec<PathBuf>,
     /// Extra files that need to have their contents hashed.
     pub extra_hash_files: Vec<PathBuf>,
     /// Whether the compiler runs a separate assembler to produce the object file.
     pub uses_external_assembler: bool,
-    /// Whether or not the `-showIncludes` argument is passed on MSVC
-    pub msvc_show_includes: bool,
     /// Whether the compilation is generating profiling or coverage data.
     pub profile_generate: bool,
     /// The color mode.
     pub color_mode: ColorMode,
-    /// arguments are incompatible with rewrite_includes_only
-    pub suppress_rewrite_includes_only: bool,
-    /// Arguments are incompatible with preprocessor cache mode
-    pub too_hard_for_preprocessor_cache_mode: Option<OsString>,
 }
 
 /// Supported C compilers.
@@ -77,20 +71,4 @@ pub enum CCompilerKind {
     Gcc,
     /// clang
     Clang,
-    /// Diab
-    Diab,
-    /// Microsoft Visual C++
-    Msvc,
-    /// NVIDIA CUDA compiler
-    Nvcc,
-    /// NVIDIA CUDA front-end
-    CudaFE,
-    /// NVIDIA CUDA optimizer and PTX generator
-    Cicc,
-    /// NVIDIA CUDA PTX assembler
-    Ptxas,
-    /// NVIDIA hpc c, c++ compiler
-    Nvhpc,
-    /// Tasking VX
-    TaskingVX,
 }

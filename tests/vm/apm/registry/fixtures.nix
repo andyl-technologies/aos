@@ -4,21 +4,7 @@
   aosPkg,
 }: let
   fixtures = import ../fixtures.nix {inherit pkgs aosPkg;};
-  nixRuntimeDeps = [
-    pkgs.nix
-    pkgs.brotli
-    pkgs.curl
-    pkgs.openssl
-    pkgs.sqlite
-    pkgs.boost
-    pkgs.editline
-    pkgs.libsodium
-    pkgs.libarchive
-    pkgs.gc
-    pkgs.lowdown
-    pkgs.bzip2
-    pkgs.zlib
-  ];
+  inherit (fixtures) nixRuntimeDeps nixLibPath;
   publishDeps = fixtures.commonDeps ++ nixRuntimeDeps;
   imageFixtures = import ../image-fixtures.nix {inherit pkgs;};
   publishSysrootImage = imageFixtures.imageRaw;
@@ -33,64 +19,16 @@
       pkgs.python3
       pkgs.zstd
     ];
-  nixLibPath = builtins.concatStringsSep ":" (map (pkg: "${pkg}/lib") nixRuntimeDeps);
-  setupNixPublishEnv = ''
-    export NIX_REMOTE=""
-    export NIX_CONF_DIR=/tmp/nix-conf
-    export LD_LIBRARY_PATH="${nixLibPath}''${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-    mkdir -p "$NIX_CONF_DIR" /nix/var/nix/db /nix/var/nix/gcroots
-    cat > "$NIX_CONF_DIR/nix.conf" << 'NIXCONF'
-    experimental-features = nix-command
-    sandbox = false
-    NIXCONF
-    nix-store --init || true
-    nix-store --load-db < /usr/lib/aos/nix-registration
-  '';
-  setupAltNixPublishEnv = ''
-    export AOS_ROOT=/tmp/aos-alt-root
-    export AOS_NIX_STORE_DIR=/nix/store
-    export AOS_NIX_STATE_DIR=/tmp/apr-alt-nix-state/var/nix
-    export NIX_REMOTE=""
-    export NIX_CONF_DIR=/tmp/nix-conf
-    export LD_LIBRARY_PATH="${nixLibPath}''${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-    rm -rf /nix/var/nix
-    mkdir -p "$NIX_CONF_DIR" "$AOS_NIX_STATE_DIR/db" "$AOS_NIX_STATE_DIR/gcroots"
-    cat > "$NIX_CONF_DIR/nix.conf" << 'NIXCONF'
-    experimental-features = nix-command
-    sandbox = false
-    substituters =
-    NIXCONF
-    NIX_STORE_DIR=/nix/store NIX_STATE_DIR="$AOS_NIX_STATE_DIR" \
-      nix-store --init || true
-    NIX_STORE_DIR=/nix/store NIX_STATE_DIR="$AOS_NIX_STATE_DIR" \
-      nix-store --load-db < /usr/lib/aos/nix-registration
-  '';
+  setupNixPublishEnv = fixtures.setupNixEnv;
+  setupAltNixPublishEnv = fixtures.mkSetupAltNixEnv {
+    stateDir = "/tmp/apr-alt-nix-state/var/nix";
+  };
   mkRegistryTool = {
     pname,
     version,
     program ? pname,
   }:
-    pkgs.mkDerivation {
-      inherit pname version;
-      src = null;
-      buildDeps = [
-        pkgs.coreutils
-        pkgs.bash
-      ];
-      phases = [
-        {
-          name = "build";
-          script = ''
-            mkdir -p "$out/bin"
-            printf '%s\n' \
-              '#!${pkgs.bash}/bin/bash' \
-              "printf '${pname} ${version}\\n'" \
-              > "$out/bin/${program}"
-            chmod +x "$out/bin/${program}"
-          '';
-        }
-      ];
-    };
+    fixtures.mkDummyPkg {inherit pname version program;};
   closureLeafTool = mkRegistryTool {
     pname = "closure-leaf";
     version = "1.0.0";
