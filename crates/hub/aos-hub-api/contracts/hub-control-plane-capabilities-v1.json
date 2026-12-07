@@ -1291,6 +1291,51 @@
         "CompleteBatch",
         "Abort"
       ]
+    },
+    {
+      "service": "AssessmentService",
+      "audience": "end-user",
+      "cli_families": [
+        "maintain"
+      ],
+      "web_workflows": [
+        "registry-assessments"
+      ],
+      "methods": [
+        "GetAssessmentStatus",
+        "GetAssessment",
+        "ListAssessmentAlerts",
+        "PlanAcknowledgeAssessmentAlert",
+        "AcknowledgeAssessmentAlert",
+        "ListAssessmentSchedules",
+        "PlanUpsertAssessmentSchedule",
+        "UpsertAssessmentSchedule",
+        "PlanDeleteAssessmentSchedule",
+        "DeleteAssessmentSchedule",
+        "ListAssessmentDispositions",
+        "PlanCreateAssessmentDisposition",
+        "CreateAssessmentDisposition",
+        "PlanRevokeAssessmentDisposition",
+        "RevokeAssessmentDisposition"
+      ]
+    },
+    {
+      "service": "ScanService",
+      "audience": "end-user",
+      "cli_families": [
+        "maintain"
+      ],
+      "web_workflows": [
+        "registry-assessments"
+      ],
+      "methods": [
+        "PlanRequestScan",
+        "RequestScan",
+        "GetScan",
+        "ListScans",
+        "CancelScan",
+        "RetryScan"
+      ]
     }
   ]
 }

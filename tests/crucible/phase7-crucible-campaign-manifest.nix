@@ -13,7 +13,7 @@
     + builtins.readFile ../../crates/crucible/crucible-store/src/cas/tests.rs;
   fleetStoreProbe = builtins.readFile ../../crates/crucible/crucible-store/src/bin/crucible-fleet-store.rs;
   fleetStorePackage = builtins.readFile ../../pkgs/tools/crucible-fleet-store.nix;
-  rootDefault = builtins.readFile ../../default.nix;
+  rootDefault = builtins.readFile ./_fleet-checks.nix;
   defaultChecks = builtins.readFile ./default.nix;
   gateCiWiring = builtins.readFile ./phase7-crucible-gate-ci-wiring.nix;
   fleetStore = pkgs.crucible-fleet-store;

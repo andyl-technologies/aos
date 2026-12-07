@@ -17,7 +17,6 @@
   qemuPatchSpec = builtins.readFile ../../docs/engineering/crucible/qemu-patch.md;
   defaultChecks = builtins.readFile ./default.nix;
 
-
   inherit (import ./_lib.nix {inherit lib;}) hasInfix failuresFor;
 
   pluginSources = [

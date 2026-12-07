@@ -1,0 +1,5 @@
+{
+  "do": "snapshot-delete",
+  "sandbox": 5,
+  "name": "s1"
+}

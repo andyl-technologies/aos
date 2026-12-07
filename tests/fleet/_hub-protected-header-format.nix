@@ -36,7 +36,13 @@ in ''
     retained $http_x_aos_hybrid_ingress;
   }
   log_format ${name} escape=json
-    '{"version":"${if includeMirror then "5" else if includeManagedCleanup then "4" else "3"}","request_id":"$request_id",'
+    '{"version":"${
+    if includeMirror
+    then "5"
+    else if includeManagedCleanup
+    then "4"
+    else "3"
+  }","request_id":"$request_id",'
     '"origin_request_id":"$http_x_aos_fleet_request_id",'
     '"path_and_query":"${"$"}${name}_target","query_class":"${"$"}${name}_query_class",'
     '"method":"$request_method",'
@@ -52,5 +58,13 @@ in ''
     '"external_oci_source_request_signature":"$http_x_aos_external_oci_source_signature",'
     '"external_oci_source_reply_signature":"$sent_http_x_aos_external_oci_source_signature",'
     '"external_oci_cleanup_request_signature":"$http_x_aos_external_oci_cleanup_signature",'
-    '"external_oci_cleanup_reply_signature":"$sent_http_x_aos_external_oci_cleanup_signature"${if includeManagedCleanup || includeMirror then '',"managed_oci_cleanup_request_signature":"$http_x_aos_managed_oci_cleanup_signature","managed_oci_cleanup_reply_signature":"$sent_http_x_aos_managed_oci_cleanup_signature"'' else ""}${if includeMirror then '',"mirror_guard_request_signature":"$http_x_aos_mirror_guard_signature","mirror_guard_reply_signature":"$sent_http_x_aos_mirror_guard_signature"'' else ""}}';
+    '"external_oci_cleanup_reply_signature":"$sent_http_x_aos_external_oci_cleanup_signature"${
+    if includeManagedCleanup || includeMirror
+    then '',"managed_oci_cleanup_request_signature":"$http_x_aos_managed_oci_cleanup_signature","managed_oci_cleanup_reply_signature":"$sent_http_x_aos_managed_oci_cleanup_signature"''
+    else ""
+  }${
+    if includeMirror
+    then '',"mirror_guard_request_signature":"$http_x_aos_mirror_guard_signature","mirror_guard_reply_signature":"$sent_http_x_aos_mirror_guard_signature"''
+    else ""
+  }}';
 ''

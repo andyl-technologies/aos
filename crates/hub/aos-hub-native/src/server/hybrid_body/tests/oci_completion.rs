@@ -104,7 +104,7 @@ async fn current_registry() -> (Arc<Database>, String) {
                 endpoint_ingress_kind: "layer7".into(),
                 base_path: String::new(),
                 mode: "hub_proxy".into(),
-                access_policy_kind: "public".into(),
+                access_policy_kind: "hub_auth".into(),
                 access_policy_json: policy.into(),
                 access_policy_digest: policy_digest.clone(),
                 access_boundary_id: None,

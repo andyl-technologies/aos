@@ -1,0 +1,5 @@
+{
+  "do": "freeze",
+  "sandbox": 42,
+  "active": true
+}

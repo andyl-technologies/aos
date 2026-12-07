@@ -319,10 +319,20 @@
     };
   });
 
+  # Machine names are exposed as Python globals in test scripts and
+  # interpolated into shell variable names in the interactive launcher, so
+  # every key must be a valid ASCII identifier.
+  validMachineName = name: builtins.match "[A-Za-z_][A-Za-z0-9_]*" name != null;
+
   fleetSpecType = types.submodule {
     options = {
       name = mkOption {type = types.str;};
-      machines = mkOption {type = types.attrsOf fleetMachineType;};
+      machines = mkOption {
+        type = types.addCheck (types.attrsOf fleetMachineType) (
+          machines:
+            machines != {} && builtins.all validMachineName (builtins.attrNames machines)
+        );
+      };
       testScript = mkOption {
         type = types.lines;
         description = ''

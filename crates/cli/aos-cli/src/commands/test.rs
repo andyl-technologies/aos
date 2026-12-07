@@ -518,8 +518,7 @@ fn run_layer(
                 .into());
             }
 
-            printer.error(&format!("Test layer '{label}' FAILED"));
-            Err(err)
+            Err(err.context(format!("Test layer '{label}' FAILED")))
         }
     }
 }

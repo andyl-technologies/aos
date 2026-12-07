@@ -413,13 +413,51 @@ mod tests {
     #[test]
     fn selects_only_the_ready_phase() -> Result<()> {
         let document = CalculationDocument {
-            sha256: vec![CalculationRecord {
-                phase: READY_PHASE.to_owned(),
-                pcr: 11,
-                hash: "a".repeat(64),
-            }],
+            sha256: vec![
+                CalculationRecord {
+                    phase: "enter-initrd".to_owned(),
+                    pcr: 11,
+                    hash: "1".repeat(64),
+                },
+                CalculationRecord {
+                    phase: READY_PHASE.to_owned(),
+                    pcr: 7,
+                    hash: "2".repeat(64),
+                },
+                CalculationRecord {
+                    phase: READY_PHASE.to_owned(),
+                    pcr: 11,
+                    hash: "a".repeat(64),
+                },
+            ],
         };
         assert_eq!(ready_pcr11(&document)?.hex(), "a".repeat(64));
+
+        // Missing or duplicate ready-phase PCR 11 entries are rejected.
+        let missing = CalculationDocument {
+            sha256: vec![CalculationRecord {
+                phase: "enter-initrd".to_owned(),
+                pcr: 11,
+                hash: "1".repeat(64),
+            }],
+        };
+        assert!(ready_pcr11(&missing).is_err());
+
+        let duplicate = CalculationDocument {
+            sha256: vec![
+                CalculationRecord {
+                    phase: READY_PHASE.to_owned(),
+                    pcr: 11,
+                    hash: "a".repeat(64),
+                },
+                CalculationRecord {
+                    phase: READY_PHASE.to_owned(),
+                    pcr: 11,
+                    hash: "b".repeat(64),
+                },
+            ],
+        };
+        assert!(ready_pcr11(&duplicate).is_err());
         Ok(())
     }
 
@@ -432,5 +470,92 @@ mod tests {
             }],
         };
         assert!(validate_policy(&policy).is_err());
+
+        // Empty policy set, multi-PCR policy, duplicate policy digest, and uppercase hex fail.
+        assert!(validate_policy(&PolicyDocument { sha256: Vec::new() }).is_err());
+        assert!(
+            validate_policy(&PolicyDocument {
+                sha256: vec![PolicyRecord {
+                    pcrs: vec![11, 7],
+                    pol: "a".repeat(64),
+                }],
+            })
+            .is_err()
+        );
+        assert!(
+            validate_policy(&PolicyDocument {
+                sha256: vec![
+                    PolicyRecord {
+                        pcrs: vec![11],
+                        pol: "a".repeat(64),
+                    },
+                    PolicyRecord {
+                        pcrs: vec![11],
+                        pol: "a".repeat(64),
+                    },
+                ],
+            })
+            .is_err()
+        );
+        assert!(
+            validate_policy(&PolicyDocument {
+                sha256: vec![PolicyRecord {
+                    pcrs: vec![11],
+                    pol: "A".repeat(64),
+                }],
+            })
+            .is_err()
+        );
+
+        // Distinct valid PCR 11 policies pass.
+        assert!(
+            validate_policy(&PolicyDocument {
+                sha256: vec![
+                    PolicyRecord {
+                        pcrs: vec![11],
+                        pol: "0123456789abcdef".repeat(4),
+                    },
+                    PolicyRecord {
+                        pcrs: vec![11],
+                        pol: "fedcba9876543210".repeat(4),
+                    },
+                ],
+            })
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn decode_hex_32_and_measure_arguments_are_strict() -> Result<()> {
+        let decoded = decode_hex_32(&"0102030405060708".repeat(4))?;
+        assert_eq!(&decoded[..8], &[1, 2, 3, 4, 5, 6, 7, 8]);
+        assert!(decode_hex_32(&"a".repeat(63)).is_err());
+        assert!(decode_hex_32(&"a".repeat(65)).is_err());
+        assert!(decode_hex_32(&"A".repeat(64)).is_err());
+        assert!(decode_hex_32(&"g".repeat(64)).is_err());
+
+        let sections = PcrSections {
+            linux: Path::new("/tmp/vmlinuz"),
+            osrel: Path::new("/tmp/osrel"),
+            cmdline: Path::new("/tmp/cmdline"),
+            initrd: Path::new("/tmp/initrd"),
+            sbat: Path::new("/tmp/sbat"),
+            pcrpkey: Path::new("/tmp/pcrpkey"),
+            uname: Some(Path::new("/tmp/uname")),
+        };
+        let args = measure_arguments(&sections)?;
+        assert_eq!(
+            args,
+            vec![
+                std::ffi::OsString::from("--linux=/tmp/vmlinuz"),
+                std::ffi::OsString::from("--osrel=/tmp/osrel"),
+                std::ffi::OsString::from("--cmdline=/tmp/cmdline"),
+                std::ffi::OsString::from("--initrd=/tmp/initrd"),
+                std::ffi::OsString::from("--sbat=/tmp/sbat"),
+                std::ffi::OsString::from("--pcrpkey=/tmp/pcrpkey"),
+                std::ffi::OsString::from("--uname=/tmp/uname"),
+            ]
+        );
+        Ok(())
     }
 }

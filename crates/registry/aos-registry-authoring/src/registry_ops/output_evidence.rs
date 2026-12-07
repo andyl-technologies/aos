@@ -403,7 +403,7 @@ store_path = "/nix/store/22222222222222222222222222222222-example-tools"
         use super::super::metadata::{build_package_toml, record_named_output};
         use super::super::native_artifacts::publish_native_documents;
         use super::super::test_support::{init_test_transparency_repo, test_provenance_signer};
-        use crate::registry_ops::git::git;
+        use crate::registry_ops::git::{commit_index_unsigned, stage_paths};
 
         let fixture =
             std::env::var("AOS_TEST_SELECTED_OUTPUT_FIXTURE").expect("built fixture root");
@@ -436,12 +436,8 @@ store_path = "/nix/store/22222222222222222222222222222222-example-tools"
         .unwrap();
         let directory = tempfile::TempDir::new().unwrap();
         init_test_transparency_repo(directory.path());
-        git(directory.path(), &["add", "registry.toml", "keys.toml"]).unwrap();
-        git(
-            directory.path(),
-            &["commit", "-m", "Initialize publication fixture"],
-        )
-        .unwrap();
+        stage_paths(directory.path(), &["registry.toml", "keys.toml"]).unwrap();
+        commit_index_unsigned(directory.path(), "Initialize publication fixture").unwrap();
         let catalog_path = directory.path().join("packages/s/selected-handler.toml");
         fs::create_dir_all(catalog_path.parent().unwrap()).unwrap();
         let mut catalog = build_package_toml(
@@ -550,12 +546,12 @@ store_path = "/nix/store/22222222222222222222222222222222-example-tools"
                 binding.trim_start_matches("sha256:")
             );
         }
-        git(
+        stage_paths(
             directory.path(),
-            &["add", "packages", "store", "provenance", "transparency"],
+            &["packages", "store", "provenance", "transparency"],
         )
         .unwrap();
-        super::super::provenance::staged::validate_staged_package_provenance_transparency_log(
+        super::super::provenance::staged::validate_staged_transparency_log(
             directory.path(),
         )
         .unwrap();
@@ -565,30 +561,26 @@ store_path = "/nix/store/22222222222222222222222222222222-example-tools"
         document["versions"][0]["platforms"]["x86_64-linux"]["named_outputs"]["tools"]["attestation"] =
             toml::Value::try_from(platform.attestation()).unwrap();
         fs::write(&catalog_path, toml::to_string_pretty(&document).unwrap()).unwrap();
-        git(directory.path(), &["add", "packages"]).unwrap();
+        stage_paths(directory.path(), &["packages"]).unwrap();
         assert!(
-            super::super::provenance::staged::validate_staged_package_provenance_transparency_log(
+            super::super::provenance::staged::validate_staged_transparency_log(
                 directory.path()
             )
             .is_err()
         );
 
         fs::write(&catalog_path, &original).unwrap();
-        git(directory.path(), &["add", "packages"]).unwrap();
-        git(
-            directory.path(),
-            &["commit", "-m", "Publish exact output evidence"],
-        )
-        .unwrap();
+        stage_paths(directory.path(), &["packages"]).unwrap();
+        commit_index_unsigned(directory.path(), "Publish exact output evidence").unwrap();
         let mut document: toml::Value = toml::from_str(&original).unwrap();
         document["versions"][0]["platforms"]["x86_64-linux"]["named_outputs"]["tools"]
             .as_table_mut()
             .unwrap()
             .remove("attestation");
         fs::write(&catalog_path, toml::to_string_pretty(&document).unwrap()).unwrap();
-        git(directory.path(), &["add", "packages"]).unwrap();
+        stage_paths(directory.path(), &["packages"]).unwrap();
         assert!(
-            super::super::provenance::staged::validate_staged_package_provenance_transparency_log(
+            super::super::provenance::staged::validate_staged_transparency_log(
                 directory.path()
             )
             .is_err()

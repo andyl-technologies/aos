@@ -25,62 +25,31 @@
     else "--timeout-multiplier=10";
 in
   mkDerivation {
-    platformSupport = {
-      build = [{abi = ["gnu"]; os = ["linux"];}];
-      host = [{abi = ["gnu"]; cpu = ["x86_64" "aarch64"]; os = ["linux"];} {abi = ["darwin"]; cpu = ["x86_64" "aarch64"]; os = ["darwin"];}];
-      target = [{abi = ["gnu"]; cpu = ["x86_64" "aarch64"]; os = ["linux"];} {abi = ["darwin"]; cpu = ["x86_64" "aarch64"]; os = ["darwin"];}];
-      role = "public-package";
-    };
+    platformSupport = lib.packagePlatform.presets.linuxAndDarwinToolchain;
     pname = "python3-dbus";
-    smokeTest = lib.qualification.commandProbe {
-      "primary" = {
-        "artifacts" = [];
-        "expected" = "The signature contains one complete array type and round-trips unchanged.";
-        "files" = {
+    smokeTest = lib.qualification.singleCommandProbe {
+      primary = {
+        input = "The D-Bus signature a{sv} for a string-to-variant dictionary.";
+        operation = "Parse and iterate the signature through dbus.Signature.";
+        expected = "The signature contains one complete array type and round-trips unchanged.";
+        argv = ["@python@" "probe.py"];
+        files = {
           "probe.py" = "import glob\nimport sys\n\nlocations = glob.glob(\"@out@/lib/python*/site-packages\")\nif len(locations) != 1:\n    raise RuntimeError(\"package does not expose one site-packages directory\")\nsys.path.insert(0, locations[0])\n\nimport dbus\nsignature = dbus.Signature(\"a{sv}\")\nassert str(signature) == \"a{sv}\"\nassert len(list(signature)) == 1\n\nprint(\"python3-dbus primary passed\")\n";
         };
-        "input" = "The D-Bus signature a{sv} for a string-to-variant dictionary.";
-        "operation" = "Parse and iterate the signature through dbus.Signature.";
-        "steps" = [
-          {
-            "argv" = [
-              "@python@"
-              "probe.py"
-            ];
-            "exit_code" = 0;
-            "stderr" = {
-              "exact" = "";
-            };
-            "stdout" = {
-              "exact" = "python3-dbus primary passed\n";
-            };
-          }
-        ];
+        stdout = "python3-dbus primary passed\n";
+        stderr = "";
       };
-      "badInput" = {
-        "artifacts" = [];
-        "expected" = "dbus-python raises ValueError.";
-        "files" = {
+      badInput = {
+        input = "A D-Bus array signature with no element type.";
+        operation = "Parse the incomplete signature through dbus.Signature.";
+        expected = "dbus-python raises ValueError.";
+        argv = ["@python@" "probe.py"];
+        files = {
           "probe.py" = "import glob\nimport sys\n\nlocations = glob.glob(\"@out@/lib/python*/site-packages\")\nif len(locations) != 1:\n    raise RuntimeError(\"package does not expose one site-packages directory\")\nsys.path.insert(0, locations[0])\n\nimport dbus\ntry:\n    dbus.Signature(\"a\")\nexcept ValueError:\n    pass\nelse:\n    raise RuntimeError(\"dbus-python accepted an incomplete signature\")\n\nprint(\"python3-dbus rejected invalid input\", file=sys.stderr)\nraise SystemExit(7)\n";
         };
-        "input" = "A D-Bus array signature with no element type.";
-        "operation" = "Parse the incomplete signature through dbus.Signature.";
-        "steps" = [
-          {
-            "argv" = [
-              "@python@"
-              "probe.py"
-            ];
-            "exit_code" = 7;
-            "observes_rejection" = true;
-            "stderr" = {
-              "exact" = "python3-dbus rejected invalid input\n";
-            };
-            "stdout" = {
-              "exact" = "";
-            };
-          }
-        ];
+        exitCode = 7;
+        stdout = "";
+        stderr = "python3-dbus rejected invalid input\n";
       };
     };
 

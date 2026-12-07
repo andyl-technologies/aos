@@ -1,5 +1,6 @@
 ##! X11 transport interface headers
 {
+  lib,
   mkDerivation,
   fetchurl,
   gnumake,
@@ -9,17 +10,7 @@
 in
   mkDerivation {
     # The installed transport sources and pkg-config metadata contain no host machine code.
-    platformSupport = {
-      build = [
-        {
-          abi = ["gnu"];
-          os = ["linux"];
-        }
-      ];
-      host = [];
-      target = [];
-      role = "public-package";
-    };
+    platformSupport = lib.packagePlatform.presets.anyHostPublic;
 
     pname = "xtrans";
     inherit version;

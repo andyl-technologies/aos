@@ -39,9 +39,9 @@ use aos_deployment_format::admission::{AdmissionCatalog, AdmittedRoot};
 pub use bootstrap::{
     RecoveredPublication, SourceAuthorization, apply_with_sources, recover_profile_publication,
 };
-pub use evaluate::evaluate_input;
+pub use evaluate::{RetainedDeclarations, evaluate_input, retained_declarations};
 pub(crate) use evaluate::{
-    os_requirements, retained_declarations, validate_target_os, validated_declarations,
+    os_requirements, validate_target_os, validated_declarations,
 };
 
 #[derive(clap::Args)]
@@ -67,7 +67,7 @@ pub struct NativeDeploymentArgs {
 }
 
 impl NativeDeploymentArgs {
-    pub(crate) fn command(&self) -> Result<NativeDeploymentCommand> {
+    pub fn command(&self) -> Result<NativeDeploymentCommand> {
         Ok(NativeDeploymentCommand {
             input: self.input.clone(),
             state_directory: self.state_directory.clone(),
@@ -105,7 +105,7 @@ use aos_deployment_format::input::EvaluationInput;
 /// # Errors
 /// Returns an error for invalid transport aliases, inaccessible documents,
 /// missing descriptor retention, or mismatched scope and package selection.
-pub(crate) fn read_retained_evaluation_in(
+pub fn read_retained_evaluation_in(
     path: &Path,
     desired: &Deployment,
     nix_store: &Path,
@@ -726,7 +726,7 @@ pub fn apply(command: &NativeDeploymentCommand, cancellation: &CancellationToken
 // The boot consumer validates retained source authority before entering this
 // shared apply path. Admission and evaluated desired content are still checked;
 // the recovery identity is compared with the current publication under its lock.
-pub(crate) fn apply_after_recovery(
+pub fn apply_after_recovery(
     command: &NativeDeploymentCommand,
     cancellation: &CancellationToken,
     recovered: &RecoveredPublication,
@@ -1048,7 +1048,7 @@ fn check_root(root: &str) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn read_regular_document(path: &Path) -> Result<Vec<u8>> {
+pub fn read_regular_document(path: &Path) -> Result<Vec<u8>> {
     if path.starts_with("/nix/store") {
         let executable = crate::install::native::packaged_path("AOS_NIX_STORE")?;
         return read_immutable_document_in(path, &executable, &CancellationToken::default());

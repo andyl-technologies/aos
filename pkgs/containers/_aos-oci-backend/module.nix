@@ -41,7 +41,8 @@
         runtimeConfiguration = args.runtimeConfiguration or [];
         evaluationInput = args.evaluationInput or null;
         osRelease =
-          args.osRelease or (
+          args.osRelease
+          or (
             if config.aos ? system
             then {inherit (config.aos.system) name version;}
             else null
@@ -70,12 +71,14 @@
           (import ./hub-definition.nix {
             inherit (args) pkgs;
             aosSystem = args.pkgs.stdenv.hostPlatform.system;
-          }).config;
+          })
+          .config;
         aos-hub-bootstrap =
           (import ./hub-bootstrap-definition.nix {
             inherit (args) pkgs;
             aosSystem = args.pkgs.stdenv.hostPlatform.system;
-          }).config;
+          })
+          .config;
       };
 
     buildContainer = args:

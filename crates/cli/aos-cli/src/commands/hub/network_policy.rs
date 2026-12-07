@@ -100,7 +100,7 @@ pub(super) async fn network_policy(printer: &Printer, command: &HubNetworkPolicy
             .await
         }
         HubNetworkPolicyCmd::Add { command } => match command {
-            HubNetworkPolicyAddCmd::Plan {
+            HubNetworkPolicyAddCmd::Plan(crate::cli::HubNetworkPolicyAddPlanArgs {
                 request,
                 name,
                 stable_id,
@@ -114,7 +114,7 @@ pub(super) async fn network_policy(printer: &Printer, command: &HubNetworkPolicy
                 protected_transport,
                 probe_location,
                 if_version,
-            } => {
+            }) => {
                 match kind.as_str() {
                     "vpn" | "vpc" | "tunnel" if allowlist_id.is_some() || listener_id.is_some() => {
                         anyhow::bail!(
@@ -242,7 +242,7 @@ pub(super) async fn network_policy(printer: &Printer, command: &HubNetworkPolicy
             }
         },
         HubNetworkPolicyCmd::Revise { command } => match command {
-            HubNetworkPolicyReviseCmd::Plan {
+            HubNetworkPolicyReviseCmd::Plan(crate::cli::HubNetworkPolicyRevisePlanArgs {
                 request,
                 boundary,
                 protected_transport,
@@ -258,7 +258,7 @@ pub(super) async fn network_policy(printer: &Printer, command: &HubNetworkPolicy
                 probe_location,
                 clear_probe_location,
                 if_version,
-            } => {
+            }) => {
                 if protected_transport.is_none()
                     && trusted_ingress.is_none()
                     && !clear_client_sans
@@ -405,13 +405,13 @@ pub(super) async fn network_policy(printer: &Printer, command: &HubNetworkPolicy
             }
         },
         HubNetworkPolicyCmd::Grant { command } => match command {
-            HubNetworkPolicyGrantCmd::Plan {
+            HubNetworkPolicyGrantCmd::Plan(crate::cli::HubNetworkPolicyGrantPlanArgs {
                 request,
                 boundary,
                 consumer_scope,
                 if_version,
                 pin_resolution_file,
-            } => {
+            }) => {
                 plan_consumer_scope_mutation(
                     printer,
                     request,
@@ -435,13 +435,13 @@ pub(super) async fn network_policy(printer: &Printer, command: &HubNetworkPolicy
             }
         },
         HubNetworkPolicyCmd::Revoke { command } => match command {
-            HubNetworkPolicyRevokeCmd::Plan {
+            HubNetworkPolicyRevokeCmd::Plan(crate::cli::HubNetworkPolicyRevokePlanArgs {
                 request,
                 boundary,
                 consumer_scope,
                 if_version,
                 pin_resolution_file,
-            } => {
+            }) => {
                 plan_consumer_scope_mutation(
                     printer,
                     request,
@@ -468,11 +468,11 @@ pub(super) async fn network_policy(printer: &Printer, command: &HubNetworkPolicy
             network_policy_revision(printer, command).await
         }
         HubNetworkPolicyCmd::Remove { command } => match command {
-            HubNetworkPolicyRemoveCmd::Plan {
+            HubNetworkPolicyRemoveCmd::Plan(crate::cli::HubNetworkPolicyRemovePlanArgs {
                 request,
                 boundary,
                 if_version,
-            } => {
+            }) => {
                 plan_delete_topology_resource(
                     printer,
                     request,
@@ -536,14 +536,14 @@ async fn network_policy_revision(
             .await
         }
         HubNetworkPolicyRevisionCmd::Activate { command } => match command {
-            HubNetworkPolicyRevisionActivateCmd::Plan {
+            HubNetworkPolicyRevisionActivateCmd::Plan(crate::cli::HubNetworkPolicyRevisionActivatePlanArgs {
                 request,
                 boundary_revision,
                 mode,
                 default_for_new_plans,
                 if_version,
                 pin_resolution_file,
-            } => {
+            }) => {
                 plan_boundary_lifecycle_mutation(
                     printer,
                     request,
@@ -566,12 +566,12 @@ async fn network_policy_revision(
             }
         },
         HubNetworkPolicyRevisionCmd::Retire { command } => match command {
-            HubNetworkPolicyRevisionRetireCmd::Plan {
+            HubNetworkPolicyRevisionRetireCmd::Plan(crate::cli::HubNetworkPolicyRevisionRetirePlanArgs {
                 request,
                 boundary_revision,
                 if_version,
                 pin_resolution_file,
-            } => {
+            }) => {
                 plan_boundary_lifecycle_mutation(
                     printer,
                     request,

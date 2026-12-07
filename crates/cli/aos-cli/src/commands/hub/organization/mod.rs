@@ -78,12 +78,12 @@ pub(in crate::commands::hub) async fn org(printer: &Printer, command: &HubOrgCmd
             .await
         }
         HubOrgCmd::Create { command } => match command {
-            HubOrgCreateCmd::Plan {
+            HubOrgCreateCmd::Plan(crate::cli::HubOrgCreatePlanArgs {
                 request,
                 slug,
                 display_name,
                 if_version,
-            } => {
+            }) => {
                 let client =
                     hub_client(&request.access.hub, request.access.token.as_deref()).await?;
                 topology_plan(
@@ -113,12 +113,12 @@ pub(in crate::commands::hub) async fn org(printer: &Printer, command: &HubOrgCmd
             }
         },
         HubOrgCmd::Update { command } => match command {
-            HubOrgUpdateCmd::Plan {
+            HubOrgUpdateCmd::Plan(crate::cli::HubOrgUpdatePlanArgs {
                 request,
                 org,
                 display_name,
                 if_version,
-            } => {
+            }) => {
                 anyhow::ensure!(
                     !if_version.is_empty(),
                     "organization update requires a non-empty --if-version"
@@ -152,11 +152,11 @@ pub(in crate::commands::hub) async fn org(printer: &Printer, command: &HubOrgCmd
             }
         },
         HubOrgCmd::Delete { command } => match command {
-            HubOrgDeleteCmd::Plan {
+            HubOrgDeleteCmd::Plan(crate::cli::HubOrgDeletePlanArgs {
                 request,
                 org,
                 if_version,
-            } => {
+            }) => {
                 anyhow::ensure!(
                     !if_version.is_empty(),
                     "organization deletion requires a non-empty --if-version"

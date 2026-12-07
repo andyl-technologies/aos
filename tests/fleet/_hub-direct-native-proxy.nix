@@ -32,7 +32,11 @@ in ''
       '"response_body_file":"${observationRoot}/response-bodies/$request_id",'
       '"method":"$request_method","response_content_type":"$sent_http_content_type",'
       '"request_transfer_encoding":"$http_transfer_encoding",'
-      '"response_content_encoding":"$sent_http_content_encoding"${if includeOriginalCorrelation then '',"completed_unix_seconds":"$msec","origin_request_id":"$http_x_aos_fleet_request_id","caller":"$remote_addr","request_completion":"$request_completion","upstream_response_bytes":"$upstream_response_length"'' else ""}}';
+      '"response_content_encoding":"$sent_http_content_encoding"${
+    if includeOriginalCorrelation
+    then '',"completed_unix_seconds":"$msec","origin_request_id":"$http_x_aos_fleet_request_id","caller":"$remote_addr","request_completion":"$request_completion","upstream_response_bytes":"$upstream_response_length"''
+    else ""
+  }}';
     access_log ${observationRoot}/requests.jsonl native_control;
     access_log ${observationRoot}/protected-headers.jsonl native_protected_headers;
     # Private body files let the observer classify actual bytes and match the
@@ -65,25 +69,29 @@ in ''
         proxy_buffering on;
       }
     }
-    ${if includeIssuer then ''
-    # The issuer stays a separate Native process. Observe its bounded grants
-    # at the VM boundary as well as the Hub's ordinary metadata controls.
-    server {
-      listen 8443 ssl;
-      server_name localhost;
-      ssl_certificate ${serverCertificate}/value;
-      ssl_certificate_key ${serverPrivateKey}/value;
-      client_max_body_size 256k;
-      location / {
-        proxy_pass https://127.0.0.1:8444;
-        proxy_ssl_server_name on;
-        proxy_ssl_name localhost;
-        proxy_set_header Host $http_host;
-        proxy_http_version 1.1;
-        proxy_request_buffering on;
-        proxy_buffering on;
+    ${
+    if includeIssuer
+    then ''
+      # The issuer stays a separate Native process. Observe its bounded grants
+      # at the VM boundary as well as the Hub's ordinary metadata controls.
+      server {
+        listen 8443 ssl;
+        server_name localhost;
+        ssl_certificate ${serverCertificate}/value;
+        ssl_certificate_key ${serverPrivateKey}/value;
+        client_max_body_size 256k;
+        location / {
+          proxy_pass https://127.0.0.1:8444;
+          proxy_ssl_server_name on;
+          proxy_ssl_name localhost;
+          proxy_set_header Host $http_host;
+          proxy_http_version 1.1;
+          proxy_request_buffering on;
+          proxy_buffering on;
+        }
       }
-    }
-    '' else ""}
+    ''
+    else ""
+  }
   }
 ''

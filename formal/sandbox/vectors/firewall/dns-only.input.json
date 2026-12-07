@@ -1,0 +1,60 @@
+{
+  "id": 42,
+  "address": "10.207.0.5",
+  "gateway": "10.207.0.1",
+  "subnet": "10.207.0.0/24",
+  "peers": [],
+  "network": {
+    "dns": true
+  },
+  "packets": [
+    {
+      "source": "10.207.0.5",
+      "dest": "10.207.0.1",
+      "transport": "udp",
+      "port": 53,
+      "route": "host",
+      "established": false
+    },
+    {
+      "source": "10.207.0.5",
+      "dest": "10.207.0.1",
+      "transport": "tcp",
+      "port": 53,
+      "route": "host",
+      "established": false
+    },
+    {
+      "source": "10.207.0.5",
+      "dest": "10.207.0.1",
+      "transport": "tcp",
+      "port": 22,
+      "route": "host",
+      "established": false
+    },
+    {
+      "source": "10.207.0.5",
+      "dest": "10.207.0.1",
+      "transport": "other",
+      "port": 53,
+      "route": "host",
+      "established": false
+    },
+    {
+      "source": "10.207.0.5",
+      "dest": "10.207.0.9",
+      "transport": "udp",
+      "port": 53,
+      "route": "host",
+      "established": false
+    },
+    {
+      "source": "10.207.0.5",
+      "dest": "8.8.8.8",
+      "transport": "udp",
+      "port": 53,
+      "route": "external",
+      "established": false
+    }
+  ]
+}

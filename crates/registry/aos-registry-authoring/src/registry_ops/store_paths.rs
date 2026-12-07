@@ -3,8 +3,7 @@
 use anyhow::{Context, Result, bail};
 use aos_cli_ui::output::Printer;
 use aos_nix::configure_aos_nix_store;
-use aos_registry_client::registry::store;
-use aos_registry_client::registry::store::{DepEdge, NarBytes, Realisation, UpsertOutcome};
+use crate::registry::store::{self, DepEdge, NarBytes, Realisation, UpsertOutcome};
 use aos_registry_format::consumer::{package_name_bucket, validate_platform_name};
 use aos_registry_format::platform::native_platform;
 use serde_json::Value;

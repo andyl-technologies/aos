@@ -4,21 +4,7 @@
   aosPkg,
 }: let
   fixtures = import ../fixtures.nix {inherit pkgs aosPkg;};
-  nixRuntimeDeps = [
-    pkgs.nix
-    pkgs.brotli
-    pkgs.curl
-    pkgs.openssl
-    pkgs.sqlite
-    pkgs.boost
-    pkgs.editline
-    pkgs.libsodium
-    pkgs.libarchive
-    pkgs.gc
-    pkgs.lowdown
-    pkgs.bzip2
-    pkgs.zlib
-  ];
+  inherit (fixtures) nixRuntimeDeps nixLibPath setupNixEnv;
   realLifecycleDeps =
     fixtures.commonDeps
     ++ nixRuntimeDeps
@@ -36,27 +22,7 @@
     version,
     program ? pname,
   }:
-    pkgs.mkDerivation {
-      inherit pname version;
-      src = null;
-      buildDeps = [
-        pkgs.coreutils
-        pkgs.bash
-      ];
-      phases = [
-        {
-          name = "build";
-          script = ''
-            mkdir -p "$out/bin"
-            printf '%s\n' \
-              '#!${pkgs.bash}/bin/bash' \
-              "printf '${pname} ${version}\\n'" \
-              > "$out/bin/${program}"
-            chmod +x "$out/bin/${program}"
-          '';
-        }
-      ];
-    };
+    fixtures.mkDummyPkg {inherit pname version program;};
   idempotentTool = mkProfileTool {
     pname = "idempkg";
     version = "1.0.0";
@@ -436,58 +402,19 @@
       installDepTool
       installWithDepsTool
     ];
-  nixLibPath = builtins.concatStringsSep ":" (map (pkg: "${pkg}/lib") nixRuntimeDeps);
-  setupNixEnv = ''
-    export NIX_REMOTE=""
-    export NIX_CONF_DIR=/tmp/nix-conf
-    export LD_LIBRARY_PATH="${nixLibPath}''${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-    mkdir -p "$NIX_CONF_DIR" /nix/var/nix/db /nix/var/nix/gcroots
-    cat > "$NIX_CONF_DIR/nix.conf" << 'NIXCONF'
-    experimental-features = nix-command
-    sandbox = false
-    NIXCONF
-    nix-store --init || true
-    nix-store --load-db < /usr/lib/aos/nix-registration
-  '';
-  setupAltNixEnv = ''
-    export AOS_ROOT=/tmp/aos-alt-root
-    export AOS_NIX_STORE_DIR=/nix/store
-    export AOS_NIX_STATE_DIR=/tmp/apm-alt-nix-state/var/nix
-    export NIX_REMOTE=""
-    export NIX_CONF_DIR=/tmp/nix-conf
-    export LD_LIBRARY_PATH="${nixLibPath}''${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-    rm -rf /nix/var/nix
-    mkdir -p "$NIX_CONF_DIR" "$AOS_NIX_STATE_DIR/db" "$AOS_NIX_STATE_DIR/gcroots"
-    cat > "$NIX_CONF_DIR/nix.conf" << 'NIXCONF'
-    experimental-features = nix-command
-    sandbox = false
-    substituters =
-    NIXCONF
-    NIX_STORE_DIR=/nix/store NIX_STATE_DIR="$AOS_NIX_STATE_DIR" \
-      nix-store --init || true
-    NIX_STORE_DIR=/nix/store NIX_STATE_DIR="$AOS_NIX_STATE_DIR" \
-      nix-store --load-db < /usr/lib/aos/nix-registration
-    alt_nix_store() {
-      NIX_STORE_DIR=/nix/store NIX_STATE_DIR="$AOS_NIX_STATE_DIR" nix-store "$@"
-    }
-  '';
-  setupEmptyAltNixGcEnv = ''
-    export AOS_ROOT=/tmp/aos-gc-alt-root
-    export AOS_NIX_STORE_DIR=/tmp/apm-gc-alt-store
-    export AOS_NIX_STATE_DIR=/tmp/apm-gc-alt-nix-state/var/nix
-    export NIX_REMOTE=""
-    export NIX_CONF_DIR=/tmp/nix-conf
-    export LD_LIBRARY_PATH="${nixLibPath}''${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-    rm -rf /nix/var/nix
-    mkdir -p "$NIX_CONF_DIR" "$AOS_NIX_STORE_DIR" "$AOS_NIX_STATE_DIR/db" "$AOS_NIX_STATE_DIR/gcroots"
-    cat > "$NIX_CONF_DIR/nix.conf" << 'NIXCONF'
-    experimental-features = nix-command
-    sandbox = false
-    substituters =
-    NIXCONF
-    NIX_STORE_DIR="$AOS_NIX_STORE_DIR" NIX_STATE_DIR="$AOS_NIX_STATE_DIR" \
-      nix-store --init || true
-  '';
+  setupAltNixEnv =
+    fixtures.mkSetupAltNixEnv {}
+    + ''
+      alt_nix_store() {
+        NIX_STORE_DIR=/nix/store NIX_STATE_DIR="$AOS_NIX_STATE_DIR" nix-store "$@"
+      }
+    '';
+  setupEmptyAltNixGcEnv = fixtures.mkSetupAltNixEnv {
+    aosRoot = "/tmp/aos-gc-alt-root";
+    storeDir = "/tmp/apm-gc-alt-store";
+    stateDir = "/tmp/apm-gc-alt-nix-state/var/nix";
+    loadRegistration = false;
+  };
 in {
   inherit
     fixtures

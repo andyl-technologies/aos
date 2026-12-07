@@ -8,6 +8,7 @@
 //! `completions`) take only what they need.
 
 pub mod ability;
+pub(crate) mod auth;
 pub mod build;
 pub mod cache;
 pub mod completions;
@@ -16,9 +17,7 @@ pub mod fmt;
 pub mod gc;
 pub mod graph;
 pub mod hub;
-pub(crate) mod hub_auth;
 pub(crate) mod hub_container;
-pub mod hub_cutover_verify;
 pub mod image;
 pub(crate) mod input;
 pub mod lint;

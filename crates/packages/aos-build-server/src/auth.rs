@@ -309,68 +309,32 @@ pub async fn oauth2_token_handler(
     State(state): State<Arc<AppState>>,
     parts: axum::http::Request<axum::body::Body>,
 ) -> Response {
-    let auth_header = match parts
+    let Some(auth_header) = parts
         .headers()
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
-    {
-        Some(h) => h.to_string(),
-        None => {
-            return (StatusCode::UNAUTHORIZED, "missing Authorization header").into_response();
-        }
+    else {
+        return (StatusCode::UNAUTHORIZED, "missing Authorization header").into_response();
     };
 
-    let secret = match auth_header.strip_prefix("Bearer ") {
-        Some(s) => s,
-        None => {
-            return (
-                StatusCode::UNAUTHORIZED,
-                "Authorization header must start with Bearer",
-            )
-                .into_response();
-        }
+    let Some(secret) = auth_header.strip_prefix("Bearer ") else {
+        return (
+            StatusCode::UNAUTHORIZED,
+            "Authorization header must start with Bearer",
+        )
+            .into_response();
     };
 
-    // Validate the provisioning secret against the token store.
-    let token_record = match state.tokens.validate_token(secret) {
-        Ok(Some(record)) => record,
-        Ok(None) => {
-            tracing::warn!("oauth2 token exchange failed: invalid provisioning secret");
-            return (StatusCode::UNAUTHORIZED, "invalid provisioning secret").into_response();
-        }
-        Err(e) => {
-            tracing::error!(error = %e, "oauth2 token validation error");
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                format!("token validation error: {e}"),
-            )
-                .into_response();
-        }
+    let issued = match crate::ops::exchange_provisioning_token(&state, secret) {
+        Ok(issued) => issued,
+        Err(error) => return error.into_rest_response(),
     };
-
-    let ttl = state.config.oauth2.access_token_ttl;
-
-    let access_token = match create_access_token(&state.jwt_secret, &token_record, ttl) {
-        Ok(t) => t,
-        Err(e) => {
-            tracing::error!(error = %e, token_id = %token_record.id, "oauth2 token creation error");
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                format!("token creation error: {e}"),
-            )
-                .into_response();
-        }
-    };
-
-    tracing::info!(token_id = %token_record.id, ttl, "access token issued");
-
-    let scope = token_record.permissions.join(" "); // Vec from token store
 
     Json(TokenResponse {
-        access_token,
-        token_type: "Bearer".to_string(),
-        expires_in: ttl,
-        scope,
+        access_token: issued.access_token,
+        token_type: issued.token_type.to_string(),
+        expires_in: issued.expires_in,
+        scope: issued.scope,
     })
     .into_response()
 }

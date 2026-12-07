@@ -241,19 +241,54 @@ pub fn compute_retry_delay(config: &RetryConfig, attempt: u32) -> Duration {
 
 /// Exponential backoff: `initial_delay * backoff_factor^attempt`,
 /// clamped to `max_delay`, optionally jittered over `0..=delay`.
+///
+/// Uses checked/clamped arithmetic so extreme `attempt` counts or non-finite /
+/// non-positive `backoff_factor` values never panic in [`Duration`].
 #[allow(clippy::disallowed_methods)]
 fn compute_delay(config: &RetryConfig, attempt: u32) -> Duration {
-    let base = config.initial_delay.as_secs_f64() * config.backoff_factor.powi(attempt as i32);
-    let clamped = base.min(config.max_delay.as_secs_f64());
+    let max_nanos = config.max_delay.as_nanos();
+    let initial_nanos = config.initial_delay.as_nanos().min(max_nanos);
 
-    let delay_secs = if config.jitter {
-        let mut rng = rand::rng();
-        rng.random_range(0.0..=clamped)
+    let clamped_nanos: u128 = if max_nanos == 0 || initial_nanos == 0 {
+        0
+    } else if !config.backoff_factor.is_finite() || config.backoff_factor <= 0.0 {
+        initial_nanos
+    } else if config.backoff_factor <= 1.0 {
+        let factor = config.backoff_factor.powi(i32::try_from(attempt).unwrap_or(i32::MAX));
+        let scaled = (initial_nanos as f64) * factor;
+        if scaled.is_finite() && scaled >= 0.0 {
+            (scaled as u128).min(max_nanos)
+        } else {
+            initial_nanos
+        }
     } else {
-        clamped
+        // Multiply step-by-step with clamping to max_nanos so overflow never occurs.
+        let mut current = initial_nanos as f64;
+        let max_f64 = max_nanos as f64;
+        for _ in 0..attempt {
+            current *= config.backoff_factor;
+            if !current.is_finite() || current >= max_f64 {
+                current = max_f64;
+                break;
+            }
+        }
+        if current.is_finite() && current >= 0.0 {
+            (current as u128).min(max_nanos)
+        } else {
+            max_nanos
+        }
     };
 
-    Duration::from_secs_f64(delay_secs)
+    let delay_nanos = if config.jitter && clamped_nanos > 0 {
+        let mut rng = rand::rng();
+        rng.random_range(0..=clamped_nanos)
+    } else {
+        clamped_nanos
+    };
+
+    let secs = u64::try_from(delay_nanos / 1_000_000_000).unwrap_or(u64::MAX);
+    let subsec_nanos = (delay_nanos % 1_000_000_000) as u32;
+    Duration::new(secs, subsec_nanos)
 }
 
 #[cfg(test)]
@@ -307,6 +342,34 @@ mod tests {
     fn test_classify_with_status() {
         let err = anyhow::anyhow!("not found");
         assert_eq!(classify_error(Some(404), &err), ErrorClass::Permanent);
+    }
+
+    #[test]
+    fn compute_delay_handles_extreme_attempts_and_non_finite_factors() {
+        let cfg = RetryConfig {
+            max_attempts: 5,
+            initial_delay: Duration::from_secs(1),
+            max_delay: Duration::from_secs(30),
+            backoff_factor: 2.0,
+            jitter: false,
+        };
+        assert_eq!(compute_delay(&cfg, 0), Duration::from_secs(1));
+        assert_eq!(compute_delay(&cfg, 2), Duration::from_secs(4));
+        assert_eq!(compute_delay(&cfg, u32::MAX), Duration::from_secs(30));
+
+        let nan_cfg = RetryConfig {
+            backoff_factor: f64::NAN,
+            jitter: true,
+            ..cfg.clone()
+        };
+        assert!(compute_delay(&nan_cfg, 5) <= Duration::from_secs(30));
+
+        let neg_cfg = RetryConfig {
+            backoff_factor: -5.0,
+            jitter: false,
+            ..cfg
+        };
+        assert_eq!(compute_delay(&neg_cfg, 3), Duration::from_secs(1));
     }
 
     #[test]

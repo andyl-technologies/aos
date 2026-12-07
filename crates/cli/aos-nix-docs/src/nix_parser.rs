@@ -253,11 +253,10 @@ fn extract_binding_name(line: &str) -> Option<String> {
 /// Checks if a string is a valid Nix identifier
 /// (`[a-zA-Z_][a-zA-Z0-9_'-]*`).
 fn is_valid_nix_identifier(s: &str) -> bool {
-    if s.is_empty() {
-        return false;
-    }
     let mut chars = s.chars();
-    let first = chars.next().unwrap();
+    let Some(first) = chars.next() else {
+        return false;
+    };
     if !first.is_ascii_alphabetic() && first != '_' {
         return false;
     }
@@ -296,9 +295,11 @@ fn parse_doc_sections(raw: &str) -> ParsedSections {
             in_fence = !in_fence;
         }
 
-        if !in_fence && line.starts_with("# ") {
+        if !in_fence
+            && let Some(raw_heading) = line.strip_prefix("# ")
+        {
             // Save previous section.
-            let heading_text = line.strip_prefix("# ").unwrap().trim().to_string();
+            let heading_text = raw_heading.trim().to_string();
             if let Some(prev) = current_heading.take() {
                 sections.push((prev, current_body.trim().to_string()));
             } else if !current_body.trim().is_empty() {

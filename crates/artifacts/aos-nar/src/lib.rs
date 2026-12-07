@@ -21,6 +21,7 @@ pub mod cache;
 pub mod export;
 pub mod info;
 pub mod pack;
+pub mod wire;
 
 /// Verifies content and extracts authenticated regular-file archives.
 #[cfg(feature = "compression")]

@@ -65,7 +65,7 @@ async fn backend(origin: &str) -> (HttpBackend, Arc<TransferEngine>) {
     let backend = HttpBackend::new(&format!("{origin}/default"), &auth, engine.clone())
         .await
         .unwrap();
-    backend.is_hub.store(true, Ordering::Relaxed);
+    backend.promote_to_hub();
     (backend, engine)
 }
 
@@ -102,19 +102,30 @@ async fn unsupported_direct_policy_preserves_reads_but_refuses_upload_dispatch()
         TransferRequest::get(&format!("{origin}/default/nar/object")),
         TransferRequest::head(&format!("{origin}/default/nar/object")),
     ] {
-        let request = backend.add_headers(request).await.unwrap();
-        let admitted = backend.guard_unsupported_hub_upload(request).await.unwrap();
+        let request = backend.transport.add_headers(request).await.unwrap();
+        let admitted = backend
+            .transport
+            .guard_unsupported_hub_upload(request)
+            .await
+            .unwrap();
         let response = engine.execute(admitted).await.unwrap();
         assert_eq!(response.status, 200);
     }
     let request = backend
+        .transport
         .add_headers(TransferRequest::put(
             &format!("{origin}/default/nar/object"),
             b"never-dispatched-upload-canary".to_vec(),
         ))
         .await
         .unwrap();
-    assert!(backend.guard_unsupported_hub_upload(request).await.is_err());
+    assert!(
+        backend
+            .transport
+            .guard_unsupported_hub_upload(request)
+            .await
+            .is_err()
+    );
 
     worker.join().unwrap();
     let requests = receive.into_iter().collect::<Vec<_>>();
@@ -155,7 +166,7 @@ async fn real_elapsed_original_provider_renewal_reproves_legacy_tuple_before_bod
         (200, vec![]),
     ]);
     let (mut backend, engine) = backend(&origin).await;
-    backend.direct_options.authentication = Some(Arc::new(ExpiringAuthentication {
+    backend.transport.direct_options.authentication = Some(Arc::new(ExpiringAuthentication {
         started: std::time::Instant::now(),
     }));
     assert!(backend.discover_direct(32, 0).await.unwrap().is_none());
@@ -215,7 +226,7 @@ async fn changed_legacy_tuple_modern_pin_or_direct_policy_refuses_new_bearer_bef
         )
         .await
         .unwrap();
-        backend.is_hub.store(true, Ordering::Relaxed);
+        backend.promote_to_hub();
         engine.auth().set(
             "127.0.0.1",
             Credential::Bearer {
@@ -258,7 +269,7 @@ async fn old_server_without_getcaps_preserves_legacy_and_sends_only_the_proved_b
         },
     );
     assert!(
-        matches!(engine.auth().get(&origin), Some(Credential::Bearer { token, .. }) if token == "private-actor-b")
+        matches!(engine.auth().get(&origin), Some(Credential::Bearer { ref token, .. }) if token == "private-actor-b")
     );
     assert!(backend.discover_direct(32, 0).await.unwrap().is_none());
     engine.auth().set(
@@ -310,7 +321,7 @@ async fn direct_required_unready_target_sends_zero_legacy_file_bodies() {
             .iter()
             .all(|request| !request.contains("private-cache-body") && !request.starts_with("PUT "))
     );
-    assert!(backend.legacy_direct_bearer.get().is_none());
+    assert!(backend.transport.legacy_direct_bearer.get().is_none());
 }
 
 #[tokio::test]
@@ -381,7 +392,7 @@ async fn changed_actor_target_reply_never_adopts_legacy_or_sends_cache_bytes() {
             .iter()
             .all(|request| !request.contains("private-cache-body") && !request.starts_with("PUT "))
     );
-    assert!(backend.legacy_direct_bearer.get().is_none());
+    assert!(backend.transport.legacy_direct_bearer.get().is_none());
 }
 
 #[tokio::test]

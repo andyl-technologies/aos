@@ -23,13 +23,10 @@ use super::{ByteStream, Protocol};
 use crate::auth::Credential;
 use crate::types::{Method, TransferBody, TransferOutput, TransferRequest, TransferResult};
 
-static TEMP_FILE_SEQUENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
 /// Atomically replaces `destination` through a uniquely created sibling.
 ///
-/// The temporary name includes the complete destination filename. Files such
-/// as `pack-<hash>.pack`, `.idx`, and `.bitmap` can therefore be transferred
-/// concurrently without sharing the old `pack-<hash>.tmp` staging path.
+/// The temporary name includes the destination filename so concurrent sibling
+/// transfers (such as `pack-<hash>.pack`, `.idx`, and `.bitmap`) never collide.
 async fn atomic_write(destination: &std::path::Path, data: &[u8]) -> Result<()> {
     let parent = destination
         .parent()
@@ -37,56 +34,20 @@ async fn atomic_write(destination: &std::path::Path, data: &[u8]) -> Result<()> 
     tokio::fs::create_dir_all(parent)
         .await
         .with_context(|| format!("creating directory {}", parent.display()))?;
-    let filename = destination
-        .file_name()
-        .and_then(|name| name.to_str())
-        .context("filesystem transfer destination filename is not UTF-8")?;
 
-    for _ in 0..16 {
-        let sequence = TEMP_FILE_SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let temporary = parent.join(format!(
-            ".{filename}.aos-transfer-{}-{sequence}",
-            std::process::id()
-        ));
-        let mut file = match tokio::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&temporary)
-            .await
-        {
-            Ok(file) => file,
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(error) => {
-                return Err(error)
-                    .with_context(|| format!("creating temp file {}", temporary.display()));
-            }
-        };
-
-        let write_result = async {
-            file.write_all(data).await?;
-            file.flush().await?;
-            drop(file);
-            tokio::fs::rename(&temporary, destination)
-                .await
-                .with_context(|| {
-                    format!(
-                        "renaming {} to {}",
-                        temporary.display(),
-                        destination.display()
-                    )
-                })
-        }
-        .await;
-        if write_result.is_err() {
-            let _ = tokio::fs::remove_file(&temporary).await;
-        }
-        return write_result;
-    }
-
-    anyhow::bail!(
-        "could not reserve a temporary file beside {}",
-        destination.display()
-    )
+    let destination_path = destination.to_path_buf();
+    let payload = data.to_vec();
+    tokio::task::spawn_blocking(move || -> Result<()> {
+        aos_fs::write_atomic(
+            &destination_path,
+            &payload,
+            aos_fs::AtomicWriteOptions::new().mode(0o644),
+        )
+        .with_context(|| format!("atomically writing {}", destination_path.display()))
+    })
+    .await
+    .context("atomic write task panicked")??;
+    Ok(())
 }
 
 /// Exclusive lock file that serializes conditional writes of one target.
@@ -288,7 +249,7 @@ impl Protocol for FsProtocol {
                             resumed: false,
                         })
                     }
-                    TransferOutput::Callback(ref cb) => {
+                    TransferOutput::Callback(cb) => {
                         // Deliver in chunks.
                         for chunk in data.chunks(FS_CHUNK_SIZE) {
                             cb(chunk)?;

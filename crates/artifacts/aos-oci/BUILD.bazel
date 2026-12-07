@@ -21,6 +21,9 @@ rust_library(
     proc_macro_deps = ["@aos_crates//:async-trait"],
     deps = [
         "//crates/artifacts/aos-oci-types:aos_oci_types",
+        "//crates/core/aos-core:aos_core",
+        "//crates/core/aos-fs:aos_fs",
+        "//crates/core/aos-sshsig:aos_sshsig",
         "//crates/hub/aos-hub-api:aos_hub_api",
         "//crates/hub/aos-hub-client:aos_hub_client",
         "//crates/registry/aos-registry-format:aos_registry_format",
@@ -33,7 +36,6 @@ rust_library(
         "@aos_crates//:hex",
         "@aos_crates//:reqwest",
         "@aos_crates//:rustix",
-        "@aos_crates//:rustls-native-certs",
         "@aos_crates//:serde",
         "@aos_crates//:serde_json",
         "@aos_crates//:sha2",

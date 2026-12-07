@@ -28,7 +28,7 @@
     entry = ../../crates/crucible/crucible-test-support/tests/gate_target_mapping.rs;
   };
   defaultChecks = builtins.readFile ./default.nix;
-  rootDefault = builtins.readFile ../../default.nix;
+  rootDefault = builtins.readFile ./_fleet-checks.nix;
   flake = builtins.readFile ../../flake.nix;
   phaseGateWiring = builtins.readFile ./phase1-phase-gate-wiring.nix;
   gateTargetMapping = builtins.readFile ./phase1-gate-target-mapping.nix;

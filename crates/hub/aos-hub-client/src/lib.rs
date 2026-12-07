@@ -9,6 +9,9 @@ use anyhow::Context;
 /// Typed Connect-JSON requests for the Hub control plane.
 pub mod hub;
 
+/// Typed Connect-JSON client methods for package assessments and scans.
+pub mod assessment;
+
 /// OAuth token exchanges and device authorization flows.
 pub mod login;
 
@@ -16,10 +19,10 @@ pub use aos_hub_api as hub_types;
 pub use aos_hub_api::{
     HashRangeV1, Placement, PlacementObservation, PlacementSpec, PlacementStatus,
 };
-pub use hub::{DirectHubControl, HubClient, HubRpc, HubSurfaceRef, hub_rpc};
+pub use hub::{hub_rpc, DirectHubControl, HubClient, HubRpc, HubSurfaceRef};
 pub use login::{
-    DeviceAuthorization, DeviceTokenPoll, TokenGrant, exchange_token, poll_device_token,
-    refresh_token, revoke_refresh_token, start_device_authorization,
+    exchange_token, poll_device_token, refresh_token, revoke_refresh_token,
+    start_device_authorization, DeviceAuthorization, DeviceTokenPoll, TokenGrant,
 };
 
 /// Preserves the HTTP URL syntax accepted by existing Hub clients.

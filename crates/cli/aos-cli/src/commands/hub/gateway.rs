@@ -59,7 +59,7 @@ pub(super) async fn gateway(printer: &Printer, command: &HubGatewayCmd) -> Resul
             .await
         }
         HubGatewayCmd::Add { command } => match command {
-            HubGatewayAddCmd::Plan {
+            HubGatewayAddCmd::Plan(crate::cli::HubGatewayAddPlanArgs {
                 request,
                 stable_id,
                 binding,
@@ -67,7 +67,7 @@ pub(super) async fn gateway(printer: &Printer, command: &HubGatewayCmd) -> Resul
                 client_base_path,
                 origin_prefix,
                 policy,
-            } => {
+            }) => {
                 if policy.access.is_none() {
                     anyhow::bail!("gateway add requires --access");
                 }
@@ -121,7 +121,7 @@ pub(super) async fn gateway(printer: &Printer, command: &HubGatewayCmd) -> Resul
             }
         },
         HubGatewayCmd::Update { command } => match command {
-            HubGatewayUpdateCmd::Plan {
+            HubGatewayUpdateCmd::Plan(crate::cli::HubGatewayUpdatePlanArgs {
                 request,
                 gateway,
                 endpoint_generation,
@@ -129,7 +129,7 @@ pub(super) async fn gateway(printer: &Printer, command: &HubGatewayCmd) -> Resul
                 origin_prefix,
                 policy,
                 if_version,
-            } => {
+            }) => {
                 if endpoint_generation.is_none()
                     && client_base_path.is_none()
                     && origin_prefix.is_none()
@@ -182,13 +182,13 @@ pub(super) async fn gateway(printer: &Printer, command: &HubGatewayCmd) -> Resul
             }
         },
         HubGatewayCmd::Grant { command } => match command {
-            HubGatewayGrantCmd::Plan {
+            HubGatewayGrantCmd::Plan(crate::cli::HubGatewayGrantPlanArgs {
                 request,
                 gateway_generation,
                 consumer_scope,
                 if_version,
                 pin_resolution_file,
-            } => {
+            }) => {
                 let (gateway_id, generation) = parse_generation_ref(gateway_generation, "gateway")?;
                 plan_consumer_scope_mutation(
                     printer,
@@ -209,13 +209,13 @@ pub(super) async fn gateway(printer: &Printer, command: &HubGatewayCmd) -> Resul
             }
         },
         HubGatewayCmd::Revoke { command } => match command {
-            HubGatewayRevokeCmd::Plan {
+            HubGatewayRevokeCmd::Plan(crate::cli::HubGatewayRevokePlanArgs {
                 request,
                 gateway_generation,
                 consumer_scope,
                 if_version,
                 pin_resolution_file,
-            } => {
+            }) => {
                 let (gateway_id, generation) = parse_generation_ref(gateway_generation, "gateway")?;
                 plan_consumer_scope_mutation(
                     printer,
@@ -248,11 +248,11 @@ pub(super) async fn gateway(printer: &Printer, command: &HubGatewayCmd) -> Resul
             .await
         }
         HubGatewayCmd::Enable { command } => match command {
-            HubGatewayEnableCmd::Plan {
+            HubGatewayEnableCmd::Plan(crate::cli::HubGatewayEnablePlanArgs {
                 request,
                 gateway,
                 if_version,
-            } => {
+            }) => {
                 plan_topology_state_mutation(
                     printer,
                     request,
@@ -272,11 +272,11 @@ pub(super) async fn gateway(printer: &Printer, command: &HubGatewayCmd) -> Resul
             }
         },
         HubGatewayCmd::Disable { command } => match command {
-            HubGatewayDisableCmd::Plan {
+            HubGatewayDisableCmd::Plan(crate::cli::HubGatewayDisablePlanArgs {
                 request,
                 gateway,
                 if_version,
-            } => {
+            }) => {
                 plan_topology_state_mutation(
                     printer,
                     request,
@@ -296,11 +296,11 @@ pub(super) async fn gateway(printer: &Printer, command: &HubGatewayCmd) -> Resul
             }
         },
         HubGatewayCmd::Remove { command } => match command {
-            HubGatewayRemoveCmd::Plan {
+            HubGatewayRemoveCmd::Plan(crate::cli::HubGatewayRemovePlanArgs {
                 request,
                 gateway,
                 if_version,
-            } => {
+            }) => {
                 plan_delete_topology_resource(
                     printer,
                     request,

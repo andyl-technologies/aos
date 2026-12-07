@@ -78,7 +78,8 @@
     {
       requiredInputs = cohort.requiredInputs or [];
       execution =
-        cohort.execution or {
+        cohort.execution
+        or {
           bootInput = "candidate-image";
           fixtureRole = null;
           recordsGuestKernel = true;
@@ -180,6 +181,7 @@
           set -eu
 
           mkdir -p "$out"
+          PYTHONPATH="${aosQualificationSupport}/share/aos-release" \
           PYTHONDONTWRITEBYTECODE=1 \
             ${pkgs.python3}/bin/python3 \
               ${./qualification-fixture-export.py} \
@@ -254,6 +256,7 @@
     pkgs.swtpm
     pkgs.zstd
   ];
+  aosQualificationSupport = import ./aos_qualification {inherit pkgs;};
   support = pkgs.writeTextFile {
     name = "${name}-support";
     destination = "/share/aos-release/qualification-image.py";
@@ -295,6 +298,7 @@
         ${pkgs.buildPackages.python3}/bin/python3 -m py_compile \
         $out/share/aos-release/qualification-nar.py
 
+      PYTHONPATH="${aosQualificationSupport}/share/aos-release" \
       PYTHONPYCACHEPREFIX=$TMPDIR/qualification-nar-self-test-pycache \
         ${pkgs.buildPackages.python3}/bin/python3 \
           ${./qualification-nar-self-test.py} \
@@ -333,6 +337,8 @@
   };
   matrixCohortSupport = pkgs.runCommand "${name}-native-adapter-cohort-support" {} ''
     mkdir -p $out/share/aos-release
+    cp -r ${aosQualificationSupport}/share/aos-release/aos_qualification \
+      $out/share/aos-release/aos_qualification
     cp ${./qualification-native-adapter-cohort.py} \
       $out/share/aos-release/qualification-native-adapter-cohort.py
     cp ${../../qualification/providers/native_adapter_evidence.py} \
@@ -349,7 +355,8 @@
       $out/share/aos-release/native_adapter_evidence_common.py \
       $out/share/aos-release/native_adapter_runtime_evidence.py
 
-    PYTHONPYCACHEPREFIX=$TMPDIR/qualification-native-adapter-cohort-test-pycache \
+    PYTHONPATH=$out/share/aos-release \
+      PYTHONPYCACHEPREFIX=$TMPDIR/qualification-native-adapter-cohort-test-pycache \
       ${pkgs.buildPackages.python3}/bin/python3 \
       ${./qualification-native-adapter-cohort-self-test.py} \
       $out/share/aos-release/qualification-native-adapter-cohort.py \
@@ -367,6 +374,7 @@
     export HOME=$PWD/home
     export TMPDIR=$PWD/tmp
     export LC_ALL=C
+    export PYTHONPATH=${lib.escapeShellArg "${aosQualificationSupport}/share/aos-release"}
     export AOS_QUALIFICATION_PLATFORM=${lib.escapeShellArg platform}
     export AOS_QUALIFICATION_IDENTITY=${lib.escapeShellArg identity}
     export AOS_QUALIFICATION_SCENARIO_ID=${lib.escapeShellArg scenarioId}

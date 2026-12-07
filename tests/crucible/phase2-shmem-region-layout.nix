@@ -21,7 +21,6 @@
   regionTest = builtins.readFile ../../crates/crucible/crucible-qemu-shmem/tests/region_layout.rs;
   defaultChecks = builtins.readFile ./default.nix;
 
-
   inherit (import ./_lib.nix {inherit lib;}) hasInfix failuresFor forbiddenFor;
 
   rustSources = dir: displayPrefix: let

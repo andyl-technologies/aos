@@ -10,17 +10,7 @@
 in
   mkDerivation {
     # The installed API headers and grammar registry contain no host machine code.
-    platformSupport = {
-      build = [
-        {
-          abi = ["gnu"];
-          os = ["linux"];
-        }
-      ];
-      host = [];
-      target = [];
-      role = "public-package";
-    };
+    platformSupport = lib.packagePlatform.presets.anyHostPublic;
 
     pname = "spirv-headers";
     inherit version;

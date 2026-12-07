@@ -1,0 +1,27 @@
+{
+  "address": 12,
+  "sameOwner": [],
+  "installed": false,
+  "spec": {
+    "dns": true,
+    "allow": [
+      {
+        "to": "external",
+        "address": 900
+      }
+    ]
+  },
+  "packets": [
+    {
+      "source": 12,
+      "to": "resolver",
+      "port": 53
+    },
+    {
+      "source": 12,
+      "to": "external",
+      "address": 900,
+      "port": 443
+    }
+  ]
+}

@@ -1,0 +1,7 @@
+{
+  "effects": [
+    "check authorize",
+    "audit",
+    "reply"
+  ]
+}

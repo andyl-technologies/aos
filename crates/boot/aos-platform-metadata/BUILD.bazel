@@ -28,19 +28,17 @@ rust_library(
         "//crates/activation/aos-activation:aos_activation",
         "//crates/boot/aos-storage-layout:aos_storage_layout",
         "//crates/core/aos-core:aos_core",
+        "//crates/core/aos-sshsig:aos_sshsig",
         "//crates/modules/aos-module-format:aos_module_format",
         "//crates/nix/aos-nix:aos_nix",
         "//crates/transfer/aos-transfer:aos_transfer_base",
         "@aos_crates//:anyhow",
         "@aos_crates//:base64",
         "@aos_crates//:hex",
-        "@aos_crates//:rand",
-        "@aos_crates//:reqwest",
         "@aos_crates//:rustix",
         "@aos_crates//:serde",
         "@aos_crates//:serde_json",
         "@aos_crates//:sha2",
-        "@aos_crates//:ssh-key",
         "@aos_crates//:tempfile",
         "@aos_crates//:tokio",
         "@aos_crates//:url",
@@ -74,6 +72,7 @@ rust_binary(
 rust_test(
     name = "aos_platform_metadata_test",
     crate = ":aos_platform_metadata",
+    deps = ["@aos_crates//:ed25519-dalek"],
 )
 
 aos_package(

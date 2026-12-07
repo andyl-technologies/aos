@@ -45,13 +45,14 @@ const SIGNER_EXCHANGE_OPERATION: &str = "sign-exchange-v1";
 /// Batch detached Ed25519 operation used for signing many narinfos in one call.
 const SIGNER_BATCH_OPERATION: &str = "sign-ed25519-batch";
 
-const MAX_SIGNER_RESPONSE_BYTES: u64 = 1024 * 1024;
+use aos_release_format::signing::exchange::{
+    BATCH_REQUEST_DOMAIN as SIGNER_BATCH_REQUEST_DOMAIN,
+    BATCH_RESPONSE_DOMAIN as SIGNER_BATCH_RESPONSE_DOMAIN,
+    MAX_BATCH_ITEMS as MAX_SIGNER_BATCH_ITEMS, MAX_RESPONSE_BYTES as MAX_SIGNER_RESPONSE_BYTES,
+    REQUEST_DOMAIN as SIGNER_EXCHANGE_DOMAIN, RESPONSE_DOMAIN as SIGNER_RESPONSE_DOMAIN,
+};
+
 const MAX_SIGNER_DIAGNOSTIC_BYTES: u64 = 64 * 1024;
-const MAX_SIGNER_BATCH_ITEMS: u64 = 65_536;
-const SIGNER_EXCHANGE_DOMAIN: &[u8] = b"aos.release.signer-exchange/v1\0";
-const SIGNER_RESPONSE_DOMAIN: &[u8] = b"aos.release.signer-exchange-response/v1\0";
-const SIGNER_BATCH_REQUEST_DOMAIN: &[u8] = b"aos.release.signer-batch-exchange/v1\0";
-const SIGNER_BATCH_RESPONSE_DOMAIN: &[u8] = b"aos.release.signer-batch-exchange-response/v1\0";
 
 /// The signer executable the coordinator spawns and the configuration it
 /// hands to that executable.
@@ -127,8 +128,16 @@ impl SignerProgram {
     }
 
     /// Builds a child command for an explicit signer protocol operation.
+    ///
+    /// Clears the inherited environment so unrelated host variables cannot
+    /// influence signer behavior, passing only `AOS_RELEASE_SIGNER_CONFIG`
+    /// (when configured) and `TMPDIR` (when set) for signer scratch files.
     fn command_for_operation(&self, operation: &str) -> Command {
         let mut command = Command::new(&self.executable);
+        command.env_clear();
+        if let Some(tmpdir) = std::env::var_os("TMPDIR") {
+            command.env("TMPDIR", tmpdir);
+        }
         if let Some(config) = &self.config {
             command.env(SIGNER_CONFIG_ENVIRONMENT, config);
         }
@@ -459,22 +468,10 @@ impl ExternalSigner {
         maximum_output_bytes: u64,
     ) -> Result<(Vec<u8>, Vec<u8>)> {
         let mut child = self.spawn()?;
-        let mut stdin = child
+        let stdin = child
             .stdin
             .take()
             .context("external signer has no standard input")?;
-        stdin.write_all(SIGNER_EXCHANGE_DOMAIN).await?;
-        stdin
-            .write_all(&u64::try_from(request.len())?.to_be_bytes())
-            .await?;
-        stdin.write_all(request).await?;
-        stdin
-            .write_all(&u64::try_from(payload.len())?.to_be_bytes())
-            .await?;
-        stdin.write_all(payload).await?;
-        stdin.shutdown().await?;
-        drop(stdin);
-
         let stdout = child
             .stdout
             .take()
@@ -483,29 +480,36 @@ impl ExternalSigner {
             .stderr
             .take()
             .context("external signer has no diagnostic output")?;
+
+        let write_request = write_single_exchange(stdin, request, payload);
+        let read_response = read_exchange_response(stdout, maximum_output_bytes);
         let exchange = async {
             let wait = async { Ok::<_, anyhow::Error>(child.wait().await?) };
-            let (status, stdout, stderr) = tokio::try_join!(
-                wait,
-                read_exchange_response(stdout, maximum_output_bytes),
+            let (write_result, read_result, stderr_result, status) = tokio::join!(
+                write_request,
+                read_response,
                 read_bounded(stderr, MAX_SIGNER_DIAGNOSTIC_BYTES),
-            )?;
-            Ok::<_, anyhow::Error>((status, stdout, stderr))
-        };
-        let (status, exchange_response, stderr) = tokio::time::timeout(self.timeout, exchange)
-            .await
-            .context("external signer timed out")??;
-        if !status.success() {
-            let diagnostic = String::from_utf8_lossy(&stderr);
-            bail!(
-                "external signer exited unsuccessfully: {}",
-                diagnostic.trim()
+                wait,
             );
-        }
-        if !stderr.is_empty() {
-            bail!("external signer wrote diagnostics on a successful request");
-        }
-        Ok(exchange_response)
+            let status = status?;
+            let stderr = stderr_result?;
+            if !status.success() {
+                let diagnostic = String::from_utf8_lossy(&stderr);
+                bail!(
+                    "external signer exited unsuccessfully: {}",
+                    diagnostic.trim()
+                );
+            }
+            if !stderr.is_empty() {
+                bail!("external signer wrote diagnostics on a successful request");
+            }
+            write_result?;
+            let exchange_response = read_result?;
+            Ok::<_, anyhow::Error>(exchange_response)
+        };
+        tokio::time::timeout(self.timeout, exchange)
+            .await
+            .context("external signer timed out")?
     }
 
     async fn invoke_file(
@@ -702,6 +706,24 @@ fn persist_output(temporary: tempfile::NamedTempFile, path: &Path) -> Result<()>
         .filter(|parent| !parent.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
     File::open(parent)?.sync_all()?;
+    Ok(())
+}
+
+async fn write_single_exchange(
+    mut writer: impl tokio::io::AsyncWrite + Unpin,
+    request: &[u8],
+    payload: &[u8],
+) -> Result<()> {
+    writer.write_all(SIGNER_EXCHANGE_DOMAIN).await?;
+    writer
+        .write_all(&u64::try_from(request.len())?.to_be_bytes())
+        .await?;
+    writer.write_all(request).await?;
+    writer
+        .write_all(&u64::try_from(payload.len())?.to_be_bytes())
+        .await?;
+    writer.write_all(payload).await?;
+    writer.shutdown().await?;
     Ok(())
 }
 
@@ -1134,6 +1156,66 @@ mod tests {
         let command = program.command_for_operation(SIGNER_BATCH_OPERATION);
         let arguments: Vec<_> = command.as_std().get_args().collect();
         assert_eq!(arguments, [SIGNER_BATCH_OPERATION]);
+        Ok(())
+    }
+
+    #[test]
+    fn signer_command_clears_inherited_environment() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let executable = write_program(&directory.path().join("provider"), 0o755)?;
+        let config = directory.path().join("signer.json");
+        let program = SignerProgram::resolve_with(Some(&executable), Some(&config), no_tooling)?;
+        let command = program.command();
+        let envs: Vec<_> = command
+            .as_std()
+            .get_envs()
+            .map(|(k, _)| k.to_string_lossy().into_owned())
+            .collect();
+        assert!(envs.contains(&SIGNER_CONFIG_ENVIRONMENT.to_owned()));
+        assert!(
+            envs.iter()
+                .all(|key| key == SIGNER_CONFIG_ENVIRONMENT || key == "TMPDIR"),
+            "unexpected environment variable passed to signer: {envs:?}"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[allow(clippy::disallowed_methods)]
+    async fn invoke_times_out_on_large_payload_without_deadlocking_stdin() -> Result<()> {
+        let find_bin = |name: &str| {
+            std::env::var_os("PATH").and_then(|paths| {
+                std::env::split_paths(&paths)
+                    .map(|dir| dir.join(name))
+                    .find(|candidate| candidate.is_file())
+            })
+        };
+        let (Some(shell), Some(sleep)) = (find_bin("sh"), find_bin("sleep")) else {
+            return Ok(());
+        };
+        let directory = tempfile::tempdir()?;
+        let executable = directory.path().join("stalled-signer");
+        std::fs::write(
+            &executable,
+            format!("#!{}\nexec {} 30\n", shell.display(), sleep.display()),
+        )?;
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o755))?;
+        let program = SignerProgram::resolve_with(Some(&executable), None, no_tooling)?;
+        let signer = ExternalSigner::new(program, Duration::from_millis(150))?;
+
+        // Payload well above the Linux pipe buffer (64 KiB) would deadlock
+        // forever if stdin writing ran outside the timeout/join.
+        let large_payload = vec![b'a'; 512 * 1024];
+        let started = std::time::Instant::now();
+        let Err(error) = signer.invoke(b"{}", &large_payload, 0).await else {
+            bail!("stalled signer must time out");
+        };
+        assert!(
+            error.to_string().contains("timed out"),
+            "unexpected error: {error:#}"
+        );
+        assert!(started.elapsed() < Duration::from_secs(5));
         Ok(())
     }
 

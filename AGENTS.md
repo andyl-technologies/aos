@@ -116,7 +116,7 @@ mkDerivation {
 
 ## Build environment
 
-- The `ccWrapper` (defined in `pkgs/default.nix`) wraps bootstrap gcc to inject
+- The `ccWrapper` (defined in `stdenv/cc-wrapper.nix`) wraps bootstrap gcc to inject
   `-isystem`, `-B`, `-L`, `-Wl,-dynamic-linker`, `-Wl,-rpath` flags.
 - Every `mkDerivation` automatically gets `ccWrapper` and `bootstrapTools` in
   its `buildDeps` — packages don't need to specify them.

@@ -42,7 +42,7 @@ maintains that roster through rotation and revocation workflows.
 ## 2. `registry.toml` — registry-level config (root of the tree)
 
 The git-repo-**root** `registry.toml` is parsed as `RegistryRootConfig`
-(`crates/registry/aos-registry-format/src/manifest.rs`), read by
+(`crates/registry/aos-registry-format/src/manifest/root.rs`), read by
 `read_registry_toml`
 (`crates/registry/aos-registry-client/src/registry/mirrors.rs`) and written
 with a default during `apr create`.
@@ -98,7 +98,7 @@ members = [
   unverified UKIs. It defaults to `false`; package-only releases are unaffected.
 - **No signing key here.** `RegistryRootConfig` has no signing field: a key
   inside a file authenticated *by* that key is circular for
-  bootstrap. Key trust lives in the `keys.toml` roster (§3), anchored
+  bootstrap. Key trust lives in the `keys.toml` roster (below), anchored
   out-of-band by the image-baked `trusted-keys.d` or `apr trust pin`.
 
 ---
@@ -113,7 +113,7 @@ it is the **authoritative trusted-key set** once the consumer is anchored. It do
 baked into the image (`aos.apm.registries` → `trusted-keys.d/<registry>.pub`) or
 pinned by an operator (`apr trust pin`). After that anchor, the roster *evolves*
 trust in-band under continuity enforcement (signed fast-forward by an
-already-trusted key); see [`signing-and-trust.md`](signing-and-trust.md) §2.5–§2.6.
+already-trusted key); see [`signing-and-trust.md`](signing-and-trust.md).
 `apr create` writes this file during the initial commit; pass
 `--trust-key registry:Ed25519:<base64>` and optionally `--trust-key-id <id>`
 (default `initial`) to seed the active-key list, and repeat
@@ -175,7 +175,7 @@ without touching the image-baked file.
 
 > **Defence-in-depth note:** even an authenticated-but-wrong cache pointer
 > can't serve bad bytes - every downloaded NAR's (Nix archive's) decompressed
-> SHA-256 and size must match a blessed NAR in the signed `store/` graph (§5;
+> SHA-256 and size must match a blessed NAR in the signed `store/` graph (see below;
 > `verify_downloads`, `crates/packages/aos-package-manager/src/verify.rs`). So
 > the trust that matters is the *tag/commit* chain (which `keys.toml` governs),
 > not the cache list.
@@ -189,7 +189,7 @@ Sharded one subdirectory per first letter of the package name (`first_letter`,
 `registry_ops/metadata.rs`; parsed and walked by
 `crates/registry/aos-registry-client/src/registry/parse.rs`). The on-disk shape
 is the **nested** `PackageToml`
-(`crates/registry/aos-registry-format/src/manifest.rs`); the consumer flattens
+(`crates/registry/aos-registry-format/src/manifest/mod.rs`); the consumer flattens
 it into `PackageMeta` (`consumer.rs` in the same crate) in memory.
 
 ```toml
@@ -219,7 +219,7 @@ dev = { store_path = "/nix/store/<hash>-curl-8.5.0-dev" }
 
 The output's **content binding (`nar_hash`/`nar_size`) and dependency edges
 (`references`) are not here** - they live in the `store/` realisation graph
-(§5), the single authority for blessed bytes and dependency shape.
+(below), the single authority for blessed bytes and dependency shape.
 The producer does not write them. The parser still accepts them per platform
 entry as optional legacy fields, for registries that publish no `store/`
 graph, and consumers backfill the in-memory metadata from `store/` when they

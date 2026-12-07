@@ -40,7 +40,7 @@ pub(super) async fn cache_population(
             .await
         }
         HubCachePopulationCmd::Set { command } => match command {
-            HubCachePopulationSetCmd::Plan {
+            HubCachePopulationSetCmd::Plan(crate::cli::HubCachePopulationSetPlanArgs {
                 request,
                 cache,
                 registry,
@@ -50,7 +50,7 @@ pub(super) async fn cache_population(
                 placement_policy,
                 validation_gate,
                 if_version,
-            } => {
+            }) => {
                 plan_cache_mutation(
                     printer,
                     request,
@@ -84,13 +84,13 @@ pub(super) async fn cache_population(
             }
         },
         HubCachePopulationCmd::Run { command } => match command {
-            HubCachePopulationRunCmd::Plan {
+            HubCachePopulationRunCmd::Plan(crate::cli::HubCachePopulationRunPlanArgs {
                 request,
                 cache,
                 registry,
                 release,
                 if_version,
-            } => {
+            }) => {
                 anyhow::ensure!(
                     !if_version.is_empty(),
                     "population run requires a non-empty --if-version"
@@ -121,12 +121,12 @@ pub(super) async fn cache_population(
             }
         },
         HubCachePopulationCmd::Remove { command } => match command {
-            HubCachePopulationRemoveCmd::Plan {
+            HubCachePopulationRemoveCmd::Plan(crate::cli::HubCachePopulationRemovePlanArgs {
                 request,
                 cache,
                 registry,
                 if_version,
-            } => {
+            }) => {
                 plan_cache_mutation(
                     printer,
                     request,
@@ -210,12 +210,12 @@ async fn run_coverage_operation(
     >,
 ) -> Result<()> {
     match command {
-        HubCacheCoverageOperationCmd::Plan {
+        HubCacheCoverageOperationCmd::Plan(crate::cli::HubCacheCoverageOperationPlanArgs {
             request,
             cache,
             registry,
             if_version,
-        } => {
+        }) => {
             anyhow::ensure!(
                 !if_version.is_empty(),
                 "coverage operation requires a non-empty --if-version"

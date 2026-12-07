@@ -1,0 +1,44 @@
+{
+  "requests": [
+    {
+      "do": "publish",
+      "admin": false,
+      "id": 1,
+      "loopback": true,
+      "address": 1,
+      "port": 8080
+    },
+    {
+      "do": "publish",
+      "admin": false,
+      "id": 1,
+      "loopback": true,
+      "address": 1,
+      "port": 80
+    },
+    {
+      "do": "publish",
+      "admin": false,
+      "id": 1,
+      "loopback": false,
+      "address": 7,
+      "port": 8080
+    },
+    {
+      "do": "publish",
+      "admin": false,
+      "id": 1,
+      "loopback": true,
+      "address": 1,
+      "port": 1024
+    },
+    {
+      "do": "publish",
+      "admin": false,
+      "id": 1,
+      "loopback": true,
+      "address": 1,
+      "port": 1023
+    }
+  ]
+}

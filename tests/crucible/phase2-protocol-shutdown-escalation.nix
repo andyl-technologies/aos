@@ -16,7 +16,6 @@
     attrPath = "checks.crucible.phase5.gates.controlResponsive";
   };
 
-
   inherit (import ./_lib.nix {inherit lib;}) hasInfix failuresFor;
 
   failures =

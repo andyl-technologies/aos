@@ -30,7 +30,8 @@ let
     (lib.evalPackageModules {
       scope = ["package" "echo-consumer"];
       packageModules = modules.closure [consumer];
-    }).documentation;
+    })
+    .documentation;
   extended = lib.evalPackageModules {
     packages = [consumer handler];
     scope = ["profile" "extended"];

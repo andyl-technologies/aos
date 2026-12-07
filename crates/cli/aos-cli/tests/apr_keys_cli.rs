@@ -1,13 +1,18 @@
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
 
-use anyhow::{Context, Result, bail};
-use aos_registry_authoring::sshkey::Ed25519Keypair;
+use anyhow::{Context, Result};
 use aos_registry_client::registry::keys;
 
+#[path = "support/cli_harness.rs"]
+mod cli_harness;
 #[path = "support/git_ssh.rs"]
 mod git_ssh;
+#[path = "support/registry_fixture.rs"]
+mod registry_fixture;
+
+use cli_harness::{git_supports_sha256, output_text, run_apr, run_apr_err, run_apr_json};
+use registry_fixture::{init_sha256_registry, write_ed25519_keypair};
 
 #[test]
 fn apr_keys_cli_manages_committed_roster() -> Result<()> {
@@ -461,20 +466,8 @@ impl TestKey {
     /// Write a deterministic OpenSSH keypair under `home` and return its
     /// trust-key line and private key path.
     fn write(home: &Path, registry: &str, seed: [u8; 32], name: &str) -> Result<Self> {
-        let keypair = Ed25519Keypair::from_seed(seed);
-        let dir = home.join("keys");
-        fs::create_dir_all(&dir)?;
-        let path = dir.join(format!("{registry}-{name}.key"));
-        fs::write(&path, keypair.to_openssh_private_key(name))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt as _;
-            fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
-        }
-        Ok(Self {
-            trust_key: keypair.trust_key_line(registry),
-            path,
-        })
+        let (trust_key, path) = write_ed25519_keypair(home, registry, seed, name)?;
+        Ok(Self { trust_key, path })
     }
 
     fn path_str(&self) -> &str {
@@ -497,148 +490,15 @@ fn write_registry_config(home: &Path, name: &str, keys: &[(&str, &TestKey)]) -> 
     Ok(())
 }
 
-fn git_supports_sha256(home: &Path) -> Result<bool> {
-    let probe = home.join(".sha256-probe");
-    fs::create_dir_all(&probe)?;
-    let init = Command::new("git")
-        .args(["init", "--object-format=sha256"])
-        .current_dir(&probe)
-        .output()
-        .context("running git init --object-format=sha256")?;
-    Ok(init.status.success())
-}
-
 fn init_registry(home: &Path, name: &str, initial: Option<&TestKey>) -> Result<Option<PathBuf>> {
-    let registry_dir = home
-        .join(".local")
-        .join("share")
-        .join("apm")
-        .join("registries")
-        .join(name);
-    fs::create_dir_all(&registry_dir)?;
-
-    let init = Command::new("git")
-        .args(["init", "--object-format=sha256"])
-        .current_dir(&registry_dir)
-        .output()
-        .context("running git init --object-format=sha256")?;
-    if !init.status.success() {
-        return Ok(None);
-    }
-
-    fs::write(
-        registry_dir.join("registry.toml"),
-        format!(
-            r#"[registry]
-name = "{name}"
-"#,
-        ),
-    )?;
-    let keys_toml = match initial {
-        Some(key) => format!(
-            r#"schema = 1
-
-[[keys]]
-id = "initial"
-key = "{}"
-"#,
-            key.trust_key,
-        ),
-        None => "schema = 1\n".to_string(),
-    };
-    fs::write(registry_dir.join("keys.toml"), keys_toml)?;
-    git(&registry_dir, &["add", "-A"])?;
-    git(&registry_dir, &["commit", "-m", "initial registry"])?;
-    Ok(Some(registry_dir))
-}
-
-fn run_apr(home: &Path, args: &[&str]) -> Result<String> {
-    let output = apr_command(home)
-        .args(args)
-        .output()
-        .with_context(|| format!("running apr {}", args.join(" ")))?;
-    if !output.status.success() {
-        bail!(
-            "apr {} failed:\nstdout:\n{}\nstderr:\n{}",
-            args.join(" "),
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr),
-        );
-    }
-    Ok(output_text(&output))
-}
-
-/// Run `apr` with `--json` among `args` and parse its stdout document.
-fn run_apr_json(home: &Path, args: &[&str]) -> Result<serde_json::Value> {
-    let output = apr_command(home)
-        .args(args)
-        .output()
-        .with_context(|| format!("running apr {}", args.join(" ")))?;
-    if !output.status.success() {
-        bail!("apr {} failed:\n{}", args.join(" "), output_text(&output));
-    }
-    serde_json::from_slice(&output.stdout)
-        .with_context(|| format!("parsing JSON from apr {}", args.join(" ")))
-}
-
-fn run_apr_err(home: &Path, args: &[&str]) -> Result<Output> {
-    let output = apr_command(home)
-        .args(args)
-        .output()
-        .with_context(|| format!("running apr {}", args.join(" ")))?;
-    if output.status.success() {
-        bail!("apr {} unexpectedly succeeded", args.join(" "));
-    }
-    Ok(output)
-}
-
-/// Spawn `apr` against an isolated `HOME`, with a committer identity in the
-/// environment: registry commits refuse to run without one.
-fn apr_command(home: &Path) -> Command {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_apr"));
-    cmd.env("HOME", home)
-        .env("USER", "registry-test")
-        .env("LOGNAME", "registry-test")
-        .env("GIT_AUTHOR_NAME", "Registry Test")
-        .env("GIT_AUTHOR_EMAIL", "registry@example.com")
-        .env("GIT_COMMITTER_NAME", "Registry Test")
-        .env("GIT_COMMITTER_EMAIL", "registry@example.com");
-    cmd
-}
-
-/// Run a fixture git command insulated from the host's git configuration.
-fn git(dir: &Path, args: &[&str]) -> Result<String> {
-    let mut command = Command::new("git");
-    command
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env("GIT_CONFIG_SYSTEM", "/dev/null")
-        .env("USER", "registry-test")
-        .env("LOGNAME", "registry-test")
-        .env("GIT_AUTHOR_NAME", "Registry Test")
-        .env("GIT_AUTHOR_EMAIL", "registry@example.com")
-        .env("GIT_COMMITTER_NAME", "Registry Test")
-        .env("GIT_COMMITTER_EMAIL", "registry@example.com")
-        .args(args)
-        .current_dir(dir);
-    git_ssh::apply_git_ssh_program_env(&mut command);
-    let output = command
-        .output()
-        .with_context(|| format!("running git {}", args.join(" ")))?;
-    if !output.status.success() {
-        bail!(
-            "git {} failed:\nstdout:\n{}\nstderr:\n{}",
-            args.join(" "),
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr),
-        );
-    }
-    Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
-}
-
-fn output_text(output: &Output) -> String {
-    format!(
-        "{}{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr),
+    init_sha256_registry(
+        home,
+        name,
+        initial.map(|key| key.trust_key.as_str()),
+        git_ssh::apply_git_ssh_program_env,
     )
+}
+
+fn git(dir: &Path, args: &[&str]) -> Result<String> {
+    cli_harness::git_with_identity(dir, args, git_ssh::apply_git_ssh_program_env)
 }

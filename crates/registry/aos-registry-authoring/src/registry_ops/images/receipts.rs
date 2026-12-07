@@ -9,7 +9,7 @@
 //! ```
 
 use anyhow::{Context, Result, bail};
-use aos_registry_client::registry::objectstore;
+use crate::registry::objectstore;
 use aos_registry_format::consumer::RegistryRootConfig;
 use serde::Serialize;
 use std::collections::BTreeMap;

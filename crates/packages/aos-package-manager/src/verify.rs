@@ -10,7 +10,7 @@
 //! - **Image extraction** ([`aos_nar::verify::extract_regular_file_nar`]): accepts only one
 //!   canonical, non-executable regular-file root and writes its bytes without
 //!   importing the object into a Nix store.
-//! - **Layer 4c** ([`verify_nar_blessed`]): the decompressed NAR's SHA-256
+//! - **Layer 4c** ([`verify_nar_blessed_with_compression`]): the decompressed NAR's SHA-256
 //!   and size must match a *blessed* NAR in the signed `store/` realisation
 //!   graph - unlike 4a/4b, whose expected values come from the
 //!   unauthenticated narinfo, this roots the bytes at the registry
@@ -29,7 +29,6 @@
 use std::fs::File;
 use std::io::{BufReader, Read};
 use std::path::Path;
-use std::process::Stdio;
 
 use anyhow::{Context, Result, bail};
 #[cfg(test)]
@@ -38,20 +37,17 @@ use sha2::{Digest, Sha256};
 
 use crate::error::PackageError;
 use aos_cli_ui::output::Printer;
-use aos_nix::aos_management_nix_env;
 
 use crate::download::DownloadResult;
 use aos_registry_client::registry::store::{NarBytes, TrustContext};
 use aos_registry_client::registry::store_path_hash;
 
-// ---------------------------------------------------------------------------
 // SHA-256 computation
-// ---------------------------------------------------------------------------
 
-use aos_nar::verify::{sha256_hashes_equal, sha256_stream};
+use aos_nar::verify::sha256_hashes_equal;
 
 #[cfg(test)]
-use aos_nar::verify::{extract_regular_file_nar, sha256_file};
+use aos_nar::verify::{extract_regular_file_nar, sha256_file, sha256_stream};
 
 /// Verifies a transport payload against its expected download digest.
 ///
@@ -79,6 +75,7 @@ pub fn verify_nar_hash_with_compression(
     expected: &str,
     compression: &str,
 ) -> Result<()> {
+    let compression = aos_nar::cache::NarCompression::parse(compression)?;
     aos_nar::verify::verify_nar_hash_with_compression(path, expected, compression)
         .map_err(package_verification_error)
 }
@@ -93,6 +90,7 @@ pub fn verify_nar_identity_with_compression(
     expected_size: u64,
     compression: &str,
 ) -> Result<()> {
+    let compression = aos_nar::cache::NarCompression::parse(compression)?;
     aos_nar::verify::verify_nar_identity_with_compression(
         path,
         expected_hash,
@@ -113,9 +111,7 @@ fn package_verification_error(error: anyhow::Error) -> anyhow::Error {
 
 const HASH_BUF_SIZE: usize = 64 * 1024;
 
-// ---------------------------------------------------------------------------
 // Layer 4c: blessed-content verification against the store/ graph
-// ---------------------------------------------------------------------------
 
 /// Format a blessed NAR set for diagnostics.
 fn describe_blessed(blessed: &[NarBytes]) -> String {
@@ -124,26 +120,6 @@ fn describe_blessed(blessed: &[NarBytes]) -> String {
         .map(|n| format!("{}:{}", n.nar_hash(), n.size))
         .collect::<Vec<_>>()
         .join(", ")
-}
-
-/// Verify a downloaded `.nar.zst` against a path's blessed NAR set (Layer 4c).
-///
-/// Streams zstd decompression of the file at `path`, counting bytes and
-/// computing SHA-256, and accepts iff some blessed NAR in `blessed` matches
-/// both the digest and the exact size. Decompression aborts as soon as the
-/// stream exceeds the largest blessed size, bounding the output produced from
-/// not-yet-verified input.
-///
-/// On success, returns the verified NAR hash as `"sha256:<hex>"`.
-///
-/// # Errors
-///
-/// Returns an error when `blessed` is empty, when the file cannot be opened
-/// or is not valid zstd, when the decompressed stream exceeds every blessed
-/// size, or - as [`PackageError::HashMismatch`] - when the digest/size pair
-/// matches no blessed NAR.
-pub fn verify_nar_blessed(path: &Path, blessed: &[NarBytes]) -> Result<String> {
-    verify_nar_blessed_with_compression(path, blessed, "zstd")
 }
 
 /// Verifies a downloaded NAR against signed blessed bytes using its narinfo
@@ -216,7 +192,7 @@ pub fn verify_nar_blessed_with_compression(
 /// path's *own* source registry via `ctx`:
 ///
 /// - The path's registry publishes a `store/` graph → Layer 4c, the signed
-///   graph is authoritative ([`verify_nar_blessed`]). A missing record is a
+///   graph is authoritative ([`verify_nar_blessed_with_compression`]). A missing record is a
 ///   hard failure (also caught up front by [`TrustContext::enforce_totality`]).
 /// - The path's registry has no graph (legacy) → Layer 4b against the
 ///   unauthenticated narinfo `NarHash`, with a one-time warning.
@@ -275,9 +251,7 @@ pub fn verify_downloads(
     Ok(())
 }
 
-// ---------------------------------------------------------------------------
 // Layer 5: store path verification
-// ---------------------------------------------------------------------------
 
 /// Verify the store path after import (Layer 5).
 ///
@@ -302,9 +276,7 @@ pub fn verify_store_path(actual: &str, expected: &str) -> Result<()> {
     Ok(())
 }
 
-// ---------------------------------------------------------------------------
 // Post-install verification
-// ---------------------------------------------------------------------------
 
 /// Compute the NAR hash for a store path by streaming `nix-store --dump`.
 ///
@@ -318,25 +290,16 @@ pub async fn store_path_nar_hash(store_path: &str) -> Result<String> {
 
 /// Dump a store path as a NAR and return its SHA-256 hash and size.
 async fn dump_store_path(store_path: &str) -> Result<(String, u64)> {
-    let output = tokio::process::Command::new("nix-store")
-        .envs(aos_management_nix_env())
-        .args(["--dump", store_path])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output()
+    let owned = store_path.to_owned();
+    tokio::task::spawn_blocking(move || aos_nix::NarDumpPipeline::management(owned).dump_and_hash())
         .await
-        .with_context(|| format!("running nix-store --dump {store_path}"))?;
-
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(PackageError::DownloadError {
-            message: format!("nix-store --dump failed for {store_path}: {stderr}"),
-        }
-        .into());
-    }
-
-    let hash = sha256_stream(output.stdout.as_slice())?;
-    Ok((hash, output.stdout.len() as u64))
+        .context("nix-store --dump hashing task panicked")?
+        .map_err(|error| {
+            PackageError::DownloadError {
+                message: format!("{error:#}"),
+            }
+            .into()
+        })
 }
 
 /// Verify an installed package against registry metadata.
@@ -393,10 +356,6 @@ pub async fn verify_installed_blessed(store_path: &str, blessed: &[NarBytes]) ->
     }
     .into())
 }
-
-// ---------------------------------------------------------------------------
-// Tests
-// ---------------------------------------------------------------------------
 
 #[cfg(test)]
 mod tests {
@@ -760,7 +719,7 @@ mod tests {
         let (tmp, hash) = zstd_fixture(content);
         let blessed = vec![blessed_nar(&hash, content.len() as u64)];
 
-        let verified = verify_nar_blessed(tmp.path(), &blessed).unwrap();
+        let verified = verify_nar_blessed_with_compression(tmp.path(), &blessed, "zstd").unwrap();
         assert_eq!(verified, hash);
     }
 
@@ -774,7 +733,7 @@ mod tests {
             blessed_nar(&hash, content.len() as u64),
         ];
 
-        assert!(verify_nar_blessed(tmp.path(), &blessed).is_ok());
+        assert!(verify_nar_blessed_with_compression(tmp.path(), &blessed, "zstd").is_ok());
     }
 
     #[test]
@@ -784,7 +743,7 @@ mod tests {
         let other = sha256_stream(b"the blessed bytes".as_slice()).unwrap();
         let blessed = vec![blessed_nar(&other, content.len() as u64)];
 
-        let err = verify_nar_blessed(tmp.path(), &blessed).unwrap_err();
+        let err = verify_nar_blessed_with_compression(tmp.path(), &blessed, "zstd").unwrap_err();
         assert!(matches!(
             err.downcast_ref::<PackageError>(),
             Some(PackageError::HashMismatch { .. })
@@ -816,7 +775,7 @@ mod tests {
 
         // The stream (12 bytes) stays under the cap (13) but the exact-size
         // match fails.
-        let err = verify_nar_blessed(tmp.path(), &blessed).unwrap_err();
+        let err = verify_nar_blessed_with_compression(tmp.path(), &blessed, "zstd").unwrap_err();
         assert!(matches!(
             err.downcast_ref::<PackageError>(),
             Some(PackageError::HashMismatch { .. })
@@ -831,14 +790,14 @@ mod tests {
         let other = sha256_stream(b"small".as_slice()).unwrap();
         let blessed = vec![blessed_nar(&other, 5)];
 
-        let err = verify_nar_blessed(tmp.path(), &blessed).unwrap_err();
+        let err = verify_nar_blessed_with_compression(tmp.path(), &blessed, "zstd").unwrap_err();
         assert!(format!("{err:#}").contains("largest blessed size"));
     }
 
     #[test]
     fn verify_nar_blessed_requires_a_blessed_nar() {
         let (tmp, _) = zstd_fixture(b"anything");
-        let err = verify_nar_blessed(tmp.path(), &[]).unwrap_err();
+        let err = verify_nar_blessed_with_compression(tmp.path(), &[], "zstd").unwrap_err();
         assert!(format!("{err:#}").contains("no blessed NAR"));
     }
 
@@ -879,15 +838,17 @@ mod tests {
     /// fresh registry dir, returning its loaded `StoreMap`.
     fn store_with(ia: &str, nar_hash: &str, size: u64) -> (tempfile::TempDir, store::StoreMap) {
         let reg = tempfile::TempDir::new().unwrap();
-        store::upsert_realisation(
-            reg.path(),
-            ia,
-            Realisation {
-                nar: NarBytes::from_hash(nar_hash, size).unwrap(),
-                ca: None,
-                deps: vec![],
-            },
-            false,
+        let path = store::entry_path(reg.path(), ia).unwrap();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &path,
+            store::serialize_entry(&store::StoreEntry {
+                realisations: vec![Realisation {
+                    nar: NarBytes::from_hash(nar_hash, size).unwrap(),
+                    ca: None,
+                    deps: vec![],
+                }],
+            }),
         )
         .unwrap();
         let map = store::StoreMap::load(reg.path()).unwrap();

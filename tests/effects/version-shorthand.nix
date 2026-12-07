@@ -64,7 +64,9 @@
     (lib.evalPackageModules {
       scope = ["test" "retained-release-policy"];
       inherit packageArtifacts packageReleases;
-    }).documentation.packages;
+    })
+    .documentation
+    .packages;
   go = pkgs.mkGoPackage {
     pname = "go-version-shorthand-fixture";
     version = "~1.2.3";
@@ -191,7 +193,9 @@ in {
         versionRequirement = "^1.2.3";
       }
     ];
-  }).documentation.packages; true;
+  })
+  .documentation
+  .packages; true;
   languageBuildersPreservePolicy = assert go.version == "1.2.3" && go.versionRequirement == "~1.2.3";
   assert goRename.version == "1.2.3" && goRename.versionRequirement == "~1.2.3";
   assert cargo.version == "1.2.3" && cargo.versionRequirement == "=1.2.3"; true;

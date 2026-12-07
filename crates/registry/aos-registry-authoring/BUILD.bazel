@@ -18,6 +18,8 @@ COMMON_DEPS = [
     "//crates/artifacts/aos-oci:aos_oci",
     "//crates/artifacts/aos-oci-types:aos_oci_types",
     "//crates/cli/aos-cli-ui:aos_cli_ui",
+    "//crates/core/aos-core:aos_core",
+    "//crates/core/aos-fs:aos_fs",
     "//crates/hub/aos-hub-api:aos_hub_api",
     "//crates/hub/aos-hub-client:aos_hub_client",
     "//crates/modules/aos-module-docs:aos_module_docs",
@@ -64,7 +66,7 @@ rust_library(
     package = PACKAGE,
     proc_macro_deps = ["@aos_crates//:async-trait"],
     deps = COMMON_DEPS + [
-        "//crates/registry/aos-registry-client:aos_registry_client",
+        "//crates/registry/aos-registry-client:aos_registry_client_signing",
     ],
 )
 
@@ -73,6 +75,7 @@ rust_library(
     testonly = True,
     crate_name = "aos_registry_authoring",
     srcs = glob(["src/**/*.rs"]),
+    crate_features = ["test-support"],
     crate_root = "src/lib.rs",
     package = PACKAGE,
     proc_macro_deps = ["@aos_crates//:async-trait"],

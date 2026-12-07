@@ -184,6 +184,16 @@ pub enum Permission {
     CacheGcExecute,
     /// Manage only leases owned by the calling service account.
     CacheLeaseSelf,
+    /// Read package assessment inventories, status, scan receipts, alerts, schedules, and dispositions.
+    AssessmentRead,
+    /// Request, cancel, or retry package assessment scans.
+    AssessmentScan,
+    /// Manage recurring package assessment schedules.
+    AssessmentScheduleManage,
+    /// Acknowledge package assessment alert episodes.
+    AssessmentAlertAcknowledge,
+    /// Create or revoke reviewed package security dispositions.
+    AssessmentDispositionReview,
     /// Read the audit log.
     AuditRead,
     /// Full IAM administration (the owner-only verb).
@@ -229,6 +239,11 @@ impl Permission {
             Permission::CacheGcPlan => "cache.gc.plan",
             Permission::CacheGcExecute => "cache.gc.execute",
             Permission::CacheLeaseSelf => "cache.lease.self",
+            Permission::AssessmentRead => "assessment.read",
+            Permission::AssessmentScan => "assessment.scan",
+            Permission::AssessmentScheduleManage => "assessment.schedule.manage",
+            Permission::AssessmentAlertAcknowledge => "assessment.alert.acknowledge",
+            Permission::AssessmentDispositionReview => "assessment.disposition.review",
             Permission::AuditRead => "audit.read",
             Permission::IamAdmin => "iam.admin",
         }
@@ -274,6 +289,11 @@ impl Permission {
             "cache.gc.plan" => Some(Self::CacheGcPlan),
             "cache.gc.execute" => Some(Self::CacheGcExecute),
             "cache.lease.self" => Some(Self::CacheLeaseSelf),
+            "assessment.read" => Some(Self::AssessmentRead),
+            "assessment.scan" => Some(Self::AssessmentScan),
+            "assessment.schedule.manage" => Some(Self::AssessmentScheduleManage),
+            "assessment.alert.acknowledge" => Some(Self::AssessmentAlertAcknowledge),
+            "assessment.disposition.review" => Some(Self::AssessmentDispositionReview),
             "audit.read" => Some(Self::AuditRead),
             "iam.admin" => Some(Self::IamAdmin),
             _ => None,
@@ -336,6 +356,11 @@ pub fn role_grants(role: Role) -> &'static [Permission] {
             CacheGcPlan,
             CacheGcExecute,
             CacheLeaseSelf,
+            AssessmentRead,
+            AssessmentScan,
+            AssessmentScheduleManage,
+            AssessmentAlertAcknowledge,
+            AssessmentDispositionReview,
             AuditRead,
             IamAdmin,
         ],
@@ -370,6 +395,10 @@ pub fn role_grants(role: Role) -> &'static [Permission] {
             CacheRetentionManage,
             CacheGcPlan,
             CacheGcExecute,
+            AssessmentRead,
+            AssessmentScan,
+            AssessmentScheduleManage,
+            AssessmentAlertAcknowledge,
             AuditRead,
         ],
         Role::Maintainer => &[
@@ -386,6 +415,10 @@ pub fn role_grants(role: Role) -> &'static [Permission] {
             EndpointRead,
             GatewayRead,
             RouteRead,
+            AssessmentRead,
+            AssessmentScan,
+            AssessmentAlertAcknowledge,
+            AssessmentDispositionReview,
         ],
         Role::Developer => &[
             Read,
@@ -398,6 +431,9 @@ pub fn role_grants(role: Role) -> &'static [Permission] {
             EndpointRead,
             GatewayRead,
             RouteRead,
+            AssessmentRead,
+            AssessmentScan,
+            AssessmentAlertAcknowledge,
         ],
         Role::Viewer => &[
             Read,
@@ -409,6 +445,7 @@ pub fn role_grants(role: Role) -> &'static [Permission] {
             EndpointRead,
             GatewayRead,
             RouteRead,
+            AssessmentRead,
         ],
     }
 }
@@ -800,6 +837,11 @@ mod tests {
             CacheGcPlan,
             CacheGcExecute,
             CacheLeaseSelf,
+            AssessmentRead,
+            AssessmentScan,
+            AssessmentScheduleManage,
+            AssessmentAlertAcknowledge,
+            AssessmentDispositionReview,
             AuditRead,
             IamAdmin,
         ]
@@ -914,6 +956,9 @@ mod tests {
                 EndpointRead,
                 GatewayRead,
                 RouteRead,
+                AssessmentRead,
+                AssessmentScan,
+                AssessmentAlertAcknowledge,
             ]
             .into_iter()
             .collect()
@@ -935,6 +980,7 @@ mod tests {
                 EndpointRead,
                 GatewayRead,
                 RouteRead,
+                AssessmentRead,
             ]
             .into_iter()
             .collect()

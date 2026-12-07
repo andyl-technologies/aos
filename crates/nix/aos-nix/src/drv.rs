@@ -180,17 +180,17 @@ fn parse_drv_outputs(content: &str) -> Result<Vec<(String, String)>> {
     let len = bytes.len();
 
     let derive_start = content.find("Derive(").map(|i| i + 7).unwrap_or(0);
-    let list_start = match content[derive_start..].find('[') {
-        Some(offset) => derive_start + offset,
-        None => return Ok(outputs),
+    let Some(offset) = content[derive_start..].find('[') else {
+        return Ok(outputs);
     };
+    let list_start = derive_start + offset;
 
     let mut pos = list_start;
     while pos < len {
-        match content[pos..].find("(\"") {
-            Some(offset) => pos += offset + 1,
-            None => break,
-        }
+        let Some(offset) = content[pos..].find("(\"") else {
+            break;
+        };
+        pos += offset + 1;
 
         let depth: i32 = content[list_start..pos]
             .bytes()

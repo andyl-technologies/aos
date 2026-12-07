@@ -22,11 +22,11 @@ rust_library(
     deps = [
         "//crates/artifacts/aos-oci-types:aos_oci_types",
         "//crates/core/aos-core:aos_core",
+        "//crates/core/aos-sshsig:aos_sshsig",
     ] + aos_crates_deps([
         "anyhow",
         "base64",
         "crc32fast",
-        "ed25519-dalek",
         "flate2",
         "hex",
         "semver",
@@ -40,4 +40,5 @@ rust_library(
 rust_test(
     name = "aos_registry_format_test",
     crate = ":aos_registry_format",
+    deps = aos_crates_deps(["ed25519-dalek"]),
 )

@@ -160,7 +160,7 @@ Native handlers for host resources live in `crates/activation/`:
 | --- | --- |
 | `aos-activation-sysctl` | Kernel tunables, restoring displaced baselines on removal |
 | `aos-activation-nftables` | One owned nftables table, replaced atomically |
-| `aos-activation-bpf-lsm`, `aos-activation-bpf-network` | Package-selected BPF LSM and network policy pins |
+| `aos-activation-bpf` | Package-selected BPF LSM and network policy pins |
 | `aos-activation-filesystem` | Storage allocation and non-overlapping filesystem views |
 | `aos-activation-config-files` | Configuration files with durable ownership receipts |
 | `aos-activation-storage` | Block devices, encryption, and ZFS pools |

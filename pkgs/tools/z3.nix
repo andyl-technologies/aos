@@ -20,74 +20,35 @@
   sitePackages = "lib/python3.14/site-packages";
 in
   mkDerivation {
-    platformSupport = {
-      build = [
-        {
-          abi = ["gnu"];
-          os = ["linux"];
-        }
-      ];
-      host = [
-        {
-          abi = ["gnu"];
-          cpu = ["x86_64" "aarch64"];
-          os = ["linux"];
-        }
-      ];
-      target = [];
-      role = "public-package";
-    };
+    platformSupport = lib.packagePlatform.presets.linuxPublic;
     pname = "z3";
-    smokeTest = lib.qualification.commandProbe {
-      "primary" = {
-        "artifacts" = [];
-        "expected" = "Z3 reports sat with the unique model, then unsat.";
-        "files" = {
+    smokeTest = lib.qualification.singleCommandProbe {
+      primary = {
+        input = "An SMT-LIB script with one satisfiable and one unsatisfiable scope.";
+        operation = "Solve the script with the packaged z3 executable.";
+        expected = "Z3 reports sat with the unique model, then unsat.";
+        argv = ["@out@/bin/z3" "problem.smt2"];
+        files = {
           "problem.smt2" = "(set-option :produce-models true)\n(declare-const x Int)\n(declare-const b (_ BitVec 8))\n(push 1)\n(assert (= (* 3 x) 42))\n(assert (= (bvadd b #x01) #x00))\n(check-sat)\n(get-value (x b))\n(pop 1)\n(assert (and (> x 1) (< x 2)))\n(check-sat)\n";
         };
-        "input" = "An SMT-LIB script with one satisfiable and one unsatisfiable scope.";
-        "operation" = "Solve the script with the packaged z3 executable.";
-        "steps" = [
-          {
-            "argv" = [
-              "@out@/bin/z3"
-              "problem.smt2"
-            ];
-            "exit_code" = 0;
-            "stderr" = {
-              "exact" = "";
-            };
-            "stdout" = {
-              "exact" = "sat\n((x 14)\n (b #xff))\nunsat\n";
-            };
-          }
-        ];
+        stdout = "sat\n((x 14)\n (b #xff))\nunsat\n";
+        stderr = "";
       };
-      "badInput" = {
-        "artifacts" = [];
-        "expected" = "Z3 reports an SMT-LIB parse error and returns failure.";
-        "files" = {
+      badInput = {
+        input = "An SMT-LIB script with an unterminated assertion.";
+        operation = "Solve the malformed script with the packaged z3 executable.";
+        expected = "Z3 reports an SMT-LIB parse error and returns failure.";
+        argv = [
+          "@python@"
+          "-c"
+          "import subprocess\nimport sys\nresult = subprocess.run([\"@out@/bin/z3\", \"broken.smt2\"], capture_output=True, text=True)\nassert result.returncode != 0 and \"(error \" in result.stdout\n\nsys.stderr.write(\"z3 rejected invalid input\\n\")\nraise SystemExit(7)\n"
+        ];
+        files = {
           "broken.smt2" = "(declare-const x Int)\n(assert (= x\n";
         };
-        "input" = "An SMT-LIB script with an unterminated assertion.";
-        "operation" = "Solve the malformed script with the packaged z3 executable.";
-        "steps" = [
-          {
-            "argv" = [
-              "@python@"
-              "-c"
-              "import subprocess\nimport sys\nresult = subprocess.run([\"@out@/bin/z3\", \"broken.smt2\"], capture_output=True, text=True)\nassert result.returncode != 0 and \"(error \" in result.stdout\n\nsys.stderr.write(\"z3 rejected invalid input\\n\")\nraise SystemExit(7)\n"
-            ];
-            "exit_code" = 7;
-            "observes_rejection" = true;
-            "stderr" = {
-              "exact" = "z3 rejected invalid input\n";
-            };
-            "stdout" = {
-              "exact" = "";
-            };
-          }
-        ];
+        exitCode = 7;
+        stdout = "";
+        stderr = "z3 rejected invalid input\n";
       };
     };
 

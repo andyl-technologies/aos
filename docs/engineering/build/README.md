@@ -39,7 +39,8 @@ Packages never hand-write those flags; they list their dependencies in
 `buildDeps`, `runtimeDeps`, and `propagatedDeps`, and the wrapper and
 environment are derived from those lists.
 
-`lib/derivations.nix` implements `mkDerivation`, which runs the declared phases
-under the stdenv's shell and `PATH`. `pkgs/default.nix` layers the language
-builders on top of it: `mkCargoPackage` and its artifact and test variants,
-`mkGoPackage`, and `mkBazelPackage`.
+`lib/derivations/mk-derivation.nix` (re-exported via `lib/derivations.nix`)
+implements `mkDerivation`, which runs the declared phases under the stdenv's
+shell and `PATH`. `pkgs/default.nix` layers the language builders on top of it:
+`mkCargoPackage` and its artifact and test variants, `mkGoPackage`, and
+`mkBazelPackage`.

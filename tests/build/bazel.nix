@@ -107,14 +107,20 @@
       "crates/packages/aos-build-server"
       "crates/packages/aos-deployment"
       "crates/packages/aos-deployment-format"
+      "crates/packages/aos-image-rollout"
       "crates/packages/aos-nix-cache"
+      "crates/packages/aos-package-attestation"
       "crates/packages/aos-package-manager"
       "crates/registry/aos-registry-authoring"
       "crates/registry/aos-registry-client"
       "crates/registry/aos-registry-format"
+      "crates/release/aos-advisory"
+      "crates/release/aos-assessment"
       "crates/release/aos-image-finalizer"
+      "crates/release/aos-maintain-engine"
       "crates/release/aos-package-maintenance"
       "crates/release/aos-release-coordinator"
+      "crates/release/aos-release-engine"
       "crates/release/aos-release-format"
       "crates/transfer/aos-transfer"
     ];
@@ -134,8 +140,7 @@
       "crates/accache/accache"
       "crates/accache/accache-frontend"
       "crates/activation/aos-activation"
-      "crates/activation/aos-activation-bpf-lsm"
-      "crates/activation/aos-activation-bpf-network"
+      "crates/activation/aos-activation-bpf"
       "crates/activation/aos-activation-config-files"
       "crates/activation/aos-activation-filesystem"
       "crates/activation/aos-activation-kubernetes"
@@ -155,8 +160,8 @@
     extraFiles = ebpfSecurityFiles;
     analysisTargets = [
       "//crates/accache/accache:package"
-      "//crates/activation/aos-activation-bpf-lsm:package"
-      "//crates/activation/aos-activation-bpf-network:package"
+      "//crates/activation/aos-activation-bpf:lsm_package"
+      "//crates/activation/aos-activation-bpf:network_package"
       "//crates/activation/aos-activation-nftables:package"
       "//crates/activation/aos-activation-nix-store:package"
       "//crates/activation/aos-activation-storage:package"
@@ -199,6 +204,7 @@
       "crates/registry/aos-registry-client"
       "crates/registry/aos-registry-format"
       "crates/registry/aos-registry-web"
+      "crates/release/aos-assessment"
       "crates/release/aos-release-format"
       "crates/transfer/aos-transfer"
     ];
@@ -371,12 +377,18 @@ in
         "//crates/packages/aos-build-server:aos_build_server_test"
         "//crates/packages/aos-deployment:aos_deployment_session_test"
         "//crates/packages/aos-deployment:aos_deployment_test"
+        "//crates/packages/aos-image-rollout:aos_image_rollout_test"
         "//crates/packages/aos-nix-cache:aos_nix_cache_test"
+        "//crates/packages/aos-package-attestation:aos_package_attestation_test"
         "//crates/packages/aos-package-manager:aos_package_manager_test"
         "//crates/registry/aos-registry-authoring:aos_registry_authoring_test"
         "//crates/registry/aos-registry-client:aos_registry_client_test"
+        "//crates/release/aos-advisory:aos_advisory_test"
+        "//crates/release/aos-assessment:aos_assessment_test"
+        "//crates/release/aos-maintain-engine:aos_maintain_engine_test"
         "//crates/release/aos-package-maintenance:aos_package_maintenance_test"
         "//crates/release/aos-release-coordinator:aos_release_coordinator_test"
+        "//crates/release/aos-release-engine:aos_release_engine_test"
         "//crates/transfer/aos-transfer:aos_transfer_test"
       ];
     };
@@ -423,8 +435,7 @@ in
       targets = [
         "//crates/accache/accache:accache_test"
         "//crates/accache/accache-frontend:accache_frontend_test"
-        "//crates/activation/aos-activation-bpf-lsm:aos_activation_bpf_lsm_test"
-        "//crates/activation/aos-activation-bpf-network:aos_activation_bpf_network_test"
+        "//crates/activation/aos-activation-bpf:aos_activation_bpf_test"
         "//crates/activation/aos-activation-config-files:aos_activation_config_files_test"
         "//crates/activation/aos-activation-filesystem:aos_activation_filesystem_test"
         "//crates/activation/aos-activation-kubernetes:aos_activation_kubernetes_test"
@@ -432,6 +443,7 @@ in
         "//crates/activation/aos-activation-nix-store:aos_activation_nix_store_test"
         "//crates/activation/aos-activation-storage:aos_activation_storage_test"
         "//crates/activation/aos-activation-sysctl:aos_activation_sysctl_test"
+        "//crates/activation/aos-activation-systemd:aos_activation_systemd_test"
         "//crates/activation/aos-activation-systemd:aos_systemd_credential_encrypt_test"
         "//crates/activation/aos-activation-systemd:aos_systemd_native_resource_provider_test"
       ];
@@ -441,8 +453,8 @@ in
       workspace = activationAndAccacheWorkspace;
       targets = [
         "//crates/accache/accache:package"
-        "//crates/activation/aos-activation-bpf-lsm:package"
-        "//crates/activation/aos-activation-bpf-network:package"
+        "//crates/activation/aos-activation-bpf:lsm_package"
+        "//crates/activation/aos-activation-bpf:network_package"
         "//crates/activation/aos-activation-config-files:package"
         "//crates/activation/aos-activation-filesystem:package"
         "//crates/activation/aos-activation-kubernetes:package"
@@ -816,8 +828,8 @@ in
       pname = "aos-bazel-static-and-ebpf-build";
       workspace = activationAndAccacheWorkspace;
       targets = [
-        "//crates/activation/aos-activation-bpf-lsm:package"
-        "//crates/activation/aos-activation-bpf-network:package"
+        "//crates/activation/aos-activation-bpf:lsm_package"
+        "//crates/activation/aos-activation-bpf:network_package"
         "//crates/activation/aos-activation-nix-store:package"
       ];
     };
@@ -829,17 +841,17 @@ in
       runtimeDeps = [];
     };
     ebpf-lsm-package = pkgs.mkAosBazelPackage {
-      pname = "aos-activation-bpf-lsm";
+      pname = "aos-ebpf-lsm-policy";
       version = "0.1.0";
       build = static-and-ebpf-build;
-      packageLabel = "//crates/activation/aos-activation-bpf-lsm:package";
+      packageLabel = "//crates/activation/aos-activation-bpf:lsm_package";
       runtimeDeps = [pkgs.gcc-libs pkgs.libbpf pkgs.json-c];
     };
     ebpf-net-package = pkgs.mkAosBazelPackage {
-      pname = "aos-activation-bpf-network";
+      pname = "aos-ebpf-net-policy";
       version = "0.1.0";
       build = static-and-ebpf-build;
-      packageLabel = "//crates/activation/aos-activation-bpf-network:package";
+      packageLabel = "//crates/activation/aos-activation-bpf:network_package";
       runtimeDeps = [pkgs.gcc-libs pkgs.libbpf pkgs.json-c];
     };
     cross-aarch64-build =
@@ -1028,14 +1040,20 @@ in
         "crates/packages/aos-build-server"
         "crates/packages/aos-deployment"
         "crates/packages/aos-deployment-format"
+        "crates/packages/aos-image-rollout"
         "crates/packages/aos-nix-cache"
+        "crates/packages/aos-package-attestation"
         "crates/packages/aos-package-manager"
         "crates/registry/aos-registry-authoring"
         "crates/registry/aos-registry-client"
         "crates/registry/aos-registry-format"
+        "crates/release/aos-advisory"
+        "crates/release/aos-assessment"
         "crates/release/aos-image-finalizer"
+        "crates/release/aos-maintain-engine"
         "crates/release/aos-package-maintenance"
         "crates/release/aos-release-coordinator"
+        "crates/release/aos-release-engine"
         "crates/release/aos-release-format"
         "crates/transfer/aos-transfer"
       ];

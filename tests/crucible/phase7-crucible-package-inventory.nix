@@ -4,7 +4,7 @@
   attrPath ? "checks.crucible.phase7.cruciblePackageInventory",
 }: let
   packagingDoc = builtins.readFile ../../docs/engineering/crucible/packaging.md;
-  pkgsDefault = builtins.readFile ../../pkgs/default.nix;
+  pkgsDefault = builtins.concatStringsSep "\n" [(builtins.readFile ../../pkgs/default.nix) (builtins.readFile ../../pkgs/build-support/_stdenv-packages.nix)];
   qemuNix = builtins.readFile ../../pkgs/emulation/qemu.nix;
   pluginNix = builtins.readFile ../../pkgs/emulation/crucible-qemu-plugin.nix;
   linuxCrucibleNix = builtins.readFile ../../pkgs/kernel/linux-crucible.nix;
@@ -253,7 +253,7 @@
     ++ failuresFor "pkgs/default.nix" pkgsDefault [
       {
         label = "package auto-discovery";
-        needle = "discoverPackages ./.";
+        needle = "discoverPackageEntries ./.";
       }
       {
         label = "qemu-crucible explicit override";

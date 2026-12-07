@@ -9,7 +9,8 @@
       scope = ["system" "initrd"];
       packages = [pkgs.systemd];
       operatorModules = [operator];
-    }).config;
+    })
+    .config;
   seed = config:
     import ../../pkgs/system/_systemd-abilities/platform/_identity-bootstrap.nix {
       inherit lib shells;
@@ -26,11 +27,14 @@
       scope = ["system"];
       packages = [pkgs.systemd pkgs.dbus];
       operatorModules = [operator];
-    }).config;
+    })
+    .config;
   hostSeed = config:
     (import ../../pkgs/system/_systemd-abilities/platform/account-seed.nix {
       inherit config lib pkgs;
-    }).environment.etc;
+    })
+    .environment
+    .etc;
   hostBaseline = host {};
   hostAccounts = hostSeed hostBaseline;
   nativeHostRows = config:

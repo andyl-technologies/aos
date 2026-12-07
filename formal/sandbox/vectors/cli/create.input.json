@@ -1,0 +1,21 @@
+{
+  "argv": [
+    "create",
+    "dev",
+    "--image",
+    "/nix/store/7z1c5l2w9kq3-aos-base-image",
+    "--memory=2G",
+    "--cpu",
+    "200",
+    "--allow",
+    "internet:443/tcp",
+    "--allow",
+    "sandbox:db:5432",
+    "--publish",
+    "8080:80",
+    "--dns",
+    "on",
+    "--share",
+    "group:dev=operator"
+  ]
+}

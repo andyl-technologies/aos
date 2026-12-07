@@ -1,0 +1,15 @@
+[package]
+name = "aos-sshsig"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+description = "Strict pure-Rust, wasm32-clean Ed25519 OpenSSH SSHSIG parsing, signing, and verification"
+
+[dependencies]
+base64.workspace = true
+ed25519-dalek.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true

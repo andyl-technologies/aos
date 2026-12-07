@@ -42,7 +42,7 @@ pub(in crate::commands::hub) async fn placement_equivalence(
             .await
         }
         HubPlacementEquivalenceCmd::Confirm { command } => match command {
-            HubPlacementEquivalenceConfirmCmd::Plan {
+            HubPlacementEquivalenceConfirmCmd::Plan(crate::cli::HubPlacementEquivalenceConfirmPlanArgs {
                 request,
                 surface,
                 placement_a,
@@ -50,7 +50,7 @@ pub(in crate::commands::hub) async fn placement_equivalence(
                 if_a_version,
                 if_b_version,
                 if_version,
-            } => {
+            }) => {
                 anyhow::ensure!(
                     !if_a_version.is_empty(),
                     "placement equivalence confirmation requires a non-empty --if-a-version"
@@ -93,11 +93,11 @@ pub(in crate::commands::hub) async fn placement_equivalence(
             }
         },
         HubPlacementEquivalenceCmd::Remove { command } => match command {
-            HubPlacementEquivalenceRemoveCmd::Plan {
+            HubPlacementEquivalenceRemoveCmd::Plan(crate::cli::HubPlacementEquivalenceRemovePlanArgs {
                 request,
                 equivalence,
                 if_version,
-            } => {
+            }) => {
                 plan_delete_topology_resource(
                     printer,
                     request,

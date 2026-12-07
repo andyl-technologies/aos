@@ -29,7 +29,7 @@
   phase1TestingStandards = builtins.readFile ./phase1-testing-standards.nix;
   defaultChecks = builtins.readFile ./default.nix;
   gateCiWiring = builtins.readFile ./phase7-crucible-gate-ci-wiring.nix;
-  rootDefault = builtins.readFile ../../default.nix;
+  rootDefault = builtins.readFile ./_fleet-checks.nix;
   fleetStorePackage = builtins.readFile ../../pkgs/tools/crucible-fleet-store.nix;
 
   inherit (import ./_lib.nix {inherit lib;}) hasInfix failuresFor forbiddenFor;

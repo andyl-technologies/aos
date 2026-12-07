@@ -1,12 +1,12 @@
 //! Executes bounded native ancillary resource invocations using systemd ownership records.
 
-#[path = "../resource_effects/mod.rs"]
-mod resource_effects;
+#![forbid(unsafe_code)]
 
 use std::io::{Read, Write};
 
 use anyhow::{Context, Result, bail};
 use aos_activation::activation::Invocation;
+use aos_activation_systemd::resource_effects;
 
 #[tokio::main]
 async fn main() {

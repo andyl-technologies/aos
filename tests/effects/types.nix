@@ -6,7 +6,9 @@ let
     (lib.evalModules {
       inherit lib;
       modules = [{options.value = lib.mkOption {inherit type;};}] ++ builtins.map (value: {config.value = value;}) values;
-    }).config.value;
+    })
+    .config
+    .value;
   rejects = type: values: !(builtins.tryEval (builtins.deepSeq (evaluate type values) true)).success;
   variant = name:
     lib.types.submodule {
@@ -113,7 +115,10 @@ in {
       type = lib.types.str;
       default = name;
     };
-  }))).fields.label.kind
+  })))
+  .fields
+  .label
+  .kind
   == "string"; true;
   canonicalEnumDocumentation = assert (project (lib.types.enum ["transaction" "instance" "persistent"])).values
   == [

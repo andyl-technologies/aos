@@ -33,7 +33,7 @@ pub(super) fn seed_text(input: &ResourceGroup) -> Result<String> {
 /// # Errors
 /// Returns an error for malformed inputs, duplicate names, unsafe output paths,
 /// or failure to write the exact shared seed definitions.
-pub(crate) fn render_resource_groups(bytes: &[u8], output: &Path) -> Result<()> {
+pub fn render_resource_groups(bytes: &[u8], output: &Path) -> Result<()> {
     let inputs: Vec<ResourceGroup> = serde_json::from_slice(bytes)?;
     let mut names = BTreeSet::new();
     let mut definitions = Vec::new();
@@ -65,21 +65,8 @@ pub(crate) fn render_resource_groups(bytes: &[u8], output: &Path) -> Result<()> 
 fn canonical_member(target: &Path) -> Result<()> {
     let text = target.to_str().context("image group member is not UTF-8")?;
     normalized_path(text)?;
-    let suffix = target
-        .strip_prefix("/nix/store")
-        .context("image group member is outside the immutable store")?;
-    let mut parts = suffix.components();
-    let Some(Component::Normal(root)) = parts.next() else {
-        anyhow::bail!("image group has no store root")
-    };
-    let root = root.to_str().context("image group root is not UTF-8")?;
     ensure!(
-        root.len() > 33
-            && root.as_bytes()[32] == b'-'
-            && root.as_bytes()[..32]
-                .iter()
-                .all(|byte| b"0123456789abcdfghijklmnpqrsvwxyz".contains(byte))
-            && parts.next().is_some(),
+        aos_core::nix_base32::validate_store_subpath(text),
         "image group is not a canonical store member"
     );
     Ok(())

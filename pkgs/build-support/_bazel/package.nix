@@ -2,6 +2,8 @@
 {
   pkgs,
   lib,
+  addBuilderOverrides,
+  defaultWorkspaceSources,
   aosBazelWorkspace,
   aosBazelCrossWorkspace,
   aosBazelRepositories,
@@ -9,191 +11,190 @@
   mkAosBazelRuntimeTools,
   mkAosBazelWorkspace,
   mkAosBazelBuild,
-}: {
-  pname,
-  version,
-  src ? null,
-  packageLabel,
-  build ? null,
-  packageName ? pname,
-  packageVersion ? version,
-  extraPackages ? [],
-  targets ? [packageLabel] ++ map (spec: spec.label) extraPackages,
-  sharedBuildCache ? true,
-  bazelFlags ? [],
-  extraRuntimeEnv ? {},
-  hubConsoleDist ? null,
-  workspace ? null,
-  sourceDirectories ? null,
-  extraFiles ? [],
-  repositories ? null,
-  analysisTargets ? null,
-  buildDeps ? [],
-  runtimeDeps ? [],
-  propagatedDeps ? [],
-  meta ? {},
-  platformSupport ? null,
-  smokeTest ? null,
-  module ? null,
-  moduleDeps ? [],
-  outputs ? null,
-  outputPackages ? null,
-  outputChecks ? null,
-  disallowedReferences ? null,
-  disallowedRequisites ? null,
-  nukeRefsKeep ? null,
-  NIX_LDFLAGS ? null,
-  dontStrip ? null,
-  dontPatchELF ? null,
-  checks ? null,
-  passthru ? {},
-  preInstall ? "",
-  postInstall ? "",
 }: let
-  resolvedBuild =
-    if build != null
-    then
-      assert bazelFlags
-      == []
-      && extraRuntimeEnv == {}
-      && hubConsoleDist == null
-      && workspace == null
-      && sourceDirectories == null
-      && extraFiles == []
-      && repositories == null
-      && analysisTargets == null; build
-    else let
-      isCross = pkgs.stdenv.isCross;
-      targetCpu =
-        if pkgs.stdenv.hostPlatform.isAarch64
-        then "aarch64"
-        else if pkgs.stdenv.hostPlatform.isx86_64
-        then "x86_64"
-        else throw "mkAosBazelPackage: unsupported Linux CPU '${pkgs.stdenv.hostPlatform.system}'";
-      defaultWorkspace =
-        if isCross
-        then aosBazelCrossWorkspace
-        else aosBazelWorkspace;
-      defaultRepos =
-        if isCross
-        then aosBazelCrossRepositories
-        else aosBazelRepositories;
-      workspaceBuilder =
-        if isCross
-        then pkgs.buildPackages.mkAosBazelWorkspace
-        else mkAosBazelWorkspace;
-      bazelBuilder =
-        if isCross
-        then pkgs.buildPackages.mkAosBazelBuild
-        else mkAosBazelBuild;
-      resolvedRepositories =
-        if repositories != null
-        then repositories
-        else if extraRuntimeEnv != {} || hubConsoleDist != null
-        then
-          defaultRepos
-          // {
-            aos_runtime_tools = mkAosBazelRuntimeTools {
-              runtimePkgs = pkgs;
-              extraEnvFiles = extraRuntimeEnv;
-              inherit hubConsoleDist;
-            };
-          }
-        else defaultRepos;
-      resolvedWorkspace =
-        if workspace != null
-        then workspace
-        else if sourceDirectories == null && extraFiles == [] && repositories == null && extraRuntimeEnv == {} && hubConsoleDist == null
-        then defaultWorkspace
-        else
-          workspaceBuilder ({
-              root = ../../..;
-              sourceDirectories =
-                if sourceDirectories != null
-                then sourceDirectories
-                else ["api/proto" "crates" "tests/crucible/fixtures" "tools/bazel"];
-              extraFiles =
-                if sourceDirectories != null
-                then extraFiles
-                else
-                  [
-                    "pkgs/security/BUILD.bazel"
-                    "pkgs/security/aos-ebpf-lsm-policy.bpf.c"
-                    "pkgs/security/aos-ebpf-lsm-policy.c"
-                    "pkgs/security/aos-ebpf-net-policy.bpf.c"
-                    "pkgs/security/aos-ebpf-net-policy.c"
-                  ]
-                  ++ extraFiles;
-              toolchains = defaultWorkspace.toolchains;
-              repositories = resolvedRepositories;
+  mkAosBazelPackage = args @ {
+    pname,
+    version,
+    src ? null,
+    packageLabel,
+    catalogName ? null,
+    build ? null,
+    packageName ? pname,
+    packageVersion ? version,
+    extraPackages ? [],
+    targets ? [packageLabel] ++ map (spec: spec.label) extraPackages,
+    sharedBuildCache ? true,
+    bazelFlags ? [],
+    extraRuntimeEnv ? {},
+    hubConsoleDist ? null,
+    workspace ? null,
+    sourceDirectories ? null,
+    extraFiles ? [],
+    repositories ? null,
+    analysisTargets ? null,
+    buildDeps ? [],
+    runtimeDeps ? [],
+    propagatedDeps ? [],
+    meta ? {},
+    platformSupport ? null,
+    smokeTest ? null,
+    module ? null,
+    moduleDeps ? [],
+    outputs ? null,
+    outputPackages ? null,
+    outputChecks ? null,
+    disallowedReferences ? null,
+    disallowedRequisites ? null,
+    nukeRefsKeep ? null,
+    NIX_LDFLAGS ? null,
+    dontStrip ? null,
+    dontPatchELF ? null,
+    checks ? null,
+    passthru ? {},
+    preInstall ? "",
+    postInstall ? "",
+  }: let
+    resolvedBuild =
+      if build != null
+      then
+        assert bazelFlags
+        == []
+        && extraRuntimeEnv == {}
+        && hubConsoleDist == null
+        && workspace == null
+        && sourceDirectories == null
+        && extraFiles == []
+        && repositories == null
+        && analysisTargets == null; build
+      else let
+        isCross = pkgs.stdenv.isCross;
+        targetCpu =
+          if pkgs.stdenv.hostPlatform.isAarch64
+          then "aarch64"
+          else if pkgs.stdenv.hostPlatform.isx86_64
+          then "x86_64"
+          else throw "mkAosBazelPackage: unsupported Linux CPU '${pkgs.stdenv.hostPlatform.system}'";
+        defaultWorkspace =
+          if isCross
+          then aosBazelCrossWorkspace
+          else aosBazelWorkspace;
+        defaultRepos =
+          if isCross
+          then aosBazelCrossRepositories
+          else aosBazelRepositories;
+        workspaceBuilder =
+          if isCross
+          then pkgs.buildPackages.mkAosBazelWorkspace
+          else mkAosBazelWorkspace;
+        bazelBuilder =
+          if isCross
+          then pkgs.buildPackages.mkAosBazelBuild
+          else mkAosBazelBuild;
+        resolvedRepositories =
+          if repositories != null
+          then repositories
+          else if extraRuntimeEnv != {} || hubConsoleDist != null
+          then
+            defaultRepos
+            // {
+              aos_runtime_tools = mkAosBazelRuntimeTools {
+                runtimePkgs = pkgs;
+                extraEnvFiles = extraRuntimeEnv;
+                inherit hubConsoleDist;
+              };
             }
-            // lib.optionalAttrs (analysisTargets != null) {inherit analysisTargets;});
-      effectiveBazelFlags =
-        ["-c" "opt"]
-        ++ lib.optionals isCross ["--platforms=//tools/bazel/toolchains:linux_${targetCpu}"]
-        ++ bazelFlags;
-    in
-      bazelBuilder {
-        pname = "${pname}-bazel-build";
-        inherit version sharedBuildCache targets;
-        workspace = resolvedWorkspace;
-        bazelFlags = effectiveBazelFlags;
-      };
+          else defaultRepos;
+        resolvedWorkspace =
+          if workspace != null
+          then workspace
+          else if sourceDirectories == null && extraFiles == [] && repositories == null && extraRuntimeEnv == {} && hubConsoleDist == null
+          then defaultWorkspace
+          else
+            workspaceBuilder ({
+                root = ../../..;
+                sourceDirectories =
+                  if sourceDirectories != null
+                  then sourceDirectories
+                  else defaultWorkspaceSources.sourceDirectories;
+                extraFiles =
+                  if sourceDirectories != null
+                  then extraFiles
+                  else defaultWorkspaceSources.extraFiles ++ extraFiles;
+                toolchains = defaultWorkspace.toolchains;
+                repositories = resolvedRepositories;
+              }
+              // lib.optionalAttrs (analysisTargets != null) {inherit analysisTargets;});
+        effectiveBazelFlags =
+          ["-c" "opt"]
+          ++ lib.optionals isCross ["--platforms=//tools/bazel/toolchains:linux_${targetCpu}"]
+          ++ bazelFlags;
+      in
+        bazelBuilder {
+          pname = "${pname}-bazel-build";
+          inherit version sharedBuildCache targets;
+          workspace = resolvedWorkspace;
+          bazelFlags = effectiveBazelFlags;
+        };
 
-  installSpecs =
-    [
-      {
-        label = packageLabel;
-        name = packageName;
-        version = packageVersion;
-      }
-    ]
-    ++ extraPackages;
-
-  installCommands =
-    lib.concatMapStringsSep "\n" (spec: ''
-      ${pkgs.buildPackages.python3}/bin/python3 ${../../../tools/bazel/metadata/install_package.py} \
-        --build ${resolvedBuild} --label ${lib.escapeShellArg spec.label} \
-        --name ${lib.escapeShellArg spec.name} --version ${lib.escapeShellArg spec.version} \
-        --output "$out"
-    '')
-    installSpecs;
-in
-  pkgs.mkDerivation ({
-      inherit pname version src runtimeDeps propagatedDeps meta;
-      sharedBuildCache = false;
-      buildDeps = [pkgs.buildPackages.python3] ++ buildDeps;
-      # Dynamic Bazel-linked binaries link libgcc_s from the AOS GCC runtime
-      # toolchain; preserve it during reference scrubbing without polluting
-      # each recipe's declared runtimeDeps (static binaries hold no reference).
-      nukeRefsKeep =
-        (
-          if nukeRefsKeep != null
-          then nukeRefsKeep
-          else []
-        )
-        ++ [pkgs.gcc-libs];
-      passthru = passthru // {bazelBuild = resolvedBuild;};
-      phases = [
+    installSpecs =
+      [
         {
-          name = "install";
-          script = ''
-            ${preInstall}
-            ${installCommands}
-            ${postInstall}
-          '';
+          label = packageLabel;
+          name = packageName;
+          version = packageVersion;
         }
-      ];
-    }
-    // lib.optionalAttrs (platformSupport != null) {inherit platformSupport;}
-    // lib.optionalAttrs (smokeTest != null) {inherit smokeTest;}
-    // lib.optionalAttrs (module != null) {inherit module moduleDeps;}
-    // lib.optionalAttrs (outputs != null) {inherit outputs;}
-    // lib.optionalAttrs (outputPackages != null) {inherit outputPackages;}
-    // lib.optionalAttrs (outputChecks != null) {inherit outputChecks;}
-    // lib.optionalAttrs (disallowedReferences != null) {inherit disallowedReferences;}
-    // lib.optionalAttrs (disallowedRequisites != null) {inherit disallowedRequisites;}
-    // lib.optionalAttrs (NIX_LDFLAGS != null) {inherit NIX_LDFLAGS;}
-    // lib.optionalAttrs (dontStrip != null) {inherit dontStrip;}
-    // lib.optionalAttrs (dontPatchELF != null) {inherit dontPatchELF;}
-    // lib.optionalAttrs (checks != null) {inherit checks;})
+      ]
+      ++ extraPackages;
+
+    installCommands =
+      lib.concatMapStringsSep "\n" (spec: ''
+        ${pkgs.buildPackages.python3}/bin/python3 ${../../../tools/bazel/metadata/install_package.py} \
+          --build ${resolvedBuild} --label ${lib.escapeShellArg spec.label} \
+          --name ${lib.escapeShellArg spec.name} --version ${lib.escapeShellArg spec.version} \
+          --output "$out"
+      '')
+      installSpecs;
+  in
+    addBuilderOverrides mkAosBazelPackage args (
+      pkgs.mkDerivation ({
+          inherit pname version src runtimeDeps propagatedDeps meta;
+          sharedBuildCache = false;
+          buildDeps = [pkgs.buildPackages.python3] ++ buildDeps;
+          # Dynamic Bazel-linked binaries link libgcc_s from the AOS GCC runtime
+          # toolchain; preserve it during reference scrubbing without polluting
+          # each recipe's declared runtimeDeps (static binaries hold no reference).
+          nukeRefsKeep =
+            (
+              if nukeRefsKeep != null
+              then nukeRefsKeep
+              else []
+            )
+            ++ [pkgs.gcc-libs];
+          passthru = passthru // {bazelBuild = resolvedBuild;};
+          phases = [
+            {
+              name = "install";
+              script = ''
+                ${preInstall}
+                ${installCommands}
+                ${postInstall}
+              '';
+            }
+          ];
+        }
+        // lib.optionalAttrs (catalogName != null) {inherit catalogName;}
+        // lib.optionalAttrs (platformSupport != null) {inherit platformSupport;}
+        // lib.optionalAttrs (smokeTest != null) {inherit smokeTest;}
+        // lib.optionalAttrs (module != null) {inherit module moduleDeps;}
+        // lib.optionalAttrs (outputs != null) {inherit outputs;}
+        // lib.optionalAttrs (outputPackages != null) {inherit outputPackages;}
+        // lib.optionalAttrs (outputChecks != null) {inherit outputChecks;}
+        // lib.optionalAttrs (disallowedReferences != null) {inherit disallowedReferences;}
+        // lib.optionalAttrs (disallowedRequisites != null) {inherit disallowedRequisites;}
+        // lib.optionalAttrs (NIX_LDFLAGS != null) {inherit NIX_LDFLAGS;}
+        // lib.optionalAttrs (dontStrip != null) {inherit dontStrip;}
+        // lib.optionalAttrs (dontPatchELF != null) {inherit dontPatchELF;}
+        // lib.optionalAttrs (checks != null) {inherit checks;})
+    );
+in
+  mkAosBazelPackage

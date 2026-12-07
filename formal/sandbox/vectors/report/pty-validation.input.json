@@ -1,0 +1,35 @@
+{
+  "kind": "pty",
+  "cases": [
+    {
+      "character": true,
+      "major": 5,
+      "minor": 2,
+      "magic": 7377
+    },
+    {
+      "character": false,
+      "major": 5,
+      "minor": 2,
+      "magic": 7377
+    },
+    {
+      "character": true,
+      "major": 1,
+      "minor": 3,
+      "magic": 7377
+    },
+    {
+      "character": true,
+      "major": 5,
+      "minor": 2,
+      "magic": 16914836
+    },
+    {
+      "character": true,
+      "major": 5,
+      "minor": 0,
+      "magic": 7377
+    }
+  ]
+}

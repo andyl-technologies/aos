@@ -34,21 +34,6 @@ impl Default for PoolConfig {
     }
 }
 
-/// Statistics about the connection pool.
-///
-/// A point-in-time snapshot returned by [`ConnectionPool::stats`].
-#[derive(Debug, Clone)]
-pub struct PoolStats {
-    /// Number of active connections per host.
-    pub per_host: BTreeMap<String, usize>,
-    /// Total number of active connections.
-    pub total_active: usize,
-    /// Maximum connections configured per host.
-    pub max_per_host: usize,
-    /// Maximum total connections configured.
-    pub max_total: usize,
-}
-
 /// A RAII permit that represents an active connection slot.
 ///
 /// When dropped, the connection slot is released back to both the
@@ -56,20 +41,6 @@ pub struct PoolStats {
 pub struct PoolPermit {
     _host_permit: OwnedSemaphorePermit,
     _global_permit: OwnedSemaphorePermit,
-    host: String,
-    active_counts: Arc<Mutex<BTreeMap<String, usize>>>,
-}
-
-impl Drop for PoolPermit {
-    fn drop(&mut self) {
-        let mut counts = self.active_counts.lock().unwrap();
-        if let Some(count) = counts.get_mut(&self.host) {
-            *count = count.saturating_sub(1);
-            if *count == 0 {
-                counts.remove(&self.host);
-            }
-        }
-    }
 }
 
 /// Connection pool manager.
@@ -81,7 +52,6 @@ pub struct ConnectionPool {
     config: PoolConfig,
     global_semaphore: Arc<Semaphore>,
     host_semaphores: Mutex<BTreeMap<String, Arc<Semaphore>>>,
-    active_counts: Arc<Mutex<BTreeMap<String, usize>>>,
 }
 
 impl ConnectionPool {
@@ -90,7 +60,6 @@ impl ConnectionPool {
         Self {
             global_semaphore: Arc::new(Semaphore::new(config.max_total_connections)),
             host_semaphores: Mutex::new(BTreeMap::new()),
-            active_counts: Arc::new(Mutex::new(BTreeMap::new())),
             config,
         }
     }
@@ -110,14 +79,18 @@ impl ConnectionPool {
     pub async fn acquire(&self, host: &str) -> PoolPermit {
         // Get or create the per-host semaphore.
         let host_sem = {
-            let mut sems = self.host_semaphores.lock().unwrap();
+            let mut sems = self
+                .host_semaphores
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             sems.entry(host.to_string())
                 .or_insert_with(|| Arc::new(Semaphore::new(self.config.max_connections_per_host)))
                 .clone()
         };
 
         // Acquire both permits (global first to prevent deadlock with
-        // consistent ordering).
+        // consistent ordering). Pool semaphores are never closed.
+        #[allow(clippy::expect_used)]
         let global_permit = self
             .global_semaphore
             .clone()
@@ -125,35 +98,15 @@ impl ConnectionPool {
             .await
             .expect("global semaphore closed");
 
+        #[allow(clippy::expect_used)]
         let host_permit = host_sem
             .acquire_owned()
             .await
             .expect("host semaphore closed");
 
-        // Track active count.
-        {
-            let mut counts = self.active_counts.lock().unwrap();
-            *counts.entry(host.to_string()).or_insert(0) += 1;
-        }
-
         PoolPermit {
             _host_permit: host_permit,
             _global_permit: global_permit,
-            host: host.to_string(),
-            active_counts: Arc::clone(&self.active_counts),
-        }
-    }
-
-    /// Get current pool statistics.
-    pub fn stats(&self) -> PoolStats {
-        let counts = self.active_counts.lock().unwrap();
-        let total: usize = counts.values().sum();
-
-        PoolStats {
-            per_host: counts.clone(),
-            total_active: total,
-            max_per_host: self.config.max_connections_per_host,
-            max_total: self.config.max_total_connections,
         }
     }
 
@@ -167,7 +120,10 @@ impl std::fmt::Debug for ConnectionPool {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ConnectionPool")
             .field("config", &self.config)
-            .field("stats", &self.stats())
+            .field(
+                "available_global_permits",
+                &self.global_semaphore.available_permits(),
+            )
             .finish()
     }
 }
@@ -179,20 +135,16 @@ mod tests {
     #[tokio::test]
     async fn test_acquire_and_release() {
         let pool = ConnectionPool::new(PoolConfig::default());
+        let max_total = pool.config().max_total_connections;
 
-        let stats = pool.stats();
-        assert_eq!(stats.total_active, 0);
+        assert_eq!(pool.global_semaphore.available_permits(), max_total);
 
         {
             let _permit = pool.acquire("example.com").await;
-            let stats = pool.stats();
-            assert_eq!(stats.total_active, 1);
-            assert_eq!(stats.per_host.get("example.com"), Some(&1));
+            assert_eq!(pool.global_semaphore.available_permits(), max_total - 1);
         }
 
-        // After drop, counts should be back to 0.
-        let stats = pool.stats();
-        assert_eq!(stats.total_active, 0);
+        assert_eq!(pool.global_semaphore.available_permits(), max_total);
     }
 
     #[tokio::test]
@@ -211,23 +163,19 @@ mod tests {
         // we can acquire for a different host.
         let _p3 = pool.acquire("b.com").await;
 
-        let stats = pool.stats();
-        assert_eq!(stats.per_host.get("a.com"), Some(&2));
-        assert_eq!(stats.per_host.get("b.com"), Some(&1));
-        assert_eq!(stats.total_active, 3);
+        assert_eq!(pool.global_semaphore.available_permits(), 7);
     }
 
     #[tokio::test]
     async fn test_multiple_hosts() {
         let pool = ConnectionPool::new(PoolConfig::default());
+        let max_total = pool.config().max_total_connections;
 
         let _p1 = pool.acquire("host1.com").await;
         let _p2 = pool.acquire("host2.com").await;
         let _p3 = pool.acquire("host3.com").await;
 
-        let stats = pool.stats();
-        assert_eq!(stats.total_active, 3);
-        assert_eq!(stats.per_host.len(), 3);
+        assert_eq!(pool.global_semaphore.available_permits(), max_total - 3);
     }
 
     #[test]

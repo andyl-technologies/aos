@@ -37,13 +37,17 @@ pub mod compress;
 pub mod discover;
 pub mod list;
 pub mod prefetch;
+pub mod progress;
 pub mod pull;
 pub mod push;
 pub mod resolve;
 
-pub use backend::{AuthOptions, CacheBackend, TransferOptions, from_url, from_url_with_options};
+pub use backend::{
+    AuthOptions, CacheBackend, HubUploadCache, TransferOptions, from_url, from_url_with_options,
+};
 pub use list::run_list;
 pub use prefetch::run_prefetch;
+pub use progress::{CacheReporter, ItemCounter, NoopCacheReporter};
 pub use pull::run_pull;
 pub use push::run_push;
 

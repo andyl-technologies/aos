@@ -7,23 +7,7 @@
   version = "0.1.0";
 in
   mkAosBazelPackage {
-    platformSupport = {
-      build = [
-        {
-          abi = ["gnu"];
-          os = ["linux"];
-        }
-      ];
-      host = [
-        {
-          abi = ["gnu"];
-          cpu = ["x86_64" "aarch64"];
-          os = ["linux"];
-        }
-      ];
-      target = [];
-      role = "public-package";
-    };
+    platformSupport = lib.packagePlatform.presets.linuxPublic;
     pname = "aos-boot-preparation-provider";
     inherit version;
     packageLabel = "//crates/boot/aos-boot-runtime:boot_preparation_package";

@@ -15,80 +15,25 @@
     else ''"$TMPDIR/crucible-fleet-store-probe-bin"'';
 in
   mkAosBazelPackage {
-    platformSupport = {
-      build = [
-        {
-          abi = ["gnu"];
-          os = ["linux"];
-        }
-      ];
-      host = [
-        {
-          abi = ["gnu"];
-          cpu = ["x86_64" "aarch64"];
-          os = ["linux"];
-        }
-      ];
-      target = [
-        {
-          abi = ["gnu"];
-          cpu = ["x86_64" "aarch64"];
-          os = ["linux"];
-        }
-      ];
-      role = "public-package";
-    };
+    platformSupport = lib.packagePlatform.presets.linuxToolchain;
     pname = "crucible-fleet-store";
     inherit version;
     packageLabel = "//crates/crucible/crucible-store:package";
     packageName = "crucible-store";
-    smokeTest = lib.qualification.commandProbe {
-      "primary" = {
-        "artifacts" = [];
-        "expected" = "The probe reports the SharedDagStore backend and location-independent identity.";
-        "files" = {};
-        "input" = "An empty local directory for a deterministic shared DAG-store probe.";
-        "operation" = "Run the fleet-store's built-in backend probe.";
-        "steps" = [
-          {
-            "argv" = [
-              "@python@"
-              "-c"
-              "import subprocess\nresult = subprocess.run([\"@out@/bin/crucible-fleet-store\", \"probe\", \"fleet-store\"], capture_output=True, text=True)\nassert result.returncode == 0 and \"backend=SharedDagStore\" in result.stdout and \"location_independent_identity=true\" in result.stdout, (result.returncode, result.stdout, result.stderr)\nprint(\"crucible-fleet-store operation passed\")\n"
-            ];
-            "exit_code" = 0;
-            "stderr" = {
-              "exact" = "";
-            };
-            "stdout" = {
-              "exact" = "crucible-fleet-store operation passed\n";
-            };
-          }
-        ];
+    smokeTest = lib.qualification.pythonScriptProbe {
+      primary = {
+        input = "An empty local directory for a deterministic shared DAG-store probe.";
+        operation = "Run the fleet-store's built-in backend probe.";
+        expected = "The probe reports the SharedDagStore backend and location-independent identity.";
+        script = "import subprocess\nresult = subprocess.run([\"@out@/bin/crucible-fleet-store\", \"probe\", \"fleet-store\"], capture_output=True, text=True)\nassert result.returncode == 0 and \"backend=SharedDagStore\" in result.stdout and \"location_independent_identity=true\" in result.stdout, (result.returncode, result.stdout, result.stderr)\nprint(\"crucible-fleet-store operation passed\")\n";
+        stdout = "crucible-fleet-store operation passed\n";
       };
-      "badInput" = {
-        "artifacts" = [];
-        "expected" = "The fleet-store rejects the unsupported operation.";
-        "files" = {};
-        "input" = "A fleet-store invocation naming an unknown operation.";
-        "operation" = "Parse the unsupported operation before opening a store.";
-        "steps" = [
-          {
-            "argv" = [
-              "@python@"
-              "-c"
-              "import subprocess, sys\nresult = subprocess.run([\"@out@/bin/crucible-fleet-store\", \"aos-invalid-operation\"], capture_output=True, text=True)\nassert result.returncode != 0, (result.returncode, result.stdout, result.stderr)\nsys.stderr.write(\"crucible-fleet-store rejected invalid input\\n\")\nraise SystemExit(7)\n"
-            ];
-            "exit_code" = 7;
-            "observes_rejection" = true;
-            "stderr" = {
-              "exact" = "crucible-fleet-store rejected invalid input\n";
-            };
-            "stdout" = {
-              "exact" = "";
-            };
-          }
-        ];
+      badInput = {
+        input = "A fleet-store invocation naming an unknown operation.";
+        operation = "Parse the unsupported operation before opening a store.";
+        expected = "The fleet-store rejects the unsupported operation.";
+        script = "import subprocess, sys\nresult = subprocess.run([\"@out@/bin/crucible-fleet-store\", \"aos-invalid-operation\"], capture_output=True, text=True)\nassert result.returncode != 0, (result.returncode, result.stdout, result.stderr)\nsys.stderr.write(\"crucible-fleet-store rejected invalid input\\n\")\nraise SystemExit(7)\n";
+        stderr = "crucible-fleet-store rejected invalid input\n";
       };
     };
 

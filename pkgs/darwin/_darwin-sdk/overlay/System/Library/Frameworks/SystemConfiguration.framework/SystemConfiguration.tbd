@@ -1,0 +1,32 @@
+--- !tapi-tbd
+tbd-version: 4
+targets: [ x86_64-macos, arm64-macos ]
+install-name: '/System/Library/Frameworks/SystemConfiguration.framework/Versions/A/SystemConfiguration'
+current-version: 1400.0.0
+compatibility-version: 1.0.0
+exports:
+  - targets: [ x86_64-macos, arm64-macos ]
+    symbols:
+      - _SCDynamicStoreCopyValue
+      - _SCDynamicStoreCopyProxies
+      - _SCDynamicStoreCreate
+      - _SCDynamicStoreCreateRunLoopSource
+      - _SCDynamicStoreSetNotificationKeys
+      - _kSCPropNetProxiesExcludeSimpleHostnames
+      - _kSCPropNetProxiesExceptionsList
+      - _kSCPropNetProxiesFTPEnable
+      - _kSCPropNetProxiesFTPPort
+      - _kSCPropNetProxiesFTPProxy
+      - _kSCPropNetProxiesGopherEnable
+      - _kSCPropNetProxiesGopherPort
+      - _kSCPropNetProxiesGopherProxy
+      - _kSCPropNetProxiesHTTPEnable
+      - _kSCPropNetProxiesHTTPPort
+      - _kSCPropNetProxiesHTTPProxy
+      - _kSCPropNetProxiesHTTPSEnable
+      - _kSCPropNetProxiesHTTPSPort
+      - _kSCPropNetProxiesHTTPSProxy
+      - _kSCPropNetProxiesSOCKSEnable
+      - _kSCPropNetProxiesSOCKSPort
+      - _kSCPropNetProxiesSOCKSProxy
+...

@@ -1,9 +1,12 @@
 //! Runs the portable native configuration handler with bounded JSON input.
 
-use std::io::{self, Read as _, Write as _};
+#![forbid(unsafe_code)]
+
+use std::io;
 use std::path::PathBuf;
 
-use anyhow::{Context as _, Result, bail, ensure};
+use anyhow::{Context as _, Result, ensure};
+use aos_activation::provider::{ProviderLimits, read_bounded_document, write_bounded_response};
 
 fn main() {
     if let Err(error) = run() {
@@ -41,16 +44,11 @@ fn run() -> Result<()> {
             );
         }
     }
+
     let action = action.context("expected one native invocation action")?;
-    let mut document = Vec::new();
-    io::stdin()
-        .take(256 * 1024 + 1)
-        .read_to_end(&mut document)?;
-    if document.len() > 256 * 1024 {
-        bail!("native invocation exceeds limit");
-    }
+    let document = read_bounded_document(io::stdin().lock(), ProviderLimits::COMPACT.max_input_bytes)?;
     let result = aos_activation_config_files::handle(&action, &document, &state_directory)?;
-    serde_json::to_writer(io::stdout(), &result)?;
-    io::stdout().write_all(b"\n")?;
-    Ok(())
+    let mut output = serde_json::to_vec(&result)?;
+    output.push(b'\n');
+    write_bounded_response(io::stdout().lock(), &output, ProviderLimits::CANONICAL.max_output_bytes)
 }

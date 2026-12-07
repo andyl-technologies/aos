@@ -15,13 +15,15 @@
       realm = "EXAMPLE.TEST";
       kdcServers = ["kdc.example.test"];
       masterPassword.name = "krb5-master";
-    }).config;
+    })
+    .config;
   administration =
     (evaluate {
       enable = true;
       enableAdminServer = true;
       masterPassword.name = "krb5-master";
-    }).config;
+    })
+    .config;
   disabled = (evaluate {}).config;
   files = enabled.aos.abilities.configuration.operations.file.effects;
   services = enabled.aos.abilities.serviceManagement.operations.realize.effects;
@@ -29,7 +31,8 @@
   aclAccepted = value:
     (builtins.tryEval (builtins.deepSeq
       (evaluate {acl = [value];}).config.aos.krb5Kdc.acl
-      true)).success;
+      true))
+    .success;
 in {
   syscallRefusalPreservesExposedPolicy = assert services."krb5.kdc".input.policy.hardening.denied_operation_action == "return-permission-denied";
   assert administration.aos.abilities.serviceManagement.operations.realize.effects."krb5.administration".input.policy.hardening.denied_operation_action == "return-permission-denied"; true;

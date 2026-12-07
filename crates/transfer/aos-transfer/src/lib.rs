@@ -8,14 +8,14 @@
 //! With `transfer` enabled, the `transfer` module owns orchestration, `managed`
 //! provides durable downloads and uploads, `multipart` coordinates upload
 //! sessions, and `protocol` implements transport backends. Supporting modules
-//! own request types, authentication, pooling, retry policy, and bandwidth limits.
+//! own request types, authentication, pooling, and retry policy.
 
 #[cfg(feature = "transfer")]
 pub mod auth;
 #[cfg(feature = "transfer")]
-pub mod bandwidth;
-#[cfg(feature = "transfer")]
 pub mod hash;
+#[cfg(any(feature = "tls", feature = "transfer"))]
+pub mod http_client;
 #[cfg(feature = "transfer")]
 pub mod managed;
 #[cfg(feature = "transfer")]
@@ -36,8 +36,6 @@ pub mod types;
 #[cfg(feature = "transfer")]
 pub use auth::{AuthStore, Credential};
 #[cfg(feature = "transfer")]
-pub use bandwidth::BandwidthLimiter;
-#[cfg(feature = "transfer")]
 pub use bytes::Bytes;
 #[cfg(feature = "transfer")]
 pub use hash::StreamingHasher;
@@ -53,10 +51,7 @@ pub use multipart::{
 };
 #[cfg(feature = "transfer")]
 pub use pool::{ConnectionPool, PoolConfig};
-pub use progress::{
-    BatchProgressHandler, NoopObserver, NoopProgress, ProgressHandler, ProgressSink, TransferEvent,
-    TransferObserver, TransferProgress,
-};
+pub use progress::{NoopObserver, ProgressSink, TransferEvent, TransferObserver, TransferProgress};
 #[cfg(feature = "transfer")]
 pub use retry::RetryConfig;
 #[cfg(feature = "transfer")]

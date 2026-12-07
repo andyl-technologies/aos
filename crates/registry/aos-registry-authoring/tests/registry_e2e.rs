@@ -12,7 +12,8 @@ use aos_registry_authoring::registry_ops::{
     ContainerReleaseAttachment, ReleaseTreeOptions, release_registry_tree,
 };
 use aos_registry_client::registry::mirrors::resolve_mirrors_for_registry;
-use aos_registry_client::registry::{Registry, fetch, git, keys, objectstore, store_path_hash};
+use aos_registry_authoring::registry::objectstore;
+use aos_registry_client::registry::{Registry, fetch, git, keys, store_path_hash};
 use aos_registry_client::security::{verify_commit_signature, verify_tag_signature};
 use aos_registry_format::consumer::{CacheEntry, RegistryState, TrackingMode};
 use std::ffi::OsStr;

@@ -1,0 +1,5315 @@
+//! Socket-activated root daemon (`aos-sandboxd`).
+//!
+//! Keeps zero mutable state in memory between requests. Every connection reads
+//! one length-prefixed JSON frame, identifies the client via `SO_PEERCRED`,
+//! opens and validates `/etc/aos/sandbox/policy.json`, runs locks -> checks ->
+//! audit -> changes -> reply in the exact order specified by `Sandbox.Daemon`.
+
+use std::collections::BTreeMap;
+use std::ffi::CString;
+use std::fs;
+use std::io::{self, BufRead, BufReader, Write};
+use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::PermissionsExt;
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use aos_sandbox_core::addr::format_dotted;
+use aos_sandbox_core::alloc::{host_uid, project_id};
+use aos_sandbox_core::authz::{
+    Grant, Peer, Response, is_admin, is_host, may_create, may_operate, rank_of,
+};
+use aos_sandbox_core::daemon::admit;
+use aos_sandbox_core::firewall::{egress, host_in, install as fw_install, remove as fw_remove};
+use aos_sandbox_core::helpers::HelperCall;
+use aos_sandbox_core::host_policy::HostPolicy;
+use aos_sandbox_core::init_proto::{Account, EnvValue, environment, identity, workdir};
+use aos_sandbox_core::layout::{
+    Item, POLICY_PATH, RUN_ROOT, Runtime, SLICE, STATE_ROOT, daemon_socket, netns, proxy_unit,
+    publish_unit, sandbox_dir, socket_unit, unit,
+};
+use aos_sandbox_core::lifecycle::{Op, Phase, next};
+use aos_sandbox_core::report::{AuditRecord, Status, UnitState, observe_phase};
+use aos_sandbox_core::spec::{
+    AttachSource, SecretSource, Spec, StoreMode, Target, valid_store_path,
+};
+use aos_sandbox_core::unit::UnitHost;
+use aos_sandbox_core::wire::{JobAction, Request, RequestKind, WireResult, grant_to_json};
+use base64::Engine;
+use serde_json::{Map, Value, json};
+
+use crate::audit::{AUDIT_JOURNAL_SOCKET, write_audit};
+use crate::ipc::{FrameError, read_json_frame, write_json_frame};
+use crate::state::{
+    LoadedSandbox, Meta, allocate_free_slot, detect_residue_with_units, existing_summaries,
+    list_named_entries, list_sandbox_dir_ids, list_sandboxes, load_host_policy, load_sandbox,
+    peek_next_id, take_next_id, write_access, write_meta, write_spec,
+};
+use crate::sys::{
+    FileLock, atomic_write_file, lookup_user, open_under_allowed_roots_as_user, peer_cred,
+};
+use crate::systemd::SystemdClient;
+use crate::xfs::{get_project_usage, set_project_quota};
+
+/// Daemon runtime configuration resolved from environment or defaults.
+#[derive(Debug, Clone)]
+pub struct DaemonConfig {
+    /// Path to `/etc/aos/sandbox/policy.json`.
+    pub policy_path: PathBuf,
+    /// Path to `/run/aos-sandbox/daemon.sock`.
+    pub socket_path: PathBuf,
+    /// Path to the `aos-audit` journald socket.
+    pub audit_socket: PathBuf,
+    /// Path to `systemd-nspawn`.
+    pub nspawn_bin: String,
+    /// Path to `systemd-socket-proxyd`.
+    pub socket_proxyd_bin: String,
+    /// Fixed PATH for helper executables.
+    pub helper_path: String,
+    /// Unprivileged user name used to run `aos-sbx-nixproxy`.
+    pub nix_proxy_user: String,
+}
+
+impl DaemonConfig {
+    /// Builds configuration from environment overrides and canonical defaults.
+    #[must_use]
+    pub fn from_env() -> Self {
+        Self {
+            policy_path: PathBuf::from(
+                std::env::var("AOS_SANDBOX_POLICY").unwrap_or_else(|_| POLICY_PATH.to_string()),
+            ),
+            socket_path: PathBuf::from(
+                std::env::var("AOS_SANDBOX_SOCKET").unwrap_or_else(|_| daemon_socket()),
+            ),
+            audit_socket: PathBuf::from(
+                std::env::var("AOS_SANDBOX_AUDIT_SOCKET")
+                    .unwrap_or_else(|_| AUDIT_JOURNAL_SOCKET.to_string()),
+            ),
+            nspawn_bin: std::env::var("AOS_SANDBOX_NSPAWN")
+                .unwrap_or_else(|_| "systemd-nspawn".to_string()),
+            socket_proxyd_bin: std::env::var("AOS_SANDBOX_SOCKET_PROXYD")
+                .unwrap_or_else(|_| "systemd-socket-proxyd".to_string()),
+            helper_path: std::env::var("AOS_SANDBOX_HELPER_PATH")
+                .or_else(|_| std::env::var("PATH"))
+                .unwrap_or_else(|_| "/run/current-system/sw/bin".to_string()),
+            nix_proxy_user: std::env::var("AOS_SANDBOX_NIX_PROXY_USER")
+                .unwrap_or_else(|_| "nobody".to_string()),
+        }
+    }
+}
+
+/// Starts `aos-sandboxd`: runs startup crash recovery, then serves client connections.
+///
+/// # Errors
+/// Returns an error if listener creation or systemd connection fails.
+pub async fn run_daemon(config: DaemonConfig) -> Result<(), String> {
+    fs::create_dir_all(Path::new(STATE_ROOT).join("sandboxes"))
+        .map_err(|e| format!("create state root: {e}"))?;
+    let _ = fs::set_permissions(STATE_ROOT, fs::Permissions::from_mode(0o700));
+    fs::create_dir_all(RUN_ROOT).map_err(|e| format!("create run root: {e}"))?;
+    let _ = fs::set_permissions(RUN_ROOT, fs::Permissions::from_mode(0o755));
+
+    let config = Arc::new(config);
+    let systemd = Arc::new(SystemdClient::connect().await?);
+    run_startup_recovery(&config, &systemd).await;
+
+    let std_listener =
+        acquire_listener(&config.socket_path).map_err(|e| format!("bind daemon socket: {e}"))?;
+    std_listener
+        .set_nonblocking(true)
+        .map_err(|e| format!("set listener nonblocking: {e}"))?;
+    let listener = tokio::net::UnixListener::from_std(std_listener)
+        .map_err(|e| format!("wrap async unix listener: {e}"))?;
+    let rt_handle = tokio::runtime::Handle::current();
+
+    loop {
+        let (tokio_stream, _) = match listener.accept().await {
+            Ok(pair) => pair,
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(format!("accept client: {err}")),
+        };
+        let std_stream = match tokio_stream.into_std() {
+            Ok(s) => s,
+            Err(err) => {
+                eprintln!("aos-sandboxd: convert client stream: {err}");
+                continue;
+            }
+        };
+        if let Err(err) = std_stream.set_nonblocking(false) {
+            eprintln!("aos-sandboxd: set client stream blocking: {err}");
+            continue;
+        }
+        let cfg = Arc::clone(&config);
+        let sys = Arc::clone(&systemd);
+        let handle = rt_handle.clone();
+        // Run each connection on its own blocking thread driven by the shared
+        // Tokio runtime so long-lived `wait`, `logs --follow`, and `create --seed`
+        // connections never head-of-line block other clients.
+        std::thread::spawn(move || {
+            if let Err(err) = handle.block_on(handle_connection(&cfg, &sys, std_stream)) {
+                eprintln!("aos-sandboxd: connection error: {err}");
+            }
+        });
+    }
+}
+
+fn acquire_listener(socket_path: &Path) -> io::Result<UnixListener> {
+    // Check systemd socket activation (`LISTEN_FDS`).
+    if let Ok(fds_str) = std::env::var("LISTEN_FDS")
+        && fds_str.trim().parse::<u32>().ok() == Some(1)
+    {
+        // SAFETY: Systemd passed listening socket on FD 3 (`SD_LISTEN_FDS_START`).
+        return Ok(unsafe { UnixListener::from_raw_fd(3) });
+    }
+
+    if let Some(parent) = socket_path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    if socket_path.exists() {
+        let _ = fs::remove_file(socket_path);
+    }
+    let listener = UnixListener::bind(socket_path)?;
+    fs::set_permissions(socket_path, fs::Permissions::from_mode(0o666))?;
+    Ok(listener)
+}
+
+async fn run_startup_recovery(config: &DaemonConfig, systemd: &SystemdClient) {
+    let policy = load_host_policy(Some(&config.policy_path)).ok();
+    let dir_ids = list_sandbox_dir_ids();
+
+    for id in &dir_ids {
+        let _lock = FileLock::lock_exclusive(Path::new(&Item::Lock.path(*id))).ok();
+        let obs = systemd.observe_unit(&unit(*id)).await;
+        if obs.unit_state() != UnitState::Absent {
+            if let (Some(pol), Ok(Some(sbx))) = (&policy, load_sandbox(*id)) {
+                let all = list_sandboxes().unwrap_or_default();
+                let _ = run_net_rules_helper(config, pol, &sbx, &all);
+                let _ = run_store_sync_helper(config, pol, &sbx);
+                let _ = run_bind_sync_helper(config, pol, &sbx);
+                if helper_exists(config, "aos-sbx-nixproxy") {
+                    spawn_nix_proxy_sync_listener(*id, config.clone(), pol.clone());
+                }
+            }
+        } else {
+            let _ = stop_sandbox_resources(config, systemd, policy.as_ref(), *id).await;
+        }
+    }
+
+    // Clean up orphaned units whose sandbox directory does not exist.
+    if let Ok(units) = systemd.list_units_matching("aos-sandbox-*").await {
+        for uname in units {
+            if let Some(id) = parse_unit_sandbox_id(&uname)
+                && !dir_ids.contains(&id)
+            {
+                let _ = systemd.stop_unit(&uname).await;
+            }
+        }
+    }
+
+    // Clean up orphaned runtime directories and netns files.
+    if let Ok(entries) = fs::read_dir(RUN_ROOT) {
+        for entry in entries.flatten() {
+            if let Some(id) = entry
+                .file_name()
+                .to_str()
+                .and_then(|s| s.parse::<u64>().ok())
+                && !dir_ids.contains(&id)
+            {
+                let _ = run_helper(config, &HelperCall::RootfsDown(id), &json!({}), None);
+            }
+        }
+    }
+    let netns_root = Path::new(RUN_ROOT).join("netns");
+    if let Ok(entries) = fs::read_dir(&netns_root) {
+        for entry in entries.flatten() {
+            if let Some(id) = entry
+                .file_name()
+                .to_str()
+                .and_then(|s| s.parse::<u64>().ok())
+                && !dir_ids.contains(&id)
+            {
+                let job = match &policy {
+                    Some(pol) => json!({"script": fw_remove(pol.subnet, id)}),
+                    None => json!({}),
+                };
+                let _ = run_helper(config, &HelperCall::NetDown(id), &job, None);
+                let _ = unmount_and_remove_netns(id);
+            }
+        }
+    }
+}
+
+fn parse_unit_sandbox_id(unit_name: &str) -> Option<u64> {
+    let rest = unit_name.strip_prefix("aos-sandbox-")?;
+    let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+    digits.parse::<u64>().ok()
+}
+
+async fn handle_connection(
+    config: &DaemonConfig,
+    systemd: &SystemdClient,
+    mut stream: UnixStream,
+) -> Result<(), String> {
+    let cred = peer_cred(stream.as_fd()).map_err(|e| format!("SO_PEERCRED: {e}"))?;
+    let raw_req = match read_json_frame(&mut stream) {
+        Ok(val) => val,
+        Err(FrameError::TooLarge(_)) => return Ok(()),
+        Err(FrameError::Eof) => return Ok(()),
+        Err(_) => {
+            let audit = AuditRecord {
+                verb: "invalid".to_string(),
+                sandbox: None,
+                peer_uid: cred.uid,
+                peer_pid: cred.pid,
+                result: WireResult::Invalid,
+                created: None,
+                detail: None,
+            };
+            let reply = if write_audit(&config.audit_socket, &audit).is_err() {
+                json!({"version": 1, "result": "unavailable"})
+            } else {
+                json!({"version": 1, "result": "invalid"})
+            };
+            let _ = write_json_frame(&mut stream, &reply);
+            return Ok(());
+        }
+    };
+
+    let policy = match load_host_policy(Some(&config.policy_path)) {
+        Ok(pol) => pol,
+        Err(err) => {
+            let _ = write_json_frame(
+                &mut stream,
+                &json!({"version": 1, "result": "unavailable", "message": err.to_string()}),
+            );
+            return Ok(());
+        }
+    };
+
+    let authz_pol = policy.authz_policy();
+    let (peer_home, peer_groups) = match lookup_user(cred.uid) {
+        Ok((home, _gid, groups)) => (home, groups),
+        Err(_) => ("/nonexistent".to_string(), vec![cred.gid]),
+    };
+    let peer = Peer {
+        uid: cred.uid,
+        groups: peer_groups,
+    };
+
+    let request = match Request::from_json(&raw_req) {
+        Ok(req) => req,
+        Err(_) => {
+            let audit = AuditRecord {
+                verb: "invalid".to_string(),
+                sandbox: None,
+                peer_uid: cred.uid,
+                peer_pid: cred.pid,
+                result: WireResult::Invalid,
+                created: None,
+                detail: None,
+            };
+            let reply = if write_audit(&config.audit_socket, &audit).is_err() {
+                json!({"version": 1, "result": "unavailable"})
+            } else {
+                json!({"version": 1, "result": "invalid"})
+            };
+            let _ = write_json_frame(&mut stream, &reply);
+            return Ok(());
+        }
+    };
+
+    // Global host-peer gate: sandbox UIDs are always denied before any state inspection.
+    if !is_host(&authz_pol, &peer) {
+        let reply = audit_and_reply(
+            config,
+            AuditRecord {
+                verb: request.verb().to_string(),
+                sandbox: target_sandbox_id(&request),
+                peer_uid: cred.uid,
+                peer_pid: cred.pid,
+                result: WireResult::Decided(Response::Denied),
+                created: None,
+                detail: None,
+            },
+            json!({"version": 1, "result": "denied"}),
+        );
+        let _ = write_json_frame(&mut stream, &reply);
+        return Ok(());
+    }
+
+    match request {
+        Request::List => {
+            let show_all = raw_req
+                .get("all")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let audit = AuditRecord {
+                verb: "list".to_string(),
+                sandbox: None,
+                peer_uid: cred.uid,
+                peer_pid: cred.pid,
+                result: WireResult::Decided(Response::Ok),
+                created: None,
+                detail: None,
+            };
+            if write_audit(&config.audit_socket, &audit).is_err() {
+                let _ =
+                    write_json_frame(&mut stream, &json!({"version": 1, "result": "unavailable"}));
+                return Ok(());
+            }
+            let all = list_sandboxes().unwrap_or_default();
+            let mut entries = Vec::new();
+            for (id, sbx) in all {
+                let obs = systemd.observe_unit(&unit(id)).await;
+                let phase = observe_phase(true, obs.unit_state());
+                let rec = sbx.authz_record(phase);
+                if rank_of(&authz_pol, &peer, &rec) >= 1 {
+                    let directly_related = sbx.meta.owner == peer.uid
+                        || sbx.access.iter().any(|g| match g.subject {
+                            aos_sandbox_core::authz::Subject::User(u) => u == peer.uid,
+                            aos_sandbox_core::authz::Subject::Group(gid) => {
+                                peer.groups.contains(&gid)
+                            }
+                        });
+                    if show_all || directly_related || !is_admin(&authz_pol, &peer) {
+                        entries.push(json!({
+                            "id": id,
+                            "name": sbx.spec.name,
+                            "owner": sbx.meta.owner,
+                            "phase": phase.as_str(),
+                            "slot": sbx.meta.slot,
+                            "busy": FileLock::is_busy(Path::new(&Item::Lock.path(id))),
+                        }));
+                    }
+                }
+            }
+            let _ = write_json_frame(
+                &mut stream,
+                &json!({"version": 1, "result": "ok", "sandboxes": entries}),
+            );
+        }
+
+        Request::Limits => {
+            let allowed = may_create(&authz_pol, &peer);
+            let res = if allowed {
+                WireResult::Decided(Response::Ok)
+            } else {
+                WireResult::Decided(Response::Denied)
+            };
+            let body = if allowed {
+                let mut obj = policy.to_json().as_object().cloned().unwrap_or_default();
+                obj.insert("version".to_string(), json!(1));
+                obj.insert("result".to_string(), json!("ok"));
+                Value::Object(obj)
+            } else {
+                json!({"version": 1, "result": "denied"})
+            };
+            let reply = audit_and_reply(
+                config,
+                AuditRecord {
+                    verb: "limits".to_string(),
+                    sandbox: None,
+                    peer_uid: cred.uid,
+                    peer_pid: cred.pid,
+                    result: res,
+                    created: None,
+                    detail: None,
+                },
+                body,
+            );
+            let _ = write_json_frame(&mut stream, &reply);
+        }
+
+        Request::Create { spec, grants, seed } => {
+            let dry_run = raw_req
+                .get("dry_run")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            handle_create(
+                config,
+                &policy,
+                &peer,
+                &peer_home,
+                cred.pid,
+                spec,
+                grants,
+                seed,
+                dry_run,
+                &mut stream,
+            )?;
+        }
+
+        Request::Fork { id, name, .. } => {
+            let from_snapshot = raw_req
+                .get("from_snapshot")
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            handle_fork(
+                config,
+                systemd,
+                &policy,
+                &peer,
+                &peer_home,
+                cred.pid,
+                id,
+                name,
+                from_snapshot,
+                &mut stream,
+            )
+            .await?;
+        }
+
+        Request::Start { id, .. } => {
+            let supplied = extract_supplied_secrets(&raw_req);
+            handle_start(
+                config,
+                systemd,
+                &policy,
+                &peer,
+                cred.pid,
+                id,
+                supplied,
+                &mut stream,
+            )
+            .await?;
+        }
+
+        Request::Stop(id) | Request::Repair(id) => {
+            let verb = request.verb();
+            let dry_run = verb == "repair"
+                && raw_req
+                    .get("dry_run")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+            let Some(_lock) = FileLock::lock_existing_dir_exclusive(Path::new(&Item::Lock.path(id)))
+                .map_err(|e| format!("lock sandbox {id}: {e}"))?
+            else {
+                send_simple_audited(
+                    config,
+                    &mut stream,
+                    verb,
+                    Some(id),
+                    &peer,
+                    cred.pid,
+                    WireResult::Decided(Response::NotFound),
+                );
+                return Ok(());
+            };
+            let Some(sbx) = load_sandbox(id).map_err(|e| format!("load {id}: {e}"))? else {
+                send_simple_audited(
+                    config,
+                    &mut stream,
+                    verb,
+                    Some(id),
+                    &peer,
+                    cred.pid,
+                    WireResult::Decided(Response::NotFound),
+                );
+                return Ok(());
+            };
+            let obs = systemd.observe_unit(&unit(id)).await;
+            let phase = observe_phase(true, obs.unit_state());
+            let rec = sbx.authz_record(phase);
+            if !may_operate(&authz_pol, &peer, &rec, Op::Stop) {
+                send_simple_audited(
+                    config,
+                    &mut stream,
+                    verb,
+                    Some(id),
+                    &peer,
+                    cred.pid,
+                    WireResult::Decided(Response::Denied),
+                );
+                return Ok(());
+            }
+            if verb == "stop" && next(phase, Op::Stop).is_none() {
+                send_simple_audited(
+                    config,
+                    &mut stream,
+                    verb,
+                    Some(id),
+                    &peer,
+                    cred.pid,
+                    WireResult::Decided(Response::Rejected),
+                );
+                return Ok(());
+            }
+            if write_audit(
+                &config.audit_socket,
+                &AuditRecord {
+                    verb: verb.to_string(),
+                    sandbox: Some(id),
+                    peer_uid: peer.uid,
+                    peer_pid: cred.pid,
+                    result: WireResult::Decided(Response::Ok),
+                    created: None,
+                    detail: dry_run.then(|| "dry-run".to_string()),
+                },
+            )
+            .is_err()
+            {
+                let _ =
+                    write_json_frame(&mut stream, &json!({"version": 1, "result": "unavailable"}));
+                return Ok(());
+            }
+
+            if dry_run {
+                let pub_units = systemd
+                    .list_units_matching(&format!("aos-sandbox-{id}-pub-*"))
+                    .await
+                    .unwrap_or_default();
+                let residue = detect_residue_with_units(id, &pub_units);
+                let mut actions: Vec<&str> = Vec::new();
+                if phase.active() {
+                    actions.push("stop-unit");
+                }
+                for r in &residue {
+                    match r {
+                        aos_sandbox_core::report::Residue::Publish => actions.push("stop-publish"),
+                        aos_sandbox_core::report::Residue::Binds => actions.push("unmount-binds"),
+                        aos_sandbox_core::report::Residue::Store => actions.push("unmount-store"),
+                        aos_sandbox_core::report::Residue::Net => actions.push("teardown-net"),
+                        aos_sandbox_core::report::Residue::Rootfs => actions.push("unmount-rootfs"),
+                    }
+                }
+                let _ = write_json_frame(
+                    &mut stream,
+                    &json!({
+                        "version": 1,
+                        "result": "ok",
+                        "dry_run": true,
+                        "phase": phase.as_str(),
+                        "residue": residue,
+                        "actions": actions,
+                    }),
+                );
+                return Ok(());
+            }
+
+            let reply = match stop_sandbox_resources(config, systemd, Some(&policy), id).await {
+                Ok(()) => json!({"version": 1, "result": "ok"}),
+                Err((step, message)) => {
+                    json!({"version": 1, "result": "failed", "step": step, "message": message})
+                }
+            };
+            let _ = write_json_frame(&mut stream, &reply);
+        }
+
+        Request::Freeze(id) => {
+            handle_freeze_thaw(
+                config,
+                systemd,
+                &policy,
+                &peer,
+                cred.pid,
+                id,
+                true,
+                &mut stream,
+            )
+            .await?;
+        }
+        Request::Thaw(id) => {
+            handle_freeze_thaw(
+                config,
+                systemd,
+                &policy,
+                &peer,
+                cred.pid,
+                id,
+                false,
+                &mut stream,
+            )
+            .await?;
+        }
+
+        Request::Remove(id) => {
+            handle_remove(config, systemd, &policy, &peer, cred.pid, id, &mut stream).await?;
+        }
+
+        Request::Status(id) | Request::Stats(id) => {
+            let verb = request.verb();
+            let Some(_lock) = FileLock::lock_existing_dir_shared(Path::new(&Item::Lock.path(id)))
+                .map_err(|e| format!("lock {id}: {e}"))?
+            else {
+                send_simple_audited(
+                    config,
+                    &mut stream,
+                    verb,
+                    Some(id),
+                    &peer,
+                    cred.pid,
+                    WireResult::Decided(Response::NotFound),
+                );
+                return Ok(());
+            };
+            let Some(sbx) = load_sandbox(id).map_err(|e| format!("load {id}: {e}"))? else {
+                send_simple_audited(
+                    config,
+                    &mut stream,
+                    verb,
+                    Some(id),
+                    &peer,
+                    cred.pid,
+                    WireResult::Decided(Response::NotFound),
+                );
+                return Ok(());
+            };
+            let obs = systemd.observe_unit(&unit(id)).await;
+            let phase = observe_phase(true, obs.unit_state());
+            let rec = sbx.authz_record(phase);
+            if !may_operate(&authz_pol, &peer, &rec, Op::View) {
+                send_simple_audited(
+                    config,
+                    &mut stream,
+                    verb,
+                    Some(id),
+                    &peer,
+                    cred.pid,
+                    WireResult::Decided(Response::Denied),
+                );
+                return Ok(());
+            }
+            if write_audit(
+                &config.audit_socket,
+                &AuditRecord {
+                    verb: verb.to_string(),
+                    sandbox: Some(id),
+                    peer_uid: peer.uid,
+                    peer_pid: cred.pid,
+                    result: WireResult::Decided(Response::Ok),
+                    created: None,
+                    detail: None,
+                },
+            )
+            .is_err()
+            {
+                let _ =
+                    write_json_frame(&mut stream, &json!({"version": 1, "result": "unavailable"}));
+                return Ok(());
+            }
+
+            let proj = project_id(policy.project_base, sbx.meta.slot);
+            let disk_used = u32::try_from(proj)
+                .ok()
+                .and_then(|p| get_project_usage(Path::new(STATE_ROOT), p).ok())
+                .unwrap_or(0);
+            let residue = if phase == Phase::Stopped {
+                let pub_units = systemd
+                    .list_units_matching(&format!("aos-sandbox-{id}-pub-*"))
+                    .await
+                    .unwrap_or_default();
+                detect_residue_with_units(id, &pub_units)
+            } else {
+                Vec::new()
+            };
+            let status = Status {
+                id,
+                name: sbx.spec.name.clone(),
+                owner: sbx.meta.owner,
+                phase,
+                slot: sbx.meta.slot,
+                busy: FileLock::is_busy(Path::new(&Item::Lock.path(id))),
+                unit: unit(id),
+                uid_first: host_uid(policy.uid_base, sbx.meta.slot, 0),
+                project: proj,
+                address: format_dotted(policy.address(sbx.meta.slot as u32)),
+                memory_current: obs.memory_current,
+                memory_peak: obs.memory_peak,
+                memory_max: sbx.spec.limits.memory,
+                cpu_usage: obs.cpu_usage,
+                cpu_throttled: obs.cpu_throttled,
+                tasks_current: obs.tasks_current,
+                tasks_max: sbx.spec.limits.tasks,
+                disk_used,
+                disk_quota: sbx.spec.limits.disk,
+                oom_kills: obs.oom_kills,
+                roots: sbx.spec.roots.clone(),
+                snapshots: list_named_entries(&PathBuf::from(sandbox_dir(id)).join("snapshots")),
+                exports: list_named_entries(&PathBuf::from(sandbox_dir(id)).join("exports")),
+                attachments: sbx
+                    .spec
+                    .attachments
+                    .iter()
+                    .map(|a| a.name.clone())
+                    .collect(),
+                residue,
+            };
+            let mut obj = serde_json::to_value(&status)
+                .ok()
+                .and_then(|v| v.as_object().cloned())
+                .unwrap_or_default();
+            obj.insert("version".to_string(), json!(1));
+            obj.insert("result".to_string(), json!("ok"));
+            obj.insert("network".to_string(), sbx.spec.network.to_json());
+            obj.insert("spec".to_string(), sbx.spec.to_json());
+            obj.insert(
+                "caches".to_string(),
+                collect_cache_status(id, &sbx.spec.caches),
+            );
+            let _ = write_json_frame(&mut stream, &Value::Object(obj));
+        }
+
+        Request::Access(id) => {
+            let Some(_lock) = FileLock::lock_existing_dir_shared(Path::new(&Item::Lock.path(id)))
+                .map_err(|e| format!("lock {id}: {e}"))?
+            else {
+                send_simple_audited(
+                    config,
+                    &mut stream,
+                    "access",
+                    Some(id),
+                    &peer,
+                    cred.pid,
+                    WireResult::Decided(Response::NotFound),
+                );
+                return Ok(());
+            };
+            let Some(sbx) = load_sandbox(id).map_err(|e| format!("load {id}: {e}"))? else {
+                send_simple_audited(
+                    config,
+                    &mut stream,
+                    "access",
+                    Some(id),
+                    &peer,
+                    cred.pid,
+                    WireResult::Decided(Response::NotFound),
+                );
+                return Ok(());
+            };
+            let obs = systemd.observe_unit(&unit(id)).await;
+            let phase = observe_phase(true, obs.unit_state());
+            let rec = sbx.authz_record(phase);
+            if !may_operate(&authz_pol, &peer, &rec, Op::View) {
+                send_simple_audited(
+                    config,
+                    &mut stream,
+                    "access",
+                    Some(id),
+                    &peer,
+                    cred.pid,
+                    WireResult::Decided(Response::Denied),
+                );
+                return Ok(());
+            }
+            let reply = audit_and_reply(
+                config,
+                AuditRecord {
+                    verb: "access".to_string(),
+                    sandbox: Some(id),
+                    peer_uid: peer.uid,
+                    peer_pid: cred.pid,
+                    result: WireResult::Decided(Response::Ok),
+                    created: None,
+                    detail: None,
+                },
+                json!({
+                    "version": 1,
+                    "result": "ok",
+                    "owner": sbx.meta.owner,
+                    "grants": sbx.access.iter().map(grant_to_json).collect::<Vec<_>>(),
+                }),
+            );
+            let _ = write_json_frame(&mut stream, &reply);
+        }
+
+        Request::Wait(id) => {
+            let Some(sbx) = load_sandbox(id).map_err(|e| format!("load {id}: {e}"))? else {
+                send_simple_audited(
+                    config,
+                    &mut stream,
+                    "wait",
+                    Some(id),
+                    &peer,
+                    cred.pid,
+                    WireResult::Decided(Response::NotFound),
+                );
+                return Ok(());
+            };
+            let obs = systemd.observe_unit(&unit(id)).await;
+            let phase = observe_phase(true, obs.unit_state());
+            let rec = sbx.authz_record(phase);
+            if !may_operate(&authz_pol, &peer, &rec, Op::View) {
+                send_simple_audited(
+                    config,
+                    &mut stream,
+                    "wait",
+                    Some(id),
+                    &peer,
+                    cred.pid,
+                    WireResult::Decided(Response::Denied),
+                );
+                return Ok(());
+            }
+            if write_audit(
+                &config.audit_socket,
+                &AuditRecord {
+                    verb: "wait".to_string(),
+                    sandbox: Some(id),
+                    peer_uid: peer.uid,
+                    peer_pid: cred.pid,
+                    result: WireResult::Decided(Response::Ok),
+                    created: None,
+                    detail: None,
+                },
+            )
+            .is_err()
+            {
+                let _ =
+                    write_json_frame(&mut stream, &json!({"version": 1, "result": "unavailable"}));
+                return Ok(());
+            }
+            let target = raw_req
+                .get("for")
+                .and_then(Value::as_str)
+                .unwrap_or("stopped");
+            let timeout_secs = raw_req
+                .get("timeout")
+                .and_then(Value::as_u64)
+                .unwrap_or(300);
+            let deadline =
+                tokio::time::Instant::now() + std::time::Duration::from_secs(timeout_secs);
+            loop {
+                let exists = Path::new(&sandbox_dir(id)).is_dir();
+                let cur_obs = systemd.observe_unit(&unit(id)).await;
+                let cur = observe_phase(exists, cur_obs.unit_state());
+                if cur.as_str() == target {
+                    let _ = write_json_frame(
+                        &mut stream,
+                        &json!({"version": 1, "result": "ok", "phase": cur.as_str()}),
+                    );
+                    break;
+                }
+                if tokio::time::Instant::now() >= deadline {
+                    let _ = write_json_frame(
+                        &mut stream,
+                        &json!({"version": 1, "result": "failed", "step": "wait", "message": "timed out"}),
+                    );
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+        }
+
+        Request::Snapshots(id) | Request::Exports(id) => {
+            let verb = request.verb();
+            let Some(sbx) = load_sandbox(id).map_err(|e| format!("load {id}: {e}"))? else {
+                send_simple_audited(
+                    config,
+                    &mut stream,
+                    verb,
+                    Some(id),
+                    &peer,
+                    cred.pid,
+                    WireResult::Decided(Response::NotFound),
+                );
+                return Ok(());
+            };
+            let obs = systemd.observe_unit(&unit(id)).await;
+            let phase = observe_phase(true, obs.unit_state());
+            let rec = sbx.authz_record(phase);
+            if !may_operate(&authz_pol, &peer, &rec, Op::View) {
+                send_simple_audited(
+                    config,
+                    &mut stream,
+                    verb,
+                    Some(id),
+                    &peer,
+                    cred.pid,
+                    WireResult::Decided(Response::Denied),
+                );
+                return Ok(());
+            }
+            let subdir = if verb == "snapshots" {
+                "snapshots"
+            } else {
+                "exports"
+            };
+            let names = list_named_entries(&PathBuf::from(sandbox_dir(id)).join(subdir));
+            let reply = audit_and_reply(
+                config,
+                AuditRecord {
+                    verb: verb.to_string(),
+                    sandbox: Some(id),
+                    peer_uid: peer.uid,
+                    peer_pid: cred.pid,
+                    result: WireResult::Decided(Response::Ok),
+                    created: None,
+                    detail: None,
+                },
+                json!({"version": 1, "result": "ok", "names": names}),
+            );
+            let _ = write_json_frame(&mut stream, &reply);
+        }
+
+        Request::Exec { id, command } => {
+            handle_exec(
+                config,
+                systemd,
+                &policy,
+                &peer,
+                cred.pid,
+                id,
+                command,
+                &raw_req,
+                &mut stream,
+            )
+            .await?;
+        }
+
+        Request::Job { id, job, action } => {
+            handle_job(
+                config,
+                systemd,
+                &policy,
+                &peer,
+                cred.pid,
+                id,
+                job,
+                action,
+                &raw_req,
+                &mut stream,
+            )
+            .await?;
+        }
+
+        Request::Dial { id, port } => {
+            handle_dial(
+                config,
+                systemd,
+                &policy,
+                &peer,
+                cred.pid,
+                id,
+                port,
+                &mut stream,
+            )
+            .await?;
+        }
+
+        Request::Logs(id) | Request::Events(id) => {
+            handle_logs(
+                config,
+                systemd,
+                &policy,
+                &peer,
+                cred.pid,
+                id,
+                matches!(request, Request::Events(_)),
+                &raw_req,
+                &mut stream,
+            )
+            .await?;
+        }
+
+        Request::Snapshot { id, name } => {
+            handle_simple_rootfs_op(
+                config,
+                systemd,
+                &policy,
+                &peer,
+                cred.pid,
+                id,
+                Op::Snapshot,
+                "snapshot",
+                Some(name.clone()),
+                |sbx| {
+                    (
+                        HelperCall::RootfsSnapshot(id, name.clone()),
+                        json!({"roots": sbx.spec.roots}),
+                    )
+                },
+                &mut stream,
+            )
+            .await?;
+        }
+
+        Request::Restore { id, name } => {
+            let Some(_lock) = FileLock::lock_existing_dir_exclusive(Path::new(&Item::Lock.path(id)))
+                .map_err(|e| format!("lock {id}: {e}"))?
+            else {
+                send_simple_audited(
+                    config,
+                    &mut stream,
+                    "restore",
+                    Some(id),
+                    &peer,
+                    cred.pid,
+                    WireResult::Decided(Response::NotFound),
+                );
+                return Ok(());
+            };
+            let Some(mut sbx) = load_sandbox(id).map_err(|e| format!("load {id}: {e}"))? else {
+                send_simple_audited(
+                    config,
+                    &mut stream,
+                    "restore",
+                    Some(id),
+                    &peer,
+                    cred.pid,
+                    WireResult::Decided(Response::NotFound),
+                );
+                return Ok(());
+            };
+            let obs = systemd.observe_unit(&unit(id)).await;
+            let phase = observe_phase(true, obs.unit_state());
+            let rec = sbx.authz_record(phase);
+            if !may_operate(&authz_pol, &peer, &rec, Op::Restore) {
+                send_simple_audited(
+                    config,
+                    &mut stream,
+                    "restore",
+                    Some(id),
+                    &peer,
+                    cred.pid,
+                    WireResult::Decided(Response::Denied),
+                );
+                return Ok(());
+            }
+            if next(phase, Op::Restore).is_none() {
+                send_simple_audited(
+                    config,
+                    &mut stream,
+                    "restore",
+                    Some(id),
+                    &peer,
+                    cred.pid,
+                    WireResult::Decided(Response::Rejected),
+                );
+                return Ok(());
+            }
+            if write_audit(
+                &config.audit_socket,
+                &AuditRecord {
+                    verb: "restore".to_string(),
+                    sandbox: Some(id),
+                    peer_uid: peer.uid,
+                    peer_pid: cred.pid,
+                    result: WireResult::Decided(Response::Ok),
+                    created: None,
+                    detail: Some(name.clone()),
+                },
+            )
+            .is_err()
+            {
+                let _ =
+                    write_json_frame(&mut stream, &json!({"version": 1, "result": "unavailable"}));
+                return Ok(());
+            }
+
+            let call = HelperCall::RootfsRestore(id, name.clone());
+            match run_helper(config, &call, &json!({}), None) {
+                Ok(_) => {
+                    let roots_path =
+                        PathBuf::from(Item::Snapshot(&name).path(id)).join("roots.json");
+                    if roots_path.exists() {
+                        match fs::read_to_string(&roots_path)
+                            .map_err(|e| format!("read snapshot roots.json: {e}"))
+                            .and_then(|raw| {
+                                serde_json::from_str::<Vec<String>>(&raw)
+                                    .map_err(|e| format!("parse snapshot roots.json: {e}"))
+                            })
+                            .and_then(|roots| {
+                                sbx.spec.roots = roots;
+                                write_spec(id, &sbx.spec)
+                                    .map_err(|e| format!("write restored spec: {e}"))
+                            }) {
+                            Ok(()) => {}
+                            Err(msg) => {
+                                let _ = write_json_frame(
+                                    &mut stream,
+                                    &json!({"version": 1, "result": "failed", "step": "restore", "message": msg}),
+                                );
+                                return Ok(());
+                            }
+                        }
+                    }
+                    let _ = write_json_frame(&mut stream, &json!({"version": 1, "result": "ok"}));
+                }
+                Err(msg) => {
+                    let _ = write_json_frame(
+                        &mut stream,
+                        &json!({"version": 1, "result": "failed", "step": "restore", "message": msg}),
+                    );
+                }
+            }
+        }
+
+        Request::SnapshotDelete { id, name } => {
+            handle_simple_rootfs_op(
+                config,
+                systemd,
+                &policy,
+                &peer,
+                cred.pid,
+                id,
+                Op::Prune,
+                "snapshot-delete",
+                Some(name.clone()),
+                |_| {
+                    (
+                        HelperCall::RootfsSnapshotDelete(id, name.clone()),
+                        json!({}),
+                    )
+                },
+                &mut stream,
+            )
+            .await?;
+        }
+
+        Request::CacheClear(id) => {
+            handle_simple_rootfs_op(
+                config,
+                systemd,
+                &policy,
+                &peer,
+                cred.pid,
+                id,
+                Op::CacheClear,
+                "cache-clear",
+                None,
+                |_| (HelperCall::RootfsCacheClear(id), json!({})),
+                &mut stream,
+            )
+            .await?;
+        }
+
+        Request::Share { id, grants } => {
+            let Some(_lock) = FileLock::lock_existing_dir_exclusive(Path::new(&Item::Lock.path(id)))
+                .map_err(|e| format!("lock {id}: {e}"))?
+            else {
+                send_simple_audited(
+                    config,
+                    &mut stream,
+                    "share",
+                    Some(id),
+                    &peer,
+                    cred.pid,
+                    WireResult::Decided(Response::NotFound),
+                );
+                return Ok(());
+            };
+            let Some(sbx) = load_sandbox(id).map_err(|e| format!("load {id}: {e}"))? else {
+                send_simple_audited(
+                    config,
+                    &mut stream,
+                    "share",
+                    Some(id),
+                    &peer,
+                    cred.pid,
+                    WireResult::Decided(Response::NotFound),
+                );
+                return Ok(());
+            };
+            let obs = systemd.observe_unit(&unit(id)).await;
+            let phase = observe_phase(true, obs.unit_state());
+            let rec = sbx.authz_record(phase);
+            if rank_of(&authz_pol, &peer, &rec) != 3 {
+                send_simple_audited(
+                    config,
+                    &mut stream,
+                    "share",
+                    Some(id),
+                    &peer,
+                    cred.pid,
+                    WireResult::Decided(Response::Denied),
+                );
+                return Ok(());
+            }
+            if write_audit(
+                &config.audit_socket,
+                &AuditRecord {
+                    verb: "share".to_string(),
+                    sandbox: Some(id),
+                    peer_uid: peer.uid,
+                    peer_pid: cred.pid,
+                    result: WireResult::Decided(Response::Ok),
+                    created: None,
+                    detail: None,
+                },
+            )
+            .is_err()
+            {
+                let _ =
+                    write_json_frame(&mut stream, &json!({"version": 1, "result": "unavailable"}));
+                return Ok(());
+            }
+            if let Err(err) = write_access(id, &grants) {
+                let _ = write_json_frame(
+                    &mut stream,
+                    &json!({"version": 1, "result": "failed", "step": "share", "message": err.to_string()}),
+                );
+            } else {
+                let _ = write_json_frame(&mut stream, &json!({"version": 1, "result": "ok"}));
+            }
+        }
+
+        Request::Configure { id, spec } => {
+            let dry_run = raw_req
+                .get("dry_run")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            handle_configure(
+                config,
+                systemd,
+                &policy,
+                &peer,
+                cred.pid,
+                id,
+                spec,
+                dry_run,
+                &mut stream,
+            )
+            .await?;
+        }
+
+        Request::Roots { id, add, remove } => {
+            handle_roots(
+                config,
+                systemd,
+                &policy,
+                &peer,
+                cred.pid,
+                id,
+                add,
+                remove,
+                &mut stream,
+            )
+            .await?;
+        }
+
+        Request::Attach {
+            id,
+            attachment,
+            replace,
+        } => {
+            handle_attach(
+                config,
+                systemd,
+                &policy,
+                &peer,
+                cred.pid,
+                id,
+                attachment,
+                replace,
+                &mut stream,
+            )
+            .await?;
+        }
+
+        Request::Detach { id, name } => {
+            handle_detach(
+                config,
+                systemd,
+                &policy,
+                &peer,
+                cred.pid,
+                id,
+                name,
+                &mut stream,
+            )
+            .await?;
+        }
+
+        Request::Export { id, name, subpath } => {
+            handle_export(
+                config,
+                systemd,
+                &policy,
+                &peer,
+                cred.pid,
+                id,
+                name,
+                subpath,
+                &mut stream,
+            )
+            .await?;
+        }
+
+        Request::ExportDelete { id, name } => {
+            handle_export_delete(
+                config,
+                systemd,
+                &policy,
+                &peer,
+                cred.pid,
+                id,
+                name,
+                &mut stream,
+            )
+            .await?;
+        }
+
+        Request::ExportView { id, name } => {
+            handle_export_view(
+                config,
+                systemd,
+                &policy,
+                &peer,
+                cred.pid,
+                id,
+                name,
+                &mut stream,
+            )
+            .await?;
+        }
+
+        Request::Allow { id, rule } => {
+            handle_net_rule_change(
+                config,
+                systemd,
+                &policy,
+                &peer,
+                cred.pid,
+                id,
+                rule,
+                true,
+                &mut stream,
+            )
+            .await?;
+        }
+
+        Request::Deny { id, rule } => {
+            handle_net_rule_change(
+                config,
+                systemd,
+                &policy,
+                &peer,
+                cred.pid,
+                id,
+                rule,
+                false,
+                &mut stream,
+            )
+            .await?;
+        }
+    }
+
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_create(
+    config: &DaemonConfig,
+    policy: &HostPolicy,
+    peer: &Peer,
+    peer_home: &str,
+    peer_pid: u32,
+    spec: Spec,
+    grants: Vec<Grant>,
+    seed: bool,
+    dry_run: bool,
+    stream: &mut UnixStream,
+) -> Result<(), String> {
+    let _host_lock = FileLock::lock_exclusive(Path::new(&aos_sandbox_core::layout::host_lock()))
+        .map_err(|e| format!("lock host: {e}"))?;
+    let authz_pol = policy.authz_policy();
+
+    if !may_create(&authz_pol, peer) {
+        send_simple_audited(
+            config,
+            stream,
+            "create",
+            None,
+            peer,
+            peer_pid,
+            WireResult::Decided(Response::Denied),
+        );
+        return Ok(());
+    }
+
+    if dry_run {
+        let problems: Vec<Value> = spec.problems().iter().map(|p| p.to_json()).collect();
+        let refusals: Vec<Value> = policy
+            .refusals(peer_home, is_admin(&authz_pol, peer), &spec)
+            .iter()
+            .map(|r| r.to_json())
+            .collect();
+        let existing = list_sandboxes().map_err(|e| format!("list sandboxes: {e}"))?;
+        let mut conflicts = Vec::new();
+        if existing
+            .values()
+            .any(|s| s.meta.owner == peer.uid && s.spec.name == spec.name)
+        {
+            conflicts.push(json!("nameInUse"));
+        }
+        if !references_valid(&existing, peer.uid, &spec) {
+            conflicts.push(json!("missingReference"));
+        }
+        let mut exhausted = Vec::new();
+        let next_slot = allocate_free_slot(&existing, policy.capacity);
+        if next_slot.is_none() {
+            exhausted.push(json!("capacityFull"));
+        }
+        if !admit(policy, &existing_summaries(&existing), peer.uid, spec.limits.disk) {
+            exhausted.push(json!("quotaOrUserLimit"));
+        }
+        let would_admit = problems.is_empty()
+            && refusals.is_empty()
+            && conflicts.is_empty()
+            && exhausted.is_empty();
+        let reply = audit_and_reply(
+            config,
+            AuditRecord {
+                verb: "create".to_string(),
+                sandbox: None,
+                peer_uid: peer.uid,
+                peer_pid,
+                result: WireResult::Decided(Response::Ok),
+                created: None,
+                detail: Some("dry-run".to_string()),
+            },
+            json!({
+                "version": 1,
+                "result": "ok",
+                "dry_run": true,
+                "would_admit": would_admit,
+                "slot": next_slot,
+                "problems": problems,
+                "refusals": refusals,
+                "conflicts": conflicts,
+                "exhausted": exhausted,
+                "effective_limits": {
+                    "memory": spec.limits.memory,
+                    "cpu": spec.limits.cpu,
+                    "tasks": spec.limits.tasks,
+                    "disk": spec.limits.disk,
+                },
+            }),
+        );
+        let _ = write_json_frame(stream, &reply);
+        return Ok(());
+    }
+
+    let problems = spec.problems();
+    if !problems.is_empty() {
+        let reply = audit_and_reply(
+            config,
+            AuditRecord {
+                verb: "create".to_string(),
+                sandbox: None,
+                peer_uid: peer.uid,
+                peer_pid,
+                result: WireResult::Invalid,
+                created: None,
+                detail: None,
+            },
+            json!({
+                "version": 1,
+                "result": "invalid",
+                "problems": problems.iter().map(|p| p.to_json()).collect::<Vec<_>>(),
+            }),
+        );
+        let _ = write_json_frame(stream, &reply);
+        return Ok(());
+    }
+
+    let refusals = policy.refusals(peer_home, is_admin(&authz_pol, peer), &spec);
+    if !refusals.is_empty() {
+        let reply = audit_and_reply(
+            config,
+            AuditRecord {
+                verb: "create".to_string(),
+                sandbox: None,
+                peer_uid: peer.uid,
+                peer_pid,
+                result: WireResult::Refused,
+                created: None,
+                detail: None,
+            },
+            json!({
+                "version": 1,
+                "result": "refused",
+                "refusals": refusals.iter().map(|r| r.to_json()).collect::<Vec<_>>(),
+            }),
+        );
+        let _ = write_json_frame(stream, &reply);
+        return Ok(());
+    }
+
+    let existing = list_sandboxes().map_err(|e| format!("list sandboxes: {e}"))?;
+    if existing
+        .values()
+        .any(|s| s.meta.owner == peer.uid && s.spec.name == spec.name)
+    {
+        send_simple_audited(
+            config,
+            stream,
+            "create",
+            None,
+            peer,
+            peer_pid,
+            WireResult::Decided(Response::Conflict),
+        );
+        return Ok(());
+    }
+
+    if !references_valid(&existing, peer.uid, &spec) {
+        send_simple_audited(
+            config,
+            stream,
+            "create",
+            None,
+            peer,
+            peer_pid,
+            WireResult::Decided(Response::NotFound),
+        );
+        return Ok(());
+    }
+
+    let summaries = existing_summaries(&existing);
+    let Some(slot) = allocate_free_slot(&existing, policy.capacity) else {
+        send_simple_audited(
+            config,
+            stream,
+            "create",
+            None,
+            peer,
+            peer_pid,
+            WireResult::Decided(Response::Exhausted),
+        );
+        return Ok(());
+    };
+    if !admit(policy, &summaries, peer.uid, spec.limits.disk) {
+        send_simple_audited(
+            config,
+            stream,
+            "create",
+            None,
+            peer,
+            peer_pid,
+            WireResult::Decided(Response::Exhausted),
+        );
+        return Ok(());
+    }
+
+    let peeked_id = match peek_next_id() {
+        Ok(id) => id,
+        Err(_) => {
+            send_simple_audited(
+                config,
+                stream,
+                "create",
+                None,
+                peer,
+                peer_pid,
+                WireResult::Decided(Response::Exhausted),
+            );
+            return Ok(());
+        }
+    };
+
+    if write_audit(
+        &config.audit_socket,
+        &AuditRecord {
+            verb: "create".to_string(),
+            sandbox: None,
+            peer_uid: peer.uid,
+            peer_pid,
+            result: WireResult::Decided(Response::Ok),
+            created: Some(peeked_id),
+            detail: Some(spec.name.clone()),
+        },
+    )
+    .is_err()
+    {
+        let _ = write_json_frame(stream, &json!({"version": 1, "result": "unavailable"}));
+        return Ok(());
+    }
+
+    let fresh_id = match take_next_id() {
+        Ok(id) => id,
+        Err(_) => {
+            let _ = write_json_frame(stream, &json!({"version": 1, "result": "exhausted"}));
+            return Ok(());
+        }
+    };
+
+    let proj = project_id(policy.project_base, slot);
+    let job = json!({
+        "slot": slot,
+        "project": proj,
+        "quota": spec.limits.disk,
+    });
+    if let Err(msg) = run_helper(config, &HelperCall::RootfsCreate(fresh_id), &job, None) {
+        let _ = run_helper(
+            config,
+            &HelperCall::RootfsDestroy(fresh_id),
+            &json!({"project": proj}),
+            None,
+        );
+        let _ = write_json_frame(
+            stream,
+            &json!({"version": 1, "result": "failed", "step": "create", "message": msg}),
+        );
+        return Ok(());
+    }
+
+    // Host sandbox creation metadata timestamp (not Crucible simulation state).
+    #[allow(clippy::disallowed_methods)]
+    let created = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let meta = Meta {
+        id: fresh_id,
+        owner: peer.uid,
+        slot,
+        created,
+    };
+
+    if let Err(err) = write_meta(&meta)
+        .and_then(|()| write_spec(fresh_id, &spec))
+        .and_then(|()| write_access(fresh_id, &grants))
+    {
+        let _ = run_helper(
+            config,
+            &HelperCall::RootfsDestroy(fresh_id),
+            &json!({"project": proj}),
+            None,
+        );
+        let _ = write_json_frame(
+            stream,
+            &json!({"version": 1, "result": "failed", "step": "write", "message": err.to_string()}),
+        );
+        return Ok(());
+    }
+
+    if seed {
+        // Reply ok before streaming the NAR seed on the same connection (`Wire.lean`).
+        write_json_frame(
+            stream,
+            &json!({"version": 1, "result": "ok", "sandbox": fresh_id}),
+        )
+        .map_err(|e| format!("send seed ack: {e}"))?;
+
+        let seed_job = json!({"user": spec.user, "group": spec.group});
+        let call = HelperCall::TreeSeed(fresh_id);
+        if let Err(msg) = run_helper_with_stdin_stream(config, &call, &seed_job, stream) {
+            let _ = run_helper(
+                config,
+                &HelperCall::RootfsDestroy(fresh_id),
+                &json!({"project": proj}),
+                None,
+            );
+            let _ = write_json_frame(
+                stream,
+                &json!({"version": 1, "result": "failed", "step": "seed", "message": msg}),
+            );
+            return Ok(());
+        }
+        let _ = write_json_frame(
+            stream,
+            &json!({"version": 1, "result": "ok", "sandbox": fresh_id}),
+        );
+    } else {
+        let _ = write_json_frame(
+            stream,
+            &json!({"version": 1, "result": "ok", "sandbox": fresh_id}),
+        );
+    }
+
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_fork(
+    config: &DaemonConfig,
+    systemd: &SystemdClient,
+    policy: &HostPolicy,
+    peer: &Peer,
+    peer_home: &str,
+    peer_pid: u32,
+    id: u64,
+    name: String,
+    from_snapshot: Option<String>,
+    stream: &mut UnixStream,
+) -> Result<(), String> {
+    let _host_lock = FileLock::lock_exclusive(Path::new(&aos_sandbox_core::layout::host_lock()))
+        .map_err(|e| format!("lock host: {e}"))?;
+    let Some(_sbx_lock) = FileLock::lock_existing_dir_exclusive(Path::new(&Item::Lock.path(id)))
+        .map_err(|e| format!("lock sandbox {id}: {e}"))?
+    else {
+        send_simple_audited(
+            config,
+            stream,
+            "fork",
+            Some(id),
+            peer,
+            peer_pid,
+            WireResult::Decided(Response::NotFound),
+        );
+        return Ok(());
+    };
+    let authz_pol = policy.authz_policy();
+
+    let Some(parent) = load_sandbox(id).map_err(|e| format!("load {id}: {e}"))? else {
+        send_simple_audited(
+            config,
+            stream,
+            "fork",
+            Some(id),
+            peer,
+            peer_pid,
+            WireResult::Decided(Response::NotFound),
+        );
+        return Ok(());
+    };
+    let obs = systemd.observe_unit(&unit(id)).await;
+    let phase = observe_phase(true, obs.unit_state());
+    let rec = parent.authz_record(phase);
+
+    if !may_operate(&authz_pol, peer, &rec, Op::Fork(0)) || !may_create(&authz_pol, peer) {
+        send_simple_audited(
+            config,
+            stream,
+            "fork",
+            Some(id),
+            peer,
+            peer_pid,
+            WireResult::Decided(Response::Denied),
+        );
+        return Ok(());
+    }
+    if next(phase, Op::Fork(0)).is_none() {
+        send_simple_audited(
+            config,
+            stream,
+            "fork",
+            Some(id),
+            peer,
+            peer_pid,
+            WireResult::Decided(Response::Rejected),
+        );
+        return Ok(());
+    }
+
+    let mut child_spec = parent.spec.clone();
+    child_spec.name = name;
+    if let Some(snap) = &from_snapshot {
+        let snap_dir = PathBuf::from(Item::Snapshot(snap).path(id));
+        if !snap_dir.is_dir() {
+            send_simple_audited(
+                config,
+                stream,
+                "fork",
+                Some(id),
+                peer,
+                peer_pid,
+                WireResult::Decided(Response::NotFound),
+            );
+            return Ok(());
+        }
+        let roots_path = snap_dir.join("roots.json");
+        if roots_path.exists()
+            && let Ok(raw) = fs::read_to_string(&roots_path)
+            && let Ok(roots) = serde_json::from_str::<Vec<String>>(&raw)
+        {
+            child_spec.roots = roots;
+        }
+    }
+    // Foreign-owner fork strips all owner-bound references (`Attach.fork_foreign`, `Secrets.fork_foreign`).
+    if peer.uid != parent.meta.owner {
+        child_spec.attachments.clear();
+        child_spec.secrets.clear();
+        child_spec.sockets.clear();
+        for cache in &mut child_spec.caches {
+            cache.seed = None;
+        }
+        child_spec
+            .network
+            .allow
+            .retain(|a| !matches!(a.target, Target::Sandbox(_)));
+        child_spec.network.publish.clear();
+    }
+
+    let problems = child_spec.problems();
+    if !problems.is_empty() {
+        let reply = audit_and_reply(
+            config,
+            AuditRecord {
+                verb: "fork".to_string(),
+                sandbox: Some(id),
+                peer_uid: peer.uid,
+                peer_pid,
+                result: WireResult::Invalid,
+                created: None,
+                detail: None,
+            },
+            json!({
+                "version": 1,
+                "result": "invalid",
+                "problems": problems.iter().map(|p| p.to_json()).collect::<Vec<_>>(),
+            }),
+        );
+        let _ = write_json_frame(stream, &reply);
+        return Ok(());
+    }
+
+    let refusals = policy.refusals(peer_home, is_admin(&authz_pol, peer), &child_spec);
+    if !refusals.is_empty() {
+        let reply = audit_and_reply(
+            config,
+            AuditRecord {
+                verb: "fork".to_string(),
+                sandbox: Some(id),
+                peer_uid: peer.uid,
+                peer_pid,
+                result: WireResult::Refused,
+                created: None,
+                detail: None,
+            },
+            json!({
+                "version": 1,
+                "result": "refused",
+                "refusals": refusals.iter().map(|r| r.to_json()).collect::<Vec<_>>(),
+            }),
+        );
+        let _ = write_json_frame(stream, &reply);
+        return Ok(());
+    }
+
+    let existing = list_sandboxes().map_err(|e| format!("list sandboxes: {e}"))?;
+    if existing
+        .values()
+        .any(|s| s.meta.owner == peer.uid && s.spec.name == child_spec.name)
+    {
+        send_simple_audited(
+            config,
+            stream,
+            "fork",
+            Some(id),
+            peer,
+            peer_pid,
+            WireResult::Decided(Response::Conflict),
+        );
+        return Ok(());
+    }
+
+    let Some(slot) = allocate_free_slot(&existing, policy.capacity) else {
+        send_simple_audited(
+            config,
+            stream,
+            "fork",
+            Some(id),
+            peer,
+            peer_pid,
+            WireResult::Decided(Response::Exhausted),
+        );
+        return Ok(());
+    };
+    if !admit(
+        policy,
+        &existing_summaries(&existing),
+        peer.uid,
+        child_spec.limits.disk,
+    ) {
+        send_simple_audited(
+            config,
+            stream,
+            "fork",
+            Some(id),
+            peer,
+            peer_pid,
+            WireResult::Decided(Response::Exhausted),
+        );
+        return Ok(());
+    }
+
+    let peeked_child_id = match peek_next_id() {
+        Ok(cid) => cid,
+        Err(_) => {
+            send_simple_audited(
+                config,
+                stream,
+                "fork",
+                Some(id),
+                peer,
+                peer_pid,
+                WireResult::Decided(Response::Exhausted),
+            );
+            return Ok(());
+        }
+    };
+
+    if write_audit(
+        &config.audit_socket,
+        &AuditRecord {
+            verb: "fork".to_string(),
+            sandbox: Some(id),
+            peer_uid: peer.uid,
+            peer_pid,
+            result: WireResult::Decided(Response::Ok),
+            created: Some(peeked_child_id),
+            detail: Some(child_spec.name.clone()),
+        },
+    )
+    .is_err()
+    {
+        let _ = write_json_frame(stream, &json!({"version": 1, "result": "unavailable"}));
+        return Ok(());
+    }
+
+    let child_id = match take_next_id() {
+        Ok(cid) => cid,
+        Err(_) => {
+            let _ = write_json_frame(stream, &json!({"version": 1, "result": "exhausted"}));
+            return Ok(());
+        }
+    };
+
+    let proj = project_id(policy.project_base, slot);
+    let mut job_map = Map::new();
+    job_map.insert("slot".to_string(), json!(slot));
+    job_map.insert("project".to_string(), json!(proj));
+    job_map.insert("quota".to_string(), json!(child_spec.limits.disk));
+    if let Some(snap) = &from_snapshot {
+        job_map.insert("fromSnapshot".to_string(), json!(snap));
+    }
+    let job = Value::Object(job_map);
+    if let Err(msg) = run_helper(
+        config,
+        &HelperCall::RootfsFork {
+            parent: id,
+            child: child_id,
+        },
+        &job,
+        None,
+    ) {
+        let _ = run_helper(
+            config,
+            &HelperCall::RootfsDestroy(child_id),
+            &json!({"project": proj}),
+            None,
+        );
+        let _ = write_json_frame(
+            stream,
+            &json!({"version": 1, "result": "failed", "step": "fork", "message": msg}),
+        );
+        return Ok(());
+    }
+
+    // Host sandbox creation metadata timestamp (not Crucible simulation state).
+    #[allow(clippy::disallowed_methods)]
+    let created = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let meta = Meta {
+        id: child_id,
+        owner: peer.uid,
+        slot,
+        created,
+    };
+
+    if let Err(err) = write_meta(&meta)
+        .and_then(|()| write_spec(child_id, &child_spec))
+        .and_then(|()| write_access(child_id, &[]))
+    {
+        let _ = run_helper(
+            config,
+            &HelperCall::RootfsDestroy(child_id),
+            &json!({"project": proj}),
+            None,
+        );
+        let _ = write_json_frame(
+            stream,
+            &json!({"version": 1, "result": "failed", "step": "write", "message": err.to_string()}),
+        );
+        return Ok(());
+    }
+
+    let _ = write_json_frame(
+        stream,
+        &json!({"version": 1, "result": "ok", "sandbox": child_id}),
+    );
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_start(
+    config: &DaemonConfig,
+    systemd: &SystemdClient,
+    policy: &HostPolicy,
+    peer: &Peer,
+    peer_pid: u32,
+    id: u64,
+    supplied_secrets: BTreeMap<String, Vec<u8>>,
+    stream: &mut UnixStream,
+) -> Result<(), String> {
+    let Some(_lock) = FileLock::lock_existing_dir_exclusive(Path::new(&Item::Lock.path(id)))
+        .map_err(|e| format!("lock {id}: {e}"))?
+    else {
+        send_simple_audited(
+            config,
+            stream,
+            "start",
+            Some(id),
+            peer,
+            peer_pid,
+            WireResult::Decided(Response::NotFound),
+        );
+        return Ok(());
+    };
+    let authz_pol = policy.authz_policy();
+
+    let Some(sbx) = load_sandbox(id).map_err(|e| format!("load {id}: {e}"))? else {
+        send_simple_audited(
+            config,
+            stream,
+            "start",
+            Some(id),
+            peer,
+            peer_pid,
+            WireResult::Decided(Response::NotFound),
+        );
+        return Ok(());
+    };
+    let obs = systemd.observe_unit(&unit(id)).await;
+    let phase = observe_phase(true, obs.unit_state());
+    let rec = sbx.authz_record(phase);
+
+    if !may_operate(&authz_pol, peer, &rec, Op::Start) {
+        send_simple_audited(
+            config,
+            stream,
+            "start",
+            Some(id),
+            peer,
+            peer_pid,
+            WireResult::Decided(Response::Denied),
+        );
+        return Ok(());
+    }
+    if next(phase, Op::Start).is_none() {
+        send_simple_audited(
+            config,
+            stream,
+            "start",
+            Some(id),
+            peer,
+            peer_pid,
+            WireResult::Decided(Response::Rejected),
+        );
+        return Ok(());
+    }
+
+    let problems = sbx.spec.problems();
+    if !problems.is_empty() {
+        let reply = audit_and_reply(
+            config,
+            AuditRecord {
+                verb: "start".to_string(),
+                sandbox: Some(id),
+                peer_uid: peer.uid,
+                peer_pid,
+                result: WireResult::Invalid,
+                created: None,
+                detail: None,
+            },
+            json!({
+                "version": 1,
+                "result": "invalid",
+                "problems": problems.iter().map(|p| p.to_json()).collect::<Vec<_>>(),
+            }),
+        );
+        let _ = write_json_frame(stream, &reply);
+        return Ok(());
+    }
+
+    // Re-check policy against the sandbox's OWNER (`HostPolicy.lean`).
+    let (owner_home, owner_gid, owner_groups) =
+        lookup_user(sbx.meta.owner).unwrap_or_else(|_| ("/nonexistent".to_string(), 0, Vec::new()));
+    let owner_peer = Peer {
+        uid: sbx.meta.owner,
+        groups: owner_groups.clone(),
+    };
+    let refusals = policy.refusals(&owner_home, is_admin(&authz_pol, &owner_peer), &sbx.spec);
+    if !refusals.is_empty() {
+        let reply = audit_and_reply(
+            config,
+            AuditRecord {
+                verb: "start".to_string(),
+                sandbox: Some(id),
+                peer_uid: peer.uid,
+                peer_pid,
+                result: WireResult::Refused,
+                created: None,
+                detail: None,
+            },
+            json!({
+                "version": 1,
+                "result": "refused",
+                "refusals": refusals.iter().map(|r| r.to_json()).collect::<Vec<_>>(),
+            }),
+        );
+        let _ = write_json_frame(stream, &reply);
+        return Ok(());
+    }
+
+    let all = list_sandboxes().unwrap_or_default();
+    if !references_valid(&all, sbx.meta.owner, &sbx.spec) {
+        send_simple_audited(
+            config,
+            stream,
+            "start",
+            Some(id),
+            peer,
+            peer_pid,
+            WireResult::Decided(Response::NotFound),
+        );
+        return Ok(());
+    }
+
+    let detail = if sbx.spec.secrets.is_empty() {
+        None
+    } else {
+        Some(
+            sbx.spec
+                .secrets
+                .iter()
+                .map(|s| s.name.as_str())
+                .collect::<Vec<_>>()
+                .join(","),
+        )
+    };
+    if write_audit(
+        &config.audit_socket,
+        &AuditRecord {
+            verb: "start".to_string(),
+            sandbox: Some(id),
+            peer_uid: peer.uid,
+            peer_pid,
+            result: WireResult::Decided(Response::Ok),
+            created: None,
+            detail,
+        },
+    )
+    .is_err()
+    {
+        let _ = write_json_frame(stream, &json!({"version": 1, "result": "unavailable"}));
+        return Ok(());
+    }
+
+    // Strict Activation.startSteps order: rootfs -> net -> store -> binds -> publish -> unit.
+    let start_res = start_sandbox_resources(
+        config,
+        systemd,
+        policy,
+        &sbx,
+        &all,
+        &owner_home,
+        owner_gid,
+        &owner_groups,
+        &supplied_secrets,
+    )
+    .await;
+
+    match start_res {
+        Ok(()) => {
+            let _ = write_json_frame(stream, &json!({"version": 1, "result": "ok"}));
+        }
+        Err((step, message)) => {
+            let _ = stop_sandbox_resources(config, systemd, Some(policy), id).await;
+            let _ = write_json_frame(
+                stream,
+                &json!({"version": 1, "result": "failed", "step": step, "message": message}),
+            );
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn start_sandbox_resources(
+    config: &DaemonConfig,
+    systemd: &SystemdClient,
+    policy: &HostPolicy,
+    sbx: &LoadedSandbox,
+    all: &BTreeMap<u64, LoadedSandbox>,
+    owner_home: &str,
+    owner_gid: u32,
+    owner_groups: &[u32],
+    supplied_secrets: &BTreeMap<String, Vec<u8>>,
+) -> Result<(), (&'static str, String)> {
+    let id = sbx.meta.id;
+
+    // 1. rootfs — open cache seeds as the sandbox owner beneath `attachRoots`
+    //    using `openat2(RESOLVE_BENEATH)` and pass the opened directory FDs to `aos-sbx-rootfs`.
+    let mut seed_fds: Vec<OwnedFd> = Vec::new();
+    let mut caches_json: Vec<Value> = Vec::with_capacity(sbx.spec.caches.len());
+    for c in &sbx.spec.caches {
+        let mut m = Map::new();
+        m.insert("path".to_string(), json!(c.path));
+        if let Some(seed) = &c.seed {
+            let fd = open_under_allowed_roots_as_user(
+                &policy.attach_roots,
+                owner_home,
+                seed,
+                sbx.meta.owner,
+                owner_gid,
+                owner_groups,
+                true,
+            )
+            .map_err(|e| ("rootfs", format!("open cache seed `{seed}`: {e}")))?;
+            let child_fd = 4 + seed_fds.len();
+            seed_fds.push(fd);
+            m.insert("seedFd".to_string(), json!(child_fd));
+        }
+        caches_json.push(Value::Object(m));
+    }
+    let rootfs_job = json!({
+        "slot": sbx.meta.slot,
+        "uidBase": policy.uid_base,
+        "base": sbx.spec.base,
+        "init": policy.init,
+        "user": sbx.spec.user,
+        "group": sbx.spec.group,
+        "caches": caches_json,
+    });
+    let raw_seed_fds: Vec<i32> = seed_fds.iter().map(AsRawFd::as_raw_fd).collect();
+    run_helper_with_extra_fds(
+        config,
+        &HelperCall::RootfsUp(id),
+        &rootfs_job,
+        None,
+        &raw_seed_fds,
+    )
+    .map_err(|m| ("rootfs", m))?;
+    drop(seed_fds);
+
+    // 2. net (`resolv.conf` + `aos-sbx-net up`)
+    let resolv_content = if sbx.spec.network.dns {
+        format!("nameserver {}\n", format_dotted(policy.gateway()))
+    } else {
+        String::new()
+    };
+    atomic_write_file(
+        Path::new(&Runtime::ResolvConf.path(id)),
+        resolv_content.as_bytes(),
+        0o644,
+    )
+    .map_err(|e| ("net", format!("write resolv.conf: {e}")))?;
+
+    if helper_exists(config, "aos-sbx-net") {
+        run_net_up_helper(config, policy, sbx, all).map_err(|m| ("net", m))?;
+    } else {
+        create_isolated_empty_netns(id)
+            .map_err(|e| ("net", format!("create isolated netns: {e}")))?;
+    }
+
+    // 3. store (`aos-sbx-store sync`)
+    if helper_exists(config, "aos-sbx-store") {
+        run_store_sync_helper(config, policy, sbx).map_err(|m| ("store", m))?;
+    } else if sbx.spec.store == StoreMode::Closure && !sbx.spec.roots.is_empty() {
+        return Err(("store", "aos-sbx-store helper not installed".to_string()));
+    }
+
+    // 4. binds (`aos-sbx-bind sync`)
+    if helper_exists(config, "aos-sbx-bind") {
+        run_bind_sync_helper(config, policy, sbx).map_err(|m| ("binds", m))?;
+    } else if !sbx.spec.attachments.is_empty() {
+        return Err(("binds", "aos-sbx-bind helper not installed".to_string()));
+    }
+
+    // 5. publish units (bound BEFORE sandbox unit starts so conflicts fail early)
+    for (idx, pub_port) in sbx.spec.network.publish.iter().enumerate() {
+        let base_name = publish_unit(id, idx);
+        let sock_unit = format!("{base_name}.socket");
+        let svc_unit = format!("{base_name}.service");
+        let listen_addr = format!(
+            "{}:{}",
+            format_dotted(pub_port.host_address),
+            pub_port.host_port
+        );
+        let target_addr = format!("127.0.0.1:{}", pub_port.sandbox_port);
+        let ns_path = netns(id);
+
+        systemd
+            .start_transient_socket_proxy(
+                &sock_unit,
+                &svc_unit,
+                &format!("AOS sandbox {id} published port {idx}"),
+                &listen_addr,
+                None,
+                &format!("AOS sandbox {id} publish proxy {idx}"),
+                SLICE,
+                &config.socket_proxyd_bin,
+                vec![config.socket_proxyd_bin.clone(), target_addr],
+                vec![(
+                    "NetworkNamespacePath".to_string(),
+                    zbus::zvariant::Value::from(ns_path),
+                )],
+            )
+            .await
+            .map_err(|e| ("publish", e))?;
+    }
+
+    // 6. unit: stage secrets -> start proxy -> start sockets -> start sandbox -> unstage secrets
+    stage_secrets(
+        policy,
+        sbx,
+        owner_home,
+        owner_gid,
+        owner_groups,
+        supplied_secrets,
+    )
+    .map_err(|e| ("stage", e))?;
+
+    // Start unprivileged Nix proxy unit with daemon-bound listener (FD 3) and
+    // per-sandbox realization sync socketpair (FD 4).
+    let nix_sock_path = Runtime::NixSocket.path(id);
+    if helper_exists(config, "aos-sbx-nixproxy") {
+        let _ = fs::remove_file(&nix_sock_path);
+        let nix_listener = UnixListener::bind(&nix_sock_path)
+            .map_err(|e| ("proxy", format!("bind nix.sock: {e}")))?;
+        fs::set_permissions(&nix_sock_path, fs::Permissions::from_mode(0o666))
+            .map_err(|e| ("proxy", format!("chmod nix.sock: {e}")))?;
+        let nix_listener_fd = OwnedFd::from(nix_listener);
+
+        let (sync_parent, sync_child) =
+            UnixStream::pair().map_err(|e| ("proxy", format!("create nixproxy sync pair: {e}")))?;
+        let sync_child_fd = OwnedFd::from(sync_child);
+
+        let sync_sock_path = nix_sync_socket_path(id);
+        spawn_nix_proxy_sync_listener(id, config.clone(), policy.clone());
+
+        let proxy_bin = resolve_helper_path(config, "aos-sbx-nixproxy");
+        let proxy_args = vec![
+            proxy_bin.clone(),
+            format!("--id={id}"),
+            format!("--mode={}", sbx.spec.store.as_str()),
+            format!("--listen={nix_sock_path}"),
+            format!("--sync-socket={}", sync_sock_path.display()),
+        ];
+        systemd
+            .start_transient_service_with_fds(
+                &proxy_unit(id),
+                &format!("AOS sandbox {id} Nix proxy"),
+                SLICE,
+                &proxy_bin,
+                proxy_args,
+                vec![(
+                    "User".to_string(),
+                    zbus::zvariant::Value::from(config.nix_proxy_user.clone()),
+                )],
+                vec![
+                    (nix_listener_fd, "nix-listen".to_string()),
+                    (sync_child_fd, "daemon-sync".to_string()),
+                ],
+            )
+            .await
+            .map_err(|e| ("proxy", e))?;
+
+        let cfg_clone = config.clone();
+        let pol_clone = policy.clone();
+        std::thread::spawn(move || {
+            serve_nix_proxy_sync_channel(id, cfg_clone, pol_clone, sync_parent);
+        });
+    } else {
+        let _ = fs::remove_file(&nix_sock_path);
+        let _ = UnixListener::bind(&nix_sock_path);
+    }
+
+    // Start forwarded Unix socket proxies (running as the sandbox owner).
+    if !sbx.spec.sockets.is_empty() {
+        let sockets_dir = Runtime::Sockets.path(id);
+        fs::create_dir_all(&sockets_dir)
+            .map_err(|e| ("sockets", format!("mkdir sockets dir: {e}")))?;
+        let _ = fs::set_permissions(&sockets_dir, fs::Permissions::from_mode(0o755));
+        for sock in &sbx.spec.sockets {
+            // Verify the socket's parent directory beneath `socketRoots` as the sandbox owner
+            // using `openat2(RESOLVE_BENEATH)` before spawning `systemd-socket-proxyd`.
+            let parent_dir = Path::new(&sock.path)
+                .parent()
+                .map(|p| p.to_string_lossy().into_owned())
+                .ok_or_else(|| ("sockets", format!("socket `{}` has no parent dir", sock.path)))?;
+            let _parent_fd = open_under_allowed_roots_as_user(
+                &policy.socket_roots,
+                owner_home,
+                &parent_dir,
+                sbx.meta.owner,
+                owner_gid,
+                owner_groups,
+                true,
+            )
+            .map_err(|e| ("sockets", format!("verify socket `{}` under socketRoots: {e}", sock.path)))?;
+
+            let base_name = socket_unit(id, &sock.name);
+            let sock_unit = format!("{base_name}.socket");
+            let svc_unit = format!("{base_name}.service");
+            let listen_path = Runtime::Socket(&sock.name).path(id);
+            let _ = fs::remove_file(&listen_path);
+
+            let mut proxy_props = vec![
+                (
+                    "User".to_string(),
+                    zbus::zvariant::Value::from(sbx.meta.owner.to_string()),
+                ),
+                (
+                    "Group".to_string(),
+                    zbus::zvariant::Value::from(owner_gid.to_string()),
+                ),
+            ];
+            if !owner_groups.is_empty() {
+                let supp: Vec<String> = owner_groups.iter().map(u32::to_string).collect();
+                proxy_props.push((
+                    "SupplementaryGroups".to_string(),
+                    zbus::zvariant::Value::from(supp),
+                ));
+            }
+
+            systemd
+                .start_transient_socket_proxy(
+                    &sock_unit,
+                    &svc_unit,
+                    &format!("AOS sandbox {id} forwarded socket {}", sock.name),
+                    &listen_path,
+                    Some(0o666),
+                    &format!("AOS sandbox {id} forwarded socket proxy {}", sock.name),
+                    SLICE,
+                    &config.socket_proxyd_bin,
+                    vec![config.socket_proxyd_bin.clone(), sock.path.clone()],
+                    proxy_props,
+                )
+                .await
+                .map_err(|e| ("sockets", e))?;
+        }
+    }
+
+    // Bind `exec.sock` (`SOCK_SEQPACKET`, mode 0600) and pass listener FD to PID 1 via systemd.
+    let exec_sock_fd = bind_seqpacket_socket(Path::new(&Runtime::ExecSocket.path(id)))
+        .map_err(|e| ("unit", format!("bind exec.sock: {e}")))?;
+
+    let host = UnitHost {
+        id,
+        slot: sbx.meta.slot,
+        uid_base: policy.uid_base,
+        init: policy.init.clone(),
+    };
+    let start_unit_res = systemd
+        .start_sandbox_unit(&host, &sbx.spec, &config.nspawn_bin, exec_sock_fd)
+        .await;
+    // Always unstage secrets immediately once the unit starts or fails.
+    unstage_secrets(id);
+    start_unit_res.map_err(|e| ("unit", e))?;
+
+    Ok(())
+}
+
+async fn stop_sandbox_resources(
+    config: &DaemonConfig,
+    systemd: &SystemdClient,
+    policy: Option<&HostPolicy>,
+    id: u64,
+) -> Result<(), (&'static str, String)> {
+    // 1. unit: thaw -> stop sandbox -> stop sockets -> stop proxy -> unstage
+    let u = unit(id);
+    let _ = systemd.thaw_unit(&u).await;
+    let _ = systemd.stop_unit(&u).await;
+
+    if let Ok(units) = systemd
+        .list_units_matching(&format!("aos-sandbox-{id}-sock-*"))
+        .await
+    {
+        for name in units {
+            let _ = systemd.stop_unit(&name).await;
+        }
+    }
+    let _ = systemd.stop_unit(&proxy_unit(id)).await;
+    unstage_secrets(id);
+
+    // 2. publish
+    if let Ok(units) = systemd
+        .list_units_matching(&format!("aos-sandbox-{id}-pub-*"))
+        .await
+    {
+        for name in units {
+            let _ = systemd.stop_unit(&name).await;
+        }
+    }
+
+    // 3. binds
+    if helper_exists(config, "aos-sbx-bind") {
+        let _ = run_helper(config, &HelperCall::BindDown(id), &json!({}), None);
+    }
+
+    // 4. store
+    if helper_exists(config, "aos-sbx-store") {
+        let _ = run_helper(config, &HelperCall::StoreDown(id), &json!({}), None);
+    }
+
+    // 5. net
+    if helper_exists(config, "aos-sbx-net")
+        && let Some(pol) = policy
+    {
+        let slot = load_sandbox(id).ok().flatten().map_or(0, |s| s.meta.slot);
+        let script = fw_remove(pol.subnet, id);
+        let job = json!({
+            "address": format_dotted(pol.address(slot as u32)),
+            "script": script,
+        });
+        let _ = run_helper(config, &HelperCall::NetDown(id), &job, None);
+    }
+    let _ = unmount_and_remove_netns(id);
+
+    // 6. rootfs
+    let _ = run_helper(config, &HelperCall::RootfsDown(id), &json!({}), None);
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_freeze_thaw(
+    config: &DaemonConfig,
+    systemd: &SystemdClient,
+    policy: &HostPolicy,
+    peer: &Peer,
+    peer_pid: u32,
+    id: u64,
+    freeze: bool,
+    stream: &mut UnixStream,
+) -> Result<(), String> {
+    let verb = if freeze { "freeze" } else { "thaw" };
+    let op = if freeze { Op::Freeze } else { Op::Thaw };
+    let Some(_lock) = FileLock::lock_existing_dir_exclusive(Path::new(&Item::Lock.path(id)))
+        .map_err(|e| format!("lock {id}: {e}"))?
+    else {
+        send_simple_audited(
+            config,
+            stream,
+            verb,
+            Some(id),
+            peer,
+            peer_pid,
+            WireResult::Decided(Response::NotFound),
+        );
+        return Ok(());
+    };
+    let authz_pol = policy.authz_policy();
+
+    let Some(sbx) = load_sandbox(id).map_err(|e| format!("load {id}: {e}"))? else {
+        send_simple_audited(
+            config,
+            stream,
+            verb,
+            Some(id),
+            peer,
+            peer_pid,
+            WireResult::Decided(Response::NotFound),
+        );
+        return Ok(());
+    };
+    let obs = systemd.observe_unit(&unit(id)).await;
+    let phase = observe_phase(true, obs.unit_state());
+    let rec = sbx.authz_record(phase);
+
+    if !may_operate(&authz_pol, peer, &rec, op) {
+        send_simple_audited(
+            config,
+            stream,
+            verb,
+            Some(id),
+            peer,
+            peer_pid,
+            WireResult::Decided(Response::Denied),
+        );
+        return Ok(());
+    }
+    if next(phase, op).is_none() {
+        send_simple_audited(
+            config,
+            stream,
+            verb,
+            Some(id),
+            peer,
+            peer_pid,
+            WireResult::Decided(Response::Rejected),
+        );
+        return Ok(());
+    }
+    if write_audit(
+        &config.audit_socket,
+        &AuditRecord {
+            verb: verb.to_string(),
+            sandbox: Some(id),
+            peer_uid: peer.uid,
+            peer_pid,
+            result: WireResult::Decided(Response::Ok),
+            created: None,
+            detail: None,
+        },
+    )
+    .is_err()
+    {
+        let _ = write_json_frame(stream, &json!({"version": 1, "result": "unavailable"}));
+        return Ok(());
+    }
+
+    let res = if freeze {
+        systemd.freeze_unit(&unit(id)).await
+    } else {
+        systemd.thaw_unit(&unit(id)).await
+    };
+    match res {
+        Ok(()) => {
+            let _ = write_json_frame(stream, &json!({"version": 1, "result": "ok"}));
+        }
+        Err(msg) => {
+            let _ = write_json_frame(
+                stream,
+                &json!({"version": 1, "result": "failed", "step": verb, "message": msg}),
+            );
+        }
+    }
+    Ok(())
+}
+
+async fn handle_remove(
+    config: &DaemonConfig,
+    systemd: &SystemdClient,
+    policy: &HostPolicy,
+    peer: &Peer,
+    peer_pid: u32,
+    id: u64,
+    stream: &mut UnixStream,
+) -> Result<(), String> {
+    let _host_lock = FileLock::lock_exclusive(Path::new(&aos_sandbox_core::layout::host_lock()))
+        .map_err(|e| format!("lock host: {e}"))?;
+    let Some(_sbx_lock) = FileLock::lock_existing_dir_exclusive(Path::new(&Item::Lock.path(id)))
+        .map_err(|e| format!("lock {id}: {e}"))?
+    else {
+        send_simple_audited(
+            config,
+            stream,
+            "remove",
+            Some(id),
+            peer,
+            peer_pid,
+            WireResult::Decided(Response::NotFound),
+        );
+        return Ok(());
+    };
+    let authz_pol = policy.authz_policy();
+
+    let Some(sbx) = load_sandbox(id).map_err(|e| format!("load {id}: {e}"))? else {
+        send_simple_audited(
+            config,
+            stream,
+            "remove",
+            Some(id),
+            peer,
+            peer_pid,
+            WireResult::Decided(Response::NotFound),
+        );
+        return Ok(());
+    };
+    let obs = systemd.observe_unit(&unit(id)).await;
+    let phase = observe_phase(true, obs.unit_state());
+    let rec = sbx.authz_record(phase);
+
+    if !may_operate(&authz_pol, peer, &rec, Op::Remove) {
+        send_simple_audited(
+            config,
+            stream,
+            "remove",
+            Some(id),
+            peer,
+            peer_pid,
+            WireResult::Decided(Response::Denied),
+        );
+        return Ok(());
+    }
+    if next(phase, Op::Remove).is_none() {
+        send_simple_audited(
+            config,
+            stream,
+            "remove",
+            Some(id),
+            peer,
+            peer_pid,
+            WireResult::Decided(Response::Rejected),
+        );
+        return Ok(());
+    }
+
+    // Refuse removing a sandbox whose exports are attached by another live sandbox.
+    let all = list_sandboxes().unwrap_or_default();
+    let attached_elsewhere = all.iter().any(|(&other_id, other)| {
+        other_id != id
+            && other.spec.attachments.iter().any(
+                |att| matches!(att.source, AttachSource::Export { exporter, .. } if exporter == id),
+            )
+    });
+    if attached_elsewhere {
+        send_simple_audited(
+            config,
+            stream,
+            "remove",
+            Some(id),
+            peer,
+            peer_pid,
+            WireResult::Decided(Response::Conflict),
+        );
+        return Ok(());
+    }
+
+    if write_audit(
+        &config.audit_socket,
+        &AuditRecord {
+            verb: "remove".to_string(),
+            sandbox: Some(id),
+            peer_uid: peer.uid,
+            peer_pid,
+            result: WireResult::Decided(Response::Ok),
+            created: None,
+            detail: None,
+        },
+    )
+    .is_err()
+    {
+        let _ = write_json_frame(stream, &json!({"version": 1, "result": "unavailable"}));
+        return Ok(());
+    }
+
+    let proj = project_id(policy.project_base, sbx.meta.slot);
+    let _ = stop_sandbox_resources(config, systemd, Some(policy), id).await;
+    cleanup_sandbox_views(id);
+    match run_helper(
+        config,
+        &HelperCall::RootfsDestroy(id),
+        &json!({"project": proj}),
+        None,
+    ) {
+        Ok(_) => {
+            let _ = write_json_frame(stream, &json!({"version": 1, "result": "ok"}));
+        }
+        Err(msg) => {
+            let _ = write_json_frame(
+                stream,
+                &json!({"version": 1, "result": "failed", "step": "destroy", "message": msg}),
+            );
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_exec(
+    config: &DaemonConfig,
+    systemd: &SystemdClient,
+    policy: &HostPolicy,
+    peer: &Peer,
+    peer_pid: u32,
+    id: u64,
+    command: aos_sandbox_core::wire::ExecCommand,
+    raw_req: &Value,
+    stream: &mut UnixStream,
+) -> Result<(), String> {
+    let Some(_lock) = FileLock::lock_existing_dir_exclusive(Path::new(&Item::Lock.path(id)))
+        .map_err(|e| format!("lock {id}: {e}"))?
+    else {
+        send_simple_audited(
+            config,
+            stream,
+            "exec",
+            Some(id),
+            peer,
+            peer_pid,
+            WireResult::Decided(Response::NotFound),
+        );
+        return Ok(());
+    };
+    let authz_pol = policy.authz_policy();
+
+    let Some(sbx) = load_sandbox(id).map_err(|e| format!("load {id}: {e}"))? else {
+        send_simple_audited(
+            config,
+            stream,
+            "exec",
+            Some(id),
+            peer,
+            peer_pid,
+            WireResult::Decided(Response::NotFound),
+        );
+        return Ok(());
+    };
+    let obs = systemd.observe_unit(&unit(id)).await;
+    let phase = observe_phase(true, obs.unit_state());
+    let rec = sbx.authz_record(phase);
+
+    if !may_operate(&authz_pol, peer, &rec, Op::Exec) {
+        send_simple_audited(
+            config,
+            stream,
+            "exec",
+            Some(id),
+            peer,
+            peer_pid,
+            WireResult::Decided(Response::Denied),
+        );
+        return Ok(());
+    }
+    if next(phase, Op::Exec).is_none() {
+        send_simple_audited(
+            config,
+            stream,
+            "exec",
+            Some(id),
+            peer,
+            peer_pid,
+            WireResult::Decided(Response::Rejected),
+        );
+        return Ok(());
+    }
+    if command.argv.is_empty() {
+        send_simple_audited(
+            config,
+            stream,
+            "exec",
+            Some(id),
+            peer,
+            peer_pid,
+            WireResult::Invalid,
+        );
+        return Ok(());
+    }
+
+    if write_audit(
+        &config.audit_socket,
+        &AuditRecord {
+            verb: "exec".to_string(),
+            sandbox: Some(id),
+            peer_uid: peer.uid,
+            peer_pid,
+            result: WireResult::Decided(Response::Ok),
+            created: None,
+            detail: command.argv.first().cloned(),
+        },
+    )
+    .is_err()
+    {
+        let _ = write_json_frame(stream, &json!({"version": 1, "result": "unavailable"}));
+        return Ok(());
+    }
+
+    let (uid, gid) = identity(&sbx.spec, &command);
+    let account = lookup_sandbox_account(id, uid);
+    let term = raw_req.get("term").and_then(Value::as_str);
+    let env_entries: Vec<Value> = environment(&sbx.spec, &account, &command, term)
+        .into_iter()
+        .map(|(k, v)| match v {
+            EnvValue::Literal(val) => json!({"name": k, "value": val}),
+            EnvValue::Credential(cred) => json!({"name": k, "credential": cred}),
+        })
+        .collect();
+
+    let job = json!({
+        "do": "spawn",
+        "argv": command.argv,
+        "env": env_entries,
+        "cwd": workdir(&sbx.spec, &command),
+        "uid": uid,
+        "gid": gid,
+        "tty": command.tty,
+        "rows": raw_req.get("rows").and_then(Value::as_u64).unwrap_or(24),
+        "cols": raw_req.get("cols").and_then(Value::as_u64).unwrap_or(80),
+        "term": term.unwrap_or("xterm-256color"),
+        "detach": command.detach,
+        "limit": command.limit,
+        "timeout": raw_req.get("timeout").and_then(Value::as_u64),
+        "stdoutLimit": raw_req.get("stdout_limit").and_then(Value::as_u64),
+        "stderrLimit": raw_req.get("stderr_limit").and_then(Value::as_u64),
+    });
+
+    if command.detach {
+        match run_helper(
+            config,
+            &HelperCall::ExecRun(id),
+            &job,
+            Some(stream.as_raw_fd()),
+        ) {
+            Ok(stdout) => {
+                let job_id = serde_json::from_str::<Value>(&stdout)
+                    .ok()
+                    .and_then(|v| v.get("job").and_then(Value::as_u64))
+                    .unwrap_or(0);
+                let _ = write_json_frame(
+                    stream,
+                    &json!({"version": 1, "result": "ok", "job": job_id}),
+                );
+            }
+            Err(msg) => {
+                let _ = write_json_frame(
+                    stream,
+                    &json!({"version": 1, "result": "failed", "step": "exec", "message": msg}),
+                );
+            }
+        }
+    } else if let Err(msg) = run_helper(
+        config,
+        &HelperCall::ExecRun(id),
+        &job,
+        Some(stream.as_raw_fd()),
+    ) {
+        let _ = write_json_frame(
+            stream,
+            &json!({"version": 1, "result": "failed", "step": "exec", "message": msg}),
+        );
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_job(
+    config: &DaemonConfig,
+    systemd: &SystemdClient,
+    policy: &HostPolicy,
+    peer: &Peer,
+    peer_pid: u32,
+    id: u64,
+    job_id: u64,
+    action: JobAction,
+    raw_req: &Value,
+    stream: &mut UnixStream,
+) -> Result<(), String> {
+    let Some(_lock) = FileLock::lock_existing_dir_exclusive(Path::new(&Item::Lock.path(id)))
+        .map_err(|e| format!("lock {id}: {e}"))?
+    else {
+        send_simple_audited(
+            config,
+            stream,
+            "job",
+            Some(id),
+            peer,
+            peer_pid,
+            WireResult::Decided(Response::NotFound),
+        );
+        return Ok(());
+    };
+    let authz_pol = policy.authz_policy();
+
+    let Some(sbx) = load_sandbox(id).map_err(|e| format!("load {id}: {e}"))? else {
+        send_simple_audited(
+            config,
+            stream,
+            "job",
+            Some(id),
+            peer,
+            peer_pid,
+            WireResult::Decided(Response::NotFound),
+        );
+        return Ok(());
+    };
+    let obs = systemd.observe_unit(&unit(id)).await;
+    let phase = observe_phase(true, obs.unit_state());
+    let rec = sbx.authz_record(phase);
+
+    if !may_operate(&authz_pol, peer, &rec, Op::Job) {
+        send_simple_audited(
+            config,
+            stream,
+            "job",
+            Some(id),
+            peer,
+            peer_pid,
+            WireResult::Decided(Response::Denied),
+        );
+        return Ok(());
+    }
+    if next(phase, Op::Job).is_none() {
+        send_simple_audited(
+            config,
+            stream,
+            "job",
+            Some(id),
+            peer,
+            peer_pid,
+            WireResult::Decided(Response::Rejected),
+        );
+        return Ok(());
+    }
+    if write_audit(
+        &config.audit_socket,
+        &AuditRecord {
+            verb: "job".to_string(),
+            sandbox: Some(id),
+            peer_uid: peer.uid,
+            peer_pid,
+            result: WireResult::Decided(Response::Ok),
+            created: None,
+            detail: None,
+        },
+    )
+    .is_err()
+    {
+        let _ = write_json_frame(stream, &json!({"version": 1, "result": "unavailable"}));
+        return Ok(());
+    }
+
+    let init_job = match action {
+        JobAction::List => json!({"do": "jobs"}),
+        JobAction::Logs => json!({
+            "do": "logs",
+            "job": job_id,
+            "follow": raw_req.get("follow").and_then(Value::as_bool).unwrap_or(false),
+        }),
+        JobAction::Wait => json!({"do": "wait", "job": job_id}),
+        JobAction::Kill(signal) => json!({"do": "kill", "job": job_id, "signal": signal}),
+    };
+
+    if let Err(msg) = run_helper(
+        config,
+        &HelperCall::ExecRun(id),
+        &init_job,
+        Some(stream.as_raw_fd()),
+    ) {
+        let _ = write_json_frame(
+            stream,
+            &json!({"version": 1, "result": "failed", "step": "job", "message": msg}),
+        );
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_dial(
+    config: &DaemonConfig,
+    systemd: &SystemdClient,
+    policy: &HostPolicy,
+    peer: &Peer,
+    peer_pid: u32,
+    id: u64,
+    port: u32,
+    stream: &mut UnixStream,
+) -> Result<(), String> {
+    let Some(_lock) = FileLock::lock_existing_dir_exclusive(Path::new(&Item::Lock.path(id)))
+        .map_err(|e| format!("lock {id}: {e}"))?
+    else {
+        send_simple_audited(
+            config,
+            stream,
+            "dial",
+            Some(id),
+            peer,
+            peer_pid,
+            WireResult::Decided(Response::NotFound),
+        );
+        return Ok(());
+    };
+    let authz_pol = policy.authz_policy();
+
+    let Some(sbx) = load_sandbox(id).map_err(|e| format!("load {id}: {e}"))? else {
+        send_simple_audited(
+            config,
+            stream,
+            "dial",
+            Some(id),
+            peer,
+            peer_pid,
+            WireResult::Decided(Response::NotFound),
+        );
+        return Ok(());
+    };
+    let obs = systemd.observe_unit(&unit(id)).await;
+    let phase = observe_phase(true, obs.unit_state());
+    let rec = sbx.authz_record(phase);
+
+    if !may_operate(&authz_pol, peer, &rec, Op::Dial) {
+        send_simple_audited(
+            config,
+            stream,
+            "dial",
+            Some(id),
+            peer,
+            peer_pid,
+            WireResult::Decided(Response::Denied),
+        );
+        return Ok(());
+    }
+    if next(phase, Op::Dial).is_none() {
+        send_simple_audited(
+            config,
+            stream,
+            "dial",
+            Some(id),
+            peer,
+            peer_pid,
+            WireResult::Decided(Response::Rejected),
+        );
+        return Ok(());
+    }
+    if write_audit(
+        &config.audit_socket,
+        &AuditRecord {
+            verb: "dial".to_string(),
+            sandbox: Some(id),
+            peer_uid: peer.uid,
+            peer_pid,
+            result: WireResult::Decided(Response::Ok),
+            created: None,
+            detail: Some(port.to_string()),
+        },
+    )
+    .is_err()
+    {
+        let _ = write_json_frame(stream, &json!({"version": 1, "result": "unavailable"}));
+        return Ok(());
+    }
+
+    if let Err(msg) = run_helper(
+        config,
+        &HelperCall::ExecDial(id),
+        &json!({"port": port}),
+        Some(stream.as_raw_fd()),
+    ) {
+        let _ = write_json_frame(
+            stream,
+            &json!({"version": 1, "result": "failed", "step": "dial", "message": msg}),
+        );
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_logs(
+    config: &DaemonConfig,
+    systemd: &SystemdClient,
+    policy: &HostPolicy,
+    peer: &Peer,
+    peer_pid: u32,
+    id: u64,
+    events: bool,
+    raw_req: &Value,
+    stream: &mut UnixStream,
+) -> Result<(), String> {
+    let verb = if events { "events" } else { "logs" };
+    let authz_pol = policy.authz_policy();
+
+    let Some(sbx) = load_sandbox(id).map_err(|e| format!("load {id}: {e}"))? else {
+        send_simple_audited(
+            config,
+            stream,
+            verb,
+            Some(id),
+            peer,
+            peer_pid,
+            WireResult::Decided(Response::NotFound),
+        );
+        return Ok(());
+    };
+    let obs = systemd.observe_unit(&unit(id)).await;
+    let phase = observe_phase(true, obs.unit_state());
+    let rec = sbx.authz_record(phase);
+
+    if !may_operate(&authz_pol, peer, &rec, Op::View) {
+        send_simple_audited(
+            config,
+            stream,
+            verb,
+            Some(id),
+            peer,
+            peer_pid,
+            WireResult::Decided(Response::Denied),
+        );
+        return Ok(());
+    }
+    if write_audit(
+        &config.audit_socket,
+        &AuditRecord {
+            verb: verb.to_string(),
+            sandbox: Some(id),
+            peer_uid: peer.uid,
+            peer_pid,
+            result: WireResult::Decided(Response::Ok),
+            created: None,
+            detail: None,
+        },
+    )
+    .is_err()
+    {
+        let _ = write_json_frame(stream, &json!({"version": 1, "result": "unavailable"}));
+        return Ok(());
+    }
+
+    write_json_frame(stream, &json!({"version": 1, "result": "ok"}))
+        .map_err(|e| format!("send logs ok: {e}"))?;
+    let job = json!({
+        "lines": raw_req.get("lines").and_then(Value::as_u64),
+        "since": raw_req.get("since").and_then(Value::as_str),
+        "resumeAfter": raw_req.get("resume_after").and_then(Value::as_str),
+        "follow": raw_req.get("follow").and_then(Value::as_bool).unwrap_or(false),
+        "events": events,
+        "auditOnly": raw_req.get("audit_only").and_then(Value::as_bool).unwrap_or(false),
+        "json": raw_req.get("json").and_then(Value::as_bool).unwrap_or(false),
+        "jsonLines": raw_req.get("json_lines").and_then(Value::as_bool).unwrap_or(false),
+    });
+    let _ = run_helper(
+        config,
+        &HelperCall::Logs(id),
+        &job,
+        Some(stream.as_raw_fd()),
+    );
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_simple_rootfs_op<F>(
+    config: &DaemonConfig,
+    systemd: &SystemdClient,
+    policy: &HostPolicy,
+    peer: &Peer,
+    peer_pid: u32,
+    id: u64,
+    op: Op,
+    verb: &'static str,
+    detail: Option<String>,
+    build_call: F,
+    stream: &mut UnixStream,
+) -> Result<(), String>
+where
+    F: FnOnce(&LoadedSandbox) -> (HelperCall, Value),
+{
+    let Some(_lock) = FileLock::lock_existing_dir_exclusive(Path::new(&Item::Lock.path(id)))
+        .map_err(|e| format!("lock {id}: {e}"))?
+    else {
+        send_simple_audited(
+            config,
+            stream,
+            verb,
+            Some(id),
+            peer,
+            peer_pid,
+            WireResult::Decided(Response::NotFound),
+        );
+        return Ok(());
+    };
+    let authz_pol = policy.authz_policy();
+
+    let Some(sbx) = load_sandbox(id).map_err(|e| format!("load {id}: {e}"))? else {
+        send_simple_audited(
+            config,
+            stream,
+            verb,
+            Some(id),
+            peer,
+            peer_pid,
+            WireResult::Decided(Response::NotFound),
+        );
+        return Ok(());
+    };
+    let obs = systemd.observe_unit(&unit(id)).await;
+    let phase = observe_phase(true, obs.unit_state());
+    let rec = sbx.authz_record(phase);
+
+    if !may_operate(&authz_pol, peer, &rec, op) {
+        send_simple_audited(
+            config,
+            stream,
+            verb,
+            Some(id),
+            peer,
+            peer_pid,
+            WireResult::Decided(Response::Denied),
+        );
+        return Ok(());
+    }
+    if next(phase, op).is_none() {
+        send_simple_audited(
+            config,
+            stream,
+            verb,
+            Some(id),
+            peer,
+            peer_pid,
+            WireResult::Decided(Response::Rejected),
+        );
+        return Ok(());
+    }
+    if write_audit(
+        &config.audit_socket,
+        &AuditRecord {
+            verb: verb.to_string(),
+            sandbox: Some(id),
+            peer_uid: peer.uid,
+            peer_pid,
+            result: WireResult::Decided(Response::Ok),
+            created: None,
+            detail,
+        },
+    )
+    .is_err()
+    {
+        let _ = write_json_frame(stream, &json!({"version": 1, "result": "unavailable"}));
+        return Ok(());
+    }
+
+    let (call, job) = build_call(&sbx);
+    match run_helper(config, &call, &job, None) {
+        Ok(_) => {
+            let _ = write_json_frame(stream, &json!({"version": 1, "result": "ok"}));
+        }
+        Err(msg) => {
+            let _ = write_json_frame(
+                stream,
+                &json!({"version": 1, "result": "failed", "step": verb, "message": msg}),
+            );
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_configure(
+    config: &DaemonConfig,
+    systemd: &SystemdClient,
+    policy: &HostPolicy,
+    peer: &Peer,
+    peer_pid: u32,
+    id: u64,
+    new_spec: Spec,
+    dry_run: bool,
+    stream: &mut UnixStream,
+) -> Result<(), String> {
+    let _host_lock = FileLock::lock_exclusive(Path::new(&aos_sandbox_core::layout::host_lock()))
+        .map_err(|e| format!("lock host: {e}"))?;
+    let Some(_lock) = FileLock::lock_existing_dir_exclusive(Path::new(&Item::Lock.path(id)))
+        .map_err(|e| format!("lock {id}: {e}"))?
+    else {
+        send_simple_audited(
+            config,
+            stream,
+            "configure",
+            Some(id),
+            peer,
+            peer_pid,
+            WireResult::Decided(Response::NotFound),
+        );
+        return Ok(());
+    };
+    let authz_pol = policy.authz_policy();
+
+    let Some(sbx) = load_sandbox(id).map_err(|e| format!("load {id}: {e}"))? else {
+        send_simple_audited(
+            config,
+            stream,
+            "configure",
+            Some(id),
+            peer,
+            peer_pid,
+            WireResult::Decided(Response::NotFound),
+        );
+        return Ok(());
+    };
+    let obs = systemd.observe_unit(&unit(id)).await;
+    let phase = observe_phase(true, obs.unit_state());
+    let rec = sbx.authz_record(phase);
+
+    if !may_operate(&authz_pol, peer, &rec, Op::Configure) {
+        send_simple_audited(
+            config,
+            stream,
+            "configure",
+            Some(id),
+            peer,
+            peer_pid,
+            WireResult::Decided(Response::Denied),
+        );
+        return Ok(());
+    }
+    if next(phase, Op::Configure).is_none() {
+        send_simple_audited(
+            config,
+            stream,
+            "configure",
+            Some(id),
+            peer,
+            peer_pid,
+            WireResult::Decided(Response::Rejected),
+        );
+        return Ok(());
+    }
+
+    if dry_run {
+        let problems: Vec<Value> = new_spec.problems().iter().map(|p| p.to_json()).collect();
+        let (owner_home, _, owner_groups) = lookup_user(sbx.meta.owner)
+            .unwrap_or_else(|_| ("/nonexistent".to_string(), 0, Vec::new()));
+        let owner_peer = Peer {
+            uid: sbx.meta.owner,
+            groups: owner_groups,
+        };
+        let refusals: Vec<Value> = policy
+            .refusals(&owner_home, is_admin(&authz_pol, &owner_peer), &new_spec)
+            .iter()
+            .map(|r| r.to_json())
+            .collect();
+        let all = list_sandboxes().unwrap_or_default();
+        let mut conflicts = Vec::new();
+        if new_spec.name != sbx.spec.name
+            && all.values().any(|other| {
+                other.meta.id != id
+                    && other.meta.owner == sbx.meta.owner
+                    && other.spec.name == new_spec.name
+            })
+        {
+            conflicts.push(json!("nameInUse"));
+        }
+        if !references_valid(&all, sbx.meta.owner, &new_spec) {
+            conflicts.push(json!("missingReference"));
+        }
+        let mut exhausted = Vec::new();
+        if new_spec.limits.disk > sbx.spec.limits.disk {
+            let used_without_self: u64 = all
+                .values()
+                .filter(|other| other.meta.id != id)
+                .map(|other| other.spec.limits.disk)
+                .sum();
+            if used_without_self.saturating_add(new_spec.limits.disk) > policy.pool {
+                exhausted.push(json!("poolExceeded"));
+            }
+        }
+        let would_admit = problems.is_empty()
+            && refusals.is_empty()
+            && conflicts.is_empty()
+            && exhausted.is_empty();
+        let reply = audit_and_reply(
+            config,
+            AuditRecord {
+                verb: "configure".to_string(),
+                sandbox: Some(id),
+                peer_uid: peer.uid,
+                peer_pid,
+                result: WireResult::Decided(Response::Ok),
+                created: None,
+                detail: Some("dry-run".to_string()),
+            },
+            json!({
+                "version": 1,
+                "result": "ok",
+                "dry_run": true,
+                "would_admit": would_admit,
+                "problems": problems,
+                "refusals": refusals,
+                "conflicts": conflicts,
+                "exhausted": exhausted,
+                "effective_limits": {
+                    "memory": new_spec.limits.memory,
+                    "cpu": new_spec.limits.cpu,
+                    "tasks": new_spec.limits.tasks,
+                    "disk": new_spec.limits.disk,
+                },
+            }),
+        );
+        let _ = write_json_frame(stream, &reply);
+        return Ok(());
+    }
+
+    let problems = new_spec.problems();
+    if !problems.is_empty() {
+        let reply = audit_and_reply(
+            config,
+            AuditRecord {
+                verb: "configure".to_string(),
+                sandbox: Some(id),
+                peer_uid: peer.uid,
+                peer_pid,
+                result: WireResult::Invalid,
+                created: None,
+                detail: None,
+            },
+            json!({
+                "version": 1,
+                "result": "invalid",
+                "problems": problems.iter().map(|p| p.to_json()).collect::<Vec<_>>(),
+            }),
+        );
+        let _ = write_json_frame(stream, &reply);
+        return Ok(());
+    }
+
+    let (owner_home, _, owner_groups) =
+        lookup_user(sbx.meta.owner).unwrap_or_else(|_| ("/nonexistent".to_string(), 0, Vec::new()));
+    let owner_peer = Peer {
+        uid: sbx.meta.owner,
+        groups: owner_groups,
+    };
+    let refusals = policy.refusals(&owner_home, is_admin(&authz_pol, &owner_peer), &new_spec);
+    if !refusals.is_empty() {
+        let reply = audit_and_reply(
+            config,
+            AuditRecord {
+                verb: "configure".to_string(),
+                sandbox: Some(id),
+                peer_uid: peer.uid,
+                peer_pid,
+                result: WireResult::Refused,
+                created: None,
+                detail: None,
+            },
+            json!({
+                "version": 1,
+                "result": "refused",
+                "refusals": refusals.iter().map(|r| r.to_json()).collect::<Vec<_>>(),
+            }),
+        );
+        let _ = write_json_frame(stream, &reply);
+        return Ok(());
+    }
+
+    let all = list_sandboxes().unwrap_or_default();
+    if new_spec.name != sbx.spec.name
+        && all
+            .values()
+            .any(|other| other.meta.id != id && other.meta.owner == sbx.meta.owner && other.spec.name == new_spec.name)
+    {
+        send_simple_audited(
+            config,
+            stream,
+            "configure",
+            Some(id),
+            peer,
+            peer_pid,
+            WireResult::Decided(Response::Conflict),
+        );
+        return Ok(());
+    }
+    if new_spec.limits.disk > sbx.spec.limits.disk {
+        let used_without_self: u64 = all
+            .values()
+            .filter(|other| other.meta.id != id)
+            .map(|other| other.spec.limits.disk)
+            .sum();
+        if used_without_self.saturating_add(new_spec.limits.disk) > policy.pool {
+            send_simple_audited(
+                config,
+                stream,
+                "configure",
+                Some(id),
+                peer,
+                peer_pid,
+                WireResult::Decided(Response::Exhausted),
+            );
+            return Ok(());
+        }
+    }
+    if !references_valid(&all, sbx.meta.owner, &new_spec) {
+        send_simple_audited(
+            config,
+            stream,
+            "configure",
+            Some(id),
+            peer,
+            peer_pid,
+            WireResult::Decided(Response::NotFound),
+        );
+        return Ok(());
+    }
+    if write_audit(
+        &config.audit_socket,
+        &AuditRecord {
+            verb: "configure".to_string(),
+            sandbox: Some(id),
+            peer_uid: peer.uid,
+            peer_pid,
+            result: WireResult::Decided(Response::Ok),
+            created: None,
+            detail: None,
+        },
+    )
+    .is_err()
+    {
+        let _ = write_json_frame(stream, &json!({"version": 1, "result": "unavailable"}));
+        return Ok(());
+    }
+
+    if new_spec.limits.disk != sbx.spec.limits.disk {
+        let proj = project_id(policy.project_base, sbx.meta.slot);
+        if let Ok(proj_u32) = u32::try_from(proj)
+            && let Err(err) = set_project_quota(Path::new(STATE_ROOT), proj_u32, new_spec.limits.disk)
+        {
+            // Tolerate ENOTTY/EOPNOTSUPP on non-XFS test filesystems while failing on real quota errors.
+            if !matches!(
+                err.raw_os_error(),
+                Some(libc::ENOTTY | libc::EOPNOTSUPP | libc::ENOSYS | libc::EINVAL)
+            ) {
+                let _ = write_json_frame(
+                    stream,
+                    &json!({"version": 1, "result": "failed", "step": "quota", "message": err.to_string()}),
+                );
+                return Ok(());
+            }
+        }
+    }
+
+    if let Err(err) = write_spec(id, &new_spec) {
+        let _ = write_json_frame(
+            stream,
+            &json!({"version": 1, "result": "failed", "step": "configure", "message": err.to_string()}),
+        );
+    } else {
+        let _ = write_json_frame(stream, &json!({"version": 1, "result": "ok"}));
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_roots(
+    config: &DaemonConfig,
+    systemd: &SystemdClient,
+    policy: &HostPolicy,
+    peer: &Peer,
+    peer_pid: u32,
+    id: u64,
+    add: Vec<String>,
+    remove: Vec<String>,
+    stream: &mut UnixStream,
+) -> Result<(), String> {
+    let Some(_lock) = FileLock::lock_existing_dir_exclusive(Path::new(&Item::Lock.path(id)))
+        .map_err(|e| format!("lock {id}: {e}"))?
+    else {
+        send_simple_audited(
+            config,
+            stream,
+            "roots",
+            Some(id),
+            peer,
+            peer_pid,
+            WireResult::Decided(Response::NotFound),
+        );
+        return Ok(());
+    };
+    let authz_pol = policy.authz_policy();
+
+    let Some(mut sbx) = load_sandbox(id).map_err(|e| format!("load {id}: {e}"))? else {
+        send_simple_audited(
+            config,
+            stream,
+            "roots",
+            Some(id),
+            peer,
+            peer_pid,
+            WireResult::Decided(Response::NotFound),
+        );
+        return Ok(());
+    };
+    let obs = systemd.observe_unit(&unit(id)).await;
+    let phase = observe_phase(true, obs.unit_state());
+    let rec = sbx.authz_record(phase);
+
+    if !may_operate(&authz_pol, peer, &rec, Op::Update) {
+        send_simple_audited(
+            config,
+            stream,
+            "roots",
+            Some(id),
+            peer,
+            peer_pid,
+            WireResult::Decided(Response::Denied),
+        );
+        return Ok(());
+    }
+    if next(phase, Op::Update).is_none() {
+        send_simple_audited(
+            config,
+            stream,
+            "roots",
+            Some(id),
+            peer,
+            peer_pid,
+            WireResult::Decided(Response::Rejected),
+        );
+        return Ok(());
+    }
+
+    for r in add {
+        if !sbx.spec.roots.contains(&r) {
+            sbx.spec.roots.push(r);
+        }
+    }
+    sbx.spec.roots.retain(|r| !remove.contains(r));
+
+    let problems = sbx.spec.problems();
+    if !problems.is_empty() {
+        let reply = audit_and_reply(
+            config,
+            AuditRecord {
+                verb: "roots".to_string(),
+                sandbox: Some(id),
+                peer_uid: peer.uid,
+                peer_pid,
+                result: WireResult::Invalid,
+                created: None,
+                detail: None,
+            },
+            json!({
+                "version": 1,
+                "result": "invalid",
+                "problems": problems.iter().map(|p| p.to_json()).collect::<Vec<_>>(),
+            }),
+        );
+        let _ = write_json_frame(stream, &reply);
+        return Ok(());
+    }
+
+    if write_audit(
+        &config.audit_socket,
+        &AuditRecord {
+            verb: "roots".to_string(),
+            sandbox: Some(id),
+            peer_uid: peer.uid,
+            peer_pid,
+            result: WireResult::Decided(Response::Ok),
+            created: None,
+            detail: None,
+        },
+    )
+    .is_err()
+    {
+        let _ = write_json_frame(stream, &json!({"version": 1, "result": "unavailable"}));
+        return Ok(());
+    }
+
+    write_spec(id, &sbx.spec).map_err(|e| format!("write spec: {e}"))?;
+    if phase.active()
+        && let Err(msg) = run_store_sync_helper(config, policy, &sbx)
+    {
+        let _ = write_json_frame(
+            stream,
+            &json!({"version": 1, "result": "failed", "step": "store", "message": msg}),
+        );
+        return Ok(());
+    }
+    let _ = write_json_frame(stream, &json!({"version": 1, "result": "ok"}));
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_attach(
+    config: &DaemonConfig,
+    systemd: &SystemdClient,
+    policy: &HostPolicy,
+    peer: &Peer,
+    peer_pid: u32,
+    id: u64,
+    attachment: aos_sandbox_core::spec::Attachment,
+    replace: bool,
+    stream: &mut UnixStream,
+) -> Result<(), String> {
+    let Some(_lock) = FileLock::lock_existing_dir_exclusive(Path::new(&Item::Lock.path(id)))
+        .map_err(|e| format!("lock {id}: {e}"))?
+    else {
+        send_simple_audited(
+            config,
+            stream,
+            "attach",
+            Some(id),
+            peer,
+            peer_pid,
+            WireResult::Decided(Response::NotFound),
+        );
+        return Ok(());
+    };
+    let authz_pol = policy.authz_policy();
+
+    let Some(mut sbx) = load_sandbox(id).map_err(|e| format!("load {id}: {e}"))? else {
+        send_simple_audited(
+            config,
+            stream,
+            "attach",
+            Some(id),
+            peer,
+            peer_pid,
+            WireResult::Decided(Response::NotFound),
+        );
+        return Ok(());
+    };
+    let obs = systemd.observe_unit(&unit(id)).await;
+    let phase = observe_phase(true, obs.unit_state());
+    let rec = sbx.authz_record(phase);
+
+    if !may_operate(&authz_pol, peer, &rec, Op::Attach) {
+        send_simple_audited(
+            config,
+            stream,
+            "attach",
+            Some(id),
+            peer,
+            peer_pid,
+            WireResult::Decided(Response::Denied),
+        );
+        return Ok(());
+    }
+    if next(phase, Op::Attach).is_none() {
+        send_simple_audited(
+            config,
+            stream,
+            "attach",
+            Some(id),
+            peer,
+            peer_pid,
+            WireResult::Decided(Response::Rejected),
+        );
+        return Ok(());
+    }
+
+    let exists = sbx
+        .spec
+        .attachments
+        .iter()
+        .any(|a| a.name == attachment.name);
+    if exists && !replace {
+        send_simple_audited(
+            config,
+            stream,
+            "attach",
+            Some(id),
+            peer,
+            peer_pid,
+            WireResult::Decided(Response::Conflict),
+        );
+        return Ok(());
+    }
+    let prev_spec = sbx.spec.clone();
+    sbx.spec.attachments.retain(|a| a.name != attachment.name);
+    sbx.spec.attachments.push(attachment);
+
+    let problems = sbx.spec.problems();
+    if !problems.is_empty() {
+        let reply = audit_and_reply(
+            config,
+            AuditRecord {
+                verb: "attach".to_string(),
+                sandbox: Some(id),
+                peer_uid: peer.uid,
+                peer_pid,
+                result: WireResult::Invalid,
+                created: None,
+                detail: None,
+            },
+            json!({
+                "version": 1,
+                "result": "invalid",
+                "problems": problems.iter().map(|p| p.to_json()).collect::<Vec<_>>(),
+            }),
+        );
+        let _ = write_json_frame(stream, &reply);
+        return Ok(());
+    }
+
+    let (owner_home, _, owner_groups) =
+        lookup_user(sbx.meta.owner).unwrap_or_else(|_| ("/nonexistent".to_string(), 0, Vec::new()));
+    let owner_peer = Peer {
+        uid: sbx.meta.owner,
+        groups: owner_groups,
+    };
+    let refusals = policy.refusals(&owner_home, is_admin(&authz_pol, &owner_peer), &sbx.spec);
+    if !refusals.is_empty() {
+        let reply = audit_and_reply(
+            config,
+            AuditRecord {
+                verb: "attach".to_string(),
+                sandbox: Some(id),
+                peer_uid: peer.uid,
+                peer_pid,
+                result: WireResult::Refused,
+                created: None,
+                detail: None,
+            },
+            json!({
+                "version": 1,
+                "result": "refused",
+                "refusals": refusals.iter().map(|r| r.to_json()).collect::<Vec<_>>(),
+            }),
+        );
+        let _ = write_json_frame(stream, &reply);
+        return Ok(());
+    }
+
+    let all = list_sandboxes().unwrap_or_default();
+    if !references_valid(&all, sbx.meta.owner, &sbx.spec) {
+        send_simple_audited(
+            config,
+            stream,
+            "attach",
+            Some(id),
+            peer,
+            peer_pid,
+            WireResult::Decided(Response::NotFound),
+        );
+        return Ok(());
+    }
+
+    if write_audit(
+        &config.audit_socket,
+        &AuditRecord {
+            verb: "attach".to_string(),
+            sandbox: Some(id),
+            peer_uid: peer.uid,
+            peer_pid,
+            result: WireResult::Decided(Response::Ok),
+            created: None,
+            detail: None,
+        },
+    )
+    .is_err()
+    {
+        let _ = write_json_frame(stream, &json!({"version": 1, "result": "unavailable"}));
+        return Ok(());
+    }
+
+    write_spec(id, &sbx.spec).map_err(|e| format!("write spec: {e}"))?;
+    if phase.active()
+        && let Err(msg) = run_bind_sync_helper(config, policy, &sbx)
+    {
+        let _ = write_spec(id, &prev_spec);
+        let _ = write_json_frame(
+            stream,
+            &json!({"version": 1, "result": "failed", "step": "binds", "message": msg}),
+        );
+        return Ok(());
+    }
+    let _ = write_json_frame(stream, &json!({"version": 1, "result": "ok"}));
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_detach(
+    config: &DaemonConfig,
+    systemd: &SystemdClient,
+    policy: &HostPolicy,
+    peer: &Peer,
+    peer_pid: u32,
+    id: u64,
+    name: String,
+    stream: &mut UnixStream,
+) -> Result<(), String> {
+    let Some(_lock) = FileLock::lock_existing_dir_exclusive(Path::new(&Item::Lock.path(id)))
+        .map_err(|e| format!("lock {id}: {e}"))?
+    else {
+        send_simple_audited(
+            config,
+            stream,
+            "detach",
+            Some(id),
+            peer,
+            peer_pid,
+            WireResult::Decided(Response::NotFound),
+        );
+        return Ok(());
+    };
+    let authz_pol = policy.authz_policy();
+
+    let Some(mut sbx) = load_sandbox(id).map_err(|e| format!("load {id}: {e}"))? else {
+        send_simple_audited(
+            config,
+            stream,
+            "detach",
+            Some(id),
+            peer,
+            peer_pid,
+            WireResult::Decided(Response::NotFound),
+        );
+        return Ok(());
+    };
+    let obs = systemd.observe_unit(&unit(id)).await;
+    let phase = observe_phase(true, obs.unit_state());
+    let rec = sbx.authz_record(phase);
+
+    if !may_operate(&authz_pol, peer, &rec, Op::Detach) {
+        send_simple_audited(
+            config,
+            stream,
+            "detach",
+            Some(id),
+            peer,
+            peer_pid,
+            WireResult::Decided(Response::Denied),
+        );
+        return Ok(());
+    }
+    if next(phase, Op::Detach).is_none() {
+        send_simple_audited(
+            config,
+            stream,
+            "detach",
+            Some(id),
+            peer,
+            peer_pid,
+            WireResult::Decided(Response::Rejected),
+        );
+        return Ok(());
+    }
+    if write_audit(
+        &config.audit_socket,
+        &AuditRecord {
+            verb: "detach".to_string(),
+            sandbox: Some(id),
+            peer_uid: peer.uid,
+            peer_pid,
+            result: WireResult::Decided(Response::Ok),
+            created: None,
+            detail: Some(name.clone()),
+        },
+    )
+    .is_err()
+    {
+        let _ = write_json_frame(stream, &json!({"version": 1, "result": "unavailable"}));
+        return Ok(());
+    }
+
+    let prev_spec = sbx.spec.clone();
+    sbx.spec.attachments.retain(|a| a.name != name);
+    write_spec(id, &sbx.spec).map_err(|e| format!("write spec: {e}"))?;
+    if phase.active()
+        && let Err(msg) = run_bind_sync_helper(config, policy, &sbx)
+    {
+        let _ = write_spec(id, &prev_spec);
+        let _ = write_json_frame(
+            stream,
+            &json!({"version": 1, "result": "failed", "step": "binds", "message": msg}),
+        );
+        return Ok(());
+    }
+    let _ = write_json_frame(stream, &json!({"version": 1, "result": "ok"}));
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_export(
+    config: &DaemonConfig,
+    systemd: &SystemdClient,
+    policy: &HostPolicy,
+    peer: &Peer,
+    peer_pid: u32,
+    id: u64,
+    name: String,
+    subpath: String,
+    stream: &mut UnixStream,
+) -> Result<(), String> {
+    handle_simple_rootfs_op(
+        config,
+        systemd,
+        policy,
+        peer,
+        peer_pid,
+        id,
+        Op::Export,
+        "export",
+        Some(name.clone()),
+        |_| {
+            (
+                HelperCall::TreeExport(id, name.clone()),
+                json!({"subpath": subpath}),
+            )
+        },
+        stream,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_export_delete(
+    config: &DaemonConfig,
+    systemd: &SystemdClient,
+    policy: &HostPolicy,
+    peer: &Peer,
+    peer_pid: u32,
+    id: u64,
+    name: String,
+    stream: &mut UnixStream,
+) -> Result<(), String> {
+    let _host_lock = FileLock::lock_exclusive(Path::new(&aos_sandbox_core::layout::host_lock()))
+        .map_err(|e| format!("lock host: {e}"))?;
+    let Some(_sbx_lock) = FileLock::lock_existing_dir_exclusive(Path::new(&Item::Lock.path(id)))
+        .map_err(|e| format!("lock {id}: {e}"))?
+    else {
+        send_simple_audited(
+            config,
+            stream,
+            "export-delete",
+            Some(id),
+            peer,
+            peer_pid,
+            WireResult::Decided(Response::NotFound),
+        );
+        return Ok(());
+    };
+    let authz_pol = policy.authz_policy();
+
+    let Some(sbx) = load_sandbox(id).map_err(|e| format!("load {id}: {e}"))? else {
+        send_simple_audited(
+            config,
+            stream,
+            "export-delete",
+            Some(id),
+            peer,
+            peer_pid,
+            WireResult::Decided(Response::NotFound),
+        );
+        return Ok(());
+    };
+    let obs = systemd.observe_unit(&unit(id)).await;
+    let phase = observe_phase(true, obs.unit_state());
+    let rec = sbx.authz_record(phase);
+
+    if !may_operate(&authz_pol, peer, &rec, Op::Prune) {
+        send_simple_audited(
+            config,
+            stream,
+            "export-delete",
+            Some(id),
+            peer,
+            peer_pid,
+            WireResult::Decided(Response::Denied),
+        );
+        return Ok(());
+    }
+    if next(phase, Op::Prune).is_none() {
+        send_simple_audited(
+            config,
+            stream,
+            "export-delete",
+            Some(id),
+            peer,
+            peer_pid,
+            WireResult::Decided(Response::Rejected),
+        );
+        return Ok(());
+    }
+
+    let all = list_sandboxes().unwrap_or_default();
+    let in_use = all.values().any(|other| {
+        other.spec.attachments.iter().any(|att| {
+            matches!(
+                &att.source,
+                AttachSource::Export { exporter, name: exp_name }
+                    if *exporter == id && exp_name == &name
+            )
+        })
+    });
+    if in_use {
+        send_simple_audited(
+            config,
+            stream,
+            "export-delete",
+            Some(id),
+            peer,
+            peer_pid,
+            WireResult::Decided(Response::Conflict),
+        );
+        return Ok(());
+    }
+
+    if write_audit(
+        &config.audit_socket,
+        &AuditRecord {
+            verb: "export-delete".to_string(),
+            sandbox: Some(id),
+            peer_uid: peer.uid,
+            peer_pid,
+            result: WireResult::Decided(Response::Ok),
+            created: None,
+            detail: Some(name.clone()),
+        },
+    )
+    .is_err()
+    {
+        let _ = write_json_frame(stream, &json!({"version": 1, "result": "unavailable"}));
+        return Ok(());
+    }
+
+    match run_helper(
+        config,
+        &HelperCall::TreeExportDelete(id, name),
+        &json!({}),
+        None,
+    ) {
+        Ok(_) => {
+            let _ = write_json_frame(stream, &json!({"version": 1, "result": "ok"}));
+        }
+        Err(msg) => {
+            let _ = write_json_frame(
+                stream,
+                &json!({"version": 1, "result": "failed", "step": "export-delete", "message": msg}),
+            );
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_export_view(
+    config: &DaemonConfig,
+    systemd: &SystemdClient,
+    policy: &HostPolicy,
+    peer: &Peer,
+    peer_pid: u32,
+    id: u64,
+    name: String,
+    stream: &mut UnixStream,
+) -> Result<(), String> {
+    let Some(_lock) = FileLock::lock_existing_dir_exclusive(Path::new(&Item::Lock.path(id)))
+        .map_err(|e| format!("lock {id}: {e}"))?
+    else {
+        send_simple_audited(
+            config,
+            stream,
+            "export-view",
+            Some(id),
+            peer,
+            peer_pid,
+            WireResult::Decided(Response::NotFound),
+        );
+        return Ok(());
+    };
+    let authz_pol = policy.authz_policy();
+
+    let Some(sbx) = load_sandbox(id).map_err(|e| format!("load {id}: {e}"))? else {
+        send_simple_audited(
+            config,
+            stream,
+            "export-view",
+            Some(id),
+            peer,
+            peer_pid,
+            WireResult::Decided(Response::NotFound),
+        );
+        return Ok(());
+    };
+    let obs = systemd.observe_unit(&unit(id)).await;
+    let phase = observe_phase(true, obs.unit_state());
+    let rec = sbx.authz_record(phase);
+
+    if !may_operate(&authz_pol, peer, &rec, Op::View) {
+        send_simple_audited(
+            config,
+            stream,
+            "export-view",
+            Some(id),
+            peer,
+            peer_pid,
+            WireResult::Decided(Response::Denied),
+        );
+        return Ok(());
+    }
+    if write_audit(
+        &config.audit_socket,
+        &AuditRecord {
+            verb: "export-view".to_string(),
+            sandbox: Some(id),
+            peer_uid: peer.uid,
+            peer_pid,
+            result: WireResult::Decided(Response::Ok),
+            created: None,
+            detail: Some(name.clone()),
+        },
+    )
+    .is_err()
+    {
+        let _ = write_json_frame(stream, &json!({"version": 1, "result": "unavailable"}));
+        return Ok(());
+    }
+
+    let job = json!({
+        "owner": sbx.meta.owner,
+        "slot": sbx.meta.slot,
+        "uidBase": policy.uid_base,
+    });
+    match run_helper(config, &HelperCall::TreeView(id, name), &job, None) {
+        Ok(path) => {
+            let _ = write_json_frame(
+                stream,
+                &json!({"version": 1, "result": "ok", "path": path.trim()}),
+            );
+        }
+        Err(msg) => {
+            let _ = write_json_frame(
+                stream,
+                &json!({"version": 1, "result": "failed", "step": "export-view", "message": msg}),
+            );
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_net_rule_change(
+    config: &DaemonConfig,
+    systemd: &SystemdClient,
+    policy: &HostPolicy,
+    peer: &Peer,
+    peer_pid: u32,
+    id: u64,
+    rule: aos_sandbox_core::spec::Allow,
+    is_allow: bool,
+    stream: &mut UnixStream,
+) -> Result<(), String> {
+    let verb = if is_allow { "allow" } else { "deny" };
+    let Some(_lock) = FileLock::lock_existing_dir_exclusive(Path::new(&Item::Lock.path(id)))
+        .map_err(|e| format!("lock {id}: {e}"))?
+    else {
+        send_simple_audited(
+            config,
+            stream,
+            verb,
+            Some(id),
+            peer,
+            peer_pid,
+            WireResult::Decided(Response::NotFound),
+        );
+        return Ok(());
+    };
+    let authz_pol = policy.authz_policy();
+
+    let Some(mut sbx) = load_sandbox(id).map_err(|e| format!("load {id}: {e}"))? else {
+        send_simple_audited(
+            config,
+            stream,
+            verb,
+            Some(id),
+            peer,
+            peer_pid,
+            WireResult::Decided(Response::NotFound),
+        );
+        return Ok(());
+    };
+    let obs = systemd.observe_unit(&unit(id)).await;
+    let phase = observe_phase(true, obs.unit_state());
+    let rec = sbx.authz_record(phase);
+
+    if !may_operate(&authz_pol, peer, &rec, Op::Rules) {
+        send_simple_audited(
+            config,
+            stream,
+            verb,
+            Some(id),
+            peer,
+            peer_pid,
+            WireResult::Decided(Response::Denied),
+        );
+        return Ok(());
+    }
+    if next(phase, Op::Rules).is_none() {
+        send_simple_audited(
+            config,
+            stream,
+            verb,
+            Some(id),
+            peer,
+            peer_pid,
+            WireResult::Decided(Response::Rejected),
+        );
+        return Ok(());
+    }
+
+    if is_allow {
+        if !sbx.spec.network.allow.contains(&rule) {
+            sbx.spec.network.allow.push(rule);
+        }
+        let problems = sbx.spec.problems();
+        if !problems.is_empty() {
+            let reply = audit_and_reply(
+                config,
+                AuditRecord {
+                    verb: verb.to_string(),
+                    sandbox: Some(id),
+                    peer_uid: peer.uid,
+                    peer_pid,
+                    result: WireResult::Invalid,
+                    created: None,
+                    detail: None,
+                },
+                json!({
+                    "version": 1,
+                    "result": "invalid",
+                    "problems": problems.iter().map(|p| p.to_json()).collect::<Vec<_>>(),
+                }),
+            );
+            let _ = write_json_frame(stream, &reply);
+            return Ok(());
+        }
+        let (owner_home, _, owner_groups) = lookup_user(sbx.meta.owner)
+            .unwrap_or_else(|_| ("/nonexistent".to_string(), 0, Vec::new()));
+        let owner_peer = Peer {
+            uid: sbx.meta.owner,
+            groups: owner_groups,
+        };
+        let refusals = policy.refusals(&owner_home, is_admin(&authz_pol, &owner_peer), &sbx.spec);
+        if !refusals.is_empty() {
+            let reply = audit_and_reply(
+                config,
+                AuditRecord {
+                    verb: verb.to_string(),
+                    sandbox: Some(id),
+                    peer_uid: peer.uid,
+                    peer_pid,
+                    result: WireResult::Refused,
+                    created: None,
+                    detail: None,
+                },
+                json!({
+                    "version": 1,
+                    "result": "refused",
+                    "refusals": refusals.iter().map(|r| r.to_json()).collect::<Vec<_>>(),
+                }),
+            );
+            let _ = write_json_frame(stream, &reply);
+            return Ok(());
+        }
+        let all = list_sandboxes().unwrap_or_default();
+        if !references_valid(&all, sbx.meta.owner, &sbx.spec) {
+            send_simple_audited(
+                config,
+                stream,
+                verb,
+                Some(id),
+                peer,
+                peer_pid,
+                WireResult::Decided(Response::NotFound),
+            );
+            return Ok(());
+        }
+    } else {
+        sbx.spec.network.allow.retain(|r| r != &rule);
+    }
+
+    if write_audit(
+        &config.audit_socket,
+        &AuditRecord {
+            verb: verb.to_string(),
+            sandbox: Some(id),
+            peer_uid: peer.uid,
+            peer_pid,
+            result: WireResult::Decided(Response::Ok),
+            created: None,
+            detail: None,
+        },
+    )
+    .is_err()
+    {
+        let _ = write_json_frame(stream, &json!({"version": 1, "result": "unavailable"}));
+        return Ok(());
+    }
+
+    let all = list_sandboxes().unwrap_or_default();
+    if is_allow {
+        // Widening (`Net.widen`): disk first, then firewall.
+        write_spec(id, &sbx.spec).map_err(|e| format!("write spec: {e}"))?;
+        if phase.active()
+            && let Err(msg) = run_net_rules_helper(config, policy, &sbx, &all)
+        {
+            let _ = write_json_frame(
+                stream,
+                &json!({"version": 1, "result": "failed", "step": "net", "message": msg}),
+            );
+            return Ok(());
+        }
+    } else {
+        // Narrowing (`Net.narrow`): firewall first, then disk.
+        if phase.active()
+            && let Err(msg) = run_net_rules_helper(config, policy, &sbx, &all)
+        {
+            let _ = write_json_frame(
+                stream,
+                &json!({"version": 1, "result": "failed", "step": "net", "message": msg}),
+            );
+            return Ok(());
+        }
+        write_spec(id, &sbx.spec).map_err(|e| format!("write spec: {e}"))?;
+    }
+
+    let _ = write_json_frame(stream, &json!({"version": 1, "result": "ok"}));
+    Ok(())
+}
+
+fn references_valid(existing: &BTreeMap<u64, LoadedSandbox>, owner: u32, spec: &Spec) -> bool {
+    for att in &spec.attachments {
+        if let AttachSource::Export { exporter, name } = &att.source {
+            let Some(exp_sbx) = existing.get(exporter) else {
+                return false;
+            };
+            if exp_sbx.meta.owner != owner {
+                return false;
+            }
+            if !Path::new(&Item::Exported(name).path(*exporter)).is_dir() {
+                return false;
+            }
+        }
+    }
+    for allow in &spec.network.allow {
+        if let Target::Sandbox(target_id) = allow.target {
+            let Some(peer_sbx) = existing.get(&target_id) else {
+                return false;
+            };
+            if peer_sbx.meta.owner != owner {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn same_owner_peers(
+    policy: &HostPolicy,
+    sbx: &LoadedSandbox,
+    all: &BTreeMap<u64, LoadedSandbox>,
+) -> BTreeMap<u64, u32> {
+    all.iter()
+        .filter(|(_, other)| other.meta.owner == sbx.meta.owner)
+        .map(|(&pid, other)| (pid, policy.address(other.meta.slot as u32)))
+        .collect()
+}
+
+fn run_net_up_helper(
+    config: &DaemonConfig,
+    policy: &HostPolicy,
+    sbx: &LoadedSandbox,
+    all: &BTreeMap<u64, LoadedSandbox>,
+) -> Result<(), String> {
+    let id = sbx.meta.id;
+    let addr = policy.address(sbx.meta.slot as u32);
+    let gw = policy.gateway();
+    let peers = same_owner_peers(policy, sbx, all);
+    let forward = egress(addr, &peers, &sbx.spec.network);
+    let host = host_in(addr, gw, &sbx.spec.network);
+    let script = fw_install(policy.subnet, id, &forward, &host);
+
+    let job = json!({
+        "address": format_dotted(addr),
+        "gateway": format_dotted(gw),
+        "script": script,
+    });
+    run_helper(config, &HelperCall::NetUp(id), &job, None).map(|_| ())
+}
+
+fn run_net_rules_helper(
+    config: &DaemonConfig,
+    policy: &HostPolicy,
+    sbx: &LoadedSandbox,
+    all: &BTreeMap<u64, LoadedSandbox>,
+) -> Result<(), String> {
+    if !helper_exists(config, "aos-sbx-net") {
+        return Ok(());
+    }
+    let id = sbx.meta.id;
+    let addr = policy.address(sbx.meta.slot as u32);
+    let gw = policy.gateway();
+    let peers = same_owner_peers(policy, sbx, all);
+    let forward = egress(addr, &peers, &sbx.spec.network);
+    let host = host_in(addr, gw, &sbx.spec.network);
+    let script = fw_install(policy.subnet, id, &forward, &host);
+
+    let job = json!({
+        "address": format_dotted(addr),
+        "script": script,
+    });
+    run_helper(config, &HelperCall::NetRules(id), &job, None).map(|_| ())
+}
+
+fn run_store_sync_helper(
+    config: &DaemonConfig,
+    policy: &HostPolicy,
+    sbx: &LoadedSandbox,
+) -> Result<(), String> {
+    if !helper_exists(config, "aos-sbx-store") {
+        return Ok(());
+    }
+    let job = json!({
+        "mode": sbx.spec.store.as_str(),
+        "desired": sbx.spec.roots,
+        "init": policy.init,
+        "base": sbx.spec.base,
+    });
+    run_helper(config, &HelperCall::StoreSync(sbx.meta.id), &job, None).map(|_| ())
+}
+
+fn nix_sync_socket_path(id: u64) -> PathBuf {
+    PathBuf::from(aos_sandbox_core::layout::run_dir(id)).join("nix-sync.sock")
+}
+
+fn spawn_nix_proxy_sync_listener(id: u64, config: DaemonConfig, policy: HostPolicy) {
+    let sock_path = nix_sync_socket_path(id);
+    if let Some(parent) = sock_path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let _ = fs::remove_file(&sock_path);
+    let Ok(listener) = UnixListener::bind(&sock_path) else {
+        return;
+    };
+    let _ = fs::set_permissions(&sock_path, fs::Permissions::from_mode(0o666));
+    let expected_uid = crate::sys::lookup_uid_by_name(&config.nix_proxy_user).ok();
+
+    std::thread::spawn(move || {
+        for incoming in listener.incoming() {
+            let Ok(stream) = incoming else {
+                break;
+            };
+            let allowed = peer_cred(stream.as_fd()).is_ok_and(|cred| {
+                cred.uid == 0 || expected_uid.is_some_and(|u| cred.uid == u)
+            });
+            if !allowed {
+                continue;
+            }
+            let cfg = config.clone();
+            let pol = policy.clone();
+            std::thread::spawn(move || {
+                serve_nix_proxy_sync_channel(id, cfg, pol, stream);
+            });
+        }
+    });
+}
+
+fn serve_nix_proxy_sync_channel(
+    id: u64,
+    config: DaemonConfig,
+    policy: HostPolicy,
+    mut stream: UnixStream,
+) {
+    let reader_stream = match stream.try_clone() {
+        Ok(s) => s,
+        Err(_) => return,
+    };
+    let mut reader = BufReader::new(reader_stream);
+    let mut line = String::new();
+
+    loop {
+        line.clear();
+        let n = match reader.read_line(&mut line) {
+            Ok(n) => n,
+            Err(_) => break,
+        };
+        if n == 0 {
+            break;
+        }
+
+        let res = handle_nix_proxy_sync_line(id, &config, &policy, line.trim());
+        let reply = match res {
+            Ok(()) => "ok\n".to_string(),
+            Err(msg) => format!("err:{msg}\n"),
+        };
+        if stream.write_all(reply.as_bytes()).is_err() || stream.flush().is_err() {
+            break;
+        }
+    }
+}
+
+fn handle_nix_proxy_sync_line(
+    id: u64,
+    config: &DaemonConfig,
+    policy: &HostPolicy,
+    raw_line: &str,
+) -> Result<(), String> {
+    let parsed: Value =
+        serde_json::from_str(raw_line).map_err(|e| format!("parse sync json: {e}"))?;
+    let raw_paths: Vec<String> = parsed
+        .get("paths")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|v| v.as_str().map(str::to_string))
+        .collect();
+
+    let mut resolved = Vec::new();
+    for path in raw_paths {
+        if !valid_store_path(&path) {
+            continue;
+        }
+        if path.ends_with(".drv") {
+            if let Ok(out) = Command::new("nix-store")
+                .args(["--query", "--outputs", &path])
+                .env("PATH", &config.helper_path)
+                .stdin(Stdio::null())
+                .stderr(Stdio::null())
+                .output()
+                && out.status.success()
+            {
+                for line in String::from_utf8_lossy(&out.stdout).lines() {
+                    let trimmed = line.trim();
+                    if valid_store_path(trimmed) {
+                        resolved.push(trimmed.to_string());
+                    }
+                }
+            }
+        } else {
+            resolved.push(path);
+        }
+    }
+
+    if resolved.is_empty() {
+        return Ok(());
+    }
+
+    let _lock = FileLock::lock_exclusive(Path::new(&Item::Lock.path(id)))
+        .map_err(|e| format!("lock {id}: {e}"))?;
+    let Some(mut sbx) = load_sandbox(id).map_err(|e| format!("load {id}: {e}"))? else {
+        return Err(format!("sandbox {id} no longer exists"));
+    };
+
+    let mut changed = false;
+    for path in resolved {
+        if !sbx.spec.roots.contains(&path) {
+            sbx.spec.roots.push(path);
+            changed = true;
+        }
+    }
+    if changed {
+        write_spec(id, &sbx.spec).map_err(|e| format!("write spec: {e}"))?;
+    }
+    run_store_sync_helper(config, policy, &sbx)
+}
+
+fn run_bind_sync_helper(
+    config: &DaemonConfig,
+    policy: &HostPolicy,
+    sbx: &LoadedSandbox,
+) -> Result<(), String> {
+    if !helper_exists(config, "aos-sbx-bind") {
+        return Ok(());
+    }
+    let (owner_home, owner_gid, owner_groups) =
+        lookup_user(sbx.meta.owner).unwrap_or_else(|_| ("/nonexistent".to_string(), 0, Vec::new()));
+    let attach_roots: Vec<String> = policy
+        .attach_roots
+        .iter()
+        .map(|root| root.resolve(&owner_home).to_string())
+        .collect();
+    let job = json!({
+        "owner": {
+            "uid": sbx.meta.owner,
+            "gid": owner_gid,
+            "groups": owner_groups,
+        },
+        "user": sbx.spec.user,
+        "group": sbx.spec.group,
+        "slot": sbx.meta.slot,
+        "uidBase": policy.uid_base,
+        "attachRoots": attach_roots,
+        "attachments": sbx.spec.attachments.iter().map(|a| a.to_json()).collect::<Vec<_>>(),
+    });
+    run_helper(config, &HelperCall::BindSync(sbx.meta.id), &job, None).map(|_| ())
+}
+
+fn stage_secrets(
+    policy: &HostPolicy,
+    sbx: &LoadedSandbox,
+    owner_home: &str,
+    owner_gid: u32,
+    owner_groups: &[u32],
+    supplied: &BTreeMap<String, Vec<u8>>,
+) -> Result<(), String> {
+    let id = sbx.meta.id;
+    let dir = PathBuf::from(Runtime::Secrets.path(id));
+    let _ = fs::remove_dir_all(&dir);
+    if sbx.spec.secrets.is_empty() {
+        return Ok(());
+    }
+    fs::create_dir_all(&dir).map_err(|e| format!("mkdir secrets: {e}"))?;
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))
+        .map_err(|e| format!("chmod secrets: {e}"))?;
+
+    for secret in &sbx.spec.secrets {
+        let bytes = match &secret.source {
+            SecretSource::Supplied => supplied
+                .get(&secret.name)
+                .cloned()
+                .ok_or_else(|| format!("missing supplied secret `{}`", secret.name))?,
+            SecretSource::File(path) => read_file_as_owner(
+                &policy.secret_roots,
+                owner_home,
+                path,
+                sbx.meta.owner,
+                owner_gid,
+                owner_groups,
+            )
+            .map_err(|e| format!("read secret `{}`: {e}", secret.name))?,
+        };
+        if bytes.len() > aos_sandbox_core::spec::MAX_SECRET_BYTES {
+            return Err(format!("secret `{}` exceeds size limit", secret.name));
+        }
+        atomic_write_file(
+            Path::new(&Runtime::Secret(&secret.name).path(id)),
+            &bytes,
+            0o400,
+        )
+        .map_err(|e| format!("stage secret `{}`: {e}", secret.name))?;
+    }
+    Ok(())
+}
+
+fn unstage_secrets(id: u64) {
+    let dir = PathBuf::from(Runtime::Secrets.path(id));
+    if dir.exists() {
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+fn read_file_as_owner(
+    secret_roots: &[aos_sandbox_core::host_policy::Root],
+    owner_home: &str,
+    path: &str,
+    uid: u32,
+    gid: u32,
+    groups: &[u32],
+) -> io::Result<Vec<u8>> {
+    let fd = open_under_allowed_roots_as_user(
+        secret_roots,
+        owner_home,
+        path,
+        uid,
+        gid,
+        groups,
+        false,
+    )?;
+    let file = fs::File::from(fd);
+    let max_bytes = aos_sandbox_core::spec::MAX_SECRET_BYTES;
+    let mut data = Vec::new();
+    io::Read::read_to_end(&mut io::Read::take(file, (max_bytes + 1) as u64), &mut data)?;
+    if data.len() > max_bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("secret `{path}` exceeds size limit"),
+        ));
+    }
+    Ok(data)
+}
+
+fn extract_supplied_secrets(raw_req: &Value) -> BTreeMap<String, Vec<u8>> {
+    let mut out = BTreeMap::new();
+    let Some(obj) = raw_req.get("secrets").and_then(Value::as_object) else {
+        return out;
+    };
+    for (name, val) in obj {
+        if let Some(b64) = val.as_str()
+            && let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(b64)
+        {
+            out.insert(name.clone(), bytes);
+        }
+    }
+    out
+}
+
+fn bind_seqpacket_socket(path: &Path) -> io::Result<OwnedFd> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let _ = fs::remove_file(path);
+
+    let cpath = CString::new(path.as_os_str().as_bytes())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "NUL in path"))?;
+    let bytes = cpath.as_bytes_with_nul();
+
+    // SAFETY: Creating `AF_UNIX` `SOCK_SEQPACKET` listener socket.
+    let fd = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC, 0) };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: Valid new socket FD.
+    let owned = unsafe { OwnedFd::from_raw_fd(fd) };
+
+    // SAFETY: Zero-initialized `sockaddr_un`.
+    let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+    addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
+    if bytes.len() > addr.sun_path.len() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "socket path too long",
+        ));
+    }
+    for (dst, &b) in addr.sun_path.iter_mut().zip(bytes) {
+        *dst = b as libc::c_char;
+    }
+    let addr_len =
+        (std::mem::offset_of!(libc::sockaddr_un, sun_path) + bytes.len()) as libc::socklen_t;
+
+    // SAFETY: Binding and listening on `owned`.
+    if unsafe { libc::bind(owned.as_raw_fd(), (&raw const addr).cast(), addr_len) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+    // SAFETY: Listening on bound `SOCK_SEQPACKET` socket.
+    if unsafe { libc::listen(owned.as_raw_fd(), 64) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+
+    Ok(owned)
+}
+
+fn create_isolated_empty_netns(id: u64) -> io::Result<()> {
+    let ns_path = PathBuf::from(netns(id));
+    if let Some(parent) = ns_path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    if ns_path.exists() {
+        return Ok(());
+    }
+    fs::File::create(&ns_path)?;
+
+    let (r_fd, w_fd) = crate::sys::create_pipe()?;
+    // SAFETY: Forking child that calls `unshare(CLONE_NEWNET)` so parent can bind-mount `/proc/pid/ns/net`.
+    let pid = unsafe { libc::fork() };
+    if pid < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if pid == 0 {
+        drop(r_fd);
+        // SAFETY: Creating empty isolated network namespace.
+        let rc = unsafe { libc::unshare(libc::CLONE_NEWNET) };
+        let status: u8 = if rc == 0 { 0 } else { 1 };
+        // SAFETY: Signaling parent.
+        let _ = unsafe { libc::write(w_fd.as_raw_fd(), (&raw const status).cast(), 1) };
+        // SAFETY: Sleep briefly until parent finishes bind mount and kills/reaps us.
+        unsafe {
+            libc::pause();
+            libc::_exit(0);
+        }
+    }
+
+    drop(w_fd);
+    let mut status_byte = 1u8;
+    // SAFETY: Waiting for child netns creation.
+    let _ = unsafe { libc::read(r_fd.as_raw_fd(), (&raw mut status_byte).cast(), 1) };
+    let proc_ns = format!("/proc/{pid}/ns/net");
+    let mount_res = if status_byte == 0 {
+        Command::new("mount")
+            .args(["--bind", &proc_ns, &ns_path.to_string_lossy()])
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+    } else {
+        false
+    };
+    // SAFETY: Terminating and reaping short-lived netns helper child.
+    unsafe {
+        let _ = libc::kill(pid, libc::SIGKILL);
+        let mut st = 0;
+        let _ = libc::waitpid(pid, &raw mut st, 0);
+    }
+
+    if mount_res {
+        Ok(())
+    } else {
+        let _ = fs::remove_file(&ns_path);
+        Err(io::Error::other("failed to bind-mount isolated netns"))
+    }
+}
+
+fn unmount_and_remove_netns(id: u64) -> io::Result<()> {
+    let ns_path = PathBuf::from(netns(id));
+    if ns_path.exists() {
+        let _ = Command::new("umount")
+            .args(["-l", &ns_path.to_string_lossy()])
+            .status();
+        let _ = fs::remove_file(&ns_path);
+    }
+    Ok(())
+}
+
+fn helper_exists(config: &DaemonConfig, name: &str) -> bool {
+    for dir in config.helper_path.split(':') {
+        let candidate = Path::new(dir).join(name);
+        if candidate.is_file() {
+            return true;
+        }
+    }
+    false
+}
+
+fn resolve_helper_path(config: &DaemonConfig, name: &str) -> String {
+    for dir in config.helper_path.split(':') {
+        let candidate = Path::new(dir).join(name);
+        if candidate.is_file() {
+            return candidate.to_string_lossy().into_owned();
+        }
+    }
+    name.to_string()
+}
+
+fn run_helper(
+    config: &DaemonConfig,
+    call: &HelperCall,
+    job: &Value,
+    client_fd: Option<i32>,
+) -> Result<String, String> {
+    run_helper_with_extra_fds(config, call, job, client_fd, &[])
+}
+
+fn run_helper_with_extra_fds(
+    config: &DaemonConfig,
+    call: &HelperCall,
+    job: &Value,
+    client_fd: Option<i32>,
+    extra_fds: &[i32],
+) -> Result<String, String> {
+    let argv = call.argv();
+    let prog = resolve_helper_path(config, &argv[0]);
+    let mut cmd = Command::new(&prog);
+    cmd.args(&argv[1..])
+        .env("PATH", &config.helper_path)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    if client_fd.is_some() || !extra_fds.is_empty() {
+        let extra = extra_fds.to_vec();
+        // SAFETY: `pre_exec` dups the client socket onto FD 3 and any extra FDs onto
+        // consecutive FDs `4..4 + extra.len()` without `FD_CLOEXEC`, relocating any
+        // source FDs first so `dup2` cannot clobber a not-yet-moved source FD.
+        unsafe {
+            cmd.pre_exec(move || {
+                let mut pairs: Vec<(i32, i32)> = Vec::new();
+                if let Some(fd) = client_fd {
+                    pairs.push((fd, 3));
+                }
+                for (idx, &src) in extra.iter().enumerate() {
+                    pairs.push((src, 4 + i32::try_from(idx).unwrap_or(0)));
+                }
+                // Relocate any source FD that collides with another target FD into a high temp FD.
+                let targets: Vec<i32> = pairs.iter().map(|&(_, dst)| dst).collect();
+                let mut tmp_fds: Vec<i32> = Vec::new();
+                for (src, _) in &mut pairs {
+                    if targets.contains(src) {
+                        let moved = libc::fcntl(*src, libc::F_DUPFD_CLOEXEC, 64);
+                        if moved < 0 {
+                            return Err(io::Error::last_os_error());
+                        }
+                        *src = moved;
+                        tmp_fds.push(moved);
+                    }
+                }
+                for &(src, dst) in &pairs {
+                    if src != dst {
+                        if libc::dup2(src, dst) < 0 {
+                            return Err(io::Error::last_os_error());
+                        }
+                    } else {
+                        let flags = libc::fcntl(dst, libc::F_GETFD);
+                        if flags >= 0 {
+                            let _ = libc::fcntl(dst, libc::F_SETFD, flags & !libc::FD_CLOEXEC);
+                        }
+                    }
+                }
+                for tmp in tmp_fds {
+                    let _ = libc::close(tmp);
+                }
+                Ok(())
+            });
+        }
+    }
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("spawn {}: {e}", call.program().name()))?;
+    if let Some(mut stdin) = child.stdin.take() {
+        let bytes = serde_json::to_vec(job).map_err(|e| format!("encode job: {e}"))?;
+        let _ = stdin.write_all(&bytes);
+    }
+
+    let output = child
+        .wait_with_output()
+        .map_err(|e| format!("wait {}: {e}", call.program().name()))?;
+    if output.status.success() {
+        Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+    } else {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let last_line = stderr
+            .lines()
+            .rev()
+            .find(|l| !l.trim().is_empty())
+            .unwrap_or("helper failed")
+            .to_string();
+        Err(last_line)
+    }
+}
+
+fn run_helper_with_stdin_stream(
+    config: &DaemonConfig,
+    call: &HelperCall,
+    job: &Value,
+    stream: &mut UnixStream,
+) -> Result<(), String> {
+    let argv = call.argv();
+    let prog = resolve_helper_path(config, &argv[0]);
+    let mut cmd = Command::new(&prog);
+    cmd.args(&argv[1..])
+        .env("PATH", &config.helper_path)
+        .env("AOS_SBX_JOB", job.to_string())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("spawn {}: {e}", call.program().name()))?;
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = io::copy(stream, &mut stdin);
+    }
+    let output = child
+        .wait_with_output()
+        .map_err(|e| format!("wait {}: {e}", call.program().name()))?;
+    if output.status.success() {
+        Ok(())
+    } else {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        Err(stderr
+            .lines()
+            .rev()
+            .find(|l| !l.trim().is_empty())
+            .unwrap_or("seed failed")
+            .to_string())
+    }
+}
+
+fn audit_and_reply(config: &DaemonConfig, audit: AuditRecord, reply: Value) -> Value {
+    if write_audit(&config.audit_socket, &audit).is_err() {
+        json!({"version": 1, "result": "unavailable"})
+    } else {
+        reply
+    }
+}
+
+fn send_simple_audited(
+    config: &DaemonConfig,
+    stream: &mut UnixStream,
+    verb: &str,
+    sandbox: Option<u64>,
+    peer: &Peer,
+    peer_pid: u32,
+    result: WireResult,
+) {
+    let reply = audit_and_reply(
+        config,
+        AuditRecord {
+            verb: verb.to_string(),
+            sandbox,
+            peer_uid: peer.uid,
+            peer_pid,
+            result,
+            created: None,
+            detail: None,
+        },
+        json!({"version": 1, "result": result.name()}),
+    );
+    let _ = write_json_frame(stream, &reply);
+}
+
+fn target_sandbox_id(req: &Request) -> Option<u64> {
+    match req.kind() {
+        RequestKind::Operate(id, _) | RequestKind::Share(id) => Some(id),
+        RequestKind::Global | RequestKind::Create => None,
+    }
+}
+
+fn collect_cache_status(id: u64, caches: &[aos_sandbox_core::spec::Cache]) -> Value {
+    let entries: Vec<Value> = caches
+        .iter()
+        .enumerate()
+        .map(|(index, cache)| {
+            let data_dir = PathBuf::from(Item::Cache(index).path(id)).join("data");
+            let (bytes, files) = measure_tree_usage(&data_dir);
+            json!({
+                "index": index,
+                "path": cache.path,
+                "seed": cache.seed,
+                "bytes": bytes,
+                "files": files,
+            })
+        })
+        .collect();
+    Value::Array(entries)
+}
+
+fn measure_tree_usage(root: &Path) -> (u64, u64) {
+    let mut bytes = 0u64;
+    let mut files = 0u64;
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(meta) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if meta.is_dir() {
+                stack.push(path);
+            } else {
+                files = files.saturating_add(1);
+                bytes = bytes.saturating_add(meta.len());
+            }
+        }
+    }
+    (bytes, files)
+}
+
+fn cleanup_sandbox_views(id: u64) {
+    let views_root = Path::new(RUN_ROOT).join("views");
+    let Ok(uid_dirs) = fs::read_dir(&views_root) else {
+        return;
+    };
+    let id_str = id.to_string();
+    for uid_entry in uid_dirs.flatten() {
+        let sbx_views = uid_entry.path().join(&id_str);
+        if !sbx_views.is_dir() {
+            continue;
+        }
+        if let Ok(entries) = fs::read_dir(&sbx_views) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if let Ok(c_path) = CString::new(p.as_os_str().as_bytes()) {
+                    // SAFETY: Lazily detaching any active host export view bind mount.
+                    unsafe {
+                        let _ = libc::umount2(c_path.as_ptr(), libc::MNT_DETACH);
+                    }
+                }
+            }
+        }
+        let _ = fs::remove_dir_all(&sbx_views);
+    }
+}
+
+fn lookup_sandbox_account(id: u64, uid: u32) -> Account {
+    let passwd_path = Path::new(&Runtime::Root.path(id)).join("etc/passwd");
+    if let Ok(contents) = fs::read_to_string(&passwd_path) {
+        for line in contents.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            let parts: Vec<&str> = trimmed.split(':').collect();
+            if parts.len() >= 7 && parts[2].parse::<u32>().ok() == Some(uid) {
+                return Account {
+                    name: parts[0].to_string(),
+                    home: if parts[5].is_empty() {
+                        "/work".to_string()
+                    } else {
+                        parts[5].to_string()
+                    },
+                    shell: if parts[6].is_empty() {
+                        "/bin/sh".to_string()
+                    } else {
+                        parts[6].to_string()
+                    },
+                };
+            }
+        }
+    }
+    default_account(uid)
+}
+
+fn default_account(uid: u32) -> Account {
+    if uid == 0 {
+        Account {
+            name: "root".to_string(),
+            home: "/root".to_string(),
+            shell: "/bin/sh".to_string(),
+        }
+    } else {
+        Account {
+            name: format!("u{uid}"),
+            home: "/work".to_string(),
+            shell: "/bin/sh".to_string(),
+        }
+    }
+}

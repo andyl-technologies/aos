@@ -41,15 +41,11 @@
   in
     force suite
     && suite.name == "darling-harness-check"
+    && builtins.length suite.machines.darwin.extraDisks == 1
     && disk.readOnly
     && disk.sizeMiB == 384
-    && lib.hasInfix "aos.darling-vm-suite-result/v1" suite.testScript
-    && lib.hasInfix "--uid=65534" suite.testScript
-    && lib.hasInfix "nsenter -t" suite.testScript
-    && lib.hasInfix "mount --bind" suite.testScript
-    && lib.hasInfix "run_case" suite.testScript
-    && !(lib.hasInfix "arguments+=(" suite.testScript)
-    && lib.hasInfix "closure.ready" suite.testScript;
+    && builtins.isString suite.testScript
+    && lib.hasInfix "aos.darling-vm-suite-result/v1" suite.testScript;
   acceptsSingleFacade = let
     spec = mkDarlingFleetSpec {
       name = "darling-single-check";

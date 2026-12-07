@@ -1,5 +1,6 @@
 ##! gperftools — Fast memory allocation and performance analysis tools
 {
+  lib,
   mkDerivation,
   fetchurl,
   gnumake,
@@ -8,23 +9,7 @@
 in
   mkDerivation {
     # Installation requires the ELF libtcmalloc_minimal.so output.
-    platformSupport = {
-      build = [
-        {
-          abi = ["gnu"];
-          os = ["linux"];
-        }
-      ];
-      host = [
-        {
-          abi = ["gnu"];
-          cpu = ["x86_64" "aarch64"];
-          os = ["linux"];
-        }
-      ];
-      target = [];
-      role = "public-package";
-    };
+    platformSupport = lib.packagePlatform.presets.linuxPublic;
 
     pname = "gperftools";
     inherit version;

@@ -7,12 +7,15 @@
 #![forbid(unsafe_code)]
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::{self, OpenOptions};
-use std::io::{self, Read as _, Write as _};
-use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context as _, Result, bail, ensure};
+use aos_activation::activation::Action;
+use aos_activation::provider::{
+    JsonMarkerStore, NativeProvider, ProviderInvocation, StateDirLock, validate_purpose_action,
+};
 use aos_core::Sha256Digest;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -20,7 +23,7 @@ use serde_json::json;
 const MARKER_SCHEMA: &str = "aos.kernel.tunables-native-state/v1";
 const PROC_ROOT: &str = "/proc/sys";
 const STATE_ROOT: &str = "/run/aos/kernel-tunables";
-const MAX_MARKER_BYTES: u64 = 256 * 1024;
+const MAX_MARKER_BYTES: usize = 256 * 1024;
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -28,13 +31,7 @@ struct TunableRequest {
     values: BTreeMap<String, String>,
 }
 
-#[derive(Deserialize)]
-struct Invocation {
-    id: String,
-    revision: String,
-    action: String,
-    input: TunableRequest,
-}
+type Invocation = ProviderInvocation<TunableRequest>;
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -79,17 +76,12 @@ impl KernelTunableProvider {
             "invalid effect identity"
         );
         ensure!(
-            matches!(invocation.action.as_str(), "apply" | "remove"),
-            "invalid action"
-        );
-        ensure!(
             !invocation.revision.is_empty() && invocation.revision.len() <= 128,
             "invalid revision"
         );
-        ensure!(
-            purpose == "observe" || purpose == invocation.action,
-            "action differs from argv"
-        );
+        validate_purpose_action(purpose, invocation.action)?;
+
+        let _lock = StateDirLock::acquire_exclusive(&self.state_root)?;
 
         let response = match purpose {
             "apply" => {
@@ -107,19 +99,29 @@ impl KernelTunableProvider {
             }
             "observe" => {
                 let marker = self.read_marker(&invocation.id)?;
-                if invocation.action == "remove" {
+                if invocation.action == Action::Remove {
                     json!({"status": if marker.is_none() { "absent" } else { "retry-safe" }})
+                } else if self
+                    .conflicting_owner_key(&invocation.id, &invocation.input)?
+                    .is_some()
+                {
+                    json!({"status": "indeterminate"})
                 } else {
-                    let values = self.observed_values(&invocation.input)?;
-                    let complete = marker.is_some_and(|marker| {
-                        marker.revision == invocation.revision
-                            && marker.pending_restore.is_empty()
-                            && marker.managed == invocation.input.values.keys().cloned().collect()
-                    }) && values == invocation.input.values;
-                    if complete {
-                        json!({"status": "current", "outputs": {"values": values}})
-                    } else {
-                        json!({"status": "retry-safe"})
+                    match self.observed_values_optional(&invocation.input)? {
+                        None => json!({"status": "absent"}),
+                        Some(values) => {
+                            let complete = marker.is_some_and(|marker| {
+                                marker.revision == invocation.revision
+                                    && marker.pending_restore.is_empty()
+                                    && marker.managed
+                                        == invocation.input.values.keys().cloned().collect()
+                            }) && values == invocation.input.values;
+                            if complete {
+                                json!({"status": "current", "outputs": {"values": values}})
+                            } else {
+                                json!({"status": "retry-safe"})
+                            }
+                        }
                     }
                 }
             }
@@ -143,7 +145,63 @@ impl KernelTunableProvider {
             .collect()
     }
 
+    fn observed_values_optional(
+        &self,
+        desired: &TunableRequest,
+    ) -> Result<Option<BTreeMap<String, String>>> {
+        let mut values = BTreeMap::new();
+        for key in desired.values.keys() {
+            match fs::read_to_string(self.tunable_path(key)) {
+                Ok(raw) => {
+                    values.insert(key.clone(), raw.trim_end_matches(['\n', '\r']).to_string());
+                }
+                Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+                Err(error) => return Err(error).with_context(|| format!("reading tunable {key}")),
+            }
+        }
+        Ok(Some(values))
+    }
+
+    fn conflicting_owner_key(
+        &self,
+        target: &str,
+        desired: &TunableRequest,
+    ) -> Result<Option<String>> {
+        let own_path = self.marker_path(target)?;
+        let entries = match fs::read_dir(&self.state_root) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error).context("reading kernel-tunable state directory"),
+        };
+        for entry in entries {
+            let entry = entry?;
+            let path = entry.path();
+            if path == own_path {
+                continue;
+            }
+            if entry
+                .file_name()
+                .to_str()
+                .is_some_and(|name| name.starts_with('.'))
+            {
+                continue;
+            }
+            let Some(other) = self.read_marker_at(&path)? else {
+                continue;
+            };
+            for key in desired.values.keys() {
+                if other.managed.contains(key) || other.pending_restore.contains(key) {
+                    return Ok(Some(key.clone()));
+                }
+            }
+        }
+        Ok(None)
+    }
+
     fn apply(&self, desired: &TunableRequest, target: &str, revision: String) -> Result<()> {
+        if let Some(conflict) = self.conflicting_owner_key(target, desired)? {
+            bail!("tunable {conflict:?} is already owned by another kernel-tunable effect");
+        }
         let mut marker = match self.read_marker(target)? {
             Some(mut marker) => {
                 marker.revision = revision;
@@ -222,51 +280,40 @@ impl KernelTunableProvider {
         self.proc_root.join(key.replace('.', "/"))
     }
 
+    fn marker_store(&self) -> JsonMarkerStore<StateMarker> {
+        JsonMarkerStore::new(&self.state_root, MAX_MARKER_BYTES, "kernel-tunable marker")
+    }
+
+    fn marker_name(target: &str) -> Result<String> {
+        Ok(Sha256Digest::of_canonical("aos.kernel.tunables-resource/v1", &target)?.hex())
+    }
+
     fn marker_path(&self, target: &str) -> Result<PathBuf> {
-        let digest = Sha256Digest::of_canonical("aos.kernel.tunables-resource/v1", &target)?;
-        Ok(self
-            .state_root
-            .join(digest.to_string().trim_start_matches("sha256:")))
+        Ok(self.marker_store().path(&Self::marker_name(target)?))
     }
 
     fn read_marker(&self, target: &str) -> Result<Option<StateMarker>> {
-        let path = self.marker_path(target)?;
-        let file = match fs::File::open(path) {
-            Ok(file) => file,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-            Err(error) => return Err(error).context("reading kernel-tunable state marker"),
+        self.read_marker_at(&self.marker_path(target)?)
+    }
+
+    fn read_marker_at(&self, path: &Path) -> Result<Option<StateMarker>> {
+        let Some(marker) = self.marker_store().read_path(path)? else {
+            return Ok(None);
         };
-        let mut bytes = Vec::new();
-        file.take(MAX_MARKER_BYTES + 1)
-            .read_to_end(&mut bytes)
-            .context("reading bounded kernel-tunable state marker")?;
-        ensure!(
-            u64::try_from(bytes.len()).unwrap_or(u64::MAX) <= MAX_MARKER_BYTES,
-            "kernel-tunable state marker exceeds its document bound"
-        );
-        let marker: StateMarker = aos_core::json::from_slice(&bytes, "kernel-tunable marker")?;
         validate_marker(&marker)?;
         Ok(Some(marker))
     }
 
     fn write_marker(&self, target: &str, marker: &StateMarker) -> Result<()> {
         validate_marker(marker)?;
-        fs::create_dir_all(&self.state_root)?;
-        fs::set_permissions(&self.state_root, fs::Permissions::from_mode(0o700))?;
-        let path = self.marker_path(target)?;
-        let temporary = path.with_extension("tmp");
-        let bytes = aos_core::json::canonical_json(&serde_json::to_value(marker)?)?;
-        let mut file = OpenOptions::new()
-            .create(true)
-            .truncate(true)
-            .write(true)
-            .mode(0o600)
-            .open(&temporary)?;
-        file.write_all(&bytes)?;
-        file.sync_all()?;
-        fs::rename(temporary, path)?;
-        fs::File::open(&self.state_root)?.sync_all()?;
-        Ok(())
+        self.marker_store()
+            .write(&Self::marker_name(target)?, marker)
+    }
+}
+
+impl NativeProvider for KernelTunableProvider {
+    fn handle(&self, purpose: &str, input: &[u8]) -> Result<Vec<u8>> {
+        Self::handle(self, purpose, input)
     }
 }
 
@@ -487,5 +534,56 @@ mod tests {
             "60\n"
         );
         assert!(!provider.state_root.exists());
+    }
+
+    #[test]
+    fn cross_effect_ownership_conflict_is_rejected_and_observed_indeterminate() {
+        let (_root, provider) = fixture();
+        invoke(
+            &provider,
+            "apply",
+            "apply",
+            "one",
+            json!({"vm.swappiness": "10"}),
+        );
+
+        let competing = serde_json::to_vec(&json!({
+            "id": "other-effect", "revision": "one", "action": "apply",
+            "input": {"values": {"vm.swappiness": "25"}}
+        }))
+        .unwrap();
+
+        let observed: Value =
+            serde_json::from_slice(&provider.handle("observe", &competing).unwrap()).unwrap();
+        assert_eq!(observed["status"], "indeterminate");
+        assert!(provider.handle("apply", &competing).is_err());
+        assert_eq!(
+            fs::read_to_string(provider.proc_root.join("vm/swappiness")).unwrap(),
+            "10\n"
+        );
+    }
+
+    #[test]
+    fn missing_procfs_tunable_is_observed_as_absent() {
+        let (_root, provider) = fixture();
+        let observed = invoke(
+            &provider,
+            "observe",
+            "apply",
+            "one",
+            json!({"net.ipv4.missing_tunable": "1"}),
+        );
+        assert_eq!(observed["status"], "absent");
+    }
+
+    #[test]
+    fn marker_read_rejects_symlinks() {
+        let (_root, provider) = fixture();
+        fs::create_dir_all(&provider.state_root).unwrap();
+        let outside = provider.state_root.join(".outside");
+        fs::write(&outside, b"{}").unwrap();
+        let marker = provider.marker_path("stable-effect").unwrap();
+        std::os::unix::fs::symlink(&outside, &marker).unwrap();
+        assert!(provider.read_marker("stable-effect").is_err());
     }
 }

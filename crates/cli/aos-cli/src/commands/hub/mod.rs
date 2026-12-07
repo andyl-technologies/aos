@@ -33,17 +33,15 @@ use self::setup::setup;
 use self::signing_key::signing_key;
 use self::storage_authority::storage_authority;
 use self::surface::surface;
-use crate::cli::{HubCmd, HubTopologyCmd, HubTopologyCutoverCmd};
+use crate::cli::HubCmd;
 use anyhow::Result;
 use aos_cli_ui::output::Printer;
 use aos_hub_client::{hub_rpc as HubTopologyMethod, hub_types};
 pub(super) use client::container_hub_client;
-pub(super) use client::release_hub_client;
 pub(super) use input::parse_duration_seconds;
 pub(super) use mutation::{confirm_destructive, topology_apply, topology_plan, topology_read};
 pub(super) use operation::print_or_wait_operation;
 pub(super) use output::print_topology_message;
-pub(crate) use publication::{prepare_registry_publication, upload_registry_publication};
 
 mod access_policy;
 mod access_token;
@@ -61,6 +59,7 @@ mod endpoint;
 mod gateway;
 mod input;
 mod instance;
+mod maintain;
 mod mutation;
 mod network_policy;
 mod operation;
@@ -102,7 +101,7 @@ pub async fn run(printer: &Printer, command: &HubCmd) -> Result<()> {
         }
         HubCmd::Logout { hub, local } => {
             let (origin, revoked) =
-                crate::commands::hub_auth::logout_with_options(hub.as_deref(), *local).await?;
+                aos_registry_client::hub_auth::logout_with_options(hub.as_deref(), *local).await?;
             if !print_hub_json(
                 printer,
                 "logout",
@@ -133,19 +132,6 @@ pub async fn run(printer: &Printer, command: &HubCmd) -> Result<()> {
         HubCmd::StorageAuthority { command } => storage_authority(printer, command).await,
         HubCmd::AccessToken { command } => access_token(printer, command).await,
         HubCmd::Delivery { command } => delivery_workflow::run(printer, command).await,
-        HubCmd::Topology { command } => match command {
-            HubTopologyCmd::Cutover { command } => match command {
-                HubTopologyCutoverCmd::MaterializeVerifier(args) => {
-                    crate::commands::hub_cutover_verify::run_materialize_verifier(printer, args)
-                }
-                HubTopologyCutoverCmd::Generate(args) => {
-                    crate::commands::hub_cutover_verify::run_generate(printer, args)
-                }
-                HubTopologyCutoverCmd::Verify(args) => {
-                    crate::commands::hub_cutover_verify::run(printer, args)
-                }
-            },
-        },
         HubCmd::Registry { command } => registry(printer, command).await,
         HubCmd::Docs { command } => documentation(printer, command).await,
         HubCmd::Cache { command } => cache(printer, command).await,
@@ -153,6 +139,7 @@ pub async fn run(printer: &Printer, command: &HubCmd) -> Result<()> {
         HubCmd::PlacementPolicy { command } => placement_policy(printer, command).await,
         HubCmd::PlacementEquivalence { command } => placement_equivalence(printer, command).await,
         HubCmd::Operation { command } => operation(printer, command).await,
+        HubCmd::Maintain { command } => maintain::maintain(printer, command).await,
         HubCmd::Org { command } => org(printer, command).await,
         HubCmd::SigningKey { command } => signing_key(printer, command).await,
         HubCmd::Binding { command } => binding(printer, command).await,

@@ -101,7 +101,7 @@ pub async fn validate(
         jobs,
     ));
 
-    let client = reqwest::Client::new();
+    let client = aos_transfer::http_client::default_client()?;
     let semaphore = std::sync::Arc::new(tokio::sync::Semaphore::new(jobs as usize));
     let mut handles = Vec::new();
 

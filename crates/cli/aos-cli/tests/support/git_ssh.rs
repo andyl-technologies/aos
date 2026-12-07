@@ -1,10 +1,10 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::OnceLock;
+use std::sync::LazyLock;
 
 use anyhow::Result;
 
-static GIT_SSH_PROGRAM: OnceLock<Option<PathBuf>> = OnceLock::new();
+static GIT_SSH_PROGRAM: LazyLock<Option<PathBuf>> = LazyLock::new(find_working_ssh_keygen);
 
 pub(crate) fn apply_git_ssh_program_env(command: &mut Command) {
     if let Some(program) = git_ssh_program() {
@@ -31,9 +31,7 @@ pub(crate) fn verify_commit_signature(
 }
 
 fn git_ssh_program() -> Option<&'static Path> {
-    GIT_SSH_PROGRAM
-        .get_or_init(find_working_ssh_keygen)
-        .as_deref()
+    GIT_SSH_PROGRAM.as_deref()
 }
 
 fn find_working_ssh_keygen() -> Option<PathBuf> {

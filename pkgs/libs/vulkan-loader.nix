@@ -15,23 +15,7 @@
 in
   mkDerivation {
     # The configured X11 and Wayland WSI uses the GNU/Linux graphics stack.
-    platformSupport = {
-      build = [
-        {
-          abi = ["gnu"];
-          os = ["linux"];
-        }
-      ];
-      host = [
-        {
-          abi = ["gnu"];
-          cpu = ["x86_64" "aarch64"];
-          os = ["linux"];
-        }
-      ];
-      target = [];
-      role = "public-package";
-    };
+    platformSupport = lib.packagePlatform.presets.linuxPublic;
 
     pname = "vulkan-loader";
     inherit version;

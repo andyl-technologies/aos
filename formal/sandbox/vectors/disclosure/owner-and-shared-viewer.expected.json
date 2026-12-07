@@ -1,0 +1,42 @@
+{
+  "list": [
+    {
+      "id": 1,
+      "owner": 1000,
+      "phase": "running"
+    },
+    {
+      "id": 2,
+      "owner": 1001,
+      "phase": "running"
+    }
+  ],
+  "ownerPeers": [
+    {
+      "address": 167772162,
+      "id": 1
+    }
+  ],
+  "status": [
+    {
+      "id": 1,
+      "owner": 1000,
+      "phase": "running",
+      "status": "visible"
+    },
+    {
+      "id": 2,
+      "owner": 1001,
+      "phase": "running",
+      "status": "visible"
+    },
+    {
+      "id": 3,
+      "status": "denied"
+    },
+    {
+      "id": 4,
+      "status": "notFound"
+    }
+  ]
+}

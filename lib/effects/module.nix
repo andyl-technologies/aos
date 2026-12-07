@@ -129,7 +129,8 @@
             inherit lib;
             modules = [module];
             specialArgs.name = builtins.hashString "sha256" (builtins.toJSON (identity ++ [childName]));
-          }).config)
+          })
+          .config)
         effect.execution.children;
       };
     };

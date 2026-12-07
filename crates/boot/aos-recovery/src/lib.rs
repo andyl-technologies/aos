@@ -9,6 +9,8 @@
 //! [`verify`] owns the offline normal-UKI, release identity, authenticated
 //! manifest, and dm-verity checks. It never mounts a normal root filesystem.
 
+#![forbid(unsafe_code)]
+
 pub mod device;
 pub mod maintenance;
 pub mod restore;

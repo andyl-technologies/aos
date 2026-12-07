@@ -91,17 +91,31 @@ static GENERATION27_SOURCE: LazyLock<String> = LazyLock::new(|| {
     ]
     .concat()
 });
-static COVERAGE: LazyLock<String> = LazyLock::new(|| {
+static GENERATION28_COVERAGE: LazyLock<String> = LazyLock::new(|| {
     [
         GENERATION27_COVERAGE.as_str(),
         include_str!("coverage-v28-delta.tsv"),
     ]
     .concat()
 });
-static SOURCE: LazyLock<String> = LazyLock::new(|| {
+static GENERATION28_SOURCE: LazyLock<String> = LazyLock::new(|| {
     [
         GENERATION27_SOURCE.as_str(),
         include_str!("../schema-v28-delta.tsv"),
+    ]
+    .concat()
+});
+static COVERAGE: LazyLock<String> = LazyLock::new(|| {
+    [
+        GENERATION28_COVERAGE.as_str(),
+        include_str!("coverage-v29-delta.tsv"),
+    ]
+    .concat()
+});
+static SOURCE: LazyLock<String> = LazyLock::new(|| {
+    [
+        GENERATION28_SOURCE.as_str(),
+        include_str!("../schema-v29-delta.tsv"),
     ]
     .concat()
 });
@@ -255,16 +269,28 @@ impl ObjectRequirementsCoverage {
         )
     }
 
-    /// Admits the current coverage, including inline Visibility pointer originals.
+    /// Admits the generation-twenty-eight coverage, including inline Visibility pointer originals.
     ///
     /// # Errors
     /// Refuses changed columns or inconsistent confidentiality policies.
     pub fn current28() -> Result<Self> {
+        Self::from_generation_contract(
+            GENERATION28_COVERAGE.as_str(),
+            GENERATION28_SOURCE.as_str(),
+            28,
+        )
+    }
+
+    /// Admits the current coverage, including normalized package assessment tables.
+    ///
+    /// # Errors
+    /// Refuses changed columns or inconsistent confidentiality policies.
+    pub fn current29() -> Result<Self> {
         Self::from_contract(COVERAGE.as_str())
     }
 
     fn from_contract(coverage: &str) -> Result<Self> {
-        Self::from_generation_contract(coverage, SOURCE.as_str(), 28)
+        Self::from_generation_contract(coverage, SOURCE.as_str(), 29)
     }
 
     fn from_generation_contract(coverage: &str, source: &str, generation: usize) -> Result<Self> {

@@ -17,7 +17,7 @@
   crucibleLib =
     builtins.readFile ../../crates/crucible/crucible-engine/src/lib.rs
     + builtins.readFile ../../crates/crucible/crucible-engine/src/tests/model_core.rs;
-  rootDefault = builtins.readFile ../../default.nix;
+  rootDefault = builtins.readFile ./_fleet-checks.nix;
   defaultChecks = builtins.readFile ./default.nix;
   gateCiWiring = builtins.readFile ./phase7-crucible-gate-ci-wiring.nix;
   fleetStore = pkgs.crucible-fleet-store;

@@ -10,10 +10,10 @@
 use std::fmt;
 use std::str::FromStr;
 
+use aos_core::nix_base32::is_nix_base32_byte;
 use thiserror::Error;
 
 const STORE_HASH_LENGTH: usize = 32;
-const NIX_BASE32: &[u8] = b"0123456789abcdfghijklmnpqrsvwxyz";
 
 /// Identifies a Nix store path by its canonical base32 hash.
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
@@ -67,7 +67,7 @@ impl FromStr for StoreHash {
 
         if let Some(character) = value
             .bytes()
-            .find(|character| !NIX_BASE32.contains(character))
+            .find(|&character| !is_nix_base32_byte(character))
         {
             return Err(StoreHashError::Character { character });
         }

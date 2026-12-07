@@ -26,11 +26,13 @@ pub mod env;
 pub mod error;
 pub mod executable;
 pub mod identity;
+pub mod pipeline;
 pub mod runner;
 pub mod store;
 pub mod store_hash;
 
 pub use env::{aos_management_nix_env, aos_nix_env, configure_aos_nix_store, store_dir};
+pub use pipeline::{NarDumpCompression, NarDumpPipeline, NarDumpStream, NixStoreCommand};
 pub use runner::{CheckFailure, CheckReport, NixRunner};
 pub use store::{NixCli, PathInfo};
 pub use store_hash::{StoreHash, StoreHashError};

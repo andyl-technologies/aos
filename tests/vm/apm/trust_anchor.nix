@@ -15,31 +15,15 @@
   aosPkg,
 }: let
   fixtures = import ./fixtures.nix {inherit pkgs aosPkg;};
-  nixRuntimeDeps = [
-    pkgs.nix
-    pkgs.brotli
-    pkgs.curl
-    pkgs.openssl
-    pkgs.sqlite
-    pkgs.boost
-    pkgs.editline
-    pkgs.libsodium
-    pkgs.libarchive
-    pkgs.gc
-    pkgs.lowdown
-    pkgs.bzip2
-    pkgs.zlib
-  ];
   anchorDeps =
     fixtures.commonDeps
-    ++ nixRuntimeDeps
+    ++ fixtures.nixRuntimeDeps
     ++ [
       pkgs.findutils
       pkgs.iproute2
       pkgs.python3
       pkgs.zstd
     ];
-  nixLibPath = builtins.concatStringsSep ":" (map (pkg: "${pkg}/lib") nixRuntimeDeps);
 in {
   trust-anchor = testing.mkVMTest {
     name = "apm-trust-anchor";
@@ -47,16 +31,7 @@ in {
     memory = 2048;
     testScript = ''
       ${fixtures.setupPreamble}
-      export NIX_REMOTE=""
-      export NIX_CONF_DIR=/tmp/nix-conf
-      export LD_LIBRARY_PATH="${nixLibPath}''${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-      mkdir -p "$NIX_CONF_DIR" /nix/var/nix/db /nix/var/nix/gcroots
-      cat > "$NIX_CONF_DIR/nix.conf" << 'NIXCONF'
-      experimental-features = nix-command
-      sandbox = false
-      NIXCONF
-      nix-store --init || true
-      nix-store --load-db < /usr/lib/aos/nix-registration
+      ${fixtures.setupNixEnv}
 
       echo "==> Test: baked /etc/apm trust anchor verifies first contact"
 

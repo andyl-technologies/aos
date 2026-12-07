@@ -13,56 +13,24 @@
   version = "4.10";
 in
   mkDerivation {
-    platformSupport = {
-      build = [{abi = ["gnu"]; os = ["linux"];}];
-      host = [{abi = ["gnu"]; cpu = ["x86_64" "aarch64"]; os = ["linux"];} {abi = ["darwin"]; cpu = ["x86_64" "aarch64"]; os = ["darwin"];}];
-      target = [];
-      role = "public-package";
-    };
+    platformSupport = lib.packagePlatform.presets.linuxAndDarwinPublic;
     pname = "sed";
-    smokeTest = lib.qualification.commandProbe {
-      "primary" = {
-        "artifacts" = [];
-        "expected" = "Sed writes the transformed line exactly.";
-        "files" = {};
-        "input" = "A line containing the decimal value 41.";
-        "operation" = "Replace the value with 42 using a basic regular expression.";
-        "steps" = [
-          {
-            "argv" = [
-              "@out@/bin/sed"
-              "s/41/42/"
-            ];
-            "exit_code" = 0;
-            "stderr" = {
-              "exact" = "";
-            };
-            "stdin" = "answer=41\n";
-            "stdout" = {
-              "exact" = "answer=42\n";
-            };
-          }
-        ];
+    smokeTest = lib.qualification.singleCommandProbe {
+      primary = {
+        input = "A line containing the decimal value 41.";
+        operation = "Replace the value with 42 using a basic regular expression.";
+        expected = "Sed writes the transformed line exactly.";
+        argv = ["@out@/bin/sed" "s/41/42/"];
+        stdin = "answer=41\n";
+        stdout = "answer=42\n";
+        stderr = "";
       };
-      "badInput" = {
-        "artifacts" = [];
-        "expected" = "Sed rejects the expression with its script-error status.";
-        "files" = {};
-        "input" = "A substitution expression with an unterminated regular expression.";
-        "operation" = "Parse the malformed expression.";
-        "steps" = [
-          {
-            "argv" = [
-              "@out@/bin/sed"
-              "s/[unterminated/42/"
-            ];
-            "exit_code" = 1;
-            "observes_rejection" = true;
-            "stdout" = {
-              "exact" = "";
-            };
-          }
-        ];
+      badInput = {
+        input = "A substitution expression with an unterminated regular expression.";
+        operation = "Parse the malformed expression.";
+        expected = "Sed rejects the expression with its script-error status.";
+        argv = ["@out@/bin/sed" "s/[unterminated/42/"];
+        stdout = "";
       };
     };
 

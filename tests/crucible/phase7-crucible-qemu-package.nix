@@ -3,7 +3,7 @@
   lib,
   attrPath ? "checks.crucible.phase7.crucibleQemuPackage",
 }: let
-  pkgsDefault = builtins.readFile ../../pkgs/default.nix;
+  pkgsDefault = builtins.readFile ../../pkgs/build-support/_stdenv-packages.nix;
   qemuNix = builtins.readFile ../../pkgs/emulation/qemu.nix;
   pluginPackageNix = builtins.readFile ../../pkgs/emulation/crucible-qemu-plugin.nix;
   atomicPatch = import ../../pkgs/emulation/qemu-patches/_atomic-patch.nix;

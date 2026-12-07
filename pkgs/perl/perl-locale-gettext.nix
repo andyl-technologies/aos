@@ -14,36 +14,14 @@
   };
 in
   mkDerivation {
-    platformSupport = {
-      build = [
-        {
-          abi = ["gnu"];
-          os = ["linux"];
-        }
-      ];
-      host = [
-        {
-          abi = ["gnu"];
-          cpu = ["x86_64" "aarch64"];
-          os = ["linux"];
-        }
-        {
-          abi = ["darwin"];
-          cpu = ["x86_64" "aarch64"];
-          os = ["darwin"];
-        }
-      ];
-      target = [];
-      role = "public-package";
-    };
+    platformSupport = lib.packagePlatform.presets.linuxAndDarwinPublic;
     pname = "perl-locale-gettext";
-    smokeTest = lib.qualification.commandProbe {
+    smokeTest = lib.qualification.perlScriptProbe {
       primary = {
         input = "A catalog domain with no installed translations and a plural count of two.";
         operation = "Bind the domain and resolve singular and plural messages.";
         expected = "The binding returns the untranslated messages when no catalog exists.";
-        artifacts = [];
-        files."probe.pl" = ''
+        script = ''
           use strict;
           use warnings;
           use Locale::gettext;
@@ -58,21 +36,12 @@ in
           die "plural fallback failed"
             unless Locale::gettext::ngettext("one", "many", 2) eq "many";
         '';
-        steps = [
-          {
-            argv = ["@perl@" "probe.pl"];
-            exit_code = 0;
-            stdout.exact = "";
-            stderr.exact = "";
-          }
-        ];
       };
       badInput = {
         input = "A domain name without the required message identifier.";
         operation = "Call dgettext with a missing message argument.";
         expected = "The binding reports its required arguments.";
-        artifacts = [];
-        files."probe.pl" = ''
+        script = ''
           use strict;
           use warnings;
           use Locale::gettext;
@@ -81,15 +50,6 @@ in
           die "missing message identifier accepted"
             unless $@ =~ /^Usage: Locale::gettext::dgettext/;
         '';
-        steps = [
-          {
-            argv = ["@perl@" "probe.pl"];
-            exit_code = 0;
-            observes_rejection = true;
-            stdout.exact = "";
-            stderr.exact = "";
-          }
-        ];
       };
     };
     inherit version;

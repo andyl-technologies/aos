@@ -728,6 +728,7 @@ mod tests {
                             verification: None,
                         },
                     )]),
+                    security: None,
                 },
             )]),
             artifacts: BTreeMap::new(),

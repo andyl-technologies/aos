@@ -475,7 +475,9 @@ pub use oci_admin::*;
 mod oci_gc;
 pub use oci_gc::*;
 mod ability_deployment_overlays;
+mod assessment;
 pub use ability_deployment_overlays::*;
+pub use assessment::*;
 mod oci_namespaces;
 pub use oci_namespaces::*;
 mod oci_release_projection;
@@ -549,6 +551,8 @@ pub fn portable_relational_id(incarnation: uuid::Uuid) -> i64 {
 /// and indexed documentation lookup. Versions 26 and 27 append non-reusable
 /// topology binding ids and OCI deletion rows without a derived digest column.
 /// Version 28 appends retained inline Visibility pointer originals.
+/// Version 29 appends normalized package assessment inventories, scans, heads,
+/// alerts, schedules, and dispositions.
 pub const MIGRATIONS: &[&str] = &[
     include_str!("schema.sql"),
     include_str!("002-r2-gc-incarnation.sql"),
@@ -578,13 +582,14 @@ pub const MIGRATIONS: &[&str] = &[
     include_str!("migration-0018-binding-id-tombstones.sql"),
     include_str!("migration-0019-oci-deletion-evidence-fields.sql"),
     include_str!("migration-0020-direct-inline-objects.sql"),
+    include_str!("migration-0020-package-assessment.sql"),
 ];
 
 /// Identifies the production migration lineage independently of its version.
 ///
 /// Historical development ledgers are incompatible even when their integer
 /// version happens to match a production migration.
-pub const SCHEMA_IDENTITY: &str = "aos-hub/canonical-serving/28";
+pub const SCHEMA_IDENTITY: &str = "aos-hub/canonical-serving/29";
 
 /// Returns every migration's individual SQL statements, in order.
 ///
@@ -2137,7 +2142,8 @@ pub fn snapshot_schema_identity(generation: usize) -> Result<&'static str> {
         16 => Ok("aos-hub/canonical-serving/16"),
         25 => Ok("aos-hub/canonical-serving/25"),
         27 => Ok("aos-hub/canonical-serving/27"),
-        28 => Ok(SCHEMA_IDENTITY),
+        28 => Ok("aos-hub/canonical-serving/28"),
+        29 => Ok(SCHEMA_IDENTITY),
         _ => anyhow::bail!("unsupported snapshot schema generation"),
     }
 }

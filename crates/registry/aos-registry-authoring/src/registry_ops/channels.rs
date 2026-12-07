@@ -4,7 +4,8 @@ use crate::ChannelCommand;
 use crate::registry::{channel, objectstore};
 use crate::registry_ops::config::{registry_dir, resolve_registry_name};
 use crate::registry_ops::git::{
-    ensure_commit_identity, git, git2_identity, refresh_registry_object_store, semver_tag_versions,
+    ensure_commit_identity, git2_identity, refresh_registry_object_store, semver_tag_versions,
+    update_ref,
 };
 use crate::registry_ops::signing::resolve_producer_signing_key;
 use crate::registry_ops::tags::{assert_release_tag_exists, format_git_tz, release_commit};
@@ -462,10 +463,7 @@ pub(in crate::registry_ops) fn update_channel_frontier(
     let frontier = channel::compute_frontier(map)
         .ok_or_else(|| anyhow::anyhow!("channel '{channel_name}' has no frontier"))?;
     let commit = release_commit(dir, &frontier)?;
-    git(
-        dir,
-        &["update-ref", &format!("refs/heads/{channel_name}"), &commit],
-    )?;
+    update_ref(dir, &format!("refs/heads/{channel_name}"), &commit)?;
     refresh_registry_object_store(dir)
         .context("refreshing dumb-HTTP object store after channel update")?;
     Ok(())

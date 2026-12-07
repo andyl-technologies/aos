@@ -133,6 +133,7 @@ class RebootEvidenceTests(unittest.TestCase):
             if value == "-drive"
         ]
         self.assertIn("file=root.raw,format=raw,if=virtio", drives)
+        self.assertIn("-fw_cfg", arguments)
         self.assertEqual(
             drives[-2:],
             [
@@ -140,6 +141,11 @@ class RebootEvidenceTests(unittest.TestCase):
                 "file=extra-2.raw,format=raw,if=virtio",
             ],
         )
+
+        machine.attach_host_config = False
+        with patch.object(self.transport.os, "access", return_value=True):
+            metadata_free_arguments = machine._arguments()
+        self.assertNotIn("-fw_cfg", metadata_free_arguments)
 
     def test_committed_profile_uses_the_exact_admitted_private_runtime(self):
         runtime = "/nix/store/" + "a" * 32 + "-package-runtime"

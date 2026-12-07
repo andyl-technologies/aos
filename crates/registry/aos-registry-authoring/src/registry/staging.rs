@@ -16,7 +16,7 @@ mod retention;
 
 use std::collections::BTreeSet;
 use std::fs::{self, File, OpenOptions};
-use std::io::{Read as _, Write as _};
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context as _, Result, bail};
@@ -337,13 +337,7 @@ impl LocalStageStore {
 
     fn write_replace(&self, path: &Path, bytes: &[u8]) -> Result<()> {
         aos_registry_client::dry_run::refuse_mutation("persist candidate state")?;
-        let parent = path.parent().context("candidate path lacks a parent")?;
-        fs::create_dir_all(parent)?;
-        let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
-        temporary.write_all(bytes)?;
-        temporary.as_file().sync_all()?;
-        temporary.persist(path)?;
-        File::open(parent)?.sync_all()?;
+        aos_fs::write_atomic(path, bytes, aos_fs::AtomicWriteOptions::default())?;
         Ok(())
     }
 
@@ -355,14 +349,7 @@ impl LocalStageStore {
             }
             bail!("immutable stage revision already exists with different bytes");
         }
-        let parent = path.parent().context("candidate path lacks a parent")?;
-        fs::create_dir_all(parent)?;
-        let mut file = tempfile::NamedTempFile::new_in(parent)?;
-        file.write_all(bytes)?;
-        file.as_file().sync_all()?;
-        file.persist_noclobber(path)?;
-        File::open(parent)?.sync_all()?;
-        Ok(())
+        crate::registry::publication_surface::write_new_durable(path, bytes)
     }
 
     fn lock(&self) -> Result<StageLock> {
@@ -423,21 +410,7 @@ fn normalized_targets(destinations: &[String]) -> Result<Vec<String>> {
 }
 
 fn hash_file(path: &Path) -> Result<(u64, String)> {
-    let mut file = File::open(path)?;
-    let mut digest = Sha256::new();
-    let mut size = 0_u64;
-    let mut buffer = [0_u8; 65536];
-    loop {
-        let count = file.read(&mut buffer)?;
-        if count == 0 {
-            break;
-        }
-        digest.update(&buffer[..count]);
-        size = size
-            .checked_add(count as u64)
-            .context("stage object size overflow")?;
-    }
-    Ok((size, format!("sha256:{}", hex::encode(digest.finalize()))))
+    crate::registry::publication_surface::hash_regular_file_prefixed(path)
 }
 
 #[cfg(test)]

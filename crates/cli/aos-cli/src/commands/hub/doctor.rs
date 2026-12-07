@@ -40,7 +40,7 @@ pub(super) async fn doctor(printer: &Printer, access: &HubAccessArgs) -> Result<
     let now = now_unix_secs();
 
     // 1. Local stored profiles and expiry status.
-    let profiles = match crate::commands::hub_auth::list_profiles() {
+    let profiles = match crate::commands::auth::list_profiles() {
         Ok(inventory) => {
             let profiles = inventory.profiles;
             if profiles.is_empty() && access.token.is_none() {

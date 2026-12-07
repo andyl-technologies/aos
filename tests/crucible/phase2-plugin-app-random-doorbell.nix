@@ -17,7 +17,6 @@
   execSpec = builtins.readFile ../../docs/engineering/crucible/execution-model.md;
   defaultChecks = builtins.readFile ./default.nix;
 
-
   inherit (import ./_lib.nix {inherit lib;}) hasInfix failuresFor;
 
   forbiddenCallbackApis = [

@@ -23,57 +23,27 @@
   isDarwinCross = stdenv.isCross && stdenv.hostPlatform.isDarwin;
 in
   mkDerivation {
-    platformSupport = {
-      build = [{abi = ["gnu"]; os = ["linux"];}];
-      host = [{abi = ["gnu"]; cpu = ["x86_64" "aarch64"]; os = ["linux"];} {abi = ["darwin"]; cpu = ["x86_64" "aarch64"]; os = ["darwin"];}];
-      target = [{abi = ["gnu"]; cpu = ["x86_64" "aarch64"]; os = ["linux"];} {abi = ["darwin"]; cpu = ["x86_64" "aarch64"]; os = ["darwin"];}];
-      role = "public-package";
-    };
+    platformSupport = lib.packagePlatform.presets.linuxAndDarwinToolchain;
     pname = "guile";
-    smokeTest = lib.qualification.commandProbe {
-      "primary" = {
-        "artifacts" = [];
-        "expected" = "Guile prints the computed value.";
-        "files" = {};
-        "input" = "A Scheme expression mapping and summing a list.";
-        "operation" = "Evaluate the expression with Guile.";
-        "steps" = [
-          {
-            "argv" = [
-              "@out@/bin/guile"
-              "-c"
-              "(display (apply + (map (lambda (x) (* x x)) '(1 2 3 4)))) (newline)"
-            ];
-            "exit_code" = 0;
-            "stderr" = {
-              "exact" = "";
-            };
-            "stdout" = {
-              "exact" = "30\n";
-            };
-          }
+    smokeTest = lib.qualification.singleCommandProbe {
+      primary = {
+        input = "A Scheme expression mapping and summing a list.";
+        operation = "Evaluate the expression with Guile.";
+        expected = "Guile prints the computed value.";
+        argv = [
+          "@out@/bin/guile"
+          "-c"
+          "(display (apply + (map (lambda (x) (* x x)) '(1 2 3 4)))) (newline)"
         ];
+        stdout = "30\n";
+        stderr = "";
       };
-      "badInput" = {
-        "artifacts" = [];
-        "expected" = "Guile rejects the syntax error with status 1.";
-        "files" = {};
-        "input" = "A Scheme expression with an unterminated list.";
-        "operation" = "Parse the malformed expression.";
-        "steps" = [
-          {
-            "argv" = [
-              "@out@/bin/guile"
-              "-c"
-              "(display (+ 1 2)"
-            ];
-            "exit_code" = 1;
-            "observes_rejection" = true;
-            "stdout" = {
-              "exact" = "";
-            };
-          }
-        ];
+      badInput = {
+        input = "A Scheme expression with an unterminated list.";
+        operation = "Parse the malformed expression.";
+        expected = "Guile rejects the syntax error with status 1.";
+        argv = ["@out@/bin/guile" "-c" "(display (+ 1 2)"];
+        stdout = "";
       };
     };
 

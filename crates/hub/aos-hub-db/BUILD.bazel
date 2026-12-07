@@ -20,6 +20,7 @@ COMMON_DEPS = [
     "//crates/hub/aos-hub-api:aos_hub_api",
     "//crates/modules/aos-module-docs:aos_module_docs",
     "//crates/registry/aos-registry-format:aos_registry_format",
+    "//crates/release/aos-assessment:aos_assessment",
     "//crates/release/aos-release-format:aos_release_format",
 ] + aos_crates_deps([
     "aes-gcm",

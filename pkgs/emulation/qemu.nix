@@ -154,7 +154,9 @@
       if stdenv.isCross
       then buildPackages.ninja
       else ninja
-    ).passthru.withCommandShell
+    )
+    .passthru
+    .withCommandShell
     buildBash;
   buildPerl =
     if stdenv.isCross

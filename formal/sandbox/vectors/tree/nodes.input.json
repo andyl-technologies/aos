@@ -1,0 +1,55 @@
+{
+  "nodes": [
+    {
+      "kind": "directory"
+    },
+    {
+      "kind": "file",
+      "mode": 420
+    },
+    {
+      "kind": "file",
+      "mode": 493
+    },
+    {
+      "kind": "file",
+      "mode": 2541
+    },
+    {
+      "kind": "file",
+      "mode": 1023
+    },
+    {
+      "kind": "file",
+      "mode": 0
+    },
+    {
+      "kind": "file",
+      "mode": 64
+    },
+    {
+      "kind": "symlink"
+    },
+    {
+      "kind": "device"
+    },
+    {
+      "kind": "fifo"
+    },
+    {
+      "kind": "socket"
+    }
+  ],
+  "names": [
+    "src",
+    ".git",
+    "..",
+    ".",
+    "",
+    "a/b",
+    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "-rf",
+    " "
+  ]
+}

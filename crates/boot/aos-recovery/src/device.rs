@@ -56,9 +56,6 @@ impl From<MediaError> for DeviceError {
     }
 }
 
-/// Holds canonical device nodes for the one accepted installed disk.
-pub type HostLayout = InstalledLayout;
-
 /// Resolves and validates the complete installed-disk partition set.
 ///
 /// # Errors
@@ -67,7 +64,7 @@ pub type HostLayout = InstalledLayout;
 /// a result is not a block partition, the partitions have different parents,
 /// the installed parent reports itself as removable, or the `var` partition is
 /// an MD array member.
-pub fn discover_host_layout() -> Result<HostLayout, DeviceError> {
+pub fn discover_host_layout() -> Result<InstalledLayout, DeviceError> {
     let tools = Tools::initrd();
     let layout = InstalledLayout::discover(&tools.blkid)?;
     // A host that mirrors its system state declares a `var` MD array in
@@ -90,7 +87,7 @@ pub fn discover_host_layout() -> Result<HostLayout, DeviceError> {
 ///
 /// Returns [`DeviceError`] unless exactly one filesystem has the fixed label
 /// and its kernel parent differs from the installed parent disk.
-pub fn discover_recovery_media(host: &HostLayout) -> Result<PathBuf, DeviceError> {
+pub fn discover_recovery_media(host: &InstalledLayout) -> Result<PathBuf, DeviceError> {
     let media = device::unique_device(&Tools::initrd().blkid, "LABEL", "AOS-RECOVERY")?;
     let parent = device::disk_of(&media)?;
     if parent == host.parent {

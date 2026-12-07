@@ -219,7 +219,7 @@ pub(in crate::commands::hub) async fn placement_policy(
             .await
         }
         HubPlacementPolicyCmd::Create { command } => match command {
-            HubPlacementPolicyMutationCmd::Plan {
+            HubPlacementPolicyMutationCmd::Plan(crate::cli::HubPlacementPolicyMutationPlanArgs {
                 request,
                 surface,
                 policy,
@@ -233,7 +233,7 @@ pub(in crate::commands::hub) async fn placement_policy(
                 allow_remote_fallback,
                 retry_on,
                 if_version,
-            } => {
+            }) => {
                 anyhow::ensure!(
                     !if_version.is_empty(),
                     "placement-policy creation requires a non-empty --if-version"
@@ -279,7 +279,7 @@ pub(in crate::commands::hub) async fn placement_policy(
             }
         },
         HubPlacementPolicyCmd::Revise { command } => match command {
-            HubPlacementPolicyMutationCmd::Plan {
+            HubPlacementPolicyMutationCmd::Plan(crate::cli::HubPlacementPolicyMutationPlanArgs {
                 request,
                 surface,
                 policy,
@@ -293,7 +293,7 @@ pub(in crate::commands::hub) async fn placement_policy(
                 allow_remote_fallback,
                 retry_on,
                 if_version,
-            } => {
+            }) => {
                 anyhow::ensure!(
                     !if_version.is_empty(),
                     "placement-policy revision requires a non-empty --if-version"

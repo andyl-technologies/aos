@@ -1,5 +1,6 @@
 ##! uutils diffutils — Rust diff and cmp.
 {
+  lib,
   mkCargoPackage,
   fetchCargoDeps,
   fetchurl,
@@ -15,28 +16,7 @@
   };
 in
   mkCargoPackage {
-    platformSupport = {
-      build = [
-        {
-          abi = ["gnu"];
-          os = ["linux"];
-        }
-      ];
-      host = [
-        {
-          abi = ["gnu"];
-          cpu = ["x86_64" "aarch64"];
-          os = ["linux"];
-        }
-        {
-          abi = ["darwin"];
-          cpu = ["x86_64" "aarch64"];
-          os = ["darwin"];
-        }
-      ];
-      target = [];
-      role = "public-package";
-    };
+    platformSupport = lib.packagePlatform.presets.linuxAndDarwinPublic;
     pname = "uutils-diffutils";
     inherit version src cargoDeps;
 

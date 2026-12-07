@@ -3,6 +3,8 @@
 use anyhow::{Context as _, Result};
 use aos_hub_client::hub_types;
 
+use crate::registry::publication_surface::{copy_and_hash_exact, read_pinned_exact};
+
 /// Keeps the admitted publication manifest with its pinned root directory handle.
 pub struct PinnedPublication {
     /// Admitted manifest used to begin the staged publication.
@@ -48,7 +50,7 @@ pub fn publication_from_root(root: &std::path::Path, registry: &str) -> Result<P
         "publication info/refs exceeds its 4194304 byte limit"
     );
     let refs_file = snapshot_publication_object(&root, refs_object)?;
-    let refs = read_pinned_publication_file(refs_file, "info/refs", 4 * 1024 * 1024)?;
+    let refs = read_pinned_exact(refs_file, "info/refs", 4 * 1024 * 1024)?;
     let refs_digest = format!("{:x}", Sha256::digest(&refs));
     let head_object = objects
         .get("HEAD")
@@ -58,7 +60,7 @@ pub fn publication_from_root(root: &std::path::Path, registry: &str) -> Result<P
         "publication HEAD exceeds its 4096 byte limit"
     );
     let head_file = snapshot_publication_object(&root, head_object)?;
-    let head = read_pinned_publication_file(head_file, "HEAD", 4096)?;
+    let head = read_pinned_exact(head_file, "HEAD", 4096)?;
     let default_commit = publication_default_commit(&head, &refs)?;
     let objects = publication_inputs(&objects)?;
     let generation = publication_generation(&objects)?;
@@ -91,14 +93,14 @@ fn validate_publication_pack_indexes(
             "publication pack index has no companion pack: {path}"
         );
         let index_file = snapshot_publication_object(root, &objects[path])?;
-        let index = read_pinned_publication_file(
+        let index = read_pinned_exact(
             index_file,
             path,
             aos_registry_client::registry::pack_index::MAX_PUBLISHED_PACK_INDEX_BYTES,
         )?;
         let pack_object = &objects[&companion];
         let pack_file = snapshot_publication_object(root, pack_object)?;
-        let pack = read_pinned_publication_file(
+        let pack = read_pinned_exact(
             pack_file,
             &companion,
             aos_registry_client::registry::pack_index::MAX_PUBLISHED_PACK_BYTES,
@@ -122,7 +124,7 @@ fn validate_publication_nar_urls(
             "publication narinfo exceeds its 1048576 byte limit: {path}"
         );
         let file = snapshot_publication_object(root, object)?;
-        let bytes = read_pinned_publication_file(file, path, 1024 * 1024)?;
+        let bytes = read_pinned_exact(file, path, 1024 * 1024)?;
         let text = std::str::from_utf8(&bytes)
             .with_context(|| format!("publication narinfo is not UTF-8: {path}"))?;
         let narinfo = aos_nar::info::parse(text)
@@ -299,7 +301,7 @@ fn publication_input(
         );
     }
     if aos_registry_client::registry::surface_keymap::is_git_pack_index_path(relative) {
-        let bytes = read_pinned_publication_file(
+        let bytes = read_pinned_exact(
             file.try_clone()?,
             relative,
             aos_registry_client::registry::pack_index::MAX_PUBLISHED_PACK_INDEX_BYTES,
@@ -400,30 +402,6 @@ pub fn pinned_publication_from_root(
     Ok(PinnedPublication { request, root })
 }
 
-fn read_pinned_publication_file(
-    mut file: std::fs::File,
-    label: &str,
-    maximum_size: u64,
-) -> Result<Vec<u8>> {
-    use std::io::{Read as _, Seek as _, SeekFrom};
-
-    let size = file.metadata()?.len();
-    anyhow::ensure!(
-        size <= maximum_size,
-        "publication control object exceeds its {maximum_size} byte limit: {label}"
-    );
-    file.seek(SeekFrom::Start(0))?;
-    let mut bytes = vec![0_u8; usize::try_from(size)?];
-    file.read_exact(&mut bytes)
-        .with_context(|| format!("reading pinned publication object {label}"))?;
-    let mut excess = [0_u8; 1];
-    anyhow::ensure!(
-        file.read(&mut excess)? == 0,
-        "publication control object grew while it was read: {label}"
-    );
-    Ok(bytes)
-}
-
 /// Opens a relative ordinary file beneath the retained inventory root.
 ///
 /// # Errors
@@ -486,42 +464,6 @@ pub fn snapshot_publication_object(
     );
     snapshot.seek(SeekFrom::Start(0))?;
     Ok(snapshot)
-}
-
-fn copy_and_hash_exact(
-    source: &mut impl std::io::Read,
-    destination: &mut impl std::io::Write,
-    expected_size: u64,
-    label: &str,
-) -> Result<String> {
-    use sha2::{Digest as _, Sha256};
-
-    let mut digest = Sha256::new();
-    let mut remaining = expected_size;
-    let mut buffer = [0_u8; 64 * 1024];
-    while remaining > 0 {
-        let limit = usize::try_from(remaining.min(buffer.len() as u64))?;
-        let count = source
-            .read(&mut buffer[..limit])
-            .with_context(|| format!("reading publication object {label}"))?;
-        anyhow::ensure!(
-            count != 0,
-            "publication object is shorter than its declared size: {label}"
-        );
-        destination
-            .write_all(&buffer[..count])
-            .with_context(|| format!("copying publication object {label}"))?;
-        digest.update(&buffer[..count]);
-        remaining -= u64::try_from(count)?;
-    }
-    anyhow::ensure!(
-        source
-            .read(&mut buffer[..1])
-            .with_context(|| format!("checking publication object size {label}"))?
-            == 0,
-        "publication object is longer than its declared size: {label}"
-    );
-    Ok(format!("{:x}", digest.finalize()))
 }
 
 /// Resolves the default-branch commit named by `HEAD`, through `info/refs` for a symref.

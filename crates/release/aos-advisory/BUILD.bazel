@@ -1,0 +1,88 @@
+load("@rules_rust//rust:defs.bzl", "rust_test")
+load("//tools/bazel/rules:compile.bzl", "rust_binary", "rust_library")
+load("//tools/bazel/rules:package.bzl", "aos_package")
+load("//tools/bazel/rules:rust_package.bzl", "aos_rust_package")
+
+package(default_visibility = ["//visibility:public"])
+
+PACKAGE = aos_rust_package(
+    name = "aos-advisory",
+    version = "0.1.0",
+    license_expression = "Apache-2.0",
+    license_domain = "apache-host",
+    description = "Dependency advisory inspection, live OSV/GHSA scanning, native-inventory refresh, and release disposition verification",
+)
+
+COMMON_DEPS = [
+    "//crates/cli/aos-cli-ui:aos_cli_ui",
+    "//crates/core/aos-core:aos_core",
+    "//crates/core/aos-fs:aos_fs",
+    "//crates/release/aos-package-maintenance:aos_package_maintenance",
+    "@aos_crates//:anyhow",
+    "@aos_crates//:clap",
+    "@aos_crates//:futures-util",
+    "@aos_crates//:hex",
+    "@aos_crates//:humantime",
+    "@aos_crates//:regex",
+    "@aos_crates//:reqwest",
+    "@aos_crates//:rnix",
+    "@aos_crates//:serde",
+    "@aos_crates//:serde_json",
+    "@aos_crates//:sha2",
+    "@aos_crates//:tokio",
+    "@aos_crates//:toml",
+    "@aos_crates//:url",
+]
+
+rust_library(
+    name = "aos_advisory",
+    crate_name = "aos_advisory",
+    srcs = glob(
+        ["src/**/*.rs"],
+        exclude = ["src/bin/**"],
+    ),
+    crate_root = "src/lib.rs",
+    package = PACKAGE,
+    deps = COMMON_DEPS + [
+        "//crates/release/aos-release-format:aos_release_format",
+    ],
+)
+
+rust_binary(
+    name = "aos-advisory-gate",
+    srcs = ["src/bin/aos-advisory-gate.rs"],
+    crate_root = "src/bin/aos-advisory-gate.rs",
+    package = PACKAGE,
+    deps = [
+        ":aos_advisory",
+        "//crates/cli/aos-cli-ui:aos_cli_ui",
+        "@aos_crates//:anyhow",
+        "@aos_crates//:clap",
+        "@aos_crates//:humantime",
+        "@aos_crates//:serde_json",
+        "@aos_crates//:tokio",
+    ],
+)
+
+rust_test(
+    name = "aos_advisory_test",
+    srcs = glob(
+        ["src/**/*.rs"],
+        exclude = ["src/bin/**"],
+    ),
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    deps = COMMON_DEPS + [
+        "//crates/release/aos-release-format:aos_release_format_test_support",
+        "@aos_crates//:tempfile",
+    ],
+)
+
+aos_package(
+    name = "package",
+    artifacts = {
+        ":aos-advisory-gate": "bin/aos-advisory-gate",
+    },
+    executables = ["bin/aos-advisory-gate"],
+    package = PACKAGE,
+)

@@ -124,6 +124,16 @@ makes it. The [code style guide](code-style.md#documentation) gives the rules.
   repair boundary.
 - [Update contract](package-maintenance/update-contract.md) describes the
   `mkUpstream` declaration that update tooling reads and edits.
+- [Package assessment](package-maintenance/assessment.md) covers declarative
+  security identities and the shared deterministic update and vulnerability
+  assessment engine.
+
+## Local sandboxes
+
+- [Local sandboxes](sandbox/README.md) gives the single-host sandbox design,
+  its components, and the store mount model.
+- [Formal model](sandbox/formal-model.md) covers the Lean specification, its
+  theorems and platform assumptions, and the conformance vectors.
 
 ## OCI containers
 
@@ -200,9 +210,6 @@ makes it. The [code style guide](code-style.md#documentation) gives the rules.
   Workers hybrid mode: edge ingress, PostgreSQL authority, the bounded
   storage-work protocol, direct uploads, physical storage authority, and
   qualification gates.
-- [Topology cutover](hub/topology-cutover.md) covers the signed evidence
-  bundle for moving a deployment onto the topology model and the
-  `aos hub topology cutover` commands that generate and verify it.
 
 ## Release publishing
 

@@ -7,14 +7,14 @@ package(default_visibility = ["//visibility:public"])
 PACKAGE = aos_rust_package(
     name = "aos-transfer",
     version = "0.1.0",
-    edition = "2021",
+    edition = "2024",
     license_expression = "Apache-2.0",
     license_domain = "apache-host",
     description = "HTTP, S3, and SSH artifact transfer primitives",
 )
 
 COMMON_DEPS = [
-    "//crates/modules/aos-module-format:aos_module_format",
+    "//crates/core/aos-fs:aos_fs",
     "@aos_crates//:anyhow",
     "@aos_crates//:aws-config",
     "@aos_crates//:aws-sdk-s3",
@@ -25,7 +25,8 @@ COMMON_DEPS = [
     "@aos_crates//:hex",
     "@aos_crates//:rand",
     "@aos_crates//:reqwest",
-    "@aos_crates//:rustix",
+    "@aos_crates//:rustls",
+    "@aos_crates//:rustls-native-certs",
     "@aos_crates//:serde",
     "@aos_crates//:serde_json",
     "@aos_crates//:sha2",
@@ -35,6 +36,8 @@ COMMON_DEPS = [
     "@aos_crates//:tokio-util",
     "@aos_crates//:tracing",
     "@aos_crates//:url",
+    "@aos_crates//:webpki-roots",
+    "@aos_crates//:zeroize",
 ]
 
 rust_library(
@@ -64,6 +67,7 @@ rust_library(
         "@aos_crates//:base64",
         "@aos_crates//:md-5",
         "@aos_crates//:rusqlite",
+        "@aos_crates//:rustix",
     ],
 )
 

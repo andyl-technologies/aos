@@ -2,7 +2,7 @@
 
 use crate::registry::{keys, store};
 use crate::registry_ops::attestation::package_nar_root_digest;
-use crate::registry_ops::git::git;
+use crate::registry_ops::git::{config_set, init_repo};
 use crate::registry_ops::images::files::{
     open_stable_regular_file_with_links, sha256_open_file, verify_stable_regular_file,
 };
@@ -25,7 +25,7 @@ use aos_oci_types::{
 use aos_registry_client::config::ApmConfig;
 use aos_registry_client::provenance::TrustedProvenanceKey;
 #[cfg(test)]
-use aos_registry_client::provenance::sign_statement_dsse_jsonl;
+use crate::provenance::sign_statement_dsse_jsonl;
 use aos_registry_client::registry::keys::{KeysToml, RevokedKey, RosterKey};
 use aos_registry_client::registry::store::{DepEdge, NarBytes, Realisation};
 use aos_registry_client::types::{ApmSettings, ProfileScope};
@@ -622,15 +622,15 @@ pub(in crate::registry_ops) fn write_sample_package_toml(
     path
 }
 
+pub(in crate::registry_ops) fn init_test_sha256_repo(repo: &Path, name: &str, email: &str) {
+    init_repo(repo, true, false, Some("main")).unwrap();
+    config_set(repo, "user.name", name).unwrap();
+    config_set(repo, "user.email", email).unwrap();
+    config_set(repo, "commit.gpgsign", "false").unwrap();
+}
+
 pub(in crate::registry_ops) fn init_test_transparency_repo(repo: &Path) {
-    git(
-        repo,
-        &["init", "--object-format=sha256", "--initial-branch=main"],
-    )
-    .unwrap();
-    git(repo, &["config", "user.name", "AOS Registry"]).unwrap();
-    git(repo, &["config", "user.email", "registry@example.com"]).unwrap();
-    git(repo, &["config", "commit.gpgsign", "false"]).unwrap();
+    init_test_sha256_repo(repo, "AOS Registry", "registry@example.com");
     fs::write(
         repo.join("registry.toml"),
         format!("[registry]\nname = \"{TEST_PROVENANCE_REGISTRY}\"\n"),

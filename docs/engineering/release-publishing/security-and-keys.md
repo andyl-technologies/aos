@@ -33,7 +33,7 @@ hosted or hardened builder.
 ## Signer roles
 
 Every signature is requested for exactly one role
-(`SignerRole` in `crates/release/aos-release-format/src/signing.rs`). Private
+(`SignerRole` in `crates/release/aos-release-format/src/signing/`). Private
 keys are separate even when two roles use the same algorithm.
 
 | Role | Authorizes |
@@ -63,7 +63,7 @@ architecture cannot satisfy the other's manifest.
 ## TUF metadata
 
 Each registry surface carries role-separated TUF metadata under `tuf/`
-(`crates/release/aos-release-format/src/tuf.rs`): root, top-level targets and
+(`crates/release/aos-release-format/src/tuf/`): root, top-level targets and
 delegations, release-class delegated targets (`stable`, `candidate`, `edge`),
 and snapshot metadata. These files are repository metadata outside the
 manifest payload closure they authorize. Each surface serves one mutable

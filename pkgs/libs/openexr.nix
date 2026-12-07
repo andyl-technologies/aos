@@ -14,28 +14,7 @@
   imageFixtureBase85 = "b}umj0ssI2V`yP+Ze?t90ApxuX>)V{NdN!<K>z^&000000003100031002S&0RR91000000RR910RR91M*sl;000000003100031002?|0RR91000000RR910RR910Ap`$aB^jHb7^mG0Ap`$aB^jHb7^mG0096100d-VbYWL%Ze(wF0Ag==GHC!1000000000000001000010001FX>)LFVR=_+Ze(wF0Ag==GHC!1000000000000001000010001NX>Mgta%5$40BmV)WlwTsWpV%k00000aA|mDY(aByWn*+wVRUJ40A_4&VRQfl000000DwPpV{&C>ZdYk;WN&vvWo~q3asYNRW&j8P00000000000047ia%E+1S7~l!Z+BN|WOQf%W^8X^bN~bZ00000fIk3J0RR91000000000W00000JODfZ00000002AyJOBUyJODfZJODfZ002Ay002A";
 in
   mkDerivation {
-    platformSupport = {
-      build = [
-        {
-          abi = ["gnu"];
-          os = ["linux"];
-        }
-      ];
-      host = [
-        {
-          abi = ["gnu"];
-          cpu = ["x86_64" "aarch64"];
-          os = ["linux"];
-        }
-        {
-          abi = ["darwin"];
-          cpu = ["x86_64" "aarch64"];
-          os = ["darwin"];
-        }
-      ];
-      target = [];
-      role = "public-package";
-    };
+    platformSupport = lib.packagePlatform.presets.linuxAndDarwinPublic;
     pname = "openexr";
     smokeTest = lib.qualification.commandProbe {
       primary = {

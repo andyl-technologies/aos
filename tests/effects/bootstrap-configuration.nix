@@ -95,7 +95,10 @@ in {
         content = lib.mkForce null;
         fragments = ["first\n" "second\n"];
       };
-    }).filesystemEntries."bootstrap/policy.conf".text
+    })
+    .filesystemEntries
+    ."bootstrap/policy.conf"
+    .text
     == "first\nsecond\n";
   operatorPolicyProjectedOnce =
     builtins.attrNames changed.filesystemEntries

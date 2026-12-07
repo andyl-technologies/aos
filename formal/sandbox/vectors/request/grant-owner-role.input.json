@@ -1,0 +1,11 @@
+{
+  "version": 1,
+  "do": "share",
+  "sandbox": 42,
+  "grants": [
+    {
+      "user": 2000,
+      "role": "owner"
+    }
+  ]
+}

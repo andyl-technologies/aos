@@ -1,8 +1,8 @@
 """FirecrackerMachine — vsock transport (single-VM mode).
 
-Ports the bash driver verbatim, including the stdin-FIFO writer trick
-that keeps the guest's ttyS0 reads blocking instead of EOF-ing (so the
-debug profile's autologin getty can coexist with the harness).
+Uses a FIFO held open read-write in the harness process so the guest's ttyS0
+reads block instead of seeing EOF (allowing the debug profile's autologin
+getty to coexist with the harness without spawning a helper subprocess).
 """
 
 import glob
@@ -39,7 +39,7 @@ class FirecrackerMachine(Machine):
     fc_cfg: str
     fc_stdin_fifo: str
     fc_proc: subprocess.Popen[bytes] | None
-    stdin_proc: subprocess.Popen[bytes] | None
+    _fc_stdin_hold_fd: int | None
 
     def __init__(
         self,
@@ -84,7 +84,7 @@ class FirecrackerMachine(Machine):
         self.fc_stdin_fifo = str(self.tmpdir / f"{name}-fc-stdin")
 
         self.fc_proc = None
-        self.stdin_proc = None
+        self._fc_stdin_hold_fd = None
         self.extra_disk_copies = [
             str(self.tmpdir / f"{name}-extra-{index}.img")
             for index in range(len(self.extra_disks))
@@ -244,16 +244,12 @@ class FirecrackerMachine(Machine):
         log.info("  Vsock:  %s", self.agent.socket_path)
 
         # Firecracker wires the guest's ttyS0 to its own stdin/stdout.
-        # Feed stdin from a FIFO held open r/w by a permanent silent
-        # writer (`sleep infinity <>fifo`). Guest reads from ttyS0 then
-        # block indefinitely — no EOF → no agetty respawn — so the debug
-        # profile's autologin can coexist with the harness.
+        # Hold the FIFO open read-write in this process (O_CLOEXEC by default
+        # in Python so Firecracker only inherits the read-only stdin handle).
+        # Guest reads from ttyS0 then block indefinitely — no EOF → no agetty
+        # respawn — so the debug profile's autologin can coexist with the harness.
         os.mkfifo(self.fc_stdin_fifo)
-        self.stdin_proc = subprocess.Popen(
-            ["sh", "-c", f"exec sleep infinity <>{self.fc_stdin_fifo}"],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        )
+        self._fc_stdin_hold_fd = os.open(self.fc_stdin_fifo, os.O_RDWR)
 
         self._fc_stdin_fd = open(self.fc_stdin_fifo, "rb")
         log_mode = "wb" if copy_disk else "ab"
@@ -288,23 +284,27 @@ class FirecrackerMachine(Machine):
     # ------------------------------------------------------------------
     @override
     def stop(self) -> None:
-        for proc in (self.fc_proc, self.stdin_proc):
-            if proc is not None and proc.poll() is None:
-                proc.terminate()
-                try:
-                    proc.wait(timeout=5)
-                except subprocess.TimeoutExpired:
-                    proc.kill()
-                    proc.wait()
+        if self.fc_proc is not None and self.fc_proc.poll() is None:
+            self.fc_proc.terminate()
+            try:
+                self.fc_proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                self.fc_proc.kill()
+                self.fc_proc.wait()
         for fd in (self._fc_stdin_fd, self._serial_fd, self._fc_err_fd):
             if fd is not None:
                 try:
                     fd.close()
                 except OSError:
                     pass
+        if self._fc_stdin_hold_fd is not None:
+            try:
+                os.close(self._fc_stdin_hold_fd)
+            except OSError:
+                pass
+            self._fc_stdin_hold_fd = None
         self._fc_stdin_fd = self._serial_fd = self._fc_err_fd = None
         self.fc_proc = None
-        self.stdin_proc = None
 
     def reboot(self, timeout: float = 600.0) -> None:
         """Reboot the guest and wait for the agent to return."""

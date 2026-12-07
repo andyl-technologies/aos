@@ -3,6 +3,7 @@
   pkgs,
   lib,
   aosWorkspaceVendor,
+  addBuilderOverrides,
   sharedBazelCacheDir ? null,
   sharedBazelRemoteSocket ? null,
   sharedBazelRemoteExec ? false,
@@ -315,8 +316,10 @@
     stripDevDependencies = true;
     workspaceMembers = [
       "artifacts/aos-artifact-evidence"
+      "artifacts/aos-nar"
       "artifacts/aos-oci-types"
       "core/aos-core"
+      "core/aos-sshsig"
       "hub/aos-hub-api"
       "hub/aos-hub-console"
       "hub/aos-hub-db"
@@ -328,6 +331,7 @@
       "modules/aos-module-format"
       "registry/aos-registry-format"
       "registry/aos-registry-web"
+      "release/aos-assessment"
       "release/aos-release-format"
     ];
   };
@@ -384,8 +388,7 @@
     inherit pkgs lib sharedBazelCacheDir sharedBazelRemoteSocket sharedBazelRemoteExec;
   };
   mkAosBazelCheck = arguments: mkAosBazelBuild (arguments // {command = "test";});
-  aosBazelWorkspace = mkAosBazelWorkspace {
-    root = ../../..;
+  defaultWorkspaceSources = {
     sourceDirectories = ["api/proto" "crates" "tests/crucible/fixtures" "tools/bazel"];
     extraFiles = [
       "pkgs/security/BUILD.bazel"
@@ -395,29 +398,28 @@
       "pkgs/security/aos-ebpf-net-policy.c"
     ];
   };
+  aosBazelWorkspace = mkAosBazelWorkspace ({
+      root = ../../..;
+    }
+    // defaultWorkspaceSources);
   aosBazelCrossWorkspace =
     if pkgs.stdenv.isCross && pkgs.stdenv.hostPlatform.isLinux
     then
-      pkgs.buildPackages.mkAosBazelWorkspace {
-        root = ../../..;
-        toolchains = pkgs.buildPackages.mkAosBazelCrossToolchains {
-          crossPkgs = pkgs;
-        };
-        repositories = aosBazelCrossRepositories;
-        sourceDirectories = ["api/proto" "crates" "tests/crucible/fixtures" "tools/bazel"];
-        extraFiles = [
-          "pkgs/security/BUILD.bazel"
-          "pkgs/security/aos-ebpf-lsm-policy.bpf.c"
-          "pkgs/security/aos-ebpf-lsm-policy.c"
-          "pkgs/security/aos-ebpf-net-policy.bpf.c"
-          "pkgs/security/aos-ebpf-net-policy.c"
-        ];
-      }
+      pkgs.buildPackages.mkAosBazelWorkspace ({
+          root = ../../..;
+          toolchains = pkgs.buildPackages.mkAosBazelCrossToolchains {
+            crossPkgs = pkgs;
+          };
+          repositories = aosBazelCrossRepositories;
+        }
+        // defaultWorkspaceSources)
     else null;
   mkAosBazelPackage = import ./package.nix {
     inherit
       pkgs
       lib
+      addBuilderOverrides
+      defaultWorkspaceSources
       aosBazelWorkspace
       aosBazelCrossWorkspace
       aosBazelRepositories

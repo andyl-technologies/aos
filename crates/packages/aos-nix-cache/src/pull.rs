@@ -3,22 +3,21 @@
 //! Pull resolves installables to store paths, enumerates their closure,
 //! and for every path missing from the local store fetches the narinfo
 //! and compressed NAR from the [`CacheBackend`], then imports it via
-//! `nix-store --import` (see [`streaming_import`]). Downloads honour an
+//! `nix-store --import` (see [`streaming_import_with_buffer_size`]). Downloads honour an
 //! optional shared bandwidth limit and a concurrency cap.
 
 use std::time::Instant;
 
 use anyhow::{Context, Result};
 use futures::stream::{self, StreamExt, TryStreamExt};
-use indicatif::HumanBytes;
 
-use aos_cli_ui::output::Printer;
 use aos_nar::info as narinfo;
 use aos_nix::NixCli;
 
 use crate::backend::CacheBackend;
 use crate::bandwidth;
 use crate::compress::streaming_import_with_buffer_size;
+use crate::progress::{CacheReporter, format_bytes};
 use crate::resolve::resolve_installables;
 
 /// Downloads and imports all closure paths missing from the local store.
@@ -45,7 +44,7 @@ use crate::resolve::resolve_installables;
 /// a `nix-store --import` invocation fails.
 #[allow(clippy::too_many_arguments, clippy::disallowed_methods)]
 pub async fn run_pull(
-    printer: &Printer,
+    printer: &dyn CacheReporter,
     backend: &dyn CacheBackend,
     installables: &[String],
     file: Option<&str>,
@@ -179,7 +178,7 @@ pub async fn run_pull(
     printer.success(&format!(
         "Downloaded {downloaded}/{} paths ({}) in {:.1}s",
         all_paths.len(),
-        HumanBytes(total_bytes),
+        format_bytes(total_bytes),
         elapsed.as_secs_f64()
     ));
 

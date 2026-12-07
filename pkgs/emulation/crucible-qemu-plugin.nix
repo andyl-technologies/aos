@@ -21,23 +21,7 @@
   shmemLibSource = ../../crates/crucible/crucible-qemu-shmem/src/lib.rs;
 in
   mkAosBazelPackage {
-    platformSupport = {
-      build = [
-        {
-          abi = ["gnu"];
-          os = ["linux"];
-        }
-      ];
-      host = [
-        {
-          abi = ["gnu"];
-          cpu = ["x86_64" "aarch64"];
-          os = ["linux"];
-        }
-      ];
-      target = [];
-      role = "build-input";
-    };
+    platformSupport = lib.packagePlatform.presets.linuxBuildInput;
     pname = "crucible-qemu-plugin";
     inherit version;
     packageLabel = "//crates/crucible/crucible-qemu-plugin:distribution_package";
@@ -47,53 +31,20 @@ in
       CRUCIBLE_QEMU_ATOMIC_PATCH_HASH=${qemu-crucible.passthru.atomicPatchHash}
       CRUCIBLE_SHMEM_HEADER_HASH=${qemu-crucible.passthru.shmemHeaderHash}
     '';
-    smokeTest = lib.qualification.commandProbe {
-      "primary" = {
-        "artifacts" = [];
-        "expected" = "The artifact is an ELF shared object containing qemu_plugin_install.";
-        "files" = {};
-        "input" = "The packaged QEMU plugin shared object.";
-        "operation" = "Validate its ELF identity and required QEMU plugin entry-point symbol.";
-        "steps" = [
-          {
-            "argv" = [
-              "@python@"
-              "-c"
-              "import pathlib\nplugin = pathlib.Path(\"@out@/lib/qemu/plugins/crucible-qemu-plugin.so\").read_bytes()\nassert plugin.startswith(bytes([0x7f]) + b\"ELF\") and b\"qemu_plugin_install\" in plugin\nprint(\"crucible-qemu-plugin data passed\")\n"
-            ];
-            "exit_code" = 0;
-            "stderr" = {
-              "exact" = "";
-            };
-            "stdout" = {
-              "exact" = "crucible-qemu-plugin data passed\n";
-            };
-          }
-        ];
+    smokeTest = lib.qualification.pythonScriptProbe {
+      primary = {
+        input = "The packaged QEMU plugin shared object.";
+        operation = "Validate its ELF identity and required QEMU plugin entry-point symbol.";
+        expected = "The artifact is an ELF shared object containing qemu_plugin_install.";
+        script = "import pathlib\nplugin = pathlib.Path(\"@out@/lib/qemu/plugins/crucible-qemu-plugin.so\").read_bytes()\nassert plugin.startswith(bytes([0x7f]) + b\"ELF\") and b\"qemu_plugin_install\" in plugin\nprint(\"crucible-qemu-plugin data passed\")\n";
+        stdout = "crucible-qemu-plugin data passed\n";
       };
-      "badInput" = {
-        "artifacts" = [];
-        "expected" = "The package rejects a plugin format it does not produce.";
-        "files" = {};
-        "input" = "A request for an undeclared static-library form of the QEMU plugin.";
-        "operation" = "Resolve the absent static archive beneath the plugin output.";
-        "steps" = [
-          {
-            "argv" = [
-              "@python@"
-              "-c"
-              "import pathlib, sys\nif pathlib.Path(\"@out@/lib/qemu/plugins/crucible-qemu-plugin.a\").exists():\n    raise SystemExit(2)\nsys.stderr.write(\"crucible-qemu-plugin rejected invalid input\\n\")\nraise SystemExit(7)\n"
-            ];
-            "exit_code" = 7;
-            "observes_rejection" = true;
-            "stderr" = {
-              "exact" = "crucible-qemu-plugin rejected invalid input\n";
-            };
-            "stdout" = {
-              "exact" = "";
-            };
-          }
-        ];
+      badInput = {
+        input = "A request for an undeclared static-library form of the QEMU plugin.";
+        operation = "Resolve the absent static archive beneath the plugin output.";
+        expected = "The package rejects a plugin format it does not produce.";
+        script = "import pathlib, sys\nif pathlib.Path(\"@out@/lib/qemu/plugins/crucible-qemu-plugin.a\").exists():\n    raise SystemExit(2)\nsys.stderr.write(\"crucible-qemu-plugin rejected invalid input\\n\")\nraise SystemExit(7)\n";
+        stderr = "crucible-qemu-plugin rejected invalid input\n";
       };
     };
 

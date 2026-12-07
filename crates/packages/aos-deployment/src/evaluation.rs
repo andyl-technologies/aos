@@ -138,16 +138,15 @@ pub struct EvaluationSession<'a> {
     views: Option<super::source_views::SourceViews>,
 }
 
-fn optional_config_projection(path: &[String]) -> Result<String> {
+fn optional_config_view(path: &[String]) -> Result<String> {
     let path = nix_string(&serde_json::to_string(path)?);
     Ok(format!(
         "builtins.foldl' (value: key: if builtins.isAttrs value && builtins.hasAttr key value then builtins.getAttr key value else null) evaluated.config (builtins.fromJSON {path})"
     ))
 }
 
-fn deployment_observer_projection() -> Result<String> {
-    let observer =
-        optional_config_projection(&["aos".into(), "execution".into(), "observer".into()])?;
+fn deployment_observer_view() -> Result<String> {
+    let observer = optional_config_view(&["aos".into(), "execution".into(), "observer".into()])?;
     Ok(format!(
         "{{ deployment = evaluated.deployment; observer = {observer}; }}"
     ))
@@ -267,18 +266,18 @@ impl Evaluation {
             .evaluate_with_observer(timeout_ms, cancellation)
     }
 
-    fn checked_projection(&self, value: Value) -> Result<EvaluatedDeployment> {
+    fn checked_state(&self, value: Value) -> Result<EvaluatedDeployment> {
         #[derive(serde::Deserialize)]
         #[serde(deny_unknown_fields)]
-        struct Projection {
+        struct EvaluatedState {
             deployment: Value,
             observer: Value,
         }
 
-        let projected: Projection = serde_json::from_value(value)?;
+        let state: EvaluatedState = serde_json::from_value(value)?;
         Ok(EvaluatedDeployment {
-            deployment: self.checked_deployment(projected.deployment)?,
-            observer: projected.observer,
+            deployment: self.checked_deployment(state.deployment)?,
+            observer: state.observer,
         })
     }
 
@@ -379,7 +378,7 @@ impl Evaluation {
             staging,
             timeout_ms,
             cancellation,
-            &optional_config_projection(path)?,
+            &optional_config_view(path)?,
         )
     }
 
@@ -539,10 +538,10 @@ impl EvaluationSession<'_> {
         let value = self.run_output_checked(
             timeout_ms,
             cancellation,
-            &deployment_observer_projection()?,
+            &deployment_observer_view()?,
             true,
         )?;
-        self.evaluation.checked_projection(value)
+        self.evaluation.checked_state(value)
     }
 
     #[allow(
@@ -667,7 +666,7 @@ mod tests {
         let output = std::process::Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",
-                &format!("deployment::evaluation::tests::{name}"),
+                &format!("evaluation::tests::{name}"),
                 "--nocapture",
             ])
             .env("AOS_TEST_EVALUATOR_CHILD", "1")
@@ -864,7 +863,7 @@ mod tests {
             return;
         }
 
-        let projection = deployment_observer_projection().unwrap();
+        let projection = deployment_observer_view().unwrap();
         let expected = serde_json::json!({"socketPath":"/run/override.sock","timeoutMillis":1234});
         for (configured, observer) in [
             ("null", Value::Null),
@@ -895,7 +894,7 @@ mod tests {
             return;
         }
 
-        let projection = deployment_observer_projection().unwrap();
+        let projection = deployment_observer_view().unwrap();
         let expression = format!(
             "let evaluated = builtins.trace \"shared-evaluation-projection\" \
              {{ deployment = {{ checked = true; }}; config = {{}}; }}; in {projection}"

@@ -13,27 +13,10 @@
   loaderSource = ./aos-ebpf-net-policy.c;
 in
   mkAosBazelPackage {
-    platformSupport = {
-      build = [
-        {
-          abi = ["gnu"];
-          os = ["linux"];
-        }
-      ];
-      host = [
-        {
-          abi = ["gnu"];
-          cpu = ["x86_64" "aarch64"];
-          os = ["linux"];
-        }
-      ];
-      target = [];
-      role = "public-package";
-    };
+    platformSupport = lib.packagePlatform.presets.linuxPublic;
     pname = "aos-ebpf-net-policy";
-    packageName = "aos-activation-bpf-network";
     inherit version;
-    packageLabel = "//crates/activation/aos-activation-bpf-network:package";
+    packageLabel = "//crates/activation/aos-activation-bpf:network_package";
     smokeTest = lib.qualification.providerExecutableProbe {
       name = "aos-ebpf-net-policy-provider";
       entryPoint = "bin/aos-ebpf-net-policy-provider";

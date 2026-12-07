@@ -12,7 +12,7 @@
 //! - **Export format** — raw NAR followed by a Nix export trailer
 //!   (path, references, deriver); the only format `nix-store --import`
 //!   accepts. [`streaming_export`] produces it directly via
-//!   `nix-store --export`; [`streaming_import`] reconstructs it from a
+//!   `nix-store --export`; [`streaming_import_with_buffer_size`] reconstructs it from a
 //!   downloaded NAR plus narinfo metadata.
 
 mod spool;
@@ -30,10 +30,10 @@ use aos_nix::{NixCli, aos_nix_env};
 /// Runs `nix-store --export <path>` and collects the resulting
 /// export-format stream (raw NAR + Nix export trailer, uncompressed).
 ///
-/// The server's pack-import path pipes each `PackEntry.nar_data` directly
+/// The server's pack-import path pipes each `PackPath.nar_data` directly
 /// into `nix-store --import`, which only accepts this format — not bare
 /// NAR and not compressed NAR. The pull side has the inverse glue in
-/// [`streaming_import`] below (decompress, then append `ExportTrailer`);
+/// [`streaming_import_with_buffer_size`] below (decompress, then append `ExportTrailer`);
 /// this is the simpler forward equivalent that delegates the trailer
 /// construction to Nix itself.
 ///
@@ -74,86 +74,15 @@ pub fn streaming_export(store_path: &str) -> Result<Vec<u8>> {
 /// cannot be spawned, or if the dump or compressor exits with a non-zero
 /// status.
 pub fn streaming_compress(store_path: &str, algorithm: &str, level: i32) -> Result<Vec<u8>> {
-    match algorithm {
-        "zstd" => {
-            // Pipe: nix-store --dump <path> -> zstd -c -<level>
-            let mut dump = Command::new("nix-store")
-                .envs(aos_nix_env())
-                .args(["--dump", store_path])
-                .stdout(Stdio::piped())
-                .stderr(Stdio::null())
-                .spawn()
-                .with_context(|| format!("spawning nix-store --dump {store_path}"))?;
-
-            let dump_stdout: Stdio = dump.stdout.take().context("no stdout")?.into();
-
-            let level_arg = format!("-{level}");
-            let zstd_output = Command::new("zstd")
-                .args(["-c", &level_arg])
-                .stdin(dump_stdout)
-                .stdout(Stdio::piped())
-                .stderr(Stdio::null())
-                .output()
-                .context("spawning zstd compressor")?;
-
-            dump.wait()?;
-
-            if !zstd_output.status.success() {
-                anyhow::bail!("zstd compression failed for {store_path}");
-            }
-
-            Ok(zstd_output.stdout)
-        }
-        "xz" => {
-            let mut dump = Command::new("nix-store")
-                .envs(aos_nix_env())
-                .args(["--dump", store_path])
-                .stdout(Stdio::piped())
-                .stderr(Stdio::null())
-                .spawn()
-                .with_context(|| format!("spawning nix-store --dump {store_path}"))?;
-
-            let dump_stdout: Stdio = dump.stdout.take().context("no stdout")?.into();
-
-            let level_arg = format!("-{level}");
-            let xz_output = Command::new("xz")
-                .args(["-c", "-T0", &level_arg])
-                .stdin(dump_stdout)
-                .stdout(Stdio::piped())
-                .stderr(Stdio::null())
-                .output()
-                .context("spawning xz compressor")?;
-
-            dump.wait()?;
-
-            if !xz_output.status.success() {
-                anyhow::bail!("xz compression failed for {store_path}");
-            }
-
-            Ok(xz_output.stdout)
-        }
-        "none" => {
-            // No compression: read directly from nix-store --dump.
-            let output = Command::new("nix-store")
-                .envs(aos_nix_env())
-                .args(["--dump", store_path])
-                .stdout(Stdio::piped())
-                .stderr(Stdio::null())
-                .output()
-                .with_context(|| format!("nix-store --dump {store_path}"))?;
-
-            if !output.status.success() {
-                anyhow::bail!("nix-store --dump failed for {store_path}");
-            }
-
-            Ok(output.stdout)
-        }
-        other => anyhow::bail!("unsupported compression algorithm: {other}"),
-    }
+    let compression = aos_nix::NarDumpCompression::from_algorithm(algorithm, level)?;
+    aos_nix::NarDumpPipeline::new(store_path).dump_compressed(compression)
 }
 
 /// Imports a downloaded NAR into the local store:
 /// decompress -> append export trailer -> pipe to `nix-store --import`.
+///
+/// Decompresses a NAR and streams it into `nix-store --import` with an optional
+/// pipe write buffer size.
 ///
 /// The decompressed NAR streams through the export trailer builder into the
 /// import process. Only the compressed data (already downloaded) is in RAM.
@@ -163,32 +92,6 @@ pub fn streaming_compress(store_path: &str, algorithm: &str, level: i32) -> Resu
 /// `/nix/store/` before being written into the export trailer. Returns
 /// the store paths reported by `nix-store --import` on stdout (normally
 /// the single imported path).
-///
-/// # Errors
-///
-/// Returns an error if decompression fails, if `nix-store --import`
-/// cannot be spawned, exits with a non-zero status, or produces
-/// non-UTF-8 output.
-pub fn streaming_import(
-    _nix: &NixCli,
-    compressed_nar: &[u8],
-    compression: &str,
-    store_path: &str,
-    references: &[String],
-    deriver: Option<&str>,
-) -> Result<Vec<String>> {
-    streaming_import_with_buffer_size(
-        _nix,
-        compressed_nar,
-        compression,
-        store_path,
-        references,
-        deriver,
-        None,
-    )
-}
-
-/// Like [`streaming_import`], but allows configuring the pipe write buffer size.
 ///
 /// # Errors
 ///

@@ -207,10 +207,10 @@ mod tests {
     fn evaluate_defaults_to_bounded_source_replay() {
         let parsed =
             Cli::try_parse_from(["aos", "ability", "evaluate", "evaluation-input.json"]).unwrap();
-        let Commands::Ability {
-            command: AbilityCommand::Evaluate(arguments),
-        } = parsed.command
-        else {
+        let Commands::Ability { command } = parsed.command else {
+            panic!("expected native source replay");
+        };
+        let AbilityCommand::Evaluate(arguments) = *command else {
             panic!("expected native source replay");
         };
 
@@ -235,10 +235,10 @@ mod tests {
             "/nix/store/tool/bin/nix-store",
         ])
         .unwrap();
-        let Commands::Ability {
-            command: AbilityCommand::Evaluate(arguments),
-        } = parsed.command
-        else {
+        let Commands::Ability { command } = parsed.command else {
+            panic!("expected native source replay");
+        };
+        let AbilityCommand::Evaluate(arguments) = *command else {
             panic!("expected native source replay");
         };
 

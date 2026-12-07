@@ -23,23 +23,7 @@
   controllerOnly ? false,
 }: let
   version = "0.1.0";
-  platformSupport = {
-    build = [
-      {
-        abi = ["gnu"];
-        os = ["linux"];
-      }
-    ];
-    host = [
-      {
-        abi = ["gnu"];
-        cpu = ["x86_64" "aarch64"];
-        os = ["linux"];
-      }
-    ];
-    target = [];
-    role = "public-package";
-  };
+  platformSupport = lib.packagePlatform.presets.linuxPublic;
   nativeQemuSystemBinary =
     {
       "x86_64-linux" = "qemu-system-x86_64";
@@ -108,53 +92,20 @@
     pname = "crucible-controller";
     packageLabel = "//crates/crucible/crucible-cli:controller_package";
     packageName = "crucible-cli";
-    smokeTest = lib.qualification.commandProbe {
-      "primary" = {
-        "artifacts" = [];
-        "expected" = "The command returns success and documents Usage.";
-        "files" = {};
-        "input" = "The packaged crucible-controller command-line interface.";
-        "operation" = "Request its offline help text.";
-        "steps" = [
-          {
-            "argv" = [
-              "@python@"
-              "-c"
-              "import subprocess\nresult = subprocess.run([\"@out@/bin/crucible\",\"--help\"], capture_output=True, text=True)\nassert result.returncode == 0 and \"Usage\" in (result.stdout + result.stderr), (result.returncode, result.stdout, result.stderr)\nprint(\"crucible-controller operation passed\")\n"
-            ];
-            "exit_code" = 0;
-            "stderr" = {
-              "exact" = "";
-            };
-            "stdout" = {
-              "exact" = "crucible-controller operation passed\n";
-            };
-          }
-        ];
+    smokeTest = lib.qualification.pythonScriptProbe {
+      primary = {
+        input = "The packaged crucible-controller command-line interface.";
+        operation = "Request its offline help text.";
+        expected = "The command returns success and documents Usage.";
+        script = "import subprocess\nresult = subprocess.run([\"@out@/bin/crucible\",\"--help\"], capture_output=True, text=True)\nassert result.returncode == 0 and \"Usage\" in (result.stdout + result.stderr), (result.returncode, result.stdout, result.stderr)\nprint(\"crucible-controller operation passed\")\n";
+        stdout = "crucible-controller operation passed\n";
       };
-      "badInput" = {
-        "artifacts" = [];
-        "expected" = "The command rejects the unsupported option before performing its main operation.";
-        "files" = {};
-        "input" = "A crucible-controller invocation containing an unsupported command-line option.";
-        "operation" = "Parse the unknown option without starting a service or contacting a remote endpoint.";
-        "steps" = [
-          {
-            "argv" = [
-              "@python@"
-              "-c"
-              "import subprocess, sys\nresult = subprocess.run([\"@out@/bin/crucible\",\"--aos-invalid-option\"], capture_output=True, text=True)\nassert result.returncode != 0, (result.returncode, result.stdout, result.stderr)\nsys.stderr.write(\"crucible-controller rejected invalid input\\n\")\nraise SystemExit(7)\n"
-            ];
-            "exit_code" = 7;
-            "observes_rejection" = true;
-            "stderr" = {
-              "exact" = "crucible-controller rejected invalid input\n";
-            };
-            "stdout" = {
-              "exact" = "";
-            };
-          }
-        ];
+      badInput = {
+        input = "A crucible-controller invocation containing an unsupported command-line option.";
+        operation = "Parse the unknown option without starting a service or contacting a remote endpoint.";
+        expected = "The command rejects the unsupported option before performing its main operation.";
+        script = "import subprocess, sys\nresult = subprocess.run([\"@out@/bin/crucible\",\"--aos-invalid-option\"], capture_output=True, text=True)\nassert result.returncode != 0, (result.returncode, result.stdout, result.stderr)\nsys.stderr.write(\"crucible-controller rejected invalid input\\n\")\nraise SystemExit(7)\n";
+        stderr = "crucible-controller rejected invalid input\n";
       };
     };
 
@@ -265,53 +216,20 @@
   suite = mkDerivation {
     inherit platformSupport;
     pname = "crucible";
-    smokeTest = lib.qualification.commandProbe {
-      "primary" = {
-        "artifacts" = [];
-        "expected" = "The command returns success and documents its invocation contract.";
-        "files" = {};
-        "input" = "The packaged crucible command-line interface.";
-        "operation" = "Request its offline help text.";
-        "steps" = [
-          {
-            "argv" = [
-              "@python@"
-              "-c"
-              "import subprocess\nresult = subprocess.run([\"@out@/bin/crucible\", \"--help\"], capture_output=True, text=True)\nassert result.returncode == 0 and \"usage\" in (result.stdout + result.stderr).lower(), (result.returncode, result.stdout, result.stderr)\nprint(\"crucible operation passed\")\n"
-            ];
-            "exit_code" = 0;
-            "stderr" = {
-              "exact" = "";
-            };
-            "stdout" = {
-              "exact" = "crucible operation passed\n";
-            };
-          }
-        ];
+    smokeTest = lib.qualification.pythonScriptProbe {
+      primary = {
+        input = "The packaged crucible command-line interface.";
+        operation = "Request its offline help text.";
+        expected = "The command returns success and documents its invocation contract.";
+        script = "import subprocess\nresult = subprocess.run([\"@out@/bin/crucible\", \"--help\"], capture_output=True, text=True)\nassert result.returncode == 0 and \"usage\" in (result.stdout + result.stderr).lower(), (result.returncode, result.stdout, result.stderr)\nprint(\"crucible operation passed\")\n";
+        stdout = "crucible operation passed\n";
       };
-      "badInput" = {
-        "artifacts" = [];
-        "expected" = "The command rejects the unsupported option before runtime initialization.";
-        "files" = {};
-        "input" = "A crucible invocation containing an unsupported option.";
-        "operation" = "Parse the invalid option without starting the service.";
-        "steps" = [
-          {
-            "argv" = [
-              "@python@"
-              "-c"
-              "import subprocess, sys\nresult = subprocess.run([\"@out@/bin/crucible\", \"--aos-invalid-option\"], capture_output=True, text=True)\nassert result.returncode != 0, (result.returncode, result.stdout, result.stderr)\nsys.stderr.write(\"crucible rejected invalid input\\n\")\nraise SystemExit(7)\n"
-            ];
-            "exit_code" = 7;
-            "observes_rejection" = true;
-            "stderr" = {
-              "exact" = "crucible rejected invalid input\n";
-            };
-            "stdout" = {
-              "exact" = "";
-            };
-          }
-        ];
+      badInput = {
+        input = "A crucible invocation containing an unsupported option.";
+        operation = "Parse the invalid option without starting the service.";
+        expected = "The command rejects the unsupported option before runtime initialization.";
+        script = "import subprocess, sys\nresult = subprocess.run([\"@out@/bin/crucible\", \"--aos-invalid-option\"], capture_output=True, text=True)\nassert result.returncode != 0, (result.returncode, result.stdout, result.stderr)\nsys.stderr.write(\"crucible rejected invalid input\\n\")\nraise SystemExit(7)\n";
+        stderr = "crucible rejected invalid input\n";
       };
     };
 

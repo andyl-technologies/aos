@@ -186,7 +186,11 @@ let
     (import ../../pkgs/system/_aos-host-policy/configuration-lower.nix {
       inherit lib;
       config = nixDaemon.config;
-    }).config._value.aos.configurationLower;
+    })
+    .config
+    ._value
+    .aos
+    .configurationLower;
   nixDaemonPersistentFiles = ["nix-daemon-slice" "nix-daemon-resources"];
   nixDaemonFile = name: nixDaemon.config.aos.abilities.configuration.operations.file.effects.${name};
   nixDaemonNodeId = name: builtins.hashString "sha256" (builtins.toJSON (nixDaemonFile name).contract.identity);
@@ -244,7 +248,8 @@ in {
   nginxPathsRejectEscapes = assert builtins.all (root:
     !(builtins.tryEval (builtins.deepSeq
       (lib.evalPackageModules (evaluationArgs // {operatorModules = evaluationArgs.operatorModules ++ [{aos.services.nginx.virtualHosts.default.root = lib.mkForce root;}];})).deployment.graph
-      true)).success)
+      true))
+    .success)
   ["/outside" "../outside" "www/../outside" "www//outside" "www/./outside"]; true;
   nginxPathsRemainLexical = assert lib.hasInfix "/var/lib/aos-pkg-nginx/www" (lib.concatStringsSep "" inputFiles.nginx.input.fragments);
   assert lib.hasInfix "/run/aos-pkg-nginx/nginx.pid" (lib.concatStringsSep "" inputFiles.nginx.input.fragments); true;

@@ -1,0 +1,16 @@
+{
+  "console": [
+    "_SYSTEMD_UNIT",
+    "aos-sandbox-42.service"
+  ],
+  "trusted": [
+    [
+      "_SYSTEMD_UNIT",
+      "aos-sandboxd.service"
+    ],
+    [
+      "_UID",
+      "0"
+    ]
+  ]
+}

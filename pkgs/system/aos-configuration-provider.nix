@@ -1,5 +1,6 @@
 ##! Portable native configuration files with durable ownership receipts.
 {
+  lib,
   stdenv,
   mkAosBazelPackage,
   mkAosCargoPackage,
@@ -9,12 +10,7 @@
   common = {
     pname = "aos-configuration-provider";
     version = "1";
-    platformSupport = {
-      build = [{os = ["linux" "darwin"];}];
-      host = [{os = ["linux" "darwin"];}];
-      target = [];
-      role = "public-package";
-    };
+    platformSupport = lib.packagePlatform.presets.linuxAndDarwinPortablePublic;
     module = ./_aos-configuration-provider;
     moduleDeps = [service-management];
     runtimeDeps = [];

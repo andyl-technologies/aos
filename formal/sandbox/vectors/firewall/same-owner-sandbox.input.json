@@ -1,0 +1,77 @@
+{
+  "id": 42,
+  "address": "10.207.0.5",
+  "gateway": "10.207.0.1",
+  "subnet": "10.207.0.0/24",
+  "peers": [
+    {
+      "id": 7,
+      "address": "10.207.0.6"
+    }
+  ],
+  "network": {
+    "allow": [
+      {
+        "to": "sandbox",
+        "sandbox": 7,
+        "port": 6379
+      },
+      {
+        "to": "sandbox",
+        "sandbox": 9
+      }
+    ]
+  },
+  "packets": [
+    {
+      "source": "10.207.0.5",
+      "dest": "10.207.0.6",
+      "transport": "tcp",
+      "port": 6379,
+      "route": {
+        "sandbox": 7
+      },
+      "established": false
+    },
+    {
+      "source": "10.207.0.5",
+      "dest": "10.207.0.6",
+      "transport": "tcp",
+      "port": 22,
+      "route": {
+        "sandbox": 7
+      },
+      "established": false
+    },
+    {
+      "source": "10.207.0.5",
+      "dest": "10.207.0.8",
+      "transport": "tcp",
+      "port": 22,
+      "route": {
+        "sandbox": 9
+      },
+      "established": false
+    },
+    {
+      "source": "10.207.0.5",
+      "dest": "10.207.0.8",
+      "transport": "tcp",
+      "port": 6379,
+      "route": {
+        "sandbox": 7
+      },
+      "established": false
+    },
+    {
+      "source": "10.207.0.5",
+      "dest": "10.207.0.6",
+      "transport": "tcp",
+      "port": 6379,
+      "route": {
+        "sandbox": 8
+      },
+      "established": false
+    }
+  ]
+}

@@ -1,0 +1,29 @@
+{
+  "kind": "phase",
+  "cases": [
+    {
+      "directory": false,
+      "unit": "absent"
+    },
+    {
+      "directory": false,
+      "unit": "running"
+    },
+    {
+      "directory": false,
+      "unit": "frozen"
+    },
+    {
+      "directory": true,
+      "unit": "absent"
+    },
+    {
+      "directory": true,
+      "unit": "running"
+    },
+    {
+      "directory": true,
+      "unit": "frozen"
+    }
+  ]
+}

@@ -21,80 +21,54 @@
     else {inherit gnumake gettext pkg-config;};
 in
   mkDerivation {
-    platformSupport = {
-      build = [{abi = ["gnu"]; os = ["linux"];}];
-      host = [{abi = ["gnu"]; cpu = ["x86_64" "aarch64"]; os = ["linux"];} {abi = ["darwin"]; cpu = ["x86_64" "aarch64"]; os = ["darwin"];}];
-      target = [];
-      role = "public-package";
-    };
+    platformSupport = lib.packagePlatform.presets.linuxAndDarwinPublic;
     pname = "vim";
-    smokeTest = lib.qualification.commandProbe {
-      "primary" = {
-        "artifacts" = [
-          {
-            "path" = "answer.txt";
-            "text" = "answer=42\n";
-          }
+    smokeTest = lib.qualification.singleCommandProbe {
+      primary = {
+        input = "A text file containing the decimal value 41.";
+        operation = "Run a noninteractive Vim substitution and save the buffer.";
+        expected = "Vim writes the transformed value 42 to the file.";
+        argv = [
+          "@out@/bin/vim"
+          "-Nu"
+          "NONE"
+          "-n"
+          "-es"
+          "-c"
+          "%s/41/42/"
+          "-c"
+          "wq"
+          "answer.txt"
         ];
-        "expected" = "Vim writes the transformed value 42 to the file.";
-        "files" = {
+        files = {
           "answer.txt" = "answer=41\n";
         };
-        "input" = "A text file containing the decimal value 41.";
-        "operation" = "Run a noninteractive Vim substitution and save the buffer.";
-        "steps" = [
+        artifacts = [
           {
-            "argv" = [
-              "@out@/bin/vim"
-              "-Nu"
-              "NONE"
-              "-n"
-              "-es"
-              "-c"
-              "%s/41/42/"
-              "-c"
-              "wq"
-              "answer.txt"
-            ];
-            "exit_code" = 0;
-            "stderr" = {
-              "exact" = "";
-            };
-            "stdout" = {
-              "exact" = "";
-            };
+            path = "answer.txt";
+            text = "answer=42\n";
           }
         ];
+        stdout = "";
+        stderr = "";
       };
-      "badInput" = {
-        "artifacts" = [];
-        "expected" = "Vim rejects the command with a failure status.";
-        "files" = {};
-        "input" = "An Ex command name that Vim does not define.";
-        "operation" = "Execute the unknown command in noninteractive mode.";
-        "steps" = [
-          {
-            "argv" = [
-              "@out@/bin/vim"
-              "-Nu"
-              "NONE"
-              "-n"
-              "-es"
-              "-c"
-              "QualificationUnknownCommand"
-              "-c"
-              "quit"
-            ];
-            "exit_code" = 1;
-            "observes_rejection" = true;
-            "stderr" = {
-              "exact" = "";
-            };
-            "stdout" = {
-              "exact" = "";
-            };
-          }
+      badInput = {
+        input = "An Ex command name that Vim does not define.";
+        operation = "Execute the unknown command in noninteractive mode.";
+        expected = "Vim rejects the command with a failure status.";
+        argv = [
+          "@out@/bin/vim"
+          "-Nu"
+          "NONE"
+          "-n"
+          "-es"
+          "-c"
+          "QualificationUnknownCommand"
+          "-c"
+          "quit"
         ];
+        stdout = "";
+        stderr = "";
       };
     };
 

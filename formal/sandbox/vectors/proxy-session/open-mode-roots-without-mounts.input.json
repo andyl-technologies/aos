@@ -1,0 +1,33 @@
+{
+  "mode": "open",
+  "graph": [
+    {
+      "path": "dep",
+      "refs": []
+    },
+    {
+      "path": "app",
+      "refs": [
+        "dep"
+      ]
+    }
+  ],
+  "desired": [
+    "dep"
+  ],
+  "roots": [
+    "dep"
+  ],
+  "mounted": [],
+  "requests": [
+    {
+      "kind": "realize",
+      "outputs": [
+        "app"
+      ]
+    },
+    {
+      "kind": "administer"
+    }
+  ]
+}

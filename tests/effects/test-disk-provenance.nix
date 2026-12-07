@@ -74,19 +74,23 @@ in {
       (buildDisk {
         system = {};
         provisioningSource = "unknown";
-      }).pname).success;
+      })
+      .pname)
+    .success;
   invalidSourceRejected = !(builtins.tryEval (assembly {provisioningSource = "unknown";})).success;
   invalidRepartSourceRejected =
     !(builtins.tryEval (assembly {
       provisioningSource = "unknown";
       varProvisioning = "repart";
-    })).success;
+    }))
+    .success;
   fleetOperatorInput = (manifestFor {"host.nix" = "{}";} "baked").disk == "${payload}/operator-baked/disk.img";
   fleetFactsOnlyFallback =
     (manifestFor {
       "facts.json" = "{}";
       "host.nix.sig" = "signature";
-    } "baked").disk
+    } "baked")
+    .disk
     == "${payload}/fallback-baked/disk.img";
   fleetEmptyFallback = (manifestFor {} "baked").disk == "${payload}/fallback-baked/disk.img";
   fleetUninitializedDisk = (manifestFor {"host.nix" = "{}";} "repart").disk == "${payload}/operator-repart/disk.img";

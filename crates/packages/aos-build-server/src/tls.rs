@@ -7,10 +7,6 @@
 //! - **Self-signed fallback** — [`generate_self_signed`] mints a fresh
 //!   key pair and certificate (via `rcgen`), persists both to disk with
 //!   `0600` permissions on the key, and returns a ready acceptor.
-//!
-//! [`load_or_generate`] is the usual entry point: it reuses existing files
-//! when both are present and generates new ones otherwise, so the same
-//! self-signed identity survives server restarts.
 
 use std::io::BufReader;
 use std::path::{Path, PathBuf};
@@ -93,38 +89,45 @@ pub fn generate_self_signed(
 
     std::fs::write(cert_path, cert.pem())
         .with_context(|| format!("writing certificate to {}", cert_path.display()))?;
-    std::fs::write(key_path, key_pair.serialize_pem())
-        .with_context(|| format!("writing private key to {}", key_path.display()))?;
-
-    // Restrict key file permissions (best-effort on non-Unix).
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(key_path, std::fs::Permissions::from_mode(0o600));
-    }
+    write_private_key_file(key_path, key_pair.serialize_pem().as_bytes())?;
 
     acceptor_from_pem(cert_path, key_path)
 }
 
-/// Loads an existing cert/key pair, or generates a self-signed one.
-///
-/// If both `cert_path` and `key_path` exist they are loaded as-is via
-/// [`acceptor_from_pem`]; otherwise a new self-signed pair is created via
-/// [`generate_self_signed`] and persisted to those paths for reuse on the
-/// next start.
-///
-/// # Errors
-///
-/// Propagates errors from [`acceptor_from_pem`] or
-/// [`generate_self_signed`].
-pub fn load_or_generate(cert_path: &Path, key_path: &Path, san: &[String]) -> Result<TlsAcceptor> {
-    if cert_path.exists() && key_path.exists() {
-        acceptor_from_pem(cert_path, key_path)
-    } else {
-        generate_self_signed(cert_path, key_path, san)
+/// Creates or overwrites `key_path` with `0600` permissions on Unix and
+/// propagates any permission-enforcement error.
+fn write_private_key_file(key_path: &Path, pem_bytes: &[u8]) -> Result<()> {
+    use std::io::Write as _;
+
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600);
     }
+
+    let mut file = options
+        .open(key_path)
+        .with_context(|| format!("opening private key file {}", key_path.display()))?;
+    file.write_all(pem_bytes)
+        .with_context(|| format!("writing private key to {}", key_path.display()))?;
+    file.sync_all()
+        .with_context(|| format!("syncing private key {}", key_path.display()))?;
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(key_path, std::fs::Permissions::from_mode(0o600)).with_context(
+            || format!("setting 0600 permissions on private key {}", key_path.display()),
+        )?;
+    }
+
+    Ok(())
 }
 
+/// Loads an existing cert/key pair, or generates a self-signed one.
+///
 /// Returns the default filesystem path for the auto-generated certificate
 /// (`/var/lib/aos/tls/server.crt`).
 pub fn default_cert_path() -> PathBuf {

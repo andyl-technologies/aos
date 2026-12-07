@@ -1,0 +1,20 @@
+{
+  "capacity": 10,
+  "requests": [
+    {
+      "do": "admit",
+      "id": 1,
+      "quota": 10
+    },
+    {
+      "do": "admit",
+      "id": 2,
+      "quota": 0
+    },
+    {
+      "do": "admit",
+      "id": 3,
+      "quota": 1
+    }
+  ]
+}

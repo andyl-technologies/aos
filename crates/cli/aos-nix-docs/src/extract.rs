@@ -155,7 +155,7 @@ fn extract_builtins(entries: &mut Vec<DocEntry>) {
 /// from [`crate::data::language`], slugifying chapter and topic names.
 fn extract_language_ref(entries: &mut Vec<DocEntry>) {
     for chapter in language_data::chapters() {
-        for topic in chapter.topics {
+        for topic in &chapter.topics {
             let doc_path = format!(
                 "language.{}.{}",
                 chapter
