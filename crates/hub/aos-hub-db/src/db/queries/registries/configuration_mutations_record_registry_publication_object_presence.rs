@@ -1227,6 +1227,15 @@ impl Database {
                     vals![publication_id, now],
                 )
                 .unchecked(),
+                Statement::new(
+                    "UPDATE registry_placement_publication_watermarks
+                     SET pending_publication_id = NULL,
+                         observed_at = ?2,
+                         resource_version = resource_version + 1
+                     WHERE pending_publication_id = ?1",
+                    vals![publication_id, now],
+                )
+                .unchecked(),
             ])
             .await?;
         self.registry_publication(publication_id)
@@ -1564,7 +1573,9 @@ impl Database {
                          AND EXISTS (SELECT 1 FROM bindings binding
                            WHERE binding.id = placement.binding_id
                              AND binding.resource_version = ?9)))
-                       AND pub.state IN ('preparing', 'writing_pointers')
+                       AND ((declared.object_kind = 'immutable' AND pub.state = 'preparing')
+                         OR (declared.object_kind = 'mutable_pointer'
+                           AND pub.state IN ('preparing', 'writing_pointers')))
                        AND declared.expected_hash = ?4
                        AND declared.expected_size = ?5",
                 vals![
@@ -1604,7 +1615,9 @@ impl Database {
                          AND EXISTS (SELECT 1 FROM bindings binding
                            WHERE binding.id = placement.binding_id
                              AND binding.resource_version = ?9)))
-                       AND pub.state IN ('preparing', 'writing_pointers')
+                       AND ((declared.object_kind = 'immutable' AND pub.state = 'preparing')
+                         OR (declared.object_kind = 'mutable_pointer'
+                           AND pub.state IN ('preparing', 'writing_pointers')))
                        AND declared.expected_hash = ?4
                        AND declared.expected_size = ?5
                      ON CONFLICT(publication_id, surface_object_id, placement_id)

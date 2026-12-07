@@ -871,9 +871,55 @@ impl RpcService {
             }
             if publication.state == "ready" {
                 // A retry is also the explicit recovery path when publication
-                // succeeded but its derived index did not. Returning immediately
-                // here would leave operators waiting for a periodic reconciliation
-                // even though the commit request is safe and idempotent.
+                // became ready before head promotion, lease release, or index
+                // refresh finished. Promote the head idempotently when no newer
+                // publication has superseded it, and release any stranded lease.
+                let head_state = self
+                    .db
+                    .registry_publication_state(registry.id)
+                    .await
+                    .map_err(RpcError::internal)?;
+                match head_state {
+                    None if publication.parent_publication_id.is_none() => {
+                        self.db
+                            .set_current_registry_publication(
+                                registry.id,
+                                &req.publication_id,
+                                None,
+                            )
+                            .await
+                            .map_err(|error| RpcError::FailedPrecondition(format!("{error:#}")))?;
+                        publication_observation::completed(
+                            &req.publication_id,
+                            Phase::CurrentHeadSet,
+                            0,
+                            &(registry.id, 0_i64, &req.publication_id),
+                        );
+                    }
+                    Some(state)
+                        if state.current_publication_id.as_deref()
+                            != Some(req.publication_id.as_str())
+                            && state.current_publication_id
+                                == publication.parent_publication_id =>
+                    {
+                        self.db
+                            .set_current_registry_publication(
+                                registry.id,
+                                &req.publication_id,
+                                Some(state.resource_version),
+                            )
+                            .await
+                            .map_err(|error| RpcError::FailedPrecondition(format!("{error:#}")))?;
+                        publication_observation::completed(
+                            &req.publication_id,
+                            Phase::CurrentHeadSet,
+                            0,
+                            &(registry.id, state.resource_version, &req.publication_id),
+                        );
+                    }
+                    _ => {}
+                }
+                self.lease.release(registry.id, &req.publication_id).await;
                 self.db
                     .restore_ready_registry_publication_object_evidence(
                         &req.publication_id,
@@ -1066,27 +1112,6 @@ impl RpcService {
                 .promote_registry_publication_mutable_objects(&req.publication_id)
                 .await
                 .map_err(RpcError::internal)?;
-            if !self
-                .db
-                .advance_registry_publication(
-                    &req.publication_id,
-                    "writing_pointers",
-                    "ready",
-                    clock::now_unix_secs(),
-                )
-                .await
-                .map_err(RpcError::internal)?
-            {
-                return Err(RpcError::FailedPrecondition(
-                    "publication could not become ready".into(),
-                ));
-            }
-            publication_observation::completed(
-                &req.publication_id,
-                Phase::PublicationReady,
-                0,
-                &req.publication_id,
-            );
             let state = self
                 .db
                 .registry_publication_state(registry.id)
@@ -1094,13 +1119,20 @@ impl RpcService {
                 .map_err(RpcError::internal)?
                 .ok_or_else(|| RpcError::Internal)?;
             self.db
-                .set_current_registry_publication(
+                .commit_ready_registry_publication(
                     registry.id,
                     &req.publication_id,
-                    Some(state.resource_version),
+                    state.resource_version,
+                    clock::now_unix_secs(),
                 )
                 .await
                 .map_err(|error| RpcError::FailedPrecondition(format!("{error:#}")))?;
+            publication_observation::completed(
+                &req.publication_id,
+                Phase::PublicationReady,
+                0,
+                &req.publication_id,
+            );
             publication_observation::completed(
                 &req.publication_id,
                 Phase::CurrentHeadSet,

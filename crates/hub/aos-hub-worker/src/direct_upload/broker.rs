@@ -413,6 +413,24 @@ async fn execute(request: &mut Request, env: &Env) -> Result<DirectUploadRespons
                                         && a.logical_fingerprint
                                             == status.session.logical_fingerprint
                                 }) {
+                                    if let Ok(Reply::Original {
+                                        complete: Some(complete),
+                                        ..
+                                    }) =
+                                        storage::call(env, admission, Operation::ReadOriginal).await
+                                    {
+                                        for placement in &admission.placements {
+                                            let _ =
+                                                crate::direct_guard::release_aborted_reservation(
+                                                    env,
+                                                    admission,
+                                                    &complete,
+                                                    placement.placement_id,
+                                                    &context,
+                                                )
+                                                .await;
+                                        }
+                                    }
                                     let _ =
                                         storage::call(env, admission, Operation::MarkSettled).await;
                                 }

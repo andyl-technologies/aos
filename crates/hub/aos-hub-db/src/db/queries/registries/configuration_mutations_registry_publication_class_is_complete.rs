@@ -320,8 +320,93 @@ impl Database {
                     vals![publication_id, at],
                 )
                 .unchecked(),
+                // Clear any pending pointer-advance reservation held by this
+                // failed publication so subsequent retries or new publications
+                // are not deadlocked. `mutable_publication_id` remains NULL
+                // (fail-closed) until a complete publication finalizes pointers.
+                Statement::new(
+                    "UPDATE registry_placement_publication_watermarks
+                     SET pending_publication_id = NULL,
+                         observed_at = ?2,
+                         resource_version = resource_version + 1
+                     WHERE pending_publication_id = ?1",
+                    vals![publication_id, at],
+                )
+                .unchecked(),
             ])
             .await
+    }
+
+    /// Atomically marks a `writing_pointers` publication `ready` and promotes
+    /// it to the registry's authoritative current head in one checked batch.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the publication is not in `writing_pointers`, if any
+    /// required placement is not `ready` with its watermark pointing at
+    /// `publication_id`, if the head CAS (`expected_state_version`) is stale,
+    /// or on database failure.
+    pub async fn commit_ready_registry_publication(
+        &self,
+        registry_id: i64,
+        publication_id: &str,
+        expected_state_version: i64,
+        at: i64,
+    ) -> Result<RegistryPublicationStateRecord> {
+        validate_key_bytes(publication_id, "publication id", 64)?;
+        self.backend
+            .checked_batch(&[
+                Statement::new(
+                    "UPDATE registry_publications
+                     SET state = 'ready', completed_at = ?3
+                     WHERE publication_id = ?1 AND registry_id = ?2
+                       AND state = 'writing_pointers'
+                       AND EXISTS (
+                         SELECT 1 FROM registry_publication_placements pp
+                         WHERE pp.publication_id = ?1 AND pp.required = 1)
+                       AND NOT EXISTS (
+                         SELECT 1 FROM registry_publication_placements pp
+                         JOIN surface_placement_effective p ON p.id = pp.placement_id
+                         WHERE pp.publication_id = ?1 AND pp.required = 1
+                           AND (pp.state <> 'ready'
+                             OR p.mutable_publication_id <> ?1
+                             OR p.mutable_publication_id IS NULL))",
+                    vals![publication_id, registry_id, at],
+                )
+                .expecting(1),
+                Statement::new(
+                    "UPDATE registry_publication_state
+                     SET current_publication_id = ?2,
+                         next_ordinal = CASE WHEN next_ordinal <= (SELECT ordinal
+                           FROM registry_publications WHERE publication_id = ?2)
+                           THEN (SELECT ordinal + 1 FROM registry_publications WHERE publication_id = ?2)
+                           ELSE next_ordinal END,
+                         resource_version = resource_version + 1,
+                         updated_at = ?4
+                     WHERE registry_id = ?1 AND resource_version = ?3 AND EXISTS (
+                       SELECT 1 FROM registry_publications pub
+                       WHERE pub.publication_id = ?2 AND pub.registry_id = ?1 AND pub.state = 'ready'
+                         AND ((registry_publication_state.current_publication_id IS NULL
+                               AND pub.parent_publication_id IS NULL)
+                           OR (pub.parent_publication_id = registry_publication_state.current_publication_id
+                             AND pub.ordinal > (SELECT current.ordinal FROM registry_publications current
+                               WHERE current.publication_id = registry_publication_state.current_publication_id)))
+                         AND EXISTS (SELECT 1 FROM registry_publication_placements pp
+                           WHERE pp.publication_id = pub.publication_id AND pp.required = 1)
+                         AND NOT EXISTS (SELECT 1 FROM registry_publication_placements pp
+                           JOIN surface_placement_effective p ON p.id = pp.placement_id
+                           WHERE pp.publication_id = pub.publication_id AND pp.required = 1
+                             AND (pp.state <> 'ready'
+                               OR p.mutable_publication_id <> pub.publication_id
+                               OR p.mutable_publication_id IS NULL)))",
+                    vals![registry_id, publication_id, expected_state_version, at],
+                )
+                .expecting(1),
+            ])
+            .await?;
+        self.registry_publication_state(registry_id)
+            .await?
+            .context("publication state disappeared")
     }
 
     /// Compare-and-sets the one authoritative current ready publication for a registry.

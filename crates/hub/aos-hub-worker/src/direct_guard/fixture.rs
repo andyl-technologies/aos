@@ -132,6 +132,7 @@ pub(crate) fn reservation(deployment: &str, final_key: &str) -> Reservation {
         baseline: Some(baseline),
         final_record: None,
         native_committed: false,
+        aborted: false,
     }
 }
 

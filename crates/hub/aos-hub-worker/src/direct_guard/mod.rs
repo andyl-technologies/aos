@@ -45,7 +45,7 @@ pub(crate) use runtime::{
 #[cfg(target_arch = "wasm32")]
 pub(crate) use transport::{
     acknowledge_native_commit, promote_external, promote_managed, read_publication,
-    reserve_baseline,
+    release_aborted_reservation, reserve_baseline,
 };
 
 #[cfg(test)]

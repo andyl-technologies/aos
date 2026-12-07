@@ -332,6 +332,9 @@ impl DirectUploadService {
                                                 &settled, now,
                                             )
                                             .await?;
+                                        record = self
+                                            .load_owned(context, &session.session, &actor)
+                                            .await?;
                                         return Ok((record, permissions));
                                     }
                                 }

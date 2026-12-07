@@ -310,3 +310,437 @@ async fn registry_publication_inventory_is_stable_and_filter_bound() {
         .await
         .is_err());
 }
+
+#[tokio::test]
+async fn failed_publication_clears_pending_watermark_and_atomic_commit_promotes_head() {
+    let db = Database::open_in_memory().await.unwrap();
+    let org_id = db
+        .create_org("pub-watermark-org", "Pub watermark org")
+        .await
+        .unwrap();
+    let org = db.org_by_id(org_id).await.unwrap().unwrap();
+    let registry_id = db
+        .create_managed_registry(org_id, "", "main", "private", &[], false)
+        .await
+        .unwrap();
+    let binding_id = db
+        .create_topology_binding(
+            Some(org_id),
+            "pub-watermark-binding",
+            &org.stable_id,
+            "registry",
+            "r2",
+            None,
+            Some("pub-watermark-bucket"),
+            Some("registry"),
+            Some("https"),
+            Some("dns"),
+            Some(b"storage.example.invalid"),
+            Some(443),
+            Some("auto"),
+            Some("private"),
+        )
+        .await
+        .unwrap();
+    let placement = db
+        .create_surface_placement(&NewSurfacePlacementSpec {
+            surface: SurfaceTarget::Registry(registry_id),
+            name: "primary".into(),
+            binding_id,
+            prefix: "main".into(),
+            kind: "complete".into(),
+            desired_state: "active".into(),
+            hash_range: None,
+            desired_read_enabled: true,
+            read_order: 0,
+            requires_conditional_writes: false,
+        })
+        .await
+        .unwrap();
+    let placement = db
+        .observe_surface_placement(placement.id, "ready", "complete", 1)
+        .await
+        .unwrap();
+
+    let pub1 = "pub-watermark-fail-0001";
+    db.create_registry_publication(&NewRegistryPublication {
+        publication_id: pub1.into(),
+        registry_id,
+        generation: "gen-1".into(),
+        manifest_digest: "1".repeat(64),
+        refs_digest: "2".repeat(64),
+        default_commit: None,
+        parent_publication_id: None,
+    })
+    .await
+    .unwrap();
+    db.set_registry_publication_placement(&SetRegistryPublicationPlacement {
+        publication_id: pub1.into(),
+        placement_id: placement.id,
+        required: true,
+        state: "preparing".into(),
+        observed_at: 2,
+    })
+    .await
+    .unwrap();
+    db.admit_registry_publication_manifest_objects(
+        registry_id,
+        pub1,
+        &[
+            RegistryPublicationManifestObject {
+                object_key: "objects/blob-1".into(),
+                expected_hash: "a".repeat(64),
+                expected_size: 10,
+                object_kind: "immutable".into(),
+            },
+            RegistryPublicationManifestObject {
+                object_key: "info/refs".into(),
+                expected_hash: "b".repeat(64),
+                expected_size: 12,
+                object_kind: "mutable_pointer".into(),
+            },
+        ],
+    )
+    .await
+    .unwrap();
+    let imm = db
+        .surface_object_named(SurfaceTarget::Registry(registry_id), "objects/blob-1")
+        .await
+        .unwrap()
+        .unwrap();
+    let ptr = db
+        .surface_object_named(SurfaceTarget::Registry(registry_id), "info/refs")
+        .await
+        .unwrap()
+        .unwrap();
+    db.record_registry_publication_object_presence(
+        pub1,
+        imm.id,
+        placement.id,
+        &"a".repeat(64),
+        10,
+        Some("etag-imm"),
+        3,
+    )
+    .await
+    .unwrap();
+    assert!(db
+        .advance_registry_publication(pub1, "preparing", "writing_pointers", 4)
+        .await
+        .unwrap());
+
+    // Begin pointer advance sets `pending_publication_id = pub1`.
+    let wv = placement.watermark_resource_version.unwrap();
+    let during_ptr = db
+        .begin_registry_pointer_advance(pub1, placement.id, placement.resource_version, wv, 5)
+        .await
+        .unwrap();
+    assert_eq!(during_ptr.mutable_publication_id, None);
+    let pending_before_fail: Option<String> = db
+        .backend
+        .query_opt(
+            "SELECT pending_publication_id FROM registry_placement_publication_watermarks
+             WHERE placement_id = ?1",
+            &vals![placement.id],
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .get(0)
+        .unwrap();
+    assert_eq!(pending_before_fail.as_deref(), Some(pub1));
+
+    // PUB-P2: failing during `writing_pointers` clears `pending_publication_id`
+    // while keeping `mutable_publication_id = NULL` (fail-closed).
+    db.fail_registry_publication(pub1, 6).await.unwrap();
+    let wm_after_fail = db
+        .backend
+        .query_opt(
+            "SELECT mutable_publication_id, pending_publication_id, resource_version
+             FROM registry_placement_publication_watermarks WHERE placement_id = ?1",
+            &vals![placement.id],
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(wm_after_fail.get::<Option<String>>(0).unwrap(), None);
+    assert_eq!(wm_after_fail.get::<Option<String>>(1).unwrap(), None);
+    let wv_after_fail = wm_after_fail.get::<i64>(2).unwrap();
+    assert!(wv_after_fail > during_ptr.watermark_resource_version.unwrap());
+
+    // PUB-P8: retrying the failed publication succeeds through pointer advance
+    // and atomic commit without deadlocking on `pending_publication_id`.
+    let retried = db.retry_failed_registry_publication(pub1, 7).await.unwrap();
+    assert_eq!(retried.state, "preparing");
+    assert!(db
+        .advance_registry_publication(pub1, "preparing", "writing_pointers", 8)
+        .await
+        .unwrap());
+    db.record_registry_publication_object_presence(
+        pub1,
+        ptr.id,
+        placement.id,
+        &"b".repeat(64),
+        12,
+        Some("etag-ptr"),
+        9,
+    )
+    .await
+    .unwrap();
+    let refreshed = db.surface_placement(placement.id).await.unwrap().unwrap();
+    let begun = db
+        .begin_registry_pointer_advance(
+            pub1,
+            refreshed.id,
+            refreshed.resource_version,
+            refreshed.watermark_resource_version.unwrap(),
+            10,
+        )
+        .await
+        .unwrap();
+    db.finalize_registry_pointer_advance(
+        pub1,
+        begun.id,
+        begun.resource_version,
+        begun.watermark_resource_version.unwrap(),
+        11,
+    )
+    .await
+    .unwrap();
+    db.promote_registry_publication_mutable_objects(pub1)
+        .await
+        .unwrap();
+
+    // PUB-P4: stale head CAS rolls back BOTH `state = 'ready'` and head flip.
+    let head = db
+        .registry_publication_state(registry_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(db
+        .commit_ready_registry_publication(registry_id, pub1, head.resource_version + 99, 12)
+        .await
+        .is_err());
+    assert_eq!(
+        db.registry_publication(pub1).await.unwrap().unwrap().state,
+        "writing_pointers"
+    );
+
+    // Matching head CAS commits BOTH `ready` and head flip atomically.
+    let committed = db
+        .commit_ready_registry_publication(registry_id, pub1, head.resource_version, 12)
+        .await
+        .unwrap();
+    assert_eq!(committed.current_publication_id.as_deref(), Some(pub1));
+    assert_eq!(
+        db.registry_publication(pub1).await.unwrap().unwrap().state,
+        "ready"
+    );
+
+    // Also verify a brand-new publication after a pointer-phase failure succeeds.
+    let pub2 = "pub-watermark-fail-0002";
+    db.create_registry_publication(&NewRegistryPublication {
+        publication_id: pub2.into(),
+        registry_id,
+        generation: "gen-2".into(),
+        manifest_digest: "3".repeat(64),
+        refs_digest: "4".repeat(64),
+        default_commit: None,
+        parent_publication_id: Some(pub1.into()),
+    })
+    .await
+    .unwrap();
+    db.set_registry_publication_placement(&SetRegistryPublicationPlacement {
+        publication_id: pub2.into(),
+        placement_id: placement.id,
+        required: true,
+        state: "preparing".into(),
+        observed_at: 13,
+    })
+    .await
+    .unwrap();
+    assert!(db
+        .advance_registry_publication(pub2, "preparing", "writing_pointers", 14)
+        .await
+        .unwrap());
+    let p_before_pub2 = db.surface_placement(placement.id).await.unwrap().unwrap();
+    db.begin_registry_pointer_advance(
+        pub2,
+        p_before_pub2.id,
+        p_before_pub2.resource_version,
+        p_before_pub2.watermark_resource_version.unwrap(),
+        15,
+    )
+    .await
+    .unwrap();
+    db.fail_registry_publication(pub2, 16).await.unwrap();
+
+    let pub3 = "pub-watermark-recover-0003";
+    db.create_registry_publication(&NewRegistryPublication {
+        publication_id: pub3.into(),
+        registry_id,
+        generation: "gen-3".into(),
+        manifest_digest: "5".repeat(64),
+        refs_digest: "6".repeat(64),
+        default_commit: None,
+        parent_publication_id: Some(pub1.into()),
+    })
+    .await
+    .unwrap();
+    db.set_registry_publication_placement(&SetRegistryPublicationPlacement {
+        publication_id: pub3.into(),
+        placement_id: placement.id,
+        required: true,
+        state: "preparing".into(),
+        observed_at: 17,
+    })
+    .await
+    .unwrap();
+    assert!(db
+        .advance_registry_publication(pub3, "preparing", "writing_pointers", 18)
+        .await
+        .unwrap());
+    let p_before_pub3 = db.surface_placement(placement.id).await.unwrap().unwrap();
+    db.begin_registry_pointer_advance(
+        pub3,
+        p_before_pub3.id,
+        p_before_pub3.resource_version,
+        p_before_pub3.watermark_resource_version.unwrap(),
+        19,
+    )
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn immutable_object_presence_is_rejected_during_writing_pointers() {
+    let db = Database::open_in_memory().await.unwrap();
+    let org_id = db.create_org("pub-p7-org", "Pub P7 org").await.unwrap();
+    let org = db.org_by_id(org_id).await.unwrap().unwrap();
+    let registry_id = db
+        .create_managed_registry(org_id, "", "main", "private", &[], false)
+        .await
+        .unwrap();
+    let binding_id = db
+        .create_topology_binding(
+            Some(org_id),
+            "pub-p7-binding",
+            &org.stable_id,
+            "registry",
+            "r2",
+            None,
+            Some("pub-p7-bucket"),
+            Some("registry"),
+            Some("https"),
+            Some("dns"),
+            Some(b"storage.example.invalid"),
+            Some(443),
+            Some("auto"),
+            Some("private"),
+        )
+        .await
+        .unwrap();
+    let placement = db
+        .create_surface_placement(&NewSurfacePlacementSpec {
+            surface: SurfaceTarget::Registry(registry_id),
+            name: "primary".into(),
+            binding_id,
+            prefix: "main".into(),
+            kind: "complete".into(),
+            desired_state: "active".into(),
+            hash_range: None,
+            desired_read_enabled: true,
+            read_order: 0,
+            requires_conditional_writes: false,
+        })
+        .await
+        .unwrap();
+    let placement = db
+        .observe_surface_placement(placement.id, "ready", "complete", 1)
+        .await
+        .unwrap();
+
+    let pub_id = "pub-p7-immutable-guard-0001";
+    db.create_registry_publication(&NewRegistryPublication {
+        publication_id: pub_id.into(),
+        registry_id,
+        generation: "gen-p7".into(),
+        manifest_digest: "7".repeat(64),
+        refs_digest: "8".repeat(64),
+        default_commit: None,
+        parent_publication_id: None,
+    })
+    .await
+    .unwrap();
+    db.set_registry_publication_placement(&SetRegistryPublicationPlacement {
+        publication_id: pub_id.into(),
+        placement_id: placement.id,
+        required: true,
+        state: "preparing".into(),
+        observed_at: 2,
+    })
+    .await
+    .unwrap();
+    db.admit_registry_publication_manifest_objects(
+        registry_id,
+        pub_id,
+        &[
+            RegistryPublicationManifestObject {
+                object_key: "objects/imm-late".into(),
+                expected_hash: "c".repeat(64),
+                expected_size: 20,
+                object_kind: "immutable".into(),
+            },
+            RegistryPublicationManifestObject {
+                object_key: "info/refs".into(),
+                expected_hash: "d".repeat(64),
+                expected_size: 16,
+                object_kind: "mutable_pointer".into(),
+            },
+        ],
+    )
+    .await
+    .unwrap();
+    let imm = db
+        .surface_object_named(SurfaceTarget::Registry(registry_id), "objects/imm-late")
+        .await
+        .unwrap()
+        .unwrap();
+    let ptr = db
+        .surface_object_named(SurfaceTarget::Registry(registry_id), "info/refs")
+        .await
+        .unwrap()
+        .unwrap();
+
+    assert!(db
+        .advance_registry_publication(pub_id, "preparing", "writing_pointers", 3)
+        .await
+        .unwrap());
+
+    // PUB-P7: immutable presence is refused once in `writing_pointers`.
+    assert!(db
+        .record_registry_publication_object_presence(
+            pub_id,
+            imm.id,
+            placement.id,
+            &"c".repeat(64),
+            20,
+            Some("etag-late"),
+            4,
+        )
+        .await
+        .is_err());
+
+    // Mutable pointer presence remains allowed during `writing_pointers`.
+    db.record_registry_publication_object_presence(
+        pub_id,
+        ptr.id,
+        placement.id,
+        &"d".repeat(64),
+        16,
+        Some("etag-ptr"),
+        5,
+    )
+    .await
+    .unwrap();
+}

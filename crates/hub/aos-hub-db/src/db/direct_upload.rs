@@ -380,6 +380,9 @@ impl Database {
                 code: DirectItemErrorCode::Conflict
             }
         );
+        integer(record.resource_version)?
+            .checked_add(1)
+            .context("direct resource version exhausted")?;
         self.direct_batch(&record)
             .checked_session_batch(&[
                 current_guard(&record, now)?,
@@ -397,6 +400,20 @@ impl Database {
                         integer(intent.expected_resource_version)?,
                         intent.fingerprint()?,
                         canonical(intent)?,
+                        now
+                    ],
+                )
+                .expecting(1),
+                Statement::new(
+                    "UPDATE direct_upload_sessions
+                     SET updated_at = CASE WHEN ?4 >= created_at THEN ?4 ELSE created_at END,
+                         resource_version = resource_version + 1
+                     WHERE deployment_id = ?1 AND session_id = ?2
+                       AND resource_version = ?3 AND state = 'admitted' AND expires_at > ?4",
+                    vals![
+                        deployment,
+                        session_id,
+                        integer(intent.expected_resource_version)?,
                         now
                     ],
                 )

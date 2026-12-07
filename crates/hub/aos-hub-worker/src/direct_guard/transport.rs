@@ -55,6 +55,7 @@ pub(super) enum Operation {
         reply_body: String,
         reply_signature: String,
     },
+    ReleaseAborted,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -505,6 +506,32 @@ pub(crate) async fn acknowledge_native_commit(
     ensure!(
         matches!(call(env, &turn).await?, Reply::Acknowledged),
         "direct Native acknowledgement response differs"
+    );
+    Ok(())
+}
+
+/// Releases an aborted session's final-key reservation and closes its book.
+///
+/// # Errors
+/// Returns an error if a final publication already occurred, an unresolved
+/// provider effect remains pending, or the guard rejects the release.
+pub(crate) async fn release_aborted_reservation(
+    env: &Env,
+    admission: &DirectUploadAdmission,
+    complete: &DirectCompleteRequest,
+    placement_id: WireInteger,
+    context: &DirectRequestContext,
+) -> Result<()> {
+    let turn = Turn {
+        admission: admission.clone(),
+        complete: complete.clone(),
+        placement_id,
+        context: context.clone(),
+        operation: Operation::ReleaseAborted,
+    };
+    ensure!(
+        matches!(call(env, &turn).await?, Reply::Acknowledged),
+        "direct abort reservation release response differs"
     );
     Ok(())
 }

@@ -29,21 +29,23 @@ pub struct ExpiredDirectUploadSession {
     pub cache_ticket_id: Option<String>,
     /// Retained OCI upload session id, when `target_kind == "oci_blob"`.
     pub oci_upload_id: Option<String>,
-    /// Current non-terminal SQL state (`admitted`, `staged_verified`,
-    /// `abort_pending`, or `abort_unknown`).
+    /// Current reap-eligible non-terminal SQL state (`admitted`,
+    /// `staged_verified`, or `abort_pending`). Sessions in `abort_unknown` or
+    /// latched into promotion with retained baselines are never reaped.
     pub state: String,
     /// Original Unix expiry timestamp of the admission.
     pub expires_at: i64,
     /// Current optimistic-concurrency revision of the session row.
     pub resource_version: i64,
     /// Existing retained abort operation id when an abort intent row already
-    /// exists (for example, `abort_pending` or `abort_unknown`).
+    /// exists (for example, `abort_pending`).
     pub existing_abort_operation_id: Option<String>,
 }
 
 impl Database {
     /// Lists one bounded, cursor-ordered page of expired non-terminal
-    /// `direct_upload_sessions` whose `expires_at <= cutoff`.
+    /// `direct_upload_sessions` whose `expires_at <= cutoff`, excluding
+    /// `abort_unknown` rows and promotion-latched rows with retained baselines.
     ///
     /// Pass `(0, "")` for the initial page, then advance using the last row's
     /// `(expires_at, session_id)`.
@@ -73,7 +75,12 @@ impl Database {
                  LEFT JOIN direct_upload_abort_intents abort
                    ON abort.deployment_id = s.deployment_id
                   AND abort.session_id = s.session_id
-                 WHERE s.state NOT IN ('committed', 'aborted')
+                 WHERE s.state IN ('admitted', 'staged_verified', 'abort_pending')
+                   AND NOT EXISTS (
+                     SELECT 1 FROM direct_upload_baselines b
+                     WHERE b.deployment_id = s.deployment_id
+                       AND b.session_id = s.session_id
+                   )
                    AND s.expires_at <= ?1
                    AND (s.expires_at > ?2 OR (s.expires_at = ?2 AND s.session_id > ?3))
                  ORDER BY s.expires_at, s.session_id
@@ -102,22 +109,24 @@ impl Database {
     }
 
     /// Atomically fences one expired non-terminal `direct_upload_sessions` row
-    /// into a non-terminal abort state (`abort_pending` or retained
-    /// `abort_unknown`) and advances `resource_version` before any external
+    /// into `abort_pending` and advances `resource_version` before any external
     /// provider cleanup hook executes.
     ///
-    /// Once this claim commits, no concurrent commit can succeed against the
-    /// session. If a subsequent provider cleanup hook fails, the row remains
-    /// non-terminal and retryable on later sweeps.
+    /// Refuses rows in `abort_unknown` (unresolved outcomes require explicit
+    /// settlement) and rows latched into promotion (`direct_upload_baselines`
+    /// present). Once this claim commits, no concurrent commit can succeed
+    /// against the session. If a subsequent provider cleanup hook fails, the
+    /// row remains `abort_pending` and retryable on later sweeps.
     ///
     /// Returns `Ok(Some(claimed))` with the updated state and incremented
     /// `resource_version` when this call won the CAS fence, or `Ok(None)` if a
-    /// concurrent commit, abort, or sibling reaper already modified the row.
+    /// concurrent commit, abort, promotion latch, unknown outcome, or sibling
+    /// reaper already modified or excluded the row.
     ///
     /// # Errors
     ///
     /// Returns an error for invalid bounds or an unrecoverable database
-    /// failure while the row remains overdue and unmodified.
+    /// failure while the row remains overdue and eligible.
     pub async fn claim_expired_direct_upload_session_for_abort(
         &self,
         candidate: &ExpiredDirectUploadSession,
@@ -128,6 +137,9 @@ impl Database {
             cutoff > 0 && now > 0 && now >= cutoff && candidate.expires_at <= cutoff,
             "direct upload reap timestamp or cutoff is invalid"
         );
+        if candidate.state == "abort_unknown" {
+            return Ok(None);
+        }
         let next_version = candidate
             .resource_version
             .checked_add(1)
@@ -137,9 +149,9 @@ impl Database {
         let mut statements = Vec::new();
         let (next_state, abort_operation_id) = match &candidate.existing_abort_operation_id {
             Some(existing_op_id) => {
-                // Already in `abort_pending` or `abort_unknown` (e.g., retry
-                // after an earlier hook failure). Bump `resource_version` as a
-                // CAS fence without downgrading `abort_unknown`.
+                // Already in `abort_pending` (e.g., retry after an earlier hook
+                // failure). Bump `resource_version` as a CAS fence; never claim
+                // `abort_unknown` or promotion-latched sessions.
                 statements.push(
                     Statement::new(
                         "UPDATE direct_upload_sessions
@@ -147,7 +159,12 @@ impl Database {
                              resource_version = resource_version + 1
                          WHERE deployment_id = ?1 AND session_id = ?2
                            AND resource_version = ?3
-                           AND state IN ('abort_pending', 'abort_unknown')
+                           AND state = 'abort_pending'
+                           AND NOT EXISTS (
+                             SELECT 1 FROM direct_upload_baselines b
+                             WHERE b.deployment_id = direct_upload_sessions.deployment_id
+                               AND b.session_id = direct_upload_sessions.session_id
+                           )
                            AND expires_at <= ?5",
                         vals![
                             &candidate.deployment_id,
@@ -206,6 +223,11 @@ impl Database {
                          WHERE deployment_id = ?1 AND session_id = ?2
                            AND resource_version = ?3
                            AND state IN ('admitted', 'staged_verified')
+                           AND NOT EXISTS (
+                             SELECT 1 FROM direct_upload_baselines b
+                             WHERE b.deployment_id = direct_upload_sessions.deployment_id
+                               AND b.session_id = direct_upload_sessions.session_id
+                           )
                            AND expires_at <= ?5",
                         vals![
                             &candidate.deployment_id,
@@ -236,7 +258,12 @@ impl Database {
                         "SELECT 1 FROM direct_upload_sessions
                          WHERE deployment_id = ?1 AND session_id = ?2
                            AND resource_version = ?3
-                           AND state NOT IN ('committed', 'aborted')
+                           AND state IN ('admitted', 'staged_verified', 'abort_pending')
+                           AND NOT EXISTS (
+                             SELECT 1 FROM direct_upload_baselines b
+                             WHERE b.deployment_id = direct_upload_sessions.deployment_id
+                               AND b.session_id = direct_upload_sessions.session_id
+                           )
                            AND expires_at <= ?4",
                         &vals![
                             &candidate.deployment_id,
@@ -260,14 +287,18 @@ impl Database {
     /// row to `aborted` and releases its held cache write slot, OCI upload
     /// claims, and reserved organization quota inside one checked batch.
     ///
+    /// Refuses `abort_unknown` rows (which require explicit settlement) and
+    /// promotion-latched rows (`direct_upload_baselines` present).
+    ///
     /// Returns `Ok(true)` if this call transitioned the session to `aborted`,
-    /// or `Ok(false)` if a concurrent commit or abort won the CAS race.
+    /// or `Ok(false)` if a concurrent commit, abort, promotion latch, or
+    /// `abort_unknown` transition won the CAS race.
     ///
     /// # Errors
     ///
     /// Returns an error for invalid bounds, inconsistent target state, or an
     /// unrecoverable database failure when the session remains overdue and
-    /// non-terminal.
+    /// reap-eligible.
     pub async fn reap_expired_direct_upload_session(
         &self,
         candidate: &ExpiredDirectUploadSession,
@@ -282,16 +313,25 @@ impl Database {
             candidate.resource_version > 0 && candidate.resource_version.checked_add(1).is_some(),
             "direct upload reap resource version is invalid"
         );
+        if candidate.state == "abort_unknown" {
+            return Ok(false);
+        }
 
         let mut statements = Vec::new();
         // Lock and fence the exact session revision before touching target
-        // accounting rows so a concurrent commit or explicit abort wins cleanly.
+        // accounting rows so a concurrent commit, promotion latch, explicit
+        // abort, or unknown-outcome transition wins cleanly.
         statements.push(
             Statement::new(
                 "UPDATE direct_upload_sessions SET updated_at = updated_at
                  WHERE deployment_id = ?1 AND session_id = ?2
                    AND resource_version = ?3
-                   AND state NOT IN ('committed', 'aborted')
+                   AND state IN ('admitted', 'staged_verified', 'abort_pending')
+                   AND NOT EXISTS (
+                     SELECT 1 FROM direct_upload_baselines b
+                     WHERE b.deployment_id = direct_upload_sessions.deployment_id
+                       AND b.session_id = direct_upload_sessions.session_id
+                   )
                    AND expires_at <= ?4",
                 vals![
                     &candidate.deployment_id,
@@ -411,7 +451,12 @@ impl Database {
                      resource_version = resource_version + 1
                  WHERE deployment_id = ?1 AND session_id = ?2
                    AND resource_version = ?3
-                   AND state NOT IN ('committed', 'aborted')
+                   AND state IN ('admitted', 'staged_verified', 'abort_pending')
+                   AND NOT EXISTS (
+                     SELECT 1 FROM direct_upload_baselines b
+                     WHERE b.deployment_id = direct_upload_sessions.deployment_id
+                       AND b.session_id = direct_upload_sessions.session_id
+                   )
                    AND expires_at <= ?5",
                 vals![
                     &candidate.deployment_id,
@@ -433,7 +478,12 @@ impl Database {
                         "SELECT 1 FROM direct_upload_sessions
                          WHERE deployment_id = ?1 AND session_id = ?2
                            AND resource_version = ?3
-                           AND state NOT IN ('committed', 'aborted')
+                           AND state IN ('admitted', 'staged_verified', 'abort_pending')
+                           AND NOT EXISTS (
+                             SELECT 1 FROM direct_upload_baselines b
+                             WHERE b.deployment_id = direct_upload_sessions.deployment_id
+                               AND b.session_id = direct_upload_sessions.session_id
+                           )
                            AND expires_at <= ?4",
                         &vals![
                             &candidate.deployment_id,
