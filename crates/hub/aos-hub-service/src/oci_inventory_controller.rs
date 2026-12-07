@@ -1729,9 +1729,12 @@ fn inventory_idempotency_key(
     ))
 }
 
+/// Generates a fresh, per-acquisition inventory claim token so two replicas or
+/// successive claims for the same placement never reuse a fencing token.
 fn inventory_claim_token(seed: &str, placement_id: i64) -> String {
+    let nonce = uuid::Uuid::new_v4().simple();
     hex::encode(sha2::Sha256::digest(
-        format!("aos-oci-provider-inventory-claim-v1\0{seed}\0{placement_id}").as_bytes(),
+        format!("aos-oci-provider-inventory-claim-v1\0{seed}\0{placement_id}\0{nonce}").as_bytes(),
     ))
 }
 
@@ -3416,6 +3419,18 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(head.object_count, 21);
+    }
+
+    #[test]
+    fn inventory_claim_token_is_unique_per_acquisition() {
+        let first = inventory_claim_token("native-inventory", 42);
+        let second = inventory_claim_token("native-inventory", 42);
+        assert_eq!(first.len(), 64);
+        assert_eq!(second.len(), 64);
+        assert_ne!(
+            first, second,
+            "identical seed and placement_id must still yield distinct claim tokens"
+        );
     }
 
     mod durable_progress;

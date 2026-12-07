@@ -26,9 +26,15 @@ pub const DEFAULT_OPERATIONAL_RETENTION_SECS: i64 = 14 * 86_400;
 /// Default retention window for terminal GC evidence and plans (30 days).
 pub const DEFAULT_GC_RETENTION_SECS: i64 = 30 * 86_400;
 
-/// Default grace window before pruning abandoned `draft`/`releasing` staged
-/// releases (7 days).
+/// Default grace window before pruning abandoned `draft` staged releases
+/// (7 days).
 pub const DEFAULT_ABANDONED_STAGED_RELEASE_TTL_SECS: i64 = 7 * 86_400;
+
+/// Clock-skew grace margin subtracted from `now` when pruning expired
+/// authentication artifacts (`sessions`, `device_codes`, `magic_links`,
+/// `webauthn_challenges`) so a fast-clock replica cannot prune rows that a
+/// slightly slower replica still treats as valid.
+pub const RETENTION_CLOCK_SKEW_GRACE_SECS: i64 = 300;
 
 /// Retention horizons and per-table batch cap for one bounded pruning pass.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -45,7 +51,7 @@ pub struct RetentionPrunePolicy {
     /// superseded `cache_gc_marks`, and old `cache_gc_plans`.
     pub gc_retention_secs: i64,
     /// Minimum inactivity age in seconds (`updated_at`) before pruning
-    /// abandoned `staged_releases` stuck in `draft` or `releasing`.
+    /// abandoned `staged_releases` stuck in `draft`.
     pub abandoned_staged_release_ttl_secs: i64,
 }
 
@@ -265,7 +271,7 @@ impl Database {
         let gc_cutoff = now.saturating_sub(policy.gc_retention_secs);
         let abandoned_staged_cutoff = now.saturating_sub(policy.abandoned_staged_release_ttl_secs);
 
-        // 1. Expired authentication artifacts (pruned as soon as expires_at <= now).
+        // 1. Expired authentication artifacts (pruned once expires_at <= now - skew grace).
         let sessions = self.prune_expired_sessions(now, limit).await?;
         let device_codes = self.prune_expired_device_codes(now, limit).await?;
         let magic_links = self.prune_expired_magic_links(now, limit).await?;
@@ -321,7 +327,7 @@ impl Database {
             .prune_terminal_topology_operations(op_cutoff, limit)
             .await?;
 
-        // 8. Abandoned staged releases stuck in draft or releasing past grace TTL.
+        // 8. Abandoned staged releases stuck in draft past grace TTL.
         let staged_releases = self
             .prune_abandoned_staged_releases(abandoned_staged_cutoff, limit)
             .await?;
@@ -350,13 +356,15 @@ impl Database {
         })
     }
 
-    /// Prunes up to `limit` expired rows from `sessions`.
+    /// Prunes up to `limit` expired rows from `sessions`, leaving a clock-skew
+    /// grace margin of [`RETENTION_CLOCK_SKEW_GRACE_SECS`] before `now`.
     ///
     /// # Errors
     ///
     /// Returns an error if `limit` is out of range or the query fails.
     pub async fn prune_expired_sessions(&self, now: i64, limit: i64) -> Result<u64> {
         ensure_batch_limit(limit)?;
+        let cutoff = now.saturating_sub(RETENTION_CLOCK_SKEW_GRACE_SECS);
         self.backend
             .execute(
                 "DELETE FROM sessions
@@ -368,18 +376,21 @@ impl Database {
                      LIMIT ?2
                    ) AS expired_sessions
                  )",
-                &vals![now, limit],
+                &vals![cutoff, limit],
             )
             .await
     }
 
-    /// Prunes up to `limit` expired rows from `device_codes`.
+    /// Prunes up to `limit` expired rows from `device_codes`, leaving a
+    /// clock-skew grace margin of [`RETENTION_CLOCK_SKEW_GRACE_SECS`] before
+    /// `now`.
     ///
     /// # Errors
     ///
     /// Returns an error if `limit` is out of range or the query fails.
     pub async fn prune_expired_device_codes(&self, now: i64, limit: i64) -> Result<u64> {
         ensure_batch_limit(limit)?;
+        let cutoff = now.saturating_sub(RETENTION_CLOCK_SKEW_GRACE_SECS);
         self.backend
             .execute(
                 "DELETE FROM device_codes
@@ -391,18 +402,21 @@ impl Database {
                      LIMIT ?2
                    ) AS expired_device_codes
                  )",
-                &vals![now, limit],
+                &vals![cutoff, limit],
             )
             .await
     }
 
-    /// Prunes up to `limit` expired rows from `magic_links`.
+    /// Prunes up to `limit` expired rows from `magic_links`, leaving a
+    /// clock-skew grace margin of [`RETENTION_CLOCK_SKEW_GRACE_SECS`] before
+    /// `now`.
     ///
     /// # Errors
     ///
     /// Returns an error if `limit` is out of range or the query fails.
     pub async fn prune_expired_magic_links(&self, now: i64, limit: i64) -> Result<u64> {
         ensure_batch_limit(limit)?;
+        let cutoff = now.saturating_sub(RETENTION_CLOCK_SKEW_GRACE_SECS);
         self.backend
             .execute(
                 "DELETE FROM magic_links
@@ -414,18 +428,21 @@ impl Database {
                      LIMIT ?2
                    ) AS expired_magic_links
                  )",
-                &vals![now, limit],
+                &vals![cutoff, limit],
             )
             .await
     }
 
-    /// Prunes up to `limit` expired rows from `webauthn_challenges`.
+    /// Prunes up to `limit` expired rows from `webauthn_challenges`, leaving a
+    /// clock-skew grace margin of [`RETENTION_CLOCK_SKEW_GRACE_SECS`] before
+    /// `now`.
     ///
     /// # Errors
     ///
     /// Returns an error if `limit` is out of range or the query fails.
     pub async fn prune_expired_webauthn_challenges(&self, now: i64, limit: i64) -> Result<u64> {
         ensure_batch_limit(limit)?;
+        let cutoff = now.saturating_sub(RETENTION_CLOCK_SKEW_GRACE_SECS);
         self.backend
             .execute(
                 "DELETE FROM webauthn_challenges
@@ -437,13 +454,17 @@ impl Database {
                      LIMIT ?2
                    ) AS expired_webauthn_challenges
                  )",
-                &vals![now, limit],
+                &vals![cutoff, limit],
             )
             .await
     }
 
-    /// Prunes up to `limit` expired unapplied rows from `topology_plans` that
-    /// are not referenced by any storage-authority revision or attestation.
+    /// Prunes up to `limit` expired unapplied, unreserved rows from
+    /// `topology_plans` that are not referenced by any storage-authority
+    /// revision or attestation.
+    ///
+    /// Reserved plans (`apply_idempotency_key IS NOT NULL`) are preserved so
+    /// split apply recovery never loses the record of a committed mutation.
     ///
     /// # Errors
     ///
@@ -457,6 +478,7 @@ impl Database {
                    SELECT plan_id FROM (
                      SELECT p.plan_id FROM topology_plans p
                      WHERE p.applied_at IS NULL
+                       AND p.apply_idempotency_key IS NULL
                        AND p.expires_at <= ?1
                        AND NOT EXISTS (
                          SELECT 1 FROM physical_storage_authorities a
@@ -661,6 +683,10 @@ impl Database {
     /// Prunes up to `limit` `cache_write_ticket_parts` belonging to terminal,
     /// unreferenced `cache_write_tickets` older than `cutoff`.
     ///
+    /// Completed tickets whose uploads are not yet covered by a published
+    /// inventory generation (`covered_inventory_generation IS NULL`) are
+    /// preserved until coverage completes.
+    ///
     /// # Errors
     ///
     /// Returns an error if `limit` is out of range or any database operation
@@ -677,7 +703,10 @@ impl Database {
                 "SELECT p.ticket_id, p.part_number
                  FROM cache_write_ticket_parts p
                  JOIN cache_write_tickets t ON t.ticket_id = p.ticket_id
-                 WHERE t.state IN ('completed', 'aborted', 'failed')
+                 WHERE (
+                     (t.state = 'completed' AND t.covered_inventory_generation IS NOT NULL)
+                     OR t.state IN ('aborted', 'failed')
+                   )
                    AND COALESCE(t.finished_at, t.expires_at) <= ?1
                    AND NOT EXISTS (
                      SELECT 1 FROM direct_upload_sessions d
@@ -708,6 +737,10 @@ impl Database {
     /// Prunes up to `limit` terminal, unreferenced `cache_write_tickets` older
     /// than `cutoff` whose part rows have already been drained.
     ///
+    /// Completed tickets are pruned only once covered by a published inventory
+    /// generation (`covered_inventory_generation IS NOT NULL`); `aborted` and
+    /// `failed` tickets are pruned once past `cutoff`.
+    ///
     /// # Errors
     ///
     /// Returns an error if `limit` is out of range or the query fails.
@@ -719,7 +752,10 @@ impl Database {
                  WHERE ticket_id IN (
                    SELECT ticket_id FROM (
                      SELECT t.ticket_id FROM cache_write_tickets t
-                     WHERE t.state IN ('completed', 'aborted', 'failed')
+                     WHERE (
+                         (t.state = 'completed' AND t.covered_inventory_generation IS NOT NULL)
+                         OR t.state IN ('aborted', 'failed')
+                       )
                        AND COALESCE(t.finished_at, t.expires_at) <= ?1
                        AND NOT EXISTS (
                          SELECT 1 FROM direct_upload_sessions d
@@ -983,11 +1019,16 @@ impl Database {
         if rows.is_empty() {
             return Ok(0);
         }
-        let mut statements = Vec::with_capacity(rows.len() * 6);
+        let mut statements = Vec::with_capacity(rows.len() * 9);
         for row in &rows {
             let plan_id: String = row.get(0)?;
             let cache_id: i64 = row.get(1)?;
+            // Delete non-cascading grandchild rows before their parent detail
+            // tables, then delete the plan row itself.
             for sql in [
+                "DELETE FROM cache_gc_action_dependencies WHERE plan_id = ?1 AND cache_id = ?2",
+                "DELETE FROM cache_gc_plan_object_actions WHERE plan_id = ?1 AND cache_id = ?2",
+                "DELETE FROM cache_gc_apply_assertions WHERE plan_id = ?1 AND cache_id = ?2",
                 "DELETE FROM cache_gc_plan_build_assertions WHERE plan_id = ?1 AND cache_id = ?2",
                 "DELETE FROM cache_gc_apply_claims WHERE plan_id = ?1 AND cache_id = ?2",
                 "DELETE FROM cache_gc_plan_objects WHERE plan_id = ?1 AND cache_id = ?2",
@@ -1048,10 +1089,12 @@ impl Database {
             .await
     }
 
-    /// Prunes up to `limit` abandoned `staged_releases` stuck in `draft` or
-    /// `releasing` whose `updated_at` is at or before `cutoff`.
+    /// Prunes up to `limit` abandoned `staged_releases` stuck in `draft` whose
+    /// `updated_at` is at or before `cutoff`.
     ///
-    /// `ready` and `released` staged releases are never pruned here.
+    /// `ready`, `releasing`, and `released` staged releases are never pruned
+    /// here because `releasing` releases are already publicly visible and must
+    /// be driven to completion by recovery.
     ///
     /// # Errors
     ///
@@ -1064,7 +1107,7 @@ impl Database {
             .query(
                 "SELECT registry_id, stage_id
                  FROM staged_releases
-                 WHERE state IN ('draft', 'releasing')
+                 WHERE state = 'draft'
                    AND updated_at <= ?1
                  ORDER BY updated_at, registry_id, stage_id
                  LIMIT ?2",
@@ -1109,16 +1152,22 @@ mod tests {
     async fn prunes_expired_auth_rows_in_bounded_batches_without_touching_live() {
         let db = setup_db().await;
         let now = 2_000_000;
+        let past_grace = now - RETENTION_CLOCK_SKEW_GRACE_SECS;
         let user_id = db.create_user("prune@example.test", None).await.unwrap();
 
-        // Seed 3 expired and 1 live session.
+        // Seed 3 expired-past-grace, 1 within skew grace (must keep), and 1 live session.
         for i in 0..3 {
             db.backend
                 .execute(
                     "INSERT INTO sessions
                        (id_hash, user_id, created_at, last_seen_at, expires_at, auth_level, last_authenticated_at)
                      VALUES (?1, ?2, ?3, ?3, ?4, 0, ?3)",
-                    &vals![format!("expired-sess-{i}"), user_id, now - 1000, now - 10 + i],
+                    &vals![
+                        format!("expired-sess-{i}"),
+                        user_id,
+                        past_grace - 1000,
+                        past_grace - 10 + i
+                    ],
                 )
                 .await
                 .unwrap();
@@ -1127,20 +1176,28 @@ mod tests {
             .execute(
                 "INSERT INTO sessions
                    (id_hash, user_id, created_at, last_seen_at, expires_at, auth_level, last_authenticated_at)
-                 VALUES ('live-sess', ?1, ?2, ?2, ?3, 0, ?2)",
-                &vals![user_id, now, now + 3600],
+                 VALUES ('grace-sess', ?1, ?2, ?2, ?3, 0, ?2),
+                        ('live-sess', ?1, ?4, ?4, ?5, 0, ?4)",
+                &vals![user_id, now - 100, now - 1, now, now + 3600],
             )
             .await
             .unwrap();
 
-        // Seed expired + live device_codes, magic_links, webauthn_challenges.
+        // Seed expired-past-grace, within-skew-grace, and live device_codes, magic_links, webauthn_challenges.
         db.backend
             .execute(
                 "INSERT INTO device_codes
                    (device_code_hash, user_code, scope_key, permissions, created_at, expires_at)
                  VALUES ('dc-exp', 'AAAA-1111', 'instance', '[\"read\"]', ?1, ?2),
-                        ('dc-live', 'BBBB-2222', 'instance', '[\"read\"]', ?1, ?3)",
-                &vals![now - 100, now - 1, now + 300],
+                        ('dc-grace', 'CCCC-3333', 'instance', '[\"read\"]', ?3, ?4),
+                        ('dc-live', 'BBBB-2222', 'instance', '[\"read\"]', ?3, ?5)",
+                &vals![
+                    past_grace - 100,
+                    past_grace - 1,
+                    now - 100,
+                    now - 1,
+                    now + 300
+                ],
             )
             .await
             .unwrap();
@@ -1148,8 +1205,15 @@ mod tests {
             .execute(
                 "INSERT INTO magic_links (token_hash, email, created_at, expires_at)
                  VALUES ('ml-exp', 'a@example.test', ?1, ?2),
-                        ('ml-live', 'b@example.test', ?1, ?3)",
-                &vals![now - 100, now - 1, now + 300],
+                        ('ml-grace', 'c@example.test', ?3, ?4),
+                        ('ml-live', 'b@example.test', ?3, ?5)",
+                &vals![
+                    past_grace - 100,
+                    past_grace - 1,
+                    now - 100,
+                    now - 1,
+                    now + 300
+                ],
             )
             .await
             .unwrap();
@@ -1157,8 +1221,16 @@ mod tests {
             .execute(
                 "INSERT INTO webauthn_challenges (challenge, user_id, kind, created_at, expires_at)
                  VALUES ('wa-exp', ?1, 'assertion', ?2, ?3),
-                        ('wa-live', ?1, 'registration', ?2, ?4)",
-                &vals![user_id, now - 100, now - 1, now + 300],
+                        ('wa-grace', ?1, 'assertion', ?4, ?5),
+                        ('wa-live', ?1, 'registration', ?4, ?6)",
+                &vals![
+                    user_id,
+                    past_grace - 100,
+                    past_grace - 1,
+                    now - 100,
+                    now - 1,
+                    now + 300
+                ],
             )
             .await
             .unwrap();
@@ -1175,7 +1247,7 @@ mod tests {
         assert_eq!(first.webauthn_challenges, 1);
         assert!(first.has_more_work(2));
 
-        // Pass 2 drains the remaining 1 expired session and leaves all live rows intact.
+        // Pass 2 drains the remaining 1 expired session and leaves all grace/live rows intact.
         let second = db.prune_retention_batch(now, &policy).await.unwrap();
         assert_eq!(second.sessions, 1);
         assert_eq!(second.device_codes, 0);
@@ -1186,47 +1258,47 @@ mod tests {
         let remaining_sessions: i64 = db
             .backend
             .query(
-                "SELECT COUNT(*) FROM sessions WHERE id_hash = 'live-sess'",
+                "SELECT COUNT(*) FROM sessions WHERE id_hash IN ('grace-sess', 'live-sess')",
                 &[],
             )
             .await
             .unwrap()[0]
             .get(0)
             .unwrap();
-        assert_eq!(remaining_sessions, 1);
+        assert_eq!(remaining_sessions, 2);
         let remaining_dc: i64 = db
             .backend
             .query(
-                "SELECT COUNT(*) FROM device_codes WHERE device_code_hash = 'dc-live'",
+                "SELECT COUNT(*) FROM device_codes WHERE device_code_hash IN ('dc-grace', 'dc-live')",
                 &[],
             )
             .await
             .unwrap()[0]
             .get(0)
             .unwrap();
-        assert_eq!(remaining_dc, 1);
+        assert_eq!(remaining_dc, 2);
         let remaining_ml: i64 = db
             .backend
             .query(
-                "SELECT COUNT(*) FROM magic_links WHERE token_hash = 'ml-live'",
+                "SELECT COUNT(*) FROM magic_links WHERE token_hash IN ('ml-grace', 'ml-live')",
                 &[],
             )
             .await
             .unwrap()[0]
             .get(0)
             .unwrap();
-        assert_eq!(remaining_ml, 1);
+        assert_eq!(remaining_ml, 2);
         let remaining_wa: i64 = db
             .backend
             .query(
-                "SELECT COUNT(*) FROM webauthn_challenges WHERE challenge = 'wa-live'",
+                "SELECT COUNT(*) FROM webauthn_challenges WHERE challenge IN ('wa-grace', 'wa-live')",
                 &[],
             )
             .await
             .unwrap()[0]
             .get(0)
             .unwrap();
-        assert_eq!(remaining_wa, 1);
+        assert_eq!(remaining_wa, 2);
     }
 
     #[tokio::test]
@@ -1325,7 +1397,8 @@ mod tests {
             .await
             .unwrap();
 
-        // Staged releases: 1 abandoned draft, 1 abandoned releasing, 1 old ready (keep), 1 old released (keep), 1 fresh draft (keep).
+        // Staged releases: 1 abandoned draft (prune), 1 old releasing (must keep!),
+        // 1 old ready (keep), 1 old released (keep), 1 fresh draft (keep).
         let stale_stage = now - DEFAULT_ABANDONED_STAGED_RELEASE_TTL_SECS - 10;
         db.backend
             .execute(
@@ -1353,9 +1426,9 @@ mod tests {
         assert_eq!(report.webhook_deliveries, 2);
         assert_eq!(report.topology_event_outbox, 1);
         assert_eq!(report.worker_job_executions, 1);
-        assert_eq!(report.staged_releases, 2);
+        assert_eq!(report.staged_releases, 1);
 
-        // Verify live/protected rows survived untouched.
+        // Verify live/protected rows survived untouched (including releasing staged releases).
         let kept_plans: i64 = db
             .backend
             .query("SELECT COUNT(*) FROM topology_plans", &[])
@@ -1379,7 +1452,18 @@ mod tests {
             .unwrap()[0]
             .get(0)
             .unwrap();
-        assert_eq!(kept_staged, 3);
+        assert_eq!(kept_staged, 4);
+        let releasing_kept: i64 = db
+            .backend
+            .query(
+                "SELECT COUNT(*) FROM staged_releases WHERE stage_id = 'st-rel-old'",
+                &[],
+            )
+            .await
+            .unwrap()[0]
+            .get(0)
+            .unwrap();
+        assert_eq!(releasing_kept, 1);
     }
 
     #[tokio::test]
@@ -1411,7 +1495,7 @@ mod tests {
             .await
             .unwrap();
 
-        // Cache write tickets: 1 old completed with 2 parts, 1 active with 1 part.
+        // Cache write tickets: 1 old covered completed with 2 parts, 1 active with 1 part.
         db.backend
             .execute(
                 "INSERT INTO cache_write_tickets
@@ -1419,12 +1503,12 @@ mod tests {
                     placement_id, placement_resource_version, placement_write_spec_version,
                     binding_id, binding_resource_version, binding_write_revision,
                     write_credential_purpose, write_credential_generation, starting_inventory_generation,
-                    state, active_cache_slot, expires_at, created_at, finished_at)
+                    covered_inventory_generation, state, active_cache_slot, expires_at, created_at, finished_at)
                  VALUES
                    ('tkt-old', 1, 'nar/old.nar', 100, 100, 'multipart', 1, 1, 1, 1, 1, 1, 'write', 1, 1,
-                    'completed', NULL, ?1, ?2, ?1),
+                    1, 'completed', NULL, ?1, ?2, ?1),
                    ('tkt-live', 1, 'nar/live.nar', 100, 0, 'multipart', 1, 1, 1, 1, 1, 1, 'write', 1, 1,
-                    'active', 1, ?3, ?4, NULL)",
+                    NULL, 'active', 1, ?3, ?4, NULL)",
                 &vals![old, old - 60, now + 3600, now],
             )
             .await
@@ -1693,5 +1777,274 @@ mod tests {
             )
             .await
             .is_err());
+    }
+
+    #[tokio::test]
+    async fn prune_expired_topology_plans_preserves_reserved_plans() {
+        let db = setup_db().await;
+        let now = 5_000_000;
+        let old = now - DEFAULT_OPERATIONAL_RETENTION_SECS - 100;
+
+        db.backend
+            .execute(
+                "INSERT INTO topology_plans
+                   (plan_id, plan_kind, actor_kind, actor_label, scope, input_versions_json,
+                    effects_json, warnings_json, created_at, expires_at, applied_at, apply_idempotency_key)
+                 VALUES
+                   ('plan-unreserved-exp', 'test', 'system', 'sys', 'instance', '{}', '[]', '[]', ?1, ?2, NULL, NULL),
+                   ('plan-reserved-exp', 'test', 'system', 'sys', 'instance', '{}', '[]', '[]', ?1, ?2, NULL, 'apply-key-1')",
+                &vals![old - 60, old],
+            )
+            .await
+            .unwrap();
+
+        let pruned = db.prune_expired_topology_plans(old + 1, 100).await.unwrap();
+        assert_eq!(pruned, 1);
+
+        let surviving: Vec<String> = db
+            .backend
+            .query("SELECT plan_id FROM topology_plans ORDER BY plan_id", &[])
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|row| row.get(0).unwrap())
+            .collect();
+        assert_eq!(surviving, vec!["plan-reserved-exp"]);
+    }
+
+    #[tokio::test]
+    async fn prune_terminal_cache_write_tickets_preserves_uncovered_completed_tickets() {
+        let db = crate::db::fixtures::cache_gc::deletion_fixture().await;
+        let now = 10_000_000_i64;
+        let old = now - DEFAULT_OPERATIONAL_RETENTION_SECS - 100;
+
+        db.backend
+            .execute(
+                "INSERT INTO binding_credential_revisions
+                   (binding_id, purpose, generation, secret_version_ref,
+                    validation_state, validated_at, credential_fingerprint, created_by, created_at)
+                 VALUES (1, 'write', 1, 'test-write-secret', 'valid', 1, 'fp-w', 'test', 1)",
+                &[],
+            )
+            .await
+            .unwrap();
+        db.backend
+            .execute(
+                "INSERT INTO binding_write_revisions
+                   (binding_id, revision, write_credential_version_ref, writes_supported,
+                    conditional_writes_supported, revision_fingerprint, capability_fingerprint,
+                    created_at, write_credential_generation)
+                 VALUES (1, 1, 'test-write-secret', 1, 1, 'rev-fp-1', 'cap-fp-1', 1, 1)",
+                &[],
+            )
+            .await
+            .unwrap();
+
+        db.backend
+            .execute(
+                "INSERT INTO cache_write_tickets
+                   (ticket_id, cache_id, object_key, declared_size, uploaded_size, upload_kind,
+                    placement_id, placement_resource_version, placement_write_spec_version,
+                    binding_id, binding_resource_version, binding_write_revision,
+                    write_credential_purpose, write_credential_generation, starting_inventory_generation,
+                    covered_inventory_generation, state, active_cache_slot, expires_at, created_at, finished_at)
+                 VALUES
+                   ('tkt-uncovered', 1, 'nar/uncovered.nar', 100, 100, 'multipart', 1, 1, 1, 1, 1, 1, 'write', 1, 1,
+                    NULL, 'completed', NULL, ?1, ?2, ?1),
+                   ('tkt-covered', 1, 'nar/covered.nar', 100, 100, 'multipart', 1, 1, 1, 1, 1, 1, 'write', 1, 1,
+                    1, 'completed', NULL, ?1, ?2, ?1),
+                   ('tkt-aborted', 1, 'nar/aborted.nar', 100, 0, 'multipart', 1, 1, 1, 1, 1, 1, 'write', 1, 1,
+                    NULL, 'aborted', NULL, ?1, ?2, ?1)",
+                &vals![old, old - 60],
+            )
+            .await
+            .unwrap();
+        let digest = "b".repeat(64);
+        db.backend
+            .execute(
+                "INSERT INTO cache_write_ticket_parts
+                   (ticket_id, part_number, admitted_size, body_digest, state, etag)
+                 VALUES
+                   ('tkt-uncovered', 1, 100, ?1, 'confirmed', 'e1'),
+                   ('tkt-covered', 1, 100, ?1, 'confirmed', 'e2')",
+                &vals![digest],
+            )
+            .await
+            .unwrap();
+
+        let parts_pruned = db
+            .prune_terminal_cache_write_ticket_parts(old + 1, 100)
+            .await
+            .unwrap();
+        let tickets_pruned = db
+            .prune_terminal_cache_write_tickets(old + 1, 100)
+            .await
+            .unwrap();
+        assert_eq!(parts_pruned, 1);
+        assert_eq!(tickets_pruned, 2);
+
+        let surviving_tickets: Vec<String> = db
+            .backend
+            .query(
+                "SELECT ticket_id FROM cache_write_tickets ORDER BY ticket_id",
+                &[],
+            )
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|row| row.get(0).unwrap())
+            .collect();
+        assert_eq!(surviving_tickets, vec!["tkt-uncovered"]);
+        let surviving_parts: i64 = db
+            .backend
+            .query(
+                "SELECT COUNT(*) FROM cache_write_ticket_parts WHERE ticket_id = 'tkt-uncovered'",
+                &[],
+            )
+            .await
+            .unwrap()[0]
+            .get(0)
+            .unwrap();
+        assert_eq!(surviving_parts, 1);
+    }
+
+    #[tokio::test]
+    async fn prune_old_cache_gc_plans_deletes_non_cascading_child_tables() {
+        let db = crate::db::fixtures::cache_gc::deletion_fixture().await;
+        let now = 10_000_000_i64;
+        let old = now - DEFAULT_GC_RETENTION_SECS - 100;
+
+        // Add a second surface object so the plan can hold two actions with a dependency edge.
+        let second_surface_id = db
+            .backend
+            .execute_insert(
+                "INSERT INTO surface_objects
+                   (cache_id, object_key, object_kind, partition_key, size,
+                    lifecycle_state, created_at, updated_at, resource_version)
+                 VALUES (1, 'aaaaaaaaaaaa.narinfo', 'immutable', zeroblob(32), 64,
+                         'active', 1, 1, 1)",
+                &[],
+            )
+            .await
+            .unwrap();
+
+        db.backend
+            .execute(
+                "INSERT INTO cache_gc_generations
+                   (generation_id, cache_id, state, cutoff_at, expected_epoch, root_generation,
+                    object_graph_generation, inventory_generation, gc_policy_version, topology_version,
+                    root_count, marked_object_count, coverage_error_count, created_at, completed_at)
+                 VALUES ('gen-child', 1, 'complete', ?1, 1, 1, 1, 1, 1, 1, 0, 1, 0, ?1, ?1)",
+                &vals![old],
+            )
+            .await
+            .unwrap();
+        db.backend
+            .execute(
+                "INSERT INTO cache_gc_plans
+                   (plan_id, cache_id, generation_id, expected_epoch, input_versions_digest,
+                    manifest_digest, actor_scope_digest, confirmation_hash, created_by,
+                    request_idempotency_key, request_digest, created_at, expires_at)
+                 VALUES
+                   ('gc-plan-children', 1, 'gen-child', 1, 'd1', 'd2', 'd3', 'd4', 'admin', 'ik-c', 'rd-c', ?1, ?2)",
+                &vals![old - 60, old],
+            )
+            .await
+            .unwrap();
+        db.backend
+            .execute(
+                "INSERT INTO cache_gc_plan_objects
+                   (cache_id, plan_id, cache_object_id, store_hash, expected_object_version,
+                    expected_unreferenced_since, eligibility_reason, logical_bytes)
+                 VALUES (1, 'gc-plan-children', 42, '00000000000000000000000000000001', 1, ?1, 'ttl', 64)",
+                &vals![old - 120],
+            )
+            .await
+            .unwrap();
+        db.backend
+            .execute(
+                "INSERT INTO cache_gc_plan_actions
+                   (action_id, cache_id, plan_id, surface_object_id, placement_id, phase,
+                    expected_inventory_generation, binding_id, binding_resource_version,
+                    delete_credential_purpose, delete_credential_generation, estimated_reclaimable_bytes)
+                 VALUES
+                   ('act-narinfo', 1, 'gc-plan-children', ?1, 1, 'narinfo', 1, 1, 1, 'delete', 1, 64),
+                   ('act-nar', 1, 'gc-plan-children', 1, 1, 'nar', 1, 1, 1, 'delete', 1, 100)",
+                &vals![second_surface_id],
+            )
+            .await
+            .unwrap();
+        db.backend
+            .execute(
+                "INSERT INTO cache_gc_plan_object_actions
+                   (cache_id, plan_id, cache_object_id, action_id)
+                 VALUES
+                   (1, 'gc-plan-children', 42, 'act-narinfo'),
+                   (1, 'gc-plan-children', 42, 'act-nar')",
+                &[],
+            )
+            .await
+            .unwrap();
+        db.backend
+            .execute(
+                "INSERT INTO cache_gc_action_dependencies
+                   (cache_id, plan_id, action_id, prerequisite_action_id)
+                 VALUES (1, 'gc-plan-children', 'act-nar', 'act-narinfo')",
+                &[],
+            )
+            .await
+            .unwrap();
+        db.backend
+            .execute(
+                "INSERT INTO cache_gc_apply_claims
+                   (cache_id, plan_id, claim_id, expected_epoch, manifest_digest,
+                    actor_scope_digest, confirmation_hash, claimed_at)
+                 VALUES (1, 'gc-plan-children', 'claim-c', 1, 'd2', 'd3', 'd4', ?1)",
+                &vals![old],
+            )
+            .await
+            .unwrap();
+        db.backend
+            .execute(
+                "INSERT INTO cache_gc_apply_assertions
+                   (cache_id, plan_id, claim_id, ok, asserted_at)
+                 VALUES (1, 'gc-plan-children', 'claim-c', 1, ?1)",
+                &vals![old],
+            )
+            .await
+            .unwrap();
+
+        let pruned = db.prune_old_cache_gc_plans(old + 1, 100).await.unwrap();
+        assert_eq!(pruned, 1);
+
+        let fk_violations: i64 = db
+            .backend
+            .query("SELECT COUNT(*) FROM pragma_foreign_key_check", &[])
+            .await
+            .unwrap()[0]
+            .get(0)
+            .unwrap();
+        assert_eq!(fk_violations, 0);
+        for table in [
+            "cache_gc_plans",
+            "cache_gc_plan_objects",
+            "cache_gc_plan_actions",
+            "cache_gc_plan_object_actions",
+            "cache_gc_action_dependencies",
+            "cache_gc_apply_claims",
+            "cache_gc_apply_assertions",
+        ] {
+            let remaining: i64 = db
+                .backend
+                .query(
+                    &format!("SELECT COUNT(*) FROM {table} WHERE plan_id = 'gc-plan-children'"),
+                    &[],
+                )
+                .await
+                .unwrap()[0]
+                .get(0)
+                .unwrap();
+            assert_eq!(remaining, 0, "expected {table} rows to be pruned");
+        }
     }
 }
