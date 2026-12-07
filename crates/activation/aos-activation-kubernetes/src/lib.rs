@@ -8,11 +8,14 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::io::{self, Read, Write};
+use std::io;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
 
 use aos_activation::activation::{Action, Invocation};
+use aos_activation::provider::{
+    ProviderLimits, run_command_bounded, run_stdio_provider, validate_purpose_action,
+};
 use aos_core::Sha256Digest;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -138,28 +141,24 @@ struct ObjectObservation {
     resource_version: Option<String>,
 }
 
-/// Executes one native `apply`, `remove`, or `observe` invocation.
+/// Executes one native `apply`, `remove`, or `observe` invocation from process stdio.
+pub fn run_from_process() {
+    run_stdio_provider(
+        "aos-kubernetes-provider",
+        ProviderLimits::COMPACT,
+        |operation: &str, input: &[u8]| handle(operation, input).map_err(anyhow::Error::new),
+    );
+}
+
+/// Handles one bounded Kubernetes or K3s configuration invocation payload.
 ///
 /// # Errors
-/// Returns an error for invalid input, ownership conflicts, unavailable cluster
-/// operations, or failed durable receipt writes.
-pub fn run_from_process() -> Result<(), KubernetesProviderError> {
-    let arguments = std::env::args().skip(1).collect::<Vec<_>>();
-    let [operation] = arguments.as_slice() else {
-        return Err(invalid("expected one apply, remove, or observe argument"));
-    };
-    if !matches!(operation.as_str(), "apply" | "remove" | "observe") {
-        return Err(invalid("unsupported module handler operation"));
-    }
-
-    let mut input = Vec::new();
-    io::stdin()
-        .take(MAX_DOCUMENT_BYTES + 1)
-        .read_to_end(&mut input)?;
-    if input.len() as u64 > MAX_DOCUMENT_BYTES {
-        return Err(invalid("module invocation exceeds its byte bound"));
-    }
-    let invocation: Invocation = serde_json::from_slice(&input)?;
+/// Returns an error for invalid input, mismatched process action, ownership
+/// conflicts, unavailable cluster operations, or failed durable receipt writes.
+pub fn handle(operation: &str, input: &[u8]) -> Result<Vec<u8>, KubernetesProviderError> {
+    let invocation: Invocation = serde_json::from_slice(input)?;
+    validate_purpose_action(operation, invocation.action)
+        .map_err(|error| invalid(error.to_string()))?;
     let output = match invocation
         .effect
         .identity
@@ -173,8 +172,7 @@ pub fn run_from_process() -> Result<(), KubernetesProviderError> {
         "k3sConfiguration" => configuration::invoke(&invocation, operation)?,
         _ => return Err(invalid("unknown Kubernetes operation ability")),
     };
-    io::stdout().write_all(&serde_json::to_vec(&output)?)?;
-    Ok(())
+    Ok(serde_json::to_vec(&output)?)
 }
 
 fn invoke(invocation: &Invocation, operation: &str) -> Result<Value, KubernetesProviderError> {
@@ -333,38 +331,24 @@ impl Capability {
         let timeout = self.timeout_millis.clamp(1, 30_000);
         let mut command = Command::new(&self.executable);
         command
-            .env_clear()
             .arg("kubectl")
             .arg("--kubeconfig")
             .arg(&self.kubeconfig)
             .arg(format!("--request-timeout={timeout}ms"))
-            .args(arguments)
-            .stdin(if input.is_some() {
-                Stdio::piped()
-            } else {
-                Stdio::null()
-            })
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        let mut child = command.spawn()?;
-        if let Some(input) = input {
-            child
-                .stdin
-                .take()
-                .ok_or_else(|| invalid("kubectl stdin was not created"))?
-                .write_all(input)?;
-        }
-        let output = child.wait_with_output()?;
+            .args(arguments);
+        let output = run_command_bounded(
+            command,
+            input,
+            timeout,
+            MAX_DOCUMENT_BYTES,
+            MAX_DOCUMENT_BYTES,
+        )
+        .map_err(|error| invalid(format!("k3s kubectl failed: {error:#}")))?;
         if !output.status.success() {
             return Err(invalid(format!(
                 "k3s kubectl failed: {}",
                 String::from_utf8_lossy(&output.stderr).trim()
             )));
-        }
-        if output.stdout.len() as u64 > MAX_DOCUMENT_BYTES {
-            return Err(invalid(
-                "kubectl response exceeds the canonical document bound",
-            ));
         }
         Ok(output.stdout)
     }

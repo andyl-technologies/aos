@@ -1,42 +1,29 @@
 //! Bounded native activation process transport shared by metadata handlers.
 
-use std::io::{self, Read as _, Write as _};
+use std::io;
 
-use anyhow::{Context as _, Result, ensure};
-use aos_activation::activation::{Action, Invocation};
+use anyhow::{Result, ensure};
+use aos_activation::activation::Invocation;
+use aos_activation::provider::{
+    ProviderLimits, read_bounded_document, validate_purpose_action, write_bounded_response,
+};
 
-const MAX_DOCUMENT_BYTES: u64 = 32 * 1024 * 1024;
+const MAX_DOCUMENT_BYTES: u64 = ProviderLimits::CANONICAL.max_input_bytes;
 
 pub(crate) fn read_invocation() -> Result<(String, Invocation)> {
     let arguments = std::env::args().skip(1).collect::<Vec<_>>();
     ensure!(
-        arguments.len() == 1 && matches!(arguments[0].as_str(), "apply" | "remove" | "observe"),
+        arguments.len() == 1,
         "expected apply, remove, or observe"
     );
-    let mut input = Vec::new();
-    io::stdin()
-        .take(MAX_DOCUMENT_BYTES + 1)
-        .read_to_end(&mut input)?;
-    ensure!(
-        u64::try_from(input.len()).unwrap_or(u64::MAX) <= MAX_DOCUMENT_BYTES,
-        "metadata invocation exceeds bound"
-    );
-    let invocation: Invocation = aos_core::json::from_slice(&input, "metadata invocation")?;
     let purpose = &arguments[0];
-    ensure!(
-        purpose == "observe" || (purpose == "apply") == (invocation.action == Action::Apply),
-        "native action differs from argv"
-    );
+    let input = read_bounded_document(io::stdin().lock(), MAX_DOCUMENT_BYTES)?;
+    let invocation: Invocation = aos_core::json::from_slice(&input, "metadata invocation")?;
+    validate_purpose_action(purpose, invocation.action)?;
     Ok((purpose.clone(), invocation))
 }
 
 pub(crate) fn write_response(value: &serde_json::Value) -> Result<()> {
     let output = aos_core::json::canonical_json(value)?;
-    ensure!(
-        u64::try_from(output.len()).unwrap_or(u64::MAX) <= MAX_DOCUMENT_BYTES,
-        "metadata response exceeds bound"
-    );
-    io::stdout()
-        .write_all(&output)
-        .context("writing metadata response")
+    write_bounded_response(io::stdout().lock(), &output, MAX_DOCUMENT_BYTES as usize)
 }

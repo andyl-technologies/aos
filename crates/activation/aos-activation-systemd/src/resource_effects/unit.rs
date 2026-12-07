@@ -540,24 +540,24 @@ pub(super) async fn execute(invocation: &Invocation, action: &str, ability: &str
         None
     };
     let seed = group.as_ref().map(resource_group::seed_text).transpose()?;
-    if let Some(owned_state) = &previous {
-        if let Some(image) = &owned_state.image {
-            ensure!(
-                !owned_state.complete
-                    && owned_state.retiring.is_none()
-                    && owned_state.desired == desired
-                    && group.as_ref().is_some_and(|input| input.bootstrap),
-                "finish pending image group conversion before changing policy"
-            );
-            resource_group::alias_at(
-                &unit_path(&desired),
-                image,
-                seed.as_deref()
-                    .context("adopted image alias is not a group")?,
-                &desired.text,
-                resource_group::read_member,
-            )?;
-        }
+    if let Some(owned_state) = &previous
+        && let Some(image) = &owned_state.image
+    {
+        ensure!(
+            !owned_state.complete
+                && owned_state.retiring.is_none()
+                && owned_state.desired == desired
+                && group.as_ref().is_some_and(|input| input.bootstrap),
+            "finish pending image group conversion before changing policy"
+        );
+        resource_group::alias_at(
+            &unit_path(&desired),
+            image,
+            seed.as_deref()
+                .context("adopted image alias is not a group")?,
+            &desired.text,
+            resource_group::read_member,
+        )?;
     }
     let initial_image = if previous.is_none()
         && action != "remove"
@@ -609,9 +609,8 @@ pub(super) async fn execute(invocation: &Invocation, action: &str, ability: &str
                     seed.as_deref().context("missing group seed")?,
                     &desired.text,
                     resource_group::read_member,
-                )? {
-                    fs::remove_file(unit_path(&desired))?;
-                } else if owned_file(&desired)? {
+                )? || owned_file(&desired)?
+                {
                     fs::remove_file(unit_path(&desired))?;
                 }
                 if enabled {
@@ -685,19 +684,19 @@ pub(super) async fn execute(invocation: &Invocation, action: &str, ability: &str
         }
     };
     atomic_write(&path, &serde_json::to_vec(&owned_state)?, 0o600)?;
-    if let Some(image) = &owned_state.image {
-        if resource_group::alias_at(
+    if let Some(image) = &owned_state.image
+        && resource_group::alias_at(
             &unit_path(&desired),
             image,
             seed.as_deref().context("missing group seed")?,
             &desired.text,
             resource_group::read_member,
-        )? {
-            // The adopted alias is recorded durably before the alias disappears. A crash
-            // in this gap is recoverable; installing uses no-clobber below.
-            fs::remove_file(unit_path(&desired))?;
-            fs::File::open(UNIT_ROOT)?.sync_all()?;
-        }
+        )?
+    {
+        // The adopted alias is recorded durably before the alias disappears. A crash
+        // in this gap is recoverable; installing uses no-clobber below.
+        fs::remove_file(unit_path(&desired))?;
+        fs::File::open(UNIT_ROOT)?.sync_all()?;
     }
     if let Some(retiring) = &owned_state.retiring {
         retire(&manager, retiring).await?;

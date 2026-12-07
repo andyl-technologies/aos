@@ -97,10 +97,6 @@ pub fn handle(action: &str, document: &[u8], state_directory: &Path) -> Result<V
         document.len() <= 256 * 1024,
         "native invocation exceeds limit"
     );
-    ensure!(
-        matches!(action, "apply" | "remove" | "observe"),
-        "unsupported native configuration action"
-    );
     let mut invocation: Invocation = serde_json::from_slice(document)?;
     // Equivalent lexical paths must claim the same shared resource namespace.
     invocation.input.path = io::normalize(&invocation.input.path)?;

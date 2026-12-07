@@ -117,7 +117,7 @@ rust_static_binary(
     package = PACKAGE,
     deps = [
         ":aos_boot_runtime_minimal",
-        "@aos_crates//:anyhow",
+        "//crates/activation/aos-activation:aos_activation",
     ],
 )
 

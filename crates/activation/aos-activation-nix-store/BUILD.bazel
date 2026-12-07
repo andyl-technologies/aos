@@ -43,7 +43,7 @@ rust_static_binary(
     package = PACKAGE,
     deps = [
         ":aos_activation_nix_store",
-        "@aos_crates//:anyhow",
+        "//crates/activation/aos-activation:aos_activation",
     ],
 )
 

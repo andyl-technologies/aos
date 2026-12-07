@@ -18,6 +18,7 @@
 //! - [`digest`] computes and compares SHA-256 identities of files and devices.
 //! - [`block`] writes a byte stream to a block device and verifies it by
 //!   reading it back.
+//! - [`mountinfo`] parses `/proc/self/mountinfo` entries with octal unescaping.
 //! - [`trust`] verifies UKIs and detached signatures against a PEM db snapshot.
 //!
 //! All fallible operations return [`MediaError`].
@@ -27,6 +28,7 @@
 pub mod block;
 pub mod device;
 pub mod digest;
+pub mod mountinfo;
 pub mod trust;
 
 use std::error::Error;
@@ -101,7 +103,8 @@ impl From<io::Error> for MediaError {
 }
 
 /// Summarizes a failed helper's stderr, falling back to its exit status.
-pub(crate) fn stderr_reason(output: &Output) -> String {
+#[must_use]
+pub fn stderr_reason(output: &Output) -> String {
     let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
     if stderr.is_empty() {
         format!("exit status {}", output.status)

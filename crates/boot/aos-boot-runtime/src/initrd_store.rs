@@ -205,15 +205,14 @@ fn preserve_with(
     publication.as_file().sync_all()?;
     publication.persist(directory.join(MANIFEST))?;
     File::open(&directory)?.sync_all()?;
-    if let Some(payload) = previous.and_then(|value| value.payload) {
-        if manifest
+    if let Some(payload) = previous.and_then(|value| value.payload)
+        && manifest
             .payload
             .as_ref()
             .is_none_or(|current| current.sha256 != payload.sha256)
-        {
-            fs::remove_file(payload_path(&directory, &payload)?)?;
-            File::open(&directory)?.sync_all()?;
-        }
+    {
+        fs::remove_file(payload_path(&directory, &payload)?)?;
+        File::open(&directory)?.sync_all()?;
     }
     Ok(())
 }
@@ -380,11 +379,7 @@ fn regular_file(path: &Path) -> Result<File> {
 
 fn payload_path(directory: &Path, payload: &Payload) -> Result<PathBuf> {
     ensure!(
-        payload.sha256.len() == 64
-            && payload
-                .sha256
-                .bytes()
-                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)),
+        aos_boot_media::digest::is_canonical(&payload.sha256),
         "invalid retained store digest"
     );
     ensure!(

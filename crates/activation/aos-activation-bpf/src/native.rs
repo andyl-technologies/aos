@@ -33,7 +33,6 @@ impl Executable {
         Ok(Self { path })
     }
 
-    #[allow(clippy::disallowed_methods)]
     pub(crate) fn run(
         &self,
         immutable_root: &Path,

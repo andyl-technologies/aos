@@ -11,6 +11,8 @@ use std::fs::{self, File};
 use std::io;
 use std::process::{Command, Stdio};
 
+use aos_boot_media::stderr_reason;
+
 const VAR_MAPPER: &str = "/dev/mapper/var";
 const VAR_MOUNT: &str = "/var";
 const METADATA: &str = "/run/aos-recovery/var-luks.json";
@@ -331,13 +333,4 @@ fn recovery_keyslot(var_device: &std::path::Path) -> Result<String, MaintenanceE
         ));
     }
     Ok(keyslot.to_owned())
-}
-
-fn stderr_reason(output: &std::process::Output) -> String {
-    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
-    if stderr.is_empty() {
-        format!("exit status {}", output.status)
-    } else {
-        stderr
-    }
 }

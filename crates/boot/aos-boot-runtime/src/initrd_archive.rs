@@ -222,7 +222,7 @@ fn parse_registration(bytes: &[u8]) -> Result<BTreeSet<PathBuf>> {
         const BASE32: &[u8] = b"0123456789abcdfghijklmnpqrsvwxyz";
         ensure!(
             (encoded.len() == 52 && encoded.bytes().all(|byte| BASE32.contains(&byte)))
-                || (encoded.len() == 64 && encoded.bytes().all(|byte| byte.is_ascii_hexdigit())),
+                || aos_boot_media::digest::is_canonical(&encoded.to_ascii_lowercase()),
             "invalid registration NAR hash"
         );
         let size = unsigned_decimal(lines.next().context("registration lacks NAR size")?)?;

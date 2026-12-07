@@ -21,9 +21,7 @@ use serde::Deserialize;
 
 use super::fetcher::StaticNetwork;
 
-// ---------------------------------------------------------------------------
 // OpenStack network_data.json
-// ---------------------------------------------------------------------------
 
 #[derive(Debug, Deserialize)]
 struct OpenStackNetworkData {
@@ -160,9 +158,7 @@ pub(super) fn netmask_to_prefix(mask: &str) -> u32 {
         .max(if mask.contains('.') { 0 } else { 32 })
 }
 
-// ---------------------------------------------------------------------------
 // NoCloud netplan network-config
-// ---------------------------------------------------------------------------
 
 /// Parse a NoCloud netplan `network-config` (v1/v2 YAML) into a
 /// [`StaticNetwork`].

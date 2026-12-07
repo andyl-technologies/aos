@@ -23,12 +23,14 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result, bail, ensure};
 use aos_activation::activation::{Action, Invocation};
+use aos_activation::provider::validate_purpose_action;
 use aos_storage_layout::{
     ArraySpec, FALLBACK_LABEL, OPERATOR_LABEL, PENDING_LABEL,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use crate::PROVISIONING_MARKER_TYPE_GUID as SENTINEL_TYPE_GUID;
 use crate::native_state;
 use crate::process::run_native;
 
@@ -40,7 +42,6 @@ const SCRATCH_ROOT: &str = "/run/aos/storage-provisioning";
 const REPART_DIR: &str = "repart.d";
 const REPART_TARGETS_FILE: &str = "repart-targets";
 const STORAGE_PLAN_FILE: &str = "provisioning-plan.json";
-const SENTINEL_TYPE_GUID: &str = "163bea60-58c7-46e7-b69a-6846a5a688af";
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -167,18 +168,7 @@ struct Input {
 /// unsupported teardown, or failed exact native block-device operations.
 pub fn handle(action: &str, bytes: &[u8]) -> Result<Vec<u8>> {
     let invocation: Invocation = serde_json::from_slice(bytes)?;
-    ensure!(
-        matches!(action, "apply" | "remove" | "observe"),
-        "unsupported provisioning action"
-    );
-    ensure!(
-        action == "observe"
-            || matches!(
-                (action, invocation.action),
-                ("apply", Action::Apply) | ("remove", Action::Remove)
-            ),
-        "action differs from native invocation"
-    );
+    validate_purpose_action(action, invocation.action)?;
     let input: Input = serde_json::from_value(invocation.input.clone())?;
     let desired = Desired {
         request: input.request,

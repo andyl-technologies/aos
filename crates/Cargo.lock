@@ -171,7 +171,6 @@ dependencies = [
  "anyhow",
  "aos-activation",
  "aos-core",
- "rustix",
  "serde",
  "serde_json",
  "tempfile",
@@ -226,6 +225,7 @@ dependencies = [
 name = "aos-activation-kubernetes"
 version = "0.1.0"
 dependencies = [
+ "anyhow",
  "aos-activation",
  "aos-core",
  "aos-fs",
@@ -242,7 +242,6 @@ dependencies = [
  "anyhow",
  "aos-activation",
  "aos-core",
- "rustix",
  "serde",
  "serde_json",
  "tempfile",
@@ -269,6 +268,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "aos-activation",
+ "aos-boot-media",
  "aos-core",
  "aos-fs",
  "aos-module-format",
@@ -286,7 +286,6 @@ dependencies = [
  "anyhow",
  "aos-activation",
  "aos-core",
- "rustix",
  "serde",
  "serde_json",
  "tempfile",
@@ -568,12 +567,12 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "aos-activation",
+ "aos-boot-media",
  "aos-core",
  "base64 0.22.1",
  "rustix",
  "serde",
  "serde_json",
- "sha2 0.10.9",
  "tempfile",
 ]
 

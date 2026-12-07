@@ -597,15 +597,12 @@ fn validate_candidate_metadata(mounted: &Path, candidate: &Value) -> Result<()> 
 fn validate_esp_mount(esp: &Path) -> Result<()> {
     let name = esp.file_name().context("ESP node has no name")?;
     let id = fs::read_to_string(Path::new("/sys/class/block").join(name).join("dev"))?;
-    let mounts = fs::read_to_string("/proc/self/mountinfo")?;
-    let matches = mounts
-        .lines()
-        .filter(|line| line.split_ascii_whitespace().nth(4) == Some("/boot"))
-        .collect::<Vec<_>>();
+    let mounts = aos_boot_media::mountinfo::read_current()?;
+    let matches = aos_boot_media::mountinfo::find_by_mount_point(&mounts, "/boot");
     ensure!(
         matches.len() == 1
-            && matches[0].split_ascii_whitespace().nth(2) == Some(id.trim())
-            && matches[0].contains(" - vfat "),
+            && matches[0].dev_major_minor == id.trim()
+            && matches[0].fs_type == "vfat",
         "boot mount is not the authenticated ESP"
     );
     Ok(())
@@ -814,10 +811,7 @@ fn verify_path(path: &Path, size: u64, digest: &str) -> Result<()> {
 fn digest_hex(value: &str) -> Result<&str> {
     let hex = value.strip_prefix("sha256:").unwrap_or(value);
     ensure!(
-        hex.len() == 64
-            && hex
-                .bytes()
-                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)),
+        aos_boot_media::digest::is_canonical(hex),
         "artifact SHA-256 identity is malformed"
     );
     Ok(hex)

@@ -303,16 +303,16 @@ pub fn validate_observed_instance_facts(facts: &ObservedInstanceFacts) -> Result
 }
 
 fn validate_digest(value: &str, description: &str) -> Result<()> {
-    let Some(hex) = value.strip_prefix("sha256:") else {
-        bail!("{description} must use the sha256 digest prefix");
-    };
-    if hex.len() != 64
-        || !hex
-            .bytes()
-            .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
-    {
-        bail!("{description} must contain 64 lower-case hexadecimal digits");
-    }
+    value
+        .parse::<aos_core::Sha256Digest>()
+        .map_err(|error| match error {
+            aos_core::DigestError::MissingPrefix => {
+                anyhow::anyhow!("{description} must use the sha256 digest prefix")
+            }
+            aos_core::DigestError::InvalidLength { .. } | aos_core::DigestError::InvalidHex => {
+                anyhow::anyhow!("{description} must contain 64 lower-case hexadecimal digits")
+            }
+        })?;
     Ok(())
 }
 

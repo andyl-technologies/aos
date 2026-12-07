@@ -3,6 +3,7 @@
 use crate::{native_state as state, process::run_native};
 use anyhow::{Context as _, Result, bail, ensure};
 use aos_activation::activation::{Action, Invocation};
+use aos_activation::provider::validate_purpose_action;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::BTreeMap;
@@ -32,18 +33,7 @@ struct Claim {
 /// commands, or a process action inconsistent with the retained invocation.
 pub fn handle(action: &str, bytes: &[u8]) -> Result<Vec<u8>> {
     let invocation: Invocation = serde_json::from_slice(bytes)?;
-    ensure!(
-        matches!(action, "apply" | "remove" | "observe"),
-        "unsupported pool action"
-    );
-    ensure!(
-        action == "observe"
-            || matches!(
-                (action, invocation.action),
-                ("apply", Action::Apply) | ("remove", Action::Remove)
-            ),
-        "pool action differs from invocation"
-    );
+    validate_purpose_action(action, invocation.action)?;
     let input: Desired = serde_json::from_value(invocation.input.clone())?;
     validate_pool_name(&input.pool)?;
     validate_properties(&input.properties)?;
@@ -59,14 +49,15 @@ pub fn handle(action: &str, bytes: &[u8]) -> Result<Vec<u8>> {
     }
     let output = match action {
         "apply" => {
-            if let Some(old) = &claim {
-                if old.input.pool != input.pool && is_imported(&old.input.zpool, &old.input.pool)? {
-                    run_success(
-                        &old.input.zpool,
-                        &["export", "--", &old.input.pool],
-                        invocation.effect.timeout_ms,
-                    )?;
-                }
+            if let Some(old) = &claim
+                && old.input.pool != input.pool
+                && is_imported(&old.input.zpool, &old.input.pool)?
+            {
+                run_success(
+                    &old.input.zpool,
+                    &["export", "--", &old.input.pool],
+                    invocation.effect.timeout_ms,
+                )?;
             }
             // A named pre-existing pool is deliberately configurable: import
             // is a lease on existing data, never permission to recreate it.
@@ -100,14 +91,14 @@ pub fn handle(action: &str, bytes: &[u8]) -> Result<Vec<u8>> {
             json!({"pool":input.pool,"resource":invocation.id})
         }
         "remove" => {
-            if let Some(claim) = &claim {
-                if is_imported(&claim.input.zpool, &claim.input.pool)? {
-                    run_success(
-                        &claim.input.zpool,
-                        &["export", "--", &claim.input.pool],
-                        invocation.effect.timeout_ms,
-                    )?;
-                }
+            if let Some(claim) = &claim
+                && is_imported(&claim.input.zpool, &claim.input.pool)?
+            {
+                run_success(
+                    &claim.input.zpool,
+                    &["export", "--", &claim.input.pool],
+                    invocation.effect.timeout_ms,
+                )?;
             }
             state::remove(root, &invocation.id)?;
             json!({})

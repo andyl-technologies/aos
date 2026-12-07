@@ -53,6 +53,13 @@ pub struct ReleasedReference {
     pub reference_json: String,
 }
 
+fn is_valid_commit_hash(value: &str) -> bool {
+    (value.len() == 40 && value.bytes().all(|byte| byte.is_ascii_hexdigit()))
+        || format!("sha256:{}", value.to_ascii_lowercase())
+            .parse::<Sha256Digest>()
+            .is_ok()
+}
+
 impl ReleasedReference {
     /// Checks its exact byte digest, package identity, and native declarations.
     ///
@@ -62,13 +69,7 @@ impl ReleasedReference {
         if Sha256Digest::of_bytes(self.reference_json.as_bytes()) != self.identity.document_sha256 {
             return Err(invalid("native reference digest differs"));
         }
-        if !matches!(self.identity.registry_commit.len(), 40 | 64)
-            || !self
-                .identity
-                .registry_commit
-                .bytes()
-                .all(|byte| byte.is_ascii_hexdigit())
-        {
+        if !is_valid_commit_hash(&self.identity.registry_commit) {
             return Err(invalid("native reference commit identity is invalid"));
         }
         let document = RuntimeDocument::from_json(self.reference_json.as_bytes())?;
@@ -129,11 +130,7 @@ impl NativeReleaseGraph {
     fn validate(&self) -> Result<()> {
         if self.schema != "aos.module.release-graph"
             || self.release.is_empty()
-            || !matches!(self.registry_commit.len(), 40 | 64)
-            || !self
-                .registry_commit
-                .bytes()
-                .all(|byte| byte.is_ascii_hexdigit())
+            || !is_valid_commit_hash(&self.registry_commit)
             || self.platform.is_empty()
         {
             return Err(invalid("invalid native release graph identity"));
