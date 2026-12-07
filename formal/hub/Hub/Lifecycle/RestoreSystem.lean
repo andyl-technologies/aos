@@ -350,22 +350,22 @@ theorem jobs_step {s t : State} (step : Step cfg s t) :
 /-- The data of a run is a run of the data part. -/
 theorem data_reach {s t : State} (run : Star (Step cfg) s t) :
     Star (Reconcile.Step cfg.release) s.data t.data :=
-  star_project (·.data) (fun _ _ step => data_step step) run
+  Refines.star (view := (·.data)) (fun _ _ step => data_step step) run
 
 /-- The lease of a run is a run of the lease. -/
 theorem lease_reach {s t : State} (run : Star (Step cfg) s t) :
     Star (RestoreLease.Step cfg.lease) s.lease t.lease :=
-  star_project (·.lease) (fun _ _ step => lease_step step) run
+  Refines.star (view := (·.lease)) (fun _ _ step => lease_step step) run
 
 /-- The resource of a run is a run of the epoch-fenced resource. -/
 theorem epoch_reach {s t : State} (run : Star (Step cfg) s t) :
     Star (RestoreEpoch.Step RestoreEpoch.references quiet) s.epoch t.epoch :=
-  star_project (·.epoch) (fun _ _ step => epoch_step step) run
+  Refines.star (view := (·.epoch)) (fun _ _ step => epoch_step step) run
 
 /-- The job table of a run is a run of the job table. -/
 theorem jobs_reach {s t : State} (run : Star (Step cfg) s t) :
     Star (RestoreJob.Step cfg.job) s.jobs t.jobs :=
-  star_project (·.jobs) (fun _ _ step => jobs_step step) run
+  Refines.star (view := (·.jobs)) (fun _ _ step => jobs_step step) run
 
 /-! ## What ties the parts together -/
 

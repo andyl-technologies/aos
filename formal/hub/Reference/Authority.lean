@@ -398,7 +398,8 @@ the exact compare-and-swap it asks of storage, as the implementation's
 starts a journal where there is none; `used` is the authority's
 reused-namespace flag. `attach` is `Hub.Authority.Continuation.attach`: it
 continues the journal that is there, keeping its sequence and largest expiry,
-and installs only where there is none and the namespace is unused. For `issue`, `lease` is the lease to sign. `lost`
+and installs only where there is none and the namespace is unused. For `issue`,
+`lease` is the lease to sign. `lost`
 marks a crash after the journal write and before the token is returned: the
 transition still applies and `returned` is false. `crash` shows that a crash
 leaves the journal as it is. `cutoff` reports the journal's admission cutoff

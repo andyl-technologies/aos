@@ -47,13 +47,19 @@ a provider qualified for this.
 
 ## Theorems
 
-* `issued_only_parts`: an issued capability authorizes only an in-time upload of its own part at its own session's staging key.
-* `never_final`, `never_lifecycle`, `other_session`: it authorizes no request at a final key, no create, complete, abort, copy, put, or delete, and nothing at another session's staging key.
+* `issued_only_parts`: an issued capability authorizes only an in-time upload of
+  its own part at its own session's staging key.
+* `never_final`, `never_lifecycle`, `other_session`: it authorizes no request at
+  a final key, no create, complete, abort, copy, put, or delete, and nothing at
+  another session's staging key.
 * `issued_ends_with_admission`: it is refused at or after the admission's expiry.
 * `verify_iff`: verification succeeds exactly when the closed object is the admitted content.
-* `late_part_caught`: a part that differs from the admitted content when staging closes fails verification.
-* `closed_frozen`, `verified_then_copied`: at a qualified provider nothing changes a closed object, so the bytes copied are the bytes verified.
-* `unqualified_corrupts`: at an unqualified provider a late part changes the object after it was verified.
+* `late_part_caught`: a part that differs from the admitted content when staging
+  closes fails verification.
+* `closed_frozen`, `verified_then_copied`: at a qualified provider nothing
+  changes a closed object, so the bytes copied are the bytes verified.
+* `unqualified_corrupts`: at an unqualified provider a late part changes the
+  object after it was verified.
 -/
 
 namespace Hub.Upload.Staging

@@ -413,7 +413,8 @@ theorem settle_exact {used : Nat} {ledger : List Charge} (exact : used = charged
 /-- Rewriting rows without changing which are active, or their sizes, keeps
 the reservation total. -/
 theorem reservedOf_map {f : Ticket → Ticket} (same : ∀ t, (f t).active = t.active ∧
-    (f t).size = t.size) (tickets : List Ticket) : reservedOf (tickets.map f) = reservedOf tickets := by
+    (f t).size = t.size) (tickets :
+    List Ticket) : reservedOf (tickets.map f) = reservedOf tickets := by
   simp only [reservedOf, List.map_map]
   congr 1
   refine List.map_congr_left fun t _ => ?_

@@ -71,18 +71,23 @@ and cannot make a wrong transition succeed.
 ## Theorems
 
 * `visited_within`: every candidate in the ring is inspected within a bounded number of sweeps.
-* `fromStart_misses`: a sweep that restarts from the first candidate never inspects a position at or beyond the budget.
+* `fromStart_misses`: a sweep that restarts from the first candidate never
+  inspects a position at or beyond the budget.
 * `ring_perm_length`: the ring holds every candidate exactly as often as the list does.
-* `check_iff`, `run_reaches`: the executable check accepts exactly the allowed steps, and a replay takes only steps of the reaper.
+* `check_iff`, `run_reaches`: the executable check accepts exactly the allowed
+  steps, and a replay takes only steps of the reaper.
 * `apply_row`: the row a step addressed is that row after its transition.
 * `claim_one_winner`: of two replicas claiming one session from the same reading, one is refused.
-* `stale_claim_refused`: a claim prepared before any other accepted transition of the row is refused.
+* `stale_claim_refused`: a claim prepared before any other accepted transition
+  of the row is refused.
 * `claim_holds_slot`: a claim releases nothing.
 * `promoting_not_claimed`, `unknown_not_claimed`: sessions the reaper must leave alone.
-* `finalize_needs_evidence`: phase two needs the staging disposition settled and the reservation released.
+* `finalize_needs_evidence`: phase two needs the staging disposition settled and
+  the reservation released.
 * `Wf.init`, `Wf.step`: every row the reaper touches keeps its accounting tied to its phase.
 * `cleanupTiming_valid`: the cleanup job's constants are valid.
-* `cleanup_reclaim_fences`, `cleanup_recorded_once`, `cleanup_can_exit`: the cleanup job inherits the durable job's fence, its single result, and its exit.
+* `cleanup_reclaim_fences`, `cleanup_recorded_once`, `cleanup_can_exit`: the
+  cleanup job inherits the durable job's fence, its single result, and its exit.
 -/
 
 namespace Hub.Upload.Reaper

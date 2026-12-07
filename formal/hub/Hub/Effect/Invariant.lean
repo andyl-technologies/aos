@@ -28,23 +28,33 @@ no other key is needed.
 ## Theorems
 
 * `Inv.init`, `Inv.step`, `Inv.reach`: the invariant holds in every reachable state.
-* `Inv.begin_`, `Inv.dispatch`, `Inv.land`, `Inv.drop`, `Inv.advance`, `Inv.crash`, `Inv.receipts`, `Inv.database`: each kind of step keeps the invariant.
-* `Inv.record_some`, `Inv.record_none`, `Inv.settle`: recording an outcome keeps the invariant; recording "not performed" is where the platform bound is used.
+* `Inv.begin_`, `Inv.dispatch`, `Inv.land`, `Inv.drop`, `Inv.advance`,
+  `Inv.crash`, `Inv.receipts`, `Inv.database`: each kind of step keeps the
+  invariant.
+* `Inv.record_some`, `Inv.record_none`, `Inv.settle`: recording an outcome keeps
+  the invariant; recording "not performed" is where the platform bound is used.
 * `Inv.idle`: with no intent pending there is no unrecorded effect.
-* `Inv.observe_none`, `Inv.observe_some`: what reading the object shows before and after the request takes effect.
+* `Inv.observe_none`, `Inv.observe_some`: what reading the object shows before
+  and after the request takes effect.
 * `past_bound`: a request whose settlement wait has passed is past the platform bound.
 * `State.record_pending`: recording an outcome clears the pending intent.
-* `land_only_pending`: a request that can still take effect belongs to the pending intent, whose effect has not happened yet.
+* `land_only_pending`: a request that can still take effect belongs to the
+  pending intent, whose effect has not happened yet.
 * `one_at_a_time`: two requests that can both still take effect are the same request.
 * `quiet_without_intent`: with no intent pending, no request in flight can ever land.
-* `settle_sound`: after a settlement no request in flight can land, so nothing can overtake the next operation.
+* `settle_sound`: after a settlement no request in flight can land, so nothing
+  can overtake the next operation.
 * `settle_reads_truth`: what a settlement reads is exactly whether the request took effect.
-* `changes_counted`: the incarnation equals the provider's visible changes, less the one unrecorded change of a pending intent.
-* `settled_matches_provider`: with no intent pending, the provider holds an object exactly when the guard's record says so.
+* `changes_counted`: the incarnation equals the provider's visible changes, less
+  the one unrecorded change of a pending intent.
+* `settled_matches_provider`: with no intent pending, the provider holds an
+  object exactly when the guard's record says so.
 * `delete_removes_reviewed`: a deletion that lands removes the incarnation it reviewed and no other.
 * `receipt_incarnation_issued`: no receipt names an incarnation beyond the counter.
-* `fence_ends`: from every state, the pending intent can be cleared by clock advance and settlement alone.
-* `fence_ends_quiet`: from every reachable state, the key can reach a state with no intent and no request that can land.
+* `fence_ends`: from every state, the pending intent can be cleared by clock
+  advance and settlement alone.
+* `fence_ends_quiet`: from every reachable state, the key can reach a state with
+  no intent and no request that can land.
 -/
 
 namespace Hub.Effect

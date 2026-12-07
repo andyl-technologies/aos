@@ -35,12 +35,17 @@ explains why that is safe for the key and what the restore cannot do.
 * `sound_is_protocol`: under the sound rules, the weakened relation is the protocol.
 * `sound_star`: a run under the sound rules is a run of the protocol.
 * `runIn_star`: a list of events accepted under a rule set is a run under it.
-* `unbounded_latency_overwrites`: without the platform bound, a settled PUT lands later and overwrites its successor.
-* `early_settle_deletes_successor`: settling from a HEAD before the wait lets the old DELETE remove the next upload.
+* `unbounded_latency_overwrites`: without the platform bound, a settled PUT
+  lands later and overwrites its successor.
+* `early_settle_deletes_successor`: settling from a HEAD before the wait lets
+  the old DELETE remove the next upload.
 * `fence_expiry_overwrites`: clearing the fence on expiry lets the old PUT overwrite its successor.
-* `fence_expiry_forgets`: clearing the fence on expiry without reading the provider leaves an object with no incarnation.
-* `early_retire_repeats`: retiring a receipt before the caller is done sends the operation to the provider twice.
-* `restore_repeats_retired`: in the real protocol, a restore lets a retired operation run again as a new, guarded operation.
+* `fence_expiry_forgets`: clearing the fence on expiry without reading the
+  provider leaves an object with no incarnation.
+* `early_retire_repeats`: retiring a receipt before the caller is done sends the
+  operation to the provider twice.
+* `restore_repeats_retired`: in the real protocol, a restore lets a retired
+  operation run again as a new, guarded operation.
 -/
 
 namespace Hub.Effect

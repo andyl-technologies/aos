@@ -327,7 +327,8 @@ def digits4 (a b c d : Nat) : Option Nat :=
   else none
 
 /-- A two-digit field reads back. -/
-theorem digits2_spec {n : Nat} (bound : n < 100) : digits2 (48 + n / 10) (48 + n % 10) = some n := by
+theorem digits2_spec {n : Nat} (bound : n < 100) :
+    digits2 (48 + n / 10) (48 + n % 10) = some n := by
   have first : isDigit (48 + n / 10) = true := by
     simp only [isDigit, Bool.and_eq_true, decide_eq_true_eq]; omega
   have second : isDigit (48 + n % 10) = true := by

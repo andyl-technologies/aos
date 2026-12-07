@@ -32,12 +32,18 @@ relate those models to the guard and to the staging object used here.
 
 * `reach_key`: at every key, the product reaches only states of the protocol.
 * `canReach_key`: an exit of the protocol at one key is an exit of the product.
-* `committed_holds_admitted`: at every key, a committed session's final key holds the admitted bytes at the incarnation its row names.
-* `outcomes_exclusive`: at every key, a row on the abort side was never answered as stored and a stored promotion's row is `promoting` or `committed`.
-* `landing_needs_token`: at every key, a request that can still take effect belongs to a promotion with a recorded token for the admitted bytes.
-* `aborted_leaves_nothing`: at every key, an aborted session holds no quota, no slot, and no reservation, and its staging object is removed or on record as a leak.
+* `committed_holds_admitted`: at every key, a committed session's final key
+  holds the admitted bytes at the incarnation its row names.
+* `outcomes_exclusive`: at every key, a row on the abort side was never answered
+  as stored and a stored promotion's row is `promoting` or `committed`.
+* `landing_needs_token`: at every key, a request that can still take effect
+  belongs to a promotion with a recorded token for the admitted bytes.
+* `aborted_leaves_nothing`: at every key, an aborted session holds no quota, no
+  slot, and no reservation, and its staging object is removed or on record as a
+  leak.
 * `session_can_finish`: every admitted session at every key can end.
-* `later_session_can_reserve`: at every key, an admitted session whose book is open can come to hold the reservation.
+* `later_session_can_reserve`: at every key, an admitted session whose book is
+  open can come to hold the reservation.
 -/
 
 namespace Hub.Upload.Keys

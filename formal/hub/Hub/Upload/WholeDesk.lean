@@ -25,10 +25,12 @@ Who may write a key, and that books only move forwards, is
 
 ## Theorems
 
-* `strict_begin`, `strict_finish`, `strict_restore`: what the reservation and the closing rule require of a guard step.
+* `strict_begin`, `strict_finish`, `strict_restore`: what the reservation and
+  the closing rule require of a guard step.
 * `Core.init`, `Core.step`: the guard facts hold initially and after every step.
 * `Core.frame`: a step that touches no guard storage keeps them.
-* `Core.guardStep`, `Core.closeBook`: a guard step under the closing rule, and the closing of a book, keep them.
+* `Core.guardStep`, `Core.closeBook`: a guard step under the closing rule, and
+  the closing of a book, keep them.
 * `Core.final_holds`: whatever a book records at the final key, the bytes hold at that incarnation.
 -/
 

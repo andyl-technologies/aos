@@ -60,27 +60,35 @@ error to retry.
 ## Theorems
 
 * `Descending.filter`: keeping any subset of a descending list keeps its order.
-* `Ledger.prune_head`, `Ledger.prune_generation`, `Ledger.prune_retired`: pruning keeps the head, its generation, and whether it is retired.
-* `Ledger.prune_find_kept`, `Ledger.prune_find_pruned`: a kept generation's receipt is still found; a pruned generation's is not.
+* `Ledger.prune_head`, `Ledger.prune_generation`, `Ledger.prune_retired`:
+  pruning keeps the head, its generation, and whether it is retired.
+* `Ledger.prune_find_kept`, `Ledger.prune_find_pruned`: a kept generation's
+  receipt is still found; a pruned generation's is not.
 * `Ledger.prune_inv`: pruning preserves the ledger's invariant.
 * `Ledger.prune_judge_kept`: a request at a kept generation is judged exactly as before.
 * `Ledger.pruned_generation_refused`: a request at a pruned generation is refused.
 * `Ledger.prune_records_same`: a pruned ledger records a request exactly when the unpruned one does.
 * `Ledger.prune_never_records_older`: a pruned ledger records only above its head.
 * `Ledger.unrecorded_changes_nothing`: a request that is not recorded changes nothing.
-* `Ledger.prune_apply`: a request applied to a pruned ledger gives the pruned result of applying it to the unpruned one.
+* `Ledger.prune_apply`: a request applied to a pruned ledger gives the pruned
+  result of applying it to the unpruned one.
 * `Ledger.prune_keeps_reservations`: pruning removes no reservation.
 * `Ledger.prune_all_leaves_head`: pruning up to the head leaves exactly one receipt.
-* `Admission.prune_head`, `Admission.prune_desired`, `Admission.prune_retired`: pruning keeps the head row.
+* `Admission.prune_head`, `Admission.prune_desired`, `Admission.prune_retired`:
+  pruning keeps the head row.
 * `Admission.prune_allowed`: every transaction is allowed after pruning exactly when it was before.
 * `Admission.prune_usable`: pruning does not change whether admission is usable.
 * `Admission.prune_inv`: pruning preserves the database's invariant.
-* `Admission.prune_all_leaves_head`: pruning up to the acknowledged head leaves exactly one revision.
+* `Admission.prune_all_leaves_head`: pruning up to the acknowledged head leaves
+  exactly one revision.
 * `Admission.unacknowledged_not_prunable`: nothing is pruned while the head is unacknowledged.
 * `pruneGuards_backed`: every guard of both prune operations is backed.
-* `Ledger.prune_receipts`, `Admission.prune_revisions`: pruning keeps the records in order with the same first one.
-* `Ledger.judge_congr`: two ledgers that agree on the head, the reservations, and the receipt at a request's generation judge it alike.
-* `Ledger.recorded_is_kept`: a request the unpruned ledger records is above the head, so above every permitted pruning bound.
+* `Ledger.prune_receipts`, `Admission.prune_revisions`: pruning keeps the
+  records in order with the same first one.
+* `Ledger.judge_congr`: two ledgers that agree on the head, the reservations,
+  and the receipt at a request's generation judge it alike.
+* `Ledger.recorded_is_kept`: a request the unpruned ledger records is above the
+  head, so above every permitted pruning bound.
 -/
 
 namespace Hub.Authority

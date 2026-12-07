@@ -70,16 +70,23 @@ the adapter replaces the journal only if it still equals `Transition.expected`
 ## Theorems
 
 * `Lease.timely_live`: a lease that passes the time test has not expired at the true instant.
-* `preparePublication_ok_iff`, `prepareDeniedGap_ok_iff`, `prepareIssue_ok_iff`: each function accepts exactly its stated guard and returns the stated transition.
-* `publicationRefusal_none_iff`, `gapRefusal_none_iff`, `issueRefusal_none_iff`: no refusal reason applies exactly when the guard holds.
+* `preparePublication_ok_iff`, `prepareDeniedGap_ok_iff`, `prepareIssue_ok_iff`:
+  each function accepts exactly its stated guard and returns the stated
+  transition.
+* `publicationRefusal_none_iff`, `gapRefusal_none_iff`, `issueRefusal_none_iff`:
+  no refusal reason applies exactly when the guard holds.
 * `run_cases`: what an accepted command is: the guard that held and the outcome.
 * `run_expected`: every transition expects exactly the journal it was prepared from.
 * `run_monotone`: no transition lowers the generation, sequence, largest expiry, or clock floor.
-* `control_keeps_history`: a publication or denial changes neither the sequence nor the largest expiry, so not the cutoff.
-* `issue_spec`: an issued lease names the journal's epoch, carries the next sequence, expires within the lifetime and the evidence, is counted in the largest expiry, and is not yet expired.
+* `control_keeps_history`: a publication or denial changes neither the sequence
+  nor the largest expiry, so not the cutoff.
+* `issue_spec`: an issued lease names the journal's epoch, carries the next
+  sequence, expires within the lifetime and the evidence, is counted in the
+  largest expiry, and is not yet expired.
 * `issue_needs_admitted`: nothing is issued unless the journal is admitted at the named head.
 * `denied_refuses_issue`: a blocked or retired journal issues nothing.
-* `readmit_needs_denial_and_cutoff`: an admission is accepted only from a blocked journal whose cutoff has been reached.
+* `readmit_needs_denial_and_cutoff`: an admission is accepted only from a
+  blocked journal whose cutoff has been reached.
 * `retired_terminal`: a retired journal accepts no command.
 * `installInto_keeps_existing`: installation never replaces an existing journal.
 * `install_refuses_used`: an empty journal is never installed for a used namespace.

@@ -55,25 +55,32 @@ by one actor at a time (`guards`).
 
 ## Theorems
 
-* `validate_ok_iff`, `observeDenial_ok_iff`: each function accepts exactly its stated guard and returns the stated floor.
-* `validRefusal_none_iff`, `denialRefusal_none_iff`: no refusal reason applies exactly when the guard holds.
+* `validate_ok_iff`, `observeDenial_ok_iff`: each function accepts exactly its
+  stated guard and returns the stated floor.
+* `validRefusal_none_iff`, `denialRefusal_none_iff`: no refusal reason applies
+  exactly when the guard holds.
 * `step_sound`: an accepted step is a step at the key.
 * `validate_timely`: an accepted lease is timely at the reading.
-* `validate_raises`: an accepted lease raises the floor to its generation and never lowers the sequence or the clock floor.
+* `validate_raises`: an accepted lease raises the floor to its generation and
+  never lowers the sequence or the clock floor.
 * `older_generation_refused`: a lease below the floor's generation is refused.
 * `fork_refused`: a lease at the floor's generation with another decision is refused.
 * `denied_epoch_refused`: a lease at a generation the floor saw denied is refused.
 * `stale_sequence_refused`: a newer generation whose sequence does not advance is refused.
 * `retired_admits_nothing`: a retired floor accepts no lease.
-* `denial_raises_floor`: an observed denial refuses every lease of its generation or older, from then on.
+* `denial_raises_floor`: an observed denial refuses every lease of its
+  generation or older, from then on.
 * `denial_monotone`: an observed denial never lowers the floor.
 * `Inv.init`, `Inv.step`, `Inv.reach`: the key's invariant holds in every reachable state.
 * `older_never_follows_newer`: the epochs of the work a key admits never decrease.
-* `admit_not_below_history`: a lease is admitted only at or above every epoch the key has admitted work under.
+* `admit_not_below_history`: a lease is admitted only at or above every epoch
+  the key has admitted work under.
 * `floor_never_lowers`: no step lowers the floor's generation.
-* `floorless_accepts_older_epoch`: a guard that forgets its floor admits an older epoch after a newer one.
+* `floorless_accepts_older_epoch`: a guard that forgets its floor admits an
+  older epoch after a newer one.
 * `durable_floor_refuses_older_epoch`: the same requests against a durable floor.
-* `lease_alone_never_deletes`: an admitted deletion still satisfied the key guard's own deletion rule.
+* `lease_alone_never_deletes`: an admitted deletion still satisfied the key
+  guard's own deletion rule.
 * `pending_blocks_every_lease`: no lease admits work at a key with a pending intent.
 * `lease_never_settles`: admitting work leaves the key with a pending intent; a lease clears none.
 * `guards_backed`: every guard is backed.

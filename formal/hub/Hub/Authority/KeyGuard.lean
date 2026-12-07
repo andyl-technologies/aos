@@ -55,20 +55,27 @@ storage and are written together by one actor at a time
 
 * `check_iff`: the executable check accepts exactly the allowed steps.
 * `step_sound`: an accepted step is a step at the key.
-* `effect_step`, `verifier_step`: every step is a step of the key's guard, of the floor, of both, or of neither.
+* `effect_step`, `verifier_step`: every step is a step of the key's guard, of
+  the floor, of both, or of neither.
 * `pending_kept`: no guard step but a begin creates a pending intent.
 * `pending_cleared_only`: only acknowledgement and settlement clear a pending intent.
 * `Inv.init`, `Inv.step`, `Inv.reach`: the invariant holds in every reachable state.
 * `intent_needs_lease`: an intent appears at a key only by a begin that validated a lease.
-* `flight_under_validated_lease`: a request that can still take effect belongs to an intent begun under a validated lease.
-* `settle_only_by_guard`: a pending intent is cleared only by the guard's acknowledgement or settlement.
+* `flight_under_validated_lease`: a request that can still take effect belongs
+  to an intent begun under a validated lease.
+* `settle_only_by_guard`: a pending intent is cleared only by the guard's
+  acknowledgement or settlement.
 * `pending_blocks_every_lease`: no lease begins work at a key with a pending intent.
-* `delete_needs_reviewed_incarnation`: a deletion begins only against the reviewed, current incarnation.
+* `delete_needs_reviewed_incarnation`: a deletion begins only against the
+  reviewed, current incarnation.
 * `mutations_never_interleave`: the epochs of the requests that take effect at a key never decrease.
-* `mutation_under_validated_epoch`: every request that took effect did so under an epoch the floor validated.
-* `floorless_mutations_interleave`: a guard that forgets its floor lets an older epoch write after a newer one.
+* `mutation_under_validated_epoch`: every request that took effect did so under
+  an epoch the floor validated.
+* `floorless_mutations_interleave`: a guard that forgets its floor lets an older
+  epoch write after a newer one.
 * `durable_floor_refuses_interleaving`: the same requests against a durable floor.
-* `record_clears`, `land_keeps_pending`: recording an outcome clears the pending intent; a landing request leaves it.
+* `record_clears`, `land_keeps_pending`: recording an outcome clears the pending
+  intent; a landing request leaves it.
 -/
 
 namespace Hub.Authority.KeyGuard
@@ -229,7 +236,8 @@ theorem step_sound (cfg : Hub.Effect.Timing) (tm : Timing) (durable : Bool) (s :
 /-- Every step at the key leaves the mutation guard alone or is one step of
 `Hub.Effect`. -/
 theorem effect_step {cfg : Hub.Effect.Timing} {tm : Timing} {durable : Bool} {s t : State}
-    (h : Step cfg tm durable s t) : t.effect = s.effect ∨ Hub.Effect.Step cfg s.effect t.effect := by
+    (h : Step cfg tm durable s t) :
+    t.effect = s.effect ∨ Hub.Effect.Step cfg s.effect t.effect := by
   obtain ⟨e, allowed, rfl⟩ := h
   cases e with
   | «begin» expected l r id kind => exact .inr ⟨.begin id kind, allowed.2, rfl⟩

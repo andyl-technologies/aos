@@ -35,9 +35,15 @@ does not touch the session at all.
 * `Local.init`: a session nobody admitted satisfies it.
 * `Local.admit`, `Local.row`: admission and every row transition keep it.
 * `Local.upload`, `Local.closeLand`, `Local.cleanLand`: every change of the staging object keeps it.
-* `Local.freezeJ`, `Local.closeBegin`, `Local.closeDrop`, `Local.closeFinish`, `Local.closeGiveUp`, `Local.verify`, `Local.retainAbortJ`, `Local.cleanBegin`, `Local.cleanDrop`, `Local.cleanFinish`, `Local.cleanGiveUp`, `Local.recordLeak`, `Local.markSettled`, `Local.deleteJournal`: every journal step keeps it.
-* `Local.verified_closed`: a session that is verified and not winding down has a closed staging object with exactly the admitted bytes.
-* `Local.disposed_accounted`: a disposed staging object is gone or recorded as a leak, and no removal is outstanding.
+* `Local.freezeJ`, `Local.closeBegin`, `Local.closeDrop`, `Local.closeFinish`,
+  `Local.closeGiveUp`, `Local.verify`, `Local.retainAbortJ`, `Local.cleanBegin`,
+  `Local.cleanDrop`, `Local.cleanFinish`, `Local.cleanGiveUp`,
+  `Local.recordLeak`, `Local.markSettled`, `Local.deleteJournal`: every journal
+  step keeps it.
+* `Local.verified_closed`: a session that is verified and not winding down has a
+  closed staging object with exactly the admitted bytes.
+* `Local.disposed_accounted`: a disposed staging object is gone or recorded as a
+  leak, and no removal is outstanding.
 * `Local.sat_none`, `Local.sat_some`: what a row test says of a session with and without a row.
 * `Local.winding_of_cleanable`: a session whose staging may be removed is winding down.
 -/

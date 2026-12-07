@@ -26,7 +26,8 @@ the other's requests as outside writers, which is the unserialized case of
 
 * `System.other_key_untouched`: a step at one key changes no other key's state.
 * `System.other_key_unblocked`: a step at one key changes nothing about what any other key may do.
-* `System.put_same`, `System.put_put`: moving a key to its own state changes nothing, and a second move replaces the first.
+* `System.put_same`, `System.put_put`: moving a key to its own state changes
+  nothing, and a second move replaces the first.
 * `System.inv_reach`: every key of a reachable system satisfies the invariant.
 * `System.lift`: a run of one key is a run of the system that touches only that key.
 * `System.fence_ends`: every key can clear its pending intent while every other key stays as it is.

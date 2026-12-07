@@ -109,7 +109,8 @@ since finished, and `barred` is what makes that harmless.
 
 * `Config.standard_valid`: the deployed constants are valid.
 * `Sess.sat_iff`: a row predicate holds of a session exactly when it has a row satisfying it.
-* `promoteOp_injective`, `promoteOp_even`: distinct sessions have distinct promotion operations, none of them a legacy operation.
+* `promoteOp_injective`, `promoteOp_even`: distinct sessions have distinct
+  promotion operations, none of them a legacy operation.
 * `check_iff`: the executable check accepts exactly the allowed steps.
 * `run_reaches`: a replay takes only steps of the protocol.
 * `evidenceGuards_backed`: every cross-store condition is backed.

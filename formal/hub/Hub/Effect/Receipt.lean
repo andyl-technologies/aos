@@ -41,14 +41,17 @@ happens to the SQL database, the credentials, or the bindings.
 
 ## Theorems
 
-* `receipt_answers_retry`: while a receipt is held, its operation cannot begin again and its retry is answered.
+* `receipt_answers_retry`: while a receipt is held, its operation cannot begin
+  again and its retry is answered.
 * `State.land_kept`: a request taking effect changes nothing the guard or a caller has recorded.
 * `Once.init`, `Once.same`, `Once.record`, `Once.step`: the bookkeeping behind `dispatched_once`.
 * `State.record_counters`: recording an outcome never lowers a counter.
 * `dispatched_once`: without a database restore, every operation is dispatched at most once.
-* `counters_monotone`, `counters_never_fall`: the incarnation and the attempt counter never decrease.
+* `counters_monotone`, `counters_never_fall`: the incarnation and the attempt
+  counter never decrease.
 * `retire_keeps_guard`: retiring a receipt changes nothing but the receipts.
-* `stale_delete_refused`: a deletion naming an incarnation the counter has passed can never begin again.
+* `stale_delete_refused`: a deletion naming an incarnation the counter has
+  passed can never begin again.
 -/
 
 namespace Hub.Effect

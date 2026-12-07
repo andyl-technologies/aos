@@ -53,14 +53,18 @@ session (`Named`), and a reissue leaves it as it is.
 
 * `tri_gap`, `bodyCode_injective`: the coding of bytes is injective.
 * `issued_grows`: no step withdraws a signature.
-* `Signed.init`, `Signed.step`, `Signed.reach`: a `promoting` row, live or in a backup, has a signed token for its bytes.
-* `code_bne`, `bookView_gaveUp`, `bookView_doneWithout`: an injective coding carries the book's evidence across.
+* `Signed.init`, `Signed.step`, `Signed.reach`: a `promoting` row, live or in a
+  backup, has a signed token for its bytes.
+* `code_bne`, `bookView_gaveUp`, `bookView_doneWithout`: an injective coding
+  carries the book's evidence across.
 * `named_keep`, `named_permit`: how the signed bodies of a session change.
 * `guard_view`: a guard step is `promote`, `land`, `fail`, or nothing, at each session of its key.
-* `restore_refines`: every step of the whole is a step of the restore model or nothing, at each session.
+* `restore_refines`: every step of the whole is a step of the restore model or
+  nothing, at each session.
 * `reach_restore`: every reachable state projects onto a reachable state of the restore model.
 * `restore_inv`: the restore model's invariant holds of every projection.
-* `reconciler_converges`: at every session, the restore model's reconciler brings the projection to rest.
+* `reconciler_converges`: at every session, the restore model's reconciler
+  brings the projection to rest.
 -/
 
 namespace Hub.Upload.Whole

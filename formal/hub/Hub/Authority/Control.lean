@@ -75,7 +75,8 @@ true at the write.
 * `check_iff`: the executable check accepts exactly the allowed steps.
 * `step_sound`: an accepted step is a step of the system.
 * `recordLedger_cases`: a ledger request either changes nothing or records one receipt and its mark.
-* `issuer_step`, `issuer_run`: every step of the system is a step of the issuer, its leases, and the guards, or leaves them alone.
+* `issuer_step`, `issuer_run`: every step of the system is a step of the issuer,
+  its leases, and the guards, or leaves them alone.
 * `witnessed_strict`: what a fresh watermark is under the specified rules.
 * `guards_backed`: every cross-store guard is backed.
 -/

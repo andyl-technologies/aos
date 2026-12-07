@@ -47,17 +47,20 @@ cutoff, reopening, retirement) clears a key's pending intent
 * `apply_command`: what an accepted command does to the state.
 * `publish_step`: a publication the journal accepts is a step of the system.
 * `reach_denied`: unless retired, the journal can be denied with any denying decision.
-* `reach_blocked`, `reach_admitted`, `reach_issued`: the three legs of every exit, with what each preserves.
+* `reach_blocked`, `reach_admitted`, `reach_issued`: the three legs of every
+  exit, with what each preserves.
 * `can_block`: an authority that is not retired can always be blocked.
 * `can_retire`: an authority that is not retired can always be retired.
 * `can_reopen`: a blocked authority can always be admitted again after its cutoff.
 * `issuance_never_deadlocks`: unless retired, a new lease can always be issued and returned.
-* `World.lift_authority`, `World.lift_keys`: runs of the authority and of the keys are runs of the world.
+* `World.lift_authority`, `World.lift_keys`: runs of the authority and of the
+  keys are runs of the world.
 * `step_moves_one_side`: a step of the world moves the authority or one key, never both.
 * `authority_step_keeps_keys`: a step that changes the journal changes no key's guard.
 * `unknown_key_blocks_no_other_key`: a key's state does not change what any other key may do.
 * `issuance_despite_unknown_keys`: a new lease can be issued while every key stays exactly as it is.
-* `key_fence_ends`: any key can clear its pending intent while the authority and every other key stay as they are.
+* `key_fence_ends`: any key can clear its pending intent while the authority and
+  every other key stay as they are.
 -/
 
 namespace Hub.Authority.Exits

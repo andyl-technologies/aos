@@ -53,7 +53,8 @@ strict rule refusing the same step.
 * `begin_needs_issued_lease`: the key begins work only under a lease the issuer returned.
 * `key_dispatch_before_cutoff`: the key's guard dispatches only before the cutoff.
 * `key_epochs_recorded`: every epoch the key admitted work under was recorded by the ledger.
-* `key_mutations_recorded`: every epoch whose request took effect at the key was recorded by the ledger.
+* `key_mutations_recorded`: every epoch whose request took effect at the key was
+  recorded by the ledger.
 * `key_mutations_never_interleave`: epochs' visible mutations never interleave at the key.
 * `both_ok`: the joint check accepts exactly when each side does.
 -/
@@ -255,7 +256,8 @@ theorem control_step {cfg : Hub.Effect.Timing} {tm : Timing} {rules : Rules} {s 
 /-- A run of the system is a run of the control composite: every theorem of
 `Hub.Authority.ControlInvariant` holds of the system. -/
 theorem control_run {cfg : Hub.Effect.Timing} {tm : Timing} {rules : Rules} {s t : State}
-    (run : Star (Step cfg tm rules) s t) : Star (Control.Step tm rules.control) s.control t.control := by
+    (run : Star (Step cfg tm rules) s t) :
+    Star (Control.Step tm rules.control) s.control t.control := by
   induction run with
   | refl => exact .refl _
   | tail _ h ih =>

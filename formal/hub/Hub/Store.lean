@@ -81,25 +81,35 @@ returns the writer's metadata unchanged. HEAD and GET are read-after-write.
 
 * `Object.condition_holds`: an object satisfies the condition that names it.
 * `Condition.holds_upload`: a condition holds only of the upload version it names.
-* `apply_objects`: one request leaves a key's object, removes it, or replaces it with a newly issued upload.
+* `apply_objects`: one request leaves a key's object, removes it, or replaces it
+  with a newly issued upload.
 * `Placement.Fresh.apply`: requests keep every upload version below the next one to be issued.
 * `run_untouched`: requests that do not write a key leave its object as it was.
 * `run_objects`: an object found after a run was there before or was uploaded during the run.
-* `identical_upload_differs`: two uploads of the same bytes agree on digest, size, and tag and differ in upload version.
+* `identical_upload_differs`: two uploads of the same bytes agree on digest,
+  size, and tag and differ in upload version.
 * `getIfMatch_exact`: GET with `If-Match` returns only an object carrying the tag asked for.
 * `conditional_delete_exact`: a conditional delete whose condition fails changes nothing.
-* `conditional_delete_spares_replacement`: a conditional delete naming a reviewed object refuses to delete anything written since, identical bytes included.
-* `read_then_delete_removes_replacement`: read-then-delete removes a replacement written between the two requests.
-* `etag_size_accepts_replacement`: a comparison of tag and size accepts a byte-identical replacement of the reviewed object.
-* `split_delete_serialized`: read, compare, unconditional delete equals a conditional delete when nothing in between writes the key.
-* `split_delete_unserialized`: with a writer in between, the same sequence deletes an object a conditional delete refuses to delete.
+* `conditional_delete_spares_replacement`: a conditional delete naming a
+  reviewed object refuses to delete anything written since, identical bytes
+  included.
+* `read_then_delete_removes_replacement`: read-then-delete removes a replacement
+  written between the two requests.
+* `etag_size_accepts_replacement`: a comparison of tag and size accepts a
+  byte-identical replacement of the reviewed object.
+* `split_delete_serialized`: read, compare, unconditional delete equals a
+  conditional delete when nothing in between writes the key.
+* `split_delete_unserialized`: with a writer in between, the same sequence
+  deletes an object a conditional delete refuses to delete.
 * `probe_accepts_conditional`: a provider with conditional delete passes the probe.
 * `probe_rejects_ignored`: a provider that ignores the condition fails the probe.
 * `probe_rejects_unsupported`: a provider without conditional delete fails the probe.
-* `positiveProbe_accepts_ignored`: a probe without the negative case accepts a provider that ignores the condition.
+* `positiveProbe_accepts_ignored`: a probe without the negative case accepts a
+  provider that ignores the condition.
 * `probe_leaves_keys`: the probe leaves its own key absent and every other key untouched.
 * `listing_shows_settled`: a listing shows a key whose object is older than the lag.
-* `listing_may_omit_fresh`: the empty listing is a valid answer for a placement holding only young objects.
+* `listing_may_omit_fresh`: the empty listing is a valid answer for a placement
+  holding only young objects.
 -/
 
 namespace Hub.Store

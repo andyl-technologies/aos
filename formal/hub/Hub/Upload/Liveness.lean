@@ -43,17 +43,24 @@ book is open can reserve the key. A reservation never outlives its session.
 ## Theorems
 
 * `one`: one allowed step is a run.
-* `sql_allowed`, `sql_row`, `sql_frame`: when a row transition is allowed, and what it changes and leaves alone.
-* `guard_can_idle`: the final key's guard can always clear its pending intent, touching nothing else.
-* `Kept.refl`, `Kept.trans`, `Kept.put`: bookkeeping for runs that leave a session's row and the reservation alone.
-* `dispose_idle`, `dispose_pending`, `can_dispose`: a session that is winding down can always settle its staging disposition.
+* `sql_allowed`, `sql_row`, `sql_frame`: when a row transition is allowed, and
+  what it changes and leaves alone.
+* `guard_can_idle`: the final key's guard can always clear its pending intent,
+  touching nothing else.
+* `Kept.refl`, `Kept.trans`, `Kept.put`: bookkeeping for runs that leave a
+  session's row and the reservation alone.
+* `dispose_idle`, `dispose_pending`, `can_dispose`: a session that is winding
+  down can always settle its staging disposition.
 * `delete_quiet`, `settled_can_delete`: a settled journal can always be deleted.
-* `terminal_can_settle`, `terminal_can_finish`: a terminal session can always settle and delete its journal.
+* `terminal_can_settle`, `terminal_can_finish`: a terminal session can always
+  settle and delete its journal.
 * `aborting_can_abort`: a session in `abort_pending` or `abort_unknown` can always reach `aborted`.
 * `promoting_can_resolve`: a `promoting` session can always reach `committed` or `abort_pending`.
 * `live_can_abort`: an `admitted` or `staged_verified` session can always be aborted.
-* `session_can_finish`, `session_ends_clean`: every admitted session can reach a terminal row with nothing left behind.
-* `holder_can_release`, `key_can_be_freed`, `later_session_can_reserve`: the final key can always be freed and reserved by another session.
+* `session_can_finish`, `session_ends_clean`: every admitted session can reach a
+  terminal row with nothing left behind.
+* `holder_can_release`, `key_can_be_freed`, `later_session_can_reserve`: the
+  final key can always be freed and reserved by another session.
 -/
 
 namespace Hub.Upload

@@ -104,7 +104,8 @@ the deadline its journal already uses for part capabilities.
 
 ## Theorems
 
-* `set1_same`, `set1_other`, `set2_same`, `set2_other`: updating one key, or one session of one key, changes that entry only.
+* `set1_same`, `set1_other`, `set2_same`, `set2_other`: updating one key, or one
+  session of one key, changes that entry only.
 * `inner_iff`: the component checks accept exactly the component guards.
 * `check_iff`: the executable check accepts exactly the allowed steps.
 * `run_reaches`: a replay takes only steps of the protocol.
@@ -821,7 +822,8 @@ def check (su : Setup) (s : State) (e : Event) : Except Refusal Unit :=
     | .ok () => firstFailure (post s e)
 
 /-- The check accepts exactly the allowed steps. -/
-theorem check_iff (su : Setup) (s : State) (e : Event) : check su s e = .ok () ↔ Allowed su s e := by
+theorem check_iff (su : Setup) (s : State) (e : Event) :
+    check su s e = .ok () ↔ Allowed su s e := by
   have before := firstFailure_ok (pre su s e)
   have own := inner_iff su s e
   have after := firstFailure_ok (post s e)

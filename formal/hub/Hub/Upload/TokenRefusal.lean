@@ -29,7 +29,8 @@ promotion has no receipt, and its record is not terminal.
 ## Theorems
 
 * `Free.init`, `Free.step`, `Free.reach`: the two facts hold in every reachable state.
-* `fresh_token_begins`: with the reservation held and no token recorded, the guard's rule accepts the promotion.
+* `fresh_token_begins`: with the reservation held and no token recorded, the
+  guard's rule accepts the promotion.
 * `guard_refusal_unreachable`: no step of a reachable state is refused with `Refusal.guard`.
 -/
 

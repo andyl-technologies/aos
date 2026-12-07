@@ -40,7 +40,8 @@ to rows inside the protocol.
 * `State.put_same`, `State.put_other`: what a session's record is after one session changed.
 * `Inv.init`: the empty state satisfies the invariant.
 * `Inv.put`: changing one session keeps the invariant, given what the change owes.
-* `Inv.journal`, `Inv.admit`, `Inv.sql`: journal and staging steps, admission, and row transitions keep it.
+* `Inv.journal`, `Inv.admit`, `Inv.sql`: journal and staging steps, admission,
+  and row transitions keep it.
 * `Inv.reserve`, `Inv.closeBook`: opening and closing the reservation keep it.
 * `Inv.guardStep`: every guard step keeps it.
 * `Inv.step`, `Inv.star`, `Inv.reach`: the invariant holds in every reachable state.

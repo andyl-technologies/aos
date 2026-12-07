@@ -60,20 +60,26 @@ crashes, has a lease in circulation that the recorded cutoff does not cover.
 ## Theorems
 
 * `Inv.init`, `Inv.step`, `Inv.reach`: the invariant holds in every reachable state.
-* `Inv.journal`, `Inv.opened`, `Inv.prepared`, `Inv.tokens_subset`: the invariant survives a journal that only grows, an admission after the cutoff, a newly prepared lease, and the loss or return of prepared leases.
+* `Inv.journal`, `Inv.opened`, `Inv.prepared`, `Inv.tokens_subset`: the
+  invariant survives a journal that only grows, an admission after the cutoff, a
+  newly prepared lease, and the loss or return of prepared leases.
 * `step_sound`: an accepted step is a step of the system.
 * `dispatch_before_cutoff`: every dispatch happened strictly before the journal's cutoff.
 * `denied_cutoff_fixed`: while the authority is denied, no step moves the cutoff.
-* `bounded_revocation`: while the authority is denied, a dispatch is possible only strictly before the cutoff.
+* `bounded_revocation`: while the authority is denied, a dispatch is possible
+  only strictly before the cutoff.
 * `no_epoch_overlap`: every dispatch of an older epoch precedes the admission of every later epoch.
-* `old_epoch_cannot_validate`: after a later epoch is admitted, no older lease passes a guard's time check.
+* `old_epoch_cannot_validate`: after a later epoch is admitted, no older lease
+  passes a guard's time check.
 * `sequence_never_reused`: two leases with one sequence number are the same lease.
 * `step_history_monotone`: no step lowers the sequence or the largest expiry.
-* `crash_consumes_sequence`: a crash keeps the journal, so a lost token's sequence and expiry stay counted.
+* `crash_consumes_sequence`: a crash keeps the journal, so a lost token's
+  sequence and expiry stay counted.
 * `denial_stops_issuance`: while denied, nothing is issued and no prepared lease is released.
 * `issued_within_journal`: every lease in circulation is counted in the journal.
 * `early_reopen_overlaps`: without the cutoff rule, two epochs overlap.
-* `unpersisted_token_exceeds_cutoff`: without persisting first, a dispatch lands at or after the recorded cutoff.
+* `unpersisted_token_exceeds_cutoff`: without persisting first, a dispatch lands
+  at or after the recorded cutoff.
 -/
 
 namespace Hub.Authority.Revocation

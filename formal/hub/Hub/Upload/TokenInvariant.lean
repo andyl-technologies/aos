@@ -60,22 +60,33 @@ bytes of a session that is aborting.
 
 ## Theorems
 
-* `row_frame`, `guard_frame`: which steps of `Hub.Upload.Complete` change a row, and which the guard.
+* `row_frame`, `guard_frame`: which steps of `Hub.Upload.Complete` change a row,
+  and which the guard.
 * `Bound.init`, `Bound.step`, `Bound.reach`: the invariant holds in every reachable state.
-* `promote_sound`: an accepted token implies the atomic step's conditions: the row is `promoting` and the staged object is closed with the token's bytes.
-* `refines`, `reach_base`: every step of the token protocol is a step, or no step, of `Hub.Upload.Complete`.
+* `promote_sound`: an accepted token implies the atomic step's conditions: the
+  row is `promoting` and the staged object is closed with the token's bytes.
+* `refines`, `reach_base`: every step of the token protocol is a step, or no
+  step, of `Hub.Upload.Complete`.
 * `inv`: the invariant of `Hub.Upload.Complete` holds in every state the token protocol reaches.
-* `forged_refused`, `wrongKey_refused`, `unreserved_refused`, `expired_refused`: a token that fails a check does not promote.
-* `recorded_kept`, `replayed_refused`: a recorded token is never replaced, and no second token is accepted for its session.
+* `forged_refused`, `wrongKey_refused`, `unreserved_refused`, `expired_refused`:
+  a token that fails a check does not promote.
+* `recorded_kept`, `replayed_refused`: a recorded token is never replaced, and
+  no second token is accepted for its session.
 * `promote_binds`: an accepted token names the row's current version and admitted bytes.
 * `abort_side_token_dead`: no token is accepted for a session on the abort side.
-* `rollback_settled_first`: a rollback is accepted only after the guard recorded a token and answered not performed.
+* `rollback_settled_first`: a rollback is accepted only after the guard recorded
+  a token and answered not performed.
 * `promotion_begins_by_token`: a promotion intent appears at the guard only by `promote`.
-* `landing_needs_token`: a request that can still take effect at the final key belongs to an intent whose promotion has a recorded token for the admitted bytes.
-* `committed_holds_admitted`: a committed session's final key holds the admitted bytes, in the token protocol.
+* `landing_needs_token`: a request that can still take effect at the final key
+  belongs to an intent whose promotion has a recorded token for the admitted
+  bytes.
+* `committed_holds_admitted`: a committed session's final key holds the admitted
+  bytes, in the token protocol.
 * `row_guard_agree`: the row, the guard's receipt, and the recorded token never disagree.
-* `forgeable_promotes_unpermitted`: with a forgeable signature, the guard promotes a session that was never permitted and then aborts.
-* `unforgeable_refuses_same_run`: with an unforgeable signature the same run refuses the token and leaves nothing pending.
+* `forgeable_promotes_unpermitted`: with a forgeable signature, the guard
+  promotes a session that was never permitted and then aborts.
+* `unforgeable_refuses_same_run`: with an unforgeable signature the same run
+  refuses the token and leaves nothing pending.
 -/
 
 namespace Hub.Upload.Token

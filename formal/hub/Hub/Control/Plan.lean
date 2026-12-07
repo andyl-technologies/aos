@@ -66,7 +66,8 @@ event of the mutation (`Hub.Control.Outbox`). All of it commits or none of
 it does: one resource of the set that has moved refuses the whole commit
 (`Hub.Control.Version.stale_member_refuses_all`), and of two plans from the
 same versions that share a resource only the first to commit applies
-(`Hub.Control.Plan.racing_plans_one_winner`). Two processes that reserved with the same key and race to commit
+(`Hub.Control.Plan.racing_plans_one_winner`). Two processes that reserved with
+the same key and race to commit
 are serialized by the status comparison: one commits, the other's batch
 affects no row and does nothing. There is no state in which the change has
 happened and the plan does not say so

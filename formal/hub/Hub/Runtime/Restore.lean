@@ -138,7 +138,7 @@ by the restored deployment (`unbound_envelope_replays`).
 
 namespace Hub.Runtime.Restore
 
-open Hub.Lifecycle (StepOf trace)
+open Hub.Lifecycle (trace)
 
 /-- The lifecycle model's restore protocol. -/
 abbrev Base := Hub.Lifecycle.Restore.State

@@ -70,13 +70,18 @@ because every claim is a compare-and-swap on the row (`Hub.Upload.Reaper`).
 ## Theorems
 
 * `arrival_sorts_last`: a session admitted after another became due expires later than it.
-* `erase_index`, `erase_length_le`: removing another element moves a position down or leaves it, and never lengthens a list.
+* `erase_index`, `erase_length_le`: removing another element moves a position
+  down or leaves it, and never lengthens a list.
 * `arrive_within`, `leave_within`: an arrival or a departure of another session keeps the bound.
 * `sweep_progress`: a sweep inspects the session or lowers its bound by one.
-* `inspected_within`: a session with bound `n` is inspected within `n` sweeps of any schedule of arrivals, departures, and sweeps.
-* `due_within`, `every_due_session_inspected`: every due session has the stated bound, so it is inspected within that many sweeps whatever arrives.
+* `inspected_within`: a session with bound `n` is inspected within `n` sweeps of
+  any schedule of arrivals, departures, and sweeps.
+* `due_within`, `every_due_session_inspected`: every due session has the stated
+  bound, so it is inspected within that many sweeps whatever arrives.
 * `position_get`, `bound_within`: the bound the reference executable prints is a bound.
-* `roundRobin_starves`: under the round-robin rule, with arrivals joining the pass in progress, a session behind the cursor is never inspected, for any number of sweeps.
+* `roundRobin_starves`: under the round-robin rule, with arrivals joining the
+  pass in progress, a session behind the cursor is never inspected, for any
+  number of sweeps.
 -/
 
 namespace Hub.Upload.Fairness

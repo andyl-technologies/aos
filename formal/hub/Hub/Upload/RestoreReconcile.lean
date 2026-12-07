@@ -45,12 +45,16 @@ rules of `Hub.Upload.Restore`.
 
 ## Theorems
 
-* `next_progress`: at rest the reconciler has nothing to do; otherwise its step is allowed and lowers the rank.
+* `next_progress`: at rest the reconciler has nothing to do; otherwise its step
+  is allowed and lowers the rank.
 * `reconcile_from`, `reconcile_converges`: from every reachable state the reconciler reaches rest.
-* `rest_agrees`: at rest a committed row and the book agree on the bytes, and an aborted row's bytes were never recorded.
-* `forgotten_released`: a reservation held for a session the database has forgotten can be released, and the row stays absent.
+* `rest_agrees`: at rest a committed row and the book agree on the bytes, and an
+  aborted row's bytes were never recorded.
+* `forgotten_released`: a reservation held for a session the database has
+  forgotten can be released, and the row stays absent.
 * `guards_backed`: every guard is backed.
-* `rowOnly_release_strands_bytes`: releasing on the row's word alone aborts a session whose bytes are at the final key.
+* `rowOnly_release_strands_bytes`: releasing on the row's word alone aborts a
+  session whose bytes are at the final key.
 * `restored_commit_adopted`: the same run under this module's rules ends committed again.
 -/
 

@@ -208,7 +208,8 @@ theorem mem_grown {r : AuditRow} {audit : List AuditRow} (hr : r ∈ audit) (c :
 omit [DecidableEq ω] in
 /-- An event that is not materialized has no delivery row. -/
 theorem Inv.undelivered {s : State ω} (inv : Inv s) {e : Entry} (he : e ∈ s.outbox)
-    (unmaterialized : ∀ at_, e.status ≠ .materialized at_) : ∀ d ∈ s.deliveries, d.event ≠ e.id := by
+    (unmaterialized : ∀ at_, e.status ≠ .materialized at_) :
+    ∀ d ∈ s.deliveries, d.event ≠ e.id := by
   intro d hd same
   obtain ⟨k, hk, kid, at_, done⟩ := inv.delivered d hd
   rw [inv.unique hk he (kid.trans same)] at done

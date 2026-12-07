@@ -45,11 +45,17 @@ proved to project onto it is not built here.
 ## Theorems
 
 * `standing_restore`: a database restore does not change a promotion's standing.
-* `standing_step`: every guard step leaves the standing, begins it, answers it for the same bytes, or retires the receipt.
-* `Tidy.step`: marking a record terminal only for a closed book keeps every terminal mark inside a closed book.
-* `book_step`: under that rule no guard step moves the book except from open to pending by the promotion's `begin`, and from pending to stored or refused for the same bytes.
-* `book_promote`, `book_land`, `book_fail`: those three moves are the book's moves under `promote`, `land`, and `fail` of `Hub.Upload.Restore`.
-* `early_finish_forgets`: marking the record terminal on the row's word lets a stored promotion vanish from the guard.
+* `standing_step`: every guard step leaves the standing, begins it, answers it
+  for the same bytes, or retires the receipt.
+* `Tidy.step`: marking a record terminal only for a closed book keeps every
+  terminal mark inside a closed book.
+* `book_step`: under that rule no guard step moves the book except from open to
+  pending by the promotion's `begin`, and from pending to stored or refused for
+  the same bytes.
+* `book_promote`, `book_land`, `book_fail`: those three moves are the book's
+  moves under `promote`, `land`, and `fail` of `Hub.Upload.Restore`.
+* `early_finish_forgets`: marking the record terminal on the row's word lets a
+  stored promotion vanish from the guard.
 -/
 
 namespace Hub.Upload.RestoreGuard

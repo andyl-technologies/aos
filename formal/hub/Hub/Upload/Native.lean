@@ -48,8 +48,10 @@ holds a fortiori when the two steps cannot be separated.
 * `Native.single`: every step of the protocol is a native transaction.
 * `Runtime.refines`, `Runtime.reach`: both runtimes reach only states of the one protocol.
 * `Runtime.inv`: the invariant holds in every state either runtime reaches.
-* `Runtime.landing_reserved`: in either runtime, the final path is written only by the guard for the reserved, promoting session.
-* `Runtime.session_can_finish`: in either runtime, every admitted session can end with nothing left behind.
+* `Runtime.landing_reserved`: in either runtime, the final path is written only
+  by the guard for the reserved, promoting session.
+* `Runtime.session_can_finish`: in either runtime, every admitted session can
+  end with nothing left behind.
 -/
 
 namespace Hub.Upload
@@ -104,7 +106,8 @@ def Step (cfg : Config) (s t : State) : Prop :=
   ∃ e : Event, AllowedAll cfg s e.steps ∧ t = applyAll cfg s e.steps
 
 /-- Every native transaction is a run of the protocol. -/
-theorem refines {cfg : Config} {s t : State} (h : Step cfg s t) : Star (Hub.Upload.Step cfg) s t := by
+theorem refines {cfg : Config} {s t : State} (h : Step cfg s t) :
+    Star (Hub.Upload.Step cfg) s t := by
   obtain ⟨e, allowed, rfl⟩ := h
   exact runAll_star allowed
 

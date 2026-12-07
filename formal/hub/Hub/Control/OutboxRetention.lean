@@ -113,7 +113,8 @@ feature reopens a terminal delivery (a manual redelivery), which would make
 * `find_spec`: a row found by identity is in the outbox with that identity.
 * `ageOnly_drops_open_delivery`: pruning a materialized event by age alone
   deletes an event whose delivery is still open.
-* `pendingByAge_loses_audit`, `ids_of_map`, `lost_step`, `lost_forever`: pruning a pending event by age
+* `pendingByAge_loses_audit`, `ids_of_map`, `lost_step`, `lost_forever`: pruning
+  a pending event by age
   leaves a committed mutation with no event and no audit record, and no
   later step of any rule ever writes one.
 * `expiringDead_destroys_evidence`: expiring dead letters by age deletes one

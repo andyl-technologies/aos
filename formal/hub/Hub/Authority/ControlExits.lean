@@ -48,22 +48,32 @@ the step (`ordered_refuses_issuer_first`,
 
 ## Theorems
 
-* `issuer_step_lift`: a step of the issuer that applies only recorded decisions is a step of the composite.
+* `issuer_step_lift`: a step of the issuer that applies only recorded decisions
+  is a step of the composite.
 * `gap_accepted`: a journal that is behind accepts a denial that jumps to a later mark.
 * `denial_applies`: when the ledger's head is a denial ahead of the issuer, the issuer can apply it.
 * `admission_applies`: a blocked issuer can apply a recorded admission that is its exact successor.
-* `agreement_reachable`: from every reachable state the ledger and the issuer can be brought to agreement.
+* `agreement_reachable`: from every reachable state the ledger and the issuer
+  can be brought to agreement.
 * `read_watermark`: a reconciler can always obtain a fresh watermark.
-* `acknowledge_reach`, `adopt_reach`: a fresh watermark can be acknowledged, or adopted, when the database's guard allows.
-* `settle_from_agreed`, `settlement_reachable`: from every reachable state all three stores can settle on one acknowledged mark.
+* `acknowledge_reach`, `adopt_reach`: a fresh watermark can be acknowledged, or
+  adopted, when the database's guard allows.
+* `settle_from_agreed`, `settlement_reachable`: from every reachable state all
+  three stores can settle on one acknowledged mark.
 * `denial_completes`: from a settled state a denial can be carried through all three stores.
-* `admission_completes`: from a settled, blocked state an admission can be carried through all three stores and ends usable.
-* `reclaim_reachable`: from every reachable state every superseded receipt and revision can be pruned.
-* `issuer_first_forks`, `ordered_refuses_issuer_first`: the counterexample to an issuer that writes first, and the rule refusing it.
-* `stale_adopt_discards_decision`, `fresh_watermark_refuses_stale_adopt`: the counterexample to a stale watermark, and the rule refusing it.
-* `command_runs`: waiting and then applying a recorded command the journal accepts is a run of the composite.
+* `admission_completes`: from a settled, blocked state an admission can be
+  carried through all three stores and ends usable.
+* `reclaim_reachable`: from every reachable state every superseded receipt and
+  revision can be pruned.
+* `issuer_first_forks`, `ordered_refuses_issuer_first`: the counterexample to an
+  issuer that writes first, and the rule refusing it.
+* `stale_adopt_discards_decision`, `fresh_watermark_refuses_stale_adopt`: the
+  counterexample to a stale watermark, and the rule refusing it.
+* `command_runs`: waiting and then applying a recorded command the journal
+  accepts is a run of the composite.
 * `ledger_retired_of_head`: whether a ledger is retired is its head's standing.
-* `decided_and_recorded`: after the database decides and the ledger records, the state is reachable and its ledger head is the decision.
+* `decided_and_recorded`: after the database decides and the ledger records, the
+  state is reachable and its ledger head is the decision.
 -/
 
 namespace Hub.Authority.Control

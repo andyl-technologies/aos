@@ -1,4 +1,5 @@
 import Hub.Base
+import Hub.Machine
 
 /-!
 # Checked runs
@@ -13,8 +14,6 @@ states its own rules and nothing else.
   reason that applies. A protocol's `check` is one such list per event, so the
   order of the list is the order in which an implementation must report
   refusals.
-* `StepOf allowed apply` is the step relation of a protocol: some allowed event
-  takes the first state to the second.
 * `replay` runs events and stops at the first refusal, reporting its position
   and reason. `trace` runs events, skips each refused one without changing the
   state, and reports every verdict; it is what the reference executable prints.
@@ -27,9 +26,6 @@ states its own rules and nothing else.
 * `firstFailure_nil`: the empty list of conditions passes.
 * `firstFailure_cons`: a list of conditions passes exactly when its first
   condition holds and the rest pass.
-* `star_project`: a run of a machine built from several protocols is a run
-  of each of them, when every step of the machine is a step of the part or
-  leaves the part alone.
 * `replay_reaches`: a replay that succeeds took only steps of the protocol.
 * `trace_reaches`: the state a trace ends in is reachable by steps of the
   protocol, whatever was refused along the way.
@@ -56,10 +52,6 @@ theorem firstFailure_cons {ρ : Type} {ok : Bool} {why : ρ} {rest : List (Bool 
 theorem firstFailure_nil {ρ : Type} : firstFailure ([] : List (Bool × ρ)) = none := rfl
 
 /-! ## Steps and runs -/
-
-/-- The step relation of a protocol: some allowed event takes `s` to `t`. -/
-def StepOf {σ ε : Type} (allowed : σ → ε → Prop) (apply : σ → ε → σ) (s t : σ) : Prop :=
-  ∃ e, allowed s e ∧ t = apply s e
 
 /-- Runs events in order and stops at the first one `check` refuses, reporting
 its position, counted from `index`, and the reason. -/
@@ -146,18 +138,5 @@ theorem run_star {σ ε : Type} {allowed : σ → ε → Prop} {permit : σ → 
     intro s h
     simp only [accepts, Bool.and_eq_true] at h
     exact Star.head ⟨e, sound s e h.1, rfl⟩ (ih h.2)
-
-/-- A run of a composed machine projects to a run of one of its parts: if
-every step of the whole is a step of the part or leaves the part unchanged,
-every state the whole reaches holds a state the part reaches. -/
-theorem star_project {σ τ : Type} {whole : σ → σ → Prop} {part : τ → τ → Prop} (view : σ → τ)
-    (steps : ∀ a b, whole a b → part (view a) (view b) ∨ view b = view a) {a b : σ}
-    (run : Star whole a b) : Star part (view a) (view b) := by
-  induction run with
-  | refl => exact .refl _
-  | tail _ step ih =>
-    rcases steps _ _ step with moved | same
-    · exact .tail ih moved
-    · rw [same]; exact ih
 
 end Hub.Lifecycle

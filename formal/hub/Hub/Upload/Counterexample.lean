@@ -52,11 +52,13 @@ settled (`Hub.Upload.Reaper.finalize_needs_evidence`).
 ## Theorems
 
 * `run_star`: a list of accepted steps is a run of today's protocol.
-* `reap_strands_bytes`: a reap during an in-flight promotion leaves the new bytes at the final key with the session aborted.
+* `reap_strands_bytes`: a reap during an in-flight promotion leaves the new
+  bytes at the final key with the session aborted.
 * `abort_after_permit_strands_bytes`: so does a client abort after the permission was issued.
 * `reap_leaks_staging`: a reap frees the slot and leaves the staging object, unrecorded.
 * `aborted_holder_reachable`: a session can abort while holding the key's reservation.
-* `aborted_keeps_key`: from then on the reservation is never released and no later session obtains the key.
+* `aborted_keeps_key`: from then on the reservation is never released and no
+  later session obtains the key.
 -/
 
 namespace Hub.Upload.Today

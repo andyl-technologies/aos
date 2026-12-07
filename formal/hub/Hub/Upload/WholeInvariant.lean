@@ -37,16 +37,21 @@ Beside the rows:
 ## Theorems
 
 * `Ok.mono`: a row that agrees with a book agrees with every later book.
-* `ok_after`, `ok_adopted`: a row transition with its evidence, and an adoption, leave the row in agreement.
-* `ended_stays`, `ended_origin`: an ended staging lifecycle stays ended, and only the settling step ends one.
+* `ok_after`, `ok_adopted`: a row transition with its evidence, and an adoption,
+  leave the row in agreement.
+* `ended_stays`, `ended_origin`: an ended staging lifecycle stays ended, and
+  only the settling step ends one.
 * `Agree.init`, `Agree.step`: the agreement holds initially and after every step.
 * `Setup.Valid.stageSafe`: a valid setup gives every staging lifecycle a safe one.
-* `Agree.rows_kept`, `Agree.snaps_kept`, `Agree.journal_kept`, `Agree.life_kept`, `Agree.keep`, `Agree.rowed`, `Agree.staging`: the cases of that step.
+* `Agree.rows_kept`, `Agree.snaps_kept`, `Agree.journal_kept`,
+  `Agree.life_kept`, `Agree.keep`, `Agree.rowed`, `Agree.staging`: the cases of
+  that step.
 * `count_update`: changing one entry of a duplicate-free list changes a count by that entry alone.
 * `after_slot`: no row transition takes a slot.
 * `Tables.Wf.put`, `Tables.Wf.admit`: a row change and an admission conserve the pool.
 * `Pool.init`, `Pool.step`: the pool is conserved initially and after every step.
-* `Inv.init`, `Inv.step`, `Inv.reach`, `Inv.along`: the invariant holds in every reachable state, restores included.
+* `Inv.init`, `Inv.step`, `Inv.reach`, `Inv.along`: the invariant holds in every
+  reachable state, restores included.
 -/
 
 namespace Hub.Upload.Whole

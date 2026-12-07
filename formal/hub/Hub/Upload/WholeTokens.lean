@@ -29,7 +29,8 @@ restoring a backup, each session's book stays where it is or moves forwards.
 ## Theorems
 
 * `Tokens.init`, `Tokens.step`: the writer facts hold initially and after every step.
-* `Tokens.frame`, `Tokens.guardLegacy`, `Tokens.promote`, `Tokens.closeBook`: the cases of that step.
+* `Tokens.frame`, `Tokens.guardLegacy`, `Tokens.promote`, `Tokens.closeBook`:
+  the cases of that step.
 * `Tokens.puts`: a promotion's receipt is the receipt of a PUT.
 * `stand_sides`: a promotion's standing does not depend on another session's operation.
 * `strict_release`: what the protocol's rules require of a release.

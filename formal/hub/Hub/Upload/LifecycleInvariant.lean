@@ -65,18 +65,25 @@ then.
 
 ## Theorems
 
-* `Inv.init`, `Inv.step`, `Inv.reach`: the invariant holds in every reachable state. One lemma per step (`Inv.createBegin_` to `Inv.tick_`) carries the proof.
+* `Inv.init`, `Inv.step`, `Inv.reach`: the invariant holds in every reachable
+  state. One lemma per step (`Inv.createBegin_` to `Inv.tick_`) carries the
+  proof.
 * `unknown_create_blocks`: a pending create blocks grants, cleanup, the leak record, and the end.
 * `create_settled_before_end`: an ended session's create is settled and has no request in flight.
 * `accounted`: an ended session's staging upload is gone or recorded as a leak.
 * `verified_is_staged`: the completed object, while it exists, is the one verified.
 * `late_part_harmless`: a late part request leaves a completed or removed upload as it was.
-* `grant_needs_created`, `grant_retry_keeps_parts`, `changed_content_refused`: parts are granted only for a created upload and are bound to their checksum.
-* `frozen_refuses_parts`, `freeze_needs_reports`: the freeze ends granting and reporting, and needs every granted part reported.
-* `live_bytes_kept`, `sweep_spares_live`: no removal reaches a live or frozen session's staging upload.
+* `grant_needs_created`, `grant_retry_keeps_parts`, `changed_content_refused`:
+  parts are granted only for a created upload and are bound to their checksum.
+* `frozen_refuses_parts`, `freeze_needs_reports`: the freeze ends granting and
+  reporting, and needs every granted part reported.
+* `live_bytes_kept`, `sweep_spares_live`: no removal reaches a live or frozen
+  session's staging upload.
 * `view_step`: every step does to the staging object what a step of `Hub.Upload.Complete` does.
-* `unqualified_part_resurrects`, `unqualified_part_corrupts`: what breaks at an unqualified provider without the rule.
-* `failClosed_refuses_early`, `failClosed_after_wait`: the fail-closed rule refuses those runs and still completes.
+* `unqualified_part_resurrects`, `unqualified_part_corrupts`: what breaks at an
+  unqualified provider without the rule.
+* `failClosed_refuses_early`, `failClosed_after_wait`: the fail-closed rule
+  refuses those runs and still completes.
 -/
 
 namespace Hub.Upload.Lifecycle
@@ -181,7 +188,8 @@ theorem Inv.createGiveUp_ (inv : Inv su s)
 
 /-- `grant` keeps the invariant. -/
 theorem Inv.grant_ {part checksum jnow : Nat} (inv : Inv su s)
-    (allowed : Allowed su s (.grant part checksum jnow)) : Inv su (apply su s (.grant part checksum jnow)) := by
+    (allowed : Allowed su s (.grant part checksum jnow)) :
+    Inv su (apply su s (.grant part checksum jnow)) := by
   obtain ⟨flightC, flightAbsent, idleC, doneC, pendC, early, liveOpen, notEnded, dead,
     verifiedStage, cleanDone, flightK, flightS, removedTracked, ended⟩ := inv
   simp [Allowed, conditions] at allowed

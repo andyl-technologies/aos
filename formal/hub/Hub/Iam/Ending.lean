@@ -76,7 +76,8 @@ theorem finish_run (tm : Timing) (s : State) (id : Nat) : Star (Step tm) s (fini
   · exact .refl s
 
 /-- Revoking a family issues no identifier. -/
-theorem finish_opened (tm : Timing) (s : State) (id : Nat) : (finish tm s id).opened = s.opened := by
+theorem finish_opened (tm : Timing) (s : State) (id : Nat) :
+    (finish tm s id).opened = s.opened := by
   unfold finish
   cases found : s.families id with
   | none => simp
@@ -204,7 +205,8 @@ theorem finish_run (tm : Timing) (s : State) (id : Nat) : Star (Step tm) s (fini
   · exact .refl s
 
 /-- Denying a grant issues no device code. -/
-theorem finish_issued (tm : Timing) (s : State) (id : Nat) : (finish tm s id).issued = s.issued := by
+theorem finish_issued (tm : Timing) (s : State) (id : Nat) :
+    (finish tm s id).issued = s.issued := by
   unfold finish
   split
   · simp only [apply]
@@ -270,7 +272,8 @@ theorem finish_run (tm : Timing) (s : State) (id : Nat) : Star (Step tm) s (fini
   · exact .refl s
 
 /-- Cancelling an artifact issues no key. -/
-theorem finish_issued (tm : Timing) (s : State) (id : Nat) : (finish tm s id).issued = s.issued := by
+theorem finish_issued (tm : Timing) (s : State) (id : Nat) :
+    (finish tm s id).issued = s.issued := by
   unfold finish
   split
   · simp only [apply]
@@ -328,7 +331,8 @@ theorem finish_run (tm : Timing) (s : State) (id : Nat) : Star (Step tm) s (fini
   · exact .refl s
 
 /-- Retiring a token issues no identifier. -/
-theorem finish_issued (tm : Timing) (s : State) (id : Nat) : (finish tm s id).issued = s.issued := by
+theorem finish_issued (tm : Timing) (s : State) (id : Nat) :
+    (finish tm s id).issued = s.issued := by
   unfold finish
   cases found : s.tokens id with
   | none => simp

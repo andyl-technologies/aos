@@ -83,14 +83,25 @@ are together.
 
 ## Theorems
 
-* `Atomic.runAll_star`, `Atomic.tx_refines`, `Atomic.tx_reach`: a transaction is a run of the protocol, and so is a run of transactions.
-* `Atomic.tx_single`, `Atomic.tx_star`, `Atomic.tx_canReach`: every step is a transaction, so every run and every exit is kept.
-* `Token.runtime_reach`, `Token.runtime_base`: both runtimes reach only states of the token protocol, and so of `Hub.Upload.Complete`.
-* `Token.runtime_landing_needs_token`: in either runtime, a request that can still take effect at the final key belongs to a promotion with a recorded token for the admitted bytes.
+* `Atomic.runAll_star`, `Atomic.tx_refines`, `Atomic.tx_reach`: a transaction is
+  a run of the protocol, and so is a run of transactions.
+* `Atomic.tx_single`, `Atomic.tx_star`, `Atomic.tx_canReach`: every step is a
+  transaction, so every run and every exit is kept.
+* `Token.runtime_reach`, `Token.runtime_base`: both runtimes reach only states
+  of the token protocol, and so of `Hub.Upload.Complete`.
+* `Token.runtime_landing_needs_token`: in either runtime, a request that can
+  still take effect at the final key belongs to a promotion with a recorded
+  token for the admitted bytes.
 * `Token.runtime_session_can_finish`: in either runtime, every admitted session can end.
-* `Token.native_reap_refused`: the native reaper's finalize, replayed against a pending promotion, is refused at every step.
-* `Restore.runtime_reach`, `Restore.runtime_inv`, `Restore.runtime_reconcile`: in either runtime, the row never contradicts the guard after a restore, and the reconciler reaches rest.
-* `Lifecycle.runtime_reach`, `Lifecycle.runtime_inv`, `Lifecycle.runtime_can_end`, `Lifecycle.runtime_leak_reclaimable`: in either runtime, the staging upload is accounted for, can be wound down, and a leak can be reclaimed.
+* `Token.native_reap_refused`: the native reaper's finalize, replayed against a
+  pending promotion, is refused at every step.
+* `Restore.runtime_reach`, `Restore.runtime_inv`, `Restore.runtime_reconcile`:
+  in either runtime, the row never contradicts the guard after a restore, and
+  the reconciler reaches rest.
+* `Lifecycle.runtime_reach`, `Lifecycle.runtime_inv`,
+  `Lifecycle.runtime_can_end`, `Lifecycle.runtime_leak_reclaimable`: in either
+  runtime, the staging upload is accounted for, can be wound down, and a leak
+  can be reclaimed.
 -/
 
 namespace Hub.Upload

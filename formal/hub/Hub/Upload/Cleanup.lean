@@ -46,18 +46,26 @@ implementation is ordinary addition here; times are far below the bound.
 ## Theorems
 
 * `deadline_stored`, `deadline_default`: which deadline applies.
-* `evaluate_ignore_iff`, `evaluate_delete_iff`, `evaluate_reschedule`: the three outcomes of the current arithmetic.
+* `evaluate_ignore_iff`, `evaluate_delete_iff`, `evaluate_reschedule`: the three
+  outcomes of the current arithmetic.
 * `reschedule_reaches_deadline`: a rescheduled alarm waits at least a second and until the deadline.
 * `abortCleanupAt_covers`: the abort deadline is no earlier than either grace.
 * `standard_deadlines`: the deployed graces are 24 hours.
-* `decide_delete_iff`: the specified decision deletes exactly when the deadline has passed and deletion is admissible.
-* `decide_never_erases`: the specified decision never deletes a journal with a pending effect or without a settled marker.
-* `decide_retry_positive`: when deletion is not admissible the alarm is set again for a positive delay.
+* `decide_delete_iff`: the specified decision deletes exactly when the deadline
+  has passed and deletion is admissible.
+* `decide_never_erases`: the specified decision never deletes a journal with a
+  pending effect or without a settled marker.
+* `decide_retry_positive`: when deletion is not admissible the alarm is set
+  again for a positive delay.
 * `alarm_deletes_when_due`: an admissible journal is deleted at its deadline.
-* `deadline_alone_erases_fence`: the current arithmetic deletes a journal with a pending effect, where the specified decision does not.
-* `facts_admissible_iff`: the journal's own facts are admissible exactly when it is settled with no pending staging effect.
-* `alarm_delete_allowed`: when the specified decision says delete, the protocol's `deleteJournal` step is allowed.
-* `journal_becomes_admissible`: every admitted session can reach a journal whose deletion is admissible.
+* `deadline_alone_erases_fence`: the current arithmetic deletes a journal with a
+  pending effect, where the specified decision does not.
+* `facts_admissible_iff`: the journal's own facts are admissible exactly when it
+  is settled with no pending staging effect.
+* `alarm_delete_allowed`: when the specified decision says delete, the
+  protocol's `deleteJournal` step is allowed.
+* `journal_becomes_admissible`: every admitted session can reach a journal whose
+  deletion is admissible.
 -/
 
 namespace Hub.Upload

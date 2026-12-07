@@ -51,7 +51,8 @@ For each step `accepted`, and for a refused one a `reason`: `noSuchRow` (the
 position names nothing), `sessionExists`, `notUntracked`, `notEnqueueable`
 (a creation guard), `deletionInProgress` (a repair planned while the
 deletion operation is fenced or committed), `notQuiet` (the fence asked
-for while a collection run is planned or a repair plan is unfinished), `registry:<reason>` (the registry refused a statement
+for while a collection run is planned or a repair plan is unfinished),
+`registry:<reason>` (the registry refused a statement
 the transaction carries, with the registry's own reason), or `mechanism`
 (the owner's guard, the ledger, or an observer whose row the statement
 would write). Then the final state, by table and column.

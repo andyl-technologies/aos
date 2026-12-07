@@ -54,18 +54,22 @@ evidence, and the byte limits of a publication.
 
 ## Theorems
 
-* `admit_recorded`: a new receipt is written only by a ledger that is not retired, with reservations that fit.
+* `admit_recorded`: a new receipt is written only by a ledger that is not
+  retired, with reservations that fit.
 * `Inv.le_generation`: every receipt's generation is at most the ledger's.
 * `claimsFit_functional`: reservations that fit leave one owner per name.
 * `publish_recorded`: a publication is recorded only as the exact successor of the head.
-* `deny_recorded`: a denial is recorded only from the exact observed head, upwards, never as an admission, never across a fork.
-* `recorded_advances`: every recorded request has a generation above the head's and finds the ledger not retired.
+* `deny_recorded`: a denial is recorded only from the exact observed head,
+  upwards, never as an admission, never across a fork.
+* `recorded_advances`: every recorded request has a generation above the head's
+  and finds the ledger not retired.
 * `replay_changes_nothing`, `refusal_changes_nothing`: only a recorded request changes the ledger.
 * `step_cases`: a step changes nothing or records one receipt above the head.
 * `Inv.init`, `Inv.step`, `Inv.reach`: the invariant holds in every reachable state.
 * `step_generation_monotone`, `reach_generation_monotone`: the ledger's generation never decreases.
 * `step_keeps_receipts`, `receipts_immutable`: a receipt, once recorded, is in every later state.
-* `step_keeps_reservations`, `reservations_permanent`: a reservation, once recorded, is in every later state.
+* `step_keeps_reservations`, `reservations_permanent`: a reservation, once
+  recorded, is in every later state.
 * `one_receipt_per_generation`: two receipts with one generation are the same receipt.
 * `no_fork`: a generation recorded now can never later hold a different receipt.
 * `retired_terminal`: a retired ledger never changes.

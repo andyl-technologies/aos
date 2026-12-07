@@ -35,15 +35,19 @@ database restore. `Released` and `released_step` state it.
 
 ## Theorems
 
-* `done_grows`, `receipt_step`, `pending_step`: what a step of the guard does to a caller record, a receipt, and a pending intent.
+* `done_grows`, `receipt_step`, `pending_step`: what a step of the guard does to
+  a caller record, a receipt, and a pending intent.
 * `released_step`: a released receipt belongs to an operation whose caller record is terminal.
 * `resolved_step`: an operation that is pending, answered, or finished stays so.
-* `Settled.init`, `Settled.step`, `Settled.star`, `Settled.reach`: a recorded token always has its promotion pending, answered, or finished.
+* `Settled.init`, `Settled.step`, `Settled.star`, `Settled.reach`: a recorded
+  token always has its promotion pending, answered, or finished.
 * `Bound.star`: the invariant of the token protocol holds along every run.
 * `lift_step`, `lift`: every run of the atomic protocol is matched by a run of the token protocol.
 * `canReach_lift`: whatever the atomic protocol can reach, the token protocol can reach.
-* `session_can_finish`, `key_can_be_freed`, `later_session_can_reserve`: the exits of `Hub.Upload.Liveness`, in the token protocol.
-* `recorded_has_outcome`: a `promoting` row with a recorded token and no pending intent has its receipt at the guard.
+* `session_can_finish`, `key_can_be_freed`, `later_session_can_reserve`: the
+  exits of `Hub.Upload.Liveness`, in the token protocol.
+* `recorded_has_outcome`: a `promoting` row with a recorded token and no pending
+  intent has its receipt at the guard.
 -/
 
 namespace Hub.Upload.Token

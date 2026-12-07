@@ -50,7 +50,8 @@ the SHA-256 of the same bytes.
 actors that hold the permission at the start; every actor starts at
 incarnation zero. `confirm` is what the request presents as confirmation,
 as hexadecimal bytes; when absent it is the bytes the client was shown for
-that plan, and other bytes are given to present a wrong confirmation. An accepted `plan` step reports `plan_id`,
+that plan, and other bytes are given to present a wrong confirmation. An
+accepted `plan` step reports `plan_id`,
 the plan created or the stored plan the request repeated. An accepted
 `commit` reports `result`, the recorded result. `resources` lists every key
 named by a change, and `effects` every applied change, oldest first; each is

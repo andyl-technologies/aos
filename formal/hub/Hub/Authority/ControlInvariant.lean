@@ -43,26 +43,43 @@ answer cannot be used twice, or after the reconciler that asked has died.
 
 ## Theorems
 
-* `Sound.mono`: soundness of a database image survives the ledger recording more and the issuer advancing.
+* `Sound.mono`: soundness of a database image survives the ledger recording more
+  and the issuer advancing.
 * `Inv.init`, `Inv.step`, `Inv.reach`: the invariant holds in every reachable state.
-* `Inv.issuer_moved`, `Inv.ledger_recorded`, `Inv.sql_moved`, `Inv.reads`: the invariant survives an issuer step that only advances, a recorded receipt, a sound change of the database rows, and the loss of reads and answers.
+* `Inv.issuer_moved`, `Inv.ledger_recorded`, `Inv.sql_moved`, `Inv.reads`: the
+  invariant survives an issuer step that only advances, a recorded receipt, a
+  sound change of the database rows, and the loss of reads and answers.
 * `journal_recorded`: the journal's mark is a receipt the ledger still holds.
 * `issuer_never_ahead`: the journal's generation is at most the ledger's.
-* `issuer_behind_or_agreed`: the journal's mark is the ledger's head, or its generation is strictly behind.
+* `issuer_behind_or_agreed`: the journal's mark is the ledger's head, or its
+  generation is strictly behind.
 * `signed_was_recorded`: every lease returned names a generation and decision the ledger recorded.
-* `issuer_applies_only_recorded`: an issuer step that applies a control decision applies one the ledger recorded.
-* `acknowledged_was_applied`: an acknowledgement names a recorded mark the issuer has reached, in the database and in every backup.
-* `usable_issuer_agrees`: usable admission means the issuer's journal holds the same mark as the database and the ledger.
-* `acknowledged_denial_bounds_dispatch`: while an acknowledged denial is the issuer's newest decision, the issuer is denied and a dispatch is possible only before the cutoff.
-* `bounded_revocation`, `dispatch_before_cutoff`, `no_epoch_overlap`, `old_epoch_cannot_validate`, `sequence_never_reused`: the theorems of `Hub.Authority.Revocation`, of the composite.
-* `ledger_records_above_head`: whatever is pruned, a newly recorded mark is above the head the ledger had.
-* `pruned_generation_never_recorded`: a generation at or below the head is never recorded again, pruned or not.
+* `issuer_applies_only_recorded`: an issuer step that applies a control decision
+  applies one the ledger recorded.
+* `acknowledged_was_applied`: an acknowledgement names a recorded mark the
+  issuer has reached, in the database and in every backup.
+* `usable_issuer_agrees`: usable admission means the issuer's journal holds the
+  same mark as the database and the ledger.
+* `acknowledged_denial_bounds_dispatch`: while an acknowledged denial is the
+  issuer's newest decision, the issuer is denied and a dispatch is possible only
+  before the cutoff.
+* `bounded_revocation`, `dispatch_before_cutoff`, `no_epoch_overlap`,
+  `old_epoch_cannot_validate`, `sequence_never_reused`: the theorems of
+  `Hub.Authority.Revocation`, of the composite.
+* `ledger_records_above_head`: whatever is pruned, a newly recorded mark is
+  above the head the ledger had.
+* `pruned_generation_never_recorded`: a generation at or below the head is never
+  recorded again, pruned or not.
 * `restored_image_not_usable`: a restored image whose head is not the ledger's head is not usable.
-* `adopt_not_older_than_probe`: an adopted watermark is no older than the ledger was when the operation began.
+* `adopt_not_older_than_probe`: an adopted watermark is no older than the ledger
+  was when the operation began.
 * `consumed_watermark_refused`: a watermark's nonce is good for one database write.
 * `crash_voids_watermarks`: after a reconciler crash no earlier answer is accepted.
-* `repeated_command_refused`: an issuer command applied once is refused when repeated, and changes nothing.
-* `Inv.images_moved`, `Inv.ledger_request`, `Inv.issuer_step`: the invariant survives a sound change of the backups, any ledger request, and any issuer step under the specified rules.
+* `repeated_command_refused`: an issuer command applied once is refused when
+  repeated, and changes nothing.
+* `Inv.images_moved`, `Inv.ledger_request`, `Inv.issuer_step`: the invariant
+  survives a sound change of the backups, any ledger request, and any issuer
+  step under the specified rules.
 -/
 
 namespace Hub.Authority.Control

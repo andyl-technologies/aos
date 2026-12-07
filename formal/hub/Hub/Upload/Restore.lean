@@ -105,13 +105,15 @@ that is unsound; `Hub.Upload.RestoreReconcile` gives the run.
 * `check_iff`: the executable check accepts exactly the allowed steps.
 * `run_reaches`: a replay takes only steps of the protocol.
 * `restore_keeps_guard`: a restore changes the row and nothing else.
-* `Inv.init`, `Inv.step`, `Inv.reach`: the invariant holds in every reachable state, restores included.
+* `Inv.init`, `Inv.step`, `Inv.reach`: the invariant holds in every reachable
+  state, restores included.
 * `committed_agrees`: a committed row's bytes are at the final key and the book says so.
 * `aborted_agrees`: an aborted row's bytes are not what the book recorded for the final key.
 * `final_named_by_token`: the final key holds only bytes named by a signed token.
 * `journal_follows_guard`: the settled marker says committed exactly when the book does.
 * `aborted_refuses_commit`: a row cannot commit against a book that refused or closed as aborted.
-* `stored_refuses_abort`: a row cannot release or finish an abort against a book that recorded its bytes as stored.
+* `stored_refuses_abort`: a row cannot release or finish an abort against a book
+  that recorded its bytes as stored.
 -/
 
 namespace Hub.Upload.Restore

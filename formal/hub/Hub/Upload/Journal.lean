@@ -79,12 +79,17 @@ uses is therefore never below the floor (`resolve_not_below_floor`,
 
 ## Theorems
 
-* `resolve_not_below_floor`, `resolve_forward`, `resolve_clamps`, `resolve_refuses`: the turn clock never goes backwards, clamps a small regression, and refuses a large one.
-* `check_iff`, `run_reaches`: the executable check accepts exactly the allowed turns, and a replay takes only turns of the journal.
-* `Inv.init`, `Inv.begin_`, `Inv.finish`, `Inv.step`, `Inv.reach`: the invariant holds in every reachable state.
+* `resolve_not_below_floor`, `resolve_forward`, `resolve_clamps`,
+  `resolve_refuses`: the turn clock never goes backwards, clamps a small
+  regression, and refuses a large one.
+* `check_iff`, `run_reaches`: the executable check accepts exactly the allowed
+  turns, and a replay takes only turns of the journal.
+* `Inv.init`, `Inv.begin_`, `Inv.finish`, `Inv.step`, `Inv.reach`: the invariant
+  holds in every reachable state.
 * `pending_mutation_refused`: a mutation whose attempt is pending cannot begin again.
 * `mutation_once`: a mutation is attempted at most once.
-* `one_outcome`: the settled marker is consistent with the other markers, so at most one outcome is recorded.
+* `one_outcome`: the settled marker is consistent with the other markers, so at
+  most one outcome is recorded.
 * `settled_quiet`: a settled journal has no pending mutation.
 * `part_content_fixed`: a granted part's checksum and length never change.
 * `freeze_needs_reports`: a manifest is frozen only if it matches the reported tags.
@@ -726,7 +731,8 @@ theorem part_content_fixed {t : State} (h : Step tm s t) {part : Nat} {granted :
 /-- A manifest is frozen only if it lists, in part order, exactly the tags
 the client reported. -/
 theorem freeze_needs_reports {now : Nat} {manifest : List Nat}
-    (allowed : Allowed tm s ⟨now, .freeze manifest⟩) : manifestMatches s.parts 1 manifest = true := by
+    (allowed : Allowed tm s ⟨now, .freeze manifest⟩) :
+    manifestMatches s.parts 1 manifest = true := by
   obtain ⟨_, allowed⟩ := allowed
   simp only [conditions, List.forall_mem_cons, List.not_mem_nil, false_imp_iff, implies_true,
     and_true] at allowed

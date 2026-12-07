@@ -58,7 +58,8 @@ needed is `Hub.Upload.WholeSafety.early_finish_forgets`.
 ## Theorems
 
 * `guard_refines`, `reach_guard`: each key's guard takes only steps of `Hub.Effect`.
-* `life_refines`, `reach_life`: each session's staging state takes only steps of `Hub.Upload.Lifecycle`.
+* `life_refines`, `reach_life`: each session's staging state takes only steps of
+  `Hub.Upload.Lifecycle`.
 * `part_content_bound`, `late_part_harmless`: two lifecycle theorems, at every session of the whole.
 * `restored_row_lags`: after a restore, a stored promotion's row can be `staged_verified`.
 * `never_created_ends`: a session can end aborted with no staging upload and no leak.

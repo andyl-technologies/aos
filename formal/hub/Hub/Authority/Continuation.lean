@@ -72,27 +72,33 @@ and is part of the compare-and-swap that writes it.
 
 ## Theorems
 
-* `attach_continues`: a continued journal keeps its epoch, sequence, and largest expiry; its clock floor does not fall.
+* `attach_continues`: a continued journal keeps its epoch, sequence, and largest
+  expiry; its clock floor does not fall.
 * `attach_keeps_cutoff`: continuation does not move the cutoff.
 * `attach_empty_used_refused`: an empty journal is refused for a used namespace.
 * `attach_fresh_is_install`: with no journal and an unused namespace, attaching is installing.
-* `used_attaches_only_retained`: a used namespace is attached only by continuing its retained journal.
+* `used_attaches_only_retained`: a used namespace is attached only by continuing
+  its retained journal.
 * `check_iff`: the executable check accepts exactly the allowed steps.
 * `step_sound`: an accepted step is a step of the system.
 * `Inv.init`, `Inv.step`, `Inv.reach`: the invariant holds in every reachable state.
-* `sessions_separated`: every lease of an earlier session expired before any lease of a later one was issued.
+* `sessions_separated`: every lease of an earlier session expired before any
+  lease of a later one was issued.
 * `issue_clock_monotone`: no lease is issued under a clock earlier than one already recorded.
 * `admitted_after_expiry`: while admitted, every lease of an older epoch has expired.
 * `crash_stops_issuer`: a crash leaves the issuer not serving and without a clean marker.
 * `unclean_start_refused`: without the clean marker a plain start is refused.
 * `stopped_issuer_signs_nothing`: an issuer that is not serving accepts no command.
-* `recover_beyond_recorded`: a recovery is accepted only at or beyond the ceiling and every recorded expiry.
+* `recover_beyond_recorded`: a recovery is accepted only at or beyond the
+  ceiling and every recorded expiry.
 * `recover_opens_new_session`: a recovery advances the session number, so it cannot be used twice.
 * `strict_refuses_blind_start`: the specified rules never start on an unreviewed clock.
 * `can_serve_again`: a stopped issuer can always be brought back to serving.
-* `blind_restart_admits_before_expiry`: without reviewed recovery, an epoch is admitted while an older lease is unexpired.
+* `blind_restart_admits_before_expiry`: without reviewed recovery, an epoch is
+  admitted while an older lease is unexpired.
 * `guards_backed`: every guard is backed.
-* `Inv.journal`: replacing the journal by one that keeps the sequence and largest expiry and admits nothing new keeps the invariant.
+* `Inv.journal`: replacing the journal by one that keeps the sequence and
+  largest expiry and admits nothing new keeps the invariant.
 -/
 
 namespace Hub.Authority.Continuation

@@ -399,7 +399,8 @@ theorem sessionUsable_step {s : State} {e : Event} (bounded : SessionsBounded s)
 /-- A device grant open after a step was open before it, or the step started
 it. -/
 theorem deviceOpen_step {s : State} {e : Event} {code : Nat}
-    (open_ : deviceOpen (apply tm s e) code = true) : deviceOpen s code = true ∨ s.issued < code := by
+    (open_ : deviceOpen (apply tm s e) code = true) :
+    deviceOpen s code = true ∨ s.issued < code := by
   simp only [deviceOpen, List.any_eq_true, decide_eq_true_eq] at open_ ⊢
   obtain ⟨row, mem, named⟩ := open_
   change row ∈ devicesAfter s e at mem

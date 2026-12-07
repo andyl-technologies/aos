@@ -62,18 +62,28 @@ and each refused under the protocol's rules:
 
 ## Theorems
 
-* `committed_has_object`, `backup_committed_has_object`: a committed row, live or in a backup, has its bytes at the final key.
-* `stored_accounted`: a stored promotion has a row that can commit it, an orphan record, or the step that makes one.
-* `book_holds_owner`, `holder_unique`: the session whose open book holds the reservation is the owner, and there is one.
-* `one_writer`: a request that can land belongs to a legacy operation on an unreserved key or to the owner's token.
-* `slots_conserved`, `free_bounded`, `terminal_slot_released`, `slot_returned_once`: the pool's accounting.
-* `settled_staging_accounted`, `aborted_staging_accounted`: staging is gone or recorded as a leak once the journal is settled, which an aborted row's is.
+* `committed_has_object`, `backup_committed_has_object`: a committed row, live
+  or in a backup, has its bytes at the final key.
+* `stored_accounted`: a stored promotion has a row that can commit it, an orphan
+  record, or the step that makes one.
+* `book_holds_owner`, `holder_unique`: the session whose open book holds the
+  reservation is the owner, and there is one.
+* `one_writer`: a request that can land belongs to a legacy operation on an
+  unreserved key or to the owner's token.
+* `slots_conserved`, `free_bounded`, `terminal_slot_released`,
+  `slot_returned_once`: the pool's accounting.
+* `settled_staging_accounted`, `aborted_staging_accounted`: staging is gone or
+  recorded as a leak once the journal is settled, which an aborted row's is.
 * `stored_refuses_abort`, `gaveUp_refuses_commit`: the row cannot contradict the book.
 * `journal_follows_guard`: the settled marker follows the closed book.
 * `restore_keeps_guards`: a restore changes no book, journal, staging upload, or token.
-* `early_finish_forgets`, `strict_keeps_stored`: the old finishing rule loses a stored promotion; the closing rule refuses the step.
-* `row_release_strands_bytes`, `strict_refuses_row_release`: the old release rule strands bytes; the book's rule refuses the step and the row adopts the commit.
-* `forgeable_promotes_unsigned`, `unforgeable_refuses_unsigned`: a forgeable scheme promotes an unsigned token; an unforgeable one refuses it.
+* `early_finish_forgets`, `strict_keeps_stored`: the old finishing rule loses a
+  stored promotion; the closing rule refuses the step.
+* `row_release_strands_bytes`, `strict_refuses_row_release`: the old release
+  rule strands bytes; the book's rule refuses the step and the row adopts the
+  commit.
+* `forgeable_promotes_unsigned`, `unforgeable_refuses_unsigned`: a forgeable
+  scheme promotes an unsigned token; an unforgeable one refuses it.
 -/
 
 namespace Hub.Upload.Whole

@@ -43,19 +43,24 @@ record.
 ## Theorems
 
 * `empty_journal_refused`: installation is refused for a used namespace.
-* `used_namespace_never_installs`: an authority that starts used never has a journal installed by this protocol.
+* `used_namespace_never_installs`: an authority that starts used never has a
+  journal installed by this protocol.
 * `used_uninstalled_step`: a step keeps a used, uninstalled namespace used and uninstalled.
 * `crash_changes_nothing`: a crash loses nothing durable.
 * `step_keeps_reservations`, `reservations_permanent`: reservations are never removed.
 * `Inv.init`, `Inv.step`, `Inv.reach`: the invariant holds in every reachable state.
 * `reservation_never_transfers`: a reserved name keeps its owner.
-* `step_marks_monotone`, `marks_never_roll_back`: once installed, the journal stays installed and its generation, sequence, and largest expiry never decrease.
+* `step_marks_monotone`, `marks_never_roll_back`: once installed, the journal
+  stays installed and its generation, sequence, and largest expiry never
+  decrease.
 * `rotate_keeps_history`: key rotation keeps the journal, the floors, and every earlier key.
 * `keys_permanent`: no key ever leaves the verifier history.
-* `rebind_selects_nothing_new`: a new issuer address changes neither the journal, nor any guard's floor, nor the keys.
+* `rebind_selects_nothing_new`: a new issuer address changes neither the
+  journal, nor any guard's floor, nor the keys.
 * `step_floors_monotone`: no step lowers a guard's floor.
 * `activated_is_used`: an activated installation has marked its namespace used.
-* `partial_install_completes`: a reserved, unused, uninstalled authority can still be installed and activated.
+* `partial_install_completes`: a reserved, unused, uninstalled authority can
+  still be installed and activated.
 -/
 
 namespace Hub.Authority.Lifetime

@@ -14,7 +14,8 @@ import Reference.Run
 `lease`, `epoch`, and `job`: the three coordination patterns every Hub
 controller instantiates. `lease-timed` and `job-timed` run the lease and the
 job table beside the actors' clocks, so a vector can state when a takeover or
-a retry becomes possible; `clock-skew` checks a deployment's skew bound. Each command replays a list of steps from an initial
+a retry becomes possible; `clock-skew` checks a deployment's skew bound. Each
+command replays a list of steps from an initial
 state through the model's own `trace`, and prints for every step whether the
 model accepted it (and the reason if not), then the final state. A refused
 step changes nothing and the replay continues, so one vector can show a stale

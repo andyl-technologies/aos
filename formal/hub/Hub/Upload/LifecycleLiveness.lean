@@ -30,11 +30,13 @@ gone (`accounted`, which holds in every reachable state).
 
 ## Theorems
 
-* `next_progress`: the winding-down program's step is allowed and lowers the rank; it has no step only when the session has ended.
+* `next_progress`: the winding-down program's step is allowed and lowers the
+  rank; it has no step only when the session has ended.
 * `can_end_from`, `can_end`: every reachable state can reach the end of the session.
 * `sweep_runs`: an ended session with a recorded leak and no sweep attempt outstanding can be swept.
 * `leak_reclaimable`: every recorded leak of an ended session can be reclaimed.
-* `ended_stays_accounted`: after reclamation, as before it, an ended session's staging upload is gone or on record.
+* `ended_stays_accounted`: after reclamation, as before it, an ended session's
+  staging upload is gone or on record.
 -/
 
 namespace Hub.Upload.Lifecycle

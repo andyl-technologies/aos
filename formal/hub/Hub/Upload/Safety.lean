@@ -56,19 +56,28 @@ a row transition replayed after it succeeded is refused
 
 ## Theorems
 
-* `committed_holds_admitted`, `committed_object`: a committed session's admitted bytes are at the final key at the incarnation in its receipt.
-* `commit_by_own_promotion`: a commit is accepted only with the guard's stored receipt for this session's promotion of the admitted bytes.
-* `verified_bytes_only`: a row past verification has a verification receipt equal to the admitted bytes.
+* `committed_holds_admitted`, `committed_object`: a committed session's admitted
+  bytes are at the final key at the incarnation in its receipt.
+* `commit_by_own_promotion`: a commit is accepted only with the guard's stored
+  receipt for this session's promotion of the admitted bytes.
+* `verified_bytes_only`: a row past verification has a verification receipt
+  equal to the admitted bytes.
 * `terminal_row_fixed`: a committed or aborted row never changes.
-* `abort_side_never_promoted`, `abort_side_cannot_land`: an aborting or aborted session's promotion did not land and cannot.
+* `abort_side_never_promoted`, `abort_side_cannot_land`: an aborting or aborted
+  session's promotion did not land and cannot.
 * `aborted_leaves_nothing`, `committed_accounting`: what a terminal session has released.
-* `reserved_not_finished`: the reservation's holder is not aborted, not settled, and has its journal.
+* `reserved_not_finished`: the reservation's holder is not aborted, not settled,
+  and has its journal.
 * `deleted_journal_resolved`: a deleted journal held nothing unresolved.
 * `journal_agrees`: the journal's markers agree with the row.
-* `upload_touches_only_staging`, `closed_staging_refuses_upload`: a client changes only its open staging object.
-* `final_changes_only_by_guard`, `landing_is_reserved_promotion`: only the guard changes the final object, and a promotion that lands is the holder's.
-* `guard_step`, `guard_run`, `promotion_dispatched_once`, `answered_promotion_refused`: no promotion is sent twice.
-* `sql_replay_refused`, `freezeJ_replay`, `retainAbortJ_replay`: replayed steps are refused or change nothing.
+* `upload_touches_only_staging`, `closed_staging_refuses_upload`: a client
+  changes only its open staging object.
+* `final_changes_only_by_guard`, `landing_is_reserved_promotion`: only the guard
+  changes the final object, and a promotion that lands is the holder's.
+* `guard_step`, `guard_run`, `promotion_dispatched_once`,
+  `answered_promotion_refused`: no promotion is sent twice.
+* `sql_replay_refused`, `freezeJ_replay`, `retainAbortJ_replay`: replayed steps
+  are refused or change nothing.
 -/
 
 namespace Hub.Upload

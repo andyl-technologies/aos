@@ -63,24 +63,32 @@ journal.
 
 * `check_iff`: the executable check accepts exactly the allowed steps.
 * `step_sound`: an accepted step is a step of the system.
-* `ledger_step`, `ledger_run`: every step of the system is a request to the ledger or leaves it alone.
+* `ledger_step`, `ledger_run`: every step of the system is a request to the
+  ledger or leaves it alone.
 * `restore_keeps_ledger`: a restore changes nothing in the ledger.
-* `ledger_generation_monotone`: the ledger's generation never decreases, whatever happens to the database.
+* `ledger_generation_monotone`: the ledger's generation never decreases,
+  whatever happens to the database.
 * `ledger_receipts_immutable`: no step, restore included, removes or changes a receipt.
 * `ledger_never_records_older`: a receipt recorded by a step is above the head the ledger had.
 * `usable_agrees`: usable admission means the database head is the ledger head and is admitted.
 * `behind_never_usable`: a database whose desired generation is not the ledger's is not usable.
-* `restored_image_cannot_reopen`: no database image is usable while the ledger's head is not admitted.
+* `restored_image_cannot_reopen`: no database image is usable while the ledger's
+  head is not admitted.
 * `restore_behind_not_usable`: a restore to an image behind the ledger leaves admission unusable.
 * `Inv.init`, `Inv.step`, `Inv.reach`: the invariant holds in every reachable state.
-* `acked_was_recorded`: the database never holds an acknowledgement of something the ledger did not record, even after a restore.
+* `acked_was_recorded`: the database never holds an acknowledgement of something
+  the ledger did not record, even after a restore.
 * `liftSql_ok`: a lifted database verdict accepts exactly when the database does.
-* `ledger_head_generation`, `head_mem_watermarks`: the ledger's head carries its generation and is one of its watermarks.
-* `ack_agrees`, `adopt_agrees`, `deny_agrees`: the three ways reconciliation completes: acknowledge a shared head, adopt the ledger's head, or deny the database's head onto an empty ledger.
+* `ledger_head_generation`, `head_mem_watermarks`: the ledger's head carries its
+  generation and is one of its watermarks.
+* `ack_agrees`, `adopt_agrees`, `deny_agrees`: the three ways reconciliation
+  completes: acknowledge a shared head, adopt the ledger's head, or deny the
+  database's head onto an empty ledger.
 * `empty_ledger_records_denial`: an empty ledger records a denial of any non-admitted head.
 * `agreed_usable_or_denied`: once the stores agree, admission is usable or the authority is denied.
 * `agreement_reachable`: from every reachable state, reconciliation can complete.
-* `ack_only_reopens_after_restore`: without the fresh watermark, a restore reopens a blocked authority.
+* `ack_only_reopens_after_restore`: without the fresh watermark, a restore
+  reopens a blocked authority.
 * `fresh_watermark_refuses_restore`: in the same run the specified rule refuses.
 -/
 

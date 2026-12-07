@@ -95,29 +95,43 @@ the expiry reaper terminalizes any non-terminal row.
 ## Theorems
 
 * `Timing.standard_valid`: the deployed constants satisfy the timing requirements.
-* `grantExpiry_le_admission`, `grantExpiry_le_lifetime`: a part capability ends no later than the admission and no later than its lifetime.
-* `grant_dead_at_reap`: when the reaper's clock says a session is due, the provider's clock already refuses every capability issued for it.
+* `grantExpiry_le_admission`, `grantExpiry_le_lifetime`: a part capability ends
+  no later than the admission and no later than its lifetime.
+* `grant_dead_at_reap`: when the reaper's clock says a session is due, the
+  provider's clock already refuses every capability issued for it.
 * `firstFailure_ok`: the decision accepts exactly when every condition holds.
 * `Row.check_iff`: the executable check accepts exactly the allowed transitions.
-* `Row.can_expected`, `stale_refused`: an accepted transition named the row's current version; any other is refused.
+* `Row.can_expected`, `stale_refused`: an accepted transition named the row's
+  current version; any other is refused.
 * `Row.after_bumps`: every accepted transition advances the version by one.
 * `one_winner`: of two transitions prepared against the same version, the second is refused.
-* `Row.can_live`, `terminal_final`: only a live row accepts a transition; a committed or aborted row accepts no transition.
-* `Row.after_declared`, `Row.after_pins`, `Row.after_expiresAt`: no transition changes the admitted bytes, the pinned authority, or the expiry.
+* `Row.can_live`, `terminal_final`: only a live row accepts a transition; a
+  committed or aborted row accepts no transition.
+* `Row.after_declared`, `Row.after_pins`, `Row.after_expiresAt`: no transition
+  changes the admitted bytes, the pinned authority, or the expiry.
 * `promoting_exits`: from `promoting` only `commit` and `rollback` are accepted.
-* `permit_fences_abort`: after the permission is issued, no abort and no reap is accepted, whatever version it names.
+* `permit_fences_abort`: after the permission is issued, no abort and no reap is
+  accepted, whatever version it names.
 * `unknown_needs_settlement`: from `abort_unknown` only `abortSettled` is accepted.
 * `reap_needs_grace`: the reaper's claim is accepted only at or after expiry plus the grace.
-* `Row.winding_after`, `Row.abortSide_after`, `Row.frozen_after`: winding down, the abort side, and a frozen request are never left.
-* `Row.after_aborted`, `Row.after_promoting`, `Row.after_pastVerify`, `Row.after_final`, `Row.after_landed`: which transition produced a phase or a receipt.
+* `Row.winding_after`, `Row.abortSide_after`, `Row.frozen_after`: winding down,
+  the abort side, and a frozen request are never left.
+* `Row.after_aborted`, `Row.after_promoting`, `Row.after_pastVerify`,
+  `Row.after_final`, `Row.after_landed`: which transition produced a phase or a
+  receipt.
 * `Row.wf_admit`, `Row.wf_after`: the accounting stays tied to the phase.
 * `Row.wf_committed`, `Row.wf_aborted`, `Row.wf_live`: what the accounting is in each kind of phase.
-* `quota_settles_once`: the quota leaves `reserved` in the step that makes the row terminal, and never changes again.
-* `Reach.terminal_fixed`, `commit_excludes_abort`: a terminal row never changes, so no row is ever both committed and aborted.
+* `quota_settles_once`: the quota leaves `reserved` in the step that makes the
+  row terminal, and never changes again.
+* `Reach.terminal_fixed`, `commit_excludes_abort`: a terminal row never changes,
+  so no row is ever both committed and aborted.
 * `guards_backed`: every guard is backed.
-* `Current.abort_after_permit`: today, an abort prepared before the permission was issued is accepted after it.
-* `Current.reap_releases_unknown`: today, the reaper terminalizes an `abort_unknown` row and releases its slot.
-* `Current.reap_after_permit`: today, the reaper terminalizes a row whose promotion permission is out.
+* `Current.abort_after_permit`: today, an abort prepared before the permission
+  was issued is accepted after it.
+* `Current.reap_releases_unknown`: today, the reaper terminalizes an
+  `abort_unknown` row and releases its slot.
+* `Current.reap_after_permit`: today, the reaper terminalizes a row whose
+  promotion permission is out.
 -/
 
 namespace Hub.Upload

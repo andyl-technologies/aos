@@ -31,14 +31,20 @@ agreement with the book needs of a later book, and every move gives it
 ## Theorems
 
 * `stand_restore`: a database restore does not change a promotion's standing.
-* `stand_step`: every guard step leaves the standing, begins it, answers it for the same bytes, or retires the receipt.
+* `stand_step`: every guard step leaves the standing, begins it, answers it for
+  the same bytes, or retires the receipt.
 * `stand_stored`, `stand_absent`: what a stored standing and an absent standing say of the receipts.
-* `released_origin`: a released receipt was released before, or is released now for a terminal caller record.
-* `book_congr`: a book depends only on the closure record, the promotion's standing, and whether the session holds the reservation.
+* `released_origin`: a released receipt was released before, or is released now
+  for a terminal caller record.
+* `book_congr`: a book depends only on the closure record, the promotion's
+  standing, and whether the session holds the reservation.
 * `book_open`: an open book is read from the promotion's standing.
 * `book_step`: under the closing rule a guard step moves a book only by a `Moves` move.
-* `Moves.facts`, `Moves.later`, `Later.refl`, `Later.trans`: a move keeps what was recorded at the final key, keeps a closed book as it is, and keeps an opened book opened.
-* `Book.doneWithout_closed`, `Book.final_closed`: a book that is done without some bytes is closed; what a closed book says of the final key.
+* `Moves.facts`, `Moves.later`, `Later.refl`, `Later.trans`: a move keeps what
+  was recorded at the final key, keeps a closed book as it is, and keeps an
+  opened book opened.
+* `Book.doneWithout_closed`, `Book.final_closed`: a book that is done without
+  some bytes is closed; what a closed book says of the final key.
 -/
 
 namespace Hub.Upload.Whole

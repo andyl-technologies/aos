@@ -67,7 +67,8 @@ decision.
 * `decide_generation_succ`: an applied decision raises the desired generation by exactly one.
 * `decide_clears_ack`, `adopt_clears_ack`: a new head clears the acknowledgement.
 * `retired_terminal`: no decision is accepted once the head is retired.
-* `usable_iff`: admission is usable exactly when the head is admitted and the fresh watermark, head, and acknowledgement agree.
+* `usable_iff`: admission is usable exactly when the head is admitted and the
+  fresh watermark, head, and acknowledgement agree.
 * `usable_needs_fresh`: without a fresh watermark equal to the head, nothing is usable.
 * `Inv.init`, `Inv.step`, `Inv.reach`: the invariant holds in every reachable state.
 * `one_revision_per_generation`: two revisions with one generation are the same revision.

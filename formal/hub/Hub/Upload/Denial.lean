@@ -34,7 +34,9 @@ case and its vectors exercise the refusal.
 
 ## Theorems
 
-* `Tracked.init`, `Tracked.step`, `Tracked.reach`: in every reachable state, a removal request in flight and a removed staging object both have a removal effect that is not idle.
+* `Tracked.init`, `Tracked.step`, `Tracked.reach`: in every reachable state, a
+  removal request in flight and a removed staging object both have a removal
+  effect that is not idle.
 * `stagingRemoved_unreachable`: no step is refused with `stagingRemoved` in a reachable state.
 * `promotionPending_unreachable`: no step is refused with `promotionPending` in a reachable state.
 -/

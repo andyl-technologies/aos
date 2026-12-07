@@ -61,20 +61,27 @@ expiry.
 
 ## Theorems
 
-* `run_control_advances`: an applied control command moves the journal to a strictly later generation, the command's own.
+* `run_control_advances`: an applied control command moves the journal to a
+  strictly later generation, the command's own.
 * `Store.Wf.apply`: every receipt is at or below the journal's generation, always.
-* `old_operation_never_applied`: a control operation at or below the journal's generation is never applied, receipt or no receipt.
+* `old_operation_never_applied`: a control operation at or below the journal's
+  generation is never applied, receipt or no receipt.
 * `prune_applied_same`: a pruned store applies a command exactly when the unpruned store does.
 * `prune_journal_same`: a pruned store reaches the same journal as the unpruned one.
-* `prune_keeps_current`: pruning up to the journal's generation keeps the current operation's receipt.
-* `superseded_receipts_pruned`: pruning up to the journal's generation leaves only receipts of that generation.
-* `Keys.Inv.init`, `Keys.Inv.step`, `Keys.Inv.reach`: the key record's invariant holds in every reachable state.
-* `lease_verifiable_or_expired`: every signed lease has its key published or can no longer pass a time check.
+* `prune_keeps_current`: pruning up to the journal's generation keeps the
+  current operation's receipt.
+* `superseded_receipts_pruned`: pruning up to the journal's generation leaves
+  only receipts of that generation.
+* `Keys.Inv.init`, `Keys.Inv.step`, `Keys.Inv.reach`: the key record's invariant
+  holds in every reachable state.
+* `lease_verifiable_or_expired`: every signed lease has its key published or can
+  no longer pass a time check.
 * `receipt_verifiable`: every retained receipt's key is published.
 * `current_key_kept`: pruning never removes the current key.
 * `live_key_not_prunable`: a key with an unexpired lease is not prunable at any qualified reading.
 * `retired_key_prunable`: a retired key with no retained receipt can always be pruned.
-* `denial_outlives_its_flag`: after a newer lease raises the floor, leases of a denied generation are still refused.
+* `denial_outlives_its_flag`: after a newer lease raises the floor, leases of a
+  denied generation are still refused.
 * `guards_backed`: every guard is backed.
 -/
 
@@ -209,7 +216,8 @@ theorem Store.Wf.apply {tm : Timing} {st : Store} (wf : st.Wf) (c : Command) :
 applies a command, with the same outcome, exactly when the unpruned store
 does. -/
 theorem prune_applied_same {tm : Timing} {st : Store} (wf : st.Wf) (below : Nat) (c : Command)
-    (out : Outcome) : (st.prune below).reply tm c = .applied out ↔ st.reply tm c = .applied out := by
+    (out : Outcome) :
+    (st.prune below).reply tm c = .applied out ↔ st.reply tm c = .applied out := by
   by_cases held : st.held c = true
   · cases control : controlOf c with
     | none => simp [Store.held, control] at held

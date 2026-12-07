@@ -61,8 +61,10 @@ the whole protocol.
 * `native_single`: every step of the whole protocol is a native transaction.
 * `runtime_reach`: both runtimes reach only states of the whole protocol.
 * `runtime_inv`: the invariant holds in every state either runtime reaches.
-* `runtime_committed_has_object`: in either runtime, a committed session's bytes are at its final key.
-* `runtime_one_writer`: in either runtime, a request that can still take effect at a final key belongs to the session that holds the key.
+* `runtime_committed_has_object`: in either runtime, a committed session's bytes
+  are at its final key.
+* `runtime_one_writer`: in either runtime, a request that can still take effect
+  at a final key belongs to the session that holds the key.
 * `runtime_session_can_finish`: in either runtime, every session can end.
 * `runtime_unknown_settles`: in either runtime, a pending promotion can be answered.
 * `reap_mid_promotion_refused`: no reaper step is accepted while the promotion is pending.

@@ -36,13 +36,18 @@ a pending intent came from (`pending_kept`), where a receipt came from
 ## Theorems
 
 * `Stamped.init`, `Stamped.apply`: every reachable guard state is stamped.
-* `record_incarnation`, `Holds.record`: recording an outcome raises the incarnation exactly when the request took effect, and keeps every earlier claim.
+* `record_incarnation`, `Holds.record`: recording an outcome raises the
+  incarnation exactly when the request took effect, and keeps every earlier
+  claim.
 * `Unanswered.init`, `Unanswered.apply`: the pending operation never already has a receipt.
 * `Holds.apply`: once a receipt's bytes hold, every later guard step keeps the claim true.
 * `record_holds`: recording a stored PUT establishes the claim for the receipt it writes.
-* `pending_kept`: a pending intent after any step other than `begin` was pending before, with the same operation and bytes.
-* `record_receipts`, `record_origin`, `receipt_origin`: a receipt after a step was there before, or records the intent that was pending, with its bytes.
-* `Shaped.init`, `Shaped.apply`: a receipt that says deleted answers a deletion, so a PUT's receipt says stored or not performed.
+* `pending_kept`: a pending intent after any step other than `begin` was pending
+  before, with the same operation and bytes.
+* `record_receipts`, `record_origin`, `receipt_origin`: a receipt after a step
+  was there before, or records the intent that was pending, with its bytes.
+* `Shaped.init`, `Shaped.apply`: a receipt that says deleted answers a deletion,
+  so a PUT's receipt says stored or not performed.
 * `done_kept`, `finish_done`: only `finish` and a database restore change the callers' records.
 * `object_kept`: only a landing request changes what the key holds.
 -/

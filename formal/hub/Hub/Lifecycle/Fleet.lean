@@ -304,13 +304,13 @@ theorem registration_step {s t : State} (step : Step cat stm rtm s t) :
 machine. -/
 theorem schema_reach {s : State} (reach : Star (Step cat stm rtm) State.initial s) :
     Star (Schema.Step cat stm) Schema.State.initial s.schema :=
-  star_project (·.schema) (fun _ _ step => schema_step step) reach
+  Refines.star (view := (·.schema)) (fun _ _ step => schema_step step) reach
 
 /-- The registration state of a reachable fleet is reachable in the
 registration machine. -/
 theorem registration_reach {s : State} (reach : Star (Step cat stm rtm) State.initial s) :
     Star (Registration.Step rtm) Registration.State.initial s.registration :=
-  star_project (·.registration) (fun _ _ step => registration_step step) reach
+  Refines.star (view := (·.registration)) (fun _ _ step => registration_step step) reach
 
 /-! ## The two views agree -/
 
