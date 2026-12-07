@@ -1,12 +1,9 @@
 ##! jansson — C library for encoding, decoding and manipulating JSON data
 {
   lib,
-  mkDerivation,
+  mkCmakePackage,
   mkGithubUpstream,
   stdenv,
-  gnumake,
-  cmake,
-  ninja,
 }: let
   upstream = mkGithubUpstream {
     unitId = "jansson-2";
@@ -46,7 +43,7 @@
   inherit (upstream) version;
   isDarwinCross = stdenv.isCross && stdenv.hostPlatform.isDarwin;
 in
-  mkDerivation {
+  mkCmakePackage {
     platformSupport = lib.packagePlatform.presets.linuxAndDarwinPublic;
     pname = "jansson";
     smokeTest = lib.qualification.cCompileProbe {
@@ -72,60 +69,23 @@ in
     src = upstream.components.main.sources.source;
     update = upstream.update;
 
-    buildDeps = [
-      gnumake
-      cmake
-      ninja
-    ];
     runtimeDeps = [];
     propagatedDeps = [];
 
-    phases = [
-      {
-        name = "unpack";
-        script =
-          if isDarwinCross
-          then ''
-            tar xf $src
-            cd jansson-${version}
+    postUnpack = lib.optionalString isDarwinCross ''
+      # Cross CMake uses static-library try-compiles, which falsely
+      # report ELF symbol-version linker switches as supported. Mach-O
+      # shared libraries do not use GNU symbol-version scripts.
+      sed -i \
+        -e 's/if (SYMVER_WORKS)/if (SYMVER_WORKS AND NOT APPLE)/' \
+        -e 's/if (VSCRIPT_WORKS)/if (VSCRIPT_WORKS AND NOT APPLE)/' \
+        CMakeLists.txt
+    '';
 
-            # Cross CMake uses static-library try-compiles, which falsely
-            # report ELF symbol-version linker switches as supported. Mach-O
-            # shared libraries do not use GNU symbol-version scripts.
-            sed -i \
-              -e 's/if (SYMVER_WORKS)/if (SYMVER_WORKS AND NOT APPLE)/' \
-              -e 's/if (VSCRIPT_WORKS)/if (VSCRIPT_WORKS AND NOT APPLE)/' \
-              CMakeLists.txt
-          ''
-          else ''
-            tar xf $src
-            cd jansson-${version}
-          '';
-      }
-      {
-        name = "configure";
-        script = ''
-          cmake -S . -B build -G Ninja \
-            $cmakeFlags \
-            -DCMAKE_BUILD_TYPE=Release \
-            -DCMAKE_INSTALL_PREFIX=$out \
-            -DCMAKE_INSTALL_LIBDIR=lib \
-            -DJANSSON_BUILD_SHARED_LIBS=ON \
-            -DJANSSON_BUILD_DOCS=OFF
-        '';
-      }
-      {
-        name = "build";
-        script = ''
-          ninja -C build -j$NIX_BUILD_CORES
-        '';
-      }
-      {
-        name = "install";
-        script = ''
-          ninja -C build install
-        '';
-      }
+    cmakeGenerator = "Ninja";
+    cmakeFlags = [
+      "-DJANSSON_BUILD_SHARED_LIBS=ON"
+      "-DJANSSON_BUILD_DOCS=OFF"
     ];
 
     checks = {

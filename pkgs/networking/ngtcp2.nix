@@ -1,17 +1,15 @@
 ##! ngtcp2 — QUIC protocol library
 {
   lib,
-  mkDerivation,
+  mkCmakePackage,
   fetchurl,
-  cmake,
-  ninja,
   pkg-config,
   boringssl,
   nghttp3,
 }: let
   version = "1.25.0";
 in
-  mkDerivation {
+  mkCmakePackage {
     platformSupport = lib.packagePlatform.presets.linuxAndDarwinPublic;
     pname = "ngtcp2";
     smokeTest = lib.qualification.cCompileProbe {
@@ -40,43 +38,19 @@ in
       hash = "sha256-jAy3gz62wLj0Eoh27ecxHuykmBLtP05xokPtiAPRttc=";
     };
 
-    buildDeps = [cmake ninja pkg-config];
+    extraBuildDeps = [pkg-config];
     runtimeDeps = [boringssl nghttp3];
     propagatedDeps = [nghttp3];
 
-    phases = [
-      {
-        name = "unpack";
-        script = ''
-          tar xf "$src"
-          cd ngtcp2-${version}
-        '';
-      }
-      {
-        name = "configure";
-        script = ''
-          cmake -S . -B build -G Ninja \
-            $cmakeFlags \
-            -DCMAKE_BUILD_TYPE=Release \
-            -DCMAKE_INSTALL_PREFIX="$out" \
-            -DCMAKE_INSTALL_LIBDIR=lib \
-            -DENABLE_LIB_ONLY=ON \
-            -DENABLE_OPENSSL=OFF \
-            -DENABLE_BORINGSSL=ON \
-            -DBORINGSSL_INCLUDE_DIR="${boringssl}/include" \
-            -DBORINGSSL_LIBRARIES="${boringssl}/lib/libssl.a;${boringssl}/lib/libcrypto.a" \
-            -DENABLE_SHARED_LIB=ON \
-            -DENABLE_STATIC_LIB=ON
-        '';
-      }
-      {
-        name = "build";
-        script = ''ninja -C build -j"$NIX_BUILD_CORES"'';
-      }
-      {
-        name = "install";
-        script = ''ninja -C build install'';
-      }
+    cmakeGenerator = "Ninja";
+    cmakeFlags = [
+      "-DENABLE_LIB_ONLY=ON"
+      "-DENABLE_OPENSSL=OFF"
+      "-DENABLE_BORINGSSL=ON"
+      "-DBORINGSSL_INCLUDE_DIR=${boringssl}/include"
+      "-DBORINGSSL_LIBRARIES=${boringssl}/lib/libssl.a;${boringssl}/lib/libcrypto.a"
+      "-DENABLE_SHARED_LIB=ON"
+      "-DENABLE_STATIC_LIB=ON"
     ];
 
     checks = {

@@ -1041,11 +1041,6 @@ in
       description = "Redistributable Darwin headers and system link stubs";
       homepage = "https://ziglang.org/";
       license = "APSL-1.1 AND APSL-2.0 AND BSD-3-Clause AND MIT AND (Apache-2.0 WITH Swift-exception)";
-      platforms = [
-        "x86_64-linux"
-        "aarch64-linux"
-        "x86_64-darwin"
-        "aarch64-darwin"
-      ];
+      platforms = lib.packagePlatform.presets.linuxAndDarwinSystems;
     };
   }

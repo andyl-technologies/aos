@@ -212,7 +212,9 @@
     name = "aos-module-library";
   };
   packageModules = import ./build/package-modules.nix {};
+  packageModuleDependencies = import ./packages/module-dependencies.nix;
   packageArtifacts = import ./packages/artifacts.nix {};
+  releaseCompatibility = import ./packages/release-compatibility.nix {lib = finalLib;};
   qualification = import ./qualification.nix {};
   packagePlatform = import ./package-platform.nix {
     inherit lists;
@@ -254,6 +256,8 @@
         }
       );
     installerMedia = import ./build/installer-media.nix;
+    imageMetadata = import ./build/image-metadata.nix;
+    nukeReferences = import ./build-support/nuke-references;
   };
 
   platformMod = import ./platform.nix;
@@ -276,7 +280,7 @@
     // {
       inherit types system;
       inherit submoduleOptionDeclarations submoduleOptions;
-      inherit evalPackageModules packageModuleLibrary packageModules packageArtifacts;
+      inherit evalPackageModules packageModuleLibrary packageModules packageModuleDependencies packageArtifacts releaseCompatibility;
       inherit qualification;
       inherit packagePlatform;
       inherit mkArtifactConsumptionAudit;

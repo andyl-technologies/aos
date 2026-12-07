@@ -1,15 +1,17 @@
 ##! python3-pycparser — C parser implemented in Python
 {
   lib,
-  mkDerivation,
+  mkPythonPackage,
   fetchurl,
   buildPackages,
-  python3,
 }: let
   version = "3.0";
-  sitePackages = "lib/python3.14/site-packages";
+  installCheck = ''
+    PYTHONPATH="$site" ${buildPackages.python3}/bin/python3 -c \
+      'from pycparser import c_parser; c_parser.CParser().parse("int value;")'
+  '';
 in
-  mkDerivation {
+  mkPythonPackage {
     platformSupport = lib.packagePlatform.presets.linuxAndDarwinToolchain;
 
     pname = "python3-pycparser";
@@ -22,40 +24,14 @@ in
       hash = "sha256-YA9J0hcwSlkCrDw34Sgcn+lOTQSJ3mQ6lQTFzf38ayk=";
     };
 
-    buildDeps = [buildPackages.python3 buildPackages.setuptools];
-    runtimeDeps = [python3];
-    propagatedDeps = [python3];
-
-    phases = [
-      {
-        name = "unpack";
-        script = ''
-          tar xf "$src"
-          cd pycparser-${version}
-        '';
-      }
-      {
-        name = "build";
-        script = ''
-          # Setuptools 75 predates the string form of PEP 639 licenses.
-          sed -i 's/license = "BSD-3-Clause"/license = { text = "BSD-3-Clause" }/' pyproject.toml
-          sed -i '/^license-files =/d' pyproject.toml
-
-          export PYTHONPATH=${buildPackages.setuptools}/${sitePackages}
-          ${buildPackages.python3}/bin/python3 setup.py build
-        '';
-      }
-      {
-        name = "install";
-        script = ''
-          export PYTHONPATH=${buildPackages.setuptools}/${sitePackages}
-          ${buildPackages.python3}/bin/python3 setup.py install --prefix="$out"
-
-          PYTHONPATH="$out/${sitePackages}" ${buildPackages.python3}/bin/python3 -c \
-            'from pycparser import c_parser; c_parser.CParser().parse("int value;")'
-        '';
-      }
-    ];
+    buildMode = "setuptools";
+    postPatch = ''
+      # Setuptools 75 predates the string form of PEP 639 licenses.
+      sed -i 's/license = "BSD-3-Clause"/license = { text = "BSD-3-Clause" }/' pyproject.toml
+      sed -i '/^license-files =/d' pyproject.toml
+    '';
+    inherit installCheck;
+    crossInstallCheck = installCheck;
 
     meta = {
       description = "C parser implemented in Python";

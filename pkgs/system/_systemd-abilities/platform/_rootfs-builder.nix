@@ -94,7 +94,7 @@
   firmwarePackages ? [],
   runtimeClosureAudit ? null,
 }: let
-  imageMetadata = import ../../../../lib/build/image-metadata.nix {inherit pkgs;};
+  imageMetadata = lib.build.imageMetadata {inherit pkgs;};
   toplevel = system.config.system.build.toplevel;
   stageInputPaths = system.config.aos.boot.stageInputPaths;
   hostBundleDestination = lib.escapeShellArg ("rootfs" + stageInputPaths.host.bundle);

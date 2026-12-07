@@ -356,6 +356,9 @@ assert !sharedBazelRemoteExec || sharedBazelRemoteSocket != null; let
     mkCargoNextestCheck
     mkGoPackage
     mkBazelPackage
+    mkCmakePackage
+    mkMesonPackage
+    mkPythonPackage
     ;
 
   # callPackage: import a package file and auto-fill its arguments from `self`.
@@ -463,10 +466,16 @@ assert !sharedBazelRemoteExec || sharedBazelRemoteSocket != null; let
   discoveredPackageEntries = discoverPackageEntries ./.;
 
   discoveredPackages = builtins.mapAttrs (pkgName: entry: let
-    acceptsMkDerivation = (builtins.functionArgs (import entry.path)) ? mkDerivation;
+    fnArgs = builtins.functionArgs (import entry.path);
+    acceptsCatalogIdentity =
+      fnArgs
+      ? mkDerivation
+      || fnArgs ? mkCmakePackage
+      || fnArgs ? mkMesonPackage
+      || fnArgs ? mkPythonPackage;
     package = callPackage entry.path {};
   in
-    if !acceptsMkDerivation
+    if !acceptsCatalogIdentity
     then package
     else if package ? overrideAttrs
     then package.overrideAttrs {catalogName = pkgName;}
@@ -572,7 +581,7 @@ assert !sharedBazelRemoteExec || sharedBazelRemoteSocket != null; let
       inherit (bazelSupport) aosBazelToolchains aosBazelCrates aosBazelRepositories;
       inherit (bazelSupport) mkAosBazelWorkspace mkAosBazelBuild mkAosBazelPackage mkAosBazelCheck;
       inherit (bazelSupport) aosBazelWorkspace mkAosBazelShell aosBazelLauncher;
-      inherit mkCargoPackage mkAosCargoPackage mkCargoArtifacts mkCargoNextestCheck mkGoPackage mkBazelPackage;
+      inherit mkCargoPackage mkAosCargoPackage mkCargoArtifacts mkCargoNextestCheck mkGoPackage mkBazelPackage mkCmakePackage mkMesonPackage mkPythonPackage;
       inherit mkOciTools ociTools mkOciMultiPlatformContainer mkOciPackageEvidence;
       inherit callPackage;
       inherit (lib) mkShell;

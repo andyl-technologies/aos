@@ -1,17 +1,14 @@
 ##! gsettings-desktop-schemas — Shared desktop settings schemas
 {
   lib,
-  mkDerivation,
+  mkMesonPackage,
   fetchurl,
-  meson,
-  ninja,
-  pkg-config,
   gettext,
   buildPackages,
 }: let
   version = "50.1";
 in
-  mkDerivation {
+  mkMesonPackage {
     platformSupport = lib.packagePlatform.presets.linuxAndDarwinPublic;
     pname = "gsettings-desktop-schemas";
     smokeTest = lib.qualification.pythonScriptProbe {
@@ -41,44 +38,15 @@ in
     };
 
     # Schema compilation runs during the build, including for Darwin outputs.
-    buildDeps = [meson ninja pkg-config gettext buildPackages.glib.tools];
+    extraBuildDeps = [gettext buildPackages.glib.tools];
     runtimeDeps = [];
     propagatedDeps = [];
 
-    phases = [
-      {
-        name = "unpack";
-        script = ''
-          tar xf "$src"
-          cd gsettings-desktop-schemas-${version}
-        '';
-      }
-      {
-        name = "configure";
-        script = ''
-          meson setup build \
-            $mesonFlags \
-            --prefix="$out" \
-            --buildtype=release \
-            -Dintrospection=false
-        '';
-      }
-      {
-        name = "build";
-        script = ''
-          PYTHONPATH=${buildPackages.meson}/lib/python3/site-packages \
-            ninja -C build -j"$NIX_BUILD_CORES"
-        '';
-      }
-      {
-        name = "install";
-        script = ''
-          PYTHONPATH=${buildPackages.meson}/lib/python3/site-packages \
-            ninja -C build install
-          ${buildPackages.glib.tools}/bin/glib-compile-schemas "$out/share/glib-2.0/schemas"
-        '';
-      }
-    ];
+    mesonLibdir = null;
+    mesonFlags = ["-Dintrospection=false"];
+    postInstall = ''
+      ${buildPackages.glib.tools}/bin/glib-compile-schemas "$out/share/glib-2.0/schemas"
+    '';
 
     meta = {
       description = "GSettings schemas shared by desktop components";

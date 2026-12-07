@@ -1,7 +1,7 @@
 ##! python3-lxml — Python bindings for libxml2 and libxslt
 {
   lib,
-  mkDerivation,
+  mkPythonPackage,
   fetchurl,
   python3,
   setuptools,
@@ -14,7 +14,6 @@
   stdenv,
 }: let
   version = "6.0.2";
-  sitePackages = "lib/python3.14/site-packages";
   pythonForBuild =
     if stdenv.isCross
     then buildPackages.python3
@@ -38,11 +37,8 @@
   pythonCommand =
     "${pythonForBuild}/bin/python3"
     + lib.optionalString stdenv.isCross " .aos-python-for-target.py";
-  pythonEnvironment = ''
-    export PYTHONPATH=${setuptoolsForBuild}/${sitePackages}:${cythonForBuild}/${sitePackages}
-  '';
 in
-  mkDerivation {
+  mkPythonPackage {
     platformSupport = lib.packagePlatform.presets.linuxAndDarwinToolchain;
     pname = "python3-lxml";
     smokeTest = lib.qualification.singleCommandProbe {
@@ -80,11 +76,20 @@ in
       hash = "sha256-IfKTH8GqPCbyyqQHQundSR08No8c7sPDQZKav/MCNTU=";
     };
 
-    buildDeps = [pythonForBuild setuptoolsForBuild cythonForBuild pkg-config];
-    runtimeDeps = [python3 libxml2 libxslt zlib];
-    propagatedDeps = [python3 libxml2 libxslt zlib];
+    buildMode = "custom";
+    buildPython = pythonForBuild;
+    extraBuildDeps = [setuptoolsForBuild cythonForBuild pkg-config];
+    pythonDeps = [libxml2 libxslt zlib];
 
-    phases = [
+    phases = {
+      pythonMajorMinor,
+      sitePackages,
+      ...
+    }: let
+      pythonEnvironment = ''
+        export PYTHONPATH=${setuptoolsForBuild}/${sitePackages}:${cythonForBuild}/${sitePackages}
+      '';
+    in [
       {
         name = "unpack";
         script = ''
@@ -122,7 +127,7 @@ in
             import sys
             import sysconfig
 
-            modules = glob.glob("${python3}/lib/python3.14/_sysconfigdata_*.py")
+            modules = glob.glob("${python3}/lib/python${pythonMajorMinor}/_sysconfigdata_*.py")
             if len(modules) != 1:
                 raise RuntimeError("Expected exactly one target Python sysconfig module")
 
@@ -139,7 +144,7 @@ in
             sys.argv = sys.argv[1:]
             runpy.run_path(sys.argv[0], run_name="__main__")
             PY
-            export CFLAGS="-I${python3}/include/python3.14 ''${CFLAGS:-}"
+            export CFLAGS="-I${python3}/include/python${pythonMajorMinor} ''${CFLAGS:-}"
             export _PYTHON_HOST_PLATFORM=${targetPythonPlatform}
           '';
       }
@@ -171,7 +176,7 @@ in
             import runpy
             import sys
 
-            modules = glob.glob("${python3}/lib/python3.14/_sysconfigdata_*.py")
+            modules = glob.glob("${python3}/lib/python${pythonMajorMinor}/_sysconfigdata_*.py")
             if len(modules) != 1:
                 raise RuntimeError("Expected exactly one target Python sysconfig module")
             suffix = runpy.run_path(modules[0])["build_time_vars"]["EXT_SUFFIX"]

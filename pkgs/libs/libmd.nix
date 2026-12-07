@@ -80,7 +80,7 @@ in
     meta = {
       description = "BSD message-digest functions";
       homepage = "https://www.hadrons.org/software/libmd/";
-      platforms = ["x86_64-linux" "aarch64-linux"];
+      platforms = lib.packagePlatform.presets.linuxSystems;
       license = [
         "BSD-2-Clause"
         "BSD-3-Clause"

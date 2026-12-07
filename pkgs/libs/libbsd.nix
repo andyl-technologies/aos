@@ -83,7 +83,7 @@ in
     meta = {
       description = "BSD compatibility interfaces for Linux";
       homepage = "https://libbsd.freedesktop.org/";
-      platforms = ["x86_64-linux" "aarch64-linux"];
+      platforms = lib.packagePlatform.presets.linuxSystems;
       license = [
         "BSD-2-Clause"
         "BSD-3-Clause"

@@ -1,16 +1,14 @@
 ##! X font encoding library with the complete encoding database.
 {
   lib,
-  mkDerivation,
+  mkMesonPackage,
   fetchurl,
-  buildPackages,
-  stdenv,
   xorgproto,
   zlib,
   encodings,
 }: let
   package = import ./_libfontenc.nix {
-    inherit lib mkDerivation fetchurl buildPackages stdenv xorgproto zlib encodings;
+    inherit lib mkMesonPackage fetchurl xorgproto zlib encodings;
   };
 in
   package.overrideAttrs (_: {

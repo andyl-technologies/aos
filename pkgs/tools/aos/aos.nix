@@ -225,37 +225,20 @@
   };
   outputSelections = (import ./_outputs.nix).aos;
   cliProbe = command:
-    lib.qualification.commandProbe {
+    lib.qualification.pythonScriptProbe {
       primary = {
-        artifacts = [];
-        expected = "The command returns success and documents Usage.";
-        files = {};
         input = "The packaged ${command} command-line interface.";
         operation = "Request its offline help text.";
-        steps = [
-          {
-            argv = ["@python@" "-c" "import subprocess\nresult = subprocess.run(['@out@/bin/${command}', '--help'], capture_output=True, text=True)\nassert result.returncode == 0 and 'Usage' in (result.stdout + result.stderr)\nprint('${command} operation passed')\n"];
-            exit_code = 0;
-            stderr.exact = "";
-            stdout.exact = "${command} operation passed\n";
-          }
-        ];
+        expected = "The command returns success and documents Usage.";
+        script = "import subprocess\nresult = subprocess.run(['@out@/bin/${command}', '--help'], capture_output=True, text=True)\nassert result.returncode == 0 and 'Usage' in (result.stdout + result.stderr)\nprint('${command} operation passed')\n";
+        stdout = "${command} operation passed\n";
       };
       badInput = {
-        artifacts = [];
-        expected = "The command rejects an unsupported option.";
-        files = {};
         input = "An unsupported command-line option.";
         operation = "Reject invalid input before performing an operation.";
-        steps = [
-          {
-            argv = ["@python@" "-c" "import subprocess, sys\nresult = subprocess.run(['@out@/bin/${command}', '--aos-invalid-option'], capture_output=True, text=True)\nassert result.returncode != 0\nsys.stderr.write('${command} rejected invalid input\\n')\nraise SystemExit(7)\n"];
-            exit_code = 7;
-            observes_rejection = true;
-            stderr.exact = "${command} rejected invalid input\n";
-            stdout.exact = "";
-          }
-        ];
+        expected = "The command rejects an unsupported option.";
+        script = "import subprocess, sys\nresult = subprocess.run(['@out@/bin/${command}', '--aos-invalid-option'], capture_output=True, text=True)\nassert result.returncode != 0\nsys.stderr.write('${command} rejected invalid input\\n')\nraise SystemExit(7)\n";
+        stderr = "${command} rejected invalid input\n";
       };
     };
   commonMeta = {
@@ -263,86 +246,21 @@
     homepage = "https://github.com/andyl/andyl-os";
     license = "MIT";
   };
-  commonPlatformSupport = {
-    build = [
-      {
-        abi = ["gnu"];
-        os = ["linux"];
-      }
-    ];
-    host = [
-      {
-        abi = ["gnu"];
-        cpu = ["x86_64" "aarch64"];
-        os = ["linux"];
-      }
-      {
-        abi = ["darwin"];
-        cpu = ["x86_64" "aarch64"];
-        os = ["darwin"];
-      }
-    ];
-    target = [
-      {
-        abi = ["gnu"];
-        cpu = ["x86_64" "aarch64"];
-        os = ["linux"];
-      }
-      {
-        abi = ["darwin"];
-        cpu = ["x86_64" "aarch64"];
-        os = ["darwin"];
-      }
-    ];
-    role = "public-package";
-  };
-  commonSmokeTest = lib.qualification.commandProbe {
-    "primary" = {
-      "artifacts" = [];
-      "expected" = "The command returns success and documents Usage.";
-      "files" = {};
-      "input" = "The packaged aos command-line interface.";
-      "operation" = "Request its offline help text.";
-      "steps" = [
-        {
-          "argv" = [
-            "@python@"
-            "-c"
-            "import subprocess\nresult = subprocess.run([\"@out@/bin/aos\",\"--help\"], capture_output=True, text=True)\nassert result.returncode == 0 and \"Usage\" in (result.stdout + result.stderr), (result.returncode, result.stdout, result.stderr)\nprint(\"aos operation passed\")\n"
-          ];
-          "exit_code" = 0;
-          "stderr" = {
-            "exact" = "";
-          };
-          "stdout" = {
-            "exact" = "aos operation passed\n";
-          };
-        }
-      ];
+  commonPlatformSupport = lib.packagePlatform.presets.linuxAndDarwinToolchain;
+  commonSmokeTest = lib.qualification.pythonScriptProbe {
+    primary = {
+      input = "The packaged aos command-line interface.";
+      operation = "Request its offline help text.";
+      expected = "The command returns success and documents Usage.";
+      script = "import subprocess\nresult = subprocess.run([\"@out@/bin/aos\",\"--help\"], capture_output=True, text=True)\nassert result.returncode == 0 and \"Usage\" in (result.stdout + result.stderr), (result.returncode, result.stdout, result.stderr)\nprint(\"aos operation passed\")\n";
+      stdout = "aos operation passed\n";
     };
-    "badInput" = {
-      "artifacts" = [];
-      "expected" = "The command rejects the unsupported option before performing its main operation.";
-      "files" = {};
-      "input" = "A aos invocation containing an unsupported command-line option.";
-      "operation" = "Parse the unknown option without starting a service or contacting a remote endpoint.";
-      "steps" = [
-        {
-          "argv" = [
-            "@python@"
-            "-c"
-            "import subprocess, sys\nresult = subprocess.run([\"@out@/bin/aos\",\"--aos-invalid-option\"], capture_output=True, text=True)\nassert result.returncode != 0, (result.returncode, result.stdout, result.stderr)\nsys.stderr.write(\"aos rejected invalid input\\n\")\nraise SystemExit(7)\n"
-          ];
-          "exit_code" = 7;
-          "observes_rejection" = true;
-          "stderr" = {
-            "exact" = "aos rejected invalid input\n";
-          };
-          "stdout" = {
-            "exact" = "";
-          };
-        }
-      ];
+    badInput = {
+      input = "A aos invocation containing an unsupported command-line option.";
+      operation = "Parse the unknown option without starting a service or contacting a remote endpoint.";
+      expected = "The command rejects the unsupported option before performing its main operation.";
+      script = "import subprocess, sys\nresult = subprocess.run([\"@out@/bin/aos\",\"--aos-invalid-option\"], capture_output=True, text=True)\nassert result.returncode != 0, (result.returncode, result.stdout, result.stderr)\nsys.stderr.write(\"aos rejected invalid input\\n\")\nraise SystemExit(7)\n";
+      stderr = "aos rejected invalid input\n";
     };
   };
   commonOutputPackages =

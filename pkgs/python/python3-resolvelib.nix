@@ -1,16 +1,13 @@
 ##! python3-resolvelib — Abstract dependency resolution algorithm for Python
 {
   lib,
-  mkDerivation,
+  mkPythonPackage,
   fetchurl,
   python3,
-  buildPackages,
-  stdenv,
 }: let
   version = "1.2.1";
-  sitePackages = "lib/python3.14/site-packages";
 in
-  mkDerivation {
+  mkPythonPackage {
     platformSupport = lib.packagePlatform.presets.linuxAndDarwinPublic;
 
     pname = "python3-resolvelib";
@@ -23,49 +20,14 @@ in
       hash = "sha256-fQiiAi9uFs5AXWC2jDkPBU78/QR31Lm9AZzJQcKPrRw=";
     };
 
-    buildDeps = [buildPackages.python3 buildPackages.setuptools];
-    runtimeDeps = [python3];
-    propagatedDeps = [python3];
-
-    phases = [
-      {
-        name = "unpack";
-        script = ''
-          tar xf "$src"
-          cd resolvelib-${version}
-        '';
-      }
-      {
-        name = "build";
-        script = ''
-          # Build through the declared backend so the installed distribution
-          # metadata matches upstream for importlib.metadata consumers.
-          PYTHONPATH=${buildPackages.setuptools}/${sitePackages} \
-            ${buildPackages.python3}/bin/python3 -c \
-              'from setuptools.build_meta import build_wheel; build_wheel("dist")'
-        '';
-      }
-      {
-        name = "install";
-        script = ''
-          mkdir -p "$out/${sitePackages}" "$out/share/licenses/python3-resolvelib"
-          ${buildPackages.python3}/bin/python3 - <<'PY'
-          import os
-          from pathlib import Path
-          from zipfile import ZipFile
-
-          wheel, = Path("dist").glob("*.whl")
-          with ZipFile(wheel) as archive:
-              archive.extractall(Path(os.environ["out"]) / "${sitePackages}")
-          PY
-          cp LICENSE "$out/share/licenses/python3-resolvelib/"
-          ${lib.optionalString (!stdenv.isCross) ''
-            PYTHONPATH="$out/${sitePackages}" ${python3}/bin/python3 -c \
-              'import importlib.metadata, resolvelib; assert resolvelib.__version__ == importlib.metadata.version("resolvelib") == "${version}"'
-          ''}
-        '';
-      }
-    ];
+    # Build through the declared backend so the installed distribution
+    # metadata matches upstream for importlib.metadata consumers.
+    buildMode = "wheel";
+    licenseFiles = ["LICENSE"];
+    installCheck = ''
+      PYTHONPATH="$site" ${python3}/bin/python3 -c \
+        'import importlib.metadata, resolvelib; assert resolvelib.__version__ == importlib.metadata.version("resolvelib") == "${version}"'
+    '';
 
     smokeTest = let
       # A two-package index: "app" needs any "lib" release in [1, 3).
@@ -109,7 +71,7 @@ in
         resolver = resolvelib.Resolver(Provider(), resolvelib.BaseReporter())
       '';
     in
-      lib.qualification.commandProbe {
+      lib.qualification.singleCommandProbe {
         primary = {
           input = "A two-package index where app requires lib releases 1 or 2.";
           operation = "Resolve app through a minimal provider.";
@@ -122,15 +84,9 @@ in
               print("resolvelib resolution passed")
             '';
           };
-          steps = [
-            {
-              argv = ["@python@" "probe.py"];
-              exit_code = 0;
-              stdout.exact = "resolvelib resolution passed\n";
-              stderr.exact = "";
-            }
-          ];
-          artifacts = [];
+          argv = ["@python@" "probe.py"];
+          stdout = "resolvelib resolution passed\n";
+          stderr = "";
         };
         badInput = {
           input = "A requirement for a lib release the index does not contain.";
@@ -147,16 +103,10 @@ in
               raise SystemExit("resolvelib accepted an unsatisfiable requirement")
             '';
           };
-          steps = [
-            {
-              argv = ["@python@" "probe.py"];
-              exit_code = 7;
-              observes_rejection = true;
-              stdout.exact = "";
-              stderr.exact = "resolvelib rejected invalid input\n";
-            }
-          ];
-          artifacts = [];
+          argv = ["@python@" "probe.py"];
+          exitCode = 7;
+          stdout = "";
+          stderr = "resolvelib rejected invalid input\n";
         };
       };
 

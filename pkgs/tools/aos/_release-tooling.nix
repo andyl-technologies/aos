@@ -32,7 +32,7 @@
   # is the identity the coordinator pins for that platform.
   executors,
 }: let
-  platforms = ["x86_64-linux" "aarch64-linux" "x86_64-darwin" "aarch64-darwin"];
+  platforms = lib.packagePlatform.presets.linuxAndDarwinSystems;
 
   # The wrapper names its own closure so the coordinator binds the tooling
   # path even when the CLI itself lives in a different store path.
