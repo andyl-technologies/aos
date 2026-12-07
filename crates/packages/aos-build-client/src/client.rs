@@ -43,9 +43,7 @@ pub struct AosClient {
     view: String,
 }
 
-// ---------------------------------------------------------------------------
 // Input validation helpers
-// ---------------------------------------------------------------------------
 
 /// Validate that a view name is non-empty and contains no path traversal.
 fn validate_view(view: &str) -> Result<()> {
@@ -171,9 +169,7 @@ impl AosClient {
         })
     }
 
-    // -----------------------------------------------------------------------
     // Cache operations
-    // -----------------------------------------------------------------------
 
     /// Fetch the cache info for the configured view.
     ///
@@ -417,9 +413,7 @@ impl AosClient {
         Ok(resp.into_owned().paths)
     }
 
-    // -----------------------------------------------------------------------
     // Build operations
-    // -----------------------------------------------------------------------
 
     /// Trigger a remote build and return a stream of build events.
     ///
@@ -502,9 +496,7 @@ impl AosClient {
         Ok(())
     }
 
-    // -----------------------------------------------------------------------
     // GC operations
-    // -----------------------------------------------------------------------
 
     /// Trigger garbage collection on the server.
     ///
@@ -537,9 +529,7 @@ impl AosClient {
         Ok(resp.into_owned())
     }
 
-    // -----------------------------------------------------------------------
     // Auth operations
-    // -----------------------------------------------------------------------
 
     /// Exchange a provisioning token for a JWT access token.
     ///

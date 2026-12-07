@@ -21,6 +21,54 @@ use crate::compress::streaming_compress;
 use crate::discover;
 use crate::progress::CacheReporter;
 
+/// Parameters describing one fixed-output derivation prefetch operation.
+#[derive(Debug, Clone)]
+pub struct PrefetchRequest<'a> {
+    /// Nix installables to resolve to derivations.
+    pub installables: &'a [String],
+    /// Optional Nix expression file (`-f`).
+    pub file: Option<&'a str>,
+    /// Optional attribute path (`-A`).
+    pub attr: Option<&'a str>,
+    /// Optional raw Nix expression (`-E`).
+    pub expr: Option<&'a str>,
+    /// Optional target system architecture override.
+    pub target: Option<&'a str>,
+    /// Reserved concurrency hint (currently unused; uploads run sequentially).
+    pub jobs: usize,
+    /// Print missing sources without realising or uploading them.
+    pub dry_run: bool,
+}
+
+/// Positional compatibility wrapper around [`prefetch`].
+///
+/// # Errors
+///
+/// Propagates any error returned by [`prefetch`].
+#[allow(clippy::too_many_arguments)]
+pub async fn run_prefetch(
+    printer: &dyn CacheReporter,
+    backend: &dyn CacheBackend,
+    installables: &[String],
+    file: Option<&str>,
+    attr: Option<&str>,
+    expr: Option<&str>,
+    target: Option<&str>,
+    jobs: usize,
+    dry_run: bool,
+) -> Result<()> {
+    let request = PrefetchRequest {
+        installables,
+        file,
+        attr,
+        expr,
+        target,
+        jobs,
+        dry_run,
+    };
+    prefetch(printer, backend, &request).await
+}
+
 /// Discovers, realises, and pushes the missing sources of a build.
 ///
 /// The pipeline is:
@@ -33,10 +81,10 @@ use crate::progress::CacheReporter;
 /// 4. Push each realised source to the cache as a zstd-compressed NAR
 ///    (level 3) plus its narinfo.
 ///
-/// With `dry_run` the missing sources and their URLs are printed and
+/// With `request.dry_run` the missing sources and their URLs are printed and
 /// nothing is fetched. FODs that fail to realise, or whose path info
 /// cannot be read, are skipped with a warning so one dead upstream
-/// mirror does not abort the whole prefetch. The `_jobs` parameter is
+/// mirror does not abort the whole prefetch. `request.jobs` is
 /// currently unused; uploads run sequentially.
 ///
 /// # Errors
@@ -44,18 +92,21 @@ use crate::progress::CacheReporter;
 /// Returns an error if derivation resolution or FOD discovery fails, if
 /// the cache missing-query fails, or if compressing or uploading a
 /// realised source fails.
-#[allow(clippy::too_many_arguments)]
-pub async fn run_prefetch(
+pub async fn prefetch(
     printer: &dyn CacheReporter,
     backend: &dyn CacheBackend,
-    installables: &[String],
-    file: Option<&str>,
-    attr: Option<&str>,
-    expr: Option<&str>,
-    target: Option<&str>,
-    _jobs: usize,
-    dry_run: bool,
+    request: &PrefetchRequest<'_>,
 ) -> Result<()> {
+    let PrefetchRequest {
+        installables,
+        file,
+        attr,
+        expr,
+        target,
+        jobs: _jobs,
+        dry_run,
+    } = *request;
+
     let start = Instant::now();
     let nix = NixCli::new(0);
 

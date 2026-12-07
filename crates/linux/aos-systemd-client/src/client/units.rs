@@ -436,3 +436,114 @@ pub(super) fn route_pinned_completion(jobs: &Mutex<PinnedJobRegistry>, path_key:
     registry.waiters.clear();
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const VALID_SHA: &str =
+        "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+    #[test]
+    fn encode_uri_path_segment_preserves_safe_chars_and_encodes_specials() {
+        assert_eq!(encode_uri_path_segment("foo-bar_1.service"), "foo-bar_1.service");
+        assert_eq!(encode_uri_path_segment("app@prod/1"), "app%40prod%2F1");
+        assert_eq!(encode_uri_path_segment("a b%c"), "a%20b%25c");
+    }
+
+    #[test]
+    fn unit_revision_receipt_uri_validates_prefix_length_and_hex_case() {
+        let uri = unit_revision_receipt_uri("demo@1.service", VALID_SHA).expect("valid sha256");
+        assert!(uri.starts_with(UNIT_REVISION_RECEIPT_PREFIX));
+        assert!(uri.contains("demo%401.service/sha256/"));
+
+        assert!(unit_revision_receipt_uri("demo.service", "md5:1234").is_none());
+        assert!(unit_revision_receipt_uri("demo.service", "sha256:deadbeef").is_none());
+        assert!(
+            unit_revision_receipt_uri("demo.service", &format!("sha256:{}", "A".repeat(64)))
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn require_unit_revision_enforces_single_exact_receipt_marker() {
+        let expected_uri =
+            unit_revision_receipt_uri("demo.service", VALID_SHA).expect("expected uri");
+        let other_uri = unit_revision_receipt_uri(
+            "demo.service",
+            &format!("sha256:{}", "f".repeat(64)),
+        )
+        .expect("other uri");
+
+        // Exact single AOS receipt alongside unrelated documentation passes.
+        require_unit_revision(
+            "demo.service",
+            &["https://example.invalid/docs".to_string(), expected_uri.clone()],
+            VALID_SHA,
+        )
+        .expect("exact match must pass");
+
+        // Missing AOS receipt fails with UnitRevisionUnknown.
+        assert!(matches!(
+            require_unit_revision("demo.service", &["man:demo(8)".to_string()], VALID_SHA),
+            Err(Error::UnitRevisionUnknown { .. })
+        ));
+
+        // Duplicate AOS receipts fail closed with UnitRevisionUnknown.
+        assert!(matches!(
+            require_unit_revision(
+                "demo.service",
+                &[expected_uri.clone(), expected_uri.clone()],
+                VALID_SHA,
+            ),
+            Err(Error::UnitRevisionUnknown { .. })
+        ));
+
+        // Mismatched revision fails with UnitRevisionChanged.
+        assert!(matches!(
+            require_unit_revision("demo.service", &[other_uri], VALID_SHA),
+            Err(Error::UnitRevisionChanged { .. })
+        ));
+
+        // Invalid expected revision string fails closed.
+        assert!(matches!(
+            require_unit_revision("demo.service", &[expected_uri], "not-a-sha"),
+            Err(Error::UnitRevisionUnknown { .. })
+        ));
+    }
+
+    #[test]
+    fn route_pinned_completion_delivers_waiters_and_detects_overflow() {
+        let jobs = Mutex::new(PinnedJobRegistry::default());
+        let (tx, mut rx) = tokio::sync::oneshot::channel();
+        {
+            let mut reg = lock_pinned_registry(&jobs);
+            reg.active_submissions = 1;
+            reg.waiters
+                .entry("/org/freedesktop/systemd1/job/1".to_string())
+                .or_default()
+                .insert(1, tx);
+        }
+
+        route_pinned_completion(
+            &jobs,
+            "/org/freedesktop/systemd1/job/1".to_string(),
+            JobResult::Done,
+        );
+        assert_eq!(rx.try_recv().expect("delivered"), JobResult::Done);
+        assert!(!lock_pinned_registry(&jobs).overflowed);
+
+        // Filling past PINNED_COMPLETION_LIMIT triggers overflow and clears maps.
+        for i in 0..PINNED_COMPLETION_LIMIT {
+            route_pinned_completion(
+                &jobs,
+                format!("/org/freedesktop/systemd1/job/extra/{i}"),
+                JobResult::Done,
+            );
+        }
+        let reg = lock_pinned_registry(&jobs);
+        assert!(reg.overflowed);
+        assert!(reg.completed.is_empty());
+        assert!(reg.waiters.is_empty());
+    }
+}
+

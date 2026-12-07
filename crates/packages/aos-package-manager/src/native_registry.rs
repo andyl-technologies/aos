@@ -68,6 +68,11 @@ pub struct VerifiedRegistryRoots {
 
 impl VerifiedRegistryRoots {
     /// Returns the admitted NAR identity and original authority of `root` for a generation record.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `root` is not covered by an admitted catalog or if
+    /// dumping its NAR hash, size, or references fails.
     pub fn input_identity(
         &mut self,
         root: &str,
@@ -96,6 +101,12 @@ impl VerifiedRegistryRoots {
         })
     }
 
+    /// Opens a registry-backed admission checker backed by `executable` and `receipts`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `executable` is not an absolute path, if `receipts`
+    /// has no parent directory, or if loading retained admission receipts fails.
     pub fn new(executable: PathBuf, receipts: &Path) -> Result<Self> {
         ensure!(
             executable.is_absolute(),

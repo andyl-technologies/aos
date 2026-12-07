@@ -550,15 +550,14 @@ async fn upload_blob(
                     ..checkpoint
                 },
                 None => {
-                    match start_upload(client, reference, descriptor, scope, &options.cancellation)
-                        .await?
-                    {
-                        StartOutcome::Complete => {
-                            complete_event(options, descriptor);
-                            return Ok(());
-                        }
-                        StartOutcome::Upload(checkpoint) => checkpoint,
-                    }
+                    let StartOutcome::Upload(checkpoint) =
+                        start_upload(client, reference, descriptor, scope, &options.cancellation)
+                            .await?
+                    else {
+                        complete_event(options, descriptor);
+                        return Ok(());
+                    };
+                    checkpoint
                 }
             }
         }
@@ -583,15 +582,14 @@ async fn upload_blob(
             }
             MountOutcome::Upload(checkpoint) => checkpoint,
             MountOutcome::Unavailable => {
-                match start_upload(client, reference, descriptor, scope, &options.cancellation)
-                    .await?
-                {
-                    StartOutcome::Complete => {
-                        complete_event(options, descriptor);
-                        return Ok(());
-                    }
-                    StartOutcome::Upload(checkpoint) => checkpoint,
-                }
+                let StartOutcome::Upload(checkpoint) =
+                    start_upload(client, reference, descriptor, scope, &options.cancellation)
+                        .await?
+                else {
+                    complete_event(options, descriptor);
+                    return Ok(());
+                };
+                checkpoint
             }
         },
     };

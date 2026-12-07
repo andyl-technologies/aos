@@ -123,9 +123,7 @@ impl NixRunner {
         Self::find_root()
     }
 
-    // ------------------------------------------------------------------
     // Public high-level operations
-    // ------------------------------------------------------------------
 
     /// Runs `nix-build default.nix -A <attr>` and returns the resulting store
     /// path.  An optional `out_link` places the result symlink at the given

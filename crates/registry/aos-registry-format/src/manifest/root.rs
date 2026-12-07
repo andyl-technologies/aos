@@ -60,9 +60,7 @@ impl AttestationMeta {
     }
 }
 
-// ---------------------------------------------------------------------------
 // Committed root config (`registry.toml`)
-// ---------------------------------------------------------------------------
 
 use anyhow::{Context, Result, bail};
 
@@ -229,9 +227,7 @@ fn default_cache_priority() -> u32 {
     100
 }
 
-// ---------------------------------------------------------------------------
 // Committed trust roster (`keys.toml`)
-// ---------------------------------------------------------------------------
 
 /// The `keys.toml` schema version this build reads and writes.
 pub const KEYS_TOML_SCHEMA: u32 = 1;
@@ -317,9 +313,7 @@ pub fn parse_keys_toml(content: &str) -> Result<KeysToml> {
     Ok(roster)
 }
 
-// ---------------------------------------------------------------------------
 // Package name validation and document parsing
-// ---------------------------------------------------------------------------
 
 /// Validate a registry package name for path and schema safety.
 ///

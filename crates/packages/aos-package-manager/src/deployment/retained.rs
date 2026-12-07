@@ -40,6 +40,16 @@ pub struct RetainedStoreRoots {
 }
 
 impl RetainedStoreRoots {
+    /// Opens a read-locked snapshot of the store roots retained by `profile`.
+    ///
+    /// When `profile` has no deployment journals yet, returns an empty set without
+    /// holding a journal snapshot.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when only one journal file exists, journal inspection or
+    /// committed-generation validation fails, admission receipts cannot be loaded
+    /// or verified, or any retained root fails store-identity admission.
     pub fn open(profile: &Path, executable: &Path) -> Result<Self> {
         let directory = profile.join("deployment");
         let generations = journal_exists(&directory.join("generations.journal"))?;
@@ -110,6 +120,7 @@ impl RetainedStoreRoots {
         })
     }
 
+    /// Returns the authenticated Nix store roots retained by the profile snapshot.
     pub fn roots(&self) -> &[String] {
         &self.roots
     }

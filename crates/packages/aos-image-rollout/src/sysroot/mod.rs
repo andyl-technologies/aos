@@ -54,9 +54,7 @@ pub use activatability::{
     RetainedActivatabilityReport, RetainedActivationMode, RetainedTargetKind,
 };
 
-// ---------------------------------------------------------------------------
 // Kernel upgrade mode
-// ---------------------------------------------------------------------------
 
 /// How to complete an immutable system-image transition after staging.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -68,9 +66,7 @@ pub enum SystemTransitionMode {
     Reboot,
 }
 
-// ---------------------------------------------------------------------------
 // Constants
-// ---------------------------------------------------------------------------
 
 /// File name of the generation-state JSON inside the system profile dir.
 pub use aos_package_manager::sysroot_info::{
@@ -461,9 +457,7 @@ pub async fn rollback_image_generation(
     image_rollout::submit_image_selection(config, candidate, transition_mode, drain, printer)
 }
 
-// ---------------------------------------------------------------------------
 // Image download
-// ---------------------------------------------------------------------------
 
 /// Ensures an authenticated image artifact is present in the local store.
 async fn download_image(

@@ -20,28 +20,32 @@ use crate::compress::streaming_import_with_buffer_size;
 use crate::progress::{CacheReporter, format_bytes};
 use crate::resolve::resolve_installables;
 
-/// Downloads and imports all closure paths missing from the local store.
-///
-/// The pipeline is:
-///
-/// 1. Resolve `installables` / `file` / `attr` / `expr` to store paths.
-/// 2. Enumerate the combined closure and check local validity.
-/// 3. For each missing path: fetch narinfo, download the compressed NAR,
-///    and import it with `nix-store --import`.
-///
-/// `jobs` caps concurrent downloads (a value of `0` is treated as `1`);
-/// `max_bandwidth` accepts a human-readable rate such as `"100MB/s"`
-/// (see [`bandwidth::parse_bandwidth`]) and `None` means unlimited. With
-/// `dry_run` the missing paths are printed and nothing is downloaded.
-///
-/// A path that imports but fails post-import validation only produces a
-/// warning; the pull continues with the remaining paths.
+/// Parameters describing one binary-cache pull operation.
+#[derive(Debug, Clone)]
+pub struct PullRequest<'a> {
+    /// Nix installables or store paths to resolve.
+    pub installables: &'a [String],
+    /// Optional Nix expression file (`-f`).
+    pub file: Option<&'a str>,
+    /// Optional attribute path (`-A`).
+    pub attr: Option<&'a str>,
+    /// Optional raw Nix expression (`-E`).
+    pub expr: Option<&'a str>,
+    /// Optional target system architecture override.
+    pub target: Option<&'a str>,
+    /// Maximum concurrent downloads (`0` is treated as `1`).
+    pub jobs: usize,
+    /// Optional human-readable bandwidth cap (for example `"100MB/s"`).
+    pub max_bandwidth: Option<&'a str>,
+    /// Print missing paths without downloading or importing them.
+    pub dry_run: bool,
+}
+
+/// Positional compatibility wrapper around [`pull`].
 ///
 /// # Errors
 ///
-/// Returns an error if installable resolution, closure enumeration,
-/// local validity checks, bandwidth parsing, a narinfo or NAR fetch, or
-/// a `nix-store --import` invocation fails.
+/// Propagates any error returned by [`pull`].
 #[allow(clippy::too_many_arguments)]
 pub async fn run_pull(
     printer: &dyn CacheReporter,
@@ -55,6 +59,57 @@ pub async fn run_pull(
     max_bandwidth: Option<&str>,
     dry_run: bool,
 ) -> Result<()> {
+    let request = PullRequest {
+        installables,
+        file,
+        attr,
+        expr,
+        target,
+        jobs,
+        max_bandwidth,
+        dry_run,
+    };
+    pull(printer, backend, &request).await
+}
+
+/// Downloads and imports all closure paths missing from the local store.
+///
+/// The pipeline is:
+///
+/// 1. Resolve `installables` / `file` / `attr` / `expr` to store paths.
+/// 2. Enumerate the combined closure and check local validity.
+/// 3. For each missing path: fetch narinfo, download the compressed NAR,
+///    and import it with `nix-store --import`.
+///
+/// `request.jobs` caps concurrent downloads (a value of `0` is treated as `1`);
+/// `request.max_bandwidth` accepts a human-readable rate such as `"100MB/s"`
+/// (see [`bandwidth::parse_bandwidth`]) and `None` means unlimited. With
+/// `request.dry_run` the missing paths are printed and nothing is downloaded.
+///
+/// A path that imports but fails post-import validation only produces a
+/// warning; the pull continues with the remaining paths.
+///
+/// # Errors
+///
+/// Returns an error if installable resolution, closure enumeration,
+/// local validity checks, bandwidth parsing, a narinfo or NAR fetch, or
+/// a `nix-store --import` invocation fails.
+pub async fn pull(
+    printer: &dyn CacheReporter,
+    backend: &dyn CacheBackend,
+    request: &PullRequest<'_>,
+) -> Result<()> {
+    let PullRequest {
+        installables,
+        file,
+        attr,
+        expr,
+        target,
+        jobs,
+        max_bandwidth,
+        dry_run,
+    } = *request;
+
     let start = Instant::now();
     let nix = NixCli::new(0);
 

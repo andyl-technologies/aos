@@ -375,17 +375,16 @@ impl CacheBackend for HttpBackend {
                 None => self.create_object_upload(relative_path, size).await?,
             };
             if let Some(url) = admitted_url {
-                return hub::put_admitted_static_file(
-                    &self.transport,
+                let upload = hub::AdmittedStaticFile {
                     relative_path,
-                    &url,
+                    admitted_url: &url,
                     source,
                     content_type,
                     cache_control,
                     content_disposition,
                     sha256,
-                )
-                .await;
+                };
+                return hub::put_admitted_static_file(&self.transport, &upload).await;
             }
             if !multipart_v1 {
                 anyhow::bail!(

@@ -63,9 +63,7 @@ pub(super) fn write_release_trust_receipt(path: &Path, bytes: &[u8]) -> Result<(
     result
 }
 
-// ---------------------------------------------------------------------------
 // Trust helpers
-// ---------------------------------------------------------------------------
 
 /// `true` when signature verification is enforced for this registry.
 ///

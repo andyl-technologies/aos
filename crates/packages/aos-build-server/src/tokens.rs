@@ -437,9 +437,7 @@ impl TokenStore {
     }
 }
 
-// ---------------------------------------------------------------------------
 // Internal helpers
-// ---------------------------------------------------------------------------
 
 /// Intermediate row read from SQLite before JSON deserialization.
 struct RawRow {

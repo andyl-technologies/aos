@@ -67,6 +67,11 @@ pub struct NativeDeploymentArgs {
 }
 
 impl NativeDeploymentArgs {
+    /// Parses CLI arguments into a validated [`NativeDeploymentCommand`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when `--admission-sha256` is not a valid SHA-256 digest.
     pub fn command(&self) -> Result<NativeDeploymentCommand> {
         Ok(NativeDeploymentCommand {
             input: self.input.clone(),
@@ -724,9 +729,16 @@ pub fn apply(command: &NativeDeploymentCommand, cancellation: &CancellationToken
     apply_in(command, cancellation, None)
 }
 
-// The boot consumer validates retained source authority before entering this
-// shared apply path. Admission and evaluated desired content are still checked;
-// the recovery identity is compared with the current publication under its lock.
+/// Applies a native deployment after the boot consumer has validated a recovered publication.
+///
+/// Admission and evaluated desired content are still verified, and `recovered`
+/// is compared with the current publication under its lock before committing.
+///
+/// # Errors
+///
+/// Returns an error for invalid immutable documents, missing authentication,
+/// changed NAR contents or references, a publication mismatch with `recovered`,
+/// journal errors, or failed resource effects.
 pub fn apply_after_recovery(
     command: &NativeDeploymentCommand,
     cancellation: &CancellationToken,
@@ -1049,6 +1061,12 @@ fn check_root(root: &str) -> Result<()> {
     Ok(())
 }
 
+/// Reads a bounded native document from `path`, verifying store immutability for `/nix/store` paths.
+///
+/// # Errors
+///
+/// Returns an error if `path` is not a regular file, exceeds `GRAPH_LIMITS.max_bytes`,
+/// fails `/nix/store` immutability verification, or cannot be read.
 pub fn read_regular_document(path: &Path) -> Result<Vec<u8>> {
     if path.starts_with("/nix/store") {
         let executable = crate::install::native::packaged_path("AOS_NIX_STORE")?;

@@ -97,9 +97,7 @@ fn acquire_lock(lock_path: &Path) -> Result<RegistryStateLock> {
     Ok(RegistryStateLock { _lock: lock })
 }
 
-// ---------------------------------------------------------------------------
 // Load / save
-// ---------------------------------------------------------------------------
 
 /// Load state from a registry config file's `[registry.state]` section.
 ///
@@ -393,9 +391,7 @@ fn find_section(content: &str, header: &str) -> Option<usize> {
     None
 }
 
-// ---------------------------------------------------------------------------
 // Tests
-// ---------------------------------------------------------------------------
 
 #[cfg(test)]
 mod tests {

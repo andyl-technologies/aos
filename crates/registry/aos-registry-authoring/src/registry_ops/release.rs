@@ -21,8 +21,8 @@ use crate::registry_ops::git::{
     current_git_head, git2_identity, is_bare_repo, log_commits, rev_parse_optional, status_entries,
 };
 use crate::registry_ops::publish::{
-    publish_to_registry_directory, validate_release_publish_metadata,
-    validate_release_publish_signing_identity,
+    PublishRequest, RegistryPublishTarget, publish_to_registry_directory,
+    validate_release_publish_metadata, validate_release_publish_signing_identity,
 };
 use crate::registry_ops::signing::{
     ResolvedSigningKey, registry_config_by_name, resolve_producer_signing_key,

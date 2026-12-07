@@ -15,8 +15,8 @@ use super::native_artifacts::publish_native_artifacts;
 use super::provenance::resolve_package_provenance_signer;
 use super::publication_inventory::{evaluate_package, publication_group};
 use super::publish::{
-    RegistryPublishLock, ensure_writable_registry_clone, publish_canonical_named_output,
-    publish_to_registry_directory,
+    CanonicalNamedOutput, PublishRequest, RegistryPublishLock, RegistryPublishTarget,
+    ensure_writable_registry_clone, publish_canonical_named_output, publish_to_registry_directory,
 };
 use super::signing::resolve_producer_signing_key;
 use super::store_paths::{
@@ -26,29 +26,33 @@ use aos_registry_client::config::ApmConfig;
 use aos_registry_client::registry::store;
 use aos_registry_format::consumer::validate_registry_name;
 
-#[allow(clippy::too_many_arguments)]
 pub(super) async fn publish_evaluated_package(
     config: &ApmConfig,
     registry_dir: &Path,
     registry_name: &str,
-    store_path: &str,
-    name_override: Option<&str>,
-    version_override: Option<&str>,
-    platform_override: Option<&str>,
-    description: Option<&str>,
-    homepage: Option<&str>,
-    license: Option<&str>,
-    maintainer: Option<&str>,
-    previous: Option<&str>,
-    source_drv: Option<&str>,
-    bless: bool,
-    no_ca: bool,
-    no_commit: bool,
-    message: Option<&str>,
-    key: Option<&str>,
-    key_id: Option<&str>,
+    request: &PublishRequest<'_>,
     printer: &Printer,
 ) -> Result<()> {
+    let PublishRequest {
+        store_path,
+        name_override,
+        version_override,
+        platform_override,
+        description,
+        homepage,
+        license,
+        maintainer,
+        previous,
+        source_drv,
+        bless,
+        no_ca,
+        no_commit,
+        message,
+        key,
+        key_id,
+        ..
+    } = *request;
+
     if name_override.is_some()
         || version_override.is_some()
         || description.is_some()
@@ -88,6 +92,13 @@ pub(super) async fn publish_evaluated_package(
     let _publish_lock = RegistryPublishLock::acquire(registry_dir)?;
     require_clean_publication_tree(registry_dir)?;
     let internal_printer = Printer::new(0, true, false);
+    let target = RegistryPublishTarget {
+        config,
+        dir: registry_dir,
+        name: registry_name,
+        store: &store,
+        printer: &internal_printer,
+    };
     let publication_result = async {
         for package in &packages {
             let publication = package
@@ -100,50 +111,45 @@ pub(super) async fn publish_evaluated_package(
                 .iter()
                 .find(|output| output.name == "out")
                 .context("subpackage lacks a primary payload")?;
-            publish_to_registry_directory(
-                config,
-                registry_dir,
-                registry_name,
-                &primary.store_path,
-                Some(&package.name),
-                Some(&publication.version),
-                Some(&platform),
-                Some(&publication.description),
-                publication.homepage.as_deref(),
-                Some(&publication.license_expression),
-                Some(&maintainer),
-                false,
+            let subpackage_request = PublishRequest {
+                store_path: &primary.store_path,
+                name_override: Some(&package.name),
+                version_override: Some(&publication.version),
+                platform_override: Some(&platform),
+                description: Some(&publication.description),
+                homepage: publication.homepage.as_deref(),
+                license: Some(&publication.license_expression),
+                maintainer: Some(&maintainer),
+                sysroot: false,
                 previous,
-                Some(&package.derivation),
-                &[],
-                &[],
-                &[],
-                &[],
-                &[],
+                source_drv: Some(&package.derivation),
+                image_payload_paths: &[],
+                image_disk_paths: &[],
+                image_info_paths: &[],
+                image_formats: &[],
+                image_contract_schemas: &[],
                 bless,
                 no_ca,
-                true,
-                None,
-                None,
-                None,
-                Some(&mut provenance_signer),
-                &store,
-                &internal_printer,
-            )
-            .await?;
+                no_commit: true,
+                message: None,
+                key: None,
+                key_id: None,
+                registry: None,
+            };
+            publish_to_registry_directory(&target, &subpackage_request, Some(&mut provenance_signer))
+                .await?;
 
             for output in package.outputs.iter().filter(|output| output.name != "out") {
-                publish_canonical_named_output(
-                    registry_dir,
-                    registry_name,
-                    &output.store_path,
-                    &package.name,
-                    &publication.version,
-                    &platform,
-                    &output.name,
-                    &store,
-                    &internal_printer,
-                )?;
+                let named_output = CanonicalNamedOutput {
+                    dir: registry_dir,
+                    registry: registry_name,
+                    store_path: &output.store_path,
+                    package: &package.name,
+                    version: &publication.version,
+                    platform: &platform,
+                    output: &output.name,
+                };
+                publish_canonical_named_output(&named_output, &store, &internal_printer)?;
             }
 
             publish_native_artifacts(registry_dir, package, &platform, &store, &internal_printer)?;

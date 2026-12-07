@@ -86,8 +86,9 @@ pub(crate) use metadata::record_named_output;
 pub(crate) use native_artifacts::publish_native_documents;
 
 pub(crate) use provenance::require_active_registry_key;
-pub use publish::publish;
+pub use publish::{PublishRequest, publish};
 pub(crate) use publish::{
+    CanonicalNamedOutput, CanonicalReleaseEntry, RegistryPublishTarget,
     preload_canonical_release_entries, publish_canonical_named_output,
     publish_canonical_release_entry,
 };

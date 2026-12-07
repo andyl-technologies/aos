@@ -1028,9 +1028,7 @@ fn commit_tree<'a>(repo: &'a git2::Repository, commit: &str) -> Result<git2::Tre
     commit.tree().context("reading commit tree")
 }
 
-// ---------------------------------------------------------------------------
 // Transport
-// ---------------------------------------------------------------------------
 
 /// Fetch `refspecs` from `url` into the repository at `repo_dir`.
 ///

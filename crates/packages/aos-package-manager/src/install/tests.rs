@@ -5,6 +5,7 @@ use std::os::unix::fs::symlink;
 use tempfile::TempDir;
 
 use crate::profile::Generation;
+use crate::registry::keys;
 use aos_registry_format::consumer::AttestationMeta;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -43,19 +44,18 @@ fn base_provided_root_does_not_skip_other_requested_roots_or_split_json() {
     assert_eq!(provided.len(), 1);
     assert_eq!(closures.len(), 1);
     assert_eq!(closures[0].root.name, "nginx");
-    let result = install_result_json(
-        "installed",
-        &["curl".into(), "nginx".into()],
-        &closures,
-        false,
-        false,
-        false,
-        false,
-        &[],
-        0,
-        0,
-        None,
-    );
+    let options = InstallOptions::default();
+    let result = install_result_json(&InstallResultSummary {
+        status: "installed",
+        packages: &["curl".into(), "nginx".into()],
+        closures: &closures,
+        options: &options,
+        dry_run: false,
+        resolved_downloads: &[],
+        downloaded: 0,
+        imported: 0,
+        generation: None,
+    });
     let encoded = serde_json::to_string(&result).expect("one install result");
     let decoded: serde_json::Value = serde_json::from_str(&encoded).expect("one JSON document");
     assert_eq!(decoded["requested"], serde_json::json!(["curl", "nginx"]));
@@ -424,7 +424,7 @@ fn write_transparency_log(root: &Path, registry_name: &str, meta: &PackageMeta, 
     };
     let path = root
         .join(registry_name)
-        .join(provenance::PACKAGE_PROVENANCE_TRANSPARENCY_LOG);
+        .join(crate::provenance::PACKAGE_PROVENANCE_TRANSPARENCY_LOG);
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
     std::fs::write(
         &path,

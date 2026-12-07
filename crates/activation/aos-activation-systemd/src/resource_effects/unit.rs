@@ -531,6 +531,7 @@ pub(super) async fn execute(invocation: &Invocation, action: &str, ability: &str
             "unit ownership record owner differs"
         );
     }
+
     let manager = PinnedSystemdManager::connect().await?;
     let group = if ability == "resourceGroup" {
         Some(serde_json::from_value::<ResourceGroup>(
@@ -540,46 +541,16 @@ pub(super) async fn execute(invocation: &Invocation, action: &str, ability: &str
         None
     };
     let seed = group.as_ref().map(resource_group::seed_text).transpose()?;
-    if let Some(owned_state) = &previous
-        && let Some(image) = &owned_state.image
-    {
-        ensure!(
-            !owned_state.complete
-                && owned_state.retiring.is_none()
-                && owned_state.desired == desired
-                && group.as_ref().is_some_and(|input| input.bootstrap),
-            "finish pending image group conversion before changing policy"
-        );
-        resource_group::alias_at(
-            &unit_path(&desired),
-            image,
-            seed.as_deref()
-                .context("adopted image alias is not a group")?,
-            &desired.text,
-            resource_group::read_member,
-        )?;
-    }
-    let initial_image = if previous.is_none()
-        && action != "remove"
-        && invocation.action == aos_activation::activation::Action::Apply
-    {
-        group
-            .as_ref()
-            .map(|input| {
-                resource_group::initial_at(&unit_path(&desired), input, resource_group::read_member)
-            })
-            .transpose()?
-            .flatten()
-    } else {
-        None
-    };
-    if initial_image.is_some()
-        || previous
-            .as_ref()
-            .is_some_and(|owned_state| owned_state.image.is_some())
-    {
-        image_manager_owned(&manager, &desired).await?;
-    }
+    let initial_image = verify_image_alias_context(
+        &manager,
+        invocation,
+        action,
+        &desired,
+        previous.as_ref(),
+        group.as_ref(),
+        seed.as_deref(),
+    )
+    .await?;
 
     if action == "observe" {
         if initial_image.is_some()
@@ -597,46 +568,7 @@ pub(super) async fn execute(invocation: &Invocation, action: &str, ability: &str
         );
     }
     if action == "remove" {
-        if let Some(owned_state) = previous {
-            if let Some(image) = &owned_state.image {
-                let enabled = check_link(&desired)?;
-                let identity = image_manager_owned(&manager, &desired).await?;
-                let job = manager.stop_unit_exact(&desired.unit, &identity).await?;
-                ensure!(job.result.is_done(), "image group stop failed");
-                if resource_group::alias_at(
-                    &unit_path(&desired),
-                    image,
-                    seed.as_deref().context("missing group seed")?,
-                    &desired.text,
-                    resource_group::read_member,
-                )? || owned_file(&desired)?
-                {
-                    fs::remove_file(unit_path(&desired))?;
-                }
-                if enabled {
-                    fs::remove_file(link_path(&desired))?;
-                }
-                fs::File::open(UNIT_ROOT)?.sync_all()?;
-                manager.daemon_reload().await?;
-                fs::remove_file(path)?;
-                return Ok(json!({}));
-            }
-            if let Some(retiring) = &owned_state.retiring {
-                retire(&manager, retiring).await?;
-            }
-            retire(&manager, &owned_state.desired).await?;
-            fs::remove_file(path)?;
-        } else {
-            ensure!(
-                read_regular(&unit_path(&desired), 262_144)?.is_none() && !check_link(&desired)?,
-                "resource exists without ownership record"
-            );
-            ensure!(
-                manager_absent(&manager, &desired).await?,
-                "manager resource exists without ownership record"
-            );
-        }
-        return Ok(json!({}));
+        return execute_remove(&manager, &path, &desired, previous, seed.as_deref()).await;
     }
 
     if let Some(trigger) = &desired.trigger {
@@ -645,65 +577,190 @@ pub(super) async fn execute(invocation: &Invocation, action: &str, ability: &str
     }
     let parent = path.parent().context("ownership record has no parent")?;
     private_directory(parent)?;
-    let mut owned_state = match previous {
-        Some(owned_state) if owned_state.desired == desired => owned_state,
+
+    let mut owned_state =
+        prepare_owned_state(&manager, invocation, &desired, previous, initial_image).await?;
+    converge_unit(&manager, &path, &desired, &mut owned_state, seed.as_deref()).await
+}
+
+async fn verify_image_alias_context(
+    manager: &PinnedSystemdManager,
+    invocation: &Invocation,
+    action: &str,
+    desired: &Definition,
+    previous: Option<&OwnedState>,
+    group: Option<&ResourceGroup>,
+    seed: Option<&str>,
+) -> Result<Option<resource_group::AdoptedImageAlias>> {
+    if let Some(owned_state) = previous
+        && let Some(image) = &owned_state.image
+    {
+        ensure!(
+            !owned_state.complete
+                && owned_state.retiring.is_none()
+                && owned_state.desired == *desired
+                && group.is_some_and(|input| input.bootstrap),
+            "finish pending image group conversion before changing policy"
+        );
+        resource_group::alias_at(
+            &unit_path(desired),
+            image,
+            seed.context("adopted image alias is not a group")?,
+            &desired.text,
+            resource_group::read_member,
+        )?;
+    }
+
+    let initial_image = if previous.is_none()
+        && action != "remove"
+        && invocation.action == aos_activation::activation::Action::Apply
+    {
+        group
+            .map(|input| {
+                resource_group::initial_at(&unit_path(desired), input, resource_group::read_member)
+            })
+            .transpose()?
+            .flatten()
+    } else {
+        None
+    };
+
+    if initial_image.is_some()
+        || previous.is_some_and(|owned_state| owned_state.image.is_some())
+    {
+        image_manager_owned(manager, desired).await?;
+    }
+
+    Ok(initial_image)
+}
+
+async fn execute_remove(
+    manager: &PinnedSystemdManager,
+    path: &Path,
+    desired: &Definition,
+    previous: Option<OwnedState>,
+    seed: Option<&str>,
+) -> Result<Value> {
+    let Some(owned_state) = previous else {
+        ensure!(
+            read_regular(&unit_path(desired), 262_144)?.is_none() && !check_link(desired)?,
+            "resource exists without ownership record"
+        );
+        ensure!(
+            manager_absent(manager, desired).await?,
+            "manager resource exists without ownership record"
+        );
+        return Ok(json!({}));
+    };
+
+    if let Some(image) = &owned_state.image {
+        let enabled = check_link(desired)?;
+        let identity = image_manager_owned(manager, desired).await?;
+        let job = manager.stop_unit_exact(&desired.unit, &identity).await?;
+        ensure!(job.result.is_done(), "image group stop failed");
+        if resource_group::alias_at(
+            &unit_path(desired),
+            image,
+            seed.context("missing group seed")?,
+            &desired.text,
+            resource_group::read_member,
+        )? || owned_file(desired)?
+        {
+            fs::remove_file(unit_path(desired))?;
+        }
+        if enabled {
+            fs::remove_file(link_path(desired))?;
+        }
+        fs::File::open(UNIT_ROOT)?.sync_all()?;
+        manager.daemon_reload().await?;
+        fs::remove_file(path)?;
+        return Ok(json!({}));
+    }
+
+    if let Some(retiring) = &owned_state.retiring {
+        retire(manager, retiring).await?;
+    }
+    retire(manager, &owned_state.desired).await?;
+    fs::remove_file(path)?;
+    Ok(json!({}))
+}
+
+async fn prepare_owned_state(
+    manager: &PinnedSystemdManager,
+    invocation: &Invocation,
+    desired: &Definition,
+    previous: Option<OwnedState>,
+    initial_image: Option<resource_group::AdoptedImageAlias>,
+) -> Result<OwnedState> {
+    match previous {
+        Some(owned_state) if owned_state.desired == *desired => Ok(owned_state),
         Some(owned_state) => {
             ensure!(
                 owned_state.retiring.is_none(),
                 "finish interrupted prior transition before changing desired state"
             );
-            OwnedState {
+            Ok(OwnedState {
                 owner: invocation.id.clone(),
                 desired: desired.clone(),
                 retiring: Some(owned_state.desired),
                 complete: false,
                 image: None,
-            }
+            })
         }
         None => {
             if initial_image.is_none() {
                 ensure!(
-                    read_regular(&unit_path(&desired), 262_144)?.is_none()
-                        && !check_link(&desired)?,
+                    read_regular(&unit_path(desired), 262_144)?.is_none()
+                        && !check_link(desired)?,
                     "resource name is already owned"
                 );
                 ensure!(
-                    manager_absent(&manager, &desired).await?,
+                    manager_absent(manager, desired).await?,
                     "manager resource is already owned"
                 );
             } else {
-                ensure!(!check_link(&desired)?, "image group has unowned enablement");
+                ensure!(!check_link(desired)?, "image group has unowned enablement");
             }
-            OwnedState {
+            Ok(OwnedState {
                 owner: invocation.id.clone(),
                 desired: desired.clone(),
                 retiring: None,
                 complete: false,
                 image: initial_image,
-            }
+            })
         }
-    };
-    atomic_write(&path, &serde_json::to_vec(&owned_state)?, 0o600)?;
+    }
+}
+
+async fn converge_unit(
+    manager: &PinnedSystemdManager,
+    path: &Path,
+    desired: &Definition,
+    owned_state: &mut OwnedState,
+    seed: Option<&str>,
+) -> Result<Value> {
+    atomic_write(path, &serde_json::to_vec(owned_state)?, 0o600)?;
     if let Some(image) = &owned_state.image
         && resource_group::alias_at(
-            &unit_path(&desired),
+            &unit_path(desired),
             image,
-            seed.as_deref().context("missing group seed")?,
+            seed.context("missing group seed")?,
             &desired.text,
             resource_group::read_member,
         )?
     {
         // The adopted alias is recorded durably before the alias disappears. A crash
         // in this gap is recoverable; installing uses no-clobber below.
-        fs::remove_file(unit_path(&desired))?;
+        fs::remove_file(unit_path(desired))?;
         fs::File::open(UNIT_ROOT)?.sync_all()?;
     }
     if let Some(retiring) = &owned_state.retiring {
-        retire(&manager, retiring).await?;
+        retire(manager, retiring).await?;
         owned_state.retiring = None;
-        atomic_write(&path, &serde_json::to_vec(&owned_state)?, 0o600)?;
+        atomic_write(path, &serde_json::to_vec(owned_state)?, 0o600)?;
     }
-    if !owned_file(&desired)? {
+
+    if !owned_file(desired)? {
         let mut temporary = tempfile::NamedTempFile::new_in(UNIT_ROOT)?;
         use std::io::Write;
         use std::os::unix::fs::PermissionsExt;
@@ -713,28 +770,31 @@ pub(super) async fn execute(invocation: &Invocation, action: &str, ability: &str
         temporary.write_all(desired.text.as_bytes())?;
         temporary.as_file().sync_all()?;
         temporary
-            .persist_noclobber(unit_path(&desired))
+            .persist_noclobber(unit_path(desired))
             .map_err(|error| error.error)?;
     }
-    let enabled = check_link(&desired)?;
+
+    let enabled = check_link(desired)?;
     if desired.enabled && !enabled {
         fs::create_dir_all(
-            link_path(&desired)
+            link_path(desired)
                 .parent()
                 .context("link parent missing")?,
         )?;
-        std::os::unix::fs::symlink(unit_path(&desired), link_path(&desired))?;
+        std::os::unix::fs::symlink(unit_path(desired), link_path(desired))?;
     } else if !desired.enabled && enabled {
-        fs::remove_file(link_path(&desired))?;
+        fs::remove_file(link_path(desired))?;
     }
+
     manager.daemon_reload().await?;
     manager.load_unit(&desired.unit).await?;
-    let identity = owned_identity(&manager, &desired).await?;
+    let identity = owned_identity(manager, desired).await?;
     if owned_state.image.take().is_some() {
         fs::File::open(UNIT_ROOT)?.sync_all()?;
-        atomic_write(&path, &serde_json::to_vec(&owned_state)?, 0o600)?;
+        atomic_write(path, &serde_json::to_vec(owned_state)?, 0o600)?;
     }
-    let source_missing = optional_mount_source_missing(&desired)?;
+
+    let source_missing = optional_mount_source_missing(desired)?;
     let job = if desired.enabled && !source_missing {
         Some(
             manager
@@ -757,16 +817,17 @@ pub(super) async fn execute(invocation: &Invocation, action: &str, ability: &str
             job.result.label()
         );
     }
+
     let active = manager
         .active_state_exact_revision(&desired.unit, &identity, &desired.revision)
         .await?;
     ensure!(
-        resource_converged(&desired, &active, source_missing),
+        resource_converged(desired, &active, source_missing),
         "owned resource did not reach its requested availability"
     );
     owned_state.complete = true;
-    atomic_write(&path, &serde_json::to_vec(&owned_state)?, 0o600)?;
-    Ok(resource_outputs(&desired, &active))
+    atomic_write(path, &serde_json::to_vec(owned_state)?, 0o600)?;
+    Ok(resource_outputs(desired, &active))
 }
 
 /// Distinguishes an absent optional source from inaccessible or invalid paths.

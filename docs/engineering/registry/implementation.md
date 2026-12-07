@@ -81,7 +81,7 @@ rejected as rollbacks.
 Per-registry config files in `registries.d/<name>.toml` are merged across
 `/etc/apm` (overridable via `APM_SYSTEM_CONFIG_DIR`), `/var/lib/apm/config`,
 and (user scope) `~/.config/apm`. Mutable sync state lives in `[registry.state]`
-(`RegistryState` in `crates/registry/aos-registry-format/src/consumer.rs`):
+(`RegistryState` in `crates/registry/aos-registry-format/src/consumer/state.rs`):
 
 ```toml
 [registry.state]

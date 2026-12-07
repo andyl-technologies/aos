@@ -231,14 +231,17 @@ impl RegistryEntryAuthor for CanonicalRegistryEntryAuthor<'_> {
             return Ok(());
         }
         if entry.output != "out" {
+            let named_output = crate::registry_ops::CanonicalNamedOutput {
+                dir: isolated_registry,
+                registry: self.registry,
+                store_path: &entry.store_path,
+                package: &entry.name,
+                version: &entry.version,
+                platform: &entry.platform,
+                output: &entry.output,
+            };
             return crate::registry_ops::publish_canonical_named_output(
-                isolated_registry,
-                self.registry,
-                &entry.store_path,
-                &entry.name,
-                &entry.version,
-                &entry.platform,
-                &entry.output,
+                &named_output,
                 &self.store,
                 self.printer,
             )
@@ -250,23 +253,25 @@ impl RegistryEntryAuthor for CanonicalRegistryEntryAuthor<'_> {
             .with_context(|| format!("missing publication metadata for {}", entry.name))?;
         validate_publication(publication, &entry.name)?;
         let maintainer = publication.maintainers.join(", ");
-        crate::registry_ops::publish_canonical_release_entry(
-            self.config,
-            isolated_registry,
-            self.registry,
-            &entry.store_path,
-            &entry.name,
-            &entry.version,
-            &entry.platform,
-            &publication.description,
-            publication.homepage.as_deref(),
-            &publication.license_expression,
-            &maintainer,
-            self.signer,
-            &self.store,
-            self.printer,
-        )
-        .await
+        let target = crate::registry_ops::RegistryPublishTarget {
+            config: self.config,
+            dir: isolated_registry,
+            name: self.registry,
+            store: &self.store,
+            printer: self.printer,
+        };
+        let canonical_entry = crate::registry_ops::CanonicalReleaseEntry {
+            store_path: &entry.store_path,
+            package: &entry.name,
+            version: &entry.version,
+            platform: &entry.platform,
+            description: &publication.description,
+            homepage: publication.homepage.as_deref(),
+            license: &publication.license_expression,
+            maintainer: &maintainer,
+        };
+        crate::registry_ops::publish_canonical_release_entry(&target, &canonical_entry, self.signer)
+            .await
     }
 }
 

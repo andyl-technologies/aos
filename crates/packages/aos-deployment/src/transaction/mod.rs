@@ -14,26 +14,25 @@
 //! reconciliation-prepared { sequence, attempt, content }
 //! reconciled { sequence, attempt, outputs }
 //! ```
+//!
+//! Submodules:
+//! - `replay`: journal event encoding, deterministic [`GenerationState`] replay,
+//!   receipt checking, and cross-journal verification.
+
+mod replay;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Result, ensure};
 use aos_activation::activation::{Activation, ActivationResults, ExecutionPolicy};
 use aos_activation::adapter::CancellationToken;
-use aos_activation::journal::{
-    FileJournal, JournalError, JournalLimits, JournalPayload, JournalReader,
-};
-use aos_core::{
-    json,
-    limits::{BoundedWriter, JsonLimits},
-};
+use aos_activation::journal::{FileJournal, JournalLimits, JournalReader};
+use aos_deployment_format::model::Deployment;
 use aos_module_format::graph::GRAPH_LIMITS;
-use serde::{Deserialize, Serialize};
-use serde_json::Value;
 
 use super::handler::{HandlerArtifacts, ProcessAdapter};
-use aos_deployment_format::model::{Deployment, ResolvedPackages};
+use replay::{Event, GenerationState, package_identity, verify_journal_pair};
 
 /// Bounds native generation and effect journals using the deployment document contract.
 ///
@@ -78,61 +77,6 @@ pub trait DeploymentStore: HandlerArtifacts {
     fn release_generation(&mut self, generation: &str, deployment: &Deployment) -> Result<()>;
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(tag = "event", rename_all = "kebab-case", deny_unknown_fields)]
-enum Event {
-    Prepared {
-        sequence: u64,
-        document: Value,
-        packages: ResolvedPackages,
-        policy: ExecutionPolicy,
-    },
-    Committed {
-        sequence: u64,
-        outputs: ActivationResults,
-        deferred: BTreeSet<String>,
-    },
-    ReconciliationPrepared {
-        sequence: u64,
-        attempt: u64,
-        content: String,
-        policy: ExecutionPolicy,
-    },
-    Reconciled {
-        sequence: u64,
-        attempt: u64,
-        outputs: ActivationResults,
-        deferred: BTreeSet<String>,
-    },
-    Pruning {
-        sequence: u64,
-    },
-    Pruned {
-        sequence: u64,
-    },
-}
-
-impl JournalPayload for Event {
-    fn validate_for_journal(&self, limits: JournalLimits) -> Result<(), JournalError> {
-        let mut counter =
-            BoundedWriter::new(limits.max_body_bytes as u64, "package transaction journal");
-        serde_json::to_writer(&mut counter, self)
-            .map_err(|error| JournalError::Limit(error.to_string()))?;
-        let bytes =
-            serde_json::to_vec(self).map_err(|error| JournalError::Limit(error.to_string()))?;
-        let bounds = JsonLimits {
-            max_bytes: limits.max_body_bytes,
-            max_depth: limits.max_depth,
-            max_items: limits.max_items,
-            max_string_bytes: limits.max_string_bytes,
-        };
-        bounds
-            .decode::<Value>(&bytes, "package transaction journal")
-            .map_err(|error| JournalError::Limit(error.to_string()))?;
-        Ok(())
-    }
-}
-
 /// Identifies a completed package generation and its checked operation results.
 #[derive(Clone, Debug)]
 pub struct Generation {
@@ -150,28 +94,6 @@ pub struct Generation {
     pub policy: ExecutionPolicy,
 }
 
-struct Pending {
-    sequence: u64,
-    deployment: Deployment,
-    policy: ExecutionPolicy,
-}
-
-struct Reconciliation {
-    sequence: u64,
-    attempt: u64,
-    content: String,
-    policy: ExecutionPolicy,
-}
-
-impl Reconciliation {
-    fn identity(&self) -> String {
-        format!(
-            "reconcile-{}-{}-{}",
-            self.sequence, self.attempt, self.content
-        )
-    }
-}
-
 /// Identifies a package deployment that recovery must complete live.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct LiveRecovery {
@@ -179,10 +101,6 @@ pub struct LiveRecovery {
     pub sequence: u64,
     /// Binds the exact desired deployment recovered by that attempt.
     pub content: String,
-}
-
-fn package_identity(sequence: u64, content: &str) -> String {
-    format!("package-{sequence}-{content}")
 }
 
 /// Owns one installation scope's generation and effect journals.
@@ -647,258 +565,6 @@ impl<S: DeploymentStore> Transactions<S> {
     }
 }
 
-#[derive(Default)]
-struct GenerationState {
-    scope: Option<Vec<String>>,
-    pending: Option<Pending>,
-    reconciliation: Option<Reconciliation>,
-    reconciliation_attempt: u64,
-    completed_activation: Option<String>,
-    generations: BTreeMap<u64, Generation>,
-    pruning: Option<u64>,
-}
-
-impl GenerationState {
-    fn pending_deployment(&self) -> Option<&Deployment> {
-        self.pending
-            .as_ref()
-            .map(|pending| &pending.deployment)
-            .or_else(|| {
-                self.reconciliation
-                    .as_ref()
-                    .and_then(|_| self.current().map(|current| &current.deployment))
-            })
-    }
-
-    fn pending_sequence(&self) -> Option<u64> {
-        self.pending
-            .as_ref()
-            .map(|pending| pending.sequence)
-            .or_else(|| self.reconciliation.as_ref().map(|pending| pending.sequence))
-    }
-
-    fn pending_identity(&self) -> Result<Option<String>> {
-        if let Some(reconciliation) = &self.reconciliation {
-            return Ok(Some(reconciliation.identity()));
-        }
-        self.pending
-            .as_ref()
-            .map(|pending| {
-                pending
-                    .deployment
-                    .id()
-                    .map(|content| package_identity(pending.sequence, &content))
-            })
-            .transpose()
-    }
-
-    fn next_reconciliation_attempt(&self) -> Result<u64> {
-        ensure!(
-            self.pending.is_none() && self.reconciliation.is_none() && self.pruning.is_none(),
-            "generation work is pending"
-        );
-        self.reconciliation_attempt
-            .checked_add(1)
-            .ok_or_else(|| anyhow::anyhow!("reconciliation attempt sequence is exhausted"))
-    }
-
-    fn current(&self) -> Option<&Generation> {
-        self.generations
-            .last_key_value()
-            .map(|(_, generation)| generation)
-    }
-
-    fn next_sequence(&self) -> Result<u64> {
-        ensure!(
-            self.pending.is_none() && self.reconciliation.is_none(),
-            "package generation recovery is pending"
-        );
-        ensure!(self.pruning.is_none(), "generation pruning is pending");
-        self.current().map_or(Ok(1), |generation| {
-            generation
-                .sequence
-                .checked_add(1)
-                .ok_or_else(|| anyhow::anyhow!("package generation sequence is exhausted"))
-        })
-    }
-
-    fn replay(&mut self, event: &Event) -> Result<()> {
-        match event {
-            Event::Prepared {
-                sequence,
-                document,
-                packages,
-                policy,
-            } => {
-                ensure!(self.pruning.is_none(), "generation pruning is pending");
-                ensure!(
-                    self.pending.is_none() && self.reconciliation.is_none(),
-                    "package generation already pending"
-                );
-                ensure!(
-                    *sequence == self.next_sequence()?,
-                    "invalid package generation sequence"
-                );
-                let deployment = Deployment::decode(&json::to_vec(document)?, packages)?;
-                ensure!(
-                    self.scope
-                        .as_deref()
-                        .is_none_or(|scope| scope == deployment.scope()),
-                    "generation scope changed"
-                );
-                self.scope = Some(deployment.scope().to_vec());
-                self.pending = Some(Pending {
-                    sequence: *sequence,
-                    deployment,
-                    policy: *policy,
-                });
-            }
-            Event::Committed {
-                sequence,
-                outputs,
-                deferred,
-            } => {
-                let pending = self
-                    .pending
-                    .as_ref()
-                    .ok_or_else(|| anyhow::anyhow!("commit without prepared package generation"))?;
-                ensure!(
-                    pending.sequence == *sequence,
-                    "package generation commit mismatch"
-                );
-                check_receipt(&pending.deployment, outputs, deferred, pending.policy)?;
-                let generation = Generation {
-                    sequence: *sequence,
-                    content: pending.deployment.id()?,
-                    outputs: outputs.clone(),
-                    deferred: deferred.clone(),
-                    deployment: pending.deployment.clone(),
-                    policy: pending.policy,
-                };
-                self.completed_activation = Some(package_identity(*sequence, &generation.content));
-                self.generations.insert(*sequence, generation);
-                self.pending = None;
-            }
-            Event::ReconciliationPrepared {
-                sequence,
-                attempt,
-                content,
-                policy,
-            } => {
-                ensure!(
-                    *attempt == self.next_reconciliation_attempt()?,
-                    "invalid reconciliation attempt sequence"
-                );
-                let current = self
-                    .current()
-                    .ok_or_else(|| anyhow::anyhow!("reconciliation has no committed generation"))?;
-                ensure!(
-                    current.sequence == *sequence && current.content == *content,
-                    "reconciliation differs from the committed generation"
-                );
-                self.reconciliation = Some(Reconciliation {
-                    sequence: *sequence,
-                    attempt: *attempt,
-                    content: content.clone(),
-                    policy: *policy,
-                });
-                self.reconciliation_attempt = *attempt;
-            }
-            Event::Reconciled {
-                sequence,
-                attempt,
-                outputs,
-                deferred,
-            } => {
-                let pending = self
-                    .reconciliation
-                    .as_ref()
-                    .ok_or_else(|| anyhow::anyhow!("completion without prepared reconciliation"))?;
-                ensure!(
-                    pending.sequence == *sequence && pending.attempt == *attempt,
-                    "reconciliation completion mismatch"
-                );
-                let current = self
-                    .current()
-                    .ok_or_else(|| anyhow::anyhow!("reconciliation has no committed generation"))?;
-                ensure!(
-                    current.sequence == pending.sequence && current.content == pending.content,
-                    "reconciliation differs from the committed generation"
-                );
-                check_receipt(&current.deployment, outputs, deferred, pending.policy)?;
-                let identity = pending.identity();
-                let generation = self
-                    .generations
-                    .get_mut(sequence)
-                    .ok_or_else(|| anyhow::anyhow!("reconciled generation is absent"))?;
-                generation.outputs = outputs.clone();
-                generation.deferred = deferred.clone();
-                generation.policy = pending.policy;
-                self.completed_activation = Some(identity);
-                self.reconciliation = None;
-            }
-            Event::Pruning { sequence } => {
-                ensure!(
-                    self.pending.is_none()
-                        && self.reconciliation.is_none()
-                        && self.pruning.is_none(),
-                    "generation work is pending"
-                );
-                ensure!(
-                    self.generations.contains_key(sequence),
-                    "cannot prune an unknown generation"
-                );
-                ensure!(
-                    self.current()
-                        .is_some_and(|current| current.sequence != *sequence),
-                    "cannot prune the current generation"
-                );
-                self.pruning = Some(*sequence);
-            }
-            Event::Pruned { sequence } => {
-                ensure!(
-                    self.pruning == Some(*sequence),
-                    "generation pruning mismatch"
-                );
-                self.generations.remove(sequence);
-                self.pruning = None;
-            }
-        }
-        Ok(())
-    }
-}
-
-fn check_receipt(
-    deployment: &Deployment,
-    outputs: &ActivationResults,
-    deferred: &BTreeSet<String>,
-    policy: ExecutionPolicy,
-) -> Result<()> {
-    ensure!(
-        *deferred == policy.deferred_effects(deployment.graph()),
-        "generation deferred effects differ from the execution policy"
-    );
-    ensure!(
-        outputs.len() + deferred.len() == deployment.graph().graph().nodes.len(),
-        "generation result set differs from its graph"
-    );
-    for (id, effect) in &deployment.graph().graph().nodes {
-        if deferred.contains(id) {
-            ensure!(
-                !outputs.contains_key(id),
-                "deferred effect has fabricated results"
-            );
-            continue;
-        }
-        effect.check_results(
-            outputs
-                .get(id)
-                .ok_or_else(|| anyhow::anyhow!("generation omitted effect results"))?,
-        )?;
-    }
-    Ok(())
-}
-
 /// Holds a read-only, replay-checked view of package and activation history.
 ///
 /// The generation journal's shared lock remains held until this value is
@@ -990,85 +656,12 @@ pub fn inspect(directory: &Path, limits: JournalLimits) -> Result<Snapshot> {
     })
 }
 
-/// Checks publication authority against exact durable effect receipts.
-fn verify_journal_pair(
-    state: &GenerationState,
-    active: Option<(&str, &Value, ExecutionPolicy)>,
-    completed: Option<&aos_activation::activation::CompletedTransaction>,
-) -> Result<()> {
-    let pending_identity = state.pending_identity()?;
-    let current_identity = &state.completed_activation;
-    if let Some((identity, graph, policy)) = active {
-        ensure!(
-            Some(identity) == pending_identity.as_deref(),
-            "activation journal does not match the pending package generation"
-        );
-        let desired = state
-            .pending_deployment()
-            .context("active effect journal has no pending deployment")?;
-        let expected_policy = state
-            .pending
-            .as_ref()
-            .map(|pending| pending.policy)
-            .or_else(|| state.reconciliation.as_ref().map(|pending| pending.policy))
-            .context("active effect journal has no pending policy")?;
-        ensure!(
-            graph == desired.graph().document() && policy == expected_policy,
-            "active effect journal differs from pending package content or policy"
-        );
-    }
-    let Some(completed) = completed else {
-        ensure!(
-            current_identity.is_none(),
-            "committed generation has no activation receipt"
-        );
-        return Ok(());
-    };
-    ensure!(
-        Some(&completed.transaction) == current_identity.as_ref()
-            || Some(&completed.transaction) == pending_identity.as_ref(),
-        "activation receipt does not match package generation history"
-    );
-    let (policy, desired, outputs) = if Some(&completed.transaction) == current_identity.as_ref() {
-        let current = state
-            .current()
-            .context("activation receipt has no generation")?;
-        (current.policy, &current.deployment, Some(&current.outputs))
-    } else if let Some(pending) = &state.pending {
-        (pending.policy, &pending.deployment, None)
-    } else {
-        let pending = state
-            .reconciliation
-            .as_ref()
-            .context("activation receipt has no pending work")?;
-        let current = state
-            .current()
-            .context("pending reconciliation has no generation")?;
-        (pending.policy, &current.deployment, None)
-    };
-    check_receipt(desired, &completed.outputs, &completed.deferred, policy)?;
-    ensure!(
-        completed.policy == policy
-            && completed.content
-                == policy.content_fingerprint(desired.graph(), desired.retire())?,
-        "activation receipt differs from package content or policy"
-    );
-    if let Some(outputs) = outputs {
-        ensure!(
-            outputs == &completed.outputs,
-            "package results differ from the durable activation receipt"
-        );
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use std::cell::RefCell;
     use std::rc::Rc;
 
-    use aos_activation::activation::CompletedTransaction;
-    use aos_deployment_format::model::Artifact;
+    use aos_deployment_format::model::{Artifact, ResolvedPackages};
     use aos_module_format::graph::Effect;
     use serde_json::json;
 
@@ -1133,234 +726,6 @@ mod tests {
         Deployment::decode(&serde_json::to_vec(&document)?, &resolved)
     }
 
-    fn prepared_event(sequence: u64, deployment: &Deployment, policy: ExecutionPolicy) -> Result<Event> {
-        Ok(Event::Prepared {
-            sequence,
-            document: serde_json::from_slice(&deployment.canonical_bytes()?)?,
-            packages: deployment.resolved(),
-            policy,
-        })
-    }
-
-    #[test]
-    fn replay_enforces_state_machine_invariants() -> Result<()> {
-        let first = empty_deployment(&["profile", "test"], "gen1")?;
-        let second = empty_deployment(&["profile", "test"], "gen2")?;
-        let other_scope = empty_deployment(&["profile", "other"], "gen3")?;
-        let mut state = GenerationState::default();
-
-        // Commit before prepare is rejected.
-        assert!(
-            state
-                .replay(&Event::Committed {
-                    sequence: 1,
-                    outputs: BTreeMap::new(),
-                    deferred: BTreeSet::new(),
-                })
-                .is_err()
-        );
-
-        // Wrong initial sequence is rejected.
-        assert!(
-            state
-                .replay(&prepared_event(2, &first, ExecutionPolicy::Complete)?)
-                .is_err()
-        );
-
-        // Prepare and commit generation 1.
-        state.replay(&prepared_event(1, &first, ExecutionPolicy::Complete)?)?;
-        assert!(state.next_sequence().is_err());
-
-        // Duplicate prepare while pending or wrong commit sequence are rejected.
-        assert!(
-            state
-                .replay(&prepared_event(2, &second, ExecutionPolicy::Complete)?)
-                .is_err()
-        );
-        assert!(
-            state
-                .replay(&Event::Committed {
-                    sequence: 2,
-                    outputs: BTreeMap::new(),
-                    deferred: BTreeSet::new(),
-                })
-                .is_err()
-        );
-
-        state.replay(&Event::Committed {
-            sequence: 1,
-            outputs: BTreeMap::new(),
-            deferred: BTreeSet::new(),
-        })?;
-        assert_eq!(state.current().map(|g| g.sequence), Some(1));
-
-        // Scope change on next generation is rejected.
-        assert!(
-            state
-                .replay(&prepared_event(2, &other_scope, ExecutionPolicy::Complete)?)
-                .is_err()
-        );
-
-        // Reconciliation attempt and completion checks.
-        let content1 = first.id()?;
-        assert!(
-            state
-                .replay(&Event::ReconciliationPrepared {
-                    sequence: 1,
-                    attempt: 2,
-                    content: content1.clone(),
-                    policy: ExecutionPolicy::Complete,
-                })
-                .is_err()
-        );
-        assert!(
-            state
-                .replay(&Event::ReconciliationPrepared {
-                    sequence: 1,
-                    attempt: 1,
-                    content: "wrong-content".to_owned(),
-                    policy: ExecutionPolicy::Complete,
-                })
-                .is_err()
-        );
-        state.replay(&Event::ReconciliationPrepared {
-            sequence: 1,
-            attempt: 1,
-            content: content1,
-            policy: ExecutionPolicy::Complete,
-        })?;
-        assert!(
-            state
-                .replay(&Event::Reconciled {
-                    sequence: 1,
-                    attempt: 2,
-                    outputs: BTreeMap::new(),
-                    deferred: BTreeSet::new(),
-                })
-                .is_err()
-        );
-        state.replay(&Event::Reconciled {
-            sequence: 1,
-            attempt: 1,
-            outputs: BTreeMap::new(),
-            deferred: BTreeSet::new(),
-        })?;
-
-        // Cannot prune current generation 1 or unknown generation 99.
-        assert!(state.replay(&Event::Pruning { sequence: 1 }).is_err());
-        assert!(state.replay(&Event::Pruning { sequence: 99 }).is_err());
-
-        // Prepare and commit generation 2, then prune generation 1.
-        state.replay(&prepared_event(2, &second, ExecutionPolicy::Complete)?)?;
-        state.replay(&Event::Committed {
-            sequence: 2,
-            outputs: BTreeMap::new(),
-            deferred: BTreeSet::new(),
-        })?;
-        state.replay(&Event::Pruning { sequence: 1 })?;
-        assert!(state.replay(&Event::Pruned { sequence: 2 }).is_err());
-        state.replay(&Event::Pruned { sequence: 1 })?;
-        assert!(!state.generations.contains_key(&1));
-        assert!(state.generations.contains_key(&2));
-        Ok(())
-    }
-
-    #[test]
-    fn check_receipt_rejects_mismatched_outputs_and_deferred_sets() -> Result<()> {
-        let deployment = empty_deployment(&["profile", "receipt"], "pkg")?;
-        check_receipt(
-            &deployment,
-            &BTreeMap::new(),
-            &BTreeSet::new(),
-            ExecutionPolicy::Complete,
-        )?;
-
-        let mut extra_outputs = BTreeMap::new();
-        extra_outputs.insert("phantom".to_owned(), json!({}));
-        assert!(
-            check_receipt(
-                &deployment,
-                &extra_outputs,
-                &BTreeSet::new(),
-                ExecutionPolicy::Complete,
-            )
-            .is_err()
-        );
-
-        let mut extra_deferred = BTreeSet::new();
-        extra_deferred.insert("phantom".to_owned());
-        assert!(
-            check_receipt(
-                &deployment,
-                &BTreeMap::new(),
-                &extra_deferred,
-                ExecutionPolicy::Complete,
-            )
-            .is_err()
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn verify_journal_pair_detects_cross_journal_divergence() -> Result<()> {
-        let deployment = empty_deployment(&["profile", "pair"], "pkg")?;
-        let mut state = GenerationState::default();
-
-        // Both empty is valid.
-        verify_journal_pair(&state, None, None)?;
-
-        // Active activation transaction with no pending generation is rejected.
-        assert!(
-            verify_journal_pair(
-                &state,
-                Some((
-                    "package-1-missing",
-                    deployment.graph().document(),
-                    ExecutionPolicy::Complete,
-                )),
-                None,
-            )
-            .is_err()
-        );
-
-        // Committed generation without an activation receipt is rejected.
-        state.replay(&prepared_event(1, &deployment, ExecutionPolicy::Complete)?)?;
-        state.replay(&Event::Committed {
-            sequence: 1,
-            outputs: BTreeMap::new(),
-            deferred: BTreeSet::new(),
-        })?;
-        assert!(verify_journal_pair(&state, None, None).is_err());
-
-        let expected_tx = package_identity(1, &deployment.id()?);
-        let expected_fingerprint =
-            ExecutionPolicy::Complete.content_fingerprint(deployment.graph(), deployment.retire())?;
-        let valid_receipt = CompletedTransaction {
-            transaction: expected_tx,
-            content: expected_fingerprint,
-            policy: ExecutionPolicy::Complete,
-            outputs: BTreeMap::new(),
-            deferred: BTreeSet::new(),
-        };
-        verify_journal_pair(&state, None, Some(&valid_receipt))?;
-
-        // Wrong transaction id is rejected.
-        let mut wrong_tx = valid_receipt.clone();
-        wrong_tx.transaction = "package-1-other".to_owned();
-        assert!(verify_journal_pair(&state, None, Some(&wrong_tx)).is_err());
-
-        // Wrong content fingerprint is rejected.
-        let mut wrong_content = valid_receipt.clone();
-        wrong_content.content = "0".repeat(64);
-        assert!(verify_journal_pair(&state, None, Some(&wrong_content)).is_err());
-
-        // Policy mismatch is rejected.
-        let mut wrong_policy = valid_receipt;
-        wrong_policy.policy = ExecutionPolicy::Installation;
-        assert!(verify_journal_pair(&state, None, Some(&wrong_policy)).is_err());
-        Ok(())
-    }
-
     #[test]
     fn reconcile_prune_crash_recovery_and_restore_retention() -> Result<()> {
         let dir = tempfile::tempdir()?;
@@ -1372,42 +737,34 @@ mod tests {
         let store = MockStore::default();
         let mut tx = Transactions::open(dir.path(), store.clone(), limits)?;
 
-        // Reconcile before any commit fails cleanly.
         assert!(tx.reconcile_current(&cancel).is_err());
 
-        // Apply generation 1, then reconcile it without bumping generation sequence.
         let gen1 = tx.apply(&first, &cancel)?;
         assert_eq!(gen1.sequence, 1);
         let reconciled = tx.reconcile_current(&cancel)?;
         assert_eq!(reconciled.sequence, 1);
         assert_eq!(reconciled.content, gen1.content);
 
-        // Apply generation 2 and verify current generation cannot be pruned.
         let gen2 = tx.apply(&second, &cancel)?;
         assert_eq!(gen2.sequence, 2);
         assert!(tx.prune(2).is_err());
         assert!(tx.prune(99).is_err());
 
-        // Inject a failure during release_generation to simulate crash mid-prune.
         *store.fail_release.borrow_mut() = true;
         assert!(tx.prune(1).is_err());
         drop(tx);
 
-        // Read-only inspect sees pending pruning work.
         let snapshot = inspect(dir.path(), limits)?;
         assert!(snapshot.has_pending_work());
         assert_eq!(snapshot.generations().len(), 2);
         drop(snapshot);
 
-        // Reopen with a fresh store: restore_retention skips the pruning generation
-        // (seq 1) and retains only live generation 2.
         let recovered_store = MockStore::default();
         let mut reopened = Transactions::open(dir.path(), recovered_store.clone(), limits)?;
         reopened.restore_retention()?;
         let expected_gen2_id = package_identity(2, &gen2.content);
         assert_eq!(*recovered_store.retained.borrow(), vec![expected_gen2_id]);
 
-        // Completing recovery finishes pruning generation 1 durably.
         assert!(reopened.resume(&cancel)?.is_none());
         assert_eq!(
             *recovered_store.released.borrow(),

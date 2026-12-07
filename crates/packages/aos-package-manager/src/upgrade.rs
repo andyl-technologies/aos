@@ -18,7 +18,7 @@
 //! rewrites the package metadata, rebuilds the merged FHS tree, and switches
 //! atomically. The previous generation remains intact for `apm rollback`.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use anyhow::{Context, Result};
 
@@ -70,6 +70,48 @@ pub struct UpgradeCandidate {
 
 // Public API
 
+/// Borrowed inputs forwarded across the internal stages of [`run`].
+struct UpgradeRequest<'a> {
+    config: &'a ApmConfig,
+    packages: &'a [String],
+    exclude: &'a [String],
+    dry_run: bool,
+    yes: bool,
+    ignore_lock: &'a IgnoreSysrootLock,
+}
+
+/// Resolved upgrade plan handed from [`plan_upgrade`] to [`acquire_upgrade`]
+/// and [`commit_upgrade`].
+struct PlannedUpgrade {
+    inspect_profile: Profile,
+    _profile_guard: Option<crate::profile::ProfileMutationGuard>,
+    installed: Vec<InstalledPackageRecord>,
+    registries: RegistrySet,
+    to_upgrade: Vec<UpgradeCandidate>,
+    held_back: Vec<UpgradeCandidate>,
+    allowed_names: BTreeSet<String>,
+    all_new_metas: Vec<PackageMeta>,
+    upgrade_closures: Vec<(String, Vec<PackageMeta>)>,
+    native_closures: Vec<super::resolve::ResolvedClosure>,
+    obsolete_hashes: HashSet<String>,
+    secondary_artifacts: Vec<SecondaryArtifactDownload>,
+    temporary_roots: Option<aos_deployment::store::temp_roots::TemporaryRoots>,
+    trust_roots: Vec<(String, String)>,
+    resolved: Vec<ResolvedDownload>,
+}
+
+#[allow(clippy::large_enum_variant)]
+enum UpgradePlanOutcome {
+    EarlyReturn,
+    Ready(PlannedUpgrade),
+}
+
+struct AcquiredUpgrade {
+    downloaded_count: usize,
+    imported_count: usize,
+    realized_modules: Vec<(String, PackageMeta)>,
+}
+
 /// Run `apm upgrade [packages]`.
 ///
 /// Compares installed packages against the registry to find upgradable ones,
@@ -97,111 +139,155 @@ pub async fn run(
     ignore_lock: &IgnoreSysrootLock,
     printer: &Printer,
 ) -> Result<()> {
+    let request = UpgradeRequest {
+        config,
+        packages,
+        exclude,
+        dry_run,
+        yes,
+        ignore_lock,
+    };
+
+    let mut plan = match plan_upgrade(&request, printer).await? {
+        UpgradePlanOutcome::EarlyReturn => return Ok(()),
+        UpgradePlanOutcome::Ready(plan) => plan,
+    };
+
+    let acquired = acquire_upgrade(&request, &mut plan, printer).await?;
+    commit_upgrade(&request, plan, acquired, printer)
+}
+
+async fn handle_interface_only_upgrade(
+    request: &UpgradeRequest<'_>,
+    inspect_profile: &Profile,
+    registries: &RegistrySet,
+    installed: &[InstalledPackageRecord],
+    held_back: &[UpgradeCandidate],
+    allowed_names: &BTreeSet<String>,
+    printer: &Printer,
+) -> Result<()> {
     let json_mode = printer.mode() == OutputMode::Json;
-    // Inspect profile and load installed metadata.
+    let prepared = crate::install::native::prepare_module_upgrade(
+        request.config,
+        inspect_profile,
+        registries,
+        installed,
+        allowed_names,
+        printer,
+    )
+    .await?;
+
+    if let Some(prepared) = prepared {
+        if !held_back.is_empty() {
+            print_held_back(held_back, printer);
+        }
+        printer.info("Compatible interface dependency upgrades are available.");
+        let generation = if request.dry_run {
+            None
+        } else {
+            if !request.yes && !request.config.settings.assume_yes {
+                crate::confirm::confirm()?;
+            }
+            let profile = Profile::open(request.config.scope)?;
+            Some(module_upgrade::commit(&profile, installed, prepared, printer)?.number)
+        };
+        if json_mode {
+            let mut result = upgrade_result_json(
+                if request.dry_run { "planned" } else { "upgraded" },
+                request.packages,
+                request.exclude,
+                &[],
+                held_back,
+                request.dry_run,
+                generation,
+                &[],
+                0,
+                0,
+            );
+            // Companion discovery has its own download accounting; this
+            // branch must not report zero downloads as an observed count.
+            result
+                .as_object_mut()
+                .context("upgrade result is not an object")?
+                .remove("downloads");
+            result["interface_dependencies_changed"] = true.into();
+            result["interface_refresh_scope"] = serde_json::to_value(allowed_names)?;
+            printer.json(&result);
+        }
+        if let Some(generation) = generation {
+            printer.success(&format!(
+                "Upgraded interface dependencies in generation {generation}."
+            ));
+        } else {
+            printer.info("Dry run -- no changes made.");
+        }
+        return Ok(());
+    }
+
+    if !held_back.is_empty() {
+        print_held_back(held_back, printer);
+    }
+    if json_mode {
+        let status = if held_back.is_empty() {
+            "current"
+        } else {
+            "held_back"
+        };
+        printer.json(&upgrade_result_json(
+            status,
+            request.packages,
+            request.exclude,
+            &[],
+            held_back,
+            request.dry_run,
+            None,
+            &[],
+            0,
+            0,
+        ));
+    }
+    printer.info("All packages are up to date.");
+    Ok(())
+}
+
+async fn plan_upgrade(
+    request: &UpgradeRequest<'_>,
+    printer: &Printer,
+) -> Result<UpgradePlanOutcome> {
+    let json_mode = printer.mode() == OutputMode::Json;
     printer.step(1, 7, "Loading installed packages...");
-    let inspect_profile = Profile::open_readonly(config.scope);
-    let _profile_guard = if !dry_run {
+    let inspect_profile = Profile::open_readonly(request.config.scope);
+    let profile_guard = if !request.dry_run {
         Some(inspect_profile.lock_mutation()?)
     } else {
         None
     };
-    if !dry_run {
+    if !request.dry_run {
         crate::install::native::recover(&inspect_profile)?;
     }
     let installed = list_meta(&inspect_profile)?;
 
-    // Load registries from cache.
     printer.step(2, 7, "Loading registries...");
-    let registries = load_registries(config)?;
+    let registries = load_registries(request.config)?;
 
-    // Find upgradable packages.
-    let candidates = find_upgradable(&installed, &registries, packages);
-
-    // Filter held and excluded packages.
-    let (to_upgrade, held_back) = filter_held_and_excluded(candidates, &installed, exclude);
-    let allowed_names = module_upgrade::refresh_names(&installed, packages, exclude);
+    let candidates = find_upgradable(&installed, &registries, request.packages);
+    let (to_upgrade, held_back) =
+        filter_held_and_excluded(candidates, &installed, request.exclude);
+    let allowed_names =
+        module_upgrade::refresh_names(&installed, request.packages, request.exclude);
 
     if to_upgrade.is_empty() {
-        let prepared = crate::install::native::prepare_module_upgrade(
-            config,
+        handle_interface_only_upgrade(
+            request,
             &inspect_profile,
             &registries,
             &installed,
+            &held_back,
             &allowed_names,
             printer,
         )
         .await?;
-        if let Some(prepared) = prepared {
-            if !held_back.is_empty() {
-                print_held_back(&held_back, printer);
-            }
-            printer.info("Compatible interface dependency upgrades are available.");
-            let generation = if dry_run {
-                None
-            } else {
-                if !yes && !config.settings.assume_yes {
-                    crate::confirm::confirm()?;
-                }
-                let profile = Profile::open(config.scope)?;
-                Some(module_upgrade::commit(&profile, &installed, prepared, printer)?.number)
-            };
-            if json_mode {
-                let mut result = upgrade_result_json(
-                    if dry_run { "planned" } else { "upgraded" },
-                    packages,
-                    exclude,
-                    &to_upgrade,
-                    &held_back,
-                    dry_run,
-                    generation,
-                    &[],
-                    0,
-                    0,
-                );
-                // Companion discovery has its own download accounting; this
-                // branch must not report zero downloads as an observed count.
-                result
-                    .as_object_mut()
-                    .context("upgrade result is not an object")?
-                    .remove("downloads");
-                result["interface_dependencies_changed"] = true.into();
-                result["interface_refresh_scope"] = serde_json::to_value(&allowed_names)?;
-                printer.json(&result);
-            }
-            if let Some(generation) = generation {
-                printer.success(&format!(
-                    "Upgraded interface dependencies in generation {generation}."
-                ));
-            } else {
-                printer.info("Dry run -- no changes made.");
-            }
-            return Ok(());
-        }
-        if !held_back.is_empty() {
-            print_held_back(&held_back, printer);
-        }
-        if json_mode {
-            let status = if held_back.is_empty() {
-                "current"
-            } else {
-                "held_back"
-            };
-            printer.json(&upgrade_result_json(
-                status,
-                packages,
-                exclude,
-                &to_upgrade,
-                &held_back,
-                dry_run,
-                None,
-                &[],
-                0,
-                0,
-            ));
-        }
-        printer.info("All packages are up to date.");
-        return Ok(());
+        return Ok(UpgradePlanOutcome::EarlyReturn);
     }
 
     if let Some(candidate) = to_upgrade
@@ -214,18 +300,166 @@ pub async fn run(
         );
     }
 
-    // Print upgrade summary.
     print_upgrade_summary(&to_upgrade, &held_back, printer);
 
-    // Resolve new closures for each upgraded package.
     printer.step(3, 7, "Resolving dependencies...");
+    let (all_new_metas, upgrade_closures, native_closures) =
+        resolve_upgrade_closures(&registries, &to_upgrade)?;
+
+    super::install::verify_package_provenance_entries_from_cache_with_policy(
+        request.config,
+        upgrade_closures
+            .iter()
+            .flat_map(|(registry_name, closure)| {
+                closure.iter().map(|meta| (registry_name.as_str(), meta))
+            }),
+    )?;
+    let needed_hashes = needed_hashes_after_upgrade(&installed, &to_upgrade, &all_new_metas)
+        .await
+        .context("computing post-upgrade profile roots")?;
+    let obsolete_hashes = obsolete_installed_hashes(&installed, &needed_hashes);
+    let mut secondary_artifacts = Vec::new();
+    collect_closure_secondary_artifacts(&upgrade_closures, &mut secondary_artifacts)?;
+
+    enforce_upgrade_sysroot_lock(request.config, &upgrade_closures, request.ignore_lock)?;
+
+    // Trust-graph totality: seed from the WHOLE graph closure of each upgraded
+    // root, so the check covers every reachable member over the whole closure,
+    // not just the missing subset.
+    let trust_roots_owned: Vec<(String, String)> = to_upgrade
+        .iter()
+        .map(|c| {
+            (
+                c.registry.clone(),
+                store_path_hash(&c.new_meta.store_path).to_string(),
+            )
+        })
+        .chain(
+            secondary_artifacts
+                .iter()
+                .filter(|artifact| artifact.trust_graph_root)
+                .map(|artifact| {
+                    (
+                        artifact.registry_name.clone(),
+                        store_path_hash(&artifact.store_path).to_string(),
+                    )
+                }),
+        )
+        .collect();
+    let trust_root_refs: Vec<(&str, &str)> = trust_roots_owned
+        .iter()
+        .map(|(registry, hash)| (registry.as_str(), hash.as_str()))
+        .collect();
+    let trust_ctx = registries.trust_context_for_roots(&trust_root_refs);
+    trust_ctx.enforce_totality()?;
+    crate::install::native::validate_package_envelopes(&installed, &native_closures)?;
+
+    let mut store_paths: Vec<String> = all_new_metas.iter().map(|m| m.store_path.clone()).collect();
+    store_paths.extend(
+        secondary_artifacts
+            .iter()
+            .map(|artifact| artifact.store_path.clone()),
+    );
+    let temporary_roots = if !request.dry_run {
+        let mut lease = aos_deployment::store::temp_roots::TemporaryRoots::open(
+            &crate::install::native::packaged_path("AOS_NIX_STORE")?,
+            &Default::default(),
+        )?;
+        lease.retain(store_paths.iter().cloned(), &Default::default())?;
+        Some(lease)
+    } else {
+        None
+    };
+    let missing = filter_missing(&store_paths).await?;
+    let missing_set: HashSet<&str> = missing.iter().map(|s| s.as_str()).collect();
+    let to_download: Vec<&PackageMeta> = all_new_metas
+        .iter()
+        .filter(|m| missing_set.contains(m.store_path.as_str()))
+        .collect();
+
+    let mut requests = build_download_requests(&upgrade_closures, &to_download, request.config)?;
+    requests.extend(build_secondary_artifact_download_requests(
+        &registries,
+        &secondary_artifacts,
+        &missing,
+        false,
+        request.config,
+    )?);
+    dedupe_download_requests(&mut requests);
+    let resolved: Vec<ResolvedDownload> = if !requests.is_empty() {
+        printer.step(4, 7, "Planning downloads...");
+        let engine = std::sync::Arc::new(default_engine());
+        fetch_narinfo_closure_for_trust(
+            std::sync::Arc::clone(&engine),
+            &requests,
+            request.config.settings.parallel_downloads,
+            printer,
+            &trust_ctx,
+        )
+        .await?
+    } else {
+        Vec::new()
+    };
+
+    if request.dry_run {
+        if json_mode {
+            printer.json(&upgrade_result_json(
+                "planned",
+                request.packages,
+                request.exclude,
+                &to_upgrade,
+                &held_back,
+                true,
+                None,
+                &resolved,
+                0,
+                0,
+            ));
+        }
+        printer.info("Dry run -- no changes made.");
+        return Ok(UpgradePlanOutcome::EarlyReturn);
+    }
+
+    if !request.yes && !request.config.settings.assume_yes {
+        crate::confirm::confirm()?;
+    }
+
+    Ok(UpgradePlanOutcome::Ready(PlannedUpgrade {
+        inspect_profile,
+        _profile_guard: profile_guard,
+        installed,
+        registries,
+        to_upgrade,
+        held_back,
+        allowed_names,
+        all_new_metas,
+        upgrade_closures,
+        native_closures,
+        obsolete_hashes,
+        secondary_artifacts,
+        temporary_roots,
+        trust_roots: trust_roots_owned,
+        resolved,
+    }))
+}
+
+type ResolvedUpgradeClosures = (
+    Vec<PackageMeta>,
+    Vec<(String, Vec<PackageMeta>)>,
+    Vec<super::resolve::ResolvedClosure>,
+);
+
+fn resolve_upgrade_closures(
+    registries: &RegistrySet,
+    to_upgrade: &[UpgradeCandidate],
+) -> Result<ResolvedUpgradeClosures> {
     let mut all_new_metas: Vec<PackageMeta> = Vec::new();
     let mut upgrade_closures: Vec<(String, Vec<PackageMeta>)> = Vec::new();
     let mut native_closures = Vec::new();
 
-    for candidate in &to_upgrade {
+    for candidate in to_upgrade {
         let closures = resolve_multiple(
-            &registries,
+            registries,
             std::slice::from_ref(&candidate.name),
             Some(&candidate.registry),
         )
@@ -244,166 +478,72 @@ pub async fn run(
             native_closures.push(closure);
         }
     }
-    super::install::verify_package_provenance_entries_from_cache_with_policy(
-        config,
-        upgrade_closures
-            .iter()
-            .flat_map(|(registry_name, closure)| {
-                closure.iter().map(|meta| (registry_name.as_str(), meta))
-            }),
-    )?;
-    let needed_hashes = needed_hashes_after_upgrade(&installed, &to_upgrade, &all_new_metas)
-        .await
-        .context("computing post-upgrade profile roots")?;
-    let obsolete_hashes = obsolete_installed_hashes(&installed, &needed_hashes);
-    let mut secondary_artifacts = Vec::new();
-    collect_closure_secondary_artifacts(&upgrade_closures, &mut secondary_artifacts)?;
 
-    // Sysroot-lock check for upgraded packages.
-    if !matches!(ignore_lock, IgnoreSysrootLock::All)
-        && let Some((sysroot_refs, sys_name, sys_version)) =
-            sysroot_lock::get_sysroot_references(config)?
-        {
-            let lookup = sysroot_lock::build_registry_lookup(config)?;
-            for (_reg_name, closure_metas) in &upgrade_closures {
-                let pkg_refs: Vec<String> = closure_metas
-                    .iter()
-                    .map(|m| store_path_hash(&m.store_path).to_string())
-                    .collect();
+    Ok((all_new_metas, upgrade_closures, native_closures))
+}
 
-                let violations =
-                    sysroot_lock::check_sysroot_lock(&sysroot_refs, &pkg_refs, &lookup);
-                let remaining = ignore_lock.filter(violations);
-
-                if !remaining.is_empty() {
-                    let msg =
-                        sysroot_lock::format_violation_error(&remaining, &sys_name, &sys_version);
-                    anyhow::bail!(msg);
-                }
-            }
-        }
-
-    // Trust-graph totality: seed from the WHOLE graph closure
-    // of each upgraded root, so the check covers every reachable member
-    // (including anonymous non-package paths) over the whole closure, not just
-    // the missing subset - a stripped/partial graph fails even when the gap is
-    // on an already-local member (the common case on upgrades).
-    let trust_roots: Vec<(&str, &str)> = to_upgrade
-        .iter()
-        .map(|c| (c.registry.as_str(), store_path_hash(&c.new_meta.store_path)))
-        .chain(
-            secondary_artifacts
-                .iter()
-                .filter(|artifact| artifact.trust_graph_root)
-                .map(|artifact| {
-                    (
-                        artifact.registry_name.as_str(),
-                        store_path_hash(&artifact.store_path),
-                    )
-                }),
-        )
-        .collect();
-    let trust_ctx = registries.trust_context_for_roots(&trust_roots);
-    trust_ctx.enforce_totality()?;
-
-    crate::install::native::validate_package_envelopes(&installed, &native_closures)?;
-
-    // Filter to only missing store paths.
-    let mut store_paths: Vec<String> = all_new_metas.iter().map(|m| m.store_path.clone()).collect();
-    store_paths.extend(
-        secondary_artifacts
-            .iter()
-            .map(|artifact| artifact.store_path.clone()),
-    );
-    let mut temporary_roots = if !dry_run {
-        let mut lease = aos_deployment::store::temp_roots::TemporaryRoots::open(
-            &crate::install::native::packaged_path("AOS_NIX_STORE")?,
-            &Default::default(),
-        )?;
-        lease.retain(store_paths.iter().cloned(), &Default::default())?;
-        Some(lease)
-    } else {
-        None
-    };
-    let missing = filter_missing(&store_paths).await?;
-    let missing_set: HashSet<&str> = missing.iter().map(|s| s.as_str()).collect();
-    let to_download: Vec<&PackageMeta> = all_new_metas
-        .iter()
-        .filter(|m| missing_set.contains(m.store_path.as_str()))
-        .collect();
-
-    let mut requests = build_download_requests(&upgrade_closures, &to_download, config)?;
-    requests.extend(build_secondary_artifact_download_requests(
-        &registries,
-        &secondary_artifacts,
-        &missing,
-        false,
-        config,
-    )?);
-    dedupe_download_requests(&mut requests);
-    let resolved: Vec<ResolvedDownload> = if !requests.is_empty() {
-        printer.step(4, 7, "Planning downloads...");
-        let engine = std::sync::Arc::new(default_engine());
-        fetch_narinfo_closure_for_trust(
-            std::sync::Arc::clone(&engine),
-            &requests,
-            config.settings.parallel_downloads,
-            printer,
-            &trust_ctx,
-        )
-        .await?
-    } else {
-        Vec::new()
-    };
-    if dry_run {
-        if json_mode {
-            printer.json(&upgrade_result_json(
-                "planned",
-                packages,
-                exclude,
-                &to_upgrade,
-                &held_back,
-                true,
-                None,
-                &resolved,
-                0,
-                0,
-            ));
-        }
-        printer.info("Dry run -- no changes made.");
+fn enforce_upgrade_sysroot_lock(
+    config: &ApmConfig,
+    upgrade_closures: &[(String, Vec<PackageMeta>)],
+    ignore_lock: &IgnoreSysrootLock,
+) -> Result<()> {
+    if matches!(ignore_lock, IgnoreSysrootLock::All) {
         return Ok(());
     }
+    let Some((sysroot_refs, sys_name, sys_version)) =
+        sysroot_lock::get_sysroot_references(config)?
+    else {
+        return Ok(());
+    };
+    let lookup = sysroot_lock::build_registry_lookup(config)?;
+    for (_reg_name, closure_metas) in upgrade_closures {
+        let pkg_refs: Vec<String> = closure_metas
+            .iter()
+            .map(|m| store_path_hash(&m.store_path).to_string())
+            .collect();
 
-    // Prompt for confirmation (unless --yes).
-    if !yes && !config.settings.assume_yes {
-        crate::confirm::confirm()?;
+        let violations = sysroot_lock::check_sysroot_lock(&sysroot_refs, &pkg_refs, &lookup);
+        let remaining = ignore_lock.filter(violations);
+        if !remaining.is_empty() {
+            let msg = sysroot_lock::format_violation_error(&remaining, &sys_name, &sys_version);
+            anyhow::bail!(msg);
+        }
     }
+    Ok(())
+}
 
-    // Download missing NARs.
+async fn acquire_upgrade(
+    request: &UpgradeRequest<'_>,
+    plan: &mut PlannedUpgrade,
+    printer: &Printer,
+) -> Result<AcquiredUpgrade> {
     let mut downloaded_count = 0usize;
     let mut imported_count = 0usize;
-    if !resolved.is_empty() {
-        printer.step(4, 7, "Downloading packages...");
 
-        let cache_dir = config.nar_cache_path();
+    if !plan.resolved.is_empty() {
+        printer.step(4, 7, "Downloading packages...");
+        let cache_dir = request.config.nar_cache_path();
         let results = download_nars(
-            &resolved,
+            &plan.resolved,
             &cache_dir,
-            config.settings.parallel_downloads,
+            request.config.settings.parallel_downloads,
             printer,
         )
         .await?;
         downloaded_count = results.len();
 
-        // Verify downloads against each path's source-registry store/ graph;
-        // totality was already enforced above.
         printer.step(5, 7, "Verifying downloads...");
+        let trust_root_refs: Vec<(&str, &str)> = plan
+            .trust_roots
+            .iter()
+            .map(|(registry, hash)| (registry.as_str(), hash.as_str()))
+            .collect();
+        let trust_ctx = plan.registries.trust_context_for_roots(&trust_root_refs);
         verify_downloads(&results, &trust_ctx, printer)?;
-        verify_secondary_artifact_downloads(&results, &secondary_artifacts)?;
+        verify_secondary_artifact_downloads(&results, &plan.secondary_artifacts)?;
 
-        // Import NARs into the store.
         printer.step(5, 7, "Importing packages...");
-        if let Some(lease) = temporary_roots.as_mut() {
+        if let Some(lease) = plan.temporary_roots.as_mut() {
             lease.retain(
                 results.iter().map(|result| result.store_path.clone()),
                 &Default::default(),
@@ -420,34 +560,67 @@ pub async fn run(
     }
 
     let mut realized_modules = crate::install::native::realize_modules(
-        config,
-        &registries,
-        &native_closures,
+        request.config,
+        &plan.registries,
+        &plan.native_closures,
         printer,
         false,
-        &mut temporary_roots,
+        &mut plan.temporary_roots,
     )
     .await?;
     realized_modules.extend(
         crate::install::native::realize_module_upgrades(
-            config,
-            &inspect_profile,
-            &registries,
-            &installed,
-            &allowed_names,
+            request.config,
+            &plan.inspect_profile,
+            &plan.registries,
+            &plan.installed,
+            &plan.allowed_names,
             printer,
             false,
-            &mut temporary_roots,
+            &mut plan.temporary_roots,
         )
         .await?,
     );
 
-    // Create new generation.
+    Ok(AcquiredUpgrade {
+        downloaded_count,
+        imported_count,
+        realized_modules,
+    })
+}
+
+fn commit_upgrade(
+    request: &UpgradeRequest<'_>,
+    plan: PlannedUpgrade,
+    acquired: AcquiredUpgrade,
+    printer: &Printer,
+) -> Result<()> {
+    let json_mode = printer.mode() == OutputMode::Json;
+    let PlannedUpgrade {
+        _profile_guard,
+        installed,
+        registries,
+        to_upgrade,
+        held_back,
+        allowed_names,
+        mut all_new_metas,
+        upgrade_closures,
+        native_closures,
+        obsolete_hashes,
+        resolved,
+        ..
+    } = plan;
+    let AcquiredUpgrade {
+        downloaded_count,
+        imported_count,
+        realized_modules,
+    } = acquired;
+
     printer.step(6, 7, "Updating profile...");
-    let profile = Profile::open(config.scope)?;
+    let profile = Profile::open(request.config.scope)?;
     let prev_gen = profile.current_generation()?;
     let native = crate::install::native::prepare(
-        config,
+        request.config,
         &profile,
         &registries,
         &installed,
@@ -459,12 +632,10 @@ pub async fn run(
     let new_gen = profile.new_generation()?;
     all_new_metas.extend(native.additional.iter().map(|(_, meta)| meta.clone()));
 
-    // Copy existing roots from the previous generation.
     if let Some(ref prev) = prev_gen {
         super::install::copy_roots_except_hashes(prev, &new_gen, &obsolete_hashes)?;
     }
 
-    // Create GC roots for all new closure members.
     let unique_for_roots: Vec<PackageMeta> = {
         let mut seen = HashSet::new();
         all_new_metas
@@ -487,7 +658,6 @@ pub async fn run(
         }
     };
 
-    // Write metadata for upgraded packages.
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
@@ -495,7 +665,6 @@ pub async fn run(
     let now_iso = aos_core::time::format_iso8601_utc_signed(now);
     let installed_flags = crate::install::installed_flags_by_name(&installed);
 
-    // Carry forward metadata for non-upgraded packages.
     for hash in &obsolete_hashes {
         delete_meta(&metadata_profile, hash)?;
     }
@@ -509,7 +678,6 @@ pub async fn run(
         write_meta(&metadata_profile, &hash, meta)?;
     }
 
-    // Write new metadata for upgraded packages.
     let entries = upgrade_closures
         .iter()
         .flat_map(|(registry, closure)| closure.iter().map(move |meta| (registry.as_str(), meta)))
@@ -552,10 +720,8 @@ pub async fn run(
 
         write_meta(&metadata_profile, &hash, &installed_meta)?;
     }
-    // Build FHS tree for the new generation.
-    build_generation_fhs_tree(&new_gen, printer)?;
 
-    // Atomic switch to the new generation.
+    build_generation_fhs_tree(&new_gen, printer)?;
     native.commit(&profile, &new_gen)?;
 
     printer.step(7, 7, "Done!");
@@ -567,8 +733,8 @@ pub async fn run(
     if json_mode {
         printer.json(&upgrade_result_json(
             "upgraded",
-            packages,
-            exclude,
+            request.packages,
+            request.exclude,
             &to_upgrade,
             &held_back,
             false,

@@ -209,9 +209,7 @@ impl Default for ApmSettings {
     }
 }
 
-// ---------------------------------------------------------------------------
 // Profile scope
-// ---------------------------------------------------------------------------
 
 /// Target profile for APM operations.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

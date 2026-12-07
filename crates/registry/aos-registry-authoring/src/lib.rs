@@ -179,6 +179,11 @@ fn implements_global_dry_run(command: &RegistryCommand) -> bool {
 ///
 /// The consumer-facing lifecycle commands (`list`, `add`, `remove`) are
 /// implemented in this module; everything else delegates to [`registry_ops`].
+///
+/// # Errors
+///
+/// Returns an error if `--dry-run` is requested for a subcommand that does not
+/// implement global dry-run mode, or if the dispatched subcommand fails.
 pub async fn run(
     config: &config::ApmConfig,
     command: &RegistryCommand,
@@ -280,34 +285,32 @@ pub async fn run(
             key_id,
             registry,
         } => {
-            registry_ops::publish(
-                config,
+            let request = registry_ops::PublishRequest {
                 store_path,
-                name.as_deref(),
-                version.as_deref(),
-                platform.as_deref(),
-                description.as_deref(),
-                homepage.as_deref(),
-                license.as_deref(),
-                maintainer.as_deref(),
-                *sysroot,
-                previous.as_deref(),
-                source_drv.as_deref(),
-                image_payloads,
-                image_disks,
-                image_infos,
+                name_override: name.as_deref(),
+                version_override: version.as_deref(),
+                platform_override: platform.as_deref(),
+                description: description.as_deref(),
+                homepage: homepage.as_deref(),
+                license: license.as_deref(),
+                maintainer: maintainer.as_deref(),
+                sysroot: *sysroot,
+                previous: previous.as_deref(),
+                source_drv: source_drv.as_deref(),
+                image_payload_paths: image_payloads,
+                image_disk_paths: image_disks,
+                image_info_paths: image_infos,
                 image_formats,
                 image_contract_schemas,
-                *bless,
-                *no_ca,
-                *no_commit,
-                message.as_deref(),
-                key.as_deref(),
-                key_id.as_deref(),
-                registry.as_deref(),
-                printer,
-            )
-            .await
+                bless: *bless,
+                no_ca: *no_ca,
+                no_commit: *no_commit,
+                message: message.as_deref(),
+                key: key.as_deref(),
+                key_id: key_id.as_deref(),
+                registry: registry.as_deref(),
+            };
+            registry_ops::publish(config, &request, printer).await
         }
         RegistryCommand::Unpublish {
             package,
@@ -617,6 +620,10 @@ pub async fn run(
 /// `apr list` — print every configured registry (name, URL, priority,
 /// transport, tracking mode, package count, sync state), plus any local
 /// authoring clones that have no `registries.d/` entry.
+///
+/// # Errors
+///
+/// Returns an error if formatting or outputting registry status fails.
 pub async fn registry_list(config: &config::ApmConfig, printer: &Printer) -> Result<()> {
     let configured_names: Vec<&str> = config
         .registries
@@ -1096,6 +1103,12 @@ pub fn local_git_info(dir: &Path) -> (Option<String>, Option<String>, bool) {
 /// Refuses to delete an authoring clone with uncommitted or unpushed work
 /// unless `--force` is passed. Installed packages are deliberately left
 /// untouched; they become orphans visible via `apm orphans`.
+///
+/// # Errors
+///
+/// Returns an error if `name` is invalid or unknown, if an authoring clone has
+/// uncommitted or unpushed work without `force`, or if deleting registry files
+/// fails.
 pub async fn registry_remove(
     config: &config::ApmConfig,
     name: &str,
@@ -1154,6 +1167,11 @@ pub async fn registry_remove(
 /// `apr enable|disable` — toggle whether a registry participates in
 /// resolution and updates, while keeping its config, local clone, cache, and
 /// trusted keys intact.
+///
+/// # Errors
+///
+/// Returns an error if `name` is invalid or not configured, or if updating the
+/// registry configuration file fails.
 pub async fn registry_set_enabled(
     config: &config::ApmConfig,
     name: &str,

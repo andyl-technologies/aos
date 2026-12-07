@@ -952,7 +952,7 @@ mod tests {
             ))
             .await
             .unwrap_err();
-        assert!(format!("{err}").contains("hash mismatch"));
+        assert!(err.to_string().contains("hash mismatch"));
     }
 
     #[tokio::test]
@@ -995,7 +995,7 @@ mod tests {
             .await
             .unwrap_err();
 
-        assert!(format!("{err}").contains("exceeds the 4 byte limit"));
+        assert!(err.to_string().contains("exceeds the 4 byte limit"));
     }
 
     #[tokio::test]

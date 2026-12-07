@@ -46,9 +46,9 @@ pub use backend::{
     AuthOptions, CacheBackend, HubUploadCache, TransferOptions, from_url, from_url_with_options,
 };
 pub use list::run_list;
-pub use prefetch::run_prefetch;
+pub use prefetch::{PrefetchRequest, prefetch, run_prefetch};
 pub use progress::{CacheReporter, ItemCounter, NoopCacheReporter};
-pub use pull::run_pull;
-pub use push::run_push;
+pub use pull::{PullRequest, pull, run_pull};
+pub use push::{PushRequest, push, run_push};
 
 mod upload_resume;

@@ -35,6 +35,70 @@ use crate::resolve::resolve_installables;
 #[cfg(unix)]
 mod direct;
 
+/// Parameters describing one binary-cache push operation.
+#[derive(Debug, Clone)]
+pub struct PushRequest<'a> {
+    /// Nix installables or store paths to resolve.
+    pub installables: &'a [String],
+    /// Optional Nix expression file (`-f`).
+    pub file: Option<&'a str>,
+    /// Optional attribute path (`-A`).
+    pub attr: Option<&'a str>,
+    /// Optional raw Nix expression (`-E`).
+    pub expr: Option<&'a str>,
+    /// Optional target system architecture override.
+    pub target: Option<&'a str>,
+    /// Maximum concurrent uploads (`0` is treated as `1`).
+    pub jobs: usize,
+    /// Optional human-readable bandwidth cap (for example `"100MB/s"`).
+    pub max_bandwidth: Option<&'a str>,
+    /// Human-readable size threshold for batching small NARs into packs.
+    pub batch_threshold: &'a str,
+    /// Compression algorithm name (`zstd`, `xz`, or `none`).
+    pub compression: &'a str,
+    /// Compression level for the selected algorithm.
+    pub compression_level: i32,
+    /// Print missing paths and sizes without uploading them.
+    pub dry_run: bool,
+}
+
+/// Positional compatibility wrapper around [`push`].
+///
+/// # Errors
+///
+/// Propagates any error returned by [`push`].
+#[allow(clippy::too_many_arguments)]
+pub async fn run_push(
+    printer: &dyn CacheReporter,
+    backend: &dyn CacheBackend,
+    installables: &[String],
+    file: Option<&str>,
+    attr: Option<&str>,
+    expr: Option<&str>,
+    target: Option<&str>,
+    jobs: usize,
+    max_bandwidth: Option<&str>,
+    batch_threshold: &str,
+    compression: &str,
+    compression_level: i32,
+    dry_run: bool,
+) -> Result<()> {
+    let request = PushRequest {
+        installables,
+        file,
+        attr,
+        expr,
+        target,
+        jobs,
+        max_bandwidth,
+        batch_threshold,
+        compression,
+        compression_level,
+        dry_run,
+    };
+    push(printer, backend, &request).await
+}
+
 /// Uploads all closure paths missing from the cache.
 ///
 /// The pipeline is:
@@ -64,22 +128,25 @@ mod direct;
 /// Returns an error if installable resolution, closure enumeration,
 /// metadata gathering, threshold or bandwidth parsing, compression, or
 /// any backend upload or query fails.
-#[allow(clippy::too_many_arguments)]
-pub async fn run_push(
+pub async fn push(
     printer: &dyn CacheReporter,
     backend: &dyn CacheBackend,
-    installables: &[String],
-    file: Option<&str>,
-    attr: Option<&str>,
-    expr: Option<&str>,
-    target: Option<&str>,
-    jobs: usize,
-    max_bandwidth: Option<&str>,
-    batch_threshold: &str,
-    compression: &str,
-    compression_level: i32,
-    dry_run: bool,
+    request: &PushRequest<'_>,
 ) -> Result<()> {
+    let PushRequest {
+        installables,
+        file,
+        attr,
+        expr,
+        target,
+        jobs,
+        max_bandwidth,
+        batch_threshold,
+        compression,
+        compression_level,
+        dry_run,
+    } = *request;
+
     let start = Instant::now();
     let nix = NixCli::new(0);
     let batch_threshold_bytes = bandwidth::parse_size(batch_threshold)?;

@@ -417,176 +417,14 @@ fn desired(
     {
         owned_state.rows = old.rows.clone();
     }
-    let mut wanted = BTreeSet::new();
-    let mut replace_membership = false;
-    if operation == "membership" {
-        let value: Membership = serde_json::from_value(input.clone())?;
-        name(&value.group)?;
-        ensure!(
-            matches!(value.mode.as_str(), "add" | "replace"),
-            "unsupported membership mode"
-        );
-        replace_membership = value.mode == "replace";
-        lookup(&database(root, "group")?, &value.group)?;
-        for principal in value.members {
-            name(&principal)?;
-            lookup(&database(root, "passwd")?, &principal)?;
-            wanted.insert((value.group.clone(), principal));
-        }
+
+    let (wanted, replace_membership) = if operation == "membership" {
+        desired_membership(root, input)?
     } else {
-        let value: Account = serde_json::from_value(input.clone())?;
-        name(&value.name)?;
-        ensure!(
-            matches!(value.allocation.as_str(), "managed" | "existing"),
-            "unsupported account allocation"
-        );
-        if operation == "principal" && value.allocation == "managed" {
-            name(
-                value
-                    .primary_group
-                    .as_deref()
-                    .context("managed principal requires a primary group")?,
-            )?;
-            ensure!(
-                matches!(value.login_access.as_str(), "enabled" | "disabled"),
-                "invalid login policy"
-            );
-        }
-        let file = if operation == "group" {
-            "group"
-        } else {
-            "passwd"
-        };
-        let rows = database(root, file)?;
-        let existing = rows.iter().find(|row| row[0] == value.name);
-        let owns = prior.is_some_and(|old| {
-            old.rows
-                .get(file)
-                .is_some_and(|line| line.split(':').next() == Some(value.name.as_str()))
-        });
-        if let Some(old) = prior.filter(|old| !old.rows.is_empty()) {
-            let old_value: Account = serde_json::from_value(old.input.clone())?;
-            ensure!(
-                old_value.name == value.name && old_value.allocation == value.allocation,
-                "owned identity name and allocation cannot change without teardown"
-            );
-            ensure!(
-                old.complete || old.input == *input,
-                "pending identity update must complete before another update"
-            );
-        }
-        if let Some(row) = existing {
-            if let Some(id) = value.requested_id {
-                ensure!(
-                    row[2].parse::<u32>()? == id,
-                    "existing account numeric identity conflicts"
-                );
-            }
-            if operation == "principal" && value.allocation == "managed" && !owns {
-                let (login, nologin) =
-                    shells.context("managed principal requires pinned shell executables")?;
-                let shell = principal_shell(&value, login, nologin)?;
-                ensure!(
-                    row[6] == shell
-                        && row[5] == value.home_directory
-                        && row[4] == value.description,
-                    "existing principal login, home, or description differs from managed policy"
-                );
-            }
-            if let Some(prior) = prior
-                && prior
-                    .rows
-                    .get(file)
-                    .is_some_and(|line| line.split(':').next() == Some(value.name.as_str()))
-            {
-                owned_state.rows = prior.rows.clone();
-            }
-        } else {
-            ensure!(
-                value.allocation == "managed",
-                "existing-only account does not exist"
-            );
-            let id = if owned_state.rows.is_empty() {
-                numeric_id(&rows, value.requested_id)?
-            } else {
-                owned_state
-                    .rows
-                    .get(file)
-                    .context("pending account ownership record lacks identity row")?
-                    .split(':')
-                    .nth(2)
-                    .context("pending account has no numeric ID")?
-                    .parse()?
-            };
-            if operation == "group" {
-                owned_state
-                    .rows
-                    .insert("group".into(), format!("{}:x:{id}", value.name));
-                owned_state
-                    .rows
-                    .insert("gshadow".into(), format!("{}:!:", value.name));
-            } else {
-                let group = value
-                    .primary_group
-                    .as_deref()
-                    .context("managed principal requires a primary group")?;
-                name(group)?;
-                let groups = database(root, "group")?;
-                let gid: u32 = lookup(&groups, group)?[2].parse()?;
-                let (login, nologin) =
-                    shells.context("managed principal requires pinned shell executables")?;
-                for shell in [login, nologin] {
-                    ensure!(
-                        normalized_path(shell)?.starts_with("/nix/store"),
-                        "shell is not an immutable store executable"
-                    );
-                }
-                ensure!(
-                    matches!(value.login_access.as_str(), "enabled" | "disabled"),
-                    "invalid login policy"
-                );
-                normalized_home(&value.home_directory)?;
-                ensure!(
-                    !value.description.contains([':', '\n', '\r', '\0'])
-                        && !value.home_directory.contains(':'),
-                    "invalid account database field"
-                );
-                let shell = principal_shell(&value, login, nologin)?;
-                owned_state.rows.insert(
-                    "passwd".into(),
-                    format!(
-                        "{}:x:{id}:{gid}:{}:{}:{shell}",
-                        value.name, value.description, value.home_directory
-                    ),
-                );
-                owned_state
-                    .rows
-                    .insert("shadow".into(), format!("{}:!:0:0:99999:7:::", value.name));
-            }
-        }
-        if owns && operation == "principal" && existing.is_some() {
-            let row = existing.context("owned principal is missing during update")?;
-            let id: u32 = row[2].parse()?;
-            owned_state
-                .rows
-                .insert("passwd".into(), principal_row(root, &value, id, shells)?);
-        }
-        if operation == "principal" && value.allocation == "managed" {
-            if let Some(group) = &value.primary_group {
-                let groups = database(root, "group")?;
-                if let Some(row) = existing.filter(|_| !owns) {
-                    ensure!(
-                        row[3] == lookup(&groups, group)?[2],
-                        "existing principal primary group conflicts"
-                    );
-                }
-            }
-            for group in value.supplementary_groups {
-                name(&group)?;
-                wanted.insert((group, value.name.clone()));
-            }
-        }
-    }
+        let wanted = desired_account(root, input, operation, prior, shells, &mut owned_state)?;
+        (wanted, false)
+    };
+
     let groups = database(root, "group")?;
     for pair in wanted {
         let row = lookup(&groups, &pair.0)?;
@@ -598,6 +436,223 @@ fn desired(
         }
     }
     Ok(owned_state)
+}
+
+fn desired_membership(root: &Path, input: &Value) -> Result<(BTreeSet<(String, String)>, bool)> {
+    let value: Membership = serde_json::from_value(input.clone())?;
+    name(&value.group)?;
+    ensure!(
+        matches!(value.mode.as_str(), "add" | "replace"),
+        "unsupported membership mode"
+    );
+    let replace_membership = value.mode == "replace";
+    lookup(&database(root, "group")?, &value.group)?;
+    let mut wanted = BTreeSet::new();
+    for principal in value.members {
+        name(&principal)?;
+        lookup(&database(root, "passwd")?, &principal)?;
+        wanted.insert((value.group.clone(), principal));
+    }
+    Ok((wanted, replace_membership))
+}
+
+fn desired_account(
+    root: &Path,
+    input: &Value,
+    operation: &str,
+    prior: Option<&OwnedState>,
+    shells: Option<(&str, &str)>,
+    owned_state: &mut OwnedState,
+) -> Result<BTreeSet<(String, String)>> {
+    let value: Account = serde_json::from_value(input.clone())?;
+    name(&value.name)?;
+    ensure!(
+        matches!(value.allocation.as_str(), "managed" | "existing"),
+        "unsupported account allocation"
+    );
+    if operation == "principal" && value.allocation == "managed" {
+        name(
+            value
+                .primary_group
+                .as_deref()
+                .context("managed principal requires a primary group")?,
+        )?;
+        ensure!(
+            matches!(value.login_access.as_str(), "enabled" | "disabled"),
+            "invalid login policy"
+        );
+    }
+
+    let file = if operation == "group" {
+        "group"
+    } else {
+        "passwd"
+    };
+    let rows = database(root, file)?;
+    let existing = rows.iter().find(|row| row[0] == value.name);
+    let owns = prior.is_some_and(|old| {
+        old.rows
+            .get(file)
+            .is_some_and(|line| line.split(':').next() == Some(value.name.as_str()))
+    });
+    if let Some(old) = prior.filter(|old| !old.rows.is_empty()) {
+        let old_value: Account = serde_json::from_value(old.input.clone())?;
+        ensure!(
+            old_value.name == value.name && old_value.allocation == value.allocation,
+            "owned identity name and allocation cannot change without teardown"
+        );
+        ensure!(
+            old.complete || old.input == *input,
+            "pending identity update must complete before another update"
+        );
+    }
+
+    if let Some(row) = existing {
+        validate_existing_account_row(&value, operation, row, owns, prior, shells, owned_state)?;
+    } else {
+        build_new_account_rows(root, &value, operation, file, &rows, shells, owned_state)?;
+    }
+
+    if owns && operation == "principal" && existing.is_some() {
+        let row = existing.context("owned principal is missing during update")?;
+        let id: u32 = row[2].parse()?;
+        owned_state
+            .rows
+            .insert("passwd".into(), principal_row(root, &value, id, shells)?);
+    }
+
+    let mut wanted = BTreeSet::new();
+    if operation == "principal" && value.allocation == "managed" {
+        if let Some(group) = &value.primary_group {
+            let groups = database(root, "group")?;
+            if let Some(row) = existing.filter(|_| !owns) {
+                ensure!(
+                    row[3] == lookup(&groups, group)?[2],
+                    "existing principal primary group conflicts"
+                );
+            }
+        }
+        for group in value.supplementary_groups {
+            name(&group)?;
+            wanted.insert((group, value.name.clone()));
+        }
+    }
+    Ok(wanted)
+}
+
+fn validate_existing_account_row(
+    value: &Account,
+    operation: &str,
+    row: &[String],
+    owns: bool,
+    prior: Option<&OwnedState>,
+    shells: Option<(&str, &str)>,
+    owned_state: &mut OwnedState,
+) -> Result<()> {
+    let file = if operation == "group" {
+        "group"
+    } else {
+        "passwd"
+    };
+    if let Some(id) = value.requested_id {
+        ensure!(
+            row[2].parse::<u32>()? == id,
+            "existing account numeric identity conflicts"
+        );
+    }
+    if operation == "principal" && value.allocation == "managed" && !owns {
+        let (login, nologin) =
+            shells.context("managed principal requires pinned shell executables")?;
+        let shell = principal_shell(value, login, nologin)?;
+        ensure!(
+            row[6] == shell && row[5] == value.home_directory && row[4] == value.description,
+            "existing principal login, home, or description differs from managed policy"
+        );
+    }
+    if let Some(prior) = prior
+        && prior
+            .rows
+            .get(file)
+            .is_some_and(|line| line.split(':').next() == Some(value.name.as_str()))
+    {
+        owned_state.rows = prior.rows.clone();
+    }
+    Ok(())
+}
+
+fn build_new_account_rows(
+    root: &Path,
+    value: &Account,
+    operation: &str,
+    file: &str,
+    rows: &[Vec<String>],
+    shells: Option<(&str, &str)>,
+    owned_state: &mut OwnedState,
+) -> Result<()> {
+    ensure!(
+        value.allocation == "managed",
+        "existing-only account does not exist"
+    );
+    let id = if owned_state.rows.is_empty() {
+        numeric_id(rows, value.requested_id)?
+    } else {
+        owned_state
+            .rows
+            .get(file)
+            .context("pending account ownership record lacks identity row")?
+            .split(':')
+            .nth(2)
+            .context("pending account has no numeric ID")?
+            .parse()?
+    };
+
+    if operation == "group" {
+        owned_state
+            .rows
+            .insert("group".into(), format!("{}:x:{id}", value.name));
+        owned_state
+            .rows
+            .insert("gshadow".into(), format!("{}:!:", value.name));
+        return Ok(());
+    }
+
+    let group = value
+        .primary_group
+        .as_deref()
+        .context("managed principal requires a primary group")?;
+    name(group)?;
+    let groups = database(root, "group")?;
+    let gid: u32 = lookup(&groups, group)?[2].parse()?;
+    let (login, nologin) =
+        shells.context("managed principal requires pinned shell executables")?;
+    for shell in [login, nologin] {
+        ensure!(
+            normalized_path(shell)?.starts_with("/nix/store"),
+            "shell is not an immutable store executable"
+        );
+    }
+    ensure!(
+        matches!(value.login_access.as_str(), "enabled" | "disabled"),
+        "invalid login policy"
+    );
+    normalized_home(&value.home_directory)?;
+    ensure!(
+        !value.description.contains([':', '\n', '\r', '\0'])
+            && !value.home_directory.contains(':'),
+        "invalid account database field"
+    );
+    let shell = principal_shell(value, login, nologin)?;
+    owned_state.rows.insert(
+        "passwd".into(),
+        format!(
+            "{}:x:{id}:{gid}:{}:{}:{shell}",
+            value.name, value.description, value.home_directory
+        ),
+    );
+    owned_state
+        .rows
+        .insert("shadow".into(), format!("{}:!:0:0:99999:7:::", value.name));
+    Ok(())
 }
 
 // Explicit shells are immutable inputs, never mutable host PATH selections.

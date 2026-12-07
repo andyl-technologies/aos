@@ -1037,6 +1037,13 @@ pub(crate) fn reconfigure(
 }
 
 /// Reuses normal native source replacement for an explicit profile owner.
+///
+/// # Errors
+///
+/// Returns an error if `profile.scope` disagrees with `config.scope`, profile
+/// locking or journal recovery fails, there is no active committed generation,
+/// required packages cannot be acquired or evaluated, or staging and commit
+/// fail.
 pub fn reconfigure_at(
     config: &ApmConfig,
     profile: &Profile,
@@ -1146,6 +1153,13 @@ pub fn reconfigure_at(
 }
 
 /// Appends an authored operator snapshot after the existing ordered runtime sources.
+///
+/// # Errors
+///
+/// Returns an error if profile locking, recovery, retained evaluation decoding,
+/// or native evaluation fails, if the appended snapshot requires packages not
+/// already present in the committed profile, or if staging and committing the
+/// new generation fails.
 pub fn append_runtime_snapshot(
     config: &ApmConfig,
     snapshot: &crate::runtime_modules::RuntimeModuleSnapshot,
@@ -1206,6 +1220,12 @@ pub fn append_runtime_snapshot(
 }
 
 /// Checks original admission for a retained native rollback target without effects.
+///
+/// # Errors
+///
+/// Returns an error if the committed generation record or its retained
+/// `evaluation.json` cannot be read, if the descriptor disagrees with the
+/// committed deployment, or if any input or artifact root fails admission.
 pub fn probe_rollback(profile: &Profile, target: &Generation) -> Result<Deployment> {
     let committed = crate::profile::deployment::committed_generation(&profile.path, target.number)?;
     let descriptor = target.path.join("evaluation.json");
@@ -1238,6 +1258,12 @@ pub fn probe_rollback(profile: &Profile, target: &Generation) -> Result<Deployme
 }
 
 /// Reconciles an old checked desired deployment as a new profile transaction.
+///
+/// # Errors
+///
+/// Returns an error if locking the profile, probing rollback admission,
+/// validating target-OS compatibility, staging the rollback generation, or
+/// applying the deployment transaction fails.
 pub fn rollback(
     profile: &Profile,
     target: &Generation,
@@ -1318,6 +1344,11 @@ pub(crate) fn prune(profile: &Profile, generation: &Generation) -> Result<()> {
     consumer.prune(generation)
 }
 
+/// Reads an absolute packaged runtime input path from environment variable `variable`.
+///
+/// # Errors
+///
+/// Returns an error if `variable` is unset or does not hold an absolute path.
 pub fn packaged_path(variable: &str) -> Result<PathBuf> {
     let path = PathBuf::from(
         std::env::var_os(variable)

@@ -227,4 +227,63 @@ mod tests {
         assert_eq!(fs::read_to_string(target).unwrap(), "a".repeat(64));
         assert!(!root.path().join("run").exists());
     }
+
+    #[test]
+    fn bootstrap_generation_zero_creates_destination_when_uninitialized_and_rejects_published_profile() {
+        let root = tempfile::tempdir().unwrap();
+        let profile = root.path().join("var/lib/profiles/system");
+        let binding = root.path().join("usr/lib/aos/configuration-lower-effect");
+        let destination = root.path().join("run/etc/config-0/etc");
+        let runtime = root.path().join("absent-runtime");
+        let mount = root.path().join("absent-mount");
+        let tools = Tools {
+            mkfs: root.path().join("absent-mkfs"),
+            fsck: root.path().join("absent-fsck"),
+        };
+
+        // Uninitialized profile (no `current` link) succeeds and creates destination.
+        mount_generation(&GenerationMountRequest {
+            root: root.path(),
+            profile: &profile,
+            generation: 0,
+            binding: &binding,
+            destination: &destination,
+            runtime: &runtime,
+            mount: &mount,
+            tools: &tools,
+        })
+        .expect("bootstrap generation 0 must succeed before any published generation");
+        assert!(destination.is_dir());
+
+        // Once `profile/current` exists, generation 0 must fail closed.
+        fs::create_dir_all(&profile).unwrap();
+        symlink("gen-1", profile.join("current")).unwrap();
+        let err = mount_generation(&GenerationMountRequest {
+            root: root.path(),
+            profile: &profile,
+            generation: 0,
+            binding: &binding,
+            destination: &destination,
+            runtime: &runtime,
+            mount: &mount,
+            tools: &tools,
+        })
+        .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("bootstrap generation cannot replace a published native profile")
+        );
+    }
+
+    #[test]
+    fn oversized_binding_file_is_rejected_before_runtime_lookup() {
+        let root = tempfile::tempdir().unwrap();
+        let binding = root.path().join("usr/lib/aos/configuration-lower-effect");
+        fs::create_dir_all(binding.parent().unwrap()).unwrap();
+        fs::write(&binding, "a".repeat(129)).unwrap();
+
+        let err = nonzero_generation(root.path()).to_string();
+        assert!(err.contains("not a bounded immutable file"));
+        assert!(!root.path().join("run").exists());
+    }
 }

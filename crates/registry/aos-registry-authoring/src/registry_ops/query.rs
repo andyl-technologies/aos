@@ -161,8 +161,7 @@ pub async fn unpublish(
                 versions.retain(|v| {
                     v.get("platforms")
                         .and_then(|p| p.as_table())
-                        .map(|t| !t.is_empty())
-                        .unwrap_or(false)
+                        .is_some_and(|t| !t.is_empty())
                 });
             }
 
@@ -256,8 +255,7 @@ fn version_has_platform(entry: &toml::Value, platform: Option<&str>) -> bool {
     entry
         .get("platforms")
         .and_then(|platforms| platforms.as_table())
-        .map(|platforms| platforms.contains_key(platform))
-        .unwrap_or(false)
+        .is_some_and(|platforms| platforms.contains_key(platform))
 }
 
 fn latest_version_string(versions: &[toml::Value]) -> Option<String> {
@@ -452,7 +450,7 @@ pub async fn packages(
         }
         for entry in std::fs::read_dir(letter_entry.path())?.flatten() {
             let path = entry.path();
-            if path.extension().map(|e| e == "toml").unwrap_or(false) {
+            if path.extension().is_some_and(|e| e == "toml") {
                 let content = std::fs::read_to_string(&path)?;
                 let name = aos_registry_client::registry::parse::validate_package_file_layout(
                     &path, &content,
@@ -553,7 +551,7 @@ pub async fn verify(
             }
             for entry in std::fs::read_dir(letter_entry.path())?.flatten() {
                 let path = entry.path();
-                if path.extension().map(|e| e == "toml").unwrap_or(false) {
+                if path.extension().is_some_and(|e| e == "toml") {
                     let path_matches_filter = match package {
                         Some(filter) => {
                             path.file_stem().and_then(|stem| stem.to_str()) == Some(filter)

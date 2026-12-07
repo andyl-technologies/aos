@@ -24,50 +24,69 @@
 //! Image/sysroot installs (`apm image install`) are handled by
 //! `aos-image-rollout`. Profile installs handled here can still target the
 //! system profile.
+//!
+//! Submodules:
+//! - `plan`: closure resolution, secondary-artifact tracking, and profile-root helpers.
+//! - `provenance`: cached provenance, transparency log, and signing-key checks.
+//! - `output`: human summaries and JSON result payloads.
+//! - `acquire`: shared acquisition helpers.
+//! - [`native`]: native deployment module preparation and profile commit.
 
-use std::collections::{HashMap, HashSet};
-use std::fs::OpenOptions;
-use std::io::Read as _;
-use std::os::unix::fs::OpenOptionsExt;
-use std::path::{Component, Path, PathBuf};
+use std::collections::HashSet;
 
 use anyhow::{Context, Result, ensure};
+use aos_cli_ui::output::{OutputMode, Printer};
+use aos_deployment_format::inventory::{InstalledPackageRecord, PackageInventoryDetails};
+use aos_registry_format::consumer::PackageMeta;
 
 use super::config::ApmConfig;
 use super::download::{
-    DownloadRequest, ResolvedDownload, default_engine, fetch_narinfo_closure_for_trust,
-    fetch_narinfos, order_resolved_downloads, reference_store_path, resolve_mirror_chain,
-    resolved_downloads_json, split_mirror_chain,
+    ResolvedDownload, default_engine, fetch_narinfo_closure_for_trust, fetch_narinfos,
+    order_resolved_downloads,
 };
-use super::platform::native_platform;
 use super::profile::Profile;
 use super::profile::merge::build_generation_fhs_tree;
 use super::profile::meta::{delete_meta, list_meta, write_meta};
-use super::provenance;
-use super::registry::{RegistrySet, keys, store_path_hash};
-use super::remove::retained_installed_indexes;
-use super::resolve::{ResolvedClosure, collect_unique_metas, resolve_multiple};
-use super::store::{closure_paths, create_gc_roots, filter_missing};
+use super::registry::{RegistrySet, store_path_hash};
+use super::resolve::{ResolvedClosure, collect_unique_metas};
+use super::store::{create_gc_roots, filter_missing};
 use super::sysroot_lock::{self, IgnoreSysrootLock};
 use super::verify::verify_downloads;
-use aos_cli_ui::output::{OutputMode, Printer};
-use aos_deployment_format::inventory::{InstalledPackageRecord, PackageInventoryDetails};
-use aos_nar::info as narinfo;
-use aos_registry_format::consumer::{
-    PackageMeta, RegistryRootConfig, validate_attestation_provenance_ref, validate_registry_name,
-};
 
 pub(crate) mod acquire;
 pub mod native;
+mod output;
+mod plan;
+mod provenance;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct SecondaryArtifactDownload {
-    pub(crate) registry_name: String,
-    pub(crate) store_path: String,
-    pub(crate) nar_hash: String,
-    pub(crate) trust_graph_root: bool,
-    pub(crate) requires_empty_references: bool,
-}
+pub use plan::load_registries;
+pub(crate) use plan::{
+    InstalledFlags, SecondaryArtifactDownload, build_secondary_artifact_download_requests,
+    copy_roots_except_hashes, dedupe_download_requests, installed_flags_by_name,
+    push_secondary_artifact, verify_secondary_artifact_downloads,
+};
+pub(crate) use provenance::verify_package_provenance_entries_from_cache_with_policy;
+
+use output::{InstallResultSummary, install_result_json, print_summary};
+use plan::{
+    build_download_requests, collect_secondary_artifacts, ensure_narinfo_references_present,
+    ensure_reinstall_targets_installed, ensure_skipped_dependencies_present,
+    installed_flags_by_hash, obsolete_installed_hashes_after_install,
+    partition_base_provided_closures, prune_dependency_members,
+    requested_closures_already_installed, resolve_install_closures,
+};
+use provenance::verify_install_provenance_from_cache_with_policy;
+
+#[cfg(test)]
+use {
+    crate::download::DownloadRequest,
+    crate::platform::native_platform,
+    aos_nar::info as narinfo,
+    output::install_size_summary,
+    plan::obsolete_installed_hashes,
+    provenance::verify_install_provenance_from_cache,
+    std::path::Path,
+};
 
 static ENFORCE_SYSROOT_LOCK: IgnoreSysrootLock = IgnoreSysrootLock::Enforce;
 
@@ -141,8 +160,6 @@ enum AcquireOutcome {
     Acquired(AcquiredInstall),
 }
 
-// Public API
-
 /// Run `apm install <packages>`.
 ///
 /// Full pipeline: [`plan_install`] -> [`acquire_install`] ->
@@ -207,7 +224,6 @@ async fn plan_install(
         return Ok(InstallPlanOutcome::EarlyReturn);
     }
 
-    // Load registries from cache.
     printer.step(1, 7, "Loading registries...");
     let registries = load_registries(config)?;
 
@@ -225,7 +241,6 @@ async fn plan_install(
         ensure_reinstall_targets_installed(packages, &installed)?;
     }
 
-    // Resolve closures for all requested packages.
     printer.step(2, 7, "Resolving dependencies...");
     let mut closures = resolve_install_closures(
         &registries,
@@ -318,48 +333,24 @@ async fn plan_install(
             "installed package pointer differs from committed native profile generation"
         );
         if json_mode {
-            printer.json(&install_result_json(
-                "current",
+            printer.json(&install_result_json(&InstallResultSummary {
+                status: "current",
                 packages,
-                &closures,
-                options.reinstall,
-                options.download_only,
-                options.no_deps,
-                false,
-                &[],
-                0,
-                0,
-                None,
-            ));
+                closures: &closures,
+                options,
+                dry_run: false,
+                resolved_downloads: &[],
+                downloaded: 0,
+                imported: 0,
+                generation: None,
+            }));
         }
         printer.info("All requested packages are already installed. No changes made.");
         return Ok(InstallPlanOutcome::EarlyReturn);
     }
 
-    // Sysroot-lock check: verify package closures don't diverge from sysroot.
-    if !matches!(options.ignore_lock, IgnoreSysrootLock::All)
-        && let Some((sysroot_refs, sys_name, sys_version)) =
-            sysroot_lock::get_sysroot_references(config)?
-    {
-        let lookup = sysroot_lock::build_registry_lookup(config)?;
-        for closure in &closures {
-            let pkg_refs: Vec<String> = closure
-                .closure
-                .iter()
-                .map(|m| store_path_hash(&m.store_path).to_string())
-                .collect();
+    enforce_sysroot_lock(config, &closures, options.ignore_lock)?;
 
-            let violations = sysroot_lock::check_sysroot_lock(&sysroot_refs, &pkg_refs, &lookup);
-            let remaining = options.ignore_lock.filter(violations);
-
-            if !remaining.is_empty() {
-                let msg = sysroot_lock::format_violation_error(&remaining, &sys_name, &sys_version);
-                anyhow::bail!(msg);
-            }
-        }
-    }
-
-    // Filter missing store paths.
     let to_download: Vec<&PackageMeta> = if options.reinstall {
         all_metas.clone()
     } else {
@@ -398,8 +389,6 @@ async fn plan_install(
     let trust_ctx = registries.trust_context_for_roots(&trust_roots);
     trust_ctx.enforce_totality()?;
 
-    // Fetch narinfo for each missing path so the summary can show real
-    // compressed sizes and the download can use the cache's URL/hash.
     let mut requests = build_download_requests(&closures, &to_download, config)?;
     requests.extend(build_secondary_artifact_download_requests(
         &registries,
@@ -445,19 +434,17 @@ async fn plan_install(
 
     if options.dry_run {
         if json_mode {
-            printer.json(&install_result_json(
-                "planned",
+            printer.json(&install_result_json(&InstallResultSummary {
+                status: "planned",
                 packages,
-                &closures,
-                options.reinstall,
-                options.download_only,
-                options.no_deps,
-                true,
-                &resolved,
-                0,
-                0,
-                None,
-            ));
+                closures: &closures,
+                options,
+                dry_run: true,
+                resolved_downloads: &resolved,
+                downloaded: 0,
+                imported: 0,
+                generation: None,
+            }));
         }
         printer.info("Dry run -- no changes made.");
         return Ok(InstallPlanOutcome::EarlyReturn);
@@ -483,6 +470,37 @@ async fn plan_install(
         engine,
         resolved,
     }))
+}
+
+fn enforce_sysroot_lock(
+    config: &ApmConfig,
+    closures: &[ResolvedClosure],
+    ignore_lock: &IgnoreSysrootLock,
+) -> Result<()> {
+    if matches!(ignore_lock, IgnoreSysrootLock::All) {
+        return Ok(());
+    }
+    let Some((sysroot_refs, sys_name, sys_version)) =
+        sysroot_lock::get_sysroot_references(config)?
+    else {
+        return Ok(());
+    };
+    let lookup = sysroot_lock::build_registry_lookup(config)?;
+    for closure in closures {
+        let pkg_refs: Vec<String> = closure
+            .closure
+            .iter()
+            .map(|m| store_path_hash(&m.store_path).to_string())
+            .collect();
+
+        let violations = sysroot_lock::check_sysroot_lock(&sysroot_refs, &pkg_refs, &lookup);
+        let remaining = ignore_lock.filter(violations);
+        if !remaining.is_empty() {
+            let msg = sysroot_lock::format_violation_error(&remaining, &sys_name, &sys_version);
+            anyhow::bail!(msg);
+        }
+    }
+    Ok(())
 }
 
 /// Stage 2: download missing NARs, verify hashes against the trust graph,
@@ -512,8 +530,6 @@ async fn acquire_install(
         .await?;
         downloaded_count = results.len();
 
-        // Verify downloads against each path's source-registry store/ graph
-        // map, falling back to narinfo hashes for legacy registries.
         printer.step(4, 7, "Verifying downloads...");
         let trust_root_refs: Vec<(&str, &str)> = plan
             .trust_roots
@@ -535,19 +551,17 @@ async fn acquire_install(
             )
             .await?;
             if json_mode {
-                printer.json(&install_result_json(
-                    "downloaded",
+                printer.json(&install_result_json(&InstallResultSummary {
+                    status: "downloaded",
                     packages,
-                    &plan.closures,
-                    options.reinstall,
-                    options.download_only,
-                    options.no_deps,
-                    false,
-                    &plan.resolved,
-                    downloaded_count,
-                    0,
-                    None,
-                ));
+                    closures: &plan.closures,
+                    options,
+                    dry_run: false,
+                    resolved_downloads: &plan.resolved,
+                    downloaded: downloaded_count,
+                    imported: 0,
+                    generation: None,
+                }));
             }
             printer.success(&format!(
                 "Downloaded {} NAR(s); no profile changes made.",
@@ -556,7 +570,6 @@ async fn acquire_install(
             return Ok(AcquireOutcome::DownloadOnlyDone);
         }
 
-        // Import NARs into the store.
         printer.step(5, 7, "Importing packages...");
         if let Some(lease) = plan.temporary_roots.as_mut() {
             lease.retain(
@@ -583,19 +596,17 @@ async fn acquire_install(
             )
             .await?;
             if json_mode {
-                printer.json(&install_result_json(
-                    "downloaded",
+                printer.json(&install_result_json(&InstallResultSummary {
+                    status: "downloaded",
                     packages,
-                    &plan.closures,
-                    options.reinstall,
-                    options.download_only,
-                    options.no_deps,
-                    false,
-                    &[],
-                    0,
-                    0,
-                    None,
-                ));
+                    closures: &plan.closures,
+                    options,
+                    dry_run: false,
+                    resolved_downloads: &[],
+                    downloaded: 0,
+                    imported: 0,
+                    generation: None,
+                }));
             }
             printer.info("Download only -- no profile changes made.");
             return Ok(AcquireOutcome::DownloadOnlyDone);
@@ -664,12 +675,10 @@ async fn commit_install(
     )?;
     let new_gen = profile.new_generation()?;
 
-    // Copy existing roots from the previous generation (if any).
     if let Some(ref prev) = prev_gen {
         copy_roots_except_hashes(prev, &new_gen, &obsolete_hashes)?;
     }
 
-    // Create GC roots for all closure members.
     let all_closure_metas: Vec<PackageMeta> = closures
         .iter()
         .flat_map(|c| c.closure.iter().cloned())
@@ -703,7 +712,6 @@ async fn commit_install(
         staged
     };
 
-    // Write metadata -- explicit packages get explicit=true, deps get explicit=false.
     for hash in &obsolete_hashes {
         delete_meta(&metadata_profile, hash)?;
     }
@@ -806,1115 +814,26 @@ async fn commit_install(
     printer.success(&completion);
 
     if json_mode {
-        let mut result = install_result_json(
-            if options.reinstall {
+        let mut result = install_result_json(&InstallResultSummary {
+            status: if options.reinstall {
                 "reinstalled"
             } else {
                 "installed"
             },
             packages,
-            &closures,
-            options.reinstall,
-            options.download_only,
-            options.no_deps,
-            false,
-            &resolved,
-            downloaded_count,
-            imported_count,
-            Some(new_gen.number),
-        );
+            closures: &closures,
+            options,
+            dry_run: false,
+            resolved_downloads: &resolved,
+            downloaded: downloaded_count,
+            imported: imported_count,
+            generation: Some(new_gen.number),
+        });
         result["startup_pending"] = serde_json::json!(startup_pending);
         printer.json(&result);
     }
 
     Ok(())
-}
-
-// Helper functions
-
-/// Build the machine-readable result object emitted in JSON output mode:
-/// action/status, the requested roots, the deduplicated closure, and
-/// download/import counters.
-#[allow(clippy::too_many_arguments)]
-fn install_result_json(
-    status: &str,
-    packages: &[String],
-    closures: &[ResolvedClosure],
-    reinstall: bool,
-    download_only: bool,
-    no_deps: bool,
-    dry_run: bool,
-    resolved_downloads: &[ResolvedDownload],
-    downloaded: usize,
-    imported: usize,
-    generation: Option<u32>,
-) -> serde_json::Value {
-    serde_json::json!({
-        "action": if reinstall { "reinstall" } else { "install" },
-        "status": status,
-        "requested": packages,
-        "reinstall": reinstall,
-        "download_only": download_only,
-        "no_deps": no_deps,
-        "dry_run": dry_run,
-        "generation": generation,
-        "roots": install_roots_json(closures),
-        "closure": install_closure_json(packages, closures),
-        "downloads": {
-            "planned": resolved_downloads.len(),
-            "downloaded": downloaded,
-            "imported": imported,
-            "paths": resolved_downloads_json(resolved_downloads),
-        },
-    })
-}
-
-/// JSON entries for the explicitly requested root packages.
-fn install_roots_json(closures: &[ResolvedClosure]) -> Vec<serde_json::Value> {
-    closures
-        .iter()
-        .map(|closure| install_package_json(&closure.registry_name, &closure.root, true))
-        .collect()
-}
-
-/// JSON entries for every closure member, deduplicated by store hash, with
-/// each entry flagged `explicit` when its name was requested directly.
-fn install_closure_json(
-    packages: &[String],
-    closures: &[ResolvedClosure],
-) -> Vec<serde_json::Value> {
-    let explicit_names: HashSet<&str> = packages.iter().map(String::as_str).collect();
-    let mut seen = HashSet::new();
-    let mut entries = Vec::new();
-
-    for closure in closures {
-        for meta in &closure.closure {
-            let hash = store_path_hash(&meta.store_path).to_string();
-            if !seen.insert(hash) {
-                continue;
-            }
-            entries.push(install_package_json(
-                &closure.registry_name,
-                meta,
-                explicit_names.contains(meta.name.as_str()),
-            ));
-        }
-    }
-
-    entries
-}
-
-/// JSON object for a single package (name, version, registry, store path,
-/// hashes, sizes, explicit/sysroot flags).
-fn install_package_json(registry: &str, meta: &PackageMeta, explicit: bool) -> serde_json::Value {
-    serde_json::json!({
-        "name": meta.name.as_str(),
-        "version": meta.version.as_str(),
-        "registry": registry,
-        "platform": meta.platform.as_str(),
-        "store_path": meta.store_path.as_str(),
-        "nar_hash": meta.nar_hash.as_str(),
-        "nar_size": meta.nar_size,
-        "closure_size": meta.closure_size,
-        "explicit": explicit,
-        "sysroot": meta.sysroot,
-    })
-}
-
-/// Load registries from the config's cache directory.
-pub fn load_registries(config: &ApmConfig) -> Result<RegistrySet> {
-    let reg_configs = config.enabled_registries();
-    RegistrySet::load_for_package_operations(&config.cache_path(), &reg_configs, &native_platform())
-}
-
-/// Collect authenticated secondary artifacts needed by the resolved closure.
-fn collect_secondary_artifacts(
-    closures: &[ResolvedClosure],
-) -> Result<Vec<SecondaryArtifactDownload>> {
-    let mut artifacts = Vec::new();
-    let mut seen = HashMap::<String, usize>::new();
-
-    for closure in closures {
-        for package in &closure.closure {
-            for artifact in [&package.deployment, &package.module_documentation]
-                .into_iter()
-                .flatten()
-            {
-                artifact.validate()?;
-                push_secondary_artifact(
-                    &mut artifacts,
-                    &mut seen,
-                    &closure.registry_name,
-                    &artifact.store_path,
-                    &artifact.nar_hash,
-                    true,
-                    false,
-                )?;
-            }
-        }
-    }
-
-    Ok(artifacts)
-}
-
-pub(crate) fn push_secondary_artifact(
-    artifacts: &mut Vec<SecondaryArtifactDownload>,
-    seen: &mut HashMap<String, usize>,
-    registry_name: &str,
-    store_path: &str,
-    nar_hash: &str,
-    trust_graph_root: bool,
-    requires_empty_references: bool,
-) -> Result<()> {
-    if let Some(previous_index) = seen.get(store_path).copied() {
-        let previous = &artifacts[previous_index];
-        if previous.nar_hash != nar_hash {
-            anyhow::bail!(
-                "secondary artifact store path '{}' has conflicting signed NAR hashes",
-                store_path
-            );
-        }
-        if previous.trust_graph_root != trust_graph_root
-            || previous.requires_empty_references != requires_empty_references
-        {
-            anyhow::bail!(
-                "secondary artifact store path '{}' is declared with incompatible roles",
-                store_path
-            );
-        }
-        return Ok(());
-    }
-    seen.insert(store_path.to_string(), artifacts.len());
-    artifacts.push(SecondaryArtifactDownload {
-        registry_name: registry_name.to_string(),
-        store_path: store_path.to_string(),
-        nar_hash: nar_hash.to_string(),
-        trust_graph_root,
-        requires_empty_references,
-    });
-    Ok(())
-}
-
-pub(crate) fn verify_secondary_artifact_downloads(
-    results: &[super::download::DownloadResult],
-    artifacts: &[SecondaryArtifactDownload],
-) -> Result<()> {
-    let expected = artifacts
-        .iter()
-        .map(|artifact| (artifact.store_path.as_str(), artifact))
-        .collect::<HashMap<_, _>>();
-
-    for result in results {
-        let Some(artifact) = expected.get(result.store_path.as_str()) else {
-            continue;
-        };
-        if artifact.requires_empty_references && !result.references.is_empty() {
-            anyhow::bail!(
-                "secondary artifact '{}' must have an empty reference set",
-                result.store_path
-            );
-        }
-        crate::verify::verify_nar_hash_with_compression(
-            &result.local_path,
-            &artifact.nar_hash,
-            &result.compression,
-        )
-        .with_context(|| format!("verifying signed NAR for {}", result.store_path))?;
-    }
-
-    Ok(())
-}
-
-#[cfg(test)]
-fn verify_install_provenance_from_cache(
-    registry_cache_root: &Path,
-    closures: &[ResolvedClosure],
-) -> Result<usize> {
-    verify_package_provenance_entries_from_cache_inner(
-        registry_cache_root,
-        closures.iter().flat_map(|closure| {
-            closure
-                .closure
-                .iter()
-                .map(|meta| (closure.registry_name.as_str(), meta))
-        }),
-    )
-}
-
-fn verify_install_provenance_from_cache_with_policy(
-    config: &ApmConfig,
-    closures: &[ResolvedClosure],
-) -> Result<usize> {
-    verify_package_provenance_entries_from_cache_inner(
-        &config.cache_path(),
-        closures.iter().flat_map(|closure| {
-            closure
-                .closure
-                .iter()
-                .map(|meta| (closure.registry_name.as_str(), meta))
-        }),
-    )
-}
-
-pub(crate) fn verify_package_provenance_entries_from_cache_with_policy<'a>(
-    config: &ApmConfig,
-    entries: impl IntoIterator<Item = (&'a str, &'a PackageMeta)>,
-) -> Result<usize> {
-    verify_package_provenance_entries_from_cache_inner(&config.cache_path(), entries)
-}
-
-fn verify_package_provenance_entries_from_cache_inner<'a>(
-    registry_cache_root: &Path,
-    entries: impl IntoIterator<Item = (&'a str, &'a PackageMeta)>,
-) -> Result<usize> {
-    let mut verified = 0;
-    let mut transparency_logs = HashMap::<String, String>::new();
-    let mut trusted_keys = HashMap::<String, RegistryProvenanceTrust>::new();
-
-    for (registry_name, meta) in entries {
-        let Some(provenance_ref) = meta.attestation.provenance.as_deref() else {
-            continue;
-        };
-        ensure_safe_provenance_ref(provenance_ref)?;
-        let (path, jsonl) =
-            read_provenance_artifact(registry_cache_root, registry_name, provenance_ref)?;
-        let registry_trusted_keys = match trusted_keys.entry(registry_name.to_string()) {
-            std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
-            std::collections::hash_map::Entry::Vacant(entry) => entry.insert(
-                read_registry_provenance_trusted_keys(registry_cache_root, registry_name)?,
-            ),
-        };
-        let key_id = provenance::verify_package_statement(
-            meta,
-            &registry_trusted_keys.registry_name,
-            &jsonl,
-            &registry_trusted_keys.keys,
-        )
-        .with_context(|| format!("verifying provenance artifact {}", path.display()))?;
-        let transparency_log = match transparency_logs.entry(registry_name.to_string()) {
-            std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
-            std::collections::hash_map::Entry::Vacant(entry) => {
-                let (_, log) = read_registry_cache_artifact(
-                    registry_cache_root,
-                    registry_name,
-                    provenance::PACKAGE_PROVENANCE_TRANSPARENCY_LOG,
-                    "package transparency log",
-                )?;
-                entry.insert(log)
-            }
-        };
-        let sequence =
-            provenance::verify_transparency_log_inclusion(meta, &jsonl, transparency_log)
-                .with_context(|| {
-                    format!(
-                        "verifying transparency inclusion for provenance artifact {}",
-                        path.display()
-                    )
-                })?;
-        provenance::verify_key_allowed_for_transparency_sequence(
-            &registry_trusted_keys.keys,
-            &key_id,
-            sequence,
-        )
-        .with_context(|| format!("verifying provenance key lifetime for {}", path.display()))?;
-        verified += 1;
-    }
-
-    Ok(verified)
-}
-
-pub(crate) fn read_provenance_artifact(
-    registry_cache_root: &Path,
-    registry_name: &str,
-    provenance_ref: &str,
-) -> Result<(PathBuf, String)> {
-    ensure_safe_provenance_ref(provenance_ref)?;
-    read_registry_cache_artifact(
-        registry_cache_root,
-        registry_name,
-        provenance_ref,
-        "provenance artifact",
-    )
-}
-
-/// Binds provenance verification to the identity in the cached registry manifest.
-struct RegistryProvenanceTrust {
-    registry_name: String,
-    keys: Vec<provenance::TrustedProvenanceKey>,
-}
-
-fn read_registry_provenance_trusted_keys(
-    registry_cache_root: &Path,
-    registry_alias: &str,
-) -> Result<RegistryProvenanceTrust> {
-    let (manifest_path, manifest) = read_registry_cache_artifact(
-        registry_cache_root,
-        registry_alias,
-        "registry.toml",
-        "registry manifest",
-    )?;
-    let manifest: RegistryRootConfig = toml::from_str(&manifest)
-        .with_context(|| format!("parsing {}", manifest_path.display()))?;
-    let registry_name = manifest.registry.name;
-    validate_registry_name(&registry_name)?;
-
-    // Cache directories and operator policies use the local alias. Signing
-    // keys and builder identities belong to the committed registry identity.
-    let (path, content) = read_registry_cache_artifact(
-        registry_cache_root,
-        registry_alias,
-        "keys.toml",
-        "keys.toml",
-    )?;
-    let roster: keys::KeysToml =
-        toml::from_str(&content).with_context(|| format!("parsing {}", path.display()))?;
-    if roster.schema != keys::KEYS_TOML_SCHEMA {
-        anyhow::bail!(
-            "unsupported keys.toml schema {}: expected {}",
-            roster.schema,
-            keys::KEYS_TOML_SCHEMA
-        );
-    }
-    if roster.active.is_empty() {
-        anyhow::bail!(
-            "registry '{}' has provenance but no active keys in keys.toml",
-            registry_name
-        );
-    }
-    let mut trusted = Vec::with_capacity(roster.active.len());
-    for entry in &roster.active {
-        if keys::is_revoked(&roster, &entry.id) {
-            anyhow::bail!(
-                "registry '{}' key id '{}' is both active and revoked in keys.toml",
-                registry_name,
-                entry.id
-            );
-        }
-        let (entry_registry, _algorithm, _public_key) =
-            super::security::parse_signing_key(&entry.key)
-                .with_context(|| format!("invalid active key '{}'", entry.id))?;
-        if entry_registry != registry_name {
-            anyhow::bail!(
-                "active provenance key '{}' belongs to registry '{}', expected '{}'",
-                entry.id,
-                entry_registry,
-                registry_name
-            );
-        }
-        trusted.push(provenance::TrustedProvenanceKey {
-            key_id: entry.id.clone(),
-            key: entry.key.clone(),
-            retired_before_sequence: None,
-        });
-    }
-    for entry in &roster.revoked {
-        let Some(key) = entry.key.as_ref() else {
-            continue;
-        };
-        let retired_before_sequence = entry.provenance_before_sequence.with_context(|| {
-            format!(
-                "revoked provenance key '{}' declares key material without provenance-before-sequence",
-                entry.id
-            )
-        })?;
-        let (entry_registry, _algorithm, _public_key) = super::security::parse_signing_key(key)
-            .with_context(|| format!("invalid revoked key '{}'", entry.id))?;
-        if entry_registry != registry_name {
-            anyhow::bail!(
-                "revoked provenance key '{}' belongs to registry '{}', expected '{}'",
-                entry.id,
-                entry_registry,
-                registry_name
-            );
-        }
-        trusted.push(provenance::TrustedProvenanceKey {
-            key_id: entry.id.clone(),
-            key: key.clone(),
-            retired_before_sequence: Some(retired_before_sequence),
-        });
-    }
-    Ok(RegistryProvenanceTrust {
-        registry_name,
-        keys: trusted,
-    })
-}
-
-fn read_registry_cache_artifact(
-    registry_cache_root: &Path,
-    registry_name: &str,
-    artifact_ref: &str,
-    label: &str,
-) -> Result<(PathBuf, String)> {
-    validate_registry_name(registry_name)?;
-    let registry_root = registry_cache_root.join(registry_name);
-    let registry_meta = std::fs::symlink_metadata(&registry_root)
-        .with_context(|| format!("reading registry cache {}", registry_root.display()))?;
-    if registry_meta.file_type().is_symlink() {
-        anyhow::bail!(
-            "registry cache '{}' must not be a symlink",
-            registry_root.display()
-        );
-    }
-    if !registry_meta.is_dir() {
-        anyhow::bail!(
-            "registry cache '{}' is not a directory",
-            registry_root.display()
-        );
-    }
-    let mut path = registry_root.clone();
-    let mut components = Path::new(artifact_ref).components().peekable();
-    while let Some(component) = components.next() {
-        let Component::Normal(part) = component else {
-            anyhow::bail!("{label} path '{artifact_ref}' must not contain '.', '..', or prefixes");
-        };
-        path.push(part);
-        let meta = std::fs::symlink_metadata(&path)
-            .with_context(|| format!("reading {label} {}", path.display()))?;
-        if meta.file_type().is_symlink() {
-            anyhow::bail!(
-                "{label} path '{}' must not contain symlinks: {}",
-                artifact_ref,
-                path.display()
-            );
-        }
-        if components.peek().is_some() {
-            if !meta.is_dir() {
-                anyhow::bail!("{label} parent '{}' is not a directory", path.display());
-            }
-        } else if !meta.is_file() {
-            anyhow::bail!("{label} '{}' is not a regular file", path.display());
-        }
-    }
-
-    let registry_root = registry_root
-        .canonicalize()
-        .with_context(|| format!("canonicalizing registry cache {}", registry_root.display()))?;
-    let canonical_path = path
-        .canonicalize()
-        .with_context(|| format!("canonicalizing {label} {}", path.display()))?;
-    if !canonical_path.starts_with(&registry_root) {
-        anyhow::bail!(
-            "{label} '{}' escapes registry cache '{}'",
-            canonical_path.display(),
-            registry_root.display()
-        );
-    }
-
-    let mut file = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(&path)
-        .with_context(|| format!("reading {label} {}", path.display()))?;
-    let mut content = String::new();
-    file.read_to_string(&mut content)
-        .with_context(|| format!("reading {label} {}", path.display()))?;
-    Ok((path, content))
-}
-
-fn ensure_safe_provenance_ref(path: &str) -> Result<()> {
-    validate_attestation_provenance_ref(path)
-}
-
-/// Build NAR download requests for missing secondary artifacts.
-pub(crate) fn build_secondary_artifact_download_requests(
-    registries: &RegistrySet,
-    artifacts: &[SecondaryArtifactDownload],
-    missing_store_paths: &[String],
-    download_all: bool,
-    config: &ApmConfig,
-) -> Result<Vec<DownloadRequest>> {
-    let missing = missing_store_paths
-        .iter()
-        .map(String::as_str)
-        .collect::<HashSet<_>>();
-    let mut requests = Vec::new();
-
-    for artifact in artifacts {
-        if !download_all && !missing.contains(artifact.store_path.as_str()) {
-            continue;
-        }
-        let registry = registries
-            .get_registry(&artifact.registry_name)
-            .with_context(|| format!("registry '{}' not loaded", artifact.registry_name))?;
-        let chain = crate::download::resolve_mirror_chain(
-            &config.scope.registries_path(),
-            &registry.config,
-        );
-        requests.push(DownloadRequest {
-            store_path: artifact.store_path.clone(),
-            mirror_url: chain.first().cloned().unwrap_or_default(),
-            fallback_mirrors: chain.into_iter().skip(1).collect(),
-        });
-    }
-
-    Ok(requests)
-}
-
-/// Deduplicate download requests by store path while preserving first-seen order.
-pub(crate) fn dedupe_download_requests(requests: &mut Vec<DownloadRequest>) {
-    let mut seen = HashSet::new();
-    requests.retain(|request| seen.insert(request.store_path.clone()));
-}
-
-/// Resolve a closure per requested package.
-///
-/// With `preserve_installed_sources` (a reinstall without an explicit
-/// `--registry`), each package is re-resolved from the registry it was
-/// originally installed from instead of the highest-priority provider, so a
-/// reinstall cannot silently switch a package's source.
-fn resolve_install_closures(
-    registries: &RegistrySet,
-    packages: &[String],
-    registry_filter: Option<&str>,
-    preserve_installed_sources: bool,
-    installed: &[InstalledPackageRecord],
-) -> Result<Vec<ResolvedClosure>> {
-    if !preserve_installed_sources {
-        return resolve_multiple(registries, packages, registry_filter);
-    }
-
-    let mut closures = Vec::with_capacity(packages.len());
-    for package in packages {
-        let registry_name = installed_source_registry(package, installed)
-            .ok_or_else(|| anyhow::anyhow!("package not installed: {package}"))?;
-        let resolved = resolve_multiple(
-            registries,
-            std::slice::from_ref(package),
-            Some(registry_name),
-        )
-        .with_context(|| format!("resolving package '{package}'"))?;
-        closures.extend(resolved);
-    }
-    Ok(closures)
-}
-
-/// The registry an installed package was originally installed from, if any.
-fn installed_source_registry<'a>(
-    package: &str,
-    installed: &'a [InstalledPackageRecord],
-) -> Option<&'a str> {
-    let mut fallback = None;
-
-    for meta in installed {
-        let Some(apm) = meta.apm.as_ref() else {
-            continue;
-        };
-        if apm.name != package {
-            continue;
-        }
-
-        if apm.explicit {
-            return Some(apm.registry.as_str());
-        }
-        if fallback.is_none() {
-            fallback = Some(apm.registry.as_str());
-        }
-    }
-
-    fallback
-}
-
-// Partitioning preserves every requested root that still needs profile installation.
-// Keeping JSON emission outside this helper ensures mixed requests emit one result.
-fn partition_base_provided_closures(
-    closures: &mut Vec<ResolvedClosure>,
-    mut provided_by: impl FnMut(&ResolvedClosure) -> Option<(String, String)>,
-) -> Vec<(serde_json::Value, String, String)> {
-    let mut provided = Vec::new();
-    closures.retain(|closure| {
-        let Some((name, version)) = provided_by(closure) else {
-            return true;
-        };
-        provided.push((
-            install_package_json(&closure.registry_name, &closure.root, true),
-            name,
-            version,
-        ));
-        false
-    });
-    provided
-}
-
-/// Whether the install would be a no-op: every requested root is already
-/// installed explicitly *at the same store hash*, and every closure member
-/// has an installed-metadata record.
-fn requested_closures_already_installed(
-    closures: &[ResolvedClosure],
-    installed: &[InstalledPackageRecord],
-) -> bool {
-    if closures.is_empty() {
-        return false;
-    }
-
-    closures.iter().all(|closure| {
-        let root_hash = store_path_hash(&closure.root.store_path);
-        let root_explicit = installed_apm_for_hash(installed, root_hash)
-            .is_some_and(|apm| apm.explicit);
-
-        root_explicit
-            && closure.closure.iter().all(|meta| {
-                installed_apm_for_hash(installed, store_path_hash(&meta.store_path)).is_some()
-            })
-    })
-}
-
-/// Fail with a "package(s) not installed" error when any requested name has
-/// no installed-metadata record (reinstall precondition).
-fn ensure_reinstall_targets_installed(
-    packages: &[String],
-    installed: &[InstalledPackageRecord],
-) -> Result<()> {
-    let installed_names: HashSet<&str> = installed
-        .iter()
-        .filter_map(|meta| meta.apm.as_ref().map(|apm| apm.name.as_str()))
-        .collect();
-    let missing: Vec<&str> = packages
-        .iter()
-        .map(String::as_str)
-        .filter(|package| !installed_names.contains(package))
-        .collect();
-
-    match missing.as_slice() {
-        [] => Ok(()),
-        [package] => anyhow::bail!("package not installed: {package}"),
-        packages => anyhow::bail!("packages not installed: {}", packages.join(", ")),
-    }
-}
-
-/// Look up the apm metadata record for a store-path hash, if installed.
-fn installed_apm_for_hash<'a>(
-    installed: &'a [InstalledPackageRecord],
-    hash: &str,
-) -> Option<&'a PackageInventoryDetails> {
-    installed.iter().find_map(|meta| {
-        if store_path_hash(&meta.store_path) == hash {
-            meta.apm.as_ref()
-        } else {
-            None
-        }
-    })
-}
-
-/// The user-controlled flags carried across reinstalls: whether the package
-/// was explicitly installed and whether it is held from upgrades.
-#[derive(Clone, Copy, Default)]
-pub(crate) struct InstalledFlags {
-    pub(crate) explicit: bool,
-    pub(crate) held: bool,
-}
-
-/// Index existing explicit/held flags by store-path hash, so an unchanged
-/// path keeps its flags when its metadata is rewritten.
-fn installed_flags_by_hash(installed: &[InstalledPackageRecord]) -> HashMap<&str, InstalledFlags> {
-    installed
-        .iter()
-        .filter_map(|meta| {
-            let apm = meta.apm.as_ref()?;
-            Some((
-                store_path_hash(&meta.store_path),
-                InstalledFlags {
-                    explicit: apm.explicit,
-                    held: apm.held,
-                },
-            ))
-        })
-        .collect()
-}
-
-/// Index existing explicit/held flags by package name, so a package whose
-/// store path changed (reinstall from another registry) still keeps them.
-pub(crate) fn installed_flags_by_name(
-    installed: &[InstalledPackageRecord],
-) -> HashMap<&str, InstalledFlags> {
-    let mut flags: HashMap<&str, InstalledFlags> = HashMap::new();
-
-    for meta in installed {
-        let Some(apm) = meta.apm.as_ref() else {
-            continue;
-        };
-        let incoming = InstalledFlags {
-            explicit: apm.explicit,
-            held: apm.held,
-        };
-        match flags.get(apm.name.as_str()) {
-            Some(current) if current.explicit => {}
-            Some(_) if !incoming.explicit => {}
-            _ => {
-                flags.insert(apm.name.as_str(), incoming);
-            }
-        }
-    }
-
-    flags
-}
-
-/// `--no-deps`: shrink each closure to just its root package and fix up the
-/// total NAR size accordingly.
-fn prune_dependency_members(closures: &mut [ResolvedClosure]) {
-    for closure in closures {
-        let root_hash = store_path_hash(&closure.root.store_path).to_string();
-        closure
-            .closure
-            .retain(|meta| store_path_hash(&meta.store_path) == root_hash);
-
-        if closure.closure.is_empty() {
-            closure.closure.push(closure.root.clone());
-        }
-
-        closure.total_nar_size = closure.closure.iter().map(|m| m.nar_size).sum();
-    }
-}
-
-/// `--no-deps` safety check against registry metadata: every dependency
-/// that would normally be installed must already exist in the local store,
-/// otherwise installing only the roots would leave dangling references.
-async fn ensure_skipped_dependencies_present(closures: &[ResolvedClosure]) -> Result<()> {
-    let requested_hashes: HashSet<String> = closures
-        .iter()
-        .map(|closure| store_path_hash(&closure.root.store_path).to_string())
-        .collect();
-    let mut seen = HashSet::new();
-    let mut skipped = Vec::new();
-
-    for closure in closures {
-        for meta in &closure.closure {
-            let hash = store_path_hash(&meta.store_path).to_string();
-            if requested_hashes.contains(&hash) || !seen.insert(hash) {
-                continue;
-            }
-            skipped.push(meta);
-        }
-    }
-
-    if skipped.is_empty() {
-        return Ok(());
-    }
-
-    let store_paths: Vec<String> = skipped.iter().map(|meta| meta.store_path.clone()).collect();
-    let missing = filter_missing(&store_paths).await?;
-    if missing.is_empty() {
-        return Ok(());
-    }
-
-    let missing_set: HashSet<&str> = missing.iter().map(|path| path.as_str()).collect();
-    let labels: Vec<String> = skipped
-        .iter()
-        .filter(|meta| missing_set.contains(meta.store_path.as_str()))
-        .map(|meta| format!("{} ({})", meta.name, meta.store_path))
-        .collect();
-
-    anyhow::bail!(
-        "--no-deps requested but dependency store path(s) are missing: {}",
-        labels.join(", ")
-    );
-}
-
-/// `--no-deps` safety check against fetched narinfos: the references the
-/// binary cache reports for each root (which can be more current than the
-/// registry metadata) must also be present locally before import.
-async fn ensure_narinfo_references_present(resolved: &[ResolvedDownload]) -> Result<()> {
-    let requested_hashes: HashSet<String> = resolved
-        .iter()
-        .map(|item| narinfo::store_hash(&item.narinfo.store_path).to_string())
-        .collect();
-    let mut seen = HashSet::new();
-    let mut references = Vec::new();
-
-    for item in resolved {
-        let parent_hash = narinfo::store_hash(&item.narinfo.store_path);
-
-        for reference in &item.narinfo.references {
-            let reference_hash = narinfo::store_hash(reference);
-            if reference_hash == parent_hash
-                || requested_hashes.contains(reference_hash)
-                || !seen.insert(reference_hash.to_string())
-            {
-                continue;
-            }
-
-            references.push(reference_store_path(reference, &item.narinfo.store_path));
-        }
-    }
-
-    if references.is_empty() {
-        return Ok(());
-    }
-
-    let missing = filter_missing(&references).await?;
-    if missing.is_empty() {
-        return Ok(());
-    }
-
-    anyhow::bail!(
-        "--no-deps requested but dependency store path(s) are missing: {}",
-        missing.join(", ")
-    );
-}
-
-/// Store-path hashes no longer needed after an install or reinstall.
-///
-/// The new closure is always needed. Live closures of unrelated explicit
-/// packages are also needed so their shared implicit dependencies remain
-/// rooted. Other APM-installed entries can be dropped from the next
-/// generation.
-async fn obsolete_installed_hashes_after_install(
-    installed: &[InstalledPackageRecord],
-    explicit_names: &HashSet<&str>,
-    closures: &[ResolvedClosure],
-) -> Result<HashSet<String>> {
-    let mut needed = HashSet::new();
-    for closure in closures {
-        for meta in &closure.closure {
-            needed.insert(store_path_hash(&meta.store_path).to_string());
-            if !meta.source_drv.is_empty() {
-                needed.insert(store_path_hash(&meta.source_drv).to_string());
-            }
-        }
-    }
-
-    let pending_remove_hashes = hashes_for_installed_names(installed, explicit_names);
-    for index in retained_installed_indexes(installed, &pending_remove_hashes) {
-        let meta = &installed[index];
-        let Some(apm) = meta.apm.as_ref() else {
-            continue;
-        };
-
-        for path in closure_paths(&meta.store_path)
-            .await
-            .with_context(|| format!("querying closure for installed package {}", apm.name))?
-        {
-            needed.insert(store_path_hash(&path).to_string());
-        }
-        if !apm.source_drv.is_empty() {
-            needed.insert(store_path_hash(&apm.source_drv).to_string());
-        }
-    }
-
-    Ok(obsolete_installed_hashes(installed, &needed))
-}
-
-fn hashes_for_installed_names(
-    installed: &[InstalledPackageRecord],
-    names: &HashSet<&str>,
-) -> HashSet<String> {
-    installed
-        .iter()
-        .filter_map(|meta| {
-            let apm = meta.apm.as_ref()?;
-            names
-                .contains(apm.name.as_str())
-                .then(|| store_path_hash(&meta.store_path).to_string())
-        })
-        .collect()
-}
-
-fn obsolete_installed_hashes(
-    installed: &[InstalledPackageRecord],
-    needed_hashes: &HashSet<String>,
-) -> HashSet<String> {
-    let mut hashes = HashSet::new();
-    for meta in installed {
-        let Some(apm) = meta.apm.as_ref() else {
-            continue;
-        };
-
-        let hash = store_path_hash(&meta.store_path).to_string();
-        if needed_hashes.contains(&hash) {
-            continue;
-        }
-
-        hashes.insert(hash);
-        if !apm.source_drv.is_empty() {
-            hashes.insert(store_path_hash(&apm.source_drv).to_string());
-        }
-    }
-    hashes
-}
-
-/// Copies profile GC-root symlinks into a replacement generation.
-///
-/// Hashes in `skip_hashes` belong to replaced packages. Existing destination
-/// links are preserved.
-pub(crate) fn copy_roots_except_hashes(
-    from: &super::profile::Generation,
-    to: &super::profile::Generation,
-    skip_hashes: &HashSet<String>,
-) -> Result<()> {
-    use std::os::unix::fs::symlink;
-
-    for directory in ["usr", "src", "docs", "abilities"] {
-        let source = from.path.join(directory);
-        let destination = to.path.join(directory);
-        std::fs::create_dir_all(&destination)
-            .with_context(|| format!("creating {}", destination.display()))?;
-
-        if source.is_dir() {
-            for entry in std::fs::read_dir(&source)? {
-                let entry = entry?;
-                let name = entry.file_name();
-                let name_str = name.to_string_lossy();
-                if skip_hashes.contains(name_str.as_ref()) {
-                    continue;
-                }
-                let target = std::fs::read_link(entry.path())?;
-                let dest = destination.join(&name);
-                if !dest.symlink_metadata().is_ok() {
-                    symlink(&target, &dest).with_context(|| {
-                        format!("copying root {} -> {}", dest.display(), target.display())
-                    })?;
-                }
-            }
-        }
-    }
-
-    Ok(())
-}
-
-/// Format a byte size as a human-readable string.
-use aos_cli_ui::format_size;
-
-/// Print the install summary showing what will be installed.
-fn print_summary(
-    closures: &[ResolvedClosure],
-    explicit_names: &[String],
-    resolved: &[ResolvedDownload],
-    all_metas: &[&PackageMeta],
-    reinstall: bool,
-    download_only: bool,
-    printer: &Printer,
-) {
-    let explicit_set: HashSet<&str> = explicit_names.iter().map(|s| s.as_str()).collect();
-
-    // Collect explicitly-requested packages.
-    let mut new_packages: Vec<String> = Vec::new();
-    let mut dep_packages: Vec<String> = Vec::new();
-
-    for closure in closures {
-        for meta in &closure.closure {
-            let label = format!(
-                "{} ({}, {})",
-                meta.name, meta.version, closure.registry_name
-            );
-            if explicit_set.contains(meta.name.as_str()) {
-                if !new_packages.iter().any(|s| s.starts_with(&meta.name)) {
-                    new_packages.push(label);
-                }
-            } else if !dep_packages.iter().any(|s| s.starts_with(&meta.name)) {
-                dep_packages.push(label);
-            }
-        }
-    }
-
-    if download_only {
-        printer.header("The following packages will be downloaded:");
-    } else if reinstall {
-        printer.header("The following packages will be reinstalled:");
-    } else {
-        printer.header("The following NEW packages will be installed:");
-    }
-    for pkg in &new_packages {
-        printer.plain(&format!("  {pkg}"));
-    }
-
-    if !dep_packages.is_empty() {
-        printer.header("Additional dependencies:");
-        for pkg in &dep_packages {
-            printer.plain(&format!("  {pkg}"));
-        }
-    }
-
-    printer.plain(&install_size_summary(resolved, all_metas));
-}
-
-/// Distinguish transfer bytes from total package size and local package reuse.
-fn install_size_summary(resolved: &[ResolvedDownload], all_metas: &[&PackageMeta]) -> String {
-    let download_size: Option<u64> = resolved.iter().map(|item| item.narinfo.file_size).sum();
-    let download_size = download_size
-        .map(format_size)
-        .unwrap_or_else(|| "unknown".to_string());
-    let package_size: u64 = all_metas.iter().map(|meta| meta.nar_size).sum();
-    let downloads: HashSet<&str> = resolved
-        .iter()
-        .map(|item| item.req.store_path.as_str())
-        .collect();
-    let reused = all_metas
-        .iter()
-        .filter(|meta| !downloads.contains(meta.store_path.as_str()))
-        .count();
-
-    let mut summary = format!(
-        "Need to download {download_size}.\nPackage size including dependencies: {}.",
-        format_size(package_size),
-    );
-    if reused > 0 {
-        summary.push_str(&format!(
-            "\nReusing {reused} package(s) already available locally."
-        ));
-    }
-    summary
-}
-
-/// Build `DownloadRequest`s for the missing packages.
-///
-/// The mirror URL is determined from the registry config that provided
-/// each package.
-fn build_download_requests(
-    closures: &[ResolvedClosure],
-    to_download: &[&PackageMeta],
-    config: &ApmConfig,
-) -> Result<Vec<DownloadRequest>> {
-    // Build a map of registry_name -> mirror chain (primary + fallbacks) for
-    // quick lookup. The chain enables narinfo/NAR miss-fallthrough.
-    let registries_base = config.scope.registries_path();
-    let mirror_map: std::collections::HashMap<String, Vec<String>> = closures
-        .iter()
-        .map(|c| {
-            let reg_config = config
-                .registries
-                .iter()
-                .find(|(cfg, _)| cfg.name == c.registry_name)
-                .map(|(cfg, _)| cfg);
-            let chain = if let Some(cfg) = reg_config {
-                resolve_mirror_chain(&registries_base, cfg)
-            } else {
-                // Fallback: construct from the default pattern.
-                vec![format!("https://registry.aos.dev/{}", c.registry_name)]
-            };
-            (c.registry_name.clone(), chain)
-        })
-        .collect();
-
-    // Build a map of store_path_hash -> registry_name for each closure member.
-    let mut hash_to_registry: std::collections::HashMap<String, String> =
-        std::collections::HashMap::new();
-    for closure in closures {
-        for meta in &closure.closure {
-            let hash = store_path_hash(&meta.store_path).to_string();
-            hash_to_registry
-                .entry(hash)
-                .or_insert_with(|| closure.registry_name.clone());
-        }
-    }
-
-    let mut requests = Vec::with_capacity(to_download.len());
-    for meta in to_download {
-        let hash = store_path_hash(&meta.store_path).to_string();
-        let registry_name = hash_to_registry
-            .get(&hash)
-            .context("internal error: missing registry for package")?;
-        let chain = mirror_map
-            .get(registry_name)
-            .context("internal error: missing mirror for registry")?;
-        let (mirror_url, fallback_mirrors) = split_mirror_chain(chain);
-
-        requests.push(DownloadRequest {
-            store_path: meta.store_path.clone(),
-            mirror_url,
-            fallback_mirrors,
-        });
-    }
-
-    Ok(requests)
 }
 
 #[cfg(test)]
