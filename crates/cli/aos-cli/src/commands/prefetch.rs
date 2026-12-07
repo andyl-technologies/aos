@@ -31,9 +31,7 @@ use aos_transfer::{
     TransferObserver,
 };
 
-// -----------------------------------------------------------------------
-// Nix-evaluated source metadata
-// -----------------------------------------------------------------------
+// Nix-evaluated source metadata.
 
 /// A package's `fetchurl` source as evaluated from Nix: mirror URLs plus
 /// the currently declared output hash.
@@ -65,9 +63,7 @@ fn discover_sources(nix: &NixRunner) -> Result<BTreeMap<String, Option<SourceInf
     Ok(map)
 }
 
-// -----------------------------------------------------------------------
-// async fetcher with mirror fallover
-// -----------------------------------------------------------------------
+// Async fetcher with mirror failover.
 
 /// A successful fetch: the computed SRI hash, the byte count, the wall
 /// time, and which mirror ultimately served the file.
@@ -168,9 +164,7 @@ impl TransferObserver for PrefetchProgress {
     }
 }
 
-// -----------------------------------------------------------------------
-// update: write hashes back into individual package .nix files
-// -----------------------------------------------------------------------
+// Write computed hashes back into individual package `.nix` files.
 
 /// Find the .nix file for a package by globbing `pkgs/**/<name>.nix` and
 /// replace the `hash = "..."` value in-place.  When `old_hash` is provided,
@@ -225,9 +219,7 @@ fn update_package_hash(
     Ok(updated_any)
 }
 
-// -----------------------------------------------------------------------
-// command entry point
-// -----------------------------------------------------------------------
+// Command entry point.
 
 /// Validates `aos prefetch` user arguments before repository discovery or Nix evaluation.
 ///
@@ -361,7 +353,7 @@ pub async fn run(
 
     let wall_elapsed = wall_start.elapsed();
 
-    // ---- results --------------------------------------------------------
+    // Report results and accumulate verified hashes.
 
     let mut hashes: BTreeMap<String, String> = BTreeMap::new();
     let mut failures: Vec<String> = Vec::new();
@@ -392,7 +384,6 @@ pub async fn run(
         }
     }
 
-    // ---- update individual package .nix files ----------------------------
     // Apply file updates before emitting JSON so `--json --update` writes
     // computed hashes rather than returning early.
 

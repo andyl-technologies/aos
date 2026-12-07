@@ -188,10 +188,6 @@ fn extract_language_ref(entries: &mut Vec<DocEntry>) {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Helpers
-// ---------------------------------------------------------------------------
-
 /// Converts a parsed [`nix_parser::ItemDoc`] into a [`DocEntry`].
 fn item_to_entry(
     path: &str,

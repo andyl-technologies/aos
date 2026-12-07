@@ -22,7 +22,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::cli::ContainerCommand;
 
-use self::definition::{build, list, show};
+use self::definition::{ContainerBuildRequest, build, list, show};
 use self::inspect::inspect;
 use self::publish::{PublishInput, publish};
 use self::signature::{finalize_signature, prepare_signature};
@@ -55,14 +55,16 @@ pub async fn run(command: &ContainerCommand, verbose: u8, printer: &Printer) -> 
             token,
         } => {
             build(
-                name,
-                platform.as_deref(),
-                *format,
-                output.as_deref(),
-                remote.as_deref(),
-                view,
-                token.as_deref(),
-                verbose,
+                ContainerBuildRequest {
+                    name,
+                    platform: platform.as_deref(),
+                    format: *format,
+                    output: output.as_deref(),
+                    remote: remote.as_deref(),
+                    view,
+                    token: token.as_deref(),
+                    verbose,
+                },
                 printer,
             )
             .await

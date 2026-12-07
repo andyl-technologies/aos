@@ -415,4 +415,107 @@ pub(crate) mod tests {
             );
         }
     }
+
+    #[test]
+    fn rejects_empty_oversized_non_utf8_and_corrupt_private_key_files() {
+        let dir = tempfile::tempdir().unwrap();
+
+        let empty = dir.path().join("empty.pem");
+        fs::write(&empty, b"").unwrap();
+        fs::set_permissions(&empty, fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(LoadedKey::load(&KeyMaterial::Ed25519Pkcs8Pem { private_key: empty }).is_err());
+
+        let oversized = dir.path().join("oversized.pem");
+        let oversize_len = usize::try_from(MAX_PRIVATE_KEY_BYTES).unwrap() + 1;
+        fs::write(&oversized, vec![b'A'; oversize_len]).unwrap();
+        fs::set_permissions(&oversized, fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(LoadedKey::load(&KeyMaterial::Ed25519Pkcs8Pem { private_key: oversized }).is_err());
+
+        let non_utf8 = dir.path().join("binary.pem");
+        fs::write(&non_utf8, [0xff, 0xfe, 0x00, 0x01]).unwrap();
+        fs::set_permissions(&non_utf8, fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(LoadedKey::load(&KeyMaterial::Ed25519Pkcs8Pem { private_key: non_utf8 }).is_err());
+
+        let headered_pem = dir.path().join("headered.pem");
+        fs::write(
+            &headered_pem,
+            "-----BEGIN PRIVATE KEY-----\nProc-Type: 4,ENCRYPTED\nAAAA\n-----END PRIVATE KEY-----\n",
+        )
+        .unwrap();
+        fs::set_permissions(&headered_pem, fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(
+            LoadedKey::load(&KeyMaterial::Ed25519Pkcs8Pem {
+                private_key: headered_pem,
+            })
+            .is_err()
+        );
+
+        let corrupt_der = dir.path().join("corrupt.pem");
+        let garbage = base64::engine::general_purpose::STANDARD.encode(b"not-valid-pkcs8-der");
+        fs::write(
+            &corrupt_der,
+            format!("-----BEGIN PRIVATE KEY-----\n{garbage}\n-----END PRIVATE KEY-----\n"),
+        )
+        .unwrap();
+        fs::set_permissions(&corrupt_der, fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(
+            LoadedKey::load(&KeyMaterial::Ed25519Pkcs8Pem {
+                private_key: corrupt_der,
+            })
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn openssh_trust_line_validation_and_public_summaries_fail_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ssh_path, blob) = write_openssh_key(dir.path(), [11_u8; 32]);
+
+        for bad_line in [
+            format!(":Ed25519:{blob}"),
+            format!("alias:RSA:{blob}"),
+            format!("alias:ed25519:{blob}"),
+            "alias-only".to_owned(),
+        ] {
+            assert!(
+                LoadedKey::load(&KeyMaterial::OpensshEd25519 {
+                    private_key: ssh_path.clone(),
+                    trust_line: bad_line.clone(),
+                })
+                .is_err(),
+                "malformed trust line {bad_line:?} must be rejected"
+            );
+        }
+
+        let ed_path = write_ed25519_pem(dir.path(), [12_u8; 32]);
+        let ed_loaded =
+            LoadedKey::load(&KeyMaterial::Ed25519Pkcs8Pem { private_key: ed_path }).unwrap();
+        assert!(ed_loaded.public_summary().starts_with("ed25519 "));
+
+        let ssh_loaded = LoadedKey::load(&KeyMaterial::OpensshEd25519 {
+            private_key: ssh_path,
+            trust_line: format!("release:Ed25519:{blob}"),
+        })
+        .unwrap();
+        assert_eq!(
+            ssh_loaded.public_summary(),
+            format!("openssh release:Ed25519:{blob}")
+        );
+
+        let rsa_priv = dir.path().join("rsa-x509.key");
+        let rsa_cert = dir.path().join("rsa-x509.crt");
+        fs::write(&rsa_priv, b"dummy-rsa-key").unwrap();
+        fs::write(&rsa_cert, b"dummy-x509-cert").unwrap();
+        fs::set_permissions(&rsa_priv, fs::Permissions::from_mode(0o600)).unwrap();
+        let x509_loaded = LoadedKey::load(&KeyMaterial::RsaX509 {
+            private_key: rsa_priv,
+            certificate: rsa_cert.clone(),
+        })
+        .unwrap();
+        assert_eq!(
+            x509_loaded.verification_material_digest().unwrap(),
+            Sha256Digest::of_bytes(b"dummy-x509-cert")
+        );
+        assert!(x509_loaded.public_summary().starts_with("rsa certificate "));
+    }
 }

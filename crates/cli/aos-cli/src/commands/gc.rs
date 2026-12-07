@@ -209,7 +209,7 @@ fn run_view_gc(
     };
     let view_mgr = ViewManager::new(root.clone(), vec![view_config])?;
 
-    // Step 1: Expire TTL roots (read-only when --dry-run is set).
+    // Expire TTL roots (read-only when --dry-run is set).
     let spinner = printer.activity("checking TTL expiry");
     let expired = if dry_run {
         evict::find_expired_ttl_roots(&view_mgr, view)?
@@ -269,7 +269,7 @@ fn run_view_gc(
             }
         }
     } else {
-        // Step 2: Score and report eviction candidates
+        // Score and report eviction candidates.
         let spinner = printer.activity("scoring eviction candidates");
         let roots = evict::scan_roots(&view_mgr, view)?;
         let candidates = evict::score_candidates(&store, &roots)?;
@@ -299,7 +299,7 @@ fn run_view_gc(
         }
     }
 
-    // Step 3: Run nix-store --gc if requested and all root removals succeeded
+    // Run nix-store --gc if requested and all root removals succeeded.
     let collected = collect && !dry_run && failed_all == 0;
     if collected {
         printer.info("Running nix-store --gc...");

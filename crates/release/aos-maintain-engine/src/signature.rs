@@ -458,9 +458,7 @@ fn is_hex_sha256(value: &str) -> bool {
     value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
-// ---------------------------------------------------------------------------
-// Pinned Ed25519 key & signature parsing
-// ---------------------------------------------------------------------------
+// Pinned Ed25519 key and signature parsing.
 
 struct PinnedEd25519Key {
     verifying_key: VerifyingKey,
@@ -521,9 +519,7 @@ fn parse_ed25519_signature(bytes: &[u8]) -> Result<Signature> {
     Ok(Signature::from_bytes(&raw))
 }
 
-// ---------------------------------------------------------------------------
-// OpenPGP ASCII-armor dearmoring (RFC 4880 Section 6) & keyring resolution
-// ---------------------------------------------------------------------------
+// OpenPGP ASCII-armor dearmoring (RFC 4880 Section 6) and keyring resolution.
 
 fn resolve_pinned_keyring(repo_root: &Path, relative: &str) -> Result<PathBuf> {
     if relative.trim().is_empty() {
@@ -661,9 +657,7 @@ fn pgp_crc24(data: &[u8]) -> u32 {
     crc & 0x00FF_FFFF
 }
 
-// ---------------------------------------------------------------------------
-// Bounded HTTP fetching & helpers
-// ---------------------------------------------------------------------------
+// Bounded HTTP fetching and helpers.
 
 fn read_bounded_payload(path: &Path) -> Result<Vec<u8>> {
     let mut file = fs::File::open(path)

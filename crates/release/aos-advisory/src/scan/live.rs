@@ -307,9 +307,7 @@ pub(super) fn extract_osv_severity(detail: &OsvVulnDetail) -> Option<String> {
     })
 }
 
-// ---------------------------------------------------------------------------
-// Live GitHub Advisory Database (GHSA) client
-// ---------------------------------------------------------------------------
+// Live GitHub Advisory Database (GHSA) client.
 
 #[derive(Deserialize)]
 pub(super) struct GhsaAdvisory {
@@ -441,9 +439,7 @@ pub(super) fn ghsa_ecosystem_name(ecosystem: &str) -> Option<&'static str> {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Finding deduplication, exception matching & OSV report serialization
-// ---------------------------------------------------------------------------
+// Conversion from OSV findings to raw vulnerability records.
 
 pub(super) fn osv_finding_to_raw(finding: OsvFinding) -> RawVulnerability {
     let (package, version) = finding

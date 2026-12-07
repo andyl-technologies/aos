@@ -68,18 +68,32 @@ pub(super) fn show(name: &str, verbose: u8, printer: &Printer) -> Result<()> {
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
+/// Options for building a repository container definition locally or remotely.
+pub(super) struct ContainerBuildRequest<'a> {
+    pub(super) name: &'a str,
+    pub(super) platform: Option<&'a str>,
+    pub(super) format: ContainerFormat,
+    pub(super) output: Option<&'a Path>,
+    pub(super) remote: Option<&'a str>,
+    pub(super) view: &'a str,
+    pub(super) token: Option<&'a str>,
+    pub(super) verbose: u8,
+}
+
 pub(super) async fn build(
-    name: &str,
-    platform: Option<&str>,
-    format: ContainerFormat,
-    output: Option<&Path>,
-    remote: Option<&str>,
-    view: &str,
-    token: Option<&str>,
-    verbose: u8,
+    request: ContainerBuildRequest<'_>,
     printer: &Printer,
 ) -> Result<()> {
+    let ContainerBuildRequest {
+        name,
+        platform,
+        format,
+        output,
+        remote,
+        view,
+        token,
+        verbose,
+    } = request;
     validate_definition_name(name)?;
     let selector = parse_platform(platform)?;
     let format = ArtifactFormat::from(format);

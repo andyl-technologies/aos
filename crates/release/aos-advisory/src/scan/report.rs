@@ -213,9 +213,7 @@ pub fn render_osv_report_bytes(findings: &[AdvisoryScanFinding]) -> Result<Vec<u
     Ok(rendered.into_bytes())
 }
 
-// ---------------------------------------------------------------------------
-// HTTP client safety & helpers
-// ---------------------------------------------------------------------------
+// HTTP client safety and helpers.
 
 pub(super) fn validate_api_base_url(raw: &str, label: &str) -> Result<Url> {
     let mut normalized = raw.trim().to_string();

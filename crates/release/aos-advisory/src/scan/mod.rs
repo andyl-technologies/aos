@@ -424,11 +424,6 @@ fn ecosystem_from_purl(purl: &str) -> Option<String> {
     Some(mapped.to_string())
 }
 
-// ---------------------------------------------------------------------------
-// Live OSV batch + vulnerability detail client
-// ---------------------------------------------------------------------------
-
-
 mod live;
 mod report;
 #[cfg(test)]

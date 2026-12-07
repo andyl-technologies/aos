@@ -5,22 +5,27 @@
 //! may fill planned hash mutations later, but cannot expand their paths or
 //! semantic field scope.
 
+mod gates;
+mod render;
+mod validate;
+
 use std::collections::{BTreeMap, BTreeSet};
 
-use anyhow::{Context as _, Result, bail};
+use anyhow::{Result, bail};
 use aos_core::Sha256Digest;
 use serde::{Deserialize, Serialize};
-use url::Url;
 
+pub use self::gates::{GateKind, GateSpec};
+use self::gates::{deduplicate_gates, gate_plans};
+pub use self::render::{render_url, render_verification};
 use crate::PACKAGE_UPDATE_PLAN_V1;
 use crate::discovery::{DiscoverySnapshotV1, UnitDiscovery};
 use crate::envelope::{ControllerIdentity, GitObjectId, InventoryEnvelopeV1, RepositoryContent};
 use crate::identity::{ArtifactSlotId, CohortId, ComponentId, PlanId, SourceSlotId, UnitId};
 use crate::inventory::{
     ArtifactInput, ArtifactMaterializer, ArtifactOutput, ComponentVersion, HashMode,
-    ManifestSignatureFormat, ProjectionField, RiskLevel, SourceFetcher, SourceVerificationSpec,
-    UrlPart, UrlScheme, UrlSegment, UrlTemplate, VersionProjection, validate_keyring_path,
-    validate_owner, validate_sshsig_namespace, validate_trusted_ed25519_keys,
+    ManifestSignatureFormat, ProjectionField, RiskLevel, SourceFetcher, UpdateUnit,
+    VersionProjection,
 };
 use crate::workflow::DiscoveryDecision;
 
@@ -136,37 +141,6 @@ pub struct ArtifactIntent {
     pub outputs: Vec<ArtifactOutput>,
 }
 
-/// Classifies one deterministic validation action frozen into a plan.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum GateKind {
-    /// Verifies formatting of the exact owner path.
-    Format,
-    /// Runs package-aware static validation.
-    Lint,
-    /// Evaluates the repository and its checks without building the candidate.
-    Eval,
-    /// Builds an exact package member for one target.
-    PackageBuild,
-    /// Runs one complete repository test layer.
-    RepositoryTest,
-}
-
-/// Defines one exact local gate invocation.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields, rename_all = "camelCase")]
-pub struct GateSpec {
-    /// Stable identity within its gate plan.
-    pub id: String,
-    /// Semantic gate class.
-    pub kind: GateKind,
-    /// Exact argument vector beginning with `aos`.
-    pub argv: Vec<String>,
-    /// Target platform when the gate is platform-specific.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub target: Option<String>,
-}
-
 /// Freezes one unit's candidate vector and deterministic materialization scope.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
@@ -238,62 +212,7 @@ impl PackageUpdatePlanV1 {
     /// duplicate semantic field, unsafe owner/URL, empty target vector, or
     /// invalid lifetime.
     pub fn validate(&self) -> Result<()> {
-        if self.schema != PACKAGE_UPDATE_PLAN_V1 {
-            bail!("unsupported package update plan schema");
-        }
-        self.base_commit.validate()?;
-        self.base_tree.validate()?;
-        if self.base_commit.algorithm != self.base_tree.algorithm {
-            bail!("plan base commit and tree use different object formats");
-        }
-        if self.units.is_empty()
-            || self.units.len() > 32
-            || self.expires_at_unix <= self.created_at_unix
-            || (self.units.len() == 1 && self.cohort.is_some())
-            || (self.units.len() > 1 && self.cohort.is_none())
-        {
-            bail!("plan version or lifetime is invalid");
-        }
-        let mut fields = BTreeSet::new();
-        let mut unit_ids = BTreeSet::new();
-        let mut previous = None;
-        for unit in &self.units {
-            if !unit_ids.insert(&unit.unit_id)
-                || previous.is_some_and(|prior: &UnitId| prior >= &unit.unit_id)
-                || unit.component_targets.is_empty()
-                || unit.component_targets.len() > 64
-                || unit.current_package_version.is_empty()
-                || unit.target_package_version.is_empty()
-            {
-                bail!("plan unit set or version vector is invalid");
-            }
-            previous = Some(&unit.unit_id);
-            validate_unit_plan(unit, &mut fields)?;
-        }
-        validate_gates(&self.quick_gates, "quick")?;
-        validate_gates(&self.final_gates, "final")?;
-        let final_ids = self
-            .final_gates
-            .iter()
-            .map(|gate| gate.id.as_str())
-            .collect::<BTreeSet<_>>();
-        if self
-            .quick_gates
-            .iter()
-            .any(|gate| !final_ids.contains(gate.id.as_str()))
-        {
-            bail!("final gate plan does not contain every quick gate");
-        }
-        if let Some(reason) = &self.expedite_reason
-            && (reason.trim().is_empty()
-                || reason.len() > 1024
-                || reason
-                    .bytes()
-                    .any(|byte| byte == 0 || byte.is_ascii_control()))
-        {
-            bail!("plan expedite reason is empty, oversized, or contains control characters");
-        }
-        Ok(())
+        validate::validate_plan(self)
     }
 
     /// Returns the only unit in a single-unit campaign.
@@ -309,104 +228,6 @@ impl PackageUpdatePlanV1 {
             .first()
             .ok_or_else(|| anyhow::anyhow!("plan has no units"))
     }
-}
-
-fn validate_unit_plan(
-    unit: &PackageUpdateUnitPlan,
-    fields: &mut BTreeSet<(UnitId, String, Vec<String>)>,
-) -> Result<()> {
-    if unit.repair_scope.len() > 64
-        || unit.repair_scope.windows(2).any(|pair| pair[0] >= pair[1])
-        || unit.repair_scope.iter().any(|field| {
-            field.is_empty()
-                || field.len() > 128
-                || !field.bytes().enumerate().all(|(index, byte)| {
-                    byte == b'_'
-                        || byte == b'-'
-                        || byte.is_ascii_alphabetic()
-                        || (index > 0 && byte.is_ascii_digit())
-                })
-        })
-    {
-        bail!("plan contains an invalid repair scope");
-    }
-    for mutation in &unit.semantic_mutations {
-        validate_owner(&mutation.owner)?;
-        if mutation.field_path.is_empty()
-            || mutation.field_path.len() > 12
-            || mutation.expected == mutation.replacement
-            || !fields.insert((
-                unit.unit_id.clone(),
-                mutation.owner.clone(),
-                mutation.field_path.clone(),
-            ))
-        {
-            bail!("plan contains invalid or duplicate semantic mutation");
-        }
-    }
-    if unit.sources.len() > 128 {
-        bail!("plan source set is oversized");
-    }
-    for source in &unit.sources {
-        if source.urls.is_empty()
-            || source.urls.len() > 16
-            || source.upstream_id.is_empty()
-            || source.upstream_id.len() > 512
-        {
-            bail!("plan source URL set is empty or oversized");
-        }
-        for value in &source.urls {
-            let url = Url::parse(value).context("parsing planned source URL")?;
-            if url.scheme() != "https"
-                || !url.username().is_empty()
-                || url.password().is_some()
-                || url.fragment().is_some()
-            {
-                bail!("planned source URL is unsafe");
-            }
-        }
-        for host in &source.allowed_redirect_hosts {
-            if host.is_empty()
-                || host.len() > 253
-                || host.starts_with('.')
-                || host.ends_with('.')
-                || !host.bytes().all(|byte| {
-                    byte.is_ascii_lowercase()
-                        || byte.is_ascii_digit()
-                        || matches!(byte, b'-' | b'.')
-                })
-            {
-                bail!("planned redirect host is invalid");
-            }
-        }
-        if let Some(verification) = &source.verification {
-            validate_verification_intent(verification, &unit.unit_id)?;
-        }
-    }
-    if unit.artifacts.len() > 128 {
-        bail!("plan artifact set is oversized");
-    }
-    let mut artifact_ids = BTreeSet::new();
-    for artifact in &unit.artifacts {
-        if !artifact_ids.insert(&artifact.slot)
-            || artifact.inputs.is_empty()
-            || !artifact.expected_hash.starts_with("sha256-")
-            || !artifact.expected_derivation.starts_with("/nix/store/")
-            || !artifact.expected_derivation.ends_with(".drv")
-        {
-            bail!("plan contains an invalid or duplicate artifact intent");
-        }
-        for input in &artifact.inputs {
-            if let ArtifactInput::Artifact {
-                artifact: dependency,
-            } = input
-                && !artifact_ids.contains(dependency)
-            {
-                bail!("plan artifacts are not ordered by their dependency graph");
-            }
-        }
-    }
-    Ok(())
 }
 
 /// Creates one immutable plan from an update-available discovery result.
@@ -489,6 +310,7 @@ pub fn create_campaign_plan_with_expedite(
     if selected.windows(2).any(|pair| pair[0] == pair[1]) {
         bail!("campaign contains duplicate update units");
     }
+
     let mut units = Vec::with_capacity(selected.len());
     let mut risks = Vec::with_capacity(selected.len());
     let mut quick_gates = Vec::new();
@@ -519,6 +341,7 @@ pub fn create_campaign_plan_with_expedite(
     }
     deduplicate_gates(&mut quick_gates)?;
     deduplicate_gates(&mut final_gates)?;
+
     let risk = risks
         .into_iter()
         .max_by_key(|risk| risk_rank(*risk))
@@ -560,10 +383,7 @@ pub fn create_campaign_plan_with_expedite(
     Ok(plan)
 }
 
-fn create_unit_plan(
-    unit: &crate::inventory::UpdateUnit,
-    discovery: &UnitDiscovery,
-) -> Result<PackageUpdateUnitPlan> {
+fn create_unit_plan(unit: &UpdateUnit, discovery: &UnitDiscovery) -> Result<PackageUpdateUnitPlan> {
     let component_targets = component_targets(unit, discovery)?;
     let package = unit
         .package
@@ -641,10 +461,10 @@ fn create_unit_plan(
     })
 }
 
-fn ordered_artifact_intents(unit: &crate::inventory::UpdateUnit) -> Result<Vec<ArtifactIntent>> {
+fn ordered_artifact_intents(unit: &UpdateUnit) -> Result<Vec<ArtifactIntent>> {
     fn visit<'a>(
         id: &'a ArtifactSlotId,
-        unit: &'a crate::inventory::UpdateUnit,
+        unit: &'a UpdateUnit,
         visited: &mut BTreeSet<&'a ArtifactSlotId>,
         output: &mut Vec<ArtifactIntent>,
     ) -> Result<()> {
@@ -683,130 +503,6 @@ fn ordered_artifact_intents(unit: &crate::inventory::UpdateUnit) -> Result<Vec<A
     Ok(output)
 }
 
-fn gate_plans(unit: &crate::inventory::UpdateUnit) -> (Vec<GateSpec>, Vec<GateSpec>) {
-    let mut quick = vec![
-        GateSpec {
-            id: format!("format-{}", unit.unit_id),
-            kind: GateKind::Format,
-            argv: vec![
-                "aos".to_string(),
-                "fmt".to_string(),
-                "--check".to_string(),
-                unit.owner.clone(),
-            ],
-            target: None,
-        },
-        GateSpec {
-            id: "checks-eval".to_string(),
-            kind: GateKind::Eval,
-            argv: vec!["aos".to_string(), "test".to_string(), "eval".to_string()],
-            target: None,
-        },
-    ];
-    for member in &unit.members {
-        quick.push(GateSpec {
-            id: format!("lint-{member}"),
-            kind: GateKind::Lint,
-            argv: vec!["aos".to_string(), "lint".to_string(), member.to_string()],
-            target: None,
-        });
-        for target in &unit.platforms {
-            quick.push(GateSpec {
-                id: format!("build-{member}-{target}"),
-                kind: GateKind::PackageBuild,
-                argv: vec![
-                    "aos".to_string(),
-                    "build".to_string(),
-                    member.to_string(),
-                    "--target".to_string(),
-                    target.clone(),
-                ],
-                target: Some(target.clone()),
-            });
-        }
-    }
-    quick.sort_by(|left, right| left.id.cmp(&right.id));
-
-    // Final gates are risk-tiered: Low/Normal units verify member builds across
-    // all eligible targets, repository eval, lint, and Rust tests; High/Critical
-    // units additionally verify deterministic rebuilds via `nix-build --check`,
-    // full repository builds across targets, and build/vm/fleet test layers.
-    let mut final_gates = quick.clone();
-    final_gates.push(GateSpec {
-        id: "repository-rust".to_string(),
-        kind: GateKind::RepositoryTest,
-        argv: vec!["aos".to_string(), "test".to_string(), "rust".to_string()],
-        target: None,
-    });
-    if matches!(
-        unit.policy.risk_floor,
-        RiskLevel::High | RiskLevel::Critical
-    ) {
-        for member in &unit.members {
-            for target in &unit.platforms {
-                final_gates.push(GateSpec {
-                    id: format!("repeat-build-{member}-{target}"),
-                    kind: GateKind::PackageBuild,
-                    argv: vec![
-                        "nix-build".to_string(),
-                        "default.nix".to_string(),
-                        "-A".to_string(),
-                        format!("pkgs.{member}"),
-                        "--argstr".to_string(),
-                        "crossSystem".to_string(),
-                        target.clone(),
-                        "--no-out-link".to_string(),
-                        "--check".to_string(),
-                    ],
-                    target: Some(target.clone()),
-                });
-            }
-        }
-        for target in &unit.platforms {
-            final_gates.push(GateSpec {
-                id: format!("repository-build-all-{target}"),
-                kind: GateKind::RepositoryTest,
-                argv: vec![
-                    "aos".to_string(),
-                    "build".to_string(),
-                    "--all".to_string(),
-                    "--target".to_string(),
-                    target.clone(),
-                ],
-                target: Some(target.clone()),
-            });
-        }
-        for layer in ["build", "vm", "fleet"] {
-            final_gates.push(GateSpec {
-                id: format!("repository-{layer}"),
-                kind: GateKind::RepositoryTest,
-                argv: vec!["aos".to_string(), "test".to_string(), layer.to_string()],
-                target: None,
-            });
-        }
-    }
-    final_gates.sort_by(|left, right| left.id.cmp(&right.id));
-    (quick, final_gates)
-}
-
-fn deduplicate_gates(gates: &mut Vec<GateSpec>) -> Result<()> {
-    gates.sort_by(|left, right| left.id.cmp(&right.id));
-    let mut unique: Vec<GateSpec> = Vec::with_capacity(gates.len());
-    for gate in gates.drain(..) {
-        if let Some(previous) = unique.last()
-            && previous.id == gate.id
-        {
-            if previous != &gate {
-                bail!("campaign assigns one gate identity to different commands");
-            }
-            continue;
-        }
-        unique.push(gate);
-    }
-    *gates = unique;
-    Ok(())
-}
-
 const fn risk_rank(risk: RiskLevel) -> u8 {
     match risk {
         RiskLevel::Low => 0,
@@ -816,251 +512,8 @@ const fn risk_rank(risk: RiskLevel) -> u8 {
     }
 }
 
-fn validate_gates(gates: &[GateSpec], label: &str) -> Result<()> {
-    if gates.is_empty() || gates.len() > 256 {
-        bail!("{label} gate plan is empty or oversized");
-    }
-    let mut ids = BTreeSet::new();
-    for gate in gates {
-        let valid_program = match gate.argv.first().map(String::as_str) {
-            Some("aos") => true,
-            Some("nix-build") => gate.argv.iter().any(|arg| arg == "--check"),
-            _ => false,
-        };
-        if gate.id.is_empty()
-            || gate.id.len() > 128
-            || !ids.insert(gate.id.as_str())
-            || gate.argv.len() < 2
-            || gate.argv.len() > 16
-            || !valid_program
-            || gate.argv.iter().any(|value| {
-                value.is_empty()
-                    || value.len() > 4096
-                    || value
-                        .bytes()
-                        .any(|byte| byte == 0 || byte.is_ascii_control())
-            })
-        {
-            bail!("{label} gate plan contains an invalid gate");
-        }
-    }
-    Ok(())
-}
-
-/// Renders a structured source URL with per-segment percent encoding.
-///
-/// # Errors
-///
-/// Returns an error when a referenced component is absent or URL construction
-/// cannot preserve the fixed HTTPS authority.
-pub fn render_url(
-    template: &UrlTemplate,
-    targets: &BTreeMap<ComponentId, ComponentVersion>,
-) -> Result<String> {
-    let scheme = match template.scheme {
-        UrlScheme::Https => "https",
-    };
-    let mut url = Url::parse(&format!("{scheme}://{}/", template.authority))?;
-    let mut segments = url
-        .path_segments_mut()
-        .map_err(|()| anyhow::anyhow!("source URL cannot accept path segments"))?;
-    segments.pop_if_empty();
-    for segment in &template.path {
-        let value = render_segment(segment, targets)?;
-        segments.push(&value);
-    }
-    drop(segments);
-    Ok(url.to_string())
-}
-
-fn render_segment(
-    segment: &UrlSegment,
-    targets: &BTreeMap<ComponentId, ComponentVersion>,
-) -> Result<String> {
-    match segment {
-        UrlSegment::Literal { value } => Ok(value.clone()),
-        UrlSegment::Parts { parts } => {
-            let mut value = String::new();
-            for part in parts {
-                match part {
-                    UrlPart::Literal { value: literal } => value.push_str(literal),
-                    UrlPart::ComponentField { component, field } => {
-                        let target = targets.get(component).ok_or_else(|| {
-                            anyhow::anyhow!("URL references an absent component target")
-                        })?;
-                        value.push_str(match field {
-                            ProjectionField::ComparisonVersion => &target.comparison_version,
-                            ProjectionField::UpstreamId => &target.upstream_id,
-                        });
-                    }
-                }
-            }
-            Ok(value)
-        }
-    }
-}
-
-/// Renders a [`SourceVerificationSpec`] into a frozen [`SourceVerificationIntent`].
-///
-/// # Errors
-///
-/// Returns an error when any URL template or artifact-name segment references
-/// an absent component or produces an unsafe filename.
-pub fn render_verification(
-    spec: &SourceVerificationSpec,
-    targets: &BTreeMap<ComponentId, ComponentVersion>,
-) -> Result<SourceVerificationIntent> {
-    match spec {
-        SourceVerificationSpec::DetachedSshsig {
-            signature_url_templates,
-            namespace,
-            trusted_keys,
-        } => Ok(SourceVerificationIntent::DetachedSshsig {
-            signature_urls: signature_url_templates
-                .iter()
-                .map(|template| render_url(template, targets))
-                .collect::<Result<Vec<_>>>()?,
-            namespace: namespace.clone(),
-            trusted_keys: trusted_keys.clone(),
-        }),
-        SourceVerificationSpec::DetachedEd25519 {
-            signature_url_templates,
-            trusted_keys,
-        } => Ok(SourceVerificationIntent::DetachedEd25519 {
-            signature_urls: signature_url_templates
-                .iter()
-                .map(|template| render_url(template, targets))
-                .collect::<Result<Vec<_>>>()?,
-            trusted_keys: trusted_keys.clone(),
-        }),
-        SourceVerificationSpec::DetachedOpenpgp {
-            signature_url_templates,
-            keyring_path,
-        } => Ok(SourceVerificationIntent::DetachedOpenpgp {
-            signature_urls: signature_url_templates
-                .iter()
-                .map(|template| render_url(template, targets))
-                .collect::<Result<Vec<_>>>()?,
-            keyring_path: keyring_path.clone(),
-        }),
-        SourceVerificationSpec::SignedSha256Sums {
-            manifest_url_templates,
-            signature_url_templates,
-            signature_format,
-            namespace,
-            trusted_keys,
-            keyring_path,
-            artifact_name,
-        } => {
-            let rendered_name = artifact_name
-                .as_ref()
-                .map(|segment| render_segment(segment, targets))
-                .transpose()?;
-            if let Some(name) = &rendered_name {
-                validate_artifact_name(name)?;
-            }
-            Ok(SourceVerificationIntent::SignedSha256Sums {
-                manifest_urls: manifest_url_templates
-                    .iter()
-                    .map(|template| render_url(template, targets))
-                    .collect::<Result<Vec<_>>>()?,
-                signature_urls: signature_url_templates
-                    .iter()
-                    .map(|template| render_url(template, targets))
-                    .collect::<Result<Vec<_>>>()?,
-                signature_format: *signature_format,
-                namespace: namespace.clone(),
-                trusted_keys: trusted_keys.clone(),
-                keyring_path: keyring_path.clone(),
-                artifact_name: rendered_name,
-            })
-        }
-    }
-}
-
-fn validate_https_url_list(urls: &[String], label: &str) -> Result<()> {
-    if urls.is_empty() || urls.len() > 16 {
-        bail!("planned {label} URL set is empty or oversized");
-    }
-    for value in urls {
-        let url = Url::parse(value).with_context(|| format!("parsing planned {label} URL"))?;
-        if url.scheme() != "https"
-            || !url.username().is_empty()
-            || url.password().is_some()
-            || url.fragment().is_some()
-        {
-            bail!("planned {label} URL is unsafe");
-        }
-    }
-    Ok(())
-}
-
-fn validate_artifact_name(name: &str) -> Result<()> {
-    if name.is_empty()
-        || name.len() > 512
-        || name == "."
-        || name == ".."
-        || name.contains('/')
-        || name.contains('\\')
-        || name.bytes().any(|byte| byte.is_ascii_control())
-    {
-        bail!("planned verification artifactName is invalid: {name:?}");
-    }
-    Ok(())
-}
-
-fn validate_verification_intent(intent: &SourceVerificationIntent, unit_id: &UnitId) -> Result<()> {
-    match intent {
-        SourceVerificationIntent::DetachedSshsig {
-            signature_urls,
-            namespace,
-            trusted_keys,
-        } => {
-            validate_https_url_list(signature_urls, "signature")?;
-            validate_sshsig_namespace(namespace, unit_id)?;
-            validate_trusted_ed25519_keys(trusted_keys, unit_id)?;
-        }
-        SourceVerificationIntent::DetachedEd25519 {
-            signature_urls,
-            trusted_keys,
-        } => {
-            validate_https_url_list(signature_urls, "signature")?;
-            validate_trusted_ed25519_keys(trusted_keys, unit_id)?;
-        }
-        SourceVerificationIntent::DetachedOpenpgp {
-            signature_urls,
-            keyring_path,
-        } => {
-            validate_https_url_list(signature_urls, "signature")?;
-            validate_keyring_path(keyring_path, unit_id)?;
-        }
-        SourceVerificationIntent::SignedSha256Sums {
-            manifest_urls,
-            signature_urls,
-            signature_format,
-            namespace,
-            trusted_keys,
-            keyring_path,
-            artifact_name,
-        } => {
-            validate_https_url_list(manifest_urls, "manifest")?;
-            validate_https_url_list(signature_urls, "signature")?;
-            signature_format.validate_manifest_auth(
-                namespace.as_deref(),
-                trusted_keys,
-                keyring_path.as_deref(),
-                unit_id,
-            )?;
-            if let Some(name) = artifact_name {
-                validate_artifact_name(name)?;
-            }
-        }
-    }
-    Ok(())
-}
-
 fn component_targets(
-    unit: &crate::inventory::UpdateUnit,
+    unit: &UpdateUnit,
     discovery: &UnitDiscovery,
 ) -> Result<BTreeMap<ComponentId, ComponentVersion>> {
     let discovered = discovery
@@ -1138,9 +591,13 @@ struct PlanSeed<'a> {
 
 #[cfg(test)]
 mod tests {
-    use crate::inventory::{ProjectionField, UrlPart, UrlSegment};
-
+    use super::gates::validate_gates;
+    use super::validate::{validate_artifact_name, validate_verification_intent};
     use super::*;
+    use crate::inventory::{
+        ProjectionField, SourceVerificationSpec, UrlPart, UrlScheme, UrlSegment, UrlTemplate,
+        validate_owner,
+    };
 
     #[test]
     fn url_rendering_encodes_component_values_inside_one_segment() -> Result<()> {

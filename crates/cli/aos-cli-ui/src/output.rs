@@ -144,10 +144,7 @@ impl Printer {
         ItemProgress::new(self.clone(), action, total_items)
     }
 
-    // ------------------------------------------------------------------
-    // Text helpers — all go to stderr so that stdout is reserved for
-    // machine-readable data (store paths, JSON).
-    // ------------------------------------------------------------------
+    // Text helpers write to stderr so stdout stays reserved for machine-readable data.
 
     /// Prints an informational message (cyan) to stderr.
     ///
