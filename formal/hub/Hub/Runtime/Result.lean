@@ -1,3 +1,4 @@
+import Hub.Machine
 import Hub.Base
 import Hub.Sql.Guard
 
@@ -358,11 +359,6 @@ inductive Refusal where
   /-- Deliver: the result exceeds the size cap. -/
   | tooLarge
   deriving DecidableEq, Repr
-
-/-- The first failing reason in a list of diagnostics. -/
-def firstFailure (fallback : Refusal) : List (Bool × Refusal) → Refusal
-  | [] => fallback
-  | (ok, why) :: rest => if ok then firstFailure fallback rest else why
 
 /-- The reason a refused step is refused. -/
 def reason [DecidableEq ι] [DecidableEq κ] (s : State ι κ ν) :

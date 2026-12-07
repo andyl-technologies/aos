@@ -2,7 +2,7 @@ import Hub.Iam.Kernel
 import Hub.Iam.Canonical
 import Hub.Iam.Ceiling
 import Hub.Iam.Minting
-import Hub.Iam.Replay
+import Hub.Machine
 import Hub.Iam.Timing
 import Hub.Iam.Owners
 import Hub.Iam.Gate
@@ -19,7 +19,6 @@ import Hub.Iam.Credentials
 import Hub.Iam.Refresh
 import Hub.Iam.Sessions
 import Hub.Iam.Devices
-import Hub.Iam.Refine
 import Hub.Iam.Linked
 import Hub.Iam.Ending
 import Hub.Iam.Joined
@@ -80,7 +79,6 @@ admits on that proof. This module imports the whole area.
 | `Hub.Iam.Sessions` | Browser sessions: lifetimes, sudo window, CSRF binding. |
 | `Hub.Iam.Devices` | Device grants and passkey counters. |
 | `Hub.Iam.Artifacts` | Single-use artifacts and nonces. |
-| `Hub.Iam.Refine` | Refinement between machines. |
 
 ## The joined machine
 
@@ -109,6 +107,6 @@ admits on that proof. This module imports the whole area.
 
 ## Shared
 
-`Hub.Iam.Replay` (replaying steps with refusals) and `Hub.Iam.Timing` (the
+`Hub.Machine` (replaying steps with refusals, and refinement) and `Hub.Iam.Timing` (the
 lifetimes and the skew margin).
 -/

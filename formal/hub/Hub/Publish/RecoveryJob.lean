@@ -1,6 +1,6 @@
 import Hub.Job
 import Hub.Publish.Liveness
-import Hub.Publish.Refine
+import Hub.Machine
 
 /-!
 # Recovery of a failed publication is a durable job

@@ -405,13 +405,13 @@ def toComplete : List (Event Nat Nat Nat) :=
 
 /-- Placement 0 complete with object 5. -/
 def completed : State Nat Nat Nat :=
-  (run tm (State.initial [0]) toComplete).2
+  (Placement.run tm (State.initial [0]) toComplete).2
 
 /-- The protocol reaches the completed state, and accepted every step on
 the way. -/
 theorem completed_reached :
     Star (Step tm) (State.initial [0]) completed ∧
-      (run tm (State.initial [0]) toComplete).1 = [none, none, none, none, none, none] :=
+      (Placement.run tm (State.initial [0]) toComplete).1 = [none, none, none, none, none, none] :=
   ⟨run_reaches tm toComplete _, by decide⟩
 
 /-- **An unguarded copy can corrupt a complete placement.** After the scan

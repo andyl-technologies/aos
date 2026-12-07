@@ -1,5 +1,5 @@
 import Hub.Publish.Channel
-import Hub.Publish.Refine
+import Hub.Machine
 
 /-!
 # Channel history: forgetting superseded attestations

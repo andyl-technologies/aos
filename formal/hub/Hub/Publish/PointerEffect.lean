@@ -1,6 +1,6 @@
 import Hub.Effect
 import Hub.Publish.Invariant
-import Hub.Publish.Refine
+import Hub.Machine
 
 /-!
 # A pointer write in transit is a guarded effect

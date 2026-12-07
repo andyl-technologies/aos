@@ -1,3 +1,4 @@
+import Hub.Machine
 import Hub.Job
 import Hub.Sql.Guard
 
@@ -382,23 +383,14 @@ theorem check_complete {s : State κ ω ι} {e : Event κ ω ι} (allowed : Allo
 
 /-- Replays steps, recording for each whether it was accepted. A refused step
 changes nothing and the replay continues. -/
-def trace (tm : Job.Timing) (s : State κ ω ι) :
-    List (Event κ ω ι) → List (Except Refusal Unit) × State κ ω ι
-  | [] => ([], s)
-  | e :: rest =>
-    match check tm s e with
-    | .ok () => (.ok () :: (trace tm (apply tm s e) rest).1, (trace tm (apply tm s e) rest).2)
-    | .error why => (.error why :: (trace tm s rest).1, (trace tm s rest).2)
+def trace (tm : Job.Timing) (s : State κ ω ι) (events : List (Event κ ω ι)) :
+    List (Except Refusal Unit) × State κ ω ι :=
+  traceWith (check tm) (apply tm) s events
 
 /-- A trace takes only steps of the protocol. -/
-theorem trace_reaches :
-    ∀ (events : List (Event κ ω ι)) (s : State κ ω ι), Star (Step tm) s (trace tm s events).2
-  | [], s => .refl s
-  | e :: rest, s => by
-    simp only [trace]
-    split
-    · next accepted => exact Star.head ⟨e, check_sound accepted, rfl⟩ (trace_reaches rest _)
-    · exact trace_reaches rest s
+theorem trace_reaches (events : List (Event κ ω ι)) (s : State κ ω ι) :
+    Star (Step tm) s (trace tm s events).2 :=
+  traceWith_reaches (fun _ _ => check_sound) s events
 
 /-! ## What backs each guard -/
 

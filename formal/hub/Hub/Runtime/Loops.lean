@@ -1,6 +1,6 @@
 import Hub.Job
 import Hub.Sql.Guard
-import Hub.Iam.Replay
+import Hub.Machine
 
 /-!
 # Background loops and queue jobs
@@ -316,12 +316,12 @@ theorem check_iff {tm : Timing} {s : State ι ω ρ β σ} {e : Event ι ω ρ �
 /-- Replays steps from a state; a refused step changes nothing. -/
 def run (tm : Timing) (body : β → σ → σ) (s : State ι ω ρ β σ) (events : List (Event ι ω ρ β)) :
     List (Option Refusal) × State ι ω ρ β σ :=
-  Hub.Iam.replay (check tm) (apply tm body) s events
+  Hub.replay (check tm) (apply tm body) s events
 
 /-- A replay takes only steps of the protocol. -/
 theorem run_reaches (tm : Timing) (body : β → σ → σ) (s : State ι ω ρ β σ)
     (events : List (Event ι ω ρ β)) : Star (Step tm body) s (run tm body s events).2 :=
-  Hub.Iam.replay_reaches (fun _ _ => check_iff.mp) s events
+  Hub.replay_reaches (fun _ _ => check_iff.mp) s events
 
 /-! ## The invariant -/
 

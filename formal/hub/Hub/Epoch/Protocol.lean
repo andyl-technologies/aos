@@ -1,3 +1,4 @@
+import Hub.Machine
 import Hub.Base
 
 /-!
@@ -26,7 +27,7 @@ is its definition.
   current epoch.
 * `check_sound`, `check_complete`: the decision accepts exactly the allowed
   steps.
-* `replayFrom_reaches`, `replay_reaches`, `trace_reaches`: a replay takes
+* `replay_reaches`, `trace_reaches`: a replay takes
   only steps of the protocol.
 -/
 
@@ -257,62 +258,26 @@ theorem check_complete {s : State σ π κ} {e : Event μ π κ} (allowed : Allo
     check sys quiet s e = .ok () := by
   simp [check, allowed]
 
-/-- Replays steps from a state, stopping at the first refusal with its
-position and reason. -/
-def replayFrom [DecidableEq κ] (sys : System σ μ π) (quiet : μ → Bool) (index : Nat)
-    (s : State σ π κ) : List (Event μ π κ) → Except (Nat × Refusal) (State σ π κ)
-  | [] => .ok s
-  | e :: rest =>
-    match check sys quiet s e with
-    | .ok () => replayFrom sys quiet (index + 1) (apply sys s e) rest
-    | .error why => .error (index, why)
-
 /-- Replays steps from a state, stopping at the first refusal. -/
 def replay [DecidableEq κ] (sys : System σ μ π) (quiet : μ → Bool) (s : State σ π κ)
     (events : List (Event μ π κ)) : Except (Nat × Refusal) (State σ π κ) :=
-  replayFrom sys quiet 0 s events
+  replayFrom (check sys quiet) (apply sys) 0 s events
 
 /-- Replays steps from a state, recording for each whether it was accepted. A
 refused step changes nothing and the replay continues. -/
-def trace [DecidableEq κ] (sys : System σ μ π) (quiet : μ → Bool) (s : State σ π κ) :
-    List (Event μ π κ) → List (Except Refusal Unit) × State σ π κ
-  | [] => ([], s)
-  | e :: rest =>
-    match check sys quiet s e with
-    | .ok () =>
-      (.ok () :: (trace sys quiet (apply sys s e) rest).1,
-        (trace sys quiet (apply sys s e) rest).2)
-    | .error why => (.error why :: (trace sys quiet s rest).1, (trace sys quiet s rest).2)
-
-/-- A replay that finishes took only steps of the protocol. -/
-theorem replayFrom_reaches [DecidableEq κ] :
-    ∀ (events : List (Event μ π κ)) (index : Nat) (s t : State σ π κ),
-      replayFrom sys quiet index s events = .ok t → Star (Step sys quiet) s t
-  | [], _, s, t, done => by
-    simp only [replayFrom, Except.ok.injEq] at done
-    exact done ▸ .refl s
-  | e :: rest, index, s, t, done => by
-    simp only [replayFrom] at done
-    split at done
-    · next accepted =>
-      exact Star.head ⟨e, check_sound accepted, rfl⟩ (replayFrom_reaches rest _ _ t done)
-    · cases done
+def trace [DecidableEq κ] (sys : System σ μ π) (quiet : μ → Bool) (s : State σ π κ) (events : List (Event μ π κ)) :
+    List (Except Refusal Unit) × State σ π κ :=
+  traceWith (check sys quiet) (apply sys) s events
 
 /-- A replay that finishes took only steps of the protocol, so every theorem
 about reachable states holds of its result. -/
 theorem replay_reaches [DecidableEq κ] {events : List (Event μ π κ)} {s t : State σ π κ}
     (done : replay sys quiet s events = .ok t) : Star (Step sys quiet) s t :=
-  replayFrom_reaches events 0 s t done
+  replayFrom_reaches (fun _ _ => check_sound) done
 
 /-- A trace takes only steps of the protocol. -/
-theorem trace_reaches [DecidableEq κ] :
-    ∀ (events : List (Event μ π κ)) (s : State σ π κ),
-      Star (Step sys quiet) s (trace sys quiet s events).2
-  | [], s => .refl s
-  | e :: rest, s => by
-    simp only [trace]
-    split
-    · next accepted => exact Star.head ⟨e, check_sound accepted, rfl⟩ (trace_reaches rest _)
-    · exact trace_reaches rest s
+theorem trace_reaches [DecidableEq κ] (events : List (Event μ π κ)) (s : State σ π κ) :
+    Star (Step sys quiet) s (trace sys quiet s events).2 :=
+  traceWith_reaches (fun _ _ => check_sound) s events
 
 end Hub.Epoch

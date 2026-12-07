@@ -1,3 +1,4 @@
+import Hub.Machine
 import Hub.Base
 import Hub.Sql.Guard
 
@@ -246,24 +247,13 @@ theorem check_complete {s : State} {e : Event} (allowed : Allowed s e) : check s
 
 /-- Replays steps from a state, recording for each whether it was accepted. A
 refused step changes nothing and the replay continues. -/
-def trace (unique : Bool) (s : State) : List Event → List (Except Refusal Unit) × State
-  | [] => ([], s)
-  | e :: rest =>
-    match check s e with
-    | .ok () =>
-      (.ok () :: (trace unique (apply unique s e) rest).1, (trace unique (apply unique s e) rest).2)
-    | .error why => (.error why :: (trace unique s rest).1, (trace unique s rest).2)
+def trace (unique : Bool) (s : State) (events : List Event) : List (Except Refusal Unit) × State :=
+  traceWith check (apply unique) s events
 
 /-- A trace takes only steps of the protocol it was run with. -/
-theorem trace_reaches (unique : Bool) :
-    ∀ (events : List Event) (s : State), Star (Step unique) s (trace unique s events).2
-  | [], s => .refl s
-  | e :: rest, s => by
-    simp only [trace]
-    split
-    · next accepted =>
-      exact Star.head ⟨e, check_sound accepted, rfl⟩ (trace_reaches unique rest _)
-    · exact trace_reaches unique rest s
+theorem trace_reaches (unique : Bool) (events : List Event) (s : State) :
+    Star (Step unique) s (trace unique s events).2 :=
+  traceWith_reaches (fun _ _ => check_sound) s events
 
 open Hub.Sql in
 /-- Every guard of the build's statements, with what backs it. -/

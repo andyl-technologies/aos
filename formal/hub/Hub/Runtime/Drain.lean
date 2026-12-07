@@ -1,3 +1,4 @@
+import Hub.Machine
 import Hub.Job
 import Hub.Sql.Guard
 
@@ -392,11 +393,6 @@ inductive Refusal where
   /-- Remove: the placement is not draining. -/
   | notDraining
   deriving DecidableEq, Repr
-
-/-- The reason attached to the first diagnostic that fails. -/
-def firstFailure (fallback : Refusal) : List (Bool × Refusal) → Refusal
-  | [] => fallback
-  | (ok, why) :: rest => if ok then firstFailure fallback rest else why
 
 /-- The reason a refused step is refused. -/
 def reason (tm : Hub.Job.Timing) (s : State π κ ω) : Event π κ ω → Refusal

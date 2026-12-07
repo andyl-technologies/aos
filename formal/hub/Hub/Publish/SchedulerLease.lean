@@ -1,6 +1,6 @@
 import Hub.Publish.Mirror
 import Hub.Publish.LeaseShape
-import Hub.Publish.Refine
+import Hub.Machine
 
 /-!
 # The mirror scheduler lease is a fenced lease

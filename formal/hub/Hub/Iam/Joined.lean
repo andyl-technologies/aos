@@ -1,4 +1,4 @@
-import Hub.Iam.Refine
+import Hub.Machine
 import Hub.Iam.IdentityUsable
 import Hub.Iam.Ending
 import Hub.Iam.Devices
@@ -87,7 +87,7 @@ machine or not at all (`refines_identity`, `refines_owners`). It changes each
 linked protocol's field by that protocol's own step followed by the ending
 steps of the cascade, each of which is an allowed step of the protocol, so
 by a run of zero or more of its steps (`refines_refresh`, ...,
-`refines_tokens`, stated with `Hub.Iam.RefinesMany`). Either way every
+`refines_tokens`, stated with `Hub.RefinesMany`). Either way every
 invariant proved of one machine's runs holds of that field along every joint
 run. The `*_inv` theorems below instantiate this.
 

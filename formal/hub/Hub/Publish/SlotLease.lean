@@ -1,6 +1,6 @@
 import Hub.Publish.Invariant
 import Hub.Publish.LeaseShape
-import Hub.Publish.Refine
+import Hub.Machine
 
 /-!
 # The pointer slot is a fenced lease

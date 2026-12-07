@@ -1,3 +1,4 @@
+import Hub.Machine
 import Hub.Control.VersionSet
 
 /-!
@@ -576,25 +577,14 @@ theorem check_complete {s : State κ ν α ι} {e : Event κ ν α ι}
 
 /-- Replays steps, recording for each whether it was accepted. A refused step
 changes nothing and the replay continues. -/
-def trace (tm : Timing) (digest : Body κ ν α → Nat) (s : State κ ν α ι) :
-    List (Event κ ν α ι) → List (Except Refusal Unit) × State κ ν α ι
-  | [] => ([], s)
-  | e :: rest =>
-    match check tm digest s e with
-    | .ok () =>
-      (.ok () :: (trace tm digest (apply tm s e) rest).1, (trace tm digest (apply tm s e) rest).2)
-    | .error why => (.error why :: (trace tm digest s rest).1, (trace tm digest s rest).2)
+def trace (tm : Timing) (digest : Body κ ν α → Nat) (s : State κ ν α ι) (events : List (Event κ ν α ι)) :
+    List (Except Refusal Unit) × State κ ν α ι :=
+  traceWith (check tm digest) (apply tm) s events
 
 /-- A trace takes only steps of the protocol. -/
-theorem trace_reaches :
-    ∀ (events : List (Event κ ν α ι)) (s : State κ ν α ι),
-      Star (Step tm digest) s (trace tm digest s events).2
-  | [], s => .refl s
-  | e :: rest, s => by
-    simp only [trace]
-    split
-    · next accepted => exact Star.head ⟨e, check_sound accepted, rfl⟩ (trace_reaches rest _)
-    · exact trace_reaches rest s
+theorem trace_reaches (events : List (Event κ ν α ι)) (s : State κ ν α ι) :
+    Star (Step tm digest) s (trace tm digest s events).2 :=
+  traceWith_reaches (fun _ _ => check_sound) s events
 
 /-- What an accepted step is answered with. -/
 inductive Answer where
@@ -634,8 +624,10 @@ theorem transcript_state :
       (transcript tm digest s events).2 = (trace tm digest s events).2
   | [], _ => rfl
   | e :: rest, s => by
-    simp only [transcript, trace]
-    split <;> simp [transcript_state rest]
+    simp only [transcript, trace, traceWith]
+    cases check tm digest s e with
+    | ok done => simpa [trace] using transcript_state rest (apply tm s e)
+    | error why => simpa [trace] using transcript_state rest s
 
 /-! ## What backs each guard -/
 

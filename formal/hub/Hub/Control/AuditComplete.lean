@@ -1,3 +1,4 @@
+import Hub.Machine
 import Hub.Control.MethodTable
 import Hub.Control.OutboxInvariant
 
@@ -240,23 +241,14 @@ theorem check_complete {s : State ω} {e : Event ω} (allowed : Allowed tm s e) 
 
 /-- Replays steps, recording for each whether it was accepted. A refused
 step changes nothing and the replay continues. -/
-def trace (tm : Outbox.Timing) (s : State ω) :
-    List (Event ω) → List (Except Refusal Unit) × State ω
-  | [] => ([], s)
-  | e :: rest =>
-    match check tm s e with
-    | .ok () => (.ok () :: (trace tm (apply s e) rest).1, (trace tm (apply s e) rest).2)
-    | .error why => (.error why :: (trace tm s rest).1, (trace tm s rest).2)
+def trace (tm : Outbox.Timing) (s : State ω) (events : List (Event ω)) :
+    List (Except Refusal Unit) × State ω :=
+  traceWith (check tm) apply s events
 
 /-- A trace takes only steps of the protocol. -/
-theorem trace_reaches :
-    ∀ (events : List (Event ω)) (s : State ω), Star (Step tm) s (trace tm s events).2
-  | [], s => .refl s
-  | e :: rest, s => by
-    simp only [trace]
-    split
-    · next accepted => exact Star.head ⟨e, check_sound accepted, rfl⟩ (trace_reaches rest _)
-    · exact trace_reaches rest s
+theorem trace_reaches (events : List (Event ω)) (s : State ω) :
+    Star (Step tm) s (trace tm s events).2 :=
+  traceWith_reaches (fun _ _ => check_sound) s events
 
 /-! ## The invariant -/
 

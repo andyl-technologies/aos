@@ -202,12 +202,12 @@ theorem check_iff {tm : Timing} {s : State} {e : Event} :
 
 /-- Replays steps from a state; a refused step changes nothing. -/
 def run (tm : Timing) (s : State) (events : List Event) : List (Option Refusal) × State :=
-  Hub.Iam.replay (check tm) (apply tm) s events
+  Hub.replay (check tm) (apply tm) s events
 
 /-- A replay takes only steps of the protocol. -/
 theorem run_reaches (tm : Timing) (s : State) (events : List Event) :
     Star (Step tm) s (run tm s events).2 :=
-  Hub.Iam.replay_reaches (fun _ _ => check_iff.mp) s events
+  Hub.replay_reaches (fun _ _ => check_iff.mp) s events
 
 /-! ## The invariant -/
 

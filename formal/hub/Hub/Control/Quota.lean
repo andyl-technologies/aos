@@ -1,3 +1,4 @@
+import Hub.Machine
 import Hub.Base
 import Hub.Sql.Guard
 
@@ -237,23 +238,14 @@ theorem check_complete {s : State κ} {e : Event κ} (allowed : Allowed caps s e
 
 /-- Replays steps, recording for each whether it was accepted. A refused step
 changes nothing and the replay continues. -/
-def trace (caps : κ → Option Nat) (s : State κ) :
-    List (Event κ) → List (Except Refusal Unit) × State κ
-  | [] => ([], s)
-  | e :: rest =>
-    match check caps s e with
-    | .ok () => (.ok () :: (trace caps (apply s e) rest).1, (trace caps (apply s e) rest).2)
-    | .error why => (.error why :: (trace caps s rest).1, (trace caps s rest).2)
+def trace (caps : κ → Option Nat) (s : State κ) (events : List (Event κ)) :
+    List (Except Refusal Unit) × State κ :=
+  traceWith (check caps) apply s events
 
 /-- A trace takes only steps of the protocol. -/
-theorem trace_reaches :
-    ∀ (events : List (Event κ)) (s : State κ), Star (Step caps) s (trace caps s events).2
-  | [], s => .refl s
-  | e :: rest, s => by
-    simp only [trace]
-    split
-    · next accepted => exact Star.head ⟨e, check_sound accepted, rfl⟩ (trace_reaches rest _)
-    · exact trace_reaches rest s
+theorem trace_reaches (events : List (Event κ)) (s : State κ) :
+    Star (Step caps) s (trace caps s events).2 :=
+  traceWith_reaches (fun _ _ => check_sound) s events
 
 /-! ## What backs each guard -/
 

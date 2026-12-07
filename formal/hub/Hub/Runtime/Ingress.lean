@@ -348,7 +348,7 @@ def reason [DecidableEq ι] (cfg : Config ι) (s : State ι) : Event ι → Refu
     match a.envelope with
     | none => .missing
     | some e =>
-      Hub.Iam.firstFailure
+      Hub.firstFailure
         (match Hub.Iam.Nonce.reason cfg.timing.nonce s.nonces (admitNonce clock e) with
           | .clockOutOfBounds => .clockOutOfBounds
           | _ => .replayed)
@@ -375,12 +375,12 @@ theorem check_iff [DecidableEq ι] {cfg : Config ι} {s : State ι} {e : Event �
 /-- Replays steps from a state; a refused step changes nothing. -/
 def run [DecidableEq ι] (cfg : Config ι) (s : State ι) (events : List (Event ι)) :
     List (Option Refusal) × State ι :=
-  Hub.Iam.replay (check cfg) (apply cfg) s events
+  Hub.replay (check cfg) (apply cfg) s events
 
 /-- A replay takes only steps of the protocol. -/
 theorem run_reaches [DecidableEq ι] (cfg : Config ι) (s : State ι) (events : List (Event ι)) :
     Star (Step cfg) s (run cfg s events).2 :=
-  Hub.Iam.replay_reaches (fun _ _ => check_iff.mp) s events
+  Hub.replay_reaches (fun _ _ => check_iff.mp) s events
 
 /-! ## What an envelope authorizes -/
 

@@ -1,3 +1,4 @@
+import Hub.Machine
 import Hub.Clock
 
 /-!
@@ -30,7 +31,7 @@ design and what backs each guard; this module is its definition.
   current holder's.
 * `check_sound`, `check_complete`: the decision accepts exactly the allowed
   steps.
-* `replayFrom_reaches`, `replay_reaches`, `trace_reaches`: a replay takes
+* `replay_reaches`, `trace_reaches`: a replay takes
   only steps of the protocol.
 -/
 
@@ -280,61 +281,28 @@ theorem check_complete [DecidableEq τ] {s : State α τ ρ} {e : Event α τ ρ
     check s e = .ok () := by
   simp [check, allowed]
 
-/-- Replays steps from a state, stopping at the first refusal with its
-position and reason. -/
-def replayFrom [DecidableEq α] [DecidableEq τ] (tm : Timing) (index : Nat) (s : State α τ ρ) :
-    List (Event α τ ρ) → Except (Nat × Refusal) (State α τ ρ)
-  | [] => .ok s
-  | e :: rest =>
-    match check s e with
-    | .ok () => replayFrom tm (index + 1) (apply tm s e) rest
-    | .error why => .error (index, why)
-
 /-- Replays steps from a state, stopping at the first refusal. -/
 def replay [DecidableEq α] [DecidableEq τ] (tm : Timing) (s : State α τ ρ)
     (events : List (Event α τ ρ)) :
     Except (Nat × Refusal) (State α τ ρ) :=
-  replayFrom tm 0 s events
+  replayFrom check (apply tm) 0 s events
 
 /-- Replays steps from a state, recording for each whether it was accepted. A
 refused step changes nothing and the replay continues. -/
-def trace [DecidableEq α] [DecidableEq τ] (tm : Timing) (s : State α τ ρ) :
-    List (Event α τ ρ) → List (Except Refusal Unit) × State α τ ρ
-  | [] => ([], s)
-  | e :: rest =>
-    match check s e with
-    | .ok () => (.ok () :: (trace tm (apply tm s e) rest).1, (trace tm (apply tm s e) rest).2)
-    | .error why => (.error why :: (trace tm s rest).1, (trace tm s rest).2)
-
-/-- A replay that finishes took only steps of the protocol. -/
-theorem replayFrom_reaches [DecidableEq α] [DecidableEq τ] :
-    ∀ (events : List (Event α τ ρ)) (index : Nat) (s t : State α τ ρ),
-      replayFrom tm index s events = .ok t → Star (Step tm) s t
-  | [], _, s, t, done => by
-    simp only [replayFrom, Except.ok.injEq] at done
-    exact done ▸ .refl s
-  | e :: rest, index, s, t, done => by
-    simp only [replayFrom] at done
-    split at done
-    · next accepted =>
-      exact Star.head ⟨e, check_sound accepted, rfl⟩ (replayFrom_reaches rest _ _ t done)
-    · cases done
+def trace [DecidableEq α] [DecidableEq τ] (tm : Timing) (s : State α τ ρ) (events : List (Event α τ ρ)) :
+    List (Except Refusal Unit) × State α τ ρ :=
+  traceWith check (apply tm) s events
 
 /-- A replay that finishes took only steps of the protocol, so every theorem
 about reachable states holds of its result. -/
 theorem replay_reaches [DecidableEq α] [DecidableEq τ] {events : List (Event α τ ρ)}
     {s t : State α τ ρ}
     (done : replay tm s events = .ok t) : Star (Step tm) s t :=
-  replayFrom_reaches events 0 s t done
+  replayFrom_reaches (fun _ _ => check_sound) done
 
 /-- A trace takes only steps of the protocol. -/
-theorem trace_reaches [DecidableEq α] [DecidableEq τ] :
-    ∀ (events : List (Event α τ ρ)) (s : State α τ ρ), Star (Step tm) s (trace tm s events).2
-  | [], s => .refl s
-  | e :: rest, s => by
-    simp only [trace]
-    split
-    · next accepted => exact Star.head ⟨e, check_sound accepted, rfl⟩ (trace_reaches rest _)
-    · exact trace_reaches rest s
+theorem trace_reaches [DecidableEq α] [DecidableEq τ] (events : List (Event α τ ρ)) (s : State α τ ρ) :
+    Star (Step tm) s (trace tm s events).2 :=
+  traceWith_reaches (fun _ _ => check_sound) s events
 
 end Hub.Lease

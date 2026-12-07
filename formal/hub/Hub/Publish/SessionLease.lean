@@ -1,6 +1,6 @@
 import Hub.Publish.Manifest
 import Hub.Publish.LeaseShape
-import Hub.Publish.Refine
+import Hub.Machine
 
 /-!
 # The manifest session is a fenced lease

@@ -1,6 +1,6 @@
 import Hub.Effect
 import Hub.Publish.Mirror
-import Hub.Publish.Refine
+import Hub.Machine
 
 /-!
 # A mirror import's store writes are guarded effects

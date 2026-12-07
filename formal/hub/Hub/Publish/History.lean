@@ -1,5 +1,5 @@
 import Hub.Publish.Release
-import Hub.Publish.Refine
+import Hub.Machine
 
 /-!
 # Release chain history: what is stored and what may be pruned

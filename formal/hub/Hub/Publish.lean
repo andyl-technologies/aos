@@ -1,5 +1,4 @@
-import Hub.Publish.Run
-import Hub.Publish.Refine
+import Hub.Machine
 import Hub.Publish.Authority
 import Hub.Publish.Manifest
 import Hub.Publish.Publication
@@ -65,7 +64,6 @@ upgraded.
 
 ## One row at a time
 
-* `Hub.Publish.Run`: replay helpers shared by the area.
 * `Hub.Publish.Authority`: the surface write authority row, store floors, and
   write tickets.
 * `Hub.Publish.Manifest`: the manifest session of one publication.
@@ -82,7 +80,6 @@ upgraded.
 
 ## The patterns the rows instantiate
 
-* `Hub.Publish.Refine`: what a simulation is.
 * `Hub.Publish.LeaseShape`, `SlotLease`, `SessionLease`, `SchedulerLease`:
   the pointer slot, the manifest session epoch, and the mirror scheduler
   epoch are fenced leases (`Hub.Lease`).

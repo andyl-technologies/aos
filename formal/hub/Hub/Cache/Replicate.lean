@@ -1,3 +1,4 @@
+import Hub.Machine
 import Hub.Cache.Check
 import Hub.Sql.Guard
 
@@ -100,7 +101,7 @@ its closure, and keeping marks across a tombstone.
 ## Theorems
 
 * `check_sound`, `check_complete`: the executable check decides the guard.
-* `replayFrom_reaches`, `replay_reaches`, `trace_reaches`: a replay takes
+* `replay_reaches`, `trace_reaches`: a replay takes
   only steps of the protocol.
 * `guards_backed`: every listed guard is backed.
 -/
@@ -335,62 +336,26 @@ theorem check_complete {s : State} {e : Event} (ok : allowed rules w tm s e = tr
     check rules w tm s e = .ok () := by
   simp [check, ok]
 
-/-- Replays steps from a state, stopping at the first refusal with its
-position and reason. -/
-def replayFrom (rules : Rules) (w : World) (tm : Timing) (index : Nat) (s : State) :
-    List Event → Except (Nat × Refusal) State
-  | [] => .ok s
-  | e :: rest =>
-    match check rules w tm s e with
-    | .ok () => replayFrom rules w tm (index + 1) (apply rules w tm s e) rest
-    | .error why => .error (index, why)
-
 /-- Replays steps from a state, stopping at the first refusal. -/
 def replay (rules : Rules) (w : World) (tm : Timing) (s : State) (events : List Event) :
     Except (Nat × Refusal) State :=
-  replayFrom rules w tm 0 s events
+  replayFrom (check rules w tm) (apply rules w tm) 0 s events
 
 /-- Replays steps from a state, recording for each whether it was accepted. A
 refused step changes nothing and the replay continues. -/
-def trace (rules : Rules) (w : World) (tm : Timing) (s : State) :
-    List Event → List (Except Refusal Unit) × State
-  | [] => ([], s)
-  | e :: rest =>
-    match check rules w tm s e with
-    | .ok () =>
-      (.ok () :: (trace rules w tm (apply rules w tm s e) rest).1,
-        (trace rules w tm (apply rules w tm s e) rest).2)
-    | .error why => (.error why :: (trace rules w tm s rest).1, (trace rules w tm s rest).2)
-
-/-- A replay that finishes took only steps of the protocol. -/
-theorem replayFrom_reaches :
-    ∀ (events : List Event) (index : Nat) (s t : State),
-      replayFrom rules w tm index s events = .ok t → Star (StepUnder rules w tm) s t
-  | [], _, s, t, done => by
-    simp only [replayFrom, Except.ok.injEq] at done
-    exact done ▸ .refl s
-  | e :: rest, index, s, t, done => by
-    simp only [replayFrom] at done
-    split at done
-    · next accepted =>
-      exact Star.head ⟨e, check_sound accepted, rfl⟩ (replayFrom_reaches rest _ _ t done)
-    · cases done
+def trace (rules : Rules) (w : World) (tm : Timing) (s : State) (events : List Event) :
+    List (Except Refusal Unit) × State :=
+  traceWith (check rules w tm) (apply rules w tm) s events
 
 /-- A replay that finishes took only steps of the protocol. -/
 theorem replay_reaches {events : List Event} {s t : State}
     (done : replay rules w tm s events = .ok t) : Star (StepUnder rules w tm) s t :=
-  replayFrom_reaches events 0 s t done
+  replayFrom_reaches (fun _ _ => check_sound) done
 
 /-- A trace takes only steps of the protocol. -/
-theorem trace_reaches :
-    ∀ (events : List Event) (s : State),
-      Star (StepUnder rules w tm) s (trace rules w tm s events).2
-  | [], s => .refl s
-  | e :: rest, s => by
-    simp only [trace]
-    split
-    · next accepted => exact Star.head ⟨e, check_sound accepted, rfl⟩ (trace_reaches rest _)
-    · exact trace_reaches rest s
+theorem trace_reaches (events : List Event) (s : State) :
+    Star (StepUnder rules w tm) s (trace rules w tm s events).2 :=
+  traceWith_reaches (fun _ _ => check_sound) s events
 
 /-! ## What backs each guard -/
 

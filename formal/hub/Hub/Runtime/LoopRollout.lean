@@ -499,12 +499,12 @@ def applyUnder (rules : Rules) (tm : Timing) (dp : Deploy ω β σ ν) (s : Stat
 nothing. -/
 def run (rules : Rules) (tm : Timing) (dp : Deploy ω β σ ν) (s : State ι ω ρ β σ ν)
     (events : List (Hub.Job.Event ι ω ρ β)) : List (Option Loops.Refusal) × State ι ω ρ β σ ν :=
-  Hub.Iam.replay (check tm) (applyUnder rules tm dp) s events
+  Hub.replay (check tm) (applyUnder rules tm dp) s events
 
 /-- A replay under the specified rules takes only steps of the protocol. -/
 theorem run_reaches (s : State ι ω ρ β σ ν) (events : List (Hub.Job.Event ι ω ρ β)) :
     Star (Step tm dp) s (run .specified tm dp s events).2 :=
-  Hub.Iam.replay_reaches (fun _ _ => check_iff.mp) s events
+  Hub.replay_reaches (fun _ _ => check_iff.mp) s events
 
 end Steps
 

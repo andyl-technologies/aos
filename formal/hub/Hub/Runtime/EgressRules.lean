@@ -85,7 +85,7 @@ def checkUnder (_rules : Rules) (tm : Timing) (s : State) (e : Event) : Except R
 nothing. -/
 def runUnder (rules : Rules) (tm : Timing) (s : State) (events : List Event) :
     List (Option Refusal) × State :=
-  Hub.Iam.replay (checkUnder rules tm) (applyUnder rules tm) s events
+  Hub.replay (checkUnder rules tm) (applyUnder rules tm) s events
 
 /-- With the rule kept, a step does what the specification says. -/
 theorem specified_apply (tm : Timing) (s : State) (e : Event) :
