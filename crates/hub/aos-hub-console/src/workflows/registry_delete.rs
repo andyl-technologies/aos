@@ -12,8 +12,10 @@ use leptos::ev::SubmitEvent;
 use leptos::prelude::*;
 
 use crate::app::navigate;
-use crate::components::{InlineError, ReviewedPlanCard, StatusBadge};
-use crate::mutation::{idempotency_key, spawn_workflow_task as spawn_local, PendingPlan};
+use crate::components::{CopyButton, InlineError, ReviewedPlanCard, StatusBadge};
+use crate::mutation::{
+    idempotency_key, spawn_workflow_task as spawn_local, watch_draft, PendingPlan,
+};
 use crate::registry_deletion::{
     blocker_rows, deletion_progress, placement_state_label, verdict_label, DeletionProgress,
 };
@@ -27,6 +29,7 @@ const POLL_INTERVAL: Duration = Duration::from_secs(2);
 pub(super) fn RegistryDelete(
     client: ApiClient,
     stable_id: String,
+    #[prop(optional)] slug: Option<String>,
     resource_version: String,
     return_path: String,
 ) -> impl IntoView {
@@ -36,25 +39,40 @@ pub(super) fn RegistryDelete(
     let progress = RwSignal::new(None::<(aos_hub_api::OperationDetail, DeletionProgress)>);
     let error = RwSignal::new(None::<String>);
     let busy = RwSignal::new(false);
-    let confirmation_target = stable_id.clone();
+    let draft_epoch = watch_draft(
+        move || {
+            let _ = confirmation.get();
+        },
+        pending,
+        error,
+    );
+    let human_target = slug
+        .filter(|value| !value.trim().is_empty())
+        .unwrap_or_else(|| stable_id.clone());
+    let confirmation_slug = human_target.clone();
+    let confirmation_stable = stable_id.clone();
 
     let plan_client = client.clone();
-    let required = stable_id.clone();
+    let required_stable = stable_id.clone();
+    let required_slug = human_target.clone();
     let on_plan = move |event: SubmitEvent| {
         event.prevent_default();
-        if confirmation.get_untracked() != required {
-            error.set(Some(
-                "Type the exact registry stable ID to continue".to_string(),
-            ));
+        let typed = confirmation.get_untracked();
+        let typed = typed.trim();
+        if typed != required_slug && typed != required_stable {
+            error.set(Some(format!(
+                "Type '{required_slug}' (or '{required_stable}') to continue"
+            )));
             return;
         }
         let client = plan_client.clone();
         let idempotency_key = idempotency_key("registry-delete");
         let request = aos_hub_api::PlanDeleteTopologyResourceRequest {
-            stable_id: required.clone(),
+            stable_id: required_stable.clone(),
             expected_resource_version: Some(resource_version.clone()),
             idempotency_key: idempotency_key.clone(),
         };
+        let planned_epoch = draft_epoch.get_untracked();
         busy.set(true);
         error.set(None);
         progress.set(None);
@@ -66,18 +84,20 @@ pub(super) fn RegistryDelete(
                 )
                 .await
                 .map_err(|failure| failure.to_string());
-            match result {
-                Ok(response) => {
-                    readiness.set(response.readiness);
-                    let plan = aos_hub_api::TopologyPlanResponse {
-                        plan: response.plan,
-                    };
-                    match PendingPlan::from_response(plan, idempotency_key) {
-                        Ok(reviewed) => pending.set(Some(reviewed)),
-                        Err(detail) => error.set(Some(detail)),
+            if draft_epoch.get_untracked() == planned_epoch {
+                match result {
+                    Ok(response) => {
+                        readiness.set(response.readiness);
+                        let plan = aos_hub_api::TopologyPlanResponse {
+                            plan: response.plan,
+                        };
+                        match PendingPlan::from_response(plan, idempotency_key) {
+                            Ok(reviewed) => pending.set(Some(reviewed)),
+                            Err(detail) => error.set(Some(detail)),
+                        }
                     }
+                    Err(detail) => error.set(Some(detail)),
                 }
-                Err(detail) => error.set(Some(detail)),
             }
             busy.set(false);
         });
@@ -120,13 +140,29 @@ pub(super) fn RegistryDelete(
             <p class="section-kicker">"Destructive operation"</p>
             <h2>"Delete registry"</h2>
             <p>"The review lists exactly what blocks deletion, or the steps the deletion operation performs itself: abandoning never-applied GC plans, fencing registry writes, and collecting a fresh provider inventory of every placement. An empty registry is deleted by one apply."</p>
+            <div class="resource-identity">
+                <div><span>"Registry"</span><strong>{human_target.clone()}</strong></div>
+                <div class="copy-row">
+                    <span>"Stable ID"</span>
+                    <code>{stable_id.clone()}</code>
+                    <CopyButton value=stable_id label="Copy ID" aria_label="Copy registry stable ID"/>
+                </div>
+            </div>
             <form class="editor-form" on:submit=on_plan>
                 <label class="full-field">
-                    <span>"Type "<code>{stable_id}</code>" to continue"</span>
+                    <span>"Type "<code>{human_target}</code>" to continue"</span>
                     <input autocomplete="off" prop:value=move || confirmation.get() on:input=move |event| confirmation.set(event_target_value(&event))/>
                 </label>
                 <div class="form-actions">
-                    <button class="danger-button" type="submit" disabled=move || busy.get() || confirmation.get() != confirmation_target>"Review deletion"</button>
+                    <button
+                        class="danger-button"
+                        type="submit"
+                        disabled=move || {
+                            let typed = confirmation.get();
+                            let typed = typed.trim();
+                            busy.get() || (typed != confirmation_slug && typed != confirmation_stable)
+                        }
+                    >"Review deletion"</button>
                 </div>
             </form>
             {move || error.get().map(|detail| view! { <InlineError detail=detail/> })}

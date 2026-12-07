@@ -895,9 +895,15 @@ pub async fn finish_assertion(
         );
     }
 
-    // 7. Advance the counter + stamp last_used.
-    db.update_credential_sign_count(credential.id, asserted)
-        .await?;
+    // 7. Atomically advance the counter via CAS + stamp last_used.
+    if !db
+        .update_credential_sign_count(credential.id, asserted)
+        .await?
+    {
+        bail!(
+            "signature counter regressed or raced ({asserted} against stored); possible cloned authenticator"
+        );
+    }
     db.touch_credential(credential.id).await?;
 
     Ok(credential.user_id)

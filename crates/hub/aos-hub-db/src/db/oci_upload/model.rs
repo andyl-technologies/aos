@@ -30,7 +30,13 @@ pub struct OciUploadRecord {
     pub maximum_size: u64,
     /// Contiguous accepted byte count.
     pub uploaded_size: u64,
-    /// Placement that owns every immutable staging chunk, once bytes exist.
+    /// Independently authenticated storage-local source SHA-256 for direct uploads.
+    pub authenticated_source_sha256: Option<Sha256Digest>,
+    /// Independently counted storage-local source bytes, separate from streamed progress.
+    pub authenticated_source_bytes: Option<u64>,
+    /// Placement reserved for every immutable staging chunk.
+    ///
+    /// Hybrid manifest admission freezes this address before the Worker writes.
     pub staging_placement_id: Option<i64>,
     /// Frozen placement revision used to write every staging chunk.
     pub staging_placement_resource_version: Option<i64>,
@@ -93,7 +99,7 @@ pub struct BeginOciUpload {
     pub expires_at: i64,
 }
 
-/// One immutable staged PATCH body.
+/// One immutable PATCH body or reserved Hybrid manifest staging identity.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OciUploadChunkRecord {
     /// Upload-local zero-based chunk ordinal.
@@ -172,6 +178,25 @@ pub struct ClaimOciUpload {
     /// Positive current Unix time.
     pub now: i64,
     /// Durable completion lease expiry.
+    pub lease_expires_at: i64,
+}
+
+/// Parameters for renewing an active OCI upload completion claim.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RenewOciUploadCompletionLease {
+    /// Upload id.
+    pub upload_id: String,
+    /// Required writer owner.
+    pub writer_id: String,
+    /// Required token owner.
+    pub token_id: String,
+    /// Expected current upload version acting as the completion claim fence.
+    pub expected_resource_version: i64,
+    /// Frozen final digest being materialized.
+    pub digest: Sha256Digest,
+    /// Positive current Unix time.
+    pub now: i64,
+    /// Proposed new durable completion lease expiry.
     pub lease_expires_at: i64,
 }
 
@@ -266,6 +291,11 @@ pub(super) fn row_to_oci_upload(row: &Row) -> Result<OciUploadRecord> {
         expected_size: row.get::<Option<i64>>(8)?.map(parse_size).transpose()?,
         maximum_size: parse_size(row.get(9)?)?,
         uploaded_size,
+        authenticated_source_sha256: row
+            .get::<Option<String>>(38)?
+            .map(|value| parse_digest(format!("sha256:{value}")))
+            .transpose()?,
+        authenticated_source_bytes: row.get::<Option<i64>>(39)?.map(parse_size).transpose()?,
         staging_placement_id: row.get(11)?,
         staging_placement_resource_version: row.get(12)?,
         staging_binding_id: row.get(13)?,

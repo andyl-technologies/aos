@@ -174,7 +174,10 @@ Organization resource inventories keep creation separate from browsing:
 `endpoints/new`, and `gateways/new` open focused reviewed-
 creation workflows below the same organization root. The inventory pages link
 to those routes and do not mix full create forms into the resource list.
-Deployment-wide domain, network-policy, delivery-endpoint, and
+A guided **Registry & Frontend Setup Wizard** walks through creating a registry,
+attaching storage/placement, and configuring a delivery destination in one
+reviewed sequence while still enforcing immutable `plan`/`apply` review at each
+step. Deployment-wide domain, network-policy, delivery-endpoint, and
 storage-gateway inventories use the same pattern below `/-/instance`, with a
 `new` route below each collection. A create action is shown only when the live
 scope grants the API permission required by that resource; organization
@@ -222,25 +225,28 @@ its Hub bearer to a direct storage URL.
 
 ### Members and invitations
 
-The organization's **Members** page includes member and invitation inventory.
-**Invite a member** creates a reviewed pending invitation and shows its
-acceptance link after apply; it does not pre-create an account or
-membership. Deliver that link only to the intended email. The invitee signs in
-as the exact matching address. The first visit exchanges the URL credential
-for a short-lived, HttpOnly browser handoff and redirects to a clean URL before
-showing navigation or login. Password, magic-link, passkey, and SSO login all
-return to that clean acceptance page. The invitee reviews and accepts it; the
-Hub then consumes the invitation and creates the membership atomically. Member
-managers can cancel a pending invitation from the same page. Accepted,
-cancelled, and expired invitations remain visible as history.
+The organization's **Members** page displays the paginated direct-membership
+list (`IdentityService/ListMemberships`) alongside the invitation inventory.
+**Invite a member** creates a reviewed pending invitation and displays its
+full acceptance URL with a one-click copy button after apply; it does not
+pre-create an account or membership. Deliver that link only to the intended
+email. The invitee signs in as the exact matching address. The first visit
+exchanges the URL credential for a short-lived, HttpOnly browser handoff and
+redirects to a clean URL before showing navigation or login. Password,
+magic-link, passkey, and SSO login all return to that clean acceptance page.
+The invitee reviews and accepts it; the Hub then consumes the invitation and
+creates the membership atomically. Member managers can cancel a pending
+invitation from the same page. Accepted, cancelled, and expired invitations
+remain visible as history.
 
 ### Single sign-on
 
 The organization **SSO** page manages one OIDC identity provider and its email
 domains. Provider reads are redacted to a “client secret configured” state.
 Saving or removing a provider first shows an immutable effects review and then
-applies the exact reviewed revision. A blank client-secret field preserves the
-current credential; the explicit clear checkbox removes it.
+applies the exact reviewed revision. Leaving the client-secret field blank
+preserves the current credential; checking the explicit **Clear client secret**
+checkbox removes it to configure a public PKCE client.
 
 Claiming a domain returns the TXT value to publish. **Verify DNS** also uses a
 reviewed plan and performs the DNS lookup in the Hub; it cannot mark a domain
@@ -264,21 +270,23 @@ A public cache also exposes its object list at `/<cache>/-/api/objects`.
 
 ## Use the simple JSON views
 
-Public-only, read-only JSON views are available alongside the browse pages:
+Read-only JSON views are available alongside the browse pages under canonical
+`/{org}/{registry}/-/api/v1/` (and `/-/api/`) paths:
 
 ```text
-/<flat-slug>/-/api/registry
-/<flat-slug>/-/api/packages
-/<flat-slug>/-/api/packages/<name>
-/<flat-slug>/-/api/channels
-/<flat-slug>/-/api/releases
+/<org>/<registry>/-/api/v1/registry
+/<org>/<registry>/-/api/v1/packages
+/<org>/<registry>/-/api/v1/packages/<name>
+/<org>/<registry>/-/api/v1/packages/<name>/options
+/<org>/<registry>/-/api/v1/channels
+/<org>/<registry>/-/api/v1/releases
 ```
 
-These routes never use a browser session or bearer token to reveal non-public
-data. The convenience router currently accepts single-segment slugs; use the
-unary API for canonical organization/registry paths such as `acme/cdn`. Use
-these routes for small read integrations and the [HTTP API](api.md) for
-authenticated visibility, writes, or stable service methods.
+Documentation, ability-graph, and option endpoints accept a Hub bearer token
+for private registries (browser session cookies do not authenticate `/-/api/`
+routes); the summary routes (`registry`, `packages`, `channels`, `releases`)
+remain public-only. Use the [Connect HTTP API](api.md) for full authenticated
+visibility, writes, and typed service methods.
 
 ## Authentication behavior
 

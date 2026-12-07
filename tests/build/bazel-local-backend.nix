@@ -10,18 +10,21 @@
     (import ../.. {
       inherit system crossSystem;
       sharedBazelCacheDir = "/aos-build-cache/bazel";
-    }).pkgs;
+    })
+    .pkgs;
   remoteCachePkgs =
     (import ../.. {
       inherit system crossSystem;
       sharedBazelRemoteSocket = "/tmp/aos-bazel-remote-cache.sock";
-    }).pkgs;
+    })
+    .pkgs;
   remoteExecPkgs =
     (import ../.. {
       inherit system crossSystem;
       sharedBazelRemoteSocket = "/tmp/aos-bazel-remote-exec.sock";
       sharedBazelRemoteExec = true;
-    }).pkgs;
+    })
+    .pkgs;
 
   emptyDeps = pkgs.runCommand "bazel-local-backend-empty-deps" {} ''
     mkdir -p "$out/repository_cache"

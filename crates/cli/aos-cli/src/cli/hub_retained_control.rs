@@ -572,6 +572,21 @@ pub enum HubInvitationCancelCmd {
 /// Organization membership queries and reviewed mutations.
 #[derive(Subcommand)]
 pub enum HubOrgMemberCmd {
+    /// List direct membership grants at one authorization scope.
+    List {
+        /// Hub connection and authentication.
+        #[command(flatten)]
+        access: HubAccessArgs,
+        /// Canonical instance, organization, or registry scope.
+        #[arg(long)]
+        scope: String,
+        /// Optional principal kind filter (`user` or `service_account`).
+        #[arg(long, value_parser = ["user", "service_account"])]
+        principal_kind: Option<String>,
+        /// Result pagination.
+        #[command(flatten)]
+        pagination: HubPaginationArgs,
+    },
     /// Show one direct membership grant.
     Show {
         /// Hub connection and authentication.

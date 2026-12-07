@@ -9,7 +9,7 @@ use leptos::ev::SubmitEvent;
 use leptos::prelude::*;
 
 use crate::components::{HelpTooltip, InlineError, ReviewedPlanCard, StatusBadge};
-use crate::mutation::{idempotency_key, PendingPlan};
+use crate::mutation::{idempotency_key, watch_draft, PendingPlan};
 use crate::route::{ConsoleRoute, ConsoleScope};
 use crate::transport::ApiClient;
 
@@ -194,6 +194,24 @@ fn BindingCreate(client: ApiClient, owner_scope_key: String, return_path: String
     let pending = RwSignal::new(None::<PendingPlan>);
     let error = RwSignal::new(None::<String>);
     let busy = RwSignal::new(false);
+    let draft_epoch = watch_draft(
+        move || {
+            let _ = stable_id.get();
+            let _ = name.get();
+            let _ = kind.get();
+            let _ = root.get();
+            let _ = bucket.get();
+            let _ = prefix.get();
+            let _ = endpoint_scheme.get();
+            let _ = endpoint_host.get();
+            let _ = endpoint_port.get();
+            let _ = region.get();
+            let _ = access.get();
+            let _ = deployment_binding.get();
+        },
+        pending,
+        error,
+    );
 
     let plan_client = client.clone();
     let plan_scope = owner_scope_key;
@@ -230,6 +248,7 @@ fn BindingCreate(client: ApiClient, owner_scope_key: String, return_path: String
             idempotency_key: idempotency_key.clone(),
             update_mask: vec!["spec".to_string()],
         };
+        let planned_epoch = draft_epoch.get_untracked();
         busy.set(true);
         error.set(None);
         spawn_local(async move {
@@ -241,20 +260,24 @@ fn BindingCreate(client: ApiClient, owner_scope_key: String, return_path: String
                 .await
                 .map_err(|failure| failure.to_string())
                 .and_then(|response| PendingPlan::from_response(response, idempotency_key));
-            match result {
-                Ok(reviewed) => pending.set(Some(reviewed)),
-                Err(detail) => error.set(Some(detail)),
+            if draft_epoch.get_untracked() == planned_epoch {
+                match result {
+                    Ok(reviewed) => pending.set(Some(reviewed)),
+                    Err(detail) => error.set(Some(detail)),
+                }
             }
             busy.set(false);
         });
     };
 
     let apply_client = client;
+    let apply_return_path = return_path.clone();
     let on_apply = Callback::new(move |()| {
         let Some(reviewed) = pending.get_untracked() else {
             return;
         };
         let client = apply_client.clone();
+        let destination = apply_return_path.clone();
         busy.set(true);
         spawn_local(async move {
             match client
@@ -264,7 +287,7 @@ fn BindingCreate(client: ApiClient, owner_scope_key: String, return_path: String
                 )
                 .await
             {
-                Ok(_) => reload(),
+                Ok(_) => crate::app::navigate(&destination),
                 Err(failure) => error.set(Some(failure.to_string())),
             }
             busy.set(false);
@@ -459,6 +482,16 @@ fn StorageCredentialEditor(client: ApiClient, binding: aos_hub_api::Binding) -> 
     let pending = RwSignal::new(None::<(PendingPlan, bool)>);
     let error = RwSignal::new(None::<String>);
     let busy = RwSignal::new(false);
+    let draft_epoch = watch_draft(
+        move || {
+            let _ = purpose.get();
+            let _ = secret_ref.get();
+            let _ = fingerprint.get();
+            let _ = generation.get();
+        },
+        pending,
+        error,
+    );
     let plan_client = client.clone();
     let binding_id = binding.stable_id;
     let version = binding.resource_version;
@@ -490,6 +523,7 @@ fn StorageCredentialEditor(client: ApiClient, binding: aos_hub_api::Binding) -> 
         } else {
             aos_hub_api::BINDING_SERVICE_PLAN_ROTATE_BINDING_CREDENTIAL_PATH
         };
+        let planned_epoch = draft_epoch.get_untracked();
         busy.set(true);
         error.set(None);
         spawn_local(async move {
@@ -498,9 +532,11 @@ fn StorageCredentialEditor(client: ApiClient, binding: aos_hub_api::Binding) -> 
                 .await
                 .map_err(|failure| failure.to_string())
                 .and_then(|response| PendingPlan::from_response(response, idempotency_key));
-            match result {
-                Ok(reviewed) => pending.set(Some((reviewed, current_generation > 0))),
-                Err(detail) => error.set(Some(detail)),
+            if draft_epoch.get_untracked() == planned_epoch {
+                match result {
+                    Ok(reviewed) => pending.set(Some((reviewed, current_generation > 0))),
+                    Err(detail) => error.set(Some(detail)),
+                }
             }
             busy.set(false);
         });
@@ -556,6 +592,15 @@ fn StorageCredentialValidation(client: ApiClient, binding: aos_hub_api::Binding)
     let pending = RwSignal::new(None::<PendingPlan>);
     let error = RwSignal::new(None::<String>);
     let busy = RwSignal::new(false);
+    let draft_epoch = watch_draft(
+        move || {
+            let _ = purpose.get();
+            let _ = generation.get();
+            let _ = credential_version.get();
+        },
+        pending,
+        error,
+    );
     let binding_id = binding.stable_id;
     let plan_client = client.clone();
 
@@ -579,6 +624,7 @@ fn StorageCredentialValidation(client: ApiClient, binding: aos_hub_api::Binding)
             expected_resource_version: credential_version.get_untracked().trim().to_string(),
             idempotency_key: idempotency_key.clone(),
         };
+        let planned_epoch = draft_epoch.get_untracked();
         busy.set(true);
         error.set(None);
         spawn_local(async move {
@@ -590,9 +636,11 @@ fn StorageCredentialValidation(client: ApiClient, binding: aos_hub_api::Binding)
                 .await
                 .map_err(|failure| failure.to_string())
                 .and_then(|response| PendingPlan::from_response(response, idempotency_key));
-            match result {
-                Ok(reviewed) => pending.set(Some(reviewed)),
-                Err(detail) => error.set(Some(detail)),
+            if draft_epoch.get_untracked() == planned_epoch {
+                match result {
+                    Ok(reviewed) => pending.set(Some(reviewed)),
+                    Err(detail) => error.set(Some(detail)),
+                }
             }
             busy.set(false);
         });
@@ -641,6 +689,13 @@ fn StorageGrantEditor(
     let pending = RwSignal::new(None::<PendingPlan>);
     let error = RwSignal::new(None::<String>);
     let busy = RwSignal::new(false);
+    let draft_epoch = watch_draft(
+        move || {
+            let _ = consumer_scope.get();
+        },
+        pending,
+        error,
+    );
     let plan_client = client.clone();
     let binding_id = binding.stable_id.clone();
     let version = binding.resource_version.clone();
@@ -658,6 +713,7 @@ fn StorageGrantEditor(
             idempotency_key: idempotency_key.clone(),
             pin_resolutions: Vec::new(),
         };
+        let planned_epoch = draft_epoch.get_untracked();
         busy.set(true);
         error.set(None);
         spawn_local(async move {
@@ -669,9 +725,11 @@ fn StorageGrantEditor(
                 .await
                 .map_err(|failure| failure.to_string())
                 .and_then(|response| PendingPlan::from_response(response, idempotency_key));
-            match result {
-                Ok(reviewed) => pending.set(Some(reviewed)),
-                Err(detail) => error.set(Some(detail)),
+            if draft_epoch.get_untracked() == planned_epoch {
+                match result {
+                    Ok(reviewed) => pending.set(Some(reviewed)),
+                    Err(detail) => error.set(Some(detail)),
+                }
             }
             busy.set(false);
         });
@@ -990,6 +1048,18 @@ fn TopologyDefaultsForm(
     let pending = RwSignal::new(None::<PendingPlan>);
     let error = RwSignal::new(None::<String>);
     let busy = RwSignal::new(false);
+    let draft_epoch = watch_draft(
+        move || {
+            let _ = binding.get();
+            let _ = domain.get();
+            let _ = endpoint.get();
+            let _ = endpoint_generation.get();
+            let _ = gateway.get();
+            let _ = gateway_generation.get();
+        },
+        pending,
+        error,
+    );
     let version = defaults.resource_version;
     let scope_key = defaults.scope_key;
     let plan_client = client.clone();
@@ -1036,6 +1106,7 @@ fn TopologyDefaultsForm(
         } else {
             aos_hub_api::BINDING_SERVICE_PLAN_SET_INSTANCE_TOPOLOGY_DEFAULTS_PATH
         };
+        let planned_epoch = draft_epoch.get_untracked();
         busy.set(true);
         error.set(None);
         spawn_local(async move {
@@ -1044,10 +1115,12 @@ fn TopologyDefaultsForm(
                 .await
                 .map_err(|failure| failure.to_string())
                 .and_then(|response| PendingPlan::from_response(response, idempotency_key));
-            match result {
-                Ok(reviewed) => pending.set(Some(reviewed)),
-                Err(detail) => error.set(Some(detail)),
-            };
+            if draft_epoch.get_untracked() == planned_epoch {
+                match result {
+                    Ok(reviewed) => pending.set(Some(reviewed)),
+                    Err(detail) => error.set(Some(detail)),
+                };
+            }
             busy.set(false);
         });
     };

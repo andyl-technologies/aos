@@ -10,6 +10,7 @@
   buildPackages,
 }: let
   version = "0.1.0";
+  buildNukeReferences = buildPackages.nuke-references;
   buildWasmBindgen = buildPackages.wasm-bindgen-cli;
   wasmBuild = buildPackages.mkAosBazelBuild {
     pname = "aos-hub-console-wasm-bazel-build";
@@ -56,7 +57,7 @@ in
     inherit version;
     src = null;
     sharedBuildCache = false;
-    buildDeps = [buildWasmBindgen];
+    buildDeps = [buildWasmBindgen buildNukeReferences];
 
     phases = [
       {
@@ -75,6 +76,12 @@ in
           cp generated/hub-console.js "$out/hub-console.js"
           cp generated/hub-console_bg.wasm "$out/hub-console_bg.wasm"
           cp ${../../crates/hub/aos-hub-console/assets/app.css} "$out/hub-console.css"
+          # Native ELF scrubbing also visits its embedded browser Wasm, whereas
+          # standalone Worker assets are not ELF files. Normalize diagnostic
+          # store references before consumers hash or embed the public bundle,
+          # so Native scrubbing cannot change the edge's immutable identity.
+          ${buildNukeReferences}/bin/nuke-refs \
+            "$out/hub-console.js" "$out/hub-console_bg.wasm" "$out/hub-console.css"
           test -s "$out/hub-console.js"
           test -s "$out/hub-console_bg.wasm"
           test -s "$out/hub-console.css"

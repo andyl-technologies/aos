@@ -89,6 +89,40 @@ impl CmdReply {
     }
 }
 
+/// Storage prefix for fixed-window rate-limit counter keys in `CoordinatorObject`.
+pub(crate) const COUNTER_KEY_PREFIX: &str = "c:";
+
+/// Returns the immediately preceding window key for `(class, key)` when
+/// `window` is a positive time-bucketed window (`window > 1`).
+///
+/// Window `0` is reserved for single-use ephemeral claims (`ephemeral_consume`)
+/// and is never treated as a sliding rate-limit bucket.
+#[must_use]
+pub(crate) fn previous_counter_key(class: &str, key: &str, window: i64) -> Option<String> {
+    (window > 1).then(|| format!("{COUNTER_KEY_PREFIX}{class}:{key}:{}", window - 1))
+}
+
+/// Parses the trailing numeric window from a `c:{class}:{key}:{window}` storage key.
+#[must_use]
+pub(crate) fn parse_counter_key_window(storage_key: &str) -> Option<i64> {
+    let rest = storage_key.strip_prefix(COUNTER_KEY_PREFIX)?;
+    let (prefix, tail) = rest.rsplit_once(':')?;
+    if prefix.is_empty() {
+        return None;
+    }
+    tail.parse::<i64>().ok()
+}
+
+/// Reports whether `storage_key` is a time-windowed rate-limit counter key
+/// whose window has fallen strictly before `cutoff_window`.
+///
+/// Keys with `window <= 0` (such as `ephemeral_consume` single-use claims) or
+/// non-counter keys (`l:*`, `f:*`) always return `false`.
+#[must_use]
+pub(crate) fn is_expired_counter_key(storage_key: &str, cutoff_window: i64) -> bool {
+    parse_counter_key_window(storage_key).is_some_and(|window| window > 0 && window < cutoff_window)
+}
+
 /// Decodes a coordinator response while retaining useful protocol context.
 pub(crate) fn decode_reply(bytes: &[u8]) -> anyhow::Result<CmdReply> {
     serde_json::from_slice(bytes).context("decode coordinator reply")
@@ -139,5 +173,34 @@ mod tests {
         let floor = decode_reply(br#"{"result":"floor","accepted":false}"#)
             .expect("floor reply should decode");
         assert!(!floor.into_floor().expect("floor result"));
+    }
+
+    #[test]
+    fn counter_key_expiry_prunes_old_windows_and_preserves_live_and_ephemeral() {
+        assert_eq!(
+            previous_counter_key("browse_search", "192.0.2.1", 100).as_deref(),
+            Some("c:browse_search:192.0.2.1:99")
+        );
+        assert_eq!(previous_counter_key("ephemeral_consume", "k", 0), None);
+        assert_eq!(previous_counter_key("browse_search", "k", 1), None);
+
+        // Keys with IPv6 colons still parse their trailing window accurately.
+        assert!(is_expired_counter_key("c:password_ip:2001:db8::1:98", 100));
+        assert!(!is_expired_counter_key(
+            "c:password_ip:2001:db8::1:100",
+            100
+        ));
+        assert!(!is_expired_counter_key(
+            "c:password_ip:2001:db8::1:101",
+            100
+        ));
+
+        // Window 0 (ephemeral single-use claims) and non-counter keys are never evicted.
+        assert!(!is_expired_counter_key(
+            "c:ephemeral_consume:device:abc:0",
+            100
+        ));
+        assert!(!is_expired_counter_key("l:publish:1", 100));
+        assert!(!is_expired_counter_key("f:channel:stable", 100));
     }
 }

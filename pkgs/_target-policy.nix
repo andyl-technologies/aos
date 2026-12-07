@@ -297,7 +297,8 @@ in rec {
       deploymentDerivations = map (artifact: builtins.unsafeDiscardStringContext artifact.drvPath) deployments;
     in
       deployments
-      ++ lib.optional (package ? deploymentArtifact
+      ++ lib.optional (package
+        ? deploymentArtifact
         && !(builtins.elem (builtins.unsafeDiscardStringContext package.deploymentArtifact.drvPath) deploymentDerivations))
       package.deploymentArtifact
       ++ lib.optional (package ? documentationArtifact) package.documentationArtifact
@@ -357,7 +358,8 @@ in rec {
           builtins.tryEval (
             builtins.deepSeq (packageSupport name) true
           )
-        ).success
+        )
+        .success
     ) (builtins.filter (name: !(builtins.elem name missing)) names);
   in
     if missing != []

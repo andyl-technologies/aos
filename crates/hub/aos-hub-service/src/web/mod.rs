@@ -49,7 +49,6 @@ mod ability_graph_page;
 pub mod assets;
 pub mod browse;
 pub mod browse_pages;
-pub mod config_form;
 pub mod console;
 pub mod console_render;
 pub mod container_browse_pages;

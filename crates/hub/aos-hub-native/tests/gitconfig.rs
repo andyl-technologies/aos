@@ -13,7 +13,7 @@ use std::sync::Arc;
 
 use aos_hub_native::auth::extract::AuthState;
 use aos_hub_native::auth::jwt::JwtKeys;
-use aos_hub_native::db::{Database, RegistryRecord, TokenAuth};
+use aos_hub_native::db::{Database, RegistryRecord};
 use aos_hub_native::domain::{Permission, Principal, Scope};
 use aos_hub_native::fetch::LocalFsFetch;
 use aos_hub_native::server::{router, AppState};
@@ -53,22 +53,20 @@ async fn app_state(db: Arc<Database>) -> Arc<AppState> {
         route_reservation_keyring: None,
         container_rollout: aos_hub_service::container_rollout::ContainerRollout::all_enabled(),
         release_evidence: None,
+        supervisor: None,
+        maintenance_jobs: None,
     })
 }
 
-fn bearer(principal: Principal, scope: &str, perms: &[Permission]) -> String {
-    JwtKeys::from_secret(TEST_JWT_SECRET)
-        .mint_browser_session(
-            &TokenAuth {
-                token_id: "test-token".into(),
-                owner: principal,
-                scope: Scope::parse(scope),
-                permissions: perms.to_vec(),
-                expires_at: None,
-            },
-            900,
-        )
-        .unwrap()
+async fn bearer(db: &Database, principal: Principal, scope: &str, perms: &[Permission]) -> String {
+    common::current_bearer(
+        db,
+        &JwtKeys::from_secret(TEST_JWT_SECRET),
+        principal,
+        scope,
+        perms,
+    )
+    .await
 }
 
 async fn rpc(
@@ -565,10 +563,12 @@ async fn git_service_log_diff_and_change_requests() {
     .await
     .unwrap();
     let token = bearer(
+        &db,
         Principal::user(user),
         &common::registry_scope(&db, "acme/cdn").await,
         &[Permission::AuditRead],
-    );
+    )
+    .await;
     let (status, value) = rpc(
         &app,
         "GitService/ListChangeRequests",

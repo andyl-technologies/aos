@@ -3,14 +3,16 @@
 use anyhow::{bail, Context, Result};
 use aos_oci_types::Sha256Digest;
 use serde::Serialize;
+use sha2::Digest as _;
 use uuid::Uuid;
 
 use super::inventory_model::{
     inventory_entry_statements, validate_capability_input, validate_inventory_page,
 };
-use super::OCI_GC_MAX_INVENTORY_OBJECTS;
+use super::{OCI_GC_INVENTORY_BATCH_SIZE, OCI_GC_MAX_INVENTORY_OBJECTS, OCI_GC_SCAN_PAGE_SIZE};
 use crate::backend::Statement;
-use crate::db::{validate_key_bytes, Database};
+use crate::db::validate_key_bytes;
+use crate::db::Database;
 
 /// Observed conditional-delete capability for one immutable binding revision.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -119,6 +121,8 @@ pub struct OciProviderInventoryGenerationRecord {
     pub completed_at: Option<i64>,
     /// Optimistic-concurrency version.
     pub resource_version: i64,
+    /// Bounded canonical partial object observation; never provider authority.
+    pub object_progress: Option<super::inventory_progress::OciInventoryProgress>,
 }
 
 /// Input for beginning one provider enumeration generation.
@@ -144,6 +148,23 @@ pub struct BeginOciProviderInventory {
     pub now: i64,
 }
 
+/// Verified provider-inventory entry reusable when provider identity is unchanged.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReusableOciInventoryEntry {
+    /// Canonical `oci/blobs/sha256/...` object key.
+    pub object_key: String,
+    /// Digest encoded by the object key.
+    pub object_digest: Sha256Digest,
+    /// SHA-256 verified from exact provider bytes in the prior generation.
+    pub observed_hash: Sha256Digest,
+    /// Exact byte length observed in the prior generation.
+    pub byte_size: u64,
+    /// Strong provider entity tag observed in the prior generation.
+    pub strong_etag: String,
+    /// Provider upload incarnation observed in the prior generation.
+    pub provider_version: Option<String>,
+}
+
 /// One canonical OCI object returned by a complete provider enumeration.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -158,6 +179,9 @@ pub struct OciProviderInventoryEntryInput {
     pub byte_size: u64,
     /// Strong provider entity tag used by conditional deletion.
     pub strong_etag: String,
+    /// Provider upload incarnation observed throughout hashing.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub provider_version: Option<String>,
 }
 
 /// One lease-fenced provider listing page and its durable continuation.
@@ -225,6 +249,27 @@ pub struct OciProviderInventoryPlacement {
     pub binding_write_revision: i64,
 }
 
+/// One ready registry or cache placement selected to observe delete semantics.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConditionalDeleteProbePlacement {
+    /// Placement id.
+    pub placement_id: i64,
+    /// Stable placement name.
+    pub placement_name: String,
+    /// Current placement optimistic-concurrency version.
+    pub placement_resource_version: i64,
+    /// Current placement writer-spec version.
+    pub placement_write_spec_version: i64,
+    /// Current ready/complete observation version.
+    pub placement_observation_version: i64,
+    /// Current binding id.
+    pub binding_id: i64,
+    /// Current binding resource version.
+    pub binding_resource_version: i64,
+    /// Current immutable writer revision.
+    pub binding_write_revision: i64,
+}
+
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct PersistedInventoryDigestEntry {
@@ -233,6 +278,8 @@ struct PersistedInventoryDigestEntry {
     observed_hash: String,
     byte_size: u64,
     strong_etag: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    provider_version: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -253,7 +300,7 @@ struct ChainedInventoryCheckpoint<'a> {
 }
 
 impl Database {
-    /// Lists ready registry placements whose current delete capability is due.
+    /// Lists ready registry or cache placements whose delete capability is due.
     ///
     /// At most one deterministic placement is returned for each exact binding
     /// writer revision, because the capability is shared by that immutable
@@ -267,7 +314,7 @@ impl Database {
         &self,
         now: i64,
         limit: u32,
-    ) -> Result<Vec<OciProviderInventoryPlacement>> {
+    ) -> Result<Vec<ConditionalDeleteProbePlacement>> {
         if now < 0 || limit == 0 || limit > 100 {
             bail!("OCI conditional-delete due selector is invalid");
         }
@@ -279,7 +326,7 @@ impl Database {
         let oldest = now.saturating_sub(super::OCI_GC_MAX_INVENTORY_AGE_SECONDS / 2);
         self.backend
             .query(
-                "SELECT placement.registry_id, placement.id, placement.name,
+                "SELECT placement.id, placement.name,
                         placement.resource_version, placement.write_spec_version,
                         observation.observation_version, placement.binding_id,
                         binding.resource_version, write_state.current_write_revision
@@ -289,7 +336,7 @@ impl Database {
                  JOIN bindings binding ON binding.id = placement.binding_id
                  JOIN binding_write_state write_state
                    ON write_state.binding_id = binding.id
-                 WHERE placement.registry_id IS NOT NULL
+                 WHERE (placement.registry_id IS NOT NULL OR placement.cache_id IS NOT NULL)
                    AND placement.desired_state <> 'offline'
                    AND observation.state = 'ready'
                    AND observation.completeness = 'complete'
@@ -299,7 +346,7 @@ impl Database {
                      JOIN surface_placement_observations candidate_observation
                        ON candidate_observation.placement_id = candidate.id
                      WHERE candidate.binding_id = placement.binding_id
-                       AND candidate.registry_id IS NOT NULL
+                       AND (candidate.registry_id IS NOT NULL OR candidate.cache_id IS NOT NULL)
                        AND candidate.desired_state <> 'offline'
                        AND candidate_observation.state = 'ready'
                        AND candidate_observation.completeness = 'complete')
@@ -325,16 +372,15 @@ impl Database {
             .await?
             .iter()
             .map(|row| {
-                Ok(OciProviderInventoryPlacement {
-                    registry_id: row.get(0)?,
-                    placement_id: row.get(1)?,
-                    placement_name: row.get(2)?,
-                    placement_resource_version: row.get(3)?,
-                    placement_write_spec_version: row.get(4)?,
-                    placement_observation_version: row.get(5)?,
-                    binding_id: row.get(6)?,
-                    binding_resource_version: row.get(7)?,
-                    binding_write_revision: row.get(8)?,
+                Ok(ConditionalDeleteProbePlacement {
+                    placement_id: row.get(0)?,
+                    placement_name: row.get(1)?,
+                    placement_resource_version: row.get(2)?,
+                    placement_write_spec_version: row.get(3)?,
+                    placement_observation_version: row.get(4)?,
+                    binding_id: row.get(5)?,
+                    binding_resource_version: row.get(6)?,
+                    binding_write_revision: row.get(7)?,
                 })
             })
             .collect()
@@ -465,7 +511,7 @@ impl Database {
                         takeover_count,
                         started_at, observed_at,
                         completed_at, resource_version,
-                        purge_fence_resource_version
+                        purge_fence_resource_version, object_progress
                  FROM oci_provider_inventory_generations
                  WHERE state IN('collecting', 'sealing')
                    AND collector_lease_expires_at <= ?1
@@ -504,10 +550,10 @@ impl Database {
                    AND EXISTS (SELECT 1 FROM binding_write_revisions revision
                      WHERE revision.binding_id = ?1 AND revision.revision = ?2)
                    AND (?7 = 'invalid'
-                     OR (?4 IS NULL AND ?5 IS NULL
+                     OR (CAST(?4 AS VARCHAR) IS NULL AND CAST(?5 AS BIGINT) IS NULL
                        AND EXISTS (SELECT 1 FROM bindings local_binding
                          WHERE local_binding.id = ?1
-                           AND local_binding.kind IN('local_fs', 'deployment_r2')))
+                           AND local_binding.kind IN ('local_fs', 'deployment_r2')))
                      OR EXISTS (SELECT 1 FROM binding_credential_heads head
                        JOIN binding_credential_revisions credential
                          ON credential.binding_id = head.binding_id
@@ -541,7 +587,7 @@ impl Database {
                   AND revision.revision = ?2
                  WHERE binding.id = ?1 AND binding.resource_version = ?3
                    AND (?7 = 'invalid'
-                     OR (?4 IS NULL AND ?5 IS NULL AND binding.kind IN('local_fs', 'deployment_r2'))
+                     OR (CAST(?4 AS VARCHAR) IS NULL AND CAST(?5 AS BIGINT) IS NULL AND binding.kind IN ('local_fs', 'deployment_r2'))
                      OR EXISTS (SELECT 1 FROM binding_credential_heads head
                        JOIN binding_credential_revisions credential
                          ON credential.binding_id = head.binding_id
@@ -799,6 +845,37 @@ impl Database {
                 page_digest: &page_digest_string,
             })?);
         let lease_expires_at = input.now.saturating_add(input.lease_seconds);
+        let prior_progress = current
+            .object_progress
+            .as_ref()
+            .map(|value| value.encode().map(String::into_bytes))
+            .transpose()?;
+        if let Some(progress) = &current.object_progress {
+            progress.validate_for(&current)?;
+            let object = &progress.object;
+            let entry = input
+                .entries
+                .iter()
+                .find(|entry| entry.object_key == object.object_key)
+                .context("partial inventory page lost its completed durable object")?;
+            let observed_hash = object.sha_state()?.final_digest()?;
+            if input.next_provider_cursor != progress.next_provider_cursor
+                || object.next_offset != object.expected_size
+                || entry.object_key != object.object_key
+                || entry.object_digest.to_string() != object.object_digest
+                || entry.observed_hash != observed_hash
+                || observed_hash != entry.object_digest
+                || entry.byte_size != object.expected_size
+                || entry.strong_etag != object.strong_etag
+                || entry.provider_version != object.provider_version
+            {
+                bail!("inventory page differs from its completed durable object");
+            }
+        }
+        let prior_progress_value = prior_progress
+            .map(crate::value::Value::Bytes)
+            .unwrap_or(crate::value::Value::Null);
+
         let mut statements = inventory_entry_statements(
             &input.generation_id,
             &input.collector_id,
@@ -810,6 +887,7 @@ impl Database {
             Statement::new(
                 "UPDATE oci_provider_inventory_generations
                  SET checkpoint_ordinal = ?5, provider_cursor = ?6,
+                     object_progress = NULL,
                      checkpoint_last_key = ?7, checkpoint_digest = ?8,
                      checkpoint_page_digest = ?9,
                      object_count = object_count + ?10,
@@ -821,8 +899,10 @@ impl Database {
                    AND collector_lease_expires_at > ?4 AND state = 'collecting'
                    AND checkpoint_ordinal = ?13
                    AND (provider_cursor = ?14
-                     OR (provider_cursor IS NULL AND ?14 IS NULL))
-                   AND object_count + ?10 <= ?15",
+                     OR (provider_cursor IS NULL AND CAST(?14 AS VARCHAR) IS NULL))
+                   AND object_count + ?10 <= ?15
+                   AND resource_version = ?16
+                   AND (object_progress = ?17 OR (object_progress IS NULL AND ?17 IS NULL))",
                 vals![
                     input.generation_id,
                     input.collector_id,
@@ -838,7 +918,9 @@ impl Database {
                     lease_expires_at,
                     i64::try_from(input.expected_checkpoint_ordinal)?,
                     input.expected_provider_cursor,
-                    i64::try_from(OCI_GC_MAX_INVENTORY_OBJECTS)?
+                    i64::try_from(OCI_GC_MAX_INVENTORY_OBJECTS)?,
+                    current.resource_version,
+                    prior_progress_value
                 ],
             )
             .expecting(1),
@@ -878,6 +960,7 @@ impl Database {
                    AND collector_claim_token = ?3
                    AND collector_lease_expires_at > ?4
                    AND checkpoint_ordinal = ?5 AND provider_cursor IS NULL
+                   AND object_progress IS NULL
                    AND state = 'collecting'",
                 &vals![
                     input.generation_id,
@@ -910,46 +993,74 @@ impl Database {
             }
             if current.checkpoint_ordinal != input.expected_checkpoint_ordinal
                 || current.provider_cursor.is_some()
+                || current.object_progress.is_some()
             {
                 bail!("OCI provider inventory completion checkpoint conflicts");
             }
         }
-        let entries = self
-            .backend
-            .query(
-                "SELECT object_key, object_digest, observed_hash, byte_size,
-                        strong_etag, classification
-                 FROM oci_provider_inventory_entries
-                 WHERE generation_id = ?1 ORDER BY object_key LIMIT ?2",
-                &vals![
-                    input.generation_id,
-                    i64::try_from(OCI_GC_MAX_INVENTORY_OBJECTS + 1)?
-                ],
-            )
-            .await?;
-        if entries.len() > OCI_GC_MAX_INVENTORY_OBJECTS {
-            bail!("OCI provider inventory exceeds the synchronous object bound");
-        }
-        let mut digest_entries = Vec::with_capacity(entries.len());
+        // Stream persisted inventory entries in bounded keyset pages so sealing
+        // computes the exact canonical JSON array SHA-256 in O(1) memory even
+        // when a placement holds far more than 2,000 blobs.
+        let mut digest_hasher = sha2::Sha256::new();
+        digest_hasher.update(b"[");
+        let mut object_count = 0_u64;
         let mut byte_count = 0_u64;
         let mut untracked = 0_u64;
-        for row in &entries {
-            let byte_size = u64::try_from(row.get::<i64>(3)?)
-                .context("persisted OCI provider byte size is negative")?;
-            byte_count = byte_count
-                .checked_add(byte_size)
-                .context("OCI provider inventory byte count overflowed")?;
-            untracked += u64::from(row.get::<String>(5)? == "untracked");
-            digest_entries.push(PersistedInventoryDigestEntry {
-                object_key: row.get(0)?,
-                object_digest: row.get(1)?,
-                observed_hash: row.get(2)?,
-                byte_size,
-                strong_etag: row.get(4)?,
-            });
+        let mut after_key: Option<String> = None;
+        loop {
+            let page = self
+                .backend
+                .query(
+                    "SELECT object_key, object_digest, observed_hash, byte_size,
+                            strong_etag, classification, provider_version
+                     FROM oci_provider_inventory_entries
+                     WHERE generation_id = ?1
+                       AND (CAST(?2 AS VARCHAR) IS NULL OR object_key > ?2)
+                     ORDER BY object_key LIMIT ?3",
+                    &vals![
+                        input.generation_id,
+                        after_key.as_deref(),
+                        i64::try_from(OCI_GC_SCAN_PAGE_SIZE)?
+                    ],
+                )
+                .await?;
+            if page.is_empty() {
+                break;
+            }
+            for row in &page {
+                if object_count >= u64::try_from(OCI_GC_MAX_INVENTORY_OBJECTS)? {
+                    bail!("OCI provider inventory exceeds the {OCI_GC_MAX_INVENTORY_OBJECTS}-object bound");
+                }
+                let object_key: String = row.get(0)?;
+                let byte_size = u64::try_from(row.get::<i64>(3)?)
+                    .context("persisted OCI provider byte size is negative")?;
+                byte_count = byte_count
+                    .checked_add(byte_size)
+                    .context("OCI provider inventory byte count overflowed")?;
+                untracked += u64::from(row.get::<String>(5)? == "untracked");
+                let entry = PersistedInventoryDigestEntry {
+                    object_key: object_key.clone(),
+                    object_digest: row.get(1)?,
+                    observed_hash: row.get(2)?,
+                    byte_size,
+                    strong_etag: row.get(4)?,
+                    provider_version: row.get(6)?,
+                };
+                if object_count > 0 {
+                    digest_hasher.update(b",");
+                }
+                digest_hasher.update(serde_json::to_vec(&entry)?);
+                object_count = object_count
+                    .checked_add(1)
+                    .context("inventory count overflowed")?;
+                after_key = Some(object_key);
+            }
+            if page.len() < OCI_GC_SCAN_PAGE_SIZE {
+                break;
+            }
         }
-        let digest = Sha256Digest::digest(&serde_json::to_vec(&digest_entries)?);
-        let object_count = u64::try_from(entries.len()).context("inventory count overflowed")?;
+        digest_hasher.update(b"]");
+        let digest = Sha256Digest::from_bytes(digest_hasher.finalize().into());
         let object_count_i64 =
             i64::try_from(object_count).context("inventory count exceeds int64")?;
         let byte_count_i64 = i64::try_from(byte_count).context("inventory bytes exceed int64")?;
@@ -970,6 +1081,7 @@ impl Database {
                        AND collector_lease_expires_at > ?8
                        AND state = 'sealing'
                        AND checkpoint_ordinal = ?10 AND provider_cursor IS NULL
+                       AND object_progress IS NULL
                        AND object_count = ?4 AND byte_count = ?5
                        AND EXISTS (SELECT 1 FROM oci_registry_state registry_state
                          WHERE registry_state.registry_id =
@@ -1017,25 +1129,29 @@ impl Database {
                      SELECT placement_id, registry_id, id, ?2
                      FROM oci_provider_inventory_generations
                      WHERE id = ?1 AND state = 'complete'
-                     ON CONFLICT(placement_id) DO UPDATE SET
-                       registry_id = excluded.registry_id,
-                       generation_id = excluded.generation_id,
-                       updated_at = excluded.updated_at
-                     WHERE (SELECT observed_at
-                              FROM oci_provider_inventory_generations
-                             WHERE id = oci_provider_inventory_heads.generation_id)
-                           < (SELECT observed_at
-                                FROM oci_provider_inventory_generations
-                               WHERE id = excluded.generation_id)
-                        OR ((SELECT observed_at
-                               FROM oci_provider_inventory_generations
-                              WHERE id = oci_provider_inventory_heads.generation_id)
-                            = (SELECT observed_at
-                                 FROM oci_provider_inventory_generations
-                                WHERE id = excluded.generation_id)
-                            AND oci_provider_inventory_heads.generation_id
-                              < excluded.generation_id)",
+                     ON CONFLICT(placement_id) DO NOTHING",
                     vals![input.generation_id, input.now],
+                )
+                .unchecked(),
+                // Separate the initial insertion from the monotonic update:
+                // MariaDB has no conditional WHERE on an upsert. Both remain
+                // inside the fenced completion transaction, and one matching
+                // row is required even when this generation was just inserted.
+                Statement::new(
+                    "UPDATE oci_provider_inventory_heads
+                     SET generation_id = ?1, updated_at = ?2
+                     WHERE placement_id = (SELECT placement_id
+                       FROM oci_provider_inventory_generations
+                       WHERE id = ?1 AND state = 'complete')
+                       AND registry_id = (SELECT registry_id
+                         FROM oci_provider_inventory_generations WHERE id = ?1)
+                       AND (generation_id = ?1
+                         OR (SELECT observed_at FROM oci_provider_inventory_generations
+                              WHERE id = oci_provider_inventory_heads.generation_id) < ?3
+                         OR ((SELECT observed_at FROM oci_provider_inventory_generations
+                               WHERE id = oci_provider_inventory_heads.generation_id) = ?3
+                           AND generation_id < ?1))",
+                    vals![input.generation_id, input.now, input.observed_at],
                 )
                 .expecting(1),
             ])
@@ -1043,6 +1159,74 @@ impl Database {
         self.oci_provider_inventory_generation(&input.generation_id)
             .await?
             .context("OCI provider inventory disappeared after completion")
+    }
+
+    /// Loads verified entries from one completed inventory generation for exact keys.
+    ///
+    /// Only non-deleted entries from a `complete` generation whose
+    /// `observed_hash` matches `object_digest` are returned, allowing the
+    /// inventory controller to reuse verified SHA-256 digests when the
+    /// provider's `(object_key, provider_version, strong_etag, byte_size)`
+    /// remain unchanged.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for invalid generation identity, an oversized key
+    /// batch, malformed persisted data, or database failure.
+    pub async fn list_reusable_oci_provider_inventory_entries(
+        &self,
+        generation_id: &str,
+        object_keys: &[String],
+    ) -> Result<Vec<ReusableOciInventoryEntry>> {
+        validate_key_bytes(generation_id, "OCI provider inventory id", 64)?;
+        if object_keys.is_empty() {
+            return Ok(Vec::new());
+        }
+        if object_keys.len() > OCI_GC_INVENTORY_BATCH_SIZE {
+            bail!(
+                "reusable OCI provider inventory lookup exceeds {OCI_GC_INVENTORY_BATCH_SIZE} keys"
+            );
+        }
+        let placeholders = (0..object_keys.len())
+            .map(|index| format!("?{}", index + 2))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let mut params = Vec::with_capacity(object_keys.len() + 1);
+        params.push(crate::value::Value::Text(generation_id.to_string()));
+        for key in object_keys {
+            params.push(crate::value::Value::Text(key.clone()));
+        }
+        self.backend
+            .query(
+                &format!(
+                    "SELECT entry.object_key, entry.object_digest, entry.observed_hash,
+                            entry.byte_size, entry.strong_etag, entry.provider_version
+                     FROM oci_provider_inventory_entries entry
+                     JOIN oci_provider_inventory_generations generation
+                       ON generation.id = entry.generation_id
+                     WHERE entry.generation_id = ?1
+                       AND generation.state = 'complete'
+                       AND entry.deleted_at IS NULL
+                       AND entry.observed_hash = entry.object_digest
+                       AND entry.object_key IN ({placeholders})
+                     ORDER BY entry.object_key"
+                ),
+                &params,
+            )
+            .await?
+            .iter()
+            .map(|row| {
+                Ok(ReusableOciInventoryEntry {
+                    object_key: row.get(0)?,
+                    object_digest: Sha256Digest::parse(&row.get::<String>(1)?)?,
+                    observed_hash: Sha256Digest::parse(&row.get::<String>(2)?)?,
+                    byte_size: u64::try_from(row.get::<i64>(3)?)
+                        .context("persisted reusable OCI inventory byte size is negative")?,
+                    strong_etag: row.get(4)?,
+                    provider_version: row.get(5)?,
+                })
+            })
+            .collect()
     }
 
     /// Returns one provider inventory generation.
@@ -1069,7 +1253,7 @@ impl Database {
                         takeover_count,
                         started_at, observed_at,
                         completed_at, resource_version,
-                        purge_fence_resource_version
+                        purge_fence_resource_version, object_progress
                  FROM oci_provider_inventory_generations WHERE id = ?1",
                 &vals![generation_id],
             )
@@ -1109,7 +1293,7 @@ impl Database {
                         inventory.checkpoint_digest, inventory.takeover_count,
                         inventory.started_at, inventory.observed_at,
                         inventory.completed_at, inventory.resource_version,
-                        inventory.purge_fence_resource_version
+                        inventory.purge_fence_resource_version, inventory.object_progress
                  FROM oci_provider_inventory_heads head
                  JOIN oci_provider_inventory_generations inventory
                    ON inventory.id = head.generation_id
@@ -1154,7 +1338,7 @@ impl Database {
                         takeover_count,
                         started_at, observed_at,
                         completed_at, resource_version,
-                        purge_fence_resource_version
+                        purge_fence_resource_version, object_progress
                  FROM oci_provider_inventory_generations
                  WHERE placement_id = ?1 AND state IN('collecting', 'sealing')",
                 &vals![placement_id],
@@ -1184,7 +1368,7 @@ impl Database {
                         provider_cursor, checkpoint_last_key, checkpoint_digest,
                         takeover_count, started_at, observed_at,
                         completed_at, resource_version,
-                        purge_fence_resource_version
+                        purge_fence_resource_version, object_progress
                  FROM oci_provider_inventory_generations
                  WHERE registry_id = ?1 AND placement_id = ?2
                    AND collector_id = ?3 AND idempotency_key = ?4",
@@ -1380,5 +1564,13 @@ pub(super) fn row_to_inventory_generation(
         observed_at: row.get(25)?,
         completed_at: row.get(26)?,
         resource_version: row.get(27)?,
+        object_progress: row
+            .get::<Option<Vec<u8>>>(29)?
+            .map(|bytes| {
+                let encoded = std::str::from_utf8(&bytes)
+                    .map_err(|_| anyhow::anyhow!("persisted OCI progress is not UTF-8"))?;
+                super::inventory_progress::OciInventoryProgress::decode(encoded)
+            })
+            .transpose()?,
     })
 }

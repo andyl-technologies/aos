@@ -52,6 +52,7 @@ impl RpcService {
                 .await
                 .map_err(RpcError::internal)?;
         }
+        self.invalidate_instance_settings_cache().await;
 
         let actor_id = claims_principal(&claims).map(|principal| principal.id);
         let touched: Vec<&str> = input.writes.iter().map(|(key, _)| key.as_str()).collect();
@@ -79,6 +80,7 @@ impl RpcService {
             .instance_settings()
             .await
             .map_err(RpcError::internal)?;
+        self.invalidate_instance_settings_cache().await;
         crate::web::console_render::apply_instance_settings(&settings);
         let response = pb::GetInstanceSettingsResponse {
             resource_version: instance_settings_digest(&settings)?,

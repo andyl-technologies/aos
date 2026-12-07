@@ -25,8 +25,10 @@ use super::{
     ChannelAdvance, ChannelExpectation, PublicationRequest, PublishedSurface, SignedReceipt,
     StagedSurface, SurfaceClient, SurfaceObject, TimestampPublication, TimestampReceipt,
 };
+use aos_hub_client::DirectUploadOptions;
 use aos_registry_authoring::registry::hub_publication::{
-    PublicationAccess, prepare_registry_publication, upload_registry_publication,
+    PublicationAccess, prepare_registry_publication_with_options,
+    upload_registry_publication_with_options,
 };
 use aos_release_coordinator::readback;
 
@@ -38,6 +40,7 @@ pub(super) struct HubSurface {
     planned: PlannedSurface,
     registry: String,
     token: Option<String>,
+    direct_upload: DirectUploadOptions,
     public: reqwest::Client,
 }
 
@@ -47,11 +50,13 @@ impl HubSurface {
         planned: PlannedSurface,
         registry: &str,
         token: Option<String>,
+        direct_upload: DirectUploadOptions,
     ) -> Result<Self> {
         Ok(Self {
             planned,
             registry: registry.to_owned(),
             token,
+            direct_upload,
             public: readback::public_client()?,
         })
     }
@@ -98,12 +103,13 @@ impl SurfaceClient for HubSurface {
         base_commit: &str,
         printer: &Printer,
     ) -> Result<PublishedSurface> {
-        let publication = upload_registry_publication(
+        let publication = upload_registry_publication_with_options(
             &self.access(),
             &self.registry,
             None,
             root,
             printer,
+            self.direct_upload.clone(),
         )
         .await?;
         if publication.state != "ready" || publication.completed_at <= 0 {
@@ -362,12 +368,13 @@ impl SurfaceClient for HubSurface {
         if !existing.publications.is_empty() || !existing.next_page_token.is_empty() {
             bail!("registry bootstrap destination already contains a publication");
         }
-        let publication = upload_registry_publication(
+        let publication = upload_registry_publication_with_options(
             &self.access(),
             &self.registry,
             None,
             root,
             printer,
+            self.direct_upload.clone(),
         )
         .await?;
         if publication.state != "ready"
@@ -389,12 +396,13 @@ impl SurfaceClient for HubSurface {
         let timestamp_digest = Sha256Digest::of_bytes(request.timestamp_bytes);
         let snapshot_digest = Sha256Digest::of_bytes(request.snapshot_bytes);
         let snapshot_path = format!("tuf/{}.snapshot.json", request.snapshot_version);
-        let prepared = prepare_registry_publication(
+        let prepared = prepare_registry_publication_with_options(
             &self.access(),
             &self.registry,
             None,
             root,
             printer,
+            self.direct_upload.clone(),
         )
         .await?;
         if !matches!(prepared.state.as_str(), "preparing" | "writing_pointers") {

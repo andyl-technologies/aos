@@ -1,8 +1,9 @@
 //! Handles hub registry commands and their domain-specific request validation.
 
 use crate::cli::{
-    HubRegistryCmd, HubRegistryCreateCmd, HubRegistryMirrorCmd, HubRegistryMirrorRemoveCmd,
-    HubRegistryMirrorSetCmd, HubRegistryMirrorSyncCmd, HubRegistryUpdateCmd,
+    HubRegistryCmd, HubRegistryCreateCmd, HubRegistryMetadataCmd, HubRegistryMetadataUpdateCmd,
+    HubRegistryMirrorCmd, HubRegistryMirrorRemoveCmd, HubRegistryMirrorSetCmd,
+    HubRegistryMirrorSyncCmd, HubRegistryUpdateCmd,
 };
 use crate::commands::hub::cache::integration::registry_cache_stack;
 use crate::commands::hub::client::hub_client;
@@ -322,6 +323,92 @@ pub(super) async fn registry(printer: &Printer, command: &HubRegistryCmd) -> Res
         HubRegistryCmd::Channel { command } => channel(printer, command).await,
         HubRegistryCmd::Publish { command } => publish(printer, command).await,
         HubRegistryCmd::Configuration { command } => config(printer, command).await,
+        HubRegistryCmd::Metadata { command } => match command {
+            HubRegistryMetadataCmd::Show { access, registry } => {
+                let client = hub_client(&access.hub, access.token.as_deref()).await?;
+                topology_read::<_, hub_types::RegistryMetadataResponse>(
+                    printer,
+                    &client,
+                    HubTopologyMethod::GetRegistryMetadata,
+                    &hub_types::GetRegistryRequest {
+                        slug: registry.clone(),
+                    },
+                )
+                .await
+            }
+            HubRegistryMetadataCmd::Update { command } => match command {
+                HubRegistryMetadataUpdateCmd::Plan {
+                    request,
+                    registry,
+                    name,
+                    description,
+                    readme,
+                    default_release,
+                    support_toml,
+                    if_version,
+                } => {
+                    anyhow::ensure!(
+                        !if_version.is_empty(),
+                        "registry metadata update requires a non-empty --if-version"
+                    );
+                    let mut update_mask = Vec::new();
+                    if name.is_some() {
+                        update_mask.push("name".to_string());
+                    }
+                    if description.is_some() {
+                        update_mask.push("description".to_string());
+                    }
+                    if readme.is_some() {
+                        update_mask.push("readme".to_string());
+                    }
+                    if default_release.is_some() {
+                        update_mask.push("default_release".to_string());
+                    }
+                    if support_toml.is_some() {
+                        update_mask.push("support_toml".to_string());
+                    }
+                    if update_mask.is_empty() {
+                        anyhow::bail!(
+                            "registry metadata update requires at least one of --name, --description, --readme, --default-release, or --support-toml"
+                        );
+                    }
+                    let client =
+                        hub_client(&request.access.hub, request.access.token.as_deref()).await?;
+                    topology_plan(
+                        printer,
+                        &client,
+                        HubTopologyMethod::PlanUpdateRegistryMetadata,
+                        &hub_types::PlanUpdateRegistryMetadataRequest {
+                            slug: registry.clone(),
+                            desired: Some(hub_types::RegistryMetadata {
+                                name: name.clone().unwrap_or_default(),
+                                description: description.clone().unwrap_or_default(),
+                                readme: readme.clone().unwrap_or_default(),
+                                default_release: default_release.clone().unwrap_or_default(),
+                                support_toml: support_toml.clone().unwrap_or_default(),
+                            }),
+                            update_mask,
+                            expected_resource_version: if_version.clone(),
+                            idempotency_key: request.idempotency_key.clone(),
+                        },
+                        &request.idempotency_key,
+                    )
+                    .await
+                }
+                HubRegistryMetadataUpdateCmd::Apply(apply) => {
+                    let client =
+                        hub_client(&apply.access.hub, apply.access.token.as_deref()).await?;
+                    topology_apply::<_, hub_types::RegistryMetadataChangeResponse, _>(
+                        printer,
+                        &client,
+                        HubTopologyMethod::UpdateRegistryMetadata,
+                        apply,
+                        apply_registry_plan,
+                    )
+                    .await
+                }
+            },
+        },
         HubRegistryCmd::Container { command } => {
             crate::commands::hub_container::run(printer, command).await
         }

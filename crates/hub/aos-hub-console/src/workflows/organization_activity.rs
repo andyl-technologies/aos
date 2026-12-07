@@ -15,7 +15,7 @@ use crate::components::{
     format_timestamp, EmptyState, HashValue, HelpTooltip, InlineError, ReviewedPlanCard,
     StatusBadge,
 };
-use crate::mutation::{idempotency_key, PendingPlan};
+use crate::mutation::{idempotency_key, watch_draft, PendingPlan};
 use crate::transport::ApiClient;
 
 /// Renders the selected organization automation or audit page.
@@ -175,6 +175,7 @@ fn WebhookCard(
             pending,
             error,
             busy,
+            None,
         );
     };
     let apply = apply_webhook::<aos_hub_api::DeleteTopologyResourceResponse>(
@@ -197,7 +198,7 @@ fn WebhookCard(
             <div class="resource-identity">
                 <div><span>"Secret version"</span><code>{webhook.secret_version_ref}</code></div>
                 <div><span>"Credential fingerprint"</span><HashValue value=webhook.credential_fingerprint/></div>
-                <div><span>"Created"</span><strong>{webhook.created_at}</strong></div>
+                <div><span>"Created"</span><strong>{format_timestamp(webhook.created_at, "Not recorded")}</strong></div>
                 <div><span>"Version"</span><code>{webhook.resource_version}</code></div>
             </div>
             <details>
@@ -237,6 +238,16 @@ fn CreateWebhook(
     let pending = RwSignal::new(None::<PendingPlan>);
     let error = RwSignal::new(None::<String>);
     let busy = RwSignal::new(false);
+    let draft_epoch = watch_draft(
+        move || {
+            let _ = url.get();
+            let _ = secret_version_ref.get();
+            let _ = fingerprint.get();
+            let _ = selected.get();
+        },
+        pending,
+        error,
+    );
     let plan_client = client.clone();
 
     let on_plan = move |event: SubmitEvent| {
@@ -274,6 +285,7 @@ fn CreateWebhook(
             pending,
             error,
             busy,
+            Some(draft_epoch),
         );
     };
     let apply = apply_webhook::<aos_hub_api::CreateWebhookResponse>(
@@ -460,6 +472,7 @@ fn AuditCard(entry: aos_hub_api::AuditEntry) -> impl IntoView {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn begin_plan<RequestMessage>(
     client: ApiClient,
     path: &'static str,
@@ -468,9 +481,11 @@ fn begin_plan<RequestMessage>(
     pending: RwSignal<Option<PendingPlan>>,
     error: RwSignal<Option<String>>,
     busy: RwSignal<bool>,
+    draft_epoch: Option<RwSignal<u64>>,
 ) where
     RequestMessage: serde::Serialize + 'static,
 {
+    let planned_epoch = draft_epoch.map(|epoch| epoch.get_untracked());
     error.set(None);
     pending.set(None);
     busy.set(true);
@@ -481,9 +496,14 @@ fn begin_plan<RequestMessage>(
             .await
             .map_err(|failure| failure.to_string())
             .and_then(|response| PendingPlan::from_response(response, key));
-        match result {
-            Ok(reviewed) => pending.set(Some(reviewed)),
-            Err(detail) => error.set(Some(detail)),
+        let is_current = draft_epoch
+            .zip(planned_epoch)
+            .is_none_or(|(epoch, planned)| epoch.get_untracked() == planned);
+        if is_current {
+            match result {
+                Ok(reviewed) => pending.set(Some(reviewed)),
+                Err(detail) => error.set(Some(detail)),
+            }
         }
         busy.set(false);
     });

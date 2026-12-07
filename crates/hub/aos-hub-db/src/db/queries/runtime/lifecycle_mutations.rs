@@ -127,7 +127,7 @@ impl Database {
     }
 
     pub async fn with_backend(backend: Box<dyn Backend>) -> Result<Self> {
-        let db = Self { backend };
+        let db = Self::attach(backend);
         db.migrate().await?;
         Ok(db)
     }
@@ -143,6 +143,39 @@ impl Database {
     /// should migrate it.
     #[must_use]
     pub fn attach(backend: Box<dyn Backend>) -> Self {
-        Self { backend }
+        Self {
+            backend,
+            #[cfg(not(target_arch = "wasm32"))]
+            direct_dependency_plans: Default::default(),
+        }
+    }
+}
+
+impl Database {
+    /// Reports the current native SQL connection-pool occupancy, when available.
+    #[must_use]
+    pub fn pool_stats(&self) -> Option<crate::backend::PoolStats> {
+        self.backend.pool_stats()
+    }
+
+    /// Executes a minimal `SELECT 1` liveness check against the database.
+    ///
+    /// Used by `/healthz` and `/-/health` so readiness probes verify SQL
+    /// connectivity without scanning application tables.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the database connection cannot execute `SELECT 1`.
+    pub async fn ping(&self) -> Result<()> {
+        let rows = self
+            .backend
+            .query("SELECT 1", &[])
+            .await
+            .context("database health check failed")?;
+        anyhow::ensure!(
+            rows.len() == 1 && rows[0].get::<i64>(0)? == 1,
+            "database health check returned unexpected result"
+        );
+        Ok(())
     }
 }

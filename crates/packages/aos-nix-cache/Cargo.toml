@@ -7,8 +7,9 @@ license.workspace = true
 [dependencies]
 aos-nar.workspace = true
 aos-nix.workspace = true
-aos-transfer = { workspace = true, features = ["transfer"] }
+aos-transfer = { workspace = true, features = ["transfer", "direct-upload"] }
 aos-hub-api = { workspace = true }
+aos-hub-client.workspace = true
 anyhow = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

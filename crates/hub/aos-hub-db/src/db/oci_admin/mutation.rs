@@ -9,8 +9,10 @@ use super::{
     OciAdminRepositoryRecord, OciAdminTagRecord, OciRetentionPolicyRecord,
     OCI_REPOSITORY_DESCRIPTION_MAX_BYTES,
 };
-use crate::backend::{CheckedStatement, Statement};
-use crate::db::{portable_relational_id, Database};
+use crate::backend::CheckedStatement;
+use crate::backend::Statement;
+use crate::db::portable_relational_id;
+use crate::db::Database;
 use crate::value::Row;
 
 const OCI_RETENTION_GRACE_MAX_SECONDS: u64 = 10 * 366 * 24 * 60 * 60;
@@ -960,13 +962,18 @@ fn append_repository_delete(
     plan: &OciAdminMutationRecord,
     input: &ApplyOciAdminMutation,
 ) -> Result<()> {
+    use crate::db::direct_upload::cleanup;
+
     let repository_id = plan
         .repository_id
         .context("OCI repository delete plan has no repository id")?;
     let expected = plan
         .expected_resource_version
         .context("OCI repository delete plan has no precondition")?;
-    let empty_guard = "NOT EXISTS (SELECT 1 FROM oci_repository_objects object_link
+    let no_active_direct =
+        cleanup::no_active_direct_sessions_guard(cleanup::OCI_REPOSITORY_SESSION_FILTER);
+    let empty_guard = format!(
+        "NOT EXISTS (SELECT 1 FROM oci_repository_objects object_link
              WHERE object_link.repository_id = ?1)
            AND NOT EXISTS (SELECT 1 FROM oci_tags tag WHERE tag.repository_id = ?1)
            AND NOT EXISTS (SELECT 1 FROM oci_release_roots root
@@ -975,7 +982,13 @@ fn append_repository_delete(
              WHERE upload.repository_id = ?1 AND upload.state IN('active', 'completing'))
            AND NOT EXISTS (SELECT 1 FROM oci_publication_sessions publication
              WHERE publication.repository_id = ?1
-               AND publication.state IN('preparing', 'committing'))";
+               AND publication.state IN('preparing', 'committing'))
+           AND {no_active_direct}
+           AND NOT EXISTS (SELECT 1 FROM native_direct_uploads n
+             WHERE n.state NOT IN ('committed', 'aborted')
+               AND n.oci_upload_id IN (
+                 SELECT id FROM oci_upload_sessions WHERE repository_id = ?1))"
+    );
     statements.push(
         Statement::new(
             format!(
@@ -994,6 +1007,28 @@ fn append_repository_delete(
             vals![repository_id, plan.registry_id, expected, input.now],
         )
         .expecting(1),
+    );
+    statements.extend(cleanup::delete_terminal_direct_upload_sessions_statements(
+        cleanup::OCI_REPOSITORY_SESSION_FILTER,
+        None,
+        &vals![repository_id],
+    ));
+    statements.push(
+        Statement::new(
+            "DELETE FROM direct_oci_allocations WHERE repository_id = ?1",
+            vals![repository_id],
+        )
+        .unchecked(),
+    );
+    statements.push(
+        Statement::new(
+            "DELETE FROM native_direct_uploads
+             WHERE state IN ('committed', 'aborted')
+               AND oci_upload_id IN (
+                 SELECT id FROM oci_upload_sessions WHERE repository_id = ?1)",
+            vals![repository_id],
+        )
+        .unchecked(),
     );
     statements.push(
         Statement::new(
@@ -1043,8 +1078,8 @@ fn append_manual_tag_set(
                AND EXISTS (SELECT 1 FROM oci_repository_objects link
                  WHERE link.repository_id = repository.id AND link.digest = ?4
                    AND link.object_kind = 'manifest')
-               AND ((?8 IS NULL AND ?9 IS NULL AND current.name IS NULL)
-                 OR (?8 IS NOT NULL AND ?9 IS NOT NULL
+               AND ((CAST(?8 AS BIGINT) IS NULL AND CAST(?9 AS VARCHAR) IS NULL AND current.name IS NULL)
+                 OR (CAST(?8 AS BIGINT) IS NOT NULL AND CAST(?9 AS VARCHAR) IS NOT NULL
                    AND current.resource_version = ?8 AND current.digest = ?9
                    AND current.source_kind = 'manual'))",
             vals![

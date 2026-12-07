@@ -97,6 +97,7 @@ pub(super) async fn push(
     mount_from: &[String],
     hub: Option<&str>,
     token: Option<&str>,
+    direct: &crate::cli::DirectUploadArgs,
     verbose: u8,
     printer: &Printer,
 ) -> Result<()> {
@@ -113,6 +114,7 @@ pub(super) async fn push(
             &mount_from,
             hub,
             token,
+            direct,
             printer,
         )
         .await?;
@@ -137,6 +139,7 @@ pub(super) async fn push(
         &mount_from,
         hub,
         token,
+        direct,
         printer,
     )
     .await?;
@@ -169,6 +172,7 @@ pub(super) async fn pull_layout(
     result
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn push_layout(
     source: &Path,
     reference: &RegistryReference,
@@ -176,9 +180,12 @@ pub(super) async fn push_layout(
     mount_from: &[RepositoryName],
     hub: Option<&str>,
     token: Option<&str>,
+    direct: &crate::cli::DirectUploadArgs,
     printer: &Printer,
 ) -> Result<aos_oci::PushResult> {
     let client = registry_client(reference, hub, token)?;
+    #[cfg(unix)]
+    let client = client.with_direct_upload_options(direct.options());
     let cancellation = CancellationToken::new();
     let signal = cancellation_on_signal(cancellation.clone());
     let (events, reporter) = progress_reporter(printer, "Pushing");

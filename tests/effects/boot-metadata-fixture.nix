@@ -59,7 +59,8 @@
     (pkgs.writeShellScriptBin "handler" ''
       export PATH=${lib.makeBinPath [pkgs.coreutils pkgs.jq]}
       ${preparationScript}
-    '').overrideAttrs (_: {
+    '')
+    .overrideAttrs (_: {
       catalogName = "boot-bootstrap-fixture";
       version = "1";
       module = ./boot-metadata-package;
@@ -220,7 +221,8 @@ in
       acquiredPackage = builtins.unsafeDiscardStringContext (toString acquiredPackage);
       acquiredEnvelope = builtins.unsafeDiscardStringContext (toString acquiredPackage.deploymentArtifact);
     };
-  }).overrideAttrs (previous: {
+  })
+  .overrideAttrs (previous: {
     phases =
       previous.phases
       ++ [

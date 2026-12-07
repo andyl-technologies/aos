@@ -1,0 +1,2050 @@
+//! Bounded-batch retention pruning for expired authentication and terminal
+//! operational tables across SQLite, PostgreSQL, MySQL, and Durable Object SQLite.
+//!
+//! Every delete is capped by [`RetentionPrunePolicy::batch_size`] so a single
+//! maintenance pass cannot hold a database write lock or exhaust a Worker's
+//! subrequest/row-write budget. Foreign-key invariants are respected by pruning
+//! dependent child rows before parent rows and guarding every parent delete
+//! against live references.
+
+use anyhow::{ensure, Result};
+use serde::{Deserialize, Serialize};
+
+use super::Database;
+use crate::backend::Statement;
+use crate::value::Value;
+
+/// Default bounded batch size per table per pruning pass.
+pub const DEFAULT_PRUNE_BATCH_SIZE: i64 = 500;
+
+/// Maximum permitted batch size per table per pruning pass.
+pub const MAX_PRUNE_BATCH_SIZE: i64 = 10_000;
+
+/// Default retention window for expired operational records (14 days).
+pub const DEFAULT_OPERATIONAL_RETENTION_SECS: i64 = 14 * 86_400;
+
+/// Default retention window for terminal GC evidence and plans (30 days).
+pub const DEFAULT_GC_RETENTION_SECS: i64 = 30 * 86_400;
+
+/// Default grace window before pruning abandoned `draft` staged releases
+/// (7 days).
+pub const DEFAULT_ABANDONED_STAGED_RELEASE_TTL_SECS: i64 = 7 * 86_400;
+
+/// Clock-skew grace margin subtracted from `now` when pruning expired
+/// authentication artifacts (`sessions`, `device_codes`, `magic_links`,
+/// `webauthn_challenges`) so a fast-clock replica cannot prune rows that a
+/// slightly slower replica still treats as valid.
+pub const RETENTION_CLOCK_SKEW_GRACE_SECS: i64 = 300;
+
+/// Retention horizons and per-table batch cap for one bounded pruning pass.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RetentionPrunePolicy {
+    /// Maximum rows deleted from each table in a single pass (`1..=10_000`).
+    pub batch_size: i64,
+    /// Minimum age in seconds after expiry/completion before pruning terminal
+    /// operational records (`topology_plans`, `topology_operations`,
+    /// `webhook_deliveries`, `topology_event_outbox`, `worker_job_executions`,
+    /// superseded OCI inventory, `cache_write_tickets`, `object_deletion_jobs`,
+    /// `oci_upload_sessions`).
+    pub operational_retention_secs: i64,
+    /// Minimum age in seconds after completion before pruning terminal GC runs,
+    /// superseded `cache_gc_marks`, and old `cache_gc_plans`.
+    pub gc_retention_secs: i64,
+    /// Minimum inactivity age in seconds (`updated_at`) before pruning
+    /// abandoned `staged_releases` stuck in `draft`.
+    pub abandoned_staged_release_ttl_secs: i64,
+}
+
+impl Default for RetentionPrunePolicy {
+    fn default() -> Self {
+        Self {
+            batch_size: DEFAULT_PRUNE_BATCH_SIZE,
+            operational_retention_secs: DEFAULT_OPERATIONAL_RETENTION_SECS,
+            gc_retention_secs: DEFAULT_GC_RETENTION_SECS,
+            abandoned_staged_release_ttl_secs: DEFAULT_ABANDONED_STAGED_RELEASE_TTL_SECS,
+        }
+    }
+}
+
+impl RetentionPrunePolicy {
+    /// Validates batch bounds and non-negative retention horizons.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `batch_size` is outside `1..=MAX_PRUNE_BATCH_SIZE`
+    /// or any retention duration is negative.
+    pub fn validate(&self) -> Result<()> {
+        ensure!(
+            (1..=MAX_PRUNE_BATCH_SIZE).contains(&self.batch_size),
+            "retention prune batch_size must be between 1 and {MAX_PRUNE_BATCH_SIZE}"
+        );
+        ensure!(
+            self.operational_retention_secs >= 0,
+            "operational_retention_secs must be non-negative"
+        );
+        ensure!(
+            self.gc_retention_secs >= 0,
+            "gc_retention_secs must be non-negative"
+        );
+        ensure!(
+            self.abandoned_staged_release_ttl_secs >= 0,
+            "abandoned_staged_release_ttl_secs must be non-negative"
+        );
+        Ok(())
+    }
+}
+
+/// Counts of rows deleted across each pruned table during one sweep pass.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RetentionPruneReport {
+    /// Expired `sessions` rows deleted.
+    pub sessions: u64,
+    /// Expired `device_codes` rows deleted.
+    pub device_codes: u64,
+    /// Expired `magic_links` rows deleted.
+    pub magic_links: u64,
+    /// Expired `webauthn_challenges` rows deleted.
+    pub webauthn_challenges: u64,
+    /// Expired unapplied `topology_plans` rows deleted.
+    pub topology_plans: u64,
+    /// Terminal `topology_operations` rows deleted.
+    pub topology_operations: u64,
+    /// Terminal `webhook_deliveries` rows deleted.
+    pub webhook_deliveries: u64,
+    /// Materialized `topology_event_outbox` rows deleted.
+    pub topology_event_outbox: u64,
+    /// Completed `worker_job_executions` rows deleted.
+    pub worker_job_executions: u64,
+    /// Superseded `oci_provider_inventory_entries` rows deleted.
+    pub oci_provider_inventory_entries: u64,
+    /// Superseded `oci_provider_inventory_generations` rows deleted.
+    pub oci_provider_inventory_generations: u64,
+    /// Terminal `cache_write_ticket_parts` rows deleted.
+    pub cache_write_ticket_parts: u64,
+    /// Terminal `cache_write_tickets` rows deleted.
+    pub cache_write_tickets: u64,
+    /// Finalized `object_deletion_attempt_receipts` rows deleted.
+    pub object_deletion_attempt_receipts: u64,
+    /// Terminal `object_deletion_jobs` rows deleted.
+    pub object_deletion_jobs: u64,
+    /// Terminal `oci_upload_sessions` rows deleted.
+    pub oci_upload_sessions: u64,
+    /// Terminal `oci_gc_runs` rows deleted.
+    pub oci_gc_runs: u64,
+    /// Superseded `cache_gc_marks` rows deleted.
+    pub cache_gc_marks: u64,
+    /// Old terminal/expired `cache_gc_plans` rows deleted.
+    pub cache_gc_plans: u64,
+    /// Abandoned `staged_releases` rows deleted.
+    pub staged_releases: u64,
+}
+
+impl RetentionPruneReport {
+    /// Returns the sum of rows deleted across every pruned table.
+    #[must_use]
+    pub fn total_deleted(&self) -> u64 {
+        self.sessions
+            .saturating_add(self.device_codes)
+            .saturating_add(self.magic_links)
+            .saturating_add(self.webauthn_challenges)
+            .saturating_add(self.topology_plans)
+            .saturating_add(self.topology_operations)
+            .saturating_add(self.webhook_deliveries)
+            .saturating_add(self.topology_event_outbox)
+            .saturating_add(self.worker_job_executions)
+            .saturating_add(self.oci_provider_inventory_entries)
+            .saturating_add(self.oci_provider_inventory_generations)
+            .saturating_add(self.cache_write_ticket_parts)
+            .saturating_add(self.cache_write_tickets)
+            .saturating_add(self.object_deletion_attempt_receipts)
+            .saturating_add(self.object_deletion_jobs)
+            .saturating_add(self.oci_upload_sessions)
+            .saturating_add(self.oci_gc_runs)
+            .saturating_add(self.cache_gc_marks)
+            .saturating_add(self.cache_gc_plans)
+            .saturating_add(self.staged_releases)
+    }
+
+    /// Returns whether any table reached `batch_size`, indicating more rows may
+    /// remain for a follow-up pass.
+    #[must_use]
+    pub fn has_more_work(&self, batch_size: u64) -> bool {
+        if batch_size == 0 {
+            return false;
+        }
+        [
+            self.sessions,
+            self.device_codes,
+            self.magic_links,
+            self.webauthn_challenges,
+            self.topology_plans,
+            self.topology_operations,
+            self.webhook_deliveries,
+            self.topology_event_outbox,
+            self.worker_job_executions,
+            self.oci_provider_inventory_entries,
+            self.oci_provider_inventory_generations,
+            self.cache_write_ticket_parts,
+            self.cache_write_tickets,
+            self.object_deletion_attempt_receipts,
+            self.object_deletion_jobs,
+            self.oci_upload_sessions,
+            self.oci_gc_runs,
+            self.cache_gc_marks,
+            self.cache_gc_plans,
+            self.staged_releases,
+        ]
+        .into_iter()
+        .any(|count| count >= batch_size)
+    }
+
+    /// Accumulates another pass's counts into `self`.
+    pub fn add_assign(&mut self, other: &Self) {
+        self.sessions = self.sessions.saturating_add(other.sessions);
+        self.device_codes = self.device_codes.saturating_add(other.device_codes);
+        self.magic_links = self.magic_links.saturating_add(other.magic_links);
+        self.webauthn_challenges = self
+            .webauthn_challenges
+            .saturating_add(other.webauthn_challenges);
+        self.topology_plans = self.topology_plans.saturating_add(other.topology_plans);
+        self.topology_operations = self
+            .topology_operations
+            .saturating_add(other.topology_operations);
+        self.webhook_deliveries = self
+            .webhook_deliveries
+            .saturating_add(other.webhook_deliveries);
+        self.topology_event_outbox = self
+            .topology_event_outbox
+            .saturating_add(other.topology_event_outbox);
+        self.worker_job_executions = self
+            .worker_job_executions
+            .saturating_add(other.worker_job_executions);
+        self.oci_provider_inventory_entries = self
+            .oci_provider_inventory_entries
+            .saturating_add(other.oci_provider_inventory_entries);
+        self.oci_provider_inventory_generations = self
+            .oci_provider_inventory_generations
+            .saturating_add(other.oci_provider_inventory_generations);
+        self.cache_write_ticket_parts = self
+            .cache_write_ticket_parts
+            .saturating_add(other.cache_write_ticket_parts);
+        self.cache_write_tickets = self
+            .cache_write_tickets
+            .saturating_add(other.cache_write_tickets);
+        self.object_deletion_attempt_receipts = self
+            .object_deletion_attempt_receipts
+            .saturating_add(other.object_deletion_attempt_receipts);
+        self.object_deletion_jobs = self
+            .object_deletion_jobs
+            .saturating_add(other.object_deletion_jobs);
+        self.oci_upload_sessions = self
+            .oci_upload_sessions
+            .saturating_add(other.oci_upload_sessions);
+        self.oci_gc_runs = self.oci_gc_runs.saturating_add(other.oci_gc_runs);
+        self.cache_gc_marks = self.cache_gc_marks.saturating_add(other.cache_gc_marks);
+        self.cache_gc_plans = self.cache_gc_plans.saturating_add(other.cache_gc_plans);
+        self.staged_releases = self.staged_releases.saturating_add(other.staged_releases);
+    }
+}
+
+impl Database {
+    /// Runs one bounded-batch retention pruning pass across all expired
+    /// authentication and terminal operational tables.
+    ///
+    /// Dependent child rows are pruned before their parents (for example,
+    /// `object_deletion_attempt_receipts` before `object_deletion_jobs`, and
+    /// both before `topology_operations`) so foreign-key checks always succeed.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `policy` fails validation or any database statement
+    /// fails.
+    pub async fn prune_retention_batch(
+        &self,
+        now: i64,
+        policy: &RetentionPrunePolicy,
+    ) -> Result<RetentionPruneReport> {
+        policy.validate()?;
+
+        let limit = policy.batch_size;
+        let op_cutoff = now.saturating_sub(policy.operational_retention_secs);
+        let gc_cutoff = now.saturating_sub(policy.gc_retention_secs);
+        let abandoned_staged_cutoff = now.saturating_sub(policy.abandoned_staged_release_ttl_secs);
+
+        // 1. Expired authentication artifacts (pruned once expires_at <= now - skew grace).
+        let sessions = self.prune_expired_sessions(now, limit).await?;
+        let device_codes = self.prune_expired_device_codes(now, limit).await?;
+        let magic_links = self.prune_expired_magic_links(now, limit).await?;
+        let webauthn_challenges = self.prune_expired_webauthn_challenges(now, limit).await?;
+
+        // 2. Operational logs, plans, outbox, and completed job executions.
+        let topology_plans = self.prune_expired_topology_plans(op_cutoff, limit).await?;
+        let webhook_deliveries = self
+            .prune_terminal_webhook_deliveries(op_cutoff, limit)
+            .await?;
+        let topology_event_outbox = self
+            .prune_materialized_topology_outbox(op_cutoff, limit)
+            .await?;
+        let worker_job_executions = self.prune_completed_worker_jobs(op_cutoff, limit).await?;
+
+        // 3. Superseded OCI provider inventory (entries first, then empty generations).
+        let oci_provider_inventory_entries = self
+            .prune_superseded_oci_inventory_entries(op_cutoff, limit)
+            .await?;
+        let oci_provider_inventory_generations = self
+            .prune_superseded_oci_inventory_generations(op_cutoff, limit)
+            .await?;
+
+        // 4. Terminal cache write tickets (parts first, then empty tickets).
+        let cache_write_ticket_parts = self
+            .prune_terminal_cache_write_ticket_parts(op_cutoff, limit)
+            .await?;
+        let cache_write_tickets = self
+            .prune_terminal_cache_write_tickets(op_cutoff, limit)
+            .await?;
+
+        // 5. Terminal object deletion receipts, jobs, and upload sessions.
+        let object_deletion_attempt_receipts = self
+            .prune_terminal_object_deletion_receipts(op_cutoff, limit)
+            .await?;
+        let object_deletion_jobs = self
+            .prune_terminal_object_deletion_jobs(op_cutoff, limit)
+            .await?;
+        let oci_upload_sessions = self
+            .prune_terminal_oci_upload_sessions(op_cutoff, limit)
+            .await?;
+
+        // 6. Terminal GC runs, old cache GC plans, and superseded cache GC marks
+        // (plans before marks so newly unreferenced generations drain in one pass).
+        let oci_gc_runs = self.prune_terminal_oci_gc_runs(gc_cutoff, limit).await?;
+        let cache_gc_plans = self.prune_old_cache_gc_plans(gc_cutoff, limit).await?;
+        let cache_gc_marks = self
+            .prune_superseded_cache_gc_marks(gc_cutoff, limit)
+            .await?;
+
+        // 7. Terminal topology operations (after plans and deletion jobs that reference them).
+        let topology_operations = self
+            .prune_terminal_topology_operations(op_cutoff, limit)
+            .await?;
+
+        // 8. Abandoned staged releases stuck in draft past grace TTL.
+        let staged_releases = self
+            .prune_abandoned_staged_releases(abandoned_staged_cutoff, limit)
+            .await?;
+
+        Ok(RetentionPruneReport {
+            sessions,
+            device_codes,
+            magic_links,
+            webauthn_challenges,
+            topology_plans,
+            topology_operations,
+            webhook_deliveries,
+            topology_event_outbox,
+            worker_job_executions,
+            oci_provider_inventory_entries,
+            oci_provider_inventory_generations,
+            cache_write_ticket_parts,
+            cache_write_tickets,
+            object_deletion_attempt_receipts,
+            object_deletion_jobs,
+            oci_upload_sessions,
+            oci_gc_runs,
+            cache_gc_marks,
+            cache_gc_plans,
+            staged_releases,
+        })
+    }
+
+    /// Prunes up to `limit` expired rows from `sessions`, leaving a clock-skew
+    /// grace margin of [`RETENTION_CLOCK_SKEW_GRACE_SECS`] before `now`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `limit` is out of range or the query fails.
+    pub async fn prune_expired_sessions(&self, now: i64, limit: i64) -> Result<u64> {
+        ensure_batch_limit(limit)?;
+        let cutoff = now.saturating_sub(RETENTION_CLOCK_SKEW_GRACE_SECS);
+        self.backend
+            .execute(
+                "DELETE FROM sessions
+                 WHERE id_hash IN (
+                   SELECT id_hash FROM (
+                     SELECT id_hash FROM sessions
+                     WHERE expires_at <= ?1
+                     ORDER BY expires_at, id_hash
+                     LIMIT ?2
+                   ) AS expired_sessions
+                 )",
+                &vals![cutoff, limit],
+            )
+            .await
+    }
+
+    /// Prunes up to `limit` expired rows from `device_codes`, leaving a
+    /// clock-skew grace margin of [`RETENTION_CLOCK_SKEW_GRACE_SECS`] before
+    /// `now`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `limit` is out of range or the query fails.
+    pub async fn prune_expired_device_codes(&self, now: i64, limit: i64) -> Result<u64> {
+        ensure_batch_limit(limit)?;
+        let cutoff = now.saturating_sub(RETENTION_CLOCK_SKEW_GRACE_SECS);
+        self.backend
+            .execute(
+                "DELETE FROM device_codes
+                 WHERE device_code_hash IN (
+                   SELECT device_code_hash FROM (
+                     SELECT device_code_hash FROM device_codes
+                     WHERE expires_at <= ?1
+                     ORDER BY expires_at, device_code_hash
+                     LIMIT ?2
+                   ) AS expired_device_codes
+                 )",
+                &vals![cutoff, limit],
+            )
+            .await
+    }
+
+    /// Prunes up to `limit` expired rows from `magic_links`, leaving a
+    /// clock-skew grace margin of [`RETENTION_CLOCK_SKEW_GRACE_SECS`] before
+    /// `now`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `limit` is out of range or the query fails.
+    pub async fn prune_expired_magic_links(&self, now: i64, limit: i64) -> Result<u64> {
+        ensure_batch_limit(limit)?;
+        let cutoff = now.saturating_sub(RETENTION_CLOCK_SKEW_GRACE_SECS);
+        self.backend
+            .execute(
+                "DELETE FROM magic_links
+                 WHERE token_hash IN (
+                   SELECT token_hash FROM (
+                     SELECT token_hash FROM magic_links
+                     WHERE expires_at <= ?1
+                     ORDER BY expires_at, token_hash
+                     LIMIT ?2
+                   ) AS expired_magic_links
+                 )",
+                &vals![cutoff, limit],
+            )
+            .await
+    }
+
+    /// Prunes up to `limit` expired rows from `webauthn_challenges`, leaving a
+    /// clock-skew grace margin of [`RETENTION_CLOCK_SKEW_GRACE_SECS`] before
+    /// `now`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `limit` is out of range or the query fails.
+    pub async fn prune_expired_webauthn_challenges(&self, now: i64, limit: i64) -> Result<u64> {
+        ensure_batch_limit(limit)?;
+        let cutoff = now.saturating_sub(RETENTION_CLOCK_SKEW_GRACE_SECS);
+        self.backend
+            .execute(
+                "DELETE FROM webauthn_challenges
+                 WHERE challenge IN (
+                   SELECT challenge FROM (
+                     SELECT challenge FROM webauthn_challenges
+                     WHERE expires_at <= ?1
+                     ORDER BY expires_at, challenge
+                     LIMIT ?2
+                   ) AS expired_webauthn_challenges
+                 )",
+                &vals![cutoff, limit],
+            )
+            .await
+    }
+
+    /// Prunes up to `limit` expired unapplied, unreserved rows from
+    /// `topology_plans` that are not referenced by any storage-authority
+    /// revision or attestation.
+    ///
+    /// Reserved plans (`apply_idempotency_key IS NOT NULL`) are preserved so
+    /// split apply recovery never loses the record of a committed mutation.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `limit` is out of range or the query fails.
+    pub async fn prune_expired_topology_plans(&self, cutoff: i64, limit: i64) -> Result<u64> {
+        ensure_batch_limit(limit)?;
+        self.backend
+            .execute(
+                "DELETE FROM topology_plans
+                 WHERE plan_id IN (
+                   SELECT plan_id FROM (
+                     SELECT p.plan_id FROM topology_plans p
+                     WHERE p.applied_at IS NULL
+                       AND p.apply_idempotency_key IS NULL
+                       AND p.expires_at <= ?1
+                       AND NOT EXISTS (
+                         SELECT 1 FROM physical_storage_authorities a
+                         WHERE a.creation_plan_id = p.plan_id
+                       )
+                       AND NOT EXISTS (
+                         SELECT 1 FROM physical_storage_aliases a
+                         WHERE a.approval_plan_id = p.plan_id
+                       )
+                       AND NOT EXISTS (
+                         SELECT 1 FROM binding_storage_authority_revisions r
+                         WHERE r.approval_plan_id = p.plan_id
+                       )
+                       AND NOT EXISTS (
+                         SELECT 1 FROM storage_authority_attestations t
+                         WHERE t.approval_plan_id = p.plan_id
+                       )
+                       AND NOT EXISTS (
+                         SELECT 1 FROM storage_authority_admission_revisions r
+                         WHERE r.approval_plan_id = p.plan_id
+                       )
+                     ORDER BY p.expires_at, p.plan_id
+                     LIMIT ?2
+                   ) AS expired_topology_plans
+                 )",
+                &vals![cutoff, limit],
+            )
+            .await
+    }
+
+    /// Prunes up to `limit` terminal `webhook_deliveries` (`delivered` or
+    /// `failed`) older than `cutoff`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `limit` is out of range or the query fails.
+    pub async fn prune_terminal_webhook_deliveries(&self, cutoff: i64, limit: i64) -> Result<u64> {
+        ensure_batch_limit(limit)?;
+        self.backend
+            .execute(
+                "DELETE FROM webhook_deliveries
+                 WHERE id IN (
+                   SELECT id FROM (
+                     SELECT id FROM webhook_deliveries
+                     WHERE status IN ('delivered', 'failed')
+                       AND COALESCE(delivered_at, created_at) <= ?1
+                     ORDER BY COALESCE(delivered_at, created_at), id
+                     LIMIT ?2
+                   ) AS terminal_webhook_deliveries
+                 )",
+                &vals![cutoff, limit],
+            )
+            .await
+    }
+
+    /// Prunes up to `limit` materialized rows from `topology_event_outbox`
+    /// older than `cutoff`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `limit` is out of range or the query fails.
+    pub async fn prune_materialized_topology_outbox(&self, cutoff: i64, limit: i64) -> Result<u64> {
+        ensure_batch_limit(limit)?;
+        self.backend
+            .execute(
+                "DELETE FROM topology_event_outbox
+                 WHERE event_id IN (
+                   SELECT event_id FROM (
+                     SELECT event_id FROM topology_event_outbox
+                     WHERE materialized_at IS NOT NULL
+                       AND materialized_at <= ?1
+                     ORDER BY materialized_at, event_id
+                     LIMIT ?2
+                   ) AS materialized_topology_outbox
+                 )",
+                &vals![cutoff, limit],
+            )
+            .await
+    }
+
+    /// Prunes up to `limit` completed rows from `worker_job_executions` older
+    /// than `cutoff`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `limit` is out of range or the query fails.
+    pub async fn prune_completed_worker_jobs(&self, cutoff: i64, limit: i64) -> Result<u64> {
+        ensure_batch_limit(limit)?;
+        self.backend
+            .execute(
+                "DELETE FROM worker_job_executions
+                 WHERE operation_id IN (
+                   SELECT operation_id FROM (
+                     SELECT operation_id FROM worker_job_executions
+                     WHERE state = 'completed'
+                       AND completed_at IS NOT NULL
+                       AND completed_at <= ?1
+                     ORDER BY completed_at, operation_id
+                     LIMIT ?2
+                   ) AS completed_worker_jobs
+                 )",
+                &vals![cutoff, limit],
+            )
+            .await
+    }
+
+    /// Prunes up to `limit` `oci_provider_inventory_entries` belonging to
+    /// superseded, unreferenced, terminal inventory generations older than
+    /// `cutoff`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `limit` is out of range or any database operation
+    /// fails.
+    pub async fn prune_superseded_oci_inventory_entries(
+        &self,
+        cutoff: i64,
+        limit: i64,
+    ) -> Result<u64> {
+        ensure_batch_limit(limit)?;
+        let rows = self
+            .backend
+            .query(
+                "SELECT e.generation_id, e.object_key
+                 FROM oci_provider_inventory_entries e
+                 JOIN oci_provider_inventory_generations g ON g.id = e.generation_id
+                 WHERE g.state IN ('complete', 'failed')
+                   AND g.completed_at IS NOT NULL
+                   AND g.completed_at <= ?1
+                   AND NOT EXISTS (
+                     SELECT 1 FROM oci_provider_inventory_heads h
+                     WHERE h.generation_id = g.id
+                   )
+                   AND NOT EXISTS (
+                     SELECT 1 FROM oci_untracked_repair_plans r
+                     WHERE r.inventory_generation_id = g.id
+                   )
+                 ORDER BY g.completed_at, e.generation_id, e.object_key
+                 LIMIT ?2",
+                &vals![cutoff, limit],
+            )
+            .await?;
+        if rows.is_empty() {
+            return Ok(0);
+        }
+        let mut statements = Vec::with_capacity(rows.len());
+        for row in &rows {
+            let generation_id: String = row.get(0)?;
+            let object_key: String = row.get(1)?;
+            statements.push(Statement::new(
+                "DELETE FROM oci_provider_inventory_entries
+                 WHERE generation_id = ?1 AND object_key = ?2",
+                vals![generation_id, object_key],
+            ));
+        }
+        self.backend.batch(&statements).await?;
+        Ok(u64::try_from(rows.len())?)
+    }
+
+    /// Prunes up to `limit` superseded, empty, terminal
+    /// `oci_provider_inventory_generations` older than `cutoff`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `limit` is out of range or the query fails.
+    pub async fn prune_superseded_oci_inventory_generations(
+        &self,
+        cutoff: i64,
+        limit: i64,
+    ) -> Result<u64> {
+        ensure_batch_limit(limit)?;
+        self.backend
+            .execute(
+                "DELETE FROM oci_provider_inventory_generations
+                 WHERE id IN (
+                   SELECT id FROM (
+                     SELECT g.id FROM oci_provider_inventory_generations g
+                     WHERE g.state IN ('complete', 'failed')
+                       AND g.completed_at IS NOT NULL
+                       AND g.completed_at <= ?1
+                       AND NOT EXISTS (
+                         SELECT 1 FROM oci_provider_inventory_heads h
+                         WHERE h.generation_id = g.id
+                       )
+                       AND NOT EXISTS (
+                         SELECT 1 FROM oci_untracked_repair_plans r
+                         WHERE r.inventory_generation_id = g.id
+                       )
+                       AND NOT EXISTS (
+                         SELECT 1 FROM oci_provider_inventory_entries e
+                         WHERE e.generation_id = g.id
+                       )
+                     ORDER BY g.completed_at, g.id
+                     LIMIT ?2
+                   ) AS superseded_oci_inventory_generations
+                 )",
+                &vals![cutoff, limit],
+            )
+            .await
+    }
+
+    /// Prunes up to `limit` `cache_write_ticket_parts` belonging to terminal,
+    /// unreferenced `cache_write_tickets` older than `cutoff`.
+    ///
+    /// Completed tickets whose uploads are not yet covered by a published
+    /// inventory generation (`covered_inventory_generation IS NULL`) are
+    /// preserved until coverage completes.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `limit` is out of range or any database operation
+    /// fails.
+    pub async fn prune_terminal_cache_write_ticket_parts(
+        &self,
+        cutoff: i64,
+        limit: i64,
+    ) -> Result<u64> {
+        ensure_batch_limit(limit)?;
+        let rows = self
+            .backend
+            .query(
+                "SELECT p.ticket_id, p.part_number
+                 FROM cache_write_ticket_parts p
+                 JOIN cache_write_tickets t ON t.ticket_id = p.ticket_id
+                 WHERE (
+                     (t.state = 'completed' AND t.covered_inventory_generation IS NOT NULL)
+                     OR t.state IN ('aborted', 'failed')
+                   )
+                   AND COALESCE(t.finished_at, t.expires_at) <= ?1
+                   AND NOT EXISTS (
+                     SELECT 1 FROM direct_upload_sessions d
+                     WHERE d.cache_ticket_id = t.ticket_id
+                   )
+                 ORDER BY COALESCE(t.finished_at, t.expires_at), p.ticket_id, p.part_number
+                 LIMIT ?2",
+                &vals![cutoff, limit],
+            )
+            .await?;
+        if rows.is_empty() {
+            return Ok(0);
+        }
+        let mut statements = Vec::with_capacity(rows.len());
+        for row in &rows {
+            let ticket_id: String = row.get(0)?;
+            let part_number: i64 = row.get(1)?;
+            statements.push(Statement::new(
+                "DELETE FROM cache_write_ticket_parts
+                 WHERE ticket_id = ?1 AND part_number = ?2",
+                vals![ticket_id, part_number],
+            ));
+        }
+        self.backend.batch(&statements).await?;
+        Ok(u64::try_from(rows.len())?)
+    }
+
+    /// Prunes up to `limit` terminal, unreferenced `cache_write_tickets` older
+    /// than `cutoff` whose part rows have already been drained.
+    ///
+    /// Completed tickets are pruned only once covered by a published inventory
+    /// generation (`covered_inventory_generation IS NOT NULL`); `aborted` and
+    /// `failed` tickets are pruned once past `cutoff`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `limit` is out of range or the query fails.
+    pub async fn prune_terminal_cache_write_tickets(&self, cutoff: i64, limit: i64) -> Result<u64> {
+        ensure_batch_limit(limit)?;
+        self.backend
+            .execute(
+                "DELETE FROM cache_write_tickets
+                 WHERE ticket_id IN (
+                   SELECT ticket_id FROM (
+                     SELECT t.ticket_id FROM cache_write_tickets t
+                     WHERE (
+                         (t.state = 'completed' AND t.covered_inventory_generation IS NOT NULL)
+                         OR t.state IN ('aborted', 'failed')
+                       )
+                       AND COALESCE(t.finished_at, t.expires_at) <= ?1
+                       AND NOT EXISTS (
+                         SELECT 1 FROM direct_upload_sessions d
+                         WHERE d.cache_ticket_id = t.ticket_id
+                       )
+                       AND NOT EXISTS (
+                         SELECT 1 FROM cache_write_ticket_parts p
+                         WHERE p.ticket_id = t.ticket_id
+                       )
+                     ORDER BY COALESCE(t.finished_at, t.expires_at), t.ticket_id
+                     LIMIT ?2
+                   ) AS terminal_cache_write_tickets
+                 )",
+                &vals![cutoff, limit],
+            )
+            .await
+    }
+
+    /// Prunes up to `limit` finalized `object_deletion_attempt_receipts`
+    /// belonging to terminal `object_deletion_jobs` older than `cutoff`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `limit` is out of range or the query fails.
+    pub async fn prune_terminal_object_deletion_receipts(
+        &self,
+        cutoff: i64,
+        limit: i64,
+    ) -> Result<u64> {
+        ensure_batch_limit(limit)?;
+        self.backend
+            .execute(
+                "DELETE FROM object_deletion_attempt_receipts
+                 WHERE request_id IN (
+                   SELECT request_id FROM (
+                     SELECT r.request_id
+                     FROM object_deletion_attempt_receipts r
+                     JOIN object_deletion_jobs j
+                       ON j.job_id = r.job_id AND j.cache_id = r.cache_id
+                     WHERE r.state = 'finalized'
+                       AND r.finalized_at IS NOT NULL
+                       AND r.finalized_at <= ?1
+                       AND j.state IN ('succeeded', 'abandoned', 'cancelled')
+                     ORDER BY r.finalized_at, r.request_id
+                     LIMIT ?2
+                   ) AS terminal_deletion_receipts
+                 )",
+                &vals![cutoff, limit],
+            )
+            .await
+    }
+
+    /// Prunes up to `limit` terminal `object_deletion_jobs` older than `cutoff`
+    /// that no longer have receipts or live GC action/operation references.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `limit` is out of range or the query fails.
+    pub async fn prune_terminal_object_deletion_jobs(
+        &self,
+        cutoff: i64,
+        limit: i64,
+    ) -> Result<u64> {
+        ensure_batch_limit(limit)?;
+        self.backend
+            .execute(
+                "DELETE FROM object_deletion_jobs
+                 WHERE job_id IN (
+                   SELECT job_id FROM (
+                     SELECT j.job_id FROM object_deletion_jobs j
+                     WHERE j.state IN ('succeeded', 'abandoned', 'cancelled')
+                       AND COALESCE(j.finished_at, j.created_at) <= ?1
+                       AND NOT EXISTS (
+                         SELECT 1 FROM object_deletion_attempt_receipts r
+                         WHERE r.job_id = j.job_id AND r.cache_id = j.cache_id
+                       )
+                       AND NOT EXISTS (
+                         SELECT 1 FROM cache_gc_retry_requests rr
+                         WHERE rr.job_id = j.job_id AND rr.cache_id = j.cache_id
+                       )
+                       AND NOT EXISTS (
+                         SELECT 1 FROM cache_gc_action_jobs aj
+                         WHERE aj.job_id = j.job_id AND aj.cache_id = j.cache_id
+                       )
+                       AND NOT EXISTS (
+                         SELECT 1 FROM cache_gc_operation_jobs oj
+                         WHERE oj.job_id = j.job_id AND oj.cache_id = j.cache_id
+                       )
+                     ORDER BY COALESCE(j.finished_at, j.created_at), j.job_id
+                     LIMIT ?2
+                   ) AS terminal_deletion_jobs
+                 )",
+                &vals![cutoff, limit],
+            )
+            .await
+    }
+
+    /// Prunes up to `limit` terminal `oci_upload_sessions` older than `cutoff`
+    /// whose staging cleanup is finished and that are not referenced by any
+    /// `direct_upload_sessions` row.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `limit` is out of range or the query fails.
+    pub async fn prune_terminal_oci_upload_sessions(&self, cutoff: i64, limit: i64) -> Result<u64> {
+        ensure_batch_limit(limit)?;
+        self.backend
+            .execute(
+                "DELETE FROM oci_upload_sessions
+                 WHERE id IN (
+                   SELECT id FROM (
+                     SELECT s.id FROM oci_upload_sessions s
+                     WHERE s.state IN ('complete', 'cancelled', 'failed')
+                       AND s.cleanup_state IN ('none', 'complete')
+                       AND COALESCE(s.finished_at, s.expires_at) <= ?1
+                       AND NOT EXISTS (
+                         SELECT 1 FROM direct_upload_sessions d
+                         WHERE d.oci_upload_id = s.id
+                       )
+                     ORDER BY COALESCE(s.finished_at, s.expires_at), s.id
+                     LIMIT ?2
+                   ) AS terminal_oci_upload_sessions
+                 )",
+                &vals![cutoff, limit],
+            )
+            .await
+    }
+
+    /// Prunes up to `limit` old terminal `oci_gc_runs` (`complete`, `aborted`,
+    /// `failed`) finished at or before `cutoff` without an active registry lock.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `limit` is out of range or the query fails.
+    pub async fn prune_terminal_oci_gc_runs(&self, cutoff: i64, limit: i64) -> Result<u64> {
+        ensure_batch_limit(limit)?;
+        self.backend
+            .execute(
+                "DELETE FROM oci_gc_runs
+                 WHERE id IN (
+                   SELECT id FROM (
+                     SELECT r.id FROM oci_gc_runs r
+                     WHERE r.state IN ('complete', 'aborted', 'failed')
+                       AND r.finished_at IS NOT NULL
+                       AND r.finished_at <= ?1
+                       AND NOT EXISTS (
+                         SELECT 1 FROM oci_gc_registry_locks l
+                         WHERE l.run_id = r.id
+                       )
+                     ORDER BY r.finished_at, r.id
+                     LIMIT ?2
+                   ) AS terminal_oci_gc_runs
+                 )",
+                &vals![cutoff, limit],
+            )
+            .await
+    }
+
+    /// Prunes up to `limit` `cache_gc_marks` belonging to superseded terminal
+    /// `cache_gc_generations` older than `cutoff` that are neither the active
+    /// head nor referenced by any remaining `cache_gc_plans`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `limit` is out of range or any database operation
+    /// fails.
+    pub async fn prune_superseded_cache_gc_marks(&self, cutoff: i64, limit: i64) -> Result<u64> {
+        ensure_batch_limit(limit)?;
+        let rows = self
+            .backend
+            .query(
+                "SELECT m.cache_id, m.generation_id, m.cache_object_id
+                 FROM cache_gc_marks m
+                 JOIN cache_gc_generations g
+                   ON g.generation_id = m.generation_id AND g.cache_id = m.cache_id
+                 WHERE g.state IN ('complete', 'failed')
+                   AND g.completed_at IS NOT NULL
+                   AND g.completed_at <= ?1
+                   AND NOT EXISTS (
+                     SELECT 1 FROM cache_gc_heads h
+                     WHERE h.cache_id = g.cache_id
+                       AND h.current_mark_generation_id = g.generation_id
+                   )
+                   AND NOT EXISTS (
+                     SELECT 1 FROM cache_gc_plans p
+                     WHERE p.cache_id = g.cache_id
+                       AND p.generation_id = g.generation_id
+                   )
+                 ORDER BY g.completed_at, m.cache_id, m.generation_id, m.cache_object_id
+                 LIMIT ?2",
+                &vals![cutoff, limit],
+            )
+            .await?;
+        if rows.is_empty() {
+            return Ok(0);
+        }
+        let mut statements = Vec::with_capacity(rows.len());
+        for row in &rows {
+            let cache_id: i64 = row.get(0)?;
+            let generation_id: String = row.get(1)?;
+            let cache_object_id: i64 = row.get(2)?;
+            statements.push(Statement::new(
+                "DELETE FROM cache_gc_marks
+                 WHERE cache_id = ?1 AND generation_id = ?2 AND cache_object_id = ?3",
+                vals![cache_id, generation_id, cache_object_id],
+            ));
+        }
+        self.backend.batch(&statements).await?;
+        Ok(u64::try_from(rows.len())?)
+    }
+
+    /// Prunes up to `limit` old expired unapplied or completed `cache_gc_plans`
+    /// older than `cutoff` together with their unreferenced plan-detail rows.
+    ///
+    /// Plans pinned by `cache_gc_heads` first-sweep acknowledgements or still
+    /// linked to `object_deletion_jobs` via `cache_gc_action_jobs` or
+    /// `cache_gc_operation_jobs` are preserved.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `limit` is out of range or any database operation
+    /// fails.
+    pub async fn prune_old_cache_gc_plans(&self, cutoff: i64, limit: i64) -> Result<u64> {
+        ensure_batch_limit(limit)?;
+        let rows = self
+            .backend
+            .query(
+                "SELECT p.plan_id, p.cache_id
+                 FROM cache_gc_plans p
+                 LEFT JOIN topology_operations op ON op.operation_id = p.operation_id
+                 WHERE (
+                     (p.applied_at IS NULL AND p.expires_at <= ?1)
+                     OR (
+                       p.applied_at IS NOT NULL
+                       AND op.state IN ('succeeded', 'failed', 'cancelled')
+                       AND op.finished_at IS NOT NULL
+                       AND op.finished_at <= ?1
+                     )
+                   )
+                   AND NOT EXISTS (
+                     SELECT 1 FROM cache_gc_action_jobs aj
+                     WHERE aj.plan_id = p.plan_id AND aj.cache_id = p.cache_id
+                   )
+                   AND NOT EXISTS (
+                     SELECT 1 FROM cache_gc_operation_jobs oj
+                     WHERE oj.plan_id = p.plan_id AND oj.cache_id = p.cache_id
+                   )
+                   AND NOT EXISTS (
+                     SELECT 1
+                     FROM cache_gc_first_sweep_acknowledgements ack
+                     JOIN cache_gc_heads h
+                       ON h.cache_id = ack.cache_id
+                      AND h.first_sweep_acknowledgement_id = ack.acknowledgement_id
+                     WHERE ack.gc_plan_id = p.plan_id AND ack.cache_id = p.cache_id
+                   )
+                 ORDER BY p.expires_at, p.plan_id
+                 LIMIT ?2",
+                &vals![cutoff, limit],
+            )
+            .await?;
+        if rows.is_empty() {
+            return Ok(0);
+        }
+        let mut statements = Vec::with_capacity(rows.len() * 9);
+        for row in &rows {
+            let plan_id: String = row.get(0)?;
+            let cache_id: i64 = row.get(1)?;
+            // Delete non-cascading grandchild rows before their parent detail
+            // tables, then delete the plan row itself.
+            for sql in [
+                "DELETE FROM cache_gc_action_dependencies WHERE plan_id = ?1 AND cache_id = ?2",
+                "DELETE FROM cache_gc_plan_object_actions WHERE plan_id = ?1 AND cache_id = ?2",
+                "DELETE FROM cache_gc_apply_assertions WHERE plan_id = ?1 AND cache_id = ?2",
+                "DELETE FROM cache_gc_plan_build_assertions WHERE plan_id = ?1 AND cache_id = ?2",
+                "DELETE FROM cache_gc_apply_claims WHERE plan_id = ?1 AND cache_id = ?2",
+                "DELETE FROM cache_gc_plan_objects WHERE plan_id = ?1 AND cache_id = ?2",
+                "DELETE FROM cache_gc_plan_actions WHERE plan_id = ?1 AND cache_id = ?2",
+                "DELETE FROM cache_gc_first_sweep_acknowledgements WHERE gc_plan_id = ?1 AND cache_id = ?2",
+                "DELETE FROM cache_gc_plans WHERE plan_id = ?1 AND cache_id = ?2",
+            ] {
+                statements.push(Statement::new(
+                    sql,
+                    vec![Value::Text(plan_id.clone()), Value::Int(cache_id)],
+                ));
+            }
+        }
+        self.backend.batch(&statements).await?;
+        Ok(u64::try_from(rows.len())?)
+    }
+
+    /// Prunes up to `limit` terminal `topology_operations` (`succeeded`,
+    /// `failed`, `cancelled`) finished at or before `cutoff` that are no longer
+    /// referenced by active fences, plans, or deletion jobs.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `limit` is out of range or the query fails.
+    pub async fn prune_terminal_topology_operations(&self, cutoff: i64, limit: i64) -> Result<u64> {
+        ensure_batch_limit(limit)?;
+        self.backend
+            .execute(
+                "DELETE FROM topology_operations
+                 WHERE operation_id IN (
+                   SELECT operation_id FROM (
+                     SELECT op.operation_id FROM topology_operations op
+                     WHERE op.state IN ('succeeded', 'failed', 'cancelled')
+                       AND op.finished_at IS NOT NULL
+                       AND op.finished_at <= ?1
+                       AND NOT EXISTS (
+                         SELECT 1 FROM cache_object_mutation_fences f
+                         WHERE f.operation_id = op.operation_id
+                       )
+                       AND NOT EXISTS (
+                         SELECT 1 FROM cache_gc_plans p
+                         WHERE p.operation_id = op.operation_id
+                       )
+                       AND NOT EXISTS (
+                         SELECT 1 FROM object_deletion_jobs j
+                         WHERE j.originating_operation_id = op.operation_id
+                       )
+                       AND NOT EXISTS (
+                         SELECT 1 FROM cache_gc_operation_jobs oj
+                         WHERE oj.operation_id = op.operation_id
+                       )
+                     ORDER BY op.finished_at, op.operation_id
+                     LIMIT ?2
+                   ) AS terminal_topology_operations
+                 )",
+                &vals![cutoff, limit],
+            )
+            .await
+    }
+
+    /// Prunes up to `limit` abandoned `staged_releases` stuck in `draft` whose
+    /// `updated_at` is at or before `cutoff`.
+    ///
+    /// `ready`, `releasing`, and `released` staged releases are never pruned
+    /// here because `releasing` releases are already publicly visible and must
+    /// be driven to completion by recovery.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `limit` is out of range or any database operation
+    /// fails.
+    pub async fn prune_abandoned_staged_releases(&self, cutoff: i64, limit: i64) -> Result<u64> {
+        ensure_batch_limit(limit)?;
+        let rows = self
+            .backend
+            .query(
+                "SELECT registry_id, stage_id
+                 FROM staged_releases
+                 WHERE state = 'draft'
+                   AND updated_at <= ?1
+                 ORDER BY updated_at, registry_id, stage_id
+                 LIMIT ?2",
+                &vals![cutoff, limit],
+            )
+            .await?;
+        if rows.is_empty() {
+            return Ok(0);
+        }
+        let mut statements = Vec::with_capacity(rows.len());
+        for row in &rows {
+            let registry_id: i64 = row.get(0)?;
+            let stage_id: String = row.get(1)?;
+            statements.push(Statement::new(
+                "DELETE FROM staged_releases
+                 WHERE registry_id = ?1 AND stage_id = ?2",
+                vals![registry_id, stage_id],
+            ));
+        }
+        self.backend.batch(&statements).await?;
+        Ok(u64::try_from(rows.len())?)
+    }
+}
+
+fn ensure_batch_limit(limit: i64) -> Result<()> {
+    ensure!(
+        (1..=MAX_PRUNE_BATCH_SIZE).contains(&limit),
+        "retention prune limit must be between 1 and {MAX_PRUNE_BATCH_SIZE}"
+    );
+    Ok(())
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use super::*;
+
+    async fn setup_db() -> Database {
+        Database::open_in_memory().await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn prunes_expired_auth_rows_in_bounded_batches_without_touching_live() {
+        let db = setup_db().await;
+        let now = 2_000_000;
+        let past_grace = now - RETENTION_CLOCK_SKEW_GRACE_SECS;
+        let user_id = db.create_user("prune@example.test", None).await.unwrap();
+
+        // Seed 3 expired-past-grace, 1 within skew grace (must keep), and 1 live session.
+        for i in 0..3 {
+            db.backend
+                .execute(
+                    "INSERT INTO sessions
+                       (id_hash, user_id, created_at, last_seen_at, expires_at, auth_level, last_authenticated_at)
+                     VALUES (?1, ?2, ?3, ?3, ?4, 0, ?3)",
+                    &vals![
+                        format!("expired-sess-{i}"),
+                        user_id,
+                        past_grace - 1000,
+                        past_grace - 10 + i
+                    ],
+                )
+                .await
+                .unwrap();
+        }
+        db.backend
+            .execute(
+                "INSERT INTO sessions
+                   (id_hash, user_id, created_at, last_seen_at, expires_at, auth_level, last_authenticated_at)
+                 VALUES ('grace-sess', ?1, ?2, ?2, ?3, 0, ?2),
+                        ('live-sess', ?1, ?4, ?4, ?5, 0, ?4)",
+                &vals![user_id, now - 100, now - 1, now, now + 3600],
+            )
+            .await
+            .unwrap();
+
+        // Seed expired-past-grace, within-skew-grace, and live device_codes, magic_links, webauthn_challenges.
+        db.backend
+            .execute(
+                "INSERT INTO device_codes
+                   (device_code_hash, user_code, scope_key, permissions, created_at, expires_at)
+                 VALUES ('dc-exp', 'AAAA-1111', 'instance', '[\"read\"]', ?1, ?2),
+                        ('dc-grace', 'CCCC-3333', 'instance', '[\"read\"]', ?3, ?4),
+                        ('dc-live', 'BBBB-2222', 'instance', '[\"read\"]', ?3, ?5)",
+                &vals![
+                    past_grace - 100,
+                    past_grace - 1,
+                    now - 100,
+                    now - 1,
+                    now + 300
+                ],
+            )
+            .await
+            .unwrap();
+        db.backend
+            .execute(
+                "INSERT INTO magic_links (token_hash, email, created_at, expires_at)
+                 VALUES ('ml-exp', 'a@example.test', ?1, ?2),
+                        ('ml-grace', 'c@example.test', ?3, ?4),
+                        ('ml-live', 'b@example.test', ?3, ?5)",
+                &vals![
+                    past_grace - 100,
+                    past_grace - 1,
+                    now - 100,
+                    now - 1,
+                    now + 300
+                ],
+            )
+            .await
+            .unwrap();
+        db.backend
+            .execute(
+                "INSERT INTO webauthn_challenges (challenge, user_id, kind, created_at, expires_at)
+                 VALUES ('wa-exp', ?1, 'assertion', ?2, ?3),
+                        ('wa-grace', ?1, 'assertion', ?4, ?5),
+                        ('wa-live', ?1, 'registration', ?4, ?6)",
+                &vals![
+                    user_id,
+                    past_grace - 100,
+                    past_grace - 1,
+                    now - 100,
+                    now - 1,
+                    now + 300
+                ],
+            )
+            .await
+            .unwrap();
+
+        // Batch size 2 deletes only 2 of the 3 expired sessions on pass 1.
+        let policy = RetentionPrunePolicy {
+            batch_size: 2,
+            ..RetentionPrunePolicy::default()
+        };
+        let first = db.prune_retention_batch(now, &policy).await.unwrap();
+        assert_eq!(first.sessions, 2);
+        assert_eq!(first.device_codes, 1);
+        assert_eq!(first.magic_links, 1);
+        assert_eq!(first.webauthn_challenges, 1);
+        assert!(first.has_more_work(2));
+
+        // Pass 2 drains the remaining 1 expired session and leaves all grace/live rows intact.
+        let second = db.prune_retention_batch(now, &policy).await.unwrap();
+        assert_eq!(second.sessions, 1);
+        assert_eq!(second.device_codes, 0);
+        assert_eq!(second.magic_links, 0);
+        assert_eq!(second.webauthn_challenges, 0);
+        assert!(!second.has_more_work(2));
+
+        let remaining_sessions: i64 = db
+            .backend
+            .query(
+                "SELECT COUNT(*) FROM sessions WHERE id_hash IN ('grace-sess', 'live-sess')",
+                &[],
+            )
+            .await
+            .unwrap()[0]
+            .get(0)
+            .unwrap();
+        assert_eq!(remaining_sessions, 2);
+        let remaining_dc: i64 = db
+            .backend
+            .query(
+                "SELECT COUNT(*) FROM device_codes WHERE device_code_hash IN ('dc-grace', 'dc-live')",
+                &[],
+            )
+            .await
+            .unwrap()[0]
+            .get(0)
+            .unwrap();
+        assert_eq!(remaining_dc, 2);
+        let remaining_ml: i64 = db
+            .backend
+            .query(
+                "SELECT COUNT(*) FROM magic_links WHERE token_hash IN ('ml-grace', 'ml-live')",
+                &[],
+            )
+            .await
+            .unwrap()[0]
+            .get(0)
+            .unwrap();
+        assert_eq!(remaining_ml, 2);
+        let remaining_wa: i64 = db
+            .backend
+            .query(
+                "SELECT COUNT(*) FROM webauthn_challenges WHERE challenge IN ('wa-grace', 'wa-live')",
+                &[],
+            )
+            .await
+            .unwrap()[0]
+            .get(0)
+            .unwrap();
+        assert_eq!(remaining_wa, 2);
+    }
+
+    #[tokio::test]
+    async fn prunes_operational_outbox_webhooks_jobs_plans_and_abandoned_staged_releases() {
+        let db = setup_db().await;
+        let now = 5_000_000;
+        let old = now - DEFAULT_OPERATIONAL_RETENTION_SECS - 100;
+        let recent = now - 60;
+
+        let org_id = db.create_org("acme", "Acme").await.unwrap();
+        let reg_id = db
+            .create_managed_registry(org_id, "", "pkgs", "public", &[], false)
+            .await
+            .unwrap();
+
+        // Topology plans: 1 expired unapplied old, 1 applied old (must keep), 1 fresh unapplied (must keep).
+        db.backend
+            .execute(
+                "INSERT INTO topology_plans
+                   (plan_id, plan_kind, actor_kind, actor_label, scope, input_versions_json,
+                    effects_json, warnings_json, created_at, expires_at, applied_at)
+                 VALUES
+                   ('plan-exp-old', 'test', 'system', 'sys', 'instance', '{}', '[]', '[]', ?1, ?2, NULL),
+                   ('plan-applied-old', 'test', 'system', 'sys', 'instance', '{}', '[]', '[]', ?1, ?2, ?2),
+                   ('plan-fresh', 'test', 'system', 'sys', 'instance', '{}', '[]', '[]', ?3, ?4, NULL)",
+                &vals![old - 60, old, recent, now + 3600],
+            )
+            .await
+            .unwrap();
+
+        // Topology operations: 1 old succeeded, 1 running (must keep), 1 recent succeeded (must keep).
+        db.backend
+            .execute(
+                "INSERT INTO topology_operations
+                   (operation_id, operation_kind, authorization_scope_key, control_permission,
+                    primary_target_kind, primary_target_stable_id, state, created_at, started_at, finished_at)
+                 VALUES
+                   ('op-old-done', 'probe', 'instance', 'topology.reconcile', 'domain', 'd1', 'succeeded', ?1, ?1, ?2),
+                   ('op-running', 'probe', 'instance', 'topology.reconcile', 'domain', 'd2', 'running', ?1, ?1, NULL),
+                   ('op-recent-done', 'probe', 'instance', 'topology.reconcile', 'domain', 'd3', 'succeeded', ?3, ?3, ?3)",
+                &vals![old - 10, old, recent],
+            )
+            .await
+            .unwrap();
+
+        // Webhook & deliveries: 1 old delivered, 1 old failed, 1 pending (must keep), 1 recent delivered (must keep).
+        let webhook_id = db
+            .backend
+            .execute_insert(
+                "INSERT INTO webhooks (org_id, url, secret_version_ref, credential_fingerprint, events, active, created_at)
+                 VALUES (?1, 'https://hook.example.test', 'hook/v1', ?2, '[\"index.completed\"]', 1, ?3)",
+                &vals![org_id, "b".repeat(64), old],
+            )
+            .await
+            .unwrap();
+        db.backend
+            .execute(
+                "INSERT INTO webhook_deliveries
+                   (delivery_id, outbox_event_id, webhook_id, event, payload, status, attempts,
+                    created_at, delivered_at, next_attempt_at)
+                 VALUES
+                   ('wd-old-del', 'ev1', ?1, 'index.completed', '{}', 'delivered', 1, ?2, ?2, NULL),
+                   ('wd-old-fail', 'ev2', ?1, 'index.completed', '{}', 'failed', 5, ?2, NULL, NULL),
+                   ('wd-pending', 'ev3', ?1, 'index.completed', '{}', 'pending', 1, ?2, NULL, ?3),
+                   ('wd-recent', 'ev4', ?1, 'index.completed', '{}', 'delivered', 1, ?4, ?4, NULL)",
+                &vals![webhook_id, old, now + 60, recent],
+            )
+            .await
+            .unwrap();
+
+        // Outbox: 1 old materialized, 1 unmaterialized (must keep).
+        db.backend
+            .execute(
+                "INSERT INTO topology_event_outbox
+                   (event_id, event_name, owner_scope_key, resource_kind, resource_stable_id,
+                    actor_kind, actor_label, payload_json, occurred_at, materialized_at)
+                 VALUES
+                   ('ob-old', 'registry.updated', 'instance', 'registry', 'r1', 'system', 'sys', '{}', ?1, ?1),
+                   ('ob-pending', 'registry.updated', 'instance', 'registry', 'r2', 'system', 'sys', '{}', ?1, NULL)",
+                &vals![old],
+            )
+            .await
+            .unwrap();
+
+        // Worker job executions: 1 old completed, 1 running (must keep).
+        db.backend
+            .execute(
+                "INSERT INTO worker_job_executions
+                   (operation_id, job_kind, payload_digest, state, claim_token, lease_expires_at,
+                    created_at, updated_at, completed_at)
+                 VALUES
+                   ('wj-old', 'reindex', 'aaa', 'completed', NULL, NULL, ?1, ?1, ?1),
+                   ('wj-run', 'reindex', 'bbb', 'running', 'tok', ?2, ?1, ?1, NULL)",
+                &vals![old, now + 300],
+            )
+            .await
+            .unwrap();
+
+        // Staged releases: 1 abandoned draft (prune), 1 old releasing (must keep!),
+        // 1 old ready (keep), 1 old released (keep), 1 fresh draft (keep).
+        let stale_stage = now - DEFAULT_ABANDONED_STAGED_RELEASE_TTL_SECS - 10;
+        db.backend
+            .execute(
+                "INSERT INTO staged_releases
+                   (registry_id, stage_id, current_revision, release_id, source_branch, source_commit,
+                    inventory_digest, object_count, total_bytes, state, created_at, updated_at)
+                 VALUES
+                   (?1, 'st-draft-old', 1, 'r1', 'main', 'c1', 'd1', 0, 0, 'draft', ?2, ?2),
+                   (?1, 'st-rel-old', 1, 'r2', 'main', 'c2', 'd2', 0, 0, 'releasing', ?2, ?2),
+                   (?1, 'st-ready-old', 1, 'r3', 'main', 'c3', 'd3', 0, 0, 'ready', ?2, ?2),
+                   (?1, 'st-released-old', 1, 'r4', 'main', 'c4', 'd4', 0, 0, 'released', ?2, ?2),
+                   (?1, 'st-draft-fresh', 1, 'r5', 'main', 'c5', 'd5', 0, 0, 'draft', ?3, ?3)",
+                &vals![reg_id, stale_stage, recent],
+            )
+            .await
+            .unwrap();
+
+        let report = db
+            .prune_retention_batch(now, &RetentionPrunePolicy::default())
+            .await
+            .unwrap();
+
+        assert_eq!(report.topology_plans, 1);
+        assert_eq!(report.topology_operations, 1);
+        assert_eq!(report.webhook_deliveries, 2);
+        assert_eq!(report.topology_event_outbox, 1);
+        assert_eq!(report.worker_job_executions, 1);
+        assert_eq!(report.staged_releases, 1);
+
+        // Verify live/protected rows survived untouched (including releasing staged releases).
+        let kept_plans: i64 = db
+            .backend
+            .query("SELECT COUNT(*) FROM topology_plans", &[])
+            .await
+            .unwrap()[0]
+            .get(0)
+            .unwrap();
+        assert_eq!(kept_plans, 2);
+        let kept_ops: i64 = db
+            .backend
+            .query("SELECT COUNT(*) FROM topology_operations", &[])
+            .await
+            .unwrap()[0]
+            .get(0)
+            .unwrap();
+        assert_eq!(kept_ops, 2);
+        let kept_staged: i64 = db
+            .backend
+            .query("SELECT COUNT(*) FROM staged_releases", &[])
+            .await
+            .unwrap()[0]
+            .get(0)
+            .unwrap();
+        assert_eq!(kept_staged, 4);
+        let releasing_kept: i64 = db
+            .backend
+            .query(
+                "SELECT COUNT(*) FROM staged_releases WHERE stage_id = 'st-rel-old'",
+                &[],
+            )
+            .await
+            .unwrap()[0]
+            .get(0)
+            .unwrap();
+        assert_eq!(releasing_kept, 1);
+    }
+
+    #[tokio::test]
+    async fn prunes_cache_gc_deletion_tickets_and_oci_tables_respecting_fks_and_heads() {
+        let db = crate::db::fixtures::cache_gc::deletion_fixture().await;
+        let now = 10_000_000_i64;
+        let old = now - DEFAULT_GC_RETENTION_SECS - 100;
+
+        // Seed write credential + write revision for cache_write_tickets.
+        db.backend
+            .execute(
+                "INSERT INTO binding_credential_revisions
+                   (binding_id, purpose, generation, secret_version_ref,
+                    validation_state, validated_at, credential_fingerprint, created_by, created_at)
+                 VALUES (1, 'write', 1, 'test-write-secret', 'valid', 1, 'fp-w', 'test', 1)",
+                &[],
+            )
+            .await
+            .unwrap();
+        db.backend
+            .execute(
+                "INSERT INTO binding_write_revisions
+                   (binding_id, revision, write_credential_version_ref, writes_supported,
+                    conditional_writes_supported, revision_fingerprint, capability_fingerprint,
+                    created_at, write_credential_generation)
+                 VALUES (1, 1, 'test-write-secret', 1, 1, 'rev-fp-1', 'cap-fp-1', 1, 1)",
+                &[],
+            )
+            .await
+            .unwrap();
+
+        // Cache write tickets: 1 old covered completed with 2 parts, 1 active with 1 part.
+        db.backend
+            .execute(
+                "INSERT INTO cache_write_tickets
+                   (ticket_id, cache_id, object_key, declared_size, uploaded_size, upload_kind,
+                    placement_id, placement_resource_version, placement_write_spec_version,
+                    binding_id, binding_resource_version, binding_write_revision,
+                    write_credential_purpose, write_credential_generation, starting_inventory_generation,
+                    covered_inventory_generation, state, active_cache_slot, expires_at, created_at, finished_at)
+                 VALUES
+                   ('tkt-old', 1, 'nar/old.nar', 100, 100, 'multipart', 1, 1, 1, 1, 1, 1, 'write', 1, 1,
+                    1, 'completed', NULL, ?1, ?2, ?1),
+                   ('tkt-live', 1, 'nar/live.nar', 100, 0, 'multipart', 1, 1, 1, 1, 1, 1, 'write', 1, 1,
+                    NULL, 'active', 1, ?3, ?4, NULL)",
+                &vals![old, old - 60, now + 3600, now],
+            )
+            .await
+            .unwrap();
+        let digest = "a".repeat(64);
+        db.backend
+            .execute(
+                "INSERT INTO cache_write_ticket_parts
+                   (ticket_id, part_number, admitted_size, body_digest, state, etag)
+                 VALUES
+                   ('tkt-old', 1, 50, ?1, 'confirmed', 'e1'),
+                   ('tkt-old', 2, 50, ?1, 'confirmed', 'e2'),
+                   ('tkt-live', 1, 50, ?1, 'admitted', NULL)",
+                &vals![digest],
+            )
+            .await
+            .unwrap();
+
+        // Object deletion jobs + attempt receipts:
+        // deletion_fixture() already has an active job on surface_object_id=1;
+        // add an old succeeded job with a finalized receipt to verify FK-safe pruning.
+        let cache_stable_id = "cache:00000000000000000000000000000001";
+        db.backend
+            .execute(
+                "INSERT INTO topology_operations
+                   (operation_id, operation_kind, authorization_scope_key, control_permission,
+                    primary_target_kind, primary_target_stable_id, state, created_at, started_at, finished_at)
+                 VALUES
+                   ('op-del-done', 'cache_gc_delete', 'instance', 'cache.gc.execute',
+                    'binary_cache', ?3, 'succeeded', ?1, ?1, ?2)",
+                &vals![old - 10, old, cache_stable_id],
+            )
+            .await
+            .unwrap();
+        db.backend
+            .execute(
+                "INSERT INTO object_deletion_jobs
+                   (job_id, cache_id, originating_operation_id, operation_target_kind,
+                    operation_target_stable_id, surface_object_id, placement_id, phase,
+                    expected_inventory_generation, binding_id, binding_resource_version,
+                    delete_credential_generation, state, active_slot, max_attempts,
+                    created_at, started_at, finished_at)
+                 VALUES
+                   ('job-old', 1, 'op-del-done', 'binary_cache', ?3, 1, 1, 'nar',
+                    1, 1, 1, 1, 'succeeded', NULL, 3, ?1, ?1, ?2)",
+                &vals![old - 10, old, cache_stable_id],
+            )
+            .await
+            .unwrap();
+        db.backend
+            .execute(
+                "INSERT INTO object_deletion_attempt_receipts
+                   (request_id, cache_id, job_id, attempt_number, placement_id, surface_object_id,
+                    object_key, expected_inventory_generation, binding_id, binding_resource_version,
+                    delete_credential_generation, state, outcome, requested_at, responded_at, finalized_at)
+                 VALUES
+                   ('rcpt-old', 1, 'job-old', 1, 1, 1, 'nar/object.nar', 1, 1, 1, 1,
+                    'finalized', 'deleted', ?1, ?1, ?2)",
+                &vals![old - 5, old],
+            )
+            .await
+            .unwrap();
+
+        // Cache GC generations, marks, heads, and plans:
+        // gen-old is superseded (not head); gen-head is current head (marks must survive!).
+        db.backend
+            .execute(
+                "INSERT INTO cache_gc_generations
+                   (generation_id, cache_id, state, cutoff_at, expected_epoch, root_generation,
+                    object_graph_generation, inventory_generation, gc_policy_version, topology_version,
+                    root_count, marked_object_count, coverage_error_count, created_at, completed_at)
+                 VALUES
+                   ('gen-old', 1, 'complete', ?1, 1, 1, 1, 1, 1, 1, 0, 1, 0, ?1, ?1),
+                   ('gen-head', 1, 'complete', ?1, 2, 1, 1, 1, 1, 1, 0, 1, 0, ?1, ?1)",
+                &vals![old],
+            )
+            .await
+            .unwrap();
+        db.backend
+            .execute(
+                "INSERT INTO cache_gc_marks (cache_id, generation_id, cache_object_id)
+                 VALUES (1, 'gen-old', 101), (1, 'gen-head', 202)",
+                &[],
+            )
+            .await
+            .unwrap();
+        db.backend
+            .execute(
+                "UPDATE cache_gc_heads SET current_mark_generation_id = 'gen-head' WHERE cache_id = 1",
+                &[],
+            )
+            .await
+            .unwrap();
+        // Old expired unapplied plan on gen-old + fresh plan on gen-head.
+        db.backend
+            .execute(
+                "INSERT INTO cache_gc_plans
+                   (plan_id, cache_id, generation_id, expected_epoch, input_versions_digest,
+                    manifest_digest, actor_scope_digest, confirmation_hash, created_by,
+                    request_idempotency_key, request_digest, created_at, expires_at)
+                 VALUES
+                   ('gc-plan-old', 1, 'gen-old', 1, 'd1', 'd2', 'd3', 'd4', 'admin', 'ik1', 'rd1', ?1, ?2),
+                   ('gc-plan-live', 1, 'gen-head', 2, 'd1', 'd2', 'd3', 'd4', 'admin', 'ik2', 'rd2', ?3, ?4)",
+                &vals![old - 60, old, now, now + 3600],
+            )
+            .await
+            .unwrap();
+
+        // Registry + placement + OCI inventory generations/entries + OCI GC runs.
+        let org_id = db.create_org("oci-org", "OCI Org").await.unwrap();
+        let reg_id = db
+            .create_managed_registry(org_id, "", "containers", "private", &[], false)
+            .await
+            .unwrap();
+        let reg_placement_id = db
+            .backend
+            .execute_insert(
+                "INSERT INTO surface_placements
+                   (registry_id, name, binding_id, consumer_scope_key,
+                    binding_grant_generation, binding_grant_state, prefix, kind,
+                    desired_state, desired_read_enabled, write_spec_version,
+                    requires_conditional_writes, created_at, updated_at)
+                 VALUES (?1, 'primary', 1, 'instance', 1, 'active', 'oci', 'complete',
+                         'active', 1, 1, 1, 1, 1)",
+                &vals![reg_id],
+            )
+            .await
+            .unwrap();
+        db.backend
+            .execute(
+                "INSERT INTO oci_provider_inventory_generations
+                   (id, registry_id, placement_id, collector_id, collector_claim_token,
+                    idempotency_key, source_kind, captured_mutation_epoch,
+                    placement_resource_version, placement_write_spec_version,
+                    placement_observation_version, binding_id, binding_resource_version,
+                    binding_write_revision, state, active_slot, inventory_digest,
+                    object_count, byte_count, untracked_object_count, started_at, observed_at, completed_at)
+                 VALUES
+                   ('inv-old', ?1, ?2, 'c1', 't1', 'k1', 'provider_enumeration_v1', 1, 1, 1, 1, 1, 1, 1,
+                    'complete', NULL, 'dig-old', 1, 10, 1, ?3, ?3, ?3),
+                   ('inv-head', ?1, ?2, 'c1', 't2', 'k2', 'provider_enumeration_v1', 2, 1, 1, 1, 1, 1, 1,
+                    'complete', NULL, 'dig-head', 1, 10, 1, ?3, ?3, ?3)",
+                &vals![reg_id, reg_placement_id, old],
+            )
+            .await
+            .unwrap();
+        db.backend
+            .execute(
+                "INSERT INTO oci_provider_inventory_heads
+                   (placement_id, registry_id, generation_id, updated_at)
+                 VALUES (?1, ?2, 'inv-head', ?3)",
+                &vals![reg_placement_id, reg_id, old],
+            )
+            .await
+            .unwrap();
+        db.backend
+            .execute(
+                "INSERT INTO oci_provider_inventory_entries
+                   (generation_id, registry_id, placement_id, object_key, object_digest,
+                    observed_hash, byte_size, strong_etag, classification)
+                 VALUES
+                   ('inv-old', ?1, ?2, 'blobs/old', 'sha256:1', 'sha256:1', 10, 'etag1', 'untracked'),
+                   ('inv-head', ?1, ?2, 'blobs/head', 'sha256:2', 'sha256:2', 10, 'etag2', 'untracked')",
+                &vals![reg_id, reg_placement_id],
+            )
+            .await
+            .unwrap();
+        db.backend
+            .execute(
+                "INSERT INTO oci_gc_runs
+                   (id, registry_id, actor_id, plan_idempotency_key, state, captured_mutation_epoch,
+                    policy_resource_version, policy_digest, root_set_digest, placement_inventory_digest,
+                    topology_digest, plan_digest, confirmation_hash, inventory_object_count,
+                    inventory_byte_size, reachable_object_count, planned_bytes, planned_objects,
+                    placement_action_count, expires_at, created_at, applied_at, finished_at)
+                 VALUES
+                   ('gc-run-old', ?1, 'actor', 'ik-old', 'complete', 1, 1, 'p', 'r', 'i', 't', 'pl', 'c',
+                    1, 10, 0, 10, 1, 1, ?2, ?3, ?3, ?2),
+                   ('gc-run-live', ?1, 'actor', 'ik-live', 'planned', 2, 1, 'p', 'r', 'i', 't', 'pl', 'c',
+                    1, 10, 0, 10, 1, 1, ?4, ?5, NULL, NULL)",
+                &vals![reg_id, old, old - 10, now + 3600, now],
+            )
+            .await
+            .unwrap();
+
+        // Pass 1 prunes gc-plan-old, then gen-old's cache_gc_marks (now unreferenced),
+        // plus entries, tickets/parts, receipts/jobs, and oci_gc_runs in a single pass.
+        let policy = RetentionPrunePolicy::default();
+        let pass1 = db.prune_retention_batch(now, &policy).await.unwrap();
+        assert_eq!(pass1.cache_write_ticket_parts, 2);
+        assert_eq!(pass1.cache_write_tickets, 1);
+        assert_eq!(pass1.object_deletion_attempt_receipts, 1);
+        assert_eq!(pass1.object_deletion_jobs, 1);
+        assert_eq!(pass1.topology_operations, 1);
+        assert_eq!(pass1.oci_provider_inventory_entries, 1);
+        assert_eq!(pass1.oci_provider_inventory_generations, 1);
+        assert_eq!(pass1.oci_gc_runs, 1);
+        assert_eq!(pass1.cache_gc_plans, 1);
+        assert_eq!(pass1.cache_gc_marks, 1);
+
+        // Verify live/head rows are completely intact and SQLite FK integrity passes!
+        let fk_violations: i64 = db
+            .backend
+            .query("SELECT COUNT(*) FROM pragma_foreign_key_check", &[])
+            .await
+            .unwrap()[0]
+            .get(0)
+            .unwrap();
+        assert_eq!(fk_violations, 0);
+
+        let head_marks: i64 = db
+            .backend
+            .query(
+                "SELECT COUNT(*) FROM cache_gc_marks WHERE generation_id = 'gen-head'",
+                &[],
+            )
+            .await
+            .unwrap()[0]
+            .get(0)
+            .unwrap();
+        assert_eq!(head_marks, 1);
+
+        let head_inv: i64 = db
+            .backend
+            .query(
+                "SELECT COUNT(*) FROM oci_provider_inventory_entries WHERE generation_id = 'inv-head'",
+                &[],
+            )
+            .await
+            .unwrap()[0]
+            .get(0)
+            .unwrap();
+        assert_eq!(head_inv, 1);
+    }
+
+    #[tokio::test]
+    async fn policy_validation_rejects_invalid_bounds() {
+        let db = setup_db().await;
+        assert!(db
+            .prune_retention_batch(
+                1000,
+                &RetentionPrunePolicy {
+                    batch_size: 0,
+                    ..RetentionPrunePolicy::default()
+                }
+            )
+            .await
+            .is_err());
+        assert!(db
+            .prune_retention_batch(
+                1000,
+                &RetentionPrunePolicy {
+                    batch_size: MAX_PRUNE_BATCH_SIZE + 1,
+                    ..RetentionPrunePolicy::default()
+                }
+            )
+            .await
+            .is_err());
+        assert!(db
+            .prune_retention_batch(
+                1000,
+                &RetentionPrunePolicy {
+                    operational_retention_secs: -1,
+                    ..RetentionPrunePolicy::default()
+                }
+            )
+            .await
+            .is_err());
+    }
+
+    #[tokio::test]
+    async fn prune_expired_topology_plans_preserves_reserved_plans() {
+        let db = setup_db().await;
+        let now = 5_000_000;
+        let old = now - DEFAULT_OPERATIONAL_RETENTION_SECS - 100;
+
+        db.backend
+            .execute(
+                "INSERT INTO topology_plans
+                   (plan_id, plan_kind, actor_kind, actor_label, scope, input_versions_json,
+                    effects_json, warnings_json, created_at, expires_at, applied_at, apply_idempotency_key)
+                 VALUES
+                   ('plan-unreserved-exp', 'test', 'system', 'sys', 'instance', '{}', '[]', '[]', ?1, ?2, NULL, NULL),
+                   ('plan-reserved-exp', 'test', 'system', 'sys', 'instance', '{}', '[]', '[]', ?1, ?2, NULL, 'apply-key-1')",
+                &vals![old - 60, old],
+            )
+            .await
+            .unwrap();
+
+        let pruned = db.prune_expired_topology_plans(old + 1, 100).await.unwrap();
+        assert_eq!(pruned, 1);
+
+        let surviving: Vec<String> = db
+            .backend
+            .query("SELECT plan_id FROM topology_plans ORDER BY plan_id", &[])
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|row| row.get(0).unwrap())
+            .collect();
+        assert_eq!(surviving, vec!["plan-reserved-exp"]);
+    }
+
+    #[tokio::test]
+    async fn prune_terminal_cache_write_tickets_preserves_uncovered_completed_tickets() {
+        let db = crate::db::fixtures::cache_gc::deletion_fixture().await;
+        let now = 10_000_000_i64;
+        let old = now - DEFAULT_OPERATIONAL_RETENTION_SECS - 100;
+
+        db.backend
+            .execute(
+                "INSERT INTO binding_credential_revisions
+                   (binding_id, purpose, generation, secret_version_ref,
+                    validation_state, validated_at, credential_fingerprint, created_by, created_at)
+                 VALUES (1, 'write', 1, 'test-write-secret', 'valid', 1, 'fp-w', 'test', 1)",
+                &[],
+            )
+            .await
+            .unwrap();
+        db.backend
+            .execute(
+                "INSERT INTO binding_write_revisions
+                   (binding_id, revision, write_credential_version_ref, writes_supported,
+                    conditional_writes_supported, revision_fingerprint, capability_fingerprint,
+                    created_at, write_credential_generation)
+                 VALUES (1, 1, 'test-write-secret', 1, 1, 'rev-fp-1', 'cap-fp-1', 1, 1)",
+                &[],
+            )
+            .await
+            .unwrap();
+
+        db.backend
+            .execute(
+                "INSERT INTO cache_write_tickets
+                   (ticket_id, cache_id, object_key, declared_size, uploaded_size, upload_kind,
+                    placement_id, placement_resource_version, placement_write_spec_version,
+                    binding_id, binding_resource_version, binding_write_revision,
+                    write_credential_purpose, write_credential_generation, starting_inventory_generation,
+                    covered_inventory_generation, state, active_cache_slot, expires_at, created_at, finished_at)
+                 VALUES
+                   ('tkt-uncovered', 1, 'nar/uncovered.nar', 100, 100, 'multipart', 1, 1, 1, 1, 1, 1, 'write', 1, 1,
+                    NULL, 'completed', NULL, ?1, ?2, ?1),
+                   ('tkt-covered', 1, 'nar/covered.nar', 100, 100, 'multipart', 1, 1, 1, 1, 1, 1, 'write', 1, 1,
+                    1, 'completed', NULL, ?1, ?2, ?1),
+                   ('tkt-aborted', 1, 'nar/aborted.nar', 100, 0, 'multipart', 1, 1, 1, 1, 1, 1, 'write', 1, 1,
+                    NULL, 'aborted', NULL, ?1, ?2, ?1)",
+                &vals![old, old - 60],
+            )
+            .await
+            .unwrap();
+        let digest = "b".repeat(64);
+        db.backend
+            .execute(
+                "INSERT INTO cache_write_ticket_parts
+                   (ticket_id, part_number, admitted_size, body_digest, state, etag)
+                 VALUES
+                   ('tkt-uncovered', 1, 100, ?1, 'confirmed', 'e1'),
+                   ('tkt-covered', 1, 100, ?1, 'confirmed', 'e2')",
+                &vals![digest],
+            )
+            .await
+            .unwrap();
+
+        let parts_pruned = db
+            .prune_terminal_cache_write_ticket_parts(old + 1, 100)
+            .await
+            .unwrap();
+        let tickets_pruned = db
+            .prune_terminal_cache_write_tickets(old + 1, 100)
+            .await
+            .unwrap();
+        assert_eq!(parts_pruned, 1);
+        assert_eq!(tickets_pruned, 2);
+
+        let surviving_tickets: Vec<String> = db
+            .backend
+            .query(
+                "SELECT ticket_id FROM cache_write_tickets ORDER BY ticket_id",
+                &[],
+            )
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|row| row.get(0).unwrap())
+            .collect();
+        assert_eq!(surviving_tickets, vec!["tkt-uncovered"]);
+        let surviving_parts: i64 = db
+            .backend
+            .query(
+                "SELECT COUNT(*) FROM cache_write_ticket_parts WHERE ticket_id = 'tkt-uncovered'",
+                &[],
+            )
+            .await
+            .unwrap()[0]
+            .get(0)
+            .unwrap();
+        assert_eq!(surviving_parts, 1);
+    }
+
+    #[tokio::test]
+    async fn prune_old_cache_gc_plans_deletes_non_cascading_child_tables() {
+        let db = crate::db::fixtures::cache_gc::deletion_fixture().await;
+        let now = 10_000_000_i64;
+        let old = now - DEFAULT_GC_RETENTION_SECS - 100;
+
+        // Add a second surface object so the plan can hold two actions with a dependency edge.
+        let second_surface_id = db
+            .backend
+            .execute_insert(
+                "INSERT INTO surface_objects
+                   (cache_id, object_key, object_kind, partition_key, size,
+                    lifecycle_state, created_at, updated_at, resource_version)
+                 VALUES (1, 'aaaaaaaaaaaa.narinfo', 'immutable', zeroblob(32), 64,
+                         'active', 1, 1, 1)",
+                &[],
+            )
+            .await
+            .unwrap();
+
+        db.backend
+            .execute(
+                "INSERT INTO cache_gc_generations
+                   (generation_id, cache_id, state, cutoff_at, expected_epoch, root_generation,
+                    object_graph_generation, inventory_generation, gc_policy_version, topology_version,
+                    root_count, marked_object_count, coverage_error_count, created_at, completed_at)
+                 VALUES ('gen-child', 1, 'complete', ?1, 1, 1, 1, 1, 1, 1, 0, 1, 0, ?1, ?1)",
+                &vals![old],
+            )
+            .await
+            .unwrap();
+        db.backend
+            .execute(
+                "INSERT INTO cache_gc_plans
+                   (plan_id, cache_id, generation_id, expected_epoch, input_versions_digest,
+                    manifest_digest, actor_scope_digest, confirmation_hash, created_by,
+                    request_idempotency_key, request_digest, created_at, expires_at)
+                 VALUES
+                   ('gc-plan-children', 1, 'gen-child', 1, 'd1', 'd2', 'd3', 'd4', 'admin', 'ik-c', 'rd-c', ?1, ?2)",
+                &vals![old - 60, old],
+            )
+            .await
+            .unwrap();
+        db.backend
+            .execute(
+                "INSERT INTO cache_gc_plan_objects
+                   (cache_id, plan_id, cache_object_id, store_hash, expected_object_version,
+                    expected_unreferenced_since, eligibility_reason, logical_bytes)
+                 VALUES (1, 'gc-plan-children', 42, '00000000000000000000000000000001', 1, ?1, 'ttl', 64)",
+                &vals![old - 120],
+            )
+            .await
+            .unwrap();
+        db.backend
+            .execute(
+                "INSERT INTO cache_gc_plan_actions
+                   (action_id, cache_id, plan_id, surface_object_id, placement_id, phase,
+                    expected_inventory_generation, binding_id, binding_resource_version,
+                    delete_credential_purpose, delete_credential_generation, estimated_reclaimable_bytes)
+                 VALUES
+                   ('act-narinfo', 1, 'gc-plan-children', ?1, 1, 'narinfo', 1, 1, 1, 'delete', 1, 64),
+                   ('act-nar', 1, 'gc-plan-children', 1, 1, 'nar', 1, 1, 1, 'delete', 1, 100)",
+                &vals![second_surface_id],
+            )
+            .await
+            .unwrap();
+        db.backend
+            .execute(
+                "INSERT INTO cache_gc_plan_object_actions
+                   (cache_id, plan_id, cache_object_id, action_id)
+                 VALUES
+                   (1, 'gc-plan-children', 42, 'act-narinfo'),
+                   (1, 'gc-plan-children', 42, 'act-nar')",
+                &[],
+            )
+            .await
+            .unwrap();
+        db.backend
+            .execute(
+                "INSERT INTO cache_gc_action_dependencies
+                   (cache_id, plan_id, action_id, prerequisite_action_id)
+                 VALUES (1, 'gc-plan-children', 'act-nar', 'act-narinfo')",
+                &[],
+            )
+            .await
+            .unwrap();
+        db.backend
+            .execute(
+                "INSERT INTO cache_gc_apply_claims
+                   (cache_id, plan_id, claim_id, expected_epoch, manifest_digest,
+                    actor_scope_digest, confirmation_hash, claimed_at)
+                 VALUES (1, 'gc-plan-children', 'claim-c', 1, 'd2', 'd3', 'd4', ?1)",
+                &vals![old],
+            )
+            .await
+            .unwrap();
+        db.backend
+            .execute(
+                "INSERT INTO cache_gc_apply_assertions
+                   (cache_id, plan_id, claim_id, ok, asserted_at)
+                 VALUES (1, 'gc-plan-children', 'claim-c', 1, ?1)",
+                &vals![old],
+            )
+            .await
+            .unwrap();
+
+        let pruned = db.prune_old_cache_gc_plans(old + 1, 100).await.unwrap();
+        assert_eq!(pruned, 1);
+
+        let fk_violations: i64 = db
+            .backend
+            .query("SELECT COUNT(*) FROM pragma_foreign_key_check", &[])
+            .await
+            .unwrap()[0]
+            .get(0)
+            .unwrap();
+        assert_eq!(fk_violations, 0);
+        for table in [
+            "cache_gc_plans",
+            "cache_gc_plan_objects",
+            "cache_gc_plan_actions",
+            "cache_gc_plan_object_actions",
+            "cache_gc_action_dependencies",
+            "cache_gc_apply_claims",
+            "cache_gc_apply_assertions",
+        ] {
+            let remaining: i64 = db
+                .backend
+                .query(
+                    &format!("SELECT COUNT(*) FROM {table} WHERE plan_id = 'gc-plan-children'"),
+                    &[],
+                )
+                .await
+                .unwrap()[0]
+                .get(0)
+                .unwrap();
+            assert_eq!(remaining, 0, "expected {table} rows to be pruned");
+        }
+    }
+}

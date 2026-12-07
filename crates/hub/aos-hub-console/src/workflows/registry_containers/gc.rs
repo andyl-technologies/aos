@@ -4,14 +4,15 @@
 //! freezes the retention policy, mutation epoch, root set, topology, and
 //! placement inventory before the destructive apply control is rendered.
 
+use crate::mutation::spawn_workflow_task as spawn_local;
 use leptos::prelude::*;
-use leptos::task::spawn_local;
 
 use crate::app::refresh;
 use crate::components::{InlineError, ReviewedPlanCard, StatusBadge};
+use crate::formatting::format_utc_timestamp;
 use crate::mutation::{
     container_gc_plan_is_applicable, effective_container_retention_version, idempotency_key,
-    reviewed_plan_resource_version, PendingPlan,
+    reviewed_plan_resource_version, watch_draft, PendingPlan,
 };
 use crate::transport::ApiClient;
 
@@ -104,12 +105,19 @@ fn ContainerRegistryPurgeFencePanel(client: ApiClient, registry: String) -> impl
     let action = RwSignal::new("begin".to_string());
     let expected_version = RwSignal::new(String::new());
     let status_plan_id = RwSignal::new(String::new());
-    let pending = RwSignal::new(None::<PendingPlan>);
-    let apply_version = RwSignal::new(None::<String>);
+    let pending = RwSignal::new(None::<(PendingPlan, String)>);
     let status = RwSignal::new(None::<aos_hub_api::ContainerRegistryPurgeFence>);
     let error = RwSignal::new(None::<String>);
     let busy = RwSignal::new(false);
     let can_manage = client.allows("registry.configure");
+    let draft_epoch = watch_draft(
+        move || {
+            let _ = action.get();
+            let _ = expected_version.get();
+        },
+        pending,
+        error,
+    );
 
     let plan_client = client.clone();
     let plan_registry = registry.clone();
@@ -130,6 +138,7 @@ fn ContainerRegistryPurgeFencePanel(client: ApiClient, registry: String) -> impl
                 return;
             }
         };
+        let planned_epoch = draft_epoch.get_untracked();
         let client = plan_client.clone();
         let key = idempotency_key("container-registry-purge-fence");
         let request = aos_hub_api::PlanContainerRegistryPurgeFenceRequest {
@@ -139,7 +148,6 @@ fn ContainerRegistryPurgeFencePanel(client: ApiClient, registry: String) -> impl
             idempotency_key: key.clone(),
         };
         pending.set(None);
-        apply_version.set(None);
         error.set(None);
         busy.set(true);
         spawn_local(async move {
@@ -148,11 +156,11 @@ fn ContainerRegistryPurgeFencePanel(client: ApiClient, registry: String) -> impl
                     match reviewed_plan_resource_version(&response).and_then(|version| {
                         PendingPlan::from_response(response, key).map(|plan| (version, plan))
                     }) {
-                        Ok((version, reviewed)) => {
+                        Ok((version, reviewed)) if draft_epoch.get_untracked() == planned_epoch => {
                             status_plan_id.set(reviewed.plan.plan_id.clone());
-                            apply_version.set(Some(version));
-                            pending.set(Some(reviewed));
+                            pending.set(Some((reviewed, version)));
                         }
+                        Ok(_) => {}
                         Err(detail) => error.set(Some(detail)),
                     }
                 }
@@ -164,9 +172,7 @@ fn ContainerRegistryPurgeFencePanel(client: ApiClient, registry: String) -> impl
 
     let apply_client = client.clone();
     let on_apply = Callback::new(move |()| {
-        let (Some(reviewed), Some(expected_resource_version)) =
-            (pending.get_untracked(), apply_version.get_untracked())
-        else {
+        let Some((reviewed, expected_resource_version)) = pending.get_untracked() else {
             return;
         };
         let client = apply_client.clone();
@@ -185,7 +191,6 @@ fn ContainerRegistryPurgeFencePanel(client: ApiClient, registry: String) -> impl
                         status_plan_id.set(fence.plan_id.clone());
                         status.set(Some(fence));
                         pending.set(None);
-                        apply_version.set(None);
                     }
                     None => error.set(Some("The Hub omitted the purge-fence status.".to_string())),
                 },
@@ -228,7 +233,7 @@ fn ContainerRegistryPurgeFencePanel(client: ApiClient, registry: String) -> impl
                 <button class="danger-button" type="button" disabled=move || busy.get() on:click=on_plan>"Create purge-fence plan"</button>
             })}
             {move || error.get().map(|detail| view! { <InlineError detail=detail/> })}
-            {move || pending.get().map(|reviewed| view! { <ReviewedPlanCard plan=reviewed.plan applying=busy.get() on_apply=on_apply on_cancel=Callback::new(move |()| { pending.set(None); apply_version.set(None); })/> })}
+            {move || pending.get().map(|(reviewed, _)| view! { <ReviewedPlanCard plan=reviewed.plan applying=busy.get() on_apply=on_apply on_cancel=Callback::new(move |()| pending.set(None))/> })}
             <div class="compact-list-row"><input prop:value=move || status_plan_id.get() on:input=move |event| status_plan_id.set(event_target_value(&event)) placeholder="Purge-fence plan ID"/><button class="secondary-button" type="button" disabled=move || busy.get() on:click=on_status>"Load status"</button></div>
             {move || status.get().map(|fence| {
                 let blockers = fence.blockers.unwrap_or_default();
@@ -571,7 +576,7 @@ fn ContainerGcPlanDetail(response: aos_hub_api::ContainerGcPlanResponse) -> impl
                 <div><span>"Planned bytes"</span><strong>{format_bytes(run.reclaimable_byte_size)}</strong></div>
                 <div><span>"Placement actions"</span><strong>{run.placement_action_count}</strong></div>
                 <div><span>"Mutation epoch"</span><code>{run.mutation_epoch}</code></div>
-                <div><span>"Expires"</span><strong>{run.expires_at}</strong></div>
+                <div><span>"Expires"</span><strong>{format_utc_timestamp(run.expires_at, "no expiry")}</strong></div>
             </div>
             <code class="digest-block">{run.plan_digest}</code>
             {(!response.blockers.is_empty()).then(|| view! {
@@ -677,6 +682,8 @@ fn ContainerGcRunDetail(client: ApiClient, registry: String, run_id: String) -> 
                     &aos_hub_api::ListContainerGcBlockersRequest {
                         registry: registry.clone(),
                         run_id: run_id.clone(),
+                        page_size: 100,
+                        page_token: String::new(),
                     },
                 )
                 .await?;
@@ -714,7 +721,27 @@ fn ContainerGcRunDetail(client: ApiClient, registry: String, run_id: String) -> 
                                     <div class="resource-identity"><div><span>"Generation"</span><code>{run.run_id}</code></div><div><span>"State"</span><strong>{run.state}</strong></div><div><span>"Root set"</span><code>{run.root_set_digest}</code></div><div><span>"Inventory"</span><code>{run.placement_inventory_digest}</code></div><div><span>"Topology"</span><code>{run.topology_digest}</code></div></div>
                                     {cancellable.then(|| view! { <ContainerGcRunCancel client=cancel_client registry=cancel_registry run=cancel_run/> })}
                                     {(!blockers.blockers.is_empty()).then(|| view! { <div class="notice warning"><strong>"Blockers"</strong><ul>{blockers.blockers.iter().cloned().map(|blocker| view! { <li><code>{blocker.kind}</code>" — "{blocker.detail}</li> }).collect_view()}</ul></div> })}
-                                    <div class="subworkflow-grid"><div class="subworkflow"><h3>"Candidate preview"</h3><p>{format!("{} loaded{}", candidates.candidates.len(), if candidates.next_page_token.is_empty() { "" } else { " · more available" })}</p><ul>{candidates.candidates.iter().cloned().map(|candidate| view! { <li><code>{candidate.digest}</code>" · "{format_bytes(candidate.byte_size)}</li> }).collect_view()}</ul></div><div class="subworkflow"><h3>"Placement actions"</h3><p>{format!("{} loaded{}", actions.actions.len(), if actions.next_page_token.is_empty() { "" } else { " · more available" })}</p><ul>{actions.actions.iter().cloned().map(|action| view! { <li><code>{action.placement_name}</code>" · "{action.state}" · "<code>{action.digest}</code><span class="muted">{format!("{} · ETag {} · binding revision {} · credential generation {} · version {}", action.object_key, action.expected_strong_etag, action.binding_write_revision, action.delete_credential_generation, action.resource_version)}</span></li> }).collect_view()}</ul></div></div>
+                                    <div class="subworkflow-grid"><div class="subworkflow"><h3>"Candidate preview"</h3><p>{format!("{} loaded{}", candidates.candidates.len(), if candidates.next_page_token.is_empty() { "" } else { " · more available" })}</p><ul>{candidates.candidates.iter().cloned().map(|candidate| view! { <li><code>{candidate.digest}</code>" · "{format_bytes(candidate.byte_size)}</li> }).collect_view()}</ul></div><div class="subworkflow"><h3>"Placement actions"</h3><p>{format!("{} loaded{}", actions.actions.len(), if actions.next_page_token.is_empty() { "" } else { " · more available" })}</p><ul>{actions.actions.iter().cloned().map(|action| {
+                                        let object_version = action.expected_provider_version
+                                            .filter(|version| !version.is_empty())
+                                            .unwrap_or_else(|| "Not recorded".into());
+                                        let action_evidence = format!(
+                                            "{} · ETag {} · binding revision {} · credential generation {} · action version {}",
+                                            action.object_key,
+                                            action.expected_strong_etag,
+                                            action.binding_write_revision,
+                                            action.delete_credential_generation,
+                                            action.resource_version,
+                                        );
+
+                                        view! {
+                                            <li>
+                                                <code>{action.placement_name}</code>" · "{action.state}" · "<code>{action.digest}</code>
+                                                <span class="muted">{action_evidence}</span>
+                                                <span class="muted">"Object version: "<code>{object_version}</code></span>
+                                            </li>
+                                        }
+                                    }).collect_view()}</ul></div></div>
                                 }.into_any()
                             }
                             Err(failure) => view! { <InlineError detail=failure.to_string()/> }.into_any(),

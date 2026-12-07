@@ -7,7 +7,10 @@
 
 use clap::Subcommand;
 
-use super::{HubAccessArgs, HubPaginationArgs, HubReviewedApplyArgs, HubReviewedPlanArgs};
+use super::{
+    HubAccessArgs, HubPaginationArgs, HubReviewedApplyArgs, HubReviewedOperationApplyArgs,
+    HubReviewedPlanArgs,
+};
 
 #[derive(Subcommand)]
 pub enum HubContainerCmd {
@@ -452,7 +455,7 @@ pub enum HubContainerGcCmd {
         retire_registry: bool,
     },
     /// Apply one reviewed garbage-collection plan
-    Apply(HubReviewedApplyArgs),
+    Apply(HubReviewedOperationApplyArgs),
     /// Cancel one unapplied plan so it stops blocking registry deletion
     Cancel {
         #[command(flatten)]

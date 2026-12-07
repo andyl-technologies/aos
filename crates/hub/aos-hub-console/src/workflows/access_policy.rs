@@ -183,6 +183,20 @@ pub(super) fn AccessPolicyFields(
     #[prop(default = Vec::new())] boundaries: Vec<aos_hub_api::NetworkPolicy>,
 ) -> impl IntoView {
     let selected_boundaries = boundaries.clone();
+    let default_boundaries = boundaries.clone();
+    Effect::new(move |_| {
+        if signals.kind.get() == "private-network"
+            && signals.boundary_id.get().is_empty()
+            && !default_boundaries.is_empty()
+        {
+            if let Some(first) = default_boundaries.first() {
+                signals.boundary_id.set(first.stable_id.clone());
+                signals
+                    .boundary_revision
+                    .set(first.default_revision.to_string());
+            }
+        }
+    });
     let on_boundary_change = Callback::new(move |value: String| {
         signals.boundary_id.set(value.clone());
         let revision = selected_boundaries
@@ -214,10 +228,58 @@ pub(super) fn AccessPolicyFields(
                 <label class="full-field"><span>"Client mechanisms (one kind=secret-ref per line)"</span><textarea required prop:value=move || signals.mechanisms.get() on:input=move |event| signals.mechanisms.set(event_target_value(&event))></textarea></label>
                 <label class="full-field"><span>"Client classes (one per line)"</span><textarea prop:value=move || signals.client_classes.get() on:input=move |event| signals.client_classes.set(event_target_value(&event))></textarea></label>
             }.into_any(),
-            "private-network" => { let on_boundary_change = on_boundary_change.clone(); view! {
-                <label><span>"Network policy"</span><select required prop:value=move || signals.boundary_id.get() on:change=move |event| on_boundary_change.run(event_target_value(&event))>{boundaries.iter().map(|boundary| view! { <option value=boundary.stable_id.clone()>{format!("{} · {}", boundary.name, boundary.kind)}</option> }).collect_view()}{(!signals.boundary_id.get_untracked().is_empty() && !boundaries.iter().any(|boundary| boundary.stable_id == signals.boundary_id.get_untracked())).then(|| view! { <option value=signals.boundary_id.get_untracked()>{"Currently pinned boundary"}</option> })}</select>{boundaries.is_empty().then(|| view! { <small>"No selectable network policies are available in this scope."</small> })}</label>
-                <label><span>"Boundary revision"</span><select required prop:value=move || signals.boundary_revision.get()><option value=signals.boundary_revision.get_untracked()>{format!("Pinned revision {}", signals.boundary_revision.get_untracked())}</option>{boundaries.iter().filter(|boundary| boundary.stable_id == signals.boundary_id.get_untracked()).map(|boundary| view! { <option value=boundary.default_revision.to_string()>{format!("Current revision {}", boundary.default_revision)}</option> }).collect_view()}</select></label>
-            }.into_any() },
+            "private-network" => {
+                let on_boundary_change = on_boundary_change.clone();
+                let boundary_options = boundaries.clone();
+                let revision_boundaries = boundaries.clone();
+                view! {
+                    <label>
+                        <span>"Network policy"</span>
+                        <select
+                            required
+                            prop:value=move || signals.boundary_id.get()
+                            on:change=move |event| on_boundary_change.run(event_target_value(&event))
+                        >
+                            {boundary_options.iter().map(|boundary| view! {
+                                <option value=boundary.stable_id.clone()>{format!("{} · {}", boundary.name, boundary.kind)}</option>
+                            }).collect_view()}
+                            {move || {
+                                let current = signals.boundary_id.get();
+                                (!current.is_empty() && !boundary_options.iter().any(|boundary| boundary.stable_id == current))
+                                    .then(|| view! { <option value=current>{"Currently pinned boundary"}</option> })
+                            }}
+                        </select>
+                        {boundaries.is_empty().then(|| view! { <small>"No selectable network policies are available in this scope."</small> })}
+                    </label>
+                    <label>
+                        <span>"Boundary revision"</span>
+                        <select
+                            required
+                            prop:value=move || signals.boundary_revision.get()
+                            on:change=move |event| signals.boundary_revision.set(event_target_value(&event))
+                        >
+                            {move || {
+                                let selected_id = signals.boundary_id.get();
+                                let current_rev = signals.boundary_revision.get();
+                                let default_rev = revision_boundaries
+                                    .iter()
+                                    .find(|boundary| boundary.stable_id == selected_id)
+                                    .map(|boundary| boundary.default_revision.to_string());
+                                let show_pinned = !current_rev.is_empty()
+                                    && default_rev.as_deref() != Some(current_rev.as_str());
+                                view! {
+                                    {default_rev.map(|rev| view! {
+                                        <option value=rev.clone()>{format!("Current revision {rev}")}</option>
+                                    })}
+                                    {show_pinned.then(|| view! {
+                                        <option value=current_rev.clone()>{format!("Pinned revision {current_rev}")}</option>
+                                    })}
+                                }
+                            }}
+                        </select>
+                    </label>
+                }.into_any()
+            },
             _ => ().into_any(),
         }}
     }

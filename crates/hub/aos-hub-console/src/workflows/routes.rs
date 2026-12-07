@@ -40,7 +40,7 @@ pub(super) fn RouteWorkflow(route: ConsoleRoute, client: ApiClient) -> impl Into
 }
 
 #[component]
-fn Routes(client: ApiClient, surface: aos_hub_api::SurfaceRef) -> impl IntoView {
+pub(super) fn Routes(client: ApiClient, surface: aos_hub_api::SurfaceRef) -> impl IntoView {
     let can_manage = client.allows("route.manage");
     let setup_access = delivery_setup_access(&client.session().route_permissions);
     let choices_requested = RwSignal::new(false);
@@ -300,6 +300,7 @@ fn RouteFields(
     choices: RouteCreateChoices,
 ) -> impl IntoView {
     let endpoints = choices.endpoints.clone();
+    let generation_endpoints = choices.endpoints.clone();
     let selected_endpoints = choices.endpoints;
     let placements = choices.placements.clone();
     let policies = choices.policies.clone();
@@ -332,7 +333,32 @@ fn RouteFields(
     });
     view! {
         {if immutable_identity { view! { <label><span>"Endpoint"</span><select disabled aria-disabled="true" prop:value=move || signals.endpoint_id.get()>{endpoints.iter().map(|endpoint| view! { <option value=endpoint.stable_id.clone()>{endpoint_option_label(endpoint)}</option> }).collect_view()}</select></label> }.into_any() } else { view! { <label><span>"Endpoint"</span><select required prop:value=move || signals.endpoint_id.get() on:change=on_endpoint_change>{endpoints.iter().map(|endpoint| view! { <option value=endpoint.stable_id.clone()>{endpoint_option_label(endpoint)}</option> }).collect_view()}</select></label><label><span>"Base path"</span><input required prop:value=move || signals.base_path.get() on:input=move |event| signals.base_path.set(event_target_value(&event))/></label> }.into_any() }}
-        <label><span>"Endpoint generation"</span><select required prop:value=move || signals.endpoint_generation.get() on:change=move |event| signals.endpoint_generation.set(event_target_value(&event))>{endpoints.iter().filter(|endpoint| endpoint.stable_id == signals.endpoint_id.get_untracked()).map(|endpoint| view! { <option value=endpoint.desired_generation.to_string()>{format!("Current generation {}", endpoint.desired_generation)}</option> }).collect_view()}<option value=signals.endpoint_generation.get_untracked()>{format!("Pinned generation {}", signals.endpoint_generation.get_untracked())}</option></select></label>
+        <label>
+            <span>"Endpoint generation"</span>
+            <select
+                required
+                prop:value=move || signals.endpoint_generation.get()
+                on:change=move |event| signals.endpoint_generation.set(event_target_value(&event))
+            >
+                {move || {
+                    let selected_id = signals.endpoint_id.get();
+                    let pinned = signals.endpoint_generation.get();
+                    let current = generation_endpoints
+                        .iter()
+                        .find(|endpoint| endpoint.stable_id == selected_id)
+                        .map(|endpoint| endpoint.desired_generation.to_string());
+                    let show_pinned = !pinned.is_empty() && current.as_deref() != Some(pinned.as_str());
+                    view! {
+                        {current.map(|gen_str| view! {
+                            <option value=gen_str.clone()>{format!("Current generation {gen_str}")}</option>
+                        })}
+                        {show_pinned.then(|| view! {
+                            <option value=pinned.clone()>{format!("Pinned generation {pinned}")}</option>
+                        })}
+                    }
+                }}
+            </select>
+        </label>
         <label><span>"Delivery mode"</span><select prop:value=move || signals.mode.get() on:change=move |event| signals.mode.set(event_target_value(&event))><option value="hub-proxy">"Hub proxy"</option><option value="hub-redirect">"Hub redirect"</option><option value="direct">"Direct gateway"</option></select></label>
         {move || if signals.mode.get() == "direct" { view! { <label><span>"Placement"</span><select required prop:value=move || signals.target_ref.get() on:change=move |event| signals.target_ref.set(event_target_value(&event))>{placements.iter().map(|placement| view! { <option value=placement.name.clone()>{format!("{} · {}", placement.name, placement.binding_name)}</option> }).collect_view()}</select></label><label><span>"Gateway"</span><select required prop:value=move || signals.gateway_ref.get() on:change=move |event| signals.gateway_ref.set(event_target_value(&event))>{gateways.iter().map(|gateway| view! { <option value=format!("{}@{}", gateway.stable_id, gateway.desired_generation)>{gateway_option_label(gateway)}</option> }).collect_view()}</select></label> }.into_any() } else { let boundaries = boundaries.clone(); let on_target_kind_change = on_target_kind_change.clone(); let policies = policies.clone(); let placements = placements.clone(); view! { <label><span>"Target kind"</span><select prop:value=move || signals.target_kind.get() on:change=move |event| on_target_kind_change.run(event_target_value(&event))><option value="placement">"Placement"</option><option value="policy">"Placement policy revision"</option></select></label>{move || { let policies = policies.clone(); let placements = placements.clone(); if signals.target_kind.get() == "policy" { view! { <label><span>"Placement policy"</span><select required prop:value=move || signals.target_ref.get() on:change=move |event| signals.target_ref.set(event_target_value(&event))>{policies.iter().map(|policy| view! { <option value=format!("{}@{}", policy.name, policy.current_revision)>{format!("{} · revision {}", policy.name, policy.current_revision)}</option> }).collect_view()}</select></label> }.into_any() } else { view! { <label><span>"Placement"</span><select required prop:value=move || signals.target_ref.get() on:change=move |event| signals.target_ref.set(event_target_value(&event))>{placements.iter().map(|placement| view! { <option value=placement.name.clone()>{format!("{} · {}", placement.name, placement.binding_name)}</option> }).collect_view()}</select></label> }.into_any() }}}<AccessPolicyFields signals=signals.access allow_hub_auth=true boundaries=boundaries/> }.into_any() }}
         <label class="checkbox-field"><input type="checkbox" prop:checked=move || signals.serves_git.get() on:change=move |event| signals.serves_git.set(event_target_checked(&event))/><span>"Serve Git"</span></label><label class="checkbox-field"><input type="checkbox" prop:checked=move || signals.serves_cache.get() on:change=move |event| signals.serves_cache.set(event_target_checked(&event))/><span>"Serve Nix cache"</span></label><label class="checkbox-field"><input type="checkbox" prop:checked=move || signals.serves_web.get() on:change=move |event| signals.serves_web.set(event_target_checked(&event))/><span>"Serve Web"</span></label><label class="checkbox-field"><input type="checkbox" prop:checked=move || signals.serves_oci.get() on:change=move |event| signals.serves_oci.set(event_target_checked(&event))/><span>"Serve OCI"</span></label>
@@ -1157,7 +1183,7 @@ fn apply_route(
         });
     })
 }
-fn registry_surface(path: &str) -> aos_hub_api::SurfaceRef {
+pub(super) fn registry_surface(path: &str) -> aos_hub_api::SurfaceRef {
     aos_hub_api::SurfaceRef {
         target: Some(aos_hub_api::surface_ref::Target::RegistrySlug(
             path.to_string(),

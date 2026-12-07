@@ -181,6 +181,9 @@ pub enum CacheCmd {
 /// Shared authentication flags across all cache subcommands.
 #[derive(Args)]
 pub struct CacheAuthArgs {
+    #[command(flatten)]
+    pub direct_upload: super::DirectUploadArgs,
+
     // --- HTTP ---
     /// AOS provisioning token (AOS_CACHE_TOKEN or AOS_TOKEN env)
     #[arg(long, env = "AOS_CACHE_TOKEN", hide_env_values = true)]

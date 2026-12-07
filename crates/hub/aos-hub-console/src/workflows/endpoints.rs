@@ -10,8 +10,10 @@ use crate::mutation::spawn_workflow_task as spawn_local;
 use leptos::ev::SubmitEvent;
 use leptos::prelude::*;
 
-use crate::components::{HashValue, HelpTooltip, InlineError, ReviewedPlanCard, StatusBadge};
-use crate::mutation::{idempotency_key, PendingPlan};
+use crate::components::{
+    HashValue, HelpTooltip, InlineError, ProviderProbeEditor, ReviewedPlanCard, StatusBadge,
+};
+use crate::mutation::{idempotency_key, watch_draft, PendingPlan};
 use crate::route::{ConsoleRoute, ConsoleScope};
 use crate::transport::ApiClient;
 
@@ -255,6 +257,25 @@ fn EndpointCreateForm(
     let pending = RwSignal::new(None::<PendingPlan>);
     let error = RwSignal::new(None::<String>);
     let busy = RwSignal::new(false);
+    let draft_epoch = watch_draft(
+        move || {
+            let _ = stable_id.get();
+            let _ = scheme.get();
+            let _ = host_kind.get();
+            let _ = host.get();
+            let _ = port.get();
+            let _ = boundary_id.get();
+            let _ = boundary_revision.get();
+            let _ = ingress.get();
+            let _ = listener_ref.get();
+            let _ = tls_provider.get();
+            let _ = certificate_ref.get();
+            let _ = require_client_certificate.get();
+            let _ = probe_ref.get();
+        },
+        pending,
+        error,
+    );
     let domain_choices = choices.domains.clone();
     let boundary_choices = choices.boundaries.clone();
     let selected_domains = choices.domains.clone();
@@ -353,6 +374,7 @@ fn EndpointCreateForm(
             idempotency_key: idempotency_key.clone(),
             update_mask: vec!["identity".into(), "revision".into()],
         };
+        let planned_epoch = draft_epoch.get_untracked();
         busy.set(true);
         error.set(None);
         spawn_local(async move {
@@ -364,18 +386,22 @@ fn EndpointCreateForm(
                 .await
                 .map_err(|failure| failure.to_string())
                 .and_then(|response| PendingPlan::from_response(response, idempotency_key));
-            match result {
-                Ok(reviewed) => pending.set(Some(reviewed)),
-                Err(detail) => error.set(Some(detail)),
-            };
+            if draft_epoch.get_untracked() == planned_epoch {
+                match result {
+                    Ok(reviewed) => pending.set(Some(reviewed)),
+                    Err(detail) => error.set(Some(detail)),
+                };
+            }
             busy.set(false);
         });
     };
+    let apply_return_path = return_path.clone();
     let on_apply = Callback::new(move |()| {
         let Some(reviewed) = pending.get_untracked() else {
             return;
         };
         let client = client.clone();
+        let destination = apply_return_path.clone();
         busy.set(true);
         spawn_local(async move {
             match client
@@ -385,7 +411,7 @@ fn EndpointCreateForm(
                 )
                 .await
             {
-                Ok(_) => reload(),
+                Ok(_) => crate::app::navigate(&destination),
                 Err(failure) => error.set(Some(failure.to_string())),
             };
             busy.set(false);
@@ -404,7 +430,7 @@ fn EndpointCreateForm(
                 } else {
                     view! { <label><span>"IP address"</span><input required prop:value=move || host.get() on:input=move |event| host.set(event_target_value(&event))/></label> }.into_any()
                 }}
-                <label><span>"Port"</span><input readonly aria-readonly="true" prop:value=move || port.get()/><small>"Uses the selected scheme's standard port."</small></label>
+                <label><span>"Port"</span><input required type="number" min="1" max="65535" prop:value=move || port.get() on:input=move |event| port.set(event_target_value(&event))/><small>"Defaults to the scheme's standard port (443 or 80); custom ports 1–65535 are supported."</small></label>
                 <label><span>"Network policy"</span><select required prop:value=move || boundary_id.get() on:change=on_boundary_change>{boundary_choices.iter().map(|boundary| view! { <option value=boundary.stable_id.clone()>{format!("{} · {}", boundary.name, boundary.kind)}</option> }).collect_view()}</select>{boundary_choices.is_empty().then(|| view! { <small>"No network policies exist in this scope. Create one before adding an endpoint."</small> })}</label>
                 <label><span>"Boundary revision"</span><input readonly aria-readonly="true" prop:value=move || boundary_revision.get()/><small>"Pins the boundary's current default revision."</small></label>
                 <label><span>"Ingress kind"</span><select prop:value=move || ingress.get() on:change=move |event| ingress.set(event_target_value(&event))><option value="external">"External ingress (CDN or object storage)"</option><option value="hub">"AOS Hub"</option><option value="layer7">"Layer 7 provider"</option></select></label>
@@ -420,7 +446,7 @@ fn EndpointCreateForm(
                     })}
                     <label class="checkbox-field"><input type="checkbox" prop:checked=move || require_client_certificate.get() on:change=move |event| require_client_certificate.set(event_target_checked(&event))/><span>"Require client certificate"</span></label>
                 })}
-                <label class="full-field"><span>"Provider probe"</span><textarea rows="4" prop:value=move || probe_ref.get() on:input=move |event| probe_ref.set(event_target_value(&event))></textarea><small>"Optional opaque probe configuration handle; this is not a Hub resource ID."</small></label>
+                <ProviderProbeEditor probe_ref=probe_ref/>
                 <div class="form-actions"><a class="secondary-button" href=return_path>"Cancel"</a><button class="button" type="submit" disabled=move || busy.get() || host.get().is_empty() || boundary_id.get().is_empty()>"Review creation"</button></div>
             </form>
             {move || error.get().map(|detail| view! { <InlineError detail=detail/> })}
@@ -462,7 +488,7 @@ fn EndpointRevisionFields(
     probe_ref: RwSignal<String>,
     #[prop(default = true)] show_boundary: bool,
 ) -> impl IntoView {
-    view! { {show_boundary.then(|| view! { <label><span>"Boundary revision"</span><input required type="number" min="1" prop:value=move || boundary_revision.get() on:input=move |event| boundary_revision.set(event_target_value(&event))/></label> })}<label><span>"Ingress kind"</span><select prop:value=move || ingress.get() on:change=move |event| ingress.set(event_target_value(&event))><option value="hub">"AOS Hub"</option><option value="external">"External ingress"</option><option value="layer7">"Layer 7 provider"</option></select></label>{if managed_domain { view! { <p class="field-note full-field">"Listener and certificate configuration come from this endpoint's managed domain."</p> }.into_any() } else { view! { <label><span>"Provider listener"</span><input required prop:value=move || listener_ref.get() on:input=move |event| listener_ref.set(event_target_value(&event))/><small>"Opaque listener handle supplied by the selected ingress provider."</small></label>{is_https.then(|| view! { <label><span>"TLS provider"</span><input required prop:value=move || tls_provider.get() on:input=move |event| tls_provider.set(event_target_value(&event))/></label><label><span>"Provider certificate"</span><input required prop:value=move || certificate_ref.get() on:input=move |event| certificate_ref.set(event_target_value(&event))/><small>"Opaque certificate or secret handle supplied by the TLS provider."</small></label><label class="checkbox-field"><input type="checkbox" prop:checked=move || require_client_certificate.get() on:change=move |event| require_client_certificate.set(event_target_checked(&event))/><span>"Require client certificate"</span></label> })} }.into_any() }}<label class="full-field"><span>"Provider probe"</span><textarea rows="4" prop:value=move || probe_ref.get() on:input=move |event| probe_ref.set(event_target_value(&event))></textarea><small>"Optional opaque probe configuration handle; this is not a Hub resource ID."</small></label> }
+    view! { {show_boundary.then(|| view! { <label><span>"Boundary revision"</span><input required type="number" min="1" prop:value=move || boundary_revision.get() on:input=move |event| boundary_revision.set(event_target_value(&event))/></label> })}<label><span>"Ingress kind"</span><select prop:value=move || ingress.get() on:change=move |event| ingress.set(event_target_value(&event))><option value="hub">"AOS Hub"</option><option value="external">"External ingress"</option><option value="layer7">"Layer 7 provider"</option></select></label>{if managed_domain { view! { <p class="field-note full-field">"Listener and certificate configuration come from this endpoint's managed domain."</p> }.into_any() } else { view! { <label><span>"Provider listener"</span><input required prop:value=move || listener_ref.get() on:input=move |event| listener_ref.set(event_target_value(&event))/><small>"Opaque listener handle supplied by the selected ingress provider."</small></label>{is_https.then(|| view! { <label><span>"TLS provider"</span><input required prop:value=move || tls_provider.get() on:input=move |event| tls_provider.set(event_target_value(&event))/></label><label><span>"Provider certificate"</span><input required prop:value=move || certificate_ref.get() on:input=move |event| certificate_ref.set(event_target_value(&event))/><small>"Opaque certificate or secret handle supplied by the TLS provider."</small></label><label class="checkbox-field"><input type="checkbox" prop:checked=move || require_client_certificate.get() on:change=move |event| require_client_certificate.set(event_target_checked(&event))/><span>"Require client certificate"</span></label> })} }.into_any() }}<ProviderProbeEditor probe_ref=probe_ref/> }
 }
 
 #[component]
@@ -612,6 +638,19 @@ fn EndpointStage(client: ApiClient, endpoint: aos_hub_api::Endpoint) -> impl Int
     let pending = RwSignal::new(None::<PendingPlan>);
     let error = RwSignal::new(None::<String>);
     let busy = RwSignal::new(false);
+    let draft_epoch = watch_draft(
+        move || {
+            let _ = boundary_revision.get();
+            let _ = ingress.get();
+            let _ = listener_ref.get();
+            let _ = tls_provider.get();
+            let _ = certificate_ref.get();
+            let _ = require_client_certificate.get();
+            let _ = probe_ref.get();
+        },
+        pending,
+        error,
+    );
     let endpoint_id = endpoint.stable_id;
     let version = endpoint.resource_version;
     let plan_client = client.clone();
@@ -643,6 +682,7 @@ fn EndpointStage(client: ApiClient, endpoint: aos_hub_api::Endpoint) -> impl Int
             idempotency_key: idempotency_key.clone(),
             update_mask: vec!["revision".into()],
         };
+        let planned_epoch = draft_epoch.get_untracked();
         busy.set(true);
         error.set(None);
         spawn_local(async move {
@@ -654,10 +694,12 @@ fn EndpointStage(client: ApiClient, endpoint: aos_hub_api::Endpoint) -> impl Int
                 .await
                 .map_err(|failure| failure.to_string())
                 .and_then(|response| PendingPlan::from_response(response, idempotency_key));
-            match result {
-                Ok(reviewed) => pending.set(Some(reviewed)),
-                Err(detail) => error.set(Some(detail)),
-            };
+            if draft_epoch.get_untracked() == planned_epoch {
+                match result {
+                    Ok(reviewed) => pending.set(Some(reviewed)),
+                    Err(detail) => error.set(Some(detail)),
+                };
+            }
             busy.set(false);
         });
     };
@@ -694,6 +736,13 @@ fn EndpointGrants(
     let pending = RwSignal::new(None::<PendingPlan>);
     let error = RwSignal::new(None::<String>);
     let busy = RwSignal::new(false);
+    let draft_epoch = watch_draft(
+        move || {
+            let _ = scope.get();
+        },
+        pending,
+        error,
+    );
     let endpoint_id = endpoint.stable_id.clone();
     let generation = endpoint.desired_generation;
     let version = endpoint.resource_version;
@@ -710,6 +759,7 @@ fn EndpointGrants(
             &version,
             idempotency_key.clone(),
         );
+        let planned_epoch = draft_epoch.get_untracked();
         busy.set(true);
         error.set(None);
         spawn_local(async move {
@@ -721,10 +771,12 @@ fn EndpointGrants(
                 .await
                 .map_err(|failure| failure.to_string())
                 .and_then(|response| PendingPlan::from_response(response, idempotency_key));
-            match result {
-                Ok(reviewed) => pending.set(Some(reviewed)),
-                Err(detail) => error.set(Some(detail)),
-            };
+            if draft_epoch.get_untracked() == planned_epoch {
+                match result {
+                    Ok(reviewed) => pending.set(Some(reviewed)),
+                    Err(detail) => error.set(Some(detail)),
+                };
+            }
             busy.set(false);
         });
     };

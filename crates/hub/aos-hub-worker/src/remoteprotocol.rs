@@ -7,8 +7,26 @@
 
 use anyhow::{Context as _, Result};
 use serde::{Deserialize, Serialize};
+use subtle::ConstantTimeEq as _;
 
-use aos_hub_db::value::{Row, Value};
+use aos_hub_db::value::Row;
+use aos_hub_db::value::Value;
+
+/// Dedicated Worker secret authenticating internal Worker-to-`HubDb` RPCs.
+///
+/// When unset, the Worker falls back to `HUB_SEAL_KEY` for backward
+/// compatibility with existing deployments.
+pub(crate) const HUB_INTERNAL_AUTH_TOKEN: &str = "HUB_INTERNAL_AUTH_TOKEN";
+
+/// Compares a supplied internal auth header value against the expected token in
+/// constant time, failing closed if the expected token is empty.
+#[must_use]
+pub(crate) fn constant_time_secret_eq(expected: &str, supplied: &str) -> bool {
+    if expected.is_empty() {
+        return false;
+    }
+    bool::from(expected.as_bytes().ct_eq(supplied.as_bytes()))
+}
 
 /// One serialized SQL operation sent to the database Durable Object.
 #[derive(Debug, Serialize, Deserialize)]
@@ -80,7 +98,7 @@ pub(crate) fn decode_request(body: &[u8]) -> Result<RemoteSqlRequest> {
 
 #[cfg(test)]
 mod tests {
-    use super::{decode_request, RemoteSqlRequest};
+    use super::{constant_time_secret_eq, decode_request, RemoteSqlRequest};
     use aos_hub_db::value::Value;
 
     #[test]
@@ -141,5 +159,20 @@ mod tests {
         ] {
             assert!(decode_request(body).is_err());
         }
+    }
+
+    #[test]
+    fn constant_time_secret_comparison_fails_closed_on_empty_and_mismatch() {
+        assert_eq!(super::HUB_INTERNAL_AUTH_TOKEN, "HUB_INTERNAL_AUTH_TOKEN");
+        assert!(!constant_time_secret_eq("", ""));
+        assert!(!constant_time_secret_eq("", "supplied"));
+        assert!(!constant_time_secret_eq("expected-token", ""));
+        assert!(!constant_time_secret_eq("expected-token", "expected-toke"));
+        assert!(!constant_time_secret_eq(
+            "expected-token",
+            "expected-token2"
+        ));
+        assert!(!constant_time_secret_eq("expected-token", "Expected-token"));
+        assert!(constant_time_secret_eq("expected-token", "expected-token"));
     }
 }

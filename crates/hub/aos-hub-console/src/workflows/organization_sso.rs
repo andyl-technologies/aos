@@ -8,8 +8,9 @@ use crate::mutation::spawn_workflow_task as spawn_local;
 use leptos::ev::SubmitEvent;
 use leptos::prelude::*;
 
-use crate::components::{HelpTooltip, InlineError, ReviewedPlanCard, StatusBadge};
-use crate::mutation::{idempotency_key, PendingPlan};
+use crate::components::{CopyButton, HelpTooltip, InlineError, ReviewedPlanCard, StatusBadge};
+use crate::formatting::{decode_sso_role_map, encode_sso_role_map, SsoRoleMapEntry};
+use crate::mutation::{idempotency_key, watch_draft, PendingPlan};
 use crate::route::{ConsoleRoute, ConsoleScope};
 use crate::transport::{ApiClient, TransportError};
 
@@ -90,20 +91,25 @@ fn IdentityProviderForm(
     let authorization_endpoint = RwSignal::new(existing.authorization_endpoint);
     let token_endpoint = RwSignal::new(existing.token_endpoint);
     let jwks_uri = RwSignal::new(existing.jwks_uri);
+    let has_existing_secret = existing_client_secret(current.as_ref());
     let client_id = RwSignal::new(existing.client_id);
     let client_secret = RwSignal::new(String::new());
-    let replace_client_secret = RwSignal::new(false);
+    let clear_client_secret = RwSignal::new(false);
     let scopes = RwSignal::new(if existing.scopes.is_empty() {
         "openid email profile".to_string()
     } else {
         existing.scopes
     });
     let groups_claim = RwSignal::new(existing.groups_claim);
-    let role_map_json = RwSignal::new(if existing.role_map_json.is_empty() {
+    let initial_role_map = if existing.role_map_json.is_empty() {
         "{}".to_string()
     } else {
         existing.role_map_json
-    });
+    };
+    let parsed_rows = decode_sso_role_map(&initial_role_map);
+    let role_map_raw_mode = RwSignal::new(parsed_rows.is_none());
+    let role_map_rows = RwSignal::new(parsed_rows.unwrap_or_default());
+    let role_map_json = RwSignal::new(initial_role_map);
     let allow_jit = RwSignal::new(existing.allow_jit);
     let enforce_sso = RwSignal::new(existing.enforce_sso);
     let default_role = RwSignal::new(if existing.default_role.is_empty() {
@@ -119,18 +125,60 @@ fn IdentityProviderForm(
     let remove_pending = RwSignal::new(None::<PendingPlan>);
     let error = RwSignal::new(None::<String>);
     let busy = RwSignal::new(false);
+    let draft_epoch = watch_draft(
+        move || {
+            let _ = issuer.get();
+            let _ = authorization_endpoint.get();
+            let _ = token_endpoint.get();
+            let _ = jwks_uri.get();
+            let _ = client_id.get();
+            let _ = client_secret.get();
+            let _ = clear_client_secret.get();
+            let _ = scopes.get();
+            let _ = groups_claim.get();
+            let _ = role_map_json.get();
+            let _ = role_map_rows.get();
+            let _ = role_map_raw_mode.get();
+            let _ = allow_jit.get();
+            let _ = enforce_sso.get();
+            let _ = default_role.get();
+        },
+        pending,
+        error,
+    );
     let plan_client = client.clone();
     let plan_org = organization.clone();
     let plan_version = expected_version.clone();
     let on_plan = move |event: SubmitEvent| {
         event.prevent_default();
-        if serde_json::from_str::<serde_json::Value>(&role_map_json.get_untracked())
-            .map(|value| !value.is_object())
-            .unwrap_or(true)
-        {
-            error.set(Some("Role mapping must be a JSON object".to_string()));
-            return;
-        }
+        let effective_role_map = if role_map_raw_mode.get_untracked() {
+            let raw = role_map_json.get_untracked();
+            if serde_json::from_str::<serde_json::Value>(&raw)
+                .map(|value| !value.is_object())
+                .unwrap_or(true)
+            {
+                error.set(Some("Role mapping must be a JSON object".to_string()));
+                return;
+            }
+            raw
+        } else {
+            match encode_sso_role_map(&role_map_rows.get_untracked()) {
+                Ok(encoded) => encoded,
+                Err(detail) => {
+                    error.set(Some(detail));
+                    return;
+                }
+            }
+        };
+        let typed_secret = client_secret.get_untracked();
+        let clear_secret = clear_client_secret.get_untracked();
+        let (submitted_secret, replace_secret) = if clear_secret {
+            (String::new(), true)
+        } else if !typed_secret.is_empty() {
+            (typed_secret, true)
+        } else {
+            (String::new(), false)
+        };
         let idempotency_key = idempotency_key("identity-provider-set");
         let request = aos_hub_api::PlanSetIdentityProviderRequest {
             org_slug: plan_org.clone(),
@@ -139,11 +187,11 @@ fn IdentityProviderForm(
             token_endpoint: token_endpoint.get_untracked().trim().to_string(),
             jwks_uri: jwks_uri.get_untracked().trim().to_string(),
             client_id: client_id.get_untracked().trim().to_string(),
-            client_secret: client_secret.get_untracked(),
-            replace_client_secret: replace_client_secret.get_untracked(),
+            client_secret: submitted_secret,
+            replace_client_secret: replace_secret,
             scopes: scopes.get_untracked().trim().to_string(),
             groups_claim: groups_claim.get_untracked().trim().to_string(),
-            role_map_json: role_map_json.get_untracked(),
+            role_map_json: effective_role_map,
             allow_jit: allow_jit.get_untracked(),
             enforce_sso: enforce_sso.get_untracked(),
             default_role: default_role.get_untracked(),
@@ -158,6 +206,7 @@ fn IdentityProviderForm(
             pending,
             error,
             busy,
+            Some(draft_epoch),
         );
     };
     let remove_client = client.clone();
@@ -178,6 +227,7 @@ fn IdentityProviderForm(
             remove_pending,
             error,
             busy,
+            None,
         );
     };
     let on_apply = apply::<aos_hub_api::IdentityProviderResponse>(
@@ -196,17 +246,157 @@ fn IdentityProviderForm(
     );
 
     view! {
-        <section class="subworkflow"><h4>"Effective sign-in policy"</h4><div class="resource-identity"><div><span>"Provider"</span><strong>{if configured { "Configured" } else { "Not configured" }}</strong></div><div><span>"Client secret"</span><strong>{if existing_client_secret(current.as_ref()) { "Configured" } else { "Not configured" }}</strong></div><div><span>"SSO enforcement"</span><strong>{if enforce_sso.get_untracked() { "Required" } else { "Optional" }}</strong></div><div><span>"Just-in-time accounts"</span><strong>{if allow_jit.get_untracked() { "Enabled" } else { "Disabled" }}</strong></div></div>{current.is_some().then(|| view! { <details><summary>"Provider metadata"</summary><div class="resource-identity"><div><span>"Version"</span><code>{current.as_ref().map(|value| value.resource_version.clone()).unwrap_or_default()}</code></div></div></details> })}</section>
+        <section class="subworkflow"><h4>"Effective sign-in policy"</h4><div class="resource-identity"><div><span>"Provider"</span><strong>{if configured { "Configured" } else { "Not configured" }}</strong></div><div><span>"Client secret"</span><strong>{if has_existing_secret { "Configured" } else { "Not configured" }}</strong></div><div><span>"SSO enforcement"</span><strong>{if enforce_sso.get_untracked() { "Required" } else { "Optional" }}</strong></div><div><span>"Just-in-time accounts"</span><strong>{if allow_jit.get_untracked() { "Enabled" } else { "Disabled" }}</strong></div></div>{current.is_some().then(|| view! { <details><summary>"Provider metadata"</summary><div class="resource-identity"><div><span>"Version"</span><code>{current.as_ref().map(|value| value.resource_version.clone()).unwrap_or_default()}</code></div></div></details> })}</section>
         <form class="editor-form" on:submit=on_plan>
             <label><span>"Issuer"</span><input required type="url" prop:value=move || issuer.get() on:input=move |event| issuer.set(event_target_value(&event))/></label>
             <label><span>"Authorization endpoint"</span><input required type="url" prop:value=move || authorization_endpoint.get() on:input=move |event| authorization_endpoint.set(event_target_value(&event))/></label>
             <label><span>"Token endpoint"</span><input required type="url" prop:value=move || token_endpoint.get() on:input=move |event| token_endpoint.set(event_target_value(&event))/></label>
             <label><span>"JWKS URI"</span><input required type="url" prop:value=move || jwks_uri.get() on:input=move |event| jwks_uri.set(event_target_value(&event))/></label>
             <label><span>"Client ID"</span><input required prop:value=move || client_id.get() on:input=move |event| client_id.set(event_target_value(&event))/></label>
-            <label><span>"New client secret"</span><input type="password" autocomplete="new-password" prop:value=move || client_secret.get() on:input=move |event| client_secret.set(event_target_value(&event))/></label>
-            <label class="checkbox-field"><input type="checkbox" prop:checked=move || replace_client_secret.get() on:change=move |event| replace_client_secret.set(event_target_checked(&event))/><span>"Replace or clear the current client secret"</span></label>
+            <label>
+                <span>{if has_existing_secret { "New client secret (leave blank to keep current)" } else { "Client secret (optional for public PKCE clients)" }}</span>
+                <input
+                    type="password"
+                    autocomplete="new-password"
+                    disabled=move || clear_client_secret.get()
+                    prop:value=move || client_secret.get()
+                    on:input=move |event| {
+                        let value = event_target_value(&event);
+                        if !value.is_empty() {
+                            clear_client_secret.set(false);
+                        }
+                        client_secret.set(value);
+                    }
+                />
+                <small>{if has_existing_secret { "Typing a new secret replaces the stored secret automatically. Leave blank to keep the existing secret." } else { "Leave blank if your provider uses public PKCE without a client secret." }}</small>
+            </label>
+            {has_existing_secret.then(|| view! {
+                <label class="checkbox-field">
+                    <input
+                        type="checkbox"
+                        prop:checked=move || clear_client_secret.get()
+                        on:change=move |event| {
+                            let checked = event_target_checked(&event);
+                            clear_client_secret.set(checked);
+                            if checked {
+                                client_secret.set(String::new());
+                            }
+                        }
+                    />
+                    <span>"Clear client secret"</span>
+                </label>
+            })}
             <label class="checkbox-field"><input type="checkbox" prop:checked=move || enforce_sso.get() on:change=move |event| enforce_sso.set(event_target_checked(&event))/><span>"Enforce SSO for this organization"</span></label>
-            <details class="advanced-controls full-field"><summary>"Advanced claims and account mapping"</summary><div class="editor-form"><label><span>"Scopes"</span><input required prop:value=move || scopes.get() on:input=move |event| scopes.set(event_target_value(&event))/></label><label><span>"Groups claim"</span><input prop:value=move || groups_claim.get() on:input=move |event| groups_claim.set(event_target_value(&event))/></label><label><span>"Default role"</span><select prop:value=move || default_role.get() on:change=move |event| default_role.set(event_target_value(&event))><option value="owner">"Owner"</option><option value="admin">"Admin"</option><option value="maintainer">"Maintainer"</option><option value="developer">"Developer"</option><option value="viewer">"Viewer"</option></select></label><label class="checkbox-field"><input type="checkbox" prop:checked=move || allow_jit.get() on:change=move |event| allow_jit.set(event_target_checked(&event))/><span>"Allow just-in-time user creation"</span></label><label class="full-field"><span>"Group-to-role mapping (JSON object)"</span><textarea required prop:value=move || role_map_json.get() on:input=move |event| role_map_json.set(event_target_value(&event))></textarea></label></div></details>
+            <details class="advanced-controls full-field">
+                <summary>"Advanced claims and account mapping"</summary>
+                <div class="editor-form">
+                    <label><span>"Scopes"</span><input required prop:value=move || scopes.get() on:input=move |event| scopes.set(event_target_value(&event))/></label>
+                    <label><span>"Groups claim"</span><input prop:value=move || groups_claim.get() on:input=move |event| groups_claim.set(event_target_value(&event))/></label>
+                    <label><span>"Default role"</span><select prop:value=move || default_role.get() on:change=move |event| default_role.set(event_target_value(&event))><option value="owner">"Owner"</option><option value="admin">"Admin"</option><option value="maintainer">"Maintainer"</option><option value="developer">"Developer"</option><option value="viewer">"Viewer"</option></select></label>
+                    <label class="checkbox-field"><input type="checkbox" prop:checked=move || allow_jit.get() on:change=move |event| allow_jit.set(event_target_checked(&event))/><span>"Allow just-in-time user creation"</span></label>
+                    <fieldset class="choice-field full-field">
+                        <legend>"Group-to-role mapping"</legend>
+                        <label class="checkbox-field">
+                            <input
+                                type="checkbox"
+                                prop:checked=move || role_map_raw_mode.get()
+                                on:change=move |event| {
+                                    let checked = event_target_checked(&event);
+                                    if checked {
+                                        if let Ok(encoded) = encode_sso_role_map(&role_map_rows.get_untracked()) {
+                                            role_map_json.set(encoded);
+                                        }
+                                    } else if let Some(parsed) = decode_sso_role_map(&role_map_json.get_untracked()) {
+                                        role_map_rows.set(parsed);
+                                    }
+                                    role_map_raw_mode.set(checked);
+                                }
+                            />
+                            <span>"Edit raw role-map JSON (advanced)"</span>
+                        </label>
+                        {move || if role_map_raw_mode.get() {
+                            view! {
+                                <label class="full-field">
+                                    <span>"Group-to-role mapping (JSON object)"</span>
+                                    <textarea
+                                        required
+                                        prop:value=move || role_map_json.get()
+                                        on:input=move |event| role_map_json.set(event_target_value(&event))
+                                    ></textarea>
+                                </label>
+                            }.into_any()
+                        } else {
+                            let rows = role_map_rows.get();
+                            view! {
+                                <div class="compact-list">
+                                    {rows.into_iter().enumerate().map(|(index, entry)| {
+                                        view! {
+                                            <div class="compact-list-row">
+                                                <input
+                                                    placeholder="IdP group or claim value"
+                                                    prop:value=entry.claim_value
+                                                    on:input=move |event| {
+                                                        let value = event_target_value(&event);
+                                                        role_map_rows.update(|list| {
+                                                            if let Some(row) = list.get_mut(index) {
+                                                                row.claim_value = value;
+                                                            }
+                                                        });
+                                                    }
+                                                />
+                                                <select
+                                                    prop:value=entry.role
+                                                    on:change=move |event| {
+                                                        let value = event_target_value(&event);
+                                                        role_map_rows.update(|list| {
+                                                            if let Some(row) = list.get_mut(index) {
+                                                                row.role = value;
+                                                            }
+                                                        });
+                                                    }
+                                                >
+                                                    <option value="owner">"Owner"</option>
+                                                    <option value="admin">"Admin"</option>
+                                                    <option value="maintainer">"Maintainer"</option>
+                                                    <option value="developer">"Developer"</option>
+                                                    <option value="viewer">"Viewer"</option>
+                                                </select>
+                                                <button
+                                                    class="table-action"
+                                                    type="button"
+                                                    on:click=move |_| {
+                                                        role_map_rows.update(|list| {
+                                                            if index < list.len() {
+                                                                list.remove(index);
+                                                            }
+                                                        });
+                                                    }
+                                                >
+                                                    "Remove"
+                                                </button>
+                                            </div>
+                                        }
+                                    }).collect_view()}
+                                </div>
+                                <button
+                                    class="secondary-button"
+                                    type="button"
+                                    on:click=move |_| {
+                                        role_map_rows.update(|list| {
+                                            list.push(SsoRoleMapEntry {
+                                                claim_value: String::new(),
+                                                role: "viewer".to_string(),
+                                            });
+                                        });
+                                    }
+                                >
+                                    "Add role mapping row"
+                                </button>
+                            }.into_any()
+                        }}
+                    </fieldset>
+                </div>
+            </details>
             <div class="form-actions"><button class="button" type="submit" disabled=move || busy.get()>"Review OIDC configuration"</button>{current.is_some().then(|| view! { <button class="danger-button" type="button" disabled=move || busy.get() on:click=on_remove>"Review removal"</button> })}</div>
         </form>
         <PlanReview pending=pending error=error busy=busy on_apply=on_apply/>
@@ -264,6 +454,13 @@ fn DomainClaim(client: ApiClient, organization: String) -> impl IntoView {
     let pending = RwSignal::new(None::<PendingPlan>);
     let error = RwSignal::new(None::<String>);
     let busy = RwSignal::new(false);
+    let draft_epoch = watch_draft(
+        move || {
+            let _ = domain.get();
+        },
+        pending,
+        error,
+    );
     let plan_client = client.clone();
     let on_plan = move |event: SubmitEvent| {
         event.prevent_default();
@@ -282,6 +479,7 @@ fn DomainClaim(client: ApiClient, organization: String) -> impl IntoView {
             pending,
             error,
             busy,
+            Some(draft_epoch),
         );
     };
     let on_apply = apply::<aos_hub_api::OrganizationDomainResponse>(
@@ -326,6 +524,7 @@ fn OrganizationDomainCard(
             verify_pending,
             error,
             busy,
+            None,
         );
     };
     let rotate_client = client.clone();
@@ -346,6 +545,7 @@ fn OrganizationDomainCard(
             rotate_pending,
             error,
             busy,
+            None,
         );
     };
     let release_client = client.clone();
@@ -366,6 +566,7 @@ fn OrganizationDomainCard(
             release_pending,
             error,
             busy,
+            None,
         );
     };
     let verify_apply = apply::<aos_hub_api::OrganizationDomainResponse>(
@@ -390,9 +591,42 @@ fn OrganizationDomainCard(
         busy,
     );
     let pending_state = domain.state == "pending";
+    let record_name = domain.domain.clone();
+    let txt_value = domain.txt_challenge.clone();
 
     view! {
-        <details class="binding-card"><summary><div><span class="resource-kind">"email domain"</span><h3>{domain.domain}</h3><code>{domain.resource_version}</code></div><StatusBadge state=domain.state.clone() positive=domain.state == "verified"/></summary><div class="binding-details">{pending_state.then(|| view! { <section class="subworkflow"><h4>"DNS TXT challenge"</h4><code>{domain.txt_challenge}</code><p>"Publish this exact value before requesting verification."</p></section> })}<div class="form-actions">{pending_state.then(|| view! { <button class="secondary-button" type="button" disabled=move || busy.get() on:click=on_verify>"Review verification"</button> })}<button class="secondary-button" type="button" disabled=move || busy.get() on:click=on_rotate>"Review challenge rotation"</button><button class="danger-button" type="button" disabled=move || busy.get() on:click=on_release>"Review release"</button></div><PlanReview pending=verify_pending error=error busy=busy on_apply=verify_apply/><PlanReview pending=rotate_pending error=error busy=busy on_apply=rotate_apply/><PlanReview pending=release_pending error=error busy=busy on_apply=release_apply/></div></details>
+        <details class="binding-card">
+            <summary>
+                <div><span class="resource-kind">"email domain"</span><h3>{domain.domain}</h3><code>{domain.resource_version}</code></div>
+                <StatusBadge state=domain.state.clone() positive=domain.state == "verified"/>
+            </summary>
+            <div class="binding-details">
+                {pending_state.then(|| view! {
+                    <section class="subworkflow">
+                        <h4>"DNS TXT challenge"</h4>
+                        <div class="copy-row">
+                            <span>"TXT record name"</span>
+                            <code>{record_name.clone()}</code>
+                            <CopyButton value=record_name label="Copy name" aria_label="Copy DNS TXT record name"/>
+                        </div>
+                        <div class="copy-row">
+                            <span>"TXT record value"</span>
+                            <code>{txt_value.clone()}</code>
+                            <CopyButton value=txt_value label="Copy value" aria_label="Copy DNS TXT record value"/>
+                        </div>
+                        <p>"Publish this exact TXT record on the domain above before requesting verification."</p>
+                    </section>
+                })}
+                <div class="form-actions">
+                    {pending_state.then(|| view! { <button class="secondary-button" type="button" disabled=move || busy.get() on:click=on_verify>"Review verification"</button> })}
+                    <button class="secondary-button" type="button" disabled=move || busy.get() on:click=on_rotate>"Review challenge rotation"</button>
+                    <button class="danger-button" type="button" disabled=move || busy.get() on:click=on_release>"Review release"</button>
+                </div>
+                <PlanReview pending=verify_pending error=error busy=busy on_apply=verify_apply/>
+                <PlanReview pending=rotate_pending error=error busy=busy on_apply=rotate_apply/>
+                <PlanReview pending=release_pending error=error busy=busy on_apply=release_apply/>
+            </div>
+        </details>
     }
 }
 
@@ -409,6 +643,7 @@ fn PlanReview(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn plan<Req>(
     client: ApiClient,
     path: &'static str,
@@ -417,9 +652,11 @@ fn plan<Req>(
     pending: RwSignal<Option<PendingPlan>>,
     error: RwSignal<Option<String>>,
     busy: RwSignal<bool>,
+    draft_epoch: Option<RwSignal<u64>>,
 ) where
     Req: serde::Serialize + 'static,
 {
+    let planned_epoch = draft_epoch.map(|epoch| epoch.get_untracked());
     busy.set(true);
     error.set(None);
     spawn_local(async move {
@@ -428,9 +665,14 @@ fn plan<Req>(
             .await
             .map_err(|failure| failure.to_string())
             .and_then(|response| PendingPlan::from_response(response, idempotency_key));
-        match result {
-            Ok(reviewed) => pending.set(Some(reviewed)),
-            Err(detail) => error.set(Some(detail)),
+        let is_current = draft_epoch
+            .zip(planned_epoch)
+            .is_none_or(|(epoch, planned)| epoch.get_untracked() == planned);
+        if is_current {
+            match result {
+                Ok(reviewed) => pending.set(Some(reviewed)),
+                Err(detail) => error.set(Some(detail)),
+            }
         }
         busy.set(false);
     });

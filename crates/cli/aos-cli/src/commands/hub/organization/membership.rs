@@ -19,6 +19,26 @@ use aos_hub_client::{hub_rpc as HubTopologyMethod, hub_types};
 /// Returns an error if request validation, credential resolution, or a hub API call fails.
 pub(super) async fn org_member(printer: &Printer, command: &HubOrgMemberCmd) -> Result<()> {
     match command {
+        HubOrgMemberCmd::List {
+            access,
+            scope,
+            principal_kind,
+            pagination,
+        } => {
+            let client = hub_client(&access.hub, access.token.as_deref()).await?;
+            topology_read::<_, hub_types::ListMembershipsResponse>(
+                printer,
+                &client,
+                HubTopologyMethod::ListMemberships,
+                &hub_types::ListMembershipsRequest {
+                    scope: scope.clone(),
+                    principal_kind: principal_kind.clone().unwrap_or_default(),
+                    page_size: pagination.page_size.unwrap_or_default(),
+                    page_token: pagination.page_token.clone().unwrap_or_default(),
+                },
+            )
+            .await
+        }
         HubOrgMemberCmd::Show {
             access,
             principal_kind,

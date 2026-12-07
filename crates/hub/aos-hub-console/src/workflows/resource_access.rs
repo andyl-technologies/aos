@@ -8,7 +8,7 @@
 
 use leptos::prelude::*;
 
-use crate::components::{HelpTooltip, InlineError, StatusBadge};
+use crate::components::{CopyButton, HelpTooltip, InlineError, StatusBadge};
 use crate::transport::ApiClient;
 
 /// One resource access surface resolved from a canonical console route.
@@ -146,8 +146,16 @@ fn AccessOverview(context: AccessContext) -> impl IntoView {
                 </div>
                 <div class="resource-identity">
                     <div><span>"Resource"</span><strong>{context.label}</strong></div>
-                    <div><span>"Authorization scope"</span><code>{context.authorization_scope}</code></div>
-                    <div><span>"Infrastructure owner"</span><code>{context.owner_scope}</code></div>
+                    <div class="copy-row">
+                        <span>"Authorization scope"</span>
+                        <code>{context.authorization_scope.clone()}</code>
+                        <CopyButton value=context.authorization_scope label="Copy" aria_label="Copy authorization scope key"/>
+                    </div>
+                    <div class="copy-row">
+                        <span>"Infrastructure owner"</span>
+                        <code>{context.owner_scope.clone()}</code>
+                        <CopyButton value=context.owner_scope label="Copy" aria_label="Copy infrastructure owner scope key"/>
+                    </div>
                 </div>
                 <p class="muted">
                     "Use organization memberships to grant access to people and service accounts. Access tokens authenticate API requests; signing keys let clients verify published content. Delivery settings control authentication at each download URL."

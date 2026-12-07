@@ -8,7 +8,9 @@
     (lib.evalPackageModules {
       scope = ["test" "option-provenance"];
       packages = [package];
-    }).documentation.options;
+    })
+    .documentation
+    .options;
   maintenanceOptions =
     builtins.filter
     (declaration:

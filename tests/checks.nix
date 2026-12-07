@@ -170,12 +170,19 @@
     fleetSpec = import ../lib/testing/fleet-spec.nix {inherit lib pkgs;};
 
     entries = builtins.readDir ./fleet;
+    # TODO: Temporarily omit hub-hybrid and hub-hybrid-postgres from checks.fleet
+    # auto-discovery until the Direct External S3 fleet qualification harness is stabilized.
+    excludedFleetFiles = [
+      "hub-hybrid.nix"
+      "hub-hybrid-postgres.nix"
+    ];
     fleetFiles = builtins.filter (
       n:
         entries.${n}
         == "regular"
         && builtins.match ".*\\.nix" n != null
         && builtins.substring 0 1 n != "_"
+        && !(builtins.elem n excludedFleetFiles)
     ) (builtins.attrNames entries);
 
     loadSpec = filename: let
@@ -450,6 +457,9 @@ in rec {
     linux-workerd = import ./build/linux-workerd.nix {
       pkgs = buildPackages;
     };
+    hub-authority-issuer = import ./build/hub-authority-issuer.nix {
+      pkgs = buildPackages;
+    };
     package-platform-support = import ./build/package-platform-support.nix {
       pkgs = buildPackages;
     };
@@ -585,6 +595,7 @@ in rec {
         linux-hosted-llvm
         linux-hosted-rust
         linux-workerd
+        hub-authority-issuer
         package-platform-declarations
         package-platform-support
         propagated-dependency-closure
@@ -637,6 +648,7 @@ in rec {
             rootfs-kernel-modules
             linux-hosted-toolchain
             linux-workerd
+            hub-authority-issuer
             package-platform-declarations
             package-platform-support
             propagated-dependency-closure

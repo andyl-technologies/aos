@@ -227,6 +227,18 @@ in {
       '';
     };
 
+    deliveryCompressionLevel = lib.mkOption {
+      type = lib.types.addCheck lib.types.int (value: value >= 1 && value <= 22);
+      default = 22;
+      description = ''
+        Zstandard compression level used for the compressed raw delivery disk
+        image (`aos-<name>.img.zst`). Levels 20 and above enable `--ultra`.
+        Production keeps level 22 for distribution size; VM and fleet test
+        images may select a faster level without changing the logical disk or
+        boot semantics.
+      '';
+    };
+
     extraFirmwareFreeMiB = lib.mkOption {
       type = lib.types.int;
       default = 0;

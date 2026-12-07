@@ -56,7 +56,8 @@ let
           };
         }
       ];
-    }).config;
+    })
+    .config;
   initrd = (evaluate "initrd" true).config;
   normal = (evaluate "initrd" false).config;
   host = (evaluate "host" true).config;

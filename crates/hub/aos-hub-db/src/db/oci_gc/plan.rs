@@ -18,15 +18,17 @@ use super::retirement::{
 use super::{
     OciGcGenerationRecord, OCI_GC_MAX_ACTIONS, OCI_GC_MAX_DEPTH, OCI_GC_MAX_EDGES,
     OCI_GC_MAX_INVENTORY_AGE_SECONDS, OCI_GC_MAX_OBJECTS, OCI_GC_MAX_PLACEMENTS,
-    OCI_GC_PLAN_TTL_SECONDS,
+    OCI_GC_PLAN_TTL_SECONDS, OCI_GC_SCAN_PAGE_SIZE,
 };
 use crate::backend::Statement;
-use crate::db::{
-    sanitize_log_text, Database, OciRetentionPolicyRecord, OCI_NAMESPACE_EXPOSURE_PREDICATE,
-    OCI_RETENTION_DEFAULT_DELETED_TAG_HISTORY_SECONDS,
-    OCI_RETENTION_DEFAULT_RECENT_MANUAL_TAG_REVISIONS, OCI_RETENTION_DEFAULT_RETAIN_REFERRERS,
-    OCI_RETENTION_DEFAULT_UNTAGGED_GRACE_SECONDS,
-};
+use crate::db::sanitize_log_text;
+use crate::db::Database;
+use crate::db::OciRetentionPolicyRecord;
+use crate::db::OCI_NAMESPACE_EXPOSURE_PREDICATE;
+use crate::db::OCI_RETENTION_DEFAULT_DELETED_TAG_HISTORY_SECONDS;
+use crate::db::OCI_RETENTION_DEFAULT_RECENT_MANUAL_TAG_REVISIONS;
+use crate::db::OCI_RETENTION_DEFAULT_RETAIN_REFERRERS;
+use crate::db::OCI_RETENTION_DEFAULT_UNTAGGED_GRACE_SECONDS;
 
 /// Qualifies a catalog-owned root source within its repository.
 ///
@@ -853,10 +855,10 @@ impl Database {
                             inventory_entry_present, state, worker_id, claim_token,
                             lease_expires_at, attempt_count, max_attempts,
                             next_attempt_at, last_error, confirmed_at,
-                            resource_version)
+                            resource_version, expected_provider_version)
                          VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10,
                                 ?11, 'pending', NULL, NULL, NULL, 0, 8, ?12,
-                                NULL, NULL, 1)",
+                                NULL, NULL, 1, ?13)",
                         vals![
                             action.id,
                             generation_id,
@@ -869,7 +871,8 @@ impl Database {
                             action.expected_strong_etag,
                             action.inventory_generation_id,
                             i64::from(action.inventory_entry_present),
-                            input.now
+                            input.now,
+                            action.expected_provider_version
                         ],
                     )
                     .expecting(1),
@@ -1139,7 +1142,7 @@ impl Database {
         Ok(roots)
     }
 
-    /// Adds tag, signed-release, and retained tag-history roots.
+    /// Adds tag, signed-release, and retained tag-history roots in bounded pages.
     async fn collect_oci_gc_catalog_roots(
         &self,
         registry_id: i64,
@@ -1147,189 +1150,420 @@ impl Database {
         now: i64,
         roots: &mut BTreeSet<FrozenRoot>,
     ) -> Result<()> {
-        for row in self
-            .backend
-            .query(
-                "SELECT tag.digest, tag.repository_id, tag.name
-                 FROM oci_tags tag WHERE tag.registry_id = ?1
-                 ORDER BY tag.repository_id, tag.name LIMIT ?2",
-                &vals![registry_id, i64::try_from(OCI_GC_MAX_OBJECTS + 1)?],
-            )
-            .await?
-        {
-            let repository_id = row.get(1)?;
-            roots.insert(FrozenRoot {
-                kind: "tag".into(),
-                digest: canonical_digest(row.get(0)?)?,
-                source_id: repository_root_source_id(repository_id, &row.get::<String>(2)?),
-                repository_id: Some(repository_id),
-            });
+        let page_limit = i64::try_from(OCI_GC_SCAN_PAGE_SIZE)?;
+
+        let mut tag_cursor: Option<(i64, String)> = None;
+        loop {
+            let (after_repo, after_name) = match &tag_cursor {
+                Some((repo, name)) => (Some(*repo), Some(name.as_str())),
+                None => (None, None),
+            };
+            let rows = self
+                .backend
+                .query(
+                    "SELECT tag.digest, tag.repository_id, tag.name
+                     FROM oci_tags tag
+                     WHERE tag.registry_id = ?1
+                       AND (CAST(?2 AS BIGINT) IS NULL
+                         OR tag.repository_id > ?2
+                         OR (tag.repository_id = ?2 AND tag.name > ?3))
+                     ORDER BY tag.repository_id, tag.name LIMIT ?4",
+                    &vals![registry_id, after_repo, after_name, page_limit],
+                )
+                .await?;
+            if rows.is_empty() {
+                break;
+            }
+            for row in &rows {
+                let repository_id: i64 = row.get(1)?;
+                let name: String = row.get(2)?;
+                tag_cursor = Some((repository_id, name.clone()));
+                roots.insert(FrozenRoot {
+                    kind: "tag".into(),
+                    digest: canonical_digest(row.get(0)?)?,
+                    source_id: repository_root_source_id(repository_id, &name),
+                    repository_id: Some(repository_id),
+                });
+                if roots.len() > OCI_GC_MAX_OBJECTS {
+                    bail!("OCI GC hard-root set exceeds the {OCI_GC_MAX_OBJECTS}-object bound");
+                }
+            }
+            if rows.len() < OCI_GC_SCAN_PAGE_SIZE {
+                break;
+            }
         }
-        for row in self
-            .backend
-            .query(
-                "SELECT evidence.referrer_digest, evidence.repository_id,
-                        evidence.release_tag, evidence.evidence_kind
-                 FROM oci_release_evidence evidence
-                 JOIN oci_release_roots root
-                   ON root.registry_id = evidence.registry_id
-                  AND root.repository_id = evidence.repository_id
-                  AND root.index_digest = evidence.root_digest
-                  AND root.release_tag = evidence.release_tag
-                 WHERE evidence.registry_id = ?1 AND evidence.verification = 'verified'
-                 ORDER BY evidence.release_tag, evidence.evidence_kind,
-                          evidence.referrer_digest LIMIT ?2",
-                &vals![registry_id, i64::try_from(OCI_GC_MAX_OBJECTS + 1)?],
-            )
-            .await?
-        {
-            let repository_id = row.get(1)?;
-            roots.insert(FrozenRoot {
-                kind: "signed_release".into(),
-                digest: canonical_digest(row.get(0)?)?,
-                source_id: repository_root_source_id(
-                    repository_id,
-                    &format!("{}:{}", row.get::<String>(2)?, row.get::<String>(3)?),
+
+        let mut evidence_cursor: Option<(String, String, String, i64)> = None;
+        loop {
+            let (after_tag, after_kind, after_digest, after_repo) = match &evidence_cursor {
+                Some((tag, kind, digest, repo)) => (
+                    Some(tag.as_str()),
+                    Some(kind.as_str()),
+                    Some(digest.as_str()),
+                    Some(*repo),
                 ),
-                repository_id: Some(repository_id),
-            });
+                None => (None, None, None, None),
+            };
+            let rows = self
+                .backend
+                .query(
+                    "SELECT evidence.referrer_digest, evidence.repository_id,
+                            evidence.release_tag, evidence.evidence_kind
+                     FROM oci_release_evidence evidence
+                     JOIN oci_release_roots root
+                       ON root.registry_id = evidence.registry_id
+                      AND root.repository_id = evidence.repository_id
+                      AND root.index_digest = evidence.root_digest
+                      AND root.release_tag = evidence.release_tag
+                     WHERE evidence.registry_id = ?1 AND evidence.verification = 'verified'
+                       AND (CAST(?2 AS VARCHAR) IS NULL
+                         OR evidence.release_tag > ?2
+                         OR (evidence.release_tag = ?2 AND (
+                           evidence.evidence_kind > ?3
+                           OR (evidence.evidence_kind = ?3 AND (
+                             evidence.referrer_digest > ?4
+                             OR (evidence.referrer_digest = ?4 AND evidence.repository_id > ?5)
+                           ))
+                         )))
+                     ORDER BY evidence.release_tag, evidence.evidence_kind,
+                              evidence.referrer_digest, evidence.repository_id LIMIT ?6",
+                    &vals![
+                        registry_id,
+                        after_tag,
+                        after_kind,
+                        after_digest,
+                        after_repo,
+                        page_limit
+                    ],
+                )
+                .await?;
+            if rows.is_empty() {
+                break;
+            }
+            for row in &rows {
+                let raw_digest: String = row.get(0)?;
+                let repository_id: i64 = row.get(1)?;
+                let release_tag: String = row.get(2)?;
+                let evidence_kind: String = row.get(3)?;
+                evidence_cursor = Some((
+                    release_tag.clone(),
+                    evidence_kind.clone(),
+                    raw_digest.clone(),
+                    repository_id,
+                ));
+                roots.insert(FrozenRoot {
+                    kind: "signed_release".into(),
+                    digest: canonical_digest(raw_digest)?,
+                    source_id: repository_root_source_id(
+                        repository_id,
+                        &format!("{release_tag}:{evidence_kind}"),
+                    ),
+                    repository_id: Some(repository_id),
+                });
+                if roots.len() > OCI_GC_MAX_OBJECTS {
+                    bail!("OCI GC hard-root set exceeds the {OCI_GC_MAX_OBJECTS}-object bound");
+                }
+            }
+            if rows.len() < OCI_GC_SCAN_PAGE_SIZE {
+                break;
+            }
         }
-        for row in self
-            .backend
-            .query(
-                "SELECT index_digest, repository_id, release_tag
-                 FROM oci_release_roots WHERE registry_id = ?1
-                 ORDER BY release_tag, repository_id, index_digest LIMIT ?2",
-                &vals![registry_id, i64::try_from(OCI_GC_MAX_OBJECTS + 1)?],
-            )
-            .await?
-        {
-            let repository_id = row.get(1)?;
-            roots.insert(FrozenRoot {
-                kind: "signed_release".into(),
-                digest: canonical_digest(row.get(0)?)?,
-                source_id: repository_root_source_id(repository_id, &row.get::<String>(2)?),
-                repository_id: Some(repository_id),
-            });
+
+        let mut release_cursor: Option<(String, i64, String)> = None;
+        loop {
+            let (after_tag, after_repo, after_digest) = match &release_cursor {
+                Some((tag, repo, digest)) => {
+                    (Some(tag.as_str()), Some(*repo), Some(digest.as_str()))
+                }
+                None => (None, None, None),
+            };
+            let rows = self
+                .backend
+                .query(
+                    "SELECT index_digest, repository_id, release_tag
+                     FROM oci_release_roots
+                     WHERE registry_id = ?1
+                       AND (CAST(?2 AS VARCHAR) IS NULL
+                         OR release_tag > ?2
+                         OR (release_tag = ?2 AND (
+                           repository_id > ?3
+                           OR (repository_id = ?3 AND index_digest > ?4)
+                         )))
+                     ORDER BY release_tag, repository_id, index_digest LIMIT ?5",
+                    &vals![registry_id, after_tag, after_repo, after_digest, page_limit],
+                )
+                .await?;
+            if rows.is_empty() {
+                break;
+            }
+            for row in &rows {
+                let raw_digest: String = row.get(0)?;
+                let repository_id: i64 = row.get(1)?;
+                let release_tag: String = row.get(2)?;
+                release_cursor = Some((release_tag.clone(), repository_id, raw_digest.clone()));
+                roots.insert(FrozenRoot {
+                    kind: "signed_release".into(),
+                    digest: canonical_digest(raw_digest)?,
+                    source_id: repository_root_source_id(repository_id, &release_tag),
+                    repository_id: Some(repository_id),
+                });
+                if roots.len() > OCI_GC_MAX_OBJECTS {
+                    bail!("OCI GC hard-root set exceeds the {OCI_GC_MAX_OBJECTS}-object bound");
+                }
+            }
+            if rows.len() < OCI_GC_SCAN_PAGE_SIZE {
+                break;
+            }
         }
+
         self.collect_oci_gc_history_roots(registry_id, policy, now, roots)
             .await
     }
 
-    /// Adds lease, upload, publication-session, and staged-release roots.
+    /// Adds lease, upload, publication-session, and staged-release roots in bounded pages.
     async fn collect_oci_gc_writer_roots(
         &self,
         registry_id: i64,
         now: i64,
         roots: &mut BTreeSet<FrozenRoot>,
     ) -> Result<()> {
-        for row in self
-            .backend
-            .query(
-                "SELECT digest, id FROM oci_leases
-                 WHERE registry_id = ?1 AND expires_at > ?2
-                 ORDER BY digest, id LIMIT ?3",
-                &vals![registry_id, now, i64::try_from(OCI_GC_MAX_OBJECTS + 1)?],
-            )
-            .await?
-        {
-            roots.insert(FrozenRoot {
-                kind: "lease".into(),
-                digest: canonical_digest(row.get(0)?)?,
-                source_id: row.get(1)?,
-                repository_id: None,
-            });
+        let page_limit = i64::try_from(OCI_GC_SCAN_PAGE_SIZE)?;
+
+        let mut lease_cursor: Option<(String, String)> = None;
+        loop {
+            let (after_digest, after_id) = match &lease_cursor {
+                Some((digest, id)) => (Some(digest.as_str()), Some(id.as_str())),
+                None => (None, None),
+            };
+            let rows = self
+                .backend
+                .query(
+                    "SELECT digest, id FROM oci_leases
+                     WHERE registry_id = ?1 AND expires_at > ?2
+                       AND (CAST(?3 AS VARCHAR) IS NULL
+                         OR digest > ?3
+                         OR (digest = ?3 AND id > ?4))
+                     ORDER BY digest, id LIMIT ?5",
+                    &vals![registry_id, now, after_digest, after_id, page_limit],
+                )
+                .await?;
+            if rows.is_empty() {
+                break;
+            }
+            for row in &rows {
+                let raw_digest: String = row.get(0)?;
+                let id: String = row.get(1)?;
+                lease_cursor = Some((raw_digest.clone(), id.clone()));
+                roots.insert(FrozenRoot {
+                    kind: "lease".into(),
+                    digest: canonical_digest(raw_digest)?,
+                    source_id: id,
+                    repository_id: None,
+                });
+                if roots.len() > OCI_GC_MAX_OBJECTS {
+                    bail!("OCI GC hard-root set exceeds the {OCI_GC_MAX_OBJECTS}-object bound");
+                }
+            }
+            if rows.len() < OCI_GC_SCAN_PAGE_SIZE {
+                break;
+            }
         }
-        for row in self
-            .backend
-            .query(
-                "SELECT digest, upload_id FROM (
-                   SELECT expected_digest AS digest, id AS upload_id
-                   FROM oci_upload_sessions
-                   WHERE registry_id = ?1 AND state IN('active', 'completing')
-                     AND expected_digest IS NOT NULL
-                   UNION
-                   SELECT final_digest AS digest, id AS upload_id
-                   FROM oci_upload_sessions
-                   WHERE registry_id = ?1 AND state IN('active', 'completing')
-                     AND final_digest IS NOT NULL
-                 ) active_uploads ORDER BY digest, upload_id LIMIT ?2",
-                &vals![registry_id, i64::try_from(OCI_GC_MAX_OBJECTS + 1)?],
-            )
-            .await?
-        {
-            roots.insert(FrozenRoot {
-                kind: "upload".into(),
-                digest: canonical_digest(row.get(0)?)?,
-                source_id: row.get(1)?,
-                repository_id: None,
-            });
+
+        let mut upload_cursor: Option<(String, String)> = None;
+        loop {
+            let (after_digest, after_id) = match &upload_cursor {
+                Some((digest, id)) => (Some(digest.as_str()), Some(id.as_str())),
+                None => (None, None),
+            };
+            let rows = self
+                .backend
+                .query(
+                    "SELECT digest, upload_id FROM (
+                       SELECT expected_digest AS digest, id AS upload_id
+                       FROM oci_upload_sessions
+                       WHERE registry_id = ?1 AND state IN('active', 'completing')
+                         AND expected_digest IS NOT NULL
+                       UNION
+                       SELECT final_digest AS digest, id AS upload_id
+                       FROM oci_upload_sessions
+                       WHERE registry_id = ?1 AND state IN('active', 'completing')
+                         AND final_digest IS NOT NULL
+                     ) active_uploads
+                     WHERE CAST(?2 AS VARCHAR) IS NULL
+                        OR digest > ?2
+                        OR (digest = ?2 AND upload_id > ?3)
+                     ORDER BY digest, upload_id LIMIT ?4",
+                    &vals![registry_id, after_digest, after_id, page_limit],
+                )
+                .await?;
+            if rows.is_empty() {
+                break;
+            }
+            for row in &rows {
+                let raw_digest: String = row.get(0)?;
+                let upload_id: String = row.get(1)?;
+                upload_cursor = Some((raw_digest.clone(), upload_id.clone()));
+                roots.insert(FrozenRoot {
+                    kind: "upload".into(),
+                    digest: canonical_digest(raw_digest)?,
+                    source_id: upload_id,
+                    repository_id: None,
+                });
+                if roots.len() > OCI_GC_MAX_OBJECTS {
+                    bail!("OCI GC hard-root set exceeds the {OCI_GC_MAX_OBJECTS}-object bound");
+                }
+            }
+            if rows.len() < OCI_GC_SCAN_PAGE_SIZE {
+                break;
+            }
         }
-        for row in self
-            .backend
-            .query(
-                "SELECT object.digest, publication.id, publication.repository_id
-                 FROM oci_publication_sessions publication
-                 JOIN oci_publication_objects object
-                   ON object.publication_id = publication.id
-                 WHERE publication.registry_id = ?1
-                   AND publication.state IN('preparing', 'committing')
-                 ORDER BY object.digest, publication.id LIMIT ?2",
-                &vals![registry_id, i64::try_from(OCI_GC_MAX_OBJECTS + 1)?],
-            )
-            .await?
-        {
-            roots.insert(FrozenRoot {
-                kind: "publication".into(),
-                digest: canonical_digest(row.get(0)?)?,
-                source_id: row.get(1)?,
-                repository_id: Some(row.get(2)?),
-            });
+
+        let mut pub_obj_cursor: Option<(String, String)> = None;
+        loop {
+            let (after_digest, after_id) = match &pub_obj_cursor {
+                Some((digest, id)) => (Some(digest.as_str()), Some(id.as_str())),
+                None => (None, None),
+            };
+            let rows = self
+                .backend
+                .query(
+                    "SELECT object.digest, publication.id, publication.repository_id
+                     FROM oci_publication_sessions publication
+                     JOIN oci_publication_objects object
+                       ON object.publication_id = publication.id
+                     WHERE publication.registry_id = ?1
+                       AND publication.state IN('preparing', 'committing')
+                       AND (CAST(?2 AS VARCHAR) IS NULL
+                         OR object.digest > ?2
+                         OR (object.digest = ?2 AND publication.id > ?3))
+                     ORDER BY object.digest, publication.id LIMIT ?4",
+                    &vals![registry_id, after_digest, after_id, page_limit],
+                )
+                .await?;
+            if rows.is_empty() {
+                break;
+            }
+            for row in &rows {
+                let raw_digest: String = row.get(0)?;
+                let pub_id: String = row.get(1)?;
+                let repository_id: i64 = row.get(2)?;
+                pub_obj_cursor = Some((raw_digest.clone(), pub_id.clone()));
+                roots.insert(FrozenRoot {
+                    kind: "publication".into(),
+                    digest: canonical_digest(raw_digest)?,
+                    source_id: pub_id,
+                    repository_id: Some(repository_id),
+                });
+                if roots.len() > OCI_GC_MAX_OBJECTS {
+                    bail!("OCI GC hard-root set exceeds the {OCI_GC_MAX_OBJECTS}-object bound");
+                }
+            }
+            if rows.len() < OCI_GC_SCAN_PAGE_SIZE {
+                break;
+            }
         }
-        for row in self
-            .backend
-            .query(
-                "SELECT root_digest, id, repository_id
-                 FROM oci_publication_sessions
-                 WHERE registry_id = ?1 AND state IN('preparing', 'committing')
-                 ORDER BY root_digest, id LIMIT ?2",
-                &vals![registry_id, i64::try_from(OCI_GC_MAX_OBJECTS + 1)?],
-            )
-            .await?
-        {
-            roots.insert(FrozenRoot {
-                kind: "publication".into(),
-                digest: canonical_digest(row.get(0)?)?,
-                source_id: row.get(1)?,
-                repository_id: Some(row.get(2)?),
-            });
+
+        let mut pub_root_cursor: Option<(String, String)> = None;
+        loop {
+            let (after_digest, after_id) = match &pub_root_cursor {
+                Some((digest, id)) => (Some(digest.as_str()), Some(id.as_str())),
+                None => (None, None),
+            };
+            let rows = self
+                .backend
+                .query(
+                    "SELECT root_digest, id, repository_id
+                     FROM oci_publication_sessions
+                     WHERE registry_id = ?1 AND state IN('preparing', 'committing')
+                       AND (CAST(?2 AS VARCHAR) IS NULL
+                         OR root_digest > ?2
+                         OR (root_digest = ?2 AND id > ?3))
+                     ORDER BY root_digest, id LIMIT ?4",
+                    &vals![registry_id, after_digest, after_id, page_limit],
+                )
+                .await?;
+            if rows.is_empty() {
+                break;
+            }
+            for row in &rows {
+                let raw_digest: String = row.get(0)?;
+                let pub_id: String = row.get(1)?;
+                let repository_id: i64 = row.get(2)?;
+                pub_root_cursor = Some((raw_digest.clone(), pub_id.clone()));
+                roots.insert(FrozenRoot {
+                    kind: "publication".into(),
+                    digest: canonical_digest(raw_digest)?,
+                    source_id: pub_id,
+                    repository_id: Some(repository_id),
+                });
+                if roots.len() > OCI_GC_MAX_OBJECTS {
+                    bail!("OCI GC hard-root set exceeds the {OCI_GC_MAX_OBJECTS}-object bound");
+                }
+            }
+            if rows.len() < OCI_GC_SCAN_PAGE_SIZE {
+                break;
+            }
         }
+
         // Stages own immutable object inventories before their signed release
         // becomes a public root. Retired revisions keep that ownership through
         // their explicit grace deadline; shared OCI digests remain hard roots.
-        for row in self
-            .backend
-            .query(
-                "SELECT object.sha256, object.stage_id, object.revision
-                 FROM staged_release_objects object
-                 JOIN staged_release_revisions revision
-                   ON revision.registry_id = object.registry_id
-                  AND revision.stage_id = object.stage_id
-                  AND revision.revision = object.revision
-                 WHERE object.registry_id = ?1
-                   AND object.object_key = 'oci/blobs/sha256/' || object.sha256
-                   AND (revision.retire_after IS NULL OR revision.retire_after > ?2)
-                 ORDER BY object.sha256, object.stage_id, object.revision LIMIT ?3",
-                &vals![registry_id, now, i64::try_from(OCI_GC_MAX_OBJECTS + 1)?],
-            )
-            .await?
-        {
-            roots.insert(FrozenRoot {
-                kind: "publication".into(),
-                digest: canonical_digest(format!("sha256:{}", row.get::<String>(0)?))?,
-                source_id: format!("stage:{}:{}", row.get::<String>(1)?, row.get::<i64>(2)?),
-                repository_id: None,
-            });
+        let mut stage_cursor: Option<(String, String, i64)> = None;
+        loop {
+            let (after_sha, after_stage, after_rev) = match &stage_cursor {
+                Some((sha, stage, rev)) => (Some(sha.as_str()), Some(stage.as_str()), Some(*rev)),
+                None => (None, None, None),
+            };
+            let rows = self
+                .backend
+                .query(
+                    "SELECT object.sha256, object.stage_id, object.revision
+                     FROM staged_release_objects object
+                     JOIN staged_release_revisions revision
+                       ON revision.registry_id = object.registry_id
+                      AND revision.stage_id = object.stage_id
+                      AND revision.revision = object.revision
+                     WHERE object.registry_id = ?1
+                       AND object.object_key = 'oci/blobs/sha256/' || object.sha256
+                       AND (revision.retire_after IS NULL OR revision.retire_after > ?2)
+                       AND (CAST(?3 AS VARCHAR) IS NULL
+                         OR object.sha256 > ?3
+                         OR (object.sha256 = ?3 AND (
+                           object.stage_id > ?4
+                           OR (object.stage_id = ?4 AND object.revision > ?5)
+                         )))
+                     ORDER BY object.sha256, object.stage_id, object.revision LIMIT ?6",
+                    &vals![
+                        registry_id,
+                        now,
+                        after_sha,
+                        after_stage,
+                        after_rev,
+                        page_limit
+                    ],
+                )
+                .await?;
+            if rows.is_empty() {
+                break;
+            }
+            for row in &rows {
+                let sha256: String = row.get(0)?;
+                let stage_id: String = row.get(1)?;
+                let revision: i64 = row.get(2)?;
+                stage_cursor = Some((sha256.clone(), stage_id.clone(), revision));
+                roots.insert(FrozenRoot {
+                    kind: "publication".into(),
+                    digest: canonical_digest(format!("sha256:{sha256}"))?,
+                    source_id: format!("stage:{stage_id}:{revision}"),
+                    repository_id: None,
+                });
+                if roots.len() > OCI_GC_MAX_OBJECTS {
+                    bail!("OCI GC hard-root set exceeds the {OCI_GC_MAX_OBJECTS}-object bound");
+                }
+            }
+            if rows.len() < OCI_GC_SCAN_PAGE_SIZE {
+                break;
+            }
         }
         Ok(())
     }
@@ -1358,7 +1592,7 @@ impl Database {
                     "SELECT digest FROM oci_blobs
                      WHERE registry_id = ?1 AND lifecycle_state = 'active'
                        AND unreferenced_since IS NULL
-                       AND (?2 IS NULL OR digest > ?2)
+                       AND (CAST(?2 AS VARCHAR) IS NULL OR digest > ?2)
                      ORDER BY digest LIMIT ?3",
                     &vals![
                         registry_id,
@@ -1414,27 +1648,42 @@ impl Database {
         retire_registry: bool,
     ) -> Result<BTreeSet<String>> {
         let cutoff = oci_gc_grace_cutoff(policy, now, retire_registry)?;
-        let rows = self
-            .backend
-            .query(
-                "SELECT stored_blob.digest FROM oci_blobs stored_blob
-                 JOIN oci_manifests manifest
-                   ON manifest.registry_id = stored_blob.registry_id
-                  AND manifest.digest = stored_blob.digest
-                 WHERE stored_blob.registry_id = ?1
-                   AND stored_blob.lifecycle_state = 'active'
-                   AND (stored_blob.unreferenced_since IS NULL
-                     OR stored_blob.unreferenced_since > ?2)
-                 ORDER BY stored_blob.digest LIMIT ?3",
-                &vals![registry_id, cutoff, i64::try_from(OCI_GC_MAX_EDGES + 1)?],
-            )
-            .await?;
-        if rows.len() > OCI_GC_MAX_EDGES {
-            bail!("OCI grace-protected manifest frontier exceeds the graph bound");
+        let page_limit = i64::try_from(OCI_GC_SCAN_PAGE_SIZE)?;
+        let mut grace = BTreeSet::new();
+        let mut cursor: Option<String> = None;
+        loop {
+            let rows = self
+                .backend
+                .query(
+                    "SELECT stored_blob.digest FROM oci_blobs stored_blob
+                     JOIN oci_manifests manifest
+                       ON manifest.registry_id = stored_blob.registry_id
+                      AND manifest.digest = stored_blob.digest
+                     WHERE stored_blob.registry_id = ?1
+                       AND stored_blob.lifecycle_state = 'active'
+                       AND (stored_blob.unreferenced_since IS NULL
+                         OR stored_blob.unreferenced_since > ?2)
+                       AND (CAST(?3 AS VARCHAR) IS NULL OR stored_blob.digest > ?3)
+                     ORDER BY stored_blob.digest LIMIT ?4",
+                    &vals![registry_id, cutoff, cursor.as_deref(), page_limit],
+                )
+                .await?;
+            if rows.is_empty() {
+                break;
+            }
+            for row in &rows {
+                let raw: String = row.get(0)?;
+                cursor = Some(raw.clone());
+                grace.insert(canonical_digest(raw)?);
+                if grace.len() > OCI_GC_MAX_EDGES {
+                    bail!("OCI grace-protected manifest frontier exceeds the graph bound");
+                }
+            }
+            if rows.len() < OCI_GC_SCAN_PAGE_SIZE {
+                break;
+            }
         }
-        rows.iter()
-            .map(|row| canonical_digest(row.get(0)?))
-            .collect()
+        Ok(grace)
     }
 
     async fn traverse_oci_gc_live_graph(
@@ -1452,7 +1701,7 @@ impl Database {
                     "SELECT 1 FROM oci_blobs stored_blob
                      WHERE stored_blob.registry_id = ?1 AND stored_blob.digest = ?2
                        AND stored_blob.lifecycle_state = 'active'
-                       AND (?3 IS NULL OR EXISTS (SELECT 1 FROM oci_repository_objects link
+                       AND (CAST(?3 AS BIGINT) IS NULL OR EXISTS (SELECT 1 FROM oci_repository_objects link
                          WHERE link.registry_id = stored_blob.registry_id
                            AND link.repository_id = ?3
                            AND link.digest = stored_blob.digest))",
@@ -1471,62 +1720,126 @@ impl Database {
                 });
             }
         }
-        let rows = self
-            .backend
-            .query(
-                "SELECT manifest.digest, manifest.descriptor_count,
-                        edge.edge_role, edge.target_digest,
-                        CASE WHEN target.digest IS NULL THEN 0 ELSE 1 END
-                 FROM oci_manifests manifest
-                 JOIN oci_blobs manifest_blob
-                   ON manifest_blob.registry_id = manifest.registry_id
-                  AND manifest_blob.digest = manifest.digest
-                  AND manifest_blob.lifecycle_state = 'active'
-                 LEFT JOIN oci_descriptor_edges edge
-                   ON edge.registry_id = manifest.registry_id
-                  AND edge.manifest_digest = manifest.digest
-                 LEFT JOIN oci_blobs target
-                   ON target.registry_id = edge.registry_id
-                  AND target.digest = edge.target_digest
-                  AND target.lifecycle_state = 'active'
-                 WHERE manifest.registry_id = ?1
-                 ORDER BY manifest.digest, edge.edge_role, edge.ordinal
-                 LIMIT ?2",
-                &vals![registry_id, i64::try_from(OCI_GC_MAX_EDGES + 1)?],
-            )
-            .await?;
-        if rows.len() > OCI_GC_MAX_EDGES {
-            bail!("OCI descriptor graph exceeds the {OCI_GC_MAX_EDGES}-edge bound");
+
+        let page_limit = i64::try_from(OCI_GC_SCAN_PAGE_SIZE)?;
+        let mut declared = BTreeMap::new();
+        let mut manifest_cursor: Option<String> = None;
+        loop {
+            let rows = self
+                .backend
+                .query(
+                    "SELECT manifest.digest, manifest.descriptor_count
+                     FROM oci_manifests manifest
+                     JOIN oci_blobs manifest_blob
+                       ON manifest_blob.registry_id = manifest.registry_id
+                      AND manifest_blob.digest = manifest.digest
+                      AND manifest_blob.lifecycle_state = 'active'
+                     WHERE manifest.registry_id = ?1
+                       AND (CAST(?2 AS VARCHAR) IS NULL OR manifest.digest > ?2)
+                     ORDER BY manifest.digest LIMIT ?3",
+                    &vals![registry_id, manifest_cursor.as_deref(), page_limit],
+                )
+                .await?;
+            if rows.is_empty() {
+                break;
+            }
+            for row in &rows {
+                let raw_digest: String = row.get(0)?;
+                manifest_cursor = Some(raw_digest.clone());
+                let manifest = canonical_digest(raw_digest)?;
+                declared.insert(manifest, row.get::<i64>(1)?);
+                if declared.len() > OCI_GC_MAX_OBJECTS {
+                    bail!("OCI manifest graph exceeds the {OCI_GC_MAX_OBJECTS}-object bound");
+                }
+            }
+            if rows.len() < OCI_GC_SCAN_PAGE_SIZE {
+                break;
+            }
         }
+
         let mut forward: BTreeMap<String, Vec<String>> = BTreeMap::new();
         let mut reverse_referrers: BTreeMap<String, Vec<String>> = BTreeMap::new();
-        let mut declared = BTreeMap::new();
         let mut observed = BTreeMap::<String, usize>::new();
-        for row in &rows {
-            let manifest = canonical_digest(row.get(0)?)?;
-            declared.insert(manifest.clone(), row.get::<i64>(1)?);
-            let Some(role) = row.get::<Option<String>>(2)? else {
-                continue;
+        let mut edge_count = 0_usize;
+        let mut edge_cursor: Option<(String, String, i64)> = None;
+        loop {
+            let (after_manifest, after_role, after_ordinal) = match &edge_cursor {
+                Some((manifest, role, ordinal)) => {
+                    (Some(manifest.as_str()), Some(role.as_str()), Some(*ordinal))
+                }
+                None => (None, None, None),
             };
-            let target = canonical_digest(
-                row.get::<Option<String>>(3)?
-                    .context("OCI descriptor edge target is absent")?,
-            )?;
-            *observed.entry(manifest.clone()).or_default() += 1;
-            if row.get::<i64>(4)? == 0 {
-                blockers.push(PlanBlocker {
-                    kind: "missing_descriptor_target",
-                    digest: Some(Sha256Digest::parse(&target)?),
-                    detail: format!("manifest {manifest} has a missing/inactive {role} target"),
-                });
-                continue;
+            let rows = self
+                .backend
+                .query(
+                    "SELECT edge.manifest_digest, edge.edge_role, edge.ordinal,
+                            edge.target_digest,
+                            CASE WHEN target.digest IS NULL THEN 0 ELSE 1 END
+                     FROM oci_descriptor_edges edge
+                     JOIN oci_manifests manifest
+                       ON manifest.registry_id = edge.registry_id
+                      AND manifest.digest = edge.manifest_digest
+                     JOIN oci_blobs manifest_blob
+                       ON manifest_blob.registry_id = manifest.registry_id
+                      AND manifest_blob.digest = manifest.digest
+                      AND manifest_blob.lifecycle_state = 'active'
+                     LEFT JOIN oci_blobs target
+                       ON target.registry_id = edge.registry_id
+                      AND target.digest = edge.target_digest
+                      AND target.lifecycle_state = 'active'
+                     WHERE edge.registry_id = ?1
+                       AND (CAST(?2 AS VARCHAR) IS NULL
+                         OR edge.manifest_digest > ?2
+                         OR (edge.manifest_digest = ?2 AND (
+                           edge.edge_role > ?3
+                           OR (edge.edge_role = ?3 AND edge.ordinal > ?4)
+                         )))
+                     ORDER BY edge.manifest_digest, edge.edge_role, edge.ordinal
+                     LIMIT ?5",
+                    &vals![
+                        registry_id,
+                        after_manifest,
+                        after_role,
+                        after_ordinal,
+                        page_limit
+                    ],
+                )
+                .await?;
+            if rows.is_empty() {
+                break;
             }
-            forward
-                .entry(manifest.clone())
-                .or_default()
-                .push(target.clone());
-            if role == "subject" {
-                reverse_referrers.entry(target).or_default().push(manifest);
+            for row in &rows {
+                let raw_manifest: String = row.get(0)?;
+                let role: String = row.get(1)?;
+                let ordinal: i64 = row.get(2)?;
+                edge_cursor = Some((raw_manifest.clone(), role.clone(), ordinal));
+                edge_count = edge_count
+                    .checked_add(1)
+                    .context("OCI descriptor edge count overflowed")?;
+                if edge_count > OCI_GC_MAX_EDGES {
+                    bail!("OCI descriptor graph exceeds the {OCI_GC_MAX_EDGES}-edge bound");
+                }
+                let manifest = canonical_digest(raw_manifest)?;
+                let target = canonical_digest(row.get::<String>(3)?)?;
+                *observed.entry(manifest.clone()).or_default() += 1;
+                if row.get::<i64>(4)? == 0 {
+                    blockers.push(PlanBlocker {
+                        kind: "missing_descriptor_target",
+                        digest: Some(Sha256Digest::parse(&target)?),
+                        detail: format!("manifest {manifest} has a missing/inactive {role} target"),
+                    });
+                    continue;
+                }
+                forward
+                    .entry(manifest.clone())
+                    .or_default()
+                    .push(target.clone());
+                if role == "subject" {
+                    reverse_referrers.entry(target).or_default().push(manifest);
+                }
+            }
+            if rows.len() < OCI_GC_SCAN_PAGE_SIZE {
+                break;
             }
         }
         for (manifest, count) in declared {
@@ -1595,15 +1908,17 @@ impl Database {
                     .query_opt(
                         "SELECT object_digest, observed_hash, byte_size, strong_etag,
                                 surface_object_id, catalog_object_resource_version,
-                                classification, deleted_at
-                         FROM oci_provider_inventory_entries
+                                inventory.classification, inventory.deleted_at, inventory.provider_version, binding.kind
+                         FROM oci_provider_inventory_entries inventory
+                         JOIN bindings binding ON binding.id = ?5
                          WHERE generation_id = ?1 AND registry_id = ?2
                            AND placement_id = ?3 AND object_key = ?4",
                         &vals![
                             placement.inventory_generation_id,
                             registry_id,
                             placement.placement_id,
-                            candidate.object_key
+                            candidate.object_key,
+                            placement.binding_id
                         ],
                     )
                     .await?;
@@ -1630,6 +1945,30 @@ impl Database {
                 } else {
                     None
                 };
+                let expected_provider_version = inventory
+                    .as_ref()
+                    .map(|row| row.get::<Option<String>>(8))
+                    .transpose()?
+                    .flatten();
+                let requires_provider_version = inventory
+                    .as_ref()
+                    .map(|row| row.get::<String>(9))
+                    .transpose()?
+                    .is_some_and(|kind| kind == "deployment_r2");
+                if requires_provider_version
+                    && !expected_provider_version
+                        .as_deref()
+                        .is_some_and(crate::storage_work::valid_provider_version)
+                {
+                    blockers.push(PlanBlocker {
+                        kind: "provider_inventory_incarnation_missing",
+                        digest: Some(Sha256Digest::parse(&candidate.digest)?),
+                        detail: format!(
+                            "placement '{}' requires a fresh R2 upload-version inventory",
+                            placement.placement_name
+                        ),
+                    });
+                }
                 actions.push(FrozenAction {
                     id: format!("ocigca-{}", Uuid::new_v4().simple()),
                     digest: candidate.digest.clone(),
@@ -1638,6 +1977,7 @@ impl Database {
                     expected_hash: candidate.digest.clone(),
                     expected_size: candidate.byte_size,
                     expected_strong_etag,
+                    expected_provider_version,
                     inventory_generation_id: placement.inventory_generation_id.clone(),
                     inventory_entry_present: inventory.is_some(),
                 });
@@ -1654,7 +1994,8 @@ mod tests {
     #[tokio::test]
     async fn staged_oci_inventory_remains_a_hard_root_until_discard_grace() {
         use super::EffectivePolicy;
-        use crate::db::{Database, STAGED_RELEASE_GRACE_SECONDS};
+        use crate::db::Database;
+        use crate::db::STAGED_RELEASE_GRACE_SECONDS;
         use aos_registry_format::staging::{inventory_digest, StageRevision, STAGE_SCHEMA};
 
         let db = Database::open_in_memory().await.unwrap();

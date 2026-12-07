@@ -92,7 +92,9 @@ in {
         };
       };
     }
-  ]).config.second
+  ])
+  .config
+  .second
   == "source"; true;
   sharedSchema = assert (evaluate [owner extension consumer]).config.instances.main == expected; true;
   orderIndependent = assert (evaluate [extension consumer owner]).config.instances.main == expected; true;

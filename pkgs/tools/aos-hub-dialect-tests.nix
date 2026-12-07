@@ -6,6 +6,7 @@
   openssl,
   sqlite,
   zlib,
+  zstd,
 }: let
   version = "0.1.0";
 in
@@ -37,6 +38,7 @@ in
       sqlite
       libssh2
       zlib
+      zstd
     ];
 
     meta = {

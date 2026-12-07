@@ -56,6 +56,8 @@ pub enum HubPublishCmd {
     Upload {
         #[command(flatten)]
         access: HubAccessArgs,
+        #[command(flatten)]
+        direct_upload: crate::cli::DirectUploadArgs,
         registry: String,
         /// Read a reviewed publication manifest instead of deriving one from --root.
         #[arg(long)]

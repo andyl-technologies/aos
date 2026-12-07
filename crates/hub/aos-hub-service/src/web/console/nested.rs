@@ -50,7 +50,7 @@ pub async fn dispatch_nested(
     }
 
     let mut response = if method == Method::GET {
-        handlers::management_app(deps, headers).await
+        handlers::management_app(deps, headers, uri).await
     } else {
         let mut response = StatusCode::METHOD_NOT_ALLOWED.into_response();
         response

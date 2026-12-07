@@ -20,6 +20,8 @@
   evaluationInput ? null,
   osRelease ? null,
   runtimeRoots ? [],
+  knownPackageCatalog ? [],
+  backendConfigurationInputs ? [],
   contracts ? [],
   pname ? "aos-oci-deployment-artifact",
   artifactClass ? "container",
@@ -132,7 +134,7 @@
     }
     else
       import ./deployment-evidence.nix {
-        inherit lib packages bundle artifact generatedConfiguration;
+        inherit lib packages bundle artifact knownPackageCatalog backendConfigurationInputs generatedConfiguration;
       };
 in {
   inherit evidence;

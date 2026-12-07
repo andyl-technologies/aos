@@ -162,7 +162,11 @@ impl Database {
             .execute(
                 "UPDATE binary_caches SET name = ?2, visibility = ?3, priority = ?4,
                  compression = ?5, want_mass_query = ?6
-                 WHERE id = ?1",
+                 WHERE id = ?1
+                   AND (?3 = 'public' OR NOT EXISTS (
+                     SELECT 1 FROM routes r
+                     WHERE r.cache_id = ?1 AND r.enabled = 1
+                       AND r.access_policy_kind = 'public'))",
                 &vals![id, name, visibility, priority, compression, want_mass_query],
             )
             .await?;
@@ -184,7 +188,12 @@ impl Database {
                    AND NOT EXISTS (SELECT 1 FROM cache_write_tickets ticket
                      WHERE ticket.cache_id = ?1 AND (ticket.active_cache_slot = 1 OR
                        (ticket.state = 'completed'
-                         AND ticket.covered_inventory_generation IS NULL)))",
+                         AND ticket.covered_inventory_generation IS NULL)))
+                   AND NOT EXISTS (SELECT 1 FROM direct_upload_sessions session
+                     WHERE session.state NOT IN ('committed', 'aborted')
+                       AND (session.cache_id = ?1
+                         OR session.cache_ticket_id IN (
+                           SELECT ticket_id FROM cache_write_tickets WHERE cache_id = ?1)))",
                 &vals![id, unix_now(), purge_after],
             )
             .await?;
@@ -193,14 +202,20 @@ impl Database {
 
     /// Hard-delete a cache row, cascading its links/policy/roots/objects/usage/runs.
     ///
+    /// Terminal direct-upload history referencing this cache is retired inside
+    /// the same transaction before deleting the cache row. Non-terminal direct
+    /// upload sessions remain a hard deletion blocker.
+    ///
     /// Does not remove the cache's surface content on the storage backend (that
-    /// lives outside SQL). Returns
-    /// `false` if no cache has `id`.
+    /// lives outside SQL). Returns `false` if no cache has `id`.
     ///
     /// # Errors
     ///
-    /// Returns an error on database failure.
+    /// Returns an error if active direct uploads or write tickets block
+    /// deletion, or on database failure.
     pub async fn delete_binary_cache(&self, id: i64) -> Result<bool> {
+        use crate::db::direct_upload::cleanup;
+
         let Some(scope_key) = self
             .backend
             .query_opt(
@@ -213,25 +228,106 @@ impl Database {
         else {
             return Ok(false);
         };
-        self.backend
-            .checked_batch(&[
-                Statement::new(
-                    "DELETE FROM binary_caches WHERE id = ?1 AND scope_key = ?2
-                       AND NOT EXISTS (SELECT 1 FROM cache_write_tickets ticket
-                         WHERE ticket.cache_id = ?1 AND (ticket.active_cache_slot = 1 OR
-                           (ticket.state = 'completed'
-                             AND ticket.covered_inventory_generation IS NULL)))",
-                    vals![id, scope_key],
-                )
-                .expecting(1),
-                Statement::new(
-                    "UPDATE authorization_scopes SET retired_at = ?2
-                      WHERE scope_key = ?1 AND kind = 'binary_cache' AND retired_at IS NULL",
-                    vals![scope_key, unix_now()],
-                )
-                .expecting(1),
-            ])
-            .await?;
+
+        let active_direct = self
+            .backend
+            .query_opt(
+                &format!(
+                    "SELECT 1 FROM direct_upload_sessions s
+                     WHERE s.state NOT IN ('committed', 'aborted')
+                       AND ({})
+                     LIMIT 1",
+                    cleanup::CACHE_SESSION_FILTER
+                ),
+                &vals![id, scope_key],
+            )
+            .await?
+            .is_some();
+        if active_direct {
+            bail!("cannot delete binary cache while direct upload sessions are active");
+        }
+
+        let no_active_direct =
+            cleanup::no_active_direct_sessions_guard(cleanup::CACHE_SESSION_FILTER);
+        let cache_guard = format!(
+            "id = ?1 AND scope_key = ?2
+               AND NOT EXISTS (SELECT 1 FROM cache_write_tickets ticket
+                 WHERE ticket.cache_id = ?1 AND (ticket.active_cache_slot = 1 OR
+                   (ticket.state = 'completed'
+                     AND ticket.covered_inventory_generation IS NULL)))
+               AND {no_active_direct}
+               AND NOT EXISTS (SELECT 1 FROM native_direct_uploads n
+                 WHERE n.state NOT IN ('committed', 'aborted')
+                   AND (n.session_id IN (
+                     SELECT ticket_id FROM cache_write_tickets WHERE cache_id = ?1)
+                     OR n.materialization_placement_id IN (
+                       SELECT id FROM surface_placements WHERE cache_id = ?1)))"
+        );
+
+        let mut statements = vec![Statement::new(
+            format!("UPDATE binary_caches SET updated_at = updated_at WHERE {cache_guard}"),
+            vals![id, scope_key],
+        )
+        .expecting(1)];
+        statements.extend(cleanup::delete_terminal_direct_upload_sessions_statements(
+            cleanup::CACHE_SESSION_FILTER,
+            None,
+            &vals![id, scope_key],
+        ));
+        statements.push(
+            Statement::new(
+                "DELETE FROM native_direct_uploads
+                 WHERE state IN ('committed', 'aborted')
+                   AND (session_id IN (
+                     SELECT ticket_id FROM cache_write_tickets WHERE cache_id = ?1)
+                     OR materialization_placement_id IN (
+                       SELECT id FROM surface_placements WHERE cache_id = ?1))",
+                vals![id],
+            )
+            .unchecked(),
+        );
+        // Retire terminal write tickets and write authorities before deleting
+        // placements and the cache row: both carry non-cascading FKs onto
+        // surface_placements / binary_caches.
+        statements.push(
+            Statement::new(
+                "DELETE FROM cache_write_tickets
+                 WHERE cache_id = ?1 AND active_cache_slot IS NULL",
+                vals![id],
+            )
+            .unchecked(),
+        );
+        statements.push(
+            Statement::new(
+                "DELETE FROM surface_write_authorities WHERE cache_id = ?1",
+                vals![id],
+            )
+            .unchecked(),
+        );
+        statements.push(
+            Statement::new(
+                "DELETE FROM surface_placements WHERE cache_id = ?1",
+                vals![id],
+            )
+            .unchecked(),
+        );
+        statements.push(
+            Statement::new(
+                format!("DELETE FROM binary_caches WHERE {cache_guard}"),
+                vals![id, scope_key],
+            )
+            .expecting(1),
+        );
+        statements.push(
+            Statement::new(
+                "UPDATE authorization_scopes SET retired_at = ?2
+                  WHERE scope_key = ?1 AND kind = 'binary_cache' AND retired_at IS NULL",
+                vals![scope_key, unix_now()],
+            )
+            .expecting(1),
+        );
+
+        self.backend.checked_batch(&statements).await?;
         Ok(true)
     }
 }

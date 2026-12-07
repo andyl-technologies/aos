@@ -3,12 +3,13 @@
 //! Manual roots protect one store object independently from registry-derived
 //! subscriptions. An optional lease gives that exception an explicit expiry.
 
+use crate::mutation::spawn_workflow_task as spawn_local;
 use leptos::ev::SubmitEvent;
 use leptos::prelude::*;
-use leptos::task::spawn_local;
 
 use crate::components::{HashValue, HelpTooltip, InlineError, ReviewedPlanCard, StatusBadge};
-use crate::mutation::{idempotency_key, PendingPlan};
+use crate::formatting::{format_utc_timestamp, parse_datetime_local_to_unix_secs};
+use crate::mutation::{idempotency_key, watch_draft, PendingPlan};
 use crate::transport::ApiClient;
 
 /// Renders manual retention roots and their reviewed creation editor.
@@ -41,7 +42,7 @@ pub(super) fn ManualRetentionRoots(client: ApiClient, cache_id: String) -> impl 
             <div class="section-heading">
                 <div>
                     <p class="section-kicker">"Operator exceptions"</p>
-                    <h2>"Manual roots and leases"<HelpTooltip term="Manual roots and leases" summary="Protect an exact store object permanently or until a Unix timestamp. These are local exceptions: registry-derived subscription roots continue to apply alongside them, and GC records the operator reason with the root."/></h2>
+                    <h2>"Manual roots and leases"<HelpTooltip term="Manual roots and leases" summary="Protect an exact store object permanently or until a chosen UTC date and time. These are local exceptions: registry-derived subscription roots continue to apply alongside them, and GC records the operator reason with the root."/></h2>
                 </div>
             </div>
             <Suspense fallback=move || view! { <p class="loading-row">"Loading manual roots…"</p> }>
@@ -93,10 +94,10 @@ fn ManualRootSummary(
             <p>{root.reason}</p>
             <div class="resource-identity">
                 <div><span>"Created by"</span><strong>{root.created_by}</strong></div>
-                <div><span>"Created"</span><strong>{root.created_at}</strong></div>
+                <div><span>"Created"</span><strong>{format_utc_timestamp(root.created_at, "unknown")}</strong></div>
                 <div><span>"Resource version"</span><code>{root.resource_version}</code></div>
                 {lease.clone().map(|lease| view! {
-                    <div><span>"Lease expires"</span><strong>{lease.expires_at}</strong></div>
+                    <div><span>"Lease expires"</span><strong>{format_utc_timestamp(lease.expires_at, "no expiry")}</strong></div>
                     <div><span>"Lease ID"</span><code>{lease.lease_id}</code></div>
                 })}
             </div>
@@ -169,6 +170,13 @@ fn RootAction(
     let pending = RwSignal::new(None::<PendingPlan>);
     let error = RwSignal::new(None::<String>);
     let busy = RwSignal::new(false);
+    let draft_epoch = watch_draft(
+        move || {
+            let _ = expires_at.get();
+        },
+        pending,
+        error,
+    );
     let plan_client = client.clone();
     let on_plan =
         move |_| {
@@ -183,6 +191,7 @@ fn RootAction(
             } else {
                 None
             };
+            let planned_epoch = draft_epoch.get_untracked();
             let key = idempotency_key(match action {
                 RootActionKind::Renew => "retention-lease-renew",
                 RootActionKind::Revoke => "retention-lease-revoke",
@@ -238,7 +247,10 @@ fn RootAction(
                     .map_err(|failure| failure.to_string())
                     .and_then(|response| PendingPlan::from_response(response, key));
                 match result {
-                    Ok(reviewed) => pending.set(Some(reviewed)),
+                    Ok(reviewed) if draft_epoch.get_untracked() == planned_epoch => {
+                        pending.set(Some(reviewed));
+                    }
+                    Ok(_) => {}
                     Err(detail) => error.set(Some(detail)),
                 }
                 busy.set(false);
@@ -286,8 +298,8 @@ fn RootAction(
         <div class="subworkflow">
             {matches!(action, RootActionKind::Renew).then(|| view! {
                 <label>
-                    <span>"New lease expiry (Unix timestamp)"</span>
-                    <input type="number" min="1" required prop:value=move || expires_at.get() on:input=move |event| expires_at.set(event_target_value(&event))/>
+                    <span>"New lease expiry (UTC)"</span>
+                    <input type="datetime-local" required prop:value=move || expires_at.get() on:input=move |event| expires_at.set(event_target_value(&event))/>
                 </label>
             })}
             <button class=action.class() type="button" disabled=move || busy.get() on:click=on_plan>
@@ -309,6 +321,15 @@ fn ManualRootCreate(client: ApiClient, cache_id: String) -> impl IntoView {
     let pending = RwSignal::new(None::<PendingPlan>);
     let error = RwSignal::new(None::<String>);
     let busy = RwSignal::new(false);
+    let draft_epoch = watch_draft(
+        move || {
+            let _ = store_hash.get();
+            let _ = reason.get();
+            let _ = lease_until.get();
+        },
+        pending,
+        error,
+    );
     let plan_client = client.clone();
 
     let on_plan = move |event: SubmitEvent| {
@@ -328,6 +349,7 @@ fn ManualRootCreate(client: ApiClient, cache_id: String) -> impl IntoView {
                 return;
             }
         };
+        let planned_epoch = draft_epoch.get_untracked();
         let key = idempotency_key("manual-root-create");
         let request = aos_hub_api::PlanManualRetentionRootRequest {
             cache_id: cache_id.clone(),
@@ -351,7 +373,10 @@ fn ManualRootCreate(client: ApiClient, cache_id: String) -> impl IntoView {
                 .map_err(|failure| failure.to_string())
                 .and_then(|response| PendingPlan::from_response(response, key));
             match result {
-                Ok(reviewed) => pending.set(Some(reviewed)),
+                Ok(reviewed) if draft_epoch.get_untracked() == planned_epoch => {
+                    pending.set(Some(reviewed));
+                }
+                Ok(_) => {}
                 Err(detail) => error.set(Some(detail)),
             }
             busy.set(false);
@@ -391,8 +416,9 @@ fn ManualRootCreate(client: ApiClient, cache_id: String) -> impl IntoView {
                     <input required prop:value=move || reason.get() on:input=move |event| reason.set(event_target_value(&event))/>
                 </label>
                 <label>
-                    <span>"Lease expiry as Unix timestamp (optional)"</span>
-                    <input type="number" min="1" prop:value=move || lease_until.get() on:input=move |event| lease_until.set(event_target_value(&event))/>
+                    <span>"Lease expiry (UTC, optional)"</span>
+                    <input type="datetime-local" prop:value=move || lease_until.get() on:input=move |event| lease_until.set(event_target_value(&event))/>
+                    <small class="field-note">"Leave blank for a permanent manual root."</small>
                 </label>
                 <div class="form-actions"><button class="secondary-button" type="submit" disabled=move || busy.get()>"Review manual root"</button></div>
             </form>
@@ -409,12 +435,16 @@ fn optional_timestamp(value: &str) -> Result<Option<i64>, String> {
     if value.is_empty() {
         return Ok(None);
     }
-    value
-        .parse::<i64>()
+    if let Ok(timestamp) = value.parse::<i64>() {
+        return (timestamp > 0)
+            .then_some(Some(timestamp))
+            .ok_or_else(|| "Lease expiry must be after the Unix epoch".to_string());
+    }
+    parse_datetime_local_to_unix_secs(value)
         .ok()
         .filter(|timestamp| *timestamp > 0)
         .map(Some)
-        .ok_or_else(|| "Lease expiry must be a positive Unix timestamp".to_string())
+        .ok_or_else(|| "Choose a valid UTC date and time for lease expiry".to_string())
 }
 
 fn required_timestamp(value: &str) -> Result<i64, String> {

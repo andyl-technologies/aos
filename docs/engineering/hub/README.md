@@ -22,6 +22,7 @@ earlier one defines. Terms used across pages are collected in the
 | Page | What it covers |
 |---|---|
 | [runtime.md](runtime.md) | The shared application core, runtime ports, the database backend, how the native server and the Worker execute requests, and the Worker outbound boundary and egress gateway. |
+| [hybrid/README.md](hybrid/README.md) | The Native + Cloudflare Workers hybrid runtime topology: edge ingress, PostgreSQL SQL authority, bounded storage-work protocol, direct uploads, physical storage authority, and qualification gates. |
 | [tenancy-and-auth.md](tenancy-and-auth.md) | Organizations, projects, principals, the role ladder and scope grammar, credentials and authentication methods, and audit. |
 | [topology.md](topology.md) | Goals, terminology, and invariants of the surface topology: surfaces, bindings, placements, routes, and their separation of effects. |
 | [domain-model.md](domain-model.md) | The topology records and their identities. |

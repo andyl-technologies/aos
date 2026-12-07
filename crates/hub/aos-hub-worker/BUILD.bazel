@@ -31,7 +31,9 @@ WORKER_COMMON_DEPS = [
     "hex",
     "http",
     "js-sys",
+    "md-5",
     "rand",
+    "ruzstd",
     "semver",
     "send_wrapper",
     "serde",
@@ -47,6 +49,7 @@ WORKER_COMMON_DEPS = [
     "wasm-bindgen-futures",
     "worker",
     "worker-sys",
+    "zeroize",
 ])
 
 WORKER_DEPS = WORKER_COMMON_DEPS + [
@@ -77,6 +80,7 @@ rust_shared_library(
     crate_root = "src/lib.rs",
     package = PACKAGE,
     proc_macro_deps = aos_crates_deps(["async-trait"]),
+    rustc_env_files = ["@aos_runtime_tools//:hub_worker.env"],
     rustc_flags = WASM_SIZE_FLAGS,
     target_compatible_with = ["@platforms//cpu:wasm32"],
     deps = WORKER_DEPS,
@@ -90,6 +94,7 @@ rust_shared_library(
     crate_root = "src/lib.rs",
     package = PACKAGE,
     proc_macro_deps = aos_crates_deps(["async-trait"]),
+    rustc_env_files = ["@aos_runtime_tools//:hub_worker.env"],
     rustc_flags = WASM_SIZE_FLAGS,
     target_compatible_with = ["@platforms//cpu:wasm32"],
     deps = WORKER_COMMON_DEPS + [
@@ -106,6 +111,7 @@ rust_shared_library(
     crate_root = "src/lib.rs",
     package = PACKAGE,
     proc_macro_deps = aos_crates_deps(["async-trait"]),
+    rustc_env_files = ["@aos_runtime_tools//:hub_worker.env"],
     rustc_flags = WASM_SIZE_FLAGS,
     target_compatible_with = ["@platforms//cpu:wasm32"],
     deps = WORKER_COMMON_DEPS + [

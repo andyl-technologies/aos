@@ -25,6 +25,7 @@ use super::registry_stage_inventory::StageInventory;
 pub(super) fn RegistryStaging(client: ApiClient, registry: String) -> impl IntoView {
     let selected = RwSignal::new(None::<aos_hub_api::StagedRelease>);
     let refresh = RwSignal::new(0_u64);
+    let has_active = RwSignal::new(false);
     let list_client = client.clone();
     let list_registry = registry.clone();
     let stages = LocalResource::new(move || {
@@ -32,7 +33,7 @@ pub(super) fn RegistryStaging(client: ApiClient, registry: String) -> impl IntoV
         let client = list_client.clone();
         let registry = list_registry.clone();
         async move {
-            client
+            let result = client
                 .collect_pages::<_, aos_hub_api::ListStagedReleasesResponse, _, _, _>(
                     aos_hub_api::PUBLISH_SERVICE_LIST_STAGED_RELEASES_PATH,
                     move |page_token| aos_hub_api::ListStagedReleasesRequest {
@@ -42,9 +43,25 @@ pub(super) fn RegistryStaging(client: ApiClient, registry: String) -> impl IntoV
                     },
                     |response| (response.stages, response.next_page_token),
                 )
-                .await
+                .await;
+            if let Ok(records) = &result {
+                has_active.set(records.iter().any(|stage| {
+                    matches!(stage.state.as_str(), "staging" | "uploading" | "releasing")
+                }));
+            }
+            result
         }
     });
+    if let Ok(handle) = leptos::leptos_dom::helpers::set_interval_with_handle(
+        move || {
+            if has_active.get_untracked() {
+                refresh.update(|value| *value = value.wrapping_add(1));
+            }
+        },
+        std::time::Duration::from_secs(3),
+    ) {
+        on_cleanup(move || handle.clear());
+    }
     let list_view_client = client.clone();
     let new_client = client.clone();
     let new_registry = registry.clone();
@@ -297,6 +314,7 @@ fn StageObjectUpload(
         let Some(file) = input.files().and_then(|files| files.get(0)) else {
             return;
         };
+        input.set_value("");
         if file.size() != expected_size as f64 {
             error.set(Some(format!(
                 "Select the exact file: expected {expected_size} bytes, selected {}.",
@@ -354,6 +372,7 @@ fn CandidateEditor(
         let Some(file) = input.files().and_then(|files| files.get(0)) else {
             return;
         };
+        input.set_value("");
         if file.size() > aos_registry_format::staging::wire::MAX_DECODED_REVISION_BYTES as f64 {
             error.set(Some("The candidate file exceeds the 32 MiB limit.".into()));
             return;

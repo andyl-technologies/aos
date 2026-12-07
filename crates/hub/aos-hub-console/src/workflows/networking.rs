@@ -9,7 +9,7 @@ use leptos::ev::SubmitEvent;
 use leptos::prelude::*;
 
 use crate::components::{HelpTooltip, InlineError, ReviewedPlanCard, StatusBadge};
-use crate::mutation::{idempotency_key, PendingPlan};
+use crate::mutation::{idempotency_key, watch_draft, PendingPlan};
 use crate::route::{ConsoleRoute, ConsoleScope};
 use crate::transport::ApiClient;
 
@@ -134,6 +134,13 @@ fn DomainCreate(client: ApiClient, owner_scope_key: String, return_path: String)
     let pending = RwSignal::new(None::<PendingPlan>);
     let error = RwSignal::new(None::<String>);
     let busy = RwSignal::new(false);
+    let draft_epoch = watch_draft(
+        move || {
+            let _ = hostname.get();
+        },
+        pending,
+        error,
+    );
     let plan_client = client.clone();
 
     let on_plan = move |event: SubmitEvent| {
@@ -146,6 +153,7 @@ fn DomainCreate(client: ApiClient, owner_scope_key: String, return_path: String)
             idempotency_key: idempotency_key.clone(),
             expected_resource_version: String::new(),
         };
+        let planned_epoch = draft_epoch.get_untracked();
         busy.set(true);
         error.set(None);
         spawn_local(async move {
@@ -157,18 +165,22 @@ fn DomainCreate(client: ApiClient, owner_scope_key: String, return_path: String)
                 .await
                 .map_err(|failure| failure.to_string())
                 .and_then(|response| PendingPlan::from_response(response, idempotency_key));
-            match result {
-                Ok(reviewed) => pending.set(Some(reviewed)),
-                Err(detail) => error.set(Some(detail)),
+            if draft_epoch.get_untracked() == planned_epoch {
+                match result {
+                    Ok(reviewed) => pending.set(Some(reviewed)),
+                    Err(detail) => error.set(Some(detail)),
+                }
             }
             busy.set(false);
         });
     };
+    let apply_return_path = return_path.clone();
     let on_apply = Callback::new(move |()| {
         let Some(reviewed) = pending.get_untracked() else {
             return;
         };
         let client = client.clone();
+        let destination = apply_return_path.clone();
         busy.set(true);
         spawn_local(async move {
             match client
@@ -178,7 +190,7 @@ fn DomainCreate(client: ApiClient, owner_scope_key: String, return_path: String)
                 )
                 .await
             {
-                Ok(_) => reload(),
+                Ok(_) => crate::app::navigate(&destination),
                 Err(failure) => error.set(Some(failure.to_string())),
             };
             busy.set(false);
@@ -249,6 +261,19 @@ fn DomainDnsEditor(client: ApiClient, domain: aos_hub_api::Domain) -> impl IntoV
     let pending = RwSignal::new(None::<(PendingPlan, DomainConfigurationKind)>);
     let error = RwSignal::new(None::<String>);
     let busy = RwSignal::new(false);
+    let draft_epoch = watch_draft(
+        move || {
+            let _ = mode.get();
+            let _ = expected_target.get();
+            let _ = provider.get();
+            let _ = zone_id.get();
+            let _ = record_mode.get();
+            let _ = target.get();
+            let _ = ttl.get();
+        },
+        pending,
+        error,
+    );
     let plan_client = client.clone();
     let stable_id = domain.stable_id;
     let version = domain.resource_version;
@@ -288,6 +313,7 @@ fn DomainDnsEditor(client: ApiClient, domain: aos_hub_api::Domain) -> impl IntoV
             expected_resource_version: version.clone(),
             idempotency_key: idempotency_key.clone(),
         };
+        let planned_epoch = draft_epoch.get_untracked();
         busy.set(true);
         error.set(None);
         spawn_local(async move {
@@ -299,10 +325,12 @@ fn DomainDnsEditor(client: ApiClient, domain: aos_hub_api::Domain) -> impl IntoV
                 .await
                 .map_err(|failure| failure.to_string())
                 .and_then(|response| PendingPlan::from_response(response, idempotency_key));
-            match result {
-                Ok(reviewed) => pending.set(Some((reviewed, DomainConfigurationKind::Dns))),
-                Err(detail) => error.set(Some(detail)),
-            };
+            if draft_epoch.get_untracked() == planned_epoch {
+                match result {
+                    Ok(reviewed) => pending.set(Some((reviewed, DomainConfigurationKind::Dns))),
+                    Err(detail) => error.set(Some(detail)),
+                };
+            }
             busy.set(false);
         });
     };
@@ -344,6 +372,16 @@ fn DomainCertificateEditor(client: ApiClient, domain: aos_hub_api::Domain) -> im
     let pending = RwSignal::new(None::<(PendingPlan, DomainConfigurationKind)>);
     let error = RwSignal::new(None::<String>);
     let busy = RwSignal::new(false);
+    let draft_epoch = watch_draft(
+        move || {
+            let _ = mode.get();
+            let _ = issuer.get();
+            let _ = challenge_provider.get();
+            let _ = secret_ref.get();
+        },
+        pending,
+        error,
+    );
     let plan_client = client.clone();
     let stable_id = domain.stable_id;
     let version = domain.resource_version;
@@ -373,6 +411,7 @@ fn DomainCertificateEditor(client: ApiClient, domain: aos_hub_api::Domain) -> im
             expected_resource_version: version.clone(),
             idempotency_key: idempotency_key.clone(),
         };
+        let planned_epoch = draft_epoch.get_untracked();
         busy.set(true);
         error.set(None);
         spawn_local(async move {
@@ -384,10 +423,12 @@ fn DomainCertificateEditor(client: ApiClient, domain: aos_hub_api::Domain) -> im
                 .await
                 .map_err(|failure| failure.to_string())
                 .and_then(|response| PendingPlan::from_response(response, idempotency_key));
-            match result {
-                Ok(reviewed) => pending.set(Some((reviewed, DomainConfigurationKind::Certificate))),
-                Err(detail) => error.set(Some(detail)),
-            };
+            if draft_epoch.get_untracked() == planned_epoch {
+                match result {
+                    Ok(reviewed) => pending.set(Some((reviewed, DomainConfigurationKind::Certificate))),
+                    Err(detail) => error.set(Some(detail)),
+                };
+            }
             busy.set(false);
         });
     };
@@ -551,11 +592,7 @@ fn state_or_unknown(state: &str) -> &str {
     }
 }
 fn format_timestamp(value: i64) -> String {
-    if value <= 0 {
-        "Not observed".to_string()
-    } else {
-        format!("Unix {value}")
-    }
+    crate::formatting::format_utc_timestamp(value, "Not observed")
 }
 fn reload() {
     crate::app::refresh();

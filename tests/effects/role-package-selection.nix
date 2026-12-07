@@ -17,7 +17,11 @@ let
         ../../pkgs/system/_aos-host-policy/role-edge.nix
         configuration
       ];
-    }).config.aos.apm.desiredPackages;
+    })
+    .config
+    .aos
+    .apm
+    .desiredPackages;
   expected = ["openssh" "chrony"];
 in {
   disabledRolesDoNotAdmitWorkloads = evaluate {} == [];

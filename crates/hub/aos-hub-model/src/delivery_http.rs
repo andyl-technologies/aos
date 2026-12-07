@@ -431,7 +431,10 @@ impl IfRangeCondition {
         match self {
             Self::EntityTag(candidate) => candidate.strongly_eq(&representation.etag),
             Self::Date(date) => representation.last_modified.is_some_and(|last_modified| {
-                last_modified.is_strong_for_if_range() && last_modified.timestamp() <= *date
+                // RFC 9110 §13.1.5 requires an exact match on a strong HTTP-date
+                // validator; an older or rolled-back representation must serve a
+                // full 200 rather than splicing a 206 Partial Content.
+                last_modified.is_strong_for_if_range() && last_modified.timestamp() == *date
             }),
         }
     }
@@ -3078,6 +3081,14 @@ mod tests {
                 IfRangeCondition::Date(timestamp(200)),
                 RequestDecision::ServePartial {
                     range: ByteRange { start: 10, end: 19 },
+                },
+            ),
+            // A rolled-back or older representation (last_modified 200 < If-Range 201)
+            // must serve a full 200 body rather than splicing a 206 Partial Content.
+            (
+                IfRangeCondition::Date(timestamp(201)),
+                RequestDecision::ServeFull {
+                    method: DeliveryMethod::Get,
                 },
             ),
         ];

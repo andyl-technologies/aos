@@ -16,6 +16,8 @@ Commands:
   run <aos|apm|apr> [arguments]  Build or fetch an ordinary packaged CLI, then run it
   cargo <arguments>         Run Cargo in the current AOS-built dev shell
   bazel <arguments>         Run offline Bazel with AOS tools and local cache/backend
+  test hub-direct [all|unit|runtime|paired|queue|stress|overload|pointers] [--timeout SECONDS] [--keep]
+                           Run incremental Direct checks without fleet VMs
   all <packages|checks|builds|format|sources|ci> [Nix flags]
   fmt [nix|rust|all] [--check]
   release <arguments>       Run aos maintain release without shared caches
