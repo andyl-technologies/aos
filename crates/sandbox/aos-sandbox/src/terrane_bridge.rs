@@ -26,7 +26,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
-use std::io::Write;
+use std::io::{self, Read, Write};
 use std::os::fd::AsFd;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
@@ -1057,6 +1057,257 @@ pub fn release_cache_lease(ipc_dir: &Path, lease_id: u64) {
     if send_cache_request(stream.as_fd(), &req).is_ok() {
         let _ = recv_cache_response(stream.as_fd());
     }
+}
+
+/// Magic header framing a content-addressed Terrane workspace seed pack stream.
+const SEED_PACK_MAGIC: &[u8; 8] = b"TRNSEED1";
+
+/// Maximum serialized Terrane seed pack accepted over `daemon.sock` (512 MiB).
+const MAX_SEED_PACK_BYTES: u64 = 512 * 1024 * 1024;
+
+/// Decoded, BLAKE3-verified Terrane workspace seed pack ready for checkout.
+#[derive(Debug, Clone)]
+pub struct DecodedSeedPack {
+    /// Canonical Prolly tree root (`Node::Dir`).
+    pub tree: Node,
+    /// Verified object table (chunks, manifests, and tree nodes).
+    pub objects: BTreeMap<Digest, Vec<u8>>,
+}
+
+impl DecodedSeedPack {
+    /// Reads and verifies the file bytes referenced by `cref`.
+    ///
+    /// # Errors
+    /// Returns an I/O error if any chunk or manifest is missing or corrupt.
+    pub fn read_content(&self, cref: &ContentRef) -> io::Result<Vec<u8>> {
+        read_file(|id| self.objects.get(id).cloned(), cref).map_err(|e| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("read seed content: {e}"),
+            )
+        })
+    }
+}
+
+/// Scans `source_dir` through `terrane-checkout` (enforcing Terrane's canonical
+/// tree model), deduplicates chunks into a data `terrane-pack` and
+/// manifests/Prolly nodes into a metadata `terrane-pack`, and streams the framed
+/// `TRNSEED1` payload into `writer`.
+///
+/// # Errors
+/// Returns an I/O error if scanning `source_dir`, encoding the Terrane packs,
+/// or writing to `writer` fails.
+pub fn write_seed_pack(source_dir: &Path, writer: &mut impl Write) -> io::Result<()> {
+    let mut data_builder = PackBuilder::new();
+    let mut meta_builder = PackBuilder::new();
+    let mut seen_ids: BTreeSet<Digest> = BTreeSet::new();
+    let mut has_data = false;
+
+    let found = scan_directory(source_dir, |bytes| {
+        let (content_ref, stored_objects) = store_file(bytes)
+            .map_err(|err| CheckoutError::Content(format!("chunk seed file: {err}")))?;
+        for obj in stored_objects {
+            if !seen_ids.insert(obj.id) {
+                continue;
+            }
+            let body = PackBody {
+                kind: obj.kind,
+                id: obj.id,
+                codec: PackCodec::Raw,
+                stored: obj.body,
+            };
+            match obj.kind {
+                Kind::Chunk => {
+                    has_data = true;
+                    data_builder.add(body).map_err(|err| {
+                        CheckoutError::Content(format!("pack seed chunk: {err:?}"))
+                    })?;
+                }
+                Kind::Manifest => {
+                    meta_builder.add(body).map_err(|err| {
+                        CheckoutError::Content(format!("pack seed manifest: {err:?}"))
+                    })?;
+                }
+                other => {
+                    return Err(CheckoutError::Content(format!(
+                        "unexpected seed object kind {other:?}"
+                    )));
+                }
+            }
+        }
+        Ok(content_ref)
+    })
+    .map_err(|e| io::Error::other(format!("scan seed directory {}: {e}", source_dir.display())))?;
+
+    let tree = ingest_root(&found).map_err(|bad_path| {
+        let joined = bad_path
+            .iter()
+            .map(|seg| String::from_utf8_lossy(seg))
+            .collect::<Vec<_>>()
+            .join("/");
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("seed directory contains unsupported entry `{joined}`"),
+        )
+    })?;
+
+    let tree_root = root_id(&tree)
+        .map_err(|e| io::Error::other(format!("compute seed Prolly root id: {e}")))?;
+    let tree_nodes = written_nodes(&tree)
+        .map_err(|e| io::Error::other(format!("encode seed Prolly nodes: {e}")))?;
+    for obj in tree_nodes {
+        if !seen_ids.insert(obj.id) {
+            continue;
+        }
+        meta_builder
+            .add(PackBody {
+                kind: obj.kind,
+                id: obj.id,
+                codec: PackCodec::Raw,
+                stored: obj.body,
+            })
+            .map_err(|e| io::Error::other(format!("pack seed tree node: {e:?}")))?;
+    }
+
+    let (data_pack_id, data_pack_bytes) = if has_data {
+        let bytes = data_builder
+            .close()
+            .map_err(|e| io::Error::other(format!("close Terrane seed data pack: {e:?}")))?;
+        (object_id(Kind::Pack, &bytes), bytes)
+    } else {
+        (Digest::new([0u8; 32]), Vec::new())
+    };
+    let meta_pack_bytes = meta_builder
+        .close()
+        .map_err(|e| io::Error::other(format!("close Terrane seed metadata pack: {e:?}")))?;
+    let meta_pack_id = object_id(Kind::Pack, &meta_pack_bytes);
+
+    writer.write_all(SEED_PACK_MAGIC)?;
+    writer.write_all(tree_root.as_bytes())?;
+    write_framed_pack(writer, &data_pack_id, &data_pack_bytes)?;
+    write_framed_pack(writer, &meta_pack_id, &meta_pack_bytes)?;
+    Ok(())
+}
+
+fn write_framed_pack(writer: &mut impl Write, id: &Digest, bytes: &[u8]) -> io::Result<()> {
+    writer.write_all(id.as_bytes())?;
+    let len = u64::try_from(bytes.len())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "seed pack length overflow"))?;
+    writer.write_all(&len.to_le_bytes())?;
+    writer.write_all(bytes)?;
+    Ok(())
+}
+
+fn read_and_verify_framed_pack(
+    reader: &mut impl Read,
+    codec: &HardenedZstdCodec,
+    allow_empty: bool,
+    objects: &mut BTreeMap<Digest, Vec<u8>>,
+) -> io::Result<()> {
+    let mut id_raw = [0u8; 32];
+    reader.read_exact(&mut id_raw)?;
+    let pack_id = Digest::new(id_raw);
+
+    let mut len_buf = [0u8; 8];
+    reader.read_exact(&mut len_buf)?;
+    let len_u64 = u64::from_le_bytes(len_buf);
+    if len_u64 == 0 {
+        if allow_empty {
+            return Ok(());
+        }
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "missing required Terrane seed metadata pack",
+        ));
+    }
+    if len_u64 > MAX_SEED_PACK_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("Terrane seed pack length {len_u64} exceeds {MAX_SEED_PACK_BYTES}"),
+        ));
+    }
+    let len = usize::try_from(len_u64)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "seed pack length overflow"))?;
+
+    let mut pack_bytes = vec![0u8; len];
+    reader.read_exact(&mut pack_bytes)?;
+
+    let _idx = PackVerifier::verify(pack_id, &pack_bytes, codec).map_err(|e| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("Terrane seed pack verification failed: {e:?}"),
+        )
+    })?;
+    let bodies = PackScanner::scan(&pack_bytes).map_err(|e| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("scan Terrane seed pack: {e:?}"),
+        )
+    })?;
+
+    for body in bodies {
+        let decoded = match body.codec {
+            PackCodec::Raw => body.stored,
+            PackCodec::Zstd => codec
+                .decompress_bounded(&body.stored, max_decompressed(body.kind))
+                .map_err(|e| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("decompress Terrane seed object: {e:?}"),
+                    )
+                })?,
+        };
+        if object_id(body.kind, &decoded) != body.id {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Terrane seed object digest mismatch",
+            ));
+        }
+        objects.insert(body.id, decoded);
+    }
+    Ok(())
+}
+
+/// Reads a framed `TRNSEED1` stream from `reader`, cryptographically verifies
+/// both data and metadata packs, every object digest (including bounded Zstd
+/// frames), and the canonical Prolly tree rooted at `tree_root`.
+///
+/// # Errors
+/// Returns an I/O error on bad magic, oversized payload, pack/object digest
+/// mismatch, or corrupt tree structure.
+pub fn read_seed_pack(reader: &mut impl Read) -> io::Result<DecodedSeedPack> {
+    let mut magic = [0u8; 8];
+    reader.read_exact(&mut magic)?;
+    if &magic != SEED_PACK_MAGIC {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid Terrane seed pack header magic",
+        ));
+    }
+
+    let mut root_raw = [0u8; 32];
+    reader.read_exact(&mut root_raw)?;
+    let tree_root = Digest::new(root_raw);
+
+    let codec = HardenedZstdCodec::default();
+    let mut objects = BTreeMap::new();
+    read_and_verify_framed_pack(reader, &codec, true, &mut objects)?;
+    read_and_verify_framed_pack(reader, &codec, false, &mut objects)?;
+
+    let tree = tree_load(&mut |id| objects.get(id).cloned(), &tree_root, 128).map_err(|e| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("load Terrane seed Prolly tree: {e}"),
+        )
+    })?;
+    if !matches!(tree, Node::Dir(_)) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Terrane seed root must be a directory",
+        ));
+    }
+
+    Ok(DecodedSeedPack { tree, objects })
 }
 
 /// Probes Terrane store and host daemon IPC readiness for `aos sandbox limits`.

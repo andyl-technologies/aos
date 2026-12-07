@@ -194,7 +194,7 @@ in {
     images = lib.mkOption {
       type = lib.types.listOf lib.types.str;
       default = ["${pkgs.aos-sandbox-base-image}"];
-      description = "Approved EROFS base image store paths.";
+      description = "Approved read-only base image directory store paths.";
     };
 
     attachRoots = lib.mkOption {
@@ -348,7 +348,6 @@ in {
           pkgs.aos-sandbox
           pkgs.conntrack-tools
           pkgs.dnsmasq
-          pkgs.erofs-utils
           pkgs.iproute2
           pkgs.kmod
           pkgs.nftables

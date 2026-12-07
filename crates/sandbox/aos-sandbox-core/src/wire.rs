@@ -156,7 +156,7 @@ pub enum Request {
         spec: Spec,
         /// Initial grants.
         grants: Vec<Grant>,
-        /// Whether a NAR workspace seed follows on the socket.
+        /// Whether a Terrane workspace seed pack follows on the socket.
         seed: bool,
     },
     /// Fork an existing sandbox.

@@ -227,7 +227,7 @@
         "Sandbox.Layout"
       ],
       "name": "aos-sbx-tree",
-      "role": "Unpacks client workspace seed NARs into work/ and creates sanitized immutable exports and read-only no-exec host views.",
+      "role": "Unpacks client workspace Terrane seed packs into work/ and creates sanitized immutable exports and read-only no-exec host views.",
       "vectors": [
         "tree",
         "exports",

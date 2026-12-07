@@ -1,19 +1,18 @@
-##! aos-sandbox-base-image — EROFS rootfs image for AOS local sandboxes with
-##! guest systemd PID 1, multi-user accounts, and in-sandbox nix-daemon.
+##! aos-sandbox-base-image — Read-only rootfs directory for AOS local sandboxes
+##! with guest systemd PID 1, multi-user accounts, and in-sandbox nix-daemon.
 ##!
-##! Produces a single uncompressed EROFS image file directly at `$out` so its
-##! path satisfies `Spec.validStorePath` (`["", "nix", "store", name]`). The
-##! image declares its required `/nix/store` runtime closures in
-##! `/etc/aos-sandbox-roots` (systemd, nix, bash, coreutils, grep, sed,
-##! findutils, util-linux). Leaving the EROFS image uncompressed lets Nix track
-##! those store references natively, while `aos-sbx-store` bind-mounts their
-##! read-only closures into each sandbox's local `/nix/store` and seeds the
-##! sandbox-local SQLite Nix DB before guest systemd boots.
+##! Produces a plain read-only merged-usr rootfs directory directly at `$out` so
+##! its path satisfies `Spec.validStorePath` (`["", "nix", "store", name]`) with
+##! zero EROFS packaging and zero loop devices. The image declares its required
+##! `/nix/store` runtime closures in `/etc/aos-sandbox-roots` (systemd, nix,
+##! bash, coreutils, grep, sed, findutils, util-linux), which Nix tracks
+##! natively and `aos-sbx-store` bind-mounts read-only into each sandbox's local
+##! `/nix/store` while seeding the sandbox-local SQLite Nix DB before guest
+##! systemd boots.
 {
   mkDerivation,
   bash,
   coreutils,
-  erofs-utils,
   findutils,
   grep,
   nix,
@@ -58,7 +57,6 @@ in
     buildDeps = [
       bash
       coreutils
-      erofs-utils
     ];
     runtimeDeps = baseRoots;
     phases = [
@@ -66,7 +64,8 @@ in
         name = "install";
         script = ''
           set -eu
-          root="$TMPDIR/rootfs"
+          rm -rf "$out"
+          root="$out"
           mkdir -p \
             "$root/usr/bin" \
             "$root/usr/local/bin" \
@@ -239,7 +238,7 @@ in
           [Service]
           Type=oneshot
           RemainAfterExit=yes
-          ExecStart=/bin/sh -c 'mkdir -p /home/sandbox /var/empty /nix/var/nix/daemon-socket /nix/var/nix/builds && chown 1000:1000 /home/sandbox && chmod 0555 /var/empty'
+          ExecStart=/bin/sh -c 'mkdir -p /home/sandbox /var/tmp /var/empty /nix/var/nix/daemon-socket /nix/var/nix/builds && chmod 1777 /var/tmp && chmod 0755 /root /home /home/sandbox && chown 1000:1000 /home/sandbox && chmod 0555 /var/empty'
           EOF
 
           cat > "$u/systemd-journald.socket" << 'EOF'
@@ -460,15 +459,11 @@ in
           ln -s ../systemd-journald.socket "$u/sockets.target.wants/systemd-journald.socket"
           ln -s ../systemd-journald-dev-log.socket "$u/sockets.target.wants/systemd-journald-dev-log.socket"
           ln -s ../nix-daemon.socket "$u/sockets.target.wants/nix-daemon.socket"
-
-          rm -rf "$out"
-          # Uncompressed EROFS preserves store path strings for Nix runtime reference scanning.
-          mkfs.erofs --all-root -T0 "$out" "$root"
         '';
       }
     ];
     meta = {
-      description = "EROFS base image with guest systemd PID 1 and in-sandbox nix-daemon for AOS local sandboxes";
+      description = "Read-only merged-usr rootfs directory with guest systemd PID 1 and in-sandbox nix-daemon for AOS local sandboxes";
       homepage = "https://github.com/andyl/andyl-os";
       license = "Apache-2.0";
     };

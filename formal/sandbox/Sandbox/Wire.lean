@@ -54,7 +54,7 @@ by `Authz.dispatch` on its operation, so the role it needs is
 `Authz.required` of that operation and nothing else.
 
 A `create` with `"seed": true` is followed, after the reply, by the workspace
-seed as a NAR stream on the same connection, which the daemon hands to
+seed as a Terrane pack stream on the same connection, which the daemon hands to
 `aos-sbx-tree` unread.
 
 ## Replies

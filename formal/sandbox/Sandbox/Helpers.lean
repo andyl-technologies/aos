@@ -69,9 +69,9 @@ inductive Call where
   | rootfsDestroy (id : Nat)
   /-- Job: `slot`, `uidBase`, `base`, `user`, `group`, `caches` (each `path`
   and an already opened seed, passed as a file descriptor). Mounts the root
-  filesystem at `Layout.Runtime.root`: the EROFS image `base` as the lower
-  layer, `upper` and `overlay-work` as the upper and work directories, each
-  layer through an ID-mapped mount that maps stored IDs 0 to 65535 onto the
+  filesystem at `Layout.Runtime.root`: the read-only base directory `base` as
+  the lower layer, `upper` and `overlay-work` as the upper and work directories,
+  each layer through an ID-mapped mount that maps stored IDs 0 to 65535 onto the
   slot's host range (`Alloc.hostUid`). Then, inside that root: `work/` at
   `/work` through the same mapping, and each cache at its path, as an overlay
   of its `data` directory over its seed (options
@@ -102,8 +102,8 @@ inductive Call where
   | rootfsFork (id child : Nat)
   /-- Empties every cache's `data`. The sandbox is stopped. -/
   | rootfsCacheClear (id : Nat)
-  /-- Reads a NAR from standard input and unpacks it into an empty `work/`
-  (`Tree`). Job: `user`, `group`. -/
+  /-- Reads a Terrane seed pack from standard input and unpacks it into an empty
+  `work/` (`Tree`). Job: `user`, `group`. -/
   | treeSeed (id : Nat)
   /-- Job: `subpath`. Copies `work/SUBPATH` to `exports/NAME` (`Tree`). Fails
   if `NAME` exists. -/

@@ -4,7 +4,7 @@
 //! - `aos-sandbox`: unprivileged CLI client;
 //! - `aos-sandboxd`: socket-activated root daemon;
 //! - `aos-sbx-init`: confined container PID 1;
-//! - `aos-sbx-rootfs`: EROFS + overlayfs + ID-mapped mount and XFS quota helper;
+//! - `aos-sbx-rootfs`: overlayfs + ID-mapped mount and XFS quota helper;
 //! - `aos-sbx-exec`: command and port-dial handoff helper;
 //! - `aos-sbx-net`: network namespace, veth, nftables, and conntrack helper;
 //! - `aos-sbx-store`: dependency-ordered Nix store closure and GC-root helper;
@@ -20,7 +20,6 @@ pub mod exec_helper;
 pub use aos_sbx_init::init_engine;
 pub mod ipc;
 pub mod logs_helper;
-pub mod nar;
 pub mod net_helper;
 pub mod rootfs;
 pub mod state;

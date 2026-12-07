@@ -929,11 +929,11 @@ fn cmd_create(sock_path: &Path, inv: &Invocation) -> Result<i32, (i32, String)> 
     }
 
     if let Some(seed_dir) = seed_path {
-        let nar_res = crate::nar::write_nar(&seed_dir, &mut stream);
+        let seed_res = crate::terrane_bridge::write_seed_pack(&seed_dir, &mut stream);
         if let Some(tmp) = temp_git_seed {
             let _ = fs::remove_dir_all(tmp);
         }
-        nar_res.map_err(|e| (1, format!("stream seed NAR: {e}")))?;
+        seed_res.map_err(|e| (1, format!("stream Terrane seed pack: {e}")))?;
         let _ = stream.shutdown(Shutdown::Write);
         let final_reply =
             read_json_frame(&mut stream).map_err(|e| (1, format!("read seed reply: {e}")))?;

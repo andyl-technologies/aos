@@ -1,11 +1,11 @@
 //! Integration tests for `aos-sandbox` runtime primitives, seccomp filter,
-//! NAR serialization, audit logging, and the `aos-sbx-init` event loop.
+//! Terrane seed packs, audit logging, and the `aos-sbx-init` event loop.
 
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
 use std::ffi::CString;
 use std::fs;
-use std::io::{Cursor, Read, Write};
+use std::io::{Read, Write};
 use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixDatagram, UnixStream};
@@ -14,11 +14,11 @@ use std::path::{Path, PathBuf};
 use aos_sandbox::audit::write_audit;
 use aos_sandbox::init_engine::run_init_with_config;
 use aos_sandbox::ipc::{FrameError, read_json_frame, write_json_frame};
-use aos_sandbox::nar::{read_str, write_nar};
 use aos_sandbox::state::load_host_policy;
 use aos_sandbox::sys::{
     create_pipe, install_init_seccomp_filter, recv_msg_with_fds, send_msg_with_fds,
 };
+use aos_sandbox::terrane_bridge::{read_seed_pack, write_seed_pack};
 use aos_sandbox_core::authz::Response;
 use aos_sandbox_core::init_proto::Reply;
 use aos_sandbox_core::report::{AuditRecord, MESSAGE_ID};
@@ -51,7 +51,7 @@ fn ipc_frame_roundtrip_and_size_limit() {
 }
 
 #[test]
-fn nar_serializer_produces_canonical_header_and_sorted_entries() {
+fn terrane_seed_pack_verifies_integrity_and_rejects_tampering() {
     let src = tempdir().expect("src tempdir");
 
     fs::write(src.path().join("z.txt"), b"last\n").expect("write z");
@@ -60,20 +60,28 @@ fn nar_serializer_produces_canonical_header_and_sorted_entries() {
     fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).expect("chmod");
     std::os::unix::fs::symlink("z.txt", src.path().join("m.link")).expect("symlink");
 
-    let mut archive = Vec::new();
-    write_nar(src.path(), &mut archive).expect("pack nar");
+    let mut pack_stream = Vec::new();
+    write_seed_pack(src.path(), &mut pack_stream).expect("pack terrane seed");
+    assert_eq!(&pack_stream[..8], b"TRNSEED1");
 
-    let mut cur = Cursor::new(&archive);
-    assert_eq!(read_str(&mut cur, 64).expect("magic"), b"nix-archive-1");
-    assert_eq!(read_str(&mut cur, 64).expect("open"), b"(");
-    assert_eq!(read_str(&mut cur, 64).expect("type"), b"type");
-    assert_eq!(read_str(&mut cur, 64).expect("directory"), b"directory");
+    let decoded = read_seed_pack(&mut pack_stream.as_slice()).expect("decode valid seed pack");
+    let terrane_core::tree::Node::Dir(entries) = &decoded.tree else {
+        panic!("expected root directory node");
+    };
+    let names: Vec<&str> = entries
+        .iter()
+        .map(|(k, _)| std::str::from_utf8(k).expect("utf8"))
+        .collect();
+    assert_eq!(names, vec!["a.sh", "m.link", "z.txt"]);
 
-    // Entries must appear in lexicographic byte order: a.sh, m.link, z.txt.
-    assert_eq!(read_str(&mut cur, 64).expect("entry 1"), b"entry");
-    assert_eq!(read_str(&mut cur, 64).expect("open 1"), b"(");
-    assert_eq!(read_str(&mut cur, 64).expect("name 1"), b"name");
-    assert_eq!(read_str(&mut cur, 64).expect("a.sh"), b"a.sh");
+    // Flipping any payload byte must fail BLAKE3 pack verification.
+    let mut tampered = pack_stream.clone();
+    let last = tampered.len() - 1;
+    tampered[last] ^= 0x01;
+    assert!(
+        read_seed_pack(&mut tampered.as_slice()).is_err(),
+        "tampered Terrane seed pack must fail verification"
+    );
 }
 
 #[test]
@@ -598,10 +606,9 @@ fn store_helper_job_parsing_and_mountinfo_scanning() {
 }
 
 #[test]
-fn tree_helper_nar_seed_and_sanitized_export() {
-    use aos_sandbox::nar::write_nar;
+fn tree_helper_terrane_seed_and_sanitized_export() {
     use aos_sandbox::tree_helper::{
-        export_sanitized_tree, parse_relative_subpath, unpack_nar_into_dir,
+        export_sanitized_tree, parse_relative_subpath, unpack_seed_pack_into_dir,
     };
     use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt;
@@ -622,12 +629,13 @@ fn tree_helper_nar_seed_and_sanitized_export() {
     .expect("chmod run.sh");
     std::os::unix::fs::symlink("../hello.txt", src_dir.join("sub/link")).expect("symlink");
 
-    // 1. NAR roundtrip: write_nar -> unpack_nar_into_dir.
-    let mut nar_buf = Vec::new();
-    write_nar(&src_dir, &mut nar_buf).expect("write nar");
+    // 1. Terrane seed pack roundtrip: write_seed_pack -> unpack_seed_pack_into_dir.
+    let mut seed_buf = Vec::new();
+    write_seed_pack(&src_dir, &mut seed_buf).expect("write terrane seed pack");
     // SAFETY: Querying current effective UID/GID for unpack ownership.
     let (uid, gid) = unsafe { (libc::geteuid(), libc::getegid()) };
-    unpack_nar_into_dir(&mut nar_buf.as_slice(), &work_dir, uid, gid).expect("unpack nar");
+    unpack_seed_pack_into_dir(&mut seed_buf.as_slice(), &work_dir, uid, gid)
+        .expect("unpack terrane seed pack");
 
     assert_eq!(
         std::fs::read_to_string(work_dir.join("hello.txt")).expect("read hello"),

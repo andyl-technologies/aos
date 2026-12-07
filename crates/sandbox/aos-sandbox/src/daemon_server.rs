@@ -1704,7 +1704,7 @@ fn handle_create(
     }
 
     if seed {
-        // Reply ok before streaming the NAR seed on the same connection (`Wire.lean`).
+        // Reply ok before streaming the Terrane seed pack on the same connection (`Wire.lean`).
         write_json_frame(
             stream,
             &json!({"version": 1, "result": "ok", "sandbox": fresh_id}),
