@@ -19,7 +19,7 @@ comment carries the area's module map and reading order.
 | Module | Specifies | Headline theorems |
 | --- | --- | --- |
 | `Hub.Lifecycle` | The area root. It imports every module of the area and its opening comment gives the reading order, the one idea behind restore, and the headline theorems by question. | None; the root declares nothing. |
-| `Hub.Lifecycle.Trace` | What every lifecycle protocol shares: the first-failure reason of an ordered list of conditions, the step relation of a protocol, a replay that stops at the first refusal, a trace that skips refused steps, and boolean runs for counterexamples. | `star_project`: a run of a machine built from several protocols is a run of each of them. `trace_reaches`, `run_star`: a trace ends in a reachable state, and a list of permitted events is a run. |
+| `Hub.Lifecycle.Trace` | What every lifecycle protocol shares: the first-failure reason of an ordered list of conditions with an optional verdict, a replay that stops at the first refusal, a trace that skips refused steps, and boolean runs for counterexamples. | `trace_reaches`, `run_star`: a trace ends in a reachable state, and a list of permitted events is a run. |
 
 ### Schema
 
@@ -100,7 +100,6 @@ part and the job table's incarnation is never ahead of the authority's.
 | `commits_meet_floor`, `registered_never_excluded` | `Hub.Lifecycle.Fleet` | The parts' statements restated of the fleet: every commit met the floor it compared, and every registration row names a generation the schema still serves. |
 | `data_reach`, `lease_reach`, `epoch_reach`, `jobs_reach` | `Hub.Lifecycle.RestoreSystem` | Every run of the one-step restore machine is a run of the reconcile machine, the restorable lease, the restorable epoch, and the restorable job table. |
 | `Linked.reach` | `Hub.Lifecycle.RestoreSystem` | In every reachable state every backup holds an image of every part, and the job table's incarnation is never ahead of the authority's. |
-| `star_project` | `Hub.Lifecycle.Trace` | The projection lemma both composites use: when every step of a machine is a step of a part or leaves the part alone, a run of the machine is a run of the part. |
 
 ## Exits
 

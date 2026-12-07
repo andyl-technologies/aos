@@ -23,7 +23,6 @@ stands in for the other rows with environment events.
 | Module | Specifies | Headline theorems |
 | --- | --- | --- |
 | `Hub.Publish` | The root of the area: it imports every module below and carries the module map and reading order. | None; it declares nothing. |
-| `Hub.Publish.Run` | The definitions every protocol of the area shares: the executable decision built from a decidable guard, the trace of a list of events, and the run of a concrete schedule. | `checkWith_iff`: the decision accepts exactly the allowed events. `star_run`: a list of events each allowed in turn is a run. |
 | `Hub.Publish.Authority` | The surface write authority row (one row per registry or cache names the placement that takes writes), the promotion of a new writer, the per-placement store floor, and write tickets. A promotion is confirmed only after every placement's store is fenced at the new generation. | `land_only_at_observed`: a store accepts a write only at the observed placement under the observed generation. `one_writer_per_generation`: all writes landed under one generation landed at one placement. `superseded_write_refused`: a write dispatched under an older generation is refused once a newer one is confirmed. `fenced_pending_lands_nothing`: between fence and confirm no write lands anywhere. `request_one_winner`, `ticket_blocks_promotion`: one of two promotions wins, and none proceeds while a write is in flight. `effective_write_lands`: the fence never locks out its own writer. |
 | `Hub.Publish.Manifest` | The manifest session of one publication generation: a resumable declaration that is begun, appended to chunk by chunk in order, and sealed, fenced by a server-issued epoch. | `sealed_exact`, `sealed_frozen`: a sealed session admitted exactly its manifest and changes only by being dropped. `generation_binds_manifest`: a generation cannot be begun again with another manifest. `stale_token_refused`, `begin_fences_earlier_tokens`: only the session's epoch acts, and a takeover fences every earlier token. `out_of_order_refused`, `retry_exact`: chunks arrive in order and a retried chunk is accepted exactly when it matches its receipt. |
 | `Hub.Publish.Publication` | The publication row, the pointer slot and its epoch on the registry's state row, the per-placement watermark with its restore slot, pointer writes in transit, the single commit step, expiry, and the recovery of a failed or abandoned publication. | `guards_backed`: every guard is a compare-and-swap, key, or locked row of the transaction. `Timing.standard_valid`: the standard deadlines (one day to prepare, 300 seconds for the pointer phase) satisfy their inequalities. |
@@ -46,7 +45,6 @@ than the pattern.
 
 | Module | Specifies | Headline theorems |
 | --- | --- | --- |
-| `Hub.Publish.Refine` | What "is an instance of" means: a relation between a concrete machine and a pattern is a simulation when every concrete step is matched by a run of the pattern ending in related states. | `Simulates.run`: a concrete run is matched by a run of the pattern. `Simulates.transport`: an invariant of the pattern holds of the pattern state related to every reachable concrete state. |
 | `Hub.Publish.LeaseShape` | What the three counter-token rows have in common when read as the fenced lease of `Hub.Lease`: the lease states they correspond to and the lease steps available from them. | `Bounded.unused`: the counter plus one is a token never issued, so no randomness is assumed. `acquire_step`, `write_step`, `renew_step`, `release_step`: the lease steps the simulations use. |
 | `Hub.Publish.SlotLease` | The pointer slot and its epoch read as a fenced lease whose actors are the publishers and recovery. | `slot_simulates`, `reachable_leased`: the simulation, and every reachable registry is related to a reachable lease state satisfying the lease invariant. `pointer_step_is_lease_write`, `lease_refusal_refuses`: an accepted pointer-phase step is a lease write and a write the lease refuses is refused. `superseded_publisher_refused`, `pointer_writes_one_holder_per_generation`: the lease's theorems read back on the rows. `slot_stricter_than_lease`, `recovery_takes_over`: the slot is not handed over by time; only recovery takes it. |
 | `Hub.Publish.SessionLease` | The manifest session epoch read as a fenced lease. | `session_simulates`, `reachable_leased`: the simulation. `holder_step_is_lease_write`, `lease_refusal_refuses`, `superseded_holder_refused`, `chunks_one_holder_per_generation`: the lease's theorems on the session. `session_stricter_than_lease`, `drop_refuses_every_token`: where the session is stricter. |
@@ -125,7 +123,7 @@ not joined to it.
 
 The layers over the composite each add steps and keep every step of the
 layer below. The patterns are related by simulations in the sense of
-`Hub.Publish.Refine`.
+`Hub.Machine`.
 
 | Theorem | Module | Statement |
 | --- | --- | --- |

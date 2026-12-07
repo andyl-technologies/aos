@@ -5,7 +5,7 @@ that an implementation relies on. There is one page per area. Each page has
 the area's module table (every module, what it specifies, and its headline
 theorems), then its exits and its counterexamples. Each module's opening
 comment in `formal/hub/Hub/` lists the rest, including the supporting
-lemmas: the library has 6,450 theorems in 401 modules, and these pages name
+lemmas: the library has 6,445 theorems in 398 modules, and these pages name
 the ones a reader should start from.
 
 ## How to read a page
@@ -49,7 +49,7 @@ names the file, which is where to look.
 
 | Page | Area | Namespaces | Modules | Theorems |
 | --- | --- | --- | --- | --- |
-| [sql.md](sql.md) | SQL transactions and the transition-system foundations | `Hub.Relation`, `Hub.Base`, `Hub.Sql` | 12 | 145 |
+| [sql.md](sql.md) | SQL transactions and the transition-system foundations | `Hub.Relation`, `Hub.Machine`, `Hub.Base`, `Hub.Sql` | 12 | 145 |
 | [effects.md](effects.md) | Object store and effects | `Hub.Store`, `Hub.Effect` | 11 | 153 |
 | [coordination.md](coordination.md) | Clocks, leases, epochs, and jobs | `Hub.Fair`, `Hub.Clock`, `Hub.Lease`, `Hub.Epoch`, `Hub.Job` | 20 | 238 |
 | [iam.md](iam.md) | Authorization and identity | `Hub.Iam` | 38 | 691 |

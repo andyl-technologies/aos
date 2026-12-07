@@ -28,9 +28,9 @@ to the Rust implementation: the model's executable prints the answer its
 definitions give for each input, and each part of the Hub must reproduce the
 vectors for the commands that cover it.
 
-The library is 401 modules with 6,450 theorems (6,404 not counting rewrite
+The library is 398 modules with 6,445 theorems (6,399 not counting rewrite
 lemmas marked `@[simp]`). Its executable has 130 model commands plus
-`programs`, and 1,642 checked-in vectors. The axiom audit covers 73,251
+`programs`, and 1,642 checked-in vectors. The axiom audit covers 72,591
 declarations.
 
 The model uses only Lean's core library. It is built by the AOS
@@ -42,7 +42,8 @@ dependencies, so building it never reaches the network.
 The model has four layers and a table that ties them to programs.
 
 - **Shared substrate.** Transition systems and their reachability
-  (`Hub.Relation`); fair runs (`Hub.Fair`); SQL checked batches, row locks,
+  (`Hub.Relation`); the recipe every protocol shares (`Hub.Machine`); fair
+  runs (`Hub.Fair`); SQL checked batches, row locks,
   and what holds under each isolation mode (`Hub.Sql`); one object-store
   placement (`Hub.Store`); effects whose outcome may be unknown
   (`Hub.Effect`); clocks with no shared time and the deployment's one skew
@@ -325,17 +326,17 @@ table is the map.
 
 | Area | Modules | Theorems | Start from | Headline guarantees |
 | --- | --- | --- | --- | --- |
-| [SQL transactions and foundations](formal-model-theorems/sql.md) | 12 | 145 | `Hub.Relation`, then `Hub.Sql.Guard` | A transaction whose guards are all backed is one atomic step under statement-snapshot and transaction-snapshot isolation (`snapshot_invariant`, `serial`). One lock order rules out deadlock (`ordered_no_cycle`). A checked batch is all-or-nothing and idempotent under re-send (`Batch.commit_idempotent`). |
+| [SQL transactions and foundations](formal-model-theorems/sql.md) | 13 | 163 | `Hub.Relation`, then `Hub.Sql.Guard` | A transaction whose guards are all backed is one atomic step under statement-snapshot and transaction-snapshot isolation (`snapshot_invariant`, `serial`). One lock order rules out deadlock (`ordered_no_cycle`). A checked batch is all-or-nothing and idempotent under re-send (`Batch.commit_idempotent`). |
 | [Object store and effects](formal-model-theorems/effects.md) | 11 | 153 | `Hub.Effect` | At most one request can still take effect at a key, and settlement reads the truth (`one_at_a_time`, `settle_reads_truth`). Every pending intent is settled on a fair run (`pending_settles`). An operation is dispatched at most once with requests delayed and duplicated (`Transit.dispatched_once`). |
-| [Clocks, leases, epochs, and jobs](formal-model-theorems/coordination.md) | 20 | 238 | `Hub.Lease` | After a takeover no earlier token commits a write, whatever the clocks read (`fenced_out`). Every plan a collector applied was valid for the resource it was applied to (`applied_plans_valid`). A job that left the blocked phase finishes on every fair run (`finishes_eventually`). |
-| [Authorization and identity](formal-model-theorems/iam.md) | 38 | 691 | `Hub.Iam` | Every organization has a live human owner and every admission is sound, of one membership table (`owned_and_sound`). A revocation ends every dependent row in the same transaction (`coupled`). No credential carries a permission its minter lacked (`credentials_within_minter`). |
+| [Clocks, leases, epochs, and jobs](formal-model-theorems/coordination.md) | 20 | 235 | `Hub.Lease` | After a takeover no earlier token commits a write, whatever the clocks read (`fenced_out`). Every plan a collector applied was valid for the resource it was applied to (`applied_plans_valid`). A job that left the blocked phase finishes on every fair run (`finishes_eventually`). |
+| [Authorization and identity](formal-model-theorems/iam.md) | 36 | 682 | `Hub.Iam` | Every organization has a live human owner and every admission is sound, of one membership table (`owned_and_sound`). A revocation ends every dependent row in the same transaction (`coupled`). No credential carries a permission its minter lacked (`credentials_within_minter`). |
 | [Retention and delivery kernels](formal-model-theorems/kernels.md) | 33 | 571 | `Hub.Retention`, `Hub.Delivery` | Two origins holding the same verified representation give the same HTTP decision (`protocol_equivalent`). A response is served only from an eligible placement in the route's policy (`served_eligible`). Equal selector digests mean equal selections (`same_digest_same_selection`). |
-| [Lifecycle](formal-model-theorems/lifecycle.md) | 22 | 359 | `Hub.Lifecycle` | One restore fences everything handed out before it (`restore_fences_all`). A restore neither loses nor revives a publication (`served_is_published`). The minimum serving generation never passes a replica that can still commit (`start_excludes_only_stopped`). |
+| [Lifecycle](formal-model-theorems/lifecycle.md) | 22 | 358 | `Hub.Lifecycle` | One restore fences everything handed out before it (`restore_fences_all`). A restore neither loses nor revives a publication (`served_is_published`). The minimum serving generation never passes a replica that can still commit (`start_excludes_only_stopped`). |
 | [Storage authority](formal-model-theorems/authority.md) | 18 | 356 | `Hub.Authority` | The issuer never signs for a publication the ledger has not recorded (`signed_was_recorded`). Revocation is bounded and epochs never overlap at a key (`bounded_revocation`, `no_epoch_overlap`). A restored database cannot act for a generation the ledger has passed (`restored_image_cannot_reopen`). |
-| [Binary cache](formal-model-theorems/cache.md) | 46 | 667 | `Hub.Cache` | Nothing live, and nothing an upload fences, is deleted (`rooted_object_kept`). Every served narinfo has its whole closure stored on that placement (`served_closure_present`). Every unrooted object is reclaimed, bytes included, and quota is exact (`unrooted_can_be_reclaimed`, `quota_exact`). |
-| [OCI registry](formal-model-theorems/oci.md) | 57 | 1,010 | `Hub.Oci` | Nothing reachable from a root is deleted, of the whole registry (`Reached.reachable_present`). Quota is exact and joined to the catalog (`quota_joined`). Every session, run, and job has an exit (`Reached.applying_run_can_complete`, `Reached.job_can_always_end`). |
+| [Binary cache](formal-model-theorems/cache.md) | 46 | 664 | `Hub.Cache` | Nothing live, and nothing an upload fences, is deleted (`rooted_object_kept`). Every served narinfo has its whole closure stored on that placement (`served_closure_present`). Every unrooted object is reclaimed, bytes included, and quota is exact (`unrooted_can_be_reclaimed`, `quota_exact`). |
+| [OCI registry](formal-model-theorems/oci.md) | 57 | 1,009 | `Hub.Oci` | Nothing reachable from a root is deleted, of the whole registry (`Reached.reachable_present`). Quota is exact and joined to the catalog (`quota_joined`). Every session, run, and job has an exit (`Reached.applying_run_can_complete`, `Reached.job_can_always_end`). |
 | [Direct upload](formal-model-theorems/upload.md) | 38 | 580 | `Hub.Upload` | A committed session has its admitted bytes at its final key, across restores (`committed_has_object`). One writer per final key (`one_writer`). Every session can end with its slot returned and its staging gone or recorded as a leak (`session_can_finish`). |
-| [Publication](formal-model-theorems/publication.md) | 57 | 863 | `Hub.Publish` | Everything a reader can discover about a registry is whole (`nothing_partial_discoverable`). A registry can always publish again (`can_publish`). A surface never has two writers (`land_only_at_observed`). |
+| [Publication](formal-model-theorems/publication.md) | 55 | 857 | `Hub.Publish` | Everything a reader can discover about a registry is whole (`nothing_partial_discoverable`). A registry can always publish again (`can_publish`). A surface never has two writers (`land_only_at_observed`). |
 | [Control plane](formal-model-theorems/control.md) | 26 | 446 | `Hub.Control` | A reviewed plan takes effect at most once, as reviewed, over a set of resources (`applied_at_most_once`, `commit_is_what_was_reviewed`). Every committed mutating call has exactly one audit record (`call_audit_exactly_once`). A superseded controller cannot write (`reclaim_fences_children`). |
 | [Runtime](formal-model-theorems/runtime.md) | 22 | 356 | `Hub.Runtime` | A multi-process deployment is admissible only when every exclusion mechanism in play is fenced (`admissible_multi_fenced`). A cross-boundary mutation takes effect at most once (`effect_once`). Every live object keeps a verified copy on a placement in service (`live_object_has_verified_copy`). |
 | [Programs](formal-model-theorems/README.md#programs) | 1 | 15 | `Hub.Programs` | Separation of duties: `one_visible_writer`, `one_lease_signer`, `sql_committers`, `no_registry_signer`. |

@@ -57,7 +57,6 @@ occur in more than one module; the Module column says which one is meant.
 | `Hub.Iam.Sessions` | Browser sessions (namespace `Hub.Iam.Session`): idle and absolute lifetimes, the sudo window, the CSRF token bound to the session, retention. | `session_dies`: no session is live at or after its absolute lifetime, whatever touched it. `fixed_run`: user, CSRF token, and creation time never change. `sudo_recent`, `destructive_needs_sudo`: destructive operations need authentication within the sudo window. `write_needs_csrf`: a state change needs the token of its own session. `prunable_dead`. |
 | `Hub.Iam.Devices` | Device grants (`Hub.Iam.Device`): approval clamped to the approver's grants, delivery once, denial final, an approval withdrawable until collected. Passkey signature counters (`Hub.Iam.Passkey`): accept only a greater counter, compared in the writing statement. | `Device.delivered_once`: no grant delivers two logins. `Device.approve_clamps`: an approval carries only requested permissions the approver holds. `Device.poll_before_expiry`, `Device.denied_never_delivers`. `Passkey.counter_monotone`: a stored counter never decreases. `Passkey.clone_detected`: once a positive counter is accepted, that counter or a smaller one is never accepted again. |
 | `Hub.Iam.Artifacts` | Single-use artifacts (magic link, invitation, OIDC state, WebAuthn challenge): consumption is one step that checks binding and expiry and performs the effect. Nonces (the `Nonce` namespace): accepted once, forgotten only when expired by more than the skew margin. | `consumed_at_most_once`, `spent_refused`: no effect is performed twice. `consumed_iff_effect`: a row is marked consumed exactly when its effect was performed. `consume_before_expiry`. `absent_stays_absent`: pruning re-enables nothing. `Nonce.accepted_once`, `Nonce.replay_refused`: no signed request is accepted twice, across replicas and with pruning at any time. `Nonce.rows_bounded`: no remembered nonce expires further ahead than the margin plus the nonce window. |
-| `Hub.Iam.Refine` | Refinement between machines through a projection (`Refines`: one step or none; `RefinesMany`: a run of steps), and the transport of invariants along it. | `Refines.star`, `Refines.invariant`: a run projects to a run, and an invariant of the refined machine holds along every run of the refining one. `RefinesMany.star`, `RefinesMany.invariant`: the same when one step is several steps of the other. `Refines.many`, `part_refines`. |
 
 ### The joined machine
 
@@ -89,7 +88,6 @@ occur in more than one module; the Module column says which one is meant.
 | Module | Specifies | Headline theorems |
 | --- | --- | --- |
 | `Hub.Iam` | The root of the area: it imports every module and its opening comment is the module map. | None; it declares nothing. |
-| `Hub.Iam.Replay` | `replay`, `attempt`, and `firstFailure`: running a list of steps through a guard, a total step function, and an executable check, where a refused step changes nothing and the replay continues. | `replay_reaches`: a replay takes only steps the guard allows. `attempt_reaches`, `replay_length`. |
 | `Hub.Iam.Timing` | Every identity lifetime in seconds, the inequalities between them (`Timing.Valid`), the deployed values (`Timing.standard`), and the skew margin used for forgetting and pruning. | `Timing.standard_valid`: the deployed values satisfy the inequalities. `Timing.dead_everywhere`: a deadline passed by more than the margin on one clock has passed on every clock within the margin. |
 
 ## Composition and refinement
@@ -125,7 +123,7 @@ and `Hub.Iam.Claims`.
 | `refines_identity`, `refines_owners` | `Hub.Iam.Joined` | A joint step is one step of the identity machine, and of the owner machine, or leaves it unchanged. |
 | `refines_refresh`, `refines_sessions`, `refines_devices`, `refines_artifacts`, `refines_tokens` | `Hub.Iam.Joined` | A joint step is a run of zero or more steps of each linked protocol: its own step, then the cascade's ending steps. |
 | `refines_passkeys`, `refines_challenges` | `Hub.Iam.JoinedPasskeys` | A joint step is at most one step of the passkey machine and of the challenge table. |
-| `Refines.invariant`, `RefinesMany.invariant` | `Hub.Iam.Refine` | An invariant of the refined machine holds along every run of the refining one. |
+| `Refines.invariant`, `RefinesMany.invariant` | `Hub.Machine` | An invariant of the refined machine holds along every run of the refining one. |
 | `identity_inv`, `refresh_inv`, `devices_inv`, `artifacts_inv`, `owners_inv` | `Hub.Iam.Joined` | The invariant of the identity, refresh, device, artifact, and owner machine holds along every joint run. |
 | `sessions_inv`, `tokens_inv` | `Hub.Iam.Lifetimes` | The session and access-token invariants hold along every joint run. |
 | `challenges_inv` | `Hub.Iam.JoinedPasskeys` | The challenge table's invariant holds along every joint run. |

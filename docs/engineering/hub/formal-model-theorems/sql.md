@@ -1,7 +1,7 @@
 # Formal model theorems: SQL transactions (with the transition-system foundations)
 
 This page is part of [What is proved](README.md), which explains how to
-read it. It covers `Hub.Relation`, `Hub.Base`, and `Hub.Sql`: what a
+read it. It covers `Hub.Relation`, `Hub.Machine`, `Hub.Base`, and `Hub.Sql`: what a
 transition system and an exit are, and when one database transaction may be
 treated as one atomic step. The central claim is that a transaction whose
 every guard is backed (a compare-and-swap on a row it writes, a unique key, a
@@ -31,6 +31,7 @@ The area has three readings of one schedule of transactions:
 | Module | Specifies | Headline theorems |
 | --- | --- | --- |
 | `Hub.Relation` | A model is a step relation over states. `Star` is its reflexive transitive closure, and `CanReach step good s` says some run from `s` reaches a state satisfying `good`; a theorem of that shape over every reachable state says the protocol never traps itself. | `Star.invariant`: a predicate that holds in the first state and is preserved by every step holds in every reachable state; every safety theorem of the model is an instance. `Star.single`, `Star.trans`, `Star.head`: runs compose. `CanReach.now`, `CanReach.after`, `CanReach.extend`: a goal that holds now, after one step, or from a later state can be reached. |
+| `Hub.Machine` | What every protocol's recipe shares: the step relation of a guarded machine (`StepOf`), the executable check built from a decidable guard (`checkWith`), the first failing reason of an ordered list of conditions (`firstFailure`), replays that skip a refused event (`traceWith`, `replay`) or stop at it (`replayFrom`), and refinement and simulation between machines (`Refines`, `RefinesMany`, `Simulates`). | `checkWith_iff`, `traceWith_reaches`, `replay_reaches`, `replayFrom_reaches`, `Refines.star`, `RefinesMany.invariant`, `Simulates.transport` |
 | `Hub.Base` | The shared vocabulary: `Time` (seconds on one actor's own clock), `Version` (the counter a compare-and-swap write names), and `Map` (keyed state as a function). | `Map.empty_get`, `Map.set_same`, `Map.set_other`, `Map.erase_same`, `Map.erase_other`: what a lookup returns after a write or a delete. |
 
 ### Guards and checked batches
