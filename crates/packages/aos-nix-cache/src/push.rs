@@ -62,43 +62,6 @@ pub struct PushRequest<'a> {
     pub dry_run: bool,
 }
 
-/// Positional compatibility wrapper around [`push`].
-///
-/// # Errors
-///
-/// Propagates any error returned by [`push`].
-#[allow(clippy::too_many_arguments)]
-pub async fn run_push(
-    printer: &dyn CacheReporter,
-    backend: &dyn CacheBackend,
-    installables: &[String],
-    file: Option<&str>,
-    attr: Option<&str>,
-    expr: Option<&str>,
-    target: Option<&str>,
-    jobs: usize,
-    max_bandwidth: Option<&str>,
-    batch_threshold: &str,
-    compression: &str,
-    compression_level: i32,
-    dry_run: bool,
-) -> Result<()> {
-    let request = PushRequest {
-        installables,
-        file,
-        attr,
-        expr,
-        target,
-        jobs,
-        max_bandwidth,
-        batch_threshold,
-        compression,
-        compression_level,
-        dry_run,
-    };
-    push(printer, backend, &request).await
-}
-
 /// Uploads all closure paths missing from the cache.
 ///
 /// The pipeline is:

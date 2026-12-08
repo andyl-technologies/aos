@@ -41,37 +41,6 @@ pub struct PullRequest<'a> {
     pub dry_run: bool,
 }
 
-/// Positional compatibility wrapper around [`pull`].
-///
-/// # Errors
-///
-/// Propagates any error returned by [`pull`].
-#[allow(clippy::too_many_arguments)]
-pub async fn run_pull(
-    printer: &dyn CacheReporter,
-    backend: &dyn CacheBackend,
-    installables: &[String],
-    file: Option<&str>,
-    attr: Option<&str>,
-    expr: Option<&str>,
-    target: Option<&str>,
-    jobs: usize,
-    max_bandwidth: Option<&str>,
-    dry_run: bool,
-) -> Result<()> {
-    let request = PullRequest {
-        installables,
-        file,
-        attr,
-        expr,
-        target,
-        jobs,
-        max_bandwidth,
-        dry_run,
-    };
-    pull(printer, backend, &request).await
-}
-
 /// Downloads and imports all closure paths missing from the local store.
 ///
 /// The pipeline is:

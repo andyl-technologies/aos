@@ -1,0 +1,47 @@
+load("@rules_rust//rust:defs.bzl", "rust_test")
+load("//tools/bazel/rules:compile.bzl", "rust_library")
+load("//tools/bazel/rules:rust_package.bzl", "aos_rust_package")
+
+package(default_visibility = ["//visibility:public"])
+
+PACKAGE = aos_rust_package(
+    name = "aos-package-docs-lsp",
+    version = "0.1.0",
+    license_expression = "Apache-2.0",
+    license_domain = "apache-host",
+    description = "Native installed and Hub package documentation CLI and read-only LSP server",
+)
+
+COMMON_DEPS = [
+    "//crates/cli/aos-cli-ui:aos_cli_ui",
+    "//crates/hub/aos-hub-api:aos_hub_api",
+    "//crates/hub/aos-hub-client:aos_hub_client",
+    "//crates/modules/aos-module-docs:aos_module_docs",
+    "//crates/modules/aos-module-format:aos_module_format",
+    "//crates/packages/aos-deployment:aos_deployment",
+    "//crates/packages/aos-deployment-format:aos_deployment_format",
+    "//crates/packages/aos-package-manager:aos_package_manager",
+    "//crates/registry/aos-registry-client:aos_registry_client",
+    "//crates/registry/aos-registry-format:aos_registry_format",
+    "@aos_crates//:anyhow",
+    "@aos_crates//:hex",
+    "@aos_crates//:serde",
+    "@aos_crates//:serde_json",
+    "@aos_crates//:sha2",
+    "@aos_crates//:tokio",
+]
+
+rust_library(
+    name = "aos_package_docs_lsp",
+    crate_name = "aos_package_docs_lsp",
+    srcs = glob(["src/**/*.rs"]),
+    crate_root = "src/lib.rs",
+    package = PACKAGE,
+    deps = COMMON_DEPS,
+)
+
+rust_test(
+    name = "aos_package_docs_lsp_test",
+    crate = ":aos_package_docs_lsp",
+    tags = ["aos-license:apache-host"],
+)

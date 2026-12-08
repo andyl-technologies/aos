@@ -6,7 +6,9 @@ use std::path::PathBuf;
 use std::time::SystemTime;
 
 use anyhow::{Context as _, Result};
-use aos_advisory::advisory::disposition::{generate_disposition, verify_disposition_files};
+use aos_advisory::advisory::disposition::{
+    DispositionRequest, generate_disposition, verify_disposition_files,
+};
 use aos_advisory::advisory::inventory::refresh_native_inventory;
 use aos_advisory::advisory::snapshot::refresh_snapshot;
 use aos_advisory::advisory::{
@@ -721,18 +723,18 @@ async fn run_generate_disposition(
             &sub.token_env,
         )
     });
-    let report = match generate_disposition(
-        &repo,
-        &sub.plan,
-        &sub.sbom,
-        &sub.output,
+    let report = match generate_disposition(&DispositionRequest {
+        repo: &repo,
+        plan_path: &sub.plan,
+        sbom_path: &sub.sbom,
+        output_path: &sub.output,
         today,
-        &reviewed_at,
-        &sub.authority,
-        sub.osv_report.as_deref(),
-        live_config.as_ref(),
-        sub.allow_unresolved,
-    )
+        reviewed_at: &reviewed_at,
+        authority_id: &sub.authority,
+        osv_report_path: sub.osv_report.as_deref(),
+        live_config: live_config.as_ref(),
+        allow_unresolved: sub.allow_unresolved,
+    })
     .await
     {
         Ok(report) => report,

@@ -567,7 +567,6 @@ pub enum HubCacheGcCmd {
 }
 
 #[derive(Subcommand)]
-#[allow(clippy::large_enum_variant)]
 pub enum HubCacheGcPolicyCmd {
     /// Show cache-global collection policy
     Show {
@@ -578,7 +577,7 @@ pub enum HubCacheGcPolicyCmd {
     /// Replace cache-global collection policy through immutable review
     Set {
         #[command(subcommand)]
-        command: HubCacheGcPolicySetCmd,
+        command: Box<HubCacheGcPolicySetCmd>,
     },
 }
 

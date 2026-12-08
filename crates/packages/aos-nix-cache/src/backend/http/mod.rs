@@ -33,7 +33,7 @@ use super::{
 
 /// Active HTTP protocol mode negotiated for an [`HttpBackend`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum HttpMode {
+pub(super) enum HttpMode {
     /// Standard Nix binary cache (or unauthenticated HTTP origin).
     Generic,
     /// Standalone AOS build/cache server supporting `/query-missing` and `/upload-pack`.

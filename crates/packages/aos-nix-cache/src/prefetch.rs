@@ -40,35 +40,6 @@ pub struct PrefetchRequest<'a> {
     pub dry_run: bool,
 }
 
-/// Positional compatibility wrapper around [`prefetch`].
-///
-/// # Errors
-///
-/// Propagates any error returned by [`prefetch`].
-#[allow(clippy::too_many_arguments)]
-pub async fn run_prefetch(
-    printer: &dyn CacheReporter,
-    backend: &dyn CacheBackend,
-    installables: &[String],
-    file: Option<&str>,
-    attr: Option<&str>,
-    expr: Option<&str>,
-    target: Option<&str>,
-    jobs: usize,
-    dry_run: bool,
-) -> Result<()> {
-    let request = PrefetchRequest {
-        installables,
-        file,
-        attr,
-        expr,
-        target,
-        jobs,
-        dry_run,
-    };
-    prefetch(printer, backend, &request).await
-}
-
 /// Discovers, realises, and pushes the missing sources of a build.
 ///
 /// The pipeline is:

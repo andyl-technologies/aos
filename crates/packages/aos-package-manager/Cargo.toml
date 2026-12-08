@@ -19,8 +19,6 @@ aos-core = { workspace = true }
 aos-fs = { workspace = true }
 aos-module-docs = { workspace = true }
 aos-transfer = { workspace = true, features = ["transfer"] }
-aos-hub-client = { workspace = true }
-aos-hub-api = { workspace = true }
 aos-storage-layout = { workspace = true }
 aos-platform-metadata = { workspace = true }
 aos-registry-format = { workspace = true }

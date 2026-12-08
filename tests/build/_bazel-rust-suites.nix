@@ -131,6 +131,7 @@ in rec {
       "//crates/packages/aos-image-rollout:aos_image_rollout_test"
       "//crates/packages/aos-nix-cache:aos_nix_cache_test"
       "//crates/packages/aos-package-attestation:aos_package_attestation_test"
+      "//crates/packages/aos-package-docs-lsp:aos_package_docs_lsp_test"
       "//crates/packages/aos-package-manager:aos_package_manager_test"
       "//crates/registry/aos-registry-authoring:aos_registry_authoring_test"
       "//crates/registry/aos-registry-client:aos_registry_client_test"

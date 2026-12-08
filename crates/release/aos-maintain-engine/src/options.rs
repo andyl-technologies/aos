@@ -820,10 +820,9 @@ pub struct MaintainAssessArgs {
 /// Selected local package assessment subcommand.
 #[derive(Clone, Debug)]
 #[cfg_attr(feature = "clap", derive(clap::Subcommand))]
-#[allow(clippy::large_enum_variant)]
 pub enum MaintainAssessCommand {
     /// Evaluate update currency and vulnerability advisories across local packages
-    Run(MaintainAssessRunArgs),
+    Run(Box<MaintainAssessRunArgs>),
     /// Reproduce and verify an assessment offline from a portable evidence bundle
     Reproduce(MaintainAssessReproduceArgs),
     /// Show the latest locally retained package assessment summary

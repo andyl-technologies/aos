@@ -143,10 +143,9 @@ struct PlannedInstall {
     resolved: Vec<ResolvedDownload>,
 }
 
-#[allow(clippy::large_enum_variant)]
 enum InstallPlanOutcome {
     EarlyReturn,
-    Ready(PlannedInstall),
+    Ready(Box<PlannedInstall>),
 }
 
 struct AcquiredInstall {
@@ -191,7 +190,7 @@ pub async fn run(
 ) -> Result<()> {
     let mut plan = match plan_install(config, packages, options, printer).await? {
         InstallPlanOutcome::EarlyReturn => return Ok(()),
-        InstallPlanOutcome::Ready(plan) => plan,
+        InstallPlanOutcome::Ready(plan) => *plan,
     };
 
     let acquired = match acquire_install(config, packages, options, &mut plan, printer).await? {
@@ -459,7 +458,7 @@ async fn plan_install(
         .map(|(registry, hash)| ((*registry).to_string(), (*hash).to_string()))
         .collect();
 
-    Ok(InstallPlanOutcome::Ready(PlannedInstall {
+    Ok(InstallPlanOutcome::Ready(Box::new(PlannedInstall {
         registries,
         _profile_guard: profile_guard,
         installed,
@@ -469,7 +468,7 @@ async fn plan_install(
         trust_roots: trust_roots_owned,
         engine,
         resolved,
-    }))
+    })))
 }
 
 fn enforce_sysroot_lock(

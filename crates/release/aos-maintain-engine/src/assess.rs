@@ -22,7 +22,7 @@ use aos_assessment::model::{
 use aos_assessment::policy::{FailOnCondition, FailOnPolicy, evaluate_policy};
 use aos_assessment::providers::{
     MAX_PROVIDER_PAYLOAD_BYTES, parse_github_releases, parse_github_tags, parse_go_releases,
-    parse_kev_catalog, parse_nvd_response, parse_osv_batch_response, parse_osv_vuln,
+    parse_kev_catalog, parse_nvd_response, parse_osv_vuln,
 };
 use aos_cli_ui::output::Printer;
 use aos_nix::NixRunner;
@@ -32,7 +32,7 @@ use aos_package_maintenance::inventory::{
 use aos_package_maintenance::presentation::{
     CommandCompletion, CommandData, CommandDisposition, DiagnosticSeverity, PrimaryValue,
 };
-use reqwest::header::{ACCEPT, AUTHORIZATION, USER_AGENT};
+use reqwest::header::{ACCEPT, AUTHORIZATION};
 
 use crate::options::{
     Cli, MaintainArgs, MaintainAssessArgs, MaintainAssessCommand, MaintainAssessReproduceArgs,
@@ -42,6 +42,7 @@ use crate::options::{
 use super::{completion, diagnostic, inventory, state, write_json};
 use aos_advisory::advisory::locate_repository_root_from;
 use aos_advisory::advisory::snapshot::atomic_write_file;
+use aos_advisory::osv::{OsvClient, OsvQueryItem};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
@@ -642,10 +643,11 @@ async fn fetch_advisories_for_subjects(
             for identity in &security.identities {
                 match identity {
                     SecurityIdentity::Ecosystem { ecosystem, name } => {
-                        osv_queries.push(serde_json::json!({
-                            "version": component.current_version,
-                            "package": { "ecosystem": ecosystem, "name": name }
-                        }));
+                        osv_queries.push(OsvQueryItem::by_ecosystem(
+                            name.clone(),
+                            Some(ecosystem.clone()),
+                            component.current_version.clone(),
+                        ));
                         osv_targets.push((subject.subject_ref.as_str(), component.name.as_str()));
                     }
                     SecurityIdentity::Purl { value } => {
@@ -654,9 +656,7 @@ async fn fetch_advisories_for_subjects(
                         } else {
                             format!("{value}@{}", component.current_version)
                         };
-                        osv_queries.push(serde_json::json!({
-                            "package": { "purl": purl }
-                        }));
+                        osv_queries.push(OsvQueryItem::by_purl(purl));
                         osv_targets.push((subject.subject_ref.as_str(), component.name.as_str()));
                     }
                     SecurityIdentity::Cpe { .. } => {
@@ -707,67 +707,51 @@ async fn fetch_advisories_for_subjects(
     }
 
     if !osv_queries.is_empty() {
-        let batch_url = format!("{}/v1/querybatch", osv_base_url.trim_end_matches('/'));
-        let batch_result = client
-            .post(&batch_url)
-            .header(USER_AGENT, USER_AGENT_VALUE)
-            .json(&serde_json::json!({ "queries": osv_queries }))
-            .send()
-            .await
-            .and_then(reqwest::Response::error_for_status);
+        let parsed_osv_url = url::Url::parse(osv_base_url)
+            .with_context(|| format!("parsing OSV API base URL {osv_base_url:?}"));
+        let osv_result = match parsed_osv_url {
+            Ok(base_url) => {
+                let osv = OsvClient::new(client.clone(), base_url)
+                    .with_user_agent(USER_AGENT_VALUE)
+                    .with_max_batch_response_bytes(MAX_PROVIDER_PAYLOAD_BYTES)
+                    .with_max_vuln_response_bytes(MAX_PROVIDER_PAYLOAD_BYTES);
+                osv.query_batch(&osv_queries)
+                    .await
+                    .map(|id_lists| (osv, id_lists))
+            }
+            Err(error) => Err(error),
+        };
 
-        match batch_result {
-            Ok(resp) => match crate::http::read_bounded_body(
-                resp,
-                MAX_PROVIDER_PAYLOAD_BYTES,
-                "provider response",
-            )
-            .await
-            .and_then(|bytes| parse_osv_batch_response(&bytes))
-            {
-                Ok(id_lists) => {
-                    let unique_ids: BTreeSet<String> = id_lists.into_iter().flatten().collect();
-                    let mut all_vulns_ok = true;
-                    for vuln_id in unique_ids {
-                        let url =
-                            format!("{}/v1/vulns/{vuln_id}", osv_base_url.trim_end_matches('/'));
-                        match fetch_bounded_get(client, &url, None)
-                            .await
-                            .and_then(|bytes| parse_osv_vuln(&bytes))
-                        {
-                            Ok(record) => records.push(record),
-                            Err(_) => all_vulns_ok = false,
-                        }
-                    }
-                    let status = if all_vulns_ok {
-                        ObservationStatus::Complete
-                    } else {
-                        ObservationStatus::Failed
-                    };
-                    for (subject_ref, comp_name) in osv_targets {
-                        observations.push(AdvisoryObservation {
-                            subject_ref: subject_ref.to_owned(),
-                            component_name: comp_name.to_owned(),
-                            provider: AdvisoryProvider::Osv,
-                            observed_at,
-                            status,
-                            diagnostic: None,
-                        });
+        match osv_result {
+            Ok((osv, id_lists)) => {
+                let unique_ids: BTreeSet<String> = id_lists.into_iter().flatten().collect();
+                let mut all_vulns_ok = true;
+                for vuln_id in unique_ids {
+                    match osv
+                        .fetch_vuln_bytes(&vuln_id)
+                        .await
+                        .and_then(|bytes| parse_osv_vuln(&bytes))
+                    {
+                        Ok(record) => records.push(record),
+                        Err(_) => all_vulns_ok = false,
                     }
                 }
-                Err(error) => {
-                    for (subject_ref, comp_name) in osv_targets {
-                        observations.push(AdvisoryObservation {
-                            subject_ref: subject_ref.to_owned(),
-                            component_name: comp_name.to_owned(),
-                            provider: AdvisoryProvider::Osv,
-                            observed_at,
-                            status: ObservationStatus::Failed,
-                            diagnostic: Some(format!("{error:#}")),
-                        });
-                    }
+                let status = if all_vulns_ok {
+                    ObservationStatus::Complete
+                } else {
+                    ObservationStatus::Failed
+                };
+                for (subject_ref, comp_name) in osv_targets {
+                    observations.push(AdvisoryObservation {
+                        subject_ref: subject_ref.to_owned(),
+                        component_name: comp_name.to_owned(),
+                        provider: AdvisoryProvider::Osv,
+                        observed_at,
+                        status,
+                        diagnostic: None,
+                    });
                 }
-            },
+            }
             Err(error) => {
                 for (subject_ref, comp_name) in osv_targets {
                     observations.push(AdvisoryObservation {
@@ -776,7 +760,7 @@ async fn fetch_advisories_for_subjects(
                         provider: AdvisoryProvider::Osv,
                         observed_at,
                         status: ObservationStatus::Failed,
-                        diagnostic: Some(error.to_string()),
+                        diagnostic: Some(format!("{error:#}")),
                     });
                 }
             }

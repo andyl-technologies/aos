@@ -74,6 +74,31 @@ pub struct VerifyDispositionReport {
     pub error: Option<String>,
 }
 
+/// Input parameters for generating a canonical `aos.release.advisory-disposition/v1` file.
+#[derive(Clone, Copy, Debug)]
+pub struct DispositionRequest<'a> {
+    /// Repository root containing `security/advisories/` and package definitions.
+    pub repo: &'a Path,
+    /// Path to the canonical release plan JSON file.
+    pub plan_path: &'a Path,
+    /// Path to the canonical SPDX SBOM JSON file.
+    pub sbom_path: &'a Path,
+    /// Destination path for the canonical disposition output file.
+    pub output_path: &'a Path,
+    /// UTC calendar date used to enforce snapshot freshness and exception expiry.
+    pub today: CalendarDate,
+    /// RFC 3339 UTC timestamp recorded as the review time in the disposition.
+    pub reviewed_at: &'a str,
+    /// Identifier of the authority signing off on the advisory review.
+    pub authority_id: &'a str,
+    /// Optional offline OSV scanner JSON report to merge into findings.
+    pub osv_report_path: Option<&'a Path>,
+    /// Optional live OSV/GHSA query configuration.
+    pub live_config: Option<&'a LiveQueryConfig>,
+    /// Whether unresolved advisories are written as a draft instead of failing closed.
+    pub allow_unresolved: bool,
+}
+
 /// Generates and writes a canonical `aos.release.advisory-disposition/v1` file.
 ///
 /// # Errors
@@ -81,19 +106,22 @@ pub struct VerifyDispositionReport {
 /// Returns an error if the authority identifier is invalid, inputs fail
 /// canonical validation, live queries fail, unresolved advisories are disallowed,
 /// or writing the disposition fails.
-#[allow(clippy::too_many_arguments)]
 pub async fn generate_disposition(
-    repo: &Path,
-    plan_path: &Path,
-    sbom_path: &Path,
-    output_path: &Path,
-    today: CalendarDate,
-    reviewed_at: &str,
-    authority_id: &str,
-    osv_report_path: Option<&Path>,
-    live_config: Option<&LiveQueryConfig>,
-    allow_unresolved: bool,
+    request: &DispositionRequest<'_>,
 ) -> Result<GenerateDispositionReport> {
+    let DispositionRequest {
+        repo,
+        plan_path,
+        sbom_path,
+        output_path,
+        today,
+        reviewed_at,
+        authority_id,
+        osv_report_path,
+        live_config,
+        allow_unresolved,
+    } = *request;
+
     aos_release_format::artifact::require_identifier(
         authority_id,
         "advisory disposition authority",

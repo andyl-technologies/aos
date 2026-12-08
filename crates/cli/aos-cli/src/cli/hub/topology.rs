@@ -6,7 +6,6 @@ use super::{HubAccessArgs, HubAccessPolicyArgs, ReviewedCmd};
 use crate::cli::{HubInstanceSettingsSectionCmd, HubReviewedPlanArgs};
 
 #[derive(Subcommand)]
-#[allow(clippy::large_enum_variant)]
 pub enum HubInstanceCmd {
     /// Manage identity, signup, and session settings
     Identity {
@@ -36,7 +35,7 @@ pub enum HubInstanceCmd {
     /// Manage instance-owned OCI root routes that serve registry namespaces
     OciRoute {
         #[command(subcommand)]
-        command: HubInstanceOciRouteCmd,
+        command: Box<HubInstanceOciRouteCmd>,
     },
 }
 

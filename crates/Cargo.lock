@@ -492,6 +492,7 @@ dependencies = [
  "aos-nix-docs",
  "aos-oci",
  "aos-oci-types",
+ "aos-package-docs-lsp",
  "aos-package-maintenance",
  "aos-package-manager",
  "aos-registry-authoring",
@@ -1214,6 +1215,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "aos-package-docs-lsp"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "aos-cli-ui",
+ "aos-deployment",
+ "aos-deployment-format",
+ "aos-hub-api",
+ "aos-hub-client",
+ "aos-module-docs",
+ "aos-module-format",
+ "aos-package-manager",
+ "aos-registry-client",
+ "aos-registry-format",
+ "hex",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tokio",
+]
+
+[[package]]
 name = "aos-package-maintenance"
 version = "0.1.0"
 dependencies = [
@@ -1237,8 +1260,6 @@ dependencies = [
  "aos-deployment",
  "aos-deployment-format",
  "aos-fs",
- "aos-hub-api",
- "aos-hub-client",
  "aos-module-docs",
  "aos-module-format",
  "aos-nar",
@@ -1383,7 +1404,6 @@ dependencies = [
  "aos-registry-format",
  "aos-sshsig",
  "aos-transfer",
- "async-trait",
  "base64 0.22.1",
  "ed25519-dalek",
  "flate2",

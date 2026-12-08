@@ -7,7 +7,7 @@ use aos_registry_format::{keymap, refs};
 
 use super::*;
 use crate::registry::static_upload::{StaticOriginClass, collect_static_origin_files};
-use aos_registry_client::registry::transport::{RegistryRead as _, RegistryTransport};
+use aos_registry_client::registry::transport::RegistryTransport;
 
 const MAX_POINTER_BYTES: u64 = 256 * 1024 * 1024;
 

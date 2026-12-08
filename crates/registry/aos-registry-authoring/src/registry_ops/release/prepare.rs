@@ -98,16 +98,13 @@ pub(super) async fn prepare_release_registry_tree(
                     .context("creating remote cache membership checker")?,
             )
         };
-        let membership_ref = membership
-            .as_ref()
-            .map(|membership| membership as &dyn CacheMembership);
         let generated = nixcache::generate_static_cache(
             dir,
             &options.cache_dir,
             options.cache_key.as_deref(),
             options.cache_priority,
             options.jobs,
-            membership_ref,
+            membership.as_ref(),
             options.no_skip,
             printer,
         )

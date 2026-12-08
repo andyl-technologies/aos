@@ -256,29 +256,6 @@ pub(super) fn build_api_client(base_url: &Url) -> Result<reqwest::Client> {
     builder.build().context("constructing advisory HTTP client")
 }
 
-pub(super) async fn read_bounded_http_body(
-    response: reqwest::Response,
-    max_bytes: usize,
-    label: &str,
-) -> Result<Vec<u8>> {
-    if response
-        .content_length()
-        .is_some_and(|size| size > u64::try_from(max_bytes).unwrap_or(u64::MAX))
-    {
-        bail!("{label} response exceeds {max_bytes} bytes");
-    }
-    let mut body = Vec::new();
-    let mut stream = response.bytes_stream();
-    while let Some(chunk) = stream.next().await {
-        let chunk = chunk.with_context(|| format!("reading {label} response body"))?;
-        if body.len().saturating_add(chunk.len()) > max_bytes {
-            bail!("{label} response exceeds {max_bytes} bytes");
-        }
-        body.extend_from_slice(&chunk);
-    }
-    Ok(body)
-}
-
 pub(super) fn read_optional_token(env_name: &str) -> Result<Option<String>> {
     if env_name.trim().is_empty()
         || !env_name

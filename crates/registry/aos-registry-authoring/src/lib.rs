@@ -71,8 +71,8 @@ pub fn is_read_only(command: &RegistryCommand) -> bool {
         RegistryCommand::Verify { fix, .. } | RegistryCommand::Validate { fix, .. } => !*fix,
         RegistryCommand::Cache {
             command: CacheCommand::Gc { dry_run, .. },
-        }
-        | RegistryCommand::Release { dry_run, .. } => *dry_run,
+        } => *dry_run,
+        RegistryCommand::Release(args) => args.dry_run,
         RegistryCommand::Origin {
             command:
                 OriginCommand::Config {
@@ -113,7 +113,7 @@ pub fn is_read_only(command: &RegistryCommand) -> bool {
         | RegistryCommand::Disable { .. }
         | RegistryCommand::Trust { .. }
         | RegistryCommand::Keys { .. }
-        | RegistryCommand::Publish { .. }
+        | RegistryCommand::Publish(..)
         | RegistryCommand::Unpublish { .. }
         | RegistryCommand::Commit { .. }
         | RegistryCommand::Branch { .. }
@@ -161,18 +161,17 @@ fn implements_global_dry_run(command: &RegistryCommand) -> bool {
             | RegistryCommand::Keys { .. }
             | RegistryCommand::Merge { .. }
             | RegistryCommand::Origin { .. }
-            | RegistryCommand::Publish { .. }
+            | RegistryCommand::Publish(..)
             | RegistryCommand::Pull { .. }
             | RegistryCommand::Push { .. }
             | RegistryCommand::Remove { .. }
-            | RegistryCommand::Release { dry_run: true, .. }
             | RegistryCommand::Sign { .. }
             | RegistryCommand::Store { .. }
             | RegistryCommand::Tag { .. }
             | RegistryCommand::Trust { .. }
             | RegistryCommand::Unpublish { .. }
             | RegistryCommand::Web { .. }
-    )
+    ) || matches!(command, RegistryCommand::Release(args) if args.dry_run)
 }
 
 /// Dispatch an `apr` subcommand to its handler.
@@ -260,31 +259,32 @@ pub async fn run(
             )
             .await
         }
-        RegistryCommand::Publish {
-            store_path,
-            name,
-            version,
-            platform,
-            description,
-            homepage,
-            license,
-            maintainer,
-            sysroot,
-            previous,
-            source_drv,
-            image_payloads,
-            image_disks,
-            image_infos,
-            image_formats,
-            image_contract_schemas,
-            bless,
-            no_ca,
-            no_commit,
-            message,
-            key,
-            key_id,
-            registry,
-        } => {
+        RegistryCommand::Publish(args) => {
+            let crate::commands::RegistryPublishArgs {
+                store_path,
+                name,
+                version,
+                platform,
+                description,
+                homepage,
+                license,
+                maintainer,
+                sysroot,
+                previous,
+                source_drv,
+                image_payloads,
+                image_disks,
+                image_infos,
+                image_formats,
+                image_contract_schemas,
+                bless,
+                no_ca,
+                no_commit,
+                message,
+                key,
+                key_id,
+                registry,
+            } = args.as_ref();
             let request = registry_ops::PublishRequest {
                 store_path,
                 name_override: name.as_deref(),
@@ -486,51 +486,52 @@ pub async fn run(
         RegistryCommand::Stage { command } => {
             registry_ops::run_stage(config, command, printer).await
         }
-        RegistryCommand::Release {
-            semver,
-            stage,
-            stage_revision,
-            from_stage,
-            container_release,
-            container_signature_input,
-            container_layout,
-            container_repository,
-            store_path,
-            name,
-            version,
-            platform,
-            description,
-            homepage,
-            license,
-            maintainer,
-            sysroot,
-            previous,
-            source_drv,
-            image_payloads,
-            image_disks,
-            image_infos,
-            image_formats,
-            image_contract_schemas,
-            bless,
-            message,
-            channel,
-            init_channel,
-            count,
-            partitions,
-            key,
-            key_id,
-            rotate_from,
-            cache_key,
-            cache_url,
-            cache_priority,
-            no_skip,
-            upload_urls,
-            auth,
-            dry_run,
-            resume,
-            registry,
-            jobs,
-        } => {
+        RegistryCommand::Release(args) => {
+            let crate::commands::RegistryReleaseArgs {
+                semver,
+                stage,
+                stage_revision,
+                from_stage,
+                container_release,
+                container_signature_input,
+                container_layout,
+                container_repository,
+                store_path,
+                name,
+                version,
+                platform,
+                description,
+                homepage,
+                license,
+                maintainer,
+                sysroot,
+                previous,
+                source_drv,
+                image_payloads,
+                image_disks,
+                image_infos,
+                image_formats,
+                image_contract_schemas,
+                bless,
+                message,
+                channel,
+                init_channel,
+                count,
+                partitions,
+                key,
+                key_id,
+                rotate_from,
+                cache_key,
+                cache_url,
+                cache_priority,
+                no_skip,
+                upload_urls,
+                auth,
+                dry_run,
+                resume,
+                registry,
+                jobs,
+            } = args.as_ref();
             registry_ops::release(
                 config,
                 semver,

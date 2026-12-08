@@ -6,7 +6,7 @@
 
 use std::path::PathBuf;
 
-use clap::{Subcommand, ValueEnum};
+use clap::{Args, Subcommand, ValueEnum};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ValueEnum)]
 pub enum ContainerFormat {
@@ -30,7 +30,6 @@ impl From<ContainerFormat> for aos_oci::ArtifactFormat {
 }
 
 #[derive(Subcommand)]
-#[allow(clippy::large_enum_variant)]
 pub enum ContainerCommand {
     /// List Nix-defined container images
     List,
@@ -158,56 +157,60 @@ pub enum ContainerCommand {
         output: PathBuf,
     },
     /// Finalize a complete graph from an indexed signed AOS release
-    Publish {
-        #[command(flatten)]
-        direct: super::DirectUploadArgs,
-        /// Container definition name
-        name: String,
-        /// AUTHORITY/[REGISTRY-SLUG/]REPOSITORY[:TAG|@DIGEST]
-        reference: String,
-        /// Canonical sidecar already committed in the signed AOS release
-        #[arg(long)]
-        release: PathBuf,
-        /// Final OCI layout or archive containing every sidecar-declared object
-        #[arg(long)]
-        release_layout: PathBuf,
-        /// Nix-generated unsigned signature-input.json
-        #[arg(long)]
-        signature_input: PathBuf,
-        /// Hub registry slug that owns the destination repository
-        #[arg(long)]
-        registry: String,
-        /// Try mounting blobs from this same-registry repository
-        #[arg(long = "mount-from")]
-        mount_from: Vec<String>,
-        /// Expected mutable-tag resource version for compare-and-swap
-        #[arg(long)]
-        expected_tag_resource_version: Option<String>,
-        /// Expected current mutable-tag digest for compare-and-swap
-        #[arg(long)]
-        expected_tag_digest: Option<String>,
-        /// Stable retry identity shared by begin, commit, and recovery
-        #[arg(long)]
-        idempotency_key: String,
-        /// Upload the immutable graph into an existing unpublished registry candidate
-        #[arg(long, requires = "registry_stage")]
-        stage_only: bool,
-        /// Exact shared registry candidate record containing this container graph
-        #[arg(long)]
-        registry_stage: Option<PathBuf>,
-        /// Override the OCI Distribution origin
-        #[arg(long, env = "AOS_REGISTRY_ORIGIN")]
-        registry_origin: Option<String>,
-        /// Seed credential sent only to the OCI Distribution origin
-        #[arg(long, env = "AOS_REGISTRY_TOKEN", hide_env_values = true)]
-        registry_token: Option<String>,
-        /// Hub Connect control-plane origin
-        #[arg(long, env = "AOS_HUB")]
-        hub: Option<String>,
-        /// Hub control-plane access token
-        #[arg(long, env = "AOS_TOKEN", hide_env_values = true)]
-        token: Option<String>,
-    },
+    Publish(Box<ContainerPublishArgs>),
+}
+
+/// Arguments for `aos container publish`.
+#[derive(Args)]
+pub struct ContainerPublishArgs {
+    #[command(flatten)]
+    pub direct: super::DirectUploadArgs,
+    /// Container definition name
+    pub name: String,
+    /// AUTHORITY/[REGISTRY-SLUG/]REPOSITORY[:TAG|@DIGEST]
+    pub reference: String,
+    /// Canonical sidecar already committed in the signed AOS release
+    #[arg(long)]
+    pub release: PathBuf,
+    /// Final OCI layout or archive containing every sidecar-declared object
+    #[arg(long)]
+    pub release_layout: PathBuf,
+    /// Nix-generated unsigned signature-input.json
+    #[arg(long)]
+    pub signature_input: PathBuf,
+    /// Hub registry slug that owns the destination repository
+    #[arg(long)]
+    pub registry: String,
+    /// Try mounting blobs from this same-registry repository
+    #[arg(long = "mount-from")]
+    pub mount_from: Vec<String>,
+    /// Expected mutable-tag resource version for compare-and-swap
+    #[arg(long)]
+    pub expected_tag_resource_version: Option<String>,
+    /// Expected current mutable-tag digest for compare-and-swap
+    #[arg(long)]
+    pub expected_tag_digest: Option<String>,
+    /// Stable retry identity shared by begin, commit, and recovery
+    #[arg(long)]
+    pub idempotency_key: String,
+    /// Upload the immutable graph into an existing unpublished registry candidate
+    #[arg(long, requires = "registry_stage")]
+    pub stage_only: bool,
+    /// Exact shared registry candidate record containing this container graph
+    #[arg(long)]
+    pub registry_stage: Option<PathBuf>,
+    /// Override the OCI Distribution origin
+    #[arg(long, env = "AOS_REGISTRY_ORIGIN")]
+    pub registry_origin: Option<String>,
+    /// Seed credential sent only to the OCI Distribution origin
+    #[arg(long, env = "AOS_REGISTRY_TOKEN", hide_env_values = true)]
+    pub registry_token: Option<String>,
+    /// Hub Connect control-plane origin
+    #[arg(long, env = "AOS_HUB")]
+    pub hub: Option<String>,
+    /// Hub control-plane access token
+    #[arg(long, env = "AOS_TOKEN", hide_env_values = true)]
+    pub token: Option<String>,
 }
 
 #[cfg(test)]
@@ -351,24 +354,25 @@ mod tests {
         let Commands::Container { command } = cli.command else {
             panic!("expected container publish command");
         };
-        let ContainerCommand::Publish {
-                    release,
-                    release_layout,
-                    signature_input,
-                    registry,
-                    idempotency_key,
-                    stage_only,
-                    registry_stage,
-                    expected_tag_resource_version,
-                    expected_tag_digest,
-                    registry_origin,
-                    registry_token,
-                    hub,
-                    token,
-                    ..
-                } = *command else {
+        let ContainerCommand::Publish(args) = *command else {
             panic!("expected container publish command");
         };
+        let ContainerPublishArgs {
+            release,
+            release_layout,
+            signature_input,
+            registry,
+            idempotency_key,
+            stage_only,
+            registry_stage,
+            expected_tag_resource_version,
+            expected_tag_digest,
+            registry_origin,
+            registry_token,
+            hub,
+            token,
+            ..
+        } = *args;
         assert_eq!(release, PathBuf::from("containers-v1-index.json"));
         assert_eq!(release_layout, PathBuf::from("aos.signed.oci.tar"));
         assert_eq!(signature_input, PathBuf::from("signature-input.json"));

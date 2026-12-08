@@ -5,7 +5,7 @@ use aos_release_format::test_support::qualification as qualification_fixture;
 use std::fs;
 use super::*;
 use super::disposition::{
-    AdvisoryDispositionV1, generate_disposition, verify_disposition_files,
+    AdvisoryDispositionV1, DispositionRequest, generate_disposition, verify_disposition_files,
 };
 use super::inventory::{
     NativeComponentFile, NativeInventoryFile, NativePatchFile, refresh_native_inventory,
@@ -594,36 +594,36 @@ async fn generate_and_verify_disposition_round_trips_canonically() -> Result<()>
     let output_path = fixture.root.join("advisory-disposition.json");
 
     // Stale snapshot must fail closed.
-    let stale_err = generate_disposition(
-        &fixture.root,
-        &plan_path,
-        &sbom_path,
-        &output_path,
-        CalendarDate::parse_iso("2026-11-30")?,
-        "2026-11-30T00:00:00Z",
-        "release-security-review",
-        None,
-        None,
-        false,
-    )
+    let stale_err = generate_disposition(&DispositionRequest {
+        repo: &fixture.root,
+        plan_path: &plan_path,
+        sbom_path: &sbom_path,
+        output_path: &output_path,
+        today: CalendarDate::parse_iso("2026-11-30")?,
+        reviewed_at: "2026-11-30T00:00:00Z",
+        authority_id: "release-security-review",
+        osv_report_path: None,
+        live_config: None,
+        allow_unresolved: false,
+    })
     .await;
     assert!(stale_err.is_err());
     assert!(!output_path.exists());
 
     // Fresh snapshot generates canonical disposition verified by both
     // `verify-disposition` and the exact `aos-release-format` canonical parser.
-    let generated = generate_disposition(
-        &fixture.root,
-        &plan_path,
-        &sbom_path,
-        &output_path,
-        CalendarDate::parse_iso("2026-10-25")?,
-        "2026-10-25T00:00:00Z",
-        "release-security-review",
-        None,
-        None,
-        false,
-    )
+    let generated = generate_disposition(&DispositionRequest {
+        repo: &fixture.root,
+        plan_path: &plan_path,
+        sbom_path: &sbom_path,
+        output_path: &output_path,
+        today: CalendarDate::parse_iso("2026-10-25")?,
+        reviewed_at: "2026-10-25T00:00:00Z",
+        authority_id: "release-security-review",
+        osv_report_path: None,
+        live_config: None,
+        allow_unresolved: false,
+    })
     .await?;
     assert_eq!(generated.plan_digest, plan_digest.to_string());
     assert_eq!(generated.sbom_digest, sbom_digest.to_string());
@@ -678,36 +678,36 @@ async fn unresolved_advisories_fail_closed_unless_allowed_and_tier_enforced() ->
 
     // Refuses without --allow-unresolved.
     assert!(
-        generate_disposition(
-            &fixture.root,
-            &prod_plan,
-            &sbom_path,
-            &output_path,
-            CalendarDate::parse_iso("2026-10-25")?,
-            "2026-10-25T00:00:00Z",
-            "release-security-review",
-            Some(&osv_path),
-            None,
-            false,
-        )
+        generate_disposition(&DispositionRequest {
+            repo: &fixture.root,
+            plan_path: &prod_plan,
+            sbom_path: &sbom_path,
+            output_path: &output_path,
+            today: CalendarDate::parse_iso("2026-10-25")?,
+            reviewed_at: "2026-10-25T00:00:00Z",
+            authority_id: "release-security-review",
+            osv_report_path: Some(&osv_path),
+            live_config: None,
+            allow_unresolved: false,
+        })
         .await
         .is_err()
     );
     assert!(!output_path.exists());
 
     // Succeeds as draft with --allow-unresolved, but production verify rejects it.
-    let draft = generate_disposition(
-        &fixture.root,
-        &prod_plan,
-        &sbom_path,
-        &output_path,
-        CalendarDate::parse_iso("2026-10-25")?,
-        "2026-10-25T00:00:00Z",
-        "release-security-review",
-        Some(&osv_path),
-        None,
-        true,
-    )
+    let draft = generate_disposition(&DispositionRequest {
+        repo: &fixture.root,
+        plan_path: &prod_plan,
+        sbom_path: &sbom_path,
+        output_path: &output_path,
+        today: CalendarDate::parse_iso("2026-10-25")?,
+        reviewed_at: "2026-10-25T00:00:00Z",
+        authority_id: "release-security-review",
+        osv_report_path: Some(&osv_path),
+        live_config: None,
+        allow_unresolved: true,
+    })
     .await?;
     assert!(draft.draft_with_unresolved);
     assert_eq!(
@@ -726,18 +726,18 @@ async fn unresolved_advisories_fail_closed_unless_allowed_and_tier_enforced() ->
 
     // On Testing tier (andyl/experimental), unresolved advisories pass verification.
     let exp_output = exp_dir.join("exp-disposition.json");
-    let _ = generate_disposition(
-        &fixture.root,
-        &exp_plan,
-        &exp_sbom,
-        &exp_output,
-        CalendarDate::parse_iso("2026-10-25")?,
-        "2026-10-25T00:00:00Z",
-        "release-security-review",
-        Some(&osv_path),
-        None,
-        true,
-    )
+    let _ = generate_disposition(&DispositionRequest {
+        repo: &fixture.root,
+        plan_path: &exp_plan,
+        sbom_path: &exp_sbom,
+        output_path: &exp_output,
+        today: CalendarDate::parse_iso("2026-10-25")?,
+        reviewed_at: "2026-10-25T00:00:00Z",
+        authority_id: "release-security-review",
+        osv_report_path: Some(&osv_path),
+        live_config: None,
+        allow_unresolved: true,
+    })
     .await?;
     let exp_verify = verify_disposition_files(&exp_plan, &exp_sbom, &exp_output);
     assert!(
@@ -883,18 +883,18 @@ async fn generate_disposition_live_merges_osv_and_self_verifies() -> Result<()> 
     let output_path = fixture.root.join("live-disposition.json");
 
     // 1. Clean live scan generates canonical verified disposition with `osv-live` source.
-    let generated = generate_disposition(
-        &fixture.root,
-        &plan_path,
-        &sbom_path,
-        &output_path,
-        CalendarDate::parse_iso("2026-10-25")?,
-        "2026-10-25T00:00:00Z",
-        "release-security-review",
-        None,
-        Some(&live),
-        false,
-    )
+    let generated = generate_disposition(&DispositionRequest {
+        repo: &fixture.root,
+        plan_path: &plan_path,
+        sbom_path: &sbom_path,
+        output_path: &output_path,
+        today: CalendarDate::parse_iso("2026-10-25")?,
+        reviewed_at: "2026-10-25T00:00:00Z",
+        authority_id: "release-security-review",
+        osv_report_path: None,
+        live_config: Some(&live),
+        allow_unresolved: false,
+    })
     .await?;
     assert_eq!(generated.plan_digest, plan_digest.to_string());
     assert_eq!(generated.sbom_digest, sbom_digest.to_string());
@@ -910,18 +910,18 @@ async fn generate_disposition_live_merges_osv_and_self_verifies() -> Result<()> 
     report_vuln.store(true, Ordering::SeqCst);
     let blocked_out = fixture.root.join("blocked-live-disposition.json");
     assert!(
-        generate_disposition(
-            &fixture.root,
-            &plan_path,
-            &sbom_path,
-            &blocked_out,
-            CalendarDate::parse_iso("2026-10-25")?,
-            "2026-10-25T00:00:00Z",
-            "release-security-review",
-            None,
-            Some(&live),
-            false,
-        )
+        generate_disposition(&DispositionRequest {
+            repo: &fixture.root,
+            plan_path: &plan_path,
+            sbom_path: &sbom_path,
+            output_path: &blocked_out,
+            today: CalendarDate::parse_iso("2026-10-25")?,
+            reviewed_at: "2026-10-25T00:00:00Z",
+            authority_id: "release-security-review",
+            osv_report_path: None,
+            live_config: Some(&live),
+            allow_unresolved: false,
+        })
         .await
         .is_err()
     );
@@ -936,18 +936,18 @@ async fn generate_disposition_live_merges_osv_and_self_verifies() -> Result<()> 
         remediation: "Upgrade example to 1.0.1".to_string(),
         expires_on: "2026-12-15".to_string(),
     }])?;
-    let excepted = generate_disposition(
-        &fixture.root,
-        &plan_path,
-        &sbom_path,
-        &blocked_out,
-        CalendarDate::parse_iso("2026-10-25")?,
-        "2026-10-25T00:00:00Z",
-        "release-security-review",
-        None,
-        Some(&live),
-        false,
-    )
+    let excepted = generate_disposition(&DispositionRequest {
+        repo: &fixture.root,
+        plan_path: &plan_path,
+        sbom_path: &sbom_path,
+        output_path: &blocked_out,
+        today: CalendarDate::parse_iso("2026-10-25")?,
+        reviewed_at: "2026-10-25T00:00:00Z",
+        authority_id: "release-security-review",
+        osv_report_path: None,
+        live_config: Some(&live),
+        allow_unresolved: false,
+    })
     .await?;
     assert!(excepted.unresolved_advisories.is_empty());
     assert!(verify_disposition_files(&plan_path, &sbom_path, &blocked_out).valid);

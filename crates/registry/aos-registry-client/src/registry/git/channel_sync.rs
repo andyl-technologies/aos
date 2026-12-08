@@ -6,7 +6,7 @@ use std::path::Path;
 use anyhow::{Context, Result, bail};
 use futures_util::{StreamExt, stream};
 
-use crate::registry::transport::{self, RegistryRead, RegistryTransport, join_cache_url};
+use crate::registry::transport::{self, RegistryTransport, join_cache_url};
 use crate::registry::{channel, dumb_http, repo, verify};
 use crate::sync::RegistryVerificationError;
 use crate::types::{RegistryConfig, RegistryState, TrackingMode};

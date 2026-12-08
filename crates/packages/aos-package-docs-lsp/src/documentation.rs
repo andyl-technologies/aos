@@ -13,10 +13,29 @@ use aos_cli_ui::output::{OutputMode, Printer};
 use aos_hub_api::SearchPackageDocumentationRequest;
 use aos_hub_client::{HubClient, hub_rpc};
 
-use crate::{DocumentationCommand, OptionsCommand};
+use aos_package_manager::{DocumentationCommand, OptionsCommand};
 use aos_registry_client::types::ProfileScope;
 
 mod native;
+
+/// Parameters selecting a single signed native package reference for schema export.
+#[derive(Debug, Clone, Copy)]
+pub struct SchemaRequest<'a> {
+    /// Package name to select.
+    pub package: &'a str,
+    /// Optional Hub URL; when absent, reads installed local documentation.
+    pub hub: Option<&'a str>,
+    /// Optional Hub registry slug (required when `hub` is `Some`).
+    pub registry: Option<&'a str>,
+    /// Optional exact package version filter.
+    pub version: Option<&'a str>,
+    /// Optional target platform filter (for example `"x86_64-linux"`).
+    pub platform: Option<&'a str>,
+    /// Optional bearer token for authenticated Hub queries.
+    pub token: Option<&'a str>,
+    /// Whether to inspect the system profile rather than the user profile.
+    pub system: bool,
+}
 
 /// Runs a native installed or Hub documentation command.
 ///
@@ -44,34 +63,32 @@ pub async fn run_options(command: &OptionsCommand, printer: &Printer) -> Result<
 /// # Errors
 /// Returns an error for absent or mismatched selections, failed authentication,
 /// invalid reference bytes, or output failures.
-#[allow(clippy::too_many_arguments)]
-pub async fn run_schema(
-    package: &str,
-    hub: Option<&str>,
-    registry: Option<&str>,
-    version: Option<&str>,
-    platform: Option<&str>,
-    token: Option<&str>,
-    system: bool,
-) -> Result<()> {
-    match hub {
+pub async fn run_schema(request: &SchemaRequest<'_>) -> Result<()> {
+    match request.hub {
         Some(hub) => {
             native::remote_schema(
                 hub,
-                registry.context("remote schema requires --registry")?,
-                token,
-                package,
-                version,
-                platform,
+                request
+                    .registry
+                    .context("remote schema requires --registry")?,
+                request.token,
+                request.package,
+                request.version,
+                request.platform,
             )
             .await
         }
-        None => native::schema(package, version, platform, system),
+        None => native::schema(
+            request.package,
+            request.version,
+            request.platform,
+            request.system,
+        ),
     }
 }
 
 fn scope(system: bool) -> ProfileScope {
-    crate::runtime_boundary::profile_scope(system)
+    aos_package_manager::runtime_boundary::profile_scope(system)
 }
 
 #[derive(Debug, Clone, serde::Serialize)]

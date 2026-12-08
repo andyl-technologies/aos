@@ -1,96 +1,6 @@
-//! Live OSV and GitHub Security Advisory (GHSA) HTTP query clients.
+//! Live OSV and GitHub Security Advisory (GHSA) HTTP query adapters.
 
 use super::*;
-
-#[derive(Serialize)]
-pub(super) struct OsvQueryBatchRequest {
-    queries: Vec<OsvQueryItem>,
-}
-
-#[derive(Serialize)]
-pub(super) struct OsvQueryItem {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    version: Option<String>,
-    package: OsvQueryPackage,
-}
-
-#[derive(Serialize)]
-pub(super) struct OsvQueryPackage {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    name: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    ecosystem: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    purl: Option<String>,
-}
-
-#[derive(Deserialize)]
-pub(super) struct OsvQueryBatchResponse {
-    #[serde(default)]
-    results: Vec<OsvBatchResultSlot>,
-}
-
-#[derive(Deserialize)]
-pub(super) struct OsvBatchResultSlot {
-    #[serde(default)]
-    vulns: Vec<OsvBatchVulnStub>,
-}
-
-#[derive(Deserialize)]
-pub(super) struct OsvBatchVulnStub {
-    id: String,
-}
-
-#[derive(Clone, Debug, Deserialize)]
-pub(super) struct OsvVulnDetail {
-    id: String,
-    #[serde(default)]
-    aliases: Vec<String>,
-    #[serde(default)]
-    summary: Option<String>,
-    #[serde(default)]
-    severity: Vec<OsvSeverityEntry>,
-    #[serde(default)]
-    database_specific: Option<serde_json::Value>,
-    #[serde(default)]
-    affected: Vec<OsvAffectedEntry>,
-}
-
-#[derive(Clone, Debug, Deserialize)]
-pub(super) struct OsvSeverityEntry {
-    #[serde(rename = "type", default)]
-    kind: String,
-    #[serde(default)]
-    score: String,
-}
-
-#[derive(Clone, Debug, Deserialize)]
-pub(super) struct OsvAffectedEntry {
-    #[serde(default)]
-    package: Option<OsvAffectedPackage>,
-    #[serde(default)]
-    ranges: Vec<OsvRange>,
-}
-
-#[derive(Clone, Debug, Deserialize)]
-pub(super) struct OsvAffectedPackage {
-    #[serde(default)]
-    name: String,
-    #[serde(default)]
-    ecosystem: String,
-}
-
-#[derive(Clone, Debug, Deserialize)]
-pub(super) struct OsvRange {
-    #[serde(default)]
-    events: Vec<OsvRangeEvent>,
-}
-
-#[derive(Clone, Debug, Deserialize)]
-pub(super) struct OsvRangeEvent {
-    #[serde(default)]
-    fixed: Option<String>,
-}
 
 pub(super) async fn query_osv_live(
     client: &reqwest::Client,
@@ -101,81 +11,37 @@ pub(super) async fn query_osv_live(
         return Ok(Vec::new());
     }
 
-    let batch_url = base_url
-        .join("v1/querybatch")
-        .context("constructing OSV querybatch URL")?;
+    let queries: Vec<OsvQueryItem> = packages
+        .iter()
+        .map(|pkg| {
+            if let Some(purl) = &pkg.purl {
+                OsvQueryItem::by_purl(purl.clone())
+            } else {
+                OsvQueryItem::by_ecosystem(
+                    pkg.name.clone(),
+                    pkg.ecosystem.clone(),
+                    pkg.version.clone(),
+                )
+            }
+        })
+        .collect();
 
-    // Map each package index -> returned vulnerability IDs.
+    let osv = OsvClient::new(client.clone(), base_url.clone());
+    let batch_results = osv.query_batch(&queries).await?;
+
     let mut matched: Vec<(&ScanPackage, String)> = Vec::new();
     let mut unique_ids = BTreeSet::new();
-
-    for chunk in packages.chunks(OSV_BATCH_CHUNK_SIZE) {
-        let queries = chunk
-            .iter()
-            .map(|pkg| {
-                if let Some(purl) = &pkg.purl {
-                    OsvQueryItem {
-                        version: None,
-                        package: OsvQueryPackage {
-                            name: None,
-                            ecosystem: None,
-                            purl: Some(purl.clone()),
-                        },
-                    }
-                } else {
-                    OsvQueryItem {
-                        version: Some(pkg.version.clone()),
-                        package: OsvQueryPackage {
-                            name: Some(pkg.name.clone()),
-                            ecosystem: pkg.ecosystem.clone(),
-                            purl: None,
-                        },
-                    }
-                }
-            })
-            .collect::<Vec<_>>();
-
-        let request_body = OsvQueryBatchRequest { queries };
-        let response = client
-            .post(batch_url.clone())
-            .header(USER_AGENT, USER_AGENT_VALUE)
-            .header(ACCEPT, "application/json")
-            .json(&request_body)
-            .send()
-            .await
-            .context("sending OSV querybatch request")?;
-        let status = response.status();
-        if !status.is_success() {
-            bail!("OSV querybatch returned HTTP {status}");
-        }
-        let bytes =
-            read_bounded_http_body(response, MAX_BATCH_RESPONSE_BYTES, "OSV querybatch").await?;
-        let batch: OsvQueryBatchResponse =
-            serde_json::from_slice(&bytes).context("parsing OSV querybatch response")?;
-
-        if batch.results.len() != chunk.len() {
-            bail!(
-                "OSV querybatch returned {} results for {} queried packages",
-                batch.results.len(),
-                chunk.len()
-            );
-        }
-
-        for (pkg, slot) in chunk.iter().zip(batch.results) {
-            for vuln in slot.vulns {
-                let id = vuln.id.trim().to_string();
-                if !id.is_empty() {
-                    unique_ids.insert(id.clone());
-                    matched.push((pkg, id));
-                }
-            }
+    for (pkg, ids) in packages.iter().zip(batch_results) {
+        for id in ids {
+            unique_ids.insert(id.clone());
+            matched.push((pkg, id));
         }
     }
 
     // Fetch full vulnerability details once per unique advisory ID.
-    let mut details = BTreeMap::<String, OsvVulnDetail>::new();
+    let mut details = BTreeMap::new();
     for id in &unique_ids {
-        let detail = fetch_osv_vuln_detail(client, base_url, id).await?;
+        let detail = osv.fetch_vuln_detail(id).await?;
         details.insert(id.clone(), detail);
     }
 
@@ -195,8 +61,8 @@ pub(super) async fn query_osv_live(
                     .filter(|e| !e.is_empty())
             })
             .unwrap_or_else(|| "osv".to_string());
-        let fixed_version = extract_osv_fixed_version(detail, &pkg.name);
-        let severity = extract_osv_severity(detail);
+        let fixed_version = extract_fixed_version(detail, &pkg.name);
+        let severity = extract_severity(detail);
         let mut aliases = detail.aliases.clone();
         aliases.sort();
         aliases.dedup();
@@ -214,97 +80,6 @@ pub(super) async fn query_osv_live(
     }
 
     Ok(findings)
-}
-
-pub(super) async fn fetch_osv_vuln_detail(
-    client: &reqwest::Client,
-    base_url: &Url,
-    vuln_id: &str,
-) -> Result<OsvVulnDetail> {
-    if vuln_id.is_empty()
-        || vuln_id.len() > 256
-        || vuln_id.contains('/')
-        || vuln_id.contains('\\')
-        || vuln_id.contains("..")
-        || vuln_id.bytes().any(|b| b.is_ascii_control())
-    {
-        bail!("refusing to fetch malformed OSV vulnerability ID {vuln_id:?}");
-    }
-    let mut url = base_url.clone();
-    {
-        let mut segments = url
-            .path_segments_mut()
-            .map_err(|()| anyhow::anyhow!("OSV API base URL cannot accept path segments"))?;
-        segments.pop_if_empty();
-        segments.push("v1");
-        segments.push("vulns");
-        segments.push(vuln_id);
-    }
-
-    let response = client
-        .get(url)
-        .header(USER_AGENT, USER_AGENT_VALUE)
-        .header(ACCEPT, "application/json")
-        .send()
-        .await
-        .with_context(|| format!("fetching OSV vulnerability {vuln_id}"))?;
-    let status = response.status();
-    if !status.is_success() {
-        bail!("OSV vulnerability lookup for {vuln_id} returned HTTP {status}");
-    }
-    let bytes = read_bounded_http_body(
-        response,
-        MAX_VULN_RESPONSE_BYTES,
-        "OSV vulnerability detail",
-    )
-    .await?;
-    let detail: OsvVulnDetail = serde_json::from_slice(&bytes)
-        .with_context(|| format!("parsing OSV vulnerability detail for {vuln_id}"))?;
-    Ok(detail)
-}
-
-pub(super) fn extract_osv_fixed_version(detail: &OsvVulnDetail, package_name: &str) -> Option<String> {
-    let mut preferred = None;
-    let mut fallback = None;
-    for affected in &detail.affected {
-        let name_matches = affected
-            .package
-            .as_ref()
-            .is_some_and(|pkg| pkg.name.eq_ignore_ascii_case(package_name));
-        for range in &affected.ranges {
-            for event in &range.events {
-                if let Some(fixed) = &event.fixed
-                    && !fixed.trim().is_empty()
-                {
-                    if name_matches && preferred.is_none() {
-                        preferred = Some(fixed.clone());
-                    } else if fallback.is_none() {
-                        fallback = Some(fixed.clone());
-                    }
-                }
-            }
-        }
-    }
-    preferred.or(fallback)
-}
-
-pub(super) fn extract_osv_severity(detail: &OsvVulnDetail) -> Option<String> {
-    if let Some(db_sev) = detail
-        .database_specific
-        .as_ref()
-        .and_then(|obj| obj.get("severity"))
-        .and_then(serde_json::Value::as_str)
-        .filter(|s| !s.trim().is_empty())
-    {
-        return Some(db_sev.to_ascii_uppercase());
-    }
-    detail.severity.first().map(|entry| {
-        if entry.kind.is_empty() {
-            entry.score.clone()
-        } else {
-            format!("{}:{}", entry.kind, entry.score)
-        }
-    })
 }
 
 // Live GitHub Advisory Database (GHSA) client.

@@ -56,7 +56,7 @@ use sha2::{Digest, Sha256};
 
 use crate::registry::repo;
 use crate::registry::transport::join_cache_url;
-use crate::registry::transport::{RegistryRead, RegistryTransport};
+use crate::registry::transport::RegistryTransport;
 
 /// Upper bound on objects fetched in a single sync, a backstop against a
 /// malicious or broken origin advertising an unbounded graph. Real registries

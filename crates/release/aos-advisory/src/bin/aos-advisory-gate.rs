@@ -8,7 +8,9 @@ use anyhow::{Context as _, Result};
 use aos_cli_ui::output::Printer;
 use clap::{Parser, Subcommand};
 
-use aos_advisory::advisory::disposition::{generate_disposition, verify_disposition_files};
+use aos_advisory::advisory::disposition::{
+    DispositionRequest, generate_disposition, verify_disposition_files,
+};
 use aos_advisory::advisory::inventory::refresh_native_inventory;
 use aos_advisory::advisory::snapshot::refresh_snapshot;
 use aos_advisory::advisory::{
@@ -322,18 +324,18 @@ async fn run(cli: &Cli, printer: &Printer) -> Result<bool> {
             let live_config = live.then(|| {
                 LiveQueryConfig::new(osv_url.as_deref(), *ghsa, ghsa_url.as_deref(), token_env)
             });
-            let report = generate_disposition(
-                &repo,
-                plan,
-                sbom,
-                output,
-                date,
-                &reviewed_at,
-                authority,
-                osv_report.as_deref(),
-                live_config.as_ref(),
-                *allow_unresolved,
-            )
+            let report = generate_disposition(&DispositionRequest {
+                repo: &repo,
+                plan_path: plan,
+                sbom_path: sbom,
+                output_path: output,
+                today: date,
+                reviewed_at: &reviewed_at,
+                authority_id: authority,
+                osv_report_path: osv_report.as_deref(),
+                live_config: live_config.as_ref(),
+                allow_unresolved: *allow_unresolved,
+            })
             .await?;
             if cli.json {
                 printer.json_value(&AdvisoryJsonEnvelope {

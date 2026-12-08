@@ -16,8 +16,8 @@ use crate::cli::{ApmRegistryCommand, AttestCommand, ImageCommand, PackageCommand
 use crate::runtime_config::{apply_runtime_worktree, run_runtime_config_command};
 use crate::{
     cancellation, clean, container_environment, container_runtime, credential, deployment, deps,
-    desired, documentation, hold, install, native_deployment, profile, query, remove, rollback,
-    runtime_boundary, source, sysroot_lock, update, upgrade,
+    desired, hold, install, native_deployment, profile, query, remove, rollback, runtime_boundary,
+    source, sysroot_lock, update, upgrade,
 };
 
 /// Validates transition flags before loading package-manager state.
@@ -211,34 +211,15 @@ pub async fn run(
         }
     }
 
-    // Documentation reads retained installed objects or the public Hub API and
-    // needs neither mutable registry checkout state nor a writable profile.
-    if let PackageCommand::Docs { command } = command {
-        return documentation::run(command, printer).await;
-    }
-    if let PackageCommand::Options { command } = command {
-        return documentation::run_options(command, printer).await;
-    }
-    if let PackageCommand::Schema {
-        package,
-        hub,
-        registry,
-        version,
-        platform,
-        token,
-        system,
-    } = command
-    {
-        return documentation::run_schema(
-            package,
-            hub.as_deref(),
-            registry.as_deref(),
-            version.as_deref(),
-            platform.as_deref(),
-            token.as_deref(),
-            *system,
-        )
-        .await;
+    // Documentation commands are owned by `aos-package-docs-lsp` so this crate
+    // stays free of Hub API/client dependencies.
+    if matches!(
+        command,
+        PackageCommand::Docs { .. }
+            | PackageCommand::Options { .. }
+            | PackageCommand::Schema { .. }
+    ) {
+        bail!("documentation commands must be dispatched through aos-package-docs-lsp");
     }
 
     validate_system_transition_options(command)?;

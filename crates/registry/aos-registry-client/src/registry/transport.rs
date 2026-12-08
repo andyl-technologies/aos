@@ -1,10 +1,10 @@
 //! Shared registry byte transport and publication storage adapters.
 //!
-//! [`RegistryRead`] exposes the static origin's relative object namespace.
-//! [`RegistryTransport`] supplies that interface with the existing `aos-transfer`
-//! transfer engine, including local paths and `file://` origins. Git object
-//! verification and channel trust remain in their respective registry modules.
-//! publication storage adapters live in `aos-registry-authoring`.
+//! [`RegistryTransport`] reads objects in a static origin's normalized relative
+//! namespace using the existing `aos-transfer` transfer engine, including local
+//! paths and `file://` origins. Git object verification and channel trust remain
+//! in their respective registry modules; publication storage adapters live in
+//! `aos-registry-authoring`.
 
 use std::path::Path;
 use std::sync::Arc;
@@ -13,7 +13,6 @@ use anyhow::{Context, Result, bail};
 use aos_transfer::progress::TransferProgress;
 use aos_transfer::{TransferEngine, TransferEngineConfig, TransferRequest};
 use aos_transfer::{TransferEvent, TransferObserver};
-use async_trait::async_trait;
 
 /// Selects the static object reader for HTTP and exported local Git surfaces.
 ///
@@ -40,31 +39,6 @@ pub fn uses_static_git_reader(origin: &str) -> bool {
     };
 
     !path.join("config").exists() && path.join("info/refs").is_file()
-}
-
-/// Reads objects in a registry origin's normalized relative namespace.
-#[async_trait]
-pub trait RegistryRead: Send + Sync {
-    /// Reads an optional object, refusing bodies above `max_bytes`.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error for invalid paths, failed transfers, or oversized data.
-    async fn read_optional(&self, relative: &str, max_bytes: u64) -> Result<Option<Vec<u8>>>;
-
-    /// Streams an optional object into an atomically replaced destination.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error for invalid paths, failed transfers, oversized data, or
-    /// local I/O errors.
-    async fn download_optional(
-        &self,
-        relative: &str,
-        destination: &Path,
-        max_bytes: u64,
-        progress: Option<&TransferProgress>,
-    ) -> Result<bool>;
 }
 
 /// Shares the existing transfer engine across registry object reads.
@@ -168,11 +142,14 @@ impl RegistryTransport {
             .extend(relative.split('/'));
         Ok(url.to_string())
     }
-}
 
-#[async_trait]
-impl RegistryRead for RegistryTransport {
-    async fn read_optional(&self, relative: &str, max_bytes: u64) -> Result<Option<Vec<u8>>> {
+    /// Reads an optional object in the origin's normalized relative namespace,
+    /// refusing bodies above `max_bytes`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for invalid paths, failed transfers, or oversized data.
+    pub async fn read_optional(&self, relative: &str, max_bytes: u64) -> Result<Option<Vec<u8>>> {
         let url = self.object_url(relative)?;
         let mut request = TransferRequest::get(&url);
         request.maximum_bytes = Some(max_bytes);
@@ -187,7 +164,14 @@ impl RegistryRead for RegistryTransport {
         Ok(Some(bytes))
     }
 
-    async fn download_optional(
+    /// Streams an optional object into an atomically replaced destination,
+    /// returning `false` when the object is absent.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for invalid paths, failed transfers, oversized data, or
+    /// local I/O errors.
+    pub async fn download_optional(
         &self,
         relative: &str,
         destination: &Path,

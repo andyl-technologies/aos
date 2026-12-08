@@ -7,7 +7,7 @@
 //! `aos_registry_client::registry::tuf`, and `crate::registry::nixcache`.
 
 use crate::CacheUploadAuthArgs;
-use crate::registry::membership::{CacheMembership, HeadMembership};
+use crate::registry::membership::HeadMembership;
 use crate::registry::{keys, nixcache, objectstore, tuf};
 use crate::registry_ops::channels::{
     channel_advance_dir, channel_init_dir, select_partitions_for_advance,

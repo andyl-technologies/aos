@@ -9,8 +9,10 @@ use aos_module_docs::runtime::RuntimeDocument;
 use serde_json::json;
 use sha2::{Digest, Sha256};
 
-use crate::profile::{Profile, meta};
-use crate::{DocumentationCacheCommand, DocumentationCommand, DocumentationOutput, OptionsCommand};
+use aos_package_manager::profile::{Profile, meta};
+use aos_package_manager::{
+    DocumentationCacheCommand, DocumentationCommand, DocumentationOutput, OptionsCommand,
+};
 
 struct InstalledReference {
     name: String,

@@ -100,10 +100,9 @@ struct PlannedUpgrade {
     resolved: Vec<ResolvedDownload>,
 }
 
-#[allow(clippy::large_enum_variant)]
 enum UpgradePlanOutcome {
     EarlyReturn,
-    Ready(PlannedUpgrade),
+    Ready(Box<PlannedUpgrade>),
 }
 
 struct AcquiredUpgrade {
@@ -150,7 +149,7 @@ pub async fn run(
 
     let mut plan = match plan_upgrade(&request, printer).await? {
         UpgradePlanOutcome::EarlyReturn => return Ok(()),
-        UpgradePlanOutcome::Ready(plan) => plan,
+        UpgradePlanOutcome::Ready(plan) => *plan,
     };
 
     let acquired = acquire_upgrade(&request, &mut plan, printer).await?;
@@ -424,7 +423,7 @@ async fn plan_upgrade(
         crate::confirm::confirm()?;
     }
 
-    Ok(UpgradePlanOutcome::Ready(PlannedUpgrade {
+    Ok(UpgradePlanOutcome::Ready(Box::new(PlannedUpgrade {
         inspect_profile,
         _profile_guard: profile_guard,
         installed,
@@ -440,7 +439,7 @@ async fn plan_upgrade(
         temporary_roots,
         trust_roots: trust_roots_owned,
         resolved,
-    }))
+    })))
 }
 
 type ResolvedUpgradeClosures = (

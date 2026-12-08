@@ -32,25 +32,26 @@ pub(super) async fn identity_provider(
             )
             .await
         }
-        HubIdentityProviderCmd::Set { command } => match command {
-            HubIdentityProviderSetCmd::Plan {
-                request,
-                org,
-                issuer,
-                authorization_endpoint,
-                token_endpoint,
-                jwks_uri,
-                client_id,
-                client_secret,
-                clear_client_secret,
-                scopes,
-                groups_claim,
-                role_map_json,
-                allow_jit,
-                enforce_sso,
-                default_role,
-                if_version,
-            } => {
+        HubIdentityProviderCmd::Set { command } => match command.as_ref() {
+            HubIdentityProviderSetCmd::Plan(args) => {
+                let crate::cli::HubIdentityProviderSetPlanArgs {
+                    request,
+                    org,
+                    issuer,
+                    authorization_endpoint,
+                    token_endpoint,
+                    jwks_uri,
+                    client_id,
+                    client_secret,
+                    clear_client_secret,
+                    scopes,
+                    groups_claim,
+                    role_map_json,
+                    allow_jit,
+                    enforce_sso,
+                    default_role,
+                    if_version,
+                } = args.as_ref();
                 let client =
                     hub_client(&request.access.hub, request.access.token.as_deref()).await?;
                 let mutation = retained_plan_mutation(&request.idempotency_key, Some(if_version));

@@ -79,6 +79,7 @@ aos-hub-api = { workspace = true }
 aos-nix-docs = { workspace = true }
 aos-module-docs = { workspace = true }
 aos-image-rollout = { workspace = true }
+aos-package-docs-lsp = { workspace = true }
 aos-package-manager = { workspace = true }
 aos-registry-format = { workspace = true }
 aos-package-maintenance = { workspace = true }
