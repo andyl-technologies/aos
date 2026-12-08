@@ -409,8 +409,6 @@ pub(super) async fn registry(printer: &Printer, command: &HubRegistryCmd) -> Res
                 }
             },
         },
-        HubRegistryCmd::Container { command } => {
-            crate::commands::hub_container::run(printer, command).await
-        }
+        HubRegistryCmd::Container { command } => super::container::run(printer, command).await,
     }
 }
