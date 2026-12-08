@@ -555,8 +555,7 @@ async fn r2_get_range_observed(
     use wasm_bindgen::{JsCast, JsValue};
     use wasm_bindgen_futures::JsFuture;
 
-    const MAX_SAFE_INTEGER: u64 = (1_u64 << 53) - 1;
-    if offset > MAX_SAFE_INTEGER || length > MAX_SAFE_INTEGER {
+    if offset > aos_core::json::MAX_EXACT_INTEGER || length > aos_core::json::MAX_EXACT_INTEGER {
         return Err(aos_hub_service::placement_read::terminal_read_error(
             format!("R2 range for {key} exceeds JavaScript's exact integer range"),
         ));

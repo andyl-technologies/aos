@@ -622,19 +622,11 @@ fn render_nix_cache_info(want_mass_query: bool, priority: i64) -> String {
 /// malformed, multi-range, or suffix (`bytes=-N`) header — the caller then
 /// serves the whole object.
 pub fn parse_byte_range(header: Option<&str>) -> Option<(u64, u64)> {
-    let spec = header?.trim().strip_prefix("bytes=")?;
-    if spec.contains(',') {
-        return None;
+    match aos_hub_model::delivery_http::SingleByteRange::parse(header?).ok()? {
+        aos_hub_model::delivery_http::SingleByteRange::Closed { start, end } => Some((start, end)),
+        aos_hub_model::delivery_http::SingleByteRange::From { start } => Some((start, u64::MAX)),
+        aos_hub_model::delivery_http::SingleByteRange::Suffix { .. } => None,
     }
-    let (start, end) = spec.split_once('-')?;
-    let start: u64 = start.trim().parse().ok()?;
-    let end = end.trim();
-    let end: u64 = if end.is_empty() {
-        u64::MAX
-    } else {
-        end.parse().ok()?
-    };
-    (start <= end).then_some((start, end))
 }
 
 /// Wraps one placement body with an exact signed byte-count contract.

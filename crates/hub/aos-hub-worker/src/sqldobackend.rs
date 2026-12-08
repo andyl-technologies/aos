@@ -54,7 +54,7 @@ use aos_hub_db::dialect::Dialect;
 use aos_hub_db::value::Row;
 use aos_hub_db::value::Value;
 
-const JS_SAFE_INTEGER_MAX: i64 = 9_007_199_254_740_991;
+const JS_SAFE_INTEGER_MAX: i64 = aos_core::json::MAX_EXACT_INTEGER as i64;
 
 /// A [`Backend`] over a Durable Object's local SQLite ([`SqlStorage`]).
 ///

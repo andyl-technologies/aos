@@ -135,12 +135,13 @@ fn sha256_sri(hash: &str) -> Result<String> {
 }
 
 /// Renders a Rust string as a quoted Nix string literal.
+///
+/// Any embedded NUL bytes (which Nix string literals cannot represent) are
+/// stripped before escaping.
+#[must_use]
 pub fn nix_string(value: &str) -> String {
-    format!(
-        "\"{}\"",
-        value
-            .replace('\\', "\\\\")
-            .replace('"', "\\\"")
-            .replace("${", "\\${")
-    )
+    aos_core::text::escape_nix_string(value).unwrap_or_else(|_| {
+        let stripped = value.replace('\0', "");
+        aos_core::text::escape_nix_string(&stripped).unwrap_or_else(|_| "\"\"".to_string())
+    })
 }

@@ -1123,10 +1123,7 @@ fn oid_from_loose_path(path: &str) -> Option<Oid> {
 
 /// Current Unix time in seconds.
 fn unix_now() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0)
+    aos_hub_model::clock::now_unix_secs()
 }
 
 #[cfg(test)]

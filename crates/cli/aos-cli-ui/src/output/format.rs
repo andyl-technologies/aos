@@ -2,31 +2,8 @@
 
 use console::{Style, measure_text_width};
 
-/// Formats a byte count using binary IEC units (`B`, `KiB`, `MiB`, `GiB`, `TiB`).
-#[must_use]
-pub fn format_size(bytes: u64) -> String {
-    format_bytes(bytes)
-}
-
-pub(super) fn format_bytes(bytes: u64) -> String {
-    const UNITS: &[&str] = &["B", "KiB", "MiB", "GiB", "TiB"];
-    if bytes < 1024 {
-        return format!("{bytes} B");
-    }
-
-    let mut divisor: u128 = 1024;
-    let mut unit = 1;
-    let bytes128 = u128::from(bytes);
-    while unit + 1 < UNITS.len() && bytes128 >= divisor * 1024 {
-        divisor *= 1024;
-        unit += 1;
-    }
-
-    let scaled_tenths = (bytes128 * 10 + divisor / 2) / divisor;
-    let whole = scaled_tenths / 10;
-    let tenths = scaled_tenths % 10;
-    format!("{whole}.{tenths} {}", UNITS[unit])
-}
+pub use aos_core::fmt::format_bytes_iec as format_size;
+pub(super) use aos_core::fmt::format_bytes_iec as format_bytes;
 
 pub(super) fn format_table(
     headers: &[&str],

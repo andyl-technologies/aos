@@ -376,45 +376,57 @@ pub fn sanitize_summary(raw: &str) -> String {
     }
 }
 
-/// Parses an ISO-8601 / RFC 3339 UTC timestamp (`YYYY-MM-DDTHH:MM:SS(.frac)?Z`) into a [`Timestamp`].
+/// Parses an RFC 3339 timestamp (`YYYY-MM-DDTHH:MM:SS(.frac)?(Z|±HH:MM)`) into
+/// a UTC [`Timestamp`].
+///
+/// Numeric timezone offsets (`+HH:MM` / `-HH:MM`) are validated and converted
+/// to UTC; missing or malformed timezone specifiers and pre-epoch timestamps
+/// are rejected.
 #[must_use]
 pub fn parse_rfc3339_timestamp(raw: &str) -> Option<Timestamp> {
     let trimmed = raw.trim();
-    let core = trimmed
-        .strip_suffix('Z')
-        .or_else(|| trimmed.strip_suffix('z'))
-        .unwrap_or(trimmed);
-    let (date_part, time_part) = core.split_once('T').or_else(|| core.split_once('t'))?;
-    let time_no_frac = time_part.split('.').next()?;
-    let time_no_tz = time_no_frac.split(['+', '-']).next()?;
-
-    let mut date_iter = date_part.split('-');
-    let year: i64 = date_iter.next()?.parse().ok()?;
-    let month: u32 = date_iter.next()?.parse().ok()?;
-    let day: u32 = date_iter.next()?.parse().ok()?;
-    if date_iter.next().is_some() || !(1970..=9999).contains(&year) || !(1..=12).contains(&month) {
-        return None;
-    }
-    let max_day = aos_core::time::days_in_month(year, month);
-    if day == 0 || day > max_day {
+    let bytes = trimmed.as_bytes();
+    if bytes.len() < 20 || (bytes[10] != b'T' && bytes[10] != b't') {
         return None;
     }
 
-    let mut time_iter = time_no_tz.split(':');
-    let hour: u64 = time_iter.next()?.parse().ok()?;
-    let minute: u64 = time_iter.next()?.parse().ok()?;
-    let second: u64 = time_iter.next()?.parse().ok()?;
-    if time_iter.next().is_some() || hour >= 24 || minute >= 60 || second >= 60 {
+    let (body, offset_secs) = if matches!(bytes[bytes.len() - 1], b'Z' | b'z') {
+        (&trimmed[..trimmed.len() - 1], 0_i64)
+    } else if bytes.len() >= 25 {
+        let tz_start = bytes.len() - 6;
+        let tz = &bytes[tz_start..];
+        let sign: i64 = match tz[0] {
+            b'+' => 1,
+            b'-' => -1,
+            _ => return None,
+        };
+        if tz[3] != b':'
+            || !tz[1].is_ascii_digit()
+            || !tz[2].is_ascii_digit()
+            || !tz[4].is_ascii_digit()
+            || !tz[5].is_ascii_digit()
+        {
+            return None;
+        }
+        let tz_hour = i64::from((tz[1] - b'0') * 10 + (tz[2] - b'0'));
+        let tz_minute = i64::from((tz[4] - b'0') * 10 + (tz[5] - b'0'));
+        if tz_hour >= 24 || tz_minute >= 60 {
+            return None;
+        }
+        (&trimmed[..tz_start], sign * (tz_hour * 3_600 + tz_minute * 60))
+    } else {
         return None;
-    }
+    };
 
-    let days = u64::try_from(aos_core::time::days_from_civil(year, month, day)).ok()?;
-    let total = days
-        .checked_mul(86_400)?
-        .checked_add(hour * 3_600)?
-        .checked_add(minute * 60)?
-        .checked_add(second)?;
-    Timestamp::from_unix_seconds(total).ok()
+    let mut normalized = String::with_capacity(body.len() + 1);
+    normalized.push_str(&body[..10]);
+    normalized.push('T');
+    normalized.push_str(&body[11..]);
+    normalized.push('Z');
+
+    let local_secs = i64::try_from(aos_core::time::parse_rfc3339_utc_secs(&normalized).ok()?).ok()?;
+    let utc_secs = u64::try_from(local_secs.checked_sub(offset_secs)?).ok()?;
+    Timestamp::from_unix_seconds(utc_secs).ok()
 }
 
 /// Parses a decimal CVSS score string or JSON number into integer tenths (0..=100) without floats.
@@ -817,5 +829,49 @@ mod tests {
         assert_eq!(go_candidates[0].version, "1.24.2");
         assert!(!go_candidates[0].prerelease);
         assert!(go_candidates[1].prerelease);
+    }
+
+    #[test]
+    fn rfc3339_timestamp_applies_timezone_offsets_and_rejects_malformed() {
+        let base = parse_rfc3339_timestamp("2026-03-15T12:00:00Z").expect("utc");
+        assert_eq!(
+            parse_rfc3339_timestamp("2026-03-15T12:00:00.987Z"),
+            Some(base)
+        );
+        assert_eq!(
+            parse_rfc3339_timestamp("2026-03-15t12:00:00z"),
+            Some(base)
+        );
+        assert_eq!(
+            parse_rfc3339_timestamp("2026-03-15T17:30:00+05:30"),
+            Some(base)
+        );
+        assert_eq!(
+            parse_rfc3339_timestamp("2026-03-15T17:30:00.250+05:30"),
+            Some(base)
+        );
+        assert_eq!(
+            parse_rfc3339_timestamp("2026-03-15T08:00:00-04:00"),
+            Some(base)
+        );
+        assert_eq!(
+            parse_rfc3339_timestamp("2026-03-15T12:00:00+00:00"),
+            Some(base)
+        );
+
+        for invalid in [
+            "2026-03-15T12:00:00",
+            "2026-03-15T12:00:00+24:00",
+            "2026-03-15T12:00:00+05:60",
+            "2026-03-15T12:00:00+5:30",
+            "1970-01-01T01:00:00+02:00",
+            "2026-03-15T12:00:00.Z",
+        ] {
+            assert_eq!(
+                parse_rfc3339_timestamp(invalid),
+                None,
+                "expected {invalid:?} to be rejected"
+            );
+        }
     }
 }

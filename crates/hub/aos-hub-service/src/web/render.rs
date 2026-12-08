@@ -204,16 +204,6 @@ fn non_empty(s: &str) -> Option<String> {
     (!s.is_empty()).then(|| s.to_owned())
 }
 
-/// Truncate a string to at most `n` characters on a char boundary.
-///
-/// Object ids are ASCII hex in practice, but stored data could carry a hostile
-/// or corrupt non-ASCII oid; a byte slice such as `&s[..12]` would then panic
-/// mid-codepoint and 500 the page. Taking `n` *chars* is panic-free for any
-/// input.
-fn truncate_chars(text: &str, n: usize) -> String {
-    text.chars().take(n).collect()
-}
-
 /// Whether an href is safe to emit as a link target.
 ///
 /// Only `http`/`https` URLs become links; anything else (`javascript:`,
@@ -227,37 +217,13 @@ fn is_safe_href(url: &str) -> bool {
 /// Escape text for HTML element and attribute contexts.
 #[must_use]
 pub fn escape(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    for ch in text.chars() {
-        match ch {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '"' => out.push_str("&quot;"),
-            '\'' => out.push_str("&#39;"),
-            other => out.push(other),
-        }
-    }
-    out
+    aos_core::text::escape_html(text)
 }
 
 /// Format a byte count for humans (binary units, one decimal).
 #[must_use]
 pub fn human_size(bytes: u64) -> String {
-    const UNITS: [&str; 5] = ["B", "KiB", "MiB", "GiB", "TiB"];
-    let mut divisor = 1_u128;
-    let mut unit = 0;
-    let bytes_u128 = u128::from(bytes);
-    while unit + 1 < UNITS.len() && bytes_u128 >= divisor * 1024 {
-        divisor *= 1024;
-        unit += 1;
-    }
-    if unit == 0 {
-        format!("{bytes} B")
-    } else {
-        let tenths = (bytes_u128 * 10 + divisor / 2) / divisor;
-        format!("{}.{} {}", tenths / 10, tenths % 10, UNITS[unit])
-    }
+    aos_core::fmt::format_bytes_iec(bytes)
 }
 
 /// The ssh-keygen-style SHA-256 fingerprint of a base64 key blob.
@@ -402,7 +368,7 @@ pub fn page(
 ) -> String {
     let mut statline = String::new();
     if let Some(commit) = &index.last_indexed_commit {
-        let _ = write!(statline, "surface {}", escape(&truncate_chars(commit, 12)));
+        let _ = write!(statline, "surface {}", escape(aos_core::text::truncate_chars(commit, 12)));
     }
     if let Some(at) = index.indexed_at {
         if !statline.is_empty() {

@@ -123,47 +123,14 @@ impl BandwidthLimiter {
 /// Returns an error if the numeric part does not parse as a number, or
 /// if the resulting value is negative or exceeds `u64::MAX`.
 pub fn parse_bandwidth(s: &str) -> anyhow::Result<u64> {
-    let s = s.trim().to_lowercase();
-    let s = s.strip_suffix("/s").unwrap_or(&s);
+    let trimmed = s.trim();
+    let without_rate = trimmed
+        .strip_suffix("/s")
+        .or_else(|| trimmed.strip_suffix("/S"))
+        .unwrap_or(trimmed);
 
-    let (num_str, multiplier) = if let Some(n) = s.strip_suffix("gb") {
-        (n, 1_000_000_000u64)
-    } else if let Some(n) = s.strip_suffix("mb") {
-        (n, 1_000_000)
-    } else if let Some(n) = s.strip_suffix("kb") {
-        (n, 1_000)
-    } else if let Some(n) = s.strip_suffix("gib") {
-        (n, 1 << 30)
-    } else if let Some(n) = s.strip_suffix("mib") {
-        (n, 1 << 20)
-    } else if let Some(n) = s.strip_suffix("kib") {
-        (n, 1 << 10)
-    } else if let Some(n) = s.strip_suffix('g') {
-        (n, 1_000_000_000)
-    } else if let Some(n) = s.strip_suffix('m') {
-        (n, 1_000_000)
-    } else if let Some(n) = s.strip_suffix('k') {
-        (n, 1_000)
-    } else if let Some(n) = s.strip_suffix('b') {
-        (n, 1)
-    } else {
-        (s, 1)
-    };
-
-    let num: f64 = num_str
-        .trim()
-        .parse::<f64>()
-        .map_err(|_| anyhow::anyhow!("invalid bandwidth value: {num_str}"))?;
-
-    #[allow(clippy::float_arithmetic)]
-    let result = num * multiplier as f64;
-    if result < 0.0 || result > u64::MAX as f64 {
-        anyhow::bail!(
-            "bandwidth value out of range: {num_str}{}",
-            if multiplier > 1 { " (with unit)" } else { "" }
-        );
-    }
-    Ok(result as u64)
+    aos_core::fmt::parse_bytes(without_rate, aos_core::fmt::SizeUnitPolicy::SiAndIec)
+        .map_err(|err| anyhow::anyhow!("invalid bandwidth value '{s}': {err}"))
 }
 
 /// Parses a human-readable size string like `"1MB"` into bytes.

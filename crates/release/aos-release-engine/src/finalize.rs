@@ -22,6 +22,7 @@ use aos_release_format::state::{JournalEntry, ReleaseState, parse_journal};
 use aos_release_format::verify::CapturedFile;
 
 use crate::options::ReleaseFinalizeArgs;
+use crate::read_canonical;
 
 use super::capture;
 use super::sign_share;
@@ -270,12 +271,6 @@ pub(super) async fn run(
         args.output.display()
     ));
     Ok(())
-}
-
-fn read_canonical(path: &Path, label: &str) -> Result<Vec<u8>> {
-    let bytes = capture::control_file(path, label)?;
-    canonical::require_canonical(&bytes, label)?;
-    Ok(bytes)
 }
 
 fn require_manifest_closure(manifest: &ReleaseManifestV1, files: &[CapturedFile]) -> Result<()> {

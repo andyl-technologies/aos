@@ -391,11 +391,7 @@ pub(crate) async fn management_app(
 }
 
 pub(super) fn html_attribute(value: &str) -> String {
-    value
-        .replace('&', "&amp;")
-        .replace('"', "&quot;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
+    aos_core::text::escape_html(value)
 }
 
 pub(super) fn request_has_exact_origin(headers: &HeaderMap, external_url: &str) -> bool {
@@ -684,9 +680,7 @@ async fn reauth_inner(
 }
 
 /// Percent-encode a string for a query component.
-pub(super) fn urlencode(text: &str) -> String {
-    url::form_urlencoded::byte_serialize(text.as_bytes()).collect()
-}
+pub(super) use crate::web::console_render::urlencode;
 
 /// The request header carrying the deployment-resolved client IP.
 ///

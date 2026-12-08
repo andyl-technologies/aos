@@ -45,12 +45,23 @@ mod tuf;
 mod verify;
 pub mod workflow;
 
+use std::path::Path;
+
 use anyhow::Result;
 use aos_cli_ui::output::Printer;
 use aos_nix::NixRunner;
 use aos_release_coordinator::{capture, config, journal, registry_entries, tooling};
+use aos_release_format::canonical;
 
 use crate::options::{ReleaseCommand, ReleaseStepCommand};
+
+/// Reads a bounded control-plane JSON file and verifies that its bytes are
+/// already canonical AOS JSON.
+pub(crate) fn read_canonical(path: &Path, label: &str) -> Result<Vec<u8>> {
+    let bytes = capture::control_file(path, label)?;
+    canonical::require_canonical(&bytes, label)?;
+    Ok(bytes)
+}
 
 /// Returns whether a release command evaluates Nix.
 #[must_use]

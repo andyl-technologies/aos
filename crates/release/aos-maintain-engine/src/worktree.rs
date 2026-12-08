@@ -314,23 +314,7 @@ fn available_branch(
 }
 
 fn slug(value: &str, maximum: usize) -> String {
-    let mut output = String::new();
-    let mut separator = false;
-    for character in value.chars() {
-        if character.is_ascii_alphanumeric() {
-            if separator && !output.is_empty() {
-                output.push('-');
-            }
-            output.push(character.to_ascii_lowercase());
-            separator = false;
-        } else {
-            separator = true;
-        }
-        if output.len() >= maximum {
-            break;
-        }
-    }
-    output.trim_end_matches('-').to_string()
+    aos_core::text::slugify(value, maximum)
 }
 
 fn branch_exists(root: &Path, branch: &str) -> Result<bool> {

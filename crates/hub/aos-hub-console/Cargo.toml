@@ -13,6 +13,7 @@ name = "aos-hub-console"
 path = "src/main.rs"
 
 [dependencies]
+aos-core.workspace = true
 async-lock = "3.4.2"
 aos-hub-ui.workspace = true
 aos-hub-api.workspace = true

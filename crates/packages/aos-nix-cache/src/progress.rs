@@ -4,8 +4,6 @@
 //! [`CacheReporter`] implementation (for example, an adapter over a CLI
 //! printer, structured logger, or [`NoopCacheReporter`] in tests and services).
 
-use std::fmt::Write as _;
-
 /// Handle for tracking completion of a known number of cache items.
 pub trait ItemCounter: Send + Sync {
     /// Advances the counter by `delta` completed items.
@@ -67,27 +65,10 @@ impl CacheReporter for NoopCacheReporter {
 }
 
 /// Formats a byte count into a compact human-readable IEC string (`B`, `KiB`,
-/// `MiB`, `GiB`, `TiB`) using exact integer arithmetic.
+/// `MiB`, `GiB`, `TiB`, `PiB`) using exact integer arithmetic.
 #[must_use]
 pub fn format_bytes(bytes: u64) -> String {
-    const UNITS: [&str; 5] = ["B", "KiB", "MiB", "GiB", "TiB"];
-
-    if bytes < 1024 {
-        return format!("{bytes} B");
-    }
-
-    let mut unit_index = 0usize;
-    let mut scaled_tenths = bytes.saturating_mul(10);
-    while scaled_tenths >= 1024 * 10 && unit_index + 1 < UNITS.len() {
-        scaled_tenths /= 1024;
-        unit_index += 1;
-    }
-
-    let whole = scaled_tenths / 10;
-    let tenths = scaled_tenths % 10;
-    let mut out = String::new();
-    let _ = write!(&mut out, "{whole}.{tenths} {}", UNITS[unit_index]);
-    out
+    aos_core::fmt::format_bytes_iec(bytes)
 }
 
 #[cfg(test)]

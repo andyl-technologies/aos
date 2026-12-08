@@ -7,8 +7,26 @@
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Result, bail};
+use thiserror::Error;
 
 const SECS_PER_DAY: i64 = 86_400;
+
+/// Reports why a UTC timestamp string could not be parsed.
+#[derive(Clone, Debug, Eq, Error, PartialEq)]
+pub enum TimeError {
+    /// The input did not match the expected timestamp grammar.
+    #[error("invalid UTC timestamp format")]
+    InvalidFormat,
+    /// A calendar date or time-of-day field was outside valid bounds.
+    #[error("out-of-range calendar date or time")]
+    OutOfRange,
+    /// The timestamp preceded the Unix epoch (`1970-01-01T00:00:00Z`).
+    #[error("timestamp precedes the Unix epoch")]
+    PreEpoch,
+    /// The computed Unix second count overflowed `u64`.
+    #[error("timestamp overflows u64 seconds")]
+    Overflow,
+}
 
 /// Returns the current Unix time in seconds, or zero if the system clock
 /// precedes the Unix epoch.
@@ -49,6 +67,106 @@ pub fn format_iso8601_utc_signed(epoch_secs: i64) -> String {
     format!("{year:04}-{month:02}-{day:02}T{hours:02}:{minutes:02}:{seconds:02}Z")
 }
 
+/// Formats signed Unix seconds as a human-readable UTC timestamp
+/// (`YYYY-MM-DD HH:MM:SS UTC`), supporting timestamps before the Unix epoch
+/// via Euclidean division.
+#[must_use]
+pub fn format_utc_datetime(epoch_secs: i64) -> String {
+    let days = epoch_secs.div_euclid(SECS_PER_DAY);
+    let time_of_day = epoch_secs.rem_euclid(SECS_PER_DAY) as u32;
+    let hours = time_of_day / 3_600;
+    let minutes = (time_of_day % 3_600) / 60;
+    let seconds = time_of_day % 60;
+    let (year, month, day) = civil_from_days(days);
+    format!("{year:04}-{month:02}-{day:02} {hours:02}:{minutes:02}:{seconds:02} UTC")
+}
+
+/// Formats Unix seconds as an AWS SigV4 basic ISO 8601 UTC timestamp
+/// (`YYYYMMDDTHHMMSSZ`), clamping negative timestamps to the Unix epoch.
+#[must_use]
+pub fn format_amz_date_utc(secs: i64) -> String {
+    let clamped = u64::try_from(secs).unwrap_or(0);
+    let days = clamped / 86_400;
+    let time_of_day = clamped % 86_400;
+    let hours = time_of_day / 3_600;
+    let minutes = (time_of_day % 3_600) / 60;
+    let seconds = time_of_day % 60;
+    let (year, month, day) = civil_from_days_u64(days);
+    format!("{year:04}{month:02}{day:02}T{hours:02}{minutes:02}{seconds:02}Z")
+}
+
+/// Parses an exact AWS SigV4 basic ISO 8601 UTC timestamp (`YYYYMMDDTHHMMSSZ`)
+/// into Unix seconds.
+///
+/// Validates calendar bounds including leap years and rejects pre-1970 dates,
+/// leap seconds, and non-ASCII input.
+///
+/// # Errors
+///
+/// Returns [`TimeError`] when `input` does not match `YYYYMMDDTHHMMSSZ`, falls
+/// outside valid calendar or time bounds, precedes `1970-01-01T00:00:00Z`, or
+/// overflows `u64`.
+pub fn parse_amz_date_utc_secs(input: &str) -> std::result::Result<u64, TimeError> {
+    let bytes = input.as_bytes();
+    if bytes.len() != 16 || bytes[8] != b'T' || bytes[15] != b'Z' {
+        return Err(TimeError::InvalidFormat);
+    }
+
+    let year = parse_ascii_digits_checked(&bytes[0..4])?;
+    let month = parse_ascii_digits_checked(&bytes[4..6])?;
+    let day = parse_ascii_digits_checked(&bytes[6..8])?;
+    let hour = parse_ascii_digits_checked(&bytes[9..11])?;
+    let minute = parse_ascii_digits_checked(&bytes[11..13])?;
+    let second = parse_ascii_digits_checked(&bytes[13..15])?;
+
+    unix_secs_from_parts(year, month, day, hour, minute, second)
+}
+
+/// Parses an RFC 3339 UTC timestamp (`YYYY-MM-DDTHH:MM:SSZ` or
+/// `YYYY-MM-DDTHH:MM:SS.<fraction>Z`) into whole Unix seconds, truncating any
+/// subsecond fractional digits.
+///
+/// Requires an explicit uppercase `Z` UTC suffix and rejects numeric timezone
+/// offsets, empty fractional parts, pre-1970 dates, leap seconds, and
+/// non-ASCII input.
+///
+/// # Errors
+///
+/// Returns [`TimeError`] when `input` does not match RFC 3339 UTC, falls
+/// outside valid calendar or time bounds, precedes `1970-01-01T00:00:00Z`, or
+/// overflows `u64`.
+pub fn parse_rfc3339_utc_secs(input: &str) -> std::result::Result<u64, TimeError> {
+    let bytes = input.as_bytes();
+    if bytes.len() < 20
+        || bytes[4] != b'-'
+        || bytes[7] != b'-'
+        || bytes[10] != b'T'
+        || bytes[13] != b':'
+        || bytes[16] != b':'
+        || bytes[bytes.len() - 1] != b'Z'
+    {
+        return Err(TimeError::InvalidFormat);
+    }
+
+    let fractional = &bytes[19..bytes.len() - 1];
+    if !fractional.is_empty()
+        && (fractional.len() < 2
+            || fractional[0] != b'.'
+            || !fractional[1..].iter().all(u8::is_ascii_digit))
+    {
+        return Err(TimeError::InvalidFormat);
+    }
+
+    let year = parse_ascii_digits_checked(&bytes[0..4])?;
+    let month = parse_ascii_digits_checked(&bytes[5..7])?;
+    let day = parse_ascii_digits_checked(&bytes[8..10])?;
+    let hour = parse_ascii_digits_checked(&bytes[11..13])?;
+    let minute = parse_ascii_digits_checked(&bytes[14..16])?;
+    let second = parse_ascii_digits_checked(&bytes[17..19])?;
+
+    unix_secs_from_parts(year, month, day, hour, minute, second)
+}
+
 /// Parses an exact `YYYY-MM-DDTHH:MM:SSZ` UTC timestamp into Unix seconds.
 ///
 /// Validates calendar bounds including leap years and rejects pre-1970 dates,
@@ -59,48 +177,57 @@ pub fn format_iso8601_utc_signed(epoch_secs: i64) -> String {
 /// Returns an error when `input` does not match `YYYY-MM-DDTHH:MM:SSZ` or
 /// represents an out-of-range calendar date or time.
 pub fn parse_iso8601_utc_secs(input: &str) -> Result<u64> {
-    let bytes = input.as_bytes();
-    if bytes.len() != 20
-        || bytes[4] != b'-'
-        || bytes[7] != b'-'
-        || bytes[10] != b'T'
-        || bytes[13] != b':'
-        || bytes[16] != b':'
-        || bytes[19] != b'Z'
-    {
+    if input.len() != 20 {
         bail!("invalid ISO-8601 UTC timestamp '{input}'");
     }
 
-    let year = parse_ascii_digits(&bytes[0..4], input)?;
-    let month = parse_ascii_digits(&bytes[5..7], input)?;
-    let day = parse_ascii_digits(&bytes[8..10], input)?;
-    let hour = parse_ascii_digits(&bytes[11..13], input)?;
-    let minute = parse_ascii_digits(&bytes[14..16], input)?;
-    let second = parse_ascii_digits(&bytes[17..19], input)?;
-
-    if year < 1970 || !(1..=12).contains(&month) || hour > 23 || minute > 59 || second > 59 {
-        bail!("out-of-range ISO-8601 UTC timestamp '{input}'");
-    }
-    let max_day = u64::from(days_in_month(year as i64, month as u32));
-    if day < 1 || day > max_day {
-        bail!("out-of-range calendar day in ISO-8601 UTC timestamp '{input}'");
-    }
-
-    let days = days_from_civil(year as i64, month as u32, day as u32);
-    let days_u64 = u64::try_from(days)
-        .map_err(|_| anyhow::anyhow!("pre-epoch ISO-8601 UTC timestamp '{input}'"))?;
-    Ok(days_u64 * 86_400 + hour * 3_600 + minute * 60 + second)
+    parse_rfc3339_utc_secs(input).map_err(|err| match err {
+        TimeError::InvalidFormat => anyhow::anyhow!("invalid ISO-8601 UTC timestamp '{input}'"),
+        TimeError::OutOfRange => anyhow::anyhow!("out-of-range ISO-8601 UTC timestamp '{input}'"),
+        TimeError::PreEpoch => anyhow::anyhow!("pre-epoch ISO-8601 UTC timestamp '{input}'"),
+        TimeError::Overflow => anyhow::anyhow!("overflowing ISO-8601 UTC timestamp '{input}'"),
+    })
 }
 
-fn parse_ascii_digits(slice: &[u8], full: &str) -> Result<u64> {
+fn parse_ascii_digits_checked(slice: &[u8]) -> std::result::Result<u64, TimeError> {
     let mut value = 0_u64;
     for &byte in slice {
         if !byte.is_ascii_digit() {
-            bail!("invalid digit in ISO-8601 UTC timestamp '{full}'");
+            return Err(TimeError::InvalidFormat);
         }
         value = value * 10 + u64::from(byte - b'0');
     }
     Ok(value)
+}
+
+fn unix_secs_from_parts(
+    year: u64,
+    month: u64,
+    day: u64,
+    hour: u64,
+    minute: u64,
+    second: u64,
+) -> std::result::Result<u64, TimeError> {
+    if year < 1970 {
+        return Err(TimeError::PreEpoch);
+    }
+    if !(1..=12).contains(&month) || hour > 23 || minute > 59 || second > 59 {
+        return Err(TimeError::OutOfRange);
+    }
+    let year_i64 = i64::try_from(year).map_err(|_| TimeError::Overflow)?;
+    let month_u32 = u32::try_from(month).map_err(|_| TimeError::OutOfRange)?;
+    let day_u32 = u32::try_from(day).map_err(|_| TimeError::OutOfRange)?;
+    let max_day = days_in_month(year_i64, month_u32);
+    if day_u32 < 1 || day_u32 > max_day {
+        return Err(TimeError::OutOfRange);
+    }
+
+    let days = days_from_civil(year_i64, month_u32, day_u32);
+    let days_u64 = u64::try_from(days).map_err(|_| TimeError::PreEpoch)?;
+    days_u64
+        .checked_mul(86_400)
+        .and_then(|secs| secs.checked_add(hour * 3_600 + minute * 60 + second))
+        .ok_or(TimeError::Overflow)
 }
 
 const fn is_leap_year(year: i64) -> bool {
@@ -207,6 +334,56 @@ mod tests {
         ] {
             assert!(
                 parse_iso8601_utc_secs(invalid).is_err(),
+                "expected {invalid:?} to fail"
+            );
+        }
+    }
+
+    #[test]
+    fn amz_date_and_utc_datetime_round_trip() {
+        assert_eq!(format_amz_date_utc(-10), "19700101T000000Z");
+        assert_eq!(format_amz_date_utc(0), "19700101T000000Z");
+        let ts = 1_767_225_600_i64; // 2026-01-01T00:00:00Z
+        assert_eq!(format_amz_date_utc(ts), "20260101T000000Z");
+        assert_eq!(parse_amz_date_utc_secs("20260101T000000Z"), Ok(ts as u64));
+        assert_eq!(format_utc_datetime(ts), "2026-01-01 00:00:00 UTC");
+        assert_eq!(format_utc_datetime(-1), "1969-12-31 23:59:59 UTC");
+
+        for invalid in [
+            "",
+            "2026-01-01T00:00:00Z",
+            "20230229T000000Z",
+            "19691231T235959Z",
+            "20260101T240000Z",
+            "20260101T000000+00:00",
+        ] {
+            assert!(
+                parse_amz_date_utc_secs(invalid).is_err(),
+                "expected {invalid:?} to fail"
+            );
+        }
+    }
+
+    #[test]
+    fn rfc3339_utc_parser_accepts_optional_fraction_and_rejects_offsets() {
+        let ts = 1_767_225_600_u64;
+        assert_eq!(parse_rfc3339_utc_secs("2026-01-01T00:00:00Z"), Ok(ts));
+        assert_eq!(parse_rfc3339_utc_secs("2026-01-01T00:00:00.123Z"), Ok(ts));
+        assert_eq!(
+            parse_rfc3339_utc_secs("2026-01-01T00:00:00.123456789Z"),
+            Ok(ts)
+        );
+
+        for invalid in [
+            "2026-01-01T00:00:00.Z",
+            "2026-01-01T00:00:00.12aZ",
+            "2026-01-01T00:00:00+00:00",
+            "2026-01-01T00:00:00-05:00",
+            "2026-01-01T00:00:00z",
+            "2026-01-01T00:00:00",
+        ] {
+            assert!(
+                parse_rfc3339_utc_secs(invalid).is_err(),
                 "expected {invalid:?} to fail"
             );
         }

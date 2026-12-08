@@ -732,10 +732,7 @@ fn set_private_file_permissions(path: &Path) -> Result<()> {
 }
 
 fn now_secs() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|duration| duration.as_secs() as i64)
-        .unwrap_or(0)
+    i64::try_from(aos_core::time::unix_now_secs()).unwrap_or(i64::MAX)
 }
 
 #[cfg(test)]

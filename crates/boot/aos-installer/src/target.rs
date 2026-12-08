@@ -139,21 +139,8 @@ pub fn require_secondary_devices(plan: &CanonicalProvisioningPlan) -> Result<()>
 ///
 /// Returns an error for an empty, malformed, or overflowing size.
 pub fn parse_size(value: &str) -> Result<u64> {
-    let digits = value.bytes().take_while(u8::is_ascii_digit).count();
-    ensure!(digits > 0, "'{value}' does not start with a byte count");
-    let (number, suffix) = value.split_at(digits);
-    let number = number.parse::<u64>()?;
-    let multiplier: u64 = match suffix {
-        "" | "B" => 1,
-        "K" => 1 << 10,
-        "M" => 1 << 20,
-        "G" => 1 << 30,
-        "T" => 1 << 40,
-        _ => bail!("'{value}' has an unsupported size suffix"),
-    };
-    number
-        .checked_mul(multiplier)
-        .with_context(|| format!("'{value}' overflows a byte count"))
+    aos_core::fmt::parse_bytes(value, aos_core::fmt::SizeUnitPolicy::SystemdBinary)
+        .with_context(|| format!("invalid size '{value}'"))
 }
 
 fn partition_labels(disk: &Path) -> Result<Vec<String>> {

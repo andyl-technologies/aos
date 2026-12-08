@@ -30,7 +30,7 @@ pub(super) fn run(args: &ReleaseComposeSurfaceArgs, printer: &Printer) -> Result
             args.output.display()
         );
     }
-    let plan_bytes = read_canonical_bytes(&args.plan, "release plan")?;
+    let plan_bytes = crate::read_canonical(&args.plan, "release plan")?;
     let plan: ReleasePlan = canonical::from_slice(&plan_bytes, "release plan")?;
     plan.validate()?;
     let destination = plan.destination(&args.to)?;
@@ -135,7 +135,7 @@ pub(super) fn run(args: &ReleaseComposeSurfaceArgs, printer: &Printer) -> Result
     match (authorized_record, args.release_record.as_deref()) {
         (None, None) => {}
         (Some(entry), Some(path)) => {
-            let bytes = read_canonical_bytes(path, "release record")?;
+            let bytes = crate::read_canonical(path, "release record")?;
             if Sha256Digest::of_bytes(&bytes) != entry.digest
                 || bytes.len() as u64 != entry.length
                 || entry.path
@@ -205,17 +205,11 @@ pub(super) fn run(args: &ReleaseComposeSurfaceArgs, printer: &Printer) -> Result
     Ok(())
 }
 
-fn read_canonical_bytes(path: &Path, label: &str) -> Result<Vec<u8>> {
-    let bytes = capture::control_file(path, label)?;
-    canonical::require_canonical(&bytes, label)?;
-    Ok(bytes)
-}
-
 fn read_envelope<T>(path: &Path, label: &str) -> Result<(TufEnvelopeV1<T>, Vec<u8>)>
 where
     T: serde::de::DeserializeOwned,
 {
-    let bytes = read_canonical_bytes(path, label)?;
+    let bytes = crate::read_canonical(path, label)?;
     let envelope = canonical::from_slice(&bytes, label)?;
     Ok((envelope, bytes))
 }

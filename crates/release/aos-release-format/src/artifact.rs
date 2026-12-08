@@ -18,7 +18,7 @@ use crate::digest::Sha256Digest;
 use crate::platform::Platform;
 
 /// Maximum exact file size representable by the integer-only I-JSON contract.
-pub const MAX_ARTIFACT_SIZE: u64 = 9_007_199_254_740_991;
+pub const MAX_ARTIFACT_SIZE: u64 = aos_core::json::MAX_EXACT_INTEGER;
 
 /// A normalized relative path beneath a captured release bundle.
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]

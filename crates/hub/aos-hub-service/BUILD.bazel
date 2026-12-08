@@ -72,7 +72,6 @@ COMMON_DEPS = [
     "futures-util",
     "hex",
     "hmac",
-    "humantime",
     "jwt-rustcrypto",
     "md-5",
     "p256",
