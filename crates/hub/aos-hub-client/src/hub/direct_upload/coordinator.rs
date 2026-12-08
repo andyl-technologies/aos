@@ -7,6 +7,7 @@
 
 mod background;
 mod barrier;
+mod inline;
 mod metadata;
 mod staging;
 
@@ -22,6 +23,8 @@ use aos_transfer::direct_upload::{
 use sha2::{Digest as _, Sha256};
 
 use super::{super::HubClient, DirectHubControl};
+
+pub use inline::{DirectInlineFile, DirectInlineOutcome};
 
 /// One original admitted descriptor to stage under its canonical logical owner.
 #[derive(Debug)]
@@ -44,6 +47,7 @@ pub struct DirectUploadCoordinator {
     started: std::time::Instant,
     stage_millis: std::sync::atomic::AtomicU64,
     barrier_millis: std::sync::atomic::AtomicU64,
+    inline_committed: std::sync::atomic::AtomicU64,
     background: background::BackgroundCompletion,
 }
 
@@ -138,6 +142,7 @@ impl DirectUploadCoordinator {
             started: std::time::Instant::now(),
             stage_millis: std::sync::atomic::AtomicU64::new(0),
             barrier_millis: std::sync::atomic::AtomicU64::new(0),
+            inline_committed: std::sync::atomic::AtomicU64::new(0),
             background: background::BackgroundCompletion::default(),
         })
     }
@@ -148,13 +153,16 @@ impl DirectUploadCoordinator {
     /// prove effects, byte confinement and throughput for the actual workload.
     pub fn diagnostic_summary(&self) -> String {
         use std::sync::atomic::Ordering;
+        let summary = self.metrics.snapshot();
         format!(
-            "{} wall_ms={} stage_ms={} barrier_ms={} background_commits={}",
-            self.metrics.snapshot(),
+            "{} wall_ms={} stage_ms={} barrier_ms={} background_commits={} inline={} inline_committed={}",
+            summary,
             self.started.elapsed().as_millis(),
             self.stage_millis.load(Ordering::Relaxed),
             self.barrier_millis.load(Ordering::Relaxed),
-            self.background.commits()
+            self.background.commits(),
+            summary.control_attempts(aos_transfer::direct_upload::DirectControlKind::Inline),
+            self.inline_committed.load(Ordering::Relaxed)
         )
     }
 
@@ -298,13 +306,8 @@ impl DirectUploadCoordinator {
         let mut batches = self.pack_batches(multipart, staging::Lane::Serial)?;
         batches.extend(self.pack_batches(single_part, staging::Lane::Parallel)?);
 
-        staging::run_lanes(batches, parallelism, |mut wave| async move {
-            let discovery = self.control.snapshot().await?;
-            for object in &mut wave {
-                object.discovery = discovery.clone();
-            }
-            let statuses =
-                upload_direct_batch(&self.control, &self.store, &self.provider, wave).await?;
+        staging::run_lanes(batches, parallelism, |wave| async move {
+            let statuses = self.stage_batch(wave).await?;
             if statuses.iter().any(|status| {
                 !matches!(
                     status.state,
@@ -320,6 +323,40 @@ impl DirectUploadCoordinator {
             Ok(())
         })
         .await
+    }
+
+    /// Stages one packed batch, resuming it in place after unanswered controls.
+    ///
+    /// The engine already replays one unanswered control a few times. When a
+    /// longer outage still leaves a control unanswered, the same originals are
+    /// staged again from the journal: Begin replays its exact operation, a
+    /// status wave re-reads the authoritative session state, and only parts
+    /// the server has not observed are granted again. This is the resume a
+    /// restarted process performs, without abandoning the publication.
+    ///
+    /// # Errors
+    /// Returns the engine's error, including `ControlUnavailable` once the
+    /// bounded replays are spent.
+    async fn stage_batch(
+        &self,
+        wave: Vec<DirectUploadObject>,
+    ) -> Result<Vec<DirectSessionStatus>, DirectClientError> {
+        let mut replays = 0;
+        loop {
+            let discovery = self.control.snapshot().await?;
+            let mut objects = wave.clone();
+            for object in &mut objects {
+                object.discovery = discovery.clone();
+            }
+
+            match upload_direct_batch(&self.control, &self.store, &self.provider, objects).await {
+                Err(DirectClientError::ControlUnavailable) if replays < MAX_BATCH_REPLAYS => {
+                    replays += 1;
+                    tokio::time::sleep(batch_replay_delay(replays)).await;
+                }
+                result => return result,
+            }
+        }
     }
 
     /// Packs objects in order into batches within the advertised item and
@@ -468,6 +505,24 @@ fn retry_delay(attempt: u32) -> Duration {
         .min(RETRY_MAXIMUM_DELAY)
 }
 
+/// Whole-batch resumes after the engine's own control replays are spent.
+const MAX_BATCH_REPLAYS: u32 = 3;
+
+/// Returns the pause before whole-batch resume `replay`, counting from 1.
+///
+/// These follow an outage that already outlasted the engine's control
+/// replays, so they start at one second and double to four.
+fn batch_replay_delay(replay: u32) -> Duration {
+    Duration::from_secs(1)
+        .saturating_mul(1u32 << replay.saturating_sub(1).min(16))
+        .min(Duration::from_secs(4))
+}
+
+/// Sends one retained Complete page, replaying it while only unavailable.
+///
+/// A reply whose refusals include `BlockedUnknown` returns as is, so the
+/// caller keeps every other original of the page progressing; denied and
+/// malformed refusals stay fatal for the page.
 async fn execute_retry(
     control: &impl DirectUploadControl,
     request: &DirectUploadRequest,
@@ -500,28 +555,32 @@ async fn execute_retry(
         if response
             .errors
             .iter()
-            .all(|error| error.code == DirectItemErrorCode::Unavailable)
+            .any(|error| error.code == DirectItemErrorCode::Denied)
         {
-            if attempt < 2 {
-                continue;
-            }
-            return Err(DirectClientError::ControlUnavailable);
+            return Err(DirectClientError::Denied);
         }
+        if !response.errors.iter().all(|error| {
+            matches!(
+                error.code,
+                DirectItemErrorCode::Unavailable | DirectItemErrorCode::BlockedUnknown
+            )
+        }) {
+            return Err(DirectClientError::Invalid);
+        }
+        // An unknown effect cannot settle within milliseconds, and the same
+        // reply may already commit its neighbors. Return it for per-original
+        // handling instead of replaying the whole page at once.
         if response
             .errors
             .iter()
             .any(|error| error.code == DirectItemErrorCode::BlockedUnknown)
         {
-            return Err(DirectClientError::Blocked);
+            return Ok(response);
         }
-        if response
-            .errors
-            .iter()
-            .any(|error| error.code == DirectItemErrorCode::Denied)
-        {
-            return Err(DirectClientError::Denied);
+        if attempt < 2 {
+            continue;
         }
-        return Err(DirectClientError::Invalid);
+        return Err(DirectClientError::ControlUnavailable);
     }
     Err(DirectClientError::ControlUnavailable)
 }
@@ -622,6 +681,8 @@ mod pending_restart_tests {
             maximum_control_bytes: MAX_DIRECT_CONTROL_BYTES as u32,
             maximum_batch_items: 64,
             maximum_batch_parts: 64,
+            maximum_inline_items: 0,
+            maximum_inline_object_bytes: WireInteger::new(0),
             maximum_object_bytes: WireInteger::new(MAX_DIRECT_OBJECT_BYTES),
             minimum_object_bytes: WireInteger::new(0),
             minimum_part_bytes: WireInteger::new(MIN_DIRECT_PART_BYTES),

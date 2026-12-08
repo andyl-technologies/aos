@@ -72,6 +72,7 @@ async fn requests() -> (ExternalCopyRequest, CopyMetadataRequest, StorageWorkKey
     let mut plan = StorageWorkPlan {
         version: 1,
         plan_id: "e".repeat(32),
+        operation_id: None,
         deployment_id: original.deployment_id.clone(),
         issued_at: now,
         expires_at: now + 30,

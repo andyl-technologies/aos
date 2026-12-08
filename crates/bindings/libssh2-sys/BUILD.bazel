@@ -1,0 +1,58 @@
+load("@rules_rust//cargo:defs.bzl", "cargo_build_script")
+load("//tools/bazel/rules:compile.bzl", "rust_library")
+load("//tools/bazel/rules:rust_package.bzl", "aos_rust_package")
+
+package(default_visibility = ["//visibility:public"])
+
+PACKAGE = aos_rust_package(
+    name = "libssh2-sys",
+    version = "0.3.1",
+    edition = "2024",
+    license_expression = "MIT OR Apache-2.0",
+    license_domain = "apache-host",
+    description = "Native bindings to the AOS libssh2 package",
+)
+
+cargo_build_script(
+    name = "build_script",
+    srcs = ["build.rs"],
+    build_script_env = {
+        "PKG_CONFIG": "$(execpath @aos_native//:libssh2/pkg-config)",
+    },
+    build_script_env_files = ["@aos_native//:libssh2/prefix.env"],
+    crate_root = "build.rs",
+    data = [
+        "@aos_native//:libssh2_files",
+        "@aos_native//:openssl_crypto_files",
+        "@aos_native//:zlib_files",
+    ],
+    edition = "2024",
+    links = "ssh2",
+    pkg_name = "libssh2-sys",
+    tags = ["aos-license:apache-host"],
+    tools = [
+        "@aos_native//:libssh2/pkg-config",
+        "@aos_native//:libssh2_pkg_config_tools",
+    ],
+    version = "0.3.1",
+    deps = ["@aos_crates//:pkg-config"],
+)
+
+rust_library(
+    name = "libssh2_sys",
+    crate_name = "libssh2_sys",
+    srcs = ["lib.rs"],
+    crate_root = "lib.rs",
+    link_deps = [
+        "@aos_native//:libssh2",
+        "@aos_native//:openssl_crypto",
+        "@aos_native//:zlib",
+    ],
+    package = PACKAGE,
+    deps = [
+        ":build_script",
+        "@aos_crates//:libc",
+        "@aos_crates//:libz-sys",
+        "@aos_crates//:openssl-sys",
+    ],
+)

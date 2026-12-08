@@ -1,10 +1,18 @@
 # Rust builds
 
 AOS builds Rust with the source-built AOS toolchain and vendored crates, using
-no host tools. Third-party dependencies are compiled into reusable Nix
-derivations whose identity excludes first-party Rust source, so an ordinary
-implementation edit rebuilds only the workspace's own units. Rust tests run
-under cargo-nextest so test processes spread across the builder's cores.
+no host tools.
+
+First-party Linux Rust packages (the `aos`/`apm`/`apr` CLIs, `accache`,
+`aos-reapi-local`, native activation and runtime providers, Hub services and
+WebAssembly distributions, and the Crucible packages) are built through the
+first-party Bazel workspace (`mkAosBazelPackage`; see
+[bazel-workspace.md](bazel-workspace.md)). Third-party Rust packages, Darwin
+cross-compilation fallbacks (`aos` and `aos-hub`), and Cargo/nextest test
+suites use the Cargo builders documented below, where third-party dependencies
+are compiled into reusable Nix derivations whose identity excludes first-party
+Rust source, and Rust tests run under cargo-nextest so test processes spread
+across the builder's cores.
 
 ## Builders
 

@@ -3781,6 +3781,14 @@
   },
   {
     "service": "IdentityService",
+    "method": "ListMemberships",
+    "exposure": "public",
+    "durability": "read_only",
+    "class": { "class": "read" },
+    "external_effects": false
+  },
+  {
+    "service": "IdentityService",
     "method": "GetMembership",
     "exposure": "public",
     "durability": "read_only",
@@ -4315,5 +4323,110 @@
       "class": "data_plane_write"
     },
     "external_effects": true
+  },
+  {
+    "service": "AssessmentService", "method": "GetAssessmentStatus",
+    "exposure": "public", "durability": "read_only",
+    "class": { "class": "read" }, "external_effects": false
+  },
+  {
+    "service": "AssessmentService", "method": "GetAssessment",
+    "exposure": "public", "durability": "read_only",
+    "class": { "class": "read" }, "external_effects": false
+  },
+  {
+    "service": "AssessmentService", "method": "ListAssessmentAlerts",
+    "exposure": "public", "durability": "read_only",
+    "class": { "class": "read" }, "external_effects": false
+  },
+  {
+    "service": "AssessmentService", "method": "PlanAcknowledgeAssessmentAlert",
+    "exposure": "public", "durability": "durable",
+    "class": { "class": "plan", "pair": "acknowledge_assessment_alert" }, "external_effects": false
+  },
+  {
+    "service": "AssessmentService", "method": "AcknowledgeAssessmentAlert",
+    "exposure": "public", "durability": "durable",
+    "class": { "class": "apply", "pair": "acknowledge_assessment_alert", "outcome": "immediate" }, "external_effects": false
+  },
+  {
+    "service": "AssessmentService", "method": "ListAssessmentSchedules",
+    "exposure": "public", "durability": "read_only",
+    "class": { "class": "read" }, "external_effects": false
+  },
+  {
+    "service": "AssessmentService", "method": "PlanUpsertAssessmentSchedule",
+    "exposure": "public", "durability": "durable",
+    "class": { "class": "plan", "pair": "upsert_assessment_schedule" }, "external_effects": false
+  },
+  {
+    "service": "AssessmentService", "method": "UpsertAssessmentSchedule",
+    "exposure": "public", "durability": "durable",
+    "class": { "class": "apply", "pair": "upsert_assessment_schedule", "outcome": "immediate" }, "external_effects": false
+  },
+  {
+    "service": "AssessmentService", "method": "PlanDeleteAssessmentSchedule",
+    "exposure": "public", "durability": "durable",
+    "class": { "class": "plan", "pair": "delete_assessment_schedule" }, "external_effects": false
+  },
+  {
+    "service": "AssessmentService", "method": "DeleteAssessmentSchedule",
+    "exposure": "public", "durability": "durable",
+    "class": { "class": "apply", "pair": "delete_assessment_schedule", "outcome": "immediate" }, "external_effects": false
+  },
+  {
+    "service": "AssessmentService", "method": "ListAssessmentDispositions",
+    "exposure": "public", "durability": "read_only",
+    "class": { "class": "read" }, "external_effects": false
+  },
+  {
+    "service": "AssessmentService", "method": "PlanCreateAssessmentDisposition",
+    "exposure": "public", "durability": "durable",
+    "class": { "class": "plan", "pair": "create_assessment_disposition" }, "external_effects": false
+  },
+  {
+    "service": "AssessmentService", "method": "CreateAssessmentDisposition",
+    "exposure": "public", "durability": "durable",
+    "class": { "class": "apply", "pair": "create_assessment_disposition", "outcome": "immediate" }, "external_effects": false
+  },
+  {
+    "service": "AssessmentService", "method": "PlanRevokeAssessmentDisposition",
+    "exposure": "public", "durability": "durable",
+    "class": { "class": "plan", "pair": "revoke_assessment_disposition" }, "external_effects": false
+  },
+  {
+    "service": "AssessmentService", "method": "RevokeAssessmentDisposition",
+    "exposure": "public", "durability": "durable",
+    "class": { "class": "apply", "pair": "revoke_assessment_disposition", "outcome": "immediate" }, "external_effects": false
+  },
+  {
+    "service": "ScanService", "method": "PlanRequestScan",
+    "exposure": "public", "durability": "durable",
+    "class": { "class": "plan", "pair": "request_assessment_scan" }, "external_effects": false
+  },
+  {
+    "service": "ScanService", "method": "RequestScan",
+    "exposure": "public", "durability": "durable",
+    "class": { "class": "apply", "pair": "request_assessment_scan", "outcome": "immediate" }, "external_effects": false
+  },
+  {
+    "service": "ScanService", "method": "GetScan",
+    "exposure": "public", "durability": "read_only",
+    "class": { "class": "read" }, "external_effects": false
+  },
+  {
+    "service": "ScanService", "method": "ListScans",
+    "exposure": "public", "durability": "read_only",
+    "class": { "class": "read" }, "external_effects": false
+  },
+  {
+    "service": "ScanService", "method": "CancelScan",
+    "exposure": "public", "durability": "durable",
+    "class": { "class": "operation_lifecycle" }, "external_effects": false
+  },
+  {
+    "service": "ScanService", "method": "RetryScan",
+    "exposure": "public", "durability": "durable",
+    "class": { "class": "operation_lifecycle" }, "external_effects": true
   }
 ]

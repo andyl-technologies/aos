@@ -1,0 +1,5 @@
+{"words": ["exec"],
+ "sends": "exec",
+ "rest": ["ls", "--all", "-la"],
+ "flags": [],
+ "args": ["dev"]}

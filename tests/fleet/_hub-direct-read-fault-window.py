@@ -15,8 +15,8 @@ import re
 import time
 
 
-# The hub-hybrid fleet Worker installs one eight-request provider policy.
-HYBRID_PROVIDER_REQUESTS = 8
+# The hub-hybrid fleet Worker installs one four-request provider policy.
+HYBRID_PROVIDER_REQUESTS = 4
 
 
 def revision_worker_configuration(original, fixture):
@@ -86,8 +86,13 @@ def require_revision_source_abi(current_source, alternate_source, purpose):
         suffix = b"\n// This source snapshot belongs to the fleet revision-refusal fixture.\n"
         original_names = {str(path.relative_to(current)) for path in current.rglob("*")
             if path.is_file() or path.is_symlink()}
+        # pkgs.runCommand inherits stdenv's target-platform-metadata marker in
+        # nix-support/aos-target-platform; ignore only that marker when absent
+        # from the builtins.path source tree.
         alternate_names = {str(path.relative_to(alternate)) for path in alternate.rglob("*")
             if path.is_file() or path.is_symlink()}
+        if "nix-support/aos-target-platform" not in original_names:
+            alternate_names.discard("nix-support/aos-target-platform")
         if original_names != alternate_names:
             raise ValueError("Comment revision changed its source file set")
         for name in original_names:
@@ -181,7 +186,10 @@ def run_direct_worker_revision_case(native, worker, s3, tools, process, registry
     query = DirectStaleIndexSql(native, tools, label="read-revision")
     literal = lambda value: "'" + value.replace("'", "''") + "'"
     slug = registry["registry"]["slug"]
-    selection_query = ("SELECT placement.id, placement.resource_version, binding.id, binding.resource_version, "
+    # Alias joined id/resource_version columns so PostgreSQL row_to_json emits
+    # eight distinct JSON keys instead of collapsing duplicate column names.
+    selection_query = ("SELECT placement.id AS placement_id, placement.resource_version AS placement_resource_version, "
+        "binding.id AS binding_id, binding.resource_version AS binding_resource_version, "
         "binding.kind, placement.prefix, binding.object_bucket, binding.object_prefix FROM surface_placements placement "
         "JOIN bindings binding ON binding.id=placement.binding_id JOIN registries registry "
         "ON registry.id=placement.registry_id WHERE registry.slug=" + literal(slug)
@@ -385,7 +393,7 @@ def observe_direct_revision_exchange(native, worker, tools, listener, held, proc
         selected = {name: item for name, item in value.items() if name not in {"origin_request_id", "caller"}}
         observations.extend(native_control_observations(json.dumps(selected), "/var/lib/hybrid-worker-boundary"))
     _, captures = capture_direct_native_bodies(worker, tools, observations,
-        "/var/lib/hybrid-worker-boundary", "worker-received")
+        "/var/lib/hybrid-worker-boundary", "read-revision-worker-received")
     matches = [item for item in captures["bodies"] if item["bodies"]["request"] is not None
         and item["bodies"]["request"]["sha256"] == held["requestSha256"]]
     if len(matches) != 1 or matches[0]["status"] != 503:

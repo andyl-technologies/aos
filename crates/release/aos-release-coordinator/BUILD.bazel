@@ -1,0 +1,51 @@
+load("@rules_rust//rust:defs.bzl", "rust_test")
+load("//tools/bazel/rules:compile.bzl", "rust_library")
+load("//tools/bazel/rules:rust_package.bzl", "aos_rust_package")
+
+package(default_visibility = ["//visibility:public"])
+
+PACKAGE = aos_rust_package(
+    name = "aos-release-coordinator",
+    version = "0.1.0",
+    license_expression = "Apache-2.0",
+    license_domain = "apache-host",
+    description = "Verified publication preparation, durable release journals, and external signing coordination",
+)
+
+rust_library(
+    name = "aos_release_coordinator",
+    crate_name = "aos_release_coordinator",
+    srcs = glob(["src/**/*.rs"]),
+    crate_root = "src/lib.rs",
+    package = PACKAGE,
+    proc_macro_deps = ["@aos_crates//:async-trait"],
+    deps = [
+        "//crates/artifacts/aos-nar:aos_nar",
+        "//crates/core/aos-core:aos_core",
+        "//crates/core/aos-fs:aos_fs",
+        "//crates/packages/aos-nix-cache:aos_nix_cache",
+        "//crates/registry/aos-registry-client:aos_registry_client",
+        "//crates/registry/aos-registry-format:aos_registry_format",
+        "//crates/release/aos-image-finalizer:aos_image_finalizer",
+        "//crates/release/aos-release-format:aos_release_format",
+        "@aos_crates//:anyhow",
+        "@aos_crates//:base64",
+        "@aos_crates//:ed25519-dalek",
+        "@aos_crates//:futures-util",
+        "@aos_crates//:humantime",
+        "@aos_crates//:reqwest",
+        "@aos_crates//:rustix",
+        "@aos_crates//:serde",
+        "@aos_crates//:serde_json",
+        "@aos_crates//:sha2",
+        "@aos_crates//:tempfile",
+        "@aos_crates//:tokio",
+        "@aos_crates//:toml",
+        "@aos_crates//:url",
+    ],
+)
+
+rust_test(
+    name = "aos_release_coordinator_test",
+    crate = ":aos_release_coordinator",
+)

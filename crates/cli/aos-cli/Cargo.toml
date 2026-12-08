@@ -1,13 +1,17 @@
 [package]
 name = "aos-cli"
 version = "0.1.0"
-edition = "2024"
+edition.workspace = true
 license.workspace = true
 
 [features]
 # Enables the native fleet fixture and runtime audit binaries in the
 # separately retained testSupport output.
-release-fleet-fixture = []
+release-fleet-fixture = [
+    "aos-release-format/test-support",
+    "dep:aos-module-format",
+    "dep:rustls-pemfile",
+]
 
 [[bin]]
 name = "aos"
@@ -30,10 +34,6 @@ name = "aos-boot-configuration"
 path = "src/boot_configuration.rs"
 
 [[bin]]
-name = "aos-provisioning-configuration-evaluator"
-path = "src/provisioning_configuration_evaluator.rs"
-
-[[bin]]
 name = "aos-release-fleet-fixture"
 path = "tests/support/release_fleet_fixture.rs"
 required-features = ["release-fleet-fixture"]
@@ -49,18 +49,20 @@ path = "tests/support/ability_authority_audit.rs"
 required-features = ["release-fleet-fixture"]
 
 [dependencies]
+aos-fs.workspace = true
+aos-sshsig.workspace = true
 aos-registry-client.workspace = true
 aos-registry-authoring.workspace = true
 aos-deployment-format.workspace = true
 aos-deployment.workspace = true
 thiserror.workspace = true
-aos-release-coordinator.workspace = true
+aos-release-engine.workspace = true
 aos-nar = { workspace = true, features = ["compression"] }
 aos-nix.workspace = true
 aos-cli-ui.workspace = true
 aos-artifact-evidence.workspace = true
 rustix = { workspace = true, features = ["process"] }
-aos-module-format = { workspace = true }
+aos-module-format = { workspace = true, optional = true }
 aos-activation = { workspace = true }
 aos-core = { workspace = true }
 aos-transfer = { workspace = true, features = ["direct-upload"] }
@@ -73,12 +75,16 @@ aos-hub-client = { workspace = true }
 aos-hub-api = { workspace = true }
 aos-nix-docs = { workspace = true }
 aos-module-docs = { workspace = true }
+aos-image-rollout = { workspace = true }
 aos-package-manager = { workspace = true }
 aos-registry-format = { workspace = true }
 aos-package-maintenance = { workspace = true }
+aos-maintain-engine.workspace = true
 aos-release-format = { workspace = true }
 aos-image-finalizer = { workspace = true }
 aos-closure-analysis = { workspace = true }
+aos-sandbox = { workspace = true }
+aos-sandbox-core = { workspace = true }
 clap = { workspace = true }
 clap_complete = { workspace = true }
 anyhow = { workspace = true }
@@ -98,32 +104,33 @@ base64 = { workspace = true }
 hex = { workspace = true }
 glob = { workspace = true }
 regex = { workspace = true }
-rnix = { workspace = true }
 serde = { workspace = true }
 semver = { workspace = true }
 rand = { workspace = true }
 axum = { workspace = true }
 tokio-rustls = { workspace = true }
-rustls-pemfile = { workspace = true }
+rustls-pemfile = { workspace = true, optional = true }
 tokio-util = { workspace = true }
 hyper-util = { workspace = true }
-tower = { workspace = true }
 libc = { workspace = true }
 ed25519-dalek = { workspace = true }
 url = { workspace = true }
-zeroize = { workspace = true }
 tempfile = { workspace = true }
 toml = { workspace = true }
-ratatui = { workspace = true }
-crossterm = { workspace = true }
 
 [dev-dependencies]
 aos-module-format = { workspace = true }
+aos-registry-authoring = { workspace = true, features = ["test-support"] }
 aos-hub-native = { workspace = true }
 aos-hub-db = { workspace = true }
 aos-hub-model = { workspace = true }
 aos-hub-service = { workspace = true, features = ["test-fixtures"] }
-flate2 = { workspace = true }
 tar = { workspace = true }
 uuid = { workspace = true }
 zstd = { workspace = true }
+
+[lints.clippy]
+disallowed_methods = "allow"
+disallowed_types = "allow"
+expect_used = "deny"
+unwrap_used = "deny"

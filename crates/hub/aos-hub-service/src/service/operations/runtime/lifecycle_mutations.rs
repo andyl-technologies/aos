@@ -92,8 +92,9 @@ impl RpcService {
             identity_domain_verifier: None,
             route_reservation_keyring: None,
             maintenance_jobs: None,
+            assessment_provider: None,
             release_evidence: None,
-            pack_validation: pack_validation_gate(),
+            pack_admission: pack_admission(),
         }
     }
 
@@ -124,6 +125,16 @@ impl RpcService {
         resolver: Arc<dyn aos_hub_model::secret_version::SecretVersionResolver>,
     ) -> Self {
         self.secret_versions = Some(resolver);
+        self
+    }
+
+    /// Attaches the runtime outbound provider for package assessment scans.
+    #[must_use]
+    pub fn with_assessment_provider(
+        mut self,
+        provider: Arc<dyn crate::assessment::AssessmentProviderPort>,
+    ) -> Self {
+        self.assessment_provider = Some(provider);
         self
     }
 

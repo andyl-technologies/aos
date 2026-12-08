@@ -20,9 +20,11 @@ import time
 def start_direct_restart_original(worker, tools, origin, control_key_file,
                                   identity_file, selector, source, run_id=None):
     """Launch a single actual bulk original and retain its exact driver lifetime."""
-    if (source["metadata"] is not False or source["byte_size"] != 2147483648
+    if (source["metadata"] is not False
+            or type(source["byte_size"]) is not int
+            or not 65536 < source["byte_size"] <= 2147483648
             or not re.fullmatch(r"[0-9a-f]{64}", source["sha256"])):
-        raise ValueError("queue restart requires the selected actual 2 GiB bulk file")
+        raise ValueError("queue restart requires the selected actual bulk file")
     run_id = os.urandom(32).hex() if run_id is None else run_id
     if re.fullmatch(r"[0-9a-f]{64}", run_id) is None:
         raise ValueError("queue restart run identity differs")
@@ -384,7 +386,7 @@ def direct_restart_readiness(worker, tools, driver):
             outputs = {"version": 1, "maximumFileBytes": 65536, "state": "refused_or_unknown"}
         retain_direct_flow("queue-restart-readiness-failure.json", {**observation, "childOutputs": outputs})
         # Keep fixed categories and process facts visible if Nix removes the build.
-        summary = {name: observation[name] for name in (
+        summary = {name: observation.get(name) for name in (
             "category", "ready", "custody", "processState", "exitCode", "stderrCategory")}
         print("Queue restart child failed: " + json.dumps(summary, sort_keys=True), flush=True)
         raise AssertionError("queue restart child readiness observation refused")

@@ -1,0 +1,27 @@
+load("@rules_rust//rust:defs.bzl", "rust_test")
+load("//tools/bazel/rules:compile.bzl", "rust_library")
+load("//tools/bazel/rules:rust_package.bzl", "aos_rust_package")
+
+package(default_visibility = ["//visibility:public"])
+
+PACKAGE = aos_rust_package(
+    name = "crucible-determinism",
+    version = "0.1.0",
+    license_expression = "Apache-2.0",
+    license_domain = "apache-host",
+    description = "Deterministic PRNG, contract clocks, and content-addressed identifiers for Crucible",
+)
+
+rust_library(
+    name = "crucible_determinism",
+    crate_name = "crucible_determinism",
+    srcs = glob(["src/**/*.rs"]),
+    crate_root = "src/lib.rs",
+    package = PACKAGE,
+    deps = ["@aos_crates//:thiserror"],
+)
+
+rust_test(
+    name = "crucible_determinism_test",
+    crate = ":crucible_determinism",
+)

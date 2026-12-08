@@ -92,6 +92,144 @@ Delegated staging remains governed by the capability and unknown-outcome
 requirements in the object lifecycle chapter; an admission signature is not a
 claim that the provider enforces a fresh issuer lease at URL use.
 
+### Batched pointer barrier
+
+A publication's mutable pointers may become visible only after every
+immutable object is present on every required placement. Native evaluates
+that pointer barrier inside each transaction that admits, promotes or commits
+a pointer, and the transaction row-locks the publication's whole immutable
+dependency set so its inputs cannot change before commit. That set grows with
+the publication, not with the pointer.
+
+Originals of one control therefore share a transaction wherever their results
+stay independent. Promote retains the baselines of one control in one shared
+transaction, and Commit commits one control's originals in one exclusive
+transaction. The dependency lock set and the barrier fence run once per
+transaction; owner, parent and topology locks are kept once in their first
+position. No pointer statement mutates a barrier input, so one evaluation
+holds for every pointer of the transaction. A group refused as a whole retries
+each original alone, so one ineligible pointer never refuses its neighbors.
+
+### Inline visibility pointers
+
+A publication carries thousands of small mutable pointers: Git refs and
+loose objects, pack indexes, index and web documents. The staged lifecycle
+gives each one a private multipart session, a queued whole-object verification,
+a baseline read of the existing destination, a guarded multipart copy and
+several Native controls, with about forty Durable Object turns and ten provider
+requests per pointer. A single Worker isolate saturates its CPU on that
+per-object work long before the provider is busy, so a pointer-heavy
+publication commits a few pointers per second regardless of batch size.
+
+`PublishInlineBatch` (`aos.direct.inline.v1`) publishes Visibility pointers
+whose bytes travel in the control itself. Discovery advertises the inline item
+and per-object byte limits; a deployment without them never receives inline
+requests, and a larger or Content object always uses the staged lifecycle.
+One request carries at most 256 pointers of at most 64 KiB each and at most
+4 MiB of encoded control.
+
+```text
+client -> PublishInlineBatch(intents + bytes)
+Worker: hash every body against its declared SHA-256 and length
+Worker -> Native InlineAuthorize(intents)          one transaction, one barrier
+Native -> per-pointer signed permission: placement + destination condition
+Worker -> physical guard, per pointer and placement:
+          conditional PUT (If-Match: committed ETag | If-None-Match: *)
+          with the provider-enforced SHA-256 checksum -> signed guard receipt
+Worker -> Native InlineCommit(signed receipts)     one transaction, one barrier
+```
+
+The design rests on three reviewed substitutions for staged evidence:
+
+1. **Completion evidence.** The Worker hashes the exact bytes it writes, and
+   the provider refuses a PUT whose body differs from the signed
+   `x-amz-checksum-sha256` (or R2 `sha256`) value. Together they establish the
+   final object's digest and length without a separate full read-back.
+2. **Destination baseline.** Native names the destination identity it last
+   committed for each placement: the recorded strong ETag, or absence when no
+   copy is recorded. The guard writes conditionally against that identity. A
+   destination that changed outside Native, a non-present copy row or a
+   missing ETag fails closed: the item is refused with `staged_required` and
+   the client publishes it through the staged lifecycle, whose guarded baseline
+   observes the actual destination.
+3. **Guard provenance.** Each guard receipt is HMAC-signed by the physical
+   guard key under its own domain and binds the session, admission digest,
+   placement, permission digest, digest, length and observed final ETag and
+   version. Native verifies these receipts within the batch instead of making
+   one fresh signed lookup per pointer per phase.
+
+Permissions are individually signed by Native under a separate domain, so a
+guard turn carries only its own pointer's permission rather than the whole
+batch reply. A permission expires with the request's foreground window and
+the admission horizon.
+
+Every step replays exactly. Native retains each inline original by its stable
+client operation, together with the destination condition first issued for
+it; an InlineAuthorize replay re-signs that same condition and never
+recomputes it from a destination the original may already have changed. The
+guard retains a pending record before dispatch and a terminal receipt after a
+positive acknowledgement under a stable per-placement operation. A replay of a
+terminal receipt performs no provider request. A replay of a pending record
+repeats the same conditional PUT; on a precondition failure it accepts the
+destination only if its provider SHA-256 checksum and length equal the
+original's, and otherwise keeps the effect unknown. An unknown inline effect
+fences the physical key against staged reservations exactly as a staged
+pending mutation does. InlineCommit of an already committed original confirms
+identical receipts and refuses different ones.
+
+The guard holds no reservation between the conditional PUT and Native commit.
+Publications of one registry write pointers under the publication lease, so
+no other Native-authorized writer targets the key in between. A guard receipt
+that Native never commits leaves the destination ahead of Native's record; the
+next conditional write then fails closed to the staged path, whose baseline
+observes the actual object.
+
+Inline originals live in their own `direct_inline_objects` table rather than
+in the staged session lifecycle, so neither path can advance the other's
+state. Their publication copies carry no staged source session.
+
+The guard holds the provider slot before it journals the pending write, so a
+slot wait or capacity refusal never leaves a durable pending record behind.
+
+Native advertises inline limits for every publication target, including those
+with external placements; an external target's one-byte minimum object keeps
+empty pointers off the inline path. An external placement is written by the
+external object guard of its final key while it holds the key's gate:
+
+```text
+settled guard record -> write lease (Put) -> provider slot -> current lease
+  -> pending record + marker -> lease floor retained -> SigV4 PUT
+PUT  If-None-Match: * | If-Match: "<etag>", x-amz-checksum-sha256 (all signed)
+HEAD x-amz-checksum-mode: ENABLED          (resolving a refused repeat only)
+```
+
+The first lease admits the write without holding capacity during a renewal.
+Under a deep slot queue that lease can lapse before or during the PUT, and a
+lapse after dispatch aborts the request into an unknown effect, so the guard
+takes the current lease again once the slot is held; the renewal cache
+answers it at once unless the first lease has aged out.
+
+The guard refuses while the key has a pending object turn, observation,
+copy, OCI or mirror owner, an active stage session, or an OCI or mirror
+incarnation. A 2xx with a strong ETag is applied; the guard then gives its
+record a fresh incarnation and no current visible receipt, so no older staged
+final can be confirmed and a later staged baseline observes the object. A 412
+of a first dispatch is a definitive refusal. A 409 conditional conflict, any
+other status and a transport failure keep the effect unknown, as does a
+refusal after the request left the Worker.
+
+S3-compatible providers that ignore `If-Match` or `If-None-Match` on PUT would
+apply an unconditional replacement. The guard therefore writes inline only
+when the domain's reviewed provider contract sets `conditional_put_enforced`;
+otherwise it answers a precondition failure before any durable record, and
+the item takes the staged lifecycle.
+
+Inline publication spends one provider request and one guard turn per pointer
+and placement, two Native controls and two SQL transactions per batch, and no
+private session, multipart upload, queue message or Worker journal turn. The
+PUT acquires an ordinary foreground provider slot, so measured provider peaks
+remain bounded by, and qualified against, the configured pool size.
+
 ## Native-issued work plans
 
 `StorageWorkPlan` is a closed, versioned request body authenticated with a

@@ -1,0 +1,67 @@
+load("@rules_rust//cargo:defs.bzl", "cargo_build_script")
+load("@rules_rust//rust:defs.bzl", "rust_test")
+load("//tools/bazel/rules:compile.bzl", "rust_library")
+load("//tools/bazel/rules:crates.bzl", "aos_crates_deps")
+load("//tools/bazel/rules:rust_package.bzl", "aos_rust_package")
+
+package(default_visibility = ["//visibility:public"])
+
+PACKAGE = aos_rust_package(
+    name = "aos-hub-api",
+    version = "0.1.0",
+    edition = "2021",
+    license_expression = "Apache-2.0",
+    license_domain = "apache-host",
+    description = "Portable Hub API messages, ProtoJSON codecs, and Connect descriptors",
+)
+
+filegroup(
+    name = "contracts",
+    srcs = glob(["contracts/**"]),
+)
+
+cargo_build_script(
+    name = "build_script",
+    srcs = ["build.rs"],
+    build_script_env = {
+        "PROTOC": "$(execpath @aos_runtime_tools//:bin/protoc)",
+    },
+    crate_root = "build.rs",
+    data = ["//api/proto:hub_protos"],
+    edition = "2021",
+    pkg_name = "aos-hub-api",
+    tags = ["aos-license:apache-host"],
+    tools = ["@aos_runtime_tools//:bin/protoc"],
+    version = "0.1.0",
+    deps = [
+        "@aos_crates//:pbjson-build",
+        "@aos_crates//:prost",
+        "@aos_crates//:prost-build",
+        "@aos_crates//:prost-types",
+    ],
+)
+
+rust_library(
+    name = "aos_hub_api",
+    crate_name = "aos_hub_api",
+    srcs = glob(["src/**/*.rs"]),
+    crate_root = "src/lib.rs",
+    package = PACKAGE,
+    deps = [
+        ":build_script",
+    ] + aos_crates_deps([
+        "base64",
+        "hex",
+        "pbjson",
+        "prost",
+        "serde",
+        "serde_json",
+        "sha2",
+        "url",
+    ]),
+)
+
+rust_test(
+    name = "aos_hub_api_test",
+    crate = ":aos_hub_api",
+)

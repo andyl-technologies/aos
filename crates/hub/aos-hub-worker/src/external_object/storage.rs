@@ -105,6 +105,13 @@ impl DurableObject for ExternalObjectGuard {
             let _gate = self.gate.lock().await;
             return crate::direct_guard::physical_fetch(&mut request, &self.env, &self.state).await;
         }
+        if path == crate::direct_guard::INLINE_TURN_PATH {
+            // The inline write holds this key's gate from its guard-record
+            // checks through the conditional PUT and the terminal record.
+            let _gate = self.gate.lock().await;
+            return crate::direct_guard::inline_physical_fetch(&mut request, &self.env, &self.state)
+                .await;
+        }
         if matches!(
             path.as_str(),
             aos_hub_db::direct_upload::DIRECT_FINAL_GUARD_PATH

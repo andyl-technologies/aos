@@ -48,6 +48,8 @@ pub use server::*;
 pub use test::*;
 pub use vm::*;
 
+use std::ops::Deref;
+
 use clap::{ArgAction, Args, Parser, Subcommand, ValueEnum};
 
 #[derive(Args, Debug, Clone, Default)]
@@ -87,6 +89,8 @@ pub enum CompletionCommand {
     Apm,
     /// Generate completions for the package registry author CLI.
     Apr,
+    /// Generate completions for the local sandbox CLI (`aos-sandbox`).
+    AosSandbox,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, ValueEnum)]
@@ -113,12 +117,9 @@ pub enum ColorChoice {
     Never,
 }
 
-#[derive(Parser)]
-#[command(name = "aos", bin_name = "aos", about = "AOS build tool", version)]
-pub struct Cli {
-    #[command(subcommand)]
-    pub command: Commands,
-
+/// Global presentation and verbosity flags shared across `aos`, `apm`, and `apr`.
+#[derive(Args, Debug, Clone, Default)]
+pub struct CommonGlobalArgs {
     /// Increase verbosity (-v, -vv, -vvv)
     #[arg(short, long, action = ArgAction::Count, global = true)]
     pub verbose: u8,
@@ -140,6 +141,24 @@ pub struct Cli {
     pub color: ColorChoice,
 }
 
+#[derive(Parser)]
+#[command(name = "aos", bin_name = "aos", about = "AOS build tool", version)]
+pub struct Cli {
+    #[command(subcommand)]
+    pub command: Commands,
+
+    #[command(flatten)]
+    pub global: CommonGlobalArgs,
+}
+
+impl Deref for Cli {
+    type Target = CommonGlobalArgs;
+
+    fn deref(&self) -> &Self::Target {
+        &self.global
+    }
+}
+
 #[derive(Subcommand)]
 pub enum ApmCommand {
     #[command(flatten)]
@@ -153,7 +172,6 @@ pub enum ApmCommand {
 
 impl ApmCommand {
     /// Returns whether the command belongs to the private on-host runtime.
-    #[allow(dead_code)]
     pub fn is_runtime_internal(&self) -> bool {
         match self {
             Self::Package(command) => command.is_runtime_internal(),
@@ -182,25 +200,27 @@ pub struct ApmCli {
     #[arg(short = 'y', long, global = true)]
     pub yes: bool,
 
-    /// Increase verbosity (-v, -vv, -vvv)
-    #[arg(short, long, action = ArgAction::Count, global = true)]
-    pub verbose: u8,
+    #[command(flatten)]
+    pub global: CommonGlobalArgs,
+}
 
-    /// Suppress non-error output
-    #[arg(short, long, global = true)]
-    pub quiet: bool,
+impl Deref for ApmCli {
+    type Target = CommonGlobalArgs;
 
-    /// Output as JSON
-    #[arg(long, global = true)]
-    pub json: bool,
+    fn deref(&self) -> &Self::Target {
+        &self.global
+    }
+}
 
-    /// Control progress rendering.
-    #[arg(long, global = true, value_enum, default_value_t)]
-    pub progress: ProgressChoice,
-
-    /// Control terminal color output.
-    #[arg(long, global = true, value_enum, default_value_t)]
-    pub color: ColorChoice,
+#[derive(Subcommand)]
+pub enum AprCommand {
+    #[command(flatten)]
+    Registry(aos_registry_authoring::RegistryCommand),
+    /// Generate shell completions
+    Completions {
+        /// Shell to generate completions for
+        shell: clap_complete::Shell,
+    },
 }
 
 #[derive(Parser)]
@@ -213,7 +233,7 @@ pub struct ApmCli {
 )]
 pub struct AprCli {
     #[command(subcommand)]
-    pub command: aos_registry_authoring::RegistryCommand,
+    pub command: AprCommand,
 
     /// Use system-wide registry configuration
     #[arg(long, global = true)]
@@ -223,25 +243,16 @@ pub struct AprCli {
     #[arg(long, global = true)]
     pub dry_run: bool,
 
-    /// Increase verbosity (-v, -vv, -vvv)
-    #[arg(short, long, action = ArgAction::Count, global = true)]
-    pub verbose: u8,
+    #[command(flatten)]
+    pub global: CommonGlobalArgs,
+}
 
-    /// Suppress non-error output
-    #[arg(short, long, global = true)]
-    pub quiet: bool,
+impl Deref for AprCli {
+    type Target = CommonGlobalArgs;
 
-    /// Output as JSON
-    #[arg(long, global = true)]
-    pub json: bool,
-
-    /// Control progress rendering.
-    #[arg(long, global = true, value_enum, default_value_t)]
-    pub progress: ProgressChoice,
-
-    /// Control terminal color output.
-    #[arg(long, global = true, value_enum, default_value_t)]
-    pub color: ColorChoice,
+    fn deref(&self) -> &Self::Target {
+        &self.global
+    }
 }
 
 #[derive(Subcommand)]
@@ -249,7 +260,7 @@ pub enum Commands {
     /// Inspect native declarations, desired effects, and retained outputs
     Ability {
         #[command(subcommand)]
-        command: AbilityCommand,
+        command: Box<AbilityCommand>,
     },
     /// Build a package from source
     Build {
@@ -307,7 +318,7 @@ pub enum Commands {
     /// Garbage collection (host store, system generations, server views, or remote)
     Gc {
         #[command(subcommand)]
-        command: GcCmd,
+        command: Box<GcCmd>,
     },
     /// Debug dependency chains
     WhyDepends {
@@ -372,36 +383,43 @@ pub enum Commands {
     #[command(
         after_help = "Related commands:\n  aos hub access-token  Manage personal access tokens on an AOS Hub"
     )]
-    Token(TokenArgs),
+    Token(Box<TokenArgs>),
     /// Binary cache client (push, pull, prefetch, list)
     #[command(
         after_help = "Related commands:\n  apr cache      Generate or garbage-collect static caches from a registry checkout\n  aos hub cache  Inspect or administer Hub-hosted cache entries and origins"
     )]
     Cache {
         #[command(subcommand)]
-        command: CacheCmd,
+        command: Box<CacheCmd>,
     },
     /// Registry hub client (interacts with an aos-hub via its API)
     Hub {
         #[command(subcommand)]
-        command: HubCmd,
+        command: Box<HubCmd>,
     },
     /// Discover and download signed AOS system images
     Image {
         #[command(subcommand)]
-        command: ImageCommand,
+        command: Box<ImageCommand>,
     },
     /// Build, inspect, and transfer OCI container images
     Container {
         #[command(subcommand)]
-        command: ContainerCommand,
+        command: Box<ContainerCommand>,
     },
     /// Inspect and advance package maintenance and canonical releases
-    Maintain(MaintainArgs),
+    Maintain(Box<MaintainArgs>),
     /// Run downloaded AOS images locally with QEMU
     Vm {
         #[command(subcommand)]
-        command: VmCommand,
+        command: Box<VmCommand>,
+    },
+    /// Create and manage isolated local Linux sandboxes
+    #[command(disable_help_flag = true)]
+    Sandbox {
+        /// Arguments forwarded directly to the local sandbox CLI
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
     },
     /// Profile a closure for leaked build/dev artifacts
     Profile {
@@ -415,7 +433,7 @@ pub enum Commands {
     )]
     Doc {
         #[command(subcommand)]
-        command: DocCmd,
+        command: Box<DocCmd>,
     },
     /// Serve canonical package option hints over Language Server Protocol stdio
     LanguageServer {
@@ -452,4 +470,34 @@ pub enum ProfileCmd {
         /// Referenced dependency to justify
         dependency: String,
     },
+}
+
+#[cfg(test)]
+mod common_cli_tests {
+    use super::*;
+
+    #[test]
+    fn common_global_args_are_shared_across_all_three_clis() {
+        let aos = Cli::try_parse_from(["aos", "-vv", "--json", "--color", "never", "show"])
+            .expect("aos global flags");
+        assert_eq!(aos.verbose, 2);
+        assert!(aos.json);
+        assert_eq!(aos.color, ColorChoice::Never);
+
+        let apm = ApmCli::try_parse_from(["apm", "-q", "--json", "completions", "bash"])
+            .expect("apm global flags");
+        assert!(apm.quiet);
+        assert!(apm.json);
+
+        let apr = AprCli::try_parse_from(["apr", "--json", "--color", "always", "completions", "zsh"])
+            .expect("apr global flags and completions subcommand");
+        assert!(apr.json);
+        assert_eq!(apr.color, ColorChoice::Always);
+        assert!(matches!(
+            apr.command,
+            AprCommand::Completions {
+                shell: clap_complete::Shell::Zsh
+            }
+        ));
+    }
 }

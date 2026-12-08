@@ -71,16 +71,21 @@
   packageSourceValues = package: let
     source = package.src or null;
     explicitSources = package.passthru.evidenceSources or null;
+    bazelSource =
+      if package ? passthru && package.passthru ? bazelBuild && package.passthru.bazelBuild ? src
+      then package.passthru.bazelBuild.src
+      else null;
     sources =
       if explicitSources != null
       then explicitSources
-      else if source == null
-      then []
-      else if builtins.isList source
-      then source
-      else if builtins.toString source == ""
-      then []
-      else [source];
+      else if source != null && (builtins.isList source || builtins.toString source != "")
+      then
+        if builtins.isList source
+        then source
+        else [source]
+      else if bazelSource != null && builtins.toString bazelSource != ""
+      then [bazelSource]
+      else [];
   in
     map normalizeSourceValue sources;
 

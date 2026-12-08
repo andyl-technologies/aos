@@ -1,95 +1,28 @@
 ##! aos-metadata-provider - typed platform acquisition and provisioning policy
 {
   lib,
-  mkAosCargoPackage,
-  mkCargoArtifacts,
-  mkCargoDummySource,
-  aosWorkspaceVendor,
-  cmake,
+  mkAosBazelPackage,
+  gcc-libs,
   libssh2,
   nix,
   openssl,
-  pkg-config,
-  stdenv,
-  buildPackages,
   zlib,
+  zstd,
 }: let
   version = "0.1.0";
-  cargoDeps = aosWorkspaceVendor;
-  isCross = stdenv.isCross;
-  buildCmake =
-    if isCross
-    then buildPackages.cmake
-    else cmake;
-  buildPkgConfig =
-    if isCross
-    then buildPackages.pkg-config
-    else pkg-config;
-  cargoEnv = {
-    AOS_LIBSSH2_PREFIX = "${libssh2}";
-    OPENSSL_DIR = "${openssl}";
-    OPENSSL_LIB_DIR = "${openssl}/lib";
-    OPENSSL_INCLUDE_DIR = "${openssl}/include";
-    OPENSSL_NO_VENDOR = "1";
-    OPENSSL_STATIC = "0";
-  };
-  cargoArtifactContract = {
-    family = "aos-metadata-provider-release-and-test";
-    checkType = "debug";
-    nativeInputs = map toString [openssl buildCmake libssh2];
-  };
-  cargoArtifacts = mkCargoArtifacts {
-    pname = "aos-metadata-provider-artifacts";
-    inherit version cargoDeps cargoArtifactContract;
-    src = mkCargoDummySource {
-      srcRoot = ../../crates;
-      name = "aos-metadata-provider-dummy-source";
-      cargoRoot = "crates";
-    };
-    cargoRoot = "crates";
-    checkType = "debug";
-    cargoBuildCommands = [
-      "build --release --frozen --offline -j$NIX_BUILD_CORES -p aos-platform-metadata"
-      "test --no-run --frozen --offline -j$NIX_BUILD_CORES -p aos-platform-metadata"
-    ];
-    inherit cargoEnv;
-    buildDeps = [buildPkgConfig buildCmake];
-    runtimeDeps = [openssl libssh2 zlib nix];
-  };
 in
-  mkAosCargoPackage {
-    platformSupport = {
-      build = [
-        {
-          abi = ["gnu"];
-          os = ["linux"];
-        }
-      ];
-      host = [
-        {
-          abi = ["gnu"];
-          cpu = ["x86_64" "aarch64"];
-          os = ["linux"];
-        }
-      ];
-      target = [];
-      role = "public-package";
-    };
+  mkAosBazelPackage {
+    platformSupport = lib.packagePlatform.presets.linuxPublic;
     pname = "aos-metadata-provider";
+    packageName = "aos-platform-metadata";
+    inherit version;
+    packageLabel = "//crates/boot/aos-platform-metadata:package";
     smokeTest = lib.qualification.providerExecutableProbe {
       name = "aos-metadata-acquisition-provider";
       entryPoint = "bin/aos-metadata-acquisition-provider";
     };
 
-    inherit version cargoDeps cargoArtifacts cargoArtifactContract cargoEnv;
-    cargoRoot = "crates";
-    cargoNextest = true;
-    cargoFlags = "-p aos-platform-metadata";
-    cargoTestFlags = "-p aos-platform-metadata";
-    doCheck = true;
-    buildDeps = [buildPkgConfig buildCmake];
-    runtimeDeps = [openssl libssh2 zlib nix];
-
+    runtimeDeps = [gcc-libs openssl libssh2 zlib zstd nix];
     module = ./_aos-metadata-provider;
 
     postInstall = ''

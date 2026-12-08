@@ -1,0 +1,3 @@
+{"total": 100,
+ "results": ["ok", "ok", "full", "ok", "ok", "full"],
+ "quotas": [{"quota": 60, "id": 3}, {"quota": 40, "id": 2}]}

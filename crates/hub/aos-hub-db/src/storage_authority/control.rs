@@ -47,6 +47,8 @@ pub const MAX_AUTHORITY_PUBLICATION_BYTES: usize =
 pub const MAX_AUTHORITY_MEMBERS: usize = 256;
 /// Highest generation representable exactly by all Hub bridges.
 pub const MAX_AUTHORITY_GENERATION: i64 = 9_007_199_254_740_991;
+/// Maximum allowed forward clock skew on signed authority and issuer requests.
+pub const MAX_FUTURE_CLOCK_SKEW_SECONDS: i64 = 5;
 
 /// Exact root-reviewed facts required to enforce one desired admission.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -457,8 +459,9 @@ impl StorageAuthorityRequest {
                 && self.guard_namespace_id == namespace
                 && now >= 0
                 && self.issued_at >= 0
-                && self.issued_at <= now
+                && self.issued_at <= now.saturating_add(MAX_FUTURE_CLOCK_SKEW_SECONDS)
                 && self.expires_at > now
+                && self.expires_at > self.issued_at
                 && self.expires_at.saturating_sub(self.issued_at) <= 30,
             "authority request is stale or outside the authenticated domain"
         );
@@ -728,5 +731,40 @@ mod tests {
             input.0.get() < 3,
             "serialization must stop at the byte limit"
         );
+    }
+
+    #[test]
+    fn authority_request_allows_bounded_future_clock_skew() {
+        let authority =
+            PhysicalStorageAuthorityId::parse("11111111-1111-4111-8111-111111111111").unwrap();
+        let make_request = |issued_at: i64, expires_at: i64| StorageAuthorityRequest {
+            version: 1,
+            deployment_id: "deployment-1".into(),
+            guard_namespace_id: "namespace-1".into(),
+            nonce: "a".repeat(64),
+            issued_at,
+            expires_at,
+            operation: StorageAuthorityOperation::Watermark(authority.clone()),
+        };
+
+        // +5s future skew is accepted when request lifetime and expiry are valid.
+        make_request(105, 135)
+            .validate("deployment-1", "namespace-1", 100)
+            .unwrap();
+        // +6s future skew is rejected.
+        assert!(make_request(106, 136)
+            .validate("deployment-1", "namespace-1", 100)
+            .is_err());
+        // Expired requests remain rejected.
+        assert!(make_request(100, 130)
+            .validate("deployment-1", "namespace-1", 130)
+            .is_err());
+        // Non-positive lifetime is rejected even when issued_at is in the future.
+        assert!(make_request(105, 105)
+            .validate("deployment-1", "namespace-1", 100)
+            .is_err());
+        assert!(make_request(105, 102)
+            .validate("deployment-1", "namespace-1", 100)
+            .is_err());
     }
 }

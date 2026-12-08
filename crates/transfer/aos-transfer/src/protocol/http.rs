@@ -102,7 +102,7 @@ async fn bounded_response_body(
 /// headers: if the server replies 200 instead of 206, the transfer
 /// silently restarts from the beginning.
 pub struct HttpProtocol {
-    client: Client,
+    client: std::result::Result<Client, String>,
 }
 
 impl HttpProtocol {
@@ -110,7 +110,6 @@ impl HttpProtocol {
     ///
     /// The internal client keeps up to 8 idle connections per host
     /// (90 second idle timeout) and uses a 10 second connect timeout.
-    ///
     pub fn new() -> Self {
         Self::with_pool_config(&PoolConfig::default())
     }
@@ -121,33 +120,62 @@ impl HttpProtocol {
     }
 
     /// Creates a handler with explicit connection-pool and redirect policy.
+    ///
+    /// If the configured `reqwest::Client` cannot be constructed, this fails
+    /// closed rather than silently falling back to a default client that
+    /// ignores redirect or timeout policies; subsequent requests return the
+    /// initialization error.
     pub fn with_pool_config_and_redirects(config: &PoolConfig, follow_redirects: bool) -> Self {
-        let mut builder = Client::builder()
-            .pool_max_idle_per_host(config.max_connections_per_host)
-            .pool_idle_timeout(config.idle_timeout)
-            .connect_timeout(config.connect_timeout);
-        if !follow_redirects {
-            builder = builder.redirect(reqwest::redirect::Policy::none());
-        }
-        let client = match builder.build() {
-            Ok(client) => client,
+        match Self::try_with_pool_config_and_redirects(config, follow_redirects) {
+            Ok(protocol) => protocol,
             Err(error) => {
-                tracing::warn!(%error, "falling back to the default HTTP client");
-                Client::new()
+                tracing::error!(%error, "HTTP client initialization failed; failing closed");
+                Self {
+                    client: Err(format!("{error:#}")),
+                }
             }
-        };
+        }
+    }
 
-        Self { client }
+    /// Fallible constructor with explicit connection-pool and redirect policy.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the underlying `reqwest::Client` cannot be built.
+    pub fn try_with_pool_config_and_redirects(
+        config: &PoolConfig,
+        follow_redirects: bool,
+    ) -> Result<Self> {
+        let redirect_policy = if follow_redirects {
+            crate::http_client::RedirectPolicy::Follow
+        } else {
+            crate::http_client::RedirectPolicy::None
+        };
+        let http_config = crate::http_client::HttpClientConfig::default()
+            .with_pool_config(config)
+            .with_redirect_policy(redirect_policy)
+            // Streamed downloads and long-lived cache transfers manage their own
+            // retry/timeout cadence; keep read_timeout unconstrained on the
+            // pooled transfer client to avoid aborting slow server streams.
+            .with_read_timeout(None);
+        let client = crate::http_client::build_client(&http_config)?;
+        Ok(Self { client: Ok(client) })
     }
 
     /// Create an HTTP protocol handler with a custom client.
     pub fn with_client(client: Client) -> Self {
-        Self { client }
+        Self { client: Ok(client) }
     }
 
     /// Get a reference to the underlying reqwest client (for token refresh).
-    pub fn client(&self) -> &Client {
-        &self.client
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the client failed to initialize.
+    pub fn client(&self) -> Result<&Client> {
+        self.client
+            .as_ref()
+            .map_err(|err| anyhow::anyhow!("HTTP client unavailable: {err}"))
     }
 
     /// Apply HTTP-header credentials (`Bearer`, `Basic`, `Header`) to
@@ -275,7 +303,7 @@ impl HttpProtocol {
         request: &TransferRequest,
         auth: Option<&Credential>,
     ) -> Result<(TransferResult, ByteStream)> {
-        let mut builder = self.client.get(&request.url);
+        let mut builder = self.client()?.get(&request.url);
         builder = self.apply_headers_and_auth(builder, request, auth);
 
         // Handle resume.
@@ -353,7 +381,7 @@ impl HttpProtocol {
         request: &TransferRequest,
         auth: Option<&Credential>,
     ) -> Result<TransferResult> {
-        let mut builder = self.client.get(&request.url);
+        let mut builder = self.client()?.get(&request.url);
         builder = self.apply_headers_and_auth(builder, request, auth);
 
         // Handle resume: check existing file size and add Range header.
@@ -439,7 +467,7 @@ impl HttpProtocol {
                     resumed,
                 })
             }
-            TransferOutput::Callback(ref cb) => {
+            TransferOutput::Callback(cb) => {
                 let mut bytes_transferred: u64 = 0;
                 let mut stream = response.bytes_stream();
 
@@ -493,7 +521,7 @@ impl HttpProtocol {
         request: &TransferRequest,
         auth: Option<&Credential>,
     ) -> Result<TransferResult> {
-        let mut builder = self.client.put(&request.url);
+        let mut builder = self.client()?.put(&request.url);
         builder = self.apply_headers_and_auth(builder, request, auth);
 
         // Set the request body.
@@ -567,7 +595,7 @@ impl HttpProtocol {
         request: &TransferRequest,
         auth: Option<&Credential>,
     ) -> Result<TransferResult> {
-        let mut builder = self.client.post(&request.url);
+        let mut builder = self.client()?.post(&request.url);
         builder = self.apply_headers_and_auth(builder, request, auth);
 
         match &request.body {
@@ -642,7 +670,7 @@ impl HttpProtocol {
         request: &TransferRequest,
         auth: Option<&Credential>,
     ) -> Result<TransferResult> {
-        let mut builder = self.client.head(&request.url);
+        let mut builder = self.client()?.head(&request.url);
         builder = self.apply_headers_and_auth(builder, request, auth);
 
         let response = builder
@@ -671,7 +699,7 @@ impl HttpProtocol {
         request: &TransferRequest,
         auth: Option<&Credential>,
     ) -> Result<TransferResult> {
-        let mut builder = self.client.delete(&request.url);
+        let mut builder = self.client()?.delete(&request.url);
         builder = self.apply_headers_and_auth(builder, request, auth);
 
         let response = builder

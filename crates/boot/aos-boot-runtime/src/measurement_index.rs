@@ -8,7 +8,6 @@ use std::process::Command;
 use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
 use serde_json::Value;
-use sha2::{Digest as _, Sha256};
 
 use crate::image_profile::{BOOT_ROOT, IMAGE_PROFILE, PayloadSource};
 
@@ -426,17 +425,7 @@ fn is_lower_hex_digest(value: &str) -> bool {
 }
 
 fn sha256_file(path: &Path) -> Result<String> {
-    let mut file = fs::File::open(path)?;
-    let mut hasher = Sha256::new();
-    let mut buffer = [0_u8; 128 * 1024];
-    loop {
-        let read = file.read(&mut buffer)?;
-        if read == 0 {
-            break;
-        }
-        hasher.update(&buffer[..read]);
-    }
-    Ok(hex::encode(hasher.finalize()))
+    Ok(aos_core::Sha256Digest::of_file(path)?.hex())
 }
 
 #[cfg(test)]

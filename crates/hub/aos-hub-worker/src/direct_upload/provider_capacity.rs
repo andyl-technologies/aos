@@ -5,10 +5,26 @@
 //!
 //! Admission runs whenever occupancy or membership changes. A release, a
 //! canceled waiter or a new waiter grants waiters in class rotation, cutoff
-//! and FIFO order. A granted waiter collects its slots on its next poll. Wasm
-//! waiters poll on timers they own, because a release can run in another
-//! Durable Object's I/O context; waiters that one admission pass cannot reach
-//! poll less often.
+//! and FIFO order. A granted waiter collects its slots on its next poll.
+//!
+//! # Waiter timers
+//!
+//! Wasm waiters poll on timers they own, because a release can run in another
+//! Durable Object's I/O context. A Rust waker, or a timer or `waitUntil` task
+//! the releaser starts, would resume the waiter in the releaser's context and
+//! its provider I/O would fail there. workerd's
+//! `handle_cross_request_promise_resolution` flag does route a promise's
+//! settlement back to the request that created it, but a wakeup through it
+//! reaches the Rust task through the shared `wasm-bindgen` executor. Under
+//! sustained local overload such wakeups resumed tasks in another request's
+//! context after about two minutes, they arrived later than the waiters' own
+//! timers, and the isolate completed fewer requests; the pool does not use
+//! them.
+//!
+//! Only waiters that one admission pass could reach poll every few
+//! milliseconds. A waiter further back polls once per queue position beyond
+//! that window, up to a ceiling and its request cutoff, so a deep queue does
+//! not add a short timer per waiter to the busy event loop.
 //!
 //! Grants are not provider requests; only collected permits count against the
 //! maximum. Under load a waiter's timer fires tens of milliseconds late on the
@@ -80,9 +96,19 @@ pub(crate) fn bulk_limit(maximum: u32) -> u32 {
 #[cfg(any(target_arch = "wasm32", test))]
 const ADMISSIBLE_POLL: std::time::Duration = std::time::Duration::from_millis(5);
 
-/// Re-poll interval for a waiter behind at least a full pool of its own class.
+/// Re-poll interval per queue position a waiter is beyond one admission pass.
+///
+/// Each such position must first be collected by a waiter ahead of it, and a
+/// saturated pool collects about one permit every few tens of milliseconds.
 #[cfg(any(target_arch = "wasm32", test))]
 const QUEUED_POLL: std::time::Duration = std::time::Duration::from_millis(25);
+
+/// Longest re-poll interval of a queued waiter.
+///
+/// A queued waiter re-runs its admission checks, such as its request's
+/// cancellation, at least this often; its request cutoff bounds it as well.
+#[cfg(any(target_arch = "wasm32", test))]
+const MAX_QUEUED_POLL: std::time::Duration = std::time::Duration::from_millis(500);
 
 /// Bounds registered waiters, including grants not yet collected.
 const MAX_WAITERS: usize = 256;
@@ -396,24 +422,43 @@ impl Pool {
     /// One admission pass grants at most a full pool and its standby, and
     /// grants within a class follow cutoff and FIFO order. A waiter behind
     /// that many same-class waiters cannot be granted before some of them
-    /// leave, so it polls less often until then.
+    /// leave. It polls once per [`QUEUED_POLL`] for each position it is
+    /// beyond that window, so only the waiters admission could reach soon
+    /// keep the isolate's event loop busy. [`MAX_QUEUED_POLL`] and the
+    /// request cutoff bound the interval.
     #[cfg(any(target_arch = "wasm32", test))]
     fn poll_interval(&self, id: u64, class: Class) -> std::time::Duration {
         let waiters = self.waiters.borrow();
         let Some(current) = waiters.iter().find(|waiter| waiter.id == id) else {
             return ADMISSIBLE_POLL;
         };
-        let granted = current.granted.get();
         let order = (current.deadline, current.id);
         let ahead = waiters
             .iter()
             .filter(|waiter| waiter.class == class && (waiter.deadline, waiter.id) < order)
             .count();
-        if granted || ahead < (self.maximum + self.standby()) as usize {
-            ADMISSIBLE_POLL
-        } else {
-            QUEUED_POLL
+        let window = (self.maximum + self.standby()) as usize;
+        if current.granted.get() || ahead < window {
+            return ADMISSIBLE_POLL;
         }
+
+        let beyond = u32::try_from(ahead - window + 1).unwrap_or(u32::MAX);
+        let queued = QUEUED_POLL.saturating_mul(beyond).min(MAX_QUEUED_POLL);
+        match self.until_cutoff(current.deadline) {
+            Some(remaining) => queued.min(remaining),
+            None => queued,
+        }
+    }
+
+    /// Returns the runtime time left before a Unix-second request cutoff.
+    ///
+    /// Returns `None` without a cutoff or once it has passed; the waiter's
+    /// check has then already observed it.
+    #[cfg(any(target_arch = "wasm32", test))]
+    fn until_cutoff(&self, deadline: u64) -> Option<std::time::Duration> {
+        let cutoff = deadline.checked_mul(1000)?;
+        let remaining = cutoff.checked_sub(self.now()).filter(|left| *left > 0)?;
+        Some(std::time::Duration::from_millis(remaining))
     }
 
     /// Moves a granted waiter's slots from its grant into a held permit.
@@ -1147,7 +1192,7 @@ mod tests {
     async fn waiters_beyond_one_admission_pass_poll_less_often() {
         configure(2).unwrap();
         let occupied = acquire_class(2, Class::Foreground).await.unwrap();
-        let mut waiting = (0..4)
+        let mut waiting = (0..6)
             .map(|_| Box::pin(acquire_class(1, Class::Foreground)))
             .collect::<Vec<_>>();
         let mut metadata = Box::pin(acquire_class(1, Class::Metadata));
@@ -1170,8 +1215,9 @@ mod tests {
             .map(|(id, class)| pool.poll_interval(*id, *class))
             .collect::<Vec<_>>();
 
-        // The fourth foreground waiter has a full pool and its standby ahead
-        // of it. The metadata head keeps the short interval of its own class.
+        // From the fourth foreground waiter on, a full pool and its standby
+        // are ahead; each further position adds one queued interval. The
+        // metadata head keeps the short interval of its own class.
         assert_eq!(
             intervals,
             [
@@ -1179,6 +1225,8 @@ mod tests {
                 ADMISSIBLE_POLL,
                 ADMISSIBLE_POLL,
                 QUEUED_POLL,
+                QUEUED_POLL * 2,
+                QUEUED_POLL * 3,
                 ADMISSIBLE_POLL
             ]
         );
@@ -1187,6 +1235,45 @@ mod tests {
         drop(occupied);
         drop(metadata);
         drop(waiting);
+        assert_eq!(observation().active, 0);
+        configure(2).unwrap();
+    }
+
+    #[tokio::test]
+    async fn queued_intervals_are_bounded_by_a_ceiling_and_the_request_cutoff() {
+        configure(1).unwrap();
+        let occupied = acquire_class(1, Class::Foreground).await.unwrap();
+        let mut ahead = (0..40)
+            .map(|_| Box::pin(acquire_class_until(1, Class::Foreground, 10, &|| Ok(()))))
+            .collect::<Vec<_>>();
+        let mut deep = Box::pin(acquire_class_until(1, Class::Foreground, 60, &|| Ok(())));
+        let waker = futures_util::task::noop_waker();
+        let mut context = Context::from_waker(&waker);
+        for request in &mut ahead {
+            assert!(request.as_mut().poll(&mut context).is_pending());
+        }
+        assert!(deep.as_mut().poll(&mut context).is_pending());
+
+        let pool = POOL.with(|current| Rc::clone(&current.borrow()));
+        let deep_id = pool.next_waiter.get();
+        let interval = || pool.poll_interval(deep_id, Class::Foreground);
+
+        // Forty waiters ahead would mean a two-second interval; the ceiling
+        // keeps the waiter's own checks running.
+        assert_eq!(interval(), MAX_QUEUED_POLL);
+
+        // Near its cutoff the waiter wakes when the window closes. Once the
+        // cutoff has passed, its check has seen it and the ceiling applies.
+        pool.clock.set(59_900);
+        assert_eq!(interval(), std::time::Duration::from_millis(100));
+        pool.clock.set(60_000);
+        assert_eq!(interval(), MAX_QUEUED_POLL);
+
+        pool.clock.set(0);
+        drop(pool);
+        drop(deep);
+        drop(ahead);
+        drop(occupied);
         assert_eq!(observation().active, 0);
         configure(2).unwrap();
     }

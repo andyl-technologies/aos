@@ -5,7 +5,9 @@
 //! 32-byte Ed25519 public key, the committed OpenSSH trust line, an X.509
 //! certificate PEM, or a bare SubjectPublicKeyInfo PEM.
 
-use std::fs;
+use std::fs::{self, File};
+use std::io::Read as _;
+use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context as _, Result, bail};
@@ -13,9 +15,14 @@ use aos_release_format::digest::Sha256Digest;
 use base64::Engine as _;
 use ed25519_dalek::SigningKey;
 use ed25519_dalek::pkcs8::DecodePrivateKey as _;
+use rustix::fs::{Mode, OFlags, openat};
 use ssh_key::PrivateKey;
+use zeroize::Zeroizing;
 
 use crate::config::KeyMaterial;
+
+/// Upper bound for any private-key file read into memory.
+const MAX_PRIVATE_KEY_BYTES: u64 = 256 * 1024;
 
 /// A private key resolved from configuration together with its public identity.
 pub enum LoadedKey {
@@ -59,7 +66,7 @@ impl LoadedKey {
                 private_key,
                 trust_line,
             } => {
-                let pem = read_text(private_key, "OpenSSH private key")?;
+                let pem = read_private_key_text(private_key, "OpenSSH private key")?;
                 let key = PrivateKey::from_openssh(pem.trim())
                     .with_context(|| format!("parsing {}", private_key.display()))?;
                 if key.is_encrypted() {
@@ -78,7 +85,7 @@ impl LoadedKey {
                 private_key,
                 certificate,
             } => Ok(Self::Rsa {
-                private_key_path: require_nonempty_file(private_key, "RSA private key")?,
+                private_key_path: validate_private_key_file(private_key, "RSA private key")?,
                 public_path: certificate.clone(),
                 certificate: true,
             }),
@@ -86,7 +93,7 @@ impl LoadedKey {
                 private_key,
                 public_key,
             } => Ok(Self::Rsa {
-                private_key_path: require_nonempty_file(private_key, "RSA private key")?,
+                private_key_path: validate_private_key_file(private_key, "RSA private key")?,
                 public_path: public_key.clone(),
                 certificate: false,
             }),
@@ -136,39 +143,104 @@ impl LoadedKey {
     }
 }
 
-fn read_text(path: &Path, label: &str) -> Result<String> {
-    fs::read_to_string(path).with_context(|| format!("reading {label} {}", path.display()))
+fn open_private_key_file(path: &Path, label: &str) -> Result<File> {
+    let descriptor = openat(
+        rustix::fs::CWD,
+        path,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .with_context(|| format!("opening {label} {}", path.display()))?;
+    let file = File::from(descriptor);
+    let metadata = file
+        .metadata()
+        .with_context(|| format!("inspecting {label} {}", path.display()))?;
+    if !metadata.is_file() || metadata.len() == 0 {
+        bail!("{label} {} is not a nonempty regular file", path.display());
+    }
+    if metadata.len() > MAX_PRIVATE_KEY_BYTES {
+        bail!(
+            "{label} {} exceeds the {MAX_PRIVATE_KEY_BYTES}-byte private-key limit",
+            path.display()
+        );
+    }
+    let mode = metadata.permissions().mode() & 0o7777;
+    if mode & 0o077 != 0 {
+        bail!(
+            "{label} {} must not be group- or world-accessible (mode {mode:04o})",
+            path.display()
+        );
+    }
+    Ok(file)
+}
+
+fn validate_private_key_file(path: &Path, label: &str) -> Result<PathBuf> {
+    let _file = open_private_key_file(path, label)?;
+    Ok(path.to_path_buf())
+}
+
+fn read_private_key_text(path: &Path, label: &str) -> Result<Zeroizing<String>> {
+    let file = open_private_key_file(path, label)?;
+    let mut raw = Zeroizing::new(Vec::new());
+    file.take(MAX_PRIVATE_KEY_BYTES + 1)
+        .read_to_end(&mut raw)
+        .with_context(|| format!("reading {label} {}", path.display()))?;
+    if u64::try_from(raw.len()).unwrap_or(u64::MAX) > MAX_PRIVATE_KEY_BYTES {
+        bail!(
+            "{label} {} exceeds the {MAX_PRIVATE_KEY_BYTES}-byte private-key limit",
+            path.display()
+        );
+    }
+    let text = String::from_utf8(std::mem::take(&mut *raw)).map_err(|error| {
+        // Ensure invalid UTF-8 bytes are still wiped before returning.
+        let _ = Zeroizing::new(error.into_bytes());
+        anyhow::anyhow!("{label} {} is not valid UTF-8", path.display())
+    })?;
+    Ok(Zeroizing::new(text))
 }
 
 /// Decodes the base64 body of a single PEM block with the given label.
 ///
-/// PEM parsing is done here rather than through the key crates so the
-/// adapter does not depend on optional `pem` features being unified into
-/// the workspace build.
-fn read_pem_body(path: &Path, label: &str) -> Result<Vec<u8>> {
-    let text = read_text(path, &format!("{label} PEM"))?;
+/// Rejects files with multiple PEM blocks, PEM headers, or any non-whitespace
+/// content outside the single `BEGIN`/`END` envelope.
+fn read_pem_body(path: &Path, label: &str) -> Result<Zeroizing<Vec<u8>>> {
+    let text = read_private_key_text(path, &format!("{label} PEM"))?;
     let begin = format!("-----BEGIN {label}-----");
     let end = format!("-----END {label}-----");
-    let start = text
-        .find(&begin)
-        .with_context(|| format!("{} lacks a {label} PEM block", path.display()))?
-        + begin.len();
-    let stop = text[start..]
-        .find(&end)
-        .with_context(|| format!("{} has an unterminated {label} PEM block", path.display()))?;
-    let body: String = text[start..start + stop].lines().map(str::trim).collect();
-    base64::engine::general_purpose::STANDARD
-        .decode(body)
-        .with_context(|| format!("decoding {label} PEM in {}", path.display()))
-}
 
-fn require_nonempty_file(path: &Path, label: &str) -> Result<PathBuf> {
-    let metadata =
-        fs::metadata(path).with_context(|| format!("reading {label} {}", path.display()))?;
-    if !metadata.is_file() || metadata.len() == 0 {
-        bail!("{label} {} is not a nonempty regular file", path.display());
+    let lines: Vec<&str> = text
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect();
+    if lines.len() < 3
+        || lines.first() != Some(&begin.as_str())
+        || lines.last() != Some(&end.as_str())
+    {
+        bail!(
+            "{} must contain exactly one {label} PEM block with no surrounding text",
+            path.display()
+        );
     }
-    Ok(path.to_path_buf())
+    let body_lines = &lines[1..lines.len() - 1];
+    let mut body = Zeroizing::new(String::new());
+    for line in body_lines {
+        if line.starts_with("-----") || line.contains(':') || line.chars().any(char::is_whitespace)
+        {
+            bail!(
+                "{} contains unexpected PEM markers or headers inside its {label} block",
+                path.display()
+            );
+        }
+        body.push_str(line);
+    }
+    if body.is_empty() {
+        bail!("{} has an empty {label} PEM body", path.display());
+    }
+    let decoded = base64::engine::general_purpose::STANDARD
+        .decode(body.as_bytes())
+        .with_context(|| format!("decoding {label} PEM in {}", path.display()))?;
+    Ok(Zeroizing::new(decoded))
 }
 
 /// Requires the configured trust line to carry exactly this key's public blob.
@@ -202,7 +274,7 @@ pub(crate) mod tests {
         0x20,
     ];
 
-    /// Writes a PKCS#8 PEM for a fixed seed and returns its path.
+    /// Writes a PKCS#8 PEM for a fixed seed with private permissions and returns its path.
     pub(crate) fn write_ed25519_pem(dir: &Path, seed: [u8; 32]) -> PathBuf {
         let mut der = PKCS8_ED25519_PREFIX.to_vec();
         der.extend(seed);
@@ -213,10 +285,12 @@ pub(crate) mod tests {
             format!("-----BEGIN PRIVATE KEY-----\n{body}\n-----END PRIVATE KEY-----\n"),
         )
         .unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
         path
     }
 
-    /// Writes an OpenSSH private key for a fixed seed and returns its path and blob.
+    /// Writes an OpenSSH private key for a fixed seed with private permissions
+    /// and returns its path and blob.
     pub(crate) fn write_openssh_key(dir: &Path, seed: [u8; 32]) -> (PathBuf, String) {
         let keypair = Ed25519Keypair::from_seed(&seed);
         let key = PrivateKey::new(KeypairData::Ed25519(keypair), "test").unwrap();
@@ -226,6 +300,7 @@ pub(crate) mod tests {
             key.to_openssh(ssh_key::LineEnding::LF).unwrap().as_bytes(),
         )
         .unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
         let blob = key
             .public_key()
             .to_openssh()
@@ -275,5 +350,69 @@ pub(crate) mod tests {
             trust_line: "alias:Ed25519:AAAA".into(),
         };
         assert!(LoadedKey::load(&mismatched).is_err());
+    }
+
+    #[test]
+    fn rejects_symlink_and_permissive_mode_private_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = write_ed25519_pem(dir.path(), [7_u8; 32]);
+
+        let link = dir.path().join("link.pem");
+        std::os::unix::fs::symlink(&path, &link).unwrap();
+        assert!(LoadedKey::load(&KeyMaterial::Ed25519Pkcs8Pem { private_key: link }).is_err());
+
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o640)).unwrap();
+        assert!(
+            LoadedKey::load(&KeyMaterial::Ed25519Pkcs8Pem {
+                private_key: path.clone(),
+            })
+            .is_err()
+        );
+
+        let rsa_private = dir.path().join("rsa.pem");
+        let rsa_pub = dir.path().join("rsa.pub.pem");
+        fs::write(&rsa_private, b"private").unwrap();
+        fs::write(&rsa_pub, b"public").unwrap();
+        fs::set_permissions(&rsa_private, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(
+            LoadedKey::load(&KeyMaterial::RsaPublicPem {
+                private_key: rsa_private.clone(),
+                public_key: rsa_pub.clone(),
+            })
+            .is_err()
+        );
+        fs::set_permissions(&rsa_private, fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(
+            LoadedKey::load(&KeyMaterial::RsaPublicPem {
+                private_key: rsa_private,
+                public_key: rsa_pub,
+            })
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn pem_parser_requires_a_strict_single_block() {
+        let dir = tempfile::tempdir().unwrap();
+        let valid_path = write_ed25519_pem(dir.path(), [9_u8; 32]);
+        let valid = fs::read_to_string(&valid_path).unwrap();
+
+        for (name, content) in [
+            ("multi-block.pem", format!("{valid}{valid}")),
+            ("leading-garbage.pem", format!("comment\n{valid}")),
+            ("trailing-garbage.pem", format!("{valid}trailing\n")),
+            (
+                "empty-body.pem",
+                "-----BEGIN PRIVATE KEY-----\n-----END PRIVATE KEY-----\n".to_owned(),
+            ),
+        ] {
+            let path = dir.path().join(name);
+            fs::write(&path, content).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+            assert!(
+                read_pem_body(&path, "PRIVATE KEY").is_err(),
+                "{name} must be rejected"
+            );
+        }
     }
 }

@@ -300,29 +300,6 @@ async fn execute_stage_observed_inner(
     .await
     .map_err(|error| diagnostics::at(Phase::Binding, error))?;
     validate_publication(&object, &config, work, &publication, &deployment)?;
-    let source = if work.operation.destination() {
-        let expected = match &work.operation {
-            Action::CreateDestination {
-                verified_stage_receipt_digest,
-            }
-            | Action::CopyDestinationPart {
-                verified_stage_receipt_digest,
-                ..
-            }
-            | Action::CompleteDestination {
-                verified_stage_receipt_digest,
-                ..
-            }
-            | Action::AbortDestination {
-                verified_stage_receipt_digest,
-                ..
-            } => verified_stage_receipt_digest.clone(),
-            _ => anyhow::bail!("invalid destination stage operation"),
-        };
-        Some(source_proof(env, work, &expected).await?)
-    } else {
-        None
-    };
 
     // Reserve the provider slot only now: every turn above is a journal or
     // configuration read. Begin opens a durable pending turn, so the slot is
@@ -355,6 +332,36 @@ async fn execute_stage_observed_inner(
             leased
         }
         None => work,
+    };
+
+    // The source journal validates the read lease, so the proof uses the
+    // leased request: a deferred identity carries no lease and is refused.
+    let source = if work.operation.destination() {
+        let expected = match &work.operation {
+            Action::CreateDestination {
+                verified_stage_receipt_digest,
+            }
+            | Action::CopyDestinationPart {
+                verified_stage_receipt_digest,
+                ..
+            }
+            | Action::CompleteDestination {
+                verified_stage_receipt_digest,
+                ..
+            }
+            | Action::AbortDestination {
+                verified_stage_receipt_digest,
+                ..
+            } => verified_stage_receipt_digest.clone(),
+            _ => anyhow::bail!("invalid destination stage operation"),
+        };
+        Some(
+            source_proof(env, work, &expected)
+                .await
+                .map_err(|error| diagnostics::at(Phase::SourceProof, error))?,
+        )
+    } else {
+        None
     };
 
     let reply = timed(

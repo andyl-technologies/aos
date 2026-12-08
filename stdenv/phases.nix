@@ -2,10 +2,9 @@
 #
 # Provides parameterized phase functions for:
 #   autoconfPhases  — configure / make / make install
-#   cmakePhases     — cmake -B build / cmake --build / cmake --install
-#   mesonPhases     — meson setup / meson compile / meson install
 #   goPhases        — go build
 #   cargoPhases     — cargo build --release
+#   bazelPhases     — bazel build
 #
 # Each returns a list of { name; script; } records for mkDerivation's `phases`.
 #
@@ -81,8 +80,27 @@ let
     '';
   };
 
-  fixupPhaseFor = stripCommand: {
+  # Reuse the canonical fixup phase definitions from lib/derivations.nix so
+  # phase templates stay aligned on multi-output stripping, RPATH shrinking,
+  # and cross-target validation without duplicating the script.
+  derivationPhases = (import ../lib/derivations.nix {system = "x86_64-linux";}).phases;
+  inherit
+    (derivationPhases)
+    fixupPhaseFor
+    fixupPhase
+    crossElfFixupPhase
+    darwinCrossFixupPhase
+    ;
+
+  # Bootstrap toolchain stages (stdenv/toolchains/lib/mk-autotools-tool.nix)
+  # invoke `autoconfPhases` with every fixup action disabled (`dontStrip`,
+  # `dontPatchShebangs`, `dontPatchELF`, `dontValidateRunpath`, `dontMoveDocs`).
+  # Preserve the exact historical fixup script bytes for `autoconfPhases` so
+  # deduplicating `fixupPhase` across language builders does not invalidate
+  # every audited bootstrap toolchain and stdenv store path.
+  bootstrapAutotoolsFixupPhase = {
     name = "fixup";
+    _aosStandardFixup = true;
     script = ''
       object_format="''${AOS_OBJECT_FORMAT:-elf}"
 
@@ -95,26 +113,26 @@ let
       if [ -z "''${dontStrip:-}" ]; then
         echo "stripping..."
         archive_strip_flags=-S
-        case "$(${stripCommand} --help 2>&1 || true)" in
+        case "$(strip --help 2>&1 || true)" in
           *--enable-deterministic-archives*) archive_strip_flags='-D -S' ;;
         esac
         find "$out" -type f \( -name '*.so*' -o -name '*.dylib' -o -name '*.dylib.*' \) \
-          -exec chmod u+w {} \; -exec ${stripCommand} --strip-unneeded {} \; 2>/dev/null || true
+          -exec chmod u+w {} \; -exec strip --strip-unneeded {} \; 2>/dev/null || true
         # Use deterministic headers where strip supports them; older bootstrap
         # tools still need their original archive-strip operation.
         find "$out" -type f -name '*.a' \
-          -exec chmod u+w {} \; -exec ${stripCommand} $archive_strip_flags {} \; 2>/dev/null || true
+          -exec chmod u+w {} \; -exec strip $archive_strip_flags {} \; 2>/dev/null || true
         if [ -d "$out/bin" ]; then
           find "$out/bin" -type f \
-            -exec chmod u+w {} \; -exec ${stripCommand} -s {} \; 2>/dev/null || true
+            -exec chmod u+w {} \; -exec strip -s {} \; 2>/dev/null || true
         fi
         if [ -d "$out/sbin" ]; then
           find "$out/sbin" -type f \
-            -exec chmod u+w {} \; -exec ${stripCommand} -s {} \; 2>/dev/null || true
+            -exec chmod u+w {} \; -exec strip -s {} \; 2>/dev/null || true
         fi
         if [ -d "$out/libexec" ]; then
           find "$out/libexec" -type f \
-            -exec chmod u+w {} \; -exec ${stripCommand} -s {} \; 2>/dev/null || true
+            -exec chmod u+w {} \; -exec strip -s {} \; 2>/dev/null || true
         fi
       fi
 
@@ -217,29 +235,6 @@ let
       fi
     '';
   };
-
-  fixupPhase = fixupPhaseFor "strip";
-
-  # Language builders bypass mkDerivation's default phase selection. Their
-  # Linux cross outputs must still use the selected target strip.
-  crossElfFixupPhase = fixupPhaseFor "\"$STRIP\"";
-
-  # Preserve the native phase bytes while avoiding grep -q's intentional
-  # early pipe close for large Mach-O archives in Darwin cross builds.
-  darwinCrossFixupPhase = let
-    crossFixupPhase = fixupPhaseFor "\"$STRIP\"";
-    script =
-      builtins.replaceStrings
-      [
-        "    if ! echo \"$header\" | grep -q \"$expected_cpu\"; then\n      echo \"Mach-O architecture mismatch in $f: expected $expected_cpu\" >&2\n      echo \"$header\" >&2\n      exit 1\n    fi"
-      ]
-      [
-        "    case \"$header\" in\n      *\"$expected_cpu\"*) ;;\n      *)\n        echo \"Mach-O architecture mismatch in $f: expected $expected_cpu\" >&2\n        echo \"$header\" >&2\n        exit 1\n        ;;\n    esac"
-      ]
-      crossFixupPhase.script;
-  in
-    assert script != crossFixupPhase.script;
-      crossFixupPhase // {inherit script;};
 in rec {
   inherit fixupPhase crossElfFixupPhase darwinCrossFixupPhase;
 
@@ -307,108 +302,7 @@ in rec {
           make install DESTDIR="" $installFlags
         '';
       }
-      fixupPhase
-    ];
-
-  # CMake
-  cmakePhases = {doCheck ? true}:
-    [
-      unpackPhase
-      {
-        name = "configure";
-        script = ''
-          cmake -B build \
-            -DCMAKE_INSTALL_PREFIX="$out" \
-            -DCMAKE_BUILD_TYPE=Release \
-            -DCMAKE_INSTALL_LIBDIR=lib \
-            -DCMAKE_INSTALL_INCLUDEDIR=include \
-            -DCMAKE_C_FLAGS="-O2 -pipe" \
-            -DCMAKE_CXX_FLAGS="-O2 -pipe" \
-            $cmakeFlags
-        '';
-      }
-      {
-        name = "build";
-        script = ''
-          cmake --build build -j$NIX_BUILD_CORES
-        '';
-      }
-    ]
-    ++ (
-      if doCheck
-      then [
-        {
-          name = "check";
-          script = ''
-            if [ -n "''${AOS_CROSS_COMPILING:-}" ]; then
-              echo "skipping target runtime checks while cross-compiling for $AOS_TARGET_PLATFORM"
-            else
-              cd build && ctest --output-on-failure -j$NIX_BUILD_CORES
-            fi
-          '';
-        }
-      ]
-      else []
-    )
-    ++ [
-      {
-        name = "install";
-        script = ''
-          cmake --install build
-        '';
-      }
-      fixupPhase
-    ];
-
-  # Meson + Ninja
-  mesonPhases = {
-    doCheck ? true,
-    mesonTestFlags ? "",
-  }:
-    [
-      unpackPhase
-      {
-        name = "configure";
-        script = ''
-          meson setup build \
-            --prefix="$out" \
-            --buildtype=release \
-            --libdir=lib \
-            -Ddefault_library=both \
-            $mesonFlags
-        '';
-      }
-      {
-        name = "build";
-        script = ''
-          meson compile -C build -j$NIX_BUILD_CORES
-        '';
-      }
-    ]
-    ++ (
-      if doCheck
-      then [
-        {
-          name = "check";
-          script = ''
-            if [ -n "''${AOS_CROSS_COMPILING:-}" ]; then
-              echo "skipping target runtime checks while cross-compiling for $AOS_TARGET_PLATFORM"
-            else
-              meson test -C build --no-rebuild ${mesonTestFlags}
-            fi
-          '';
-        }
-      ]
-      else []
-    )
-    ++ [
-      {
-        name = "install";
-        script = ''
-          meson install -C build --no-rebuild
-        '';
-      }
-      fixupPhase
+      bootstrapAutotoolsFixupPhase
     ];
 
   # Go
@@ -980,86 +874,6 @@ in rec {
       fixupPhase
     ];
 
-  # Python (setuptools / PEP 517)
-  pythonPhases = [
-    unpackPhase
-    {
-      name = "configure";
-      script = ''
-        export PYTHONDONTWRITEBYTECODE=1
-      '';
-    }
-    {
-      name = "build";
-      script = ''
-        if [ -f pyproject.toml ]; then
-          python3 -m build --no-isolation --wheel
-        elif [ -f setup.py ]; then
-          python3 setup.py build
-        fi
-      '';
-    }
-    {
-      name = "install";
-      script = ''
-        if [ -f pyproject.toml ]; then
-          python3 -m installer --destdir="$out" dist/*.whl
-        elif [ -f setup.py ]; then
-          python3 setup.py install --prefix="$out" --optimize=1
-        fi
-      '';
-    }
-    fixupPhase
-  ];
-
-  defaultPhases = autoconfPhases {};
-
-  copyPhases = [
-    unpackPhase
-    {
-      name = "install";
-      script = ''
-        mkdir -p "$out"
-        cp -r . "$out/"
-      '';
-    }
-  ];
-
-  kernelPhases = [
-    unpackPhase
-    {
-      name = "configure";
-      script = ''
-        if [ -f "$kernelConfig" ]; then
-          cp "$kernelConfig" .config
-        else
-          make defconfig ARCH=x86
-        fi
-      '';
-    }
-    {
-      name = "build";
-      script = ''
-        make -j$NIX_BUILD_CORES \
-          ARCH=x86 \
-          bzImage modules \
-          $makeFlags
-      '';
-    }
-    {
-      name = "install";
-      script = ''
-        mkdir -p "$out/boot" "$out/lib/modules"
-        make modules_install \
-          INSTALL_MOD_PATH="$out" \
-          ARCH=x86
-        cp arch/x86/boot/bzImage "$out/boot/vmlinuz"
-        cp System.map "$out/boot/System.map"
-        cp .config "$out/boot/config"
-      '';
-    }
-  ];
-
   # Bazel (two-phase: fetchBazelDeps FOD + offline build)
   #
   # Returns phases that unpack deps from a fetchBazelDeps FOD, patchelf
@@ -1072,13 +886,19 @@ in rec {
     bazel,
     # Java runtime
     jdk,
-    # Packages for PATH (same list used in fetchBazelDeps)
+    # Packages for Bazel action/repo PATH (strictly Nix-provided)
     tools,
+    # Packages for the outer build phase PATH (defaults to tools + jdk + bazel + patchelf)
+    buildPathTools ? tools ++ [jdk bazel patchelf],
+    # Store-backed bash wrapper derivation (provides /bin/bash-with-path)
+    bashWrapper,
+    # Store-backed glibc compatibility symlink directory for Rust link actions
+    rustLinkLibs,
     # ccWrapper (provides nix-support/dynamic-linker)
     bootstrapTools,
     # For patchelfing downloaded ELF binaries
     patchelf,
-    # Bash package (for wrapper script)
+    # Bash package
     bash,
     # CA cert bundle (optional)
     caCertificates ? null,
@@ -1097,6 +917,9 @@ in rec {
   }: let
     toolsPath = builtins.concatStringsSep ":" (
       builtins.map (d: "${builtins.toString d}/bin") tools
+    );
+    buildPath = builtins.concatStringsSep ":" (
+      builtins.map (d: "${builtins.toString d}/bin") buildPathTools
     );
     flagsStr = builtins.concatStringsSep " " bazelFlags;
     buildFlagsStr = builtins.concatStringsSep " " bazelBuildFlags;
@@ -1199,69 +1022,86 @@ in rec {
     {
       name = "build";
       script = ''
-                  # Set up environment
-                  INTERP=$(cat "${bootstrapTools}/nix-support/dynamic-linker")
-                  BT_LIB=$(dirname "$INTERP")
-                  mkdir -p "$TMPDIR/rust-link-libs"
-                  for compat_lib in util:1 rt:1 dl:2 pthread:0; do
-                    compat_name="''${compat_lib%%:*}"
-                    compat_soname="''${compat_lib##*:}"
-                    if [ -e "$BT_LIB/lib$compat_name.so.$compat_soname" ]; then
-                      ln -sf "$BT_LIB/lib$compat_name.so.$compat_soname" "$TMPDIR/rust-link-libs/lib$compat_name.so"
-                    fi
-                  done
-                  export CARGO_BUILD_RUSTFLAGS="-Lnative=$TMPDIR/rust-link-libs -Lnative=$BT_LIB -C link-arg=-Wl,-dynamic-linker,$INTERP -C link-arg=-Wl,-rpath,$BT_LIB"
-                  echo "build --linkopt=-L$TMPDIR/rust-link-libs" >> .bazelrc
-                  echo "build --host_linkopt=-L$TMPDIR/rust-link-libs" >> .bazelrc
+        # Set up environment
+        INTERP=$(cat "${bootstrapTools}/nix-support/dynamic-linker")
+        BT_LIB=$(dirname "$INTERP")
+        export AOS_BAZEL_RUST_LINK_LIBS="${rustLinkLibs}"
+        export CARGO_BUILD_RUSTFLAGS="-Lnative=${rustLinkLibs} -Lnative=$BT_LIB -C link-arg=-Wl,-dynamic-linker,$INTERP -C link-arg=-Wl,-rpath,$BT_LIB"
+        echo "build --linkopt=-L${rustLinkLibs}" >> .bazelrc
+        echo "build --host_linkopt=-L${rustLinkLibs}" >> .bazelrc
 
-                  # Create bash wrapper with PATH for genrules
-                  mkdir -p $TMPDIR/bazel-tools
-                  cat > $TMPDIR/bazel-tools/bash-with-path << BASHWRAP
-        #!${bash}/bin/bash
-        export PATH="${toolsPath}:\$PATH"
-        export LD_LIBRARY_PATH="$BT_LIB''${LD_LIBRARY_PATH:+:\$LD_LIBRARY_PATH}"
-        exec ${bash}/bin/bash "\$@"
-        BASHWRAP
-                  chmod +x $TMPDIR/bazel-tools/bash-with-path
-
-                  export HOME="$TMPDIR/bazel-home"
-                  mkdir -p "$HOME"
-                  export JAVA_HOME="${jdk}"
-                  ${
+        export HOME="$TMPDIR/bazel-home"
+        mkdir -p "$HOME"
+        export JAVA_HOME="${jdk}"
+        ${
           if caCertificates != null
           then ''export SSL_CERT_FILE="${caCertificates}/etc/ssl/certs/ca-certificates.crt"''
           else ""
         }
-                  export PATH="${toolsPath}:${jdk}/bin:${bazel}/bin:$PATH"
-                  export CMAKE_POLICY_VERSION_MINIMUM=3.5
-                  if [ -n "''${AOS_BAZEL_DISK_CACHE:-}" ]; then
-                    echo "build --disk_cache=$AOS_BAZEL_DISK_CACHE" >> .bazelrc
-                    echo "build --experimental_disk_cache_gc_max_size=50G" >> .bazelrc
-                    echo "build --experimental_disk_cache_gc_max_age=14d" >> .bazelrc
-                  fi
+        # Lock PATH strictly to Nix-provided store tool directories with no
+        # ambient fallback.
+        export PATH="${buildPath}"
+        export CMAKE_POLICY_VERSION_MINIMUM=3.5
+        if [ -n "''${AOS_BAZEL_DISK_CACHE:-}" ]; then
+          echo "build --disk_cache=$AOS_BAZEL_DISK_CACHE" >> .bazelrc
+          echo "build --experimental_disk_cache_gc_max_size=50G" >> .bazelrc
+          echo "build --experimental_disk_cache_gc_max_age=14d" >> .bazelrc
+        fi
 
-                  # Unset C_INCLUDE_PATH to prevent #include_next breakage
-                  unset C_INCLUDE_PATH CPATH CPLUS_INCLUDE_PATH
+        # Unset C_INCLUDE_PATH to prevent #include_next breakage
+        unset C_INCLUDE_PATH CPATH CPLUS_INCLUDE_PATH
 
-                  ${preBuild}
+        ${preBuild}
 
-                  BAZEL_USE_CPP_ONLY_TOOLCHAIN=1 \
-                  USER=nix \
-                  bazel --batch \
-                    --output_base="$TMPDIR/output" \
-                    --output_user_root="$TMPDIR/tmp" \
-                    --server_javabase="${jdk}" \
-                    build ${bazelTarget} \
-                    --curses=no \
-                    --verbose_failures \
-                    --jobs $NIX_BUILD_CORES \
-                    ${flagsStr} \
-                    ${buildFlagsStr} \
-                    --action_env=PATH=${toolsPath} \
-                    --host_action_env=PATH=${toolsPath} \
-                    --action_env=LD_LIBRARY_PATH=$BT_LIB \
-                    --host_action_env=LD_LIBRARY_PATH=$BT_LIB \
-                    --shell_executable=$TMPDIR/bazel-tools/bash-with-path
+        if [ -n "''${AOS_BAZEL_REMOTE_SOCKET:-}" ]; then
+          if [ ! -S "$AOS_BAZEL_REMOTE_SOCKET" ]; then
+            echo "AOS_BAZEL_REMOTE_SOCKET is not an accessible Unix socket: $AOS_BAZEL_REMOTE_SOCKET" >&2
+            exit 1
+          fi
+          echo "build --remote_cache=unix://$AOS_BAZEL_REMOTE_SOCKET" >> .bazelrc
+          if [ "''${AOS_BAZEL_REMOTE_EXEC:-}" = "1" ]; then
+            echo "build --remote_executor=unix://$AOS_BAZEL_REMOTE_SOCKET" >> .bazelrc
+            echo "build --spawn_strategy=remote,standalone" >> .bazelrc
+          fi
+        fi
+
+        bazel_jobs="''${NIX_BUILD_CORES:-0}"
+        if [ "$bazel_jobs" -le 0 ] 2>/dev/null; then
+          bazel_jobs="$(nproc 2>/dev/null || echo 1)"
+        fi
+
+        BAZEL_USE_CPP_ONLY_TOOLCHAIN=1 \
+        USER=nix \
+        bazel \
+          --nosystem_rc \
+          --nohome_rc \
+          --batch \
+          --output_base="$TMPDIR/output" \
+          --output_user_root="$TMPDIR/tmp" \
+          --server_javabase="${jdk}" \
+          build ${bazelTarget} \
+          --curses=no \
+          --verbose_failures \
+          --jobs "$bazel_jobs" \
+          ${flagsStr} \
+          ${buildFlagsStr} \
+          --incompatible_strict_action_env \
+          --sandbox_block_path=/bin/sh \
+          --repo_env=BAZEL_SH=${bash}/bin/bash \
+          --repo_env=PATH=${toolsPath} \
+          --action_env=LANG=C \
+          --action_env=LC_ALL=C \
+          --action_env=TZ=UTC \
+          --action_env=SOURCE_DATE_EPOCH=1 \
+          --host_action_env=LANG=C \
+          --host_action_env=LC_ALL=C \
+          --host_action_env=TZ=UTC \
+          --host_action_env=SOURCE_DATE_EPOCH=1 \
+          --action_env=PATH=${toolsPath} \
+          --host_action_env=PATH=${toolsPath} \
+          --action_env=LD_LIBRARY_PATH=$BT_LIB \
+          --host_action_env=LD_LIBRARY_PATH=$BT_LIB \
+          --shell_executable=${bashWrapper}/bin/bash-with-path
       '';
     }
     {

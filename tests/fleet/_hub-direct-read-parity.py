@@ -307,7 +307,7 @@ def assert_direct_full_index_parity(snapshots, source_commit):
     if set(snapshots) != set(READ_MODES) or not re.fullmatch(r"[0-9a-f]{64}", source_commit):
         raise ValueError("full index parity topology or source differs")
     selected = snapshots["hybrid"]
-    required = ("packages", "versions", "platforms", "keys", "releases", "release_records", "channels",
+    required = ("packages", "versions", "platforms", "keys", "releases", "release_notes", "channels",
         "channel_floors", "channel_partitions", "catalog_artifacts", "artifact_snapshots", "release_artifacts",
         "documentation", "container_roots", "container_closure_members", "container_evidence",
         "container_provenance", "container_layers", "browse_catalogs", "browse_nodes")
@@ -546,7 +546,7 @@ def prepare_direct_documented_surface(client, tools):
             [selected['apr'], 'publish', selected['hubPackage'], '--registry', 'external-direct-docs',
                 '--key-id', 'initial'],
             [selected['apr'], 'release', '1.0.1', '--registry', 'external-direct-docs', '--key-id', 'initial',
-                '--channel', 'stable', '--cache-url', selected['cacheUrl'],
+                '--channel', 'stable', '--count', '256', '--cache-url', selected['cacheUrl'],
                 '--upload-url', 'file://' + selected['surface']],
             [selected['apr'], 'verify', '--registry', 'external-direct-docs'],
         ]

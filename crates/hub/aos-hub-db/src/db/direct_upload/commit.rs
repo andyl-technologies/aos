@@ -112,7 +112,7 @@ impl Database {
                 .iter()
                 .map(|item| (item.commit.record, item.statements.clone()))
                 .collect();
-            self.checked_direct_group(&group).await.is_ok()
+            self.checked_direct_group(&group, false).await.is_ok()
         } else {
             false
         };
@@ -238,7 +238,17 @@ impl Database {
                 "UPDATE direct_upload_sessions SET state = 'committed', completed_at = ?4,
                updated_at = ?4, resource_version = resource_version + 1
              WHERE deployment_id = ?1 AND session_id = ?2 AND resource_version = ?3
-               AND state = 'staged_verified'",
+               AND state = 'staged_verified'
+               AND NOT EXISTS (
+                 SELECT 1 FROM direct_upload_abort_intents a
+                 WHERE a.deployment_id = direct_upload_sessions.deployment_id
+                   AND a.session_id = direct_upload_sessions.session_id
+               )
+               AND EXISTS (
+                 SELECT 1 FROM direct_upload_baselines b
+                 WHERE b.deployment_id = direct_upload_sessions.deployment_id
+                   AND b.session_id = direct_upload_sessions.session_id
+               )",
                 vals![
                     deployment,
                     evidence.session_id,

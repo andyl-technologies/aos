@@ -81,14 +81,6 @@ impl SftpBackend {
 
 #[async_trait]
 impl CacheBackend for SftpBackend {
-    fn transfer_manager(&self) -> Option<&TransferEngine> {
-        Some(self.engine.as_ref())
-    }
-
-    fn transfer_options(&self) -> TransferOptions {
-        self.transfer.clone()
-    }
-
     async fn exists(&self, relative_path: &str) -> Result<bool> {
         let url = self.remote_url(relative_path.trim_start_matches('/'));
         let result = self.engine.head(&url).await?;
@@ -117,6 +109,67 @@ impl CacheBackend for SftpBackend {
         Ok(Some(super::StaticFileIdentity { byte_size, sha256 }))
     }
 
+    async fn put_static_file(
+        &self,
+        relative_path: &str,
+        source: &std::path::Path,
+        content_type: Option<&str>,
+        cache_control: Option<&str>,
+        content_disposition: Option<&str>,
+        sha256: Option<&str>,
+    ) -> Result<()> {
+        let url = self.remote_url(relative_path);
+        let mut req = TransferRequest::put_file(&url, source.to_path_buf());
+        add_static_metadata_headers(
+            &mut req,
+            content_type,
+            cache_control,
+            content_disposition,
+            sha256,
+        );
+        self.engine
+            .execute(req)
+            .await
+            .with_context(|| format!("uploading static file via SFTP: {url}"))?;
+        Ok(())
+    }
+    async fn get_static_object(
+        &self,
+        relative_path: &str,
+        max_bytes: usize,
+    ) -> Result<Option<(Vec<u8>, ObjectVersion)>> {
+        validate_relative_path(relative_path)?;
+        let url = self.remote_url(relative_path);
+
+        let object = read_small_object(&self.engine, &url, max_bytes).await?;
+        Ok(object.map(|object| {
+            let version = ObjectVersion(content_version(&object.bytes));
+            (object.bytes, version)
+        }))
+    }
+
+    async fn put_static_file_conditional(
+        &self,
+        relative_path: &str,
+        source: &std::path::Path,
+        content_type: Option<&str>,
+        cache_control: Option<&str>,
+        expect: Expectation,
+    ) -> Result<ConditionalOutcome> {
+        validate_relative_path(relative_path)?;
+        let url = self.remote_url(relative_path);
+
+        let response = send_conditional_put(
+            &self.engine,
+            &url,
+            source,
+            content_type,
+            cache_control,
+            &expect,
+        )
+        .await?;
+        outcome_with_reported_versions(&url, response)
+    }
     async fn has_narinfo(&self, store_hash: &str) -> Result<bool> {
         let url = self.narinfo_url(store_hash);
         let result = self.engine.head(&url).await?;
@@ -177,11 +230,8 @@ impl CacheBackend for SftpBackend {
 
         let mut missing = Vec::new();
         for (i, result) in results.into_iter().enumerate() {
-            let is_present = match result {
-                Ok(r) => r.status != 404,
-                Err(_) => false,
-            };
-            if !is_present {
+            let head = result.with_context(|| format!("SFTP stat {}", urls[i]))?;
+            if head.status == 404 {
                 missing.push(store_hashes[i].to_string());
             }
         }
@@ -199,7 +249,7 @@ impl CacheBackend for SftpBackend {
 
         // Create root and nar directories by writing empty marker files,
         // since SFTP protocol in aos-transfer creates parent dirs automatically.
-        let content = format!("StoreDir: {store_dir}\nWantMassQuery: 1\nPriority: 40\n");
+        let content = aos_nar::cache::nix_cache_info(store_dir, 40);
         let req = TransferRequest::put(&info_url, content.into_bytes());
         self.engine
             .execute(req)
@@ -217,67 +267,11 @@ impl CacheBackend for SftpBackend {
             .context("writing nix-cache-info via SFTP")?;
         Ok(())
     }
-
-    async fn put_static_file(
-        &self,
-        relative_path: &str,
-        source: &std::path::Path,
-        content_type: Option<&str>,
-        cache_control: Option<&str>,
-        content_disposition: Option<&str>,
-        sha256: Option<&str>,
-    ) -> Result<()> {
-        let url = self.remote_url(relative_path);
-        let mut req = TransferRequest::put_file(&url, source.to_path_buf());
-        add_static_metadata_headers(
-            &mut req,
-            content_type,
-            cache_control,
-            content_disposition,
-            sha256,
-        );
-        self.engine
-            .execute(req)
-            .await
-            .with_context(|| format!("uploading static file via SFTP: {url}"))?;
-        Ok(())
+    fn transfer_manager(&self) -> Option<&TransferEngine> {
+        Some(self.engine.as_ref())
     }
 
-    async fn get_static_object(
-        &self,
-        relative_path: &str,
-        max_bytes: usize,
-    ) -> Result<Option<(Vec<u8>, ObjectVersion)>> {
-        validate_relative_path(relative_path)?;
-        let url = self.remote_url(relative_path);
-
-        let object = read_small_object(&self.engine, &url, max_bytes).await?;
-        Ok(object.map(|object| {
-            let version = ObjectVersion(content_version(&object.bytes));
-            (object.bytes, version)
-        }))
-    }
-
-    async fn put_static_file_conditional(
-        &self,
-        relative_path: &str,
-        source: &std::path::Path,
-        content_type: Option<&str>,
-        cache_control: Option<&str>,
-        expect: Expectation,
-    ) -> Result<ConditionalOutcome> {
-        validate_relative_path(relative_path)?;
-        let url = self.remote_url(relative_path);
-
-        let response = send_conditional_put(
-            &self.engine,
-            &url,
-            source,
-            content_type,
-            cache_control,
-            &expect,
-        )
-        .await?;
-        outcome_with_reported_versions(&url, response)
+    fn transfer_options(&self) -> TransferOptions {
+        self.transfer.clone()
     }
 }

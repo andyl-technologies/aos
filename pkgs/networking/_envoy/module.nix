@@ -447,7 +447,8 @@ in {
             !serviceEnabled
             || builtins.all
             (name:
-              cfg.credentials ? ${name}
+              cfg.credentials
+              ? ${name}
               && credentialConfigured cfg.credentials.${name})
             usedCredentials;
           message = "each Envoy TLS credential handle must have a typed envoy.credentials resource";

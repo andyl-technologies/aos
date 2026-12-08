@@ -9,6 +9,7 @@
 //! URLs or credentials. They establish neither private writer closure nor
 //! Worker SDK compatibility; both require their independent review gates.
 
+mod conditional_put;
 mod config;
 mod copy_capacity;
 mod copy_contract;

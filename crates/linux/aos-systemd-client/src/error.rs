@@ -5,7 +5,7 @@
 //! call site (via `anyhow` context). `Error` is `Send + Sync + 'static`, so it
 //! threads through `anyhow` cleanly.
 
-/// Errors surfaced by [`crate::SystemdClient`].
+/// Errors surfaced by [`crate::PinnedSystemdManager`].
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     /// The system bus could not be reached (e.g. `/run/dbus/system_bus_socket`

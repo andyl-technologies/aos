@@ -1,7 +1,7 @@
 //! Publishes deterministic native lower images and verifies retained receipts.
 
 use std::fs;
-use std::io::{Read as _, Write as _};
+use std::io::Write as _;
 use std::os::unix::ffi::OsStrExt as _;
 use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
@@ -10,7 +10,6 @@ use std::process::{Command, Stdio};
 use anyhow::{Context as _, Result, bail, ensure};
 use aos_core::Sha256Digest;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest as _, Sha256};
 
 use crate::model::{FileLifetime, Input, Lower};
 
@@ -381,20 +380,9 @@ fn digest(value: &serde_json::Value) -> Result<String> {
 }
 
 fn sha256_file(path: &Path) -> Result<String> {
-    let mut file = std::fs::File::open(path)
-        .with_context(|| format!("opening {} for hashing", path.display()))?;
-    let mut hasher = Sha256::new();
-    let mut buffer = [0_u8; 64 * 1024];
-    loop {
-        let count = file
-            .read(&mut buffer)
-            .with_context(|| format!("hashing {}", path.display()))?;
-        if count == 0 {
-            break;
-        }
-        hasher.update(&buffer[..count]);
-    }
-    Ok(format!("sha256:{:x}", hasher.finalize()))
+    let digest = Sha256Digest::of_file(path)
+        .with_context(|| format!("hashing {}", path.display()))?;
+    Ok(digest.to_string())
 }
 
 fn hash_tree(root: &Path) -> Result<String> {

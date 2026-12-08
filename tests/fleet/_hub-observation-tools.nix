@@ -16,13 +16,23 @@
   native = pkgs.aos-hub;
   worker = selectedWorker;
   contract = native.passthru.cargoArtifactContract;
-  vendor = builtins.elemAt native.passthru.evidenceSources 1;
+  vendor = native.passthru.cargoDeps or (builtins.elemAt native.passthru.evidenceSources 1);
+  nativeSource =
+    if native.src != null && toString native.src != ""
+    then native.src
+    else native.passthru.bazelBuild.src;
+  clientSource =
+    if clientArtifact == null
+    then null
+    else if pkgs.aos.src != null && toString pkgs.aos.src != ""
+    then toString pkgs.aos.src
+    else toString pkgs.aos.passthru.bazelBuild.src;
   selected = builtins.fromJSON (builtins.readFile runtimeProvenance);
   selectedFile = pkgs.writeTextFile {
     name = "observation-selected-build-inputs.json";
     destination = "/selected.json";
     text = builtins.toJSON {
-      inherit sourceCommit sourceTree;
+      inherit sourceCommit sourceTree clientSource;
       runtimeSource = "${runtimeSource}";
       runtimeArchive = "${runtimeArchive}";
       runtimeProvenance = selected;
@@ -32,10 +42,6 @@
       nativeContract = contract;
       helperSource = toString helperSource;
       vendorSource = toString vendor;
-      clientSource =
-        if clientArtifact == null
-        then null
-        else toString pkgs.aos.src;
       clientExecutable =
         if clientArtifact == null
         then null
@@ -89,11 +95,10 @@
     buildDeps = [pkgs.perl pkgs.pkg-config pkgs.openssl pkgs.sqlite pkgs.protobuf];
     runtimeDeps = [pkgs.openssl pkgs.sqlite pkgs.libssh2 pkgs.zlib];
     doCheck = true;
-    sharedBuildCache = false;
   };
 in
   assert import ./_hub-standalone-lock.nix
-  (native.src + "/crates/Cargo.lock")
+  (nativeSource + "/crates/Cargo.lock")
   (helperSource + "/tests/fleet/storage-body-codec/Cargo.lock")
   || throw "The standalone storage codec lock must match the selected workspace vendor";
   assert clientArtifact == null || toString clientArtifact == toString pkgs.aos;

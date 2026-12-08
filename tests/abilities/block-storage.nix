@@ -71,7 +71,9 @@
     (fixture.evaluate {
       packages = [fixture.crypto];
       modules = [{aos.abilities.encryptedMapping.operations.open.effects.cryptswap.input.source = lib.mkForce 7;}];
-    }).deployment.graph
+    })
+    .deployment
+    .graph
     true);
 in
   assert builtins.length prepare.handler.children == 10;

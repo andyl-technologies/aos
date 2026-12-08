@@ -87,9 +87,7 @@ pub async fn run_remote(
         return Err(CliError::invalid_argument("--view must not be empty"));
     }
 
-    let resolved_token = token
-        .map(str::to_owned)
-        .or_else(|| std::env::var("AOS_TOKEN").ok().filter(|v| !v.is_empty()));
+    let resolved_token = crate::commands::auth::resolve_build_token(token);
     let token = resolved_token.as_deref().ok_or_else(|| {
         CliError::invalid_argument(
             "--token (or AOS_BUILD_TOKEN / AOS_TOKEN) is required for remote GC",
@@ -205,27 +203,39 @@ fn run_view_gc(
     };
     let view_mgr = ViewManager::new(root.clone(), vec![view_config])?;
 
-    // Step 1: Expire TTL roots
+    // Step 1: Expire TTL roots (read-only when --dry-run is set).
     let spinner = printer.activity("checking TTL expiry");
-    let expired = evict::expire_ttl_roots(&view_mgr, view)?;
+    let expired = if dry_run {
+        evict::find_expired_ttl_roots(&view_mgr, view)?
+    } else {
+        evict::expire_ttl_roots(&view_mgr, view)?
+    };
     spinner.finish_and_clear();
 
     if !expired.is_empty() {
-        printer.info(&format!("Expired {} TTL roots", expired.len()));
-        for hash in &expired {
-            printer.plain(&format!("  expired: {hash}"));
+        if dry_run {
+            printer.info(&format!("Would expire {} TTL roots (dry run)", expired.len()));
+            for hash in &expired {
+                printer.plain(&format!("  would expire: {hash}"));
+            }
+        } else {
+            printer.info(&format!("Expired {} TTL roots", expired.len()));
+            for hash in &expired {
+                printer.plain(&format!("  expired: {hash}"));
+            }
         }
     }
 
     let mut removed_all = None;
+    let mut failed_all = 0usize;
     let mut candidates_json = Vec::new();
 
     if all {
         // Remove ALL roots for this view (decommission mode)
         printer.info(&format!("Removing all roots for view '{view}'..."));
         let roots = evict::scan_roots(&view_mgr, view)?;
-        removed_all = Some(roots.len());
         if dry_run {
+            removed_all = Some(roots.len());
             printer.info(&format!("Would remove {} roots (dry run)", roots.len()));
             for root_info in &roots {
                 printer.plain(&format!(
@@ -234,30 +244,23 @@ fn run_view_gc(
                 ));
             }
         } else {
-            for root_info in &roots {
-                let link = view_mgr
-                    .root()
-                    .join("gcroots")
-                    .join(view)
-                    .join("bin")
-                    .join(&root_info.hash);
-                let meta = view_mgr
-                    .root()
-                    .join("meta")
-                    .join(view)
-                    .join("bin")
-                    .join(format!("{}.json", root_info.hash));
-                if let Err(e) = std::fs::remove_file(&link) {
-                    printer.warning(&format!("failed to remove gc root {}: {e}", link.display()));
-                }
-                if let Err(e) = std::fs::remove_file(&meta) {
-                    printer.warning(&format!(
-                        "failed to remove gc metadata {}: {e}",
-                        meta.display()
-                    ));
-                }
+            let outcome = evict::remove_all_roots(&view_mgr, view, &roots);
+            for warning in &outcome.warnings {
+                printer.warning(warning);
             }
-            printer.success(&format!("Removed {} roots from view '{view}'", roots.len()));
+            removed_all = Some(outcome.removed);
+            failed_all = outcome.failed;
+            if outcome.failed == 0 {
+                printer.success(&format!(
+                    "Removed {} roots from view '{view}'",
+                    outcome.removed
+                ));
+            } else {
+                printer.warning(&format!(
+                    "Removed {} roots from view '{view}' ({} failed)",
+                    outcome.removed, outcome.failed
+                ));
+            }
         }
     } else {
         // Step 2: Score and report eviction candidates
@@ -290,8 +293,8 @@ fn run_view_gc(
         }
     }
 
-    // Step 3: Run nix-store --gc if requested
-    let collected = collect && !dry_run;
+    // Step 3: Run nix-store --gc if requested and all root removals succeeded
+    let collected = collect && !dry_run && failed_all == 0;
     if collected {
         printer.info("Running nix-store --gc...");
         let spinner = printer.activity("collecting garbage");
@@ -300,15 +303,25 @@ fn run_view_gc(
         printer.success("Garbage collection complete");
     }
 
-    printer.json_if_active(&serde_json::json!({
+    if printer.json_if_active(&serde_json::json!({
         "action": "view-gc",
         "view": view,
         "dry_run": dry_run,
         "expired": expired,
         "removed_all": removed_all,
+        "failed_all": failed_all,
         "eviction_candidates": candidates_json,
         "collected": collected,
-    }));
+    })) {
+        if failed_all > 0 {
+            return Err(CliError::AlreadyReported { exit_code: 1 }.into());
+        }
+        return Ok(());
+    }
+
+    if failed_all > 0 {
+        bail!("failed to remove {failed_all} root(s) from view '{view}'");
+    }
 
     Ok(())
 }

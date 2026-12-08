@@ -29,7 +29,6 @@ in
     GOMAXPROCS = "4";
     doParallelCheck = false;
     doCheck = true;
-    sharedBuildCache = false;
     dontNukeRefs = true;
     passthru.evidenceSources = [querySource ./_hub-cloud-sql-reader.nix];
     meta.description = "Source-selected read-only Cloud SQL snapshot observer";

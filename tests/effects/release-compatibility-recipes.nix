@@ -75,7 +75,8 @@ in {
   (bundleFor {
     name = "aos";
     version = "0.2.0";
-  }).nativeResolvedPackages; true;
+  })
+  .nativeResolvedPackages; true;
   bundleRetainsHostRelease = assert (bundleFor hostRelease).nativeEvaluationDescriptor.nativeEvaluationInputs.osRelease == hostRelease; true;
   modulelessEnvelopeIsRetained = let
     bundle = bundleFor hostRelease;

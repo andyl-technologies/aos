@@ -11,13 +11,54 @@ use std::time::Duration;
 
 use anyhow::Result;
 
-use aos_cli_ui::output::Printer;
+use aos_cli_ui::output::{ItemProgress, Printer};
 use aos_nix_cache::backend::{self, AuthOptions, TransferOptions};
-use aos_nix_cache::bandwidth;
+use aos_nix_cache::{CacheReporter, ItemCounter, bandwidth};
 use aos_registry_format::consumer::validate_platform_name;
 
 use crate::cli::{CacheAuthArgs, CacheCmd};
 use crate::error::CliError;
+
+/// Adapts [`Printer`] to the presentation-neutral [`CacheReporter`] trait.
+struct PrinterCacheReporter<'a>(&'a Printer);
+
+struct PrinterItemCounter(ItemProgress);
+
+impl ItemCounter for PrinterItemCounter {
+    fn inc(&self, delta: u64) {
+        self.0.inc(delta);
+    }
+
+    fn finish_and_clear(&self) {
+        self.0.finish_and_clear();
+    }
+}
+
+impl CacheReporter for PrinterCacheReporter<'_> {
+    fn header(&self, message: &str) {
+        self.0.header(message);
+    }
+
+    fn info(&self, message: &str) {
+        self.0.info(message);
+    }
+
+    fn success(&self, message: &str) {
+        self.0.success(message);
+    }
+
+    fn warning(&self, message: &str) {
+        self.0.warning(message);
+    }
+
+    fn plain(&self, message: &str) {
+        self.0.plain(message);
+    }
+
+    fn items(&self, label: &str, total: u64) -> Box<dyn ItemCounter> {
+        Box::new(PrinterItemCounter(self.0.items(label, total)))
+    }
+}
 
 /// Entry point for `aos cache <subcommand>`.
 ///
@@ -27,6 +68,7 @@ use crate::error::CliError;
 /// cannot be resolved to a backend, or if the delegated `aos-nix-cache`
 /// operation fails (evaluation, transfer, or authentication).
 pub async fn run(printer: &Printer, cmd: &CacheCmd) -> Result<()> {
+    let reporter = PrinterCacheReporter(printer);
     match cmd {
         CacheCmd::Push {
             installables,
@@ -58,7 +100,7 @@ pub async fn run(printer: &Printer, cmd: &CacheCmd) -> Result<()> {
                 parse_transfer_options(Some(chunk_size), buffer_size, *connect_timeout, min_speed)?;
             let backend = backend::from_url_with_options(to, &auth_opts, &transfer_opts).await?;
             aos_nix_cache::run_push(
-                printer,
+                &reporter,
                 backend.as_ref(),
                 installables,
                 file.as_deref(),
@@ -98,7 +140,7 @@ pub async fn run(printer: &Printer, cmd: &CacheCmd) -> Result<()> {
                 parse_transfer_options(None, buffer_size, *connect_timeout, min_speed)?;
             let backend = backend::from_url_with_options(from, &auth_opts, &transfer_opts).await?;
             aos_nix_cache::run_pull(
-                printer,
+                &reporter,
                 backend.as_ref(),
                 installables,
                 file.as_deref(),
@@ -128,7 +170,7 @@ pub async fn run(printer: &Printer, cmd: &CacheCmd) -> Result<()> {
             let auth_opts = auth_from_args(auth);
             let backend = backend::from_url(to, &auth_opts).await?;
             aos_nix_cache::run_prefetch(
-                printer,
+                &reporter,
                 backend.as_ref(),
                 installables,
                 file.as_deref(),
@@ -154,7 +196,7 @@ pub async fn run(printer: &Printer, cmd: &CacheCmd) -> Result<()> {
             let auth_opts = auth_from_args(auth);
             let backend = backend::from_url(from, &auth_opts).await?;
             aos_nix_cache::run_list(
-                printer,
+                &reporter,
                 backend.as_ref(),
                 installables,
                 file.as_deref(),
@@ -300,10 +342,7 @@ fn validate_compression(compression: Option<&str>) -> Result<()> {
 /// Convert CLI auth args to [`AuthOptions`], falling back to legacy `AOS_TOKEN`
 /// when neither `--token` nor `AOS_CACHE_TOKEN` was supplied.
 fn auth_from_args(args: &CacheAuthArgs) -> AuthOptions {
-    let token = args
-        .token
-        .clone()
-        .or_else(|| std::env::var("AOS_TOKEN").ok().filter(|v| !v.is_empty()));
+    let token = crate::commands::auth::resolve_cache_token(args.token.as_deref());
     AuthOptions {
         hub_origin: None,
         hub_registry: None,

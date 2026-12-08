@@ -23,6 +23,9 @@
 //!   the pump's backoff, a page timeout leaves them to the barrier, and any
 //!   other failure stops background work for this coordinator so the barrier
 //!   reports it authoritatively.
+//! - A `BlockedUnknown` refusal concerns only its own original. That original
+//!   is left to the barrier, which reconciles or reports it; the page's other
+//!   originals and every later page keep being re-driven.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
@@ -259,10 +262,17 @@ impl BackgroundCompletion {
                 }
                 self.commits.fetch_add(committed, Ordering::Relaxed);
                 let now = Instant::now();
-                for item in progress.unconfirmed {
+                for original in progress.unconfirmed {
+                    let item = original.item;
                     let Ok(fingerprint) = item.request.fingerprint() else {
                         continue;
                     };
+                    // An unknown effect is the barrier's to reconcile. Its
+                    // neighbors keep being re-driven here as usual.
+                    if original.blocked {
+                        state.tracked.remove(&fingerprint);
+                        continue;
+                    }
                     let attempts = sent
                         .iter()
                         .find(|(sent, _)| *sent == fingerprint)
@@ -447,6 +457,7 @@ impl DirectUploadCoordinator {
 
 #[cfg(test)]
 mod tests {
+    use super::super::barrier::Unconfirmed;
     use super::*;
 
     #[test]
@@ -461,5 +472,99 @@ mod tests {
             "resends back off modestly and never wait longer than the cap"
         );
         assert_eq!(backoff.delay(u32::MAX), backoff.maximum);
+    }
+
+    fn original(session_id: &str) -> DirectRetainedCompletion {
+        let version = WireInteger::new(1);
+        let intent = DirectUploadIntent {
+            version: 1,
+            client_operation_id: "ab".repeat(32),
+            target: DirectUploadTarget::PublicationObject {
+                publication_id: "publication-1".into(),
+                surface_object_id: version,
+                path: format!("nar/{session_id}.nar"),
+            },
+            expected_sha256: "ba".repeat(32),
+            byte_size: WireInteger::new(3),
+            part_size: WireInteger::new(8 * 1024 * 1024),
+            dependency_phase: DirectDependencyPhase::Content,
+            transfer_mode: DirectTransferMode::DirectRequired,
+        };
+        let request = DirectCompleteRequest {
+            session: DirectSessionRef {
+                session_id: session_id.into(),
+                logical_fingerprint: "cd".repeat(32),
+            },
+            operation_id: "ef".repeat(32),
+            expected_resource_version: version,
+            manifests: vec![DirectManifestCommitment {
+                placement: DirectPlacementRef {
+                    placement_id: version,
+                    placement_fingerprint: "ab".repeat(32),
+                    placement_resource_version: version,
+                    write_spec_version: version,
+                    binding_id: version,
+                    binding_resource_version: version,
+                    binding_write_revision: version,
+                    profile_fingerprint: "bc".repeat(32),
+                    private_policy_digest: "de".repeat(32),
+                    checksum_algorithm: DirectChecksumAlgorithm::Sha256,
+                },
+                manifest_digest: "fa".repeat(32),
+                part_count: 1,
+            }],
+        };
+        DirectRetainedCompletion { request, intent }
+    }
+
+    #[test]
+    fn a_blocked_original_leaves_the_pump_running_for_its_neighbors() {
+        let background = BackgroundCompletion::default();
+        let blocked = original("blocked-session");
+        let neighbor = original("neighbor-session");
+        let blocked_fingerprint = blocked.request.fingerprint().unwrap();
+        let neighbor_fingerprint = neighbor.request.fingerprint().unwrap();
+        background.enqueue(vec![
+            original("blocked-session"),
+            original("neighbor-session"),
+        ]);
+        let sent: Vec<_> = background
+            .take_due(Instant::now() + Duration::from_secs(60), 8, true)
+            .unwrap()
+            .into_iter()
+            .map(|entry| (entry.fingerprint, entry.attempts))
+            .collect();
+        assert_eq!(sent.len(), 2);
+
+        background.finish_page(
+            sent,
+            Ok(Progress {
+                confirmed: Vec::new(),
+                unconfirmed: vec![
+                    Unconfirmed {
+                        item: blocked,
+                        blocked: true,
+                    },
+                    Unconfirmed {
+                        item: neighbor,
+                        blocked: false,
+                    },
+                ],
+            }),
+        );
+
+        let state = background.lock();
+        assert!(!state.disabled, "one unknown effect never stops the pump");
+        assert!(!state.tracked.contains(&blocked_fingerprint));
+        assert!(state.tracked.contains(&neighbor_fingerprint));
+        assert_eq!(
+            state
+                .queue
+                .values()
+                .map(|entry| entry.fingerprint.clone())
+                .collect::<Vec<_>>(),
+            vec![neighbor_fingerprint],
+            "only the pending neighbor is re-driven; the barrier owns the blocked original"
+        );
     }
 }

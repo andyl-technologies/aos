@@ -6,7 +6,9 @@ use crate::cli::{HubReviewedApplyArgs, HubReviewedOperationApplyArgs, HubReviewe
 use crate::commands::hub::client::hub_client;
 use crate::commands::hub::input::parse_generation_ref;
 use crate::commands::hub::operation::print_or_wait_operation;
-use crate::commands::hub::output::{print_hub_json, print_topology_message, topology_message_kind};
+use crate::commands::hub::output::{
+    HubCliResponse, print_hub_json, print_topology_message, topology_message_kind,
+};
 use crate::commands::hub::pins::read_pin_resolutions_file;
 use anyhow::{Context as _, Result};
 use aos_cli_ui::output::{OutputMode, Printer};
@@ -102,7 +104,7 @@ pub(in crate::commands) async fn topology_read<Req, Resp>(
 ) -> Result<()>
 where
     Req: Serialize,
-    Resp: DeserializeOwned + Serialize,
+    Resp: DeserializeOwned + Serialize + HubCliResponse,
 {
     let response: Resp = client.call_topology(method, request).await?;
     print_topology_message(printer, &response)
@@ -156,7 +158,7 @@ pub(in crate::commands) async fn topology_apply<ApplyReq, Resp, BuildApply>(
 ) -> Result<()>
 where
     ApplyReq: Serialize,
-    Resp: DeserializeOwned + Serialize,
+    Resp: DeserializeOwned + Serialize + HubCliResponse,
     BuildApply: Fn(&str, &str, &str) -> ApplyReq,
 {
     if !confirm_destructive(apply.yes, "reviewed Hub plan application")? {
@@ -175,7 +177,7 @@ where
             "applied": true,
             "result": serde_json::to_value(response)?,
         });
-        print_hub_json(printer, &topology_message_kind::<Resp>(), value);
+        print_hub_json(printer, topology_message_kind::<Resp>(), value);
         return Ok(());
     }
     print_topology_message(printer, &response)
@@ -230,7 +232,7 @@ pub(super) async fn topology_mutation<PlanReq, ApplyReq, Resp, BuildApply>(
 where
     PlanReq: Serialize + DeserializeOwned,
     ApplyReq: Serialize,
-    Resp: DeserializeOwned + Serialize,
+    Resp: DeserializeOwned + Serialize + HubCliResponse,
     BuildApply: Fn(&str, &str, &str) -> ApplyReq,
 {
     let idempotency_key = if mutation.plan_id.is_some() {
@@ -568,7 +570,7 @@ pub(super) async fn apply_topology_state_mutation<Resp>(
     apply_method: impl HubRpc<Request = hub_types::ApplyDeleteTopologyResourceRequest, Response = Resp>,
 ) -> Result<()>
 where
-    Resp: DeserializeOwned + Serialize,
+    Resp: DeserializeOwned + Serialize + HubCliResponse,
 {
     let client = hub_client(&apply.access.hub, apply.access.token.as_deref()).await?;
     topology_apply(

@@ -4,6 +4,7 @@ use anyhow::{ensure, Result};
 
 use crate::sigv4::DirectPartCopySource;
 use crate::sigv4::DirectSignedProviderRequest;
+use crate::sigv4::DirectWriteCondition;
 use crate::sigv4::PresignParams;
 use aos_hub_db::direct_upload::DirectChecksumAlgorithm;
 use aos_hub_db::direct_upload::DirectPart;
@@ -213,6 +214,51 @@ impl S3Surface {
         })
     }
 
+    /// Signs one whole-object PUT conditional on the destination's identity.
+    ///
+    /// The condition, length and provider-enforced SHA-256 checksum are signed
+    /// headers; the caller authorizes the write independently.
+    ///
+    /// # Errors
+    /// Returns an error for unsafe or public coordinates, expired credentials,
+    /// a weak ETag, an oversized length, a non-canonical checksum, an excessive
+    /// lifetime or a signing failure.
+    pub fn direct_conditional_put_request(
+        &self,
+        path: &str,
+        condition: DirectWriteCondition<'_>,
+        byte_size: u64,
+        sha256_base64: &str,
+        now: i64,
+        maximum_ttl: u32,
+    ) -> Result<DirectSignedProviderRequest> {
+        self.with_direct_params(path, now, maximum_ttl, |params| {
+            crate::sigv4::presign_direct_conditional_put(
+                params,
+                condition,
+                byte_size,
+                sha256_base64,
+                maximum_ttl,
+            )
+        })
+    }
+
+    /// Signs one HEAD that returns the destination's retained checksums.
+    ///
+    /// # Errors
+    /// Returns an error for unsafe or public coordinates, expired credentials,
+    /// an excessive lifetime or a signing failure.
+    pub fn direct_checksum_head_request(
+        &self,
+        path: &str,
+        now: i64,
+        maximum_ttl: u32,
+    ) -> Result<DirectSignedProviderRequest> {
+        self.with_direct_params(path, now, maximum_ttl, |params| {
+            crate::sigv4::presign_direct_checksum_head(params, maximum_ttl)
+        })
+    }
+
     fn with_direct_params<T>(
         &self,
         path: &str,
@@ -248,5 +294,86 @@ impl S3Surface {
             expires_secs: maximum_ttl,
             amz_date: &amz_date,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use zeroize::Zeroizing;
+
+    use super::*;
+    use crate::s3surface::S3Creds;
+
+    const CHECKSUM: &str = "47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=";
+
+    fn surface() -> S3Surface {
+        S3Surface {
+            scheme: "https".into(),
+            host: "objects.example".into(),
+            key_prefix: "bucket/tenant".into(),
+            creds: Some(S3Creds {
+                region: "us-east-1".into(),
+                access_key: Zeroizing::new("access".into()),
+                secret_key: Zeroizing::new("secret".into()),
+            }),
+        }
+    }
+
+    #[test]
+    fn conditional_put_signs_the_prefixed_final_key() {
+        let signed = surface()
+            .direct_conditional_put_request(
+                "refs/heads/main",
+                DirectWriteCondition::Match("\"etag\""),
+                5,
+                CHECKSUM,
+                1_700_000_000,
+                30,
+            )
+            .unwrap();
+
+        assert!(signed
+            .url
+            .starts_with("https://objects.example/bucket/tenant/refs/heads/main?"));
+        assert!(signed.url.contains(
+            "X-Amz-SignedHeaders=content-length%3Bhost%3Bif-match%3Bx-amz-checksum-sha256"
+        ));
+        assert_eq!(signed.required_headers.len(), 3);
+    }
+
+    #[test]
+    fn checksum_head_signs_checksum_mode_on_the_final_key() {
+        let signed = surface()
+            .direct_checksum_head_request("refs/heads/main", 1_700_000_000, 30)
+            .unwrap();
+
+        assert!(signed
+            .url
+            .starts_with("https://objects.example/bucket/tenant/refs/heads/main?"));
+        assert!(signed
+            .url
+            .contains("X-Amz-SignedHeaders=host%3Bx-amz-checksum-mode"));
+    }
+
+    #[test]
+    fn conditional_requests_refuse_a_surface_without_credentials() {
+        let public = S3Surface {
+            creds: None,
+            ..surface()
+        };
+
+        assert!(public
+            .direct_conditional_put_request(
+                "refs/heads/main",
+                DirectWriteCondition::Absent,
+                1,
+                CHECKSUM,
+                1_700_000_000,
+                30,
+            )
+            .is_err());
+        assert!(public
+            .direct_checksum_head_request("refs/heads/main", 1_700_000_000, 30)
+            .is_err());
     }
 }

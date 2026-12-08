@@ -73,6 +73,29 @@ OVERLOAD_DEFAULTS = {
     "AOS_DIRECT_OVERLOAD_LINK_BYTES_PER_SECOND": str(16 * 1024 * 1024),
 }
 
+POINTER_DEFAULTS = {
+    # Visibility pointers on the same fleet-shaped provider as the overload
+    # scope: staged through the isolated lifecycle, or inline through the
+    # broker's guard turns in batches. Content pipelines add B-style 16 MiB
+    # uploads beside them; zero measures pointers alone.
+    "AOS_DIRECT_QUEUE_CAPACITY": "8",
+    "AOS_DIRECT_POINTER_MODE": "staged",
+    "AOS_DIRECT_POINTER_BATCH": "16",
+    "AOS_DIRECT_POINTER_SECONDS": "180",
+    "AOS_DIRECT_POINTER_PIPELINES": "16",
+    "AOS_DIRECT_POINTER_BYTES": "120",
+    "AOS_DIRECT_POINTER_CONTENT_PIPELINES": "0",
+    "AOS_DIRECT_QUEUE_PROVIDER_MILLIS": "300",
+    "AOS_DIRECT_OVERLOAD_LINK_BYTES_PER_SECOND": str(16 * 1024 * 1024),
+}
+
+# What one published pointer includes in each pointer mode.
+POINTER_PATHS = {
+    "staged": "isolated staging through close and queue verification; no Baseline/Promote/Commit",
+    "inline": "full guard publication (accepted runtime, lease, slot, journal, conditional checksum PUT, "
+              "signed receipt) in batches; no Native SQL",
+}
+
 # Waits and holds of the shared provider pool, plus work done under a slot.
 OVERLOAD_PHASES = (
     "provider_foreground_capacity", "provider_metadata_capacity", "provider_bulk_capacity",
@@ -176,6 +199,102 @@ def overload_report(root, window_seconds=15):
     return passed
 
 
+def pointer_report(root, window_seconds=15):
+    """Reports committed pointers per minute, control latency and refusals.
+
+    A staged pointer counts once its close enqueued verification, an inline
+    pointer once its batch returned a verified guard receipt for it. Worker
+    refusals are bucketed by the driver's one-second log anchors. Returns True
+    when no pointer failed and no fixed request window expired.
+    """
+    summary = json.loads((root / "queue/pointer-summary.json").read_text())
+    rows = summary.pop("rows")
+    evidence = summary.pop("evidence")
+    windows = {}
+    refusals = {}
+    now = 0
+
+    def window(at_millis):
+        return windows.setdefault(at_millis // (window_seconds * 1000), {
+            "pointers": 0, "objects": 0, "controls": {}, "failures": {}, "refusals": {}})
+
+    for line in (root / "queue/runtime.private.log").read_text(errors="replace").splitlines():
+        tick = re.match(r"direct_overload_tick elapsed_millis=(\d+)", line)
+        if tick:
+            now = int(tick.group(1))
+            continue
+        refused = re.match(r"(\w+_refused)((?: (?:phase|reason)=\w+)*)", line)
+        if refused:
+            key = refused.group(1) + refused.group(2)
+            for counts in (window(now)["refusals"], refusals):
+                counts[key] = counts.get(key, 0) + 1
+
+    for row in rows:
+        current = window(row["at"] + row["millis"])
+        key = f'{row["publisher"]}.{row["action"]}'
+        if not row["ok"]:
+            current["failures"][key] = current["failures"].get(key, 0) + 1
+        elif row["action"] == "pointer":
+            current["pointers"] += 1
+        elif row["action"] == "object":
+            current["objects"] += 1
+        if row["ok"]:
+            current["controls"].setdefault(key, []).append(row["millis"])
+
+    print(f"Pointer profile: {json.dumps(summary)}", flush=True)
+    per_minute = 60 / window_seconds
+    report = []
+    for index in sorted(windows):
+        current = windows[index]
+        row = {"t": index * window_seconds, "pointersPerMinute": round(current["pointers"] * per_minute, 1)}
+        if current["objects"]:
+            row["contentObjectsPerMinute"] = round(current["objects"] * per_minute, 1)
+        for key in ("P.pointer", "P.close", "P.inline", "B.object"):
+            if stats := percentiles(current["controls"].get(key, [])):
+                row["control." + key] = stats
+        for name in ("failures", "refusals"):
+            if current[name]:
+                row[name] = current[name]
+        report.append(row)
+        print(json.dumps(row), flush=True)
+
+    pointers = [row for row in rows if row["action"] == "pointer"]
+    committed = sum(row["ok"] for row in pointers)
+    expired = {key: count for key, count in refusals.items() if any(reason in key for reason in EXPIRY_REASONS)}
+    controls = {}
+    for row in rows:
+        if row["ok"] and row["publisher"] == "P":
+            controls.setdefault(row["action"], []).append(row["millis"])
+    codes = {}
+    for row in pointers:
+        if "code" in row:
+            codes[row["code"]] = codes.get(row["code"], 0) + 1
+    totals = {
+        "mode": summary["mode"],
+        "path": POINTER_PATHS[summary["mode"]],
+        "batchSize": summary.get("batchSize", 1),
+        "committedPointers": committed, "pointerFailures": len(pointers) - committed,
+        "pointerRefusalCodes": codes,
+        "pointersPerMinute": round(committed * 60 / summary["seconds"], 1),
+        # A staged pointer's whole lifecycle; an inline pointer's batch control.
+        "pointerLatency": percentiles([row["millis"] for row in pointers if row["ok"]]),
+        "contentObjects": sum(row["ok"] and row["action"] == "object" for row in rows),
+        "controlLatency": {action: percentiles(values) for action, values in sorted(controls.items())},
+        "refusals": refusals, "expiryRefusals": sum(expired.values()),
+        # Staged evidence is sampled verification receipts; inline evidence is
+        # every batch's provider interval around its guard turns.
+        "providerEvidenceSamples": len(evidence), "capacity": summary["capacity"],
+        "peakProviderRequests": max((row["peakProviderRequests"] for row in evidence), default=None),
+        "verificationWait": percentiles([row["waitMillis"] for row in evidence if "waitMillis" in row]),
+        "guardPublish": percentiles([row["publishMillis"] for row in evidence if "publishMillis" in row]),
+    }
+    passed = totals["expiryRefusals"] == 0 and totals["pointerFailures"] == 0
+    totals["verdict"] = "pass" if passed else "fail: pointers refused or fixed request windows expired"
+    (root / "pointer-report.json").write_text(json.dumps({"windows": report, "totals": totals}, indent=2) + "\n")
+    print(json.dumps({"pointerTotals": totals}), flush=True)
+    return passed
+
+
 def run_phase(label, arguments, root, results, *, environment=None, timeout=180):
     """Bounds a process group and reports only elapsed time and test counts."""
     log = root / (label + ".log")
@@ -218,7 +337,8 @@ def run_phase(label, arguments, root, results, *, environment=None, timeout=180)
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("scope", nargs="?", choices=("all", "unit", "runtime", "paired", "queue", "stress", "overload"),
+    parser.add_argument("scope", nargs="?", choices=("all", "unit", "runtime", "paired", "queue", "stress", "overload",
+                                                     "pointers"),
                         default="all")
     parser.add_argument("--timeout", type=int, default=180,
                         help="deadline in seconds for each test phase (default: 180)")
@@ -253,7 +373,7 @@ def main():
             if any(sum(row["passed"] for row in phase["tests"]) == 0 for phase in results):
                 raise CheckFailure("a unit test filter selected no tests")
 
-        if args.scope in ("all", "runtime", "paired", "queue", "stress", "overload"):
+        if args.scope in ("all", "runtime", "paired", "queue", "stress", "overload", "pointers"):
             environment = dict(os.environ)
             # This cheap profile preserves the code and feature set but avoids
             # whole-program release LTO on every edit. Cold dependencies compile
@@ -297,13 +417,22 @@ def main():
                 runtime_environment["AOS_DIRECT_QUEUE_PROFILE"] = "overload"
                 overload_seconds = int(runtime_environment["AOS_DIRECT_OVERLOAD_SECONDS"])
                 runtime_environment["AOS_DIRECT_QUEUE_DEADLINE_SECONDS"] = str(overload_seconds + 120)
-            if args.scope not in ("queue", "stress", "overload"):
+            if args.scope == "pointers":
+                runtime_environment.update({name: os.environ.get(name, value)
+                                            for name, value in POINTER_DEFAULTS.items()})
+                if runtime_environment["AOS_DIRECT_POINTER_MODE"] not in POINTER_PATHS:
+                    parser.error("AOS_DIRECT_POINTER_MODE must be staged or inline")
+                runtime_environment["AOS_DIRECT_QUEUE_PROFILE"] = "pointers"
+                # Verification evidence of sampled pointers is read after the window.
+                overload_seconds = int(runtime_environment["AOS_DIRECT_POINTER_SECONDS"]) + 120
+                runtime_environment["AOS_DIRECT_QUEUE_DEADLINE_SECONDS"] = str(overload_seconds + 120)
+            if args.scope not in ("queue", "stress", "overload", "pointers"):
                 run_phase("guard-restarts", ["node", "pkgs/tools/aos-hub-direct-guard-e2e.mjs", str(root / "guards")],
                           root, results, environment=runtime_environment, timeout=args.timeout)
             connected = ("actual_cross_binding_copy_and_cold_terminal_replay" if args.scope == "paired"
                          else "actual_native_copy_guard_issuer_and_cold_terminal_replay")
             connected_cargo = cargo
-            if args.scope in ("queue", "stress", "overload"):
+            if args.scope in ("queue", "stress", "overload", "pointers"):
                 connected = "actual_signed_uploads_drain_verification_queues"
                 connected_cargo = [argument for argument in cargo if argument != "--lib"]
                 connected_cargo += ["--bin", "aos-hub-authority-bootstrap"]
@@ -319,6 +448,8 @@ def main():
             provider_timings(root)
             if args.scope == "overload" and not overload_report(root):
                 raise CheckFailure("overload: fixed request windows expired")
+            if args.scope == "pointers" and not pointer_report(root):
+                raise CheckFailure("pointers: pointers refused or fixed request windows expired")
             queue_summary = root / "queue/queue-summary.json"
             if queue_summary.exists():
                 summary = json.loads(queue_summary.read_text())

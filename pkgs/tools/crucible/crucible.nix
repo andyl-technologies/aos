@@ -3,14 +3,9 @@
   lib,
   stdenv,
   mkDerivation,
-  mkCargoPackage,
-  mkCargoArtifacts,
-  mkCargoDummySource,
+  mkAosBazelPackage,
   aosWorkspaceVendor,
-  rust,
   openssl,
-  pkg-config,
-  protobuf,
   qemu-crucible,
   crucible-qemu-plugin,
   linux-crucible,
@@ -28,35 +23,7 @@
   controllerOnly ? false,
 }: let
   version = "0.1.0";
-  platformSupport = {
-    build = [
-      {
-        abi = ["gnu"];
-        os = ["linux"];
-      }
-    ];
-    host = [
-      {
-        abi = ["gnu"];
-        cpu = ["x86_64" "aarch64"];
-        os = ["linux"];
-      }
-    ];
-    target = [];
-    role = "public-package";
-  };
-  buildRustDev =
-    if stdenv.isCross
-    then buildPackages.rust.dev
-    else rust.dev;
-  buildPkgConfig =
-    if stdenv.isCross
-    then buildPackages.pkg-config
-    else pkg-config;
-  buildProtobuf =
-    if stdenv.isCross
-    then buildPackages.protobuf
-    else protobuf;
+  platformSupport = lib.packagePlatform.presets.linuxPublic;
   nativeQemuSystemBinary =
     {
       "x86_64-linux" = "qemu-system-x86_64";
@@ -71,26 +38,15 @@
     if stdenv.hostPlatform.system == "x86_64-linux"
     then "x86_64"
     else "aarch64";
+  cargoDeps = aosWorkspaceVendor;
   cargoDepsHash = import ./_cargo-deps-hash.nix {cargoDeps = aosWorkspaceVendor;};
   liveDebuggerMatrixScript = ./live-debugger-matrix.sh;
   src = import ./_source.nix {inherit lib;};
-  cargoDependencySource = mkCargoDummySource {
-    srcRoot = ../../../crates;
-    name = "crucible-apache-host-dummy-source";
-    cargoRoot = "crates";
-  };
-  # One monorepo lockfile owns the pinned third-party dependency set.
-  cargoDeps = aosWorkspaceVendor;
-  cargoWorkspaceMembers = import ./_workspace.nix {inherit lib;};
   packages = import ./_packages.nix;
   gplSidePackages = ["crucible-qemu-plugin" "crucible-qemu-debug-gateway"];
   controllerPackages = builtins.filter (package: !(builtins.elem package gplSidePackages)) packages;
   workspaceCargoFlags = builtins.concatStringsSep " " (map (package: "-p ${package}") controllerPackages);
   packageFlags = builtins.concatStringsSep " " (map (package: "-p ${package}") controllerPackages);
-  docPackages = builtins.filter (package: package != "crucible-cli") controllerPackages;
-  docPackageFlags = builtins.concatStringsSep " " (map (package: "-p ${package}") docPackages);
-  doctestPackages = builtins.filter (package: package != "crucible-cli") controllerPackages;
-  doctestPackageFlags = builtins.concatStringsSep " " (map (package: "-p ${package}") doctestPackages);
   forbiddenControllerRuntimePackages =
     if stdenv.isCross
     then [
@@ -131,280 +87,44 @@
   rpcProtocolMinor = sourceConst "RPC ABI minor version" "pub const RPC_PROTOCOL_MINOR: u16 = " apiRpcAbi;
   rpcProtocolPatch = sourceConst "RPC ABI patch version" "pub const RPC_PROTOCOL_PATCH: u16 = " apiRpcAbi;
   rpcProtocolBuild = sourceStringConst "RPC ABI build tag" "pub const RPC_PROTOCOL_BUILD: &str = \"" apiRpcAbi;
-  controllerCargoEnv = {
-    OPENSSL_DIR = "${openssl}";
-    OPENSSL_LIB_DIR = "${openssl}/lib";
-    OPENSSL_INCLUDE_DIR = "${openssl}/include";
-    OPENSSL_NO_VENDOR = "1";
-    OPENSSL_STATIC = "0";
-    LIBSQLITE3_SYS_USE_PKG_CONFIG = "1";
-    PROTOC = "${buildProtobuf}/bin/protoc";
-  };
-  controllerArtifactContract = {
-    family = "crucible-apache-host-release-and-test";
-    nativeInputs = map toString [buildRustDev buildPkgConfig openssl sqlite buildProtobuf];
-    licenseScope = "Apache-2.0";
-  };
-  controllerArtifacts = mkCargoArtifacts {
-    pname = "crucible-apache-host-artifacts";
-    inherit version cargoDeps cargoWorkspaceMembers;
-    cargoEnv = controllerCargoEnv;
-    cargoArtifactContract = controllerArtifactContract;
-    src = cargoDependencySource;
-    cargoRoot = "crates";
-    cargoBuildCommands = [
-      "build --release --frozen --offline -j$NIX_BUILD_CORES ${workspaceCargoFlags}"
-      "test --release --no-run --frozen --offline -j$NIX_BUILD_CORES ${workspaceCargoFlags} --features crucible-cli/test-double"
-      "test --no-run --frozen --offline -j$NIX_BUILD_CORES ${workspaceCargoFlags} --features crucible-cli/test-double"
-    ];
-    buildDeps =
-      [buildRustDev buildPkgConfig openssl sqlite buildProtobuf]
-      ++ lib.optionals stdenv.isCross [buildPackages.crucible-controller];
-    runtimeDeps = [openssl sqlite];
-  };
-  debugGatewayArtifactContract = {
-    family = "crucible-gpl-debug-gateway-release-and-test";
-    nativeInputs = map toString [buildRustDev buildPkgConfig sqlite];
-    licenseScope = "GPL-2.0-only";
-  };
-  debugGatewayCargoEnv = {LIBSQLITE3_SYS_USE_PKG_CONFIG = "1";};
-  debugGatewayArtifacts = mkCargoArtifacts {
-    pname = "crucible-debug-gateway-artifacts";
-    inherit version cargoDeps cargoWorkspaceMembers;
-    cargoArtifactContract = debugGatewayArtifactContract;
-    cargoEnv = debugGatewayCargoEnv;
-    src = mkCargoDummySource {
-      srcRoot = ../../../crates;
-      name = "crucible-debug-gateway-dummy-source";
-      cargoRoot = "crates";
-    };
-    cargoRoot = "crates";
-    cargoBuildCommands = [
-      "build --release --frozen --offline -j$NIX_BUILD_CORES -p crucible-qemu-debug-gateway"
-      "test --release --no-run --frozen --offline -j$NIX_BUILD_CORES -p crucible-qemu-debug-gateway"
-    ];
-    buildDeps = [buildRustDev buildPkgConfig sqlite];
-    runtimeDeps = [sqlite];
-  };
-  controller = mkCargoPackage {
-    inherit platformSupport;
+  controller = mkAosBazelPackage {
+    inherit platformSupport version;
     pname = "crucible-controller";
-    smokeTest = lib.qualification.commandProbe {
-      "primary" = {
-        "artifacts" = [];
-        "expected" = "The command returns success and documents Usage.";
-        "files" = {};
-        "input" = "The packaged crucible-controller command-line interface.";
-        "operation" = "Request its offline help text.";
-        "steps" = [
-          {
-            "argv" = [
-              "@python@"
-              "-c"
-              "import subprocess\nresult = subprocess.run([\"@out@/bin/crucible\",\"--help\"], capture_output=True, text=True)\nassert result.returncode == 0 and \"Usage\" in (result.stdout + result.stderr), (result.returncode, result.stdout, result.stderr)\nprint(\"crucible-controller operation passed\")\n"
-            ];
-            "exit_code" = 0;
-            "stderr" = {
-              "exact" = "";
-            };
-            "stdout" = {
-              "exact" = "crucible-controller operation passed\n";
-            };
-          }
-        ];
+    packageLabel = "//crates/crucible/crucible-cli:controller_package";
+    packageName = "crucible-cli";
+    smokeTest = lib.qualification.pythonScriptProbe {
+      primary = {
+        input = "The packaged crucible-controller command-line interface.";
+        operation = "Request its offline help text.";
+        expected = "The command returns success and documents Usage.";
+        script = "import subprocess\nresult = subprocess.run([\"@out@/bin/crucible\",\"--help\"], capture_output=True, text=True)\nassert result.returncode == 0 and \"Usage\" in (result.stdout + result.stderr), (result.returncode, result.stdout, result.stderr)\nprint(\"crucible-controller operation passed\")\n";
+        stdout = "crucible-controller operation passed\n";
       };
-      "badInput" = {
-        "artifacts" = [];
-        "expected" = "The command rejects the unsupported option before performing its main operation.";
-        "files" = {};
-        "input" = "A crucible-controller invocation containing an unsupported command-line option.";
-        "operation" = "Parse the unknown option without starting a service or contacting a remote endpoint.";
-        "steps" = [
-          {
-            "argv" = [
-              "@python@"
-              "-c"
-              "import subprocess, sys\nresult = subprocess.run([\"@out@/bin/crucible\",\"--aos-invalid-option\"], capture_output=True, text=True)\nassert result.returncode != 0, (result.returncode, result.stdout, result.stderr)\nsys.stderr.write(\"crucible-controller rejected invalid input\\n\")\nraise SystemExit(7)\n"
-            ];
-            "exit_code" = 7;
-            "observes_rejection" = true;
-            "stderr" = {
-              "exact" = "crucible-controller rejected invalid input\n";
-            };
-            "stdout" = {
-              "exact" = "";
-            };
-          }
-        ];
+      badInput = {
+        input = "A crucible-controller invocation containing an unsupported command-line option.";
+        operation = "Parse the unknown option without starting a service or contacting a remote endpoint.";
+        expected = "The command rejects the unsupported option before performing its main operation.";
+        script = "import subprocess, sys\nresult = subprocess.run([\"@out@/bin/crucible\",\"--aos-invalid-option\"], capture_output=True, text=True)\nassert result.returncode != 0, (result.returncode, result.stdout, result.stderr)\nsys.stderr.write(\"crucible-controller rejected invalid input\\n\")\nraise SystemExit(7)\n";
+        stderr = "crucible-controller rejected invalid input\n";
       };
     };
 
-    inherit version src;
-
-    inherit cargoDeps cargoWorkspaceMembers;
-    cargoArtifacts = controllerArtifacts;
-    cargoArtifactContract = controllerArtifactContract;
-    cargoEnv = controllerCargoEnv;
-    cargoRoot = "crates";
-    cargoNextest = true;
-    # Keep runtime tests within a bounded share of the allocated build cores.
-    # Several controller suites run real subprocesses with production-sized
-    # deadlines and must retain scheduler time under large host allocations.
-    cargoNextestMaxTestThreads = 16;
-    # Nextest lists hundreds of controller test binaries concurrently. The
-    # sandbox's default 1,024-descriptor soft limit is below that bounded
-    # inventory, so raise only the soft descriptor ceiling. This does not
-    # change Cargo, Nix, or Ninja parallelism.
-    cargoNextestOpenFilesLimit = 4096;
-    # The shared Cargo check phase disables interactive progress. Leave the
-    # failed test and its captured output at the end of the controller log.
-    nextestFlags = "--color=never --status-level=fail --final-status-level=fail --failure-output=final";
     passthru = {
-      cargoArtifacts = controllerArtifacts;
-      cargoDeps = cargoDeps;
+      inherit cargoDeps;
     };
 
-    cargoFlags = packageFlags;
-    cargoTestFlags = "${packageFlags} --features crucible-cli/test-double";
-    doCheck = true;
-    buildDeps = [buildRustDev buildPkgConfig openssl sqlite buildProtobuf];
+    buildDeps = [buildPackages.grep];
     runtimeDeps = [openssl sqlite];
     # The controller is the Apache side of a process boundary. Fail the build
     # if any QEMU-side implementation, guest kernel, or fixture enters either
     # its direct references or its runtime closure.
     disallowedReferences = forbiddenControllerRuntimePaths;
     disallowedRequisites = forbiddenControllerRuntimePaths;
-    OPENSSL_DIR = "${openssl}";
-    OPENSSL_LIB_DIR = "${openssl}/lib";
-    OPENSSL_INCLUDE_DIR = "${openssl}/include";
-    OPENSSL_NO_VENDOR = "1";
-    OPENSSL_STATIC = "0";
-    LIBSQLITE3_SYS_USE_PKG_CONFIG = "1";
-
-    # The source root includes root guidance, docs/, pkgs/tools/crucible/, and
-    # tests/crucible/ so harness lints can read engineering docs and check wiring,
-    # while Cargo's virtual workspace remains rooted at crates/.
-    postBuild = ''
-      ${
-        if stdenv.isCross
-        then ''
-          # The native controller dependency runs the executable policy and
-          # Clippy gates. Compile every target test with the cross compiler,
-          # but defer executing it until native qualification.
-          echo "Crucible runtime, license, and doctest execution was validated by ${buildPackages.crucible-controller}"
-          cargo check \
-            --all-targets \
-            --features crucible-cli/test-double \
-            --frozen \
-            --offline \
-            -j$NIX_BUILD_CORES \
-            ${workspaceCargoFlags}
-        ''
-        else ''
-          cargo test \
-            --frozen \
-            --offline \
-            -j$NIX_BUILD_CORES \
-            -p crucible-test-support \
-            --test gate_license_boundary
-          cargo clippy \
-            --all-targets \
-            --features crucible-cli/test-double \
-            --frozen \
-            --offline \
-            -j$NIX_BUILD_CORES \
-            ${packageFlags} \
-            -- \
-            -D warnings
-        ''
-      }
-      export RUSTDOCFLAGS="-D warnings -D missing_docs"
-      cargo doc \
-        --no-deps \
-        --frozen \
-        --offline \
-        -j$NIX_BUILD_CORES \
-        --target-dir target/crucible-doc-libs \
-        ${docPackageFlags}
-      cargo doc \
-        --no-deps \
-        --frozen \
-        --offline \
-        -j$NIX_BUILD_CORES \
-        --target-dir target/crucible-doc-cli \
-        -p crucible-cli \
-        --bin crucible
-      ${
-        if stdenv.isCross
-        then ''
-          echo "skipping target doctest execution while cross-compiling"
-        ''
-        else ''
-          cargo test \
-            --doc \
-            --frozen \
-            --offline \
-            -j$NIX_BUILD_CORES \
-            --target-dir target/crucible-doctest-libs \
-            ${doctestPackageFlags}
-        ''
-      }
-    '';
-
-    # The check phase enables the test-only backend. Rebuild the installed CLI
-    # without test features and record the example artifacts' exact paths.
-    preInstall = ''
-      cargo build \
-        --release \
-        --frozen \
-        --offline \
-        -j$NIX_BUILD_CORES \
-        -p crucible-cli \
-        --bin crucible
-      cargo build \
-        --release \
-        --frozen \
-        --offline \
-        -j$NIX_BUILD_CORES \
-        -p crucible-engine \
-        --example crucible-debugger-live-fixture \
-        --message-format=json-render-diagnostics \
-        > "$NIX_BUILD_TOP/crucible-debugger-example.jsonl"
-      jq -r '.message.rendered // empty' \
-        "$NIX_BUILD_TOP/crucible-debugger-example.jsonl" >&2
-      cargo build \
-        --release \
-        --frozen \
-        --offline \
-        -j$NIX_BUILD_CORES \
-        -p crucible-daemon \
-        --example crucible-e2e-determinism-scenario \
-        --message-format=json-render-diagnostics \
-        > "$NIX_BUILD_TOP/crucible-scenario-example.jsonl"
-      jq -r '.message.rendered // empty' \
-        "$NIX_BUILD_TOP/crucible-scenario-example.jsonl" >&2
-    '';
 
     postInstall = ''
       test -x "$out/bin/crucible"
-      install_example() {
-        name="$1"
-        messages="$2"
-        executable=$(jq -rs --arg name "$name" '
-          [.[] | select(.reason == "compiler-artifact" and
-            .target.name == $name and .target.kind == ["example"] and
-            .executable != null) | .executable] | unique |
-          if length == 1 then .[0]
-          else error("expected exactly one executable for " + $name)
-          end
-        ' "$messages")
-        test -x "$executable"
-        cp "$executable" "$out/bin/$name"
-      }
-      install_example crucible-debugger-live-fixture \
-        "$NIX_BUILD_TOP/crucible-debugger-example.jsonl"
-      install_example crucible-e2e-determinism-scenario \
-        "$NIX_BUILD_TOP/crucible-scenario-example.jsonl"
+      test -x "$out/bin/crucible-debugger-live-fixture"
+      test -x "$out/bin/crucible-e2e-determinism-scenario"
       ${
         if stdenv.isCross
         then ''
@@ -430,16 +150,12 @@
       package=crucible-controller
       component=controller
       component_license=Apache-2.0
-      build_system=mkCargoPackage
+      build_system=mkAosBazelPackage
+      bazel_package=//crates/crucible/crucible-cli:controller_package
       cargo_deps=fetchCargoVendor
       cargo_workspace=crates
       cargo_workspace_flags=${workspaceCargoFlags}
       cargo_member_flags=${packageFlags}
-      cargo_nextest_open_files_limit=4096
-      cargo_doc=warning-free
-      cargo_doctest=hermetic
-      gate_license_boundary=crucible-test-support/gate_license_boundary
-      rustdocflags=-D warnings -D missing_docs
       qemu_package=none
       plugin_package=none
       discovery_hint=flags-or-runtime-environment
@@ -460,22 +176,12 @@
       mainProgram = "crucible";
     };
   };
-  debugGateway = mkCargoPackage {
+  debugGateway = mkAosBazelPackage {
     pname = "crucible-debug-gateway";
-    inherit version src;
-
-    inherit cargoDeps cargoWorkspaceMembers;
-    cargoArtifacts = debugGatewayArtifacts;
-    cargoArtifactContract = debugGatewayArtifactContract;
-    cargoEnv = debugGatewayCargoEnv;
-    cargoRoot = "crates";
-    cargoNextest = true;
-
-    cargoFlags = "-p crucible-qemu-debug-gateway";
-    cargoTestFlags = "-p crucible-qemu-debug-gateway";
-    doCheck = true;
-    buildDeps = [buildRustDev buildPkgConfig sqlite];
-    runtimeDeps = [sqlite];
+    inherit version;
+    packageLabel = "//crates/crucible/crucible-qemu-debug-gateway:package";
+    packageName = "crucible-qemu-debug-gateway";
+    runtimeDeps = [];
 
     postInstall = ''
       mkdir -p "$out/share/licenses/crucible-debug-gateway"
@@ -510,53 +216,20 @@
   suite = mkDerivation {
     inherit platformSupport;
     pname = "crucible";
-    smokeTest = lib.qualification.commandProbe {
-      "primary" = {
-        "artifacts" = [];
-        "expected" = "The command returns success and documents its invocation contract.";
-        "files" = {};
-        "input" = "The packaged crucible command-line interface.";
-        "operation" = "Request its offline help text.";
-        "steps" = [
-          {
-            "argv" = [
-              "@python@"
-              "-c"
-              "import subprocess\nresult = subprocess.run([\"@out@/bin/crucible\", \"--help\"], capture_output=True, text=True)\nassert result.returncode == 0 and \"usage\" in (result.stdout + result.stderr).lower(), (result.returncode, result.stdout, result.stderr)\nprint(\"crucible operation passed\")\n"
-            ];
-            "exit_code" = 0;
-            "stderr" = {
-              "exact" = "";
-            };
-            "stdout" = {
-              "exact" = "crucible operation passed\n";
-            };
-          }
-        ];
+    smokeTest = lib.qualification.pythonScriptProbe {
+      primary = {
+        input = "The packaged crucible command-line interface.";
+        operation = "Request its offline help text.";
+        expected = "The command returns success and documents its invocation contract.";
+        script = "import subprocess\nresult = subprocess.run([\"@out@/bin/crucible\", \"--help\"], capture_output=True, text=True)\nassert result.returncode == 0 and \"usage\" in (result.stdout + result.stderr).lower(), (result.returncode, result.stdout, result.stderr)\nprint(\"crucible operation passed\")\n";
+        stdout = "crucible operation passed\n";
       };
-      "badInput" = {
-        "artifacts" = [];
-        "expected" = "The command rejects the unsupported option before runtime initialization.";
-        "files" = {};
-        "input" = "A crucible invocation containing an unsupported option.";
-        "operation" = "Parse the invalid option without starting the service.";
-        "steps" = [
-          {
-            "argv" = [
-              "@python@"
-              "-c"
-              "import subprocess, sys\nresult = subprocess.run([\"@out@/bin/crucible\", \"--aos-invalid-option\"], capture_output=True, text=True)\nassert result.returncode != 0, (result.returncode, result.stdout, result.stderr)\nsys.stderr.write(\"crucible rejected invalid input\\n\")\nraise SystemExit(7)\n"
-            ];
-            "exit_code" = 7;
-            "observes_rejection" = true;
-            "stderr" = {
-              "exact" = "crucible rejected invalid input\n";
-            };
-            "stdout" = {
-              "exact" = "";
-            };
-          }
-        ];
+      badInput = {
+        input = "A crucible invocation containing an unsupported option.";
+        operation = "Parse the invalid option without starting the service.";
+        expected = "The command rejects the unsupported option before runtime initialization.";
+        script = "import subprocess, sys\nresult = subprocess.run([\"@out@/bin/crucible\", \"--aos-invalid-option\"], capture_output=True, text=True)\nassert result.returncode != 0, (result.returncode, result.stdout, result.stderr)\nsys.stderr.write(\"crucible rejected invalid input\\n\")\nraise SystemExit(7)\n";
+        stderr = "crucible rejected invalid input\n";
       };
     };
 

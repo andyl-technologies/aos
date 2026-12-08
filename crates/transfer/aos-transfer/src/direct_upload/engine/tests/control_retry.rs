@@ -79,6 +79,55 @@ async fn unavailable_item_reply_retries_identical_original() {
     );
 }
 
+/// Leaves the first `unanswered` requests without any reply, like a refused
+/// or saturated control path, then answers the same request positively.
+struct Unanswered {
+    requests: Mutex<Vec<DirectUploadRequest>>,
+    unanswered: usize,
+}
+
+#[async_trait]
+impl DirectUploadControl for Unanswered {
+    async fn execute(
+        &self,
+        request: &DirectUploadRequest,
+    ) -> Result<DirectUploadResponse, DirectClientError> {
+        let mut requests = self.requests.lock().unwrap();
+        requests.push(request.clone());
+        if requests.len() <= self.unanswered {
+            return Err(DirectClientError::ControlUnavailable);
+        }
+        Ok(DirectUploadResponse {
+            operation_id: helpers::request_operation(request).into(),
+            sessions: Vec::new(),
+            grants: Vec::new(),
+            errors: Vec::new(),
+        })
+    }
+}
+
+#[tokio::test]
+async fn unanswered_control_replays_identical_original_after_a_pause() {
+    let control = Unanswered {
+        requests: Mutex::new(Vec::new()),
+        unanswered: 2,
+    };
+    let request = request();
+    let started = std::time::Instant::now();
+
+    helpers::control(&control, &request).await.unwrap();
+
+    assert_eq!(
+        *control.requests.lock().unwrap(),
+        vec![request.clone(), request.clone(), request],
+        "only the exact retained original is replayed"
+    );
+    assert!(
+        started.elapsed() >= std::time::Duration::from_millis(750),
+        "replays pause 250 ms, then 500 ms, instead of re-entering the same overload"
+    );
+}
+
 #[tokio::test]
 async fn unavailable_item_replies_stop_after_three_attempts() {
     let control = replies(vec![DirectItemErrorCode::Unavailable], usize::MAX);

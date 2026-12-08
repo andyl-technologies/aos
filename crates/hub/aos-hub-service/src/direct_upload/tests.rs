@@ -113,7 +113,7 @@ impl DirectUploadAuthority for RefusedStorageAuthority {
         anyhow::bail!("independent stage receipt unavailable")
     }
 
-    async fn baseline_permissions(
+    async fn prepare_baselines(
         &self,
         _claims: &Claims,
         _context: &DirectRequestContext,
@@ -122,8 +122,19 @@ impl DirectUploadAuthority for RefusedStorageAuthority {
         _witnesses: &[DirectDestinationBaselineWitness],
         _settled: &[DirectSettledPlacement],
         _now: i64,
-    ) -> Result<Vec<DirectDestinationBaselinePermission>> {
+    ) -> Result<DirectBaselinePreparation> {
         anyhow::bail!("independent baseline receipt unavailable")
+    }
+
+    async fn retain_baselines(
+        &self,
+        _context: &DirectRequestContext,
+        items: &[(&DirectUploadSessionRecord, &DirectBaselinePreparation)],
+    ) -> Vec<Result<()>> {
+        items
+            .iter()
+            .map(|_| Err(anyhow::anyhow!("independent baseline receipt unavailable")))
+            .collect()
     }
 
     async fn verify_final(
@@ -370,7 +381,7 @@ async fn signed_structural_stage_proof_cannot_advance_without_independent_readba
         .unwrap();
     assert_eq!(retained.complete_intent, Some(complete.clone()));
     assert_eq!(retained.state, DirectSessionState::Creating);
-    assert_eq!(retained.resource_version, WireInteger::new(1));
+    assert_eq!(retained.resource_version, WireInteger::new(2));
     assert!(retained.stage_evidence.is_none());
     assert!(retained.completion_evidence.is_none());
 

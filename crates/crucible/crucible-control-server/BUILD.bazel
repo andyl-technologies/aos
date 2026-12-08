@@ -1,0 +1,74 @@
+load("@rules_rust//rust:defs.bzl", "rust_test")
+load("//tools/bazel/rules:compile.bzl", "rust_library")
+load("//tools/bazel/rules:rust_package.bzl", "aos_rust_package")
+
+package(default_visibility = ["//visibility:public"])
+
+PACKAGE = aos_rust_package(
+    name = "crucible-control-server",
+    version = "0.1.0",
+    license_expression = "Apache-2.0",
+    license_domain = "apache-host",
+    description = "Crucible lifecycle dispatch, actor adapters, and authenticated HTTP/2 servers",
+)
+
+SERVER_SRCS = glob(["src/**/*.rs"])
+
+COMMON_DEPS = [
+    "//crates/crucible/crucible-qemu-protocol:crucible_qemu_protocol",
+    "@aos_crates//:axum",
+    "@aos_crates//:bytes",
+    "@aos_crates//:futures-util",
+    "@aos_crates//:http-body-util",
+    "@aos_crates//:hyper-util",
+    "@aos_crates//:rustix",
+    "@aos_crates//:rustls",
+    "@aos_crates//:rustls-pemfile",
+    "@aos_crates//:rustls-pki-types",
+    "@aos_crates//:sha2",
+    "@aos_crates//:tempfile",
+    "@aos_crates//:thiserror",
+    "@aos_crates//:tokio",
+    "@aos_crates//:tokio-rustls",
+    "@aos_crates//:uuid",
+]
+
+rust_library(
+    name = "crucible_control_server",
+    crate_name = "crucible_control_server",
+    srcs = SERVER_SRCS,
+    crate_root = "src/lib.rs",
+    package = PACKAGE,
+    deps = COMMON_DEPS + [
+        "//crates/crucible/crucible-control-api:crucible_control_api",
+        "//crates/crucible/crucible-control-client:crucible_control_client",
+        "//crates/crucible/crucible-engine:crucible_engine",
+        "//crates/crucible/crucible-session:crucible_session",
+    ],
+)
+
+rust_library(
+    name = "crucible_control_server_test_support",
+    testonly = True,
+    crate_name = "crucible_control_server",
+    crate_features = ["test-support"],
+    srcs = SERVER_SRCS,
+    crate_root = "src/lib.rs",
+    package = PACKAGE,
+    deps = COMMON_DEPS + [
+        "//crates/crucible/crucible-control-api:crucible_control_api_test_support",
+        "//crates/crucible/crucible-control-client:crucible_control_client_test_support",
+        "//crates/crucible/crucible-engine:crucible_engine_test_double_support",
+        "//crates/crucible/crucible-session:crucible_session_test_support",
+    ],
+)
+
+rust_test(
+    name = "crucible_control_server_test",
+    crate = ":crucible_control_server_test_support",
+    crate_features = ["test-support"],
+    deps = [
+        "//crates/crucible/crucible-qemu-shmem:crucible_qemu_shmem",
+        "@aos_crates//:rcgen",
+    ],
+)

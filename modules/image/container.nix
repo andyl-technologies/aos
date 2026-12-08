@@ -11,7 +11,8 @@
   ...
 }: let
   cfg =
-    config.aos.containers or {
+    config.aos.containers
+    or {
       enable = false;
       default = null;
       definitions = {};

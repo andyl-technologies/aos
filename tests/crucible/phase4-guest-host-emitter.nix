@@ -150,12 +150,12 @@
         needle = "target-feature=+crt-static";
       }
       {
-        label = "target-specific rustflags";
-        needle = "CARGO_TARGET_";
+        label = "Bazel package builder";
+        needle = "mkAosBazelPackage";
       }
       {
-        label = "guest binary cargo flags";
-        needle = "-p crucible-guest --bin crucible-guest";
+        label = "guest binary Bazel target";
+        needle = ''packageLabel = "//crates/crucible/crucible-guest:package";'';
       }
       {
         label = "static interpreter check";

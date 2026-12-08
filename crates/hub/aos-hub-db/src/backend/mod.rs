@@ -162,6 +162,16 @@ impl PartialEq for PostgresLockSql {
 
 impl Eq for PostgresLockSql {}
 
+// Hashes exactly the fields that `PartialEq` compares, so equal row-lock
+// queries always land in the same bucket of a deduplicating set.
+impl std::hash::Hash for PostgresLockSql {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.inner.source.hash(state);
+        self.groupable_point.hash(state);
+        self.shared_read.hash(state);
+    }
+}
+
 impl PostgresLockSql {
     /// Builds a row-lock query from trusted source SQL with numbered parameters.
     #[must_use]

@@ -8,6 +8,7 @@ observations. Producing configuration grants no runtime acceptance.
 import copy
 import hashlib
 import ipaddress
+import json
 import re
 
 
@@ -15,7 +16,23 @@ PROVIDER_CONTRACT_FIELDS = {
     "contract_id", "evidence_digest", "private_completed_stage",
     "completed_upload_id_rejects_late_parts", "multipart_abort_closes_upload_id",
     "multipart_copy_from_immutable_source", "upload_part_checksum_enforced",
+    "conditional_put_enforced",
 }
+
+# The provider conformance report ends with this conditional whole-object PUT
+# experiment. Each step is (phase, result, HTTP status) when it held; the run
+# stops at the first deviation and states "unenforced" instead.
+CONDITIONAL_PUT_STEPS = (
+    ("conditional_create", "positive", 200),
+    ("conditional_create_conflict", "denied", 412),
+    ("conditional_create_head", "positive", 200),
+    ("conditional_replace", "positive", 200),
+    ("conditional_replace_stale", "denied", 412),
+    ("conditional_replace_head", "positive", 200),
+    ("reject_wrong_put_checksum", "denied", 400),
+    ("wrong_put_checksum_absent", "denied", 404),
+)
+CHECKSUM_REFUSAL_CODES = {"BadDigest", "InvalidDigest", "ChecksumMismatch"}
 
 
 def issuer_service_binding(native_address, port, trusted_certificate, certificate_host):
@@ -46,6 +63,58 @@ def issuer_service_binding(native_address, port, trusted_certificate, certificat
     }
 
 
+def conditional_put_observed(provider_report_bytes):
+    """Whether the selected report shows every conditional PUT step holding.
+
+    The Worker publishes inline pointers with If-None-Match/If-Match PUTs only
+    when its contract enables them; a provider ignoring the condition would
+    silently replace an object. Any doubt about the report reads as not observed.
+    """
+    try:
+        report = json.loads(provider_report_bytes)
+    except (TypeError, ValueError):
+        return False
+    if not isinstance(report, dict) or report.get("conditional_put_state") != "enforced":
+        return False
+    observations = report.get("observations")
+    count = len(CONDITIONAL_PUT_STEPS)
+    if (not isinstance(observations, list) or len(observations) < count
+            or not all(isinstance(observed, dict) for observed in observations)):
+        return False
+
+    # The experiment is the report's complete trailing sequence.
+    phases = {phase for phase, _, _ in CONDITIONAL_PUT_STEPS}
+    steps = observations[-count:]
+    if any(observed.get("phase") in phases for observed in observations[:-count]):
+        return False
+    if [(observed.get("phase"), observed.get("result"), observed.get("status"))
+            for observed in steps] != list(CONDITIONAL_PUT_STEPS):
+        return False
+
+    create, conflict, create_head, replace, stale, replace_head, refused, absent = steps
+    writes_identified = all(
+        isinstance(write.get("etag"), str) and write["etag"]
+        and isinstance(write.get("actual_sha256"), str)
+        and re.fullmatch(r"[0-9a-f]{64}", write["actual_sha256"]) is not None
+        and type(write.get("actual_size")) is int
+        for write in (create, replace))
+    heads_report_writes = all(
+        (head.get("etag"), head.get("actual_size"), head.get("actual_sha256"))
+        == (write.get("etag"), write.get("actual_size"), write.get("actual_sha256"))
+        for head, write in ((create_head, create), (replace_head, replace)))
+    preconditions_refused = all(
+        observed.get("error_code") == "PreconditionFailed"
+        or (observed.get("error_code") is None and observed.get("response_bytes") == 0)
+        for observed in (conflict, stale))
+    return (
+        writes_identified and heads_report_writes and preconditions_refused
+        and replace["etag"] != create["etag"]
+        and replace["actual_sha256"] != create["actual_sha256"]
+        and refused.get("error_code") in CHECKSUM_REFUSAL_CODES
+        and absent.get("actual_sha256") is None
+    )
+
+
 def external_consumer_configuration(bootstrap, provider_contract, provider_report_bytes,
                                     private_stage_policy, checksum_algorithm,
                                     maximum_grant_lifetime):
@@ -62,6 +131,11 @@ def external_consumer_configuration(bootstrap, provider_contract, provider_repor
     for field in PROVIDER_CONTRACT_FIELDS - {"contract_id", "evidence_digest"}:
         if type(provider_contract[field]) is not bool:
             raise ValueError("provider contract observation has an invalid type")
+    # Fail closed: enabling inline conditional writes requires the bound report
+    # to show the provider refusing unmet conditions and wrong checksums.
+    if (provider_contract["conditional_put_enforced"]
+            and not conditional_put_observed(provider_report_bytes)):
+        raise ValueError("conditional PUT enforcement lacks its observed provider evidence")
     if set(private_stage_policy) != {"policyId", "policyDigest", "namespace"}:
         raise ValueError("private stage policy differs from the typed Worker schema")
     if not re.fullmatch(r"[0-9a-f]{64}", private_stage_policy["policyDigest"]):

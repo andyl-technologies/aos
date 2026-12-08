@@ -183,7 +183,7 @@
     ++ failuresFor "pkgs/default.nix" pkgsDefault [
       {
         label = "package auto-discovery";
-        needle = "discoverPackages ./.";
+        needle = "discoverPackageEntries ./.";
       }
     ]
     ++ failuresFor "pkgs/kernel/linux-crucible.nix" linuxCrucibleNix [

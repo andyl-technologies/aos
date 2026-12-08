@@ -28,6 +28,20 @@ pub(crate) const TERMINAL_REPLAY_GRACE_SECONDS: u64 = 24 * 60 * 60;
 /// `HybridDirectUpload` DO deletes its storage.
 pub(crate) const ABANDONED_CLEANUP_GRACE_SECONDS: u64 = 24 * 60 * 60;
 
+/// Retry delay (1 hour) when a cleanup alarm is due but the journal is not yet
+/// settled or still fences a pending/unknown effect.
+pub(crate) const CLEANUP_RETRY_DELAY_SECONDS: u64 = 60 * 60;
+
+/// Terminal outcome recorded when a journal is marked settled.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum JournalOutcome {
+    /// Session committed cleanly and its terminal receipt is retained.
+    Committed,
+    /// Session aborted cleanly and staging cleanup settled.
+    Aborted,
+}
+
 /// Resolves the effective monotonic turn timestamp against a persisted floor.
 ///
 /// Small isolate clock regressions (`<= MAX_BENIGN_CLOCK_REGRESSION_SECONDS`)
@@ -95,23 +109,95 @@ pub(crate) fn cleanup_alarm_delay(now: u64, cleanup_at: u64) -> u64 {
 
 /// Decides whether an alarm firing at `now` should delete all DO storage,
 /// reschedule, or ignore the object.
+///
+/// Deletion requires BOTH a persisted settled marker (`settled == true`) AND
+/// zero pending/unknown effects (`pending_effects == 0`). When the deadline
+/// has passed but either guard fails, the alarm reschedules instead of erasing
+/// an active effect fence.
 #[must_use]
 pub(crate) fn evaluate_cleanup_alarm(
     now: u64,
     cleanup_at: Option<u64>,
     admission_expires_at: Option<u64>,
+    settled: bool,
+    pending_effects: usize,
 ) -> CleanupAlarmAction {
     let Some(deadline) = cleanup_at.or_else(|| admission_expires_at.map(abandoned_cleanup_at))
     else {
         return CleanupAlarmAction::Ignore;
     };
-    if now >= deadline {
+    if now < deadline {
+        return CleanupAlarmAction::Reschedule {
+            delay_seconds: cleanup_alarm_delay(now, deadline),
+        };
+    }
+    if settled && pending_effects == 0 {
         CleanupAlarmAction::DeleteAll
     } else {
         CleanupAlarmAction::Reschedule {
-            delay_seconds: cleanup_alarm_delay(now, deadline),
+            delay_seconds: CLEANUP_RETRY_DELAY_SECONDS,
         }
     }
+}
+
+/// Validates that `Operation::Freeze` does not conflict with a retained abort
+/// or an aborted settlement.
+///
+/// # Errors
+///
+/// Returns an error if `abort/v1` is already retained or the journal is
+/// settled as aborted.
+pub(crate) fn check_freeze_allowed(has_abort: bool, settled: Option<JournalOutcome>) -> Result<()> {
+    ensure!(
+        !has_abort && settled != Some(JournalOutcome::Aborted),
+        "direct abort already retained"
+    );
+    Ok(())
+}
+
+/// Validates that `Operation::RetainAbort` does not conflict with a frozen
+/// `Complete` or a committed settlement.
+///
+/// # Errors
+///
+/// Returns an error if `complete/v1` is already retained or the journal is
+/// settled as committed.
+pub(crate) fn check_retain_abort_allowed(
+    has_complete: bool,
+    settled: Option<JournalOutcome>,
+) -> Result<()> {
+    ensure!(
+        !has_complete && settled != Some(JournalOutcome::Committed),
+        "direct complete already retained"
+    );
+    Ok(())
+}
+
+/// Validates terminal marker presence and mutation quiescence before
+/// recording settlement in `Operation::MarkSettled`.
+///
+/// # Errors
+///
+/// Returns an error if any mutation effect is still pending, if neither
+/// `complete/v1` nor `abort/v1` is present, if both conflict, or if an
+/// existing settlement disagrees with the markers.
+pub(crate) fn resolve_settlement_outcome(
+    has_complete: bool,
+    has_abort: bool,
+    pending_mutations: usize,
+    existing_settled: Option<JournalOutcome>,
+) -> Result<JournalOutcome> {
+    ensure!(pending_mutations == 0, "direct journal has pending effects");
+    let outcome = match (has_complete, has_abort) {
+        (true, false) => JournalOutcome::Committed,
+        (false, true) => JournalOutcome::Aborted,
+        (false, false) => anyhow::bail!("direct settlement lacks terminal marker"),
+        (true, true) => anyhow::bail!("direct settlement markers conflict"),
+    };
+    if let Some(existing) = existing_settled {
+        ensure!(existing == outcome, "direct settled outcome changed");
+    }
+    Ok(outcome)
 }
 
 /// Acquires one journal turn and checks its original transport deadline.
@@ -144,6 +230,12 @@ pub(crate) fn refusal_category(error: &anyhow::Error) -> &'static str {
         "direct grant absent" => "grant_absent",
         "direct reported original part differs" => "report_changed",
         "direct reports frozen" => "reports_frozen",
+        "direct abort already retained" => "abort_retained",
+        "direct complete already retained" => "complete_retained",
+        "direct journal has pending effects" => "effect_busy",
+        "direct settlement lacks terminal marker" => "marker_missing",
+        "direct settlement markers conflict" => "marker_conflict",
+        "direct settled outcome changed" => "outcome_changed",
         _ => "other",
     }
 }
@@ -536,13 +628,14 @@ mod tests {
     }
 
     #[test]
-    fn cleanup_alarm_policy_handles_empty_pending_and_due_sessions() {
+    fn cleanup_alarm_policy_requires_settlement_and_zero_pending_effects() {
         assert_eq!(
-            evaluate_cleanup_alarm(1_000, None, None),
+            evaluate_cleanup_alarm(1_000, None, None, false, 0),
             CleanupAlarmAction::Ignore
         );
 
-        // Abandoned session falls back to admission.expires_at + 24h.
+        // Abandoned unsettled session reschedules before deadline AND refuses
+        // deletion after deadline until settled.
         let expires_at = 2_000;
         let abandoned_deadline = abandoned_cleanup_at(expires_at);
         assert_eq!(
@@ -550,12 +643,14 @@ mod tests {
             expires_at + ABANDONED_CLEANUP_GRACE_SECONDS
         );
         assert_eq!(
-            evaluate_cleanup_alarm(abandoned_deadline - 10, None, Some(expires_at)),
+            evaluate_cleanup_alarm(abandoned_deadline - 10, None, Some(expires_at), false, 0),
             CleanupAlarmAction::Reschedule { delay_seconds: 10 }
         );
         assert_eq!(
-            evaluate_cleanup_alarm(abandoned_deadline, None, Some(expires_at)),
-            CleanupAlarmAction::DeleteAll
+            evaluate_cleanup_alarm(abandoned_deadline, None, Some(expires_at), false, 0),
+            CleanupAlarmAction::Reschedule {
+                delay_seconds: CLEANUP_RETRY_DELAY_SECONDS
+            }
         );
 
         // Terminal settlement schedules a 24h receipt-replay grace window.
@@ -569,13 +664,96 @@ mod tests {
             evaluate_cleanup_alarm(
                 terminal_deadline - 1,
                 Some(terminal_deadline),
-                Some(expires_at)
+                Some(expires_at),
+                true,
+                0,
             ),
             CleanupAlarmAction::Reschedule { delay_seconds: 1 }
         );
+
+        // Due + settled + pending effect MUST NOT delete (keeps effect fence).
         assert_eq!(
-            evaluate_cleanup_alarm(terminal_deadline, Some(terminal_deadline), Some(expires_at)),
+            evaluate_cleanup_alarm(
+                terminal_deadline,
+                Some(terminal_deadline),
+                Some(expires_at),
+                true,
+                1,
+            ),
+            CleanupAlarmAction::Reschedule {
+                delay_seconds: CLEANUP_RETRY_DELAY_SECONDS
+            }
+        );
+
+        // Due + unsettled + zero pending effects MUST NOT delete.
+        assert_eq!(
+            evaluate_cleanup_alarm(
+                terminal_deadline,
+                Some(terminal_deadline),
+                Some(expires_at),
+                false,
+                0,
+            ),
+            CleanupAlarmAction::Reschedule {
+                delay_seconds: CLEANUP_RETRY_DELAY_SECONDS
+            }
+        );
+
+        // Due + settled + zero pending effects deletes storage cleanly.
+        assert_eq!(
+            evaluate_cleanup_alarm(
+                terminal_deadline,
+                Some(terminal_deadline),
+                Some(expires_at),
+                true,
+                0,
+            ),
             CleanupAlarmAction::DeleteAll
         );
+    }
+
+    #[test]
+    fn marker_ordering_guards_prevent_freeze_abort_and_settlement_conflicts() {
+        // Freeze allowed only without abort/v1 or aborted settlement.
+        check_freeze_allowed(false, None).unwrap();
+        check_freeze_allowed(false, Some(JournalOutcome::Committed)).unwrap();
+        let err = check_freeze_allowed(true, None).unwrap_err();
+        assert_eq!(refusal_category(&err), "abort_retained");
+        assert!(check_freeze_allowed(false, Some(JournalOutcome::Aborted)).is_err());
+
+        // RetainAbort allowed only without complete/v1 or committed settlement.
+        check_retain_abort_allowed(false, None).unwrap();
+        check_retain_abort_allowed(false, Some(JournalOutcome::Aborted)).unwrap();
+        let err = check_retain_abort_allowed(true, None).unwrap_err();
+        assert_eq!(refusal_category(&err), "complete_retained");
+        assert!(check_retain_abort_allowed(false, Some(JournalOutcome::Committed)).is_err());
+
+        // MarkSettled requires terminal marker (complete or abort), zero pending
+        // mutations, and no conflicting existing settlement.
+        let err = resolve_settlement_outcome(false, false, 0, None).unwrap_err();
+        assert_eq!(refusal_category(&err), "marker_missing");
+        let err = resolve_settlement_outcome(true, true, 0, None).unwrap_err();
+        assert_eq!(refusal_category(&err), "marker_conflict");
+        let err = resolve_settlement_outcome(true, false, 1, None).unwrap_err();
+        assert_eq!(refusal_category(&err), "effect_busy");
+        let err = resolve_settlement_outcome(false, true, 2, None).unwrap_err();
+        assert_eq!(refusal_category(&err), "effect_busy");
+
+        assert_eq!(
+            resolve_settlement_outcome(true, false, 0, None).unwrap(),
+            JournalOutcome::Committed
+        );
+        assert_eq!(
+            resolve_settlement_outcome(false, true, 0, None).unwrap(),
+            JournalOutcome::Aborted
+        );
+        // Exact replay of matching settlement succeeds; conflicting replay fails.
+        assert_eq!(
+            resolve_settlement_outcome(true, false, 0, Some(JournalOutcome::Committed)).unwrap(),
+            JournalOutcome::Committed
+        );
+        let err =
+            resolve_settlement_outcome(true, false, 0, Some(JournalOutcome::Aborted)).unwrap_err();
+        assert_eq!(refusal_category(&err), "outcome_changed");
     }
 }

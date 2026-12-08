@@ -78,24 +78,22 @@ impl DrainState {
 /// The binary awaits this future and then calls
 /// [`DrainState::start_drain`] to begin graceful shutdown.
 ///
-/// # Panics
+/// # Errors
 ///
-/// Panics if the SIGTERM or SIGINT handler cannot be installed. This is
-/// intentional: it only happens at startup, and the server cannot operate
-/// safely without graceful-shutdown signal handling.
-pub async fn wait_for_shutdown_signal() {
+/// Returns an error if the SIGTERM or SIGINT handler cannot be registered.
+pub async fn wait_for_shutdown_signal() -> anyhow::Result<()> {
+    use anyhow::Context as _;
     use tokio::signal::unix::{SignalKind, signal};
 
-    // Signal handler registration is a hard requirement for graceful shutdown.
-    // Panicking here during startup is intentional — the server cannot operate
-    // safely without signal handling.
-    let mut sigterm = signal(SignalKind::terminate()).expect("failed to install SIGTERM handler");
-    let mut sigint = signal(SignalKind::interrupt()).expect("failed to install SIGINT handler");
+    let mut sigterm =
+        signal(SignalKind::terminate()).context("failed to install SIGTERM handler")?;
+    let mut sigint = signal(SignalKind::interrupt()).context("failed to install SIGINT handler")?;
 
     tokio::select! {
         _ = sigterm.recv() => {},
         _ = sigint.recv() => {},
     }
+    Ok(())
 }
 
 /// Build state file for crash recovery.
@@ -193,7 +191,7 @@ impl BuildState {
                 if let Ok(builds) = std::fs::read_dir(&builds_dir) {
                     for build_entry in builds.flatten() {
                         let path = build_entry.path();
-                        if path.extension().map(|e| e == "json").unwrap_or(false) {
+                        if path.extension().is_some_and(|e| e == "json") {
                             if let Ok(data) = std::fs::read_to_string(&path) {
                                 if let Ok(state) = serde_json::from_str::<BuildState>(&data) {
                                     if state.status == "building" || state.status == "queued" {

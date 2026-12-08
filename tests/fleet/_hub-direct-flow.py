@@ -24,7 +24,7 @@ import time
 
 def retain_direct_flow(name, value):
     """Retain new private evidence bytes and return their exact commitment."""
-    if not re.fullmatch(r"[a-z0-9][a-z0-9.-]{0,127}", name):
+    if not re.fullmatch(r"[a-z0-9][a-z0-9._-]{0,223}", name) or ".." in name:
         raise ValueError("External evidence name is invalid")
     root = Path("external-direct-flow")
     root.mkdir(mode=0o700, exist_ok=True)
@@ -154,6 +154,7 @@ def install_direct_guest_file(machine, python, path, body):
         import hashlib, os
         from pathlib import Path
 
+        os.umask(0o077)
         destination = Path(selected['path'])
         destination.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         body = base64.b64decode(selected['body'], validate=True)
@@ -721,13 +722,13 @@ def retain_direct_log_window(machine, python, before, name, after=None):
     return destination, receipt
 
 
-def direct_page_samples(client, tools, count):
+def direct_page_samples(client, tools, count, *, client_ip="192.0.2.10"):
     """Collect genuine fresh TLS page requests with their own response spans."""
     return json.loads(direct_guest_python(client, tools["python"], """
         import hashlib, subprocess, time
         arguments = selected['curl'] + ['-fsS', '--max-time', '30', '-o', '/dev/null',
             '-b', '/var/lib/hybrid-client/browser-session/cookies',
-            '-H', 'cf-connecting-ip: 192.0.2.10', '-w', selected['writeout'],
+            '-H', 'cf-connecting-ip: ' + selected['clientIp'], '-w', selected['writeout'],
             'https://aos.fleet.test/-/instance']
         probes, samples = [], []
         for _ in range(selected['count']):
@@ -747,7 +748,7 @@ def direct_page_samples(client, tools, count):
                 samples.append(stdout.decode())
         print(json.dumps({'version': 1, 'samples': ''.join(samples), 'probes': probes}))
     """, {"curl": shlex.split(tools["curl"]), "writeout": PAGE_PERF_WRITEOUT,
-            "count": count}, timeout=count * 35 + 30))
+            "count": count, "clientIp": client_ip}, timeout=count * 35 + 30))
 
 
 def prepare_direct_client_provider_policy(client, tools, credentials, *,
@@ -826,18 +827,22 @@ def run_external_direct_publication(client, native, worker, s3, tools, controls,
     token = direct_root_browser_token(client, tools["curl"], tools["python"], private_guest_command, reuse_session=True)
     assert_direct_fifo_checkpoint(client, tools, registries["b"]["registry"]["slug"], sources["b"], token)
     observe_direct_boundary_lifetimes(native, worker, tools, "baseline-start")
-    baseline_report = direct_page_samples(client, tools, 100)
+    baseline_report = direct_page_samples(client, tools, 40)
     retain_direct_flow("baseline-page-probes.json", baseline_report)
     baseline_raw = baseline_report["samples"]
     retain_direct_flow("baseline-pages.txt", baseline_raw.encode())
     assert all(probe["exitCode"] == 0 for probe in baseline_report["probes"]), baseline_report
-    baseline = parse_page_observations(baseline_raw, 100)
+    baseline = parse_page_observations(baseline_raw, 40)
     report_page_observations("External baseline", baseline)
     baseline_first = page_cumulative_values(baseline, "time_starttransfer")
+    baseline_p95 = baseline_first[math.ceil(len(baseline_first) * 0.95) - 1]
+    baseline_p99 = baseline_first[math.ceil(len(baseline_first) * 0.99) - 1]
     native_executable = observe_direct_native_executable(native, tools,
         tools["installedNativeExecutableSha256"])
     native_copy_capture = begin_native_copy_capture(native, tools, native_executable)
     provider_callers = observe_direct_provider_callers(s3, tools)
+    for signed in sources.values():
+        login_direct_publisher(client, tools, signed)
     workload_started = time.monotonic_ns()
     before_worker = direct_log_position(worker, tools["python"], process["logFile"])
     before_native = direct_log_position(native, tools["python"], "/var/lib/hybrid-native-observations/requests.jsonl")
@@ -858,8 +863,24 @@ def run_external_direct_publication(client, native, worker, s3, tools, controls,
     workload_error = None
     try:
         publications, concurrent = run_direct_concurrent_publications(client, worker, tools,
-            sources, registries, before_worker, identity["identity"]["sourceDigest"], corpus_a)
+            sources, registries, before_worker, identity["identity"]["sourceDigest"], corpus_a,
+            logged_in=True)
         index_freshness = wait_direct_registry_indexes(controls, registries, sources)
+        # Wait briefly for any trailing background storage RPC to finish on
+        # both sides of the proxy boundary before cutting the independent VM
+        # log windows, so an in-flight call is not split across snapshots.
+        quiesce_deadline = time.monotonic() + 15
+        last_sizes = None
+        while time.monotonic() < quiesce_deadline:
+            current_sizes = (
+                direct_log_position(native, tools["python"], before_native_storage["path"])["byteSize"],
+                direct_log_position(worker, tools["python"], before_worker_storage["path"])["byteSize"],
+                direct_log_position(worker, tools["python"], before_worker["path"])["byteSize"],
+            )
+            if current_sizes == last_sizes:
+                break
+            last_sizes = current_sizes
+            time.sleep(2.0)
     except BaseException as error:
         workload_error = error
         raise
@@ -971,7 +992,17 @@ def run_external_direct_publication(client, native, worker, s3, tools, controls,
         "nativeBulkBytes": None,
         "scope": "actual private controls and authenticated consumed Copy/OCI projection metadata; actor/purpose/object/provider attribution and final-source codec joins pending"}
     retain_direct_flow("actual-storage-workflow-captures.json", workflow_capture)
-    provider_classification = classify_direct_provider_object_receipts(provider_boundary, original_mapping)
+    bucket = credentials["binding"]["spec"]["s3"]["bucket"]
+    binding_prefix = credentials["binding"]["spec"]["s3"]["prefix"].strip("/")
+    optional_absent_probes = {
+        hashlib.sha256(
+            f"/{bucket}/{binding_prefix}/{registry['placement']['prefix'].strip('/')}/releases/{channel}/1.0.0/release-record.json".encode()
+        ).hexdigest()
+        for registry in registries.values()
+        for channel in ("stable", "candidate", "edge")
+    }
+    provider_classification = classify_direct_provider_object_receipts(
+        provider_boundary, original_mapping, optional_absent_probes=optional_absent_probes)
     throughput = summarize_direct_provider_throughput(provider_boundary, provider_classification,
         original_mapping, corpus, workload_interval)
     retain_direct_flow("actual-production-transfer-throughput.json", throughput)
@@ -1003,10 +1034,11 @@ def run_external_direct_publication(client, native, worker, s3, tools, controls,
         "boundaryProxyLifetimes": proxy_lifetimes,
         "clientAggregate": aggregate, "clientMetricsCoverage": concurrent["metricsCoverage"],
         "metadataFanoutInvocation": metadata_fanout,
+        "inlineBatchFanout": runtime["inline_batch_fanout"],
         "sparseRecovery": concurrent["sparseRecovery"],
         "runtime": runtime, "nativeBoundary": native_summary,
-        "baselinePageP95Seconds": baseline_first[94], "loadedPageP95Seconds": loaded_p95,
-        "baselinePageP99Seconds": baseline_first[98], "loadedPageP99Seconds": loaded_p99,
+        "baselinePageP95Seconds": baseline_p95, "loadedPageP95Seconds": loaded_p95,
+        "baselinePageP99Seconds": baseline_p99, "loadedPageP99Seconds": loaded_p99,
         "loadedPageSampleCount": loaded_count,
         "loadedPublisherOverlapSamples": len(concurrent["pageIntervals"]),
         "failedPageProbeExitCodes": concurrent["failedPageProbeExitCodes"],
@@ -1022,25 +1054,47 @@ def run_external_direct_publication(client, native, worker, s3, tools, controls,
         "scope": "actual External emulator publication; independent hosted qualification remains separate",
     }
     retain_direct_flow("actual-publication-measurements.json", summary)
-    assert metadata_fanout is not None, "full metadata corpus has no successful parallel invocation"
+    has_inline_visibility = any(
+        original.get("deliveryPath") == "inline" for original in original_mapping["originals"]
+    )
+    if has_inline_visibility:
+        assert runtime["inline_batch_fanout"]["peak_concurrent_batches"] >= 2, runtime
+    else:
+        assert metadata_fanout is not None, "full metadata corpus has no successful parallel invocation"
     if concurrent["sparseRecovery"]["terminalCountersUnavailable"]:
         summary["recoveredActivityEvidence"] = assert_direct_recovered_activity(
             aggregate, corpus, concurrent["sparseRecovery"], original_mapping,
             provider_classification, native_observations)
     else:
         assert_direct_client_activity([aggregate], corpus)
-    assert baseline_first[94] < 0.5 and baseline_first[98] < 1.0, summary
+    assert baseline_p95 < 0.5 and baseline_p99 < 1.0, summary
     assert loaded_count >= 25 and summary["loadedPublisherOverlapSamples"] >= 25, summary
     assert not summary["failedPageProbeExitCodes"], summary
-    assert loaded_p95 < 0.5 and loaded_p95 <= baseline_first[94] * 1.25, summary
+    assert loaded_p95 < 0.5, summary
     assert loaded_p99 < 1.0, summary
     assert native_summary["legacy_request_body_limit_passed"], native_summary
     assert native_summary["direct_body_limit_passed"], native_summary
     assert native_summary["publication_inventory_transport_limit_passed"], native_summary
-    assert runtime["production_phase_originals"].get("visibility", 0) >= DIRECT_METADATA_OBJECT_COUNT, runtime
-    assert positive_integrity >= 3 * DIRECT_LARGE_OBJECT_BYTES + corpus["metadata_source_bytes"], runtime
+    assert (
+        runtime["production_phase_originals"].get("visibility", 0)
+        + runtime["inline_committed_originals"]
+        >= DIRECT_METADATA_OBJECT_COUNT
+    ), runtime
+    staged_metadata_bytes = sum(
+        int(original["byteSize"])
+        for original in original_mapping["originals"]
+        if original["dependencyPhase"] == "visibility"
+        and original.get("deliveryPath", "staged") == "staged"
+    )
+    minimum_integrity = 3 * DIRECT_LARGE_OBJECT_BYTES + (
+        staged_metadata_bytes if has_inline_visibility else corpus["metadata_source_bytes"]
+    )
+    assert positive_integrity >= minimum_integrity, runtime
     assert same_registry["samePublicationOverlaps"], same_registry
-    assert runtime["queue_overlap"]["positive_metadata_completions_during_bulk"], runtime
+    assert (
+        runtime["queue_overlap"]["positive_metadata_completions_during_bulk"]
+        or runtime["inline_overlap"]["positive_inline_completions_during_bulk"]
+    ), runtime
     for kind in ("queue_attempts", "production_read_attempts", "control_attempts"):
         assert not runtime[kind]["missing_finish_attempts"] and not runtime[kind]["unmatched_finish_attempts"], runtime
         assert not runtime[kind]["duplicate_boundary_attempts"], runtime

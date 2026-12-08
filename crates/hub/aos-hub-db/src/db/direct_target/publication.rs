@@ -7,6 +7,7 @@ use crate::backend::CheckedStatement;
 use crate::direct_upload::DirectCompletionEvidence;
 use crate::direct_upload::DirectObjectIncarnation;
 use crate::direct_upload::DirectUploadTarget;
+use crate::direct_upload::WireInteger;
 use crate::value::Value;
 
 /// Locks publication parents by complete unique keys before checking eligibility.
@@ -94,7 +95,54 @@ impl Database {
         else {
             anyhow::bail!("direct final target is not a publication object");
         };
-        let object_id = i64::try_from(surface_object_id.get())?;
+        let copies = evidence
+            .placements
+            .iter()
+            .map(|placement| DirectPublicationCopy {
+                placement_id: placement.placement_id,
+                placement_resource_version: placement.placement_resource_version,
+                write_spec_version: placement.write_spec_version,
+                binding_resource_version: placement.binding_resource_version,
+                final_etag: &placement.final_etag,
+                provider_version: match &placement.final_incarnation {
+                    DirectObjectIncarnation::ProviderVersion { version } => Some(version.as_str()),
+                    DirectObjectIncarnation::GuardStamp { .. } => None,
+                },
+            })
+            .collect::<Vec<_>>();
+        self.direct_publication_copy_statements(
+            publication_id,
+            i64::try_from(surface_object_id.get())?,
+            &evidence.sha256,
+            evidence.byte_size.get(),
+            &copies,
+            Some(&record.admission.session_id),
+            now,
+        )
+        .await
+    }
+
+    /// Builds presence, evidence and usage writes for verified final copies.
+    ///
+    /// `session` names the staged original whose immutable source produced the
+    /// copies. Inline pointers have no staged session and pass `None`, which
+    /// also clears an earlier staged source link of the same copy.
+    ///
+    /// # Errors
+    /// Rejects an inactive object, an oversized provider version or
+    /// unrepresentable SQL pins.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn direct_publication_copy_statements(
+        &self,
+        publication_id: &str,
+        object_id: i64,
+        sha256: &str,
+        byte_size: u64,
+        copies: &[DirectPublicationCopy<'_>],
+        session: Option<&str>,
+        now: i64,
+    ) -> Result<Vec<CheckedStatement>> {
+        let byte_size = i64::try_from(byte_size)?;
         let org = self.backend.query_opt(
             "SELECT registry.org_id FROM surface_objects object JOIN registries registry ON registry.id = object.registry_id
              JOIN registry_publications publication ON publication.registry_id = registry.id
@@ -120,35 +168,35 @@ impl Database {
                 object_id,
                 org,
                 prior.as_ref(),
-                i64::try_from(evidence.byte_size.get())?,
+                byte_size,
                 now,
             )
             .await?,
         );
-        for placement in &evidence.placements {
+
+        for copy in copies {
+            let placement_id = i64::try_from(copy.placement_id.get())?;
             statements.extend(Self::registry_publication_object_presence_statements(
                 publication_id,
-                i64::try_from(surface_object_id.get())?,
-                i64::try_from(placement.placement_id.get())?,
-                &evidence.sha256,
-                i64::try_from(evidence.byte_size.get())?,
-                Some(&placement.final_etag),
+                object_id,
+                placement_id,
+                sha256,
+                byte_size,
+                Some(copy.final_etag),
                 now,
                 Some((
-                    i64::try_from(placement.placement_resource_version.get())?,
-                    i64::try_from(placement.binding_resource_version.get())?,
+                    i64::try_from(copy.placement_resource_version.get())?,
+                    i64::try_from(copy.binding_resource_version.get())?,
                 )),
             )?);
-            let provider = match &placement.final_incarnation {
-                DirectObjectIncarnation::ProviderVersion { version } => {
-                    ensure!(
-                        version.len() <= 512,
-                        "direct provider version exceeds catalogue bound"
-                    );
-                    Value::Text(version.clone())
-                }
-                DirectObjectIncarnation::GuardStamp { .. } => Value::Null,
-            };
+            ensure!(
+                copy.provider_version
+                    .is_none_or(|version| version.len() <= 512),
+                "direct provider version exceeds catalogue bound"
+            );
+            let provider = copy
+                .provider_version
+                .map_or(Value::Null, |version| Value::Text(version.to_owned()));
             statements.push(CheckedStatement::exact(
                 "UPDATE object_placements SET observed_placement_resource_version = ?3,
                    observed_write_spec_version = ?4, observed_binding_resource_version = ?5,
@@ -156,20 +204,36 @@ impl Database {
                  WHERE surface_object_id = ?1 AND placement_id = ?2 AND state = 'present'
                    AND observed_hash = ?8 AND observed_size = ?9 AND etag = ?10",
                 vals![
-                    i64::try_from(surface_object_id.get())?,
-                    i64::try_from(placement.placement_id.get())?,
-                    i64::try_from(placement.placement_resource_version.get())?,
-                    i64::try_from(placement.write_spec_version.get())?,
-                    i64::try_from(placement.binding_resource_version.get())?,
+                    object_id,
+                    placement_id,
+                    i64::try_from(copy.placement_resource_version.get())?,
+                    i64::try_from(copy.write_spec_version.get())?,
+                    i64::try_from(copy.binding_resource_version.get())?,
                     provider,
-                    record.admission.session_id,
-                    evidence.sha256,
-                    i64::try_from(evidence.byte_size.get())?,
-                    placement.final_etag
+                    session,
+                    sha256,
+                    byte_size,
+                    copy.final_etag
                 ],
                 1,
             ));
         }
         Ok(statements)
     }
+}
+
+/// One verified final copy of a publication object on one placement.
+pub(crate) struct DirectPublicationCopy<'a> {
+    /// Required destination holding the copy.
+    pub(crate) placement_id: WireInteger,
+    /// Placement revision the copy was written under.
+    pub(crate) placement_resource_version: WireInteger,
+    /// Placement write specification the copy was written under.
+    pub(crate) write_spec_version: WireInteger,
+    /// Binding revision the copy was written under.
+    pub(crate) binding_resource_version: WireInteger,
+    /// Strong provider ETag of the final object.
+    pub(crate) final_etag: &'a str,
+    /// Provider object version, when the provider reports one.
+    pub(crate) provider_version: Option<&'a str>,
 }

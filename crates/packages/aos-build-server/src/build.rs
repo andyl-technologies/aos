@@ -23,10 +23,10 @@
 //! The HTTP/SSE surface for these events lives in [`crate::routes`]; the
 //! ConnectRPC surface is in [`crate::services`].
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::Instant;
 
 use tokio::io::{AsyncRead, AsyncReadExt};
@@ -241,6 +241,36 @@ mod tests {
         assert_eq!(records[0].len(), MAX_PENDING_LOG_BYTES);
         assert!(pending.is_empty());
     }
+
+    #[test]
+    fn log_tail_caps_lines_and_tracks_daemon_errors() {
+        let mut tail = LogTail::default();
+        tail.push("error connecting to daemon".to_string());
+        for i in 0..80 {
+            tail.push(format!("line {i}"));
+        }
+        assert!(tail.is_daemon_error());
+        assert_eq!(tail.lines.len(), MAX_ERROR_LOG_TAIL_LINES);
+        assert_eq!(tail.lines.front().map(String::as_str), Some("line 30"));
+        assert_eq!(tail.lines.back().map(String::as_str), Some("line 79"));
+    }
+
+    #[test]
+    fn build_handle_tracks_multiple_requesting_views_and_late_joiners() {
+        let handle = BuildHandle::new("/nix/store/demo.drv".into(), "view-a");
+        assert!(handle.register_view("view-b").is_none());
+
+        let views = handle.finish_and_take_views(vec!["/nix/store/out".into()]);
+        assert_eq!(views, vec!["view-a".to_string(), "view-b".to_string()]);
+
+        // Late-joining view C receives the completed closure immediately.
+        assert_eq!(
+            handle.register_view("view-c"),
+            Some(vec!["/nix/store/out".to_string()])
+        );
+        // Re-registering an already-rooted view does not duplicate work.
+        assert!(handle.register_view("view-a").is_none());
+    }
 }
 
 /// Ring buffer for replay of build events to late joiners.
@@ -317,6 +347,13 @@ impl LogBuffer {
     }
 }
 
+/// Tracks views that requested a deduplicated build and, once complete, the
+/// closure paths to root for late-joining views.
+struct ViewRootState {
+    views: BTreeSet<String>,
+    rooted_closure: Option<Vec<String>>,
+}
+
 /// Handle to an active or recently-completed build.
 ///
 /// Observers subscribe to `tx` for live events and read `log_buffer` for
@@ -332,19 +369,51 @@ pub struct BuildHandle {
     /// Notified once when the build reaches a terminal state.
     pub done: Arc<Notify>,
     next_id: AtomicU64,
+    view_roots: Mutex<ViewRootState>,
 }
 
 impl BuildHandle {
     /// Creates a handle with a fresh broadcast channel and empty buffer.
-    fn new(drv_path: String) -> Self {
+    fn new(drv_path: String, initial_view: &str) -> Self {
         let (tx, _) = broadcast::channel(4096);
+        let mut views = BTreeSet::new();
+        views.insert(initial_view.to_string());
         Self {
             drv_path,
             tx,
             log_buffer: Arc::new(LogBuffer::new()),
             done: Arc::new(Notify::new()),
             next_id: AtomicU64::new(0),
+            view_roots: Mutex::new(ViewRootState {
+                views,
+                rooted_closure: None,
+            }),
         }
+    }
+
+    /// Registers `view` as a requester of this build. If the build has already
+    /// computed and rooted its output closure, returns a clone of that closure
+    /// so the caller can immediately create GC roots for `view`.
+    fn register_view(&self, view: &str) -> Option<Vec<String>> {
+        let Ok(mut state) = self.view_roots.lock() else {
+            return None;
+        };
+        let inserted = state.views.insert(view.to_string());
+        if inserted {
+            state.rooted_closure.clone()
+        } else {
+            None
+        }
+    }
+
+    /// Records the completed output closure and returns all requesting views
+    /// that need GC roots created.
+    fn finish_and_take_views(&self, closure: Vec<String>) -> Vec<String> {
+        let Ok(mut state) = self.view_roots.lock() else {
+            return Vec::new();
+        };
+        state.rooted_closure = Some(closure);
+        state.views.iter().cloned().collect()
     }
 
     /// Allocates the next per-build event sequence number.
@@ -364,10 +433,56 @@ impl BuildHandle {
     }
 }
 
-/// Records a builder log line both in the in-memory tail (used for error
-/// reporting) and as a broadcast [`BuildEventKind::Log`] event.
-fn record_log_line(handle: &BuildHandle, log_lines: &mut Vec<String>, line: String) {
-    log_lines.push(line.clone());
+/// Maximum number of builder stderr lines retained for terminal error reports.
+const MAX_ERROR_LOG_TAIL_LINES: usize = 50;
+
+/// Bounded ring buffer of the last 50 stderr lines plus streaming daemon-error
+/// detection so arbitrarily verbose builds use O(1) memory.
+#[derive(Default)]
+struct LogTail {
+    lines: VecDeque<String>,
+    saw_daemon_error: bool,
+    saw_no_such_file: bool,
+    saw_daemon_socket: bool,
+}
+
+impl LogTail {
+    fn clear(&mut self) {
+        self.lines.clear();
+        self.saw_daemon_error = false;
+        self.saw_no_such_file = false;
+        self.saw_daemon_socket = false;
+    }
+
+    fn push(&mut self, line: String) {
+        if line.contains("error connecting to daemon") || line.contains("Connection refused") {
+            self.saw_daemon_error = true;
+        }
+        if line.contains("No such file or directory") {
+            self.saw_no_such_file = true;
+        }
+        if line.contains("daemon-socket") {
+            self.saw_daemon_socket = true;
+        }
+        if self.lines.len() >= MAX_ERROR_LOG_TAIL_LINES {
+            self.lines.pop_front();
+        }
+        self.lines.push_back(line);
+    }
+
+    fn is_daemon_error(&self) -> bool {
+        self.saw_daemon_error || (self.saw_no_such_file && self.saw_daemon_socket)
+    }
+
+    fn render(&self) -> String {
+        self.lines.iter().cloned().collect::<Vec<_>>().join("\n")
+    }
+}
+
+/// Records a builder log line both in the bounded in-memory tail (used for
+/// error reporting) and as a broadcast [`BuildEventKind::Log`] event.
+fn record_log_line(handle: &BuildHandle, log_tail: &mut LogTail, line: String) {
+    log_tail.push(line.clone());
     handle.emit(BuildEventKind::Log { line });
 }
 
@@ -417,7 +532,7 @@ fn drain_log_records(pending: &mut Vec<u8>, chunk: &[u8]) -> Vec<String> {
 async fn stream_build_stderr<R>(
     mut stderr: R,
     handle: &BuildHandle,
-    log_lines: &mut Vec<String>,
+    log_tail: &mut LogTail,
 ) -> std::io::Result<()>
 where
     R: AsyncRead + Unpin,
@@ -432,14 +547,14 @@ where
         }
 
         for line in drain_log_records(&mut pending, &buf[..read]) {
-            record_log_line(handle, log_lines, line);
+            record_log_line(handle, log_tail, line);
         }
     }
 
     if !pending.is_empty() {
         record_log_line(
             handle,
-            log_lines,
+            log_tail,
             String::from_utf8_lossy(&pending).into_owned(),
         );
     }
@@ -522,16 +637,23 @@ impl BuildManager {
         {
             let Ok(builds) = self.builds.read() else {
                 tracing::warn!("builds lock poisoned, starting fresh build handle");
-                return Arc::new(BuildHandle::new(drv_path.to_string()));
+                return Arc::new(BuildHandle::new(drv_path.to_string(), view));
             };
             if let Some(handle) = builds.get(drv_path) {
                 tracing::debug!(view = %view, drv = %drv_path, "build deduplicated, joining existing");
-                return Arc::clone(handle);
+                let existing = Arc::clone(handle);
+                drop(builds);
+                if let Some(closure) = existing.register_view(view)
+                    && let Err(err) = root_closure_for_view(state, view, drv_path, &closure)
+                {
+                    tracing::error!(view = %view, drv = %drv_path, error = %err, "failed to create GC roots for late-joining view");
+                }
+                return existing;
             }
         }
 
         // Create a new build handle.
-        let handle = Arc::new(BuildHandle::new(drv_path.to_string()));
+        let handle = Arc::new(BuildHandle::new(drv_path.to_string(), view));
         {
             let Ok(mut builds) = self.builds.write() else {
                 tracing::warn!("builds lock poisoned, starting fresh build handle");
@@ -540,7 +662,14 @@ impl BuildManager {
             // Double-check after acquiring write lock.
             if let Some(existing) = builds.get(drv_path) {
                 tracing::debug!(view = %view, drv = %drv_path, "build deduplicated, joining existing");
-                return Arc::clone(existing);
+                let existing = Arc::clone(existing);
+                drop(builds);
+                if let Some(closure) = existing.register_view(view)
+                    && let Err(err) = root_closure_for_view(state, view, drv_path, &closure)
+                {
+                    tracing::error!(view = %view, drv = %drv_path, error = %err, "failed to create GC roots for late-joining view");
+                }
+                return existing;
             }
             builds.insert(drv_path.to_string(), Arc::clone(&handle));
         }
@@ -609,7 +738,7 @@ async fn run_build(
         drv: drv_path.to_string(),
     });
 
-    let root = crate::aos_root();
+    let root = state.views.root().to_path_buf();
     let mut build_state = BuildState::new(drv_path, view);
     let _ = build_state.save(&root);
     mgr.active_count.fetch_add(1, Ordering::Relaxed);
@@ -657,7 +786,7 @@ async fn run_build(
 
     // Spawn nix-store --realise with retry on daemon connection errors.
     const MAX_DAEMON_RETRIES: u32 = 3;
-    let mut log_lines = Vec::new();
+    let mut log_tail = LogTail::default();
 
     let status = 'build: {
         for attempt in 1..=MAX_DAEMON_RETRIES {
@@ -694,9 +823,8 @@ async fn run_build(
                 }
             };
 
-            // Stream stderr as log events. Nix progress output often uses
-            // carriage returns, so newline-only readers can hide progress
-            // until the build exits.
+            // Stream stderr as log events while draining stdout concurrently so
+            // large output lists cannot fill the 64 KiB OS pipe buffer and deadlock.
             let Some(stderr) = child.stderr.take() else {
                 tracing::error!(view = %view, drv = %drv_path, "failed to capture stderr from nix-store");
                 handle.emit(BuildEventKind::Error {
@@ -709,14 +837,24 @@ async fn run_build(
                 schedule_cleanup(mgr, drv_path);
                 return;
             };
-            log_lines.clear();
+            let stdout = child.stdout.take();
+            log_tail.clear();
 
-            if let Err(e) = stream_build_stderr(stderr, handle, &mut log_lines).await {
-                tracing::error!(view = %view, drv = %drv_path, error = %e, "failed reading nix-store stderr");
+            let drain_stdout = async {
+                if let Some(mut stdout) = stdout {
+                    let _ = tokio::io::copy(&mut stdout, &mut tokio::io::sink()).await?;
+                }
+                Ok::<(), std::io::Error>(())
+            };
+
+            if let Err(e) =
+                tokio::try_join!(stream_build_stderr(stderr, handle, &mut log_tail), drain_stdout)
+            {
+                tracing::error!(view = %view, drv = %drv_path, error = %e, "failed reading nix-store output");
                 handle.emit(BuildEventKind::Error {
                     drv: drv_path.to_string(),
                     exit_code: None,
-                    log_tail: format!("reading nix-store stderr: {e}"),
+                    log_tail: format!("reading nix-store output: {e}"),
                 });
                 build_cleanup!(build_state, &root, mgr, state, "failed");
                 handle.done.notify_waiters();
@@ -740,23 +878,15 @@ async fn run_build(
             };
 
             // Check for daemon connection errors (exit code 1 + stderr mentions connection).
-            if !exit.success() {
-                let stderr_text = log_lines.join("\n");
-                let is_daemon_error = stderr_text.contains("error connecting to daemon")
-                    || stderr_text.contains("Connection refused")
-                    || stderr_text.contains("No such file or directory")
-                        && stderr_text.contains("daemon-socket");
-
-                if is_daemon_error && attempt < MAX_DAEMON_RETRIES {
-                    tracing::warn!(view = %view, drv = %drv_path, attempt, "daemon connection error, retrying");
-                    handle.emit(BuildEventKind::DaemonUnavailable {
-                        attempt,
-                        max_attempts: MAX_DAEMON_RETRIES,
-                        message: format!("daemon unavailable, retrying in {}s", 2u64.pow(attempt)),
-                    });
-                    tokio::time::sleep(std::time::Duration::from_secs(2u64.pow(attempt))).await;
-                    continue;
-                }
+            if !exit.success() && log_tail.is_daemon_error() && attempt < MAX_DAEMON_RETRIES {
+                tracing::warn!(view = %view, drv = %drv_path, attempt, "daemon connection error, retrying");
+                handle.emit(BuildEventKind::DaemonUnavailable {
+                    attempt,
+                    max_attempts: MAX_DAEMON_RETRIES,
+                    message: format!("daemon unavailable, retrying in {}s", 2u64.pow(attempt)),
+                });
+                tokio::time::sleep(std::time::Duration::from_secs(2u64.pow(attempt))).await;
+                continue;
             }
 
             break 'build exit;
@@ -773,21 +903,10 @@ async fn run_build(
     if !status.success() {
         tracing::error!(view = %view, drv = %drv_path, exit_code = ?status.code(), duration_secs, "build failed");
 
-        let tail: String = log_lines
-            .iter()
-            .rev()
-            .take(50)
-            .collect::<Vec<_>>()
-            .into_iter()
-            .rev()
-            .cloned()
-            .collect::<Vec<_>>()
-            .join("\n");
-
         handle.emit(BuildEventKind::Error {
             drv: drv_path.to_string(),
             exit_code: status.code(),
-            log_tail: tail,
+            log_tail: log_tail.render(),
         });
         build_cleanup!(build_state, &root, mgr, state, "failed");
         handle.done.notify_waiters();
@@ -833,34 +952,21 @@ async fn run_build(
     closure.sort();
     closure.dedup();
 
-    tracing::debug!(view = %view, drv = %drv_path, closure_size = closure.len(), "creating GC roots");
+    let requesting_views = handle.finish_and_take_views(closure.clone());
+    tracing::debug!(views = ?requesting_views, drv = %drv_path, closure_size = closure.len(), "creating GC roots");
 
-    if let Err(e) = state.views.create_roots_for_closure(view, "bin", &closure) {
-        tracing::error!(view = %view, drv = %drv_path, error = %e, "failed to create GC roots");
-        handle.emit(BuildEventKind::Error {
-            drv: drv_path.to_string(),
-            exit_code: None,
-            log_tail: format!("creating GC roots: {e}"),
-        });
-        build_cleanup!(build_state, &root, mgr, state, "failed");
-        handle.done.notify_waiters();
-        schedule_cleanup(mgr, drv_path);
-        return;
-    }
-
-    // Clean up temporary GC roots now that proper bin/ roots exist.
-    if let Err(e) = state.views.remove_tmp_roots(view) {
-        tracing::warn!(view = %view, drv = %drv_path, error = %e, "failed to clean up tmp GC roots");
-    }
-
-    // Create source roots if source_mirror is enabled for this view.
-    if view_config.map(|v| v.source_mirror).unwrap_or(true) {
-        let source_ttl = view_config.and_then(|v| v.source_ttl);
-        if let Err(e) = state.views.create_source_roots(view, drv_path, source_ttl) {
-            // Non-fatal: log but don't fail the build.
-            handle.emit(BuildEventKind::Log {
-                line: format!("warning: failed to create source roots: {e}"),
+    for target_view in &requesting_views {
+        if let Err(e) = root_closure_for_view(state, target_view, drv_path, &closure) {
+            tracing::error!(view = %target_view, drv = %drv_path, error = %e, "failed to create GC roots");
+            handle.emit(BuildEventKind::Error {
+                drv: drv_path.to_string(),
+                exit_code: None,
+                log_tail: format!("creating GC roots for view '{target_view}': {e}"),
             });
+            build_cleanup!(build_state, &root, mgr, state, "failed");
+            handle.done.notify_waiters();
+            schedule_cleanup(mgr, drv_path);
+            return;
         }
     }
 
@@ -875,6 +981,31 @@ async fn run_build(
     build_cleanup!(build_state, &root, mgr, state, "complete");
     handle.done.notify_waiters();
     schedule_cleanup(mgr, drv_path);
+}
+
+/// Roots a completed build's closure in `view`, cleans up temporary roots, and
+/// mirrors source inputs when configured for `view`.
+fn root_closure_for_view(
+    state: &Arc<AppState>,
+    view: &str,
+    drv_path: &str,
+    closure: &[String],
+) -> anyhow::Result<()> {
+    state.views.create_roots_for_closure(view, "bin", closure)?;
+
+    if let Err(e) = state.views.remove_tmp_roots(view) {
+        tracing::warn!(view = %view, drv = %drv_path, error = %e, "failed to clean up tmp GC roots");
+    }
+
+    let view_config = state.views.get_view(view);
+    if view_config.is_none_or(|v| v.source_mirror) {
+        let source_ttl = view_config.and_then(|v| v.source_ttl);
+        if let Err(e) = state.views.create_source_roots(view, drv_path, source_ttl) {
+            tracing::warn!(view = %view, drv = %drv_path, error = %e, "failed to create source roots");
+        }
+    }
+
+    Ok(())
 }
 
 /// Schedules removal of a build handle after a 5-minute delay, giving

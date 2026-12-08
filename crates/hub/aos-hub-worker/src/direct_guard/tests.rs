@@ -579,3 +579,67 @@ fn provider_dispatch_requires_exact_native_signed_permission() {
     )
     .is_err());
 }
+
+#[test]
+fn aborted_reservation_releases_final_key_for_later_sessions_and_legacy_while_barring_reuse() {
+    use super::state::{allows_legacy, evaluate_reserve, ReserveDecision};
+
+    let owner = fixture::reservation("fixture-deployment", "fixture/final");
+    let session = owner.complete.session.clone();
+
+    // Active reservation blocks legacy writes and other sessions, but allows
+    // exact same-session retry.
+    assert!(!owner.is_released());
+    assert!(!allows_legacy(Some(&owner)));
+    assert_eq!(
+        evaluate_reserve(Some(&owner), &owner.admission.session_id, false).unwrap(),
+        ReserveDecision::ReuseActive
+    );
+    assert!(evaluate_reserve(Some(&owner), "later-session", false).is_err());
+
+    // Mismatched session cannot release another owner's reservation.
+    let mut wrong_session = session.clone();
+    wrong_session.session_id = "other-session".into();
+    assert!(owner.release_aborted(&wrong_session).is_err());
+
+    // A published reservation cannot be released via the abort transition.
+    let published = owner
+        .acknowledge_publication(fixture::final_record(&owner))
+        .unwrap();
+    assert!(published.release_aborted(&session).is_err());
+
+    // Releasing an unpublished reservation on abort unblocks legacy writes and
+    // subsequent sessions, while permanently barring the aborted session.
+    let released = owner.release_aborted(&session).unwrap();
+    released.validate().unwrap();
+    assert!(released.aborted);
+    assert!(!released.native_committed);
+    assert!(released.is_released());
+    assert!(allows_legacy(Some(&released)));
+
+    // Idempotent replay of release_aborted for the same session succeeds.
+    assert_eq!(released.release_aborted(&session).unwrap(), released);
+
+    // Aborted reservation refuses baseline, publication, commit, and re-reserve.
+    assert!(released
+        .retain_baseline(owner.baseline.clone().unwrap())
+        .is_err());
+    assert!(released
+        .acknowledge_publication(fixture::final_record(&owner))
+        .is_err());
+    assert!(evaluate_reserve(Some(&released), &owner.admission.session_id, false).is_err());
+    assert!(evaluate_reserve(Some(&released), &owner.admission.session_id, true).is_err());
+
+    // A later session can now acquire the key cleanly.
+    assert_eq!(
+        evaluate_reserve(Some(&released), "later-session", false).unwrap(),
+        ReserveDecision::AcquireNew
+    );
+
+    // Even after a later session replaces OWNER, the closed-session book keeps
+    // the aborted session barred from re-reserving.
+    let mut later_owner = fixture::reservation("fixture-deployment", "fixture/final");
+    later_owner.admission.session_id = "later-session".into();
+    assert!(evaluate_reserve(Some(&later_owner), &owner.admission.session_id, true).is_err());
+    assert!(evaluate_reserve(None, &owner.admission.session_id, true).is_err());
+}

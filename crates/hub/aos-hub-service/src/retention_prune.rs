@@ -143,7 +143,9 @@ mod tests {
             db.create_session(user_id, 1, 0).await.unwrap();
         }
         let live_cookie = db.create_session(user_id, 7200, 0).await.unwrap();
-        let now = aos_hub_model::clock::now_unix_secs() + 60;
+        let now = aos_hub_model::clock::now_unix_secs()
+            + aos_hub_db::db::retention_prune::RETENTION_CLOCK_SKEW_GRACE_SECS
+            + 60;
 
         let controller = RetentionPruneController::with_policy(
             Arc::clone(&db),

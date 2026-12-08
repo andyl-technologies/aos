@@ -1,0 +1,23 @@
+module(name = "aos", version = "0.1.0")
+
+# Nix supplies every module as a pinned local source repository. Dependency
+# updates are explicit; ordinary launchers disable repository downloads.
+bazel_dep(name = "rules_rust", version = "0.71.2")
+bazel_dep(name = "rules_cc", version = "0.2.17")
+bazel_dep(name = "platforms", version = "1.1.0")
+
+# Register only source-built AOS Rust tools, never upstream binary toolchains.
+rust = use_extension("@rules_rust//rust:extensions.bzl", "rust")
+rust.toolchain(versions = [])
+
+aos_tools = use_repo_rule("//tools/bazel/toolchains:repositories.bzl", "aos_tools_repository")
+aos_tools(name = "aos_tools")
+aos_tools(name = "aos_crates")
+aos_tools(name = "aos_wasm_crates")
+aos_tools(name = "accache_crates")
+aos_tools(name = "aos_native")
+aos_tools(name = "aos_static")
+aos_tools(name = "aos_bpf_tools")
+aos_tools(name = "aos_runtime_tools")
+
+register_toolchains("@aos_tools//:all")

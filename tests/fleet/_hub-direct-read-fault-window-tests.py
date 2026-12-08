@@ -33,7 +33,7 @@ class RevisionFaultTests(unittest.TestCase):
                 "HUB_EXTERNAL_COPY_CONSUMER": "actual installed configuration bytes",
                 "HUB_PROVIDER_CAPACITY_POLICY": json.dumps({"version": 1, "deployment_id": "controlled",
                     "source_digest": "a" * 64, "script_version": "emulated-" + "a" * 64,
-                    "maximum_provider_requests": 8})},
+                    "maximum_provider_requests": 4})},
             "durableObjects": {"EXTERNAL_OBJECT_GUARD": {"className": "ExternalObjectGuard"}},
             "kvNamespaces": {"HUB_DIRECT_UPLOAD_ACCEPTANCE": "actual installed namespace"},
             "queueConsumers": {"bulk": {"maxBatchSize": 2}},

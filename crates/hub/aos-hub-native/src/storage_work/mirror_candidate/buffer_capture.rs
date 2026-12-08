@@ -250,6 +250,7 @@ mod tests {
         let mut plan = StorageWorkPlan {
             version: 1,
             plan_id: "11".repeat(16),
+            operation_id: None,
             deployment_id: "deployment".into(),
             issued_at: 150,
             expires_at: 180,

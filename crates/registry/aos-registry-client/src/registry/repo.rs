@@ -24,7 +24,7 @@
 use std::collections::{BTreeMap, HashSet};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 use aos_transfer::progress::TransferProgress;
@@ -536,13 +536,78 @@ pub async fn extract_tree_dir(
         if cached_tree_matches(&repo, subtree, &output_dir)? {
             return Ok(());
         }
-        clear_extracted_tree(&output_dir)?;
-        std::fs::create_dir_all(&output_dir)
-            .with_context(|| format!("creating {}", output_dir.display()))?;
-        write_tree_recursive(&repo, subtree, &output_dir)?;
+        // Stage extraction into a sibling temp directory before swapping into
+        // place so a mid-extraction failure never leaves a partial cache tree.
+        let parent = output_dir
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("creating {}", parent.display()))?;
+        let staged = tempfile::Builder::new()
+            .prefix(".extract-")
+            .tempdir_in(parent)
+            .with_context(|| format!("creating staging directory in {}", parent.display()))?;
+        write_tree_recursive(&repo, subtree, staged.path(), staged.path())?;
+        swap_extracted_tree(staged, &output_dir)?;
         Ok(())
     })
     .await
+}
+
+/// Atomically replaces `output_dir` with `staged` using a sibling backup so
+/// failure restores the prior tree.
+fn swap_extracted_tree(staged: tempfile::TempDir, output_dir: &Path) -> Result<()> {
+    let parent = output_dir
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let staged_path = staged.keep();
+
+    let backup_path = match std::fs::symlink_metadata(output_dir) {
+        Ok(_) => {
+            let backup_dir = tempfile::Builder::new()
+                .prefix(".extract-old-")
+                .tempdir_in(parent)
+                .with_context(|| format!("creating backup slot in {}", parent.display()))?;
+            let backup_slot = backup_dir.keep();
+            std::fs::remove_dir(&backup_slot)
+                .with_context(|| format!("preparing backup slot {}", backup_slot.display()))?;
+            if let Err(err) = std::fs::rename(output_dir, &backup_slot) {
+                let _ = std::fs::remove_dir_all(&staged_path);
+                return Err(err).with_context(|| {
+                    format!(
+                        "moving previous extracted tree {} to backup",
+                        output_dir.display()
+                    )
+                });
+            }
+            Some(backup_slot)
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+        Err(err) => {
+            let _ = std::fs::remove_dir_all(&staged_path);
+            return Err(err).with_context(|| format!("inspecting {}", output_dir.display()));
+        }
+    };
+
+    if let Err(err) = std::fs::rename(&staged_path, output_dir) {
+        let _ = std::fs::remove_dir_all(&staged_path);
+        if let Some(backup) = backup_path {
+            let _ = std::fs::rename(&backup, output_dir);
+        }
+        return Err(err).with_context(|| {
+            format!(
+                "activating staged extracted tree {}",
+                output_dir.display()
+            )
+        });
+    }
+
+    if let Some(backup) = backup_path {
+        let _ = clear_extracted_tree(&backup);
+    }
+    Ok(())
 }
 
 /// Removes a stale output without following a symlink at its root.
@@ -609,20 +674,74 @@ fn cached_tree_matches(repo: &git2::Repository, tree: &git2::Tree, dest: &Path) 
     Ok(count == tree.len())
 }
 
+/// Validates that a git tree entry name is a single normal path component.
+fn validate_tree_entry_name(name: &str) -> Result<()> {
+    if name.is_empty() || name.contains('/') || name.contains('\0') {
+        bail!("invalid git tree entry name: {name:?}");
+    }
+    let mut components = Path::new(name).components();
+    match (components.next(), components.next()) {
+        (Some(Component::Normal(_)), None) => Ok(()),
+        _ => bail!("git tree entry name must be a single normal path component: {name:?}"),
+    }
+}
+
+/// Validates that a symlink target relative to `link_dir` stays within `root`.
+fn validate_contained_symlink_target(root: &Path, link_dir: &Path, target: &str) -> Result<()> {
+    if target.is_empty() || target.contains('\0') {
+        bail!("invalid empty or NUL symlink target");
+    }
+    let target_path = Path::new(target);
+    if target_path.is_absolute() {
+        bail!("git tree symlink target must be relative: {target:?}");
+    }
+    let rel_dir = link_dir
+        .strip_prefix(root)
+        .context("symlink parent directory outside extraction root")?;
+    let mut depth: Vec<std::ffi::OsString> = rel_dir
+        .components()
+        .filter_map(|c| match c {
+            Component::Normal(part) => Some(part.to_os_string()),
+            _ => None,
+        })
+        .collect();
+    for component in target_path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::Normal(part) => depth.push(part.to_os_string()),
+            Component::ParentDir => {
+                if depth.pop().is_none() {
+                    bail!("git tree symlink escapes extraction root: {target:?}");
+                }
+            }
+            Component::RootDir | Component::Prefix(_) => {
+                bail!("git tree symlink target must be relative: {target:?}");
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Recursively materialize `tree` under `dest`, preserving git file modes.
-fn write_tree_recursive(repo: &git2::Repository, tree: &git2::Tree, dest: &Path) -> Result<()> {
+fn write_tree_recursive(
+    repo: &git2::Repository,
+    tree: &git2::Tree,
+    dest: &Path,
+    root: &Path,
+) -> Result<()> {
     for entry in tree.iter() {
         let name = entry.name().context("non-UTF-8 tree entry name")?;
+        validate_tree_entry_name(name)?;
         let path = dest.join(name);
         match entry.kind() {
             Some(git2::ObjectType::Tree) => {
-                std::fs::create_dir_all(&path)
+                std::fs::create_dir(&path)
                     .with_context(|| format!("creating {}", path.display()))?;
                 let object = entry.to_object(repo)?;
                 let subtree = object
                     .as_tree()
                     .ok_or_else(|| anyhow::anyhow!("tree entry {name} is not a tree"))?;
-                write_tree_recursive(repo, subtree, &path)?;
+                write_tree_recursive(repo, subtree, &path, root)?;
             }
             Some(git2::ObjectType::Blob) => {
                 let content = read_blob_content(repo, entry.id())
@@ -631,14 +750,14 @@ fn write_tree_recursive(repo: &git2::Repository, tree: &git2::Tree, dest: &Path)
                 if filemode == 0o120000 {
                     let target = std::str::from_utf8(&content)
                         .with_context(|| format!("symlink target for {name} is not UTF-8"))?;
+                    validate_contained_symlink_target(root, dest, target)?;
                     std::os::unix::fs::symlink(target, &path)
                         .with_context(|| format!("creating symlink {}", path.display()))?;
                 } else {
                     let mode = if filemode == 0o100755 { 0o755 } else { 0o644 };
                     let mut file = std::fs::OpenOptions::new()
                         .write(true)
-                        .create(true)
-                        .truncate(true)
+                        .create_new(true)
                         .mode(mode)
                         .open(&path)
                         .with_context(|| format!("creating {}", path.display()))?;
@@ -1483,5 +1602,20 @@ mod cached_tree_tests {
             .unwrap();
         assert!(!dest.is_symlink());
         assert_eq!(std::fs::read(outside.join("data")).unwrap(), b"original");
+    }
+
+    #[test]
+    fn tree_entry_and_symlink_validators_reject_escapes() {
+        assert!(validate_tree_entry_name("normal.toml").is_ok());
+        assert!(validate_tree_entry_name("..").is_err());
+        assert!(validate_tree_entry_name(".").is_err());
+        assert!(validate_tree_entry_name("a/b").is_err());
+        assert!(validate_tree_entry_name("").is_err());
+
+        let root = Path::new("/tmp/stage");
+        let sub = root.join("nested");
+        assert!(validate_contained_symlink_target(root, &sub, "../sibling").is_ok());
+        assert!(validate_contained_symlink_target(root, &sub, "../../escape").is_err());
+        assert!(validate_contained_symlink_target(root, &sub, "/etc/passwd").is_err());
     }
 }

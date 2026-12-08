@@ -96,12 +96,7 @@ where
     if let Some(permit) = held {
         policy::request::validate_held(&policy, permit, fresh)?;
     } else {
-        let deadline = u64::try_from(expires_at).unwrap_or(0);
-        let permit = scope
-            .run(policy::request::acquire_until(
-                &policy, class, deadline, fresh,
-            ))
-            .await?;
+        let permit = scope.acquire(&policy, class).await?;
         scope.lifetime.retain_capacity(permit)?;
     }
     scope
@@ -176,15 +171,7 @@ where
     if let Some(permit) = held {
         policy::request::validate_held(&policy, permit, dispatch_fresh)?;
     } else {
-        let deadline = u64::try_from(scope.expires_at).unwrap_or(0);
-        let permit = scope
-            .run(policy::request::acquire_until(
-                &policy,
-                class,
-                deadline,
-                dispatch_fresh,
-            ))
-            .await?;
+        let permit = scope.acquire(&policy, class).await?;
         scope.lifetime.retain_capacity(permit)?;
     }
 

@@ -566,6 +566,7 @@ pub(super) fn application() -> aos_hub_db::storage_authority::external_object::E
         plan: StorageWorkPlan {
             version: 1,
             plan_id: "a".repeat(32),
+            operation_id: None,
             deployment_id: "fixture-deployment".into(),
             issued_at: 100,
             expires_at: 130,
@@ -1014,4 +1015,44 @@ fn prepared_index_selection_cannot_expand_companion_paths_or_hashes() {
         size: 3,
     };
     assert!(Selection::from_plan(&plan, &pack).is_err());
+}
+
+#[tokio::test]
+async fn reissued_plan_deduplicates_on_stable_operation_id_not_plan_id() {
+    let config = config();
+    let mut first_plan = application().plan;
+    first_plan.plan_id = "1".repeat(32);
+    first_plan.operation_id = Some("stable-mutation-op-1".into());
+
+    let mut reissued_plan = first_plan.clone();
+    reissued_plan.plan_id = "2".repeat(32);
+    assert_ne!(first_plan.plan_id, reissued_plan.plan_id);
+    assert_eq!(
+        first_plan.effective_operation_id(),
+        reissued_plan.effective_operation_id()
+    );
+
+    let first_intent = intent(&config, 0, first_plan.effective_operation_id());
+    let reissued_intent = intent(&config, 0, reissued_plan.effective_operation_id());
+    assert_eq!(first_intent.operation_id, reissued_intent.operation_id);
+
+    let initial = Head::initialize(&config, &first_intent, clock(100)).unwrap();
+    let (head, reply) = initial
+        .begin(
+            &config,
+            first_intent,
+            &token(&config, 0, 0).await,
+            "b".repeat(64),
+            clock(101),
+        )
+        .unwrap();
+    assert!(matches!(reply, GuardReply::Dispatch { .. }));
+
+    let done_receipt = receipt(&head);
+    let complete = head.terminal(&done_receipt).unwrap();
+
+    // A reissued plan carrying the same operation_id replays the terminal
+    // receipt instead of starting a second provider mutation.
+    let (_, replayed) = complete.replay(&reissued_intent, &done_receipt).unwrap();
+    assert!(matches!(replayed, GuardReply::Terminal { receipt } if receipt == done_receipt));
 }

@@ -38,13 +38,13 @@ pub(in crate::commands::hub) async fn project(
             .await
         }
         HubProjectCmd::Create { command } => match command {
-            HubProjectCreateCmd::Plan {
+            HubProjectCreateCmd::Plan(crate::cli::HubProjectCreatePlanArgs {
                 request,
                 org,
                 path,
                 name,
                 if_version,
-            } => {
+            }) => {
                 let client =
                     hub_client(&request.access.hub, request.access.token.as_deref()).await?;
                 topology_plan(
@@ -88,12 +88,12 @@ pub(in crate::commands::hub) async fn project(
             .await
         }
         HubProjectCmd::Delete { command } => match command {
-            HubProjectDeleteCmd::Plan {
+            HubProjectDeleteCmd::Plan(crate::cli::HubProjectDeletePlanArgs {
                 request,
                 org,
                 path,
                 if_version,
-            } => {
+            }) => {
                 let client =
                     hub_client(&request.access.hub, request.access.token.as_deref()).await?;
                 topology_plan(

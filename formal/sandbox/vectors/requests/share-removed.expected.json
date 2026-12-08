@@ -1,0 +1,19 @@
+{
+  "audit": 5,
+  "responses": [
+    "ok",
+    "ok",
+    "rejected",
+    "denied",
+    "rejected"
+  ],
+  "sandboxes": [
+    {
+      "access": [],
+      "id": 1,
+      "owner": 1000,
+      "phase": "removed",
+      "slot": null
+    }
+  ]
+}

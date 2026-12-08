@@ -108,7 +108,7 @@ function createCopyIsolation(api, options, selection) {
       );
       const objectIds = await runtime.listDurableObjectIds(bindingName, options.name);
       if (typeof namespaceKey !== 'string' || namespaceKey.length > 512
-          || !Array.isArray(objectIds) || objectIds.length > 1024
+          || !Array.isArray(objectIds) || objectIds.length > 8192
           || objectIds.some(id => typeof id !== 'string' || !/^[0-9a-f]{64}$/.test(id))) {
         throw new Error('Copy namespace readback exceeds its exact observation bound');
       }

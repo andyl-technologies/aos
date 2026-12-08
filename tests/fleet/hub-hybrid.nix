@@ -37,12 +37,46 @@
     then "database"
     else "native";
   fixture = import ./_native-hub-production.nix {inherit lib mkSystem pkgs;};
-  publication = import ./_container-publication-project.nix {
-    inherit lib pkgs;
-    packages.aos = pkgs.aos;
-    packages.aos-hub = pkgs.aos-hub;
-    packages.hub-helper = fixture.helperV1;
+  documentedHubPackage = pkgs.mkDerivation {
+    pname = "aos-hub";
+    version = pkgs.aos-hub.version;
+    src = null;
+    platformSupport = {
+      build = [{os = ["linux"];}];
+      host = [{os = ["linux"];}];
+      target = [];
+      role = "public-package";
+    };
+    meta = pkgs.aos-hub.meta;
+    module = ../../pkgs/tools/aos-hub/_aos-hub;
+    moduleDeps = [pkgs.service-management pkgs.aos-filesystem-provider];
+    runtimeDeps = [pkgs.bash];
+    phases = [
+      {
+        name = "install";
+        script = ''
+          mkdir -p "$out/bin"
+          printf '#!%s\nexit 0\n' "${pkgs.bash}/bin/bash" > "$out/bin/aos-hub"
+          chmod 755 "$out/bin/aos-hub"
+        '';
+      }
+    ];
   };
+  publication =
+    if externalDirect
+    then
+      import ./_container-publication-project.nix {
+        inherit lib pkgs;
+        packages.aos-hub = documentedHubPackage;
+        packages.hub-helper = fixture.helperV1;
+      }
+    else
+      import ./_container-publication-project.nix {
+        inherit lib pkgs;
+        packages.aos = pkgs.aos;
+        packages.aos-hub = pkgs.aos-hub;
+        packages.hub-helper = fixture.helperV1;
+      };
   nextPublication = import ./_container-publication-project.nix {
     inherit lib pkgs;
     packages.hub-helper = fixture.helperV2;
@@ -411,16 +445,15 @@
         name = "aos-hub-fleet-agent-policy.nix";
       })
     ];
+    aos.image.rootPartitionMiB = lib.mkForce 1280;
     aos.image.budgets = {
-      # The merged Native modules produce a ~921 MiB diagnostic closure.
-      # Keep headroom aligned with the x86 server closure budget.
-      maxRuntimeClosureMiB = 960;
-      maxInitrdMiB = 144;
-      # The measured 160.2 MiB UKI embeds the diagnostic initrd plus the kernel.
-      # Keep both boot slots within the existing 384 MiB ESP allowance.
-      maxUkiMiB = 164;
-      # The complete diagnostic runtime produces a 731 MiB EROFS root.
-      maxRootMiB = lib.mkForce 768;
+      # Bazel-built diagnostic closures retain the full Hub suite and test agents.
+      maxRuntimeClosureMiB = lib.mkForce 1280;
+      maxInitrdMiB = lib.mkForce 224;
+      maxUkiMiB = lib.mkForce 256;
+      maxBootExecutableMiB = lib.mkForce 256;
+      maxFirmwarePartitionMiB = lib.mkForce 576;
+      maxRootMiB = lib.mkForce 1024;
       maxDownloadMiB = lib.mkForce rawDownloadMiB;
       # Recovery bundles retain their existing allowance independently of raw disks.
       maxRecoveryBundleMiB = lib.mkForce recoveryBundleMiB;
@@ -474,7 +507,13 @@
     aos.services.hub.environment.variables = {
       HUB_OCI_PULL_ENABLED = "true";
       HUB_OCI_PUSH_ENABLED = "true";
-      HUB_OCI_GC_ENABLED = "true";
+      # The main External direct-upload Worker does not configure a delete
+      # consumer; Managed and External OCI pairs start their own Native
+      # processes with HUB_OCI_GC_ENABLED=true when testing GC.
+      HUB_OCI_GC_ENABLED =
+        if externalDirect
+        then "false"
+        else "true";
     };
     environment.etc."tmpfiles.d/hub-hybrid-fleet-credentials.conf".text = ''
       d /run/credentials/@system 0700 root root -
@@ -495,13 +534,11 @@
   nativeSystem = fixture.hubSystem.extendModules {
     modules = [
       (qualificationImageBudget {
-        rawDownloadMiB = 896;
-        recoveryBundleMiB = 816;
+        rawDownloadMiB = 1280;
+        recoveryBundleMiB = 1152;
       })
       nativeRuntimeConfiguration
       {
-        # Native also retains the full Hub server and initializer payload.
-        aos.image.budgets.maxRuntimeClosureMiB = lib.mkForce 1024;
         # Runtime roles must survive evaluation of the retained host sources.
         aos.activation.stages.host.configuration = lib.mkForce (
           lib.remove "${fixture.hubRuntimeModule}/module.nix"
@@ -517,8 +554,8 @@
   edgeSystem = mkSystem [
     ../../systems/server-test.nix
     (qualificationImageBudget {
-      rawDownloadMiB = 864;
-      recoveryBundleMiB = 800;
+      rawDownloadMiB = 1152;
+      recoveryBundleMiB = 1024;
     })
     {
       aos.security.pki.certificates = [caCertificate s3CaCertificate];
@@ -531,8 +568,8 @@
   clientSystem = mkSystem [
     ../../systems/server-test.nix
     (qualificationImageBudget {
-      rawDownloadMiB = 864;
-      recoveryBundleMiB = 800;
+      rawDownloadMiB = 1152;
+      recoveryBundleMiB = 1024;
     })
     {
       aos.security.pki.certificates = [caCertificate s3CaCertificate];
@@ -544,8 +581,14 @@
 
   databaseSystem = edgeSystem.extendModules {
     modules = [
+      (qualificationImageBudget {
+        rawDownloadMiB = 1280;
+        recoveryBundleMiB = 1152;
+      })
       databaseRuntimeConfiguration
-      {aos.activation.stages.host.configuration = ["${databaseHostModule}/module.nix"];}
+      {
+        aos.activation.stages.host.configuration = ["${databaseHostModule}/module.nix"];
+      }
     ];
   };
 
@@ -691,31 +734,27 @@
           HUB_DIRECT_UPLOAD_CLOCK_QUALIFICATION = "39b56754e1529d7090138c9798df5b4c045338cce500548f095a08220f7bfe40";
           HUB_DIRECT_VERIFY_BULK_NAME = "fleet-direct-verify-bulk";
           HUB_DIRECT_VERIFY_METADATA_NAME = "fleet-direct-verify-metadata";
-          # Eight object and provider slots: bulk verification may hold at most
-          # four (direct_bulk_class_limit), so stage creation, Reserve, Promote
-          # copies and Commit keep four slots within their foreground windows.
+          # Four object and provider slots: bulk verification may hold at most
+          # two (direct_bulk_class_limit), so stage creation, Reserve, Promote
+          # copies and Commit keep two slots within their foreground windows.
           # Each queue batch fills its whole class, as qualification requires.
-          HUB_DIRECT_VERIFY_BULK_MAX_BATCH_SIZE = "4";
-          HUB_DIRECT_VERIFY_METADATA_MAX_BATCH_SIZE = "8";
+          HUB_DIRECT_VERIFY_BULK_MAX_BATCH_SIZE = "2";
+          HUB_DIRECT_VERIFY_METADATA_MAX_BATCH_SIZE = "4";
           # Miniflare has no global invocation cap. Participating-isolate capacity
           # and actual provider pool observations are reviewed independently.
           HUB_DIRECT_VERIFY_BULK_MAX_CONCURRENT_INVOCATIONS = "unsupported";
           HUB_DIRECT_VERIFY_METADATA_MAX_CONCURRENT_INVOCATIONS = "unsupported";
-          # Hosted Workers allow six simultaneous open connections per
-          # invocation, which an eight-object metadata batch would exceed.
-          # This emulated workerd deployment has no such per-invocation limit;
-          # qualification measures the actual eight-request peak instead.
-          HUB_DIRECT_VERIFY_MAX_PARALLEL_OBJECTS = "8";
-          HUB_DIRECT_QUALIFY_MAX_PROVIDER_REQUESTS = "8";
+          HUB_DIRECT_VERIFY_MAX_PARALLEL_OBJECTS = "4";
+          HUB_DIRECT_QUALIFY_MAX_PROVIDER_REQUESTS = "4";
           # This fixed initial policy is measured with the genuine preflight.
           HUB_PROVIDER_CAPACITY_POLICY = builtins.toJSON {
             version = 1;
             deployment_id = "fleet-hybrid-v1";
             source_digest = builtins.hashString "sha256" (toString workerDist.src);
             script_version = "emulated-${builtins.hashString "sha256" (toString workerDist.src)}";
-            maximum_provider_requests = 8;
+            maximum_provider_requests = 4;
           };
-          HUB_DIRECT_QUALIFY_MAX_OBJECT_BYTES = "2147483648";
+          HUB_DIRECT_QUALIFY_MAX_OBJECT_BYTES = "134217728";
         };
     }
     // lib.optionalAttrs externalDirect {
@@ -733,11 +772,11 @@
         HUB_DIRECT_VERIFY_METADATA = "fleet-direct-verify-metadata";
       };
       queueConsumers = {
-        fleet-direct-verify-bulk.maxBatchSize = 4;
-        fleet-direct-verify-bulk.maxBatchTimeout = 0;
-        fleet-direct-verify-metadata.maxBatchSize = 8;
+        fleet-direct-verify-bulk.maxBatchSize = 2;
+        fleet-direct-verify-bulk.maxBatchTimeout = 1;
+        fleet-direct-verify-metadata.maxBatchSize = 4;
         # Partial metadata batches are delivered immediately during bulk work.
-        # The separate pure metadata batch still measures all eight admissions.
+        # The separate pure metadata batch still measures all four admissions.
         fleet-direct-verify-metadata.maxBatchTimeout = 0;
       };
     }));
@@ -808,6 +847,7 @@
       ++ lib.optionals externalDirect [
         pkgs.openssl
         s3PublicTrust
+        pkgs.aos-hub.src
         workerDist.src
         alternateRevision.source
         alternateRevision.distribution
@@ -841,6 +881,7 @@
         sqlObserver
       ]
       ++ lib.optional (nativeBodyObservationTools != null) nativeBodyObservationTools
+      ++ lib.optional (runtimeSource != null) runtimeSource
       ++ lib.optionals packMemoryEnabled [packMemoryModules packMemoryExporter packMemorySourceDescriptor]
     );
   };
@@ -881,6 +922,7 @@ in {
         # multipart assembly, and immutable readback snapshots together.
         imageDiskMiB = 32768;
         memoryMiB = 4096;
+        vcpuCount = 4;
         varProvisioning = "repart";
       };
       worker = {
@@ -902,11 +944,9 @@ in {
         hostStoreMount = true;
         filterUnicast = true;
         hostAliases = ["s3.fleet.test"];
-        imageDiskMiB =
-          if externalDirect
-          then 65536
-          else 16384;
+        imageDiskMiB = 16384;
         memoryMiB = 2048;
+        vcpuCount = 4;
         varProvisioning = "repart";
       };
     }
@@ -918,6 +958,7 @@ in {
         filterUnicast = true;
         imageDiskMiB = 16384;
         memoryMiB = 2048;
+        vcpuCount = 4;
         varProvisioning = "repart";
       };
     };
@@ -1050,7 +1091,9 @@ in {
       GARAGE = "${garage}/bin/garage -c /var/lib/hybrid-s3/garage.toml"
       FLEET_CUTOFF_MONOTONIC = time.monotonic() + ${toString fleetBodyTimeout}
 
-      for machine in (client, native, worker, s3${lib.optionalString separateDatabase ", database"}):
+      import concurrent.futures
+
+      def _prepare_machine(machine):
           machine.wait_for_unit("multi-user.target", timeout=240)
           # Only pinned, immutable closure members are exposed below. Cache
           # their data and metadata so APR preparation does not repeatedly
@@ -1077,9 +1120,17 @@ in {
               done < "/run/aos-host-store/$(basename ${toolClosureInfo})/store-paths"
               ${pkgs.nix}/bin/nix-store --load-db \\
                 < "/run/aos-host-store/$(basename ${toolClosureInfo})/registration"
+              # Prune transitive `.drv` input refs so static cache generation
+              # exports the published fixture and its direct derivation without
+              # compressing compiler-bootstrap source trees inside the VM.
+              ${pkgs.python3}/bin/python3 -c 'import sqlite3; db = sqlite3.connect("/nix/var/nix/db/db.sqlite"); db.execute("DELETE FROM Refs WHERE referrer IN (SELECT id FROM ValidPaths WHERE path LIKE ?)", ("%.drv",)); db.commit(); db.close()'
               ${pkgs.util-linux}/bin/findmnt -rn -t 9p -o OPTIONS \\
                 /run/aos-host-store | ${pkgs.grep}/bin/grep -qw ro
           """), timeout=180)
+
+      _fleet_machines = (client, native, worker, s3${lib.optionalString separateDatabase ", database"})
+      with concurrent.futures.ThreadPoolExecutor(max_workers=len(_fleet_machines)) as _boot_pool:
+          list(_boot_pool.map(_prepare_machine, _fleet_machines))
 
       check_direct_guest_file_transport(client, "${pkgs.python3}/bin/python3")
 
@@ -1322,7 +1373,7 @@ in {
               "externalCopyPartialInstallation": copy_partial_hold,
               "externalWorkflowAccounting": "${managedFixtureModules}/_hub-external-workflow-accounting.py",
               "managedContainerProducer": "${managedFixtureModules}/_hub-managed-container.py",
-              "documentedPackage": {"storePath": "${pkgs.aos-hub}", "version": "${pkgs.aos-hub.version}"},
+              "documentedPackage": {"storePath": "${documentedHubPackage}", "version": "${documentedHubPackage.version}"},
               "publicationProject": "${publication.project}",
               "publicDocumentCacheObserver": "${managedFixtureModules}/_hub-worker-cache-observer.cjs",
               "readParityModule": "${managedFixtureModules}/_hub-direct-read-parity.py",

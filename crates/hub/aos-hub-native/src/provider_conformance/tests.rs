@@ -32,6 +32,8 @@ struct Object {
     bytes: Vec<u8>,
     etag: String,
     version: String,
+    /// The verified `x-amz-checksum-sha256` of a whole-object PUT.
+    checksum: Option<String>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -46,6 +48,10 @@ enum Fault {
     CopyError,
     ChangedSource,
     EchoCredential,
+    /// Whole-object PUT ignores `If-None-Match` and `If-Match`.
+    IgnoredPutCondition,
+    /// Whole-object PUT stores bodies whose signed checksum differs.
+    UncheckedPutChecksum,
 }
 
 impl Fault {
@@ -94,6 +100,70 @@ fn error(status: u16, code: &str) -> Response {
 
 fn etag(bytes: &[u8]) -> String {
     format!("\"{}\"", hex::encode(Md5::digest(bytes)))
+}
+
+fn sha256_base64(bytes: &[u8]) -> String {
+    use sha2::Digest as _;
+    base64::engine::general_purpose::STANDARD.encode(sha2::Sha256::digest(bytes))
+}
+
+/// Applies one conditional whole-object PUT the way the patched Garage does.
+fn put_object(
+    provider: &mut Provider,
+    key: String,
+    request: &axum::http::request::Parts,
+    query: &BTreeMap<String, String>,
+    body: &[u8],
+) -> Response {
+    let signed = &query["X-Amz-SignedHeaders"];
+    assert!(signed.contains("content-length") && signed.contains("x-amz-checksum-sha256"));
+    let header = |name: &str| {
+        request
+            .headers
+            .get(name)
+            .map(|value| value.to_str().unwrap().to_owned())
+    };
+    if provider.fault != Fault::IgnoredPutCondition {
+        let current = provider.objects.get(&key);
+        if let Some(condition) = header("if-none-match") {
+            assert!(signed.contains("if-none-match") && condition == "*");
+            if current.is_some() {
+                return error(412, "PreconditionFailed");
+            }
+        }
+        if let Some(condition) = header("if-match") {
+            assert!(signed.contains("if-match"));
+            match current {
+                None => return error(404, "NoSuchKey"),
+                Some(object) if object.etag != condition => {
+                    return error(412, "PreconditionFailed")
+                }
+                Some(_) => {}
+            }
+        }
+    }
+    let declared = header("x-amz-checksum-sha256").unwrap();
+    if provider.fault != Fault::UncheckedPutChecksum && declared != sha256_base64(body) {
+        provider.bad_checksums += 1;
+        return error(400, "InvalidDigest");
+    }
+    let tag = etag(body);
+    let version = format!("put-{}", provider.requests);
+    provider.objects.insert(
+        key,
+        Object {
+            bytes: body.to_vec(),
+            etag: tag.clone(),
+            version,
+            checksum: Some(declared),
+        },
+    );
+    Response::builder()
+        .status(200)
+        .header("etag", tag)
+        .header("x-amz-request-id", "fixture-put")
+        .body(Body::empty())
+        .unwrap()
 }
 
 async fn execute(State(state): State<Arc<Mutex<Provider>>>, request: Request) -> Response {
@@ -222,6 +292,7 @@ async fn execute(State(state): State<Arc<Mutex<Provider>>>, request: Request) ->
                     bytes,
                     etag: tag.clone(),
                     version,
+                    checksum: None,
                 },
             );
             if provider.fault == Fault::LostComplete && provider.completed == 1 {
@@ -252,8 +323,13 @@ async fn execute(State(state): State<Arc<Mutex<Provider>>>, request: Request) ->
             );
         }
     }
-    let object = provider.objects.get(&key).unwrap();
+    if request.method == "PUT" {
+        return put_object(&mut provider, key, &request, &query, &body);
+    }
     if request.method == "HEAD" {
+        let Some(object) = provider.objects.get(&key) else {
+            return response(404, Body::empty());
+        };
         let mut reply = Response::builder()
             .status(200)
             .header("etag", &object.etag)
@@ -261,8 +337,14 @@ async fn execute(State(state): State<Arc<Mutex<Provider>>>, request: Request) ->
         if !provider.fault.versionless() {
             reply = reply.header("x-amz-version-id", &object.version);
         }
+        if let (Some(checksum), Some(_)) =
+            (&object.checksum, request.headers.get("x-amz-checksum-mode"))
+        {
+            reply = reply.header("x-amz-checksum-sha256", checksum);
+        }
         return reply.body(Body::empty()).unwrap();
     }
+    let object = provider.objects.get(&key).unwrap();
     assert_eq!(request.method, "GET");
     if provider.fault.versionless() {
         assert!(!query.contains_key("versionId"));
@@ -413,6 +495,14 @@ async fn actual_tls_pipeline_retains_closed_observations_without_authorizing_a_p
     assert_eq!(report.provider_copy.sha256, report.source.sha256);
     assert_eq!(report.source.size, 8 * 1024 * 1024 + 32 * 1024);
     assert_eq!(report.cleanup_state, "retained_known_objects");
+    assert_eq!(report.conditional_put_state, "enforced");
+    assert_eq!(super::conditional_put::validate(&report).unwrap(), 8);
+    for phase in super::conditional_put::SEQUENCE {
+        assert!(report
+            .observations
+            .iter()
+            .any(|observation| observation.phase == phase));
+    }
     for phase in [
         Phase::RejectBadChecksum,
         Phase::LatePartAfterComplete,
@@ -440,10 +530,25 @@ async fn actual_tls_pipeline_retains_closed_observations_without_authorizing_a_p
     let state = fixture.state.lock().unwrap();
     assert_eq!(state.completed, 3);
     assert_eq!(state.copies, 2);
-    assert_eq!(state.bad_checksums, 1);
+    // One multipart part and one whole-object PUT carried a wrong checksum.
+    assert_eq!(state.bad_checksums, 2);
     assert_eq!(state.late_parts, 2);
     assert!(state.uploads.is_empty());
-    assert_eq!(state.objects.len(), 3);
+    // Three copy experiment objects and the conditionally replaced object.
+    assert_eq!(state.objects.len(), 4);
+    let conditional = state
+        .objects
+        .iter()
+        .find(|(key, _)| key.ends_with("/conditional-put"))
+        .unwrap()
+        .1;
+    assert!(conditional
+        .bytes
+        .starts_with(b"aos conditional put second "));
+    assert!(!state
+        .objects
+        .keys()
+        .any(|key| key.ends_with("/conditional-put-refused")));
     assert_eq!(state.requests, report.observations.len());
     drop(state);
     let status = provider_conformance_status(&fixture.directory.path().join("journal")).unwrap();
@@ -504,6 +609,7 @@ fn empty_conditional_denial_is_phase_specific_and_requires_exact_consumed_bytes(
         request_id: None,
         content_length: Some(0),
         content_range: None,
+        checksum_sha256: None,
     };
 
     assert_eq!(
@@ -938,4 +1044,68 @@ async fn private_credential_and_policy_custody_fail_before_provider_dispatch() {
     );
     assert!(fixture.run().await.is_err());
     assert_eq!(fixture.state.lock().unwrap().requests, 0);
+}
+
+#[tokio::test]
+async fn ignored_put_conditions_and_checksums_report_unenforced_without_failing() {
+    for (fault, deviation) in [
+        (Fault::IgnoredPutCondition, Phase::ConditionalCreateConflict),
+        (Fault::UncheckedPutChecksum, Phase::RejectWrongPutChecksum),
+    ] {
+        let fixture = Fixture::new(fault).await;
+        let commitment = fixture.run().await.unwrap();
+        let bytes = std::fs::read(fixture.directory.path().join("report.json")).unwrap();
+        assert_eq!(commitment, digest(&bytes));
+
+        let report: Report = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(report.conditional_put_state, "unenforced");
+        let last = report.observations.last().unwrap();
+        assert!(last.phase == deviation);
+        assert!(matches!(last.result, super::model::ResultKind::Positive));
+        assert_eq!(last.status, 200);
+        let retained = super::conditional_put::validate(&report).unwrap();
+        let expected = super::conditional_put::SEQUENCE
+            .iter()
+            .position(|phase| *phase == deviation)
+            .unwrap()
+            + 1;
+        assert_eq!(retained, expected);
+
+        // A report cannot claim enforcement its observations do not show.
+        let mut claimed: Report = serde_json::from_slice(&bytes).unwrap();
+        claimed.conditional_put_state = "enforced".into();
+        assert!(super::conditional_put::validate(&claimed).is_err());
+    }
+}
+
+#[tokio::test]
+async fn conditional_put_validation_refuses_truncated_or_altered_sequences() {
+    let fixture = Fixture::new(Fault::None).await;
+    fixture.run().await.unwrap();
+    let bytes = std::fs::read(fixture.directory.path().join("report.json")).unwrap();
+    let report: Report = serde_json::from_slice(&bytes).unwrap();
+    assert!(super::conditional_put::validate(&report).is_ok());
+
+    // Stopping after a step that held is not a recorded deviation.
+    let mut truncated: Report = serde_json::from_slice(&bytes).unwrap();
+    truncated.observations.pop();
+    assert!(super::conditional_put::validate(&truncated).is_err());
+    truncated.conditional_put_state = "unenforced".into();
+    assert!(super::conditional_put::validate(&truncated).is_err());
+
+    // A HEAD that reports another checksum is a deviation, not enforcement.
+    let mut altered: Report = serde_json::from_slice(&bytes).unwrap();
+    let head = altered
+        .observations
+        .iter_mut()
+        .find(|observed| observed.phase == Phase::ConditionalReplaceHead)
+        .unwrap();
+    head.actual_sha256 = Some(digest(b"other"));
+    assert!(super::conditional_put::validate(&altered).is_err());
+
+    let mut missing: Report = serde_json::from_slice(&bytes).unwrap();
+    missing
+        .observations
+        .retain(|observed| !super::conditional_put::SEQUENCE.contains(&observed.phase));
+    assert!(super::conditional_put::validate(&missing).is_err());
 }

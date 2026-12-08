@@ -12,20 +12,13 @@
     printf '\n%s\n' '// This source snapshot belongs to the fleet revision-refusal fixture.' \
       >> "$out/crates/hub/aos-hub-worker/src/lib.rs"
   '';
-  originalDigest = builtins.hashString "sha256" (toString worker.src);
-  variantDigest = builtins.hashString "sha256" (toString variantSource);
-  defaultDistribution = worker.overrideAttrs (previous: {
-    src = variantSource;
-    phases = map (phase:
-      if phase.name == "build-wasm"
-      then assert builtins.length (lib.splitString originalDigest phase.script) == 2;
-        phase
-        // {
-          script = builtins.replaceStrings [originalDigest] [variantDigest] phase.script;
-        }
-      else phase)
-    previous.phases;
-  });
+  defaultDistribution =
+    if worker ? passthru && worker.passthru ? withWorkerSource
+    then worker.passthru.withWorkerSource variantSource
+    else
+      worker.override {
+        workerSourceOverride = variantSource;
+      };
   selection =
     if selected == null
     then {
@@ -35,7 +28,6 @@
     }
     else selected;
 in
-  assert builtins.length (builtins.filter (phase: phase.name == "build-wasm") worker.passthru.phases) == 1;
   assert builtins.attrNames selection == ["distribution" "purpose" "source"];
   assert builtins.elem selection.purpose ["comment-only-source-revision" "retained-source-revision"];
   assert toString selection.source != toString worker.src;

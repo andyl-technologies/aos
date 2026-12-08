@@ -1,0 +1,16 @@
+{"workdir": "/tmp",
+ "user": 0,
+ "group": 1000,
+ "env":
+ [{"value": "/run/current-system/sw/bin:/usr/local/bin:/usr/bin:/bin",
+   "name": "PATH"},
+  {"value": "dev", "name": "USER"},
+  {"value": "dev", "name": "LOGNAME"},
+  {"value": "/bin/bash", "name": "SHELL"},
+  {"value": "/run/host/credentials", "name": "CREDENTIALS_DIRECTORY"},
+  {"value": "xterm-256color", "name": "TERM"},
+  {"name": "API_TOKEN", "credential": "token"},
+  {"value": "/run/host/sockets/ssh-agent", "name": "SSH_AUTH_SOCK"},
+  {"value": "en_US.UTF-8", "name": "LANG"},
+  {"value": "/tmp", "name": "HOME"},
+  {"value": "1", "name": "X"}]}

@@ -1,0 +1,84 @@
+load("@rules_rust//rust:defs.bzl", "rust_test")
+load("//tools/bazel/rules:compile.bzl", "rust_binary", "rust_library")
+load("//tools/bazel/rules:rust_package.bzl", "aos_rust_package")
+
+package(default_visibility = ["//visibility:public"])
+
+PACKAGE = aos_rust_package(
+    name = "crucible-engine",
+    version = "0.1.0",
+    license_expression = "Apache-2.0",
+    license_domain = "apache-host",
+    description = "Deterministic simulation scheduler, event log, and assertion engine for Crucible",
+)
+
+filegroup(
+    name = "model_src",
+    srcs = ["src/model.rs"],
+)
+
+ENGINE_SRCS = glob(["src/**/*.rs"])
+
+ENGINE_DEPS = [
+    "//crates/crucible/crucible-campaign:crucible_campaign",
+    "//crates/crucible/crucible-determinism:crucible_determinism",
+    "//crates/crucible/crucible-device:crucible_device",
+    "//crates/crucible/crucible-qemu-protocol:crucible_qemu_protocol",
+    "//crates/crucible/crucible-store:crucible_store",
+    "@aos_crates//:blake3",
+    "@aos_crates//:ciborium",
+    "@aos_crates//:regex",
+    "@aos_crates//:serde",
+    "@aos_crates//:serde_json",
+    "@aos_crates//:thiserror",
+    "@aos_crates//:toml",
+    "@aos_crates//:tracing",
+]
+
+rust_library(
+    name = "crucible_engine",
+    crate_name = "crucible_engine",
+    srcs = ENGINE_SRCS,
+    compile_data = ["//crates/crucible/crucible-qemu-shmem:abi_version"],
+    crate_root = "src/lib.rs",
+    package = PACKAGE,
+    deps = ENGINE_DEPS,
+)
+
+rust_library(
+    name = "crucible_engine_test_double_support",
+    testonly = True,
+    crate_name = "crucible_engine",
+    crate_features = [
+        "test-double",
+        "test-support",
+    ],
+    srcs = ENGINE_SRCS,
+    compile_data = ["//crates/crucible/crucible-qemu-shmem:abi_version"],
+    crate_root = "src/lib.rs",
+    package = PACKAGE,
+    deps = ENGINE_DEPS + [
+        "//crates/crucible/crucible-qemu-shmem:crucible_qemu_shmem",
+    ],
+)
+
+rust_binary(
+    name = "crucible-debugger-live-fixture",
+    srcs = ["examples/crucible-debugger-live-fixture.rs"],
+    crate_root = "examples/crucible-debugger-live-fixture.rs",
+    package = PACKAGE,
+    deps = [":crucible_engine"],
+)
+
+rust_test(
+    name = "crucible_engine_test",
+    timeout = "long",
+    crate = ":crucible_engine_test_double_support",
+    crate_features = [
+        "test-double",
+        "test-support",
+    ],
+    deps = [
+        "//crates/crucible/crucible-test-support:crucible_test_support",
+    ],
+)

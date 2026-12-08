@@ -20,8 +20,10 @@
       packages;
     operator = record:
       (lib.mapAttrsToList (name: definition: let
-        package = packages.${name} or pkgs.${name}
-        or (throw "Fixture source build declares unavailable subpackage '${name}'.");
+        package =
+          packages.${name}
+          or pkgs.${name}
+          or (throw "Fixture source build declares unavailable subpackage '${name}'.");
         output = record.package.${definition.output};
       in
         if package.drvPath != record.package.drvPath || builtins.toString package != builtins.toString output

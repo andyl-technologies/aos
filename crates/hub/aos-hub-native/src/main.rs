@@ -2085,19 +2085,12 @@ async fn main() -> Result<()> {
                 ),
             );
             if oci_gc_enabled {
+                let (collector_id, idempotency_prefix) = inventory_collector_identities(hybrid);
                 spawn_oci_provider_inventory(
                     &supervisor,
                     Arc::clone(&oci_inventory_controller),
-                    if hybrid {
-                        "hybrid-oci-inventory"
-                    } else {
-                        "native-oci-inventory"
-                    },
-                    if hybrid {
-                        "hybrid-inventory"
-                    } else {
-                        "native-inventory"
-                    },
+                    collector_id,
+                    idempotency_prefix,
                 );
             }
             {
@@ -2201,15 +2194,6 @@ async fn main() -> Result<()> {
                                     tracing::warn!(
                                         error = %format!("{error:#}"),
                                         "conditional-delete capability probe failed"
-                                    );
-                                }
-                            } else if hybrid {
-                                if let Err(error) =
-                                    conditional_delete_probes.run_due(now_secs(), 10).await
-                                {
-                                    tracing::warn!(
-                                        error = %format!("{error:#}"),
-                                        "hybrid conditional-delete probe failed"
                                     );
                                 }
                             }
@@ -2958,6 +2942,22 @@ fn now_secs() -> i64 {
         .unwrap_or(0)
 }
 
+/// Generates a unique per-instance `(collector_id, idempotency_prefix)` pair
+/// for the OCI provider inventory loop so two native/hybrid replicas never
+/// share static collector or seed identities.
+fn inventory_collector_identities(hybrid: bool) -> (String, String) {
+    let instance = uuid::Uuid::new_v4().simple();
+    let (collector_prefix, seed_prefix) = if hybrid {
+        ("hybrid-oci-inventory", "hybrid-inventory")
+    } else {
+        ("native-oci-inventory", "native-inventory")
+    };
+    (
+        format!("{collector_prefix}-{instance}"),
+        format!("{seed_prefix}-{instance}"),
+    )
+}
+
 /// Drains bounded OCI inventory continuations under the task supervisor
 /// without delaying each page batch for a minute.
 ///
@@ -2967,11 +2967,13 @@ fn now_secs() -> i64 {
 fn spawn_oci_provider_inventory(
     supervisor: &aos_hub_native::supervisor::TaskSupervisor,
     controller: Arc<aos_hub_service::oci_inventory_controller::OciProviderInventoryController>,
-    collector_id: &'static str,
-    idempotency_prefix: &'static str,
+    collector_id: String,
+    idempotency_prefix: String,
 ) {
     supervisor.spawn_supervised("oci-provider-inventory", 60, move |ctx| {
         let controller = Arc::clone(&controller);
+        let collector_id = collector_id.clone();
+        let idempotency_prefix = idempotency_prefix.clone();
         async move {
             let mut continuation: Option<String> = None;
 
@@ -2983,7 +2985,7 @@ fn spawn_oci_provider_inventory(
                 let now = now_secs();
                 let delay_seconds = match controller
                     .run_due_bounded(
-                        collector_id,
+                        &collector_id,
                         &format!("{idempotency_prefix}-{}", now / 60),
                         now,
                         100,
@@ -3529,5 +3531,22 @@ mod production_vm_coverage {
             "native aos-hub commands without executable qualification ownership:\n{}",
             missing.join("\n")
         );
+    }
+
+    #[test]
+    fn inventory_collector_identities_are_unique_per_instance() {
+        let (native_a, seed_a) = super::inventory_collector_identities(false);
+        let (native_b, seed_b) = super::inventory_collector_identities(false);
+        assert!(native_a.starts_with("native-oci-inventory-"));
+        assert!(seed_a.starts_with("native-inventory-"));
+        assert_ne!(native_a, native_b);
+        assert_ne!(seed_a, seed_b);
+
+        let (hybrid_a, hybrid_seed_a) = super::inventory_collector_identities(true);
+        let (hybrid_b, hybrid_seed_b) = super::inventory_collector_identities(true);
+        assert!(hybrid_a.starts_with("hybrid-oci-inventory-"));
+        assert!(hybrid_seed_a.starts_with("hybrid-inventory-"));
+        assert_ne!(hybrid_a, hybrid_b);
+        assert_ne!(hybrid_seed_a, hybrid_seed_b);
     }
 }

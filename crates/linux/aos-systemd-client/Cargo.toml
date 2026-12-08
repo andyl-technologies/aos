@@ -1,14 +1,13 @@
 [package]
 name = "aos-systemd-client"
 version = "0.1.0"
-edition = "2024"
+edition.workspace = true
 license.workspace = true
 
 [dependencies]
 anyhow = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
-tracing = { workspace = true }
 futures-util = { workspace = true }
 serde = { workspace = true }
 zbus = { workspace = true }
@@ -18,3 +17,6 @@ zbus = { workspace = true }
 # UnixStream pair (no real D-Bus daemon). test-util keeps tokio timers fast.
 zbus = { version = "5", default-features = false, features = ["tokio", "p2p", "bus-impl"] }
 tokio = { workspace = true, features = ["test-util"] }
+
+[lints]
+workspace = true

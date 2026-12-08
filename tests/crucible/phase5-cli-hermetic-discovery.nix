@@ -191,13 +191,13 @@
       }
       {
         label = "separate suite runtime closure";
-        needle = "[controller debugGateway qemu-crucible crucible-qemu-plugin qemu-crucible-source linux-crucible crucible-fixtures gdb openssh coreutils grep sed util-linux]";
+        needle = "[controller debugGateway qemu-crucible crucible-qemu-plugin qemu-crucible-source linux-crucible crucible-fixtures gdb openssh coreutils grep sed util-linux bash]";
       }
     ]
     ++ failuresFor "pkgs/emulation/crucible-qemu-plugin.nix" pluginPkg [
       {
         label = "plugin build-info reads shmem source";
-        needle = "done < crucible/crucible-qemu-shmem/src/lib.rs";
+        needle = "shmemLibSource = ../../crates/crucible/crucible-qemu-shmem/src/lib.rs;";
       }
       {
         label = "plugin build-info ABI prefix";

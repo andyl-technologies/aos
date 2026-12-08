@@ -4,7 +4,7 @@
   attrPath ? "checks.crucible.phase7.cruciblePackageInventory",
 }: let
   packagingDoc = builtins.readFile ../../docs/engineering/crucible/packaging.md;
-  pkgsDefault = builtins.readFile ../../pkgs/default.nix;
+  pkgsDefault = builtins.concatStringsSep "\n" [(builtins.readFile ../../pkgs/default.nix) (builtins.readFile ../../pkgs/build-support/_stdenv-packages.nix)];
   qemuNix = builtins.readFile ../../pkgs/emulation/qemu.nix;
   pluginNix = builtins.readFile ../../pkgs/emulation/crucible-qemu-plugin.nix;
   linuxCrucibleNix = builtins.readFile ../../pkgs/kernel/linux-crucible.nix;
@@ -27,7 +27,7 @@
     {
       label = "pkgs/emulation/crucible-qemu-plugin.nix";
       content = pluginNix;
-      builder = "mkCargoPackage";
+      builder = "mkAosBazelPackage";
       pname = "pname = \"crucible-qemu-plugin\";";
       needsBuildDeps = true;
       needsRuntimeDeps = true;
@@ -43,7 +43,7 @@
     {
       label = "pkgs/tools/crucible/crucible.nix";
       content = crucibleNix;
-      builder = "mkCargoPackage";
+      builder = "mkAosBazelPackage";
       pname = "pname = \"crucible\";";
       needsBuildDeps = true;
       needsRuntimeDeps = true;
@@ -59,7 +59,7 @@
     {
       label = "pkgs/tools/crucible-guest.nix";
       content = guestNix;
-      builder = "mkCargoPackage";
+      builder = "mkAosBazelPackage";
       pname = "pname = \"crucible-guest\";";
       needsBuildDeps = true;
       needsRuntimeDeps = true;
@@ -67,7 +67,7 @@
     {
       label = "pkgs/tools/crucible-fleet-store.nix";
       content = fleetStoreNix;
-      builder = "mkCargoPackage";
+      builder = "mkAosBazelPackage";
       pname = "pname = \"crucible-fleet-store\";";
       needsBuildDeps = true;
       needsRuntimeDeps = true;
@@ -196,12 +196,12 @@
   cargoSourceFailures =
     failuresFor "pkgs/emulation/crucible-qemu-plugin.nix" pluginNix [
       {
-        label = "vendored cargo dependencies";
-        needle = "cargoDeps = aosWorkspaceVendor;";
+        label = "Bazel plugin target";
+        needle = ''packageLabel = "//crates/crucible/crucible-qemu-plugin:distribution_package";'';
       }
       {
-        label = "shared cargo dependency hash";
-        needle = "cargoWorkspaceMembers = import ../tools/crucible/_workspace.nix {inherit lib;};";
+        label = "QEMU identity compile env";
+        needle = ''extraRuntimeEnv."crucible_plugin.env"'';
       }
     ]
     ++ failuresFor "pkgs/tools/crucible/crucible.nix" crucibleNix [
@@ -216,22 +216,18 @@
     ]
     ++ failuresFor "pkgs/tools/crucible-guest.nix" guestNix [
       {
-        label = "vendored cargo dependencies";
-        needle = "cargoDeps = aosWorkspaceVendor;";
-      }
-      {
-        label = "shared cargo dependency hash";
-        needle = "cargoWorkspaceMembers = import ./crucible/_workspace.nix {inherit lib;};";
+        label = "Bazel guest target";
+        needle = ''packageLabel = "//crates/crucible/crucible-guest:package";'';
       }
     ]
     ++ failuresFor "pkgs/tools/crucible-fleet-store.nix" fleetStoreNix [
       {
-        label = "shared vendored cargo dependencies";
-        needle = "cargoDeps = crucible-controller.passthru.cargoDeps;";
+        label = "Bazel fleet-store target";
+        needle = ''packageLabel = "//crates/crucible/crucible-store:package";'';
       }
       {
         label = "shared cargo dependency hash";
-        needle = "cargoWorkspaceMembers = import ./crucible/_workspace.nix {inherit lib;};";
+        needle = "cargoDepsHash = import ./crucible/_cargo-deps-hash.nix {cargoDeps = crucible-controller.passthru.cargoDeps;};";
       }
     ]
     ++ lib.optional (cargoDepsHash != expectedCargoDepsHash) "pkgs/tools/crucible/_cargo-deps-hash.nix: expected `${expectedCargoDepsHash}`, got `${cargoDepsHash}`";
@@ -257,7 +253,7 @@
     ++ failuresFor "pkgs/default.nix" pkgsDefault [
       {
         label = "package auto-discovery";
-        needle = "discoverPackages ./.";
+        needle = "discoverPackageEntries ./.";
       }
       {
         label = "qemu-crucible explicit override";

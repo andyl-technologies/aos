@@ -14,6 +14,7 @@ pub(super) fn refusal_reason(error: &anyhow::Error) -> &'static str {
         "external baseline provider effect remains unknown" => "baseline_unknown",
         "external former destination session remains active" => "destination_active",
         "direct baseline already published" => "already_published",
+        "direct guard session reservation already closed" => "reservation_closed",
         "lease not yet valid or expired under qualified uncertainty" => "lease_time",
         "unqualified or rolled-back clock" => "clock_regressed",
         "cohort is not independently configured" => "cohort_absent",
@@ -28,6 +29,11 @@ pub(super) fn refusal_reason(error: &anyhow::Error) -> &'static str {
         "direct guard original admission expired" => "admission_expired",
         "original renewal window expired" => "renewal_expired",
         "original renewal window expired or rolled back" => "renewal_clock",
+        "direct inline original changed" => "inline_original_changed",
+        "direct inline write excluded by a held reservation" => "inline_reservation_held",
+        "direct inline write excluded by a staged effect" => "inline_staged_effect",
+        "direct inline external placement unsupported" => "inline_external",
+        "direct inline dispatch authorization expired" => "inline_expired",
         _ => "other",
     }
 }

@@ -65,6 +65,7 @@ pub(super) struct VisibleReceipt {
 #[serde(rename_all = "snake_case")]
 pub(super) enum VisibleKind {
     MetadataPut,
+    InlineDirect,
     DestinationClose,
     CopyDestination,
     OciStage,
@@ -82,7 +83,9 @@ impl VisibleReceipt {
                 && self.incarnation == head.incarnation
                 && self.incarnation.get() > 0
                 && match self.kind {
-                    VisibleKind::MetadataPut => self.stage_configuration.is_none(),
+                    VisibleKind::MetadataPut | VisibleKind::InlineDirect => {
+                        self.stage_configuration.is_none()
+                    }
                     VisibleKind::DestinationClose
                     | VisibleKind::CopyDestination
                     | VisibleKind::OciStage

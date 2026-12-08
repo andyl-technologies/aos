@@ -9,8 +9,6 @@ generation recovery. A report is written only after every operation succeeds.
 
 from __future__ import annotations
 
-import base64
-import datetime
 import hashlib
 import importlib.util
 import json
@@ -18,12 +16,34 @@ import os
 import pathlib
 import re
 import stat
-import struct
 import subprocess
 import sys
-import urllib.parse
-from dataclasses import dataclass
 from typing import Any, BinaryIO
+
+_SUPPORT_ROOT = pathlib.Path(__file__).resolve().parent
+if (_SUPPORT_ROOT / "aos_qualification").is_dir() and str(_SUPPORT_ROOT) not in sys.path:
+    sys.path.insert(0, str(_SUPPORT_ROOT))
+
+from aos_qualification.common import (
+    canonical as _common_canonical,
+    digest as _common_digest,
+    run_bytes as run,
+)
+from aos_qualification.nar import (
+    NarInfo,
+    canonical_sha256,
+    one,
+    resolve_nar_closure,
+    write_export_trailer,
+    write_u64,
+)
+from aos_qualification.scenario import (
+    MANIFEST_OBJECT,
+    build_scenario_report,
+    index_manifest_artifacts,
+    utc_now as timestamp,
+    validate_staging_hub_url,
+)
 
 ROOT = pathlib.Path.cwd()
 REQUEST = ROOT / "request.json"
@@ -49,13 +69,8 @@ PACKAGE_CASE = re.compile(
     r"^package-function/(?P<package>[A-Za-z0-9_.+@-]+)/"
     r"(?P<platform>x86_64-linux|aarch64-linux|x86_64-darwin|aarch64-darwin)$"
 )
-NIX_BASE32 = "0123456789abcdfghijklmnpqrsvwxyz"
-STORE_PATH = re.compile(
-    rf"^/nix/store/[{NIX_BASE32}]{{32}}-[A-Za-z0-9+._?=-]+$"
-)
 PROBE_RESULT_SCHEMA = "aos.release.package-functional-result/v1"
 PROBE_REGISTRY_SCHEMA = "aos.release.package-probes/v1"
-MANIFEST_OBJECT = "control/release-manifest-envelope"
 MAX_PROBE_RESULT_BYTES = 1024 * 1024
 MAX_I_JSON_INTEGER = (1 << 53) - 1
 
@@ -79,19 +94,14 @@ def canonical(value: Any) -> bytes:
     """Encodes the canonical JSON form used by release evidence."""
 
     validate_json_value(value)
-    return json.dumps(
-        value, ensure_ascii=False, separators=(",", ":"), sort_keys=True
-    ).encode()
+    return _common_canonical(value)
 
 
 def digest(domain: str, value: Any) -> str:
     """Computes a domain-separated canonical SHA-256 identity."""
 
-    hashed = hashlib.sha256()
-    hashed.update(domain.encode())
-    hashed.update(b"\0")
-    hashed.update(canonical(value))
-    return "sha256:" + hashed.hexdigest()
+    validate_json_value(value)
+    return _common_digest(domain, value)
 
 
 def unique_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
@@ -162,159 +172,6 @@ def write_canonical(path: pathlib.Path, value: Any) -> None:
     path.write_bytes(canonical(value) + b"\n")
 
 
-def canonical_sha256(value: str) -> str:
-    """Normalizes a hexadecimal, SRI, or Nix-base32 SHA-256 identity."""
-
-    if value.startswith("sha256-"):
-        try:
-            decoded = base64.b64decode(value.removeprefix("sha256-"), validate=True)
-        except ValueError as error:
-            raise RuntimeError("invalid SRI SHA-256 identity") from error
-    elif value.startswith("sha256:"):
-        encoded = value.removeprefix("sha256:")
-        if len(encoded) == 64 and re.fullmatch(r"[0-9A-Fa-f]{64}", encoded):
-            decoded = bytes.fromhex(encoded)
-        elif len(encoded) == 52:
-            decoded = decode_nix_base32(encoded)
-        else:
-            raise RuntimeError("invalid SHA-256 identity")
-    else:
-        raise RuntimeError("SHA-256 identity lacks an accepted prefix")
-    if len(decoded) != 32:
-        raise RuntimeError("SHA-256 identity does not contain 32 bytes")
-    return "sha256:" + decoded.hex()
-
-
-def decode_nix_base32(encoded: str) -> bytes:
-    """Decodes Nix's reverse-digit, little-endian base32 representation."""
-
-    decoded = bytearray(len(encoded) * 5 // 8)
-    for index, character in enumerate(reversed(encoded)):
-        try:
-            digit = NIX_BASE32.index(character)
-        except ValueError as error:
-            raise RuntimeError("invalid Nix-base32 SHA-256 identity") from error
-        bit = index * 5
-        byte_index, shift = divmod(bit, 8)
-        if byte_index >= len(decoded):
-            raise RuntimeError("invalid Nix-base32 SHA-256 length")
-        decoded[byte_index] |= (digit << shift) & 0xFF
-        carry = digit >> (8 - shift)
-        if byte_index + 1 < len(decoded):
-            decoded[byte_index + 1] |= carry
-        elif carry:
-            raise RuntimeError("noncanonical Nix-base32 SHA-256 identity")
-    return bytes(decoded)
-
-
-def run(
-    arguments: list[str],
-    *,
-    environment: dict[str, str] | None = None,
-    cwd: pathlib.Path | None = None,
-    timeout: int = 1800,
-) -> subprocess.CompletedProcess[bytes]:
-    """Runs a required command and retains bounded diagnostics on failure."""
-
-    result = subprocess.run(
-        arguments,
-        cwd=cwd,
-        env=environment,
-        check=False,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        timeout=timeout,
-    )
-    if result.returncode != 0:
-        output = (result.stdout + result.stderr)[-64 * 1024 :].decode(
-            errors="replace"
-        )
-        raise RuntimeError(
-            f"command failed with status {result.returncode}: "
-            f"{arguments!r}\n{output}"
-        )
-    return result
-
-
-def one(values: list[Any], label: str) -> Any:
-    """Returns the only matching value or fails closed."""
-
-    if len(values) != 1:
-        raise RuntimeError(f"expected exactly one {label}, found {len(values)}")
-    return values[0]
-
-
-def write_nix_string(destination: BinaryIO, value: str) -> None:
-    """Writes one string using Nix's aligned wire encoding."""
-
-    encoded = value.encode()
-    destination.write(struct.pack("<Q", len(encoded)))
-    destination.write(encoded)
-    destination.write(b"\0" * ((8 - len(encoded) % 8) % 8))
-
-
-@dataclass(frozen=True)
-class NarInfo:
-    """Carries the signed import identity parsed from one narinfo object."""
-
-    store_path: str
-    nar_hash: str
-    references: tuple[str, ...]
-    deriver: str | None
-    compression: str
-
-    @classmethod
-    def parse(cls, path: pathlib.Path) -> "NarInfo":
-        """Parses the bounded narinfo fields needed for local import."""
-
-        fields: dict[str, list[str]] = {}
-        for line in path.read_text().splitlines():
-            key, separator, value = line.partition(":")
-            key = key.strip()
-            value = value.strip()
-            if not separator or not key:
-                raise RuntimeError(f"invalid narinfo line in {path}: {line!r}")
-            fields.setdefault(key, []).append(value)
-
-        def required(name: str) -> str:
-            return one(fields.get(name, []), f"narinfo {name}")
-
-        store_path = required("StorePath")
-        if not STORE_PATH.fullmatch(store_path):
-            raise RuntimeError("narinfo contains an invalid store path")
-        reference_fields = fields.get("References", [])
-        if len(reference_fields) > 1:
-            raise RuntimeError("narinfo repeats References")
-        references = tuple(
-            f"/nix/store/{value}"
-            for value in (reference_fields[0] if reference_fields else "").split()
-        )
-        if any(not STORE_PATH.fullmatch(value) for value in references):
-            raise RuntimeError("narinfo contains an invalid reference")
-        deriver_fields = fields.get("Deriver", [])
-        if len(deriver_fields) > 1:
-            raise RuntimeError("narinfo repeats Deriver")
-        deriver_value = deriver_fields[0] if deriver_fields else ""
-        deriver = None if deriver_value in {"", "unknown-deriver"} else deriver_value
-        if deriver is not None and not deriver.startswith("/nix/store/"):
-            deriver = f"/nix/store/{deriver}"
-        if deriver is not None and not STORE_PATH.fullmatch(deriver):
-            raise RuntimeError("narinfo contains an invalid deriver")
-        if deriver is not None and not deriver.endswith(".drv"):
-            raise RuntimeError("narinfo contains an invalid deriver")
-        compression = required("Compression")
-        if compression not in {"none", "zstd"}:
-            raise RuntimeError(f"unsupported qualification NAR compression {compression!r}")
-
-        return cls(
-            store_path=store_path,
-            nar_hash=required("NarHash"),
-            references=references,
-            deriver=deriver,
-            compression=compression,
-        )
-
-
 class PackageScenario:
     """Owns validation, import, package lifecycle, and report construction."""
 
@@ -323,13 +180,7 @@ class PackageScenario:
         self.case = self.request["qualification_case"]
         self.objects: dict[str, str] = read_json(OBJECTS)
         self.manifest = read_json(pathlib.Path(self.objects[MANIFEST_OBJECT]))
-        manifest_artifacts = self.manifest["payload"]["artifacts"]
-        self.artifacts = {
-            artifact["id"]: artifact
-            for artifact in manifest_artifacts
-        }
-        if len(self.artifacts) != len(manifest_artifacts):
-            raise RuntimeError("release manifest repeats an artifact identity")
+        self.artifacts = index_manifest_artifacts(self.manifest)
         probe_registry = read_json(PROBES)
         if probe_registry.get("schema_version") != PROBE_REGISTRY_SCHEMA:
             raise RuntimeError("package probe registry has an unsupported schema")
@@ -503,13 +354,9 @@ class PackageScenario:
         ):
             raise RuntimeError("package has no immutable executable functional probe")
 
-        self.client_name = (
-            "andyl"
-            if self.request["registry"] == "andyl/main"
-            else self.request["registry"].replace("/", "-")
+        self.client_name, self.staging_url = validate_staging_hub_url(
+            STAGING_HUB_URL, self.request["registry"]
         )
-        if not re.fullmatch(r"[A-Za-z0-9_-]+", self.client_name):
-            raise RuntimeError("registry does not map to a safe APM client name")
         expected_prefix = self.client_name + ":Ed25519:"
         if not TRUST_KEYS or any(
             not isinstance(key, str) or not key.startswith(expected_prefix)
@@ -517,94 +364,16 @@ class PackageScenario:
         ):
             raise RuntimeError("qualification trust keys belong to another registry")
 
-        staging_hub = urllib.parse.urlsplit(STAGING_HUB_URL)
-        if (
-            staging_hub.scheme != "https"
-            or not staging_hub.hostname
-            or staging_hub.username is not None
-            or staging_hub.password is not None
-            or staging_hub.query
-            or staging_hub.fragment
-            or staging_hub.path not in {"", "/"}
-        ):
-            raise RuntimeError("staging Hub URL is not a bounded HTTPS origin")
-        registry_path = urllib.parse.quote(self.request["registry"], safe="/")
-        self.staging_url = STAGING_HUB_URL.rstrip("/") + f"/{registry_path}/"
-
     def resolve_closure(self) -> None:
         """Resolves signed NAR identities and their exact Contains graph."""
 
-        visited: set[str] = set()
-        active: set[str] = set()
-
-        def visit(artifact_id: str) -> None:
-            if artifact_id in visited:
-                return
-            if artifact_id in active:
-                raise RuntimeError("package NAR graph contains a cycle")
-            active.add(artifact_id)
-            artifact = self.artifacts.get(artifact_id)
-            if artifact is None:
-                raise RuntimeError(f"package closure artifact {artifact_id} is missing")
-            if artifact["media_type"] != "application/x-nix-nar":
-                raise RuntimeError(f"package closure artifact {artifact_id} is not a NAR")
-
-            authenticated = [
-                relation["target"]
-                for relation in artifact["relationships"]
-                if relation["relation"] == "authenticated-by"
-            ]
-            narinfo_id = one(authenticated, f"narinfo relationship for {artifact_id}")
-            narinfo_artifact = self.artifacts.get(narinfo_id)
-            if narinfo_artifact is None or narinfo_artifact["kind"] != "nar-info":
-                raise RuntimeError(f"package closure artifact {artifact_id} lacks narinfo")
-            narinfo = NarInfo.parse(pathlib.Path(self.objects[narinfo_id]))
-            declared_compression = artifact["compression"]
-            if declared_compression != narinfo.compression:
-                raise RuntimeError(f"artifact and narinfo compression differ for {artifact_id}")
-            declared_path = artifact.get("store_path")
-            if declared_path is not None and declared_path != narinfo.store_path:
-                raise RuntimeError(f"artifact and narinfo paths differ for {artifact_id}")
-            if narinfo.store_path in self.closure:
-                raise RuntimeError("package closure repeats a Nix store path")
-            self.closure[narinfo.store_path] = narinfo
-            self.closure_artifacts[narinfo.store_path] = artifact_id
-
-            contained = [
-                relation["target"]
-                for relation in artifact["relationships"]
-                if relation["relation"] == "contains"
-            ]
-            for dependency_id in contained:
-                visit(dependency_id)
-            expected_references = tuple(
-                sorted(
-                    self._store_path_for_artifact(dependency_id)
-                    for dependency_id in contained
-                )
-            )
-            if tuple(sorted(narinfo.references)) != expected_references:
-                raise RuntimeError(
-                    f"narinfo references differ from Contains edges for {artifact_id}"
-                )
-            active.remove(artifact_id)
-            visited.add(artifact_id)
-
-        for subject in self.package_artifact_ids:
-            visit(subject)
-
-    def _store_path_for_artifact(self, artifact_id: str) -> str:
-        artifact = self.artifacts[artifact_id]
-        declared = artifact.get("store_path")
-        if declared is not None:
-            return declared
-        authenticated = [
-            relation["target"]
-            for relation in artifact["relationships"]
-            if relation["relation"] == "authenticated-by"
-        ]
-        narinfo_id = one(authenticated, f"narinfo relationship for {artifact_id}")
-        return NarInfo.parse(pathlib.Path(self.objects[narinfo_id])).store_path
+        self.closure, self.closure_artifacts = resolve_nar_closure(
+            self.artifacts,
+            self.objects,
+            self.package_artifact_ids,
+            require_nar_size=False,
+            allow_self_reference=False,
+        )
 
     def import_closure(self) -> None:
         """Imports the exact downloaded NAR graph in dependency order."""
@@ -642,7 +411,7 @@ class PackageScenario:
         )
         if process.stdin is None:
             raise RuntimeError("nix-store import did not expose stdin")
-        process.stdin.write(struct.pack("<Q", 1))
+        write_u64(process.stdin, 1)
         hashed = hashlib.sha256()
 
         decoder: subprocess.Popen[bytes] | None = None
@@ -672,14 +441,13 @@ class PackageScenario:
                     + decoder_stderr[-64 * 1024 :].decode(errors="replace")
                 )
 
-        process.stdin.write(struct.pack("<Q", 0x4558494E))
-        write_nix_string(process.stdin, info.store_path)
-        process.stdin.write(struct.pack("<Q", len(info.references)))
-        for reference in info.references:
-            write_nix_string(process.stdin, reference)
-        write_nix_string(process.stdin, info.deriver or "")
-        process.stdin.write(struct.pack("<Q", 0))
-        process.stdin.write(struct.pack("<Q", 0))
+        write_export_trailer(
+            process.stdin,
+            info.store_path,
+            info.references,
+            info.deriver or "",
+        )
+        write_u64(process.stdin, 0)
         process.stdin.close()
         process.stdin = None
         stdout, stderr = process.communicate(timeout=1800)
@@ -976,37 +744,30 @@ class PackageScenario:
             "generation_recoveries": 1,
             "functional_probe_runs": 2,
         }
-        report = {
-            "schema_version": "aos.release.qualification-scenario-report/v1",
-            "registry": self.request["registry"],
-            "release_id": self.request["release_id"],
-            "staging_receipt_digest": self.request["staging_receipt_digest"],
-            "manifest_digest": self.request["manifest_digest"],
-            "case_digest": digest(self.case["schema_version"], self.case),
-            "started_at": self.started_at,
-            "finished_at": finished_at,
-            "observed_seconds": max(0, finished_seconds - self.started_seconds),
-            "checks": checks,
-            "operations": operations,
-            "environment": environment,
-            "package": {
-                "name": self.package,
-                "version": self.version,
-                "role": self.case["package_role"],
-                "outputs": self.outputs,
-                "recovered_generation": recovered_generation,
-                "functional_probe": probe,
-                "nar_hashes": self.imported_nar_hashes,
+        report = build_scenario_report(
+            request=self.request,
+            case=self.case,
+            started_at=self.started_at,
+            finished_at=finished_at,
+            observed_seconds=max(0, finished_seconds - self.started_seconds),
+            checks=checks,
+            operations=operations,
+            environment=environment,
+            case_digest_fn=digest,
+            case_schema=self.case["schema_version"],
+            extra={
+                "package": {
+                    "name": self.package,
+                    "version": self.version,
+                    "role": self.case["package_role"],
+                    "outputs": self.outputs,
+                    "recovered_generation": recovered_generation,
+                    "functional_probe": probe,
+                    "nar_hashes": self.imported_nar_hashes,
+                },
             },
-        }
+        )
         write_canonical(REPORT, report)
-
-
-def timestamp() -> tuple[str, int]:
-    """Returns a canonical UTC timestamp and matching integer seconds."""
-
-    now = datetime.datetime.now(datetime.timezone.utc).replace(microsecond=0)
-    return now.isoformat().replace("+00:00", "Z"), int(now.timestamp())
 
 
 def main() -> None:

@@ -129,9 +129,12 @@ def _guest_action(selected):
         if not terminal.exists():
             return None
         result = json.loads(terminal.read_bytes())
+        # A full hybrid index run emits structured INFO telemetry per storage
+        # work operation on stderr, easily exceeding 64 KiB on a real corpus.
+        max_stderr = 4 * 1024 * 1024
         with (root / "index.stderr.private").open("rb") as source:
-            body = source.read(65537)
-        if len(body) > 65536:
+            body = source.read(max_stderr + 1)
+        if len(body) > max_stderr:
             raise ValueError("Stale-index stderr exceeds its result bound")
         return {**result, "stderrBase64": base64.b64encode(body).decode()}
     if action == "advance":
@@ -170,8 +173,11 @@ def run_direct_stale_index_case(native, worker, client, database_machine, tools,
     slug = registry_setup["registry"]["slug"]
     name = registry_setup["placement"]["name"]
     literal = lambda value: "'" + value.replace("'", "''") + "'"
-    rows = query("SELECT placement.id, placement.resource_version, binding.id, "
-        "binding.resource_version, binding.kind, placement.prefix "
+    # Alias joined id/resource_version columns so PostgreSQL row_to_json emits
+    # six distinct JSON keys instead of collapsing duplicate column names.
+    rows = query("SELECT placement.id AS placement_id, placement.resource_version AS placement_resource_version, "
+        "binding.id AS binding_id, binding.resource_version AS binding_resource_version, "
+        "binding.kind, placement.prefix "
         "FROM surface_placements placement JOIN bindings binding ON binding.id=placement.binding_id "
         "JOIN registries registry ON registry.id=placement.registry_id WHERE registry.slug="
         + literal(slug) + " AND placement.name=" + literal(name) + " LIMIT 2")

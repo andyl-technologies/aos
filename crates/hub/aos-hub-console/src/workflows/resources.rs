@@ -18,6 +18,7 @@ use crate::transport::ApiClient;
 use crate::workflows::infrastructure::InfrastructureWorkflow;
 
 use super::organization_scope::organization_authorization_scope;
+use super::registry_assessments::RegistryAssessments;
 use super::registry_delete::RegistryDelete;
 use super::registry_metadata::RegistryMetadata;
 use super::setup_wizard::SetupWizard;
@@ -68,6 +69,9 @@ pub(crate) fn ResourceWorkflow(route: ConsoleRoute, client: ApiClient) -> impl I
         }
         (ConsoleScope::Registry { path }, "overview") => {
             view! { <RegistryOverview client=client slug=path.clone()/> }.into_any()
+        }
+        (ConsoleScope::Registry { path }, "assessments") => {
+            view! { <RegistryAssessments client=client slug=path.clone()/> }.into_any()
         }
         (ConsoleScope::Registry { path }, "danger") => {
             view! { <RegistryDanger client=client slug=path.clone()/> }.into_any()

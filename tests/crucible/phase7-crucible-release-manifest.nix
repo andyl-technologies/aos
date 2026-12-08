@@ -424,16 +424,16 @@
     ]
     ++ failuresFor "pkgs/emulation/crucible-qemu-plugin.nix" pluginPackageNix [
       {
-        label = "plugin cargo deps vendored";
-        needle = "cargoDeps = aosWorkspaceVendor;";
+        label = "plugin Bazel builder";
+        needle = "mkAosBazelPackage {";
       }
       {
-        label = "plugin cargo deps source root";
-        needle = "cargoDeps = aosWorkspaceVendor;";
+        label = "plugin Bazel distribution package";
+        needle = ''packageLabel = "//crates/crucible/crucible-qemu-plugin:distribution_package";'';
       }
       {
-        label = "plugin cargo deps hash";
-        needle = "cargoWorkspaceMembers = import ../tools/crucible/_workspace.nix {inherit lib;};";
+        label = "plugin QEMU identity compile env";
+        needle = ''extraRuntimeEnv."crucible_plugin.env"'';
       }
     ]
     ++ failuresFor "pkgs/tools/crucible/_source.nix" sourceNix [

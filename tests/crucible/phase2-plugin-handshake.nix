@@ -16,7 +16,6 @@
   protocolSpec = builtins.readFile ../../docs/engineering/crucible/control-protocol.md;
   defaultChecks = builtins.readFile ./default.nix;
 
-
   inherit (import ./_lib.nix {inherit lib;}) hasInfix failuresFor;
 
   failures =

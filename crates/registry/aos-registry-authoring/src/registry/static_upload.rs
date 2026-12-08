@@ -46,7 +46,7 @@ use futures_util::stream::{StreamExt, TryStreamExt};
 use serde::Deserialize;
 use sha2::{Digest as _, Sha256};
 
-use aos_registry_client::registry::objectstore;
+use crate::registry::{objectstore, publication_surface};
 
 #[cfg(unix)]
 mod hub;
@@ -137,8 +137,8 @@ pub fn collect_static_origin_files(registry_dir: &Path) -> Result<Vec<StaticOrig
         "info/refs",
         StaticOriginClass::Mutable,
     )?;
-    push_dir(&mut files, &git_dir, "objects", classify_git_path)?;
-    push_dir(&mut files, &git_dir, "releases", classify_release_path)?;
+    push_dir(&mut files, &git_dir, "objects", classify_origin_path)?;
+    push_dir(&mut files, &git_dir, "releases", classify_origin_path)?;
     push_dir(
         &mut files,
         &git_dir.join("aos-image-staging"),
@@ -202,20 +202,11 @@ pub fn collect_static_origin_files(registry_dir: &Path) -> Result<Vec<StaticOrig
                     index.relative_path
                 )
             })?;
-        let index_bytes = read_bounded_nofollow(
-            &index.source,
-            aos_registry_format::pack_index::MAX_PUBLISHED_PACK_INDEX_BYTES,
-        )?;
-        let pack_bytes = read_bounded_nofollow(
-            &pack.source,
-            aos_registry_format::pack_index::MAX_PUBLISHED_PACK_BYTES,
-        )?;
-        aos_registry_format::pack_index::validate_against_pack(
+        publication_surface::read_and_validate_pack_index_pair(
             &index.relative_path,
-            &index_bytes,
-            &pack_bytes,
-        )
-        .with_context(|| format!("validating pack/index pair {}", index.relative_path))?;
+            &index.source,
+            &pack.source,
+        )?;
     }
 
     files.sort_by(|a, b| {
@@ -762,25 +753,16 @@ fn upload_progress_bytes(file: &StaticOriginFile) -> Result<u64> {
 }
 
 fn snapshot_pack_index(file: &StaticOriginFile) -> Result<tempfile::NamedTempFile> {
-    let bytes = read_bounded_nofollow(
-        &file.source,
-        aos_registry_format::pack_index::MAX_PUBLISHED_PACK_INDEX_BYTES,
-    )?;
     let pack_path = file.source.with_extension("pack");
-    let pack = read_bounded_nofollow(
+    let bytes = publication_surface::read_and_validate_pack_index_pair(
+        &file.relative_path,
+        &file.source,
         &pack_path,
-        aos_registry_format::pack_index::MAX_PUBLISHED_PACK_BYTES,
     )?;
-    aos_registry_format::pack_index::validate_against_pack(&file.relative_path, &bytes, &pack)
-        .with_context(|| format!("validating pack/index pair {}", file.relative_path))?;
-
-    let mut snapshot = tempfile::NamedTempFile::new()
-        .context("creating descriptor-stable pack-index upload snapshot")?;
-    std::io::Write::write_all(&mut snapshot, &bytes)
-        .context("writing descriptor-stable pack-index upload snapshot")?;
-    std::io::Write::flush(&mut snapshot)
-        .context("flushing descriptor-stable pack-index upload snapshot")?;
-    Ok(snapshot)
+    publication_surface::snapshot_bytes_to_tempfile(
+        &bytes,
+        "descriptor-stable pack-index upload snapshot",
+    )
 }
 
 fn snapshot_git_pack(
@@ -788,7 +770,7 @@ fn snapshot_git_pack(
     expected_size: u64,
     expected_sha256: &str,
 ) -> Result<tempfile::NamedTempFile> {
-    let bytes = read_bounded_nofollow(
+    let bytes = publication_surface::read_bounded_regular_nofollow(
         &file.source,
         aos_registry_format::pack_index::MAX_PUBLISHED_PACK_BYTES,
     )?;
@@ -799,47 +781,10 @@ fn snapshot_git_pack(
             file.relative_path
         );
     }
-    let mut snapshot = tempfile::NamedTempFile::new()
-        .context("creating descriptor-stable Git-pack upload snapshot")?;
-    std::io::Write::write_all(&mut snapshot, &bytes)
-        .context("writing descriptor-stable Git-pack upload snapshot")?;
-    std::io::Write::flush(&mut snapshot)
-        .context("flushing descriptor-stable Git-pack upload snapshot")?;
-    Ok(snapshot)
-}
-
-fn read_bounded_nofollow(path: &Path, maximum_bytes: u64) -> Result<Vec<u8>> {
-    use std::io::Read as _;
-
-    let descriptor = rustix::fs::open(
-        path,
-        rustix::fs::OFlags::RDONLY | rustix::fs::OFlags::CLOEXEC | rustix::fs::OFlags::NOFOLLOW,
-        rustix::fs::Mode::empty(),
+    publication_surface::snapshot_bytes_to_tempfile(
+        &bytes,
+        "descriptor-stable Git-pack upload snapshot",
     )
-    .with_context(|| format!("opening {} without following links", path.display()))?;
-    let source = std::fs::File::from(descriptor);
-    let metadata = source
-        .metadata()
-        .with_context(|| format!("reading metadata for {}", path.display()))?;
-    if !metadata.is_file() || metadata.len() > maximum_bytes {
-        bail!(
-            "{} is absent or exceeds its publication limit",
-            path.display()
-        );
-    }
-    let capacity = usize::try_from(metadata.len()).context("publication object is too large")?;
-    let mut bytes = Vec::with_capacity(capacity);
-    source
-        .take(maximum_bytes + 1)
-        .read_to_end(&mut bytes)
-        .with_context(|| format!("reading {}", path.display()))?;
-    if bytes.len() as u64 > maximum_bytes || bytes.len() as u64 != metadata.len() {
-        bail!(
-            "{} changed or exceeds its publication limit",
-            path.display()
-        );
-    }
-    Ok(bytes)
 }
 
 pub(super) fn snapshot_local_delivery_object(
@@ -847,68 +792,12 @@ pub(super) fn snapshot_local_delivery_object(
     expected_size: u64,
     expected_sha256: &str,
 ) -> Result<tempfile::NamedTempFile> {
-    let before = std::fs::symlink_metadata(&file.source)
-        .with_context(|| format!("stat staged delivery object {}", file.source.display()))?;
-    if before.file_type().is_symlink() || !before.is_file() || before.len() != expected_size {
-        bail!(
-            "staged delivery object '{}' is absent or does not match signed size",
-            file.relative_path
-        );
-    }
-    let mut source = std::fs::File::open(&file.source)
-        .with_context(|| format!("opening staged delivery object {}", file.source.display()))?;
-    let opened = source.metadata().with_context(|| {
-        format!(
-            "stat opened staged delivery object {}",
-            file.source.display()
-        )
-    })?;
-    if opened.len() != before.len() || opened.modified().ok() != before.modified().ok() {
-        bail!(
-            "staged delivery object '{}' changed while it was opened",
-            file.relative_path
-        );
-    }
-    let mut snapshot = tempfile::NamedTempFile::new()
-        .context("creating descriptor-stable delivery upload snapshot")?;
-    let mut hasher = Sha256::new();
-    let mut observed = 0_u64;
-    let mut buffer = [0_u8; 128 * 1024];
-    loop {
-        let count = std::io::Read::read(&mut source, &mut buffer)
-            .with_context(|| format!("reading staged delivery object {}", file.source.display()))?;
-        if count == 0 {
-            break;
-        }
-        observed = observed
-            .checked_add(count as u64)
-            .context("staged image object size overflowed")?;
-        if observed > expected_size {
-            bail!(
-                "staged delivery object '{}' exceeded signed size",
-                file.relative_path
-            );
-        }
-        hasher.update(&buffer[..count]);
-        std::io::Write::write_all(&mut snapshot, &buffer[..count])
-            .context("writing descriptor-stable delivery upload snapshot")?;
-    }
-    let after = source
-        .metadata()
-        .with_context(|| format!("restat staged delivery object {}", file.source.display()))?;
-    if observed != expected_size
-        || after.len() != before.len()
-        || after.modified().ok() != before.modified().ok()
-        || hex::encode(hasher.finalize()) != expected_sha256
-    {
-        bail!(
-            "staged delivery object '{}' changed or does not match signed identity",
-            file.relative_path
-        );
-    }
-    std::io::Write::flush(&mut snapshot)
-        .context("flushing descriptor-stable delivery upload snapshot")?;
-    Ok(snapshot)
+    publication_surface::snapshot_verified_file(
+        &file.source,
+        &file.relative_path,
+        expected_size,
+        expected_sha256,
+    )
 }
 
 /// Sum the on-disk size of every collected file.
@@ -1015,26 +904,13 @@ fn push_source(
     Ok(())
 }
 
-/// Classify a path under `objects/` using the delivery contract.
+/// Classify a path under `objects/` or `releases/` using the delivery contract.
 ///
 /// Loose Git paths identify the decompressed object, not its zlib bytes, so a
 /// canonical wire encoding may replace an older equivalent representation.
-/// Packs remain byte-addressed immutable payloads.
-fn classify_git_path(relative_path: &str) -> Result<StaticOriginClass> {
-    if aos_registry_format::keymap::is_git_pack_index_path(relative_path) {
-        Ok(StaticOriginClass::PackIndex)
-    } else if aos_registry_format::keymap::cache_control(relative_path)
-        == aos_registry_format::keymap::MUTABLE_CACHE_CONTROL
-    {
-        Ok(StaticOriginClass::Mutable)
-    } else {
-        Ok(StaticOriginClass::Immutable)
-    }
-}
-
-/// Classify a path under `releases/`: pack payloads are immutable, while each
-/// release object store's `info/*` files are replaceable pack indexes.
-fn classify_release_path(relative_path: &str) -> Result<StaticOriginClass> {
+/// Packs remain byte-addressed immutable payloads, while pack indexes and
+/// `info/*` files are replaceable.
+fn classify_origin_path(relative_path: &str) -> Result<StaticOriginClass> {
     if aos_registry_format::keymap::is_git_pack_index_path(relative_path) {
         Ok(StaticOriginClass::PackIndex)
     } else if aos_registry_format::keymap::cache_control(relative_path)
@@ -1155,7 +1031,7 @@ fn static_sha256(relative_path: &str, source: &Path) -> Result<Option<String>> {
         return Ok(Some(hex::encode(Sha256::digest(bytes))));
     }
     if aos_registry_format::keymap::is_git_pack_path(relative_path) {
-        let bytes = read_bounded_nofollow(
+        let bytes = publication_surface::read_bounded_regular_nofollow(
             source,
             aos_registry_format::pack_index::MAX_PUBLISHED_PACK_BYTES,
         )?;
@@ -1803,6 +1679,32 @@ mod tests {
 
     #[async_trait::async_trait]
     impl CacheBackend for RecordingBackend {
+        async fn exists(&self, _relative_path: &str) -> Result<bool> {
+            // The recording backend treats every object as absent, so the
+            // skip-cached fast path never fires and the upload log records
+            // every file (the ordering invariant under test).
+            Ok(false)
+        }
+
+        async fn put_static_file(
+            &self,
+            relative_path: &str,
+            _source: &std::path::Path,
+            _content_type: Option<&str>,
+            _cache_control: Option<&str>,
+            _content_disposition: Option<&str>,
+            _sha256: Option<&str>,
+        ) -> Result<()> {
+            if self.fail_on.as_deref() == Some(relative_path) {
+                bail!("injected failure uploading {relative_path}");
+            }
+            self.log
+                .lock()
+                .unwrap()
+                .push((self.name.to_string(), relative_path.to_string()));
+            Ok(())
+        }
+
         async fn has_narinfo(&self, _store_hash: &str) -> Result<bool> {
             unimplemented!("not used by static origin upload")
         }
@@ -1833,32 +1735,6 @@ mod tests {
 
         async fn put_cache_info(&self, _content: &str) -> Result<()> {
             unimplemented!("not used by static origin upload")
-        }
-
-        async fn exists(&self, _relative_path: &str) -> Result<bool> {
-            // The recording backend treats every object as absent, so the
-            // skip-cached fast path never fires and the upload log records
-            // every file (the ordering invariant under test).
-            Ok(false)
-        }
-
-        async fn put_static_file(
-            &self,
-            relative_path: &str,
-            _source: &std::path::Path,
-            _content_type: Option<&str>,
-            _cache_control: Option<&str>,
-            _content_disposition: Option<&str>,
-            _sha256: Option<&str>,
-        ) -> Result<()> {
-            if self.fail_on.as_deref() == Some(relative_path) {
-                bail!("injected failure uploading {relative_path}");
-            }
-            self.log
-                .lock()
-                .unwrap()
-                .push((self.name.to_string(), relative_path.to_string()));
-            Ok(())
         }
     }
 
@@ -2057,6 +1933,3 @@ mod tests {
         assert_eq!(file.cache_control, cache_control, "{relative_path}");
     }
 }
-
-/// Re-exports the immutable-only persistent draft uploader.
-pub use super::static_stage::stage_static_origin_to_all;

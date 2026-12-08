@@ -89,13 +89,12 @@ impl Commands {
     ///
     /// Returns an error for missing selectors or invalid Hub origins and
     /// registry paths.
-    #[allow(dead_code)]
     pub(crate) fn documentation_command(&self) -> Result<Option<DocumentationCommand>> {
         let Self::Doc { command } = self else {
             return Ok(None);
         };
 
-        match command {
+        match command.as_ref() {
             DocCmd::Repo { .. } | DocCmd::Runtime { .. } => Ok(None),
             DocCmd::Package {
                 package,
@@ -180,7 +179,6 @@ impl Commands {
 }
 
 /// Validates that a Hub origin is a bare HTTP(S) origin with no credentials, path, query, or fragment.
-#[allow(dead_code)]
 fn validate_hub_origin(origin: &str) -> Result<()> {
     let url = url::Url::parse(origin)
         .map_err(|_| anyhow::anyhow!("--hub must be a valid HTTP(S) origin"))?;
@@ -198,7 +196,6 @@ fn validate_hub_origin(origin: &str) -> Result<()> {
 }
 
 /// Validates an organization/registry slug (nested project paths allowed, no traversal segments).
-#[allow(dead_code)]
 fn validate_registry_slug(registry: &str) -> Result<()> {
     ensure!(
         registry.split('/').count() >= 2

@@ -32,6 +32,7 @@ fn plan() -> StorageWorkPlan {
     StorageWorkPlan {
         version: 1,
         plan_id: "b".repeat(32),
+        operation_id: None,
         deployment_id: "candidate-deployment".into(),
         issued_at: 100,
         expires_at: 130,

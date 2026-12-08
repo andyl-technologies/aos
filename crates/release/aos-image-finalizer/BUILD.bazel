@@ -1,0 +1,64 @@
+load("@rules_rust//rust:defs.bzl", "rust_test")
+load("//tools/bazel/rules:compile.bzl", "rust_binary", "rust_library")
+load("//tools/bazel/rules:package.bzl", "aos_package")
+load("//tools/bazel/rules:rust_package.bzl", "aos_rust_package")
+
+package(default_visibility = ["//visibility:public"])
+
+PACKAGE = aos_rust_package(
+    name = "aos-image-finalizer",
+    version = "0.1.0",
+    license_expression = "Apache-2.0",
+    license_domain = "apache-host",
+    description = "External final-byte assembly and verification for AOS release images",
+)
+
+rust_library(
+    name = "aos_image_finalizer",
+    crate_name = "aos_image_finalizer",
+    srcs = glob(
+        ["src/**/*.rs"],
+        exclude = ["src/bin/**"],
+    ),
+    crate_root = "src/lib.rs",
+    package = PACKAGE,
+    proc_macro_deps = ["@aos_crates//:async-trait"],
+    deps = [
+        "//crates/boot/aos-boot-identity:aos_boot_identity",
+        "//crates/core/aos-fs:aos_fs",
+        "//crates/packages/aos-deployment-format:aos_deployment_format",
+        "//crates/release/aos-release-format:aos_release_format",
+        "@aos_crates//:anyhow",
+        "@aos_crates//:base64",
+        "@aos_crates//:rustix",
+        "@aos_crates//:serde",
+        "@aos_crates//:serde_json",
+        "@aos_crates//:sha2",
+        "@aos_crates//:tempfile",
+        "@aos_crates//:tokio",
+    ],
+)
+
+rust_binary(
+    name = "aos-image-metadata",
+    srcs = ["src/bin/image_metadata.rs"],
+    crate_root = "src/bin/image_metadata.rs",
+    package = PACKAGE,
+    deps = [
+        ":aos_image_finalizer",
+        "@aos_crates//:anyhow",
+        "@aos_crates//:serde_json",
+    ],
+)
+
+rust_test(
+    name = "aos_image_finalizer_test",
+    crate = ":aos_image_finalizer",
+)
+
+aos_package(
+    name = "package",
+    package = PACKAGE,
+    artifacts = {":aos-image-metadata": "bin/aos-image-metadata"},
+    executables = ["bin/aos-image-metadata"],
+)

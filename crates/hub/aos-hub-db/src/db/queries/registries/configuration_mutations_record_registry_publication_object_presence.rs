@@ -984,7 +984,11 @@ impl Database {
                     "UPDATE registries SET visibility = ?3, crawl_policy = ?4,
                      llms_txt_body = ?5, trust_keys = ?6,
                      resource_version = resource_version + 1, updated_at = ?7
-                     WHERE id = ?1 AND resource_version = ?2",
+                     WHERE id = ?1 AND resource_version = ?2
+                       AND (?3 = 'public' OR NOT EXISTS (
+                         SELECT 1 FROM routes r
+                         WHERE r.registry_id = ?1 AND r.enabled = 1
+                           AND r.access_policy_kind = 'public'))",
                     vals![
                         registry_id,
                         expected_version,
@@ -1047,6 +1051,10 @@ impl Database {
                 .registry_by_id(registry_id)
                 .await?
                 .map_or(true, |record| record.resource_version != expected_version)
+                || (visibility != "public"
+                    && self
+                        .surface_has_enabled_public_route(SurfaceTarget::Registry(registry_id))
+                        .await?)
             {
                 return Ok(false);
             }
@@ -1224,6 +1232,15 @@ impl Database {
                     "UPDATE registry_publication_placements
                      SET state = 'preparing', observed_at = ?2
                      WHERE publication_id = ?1 AND state = 'failed'",
+                    vals![publication_id, now],
+                )
+                .unchecked(),
+                Statement::new(
+                    "UPDATE registry_placement_publication_watermarks
+                     SET pending_publication_id = NULL,
+                         observed_at = ?2,
+                         resource_version = resource_version + 1
+                     WHERE pending_publication_id = ?1",
                     vals![publication_id, now],
                 )
                 .unchecked(),
@@ -1564,7 +1581,9 @@ impl Database {
                          AND EXISTS (SELECT 1 FROM bindings binding
                            WHERE binding.id = placement.binding_id
                              AND binding.resource_version = ?9)))
-                       AND pub.state IN ('preparing', 'writing_pointers')
+                       AND ((declared.object_kind = 'immutable' AND pub.state = 'preparing')
+                         OR (declared.object_kind = 'mutable_pointer'
+                           AND pub.state IN ('preparing', 'writing_pointers')))
                        AND declared.expected_hash = ?4
                        AND declared.expected_size = ?5",
                 vals![
@@ -1604,7 +1623,9 @@ impl Database {
                          AND EXISTS (SELECT 1 FROM bindings binding
                            WHERE binding.id = placement.binding_id
                              AND binding.resource_version = ?9)))
-                       AND pub.state IN ('preparing', 'writing_pointers')
+                       AND ((declared.object_kind = 'immutable' AND pub.state = 'preparing')
+                         OR (declared.object_kind = 'mutable_pointer'
+                           AND pub.state IN ('preparing', 'writing_pointers')))
                        AND declared.expected_hash = ?4
                        AND declared.expected_size = ?5
                      ON CONFLICT(publication_id, surface_object_id, placement_id)

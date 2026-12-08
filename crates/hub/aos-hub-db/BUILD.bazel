@@ -1,0 +1,169 @@
+load("@rules_rust//rust:defs.bzl", "rust_test")
+load("//tools/bazel/rules:compile.bzl", "rust_library")
+load("//tools/bazel/rules:crates.bzl", "aos_crates_deps")
+load("//tools/bazel/rules:rust_package.bzl", "aos_rust_package")
+
+package(default_visibility = ["//visibility:public"])
+
+PACKAGE = aos_rust_package(
+    name = "aos-hub-db",
+    version = "0.1.0",
+    edition = "2021",
+    license_expression = "Apache-2.0",
+    license_domain = "apache-host",
+    description = "Hub migrations, persistence queries, and portable SQL backend abstractions",
+)
+
+COMMON_DEPS = [
+    "//crates/artifacts/aos-oci-types:aos_oci_types",
+    "//crates/core/aos-core:aos_core",
+    "//crates/hub/aos-hub-api:aos_hub_api",
+    "//crates/modules/aos-module-docs:aos_module_docs",
+    "//crates/registry/aos-registry-format:aos_registry_format",
+    "//crates/release/aos-assessment:aos_assessment",
+    "//crates/release/aos-release-format:aos_release_format",
+] + aos_crates_deps([
+    "aes-gcm",
+    "anyhow",
+    "axum",
+    "base64",
+    "ed25519-dalek",
+    "futures-util",
+    "hex",
+    "hmac",
+    "rand",
+    "semver",
+    "serde",
+    "serde_json",
+    "sha2",
+    "thiserror",
+    "toml",
+    "tracing",
+    "unicode-normalization",
+    "url",
+    "uuid",
+    "zeroize",
+]) + select({
+    "@platforms//cpu:wasm32": [],
+    "//conditions:default": [
+        "@aos_crates//:sqlx",
+        "@aos_crates//:tokio",
+    ],
+})
+
+SQL_FILES = glob([
+    "src/**/*.sql",
+    "src/**/*.tsv",
+    "src/**/*.sha256",
+]) + [
+    "//crates/hub/aos-hub-service:observation_sources",
+]
+
+rust_library(
+    name = "aos_hub_db",
+    crate_name = "aos_hub_db",
+    srcs = glob(["src/**/*.rs"]),
+    compile_data = SQL_FILES,
+    crate_root = "src/lib.rs",
+    package = PACKAGE,
+    proc_macro_deps = aos_crates_deps(["async-trait"]),
+    deps = COMMON_DEPS + [
+        "//crates/hub/aos-hub-model:aos_hub_model",
+    ],
+)
+
+rust_library(
+    name = "aos_hub_db_postgres",
+    crate_name = "aos_hub_db",
+    crate_features = ["postgres"],
+    srcs = glob(["src/**/*.rs"]),
+    compile_data = SQL_FILES,
+    crate_root = "src/lib.rs",
+    package = PACKAGE,
+    proc_macro_deps = aos_crates_deps(["async-trait"]),
+    deps = COMMON_DEPS + [
+        "//crates/hub/aos-hub-model:aos_hub_model",
+    ],
+)
+
+rust_library(
+    name = "aos_hub_db_do_e2e",
+    crate_name = "aos_hub_db",
+    crate_features = ["do-e2e-test-support"],
+    srcs = glob(["src/**/*.rs"]),
+    compile_data = SQL_FILES,
+    crate_root = "src/lib.rs",
+    package = PACKAGE,
+    proc_macro_deps = aos_crates_deps(["async-trait"]),
+    deps = COMMON_DEPS + [
+        "//crates/hub/aos-hub-model:aos_hub_model",
+    ],
+)
+
+rust_library(
+    name = "aos_hub_db_query_timing",
+    crate_name = "aos_hub_db",
+    crate_features = ["query-timing"],
+    srcs = glob(["src/**/*.rs"]),
+    compile_data = SQL_FILES,
+    crate_root = "src/lib.rs",
+    package = PACKAGE,
+    proc_macro_deps = aos_crates_deps(["async-trait"]),
+    deps = COMMON_DEPS + [
+        "//crates/hub/aos-hub-model:aos_hub_model",
+    ],
+)
+
+rust_library(
+    name = "aos_hub_db_all_dialects",
+    testonly = True,
+    crate_name = "aos_hub_db",
+    crate_features = [
+        "postgres",
+        "mysql",
+        "do-e2e-test-support",
+    ],
+    srcs = glob(["src/**/*.rs"]),
+    compile_data = SQL_FILES,
+    crate_root = "src/lib.rs",
+    package = PACKAGE,
+    proc_macro_deps = aos_crates_deps(["async-trait"]),
+    deps = COMMON_DEPS + [
+        "//crates/hub/aos-hub-model:aos_hub_model",
+    ],
+)
+
+rust_library(
+    name = "aos_hub_db_test_fixtures",
+    testonly = True,
+    crate_name = "aos_hub_db",
+    crate_features = ["test-fixtures"],
+    srcs = glob(["src/**/*.rs"]),
+    compile_data = SQL_FILES,
+    crate_root = "src/lib.rs",
+    package = PACKAGE,
+    proc_macro_deps = aos_crates_deps(["async-trait"]),
+    deps = COMMON_DEPS + [
+        "//crates/hub/aos-hub-model:aos_hub_model_test_fixtures",
+    ],
+)
+
+filegroup(
+    name = "direct_upload_observation_sources",
+    srcs = [
+        "src/direct_upload/authority_lookup.rs",
+        "src/direct_upload/capabilities_wire.rs",
+        "src/direct_upload/final_guard.rs",
+        "src/direct_upload/wire.rs",
+    ],
+)
+
+rust_test(
+    name = "aos_hub_db_test",
+    args = ["--test-threads=8"],
+    crate = ":aos_hub_db",
+    deps = [
+        "@aos_crates//:rusqlite",
+        "@aos_crates//:tempfile",
+    ],
+)

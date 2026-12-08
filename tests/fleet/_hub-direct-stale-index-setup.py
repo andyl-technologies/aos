@@ -71,9 +71,10 @@ class DirectStaleIndexSql:
             from urllib.parse import urlsplit
 
             root = Path('/var/lib/hybrid-native-stale-index/sql')
+            root.mkdir(mode=0o700, exist_ok=True)
             if selected['label'] != 'held-index':
                 root = root / selected['label']
-            root.mkdir(mode=0o700, exist_ok=True)
+                root.mkdir(mode=0o700, exist_ok=True)
             database = Path(selected['database']).read_text().strip()
             parsed = urlsplit(database)
             if (len(database.encode())>4096 or parsed.scheme!='postgresql' or not parsed.hostname

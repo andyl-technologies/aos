@@ -1,0 +1,25 @@
+{
+  "seedEntries": [],
+  "sandboxes": [
+    {
+      "id": 5
+    }
+  ],
+  "ops": [
+    {
+      "do": "write",
+      "id": 5,
+      "key": 1
+    }
+  ],
+  "queries": [
+    {
+      "id": 5,
+      "key": 1
+    },
+    {
+      "id": 5,
+      "key": 2
+    }
+  ]
+}

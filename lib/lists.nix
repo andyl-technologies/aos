@@ -67,20 +67,6 @@ rec {
   in
     go 0;
 
-  ## Find the index of the first element matching a predicate.
-  ## # Type
-  ## `(a -> bool) -> null -> [a] -> int | null`
-  findFirstIndex = pred: default: list: let
-    len = builtins.length list;
-    go = i:
-      if i >= len
-      then default
-      else if pred (builtins.elemAt list i)
-      then i
-      else go (i + 1);
-  in
-    go 0;
-
   ## # Transformations
 
   ## # Type
@@ -186,32 +172,12 @@ rec {
       list)
     .values;
 
-  ## # Partitioning
-
-  ## Split a list into two based on a predicate.
-  ## Elements satisfying the predicate go into `right`, others into `wrong`.
-  ## # Type
-  ## `(a -> bool) -> [a] -> { right :: [a]; wrong :: [a]; }`
-  partition = pred: list: builtins.partition pred list;
-
-  ## # Subtraction and intersection
+  ## # Subtraction
 
   ## Remove all occurrences of an element from a list.
   ## # Type
   ## `a -> [a] -> [a]`
   remove = x: builtins.filter (e: e != x);
-
-  ## Remove elements of the first list from the second.
-  ##
-  ## `subtractLists [2 3] [1 2 3 4] == [1 4]`
-  ## # Type
-  ## `[a] -> [a] -> [a]`
-  subtractLists = toRemove: list: builtins.filter (x: !elem x toRemove) list;
-
-  ## Return elements present in both lists.
-  ## # Type
-  ## `[a] -> [a] -> [a]`
-  intersectLists = a: b: builtins.filter (x: elem x b) a;
 
   ## # Predicates
 
@@ -237,11 +203,6 @@ rec {
   ## `(int -> a) -> int -> [a]`
   genList = builtins.genList;
 
-  ## Generate a list containing n copies of the same element.
-  ## # Type
-  ## `int -> a -> [a]`
-  replicate = n: x: genList (_: x) n;
-
   ## # Zipping
 
   ## Zip two lists into a list of pairs. Truncates to the shorter list.
@@ -259,33 +220,7 @@ rec {
     })
     len;
 
-  ## Zip two lists with a combining function.
-  ## # Type
-  ## `(a -> b -> c) -> [a] -> [b] -> [c]`
-  zipListsWith = f: a: b: let
-    len =
-      if builtins.length a < builtins.length b
-      then builtins.length a
-      else builtins.length b;
-  in
-    genList (i: f (builtins.elemAt a i) (builtins.elemAt b i)) len;
-
-  ## # Grouping
-
-  ## Group list elements by a key function.
-  ## # Type
-  ## `(a -> string) -> [a] -> { ${key} :: [a]; }`
-  groupBy = keyFn: list:
-    builtins.foldl' (
-      acc: elem: let
-        key = keyFn elem;
-      in
-        acc
-        // {
-          ${key} = (acc.${key} or []) ++ [elem];
-        }
-    ) {}
-    list;
+  ## # Slicing
 
   ## Take the first n elements.
   ## # Type
@@ -315,17 +250,6 @@ rec {
   in
     genList (i: builtins.elemAt list (start + i)) (len - start);
 
-  ## Count elements satisfying a predicate.
-  ## # Type
-  ## `(a -> bool) -> [a] -> int`
-  count = pred: list:
-    builtins.foldl' (acc: x:
-      if pred x
-      then acc + 1
-      else acc)
-    0
-    list;
-
   ## Return a singleton list or empty list based on condition.
   ## # Type
   ## `bool -> a -> [a]`
@@ -349,11 +273,4 @@ rec {
     if builtins.isList x
     then x
     else [x];
-
-  ## Wrap a single value in a single-element list. Distinct from `toList`:
-  ## `singleton` always creates a new list, regardless of whether the
-  ## argument is already a list. Matches nixpkgs' `lib.singleton`.
-  ## # Type
-  ## `a -> [a]`
-  singleton = x: [x];
 }

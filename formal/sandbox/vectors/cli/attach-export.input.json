@@ -1,0 +1,9 @@
+{
+  "argv": [
+    "attach",
+    "dev",
+    "deps",
+    "build/r1",
+    "--export"
+  ]
+}

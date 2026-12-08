@@ -48,7 +48,6 @@ in {
     ../effects/modules.nix
     ../effects/types.nix
     ../effects/composition.nix
-    ../effects/frozen-handler.nix
     ../effects/stages.nix
     ../effects/packages.nix
     ./domain-selection.nix

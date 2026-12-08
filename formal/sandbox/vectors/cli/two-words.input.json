@@ -1,0 +1,8 @@
+{
+  "argv": [
+    "snap",
+    "c",
+    "dev",
+    "before"
+  ]
+}

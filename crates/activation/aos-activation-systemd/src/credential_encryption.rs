@@ -22,7 +22,7 @@ const MAX_CREDENTIAL_BYTES: u64 = 1024 * 1024;
 /// # Errors
 /// Returns an error for malformed arguments, invalid input files, a backend
 /// failure, malformed ciphertext, or an output write failure.
-pub(crate) fn run(arguments: &[OsString]) -> Result<()> {
+pub fn run(arguments: &[OsString]) -> Result<()> {
     let request = EncryptionRequest::parse(arguments)?;
     request.validate()?;
 

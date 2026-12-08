@@ -6,7 +6,7 @@ use aos_hub_client::{HubClient, hub_rpc as HubTopologyMethod, hub_types};
 use aos_transfer::retry::{RetryConfig, compute_retry_delay};
 use aos_transfer::{
     MultipartAdmission, MultipartBackend, MultipartFailurePolicy, MultipartSessionState,
-    MultipartSource, MultipartUploadRequest, TransferEvent, TransferManager, TransferManagerConfig,
+    MultipartSource, MultipartUploadRequest, TransferEngine, TransferEngineConfig, TransferEvent,
     TransferObserver,
 };
 use futures_util::stream;
@@ -529,7 +529,7 @@ async fn upload_publication_object_class<'objects>(
             })?;
     let progress = printer.transfer(label, total_bytes);
     let transfer_manager =
-        std::sync::Arc::new(TransferManager::new(TransferManagerConfig::default()));
+        std::sync::Arc::new(TransferEngine::new(TransferEngineConfig::default()));
     // The first pointer upload opens the durable pointer phase and each
     // placement's pointer advance, so it runs alone. Later pointers refresh
     // the same publication lease and write independent per-object evidence;
@@ -652,7 +652,7 @@ async fn upload_declared_publication_object(
     declared: &hub_types::RegistryPublicationObjectInput,
     object: &hub_types::RegistryPublicationObject,
     progress: &aos_cli_ui::output::TransferProgress,
-    transfer_manager: &TransferManager,
+    transfer_manager: &TransferEngine,
 ) -> Result<()> {
     if object.upload_url.is_empty() {
         let file = snapshot_publication_object(root, declared)?;
@@ -863,7 +863,7 @@ impl TransferObserver for PublicationMultipartObserver<'_> {
 }
 
 async fn upload_publication_multipart(
-    manager: &TransferManager,
+    manager: &TransferEngine,
     access: &PublicationAccess,
     publication_id: &str,
     object: &hub_types::RegistryPublicationObject,

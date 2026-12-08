@@ -3,7 +3,8 @@
 ##! Building a model checks every proof, fails on any warning (an unfinished
 ##! proof is one), and runs the model's axiom audit. The model's executable
 ##! then replays its conformance vectors, which the implementation of each
-##! part must reproduce. See `docs/engineering/hub/formal-model.md`.
+##! part must reproduce. See `docs/engineering/sandbox/formal-model.md` and
+##! `docs/engineering/hub/formal-model.md`.
 {pkgs}: let
   # Lake's build directory is local state, never model source.
   modelSource = name:
@@ -13,12 +14,13 @@
       filter = path: _type: baseNameOf path != ".lake";
     };
 
-  # One model: `library` is its Lean namespace and source directory, and
-  # `executable` the reference program that replays `vectors/`.
+  # Builds one model and runs its axiom audit. `library` is its Lean namespace
+  # and source directory; `replay` is the shell that then checks its vectors
+  # and its program table, which each model lays out in its own way.
   mkModelCheck = {
     name,
     library,
-    executable,
+    replay,
   }:
     pkgs.mkDerivation {
       pname = "aos-formal-${name}-check";
@@ -49,16 +51,11 @@
             grep -E '^info: .*audited [0-9]+ ${library} declarations$' build.log
 
             mkdir -p "$out"
-            # One file per command holds its cases. The executable replays
-            # them all and fails on a differing answer, a file with no
-            # command, or a command with no file.
-            .lake/build/bin/${executable} replay vectors | tee "$out/vectors"
+            ${replay}
 
             # The program table names modules and commands as text, so nothing
-            # in Lean ties it to the tree. A module or vector file missing
+            # in Lean ties it to the tree. A module or vector command missing
             # from the table would be a part no program is told to implement.
-            table=vectors/programs.json
-            jq -r '.[0].expected.modules[]' "$table" | sort > table-modules
             find ${library} -name '*.lean' | sed -e 's#/#.#g' -e 's#\.lean$##' | sort > tree-modules
             if ! cmp -s table-modules tree-modules; then
               echo "${library}.Programs does not list exactly the model's modules" >&2
@@ -66,8 +63,6 @@
               exit 1
             fi
 
-            jq -r '.[0].expected.commands[]' "$table" | sort > table-commands
-            ls vectors | sed -e 's#\.json$##' | sort > tree-commands
             if ! cmp -s table-commands tree-commands; then
               echo "${library}.Programs does not list exactly the vector commands" >&2
               diff -u table-commands tree-commands >&2 || true
@@ -80,9 +75,56 @@
       ];
     };
 in {
+  sandbox = mkModelCheck {
+    name = "sandbox";
+    library = "Sandbox";
+
+    # One directory per command holds an input and an expected file per case.
+    replay = ''
+      for input in vectors/*/*.input.json; do
+        command=$(basename "$(dirname "$input")")
+        name=$(basename "$input" .input.json)
+        expected="vectors/$command/$name.expected.json"
+
+        .lake/build/bin/sandbox-model "$command" "$input" | jq -S . > actual.json
+        jq -S . "$expected" > expected.json
+        if ! cmp -s actual.json expected.json; then
+          echo "sandbox model vector $command/$name differs from its expected output" >&2
+          diff -u expected.json actual.json >&2 || true
+          exit 1
+        fi
+        echo "$command/$name" >> "$out/vectors"
+      done
+
+      # An expected file with no input would never be replayed.
+      for expected in vectors/*/*.expected.json; do
+        if [ ! -f "''${expected%.expected.json}.input.json" ]; then
+          echo "sandbox model vector $expected has no input" >&2
+          exit 1
+        fi
+      done
+
+      table=vectors/programs/table.expected.json
+      jq -r '.modules[]' "$table" | sort > table-modules
+      jq -r '.commands[]' "$table" | sort > table-commands
+      ls vectors | sort > tree-commands
+    '';
+  };
+
   hub = mkModelCheck {
     name = "hub";
     library = "Hub";
-    executable = "hub-model";
+
+    # One file per command holds its cases. The executable replays them all
+    # and fails on a differing answer, a file with no command, or a command
+    # with no file.
+    replay = ''
+      .lake/build/bin/hub-model replay vectors | tee "$out/vectors"
+
+      table=vectors/programs.json
+      jq -r '.[0].expected.modules[]' "$table" | sort > table-modules
+      jq -r '.[0].expected.commands[]' "$table" | sort > table-commands
+      ls vectors | sed -e 's#\.json$##' | sort > tree-commands
+    '';
   };
 }

@@ -76,7 +76,11 @@ in
         || pathString == "${repoRootString}/tests"
         || pathString == "${repoRootString}/tests/abilities"
         || pathString == "${repoRootString}/tests/abilities/fixtures"
-        || lib.hasPrefix "${repoRootString}/tests/abilities/fixtures/" pathString;
+        || lib.hasPrefix "${repoRootString}/tests/abilities/fixtures/" pathString
+        || pathString == "${repoRootString}/formal"
+        || pathString == "${repoRootString}/formal/sandbox"
+        || pathString == "${repoRootString}/formal/sandbox/vectors"
+        || lib.hasPrefix "${repoRootString}/formal/sandbox/vectors/" pathString;
       # The aos integration-test package evaluates repository Nix modules and
       # must retain their exact source alongside the Cargo workspace.
       integrationInput =

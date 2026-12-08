@@ -37,7 +37,7 @@ async fn registry_mirror(printer: &Printer, command: &HubRegistryMirrorCmd) -> R
             .await
         }
         HubRegistryMirrorCmd::Set { command } => match command {
-            HubRegistryMirrorSetCmd::Plan {
+            HubRegistryMirrorSetCmd::Plan(crate::cli::HubRegistryMirrorSetPlanArgs {
                 request,
                 registry,
                 source,
@@ -47,7 +47,7 @@ async fn registry_mirror(printer: &Printer, command: &HubRegistryMirrorCmd) -> R
                 signature_policy,
                 mode,
                 if_version,
-            } => {
+            }) => {
                 let source_url =
                     url::Url::parse(source).context("--source must be an absolute HTTPS URL")?;
                 if source_url.scheme() != "https" {
@@ -100,11 +100,11 @@ async fn registry_mirror(printer: &Printer, command: &HubRegistryMirrorCmd) -> R
             }
         },
         HubRegistryMirrorCmd::Remove { command } => match command {
-            HubRegistryMirrorRemoveCmd::Plan {
+            HubRegistryMirrorRemoveCmd::Plan(crate::cli::HubRegistryMirrorRemovePlanArgs {
                 request,
                 registry,
                 if_version,
-            } => {
+            }) => {
                 plan_delete_topology_resource(
                     printer,
                     request,
@@ -124,11 +124,11 @@ async fn registry_mirror(printer: &Printer, command: &HubRegistryMirrorCmd) -> R
             }
         },
         HubRegistryMirrorCmd::Sync { command } => match command {
-            HubRegistryMirrorSyncCmd::Plan {
+            HubRegistryMirrorSyncCmd::Plan(crate::cli::HubRegistryMirrorSyncPlanArgs {
                 request,
                 registry,
                 if_version,
-            } => {
+            }) => {
                 anyhow::ensure!(
                     !if_version.is_empty(),
                     "registry mirror synchronization requires a non-empty --if-version"
@@ -215,7 +215,7 @@ pub(super) async fn registry(printer: &Printer, command: &HubRegistryCmd) -> Res
             .await
         }
         HubRegistryCmd::Create { command } => match command {
-            HubRegistryCreateCmd::Plan {
+            HubRegistryCreateCmd::Plan(crate::cli::HubRegistryCreatePlanArgs {
                 request,
                 org,
                 project,
@@ -223,7 +223,7 @@ pub(super) async fn registry(printer: &Printer, command: &HubRegistryCmd) -> Res
                 visibility,
                 trust_keys,
                 if_version,
-            } => {
+            }) => {
                 let client =
                     hub_client(&request.access.hub, request.access.token.as_deref()).await?;
                 topology_plan(
@@ -256,7 +256,7 @@ pub(super) async fn registry(printer: &Printer, command: &HubRegistryCmd) -> Res
             }
         },
         HubRegistryCmd::Update { command } => match command {
-            HubRegistryUpdateCmd::Plan {
+            HubRegistryUpdateCmd::Plan(crate::cli::HubRegistryUpdatePlanArgs {
                 request,
                 registry,
                 visibility,
@@ -266,7 +266,7 @@ pub(super) async fn registry(printer: &Printer, command: &HubRegistryCmd) -> Res
                 trust_keys,
                 clear_trust_keys,
                 if_version,
-            } => {
+            }) => {
                 let update_mask = [
                     visibility.as_ref().map(|_| "visibility"),
                     crawl_policy.as_ref().map(|_| "crawl_policy"),

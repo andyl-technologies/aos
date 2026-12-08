@@ -28,6 +28,19 @@ pub(super) fn request_operation(request: &DirectUploadRequest) -> &str {
     }
 }
 
+/// First pause before replaying an unavailable control; later pauses double.
+const CONTROL_RETRY_INITIAL_DELAY: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// Cap on one pause between replays of the same control.
+const CONTROL_RETRY_MAXIMUM_DELAY: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Returns the pause before replay `attempt`, counting the first replay as 1.
+fn control_retry_delay(attempt: u32) -> std::time::Duration {
+    CONTROL_RETRY_INITIAL_DELAY
+        .saturating_mul(1u32 << attempt.saturating_sub(1).min(16))
+        .min(CONTROL_RETRY_MAXIMUM_DELAY)
+}
+
 pub(super) async fn control<C: DirectUploadControl>(
     control: &C,
     request: &DirectUploadRequest,
@@ -37,6 +50,11 @@ pub(super) async fn control<C: DirectUploadControl>(
     // cannot renew a capability or start a new provider-control effect.
     let mut retries = 0;
     loop {
+        // An overloaded control path rarely recovers within milliseconds;
+        // pause so the replay does not land in the same refused window.
+        if retries > 0 {
+            tokio::time::sleep(control_retry_delay(retries)).await;
+        }
         let response = match control.execute(request).await {
             Err(DirectClientError::ControlUnavailable) if retries < 2 => {
                 retries += 1;

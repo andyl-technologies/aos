@@ -1634,7 +1634,23 @@ impl Database {
         if now <= 0 {
             bail!("OCI manifest deletion time must be positive");
         }
+        let digest_text = digest.to_string();
         let statements = vec![
+            // Lock and advance oci_registry_state first so concurrent OCI GC,
+            // purge-fence, tag, and upload writers serialize on the same row
+            // before repository-object deletion and registry-wide reference checks.
+            Statement::new(
+                "UPDATE oci_registry_state SET mutation_epoch = mutation_epoch + 1,
+                    updated_at = ?2
+                 WHERE registry_id = (SELECT registry_id FROM oci_repositories WHERE id = ?1)
+                   AND NOT EXISTS (SELECT 1 FROM oci_gc_registry_locks registry_lock
+                     WHERE registry_lock.registry_id = oci_registry_state.registry_id)
+                   AND NOT EXISTS (SELECT 1 FROM oci_registry_purge_fences purge_fence
+                     WHERE purge_fence.registry_id = oci_registry_state.registry_id
+                       AND purge_fence.state = 'collecting')",
+                vals![repository_id, now],
+            )
+            .expecting(1),
             Statement::new(
                 "DELETE FROM oci_repository_objects
                  WHERE repository_id = ?1 AND digest = ?2 AND object_kind = 'manifest'
@@ -1642,30 +1658,36 @@ impl Database {
                      WHERE tag.repository_id = ?1 AND tag.digest = ?2)
                    AND NOT EXISTS (SELECT 1 FROM oci_release_roots root
                      WHERE root.repository_id = ?1 AND root.index_digest = ?2)",
-                vals![repository_id, digest.to_string()],
+                vals![repository_id, digest_text.clone()],
             )
             .expecting(1),
+            // Stamp unreferenced_since on the shared registry-wide oci_blobs row
+            // only when no tag, signed release root, verified evidence, or active
+            // parent manifest anywhere in the registry still references it.
             Statement::new(
                 "UPDATE oci_blobs SET unreferenced_since = ?3, updated_at = ?3
                  WHERE registry_id = (SELECT registry_id FROM oci_repositories WHERE id = ?1)
-                   AND digest = ?2 AND lifecycle_state = 'active'",
-                vals![repository_id, digest.to_string(), now],
+                   AND digest = ?2 AND lifecycle_state = 'active'
+                   AND NOT EXISTS (SELECT 1 FROM oci_tags tag
+                     WHERE tag.registry_id = oci_blobs.registry_id
+                       AND tag.digest = oci_blobs.digest)
+                   AND NOT EXISTS (SELECT 1 FROM oci_release_roots root
+                     WHERE root.registry_id = oci_blobs.registry_id
+                       AND root.index_digest = oci_blobs.digest)
+                   AND NOT EXISTS (SELECT 1 FROM oci_release_evidence evidence
+                     WHERE evidence.registry_id = oci_blobs.registry_id
+                       AND evidence.referrer_digest = oci_blobs.digest
+                       AND evidence.verification = 'verified')
+                   AND NOT EXISTS (SELECT 1 FROM oci_descriptor_edges edge
+                     JOIN oci_blobs parent
+                       ON parent.registry_id = edge.registry_id
+                      AND parent.digest = edge.manifest_digest
+                     WHERE edge.registry_id = oci_blobs.registry_id
+                       AND edge.target_digest = oci_blobs.digest
+                       AND parent.lifecycle_state = 'active')",
+                vals![repository_id, digest_text, now],
             )
-            .expecting(1),
-            Statement::new(
-                "UPDATE oci_registry_state SET mutation_epoch = mutation_epoch + 1,
-                    updated_at = ?3
-                 WHERE registry_id = (SELECT registry_id FROM oci_repositories WHERE id = ?1)
-                   AND NOT EXISTS (SELECT 1 FROM oci_gc_registry_locks registry_lock
-                     WHERE registry_lock.registry_id = oci_registry_state.registry_id)
-                   AND NOT EXISTS (SELECT 1 FROM oci_registry_purge_fences purge_fence
-                     WHERE purge_fence.registry_id = oci_registry_state.registry_id
-                       AND purge_fence.state = 'collecting')
-                   AND NOT EXISTS (SELECT 1 FROM oci_repository_objects
-                     WHERE repository_id = ?1 AND digest = ?2)",
-                vals![repository_id, digest.to_string(), now],
-            )
-            .expecting(1),
+            .unchecked(),
         ];
         self.backend.checked_batch(&statements).await
     }

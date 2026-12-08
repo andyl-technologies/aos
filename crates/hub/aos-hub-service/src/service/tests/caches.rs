@@ -723,3 +723,202 @@ async fn narinfo_batch_rejects_uninspectable_hash_before_writing() {
         .unwrap()
         .is_none());
 }
+
+#[tokio::test]
+async fn commit_registry_publication_replay_promotes_stranded_ready_head_and_releases_lease() {
+    let (service, db, lease, auth) = injected_service(vec![], vec![]).await;
+    let org_id = db
+        .create_org("replay-head-org", "Replay head org")
+        .await
+        .unwrap();
+    let registry_id = db
+        .create_managed_registry(org_id, "", "main", "private", &[], false)
+        .await
+        .unwrap();
+    let org = db.org_by_id(org_id).await.unwrap().unwrap();
+    let binding_id = db
+        .create_topology_binding(
+            Some(org_id),
+            "binding-replay-head",
+            &org.stable_id,
+            "registry",
+            "r2",
+            None,
+            Some("replay-head"),
+            Some("registry"),
+            Some("https"),
+            Some("dns"),
+            Some(b"storage.example.invalid"),
+            Some(443),
+            Some("auto"),
+            Some("private"),
+        )
+        .await
+        .unwrap();
+    let placement = db
+        .create_surface_placement(&NewSurfacePlacementSpec {
+            surface: SurfaceTarget::Registry(registry_id),
+            name: "primary".into(),
+            binding_id,
+            prefix: "main".into(),
+            kind: "complete".into(),
+            desired_state: "active".into(),
+            hash_range: None,
+            desired_read_enabled: true,
+            read_order: 0,
+            requires_conditional_writes: false,
+        })
+        .await
+        .unwrap();
+    let placement = db
+        .observe_surface_placement(placement.id, "ready", "complete", 1)
+        .await
+        .unwrap();
+
+    let pub1 = "replayheadpublication0000000000001";
+    db.create_registry_publication(&NewRegistryPublication {
+        publication_id: pub1.into(),
+        registry_id,
+        generation: "replay-gen-1".into(),
+        manifest_digest: "a".repeat(64),
+        refs_digest: "b".repeat(64),
+        default_commit: Some("c".repeat(64)),
+        parent_publication_id: None,
+    })
+    .await
+    .unwrap();
+    db.set_registry_publication_placement(&SetRegistryPublicationPlacement {
+        publication_id: pub1.into(),
+        placement_id: placement.id,
+        required: true,
+        state: "preparing".into(),
+        observed_at: 2,
+    })
+    .await
+    .unwrap();
+    for (path, kind, hash, size) in [
+        ("nar/replay.nar.zst", "immutable", "d".repeat(64), 7),
+        ("info/refs", "mutable_pointer", "e".repeat(64), 9),
+    ] {
+        db.admit_registry_publication_manifest_objects(
+            registry_id,
+            pub1,
+            &[aos_hub_db::db::RegistryPublicationManifestObject {
+                object_key: path.into(),
+                expected_hash: hash.clone(),
+                expected_size: size,
+                object_kind: kind.into(),
+            }],
+        )
+        .await
+        .unwrap();
+        let object = db
+            .surface_object_named(SurfaceTarget::Registry(registry_id), path)
+            .await
+            .unwrap()
+            .unwrap();
+        db.record_registry_publication_object_presence(
+            pub1,
+            object.id,
+            placement.id,
+            &hash,
+            size,
+            Some("etag"),
+            3,
+        )
+        .await
+        .unwrap();
+    }
+
+    // Simulate a legacy crash window: lease is held and publication reached
+    // `ready`, but `registry_publication_state.current_publication_id` was
+    // never flipped.
+    lease.acquire(registry_id, pub1, 4).await.unwrap();
+    assert!(db
+        .advance_registry_publication(pub1, "preparing", "writing_pointers", 4)
+        .await
+        .unwrap());
+    let begun = db
+        .begin_registry_pointer_advance(
+            pub1,
+            placement.id,
+            placement.resource_version,
+            placement.watermark_resource_version.unwrap(),
+            5,
+        )
+        .await
+        .unwrap();
+    db.finalize_registry_pointer_advance(
+        pub1,
+        begun.id,
+        begun.resource_version,
+        begun.watermark_resource_version.unwrap(),
+        6,
+    )
+    .await
+    .unwrap();
+    db.promote_registry_publication_mutable_objects(pub1)
+        .await
+        .unwrap();
+    assert!(db
+        .advance_registry_publication(pub1, "writing_pointers", "ready", 7)
+        .await
+        .unwrap());
+    assert_eq!(
+        db.registry_publication_state(registry_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .current_publication_id,
+        None
+    );
+
+    // Replaying commit_registry_publication promotes the stranded ready
+    // publication to head AND releases the publish lease.
+    let replayed = service
+        .commit_registry_publication(
+            Some(&auth),
+            pb::CommitRegistryPublicationRequest {
+                publication_id: pub1.into(),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(replayed.state, "ready");
+    assert_eq!(
+        db.registry_publication_state(registry_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .current_publication_id
+            .as_deref(),
+        Some(pub1)
+    );
+    // Another publication can now acquire the publish lease immediately.
+    lease
+        .acquire(registry_id, "next-publication-holder", 8)
+        .await
+        .unwrap();
+    lease.release(registry_id, "next-publication-holder").await;
+
+    // A second idempotent replay keeps `pub1` as head.
+    let replayed_again = service
+        .commit_registry_publication(
+            Some(&auth),
+            pb::CommitRegistryPublicationRequest {
+                publication_id: pub1.into(),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(replayed_again.state, "ready");
+    assert_eq!(
+        db.registry_publication_state(registry_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .current_publication_id
+            .as_deref(),
+        Some(pub1)
+    );
+}

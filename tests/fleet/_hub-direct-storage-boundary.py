@@ -178,7 +178,9 @@ def install_direct_storage_boundaries(native, worker, tools):
 
 def observe_direct_boundary_lifetimes(native, worker, tools, stage):
     """Check both actual proxy lifetimes and unchanged configurations at a boundary."""
-    if stage not in {"baseline-start", "loaded-start", "loaded-finish"}:
+    if stage not in {
+            "baseline-start", "loaded-start", "loaded-finish",
+            "verification-timeout-start", "verification-timeout-finish"}:
         raise ValueError("proxy observation stage differs")
     observed = {}
     for role, machine in (("native", native), ("worker", worker)):
@@ -421,7 +423,8 @@ def capture_direct_storage_boundary(native, worker, tools, native_text, worker_t
                 continue
             captures.append({**body, "controlSelection": {"sourceDigest": source_digest,
                 "deploymentId": tools["deploymentId"],
-                "originalRequest": dict(original["bodies"]["request"])}})
+                "originalRequest": {**original["bodies"]["request"],
+                    "file": str(Path(original["bodies"]["request"]["file"]).resolve())}}})
             authenticated.append({**positive, "requestId": body["requestId"],
                 "nativeRequestId": identifier,
                 "nativeProxyCompletedAtUnixMillis": native_completed[identifier]})

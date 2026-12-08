@@ -1,19 +1,116 @@
 //! Real-broker tests for manager incarnation pinning.
 //!
-//! The ordinary client tests use a peer-to-peer socket and cannot exercise
-//! `GetId`, `GetNameOwner`, or signal sender filtering across well-known-name
-//! replacement. The hermetic Nix check starts the AOS-built D-Bus broker and
-//! supplies its address through `AOS_TEST_DBUS_ADDRESS`.
+//! Manager identity uses `GetId`, `GetNameOwner`, and signal sender filtering
+//! across well-known-name replacement. The hermetic Nix check starts the
+//! AOS-built D-Bus broker and supplies its address through
+//! `AOS_TEST_DBUS_ADDRESS`.
 
-mod common;
+#![allow(clippy::disallowed_types)]
 
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use aos_systemd_client::{Error, JobResult, PinnedSystemdManager};
-use common::{MANAGER_PATH, fake_systemd};
+use zbus::object_server::SignalEmitter;
+use zbus::zvariant::OwnedObjectPath;
 
 const SYSTEMD_NAME: &str = "org.freedesktop.systemd1";
+const MANAGER_PATH: &str = "/org/freedesktop/systemd1";
+const UNIT_PATH: &str = "/org/freedesktop/systemd1/unit/example_2eservice";
+
+#[derive(Clone)]
+struct FakeState {
+    calls: Arc<Mutex<Vec<String>>>,
+    subscribed: Arc<AtomicBool>,
+    suppress_emit: Arc<AtomicBool>,
+    job_counter: Arc<AtomicU32>,
+}
+
+impl FakeState {
+    fn new() -> Self {
+        Self {
+            calls: Arc::new(Mutex::new(Vec::new())),
+            subscribed: Arc::new(AtomicBool::new(false)),
+            suppress_emit: Arc::new(AtomicBool::new(false)),
+            job_counter: Arc::new(AtomicU32::new(0)),
+        }
+    }
+}
+
+struct FakeSystemd {
+    state: FakeState,
+}
+
+fn fake_systemd() -> (FakeSystemd, FakeState) {
+    let state = FakeState::new();
+    (
+        FakeSystemd {
+            state: state.clone(),
+        },
+        state,
+    )
+}
+
+#[zbus::interface(name = "org.freedesktop.systemd1.Manager")]
+impl FakeSystemd {
+    async fn get_unit(&self, _name: &str) -> OwnedObjectPath {
+        OwnedObjectPath::try_from(UNIT_PATH).expect("synthetic unit path is valid")
+    }
+
+    async fn subscribe(&self) {
+        self.record("subscribe");
+        self.state.subscribed.store(true, Ordering::SeqCst);
+    }
+
+    async fn restart_unit(
+        &self,
+        #[zbus(signal_emitter)] emitter: SignalEmitter<'_>,
+        name: &str,
+        _mode: &str,
+    ) -> OwnedObjectPath {
+        self.record("restart_unit");
+        self.submit(&emitter, name).await
+    }
+
+    #[zbus(signal)]
+    async fn job_removed(
+        emitter: &SignalEmitter<'_>,
+        id: u32,
+        job: OwnedObjectPath,
+        unit: String,
+        result: String,
+    ) -> zbus::Result<()>;
+}
+
+impl FakeSystemd {
+    fn record(&self, name: &str) {
+        self.state
+            .calls
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(name.to_string());
+    }
+
+    async fn submit(&self, emitter: &SignalEmitter<'_>, unit: &str) -> OwnedObjectPath {
+        let id = self.state.job_counter.fetch_add(1, Ordering::SeqCst) + 1;
+        let path = OwnedObjectPath::try_from(format!("/org/freedesktop/systemd1/job/{id}"))
+            .expect("synthetic job path is valid");
+        if self.state.subscribed.load(Ordering::SeqCst)
+            && !self.state.suppress_emit.load(Ordering::SeqCst)
+        {
+            let _ = Self::job_removed(
+                emitter,
+                id,
+                path.clone(),
+                unit.to_string(),
+                "done".to_string(),
+            )
+            .await;
+        }
+        path
+    }
+}
 
 struct FakeUnit {
     needs_reload: Arc<std::sync::atomic::AtomicBool>,
@@ -102,7 +199,7 @@ async fn stale_loaded_unit_is_rejected_before_start() -> Result<(), Box<dyn std:
     let manager = zbus::connection::Builder::address(address.as_str())?
         .serve_at(MANAGER_PATH, fake)?
         .serve_at(
-            common::UNIT_PATH,
+            UNIT_PATH,
             FakeUnit {
                 needs_reload: Arc::clone(&needs_reload),
             },
@@ -138,7 +235,7 @@ async fn stale_loaded_unit_is_rejected_before_start() -> Result<(), Box<dyn std:
     Ok(())
 }
 
-async fn wait_for_call(state: &common::FakeState, expected: &str) {
+async fn wait_for_call(state: &FakeState, expected: &str) {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
     while tokio::time::Instant::now() < deadline {
         if state

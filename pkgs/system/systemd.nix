@@ -188,68 +188,23 @@
   );
 in
   mkDerivation {
-    platformSupport = {
-      build = [
-        {
-          abi = ["gnu"];
-          os = ["linux"];
-        }
-      ];
-      host = [
-        {
-          abi = ["gnu"];
-          cpu = ["x86_64" "aarch64"];
-          os = ["linux"];
-        }
-      ];
-      target = [];
-      role = "public-package";
-    };
+    platformSupport = lib.packagePlatform.presets.linuxPublic;
     pname = "systemd";
-    smokeTest = lib.qualification.commandProbe {
-      "primary" = {
-        "artifacts" = [];
-        "expected" = "systemd-escape emits the canonical escaped path.";
-        "files" = {};
-        "input" = "An absolute filesystem path.";
-        "operation" = "Escape the path as a systemd unit-name component.";
-        "steps" = [
-          {
-            "argv" = [
-              "@out@/bin/systemd-escape"
-              "--path"
-              "/var/lib/aos"
-            ];
-            "exit_code" = 0;
-            "stderr" = {
-              "exact" = "";
-            };
-            "stdout" = {
-              "exact" = "var-lib-aos\n";
-            };
-          }
-        ];
+    smokeTest = lib.qualification.singleCommandProbe {
+      primary = {
+        input = "An absolute filesystem path.";
+        operation = "Escape the path as a systemd unit-name component.";
+        expected = "systemd-escape emits the canonical escaped path.";
+        argv = ["@out@/bin/systemd-escape" "--path" "/var/lib/aos"];
+        stdout = "var-lib-aos\n";
+        stderr = "";
       };
-      "badInput" = {
-        "artifacts" = [];
-        "expected" = "systemd-escape rejects the relative path.";
-        "files" = {};
-        "input" = "A relative path, which is outside --path's accepted input domain.";
-        "operation" = "Attempt to escape the relative value as an absolute path.";
-        "steps" = [
-          {
-            "argv" = [
-              "@out@/bin/systemd-escape"
-              "--path"
-              "relative/path"
-            ];
-            "exit_code" = 1;
-            "observes_rejection" = true;
-            "stdout" = {
-              "exact" = "";
-            };
-          }
-        ];
+      badInput = {
+        input = "A relative path, which is outside --path's accepted input domain.";
+        operation = "Attempt to escape the relative value as an absolute path.";
+        expected = "systemd-escape rejects the relative path.";
+        argv = ["@out@/bin/systemd-escape" "--path" "relative/path"];
+        stdout = "";
       };
     };
 

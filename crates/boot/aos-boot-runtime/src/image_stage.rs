@@ -28,6 +28,9 @@ use aos_nix::executable::validate_store_executable;
 #[path = "image_stage/copy_up.rs"]
 mod copy_up;
 
+#[path = "image_stage/verity.rs"]
+mod verity;
+
 #[derive(Deserialize, Eq, PartialEq)]
 #[serde(rename_all = "kebab-case")]
 enum StageAction {
@@ -248,30 +251,27 @@ fn stage(request: &Request, tools: &Tools) -> Result<Value> {
         .context("verity offset overflow")?;
     let root_size = integer(root, "filesystem_size_bytes")?;
     let hash_size = integer(root, "verity_size_bytes")?;
-    let root_path = scratch.path().join("root.img");
-    let hash_path = scratch.path().join("root.verity");
-    extract_range(
+    verify_range(
         &raw_path,
-        &root_path,
         root_offset,
         root_size,
         integer(layout, "root_sectors")?,
+        string(root, "filesystem_sha256")?,
     )?;
-    extract_range(
+    verify_range(
         &raw_path,
-        &hash_path,
         hash_offset,
         hash_size,
         integer(layout, "hash_sectors")?,
+        string(root, "verity_sha256")?,
     )?;
-    verify_path(&root_path, root_size, string(root, "filesystem_sha256")?)?;
-    verify_path(&hash_path, hash_size, string(root, "verity_sha256")?)?;
-    successful(
-        Command::new(&tools.veritysetup)
-            .arg("verify")
-            .arg(&root_path)
-            .arg(&hash_path)
-            .arg(string(root, "root_hash")?),
+    verity::verify_verity_ranges(
+        &raw_path,
+        root_offset,
+        root_size,
+        hash_offset,
+        hash_size,
+        string(root, "root_hash")?,
     )?;
 
     let artifacts = if request.artifacts.join("artifacts").is_dir() {
@@ -341,7 +341,7 @@ fn stage(request: &Request, tools: &Tools) -> Result<Value> {
     validate_block_capacity(destination, root_size)?;
     validate_block_capacity(hash_destination, hash_size)?;
     validate_esp_mount(&devices.esp)?;
-    validate_candidate_root(&root_path, request, tools, scratch.path())?;
+    validate_candidate_root(&raw_path, root_offset, root_size, request, tools, scratch.path())?;
     if request.action == StageAction::Preflight {
         return Ok(json!({
             "schema":"aos.image-candidate-stage-preflight",
@@ -385,14 +385,16 @@ fn stage(request: &Request, tools: &Tools) -> Result<Value> {
         .context("publishing retained initrd store capsule")
     })?;
     copy_up::persist(&tools.nix_store, request)?;
-    write_block(
-        &root_path,
+    write_block_range(
+        &raw_path,
+        root_offset,
         destination,
         root_size,
         string(root, "filesystem_sha256")?,
     )?;
-    write_block(
-        &hash_path,
+    write_block_range(
+        &raw_path,
+        hash_offset,
         hash_destination,
         hash_size,
         string(root, "verity_sha256")?,
@@ -521,17 +523,20 @@ fn slot_occupied(generations: &[Value], target: &str) -> Result<bool> {
 }
 
 fn validate_candidate_root(
-    root: &Path,
+    raw_image: &Path,
+    offset: u64,
+    size: u64,
     request: &Request,
     tools: &Tools,
     scratch: &Path,
 ) -> Result<()> {
     let mounted = scratch.join("root");
     fs::create_dir(&mounted)?;
+    let options = format!("loop,ro,nodev,nosuid,noexec,offset={offset},sizelimit={size}");
     successful(
         Command::new(&tools.mount)
-            .args(["-t", "erofs", "-o", "loop,ro,nodev,nosuid,noexec"])
-            .arg(root)
+            .args(["-t", "erofs", "-o", &options])
+            .arg(raw_image)
             .arg(&mounted),
     )?;
     let validation = validate_candidate_metadata(&mounted, &request.candidate);
@@ -606,12 +611,12 @@ fn validate_esp_mount(esp: &Path) -> Result<()> {
     Ok(())
 }
 
-fn extract_range(
+fn verify_range(
     source: &Path,
-    destination: &Path,
     offset: u64,
     size: u64,
     sectors: u64,
+    digest: &str,
 ) -> Result<()> {
     ensure!(
         size > 0
@@ -621,23 +626,28 @@ fn extract_range(
                     .context("partition size overflow")?,
         "component exceeds partition extent"
     );
-    let mut input = File::open(source)?;
+    let mut input = OpenOptions::new()
+        .read(true)
+        .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
+        .open(source)?;
+    let metadata = input.metadata()?;
+    ensure!(
+        metadata.is_file(),
+        "logical disk is not a regular file: {}",
+        source.display()
+    );
     ensure!(
         offset
             .checked_add(size)
-            .is_some_and(|end| end <= input.metadata().map(|m| m.len()).unwrap_or(0)),
+            .is_some_and(|end| end <= metadata.len()),
         "component is outside logical disk"
     );
     input.seek(SeekFrom::Start(offset))?;
-    let mut output = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(destination)?;
     ensure!(
-        io::copy(&mut input.take(size), &mut output)? == size,
-        "short component extraction"
+        digest_reader(&mut input.take(size))? == digest_hex(digest)?,
+        "logical disk component digest differs: {}",
+        source.display()
     );
-    output.sync_all()?;
     Ok(())
 }
 
@@ -657,7 +667,13 @@ fn validate_block_capacity(destination: &Path, size: u64) -> Result<()> {
     Ok(())
 }
 
-fn write_block(source: &Path, destination: &Path, size: u64, digest: &str) -> Result<()> {
+fn write_block_range(
+    source: &Path,
+    offset: u64,
+    destination: &Path,
+    size: u64,
+    digest: &str,
+) -> Result<()> {
     let mut output = OpenOptions::new()
         .write(true)
         .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
@@ -672,14 +688,16 @@ fn write_block(source: &Path, destination: &Path, size: u64, digest: &str) -> Re
         "destination partition is smaller than candidate"
     );
     output.seek(SeekFrom::Start(0))?;
+    let mut input = File::open(source)?;
+    input.seek(SeekFrom::Start(offset))?;
     ensure!(
-        io::copy(&mut File::open(source)?.take(size), &mut output)? == size,
+        io::copy(&mut input.take(size), &mut output)? == size,
         "short inactive slot write"
     );
     output.sync_all()?;
-    let input = File::open(destination)?;
+    let readback = File::open(destination)?;
     ensure!(
-        digest_reader(&mut input.take(size))? == digest_hex(digest)?,
+        digest_reader(&mut readback.take(size))? == digest_hex(digest)?,
         "inactive slot read-back differs"
     );
     Ok(())
@@ -1050,23 +1068,22 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let input = temp.path().join("raw");
         fs::write(&input, b"abcdefghijkl").unwrap();
-        let output = temp.path().join("component");
-        extract_range(&input, &output, 3, 4, 1).unwrap();
-        verify_path(&output, 4, &hex::encode(Sha256::digest(b"defg"))).unwrap();
-        verify_path(
-            &output,
-            4,
-            &format!("sha256:{}", hex::encode(Sha256::digest(b"defg"))),
-        )
-        .unwrap();
-        let error = verify_path(&output, 3, &hex::encode(Sha256::digest(b"defg")))
+        let expected_digest = hex::encode(Sha256::digest(b"defg"));
+
+        verify_range(&input, 3, 4, 1, &expected_digest).unwrap();
+        verify_range(&input, 3, 4, 1, &format!("sha256:{expected_digest}")).unwrap();
+        assert!(verify_range(&input, 3, 3, 1, &expected_digest).is_err());
+        assert!(verify_range(&input, 11, 4, 1, &expected_digest).is_err());
+        assert!(verify_range(&input, 0, 4, 0, &expected_digest).is_err());
+
+        let component = temp.path().join("component");
+        fs::write(&component, b"defg").unwrap();
+        let error = verify_path(&component, 3, &expected_digest)
             .unwrap_err()
             .to_string();
-        assert!(error.contains(&output.display().to_string()));
+        assert!(error.contains(&component.display().to_string()));
         assert!(error.contains("expected 3 bytes"));
         assert!(error.contains("found 4"));
-        assert!(extract_range(&input, &temp.path().join("outside"), 11, 4, 1).is_err());
-        assert!(extract_range(&input, &temp.path().join("oversize"), 0, 4, 0).is_err());
     }
 
     #[test]

@@ -200,6 +200,28 @@ impl RpcService {
         path: &str,
         range_header: Option<&str>,
     ) -> Result<Option<axum::response::Response>, RpcError> {
+        self.cache_serve_with_cache_policy(auth, cache, path, range_header, true)
+            .await
+    }
+
+    /// Serves one binary-cache object with an explicit route-level shared
+    /// cacheability decision.
+    ///
+    /// A response is shared-cacheable only when the route posture is anonymous
+    /// with no ingress assertion (`route_allows_shared_cache == true`), the
+    /// surface is public, and the request carried no Hub credential.
+    ///
+    /// # Errors
+    ///
+    /// Same as [`Self::cache_serve`].
+    pub(crate) async fn cache_serve_with_cache_policy(
+        &self,
+        auth: ReadAuthorization<'_>,
+        cache: &aos_hub_db::db::BinaryCache,
+        path: &str,
+        range_header: Option<&str>,
+        route_allows_shared_cache: bool,
+    ) -> Result<Option<axum::response::Response>, RpcError> {
         use axum::http::header;
         // As for registries, discard the route's potentially stale snapshot.
         // Soft/hard deletion must win before generated responses or topology
@@ -211,7 +233,8 @@ impl RpcService {
             .map_err(RpcError::internal)?
             .ok_or_else(|| RpcError::not_found("cache"))?;
         self.require_cache_stream_read(auth, &cache).await?;
-        let cacheable = cache.visibility == "public"
+        let cacheable = route_allows_shared_cache
+            && cache.visibility == "public"
             && matches!(auth, ReadAuthorization::AuthorizationHeader(None));
 
         // `nix-cache-info` is hub-generated — small, never streamed or presigned.

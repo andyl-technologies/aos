@@ -8,6 +8,7 @@ description = "Runtime-neutral Hub application services, authorization, and tran
 [dependencies]
 serde_urlencoded.workspace = true
 aos-core.workspace = true
+aos-assessment = { workspace = true }
 aos-hub-model = { workspace = true }
 aos-hub-db = { workspace = true }
 zeroize = { workspace = true }
@@ -34,6 +35,8 @@ ed25519-dalek = { workspace = true }
 # `future::join*` instead of serially, so the Worker pays one SQL round-trip wave
 # rather than one per query. Pure and wasm-clean (the Worker already links it).
 futures-util = { workspace = true }
+# Cancellation-safe wakeups for portable, tenant-aware publication admission.
+futures-channel = "0.3"
 hex = { workspace = true }
 hmac = { workspace = true }
 humantime = { workspace = true }

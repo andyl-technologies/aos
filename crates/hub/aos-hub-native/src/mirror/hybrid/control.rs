@@ -22,6 +22,7 @@ pub(super) async fn plan(
         return Ok(StorageWorkPlan {
             version: 1,
             plan_id: uuid::Uuid::new_v4().simple().to_string(),
+            operation_id: None,
             deployment_id: work.deployment_id().into(),
             issued_at: now,
             expires_at: now

@@ -323,11 +323,17 @@ def direct_visibility_rendezvous(worker, tools, cursor, expected_source, timings
             return {"version": 1, "event": event,
                 "capturedChunkSha256": hashlib.sha256(body).hexdigest(), "cursor": dict(cursor),
                 "scope": "actual A Visibility enqueue before B exists; no phase or permission hold"}
+        if (event["scope"] == "native_control" and event["kind"] == "control_request"
+                and event["control"]["step"] in {"inline_authorize", "inline_commit"}):
+            return {"version": 1, "event": event,
+                "capturedChunkSha256": hashlib.sha256(body).hexdigest(), "cursor": dict(cursor),
+                "scope": "actual A inline Visibility control before B exists; no phase or permission hold"}
     return None
 
 
 def run_direct_concurrent_publications(client, worker, tools, sources, registries,
-                                       before_worker, expected_source, corpus_a):
+                                       before_worker, expected_source, corpus_a,
+                                       *, logged_in=False):
     """Start B from A's genuine Visibility event and retain every invocation."""
     processes, completed, originals, invocations = {}, {}, {}, []
     pages, page_intervals, failed_probes = [], [], []
@@ -335,8 +341,9 @@ def run_direct_concurrent_publications(client, worker, tools, sources, registrie
         "terminalCountersUnavailable": []}
     cursor = {**before_worker, "offset": before_worker["byteSize"]}
     stage_timings = {}
-    for signed in sources.values():
-        login_direct_publisher(client, tools, signed)
+    if not logged_in:
+        for signed in sources.values():
+            login_direct_publisher(client, tools, signed)
 
     def start(label, attempt):
         process = start_direct_publication(client, tools, registries[label]["registry"]["slug"],
@@ -377,7 +384,7 @@ def run_direct_concurrent_publications(client, worker, tools, sources, registrie
                     sparse["changedSource"] = probe_direct_changed_source(
                         client, tools, process, sources["a"], source, None)
                     start("a", process["attempt"] + 1)
-        if "b" not in processes:
+        if "b" not in processes and sparse["interruption"] is not None:
             rendezvous = direct_visibility_rendezvous(
                 worker, tools, cursor, expected_source, stage_timings)
             if rendezvous is not None:
@@ -419,13 +426,18 @@ def run_direct_concurrent_publications(client, worker, tools, sources, registrie
             raise RuntimeError("A completed without an observed Visibility rendezvous; no overlap fabricated")
         if len(completed) == 2:
             break
-        started = time.time_ns()
-        sample = direct_page_samples(client, tools, 1)
-        page_intervals.append({"startedUnixNs": str(started), "finishedUnixNs": str(time.time_ns()),
-            "pendingPublicationLabels": sorted(set(processes) - set(completed)), "probes": sample["probes"]})
-        failed_probes.extend(probe["exitCode"] for probe in sample["probes"] if probe["exitCode"] != 0)
-        pages.append(sample["samples"])
-        time.sleep(0.2)
+        if sparse["interruption"] is not None and len(page_intervals) < 200:
+            started = time.time_ns()
+            probe_ip = "192.0.2.11" if len(page_intervals) % 2 == 0 else "192.0.2.12"
+            sample = direct_page_samples(client, tools, 1, client_ip=probe_ip)
+            finished = time.time_ns()
+            pending = sorted(set(processes) - set(completed))
+            for probe in sample["probes"]:
+                page_intervals.append({"startedUnixNs": str(started), "finishedUnixNs": str(finished),
+                    "pendingPublicationLabels": pending, "probes": [probe]})
+            failed_probes.extend(probe["exitCode"] for probe in sample["probes"] if probe["exitCode"] != 0)
+            pages.append(sample["samples"])
+        time.sleep(0.15 if sparse["interruption"] is not None else 0.02)
     observation = {"version": 1, "invocations": invocations, "pageSamples": "".join(pages),
         "pageIntervals": page_intervals, "failedPageProbeExitCodes": failed_probes,
         "pacing": "none", "sparseRecovery": sparse,

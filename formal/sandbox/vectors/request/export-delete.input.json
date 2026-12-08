@@ -1,0 +1,6 @@
+{
+  "version": 1,
+  "do": "export-delete",
+  "sandbox": 1,
+  "name": "out"
+}

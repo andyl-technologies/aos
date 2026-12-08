@@ -18,6 +18,10 @@ use aos_hub_model::auth::jwt::Claims;
 /// not consume the same foreground deadline before their validation starts.
 pub const MAX_AUTHORITY_ITEM_CONCURRENCY: usize = 8;
 
+mod inline;
+
+pub use inline::DirectInlineKeys;
+
 /// Retained logical service whose configured authority owns current dependencies.
 pub struct DirectUploadService {
     db: Arc<Database>,
@@ -234,7 +238,7 @@ impl DirectUploadService {
                                             .await?
                                     };
                                     if record.state == DirectSessionState::Committed {
-                                        return Ok((record, Vec::new()));
+                                        return Ok((record, None));
                                     }
                                     ensure!(
                                         record.abort_intent.is_none(),
@@ -326,13 +330,15 @@ impl DirectUploadService {
                                                 "direct settled original source changed"
                                             );
                                         }
-                                        let permissions = authority
-                                            .baseline_permissions(
+                                        // Retention waits for the whole request,
+                                        // so its originals share one transaction.
+                                        let preparation = authority
+                                            .prepare_baselines(
                                                 claims, context, &record, &baselines, &witnesses,
                                                 &settled, now,
                                             )
                                             .await?;
-                                        return Ok((record, permissions));
+                                        return Ok((record, Some(preparation)));
                                     }
                                 }
                                 DirectLogicalAction::Abort => {
@@ -367,7 +373,7 @@ impl DirectUploadService {
                                 }
                                 DirectLogicalAction::Status => {}
                             }
-                            Ok((record, Vec::new()))
+                            Ok((record, None))
                         }
                         .await;
                         (session, result, observation)
@@ -377,6 +383,7 @@ impl DirectUploadService {
                     .buffered(MAX_AUTHORITY_ITEM_CONCURRENCY)
                     .collect::<Vec<_>>()
                     .await;
+                let results = retain_prepared_baselines(authority.as_ref(), context, results).await;
                 for (session, result, observation) in results {
                     match result {
                         Ok((record, permissions)) => {
@@ -752,6 +759,63 @@ enum FinalCommit {
         guards: Vec<DirectFinalGuardRecord>,
         statements: Vec<aos_hub_db::backend::CheckedStatement>,
     },
+}
+
+/// One Authorize item before its prepared baselines, if any, are retained.
+type PreparedAuthorization = Result<(
+    DirectUploadSessionRecord,
+    Option<DirectBaselinePreparation>,
+)>;
+
+/// One Authorize item with the permissions it may return.
+type Authorization = Result<(
+    DirectUploadSessionRecord,
+    Vec<DirectDestinationBaselinePermission>,
+)>;
+
+/// Retains every prepared Promote baseline of one request together.
+///
+/// Items validate and look up their receipts concurrently first; retention
+/// then runs once for the request, so originals of one publication share a
+/// transaction, its dependency locks and its pointer barrier. A refused item
+/// keeps its own error without refusing its neighbors. Items without a
+/// preparation pass through unchanged. Results keep their input order.
+async fn retain_prepared_baselines<S, O>(
+    authority: &dyn DirectUploadAuthority,
+    context: &DirectRequestContext,
+    results: Vec<(S, PreparedAuthorization, O)>,
+) -> Vec<(S, Authorization, O)> {
+    let outcomes = {
+        let items: Vec<_> = results
+            .iter()
+            .filter_map(|(_, result, _)| match result {
+                Ok((record, Some(preparation))) => Some((record, preparation)),
+                _ => None,
+            })
+            .collect();
+        if items.is_empty() {
+            Vec::new()
+        } else {
+            authority.retain_baselines(context, &items).await
+        }
+    };
+
+    let mut outcomes = outcomes.into_iter();
+    results
+        .into_iter()
+        .map(|(session, result, observation)| {
+            let result = match result {
+                Ok((record, Some(preparation))) => match outcomes.next() {
+                    Some(Ok(())) => Ok((record, preparation.permissions)),
+                    Some(Err(error)) => Err(error),
+                    None => Err(anyhow::anyhow!("direct baseline SQL outcome absent")),
+                },
+                Ok((record, None)) => Ok((record, Vec::new())),
+                Err(error) => Err(error),
+            };
+            (session, result, observation)
+        })
+        .collect()
 }
 
 fn append_record(

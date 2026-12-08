@@ -9,7 +9,6 @@
   shmemGate = builtins.readFile ../../crates/crucible/crucible-qemu-shmem/tests/gate_layer1_injection.rs;
   defaultChecks = builtins.readFile ./default.nix;
 
-
   inherit (import ./_lib.nix {inherit lib;}) hasInfix failuresFor forbiddenFor;
 
   failures =

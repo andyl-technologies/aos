@@ -11,6 +11,7 @@ pub use authentication::DirectProvisioningAuthentication;
 
 #[cfg(unix)]
 mod coordinator;
+mod inline;
 #[cfg(unix)]
 mod local;
 #[cfg(unix)]
@@ -31,7 +32,10 @@ mod options;
 #[cfg(unix)]
 mod refresh;
 #[cfg(unix)]
-pub use coordinator::{DirectStageFile, DirectUploadCoordinator, checkpoint_namespace};
+pub use coordinator::{
+    DirectInlineFile, DirectInlineOutcome, DirectStageFile, DirectUploadCoordinator,
+    checkpoint_namespace,
+};
 #[cfg(unix)]
 pub use local::DirectStagePath;
 #[cfg(unix)]
@@ -267,11 +271,24 @@ impl DirectHubControl {
         request: &T,
         maximum_reply: usize,
     ) -> Result<Vec<u8>, DirectClientError> {
-        if maximum_reply == 0 || maximum_reply > 64 * 1024 * 1024 {
-            return Err(DirectClientError::Invalid);
-        }
         let body = encode_direct_control(request).map_err(|_| DirectClientError::Invalid)?;
         if body.len() > self.maximum_control_bytes {
+            return Err(DirectClientError::Invalid);
+        }
+        self.post_encoded(path, body, maximum_reply).await
+    }
+
+    /// Sends an already bounded control body and returns the bounded reply.
+    ///
+    /// Callers own the request bound: ordinary controls use the advertised
+    /// control limit, inline batches the separate inline control limit.
+    async fn post_encoded(
+        &self,
+        path: &str,
+        body: Vec<u8>,
+        maximum_reply: usize,
+    ) -> Result<Vec<u8>, DirectClientError> {
+        if maximum_reply == 0 || maximum_reply > 64 * 1024 * 1024 {
             return Err(DirectClientError::Invalid);
         }
         let mut request = self
@@ -297,6 +314,7 @@ impl DirectHubControl {
             Some("AppendRegistryPublicationManifest") => Kind::ManifestAppend,
             Some("SealRegistryPublicationManifest") => Kind::ManifestSeal,
             Some("CommitRegistryPublication") => Kind::PublicationCommit,
+            Some(DIRECT_INLINE_METHOD) => Kind::Inline,
             _ => Kind::MetadataRead,
         };
         if matches!(kind, Kind::Complete) {

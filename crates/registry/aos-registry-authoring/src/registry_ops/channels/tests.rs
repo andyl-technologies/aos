@@ -3,9 +3,9 @@
 use super::{
     ensure_channel_advance_fix_forward, parse_partition_list, select_partitions_for_advance,
 };
-use crate::registry_ops::git::git;
+use crate::registry_ops::git::{commit_index_unsigned, rev_parse_oid, stage_paths};
 use crate::registry_ops::tags::sign_tag;
-use crate::registry_ops::test_support::write_seeded_signing_key;
+use crate::registry_ops::test_support::{init_test_sha256_repo, write_seeded_signing_key};
 use aos_registry_client::registry::channel::PartitionMap;
 use std::fs;
 use tempfile::TempDir;
@@ -52,26 +52,14 @@ fn channel_advance_rejects_selected_partition_decrement() {
 fn partition_signing_preserves_existing_tag_named_after_channel() {
     let tmp = TempDir::new().unwrap();
     let repo = tmp.path().join("repo");
-    git(
-        tmp.path(),
-        &[
-            "init",
-            "--object-format=sha256",
-            "--initial-branch=main",
-            repo.to_str().unwrap(),
-        ],
-    )
-    .unwrap();
-    git(&repo, &["config", "user.name", "AOS Registry"]).unwrap();
-    git(&repo, &["config", "user.email", "registry@example.com"]).unwrap();
-    git(&repo, &["config", "commit.gpgsign", "false"]).unwrap();
+    init_test_sha256_repo(&repo, "AOS Registry", "registry@example.com");
     fs::write(
         repo.join("registry.toml"),
         "[registry]\nname = \"aos-core\"\n",
     )
     .unwrap();
-    git(&repo, &["add", "."]).unwrap();
-    git(&repo, &["commit", "-m", "init"]).unwrap();
+    stage_paths(&repo, &["*"]).unwrap();
+    commit_index_unsigned(&repo, "init").unwrap();
     let key = write_seeded_signing_key(tmp.path(), "aos-core", [18u8; 32], "maintainer");
     let key_path = key.private_key.to_str().unwrap();
     sign_tag(&repo, "1.0.0", "HEAD", None, key_path, false).unwrap();
@@ -84,8 +72,8 @@ fn partition_signing_preserves_existing_tag_named_after_channel() {
         false,
     )
     .unwrap();
-    let maintenance_before = git(&repo, &["rev-parse", "refs/tags/stable"]).unwrap();
-    let release_before = git(&repo, &["rev-parse", "refs/tags/1.0.0"]).unwrap();
+    let maintenance_before = rev_parse_oid(&repo, "refs/tags/stable").unwrap();
+    let release_before = rev_parse_oid(&repo, "refs/tags/1.0.0").unwrap();
 
     super::write_channel_partition_tag(
         &repo,
@@ -97,7 +85,7 @@ fn partition_signing_preserves_existing_tag_named_after_channel() {
     .unwrap();
 
     assert_eq!(
-        git(&repo, &["rev-parse", "refs/tags/stable"]).unwrap(),
+        rev_parse_oid(&repo, "refs/tags/stable").unwrap(),
         maintenance_before
     );
     let payload = fs::read(repo.join(".git/channels/stable/0a")).unwrap();

@@ -596,6 +596,7 @@ fn direct_method(path: &str) -> Option<&str> {
         "ReportPartsBatch",
         "CompleteBatch",
         "Abort",
+        "PublishInlineBatch",
     ]
     .contains(&method)
     .then_some(method)

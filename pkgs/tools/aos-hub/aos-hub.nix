@@ -13,9 +13,11 @@
 ##! `aos.hub.v1` ConnectRPC stubs.
 {
   lib,
+  mkAosBazelPackage,
   mkAosCargoPackage,
   mkCargoArtifacts,
   mkCargoDummySource,
+  aosWorkspaceSliceFor,
   aosWorkspaceVendor,
   libssh2,
   openssl,
@@ -24,6 +26,7 @@
   protobuf,
   sqlite,
   zlib,
+  zstd,
   aos-hub-console-dist,
   service-management,
   aos-filesystem-provider,
@@ -31,6 +34,28 @@
   buildPackages,
 }: let
   version = "0.1.0";
+  platformSupport = lib.packagePlatform.presets.linuxAndDarwinToolchain;
+  smokeTest = lib.qualification.pythonScriptProbe {
+    primary = {
+      input = "The packaged aos-hub command-line interface.";
+      operation = "Request its offline help text.";
+      expected = "The command returns success and documents Usage.";
+      script = "import subprocess\nresult = subprocess.run([\"@out@/bin/aos-hub\",\"--help\"], capture_output=True, text=True)\nassert result.returncode == 0 and \"Usage\" in (result.stdout + result.stderr), (result.returncode, result.stdout, result.stderr)\nprint(\"aos-hub operation passed\")\n";
+      stdout = "aos-hub operation passed\n";
+    };
+    badInput = {
+      input = "A aos-hub invocation containing an unsupported command-line option.";
+      operation = "Parse the unknown option without starting a service or contacting a remote endpoint.";
+      expected = "The command rejects the unsupported option before performing its main operation.";
+      script = "import subprocess, sys\nresult = subprocess.run([\"@out@/bin/aos-hub\",\"--aos-invalid-option\"], capture_output=True, text=True)\nassert result.returncode != 0, (result.returncode, result.stdout, result.stderr)\nsys.stderr.write(\"aos-hub rejected invalid input\\n\")\nraise SystemExit(7)\n";
+      stderr = "aos-hub rejected invalid input\n";
+    };
+  };
+  meta = {
+    description = "aos-hub — multi-tenant AOS registry management hub";
+    homepage = "https://github.com/andyl/andyl-os";
+    license = "MIT";
+  };
   isDarwinCross = stdenv.isCross && stdenv.hostPlatform.isDarwin;
   buildPerl =
     if isDarwinCross
@@ -84,119 +109,50 @@
     cargoRoot = "crates";
     cargoFlags = "-p aos-hub-native --features postgres --bin aos-hub --bin aos-hub-egress --bin aos-hub-authority --bin aos-hub-authority-bootstrap --bin aos-hub-direct-review --bin aos-hub-provider-conformance --bin aos-hub-provider-readback";
     buildDeps = [buildPerl buildPkgConfig openssl sqlite buildProtobuf aos-hub-console-dist];
-    runtimeDeps = [openssl sqlite libssh2 zlib];
+    runtimeDeps = [openssl sqlite libssh2 zlib zstd];
   };
+  nativeSource =
+    (aosWorkspaceSliceFor {
+      cargoFlags = "-p aos-hub-native --features postgres";
+    })
+    .src;
 in
-  mkAosCargoPackage {
-    platformSupport = {
-      build = [
-        {
-          abi = ["gnu"];
-          os = ["linux"];
-        }
-      ];
-      host = [
-        {
-          abi = ["gnu"];
-          cpu = ["x86_64" "aarch64"];
-          os = ["linux"];
-        }
-        {
-          abi = ["darwin"];
-          cpu = ["x86_64" "aarch64"];
-          os = ["darwin"];
-        }
-      ];
-      target = [
-        {
-          abi = ["gnu"];
-          cpu = ["x86_64" "aarch64"];
-          os = ["linux"];
-        }
-        {
-          abi = ["darwin"];
-          cpu = ["x86_64" "aarch64"];
-          os = ["darwin"];
-        }
-      ];
-      role = "public-package";
-    };
-    pname = "aos-hub";
-    smokeTest = lib.qualification.commandProbe {
-      "primary" = {
-        "artifacts" = [];
-        "expected" = "The command returns success and documents Usage.";
-        "files" = {};
-        "input" = "The packaged aos-hub command-line interface.";
-        "operation" = "Request its offline help text.";
-        "steps" = [
-          {
-            "argv" = [
-              "@python@"
-              "-c"
-              "import subprocess\nresult = subprocess.run([\"@out@/bin/aos-hub\",\"--help\"], capture_output=True, text=True)\nassert result.returncode == 0 and \"Usage\" in (result.stdout + result.stderr), (result.returncode, result.stdout, result.stderr)\nprint(\"aos-hub operation passed\")\n"
-            ];
-            "exit_code" = 0;
-            "stderr" = {
-              "exact" = "";
-            };
-            "stdout" = {
-              "exact" = "aos-hub operation passed\n";
-            };
-          }
-        ];
+  if stdenv.hostPlatform.isLinux
+  then
+    mkAosBazelPackage {
+      pname = "aos-hub";
+      inherit version platformSupport smokeTest meta;
+      src = nativeSource;
+      packageLabel = "//crates/hub/aos-hub-native:postgres_package";
+      packageName = "aos-hub-native";
+      hubConsoleDist = aos-hub-console-dist;
+      runtimeDeps = [openssl sqlite libssh2 zlib zstd];
+      module = ./_aos-hub;
+      moduleDeps = [service-management aos-filesystem-provider];
+      passthru = {
+        cargoArtifactContract = cargoArtifactContract // {inherit cargoEnv;};
+        inherit cargoDeps cargoEnv;
+        evidenceSources = [nativeSource cargoDeps];
       };
-      "badInput" = {
-        "artifacts" = [];
-        "expected" = "The command rejects the unsupported option before performing its main operation.";
-        "files" = {};
-        "input" = "A aos-hub invocation containing an unsupported command-line option.";
-        "operation" = "Parse the unknown option without starting a service or contacting a remote endpoint.";
-        "steps" = [
-          {
-            "argv" = [
-              "@python@"
-              "-c"
-              "import subprocess, sys\nresult = subprocess.run([\"@out@/bin/aos-hub\",\"--aos-invalid-option\"], capture_output=True, text=True)\nassert result.returncode != 0, (result.returncode, result.stdout, result.stderr)\nsys.stderr.write(\"aos-hub rejected invalid input\\n\")\nraise SystemExit(7)\n"
-            ];
-            "exit_code" = 7;
-            "observes_rejection" = true;
-            "stderr" = {
-              "exact" = "aos-hub rejected invalid input\n";
-            };
-            "stdout" = {
-              "exact" = "";
-            };
-          }
-        ];
-      };
-    };
+    }
+  else
+    mkAosCargoPackage {
+      pname = "aos-hub";
+      inherit version platformSupport smokeTest meta;
 
-    inherit version;
+      # Build the control plane, fixed egress and retained authority operator tools.
+      # PostgreSQL is the strongly-consistent shared nonce store for replicated
+      # aos-hub-egress deployments. SQLite remains available for a singleton.
+      cargoFlags = "-p aos-hub-native --features postgres --bin aos-hub --bin aos-hub-egress --bin aos-hub-authority --bin aos-hub-authority-bootstrap --bin aos-hub-direct-review --bin aos-hub-provider-conformance --bin aos-hub-provider-readback";
 
-    # Build the control plane, fixed egress and retained authority operator tools.
-    # PostgreSQL is the strongly-consistent shared nonce store for replicated
-    # aos-hub-egress deployments. SQLite remains available for a singleton.
-    cargoFlags = "-p aos-hub-native --features postgres --bin aos-hub --bin aos-hub-egress --bin aos-hub-authority --bin aos-hub-authority-bootstrap --bin aos-hub-direct-review --bin aos-hub-provider-conformance --bin aos-hub-provider-readback";
+      inherit cargoDeps cargoArtifacts cargoEnv cargoArtifactContract;
+      cargoRoot = "crates";
 
-    inherit cargoDeps cargoArtifacts cargoEnv cargoArtifactContract;
-    cargoRoot = "crates";
+      buildDeps = [buildPerl buildPkgConfig openssl sqlite buildProtobuf];
+      # libgit2 still links zlib for compressed Git objects.
+      runtimeDeps = [openssl sqlite libssh2 zlib zstd];
 
-    buildDeps = [buildPerl buildPkgConfig openssl sqlite buildProtobuf];
-    # libgit2 still links zlib for compressed Git objects.
-    runtimeDeps = [openssl sqlite libssh2 zlib];
-
-    module = ./_aos-hub;
-    moduleDeps = [service-management aos-filesystem-provider];
-
-    # The workspace test suite is exercised by the `aos` package's
-    # `cargoTestFlags = "--workspace"`; this derivation only needs to compile
-    # and install the hub binary, so it skips the (redundant) test run.
-    doCheck = false;
-
-    meta = {
-      description = "aos-hub — multi-tenant AOS registry management hub";
-      homepage = "https://github.com/andyl/andyl-os";
-      license = "MIT";
-    };
-  }
+      module = ./_aos-hub;
+      moduleDeps = [service-management aos-filesystem-provider];
+      doCheck = false;
+    }

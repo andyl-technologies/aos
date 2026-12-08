@@ -12,7 +12,13 @@
 //! direct-guard/external-effect/v1/<operation> -> reserved external dispatch
 //! direct-guard/native/v1/<reservation>/<nonce>/receipt -> authenticated Native commit
 //! direct-guard/native/v1/<reservation>/<nonce>/body/<index> -> bounded body chunk
+//! direct-guard/inline-effect/v1/<operation> -> inline pointer write record
+//! direct-guard/inline-pending/v1 -> unresolved inline write fencing this key
 //! ```
+//!
+//! Inline Visibility pointers bypass the reservation: [`inline`] journals one
+//! conditional write per placement, and its pending marker fences staged
+//! reservations and legacy mutations until the write settles.
 
 mod state;
 
@@ -27,6 +33,9 @@ mod copy_parts;
 #[cfg(any(test, target_arch = "wasm32"))]
 pub(crate) mod copy_progress;
 
+#[cfg(any(test, target_arch = "wasm32"))]
+pub(crate) mod inline;
+
 #[cfg(target_arch = "wasm32")]
 mod effects;
 #[cfg(target_arch = "wasm32")]
@@ -37,6 +46,10 @@ mod runtime;
 mod transport;
 
 #[cfg(target_arch = "wasm32")]
+pub(crate) use inline::{
+    physical_fetch as inline_physical_fetch, publish as publish_inline, INLINE_TURN_PATH,
+};
+#[cfg(target_arch = "wasm32")]
 pub(crate) use lookup::{elapsed_millis, fetch, lookup_route_label, physical_lookup};
 #[cfg(target_arch = "wasm32")]
 pub(crate) use runtime::{
@@ -45,7 +58,7 @@ pub(crate) use runtime::{
 #[cfg(target_arch = "wasm32")]
 pub(crate) use transport::{
     acknowledge_native_commit, promote_external, promote_managed, read_publication,
-    reserve_baseline,
+    release_aborted_reservation, reserve_baseline,
 };
 
 #[cfg(test)]

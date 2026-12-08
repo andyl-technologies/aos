@@ -274,6 +274,9 @@ def browser_session_token(machine, origin, email, password, curl):
     return json.loads(response)["accessToken"]
 
 
+_PARITY_CORPUS_CHUNK_CACHE = {}
+
+
 def copy_signed_surface(client, destination, corpus_path, corpus_size, corpus_digest, source_root, tools):
     """Copy the frozen fixture in bounded agent messages and verify its hash."""
     coreutils = tools["coreutils"]
@@ -284,17 +287,63 @@ def copy_signed_surface(client, destination, corpus_path, corpus_size, corpus_di
     # well below the agent's 16 MiB request and response bounds.
     private = "# Private fixture input: command contents and output are not logged.\n"
     chunk_size = 1024 * 1024
-    for offset in range(0, corpus_size, chunk_size):
-        encoded = client.succeed(
-            private + f"{coreutils}/dd if={corpus_path} bs={chunk_size} skip={offset // chunk_size} count=1 status=none "
-            f"| {coreutils}/base64 -w0",
-            timeout=60,
-        ).strip()
-        assert len(base64.b64decode(encoded)) == min(chunk_size, corpus_size - offset)
+    python = tools.get("python")
+    if python:
+        # Compress the tar stream before transporting over the framed agent
+        # channel; the decompressed archive is verified against corpus_digest.
+        compressed_src = corpus_path + ".gz"
+        compressed_dst = archive + ".gz"
+        cache_key = (corpus_path, corpus_digest)
+        chunks = _PARITY_CORPUS_CHUNK_CACHE.get(cache_key)
+        if chunks is None:
+            compressed_size = int(client.succeed(
+                private + f"{shlex.quote(python)} -c " + shlex.quote(
+                    "import gzip, pathlib, shutil\n"
+                    f"src = pathlib.Path({corpus_path!r})\n"
+                    f"dst = pathlib.Path({compressed_src!r})\n"
+                    "if not dst.exists():\n"
+                    "    with src.open('rb') as fin, gzip.open(dst, 'wb', compresslevel=6) as fout:\n"
+                    "        shutil.copyfileobj(fin, fout)\n"
+                    "print(dst.stat().st_size)\n"
+                ),
+                timeout=60,
+            ).strip())
+            chunks = []
+            for offset in range(0, compressed_size, chunk_size):
+                encoded = client.succeed(
+                    private + f"{coreutils}/dd if={compressed_src} bs={chunk_size} skip={offset // chunk_size} count=1 status=none "
+                    f"| {coreutils}/base64 -w0",
+                    timeout=60,
+                ).strip()
+                assert len(base64.b64decode(encoded)) == min(chunk_size, compressed_size - offset)
+                chunks.append(encoded)
+            _PARITY_CORPUS_CHUNK_CACHE[cache_key] = chunks
+        destination.succeed(f": > {compressed_dst}")
+        for encoded in chunks:
+            destination.succeed(
+                private + f"printf '%s' {shlex.quote(encoded)} | {coreutils}/base64 -d >> {compressed_dst}",
+                timeout=60,
+            )
         destination.succeed(
-            private + f"printf '%s' {shlex.quote(encoded)} | {coreutils}/base64 -d >> {archive}",
+            private + f"{shlex.quote(python)} -c " + shlex.quote(
+                "import gzip, shutil\n"
+                f"with gzip.open({compressed_dst!r}, 'rb') as src, open({archive!r}, 'wb') as dst:\n"
+                "    shutil.copyfileobj(src, dst)\n"
+            ),
             timeout=60,
         )
+    else:
+        for offset in range(0, corpus_size, chunk_size):
+            encoded = client.succeed(
+                private + f"{coreutils}/dd if={corpus_path} bs={chunk_size} skip={offset // chunk_size} count=1 status=none "
+                f"| {coreutils}/base64 -w0",
+                timeout=60,
+            ).strip()
+            assert len(base64.b64decode(encoded)) == min(chunk_size, corpus_size - offset)
+            destination.succeed(
+                private + f"printf '%s' {shlex.quote(encoded)} | {coreutils}/base64 -d >> {archive}",
+                timeout=60,
+            )
     observed_digest = destination.succeed(f"{coreutils}/sha256sum {archive}").split()[0]
     assert observed_digest == corpus_digest, (observed_digest, corpus_digest)
     destination.succeed(f"{tools['tar']} -C {source_root} -xf {archive}", timeout=60)
@@ -309,16 +358,21 @@ def setup_and_publish_same_registry(
     def command(subcommand, mutation=""):
         return f"{tools['aos']} --json hub {subcommand} --hub {origin} --token {shlex.quote(token)} {mutation}"
 
-    def reviewed(label, subcommand):
+    def reviewed(label, action_path, plan_args, apply_args=""):
         planned = json.loads(machine.succeed(command(
-            subcommand, "--plan --idempotency-key " + shlex.quote(label + "-plan"),
+            f"{action_path} plan {plan_args}",
+            "--idempotency-key " + shlex.quote(label + "-plan"),
         ), timeout=180))["data"]["plan"]
         assert planned["effects"], planned
-        return json.loads(machine.succeed(command(
-            subcommand,
+        apply_flags = (
             f"--plan-id {shlex.quote(planned['plan_id'])} "
             f"--confirm-hash {shlex.quote(planned['confirmation_hash'])} "
-            f"--yes --idempotency-key {shlex.quote(label + '-apply')}",
+            f"--yes --idempotency-key {shlex.quote(label + '-apply')}"
+        )
+        if apply_args:
+            apply_flags = apply_flags + " " + apply_args
+        return json.loads(machine.succeed(command(
+            f"{action_path} apply", apply_flags,
         ), timeout=180))
 
     # Native provisions its filesystem binding at startup. A fresh Worker uses
@@ -326,31 +380,35 @@ def setup_and_publish_same_registry(
     if provision_worker_binding:
         reviewed(
             "parity-worker-storage",
-            "binding create --name default --stable-id instance-default "
+            "binding create",
+            "--name default --stable-id instance-default "
             "--kind deployment-r2 --bucket-binding REGISTRY_BUCKET",
         )
 
     org_slug, registry_name = registry_slug.split("/")
-    reviewed("parity-org", "org create --slug " + shlex.quote(org_slug) + " --display-name 'Hybrid fleet'")
+    reviewed("parity-org", "org create", "--slug " + shlex.quote(org_slug) + " --display-name 'Hybrid fleet'")
     org = json.loads(machine.succeed(command("org show " + shlex.quote(org_slug))))["data"]["organization"]
-    reviewed("parity-binding", "binding grant instance:default --consumer-scope " + shlex.quote(org["stable_id"]))
-    reviewed("parity-network", "network-policy grant instance:public --consumer-scope " + shlex.quote(org["stable_id"]))
+    reviewed("parity-binding", "binding grant", "instance:default --consumer-scope " + shlex.quote(org["stable_id"]))
+    reviewed("parity-network", "network-policy grant", "instance:public --consumer-scope " + shlex.quote(org["stable_id"]))
     visibility = "public" if include_container else "private"
-    reviewed("parity-registry", "registry create --org " + shlex.quote(org_slug)
+    reviewed("parity-registry", "registry create", "--org " + shlex.quote(org_slug)
         + " --name " + shlex.quote(registry_name) + " --visibility " + visibility + " --trust-key " + shlex.quote(trust_key))
     reviewed(
         "parity-placement",
-        "placement add " + shlex.quote("registry:" + registry_slug) + " primary --binding instance-default "
+        "placement add",
+        shlex.quote("registry:" + registry_slug) + " primary --binding instance-default "
         "--prefix " + shlex.quote("registries/" + registry_slug.replace("/", "-"))
         + " --kind complete --desired-state active --read enabled",
     )
     placement = json.loads(machine.succeed(command("placement show " + shlex.quote("registry:" + registry_slug) + " primary")))["data"]["placement"]
     reviewed(
-        "parity-scan", "placement scan " + shlex.quote("registry:" + registry_slug) + " primary --wait --timeout 2m "
-        "--if-version " + shlex.quote(placement["resource_version"]),
+        "parity-scan",
+        "placement scan",
+        shlex.quote("registry:" + registry_slug) + " primary --if-version " + shlex.quote(placement["resource_version"]),
+        apply_args="--wait --timeout 2m",
     )
     placement = json.loads(machine.succeed(command("placement show " + shlex.quote("registry:" + registry_slug) + " primary")))["data"]["placement"]
-    reviewed("parity-promote", "placement promote " + shlex.quote("registry:" + registry_slug) + " primary --if-version " + shlex.quote(placement["resource_version"]))
+    reviewed("parity-promote", "placement promote", shlex.quote("registry:" + registry_slug) + " primary --if-version " + shlex.quote(placement["resource_version"]))
 
     token = refresh_token()
     if include_container:
@@ -402,7 +460,7 @@ def configure_oci_parity_route(
 
     hostname = urllib.parse.urlsplit(origin).hostname
     assert hostname, origin
-    reviewed("parity-oci-domain", "domain add " + shlex.quote(hostname) + " --org fleet")
+    reviewed("parity-oci-domain", "domain add", shlex.quote(hostname) + " --org fleet")
     reviewed_control(
         "parity-oci-controller", "org service-account create plan fleet parity-controller",
         "org service-account create apply",
@@ -437,7 +495,9 @@ def configure_oci_parity_route(
     listener_provider = "hub-worker" if worker_ingress else "hub-native"
     listener_resource = "parity-runner" if worker_ingress else "aos-hub.service"
     reviewed(
-        "parity-oci-endpoint", "endpoint add " + shlex.quote(origin) +
+        "parity-oci-endpoint",
+        "endpoint add",
+        shlex.quote(origin) +
         " --stable-id parity-oci --org fleet --network-policy instance:public@1 "
         f"--ingress {ingress} --listener-provider {listener_provider} "
         f"--listener-resource-id {listener_resource} "
@@ -467,14 +527,16 @@ def configure_oci_parity_route(
         timeout=60,
     )
     reviewed(
-        "parity-oci-route", f"route add registry:fleet/containers --stable-id parity-oci-route "
+        "parity-oci-route",
+        "route add",
+        f"registry:fleet/containers --stable-id parity-oci-route "
         f"--endpoint parity-oci@{generation} --base-path / --mode hub-proxy "
         "--placement primary --serves oci --access public",
     )
     route = next(row for row in json.loads(machine.succeed(command(
         "route list registry:fleet/containers",
     )))["data"]["routes"] if row["stable_id"] == "parity-oci-route")
-    reviewed("parity-oci-route-enable", "route enable parity-oci-route --if-version " + shlex.quote(route["resource_version"]))
+    reviewed("parity-oci-route-enable", "route enable", "parity-oci-route --if-version " + shlex.quote(route["resource_version"]))
     machine.wait_until_succeeds(f"{tools['curl']} -fsS {origin}/v2/", timeout=180)
 
 

@@ -42,7 +42,7 @@ impl RuntimeControl for ImportControl<'_> {
 /// # Errors
 /// Returns an error for invalid input files, an unpinned executable, cancellation,
 /// exhausted time/output budgets, failed store import, or a malformed result.
-pub(crate) fn add_fixed_input_to_store(
+pub fn add_fixed_input_to_store(
     path: &Path,
     timeout_ms: u64,
     cancellation: &CancellationToken,
@@ -80,7 +80,7 @@ pub(super) fn add_fixed_eval_host_source(
 ///
 /// # Errors
 /// Returns an error for an invalid bundle, a preexisting source tree, or I/O.
-pub(crate) fn materialize_authorized_host_source(payload: &str, root: &Path) -> Result<()> {
+pub fn materialize_authorized_host_source(payload: &str, root: &Path) -> Result<()> {
     if let Some(bundle) = aos_platform_metadata::bundle::parse(payload.as_bytes())? {
         bundle.materialize(&root.join(aos_platform_metadata::bundle::SOURCE_DIR))?;
         bundle.verify_tree(&root.join(aos_platform_metadata::bundle::SOURCE_DIR))?;

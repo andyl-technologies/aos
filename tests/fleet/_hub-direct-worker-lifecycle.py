@@ -163,6 +163,8 @@ def direct_namespace_readback(worker, python, process, *, socket_file="/var/lib/
                 if len(body) > selected['maximum']:
                     raise ValueError('namespace readback exceeds bound')
         actual = json.loads(body)
+        if actual.get('status') == 'refused' or 'runnerPid' not in actual:
+            raise ValueError('namespace readback refused by runner: ' + str(actual))
         after = (directory / 'stat').read_text().rpartition(') ')[2].split()[19]
         if (before != after or actual['runnerPid'] != selected['pid']
                 or actual['runnerStartTicks'] != before

@@ -7068,253 +7068,8 @@ impl Database {
             bail!("persisted cache GC plan digests do not match their relational manifest");
         }
 
-        let mut statements = vec![
-            Statement::new(
-                format!(
-                    "INSERT INTO cache_gc_apply_claims
-                 (cache_id, plan_id, claim_id, expected_epoch,
-                  manifest_digest, actor_scope_digest, confirmation_hash,
-                  claimed_at)
-                 SELECT plan.cache_id, plan.plan_id, ?2, plan.expected_epoch,
-                        plan.manifest_digest, plan.actor_scope_digest,
-                        plan.confirmation_hash, ?5
-                 FROM cache_gc_plans plan
-                 JOIN cache_gc_generations generation
-                   ON generation.generation_id = plan.generation_id
-                  AND generation.cache_id = plan.cache_id
-                 JOIN cache_gc_state state ON state.cache_id = plan.cache_id
-                 JOIN cache_gc_heads head ON head.cache_id = state.cache_id
-                 JOIN cache_gc_policies policy ON policy.cache_id = plan.cache_id
-                 WHERE plan.plan_id = ?1 AND plan.cache_id = ?7 AND plan.applied_at IS NULL
-                   AND plan.expires_at > ?5 AND plan.actor_scope_digest = ?3
-                   AND plan.confirmation_hash = ?4
-                   AND generation.state = 'complete'
-                   AND generation.coverage_error_count = 0
-                   AND head.current_mark_generation_id = generation.generation_id
-                   AND state.destructive_enabled = 1
-                   AND NOT EXISTS (
-                     SELECT 1 FROM surface_placement_effective placement
-                     LEFT JOIN bindings binding
-                       ON binding.id = placement.binding_id
-                     LEFT JOIN binding_write_revisions revision
-                       ON revision.binding_id = placement.binding_id
-                      AND revision.revision = placement.authority_observed_binding_write_revision
-                     LEFT JOIN binding_write_state write_state
-                       ON write_state.binding_id = placement.binding_id
-                     LEFT JOIN oci_conditional_delete_capabilities capability
-                       ON capability.binding_id = placement.binding_id
-                      AND capability.binding_write_revision =
-                        write_state.current_write_revision
-                     WHERE placement.cache_id = plan.cache_id
-                       AND (COALESCE(binding.kind, '') = 'r2'
-                         OR (COALESCE(binding.kind, '') <> 'deployment_r2'
-                           AND (placement.requires_conditional_writes <> 1
-                             OR COALESCE(revision.conditional_writes_supported, 0) <> 1))
-                         OR (binding.kind = 'deployment_r2'
-                           AND (COALESCE(capability.state, '') <> 'valid'
-                             OR capability.binding_resource_version <>
-                               binding.resource_version
-                             OR capability.observed_at < ?6))))
-                   AND state.epoch = plan.expected_epoch
-                   AND state.epoch = generation.expected_epoch
-                   AND state.root_generation = generation.root_generation
-                   AND state.object_graph_generation = generation.object_graph_generation
-                   AND state.inventory_generation >= generation.inventory_generation
-                   AND state.topology_generation = generation.topology_version
-                   AND policy.resource_version = generation.gc_policy_version
-                   AND NOT EXISTS ({staged_roots}
-                     SELECT 1 FROM retained
-                     JOIN cache_gc_plan_objects staged_candidate
-                       ON staged_candidate.cache_object_id = retained.cache_object_id
-                     WHERE staged_candidate.cache_id = plan.cache_id
-                       AND staged_candidate.plan_id = plan.plan_id)
-                   AND NOT EXISTS (SELECT 1 FROM cache_write_tickets ticket
-                     WHERE ticket.cache_id = plan.cache_id AND (
-                       ticket.active_cache_slot = 1 OR
-                       (ticket.state = 'completed'
-                         AND ticket.covered_inventory_generation IS NULL)))
-                   AND NOT EXISTS (
-                     SELECT 1 FROM cache_retention_subscriptions subscription
-                     LEFT JOIN registry_index registry
-                       ON registry.registry_id = subscription.registry_id
-                     LEFT JOIN cache_retention_refresh_heads refresh_head
-                       ON refresh_head.subscription_id = subscription.id
-                     LEFT JOIN cache_retention_refreshes refresh
-                       ON refresh.refresh_id = refresh_head.current_refresh_id
-                      AND refresh.subscription_id = subscription.id
-                     WHERE subscription.cache_id = plan.cache_id
-                       AND subscription.enabled = 1
-                       AND subscription.retired_at IS NULL
-                       AND (subscription.refresh_state <> 'fresh'
-                         OR subscription.last_successful_revision IS NULL
-                         OR registry.state <> 'fresh'
-                         OR registry.last_indexed_commit IS NULL
-                         OR subscription.last_successful_revision
-                           <> registry.last_indexed_commit
-                         OR refresh.refresh_id IS NULL
-                         OR refresh.state <> 'complete'
-                         OR refresh.registry_source_revision
-                           <> registry.last_indexed_commit
-                         OR refresh.registry_index_generation <> registry.generation
-                         OR refresh.registry_index_digest <> registry.content_digest))
-                   AND NOT EXISTS (SELECT 1
-                     FROM cache_gc_generation_placements captured
-                     LEFT JOIN surface_placements placement
-                       ON placement.id = captured.placement_id
-                      AND placement.cache_id = captured.cache_id
-                     LEFT JOIN bindings binding
-                       ON binding.id = placement.binding_id
-                     WHERE captured.cache_id = plan.cache_id
-                       AND captured.generation_id = plan.generation_id
-                       AND (placement.id IS NULL
-                         OR placement.resource_version
-                           <> captured.placement_resource_version
-                         OR placement.name <> captured.placement_name
-                         OR placement.binding_id
-                           <> captured.binding_id
-                         OR COALESCE(binding.stable_id, '')
-                           <> captured.binding_stable_id
-                         OR binding.resource_version
-                           <> captured.binding_resource_version
-                         OR placement.prefix <> captured.prefix
-                         OR placement.kind <> captured.placement_kind
-                         OR placement.desired_state <> captured.desired_state
-                         OR placement.write_spec_version
-                           <> captured.write_spec_version
-                         OR placement.requires_conditional_writes
-                           <> captured.requires_conditional_writes))
-                   AND NOT EXISTS (SELECT 1 FROM surface_placements placement
-                     WHERE placement.cache_id = plan.cache_id
-                       AND NOT EXISTS (SELECT 1
-                         FROM cache_gc_generation_placements captured
-                         WHERE captured.cache_id = plan.cache_id
-                           AND captured.generation_id = plan.generation_id
-                           AND captured.placement_id = placement.id))
-                   AND NOT EXISTS (
-                     SELECT 1 FROM cache_gc_plan_objects candidate
-                     JOIN cache_objects object ON object.id = candidate.cache_object_id
-                       AND object.cache_id = candidate.cache_id
-                     WHERE candidate.cache_id = plan.cache_id
-                       AND candidate.plan_id = plan.plan_id
-                       AND (object.lifecycle_state <> 'active'
-                         OR object.resource_version <> candidate.expected_object_version
-                         OR object.unreferenced_since <> candidate.expected_unreferenced_since
-                         OR EXISTS (SELECT 1 FROM cache_gc_marks mark
-                           WHERE mark.cache_id = plan.cache_id
-                             AND mark.generation_id = plan.generation_id
-                             AND mark.cache_object_id = object.id)
-                         OR EXISTS (SELECT 1 FROM cache_object_mutation_fences fence
-                           WHERE fence.cache_id = plan.cache_id
-                             AND fence.store_hash = object.store_hash
-                             AND fence.state = 'active')))
-                   AND NOT EXISTS (
-                     SELECT 1 FROM cache_gc_plan_actions action
-                     LEFT JOIN object_placements presence
-                       ON presence.surface_object_id = action.surface_object_id
-                      AND presence.placement_id = action.placement_id
-                      AND presence.cache_id = action.cache_id
-                     LEFT JOIN surface_placements placement
-                       ON placement.id = action.placement_id
-                      AND placement.cache_id = action.cache_id
-                     LEFT JOIN bindings binding
-                       ON binding.id = action.binding_id
-                     LEFT JOIN binding_credential_revisions credential
-                       ON credential.binding_id = action.binding_id
-                      AND credential.purpose = 'delete'
-                      AND credential.generation = action.delete_credential_generation
-                     LEFT JOIN binding_credential_heads credential_head
-                       ON credential_head.binding_id = action.binding_id
-                      AND credential_head.purpose = 'delete'
-                     LEFT JOIN binding_write_state write_state
-                       ON write_state.binding_id = binding.id
-                     LEFT JOIN oci_conditional_delete_capabilities capability
-                       ON capability.binding_id = binding.id
-                      AND capability.binding_write_revision =
-                        write_state.current_write_revision
-                     WHERE action.cache_id = plan.cache_id
-                       AND action.plan_id = plan.plan_id
-                       AND (presence.surface_object_id IS NULL
-                         OR placement.id IS NULL
-                         OR binding.id IS NULL
-                         OR placement.binding_id <> action.binding_id
-                         OR binding.resource_version <> action.binding_resource_version
-                         OR NOT (
-                           (binding.kind = 's3'
-                             AND binding.is_instance_default = 0
-                             AND credential.generation IS NOT NULL
-                             AND credential.validation_state = 'valid'
-                             AND credential_head.current_generation =
-                               action.delete_credential_generation)
-                           OR
-                           (binding.kind = 'deployment_r2'
-                             AND binding.is_instance_default = 1
-                             AND action.expected_provider_version IS NOT NULL
-                             AND length(action.expected_provider_version) > 0
-                             AND action.delete_credential_generation = 1
-                             AND COALESCE(capability.state, '') = 'valid'
-                             AND capability.binding_resource_version =
-                               binding.resource_version
-                             AND capability.delete_credential_purpose IS NULL
-                             AND capability.delete_credential_generation IS NULL
-                             AND capability.observed_at >= ?6))
-                         OR presence.observed_inventory_generation
-                           < action.expected_inventory_generation
-                         OR NOT (presence.observed_hash = action.expected_hash
-                           OR (presence.observed_hash IS NULL
-                             AND action.expected_hash IS NULL))
-                         OR NOT (presence.observed_size = action.expected_size
-                           OR (presence.observed_size IS NULL
-                             AND action.expected_size IS NULL))
-                         OR NOT (presence.etag = action.expected_etag
-                           OR (presence.etag IS NULL AND action.expected_etag IS NULL))
-                         OR COALESCE(presence.provider_version, '')
-                           <> COALESCE(action.expected_provider_version, '')
-                         OR (presence.state NOT IN ('present', 'corrupt') AND NOT (
-                           presence.state = 'deleting' AND EXISTS (
-                             SELECT 1 FROM object_deletion_jobs existing
-                             WHERE existing.surface_object_id = action.surface_object_id
-                               AND existing.placement_id = action.placement_id
-                               AND existing.active_slot = 1
-                               AND existing.phase = action.phase
-                               AND (existing.expected_etag = action.expected_etag
-                                 OR (existing.expected_etag IS NULL
-                                   AND action.expected_etag IS NULL))
-                               AND (existing.expected_provider_version = action.expected_provider_version
-                                 OR (existing.expected_provider_version IS NULL
-                                   AND action.expected_provider_version IS NULL))
-                               AND (existing.expected_hash = action.expected_hash
-                                 OR (existing.expected_hash IS NULL
-                                   AND action.expected_hash IS NULL))
-                               AND (existing.expected_size = action.expected_size
-                                 OR (existing.expected_size IS NULL
-                                   AND action.expected_size IS NULL))
-                               AND existing.expected_inventory_generation
-                                 = action.expected_inventory_generation)))))",
-                    staged_roots = staged_store_closure("?7", "?5"),
-                ),
-                vals![
-                    input.plan_id,
-                    input.claim_id,
-                    input.actor_scope_digest,
-                    input.confirmation_hash,
-                    input.now,
-                    input.now.saturating_sub(DELETE_CAPABILITY_MAX_AGE_SECS),
-                    cache_id
-                ],
-            )
-            .expecting(1),
-            Statement::new(
-                "UPDATE cache_gc_state
-                 SET epoch = epoch + 1, epoch_owner_token = ?3,
-                     object_graph_generation = object_graph_generation + 1,
-                     destructive_enabled = 1,
-                     resource_version = resource_version + 1
-                 WHERE cache_id = ?1 AND epoch = ?2
-                   AND EXISTS (SELECT 1 FROM cache_gc_apply_claims
-                     WHERE cache_id = ?1 AND plan_id = ?4 AND claim_id = ?3)",
-                vals![cache_id, expected_epoch, input.claim_id, input.plan_id],
-            )
-            .expecting(1),
+        let mut statements = cache_gc_plan_apply_prefix_statements(cache_id, expected_epoch, input);
+        statements.extend([
             Statement::new(
                 "UPDATE cache_objects SET lifecycle_state = 'tombstoned',
                    tombstoned_at = ?3, resource_version = resource_version + 1
@@ -7421,7 +7176,7 @@ impl Database {
                 ],
             )
             .expecting(1),
-        ];
+        ]);
 
         for row in &actions {
             let action_id: String = row.get(0)?;
@@ -10921,6 +10676,266 @@ fn epoch_update_statement(
     .expecting(1)
 }
 
+/// Builds the leading statements of `apply_cache_gc_plan_topology`.
+///
+/// The `UPDATE cache_gc_state` row lock and epoch advance MUST run first so
+/// PostgreSQL `READ COMMITTED` serializes apply against concurrent
+/// `begin_cache_write_ticket` transactions before reading `cache_write_tickets`.
+fn cache_gc_plan_apply_prefix_statements(
+    cache_id: i64,
+    expected_epoch: i64,
+    input: &ApplyCacheGcPlan,
+) -> Vec<CheckedStatement> {
+    vec![
+        Statement::new(
+            "UPDATE cache_gc_state
+             SET epoch = epoch + 1, epoch_owner_token = ?3,
+                 object_graph_generation = object_graph_generation + 1,
+                 destructive_enabled = 1,
+                 resource_version = resource_version + 1
+             WHERE cache_id = ?1 AND epoch = ?2
+               AND destructive_enabled = 1",
+            vals![cache_id, expected_epoch, input.claim_id],
+        )
+        .expecting(1),
+        Statement::new(
+            format!(
+                "INSERT INTO cache_gc_apply_claims
+                 (cache_id, plan_id, claim_id, expected_epoch,
+                  manifest_digest, actor_scope_digest, confirmation_hash,
+                  claimed_at)
+                 SELECT plan.cache_id, plan.plan_id, ?2, plan.expected_epoch,
+                        plan.manifest_digest, plan.actor_scope_digest,
+                        plan.confirmation_hash, ?5
+                 FROM cache_gc_plans plan
+                 JOIN cache_gc_generations generation
+                   ON generation.generation_id = plan.generation_id
+                  AND generation.cache_id = plan.cache_id
+                 JOIN cache_gc_state state ON state.cache_id = plan.cache_id
+                 JOIN cache_gc_heads head ON head.cache_id = state.cache_id
+                 JOIN cache_gc_policies policy ON policy.cache_id = plan.cache_id
+                 WHERE plan.plan_id = ?1 AND plan.cache_id = ?7 AND plan.applied_at IS NULL
+                   AND plan.expires_at > ?5 AND plan.actor_scope_digest = ?3
+                   AND plan.confirmation_hash = ?4
+                   AND generation.state = 'complete'
+                   AND generation.coverage_error_count = 0
+                   AND head.current_mark_generation_id = generation.generation_id
+                   AND state.destructive_enabled = 1
+                   AND NOT EXISTS (
+                     SELECT 1 FROM surface_placement_effective placement
+                     LEFT JOIN bindings binding
+                       ON binding.id = placement.binding_id
+                     LEFT JOIN binding_write_revisions revision
+                       ON revision.binding_id = placement.binding_id
+                      AND revision.revision = placement.authority_observed_binding_write_revision
+                     LEFT JOIN binding_write_state write_state
+                       ON write_state.binding_id = placement.binding_id
+                     LEFT JOIN oci_conditional_delete_capabilities capability
+                       ON capability.binding_id = placement.binding_id
+                      AND capability.binding_write_revision =
+                        write_state.current_write_revision
+                     WHERE placement.cache_id = plan.cache_id
+                       AND (COALESCE(binding.kind, '') = 'r2'
+                         OR (COALESCE(binding.kind, '') <> 'deployment_r2'
+                           AND (placement.requires_conditional_writes <> 1
+                             OR COALESCE(revision.conditional_writes_supported, 0) <> 1))
+                         OR (binding.kind = 'deployment_r2'
+                           AND (COALESCE(capability.state, '') <> 'valid'
+                             OR capability.binding_resource_version <>
+                               binding.resource_version
+                             OR capability.observed_at < ?6))))
+                   AND state.epoch = plan.expected_epoch + 1
+                   AND state.epoch = generation.expected_epoch + 1
+                   AND state.epoch_owner_token = ?2
+                   AND state.root_generation = generation.root_generation
+                   AND state.object_graph_generation = generation.object_graph_generation + 1
+                   AND state.inventory_generation >= generation.inventory_generation
+                   AND state.topology_generation = generation.topology_version
+                   AND policy.resource_version = generation.gc_policy_version
+                   AND NOT EXISTS ({staged_roots}
+                     SELECT 1 FROM retained
+                     JOIN cache_gc_plan_objects staged_candidate
+                       ON staged_candidate.cache_object_id = retained.cache_object_id
+                     WHERE staged_candidate.cache_id = plan.cache_id
+                       AND staged_candidate.plan_id = plan.plan_id)
+                   AND NOT EXISTS (SELECT 1 FROM cache_write_tickets ticket
+                     WHERE ticket.cache_id = plan.cache_id AND (
+                       ticket.active_cache_slot = 1 OR
+                       (ticket.state = 'completed'
+                         AND ticket.covered_inventory_generation IS NULL)))
+                   AND NOT EXISTS (
+                     SELECT 1 FROM cache_retention_subscriptions subscription
+                     LEFT JOIN registry_index registry
+                       ON registry.registry_id = subscription.registry_id
+                     LEFT JOIN cache_retention_refresh_heads refresh_head
+                       ON refresh_head.subscription_id = subscription.id
+                     LEFT JOIN cache_retention_refreshes refresh
+                       ON refresh.refresh_id = refresh_head.current_refresh_id
+                      AND refresh.subscription_id = subscription.id
+                     WHERE subscription.cache_id = plan.cache_id
+                       AND subscription.enabled = 1
+                       AND subscription.retired_at IS NULL
+                       AND (subscription.refresh_state <> 'fresh'
+                         OR subscription.last_successful_revision IS NULL
+                         OR registry.state <> 'fresh'
+                         OR registry.last_indexed_commit IS NULL
+                         OR subscription.last_successful_revision
+                           <> registry.last_indexed_commit
+                         OR refresh.refresh_id IS NULL
+                         OR refresh.state <> 'complete'
+                         OR refresh.registry_source_revision
+                           <> registry.last_indexed_commit
+                         OR refresh.registry_index_generation <> registry.generation
+                         OR refresh.registry_index_digest <> registry.content_digest))
+                   AND NOT EXISTS (SELECT 1
+                     FROM cache_gc_generation_placements captured
+                     LEFT JOIN surface_placements placement
+                       ON placement.id = captured.placement_id
+                      AND placement.cache_id = captured.cache_id
+                     LEFT JOIN bindings binding
+                       ON binding.id = placement.binding_id
+                     WHERE captured.cache_id = plan.cache_id
+                       AND captured.generation_id = plan.generation_id
+                       AND (placement.id IS NULL
+                         OR placement.resource_version
+                           <> captured.placement_resource_version
+                         OR placement.name <> captured.placement_name
+                         OR placement.binding_id
+                           <> captured.binding_id
+                         OR COALESCE(binding.stable_id, '')
+                           <> captured.binding_stable_id
+                         OR binding.resource_version
+                           <> captured.binding_resource_version
+                         OR placement.prefix <> captured.prefix
+                         OR placement.kind <> captured.placement_kind
+                         OR placement.desired_state <> captured.desired_state
+                         OR placement.write_spec_version
+                           <> captured.write_spec_version
+                         OR placement.requires_conditional_writes
+                           <> captured.requires_conditional_writes))
+                   AND NOT EXISTS (SELECT 1 FROM surface_placements placement
+                     WHERE placement.cache_id = plan.cache_id
+                       AND NOT EXISTS (SELECT 1
+                         FROM cache_gc_generation_placements captured
+                         WHERE captured.cache_id = plan.cache_id
+                           AND captured.generation_id = plan.generation_id
+                           AND captured.placement_id = placement.id))
+                   AND NOT EXISTS (
+                     SELECT 1 FROM cache_gc_plan_objects candidate
+                     JOIN cache_objects object ON object.id = candidate.cache_object_id
+                       AND object.cache_id = candidate.cache_id
+                     WHERE candidate.cache_id = plan.cache_id
+                       AND candidate.plan_id = plan.plan_id
+                       AND (object.lifecycle_state <> 'active'
+                         OR object.resource_version <> candidate.expected_object_version
+                         OR object.unreferenced_since <> candidate.expected_unreferenced_since
+                         OR EXISTS (SELECT 1 FROM cache_gc_marks mark
+                           WHERE mark.cache_id = plan.cache_id
+                             AND mark.generation_id = plan.generation_id
+                             AND mark.cache_object_id = object.id)
+                         OR EXISTS (SELECT 1 FROM cache_object_mutation_fences fence
+                           WHERE fence.cache_id = plan.cache_id
+                             AND fence.store_hash = object.store_hash
+                             AND fence.state = 'active')))
+                   AND NOT EXISTS (
+                     SELECT 1 FROM cache_gc_plan_actions action
+                     LEFT JOIN object_placements presence
+                       ON presence.surface_object_id = action.surface_object_id
+                      AND presence.placement_id = action.placement_id
+                      AND presence.cache_id = action.cache_id
+                     LEFT JOIN surface_placements placement
+                       ON placement.id = action.placement_id
+                      AND placement.cache_id = action.cache_id
+                     LEFT JOIN bindings binding
+                       ON binding.id = action.binding_id
+                     LEFT JOIN binding_credential_revisions credential
+                       ON credential.binding_id = action.binding_id
+                      AND credential.purpose = 'delete'
+                      AND credential.generation = action.delete_credential_generation
+                     LEFT JOIN binding_credential_heads credential_head
+                       ON credential_head.binding_id = action.binding_id
+                      AND credential_head.purpose = 'delete'
+                     LEFT JOIN binding_write_state write_state
+                       ON write_state.binding_id = binding.id
+                     LEFT JOIN oci_conditional_delete_capabilities capability
+                       ON capability.binding_id = binding.id
+                      AND capability.binding_write_revision =
+                        write_state.current_write_revision
+                     WHERE action.cache_id = plan.cache_id
+                       AND action.plan_id = plan.plan_id
+                       AND (presence.surface_object_id IS NULL
+                         OR placement.id IS NULL
+                         OR binding.id IS NULL
+                         OR placement.binding_id <> action.binding_id
+                         OR binding.resource_version <> action.binding_resource_version
+                         OR NOT (
+                           (binding.kind = 's3'
+                             AND binding.is_instance_default = 0
+                             AND credential.generation IS NOT NULL
+                             AND credential.validation_state = 'valid'
+                             AND credential_head.current_generation =
+                               action.delete_credential_generation)
+                           OR
+                           (binding.kind = 'deployment_r2'
+                             AND binding.is_instance_default = 1
+                             AND action.expected_provider_version IS NOT NULL
+                             AND length(action.expected_provider_version) > 0
+                             AND action.delete_credential_generation = 1
+                             AND COALESCE(capability.state, '') = 'valid'
+                             AND capability.binding_resource_version =
+                               binding.resource_version
+                             AND capability.delete_credential_purpose IS NULL
+                             AND capability.delete_credential_generation IS NULL
+                             AND capability.observed_at >= ?6))
+                         OR presence.observed_inventory_generation
+                           < action.expected_inventory_generation
+                         OR NOT (presence.observed_hash = action.expected_hash
+                           OR (presence.observed_hash IS NULL
+                             AND action.expected_hash IS NULL))
+                         OR NOT (presence.observed_size = action.expected_size
+                           OR (presence.observed_size IS NULL
+                             AND action.expected_size IS NULL))
+                         OR NOT (presence.etag = action.expected_etag
+                           OR (presence.etag IS NULL AND action.expected_etag IS NULL))
+                         OR COALESCE(presence.provider_version, '')
+                           <> COALESCE(action.expected_provider_version, '')
+                         OR (presence.state NOT IN ('present', 'corrupt') AND NOT (
+                           presence.state = 'deleting' AND EXISTS (
+                             SELECT 1 FROM object_deletion_jobs existing
+                             WHERE existing.surface_object_id = action.surface_object_id
+                               AND existing.placement_id = action.placement_id
+                               AND existing.active_slot = 1
+                               AND existing.phase = action.phase
+                               AND (existing.expected_etag = action.expected_etag
+                                 OR (existing.expected_etag IS NULL
+                                   AND action.expected_etag IS NULL))
+                               AND (existing.expected_provider_version = action.expected_provider_version
+                                 OR (existing.expected_provider_version IS NULL
+                                   AND action.expected_provider_version IS NULL))
+                               AND (existing.expected_hash = action.expected_hash
+                                 OR (existing.expected_hash IS NULL
+                                   AND action.expected_hash IS NULL))
+                               AND (existing.expected_size = action.expected_size
+                                 OR (existing.expected_size IS NULL
+                                   AND action.expected_size IS NULL))
+                               AND existing.expected_inventory_generation
+                                 = action.expected_inventory_generation)))))",
+                staged_roots = staged_store_closure("?7", "?5"),
+            ),
+            vals![
+                input.plan_id,
+                input.claim_id,
+                input.actor_scope_digest,
+                input.confirmation_hash,
+                input.now,
+                input.now.saturating_sub(DELETE_CAPABILITY_MAX_AGE_SECS),
+                cache_id
+            ],
+        )
+        .expecting(1),
+    ]
+}
+
 fn epoch_assertion_statement(
     mutation_id: &str,
     cache_id: i64,
@@ -14217,5 +14232,55 @@ mod tests {
             after_noop.object_graph_generation + 1
         );
         assert_eq!(after_change.inventory_generation, 4);
+    }
+
+    #[test]
+    fn apply_cache_gc_plan_locks_gc_state_before_reading_write_tickets() {
+        let input = ApplyCacheGcPlan {
+            plan_id: "plan-1".into(),
+            claim_id: "claim-1".into(),
+            operation_id: "op-1".into(),
+            actor_scope_digest: "actor-digest".into(),
+            confirmation_hash: "confirm-hash".into(),
+            now: 1000,
+        };
+        let prefix = cache_gc_plan_apply_prefix_statements(1, 7, &input);
+        assert_eq!(prefix.len(), 2);
+
+        let lock_stmt = &prefix[0];
+        assert!(
+            lock_stmt.statement.sql.starts_with("UPDATE cache_gc_state"),
+            "first statement must lock cache_gc_state: {}",
+            lock_stmt.statement.sql
+        );
+        assert!(
+            lock_stmt.statement.sql.contains("epoch = epoch + 1"),
+            "first statement must bump cache_gc_state.epoch"
+        );
+        assert_eq!(lock_stmt.expected_rows, Some(1));
+        assert!(
+            !lock_stmt.statement.sql.contains("cache_write_tickets"),
+            "row-lock statement must precede any cache_write_tickets read"
+        );
+
+        let claim_stmt = &prefix[1];
+        assert!(
+            claim_stmt
+                .statement
+                .sql
+                .starts_with("INSERT INTO cache_gc_apply_claims"),
+            "second statement must insert apply claim: {}",
+            claim_stmt.statement.sql
+        );
+        assert!(claim_stmt.statement.sql.contains("cache_write_tickets"));
+        assert!(claim_stmt
+            .statement
+            .sql
+            .contains("state.epoch = plan.expected_epoch + 1"));
+        assert!(claim_stmt
+            .statement
+            .sql
+            .contains("state.object_graph_generation = generation.object_graph_generation + 1"));
+        assert_eq!(claim_stmt.expected_rows, Some(1));
     }
 }

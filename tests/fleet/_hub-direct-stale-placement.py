@@ -14,8 +14,8 @@ STALE_INDEX_TABLES = {
     "release_records", "release_notes", "container_roots", "container_closure_members",
     "container_evidence", "container_provenance", "container_layers", "versions",
     "platforms", "channel_partitions", "catalog_artifacts", "documentation",
-    "browse_catalogs", "browse_nodes", "browse_ancestors", "browse_entries",
-    "artifact_snapshots", "release_artifacts", "release_documentation",
+    "ability_graphs", "browse_catalogs", "browse_nodes", "browse_ancestors",
+    "browse_entries", "artifact_snapshots", "release_artifacts", "release_documentation",
 }
 
 
@@ -135,7 +135,7 @@ def assert_stale_index_refusal(before, after, index_result, request_sha256):
     if (type(index_result["exitCode"]) is not int or not 0 < index_result["exitCode"] <= 255
             or index_result.get("timedOut") is not False
             or index_result["requestSha256"] != request_sha256
-            or not isinstance(index_result["stderr"], bytes) or len(index_result["stderr"]) > 65536
+            or not isinstance(index_result["stderr"], bytes) or len(index_result["stderr"]) > 4 * 1024 * 1024
             or b"storage placement or binding changed during Worker execution"
                 not in index_result["stderr"]):
         raise ValueError("stale placement Native index fence not observed")

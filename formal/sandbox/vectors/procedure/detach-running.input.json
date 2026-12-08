@@ -1,0 +1,6 @@
+{
+  "do": "detach",
+  "sandbox": 42,
+  "name": "src",
+  "active": true
+}

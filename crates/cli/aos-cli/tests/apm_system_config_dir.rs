@@ -5,12 +5,16 @@
 //! non-AOS hosts. Both derived paths must follow it: `trusted-keys.d`
 //! (trusted key lookups) and `registries.d` (registry configuration).
 
+#[path = "support/cli_harness.rs"]
+mod cli_harness;
+
 use std::fs;
 use std::path::Path;
 use std::process::Command;
 
 use anyhow::{Context, Result, bail};
 use aos_registry_authoring::sshkey::Ed25519Keypair;
+use cli_harness::{git_stdout, git_supports_sha256, output_text};
 use serde_json::Value;
 
 #[test]
@@ -999,19 +1003,8 @@ fn relative_system_config_dir_override_is_ignored() -> Result<()> {
 fn run_aos_package(home: &Path, system_dir: &Path, args: &[&str]) -> Result<String> {
     let output = run_aos_package_output(home, system_dir, args)
         .with_context(|| format!("running apm {}", args.join(" ")))?;
-    if !output.status.success() {
-        bail!(
-            "apm {} failed:\nstdout:\n{}\nstderr:\n{}",
-            args.join(" "),
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr),
-        );
-    }
-    Ok(format!(
-        "{}{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    ))
+    cli_harness::require_success(&output, &format!("apm {}", args.join(" ")))?;
+    Ok(output_text(&output))
 }
 
 fn run_aos_package_json(
@@ -1022,13 +1015,7 @@ fn run_aos_package_json(
 ) -> Result<Value> {
     let output = run_aos_package_output(home, system_dir, args)
         .with_context(|| format!("running apm registry {action}"))?;
-    if !output.status.success() {
-        bail!(
-            "apm registry {action} failed:\nstdout:\n{}\nstderr:\n{}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr),
-        );
-    }
+    cli_harness::require_success(&output, &format!("apm registry {action}"))?;
     assert!(
         String::from_utf8_lossy(&output.stderr).is_empty(),
         "JSON registry {action} should keep stderr clean:\n{}",
@@ -1050,13 +1037,13 @@ fn run_aos_package_output(
         "NAME=AOS test root\nID=aos\nAOS_PACKAGE_MODULE_LIBRARY=/nix/store/00000000000000000000000000000000-aos-module-library\n",
     )?;
 
-    let mut command = Command::new(env!("CARGO_BIN_EXE_apm"));
-    command
+    Command::new(env!("CARGO_BIN_EXE_apm"))
         .env("HOME", home)
         .env("APM_SYSTEM_CONFIG_DIR", system_dir)
-        .env("AOS_ROOT", root);
-    command.args(args);
-    command.output().context("running apm")
+        .env("AOS_ROOT", root)
+        .args(args)
+        .output()
+        .context("running apm")
 }
 
 /// Sandboxed `$AOS_ROOT` for a fixture, so the persistent `/var/lib/apm`
@@ -1068,13 +1055,7 @@ fn aos_root(system_dir: &Path) -> std::path::PathBuf {
 fn run_apr_json(home: &Path, system_dir: &Path, args: &[&str], action: &str) -> Result<Value> {
     let output =
         run_apr_output(home, system_dir, args).with_context(|| format!("running apr {action}"))?;
-    if !output.status.success() {
-        bail!(
-            "apr {action} failed:\nstdout:\n{}\nstderr:\n{}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr),
-        );
-    }
+    cli_harness::require_success(&output, &format!("apr {action}"))?;
     assert!(
         String::from_utf8_lossy(&output.stderr).is_empty(),
         "JSON apr {action} should keep stderr clean:\n{}",
@@ -1087,19 +1068,8 @@ fn run_apr_json(home: &Path, system_dir: &Path, args: &[&str], action: &str) -> 
 fn run_apr(home: &Path, system_dir: &Path, args: &[&str]) -> Result<String> {
     let output = run_apr_output(home, system_dir, args)
         .with_context(|| format!("running apr {}", args.join(" ")))?;
-    if !output.status.success() {
-        bail!(
-            "apr {} failed:\nstdout:\n{}\nstderr:\n{}",
-            args.join(" "),
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr),
-        );
-    }
-    Ok(format!(
-        "{}{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    ))
+    cli_harness::require_success(&output, &format!("apr {}", args.join(" ")))?;
+    Ok(output_text(&output))
 }
 
 fn run_apr_output(home: &Path, system_dir: &Path, args: &[&str]) -> Result<std::process::Output> {
@@ -1112,48 +1082,7 @@ fn run_apr_output(home: &Path, system_dir: &Path, args: &[&str]) -> Result<std::
         .context("running apr")
 }
 
-fn git_supports_sha256(root: &Path) -> Result<bool> {
-    let probe = root.join(".sha256-probe");
-    fs::create_dir_all(&probe)?;
-    match Command::new("git")
-        .args(["init", "--object-format=sha256"])
-        .current_dir(&probe)
-        .output()
-    {
-        Ok(output) => Ok(output.status.success()),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
-        Err(err) => Err(err).context("running git init --object-format=sha256"),
-    }
-}
-
 fn git_ok(cwd: &Path, args: &[&str], context: &str) -> Result<()> {
-    let output = Command::new("git")
-        .args(args)
-        .current_dir(cwd)
-        .output()
-        .with_context(|| format!("{context}: git {}", args.join(" ")))?;
-    if !output.status.success() {
-        bail!(
-            "{context} failed:\nstdout:\n{}\nstderr:\n{}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr),
-        );
-    }
+    git_stdout(cwd, args, context)?;
     Ok(())
-}
-
-fn git_stdout(cwd: &Path, args: &[&str], context: &str) -> Result<String> {
-    let output = Command::new("git")
-        .args(args)
-        .current_dir(cwd)
-        .output()
-        .with_context(|| format!("{context}: git {}", args.join(" ")))?;
-    if !output.status.success() {
-        bail!(
-            "{context} failed:\nstdout:\n{}\nstderr:\n{}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr),
-        );
-    }
-    Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
 }

@@ -150,7 +150,13 @@
           config.aos.profiles.development.enable = enabled;
         }
       ];
-    }).config.aos.activation.stages.host.configuration;
+    })
+    .config
+    .aos
+    .activation
+    .stages
+    .host
+    .configuration;
   pingEffects = enabled:
     (lib.evalPackageModules {
       scope = ["profile" "system"];
@@ -162,10 +168,16 @@
         == builtins.path {
           path = ../../modules/profiles/_development-enable.nix;
           name = "aos-development-policy.nix";
-        };
-          ../../modules/profiles/_development-enable.nix)
+        }; ../../modules/profiles/_development-enable.nix)
       (developmentConfiguration enabled);
-    }).config.aos.abilities.filesystem.operations.privilegedExecutable.effects;
+    })
+    .config
+    .aos
+    .abilities
+    .filesystem
+    .operations
+    .privilegedExecutable
+    .effects;
   developmentPing = pingEffects true;
   originalPingMetadata = name: let
     input = developmentPing."inetutils-${name}".input;

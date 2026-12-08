@@ -1,0 +1,66 @@
+load("@rules_rust//rust:defs.bzl", "rust_test")
+load("//tools/bazel/rules:compile.bzl", "rust_library")
+load("//tools/bazel/rules:license.bzl", "aos_license_check")
+load("//tools/bazel/rules:rust_package.bzl", "aos_rust_package")
+load("//tools/bazel/rules:test.bzl", "aos_rust_clippy", "aos_rust_doc", "aos_rust_doc_test")
+
+package(default_visibility = ["//visibility:public"])
+
+PACKAGE = aos_rust_package(
+    name = "crucible-qemu-protocol",
+    version = "0.1.0",
+    license_expression = "MIT OR Apache-2.0",
+    license_domain = "permissive-protocol",
+    description = "Permissive versioned Unix-socket control protocol between Crucible host and QEMU",
+)
+
+filegroup(
+    name = "control_protocol_version",
+    srcs = ["src/control_protocol_version.in"],
+)
+
+rust_library(
+    name = "crucible_qemu_protocol",
+    crate_name = "crucible_qemu_protocol",
+    srcs = glob(["src/**/*.rs"]),
+    compile_data = ["src/control_protocol_version.in"],
+    crate_root = "src/lib.rs",
+    lint_config = "//tools/bazel/rules:workspace_lints",
+    package = PACKAGE,
+    deps = [
+        "@aos_crates//:blake3",
+        "@aos_crates//:libc",
+        "@aos_crates//:sha2",
+        "@aos_crates//:thiserror",
+        "@aos_crates//:unicode-normalization",
+    ],
+)
+
+rust_test(
+    name = "crucible_qemu_protocol_test",
+    crate = ":crucible_qemu_protocol",
+    deps = [
+        "//crates/crucible/crucible-test-support:crucible_test_support",
+    ],
+)
+
+aos_rust_clippy(
+    name = "crucible_qemu_protocol_clippy",
+    deps = [":crucible_qemu_protocol"],
+)
+
+aos_rust_doc(
+    name = "crucible_qemu_protocol_doc",
+    crate = ":crucible_qemu_protocol",
+)
+
+aos_rust_doc_test(
+    name = "crucible_qemu_protocol_doc_test",
+    crate = ":crucible_qemu_protocol",
+)
+
+aos_license_check(
+    name = "license_check",
+    license_domain = "permissive-protocol",
+    roots = [":crucible_qemu_protocol"],
+)

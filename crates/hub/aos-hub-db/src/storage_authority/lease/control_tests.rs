@@ -98,6 +98,25 @@ fn live_request_is_closed_canonical_bounded_and_audience_pinned() {
 }
 
 #[test]
+fn issuer_request_allows_bounded_future_clock_skew() {
+    let p = publication();
+    let expected = installation(&p);
+    let mut r = request(&p, IssuerOperation::Current);
+    r.issued_at = integer(105);
+    r.expires_at = integer(135);
+    // +5s future skew succeeds.
+    r.validate(&expected, 100).unwrap();
+    // +6s future skew fails.
+    assert!(r.validate(&expected, 99).is_err());
+    // Expired request fails.
+    assert!(r.validate(&expected, 135).is_err());
+    // Negative receiver clock fails even within +5s of 0.
+    r.issued_at = integer(0);
+    r.expires_at = integer(30);
+    assert!(r.validate(&expected, -1).is_err());
+}
+
+#[test]
 fn signed_current_reply_pins_key_domain_nonce_and_request() {
     let p = publication();
     let r = request(&p, IssuerOperation::Current);

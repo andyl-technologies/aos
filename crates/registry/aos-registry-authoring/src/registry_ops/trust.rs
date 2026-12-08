@@ -5,8 +5,8 @@ use crate::registry_ops::channels::{
     read_channel_partition_map, semver_tag_object_map, update_channel_frontier,
     write_channel_partition_tag,
 };
-use crate::registry_ops::config::{configured_registry_names, resolve_registry_name};
-use crate::registry_ops::git::{commit_registry, git, refresh_registry_object_store};
+use crate::registry_ops::config::resolve_registry_name;
+use crate::registry_ops::git::{commit_registry, refresh_registry_object_store, tag_names};
 use aos_registry_client::config::ApmConfig;
 use aos_registry_client::registry::keys::{KeysToml, RevokedKey, RosterKey};
 use aos_registry_client::registry::verify::parse_tag_object;
@@ -16,16 +16,15 @@ use crate::registry_ops::provenance::{
 };
 use crate::registry_ops::signing::{
     ResolvedSigningKey, resolve_producer_signing_key, resolve_signing_key_source,
-    trusted_key_from_line,
 };
 use crate::registry_ops::tags::release_tag_version;
 use crate::{KeysCommand, TrustCommand, sshkey};
 use anyhow::{Context, Result, bail};
 use aos_cli_ui::output::{OutputMode, Printer};
 use aos_registry_client::security::{
-    KeyStore, key_fingerprint, parse_signing_key, verify_payload_signature, verify_tag_signature,
+    key_fingerprint, parse_signing_key, verify_payload_signature, verify_tag_signature,
 };
-use aos_registry_format::consumer::{SigningKeySource, SigningKeySpec, validate_registry_name};
+use aos_registry_format::consumer::{SigningKeySource, SigningKeySpec};
 use std::path::Path;
 
 /// `apr trust` subcommands for the consumer-side pinned trust store.
@@ -40,17 +39,15 @@ use std::path::Path;
 /// line does not parse or names a different registry, or the trust store
 /// cannot be read or written.
 pub fn run_trust(config: &ApmConfig, command: &TrustCommand, printer: &Printer) -> Result<()> {
-    let store = KeyStore::new(config.scope.trusted_keys_dirs());
     match command {
         TrustCommand::Pin {
             registry,
             key,
             replace,
         } => {
-            validate_registry_name(registry)?;
-            let trusted = trusted_key_from_line(registry, key)?;
-
-            if aos_registry_client::dry_run::active() {
+            let outcome =
+                aos_registry_client::consumer_ops::trust_pin(config, registry, key, *replace)?;
+            if outcome.dry_run {
                 let verb = if *replace {
                     "Would re-pin"
                 } else {
@@ -58,19 +55,13 @@ pub fn run_trust(config: &ApmConfig, command: &TrustCommand, printer: &Printer) 
                 };
                 printer.info(&format!(
                     "{verb} trust key for registry '{registry}' ({})",
-                    trusted.fingerprint
+                    outcome.trusted_key.fingerprint
                 ));
                 if *replace {
                     printer.info("  --replace: any existing pinned key would be removed first.");
                 }
                 printer.info("Dry run: the trusted-key store is unchanged.");
                 return Ok(());
-            }
-
-            if *replace {
-                store.replace(&trusted)?;
-            } else {
-                store.store(&trusted)?;
             }
             if printer.mode() == OutputMode::Json {
                 printer.json(&serde_json::json!({
@@ -79,33 +70,28 @@ pub fn run_trust(config: &ApmConfig, command: &TrustCommand, printer: &Printer) 
                     "registry": registry,
                     "replace": *replace,
                     "key": key,
-                    "algorithm": trusted.algorithm,
-                    "fingerprint": trusted.fingerprint,
-                    "source": format!("{:?}", trusted.source),
+                    "algorithm": outcome.trusted_key.algorithm,
+                    "fingerprint": outcome.trusted_key.fingerprint,
+                    "source": format!("{:?}", outcome.trusted_key.source),
                 }));
                 return Ok(());
             }
             let action = if *replace { "Re-pinned" } else { "Pinned" };
             printer.success(&format!(
                 "{action} trust key for registry '{}' ({})",
-                registry, trusted.fingerprint
+                registry, outcome.trusted_key.fingerprint
             ));
             Ok(())
         }
         TrustCommand::List { registry } => {
-            let registries = match registry {
-                Some(name) => {
-                    validate_registry_name(name)?;
-                    vec![name.clone()]
-                }
-                None => configured_registry_names(config),
-            };
+            let entries =
+                aos_registry_client::consumer_ops::trust_list(config, registry.as_deref())?;
             if printer.mode() == OutputMode::Json {
-                let entries = registries
+                let rendered = entries
                     .iter()
-                    .map(|name| {
-                        let keys = store
-                            .lookup_all(name)
+                    .map(|entry| {
+                        let keys = entry
+                            .keys
                             .iter()
                             .map(|key| {
                                 serde_json::json!({
@@ -116,46 +102,36 @@ pub fn run_trust(config: &ApmConfig, command: &TrustCommand, printer: &Printer) 
                             })
                             .collect::<Vec<_>>();
                         serde_json::json!({
-                            "registry": name,
+                            "registry": &entry.registry,
                             "keys": keys,
                         })
                     })
                     .collect::<Vec<_>>();
-                printer.json(&serde_json::json!(entries));
+                printer.json(&serde_json::json!(rendered));
                 return Ok(());
             }
-            if registries.is_empty() {
+            if entries.is_empty() {
                 printer.info("No configured registries to inspect.");
                 return Ok(());
             }
-            for name in registries {
-                let keys = store.lookup_all(&name);
-                if keys.is_empty() {
-                    printer.plain(&format!("{name}: no pinned keys"));
+            for entry in entries {
+                if entry.keys.is_empty() {
+                    printer.plain(&format!("{}: no pinned keys", entry.registry));
                     continue;
                 }
-                for key in keys {
+                for key in entry.keys {
                     printer.plain(&format!(
                         "{}: {} {} ({:?})",
-                        name, key.algorithm, key.fingerprint, key.source
+                        entry.registry, key.algorithm, key.fingerprint, key.source
                     ));
                 }
             }
             Ok(())
         }
         TrustCommand::Remove { registry } => {
-            validate_registry_name(registry)?;
-            let bootstrap_keys = config
-                .find_registry(registry)
-                .and_then(|(registry, _)| registry.signing.as_ref())
-                .and_then(|signing| signing.public_key.clone())
-                .into_iter()
-                .collect::<Vec<_>>();
-
-            if aos_registry_client::dry_run::active() {
-                let pinned = !store.lookup_all(registry).is_empty()
-                    || (!store.bootstrap_disabled(registry)? && !bootstrap_keys.is_empty());
-                if pinned {
+            let outcome = aos_registry_client::consumer_ops::trust_remove(config, registry)?;
+            if outcome.dry_run {
+                if outcome.removed {
                     printer.info(&format!(
                         "Would remove pinned trust keys for registry '{registry}'"
                     ));
@@ -167,18 +143,16 @@ pub fn run_trust(config: &ApmConfig, command: &TrustCommand, printer: &Printer) 
                 printer.info("Dry run: the trusted-key store is unchanged.");
                 return Ok(());
             }
-
-            let removed = store.remove_with_bootstrap_keys(registry, &bootstrap_keys)?;
             if printer.mode() == OutputMode::Json {
                 printer.json(&serde_json::json!({
                     "action": "trust_remove",
-                    "status": if removed { "removed" } else { "current" },
+                    "status": if outcome.removed { "removed" } else { "current" },
                     "registry": registry,
-                    "removed": removed,
+                    "removed": outcome.removed,
                 }));
                 return Ok(());
             }
-            if removed {
+            if outcome.removed {
                 printer.success(&format!(
                     "Removed pinned trust keys for registry '{registry}'"
                 ));
@@ -616,9 +590,9 @@ fn plan_retirement_resign(dir: &Path, survivors: &[String]) -> Result<ResignPlan
         }
     }
 
-    let names = git(dir, &["tag", "--list"])?;
+    let names = tag_names(dir)?;
     let mut affected_releases = Vec::new();
-    for name in names.lines() {
+    for name in &names {
         if release_tag_version(name).is_some() && !verify_tag_signature(dir, name, survivors)? {
             // Preserve the actual ref spelling: resolving a normalized alias
             // would inspect a different signed object or a nonexistent ref.

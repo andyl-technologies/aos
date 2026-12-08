@@ -423,6 +423,8 @@ fn capabilities() -> DirectUploadCapabilities {
         maximum_control_bytes: MAX_DIRECT_CONTROL_BYTES as u32,
         maximum_batch_items: MAX_DIRECT_BATCH_ITEMS as u32,
         maximum_batch_parts: MAX_DIRECT_BATCH_PARTS as u32,
+        maximum_inline_items: 0,
+        maximum_inline_object_bytes: WireInteger::new(0),
         maximum_object_bytes: WireInteger::new(MAX_DIRECT_OBJECT_BYTES),
         minimum_object_bytes: WireInteger::new(0),
         minimum_part_bytes: WireInteger::new(MIN_DIRECT_PART_BYTES),
@@ -740,4 +742,35 @@ fn required_capabilities_never_accept_absent_or_partial_actor_identity() {
         }
         assert!(changed.validate_for(&changed.target).is_err());
     }
+}
+
+#[test]
+fn inline_limits_are_paired_bounded_and_projected() {
+    let mut discovery = capabilities();
+    discovery.maximum_inline_items = MAX_DIRECT_INLINE_ITEMS as u32;
+    discovery.maximum_inline_object_bytes = WireInteger::new(MAX_DIRECT_INLINE_OBJECT_BYTES);
+    discovery.validate().unwrap();
+
+    let generated = crate::hub_v1::DirectUploadCapabilities::try_from(discovery.clone()).unwrap();
+    assert_eq!(
+        DirectUploadCapabilities::try_from(generated).unwrap(),
+        discovery
+    );
+
+    // Disabled limits stay absent from the closed document.
+    let disabled = serde_json::to_value(capabilities()).unwrap();
+    assert!(disabled.get("maximumInlineItems").is_none());
+    assert!(disabled.get("maximumInlineObjectBytes").is_none());
+
+    let mut unpaired = capabilities();
+    unpaired.maximum_inline_items = 1;
+    assert!(unpaired.validate().is_err());
+
+    let mut oversized = discovery.clone();
+    oversized.maximum_inline_object_bytes = WireInteger::new(MAX_DIRECT_INLINE_OBJECT_BYTES + 1);
+    assert!(oversized.validate().is_err());
+
+    let mut legacy = discovery;
+    legacy.transfer_mode = DirectAdvertisedTransferMode::Legacy;
+    assert!(legacy.validate().is_err());
 }

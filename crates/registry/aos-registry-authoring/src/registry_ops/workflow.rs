@@ -2,9 +2,13 @@
 
 use crate::registry_ops::channels::{CHANGE_ID_TRAILER, HUB_CHANGES_NS};
 use crate::registry_ops::config::{registry_dir, resolve_registry_name};
+pub(in crate::registry_ops) use crate::registry_ops::git::current_git_branch;
 use crate::registry_ops::git::{
-    commit_registry_paths, commit_staged_registry, current_git_head, git, git_raw, git_transport,
-    git_try, refresh_registry_object_store,
+    commit_registry_paths, commit_staged_registry, create_branch,
+    current_git_head, delete_branch, diff_name_status, diff_text, fetch_refspecs, is_ancestor,
+    list_branches, list_refs, log_commits, merge_branch, pull_origin, push_branch, ref_exists,
+    refresh_registry_object_store, reset_worktree_to_tree, rev_parse_oid, staged_changed_paths,
+    status_entries, switch_branch, untracked_files, upstream_branch,
 };
 use crate::registry_ops::publish::ensure_writable_registry_clone;
 use crate::registry_ops::signing::{ResolvedSigningKey, resolve_producer_signing_key};
@@ -41,11 +45,7 @@ pub async fn diff(
 
     if remote {
         let base = remote_diff_base(&dir)?;
-        let mut args = vec!["diff", &base, "HEAD"];
-        if stat {
-            args.push("--stat");
-        }
-        let output = git(&dir, &args)?;
+        let output = diff_text(&dir, Some((&base, "HEAD")), stat)?;
         // `clean` must come from the name-status entries, not `output`: with
         // `--stat`, libgit2's diffstat emits a `0 files changed, ...` summary
         // line even when nothing changed, so `output.is_empty()` is never true
@@ -69,12 +69,8 @@ pub async fn diff(
             printer.plain(&output);
         }
     } else {
-        let mut args = vec!["diff"];
-        if stat {
-            args.push("--stat");
-        }
-        let output = git(&dir, &args)?;
-        let untracked = untracked_diff_entries(&dir)?;
+        let output = diff_text(&dir, None, stat)?;
+        let untracked = untracked_files(&dir)?;
         let clean = output.is_empty() && untracked.is_empty();
         let output = diff_output_with_untracked(output, &untracked);
         if printer.mode() == OutputMode::Json {
@@ -102,20 +98,13 @@ pub async fn diff(
 /// configured upstream first, then `origin/<current-branch>`, then
 /// `origin/HEAD`.
 fn remote_diff_base(dir: &Path) -> Result<String> {
-    let (has_upstream, upstream, _) = git_try(
-        dir,
-        &[
-            "rev-parse",
-            "--abbrev-ref",
-            "--symbolic-full-name",
-            "@{upstream}",
-        ],
-    )?;
-    if has_upstream && !upstream.is_empty() {
+    if let Some(upstream) = upstream_branch(dir)?
+        && !upstream.is_empty()
+    {
         return Ok(upstream);
     }
 
-    let current_branch = git(dir, &["rev-parse", "--abbrev-ref", "HEAD"])?;
+    let current_branch = current_git_branch(dir)?;
     if current_branch != "HEAD" {
         let remote_branch = format!("origin/{current_branch}");
         if git_ref_exists(dir, &remote_branch)? {
@@ -133,17 +122,7 @@ fn remote_diff_base(dir: &Path) -> Result<String> {
 }
 
 fn git_ref_exists(dir: &Path, reference: &str) -> Result<bool> {
-    let (exists, _, _) = git_try(dir, &["rev-parse", "--verify", reference])?;
-    Ok(exists)
-}
-
-fn untracked_diff_entries(dir: &Path) -> Result<Vec<String>> {
-    let output = git(dir, &["ls-files", "--others", "--exclude-standard"])?;
-    Ok(output
-        .lines()
-        .filter(|line| !line.trim().is_empty())
-        .map(ToOwned::to_owned)
-        .collect())
+    ref_exists(dir, reference)
 }
 
 fn diff_output_with_untracked(mut output: String, untracked: &[String]) -> String {
@@ -171,17 +150,31 @@ fn diff_output_with_untracked(mut output: String, untracked: &[String]) -> Strin
 /// Fails when the registry cannot be resolved or git fails.
 pub async fn status(config: &ApmConfig, registry: Option<&str>, printer: &Printer) -> Result<()> {
     let dir = registry_dir(config, registry)?;
-    let raw_output = git_raw(&dir, &["status", "--short", "--untracked-files=all"])?;
-    let output = String::from_utf8_lossy(&raw_output);
+    let entries = status_entries(&dir)?;
     if printer.mode() == OutputMode::Json {
-        let entries = parse_status_short(&output);
+        let json_entries: Vec<_> = entries
+            .iter()
+            .map(|entry| {
+                serde_json::json!({
+                    "index": entry.index.to_string(),
+                    "worktree": entry.worktree.to_string(),
+                    "status": format!("{}{}", entry.index, entry.worktree),
+                    "path": entry.path,
+                })
+            })
+            .collect();
         printer.json(&serde_json::json!({
-            "clean": entries.is_empty(),
-            "entries": entries,
+            "clean": json_entries.is_empty(),
+            "entries": json_entries,
         }));
         return Ok(());
     }
-    printer.plain(output.trim());
+    let text = entries
+        .iter()
+        .map(|entry| entry.short_line())
+        .collect::<Vec<_>>()
+        .join("\n");
+    printer.plain(text.trim());
     Ok(())
 }
 
@@ -215,7 +208,7 @@ pub async fn commit_changes(
     let dir = config.scope.registries_path().join(&registry_name);
     ensure_writable_registry_clone(&registry_name, &dir)?;
 
-    let staged = git_raw(&dir, &["diff", "--cached", "--name-only"])?;
+    let staged = staged_changed_paths(&dir)?;
     if !staged.is_empty() {
         bail!(
             "registry '{registry_name}' already has staged changes; commit or unstage them before `apr commit`"
@@ -295,83 +288,60 @@ pub async fn log(
     printer: &Printer,
 ) -> Result<()> {
     let dir = registry_dir(config, registry)?;
+    let path_filter = match package {
+        Some(pkg) => {
+            validate_package_name(pkg)?;
+            let letter = first_letter(pkg);
+            Some(format!("packages/{letter}/{pkg}.toml"))
+        }
+        None => None,
+    };
 
-    let n_str = format!("-{n}");
-    let mut args = vec!["log", "--oneline", &n_str];
-
-    let path_filter;
-    if let Some(pkg) = package {
-        validate_package_name(pkg)?;
-        let letter = first_letter(pkg);
-        path_filter = format!("packages/{letter}/{pkg}.toml");
-        args.push("--");
-        args.push(&path_filter);
-    }
-
-    let output = git(&dir, &args)?;
+    let records = log_commits(&dir, None, path_filter.as_deref(), Some(n as usize))?;
     if printer.mode() == OutputMode::Json {
+        let commits: Vec<_> = records
+            .iter()
+            .map(|record| {
+                serde_json::json!({
+                    "hash": record.hash,
+                    "short_hash": record.short_hash,
+                    "subject": record.subject,
+                    "timestamp": record.timestamp,
+                })
+            })
+            .collect();
         printer.json(&serde_json::json!({
             "package": package,
             "limit": n,
-            "commits": git_log_entries(&dir, package, n)?,
+            "commits": commits,
         }));
         return Ok(());
     }
-    if output.is_empty() {
+    if records.is_empty() {
         printer.info("No commits found.");
     } else {
-        printer.plain(&output);
+        let output = records
+            .iter()
+            .map(|record| format!("{} {}", record.short_hash, record.subject))
+            .collect::<Vec<_>>()
+            .join("\n");
+        printer.plain(output.trim());
     }
 
     Ok(())
-}
-
-/// Parse `git status --short` lines into structured entries (index and
-/// worktree status characters plus the path).
-fn parse_status_short(output: &str) -> Vec<serde_json::Value> {
-    output
-        .lines()
-        .filter_map(|line| {
-            if line.len() < 3 {
-                return None;
-            }
-            let bytes = line.as_bytes();
-            let index = bytes[0] as char;
-            let worktree = bytes[1] as char;
-            let path = line[3..].to_string();
-            Some(serde_json::json!({
-                "index": index.to_string(),
-                "worktree": worktree.to_string(),
-                "status": line[..2].to_string(),
-                "path": path,
-            }))
-        })
-        .collect()
 }
 
 fn diff_name_status_entries(
     dir: &Path,
     range: Option<(&str, &str)>,
 ) -> Result<Vec<serde_json::Value>> {
-    let output = match range {
-        Some((base, head)) => git(dir, &["diff", "--name-status", base, head])?,
-        None => git(dir, &["diff", "--name-status"])?,
-    };
-    Ok(output
-        .lines()
-        .filter_map(|line| {
-            let mut fields = line.split('\t');
-            let status = fields.next()?;
-            let path = fields.next()?;
-            let new_path = fields.next();
-            let mut entry = serde_json::json!({
-                "status": status,
-                "path": path,
-            });
-            if let Some(new_path) = new_path {
-                entry["new_path"] = serde_json::json!(new_path);
-            }
-            Some(entry)
+    Ok(diff_name_status(dir, range)?
+        .into_iter()
+        .map(|entry| {
+            serde_json::json!({
+                "status": entry.status.to_string(),
+                "path": entry.path,
+            })
         })
         .collect())
 }
@@ -389,51 +359,6 @@ fn diff_name_status_entries_with_untracked(
         })
     }));
     Ok(entries)
-}
-
-/// Collect structured commit records for JSON output, using ASCII
-/// unit/record separators (`%x1f`/`%x1e`) so subjects containing newlines
-/// or tabs cannot corrupt the framing.
-fn git_log_entries(dir: &Path, package: Option<&str>, n: u32) -> Result<Vec<serde_json::Value>> {
-    let n_str = format!("-{n}");
-    let pretty = "%H%x1f%h%x1f%s%x1f%ct%x1e";
-    let pretty_arg = format!("--pretty=format:{pretty}");
-    let mut args = vec!["log", &n_str, &pretty_arg];
-
-    let path_filter;
-    if let Some(pkg) = package {
-        validate_package_name(pkg)?;
-        let letter = first_letter(pkg);
-        path_filter = format!("packages/{letter}/{pkg}.toml");
-        args.push("--");
-        args.push(&path_filter);
-    }
-
-    let output = git_raw(dir, &args)?;
-    let text = String::from_utf8_lossy(&output);
-    Ok(text
-        .split('\x1e')
-        .filter_map(|record| {
-            let record = record.trim_matches('\n');
-            if record.is_empty() {
-                return None;
-            }
-            let mut fields = record.split('\x1f');
-            let hash = fields.next()?;
-            let short_hash = fields.next()?;
-            let subject = fields.next()?;
-            let timestamp = fields
-                .next()
-                .and_then(|value| value.parse::<u64>().ok())
-                .unwrap_or_default();
-            Some(serde_json::json!({
-                "hash": hash,
-                "short_hash": short_hash,
-                "subject": subject,
-                "timestamp": timestamp,
-            }))
-        })
-        .collect())
 }
 
 /// `apr branch` subcommands: list, create, switch to, and delete branches
@@ -458,8 +383,16 @@ pub async fn run_branch(
                 }));
                 return Ok(());
             }
-            let output = git(&dir, &["branch", "-a"])?;
-            printer.plain(&output);
+            let branches = list_branches(&dir, true)?;
+            let output = branches
+                .iter()
+                .map(|branch| {
+                    let marker = if branch.is_head { "* " } else { "  " };
+                    format!("{marker}{}", branch.name)
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            printer.plain(output.trim());
             Ok(())
         }
         BranchCommand::Create { name, registry } => {
@@ -473,7 +406,7 @@ pub async fn run_branch(
                 printer.info("Dry run: no branch was created.");
                 return Ok(());
             }
-            git(&dir, &["branch", "--", name])?;
+            create_branch(&dir, name)?;
             if printer.mode() == OutputMode::Json {
                 printer.json(&serde_json::json!({
                     "action": "create",
@@ -497,7 +430,7 @@ pub async fn run_branch(
                 printer.info("Dry run: the checked-out branch is unchanged.");
                 return Ok(());
             }
-            git(&dir, &["switch", "--", name])?;
+            switch_branch(&dir, name)?;
             if printer.mode() == OutputMode::Json {
                 printer.json(&serde_json::json!({
                     "action": "switch",
@@ -521,7 +454,7 @@ pub async fn run_branch(
                 printer.info("Dry run: no branch was deleted.");
                 return Ok(());
             }
-            git(&dir, &["branch", "-d", "--", name])?;
+            delete_branch(&dir, name, false)?;
             if printer.mode() == OutputMode::Json {
                 printer.json(&serde_json::json!({
                     "action": "delete",
@@ -537,42 +470,23 @@ pub async fn run_branch(
     }
 }
 
-pub(in crate::registry_ops) fn current_git_branch(dir: &Path) -> Result<String> {
-    git(dir, &["rev-parse", "--abbrev-ref", "HEAD"])
-}
-
 /// Collect local and remote branch records (name, ref, commit, flags) for
 /// JSON output.
 pub(in crate::registry_ops) fn git_branch_entries(dir: &Path) -> Result<Vec<serde_json::Value>> {
     let current = current_git_branch(dir)?;
-    let output = git_raw(
-        dir,
-        &[
-            "for-each-ref",
-            "--format=%(refname)%00%(refname:short)%00%(objectname)%00",
-            "refs/heads",
-            "refs/remotes",
-        ],
-    )?;
-    let text = String::from_utf8_lossy(&output);
-    Ok(text
-        .lines()
-        .filter_map(|line| {
-            let mut fields = line.split('\0');
-            let refname = fields.next()?;
-            let short = fields.next()?;
-            let commit = fields.next()?;
-            if refname.is_empty() || short.is_empty() {
-                return None;
-            }
-            let remote = refname.starts_with("refs/remotes/");
-            Some(serde_json::json!({
-                "name": short,
-                "ref": refname,
-                "commit": commit,
+    Ok(list_refs(dir, &["refs/heads", "refs/remotes"])?
+        .into_iter()
+        .filter(|entry| !entry.refname.is_empty() && !entry.short_name.is_empty())
+        .map(|entry| {
+            let remote = entry.refname.starts_with("refs/remotes/");
+            let is_current = !remote && entry.short_name == current;
+            serde_json::json!({
+                "name": entry.short_name,
+                "ref": entry.refname,
+                "commit": entry.oid,
                 "remote": remote,
-                "current": !remote && short == current,
-            }))
+                "current": is_current,
+            })
         })
         .collect())
 }
@@ -626,12 +540,10 @@ pub async fn run_change(
 }
 
 /// Fetch the remote's `refs/hub/changes/*` into the local clone, mirroring them
-/// under the same namespace. Returns nothing; the refs are then readable
-/// locally with `git for-each-ref`/`git log`.
+/// under the same namespace.
 fn fetch_change_refs(dir: &Path) -> Result<()> {
     let refspec = format!("+{HUB_CHANGES_NS}*:{HUB_CHANGES_NS}*");
-    git_transport(dir, &["fetch", "origin", &refspec, "--force"])?;
-    Ok(())
+    fetch_refspecs(dir, "origin", &[refspec.as_str()])
 }
 
 /// The local ref path for change request `id`.
@@ -649,35 +561,27 @@ struct DiscoveredChange {
 
 /// List the change requests mirrored under `refs/hub/changes/*`.
 fn discover_changes(dir: &Path) -> Result<Vec<DiscoveredChange>> {
-    let listing = git(
-        dir,
-        &[
-            "for-each-ref",
-            "--format=%(refname)%09%(objectname)%09%(contents:subject)",
-            HUB_CHANGES_NS,
-        ],
-    )?;
     let mut out = Vec::new();
-    for line in listing.lines().filter(|l| !l.trim().is_empty()) {
-        let mut parts = line.splitn(3, '\t');
-        let (Some(refname), Some(commit)) = (parts.next(), parts.next()) else {
-            continue;
-        };
-        let summary = parts.next().unwrap_or("").to_string();
-        let id = refname
+    for entry in list_refs(dir, &[HUB_CHANGES_NS])? {
+        let id = entry
+            .refname
             .strip_prefix(HUB_CHANGES_NS)
-            .unwrap_or(refname)
+            .unwrap_or(&entry.refname)
             .to_string();
-        let body = git(dir, &["log", "-1", "--format=%B", commit]).unwrap_or_default();
-        let change_id_trailer = body.lines().find_map(|l| {
-            l.trim()
+        let body = log_commits(dir, Some(&entry.oid), None, Some(1))
+            .ok()
+            .and_then(|mut commits| commits.pop())
+            .map(|commit| commit.message)
+            .unwrap_or_default();
+        let change_id_trailer = body.lines().find_map(|line| {
+            line.trim()
                 .strip_prefix(&format!("{CHANGE_ID_TRAILER}:"))
                 .map(|rest| rest.trim().to_string())
         });
         out.push(DiscoveredChange {
             id,
-            commit: commit.to_string(),
-            summary,
+            commit: entry.oid,
+            summary: entry.subject,
             change_id_trailer,
         });
     }
@@ -734,11 +638,7 @@ async fn change_show(
     if !git_ref_exists(&dir, &reference)? {
         bail!("no change request '{id}' (looked for {reference})");
     }
-    let mut args = vec!["diff", "HEAD", reference.as_str()];
-    if stat {
-        args.push("--stat");
-    }
-    let output = git(&dir, &args)?;
+    let output = diff_text(&dir, Some(("HEAD", reference.as_str())), stat)?;
     if printer.mode() == OutputMode::Json {
         printer.json(&serde_json::json!({
             "id": id,
@@ -783,8 +683,7 @@ async fn change_merge(
     // The draft must be a fast-forward of HEAD: the current tip is an ancestor
     // of the draft, so replaying its tree is an unambiguous promotion (not a
     // merge). A stale draft (HEAD moved on past its base) is rejected.
-    let (is_ancestor, _, _) = git_try(&dir, &["merge-base", "--is-ancestor", "HEAD", &reference])?;
-    if !is_ancestor {
+    if !is_ancestor(&dir, "HEAD", &reference)? {
         bail!(
             "change request '{id}' is not a fast-forward of the current branch HEAD; \
              it was branched from an older commit — re-create the change against the \
@@ -793,7 +692,7 @@ async fn change_merge(
     }
 
     // Show the diff so the maintainer reviews exactly what they are signing.
-    let diff = git(&dir, &["diff", "HEAD", &reference])?;
+    let diff = diff_text(&dir, Some(("HEAD", reference.as_str())), false)?;
     if !diff.is_empty() {
         printer.plain(&diff);
     }
@@ -817,9 +716,13 @@ async fn change_merge(
 
     // Replay the draft's tree onto the working tree + index, then commit it as a
     // fresh, roster-signed child of HEAD (a cherry-pick of the change).
-    let change_commit = git(&dir, &["rev-parse", &reference])?;
-    git(&dir, &["read-tree", "-u", "--reset", &change_commit])?;
-    let subject = git(&dir, &["log", "-1", "--format=%s", &reference])?;
+    let change_commit = rev_parse_oid(&dir, &reference)?;
+    reset_worktree_to_tree(&dir, &change_commit)?;
+    let subject = log_commits(&dir, Some(&reference), None, Some(1))?
+        .into_iter()
+        .next()
+        .map(|commit| commit.subject)
+        .unwrap_or_default();
     let message = format!("{subject}\n\npromoted from change request {id}");
     commit_staged_registry(&dir, &message, Some(signing_key.path()))?;
 
@@ -827,9 +730,9 @@ async fn change_merge(
     // push the branch.
     refresh_registry_object_store(&dir)?;
     let branch = current_git_branch(&dir)?;
-    git_transport(&dir, &["push", "origin", &branch])?;
+    push_branch(&dir, "origin", Some(&branch), false)?;
 
-    let new_commit = git(&dir, &["rev-parse", "HEAD"])?;
+    let new_commit = current_git_head(&dir)?;
     if printer.mode() == OutputMode::Json {
         printer.json(&serde_json::json!({
             "id": id,
@@ -876,21 +779,6 @@ pub async fn push(
         .map(ToOwned::to_owned)
         .unwrap_or_else(|| current.clone());
 
-    let mut args = vec!["push"];
-    if set_upstream {
-        args.push("-u");
-    }
-    if force {
-        args.push("--force");
-    }
-    if let Some(b) = branch {
-        args.push("origin");
-        args.push(b);
-    } else if set_upstream {
-        args.push("origin");
-        args.push(&current);
-    }
-
     if aos_registry_client::dry_run::active() {
         printer.info(&format!(
             "Would push branch '{pushed_branch}' of {} to origin",
@@ -906,7 +794,9 @@ pub async fn push(
         return Ok(());
     }
 
-    let output = git_transport(&dir, &args)?;
+    let push_target = branch.or(set_upstream.then_some(current.as_str()));
+    push_branch(&dir, "origin", push_target, force)?;
+    let output = String::new();
     if printer.mode() == OutputMode::Json {
         printer.json(&serde_json::json!({
             "action": "push",
@@ -919,9 +809,6 @@ pub async fn push(
             "output": output,
         }));
         return Ok(());
-    }
-    if !output.is_empty() {
-        printer.plain(&output);
     }
     printer.success("Pushed.");
 
@@ -944,11 +831,6 @@ pub async fn pull(
 ) -> Result<()> {
     let dir = registry_dir(config, registry)?;
 
-    let mut args = vec!["pull"];
-    if rebase {
-        args.push("--rebase");
-    }
-
     if aos_registry_client::dry_run::active() {
         let strategy = if rebase { "rebasing onto" } else { "merging" };
         printer.info(&format!(
@@ -959,7 +841,7 @@ pub async fn pull(
         return Ok(());
     }
 
-    let output = git_transport(&dir, &args)?;
+    let output = pull_origin(&dir, rebase)?;
     if printer.mode() == OutputMode::Json {
         printer.json(&serde_json::json!({
             "action": "pull",
@@ -997,16 +879,6 @@ pub async fn merge(
     let dir = registry_dir(config, registry)?;
     validate_branch_name(branch)?;
 
-    let mut args = vec!["merge"];
-    if no_ff {
-        args.push("--no-ff");
-    }
-    if squash {
-        args.push("--squash");
-    }
-    args.push("--");
-    args.push(branch);
-
     if aos_registry_client::dry_run::active() {
         printer.info(&format!(
             "Would merge '{branch}' into '{}' in {}",
@@ -1023,7 +895,7 @@ pub async fn merge(
         return Ok(());
     }
 
-    let output = git(&dir, &args)?;
+    let output = merge_branch(&dir, branch, no_ff, squash)?;
     if printer.mode() == OutputMode::Json {
         printer.json(&serde_json::json!({
             "action": "merge",

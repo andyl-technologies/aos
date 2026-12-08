@@ -15,92 +15,23 @@
     else "";
 in
   mkDerivation {
-    platformSupport = {
-      build = [{abi = ["gnu"]; os = ["linux"];}];
-      host = [{abi = ["gnu"]; cpu = ["x86_64" "aarch64"]; os = ["linux"];} {abi = ["darwin"]; cpu = ["x86_64" "aarch64"]; os = ["darwin"];}];
-      target = [];
-      role = "public-package";
-    };
+    platformSupport = lib.packagePlatform.presets.linuxAndDarwinPublic;
     pname = "nghttp3";
-    smokeTest = lib.qualification.commandProbe {
-      "primary" = {
-        "artifacts" = [];
-        "expected" = "The linked library reports the compiled nghttp3 version.";
-        "files" = {
-          "primary.c" = "#include <stdio.h>\nstatic int pass(void) { return puts(\"nghttp3 primary passed\") == EOF; }\nstatic int reject(void) {\n    fputs(\"nghttp3 rejected invalid input\\n\", stderr);\n    return 7;\n}\n#include <string.h>\n#include <nghttp3/nghttp3.h>\nint main(void) {\n    const nghttp3_info *info = nghttp3_version(0);\n    int valid = info != NULL && info->version_num == NGHTTP3_VERSION_NUM\n        && strcmp(info->version_str, NGHTTP3_VERSION) == 0;\n    return valid ? pass() : 2;\n}\n\n";
-        };
-        "input" = "A runtime version query with no minimum version.";
-        "operation" = "Query nghttp3_version and compare it with the public header constants.";
-        "steps" = [
-          {
-            "argv" = [
-              "@cc@"
-              "primary.c"
-              "-I@out@/include"
-              "-L@out@/lib"
-              "-Wl,-rpath,@out@/lib"
-              "-lnghttp3"
-              "-o"
-              "primary-check"
-            ];
-            "exit_code" = 0;
-            "stdout" = {
-              "exact" = "";
-            };
-          }
-          {
-            "argv" = [
-              "@work@/primary/primary-check"
-            ];
-            "exit_code" = 0;
-            "stderr" = {
-              "exact" = "";
-            };
-            "stdout" = {
-              "exact" = "nghttp3 primary passed\n";
-            };
-          }
-        ];
+    smokeTest = lib.qualification.cCompileProbe {
+      compileFlags = ["-I@out@/include" "-L@out@/lib" "-Wl,-rpath,@out@/lib" "-lnghttp3"];
+      primary = {
+        input = "A runtime version query with no minimum version.";
+        operation = "Query nghttp3_version and compare it with the public header constants.";
+        expected = "The linked library reports the compiled nghttp3 version.";
+        source = "#include <stdio.h>\nstatic int pass(void) { return puts(\"nghttp3 primary passed\") == EOF; }\nstatic int reject(void) {\n    fputs(\"nghttp3 rejected invalid input\\n\", stderr);\n    return 7;\n}\n#include <string.h>\n#include <nghttp3/nghttp3.h>\nint main(void) {\n    const nghttp3_info *info = nghttp3_version(0);\n    int valid = info != NULL && info->version_num == NGHTTP3_VERSION_NUM\n        && strcmp(info->version_str, NGHTTP3_VERSION) == 0;\n    return valid ? pass() : 2;\n}\n\n";
+        stdout = "nghttp3 primary passed\n";
       };
-      "badInput" = {
-        "artifacts" = [];
-        "expected" = "Nghttp3 rejects the requirement by returning null.";
-        "files" = {
-          "bad-input.c" = "#include <stdio.h>\nstatic int pass(void) { return puts(\"nghttp3 primary passed\") == EOF; }\nstatic int reject(void) {\n    fputs(\"nghttp3 rejected invalid input\\n\", stderr);\n    return 7;\n}\n#include <nghttp3/nghttp3.h>\nint main(void) {\n    return nghttp3_version(0xffffff) == NULL ? reject() : 2;\n}\n\n";
-        };
-        "input" = "A minimum nghttp3 version greater than any 24-bit release.";
-        "operation" = "Query nghttp3_version with the unsupported minimum.";
-        "steps" = [
-          {
-            "argv" = [
-              "@cc@"
-              "bad-input.c"
-              "-I@out@/include"
-              "-L@out@/lib"
-              "-Wl,-rpath,@out@/lib"
-              "-lnghttp3"
-              "-o"
-              "bad-input-check"
-            ];
-            "exit_code" = 0;
-            "stdout" = {
-              "exact" = "";
-            };
-          }
-          {
-            "argv" = [
-              "@work@/bad-input/bad-input-check"
-            ];
-            "exit_code" = 7;
-            "observes_rejection" = true;
-            "stderr" = {
-              "exact" = "nghttp3 rejected invalid input\n";
-            };
-            "stdout" = {
-              "exact" = "";
-            };
-          }
-        ];
+      badInput = {
+        input = "A minimum nghttp3 version greater than any 24-bit release.";
+        operation = "Query nghttp3_version with the unsupported minimum.";
+        expected = "Nghttp3 rejects the requirement by returning null.";
+        source = "#include <stdio.h>\nstatic int pass(void) { return puts(\"nghttp3 primary passed\") == EOF; }\nstatic int reject(void) {\n    fputs(\"nghttp3 rejected invalid input\\n\", stderr);\n    return 7;\n}\n#include <nghttp3/nghttp3.h>\nint main(void) {\n    return nghttp3_version(0xffffff) == NULL ? reject() : 2;\n}\n\n";
+        stderr = "nghttp3 rejected invalid input\n";
       };
     };
 

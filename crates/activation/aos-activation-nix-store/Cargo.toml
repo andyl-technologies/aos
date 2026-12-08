@@ -1,7 +1,7 @@
 [package]
 name = "aos-activation-nix-store"
 version = "0.1.0"
-edition = "2024"
+edition.workspace = true
 license.workspace = true
 
 [dependencies]
@@ -22,3 +22,6 @@ tempfile.workspace = true
 [[bin]]
 name = "aos-nix-store-provider"
 path = "src/main.rs"
+
+[lints]
+workspace = true

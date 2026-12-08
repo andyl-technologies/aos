@@ -13,7 +13,6 @@
   headerTest = builtins.readFile ../../crates/crucible/crucible-qemu-shmem/tests/generated_abi_header.rs;
   defaultChecks = builtins.readFile ./default.nix;
 
-
   inherit (import ./_lib.nix {inherit lib;}) hasInfix failuresFor forbiddenFor;
 
   failures =

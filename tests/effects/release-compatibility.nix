@@ -98,7 +98,8 @@ in {
             };
           }
         ];
-      }).documentation;
+      })
+      .documentation;
   in
     assert reference.abilities.example.ensure.inputDefaults == [["optional"]];
     assert (builtins.head (builtins.filter (option: option.path == ["example"]) reference.options)).hasDefault; true;

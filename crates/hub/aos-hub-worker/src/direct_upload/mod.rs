@@ -28,6 +28,9 @@ mod complete;
 #[cfg(any(target_arch = "wasm32", test))]
 mod control;
 
+#[cfg(any(target_arch = "wasm32", test))]
+mod inline;
+
 #[cfg(target_arch = "wasm32")]
 mod effects;
 

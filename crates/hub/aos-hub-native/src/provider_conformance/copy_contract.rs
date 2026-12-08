@@ -250,6 +250,9 @@ fn validate(report: &Report, journal: &Path) -> Result<u64> {
         phase_observations(report, phase, 1, false, &[401, 403, 404])?;
         expected_observations += 1;
     }
+    // The trailing optional conditional PUT experiment is independent of the
+    // copy properties; only its well-formed population is admitted here.
+    expected_observations += super::conditional_put::validate(report)?;
     ensure!(
         report.observations.len() == expected_observations,
         "copy report includes unrecognized phase population"

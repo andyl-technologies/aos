@@ -1,0 +1,53 @@
+{
+  "policy": {
+    "users": 100,
+    "admins": 200,
+    "uidBase": 1048576,
+    "projectBase": 10000,
+    "subnet": "10.200.0.0/24",
+    "capacity": 2,
+    "pool": 1000,
+    "maxPerUser": 1,
+    "maxDisk": 800,
+    "maxMemory": 268435456,
+    "maxCpu": 100,
+    "maxTasks": 64,
+    "images": [
+      "/nix/store/base-image"
+    ],
+    "attachRoots": [
+      "home"
+    ],
+    "secretRoots": [
+      "home"
+    ],
+    "socketRoots": [
+      "home"
+    ],
+    "destinations": [],
+    "internet": false,
+    "publishLow": 10000,
+    "publishHigh": 20000,
+    "init": "/nix/store/init-bin"
+  },
+  "existing": [
+    {
+      "owner": 1000,
+      "disk": 600
+    }
+  ],
+  "requests": [
+    {
+      "owner": 1000,
+      "disk": 100
+    },
+    {
+      "owner": 1001,
+      "disk": 500
+    },
+    {
+      "owner": 1001,
+      "disk": 400
+    }
+  ]
+}

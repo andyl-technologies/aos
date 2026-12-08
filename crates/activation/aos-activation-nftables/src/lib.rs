@@ -8,14 +8,17 @@
 #![forbid(unsafe_code)]
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::{self, OpenOptions};
-use std::io::{Read as _, Write as _};
-use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+use std::fs;
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
+use std::process::{Command, Output};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result, bail, ensure};
 use aos_activation::activation::{Action, Invocation};
+use aos_activation::provider::{
+    JsonMarkerEncoding, JsonMarkerStore, LockMode, NativeProvider, StateDirLock,
+    run_command_bounded, validate_purpose_action,
+};
 use aos_core::Sha256Digest;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -23,8 +26,9 @@ use serde_json::{Value, json};
 const STATE_ROOT: &str = "/var/lib/aos/network-ruleset";
 const TABLE_FAMILY: &str = "inet";
 const TABLE_NAME: &str = "aos_filter";
-const MAX_MARKER_BYTES: u64 = 1024 * 1024;
+const MAX_MARKER_BYTES: usize = 1024 * 1024;
 const MAX_OBSERVATION_BYTES: usize = 8 * 1024 * 1024;
+const MAX_STDERR_BYTES: u64 = 256 * 1024;
 const NFT_EXECUTABLE: &str = match option_env!("AOS_NFT_EXECUTABLE") {
     Some(path) => path,
     None => "/nonexistent/aos-nft",
@@ -118,20 +122,10 @@ impl NetworkRulesetProvider {
     /// # Errors
     /// Returns an error for invalid input, conflicting ownership, drift, malformed
     /// retained state, a concurrent invocation, or a failed nftables transaction.
+    #[allow(clippy::disallowed_methods)]
     pub fn handle(&self, purpose: &str, bytes: &[u8]) -> Result<Vec<u8>> {
         let invocation: Invocation = serde_json::from_slice(bytes)?;
-        ensure!(
-            matches!(purpose, "apply" | "remove" | "observe"),
-            "unsupported handler action"
-        );
-        ensure!(
-            purpose == "observe"
-                || matches!(
-                    (purpose, invocation.action),
-                    ("apply", Action::Apply) | ("remove", Action::Remove)
-                ),
-            "action differs from invocation"
-        );
+        validate_purpose_action(purpose, invocation.action)?;
         let identity = &invocation.effect.identity;
         ensure!(
             identity.len() >= 3
@@ -142,25 +136,14 @@ impl NetworkRulesetProvider {
         let request: RulesetRequest = serde_json::from_value(invocation.input.clone())?;
         validate_request(&request)?;
 
-        fs::create_dir_all(&self.state_root)?;
-        ensure!(
-            !fs::symlink_metadata(&self.state_root)?
-                .file_type()
-                .is_symlink(),
-            "state root is a symlink"
-        );
-        fs::set_permissions(&self.state_root, fs::Permissions::from_mode(0o700))?;
-        let lock = OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .read(true)
-            .write(true)
-            .mode(0o600)
-            .open(self.state_root.join("lock"))?;
-        lock.try_lock().context("locking the host ruleset")?;
+        let _lock = StateDirLock::acquire_with(&self.state_root, "lock", LockMode::NonBlocking)
+            .context("locking the host ruleset")?;
 
+        let deadline = Instant::now()
+            .checked_add(Duration::from_millis(invocation.effect.timeout_ms))
+            .context("nftables invocation deadline overflow")?;
         let marker = self.read_marker()?;
-        let observed = self.observed_digest()?;
+        let observed = self.observed_digest(deadline)?;
         let status = classify_receipt(
             invocation.action,
             &invocation.id,
@@ -191,9 +174,9 @@ impl NetworkRulesetProvider {
                     revision: invocation.revision.clone(),
                     observed_digest: None,
                 })?;
-                self.apply(&request)?;
+                self.apply(&request, deadline)?;
                 let digest = self
-                    .observed_digest()?
+                    .observed_digest(deadline)?
                     .context("applied ruleset is absent")?;
                 self.write_marker(&StateMarker {
                     id: invocation.id,
@@ -208,7 +191,7 @@ impl NetworkRulesetProvider {
                         status == "retry-safe",
                         "refusing to remove a conflicted or drifted table"
                     );
-                    self.remove_table_if_present()?;
+                    self.remove_table_if_present(deadline)?;
                     fs::remove_file(self.state_root.join("claim.json"))?;
                     fs::File::open(&self.state_root)?.sync_all()?;
                 }
@@ -219,21 +202,11 @@ impl NetworkRulesetProvider {
         serde_json::to_vec(&result).context("encoding native ruleset result")
     }
 
-    fn apply(&self, desired: &RulesetRequest) -> Result<()> {
-        let replacement = render_replacement(desired, self.table_exists()?);
-        let mut child = Command::new(&self.nft)
-            .args(["--file", "-"])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .spawn()
-            .context("starting nftables ruleset transaction")?;
-        child
-            .stdin
-            .take()
-            .context("nftables omitted stdin")?
-            .write_all(replacement.as_bytes())?;
-        let output = child.wait_with_output()?;
+    fn apply(&self, desired: &RulesetRequest, deadline: Instant) -> Result<()> {
+        let replacement = render_replacement(desired, self.table_exists(deadline)?);
+        let output = self
+            .run_nft(&["--file", "-"], Some(replacement.into_bytes()), deadline)
+            .context("running nftables ruleset transaction")?;
         ensure!(
             output.status.success(),
             "nftables rejected the ruleset: {}",
@@ -242,22 +215,21 @@ impl NetworkRulesetProvider {
         Ok(())
     }
 
-    fn observed_digest(&self) -> Result<Option<Sha256Digest>> {
-        if !self.table_exists()? {
+    fn observed_digest(&self, deadline: Instant) -> Result<Option<Sha256Digest>> {
+        if !self.table_exists(deadline)? {
             return Ok(None);
         }
-        let output = Command::new(&self.nft)
-            .args(["-j", "list", "table", TABLE_FAMILY, TABLE_NAME])
-            .output()
+        let output = self
+            .run_nft(
+                &["-j", "list", "table", TABLE_FAMILY, TABLE_NAME],
+                None,
+                deadline,
+            )
             .context("observing nftables ruleset")?;
         ensure!(
             output.status.success(),
             "nftables could not observe its owned table: {}",
             String::from_utf8_lossy(&output.stderr)
-        );
-        ensure!(
-            output.stdout.len() <= MAX_OBSERVATION_BYTES,
-            "nftables observation exceeds its bound"
         );
         let value: serde_json::Value =
             serde_json::from_slice(&output.stdout).context("decoding nftables JSON observation")?;
@@ -267,19 +239,14 @@ impl NetworkRulesetProvider {
         )?))
     }
 
-    fn table_exists(&self) -> Result<bool> {
-        let output = Command::new(&self.nft)
-            .args(["-j", "list", "tables"])
-            .output()
+    fn table_exists(&self, deadline: Instant) -> Result<bool> {
+        let output = self
+            .run_nft(&["-j", "list", "tables"], None, deadline)
             .context("listing nftables tables")?;
         ensure!(
             output.status.success(),
             "nftables could not list tables: {}",
             String::from_utf8_lossy(&output.stderr)
-        );
-        ensure!(
-            output.stdout.len() <= MAX_OBSERVATION_BYTES,
-            "nftables table inventory exceeds its bound"
         );
         let value: serde_json::Value =
             serde_json::from_slice(&output.stdout).context("decoding nftables table inventory")?;
@@ -295,13 +262,16 @@ impl NetworkRulesetProvider {
         }))
     }
 
-    fn remove_table_if_present(&self) -> Result<()> {
-        if !self.table_exists()? {
+    fn remove_table_if_present(&self, deadline: Instant) -> Result<()> {
+        if !self.table_exists(deadline)? {
             return Ok(());
         }
-        let output = Command::new(&self.nft)
-            .args(["delete", "table", TABLE_FAMILY, TABLE_NAME])
-            .output()
+        let output = self
+            .run_nft(
+                &["delete", "table", TABLE_FAMILY, TABLE_NAME],
+                None,
+                deadline,
+            )
             .context("removing nftables ruleset")?;
         ensure!(
             output.status.success(),
@@ -311,34 +281,48 @@ impl NetworkRulesetProvider {
         Ok(())
     }
 
+    #[allow(clippy::disallowed_methods)]
+    fn run_nft(
+        &self,
+        args: &[&str],
+        stdin_bytes: Option<Vec<u8>>,
+        deadline: Instant,
+    ) -> Result<Output> {
+        let remaining = deadline
+            .checked_duration_since(Instant::now())
+            .context("nftables command deadline expired")?;
+        let timeout_ms = u64::try_from(remaining.as_millis()).unwrap_or(u64::MAX);
+        ensure!(timeout_ms > 0, "nftables command deadline expired");
+
+        let mut command = Command::new(&self.nft);
+        command.args(args);
+        run_command_bounded(
+            command,
+            stdin_bytes.as_deref(),
+            timeout_ms,
+            MAX_OBSERVATION_BYTES as u64,
+            MAX_STDERR_BYTES,
+        )
+        .context("running nftables executable")
+    }
+
+    fn marker_store(&self) -> JsonMarkerStore<StateMarker> {
+        JsonMarkerStore::new(&self.state_root, MAX_MARKER_BYTES, "ruleset receipt")
+            .with_encoding(JsonMarkerEncoding::Standard)
+    }
+
     fn read_marker(&self) -> Result<Option<StateMarker>> {
-        let file = match fs::File::open(self.state_root.join("claim.json")) {
-            Ok(file) => file,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(error) => return Err(error).context("reading ruleset receipt"),
-        };
-        let mut bytes = Vec::new();
-        file.take(MAX_MARKER_BYTES + 1).read_to_end(&mut bytes)?;
-        ensure!(
-            u64::try_from(bytes.len())? <= MAX_MARKER_BYTES,
-            "receipt exceeds bound"
-        );
-        Ok(Some(serde_json::from_slice(&bytes)?))
+        self.marker_store().read("claim.json")
     }
 
     fn write_marker(&self, marker: &StateMarker) -> Result<()> {
-        let temporary = self.state_root.join("claim.tmp");
-        let mut file = OpenOptions::new()
-            .create(true)
-            .truncate(true)
-            .write(true)
-            .mode(0o600)
-            .open(&temporary)?;
-        file.write_all(&serde_json::to_vec(marker)?)?;
-        file.sync_all()?;
-        fs::rename(temporary, self.state_root.join("claim.json"))?;
-        fs::File::open(&self.state_root)?.sync_all()?;
-        Ok(())
+        self.marker_store().write("claim.json", marker)
+    }
+}
+
+impl NativeProvider for NetworkRulesetProvider {
+    fn handle(&self, purpose: &str, input: &[u8]) -> Result<Vec<u8>> {
+        Self::handle(self, purpose, input)
     }
 }
 
@@ -642,5 +626,68 @@ mod tests {
             classify_receipt(Action::Remove, "owned", "old", None, None, None),
             "absent"
         );
+    }
+
+    #[test]
+    fn marker_read_rejects_symlinks_and_write_uses_unique_temporaries() {
+        let dir = tempfile::tempdir().unwrap();
+        let provider = NetworkRulesetProvider {
+            nft: PathBuf::from("/nonexistent/nft"),
+            state_root: dir.path().to_path_buf(),
+        };
+        let marker = StateMarker {
+            id: "owned".into(),
+            revision: "rev1".into(),
+            observed_digest: None,
+        };
+        provider.write_marker(&marker).unwrap();
+        assert_eq!(provider.read_marker().unwrap().unwrap().id, "owned");
+
+        let target = dir.path().join("outside");
+        fs::write(&target, b"{}").unwrap();
+        fs::remove_file(dir.path().join("claim.json")).unwrap();
+        std::os::unix::fs::symlink(&target, dir.path().join("claim.json")).unwrap();
+        assert!(provider.read_marker().is_err());
+    }
+
+    #[test]
+    #[allow(clippy::disallowed_methods)]
+    fn run_nft_enforces_deadline_and_clears_environment() {
+        let find_bin = |name: &str| {
+            std::env::var_os("PATH").and_then(|paths| {
+                std::env::split_paths(&paths)
+                    .map(|dir| dir.join(name))
+                    .find(|candidate| candidate.is_file())
+            })
+        };
+        let (Some(shell), Some(sleep)) = (find_bin("sh"), find_bin("sleep")) else {
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let provider = NetworkRulesetProvider {
+            nft: shell,
+            state_root: dir.path().to_path_buf(),
+        };
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let env_output = provider
+            .run_nft(&["-c", "printf '%s' \"${HOME-}\""], None, deadline)
+            .unwrap();
+        assert!(env_output.status.success());
+        assert!(
+            env_output.stdout.is_empty(),
+            "HOME leaked into cleared environment: {:?}",
+            String::from_utf8_lossy(&env_output.stdout)
+        );
+
+        let started = Instant::now();
+        let short_deadline = Instant::now() + Duration::from_millis(100);
+        let script = format!("({} 30) & wait", sleep.display());
+        assert!(
+            provider
+                .run_nft(&["-c", &script], None, short_deadline)
+                .is_err()
+        );
+        assert!(started.elapsed() < Duration::from_secs(5));
     }
 }

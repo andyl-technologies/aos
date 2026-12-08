@@ -9,11 +9,9 @@ use crate::digest::Sha256Digest;
 use crate::evidence::Outcome;
 use crate::qualification::{QualificationMethod, QualificationPhase};
 use crate::release_tests::{
-    CheckResult, NATIVE_ADAPTER_MATRIX_OBSERVATION_V1, NATIVE_ADAPTER_MATRIX_REQUIREMENT,
-    NativeAdapterCellObservation, NativeAdapterMatrixComponentIdentity,
-    NativeAdapterMatrixEnvironment, NativeAdapterMatrixEnvironmentStatus,
-    NativeAdapterMatrixObservation, NativeAdapterPostconditionProbe, QualificationObservation,
-    QualificationPredecessor, ReleaseTest, native_adapter_matrix_check, validate_matrix_for_case,
+    CheckResult, NATIVE_ADAPTER_MATRIX_REQUIREMENT, NativeAdapterMatrixEnvironmentStatus,
+    NativeAdapterMatrixObservation, QualificationObservation, QualificationPredecessor,
+    ReleaseTest, native_adapter_matrix_check, validate_matrix_for_case,
     validate_native_adapter_matrix_observation, validate_native_adapter_matrix_spec,
 };
 
@@ -42,105 +40,6 @@ fn matrix_spec_mut(case: &mut ReleaseTest) -> &mut crate::release_tests::NativeA
 }
 
 fn fixture() -> Result<(ReleaseTest, Sha256Digest, NativeAdapterMatrixObservation)> {
-    let spec = crate::test_support::qualification::native_adapter_matrix_spec();
-    let component =
-        |name: &str, component_digest: Sha256Digest| NativeAdapterMatrixComponentIdentity {
-            name: name.into(),
-            version: "fixture-v1".into(),
-            digest: component_digest,
-        };
-    let executor_digest = digest("executor");
-    let environment = NativeAdapterMatrixEnvironment {
-        schema_version: "aos.release.native-adapter-matrix-environment/v1".into(),
-        status: NativeAdapterMatrixEnvironmentStatus::Production,
-        platform: crate::platform::Platform::X86_64Linux,
-        scenario_registry_digest: executor_digest,
-        candidate_subjects_digest: digest("subjects"),
-        predecessor_manifest_digest: digest("predecessor"),
-        unqualified_reason: None,
-        cohort: Some("fixture-cohort".into()),
-        qemu: Some(component("qemu", digest("qemu"))),
-        firmware: Some(component("firmware", digest("firmware"))),
-        guest_kernel: Some(component("guest-kernel", digest("guest kernel"))),
-        fault_injection_tool: Some(component("fault-injection-tool", digest("fault tool"))),
-        harness: Some(component("matrix-harness", digest("harness closure"))),
-    };
-    let environment_digest = Sha256Digest::of_bytes(crate::canonical::to_vec(&environment)?);
-    let cells = spec
-        .cells
-        .iter()
-        .map(|cell| {
-            let cell_digest = Sha256Digest::of_bytes(crate::canonical::to_vec(cell)?);
-            let cohort_subject = serde_json::json!({
-                "schema": "aos.release.native-adapter-cell-cohort-subject/v1",
-                "cell_id": cell.id,
-                "cell_digest": cell_digest,
-                "boundary": cell.boundary,
-                "failure": cell.failure,
-                "candidate": cell.candidate,
-                "predecessor": cell.predecessor,
-                "subject": {
-                    "schema": "aos.test.native-adapter-cohort-subject/v1",
-                    "operation": cell.id,
-                },
-            });
-            let cohort_subject_digest =
-                Sha256Digest::of_bytes(crate::canonical::to_vec(&cohort_subject)?);
-            let disposition = match &cell.disposition {
-                crate::release_tests::NativeAdapterDispositionPolicy::Exact { value } => value,
-                crate::release_tests::NativeAdapterDispositionPolicy::CancellationRoute {
-                    ..
-                } => panic!("semantic fixture does not declare a cancellation route"),
-            };
-            let probes = cell
-                .postconditions
-                .iter()
-                .map(|name| {
-                    let observations = BTreeMap::from([(
-                        "fixture-observation".into(),
-                        serde_json::json!(format!("{}:{name}", cell.id)),
-                    )]);
-                    let observation_digest =
-                        Sha256Digest::of_bytes(crate::canonical::to_vec(&observations)?);
-                    Ok((
-                        name.clone(),
-                        NativeAdapterPostconditionProbe {
-                            schema_version: "aos.release.native-adapter-postcondition-probe/v1"
-                                .into(),
-                            kind: cell.postcondition_kinds[name].clone(),
-                            cell_id: cell.id.clone(),
-                            cell_digest,
-                            disposition: disposition.clone(),
-                            subject_digest: digest("subjects"),
-                            cohort_subject_digest,
-                            observation_digest,
-                            observations,
-                        },
-                    ))
-                })
-                .collect::<Result<BTreeMap<_, _>>>()?;
-            Ok(NativeAdapterCellObservation {
-                id: cell.id.clone(),
-                cell_digest,
-                environment_digest,
-                cohort_subject: Some(cohort_subject),
-                postconditions: cell
-                    .postconditions
-                    .iter()
-                    .map(|name| {
-                        (
-                            name.clone(),
-                            CheckResult {
-                                passed: true,
-                                detail: "observed by the production fixture".into(),
-                            },
-                        )
-                    })
-                    .collect(),
-                probes,
-            })
-        })
-        .collect::<Result<Vec<_>>>()?;
     let case = ReleaseTest {
         schema_version: crate::release_tests::QUALIFICATION_CASE.into(),
         claim: None,
@@ -148,7 +47,7 @@ fn fixture() -> Result<(ReleaseTest, Sha256Digest, NativeAdapterMatrixObservatio
         minimum_observed_seconds: None,
         id: "ability-native-adapter-matrix/release".into(),
         requirement_id: NATIVE_ADAPTER_MATRIX_REQUIREMENT.into(),
-        native_operation_spec: Some(crate::test_support::qualification::native_operation_spec()),
+        native_operation_spec: Some(crate::test_support::qualification::native_operation_spec()?),
         policy_digest: digest("policy"),
         plan_digest: digest("plan"),
         subjects_digest: digest("subjects"),
@@ -165,20 +64,13 @@ fn fixture() -> Result<(ReleaseTest, Sha256Digest, NativeAdapterMatrixObservatio
             manifest_digest: digest("predecessor"),
         }),
     };
-    Ok((
-        case,
-        environment_digest,
-        NativeAdapterMatrixObservation {
-            schema_version: NATIVE_ADAPTER_MATRIX_OBSERVATION_V1.into(),
-            environment,
-            cohorts: vec![
-                crate::test_support::qualification::native_cohort_observation(
-                    &crate::test_support::qualification::native_operation_spec().cohorts[0],
-                    cells,
-                ),
-            ],
-        },
-    ))
+    let synthetic = crate::test_support::qualification::synthetic_native_adapter_matrix(
+        &case,
+        digest("executor"),
+        "fixture-cohort",
+        "observed by the production fixture",
+    )?;
+    Ok((case, synthetic.environment_digest, synthetic.observation))
 }
 
 fn complete_observation(
@@ -989,7 +881,7 @@ fn native_composition_environment_identity_preserves_graph_semantics() -> Result
 
 #[test]
 fn required_operation_selection_is_closed_nonempty_and_ordered() -> Result<()> {
-    let spec = crate::test_support::qualification::native_adapter_matrix_spec();
+    let spec = crate::test_support::qualification::native_adapter_matrix_spec()?;
     assert!(validate_native_adapter_matrix_spec(&spec).is_ok());
 
     for operation_selection in [
@@ -1019,7 +911,7 @@ fn required_operation_selection_is_closed_nonempty_and_ordered() -> Result<()> {
 
 #[test]
 fn adoption_evaluation_is_mandatory_and_separate_from_target_custody() -> Result<()> {
-    let mut spec = crate::test_support::qualification::native_operation_spec();
+    let mut spec = crate::test_support::qualification::native_operation_spec()?;
     spec.cohorts[0]
         .adoption_evaluation
         .locator

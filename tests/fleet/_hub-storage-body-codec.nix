@@ -7,6 +7,23 @@
   native = pkgs.aos-hub;
   evidence = native.passthru.evidenceSources;
   contract = native.passthru.cargoArtifactContract;
+  codecSrc = builtins.path {
+    name = "aos-storage-body-codec-src";
+    path = source;
+    filter = path: _type: let
+      root = toString source;
+      rel = builtins.substring (builtins.stringLength root + 1) (builtins.stringLength path) path;
+    in
+      rel
+      == "api"
+      || builtins.substring 0 4 rel == "api/"
+      || rel == "crates"
+      || builtins.substring 0 7 rel == "crates/"
+      || rel == "tests"
+      || rel == "tests/fleet"
+      || rel == "tests/fleet/storage-body-codec"
+      || builtins.substring 0 31 rel == "tests/fleet/storage-body-codec/";
+  };
 in
   assert import ./_hub-standalone-lock.nix
   (native.src + "/crates/Cargo.lock")
@@ -17,7 +34,7 @@ in
     pkgs.mkCargoPackage {
       pname = "aos-storage-body-codec";
       version = "0.1.0";
-      src = source;
+      src = codecSrc;
       cargoRoot = "tests/fleet/storage-body-codec";
       cargoDeps = builtins.elemAt evidence 1;
       cargoEnv =

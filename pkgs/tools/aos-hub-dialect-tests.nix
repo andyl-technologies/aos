@@ -1,135 +1,45 @@
 ##! aos-hub-dialect-tests — Required live SQL dialect parity gate
 {
   lib,
-  mkAosCargoPackage,
-  aosWorkspaceVendor,
+  mkAosBazelPackage,
   libssh2,
   openssl,
-  perl,
-  pkg-config,
-  protobuf,
   sqlite,
   zlib,
+  zstd,
 }: let
   version = "0.1.0";
 in
-  mkAosCargoPackage {
-    platformSupport = {
-      build = [
-        {
-          abi = ["gnu"];
-          os = ["linux"];
-        }
-      ];
-      host = [
-        {
-          abi = ["gnu"];
-          cpu = ["x86_64" "aarch64"];
-          os = ["linux"];
-        }
-      ];
-      target = [];
-      role = "build-input";
-    };
+  mkAosBazelPackage {
+    platformSupport = lib.packagePlatform.presets.linuxBuildInput;
     pname = "aos-hub-dialect-tests";
-    smokeTest = lib.qualification.commandProbe {
-      "primary" = {
-        "artifacts" = [];
-        "expected" = "The libtest harness returns success and exposes dialect contract tests.";
-        "files" = {};
-        "input" = "The packaged Rust dialect contract test executable.";
-        "operation" = "List its test inventory without connecting to PostgreSQL or MariaDB.";
-        "steps" = [
-          {
-            "argv" = [
-              "@python@"
-              "-c"
-              "import subprocess\nresult = subprocess.run([\"@out@/bin/aos-hub-dialect-contract\", \"--list\"], capture_output=True, text=True)\nassert result.returncode == 0 and \": test\" in result.stdout, (result.returncode, result.stdout, result.stderr)\nprint(\"aos-hub-dialect-tests operation passed\")\n"
-            ];
-            "exit_code" = 0;
-            "stderr" = {
-              "exact" = "";
-            };
-            "stdout" = {
-              "exact" = "aos-hub-dialect-tests operation passed\n";
-            };
-          }
-        ];
+    inherit version;
+    packageLabel = "//crates/hub/aos-hub-native:dialect_tests_package";
+    packageName = "aos-hub-native";
+    smokeTest = lib.qualification.pythonScriptProbe {
+      primary = {
+        input = "The packaged Rust dialect contract test executable.";
+        operation = "List its test inventory without connecting to PostgreSQL or MariaDB.";
+        expected = "The libtest harness returns success and exposes dialect contract tests.";
+        script = "import subprocess\nresult = subprocess.run([\"@out@/bin/aos-hub-dialect-contract\", \"--list\"], capture_output=True, text=True)\nassert result.returncode == 0 and \": test\" in result.stdout, (result.returncode, result.stdout, result.stderr)\nprint(\"aos-hub-dialect-tests operation passed\")\n";
+        stdout = "aos-hub-dialect-tests operation passed\n";
       };
-      "badInput" = {
-        "artifacts" = [];
-        "expected" = "The libtest harness rejects the unsupported option.";
-        "files" = {};
-        "input" = "A dialect-test invocation containing an unsupported libtest option.";
-        "operation" = "Parse the invalid option without connecting to a database.";
-        "steps" = [
-          {
-            "argv" = [
-              "@python@"
-              "-c"
-              "import subprocess, sys\nresult = subprocess.run([\"@out@/bin/aos-hub-dialect-contract\", \"--aos-invalid-option\"], capture_output=True, text=True)\nassert result.returncode != 0, (result.returncode, result.stdout, result.stderr)\nsys.stderr.write(\"aos-hub-dialect-tests rejected invalid input\\n\")\nraise SystemExit(7)\n"
-            ];
-            "exit_code" = 7;
-            "observes_rejection" = true;
-            "stderr" = {
-              "exact" = "aos-hub-dialect-tests rejected invalid input\n";
-            };
-            "stdout" = {
-              "exact" = "";
-            };
-          }
-        ];
+      badInput = {
+        input = "A dialect-test invocation containing an unsupported libtest option.";
+        operation = "Parse the invalid option without connecting to a database.";
+        expected = "The libtest harness rejects the unsupported option.";
+        script = "import subprocess, sys\nresult = subprocess.run([\"@out@/bin/aos-hub-dialect-contract\", \"--aos-invalid-option\"], capture_output=True, text=True)\nassert result.returncode != 0, (result.returncode, result.stdout, result.stderr)\nsys.stderr.write(\"aos-hub-dialect-tests rejected invalid input\\n\")\nraise SystemExit(7)\n";
+        stderr = "aos-hub-dialect-tests rejected invalid input\n";
       };
     };
 
-    inherit version;
-
-    cargoFlags = "-p aos-hub-native --features postgres,mysql,required-live-dialects --test dialect";
-    cargoRoot = "crates";
-    cargoDeps = aosWorkspaceVendor;
-
-    buildDeps = [
-      perl
-      pkg-config
-      openssl
-      sqlite
-      protobuf
-    ];
     runtimeDeps = [
       openssl
       sqlite
       libssh2
       zlib
+      zstd
     ];
-    installBins = false;
-    doCheck = false;
-
-    preBuild = ''
-      export OPENSSL_DIR="${openssl}"
-      export OPENSSL_LIB_DIR="${openssl}/lib"
-      export OPENSSL_INCLUDE_DIR="${openssl}/include"
-      export OPENSSL_NO_VENDOR=1
-      export OPENSSL_STATIC=0
-      export AOS_LIBSSH2_PREFIX="${libssh2}"
-      export LIBSQLITE3_SYS_USE_PKG_CONFIG=1
-      export PROTOC="${protobuf}/bin/protoc"
-    '';
-
-    postInstall = ''
-      mkdir -p "$out/bin"
-      found=0
-      for candidate in "''${CARGO_TARGET_DIR:-target}"/release/deps/dialect-*; do
-        if [ -f "$candidate" ] && [ -x "$candidate" ]; then
-          install -m 755 "$candidate" "$out/bin/aos-hub-dialect-contract"
-          found=1
-          break
-        fi
-      done
-      if [ "$found" -ne 1 ]; then
-        echo "aos-hub dialect test executable was not produced" >&2
-        exit 1
-      fi
-    '';
 
     meta = {
       description = "Required live PostgreSQL and MariaDB parity contract for AOS Hub";

@@ -41,66 +41,30 @@
   };
 in
   mkDerivation {
-    platformSupport = {
-      build = [{abi = ["gnu"]; os = ["linux"];}];
-      host = [{abi = ["gnu"]; cpu = ["x86_64" "aarch64"]; os = ["linux"];} {abi = ["darwin"]; cpu = ["x86_64" "aarch64"]; os = ["darwin"];}];
-      target = [{abi = ["gnu"]; cpu = ["x86_64" "aarch64"]; os = ["linux"];} {abi = ["darwin"]; cpu = ["x86_64" "aarch64"]; os = ["darwin"];}];
-      role = "public-package";
-    };
+    platformSupport = lib.packagePlatform.presets.linuxAndDarwinToolchain;
     pname = "autogen";
-    smokeTest = lib.qualification.commandProbe {
-      "primary" = {
-        "artifacts" = [];
-        "expected" = "AutoGen expands the template to the fixed qualification line.";
-        "files" = {
+    smokeTest = lib.qualification.pythonScriptProbe {
+      primary = {
+        input = "An AutoGen definition and template that expand one named value.";
+        operation = "Render the definition through the packaged AutoGen interpreter.";
+        expected = "AutoGen expands the template to the fixed qualification line.";
+        script = "import subprocess\nresult = subprocess.run([\"@out@/bin/autogen\", \"-T\", \"probe.tpl\", \"probe.def\"], capture_output=True, text=True)\nassert result.returncode == 0, result.stderr\nassert result.stdout.strip() == \"qualified\"\nprint(\"autogen operation passed\")\n";
+        files = {
           "probe.def" = "AutoGen Definitions;\nanswer = \"qualified\";\n";
           "probe.tpl" = "[+ AutoGen5 template +]\n[+ answer +]\n";
         };
-        "input" = "An AutoGen definition and template that expand one named value.";
-        "operation" = "Render the definition through the packaged AutoGen interpreter.";
-        "steps" = [
-          {
-            "argv" = [
-              "@python@"
-              "-c"
-              "import subprocess\nresult = subprocess.run([\"@out@/bin/autogen\", \"-T\", \"probe.tpl\", \"probe.def\"], capture_output=True, text=True)\nassert result.returncode == 0, result.stderr\nassert result.stdout.strip() == \"qualified\"\nprint(\"autogen operation passed\")\n"
-            ];
-            "exit_code" = 0;
-            "stderr" = {
-              "exact" = "";
-            };
-            "stdout" = {
-              "exact" = "autogen operation passed\n";
-            };
-          }
-        ];
+        stdout = "autogen operation passed\n";
       };
-      "badInput" = {
-        "artifacts" = [];
-        "expected" = "AutoGen rejects the invalid definition syntax.";
-        "files" = {
+      badInput = {
+        input = "An AutoGen definition with an unterminated aggregate value.";
+        operation = "Render the malformed definition.";
+        expected = "AutoGen rejects the invalid definition syntax.";
+        script = "import subprocess, sys\nresult = subprocess.run([\"@out@/bin/autogen\", \"-T\", \"probe.tpl\", \"probe.def\"], capture_output=True)\nif result.returncode == 0:\n    raise SystemExit(2)\nsys.stderr.write(\"autogen rejected invalid input\\n\")\nraise SystemExit(7)\n";
+        files = {
           "probe.def" = "AutoGen Definitions;\nanswer = {\n";
           "probe.tpl" = "[+ AutoGen5 template +]\n[+ answer +]\n";
         };
-        "input" = "An AutoGen definition with an unterminated aggregate value.";
-        "operation" = "Render the malformed definition.";
-        "steps" = [
-          {
-            "argv" = [
-              "@python@"
-              "-c"
-              "import subprocess, sys\nresult = subprocess.run([\"@out@/bin/autogen\", \"-T\", \"probe.tpl\", \"probe.def\"], capture_output=True)\nif result.returncode == 0:\n    raise SystemExit(2)\nsys.stderr.write(\"autogen rejected invalid input\\n\")\nraise SystemExit(7)\n"
-            ];
-            "exit_code" = 7;
-            "observes_rejection" = true;
-            "stderr" = {
-              "exact" = "autogen rejected invalid input\n";
-            };
-            "stdout" = {
-              "exact" = "";
-            };
-          }
-        ];
+        stderr = "autogen rejected invalid input\n";
       };
     };
 

@@ -2731,6 +2731,38 @@ mod entry {
                     deliver_webhook(&db, env, &delivery).await?;
                 }
             }
+            Job::RunAssessmentScan {
+                registry_id,
+                scan_id,
+            } => {
+                let db = aos_hub_db::db::Database::attach(make());
+                let provider = aos_hub_service::assessment::UnavailableAssessmentProvider;
+                aos_hub_service::assessment::execute_assessment_scan(
+                    &db,
+                    &provider,
+                    *registry_id,
+                    scan_id,
+                    now_for_worker(),
+                )
+                .await
+                .map_err(|error| {
+                    worker::Error::RustError(format!("run assessment scan: {error:#}"))
+                })?;
+            }
+            Job::DispatchAssessmentSchedules => {
+                let db = aos_hub_db::db::Database::attach(make());
+                let queue = crate::workerqueue::WorkerQueue::from_env(env)?;
+                aos_hub_service::assessment::dispatch_due_assessment_schedules(
+                    &db,
+                    &queue,
+                    now_for_worker(),
+                    32,
+                )
+                .await
+                .map_err(|error| {
+                    worker::Error::RustError(format!("dispatch assessment schedules: {error:#}"))
+                })?;
+            }
             Job::RegenerateSurface { .. } => {
                 return Err(worker::Error::RustError(
                     "regenerate_surface is unsupported".into(),

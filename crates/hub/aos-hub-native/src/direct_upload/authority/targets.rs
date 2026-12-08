@@ -159,6 +159,12 @@ impl NativeDirectUploadAuthority {
                 );
             }
         }
+        let final_key = final_placement_key(
+            matches!(physical, DirectPhysicalContext::External { .. }),
+            binding.object_prefix.as_deref(),
+            &row.prefix,
+            path,
+        );
         let placement = DirectPlacement {
             placement_id: WireInteger::new(u64::try_from(row.id)?),
             placement_resource_version: WireInteger::new(u64::try_from(row.resource_version)?),
@@ -166,7 +172,7 @@ impl NativeDirectUploadAuthority {
             binding_id: WireInteger::new(u64::try_from(binding.id)?),
             binding_resource_version: WireInteger::new(u64::try_from(binding.resource_version)?),
             binding_write_revision: WireInteger::new(u64::try_from(revision)?),
-            final_key: keymap::r2_key(&row.prefix, path),
+            final_key,
             staging_prefix: prefix,
             private_stage_policy: policy,
             protected_profile_digest: selected.digest()?,
@@ -651,6 +657,21 @@ impl NativeDirectUploadAuthority {
         }
         self.require_permission(claims, permission, &Scope::parse(&scope))
             .await?;
+        // Inline pointers publish only to publication targets. Managed and
+        // external destinations both take a conditional, checksum-bound
+        // write; an external minimum object size still keeps empty pointers
+        // off every Direct path. A reply budget too small for one item leaves
+        // the pair at zero.
+        let inline_items = if matches!(target, DirectCapabilitiesTarget::Publication { .. }) {
+            reply_budget.maximum_inline_items()?
+        } else {
+            0
+        };
+        let (maximum_inline_items, maximum_inline_object_bytes) = if inline_items > 0 {
+            (u32::try_from(inline_items)?, MAX_DIRECT_INLINE_OBJECT_BYTES)
+        } else {
+            (0, 0)
+        };
         let capability = DirectUploadCapabilities {
             target,
             requested_delivery_url: if let DirectCapabilitiesTarget::CacheDelivery {
@@ -671,6 +692,8 @@ impl NativeDirectUploadAuthority {
             maximum_control_bytes: MAX_DIRECT_CONTROL_BYTES as u32,
             maximum_batch_items: reply_budget.maximum_items()?,
             maximum_batch_parts: MAX_DIRECT_BATCH_PARTS as u32,
+            maximum_inline_items,
+            maximum_inline_object_bytes: WireInteger::new(maximum_inline_object_bytes),
             minimum_object_bytes: WireInteger::new(minimum_object_bytes),
             maximum_object_bytes: WireInteger::new(
                 profiles
@@ -694,5 +717,59 @@ impl NativeDirectUploadAuthority {
         };
         capability.validate()?;
         Ok(capability)
+    }
+}
+
+/// Computes the physical object key for a direct-upload placement.
+///
+/// External S3 bindings root every placement and reader (`S3Surface`,
+/// indexing metadata inspection, and external object copies) under
+/// `binding.object_prefix`, whereas deployment R2 placements address
+/// `placement.prefix` directly.
+fn final_placement_key(
+    is_external: bool,
+    binding_object_prefix: Option<&str>,
+    placement_prefix: &str,
+    path: &str,
+) -> String {
+    let relative_key = keymap::r2_key(placement_prefix, path);
+    if is_external {
+        keymap::r2_key(binding_object_prefix.unwrap_or(""), &relative_key)
+    } else {
+        relative_key
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::final_placement_key;
+
+    #[test]
+    fn external_final_key_prepends_binding_object_prefix() {
+        assert_eq!(
+            final_placement_key(
+                true,
+                Some("tenant/prefix"),
+                "tenant/prefix/registry-a",
+                "HEAD",
+            ),
+            "tenant/prefix/tenant/prefix/registry-a/HEAD"
+        );
+        assert_eq!(
+            final_placement_key(true, Some("tenant/prefix/"), "/registry-a/", "/info/refs"),
+            "tenant/prefix/registry-a/info/refs"
+        );
+        assert_eq!(
+            final_placement_key(true, None, "registry-a", "HEAD"),
+            "registry-a/HEAD"
+        );
+    }
+
+    #[test]
+    fn managed_final_key_uses_placement_prefix_directly() {
+        assert_eq!(
+            final_placement_key(false, Some("ignored/binding"), "registry-a", "info/refs"),
+            "registry-a/info/refs"
+        );
     }
 }

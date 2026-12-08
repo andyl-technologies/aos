@@ -1,0 +1,34 @@
+load("@rules_rust//rust:defs.bzl", "rust_test")
+load("//tools/bazel/rules:compile.bzl", "rust_library")
+load("//tools/bazel/rules:rust_package.bzl", "aos_rust_package")
+
+package(default_visibility = ["//visibility:public"])
+
+PACKAGE = aos_rust_package(
+    name = "aos-storage-layout",
+    version = "0.1.0",
+    license_expression = "Apache-2.0",
+    license_domain = "apache-host",
+    description = "Validated storage provisioning intent, block topology, and canonical layout values",
+)
+
+rust_library(
+    name = "aos_storage_layout",
+    crate_name = "aos_storage_layout",
+    srcs = glob(["src/**/*.rs"]),
+    crate_root = "src/lib.rs",
+    package = PACKAGE,
+    deps = [
+        "//crates/core/aos-core:aos_core",
+        "@aos_crates//:anyhow",
+        "@aos_crates//:serde",
+        "@aos_crates//:serde_json",
+        "@aos_crates//:sha2",
+    ],
+)
+
+rust_test(
+    name = "aos_storage_layout_test",
+    crate = ":aos_storage_layout",
+    deps = ["@aos_crates//:tempfile"],
+)

@@ -195,7 +195,7 @@ aos_dev_cargo() {
 }
 
 aos_dev_test() {
-  [[ ${1:-} == hub-direct ]] || aos_dev_error 'test requires hub-direct [all|unit|runtime|paired|queue|stress|overload]'
+  [[ ${1:-} == hub-direct ]] || aos_dev_error 'test requires hub-direct [all|unit|runtime|paired|queue|stress|overload|pointers]'
   shift
 
   # Select only this small shell with a persistent Cargo output directory.
@@ -248,11 +248,11 @@ aos_dev_completion() {
 _aos_dev_complete() {
   local current=${COMP_WORDS[COMP_CWORD]}
   if (( COMP_CWORD == 1 )); then
-    COMPREPLY=( $(compgen -W 'list build run cargo test all fmt release cache completion help --image-cache --no-image-cache --release --no-cache --cache --cache-dir --go-cache --no-go-cache --bazel-cache --no-bazel-cache --rust-target-cache --no-rust-target-cache --rust-incremental --no-rust-incremental --accache --no-accache' -- "$current") )
+    COMPREPLY=( $(compgen -W 'list build run cargo bazel test all fmt release cache completion help --image-cache --no-image-cache --release --no-cache --cache --cache-dir --go-cache --no-go-cache --bazel-cache --no-bazel-cache --bazel-remote --no-bazel-remote --bazel-remote-socket --bazel-remote-exec --no-bazel-remote-exec --rust-target-cache --no-rust-target-cache --rust-incremental --no-rust-incremental --accache --no-accache' -- "$current") )
   elif (( COMP_CWORD == 2 )) && [[ ${COMP_WORDS[1]} == test ]]; then
     COMPREPLY=( $(compgen -W 'hub-direct' -- "$current") )
   elif (( COMP_CWORD == 3 )) && [[ ${COMP_WORDS[1]} == test && ${COMP_WORDS[2]} == hub-direct ]]; then
-    COMPREPLY=( $(compgen -W 'all unit runtime paired queue stress overload' -- "$current") )
+    COMPREPLY=( $(compgen -W 'all unit runtime paired queue stress overload pointers' -- "$current") )
   elif (( COMP_CWORD == 2 )); then
     COMPREPLY=( $(compgen -W 'aos apm apr package image container check build eval packages images containers checks builds evals ci format sources nix rust go bazel all init doctor verify-mount status usage entries intermediates builds prune compact clear' -- "$current") )
   elif (( COMP_CWORD == 3 )) && [[ ${COMP_WORDS[1]} == build || ${COMP_WORDS[1]} == run ]]; then
@@ -269,6 +269,9 @@ aos_dev_main() {
   aos_dev_mode=development
   aos_dev_go_cache=true
   aos_dev_bazel_cache=true
+  aos_dev_bazel_remote=auto
+  aos_dev_bazel_remote_exec=false
+  aos_dev_bazel_remote_host_socket=${AOS_DEV_BAZEL_REMOTE_HOST_SOCKET:-}
   aos_dev_rust_target_cache=true
   aos_dev_rust_incremental=true
   aos_dev_accache=true
@@ -279,6 +282,7 @@ aos_dev_main() {
       --cache)
         aos_dev_go_cache=true
         aos_dev_bazel_cache=true
+        aos_dev_bazel_remote=auto
         aos_dev_rust_target_cache=true
         aos_dev_rust_incremental=true
         aos_dev_accache=true
@@ -293,6 +297,24 @@ aos_dev_main() {
       --no-go-cache) aos_dev_go_cache=false; shift ;;
       --bazel-cache) aos_dev_bazel_cache=true; shift ;;
       --no-bazel-cache) aos_dev_bazel_cache=false; shift ;;
+      --bazel-remote) aos_dev_bazel_remote=true; shift ;;
+      --no-bazel-remote)
+        aos_dev_bazel_remote=false
+        aos_dev_bazel_remote_exec=false
+        shift
+        ;;
+      --bazel-remote-socket)
+        (( $# >= 2 )) || aos_dev_error '--bazel-remote-socket requires an absolute path'
+        aos_dev_bazel_remote_host_socket=$2
+        aos_dev_bazel_remote=true
+        shift 2
+        ;;
+      --bazel-remote-exec)
+        aos_dev_bazel_remote_exec=true
+        aos_dev_bazel_remote=true
+        shift
+        ;;
+      --no-bazel-remote-exec) aos_dev_bazel_remote_exec=false; shift ;;
       --rust-target-cache) aos_dev_rust_target_cache=true; shift ;;
       --no-rust-target-cache) aos_dev_rust_target_cache=false; shift ;;
       --rust-incremental) aos_dev_rust_incremental=true; shift ;;
@@ -306,7 +328,21 @@ aos_dev_main() {
     esac
   done
 
-  aos_dev_system=${AOS_DEV_SYSTEM:-$(uname -m)-linux}
+  if [[ -n ${AOS_DEV_SYSTEM:-} ]]; then
+    aos_dev_system=$AOS_DEV_SYSTEM
+  else
+    local host_arch host_os
+    host_arch=$(uname -m)
+    case $host_arch in
+      arm64) host_arch=aarch64 ;;
+    esac
+    case $(uname -s) in
+      Darwin) host_os=darwin ;;
+      Linux) host_os=linux ;;
+      *) host_os=$(uname -s | tr '[:upper:]' '[:lower:]') ;;
+    esac
+    aos_dev_system="${host_arch}-${host_os}"
+  fi
   cd "$aos_dev_root" || aos_dev_error 'cannot enter the repository root'
 
   local command=${1:-help}
@@ -315,6 +351,7 @@ aos_dev_main() {
     list) aos_dev_list "$@" ;;
     build) aos_dev_build "$@" ;;
     run) aos_dev_run "$@" ;;
+    bazel) aos_dev_bazel "$@" ;;
     cargo) aos_dev_cargo "$@" ;;
     test) aos_dev_test "$@" ;;
     all) aos_dev_all "$@" ;;

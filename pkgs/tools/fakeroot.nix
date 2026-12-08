@@ -17,51 +17,26 @@
   version = "2.1.4";
 in
   mkDerivation {
-    platformSupport = {
-      build = [{abi = ["gnu"]; os = ["linux"];}];
-      host = [{abi = ["gnu"]; cpu = ["x86_64" "aarch64"]; os = ["linux"];} {abi = ["darwin"]; cpu = ["x86_64" "aarch64"]; os = ["darwin"];}];
-      target = [];
-      role = "public-package";
-    };
+    platformSupport = lib.packagePlatform.presets.linuxAndDarwinPublic;
     pname = "fakeroot";
-    smokeTest = lib.qualification.commandProbe {
-      "primary" = {
-        "artifacts" = [];
-        "expected" = "The child observes UID and GID zero without privileged filesystem operations.";
-        "files" = {};
-        "input" = "A child process creating a file and assigning simulated root ownership.";
-        "operation" = "Run the process under fakeroot and inspect the intercepted metadata.";
-        "steps" = [
-          {
-            "argv" = [
-              "@out@/bin/fakeroot"
-              "@python@"
-              "-c"
-              "import os; open('owned', 'w').close(); os.chown('owned', 0, 0); info = os.stat('owned'); print(f'{info.st_uid}:{info.st_gid}')"
-            ];
-            "exit_code" = 0;
-            "stdout" = {
-              "exact" = "0:0\n";
-            };
-          }
+    smokeTest = lib.qualification.singleCommandProbe {
+      primary = {
+        input = "A child process creating a file and assigning simulated root ownership.";
+        operation = "Run the process under fakeroot and inspect the intercepted metadata.";
+        expected = "The child observes UID and GID zero without privileged filesystem operations.";
+        argv = [
+          "@out@/bin/fakeroot"
+          "@python@"
+          "-c"
+          "import os; open('owned', 'w').close(); os.chown('owned', 0, 0); info = os.stat('owned'); print(f'{info.st_uid}:{info.st_gid}')"
         ];
+        stdout = "0:0\n";
       };
-      "badInput" = {
-        "artifacts" = [];
-        "expected" = "Fakeroot rejects the option with status 1.";
-        "files" = {};
-        "input" = "A command-line option that fakeroot does not define.";
-        "operation" = "Invoke the wrapper with the invalid option.";
-        "steps" = [
-          {
-            "argv" = [
-              "@out@/bin/fakeroot"
-              "--aos-invalid-option"
-            ];
-            "exit_code" = 1;
-            "observes_rejection" = true;
-          }
-        ];
+      badInput = {
+        input = "A command-line option that fakeroot does not define.";
+        operation = "Invoke the wrapper with the invalid option.";
+        expected = "Fakeroot rejects the option with status 1.";
+        argv = ["@out@/bin/fakeroot" "--aos-invalid-option"];
       };
     };
 

@@ -8,7 +8,7 @@
 //!   Privileged AOS management retains its local export-format import.
 //! - [`filter_missing`] checks which closure members still need downloading
 //!   (`nix-store --check-validity`).
-//! - [`create_gc_roots`] / [`remove_gc_roots`] maintain the per-generation
+//! - [`create_gc_roots`] maintains the per-generation
 //!   symlink farms (`gen-N/usr/<hash>` for package outputs, `gen-N/src/<hash>`
 //!   for source derivations) that keep installed paths alive across GC.
 //! - [`closure_paths`] / [`direct_references`] query the on-disk reference
@@ -29,9 +29,7 @@ use super::registry::store_path_hash;
 use super::verify::verify_store_path;
 use aos_registry_format::consumer::PackageMeta;
 
-// ---------------------------------------------------------------------------
 // NAR import
-// ---------------------------------------------------------------------------
 
 /// Imports a downloaded NAR with its complete cache metadata.
 ///
@@ -113,12 +111,59 @@ async fn stage_import_cache(nar_path: &Path, info: &NarInfo) -> Result<tempfile:
     .context("staging signed narinfo for import")?;
     tokio::fs::write(
         cache.path().join("nix-cache-info"),
-        format!("StoreDir: {}\n", store_dir_of(&info.store_path)),
+        aos_nar::cache::nix_cache_info(&store_dir_of(&info.store_path), 40),
     )
     .await
     .context("staging binary cache identity")?;
 
     Ok(cache)
+}
+
+/// Streams a (possibly compressed) NAR file plus its Nix export framing and
+/// trailer into `writer`.
+fn stream_privileged_nar_export(
+    nar_path: &Path,
+    compression: &str,
+    trailer: &ExportTrailer,
+    writer: &mut impl std::io::Write,
+) -> Result<()> {
+    use std::io::BufReader;
+
+    let file = std::fs::File::open(nar_path)
+        .with_context(|| format!("opening NAR {}", nar_path.display()))?;
+    let buffered = BufReader::new(file);
+
+    // Path-follows marker expected by `nix-store --import`.
+    writer
+        .write_all(&1u64.to_le_bytes())
+        .context("writing import path marker")?;
+
+    match compression {
+        "none" => {
+            let mut reader = buffered;
+            std::io::copy(&mut reader, writer)
+                .with_context(|| format!("streaming uncompressed NAR {}", nar_path.display()))?;
+        }
+        "zstd" => {
+            let mut decoder = zstd::stream::read::Decoder::new(buffered)
+                .with_context(|| format!("initializing zstd decoder for {}", nar_path.display()))?;
+            std::io::copy(&mut decoder, writer)
+                .with_context(|| format!("decompressing zstd NAR {}", nar_path.display()))?;
+        }
+        "xz" => {
+            let mut decoder = xz2::read::XzDecoder::new(buffered);
+            std::io::copy(&mut decoder, writer)
+                .with_context(|| format!("decompressing xz NAR {}", nar_path.display()))?;
+        }
+        other => bail!("unsupported NAR compression '{other}'"),
+    }
+
+    trailer.write_to(writer)?;
+    // End-of-stream marker expected by `nix-store --import`.
+    writer
+        .write_all(&0u64.to_le_bytes())
+        .context("writing import end marker")?;
+    Ok(())
 }
 
 /// Keeps privileged local management compatible with registry-authenticated NARs.
@@ -130,11 +175,9 @@ async fn import_privileged_nar(
     compression: &str,
 ) -> Result<String> {
     ensure!(
-        matches!(compression, "none" | "zstd"),
+        matches!(compression, "none" | "zstd" | "xz"),
         "unsupported NAR compression '{compression}'"
     );
-    let input_path = nar_path.to_owned();
-    let compression = compression.to_owned();
 
     // Resolve the store directory references are rooted under, so bare
     // basenames from the narinfo become full paths in the export trailer.
@@ -146,19 +189,12 @@ async fn import_privileged_nar(
     let full_deriver = deriver.map(|d| resolve_store_path(d, &store_dir));
 
     let trailer = ExportTrailer::new(expected_store_path, full_refs, full_deriver);
+    let nar_path_owned = nar_path.to_path_buf();
+    let compression_owned = compression.to_string();
 
-    // Stream NAR + trailer into `nix-store --import`. aos_management_nix_env() routes
-    // the import at AOS_ROOT's store when that env var is set.
+    // Stream decompressed NAR + trailer directly into `nix-store --import`.
+    // aos_management_nix_env() routes the import at AOS_ROOT's store when set.
     let import_output = tokio::task::spawn_blocking(move || -> Result<std::process::Output> {
-        let file = std::fs::File::open(&input_path)
-            .with_context(|| format!("opening NAR {}", input_path.display()))?;
-        let mut reader: Box<dyn std::io::Read + Send> = match compression.as_str() {
-            "zstd" => Box::new(
-                zstd::stream::read::Decoder::new(file).context("opening NAR decompressor")?,
-            ),
-            _ => Box::new(file),
-        };
-
         let mut child = std::process::Command::new("nix-store")
             .envs(aos_management_nix_env())
             .arg("--import")
@@ -175,8 +211,14 @@ async fn import_privileged_nar(
         // Feed bounded chunks while draining both output pipes. An importer
         // refusal must not deadlock its diagnostics behind a blocked writer.
         std::thread::scope(|scope| {
-            let writer =
-                scope.spawn(move || trailer.write_import_stream_from(&mut stdin, &mut *reader));
+            let writer = scope.spawn(move || {
+                stream_privileged_nar_export(
+                    &nar_path_owned,
+                    &compression_owned,
+                    &trailer,
+                    &mut stdin,
+                )
+            });
             let output = child
                 .wait_with_output()
                 .context("waiting for nix-store --import");
@@ -252,9 +294,7 @@ fn parse_import_output(stdout: &str) -> Result<String> {
     }
 }
 
-// ---------------------------------------------------------------------------
 // Store path validity checking
-// ---------------------------------------------------------------------------
 
 /// Check which store paths from a list are missing (not yet in the store).
 ///
@@ -289,9 +329,7 @@ pub async fn filter_missing(store_paths: &[String]) -> Result<Vec<String>> {
     Ok(missing)
 }
 
-// ---------------------------------------------------------------------------
 // GC root management
-// ---------------------------------------------------------------------------
 
 /// Create GC roots for installed packages in a profile generation directory.
 ///
@@ -490,35 +528,6 @@ fn sync_directory(path: &Path) -> Result<()> {
         .with_context(|| format!("syncing directory {}", path.display()))
 }
 
-/// Remove GC roots for the given store path hashes from a generation.
-///
-/// Removes `gen_dir/usr/{hash}` and `gen_dir/src/{hash}` symlinks.  Silently
-/// ignores hashes for which the symlinks do not exist (idempotent).
-///
-/// # Errors
-///
-/// Returns an error if an existing symlink cannot be removed.
-pub fn remove_gc_roots(gen_dir: &Path, hashes: &[String]) -> Result<()> {
-    let usr_dir = gen_dir.join("usr");
-    let src_dir = gen_dir.join("src");
-
-    for hash in hashes {
-        let usr_link = usr_dir.join(hash);
-        if usr_link.symlink_metadata().is_ok() {
-            std::fs::remove_file(&usr_link)
-                .with_context(|| format!("removing {}", usr_link.display()))?;
-        }
-
-        let src_link = src_dir.join(hash);
-        if src_link.symlink_metadata().is_ok() {
-            std::fs::remove_file(&src_link)
-                .with_context(|| format!("removing {}", src_link.display()))?;
-        }
-    }
-
-    Ok(())
-}
-
 /// Create a symlink atomically by writing to a temp name and renaming.
 ///
 /// On Unix, `std::os::unix::fs::symlink` itself is atomic, but if the link
@@ -562,9 +571,7 @@ fn atomic_symlink(target: &str, link_path: &Path) -> Result<()> {
     Ok(())
 }
 
-// ---------------------------------------------------------------------------
 // Store closure queries
-// ---------------------------------------------------------------------------
 
 /// Walk the store reference graph for a store path.
 ///
@@ -632,10 +639,6 @@ fn parse_path_lines(stdout: &str) -> Vec<String> {
         .collect()
 }
 
-// ---------------------------------------------------------------------------
-// Tests
-// ---------------------------------------------------------------------------
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -684,7 +687,7 @@ mod tests {
         );
         assert_eq!(
             std::fs::read_to_string(cache.path().join("nix-cache-info")).unwrap(),
-            "StoreDir: /var/lib/aos/store\n",
+            aos_nar::cache::nix_cache_info("/var/lib/aos/store", 40),
         );
         assert_eq!(
             std::fs::metadata(cache.path())
@@ -700,9 +703,7 @@ mod tests {
         assert!(!staged_path.exists());
     }
 
-    // -----------------------------------------------------------------------
     // Helper: build a PackageMeta for testing
-    // -----------------------------------------------------------------------
     fn test_package(name: &str, hash: &str, source_drv: &str) -> PackageMeta {
         PackageMeta {
             named_outputs: Default::default(),
@@ -735,9 +736,7 @@ mod tests {
         }
     }
 
-    // -----------------------------------------------------------------------
     // create_gc_roots tests
-    // -----------------------------------------------------------------------
 
     #[test]
     fn create_gc_roots_creates_usr_and_src_dirs() {
@@ -870,92 +869,7 @@ mod tests {
         assert_eq!(target.to_string_lossy(), "/var/lib/store/abc123-curl-1.0.0");
     }
 
-    // -----------------------------------------------------------------------
-    // remove_gc_roots tests
-    // -----------------------------------------------------------------------
-
-    #[test]
-    fn remove_gc_roots_removes_symlinks() {
-        let tmp = TempDir::new().unwrap();
-        let gen_dir = tmp.path().join("gen-1");
-
-        let packages = vec![test_package(
-            "curl",
-            "abc123",
-            "/var/lib/store/def456-curl-1.0.0.drv",
-        )];
-
-        create_gc_roots(&gen_dir, &packages).unwrap();
-
-        // Verify links exist before removal.
-        assert!(gen_dir.join("usr/abc123").symlink_metadata().is_ok());
-        assert!(gen_dir.join("src/def456").symlink_metadata().is_ok());
-
-        // Remove using the package hash.
-        remove_gc_roots(&gen_dir, &["abc123".into()]).unwrap();
-
-        assert!(gen_dir.join("usr/abc123").symlink_metadata().is_err());
-        // src/def456 was created with the drv hash, not the package hash,
-        // so it should still exist.
-        assert!(gen_dir.join("src/def456").symlink_metadata().is_ok());
-    }
-
-    #[test]
-    fn remove_gc_roots_removes_src_by_drv_hash() {
-        let tmp = TempDir::new().unwrap();
-        let gen_dir = tmp.path().join("gen-1");
-
-        let packages = vec![test_package(
-            "curl",
-            "abc123",
-            "/var/lib/store/def456-curl-1.0.0.drv",
-        )];
-
-        create_gc_roots(&gen_dir, &packages).unwrap();
-
-        // Remove the src symlink using the drv hash.
-        remove_gc_roots(&gen_dir, &["def456".into()]).unwrap();
-
-        assert!(gen_dir.join("src/def456").symlink_metadata().is_err());
-        // usr/abc123 should still exist since we only removed by drv hash.
-        assert!(gen_dir.join("usr/abc123").symlink_metadata().is_ok());
-    }
-
-    #[test]
-    fn remove_gc_roots_idempotent() {
-        let tmp = TempDir::new().unwrap();
-        let gen_dir = tmp.path().join("gen-1");
-
-        // Create the directory structure but no symlinks.
-        std::fs::create_dir_all(gen_dir.join("usr")).unwrap();
-        std::fs::create_dir_all(gen_dir.join("src")).unwrap();
-
-        // Removing non-existent hashes should not error.
-        remove_gc_roots(&gen_dir, &["nonexistent".into()]).unwrap();
-    }
-
-    #[test]
-    fn remove_gc_roots_multiple_hashes() {
-        let tmp = TempDir::new().unwrap();
-        let gen_dir = tmp.path().join("gen-1");
-
-        let packages = vec![
-            test_package("curl", "abc123", "/var/lib/store/def456-curl-1.0.0.drv"),
-            test_package("zlib", "ghi789", "/var/lib/store/jkl012-zlib-1.0.0.drv"),
-        ];
-
-        create_gc_roots(&gen_dir, &packages).unwrap();
-
-        // Remove both package hashes.
-        remove_gc_roots(&gen_dir, &["abc123".into(), "ghi789".into()]).unwrap();
-
-        assert!(gen_dir.join("usr/abc123").symlink_metadata().is_err());
-        assert!(gen_dir.join("usr/ghi789").symlink_metadata().is_err());
-    }
-
-    // -----------------------------------------------------------------------
     // Symlink naming convention tests
-    // -----------------------------------------------------------------------
 
     #[test]
     fn usr_symlink_uses_store_path_hash() {
@@ -993,9 +907,7 @@ mod tests {
         assert!(src_link.symlink_metadata().is_ok());
     }
 
-    // -----------------------------------------------------------------------
     // parse_import_output tests
-    // -----------------------------------------------------------------------
 
     #[test]
     fn parse_import_output_single_path() {
@@ -1034,9 +946,7 @@ mod tests {
         assert!(result.unwrap_err().to_string().contains("unexpected"));
     }
 
-    // -----------------------------------------------------------------------
     // parse_path_lines tests
-    // -----------------------------------------------------------------------
 
     #[test]
     fn parse_path_lines_basic() {
@@ -1071,9 +981,7 @@ mod tests {
         assert_eq!(paths[1], "/var/lib/store/bbb-bar-2.0");
     }
 
-    // -----------------------------------------------------------------------
     // atomic_symlink tests
-    // -----------------------------------------------------------------------
 
     #[test]
     fn atomic_symlink_creates_new() {
@@ -1251,5 +1159,44 @@ mod tests {
             std::fs::read(profile.join("image-gen-1/other")).unwrap(),
             b"untouched"
         );
+    }
+
+    #[test]
+    fn stream_privileged_nar_export_supports_xz_zstd_and_none() {
+        use std::io::Write as _;
+
+        let dir = TempDir::new().unwrap();
+        let payload = b"sample-nar-bytes-for-xz-streaming-check";
+        let trailer = ExportTrailer::new("/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-demo", vec![], None);
+        let mut expected = Vec::new();
+        trailer.write_import_stream(&mut expected, payload).unwrap();
+
+        // xz
+        let xz_path = dir.path().join("demo.nar.xz");
+        let mut encoder = xz2::write::XzEncoder::new(Vec::new(), 1);
+        encoder.write_all(payload).unwrap();
+        std::fs::write(&xz_path, encoder.finish().unwrap()).unwrap();
+        let mut xz_out = Vec::new();
+        stream_privileged_nar_export(&xz_path, "xz", &trailer, &mut xz_out).unwrap();
+        assert_eq!(xz_out, expected);
+
+        // zstd
+        let zst_path = dir.path().join("demo.nar.zst");
+        let compressed = zstd::stream::encode_all(&payload[..], 1).unwrap();
+        std::fs::write(&zst_path, compressed).unwrap();
+        let mut zst_out = Vec::new();
+        stream_privileged_nar_export(&zst_path, "zstd", &trailer, &mut zst_out).unwrap();
+        assert_eq!(zst_out, expected);
+
+        // none
+        let raw_path = dir.path().join("demo.nar");
+        std::fs::write(&raw_path, payload).unwrap();
+        let mut raw_out = Vec::new();
+        stream_privileged_nar_export(&raw_path, "none", &trailer, &mut raw_out).unwrap();
+        assert_eq!(raw_out, expected);
+
+        // unsupported
+        let mut bad_out = Vec::new();
+        assert!(stream_privileged_nar_export(&raw_path, "bzip2", &trailer, &mut bad_out).is_err());
     }
 }

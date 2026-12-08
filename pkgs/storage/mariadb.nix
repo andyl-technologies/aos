@@ -230,88 +230,34 @@
   '';
 in
   mkDerivation {
-    platformSupport = {
-      build = [
-        {
-          abi = ["gnu"];
-          os = ["linux"];
-        }
-      ];
-      host = [
-        {
-          abi = ["gnu"];
-          cpu = ["x86_64" "aarch64"];
-          os = ["linux"];
-        }
-        {
-          abi = ["darwin"];
-          cpu = ["x86_64" "aarch64"];
-          os = ["darwin"];
-        }
-      ];
-      target = [
-        {
-          abi = ["gnu"];
-          cpu = ["x86_64" "aarch64"];
-          os = ["linux"];
-        }
-        {
-          abi = ["darwin"];
-          cpu = ["x86_64" "aarch64"];
-          os = ["darwin"];
-        }
-      ];
-      role = "public-package";
-    };
+    platformSupport = lib.packagePlatform.presets.linuxAndDarwinToolchain;
     pname = "mariadb";
-    smokeTest = lib.qualification.commandProbe {
-      "primary" = {
-        "artifacts" = [];
-        "expected" = "MariaDB prints the two normalized command-line options in declaration order.";
-        "files" = {
+    smokeTest = lib.qualification.singleCommandProbe {
+      primary = {
+        input = "A client option group declaring a user and TCP port.";
+        operation = "Read the group through my_print_defaults.";
+        expected = "MariaDB prints the two normalized command-line options in declaration order.";
+        argv = ["@out@/bin/my_print_defaults" "--defaults-file=@work@/primary/my.cnf" "client"];
+        files = {
           "my.cnf" = "[client]\nuser=qualification\nport=4242\n";
         };
-        "input" = "A client option group declaring a user and TCP port.";
-        "operation" = "Read the group through my_print_defaults.";
-        "steps" = [
-          {
-            "argv" = [
-              "@out@/bin/my_print_defaults"
-              "--defaults-file=@work@/primary/my.cnf"
-              "client"
-            ];
-            "exit_code" = 0;
-            "stderr" = {
-              "exact" = "";
-            };
-            "stdout" = {
-              "exact" = "--user=qualification\n--port=4242\n";
-            };
-          }
-        ];
+        stdout = "--user=qualification\n--port=4242\n";
+        stderr = "";
       };
-      "badInput" = {
-        "artifacts" = [];
-        "expected" = "MariaDB rejects the group syntax with status 2.";
-        "files" = {
+      badInput = {
+        input = "An option file with an unterminated client group header.";
+        operation = "Read the malformed option file through my_print_defaults.";
+        expected = "MariaDB rejects the group syntax with status 2.";
+        argv = [
+          "@out@/bin/my_print_defaults"
+          "--defaults-file=@work@/bad-input/my.cnf"
+          "client"
+        ];
+        files = {
           "my.cnf" = "[client\nuser=qualification\n";
         };
-        "input" = "An option file with an unterminated client group header.";
-        "operation" = "Read the malformed option file through my_print_defaults.";
-        "steps" = [
-          {
-            "argv" = [
-              "@out@/bin/my_print_defaults"
-              "--defaults-file=@work@/bad-input/my.cnf"
-              "client"
-            ];
-            "exit_code" = 2;
-            "observes_rejection" = true;
-            "stdout" = {
-              "exact" = "";
-            };
-          }
-        ];
+        exitCode = 2;
+        stdout = "";
       };
     };
 

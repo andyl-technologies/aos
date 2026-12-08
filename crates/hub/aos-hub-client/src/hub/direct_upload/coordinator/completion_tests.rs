@@ -130,6 +130,12 @@ pub(super) fn request(listener: &TcpListener) -> (TcpStream, DirectBatch<DirectC
             Err(error) => panic!("local completion listener: {error}"),
         }
     };
+    let batch = read_request(&mut stream);
+    (stream, batch)
+}
+
+/// Reads one exact CompleteBatch request from an accepted local connection.
+pub(super) fn read_request(stream: &mut TcpStream) -> DirectBatch<DirectCompleteRequest> {
     stream
         .set_read_timeout(Some(Duration::from_secs(5)))
         .unwrap();
@@ -154,7 +160,7 @@ pub(super) fn request(listener: &TcpListener) -> (TcpStream, DirectBatch<DirectC
             })
             .unwrap();
         if bytes.len() == end + 4 + length {
-            return (stream, decode_direct_control(&bytes[end + 4..]).unwrap());
+            return decode_direct_control(&bytes[end + 4..]).unwrap();
         }
     }
 }
@@ -221,6 +227,8 @@ pub(super) fn fixture() -> Fixture {
         maximum_control_bytes: MAX_DIRECT_CONTROL_BYTES as u32,
         maximum_batch_items: 1,
         maximum_batch_parts: 64,
+        maximum_inline_items: 0,
+        maximum_inline_object_bytes: WireInteger::new(0),
         maximum_object_bytes: WireInteger::new(MAX_DIRECT_OBJECT_BYTES),
         minimum_object_bytes: WireInteger::new(0),
         minimum_part_bytes: WireInteger::new(MIN_DIRECT_PART_BYTES),
@@ -589,7 +597,9 @@ async fn failed_metadata_completion_drains_neighbors_before_returning_or_dispatc
             grants: Vec::new(),
             errors: vec![DirectItemError {
                 item_id: batch.items[0].operation_id.clone(),
-                code: DirectItemErrorCode::BlockedUnknown,
+                // A malformed refusal is fatal for the page. Unlike Denied,
+                // it never triggers a credential refresh and replay.
+                code: DirectItemErrorCode::Invalid,
             }],
         })
         .unwrap();
@@ -626,7 +636,7 @@ async fn failed_metadata_completion_drains_neighbors_before_returning_or_dispatc
     }
     release.send(()).unwrap();
     let (coordinator, result) = work.await.unwrap();
-    assert_eq!(result, Err(DirectClientError::Blocked));
+    assert_eq!(result, Err(DirectClientError::Invalid));
     let listener = worker.join().unwrap();
     assert_eq!(
         listener.accept().unwrap_err().kind(),
@@ -704,6 +714,169 @@ async fn unavailable_item_replies_stay_pending_until_a_later_pass_commits() {
     let arrivals = worker.join().unwrap();
     assert!(arrivals[1] - arrivals[0] >= Duration::from_millis(200));
     assert!(arrivals[2] - arrivals[1] >= Duration::from_millis(450));
+    drop(coordinator);
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+/// Writes one exact control reply and closes the local connection.
+fn respond(stream: &mut TcpStream, response: &DirectUploadResponse) {
+    let bytes = encode_direct_control(response).unwrap();
+    write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", bytes.len()).unwrap();
+    stream.write_all(&bytes).unwrap();
+}
+
+#[tokio::test]
+async fn blocked_original_stays_pending_while_its_page_neighbor_commits() {
+    let Fixture {
+        directory,
+        checkpoint,
+        listener,
+        hub,
+        profile,
+        mut capabilities,
+    } = fixture();
+    capabilities.maximum_batch_items = 2;
+    let coordinator =
+        DirectUploadCoordinator::open(&hub, capabilities, &checkpoint, ProviderOptions::default())
+            .await
+            .unwrap();
+    let blocked = retain_completion(
+        &coordinator,
+        &profile,
+        "metadata-a-blocked",
+        1,
+        "web/packages/a.json",
+        DirectDependencyPhase::Visibility,
+    )
+    .await;
+    let neighbor = retain_completion(
+        &coordinator,
+        &profile,
+        "metadata-b-neighbor",
+        2,
+        "web/packages/b.json",
+        DirectDependencyPhase::Visibility,
+    )
+    .await;
+    let committed = |original: &(DirectCompleteRequest, DirectSessionStatus)| DirectSessionStatus {
+        state: DirectSessionState::Committed,
+        resource_version: WireInteger::new(2),
+        ..original.1.clone()
+    };
+
+    let worker = std::thread::spawn(move || {
+        // The first page carries both originals. The server reports an
+        // unknown effect for one of them, even beside a Committed status;
+        // the other commits in the same reply.
+        let (mut stream, batch) = request(&listener);
+        assert_eq!(batch.items.len(), 2);
+        assert!(batch.items.contains(&blocked.0) && batch.items.contains(&neighbor.0));
+        respond(
+            &mut stream,
+            &DirectUploadResponse {
+                operation_id: batch.operation_id,
+                sessions: vec![committed(&blocked), committed(&neighbor)],
+                grants: Vec::new(),
+                errors: vec![DirectItemError {
+                    item_id: blocked.0.operation_id.clone(),
+                    code: DirectItemErrorCode::BlockedUnknown,
+                }],
+            },
+        );
+
+        // Only the refused original is resent, unchanged, and now commits.
+        let (mut stream, batch) = request(&listener);
+        assert_eq!(batch.items, vec![blocked.0.clone()]);
+        reply(&mut stream, &batch, committed(&blocked));
+        listener
+    });
+
+    coordinator.finish(Duration::from_secs(10)).await.unwrap();
+
+    let listener = worker.join().unwrap();
+    assert_eq!(
+        listener.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock,
+        "nothing is resent after every original committed"
+    );
+    drop(coordinator);
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+#[tokio::test]
+async fn only_blocked_originals_fail_closed_after_bounded_patience() {
+    let Fixture {
+        directory,
+        checkpoint,
+        listener,
+        hub,
+        profile,
+        capabilities,
+    } = fixture();
+    let coordinator =
+        DirectUploadCoordinator::open(&hub, capabilities, &checkpoint, ProviderOptions::default())
+            .await
+            .unwrap();
+    let blocked = retain_completion(
+        &coordinator,
+        &profile,
+        "content-blocked",
+        1,
+        "nar/blocked.nar",
+        DirectDependencyPhase::Content,
+    )
+    .await;
+
+    let (stop, stopped) = std::sync::mpsc::channel::<()>();
+    let worker = std::thread::spawn(move || {
+        let mut resends = 0;
+        while stopped.try_recv().is_err() {
+            let mut stream = match listener.accept() {
+                Ok((stream, _)) => stream,
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(5));
+                    continue;
+                }
+                Err(error) => panic!("local completion listener: {error}"),
+            };
+            let batch = read_request(&mut stream);
+            assert_eq!(batch.items, vec![blocked.0.clone()]);
+            respond(
+                &mut stream,
+                &DirectUploadResponse {
+                    operation_id: batch.operation_id,
+                    sessions: vec![DirectSessionStatus {
+                        state: DirectSessionState::StagedVerified,
+                        resource_version: WireInteger::new(2),
+                        ..blocked.1.clone()
+                    }],
+                    grants: Vec::new(),
+                    errors: vec![DirectItemError {
+                        item_id: blocked.0.operation_id.clone(),
+                        code: DirectItemErrorCode::BlockedUnknown,
+                    }],
+                },
+            );
+            resends += 1;
+        }
+        resends
+    });
+
+    let started = std::time::Instant::now();
+    let result = coordinator.finish(Duration::from_secs(30)).await;
+    let elapsed = started.elapsed();
+    stop.send(()).unwrap();
+    let requests = worker.join().unwrap();
+
+    assert_eq!(result, Err(DirectClientError::Blocked));
+    assert!(
+        requests >= 2,
+        "the blocked original is resent so the server can re-read it"
+    );
+    assert!(
+        elapsed >= super::barrier::BLOCKED_PATIENCE && elapsed < Duration::from_secs(10),
+        "the barrier fails closed after its bounded patience, not its deadline"
+    );
     drop(coordinator);
     std::fs::remove_dir_all(directory).unwrap();
 }

@@ -10,17 +10,7 @@
 in
   mkDerivation {
     # Device libraries contain IR; their generators execute only on the build platform.
-    platformSupport = {
-      build = [
-        {
-          abi = ["gnu"];
-          os = ["linux"];
-        }
-      ];
-      host = [];
-      target = [];
-      role = "public-package";
-    };
+    platformSupport = lib.packagePlatform.presets.anyHostPublic;
 
     pname = "libclc";
     inherit (llvm) version src;

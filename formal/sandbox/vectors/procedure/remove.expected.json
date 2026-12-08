@@ -1,0 +1,8 @@
+{"effects":
+ ["lock host",
+  "lock 42",
+  "check authorize",
+  "check unattached",
+  "audit",
+  "call aos-sbx-rootfs destroy --id=42",
+  "reply"]}

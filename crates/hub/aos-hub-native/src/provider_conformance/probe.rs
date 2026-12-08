@@ -25,9 +25,9 @@ use super::{
 // The conditional Read experiment independently covers the selected 8 MiB copy part.
 const FIRST_PART: usize = 8 * 1024 * 1024;
 const OBJECT_SIZE: usize = FIRST_PART + 32 * 1024;
-const METADATA_LIMIT: u64 = 512 * 1024;
+pub(super) const METADATA_LIMIT: u64 = 512 * 1024;
 
-fn now() -> i64 {
+pub(super) fn now() -> i64 {
     aos_hub_model::clock::now_unix_secs()
 }
 
@@ -40,7 +40,7 @@ fn ordinary(method: reqwest::Method, url: String, body: Option<Vec<u8>>) -> Requ
     }
 }
 
-fn direct(request: DirectSignedProviderRequest, body: Option<Vec<u8>>) -> Request {
+pub(super) fn direct(request: DirectSignedProviderRequest, body: Option<Vec<u8>>) -> Request {
     Request {
         method: reqwest::Method::PUT,
         url: request.url,
@@ -53,7 +53,7 @@ fn direct(request: DirectSignedProviderRequest, body: Option<Vec<u8>>) -> Reques
     }
 }
 
-fn strong_etag(value: &str) -> Result<String> {
+pub(super) fn strong_etag(value: &str) -> Result<String> {
     ensure!(
         !value.contains("://") && !value.to_ascii_lowercase().contains("x-amz-"),
         "provider ETag cannot be retained safely"
@@ -74,9 +74,9 @@ fn successful(response: &Response) -> Result<()> {
     Ok(())
 }
 
-struct Probe {
-    loaded: Loaded,
-    journal: Journal,
+pub(super) struct Probe {
+    pub(super) loaded: Loaded,
+    pub(super) journal: Journal,
 }
 
 impl Probe {
@@ -783,6 +783,10 @@ pub(super) async fn run(loaded: Loaded, directory: &Path, output: &Path) -> Resu
         .refusal(tail_intent, tail, &["NoSuchUpload"], &[404])
         .await?;
 
+    // Inline pointer publication is an optional provider property. A provider
+    // that ignores PUT conditions yields an `unenforced` report, not a failure.
+    let conditional_put_state = probe.conditional_put(&run_id).await?;
+
     let report = Report {
         original,
         source,
@@ -790,6 +794,7 @@ pub(super) async fn run(loaded: Loaded, directory: &Path, output: &Path) -> Resu
         provider_copy,
         observations: probe.journal.observations,
         cleanup_state: "retained_known_objects".into(),
+        conditional_put_state: conditional_put_state.into(),
     };
     write_new(output, &report)
 }

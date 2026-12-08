@@ -67,7 +67,7 @@ pub(in crate::commands::hub) async fn registry_cache_stack(
             .await
         }
         HubRegistryCacheStackCmd::Add { command } => match command {
-            HubRegistryCacheStackAddCmd::Plan {
+            HubRegistryCacheStackAddCmd::Plan(crate::cli::HubRegistryCacheStackAddPlanArgs {
                 request,
                 registry,
                 cache,
@@ -75,7 +75,7 @@ pub(in crate::commands::hub) async fn registry_cache_stack(
                 before,
                 mirror_with,
                 if_version,
-            } => {
+            }) => {
                 let source = match (cache, url) {
                     (Some(cache), None) => {
                         hub_types::consumer_cache_stack_entry::Source::BinaryCacheId(cache.clone())
@@ -111,13 +111,13 @@ pub(in crate::commands::hub) async fn registry_cache_stack(
             }
         },
         HubRegistryCacheStackCmd::Move { command } => match command {
-            HubRegistryCacheStackMoveCmd::Plan {
+            HubRegistryCacheStackMoveCmd::Plan(crate::cli::HubRegistryCacheStackMovePlanArgs {
                 request,
                 registry,
                 entry,
                 before,
                 if_version,
-            } => {
+            }) => {
                 plan_registry_cache_stack_mutation(
                     printer,
                     request,
@@ -138,12 +138,12 @@ pub(in crate::commands::hub) async fn registry_cache_stack(
             }
         },
         HubRegistryCacheStackCmd::Remove { command } => match command {
-            HubRegistryCacheStackRemoveCmd::Plan {
+            HubRegistryCacheStackRemoveCmd::Plan(crate::cli::HubRegistryCacheStackRemovePlanArgs {
                 request,
                 registry,
                 entry,
                 if_version,
-            } => {
+            }) => {
                 plan_registry_cache_stack_mutation(
                     printer,
                     request,

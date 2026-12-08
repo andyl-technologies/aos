@@ -19,6 +19,7 @@ use super::{
 use crate::storage_authority::canonical_digest;
 use crate::storage_authority::control::StorageAuthorityDeniedTransition;
 use crate::storage_authority::control::StorageAuthorityPublication;
+use crate::storage_authority::control::MAX_FUTURE_CLOCK_SKEW_SECONDS;
 use crate::storage_authority::CreatePhysicalStorageAuthority;
 use crate::storage_work::StorageWorkKey;
 
@@ -270,9 +271,10 @@ impl IssuerRequest {
             .checked_sub(self.issued_at.get())
             .ok_or_else(|| anyhow::anyhow!("request time overflow"))?;
         ensure!(
-            lifetime > 0
+            now >= 0
+                && lifetime > 0
                 && lifetime <= 30
-                && self.issued_at.get() <= now
+                && self.issued_at.get() <= now.saturating_add(MAX_FUTURE_CLOCK_SKEW_SECONDS)
                 && now < self.expires_at.get(),
             "issuer request is stale"
         );

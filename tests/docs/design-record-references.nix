@@ -24,6 +24,7 @@
     ".direnv"
     ".worktrees"
     ".wrangler"
+    ".lake"
     ".crucible"
     ".aos-hub"
     ".aos-doc-cache.json"
@@ -34,10 +35,7 @@
     ".claude"
     "output"
     "mirror"
-    "cli/target"
     "crates/target"
-    "crates/crucible/crucible-daemon/run-state"
-    "tests/ignition-test.json"
   ];
 
   isIgnored = path: type: let

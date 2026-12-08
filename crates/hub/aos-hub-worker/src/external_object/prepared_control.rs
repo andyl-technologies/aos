@@ -79,7 +79,7 @@ pub(crate) async fn put(
     let work = ExternalObjectRequest {
         version: 1,
         domain: EXTERNAL_OBJECT_APPLICATION_DOMAIN.into(),
-        operation_id: plan.plan_id.clone(),
+        operation_id: plan.effective_operation_id().to_owned(),
         binding_write_revision: cohort.association.binding_write_revision,
         plan: plan.clone(),
         lease,

@@ -567,3 +567,408 @@ async fn topology_orders_named_placements_and_rejects_stale_versions() {
         .await
         .is_err());
 }
+
+#[tokio::test]
+async fn public_route_admission_enforces_surface_visibility() {
+    use sha2::{Digest as _, Sha256};
+
+    let db = Database::open_in_memory().await.unwrap();
+    let org_id = db.create_org("ker3-org", "KER-3 Org").await.unwrap();
+    let org = db.org_by_id(org_id).await.unwrap().unwrap();
+    db.grant_consumer_scope(
+        GrantResource::NetworkPolicy {
+            id: "instance:public",
+        },
+        &org.stable_id,
+        "explicit",
+        "test",
+        "request:ker3-boundary",
+    )
+    .await
+    .unwrap();
+    let binding_id = create_test_binding(&db, org_id, "ker3", "/tmp/ker3").await;
+    let private_reg = db
+        .create_managed_registry(org_id, "", "priv-reg", "private", &[], false)
+        .await
+        .unwrap();
+    let public_reg = db
+        .create_managed_registry(org_id, "", "pub-reg", "public", &[], false)
+        .await
+        .unwrap();
+    let private_cache = db
+        .create_binary_cache(
+            Some(org_id),
+            "priv-cache",
+            "Private Cache",
+            "private",
+            40,
+            "zstd",
+            true,
+        )
+        .await
+        .unwrap();
+    let public_cache = db
+        .create_binary_cache(
+            Some(org_id),
+            "pub-cache",
+            "Public Cache",
+            "public",
+            40,
+            "zstd",
+            true,
+        )
+        .await
+        .unwrap();
+
+    let priv_reg_placement = db
+        .create_surface_placement(&NewSurfacePlacementSpec {
+            surface: SurfaceTarget::Registry(private_reg),
+            name: "primary".into(),
+            binding_id,
+            prefix: "priv-reg".into(),
+            kind: "complete".into(),
+            desired_state: "active".into(),
+            hash_range: None,
+            desired_read_enabled: true,
+            read_order: 0,
+            requires_conditional_writes: false,
+        })
+        .await
+        .unwrap();
+    let pub_reg_placement = db
+        .create_surface_placement(&NewSurfacePlacementSpec {
+            surface: SurfaceTarget::Registry(public_reg),
+            name: "primary".into(),
+            binding_id,
+            prefix: "pub-reg".into(),
+            kind: "complete".into(),
+            desired_state: "active".into(),
+            hash_range: None,
+            desired_read_enabled: true,
+            read_order: 0,
+            requires_conditional_writes: false,
+        })
+        .await
+        .unwrap();
+    let priv_cache_placement = db
+        .create_surface_placement(&NewSurfacePlacementSpec {
+            surface: SurfaceTarget::BinaryCache(private_cache),
+            name: "primary".into(),
+            binding_id,
+            prefix: "priv-cache".into(),
+            kind: "complete".into(),
+            desired_state: "active".into(),
+            hash_range: None,
+            desired_read_enabled: true,
+            read_order: 0,
+            requires_conditional_writes: false,
+        })
+        .await
+        .unwrap();
+    let pub_cache_placement = db
+        .create_surface_placement(&NewSurfacePlacementSpec {
+            surface: SurfaceTarget::BinaryCache(public_cache),
+            name: "primary".into(),
+            binding_id,
+            prefix: "pub-cache".into(),
+            kind: "complete".into(),
+            desired_state: "active".into(),
+            hash_range: None,
+            desired_read_enabled: true,
+            read_order: 0,
+            requires_conditional_writes: false,
+        })
+        .await
+        .unwrap();
+
+    let domain = db
+        .create_delivery_domain(
+            &org.stable_id,
+            Some(org_id),
+            "ker3.example.test",
+            "plan:ker3-domain",
+        )
+        .await
+        .unwrap();
+    db.create_endpoint(
+        "endpoint:ker3",
+        &org.stable_id,
+        Some(org_id),
+        "https",
+        &EndpointHostInput::Domain(domain.stable_id),
+        443,
+        "instance:public",
+        &EndpointRevisionSpec {
+            boundary_revision: 1,
+            ingress_kind: "hub".into(),
+            listener_configuration: "listener:ker3".into(),
+            tls_configuration: "{\"provider\":\"external\",\"certificate_ref\":\"secret:test\",\"require_client_certificate\":false}".into(),
+            probe_configuration: "{\"provider\":\"native_file\",\"signerSecretRef\":\"test-probe-key\",\"publicKey\":\"11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo\"}".into(),
+        },
+        None,
+        "test",
+        "request:endpoint-ker3",
+    )
+    .await
+    .unwrap();
+
+    let make_spec = |base_path: &str,
+                     access_policy_kind: &str,
+                     placement_id: i64,
+                     serves_cache: bool,
+                     enabled: bool| RouteSpec {
+        consumer_scope_key: org.stable_id.clone(),
+        endpoint_id: "endpoint:ker3".into(),
+        endpoint_generation: 1,
+        endpoint_ingress_kind: "hub".into(),
+        base_path: base_path.into(),
+        mode: "hub_proxy".into(),
+        access_policy_kind: access_policy_kind.into(),
+        access_policy_json: "{}".into(),
+        access_policy_digest: hex::encode(Sha256::digest(b"{}")),
+        access_boundary_id: None,
+        access_boundary_revision: None,
+        external_provider_kind: None,
+        external_provider_resource_id: None,
+        external_provider_revision: None,
+        gateway_id: None,
+        gateway_generation: None,
+        target_binding_id: None,
+        gateway_client_base_path: None,
+        target_placement_prefix: None,
+        placement_id: Some(placement_id),
+        placement_policy_revision_id: None,
+        serves_git: !serves_cache,
+        serves_cache,
+        serves_web: false,
+        serves_oci: false,
+        enabled,
+    };
+
+    // Creating an enabled public route on a private registry or cache fails.
+    let digest1 = [1_u8; 32];
+    let err = db
+        .create_route(
+            "route:priv-reg-public",
+            SurfaceTarget::Registry(private_reg),
+            &make_spec(
+                "/priv-reg-pub",
+                "public",
+                priv_reg_placement.id,
+                false,
+                true,
+            ),
+            "https://ker3.example.test/priv-reg-pub",
+            1,
+            &digest1,
+            &[(1, digest1.to_vec())],
+            None,
+            "test",
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("public surface"),
+        "expected public-surface rejection, got: {err:#}"
+    );
+
+    let digest2 = [2_u8; 32];
+    let err = db
+        .create_route(
+            "route:priv-cache-public",
+            SurfaceTarget::BinaryCache(private_cache),
+            &make_spec(
+                "/priv-cache-pub",
+                "public",
+                priv_cache_placement.id,
+                true,
+                true,
+            ),
+            "https://ker3.example.test/priv-cache-pub",
+            1,
+            &digest2,
+            &[(1, digest2.to_vec())],
+            None,
+            "test",
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("public surface"),
+        "expected public-surface rejection, got: {err:#}"
+    );
+
+    // Creating a disabled public route on a private surface succeeds, but
+    // enabling it via update_route is refused.
+    let digest3 = [3_u8; 32];
+    let disabled_route = db
+        .create_route(
+            "route:priv-reg-disabled",
+            SurfaceTarget::Registry(private_reg),
+            &make_spec(
+                "/priv-reg-disabled",
+                "public",
+                priv_reg_placement.id,
+                false,
+                false,
+            ),
+            "https://ker3.example.test/priv-reg-disabled",
+            1,
+            &digest3,
+            &[(1, digest3.to_vec())],
+            None,
+            "test",
+        )
+        .await
+        .unwrap();
+    let err = db
+        .update_route(
+            &disabled_route.id,
+            &make_spec(
+                "/priv-reg-disabled",
+                "public",
+                priv_reg_placement.id,
+                false,
+                true,
+            ),
+            "https://ker3.example.test/priv-reg-disabled",
+            disabled_route.resource_version,
+            "test",
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("public surface"),
+        "expected public-surface rejection on enable, got: {err:#}"
+    );
+
+    // Creating an enabled hub_auth route on a private surface succeeds.
+    let digest4 = [4_u8; 32];
+    db.create_route(
+        "route:priv-reg-hub-auth",
+        SurfaceTarget::Registry(private_reg),
+        &make_spec(
+            "/priv-reg-auth",
+            "hub_auth",
+            priv_reg_placement.id,
+            false,
+            true,
+        ),
+        "https://ker3.example.test/priv-reg-auth",
+        1,
+        &digest4,
+        &[(1, digest4.to_vec())],
+        None,
+        "test",
+    )
+    .await
+    .unwrap();
+
+    // Narrowing a public registry or cache to private is refused while an
+    // enabled public route exists, and succeeds once the route is disabled.
+    let digest5 = [5_u8; 32];
+    let pub_reg_route = db
+        .create_route(
+            "route:pub-reg-public",
+            SurfaceTarget::Registry(public_reg),
+            &make_spec("/pub-reg", "public", pub_reg_placement.id, false, true),
+            "https://ker3.example.test/pub-reg",
+            1,
+            &digest5,
+            &[(1, digest5.to_vec())],
+            None,
+            "test",
+        )
+        .await
+        .unwrap();
+    let reg_before = db.registry_by_id(public_reg).await.unwrap().unwrap();
+    assert!(!db
+        .apply_registry_configuration_change(
+            public_reg,
+            reg_before.resource_version,
+            "private",
+            &reg_before.crawl_policy,
+            None,
+            &reg_before.trust_keys,
+            "change:ker3-blocked",
+            "user",
+            None,
+            "operator",
+        )
+        .await
+        .unwrap());
+    db.update_route(
+        &pub_reg_route.id,
+        &make_spec("/pub-reg", "public", pub_reg_placement.id, false, false),
+        "https://ker3.example.test/pub-reg",
+        pub_reg_route.resource_version,
+        "test",
+    )
+    .await
+    .unwrap();
+    assert!(db
+        .apply_registry_configuration_change(
+            public_reg,
+            reg_before.resource_version,
+            "private",
+            &reg_before.crawl_policy,
+            None,
+            &reg_before.trust_keys,
+            "change:ker3-allowed",
+            "user",
+            None,
+            "operator",
+        )
+        .await
+        .unwrap());
+
+    let digest6 = [6_u8; 32];
+    let pub_cache_route = db
+        .create_route(
+            "route:pub-cache-public",
+            SurfaceTarget::BinaryCache(public_cache),
+            &make_spec("/pub-cache", "public", pub_cache_placement.id, true, true),
+            "https://ker3.example.test/pub-cache",
+            1,
+            &digest6,
+            &[(1, digest6.to_vec())],
+            None,
+            "test",
+        )
+        .await
+        .unwrap();
+    let cache_before = db.binary_cache_by_id(public_cache).await.unwrap().unwrap();
+    assert!(!db
+        .update_binary_cache_identity(
+            public_cache,
+            cache_before.resource_version,
+            &cache_before.name,
+            "private",
+            cache_before.priority,
+            &cache_before.compression,
+            cache_before.want_mass_query,
+        )
+        .await
+        .unwrap());
+    db.update_route(
+        &pub_cache_route.id,
+        &make_spec("/pub-cache", "public", pub_cache_placement.id, true, false),
+        "https://ker3.example.test/pub-cache",
+        pub_cache_route.resource_version,
+        "test",
+    )
+    .await
+    .unwrap();
+    assert!(db
+        .update_binary_cache_identity(
+            public_cache,
+            cache_before.resource_version,
+            &cache_before.name,
+            "private",
+            cache_before.priority,
+            &cache_before.compression,
+            cache_before.want_mass_query,
+        )
+        .await
+        .unwrap());
+}

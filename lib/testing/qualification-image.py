@@ -20,12 +20,27 @@ import shutil
 import socket
 import stat
 import subprocess
+import sys
 import threading
 import time
 import tomllib
-import urllib.parse
 from dataclasses import dataclass
 from typing import Any
+
+_SUPPORT_ROOT = pathlib.Path(__file__).resolve().parent
+if (_SUPPORT_ROOT / "aos_qualification").is_dir() and str(_SUPPORT_ROOT) not in sys.path:
+    sys.path.insert(0, str(_SUPPORT_ROOT))
+
+from aos_qualification.common import canonical, digest, hash_file, read_json, run
+from aos_qualification.nar import one
+from aos_qualification.scenario import (
+    MANIFEST_OBJECT,
+    build_scenario_report,
+    generate_ed25519_keypair,
+    utc_timestamp,
+    validate_manifest_binding,
+    validate_staging_hub_url,
+)
 
 
 ROOT = pathlib.Path.cwd()
@@ -56,6 +71,7 @@ PACKAGE_CHECKS = frozenset(json.loads(os.environ.get("AOS_QUALIFICATION_PACKAGE_
 
 MAX_RECOVERY_INITRD_BYTES = 2 * 1024 * 1024 * 1024
 MAX_RECOVERY_EXECUTABLE_BYTES = 128 * 1024 * 1024
+MAX_SERIAL_BUFFER_BYTES = 16 * 1024 * 1024
 
 # Hosted AArch64 boots under TCG and can advance guest time several times more
 # slowly than wall time when image qualifications share the build host. Keep
@@ -78,59 +94,6 @@ def execution_host_platform() -> str:
     if PLATFORM == "x86_64-linux" and architecture != "x86_64":
         raise RuntimeError("x86_64 KVM qualification requires an x86_64 host")
     return f"{architecture}-linux"
-
-
-def canonical(value: Any) -> bytes:
-    """Encodes the canonical JSON form used by release evidence."""
-
-    return json.dumps(
-        value, ensure_ascii=False, separators=(",", ":"), sort_keys=True
-    ).encode()
-
-
-def digest(domain: str, value: Any) -> str:
-    """Computes a domain-separated canonical SHA-256 identity."""
-
-    hashed = hashlib.sha256()
-    hashed.update(domain.encode())
-    hashed.update(b"\0")
-    hashed.update(canonical(value))
-    return "sha256:" + hashed.hexdigest()
-
-
-def read_json(path: pathlib.Path) -> Any:
-    with path.open("rb") as source:
-        return json.load(source)
-
-
-def hash_file(path: pathlib.Path) -> str:
-    hashed = hashlib.sha256()
-    with path.open("rb") as source:
-        while block := source.read(8 * 1024 * 1024):
-            hashed.update(block)
-    return hashed.hexdigest()
-
-
-def run(
-    arguments: list[str],
-    *,
-    timeout: int = 1800,
-) -> subprocess.CompletedProcess[str]:
-    """Runs a host command and retains its output on failure."""
-
-    result = subprocess.run(
-        arguments,
-        check=False,
-        text=True,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        timeout=timeout,
-    )
-    if result.returncode != 0:
-        raise RuntimeError(
-            f"command failed ({result.returncode}): {arguments!r}\n{result.stdout}"
-        )
-    return result
 
 
 def decode_zstd_bounded(source: pathlib.Path, destination: pathlib.Path) -> None:
@@ -279,6 +242,11 @@ class Counts:
 class VirtualMachine:
     """Owns one persistent QEMU disk, firmware store, TPM, and SSH endpoint."""
 
+    attach_host_config: bool = True
+    qemu: subprocess.Popen[bytes] | None = None
+    swtpm: subprocess.Popen[bytes] | None = None
+    serial: socket.socket | None = None
+
     def __init__(
         self,
         name: str,
@@ -288,6 +256,7 @@ class VirtualMachine:
         counts: Counts,
         recovery_media: pathlib.Path | None = None,
         extra_disks: list[dict[str, int]] | None = None,
+        attach_host_config: bool = True,
     ) -> None:
         self.name = name
         self.root = ROOT / name
@@ -307,6 +276,7 @@ class VirtualMachine:
         self.qemu_log = self.root / "qemu.log"
         self.swtpm_log = self.root / "swtpm.log"
         self.host_config = host_config
+        self.attach_host_config = attach_host_config
         self.ssh_key = ssh_key
         self.recovery_media = recovery_media
         self.extra_disks = []
@@ -316,6 +286,7 @@ class VirtualMachine:
         self.swtpm: subprocess.Popen[bytes] | None = None
         self.serial: socket.socket | None = None
         self.serial_bytes = bytearray()
+        self.serial_discarded = 0
         self.serial_lock = threading.Lock()
 
         run([QEMU_IMG, "convert", "-O", "raw", str(source), str(self.disk)])
@@ -338,28 +309,61 @@ class VirtualMachine:
     def _start_swtpm(self) -> None:
         if self.tpm_socket.exists():
             self.tpm_socket.unlink()
-        log = self.swtpm_log.open("ab")
-        self.swtpm = subprocess.Popen(
-            [
-                SWTPM,
-                "socket",
-                "--tpm2",
-                f"--tpmstate=dir={self.tpm_state}",
-                f"--ctrl=type=unixio,path={self.tpm_socket}",
-                "--flags=startup-clear",
-                "--log=level=5",
-            ],
-            stdout=log,
-            stderr=log,
+        with self.swtpm_log.open("ab") as log:
+            self.swtpm = subprocess.Popen(
+                [
+                    SWTPM,
+                    "socket",
+                    "--tpm2",
+                    f"--tpmstate=dir={self.tpm_state}",
+                    f"--ctrl=type=unixio,path={self.tpm_socket}",
+                    "--flags=startup-clear",
+                    "--log=level=5",
+                ],
+                stdout=log,
+                stderr=log,
+            )
+        self._wait_path(
+            self.tpm_socket,
+            10,
+            process=self.swtpm,
+            log_path=self.swtpm_log,
+            label=f"{self.name} swtpm",
         )
-        self._wait_path(self.tpm_socket, 10)
 
     @staticmethod
-    def _wait_path(path: pathlib.Path, timeout: int) -> None:
+    def _log_tail(path: pathlib.Path, max_bytes: int = 8192) -> str:
+        try:
+            with path.open("rb") as source:
+                source.seek(0, os.SEEK_END)
+                size = source.tell()
+                source.seek(max(0, size - max_bytes))
+                return source.read().decode(errors="replace").strip()
+        except OSError:
+            return ""
+
+    @classmethod
+    def _wait_path(
+        cls,
+        path: pathlib.Path,
+        timeout: int,
+        *,
+        process: subprocess.Popen[bytes] | None = None,
+        log_path: pathlib.Path | None = None,
+        label: str = "process",
+    ) -> None:
         deadline = time.monotonic() + timeout
         while not path.exists():
+            if process is not None and process.poll() is not None:
+                tail = cls._log_tail(log_path) if log_path is not None else ""
+                detail = f"\n{tail}" if tail else ""
+                raise RuntimeError(
+                    f"{label} exited ({process.returncode}) before creating {path}{detail}"
+                )
             if time.monotonic() >= deadline:
-                raise RuntimeError(f"timed out waiting for {path}")
+                tail = cls._log_tail(log_path) if log_path is not None else ""
+                detail = f"\n{tail}" if tail else ""
+                raise RuntimeError(f"timed out waiting for {path}{detail}")
             time.sleep(0.05)
 
     def _arguments(self) -> list[str]:
@@ -393,7 +397,13 @@ class VirtualMachine:
             "-monitor", "none",
             "-drive", f"file={self.disk},format=raw,if=virtio",
             "-nic", f"user,model=virtio-net-pci,hostfwd=tcp:127.0.0.1:{self.port}-:22",
-            "-fw_cfg", f"name=opt/org.andyl/host-nix,file={self.host_config}",
+        ]
+        if self.attach_host_config:
+            arguments += [
+                "-fw_cfg",
+                f"name=opt/org.andyl/host-nix,file={self.host_config}",
+            ]
+        arguments += [
             "-chardev", f"socket,id=serial,path={self.serial_socket},server=on,wait=off",
             "-serial", "chardev:serial",
             "-device", "virtio-rng-pci",
@@ -417,36 +427,45 @@ class VirtualMachine:
         self._start_swtpm()
         if self.serial_socket.exists():
             self.serial_socket.unlink()
-        log = self.qemu_log.open("ab")
-        self.qemu = subprocess.Popen(self._arguments(), stdout=log, stderr=log)
-        self._wait_path(self.serial_socket, 20)
+        with self.qemu_log.open("ab") as log:
+            self.qemu = subprocess.Popen(self._arguments(), stdout=log, stderr=log)
+        self._wait_path(
+            self.serial_socket,
+            20,
+            process=self.qemu,
+            log_path=self.qemu_log,
+            label=f"{self.name} QEMU",
+        )
         self.serial = socket.socket(socket.AF_UNIX)
         self.serial.connect(str(self.serial_socket))
         threading.Thread(target=self._drain_serial, args=(self.serial,), daemon=True).start()
         self.wait_for_ssh(BOOT_READY_TIMEOUT)
 
     def _drain_serial(self, serial: socket.socket) -> None:
-        while True:
-            try:
-                data = serial.recv(65536)
-            except OSError:
-                return
-            if not data:
-                return
-            with self.serial_lock:
-                self.serial_bytes.extend(data)
-            with self.serial_log.open("ab") as output:
+        with self.serial_log.open("ab") as output:
+            while True:
+                try:
+                    data = serial.recv(65536)
+                except OSError:
+                    return
+                if not data:
+                    return
+                with self.serial_lock:
+                    self.serial_bytes.extend(data)
+                    overflow = len(self.serial_bytes) - MAX_SERIAL_BUFFER_BYTES
+                    if overflow > 0:
+                        del self.serial_bytes[:overflow]
+                        self.serial_discarded += overflow
                 output.write(data)
+                output.flush()
 
-    def ssh(
+    def _ssh_arguments(
         self,
         command: str,
         *,
         user: str = "root",
-        timeout: int = 600,
-        check: bool = True,
-    ) -> str:
-        arguments = [
+    ) -> list[str]:
+        return [
             SSH,
             "-i", str(self.ssh_key),
             "-p", str(self.port),
@@ -458,8 +477,17 @@ class VirtualMachine:
             f"{user}@127.0.0.1",
             command,
         ]
+
+    def ssh(
+        self,
+        command: str,
+        *,
+        user: str = "root",
+        timeout: int = 600,
+        check: bool = True,
+    ) -> str:
         result = subprocess.run(
-            arguments,
+            self._ssh_arguments(command, user=user),
             check=False,
             text=True,
             stdout=subprocess.PIPE,
@@ -472,6 +500,70 @@ class VirtualMachine:
                 f"{command}\n{result.stdout}"
             )
         return result.stdout
+
+    def execute(self, command: str, timeout: float = 600) -> tuple[int, str, str]:
+        print(f"[{self.name}] {command.splitlines()[0][:160]}", flush=True)
+        result = subprocess.run(
+            self._ssh_arguments(command),
+            check=False,
+            text=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=timeout,
+        )
+        return result.returncode, result.stdout, result.stderr
+
+    def succeed(self, *commands: str, timeout: float = 600) -> str:
+        output = ""
+        for command in commands:
+            status, output, error = self.execute(command, timeout=timeout)
+            if status != 0:
+                raise RuntimeError(
+                    f"guest command failed ({status}): {command}\n"
+                    + output
+                    + error
+                )
+        return output
+
+    def fail(self, *commands: str, timeout: float = 600) -> str:
+        output = ""
+        for command in commands:
+            status, output, error = self.execute(command, timeout=timeout)
+            if status == 0:
+                raise RuntimeError(f"guest command unexpectedly succeeded: {command}")
+            if status == 255:
+                raise RuntimeError(
+                    f"SSH transport failed while expecting guest rejection: {command}\n"
+                    + output
+                    + error
+                )
+        return output
+
+    def wait_until_succeeds(
+        self, command: str, timeout: float = 60, poll: float = 0.5
+    ) -> str:
+        deadline = time.monotonic() + timeout
+        last = (1, "", "")
+        while time.monotonic() < deadline:
+            try:
+                last = self.execute(command, timeout=min(30, timeout))
+            except (OSError, subprocess.TimeoutExpired) as error:
+                last = (1, "", str(error))
+            if last[0] == 0:
+                return last[1]
+            time.sleep(poll)
+        raise RuntimeError(
+            f"guest command did not succeed within {timeout}s: {command}\n"
+            + last[1]
+            + last[2]
+        )
+
+    def wait_for_unit(
+        self, unit: str, state: str = "active", timeout: float = 60
+    ) -> None:
+        self.wait_until_succeeds(
+            f"systemctl is-active --quiet {unit}", timeout=timeout
+        )
 
     def copy_to(self, source: pathlib.Path, destination: str) -> None:
         run([
@@ -490,7 +582,11 @@ class VirtualMachine:
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             if self.qemu is not None and self.qemu.poll() is not None:
-                raise RuntimeError(f"{self.name} QEMU exited while waiting for SSH")
+                tail = self._log_tail(self.qemu_log)
+                detail = f"\n{tail}" if tail else ""
+                raise RuntimeError(
+                    f"{self.name} QEMU exited ({self.qemu.returncode}) while waiting for SSH{detail}"
+                )
             try:
                 active = self.ssh(
                     "systemctl is-active multi-user.target",
@@ -509,6 +605,12 @@ class VirtualMachine:
         response = self.ssh("systemctl reboot", timeout=30, check=False)
         deadline = time.monotonic() + REBOOT_TIMEOUT
         while time.monotonic() < deadline:
+            if self.qemu is not None and self.qemu.poll() is not None:
+                tail = self._log_tail(self.qemu_log)
+                detail = f"\n{tail}" if tail else ""
+                raise RuntimeError(
+                    f"{self.name} QEMU exited ({self.qemu.returncode}) while rebooting{detail}"
+                )
             try:
                 after = self.ssh(
                     "cat /proc/sys/kernel/random/boot_id",
@@ -553,7 +655,7 @@ class VirtualMachine:
 
     def serial_mark(self) -> int:
         with self.serial_lock:
-            return len(self.serial_bytes)
+            return self.serial_discarded + len(self.serial_bytes)
 
     def serial_send(self, line: str) -> None:
         if self.serial is None:
@@ -565,11 +667,16 @@ class VirtualMachine:
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             with self.serial_lock:
-                captured = bytes(self.serial_bytes[mark:])
+                start = max(0, mark - self.serial_discarded)
+                captured = bytes(self.serial_bytes[start:])
             if needle in captured:
                 return captured.decode(errors="replace")
             if self.qemu is not None and self.qemu.poll() is not None:
-                raise RuntimeError(f"QEMU exited while waiting for serial text {text!r}")
+                tail = self._log_tail(self.qemu_log)
+                detail = f"\n{tail}" if tail else ""
+                raise RuntimeError(
+                    f"{self.name} QEMU exited ({self.qemu.returncode}) while waiting for serial text {text!r}{detail}"
+                )
             time.sleep(0.2)
         raise RuntimeError(f"timed out waiting for serial text {text!r}")
 
@@ -603,18 +710,14 @@ class Scenario:
         self.predecessor_objects: dict[str, str] = read_json(PREDECESSOR_OBJECTS)
         self.counts = Counts()
         self.started = time.time()
-        self.started_at = time.strftime(
-            "%Y-%m-%dT%H:%M:%SZ",
-            time.gmtime(self.started),
-        )
+        self.started_at = utc_timestamp(self.started)
         self.current: VirtualMachine | None = None
         self.recovery_bindings: list[dict[str, Any]] = []
 
         self.work = ROOT / "image-work"
         self.work.mkdir()
         self.key = self.work / "ssh-key"
-        run([SSH_KEYGEN, "-q", "-t", "ed25519", "-N", "", "-f", str(self.key)])
-        public_key = (self.key.with_suffix(".pub")).read_text(encoding="ascii").strip()
+        public_key = generate_ed25519_keypair(SSH_KEYGEN, self.key)
         self.host_config = self.work / "host.nix"
         self.host_config.write_text(self._host_config(public_key), encoding="utf-8")
 
@@ -665,54 +768,30 @@ class Scenario:
                 raise RuntimeError("image claim check set differs from the implemented program")
         if self.case.get("predecessor") is None or not self.predecessor_objects:
             raise RuntimeError("image transition lacks its verified retained predecessor")
-        registry_name = self.request["registry"]
-        self.registry_client = (
-            "andyl"
-            if registry_name == "andyl/main"
-            else registry_name.replace("/", "-")
+        self.registry_client, self.staging_url = validate_staging_hub_url(
+            STAGING_HUB_URL, self.request["registry"]
         )
-        if not re.fullmatch(r"[A-Za-z0-9_-]+", self.registry_client):
-            raise RuntimeError("request registry does not map to a safe client name")
-
-        staging_hub = urllib.parse.urlsplit(STAGING_HUB_URL)
-        if (
-            staging_hub.scheme != "https"
-            or not staging_hub.hostname
-            or staging_hub.username is not None
-            or staging_hub.password is not None
-            or staging_hub.query
-            or staging_hub.fragment
-            or staging_hub.path not in {"", "/"}
-        ):
-            raise RuntimeError("staging Hub URL is not a bounded HTTPS origin")
-        registry_path = urllib.parse.quote(registry_name, safe="/")
-        self.staging_url = STAGING_HUB_URL.rstrip("/") + f"/{registry_path}/"
 
         candidate_manifest = read_json(
-            pathlib.Path(self.objects["control/release-manifest-envelope"])
+            pathlib.Path(self.objects[MANIFEST_OBJECT])
         )
         predecessor_manifest = read_json(
-            pathlib.Path(
-                self.predecessor_objects["control/release-manifest-envelope"]
-            )
+            pathlib.Path(self.predecessor_objects[MANIFEST_OBJECT])
         )
-        if (
-            candidate_manifest["payload"]["registry"] != self.request["registry"]
-            or candidate_manifest["payload"]["release_id"]
-            != self.request["release_id"]
-            or candidate_manifest["payload_digest"]
-            != self.request["manifest_digest"]
-        ):
-            raise RuntimeError("candidate manifest differs from the executor request")
-        if (
-            predecessor_manifest["payload"]["registry"]
-            != self.case["predecessor"]["registry"]
-            or predecessor_manifest["payload"]["release_id"]
-            != self.case["predecessor"]["release_id"]
-            or predecessor_manifest["payload_digest"]
-            != self.case["predecessor"]["manifest_digest"]
-        ):
-            raise RuntimeError("retained predecessor differs from the frozen transition")
+        validate_manifest_binding(
+            candidate_manifest,
+            expected_registry=self.request["registry"],
+            expected_release_id=self.request["release_id"],
+            expected_digest=self.request["manifest_digest"],
+            label="candidate manifest differs from the executor request",
+        )
+        validate_manifest_binding(
+            predecessor_manifest,
+            expected_registry=self.case["predecessor"]["registry"],
+            expected_release_id=self.case["predecessor"]["release_id"],
+            expected_digest=self.case["predecessor"]["manifest_digest"],
+            label="retained predecessor differs from the frozen transition",
+        )
         self.candidate_manifest = candidate_manifest
         self.predecessor_manifest = predecessor_manifest
         self.candidate_version = candidate_manifest["payload"]["version"]
@@ -1849,26 +1928,22 @@ http {
             for check in self.case["checks"]
         }
         finished = time.time()
-        report = {
-            "schema_version": "aos.release.qualification-scenario-report/v1",
-            "registry": self.request["registry"],
-            "release_id": self.request["release_id"],
-            "staging_receipt_digest": self.request["staging_receipt_digest"],
-            "manifest_digest": self.request["manifest_digest"],
-            "case_digest": digest("aos.release.qualification-case/v2", self.case),
-            "started_at": self.started_at,
-            "finished_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(finished)),
-            "observed_seconds": int(finished - self.started),
-            "checks": details,
-            "operations": {
+        report = build_scenario_report(
+            request=self.request,
+            case=self.case,
+            started_at=self.started_at,
+            finished_at=utc_timestamp(finished),
+            observed_seconds=int(finished - self.started),
+            checks=details,
+            operations={
                 "reboot_cycles": self.counts.reboot_cycles,
                 "cold_boot_cycles": self.counts.cold_boot_cycles,
                 "update_rollback_cycles": self.counts.update_rollback_cycles,
                 "workload_operations": self.counts.workload_operations,
                 "data_integrity_failures": 0,
             },
-            "environment": environment,
-        }
+            environment=environment,
+        )
         if self.package_mode and len(self.recovery_bindings) != 4:
             raise RuntimeError("recovery package report lacks both slots in both generations")
         if not self.package_mode:

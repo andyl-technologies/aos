@@ -11,7 +11,6 @@
   goldenTest = builtins.readFile ../../crates/crucible/crucible-qemu-protocol/tests/golden_vectors.rs;
   defaultChecks = builtins.readFile ./default.nix;
 
-
   inherit (import ./_lib.nix {inherit lib;}) hasInfix failuresFor;
 
   failures =

@@ -1,0 +1,44 @@
+load("@rules_rust//rust:defs.bzl", "rust_test")
+load("//tools/bazel/rules:compile.bzl", "rust_library")
+load("//tools/bazel/rules:rust_package.bzl", "aos_rust_package")
+
+package(default_visibility = ["//visibility:public"])
+
+PACKAGE = aos_rust_package(
+    name = "aos-hub-client",
+    version = "0.1.0",
+    license_expression = "Apache-2.0",
+    license_domain = "apache-host",
+    description = "Typed Hub Connect-JSON client and OAuth login flows",
+)
+
+rust_library(
+    name = "aos_hub_client",
+    crate_name = "aos_hub_client",
+    srcs = glob(["src/**/*.rs"]),
+    crate_root = "src/lib.rs",
+    package = PACKAGE,
+    proc_macro_deps = ["@aos_crates//:async-trait"],
+    deps = [
+        "//crates/hub/aos-hub-api:aos_hub_api",
+        "//crates/transfer/aos-transfer:aos_transfer",
+        "@aos_crates//:anyhow",
+        "@aos_crates//:futures-util",
+        "@aos_crates//:hex",
+        "@aos_crates//:http",
+        "@aos_crates//:rand",
+        "@aos_crates//:reqwest",
+        "@aos_crates//:serde",
+        "@aos_crates//:serde_json",
+        "@aos_crates//:sha2",
+        "@aos_crates//:tokio",
+        "@aos_crates//:tokio-stream",
+        "@aos_crates//:tokio-util",
+        "@aos_crates//:url",
+    ],
+)
+
+rust_test(
+    name = "aos_hub_client_test",
+    crate = ":aos_hub_client",
+)

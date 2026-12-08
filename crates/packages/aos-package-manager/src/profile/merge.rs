@@ -61,9 +61,7 @@ pub struct FileConflict {
     pub loser: String,
 }
 
-// ---------------------------------------------------------------------------
 // Public API
-// ---------------------------------------------------------------------------
 
 /// Build the merged FHS tree for all roots in a generation.
 ///
@@ -251,9 +249,7 @@ pub fn clear_fhs_tree(generation: &Generation) -> Result<()> {
     Ok(())
 }
 
-// ---------------------------------------------------------------------------
 // Internal helpers
-// ---------------------------------------------------------------------------
 
 /// Scans package trees without following child symlinks.
 fn scan_store_path(store_path: &Path) -> Result<BTreeMap<String, StoreEntry>> {
@@ -333,10 +329,6 @@ fn create_fhs_symlink(gen_dir: &Path, rel_path: &str, target: &Path) -> Result<(
 
     Ok(())
 }
-
-// ---------------------------------------------------------------------------
-// Tests
-// ---------------------------------------------------------------------------
 
 #[cfg(test)]
 mod tests {

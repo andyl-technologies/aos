@@ -1,0 +1,10 @@
+{"fields":
+ [["MESSAGE_ID", "5a0c0e9d2b7f4a51a3d68e1c7f209b44"],
+  ["PRIORITY", "5"],
+  ["MESSAGE", "aos-sandbox start: ok"],
+  ["AOS_OP", "start"],
+  ["AOS_RESULT", "ok"],
+  ["AOS_PEER_UID", "1000"],
+  ["AOS_PEER_PID", "31337"],
+  ["AOS_SANDBOX", "42"]],
+ "exit": 0}

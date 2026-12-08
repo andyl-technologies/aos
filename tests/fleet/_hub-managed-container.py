@@ -165,12 +165,13 @@ def _run(root, environment, label, argv, *, json_output=False, cwd=None):
 
 def _environment(root, tools):
     environment = dict(os.environ)
-    if not environment.get("HOME"):
-        raise ValueError("Guest publisher HOME is absent")
+    # Systemd's aos-test-agent runs without HOME; preserve HOME when set, and
+    # keep all CLI/APR state inside the fresh private publisher XDG directories.
     environment.update({"XDG_CONFIG_HOME": str(root / "publisher/.config"),
         "XDG_DATA_HOME": str(root / "publisher/.local/share"),
         "XDG_CACHE_HOME": str(root / "publisher/.cache"), "NIX_REMOTE": "",
         "NIX_CONF_DIR": str(root / "publisher/.config/nix")})
+    environment.setdefault("SSL_CERT_FILE", "/etc/ssl/certs/ca-certificates.crt")
     environment["PATH"] = ":".join([str(Path(tools["git"]).parent),
         tools["opensshBin"], tools["nixBin"], environment.get("PATH", "")])
     for key in ("XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "NIX_CONF_DIR"):

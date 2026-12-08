@@ -12,62 +12,25 @@
   version = "1.12.3";
 in
   mkDerivation {
-    platformSupport = {
-      build = [{abi = ["gnu"]; os = ["linux"];}];
-      host = [{abi = ["gnu"]; cpu = ["x86_64" "aarch64"]; os = ["linux"];} {abi = ["darwin"]; cpu = ["x86_64" "aarch64"]; os = ["darwin"];}];
-      target = [];
-      role = "public-package";
-    };
+    platformSupport = lib.packagePlatform.presets.linuxAndDarwinPublic;
     pname = "libgcrypt";
-    smokeTest = lib.qualification.commandProbe {
-      "primary" = {
-        "artifacts" = [];
-        "expected" = "The helper returns the known 256-bit authentication code.";
-        "files" = {
+    smokeTest = lib.qualification.pythonScriptProbe {
+      primary = {
+        input = "The byte string abc and the HMAC key key.";
+        operation = "Compute its HMAC-SHA-256 through the packaged helper.";
+        expected = "The helper returns the known 256-bit authentication code.";
+        script = "import subprocess\nresult = subprocess.run([\"@out@/bin/hmac256\", \"key\", \"message.txt\"], capture_output=True, text=True)\nassert result.returncode == 0 and result.stdout == \"9c196e32dc0175f86f4b1cb89289d6619de6bee699e4c378e68309ed97a1a6ab  message.txt\\n\", (result.returncode, result.stdout, result.stderr)\nprint(\"libgcrypt operation passed\")\n";
+        files = {
           "message.txt" = "abc";
         };
-        "input" = "The byte string abc and the HMAC key key.";
-        "operation" = "Compute its HMAC-SHA-256 through the packaged helper.";
-        "steps" = [
-          {
-            "argv" = [
-              "@python@"
-              "-c"
-              "import subprocess\nresult = subprocess.run([\"@out@/bin/hmac256\", \"key\", \"message.txt\"], capture_output=True, text=True)\nassert result.returncode == 0 and result.stdout == \"9c196e32dc0175f86f4b1cb89289d6619de6bee699e4c378e68309ed97a1a6ab  message.txt\\n\", (result.returncode, result.stdout, result.stderr)\nprint(\"libgcrypt operation passed\")\n"
-            ];
-            "exit_code" = 0;
-            "stderr" = {
-              "exact" = "";
-            };
-            "stdout" = {
-              "exact" = "libgcrypt operation passed\n";
-            };
-          }
-        ];
+        stdout = "libgcrypt operation passed\n";
       };
-      "badInput" = {
-        "artifacts" = [];
-        "expected" = "The helper rejects the missing key and prints its usage contract.";
-        "files" = {};
-        "input" = "An HMAC request with no key argument.";
-        "operation" = "Validate the incomplete helper invocation.";
-        "steps" = [
-          {
-            "argv" = [
-              "@python@"
-              "-c"
-              "import subprocess, sys\nresult = subprocess.run([\"@out@/bin/hmac256\"], capture_output=True, text=True)\nassert result.returncode != 0 and \"usage:\" in result.stderr.lower(), (result.returncode, result.stdout, result.stderr)\nsys.stderr.write(\"libgcrypt rejected invalid input\\n\")\nraise SystemExit(7)\n"
-            ];
-            "exit_code" = 7;
-            "observes_rejection" = true;
-            "stderr" = {
-              "exact" = "libgcrypt rejected invalid input\n";
-            };
-            "stdout" = {
-              "exact" = "";
-            };
-          }
-        ];
+      badInput = {
+        input = "An HMAC request with no key argument.";
+        operation = "Validate the incomplete helper invocation.";
+        expected = "The helper rejects the missing key and prints its usage contract.";
+        script = "import subprocess, sys\nresult = subprocess.run([\"@out@/bin/hmac256\"], capture_output=True, text=True)\nassert result.returncode != 0 and \"usage:\" in result.stderr.lower(), (result.returncode, result.stdout, result.stderr)\nsys.stderr.write(\"libgcrypt rejected invalid input\\n\")\nraise SystemExit(7)\n";
+        stderr = "libgcrypt rejected invalid input\n";
       };
     };
 

@@ -9,7 +9,6 @@
 //! ```
 
 use std::fs;
-use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context as _, Result, bail};
@@ -40,7 +39,7 @@ pub(super) struct SignedFinalizationReceipt {
 fn receipt_path(directory: &Path, release: &str) -> Result<PathBuf> {
     semver::Version::parse(release)?;
     Ok(
-        aos_registry_client::registry::objectstore::repo_git_dir(directory)?
+        crate::registry::objectstore::repo_git_dir(directory)?
             .join("apr/finalizations")
             .join(format!("{release}.json")),
     )
@@ -75,14 +74,7 @@ pub(super) fn write(receipt: &SignedFinalizationReceipt) -> Result<()> {
         }
         return Ok(());
     }
-    let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
-    temporary.write_all(&bytes)?;
-    temporary.as_file().sync_all()?;
-    temporary
-        .persist_noclobber(&path)
-        .map_err(|error| error.error)?;
-    fs::File::open(parent)?.sync_all()?;
-    Ok(())
+    crate::registry::publication_surface::write_new_durable(&path, &bytes)
 }
 
 /// Checks all immutable evidence before changing either candidate ref.
@@ -350,7 +342,7 @@ mod tests {
             .find(|file| file.path.ends_with(".pack"))
             .context("optimized full pack")?;
         fs::remove_file(
-            aos_registry_client::registry::objectstore::repo_git_dir(&directory)?.join(&pack.path),
+            crate::registry::objectstore::repo_git_dir(&directory)?.join(&pack.path),
         )?;
 
         let recovered = complete(receipt).await?;
@@ -364,7 +356,7 @@ mod tests {
         assert_eq!(recovered.signer_key_ids, finalized.signer_key_ids);
         assert_eq!(recovered.full_pack, finalized.full_pack);
         assert!(
-            aos_registry_client::registry::objectstore::repo_git_dir(&directory)?
+            crate::registry::objectstore::repo_git_dir(&directory)?
                 .join(&pack.path)
                 .is_file()
         );

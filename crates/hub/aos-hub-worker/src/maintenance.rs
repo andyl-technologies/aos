@@ -431,7 +431,7 @@ mod tests {
     #[tokio::test]
     async fn database_maintenance_runs_retention_prune_and_purges_expired_orgs() {
         let db = Arc::new(Database::open_in_memory().await.unwrap());
-        let now = aos_hub_model::clock::now_unix_secs() + 120;
+        let now = aos_hub_model::clock::now_unix_secs() + 600;
 
         let expired_org = db.create_org("bye-org", "Bye Org").await.unwrap();
         let active_org = db.create_org("stay-org", "Stay Org").await.unwrap();

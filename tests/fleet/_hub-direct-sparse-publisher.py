@@ -502,12 +502,18 @@ def observe_direct_sparse_publisher(client, tools, process, signed, corpus):
                 _pin(process['supervisorPid'], process['supervisorArguments'],
                     process['supervisorExecutable'], process['supervisorUid'], process['supervisorStartTicks'])
                 journal = Path(selected['signed']['publisherHome']) / 'direct-upload.sqlite'
-                try:
-                    snapshot = _snapshot(journal, selected['sources'])
-                    admission = _snapshot(Path(str(journal) + '.admission'), selected['sources'])
-                except (FileNotFoundError, sqlite3.OperationalError):
-                    snapshot, admission = None, None
-                sparse = snapshot is not None and any(item['sparseGaps'] and item['completeSha256'] is None for item in snapshot['sessions'])
+                poll_deadline = time.monotonic() + 10.0
+                snapshot, admission, sparse = None, None, False
+                while True:
+                    try:
+                        snapshot = _snapshot(journal, selected['sources'])
+                        admission = _snapshot(Path(str(journal) + '.admission'), selected['sources'])
+                    except (FileNotFoundError, sqlite3.OperationalError):
+                        snapshot, admission = None, None
+                    sparse = snapshot is not None and any(item['sparseGaps'] and item['completeSha256'] is None for item in snapshot['sessions'])
+                    if sparse or (root / 'result.json').is_file() or time.monotonic() >= poll_deadline:
+                        break
+                    time.sleep(0.005)
                 print(json.dumps({'version': 1, 'state': 'live', 'sparse': sparse,
                     'publisher': publisher, 'supervisor': supervisor, 'checkpoint': snapshot, 'admission': admission,
                     'scope': 'actual higher positive part with a lower receipt hole; unknown grant outcomes retained'}))
@@ -545,27 +551,42 @@ def interrupt_direct_sparse_publisher(client, tools, process, signed, corpus, ob
                 current = _pin(publisher['pid'], arguments, os.path.realpath(arguments[0]),
                     publisher['uid'], publisher['startTicks'])
                 _same_pin(current, publisher)
-                snapshot_id = str(time.time_ns())
-                saved = root / ('sparse-before-' + snapshot_id + '.sqlite')
-                admission_file = root / ('sparse-before-' + snapshot_id + '.admission.sqlite')
-                # DELETE-mode read locks keep a real committed gap open until
-                # the pinned kill. No receipt is removed or manufactured.
-                with _checkpoint_snapshot(
-                    Path(selected['signed']['publisherHome']) / 'direct-upload.sqlite',
-                    selected['sources'], str(saved),
-                ) as checkpoint, _checkpoint_snapshot(
-                    Path(selected['signed']['publisherHome']) / 'direct-upload.sqlite.admission',
-                    selected['sources'], str(admission_file),
-                ) as admission:
-                    previous = observed['checkpoint']
-                    _preserve_originals(previous, checkpoint)
-                    if admission['publication'].get('headerSha256') != observed['admission']['publication'].get('headerSha256'):
-                        raise ValueError('publisher original manifest/root changed before signal')
-                    if not any(item['sparseGaps'] and item['completeSha256'] is None for item in checkpoint['sessions']):
+                previous = observed['checkpoint']
+                poll_deadline = time.monotonic() + (5.0 if selected['sources'] else 0.0)
+                interrupted = None
+                while True:
+                    if (root / 'result.json').exists():
                         return None
-                    environment = _retain_environment(root, publisher, inputs['arguments'])
-                    started = time.time_ns()
-                    signal.pidfd_send_signal(descriptor, signal.SIGKILL)
+                    snapshot_id = str(time.time_ns())
+                    saved = root / ('sparse-before-' + snapshot_id + '.sqlite')
+                    admission_file = root / ('sparse-before-' + snapshot_id + '.admission.sqlite')
+                    # DELETE-mode read locks keep a real committed gap open until
+                    # the pinned kill. No receipt is removed or manufactured.
+                    with _checkpoint_snapshot(
+                        Path(selected['signed']['publisherHome']) / 'direct-upload.sqlite',
+                        selected['sources'], str(saved),
+                    ) as checkpoint, _checkpoint_snapshot(
+                        Path(selected['signed']['publisherHome']) / 'direct-upload.sqlite.admission',
+                        selected['sources'], str(admission_file),
+                    ) as admission:
+                        _preserve_originals(previous, checkpoint)
+                        if admission['publication'].get('headerSha256') != observed['admission']['publication'].get('headerSha256'):
+                            raise ValueError('publisher original manifest/root changed before signal')
+                        if any(item['sparseGaps'] and item['completeSha256'] is None for item in checkpoint['sessions']):
+                            environment = _retain_environment(root, publisher, inputs['arguments'])
+                            started = time.time_ns()
+                            signal.pidfd_send_signal(descriptor, signal.SIGKILL)
+                            interrupted = (checkpoint, admission, environment, started)
+                            break
+                    for stale in (saved, admission_file):
+                        if stale.exists():
+                            stale.unlink()
+                    if time.monotonic() >= poll_deadline:
+                        return None
+                    if checkpoint['sessions'] and all(item['completeSha256'] is not None for item in checkpoint['sessions']):
+                        return None
+                    time.sleep(0.005)
+                checkpoint, admission, environment, started = interrupted
                 deadline = time.monotonic() + 10
                 while not (root / 'result.json').exists():
                     if time.monotonic() >= deadline:

@@ -3,8 +3,7 @@ resolver = "2"
 exclude = ["accache"]
 members = [
     "activation/aos-activation",
-    "activation/aos-activation-bpf-lsm",
-    "activation/aos-activation-bpf-network",
+    "activation/aos-activation-bpf",
     "activation/aos-activation-config-files",
     "activation/aos-activation-crucible",
     "activation/aos-activation-filesystem",
@@ -37,6 +36,8 @@ members = [
     "cli/aos-nix-docs",
 
     "core/aos-core",
+    "core/aos-fs",
+    "core/aos-sshsig",
 
     "crucible/crucible-campaign",
     "crucible/crucible-cli",
@@ -81,24 +82,35 @@ members = [
     "packages/aos-build-server",
     "packages/aos-deployment",
     "packages/aos-deployment-format",
+    "packages/aos-image-rollout",
     "packages/aos-nix-cache",
+    "packages/aos-package-attestation",
     "packages/aos-package-manager",
+    "packages/aos-reapi-local",
 
     "registry/aos-registry-authoring",
     "registry/aos-registry-client",
     "registry/aos-registry-format",
     "registry/aos-registry-web",
 
+    "release/aos-advisory",
+    "release/aos-assessment",
     "release/aos-image-finalizer",
+    "release/aos-maintain-engine",
     "release/aos-package-maintenance",
     "release/aos-release-coordinator",
+    "release/aos-release-engine",
     "release/aos-release-format",
     "release/aos-release-signer",
+
+    "sandbox/aos-sandbox",
+    "sandbox/aos-sandbox-core",
 
     "transfer/aos-transfer",
 ]
 
 [workspace.package]
+edition = "2024"
 license = "Apache-2.0"
 
 [workspace.dependencies]
@@ -118,6 +130,7 @@ num-traits = "0.2"
 serde_urlencoded = "0.7"
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "process", "signal", "macros", "net", "io-util", "io-std", "fs", "time"] }
 sha2 = { version = "0.10", features = ["compress"] }
+digest = "0.10"
 sha1 = "0.10"
 md-5 = "0.11"
 blake3 = { version = "1", default-features = false, features = ["std", "pure"] }
@@ -260,12 +273,16 @@ rcgen = "0.14"
 aos-module-format = { path = "modules/aos-module-format" }
 aos-activation = { path = "activation/aos-activation" }
 aos-activation-crucible = { path = "activation/aos-activation-crucible" }
+aos-assessment = { path = "release/aos-assessment" }
 aos-package-maintenance = { path = "release/aos-package-maintenance" }
+aos-maintain-engine = { path = "release/aos-maintain-engine" }
 crucible-store = { path = "crucible/crucible-store" }
 aos-linux-project-quota = { path = "linux/aos-linux-project-quota" }
 crucible-store-s3 = { path = "crucible/crucible-store-s3" }
 crucible-campaign = { path = "crucible/crucible-campaign" }
 aos-core = { path = "core/aos-core" }
+aos-fs = { path = "core/aos-fs" }
+aos-sshsig = { path = "core/aos-sshsig" }
 aos-oci-types = { path = "artifacts/aos-oci-types" }
 aos-oci = { path = "artifacts/aos-oci" }
 aos-boot-identity = { path = "boot/aos-boot-identity" }
@@ -278,6 +295,8 @@ aos-nix-cache = { path = "packages/aos-nix-cache" }
 aos-build-client = { path = "packages/aos-build-client" }
 aos-nix-docs = { path = "cli/aos-nix-docs" }
 aos-module-docs = { path = "modules/aos-module-docs" }
+aos-package-attestation = { path = "packages/aos-package-attestation" }
+aos-image-rollout = { path = "packages/aos-image-rollout" }
 aos-package-manager = { path = "packages/aos-package-manager" }
 aos-platform-metadata = { path = "boot/aos-platform-metadata" }
 aos-storage-layout = { path = "boot/aos-storage-layout" }
@@ -290,6 +309,7 @@ aos-hub-native = { path = "hub/aos-hub-native" }
 aos-registry-format = { path = "registry/aos-registry-format" }
 aos-release-format = { path = "release/aos-release-format" }
 aos-release-signer = { path = "release/aos-release-signer" }
+aos-advisory = { path = "release/aos-advisory" }
 aos-image-finalizer = { path = "release/aos-image-finalizer" }
 aos-closure-analysis = { path = "cli/aos-closure-analysis" }
 aos-systemd-client = { path = "linux/aos-systemd-client" }
@@ -301,6 +321,7 @@ aos-nix = { path = "nix/aos-nix" }
 aos-cli-ui = { path = "cli/aos-cli-ui" }
 aos-boot-runtime = { path = "boot/aos-boot-runtime" }
 aos-release-coordinator = { path = "release/aos-release-coordinator" }
+aos-release-engine = { path = "release/aos-release-engine" }
 aos-deployment-format = { path = "packages/aos-deployment-format" }
 aos-deployment = { path = "packages/aos-deployment" }
 aos-registry-client = { path = "registry/aos-registry-client" }
@@ -310,6 +331,8 @@ aos-hub-db = { path = "hub/aos-hub-db" }
 aos-hub-client = { path = "hub/aos-hub-client" }
 crucible-control-client = { path = "crucible/crucible-control-client" }
 crucible-control-server = { path = "crucible/crucible-control-server" }
+aos-sandbox-core = { path = "sandbox/aos-sandbox-core" }
+aos-sandbox = { path = "sandbox/aos-sandbox" }
 
 [patch.crates-io]
 libssh2-sys = { path = "bindings/libssh2-sys" }
@@ -321,11 +344,3 @@ disallowed_types = "deny"
 expect_used = "deny"
 float_arithmetic = "deny"
 unwrap_used = "deny"
-
-# The topology-cutover E2E authenticates and bundles the actual `aos` test
-# executable. Full dependency debug information makes that binary hundreds of
-# MiB and unlike the release artifact operators deploy; tests keep assertions
-# and backtraces while omitting linked DWARF from the executable under test.
-[profile.test]
-debug = 0
-opt-level = "s"

@@ -375,11 +375,34 @@ def run_direct_verification_timeout(client, native, worker, s3, tools, controls,
     check_verification_sql(final_sql["value"], actual["projection"], require_live=False)
     check_verification_publication(final_sql["value"], actual["projection"], registry, prepared)
     result.update(sqlTerminal=final_sql, actualProviderResponse=provider)
-    if (final_sql["value"]["session"]["state"] == "committed"
-            or final_sql["value"]["completionReceipts"] != 0
-            or final_sql["value"]["publication"]["state"] == "ready"):
+    # The held timed-out attempt must never commit during its window. Because
+    # `arm_first_response` holds only the first conditional GET and the queue
+    # consumer retries transient provider errors, a separate post-expiry retry
+    # attempt may legitimately verify and commit afterwards.
+    if (sql["value"]["session"]["state"] == "committed"
+            or sql["value"]["completionReceipts"] != 0
+            or sql["value"]["publication"]["state"] == "ready"):
         retain_direct_flow("verification-timeout-assessment.json", result)
-        raise RuntimeError("Failed verification committed an authoritative publication")
+        raise RuntimeError("Held verification committed before reaching refusal")
+    post_expiry_positive = [
+        attempt for attempt in terminal["value"]["attempts"]
+        if attempt["projection"]["attemptId"] != attempt_id
+        and attempt["completeObservation"]
+        and attempt["terminal"]["status"] == "positive"
+        and int(attempt["projection"]["work"]["issued_at"]) >= int(original["expires_at"])
+        and isinstance(attempt["terminal"].get("result"), dict)
+        and isinstance(attempt["terminal"]["result"].get("outcome"), dict)
+        and attempt["terminal"]["result"]["outcome"].get("kind") == "verified"
+        and attempt["terminal"]["result"]["outcome"].get("sha256") == observer["expectedSourceSha256"]
+        and str(attempt["terminal"]["result"]["outcome"].get("byte_size")) == observer["expectedSourceBytes"]
+    ]
+    if final_sql["value"]["session"]["state"] == "committed" \
+            or final_sql["value"]["completionReceipts"] != 0 \
+            or final_sql["value"]["publication"]["state"] == "ready":
+        if len(post_expiry_positive) != 1 or final_sql["value"]["completionReceipts"] != 1:
+            retain_direct_flow("verification-timeout-assessment.json", result)
+            raise RuntimeError("Failed verification committed an authoritative publication")
+        result["postExpiryRetryRecovery"] = post_expiry_positive[0]["projection"]["attemptId"]
     result["status"] = "observed_verification_refusal"
     retain_direct_flow("verification-timeout-assessment.json", result)
     return result

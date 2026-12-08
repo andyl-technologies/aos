@@ -78,7 +78,8 @@ positive receipt, failed verification or unknown mutation leaves its original
 intent retained. Running against the same journal refuses to dispatch again.
 `status` reads the files without provider requests; it never clears unknown
 effects by expiration, absence, timeout or cleanup. Successful experiments
-retain three positively verified objects, reported as `retained_known_objects`.
+retain three positively verified multipart objects and the conditional PUT
+object, reported as `retained_known_objects`.
 
 ## Observations and review scope
 
@@ -98,6 +99,17 @@ The same production orchestration performs these experiments:
 | Provider multipart copy | Actual signed `UploadPartCopy` with exact source and byte ranges; positive CopyPart and Complete receipts plus full destination SHA and size |
 | Source consistency | Original source is read and rehashed again after provider copy under the retained ETag/version |
 | Abort closure | A distinct original upload receives positive Abort, then its original earlier part authorization receives `NoSuchUpload` |
+| Conditional whole-object PUT | Signed `If-None-Match: *` creates an absent key and a second one receives 412; `If-Match` with the current ETag replaces it and with the replaced ETag receives 412; checksum-mode HEADs report each accepted ETag, size and `x-amz-checksum-sha256`; a PUT whose signed checksum names other bytes is refused and leaves its key absent |
+
+The conditional PUT experiment runs last and uses the same signed request
+shapes as the Worker's inline pointer writes. Support is optional, so a
+deviation does not fail the run. The deviating reply is retained as the last
+observation, the experiment stops, and the report states
+`conditional_put_state: "unenforced"`. Only a complete sequence in which every
+step held states `enforced`. Review may set the staging contract's
+`conditional_put_enforced` only for an `enforced` report; otherwise the Worker
+uses the staged path. Server failures other than `501` leave the write unknown
+and fail the run.
 
 The ordinary provider copy signer deliberately relies on the independently
 reviewed private immutable source and has no invented source condition header.

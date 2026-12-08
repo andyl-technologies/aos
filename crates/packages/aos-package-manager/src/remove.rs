@@ -26,9 +26,7 @@ use crate::error::PackageError;
 use aos_cli_ui::output::{OutputMode, Printer};
 use aos_deployment_format::inventory::InstalledPackageRecord;
 
-// ---------------------------------------------------------------------------
 // Public API
-// ---------------------------------------------------------------------------
 
 /// Summary of what a remove-style operation selected.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -77,7 +75,7 @@ async fn run_inner(
         return Ok(RemoveOutcome::default());
     }
 
-    // Step 1: Inspect profile and get current generation.
+    // Inspect profile and get current generation.
     let inspect_profile = Profile::open_readonly(config.scope);
     let _profile_guard = if !dry_run {
         Some(inspect_profile.lock_mutation()?)
@@ -92,13 +90,13 @@ async fn run_inner(
         .ok_or_else(|| anyhow::anyhow!("no current generation -- nothing installed"))?;
     let installed = list_meta(&inspect_profile)?;
 
-    // Step 2: Find installed packages matching the requested names.
+    // Find installed packages matching the requested names.
     let to_remove = select_installed_for_removal(&installed, packages)?;
 
-    // Step 3: Collect hashes to remove.
+    // Collect hashes to remove.
     let mut remove_hashes = root_hashes_for_installed(&to_remove);
 
-    // Step 4: If --autoremove, also find orphaned auto-installed deps.
+    // If --autoremove, also find orphaned auto-installed deps.
     let orphans = if auto_remove {
         find_orphans(&installed, &remove_hashes).await?
     } else {
@@ -107,7 +105,7 @@ async fn run_inner(
 
     remove_hashes.extend(root_hashes_for_installed(&orphans));
 
-    // Step 5: Print removal summary.
+    // Print removal summary.
     print_removal_summary(&to_remove, &orphans, printer);
 
     if dry_run {
@@ -129,7 +127,7 @@ async fn run_inner(
         });
     }
 
-    // Step 6: Confirm unless --yes.
+    // Confirm unless --yes.
     if !yes && !config.settings.assume_yes {
         crate::confirm::confirm()?;
     }
@@ -138,7 +136,7 @@ async fn run_inner(
 
     let profile = Profile::open(config.scope)?;
 
-    // Step 7: Create new generation, copying roots except removed ones.
+    // Create new generation, copying roots except removed ones.
     printer.step(1, 3, "Creating new generation...");
     let new_gen = profile.new_generation()?;
     copy_roots_except(&current_gen, &new_gen, &remove_hashes)?;
@@ -151,7 +149,7 @@ async fn run_inner(
         &remove_hashes,
         printer,
     )?;
-    // Step 11: Report success.
+    // Report success.
     printer.step(3, 3, "Done!");
     let total_removed = to_remove.len() + orphans.len();
     printer.success(&format!(
@@ -192,7 +190,7 @@ pub async fn run_autoremove(
     yes: bool,
     printer: &Printer,
 ) -> Result<RemoveOutcome> {
-    // Step 1: Inspect profile.
+    // Inspect profile.
     let inspect_profile = Profile::open_readonly(config.scope);
     let _profile_guard = if !dry_run {
         Some(inspect_profile.lock_mutation()?)
@@ -206,7 +204,7 @@ pub async fn run_autoremove(
         .current_generation()?
         .ok_or_else(|| anyhow::anyhow!("no current generation -- nothing installed"))?;
     let installed = list_meta(&inspect_profile)?;
-    // Step 2: Find orphaned packages.
+    // Find orphaned packages.
     let empty_exclude: HashSet<String> = HashSet::new();
     let orphans = find_orphans(&installed, &empty_exclude).await?;
 
@@ -227,10 +225,10 @@ pub async fn run_autoremove(
         return Ok(RemoveOutcome::default());
     }
 
-    // Step 3: Collect hashes.
+    // Collect hashes.
     let remove_hashes = root_hashes_for_installed(&orphans);
 
-    // Step 4: Print summary.
+    // Print summary.
     print_removal_summary(&[], &orphans, printer);
 
     if dry_run {
@@ -252,7 +250,7 @@ pub async fn run_autoremove(
         });
     }
 
-    // Step 5: Confirm.
+    // Confirm.
     if !yes && !config.settings.assume_yes {
         crate::confirm::confirm()?;
     }
@@ -261,7 +259,7 @@ pub async fn run_autoremove(
 
     let profile = Profile::open(config.scope)?;
 
-    // Step 6: Create new generation without orphans.
+    // Create new generation without orphans.
     printer.step(1, 3, "Creating new generation...");
     let new_gen = profile.new_generation()?;
     copy_roots_except(&current_gen, &new_gen, &remove_hashes)?;
@@ -341,9 +339,7 @@ fn publish_removal(
     native.commit(profile, generation)
 }
 
-// ---------------------------------------------------------------------------
 // Helper functions
-// ---------------------------------------------------------------------------
 
 /// Build the JSON document for `apm remove`/`autoremove` results.
 fn remove_result_json(
@@ -422,8 +418,7 @@ fn select_installed_for_removal(
                 meta_entry
                     .apm
                     .as_ref()
-                    .map(|apm| apm.name == *name)
-                    .unwrap_or(false)
+                    .is_some_and(|apm| apm.name == *name)
             })
             .cloned()
             .collect();
@@ -434,13 +429,7 @@ fn select_installed_for_removal(
 
         let explicit_matches: Vec<InstalledPackageRecord> = matches
             .iter()
-            .filter(|meta_entry| {
-                meta_entry
-                    .apm
-                    .as_ref()
-                    .map(|apm| apm.explicit)
-                    .unwrap_or(false)
-            })
+            .filter(|meta_entry| meta_entry.apm.as_ref().is_some_and(|apm| apm.explicit))
             .cloned()
             .collect();
         let removals = if explicit_matches.is_empty() {
@@ -527,7 +516,7 @@ fn find_orphans_from_meta(
         .iter()
         .filter(|m| {
             let hash = store_path_hash(&m.store_path).to_string();
-            m.apm.as_ref().map(|apm| !apm.explicit).unwrap_or(false)
+            m.apm.as_ref().is_some_and(|apm| !apm.explicit)
                 && !pending_remove_hashes.contains(&hash)
                 && !needed_hashes.contains(&hash)
         })
@@ -626,10 +615,6 @@ fn print_removal_summary(
         "0 upgraded, 0 newly installed, {total} to remove.",
     ));
 }
-
-// ---------------------------------------------------------------------------
-// Tests
-// ---------------------------------------------------------------------------
 
 #[cfg(test)]
 mod tests {

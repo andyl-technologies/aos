@@ -7,7 +7,7 @@
 use std::fs::File;
 use std::io::{Read as _, Seek as _, Write as _};
 use std::path::Path;
-use std::sync::{Arc, atomic::Ordering};
+use std::sync::Arc;
 
 use anyhow::{Context as _, Result};
 use aos_hub_api::direct_upload::*;
@@ -27,11 +27,12 @@ impl HttpBackend {
             .direct
             .get_or_try_init(|| async {
                 let header_token = self
+                    .transport
                     .headers
                     .iter()
                     .find(|(name, _)| name.eq_ignore_ascii_case("authorization"))
                     .and_then(|(_, value)| value.strip_prefix("Bearer "));
-                let hub_identified = self.is_hub.load(Ordering::Relaxed);
+                let hub_identified = self.transport.is_hub();
                 if !hub_identified {
                     return Ok(None);
                 }
@@ -39,17 +40,18 @@ impl HttpBackend {
                 // origin cache must not choose a different actor before proof.
                 let token = match header_token {
                     Some(token) => token.to_owned(),
-                    None => match self.engine.auth().get(&self.origin) {
-                        Some(aos_transfer::Credential::Bearer { token, .. }) => token,
+                    None => match self.transport.engine.auth().get(&self.transport.origin) {
+                        Some(aos_transfer::Credential::Bearer { ref token, .. }) => token.clone(),
                         _ => anyhow::bail!("direct cache upload needs an authenticated Hub bearer"),
                     },
                 };
-                let hub = HubClient::connect_with_token(&self.origin, &token)?;
-                let mut options = self.direct_options.clone();
+                let hub = HubClient::connect_with_token(&self.transport.origin, &token)?;
+                let mut options = self.transport.direct_options.clone();
                 let proof = aos_hub_client::discover_publication_transport(&hub, &options).await?;
                 let hub = proof.authenticated_hub();
                 if proof.transfer_mode() == DirectAdvertisedTransferMode::Legacy {
-                    self.legacy_direct_bearer
+                    self.transport
+                        .legacy_direct_bearer
                         .set(tokio::sync::Mutex::new(proof.legacy_bearer()?))
                         .map_err(|_| anyhow::anyhow!("legacy Hub credential custody conflicts"))?;
                     return Ok(None);
@@ -57,7 +59,7 @@ impl HttpBackend {
                 let capabilities = DirectHubControl::new(&hub)?
                     .with_metrics(options.metrics.clone())
                     .capabilities(&DirectCapabilitiesTarget::CacheDelivery {
-                        delivery_url: self.base_url.clone(),
+                        delivery_url: self.transport.base_url.clone(),
                     })
                     .await?;
                 proof.validate_actor(&capabilities)?;

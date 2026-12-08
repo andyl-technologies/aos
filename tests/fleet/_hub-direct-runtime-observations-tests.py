@@ -165,6 +165,71 @@ class EvidenceRefusals(unittest.TestCase):
         with self.assertRaises(ValueError):
             parse(oversized)
 
+    def test_inline_controls_allow_256_sessions_and_measure_overlap_and_fanout(self):
+        bulk_start, bulk_finish = event("queue_start"), event("queue_finish")
+        for value in (bulk_start, bulk_finish):
+            value.update(queueClass="bulk", bulkActive=1, metadataActive=0)
+            value["object"]["dependencyPhase"] = "content"
+        bulk_start["atMillis"] = 100
+        bulk_finish.update(atMillis=300, outcome="positive")
+
+        def control(kind, step, at_millis, public_digest, attempt_digest, sessions, outcome):
+            item = event(kind)
+            item.update(
+                scope="native_control", object=None, queueClass=None,
+                dataKind="logical_metadata",
+                direction="worker_to_native" if kind == "control_request" else "native_to_worker",
+                bytes="512", outcome=outcome, deliveryDigest=None,
+                atMillis=at_millis, attemptDigest=attempt_digest,
+                control={"requestDigest": attempt_digest, "publicBodyDigest": public_digest,
+                         "signedBodyDigest": "5" * 64,
+                         "replyBodyDigest": None if kind == "control_request" else "6" * 64,
+                         "step": step, "sessions": sessions},
+            )
+            return item
+
+        batch_sessions = [{"sessionDigest": f"{index:064x}", "originalDigest": f"{index + 1000:064x}"}
+                          for index in range(256)]
+        auth_a = control("control_request", "inline_authorize", 110, "a" * 64, "1" * 64, [], "pending")
+        auth_b = control("control_request", "inline_authorize", 120, "b" * 64, "2" * 64, [], "pending")
+        commit_a = control("control_reply", "inline_commit", 200, "a" * 64, "3" * 64, batch_sessions, "positive")
+        commit_b = control("control_reply", "inline_commit", 220, "b" * 64, "4" * 64,
+                           [{"sessionDigest": "f" * 64, "originalDigest": "e" * 64}], "positive")
+        summary = observations.summarize_direct_runtime(parse(
+            bulk_start, auth_a, auth_b, commit_a, commit_b, bulk_finish,
+        ))
+        self.assertEqual(summary["inline_committed_originals"], 257)
+        self.assertEqual(len(summary["inline_overlap"]["positive_inline_completions_during_bulk"]), 2)
+        self.assertEqual(summary["inline_batch_fanout"]["completed_batches"], 2)
+        self.assertEqual(summary["inline_batch_fanout"]["peak_concurrent_batches"], 2)
+
+        too_many = copy.deepcopy(commit_a)
+        too_many["control"]["sessions"].append({"sessionDigest": "9" * 64, "originalDigest": "8" * 64})
+        with self.assertRaises(ValueError):
+            parse(too_many)
+
+        # An inline batch that starts before or during a bulk attempt and commits
+        # after the bulk attempt finishes still overlapped that bulk interval on
+        # the same isolate; disjoint batches and other-isolate batches must not.
+        spanning_auth = control("control_request", "inline_authorize", 120, "c" * 64, "5" * 64, [], "pending")
+        spanning_commit = control("control_reply", "inline_commit", 400, "c" * 64, "6" * 64,
+                                  [{"sessionDigest": "1" * 64, "originalDigest": "2" * 64}], "positive")
+        after_auth = control("control_request", "inline_authorize", 300, "d" * 64, "7" * 64, [], "pending")
+        after_commit = control("control_reply", "inline_commit", 450, "d" * 64, "8" * 64,
+                               [{"sessionDigest": "3" * 64, "originalDigest": "4" * 64}], "positive")
+        other_auth = control("control_request", "inline_authorize", 120, "e" * 64, "9" * 64, [], "pending")
+        other_commit = control("control_reply", "inline_commit", 400, "e" * 64, "a" * 64,
+                               [{"sessionDigest": "5" * 64, "originalDigest": "6" * 64}], "positive")
+        other_auth["isolateDigest"] = other_commit["isolateDigest"] = "d" * 64
+        span_summary = observations.summarize_direct_runtime(parse(
+            bulk_start, bulk_finish, spanning_auth, spanning_commit,
+            after_auth, after_commit, other_auth, other_commit,
+        ))
+        self.assertEqual(
+            [item["attempt_digest"] for item in span_summary["inline_overlap"]["positive_inline_completions_during_bulk"]],
+            ["6" * 64],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

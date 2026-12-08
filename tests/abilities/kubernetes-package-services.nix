@@ -83,7 +83,8 @@
         (evaluated.config.aos.longhorn or {})
         evaluated.deployment
       ]
-      true)).success;
+      true))
+    .success;
 in
   assert worker.deployment.graph.order != [];
   assert workerConfigurationInput.path == reconfiguredInput.path;

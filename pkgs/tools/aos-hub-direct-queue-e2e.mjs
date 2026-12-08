@@ -2,7 +2,7 @@
 // This development test grants no provider or deployment qualification.
 import assert from "node:assert/strict";
 import { createHash, createHmac, randomBytes } from "node:crypto";
-import { readFile, writeFile, access } from "node:fs/promises";
+import { readFile, writeFile, access, rename } from "node:fs/promises";
 import { createServer } from "node:net";
 import { createRequire } from "node:module";
 import { join, resolve } from "node:path";
@@ -37,11 +37,14 @@ const encode = value => encodeURIComponent(value).replace(/[!'()*]/g,
 const pause = millis => new Promise(done => setTimeout(done, millis));
 const xml = body => new Response(body, { headers: { "content-type": "application/xml" } });
 const uploads = new Map(), objects = new Map();
-const counters = { signatures: 0, creates: 0, parts: 0, completes: 0, reads: 0 };
+const counters = { signatures: 0, creates: 0, parts: 0, completes: 0, reads: 0, finalWrites: 0 };
 
 // The overload profile replaces the drain checks with a timed two-publisher
 // load, so it also accepts a slower provider than the drain profile does.
-const overloadProfile = process.env.AOS_DIRECT_QUEUE_PROFILE === "overload";
+// The pointers profile is timed in the same way and shares that tolerance.
+const queueProfile = process.env.AOS_DIRECT_QUEUE_PROFILE ?? "drain";
+assert(["drain", "overload", "pointers"].includes(queueProfile), "unknown AOS_DIRECT_QUEUE_PROFILE");
+const overloadProfile = queueProfile !== "drain";
 
 function integerEnvironment(name, fallback, minimum, maximum) {
   const value = Number(process.env[name] ?? fallback);
@@ -102,7 +105,7 @@ async function provider(request) {
   if (latency) await pause(latency);
   await chargeLink(body.length);
   const key = decodeURIComponent(url.pathname.replace(/^\/fixture-bucket\//, ""));
-  assert(key.startsWith(b.staging_prefix + "/"), "provider escaped private fixture namespace");
+  if (!key.startsWith(b.staging_prefix + "/")) return finalKey(request, url, key, body);
   if (request.method === "POST" && url.searchParams.has("uploads")) {
     const id = nonce();
     uploads.set(id, { key, parts: new Map(), closed: false });
@@ -147,6 +150,45 @@ async function provider(request) {
       { headers: { etag: object.etag, "content-length": String(object.bytes.length) } });
   }
   throw new Error("unexpected provider operation");
+}
+
+// Final keys of the fixture placement accept only the inline pointer protocol:
+// a whole-object PUT conditional on the destination identity and bound to its
+// SHA-256 checksum, and a HEAD that reports the retained checksum. Latency and
+// link emulation have already been charged by the caller.
+function finalKey(request, url, key, body) {
+  const prefix = b.selector.association.binding_prefix;
+  assert(!prefix || key.startsWith(prefix + "/"), "provider escaped fixture placement");
+  assert(!url.searchParams.has("uploadId") && !url.searchParams.has("uploads"),
+    "final keys accept no multipart operation");
+  const object = objects.get(key);
+  if (request.method === "PUT") {
+    const absent = request.headers.get("if-none-match");
+    const match = request.headers.get("if-match");
+    assert((absent === "*") !== (match !== null), "final-key PUT must carry one destination condition");
+    if (absent === "*" ? object : object?.etag !== match) {
+      return new Response(null, { status: 412 });
+    }
+    const checksum = request.headers.get("x-amz-checksum-sha256");
+    assert(checksum, "final-key PUT must carry its SHA-256 checksum");
+    if (createHash("sha256").update(body).digest("base64") !== checksum) {
+      return new Response("<Error><Code>BadDigest</Code></Error>",
+        { status: 400, headers: { "content-type": "application/xml" } });
+    }
+    const etag = `"${createHash("md5").update(body).digest("hex")}"`;
+    objects.set(key, { bytes: body, etag, checksum });
+    counters.finalWrites++;
+    return new Response(null, { headers: { etag, "x-amz-checksum-sha256": checksum } });
+  }
+  if (request.method === "HEAD" && request.headers.get("x-amz-checksum-mode") === "ENABLED") {
+    if (!object) return new Response(null, { status: 404 });
+    counters.reads++;
+    return new Response(null, { headers: {
+      etag: object.etag, "content-length": String(object.bytes.length),
+      ...(object.checksum ? { "x-amz-checksum-sha256": object.checksum } : {}),
+    } });
+  }
+  throw new Error("unexpected final-key provider operation");
 }
 
 // The fleet issuer is Native with PostgreSQL, whose replies slow under load;
@@ -212,8 +254,16 @@ const domain = {
   provider_contract: { contract_id: "emulated-controlled-provider-development-only", evidence_digest: "7".repeat(64),
     private_completed_stage: true, completed_upload_id_rejects_late_parts: true,
     multipart_abort_closes_upload_id: true, multipart_copy_from_immutable_source: true,
-    upload_part_checksum_enforced: true },
+    upload_part_checksum_enforced: true, conditional_put_enforced: true },
 };
+// The accepted runtime requires one clock: an accepted external profile must
+// carry the Direct clock uncertainty. Pointer runs (both modes, so they stay
+// comparable) take the bootstrap's; the other profiles keep their one second.
+const directClock = queueProfile === "pointers" ? Number(b.clock_uncertainty) : 1;
+// DirectClockPolicy::commitment over its canonical encoding.
+const clockCommitment = seconds => sha(JSON.stringify(["aos.direct-upload.clock-policy.v1",
+  { version: 1, mode: "bounded_utc", uncertaintySeconds: String(seconds) }]));
+assert.equal(clockCommitment(1), "39b56754e1529d7090138c9798df5b4c045338cce500548f095a08220f7bfe40");
 const bindings = {
   HUB_TOPOLOGY: "hybrid", HUB_DEPLOYMENT_ID: b.deployment_id,
   HUB_STORAGE_WORK_KEY: setup.application, HUB_AUTHORITY_RENEWAL_KEY: setup.renewal,
@@ -224,8 +274,12 @@ const bindings = {
   HUB_DIRECT_UPLOAD_PUBLIC_ORIGIN: origin, HUB_DIRECT_UPLOAD_MANAGED_R2: "false",
   HUB_DIRECT_UPLOAD_QUALIFICATION_ENABLED: "true",
   HUB_DIRECT_UPLOAD_CONFORMANCE_KEY: controlKey, HUB_DIRECT_UPLOAD_JOURNAL_KEY: journalKey,
-  HUB_DIRECT_UPLOAD_CLOCK_MODE: "bounded_utc", HUB_DIRECT_UPLOAD_CLOCK_UNCERTAINTY_SECONDS: "1",
-  HUB_DIRECT_UPLOAD_CLOCK_QUALIFICATION: "39b56754e1529d7090138c9798df5b4c045338cce500548f095a08220f7bfe40",
+  // Inline guard turns sign and verify with an independent guard key, and
+  // trust only the test-generated acceptance key that the Rust test holds.
+  HUB_DIRECT_UPLOAD_GUARD_KEY: "queue-direct-guard-private-key-at-least-thirty-two-bytes",
+  HUB_DIRECT_UPLOAD_QUALIFICATION_PUBLIC_KEY: setup.acceptancePublicKey,
+  HUB_DIRECT_UPLOAD_CLOCK_MODE: "bounded_utc", HUB_DIRECT_UPLOAD_CLOCK_UNCERTAINTY_SECONDS: String(directClock),
+  HUB_DIRECT_UPLOAD_CLOCK_QUALIFICATION: clockCommitment(directClock),
   HUB_DIRECT_VERIFY_BULK_NAME: "queue-bulk", HUB_DIRECT_VERIFY_METADATA_NAME: "queue-metadata",
   HUB_DIRECT_VERIFY_BULK_MAX_BATCH_SIZE: String(bulkCapacity),
   HUB_DIRECT_VERIFY_METADATA_MAX_BATCH_SIZE: String(capacity),
@@ -385,6 +439,74 @@ async function run() {
     "original integrity or metadata semantic source reads absent");
 }
 
+const narinfoBody = name => Buffer.from(`StorePath: /nix/store/${"0".repeat(32)}-${name}\nURL: nar/${name}.nar\nCompression: none\nFileHash: sha256:${"0".repeat(52)}\nFileSize: 1\nNarHash: sha256:${"0".repeat(52)}\nNarSize: 1\nReferences: \n`);
+
+// Splits each shared body into its provider parts. `role` is content,
+// metadata (a narinfo) or pointer (a Visibility pointer with a non-narinfo key).
+function objectKinds(partBytes, entries) {
+  return Object.fromEntries(entries.map(([name, body, role]) => {
+    const parts = [];
+    for (let offset = 0; offset < body.length; offset += partBytes) {
+      const bytes = body.subarray(offset, Math.min(body.length, offset + partBytes));
+      parts.push({ bytes, wire: { partNumber: parts.length + 1, offset: String(offset), byteSize: String(bytes.length),
+        sha256: sha(bytes), checksum: { algorithm: "md5", value: createHash("md5").update(bytes).digest("base64") } } });
+    }
+    return [name, { body, role, parts, expectedSha256: sha(body) }];
+  }));
+}
+
+// Timed one-object runs shared by the overload and pointer profiles. Every
+// control is recorded as a row; failures are recorded and rethrown.
+function stager(rows, elapsed, kinds, partBytes) {
+  async function timedControl(publisher, kind, action, selectedRun, expiresAt) {
+    const at = elapsed();
+    try {
+      const result = await control(action, selectedRun, expiresAt);
+      rows.push({ at, publisher, kind, action: action.kind, millis: elapsed() - at, ok: true });
+      return result;
+    } catch (error) {
+      rows.push({ at, publisher, kind, action: action.kind, millis: elapsed() - at, ok: false });
+      throw error;
+    }
+  }
+
+  // A missing window end gives every control its own fresh window.
+  async function stageObject(publisher, kind, expiresAt) {
+    const { body, role, parts, expectedSha256 } = kinds[kind];
+    const selectedRun = nonce();
+    const objectId = nonce();
+    // Field order and the omitted false pointer flag match the canonical control.
+    const plan = { objectId, byteSize: String(body.length), expectedSha256, partSize: String(partBytes),
+      metadata: role === "metadata", ...(role === "pointer" ? { pointer: true } : {}) };
+    await timedControl(publisher, kind, { kind: "start", provider: { kind: "external", selector }, objects: [plan] }, selectedRun, expiresAt);
+    await timedControl(publisher, kind, { kind: "begin", objectId }, selectedRun, expiresAt);
+    const { grants } = await timedControl(publisher, kind,
+      { kind: "grant", objectId, parts: parts.map(part => part.wire) }, selectedRun, expiresAt);
+    assert.equal(grants.length, parts.length);
+
+    // The client uploads every part of one object concurrently, as B does.
+    const uploaded = await Promise.all(grants.map(async (grant, index) => {
+      const response = await provider(new Request(grant.url, { method: "PUT", body: parts[index].bytes,
+        headers: Object.fromEntries(grant.requiredHeaders.map(({ name, value }) => [name, value])) }));
+      assert.equal(response.status, 200);
+      return response.headers.get("etag");
+    }));
+    const fields = ["placementId", "placementFingerprint", "placementResourceVersion", "writeSpecVersion", "bindingId",
+      "bindingResourceVersion", "bindingWriteRevision", "profileFingerprint", "privatePolicyDigest", "checksumAlgorithm"];
+    await timedControl(publisher, kind, { kind: "report", objectId, reports: grants.map((grant, index) => ({
+      session: { sessionId: grant.sessionId, logicalFingerprint: grant.logicalFingerprint },
+      placement: Object.fromEntries(fields.map(field => [field, grant.placement[field]])),
+      operationId: digest([objectId, "report", index + 1]), grantId: grant.grantId, grantRevision: grant.grantRevision,
+      observed: { part: parts[index].wire, etag: uploaded[index] },
+    })) }, selectedRun, expiresAt);
+    // Canonical controls spell every field, including the default.
+    await timedControl(publisher, kind, { kind: "close", objectId, deferEnqueue: false }, selectedRun, expiresAt);
+    return { runId: selectedRun, objectId };
+  }
+
+  return { stageObject, timedControl };
+}
+
 // Two concurrent publishers against one isolate, shaped like the hybrid fleet.
 //
 // Publisher A runs many pipelines of small metadata objects with occasional
@@ -410,63 +532,13 @@ async function overload() {
   const elapsed = () => Date.now() - started;
 
   // Bodies are shared per kind; every object still has its own identity and key.
-  const narinfo = Buffer.from(`StorePath: /nix/store/${"0".repeat(32)}-overload\nURL: nar/overload.nar\nCompression: none\nFileHash: sha256:${"0".repeat(52)}\nFileSize: 1\nNarHash: sha256:${"0".repeat(52)}\nNarSize: 1\nReferences: \n`);
-  const kinds = Object.fromEntries([
-    ["metadata", narinfo, true], ["smallContent", randomBytes(aContentBytes), false],
-    ["largeContent", randomBytes(bContentBytes), false],
-  ].map(([name, body, metadata]) => {
-    const parts = [];
-    for (let offset = 0; offset < body.length; offset += partBytes) {
-      const bytes = body.subarray(offset, Math.min(body.length, offset + partBytes));
-      parts.push({ bytes, wire: { partNumber: parts.length + 1, offset: String(offset), byteSize: String(bytes.length),
-        sha256: sha(bytes), checksum: { algorithm: "md5", value: createHash("md5").update(bytes).digest("base64") } } });
-    }
-    return [name, { body, metadata, parts, expectedSha256: sha(body) }];
-  }));
+  const kinds = objectKinds(partBytes, [
+    ["metadata", narinfoBody("overload"), "metadata"], ["smallContent", randomBytes(aContentBytes), "content"],
+    ["largeContent", randomBytes(bContentBytes), "content"],
+  ]);
 
   const rows = [];
-  async function timedControl(publisher, kind, action, selectedRun, expiresAt) {
-    const at = elapsed();
-    try {
-      const result = await control(action, selectedRun, expiresAt);
-      rows.push({ at, publisher, kind, action: action.kind, millis: elapsed() - at, ok: true });
-      return result;
-    } catch (error) {
-      rows.push({ at, publisher, kind, action: action.kind, millis: elapsed() - at, ok: false });
-      throw error;
-    }
-  }
-
-  // A missing window end gives every control its own fresh window.
-  async function stageObject(publisher, kind, expiresAt) {
-    const { body, metadata, parts, expectedSha256 } = kinds[kind];
-    const selectedRun = nonce();
-    const objectId = nonce();
-    const plan = { objectId, byteSize: String(body.length), expectedSha256, partSize: String(partBytes), metadata };
-    await timedControl(publisher, kind, { kind: "start", provider: { kind: "external", selector }, objects: [plan] }, selectedRun, expiresAt);
-    await timedControl(publisher, kind, { kind: "begin", objectId }, selectedRun, expiresAt);
-    const { grants } = await timedControl(publisher, kind,
-      { kind: "grant", objectId, parts: parts.map(part => part.wire) }, selectedRun, expiresAt);
-    assert.equal(grants.length, parts.length);
-
-    // The client uploads every part of one object concurrently, as B does.
-    const uploaded = await Promise.all(grants.map(async (grant, index) => {
-      const response = await provider(new Request(grant.url, { method: "PUT", body: parts[index].bytes,
-        headers: Object.fromEntries(grant.requiredHeaders.map(({ name, value }) => [name, value])) }));
-      assert.equal(response.status, 200);
-      return response.headers.get("etag");
-    }));
-    const fields = ["placementId", "placementFingerprint", "placementResourceVersion", "writeSpecVersion", "bindingId",
-      "bindingResourceVersion", "bindingWriteRevision", "profileFingerprint", "privatePolicyDigest", "checksumAlgorithm"];
-    await timedControl(publisher, kind, { kind: "report", objectId, reports: grants.map((grant, index) => ({
-      session: { sessionId: grant.sessionId, logicalFingerprint: grant.logicalFingerprint },
-      placement: Object.fromEntries(fields.map(field => [field, grant.placement[field]])),
-      operationId: digest([objectId, "report", index + 1]), grantId: grant.grantId, grantRevision: grant.grantRevision,
-      observed: { part: parts[index].wire, etag: uploaded[index] },
-    })) }, selectedRun, expiresAt);
-    // Canonical controls spell every field, including the default.
-    await timedControl(publisher, kind, { kind: "close", objectId, deferEnqueue: false }, selectedRun, expiresAt);
-  }
+  const { stageObject } = stager(rows, elapsed, kinds, partBytes);
 
   // A completion chain passes several foreground provider acquisitions and
   // journal turns inside one fixed window, like Complete's reserve, promote
@@ -525,14 +597,205 @@ async function overload() {
   }), { mode: 0o600 });
 }
 
+// Installs a test-signed acceptance of this emulated Worker for inline turns.
+//
+// Inline guard turns load the accepted runtime exactly as hosted ones do. The
+// Worker's own resolution of the external fixture profile is read from one
+// isolated start; the Rust test signs those facts with a key whose public half
+// is already a binding, and the artifact is installed where the Worker reads it.
+async function acceptRuntime(pointerPlan) {
+  const { original } = await control({ kind: "start", provider: { kind: "external", selector },
+    objects: [pointerPlan] }, nonce());
+  assert.equal(original.material.kind, "external");
+  const request = {
+    deploymentId: b.deployment_id, publicOrigin: origin, sourceDigest: source, scriptVersion: version,
+    capacity, clockUncertainty: directClock, maximumObjectBytes: Number(bindings.HUB_DIRECT_QUALIFY_MAX_OBJECT_BYTES),
+    bulkQueueName: bindings.HUB_DIRECT_VERIFY_BULK_NAME, metadataQueueName: bindings.HUB_DIRECT_VERIFY_METADATA_NAME,
+    profile: original.material.profile,
+  };
+  await writeFile(join(root, "acceptance-request.pending"), JSON.stringify(request), { mode: 0o600 });
+  await rename(join(root, "acceptance-request.pending"), join(root, "acceptance-request.json"));
+
+  const deadline = Date.now() + 30000;
+  let artifact;
+  while (!artifact) {
+    try {
+      artifact = await readFile(join(root, "acceptance.json"), "utf8");
+    } catch (error) {
+      if (error.code !== "ENOENT") throw error;
+      assert(Date.now() < deadline, "test-signed acceptance absent");
+      await pause(25);
+    }
+  }
+  const key = `aos.direct-upload.acceptance.v1/${b.deployment_id}/${source}/${version}`;
+  await (await runtime.getKVNamespace("HUB_DIRECT_UPLOAD_ACCEPTANCE")).put(key, artifact);
+}
+
+// Timed Visibility pointer publication, optionally beside B-style Content.
+//
+// Staged: every pointer is its own run through the isolated qualification
+// route: start -> begin -> grant -> provider PUT -> report -> close, which
+// freezes the private stage and enqueues verification on the metadata queue.
+// It ends there, without the guard Baseline, Promote and Commit turns.
+//
+// Inline: each control publishes a batch of fresh pointers through the
+// broker's own selection and bounded guard turns, each one conditional PUT
+// with its SHA-256 checksum, under a test-signed acceptance. The fixture
+// mints the admissions and permissions Native's InlineAuthorize would return
+// and receives the receipts InlineCommit would record; Native SQL is absent.
+async function pointers() {
+  const mode = process.env.AOS_DIRECT_POINTER_MODE ?? "staged";
+  assert(["staged", "inline"].includes(mode), "unknown AOS_DIRECT_POINTER_MODE");
+  const seconds = integerEnvironment("AOS_DIRECT_POINTER_SECONDS", 180, 10, 1800);
+  const pipelines = integerEnvironment("AOS_DIRECT_POINTER_PIPELINES", 16, 1, 256);
+  const pointerBytes = integerEnvironment("AOS_DIRECT_POINTER_BYTES", 120, 60, 200);
+  const batchSize = integerEnvironment("AOS_DIRECT_POINTER_BATCH", 16, 1, 64);
+  const contentPipelines = integerEnvironment("AOS_DIRECT_POINTER_CONTENT_PIPELINES", 0, 0, 64);
+  const contentBytes = integerEnvironment("AOS_DIRECT_POINTER_CONTENT_BYTES", 16 * 1024 * 1024, 1, 16 * 1024 * 1024);
+  const evidenceSamples = integerEnvironment("AOS_DIRECT_POINTER_EVIDENCE_SAMPLES", 32, 1, 128);
+  const partBytes = 5 * 1024 * 1024;
+
+  // A channel-style JSON pointer padded to the requested size.
+  const pointer = Buffer.from(JSON.stringify({ channel: "stable", release: "0".repeat(64) }));
+  const body = Buffer.concat([pointer, Buffer.alloc(Math.max(0, pointerBytes - pointer.length), 0x20)]);
+  const kinds = objectKinds(partBytes, [["pointer", body, "pointer"],
+    ...(contentPipelines ? [["largeContent", randomBytes(contentBytes), "content"]] : [])]);
+  // Field order matches the canonical inline pointer control.
+  const wirePointer = () => ({ objectId: nonce(), byteSize: String(body.length),
+    expectedSha256: sha(body), body: body.toString("base64") });
+  if (mode === "inline") {
+    const { objectId, byteSize, expectedSha256 } = wirePointer();
+    await acceptRuntime({ objectId, byteSize, expectedSha256, partSize: "8388608", metadata: false, pointer: true });
+  }
+
+  const started = Date.now();
+  const elapsed = () => Date.now() - started;
+  const rows = [];
+  const committed = [];
+  const evidence = [];
+  const { stageObject, timedControl } = stager(rows, elapsed, kinds, partBytes);
+
+  // One inline control per batch; every pointer of it gets its own row.
+  async function inlineBatch() {
+    const batch = Array.from({ length: batchSize }, wirePointer);
+    const at = elapsed();
+    let result;
+    try {
+      result = await timedControl("P", "pointer", { kind: "inline",
+        provider: { kind: "external", selector }, pointers: batch }, nonce());
+    } catch (error) {
+      // A refused control publishes none of its pointers.
+      for (const _ of batch) {
+        rows.push({ at, publisher: "P", kind: "pointer", action: "pointer", millis: elapsed() - at, ok: false });
+      }
+      throw error;
+    }
+    const millis = elapsed() - at;
+    const applied = new Set(result.applied.map(item => item.objectId));
+    const codes = new Map(result.refused.map(item => [item.objectId, item.code]));
+    for (const { objectId } of batch) {
+      rows.push({ at, publisher: "P", kind: "pointer", action: "pointer", millis, ok: applied.has(objectId),
+        ...(codes.has(objectId) ? { code: codes.get(objectId) } : {}) });
+    }
+
+    // The interval brackets this batch's guard turns in the same isolate, so
+    // its dispatches include at least this batch's own provider writes.
+    const { providerBefore: before, providerAfter: after } = result;
+    assert.equal(after.maximum, capacity);
+    assert.equal(after.isolateId, before.isolateId, "provider observations span isolates");
+    assert(after.peakActive <= capacity, "inline publication exceeded the provider request bound");
+    assert(Number(after.dispatches) - Number(before.dispatches) >= applied.size,
+      "inline provider writes were not observed in the capacity pool");
+    evidence.push({ peakProviderRequests: after.peakActive, publishMillis: Number(result.publishMillis),
+      applied: applied.size });
+    if (applied.size !== batch.length) throw new Error("inline pointers refused");
+  }
+
+  // One row per whole object; its controls are recorded separately.
+  async function pipeline(publisher, kind) {
+    const inline = kind === "pointer" && mode === "inline";
+    const action = kind === "pointer" ? "pointer" : "object";
+    while (elapsed() < seconds * 1000) {
+      const at = elapsed();
+      try {
+        if (inline) {
+          await inlineBatch();
+          continue;
+        }
+        const run = await stageObject(publisher, kind);
+        rows.push({ at, publisher, kind, action, millis: elapsed() - at, ok: true });
+        if (kind === "pointer") committed.push(run);
+      } catch {
+        // Inline pointer rows are already recorded with their batch.
+        if (!inline) rows.push({ at, publisher, kind, action, millis: elapsed() - at, ok: false });
+        await pause(1000);
+      }
+    }
+  }
+
+  const ticker = setInterval(() => console.log(`direct_overload_tick elapsed_millis=${elapsed()}`), 1000);
+  try {
+    await Promise.all([
+      ...Array.from({ length: pipelines }, () => pipeline("P", "pointer")),
+      ...Array.from({ length: contentPipelines }, () => pipeline("B", "largeContent")),
+    ]);
+  } finally {
+    clearInterval(ticker);
+  }
+  console.log(`direct_overload_tick elapsed_millis=${elapsed()}`);
+
+  // Staged provider-bound evidence comes from the newest pointers' signed
+  // verification receipts, as in the drain profile; each pointer is its own run.
+  const sampled = committed.slice(-evidenceSamples);
+  const deadline = Date.now() + 120000;
+  for (const { runId: sampledRun, objectId } of sampled) {
+    let receipt;
+    while (!receipt && Date.now() < deadline) {
+      receipt = (await control({ kind: "inspect", objectId, afterAttempt: 0 }, sampledRun)).attempts[0]?.receipt;
+      if (!receipt) await pause(250);
+    }
+    if (!receipt) continue;
+    assert.equal(receipt.queueName, "queue-metadata");
+    assert.equal(receipt.providerAfter.maximum, capacity);
+    assert(receipt.providerAfter.peakActive <= capacity, "verification exceeded the provider request bound");
+    evidence.push({ peakProviderRequests: receipt.providerAfter.peakActive,
+      waitMillis: Number(receipt.attempt.startedAtMillis) - Number(receipt.queuedAtMillis),
+      activeMillis: Number(receipt.finishedAtMillis) - Number(receipt.attempt.startedAtMillis) });
+  }
+
+  const scopes = {
+    staged: {
+      scope: "controlled-external-provider-staged-pointer-development-only",
+      includes: "isolated start/begin/grant/PUT/report/close, verification enqueue and metadata-queue verification",
+      excludes: "public batch controls, Native SQL, guard Baseline/Promote/Commit, managed R2, inline guard turn",
+    },
+    inline: {
+      scope: "controlled-external-provider-inline-pointer-development-only",
+      includes: "test-signed acceptance load, broker body checks, permission selection, bounded inline guard turns "
+        + "(lease, provider slot, journal, conditional checksum PUT, signed receipt) and receipt verification",
+      excludes: "public request authentication, Native InlineAuthorize/InlineCommit SQL, managed R2, staged lifecycle",
+    },
+  };
+  await writeFile(join(root, "pointer-summary.json"), JSON.stringify({
+    mode, seconds, pipelines, pointerBytes: body.length, batchSize: mode === "inline" ? batchSize : 1,
+    contentPipelines, contentBytes, capacity, bulkCapacity,
+    providerMillis: Number(process.env.AOS_DIRECT_QUEUE_PROVIDER_MILLIS ?? 0), linkBytesPerSecond, issuerMillis,
+    counters, rows, sampled: sampled.length, evidence, ...scopes[mode],
+  }), { mode: 0o600 });
+  if (mode === "staged") assert.equal(evidence.length, sampled.length, "sampled pointer verification receipts absent");
+  else assert(evidence.length > 0, "no inline batch was published");
+}
+
 try {
   await runtime.ready;
-  await writeFile(join(root, "ready.json"), JSON.stringify({ origin }), { mode: 0o600 });
+  // The test polls for this file's existence, so it must appear complete.
+  await writeFile(join(root, "ready.pending"), JSON.stringify({ origin }), { mode: 0o600 });
+  await rename(join(root, "ready.pending"), join(root, "ready.json"));
   for (;;) {
     try { await access(join(root, "hydrated")); break; } catch (error) { if (error.code !== "ENOENT") throw error; }
     await pause(25);
   }
-  await (overloadProfile ? overload() : run());
+  await ({ drain: run, overload, pointers }[queueProfile])();
 } finally {
   await runtime.dispose();
 }

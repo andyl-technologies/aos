@@ -27,7 +27,8 @@
         observe) exec ${pkgs.jq}/bin/jq '{status: "retry-safe"}' ;;
         *) exit 1 ;;
       esac
-    '').overrideAttrs (_: {
+    '')
+    .overrideAttrs (_: {
       catalogName = "echo-handler";
       version = "1";
       module = ./package-handler;

@@ -40,6 +40,55 @@ pub(super) fn before_begin(error: anyhow::Error) -> anyhow::Error {
     }
 }
 
+/// Marks a Native logical exchange that ended without an authenticated answer.
+///
+/// The Worker's origin shield refused the exchange for local capacity, or the
+/// origin answered with a rate-limit or server status. Native either never saw
+/// the request or rolled back its checked transaction, and every public control
+/// replays its exact retained operation idempotently. The public request is
+/// therefore retryable, unlike a Native refusal of the authorization itself.
+#[derive(Debug)]
+pub(super) struct NativeControlUnavailable;
+
+impl std::fmt::Display for NativeControlUnavailable {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("direct Native control unavailable")
+    }
+}
+
+impl std::error::Error for NativeControlUnavailable {}
+
+/// Classifies the origin status of one signed Native logical exchange.
+///
+/// # Errors
+/// Returns [`NativeControlUnavailable`] for rate-limit and server statuses,
+/// and a plain refusal for every other non-success status.
+pub(super) fn native_reply_status(status: u16) -> Result<()> {
+    match status {
+        200 => Ok(()),
+        429 | 500..=599 => Err(anyhow::Error::new(NativeControlUnavailable)
+            .context("direct Native logical authorization refused")),
+        _ => anyhow::bail!("direct Native logical authorization refused"),
+    }
+}
+
+/// Selects the public status for a control request that failed as a whole.
+///
+/// Only an unanswered Native exchange is retryable (503). Every other failure,
+/// including an authenticated Native refusal, stays a conflict (409) that the
+/// client reports for explicit reconciliation. A Begin reply that expired
+/// before effects is classified separately by the broker.
+pub(super) fn public_refusal_status(error: &anyhow::Error) -> u16 {
+    if error
+        .chain()
+        .any(|cause| cause.is::<NativeControlUnavailable>())
+    {
+        503
+    } else {
+        409
+    }
+}
+
 pub(super) async fn exchange<T: Transport>(
     transport: &T,
     key: &StorageWorkKey,

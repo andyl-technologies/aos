@@ -41,14 +41,16 @@
       (import ./_native-fixture-selection.nix {inherit lib;} {
         inherit runtimeSystem;
         scenarioSources = fixture.baselineSources;
-      }).sources;
+      })
+      .sources;
   adoptionSources =
     if fixture ? adoptionSources
     then
       (import ./_native-fixture-selection.nix {inherit lib;} {
         inherit runtimeSystem;
         scenarioSources = fixture.adoptionSources ++ [observerSource];
-      }).sources
+      })
+      .sources
     else scenarioSources ++ baselineSources;
   sourceRoot = source: let
     locator = builtins.toString source;

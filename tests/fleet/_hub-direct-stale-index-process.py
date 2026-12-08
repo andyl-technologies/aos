@@ -117,20 +117,40 @@ def checked_environment(capture, executable):
     return environment
 
 
+def _child_credentials(native_process):
+    """Match the live Native service UID/GID when supervising as root.
+
+    Systemd LoadCredential files grant read access through a POSIX ACL scoped
+    to the service UID; running `aos-hub index` as root fails `seal.rs`'s
+    ACL-owner check even though root can open the file.
+    """
+    expected_uid = os.getuid()
+    credentials = {}
+    native_uid = native_process["ownerUid"]
+    if os.geteuid() == 0 and native_uid != 0:
+        proc_stat = (Path("/proc") / str(native_process["pid"])).stat()
+        if proc_stat.st_uid != native_uid:
+            raise ValueError("Native process owner changed before index launch")
+        expected_uid = native_uid
+        credentials = {"user": native_uid, "group": proc_stat.st_gid, "extra_groups": []}
+    return expected_uid, credentials
+
+
 def supervise_index(selection):
     """Run one selected index command and retain its genuine terminal status."""
     environment = checked_environment(selection["environment"], selection["executable"])
+    expected_uid, credentials = _child_credentials(selection["environment"]["nativeProcess"])
     root = Path(selection["root"])
     argv = [selection["executable"], "index", selection["registrySlug"], "--topology", "hybrid"]
     private_write(root / "index-arguments.private.json", json.dumps(argv).encode())
     with (root / "index.stdout.private").open("xb") as stdout:
         with (root / "index.stderr.private").open("xb") as stderr:
             child = subprocess.Popen(argv, env=environment, stdin=subprocess.DEVNULL,
-                stdout=stdout, stderr=stderr)
+                stdout=stdout, stderr=stderr, **credentials)
             try:
                 pin = process_identity(child.pid)
                 if (pin["executableSha256"] != selection["environment"]["nativeProcess"]["executableSha256"]
-                        or pin["ownerUid"] != os.getuid()):
+                        or pin["ownerUid"] != expected_uid):
                     raise ValueError("Index child executable differs from Native")
                 private_write(root / "index-process.json", json.dumps({"process": pin,
                     "arguments": argv, "environmentSha256": selection["environment"]["sha256"]}).encode())

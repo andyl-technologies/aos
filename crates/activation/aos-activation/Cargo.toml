@@ -1,17 +1,18 @@
 [package]
 name = "aos-activation"
 version = "0.1.0"
-edition = "2024"
+edition.workspace = true
 license.workspace = true
 
 [dependencies]
 aos-core.workspace = true
+aos-fs.workspace = true
 anyhow = { workspace = true }
 aos-module-format.workspace = true
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
-rustix = { workspace = true, features = ["net", "event"] }
+rustix = { workspace = true, features = ["net", "event", "fs", "process"] }
 
 [dev-dependencies]
 tempfile = { workspace = true }

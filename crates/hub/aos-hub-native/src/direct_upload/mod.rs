@@ -11,7 +11,7 @@ mod native_provider;
 mod native_state;
 mod native_targets;
 
-use aos_hub_service::direct_upload::DirectUploadService;
+use aos_hub_service::direct_upload::{DirectInlineKeys, DirectUploadService};
 use std::sync::Arc;
 
 use anyhow::{ensure, Result};
@@ -46,6 +46,9 @@ pub struct DirectUploadTransport {
     deployment_id: String,
     executor_origin: String,
     clock_uncertainty_seconds: u64,
+    /// Physical guard key that authenticates inline receipts; inline phases
+    /// are refused while it is unset.
+    inline_guard_key: Option<StorageWorkKey>,
 }
 
 impl DirectUploadTransport {
@@ -86,7 +89,24 @@ impl DirectUploadTransport {
             deployment_id,
             executor_origin,
             clock_uncertainty_seconds,
+            inline_guard_key: None,
         })
+    }
+
+    /// Enables inline Visibility pointer phases with the physical guard key.
+    ///
+    /// # Errors
+    /// Returns an error when the guard key equals the storage-work key: guard
+    /// receipts and Native permissions must never share authentication.
+    pub fn with_inline_guard_key(mut self, guard_key: StorageWorkKey) -> Result<Self> {
+        // Keys hold no comparable bytes; equal keys sign a probe equally.
+        const PROBE: &[u8] = b"aos.direct-upload.inline-key-probe.v1";
+        ensure!(
+            guard_key.sign_body(PROBE)? != self.logical_key.sign_body(PROBE)?,
+            "inline guard key must differ from the storage-work key"
+        );
+        self.inline_guard_key = Some(guard_key);
+        Ok(self)
     }
 
     /// Handles the exact signed logical service body after verified hybrid ingress.
@@ -181,6 +201,13 @@ impl DirectUploadTransport {
             .as_deref()
             .ok_or(StatusCode::BAD_REQUEST)?;
         let signature = single_header(request.headers(), DIRECT_LOGICAL_SIGNATURE_HEADER)?;
+        let current = i64::try_from(latest).map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+        if matches!(phase, "inline-authorize" | "inline-commit") {
+            return self
+                .handle_inline(request, &claims, &ingress, &path, phase, &signature, latest)
+                .await;
+        }
+
         let body = axum::body::to_bytes(request.into_body(), MAX_DIRECT_CONTROL_BYTES)
             .await
             .map_err(|_| StatusCode::PAYLOAD_TOO_LARGE)?;
@@ -198,11 +225,7 @@ impl DirectUploadTransport {
             .map_err(|_| StatusCode::UNAUTHORIZED)?;
         let reply = self
             .service
-            .dispatch(
-                &claims,
-                &envelope,
-                i64::try_from(latest).map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?,
-            )
+            .dispatch(&claims, &envelope, current)
             .await
             .map_err(|_| StatusCode::UNAUTHORIZED)?;
         let signed = sign_direct_logical_reply(
@@ -213,34 +236,110 @@ impl DirectUploadTransport {
             },
         )
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-        let evidence = aos_hub_db::application_body_observation::produced_evidence(
+        signed_response(signed, Some(&body))
+    }
+
+    /// Handles one signed inline Visibility pointer phase.
+    ///
+    /// Inline envelopes carry whole batches of permissions or receipts, so
+    /// their body bound is the 4 MiB inline control bound instead of the
+    /// ordinary control bound. Authentication otherwise matches the logical
+    /// phases: the storage-work signature, exact audience and the transport
+    /// phase bound to the signed request arm all precede any SQL read.
+    #[allow(clippy::too_many_arguments)]
+    async fn handle_inline(
+        &self,
+        request: axum::extract::Request,
+        claims: &aos_hub_model::auth::jwt::Claims,
+        ingress: &HybridIngressAssertion,
+        path: &str,
+        phase: &str,
+        signature: &str,
+        latest: u64,
+    ) -> Result<Response, StatusCode> {
+        let guard_key = self
+            .inline_guard_key
+            .as_ref()
+            .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+        let body = axum::body::to_bytes(request.into_body(), MAX_DIRECT_INLINE_CONTROL_BYTES)
+            .await
+            .map_err(|_| StatusCode::PAYLOAD_TOO_LARGE)?;
+        let envelope = verify_direct_inline_request(
+            &self.logical_key,
+            signature,
+            &body,
+            &self.deployment_id,
+            &self.executor_origin,
+            latest,
+        )
+        .map_err(|_| StatusCode::UNAUTHORIZED)?;
+        envelope
+            .validate_transport("POST", path, &ingress.authority, phase)
+            .map_err(|_| StatusCode::UNAUTHORIZED)?;
+
+        let keys = DirectInlineKeys {
+            storage: &self.logical_key,
+            guard: guard_key,
+        };
+        let current = i64::try_from(latest).map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+        let reply = self
+            .service
+            .dispatch_inline(claims, &envelope, keys, current)
+            .await
+            .map_err(|error| {
+                tracing::warn!(error = ?error, "direct inline phase refused");
+                StatusCode::UNAUTHORIZED
+            })?;
+        let signed = sign_direct_inline_reply(
+            &self.logical_key,
+            &DirectInlineReplyEnvelope {
+                context: envelope.context,
+                reply,
+            },
+        )
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+        // Inline phases have no SQL projection checkpoint, so they produce no
+        // body observation evidence.
+        signed_response(signed, None)
+    }
+}
+
+/// Builds the signed, uncached reply of one private control phase.
+///
+/// `observed` carries the request of a logical phase whose reply is recorded
+/// as body observation evidence.
+fn signed_response(
+    signed: SignedDirectControl,
+    observed: Option<&[u8]>,
+) -> Result<Response, StatusCode> {
+    let evidence = observed.and_then(|request| {
+        aos_hub_db::application_body_observation::produced_evidence(
             &signed.body,
             "direct_logical_validated",
             include_bytes!("mod.rs"),
             "actual_checked_logical_context_original_phase_and_current_sql",
         )
         .map(|mut evidence| {
-            evidence.request = Some(aos_hub_db::application_body_observation::image(&body));
+            evidence.request = Some(aos_hub_db::application_body_observation::image(request));
             evidence
-        });
-        let mut response = (StatusCode::OK, signed.body).into_response();
-        if let Some(evidence) = evidence {
-            response.extensions_mut().insert(evidence);
-        }
-        response.headers_mut().insert(
-            header::CONTENT_TYPE,
-            HeaderValue::from_static("application/json"),
-        );
-        response
-            .headers_mut()
-            .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-        response.headers_mut().insert(
-            DIRECT_LOGICAL_SIGNATURE_HEADER,
-            HeaderValue::from_str(&signed.signature)
-                .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?,
-        );
-        Ok(response)
+        })
+    });
+    let mut response = (StatusCode::OK, signed.body).into_response();
+    if let Some(evidence) = evidence {
+        response.extensions_mut().insert(evidence);
     }
+    response.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json"),
+    );
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response.headers_mut().insert(
+        DIRECT_LOGICAL_SIGNATURE_HEADER,
+        HeaderValue::from_str(&signed.signature).map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?,
+    );
+    Ok(response)
 }
 
 fn single_header(headers: &HeaderMap, name: &str) -> Result<String, StatusCode> {

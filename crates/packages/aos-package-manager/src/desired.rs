@@ -21,9 +21,6 @@ use aos_cli_ui::output::{OutputMode, Printer};
 use aos_registry_client::config::ApmConfig;
 use aos_registry_format::consumer::validate_package_name;
 
-/// The default host-authored desired package set.
-pub const DEFAULT_DESIRED_PATH: &str = "/etc/aos/packages.d/desired.toml";
-
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct DesiredToml {
@@ -78,14 +75,12 @@ pub async fn reconcile_from_file(
         install::run(
             config,
             &additions,
-            None,
-            false,
-            false,
-            false,
-            false,
-            dry_run,
-            yes,
-            &IgnoreSysrootLock::Enforce,
+            &install::InstallOptions {
+                dry_run,
+                yes,
+                ignore_lock: &IgnoreSysrootLock::Enforce,
+                ..install::InstallOptions::default()
+            },
             printer,
         )
         .await

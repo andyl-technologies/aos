@@ -47,7 +47,8 @@ async fn original_complete_survives_stage_progress_and_changed_intents_cannot_re
         .retain_direct_complete("deployment", &admitted.admission.session_id, &intent, 13)
         .await
         .unwrap();
-    assert_eq!(replay.resource_version, WireInteger::new(2));
+    assert_eq!(retained.resource_version, WireInteger::new(2));
+    assert_eq!(replay.resource_version, WireInteger::new(3));
     assert_eq!(replay.complete_intent, Some(intent.clone()));
     assert_eq!(replay.stage_evidence, Some(proof));
 
@@ -384,8 +385,8 @@ async fn target_mutation_and_terminal_receipt_roll_back_together_on_failed_cas()
     assert_eq!(observed["operation"], "direct_commit");
     assert_eq!(observed["retainedOriginal"], false);
     assert!(observed["checkedStatementCount"].as_u64().unwrap() > 0);
-    assert_eq!(observed["expectedResourceVersion"], "2");
-    assert_eq!(observed["resultingResourceVersion"], "3");
+    assert_eq!(observed["expectedResourceVersion"], "4");
+    assert_eq!(observed["resultingResourceVersion"], "5");
     assert_eq!(
         observed["completionEvidence"]["sha256"],
         crate::application_body_observation::image(&serde_json::to_vec(&evidence).unwrap()).sha256
@@ -404,7 +405,7 @@ async fn target_mutation_and_terminal_receipt_roll_back_together_on_failed_cas()
         .await
         .unwrap();
     assert_eq!(committed.state, DirectSessionState::Committed);
-    assert_eq!(committed.resource_version, WireInteger::new(3));
+    assert_eq!(committed.resource_version, WireInteger::new(5));
     assert_eq!(committed.completion_evidence, Some(evidence.clone()));
     assert_eq!(committed.final_guards, vec![guard.clone()]);
     let (replayed, replay_projection) =
@@ -641,4 +642,285 @@ async fn overdue_abort_and_target_release_are_atomic_without_renewing_admission(
             .resource_version,
         ticket.resource_version + 1
     );
+}
+
+#[tokio::test]
+async fn complete_and_baseline_retention_advance_version_and_latch_promotion_against_abort_and_reaper(
+) {
+    let db = Database::open_in_memory().await.unwrap();
+    let admitted = original(&db).await;
+    assert_eq!(admitted.resource_version, WireInteger::new(1));
+
+    // UP-1: retaining Complete advances resource_version from 1 -> 2.
+    let intent = complete(&admitted);
+    let retained = db
+        .retain_direct_complete("deployment", &admitted.admission.session_id, &intent, 11)
+        .await
+        .unwrap();
+    assert_eq!(retained.resource_version, WireInteger::new(2));
+
+    // Stale abort using pre-complete version 1 fails CAS.
+    let stale_abort = DirectAbortRequest {
+        session: intent.session.clone(),
+        operation_id: "3".repeat(64),
+        expected_resource_version: admitted.resource_version,
+    };
+    assert!(db
+        .retain_direct_abort("deployment", &stale_abort, 11)
+        .await
+        .is_err());
+
+    // Stage verification advances resource_version 2 -> 3.
+    let stage_proof = stage(&retained, &intent);
+    db.retain_direct_verified_stage(
+        "deployment",
+        &retained,
+        &stage_proof,
+        DirectDependencyPhase::Content,
+        12,
+    )
+    .await
+    .unwrap();
+    let staged = db
+        .direct_upload_session("deployment", &admitted.admission.session_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(staged.resource_version, WireInteger::new(3));
+
+    // Capture a pre-baseline reaper candidate snapshot to simulate a racing reaper.
+    let stale_reaper_candidate = ExpiredDirectUploadSession {
+        deployment_id: "deployment".into(),
+        session_id: staged.admission.session_id.clone(),
+        logical_fingerprint: staged.admission.logical_fingerprint.clone(),
+        target_kind: "cache_object".into(),
+        cache_id: Some(1),
+        cache_ticket_id: Some("cache-single-pre".into()),
+        oci_upload_id: None,
+        state: "staged_verified".into(),
+        expires_at: staged.admission.expires_at.get() as i64,
+        resource_version: staged.resource_version.get() as i64,
+        existing_abort_operation_id: None,
+    };
+
+    // UP-1 & UP-2: retaining baselines advances resource_version 3 -> 4 and
+    // latches the session into promotion.
+    let placement = &staged.admission.placements[0];
+    let baseline = DirectDestinationBaselineEvidence {
+        binding: DirectDestinationBaselineBinding {
+            deployment_id: "deployment".into(),
+            session: intent.session.clone(),
+            admission_expires_at: staged.admission.expires_at,
+            complete_operation_id: intent.operation_id.clone(),
+            complete_intent_digest: intent.fingerprint().unwrap(),
+            placement: placement.public_ref("deployment").unwrap(),
+            protected_profile_digest: placement.protected_profile_digest.clone(),
+            final_key_digest: direct_destination_key_digest(&placement.final_key).unwrap(),
+            scope: DirectDestinationReservationScope::Managed {
+                bucket_namespace: "bucket".into(),
+            },
+            reservation_operation_id: direct_destination_promotion_operation_id(
+                &intent.session,
+                WireInteger::new(1),
+                &intent.operation_id,
+            )
+            .unwrap(),
+            reservation_nonce: "6".repeat(64),
+            reservation_revision: WireInteger::new(1),
+        },
+        observation_operation_id: "a".repeat(64),
+        issued_at: WireInteger::new(12),
+        expires_at: WireInteger::new(30),
+        state: DirectDestinationBaselineState::Missing {},
+    };
+    let activation = Database::activate_cache_write_ticket_statements(
+        "cache-single-pre",
+        1,
+        None,
+        0,
+        0,
+        None,
+        Some(&staged.admission.intent.expected_sha256),
+        12,
+    )
+    .unwrap();
+    db.retain_direct_baselines(
+        "deployment",
+        &staged,
+        &[baseline],
+        Vec::new(),
+        activation,
+        12,
+    )
+    .await
+    .unwrap();
+    let latched = db
+        .direct_upload_session("deployment", &admitted.admission.session_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(latched.resource_version, WireInteger::new(4));
+    assert_eq!(latched.baselines.len(), 1);
+
+    // Abort with the pre-baseline version fails CAS, and abort with the
+    // current post-baseline version is ALSO refused by the promotion latch.
+    let pre_baseline_abort = DirectAbortRequest {
+        session: intent.session.clone(),
+        operation_id: "4".repeat(64),
+        expected_resource_version: staged.resource_version,
+    };
+    assert!(db
+        .retain_direct_abort("deployment", &pre_baseline_abort, 13)
+        .await
+        .is_err());
+    let post_baseline_abort = DirectAbortRequest {
+        session: intent.session.clone(),
+        operation_id: "5".repeat(64),
+        expected_resource_version: latched.resource_version,
+    };
+    assert!(db
+        .retain_direct_abort("deployment", &post_baseline_abort, 13)
+        .await
+        .is_err());
+
+    // Even past expiry, the reaper excludes promotion-latched sessions from
+    // listing, claiming, and reaping.
+    let cutoff = latched.admission.expires_at.get() as i64;
+    let listed = db
+        .list_expired_direct_upload_sessions(cutoff, 0, "", 16)
+        .await
+        .unwrap();
+    assert!(listed.is_empty());
+
+    let current_candidate = ExpiredDirectUploadSession {
+        resource_version: latched.resource_version.get() as i64,
+        ..stale_reaper_candidate.clone()
+    };
+    assert!(db
+        .claim_expired_direct_upload_session_for_abort(&stale_reaper_candidate, cutoff, cutoff + 10)
+        .await
+        .unwrap()
+        .is_none());
+    assert!(db
+        .claim_expired_direct_upload_session_for_abort(&current_candidate, cutoff, cutoff + 10)
+        .await
+        .unwrap()
+        .is_none());
+    assert!(!db
+        .reap_expired_direct_upload_session(&current_candidate, cutoff, cutoff + 10)
+        .await
+        .unwrap());
+
+    let still_latched = db
+        .direct_upload_session("deployment", &admitted.admission.session_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(still_latched.state, DirectSessionState::StagedVerified);
+    assert_eq!(still_latched.resource_version, WireInteger::new(4));
+    assert_eq!(
+        db.cache_write_ticket("cache-single-pre")
+            .await
+            .unwrap()
+            .unwrap()
+            .state,
+        "active"
+    );
+}
+
+#[tokio::test]
+async fn reaper_never_lists_claims_or_reaps_abort_unknown_sessions() {
+    let db = Database::open_in_memory().await.unwrap();
+    let admitted = original(&db).await;
+    let abort_intent = DirectAbortRequest {
+        session: complete(&admitted).session,
+        operation_id: "7".repeat(64),
+        expected_resource_version: admitted.resource_version,
+    };
+    let pending = db
+        .retain_direct_abort("deployment", &abort_intent, 11)
+        .await
+        .unwrap();
+    let unknown_outcome = DirectAbortEvidence {
+        session: abort_intent.session.clone(),
+        operation_id: abort_intent.operation_id.clone(),
+        outcome: DirectAbortOutcome::Unknown,
+        receipt_digest: None,
+    };
+    db.report_direct_abort("deployment", &pending, &unknown_outcome, 12)
+        .await
+        .unwrap();
+
+    let unknown = db
+        .direct_upload_session("deployment", &admitted.admission.session_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(unknown.state, DirectSessionState::BlockedUnknown);
+
+    let cutoff = unknown.admission.expires_at.get() as i64;
+    // Listing excludes `abort_unknown`.
+    let listed = db
+        .list_expired_direct_upload_sessions(cutoff, 0, "", 16)
+        .await
+        .unwrap();
+    assert!(listed.is_empty());
+
+    // Direct claim and reap both refuse `abort_unknown` — even if the caller
+    // passes a stale `state = "abort_pending"` snapshot with the current version.
+    let unknown_candidate = ExpiredDirectUploadSession {
+        deployment_id: "deployment".into(),
+        session_id: unknown.admission.session_id.clone(),
+        logical_fingerprint: unknown.admission.logical_fingerprint.clone(),
+        target_kind: "cache_object".into(),
+        cache_id: Some(1),
+        cache_ticket_id: Some("cache-single-pre".into()),
+        oci_upload_id: None,
+        state: "abort_unknown".into(),
+        expires_at: cutoff,
+        resource_version: unknown.resource_version.get() as i64,
+        existing_abort_operation_id: Some(abort_intent.operation_id.clone()),
+    };
+    assert!(db
+        .claim_expired_direct_upload_session_for_abort(&unknown_candidate, cutoff, cutoff + 10)
+        .await
+        .unwrap()
+        .is_none());
+    assert!(!db
+        .reap_expired_direct_upload_session(&unknown_candidate, cutoff, cutoff + 10)
+        .await
+        .unwrap());
+
+    let stale_state_candidate = ExpiredDirectUploadSession {
+        state: "abort_pending".into(),
+        ..unknown_candidate
+    };
+    assert!(db
+        .claim_expired_direct_upload_session_for_abort(&stale_state_candidate, cutoff, cutoff + 10)
+        .await
+        .unwrap()
+        .is_none());
+    assert!(!db
+        .reap_expired_direct_upload_session(&stale_state_candidate, cutoff, cutoff + 10)
+        .await
+        .unwrap());
+
+    // Session remains `abort_unknown` and its cache slot remains held.
+    let reloaded = db
+        .direct_upload_session("deployment", &admitted.admission.session_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(reloaded.state, DirectSessionState::BlockedUnknown);
+    assert_eq!(reloaded.resource_version, unknown.resource_version);
+    assert!(db
+        .backend
+        .query_opt(
+            "SELECT ticket_id FROM cache_write_tickets
+             WHERE ticket_id = 'cache-single-pre' AND active_cache_slot = 1",
+            &[],
+        )
+        .await
+        .unwrap()
+        .is_some());
 }

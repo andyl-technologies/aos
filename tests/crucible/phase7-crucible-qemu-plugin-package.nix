@@ -44,28 +44,20 @@
   failures =
     failuresFor "pkgs/emulation/crucible-qemu-plugin.nix" pluginPackageNix [
       {
-        label = "AOS cargo package builder";
-        needle = "mkCargoPackage {";
+        label = "AOS Bazel package builder";
+        needle = "mkAosBazelPackage {";
       }
       {
         label = "plugin package name";
         needle = "pname = \"crucible-qemu-plugin\";";
       }
       {
-        label = "vendored cargo deps";
-        needle = "cargoDeps = aosWorkspaceVendor;";
+        label = "plugin Bazel distribution package";
+        needle = ''packageLabel = "//crates/crucible/crucible-qemu-plugin:distribution_package";'';
       }
       {
-        label = "plugin crate cargo build";
-        needle = "cargoFlags = \"-p crucible-qemu-plugin\";";
-      }
-      {
-        label = "plugin crate cargo tests";
-        needle = "cargoTestFlags = \"-p crucible-qemu-plugin\";";
-      }
-      {
-        label = "generic library install disabled for explicit cdylib selection";
-        needle = "installLibs = false;";
+        label = "plugin QEMU identity compile env";
+        needle = ''extraRuntimeEnv."crucible_plugin.env"'';
       }
       {
         label = "matched qemu package dependency";
@@ -81,7 +73,7 @@
       }
       {
         label = "plugin API version source";
-        needle = "done < crucible/crucible-qemu-plugin/src/abi.rs";
+        needle = "pluginAbiSource = ../../crates/crucible/crucible-qemu-plugin/src/abi.rs;";
       }
       {
         label = "installed QEMU plugin path";
@@ -151,11 +143,7 @@
     ++ failuresFor "pkgs/tools/crucible/crucible.nix" suiteDeclaration [
       {
         label = "suite carries the separate controller and matched QEMU/plugin runtime deps";
-        needle = "runtimeDeps = [controller debugGateway qemu-crucible crucible-qemu-plugin qemu-crucible-source linux-crucible crucible-fixtures gdb openssh coreutils grep sed util-linux]";
-      }
-      {
-        label = "cross Linux suite retains its target wrapper shell";
-        needle = "++ lib.optionals (stdenv.isCross && stdenv.hostPlatform.isLinux) [bash]";
+        needle = "runtimeDeps = [controller debugGateway qemu-crucible crucible-qemu-plugin qemu-crucible-source linux-crucible crucible-fixtures gdb openssh coreutils grep sed util-linux bash]";
       }
       {
         label = "suite wrapper configures QEMU at runtime";
@@ -253,7 +241,7 @@ in
             package_passthru=pkgs.crucible-qemu-plugin
             qemu_package_passthru=pkgs.qemu-crucible
             gate_kind=source-and-output-smoke-wiring
-            build_system=mkCargoPackage
+            build_system=mkAosBazelPackage
             qemu_package=qemu-crucible
             matched_pair_hints=pkgs.crucible
             qemu_plugin_api_version=$QEMU_PLUGIN_API_VERSION

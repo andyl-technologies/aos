@@ -30,6 +30,16 @@ pub(super) struct ProviderContract {
     pub multipart_abort_closes_upload_id: bool,
     pub multipart_copy_from_immutable_source: bool,
     pub upload_part_checksum_enforced: bool,
+    /// The provider enforces `If-Match` and `If-None-Match: *` on a whole
+    /// object PUT, refusing an unmet condition with 412, and verifies a
+    /// signed `x-amz-checksum-sha256` it reports back on a checksum-mode HEAD.
+    ///
+    /// Inline pointer writes require it: a provider that ignores the
+    /// condition would silently replace a destination Native never recorded.
+    /// It is omitted from the encoding while false, so configurations and
+    /// their digests from before this field are unchanged.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub conditional_put_enforced: bool,
 }
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]

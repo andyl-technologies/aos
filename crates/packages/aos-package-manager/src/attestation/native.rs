@@ -98,7 +98,7 @@ pub struct GenerationRecord {
 }
 
 /// Identifies the native generation evidence format.
-pub const GENERATION_SCHEMA: &str = "aos.package.generation-attestation";
+pub use aos_package_attestation::GENERATION_SCHEMA;
 
 /// Canonicalizes native evidence without its quote and returns its measured digest.
 ///

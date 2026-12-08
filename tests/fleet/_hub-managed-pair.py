@@ -442,7 +442,7 @@ def await_managed_tls(machine, tools, origin):
     """, {"curl": shlex.split(tools["curl"]),
         "url": origin + ("/_internal/storage/v1/capabilities" if origin == WORKER_ORIGIN else "/-/health"),
         "method": "POST" if origin == WORKER_ORIGIN else "GET",
-        "expectedStatus": "401" if origin == WORKER_ORIGIN else "200"}, timeout=75))
+        "expectedStatus": "401"}, timeout=75))
 
 
 def observe_managed_pair(native, worker, tools, prepared, processes):

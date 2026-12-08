@@ -4,7 +4,7 @@
 # and maintenance commands an operator uses around the long-running native Hub.
 # It never enables development mode or demo seeding.
 {
-  lib,
+  lib ? pkgs.lib,
   testing,
   pkgs,
 }: let
@@ -33,15 +33,11 @@
     destination = "/value";
     text = "native-hub-webhook-secret-v1";
   };
-  cutoverRecipe = pkgs.writeTextFile {
-    name = "hub-native-operations-cutover-recipe";
-    destination = "/recipe.json";
-    text = builtins.readFile ../../crates/cli/aos-cli/hub-topology-cutover/hub-topology-cutover-bundle-generation-v1.fixture.json;
-  };
 in
   testing.mkVMTest {
     name = "hub-native-operations";
     memory = 2048;
+    headlessVcpuCount = 4;
     rootfsDeps =
       [
         pkgs.aos
@@ -62,7 +58,6 @@ in
         probeSigners
         routeKeys
         webhookSecret
-        cutoverRecipe
         publication.project
       ]
       ++ publication.nativeRoots;
@@ -127,46 +122,6 @@ in
         | ${pkgs.coreutils}/bin/cut -d ' ' -f 1)
       storage_v2_fingerprint=$(${pkgs.coreutils}/bin/sha256sum "$probe_signers" \
         | ${pkgs.coreutils}/bin/cut -d ' ' -f 1)
-
-      echo '==> Exercise offline topology-cutover command boundaries'
-      mkdir -p /tmp/cutover-bundle/bin /tmp/cutover-source /tmp/cutover-inputs
-      ${pkgs.aos}/bin/aos --json hub topology cutover materialize-verifier \
-        --bundle /tmp/cutover-bundle \
-        --bundle-recipe ${cutoverRecipe}/recipe.json \
-        >/tmp/cutover-materialize.json
-      test -x /tmp/cutover-bundle/bin/aos
-      ${pkgs.jq}/bin/jq -e '.result == "materialized"' \
-        /tmp/cutover-materialize.json >/dev/null
-      printf '%s\n' invalid >/tmp/cutover-inputs/key
-      if ${pkgs.aos}/bin/aos --json hub topology cutover generate \
-        --bundle /tmp/cutover-bundle --bundle-source /tmp/cutover-source \
-        --bundle-recipe ${cutoverRecipe}/recipe.json \
-        --bundle-manifest-output /tmp/cutover-inputs/manifest.json \
-        --root-signing-key /tmp/cutover-inputs/key \
-        --document-signing-key /tmp/cutover-inputs/key \
-        --verification-signing-key /tmp/cutover-inputs/key \
-        --trusted-root-public-key /tmp/cutover-inputs/key \
-        --root-signer-key-id root --document-signer-key-id documents \
-        --verification-signer-key-id verification \
-        >/tmp/cutover-generate-invalid.json 2>&1; then
-        echo 'cutover generation unexpectedly accepted an incomplete source' >&2
-        exit 1
-      fi
-      ${pkgs.grep}/bin/grep -Eiq 'input|bundle|source|missing|invalid' \
-        /tmp/cutover-generate-invalid.json
-      printf '%s\n' '{}' >/tmp/cutover-inputs/manifest.json
-      if ${pkgs.aos}/bin/aos --json hub topology cutover verify \
-        --bundle /tmp/cutover-bundle \
-        --bundle-manifest /tmp/cutover-inputs/manifest.json \
-        --trusted-root-public-key /tmp/cutover-inputs/key \
-        --trusted-root-sha256 \
-          0000000000000000000000000000000000000000000000000000000000000000 \
-        >/tmp/cutover-verify-invalid.json 2>&1; then
-        echo 'cutover verification unexpectedly accepted an invalid manifest' >&2
-        exit 1
-      fi
-      ${pkgs.grep}/bin/grep -Eiq 'manifest|schema|invalid|fingerprint' \
-        /tmp/cutover-verify-invalid.json
 
       echo '==> Exercise package credential authoring and native command boundaries'
       printf '%s' 'production-bootstrap-secret' >/tmp/credential-plaintext

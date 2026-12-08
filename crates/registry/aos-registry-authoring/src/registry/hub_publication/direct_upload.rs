@@ -3,6 +3,8 @@
 //! Every independent object, including mutable narinfo leaves, stages before
 //! final completion. Native derives the authenticated dependency graph; the
 //! client never treats path shape or a parallel HTTP write as leaf authority.
+//! After the Content barrier, small mutable pointers publish inline when
+//! discovery offers it; larger pointers and inline refusals stage as before.
 
 use std::os::fd::OwnedFd;
 use std::time::Duration;
@@ -20,6 +22,8 @@ use aos_transfer::direct_upload::{
 
 use super::PublicationAccess;
 use super::inventory::open_publication_object;
+
+mod inline;
 
 pub(super) async fn upload_if_required(
     options: &DirectUploadOptions,
@@ -92,13 +96,20 @@ async fn upload_with_coordinator(
             continue;
         }
 
-        let selected: Vec<_> = objects
+        let mut selected: Vec<_> = objects
             .iter()
             .copied()
             .filter(|object| {
                 !object.verified && (object.kind == "mutable_pointer") == mutable_pointers
             })
             .collect();
+        if mutable_pointers {
+            // Small pointers publish inline when discovery offers it; only
+            // larger ones and those the inline path refuses still stage.
+            selected =
+                inline::publish_pointers(&coordinator, root, publication_id, &declared, selected)
+                    .await?;
+        }
         let mut single_part = Vec::new();
         let mut multipart = Vec::new();
         for object in selected {
@@ -211,20 +222,27 @@ async fn admit_file(
     let source = AdmittedSource::admit(file, byte_size, &object.sha256, part_size).await?;
 
     Ok(DirectStageFile {
-        target: DirectUploadTarget::PublicationObject {
-            publication_id: publication_id.to_owned(),
-            surface_object_id: WireInteger::new(
-                u64::try_from(object.object_id)
-                    .context("publication direct object ID is invalid")?,
-            ),
-            path: object.path.clone(),
-        },
+        target: publication_target(publication_id, object)?,
         source,
         phase: if object.kind == "immutable" {
             DirectDependencyPhase::Content
         } else {
             DirectDependencyPhase::Visibility
         },
+    })
+}
+
+/// Names one publication object by its server-assigned surface identity.
+fn publication_target(
+    publication_id: &str,
+    object: &hub_types::RegistryPublicationObject,
+) -> Result<DirectUploadTarget> {
+    Ok(DirectUploadTarget::PublicationObject {
+        publication_id: publication_id.to_owned(),
+        surface_object_id: WireInteger::new(
+            u64::try_from(object.object_id).context("publication direct object ID is invalid")?,
+        ),
+        path: object.path.clone(),
     })
 }
 

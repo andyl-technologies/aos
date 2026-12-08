@@ -404,6 +404,17 @@ async fn sixty_four_real_admissions_share_one_signed_discovery_and_new_invocatio
         caps.maximum_batch_items <= 8,
         "foreground batches must fit one Native authority execution wave"
     );
+
+    // Cache targets never publish inline. The same placements would admit an
+    // inline publication batch whose advertised pair still validates.
+    assert_eq!(caps.maximum_inline_items, 0);
+    assert_eq!(caps.maximum_inline_object_bytes.get(), 0);
+    let inline_items = expected_budget.maximum_inline_items().unwrap();
+    assert!((1..=MAX_DIRECT_INLINE_ITEMS).contains(&inline_items));
+    let mut inline = caps.clone();
+    inline.maximum_inline_items = u32::try_from(inline_items).unwrap();
+    inline.maximum_inline_object_bytes = WireInteger::new(MAX_DIRECT_INLINE_OBJECT_BYTES);
+    inline.validate().unwrap();
     server.abort();
 }
 

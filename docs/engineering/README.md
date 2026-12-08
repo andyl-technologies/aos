@@ -56,6 +56,9 @@ makes it. The [code style guide](code-style.md#documentation) gives the rules.
   GCC tiers, per-tier stdenv, and producer validation rules.
 - [Rust builds](build/rust-builds.md) covers reusable Cargo dependency
   artifacts, their compatibility contract, development caches, and nextest.
+- [First-party Bazel workspace](build/bazel-workspace.md) covers the offline
+  Bazel foundation, source-built toolchains, license-domain rules, and shared
+  local caching.
 - [Development builds](build/development-builds.md) covers the development
   shell, `aos-dev`, the shared VM image cache, and image reproducibility.
 - [Package builder notes](build/package-builders.md) records recipe rules for
@@ -121,6 +124,16 @@ makes it. The [code style guide](code-style.md#documentation) gives the rules.
   repair boundary.
 - [Update contract](package-maintenance/update-contract.md) describes the
   `mkUpstream` declaration that update tooling reads and edits.
+- [Package assessment](package-maintenance/assessment.md) covers declarative
+  security identities and the shared deterministic update and vulnerability
+  assessment engine.
+
+## Local sandboxes
+
+- [Local sandboxes](sandbox/README.md) gives the single-host sandbox design,
+  its components, and the store mount model.
+- [Formal model](sandbox/formal-model.md) covers the Lean specification, its
+  theorems and platform assumptions, and the conformance vectors.
 
 ## OCI containers
 
@@ -197,9 +210,6 @@ makes it. The [code style guide](code-style.md#documentation) gives the rules.
   Workers hybrid mode: edge ingress, PostgreSQL authority, the bounded
   storage-work protocol, direct uploads, physical storage authority, and
   qualification gates.
-- [Topology cutover](hub/topology-cutover.md) covers the signed evidence
-  bundle for moving a deployment onto the topology model and the
-  `aos hub topology cutover` commands that generate and verify it.
 - [Formal model](hub/formal-model.md) covers the Lean specification of the
   Hub as a distributed system, the longevity rules it holds every protocol
   to, its platform assumptions, and the conformance vectors.

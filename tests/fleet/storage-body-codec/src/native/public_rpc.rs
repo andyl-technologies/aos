@@ -91,6 +91,42 @@ pub(super) fn classify(capture: &Capture, request: &[u8], response: &[u8]) -> Re
             let original: direct_upload::DirectGetCapabilities = exact(request)?;
             let reply: direct_upload::DirectUploadCapabilities = exact(response)?;
             reply.validate_for(&original.target)?;
+        } else if method == DIRECT_INLINE_METHOD {
+            let original: DirectInlineBatch = decode_direct_inline_control(request)?;
+            original.validate()?;
+            ensure!(
+                encode_direct_inline_control(&original)? == request,
+                "noncanonical inline Direct request"
+            );
+            let reply: direct_upload::DirectUploadResponse =
+                decode_direct_inline_control(response)?;
+            ensure!(
+                encode_direct_inline_control(&reply)? == response,
+                "noncanonical inline Direct reply"
+            );
+            ensure!(
+                valid_direct_digest(&reply.operation_id)
+                    && reply.operation_id == original.operation_id
+                    && reply.grants.is_empty()
+                    && reply.sessions.len() + reply.errors.len() <= MAX_DIRECT_INLINE_ITEMS,
+                "inline Direct reply shape or operation differs"
+            );
+            let mut session_ids = std::collections::BTreeSet::new();
+            for status in &reply.sessions {
+                status.validate()?;
+                ensure!(
+                    status.parts.is_empty()
+                        && session_ids.insert(status.session.session_id.as_str()),
+                    "inline Direct reply session invalid or duplicated"
+                );
+            }
+            let mut error_ids = std::collections::BTreeSet::new();
+            for item in &reply.errors {
+                ensure!(
+                    valid_direct_identity(&item.item_id) && error_ids.insert(item.item_id.as_str()),
+                    "inline Direct reply error invalid or duplicated"
+                );
+            }
         } else {
             let original = decode_direct_public_request(method, request)?;
             let canonical = match &original {

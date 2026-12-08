@@ -43,62 +43,31 @@
   '';
 in
   mkDerivation {
-    platformSupport = {
-      build = [{abi = ["gnu"]; os = ["linux"];}];
-      host = [{abi = ["gnu"]; cpu = ["x86_64" "aarch64"]; os = ["linux"];} {abi = ["darwin"]; cpu = ["x86_64" "aarch64"]; os = ["darwin"];}];
-      target = [{abi = ["gnu"]; cpu = ["x86_64" "aarch64"]; os = ["linux"];} {abi = ["darwin"]; cpu = ["x86_64" "aarch64"]; os = ["darwin"];}];
-      role = "public-package";
-    };
+    platformSupport = lib.packagePlatform.presets.linuxAndDarwinToolchain;
     pname = "python3-lxml";
-    smokeTest = lib.qualification.commandProbe {
-      "primary" = {
-        "artifacts" = [];
-        "expected" = "The selected element contains the text 42.";
-        "files" = {
+    smokeTest = lib.qualification.singleCommandProbe {
+      primary = {
+        input = "An XML document containing an integer answer element.";
+        operation = "Parse the bytes and select the element through lxml.etree.";
+        expected = "The selected element contains the text 42.";
+        argv = ["@python@" "probe.py"];
+        files = {
           "probe.py" = "import glob\nimport sys\n\nlocations = glob.glob(\"@out@/lib/python*/site-packages\")\nif len(locations) != 1:\n    raise RuntimeError(\"package does not expose one Python site-packages directory\")\nsys.path.insert(0, locations[0])\n\nfrom lxml import etree\nroot = etree.fromstring(b\"<root><answer>42</answer></root>\")\nassert root.findtext(\"answer\") == \"42\"\n\nprint(\"python3-lxml primary passed\")\n";
         };
-        "input" = "An XML document containing an integer answer element.";
-        "operation" = "Parse the bytes and select the element through lxml.etree.";
-        "steps" = [
-          {
-            "argv" = [
-              "@python@"
-              "probe.py"
-            ];
-            "exit_code" = 0;
-            "stderr" = {
-              "exact" = "";
-            };
-            "stdout" = {
-              "exact" = "python3-lxml primary passed\n";
-            };
-          }
-        ];
+        stdout = "python3-lxml primary passed\n";
+        stderr = "";
       };
-      "badInput" = {
-        "artifacts" = [];
-        "expected" = "lxml raises XMLSyntaxError and produces no accepted tree.";
-        "files" = {
+      badInput = {
+        input = "An XML document with mismatched tags.";
+        operation = "Parse the malformed document through lxml.etree.";
+        expected = "lxml raises XMLSyntaxError and produces no accepted tree.";
+        argv = ["@python@" "probe.py"];
+        files = {
           "probe.py" = "import glob\nimport sys\n\nlocations = glob.glob(\"@out@/lib/python*/site-packages\")\nif len(locations) != 1:\n    raise RuntimeError(\"package does not expose one Python site-packages directory\")\nsys.path.insert(0, locations[0])\n\nfrom lxml import etree\ntry:\n    etree.fromstring(b\"<open></closed>\")\nexcept etree.XMLSyntaxError:\n    pass\nelse:\n    raise RuntimeError(\"lxml accepted malformed XML\")\n\nprint(\"python3-lxml rejected invalid input\", file=sys.stderr)\nraise SystemExit(7)\n";
         };
-        "input" = "An XML document with mismatched tags.";
-        "operation" = "Parse the malformed document through lxml.etree.";
-        "steps" = [
-          {
-            "argv" = [
-              "@python@"
-              "probe.py"
-            ];
-            "exit_code" = 7;
-            "observes_rejection" = true;
-            "stderr" = {
-              "exact" = "python3-lxml rejected invalid input\n";
-            };
-            "stdout" = {
-              "exact" = "";
-            };
-          }
-        ];
+        exitCode = 7;
+        stdout = "";
+        stderr = "python3-lxml rejected invalid input\n";
       };
     };
 

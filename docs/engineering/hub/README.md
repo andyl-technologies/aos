@@ -32,7 +32,6 @@ earlier one defines. Terms used across pages are collected in the
 | [oci-gc-and-registry-deletion.md](oci-gc-and-registry-deletion.md) | The OCI blob inventory, OCI GC run states, and the `delete_registry` operation and its blockers. |
 | [configuration.md](configuration.md) | SQL configuration change-sets and revert, git-backed change requests, and webhook events, signing, and durable delivery. |
 | [control-plane.md](control-plane.md) | The API, CLI, and web console parity contract, the plan/apply mutation protocol, CLI and browser authentication flows, the checked manifests, and the public browser's release, support, and Docs views. |
-| [topology-cutover.md](topology-cutover.md) | The signed evidence bundle for moving a deployment onto the topology model: its artifact and semantic validation rules, and the commands that generate and verify it. |
 | [formal-model.md](formal-model.md) | The Lean specification the Hub is being brought into conformance with: how it is organized, the longevity rules every protocol is held to, its areas, composite machines, fairness and timed bounds, restore, limits, and conformance vectors. |
 | [formal-model-assumptions.md](formal-model-assumptions.md) | The platform facts the formal model takes as given, by area, with where the model relies on each and how an implementation confirms it, and the constants the specification chose. |
 | [formal-model-theorems/README.md](formal-model-theorems/README.md) | What the formal model proves: the headline theorems across areas, and one page per area with every module, its headline theorems, its exits, and its counterexamples. |
@@ -110,7 +109,6 @@ share are:
 | Fence, fencing token | A fence makes writes from a superseded or unfinished owner fail. A fencing token is the value a lease holder must present to commit, so a holder whose lease was taken over cannot. |
 | GC | Garbage collection of binary-cache objects, or of OCI blobs where a page says OCI GC. |
 | Generation, revision | An immutable numbered version of a record. Other records pin an exact generation instead of following a mutable pointer. |
-| JCS | JSON Canonicalization Scheme (RFC 8785), the canonical form the cutover bundle signs. |
 | NAR, narinfo | A NAR is a Nix archive, the serialized contents of one store path. A narinfo is the small metadata file that names a store path's NAR, hash, and references. |
 | OCI | Open Container Initiative. OCI routes serve the Distribution protocol for container images under `/v2`. |
 | PHC string | The self-describing password-hash string format used for stored Argon2id hashes. |

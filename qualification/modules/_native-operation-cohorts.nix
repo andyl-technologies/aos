@@ -50,7 +50,8 @@
       id = cohort.name;
       requiredInputs = qualification.requiredInputs or [];
       execution =
-        qualification.execution or {
+        qualification.execution
+        or {
           bootInput = "candidate-image";
           fixtureRole = null;
           recordsGuestKernel = true;

@@ -8,7 +8,6 @@ use std::io::Write as _;
 use std::time::Duration;
 
 use anyhow::{Context as _, Result};
-use aos_cli_ui::output::Printer;
 use aos_hub_api::direct_upload::{
     DirectCapabilitiesTarget, DirectDependencyPhase, DirectUploadTarget,
 };
@@ -21,9 +20,10 @@ use sha2::{Digest as _, Sha256};
 
 use super::build_narinfo;
 use crate::compress::{compression_ext, streaming_compress_to_file};
+use crate::progress::CacheReporter;
 
 pub(super) async fn push(
-    printer: &Printer,
+    printer: &dyn CacheReporter,
     coordinator: &DirectUploadCoordinator,
     infos: &[PathInfo],
     missing: &[String],
@@ -102,7 +102,7 @@ pub(super) async fn push(
         "Direct upload client: {}",
         coordinator.diagnostic_summary()
     ));
-    progress.finish();
+    progress.finish_and_clear();
     printer.success("Direct cache upload committed.");
     Ok(())
 }

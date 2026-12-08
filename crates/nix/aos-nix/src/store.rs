@@ -2,7 +2,7 @@
 //!
 //! [`NixCli`] shells out to `nix-instantiate`, `nix-build`, and
 //! `nix-store` for instantiation, realisation, closure queries, path
-//! metadata, validity checks, and NAR dump/export/import. Unlike
+//! metadata, and validity checks. Unlike
 //! [`NixRunner`](crate::NixRunner) it has no notion of a project
 //! root: every operation takes explicit file paths, attributes, or
 //! store paths, making it suitable for cache and package-manager code
@@ -13,9 +13,8 @@
 //! `AOS_ROOT` is set and the canonical `/nix/store` otherwise.
 
 use std::collections::BTreeMap;
-use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Command, Stdio};
 
 use anyhow::{Context, Result};
 use serde::Deserialize;
@@ -259,15 +258,14 @@ impl NixCli {
             .collect())
     }
 
-    /// Returns the union recursive closure of many store paths in a single
-    /// `nix-store -qR` invocation.
+    /// Returns the union recursive closure of many store paths via batched
+    /// `nix-store -qR` invocations.
     ///
     /// Equivalent to calling [`closure`](Self::closure) for each path and
-    /// unioning the results, but with one subprocess instead of one per path —
-    /// the difference between a handful of milliseconds and tens of seconds for a
-    /// few-hundred-path installable set. The result is **not** deduplicated or
-    /// ordered (overlapping closures repeat); callers that need a unique set
-    /// should `sort`/`dedup`.
+    /// unioning the results, but batched into chunks of [`MAX_ARGV_PATHS`] so
+    /// large closures avoid both per-path spawn overhead and `E2BIG` argv
+    /// limits. The result is **not** deduplicated or ordered (overlapping
+    /// closures repeat); callers that need a unique set should `sort`/`dedup`.
     ///
     /// # Errors
     ///
@@ -277,22 +275,23 @@ impl NixCli {
         if paths.is_empty() {
             return Ok(Vec::new());
         }
-        let output = Command::new("nix-store")
-            .envs(aos_nix_env())
-            .arg("-qR")
-            .args(paths)
-            .stderr(Stdio::inherit())
-            .output()
-            .context("failed to run nix-store -qR")?;
-        if !output.status.success() {
-            anyhow::bail!("nix-store -qR failed");
+        let mut results = Vec::new();
+        for chunk in paths.chunks(MAX_ARGV_PATHS) {
+            let output = Command::new("nix-store")
+                .envs(aos_nix_env())
+                .arg("-qR")
+                .args(chunk)
+                .stderr(Stdio::inherit())
+                .output()
+                .context("failed to run nix-store -qR")?;
+            if !output.status.success() {
+                anyhow::bail!("nix-store -qR failed");
+            }
+            let text =
+                String::from_utf8(output.stdout).context("invalid utf-8 from nix-store -qR")?;
+            results.extend(text.lines().filter(|l| !l.is_empty()).map(String::from));
         }
-        let text = String::from_utf8(output.stdout).context("invalid utf-8 from nix-store -qR")?;
-        Ok(text
-            .lines()
-            .filter(|l| !l.is_empty())
-            .map(String::from)
-            .collect())
+        Ok(results)
     }
 
     /// Queries metadata for a store path via individual `nix-store -q`
@@ -360,33 +359,33 @@ impl NixCli {
         if paths.is_empty() {
             return Ok(Vec::new());
         }
-        // `nix path-info` is a new-CLI command; enable `nix-command` explicitly
-        // so this works regardless of the ambient experimental-features config.
-        let output = Command::new("nix")
-            .envs(aos_nix_env())
-            .args([
-                "--extra-experimental-features",
-                "nix-command",
-                "path-info",
-                "--json",
-            ])
-            .args(paths)
-            .stderr(Stdio::null())
-            .output()
-            .context("failed to run nix path-info --json")?;
-        if !output.status.success() {
-            anyhow::bail!("nix path-info --json failed");
-        }
-        // The response is a JSON object keyed by store path.
-        let entries: BTreeMap<String, NixPathInfoJson> =
-            serde_json::from_slice(&output.stdout).context("parsing nix path-info --json")?;
-        paths
-            .iter()
-            .map(|&path| {
+        let mut results = Vec::with_capacity(paths.len());
+        for chunk in paths.chunks(MAX_ARGV_PATHS) {
+            // `nix path-info` is a new-CLI command; enable `nix-command` explicitly
+            // so this works regardless of the ambient experimental-features config.
+            let output = Command::new("nix")
+                .envs(aos_nix_env())
+                .args([
+                    "--extra-experimental-features",
+                    "nix-command",
+                    "path-info",
+                    "--json",
+                ])
+                .args(chunk)
+                .stderr(Stdio::null())
+                .output()
+                .context("failed to run nix path-info --json")?;
+            if !output.status.success() {
+                anyhow::bail!("nix path-info --json failed");
+            }
+            // The response is a JSON object keyed by store path.
+            let entries: BTreeMap<String, NixPathInfoJson> =
+                serde_json::from_slice(&output.stdout).context("parsing nix path-info --json")?;
+            for &path in chunk {
                 let entry = entries
                     .get(path)
                     .with_context(|| format!("nix path-info returned no entry for {path}"))?;
-                Ok(PathInfo {
+                results.push(PathInfo {
                     path: path.to_string(),
                     nar_hash: aos_nar::cache::normalize_sha256_nix32(&entry.nar_hash),
                     nar_size: entry.nar_size,
@@ -398,9 +397,10 @@ impl NixCli {
                     // Match the per-path `path_info`: upstream signatures are not
                     // carried into the re-published narinfo.
                     signatures: Vec::new(),
-                })
-            })
-            .collect()
+                });
+            }
+        }
+        Ok(results)
     }
 
     /// Checks whether a store path is valid (registered) in the local
@@ -421,96 +421,11 @@ impl NixCli {
         Ok(status.success())
     }
 
-    /// Spawns `nix-store --dump <path>` with piped stdout, producing a
-    /// bare NAR stream.
-    ///
-    /// The caller owns the returned [`Child`] and must read its stdout
-    /// and `wait` on it.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the process cannot be spawned. A dump
-    /// failure surfaces later through the child's exit status.
-    #[allow(dead_code)] // public API
-    pub fn nar_dump(&self, path: &str) -> Result<Child> {
-        Command::new("nix-store")
-            .envs(aos_nix_env())
-            .args(["--dump", path])
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .with_context(|| format!("spawning nix-store --dump {path}"))
-    }
-
-    /// Spawns `nix-store --export <path>` with piped stdout, producing
-    /// an export stream (NAR plus metadata trailer; see
-    /// [`aos_nar::export`]).
-    ///
-    /// The caller owns the returned [`Child`] and must read its stdout
-    /// and `wait` on it.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the process cannot be spawned. An export
-    /// failure surfaces later through the child's exit status.
-    #[allow(dead_code)] // public API
-    pub fn nar_export(&self, path: &str) -> Result<Child> {
-        Command::new("nix-store")
-            .envs(aos_nix_env())
-            .args(["--export", path])
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .with_context(|| format!("spawning nix-store --export {path}"))
-    }
-
-    /// Pipes an export stream to `nix-store --import` and returns the
-    /// imported store paths.
-    ///
-    /// The data must be a framed import stream as produced by
-    /// `nix-store --export` (or
-    /// [`ExportTrailer::write_import_stream`](aos_nar::export::ExportTrailer::write_import_stream)).
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the process cannot be spawned, the data
-    /// cannot be written to its stdin, the import fails, or the output
-    /// is not UTF-8.
-    #[allow(dead_code)] // public API
-    pub fn nar_import(&self, mut data: impl Read) -> Result<Vec<String>> {
-        let mut child = Command::new("nix-store")
-            .envs(aos_nix_env())
-            .arg("--import")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::inherit())
-            .spawn()
-            .context("failed to spawn nix-store --import")?;
-
-        {
-            let stdin = child
-                .stdin
-                .as_mut()
-                .context("no stdin for nix-store --import")?;
-            std::io::copy(&mut data, stdin).context("writing to nix-store --import")?;
-        }
-
-        let output = child
-            .wait_with_output()
-            .context("waiting for nix-store --import")?;
-        if !output.status.success() {
-            anyhow::bail!("nix-store --import failed");
-        }
-
-        let text =
-            String::from_utf8(output.stdout).context("invalid utf-8 from nix-store --import")?;
-        Ok(text
-            .lines()
-            .filter(|l| !l.is_empty())
-            .map(String::from)
-            .collect())
-    }
 }
+
+/// Maximum number of store paths passed per `nix` / `nix-store` invocation to
+/// stay well below OS `ARG_MAX` limits.
+const MAX_ARGV_PATHS: usize = 512;
 
 /// Appends the top-level cross-compilation argument to a Nix command.
 fn add_cross_system_arg(command: &mut Command, cross_system: Option<&str>) {

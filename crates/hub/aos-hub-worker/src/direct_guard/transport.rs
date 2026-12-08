@@ -55,6 +55,7 @@ pub(super) enum Operation {
         reply_body: String,
         reply_signature: String,
     },
+    ReleaseAborted,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -343,7 +344,7 @@ pub(crate) async fn promote_external(
         .receipt_digest;
     let step =
         |name: &str| verification::step_id(admission, placement_id, &complete.operation_id, name);
-    let create = crate::external_object::prepare_stage_request(
+    let created = execute_destination(
         env,
         admission,
         placement_id,
@@ -351,10 +352,10 @@ pub(crate) async fn promote_external(
         Action::CreateDestination {
             verified_stage_receipt_digest: receipt_digest.clone(),
         },
+        context,
+        signal.clone(),
     )
     .await?;
-    let created =
-        crate::external_object::execute_stage_with_signal(env, &create, signal.clone()).await?;
     match created.outcome {
         Outcome::EmptyClosed { .. } => {}
         Outcome::Created { upload_id } => {
@@ -379,7 +380,7 @@ pub(crate) async fn promote_external(
                     let operation_id = step(&format!("final-copy:{}", original.part.part_number));
 
                     async move {
-                        let work = crate::external_object::prepare_stage_request(
+                        let receipt = execute_destination(
                             env,
                             admission,
                             placement_id,
@@ -389,11 +390,10 @@ pub(crate) async fn promote_external(
                                 verified_stage_receipt_digest: receipt_digest,
                                 part: original.part.clone(),
                             },
+                            context,
+                            signal,
                         )
                         .await?;
-                        let receipt =
-                            crate::external_object::execute_stage_with_signal(env, &work, signal)
-                                .await?;
                         let Outcome::Copied { part, etag } = receipt.outcome else {
                             anyhow::bail!("direct external copied part acknowledgement differs");
                         };
@@ -452,7 +452,7 @@ pub(crate) async fn promote_external(
                 )?,
                 part_count: manifest.part_count,
             };
-            let work = crate::external_object::prepare_stage_request(
+            execute_destination(
                 env,
                 admission,
                 placement_id,
@@ -462,9 +462,10 @@ pub(crate) async fn promote_external(
                     upload_id,
                     manifest: final_manifest,
                 },
+                context,
+                signal.clone(),
             )
             .await?;
-            crate::external_object::execute_stage_with_signal(env, &work, signal.clone()).await?;
         }
         _ => anyhow::bail!("direct external destination Create acknowledgement differs"),
     }
@@ -473,6 +474,83 @@ pub(crate) async fn promote_external(
         Reply::Final { evidence, record } => Ok(Some((evidence, record))),
         _ => anyhow::bail!("direct external independently retained publication differs"),
     }
+}
+
+/// Runs one destination mutation with its provider slot owned before Begin.
+///
+/// Begin opens a durable pending turn that only a journaled Terminal settles,
+/// and a reservation refuses every later Complete over such a turn as an
+/// unknown effect. Waiting for a shared provider slot after Begin let the
+/// lease or the signed permission age out before Fetch, stranding a turn that
+/// was never dispatched. As for private stage creation and closure, the slot
+/// is owned first and a lease is borrowed only once it is, so a wait that
+/// outlives the original window refuses before any durable turn opens.
+///
+/// # Errors
+/// Returns the original eligibility, preparation, capacity and executor errors.
+async fn execute_destination(
+    env: &Env,
+    admission: &DirectUploadAdmission,
+    placement_id: WireInteger,
+    operation_id: String,
+    operation: aos_hub_db::storage_authority::external_object::stage::ExternalStageOperation,
+    context: &DirectRequestContext,
+    signal: Option<worker::web_sys::AbortSignal>,
+) -> Result<aos_hub_db::storage_authority::external_object::stage::ExternalStageResult> {
+    use aos_hub_db::storage_authority::external_object::stage::ExternalStageRequest;
+    use futures_util::future::LocalBoxFuture;
+
+    let policy = crate::direct_upload::provider_capacity::policy::installed(env)?;
+    let expires_at = context.foreground.expires_at;
+    // The executor repeats every lease, permission and publication check
+    // after the slot; this only stops a wait the original window cannot use.
+    let fresh = || {
+        ensure!(
+            !signal.as_ref().is_some_and(|signal| signal.aborted()),
+            "direct external publication canceled"
+        );
+        let latest = crate::direct_upload::config::guard_latest_now(env)?;
+        context.foreground.validate_at(latest)?;
+        ensure!(
+            latest < admission.expires_at.get(),
+            "direct original admission no longer eligible"
+        );
+        Ok(())
+    };
+    let prepare = || -> LocalBoxFuture<'_, Result<ExternalStageRequest>> {
+        Box::pin(crate::external_object::prepare_stage_request_with_cutoff(
+            env,
+            admission,
+            placement_id,
+            operation_id.clone(),
+            operation.clone(),
+            expires_at,
+        ))
+    };
+
+    fresh()?;
+    let work = crate::external_object::prepare_stage_identity_with_cutoff(
+        env,
+        admission,
+        placement_id,
+        operation_id.clone(),
+        operation.clone(),
+        expires_at,
+    )
+    .await?;
+    let capacity = crate::external_object::BeginCapacity {
+        policy: policy.as_ref(),
+        class: crate::direct_upload::provider_capacity::Class::Foreground,
+        fresh: &fresh,
+        prepare: &prepare,
+    };
+    crate::external_object::execute_stage_reserving_before_begin(
+        env,
+        &work,
+        signal.clone(),
+        capacity,
+    )
+    .await
 }
 
 /// Releases the physical owner after retaining Native's exact signed commit.
@@ -505,6 +583,32 @@ pub(crate) async fn acknowledge_native_commit(
     ensure!(
         matches!(call(env, &turn).await?, Reply::Acknowledged),
         "direct Native acknowledgement response differs"
+    );
+    Ok(())
+}
+
+/// Releases an aborted session's final-key reservation and closes its book.
+///
+/// # Errors
+/// Returns an error if a final publication already occurred, an unresolved
+/// provider effect remains pending, or the guard rejects the release.
+pub(crate) async fn release_aborted_reservation(
+    env: &Env,
+    admission: &DirectUploadAdmission,
+    complete: &DirectCompleteRequest,
+    placement_id: WireInteger,
+    context: &DirectRequestContext,
+) -> Result<()> {
+    let turn = Turn {
+        admission: admission.clone(),
+        complete: complete.clone(),
+        placement_id,
+        context: context.clone(),
+        operation: Operation::ReleaseAborted,
+    };
+    ensure!(
+        matches!(call(env, &turn).await?, Reply::Acknowledged),
+        "direct abort reservation release response differs"
     );
     Ok(())
 }

@@ -1,0 +1,66 @@
+load("@rules_rust//rust:defs.bzl", "rust_test")
+load("//tools/bazel/rules:compile.bzl", "rust_binary", "rust_library")
+load("//tools/bazel/rules:package.bzl", "aos_package")
+load("//tools/bazel/rules:rust_package.bzl", "aos_rust_package")
+
+package(default_visibility = ["//visibility:public"])
+
+PACKAGE = aos_rust_package(
+    name = "aos-activation-config-files",
+    version = "0.1.0",
+    license_expression = "Apache-2.0",
+    license_domain = "apache-host",
+    description = "Declarative configuration file activation provider",
+)
+
+rust_library(
+    name = "aos_activation_config_files",
+    crate_name = "aos_activation_config_files",
+    srcs = glob(
+        ["src/**/*.rs"],
+        exclude = ["src/main.rs"],
+    ),
+    crate_root = "src/lib.rs",
+    package = PACKAGE,
+    rustc_env_files = ["@aos_runtime_tools//:configuration_provider.env"],
+    deps = [
+        "//crates/activation/aos-activation:aos_activation",
+        "//crates/core/aos-fs:aos_fs",
+        "@aos_crates//:anyhow",
+        "@aos_crates//:rustix",
+        "@aos_crates//:serde",
+        "@aos_crates//:serde_json",
+        "@aos_crates//:sha2",
+    ],
+)
+
+rust_binary(
+    name = "aos-configuration-provider",
+    srcs = ["src/main.rs"],
+    crate_root = "src/main.rs",
+    package = PACKAGE,
+    deps = [
+        ":aos_activation_config_files",
+        "//crates/activation/aos-activation:aos_activation",
+        "@aos_crates//:anyhow",
+        "@aos_crates//:serde_json",
+    ],
+)
+
+rust_test(
+    name = "aos_activation_config_files_test",
+    crate = ":aos_activation_config_files",
+    deps = [
+        "@aos_crates//:tempfile",
+        "@aos_crates//:toml",
+    ],
+)
+
+aos_package(
+    name = "package",
+    package = PACKAGE,
+    artifacts = {
+        ":aos-configuration-provider": "bin/aos-configuration-provider",
+    },
+    executables = ["bin/aos-configuration-provider"],
+)

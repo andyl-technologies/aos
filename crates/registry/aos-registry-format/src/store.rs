@@ -15,29 +15,21 @@
 use std::collections::BTreeSet;
 
 use anyhow::{Context, Result, bail};
+use aos_core::nix_base32::{decode_nix_base32, encode_nix_base32, is_nix_base32_byte};
 use base64::Engine as _;
 
 /// Name of the realization-graph directory at the registry tree root.
 pub const STORE_DIR: &str = "store";
 
-/// Nix's custom base32 alphabet (omits `e`, `o`, `t`, `u`).
-const NIX_BASE32_ALPHABET: &str = "0123456789abcdfghijklmnpqrsvwxyz";
-
 /// Length of a SHA-256 digest in nixbase32 characters.
 const SHA256_NIX32_LEN: usize = 52;
 
 fn is_nix32_digest(value: &str) -> bool {
-    value.len() == SHA256_NIX32_LEN
-        && value
-            .chars()
-            .all(|character| NIX_BASE32_ALPHABET.contains(character))
+    value.len() == SHA256_NIX32_LEN && value.bytes().all(is_nix_base32_byte)
 }
 
 fn is_store_hash(value: &str) -> bool {
-    value.len() >= 2
-        && value
-            .chars()
-            .all(|character| NIX_BASE32_ALPHABET.contains(character))
+    value.len() >= 2 && value.bytes().all(is_nix_base32_byte)
 }
 
 /// Returns the input-addressed hash from a canonical absolute store path.
@@ -147,45 +139,6 @@ pub fn canonical_digest_hex(hash: &str) -> Result<String> {
     Ok(hex::encode(bytes))
 }
 
-fn decode_nix_base32(encoded: &str) -> Option<Vec<u8>> {
-    let len = encoded.len() * 5 / 8;
-    let mut output = vec![0_u8; len];
-    for (position, character) in encoded.chars().rev().enumerate() {
-        let digit = NIX_BASE32_ALPHABET.find(character)? as u16;
-        let bit = position * 5;
-        let byte = bit / 8;
-        let shift = bit % 8;
-        *output.get_mut(byte)? |= (digit << shift) as u8;
-        let carry = digit >> (8 - shift);
-        match output.get_mut(byte + 1) {
-            Some(next) => *next |= carry as u8,
-            None if carry != 0 => return None,
-            None => {}
-        }
-    }
-    Some(output)
-}
-
-fn encode_nix_base32(bytes: &[u8]) -> String {
-    if bytes.is_empty() {
-        return String::new();
-    }
-    let alphabet = NIX_BASE32_ALPHABET.as_bytes();
-    let len = (bytes.len() * 8).div_ceil(5);
-    let mut output = String::with_capacity(len);
-    for digit in (0..len).rev() {
-        let bit = digit * 5;
-        let byte = bit / 8;
-        let shift = bit % 8;
-        let mut value = (bytes[byte] >> shift) as u16;
-        if byte + 1 < bytes.len() {
-            value |= (bytes[byte + 1] as u16) << (8 - shift);
-        }
-        output.push(alphabet[(value & 0x1f) as usize] as char);
-    }
-    output
-}
-
 /// Exact uncompressed NAR bytes for one blessed realization.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct NarBytes {
@@ -239,14 +192,6 @@ pub struct Realisation {
     pub ca: Option<String>,
     /// Direct dependency edges.
     pub deps: Vec<DepEdge>,
-}
-
-impl Realisation {
-    /// Returns the canonical content-address spelling when present.
-    #[must_use]
-    pub fn ca_hash(&self) -> Option<String> {
-        self.ca.as_ref().map(|digest| format!("sha256:{digest}"))
-    }
 }
 
 /// Every blessed realization recorded for one input-addressed store path.

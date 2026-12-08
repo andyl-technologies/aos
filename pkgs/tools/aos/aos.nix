@@ -2,6 +2,7 @@
 {
   lib,
   mkDerivation,
+  mkAosBazelPackage,
   mkAosCargoPackage,
   mkCargoArtifacts,
   mkCargoDummySource,
@@ -9,6 +10,7 @@
   aosWorkspaceVendor,
   bash,
   ca-certificates,
+  gcc-libs,
   git-minimal,
   nix,
   openssh,
@@ -43,6 +45,7 @@
   withTests ? false,
 }: let
   version = "0.1.0";
+  useBazel = !withTests && stdenv.hostPlatform.isLinux;
   isCross = stdenv.isCross;
   isDarwinCross = stdenv.isCross && stdenv.hostPlatform.isDarwin;
   buildPerl =
@@ -141,7 +144,7 @@
   # Build both command surfaces in one feature-unified Cargo invocation so
   # their shared dependencies are compiled only once.
   releaseBuildCommands = [
-    "build --release --frozen --offline -j$NIX_BUILD_CORES -p aos-cli -p aos-package-manager -p aos-image-finalizer --bins --features aos-cli/release-fleet-fixture"
+    "build --release --frozen --offline -j$NIX_BUILD_CORES -p aos-cli -p aos-package-manager -p aos-image-rollout -p aos-package-attestation -p aos-image-finalizer --bins --features aos-cli/release-fleet-fixture"
   ];
   cargoDeps = aosWorkspaceVendor;
   cargoArtifactContract = {
@@ -255,117 +258,470 @@
         ];
       };
     };
-  aosPackage = mkAosCargoPackage {
-    platformSupport = {
-      build = [
+  commonMeta = {
+    description = "aos — AOS build tool";
+    homepage = "https://github.com/andyl/andyl-os";
+    license = "MIT";
+  };
+  commonPlatformSupport = {
+    build = [
+      {
+        abi = ["gnu"];
+        os = ["linux"];
+      }
+    ];
+    host = [
+      {
+        abi = ["gnu"];
+        cpu = ["x86_64" "aarch64"];
+        os = ["linux"];
+      }
+      {
+        abi = ["darwin"];
+        cpu = ["x86_64" "aarch64"];
+        os = ["darwin"];
+      }
+    ];
+    target = [
+      {
+        abi = ["gnu"];
+        cpu = ["x86_64" "aarch64"];
+        os = ["linux"];
+      }
+      {
+        abi = ["darwin"];
+        cpu = ["x86_64" "aarch64"];
+        os = ["darwin"];
+      }
+    ];
+    role = "public-package";
+  };
+  commonSmokeTest = lib.qualification.commandProbe {
+    "primary" = {
+      "artifacts" = [];
+      "expected" = "The command returns success and documents Usage.";
+      "files" = {};
+      "input" = "The packaged aos command-line interface.";
+      "operation" = "Request its offline help text.";
+      "steps" = [
         {
-          abi = ["gnu"];
-          os = ["linux"];
+          "argv" = [
+            "@python@"
+            "-c"
+            "import subprocess\nresult = subprocess.run([\"@out@/bin/aos\",\"--help\"], capture_output=True, text=True)\nassert result.returncode == 0 and \"Usage\" in (result.stdout + result.stderr), (result.returncode, result.stdout, result.stderr)\nprint(\"aos operation passed\")\n"
+          ];
+          "exit_code" = 0;
+          "stderr" = {
+            "exact" = "";
+          };
+          "stdout" = {
+            "exact" = "aos operation passed\n";
+          };
         }
       ];
-      host = [
-        {
-          abi = ["gnu"];
-          cpu = ["x86_64" "aarch64"];
-          os = ["linux"];
-        }
-        {
-          abi = ["darwin"];
-          cpu = ["x86_64" "aarch64"];
-          os = ["darwin"];
-        }
-      ];
-      target = [
-        {
-          abi = ["gnu"];
-          cpu = ["x86_64" "aarch64"];
-          os = ["linux"];
-        }
-        {
-          abi = ["darwin"];
-          cpu = ["x86_64" "aarch64"];
-          os = ["darwin"];
-        }
-      ];
-      role = "public-package";
     };
+    "badInput" = {
+      "artifacts" = [];
+      "expected" = "The command rejects the unsupported option before performing its main operation.";
+      "files" = {};
+      "input" = "A aos invocation containing an unsupported command-line option.";
+      "operation" = "Parse the unknown option without starting a service or contacting a remote endpoint.";
+      "steps" = [
+        {
+          "argv" = [
+            "@python@"
+            "-c"
+            "import subprocess, sys\nresult = subprocess.run([\"@out@/bin/aos\",\"--aos-invalid-option\"], capture_output=True, text=True)\nassert result.returncode != 0, (result.returncode, result.stdout, result.stderr)\nsys.stderr.write(\"aos rejected invalid input\\n\")\nraise SystemExit(7)\n"
+          ];
+          "exit_code" = 7;
+          "observes_rejection" = true;
+          "stderr" = {
+            "exact" = "aos rejected invalid input\n";
+          };
+          "stdout" = {
+            "exact" = "";
+          };
+        }
+      ];
+    };
+  };
+  commonOutputPackages =
+    builtins.mapAttrs (name: output: {
+      inherit output;
+      packageProbe = cliProbe name;
+      meta.description = "${name} — AOS ${
+        if name == "apm"
+        then "package manager"
+        else if name == "apr"
+        then "package registry publisher"
+        else "private package runtime"
+      }";
+      runtimeDeps =
+        [coreutils openssl sqlite libssh2 zlib]
+        ++ lib.optionals stdenv.hostPlatform.isLinux [gcc-libs]
+        ++ (
+          if output == "apr"
+          then aprRuntimeTools
+          else apmRuntimeTools
+        )
+        ++ lib.optionals (output != "apr" && !isDarwinCross) linuxRuntimeDeps;
+    })
+    outputSelections;
+  commonChecks = {
+    testing,
+    self,
+    pkgs,
+  }: let
+    # The integration suite predates the split outputs and intentionally
+    # exercises interactions among all four programs. Assemble a test-only
+    # facade without reintroducing aliases in any shipped output.
+    cliSuite = pkgs.mkDerivation {
+      pname = "aos-cli-integration-suite";
+      version = "${version}";
+      src = null;
+      runtimeDeps = {
+        aos = self;
+        apm = self.apm;
+        apr = self.apr;
+        package-runtime = self.packageRuntime;
+      };
+      phases = [
+        {
+          name = "install";
+          script = ''
+            mkdir -p "$out/bin"
+            ln -s ${self}/bin/aos "$out/bin/aos"
+            ln -s ${self.apm}/bin/apm "$out/bin/apm"
+            ln -s ${self.apr}/bin/apr "$out/bin/apr"
+            ln -s ${self.packageRuntime}/bin/aos-package-runtime "$out/bin/aos-package-runtime"
+          '';
+        }
+      ];
+    };
+  in
+    (import ./_tests.nix {
+      inherit testing pkgs;
+      self = cliSuite;
+    })
+    // {
+      runtime-module-library = callPackage ./_runtime-library-check.nix {
+        package = self;
+        moduleLibrary = lib.packageModuleLibrary;
+      };
+    };
+  commonPassthru =
+    {
+      inherit cargoArtifacts cargoDeps cargoEnv testTargets;
+      integrationSource = aosWorkspaceIntegrationSource;
+    }
+    // lib.optionalAttrs (!withTests) {
+      tests = callPackage ./aos.nix {withTests = true;};
+    };
+  commonPostInstall = ''
+        write_cli_wrapper() {
+          name=$1
+          destination=$2
+          tool_path=$3
+          include_linux_environment=$4
+          entry_point=$5
+          entry_directory=''${6:-bin}
+
+          mkdir -p "$destination/$entry_directory"
+          {
+            cat << 'WRAPPER_HEADER'
+    #!${bash}/bin/bash
+    export AOS_HOST_PATH="''${AOS_HOST_PATH-$PATH}"
+    export AOS_NIX_STORE="${nix}/bin/nix-store"
+    WRAPPER_HEADER
+            if [ "$include_linux_environment" = 1 ]; then
+              cat << 'LINUX_ENVIRONMENT'
+    ${lib.optionalString (!isDarwinCross) linuxToolEnvironment}
+    LINUX_ENVIRONMENT
+            fi
+            case "$name" in
+              aos)
+                cat << 'AOS_ENVIRONMENT'
+    ${lib.optionalString (!isDarwinCross) ''
+      export AOS_LANDLOCK_WRAPPER="${aos-landlock}/bin/aos-landlock"
+      export AOS_UNSHARE="${util-linux}/bin/unshare"
+      export AOS_PRLIMIT="${util-linux}/bin/prlimit"
+    ''}
+    AOS_ENVIRONMENT
+                ;;
+              apr)
+                cat << 'APR_ENVIRONMENT'
+    export AOS_MCOPY="${mtools}/bin/mcopy"
+    APR_ENVIRONMENT
+                ;;
+              aos-boot-configuration|aos-provisioning-configuration-evaluator)
+                cat << 'PROVISIONING_ENVIRONMENT'
+    export AOS_NIX_INSTANTIATE="${nix}/bin/nix-instantiate"
+    PROVISIONING_ENVIRONMENT
+                ;;
+              apm|aos-package-runtime|aos-image-rollout-boot|aos-package-attestation-provider)
+                cat << 'APM_ENVIRONMENT'
+    export AOS_NIX_INSTANTIATE="${nix}/bin/nix-instantiate"
+    export AOS_PACKAGE_MODULE_LIBRARY="${lib.packageModuleLibrary}"
+    export AOS_MCOPY="${mtools}/bin/mcopy"
+    export AOS_TPM2_CREATEEK="${tpm2-tools}/bin/tpm2_createek"
+    export AOS_TPM2_CREATEAK="${tpm2-tools}/bin/tpm2_createak"
+    export AOS_TPM2_READPUBLIC="${tpm2-tools}/bin/tpm2_readpublic"
+    export AOS_TPM2_QUOTE="${tpm2-tools}/bin/tpm2_quote"
+    export AOS_TPM2_PCRREAD="${tpm2-tools}/bin/tpm2_pcrread"
+    export AOS_TPM2_PCREXTEND="${tpm2-tools}/bin/tpm2_pcrextend"
+    export AOS_TPM2_CHECKQUOTE="${tpm2-tools}/bin/tpm2_checkquote"
+    export AOS_TPM2_FLUSHCONTEXT="${tpm2-tools}/bin/tpm2_flushcontext"
+    APM_ENVIRONMENT
+                ;;
+            esac
+            printf '%s\n' \
+              "export PATH=\"$tool_path\"" \
+              "exec \"$destination/$entry_directory/$entry_point\" \"\$@\""
+          } > "$destination/$entry_directory/$name"
+          chmod +x "$destination/$entry_directory/$name"
+        }
+
+        install_cli() {
+          name=$1
+          destination=$2
+          tool_path=$3
+          include_linux_environment=$4
+          entry_directory=''${5:-bin}
+
+          mkdir -p "$destination/$entry_directory"
+          mv "$out/bin/$name" "$destination/$entry_directory/.$name-unwrapped"
+          write_cli_wrapper \
+            "$name" "$destination" "$tool_path" \
+            "$include_linux_environment" ".$name-unwrapped" "$entry_directory"
+        }
+
+        install_cli aos "$out" ${lib.escapeShellArg (runtimeBinPath aosRuntimeTools)} 0
+        install_cli apm "$apm" ${lib.escapeShellArg (runtimeBinPath apmRuntimeTools)} 1
+        install_cli apr "$apr" ${lib.escapeShellArg (runtimeBinPath aprRuntimeTools)} 0
+
+        # Generate scripts from each installed parser while the build tools
+        # are available. Loading apm completion never retains or invokes aos.
+        for completion_command in aos apm apr; do
+          case "$completion_command" in
+            aos) completion_output="$out" ;;
+            apm) completion_output="$apm" ;;
+            apr) completion_output="$apr" ;;
+          esac
+          mkdir -p "$completion_output/share/bash-completion/completions"
+          ${
+      if isCross
+      then "${buildPackages.aos}/bin/aos"
+      else ''"$out/bin/.aos-unwrapped"''
+    } completions bash --command "$completion_command" \
+            > "$completion_output/share/bash-completion/completions/$completion_command"
+        done
+
+        # Give the shared binary the private entry-point name so
+        # current_exe() resolves to the exact signed handler path. The public
+        # and split-output private links preserve their own argv[0], which
+        # selects the corresponding parser in crates/cli/aos-cli/src/apm.rs.
+        mv \
+          "$apm/bin/.apm-unwrapped" \
+          "$apm/bin/.aos-package-runtime-unwrapped"
+        ln -s .aos-package-runtime-unwrapped "$apm/bin/.apm-unwrapped"
+        rm "$out/bin/aos-package-runtime"
+
+        mkdir -p "$packageRuntime/bin"
+        ln -s \
+          "$apm/bin/.aos-package-runtime-unwrapped" \
+          "$packageRuntime/bin/.aos-package-runtime-unwrapped"
+        write_cli_wrapper \
+          aos-package-runtime \
+          "$packageRuntime" \
+          ${lib.escapeShellArg (runtimeBinPath apmRuntimeTools)} \
+          1 \
+          .aos-package-runtime-unwrapped
+
+        ${lib.optionalString (!isDarwinCross) ''
+      # Native dispatch clears its environment. Pin the evaluator's store
+      # and pure-evaluation tools in its own retained executable wrapper.
+      # The boot entry keeps its own argv[0] and retained tool wrapper,
+      # while sharing the package executable already required by this output.
+      rm "$out/bin/aos-boot-configuration"
+      ln -s \
+        "$apm/bin/.aos-package-runtime-unwrapped" \
+        "$packageRuntime/bin/.aos-boot-configuration-unwrapped"
+      write_cli_wrapper \
+        aos-boot-configuration \
+        "$packageRuntime" \
+        ${lib.escapeShellArg (runtimeBinPath apmRuntimeTools)} \
+        0 \
+        .aos-boot-configuration-unwrapped
+      install_cli aos-provisioning-configuration-evaluator "$packageRuntime" \
+        ${lib.escapeShellArg (runtimeBinPath apmRuntimeTools)} 0
+
+      # Boot commit and quoting use the same admitted-store and TPM tools
+      # as the package runtime, including when the manager clears its environment.
+      install_cli \
+        aos-image-rollout-boot \
+        "$packageRuntime" \
+        ${lib.escapeShellArg (runtimeBinPath apmRuntimeTools)} \
+        1 \
+        libexec
+      install_cli \
+        aos-package-attestation-provider \
+        "$packageRuntime" \
+        ${lib.escapeShellArg (runtimeBinPath apmRuntimeTools)} \
+        1 \
+        libexec
+      mv "$out/bin/aos-image-rollout-observer" "$packageRuntime/libexec/"
+      mv "$out/bin/aos-image-rollout-provider" "$packageRuntime/bin/"
+    ''}
+
+        grep -Fqx 'export AOS_NIX_STORE="${nix}/bin/nix-store"' "$packageRuntime/bin/aos-package-runtime"
+        grep -Fqx 'export AOS_NIX_INSTANTIATE="${nix}/bin/nix-instantiate"' "$packageRuntime/bin/aos-package-runtime"
+        test "$(readlink "$apm/bin/.apm-unwrapped")" = .aos-package-runtime-unwrapped
+        test "$(readlink "$packageRuntime/bin/.aos-package-runtime-unwrapped")" = \
+          "$apm/bin/.aos-package-runtime-unwrapped"
+        ${lib.optionalString (!isDarwinCross) ''
+      test -x "$packageRuntime/bin/aos-provisioning-configuration-evaluator"
+      test -x "$packageRuntime/bin/aos-boot-configuration"
+      test "$(readlink "$packageRuntime/bin/.aos-boot-configuration-unwrapped")" = \
+        "$apm/bin/.aos-package-runtime-unwrapped"
+      test "$packageRuntime/bin/.aos-boot-configuration-unwrapped" -ef \
+        "$apm/bin/.aos-package-runtime-unwrapped"
+      grep -Fqx 'export AOS_NIX_STORE="${nix}/bin/nix-store"' "$packageRuntime/bin/aos-boot-configuration"
+      grep -Fqx 'export AOS_NIX_INSTANTIATE="${nix}/bin/nix-instantiate"' "$packageRuntime/bin/aos-boot-configuration"
+      test -x "$packageRuntime/libexec/aos-image-rollout-boot"
+      grep -Fqx 'export AOS_NIX_STORE="${nix}/bin/nix-store"' "$packageRuntime/libexec/aos-image-rollout-boot"
+      grep -Fqx 'export AOS_TPM2_CHECKQUOTE="${tpm2-tools}/bin/tpm2_checkquote"' "$packageRuntime/libexec/aos-image-rollout-boot"
+      grep -Fqx 'export AOS_TPM2_PCREXTEND="${tpm2-tools}/bin/tpm2_pcrextend"' "$packageRuntime/libexec/aos-image-rollout-boot"
+      test -x "$packageRuntime/libexec/aos-package-attestation-provider"
+      test -x "$packageRuntime/libexec/aos-image-rollout-observer"
+      test -x "$packageRuntime/bin/aos-image-rollout-provider"
+    ''}
+        ${lib.optionalString (!isDarwinCross) ''
+      grep -Fqx 'export AOS_PRLIMIT="${util-linux}/bin/prlimit"' "$packageRuntime/bin/aos-package-runtime"
+    ''}
+        ${lib.optionalString (!isCross) ''
+      if PATH=/unreachable "$apm/bin/.apm-unwrapped" apply-deployment --help > /dev/null 2>&1; then
+        echo "public apm entry point accepted a private runtime command" >&2
+        exit 1
+      fi
+      PATH=/unreachable "$apm/bin/.aos-package-runtime-unwrapped" apply-deployment --help > /dev/null
+      PATH=/unreachable "$packageRuntime/bin/.aos-package-runtime-unwrapped" apply-deployment --help > /dev/null
+      PATH=/unreachable "$packageRuntime/bin/aos-package-runtime" apply-deployment --help > /dev/null
+      ${lib.optionalString (!isDarwinCross) ''
+        PATH=/unreachable "$packageRuntime/bin/.aos-boot-configuration-unwrapped" --help > boot-entry-help
+        grep -Fq -- '--admission-sha256' boot-entry-help
+        PATH=/unreachable "$packageRuntime/bin/aos-boot-configuration" --help > boot-wrapper-help
+        test "$(cat boot-entry-help)" = "$(cat boot-wrapper-help)"
+        if PATH=/unreachable "$packageRuntime/bin/aos-boot-configuration" apply-deployment --help > /dev/null 2>&1; then
+          echo "boot entry point accepted a private runtime command" >&2
+          exit 1
+        fi
+      ''}
+    ''}
+
+        # Release qualification fixtures belong only in the testSupport
+        # output, outside every shipped CLI and package runtime closure.
+        mkdir -p "$testSupport/bin"
+        mv "$out/bin/aos-release-fleet-fixture" "$testSupport/bin/"
+        mv "$out/bin/aos-ability-interruption-audit" "$testSupport/bin/"
+        mv "$out/bin/aos-ability-authority-audit" "$testSupport/bin/"
+        test -x "$testSupport/bin/aos-ability-interruption-audit"
+        test -x "$testSupport/bin/aos-ability-authority-audit"
+
+        # The common fixup phase visits only the primary output. Strip every
+        # shipped executable here so the split-output closure checks inspect
+        # the same bytes that are ultimately published. In particular,
+        # cross-link debug records can retain tools used only by sibling
+        # command surfaces.
+        for binary in \
+          "$out/bin/.aos-unwrapped" \
+          "$apm/bin/.aos-package-runtime-unwrapped" \
+          "$apr/bin/.apr-unwrapped"; do
+          strip -s "$binary"
+        done
+
+        # Remove any nonexistent $out/lib RPATH entry so split outputs do not
+        # retain the aos output itself.
+        if [ -z "''${AOS_CROSS_COMPILING:-}" ]; then
+          for binary in \
+            "$apm/bin/.aos-package-runtime-unwrapped" \
+            "$apr/bin/.apr-unwrapped"; do
+            rpath=$(patchelf --print-rpath "$binary")
+            rpath=$(printf '%s' "$rpath" | sed \
+              -e "s|$out/lib:||g" \
+              -e "s|:$out/lib||g" \
+              -e "s|^$out/lib$||")
+            patchelf --set-rpath "$rpath" "$binary"
+            if grep -aFq "$out" "$binary"; then
+              echo "$binary retains the aos output" >&2
+              exit 1
+            fi
+          done
+
+          find "$packageRuntime" -type f -perm -0100 | while IFS= read -r binary; do
+            if rpath=$(patchelf --print-rpath "$binary" 2>/dev/null); then
+              rpath=$(printf '%s' "$rpath" | sed \
+                -e "s|$out/lib:||g" \
+                -e "s|:$out/lib||g" \
+                -e "s|^$out/lib$||")
+              patchelf --set-rpath "$rpath" "$binary"
+            fi
+          done
+
+          if grep -aFrq "$out" "$packageRuntime"; then
+            echo "$packageRuntime retains the aos output" >&2
+            exit 1
+          fi
+        fi
+
+        # Remove each policy-forbidden reference before the general derivation
+        # scrub preserves the union of every output's runtime dependencies.
+        remove-references-to \
+          ${referenceRemovalArguments aosForbiddenRuntimeDeps} \
+          "$out/bin/.aos-unwrapped"
+        remove-references-to \
+          ${referenceRemovalArguments aprForbiddenRuntimeDeps} \
+          "$apr/bin/.apr-unwrapped"
+  '';
+  aosBazelPackage = mkAosBazelPackage {
+    platformSupport = commonPlatformSupport;
     pname = "aos";
-    smokeTest = lib.qualification.commandProbe {
-      "primary" = {
-        "artifacts" = [];
-        "expected" = "The command returns success and documents Usage.";
-        "files" = {};
-        "input" = "The packaged aos command-line interface.";
-        "operation" = "Request its offline help text.";
-        "steps" = [
-          {
-            "argv" = [
-              "@python@"
-              "-c"
-              "import subprocess\nresult = subprocess.run([\"@out@/bin/aos\",\"--help\"], capture_output=True, text=True)\nassert result.returncode == 0 and \"Usage\" in (result.stdout + result.stderr), (result.returncode, result.stdout, result.stderr)\nprint(\"aos operation passed\")\n"
-            ];
-            "exit_code" = 0;
-            "stderr" = {
-              "exact" = "";
-            };
-            "stdout" = {
-              "exact" = "aos operation passed\n";
-            };
-          }
-        ];
-      };
-      "badInput" = {
-        "artifacts" = [];
-        "expected" = "The command rejects the unsupported option before performing its main operation.";
-        "files" = {};
-        "input" = "A aos invocation containing an unsupported command-line option.";
-        "operation" = "Parse the unknown option without starting a service or contacting a remote endpoint.";
-        "steps" = [
-          {
-            "argv" = [
-              "@python@"
-              "-c"
-              "import subprocess, sys\nresult = subprocess.run([\"@out@/bin/aos\",\"--aos-invalid-option\"], capture_output=True, text=True)\nassert result.returncode != 0, (result.returncode, result.stdout, result.stderr)\nsys.stderr.write(\"aos rejected invalid input\\n\")\nraise SystemExit(7)\n"
-            ];
-            "exit_code" = 7;
-            "observes_rejection" = true;
-            "stderr" = {
-              "exact" = "aos rejected invalid input\n";
-            };
-            "stdout" = {
-              "exact" = "";
-            };
-          }
-        ];
-      };
+    inherit version;
+    smokeTest = commonSmokeTest;
+    packageLabel = "//crates/cli/aos-cli:distribution";
+    outputs = ["out" "apm" "apr" "packageRuntime" "testSupport"];
+    outputPackages = commonOutputPackages;
+    module = ./_abilities;
+    moduleDeps = [service-management aos-filesystem-provider aos-nix-store-provider];
+    outputChecks = {
+      out.disallowedReferences = aosForbiddenRuntimeDeps;
+      apr.disallowedReferences = aprForbiddenRuntimeDeps;
     };
+    passthru = commonPassthru;
+    buildDeps =
+      [buildPackages.remove-references-to buildPackages.patchelf]
+      ++ lib.optionals isCross [buildPackages.aos];
+    runtimeDeps =
+      [coreutils gcc-libs openssl sqlite libssh2 zlib]
+      ++ aosRuntimeTools
+      ++ aprRuntimeTools
+      ++ apmRuntimeTools
+      ++ linuxRuntimeDeps;
+    nukeRefsKeep = [lib.packageModuleLibrary];
+    postInstall = commonPostInstall;
+    checks = commonChecks;
+    meta = commonMeta;
+  };
+  aosPackage = mkAosCargoPackage {
+    platformSupport = commonPlatformSupport;
+    pname = "aos";
+    smokeTest = commonSmokeTest;
 
     inherit version;
     aosWorkspaceIntegrationInputs = withTests;
 
     outputs = ["out" "apm" "apr" "packageRuntime" "testSupport"];
 
-    outputPackages =
-      builtins.mapAttrs (name: output: {
-        inherit output;
-        packageProbe = cliProbe name;
-        meta.description = "${name} — AOS ${
-          if name == "apm"
-          then "package manager"
-          else if name == "apr"
-          then "package registry publisher"
-          else "private package runtime"
-        }";
-        runtimeDeps =
-          [coreutils openssl sqlite libssh2 zlib]
-          ++ (
-            if output == "apr"
-            then aprRuntimeTools
-            else apmRuntimeTools
-          )
-          ++ lib.optionals (output != "apr" && !isDarwinCross) linuxRuntimeDeps;
-      })
-      outputSelections;
+    outputPackages = commonOutputPackages;
 
     module = ./_abilities;
     moduleDeps = [service-management aos-filesystem-provider aos-nix-store-provider];
@@ -394,14 +750,7 @@
     # processes separately so loopback servers and SQLite workers retain enough
     # scheduler time to satisfy their production-sized deadlines on large hosts.
     cargoNextestMaxTestThreads = 16;
-    passthru =
-      {
-        inherit cargoArtifacts cargoDeps cargoEnv testTargets;
-        integrationSource = aosWorkspaceIntegrationSource;
-      }
-      // lib.optionalAttrs (!withTests) {
-        tests = callPackage ./aos.nix {withTests = true;};
-      };
+    passthru = commonPassthru;
 
     # cmake builds git2's vendored libgit2 from source. OpenSSL, SQLite, and
     # libssh2 are target libraries; keeping them in runtimeDeps makes cross
@@ -523,8 +872,6 @@
       # linked dependency DWARF in addition to the workspace's size-optimized
       # test profile. The shipped release artifact is built independently
       # above and is unaffected.
-      # SDK clients load trust roots even when tests use loopback HTTP.
-      export SSL_CERT_FILE="${ca-certificates}/etc/ssl/certs/ca-certificates.crt"
       export CARGO_PROFILE_TEST_STRIP=debuginfo
       export OPENSSL_DIR="${openssl}"
       export OPENSSL_LIB_DIR="${openssl}/lib"
@@ -607,350 +954,11 @@
     # preserving full coverage without weakening the release security posture.
     checkType = "debug";
 
-    # Install each command surface behind a thin wrapper. The public apm and
-    # private package runtime share one executable in the apm output; their
-    # distinct entry-point names select distinct parsers. Native effects still
-    # require the signed handler artifact and current operator authority. Each
-    # wrapper execs an absolute store path baked in at build time -- deriving it
-    # with dirname would require coreutils on PATH and enlarge the closure.
-    postInstall = ''
-          write_cli_wrapper() {
-            name=$1
-            destination=$2
-            tool_path=$3
-            include_linux_environment=$4
-            entry_point=$5
-            entry_directory=''${6:-bin}
-
-            mkdir -p "$destination/$entry_directory"
-            {
-              cat << 'WRAPPER_HEADER'
-      #!${bash}/bin/bash
-      export AOS_HOST_PATH="''${AOS_HOST_PATH-$PATH}"
-      export AOS_NIX_STORE="${nix}/bin/nix-store"
-      WRAPPER_HEADER
-              if [ "$include_linux_environment" = 1 ]; then
-                cat << 'LINUX_ENVIRONMENT'
-      ${lib.optionalString (!isDarwinCross) linuxToolEnvironment}
-      LINUX_ENVIRONMENT
-              fi
-              case "$name" in
-                aos)
-                  cat << 'AOS_ENVIRONMENT'
-      ${lib.optionalString (!isDarwinCross) ''
-        export AOS_LANDLOCK_WRAPPER="${aos-landlock}/bin/aos-landlock"
-        export AOS_UNSHARE="${util-linux}/bin/unshare"
-        export AOS_PRLIMIT="${util-linux}/bin/prlimit"
-      ''}
-      AOS_ENVIRONMENT
-                  ;;
-                apr)
-                  cat << 'APR_ENVIRONMENT'
-      export AOS_MCOPY="${mtools}/bin/mcopy"
-      APR_ENVIRONMENT
-                  ;;
-                aos-boot-configuration|aos-provisioning-configuration-evaluator)
-                  cat << 'PROVISIONING_ENVIRONMENT'
-      export AOS_NIX_INSTANTIATE="${nix}/bin/nix-instantiate"
-      PROVISIONING_ENVIRONMENT
-                  ;;
-                apm|aos-package-runtime|aos-image-rollout-boot|aos-package-attestation-provider)
-                  cat << 'APM_ENVIRONMENT'
-      export AOS_NIX_INSTANTIATE="${nix}/bin/nix-instantiate"
-      export AOS_PACKAGE_MODULE_LIBRARY="${lib.packageModuleLibrary}"
-      export AOS_MCOPY="${mtools}/bin/mcopy"
-      export AOS_TPM2_CREATEEK="${tpm2-tools}/bin/tpm2_createek"
-      export AOS_TPM2_CREATEAK="${tpm2-tools}/bin/tpm2_createak"
-      export AOS_TPM2_READPUBLIC="${tpm2-tools}/bin/tpm2_readpublic"
-      export AOS_TPM2_QUOTE="${tpm2-tools}/bin/tpm2_quote"
-      export AOS_TPM2_PCRREAD="${tpm2-tools}/bin/tpm2_pcrread"
-      export AOS_TPM2_PCREXTEND="${tpm2-tools}/bin/tpm2_pcrextend"
-      export AOS_TPM2_CHECKQUOTE="${tpm2-tools}/bin/tpm2_checkquote"
-      export AOS_TPM2_FLUSHCONTEXT="${tpm2-tools}/bin/tpm2_flushcontext"
-      APM_ENVIRONMENT
-                  ;;
-              esac
-              printf '%s\n' \
-                "export PATH=\"$tool_path\"" \
-                "exec \"$destination/$entry_directory/$entry_point\" \"\$@\""
-            } > "$destination/$entry_directory/$name"
-            chmod +x "$destination/$entry_directory/$name"
-          }
-
-          install_cli() {
-            name=$1
-            destination=$2
-            tool_path=$3
-            include_linux_environment=$4
-            entry_directory=''${5:-bin}
-
-            mkdir -p "$destination/$entry_directory"
-            mv "$out/bin/$name" "$destination/$entry_directory/.$name-unwrapped"
-            write_cli_wrapper \
-              "$name" "$destination" "$tool_path" \
-              "$include_linux_environment" ".$name-unwrapped" "$entry_directory"
-          }
-
-          install_cli aos "$out" ${lib.escapeShellArg (runtimeBinPath aosRuntimeTools)} 0
-          install_cli apm "$apm" ${lib.escapeShellArg (runtimeBinPath apmRuntimeTools)} 1
-          install_cli apr "$apr" ${lib.escapeShellArg (runtimeBinPath aprRuntimeTools)} 0
-
-          # Generate scripts from each installed parser while the build tools
-          # are available. Loading apm completion never retains or invokes aos.
-          for completion_command in aos apm apr; do
-            case "$completion_command" in
-              aos) completion_output="$out" ;;
-              apm) completion_output="$apm" ;;
-              apr) completion_output="$apr" ;;
-            esac
-            mkdir -p "$completion_output/share/bash-completion/completions"
-            ${
-        if isCross
-        then "${buildPackages.aos}/bin/aos"
-        else ''"$out/bin/.aos-unwrapped"''
-      } completions bash --command "$completion_command" \
-              > "$completion_output/share/bash-completion/completions/$completion_command"
-          done
-
-          # Give the shared binary the private entry-point name so
-          # current_exe() resolves to the exact signed handler path. The public
-          # and split-output private links preserve their own argv[0], which
-          # selects the corresponding parser in crates/cli/aos-cli/src/apm.rs.
-          mv \
-            "$apm/bin/.apm-unwrapped" \
-            "$apm/bin/.aos-package-runtime-unwrapped"
-          ln -s .aos-package-runtime-unwrapped "$apm/bin/.apm-unwrapped"
-          rm "$out/bin/aos-package-runtime"
-
-          mkdir -p "$packageRuntime/bin"
-          ln -s \
-            "$apm/bin/.aos-package-runtime-unwrapped" \
-            "$packageRuntime/bin/.aos-package-runtime-unwrapped"
-          write_cli_wrapper \
-            aos-package-runtime \
-            "$packageRuntime" \
-            ${lib.escapeShellArg (runtimeBinPath apmRuntimeTools)} \
-            1 \
-            .aos-package-runtime-unwrapped
-
-          ${lib.optionalString (!isDarwinCross) ''
-        # Native dispatch clears its environment. Pin the evaluator's store
-        # and pure-evaluation tools in its own retained executable wrapper.
-        # The boot entry keeps its own argv[0] and retained tool wrapper,
-        # while sharing the package executable already required by this output.
-        rm "$out/bin/aos-boot-configuration"
-        ln -s \
-          "$apm/bin/.aos-package-runtime-unwrapped" \
-          "$packageRuntime/bin/.aos-boot-configuration-unwrapped"
-        write_cli_wrapper \
-          aos-boot-configuration \
-          "$packageRuntime" \
-          ${lib.escapeShellArg (runtimeBinPath apmRuntimeTools)} \
-          0 \
-          .aos-boot-configuration-unwrapped
-        install_cli aos-provisioning-configuration-evaluator "$packageRuntime" \
-          ${lib.escapeShellArg (runtimeBinPath apmRuntimeTools)} 0
-
-        # Boot commit and quoting use the same admitted-store and TPM tools
-        # as the package runtime, including when the manager clears its environment.
-        install_cli \
-          aos-image-rollout-boot \
-          "$packageRuntime" \
-          ${lib.escapeShellArg (runtimeBinPath apmRuntimeTools)} \
-          1 \
-          libexec
-        install_cli \
-          aos-package-attestation-provider \
-          "$packageRuntime" \
-          ${lib.escapeShellArg (runtimeBinPath apmRuntimeTools)} \
-          1 \
-          libexec
-        mv "$out/bin/aos-image-rollout-observer" "$packageRuntime/libexec/"
-        mv "$out/bin/aos-image-rollout-provider" "$packageRuntime/bin/"
-      ''}
-
-          grep -Fqx 'export AOS_NIX_STORE="${nix}/bin/nix-store"' "$packageRuntime/bin/aos-package-runtime"
-          grep -Fqx 'export AOS_NIX_INSTANTIATE="${nix}/bin/nix-instantiate"' "$packageRuntime/bin/aos-package-runtime"
-          test "$(readlink "$apm/bin/.apm-unwrapped")" = .aos-package-runtime-unwrapped
-          test "$(readlink "$packageRuntime/bin/.aos-package-runtime-unwrapped")" = \
-            "$apm/bin/.aos-package-runtime-unwrapped"
-          ${lib.optionalString (!isDarwinCross) ''
-        test -x "$packageRuntime/bin/aos-provisioning-configuration-evaluator"
-        test -x "$packageRuntime/bin/aos-boot-configuration"
-        test "$(readlink "$packageRuntime/bin/.aos-boot-configuration-unwrapped")" = \
-          "$apm/bin/.aos-package-runtime-unwrapped"
-        test "$packageRuntime/bin/.aos-boot-configuration-unwrapped" -ef \
-          "$apm/bin/.aos-package-runtime-unwrapped"
-        grep -Fqx 'export AOS_NIX_STORE="${nix}/bin/nix-store"' "$packageRuntime/bin/aos-boot-configuration"
-        grep -Fqx 'export AOS_NIX_INSTANTIATE="${nix}/bin/nix-instantiate"' "$packageRuntime/bin/aos-boot-configuration"
-        test -x "$packageRuntime/libexec/aos-image-rollout-boot"
-        grep -Fqx 'export AOS_NIX_STORE="${nix}/bin/nix-store"' "$packageRuntime/libexec/aos-image-rollout-boot"
-        grep -Fqx 'export AOS_TPM2_CHECKQUOTE="${tpm2-tools}/bin/tpm2_checkquote"' "$packageRuntime/libexec/aos-image-rollout-boot"
-        grep -Fqx 'export AOS_TPM2_PCREXTEND="${tpm2-tools}/bin/tpm2_pcrextend"' "$packageRuntime/libexec/aos-image-rollout-boot"
-        test -x "$packageRuntime/libexec/aos-package-attestation-provider"
-        test -x "$packageRuntime/libexec/aos-image-rollout-observer"
-        test -x "$packageRuntime/bin/aos-image-rollout-provider"
-      ''}
-          ${lib.optionalString (!isDarwinCross) ''
-        grep -Fqx 'export AOS_PRLIMIT="${util-linux}/bin/prlimit"' "$packageRuntime/bin/aos-package-runtime"
-      ''}
-          ${lib.optionalString (!isCross) ''
-        if PATH=/unreachable "$apm/bin/.apm-unwrapped" apply-deployment --help > /dev/null 2>&1; then
-          echo "public apm entry point accepted a private runtime command" >&2
-          exit 1
-        fi
-        PATH=/unreachable "$apm/bin/.aos-package-runtime-unwrapped" apply-deployment --help > /dev/null
-        PATH=/unreachable "$packageRuntime/bin/.aos-package-runtime-unwrapped" apply-deployment --help > /dev/null
-        PATH=/unreachable "$packageRuntime/bin/aos-package-runtime" apply-deployment --help > /dev/null
-        ${lib.optionalString (!isDarwinCross) ''
-          PATH=/unreachable "$packageRuntime/bin/.aos-boot-configuration-unwrapped" --help > boot-entry-help
-          grep -Fq -- '--admission-sha256' boot-entry-help
-          PATH=/unreachable "$packageRuntime/bin/aos-boot-configuration" --help > boot-wrapper-help
-          test "$(cat boot-entry-help)" = "$(cat boot-wrapper-help)"
-          if PATH=/unreachable "$packageRuntime/bin/aos-boot-configuration" apply-deployment --help > /dev/null 2>&1; then
-            echo "boot entry point accepted a private runtime command" >&2
-            exit 1
-          fi
-        ''}
-      ''}
-
-          # Release qualification fixtures belong only in the testSupport
-          # output, outside every shipped CLI and package runtime closure.
-          mkdir -p "$testSupport/bin"
-          mv "$out/bin/aos-release-fleet-fixture" "$testSupport/bin/"
-          mv "$out/bin/aos-ability-interruption-audit" "$testSupport/bin/"
-          mv "$out/bin/aos-ability-authority-audit" "$testSupport/bin/"
-          test -x "$testSupport/bin/aos-ability-interruption-audit"
-          test -x "$testSupport/bin/aos-ability-authority-audit"
-
-          # The common fixup phase visits only the primary output. Strip every
-          # shipped executable here so the split-output closure checks inspect
-          # the same bytes that are ultimately published. In particular,
-          # cross-link debug records can retain tools used only by sibling
-          # command surfaces.
-          for binary in \
-            "$out/bin/.aos-unwrapped" \
-            "$apm/bin/.aos-package-runtime-unwrapped" \
-            "$apr/bin/.apr-unwrapped"; do
-            strip -s "$binary"
-          done
-
-          # Cargo links the binaries before they are distributed among the
-          # named outputs, so its default install-prefix RPATH names $out/lib.
-          # No output ships Rust shared libraries. Remove that nonexistent
-          # entry so split outputs do not retain the aos output itself.
-          if [ -z "''${AOS_CROSS_COMPILING:-}" ]; then
-            for binary in \
-              "$apm/bin/.aos-package-runtime-unwrapped" \
-              "$apr/bin/.apr-unwrapped"; do
-              rpath=$(patchelf --print-rpath "$binary")
-              rpath=$(printf '%s' "$rpath" | sed \
-                -e "s|$out/lib:||g" \
-                -e "s|:$out/lib||g" \
-                -e "s|^$out/lib$||")
-              patchelf --set-rpath "$rpath" "$binary"
-              if grep -aFq "$out" "$binary"; then
-                echo "$binary retains the aos output" >&2
-                exit 1
-              fi
-            done
-
-            find "$packageRuntime" -type f -perm -0100 | while IFS= read -r binary; do
-              if rpath=$(patchelf --print-rpath "$binary" 2>/dev/null); then
-                rpath=$(printf '%s' "$rpath" | sed \
-                  -e "s|$out/lib:||g" \
-                  -e "s|:$out/lib||g" \
-                  -e "s|^$out/lib$||")
-                patchelf --set-rpath "$rpath" "$binary"
-              fi
-            done
-
-            if grep -aFrq "$out" "$packageRuntime"; then
-              echo "$packageRuntime retains the aos output" >&2
-              exit 1
-            fi
-          fi
-
-          # Cargo links all five command surfaces in one build environment, so
-          # cross linkers can retain target tool paths from sibling binaries
-          # even after stripping. Remove each policy-forbidden reference before
-          # the general derivation scrub preserves the union of every output's
-          # runtime dependencies.
-          remove-references-to \
-            ${referenceRemovalArguments aosForbiddenRuntimeDeps} \
-            "$out/bin/.aos-unwrapped"
-          remove-references-to \
-            ${referenceRemovalArguments aprForbiddenRuntimeDeps} \
-            "$apr/bin/.apr-unwrapped"
-
-          # Exercise the installed wrapper, not the pre-install Cargo binary.
-          # The wrapper must exec .aos-unwrapped so current_exe() materializes
-          # exactly the bytes that the bundled verifier will later execute.
-          ${
-        if isDarwinCross
-        then ''
-          echo "deferring installed AOS wrapper execution until Darwin qualification"
-        ''
-        else ''
-          wrapperMaterializerRoot="$NIX_BUILD_TOP/aos-cutover-wrapper-materializer"
-          bundleRecipe="$NIX_BUILD_TOP/source/crates/cli/aos-cli/hub-topology-cutover/hub-topology-cutover-bundle-generation-v1.fixture.json"
-          mkdir -p "$wrapperMaterializerRoot/bundle/bin"
-          $out/bin/aos hub topology cutover materialize-verifier \
-            --bundle "$wrapperMaterializerRoot/bundle" \
-            --bundle-recipe "$bundleRecipe"
-          cmp $out/bin/.aos-unwrapped "$wrapperMaterializerRoot/bundle/bin/aos"
-        ''
-      }
-    '';
-
-    checks = {
-      testing,
-      self,
-      pkgs,
-    }: let
-      # The integration suite predates the split outputs and intentionally
-      # exercises interactions among all four programs. Assemble a test-only
-      # facade without reintroducing aliases in any shipped output.
-      cliSuite = pkgs.mkDerivation {
-        pname = "aos-cli-integration-suite";
-        version = "${version}";
-        src = null;
-        runtimeDeps = {
-          aos = self;
-          apm = self.apm;
-          apr = self.apr;
-          package-runtime = self.packageRuntime;
-        };
-        phases = [
-          {
-            name = "install";
-            script = ''
-              mkdir -p "$out/bin"
-              ln -s ${self}/bin/aos "$out/bin/aos"
-              ln -s ${self.apm}/bin/apm "$out/bin/apm"
-              ln -s ${self.apr}/bin/apr "$out/bin/apr"
-              ln -s ${self.packageRuntime}/bin/aos-package-runtime "$out/bin/aos-package-runtime"
-            '';
-          }
-        ];
-      };
-    in
-      (import ./_tests.nix {
-        inherit testing pkgs;
-        self = cliSuite;
-      })
-      // {
-        runtime-module-library = callPackage ./_runtime-library-check.nix {
-          package = self;
-          moduleLibrary = lib.packageModuleLibrary;
-        };
-      };
-
-    meta = {
-      description = "aos — AOS build tool";
-      homepage = "https://github.com/andyl/andyl-os";
-      license = "MIT";
-    };
+    postInstall = commonPostInstall;
+    checks = commonChecks;
+    meta = commonMeta;
   };
 in
-  aosPackage
+  if useBazel
+  then aosBazelPackage
+  else aosPackage

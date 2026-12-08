@@ -83,8 +83,12 @@ pub fn run_view_gc(
     };
     let view_mgr = ViewManager::new(root.clone(), vec![view_config])?;
 
-    // Step 1: Expire TTL roots
-    let expired = evict::expire_ttl_roots(&view_mgr, view_name)?;
+    // Step 1: Expire TTL roots (read-only when dry_run is set).
+    let expired = if dry_run {
+        evict::find_expired_ttl_roots(&view_mgr, view_name)?
+    } else {
+        evict::expire_ttl_roots(&view_mgr, view_name)?
+    };
 
     let mut removed_all = None;
 

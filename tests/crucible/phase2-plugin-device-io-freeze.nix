@@ -27,7 +27,6 @@
   shmemNodeSlotTests = builtins.readFile ../../crates/crucible/crucible-qemu-shmem/tests/multi_vcpu_node_slot.rs;
   defaultChecks = builtins.readFile ./default.nix;
 
-
   inherit (import ./_lib.nix {inherit lib;}) hasInfix failuresFor;
 
   forbiddenHotPathApis = [

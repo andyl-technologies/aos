@@ -5056,6 +5056,191 @@ mod tests {
         assert_eq!(channel_ready.state, "ready");
         assert_eq!(channel_ready.source_kind, "channel");
     }
+
+    #[tokio::test]
+    async fn completion_lease_renewal_extends_expiry_fences_version_and_blocks_sweeper() {
+        let (db, registry_id, placement_id) = catalog_database().await;
+        let catalog = catalog_fixture(registry_id, placement_id);
+        record_catalog_bytes(&db, &catalog).await;
+        let repository = db.index_oci_repository_catalog(&catalog).await.unwrap();
+        let placement = db.surface_placement(placement_id).await.unwrap().unwrap();
+        let write_revision = db
+            .placement_publication_write_revision(placement_id)
+            .await
+            .unwrap()
+            .unwrap();
+        let now = catalog.observed_at + 100;
+        let digest = Sha256Digest::digest(b"");
+
+        let upload = db
+            .begin_oci_upload(&BeginOciUpload {
+                registry_id,
+                repository_id: repository.id,
+                publication_id: None,
+                writer_id: "writer:renew".to_string(),
+                token_id: "token:renew".to_string(),
+                idempotency_key: "upload-renew-1".to_string(),
+                expected_digest: Some(digest),
+                expected_size: Some(0),
+                maximum_size: 100,
+                now,
+                expires_at: now + 3_600,
+            })
+            .await
+            .unwrap();
+        let initial_expiry = now + 900;
+        assert_eq!(
+            db.claim_oci_upload(&ClaimOciUpload {
+                upload_id: upload.id.clone(),
+                writer_id: upload.writer_id.clone(),
+                token_id: upload.token_id.clone(),
+                expected_resource_version: upload.resource_version,
+                materialization_placement_id: placement_id,
+                materialization_placement_resource_version: placement.resource_version,
+                materialization_binding_id: placement.binding_id,
+                materialization_binding_write_revision: write_revision.revision,
+                digest,
+                now: now + 1,
+                lease_expires_at: initial_expiry,
+            })
+            .await
+            .unwrap(),
+            OciBlobClaimOutcome::Claimed
+        );
+        let claimed = db
+            .oci_upload(&upload.id, &upload.writer_id, &upload.token_id, now + 1)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(claimed.state, "completing");
+        assert_eq!(claimed.expires_at, initial_expiry);
+
+        // Renewing before expiry advances both expires_at and resource_version.
+        let extended_expiry = now + 1_800;
+        let renewed = db
+            .renew_oci_upload_completion_lease(&RenewOciUploadCompletionLease {
+                upload_id: claimed.id.clone(),
+                writer_id: claimed.writer_id.clone(),
+                token_id: claimed.token_id.clone(),
+                expected_resource_version: claimed.resource_version,
+                digest,
+                now: now + 600,
+                lease_expires_at: extended_expiry,
+            })
+            .await
+            .unwrap();
+        assert_eq!(renewed.state, "completing");
+        assert_eq!(renewed.expires_at, extended_expiry);
+        assert_eq!(renewed.resource_version, claimed.resource_version + 1);
+
+        // A stale holder using the pre-renewal version is fenced out.
+        assert!(db
+            .renew_oci_upload_completion_lease(&RenewOciUploadCompletionLease {
+                upload_id: claimed.id.clone(),
+                writer_id: claimed.writer_id.clone(),
+                token_id: claimed.token_id.clone(),
+                expected_resource_version: claimed.resource_version,
+                digest,
+                now: now + 601,
+                lease_expires_at: now + 2_000,
+            })
+            .await
+            .is_err());
+
+        // The sweeper cannot expire the upload at the original expiry time.
+        assert_eq!(
+            db.expire_due_oci_uploads(initial_expiry + 10, 10)
+                .await
+                .unwrap(),
+            0
+        );
+        let still_completing = db
+            .oci_upload(
+                &claimed.id,
+                &claimed.writer_id,
+                &claimed.token_id,
+                initial_expiry + 10,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(still_completing.state, "completing");
+
+        // Renewal cannot resurrect a claim once the renewed expiry has passed.
+        assert!(db
+            .renew_oci_upload_completion_lease(&RenewOciUploadCompletionLease {
+                upload_id: renewed.id.clone(),
+                writer_id: renewed.writer_id.clone(),
+                token_id: renewed.token_id.clone(),
+                expected_resource_version: renewed.resource_version,
+                digest,
+                now: extended_expiry,
+                lease_expires_at: extended_expiry + 900,
+            })
+            .await
+            .is_err());
+
+        // Hybrid manifests retain their original actor cutoff on renewal.
+        let cutoff = now + 200;
+        let hybrid_manifest = db
+            .begin_oci_upload(&BeginOciUpload {
+                registry_id,
+                repository_id: repository.id,
+                publication_id: None,
+                writer_id: "writer:manifest".to_string(),
+                token_id: "token:manifest".to_string(),
+                idempotency_key: "manifest-hybrid-cutoff-test".to_string(),
+                expected_digest: Some(catalog.root_digest),
+                expected_size: Some(0),
+                maximum_size: 100,
+                now,
+                expires_at: cutoff,
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            db.claim_oci_upload(&ClaimOciUpload {
+                upload_id: hybrid_manifest.id.clone(),
+                writer_id: hybrid_manifest.writer_id.clone(),
+                token_id: hybrid_manifest.token_id.clone(),
+                expected_resource_version: hybrid_manifest.resource_version,
+                materialization_placement_id: placement_id,
+                materialization_placement_resource_version: placement.resource_version,
+                materialization_binding_id: placement.binding_id,
+                materialization_binding_write_revision: write_revision.revision,
+                digest: catalog.root_digest,
+                now: now + 1,
+                lease_expires_at: now + 900,
+            })
+            .await
+            .unwrap(),
+            OciBlobClaimOutcome::AlreadyPresent
+        );
+        let claimed_manifest = db
+            .oci_upload(
+                &hybrid_manifest.id,
+                &hybrid_manifest.writer_id,
+                &hybrid_manifest.token_id,
+                now + 1,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(claimed_manifest.expires_at, cutoff);
+        let renewed_manifest = db
+            .renew_oci_upload_completion_lease(&RenewOciUploadCompletionLease {
+                upload_id: claimed_manifest.id.clone(),
+                writer_id: claimed_manifest.writer_id.clone(),
+                token_id: claimed_manifest.token_id.clone(),
+                expected_resource_version: claimed_manifest.resource_version,
+                digest: catalog.root_digest,
+                now: now + 50,
+                lease_expires_at: now + 950,
+            })
+            .await
+            .unwrap();
+        assert_eq!(renewed_manifest.expires_at, cutoff);
+    }
 }
 fn row_to_oci_repository(row: &Row) -> Result<OciRepositoryRecord> {
     Ok(OciRepositoryRecord {

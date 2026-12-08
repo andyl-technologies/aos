@@ -23,6 +23,7 @@ use crate::plan::{
     PlannedDestination, ReleasePlan, SurfaceKind, SurfaceRole, parse_destination_name,
 };
 use crate::registry::{channel_kind, registry_policy};
+use crate::validation::{require_schema, require_utc_rfc3339};
 
 /// Schema for a surface-neutral publication receipt.
 pub const PUBLICATION_RECEIPT: &str = "aos.release.publication-receipt/v1";
@@ -70,9 +71,11 @@ impl PublicationReceipt {
     /// timestamp, a staging receipt with a predecessor, or a production
     /// receipt without one.
     pub fn validate(&self) -> Result<()> {
-        if self.schema_version != PUBLICATION_RECEIPT {
-            bail!("unsupported publication receipt schema");
-        }
+        require_schema(
+            &self.schema_version,
+            PUBLICATION_RECEIPT,
+            "publication receipt",
+        )?;
         let (role, _) = parse_destination_name(&self.destination)?;
         if role != self.surface_role {
             bail!("publication receipt destination differs from its surface role");
@@ -81,7 +84,7 @@ impl PublicationReceipt {
         require_identifier(&self.release_id, "release id")?;
         require_identifier(&self.operation_id, "publication operation id")?;
         registry_policy(&self.registry)?;
-        require_utc(&self.committed_at, "publication receipt")?;
+        require_utc_rfc3339(&self.committed_at, "publication receipt timestamp")?;
         match (self.surface_role, self.predecessor_receipt_digest) {
             (SurfaceRole::Staging, None) | (SurfaceRole::Production, Some(_)) => Ok(()),
             (SurfaceRole::Staging, Some(_)) => {
@@ -154,9 +157,7 @@ impl ChannelReceipt {
     /// ring, a partition outside `0..=255` or reversed, a non-incrementing
     /// generation, a malformed surface identity, or a non-UTC timestamp.
     pub fn validate(&self) -> Result<()> {
-        if self.schema_version != CHANNEL_RECEIPT {
-            bail!("unsupported channel receipt schema");
-        }
+        require_schema(&self.schema_version, CHANNEL_RECEIPT, "channel receipt")?;
         let (_, channel) = parse_destination_name(&self.destination)?;
         if channel != self.channel {
             bail!("channel receipt destination differs from its channel");
@@ -172,7 +173,7 @@ impl ChannelReceipt {
             bail!("channel generation must increase by exactly one");
         }
         require_identifier(&self.surface_identity, "surface identity")?;
-        require_utc(&self.committed_at, "channel receipt")
+        require_utc_rfc3339(&self.committed_at, "channel receipt timestamp")
     }
 
     /// Requires the receipt's partition range to be its ring's planned range.
@@ -194,11 +195,4 @@ impl ChannelReceipt {
         }
         Ok(())
     }
-}
-
-fn require_utc(value: &str, label: &str) -> Result<()> {
-    if !value.ends_with('Z') || humantime::parse_rfc3339(value).is_err() {
-        bail!("{label} timestamp must be RFC 3339 UTC");
-    }
-    Ok(())
 }

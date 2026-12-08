@@ -54,6 +54,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::annotations::Annotations;
 use crate::canonical::{parse_bounded, to_canonical_json};
+#[cfg(test)]
 use crate::digest::Sha256Digest;
 use crate::error::{Error, Result};
 use crate::limits::{
@@ -504,47 +505,23 @@ impl ContainerSignatureInputEvidence {
     /// Returns an error if neither deployment contract is present, or if any
     /// descriptor is not a correctly typed OCI referrer manifest.
     pub fn validate(&self) -> Result<()> {
-        if self.deployment.is_none() && self.abilities.is_none() {
-            return Err(Error::invalid(
-                "container signature input deployment contract",
-                "requires a native deployment or static abilities descriptor",
-            ));
-        }
-
-        if let Some(deployment) = &self.deployment {
-            validate_evidence_descriptor(
-                deployment,
-                "container signature input deployment",
-                MediaType::AosArtifactDeployment,
-            )?;
-        }
-
-        if let Some(abilities) = &self.abilities {
-            validate_evidence_descriptor(
-                abilities,
-                "container signature input abilities",
-                MediaType::AosContainerStaticAbilities,
-            )?;
-        }
-        validate_evidence_descriptor(
+        validate_evidence_set(
+            self.deployment.as_ref(),
+            self.abilities.as_ref(),
             &self.sbom,
-            "container signature input SBOM",
-            MediaType::SpdxJson,
-        )?;
-        validate_evidence_descriptor(
             &self.source,
-            "container signature input source",
-            MediaType::AosSourceClosure,
-        )?;
-        validate_evidence_descriptor(
             &self.license,
-            "container signature input license",
-            MediaType::AosLicenseReport,
-        )?;
-        validate_evidence_descriptor(
             &self.provenance,
-            "container signature input provenance",
-            MediaType::InTotoJson,
+            None,
+            [
+                "container signature input deployment contract",
+                "container signature input deployment",
+                "container signature input abilities",
+                "container signature input SBOM",
+                "container signature input source",
+                "container signature input license",
+                "container signature input provenance",
+            ],
         )
     }
 
@@ -802,50 +779,61 @@ impl ContainerReferrers {
     /// Returns an error if neither deployment contract is present, or if any
     /// supplied referrer descriptor has an incorrect `artifactType`.
     pub fn validate(&self) -> Result<()> {
-        if self.deployment.is_none() && self.abilities.is_none() {
-            return Err(Error::invalid(
-                "container release deployment contract",
-                "requires a native deployment or static abilities descriptor",
-            ));
-        }
-
-        if let Some(deployment) = &self.deployment {
-            validate_evidence_descriptor(
-                deployment,
-                "container release deployment",
-                MediaType::AosArtifactDeployment,
-            )?;
-        }
-
-        if let Some(abilities) = &self.abilities {
-            validate_evidence_descriptor(
-                abilities,
-                "container release abilities",
-                MediaType::AosContainerStaticAbilities,
-            )?;
-        }
-        validate_evidence_descriptor(&self.sbom, "container release SBOM", MediaType::SpdxJson)?;
-        validate_evidence_descriptor(
+        validate_evidence_set(
+            self.deployment.as_ref(),
+            self.abilities.as_ref(),
+            &self.sbom,
             &self.source,
-            "container release source",
-            MediaType::AosSourceClosure,
-        )?;
-        validate_evidence_descriptor(
             &self.license,
-            "container release license",
-            MediaType::AosLicenseReport,
-        )?;
-        validate_evidence_descriptor(
             &self.provenance,
-            "container release provenance",
-            MediaType::InTotoJson,
-        )?;
-        validate_evidence_descriptor(
-            &self.signature,
-            "container release signature",
-            MediaType::DsseEnvelope,
+            Some((&self.signature, "container release signature")),
+            [
+                "container release deployment contract",
+                "container release deployment",
+                "container release abilities",
+                "container release SBOM",
+                "container release source",
+                "container release license",
+                "container release provenance",
+            ],
         )
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn validate_evidence_set(
+    deployment: Option<&Descriptor>,
+    abilities: Option<&Descriptor>,
+    sbom: &Descriptor,
+    source: &Descriptor,
+    license: &Descriptor,
+    provenance: &Descriptor,
+    signature: Option<(&Descriptor, &'static str)>,
+    fields: [&'static str; 7],
+) -> Result<()> {
+    if deployment.is_none() && abilities.is_none() {
+        return Err(Error::invalid(
+            fields[0],
+            "requires a native deployment or static abilities descriptor",
+        ));
+    }
+
+    if let Some(deployment) = deployment {
+        validate_evidence_descriptor(deployment, fields[1], MediaType::AosArtifactDeployment)?;
+    }
+
+    if let Some(abilities) = abilities {
+        validate_evidence_descriptor(abilities, fields[2], MediaType::AosContainerStaticAbilities)?;
+    }
+
+    validate_evidence_descriptor(sbom, fields[3], MediaType::SpdxJson)?;
+    validate_evidence_descriptor(source, fields[4], MediaType::AosSourceClosure)?;
+    validate_evidence_descriptor(license, fields[5], MediaType::AosLicenseReport)?;
+    validate_evidence_descriptor(provenance, fields[6], MediaType::InTotoJson)?;
+    if let Some((sig, field)) = signature {
+        validate_evidence_descriptor(sig, field, MediaType::DsseEnvelope)?;
+    }
+    Ok(())
 }
 
 #[derive(Clone, Copy)]
@@ -961,35 +949,34 @@ fn validate_descriptor_json_size(descriptor: &Descriptor, field: &'static str) -
     Ok(())
 }
 
-fn validate_unique_release_descriptors(release: &ContainerRelease) -> Result<()> {
-    let mut descriptors = vec![
-        (&release.oci.index, "OCI index"),
-        (&release.nix.closure, "closure"),
-        (&release.evidence.sbom, "SBOM"),
-        (&release.evidence.source, "source"),
-        (&release.evidence.license, "license"),
-        (&release.evidence.provenance, "provenance"),
-        (&release.evidence.signature, "signature"),
-    ];
-    if let Some(deployment) = &release.evidence.deployment {
-        descriptors.push((deployment, "deployment"));
-    }
-    if let Some(abilities) = &release.evidence.abilities {
-        descriptors.push((abilities, "abilities"));
-    }
+fn validate_unique_descriptors(
+    field: &'static str,
+    oci: &ContainerOciRelease,
+    closure: &Descriptor,
+    deployment: Option<&Descriptor>,
+    abilities: Option<&Descriptor>,
+    named_evidence: [(&Descriptor, &'static str); 4],
+    signature: Option<&Descriptor>,
+) -> Result<()> {
     let mut digests = BTreeSet::new();
-    for (descriptor, role) in descriptors {
+    for (descriptor, role) in [(&oci.index, "OCI index"), (closure, "closure")]
+        .into_iter()
+        .chain(named_evidence)
+        .chain(signature.map(|sig| (sig, "signature")))
+        .chain(deployment.map(|desc| (desc, "deployment")))
+        .chain(abilities.map(|desc| (desc, "abilities")))
+    {
         if !digests.insert(descriptor.digest) {
             return Err(Error::invalid(
-                "container release descriptors",
+                field,
                 format!("{role} reuses descriptor digest {}", descriptor.digest),
             ));
         }
     }
-    for descriptor in &release.oci.platform_manifests {
+    for descriptor in &oci.platform_manifests {
         if !digests.insert(descriptor.digest) {
             return Err(Error::invalid(
-                "container release descriptors",
+                field,
                 format!(
                     "platform manifest reuses descriptor digest {}",
                     descriptor.digest
@@ -1000,42 +987,40 @@ fn validate_unique_release_descriptors(release: &ContainerRelease) -> Result<()>
     Ok(())
 }
 
+fn validate_unique_release_descriptors(release: &ContainerRelease) -> Result<()> {
+    let ev = &release.evidence;
+    validate_unique_descriptors(
+        "container release descriptors",
+        &release.oci,
+        &release.nix.closure,
+        ev.deployment.as_ref(),
+        ev.abilities.as_ref(),
+        [
+            (&ev.sbom, "SBOM"),
+            (&ev.source, "source"),
+            (&ev.license, "license"),
+            (&ev.provenance, "provenance"),
+        ],
+        Some(&ev.signature),
+    )
+}
+
 fn validate_unique_signature_input_descriptors(input: &ContainerSignatureInput) -> Result<()> {
-    let mut descriptors = vec![
-        (&input.oci.index, "OCI index"),
-        (&input.nix.closure, "closure"),
-        (&input.evidence.sbom, "SBOM"),
-        (&input.evidence.source, "source"),
-        (&input.evidence.license, "license"),
-        (&input.evidence.provenance, "provenance"),
-    ];
-    if let Some(deployment) = &input.evidence.deployment {
-        descriptors.push((deployment, "deployment"));
-    }
-    if let Some(abilities) = &input.evidence.abilities {
-        descriptors.push((abilities, "abilities"));
-    }
-    let mut digests = BTreeSet::new();
-    for (descriptor, role) in descriptors {
-        if !digests.insert(descriptor.digest) {
-            return Err(Error::invalid(
-                "container signature input descriptors",
-                format!("{role} reuses descriptor digest {}", descriptor.digest),
-            ));
-        }
-    }
-    for descriptor in &input.oci.platform_manifests {
-        if !digests.insert(descriptor.digest) {
-            return Err(Error::invalid(
-                "container signature input descriptors",
-                format!(
-                    "platform manifest reuses descriptor digest {}",
-                    descriptor.digest
-                ),
-            ));
-        }
-    }
-    Ok(())
+    let ev = &input.evidence;
+    validate_unique_descriptors(
+        "container signature input descriptors",
+        &input.oci,
+        &input.nix.closure,
+        ev.deployment.as_ref(),
+        ev.abilities.as_ref(),
+        [
+            (&ev.sbom, "SBOM"),
+            (&ev.source, "source"),
+            (&ev.license, "license"),
+            (&ev.provenance, "provenance"),
+        ],
+        None,
+    )
 }
 
 fn validate_package_name(value: &str) -> Result<()> {
@@ -1178,19 +1163,13 @@ fn validate_store_path(value: &str, field: &'static str, derivation: bool) -> Re
             "value must contain a canonical Nix store hash and name",
         ));
     };
-    const NIX_BASE32: &[u8] = b"0123456789abcdfghijklmnpqrsvwxyz";
-    if store_hash.len() != 32 || !store_hash.bytes().all(|byte| NIX_BASE32.contains(&byte)) {
+    if !aos_core::nix_base32::is_store_hash(store_hash) {
         return Err(Error::invalid(
             field,
             "store hash must contain exactly 32 lowercase Nix base32 characters",
         ));
     }
-    if store_name.is_empty()
-        || store_name.contains('/')
-        || !store_name.bytes().all(|byte| {
-            byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'.' | b'_' | b'?' | b'=' | b'-')
-        })
-    {
+    if !aos_core::nix_base32::is_valid_store_name(store_name) {
         return Err(Error::invalid(
             field,
             "value must contain one safe Nix store basename",
@@ -1214,66 +1193,112 @@ fn platform_label(platform: &Platform) -> String {
     )
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct StrictDescriptor {
-    media_type: MediaType,
-    digest: Sha256Digest,
-    size: u64,
-    #[serde(default)]
-    urls: Vec<String>,
-    #[serde(default)]
-    annotations: Annotations,
-    #[serde(default)]
-    data: Option<String>,
-    #[serde(default)]
-    artifact_type: Option<MediaType>,
-    #[serde(default)]
-    platform: Option<StrictPlatform>,
-}
+const STRICT_DESCRIPTOR_FIELDS: &[&str] = &[
+    "mediaType",
+    "digest",
+    "size",
+    "urls",
+    "annotations",
+    "data",
+    "artifactType",
+    "platform",
+];
 
-impl From<StrictDescriptor> for Descriptor {
-    fn from(value: StrictDescriptor) -> Self {
-        Self {
-            media_type: value.media_type,
-            digest: value.digest,
-            size: value.size,
-            urls: value.urls,
-            annotations: value.annotations,
-            data: value.data,
-            artifact_type: value.artifact_type,
-            platform: value.platform.map(Platform::from),
-        }
-    }
-}
+const STRICT_PLATFORM_FIELDS: &[&str] = &[
+    "architecture",
+    "os",
+    "os.version",
+    "os.features",
+    "variant",
+    "features",
+];
 
 #[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct StrictPlatform {
-    architecture: String,
-    os: String,
-    #[serde(rename = "os.version", default)]
-    os_version: Option<String>,
-    #[serde(rename = "os.features", default)]
-    os_features: Vec<String>,
-    #[serde(default)]
-    variant: Option<String>,
-    #[serde(default)]
-    features: Vec<String>,
+struct StrictPlatformValue(
+    #[serde(deserialize_with = "deserialize_strict_platform_value")] serde_json::Value,
+);
+
+fn deserialize_strict_platform_value<'de, D>(
+    deserializer: D,
+) -> std::result::Result<serde_json::Value, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    deserialize_strict_object(deserializer, STRICT_PLATFORM_FIELDS, false)
+        .map(|(map, _)| serde_json::Value::Object(map))
 }
 
-impl From<StrictPlatform> for Platform {
-    fn from(value: StrictPlatform) -> Self {
-        Self {
-            architecture: value.architecture,
-            os: value.os,
-            os_version: value.os_version,
-            os_features: value.os_features,
-            variant: value.variant,
-            features: value.features,
+type StrictObjectFields = (
+    serde_json::Map<String, serde_json::Value>,
+    Option<Annotations>,
+);
+
+/// Deserializes a JSON object while rejecting unknown or duplicated keys from
+/// `expected`, returning the validated map for final typed conversion.
+fn deserialize_strict_object<'de, D>(
+    deserializer: D,
+    expected: &'static [&'static str],
+    descriptor_mode: bool,
+) -> std::result::Result<StrictObjectFields, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    struct Visitor {
+        expected: &'static [&'static str],
+        descriptor_mode: bool,
+    }
+
+    impl<'de> serde::de::Visitor<'de> for Visitor {
+        type Value = (
+            serde_json::Map<String, serde_json::Value>,
+            Option<Annotations>,
+        );
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("a JSON object with only known schema fields")
+        }
+
+        fn visit_map<A>(self, mut map: A) -> std::result::Result<Self::Value, A::Error>
+        where
+            A: serde::de::MapAccess<'de>,
+        {
+            let mut fields = serde_json::Map::new();
+            let mut annotations = None;
+
+            while let Some(key) = map.next_key::<String>()? {
+                let Some(&known) = self.expected.iter().find(|&&field| field == key) else {
+                    return Err(serde::de::Error::unknown_field(&key, self.expected));
+                };
+                if fields.contains_key(&key) || (known == "annotations" && annotations.is_some()) {
+                    return Err(serde::de::Error::duplicate_field(known));
+                }
+
+                if self.descriptor_mode && known == "annotations" {
+                    annotations = Some(map.next_value::<Annotations>()?);
+                } else if self.descriptor_mode && known == "platform" {
+                    let platform = map
+                        .next_value::<Option<StrictPlatformValue>>()?
+                        .map_or(serde_json::Value::Null, |strict| strict.0);
+                    fields.insert(key, platform);
+                } else {
+                    fields.insert(key, map.next_value::<serde_json::Value>()?);
+                }
+            }
+
+            Ok((fields, annotations))
         }
     }
+
+    deserializer.deserialize_map(Visitor {
+        expected,
+        descriptor_mode,
+    })
 }
+
+#[derive(Deserialize)]
+struct StrictDescriptorValue(
+    #[serde(deserialize_with = "deserialize_strict_descriptor")] Descriptor,
+);
 
 fn deserialize_strict_descriptor<'de, D>(
     deserializer: D,
@@ -1281,7 +1306,15 @@ fn deserialize_strict_descriptor<'de, D>(
 where
     D: Deserializer<'de>,
 {
-    StrictDescriptor::deserialize(deserializer).map(Descriptor::from)
+    let (fields, annotations) =
+        deserialize_strict_object(deserializer, STRICT_DESCRIPTOR_FIELDS, true)?;
+    let mut descriptor: Descriptor =
+        serde_json::from_value(serde_json::Value::Object(fields))
+            .map_err(serde::de::Error::custom)?;
+    if let Some(annotations) = annotations {
+        descriptor.annotations = annotations;
+    }
+    Ok(descriptor)
 }
 
 fn deserialize_optional_strict_descriptor<'de, D>(
@@ -1290,8 +1323,7 @@ fn deserialize_optional_strict_descriptor<'de, D>(
 where
     D: Deserializer<'de>,
 {
-    Option::<StrictDescriptor>::deserialize(deserializer)
-        .map(|descriptor| descriptor.map(Descriptor::from))
+    Option::<StrictDescriptorValue>::deserialize(deserializer).map(|opt| opt.map(|w| w.0))
 }
 
 fn deserialize_strict_descriptors<'de, D>(
@@ -1300,8 +1332,8 @@ fn deserialize_strict_descriptors<'de, D>(
 where
     D: Deserializer<'de>,
 {
-    Vec::<StrictDescriptor>::deserialize(deserializer)
-        .map(|descriptors| descriptors.into_iter().map(Descriptor::from).collect())
+    Vec::<StrictDescriptorValue>::deserialize(deserializer)
+        .map(|items| items.into_iter().map(|w| w.0).collect())
 }
 
 #[cfg(test)]

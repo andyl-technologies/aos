@@ -1,7 +1,7 @@
 [package]
 name = "aos-deployment"
 version = "0.1.0"
-edition = "2024"
+edition.workspace = true
 license.workspace = true
 description = "Authenticated AOS module evaluation, store retention, and journaled activation"
 
@@ -22,3 +22,9 @@ serde.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true
 rustix = { workspace = true, features = ["event", "fs", "process"] }
+
+[lints.clippy]
+disallowed_methods = "allow"
+disallowed_types = "allow"
+expect_used = "deny"
+unwrap_used = "deny"

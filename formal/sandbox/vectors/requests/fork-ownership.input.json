@@ -1,0 +1,111 @@
+{
+  "policy": {
+    "users": 100,
+    "admins": 10,
+    "sandboxUids": 100000
+  },
+  "capacity": 4,
+  "requests": [
+    {
+      "uid": 1000,
+      "groups": [
+        100
+      ],
+      "do": "create",
+      "id": 1
+    },
+    {
+      "uid": 1000,
+      "groups": [
+        100
+      ],
+      "do": "share",
+      "id": 1,
+      "grants": [
+        {
+          "user": 2000,
+          "role": "operator"
+        },
+        {
+          "user": 3000,
+          "role": "operator"
+        }
+      ]
+    },
+    {
+      "uid": 2000,
+      "groups": [
+        100
+      ],
+      "do": "fork",
+      "id": 1,
+      "child": 2
+    },
+    {
+      "uid": 3000,
+      "groups": [],
+      "do": "fork",
+      "id": 1,
+      "child": 3
+    },
+    {
+      "uid": 2000,
+      "groups": [
+        100
+      ],
+      "do": "fork",
+      "id": 1,
+      "child": 2
+    },
+    {
+      "uid": 1000,
+      "groups": [
+        100
+      ],
+      "do": "view",
+      "id": 2
+    },
+    {
+      "uid": 2000,
+      "groups": [
+        100
+      ],
+      "do": "restore",
+      "id": 2
+    },
+    {
+      "uid": 1000,
+      "groups": [
+        100
+      ],
+      "do": "start",
+      "id": 1
+    },
+    {
+      "uid": 2000,
+      "groups": [
+        100
+      ],
+      "do": "fork",
+      "id": 1,
+      "child": 4
+    },
+    {
+      "uid": 1000,
+      "groups": [
+        100
+      ],
+      "do": "freeze",
+      "id": 1
+    },
+    {
+      "uid": 2000,
+      "groups": [
+        100
+      ],
+      "do": "fork",
+      "id": 1,
+      "child": 4
+    }
+  ]
+}

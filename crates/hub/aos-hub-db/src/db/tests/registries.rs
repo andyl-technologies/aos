@@ -957,3 +957,59 @@ async fn stale_index_failure_cannot_replace_a_newer_success() {
     assert_eq!(failed.error.as_deref(), Some("current failure"));
     assert_eq!(failed.generation, 1);
 }
+
+#[tokio::test]
+async fn apply_snapshot_advances_linked_cache_gc_epoch() {
+    let db = crate::db::fixtures::cache_gc::deletion_fixture().await;
+    let org_id = db.create_org("cache13-org", "Cache13 Org").await.unwrap();
+    let registry_id = db
+        .create_managed_registry(org_id, "", "cache13-reg", "public", &[], false)
+        .await
+        .unwrap();
+
+    // Subscribe cache 1 (seeded with cache_gc_state by deletion_fixture) to this registry.
+    db.backend
+        .execute(
+            "INSERT INTO cache_retention_subscriptions
+               (cache_id, registry_id, selector_json, selector_digest, removal_grace_secs,
+                enabled, refresh_state, created_at, updated_at)
+             VALUES (1, ?1, '{}', 'sel-digest', 0, 1, 'stale', 1, 1)",
+            &vals![registry_id],
+        )
+        .await
+        .unwrap();
+
+    let before = db.cache_gc_topology_state(1).await.unwrap().unwrap();
+    let snapshot = IndexSnapshot {
+        commit: "e".repeat(64),
+        public_catalog_commit: None,
+        public_catalog_release: None,
+        name: "cache13".into(),
+        description: None,
+        readme: None,
+        support: None,
+        caches: Vec::new(),
+        cache_stack: None,
+        roster: Vec::new(),
+        packages: Vec::new(),
+        releases: Vec::new(),
+        release_artifact_snapshots: Vec::new(),
+        release_images: Vec::new(),
+        channels: Vec::new(),
+        refs_digest: Some("f".repeat(64)),
+    };
+
+    db.apply_snapshot(registry_id, &snapshot).await.unwrap();
+
+    let after = db.cache_gc_topology_state(1).await.unwrap().unwrap();
+    assert_eq!(
+        after.epoch,
+        before.epoch + 1,
+        "registry index advance must bump linked cache_gc_state.epoch"
+    );
+    assert_eq!(
+        after.root_generation,
+        before.root_generation + 1,
+        "registry index advance must bump linked cache_gc_state.root_generation"
+    );
+}

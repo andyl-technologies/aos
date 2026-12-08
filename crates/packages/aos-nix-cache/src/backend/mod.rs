@@ -71,7 +71,10 @@ pub struct StaticFileIdentity {
     pub sha256: String,
 }
 
-/// Trait for binary cache storage backends.
+/// Unified binary cache storage backend covering raw object operations,
+/// compare-and-swap static writes, Nix binary-cache operations, optional AOS
+/// server pack uploads, and optional Hub control-plane uploads via
+/// [`HubUploadCache`].
 ///
 /// Store paths are identified by their *store hash* — the 32-character
 /// base-32 hash prefix of the store path basename — which doubles as the
@@ -104,20 +107,6 @@ pub trait CacheBackend: Send + Sync {
         Ok(())
     }
 
-    /// Returns the shared transfer manager owned by this backend, when exposed.
-    ///
-    /// Higher-level batch and multipart orchestration uses the same manager so
-    /// connection limits and retry policy remain consistent with ordinary
-    /// object operations.
-    fn transfer_manager(&self) -> Option<&TransferEngine> {
-        None
-    }
-
-    /// Returns the transport and streaming tuning options configured for this backend.
-    fn transfer_options(&self) -> TransferOptions {
-        TransferOptions::default()
-    }
-
     /// Checks whether a backend-relative cache object exists.
     ///
     /// `relative_path` is rooted at the binary cache/origin root, for example
@@ -145,6 +134,131 @@ pub trait CacheBackend: Send + Sync {
         _relative_path: &str,
     ) -> Result<Option<StaticFileIdentity>> {
         Ok(None)
+    }
+
+    /// Uploads a static file at a backend-relative path, with optional
+    /// `Content-Type` and `Cache-Control` metadata where the transport
+    /// supports them.
+    ///
+    /// Used by the package registry to publish its static git-origin
+    /// surface alongside the binary cache.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the upload fails or the backend does not
+    /// support arbitrary static files (the AOS server API).
+    async fn put_static_file(
+        &self,
+        relative_path: &str,
+        source: &std::path::Path,
+        content_type: Option<&str>,
+        cache_control: Option<&str>,
+        content_disposition: Option<&str>,
+        sha256: Option<&str>,
+    ) -> Result<()>;
+
+    /// Reads a small static object and its current [`ObjectVersion`].
+    ///
+    /// Returns `Ok(None)` when no object exists at `relative_path`. The
+    /// version is the token to pass back in [`Expectation::Version`] to
+    /// [`put_static_file_conditional`](CacheBackend::put_static_file_conditional).
+    /// Objects larger than `max_bytes` are refused rather than buffered:
+    /// this is for small records such as channel generation files.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ConditionalWriteUnsupported`] from backends without
+    /// conditional-write support (the default, including the HTTP backend).
+    /// Supporting backends return an error when `relative_path` is not a
+    /// normalized relative path, the object exceeds `max_bytes`, the
+    /// transport cannot supply a version, or the read fails.
+    async fn get_static_object(
+        &self,
+        _relative_path: &str,
+        _max_bytes: usize,
+    ) -> Result<Option<(Vec<u8>, ObjectVersion)>> {
+        Err(ConditionalWriteUnsupported::new("get_static_object").into())
+    }
+
+    /// Uploads a static file only if the object at `relative_path` meets
+    /// `expect`, replacing it atomically.
+    ///
+    /// Readers observe either the previous object or the complete new one.
+    /// A failed expectation is not an error: it yields
+    /// [`ConditionalOutcome::PreconditionFailed`] with the version that
+    /// refused the write, and nothing is written. `content_type` and
+    /// `cache_control` apply where the transport stores metadata (S3).
+    /// See [`conditional`] for the per-backend mechanism.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ConditionalWriteUnsupported`] from backends without
+    /// conditional-write support (the default, including the HTTP backend).
+    /// Supporting backends return an error when `relative_path` is not a
+    /// normalized relative path, `source` cannot be read, another writer's
+    /// lock stays held past the lock timeout (filesystem and SFTP), the
+    /// transport does not report the new version, or the upload fails.
+    async fn put_static_file_conditional(
+        &self,
+        _relative_path: &str,
+        _source: &std::path::Path,
+        _content_type: Option<&str>,
+        _cache_control: Option<&str>,
+        _expect: Expectation,
+    ) -> Result<ConditionalOutcome> {
+        Err(ConditionalWriteUnsupported::new("put_static_file_conditional").into())
+    }
+
+    /// Creates an immutable object only when absent, or verifies exact existing bytes.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for changed source bytes, conflicting existing objects,
+    /// unavailable conditional writes, or failed transfer verification.
+    async fn put_immutable_file(
+        &self,
+        relative_path: &str,
+        source: &std::path::Path,
+        sha256: &str,
+    ) -> Result<()> {
+        conditional::validate_relative_path(relative_path)?;
+        let (size, actual) = crate::upload_resume::source_identity(
+            &aos_transfer::MultipartSource::File(source.to_path_buf()),
+        )?;
+        anyhow::ensure!(
+            actual == sha256,
+            "immutable source differs from its admitted SHA-256"
+        );
+        if let Some(identity) = self.static_file_identity(relative_path).await? {
+            anyhow::ensure!(
+                identity.byte_size == size && identity.sha256 == sha256,
+                "immutable object already exists with conflicting bytes: {relative_path}"
+            );
+            return Ok(());
+        }
+        anyhow::ensure!(
+            !self.exists(relative_path).await?,
+            "immutable object already exists without verifiable identity: {relative_path}"
+        );
+        self.put_static_file_conditional(
+            relative_path,
+            source,
+            None,
+            Some(IMMUTABLE_CACHE_CONTROL),
+            Expectation::Absent,
+        )
+        .await?;
+        let identity = self
+            .static_file_identity(relative_path)
+            .await?
+            .ok_or_else(|| {
+                anyhow::anyhow!("immutable object has no verifiable identity after transfer")
+            })?;
+        anyhow::ensure!(
+            identity.byte_size == size && identity.sha256 == sha256,
+            "immutable object failed exact transfer verification: {relative_path}"
+        );
+        Ok(())
     }
 
     /// Checks whether a narinfo exists for a store hash.
@@ -200,81 +314,12 @@ pub trait CacheBackend: Send + Sync {
     /// Returns an error if the upload fails.
     async fn put_nar(&self, filename: &str, data: &[u8]) -> Result<()>;
 
-    /// Admits one cache-relative object upload and returns its write URL.
-    ///
-    /// `Ok(Some(url))` means the caller should upload the bytes **directly** to
-    /// `url` via [`upload_to_admitted_url`](CacheBackend::upload_to_admitted_url).
-    /// The URL may be a direct presigned origin URL or an authenticated Hub
-    /// proxy URL. `Ok(None)` means the object requires typed multipart or the
-    /// backend does not implement admission.
-    ///
-    /// The default returns `Ok(None)`; only AOS Hub HTTP backends admit uploads.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error only on a hard transport failure; an unsupported or
-    /// unsupported backend is `Ok(None)`, not an error.
-    async fn create_object_upload(&self, _path: &str, _size: u64) -> Result<Option<String>> {
-        Ok(None)
-    }
-
-    /// Uploads bytes to a URL returned by
-    /// [`create_object_upload`](CacheBackend::create_object_upload).
-    ///
-    /// Implementations attach normal authorization only for typed Hub proxy
-    /// URLs; direct origin URLs carry their own short-lived authorization.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the direct upload fails, or if the backend does not
-    /// support admitted upload (the default).
-    async fn upload_to_admitted_url(&self, _url: &str, _data: &[u8]) -> Result<()> {
-        anyhow::bail!("backend does not support admitted object upload")
-    }
-
-    /// Admits many object uploads in one round-trip.
-    ///
-    /// Returns a map from each input path to its direct or proxy PUT URL. Paths
-    /// requiring multipart are absent. The default returns an empty map; only
-    /// AOS Hub HTTP backends batch-admit.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error only on a hard transport failure; a not-presignable
-    /// cache yields an empty map, not an error.
-    async fn create_object_uploads(
-        &self,
-        _uploads: &[(String, u64)],
-    ) -> Result<std::collections::HashMap<String, ObjectUploadAdmission>> {
-        Ok(std::collections::HashMap::new())
-    }
-
-    /// Registers (writes + indexes) a batch of narinfos in one round-trip.
-    ///
-    /// Each tuple is `(store_hash, narinfo_text)`. Used after the NAR bytes have
-    /// been uploaded directly to the origin, so the hub index stays authoritative
-    /// without a per-narinfo round-trip. The default falls back to a per-narinfo
-    /// [`put_narinfo`](CacheBackend::put_narinfo) so every backend works.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if any narinfo write/registration fails.
-    async fn register_narinfos(&self, narinfos: &[UploadedNarinfo]) -> Result<()> {
-        for narinfo in narinfos {
-            self.put_narinfo(&narinfo.store_hash, &narinfo.narinfo)
-                .await?;
-        }
-        Ok(())
-    }
-
     /// Batch check: returns the subset of `store_hashes` that are
     /// missing from the cache.
     ///
     /// # Errors
     ///
-    /// Returns an error if the query itself fails. Backends performing
-    /// per-hash existence checks may instead treat an individual failed
-    /// check as "missing".
+    /// Returns an error if the query or underlying existence checks fail.
     async fn query_missing(&self, store_hashes: &[&str]) -> Result<Vec<String>>;
 
     /// Writes a default `nix-cache-info` if one is not already present
@@ -297,163 +342,98 @@ pub trait CacheBackend: Send + Sync {
     /// Returns an error if the upload fails.
     async fn put_cache_info(&self, content: &str) -> Result<()>;
 
-    /// Uploads a static file at a backend-relative path, with optional
-    /// `Content-Type` and `Cache-Control` metadata where the transport
-    /// supports them.
-    ///
-    /// Used by the package registry to publish its static git-origin
-    /// surface alongside the binary cache.
+    /// Uploads a pack of small NARs in one request and returns the store
+    /// paths the server imported (supported only when [`Self::supports_pack`]
+    /// returns `true`).
     ///
     /// # Errors
     ///
-    /// Returns an error if the upload fails or the backend does not
-    /// support arbitrary static files (the AOS server API).
-    async fn put_static_file(
-        &self,
-        relative_path: &str,
-        source: &std::path::Path,
-        content_type: Option<&str>,
-        cache_control: Option<&str>,
-        content_disposition: Option<&str>,
-        sha256: Option<&str>,
-    ) -> Result<()>;
-
-    /// Creates an immutable object only when absent, or verifies exact existing bytes.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error for changed source bytes, conflicting existing objects,
-    /// unavailable conditional writes, or failed transfer verification.
-    async fn put_immutable_file(
-        &self,
-        relative_path: &str,
-        source: &std::path::Path,
-        sha256: &str,
-    ) -> Result<()> {
-        conditional::validate_relative_path(relative_path)?;
-        let (size, actual) = crate::upload_resume::source_identity(
-            &aos_transfer::MultipartSource::File(source.to_path_buf()),
-        )?;
-        anyhow::ensure!(
-            actual == sha256,
-            "immutable source differs from its admitted SHA-256"
-        );
-        if let Some(identity) = self.static_file_identity(relative_path).await? {
-            anyhow::ensure!(
-                identity.byte_size == size && identity.sha256 == sha256,
-                "immutable object already exists with conflicting bytes: {relative_path}"
-            );
-            return Ok(());
-        }
-        anyhow::ensure!(
-            !self.exists(relative_path).await?,
-            "immutable object already exists without verifiable identity: {relative_path}"
-        );
-        self.put_static_file_conditional(
-            relative_path,
-            source,
-            None,
-            Some(IMMUTABLE_CACHE_CONTROL),
-            Expectation::Absent,
-        )
-        .await?;
-        let identity = self
-            .static_file_identity(relative_path)
-            .await?
-            .ok_or_else(|| {
-                anyhow::anyhow!("immutable object has no verifiable identity after transfer")
-            })?;
-        anyhow::ensure!(
-            identity.byte_size == size && identity.sha256 == sha256,
-            "immutable object failed exact transfer verification: {relative_path}"
-        );
-        Ok(())
+    /// Returns an error if pack uploads are unsupported or the server import
+    /// fails.
+    async fn upload_pack(&self, _data: &[u8]) -> Result<Vec<String>> {
+        anyhow::bail!("pack upload is not supported by this cache backend")
     }
 
-    /// Reads a small static object and its current [`ObjectVersion`].
+    /// Returns the shared transfer manager owned by this backend, when exposed.
     ///
-    /// Returns `Ok(None)` when no object exists at `relative_path`. The
-    /// version is the token to pass back in [`Expectation::Version`] to
-    /// [`put_static_file_conditional`](CacheBackend::put_static_file_conditional).
-    /// Objects larger than `max_bytes` are refused rather than buffered:
-    /// this is for small records such as channel generation files.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ConditionalWriteUnsupported`] from backends without
-    /// conditional-write support (the default, including the HTTP backend).
-    /// Supporting backends return an error when `relative_path` is not a
-    /// normalized relative path, the object exceeds `max_bytes`, the
-    /// transport cannot supply a version, or the read fails.
-    async fn get_static_object(
-        &self,
-        _relative_path: &str,
-        _max_bytes: usize,
-    ) -> Result<Option<(Vec<u8>, ObjectVersion)>> {
-        Err(ConditionalWriteUnsupported::new("get_static_object").into())
+    /// Higher-level batch and multipart orchestration uses the same manager so
+    /// connection limits and retry policy remain consistent with ordinary
+    /// object operations.
+    fn transfer_manager(&self) -> Option<&TransferEngine> {
+        None
     }
 
-    /// Uploads a static file only if the object at `relative_path` meets
-    /// `expect`, replacing it atomically.
-    ///
-    /// Readers observe either the previous object or the complete new one.
-    /// A failed expectation is not an error: it yields
-    /// [`ConditionalOutcome::PreconditionFailed`] with the version that
-    /// refused the write, and nothing is written. `content_type` and
-    /// `cache_control` apply where the transport stores metadata (S3).
-    /// See [`conditional`] for the per-backend mechanism.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ConditionalWriteUnsupported`] from backends without
-    /// conditional-write support (the default, including the HTTP backend).
-    /// Supporting backends return an error when `relative_path` is not a
-    /// normalized relative path, `source` cannot be read, another writer's
-    /// lock stays held past the lock timeout (filesystem and SFTP), the
-    /// transport does not report the new version, or the upload fails.
-    async fn put_static_file_conditional(
-        &self,
-        _relative_path: &str,
-        _source: &std::path::Path,
-        _content_type: Option<&str>,
-        _cache_control: Option<&str>,
-        _expect: Expectation,
-    ) -> Result<ConditionalOutcome> {
-        Err(ConditionalWriteUnsupported::new("put_static_file_conditional").into())
+    /// Returns the transport and streaming tuning options configured for this backend.
+    fn transfer_options(&self) -> TransferOptions {
+        TransferOptions::default()
     }
 
-    /// Returns whether this backend supports AOS pack upload.
-    ///
-    /// Only true for [`http::HttpBackend`] when talking to an AOS
-    /// server; the default is `false`.
+    /// Reports whether batched pack uploads via [`Self::upload_pack`] are
+    /// supported.
     fn supports_pack(&self) -> bool {
         false
     }
 
-    /// Uploads a pack of small NARs in one request and returns the store
-    /// paths the server imported.
+    /// Returns the optional AOS Hub upload/multipart capability, when supported.
+    fn as_hub_upload(&self) -> Option<&dyn HubUploadCache> {
+        None
+    }
+
+    /// Convenience helper reporting whether Hub multipart uploads are supported.
+    fn supports_multipart(&self) -> bool {
+        self.as_hub_upload()
+            .is_some_and(HubUploadCache::supports_multipart)
+    }
+}
+
+/// Optional capability for AOS Hub backends supporting admitted direct uploads,
+/// batch narinfo registration, and resumable multipart uploads.
+#[async_trait]
+pub trait HubUploadCache: Send + Sync {
+    /// Admits one cache-relative object upload and returns its write URL.
+    ///
+    /// `Ok(Some(url))` means the caller should upload the bytes **directly** to
+    /// `url` via [`upload_to_admitted_url`](HubUploadCache::upload_to_admitted_url).
+    /// `Ok(None)` means the object requires typed multipart or admission was
+    /// declined.
     ///
     /// # Errors
     ///
-    /// Returns an error if the upload fails. The default implementation
-    /// always errors; only backends with [`supports_pack`]
-    /// returning `true` accept packs.
-    ///
-    /// [`supports_pack`]: CacheBackend::supports_pack
-    async fn upload_pack(&self, _data: &[u8]) -> Result<Vec<String>> {
-        anyhow::bail!("pack upload not supported by this backend")
-    }
+    /// Returns an error on a hard transport or control-plane failure.
+    async fn create_object_upload(&self, path: &str, size: u64) -> Result<Option<String>>;
 
-    /// Whether this backend supports the multipart upload protocol
-    /// (initiate → upload-part → complete) for large NARs.
+    /// Uploads bytes to a URL returned by
+    /// [`create_object_upload`](HubUploadCache::create_object_upload) or
+    /// [`create_object_uploads`](HubUploadCache::create_object_uploads).
     ///
-    /// The default is `false`; only a backend that can assemble a single object
-    /// from several sub-cap parts (an AOS hub, whose backend passes through to
-    /// R2/S3/local-disk native multipart) returns `true`. A NAR larger than a
-    /// single request can carry is uploadable only when this is `true`.
-    fn supports_multipart(&self) -> bool {
-        false
-    }
+    /// # Errors
+    ///
+    /// Returns an error if the direct or proxy upload fails.
+    async fn upload_to_admitted_url(&self, url: &str, data: &[u8]) -> Result<()>;
+
+    /// Admits many object uploads in one round-trip.
+    ///
+    /// Returns a map from each input path to its direct or proxy PUT URL. Paths
+    /// requiring multipart are absent.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error on a hard transport or control-plane failure.
+    async fn create_object_uploads(
+        &self,
+        uploads: &[(String, u64)],
+    ) -> Result<std::collections::HashMap<String, ObjectUploadAdmission>>;
+
+    /// Registers (writes + indexes) a batch of narinfos in one round-trip.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if narinfo registration fails.
+    async fn register_narinfos(&self, narinfos: &[UploadedNarinfo]) -> Result<()>;
+
+    /// Whether this Hub backend supports the multipart upload protocol
+    /// (initiate -> upload-part -> complete) for large objects.
+    fn supports_multipart(&self) -> bool;
 
     /// Returns the stable destination identity used for durable multipart journals.
     ///
@@ -464,72 +444,57 @@ pub trait CacheBackend: Send + Sync {
     }
 
     /// Overrides the private checkpoint root for a configured multipart destination.
-    ///
-    /// The default follows the user's cache directory. Callers may select a
-    /// private persistent directory when their runtime has no home directory.
     fn multipart_resume_directory(&self) -> Option<std::path::PathBuf> {
         None
     }
 
-    /// Begin a multipart upload of the NAR at `nar_path` (e.g.
-    /// `nar/<file>.nar.zst`), returning the backend's opaque `upload_id` and the
+    /// Begins a multipart upload of the object at `nar_path` (e.g.
+    /// `nar/<file>.nar.zst`), returning the backend's opaque `upload_id` and
     /// suggested part size in bytes.
     ///
     /// # Errors
     ///
-    /// Returns an error when the backend does not support multipart or the
-    /// request fails. The default always errors.
+    /// Returns an error if multipart initiation fails.
     async fn initiate_multipart(
         &self,
-        _nar_path: &str,
-        _size: u64,
-        _sha256: Option<&str>,
-    ) -> Result<(String, u64)> {
-        anyhow::bail!("multipart upload not supported by this backend")
-    }
+        nar_path: &str,
+        size: u64,
+        sha256: Option<&str>,
+    ) -> Result<(String, u64)>;
 
-    /// Upload one part (`part_number`, 1-based) of the in-progress upload
+    /// Uploads one part (`part_number`, 1-based) of the in-progress upload
     /// `upload_id`, returning the part's `(part_number, etag)`.
     ///
     /// # Errors
     ///
-    /// Returns an error when the backend does not support multipart or the
-    /// part upload fails.
+    /// Returns an error if the part upload fails or the session has expired.
     async fn upload_part(
         &self,
-        _nar_path: &str,
-        _upload_id: &str,
-        _part_number: u32,
-        _data: &[u8],
-    ) -> Result<(u32, String)> {
-        anyhow::bail!("multipart upload not supported by this backend")
-    }
+        nar_path: &str,
+        upload_id: &str,
+        part_number: u32,
+        data: &[u8],
+    ) -> Result<(u32, String)>;
 
-    /// Complete the multipart upload `upload_id`, assembling the ordered
-    /// `(part_number, etag)` parts into the final NAR.
+    /// Completes the multipart upload `upload_id`, assembling the ordered
+    /// `(part_number, etag)` parts into the final object.
     ///
     /// # Errors
     ///
-    /// Returns an error when the backend does not support multipart or the
-    /// completion fails.
+    /// Returns an error if completion fails or the session has expired.
     async fn complete_multipart(
         &self,
-        _nar_path: &str,
-        _upload_id: &str,
-        _parts: &[(u32, String)],
-    ) -> Result<()> {
-        anyhow::bail!("multipart upload not supported by this backend")
-    }
+        nar_path: &str,
+        upload_id: &str,
+        parts: &[(u32, String)],
+    ) -> Result<()>;
 
-    /// Abort an in-progress multipart upload after any failed part or complete.
+    /// Aborts an in-progress multipart upload after a failure.
     ///
     /// # Errors
     ///
-    /// Returns an error when the backend does not support multipart or cannot
-    /// confirm the best-effort cleanup request. The default always errors.
-    async fn abort_multipart(&self, _nar_path: &str, _upload_id: &str) -> Result<()> {
-        anyhow::bail!("multipart upload not supported by this backend")
-    }
+    /// Returns an error if the abort request cannot be confirmed.
+    async fn abort_multipart(&self, nar_path: &str, upload_id: &str) -> Result<()>;
 }
 
 /// `Cache-Control` for content-addressed payloads that never change in
@@ -550,6 +515,63 @@ pub const IMMUTABLE_CACHE_CONTROL: &str = "public, max-age=31536000, s-maxage=31
 /// long a stale copy may be served — the freshness contract a CDN origin must
 /// honor for a release to become visible promptly.
 pub const MUTABLE_CACHE_CONTROL: &str = "public, max-age=60, s-maxage=60, must-revalidate";
+
+/// Streaming SHA-256 [`aos_transfer::TransferSink`] that hashes chunks
+/// incrementally in memory without spilling downloaded objects to `/tmp`.
+pub(crate) struct StreamingSha256Sink {
+    state: std::sync::Mutex<(sha2::Sha256, u64)>,
+}
+
+impl StreamingSha256Sink {
+    /// Creates an empty streaming SHA-256 sink.
+    pub(crate) fn new() -> Self {
+        Self {
+            state: std::sync::Mutex::new((<sha2::Sha256 as sha2::Digest>::new(), 0)),
+        }
+    }
+
+    /// Consumes the accumulated state and returns the verified byte count and
+    /// lowercase hexadecimal SHA-256 digest.
+    pub(crate) fn finish(&self) -> Result<StaticFileIdentity> {
+        use sha2::Digest as _;
+        let guard = self
+            .state
+            .lock()
+            .map_err(|_| anyhow::anyhow!("streaming SHA-256 sink lock poisoned"))?;
+        Ok(StaticFileIdentity {
+            byte_size: guard.1,
+            sha256: hex::encode(guard.0.clone().finalize()),
+        })
+    }
+}
+
+impl aos_transfer::TransferSink for StreamingSha256Sink {
+    fn position(&self) -> Result<u64> {
+        let guard = self
+            .state
+            .lock()
+            .map_err(|_| anyhow::anyhow!("streaming SHA-256 sink lock poisoned"))?;
+        Ok(guard.1)
+    }
+
+    fn write(&self, bytes: &[u8]) -> Result<()> {
+        use sha2::Digest as _;
+        let mut guard = self
+            .state
+            .lock()
+            .map_err(|_| anyhow::anyhow!("streaming SHA-256 sink lock poisoned"))?;
+        guard.1 = guard
+            .1
+            .checked_add(bytes.len() as u64)
+            .ok_or_else(|| anyhow::anyhow!("streaming SHA-256 byte count overflow"))?;
+        guard.0.update(bytes);
+        Ok(())
+    }
+
+    fn flush(&self) -> Result<()> {
+        Ok(())
+    }
+}
 
 /// Appends optional `Content-Type` / `Cache-Control` headers to a static
 /// file upload request. Shared by all backends' `put_static_file`.
@@ -588,7 +610,6 @@ pub(crate) fn add_static_metadata_headers(
 /// All fields are optional; which subset is consulted depends on the URL
 /// scheme of the cache (see [`from_url`]).
 #[derive(Debug, Clone, Default)]
-#[allow(dead_code)]
 pub struct AuthOptions {
     /// Explicit provider network policy and durable retry custody for Hub uploads.
     #[cfg(unix)]

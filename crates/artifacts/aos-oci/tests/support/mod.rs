@@ -1,11 +1,10 @@
 //! Shared deterministic OCI fixture construction for integration tests.
 
-#![allow(dead_code)]
+#![allow(dead_code, clippy::expect_used)]
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::Write as _;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use aos_oci_types::{
     to_canonical_json, Annotations, ContainerNixProvenance, ContainerOciRelease,
@@ -15,8 +14,6 @@ use aos_oci_types::{
     Platform, RootFs, RootFsType, Sha256Digest, CONTAINER_RELEASE_SCHEMA_VERSION,
     CONTAINER_SIGNATURE_INPUT_MEDIA_TYPE, CONTAINER_SIGNATURE_INPUT_SCHEMA,
 };
-use flate2::write::GzEncoder;
-use flate2::Compression;
 use tempfile::TempDir;
 
 pub struct Fixture {
@@ -32,16 +29,25 @@ impl Fixture {
     pub fn root(&self) -> &Path {
         self.temporary.path()
     }
+
+    pub fn layer_path(&self) -> PathBuf {
+        self.root()
+            .join("blobs/sha256")
+            .join(self.layer_descriptor.digest.encoded())
+    }
+
+    pub fn corrupt_layer(&self) {
+        let path = self.layer_path();
+        let mut bytes = fs::read(&path).expect("fixture layer bytes");
+        bytes[0] ^= 0xff;
+        fs::write(&path, bytes).expect("corrupt fixture layer");
+    }
 }
 
 pub fn fixture() -> Fixture {
     let layer_tar = layer_tar();
     let diff_id = Sha256Digest::digest(&layer_tar);
-    let mut encoder = GzEncoder::new(Vec::new(), Compression::new(6));
-    encoder
-        .write_all(&layer_tar)
-        .expect("compress fixture layer");
-    let layer = encoder.finish().expect("finish fixture gzip");
+    let layer = gzip_stored(&layer_tar);
     let layer_descriptor = descriptor(MediaType::OciLayerGzip, &layer, None);
 
     let config = ImageConfig {
@@ -492,4 +498,41 @@ fn layer_tar() -> Vec<u8> {
         builder.finish().expect("fixture tar");
     }
     bytes
+}
+
+/// Encodes `payload` as a deterministic RFC 1952 gzip stream using stored DEFLATE blocks.
+///
+/// Using pure stored blocks keeps this shared fixture module free of external compression
+/// crate dependencies when included by downstream integration tests.
+fn gzip_stored(payload: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(payload.len() + 32);
+    out.extend_from_slice(&[0x1f, 0x8b, 0x08, 0x00, 0, 0, 0, 0, 0x00, 0xff]);
+    let chunks: Vec<&[u8]> = if payload.is_empty() {
+        vec![&[]]
+    } else {
+        payload.chunks(u16::MAX as usize).collect()
+    };
+    for (index, chunk) in chunks.iter().enumerate() {
+        let is_final = u8::from(index + 1 == chunks.len());
+        let len = u16::try_from(chunk.len()).expect("stored deflate block length fits u16");
+        out.push(is_final);
+        out.extend_from_slice(&len.to_le_bytes());
+        out.extend_from_slice(&(!len).to_le_bytes());
+        out.extend_from_slice(chunk);
+    }
+    out.extend_from_slice(&crc32_ieee(payload).to_le_bytes());
+    out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+    out
+}
+
+fn crc32_ieee(bytes: &[u8]) -> u32 {
+    let mut crc = 0xffff_ffff_u32;
+    for &byte in bytes {
+        crc ^= u32::from(byte);
+        for _ in 0..8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xedb8_8320 & mask);
+        }
+    }
+    !crc
 }

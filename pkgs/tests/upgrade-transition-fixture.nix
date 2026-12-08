@@ -1,5 +1,6 @@
 ##! Test-only service used to exercise system generation reconciliation.
 {
+  lib,
   service-management,
   nftables,
   aos-kernel-tunable-provider,
@@ -8,23 +9,7 @@
   coreutils,
 }:
 mkDerivation {
-  platformSupport = {
-    build = [
-      {
-        abi = ["gnu"];
-        os = ["linux"];
-      }
-    ];
-    host = [
-      {
-        abi = ["gnu"];
-        cpu = ["x86_64" "aarch64"];
-        os = ["linux"];
-      }
-    ];
-    target = [];
-    role = "build-input";
-  };
+  platformSupport = lib.packagePlatform.presets.linuxBuildInput;
   pname = "upgrade-transition-fixture";
   version = "0";
   src = null;

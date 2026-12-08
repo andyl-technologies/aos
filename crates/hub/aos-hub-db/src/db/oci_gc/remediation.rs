@@ -331,6 +331,15 @@ impl Database {
                     vals![registry_id, now],
                 )
                 .unchecked(),
+                // Lock and bump oci_registry_state first so concurrent OCI
+                // writers serialize on the same row before quiescence checks.
+                Statement::new(
+                    "UPDATE oci_registry_state
+                     SET mutation_epoch = mutation_epoch + 1, updated_at = ?2
+                     WHERE registry_id = ?1",
+                    vals![registry_id, now],
+                )
+                .expecting(1),
                 Statement::new(
                     "DELETE FROM oci_registry_purge_fences
                      WHERE registry_id = ?1 AND state = 'aborted'",
@@ -445,15 +454,33 @@ impl Database {
             bail!("OCI registry purge abort identity is invalid");
         }
         self.backend
-            .checked_batch(&[Statement::new(
-                "UPDATE oci_registry_purge_fences
-                 SET state = 'aborted', aborted_at = ?4,
-                     resource_version = resource_version + 1
-                 WHERE registry_id = ?1 AND actor_id = ?2
-                   AND state = 'collecting' AND resource_version = ?3",
-                vals![registry_id, actor_id, expected_resource_version, now],
-            )
-            .expecting(1)])
+            .checked_batch(&[
+                Statement::new(
+                    "INSERT INTO oci_registry_state
+                       (registry_id, mutation_epoch, charged_bytes,
+                        charged_objects, updated_at)
+                     SELECT id, 0, 0, 0, ?2 FROM registries
+                     WHERE id = ?1
+                     ON CONFLICT(registry_id) DO NOTHING",
+                    vals![registry_id, now],
+                )
+                .unchecked(),
+                Statement::new(
+                    "UPDATE oci_registry_state SET updated_at = ?2
+                     WHERE registry_id = ?1",
+                    vals![registry_id, now],
+                )
+                .expecting(1),
+                Statement::new(
+                    "UPDATE oci_registry_purge_fences
+                     SET state = 'aborted', aborted_at = ?4,
+                         resource_version = resource_version + 1
+                     WHERE registry_id = ?1 AND actor_id = ?2
+                       AND state = 'collecting' AND resource_version = ?3",
+                    vals![registry_id, actor_id, expected_resource_version, now],
+                )
+                .expecting(1),
+            ])
             .await?;
         self.oci_registry_purge_fence(registry_id)
             .await?

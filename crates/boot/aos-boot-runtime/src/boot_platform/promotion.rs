@@ -1,0 +1,232 @@
+//! Promotion of staged candidate and recovery payloads onto the ESP.
+
+use std::fs::{self, OpenOptions};
+use std::io::Read as _;
+use std::os::unix::fs::OpenOptionsExt as _;
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result, ensure};
+use aos_core::Sha256Digest;
+
+use crate::image_profile::{BOOT_ROOT, IMAGE_PROFILE, PayloadSource, validate_measurement_sidecars};
+use crate::recovery::{RecoveryEntry, RecoveryPayload};
+
+use super::storage::remove_regular_payload;
+use super::{
+    ImageIdentity, InstalledBootEntry, generation_for, image_state, safe_entry_path, stable_entry,
+    write_atomic,
+};
+
+pub(super) fn checked_staged_bytes(evidence: &InstalledBootEntry, source: &Path) -> Result<Vec<u8>> {
+    ensure!(
+        fs::symlink_metadata(source)?.is_file(),
+        "staged UKI is not regular"
+    );
+    let size = evidence.uki_byte_size.context("staged UKI size missing")?;
+    ensure!(
+        size > 0 && size <= 512 * 1024 * 1024,
+        "staged UKI exceeds its byte bound"
+    );
+    let mut source_file = OpenOptions::new()
+        .read(true)
+        .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
+        .open(source)?;
+    let mut bytes = Vec::new();
+    std::io::Read::by_ref(&mut source_file)
+        .take(size + 1)
+        .read_to_end(&mut bytes)?;
+    ensure!(
+        bytes.len() as u64 == evidence.uki_byte_size.context("staged UKI size missing")?,
+        "staged UKI size changed"
+    );
+    let digest = evidence
+        .uki_sha256
+        .as_deref()
+        .context("staged UKI digest missing")?;
+    ensure!(
+        Sha256Digest::of_bytes(&bytes).to_string()
+            == if digest.starts_with("sha256:") {
+                digest.to_owned()
+            } else {
+                format!("sha256:{digest}")
+            },
+        "staged UKI digest changed"
+    );
+    Ok(bytes)
+}
+
+pub(super) fn promote_candidate(identity: &ImageIdentity, reset_count: bool) -> Result<()> {
+    let state = image_state()?;
+    let evidence = &generation_for(&state, identity)?
+        .boot_provider_state
+        .evidence;
+    promote_staged_payload(
+        evidence,
+        Path::new(BOOT_ROOT),
+        Path::new(IMAGE_PROFILE),
+        reset_count,
+    )
+}
+
+pub(super) fn promote_staged_payload(
+    evidence: &InstalledBootEntry,
+    boot: &Path,
+    profile: &Path,
+    reset_count: bool,
+) -> Result<()> {
+    let Some(source) = &evidence.uki_source_path else {
+        return Ok(());
+    };
+    let source = PayloadSource::parse(source)?;
+    let PayloadSource::Staged(relative) = &source else {
+        return Ok(());
+    };
+    // Authenticate any declared recovery pair before altering a normal entry.
+    let recovery_payload = evidence
+        .recovery
+        .as_ref()
+        .map(|recovery| -> Result<_> {
+            recovery
+                .validate_identity(evidence.slot.as_deref().context("candidate slot missing")?)?;
+            Ok((recovery, recovery.checked_payload(profile, relative)?))
+        })
+        .transpose()?;
+    let source = source.resolve(boot, profile);
+    let bytes = checked_staged_bytes(evidence, &source)?;
+    let destination = boot.join(safe_entry_path(&evidence.installed_entry)?);
+    checked_destination_parent(boot, &destination)?;
+    let mut sidecars = Vec::new();
+    for suffix in [".measurement", ".measurement.sig"] {
+        let sidecar = PathBuf::from(format!("{}{suffix}", source.display()));
+        let metadata = match fs::symlink_metadata(&sidecar) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error.into()),
+        };
+        ensure!(
+            metadata.is_file(),
+            "staged measurement sidecar is not regular"
+        );
+        sidecars.push((suffix, fs::read(sidecar)?));
+    }
+    validate_measurement_sidecars(
+        &source,
+        sidecars.iter().any(|(suffix, _)| *suffix == ".measurement"),
+        sidecars
+            .iter()
+            .any(|(suffix, _)| *suffix == ".measurement.sig"),
+    )?;
+
+    // Recovery is independently durable even when replay finds consumed tries.
+    if let Some((recovery, payload)) = &recovery_payload {
+        publish_recovery_payload(boot, recovery, payload)?;
+    }
+    if !prepare_counted_payload(
+        destination
+            .parent()
+            .context("candidate destination has no parent")?,
+        destination
+            .file_name()
+            .and_then(|name| name.to_str())
+            .context("candidate name is not UTF-8")?,
+        &bytes,
+        reset_count,
+    )? {
+        return Ok(());
+    }
+    for (suffix, bytes) in sidecars {
+        write_atomic(
+            &PathBuf::from(format!("{}{suffix}", destination.display())),
+            &bytes,
+        )?;
+    }
+    write_atomic(&destination, &bytes)
+}
+
+pub(super) fn checked_destination_parent(boot: &Path, destination: &Path) -> Result<()> {
+    let parent = destination
+        .parent()
+        .context("boot payload destination has no parent")?;
+    ensure!(
+        destination.starts_with(boot) && fs::canonicalize(parent)? == parent,
+        "boot payload destination traverses an alias"
+    );
+    match fs::symlink_metadata(destination) {
+        Ok(metadata) => ensure!(
+            metadata.is_file(),
+            "boot payload destination is not regular"
+        ),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+    Ok(())
+}
+
+pub(super) fn publish_recovery_payload(
+    boot: &Path,
+    evidence: &RecoveryEntry,
+    payload: &RecoveryPayload,
+) -> Result<()> {
+    let uki = boot.join(&evidence.uki_path);
+    let entry = boot.join(&evidence.entry_path);
+    checked_destination_parent(boot, &uki)?;
+    checked_destination_parent(boot, &entry)?;
+    write_atomic(&uki, &payload.uki)?;
+    ensure!(
+        fs::read(&uki)? == payload.uki,
+        "paired recovery UKI read-back differs"
+    );
+    write_atomic(&entry, &payload.entry)?;
+    ensure!(
+        fs::read(&entry)? == payload.entry,
+        "paired recovery entry read-back differs"
+    );
+    Ok(())
+}
+
+// Replaying the same preferred selection preserves systemd's consumed tries.
+// A newly admitted selection from another preferred entry may reset only the
+// exact authenticated payload, after removing its old counted variant.
+pub(super) fn prepare_counted_payload(
+    directory: &Path,
+    intended: &str,
+    bytes: &[u8],
+    reset: bool,
+) -> Result<bool> {
+    let stable = stable_entry(intended)?;
+    let stem = stable.strip_suffix(".efi").context("entry has no suffix")?;
+    let mut matches = Vec::new();
+    for entry in fs::read_dir(directory)? {
+        let entry = entry?;
+        let name = entry
+            .file_name()
+            .into_string()
+            .map_err(|_| anyhow::anyhow!("entry name is not UTF-8"))?;
+        if name.ends_with(".efi") && (name == stable || name.starts_with(&format!("{stem}+"))) {
+            ensure!(
+                stable_entry(&name)? == stable,
+                "counted entry name is malformed"
+            );
+            ensure!(
+                entry.file_type()?.is_file() && fs::read(entry.path())? == bytes,
+                "existing counted payload differs from authenticated candidate"
+            );
+            matches.push(entry.path());
+        }
+    }
+    ensure!(
+        matches.len() <= 1,
+        "candidate has ambiguous counted entries"
+    );
+    if !reset && !matches.is_empty() {
+        return Ok(false);
+    }
+    for path in matches {
+        remove_regular_payload(&path)?;
+        for suffix in [".measurement", ".measurement.sig"] {
+            remove_regular_payload(&PathBuf::from(format!("{}{suffix}", path.display())))?;
+        }
+    }
+    Ok(true)
+}
+

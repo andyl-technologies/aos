@@ -12,9 +12,13 @@ import math
 import re
 
 
-DIRECT_NATIVE_PHASES = frozenset(("admission", "authorize", "commit", "abort-report"))
+DIRECT_NATIVE_PHASES = frozenset((
+    "admission", "authorize", "commit", "abort-report",
+    "inline-authorize", "inline-commit",
+))
 LEGACY_UPLOAD_PHASES = frozenset(("preflight", "admit", "complete"))
 DIRECT_CONTROL_BODY_LIMIT = 256 * 1024
+DIRECT_INLINE_CONTROL_BODY_LIMIT = 4 * 1024 * 1024
 LEGACY_ORIGIN_REQUEST_LIMIT = 64 * 1024
 WORKER_CONTROL_REPLY_LIMIT = 8 * 1024 * 1024
 CLIENT_INVENTORY_REPLY_LIMIT = 64 * 1024 * 1024
@@ -81,7 +85,7 @@ def native_control_observations(text, body_root="/var/lib/hybrid-native-observat
             "response_body_bytes", "response_http_bytes",
         ):
             value = raw[field]
-            if field == "request_body_bytes" and value == "-":
+            if field == "request_body_bytes" and value in {"", "-"}:
                 observation[field] = None
                 continue
             if not isinstance(value, str) or not re.fullmatch(r"[0-9]{1,18}", value):
@@ -91,7 +95,7 @@ def native_control_observations(text, body_root="/var/lib/hybrid-native-observat
             raise ValueError("Native boundary status is invalid")
         for field in ("elapsed_seconds", "upstream_seconds"):
             value = raw[field]
-            if field == "upstream_seconds" and value == "-":
+            if field == "upstream_seconds" and value in {"", "-"}:
                 observation[field] = None
                 continue
             if not isinstance(value, str) or not re.fullmatch(r"[0-9]+(?:\.[0-9]+)?", value):
@@ -101,9 +105,9 @@ def native_control_observations(text, body_root="/var/lib/hybrid-native-observat
                 raise ValueError("Native boundary timing is not finite")
             observation[field] = number
         upstream = raw["upstream_status"]
-        if upstream != "-" and not re.fullmatch(r"[1-5][0-9]{2}", upstream):
+        if upstream not in {"", "-"} and not re.fullmatch(r"[1-5][0-9]{2}", upstream):
             raise ValueError("Native boundary observation contains multiple upstream attempts")
-        observation["upstream_status"] = None if upstream == "-" else int(upstream)
+        observation["upstream_status"] = None if upstream in {"", "-"} else int(upstream)
         body = observation["request_body_bytes"]
         if body is not None and body > observation["request_http_bytes"]:
             raise ValueError("Native body exceeds its observed HTTP request")
@@ -126,6 +130,14 @@ def native_control_class(actual):
     if actual["procedure"] in DOCUMENTATION_CONTENT_PROCEDURES:
         return "documentation_semantic_control"
     return "legacy_control"
+
+
+def direct_control_body_limit(actual):
+    """Return the closed byte limit for one Direct logical control."""
+    if (actual["phase"] in {"inline-authorize", "inline-commit"}
+            or actual["procedure"] == "/aos.hub.v1.DirectUploadService/PublishInlineBatch"):
+        return DIRECT_INLINE_CONTROL_BODY_LIMIT
+    return DIRECT_CONTROL_BODY_LIMIT
 
 
 def summarize_native_control_bytes(observations, object_count):
@@ -161,12 +173,14 @@ def summarize_native_control_bytes(observations, object_count):
     inventory = [actual for actual in observations if native_control_class(actual) == "publication_inventory_control"]
     documentation = [actual for actual in observations if native_control_class(actual) == "documentation_semantic_control"]
     legacy = [actual for actual in observations if native_control_class(actual) == "legacy_control"]
-    known_direct = [actual["request_body_bytes"] for actual in direct if actual["request_body_bytes"] is not None]
     unknown_direct = sum(actual["request_body_bytes"] is None for actual in direct)
     direct_bounded = (
         bool(direct) and not unknown_direct
-        and max(known_direct) <= DIRECT_CONTROL_BODY_LIMIT
-        and max(actual["response_body_bytes"] for actual in direct) <= DIRECT_CONTROL_BODY_LIMIT
+        and all(
+            actual["request_body_bytes"] <= direct_control_body_limit(actual)
+            and actual["response_body_bytes"] <= direct_control_body_limit(actual)
+            for actual in direct
+        )
     )
     legacy_known = [actual["request_body_bytes"] for actual in legacy if actual["request_body_bytes"] is not None]
     legacy_bounded = (
@@ -188,6 +202,7 @@ def summarize_native_control_bytes(observations, object_count):
         "response_http_bytes": response_http,
         "control_http_bytes_per_original_object": (request_http + response_http) / object_count,
         "direct_body_limit_bytes": DIRECT_CONTROL_BODY_LIMIT,
+        "direct_inline_body_limit_bytes": DIRECT_INLINE_CONTROL_BODY_LIMIT,
         "direct_body_limit_passed": direct_bounded,
         "direct_unknown_request_body_lengths": unknown_direct,
         "publication_inventory_request_body_limit_bytes": DIRECT_CONTROL_BODY_LIMIT,

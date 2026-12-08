@@ -19,7 +19,7 @@
     if fleetStoreBuildDeps == null
     then false
     else hasInfix " buildPackages.grep " (" " + builtins.head fleetStoreBuildDeps + " ");
-  rootDefault = builtins.readFile ../../default.nix;
+  rootDefault = builtins.readFile ./_fleet-checks.nix;
   defaultChecks = builtins.readFile ./default.nix;
   gateCiWiring = builtins.readFile ./phase7-crucible-gate-ci-wiring.nix;
 
@@ -122,20 +122,16 @@
         needle = ''pname = "crucible-fleet-store";'';
       }
       {
-        label = "Cargo package builder";
-        needle = "mkCargoPackage";
+        label = "Bazel package builder";
+        needle = "mkAosBazelPackage";
       }
       {
         label = "vendored Cargo dependencies";
         needle = "fetchCargoVendor";
       }
       {
-        label = "crucible-cas binary build";
-        needle = ''cargoFlags = "-p crucible-store --bin crucible-fleet-store";'';
-      }
-      {
-        label = "crucible-cas package tests";
-        needle = ''cargoTestFlags = "-p crucible-store";'';
+        label = "crucible-cas Bazel package";
+        needle = ''packageLabel = "//crates/crucible/crucible-store:package";'';
       }
       {
         label = "source build marker";

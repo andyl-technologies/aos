@@ -12,59 +12,32 @@
   buildBash = buildPackages.bash;
 in
   mkDerivation {
-    platformSupport = {
-      build = [{abi = ["gnu"]; os = ["linux"];}];
-      host = [{abi = ["gnu"]; cpu = ["x86_64" "aarch64"]; os = ["linux"];} {abi = ["darwin"]; cpu = ["x86_64" "aarch64"]; os = ["darwin"];}];
-      target = [{abi = ["gnu"]; cpu = ["x86_64" "aarch64"]; os = ["linux"];} {abi = ["darwin"]; cpu = ["x86_64" "aarch64"]; os = ["darwin"];}];
-      role = "public-package";
-    };
+    platformSupport = lib.packagePlatform.presets.linuxAndDarwinToolchain;
     pname = "ant";
-    smokeTest = lib.qualification.commandProbe {
-      "primary" = {
-        "artifacts" = [
-          {
-            "path" = "result.txt";
-            "text" = "ant result\n";
-          }
-        ];
-        "expected" = "Ant runs the declared target and creates the exact artifact.";
-        "files" = {
+    smokeTest = lib.qualification.singleCommandProbe {
+      primary = {
+        input = "An Ant project whose default target writes a fixed result file.";
+        operation = "Execute the project with the packaged Ant launcher.";
+        expected = "Ant runs the declared target and creates the exact artifact.";
+        argv = ["@out@/bin/ant" "-f" "build.xml" "qualify"];
+        files = {
           "build.xml" = "<project name=\"qualification\" default=\"qualify\">\n  <target name=\"qualify\">\n    <echo file=\"result.txt\" message=\"ant result&#10;\"/>\n  </target>\n</project>\n";
         };
-        "input" = "An Ant project whose default target writes a fixed result file.";
-        "operation" = "Execute the project with the packaged Ant launcher.";
-        "steps" = [
+        artifacts = [
           {
-            "argv" = [
-              "@out@/bin/ant"
-              "-f"
-              "build.xml"
-              "qualify"
-            ];
-            "exit_code" = 0;
+            path = "result.txt";
+            text = "ant result\n";
           }
         ];
       };
-      "badInput" = {
-        "artifacts" = [];
-        "expected" = "Ant rejects the build file with status 1.";
-        "files" = {
+      badInput = {
+        input = "An Ant project containing a task name that is not defined.";
+        operation = "Execute the target containing the unknown task.";
+        expected = "Ant rejects the build file with status 1.";
+        argv = ["@out@/bin/ant" "-f" "build.xml" "broken"];
+        files = {
           "build.xml" = "<project name=\"qualification\" default=\"broken\">\n  <target name=\"broken\">\n    <aos-unknown-task/>\n  </target>\n</project>\n";
         };
-        "input" = "An Ant project containing a task name that is not defined.";
-        "operation" = "Execute the target containing the unknown task.";
-        "steps" = [
-          {
-            "argv" = [
-              "@out@/bin/ant"
-              "-f"
-              "build.xml"
-              "broken"
-            ];
-            "exit_code" = 1;
-            "observes_rejection" = true;
-          }
-        ];
       };
     };
 

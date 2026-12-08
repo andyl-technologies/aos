@@ -27,7 +27,8 @@
         [../../pkgs/system/_aos-host-policy/baseline/boot-policy.nix {aos.boot.stage = stage;}]
         ++ (machine bootMode).aos.activation.stages.${stage}.configuration
         ++ authored;
-    }).config;
+    })
+    .config;
   kernelInitrd = evaluate "initrd" "kernel" [];
   kernelHost = evaluate "host" "kernel" [];
   imageInitrd = evaluate "initrd" "image" [];

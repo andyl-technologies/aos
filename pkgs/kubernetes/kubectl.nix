@@ -5,68 +5,42 @@
   kubeSource,
 }:
 mkGoPackage {
-  platformSupport = {
-    build = [{abi = ["gnu"]; os = ["linux"];}];
-    host = [{abi = ["gnu"]; cpu = ["x86_64" "aarch64"]; os = ["linux"];} {abi = ["darwin"]; cpu = ["x86_64" "aarch64"]; os = ["darwin"];}];
-    target = [{abi = ["gnu"]; cpu = ["x86_64" "aarch64"]; os = ["linux"];} {abi = ["darwin"]; cpu = ["x86_64" "aarch64"]; os = ["darwin"];}];
-    role = "public-package";
-  };
+  platformSupport = lib.packagePlatform.presets.linuxAndDarwinToolchain;
   pname = "kubectl";
-  smokeTest = lib.qualification.commandProbe {
-    "primary" = {
-      "artifacts" = [];
-      "expected" = "Kubectl prints the created ConfigMap resource name without contacting a cluster.";
-      "files" = {};
-      "input" = "A ConfigMap named qualification with the literal answer=42.";
-      "operation" = "Construct the object locally through kubectl's client-side dry run.";
-      "steps" = [
-        {
-          "argv" = [
-            "@out@/bin/kubectl"
-            "create"
-            "configmap"
-            "qualification"
-            "--from-literal=answer=42"
-            "--dry-run=client"
-            "-o"
-            "name"
-          ];
-          "exit_code" = 0;
-          "stderr" = {
-            "exact" = "";
-          };
-          "stdout" = {
-            "exact" = "configmap/qualification\n";
-          };
-        }
+  smokeTest = lib.qualification.singleCommandProbe {
+    primary = {
+      input = "A ConfigMap named qualification with the literal answer=42.";
+      operation = "Construct the object locally through kubectl's client-side dry run.";
+      expected = "Kubectl prints the created ConfigMap resource name without contacting a cluster.";
+      argv = [
+        "@out@/bin/kubectl"
+        "create"
+        "configmap"
+        "qualification"
+        "--from-literal=answer=42"
+        "--dry-run=client"
+        "-o"
+        "name"
       ];
+      stdout = "configmap/qualification\n";
+      stderr = "";
     };
-    "badInput" = {
-      "artifacts" = [];
-      "expected" = "Kubectl rejects the duplicate data key with status 1.";
-      "files" = {};
-      "input" = "Two literal values with the same ConfigMap key.";
-      "operation" = "Construct the conflicting object through kubectl's client-side dry run.";
-      "steps" = [
-        {
-          "argv" = [
-            "@out@/bin/kubectl"
-            "create"
-            "configmap"
-            "qualification"
-            "--from-literal=answer=42"
-            "--from-literal=answer=43"
-            "--dry-run=client"
-            "-o"
-            "name"
-          ];
-          "exit_code" = 1;
-          "observes_rejection" = true;
-          "stdout" = {
-            "exact" = "";
-          };
-        }
+    badInput = {
+      input = "Two literal values with the same ConfigMap key.";
+      operation = "Construct the conflicting object through kubectl's client-side dry run.";
+      expected = "Kubectl rejects the duplicate data key with status 1.";
+      argv = [
+        "@out@/bin/kubectl"
+        "create"
+        "configmap"
+        "qualification"
+        "--from-literal=answer=42"
+        "--from-literal=answer=43"
+        "--dry-run=client"
+        "-o"
+        "name"
       ];
+      stdout = "";
     };
   };
 

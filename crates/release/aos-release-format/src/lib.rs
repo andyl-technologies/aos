@@ -49,11 +49,11 @@
 
 #![forbid(unsafe_code)]
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 extern crate self as aos_release_format;
 
-#[cfg(test)]
-mod test_support;
+#[cfg(any(test, feature = "test-support"))]
+pub mod test_support;
 
 #[cfg(test)]
 mod assurance_tests;
@@ -64,9 +64,8 @@ mod native_adapter_matrix_tests;
 pub mod artifact;
 pub mod artifact_profile;
 pub mod build;
-pub mod canonical;
-pub mod digest;
-pub mod evidence;
+pub use aos_core::{digest, json as canonical};
+mod crypto;
 pub mod fitness;
 pub mod inventory;
 pub mod manifest;
@@ -77,6 +76,8 @@ pub mod profile_override;
 pub mod qualification;
 pub mod qualification_admission;
 pub mod qualification_document;
+pub mod qualification_io;
+pub use qualification_io as evidence;
 pub mod receipt;
 pub mod record;
 pub mod registry;
@@ -85,6 +86,7 @@ pub mod sbom;
 pub mod signing;
 pub mod state;
 pub mod tuf;
+mod validation;
 pub mod verify;
 
 pub use digest::Sha256Digest;

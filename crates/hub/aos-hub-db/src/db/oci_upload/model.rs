@@ -181,6 +181,25 @@ pub struct ClaimOciUpload {
     pub lease_expires_at: i64,
 }
 
+/// Parameters for renewing an active OCI upload completion claim.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RenewOciUploadCompletionLease {
+    /// Upload id.
+    pub upload_id: String,
+    /// Required writer owner.
+    pub writer_id: String,
+    /// Required token owner.
+    pub token_id: String,
+    /// Expected current upload version acting as the completion claim fence.
+    pub expected_resource_version: i64,
+    /// Frozen final digest being materialized.
+    pub digest: Sha256Digest,
+    /// Positive current Unix time.
+    pub now: i64,
+    /// Proposed new durable completion lease expiry.
+    pub lease_expires_at: i64,
+}
+
 /// One terminal upload whose immutable staging objects require reconciliation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OciUploadCleanupRecord {

@@ -55,10 +55,14 @@ pub mod drain;
 pub mod evict;
 pub mod gc;
 pub mod narinfo;
+pub mod ops;
 pub mod pack;
 pub mod routes;
 pub mod services;
-pub mod sign;
+/// Re-exports [`aos_nar::cache::NarInfoSigner`] for server narinfo signing.
+pub mod sign {
+    pub use aos_nar::cache::NarInfoSigner;
+}
 pub mod store;
 pub mod tls;
 pub mod tokens;

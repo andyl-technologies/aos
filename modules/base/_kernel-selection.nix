@@ -134,7 +134,8 @@ in {
     selected = let
       root = config.aos.kernel.packageRoot;
       name = root.pname;
-      selected = config.aos.kernel.available.${name}
+      selected =
+        config.aos.kernel.available.${name}
         or (throw "selected kernel package '${name}' has no native artifact module");
     in
       if builtins.toString selected.package != builtins.toString root

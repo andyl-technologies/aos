@@ -190,6 +190,8 @@ fn capabilities() -> DirectUploadCapabilities {
         maximum_control_bytes: MAX_DIRECT_CONTROL_BYTES as u32,
         maximum_batch_items: 64,
         maximum_batch_parts: 64,
+        maximum_inline_items: 0,
+        maximum_inline_object_bytes: WireInteger::new(0),
         maximum_object_bytes: WireInteger::new(MAX_DIRECT_OBJECT_BYTES),
         minimum_object_bytes: WireInteger::new(0),
         minimum_part_bytes: WireInteger::new(MIN_DIRECT_PART_BYTES),

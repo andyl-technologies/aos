@@ -321,20 +321,12 @@ pub(crate) fn admission(
             client_operation_id: journal::digest(&(&original.run_id, &object.object_id))?,
             target: DirectUploadTarget::CacheObject {
                 cache_id: "isolated-qualification".into(),
-                path: format!(
-                    "{}.{}",
-                    object.object_id,
-                    if object.metadata { "narinfo" } else { "nar" }
-                ),
+                path: object.cache_path(),
             },
             expected_sha256: object.expected_sha256.clone(),
             byte_size: object.byte_size,
             part_size: object.part_size,
-            dependency_phase: if object.metadata {
-                DirectDependencyPhase::LeafMetadata
-            } else {
-                DirectDependencyPhase::Content
-            },
+            dependency_phase: object.dependency_phase(),
             transfer_mode: DirectTransferMode::DirectRequired,
         },
         logical_fingerprint: String::new(),

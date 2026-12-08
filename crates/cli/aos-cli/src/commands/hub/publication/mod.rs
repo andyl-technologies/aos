@@ -9,8 +9,8 @@ use aos_cli_ui::output::Printer;
 use aos_hub_client::{hub_rpc as HubTopologyMethod, hub_types};
 use aos_registry_authoring::registry::hub_publication::{
     self, PublicationAccess, begin_registry_publication_chunked,
+    inventory::publication_manifest_request,
 };
-use inventory::publication_manifest_request;
 
 mod direct_upload;
 
@@ -146,7 +146,6 @@ pub(crate) async fn upload_registry_publication(
     )
     .await
 }
-
 /// Delegates exact publication transfer to the shared registry adapter.
 ///
 /// # Errors

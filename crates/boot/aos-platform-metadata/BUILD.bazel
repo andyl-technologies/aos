@@ -1,0 +1,89 @@
+load("@rules_rust//rust:defs.bzl", "rust_test")
+load("//tools/bazel/rules:compile.bzl", "rust_binary", "rust_library")
+load("//tools/bazel/rules:package.bzl", "aos_package")
+load("//tools/bazel/rules:rust_package.bzl", "aos_rust_package")
+
+package(default_visibility = ["//visibility:public"])
+
+PACKAGE = aos_rust_package(
+    name = "aos-platform-metadata",
+    version = "0.1.0",
+    license_expression = "Apache-2.0",
+    license_domain = "apache-host",
+    description = "Platform facts acquisition, configuration authorization, and first-boot network values",
+)
+
+rust_library(
+    name = "aos_platform_metadata",
+    crate_name = "aos_platform_metadata",
+    srcs = glob(
+        ["src/**/*.rs"],
+        exclude = ["src/bin/**"],
+    ),
+    compile_data = glob(["tests/fixtures/**"]),
+    crate_root = "src/lib.rs",
+    package = PACKAGE,
+    proc_macro_deps = ["@aos_crates//:async-trait"],
+    deps = [
+        "//crates/activation/aos-activation:aos_activation",
+        "//crates/boot/aos-storage-layout:aos_storage_layout",
+        "//crates/core/aos-core:aos_core",
+        "//crates/core/aos-sshsig:aos_sshsig",
+        "//crates/modules/aos-module-format:aos_module_format",
+        "//crates/nix/aos-nix:aos_nix",
+        "//crates/transfer/aos-transfer:aos_transfer_base",
+        "@aos_crates//:anyhow",
+        "@aos_crates//:base64",
+        "@aos_crates//:hex",
+        "@aos_crates//:rustix",
+        "@aos_crates//:serde",
+        "@aos_crates//:serde_json",
+        "@aos_crates//:sha2",
+        "@aos_crates//:tempfile",
+        "@aos_crates//:tokio",
+        "@aos_crates//:url",
+    ],
+)
+
+rust_binary(
+    name = "aos-metadata-acquisition-provider",
+    srcs = ["src/bin/aos-metadata-acquisition-provider.rs"],
+    crate_root = "src/bin/aos-metadata-acquisition-provider.rs",
+    package = PACKAGE,
+    deps = [
+        ":aos_platform_metadata",
+        "@aos_crates//:anyhow",
+        "@aos_crates//:tokio",
+    ],
+)
+
+rust_binary(
+    name = "aos-metadata-policy-provider",
+    srcs = ["src/bin/aos-metadata-policy-provider.rs"],
+    crate_root = "src/bin/aos-metadata-policy-provider.rs",
+    package = PACKAGE,
+    deps = [
+        ":aos_platform_metadata",
+        "@aos_crates//:anyhow",
+        "@aos_crates//:tokio",
+    ],
+)
+
+rust_test(
+    name = "aos_platform_metadata_test",
+    crate = ":aos_platform_metadata",
+    deps = ["@aos_crates//:ed25519-dalek"],
+)
+
+aos_package(
+    name = "package",
+    package = PACKAGE,
+    artifacts = {
+        ":aos-metadata-acquisition-provider": "bin/aos-metadata-acquisition-provider",
+        ":aos-metadata-policy-provider": "bin/aos-metadata-policy-provider",
+    },
+    executables = [
+        "bin/aos-metadata-acquisition-provider",
+        "bin/aos-metadata-policy-provider",
+    ],
+)

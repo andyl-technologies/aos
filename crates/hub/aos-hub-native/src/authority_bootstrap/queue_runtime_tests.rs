@@ -7,6 +7,9 @@ use aos_hub_native::authority_server::AuthorityServer;
 
 use super::*;
 
+#[path = "queue_runtime_acceptance.rs"]
+mod acceptance;
+
 const PROVIDER_MATERIAL: &[u8] = b"fixture-access:fixture-secret:fixture-region";
 
 struct ProviderResolver;
@@ -31,6 +34,25 @@ fn private_file(path: &Path, bytes: &[u8]) {
         .open(path)
         .unwrap();
     file.write_all(bytes).unwrap();
+}
+
+/// Answers the driver's acceptance request once, after it measured the facts.
+///
+/// The artifact is written beside its final name and renamed, so the driver
+/// never reads a partial file.
+fn answer_acceptance(root: &Path, key: &ed25519_dalek::SigningKey) {
+    let request = root.join("acceptance-request.json");
+    let accepted = root.join("acceptance.json");
+    if !request.exists() || accepted.exists() {
+        return;
+    }
+    let request: acceptance::AcceptanceRequest =
+        serde_json::from_slice(&std::fs::read(request).unwrap()).unwrap();
+    let now = u64::try_from(aos_hub_model::clock::now_unix_secs()).unwrap();
+    let artifact = acceptance::sign(&request, key, now);
+    let pending = root.join("acceptance.json.pending");
+    private_file(&pending, &serde_json::to_vec(&artifact).unwrap());
+    std::fs::rename(pending, accepted).unwrap();
 }
 
 #[tokio::test]
@@ -80,12 +102,16 @@ async fn actual_signed_uploads_drain_verification_queues() {
     let issuer_origin = format!("http://{}", listener.local_addr().unwrap());
     let server = tokio::spawn(async move { axum::serve(listener, issuer.router()).await.unwrap() });
 
+    // Only the inline pointer profile asks for an acceptance; the Worker
+    // trusts this per-run test key's public half and nothing else.
+    let acceptance_key = ed25519_dalek::SigningKey::from_bytes(&rand::random());
     private_file(
         &root.join("setup.json"),
         &serde_json::to_vec(&serde_json::json!({
             "bootstrap": bootstrap, "issuer": issuer_origin,
             "application": std::str::from_utf8(KEY).unwrap(),
             "renewal": "queue-renewal-key-at-least-thirty-two-bytes",
+            "acceptancePublicKey": hex::encode(acceptance_key.verifying_key().to_bytes()),
         }))
         .unwrap(),
     );
@@ -139,6 +165,7 @@ async fn actual_signed_uploads_drain_verification_queues() {
         if let Some(status) = child.try_wait().unwrap() {
             break status;
         }
+        answer_acceptance(&root, &acceptance_key);
         if tokio::time::Instant::now() >= deadline {
             child.kill().unwrap();
             child.wait().unwrap();

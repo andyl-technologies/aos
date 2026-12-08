@@ -167,7 +167,8 @@
         phases = [];
         smokeTest = openProbe;
       })
-      true)).success;
+      true))
+    .success;
   rejectsMissingOutput =
     !(builtins.tryEval (builtins.deepSeq
       (pkgs.mkDerivation {
@@ -176,8 +177,10 @@
         src = null;
         phases = [];
         smokeTest = commandProbe;
-      }).qualificationDocument
-      true)).success;
+      })
+      .qualificationDocument
+      true))
+    .success;
   # The removed `qualification` argument fails evaluation instead of being
   # passed through to the derivation environment.
   rejectsQualificationArgument =
@@ -188,7 +191,8 @@
         phases = [];
         qualification.packageProbe = probe;
       })
-      true)).success;
+      true))
+    .success;
 in
   assert !(package ? abilities);
   assert !(package ? contract);

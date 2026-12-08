@@ -27,6 +27,7 @@
 ##! is a baked store path); the aos test harness / CI runs
 ##! `$out/bin/aos-hub-e2e` on a real host, outside the sandbox.
 {
+  lib,
   mkDerivation,
   aos,
   aos-hub,
@@ -41,12 +42,7 @@
   iproute2,
 }:
 mkDerivation {
-  platformSupport = {
-    build = [{abi = ["gnu"]; os = ["linux"];}];
-    host = [{abi = ["gnu"]; cpu = ["x86_64" "aarch64"]; os = ["linux"];}];
-    target = [];
-    role = "build-input";
-  };
+  platformSupport = lib.packagePlatform.presets.linuxBuildInput;
   pname = "aos-hub-e2e";
   version = "0.1.0";
 

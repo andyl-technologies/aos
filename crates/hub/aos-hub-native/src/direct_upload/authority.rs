@@ -12,6 +12,7 @@ use std::{
 use anyhow::{ensure, Context as _, Result};
 use aos_hub_db::backend::CheckedStatement;
 use aos_hub_db::db::Database;
+use aos_hub_db::db::DirectBaselineRetention;
 use aos_hub_db::db::DirectSqlOwner;
 use aos_hub_db::db::DirectUploadSessionRecord;
 use aos_hub_db::db::SurfaceTarget;
@@ -180,14 +181,19 @@ impl super::DirectUploadTransportFactory for NativeDirectUploadRuntime {
             discovery: Arc::new(tokio::sync::OnceCell::new()),
             lookup_slots: Arc::new(tokio::sync::Semaphore::new(8)),
         };
-        Ok(Arc::new(super::DirectUploadTransport::new(
+        let transport = super::DirectUploadTransport::new(
             DirectUploadService::new(db, Arc::new(authority)),
             jwt_keys,
             self.storage_key.clone(),
             self.deployment.clone(),
             self.origin.clone(),
             self.clock_uncertainty_seconds,
-        )?))
+        )?;
+        // Inline pointer receipts are authenticated by the same independent
+        // guard key as staged final receipts.
+        Ok(Arc::new(
+            transport.with_inline_guard_key(self.guard_key.clone())?,
+        ))
     }
 }
 
@@ -523,7 +529,7 @@ impl DirectUploadAuthority for NativeDirectUploadAuthority {
         self.classify_stage(record, evidence).await
     }
 
-    async fn baseline_permissions(
+    async fn prepare_baselines(
         &self,
         claims: &Claims,
         context: &DirectRequestContext,
@@ -532,7 +538,7 @@ impl DirectUploadAuthority for NativeDirectUploadAuthority {
         witnesses: &[DirectDestinationBaselineWitness],
         settled: &[DirectSettledPlacement],
         now: i64,
-    ) -> Result<Vec<DirectDestinationBaselinePermission>> {
+    ) -> Result<DirectBaselinePreparation> {
         use futures_util::{stream, StreamExt as _, TryStreamExt as _};
         use std::collections::BTreeSet;
 
@@ -661,13 +667,6 @@ impl DirectUploadAuthority for NativeDirectUploadAuthority {
             )
             .await?;
         authority.extend(self.dependency_statements(record).await?);
-        let mutation_now = self.current_time()?;
-        context.validate(&self.deployment, &self.origin, u64::try_from(mutation_now)?)?;
-        self.acceptances
-            .profiles(&self.deployment, &self.origin, u64::try_from(mutation_now)?)?;
-        for (baseline, witness) in evidence.iter().zip(witnesses) {
-            witness.validate_for(baseline, context, u64::try_from(mutation_now)?)?;
-        }
         let deadline = witnesses
             .iter()
             .map(|witness| witness.expires_at.get())
@@ -675,24 +674,92 @@ impl DirectUploadAuthority for NativeDirectUploadAuthority {
             .chain(std::iter::once(u64::try_from(claims.exp)?))
             .min()
             .context("direct baseline authority deadline absent")?;
-        let remaining = deadline
-            .checked_sub(u64::try_from(mutation_now)?)
-            .filter(|seconds| *seconds > 0)
-            .context("direct baseline SQL authority expired")?;
-        tokio::time::timeout(
-            Duration::from_secs(remaining),
-            self.db.retain_direct_baselines(
-                &self.deployment,
-                record,
-                &originals,
-                authority,
-                activation,
-                mutation_now,
-            ),
-        )
-        .await
-        .context("direct baseline SQL outcome unavailable at authority deadline")??;
-        Ok(permissions)
+        Ok(DirectBaselinePreparation {
+            permissions,
+            originals,
+            witnessed: evidence
+                .iter()
+                .cloned()
+                .zip(witnesses.iter().cloned())
+                .collect(),
+            authority_statements: authority,
+            activation_statements: activation,
+            deadline,
+        })
+    }
+
+    async fn retain_baselines(
+        &self,
+        context: &DirectRequestContext,
+        items: &[(&DirectUploadSessionRecord, &DirectBaselinePreparation)],
+    ) -> Vec<Result<()>> {
+        let mutation_now = match self.current_time() {
+            Ok(now) => now,
+            Err(error) => {
+                return items
+                    .iter()
+                    .map(|_| Err(anyhow::anyhow!("{error:#}")))
+                    .collect();
+            }
+        };
+
+        // Every original is re-checked at one mutation instant. One that can
+        // no longer retain is refused alone; the rest share transactions
+        // bounded by the earliest deadline among them.
+        let mut results: Vec<Option<Result<()>>> = items.iter().map(|_| None).collect();
+        let mut retained = Vec::new();
+        let mut remaining = u64::MAX;
+        for (index, (record, preparation)) in items.iter().enumerate() {
+            match self.baseline_mutation_check(context, preparation, mutation_now) {
+                Ok(seconds) => {
+                    remaining = remaining.min(seconds);
+                    retained.push((index, *record, *preparation));
+                }
+                Err(error) => results[index] = Some(Err(error)),
+            }
+        }
+
+        if !retained.is_empty() {
+            let retentions: Vec<_> = retained
+                .iter()
+                .map(|(_, record, preparation)| DirectBaselineRetention {
+                    record,
+                    evidence: &preparation.originals,
+                    authority_statements: preparation.authority_statements.clone(),
+                    activation_statements: preparation.activation_statements.clone(),
+                })
+                .collect();
+            let outcomes = tokio::time::timeout(
+                Duration::from_secs(remaining),
+                self.db.retain_direct_baselines_grouped(
+                    &self.deployment,
+                    &retentions,
+                    mutation_now,
+                ),
+            )
+            .await;
+            match outcomes {
+                Ok(outcomes) => {
+                    for ((index, ..), outcome) in retained.iter().zip(outcomes) {
+                        results[*index] = Some(outcome);
+                    }
+                }
+                Err(_) => {
+                    for (index, ..) in &retained {
+                        results[*index] = Some(Err(anyhow::anyhow!(
+                            "direct baseline SQL outcome unavailable at authority deadline"
+                        )));
+                    }
+                }
+            }
+        }
+
+        results
+            .into_iter()
+            .map(|result| {
+                result.unwrap_or_else(|| Err(anyhow::anyhow!("direct baseline outcome absent")))
+            })
+            .collect()
     }
 
     async fn verify_final(
@@ -825,6 +892,30 @@ impl NativeDirectUploadAuthority {
                     code: DirectItemErrorCode::Denied,
                 })
             })
+    }
+
+    /// Re-validates one prepared baseline retention at the mutation instant.
+    ///
+    /// Returns the seconds left before the original's earliest witness,
+    /// context or credential deadline.
+    fn baseline_mutation_check(
+        &self,
+        context: &DirectRequestContext,
+        preparation: &DirectBaselinePreparation,
+        mutation_now: i64,
+    ) -> Result<u64> {
+        let now = u64::try_from(mutation_now)?;
+        context.validate(&self.deployment, &self.origin, now)?;
+        self.acceptances
+            .profiles(&self.deployment, &self.origin, now)?;
+        for (baseline, witness) in &preparation.witnessed {
+            witness.validate_for(baseline, context, now)?;
+        }
+        preparation
+            .deadline
+            .checked_sub(now)
+            .filter(|seconds| *seconds > 0)
+            .context("direct baseline SQL authority expired")
     }
 
     fn latest_now(&self) -> Result<u64> {

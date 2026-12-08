@@ -28,6 +28,7 @@ pub(crate) const BINDING: &str = "HYBRID_DIRECT_UPLOAD";
 const SIGNATURE: &str = "x-aos-direct-journal-signature";
 const DOMAIN: &[u8] = b"aos.direct-upload.durable-journal.v1\0";
 const CLEANUP_AT: &str = "cleanup-at/v1";
+const SETTLED: &str = "settled/v1";
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -152,10 +153,23 @@ impl DurableObject for HybridDirectUpload {
                 Ok(value) => value.map(|admission| admission.expires_at.get()),
                 Err(_) => None,
             };
+        let settled = matches!(
+            read::<journal::JournalOutcome>(&storage, SETTLED).await,
+            Ok(Some(_))
+        );
+        // Fail closed on storage read errors: never delete storage when we
+        // cannot prove zero pending/unknown effects.
+        let pending_effects = count_pending_effects(&storage, false).await.unwrap_or(1);
         let Ok(now) = u64::try_from(aos_hub_model::clock::now_unix_secs()) else {
             return Response::error("direct upload cleanup clock unavailable", 500);
         };
-        match journal::evaluate_cleanup_alarm(now, cleanup_at, admission_expires_at) {
+        match journal::evaluate_cleanup_alarm(
+            now,
+            cleanup_at,
+            admission_expires_at,
+            settled,
+            pending_effects,
+        ) {
             journal::CleanupAlarmAction::Ignore => Response::ok("ignored"),
             journal::CleanupAlarmAction::Reschedule { delay_seconds } => {
                 storage
@@ -257,6 +271,25 @@ impl HybridDirectUpload {
         match message.operation {
             Operation::Admit => Ok(Reply::Acknowledged),
             Operation::MarkSettled => {
+                let has_complete = pending
+                    .read::<DirectCompleteRequest>("complete/v1")
+                    .await?
+                    .is_some();
+                let has_abort = pending
+                    .read::<DirectAbortRequest>("abort/v1")
+                    .await?
+                    .is_some();
+                let existing_settled = pending.read::<journal::JournalOutcome>(SETTLED).await?;
+                let pending_mutations = count_pending_effects(pending.storage(), true).await?;
+                let outcome = journal::resolve_settlement_outcome(
+                    has_complete,
+                    has_abort,
+                    pending_mutations,
+                    existing_settled,
+                )?;
+                if existing_settled.is_none() {
+                    pending.write(SETTLED, &outcome)?;
+                }
                 let deadline = journal::terminal_cleanup_at(effective_now);
                 pending.write(CLEANUP_AT, &WireInteger::new(deadline))?;
                 *alarm_deadline = Some(deadline);
@@ -307,6 +340,12 @@ impl HybridDirectUpload {
                         && abort.expected_resource_version.get() > 0,
                     "direct original Abort differs"
                 );
+                let has_complete = pending
+                    .read::<DirectCompleteRequest>("complete/v1")
+                    .await?
+                    .is_some();
+                let settled = pending.read::<journal::JournalOutcome>(SETTLED).await?;
+                journal::check_retain_abort_allowed(has_complete, settled)?;
                 if let Some(original) = pending.read::<DirectAbortRequest>("abort/v1").await? {
                     ensure!(original == abort, "direct retained Abort changed");
                 } else {
@@ -372,6 +411,12 @@ impl HybridDirectUpload {
                 Ok(Reply::Acknowledged)
             }
             Operation::Freeze { complete } => {
+                let has_abort = pending
+                    .read::<DirectAbortRequest>("abort/v1")
+                    .await?
+                    .is_some();
+                let settled = pending.read::<journal::JournalOutcome>(SETTLED).await?;
+                journal::check_freeze_allowed(has_abort, settled)?;
                 ensure!(
                     complete.session.session_id == admission.session_id
                         && complete.session.logical_fingerprint == admission.logical_fingerprint,
@@ -479,6 +524,30 @@ fn effect_key(operation_id: &str) -> Result<String> {
         "direct effect key invalid"
     );
     Ok(format!("effect/v1/{operation_id}"))
+}
+
+async fn count_pending_effects(storage: &Storage, mutations_only: bool) -> Result<usize> {
+    let page = storage
+        .list_with_options(ListOptions::new().prefix("effect/v1/"))
+        .await?;
+    let entries = js_sys::try_iter(&page.entries())
+        .map_err(|_| anyhow::anyhow!("direct effect page iteration failed"))?
+        .ok_or_else(|| anyhow::anyhow!("direct effect page not iterable"))?;
+    let mut pending_count = 0usize;
+    for entry in entries {
+        let entry = js_sys::Array::from(
+            &entry.map_err(|_| anyhow::anyhow!("direct effect entry iteration failed"))?,
+        );
+        let raw = entry
+            .get(1)
+            .as_string()
+            .ok_or_else(|| anyhow::anyhow!("direct retained effect malformed"))?;
+        let effect: Effect = serde_json::from_str(&raw)?;
+        if effect.pending_attempt.is_some() && (!mutations_only || !effect.immutable_read) {
+            pending_count = pending_count.saturating_add(1);
+        }
+    }
+    Ok(pending_count)
 }
 
 fn part_key(placement_id: WireInteger, part: u32) -> String {

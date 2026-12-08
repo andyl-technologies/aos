@@ -14,14 +14,14 @@
 //! [`Printer::transfer`] or [`Printer::items`], which apply the same
 //! output-mode contract.
 
-use console::Style;
-use indicatif::{MultiProgress, ProgressBar, ProgressDrawTarget, ProgressStyle};
+use console::{Style, measure_text_width};
+use indicatif::{MultiProgress, ProgressBar, ProgressStyle};
+use serde::Serialize;
 use std::fmt::Display;
-use std::io::IsTerminal;
+use std::io::{self, ErrorKind, IsTerminal, Write};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
-use tokio::time::Instant;
+use std::time::{Duration, Instant};
 
 const PLAIN_PROGRESS_INTERVAL: Duration = Duration::from_secs(30);
 const PLAIN_PROGRESS_PERCENT_STEP: u64 = 10;
@@ -187,7 +187,7 @@ impl Printer {
     pub fn error(&self, msg: &str) {
         if self.mode == OutputMode::Json {
             let obj = serde_json::json!({ "error": msg });
-            println!("{}", serde_json::to_string(&obj).unwrap_or_default());
+            let _ = self.json_value(&obj);
         } else {
             self.write_human(self.style_error.apply_to(format!("error: {msg}")));
         }
@@ -254,12 +254,28 @@ impl Printer {
     ///
     /// Usually called when `--json` is active, but works in any mode for
     /// callers that always want machine-readable output. Serialisation
-    /// failures degrade to printing `{}` rather than erroring.
+    /// failures degrade to printing `{}` rather than erroring, and broken
+    /// stdout pipes are ignored cleanly.
     pub fn json(&self, value: &serde_json::Value) {
-        println!(
-            "{}",
-            serde_json::to_string(value).unwrap_or_else(|_| "{}".to_string())
-        );
+        let encoded = serde_json::to_string(value).unwrap_or_else(|_| "{}".to_string());
+        let _ = write_stdout_line(&encoded);
+    }
+
+    /// Serializes any [`Serialize`] value as a single-line JSON document on
+    /// stdout.
+    ///
+    /// A closed downstream pipe (`ErrorKind::BrokenPipe`) is treated as a clean
+    /// completion so callers piped into tools like `head` do not panic or
+    /// surface spurious errors.
+    ///
+    /// # Errors
+    ///
+    /// Returns an [`io::Error`] if `value` cannot be serialized to JSON or if
+    /// writing to stdout fails with an error other than `BrokenPipe`.
+    pub fn json_value<T: Serialize>(&self, value: &T) -> io::Result<()> {
+        let encoded = serde_json::to_string(value)
+            .map_err(|err| io::Error::new(ErrorKind::InvalidData, err))?;
+        write_stdout_line(&encoded)
     }
 
     /// Emits a JSON value to stdout only when JSON mode is active.
@@ -275,6 +291,20 @@ impl Printer {
         }
     }
 
+    /// Renders an aligned UTF-8-aware table to stderr.
+    ///
+    /// Column widths are measured using terminal display widths rather than raw
+    /// byte lengths so multi-byte UTF-8 glyphs and styled cells stay aligned.
+    /// Suppressed in quiet and JSON modes.
+    pub fn table(&self, headers: &[&str], rows: &[Vec<String>]) {
+        if matches!(self.mode, OutputMode::Quiet | OutputMode::Json) {
+            return;
+        }
+        for line in format_table(headers, rows, &self.style_bold) {
+            self.write_human(line);
+        }
+    }
+
     /// Writes one stable human-readable line without corrupting active bars.
     fn write_human(&self, line: impl Display) {
         let line = line.to_string();
@@ -282,32 +312,106 @@ impl Printer {
     }
 }
 
+fn write_stdout_line(line: &str) -> io::Result<()> {
+    let stdout = io::stdout();
+    let mut handle = stdout.lock();
+    match handle.write_all(line.as_bytes()).and_then(|()| handle.write_all(b"\n")) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == ErrorKind::BrokenPipe => Ok(()),
+        Err(err) => Err(err),
+    }
+}
+
+fn format_table(headers: &[&str], rows: &[Vec<String>], header_style: &Style) -> Vec<String> {
+    let column_count = headers
+        .len()
+        .max(rows.iter().map(Vec::len).max().unwrap_or(0));
+    if column_count == 0 {
+        return Vec::new();
+    }
+
+    let mut widths = vec![0usize; column_count];
+    for (idx, header) in headers.iter().enumerate() {
+        widths[idx] = widths[idx].max(measure_text_width(header));
+    }
+    for row in rows {
+        for (idx, cell) in row.iter().enumerate() {
+            widths[idx] = widths[idx].max(measure_text_width(cell));
+        }
+    }
+
+    let mut lines = Vec::with_capacity(rows.len() + usize::from(!headers.is_empty()));
+    if !headers.is_empty() {
+        let header_line = format_table_row(
+            headers.iter().copied(),
+            &widths,
+            Some(header_style),
+        );
+        lines.push(header_line);
+    }
+    for row in rows {
+        lines.push(format_table_row(row.iter().map(String::as_str), &widths, None));
+    }
+    lines
+}
+
+fn format_table_row<'a>(
+    cells: impl Iterator<Item = &'a str>,
+    widths: &[usize],
+    style: Option<&Style>,
+) -> String {
+    let collected: Vec<&'a str> = cells.collect();
+    let mut line = String::new();
+    for (idx, width) in widths.iter().enumerate() {
+        let cell = collected.get(idx).copied().unwrap_or("");
+        if idx > 0 {
+            line.push_str("  ");
+        }
+        let rendered = match style {
+            Some(s) => s.apply_to(cell).to_string(),
+            None => cell.to_string(),
+        };
+        line.push_str(&rendered);
+        if idx + 1 < widths.len() {
+            let padding = width.saturating_sub(measure_text_width(cell));
+            for _ in 0..padding {
+                line.push(' ');
+            }
+        }
+    }
+    line
+}
+
 /// Reports an operation whose total work is not measurable in advance.
 pub struct ActivityProgress {
     printer: Printer,
     progress: ProgressBar,
+    attached: bool,
     started: Instant,
 }
 
 impl ActivityProgress {
     fn new(printer: Printer, action: &str) -> Self {
         let renderer = progress_renderer(&printer);
-        let progress = printer.progress.add(ProgressBar::new_spinner());
-        match renderer {
+        let (progress, attached) = match renderer {
             ProgressRenderer::Tty => {
-                progress.set_style(activity_style());
-                progress.set_message(action.to_string());
-                progress.enable_steady_tick(PROGRESS_TICK_INTERVAL);
+                let pb = printer.progress.add(ProgressBar::new_spinner());
+                pb.set_style(activity_style());
+                pb.set_message(action.to_string());
+                pb.enable_steady_tick(PROGRESS_TICK_INTERVAL);
+                (pb, true)
             }
             ProgressRenderer::Plain => {
-                progress.set_draw_target(ProgressDrawTarget::hidden());
+                let pb = ProgressBar::hidden();
                 printer.info(action);
+                (pb, false)
             }
-            ProgressRenderer::Hidden => progress.set_draw_target(ProgressDrawTarget::hidden()),
-        }
+            ProgressRenderer::Hidden => (ProgressBar::hidden(), false),
+        };
         Self {
             printer,
             progress,
+            attached,
             started: Instant::now(),
         }
     }
@@ -347,6 +451,9 @@ impl ActivityProgress {
 impl Drop for ActivityProgress {
     fn drop(&mut self) {
         self.progress.finish_and_clear();
+        if self.attached {
+            self.printer.progress.remove(&self.progress);
+        }
     }
 }
 
@@ -356,28 +463,31 @@ pub struct ItemProgress {
     action: String,
     total_items: u64,
     progress: ProgressBar,
+    attached: bool,
     plain: Option<Mutex<u64>>,
 }
 
 impl ItemProgress {
     fn new(printer: Printer, action: &str, total_items: u64) -> Self {
         let renderer = progress_renderer(&printer);
-        let progress = printer.progress.add(ProgressBar::new(total_items));
-        let plain = match renderer {
+        let (progress, attached, plain) = match renderer {
             ProgressRenderer::Tty => {
-                progress.set_style(item_style());
-                progress.set_message(action.to_string());
-                progress.enable_steady_tick(PROGRESS_TICK_INTERVAL);
-                None
+                let pb = printer.progress.add(ProgressBar::new(total_items));
+                pb.set_style(item_style());
+                pb.set_message(action.to_string());
+                pb.enable_steady_tick(PROGRESS_TICK_INTERVAL);
+                (pb, true, None)
             }
             ProgressRenderer::Plain => {
-                progress.set_draw_target(ProgressDrawTarget::hidden());
+                let pb = ProgressBar::hidden();
+                pb.set_length(total_items);
                 printer.info(&format!("{action} ({total_items} items)"));
-                Some(Mutex::new(0))
+                (pb, false, Some(Mutex::new(0)))
             }
             ProgressRenderer::Hidden => {
-                progress.set_draw_target(ProgressDrawTarget::hidden());
-                None
+                let pb = ProgressBar::hidden();
+                pb.set_length(total_items);
+                (pb, false, None)
             }
         };
         Self {
@@ -385,6 +495,7 @@ impl ItemProgress {
             action: action.to_string(),
             total_items,
             progress,
+            attached,
             plain,
         }
     }
@@ -399,11 +510,10 @@ impl ItemProgress {
             return;
         };
         let completed = self.progress.position().min(self.total_items);
-        let percent = if self.total_items == 0 {
-            100
-        } else {
-            completed.saturating_mul(100) / self.total_items
-        };
+        let percent = completed
+            .saturating_mul(100)
+            .checked_div(self.total_items)
+            .unwrap_or(100);
         let bucket = percent / PLAIN_PROGRESS_PERCENT_STEP;
         if bucket <= *last_bucket {
             return;
@@ -432,6 +542,9 @@ impl ItemProgress {
 impl Drop for ItemProgress {
     fn drop(&mut self) {
         self.progress.finish_and_clear();
+        if self.attached {
+            self.printer.progress.remove(&self.progress);
+        }
     }
 }
 
@@ -459,6 +572,7 @@ struct TransferProgressInner {
     action: Mutex<String>,
     total_bytes: AtomicU64,
     progress: ProgressBar,
+    attached: bool,
     plain: Option<Mutex<PlainProgressState>>,
     started: Instant,
     renderer: ProgressRenderer,
@@ -467,33 +581,43 @@ struct TransferProgressInner {
 impl TransferProgress {
     fn new(printer: Printer, action: &str, total_bytes: u64) -> Self {
         let renderer = progress_renderer(&printer);
-        let progress = if total_bytes == 0 {
-            printer.progress.add(ProgressBar::new_spinner())
-        } else {
-            printer.progress.add(ProgressBar::new(total_bytes))
-        };
-        let plain = match renderer {
+        let (progress, attached, plain) = match renderer {
             ProgressRenderer::Tty => {
-                progress.set_style(transfer_style(total_bytes));
-                progress.set_message(action.to_string());
-                progress.enable_steady_tick(PROGRESS_TICK_INTERVAL);
-                None
+                let pb = if total_bytes == 0 {
+                    printer.progress.add(ProgressBar::new_spinner())
+                } else {
+                    printer.progress.add(ProgressBar::new(total_bytes))
+                };
+                pb.set_style(transfer_style(total_bytes));
+                pb.set_message(action.to_string());
+                pb.enable_steady_tick(PROGRESS_TICK_INTERVAL);
+                (pb, true, None)
             }
             ProgressRenderer::Plain => {
-                progress.set_draw_target(ProgressDrawTarget::hidden());
+                let pb = ProgressBar::hidden();
+                if total_bytes > 0 {
+                    pb.set_length(total_bytes);
+                }
                 if total_bytes == 0 {
                     printer.info(action);
                 } else {
                     printer.info(&format!("{action} ({})", format_bytes(total_bytes)));
                 }
-                Some(Mutex::new(PlainProgressState {
-                    last_emit: Instant::now(),
-                    last_percent_bucket: 0,
-                }))
+                (
+                    pb,
+                    false,
+                    Some(Mutex::new(PlainProgressState {
+                        last_emit: Instant::now(),
+                        last_percent_bucket: 0,
+                    })),
+                )
             }
             ProgressRenderer::Hidden => {
-                progress.set_draw_target(ProgressDrawTarget::hidden());
-                None
+                let pb = ProgressBar::hidden();
+                if total_bytes > 0 {
+                    pb.set_length(total_bytes);
+                }
+                (pb, false, None)
             }
         };
         Self {
@@ -502,6 +626,7 @@ impl TransferProgress {
                 action: Mutex::new(action.to_string()),
                 total_bytes: AtomicU64::new(total_bytes),
                 progress,
+                attached,
                 plain,
                 started: Instant::now(),
                 renderer,
@@ -618,11 +743,10 @@ impl TransferProgress {
             return;
         };
         let total_bytes = self.inner.total_bytes.load(Ordering::Relaxed);
-        let percent = if total_bytes == 0 {
-            0
-        } else {
-            bytes.saturating_mul(100) / total_bytes
-        };
+        let percent = bytes
+            .saturating_mul(100)
+            .checked_div(total_bytes)
+            .unwrap_or(0);
         let bucket = percent / PLAIN_PROGRESS_PERCENT_STEP;
         let now = Instant::now();
         if bucket <= state.last_percent_bucket
@@ -661,6 +785,9 @@ impl TransferProgress {
 impl Drop for TransferProgressInner {
     fn drop(&mut self) {
         self.progress.finish_and_clear();
+        if self.attached {
+            self.printer.progress.remove(&self.progress);
+        }
     }
 }
 
@@ -708,19 +835,28 @@ fn transfer_style(total_bytes: u64) -> ProgressStyle {
         .progress_chars("━━ ")
 }
 
+/// Formats a byte count using binary IEC units (`B`, `KiB`, `MiB`, `GiB`, `TiB`).
+#[must_use]
+pub fn format_size(bytes: u64) -> String {
+    format_bytes(bytes)
+}
+
 fn format_bytes(bytes: u64) -> String {
     const UNITS: &[&str] = &["B", "KiB", "MiB", "GiB", "TiB"];
-    let mut value = bytes as f64;
-    let mut unit = 0;
-    while value >= 1024.0 && unit + 1 < UNITS.len() {
-        value /= 1024.0;
+    if bytes < 1024 {
+        return format!("{bytes} B");
+    }
+    let mut divisor: u128 = 1024;
+    let mut unit = 1;
+    let bytes128 = u128::from(bytes);
+    while unit + 1 < UNITS.len() && bytes128 >= divisor * 1024 {
+        divisor *= 1024;
         unit += 1;
     }
-    if unit == 0 {
-        format!("{bytes} B")
-    } else {
-        format!("{value:.1} {}", UNITS[unit])
-    }
+    let scaled_tenths = (bytes128 * 10 + divisor / 2) / divisor;
+    let whole = scaled_tenths / 10;
+    let tenths = scaled_tenths % 10;
+    format!("{whole}.{tenths} {}", UNITS[unit])
 }
 
 // Library operations report through neutral observers; this adapter preserves
@@ -795,6 +931,7 @@ impl From<TransferProgress> for aos_transfer::progress::TransferProgress {
 )]
 mod tests {
     use super::*;
+    use indicatif::ProgressDrawTarget;
 
     #[derive(Clone, Debug, Default)]
     struct CapturedTerminal(Arc<Mutex<String>>);
@@ -909,5 +1046,33 @@ mod tests {
         progress.set_total(1024);
 
         assert_eq!(progress.position(), 1024);
+    }
+
+    #[test]
+    fn hidden_progress_does_not_attach_to_multi_progress() {
+        let printer = Printer::new(0, true, false);
+        let activity = printer.activity("hidden");
+        assert!(!activity.attached);
+        let items = printer.items("hidden", 5);
+        assert!(!items.attached);
+        let transfer = printer.transfer("hidden", 100);
+        assert!(!transfer.inner.attached);
+    }
+
+    #[test]
+    fn table_aligns_multibyte_utf8_cells_by_display_width() {
+        let style = Style::new();
+        let lines = format_table(
+            &["Name", "Status"],
+            &[
+                vec!["café".to_string(), "ok".to_string()],
+                vec!["plain".to_string(), "ready".to_string()],
+            ],
+            &style,
+        );
+        assert_eq!(lines.len(), 3);
+        assert_eq!(lines[0], "Name   Status");
+        assert_eq!(lines[1], "café   ok");
+        assert_eq!(lines[2], "plain  ready");
     }
 }

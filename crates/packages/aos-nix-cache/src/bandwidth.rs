@@ -2,21 +2,16 @@
 //!
 //! [`BandwidthLimiter`] is a token-bucket rate limiter shared (via
 //! [`Arc`]) across all parallel transfers of a push or pull. A background
-//! Tokio task refills the bucket every 100 ms; consumers either call
-//! [`BandwidthLimiter::acquire`] before a whole-buffer transfer, or wrap
-//! a stream in [`RateLimitedRead`] / [`RateLimitedWrite`] for byte-level
-//! throttling.
+//! Tokio task refills the bucket every 100 ms; consumers call
+//! [`BandwidthLimiter::acquire`] before a whole-buffer transfer.
 //!
 //! [`parse_bandwidth`] and [`parse_size`] parse the CLI's human-readable
 //! values like `"100MB/s"` or `"1MiB"` into byte counts, accepting both
 //! decimal (`kb`, `mb`, `gb`) and binary (`kib`, `mib`, `gib`) units.
 
-use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::task::{Context, Poll};
 
-use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::Notify;
 use tokio::time::{Duration, interval};
 
@@ -29,7 +24,6 @@ use tokio::time::{Duration, interval};
 /// periods. The refill task holds only a [`Weak`](std::sync::Weak)
 /// reference, so it shuts down automatically once the last `Arc` clone
 /// of the limiter is dropped.
-#[allow(dead_code)]
 pub struct BandwidthLimiter {
     /// Configured rate in bytes per second; 0 means unlimited.
     rate: u64,
@@ -112,133 +106,6 @@ impl BandwidthLimiter {
             }
             self.notify.notified().await;
         }
-    }
-
-    /// Wraps an [`AsyncRead`] with rate limiting.
-    ///
-    /// Part of the public API for streaming rate-limited I/O (not yet used internally).
-    #[allow(dead_code)]
-    pub fn wrap_read<R: AsyncRead + Unpin>(self: &Arc<Self>, r: R) -> RateLimitedRead<R> {
-        RateLimitedRead {
-            inner: r,
-            limiter: Arc::clone(self),
-        }
-    }
-
-    /// Wraps an [`AsyncWrite`] with rate limiting.
-    ///
-    /// Part of the public API for streaming rate-limited I/O (not yet used internally).
-    #[allow(dead_code)]
-    pub fn wrap_write<W: AsyncWrite + Unpin>(self: &Arc<Self>, w: W) -> RateLimitedWrite<W> {
-        RateLimitedWrite {
-            inner: w,
-            limiter: Arc::clone(self),
-        }
-    }
-}
-
-/// An [`AsyncRead`] wrapper that enforces bandwidth limits.
-///
-/// Each `poll_read` is clamped to the tokens currently available; when
-/// the bucket is empty the read returns [`Poll::Pending`] and is retried
-/// after the next refill tick. Created via
-/// [`BandwidthLimiter::wrap_read`].
-pub struct RateLimitedRead<R> {
-    inner: R,
-    limiter: Arc<BandwidthLimiter>,
-}
-
-impl<R: AsyncRead + Unpin> AsyncRead for RateLimitedRead<R> {
-    fn poll_read(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &mut ReadBuf<'_>,
-    ) -> Poll<std::io::Result<()>> {
-        let this = self.get_mut();
-
-        if !this.limiter.is_active() {
-            return Pin::new(&mut this.inner).poll_read(cx, buf);
-        }
-
-        // Try to acquire some tokens. If none available, register waker.
-        let current = this.limiter.tokens.load(Ordering::Relaxed);
-        if current == 0 {
-            // Register to be woken when tokens are refilled.
-            cx.waker().wake_by_ref();
-            return Poll::Pending;
-        }
-
-        // Limit read size to available tokens.
-        let max_read = current.min(buf.remaining() as u64) as usize;
-        if max_read == 0 {
-            cx.waker().wake_by_ref();
-            return Poll::Pending;
-        }
-
-        let before = buf.filled().len();
-        let result = Pin::new(&mut this.inner).poll_read(cx, buf);
-
-        if let Poll::Ready(Ok(())) = &result {
-            let read = (buf.filled().len() - before) as u64;
-            if read > 0 {
-                this.limiter
-                    .tokens
-                    .fetch_sub(read.min(current), Ordering::Relaxed);
-            }
-        }
-
-        result
-    }
-}
-
-/// An [`AsyncWrite`] wrapper that enforces bandwidth limits.
-///
-/// Each `poll_write` is clamped to the tokens currently available
-/// (callers see a short write and retry with the remainder); when the
-/// bucket is empty the write returns [`Poll::Pending`]. Flush and
-/// shutdown pass through unthrottled. Created via
-/// [`BandwidthLimiter::wrap_write`].
-pub struct RateLimitedWrite<W> {
-    inner: W,
-    limiter: Arc<BandwidthLimiter>,
-}
-
-impl<W: AsyncWrite + Unpin> AsyncWrite for RateLimitedWrite<W> {
-    fn poll_write(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &[u8],
-    ) -> Poll<std::io::Result<usize>> {
-        let this = self.get_mut();
-
-        if !this.limiter.is_active() {
-            return Pin::new(&mut this.inner).poll_write(cx, buf);
-        }
-
-        let current = this.limiter.tokens.load(Ordering::Relaxed);
-        if current == 0 {
-            cx.waker().wake_by_ref();
-            return Poll::Pending;
-        }
-
-        let max_write = current.min(buf.len() as u64) as usize;
-        let result = Pin::new(&mut this.inner).poll_write(cx, &buf[..max_write]);
-
-        if let Poll::Ready(Ok(written)) = &result {
-            this.limiter
-                .tokens
-                .fetch_sub((*written as u64).min(current), Ordering::Relaxed);
-        }
-
-        result
-    }
-
-    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-        Pin::new(&mut self.get_mut().inner).poll_flush(cx)
-    }
-
-    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-        Pin::new(&mut self.get_mut().inner).poll_shutdown(cx)
     }
 }
 

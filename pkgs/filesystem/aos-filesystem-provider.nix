@@ -1,42 +1,22 @@
 ##! aos-filesystem-provider - package-owned mutable filesystem realization
 {
   lib,
-  mkAosCargoPackage,
-  aosWorkspaceVendor,
+  mkAosBazelPackage,
 }: let
   version = "0.1.0";
-  cargoDeps = aosWorkspaceVendor;
 in
-  mkAosCargoPackage {
-    platformSupport = {
-      build = [
-        {
-          abi = ["gnu"];
-          os = ["linux"];
-        }
-      ];
-      host = [
-        {
-          abi = ["gnu"];
-          cpu = ["x86_64" "aarch64"];
-          os = ["linux"];
-        }
-      ];
-      target = [];
-      role = "public-package";
-    };
+  mkAosBazelPackage {
+    platformSupport = lib.packagePlatform.presets.linuxPublic;
     pname = "aos-filesystem-provider";
+    packageName = "aos-activation-filesystem";
+    inherit version;
+    packageLabel = "//crates/activation/aos-activation-filesystem:package";
     smokeTest = lib.qualification.providerExecutableProbe {
       name = "aos-filesystem-provider";
       entryPoint = "bin/aos-filesystem-provider";
     };
 
-    inherit version cargoDeps;
-    cargoRoot = "crates";
-    cargoFlags = "-p aos-activation-filesystem";
-    cargoTestFlags = "-p aos-activation-filesystem";
-    doCheck = true;
-
+    runtimeDeps = [];
     module = ./_aos-filesystem-provider;
 
     meta = {

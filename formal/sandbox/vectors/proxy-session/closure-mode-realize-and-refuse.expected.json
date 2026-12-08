@@ -1,0 +1,18 @@
+{
+  "desired": [
+    "app"
+  ],
+  "mounted": [
+    "dep",
+    "app"
+  ],
+  "replies": [
+    "ok",
+    "refused",
+    "refused",
+    "ok"
+  ],
+  "roots": [
+    "app"
+  ]
+}

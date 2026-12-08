@@ -19,6 +19,10 @@ pub(crate) fn completion_command(command: CompletionCommand) -> clap::Command {
         CompletionCommand::Aos => ("aos", Cli::command()),
         CompletionCommand::Apm => ("apm", ApmCli::command()),
         CompletionCommand::Apr => ("apr", AprCli::command()),
+        CompletionCommand::AosSandbox => (
+            "aos-sandbox",
+            clap::Command::new("aos-sandbox").bin_name("aos-sandbox"),
+        ),
     };
     strip_hidden_subcommands(name, cmd)
 }
@@ -50,9 +54,47 @@ fn strip_hidden_subcommands(name: &'static str, cmd: clap::Command) -> clap::Com
 ///
 /// Panics if the completion generator cannot write to standard output.
 pub fn run(shell: clap_complete::Shell, command: CompletionCommand) {
+    if matches!(command, CompletionCommand::AosSandbox) {
+        let shell_name = match shell {
+            clap_complete::Shell::Bash => Some("bash"),
+            clap_complete::Shell::Fish => Some("fish"),
+            clap_complete::Shell::Zsh => Some("zsh"),
+            _ => None,
+        };
+        if let Some(name) = shell_name
+            && let Some(script) = aos_sandbox_core::cli::generate_completions("aos-sandbox", name)
+        {
+            print!("{script}");
+            return;
+        }
+    }
     let mut cmd = completion_command(command);
     let name = cmd.get_name().to_string();
     generate(shell, &mut cmd, name, &mut std::io::stdout());
+}
+
+/// Generates a shell completion script directly from [`ApmCli`], without
+/// touching the `aos` repository parser (`Cli`).
+///
+/// Hidden runtime-internal subcommands are excluded from the generated output.
+///
+/// # Panics
+///
+/// Panics if the completion generator cannot write to standard output.
+pub fn apm_completions(shell: clap_complete::Shell) {
+    let mut cmd = strip_hidden_subcommands("apm", ApmCli::command());
+    generate(shell, &mut cmd, "apm", &mut std::io::stdout());
+}
+
+/// Generates a shell completion script directly from [`AprCli`], without
+/// touching the `aos` repository parser (`Cli`).
+///
+/// # Panics
+///
+/// Panics if the completion generator cannot write to standard output.
+pub fn apr_completions(shell: clap_complete::Shell) {
+    let mut cmd = strip_hidden_subcommands("apr", AprCli::command());
+    generate(shell, &mut cmd, "apr", &mut std::io::stdout());
 }
 
 #[cfg(test)]

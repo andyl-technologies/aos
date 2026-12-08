@@ -52,6 +52,10 @@ const PREFERRED_TABLE_COLUMNS: &[&str] = &[
 
 /// Converts canonical Connect-JSON lowerCamelCase keys to the CLI's stable
 /// snake_case machine-output convention.
+///
+/// Leading uppercase characters are lowercased without inserting a leading `_`,
+/// so PascalCase keys (if any appear in nested maps) normalize cleanly instead
+/// of acquiring a leading underscore.
 pub(super) fn snake_case_json(value: serde_json::Value) -> serde_json::Value {
     match value {
         serde_json::Value::Object(object) => serde_json::Value::Object(
@@ -59,9 +63,11 @@ pub(super) fn snake_case_json(value: serde_json::Value) -> serde_json::Value {
                 .into_iter()
                 .map(|(key, value)| {
                     let mut converted = String::with_capacity(key.len());
-                    for character in key.chars() {
+                    for (index, character) in key.chars().enumerate() {
                         if character.is_ascii_uppercase() {
-                            converted.push('_');
+                            if index != 0 {
+                                converted.push('_');
+                            }
                             converted.push(character.to_ascii_lowercase());
                         } else {
                             converted.push(character);
@@ -92,20 +98,198 @@ pub(super) fn print_hub_json(printer: &Printer, kind: &str, data: serde_json::Va
     printer.json_if_active(&hub_json_envelope(kind, data))
 }
 
-/// Derives the stable CLI message kind from a response type name.
-pub(super) fn topology_message_kind<T>() -> String {
-    let name = std::any::type_name::<T>()
-        .rsplit("::")
-        .next()
-        .unwrap_or("hub_response");
-    let mut result = String::with_capacity(name.len());
-    for (index, character) in name.chars().enumerate() {
-        if character.is_ascii_uppercase() && index != 0 {
-            result.push('_');
-        }
-        result.push(character.to_ascii_lowercase());
-    }
-    result
+/// Explicit stable `aos.hub.cli/v1` `"kind"` identifier for ConnectRPC
+/// responses emitted by `aos hub --json`.
+///
+/// Declaring the wire `"kind"` explicitly decouples public CLI machine output
+/// from Rust's unstable `std::any::type_name` formatting.
+pub(in crate::commands) trait HubCliResponse {
+    const CLI_KIND: &'static str;
+}
+
+macro_rules! impl_hub_cli_response {
+    ($($ty:ident => $kind:literal),+ $(,)?) => {
+        $(
+            impl HubCliResponse for aos_hub_client::hub_types::$ty {
+                const CLI_KIND: &'static str = $kind;
+            }
+        )+
+    };
+}
+
+impl_hub_cli_response! {
+    AbilityDeploymentReporter => "ability_deployment_reporter",
+    AcceptInvitationResponse => "accept_invitation_response",
+    AccessTokenResponse => "access_token_response",
+    AccessTokenRetirementResponse => "access_token_retirement_response",
+    BinaryCacheResponse => "binary_cache_response",
+    BindingCredentialResponse => "binding_credential_response",
+    BindingResponse => "binding_response",
+    BindingWriteRevisionResponse => "binding_write_revision_response",
+    CacheClosureResponse => "cache_closure_response",
+    CacheGcDeletionJobResponse => "cache_gc_deletion_job_response",
+    CacheGcGenerationResponse => "cache_gc_generation_response",
+    CacheGcPlanResponse => "cache_gc_plan_response",
+    CacheGcRunResponse => "cache_gc_run_response",
+    CacheIntegrationResponse => "cache_integration_response",
+    ComparePackageDocumentationResponse => "compare_package_documentation_response",
+    ConsumerCacheChangesetResponse => "consumer_cache_changeset_response",
+    ConsumerCacheStackResponse => "consumer_cache_stack_response",
+    ConsumerCacheStackValidationResponse => "consumer_cache_stack_validation_response",
+    ConsumerScopeGrantResponse => "consumer_scope_grant_response",
+    ContainerDeletionResponse => "container_deletion_response",
+    ContainerGcPlacementActionResponse => "container_gc_placement_action_response",
+    ContainerGcPlanResponse => "container_gc_plan_response",
+    ContainerGcRunResponse => "container_gc_run_response",
+    ContainerLayerResponse => "container_layer_response",
+    ContainerManifestResponse => "container_manifest_response",
+    ContainerNamespaceResponse => "container_namespace_response",
+    ContainerPlatformResponse => "container_platform_response",
+    ContainerProvenanceResponse => "container_provenance_response",
+    ContainerPublication => "container_publication",
+    ContainerRegistryPurgeFenceResponse => "container_registry_purge_fence_response",
+    ContainerRepositoryResponse => "container_repository_response",
+    ContainerRetentionPolicyResponse => "container_retention_policy_response",
+    ContainerTagResolutionResponse => "container_tag_resolution_response",
+    ContainerTagResponse => "container_tag_response",
+    ContainerUntrackedRepairResponse => "container_untracked_repair_response",
+    CoverageResponse => "coverage_response",
+    CreateWebhookResponse => "create_webhook_response",
+    DeleteTopologyResourceResponse => "delete_topology_resource_response",
+    DeliveryWorkflowResponse => "delivery_workflow_response",
+    DomainResponse => "domain_response",
+    EndpointGenerationResponse => "endpoint_generation_response",
+    EndpointResponse => "endpoint_response",
+    ExplainRetentionResponse => "explain_retention_response",
+    ExplainRouteResponse => "explain_route_response",
+    ExplainSurfaceRequestResponse => "explain_surface_request_response",
+    GatewayResponse => "gateway_response",
+    GatewayRoutePreviewResponse => "gateway_route_preview_response",
+    GetBindingResponse => "get_binding_response",
+    GetCacheGcPolicyResponse => "get_cache_gc_policy_response",
+    GetCacheObjectResponse => "get_cache_object_response",
+    GetChangesetResponse => "get_changeset_response",
+    GetChannelResponse => "get_channel_response",
+    GetImageResponse => "get_image_response",
+    GetInstanceSettingsResponse => "get_instance_settings_response",
+    GetPackageAbilityReferenceResponse => "get_package_ability_reference_response",
+    GetPackageDocumentationResponse => "get_package_documentation_response",
+    GetPackageDocumentationSchemaResponse => "get_package_documentation_schema_response",
+    GetPackageOptionResponse => "get_package_option_response",
+    GetPackageResponse => "get_package_response",
+    GetPlacementResponse => "get_placement_response",
+    GetRegistryResponse => "get_registry_response",
+    GetReleaseAbilityGraphResponse => "get_release_ability_graph_response",
+    GetSurfaceTopologyResponse => "get_surface_topology_response",
+    GetWriteAuthorityResponse => "get_write_authority_response",
+    GitDiffResponse => "git_diff_response",
+    GitLogResponse => "git_log_response",
+    IdentityProviderResponse => "identity_provider_response",
+    InstanceMaintenanceTriggerResponse => "instance_maintenance_trigger_response",
+    InstanceOciRouteResponse => "instance_oci_route_response",
+    InvitationResponse => "invitation_response",
+    ListAccessTokensResponse => "list_access_tokens_response",
+    ListAuditResponse => "list_audit_response",
+    ListBinaryCachesResponse => "list_binary_caches_response",
+    ListBindingWriteRevisionsResponse => "list_binding_write_revisions_response",
+    ListBindingsResponse => "list_bindings_response",
+    ListCacheGcDeletionJobsResponse => "list_cache_gc_deletion_jobs_response",
+    ListCacheGcRunsResponse => "list_cache_gc_runs_response",
+    ListCacheIntegrationsResponse => "list_cache_integrations_response",
+    ListChangeRequestsResponse => "list_change_requests_response",
+    ListChangesetsResponse => "list_changesets_response",
+    ListChannelsResponse => "list_channels_response",
+    ListContainerGcBlockersResponse => "list_container_gc_blockers_response",
+    ListContainerGcCandidatesResponse => "list_container_gc_candidates_response",
+    ListContainerGcPlacementActionsResponse => "list_container_gc_placement_actions_response",
+    ListContainerGcRunsResponse => "list_container_gc_runs_response",
+    ListContainerLayersResponse => "list_container_layers_response",
+    ListContainerPlatformsResponse => "list_container_platforms_response",
+    ListContainerPublicationsResponse => "list_container_publications_response",
+    ListContainerReferrersResponse => "list_container_referrers_response",
+    ListContainerRepositoriesResponse => "list_container_repositories_response",
+    ListContainerTagHistoryResponse => "list_container_tag_history_response",
+    ListContainerTagsResponse => "list_container_tags_response",
+    ListContainerUntrackedInventoryResponse => "list_container_untracked_inventory_response",
+    ListDeliveryWorkflowsResponse => "list_delivery_workflows_response",
+    ListDomainsResponse => "list_domains_response",
+    ListEndpointGenerationsResponse => "list_endpoint_generations_response",
+    ListEndpointsResponse => "list_endpoints_response",
+    ListGatewaysResponse => "list_gateways_response",
+    ListImagesResponse => "list_images_response",
+    ListInstanceOciRoutesResponse => "list_instance_oci_routes_response",
+    ListInvitationsResponse => "list_invitations_response",
+    ListMembershipsResponse => "list_memberships_response",
+    ListNetworkPoliciesResponse => "list_network_policies_response",
+    ListNetworkPolicyRevisionsResponse => "list_network_policy_revisions_response",
+    ListObjectPresenceResponse => "list_object_presence_response",
+    ListOperationsResponse => "list_operations_response",
+    ListOrganizationDomainsResponse => "list_organization_domains_response",
+    ListOrganizationsResponse => "list_organizations_response",
+    ListPackageOptionsResponse => "list_package_options_response",
+    ListPackagesResponse => "list_packages_response",
+    ListPlacementEquivalencesResponse => "list_placement_equivalences_response",
+    ListPlacementPoliciesResponse => "list_placement_policies_response",
+    ListPlacementPolicyRevisionsResponse => "list_placement_policy_revisions_response",
+    ListPlacementsResponse => "list_placements_response",
+    ListPopulationTargetsResponse => "list_population_targets_response",
+    ListProjectsResponse => "list_projects_response",
+    ListRegistriesResponse => "list_registries_response",
+    ListRegistryPublicationsResponse => "list_registry_publications_response",
+    ListReleasesResponse => "list_releases_response",
+    ListRetentionRootsResponse => "list_retention_roots_response",
+    ListRetentionSubscriptionsResponse => "list_retention_subscriptions_response",
+    ListRootReasonsResponse => "list_root_reasons_response",
+    ListRoutesResponse => "list_routes_response",
+    ListServiceAccountsResponse => "list_service_accounts_response",
+    ListSigningKeysResponse => "list_signing_keys_response",
+    ListStagedReleasesResponse => "list_staged_releases_response",
+    ListWebhooksResponse => "list_webhooks_response",
+    MembershipResponse => "membership_response",
+    NetworkPolicyResponse => "network_policy_response",
+    NetworkPolicyRevisionResponse => "network_policy_revision_response",
+    OperationDetailResponse => "operation_detail_response",
+    OperationResponse => "operation_response",
+    OrganizationDomainResponse => "organization_domain_response",
+    OrganizationResponse => "organization_response",
+    PackageAbilityDeploymentResponse => "package_ability_deployment_response",
+    PlacementEquivalenceResponse => "placement_equivalence_response",
+    PlacementPolicyResponse => "placement_policy_response",
+    PlacementPolicyRevisionResponse => "placement_policy_revision_response",
+    PlacementResponse => "placement_response",
+    PopulationTargetResponse => "population_target_response",
+    PreviewCacheIntegrationResponse => "preview_cache_integration_response",
+    ProjectResponse => "project_response",
+    RegistryDeletePlanResponse => "registry_delete_plan_response",
+    RegistryMetadataChangeResponse => "registry_metadata_change_response",
+    RegistryMetadataResponse => "registry_metadata_response",
+    RegistryMirrorResponse => "registry_mirror_response",
+    RegistryPublication => "registry_publication",
+    RegistryResponse => "registry_response",
+    RemoveWriteAuthorityResponse => "remove_write_authority_response",
+    RetentionLeaseResponse => "retention_lease_response",
+    RetentionRootResponse => "retention_root_response",
+    RetentionSubscriptionResponse => "retention_subscription_response",
+    RouteAdvertisementResponse => "route_advertisement_response",
+    RouteResponse => "route_response",
+    SearchCacheResponse => "search_cache_response",
+    SearchPackageDocumentationResponse => "search_package_documentation_response",
+    ServiceAccountResponse => "service_account_response",
+    SigningKeyResponse => "signing_key_response",
+    SigningKeyUsageResponse => "signing_key_usage_response",
+    StorageAuthorityDecisionResponse => "storage_authority_decision_response",
+    StorageAuthorityProjection => "storage_authority_projection",
+    TestPlacementPolicyRevisionResponse => "test_placement_policy_revision_response",
+    TopologyDefaultsResponse => "topology_defaults_response",
+    TopologyPlanResponse => "topology_plan_response",
+    WatchOperationResponse => "watch_operation_response",
+    WhoAmIResponse => "who_am_i_response",
+    WriteAuthorityObservationResponse => "write_authority_observation_response",
+}
+
+/// Returns the explicit, stable CLI message kind for a ConnectRPC response.
+pub(super) const fn topology_message_kind<T: HubCliResponse>() -> &'static str {
+    T::CLI_KIND
 }
 
 /// Formats an aligned plain-text table from headers and rows.
@@ -160,16 +344,16 @@ fn format_table_row(cells: &[String], widths: &[usize]) -> String {
 /// # Errors
 ///
 /// Returns an error if the response cannot be serialized as JSON.
-pub(in crate::commands) fn print_topology_message<T: Serialize>(
+pub(in crate::commands) fn print_topology_message<T: Serialize + HubCliResponse>(
     printer: &Printer,
     message: &T,
 ) -> Result<()> {
     let kind = topology_message_kind::<T>();
     let value = snake_case_json(serde_json::to_value(message)?);
-    if print_hub_json(printer, &kind, value.clone()) {
+    if print_hub_json(printer, kind, value.clone()) {
         return Ok(());
     }
-    for line in format_human_response(&kind, &value) {
+    for line in format_human_response(kind, &value) {
         printer.plain(&line);
     }
     Ok(())
@@ -633,10 +817,12 @@ mod tests {
             snake_case_json(serde_json::json!({
                 "nextPageToken": "next",
                 "bindings": [{ "resourceVersion": "7" }],
+                "LeadingUpper": true,
             })),
             serde_json::json!({
                 "next_page_token": "next",
                 "bindings": [{ "resource_version": "7" }],
+                "leading_upper": true,
             })
         );
     }

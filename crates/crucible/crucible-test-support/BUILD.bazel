@@ -1,0 +1,39 @@
+load("@rules_rust//rust:defs.bzl", "rust_test")
+load("//tools/bazel/rules:compile.bzl", "rust_library")
+load("//tools/bazel/rules:rust_package.bzl", "aos_rust_package")
+
+package(default_visibility = ["//visibility:public"])
+
+PACKAGE = aos_rust_package(
+    name = "crucible-test-support",
+    version = "0.1.0",
+    license_expression = "Apache-2.0",
+    license_domain = "apache-host",
+    description = "Shared Crucible replay oracle, schema registry, and test support helpers",
+)
+
+rust_library(
+    name = "crucible_test_support",
+    crate_name = "crucible_test_support",
+    srcs = glob(["src/**/*.rs"]),
+    compile_data = [
+        "data/schema-registry.tsv",
+        "//crates/crucible/crucible-qemu-protocol:control_protocol_version",
+        "//crates/crucible/crucible-qemu-shmem:abi_version",
+    ],
+    crate_root = "src/lib.rs",
+    package = PACKAGE,
+)
+
+rust_test(
+    name = "crucible_test_support_test",
+    crate = ":crucible_test_support",
+    deps = [
+        "@aos_crates//:rustix",
+        "@aos_crates//:serde",
+        "@aos_crates//:serde_json",
+        "@aos_crates//:sha2",
+        "@aos_crates//:tempfile",
+        "@aos_crates//:toml",
+    ],
+)
