@@ -131,30 +131,23 @@ impl PrivateFile {
         max_bytes: usize,
     ) -> Result<Option<Vec<u8>>> {
         let path = self.sidecar_path(suffix);
-        match fs::symlink_metadata(&path) {
-            Ok(metadata) => {
-                private_regular_file(&metadata)?;
-                ensure!(
-                    metadata.len() <= max_bytes as u64,
-                    "issuer sidecar exceeds size bound"
-                );
+        aos_fs::read_regular_optional(
+            &path,
+            aos_fs::RegularReadOptions::nofollow(max_bytes)
+                .require_private()
+                .require_single_link(),
+        )
+        .map_err(|error| match error {
+            aos_fs::FsError::ExceedsLimit { .. } => {
+                anyhow::anyhow!("issuer sidecar exceeds size bound")
             }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(error) => return Err(error.into()),
-        }
-        let mut file = OpenOptions::new()
-            .read(true)
-            .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
-            .open(&path)?;
-        let metadata = file.metadata()?;
-        private_regular_file(&metadata)?;
-        let mut bytes = Vec::new();
-        std::io::Read::read_to_end(&mut file, &mut bytes)?;
-        ensure!(
-            bytes.len() <= max_bytes,
-            "issuer sidecar exceeds size bound"
-        );
-        Ok(Some(bytes))
+            aos_fs::FsError::NotRegularFile
+            | aos_fs::FsError::MultipleHardLinks { .. }
+            | aos_fs::FsError::UnsafeCustody { .. } => {
+                anyhow::anyhow!("issuer journal must be owner-private unlinked regular file")
+            }
+            other => anyhow::Error::new(other),
+        })
     }
 
     pub(super) fn write_private_sidecar(&self, suffix: &str, bytes: &[u8]) -> Result<()> {
@@ -231,12 +224,8 @@ impl PrivateFile {
 fn validate_location(path: &Path, boundary: &HubDataBoundary) -> Result<()> {
     absolute_normal(path)?;
     absolute_normal(&boundary.hub_root)?;
-    let parent = path.parent().context("issuer journal requires parent")?;
-    ensure!(
-        fs::canonicalize(parent)? == parent,
-        "issuer journal directory must not traverse symlinks"
-    );
-    private_directory(&fs::symlink_metadata(parent)?)?;
+    let _ = aos_fs::open_private_parent(path, aos_fs::CustodyPolicy::user_private())
+        .context("issuer journal parent must be an owner-private directory without symlink ancestors")?;
     let hub_root = resolved_boundary(&boundary.hub_root)?;
     ensure!(
         !path.starts_with(&hub_root),

@@ -1,5 +1,7 @@
 //! Unit tests for the native image rollout ability backend.
 
+use std::os::unix::fs::PermissionsExt as _;
+
 use tempfile::TempDir;
 
 use super::*;

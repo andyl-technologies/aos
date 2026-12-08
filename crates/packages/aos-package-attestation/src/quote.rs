@@ -452,27 +452,18 @@ pub(super) fn create_private_quote_output_dir(output_dir: &Path) -> Result<()> {
         }
     }
 
-    let parent = output_dir
-        .parent()
-        .filter(|path| !path.as_os_str().is_empty())
-        .with_context(|| {
-            format!(
-                "quote output directory has no parent: {}",
-                output_dir.display()
-            )
-        })?;
-    let parent_meta = fs::symlink_metadata(parent).with_context(|| {
+    let _ = aos_fs::open_private_parent(
+        output_dir,
+        aos_fs::CustodyPolicy::system_or_user_private()
+            .require_absolute(true)
+            .leaf_mode(0o755),
+    )
+    .with_context(|| {
         format!(
-            "checking quote output directory parent {}",
-            parent.display()
+            "quote output directory parent must be a real directory: {}",
+            output_dir.display()
         )
     })?;
-    if parent_meta.file_type().is_symlink() || !parent_meta.is_dir() {
-        bail!(
-            "quote output directory parent must be a real directory: {}",
-            parent.display()
-        );
-    }
 
     DirBuilder::new()
         .mode(0o700)
@@ -483,26 +474,18 @@ pub(super) fn create_private_quote_output_dir(output_dir: &Path) -> Result<()> {
                 output_dir.display()
             )
         })?;
-    fs::set_permissions(output_dir, fs::Permissions::from_mode(0o700))
-        .with_context(|| format!("securing quote output directory {}", output_dir.display()))?;
-    let metadata = fs::symlink_metadata(output_dir).with_context(|| {
+    aos_fs::open_private_dir(
+        output_dir,
+        aos_fs::CustodyPolicy::system_or_user_private()
+            .require_absolute(true)
+            .enforce_leaf_mode(true),
+    )
+    .with_context(|| {
         format!(
-            "checking private quote output directory {}",
+            "securing private quote output directory {}",
             output_dir.display()
         )
     })?;
-    if metadata.file_type().is_symlink() || !metadata.is_dir() {
-        bail!(
-            "quote output directory must be a real directory: {}",
-            output_dir.display()
-        );
-    }
-    if metadata.permissions().mode() & 0o777 != 0o700 {
-        bail!(
-            "quote output directory must have mode 0700: {}",
-            output_dir.display()
-        );
-    }
     Ok(())
 }
 

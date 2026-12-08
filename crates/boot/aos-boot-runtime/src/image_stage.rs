@@ -948,17 +948,16 @@ fn digest_reader(reader: &mut impl Read) -> Result<String> {
 }
 
 fn read_bounded(path: &Path, size: u64) -> Result<Vec<u8>> {
-    let mut file = OpenOptions::new()
-        .read(true)
-        .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
-        .open(path)?;
-    ensure!(file.metadata()?.is_file(), "metadata is not a regular file");
-    let mut bytes = Vec::new();
-    Read::by_ref(&mut file)
-        .take(size + 1)
-        .read_to_end(&mut bytes)?;
-    ensure!(bytes.len() as u64 <= size, "metadata exceeds its boundary");
-    Ok(bytes)
+    let max_bytes = usize::try_from(size).unwrap_or(usize::MAX);
+    aos_fs::read_regular(path, aos_fs::RegularReadOptions::nofollow(max_bytes)).map_err(|error| {
+        match error {
+            aos_fs::FsError::NotRegularFile => anyhow::anyhow!("metadata is not a regular file"),
+            aos_fs::FsError::ExceedsLimit { .. } => {
+                anyhow::anyhow!("metadata exceeds its boundary")
+            }
+            other => anyhow::Error::new(other),
+        }
+    })
 }
 
 fn string<'a>(value: &'a Value, key: &str) -> Result<&'a str> {

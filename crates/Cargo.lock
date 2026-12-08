@@ -212,6 +212,7 @@ dependencies = [
  "anyhow",
  "aos-activation",
  "aos-core",
+ "aos-fs",
  "aos-module-format",
  "rustix",
  "serde",
@@ -255,6 +256,7 @@ dependencies = [
  "aos-activation",
  "aos-artifact-evidence",
  "aos-core",
+ "aos-fs",
  "aos-module-format",
  "libc",
  "serde",
@@ -298,6 +300,7 @@ dependencies = [
  "anyhow",
  "aos-activation",
  "aos-core",
+ "aos-fs",
  "aos-module-format",
  "aos-nix",
  "aos-systemd-client",
@@ -362,6 +365,9 @@ dependencies = [
 [[package]]
 name = "aos-boot-identity"
 version = "0.1.0"
+dependencies = [
+ "aos-fs",
+]
 
 [[package]]
 name = "aos-boot-media"
@@ -783,6 +789,7 @@ dependencies = [
  "anyhow",
  "aos-assessment",
  "aos-core",
+ "aos-fs",
  "aos-hub-api",
  "aos-hub-client",
  "aos-hub-db",
@@ -1308,6 +1315,7 @@ dependencies = [
  "anyhow",
  "aos-activation",
  "aos-core",
+ "aos-fs",
  "aos-module-format",
  "aos-nix",
  "aos-sshsig",

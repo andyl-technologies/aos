@@ -11,6 +11,7 @@ systemd-parser-tests = []
 [dependencies]
 aos-module-format.workspace = true
 aos-core.workspace = true
+aos-fs.workspace = true
 aos-nix.workspace = true
 anyhow.workspace = true
 aos-activation.workspace = true

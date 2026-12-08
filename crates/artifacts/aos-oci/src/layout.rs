@@ -79,25 +79,18 @@ fn open_regular_at(directory: &File, name: &str) -> Result<File> {
         !name.is_empty() && !name.contains('/'),
         "OCI layout file name must be one component"
     );
-    let descriptor = rustix::fs::openat(
+    aos_fs::open_regular_at(
         directory,
-        name,
-        rustix::fs::OFlags::RDONLY | rustix::fs::OFlags::CLOEXEC | rustix::fs::OFlags::NOFOLLOW,
-        rustix::fs::Mode::empty(),
+        std::ffi::OsStr::new(name),
+        aos_fs::OpenRegularOptions::nofollow().require_single_link(),
     )
-    .with_context(|| format!("opening OCI layout file {name}"))?;
-    let file = File::from(descriptor);
-    let metadata = file.metadata()?;
-    ensure!(metadata.is_file(), "OCI layout entry is not a regular file");
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt as _;
-        ensure!(
-            metadata.nlink() == 1,
-            "OCI layout files must not be hard-linked"
-        );
-    }
-    Ok(file)
+    .map_err(|error| match error {
+        aos_fs::FsError::NotRegularFile => anyhow::anyhow!("OCI layout entry is not a regular file"),
+        aos_fs::FsError::MultipleHardLinks { .. } => {
+            anyhow::anyhow!("OCI layout files must not be hard-linked")
+        }
+        other => anyhow::Error::new(other).context(format!("opening OCI layout file {name}")),
+    })
 }
 
 /// The verified, selected runnable image projection of an OCI layout.
@@ -366,15 +359,12 @@ fn read_limited_file(file: &mut File, label: &str, limit: usize) -> Result<Vec<u
         metadata.len() <= limit_u64,
         "{label} exceeds the {limit}-byte limit"
     );
-    let mut bytes = Vec::with_capacity(metadata.len() as usize);
-    let read_cap = limit_u64
-        .checked_add(1)
-        .context("file limit overflow")?;
-    file.take(read_cap)
-        .read_to_end(&mut bytes)
-        .with_context(|| format!("reading {label}"))?;
-    ensure!(bytes.len() <= limit, "{label} changed or exceeds its limit");
-    Ok(bytes)
+    aos_fs::read_bounded(file, limit).map_err(|error| match error {
+        aos_fs::FsError::ExceedsLimit { .. } => {
+            anyhow::anyhow!("{label} changed or exceeds its limit")
+        }
+        other => anyhow::Error::new(other).context(format!("reading {label}")),
+    })
 }
 
 #[cfg(test)]

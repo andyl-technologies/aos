@@ -8,6 +8,7 @@ description = "Platform facts acquisition, configuration authorization, and firs
 [dependencies]
 aos-nix.workspace = true
 aos-core.workspace = true
+aos-fs.workspace = true
 aos-sshsig.workspace = true
 aos-module-format = { workspace = true }
 aos-activation.workspace = true

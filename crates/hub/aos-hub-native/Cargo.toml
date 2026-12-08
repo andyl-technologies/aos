@@ -6,6 +6,7 @@ license.workspace = true
 description = "Multi-tenant AOS registry management WebUI and read index"
 
 [dependencies]
+aos-fs.workspace = true
 aos-registry-client = { workspace = true }
 aos-nar.workspace = true
 aos-hub-model = { workspace = true }

@@ -6,7 +6,7 @@
 //! a converged resource from an older semantic revision.
 
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read as _, Write as _};
+use std::io::{self, Write as _};
 use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _, symlink};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -467,36 +467,24 @@ fn media_token_byte(byte: u8) -> bool {
 }
 
 fn read_bounded_regular(path: &Path) -> Result<Vec<u8>> {
-    let mut file = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(path)
-        .with_context(|| format!("opening regular file {}", path.display()))?;
-    let metadata = file
-        .metadata()
-        .with_context(|| format!("inspecting regular file {}", path.display()))?;
-    ensure!(metadata.is_file(), "checked object is not a regular file");
-    ensure!(
-        metadata.len() <= MAX_CONTENT_BYTES,
-        "checked object exceeds the transaction blob bound"
-    );
-    let mut bytes = Vec::with_capacity(metadata.len() as usize);
-    (&mut file)
-        .take(MAX_CONTENT_BYTES + 1)
-        .read_to_end(&mut bytes)
-        .with_context(|| format!("reading regular file {}", path.display()))?;
-    ensure!(
-        bytes.len() as u64 <= MAX_CONTENT_BYTES,
-        "checked object grew beyond the transaction blob bound"
-    );
-    let after = file
-        .metadata()
-        .with_context(|| format!("reinspecting regular file {}", path.display()))?;
-    ensure!(
-        after.len() == metadata.len(),
-        "checked object changed while it was read"
-    );
-    Ok(bytes)
+    let max_bytes = usize::try_from(MAX_CONTENT_BYTES).unwrap_or(usize::MAX);
+    aos_fs::read_regular(
+        path,
+        aos_fs::RegularReadOptions::nofollow(max_bytes).require_unchanged(),
+    )
+    .map_err(|error| match error {
+        aos_fs::FsError::NotRegularFile => {
+            anyhow::anyhow!("checked object is not a regular file")
+        }
+        aos_fs::FsError::ExceedsLimit { .. } => {
+            anyhow::anyhow!("checked object exceeds the transaction blob bound")
+        }
+        aos_fs::FsError::ChangedDuringRead { .. } => {
+            anyhow::anyhow!("checked object changed while it was read")
+        }
+        other => anyhow::Error::new(other)
+            .context(format!("reading regular file {}", path.display())),
+    })
 }
 
 fn read_metadata(path: &Path) -> Result<ObjectMetadata> {

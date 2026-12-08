@@ -13,7 +13,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result, ensure};
-use rustix::fs::{FileType, FlockOperation, Mode, OFlags, fchmod, flock, fstat, mkdirat, openat};
+use rustix::fs::{FileType, FlockOperation, Mode, OFlags, flock, fstat, openat};
 use rustix::io::Errno;
 
 const DEFAULT_LOCK_FILE: &str = ".lock";
@@ -125,50 +125,14 @@ impl StateDirLock {
 /// Traverses `root` component-by-component with `O_NOFOLLOW | O_DIRECTORY`,
 /// creating missing components and enforcing `0o700` on the leaf directory.
 fn ensure_private_state_dir(root: &Path) -> Result<OwnedFd> {
-    ensure!(root.is_absolute(), "state root must be an absolute path");
-    let mut components = root.components();
-    ensure!(
-        matches!(components.next(), Some(Component::RootDir)),
-        "state root must start at /"
-    );
-
-    let mut current = openat(
-        rustix::fs::CWD,
-        "/",
-        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
-        Mode::empty(),
+    aos_fs::open_private_dir(
+        root,
+        aos_fs::CustodyPolicy::system_or_user_private()
+            .require_absolute(true)
+            .create_missing(true)
+            .enforce_leaf_mode(true),
     )
-    .context("opening filesystem root")?;
-
-    let mut has_component = false;
-    for component in components {
-        let Component::Normal(segment) = component else {
-            anyhow::bail!("state root path is not normalized: {}", root.display());
-        };
-        has_component = true;
-        current = open_or_create_dir_nofollow(&current, segment)
-            .with_context(|| format!("opening state root component {:?}", segment))?;
-    }
-    ensure!(has_component, "state root cannot be /");
-
-    fchmod(&current, Mode::from_raw_mode(0o700))
-        .with_context(|| format!("setting 0700 permissions on {}", root.display()))?;
-    Ok(current)
-}
-
-fn open_or_create_dir_nofollow(parent: &OwnedFd, segment: &std::ffi::OsStr) -> Result<OwnedFd> {
-    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-    match openat(parent, segment, flags, Mode::empty()) {
-        Ok(fd) => Ok(fd),
-        Err(Errno::NOENT) => {
-            match mkdirat(parent, segment, Mode::from_raw_mode(0o700)) {
-                Ok(()) | Err(Errno::EXIST) => {}
-                Err(error) => return Err(error.into()),
-            }
-            openat(parent, segment, flags, Mode::empty()).map_err(Into::into)
-        }
-        Err(error) => Err(error.into()),
-    }
+    .with_context(|| format!("ensuring private state directory {}", root.display()))
 }
 
 fn validate_lock_name(name: &str) -> Result<()> {

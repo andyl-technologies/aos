@@ -1,63 +1,31 @@
 //! Bounded private canonical documents, published without following or replacing links.
 
 use std::fs::File;
-use std::io::{Read as _, Write as _};
-use std::path::{Component, Path};
+use std::io::Write as _;
+use std::os::fd::OwnedFd;
+use std::path::Path;
 
 use anyhow::{ensure, Context, Result};
-use rustix::fs::{AtFlags, FileType, Mode, OFlags, RenameFlags};
-use std::os::fd::OwnedFd;
+use rustix::fs::{FileType, Mode, OFlags, RenameFlags};
 
 use super::MAX_DOCUMENT_BYTES;
 
-fn inspect_directory(fd: &OwnedFd, private: bool) -> Result<()> {
+fn inspect_private_directory(fd: &OwnedFd) -> Result<()> {
     let stat = rustix::fs::fstat(fd)?;
     let mode = stat.st_mode;
     let owner = stat.st_uid == 0 || stat.st_uid == rustix::process::geteuid().as_raw();
-    let root_sticky = stat.st_uid == 0 && mode & 0o1000 != 0;
     ensure!(
-        FileType::from_raw_mode(mode) == FileType::Directory
-            && owner
-            && (mode & 0o022 == 0 || (!private && root_sticky))
-            && (!private || mode & 0o077 == 0),
-        "operator directory custody is invalid (owner {}, mode {:o}, private {})",
+        FileType::from_raw_mode(mode) == FileType::Directory && owner && mode & 0o077 == 0,
+        "operator directory custody is invalid (owner {}, mode {:o})",
         stat.st_uid,
         mode & 0o7777,
-        private
     );
     Ok(())
 }
 
 fn parent(path: &Path) -> Result<(OwnedFd, &std::ffi::OsStr)> {
-    let name = path
-        .file_name()
-        .context("operator output filename absent")?;
-    ensure!(name != "." && name != "..", "operator filename invalid");
-    let directory = path.parent().context("operator parent absent")?;
-    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-    let mut fd = rustix::fs::open(
-        if path.is_absolute() {
-            Path::new("/")
-        } else {
-            Path::new(".")
-        },
-        flags,
-        Mode::empty(),
-    )?;
-    inspect_directory(&fd, false)?;
-    for component in directory.components() {
-        let Component::Normal(name) = component else {
-            ensure!(
-                matches!(component, Component::RootDir | Component::CurDir),
-                "operator path cannot contain parent traversal"
-            );
-            continue;
-        };
-        fd = rustix::fs::openat(&fd, name, flags, Mode::empty())?;
-        inspect_directory(&fd, false)?;
-    }
-    inspect_directory(&fd, true)?;
-    Ok((fd, name))
+    aos_fs::open_private_parent(path, aos_fs::CustodyPolicy::system_or_user_private())
+        .context("validating operator private parent directory")
 }
 
 fn write_file(directory: &OwnedFd, name: &str, bytes: &[u8]) -> Result<()> {
@@ -97,7 +65,7 @@ pub(super) fn publish_directory(path: &Path, documents: &[(&str, Vec<u8>)]) -> R
         OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
         Mode::empty(),
     )?;
-    inspect_directory(&directory, true)?;
+    inspect_private_directory(&directory)?;
     for (filename, bytes) in documents {
         write_file(&directory, filename, bytes)?;
     }
@@ -111,38 +79,24 @@ pub(super) fn publish_directory(path: &Path, documents: &[(&str, Vec<u8>)]) -> R
 
 pub(super) fn read_file(path: &Path) -> Result<Vec<u8>> {
     let (parent, name) = parent(path)?;
-    let fd = rustix::fs::openat(
+    aos_fs::read_regular_at(
         &parent,
         name,
-        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK,
-        Mode::empty(),
-    )?;
-    let before = rustix::fs::fstat(&fd)?;
-    ensure!(
-        FileType::from_raw_mode(before.st_mode) == FileType::RegularFile
-            && before.st_mode & 0o077 == 0
-            && before.st_nlink == 1
-            && (before.st_uid == 0 || before.st_uid == rustix::process::geteuid().as_raw())
-            && before.st_size >= 0
-            && before.st_size as u64 <= MAX_DOCUMENT_BYTES as u64,
-        "operator input custody or size is invalid"
-    );
-    let mut file = File::from(fd);
-    let mut bytes = Vec::new();
-    std::io::Read::by_ref(&mut file)
-        .take((MAX_DOCUMENT_BYTES + 1) as u64)
-        .read_to_end(&mut bytes)?;
-    let after = rustix::fs::fstat(&file)?;
-    let current = rustix::fs::statat(&parent, name, AtFlags::SYMLINK_NOFOLLOW)?;
-    ensure!(
-        bytes.len() <= MAX_DOCUMENT_BYTES
-            && bytes.len() as u64 == before.st_size as u64
-            && before.st_dev == current.st_dev
-            && before.st_ino == current.st_ino
-            && before.st_size == after.st_size
-            && before.st_mtime == after.st_mtime
-            && before.st_mtime_nsec == after.st_mtime_nsec,
-        "operator input changed during bounded read"
-    );
-    Ok(bytes)
+        aos_fs::RegularReadOptions::nofollow(MAX_DOCUMENT_BYTES)
+            .require_private()
+            .require_single_link()
+            .require_unchanged(),
+    )
+    .map_err(|error| match error {
+        aos_fs::FsError::ChangedDuringRead { .. } => {
+            anyhow::anyhow!("operator input changed during bounded read")
+        }
+        aos_fs::FsError::NotRegularFile
+        | aos_fs::FsError::MultipleHardLinks { .. }
+        | aos_fs::FsError::UnsafeCustody { .. }
+        | aos_fs::FsError::ExceedsLimit { .. } => {
+            anyhow::anyhow!("operator input custody or size is invalid")
+        }
+        other => anyhow::Error::new(other),
+    })
 }
