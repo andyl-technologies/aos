@@ -75,6 +75,8 @@ acquisition timer's period.
 * `Orphaned.crash`, `orphaned_refuses`: an orphaned lease stays orphaned
   through a crash and refuses every renewal, write, and release.
 * `Supply.numbers`: numbered tokens never run out.
+* `Waiting.step`, `turn_enabled`, `turn_progress`, `step_stable`: the four
+  obligations of the leads-to rule, one theorem each.
 * `reacquired_eventually`: an orphaned lease is acquired again on every run
   in which time passes and one replica keeps trying.
 * `reacquired_can_reach`: the same exit as plain reachability.
@@ -316,91 +318,105 @@ theorem lapsed_of_remaining {a : α} {s : Sys α τ ρ} (none_ : remaining a s =
     simp only [lapsed, decide_eq_true_eq]
     omega
 
+/-- The lease has not been acquired since generation `g`, and while it is
+still at `g` nobody holds it. This is what the wait for a takeover keeps. -/
+def Waiting [DecidableEq τ] (g : Nat) (s : Sys α τ ρ) : Prop :=
+  g ≤ s.lease.generation ∧ (s.lease.generation = g → Orphaned s.lease)
+
+/-- Every step keeps the wait: an orphaned lease allows only an acquisition,
+which ends the wait, or a crash, which leaves it orphaned. -/
+theorem Waiting.step [DecidableEq α] [DecidableEq τ] {g : Nat} {s t : Sys α τ ρ}
+    (waiting : Waiting g s) (step : Step tm s t) : Waiting g t := by
+  obtain ⟨atLeast, orphaned⟩ := waiting
+  cases step with
+  | inr passed =>
+    obtain ⟨_, rfl⟩ := passed
+    exact ⟨atLeast, orphaned⟩
+  | inl acted =>
+    obtain ⟨e, allowed, _, rfl⟩ := acted
+    have grows : s.lease.generation ≤ (Lease.apply tm s.lease e).generation :=
+      (step_extends ⟨e, allowed, rfl⟩).1
+    refine ⟨Nat.le_trans atLeast grows, fun same => ?_⟩
+    have after : (Lease.apply tm s.lease e).generation = g := same
+    have before : s.lease.generation = g := by omega
+    rcases orphaned_refuses (orphaned before) allowed with ⟨b, now, token, rfl⟩ | ⟨b, rfl⟩
+    · have bumped := acquire_bumps (tm := tm) s.lease b now token
+      omega
+    · exact (orphaned before).crash (tm := tm) b
+
+/-- The actor whose turn it is can act: once no time remains the acquirer's
+attempt with a fresh token is allowed, and before that time can pass. -/
+theorem turn_enabled [DecidableEq α] [DecidableEq τ] (a : α) (supply : Supply α τ)
+    (s : Sys α τ ρ) : Enabled (fair tm a (turn a s)) s := by
+  unfold turn
+  split
+  · next none_ =>
+    obtain ⟨token, unused_⟩ := supply s.lease.grants
+    exact ⟨_, token, ⟨lapsed_of_remaining none_, unused_⟩, rfl⟩
+  · exact ⟨_, 1, Nat.one_pos, rfl⟩
+
+/-- The turn makes progress: the acquirer's attempt acquires, and the passage
+of time lowers the seconds remaining. -/
+theorem turn_progress [DecidableEq α] [DecidableEq τ] {a : α} {g : Nat} {s t : Sys α τ ρ}
+    (atLeast : g ≤ s.lease.generation) (taken : fair tm a (turn a s) s t) :
+    g < t.lease.generation ∨ remaining a t < remaining a s := by
+  unfold turn at taken
+  split at taken
+  · obtain ⟨token, _, rfl⟩ := taken
+    exact .inl (Nat.lt_succ_of_le atLeast)
+  · next some_ =>
+    obtain ⟨seconds, positive, rfl⟩ := taken
+    refine .inr ?_
+    unfold remaining at some_ ⊢
+    cases held : s.lease.holder with
+    | none => simp only [held] at some_; exact absurd trivial some_
+    | some h =>
+      simp only [held] at some_
+      simp only [Clock.apply]
+      omega
+
+/-- Whose turn it is depends on the seconds remaining alone, so a step that
+does not raise them lowers them or leaves the turn where it was. -/
+theorem turn_of_remaining {a : α} {s t : Sys α τ ρ} (le : remaining a t ≤ remaining a s) :
+    remaining a t < remaining a s ∨ (remaining a t = remaining a s ∧ turn a t = turn a s) := by
+  cases Nat.lt_or_eq_of_le le with
+  | inl lower => exact .inl lower
+  | inr equal => exact .inr ⟨equal, by unfold turn; rw [equal]⟩
+
+/-- Any step of a waiting lease acquires it, lowers the seconds remaining, or
+leaves them and the turn as they were. -/
+theorem step_stable [DecidableEq α] [DecidableEq τ] {a : α} {g : Nat} {s t : Sys α τ ρ}
+    (waiting : Waiting g s) (short : ¬ g < s.lease.generation) (step : Step tm s t) :
+    g < t.lease.generation ∨ remaining a t < remaining a s ∨
+      (remaining a t = remaining a s ∧ turn a t = turn a s) := by
+  obtain ⟨atLeast, orphaned⟩ := waiting
+  have same : s.lease.generation = g := by omega
+  cases step with
+  | inr passed =>
+    obtain ⟨seconds, rfl⟩ := passed
+    refine .inr (turn_of_remaining ?_)
+    unfold remaining
+    cases held : s.lease.holder with
+    | none => exact Nat.le_refl _
+    | some h => simp only [Clock.apply]; omega
+  | inl acted =>
+    obtain ⟨e, allowed, _, rfl⟩ := acted
+    rcases orphaned_refuses (orphaned same) allowed with ⟨b, now, token, rfl⟩ | ⟨b, rfl⟩
+    · exact .inl (Nat.lt_succ_of_le atLeast)
+    · exact .inr (turn_of_remaining (Nat.le_refl _))
+
 /-- The obligations of the leads-to rule for an orphaned lease last acquired
 as generation `g`: until it is acquired again it stays orphaned, time lowers
 the seconds remaining, and at zero the acquirer's attempt is allowed. -/
 def ranking [DecidableEq α] [DecidableEq τ] (tm : Timing) (a : α) (supply : Supply α τ)
     (g : Nat) :
     Ranking (Step (α := α) (τ := τ) (ρ := ρ) tm) (fair tm a) (fun s => g < s.lease.generation)
-      (fun s => g ≤ s.lease.generation ∧ (s.lease.generation = g → Orphaned s.lease))
-      (fun x y : Nat => x < y) :=
+      (Waiting g) (fun x y : Nat => x < y) :=
   Ranking.nat (remaining a) (turn a)
-    (by
-      intro s t ⟨atLeast, orphaned⟩ step
-      cases step with
-      | inr passed =>
-        obtain ⟨_, rfl⟩ := passed
-        exact ⟨atLeast, orphaned⟩
-      | inl acted =>
-        obtain ⟨e, allowed, _, rfl⟩ := acted
-        cases e with
-        | acquire b now token =>
-          exact ⟨Nat.le_succ_of_le atLeast, fun same => by simp only [Lease.apply] at same; omega⟩
-        | crash b => exact ⟨atLeast, fun same => (orphaned same).crash (tm := tm) b⟩
-        | renew b now =>
-          refine ⟨by simp only [Lease.apply]; split <;> exact atLeast, fun same => ?_⟩
-          have unchanged : s.lease.generation = g := by
-            simp only [Lease.apply] at same; split at same <;> exact same
-          exact absurd allowed (by simp [Allowed, orphaned unchanged b])
-        | write b now v =>
-          refine ⟨by simp only [Lease.apply]; split <;> exact atLeast, fun same => ?_⟩
-          have unchanged : s.lease.generation = g := by
-            simp only [Lease.apply] at same; split at same <;> exact same
-          exact absurd allowed (by simp [Allowed, orphaned unchanged b])
-        | release b =>
-          exact ⟨atLeast, fun same => absurd allowed (by simp [Allowed, orphaned same b])⟩)
-    (by
-      intro s _ _
-      unfold turn
-      split
-      · next none_ =>
-        obtain ⟨token, unused_⟩ := supply s.lease.grants
-        exact ⟨_, token, ⟨lapsed_of_remaining none_, unused_⟩, rfl⟩
-      · exact ⟨_, 1, Nat.one_pos, rfl⟩)
-    (by
-      intro s t ⟨atLeast, _⟩ _ taken
-      unfold turn at taken
-      split at taken
-      · obtain ⟨token, _, rfl⟩ := taken
-        exact .inl (Nat.lt_succ_of_le atLeast)
-      · next some_ =>
-        obtain ⟨seconds, positive, rfl⟩ := taken
-        refine .inr ?_
-        unfold remaining at some_ ⊢
-        cases held : s.lease.holder with
-        | none => simp only [held] at some_; exact absurd trivial some_
-        | some h =>
-          simp only [held] at some_
-          simp only [Clock.apply]
-          omega)
-    (by
-      intro s t ⟨atLeast, orphaned⟩ short step
-      have same : s.lease.generation = g := by omega
-      -- The choice of actor depends on the seconds remaining alone.
-      have byRank : remaining a t ≤ remaining a s →
-          remaining a t < remaining a s ∨
-            (remaining a t = remaining a s ∧ turn a t = turn a s) := by
-        intro le
-        cases Nat.lt_or_eq_of_le le with
-        | inl lower => exact .inl lower
-        | inr equal => exact .inr ⟨equal, by unfold turn; rw [equal]⟩
-      cases step with
-      | inr passed =>
-        obtain ⟨seconds, rfl⟩ := passed
-        refine .inr (byRank ?_)
-        unfold remaining
-        cases held : s.lease.holder with
-        | none => exact Nat.le_refl _
-        | some h => simp only [Clock.apply]; omega
-      | inl acted =>
-        obtain ⟨e, allowed, _, rfl⟩ := acted
-        cases orphaned_refuses (orphaned same) allowed with
-        | inl acquired =>
-          obtain ⟨b, now, token, rfl⟩ := acquired
-          exact .inl (Nat.lt_succ_of_le atLeast)
-        | inr crashed =>
-          obtain ⟨b, rfl⟩ := crashed
-          exact .inr (byRank (Nat.le_refl _)))
+    (fun _ _ waiting step => waiting.step step)
+    (fun s _ _ => turn_enabled a supply s)
+    (fun _ _ waiting _ taken => turn_progress waiting.1 taken)
+    (fun _ _ waiting short step => step_stable waiting short step)
 
 /-- **An orphaned lease is taken over.** On every run in which time keeps
 passing and the replica `a` keeps trying to acquire, a lease that nobody holds
