@@ -1,12 +1,12 @@
 //! Router-level proofs that refused hybrid upload requests never poll a body.
 
 use super::*;
-use aos_hub_db::hybrid_ingress::body_sha256;
-use aos_hub_db::hybrid_ingress::HybridIngressKey;
 use aos_hub_db::hybrid_ingress::HYBRID_INGRESS_HEADER;
+use aos_hub_db::hybrid_ingress::HybridIngressKey;
+use aos_hub_db::hybrid_ingress::body_sha256;
+use axum::Router;
 use axum::body::{Body, Bytes};
 use axum::response::IntoResponse as _;
-use axum::Router;
 use std::sync::Arc;
 use std::task::Poll;
 use tower::ServiceExt as _;
@@ -219,6 +219,7 @@ async fn unregistered_oci_prefix_does_not_gain_phase_body_admission() {
 #[tokio::test]
 async fn compact_authenticated_metadata_reaches_body_handler() {
     let key = Arc::new(HybridIngressKey::new([31; 32]).unwrap());
+    let db = Arc::new(Database::open_in_memory().await.unwrap());
     let uri = "/aos.hub.v1.BinaryCacheService/UploadObject/cache/ticket/path";
     let body = b"{\"size\":0,\"sha256\":\"test\"}";
     let signed = assertion(Method::PUT, uri, Some("complete"), body);
@@ -230,7 +231,7 @@ async fn compact_authenticated_metadata_reaches_body_handler() {
         .body(Body::from(body.as_slice()))
         .unwrap();
 
-    let response = router(key, None).oneshot(request).await.unwrap();
+    let response = router(key, Some(db)).oneshot(request).await.unwrap();
 
     assert_eq!(response.status(), StatusCode::NO_CONTENT);
 }

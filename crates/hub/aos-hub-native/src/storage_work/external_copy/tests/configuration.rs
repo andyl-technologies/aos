@@ -6,18 +6,18 @@ use std::sync::Arc;
 use aos_hub_api::hub_v1 as pb;
 use aos_hub_db::db::Database;
 use aos_hub_db::db::TokenAuth;
+use aos_hub_db::storage_authority::PhysicalStorageAuthorityId;
 use aos_hub_db::storage_authority::lease::BoundedLeaseRevocationPolicy;
 use aos_hub_db::storage_authority::lease::LeaseCohort;
 use aos_hub_db::storage_authority::lease::LeaseEffect;
 use aos_hub_db::storage_authority::lease::LeaseInteger;
 use aos_hub_db::storage_authority::lease::LeasePurpose;
 use aos_hub_db::storage_authority::lease::LeaseTimingProfile;
-use aos_hub_db::storage_authority::PhysicalStorageAuthorityId;
 use aos_hub_model::domain::Permission;
 use aos_hub_model::domain::Principal;
 use aos_hub_model::domain::Scope;
 use aos_hub_service::service::RpcService;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 use crate::{
     auth::jwt::JwtKeys, authority_journal::IssuerInstallation,
@@ -337,9 +337,7 @@ pub(super) async fn configure_bindings(
         installation,
         hub_root: root.join("hub"),
         hub_sqlite_file: None,
-        policy: BoundedLeaseRevocationPolicy {
-            timing_profile: timing,
-        },
+        policy: BoundedLeaseRevocationPolicy::new(timing),
         clock_uncertainty: LeaseInteger::new(2).unwrap(),
         clock_commit_latency: LeaseInteger::new(1).unwrap(),
         clock_recovery: None,

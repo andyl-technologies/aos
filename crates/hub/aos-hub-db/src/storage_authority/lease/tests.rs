@@ -5,12 +5,10 @@ mod observation;
 
 use std::cell::RefCell;
 
-use anyhow::{ensure, Result};
+use anyhow::{Result, ensure};
 use ed25519_dalek::{Signer, SigningKey};
 
 use super::*;
-use crate::storage_authority::canonical_digest;
-use crate::storage_authority::control::StorageAuthorityPublication;
 use crate::storage_authority::ApproveStorageAuthorityAlias;
 use crate::storage_authority::AssociateStorageAuthorityBinding;
 use crate::storage_authority::AttestStorageAuthorityExclusivity;
@@ -21,6 +19,8 @@ use crate::storage_authority::StorageAuthorityAdmissionState;
 use crate::storage_authority::StorageAuthorityAliasSpec;
 use crate::storage_authority::StorageAuthorityCredentialMember;
 use crate::storage_authority::StorageAuthorityHost;
+use crate::storage_authority::canonical_digest;
+use crate::storage_authority::control::StorageAuthorityPublication;
 
 const EXECUTOR: &str = "qualified-executor";
 const KEY_ID: &str = "external-issuer-one";
@@ -158,9 +158,7 @@ fn journal(publication: &StorageAuthorityPublication) -> EpochLeaseIssuerJournal
     EpochLeaseIssuerJournal::initialize_fresh_namespace(
         publication,
         EXECUTOR,
-        BoundedLeaseRevocationPolicy {
-            timing_profile: profile(),
-        },
+        BoundedLeaseRevocationPolicy::new(profile()),
         clock(100),
     )
     .unwrap()
@@ -322,20 +320,24 @@ async fn closed_canonical_parser_rejects_duplicates_unknown_fields_whitespace_an
         text.replacen("\"protocol_version\":1", "\"protocol_version\":2", 1),
         text.replacen("\"put\"", "\"arbitrary_code\"", 1),
     ] {
-        assert!(validate(
-            changed.as_bytes(),
-            &publication,
-            &fresh_floor(&publication),
-            101
-        )
-        .is_err());
+        assert!(
+            validate(
+                changed.as_bytes(),
+                &publication,
+                &fresh_floor(&publication),
+                101
+            )
+            .is_err()
+        );
     }
-    assert!(keys()
-        .1
-        .verify(&vec![b' '; MAX_EPOCH_LEASE_BYTES + 1])
-        .unwrap_err()
-        .to_string()
-        .contains("too large"));
+    assert!(
+        keys()
+            .1
+            .verify(&vec![b' '; MAX_EPOCH_LEASE_BYTES + 1])
+            .unwrap_err()
+            .to_string()
+            .contains("too large")
+    );
 }
 
 #[tokio::test]
@@ -344,17 +346,21 @@ async fn verifier_rejects_wrong_external_pin_tampering_and_other_signature_domai
     let bytes = issue(&publication, &RefCell::new(journal(&publication)), 100).await;
     let (_, verifier) = keys();
     let other = SigningKey::from_bytes(&[8; 32]).verifying_key().to_bytes();
-    assert!(EpochLeaseVerifier::from_bytes(KEY_ID.into(), &other)
+    assert!(
+        EpochLeaseVerifier::from_bytes(KEY_ID.into(), &other)
+            .unwrap()
+            .verify(&bytes)
+            .is_err()
+    );
+    assert!(
+        EpochLeaseVerifier::from_bytes(
+            "other-key".into(),
+            &SigningKey::from_bytes(&[7; 32]).verifying_key().to_bytes()
+        )
         .unwrap()
         .verify(&bytes)
-        .is_err());
-    assert!(EpochLeaseVerifier::from_bytes(
-        "other-key".into(),
-        &SigningKey::from_bytes(&[7; 32]).verifying_key().to_bytes()
-    )
-    .unwrap()
-    .verify(&bytes)
-    .is_err());
+        .is_err()
+    );
     let payload = verifier.verify(&bytes).unwrap();
     let mut wrong_domain = b"aos.external-authority-denial.v1\0".to_vec();
     wrong_domain.extend(serde_json::to_vec(&payload).unwrap());
@@ -365,11 +371,13 @@ async fn verifier_rejects_wrong_external_pin_tampering_and_other_signature_domai
         hex::encode(signature.to_bytes())
     );
     // This envelope is otherwise canonical and reaches signature verification.
-    assert!(verifier
-        .verify(tampered.as_bytes())
-        .unwrap_err()
-        .to_string()
-        .contains("signature"));
+    assert!(
+        verifier
+            .verify(tampered.as_bytes())
+            .unwrap_err()
+            .to_string()
+            .contains("signature")
+    );
     let text = String::from_utf8(bytes)
         .unwrap()
         .replace("\"not_after\":\"130\"", "\"not_after\":\"129\"");
@@ -383,9 +391,11 @@ async fn issuance_requires_exact_publication_and_credential_not_cached_projectio
     let journal = journal(&publication);
     let mut fork = publication.clone();
     fork.aliases[0].equivalence_evidence_digest = "6".repeat(64);
-    assert!(journal
-        .prepare_issue(&fork, cohort(&fork), KEY_ID, 130, clock(100))
-        .is_err());
+    assert!(
+        journal
+            .prepare_issue(&fork, cohort(&fork), KEY_ID, 130, clock(100))
+            .is_err()
+    );
     for field in 0..6 {
         let mut changed = cohort(&publication);
         match field {
@@ -396,9 +406,11 @@ async fn issuance_requires_exact_publication_and_credential_not_cached_projectio
             4 => changed.alias.spec.bucket = "different-bucket".into(),
             _ => changed.executor_identity = "other-executor".into(),
         }
-        assert!(journal
-            .prepare_issue(&publication, changed, KEY_ID, 130, clock(100))
-            .is_err());
+        assert!(
+            journal
+                .prepare_issue(&publication, changed, KEY_ID, 130, clock(100))
+                .is_err()
+        );
     }
 }
 
@@ -411,15 +423,17 @@ async fn purpose_prefix_effect_and_list_credential_are_separate() {
         "/managed/binding",
         "managed//binding",
     ] {
-        assert!(LeaseCohort::from_publication(
-            &publication,
-            EXECUTOR,
-            "association-one",
-            LeasePurpose::Write,
-            prefix,
-            vec![LeaseEffect::Put]
-        )
-        .is_err());
+        assert!(
+            LeaseCohort::from_publication(
+                &publication,
+                EXECUTOR,
+                "association-one",
+                LeasePurpose::Write,
+                prefix,
+                vec![LeaseEffect::Put]
+            )
+            .is_err()
+        );
     }
     for effects in [
         vec![],
@@ -427,34 +441,40 @@ async fn purpose_prefix_effect_and_list_credential_are_separate() {
         vec![LeaseEffect::MultipartComplete, LeaseEffect::Put],
         vec![LeaseEffect::ConditionalDelete],
     ] {
-        assert!(LeaseCohort::from_publication(
+        assert!(
+            LeaseCohort::from_publication(
+                &publication,
+                EXECUTOR,
+                "association-one",
+                LeasePurpose::Write,
+                "managed/binding",
+                effects
+            )
+            .is_err()
+        );
+    }
+    assert!(
+        LeaseCohort::from_publication(
             &publication,
             EXECUTOR,
             "association-one",
-            LeasePurpose::Write,
+            LeasePurpose::List,
             "managed/binding",
-            effects
+            vec![LeaseEffect::List]
         )
-        .is_err());
-    }
-    assert!(LeaseCohort::from_publication(
-        &publication,
-        EXECUTOR,
-        "association-one",
-        LeasePurpose::List,
-        "managed/binding",
-        vec![LeaseEffect::List]
-    )
-    .is_ok());
-    assert!(LeaseCohort::from_publication(
-        &publication,
-        EXECUTOR,
-        "association-one",
-        LeasePurpose::Read,
-        "managed/binding",
-        vec![LeaseEffect::List]
-    )
-    .is_err());
+        .is_ok()
+    );
+    assert!(
+        LeaseCohort::from_publication(
+            &publication,
+            EXECUTOR,
+            "association-one",
+            LeasePurpose::Read,
+            "managed/binding",
+            vec![LeaseEffect::List]
+        )
+        .is_err()
+    );
 }
 
 #[tokio::test]
@@ -469,42 +489,48 @@ async fn local_validation_pins_domain_cohort_profile_and_canonical_full_key() {
         "",
         "managed/binding/objects//blob",
     ] {
-        assert!(verifier
+        assert!(
+            verifier
+                .validate_lease(
+                    &bytes,
+                    &cohort(&publication),
+                    &profile(),
+                    &floor,
+                    full_key,
+                    LeaseEffect::Put,
+                    clock(101)
+                )
+                .is_err()
+        );
+    }
+    assert!(
+        verifier
             .validate_lease(
                 &bytes,
                 &cohort(&publication),
                 &profile(),
                 &floor,
-                full_key,
+                "managed/binding/objects/blob",
+                LeaseEffect::ConditionalDelete,
+                clock(101)
+            )
+            .is_err()
+    );
+    let mut profile = profile();
+    profile.maximum_lifetime = integer(31);
+    assert!(
+        verifier
+            .validate_lease(
+                &bytes,
+                &cohort(&publication),
+                &profile,
+                &floor,
+                "managed/binding/objects/blob",
                 LeaseEffect::Put,
                 clock(101)
             )
-            .is_err());
-    }
-    assert!(verifier
-        .validate_lease(
-            &bytes,
-            &cohort(&publication),
-            &profile(),
-            &floor,
-            "managed/binding/objects/blob",
-            LeaseEffect::ConditionalDelete,
-            clock(101)
-        )
-        .is_err());
-    let mut profile = profile();
-    profile.maximum_lifetime = integer(31);
-    assert!(verifier
-        .validate_lease(
-            &bytes,
-            &cohort(&publication),
-            &profile,
-            &floor,
-            "managed/binding/objects/blob",
-            LeaseEffect::Put,
-            clock(101)
-        )
-        .is_err());
+            .is_err()
+    );
     let mut floor = floor;
     floor.authority.guard_namespace_id = "rotated-namespace".into();
     assert!(validate(&bytes, &publication, &floor, 101).is_err());
@@ -528,10 +554,12 @@ async fn persistence_failure_returns_no_token_and_no_observation_or_signature_re
             },
         )
         .await;
-    assert!(result
-        .unwrap_err()
-        .to_string()
-        .contains("durable write failed"));
+    assert!(
+        result
+            .unwrap_err()
+            .to_string()
+            .contains("durable write failed")
+    );
     assert!(!observed);
 }
 
@@ -543,14 +571,16 @@ async fn lost_return_or_final_expiry_keeps_committed_sequence_and_expiry() {
         .borrow()
         .prepare_issue(&publication, cohort(&publication), KEY_ID, 130, clock(100))
         .unwrap();
-    assert!(prepared
-        .commit_and_sign(
-            &keys().0,
-            |transition| durable_cas(&current, transition),
-            || Ok(clock(130))
-        )
-        .await
-        .is_err());
+    assert!(
+        prepared
+            .commit_and_sign(
+                &keys().0,
+                |transition| durable_cas(&current, transition),
+                || Ok(clock(130))
+            )
+            .await
+            .is_err()
+    );
     assert_eq!(current.borrow().last_sequence, integer(1));
     assert_eq!(current.borrow().largest_issued_expiry, integer(130));
     let discarded = issue(&publication, &current, 101).await;
@@ -580,14 +610,16 @@ async fn denial_winning_before_issue_cas_prevents_any_token() {
         .prepare_publication(&denied, clock(101))
         .unwrap();
     cas(&current, &deny_transition).unwrap();
-    assert!(prepared
-        .commit_and_sign(
-            &keys().0,
-            |transition| durable_cas(&current, transition),
-            || Ok(clock(101))
-        )
-        .await
-        .is_err());
+    assert!(
+        prepared
+            .commit_and_sign(
+                &keys().0,
+                |transition| durable_cas(&current, transition),
+                || Ok(clock(101))
+            )
+            .await
+            .is_err()
+    );
     assert_eq!(current.borrow().last_sequence, integer(0));
 }
 
@@ -648,21 +680,23 @@ async fn final_clock_floor_is_durable_before_return_and_callback_failure_retains
         .prepare_issue(&publication, cohort(&publication), KEY_ID, 133, clock(103))
         .unwrap();
     let mut commits = 0;
-    assert!(prepared
-        .commit_and_sign(
-            &keys().0,
-            |transition| {
-                commits += 1;
-                std::future::ready(if commits == 2 {
-                    Err(anyhow::anyhow!("final persistence failed"))
-                } else {
-                    cas(&current, &transition)
-                })
-            },
-            || Ok(clock(104))
-        )
-        .await
-        .is_err());
+    assert!(
+        prepared
+            .commit_and_sign(
+                &keys().0,
+                |transition| {
+                    commits += 1;
+                    std::future::ready(if commits == 2 {
+                        Err(anyhow::anyhow!("final persistence failed"))
+                    } else {
+                        cas(&current, &transition)
+                    })
+                },
+                || Ok(clock(104))
+            )
+            .await
+            .is_err()
+    );
     assert_eq!(current.borrow().last_sequence, integer(2));
     assert_eq!(current.borrow().largest_issued_expiry, integer(133));
 }
@@ -688,10 +722,12 @@ async fn same_epoch_overlap_reuses_older_tokens_without_regressing_maximum_after
     let mut fork = validated.payload;
     fork.not_after = integer(130);
     let fork = keys().0.sign(fork).unwrap();
-    assert!(validate(&fork, &publication, &restarted, 103)
-        .unwrap_err()
-        .to_string()
-        .contains("same-sequence"));
+    assert!(
+        validate(&fork, &publication, &restarted, 103)
+            .unwrap_err()
+            .to_string()
+            .contains("same-sequence")
+    );
 }
 
 #[tokio::test]
@@ -739,17 +775,19 @@ async fn simultaneous_read_and_write_cohorts_reuse_cached_tokens_in_either_order
         );
     }
 
-    assert!(verifier
-        .validate_lease(
-            &tokens[0],
-            &read,
-            &profile(),
-            &fresh_floor(&publication),
-            "managed/binding/objects/blob",
-            LeaseEffect::Head,
-            clock(102),
-        )
-        .is_err());
+    assert!(
+        verifier
+            .validate_lease(
+                &tokens[0],
+                &read,
+                &profile(),
+                &fresh_floor(&publication),
+                "managed/binding/objects/blob",
+                LeaseEffect::Head,
+                clock(102),
+            )
+            .is_err()
+    );
 }
 
 #[tokio::test]
@@ -824,11 +862,11 @@ async fn newer_admitted_epoch_requires_strict_sequence_advance_then_allows_overl
     let renewed = next_publication(&denied, StorageAuthorityAdmissionState::Admitted);
     let transition = current
         .borrow()
-        .prepare_publication(&renewed, clock(133))
+        .prepare_publication(&renewed, clock(138))
         .unwrap();
     cas(&current, &transition).unwrap();
-    let first = issue(&renewed, &current, 133).await;
-    let second = issue(&renewed, &current, 134).await;
+    let first = issue(&renewed, &current, 138).await;
+    let second = issue(&renewed, &current, 139).await;
 
     // Correct signatures cannot hide a reset or reused issuer counter on an
     // observed epoch advance. These payloads are not produced by the live CAS.
@@ -837,26 +875,28 @@ async fn newer_admitted_epoch_requires_strict_sequence_advance_then_allows_overl
         forged.lease_sequence = integer(sequence);
         let bytes = keys().0.sign(forged).unwrap();
         for floor in [&old_floor, &denied_floor] {
-            assert!(validate(&bytes, &renewed, floor, 135)
-                .unwrap_err()
-                .to_string()
-                .contains("does not advance"));
+            assert!(
+                validate(&bytes, &renewed, floor, 140)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("does not advance")
+            );
         }
     }
 
-    let first_floor = validate(&first, &renewed, &denied_floor, 135)
+    let first_floor = validate(&first, &renewed, &denied_floor, 140)
         .unwrap()
         .next_floor;
     assert_eq!(first_floor.lease_sequence, integer(3));
-    let maximum = validate(&second, &renewed, &first_floor, 136)
+    let maximum = validate(&second, &renewed, &first_floor, 141)
         .unwrap()
         .next_floor;
-    let reused = validate(&first, &renewed, &maximum, 137)
+    let reused = validate(&first, &renewed, &maximum, 142)
         .unwrap()
         .next_floor;
     assert_eq!(reused.lease_sequence, integer(4));
     assert_eq!(reused.payload_digest, maximum.payload_digest);
-    assert!(validate(&old, &publication, &reused, 137).is_err());
+    assert!(validate(&old, &publication, &reused, 142).is_err());
     assert!(!reused.denied);
 }
 
@@ -883,10 +923,12 @@ async fn lower_sequence_reuse_preserves_expiry_clock_and_epoch_fork_checks() {
     let mut forged = keys().1.verify(&first).unwrap();
     forged.cohort = cohort(&forked);
     let bytes = keys().0.sign(forged).unwrap();
-    assert!(validate(&bytes, &forked, &maximum, 103)
-        .unwrap_err()
-        .to_string()
-        .contains("same-generation"));
+    assert!(
+        validate(&bytes, &forked, &maximum, 103)
+            .unwrap_err()
+            .to_string()
+            .contains("same-generation")
+    );
     assert_eq!(maximum, before);
 }
 
@@ -906,10 +948,12 @@ async fn exact_generation_floor_refuses_publication_forks_and_known_denial() {
     let mut fork = keys().1.verify(&bytes).unwrap();
     fork.cohort = cohort(&forked_publication);
     let fork_bytes = keys().0.sign(fork).unwrap();
-    assert!(validate(&fork_bytes, &forked_publication, &observed, 102)
-        .unwrap_err()
-        .to_string()
-        .contains("same-generation"));
+    assert!(
+        validate(&fork_bytes, &forked_publication, &observed, 102)
+            .unwrap_err()
+            .to_string()
+            .contains("same-generation")
+    );
     let denied = next_publication(&publication, StorageAuthorityAdmissionState::Blocked);
     let denied_floor = observed
         .observe_trusted_denial(&denied, &profile(), clock(102))
@@ -926,10 +970,12 @@ async fn renewal_requires_denial_and_cutoff_and_never_resets_sequence_or_retirem
     let old = issue(&publication, &current, 100).await;
     let unguarded_renewal =
         next_publication(&publication, StorageAuthorityAdmissionState::Admitted);
-    assert!(current
-        .borrow()
-        .prepare_publication(&unguarded_renewal, clock(140))
-        .is_err());
+    assert!(
+        current
+            .borrow()
+            .prepare_publication(&unguarded_renewal, clock(140))
+            .is_err()
+    );
     let denied = next_publication(&publication, StorageAuthorityAdmissionState::Blocked);
     let transition = current
         .borrow()
@@ -937,32 +983,40 @@ async fn renewal_requires_denial_and_cutoff_and_never_resets_sequence_or_retirem
         .unwrap();
     cas(&current, &transition).unwrap();
     let renewed = next_publication(&denied, StorageAuthorityAdmissionState::Admitted);
-    assert!(current
-        .borrow()
-        .prepare_publication(&renewed, clock(131))
-        .is_err());
+    // Re-admission must wait past largest_issued_expiry (130) + dispatch_pause_secs (5)
+    // + uncertainty (2) = 137.
+    for premature in [131, 132, 136] {
+        assert!(
+            current
+                .borrow()
+                .prepare_publication(&renewed, clock(premature))
+                .is_err()
+        );
+    }
     let transition = current
         .borrow()
-        .prepare_publication(&renewed, clock(132))
+        .prepare_publication(&renewed, clock(137))
         .unwrap();
     cas(&current, &transition).unwrap();
-    let new = issue(&renewed, &current, 132).await;
+    let new = issue(&renewed, &current, 137).await;
     assert_eq!(keys().1.verify(&new).unwrap().lease_sequence, integer(2));
-    let observed = validate(&new, &renewed, &fresh_floor(&publication), 133)
+    let observed = validate(&new, &renewed, &fresh_floor(&publication), 138)
         .unwrap()
         .next_floor;
-    assert!(validate(&old, &publication, &observed, 133).is_err());
+    assert!(validate(&old, &publication, &observed, 138).is_err());
     let retired = next_publication(&renewed, StorageAuthorityAdmissionState::Retired);
     let transition = current
         .borrow()
-        .prepare_publication(&retired, clock(134))
+        .prepare_publication(&retired, clock(139))
         .unwrap();
     cas(&current, &transition).unwrap();
     let reopen = next_publication(&retired, StorageAuthorityAdmissionState::Admitted);
-    assert!(current
-        .borrow()
-        .prepare_publication(&reopen, clock(200))
-        .is_err());
+    assert!(
+        current
+            .borrow()
+            .prepare_publication(&reopen, clock(200))
+            .is_err()
+    );
 }
 
 #[tokio::test]
@@ -989,35 +1043,78 @@ async fn uncertainty_rollback_expiry_and_cutoff_are_fail_closed_and_distinct() {
             uncertainty: 2,
         },
     ] {
-        assert!(verifier
-            .validate_lease(
-                &bytes,
-                &cohort(&publication),
-                &profile(),
-                &floor,
-                "managed/binding/objects/blob",
-                LeaseEffect::Put,
-                clock
-            )
-            .is_err());
+        assert!(
+            verifier
+                .validate_lease(
+                    &bytes,
+                    &cohort(&publication),
+                    &profile(),
+                    &floor,
+                    "managed/binding/objects/blob",
+                    LeaseEffect::Put,
+                    clock
+                )
+                .is_err()
+        );
     }
     let retained = current.borrow();
     let policy = &retained.policy;
+    // Default dispatch_pause_secs = 5 with uncertainty = 2 requires observed_at >= 137.
     assert!(
         !policy
-            .admission_cutoff(integer(130), integer(100), clock(131))
+            .admission_cutoff(integer(130), integer(100), clock(132))
+            .unwrap()
+            .reached
+    );
+    assert!(
+        !policy
+            .admission_cutoff(integer(130), integer(100), clock(136))
             .unwrap()
             .reached
     );
     assert!(
         policy
-            .admission_cutoff(integer(130), integer(100), clock(132))
+            .admission_cutoff(integer(130), integer(100), clock(137))
             .unwrap()
             .reached
     );
-    assert!(policy
-        .admission_cutoff(integer(130), integer(100), clock(99))
-        .is_err());
+    assert!(
+        policy
+            .admission_cutoff(integer(130), integer(100), clock(99))
+            .is_err()
+    );
+
+    // Custom explicit dispatch_pause_secs shifts the cutoff accordingly.
+    let custom = BoundedLeaseRevocationPolicy {
+        timing_profile: profile(),
+        dispatch_pause_secs: 12,
+    };
+    assert!(
+        !custom
+            .admission_cutoff(integer(130), integer(100), clock(143))
+            .unwrap()
+            .reached
+    );
+    assert!(
+        custom
+            .admission_cutoff(integer(130), integer(100), clock(144))
+            .unwrap()
+            .reached
+    );
+
+    // Non-positive dispatch_pause_secs fails closed.
+    for invalid_pause in [0, -1] {
+        let invalid = BoundedLeaseRevocationPolicy {
+            timing_profile: profile(),
+            dispatch_pause_secs: invalid_pause,
+        };
+        assert!(invalid.validate().is_err());
+        assert!(
+            invalid
+                .admission_cutoff(integer(130), integer(100), clock(200))
+                .is_err()
+        );
+    }
 }
 
 #[tokio::test]
@@ -1027,37 +1124,45 @@ async fn lifetime_attestation_and_counter_overflow_never_wrap_or_invent_ttl() {
     let current = RefCell::new(journal(&publication));
     let bytes = issue(&publication, &current, 100).await;
     assert_eq!(keys().1.verify(&bytes).unwrap().not_after, integer(115));
-    assert!(current
-        .borrow()
-        .prepare_issue(&publication, cohort(&publication), KEY_ID, 102, clock(100))
-        .is_err());
-    assert!(current
-        .borrow()
-        .prepare_issue(&publication, cohort(&publication), KEY_ID, 900, clock(113))
-        .is_err());
+    assert!(
+        current
+            .borrow()
+            .prepare_issue(&publication, cohort(&publication), KEY_ID, 102, clock(100))
+            .is_err()
+    );
+    assert!(
+        current
+            .borrow()
+            .prepare_issue(&publication, cohort(&publication), KEY_ID, 900, clock(113))
+            .is_err()
+    );
     let mut exhausted = current.borrow().clone();
     exhausted.last_sequence = integer(i64::MAX);
-    assert!(exhausted
-        .prepare_issue(&publication, cohort(&publication), KEY_ID, 110, clock(101))
-        .unwrap_err()
-        .to_string()
-        .contains("sequence exhausted"));
+    assert!(
+        exhausted
+            .prepare_issue(&publication, cohort(&publication), KEY_ID, 110, clock(101))
+            .unwrap_err()
+            .to_string()
+            .contains("sequence exhausted")
+    );
     publication.attestation.as_mut().unwrap().valid_until = i64::MAX;
     let journal = journal(&publication);
-    assert!(journal
-        .prepare_issue(
-            &publication,
-            cohort(&publication),
-            KEY_ID,
-            i64::MAX,
-            LeaseClock {
-                observed_at: i64::MAX - 2,
-                uncertainty: 0
-            }
-        )
-        .unwrap_err()
-        .to_string()
-        .contains("expiry overflow"));
+    assert!(
+        journal
+            .prepare_issue(
+                &publication,
+                cohort(&publication),
+                KEY_ID,
+                i64::MAX,
+                LeaseClock {
+                    observed_at: i64::MAX - 2,
+                    uncertainty: 0
+                }
+            )
+            .unwrap_err()
+            .to_string()
+            .contains("expiry overflow")
+    );
     let mut invalid = profile();
     invalid.maximum_lifetime = integer(0);
     assert!(invalid.validate().is_err());
@@ -1067,15 +1172,15 @@ async fn lifetime_attestation_and_counter_overflow_never_wrap_or_invent_ttl() {
 async fn used_namespace_initialization_and_invalid_persistent_floors_are_refused() {
     let publication = publication();
     let denied = next_publication(&publication, StorageAuthorityAdmissionState::Blocked);
-    assert!(EpochLeaseIssuerJournal::initialize_fresh_namespace(
-        &denied,
-        EXECUTOR,
-        BoundedLeaseRevocationPolicy {
-            timing_profile: profile()
-        },
-        clock(100)
-    )
-    .is_err());
+    assert!(
+        EpochLeaseIssuerJournal::initialize_fresh_namespace(
+            &denied,
+            EXECUTOR,
+            BoundedLeaseRevocationPolicy::new(profile()),
+            clock(100)
+        )
+        .is_err()
+    );
     let bytes = issue(&publication, &RefCell::new(journal(&publication)), 100).await;
     let mut floor = fresh_floor(&publication);
     floor.generation = integer(1);
@@ -1132,14 +1237,18 @@ async fn terminal_retirement_survives_serialization_and_refuses_later_signed_epo
     forged.cohort = cohort(&reopened);
     forged.lease_sequence = integer(2);
     let signed = keys().0.sign(forged).unwrap();
-    assert!(validate(&signed, &reopened, &restarted, 103)
-        .unwrap_err()
-        .to_string()
-        .contains("retirement"));
+    assert!(
+        validate(&signed, &reopened, &restarted, 103)
+            .unwrap_err()
+            .to_string()
+            .contains("retirement")
+    );
     let later_denied = next_publication(&retired, StorageAuthorityAdmissionState::Blocked);
-    assert!(restarted
-        .observe_trusted_denial(&later_denied, &profile(), clock(103))
-        .is_err());
+    assert!(
+        restarted
+            .observe_trusted_denial(&later_denied, &profile(), clock(103))
+            .is_err()
+    );
     assert!(
         restarted
             .observe_trusted_denial(&retired, &profile(), clock(103))
@@ -1169,11 +1278,11 @@ async fn verifier_independently_rejects_attestation_expiry_and_sequence_fork_aft
     let renewed = next_publication(&denied, StorageAuthorityAdmissionState::Admitted);
     let transition = current
         .borrow()
-        .prepare_publication(&renewed, clock(132))
+        .prepare_publication(&renewed, clock(137))
         .unwrap();
     cas(&current, &transition).unwrap();
-    let next = issue(&renewed, &current, 132).await;
-    assert!(validate(&next, &renewed, &first_floor, 133).is_ok());
+    let next = issue(&renewed, &current, 137).await;
+    assert!(validate(&next, &renewed, &first_floor, 138).is_ok());
 }
 
 #[tokio::test]
@@ -1200,14 +1309,16 @@ async fn shorter_new_lease_never_shrinks_denial_cutoff_and_wrong_key_never_commi
         .prepare_issue(&publication, cohort(&publication), KEY_ID, 130, clock(102))
         .unwrap();
     let wrong_key = EpochLeaseSigningKey::from_bytes("different-key".into(), &[8; 32]).unwrap();
-    assert!(prepared
-        .commit_and_sign(
-            &wrong_key,
-            |_| -> std::future::Ready<Result<()>> { panic!("wrong key must not commit") },
-            || panic!("wrong key must not observe")
-        )
-        .await
-        .is_err());
+    assert!(
+        prepared
+            .commit_and_sign(
+                &wrong_key,
+                |_| -> std::future::Ready<Result<()>> { panic!("wrong key must not commit") },
+                || panic!("wrong key must not observe")
+            )
+            .await
+            .is_err()
+    );
 }
 
 async fn commit_then_hold(
@@ -1281,10 +1392,12 @@ async fn lost_first_ack_retains_cutoff_and_exposes_no_signature() {
             || panic!("must not sign/observe before acknowledgment"),
         )
         .await;
-    assert!(result
-        .unwrap_err()
-        .to_string()
-        .contains("acknowledgment lost"));
+    assert!(
+        result
+            .unwrap_err()
+            .to_string()
+            .contains("acknowledgment lost")
+    );
     assert_eq!(current.borrow().last_sequence, integer(1));
     assert_eq!(current.borrow().largest_issued_expiry, integer(130));
 }
@@ -1322,11 +1435,13 @@ async fn live_denial_during_first_await_refuses_second_cas_without_losing_cutoff
         .prepare_publication(&denied, clock(101))
         .unwrap();
     cas(&current, &transition).unwrap();
-    assert!(future
-        .await
-        .unwrap_err()
-        .to_string()
-        .contains("CAS mismatch"));
+    assert!(
+        future
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("CAS mismatch")
+    );
     assert_eq!(
         current.borrow().state,
         StorageAuthorityAdmissionState::Blocked

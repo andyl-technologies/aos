@@ -86,20 +86,20 @@ pub mod prepared_control;
 pub mod protected_inspection;
 
 pub use frozen_cleanup::{
-    StorageFrozenCleanupAccess, StorageFrozenCleanupHeadResult, StorageFrozenCleanupOperation,
-    StorageFrozenCleanupRequest, MAX_FROZEN_CLEANUP_BYTES, STORAGE_FROZEN_CLEANUP_PATH,
+    MAX_FROZEN_CLEANUP_BYTES, STORAGE_FROZEN_CLEANUP_PATH, StorageFrozenCleanupAccess,
+    StorageFrozenCleanupHeadResult, StorageFrozenCleanupOperation, StorageFrozenCleanupRequest,
 };
 
 pub use metadata_batch::{
-    paged_metadata_result, StorageMetadataDocument, StorageMetadataObject, StorageMetadataPage,
+    StorageMetadataDocument, StorageMetadataObject, StorageMetadataPage, paged_metadata_result,
 };
 
 pub use binding_snapshot::{
+    MAX_BINDING_CONTROL_BYTES, MAX_CREDENTIAL_PROBE_BYTES, STORAGE_BINDING_CONTROL_PATH,
+    STORAGE_CREDENTIAL_PROBE_FAILURE_STAGES, STORAGE_CREDENTIAL_PROBE_PATH,
     StorageBindingAcknowledgement, StorageBindingControl, StorageBindingPublication,
     StorageBindingSnapshot, StorageCredentialMaterial, StorageCredentialProbeRequest,
-    StorageCredentialReference, StorageCredentialSelector, MAX_BINDING_CONTROL_BYTES,
-    MAX_CREDENTIAL_PROBE_BYTES, STORAGE_BINDING_CONTROL_PATH,
-    STORAGE_CREDENTIAL_PROBE_FAILURE_STAGES, STORAGE_CREDENTIAL_PROBE_PATH,
+    StorageCredentialReference, StorageCredentialSelector,
 };
 
 /// One frozen staged object consumed by an OCI blob composition.
@@ -115,6 +115,14 @@ pub struct StorageOciChunkSource {
 }
 
 const MAX_PLAN_LIFETIME_SECONDS: i64 = 30;
+
+fn deserialize_explicit_option<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Option::<T>::deserialize(deserializer)
+}
 
 /// The exact storage operation admitted by one plan.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -334,8 +342,9 @@ pub enum StorageWorkOperation {
         /// Managed R2 uses its existing deployment-owned authority instead.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         delete_binding_write_revision: Option<i64>,
-        /// Frozen upload version; absence permits only legacy terminal replay.
-        #[serde(default)]
+        /// Frozen upload version; must be explicitly present on the wire
+        /// (`null` permits only legacy terminal replay).
+        #[serde(deserialize_with = "deserialize_explicit_option")]
         expected_provider_version: Option<String>,
         /// Reviewed content hash, when the inventory records one.
         expected_hash: Option<String>,
@@ -1646,12 +1655,22 @@ mod tests {
         assert!(!valid_provider_version(""));
         assert!(!valid_provider_version(&"a".repeat(513)));
         assert!(!valid_provider_version("version\n"));
-        let operation: StorageWorkOperation = serde_json::from_value(serde_json::json!({
+        // Omitting `expected_provider_version` must be rejected at deserialization;
+        // explicit `null` remains accepted for legacy terminal replay.
+        assert!(serde_json::from_value::<StorageWorkOperation>(serde_json::json!({
             "kind": "delete_if_matches",
             "path": "oci/blobs/sha256/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
             "claim_id": "old-action", "expected_etag": "\"etag\"",
             "expected_size": 4, "expected_hash": null
-        })).unwrap();
+        }))
+        .is_err());
+        let operation: StorageWorkOperation = serde_json::from_value(serde_json::json!({
+            "kind": "delete_if_matches",
+            "path": "oci/blobs/sha256/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "claim_id": "old-action", "expected_etag": "\"etag\"",
+            "expected_size": 4, "expected_provider_version": null, "expected_hash": null
+        }))
+        .unwrap();
         assert!(matches!(
             operation,
             StorageWorkOperation::DeleteIfMatches {
@@ -1660,10 +1679,12 @@ mod tests {
             }
         ));
         let serialized = serde_json::to_value(&operation).unwrap();
-        assert!(serialized
-            .as_object()
-            .unwrap()
-            .contains_key("expected_provider_version"));
+        assert!(
+            serialized
+                .as_object()
+                .unwrap()
+                .contains_key("expected_provider_version")
+        );
         assert!(serialized["expected_provider_version"].is_null());
 
         // Old executors reject unknown fields per RPC even if a prior pairing
@@ -1769,9 +1790,11 @@ mod tests {
             retained.validate("deployment-1", 200),
             Err(StorageWorkError::InvalidTime)
         );
-        assert!(retained
-            .validate_observation_shape("another-deployment")
-            .is_err());
+        assert!(
+            retained
+                .validate_observation_shape("another-deployment")
+                .is_err()
+        );
 
         retained.expires_at = retained.issued_at + 31;
         assert!(retained.validate_observation_shape("deployment-1").is_err());
@@ -1822,10 +1845,12 @@ mod tests {
             *delete_binding_write_revision = None;
         }
         assert_eq!(scoped.operation.credential_purposes(), &["delete", "read"]);
-        assert!(serde_json::to_value(&scoped.operation)
-            .unwrap()
-            .get("delete_binding_write_revision")
-            .is_none());
+        assert!(
+            serde_json::to_value(&scoped.operation)
+                .unwrap()
+                .get("delete_binding_write_revision")
+                .is_none()
+        );
     }
 
     #[test]
@@ -2544,5 +2569,57 @@ mod tests {
                 "expected {bad:?} to be rejected"
             );
         }
+    }
+
+    #[test]
+    fn delete_if_matches_rejects_omitted_expected_provider_version() {
+        let omitted = r#"{
+            "kind": "delete_if_matches",
+            "path": "nar/example.nar",
+            "claim_id": "0123456789abcdef0123456789abcdef",
+            "expected_etag": "\"etag-1\"",
+            "expected_size": 128,
+            "expected_hash": null
+        }"#;
+        assert!(
+            serde_json::from_str::<StorageWorkOperation>(omitted).is_err(),
+            "omitting expected_provider_version must be rejected"
+        );
+
+        let explicit_null = r#"{
+            "kind": "delete_if_matches",
+            "path": "nar/example.nar",
+            "claim_id": "0123456789abcdef0123456789abcdef",
+            "expected_etag": "\"etag-1\"",
+            "expected_size": 128,
+            "expected_provider_version": null,
+            "expected_hash": null
+        }"#;
+        let decoded_null: StorageWorkOperation = serde_json::from_str(explicit_null).unwrap();
+        assert!(matches!(
+            decoded_null,
+            StorageWorkOperation::DeleteIfMatches {
+                expected_provider_version: None,
+                ..
+            }
+        ));
+
+        let explicit_version = r#"{
+            "kind": "delete_if_matches",
+            "path": "nar/example.nar",
+            "claim_id": "0123456789abcdef0123456789abcdef",
+            "expected_etag": "\"etag-1\"",
+            "expected_size": 128,
+            "expected_provider_version": "upload-v1",
+            "expected_hash": null
+        }"#;
+        let decoded_version: StorageWorkOperation = serde_json::from_str(explicit_version).unwrap();
+        assert!(matches!(
+            decoded_version,
+            StorageWorkOperation::DeleteIfMatches {
+                expected_provider_version: Some(ref v),
+                ..
+            } if v == "upload-v1"
+        ));
     }
 }

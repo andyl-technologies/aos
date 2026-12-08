@@ -219,6 +219,8 @@ pub mod hybrid_authority;
 #[cfg(target_arch = "wasm32")]
 pub mod hybrid_authority_issuer;
 #[cfg(any(test, target_arch = "wasm32"))]
+mod hybrid_authority_issuer_clock;
+#[cfg(any(test, target_arch = "wasm32"))]
 mod hybrid_authority_issuer_deadline;
 #[cfg(any(test, target_arch = "wasm32"))]
 mod hybrid_authority_not_before;
@@ -415,9 +417,9 @@ impl RequestShardingMode {
 #[cfg(test)]
 mod index_build_identity_tests {
     use super::{
-        completed_index_outcome, oci_inventory_follow_up, parse_oci_capability,
-        registry_deletion_follow_up, registry_index_build_id, scheduled_maintenance_jobs,
-        RequestShardingMode, MAX_REGISTRY_DELETION_FOLLOW_UPS,
+        MAX_REGISTRY_DELETION_FOLLOW_UPS, RequestShardingMode, completed_index_outcome,
+        oci_inventory_follow_up, parse_oci_capability, registry_deletion_follow_up,
+        registry_index_build_id, scheduled_maintenance_jobs,
     };
 
     #[test]
@@ -543,12 +545,16 @@ mod index_build_identity_tests {
                 garbage_collection: true,
                 ..disabled
             });
-        assert!(enabled_jobs
-            .iter()
-            .any(|job| matches!(job, Job::InventoryOciProviders)));
-        assert!(enabled_jobs
-            .iter()
-            .any(|job| matches!(job, Job::ProbeOciConditionalDeletes)));
+        assert!(
+            enabled_jobs
+                .iter()
+                .any(|job| matches!(job, Job::InventoryOciProviders))
+        );
+        assert!(
+            enabled_jobs
+                .iter()
+                .any(|job| matches!(job, Job::ProbeOciConditionalDeletes))
+        );
         assert!(enabled_jobs.iter().any(|job| matches!(job, Job::RunOciGc)));
     }
 
@@ -607,7 +613,6 @@ mod index_build_identity_tests {
         assert!(oci_inventory_follow_up(&root, Some(oversized)).is_err());
     }
 }
-
 
 #[cfg(target_arch = "wasm32")]
 mod entry;

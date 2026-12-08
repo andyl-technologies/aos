@@ -7,8 +7,7 @@
 
 use std::{cell::Cell, sync::Arc, time::Duration};
 
-use anyhow::{ensure, Context as _, Result};
-use aos_hub_db::storage_authority::lease::control::*;
+use anyhow::{Context as _, Result, ensure};
 use aos_hub_db::storage_authority::lease::BoundedLeaseRevocationPolicy;
 use aos_hub_db::storage_authority::lease::EpochLeaseIssuerJournal;
 use aos_hub_db::storage_authority::lease::EpochLeaseSigningKey;
@@ -16,14 +15,19 @@ use aos_hub_db::storage_authority::lease::IssuerTransition;
 use aos_hub_db::storage_authority::lease::LeaseClock;
 use aos_hub_db::storage_authority::lease::LeaseInteger;
 use aos_hub_db::storage_authority::lease::LeaseTimingProfile;
-use aos_hub_db::storage_work::StorageWorkKey;
+use aos_hub_db::storage_authority::lease::control::*;
 use aos_hub_db::storage_work::STORAGE_WORK_SIGNATURE_HEADER;
+use aos_hub_db::storage_work::StorageWorkKey;
 use futures_util::lock::Mutex;
 use worker::{
-    durable_object, DurableObject, Env, Headers, Method, Request, RequestInit, Response, State,
-    Storage,
+    DurableObject, Env, Headers, Method, Request, RequestInit, Response, State, Storage,
+    durable_object,
 };
 
+use crate::hybrid_authority_issuer_clock::{
+    CLOCK_FLOOR_STORAGE_KEY, DurableClockFloor, advance_clock_floor, hydrate_clock_floor,
+    next_durable_clock_floor,
+};
 use crate::hybrid_authority_issuer_deadline::validate_request_deadline;
 
 const HEAD: &str = "live-issuer-v1";
@@ -81,10 +85,21 @@ impl HybridAuthorityIssuer {
             }
             worker::Delay::from(Duration::from_millis(10)).await;
         };
-        let clock = QualifiedClock::new(config.uncertainty, &self.last_clock);
-        validate_request_deadline(&control, clock.observe()?)?;
         let storage = self.state.storage();
         let current = load(&storage).await?;
+        let persisted_clock_floor = load_clock_floor(&storage).await?;
+        let hydrated_floor = hydrate_clock_floor(
+            persisted_clock_floor,
+            current
+                .as_ref()
+                .map(|state| state.journal.clock_floor.get()),
+            self.last_clock.get(),
+        )?;
+        self.last_clock.set(hydrated_floor);
+        let clock = QualifiedClock::new(config.uncertainty, &self.last_clock);
+        let initial_clock = clock.observe()?;
+        persist_clock_floor(&storage, initial_clock.observed_at).await?;
+        validate_request_deadline(&control, initial_clock)?;
         let activation = load_activation(&storage).await?;
         if let Some(activation) = &activation {
             validate_activation(&storage, &control.installation, activation).await?;
@@ -249,6 +264,7 @@ impl HybridAuthorityIssuer {
         // The response reload is actual storage I/O. Recheck the deadline and
         // final token time after it; expiry never erases the committed issuance.
         let observed = clock.observe()?;
+        persist_clock_floor(&storage, observed.observed_at).await?;
         validate_request_deadline(&control, observed)?;
         let mut lease_expiry = None;
         if let Some(bytes) = &lease {
@@ -294,6 +310,44 @@ impl HybridAuthorityIssuer {
         headers.set("cache-control", "private, no-store")?;
         Ok(Response::from_bytes(bytes)?.with_headers(headers))
     }
+}
+
+async fn load_clock_floor(storage: &Storage) -> Result<Option<i64>> {
+    storage
+        .get::<String>(CLOCK_FLOOR_STORAGE_KEY)
+        .await?
+        .map(|raw| DurableClockFloor::decode(&raw).map(|record| record.clock_floor))
+        .transpose()
+}
+
+async fn load_clock_floor_transaction(transaction: &worker::Transaction) -> Result<Option<i64>> {
+    crate::authority_issuer_storage::read_optional_transaction(transaction, CLOCK_FLOOR_STORAGE_KEY)
+        .await?
+        .map(|raw| DurableClockFloor::decode(&raw).map(|record| record.clock_floor))
+        .transpose()
+}
+
+async fn write_clock_floor_transaction(
+    transaction: &worker::Transaction,
+    observed_at: i64,
+) -> worker::Result<()> {
+    let existing = load_clock_floor_transaction(transaction)
+        .await
+        .map_err(error)?;
+    if let Some(next) = next_durable_clock_floor(existing, observed_at).map_err(error)? {
+        let encoded = next.encode().map_err(error)?;
+        transaction.put(CLOCK_FLOOR_STORAGE_KEY, encoded).await?;
+    }
+    Ok(())
+}
+
+async fn persist_clock_floor(storage: &Storage, observed_at: i64) -> Result<()> {
+    storage
+        .transaction(move |transaction| async move {
+            write_clock_floor_transaction(&transaction, observed_at).await
+        })
+        .await
+        .context("persisting durable issuer clock floor")
 }
 
 async fn load(storage: &Storage) -> Result<Option<IssuerLiveState>> {
@@ -385,6 +439,8 @@ async fn persist_lease(
                 }
                 current.journal = transition.next;
                 current.validate().map_err(error)?;
+                write_clock_floor_transaction(&transaction, current.journal.clock_floor.get())
+                    .await?;
                 write_state(&transaction, &current).await?;
                 Ok(())
             }
@@ -429,6 +485,7 @@ async fn persist_publication(
                         operation_digest,
                     )
                     .await?;
+                write_clock_floor_transaction(&transaction, next.journal.clock_floor.get()).await?;
                 write_state(&transaction, &next).await?;
                 Ok(())
             }
@@ -523,6 +580,15 @@ impl IssuerConfiguration {
             !runtime.is_empty() && runtime.len() <= 128,
             "issuer runtime exceeds registry control bound"
         );
+        let dispatch_pause_secs = match env.var("HUB_AUTHORITY_DISPATCH_PAUSE_SECS") {
+            Ok(value) => value.to_string().parse::<i64>()?,
+            Err(_) => aos_hub_db::storage_authority::lease::DEFAULT_DISPATCH_PAUSE_SECS,
+        };
+        let policy = BoundedLeaseRevocationPolicy {
+            timing_profile: profile,
+            dispatch_pause_secs,
+        };
+        policy.validate()?;
         Ok(Self {
             resource: env.var("HUB_AUTHORITY_ISSUER_RESOURCE_ID")?.to_string(),
             runtime,
@@ -530,9 +596,7 @@ impl IssuerConfiguration {
             executor: env.var("HUB_EXTERNAL_STORAGE_EXECUTOR_ID")?.to_string(),
             key_id,
             uncertainty,
-            policy: BoundedLeaseRevocationPolicy {
-                timing_profile: profile,
-            },
+            policy,
         })
     }
 
@@ -568,12 +632,10 @@ impl<'a> QualifiedClock<'a> {
             "invalid issuer clock"
         );
         let observed_at = (now / 1000.0).floor() as i64;
-        ensure!(observed_at >= self.last.get(), "issuer clock rolled back");
-        self.last.set(observed_at);
-        Ok(LeaseClock {
-            observed_at,
-            uncertainty: self.uncertainty,
-        })
+        let (lease_clock, next_floor) =
+            advance_clock_floor(observed_at, self.uncertainty, self.last.get())?;
+        self.last.set(next_floor);
+        Ok(lease_clock)
     }
 }
 

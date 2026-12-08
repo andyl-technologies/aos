@@ -276,7 +276,7 @@
 #[cfg(not(target_arch = "wasm32"))]
 use std::path::Path;
 
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result, bail};
 use sha2::Digest as _;
 
 use crate::backend::Backend;
@@ -411,8 +411,8 @@ fn extend_release_artifact_inserts(
 #[cfg(test)]
 mod snapshot_insert_tests {
     use super::{
-        extend_multirow_insert, extend_release_artifact_inserts, Statement, Value,
-        SNAPSHOT_MAX_BOUND_PARAMETERS,
+        SNAPSHOT_MAX_BOUND_PARAMETERS, Statement, Value, extend_multirow_insert,
+        extend_release_artifact_inserts,
     };
 
     #[test]
@@ -423,9 +423,11 @@ mod snapshot_insert_tests {
         extend_multirow_insert(&mut statements, "INSERT INTO example", &rows, "").unwrap();
 
         assert_eq!(statements.len(), 12);
-        assert!(statements
-            .iter()
-            .all(|statement| statement.params.len() <= SNAPSHOT_MAX_BOUND_PARAMETERS));
+        assert!(
+            statements
+                .iter()
+                .all(|statement| statement.params.len() <= SNAPSHOT_MAX_BOUND_PARAMETERS)
+        );
     }
 
     #[test]
@@ -436,9 +438,11 @@ mod snapshot_insert_tests {
         extend_release_artifact_inserts(&mut statements, "snapshot", &rows).unwrap();
 
         assert_eq!(statements.len(), 8);
-        assert!(statements
-            .iter()
-            .all(|statement| statement.params.len() <= SNAPSHOT_MAX_BOUND_PARAMETERS));
+        assert!(
+            statements
+                .iter()
+                .all(|statement| statement.params.len() <= SNAPSHOT_MAX_BOUND_PARAMETERS)
+        );
     }
 }
 
@@ -460,7 +464,7 @@ mod storage_authority;
 mod cache_upload_tickets_batch;
 mod controller_leases;
 pub use cache_upload_tickets_batch::*;
-pub use controller_leases::{ControllerLeaseFence, CONTROLLER_LEASE_TTL_SECONDS};
+pub use controller_leases::{CONTROLLER_LEASE_TTL_SECONDS, ControllerLeaseFence};
 mod delivery_identity;
 pub use delivery_identity::*;
 mod delivery_workflow;
@@ -588,7 +592,19 @@ pub const MIGRATIONS: &[&str] = &[
     include_str!("migration-0020-package-assessment.sql"),
 ];
 
-/// Identifies the production migration lineage independently of its version.
+/// Immutable lineage prefix shared across all canonical serving schema versions.
+///
+/// Separating the lineage prefix from the numeric migration version allows
+/// forward migrations and rolling upgrades within the canonical lineage while
+/// still rejecting foreign or historical development lineages.
+pub const SCHEMA_LINEAGE: &str = "aos-hub/canonical-serving";
+
+/// Lowest schema version within [`SCHEMA_LINEAGE`] eligible for in-place
+/// serving and forward migration.
+pub const MIN_SERVING_SCHEMA_VERSION: usize = 1;
+
+/// Identifies the current production migration lineage and compiled target
+/// generation (`SCHEMA_LINEAGE` + `/` + `MIGRATIONS.len()`).
 ///
 /// Historical development ledgers are incompatible even when their integer
 /// version happens to match a production migration.
@@ -671,13 +687,11 @@ pub fn is_membership_mutation_conflict(err: &anyhow::Error) -> bool {
     })
 }
 
-const BINDING_READ_DETAIL_SQL: &str =
-    "SELECT id, org_id, name, kind, is_instance_default, stable_id, owner_scope_key, \
+const BINDING_READ_DETAIL_SQL: &str = "SELECT id, org_id, name, kind, is_instance_default, stable_id, owner_scope_key, \
      resource_version, created_at, updated_at \
      FROM bindings WHERE stable_id = ?1";
 
-const BINDING_READ_SUMMARY_SQL: &str =
-    "SELECT id, org_id, name, kind, is_instance_default, stable_id \
+const BINDING_READ_SUMMARY_SQL: &str = "SELECT id, org_id, name, kind, is_instance_default, stable_id \
      FROM bindings WHERE org_id = ?1 ORDER BY name";
 
 fn invitation_record_from_row(row: Row) -> Result<InvitationRecord> {
@@ -849,8 +863,7 @@ const REGISTRY_COLUMNS: &str = "id, stable_id, scope_key, owner_scope_key, slug,
      crawl_policy, llms_txt_body, resource_version, updated_at";
 
 /// `binary_caches` columns in the canonical order [`row_to_binary_cache`] expects.
-const BINARY_CACHE_COLUMNS: &str =
-    "id, stable_id, scope_key, owner_scope_key, org_id, slug, name, \
+const BINARY_CACHE_COLUMNS: &str = "id, stable_id, scope_key, owner_scope_key, org_id, slug, name, \
      visibility, priority, compression, want_mass_query, \
      created_at, deleted_at, purge_after, resource_version, updated_at";
 
@@ -1008,9 +1021,10 @@ fn validate_placement_spec(
         bail!("only shard placements require a hash range");
     }
     if let Some(range) = hash_range
-        && (range.start < 0 || range.start >= range.end || range.end > 65_536) {
-            bail!("shard hash range must be non-empty and half-open within 0..65536");
-        }
+        && (range.start < 0 || range.start >= range.end || range.end > 65_536)
+    {
+        bail!("shard hash range must be non-empty and half-open within 0..65536");
+    }
     if kind == "archive" && desired_read_enabled {
         bail!("an archive placement cannot be read-enabled");
     }
@@ -2162,5 +2176,5 @@ pub use binding_identity::BindingIdentityReservation;
 pub use binding_identity::{
     validate_binding_identity_plan_confirmation, validate_binding_identity_snapshot_history,
 };
-pub use direct_target::{validate_direct_presence_provenance, DirectPresenceProvenance};
+pub use direct_target::{DirectPresenceProvenance, validate_direct_presence_provenance};
 pub use native_direct_upload::NativeDirectUploadRecord;

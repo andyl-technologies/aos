@@ -2,8 +2,6 @@
 
 use std::cell::RefCell;
 
-use aos_hub_db::storage_authority::control::StorageAuthorityPublication;
-use aos_hub_db::storage_authority::lease::*;
 use aos_hub_db::storage_authority::ApproveStorageAuthorityAlias;
 use aos_hub_db::storage_authority::AssociateStorageAuthorityBinding;
 use aos_hub_db::storage_authority::AttestStorageAuthorityExclusivity;
@@ -14,6 +12,8 @@ use aos_hub_db::storage_authority::StorageAuthorityAdmissionState;
 use aos_hub_db::storage_authority::StorageAuthorityAliasSpec;
 use aos_hub_db::storage_authority::StorageAuthorityCredentialMember;
 use aos_hub_db::storage_authority::StorageAuthorityHost;
+use aos_hub_db::storage_authority::control::StorageAuthorityPublication;
+use aos_hub_db::storage_authority::lease::*;
 use aos_hub_db::storage_work::StorageCredentialSelector;
 use aos_hub_db::storage_work::StorageWorkKey;
 use aos_hub_db::storage_work::StorageWorkOperation;
@@ -186,9 +186,7 @@ pub(super) async fn token(config: &Config, index: usize, previous_sequence: i64)
     let mut journal = EpochLeaseIssuerJournal::initialize_fresh_namespace(
         publication,
         EXECUTOR,
-        BoundedLeaseRevocationPolicy {
-            timing_profile: profile(),
-        },
+        BoundedLeaseRevocationPolicy::new(profile()),
         clock(100),
     )
     .unwrap();
@@ -273,15 +271,16 @@ async fn durable_begin_binds_exact_floor_and_pending() {
 async fn repeated_unknown_begin_never_regenerates_permit() {
     let config = config();
     let (head, intent) = pending(&config, 0).await;
-    assert!(head
-        .begin(
+    assert!(
+        head.begin(
             &config,
             intent,
             &token(&config, 0, 1).await,
             "c".repeat(64),
             clock(102)
         )
-        .is_err());
+        .is_err()
+    );
 }
 
 #[tokio::test]
@@ -300,15 +299,17 @@ async fn unknown_write_blocks_head_and_new_write_after_lossless_restart() {
     let restored: Head = serde_json::from_str(&raw).unwrap();
     assert!(restored == head);
     for index in [0, 1] {
-        assert!(restored
-            .begin(
-                &config,
-                intent(&config, index, "new-op"),
-                &token(&config, index, 1).await,
-                "c".repeat(64),
-                clock(102)
-            )
-            .is_err());
+        assert!(
+            restored
+                .begin(
+                    &config,
+                    intent(&config, index, "new-op"),
+                    &token(&config, index, 1).await,
+                    "c".repeat(64),
+                    clock(102)
+                )
+                .is_err()
+        );
     }
 }
 
@@ -316,25 +317,28 @@ async fn unknown_write_blocks_head_and_new_write_after_lossless_restart() {
 async fn unknown_observation_blocks_put_until_terminal() {
     let config = config();
     let (head, _) = pending(&config, 1).await;
-    assert!(head
-        .begin(
+    assert!(
+        head.begin(
             &config,
             intent(&config, 0, "new-op"),
             &token(&config, 0, 1).await,
             "c".repeat(64),
             clock(102)
         )
-        .is_err());
+        .is_err()
+    );
     let complete = head.terminal(&receipt(&head)).unwrap();
-    assert!(complete
-        .begin(
-            &config,
-            intent(&config, 0, "new-op"),
-            &token(&config, 0, 1).await,
-            "c".repeat(64),
-            clock(102)
-        )
-        .is_ok());
+    assert!(
+        complete
+            .begin(
+                &config,
+                intent(&config, 0, "new-op"),
+                &token(&config, 0, 1).await,
+                "c".repeat(64),
+                clock(102)
+            )
+            .is_ok()
+    );
 }
 
 #[tokio::test]
@@ -400,9 +404,10 @@ async fn unknown_turn_is_unchanged_by_elapsed_time_and_sql_labels() {
     let config = config();
     let (head, intent) = pending(&config, 0).await;
     let copy = head.clone();
-    assert!(head
-        .begin(&config, intent, &[], "c".repeat(64), clock(1000))
-        .is_err());
+    assert!(
+        head.begin(&config, intent, &[], "c".repeat(64), clock(1000))
+            .is_err()
+    );
     assert!(head == copy);
 }
 
@@ -412,19 +417,21 @@ async fn final_validation_after_begin_rejects_expiry_and_clock_rollback() {
     let token = token(&config, 0, 0).await;
     let (head, intent) = pending(&config, 0).await;
     for at in [100, 128, 130] {
-        assert!(config
-            .verifier()
-            .unwrap()
-            .validate_lease(
-                &token,
-                &config.cohorts[0],
-                &config.timing_profile,
-                &head.floor,
-                &intent.scope.full_key,
-                LeaseEffect::Put,
-                clock(at)
-            )
-            .is_err());
+        assert!(
+            config
+                .verifier()
+                .unwrap()
+                .validate_lease(
+                    &token,
+                    &config.cohorts[0],
+                    &config.timing_profile,
+                    &head.floor,
+                    &intent.scope.full_key,
+                    LeaseEffect::Put,
+                    clock(at)
+                )
+                .is_err()
+        );
     }
     assert!(head.pending.is_some());
 }
@@ -439,15 +446,16 @@ async fn signed_lease_cannot_change_permanent_domain_or_config() {
     assert!(head.validate(&other, &intent.scope).is_err());
     other = config.clone();
     other.issuer_public_key = "9".repeat(64);
-    assert!(head
-        .begin(
+    assert!(
+        head.begin(
             &other,
             intent,
             &token(&config, 0, 0).await,
             "b".repeat(64),
             clock(101)
         )
-        .is_err());
+        .is_err()
+    );
 }
 
 #[tokio::test]
@@ -460,15 +468,17 @@ async fn local_denied_and_retired_floors_reject_without_clearing_pending() {
         let mut floor = complete.clone();
         floor.floor.denied = true;
         floor.floor.retired = retired;
-        assert!(floor
-            .begin(
-                &config,
-                intent.clone(),
-                &token(&config, 0, 1).await,
-                "c".repeat(64),
-                clock(102)
-            )
-            .is_err());
+        assert!(
+            floor
+                .begin(
+                    &config,
+                    intent.clone(),
+                    &token(&config, 0, 1).await,
+                    "c".repeat(64),
+                    clock(102)
+                )
+                .is_err()
+        );
     }
 }
 
@@ -479,15 +489,17 @@ async fn receipt_capacity_blocks_new_begin_but_keeps_exact_replay() {
     let receipt = receipt(&head);
     let mut complete = head.terminal(&receipt).unwrap();
     complete.receipts = integer(super::state::MAX_RECEIPTS);
-    assert!(complete
-        .begin(
-            &config,
-            intent.clone(),
-            &token(&config, 0, 1).await,
-            "c".repeat(64),
-            clock(102)
-        )
-        .is_err());
+    assert!(
+        complete
+            .begin(
+                &config,
+                intent.clone(),
+                &token(&config, 0, 1).await,
+                "c".repeat(64),
+                clock(102)
+            )
+            .is_err()
+    );
     assert!(complete.replay(&intent, &receipt).is_ok());
 }
 
@@ -594,25 +606,23 @@ fn application_envelope_roundtrip_and_unknown_fields_are_closed() {
     use aos_hub_db::storage_authority::external_object::ExternalObjectRequest;
     let key = StorageWorkKey::new([2; 32]).unwrap();
     let (body, signature) = application().sign(&key, "fixture-deployment", 101).unwrap();
-    assert!(ExternalObjectRequest::authenticate(
-        &key,
-        &signature,
-        &body,
-        "fixture-deployment",
-        101
-    )
-    .is_ok());
+    assert!(
+        ExternalObjectRequest::authenticate(&key, &signature, &body, "fixture-deployment", 101)
+            .is_ok()
+    );
     let mut value: serde_json::Value = serde_json::from_slice(&body).unwrap();
     value["unapproved"] = serde_json::json!(true);
     let body = serde_json::to_vec(&value).unwrap();
-    assert!(ExternalObjectRequest::authenticate(
-        &key,
-        &key.sign_body(&body).unwrap(),
-        &body,
-        "fixture-deployment",
-        101
-    )
-    .is_err());
+    assert!(
+        ExternalObjectRequest::authenticate(
+            &key,
+            &key.sign_body(&body).unwrap(),
+            &body,
+            "fixture-deployment",
+            101
+        )
+        .is_err()
+    );
 }
 
 #[test]
@@ -710,14 +720,16 @@ fn application_writer_revision_is_required_and_lossless() {
         .unwrap()
         .remove("binding_write_revision");
     let body = serde_json::to_vec(&value).unwrap();
-    assert!(ExternalObjectRequest::authenticate(
-        &key,
-        &key.sign_body(&body).unwrap(),
-        &body,
-        "fixture-deployment",
-        101
-    )
-    .is_err());
+    assert!(
+        ExternalObjectRequest::authenticate(
+            &key,
+            &key.sign_body(&body).unwrap(),
+            &body,
+            "fixture-deployment",
+            101
+        )
+        .is_err()
+    );
 }
 
 pub(super) fn snapshot(config: &Config) -> aos_hub_db::storage_work::StorageBindingSnapshot {
@@ -777,14 +789,18 @@ async fn signature_validation_success_cannot_bypass_expiry_at_final_observation(
         .unwrap();
     let request = application();
     let binding = snapshot(&config);
-    assert!(request
-        .check_dispatch_time(&binding, &validated, &head.floor, clock(127))
-        .is_ok());
+    assert!(
+        request
+            .check_dispatch_time(&binding, &validated, &head.floor, clock(127))
+            .is_ok()
+    );
     // The cryptographic check accepted at101. CPU/await time crosses the safe
     // lease bound before the actual invocation: the last scalar check rejects.
-    assert!(request
-        .check_dispatch_time(&binding, &validated, &head.floor, clock(128))
-        .is_err());
+    assert!(
+        request
+            .check_dispatch_time(&binding, &validated, &head.floor, clock(128))
+            .is_err()
+    );
     assert!(head.pending.is_some());
 }
 
@@ -808,33 +824,43 @@ async fn final_observation_rechecks_application_snapshot_and_clock() {
         .unwrap();
     let mut request = application();
     let mut binding = snapshot(&config);
-    assert!(request
-        .check_dispatch_time(&binding, &validated, &head.floor, clock(100))
-        .is_err());
+    assert!(
+        request
+            .check_dispatch_time(&binding, &validated, &head.floor, clock(100))
+            .is_err()
+    );
     request.plan.expires_at = 101;
-    assert!(request
-        .check_dispatch_time(&binding, &validated, &head.floor, clock(102))
-        .is_err());
+    assert!(
+        request
+            .check_dispatch_time(&binding, &validated, &head.floor, clock(102))
+            .is_err()
+    );
     request.plan.expires_at = 130;
     binding.expires_at = 101;
-    assert!(request
-        .check_dispatch_time(&binding, &validated, &head.floor, clock(102))
-        .is_err());
+    assert!(
+        request
+            .check_dispatch_time(&binding, &validated, &head.floor, clock(102))
+            .is_err()
+    );
     binding.expires_at = 130;
-    assert!(request
-        .check_dispatch_time(
-            &binding,
-            &validated,
-            &head.floor,
-            LeaseClock {
-                observed_at: 102,
-                uncertainty: 3
-            }
-        )
-        .is_err());
-    assert!(request
-        .check_dispatch_time(&binding, &validated, &head.floor, clock(i64::MAX))
-        .is_err());
+    assert!(
+        request
+            .check_dispatch_time(
+                &binding,
+                &validated,
+                &head.floor,
+                LeaseClock {
+                    observed_at: 102,
+                    uncertainty: 3
+                }
+            )
+            .is_err()
+    );
+    assert!(
+        request
+            .check_dispatch_time(&binding, &validated, &head.floor, clock(i64::MAX))
+            .is_err()
+    );
 }
 
 #[tokio::test]
@@ -862,9 +888,10 @@ async fn copy_and_oci_owners_exclude_each_other_and_generic_dispatch() {
         }
         head.validate(&config, &intent.scope).unwrap();
         assert!(head.require_cleanup_ready().is_err());
-        assert!(head
-            .begin(&config, intent.clone(), &signed, "f".repeat(64), clock(101),)
-            .is_err());
+        assert!(
+            head.begin(&config, intent.clone(), &signed, "f".repeat(64), clock(101),)
+                .is_err()
+        );
         assert!(head.pending.is_none());
 
         head.copy = Some(copy.clone());
@@ -903,12 +930,16 @@ fn prepared_control_scope_keeps_generic_put_and_artifact_limits_closed() {
         bytes: 1024 * 1024,
     };
     assert!(generic.validate().is_err());
-    assert!(prepared_control_intent(&config, "nar/archive.nar", 1)
-        .validate()
-        .is_err());
-    assert!(prepared_control_intent(&config, "HEAD", 128 * 1024 + 1)
-        .validate()
-        .is_err());
+    assert!(
+        prepared_control_intent(&config, "nar/archive.nar", 1)
+            .validate()
+            .is_err()
+    );
+    assert!(
+        prepared_control_intent(&config, "HEAD", 128 * 1024 + 1)
+            .validate()
+            .is_err()
+    );
 
     let mut changed = bundle.clone();
     changed.scope.full_key = "managed/binding/objects/another-key".into();
@@ -937,15 +968,17 @@ async fn prepared_control_unknown_write_and_receipt_keep_the_original_turn() {
 
     let mut replacement = original.clone();
     replacement.operation_id = "fresh-id-for-unknown-write".into();
-    assert!(pending
-        .begin(
-            &config,
-            replacement,
-            &token(&config, 0, 1).await,
-            "c".repeat(64),
-            clock(102),
-        )
-        .is_err());
+    assert!(
+        pending
+            .begin(
+                &config,
+                replacement,
+                &token(&config, 0, 1).await,
+                "c".repeat(64),
+                clock(102),
+            )
+            .is_err()
+    );
 
     let receipt = receipt(&pending);
     let terminal = pending.terminal(&receipt).unwrap();
@@ -1005,10 +1038,12 @@ fn prepared_index_selection_cannot_expand_companion_paths_or_hashes() {
         sha256: "d".repeat(64),
         size: 1024,
     };
-    assert!(Selection::from_plan(&plan, &pack)
-        .unwrap()
-        .expected_sha256
-        .is_none());
+    assert!(
+        Selection::from_plan(&plan, &pack)
+            .unwrap()
+            .expected_sha256
+            .is_none()
+    );
     plan.operation = StorageWorkOperation::PutPreparedControl {
         path: "HEAD".into(),
         sha256: "d".repeat(64),

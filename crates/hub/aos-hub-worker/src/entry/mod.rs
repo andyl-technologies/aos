@@ -14,7 +14,6 @@
 //! dispatch. Authenticated, non-cacheable, and write requests always reach
 //! the Durable Object router.
 
-
 mod durable_objects;
 #[cfg(feature = "do-e2e")]
 mod e2e;
@@ -28,7 +27,7 @@ pub use durable_objects::{
 
 use std::sync::Arc;
 
-use futures_util::{stream, StreamExt};
+use futures_util::{StreamExt, stream};
 use worker::{
     Cache, Context, Env, MessageExt, Method, Request, Response, Result, ScheduleContext,
     ScheduledEvent,
@@ -36,8 +35,8 @@ use worker::{
 
 use aos_hub_service::kv::KvStore as _;
 
-use crate::consoleports::WorkerEgressClient;
 use crate::RequestShardingMode;
+use crate::consoleports::WorkerEgressClient;
 
 use self::jobs::run_job_envelope;
 
@@ -207,27 +206,76 @@ fn anonymous_browse_target(req: &Request) -> Result<Option<AnonymousBrowseTarget
     }))
 }
 
-fn anonymous_browse_cache_key(req: &Request, env: &Env) -> Result<Option<String>> {
+const BROWSE_INSTANCE_REVISION_KEY: &str = "__aos_browse_rev:instance";
+
+fn browse_registry_revision_key(slug: &str) -> String {
+    format!("__aos_browse_rev:registry:{slug}")
+}
+
+async fn read_kv_revision(env: &Env, key: &str) -> Option<String> {
+    let kv = env.kv(crate::handlers::bindings::KV_SESSIONS).ok()?;
+    let store = crate::workerkv::WorkerKv::new(kv);
+    let bytes = store.get(key).await.ok().flatten()?;
+    String::from_utf8(bytes)
+        .ok()
+        .filter(|value| !value.is_empty())
+}
+
+async fn anonymous_browse_cache_key(
+    req: &Request,
+    env: &Env,
+    target: &AnonymousBrowseTarget,
+) -> Result<Option<String>> {
     if req.method() != Method::Get {
         return Ok(None);
     }
     if req.url()?.query().is_some() {
         return Ok(None);
     }
-    browse_cache_key_url(req.url()?, env).map(Some)
+    let visibility_rev = read_kv_revision(env, BROWSE_INSTANCE_REVISION_KEY).await;
+    let publication_rev = match target {
+        AnonymousBrowseTarget::Instance => None,
+        AnonymousBrowseTarget::Registry(slug) => {
+            read_kv_revision(env, &browse_registry_revision_key(slug)).await
+        }
+    };
+    let revision = crate::hybrid_front::BrowseCacheRevision {
+        publication: publication_rev.as_deref(),
+        visibility: visibility_rev.as_deref(),
+    };
+    browse_cache_key_url(req.url()?, env, revision).map(Some)
 }
 
-fn browse_cache_key_url(mut url: url::Url, env: &Env) -> Result<String> {
+fn browse_cache_key_url(
+    url: url::Url,
+    env: &Env,
+    revision: crate::hybrid_front::BrowseCacheRevision<'_>,
+) -> Result<String> {
     let deployment = env
         .var(HUB_DEPLOYMENT_ID)
         .map(|value| value.to_string())
         .unwrap_or_else(|_| "unknown".to_string());
-    url.query_pairs_mut()
-        .append_pair("__aos_browse_deployment", &deployment);
-    Ok(url.to_string())
+    Ok(crate::hybrid_front::browse_cache_key_url(
+        url,
+        &deployment,
+        revision,
+    ))
 }
 
 pub(self) async fn purge_registry_browse_cache(env: &Env, slug: &str) -> Result<()> {
+    let kv = crate::workerkv::WorkerKv::new(env.kv(crate::handlers::bindings::KV_SESSIONS)?);
+    let next_rev = uuid::Uuid::new_v4().simple().to_string();
+    let _ = kv
+        .put(
+            &browse_registry_revision_key(slug),
+            next_rev.as_bytes(),
+            None,
+        )
+        .await;
+    let _ = kv
+        .put(BROWSE_INSTANCE_REVISION_KEY, next_rev.as_bytes(), None)
+        .await;
+
     let origin = env
         .var(HUB_EXTERNAL_URL)
         .map_err(|_| worker::Error::RustError(format!("{HUB_EXTERNAL_URL} is required")))?;
@@ -248,7 +296,11 @@ pub(self) async fn purge_registry_browse_cache(env: &Env, slug: &str) -> Result<
     ] {
         url.set_path(&path);
         url.set_query(None);
-        let key = browse_cache_key_url(url.clone(), env)?;
+        let key = browse_cache_key_url(
+            url.clone(),
+            env,
+            crate::hybrid_front::BrowseCacheRevision::default(),
+        )?;
         let _ = cache.delete(key, false).await?;
     }
     Ok(())
@@ -277,8 +329,7 @@ async fn request_execution_route(
             return Ok(None);
         };
         let projection_key = aos_hub_service::oci::oci_route_projection_key(&authority);
-        let kv =
-            crate::workerkv::WorkerKv::new(env.kv(crate::handlers::bindings::KV_SESSIONS)?);
+        let kv = crate::workerkv::WorkerKv::new(env.kv(crate::handlers::bindings::KV_SESSIONS)?);
         let Some(registry_stable_id) = kv
             .get_str(&projection_key)
             .await
@@ -294,11 +345,8 @@ async fn request_execution_route(
             // current stable registry incarnation for the next request.
             return Ok(None);
         };
-        let route = crate::requestshard::classify_oci_repository(
-            method,
-            &registry_stable_id,
-            &repository,
-        );
+        let route =
+            crate::requestshard::classify_oci_repository(method, &registry_stable_id, &repository);
         return Ok(mode.allows(route.read_only).then_some(route));
     }
     let authority = url.host_str().unwrap_or_default();
@@ -340,7 +388,6 @@ pub(self) fn worker_egress(env: &Env) -> worker::Result<Arc<WorkerEgressClient>>
     }
 }
 
-
 /// The HTTP entry point: bridge every request to the shared router.
 ///
 /// The shared router ([`aos_hub_service::connect::router`]) owns the
@@ -372,9 +419,7 @@ async fn fetch(mut req: Request, env: Env, ctx: Context) -> Result<Response> {
         .map(|role| role.to_string())
         .as_deref()
     {
-        Some("authority_issuer") => {
-            return crate::hybrid_authority_issuer::fetch(req, &env).await
-        }
+        Some("authority_issuer") => return crate::hybrid_authority_issuer::fetch(req, &env).await,
         None | Some("hub_executor") => {}
         Some(_) => return Response::error("unknown runtime role", 503),
     }
@@ -394,8 +439,7 @@ async fn fetch(mut req: Request, env: Env, ctx: Context) -> Result<Response> {
         let expected = env.var(HUB_DEPLOYMENT_ID)?.to_string();
         let response = crate::hybrid::proxy(req, &env).await?;
         if response.status_code() != 200
-            || response.headers().get("x-aos-deployment-id")?.as_deref()
-                != Some(expected.as_str())
+            || response.headers().get("x-aos-deployment-id")?.as_deref() != Some(expected.as_str())
         {
             return Response::error("hybrid origin deployment mismatch", 503);
         }
@@ -480,7 +524,7 @@ async fn fetch(mut req: Request, env: Env, ctx: Context) -> Result<Response> {
 
     let browse_target = anonymous_browse_target(&req)?;
     let browse_cache_key = match browse_target.as_ref() {
-        Some(_) => anonymous_browse_cache_key(&req, &env)?,
+        Some(target) => anonymous_browse_cache_key(&req, &env, target).await?,
         None => None,
     };
     if let Some(cache_key) = browse_cache_key.as_ref() {
@@ -545,11 +589,15 @@ async fn fetch(mut req: Request, env: Env, ctx: Context) -> Result<Response> {
     headers.set("x-aos-hub-shard", shard_kind)?;
     let mut resp = resp.with_headers(headers);
     if let Some(cache_key) = browse_cache_key {
-        let content_is_html = resp
-            .headers()
-            .get("content-type")?
-            .is_some_and(|value| value.starts_with("text/html"));
-        if resp.status_code() == 200 && content_is_html && !resp.headers().has("set-cookie")? {
+        let content_type = resp.headers().get("content-type")?;
+        let cache_control = resp.headers().get("cache-control")?;
+        let has_set_cookie = resp.headers().has("set-cookie")?;
+        if crate::hybrid_front::browse_response_cacheable(
+            resp.status_code(),
+            content_type.as_deref(),
+            cache_control.as_deref(),
+            has_set_cookie,
+        ) {
             let cached = resp.cloned()?;
             let cached_headers = cached.headers().clone();
             cached_headers.set("cache-control", "public, max-age=10")?;
@@ -567,8 +615,8 @@ async fn fetch(mut req: Request, env: Env, ctx: Context) -> Result<Response> {
         }
     }
     if invalidates_browse && (200..300).contains(&resp.status_code()) {
-        let kv =
-            crate::workerkv::WorkerKv::new(env.kv(crate::handlers::bindings::KV_SESSIONS)?);
+        let kv = crate::workerkv::WorkerKv::new(env.kv(crate::handlers::bindings::KV_SESSIONS)?);
+        let next_rev = uuid::Uuid::new_v4().simple().to_string();
         let root_cache_key = env
             .var(HUB_EXTERNAL_URL)
             .ok()
@@ -576,9 +624,20 @@ async fn fetch(mut req: Request, env: Env, ctx: Context) -> Result<Response> {
             .and_then(|mut url| {
                 url.set_path("/");
                 url.set_query(None);
-                browse_cache_key_url(url, &env).ok()
+                browse_cache_key_url(
+                    url,
+                    &env,
+                    crate::hybrid_front::BrowseCacheRevision::default(),
+                )
+                .ok()
             });
         ctx.wait_until(async move {
+            if let Err(error) = kv
+                .put(BROWSE_INSTANCE_REVISION_KEY, next_rev.as_bytes(), None)
+                .await
+            {
+                worker::console_error!("browse visibility revision bump: {error:#}");
+            }
             if let Err(error) = kv.delete(aos_hub_service::directory::DIRECTORY_KEY).await {
                 worker::console_error!("browse directory invalidation: {error:#}");
             }

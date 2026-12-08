@@ -13,9 +13,9 @@
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
-use anyhow::{ensure, Result};
-use aos_hub_db::storage_authority::control::StorageAuthorityPublication;
+use anyhow::{Result, ensure};
 use aos_hub_db::storage_authority::control::MAX_AUTHORITY_PUBLICATION_BYTES;
+use aos_hub_db::storage_authority::control::StorageAuthorityPublication;
 use aos_hub_db::storage_authority::lease::BoundedLeaseRevocationPolicy;
 use aos_hub_db::storage_authority::lease::LeaseInteger;
 use serde::{Deserialize, Serialize};
@@ -99,7 +99,7 @@ impl AuthorityConfiguration {
             "unsupported authority configuration"
         );
         self.installation.validate()?;
-        self.policy.timing_profile.validate()?;
+        self.policy.validate()?;
         match (&self.clock_recovery, self.format_version) {
             (None, 1) => {}
             (Some(recovery), 2) => {

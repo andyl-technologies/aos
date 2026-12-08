@@ -11,7 +11,7 @@ use aos_hub_db::storage_authority::lease::LeaseEffect;
 use aos_hub_db::storage_authority::lease::LeaseInteger;
 
 use super::*;
-use crate::direct_upload::provider_capacity::{self, policy, Class};
+use crate::direct_upload::provider_capacity::{self, Class, policy};
 
 async fn signed_read(expiry: i64) -> (super::super::config::Config, Vec<u8>, EpochLeaseFloor) {
     let mut config = super::super::tests::config();
@@ -26,9 +26,7 @@ async fn signed_read(expiry: i64) -> (super::super::config::Config, Vec<u8>, Epo
         EpochLeaseIssuerJournal::initialize_fresh_namespace(
             &config.publications[0],
             &config.executor_identity,
-            BoundedLeaseRevocationPolicy {
-                timing_profile: config.timing_profile.clone(),
-            },
+            BoundedLeaseRevocationPolicy::new(config.timing_profile.clone()),
             clock,
         )
         .unwrap(),
@@ -154,18 +152,22 @@ async fn cached_window_current_refusal_and_cancellation_release_owned_capacity()
     denied.admission_digest = Some(validated.payload.cohort.admission_digest.clone());
     denied.publication_digest = Some(validated.payload.cohort.publication_digest.clone());
     denied.denied = true;
-    assert!(window
-        .check(110, false, &|| {
-            validate(&config, &bytes, &denied, 110).map(|_| ())
-        })
-        .is_err());
+    assert!(
+        window
+            .check(110, false, &|| {
+                validate(&config, &bytes, &denied, 110).map(|_| ())
+            })
+            .is_err()
+    );
     let mut changed = config.clone();
     changed.cohorts[1].association.binding_resource_version = LeaseInteger::new(99).unwrap();
-    assert!(window
-        .check(110, false, &|| {
-            validate(&changed, &bytes, &floor, 110).map(|_| ())
-        })
-        .is_err());
+    assert!(
+        window
+            .check(110, false, &|| {
+                validate(&changed, &bytes, &floor, 110).map(|_| ())
+            })
+            .is_err()
+    );
     assert!(window.check(110, true, &|| Ok(())).is_err());
 
     provider_capacity::configure(3).unwrap();
@@ -254,21 +256,25 @@ async fn metadata_window_never_extends_original_or_signed_read_cutoffs() {
     assert!(shorter_original.check(128, false, &|| Ok(())).is_err());
     assert!(qualified.with_original_cutoff(0).is_err());
     assert!(qualified.with_original_cutoff(u64::MAX).is_err());
-    assert!(qualified
-        .with_original_cutoff(1000)
-        .unwrap()
-        .check(218, false, &|| Ok(()))
-        .is_err());
+    assert!(
+        qualified
+            .with_original_cutoff(1000)
+            .unwrap()
+            .check(218, false, &|| Ok(()))
+            .is_err()
+    );
 
     let mut denied = floor.clone();
     denied.generation = validated.payload.cohort.admission_generation;
     denied.admission_digest = Some(validated.payload.cohort.admission_digest.clone());
     denied.publication_digest = Some(validated.payload.cohort.publication_digest.clone());
     denied.denied = true;
-    assert!(shorter_original
-        .check(110, false, &|| {
-            validate(&config, &bytes, &denied, 110).map(|_| ())
-        })
-        .is_err());
+    assert!(
+        shorter_original
+            .check(110, false, &|| {
+                validate(&config, &bytes, &denied, 110).map(|_| ())
+            })
+            .is_err()
+    );
     assert!(shorter_original.check(110, true, &|| Ok(())).is_err());
 }

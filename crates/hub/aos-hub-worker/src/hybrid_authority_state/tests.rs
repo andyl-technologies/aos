@@ -125,12 +125,16 @@ async fn exact_attestation_can_admit_only_a_subset_of_its_associations() {
     let reply = publish(&mut journal, publication.clone(), 100).await;
     assert_eq!(reply.watermark.unwrap().generation, 1);
     assert_eq!(publication.attestation, frozen_attestation);
-    assert!(publication
-        .object_scope("association-one", "", "object", 100)
-        .is_ok());
-    assert!(publication
-        .object_scope("association-two", "", "object", 100)
-        .is_err());
+    assert!(
+        publication
+            .object_scope("association-one", "", "object", 100)
+            .is_ok()
+    );
+    assert!(
+        publication
+            .object_scope("association-two", "", "object", 100)
+            .is_err()
+    );
 
     let mut unproven_writer = publication.clone();
     unproven_writer
@@ -191,33 +195,37 @@ async fn creation_ceiling_survives_narrow_first_publication_and_later_reopening(
         .clear();
     expanded.admission.attestation_id = Some("attestation-expanded".into());
     expanded.digest = digest(&expanded.admission).unwrap();
-    assert!(handle(
-        &mut journal,
-        &request(StorageAuthorityOperation::Publish(expanded), 103, '5'),
-        DEPLOYMENT,
-        NAMESPACE,
-        EXECUTOR,
-        103
-    )
-    .await
-    .is_err());
+    assert!(
+        handle(
+            &mut journal,
+            &request(StorageAuthorityOperation::Publish(expanded), 103, '5'),
+            DEPLOYMENT,
+            NAMESPACE,
+            EXECUTOR,
+            103
+        )
+        .await
+        .is_err()
+    );
 
     let mut changed_ceiling = next_state(&reopened, StorageAuthorityAdmissionState::Blocked);
     changed_ceiling.authority.qualified_managed_prefix.clear();
-    assert!(handle(
-        &mut journal,
-        &request(
-            StorageAuthorityOperation::Publish(changed_ceiling),
-            103,
-            '6'
-        ),
-        DEPLOYMENT,
-        NAMESPACE,
-        EXECUTOR,
-        103
-    )
-    .await
-    .is_err());
+    assert!(
+        handle(
+            &mut journal,
+            &request(
+                StorageAuthorityOperation::Publish(changed_ceiling),
+                103,
+                '6'
+            ),
+            DEPLOYMENT,
+            NAMESPACE,
+            EXECUTOR,
+            103
+        )
+        .await
+        .is_err()
+    );
 }
 
 #[test]
@@ -373,16 +381,18 @@ async fn new_control_requires_exact_remote_predecessor_even_after_restore() {
     stale.admission.expected_digest = Some("f".repeat(64));
     stale.digest = digest(&stale.admission).unwrap();
 
-    assert!(handle(
-        &mut journal,
-        &request(StorageAuthorityOperation::Publish(stale), 102, '3'),
-        DEPLOYMENT,
-        NAMESPACE,
-        EXECUTOR,
-        102
-    )
-    .await
-    .is_err());
+    assert!(
+        handle(
+            &mut journal,
+            &request(StorageAuthorityOperation::Publish(stale), 102, '3'),
+            DEPLOYMENT,
+            NAMESPACE,
+            EXECUTOR,
+            102
+        )
+        .await
+        .is_err()
+    );
     assert_eq!(journal.commits, 2);
 }
 
@@ -394,16 +404,18 @@ async fn exact_replay_never_replaces_immutable_alias_evidence() {
     let mut changed = original;
     changed.aliases[0].equivalence_evidence_digest = "f".repeat(64);
 
-    assert!(handle(
-        &mut journal,
-        &request(StorageAuthorityOperation::Publish(changed), 101, '2'),
-        DEPLOYMENT,
-        NAMESPACE,
-        EXECUTOR,
-        101
-    )
-    .await
-    .is_err());
+    assert!(
+        handle(
+            &mut journal,
+            &request(StorageAuthorityOperation::Publish(changed), 101, '2'),
+            DEPLOYMENT,
+            NAMESPACE,
+            EXECUTOR,
+            101
+        )
+        .await
+        .is_err()
+    );
     assert_eq!(journal.commits, 1);
 }
 
@@ -415,16 +427,18 @@ async fn immutable_reservations_survive_retirement_and_cannot_transfer() {
     let retired = next_state(&original, StorageAuthorityAdmissionState::Retired);
     publish(&mut journal, retired.clone(), 101).await;
     let resurrected = next_state(&retired, StorageAuthorityAdmissionState::Blocked);
-    assert!(handle(
-        &mut journal,
-        &request(StorageAuthorityOperation::Publish(resurrected), 102, '3'),
-        DEPLOYMENT,
-        NAMESPACE,
-        EXECUTOR,
-        102
-    )
-    .await
-    .is_err());
+    assert!(
+        handle(
+            &mut journal,
+            &request(StorageAuthorityOperation::Publish(resurrected), 102, '3'),
+            DEPLOYMENT,
+            NAMESPACE,
+            EXECUTOR,
+            102
+        )
+        .await
+        .is_err()
+    );
 
     let mut conflicting = publication();
     let second = PhysicalStorageAuthorityId::parse("00000000-0000-4000-8000-000000000002").unwrap();
@@ -444,16 +458,18 @@ async fn immutable_reservations_survive_retirement_and_cannot_transfer() {
     attestation.credentials[0].association_id = "association-two".into();
     conflicting.admission.attestation_id = Some("attestation-two".into());
     conflicting.digest = digest(&conflicting.admission).unwrap();
-    assert!(handle(
-        &mut journal,
-        &request(StorageAuthorityOperation::Publish(conflicting), 102, '4'),
-        DEPLOYMENT,
-        NAMESPACE,
-        EXECUTOR,
-        102
-    )
-    .await
-    .is_err());
+    assert!(
+        handle(
+            &mut journal,
+            &request(StorageAuthorityOperation::Publish(conflicting), 102, '4'),
+            DEPLOYMENT,
+            NAMESPACE,
+            EXECUTOR,
+            102
+        )
+        .await
+        .is_err()
+    );
     assert_eq!(journal.commits, 2);
 }
 
@@ -534,9 +550,11 @@ async fn expiry_and_control_changes_do_not_clear_unknown_object_effects() {
     .await
     .unwrap();
     assert_eq!(reply.watermark.unwrap().generation, 1);
-    assert!(original
-        .object_scope("association-one", "", "object", 1001)
-        .is_err());
+    assert!(
+        original
+            .object_scope("association-one", "", "object", 1001)
+            .is_err()
+    );
 
     let blocked = next_state(&original, StorageAuthorityAdmissionState::Blocked);
     publish(&mut journal, blocked, 1001).await;
@@ -556,28 +574,32 @@ async fn namespace_executor_and_initial_scope_cannot_change() {
         101,
         '2',
     );
-    assert!(handle(
-        &mut journal,
-        &lookup,
-        DEPLOYMENT,
-        NAMESPACE,
-        "another-executor",
-        101
-    )
-    .await
-    .is_err());
+    assert!(
+        handle(
+            &mut journal,
+            &lookup,
+            DEPLOYMENT,
+            NAMESPACE,
+            "another-executor",
+            101
+        )
+        .await
+        .is_err()
+    );
     let mut other_namespace = lookup.clone();
     other_namespace.guard_namespace_id = "another-namespace".into();
-    assert!(handle(
-        &mut journal,
-        &other_namespace,
-        DEPLOYMENT,
-        "another-namespace",
-        EXECUTOR,
-        101
-    )
-    .await
-    .is_err());
+    assert!(
+        handle(
+            &mut journal,
+            &other_namespace,
+            DEPLOYMENT,
+            "another-namespace",
+            EXECUTOR,
+            101
+        )
+        .await
+        .is_err()
+    );
 
     let mut expanded = next_state(&original, StorageAuthorityAdmissionState::Admitted);
     expanded.attestation.as_mut().unwrap().attestation_id = "attestation-two".into();
@@ -589,16 +611,18 @@ async fn namespace_executor_and_initial_scope_cannot_change() {
         .clear();
     expanded.admission.attestation_id = Some("attestation-two".into());
     expanded.digest = digest(&expanded.admission).unwrap();
-    assert!(handle(
-        &mut journal,
-        &request(StorageAuthorityOperation::Publish(expanded), 101, '3'),
-        DEPLOYMENT,
-        NAMESPACE,
-        EXECUTOR,
-        101
-    )
-    .await
-    .is_err());
+    assert!(
+        handle(
+            &mut journal,
+            &request(StorageAuthorityOperation::Publish(expanded), 101, '3'),
+            DEPLOYMENT,
+            NAMESPACE,
+            EXECUTOR,
+            101
+        )
+        .await
+        .is_err()
+    );
 }
 
 #[test]
@@ -781,16 +805,18 @@ async fn actual_sqlite_256_associations_publish_atomically_across_api_batches() 
             < aos_hub_db::storage_authority::control::MAX_AUTHORITY_CONTROL_BYTES
     );
 
-    assert!(handle(
-        &mut journal,
-        &control_request,
-        DEPLOYMENT,
-        NAMESPACE,
-        EXECUTOR,
-        100
-    )
-    .await
-    .is_err());
+    assert!(
+        handle(
+            &mut journal,
+            &control_request,
+            DEPLOYMENT,
+            NAMESPACE,
+            EXECUTOR,
+            100
+        )
+        .await
+        .is_err()
+    );
     let count = journal
         .backend
         .query_opt("SELECT COUNT(*) FROM authority_journal", &[])
@@ -983,17 +1009,21 @@ fn exact_request_wire_boundary_and_bounded_domain_fields_are_checked() {
     if let StorageAuthorityOperation::Publish(publication) = &mut control.operation {
         publication.aliases[0].spec.bucket.push('x');
     }
-    assert!(control
-        .validate(DEPLOYMENT, NAMESPACE, 100)
-        .unwrap_err()
-        .to_string()
-        .contains("encoded wire bound"));
+    assert!(
+        control
+            .validate(DEPLOYMENT, NAMESPACE, 100)
+            .unwrap_err()
+            .to_string()
+            .contains("encoded wire bound")
+    );
 
     let mut control = request(StorageAuthorityOperation::Publish(publication()), 100, '1');
     control.deployment_id = "x".repeat(MAX_AUTHORITY_DEPLOYMENT_ID_BYTES + 1);
-    assert!(control
-        .validate(&control.deployment_id, NAMESPACE, 100)
-        .is_err());
+    assert!(
+        control
+            .validate(&control.deployment_id, NAMESPACE, 100)
+            .is_err()
+    );
 }
 
 #[test]
@@ -1077,16 +1107,18 @@ async fn maximum_escaped_envelope_fits_and_returns_a_bounded_receipt() {
     if let StorageAuthorityOperation::Publish(publication) = &mut control.operation {
         publication.aliases[0].spec.bucket.push('x');
     }
-    assert!(handle(
-        &mut journal,
-        &control,
-        &deployment,
-        &namespace,
-        EXECUTOR,
-        now
-    )
-    .await
-    .is_err());
+    assert!(
+        handle(
+            &mut journal,
+            &control,
+            &deployment,
+            &namespace,
+            EXECUTOR,
+            now
+        )
+        .await
+        .is_err()
+    );
     assert_eq!(journal.commits, 1);
     assert_eq!(journal.values, before);
 }
@@ -1119,5 +1151,154 @@ fn legacy_or_unsupported_journal_strings_never_decode_as_absence() {
     assert_eq!(
         decode_journal_value(r#"{"version":1,"value":null}"#).unwrap(),
         Value::Null
+    );
+}
+
+#[tokio::test]
+async fn already_written_ledger_revision_reconciles_issuer_reservation_cleanly() {
+    let mut journal = MemoryJournal::default();
+    let gen1 = publication();
+
+    // 1. Write gen1 directly via `/control` (without an issuer-control receipt).
+    handle(
+        &mut journal,
+        &request(StorageAuthorityOperation::Publish(gen1.clone()), 100, '1'),
+        DEPLOYMENT,
+        NAMESPACE,
+        EXECUTOR,
+        100,
+    )
+    .await
+    .unwrap();
+
+    // 2. Write a denial gap at gen3 directly via `/control`.
+    let mut gen3 = gen1.clone();
+    gen3.generation = 3;
+    gen3.aliases.clear();
+    gen3.associations.clear();
+    gen3.attestation = None;
+    gen3.admission.expected_generation = 2;
+    gen3.admission.expected_digest = Some("2".repeat(64));
+    gen3.admission.state = StorageAuthorityAdmissionState::Blocked;
+    gen3.admission.attestation_id = None;
+    gen3.admission.association_ids.clear();
+    gen3.digest = digest(&gen3.admission).unwrap();
+    let denial = StorageAuthorityDeniedTransition {
+        publication: gen3.clone(),
+        expected_remote: Some(watermark(&gen1)),
+    };
+    handle(
+        &mut journal,
+        &request(
+            StorageAuthorityOperation::DenyFromWatermark(denial.clone()),
+            101,
+            '2',
+        ),
+        DEPLOYMENT,
+        NAMESPACE,
+        EXECUTOR,
+        101,
+    )
+    .await
+    .unwrap();
+
+    // 3. Issuer arrives later to reserve gen3 (already written by `/control`).
+    let op_key = format!(
+        "authority/{}/issuer-control/3",
+        gen3.authority.authority_id.as_str()
+    );
+    let receipt_val = serde_json::json!({
+        "operation_digest": "a".repeat(64),
+        "registry_predecessor": watermark(&gen3),
+    });
+    assert!(
+        reconcile_already_written_issuer_revision(
+            &mut journal,
+            &gen3,
+            Some(&denial),
+            NAMESPACE,
+            EXECUTOR,
+            &op_key,
+            &receipt_val,
+        )
+        .await
+        .unwrap()
+    );
+    assert_eq!(journal.values.get(&op_key), Some(&receipt_val));
+
+    // Exact replay of the same operation succeeds idempotently.
+    assert!(
+        reconcile_already_written_issuer_revision(
+            &mut journal,
+            &gen3,
+            Some(&denial),
+            NAMESPACE,
+            EXECUTOR,
+            &op_key,
+            &receipt_val,
+        )
+        .await
+        .unwrap()
+    );
+
+    // Changing semantic input on replay fails closed.
+    let changed_receipt = serde_json::json!({
+        "operation_digest": "b".repeat(64),
+        "registry_predecessor": watermark(&gen3),
+    });
+    assert!(
+        reconcile_already_written_issuer_revision(
+            &mut journal,
+            &gen3,
+            Some(&denial),
+            NAMESPACE,
+            EXECUTOR,
+            &op_key,
+            &changed_receipt,
+        )
+        .await
+        .is_err()
+    );
+
+    // A tampered publication at the same generation fails closed.
+    let mut tampered = gen3.clone();
+    tampered.admission.state = StorageAuthorityAdmissionState::Retired;
+    tampered.digest = digest(&tampered.admission).unwrap();
+    assert!(
+        reconcile_already_written_issuer_revision(
+            &mut journal,
+            &tampered,
+            None,
+            NAMESPACE,
+            EXECUTOR,
+            &op_key,
+            &receipt_val,
+        )
+        .await
+        .is_err()
+    );
+
+    // A not-yet-written generation returns Ok(false) so normal handle() runs.
+    let mut gen4 = gen3.clone();
+    gen4.generation = 4;
+    gen4.admission.expected_generation = 3;
+    gen4.admission.expected_digest = Some(gen3.digest.clone());
+    gen4.digest = digest(&gen4.admission).unwrap();
+    let op4_key = format!(
+        "authority/{}/issuer-control/4",
+        gen4.authority.authority_id.as_str()
+    );
+    assert!(
+        !reconcile_already_written_issuer_revision(
+            &mut journal,
+            &gen4,
+            None,
+            NAMESPACE,
+            EXECUTOR,
+            &op4_key,
+            &receipt_val,
+        )
+        .await
+        .unwrap()
     );
 }

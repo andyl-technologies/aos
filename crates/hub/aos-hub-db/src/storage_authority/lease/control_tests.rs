@@ -2,8 +2,8 @@
 
 use super::super::control::*;
 use super::*;
-use crate::storage_authority::control::StorageAuthorityDeniedTransition;
 use crate::storage_authority::StorageAuthorityRemoteWatermark;
+use crate::storage_authority::control::StorageAuthorityDeniedTransition;
 
 fn installation(p: &StorageAuthorityPublication) -> IssuerInstallation {
     IssuerInstallation {
@@ -22,9 +22,7 @@ fn current(p: &StorageAuthorityPublication) -> IssuerLiveState {
         journal: EpochLeaseIssuerJournal::initialize_fresh_namespace(
             p,
             EXECUTOR,
-            BoundedLeaseRevocationPolicy {
-                timing_profile: profile(),
-            },
+            BoundedLeaseRevocationPolicy::new(profile()),
             clock(100),
         )
         .unwrap(),
@@ -92,9 +90,11 @@ fn live_request_is_closed_canonical_bounded_and_audience_pinned() {
     r = request(&p, IssuerOperation::Current);
     r.expires_at = integer(131);
     assert!(r.validate(&installation(&p), 101).is_err());
-    assert!(request(&p, IssuerOperation::Current)
-        .validate(&installation(&p), 130)
-        .is_err());
+    assert!(
+        request(&p, IssuerOperation::Current)
+            .validate(&installation(&p), 130)
+            .is_err()
+    );
 }
 
 #[test]
@@ -287,20 +287,24 @@ async fn issue_reply_checks_inner_signature_and_exact_cohort_and_sequence() {
     let mut broken: serde_json::Value = serde_json::from_slice(&token).unwrap();
     broken["signature"] = serde_json::json!("0".repeat(128));
     acknowledged.lease = Some(serde_json::to_string(&broken).unwrap());
-    assert!(verify_issuer_reply(
-        &verifier,
-        &r,
-        &sign_issuer_reply(&signer, &r, acknowledged.clone()).unwrap()
-    )
-    .is_err());
+    assert!(
+        verify_issuer_reply(
+            &verifier,
+            &r,
+            &sign_issuer_reply(&signer, &r, acknowledged.clone()).unwrap()
+        )
+        .is_err()
+    );
     acknowledged.lease = Some(String::from_utf8(token).unwrap());
     acknowledged.current.journal.last_sequence = integer(2);
-    assert!(verify_issuer_reply(
-        &verifier,
-        &r,
-        &sign_issuer_reply(&signer, &r, acknowledged).unwrap()
-    )
-    .is_err());
+    assert!(
+        verify_issuer_reply(
+            &verifier,
+            &r,
+            &sign_issuer_reply(&signer, &r, acknowledged).unwrap()
+        )
+        .is_err()
+    );
 }
 
 #[test]
@@ -425,15 +429,17 @@ fn live_reply_verifies_all_wire_before_invoking_the_final_observer() {
     let mut envelope: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
     envelope["signature"] = serde_json::json!("0".repeat(128));
     let observed = std::cell::Cell::new(false);
-    assert!(verify_issuer_reply_at_time(
-        &verifier,
-        &r,
-        &serde_json::to_vec(&envelope).unwrap(),
-        || {
-            observed.set(true);
-            Ok(clock(110))
-        }
-    )
-    .is_err());
+    assert!(
+        verify_issuer_reply_at_time(
+            &verifier,
+            &r,
+            &serde_json::to_vec(&envelope).unwrap(),
+            || {
+                observed.set(true);
+                Ok(clock(110))
+            }
+        )
+        .is_err()
+    );
     assert!(!observed.get());
 }

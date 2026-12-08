@@ -5,7 +5,7 @@ use std::io;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-use axum::{extract::State, routing::get, Router};
+use axum::{Router, extract::State, routing::get};
 use http::{HeaderMap, Method, Response};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::{TcpListener, TcpStream};
@@ -194,6 +194,7 @@ fn key(headers: &HeaderMap) -> Option<String> {
     request_key(
         "deployment",
         "asset-build",
+        BrowseCacheRevision::from_headers(headers),
         &Method::GET,
         &url::Url::parse("https://public.invalid/example/-/packages").unwrap(),
         headers,
@@ -487,4 +488,129 @@ async fn local_rate_limits_do_not_dispatch_and_recover_only_after_window() {
     .unwrap();
     assert_eq!(recovered.status(), 200);
     assert_eq!(fixture.origin.calls.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+fn browse_cache_keys_vary_by_publication_and_visibility_revision_and_refuse_private_html() {
+    let url = url::Url::parse("https://public.invalid/example/-/packages").unwrap();
+    let headers = HeaderMap::new();
+
+    let unversioned = request_key(
+        "deployment",
+        "asset-build",
+        BrowseCacheRevision::default(),
+        &Method::GET,
+        &url,
+        &headers,
+    )
+    .unwrap();
+    let pub_v1 = request_key(
+        "deployment",
+        "asset-build",
+        BrowseCacheRevision {
+            publication: Some("pub-1"),
+            visibility: Some("vis-1"),
+        },
+        &Method::GET,
+        &url,
+        &headers,
+    )
+    .unwrap();
+    let pub_v2 = request_key(
+        "deployment",
+        "asset-build",
+        BrowseCacheRevision {
+            publication: Some("pub-2"),
+            visibility: Some("vis-1"),
+        },
+        &Method::GET,
+        &url,
+        &headers,
+    )
+    .unwrap();
+    let vis_v2 = request_key(
+        "deployment",
+        "asset-build",
+        BrowseCacheRevision {
+            publication: Some("pub-1"),
+            visibility: Some("vis-2"),
+        },
+        &Method::GET,
+        &url,
+        &headers,
+    )
+    .unwrap();
+
+    assert_ne!(unversioned, pub_v1);
+    assert_ne!(pub_v1, pub_v2);
+    assert_ne!(pub_v1, vis_v2);
+    assert_ne!(pub_v2, vis_v2);
+
+    // Worker-only browse URL cache key also varies across publication and visibility revisions.
+    let browse_v1 = browse_cache_key_url(
+        url.clone(),
+        "deployment",
+        BrowseCacheRevision {
+            publication: Some("pub-1"),
+            visibility: Some("vis-1"),
+        },
+    );
+    let browse_v2 = browse_cache_key_url(
+        url.clone(),
+        "deployment",
+        BrowseCacheRevision {
+            publication: Some("pub-2"),
+            visibility: Some("vis-1"),
+        },
+    );
+    let browse_priv = browse_cache_key_url(
+        url,
+        "deployment",
+        BrowseCacheRevision {
+            publication: Some("pub-1"),
+            visibility: Some("vis-2"),
+        },
+    );
+    assert_ne!(browse_v1, browse_v2);
+    assert_ne!(browse_v1, browse_priv);
+    assert!(browse_v1.contains("__aos_browse_pub=pub-1"));
+    assert!(browse_v1.contains("__aos_browse_vis=vis-1"));
+
+    // Worker-only browse response cacheability rejects private/no-store/set-cookie/non-HTML.
+    assert!(browse_response_cacheable(
+        200,
+        Some("text/html; charset=utf-8"),
+        Some("public, max-age=10"),
+        false,
+    ));
+    assert!(browse_response_cacheable(
+        200,
+        Some("text/html; charset=utf-8"),
+        None,
+        false,
+    ));
+    assert!(!browse_response_cacheable(
+        200,
+        Some("text/html; charset=utf-8"),
+        Some("private, no-store"),
+        false,
+    ));
+    assert!(!browse_response_cacheable(
+        200,
+        Some("text/html; charset=utf-8"),
+        Some("no-store"),
+        false,
+    ));
+    assert!(!browse_response_cacheable(
+        200,
+        Some("text/html; charset=utf-8"),
+        Some("public, max-age=10"),
+        true,
+    ));
+    assert!(!browse_response_cacheable(
+        200,
+        Some("application/json"),
+        Some("public, max-age=10"),
+        false,
+    ));
 }
