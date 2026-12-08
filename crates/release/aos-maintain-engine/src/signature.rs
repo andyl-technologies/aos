@@ -455,7 +455,7 @@ fn parse_sha256sums_line(line: &str) -> Option<(&str, &str)> {
 }
 
 fn is_hex_sha256(value: &str) -> bool {
-    value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+    value.len() == 64 && aos_core::Sha256Digest::parse_nix_hash(&format!("sha256:{value}")).is_ok()
 }
 
 // Pinned Ed25519 key and signature parsing.

@@ -1966,8 +1966,7 @@ fn release_snapshot_artifacts(
 }
 
 fn store_hash_component(path: &str) -> String {
-    let base = path.rsplit('/').next().unwrap_or(path);
-    base.split('-').next().unwrap_or(base).to_string()
+    aos_core::store_path::extract_store_hash_unvalidated(path).to_string()
 }
 
 /// A roster public-key → key-id map for resolving a commit signer to a roster

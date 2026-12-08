@@ -799,7 +799,7 @@ fn canonical_json<T: Serialize>(value: &T) -> Result<String> {
 }
 
 fn sha256_hex(bytes: impl AsRef<[u8]>) -> String {
-    hex::encode(Sha256::digest(bytes.as_ref()))
+    aos_core::digest::sha256_hex(bytes)
 }
 
 fn normalize_hostname(hostname: &str) -> Result<String> {

@@ -22,10 +22,9 @@ use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::{ErrorKind, Write};
-use std::os::unix::fs::DirBuilderExt;
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
@@ -672,27 +671,16 @@ fn validate_trusted_tpm2_tool_path(env_name: &str, bin_name: &str, path: &str) -
 }
 
 fn unique_temp_dir(prefix: &str) -> Result<PathBuf> {
-    let root = std::env::temp_dir();
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .context("system clock is before the Unix epoch")?
-        .as_nanos();
-    unique_dir_under(&root, &format!("{prefix}-{}", std::process::id()), nanos)
+    unique_dir_in(&std::env::temp_dir(), prefix)
 }
 
-fn unique_dir_under(parent: &Path, prefix: &str, nanos: u128) -> Result<PathBuf> {
-    for attempt in 0..32u8 {
-        let path = parent.join(format!("{prefix}-{nanos}-{attempt}"));
-        match DirBuilder::new().mode(0o700).create(&path) {
-            Ok(()) => return Ok(path),
-            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(err) => return Err(err).with_context(|| format!("creating {}", path.display())),
-        }
-    }
-    bail!(
-        "could not allocate a unique directory under {}",
-        parent.display()
-    );
+fn unique_dir_in(parent: &Path, prefix: &str) -> Result<PathBuf> {
+    let dir = tempfile::Builder::new()
+        .prefix(&format!("{prefix}-"))
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir_in(parent)
+        .with_context(|| format!("creating unique directory under {}", parent.display()))?;
+    Ok(dir.keep())
 }
 
 fn os_arg<T: AsRef<OsStr>>(value: T) -> OsString {
@@ -715,11 +703,11 @@ fn canonical_digest(value: &str) -> String {
     let digest = value
         .strip_prefix("sha256:")
         .or_else(|| value.strip_prefix("sha256-"));
-    if let Some(digest) = digest
-        && digest.len() == 64
-        && digest.bytes().all(|byte| byte.is_ascii_hexdigit())
-    {
-        return format!("sha256:{}", digest.to_ascii_lowercase());
+    if let Some(digest) = digest {
+        let normalized = digest.to_ascii_lowercase();
+        if aos_core::digest::is_lower_hex_len(&normalized, 64) {
+            return format!("sha256:{normalized}");
+        }
     }
     value.to_string()
 }
@@ -730,8 +718,9 @@ fn parse_sha256_hex(kind: &str, value: &str) -> Result<String> {
         .strip_prefix("sha256:")
         .or_else(|| value.strip_prefix("sha256-"))
         .unwrap_or(value);
-    if hex.len() == 64 && hex.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-        return Ok(hex.to_ascii_lowercase());
+    let normalized = hex.to_ascii_lowercase();
+    if aos_core::digest::is_lower_hex_len(&normalized, 64) {
+        return Ok(normalized);
     }
     bail!("{kind} must be a 64-character SHA-256 hex digest");
 }
@@ -741,8 +730,9 @@ fn parse_prefixed_sha256_hex(kind: &str, value: &str) -> Result<String> {
     let Some(hex) = value.strip_prefix("sha256:") else {
         bail!("{kind} must start with sha256:");
     };
-    if hex.len() == 64 && hex.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-        return Ok(hex.to_ascii_lowercase());
+    let normalized = hex.to_ascii_lowercase();
+    if aos_core::digest::is_lower_hex_len(&normalized, 64) {
+        return Ok(normalized);
     }
     bail!("{kind} must be a 64-character SHA-256 hex digest");
 }
@@ -752,7 +742,5 @@ fn digest_for_word(word: &str) -> String {
 }
 
 fn digest_hex(bytes: &[u8]) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(bytes);
-    hex::encode(hasher.finalize())
+    aos_core::digest::sha256_hex(bytes)
 }

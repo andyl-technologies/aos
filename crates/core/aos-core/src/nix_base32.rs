@@ -7,6 +7,9 @@
 /// Nix's custom base32 alphabet (`0-9`, `a-z` omitting `e`, `o`, `t`, `u`).
 pub const NIX_BASE32: &[u8; 32] = b"0123456789abcdfghijklmnpqrsvwxyz";
 
+/// Exact length of a SHA-256 digest encoded in [`NIX_BASE32`].
+pub const SHA256_NIX32_LENGTH: usize = 52;
+
 /// Reports whether a single ASCII byte belongs to [`NIX_BASE32`].
 #[must_use]
 pub fn is_nix_base32_byte(byte: u8) -> bool {
@@ -19,15 +22,17 @@ pub fn is_store_hash(hash: &str) -> bool {
     hash.len() == 32 && hash.bytes().all(is_nix_base32_byte)
 }
 
+/// Reports whether `value` is a 52-character SHA-256 digest in [`NIX_BASE32`].
+#[must_use]
+pub fn is_sha256_nix32(value: &str) -> bool {
+    value.len() == SHA256_NIX32_LENGTH && value.bytes().all(is_nix_base32_byte)
+}
+
 /// Reports whether `name` is a valid Nix store object name (the portion after
 /// `<32-char-hash>-`).
 #[must_use]
 pub fn is_valid_store_name(name: &str) -> bool {
-    !name.is_empty()
-        && name.len() <= 211
-        && name.bytes().all(|byte| {
-            byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'-' | b'.' | b'_' | b'?' | b'=')
-        })
+    crate::store_path::is_valid_store_name(name)
 }
 
 /// Reports whether `entry` is a valid `<32-nix32-hash>-<name>` store basename.
@@ -43,8 +48,7 @@ pub fn validate_store_entry_name(entry: &str) -> bool {
 /// store object root (no trailing slash or nested path components).
 #[must_use]
 pub fn validate_store_path(path: &str) -> bool {
-    path.strip_prefix("/nix/store/")
-        .is_some_and(validate_store_entry_name)
+    crate::store_path::StorePathRef::parse_root(path).is_ok()
 }
 
 /// Reports whether `path` is a canonical path beneath a Nix store root,
@@ -52,17 +56,8 @@ pub fn validate_store_path(path: &str) -> bool {
 /// `..` segments.
 #[must_use]
 pub fn validate_store_subpath(path: &str) -> bool {
-    let Some(rest) = path.strip_prefix("/nix/store/") else {
-        return false;
-    };
-    let Some((entry, suffix)) = rest.split_once('/') else {
-        return false;
-    };
-    validate_store_entry_name(entry)
-        && !suffix.is_empty()
-        && suffix
-            .split('/')
-            .all(|component| !component.is_empty() && component != "." && component != "..")
+    crate::store_path::StorePathRef::parse_root_or_subpath(path)
+        .is_ok_and(|parsed| parsed.subpath.is_some())
 }
 
 /// Encodes bytes in Nix's base32 variant: little-endian bit order,
@@ -212,6 +207,10 @@ mod tests {
             "/nix/store/0123456789abcdfghijklmnpqrsvwxyz-foo/./bin",
             "/nix/store/0123456789abcdfghijklmnpqrsvwxyz-foo//bin",
             "/nix/store/0123456789abcdfghijklmnpqrsvwxyz-bad name",
+            "/nix/store/0123456789abcdfghijklmnpqrsvwxyz-.",
+            "/nix/store/0123456789abcdfghijklmnpqrsvwxyz-..",
+            "/nix/store/0123456789abcdfghijklmnpqrsvwxyz-.-foo",
+            "/nix/store/0123456789abcdfghijklmnpqrsvwxyz-..-foo",
         ] {
             assert!(!validate_store_path(invalid), "path should fail: {invalid}");
             assert!(
@@ -219,5 +218,14 @@ mod tests {
                 "subpath should fail: {invalid}"
             );
         }
+    }
+
+    #[test]
+    fn is_sha256_nix32_checks_length_and_alphabet() {
+        let encoded = encode_nix_base32(&[0x5a_u8; 32]);
+        assert_eq!(encoded.len(), 52);
+        assert!(is_sha256_nix32(&encoded));
+        assert!(!is_sha256_nix32(&encoded[..51]));
+        assert!(!is_sha256_nix32(&format!("e{}", &encoded[1..])));
     }
 }

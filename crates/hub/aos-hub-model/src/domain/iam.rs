@@ -538,13 +538,8 @@ impl Scope {
         }
         let (prefix, id) = raw.split_once(':').unwrap_or_default();
         matches!(prefix, "org" | "project" | "registry" | "cache")
-            && id.len() == 32
-            && id.bytes().all(is_lower_hex)
+            && aos_core::digest::is_lower_hex_len(id, 32)
     }
-}
-
-fn is_lower_hex(byte: u8) -> bool {
-    byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)
 }
 
 /// A target scope together with its validated ancestor closure.

@@ -6,8 +6,7 @@
 //! the assertion is bound to the exact method, authority, and path-and-query,
 //! and its verification key is explicit deployment configuration.
 
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use base64::Engine as _;
+use aos_core::encoding::{decode_base64url_canonical, decode_base64url_canonical_exact};
 use hmac::{Hmac, Mac as _};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
@@ -185,18 +184,10 @@ impl IngressAssertionVerifier {
             .split_once('.')
             .filter(|(_, signature)| !signature.contains('.'))
             .ok_or(IngressAssertionError::Malformed)?;
-        let payload = URL_SAFE_NO_PAD
-            .decode(payload_text)
+        let payload = decode_base64url_canonical(payload_text)
             .map_err(|_| IngressAssertionError::Malformed)?;
-        let signature = URL_SAFE_NO_PAD
-            .decode(signature_text)
+        let signature = decode_base64url_canonical_exact::<32>(signature_text)
             .map_err(|_| IngressAssertionError::Malformed)?;
-        if URL_SAFE_NO_PAD.encode(&payload) != payload_text
-            || URL_SAFE_NO_PAD.encode(&signature) != signature_text
-            || signature.len() != 32
-        {
-            return Err(IngressAssertionError::Malformed);
-        }
         let mut mac =
             HmacSha256::new_from_slice(&self.key).map_err(|_| IngressAssertionError::WeakKey)?;
         mac.update(payload_text.as_bytes());
@@ -282,10 +273,10 @@ impl IngressAssertionVerifier {
     #[cfg(test)]
     fn sign(&self, assertion: &IngressAssertion) -> String {
         let payload = serde_json::to_vec(assertion).unwrap();
-        let payload = URL_SAFE_NO_PAD.encode(payload);
+        let payload = aos_core::encoding::encode_base64url(&payload);
         let mut mac = HmacSha256::new_from_slice(&self.key).unwrap();
         mac.update(payload.as_bytes());
-        let signature = URL_SAFE_NO_PAD.encode(mac.finalize().into_bytes());
+        let signature = aos_core::encoding::encode_base64url(&mac.finalize().into_bytes());
         format!("{payload}.{signature}")
     }
 }

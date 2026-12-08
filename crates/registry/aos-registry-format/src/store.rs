@@ -15,18 +15,11 @@
 use std::collections::BTreeSet;
 
 use anyhow::{Context, Result, bail};
-use aos_core::nix_base32::{decode_nix_base32, encode_nix_base32, is_nix_base32_byte};
-use base64::Engine as _;
+use aos_core::Sha256Digest;
+use aos_core::nix_base32::{is_nix_base32_byte, is_sha256_nix32};
 
 /// Name of the realization-graph directory at the registry tree root.
 pub const STORE_DIR: &str = "store";
-
-/// Length of a SHA-256 digest in nixbase32 characters.
-const SHA256_NIX32_LEN: usize = 52;
-
-fn is_nix32_digest(value: &str) -> bool {
-    value.len() == SHA256_NIX32_LEN && value.bytes().all(is_nix_base32_byte)
-}
 
 fn is_store_hash(value: &str) -> bool {
     value.len() >= 2 && value.bytes().all(is_nix_base32_byte)
@@ -64,14 +57,6 @@ pub fn store_path_hash(store_path: &str) -> Result<&str> {
     Ok(hash)
 }
 
-fn parse_sha256(token: &str) -> Result<String> {
-    let digest = token
-        .strip_prefix("sha256:")
-        .filter(|digest| is_nix32_digest(digest))
-        .ok_or_else(|| anyhow::anyhow!("expected sha256:<52-char-nixbase32>, got '{token}'"))?;
-    Ok(digest.to_string())
-}
-
 fn parse_ia_ref(token: &str) -> Result<String> {
     let hash = token
         .strip_prefix("sha256:")
@@ -87,27 +72,16 @@ fn parse_ia_ref(token: &str) -> Result<String> {
 /// Returns an error when `hash` is not an SRI, hexadecimal, or nixbase32
 /// SHA-256 value.
 pub fn normalize_digest(hash: &str) -> Result<String> {
-    let canonical = if let Some(encoded) = hash.strip_prefix("sha256-") {
-        let bytes = base64::engine::general_purpose::STANDARD
-            .decode(encoded)
-            .with_context(|| format!("decoding SRI SHA-256 hash '{hash}'"))?;
-        if bytes.len() != 32 {
-            bail!("SRI SHA-256 hash has {} bytes, expected 32", bytes.len());
-        }
-        format!("sha256:{}", encode_nix_base32(&bytes))
-    } else if let Some(encoded) = hash.strip_prefix("sha256:") {
-        if encoded.len() == 64 && encoded.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-            let bytes = hex::decode(encoded)
-                .with_context(|| format!("decoding hexadecimal SHA-256 hash '{hash}'"))?;
-            format!("sha256:{}", encode_nix_base32(&bytes))
-        } else {
-            hash.to_string()
-        }
-    } else {
-        hash.to_string()
-    };
-    parse_sha256(&canonical)
-        .with_context(|| format!("cannot derive a nixbase32 SHA-256 digest from '{hash}'"))
+    if let Ok(digest) = Sha256Digest::parse_nix_hash(hash) {
+        return Ok(digest.to_nix32());
+    }
+    if let Some(digest) = hash
+        .strip_prefix("sha256:")
+        .filter(|digest| is_sha256_nix32(digest))
+    {
+        return Ok(digest.to_string());
+    }
+    bail!("cannot derive a nixbase32 SHA-256 digest from '{hash}'")
 }
 
 /// Converts an accepted SHA-256 spelling to lowercase hexadecimal.
@@ -117,26 +91,9 @@ pub fn normalize_digest(hash: &str) -> Result<String> {
 /// Returns an error when `hash` is not an SRI, hexadecimal, or nixbase32
 /// SHA-256 value.
 pub fn canonical_digest_hex(hash: &str) -> Result<String> {
-    if let Some(encoded) = hash.strip_prefix("sha256-") {
-        let bytes = base64::engine::general_purpose::STANDARD
-            .decode(encoded)
-            .with_context(|| format!("decoding SRI SHA-256 hash '{hash}'"))?;
-        anyhow::ensure!(bytes.len() == 32, "SRI SHA-256 hash must contain 32 bytes");
-        return Ok(hex::encode(bytes));
-    }
-    let encoded = hash
-        .strip_prefix("sha256:")
-        .ok_or_else(|| anyhow::anyhow!("SHA-256 hash must use a sha256: or sha256- prefix"))?;
-    let bytes = if encoded.len() == 64 && encoded.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-        hex::decode(encoded).with_context(|| format!("decoding hexadecimal SHA-256 '{hash}'"))?
-    } else if encoded.len() == SHA256_NIX32_LEN {
-        decode_nix_base32(encoded)
-            .ok_or_else(|| anyhow::anyhow!("invalid nixbase32 SHA-256 hash '{hash}'"))?
-    } else {
-        bail!("invalid SHA-256 hash '{hash}'");
-    };
-    anyhow::ensure!(bytes.len() == 32, "SHA-256 hash must contain 32 bytes");
-    Ok(hex::encode(bytes))
+    Sha256Digest::parse_nix_hash(hash)
+        .map(|digest| digest.hex())
+        .with_context(|| format!("invalid SHA-256 hash '{hash}'"))
 }
 
 /// Exact uncompressed NAR bytes for one blessed realization.
@@ -295,7 +252,7 @@ fn parse_nar_token(token: &str) -> Result<NarBytes> {
     let (digest, size) = tail
         .split_once(':')
         .ok_or_else(|| anyhow::anyhow!("nar token '{token}' missing size"))?;
-    if !is_nix32_digest(digest) {
+    if !is_sha256_nix32(digest) {
         bail!("nar token '{token}' digest is not 52-char nixbase32");
     }
     let size = size
@@ -376,22 +333,18 @@ mod tests {
 
     #[test]
     fn canonical_hex_accepts_every_supported_digest_spelling() {
-        let bytes = [0_u8; 32];
+        let digest = Sha256Digest::from_bytes([0_u8; 32]);
         let expected = "0".repeat(64);
         assert_eq!(
             canonical_digest_hex(&format!("sha256:{expected}")).unwrap(),
             expected
         );
         assert_eq!(
-            canonical_digest_hex(&format!("sha256:{}", encode_nix_base32(&bytes))).unwrap(),
+            canonical_digest_hex(&digest.to_nix32_prefixed()).unwrap(),
             "0".repeat(64)
         );
         assert_eq!(
-            canonical_digest_hex(&format!(
-                "sha256-{}",
-                base64::engine::general_purpose::STANDARD.encode(bytes)
-            ))
-            .unwrap(),
+            canonical_digest_hex(&digest.to_sri()).unwrap(),
             "0".repeat(64)
         );
     }

@@ -567,15 +567,12 @@ fn parse_validity_registrations(text: &str) -> Result<Vec<(String, PathRecord)>>
 
 /// Converts a base-16 SHA-256 NAR hash to `nix-store --query --hash` form.
 fn nix32_nar_hash(base16: &str) -> Result<String> {
-    if base16.len() != 64 || !base16.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+    if base16.len() != 64 {
         bail!("expected a base-16 SHA-256 digest, found {base16:?}");
     }
-    let normalized = aos_nar::cache::normalize_sha256_nix32(&format!("sha256:{base16}"));
-    // A 32-byte digest is 52 nix32 digits; anything else was not converted.
-    if normalized.len() != "sha256:".len() + 52 {
-        bail!("could not convert NAR hash {base16:?} to nix32");
-    }
-    Ok(normalized)
+    let digest = aos_core::Sha256Digest::parse_nix_hash(&format!("sha256:{base16}"))
+        .with_context(|| format!("expected a base-16 SHA-256 digest, found {base16:?}"))?;
+    Ok(digest.to_nix32_prefixed())
 }
 
 /// Splits `roots` into at most `groups` groups that share closure members.

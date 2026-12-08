@@ -29,7 +29,7 @@
 
 use anyhow::{bail, Result};
 use hmac::{Hmac, Mac};
-use sha2::{Digest, Sha256};
+use sha2::Sha256;
 use zeroize::Zeroizing;
 
 type HmacSha256 = Hmac<Sha256>;
@@ -109,8 +109,7 @@ fn hmac(key: &[u8], data: &[u8]) -> [u8; 32] {
 
 /// Lowercase hex of SHA-256(`data`).
 fn sha256_hex(data: &[u8]) -> String {
-    let digest = Sha256::digest(data);
-    hex::encode(digest)
+    aos_core::digest::sha256_hex(data)
 }
 
 /// RFC-3986 percent-encoding per the SigV4 rules.

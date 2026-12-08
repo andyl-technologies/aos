@@ -303,36 +303,30 @@ pub(super) fn validate_store_path(value: &str, field: &'static str, derivation: 
             ),
         ));
     }
-    let Some(name) = value.strip_prefix("/nix/store/") else {
-        return Err(Error::invalid(field, "value must be below /nix/store"));
-    };
-    let Some((store_hash, store_name)) = name.split_once('-') else {
-        return Err(Error::invalid(
-            field,
-            "value must contain a canonical Nix store hash and name",
-        ));
-    };
-    if !aos_core::nix_base32::is_store_hash(store_hash) {
-        return Err(Error::invalid(
-            field,
-            "store hash must contain exactly 32 lowercase Nix base32 characters",
-        ));
-    }
-    if !aos_core::nix_base32::is_valid_store_name(store_name) {
-        return Err(Error::invalid(
-            field,
-            "value must contain one safe Nix store basename",
-        ));
-    }
-    if derivation != store_name.ends_with(".drv") {
-        let reason = if derivation {
-            "derivation path must end in .drv"
-        } else {
-            "output store path must not end in .drv"
+    let parsed = aos_core::store_path::StorePathRef::parse_root(value).map_err(|error| {
+        let reason = match error {
+            aos_core::store_path::StorePathError::InvalidStoreDir => {
+                "value must be below /nix/store"
+            }
+            aos_core::store_path::StorePathError::MissingPathName => {
+                "value must contain a canonical Nix store hash and name"
+            }
+            aos_core::store_path::StorePathError::Length { .. }
+            | aos_core::store_path::StorePathError::Character { .. } => {
+                "store hash must contain exactly 32 lowercase Nix base32 characters"
+            }
+            aos_core::store_path::StorePathError::InvalidName
+            | aos_core::store_path::StorePathError::InvalidSubpath
+            | aos_core::store_path::StorePathError::ExpectedDerivation
+            | aos_core::store_path::StorePathError::UnexpectedDerivation => {
+                "value must contain one safe Nix store basename"
+            }
         };
-        return Err(Error::invalid(field, reason));
-    }
-    Ok(())
+        Error::invalid(field, reason)
+    })?;
+    parsed
+        .require_derivation(derivation)
+        .map_err(|error| Error::invalid(field, error.to_string()))
 }
 
 pub(super) fn platform_label(platform: &Platform) -> String {

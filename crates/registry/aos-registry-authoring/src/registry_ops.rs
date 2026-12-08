@@ -105,6 +105,6 @@ pub use tags::{sign, tag};
 pub use trust::{run_keys, run_trust};
 
 pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
-    aos_core::Sha256Digest::of_bytes(bytes).hex()
+    aos_core::digest::sha256_hex(bytes)
 }
 pub use workflow::{commit_changes, diff, log, merge, pull, push, run_branch, run_change, status};

@@ -57,7 +57,7 @@ use aos_build_api::aos::auth::v1::AuthServiceExt;
 use aos_build_api::aos::build::v1::BuildServiceExt;
 use aos_build_api::aos::cache::v1::CacheServiceExt;
 use aos_build_api::aos::gc::v1::GcServiceExt;
-use aos_nix::StoreHash;
+use aos_core::store_path::StoreHash;
 
 use crate::auth::{self, AuthResult, ViewAccessError};
 use crate::build::BuildManager;

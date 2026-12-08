@@ -10,7 +10,7 @@
 //! ```
 
 use aos_hub_api::direct_upload::*;
-use base64::Engine as _;
+use aos_core::encoding::{decode_base64_canonical_exact, encode_base64};
 use md5::{Digest as _, Md5};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
@@ -71,19 +71,15 @@ impl SourcePart {
         if !valid_direct_digest(&self.sha256) || self.md5.len() != 24 {
             return Err("The retained source checksum is invalid".into());
         }
-        let md5 = base64::engine::general_purpose::STANDARD
-            .decode(&self.md5)
+        decode_base64_canonical_exact::<16>(&self.md5)
             .map_err(|_| "The retained source checksum is invalid".to_string())?;
-        if md5.len() != 16 || base64::engine::general_purpose::STANDARD.encode(md5) != self.md5 {
-            return Err("The retained source checksum is invalid".into());
-        }
         let value = match algorithm {
             DirectChecksumAlgorithm::Md5 => self.md5.clone(),
             DirectChecksumAlgorithm::Sha256 => {
                 // Source commitments are locally constructed from exact digest bytes.
                 let bytes = hex::decode(&self.sha256)
                     .map_err(|_| "The retained source checksum is invalid".to_string())?;
-                base64::engine::general_purpose::STANDARD.encode(bytes)
+                encode_base64(&bytes)
             }
         };
         Ok(DirectPart {
@@ -170,7 +166,7 @@ impl SourceAccumulator {
             offset: self.total - self.part_size,
             size: self.part_size,
             sha256: hex::encode(sha),
-            md5: base64::engine::general_purpose::STANDARD.encode(md5),
+            md5: encode_base64(&md5),
         });
         self.part_size = 0;
         Ok(())

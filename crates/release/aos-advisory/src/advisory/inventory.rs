@@ -286,10 +286,7 @@ pub(crate) fn sha256_file_hex(path: &Path) -> Result<String> {
 }
 
 pub(crate) fn is_lower_hex_sha256(value: &str) -> bool {
-    value.len() == 64
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    aos_core::digest::is_lower_hex_len(value, 64)
 }
 
 pub(crate) fn verify_component_integrity(

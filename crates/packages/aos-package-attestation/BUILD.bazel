@@ -21,6 +21,7 @@ COMMON_DEPS = [
     "@aos_crates//:serde",
     "@aos_crates//:serde_json",
     "@aos_crates//:sha2",
+    "@aos_crates//:tempfile",
 ]
 
 rust_library(
@@ -58,6 +59,5 @@ rust_test(
     tags = ["aos-license:apache-host"],
     deps = COMMON_DEPS + [
         "//crates/packages/aos-deployment-format:aos_deployment_format",
-        "@aos_crates//:tempfile",
     ],
 )

@@ -526,7 +526,6 @@ impl Session {
                 next_upload_sha256,
                 next_source_cursor,
             } => {
-                use base64::Engine as _;
                 bytes.validate()?;
                 next_sha256.validate()?;
                 next_upload_sha256.validate()?;
@@ -544,7 +543,8 @@ impl Session {
                     }
                     _ => anyhow::bail!("OCI part changed its source continuation kind"),
                 }
-                let checksum = base64::engine::general_purpose::STANDARD.decode(checksum_md5)?;
+                let checksum_valid =
+                    aos_core::encoding::decode_base64_canonical_exact::<16>(checksum_md5).is_ok();
                 ensure!(
                     self.phase == Phase::Active
                         && !self.source_ended
@@ -552,9 +552,7 @@ impl Session {
                         && *part_number == self.next_part
                         && bytes.size > 0
                         && bytes.size <= EXTERNAL_OCI_PART_BYTES
-                        && checksum.len() == 16
-                        && base64::engine::general_purpose::STANDARD.encode(checksum)
-                            == *checksum_md5
+                        && checksum_valid
                         && next_upload_sha256.total_bytes
                             == self
                                 .original_offset()
