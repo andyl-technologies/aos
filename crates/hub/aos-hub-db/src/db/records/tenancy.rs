@@ -1,5 +1,14 @@
 //! Tenancy records returned by typed Hub persistence operations.
 
+/// Typed error returned when creating an organization would exceed a user's
+/// per-owner organization cap.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("owned-org limit reached ({max_orgs} max)")]
+pub struct OrgOwnerLimitExceeded {
+    /// Configured maximum number of organizations a user may own.
+    pub max_orgs: i64,
+}
+
 /// An organization (tenant boundary) system-of-record row.
 #[derive(Debug, Clone)]
 pub struct OrgRecord {

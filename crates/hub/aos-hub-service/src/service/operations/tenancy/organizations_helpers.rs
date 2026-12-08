@@ -65,32 +65,35 @@ impl RpcService {
                 "org creation rate limit exceeded; retry after {retry_after}s"
             )));
         }
-        // Per-owner total cap: a user principal may own only so many orgs, so a
-        // slow loop cannot accumulate past the burst the rate limit blunts.
-        if let Some(principal) = claims_principal(&claims)
-            && principal.kind == PrincipalKind::User
-                && self
-                    .db
-                    .count_user_owned_orgs(principal.id)
-                    .await
-                    .map_err(RpcError::internal)?
-                    >= MAX_ORGS_PER_OWNER
-            {
-                return Err(RpcError::ResourceExhausted(format!(
-                    "owned-org limit reached ({MAX_ORGS_PER_OWNER} max); contact an instance admin"
-                )));
-            }
-        let founder_user_id = claims_principal(&claims)
+        // Enforce the per-owner total cap and auto-grant Owner atomically in
+        // SQL inside the inserting checked batch so concurrent creations cannot
+        // exceed MAX_ORGS_PER_OWNER or leave an ownerless organization.
+        let owner_user_id = claims_principal(&claims)
             .filter(|principal| principal.kind == PrincipalKind::User)
             .map(|principal| principal.id);
+        let max_orgs_per_owner = owner_user_id.map(|_| MAX_ORGS_PER_OWNER);
         let id = match self
             .db
-            .create_org_from_plan(&req.slug, &req.display_name, plan_id, founder_user_id)
+            .create_org_from_plan_for_owner(
+                &req.slug,
+                &req.display_name,
+                plan_id,
+                owner_user_id,
+                max_orgs_per_owner,
+            )
             .await
         {
             Ok(id) => id,
             Err(error) => {
-                if let Some(user_id) = founder_user_id
+                if error
+                    .downcast_ref::<aos_hub_db::db::OrgOwnerLimitExceeded>()
+                    .is_some()
+                {
+                    return Err(RpcError::ResourceExhausted(format!(
+                        "owned-org limit reached ({MAX_ORGS_PER_OWNER} max); contact an instance admin"
+                    )));
+                }
+                if let Some(user_id) = owner_user_id
                     && !self
                         .db
                         .principal_is_live("user", user_id)

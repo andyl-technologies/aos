@@ -332,15 +332,17 @@ fn blocker_errors_are_stable_topology_preconditions() {
         assert!(!error.message().contains("FOREIGN KEY"));
     }
 
-    assert!(RpcService::placement_delete_blocker_error(
-        SurfacePlacementBlockers {
-            object_presence: true,
-            publication: true,
-            ..Default::default()
-        },
-        true,
-    )
-    .is_none());
+    assert!(
+        RpcService::placement_delete_blocker_error(
+            SurfacePlacementBlockers {
+                object_presence: true,
+                publication: true,
+                ..Default::default()
+            },
+            true,
+        )
+        .is_none()
+    );
     assert_eq!(
         RpcService::placement_delete_blocker_error(
             SurfacePlacementBlockers {
@@ -359,8 +361,8 @@ fn blocker_errors_are_stable_topology_preconditions() {
 async fn hybrid_private_registry_grant_disables_shared_caching() {
     use crate::service::ReadAuthorization;
     use crate::service::RegistryServeOutcome;
-    use aos_hub_db::hybrid_ingress::HybridDeliveryTarget;
     use aos_hub_db::hybrid_ingress::HYBRID_DELIVERY_HEADER;
+    use aos_hub_db::hybrid_ingress::HybridDeliveryTarget;
     use aos_hub_model::delivery_http::DeliveryMethod;
 
     let bytes = b"registry object bytes".to_vec();
@@ -432,15 +434,17 @@ async fn hybrid_private_registry_grant_disables_shared_caching() {
 
     let registry = db.registry_by_id(registry_id).await.unwrap().unwrap();
     let path = format!("objects/aa/{}", "0".repeat(62));
-    assert!(service
-        .registry_serve(
-            ReadAuthorization::AuthorizationHeader(None),
-            &registry,
-            &path,
-            image_http_request(DeliveryMethod::Get, None),
-        )
-        .await
-        .is_err());
+    assert!(
+        service
+            .registry_serve(
+                ReadAuthorization::AuthorizationHeader(None),
+                &registry,
+                &path,
+                image_http_request(DeliveryMethod::Get, None),
+            )
+            .await
+            .is_err()
+    );
     let response = service
         .registry_serve(
             ReadAuthorization::PreauthorizedSession,
@@ -464,10 +468,12 @@ async fn hybrid_private_registry_grant_disables_shared_caching() {
     assert_eq!(target.object_size, bytes.len() as u64);
     assert_eq!(target.object_etag, "\"registry-version\"");
     assert_eq!(target.cache_control, "private, no-store");
-    assert!(axum::body::to_bytes(response.into_body(), 1)
-        .await
-        .unwrap()
-        .is_empty());
+    assert!(
+        axum::body::to_bytes(response.into_body(), 1)
+            .await
+            .unwrap()
+            .is_empty()
+    );
 }
 
 #[tokio::test]
@@ -490,15 +496,17 @@ async fn private_cache_info_disables_shared_caching() {
         .unwrap();
     let cache = db.binary_cache_by_id(cache_id).await.unwrap().unwrap();
 
-    assert!(service
-        .cache_serve(
-            ReadAuthorization::AuthorizationHeader(None),
-            &cache,
-            "nix-cache-info",
-            None,
-        )
-        .await
-        .is_err());
+    assert!(
+        service
+            .cache_serve(
+                ReadAuthorization::AuthorizationHeader(None),
+                &cache,
+                "nix-cache-info",
+                None,
+            )
+            .await
+            .is_err()
+    );
     let response = service
         .cache_serve(
             ReadAuthorization::PreauthorizedSession,
@@ -544,4 +552,260 @@ fn private_surface_response_disables_shared_caching() {
         response.headers()[axum::http::header::VARY],
         "Authorization, Cookie"
     );
+}
+
+#[tokio::test]
+async fn denied_route_apply_does_not_strand_plan_and_in_flight_reservation_conflicts() {
+    let (service, db, _lease, _root_auth) = injected_service(vec![], vec![]).await;
+    let org_id = db.create_org("route-authz", "Route Authz").await.unwrap();
+    let org = db.org_by_id(org_id).await.unwrap().unwrap();
+    let user_id = db
+        .create_user("route-admin@example.test", Some("Route Admin"))
+        .await
+        .unwrap();
+    db.grant_membership("user", user_id, &org.stable_id, Role::Admin.as_str())
+        .await
+        .unwrap();
+    let token_authority = crate::service::authentication::provisioned_test_auth(
+        &db,
+        Principal::user(user_id),
+        Scope::parse(&org.stable_id),
+        &[Permission::Read, Permission::RouteManage],
+    )
+    .await;
+    let admin_jwt = service.jwt_keys.mint(&token_authority, 3600).unwrap();
+    let admin_auth = format!("Bearer {admin_jwt}");
+
+    db.grant_consumer_scope(
+        aos_hub_db::db::GrantResource::NetworkPolicy {
+            id: "instance:public",
+        },
+        &org.stable_id,
+        "explicit",
+        "test",
+        "req:route-authz-pub",
+    )
+    .await
+    .unwrap();
+    let binding_id = db
+        .create_topology_binding(
+            Some(org_id),
+            "binding:route-authz",
+            &org.stable_id,
+            "route-authz",
+            "r2",
+            None,
+            Some("route-authz"),
+            Some("routes"),
+            Some("https"),
+            Some("dns"),
+            Some(b"storage.example.invalid"),
+            Some(443),
+            Some("auto"),
+            Some("private"),
+        )
+        .await
+        .unwrap();
+    let reg_id = db
+        .create_managed_registry(org_id, "", "os", "public", &[], false)
+        .await
+        .unwrap();
+    let reg = db.registry_by_id(reg_id).await.unwrap().unwrap();
+    let placement = db
+        .create_surface_placement(&NewSurfacePlacementSpec {
+            surface: SurfaceTarget::Registry(reg_id),
+            name: "primary".into(),
+            binding_id,
+            prefix: "os".into(),
+            kind: "complete".into(),
+            desired_state: "active".into(),
+            hash_range: None,
+            desired_read_enabled: true,
+            read_order: 0,
+            requires_conditional_writes: false,
+        })
+        .await
+        .unwrap();
+    let domain = db
+        .create_delivery_domain(
+            &org.stable_id,
+            Some(org_id),
+            "route-authz.example.test",
+            "plan:dom-authz",
+        )
+        .await
+        .unwrap();
+    let ep_spec = aos_hub_db::db::EndpointRevisionSpec {
+        boundary_revision: 1,
+        ingress_kind: "hub".into(),
+        listener_configuration: "listener:route-authz".into(),
+        tls_configuration: "{\"provider\":\"external\",\"certificate_ref\":\"secret:test\",\"require_client_certificate\":false}".into(),
+        probe_configuration: "{\"provider\":\"native_file\",\"signerSecretRef\":\"test-probe-key\",\"publicKey\":\"11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo\"}".into(),
+    };
+    db.create_endpoint(
+        "endpoint:route-authz",
+        &org.stable_id,
+        Some(org_id),
+        "https",
+        &aos_hub_db::db::EndpointHostInput::Domain(domain.stable_id),
+        443,
+        "instance:public",
+        &ep_spec,
+        None,
+        "test",
+        "req:ep-authz",
+    )
+    .await
+    .unwrap();
+    let access_policy_json = "{}".to_owned();
+    let route_spec = aos_hub_db::db::RouteSpec {
+        consumer_scope_key: org.stable_id.clone(),
+        endpoint_id: "endpoint:route-authz".into(),
+        endpoint_generation: 1,
+        endpoint_ingress_kind: "hub".into(),
+        base_path: "/os".into(),
+        mode: "hub_proxy".into(),
+        access_policy_kind: "public".into(),
+        access_policy_digest: hex::encode(Sha256::digest(access_policy_json.as_bytes())),
+        access_policy_json,
+        access_boundary_id: None,
+        access_boundary_revision: None,
+        external_provider_kind: None,
+        external_provider_resource_id: None,
+        external_provider_revision: None,
+        gateway_id: None,
+        gateway_generation: None,
+        target_binding_id: None,
+        gateway_client_base_path: None,
+        target_placement_prefix: None,
+        placement_id: Some(placement.id),
+        placement_policy_revision_id: None,
+        serves_git: true,
+        serves_cache: true,
+        serves_web: false,
+        serves_oci: false,
+        enabled: true,
+    };
+    let digest = [9_u8; 32];
+    let route = db
+        .create_route(
+            "route:authz-disable",
+            SurfaceTarget::Registry(reg_id),
+            &route_spec,
+            "https://route-authz.example.test/os",
+            1,
+            &digest,
+            &[(1, digest.to_vec())],
+            None,
+            "test",
+        )
+        .await
+        .unwrap();
+
+    // Plan disabling the route while the user holds Admin (RouteManage).
+    let planned = service
+        .plan_disable_route(
+            Some(&admin_auth),
+            pb::PlanDeleteTopologyResourceRequest {
+                stable_id: route.id.clone(),
+                expected_resource_version: Some(route.resource_version.to_string()),
+                idempotency_key: "plan-disable-1".into(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap()
+        .plan
+        .unwrap();
+
+    // Demote the user to Viewer (lacks RouteManage) before apply.
+    db.grant_membership("user", user_id, &org.stable_id, Role::Viewer.as_str())
+        .await
+        .unwrap();
+    let denied = service
+        .disable_route(
+            Some(&admin_auth),
+            pb::ApplyDeleteTopologyResourceRequest {
+                plan_id: planned.plan_id.clone(),
+                confirmation_hash: planned.confirmation_hash.clone(),
+                idempotency_key: "apply-disable-1".into(),
+            },
+        )
+        .await;
+    assert!(
+        matches!(
+            denied,
+            Err(RpcError::PermissionDenied(_) | RpcError::NotFound(_))
+        ),
+        "expected authorization denial (or cloaked NotFound), got: {denied:?}"
+    );
+
+    // Permission denial must happen BEFORE reserving the plan, so it is not stranded.
+    let plan_after_denial = db.topology_plan(&planned.plan_id).await.unwrap().unwrap();
+    assert!(plan_after_denial.apply_idempotency_key.is_none());
+    assert!(plan_after_denial.applied_at.is_none());
+
+    // Restore Admin permission and simulate an in-flight reservation by another worker.
+    db.grant_membership("user", user_id, &org.stable_id, Role::Admin.as_str())
+        .await
+        .unwrap();
+    db.begin_topology_plan_apply(&planned.plan_id, "apply-disable-1")
+        .await
+        .unwrap();
+    let in_flight = service
+        .disable_route(
+            Some(&admin_auth),
+            pb::ApplyDeleteTopologyResourceRequest {
+                plan_id: planned.plan_id.clone(),
+                confirmation_hash: planned.confirmation_hash.clone(),
+                idempotency_key: "apply-disable-1".into(),
+            },
+        )
+        .await;
+    assert!(matches!(in_flight, Err(RpcError::FailedPrecondition(_))));
+
+    // Clear the simulated in-flight lock so the authorized retry can succeed and replay.
+    db.fixture_backend()
+        .execute(
+            "UPDATE topology_plans SET apply_idempotency_key = NULL WHERE plan_id = ?1",
+            &[aos_hub_db::value::Value::Text(planned.plan_id.clone())],
+        )
+        .await
+        .unwrap();
+    let applied = service
+        .disable_route(
+            Some(&admin_auth),
+            pb::ApplyDeleteTopologyResourceRequest {
+                plan_id: planned.plan_id.clone(),
+                confirmation_hash: planned.confirmation_hash.clone(),
+                idempotency_key: "apply-disable-1".into(),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(
+        !applied
+            .route
+            .as_ref()
+            .unwrap()
+            .spec
+            .as_ref()
+            .unwrap()
+            .enabled
+    );
+
+    // Terminal replay with the same idempotency_key returns the recorded outcome.
+    let replayed = service
+        .disable_route(
+            Some(&admin_auth),
+            pb::ApplyDeleteTopologyResourceRequest {
+                plan_id: planned.plan_id,
+                confirmation_hash: planned.confirmation_hash,
+                idempotency_key: "apply-disable-1".into(),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(replayed, applied);
+    let _ = reg;
 }

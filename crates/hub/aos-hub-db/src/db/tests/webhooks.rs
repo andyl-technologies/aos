@@ -60,8 +60,8 @@ async fn registry_configuration_cas_commits_head_history_audit_and_outbox_once()
     let before = db.registry_by_slug("demo").await.unwrap().unwrap();
     let change_id = uuid::Uuid::new_v4().to_string();
 
-    assert!(db
-        .apply_registry_configuration_change(
+    assert!(
+        db.apply_registry_configuration_change(
             before.id,
             before.resource_version,
             "private",
@@ -74,7 +74,8 @@ async fn registry_configuration_cas_commits_head_history_audit_and_outbox_once()
             "operator@example.test",
         )
         .await
-        .unwrap());
+        .unwrap()
+    );
 
     let after = db.registry_by_slug("demo").await.unwrap().unwrap();
     assert_eq!(after.resource_version, before.resource_version + 1);
@@ -87,8 +88,8 @@ async fn registry_configuration_cas_commits_head_history_audit_and_outbox_once()
     assert_eq!(revisions[0].object_id, before.stable_id.as_str());
     assert_eq!(revisions[0].op, "update");
 
-    assert!(db
-        .apply_registry_configuration_change(
+    assert!(
+        db.apply_registry_configuration_change(
             before.id,
             before.resource_version,
             "private",
@@ -101,7 +102,8 @@ async fn registry_configuration_cas_commits_head_history_audit_and_outbox_once()
             "operator@example.test",
         )
         .await
-        .unwrap());
+        .unwrap()
+    );
     assert_eq!(db.list_revisions(&change_id).await.unwrap().len(), 1);
 
     assert_eq!(db.materialize_topology_events().await.unwrap(), 1);
@@ -112,8 +114,8 @@ async fn registry_configuration_cas_commits_head_history_audit_and_outbox_once()
     assert_eq!(audit[0].action, "registry.configuration.updated");
 
     let stale_change_id = uuid::Uuid::new_v4().to_string();
-    assert!(!db
-        .apply_registry_configuration_change(
+    assert!(
+        !db.apply_registry_configuration_change(
             before.id,
             before.resource_version,
             "public",
@@ -126,7 +128,8 @@ async fn registry_configuration_cas_commits_head_history_audit_and_outbox_once()
             "operator@example.test",
         )
         .await
-        .unwrap());
+        .unwrap()
+    );
     assert!(db.changeset(&stale_change_id).await.unwrap().is_none());
     assert_eq!(
         db.registry_by_slug("demo")
@@ -396,16 +399,17 @@ async fn registry_delete_cas_commits_history_audit_and_outbox_once() {
     })
     .await
     .unwrap();
-    assert!(!db
-        .oci_registry_purge_blockers(id, purge_now + 4)
-        .await
-        .unwrap()
-        .any());
+    assert!(
+        !db.oci_registry_purge_blockers(id, purge_now + 4)
+            .await
+            .unwrap()
+            .any()
+    );
 
     let change_id = uuid::Uuid::new_v4().to_string();
 
-    assert!(db
-        .delete_registry_at_version(
+    assert!(
+        db.delete_registry_at_version(
             id,
             registry.resource_version,
             &change_id,
@@ -414,7 +418,8 @@ async fn registry_delete_cas_commits_history_audit_and_outbox_once() {
             "release-controller",
         )
         .await
-        .unwrap());
+        .unwrap()
+    );
     assert!(db.registry_by_id(id).await.unwrap().is_none());
     let changeset = db.changeset(&change_id).await.unwrap().unwrap();
     assert_eq!(changeset.status, "applied");
@@ -438,4 +443,94 @@ fn production_baseline_is_immutable() {
         hex::encode(sha2::Sha256::digest(MIGRATIONS[0].as_bytes())),
         "ac60f004a8c71ad9aaf5169a3497a40cbd886648eedee5394da9bc7cbd72e061"
     );
+}
+
+#[tokio::test]
+async fn corrupt_outbox_row_dead_letters_without_blocking_later_events_and_list_audit_is_pure_read()
+{
+    let db = Database::open_in_memory().await.unwrap();
+    let org_id = db.create_org("outbox-dlq", "Outbox DLQ").await.unwrap();
+    let org_scope = db.org_by_id(org_id).await.unwrap().unwrap().stable_id;
+    let webhook_id = db
+        .seed_webhook_for_test(
+            org_id,
+            "https://hooks.example.test/dlq",
+            "native://outbox-dlq/webhook/v1",
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            &[],
+        )
+        .await
+        .unwrap();
+
+    // Seed an earlier corrupt outbox event (malformed JSON) followed by a later valid event.
+    db.backend
+        .execute(
+            "INSERT INTO topology_event_outbox
+               (event_id, event_name, owner_scope_key, resource_kind, resource_stable_id,
+                actor_kind, actor_label, payload_json, occurred_at, materialized_at)
+             VALUES
+               ('ev-corrupt', 'webhook.created', ?1, 'webhook', 'wh:bad', 'system', 'sys', '{not-json', 100, NULL),
+               ('ev-valid', 'webhook.created', ?1, 'webhook', 'wh:good', 'system', 'sys', '{\"ok\":true}', 200, NULL)",
+            &vals![org_scope],
+        )
+        .await
+        .unwrap();
+
+    // `list_audit` must be a pure read: it must not fail on the corrupt outbox
+    // row and must not materialize pending outbox rows as a hidden side effect.
+    let audit_before = db.list_audit(&org_scope).await.unwrap();
+    assert!(audit_before.is_empty());
+    let pending_before: i64 = db
+        .backend
+        .query_opt(
+            "SELECT COUNT(*) FROM topology_event_outbox WHERE materialized_at IS NULL",
+            &[],
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .get(0)
+        .unwrap();
+    assert_eq!(pending_before, 2);
+
+    // Materialization dead-letters the corrupt row and still materializes the valid event.
+    let (materialized, delivery_ids) = db
+        .materialize_topology_events_with_delivery_ids()
+        .await
+        .unwrap();
+    assert_eq!(materialized, 1);
+    assert_eq!(delivery_ids.len(), 1);
+
+    // Both rows are now marked materialized so the queue is completely drained.
+    let pending_after: i64 = db
+        .backend
+        .query_opt(
+            "SELECT COUNT(*) FROM topology_event_outbox WHERE materialized_at IS NULL",
+            &[],
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .get(0)
+        .unwrap();
+    assert_eq!(pending_after, 0);
+    assert_eq!(db.materialize_topology_events().await.unwrap(), 0);
+
+    // Only the valid event created a webhook delivery; the dead-lettered row did not.
+    let deliveries = db
+        .backend
+        .query(
+            "SELECT outbox_event_id FROM webhook_deliveries WHERE webhook_id = ?1",
+            &vals![webhook_id],
+        )
+        .await
+        .unwrap();
+    assert_eq!(deliveries.len(), 1);
+    assert_eq!(deliveries[0].get::<String>(0).unwrap(), "ev-valid");
+
+    // Audit log recorded both the dead-letter notice and the valid event.
+    let audit_after = db.list_audit(&org_scope).await.unwrap();
+    let actions: Vec<&str> = audit_after.iter().map(|row| row.action.as_str()).collect();
+    assert!(actions.contains(&"topology.outbox.dead_lettered"));
+    assert!(actions.contains(&"webhook.created"));
 }

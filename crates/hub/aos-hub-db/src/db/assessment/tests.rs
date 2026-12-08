@@ -2,7 +2,7 @@
 
 use std::collections::BTreeSet;
 
-use aos_assessment::evaluator::{evaluate, AssessmentInput, DEFAULT_FRESHNESS_TTL_SECONDS};
+use aos_assessment::evaluator::{AssessmentInput, DEFAULT_FRESHNESS_TTL_SECONDS, evaluate};
 use aos_assessment::model::{
     AdvisoryObservation, AdvisoryPackage, AdvisoryProvider, AdvisoryRecord, AffectedRange,
     AssessmentProfile, ComponentDeclaration, ComponentSecurity, CpePart, DispositionDecision,
@@ -95,10 +95,11 @@ async fn scan_lifecycle_heads_alerts_schedules_and_dispositions() {
     assert!(!created_replay);
     assert_eq!(scan.scan_id, scan_replay.scan_id);
 
-    assert!(db
-        .claim_assessment_scan(reg.id, &scan.scan_id, now + 2)
-        .await
-        .expect("claim"));
+    assert!(
+        db.claim_assessment_scan(reg.id, &scan.scan_id, now + 2)
+            .await
+            .expect("claim")
+    );
 
     let assessment = evaluate(&AssessmentInput {
         profiles: vec![AssessmentProfile::Vulnerabilities],
@@ -223,13 +224,398 @@ async fn scan_lifecycle_heads_alerts_schedules_and_dispositions() {
         .await
         .expect("active dispositions");
     assert_eq!(active.len(), 1);
-    assert!(db
-        .revoke_assessment_disposition(reg.id, &disp.disposition_id, now + 200)
+    assert!(
+        db.revoke_assessment_disposition(reg.id, &disp.disposition_id, now + 200)
+            .await
+            .expect("revoke")
+    );
+    assert!(
+        db.list_assessment_dispositions(reg.id, Some(now + 201))
+            .await
+            .expect("after revoke")
+            .is_empty()
+    );
+}
+
+fn sample_zlib_subject(version: &str) -> SubjectDeclaration {
+    SubjectDeclaration {
+        subject_ref: "unit:zlib-1".into(),
+        package_name: "zlib".into(),
+        current_version: version.into(),
+        components: vec![ComponentDeclaration {
+            name: "main".into(),
+            current_version: version.into(),
+            version_scheme: VersionScheme::Semver,
+            series_major: Some(1),
+            series_minor: None,
+            allow_prerelease: false,
+            minimum_age_days: 0,
+            upstream_source: None,
+            security: Some(ComponentSecurity {
+                identities: vec![aos_assessment::model::SecurityIdentity::Cpe {
+                    part: CpePart::Application,
+                    vendor: "zlib".into(),
+                    product: "zlib".into(),
+                    edition: None,
+                    target_software: None,
+                    target_hardware: None,
+                }],
+                advisory_sources: vec![AdvisoryProvider::Nvd],
+                dependency_coverage: None,
+            }),
+        }],
+    }
+}
+
+fn eval_zlib_assessment(
+    subject: SubjectDeclaration,
+    now: i64,
+    include_vuln: bool,
+) -> aos_assessment::evaluator::PackageAssessmentV1 {
+    let ts = Timestamp::from_unix_seconds(now as u64).expect("ts");
+    let advisories = if include_vuln {
+        vec![AdvisoryRecord {
+            provider: AdvisoryProvider::Nvd,
+            advisory_id: "CVE-2026-5000".into(),
+            aliases: BTreeSet::new(),
+            severity: Severity::Critical,
+            cvss_tenths: Some(98),
+            summary: "Critical inflate bug".into(),
+            withdrawn: false,
+            modified_at: Some(ts),
+            affected: vec![AdvisoryPackage {
+                ecosystem: None,
+                name: None,
+                purl: None,
+                cpe_prefix: Some("cpe:2.3:a:zlib:zlib".into()),
+                ranges: vec![AffectedRange {
+                    scheme: VersionScheme::Semver,
+                    introduced: Some("1.0.0".into()),
+                    fixed: Some("1.3.2".into()),
+                    last_affected: None,
+                    exact_versions: Vec::new(),
+                }],
+            }],
+            references: Vec::new(),
+        }]
+    } else {
+        Vec::new()
+    };
+    evaluate(&AssessmentInput {
+        profiles: vec![AssessmentProfile::Vulnerabilities],
+        evaluated_at: ts,
+        freshness_ttl_seconds: DEFAULT_FRESHNESS_TTL_SECONDS,
+        subjects: vec![subject],
+        upstream_observations: Vec::new(),
+        advisory_observations: vec![AdvisoryObservation {
+            subject_ref: "unit:zlib-1".into(),
+            component_name: "main".into(),
+            provider: AdvisoryProvider::Nvd,
+            observed_at: ts,
+            status: ObservationStatus::Complete,
+            diagnostic: None,
+        }],
+        advisories,
+        kev_cves: BTreeSet::new(),
+        dispositions: Vec::new(),
+    })
+    .expect("evaluate")
+}
+
+#[tokio::test]
+async fn complete_assessment_scan_preserves_concurrent_alert_ack_and_monotonic_revisions() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("assessment-alert-cas.sqlite");
+    let db = Database::open(&path).await.expect("open db");
+    let org_id = db.create_org("acme-cas", "Acme CAS").await.expect("org");
+    let reg_id = db
+        .create_managed_registry(org_id, "", "os", "public", &[], false)
         .await
-        .expect("revoke"));
-    assert!(db
-        .list_assessment_dispositions(reg.id, Some(now + 201))
+        .expect("registry");
+
+    let now = 1_770_000_000_i64;
+    let vulnerable = sample_zlib_subject("1.3.1");
+    let inv = db
+        .admit_assessment_inventory(reg_id, std::slice::from_ref(&vulnerable), now)
         .await
-        .expect("after revoke")
-        .is_empty());
+        .expect("admit");
+
+    // Scan 1 opens CVE-2026-5000 at revision 1.
+    let (scan1, _) = db
+        .create_assessment_scan(
+            reg_id,
+            inv.id,
+            &[AssessmentProfile::Vulnerabilities],
+            "user:1",
+            Some("cas-scan-1"),
+            now,
+        )
+        .await
+        .expect("scan1");
+    assert!(
+        db.claim_assessment_scan(reg_id, &scan1.scan_id, now + 1)
+            .await
+            .expect("claim1")
+    );
+    let assessment1 = eval_zlib_assessment(vulnerable.clone(), now + 2, true);
+    let opened = db
+        .complete_assessment_scan(reg_id, &scan1.scan_id, &assessment1, 86_400, now + 2)
+        .await
+        .expect("complete1");
+    assert_eq!(opened.opened.len(), 1);
+    let alert = &opened.opened[0];
+    assert_eq!(alert.revision, 1);
+
+    // Race concurrent alert acknowledgement against a second scan that still
+    // reproduces the finding: ack metadata and monotonic revision must survive.
+    let (scan2, _) = db
+        .create_assessment_scan(
+            reg_id,
+            inv.id,
+            &[AssessmentProfile::Vulnerabilities],
+            "user:1",
+            Some("cas-scan-2"),
+            now + 5,
+        )
+        .await
+        .expect("scan2");
+    assert!(
+        db.claim_assessment_scan(reg_id, &scan2.scan_id, now + 6)
+            .await
+            .expect("claim2")
+    );
+    let assessment2 = eval_zlib_assessment(vulnerable.clone(), now + 7, true);
+
+    let (ack_res, complete2_res) = tokio::join!(
+        db.acknowledge_assessment_alert(
+            reg_id,
+            &alert.alert_id,
+            alert.revision,
+            "user:triage",
+            Some("tracking fix"),
+            now + 8,
+        ),
+        db.complete_assessment_scan(reg_id, &scan2.scan_id, &assessment2, 86_400, now + 8),
+    );
+    let acked = ack_res.expect("ack").expect("ack succeeded");
+    assert_eq!(acked.revision, 2);
+    assert_eq!(acked.state, AssessmentAlertState::Acknowledged);
+    complete2_res.expect("complete2 succeeded after CAS retry");
+
+    let alerts = db
+        .list_assessment_alerts(reg_id, None, 10, None)
+        .await
+        .expect("list alerts");
+    assert_eq!(alerts.items.len(), 1);
+    let persisted = &alerts.items[0];
+    assert_eq!(persisted.state, AssessmentAlertState::Acknowledged);
+    assert_eq!(persisted.acknowledged_by.as_deref(), Some("user:triage"));
+    assert_eq!(
+        persisted.acknowledgement_note.as_deref(),
+        Some("tracking fix")
+    );
+    assert_eq!(persisted.revision, 2);
+    assert_eq!(persisted.last_scan_id, scan2.scan_id);
+
+    // Scan 3 clears the finding while a concurrent second acknowledgement runs.
+    // Revisions must stay strictly monotonic (never regressing or overwriting).
+    let patched = sample_zlib_subject("1.3.2");
+    let inv2 = db
+        .admit_assessment_inventory(reg_id, std::slice::from_ref(&patched), now + 15)
+        .await
+        .expect("admit2");
+    let (scan3, _) = db
+        .create_assessment_scan(
+            reg_id,
+            inv2.id,
+            &[AssessmentProfile::Vulnerabilities],
+            "user:1",
+            Some("cas-scan-3"),
+            now + 16,
+        )
+        .await
+        .expect("scan3");
+    assert!(
+        db.claim_assessment_scan(reg_id, &scan3.scan_id, now + 17)
+            .await
+            .expect("claim3")
+    );
+    let assessment3 = eval_zlib_assessment(patched, now + 18, false);
+
+    let (ack2_res, complete3_res) = tokio::join!(
+        db.acknowledge_assessment_alert(
+            reg_id,
+            &alert.alert_id,
+            persisted.revision,
+            "user:triage-2",
+            Some("second note"),
+            now + 19,
+        ),
+        db.complete_assessment_scan(reg_id, &scan3.scan_id, &assessment3, 86_400, now + 19),
+    );
+    let maybe_ack2 = ack2_res.expect("ack2");
+    let resolved = complete3_res.expect("complete3");
+    assert_eq!(resolved.resolved.len(), 1);
+
+    let final_alert = &db
+        .list_assessment_alerts(reg_id, None, 10, None)
+        .await
+        .expect("final alerts")
+        .items[0];
+    assert_eq!(final_alert.state, AssessmentAlertState::Resolved);
+    let expected_min_rev = if maybe_ack2.is_some() { 4 } else { 3 };
+    assert_eq!(final_alert.revision, expected_min_rev);
+    assert_eq!(resolved.resolved[0].revision, expected_min_rev);
+}
+
+#[tokio::test]
+async fn upsert_assessment_schedule_cas_preserves_concurrent_due_advance() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("assessment-schedule-cas.sqlite");
+    let db = Database::open(&path).await.expect("open db");
+    let org_id = db
+        .create_org("acme-sched", "Acme Sched")
+        .await
+        .expect("org");
+    let reg_id = db
+        .create_managed_registry(org_id, "", "os", "public", &[], false)
+        .await
+        .expect("registry");
+
+    let now = 1_770_000_000_i64;
+    let initial = db
+        .upsert_assessment_schedule(
+            reg_id,
+            "nightly",
+            &[AssessmentProfile::Vulnerabilities],
+            3600,
+            true,
+            None,
+            "user:1",
+            now,
+        )
+        .await
+        .expect("initial upsert");
+    assert_eq!(initial.revision, 1);
+
+    // Race `advance_assessment_schedule_due` against `upsert_assessment_schedule`.
+    let (advanced, upserted) = tokio::join!(
+        db.advance_assessment_schedule_due(
+            &initial.schedule_id,
+            initial.revision,
+            Some("scan-due-1"),
+            now + 7200,
+            now + 3600,
+        ),
+        db.upsert_assessment_schedule(
+            reg_id,
+            "nightly",
+            &[
+                AssessmentProfile::Updates,
+                AssessmentProfile::Vulnerabilities,
+            ],
+            1800,
+            true,
+            None,
+            "user:2",
+            now + 3601,
+        ),
+    );
+    let advanced = advanced.expect("advance");
+    let upserted = upserted.expect("upsert");
+
+    let stored = db
+        .list_assessment_schedules(reg_id)
+        .await
+        .expect("list schedules");
+    assert_eq!(stored.len(), 1);
+    let current = &stored[0];
+    if advanced {
+        // When the due advance won rev 1 -> 2, the upsert must have retried
+        // against rev 2 -> 3 and preserved `last_run_at` / `last_scan_id`.
+        assert_eq!(upserted.revision, 3);
+        assert_eq!(current.revision, 3);
+        assert_eq!(current.last_scan_id.as_deref(), Some("scan-due-1"));
+        assert_eq!(current.last_run_at, Some(now + 3600));
+    } else {
+        // When the upsert won rev 1 -> 2 first, advance failed CAS cleanly.
+        assert_eq!(upserted.revision, 2);
+        assert_eq!(current.revision, 2);
+        assert_eq!(current.last_scan_id, None);
+    }
+    assert_eq!(current.interval_seconds, 1800);
+}
+
+#[tokio::test]
+async fn concurrent_inventory_admission_and_idempotent_scan_creation_succeed() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("assessment-idempotent.sqlite");
+    let db = Database::open(&path).await.expect("open db");
+    let org_id = db.create_org("acme-idem", "Acme Idem").await.expect("org");
+    let reg_id = db
+        .create_managed_registry(org_id, "", "os", "public", &[], false)
+        .await
+        .expect("registry");
+
+    let now = 1_770_000_000_i64;
+    let s1 = vec![sample_zlib_subject("1.3.1")];
+    let s2 = vec![sample_zlib_subject("1.3.2")];
+    let s3 = vec![sample_zlib_subject("1.3.3")];
+
+    // Concurrent identical + distinct inventory admissions must not fail on
+    // UNIQUE(registry_id, inventory_digest) or UNIQUE(registry_id, revision).
+    let (a1, a1_dup, a2, a3) = tokio::join!(
+        db.admit_assessment_inventory(reg_id, &s1, now),
+        db.admit_assessment_inventory(reg_id, &s1, now + 1),
+        db.admit_assessment_inventory(reg_id, &s2, now + 2),
+        db.admit_assessment_inventory(reg_id, &s3, now + 3),
+    );
+    let a1 = a1.expect("a1");
+    let a1_dup = a1_dup.expect("a1_dup");
+    let a2 = a2.expect("a2");
+    let a3 = a3.expect("a3");
+    assert_eq!(a1.id, a1_dup.id);
+    assert_eq!(a1.revision, a1_dup.revision);
+    let distinct_revs: BTreeSet<i64> = [a1.revision, a2.revision, a3.revision]
+        .into_iter()
+        .collect();
+    assert_eq!(distinct_revs, BTreeSet::from([1, 2, 3]));
+
+    // Concurrent idempotent scan creation with the same key must return the
+    // exact same scan_id with exactly one `created = true`.
+    let (c1, c2, c3) = tokio::join!(
+        db.create_assessment_scan(
+            reg_id,
+            a1.id,
+            &[AssessmentProfile::Vulnerabilities],
+            "user:1",
+            Some("same-key"),
+            now + 10,
+        ),
+        db.create_assessment_scan(
+            reg_id,
+            a1.id,
+            &[AssessmentProfile::Vulnerabilities],
+            "user:1",
+            Some("same-key"),
+            now + 11,
+        ),
+        db.create_assessment_scan(
+            reg_id,
+            a1.id,
+            &[AssessmentProfile::Vulnerabilities],
+            "user:1",
+            Some("same-key"),
+            now + 12,
+        ),
+    );
+    let (r1, created1) = c1.expect("c1");
+    let (r2, created2) = c2.expect("c2");
+    let (r3, created3) = c3.expect("c3");
+    assert_eq!(r1.scan_id, r2.scan_id);
+    assert_eq!(r2.scan_id, r3.scan_id);
+    assert_eq!(
+        usize::from(created1) + usize::from(created2) + usize::from(created3),
+        1
+    );
 }

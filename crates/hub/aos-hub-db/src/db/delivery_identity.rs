@@ -10,7 +10,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use unicode_normalization::UnicodeNormalization;
@@ -21,7 +21,7 @@ use crate::value::Row;
 use aos_hub_model::endpoint::DeliveryHost;
 use aos_hub_model::endpoint::EndpointOrigin;
 
-use super::{unix_now, Database};
+use super::{Database, unix_now};
 
 fn endpoint_ready_route_probe_operation_id(
     domain_operation_id: &str,
@@ -74,6 +74,10 @@ const ENDPOINT_REVISION_COLUMNS: &str = "r.endpoint_id, r.generation,
     r.network_policy_id, r.boundary_revision, r.ingress_kind,
     r.listener_configuration, r.tls_configuration, r.probe_configuration,
     r.content_digest, r.created_by, r.created_at";
+
+/// Default lease timeout in seconds before a stuck `running` pin-resolution
+/// job may be reclaimed back to `pending`.
+pub const PIN_RESOLUTION_JOB_LEASE_TIMEOUT_SECS: i64 = 300;
 
 const PIN_RESOLUTION_JOB_COLUMNS: &str = "operation_id, pin_id, action_kind,
     source_boundary_id, source_boundary_revision, source_consumer_scope_key,
@@ -1819,21 +1823,23 @@ impl Database {
             None
         };
         let endpoint_version_after = endpoint.resource_version + i64::from(promote_endpoint);
-        let mut statements = vec![Statement::new(
-            "UPDATE topology_operations SET state = 'running'
+        let mut statements = vec![
+            Statement::new(
+                "UPDATE topology_operations SET state = 'running'
                  WHERE operation_id = ?1 AND operation_kind = 'domain_probe'
                    AND state = 'running' AND resource_version = ?4
                    AND primary_target_kind = 'domain'
                    AND primary_target_stable_id = ?2
                    AND primary_target_generation_key = ?3",
-            vals![
-                operation_id,
-                stable_id,
-                expected_version,
-                expected_operation_version
-            ],
-        )
-        .expecting(1)];
+                vals![
+                    operation_id,
+                    stable_id,
+                    expected_version,
+                    expected_operation_version
+                ],
+            )
+            .expecting(1),
+        ];
         if promote_endpoint {
             let endpoint_event_id = format!("topology-event:{}", Uuid::new_v4().simple());
             let endpoint_event_payload = serde_json::to_string(&serde_json::json!({
@@ -2682,17 +2688,18 @@ impl Database {
                 || default_cas
                     .previous_resource_version
                     .is_some_and(|version| version <= 0))
-            {
-                bail!("invalid plan-sealed boundary default CAS");
-            }
+        {
+            bail!("invalid plan-sealed boundary default CAS");
+        }
         let now = unix_now();
         let target_state = if activation_mode == "coordinated" {
             "activating"
         } else {
             "active"
         };
-        let mut statements = vec![Statement::new(
-            "UPDATE network_policy_revision_lifecycle SET state = ?3,
+        let mut statements = vec![
+            Statement::new(
+                "UPDATE network_policy_revision_lifecycle SET state = ?3,
                  activation_mode = ?4,
                  activated_at = CASE WHEN ?3 = 'active' THEN ?5 ELSE NULL END,
                  resource_version = resource_version + 1
@@ -2706,18 +2713,19 @@ impl Database {
                        AND o.trusted_ingress_observed = r.trusted_ingress_kind)
                    AND (?7 = 0 OR EXISTS (SELECT 1 FROM network_policies
                      WHERE id = ?1 AND resource_version = ?8))",
-            vals![
-                boundary_id,
-                revision,
-                target_state,
-                activation_mode,
-                now,
-                expected_version,
-                default_cas.is_some(),
-                default_cas.map_or(0, |seal| seal.boundary_resource_version)
-            ],
-        )
-        .expecting(1)];
+                vals![
+                    boundary_id,
+                    revision,
+                    target_state,
+                    activation_mode,
+                    now,
+                    expected_version,
+                    default_cas.is_some(),
+                    default_cas.map_or(0, |seal| seal.boundary_resource_version)
+                ],
+            )
+            .expecting(1),
+        ];
 
         if let Some(operation_id) = coordination_operation_id {
             let mut impact_ids = BTreeSet::new();
@@ -3201,18 +3209,74 @@ impl Database {
             .transpose()
     }
 
-    /// Moves an endpoint listener pin to its sealed replacement generation.
+    /// Reclaims `running` pin-resolution jobs whose `started_at` is at or
+    /// before `now - lease_timeout_secs` back to `pending`.
     ///
-    /// The source pin, desired-generation pointer, target listener grant pin,
-    /// and target-boundary pin change in one checked transaction.
+    /// Bumps `resource_version` on every reclaimed job so any stale controller
+    /// holding the previous version is fenced out of
+    /// [`Self::execute_endpoint_pin_move`] and
+    /// [`Self::acknowledge_topology_pin_resolution_job`].
     ///
     /// # Errors
     ///
-    /// Returns an error when any source or target seal is stale or on database
+    /// Returns an error if `lease_timeout_secs` is not positive or on database
     /// failure.
+    pub async fn reclaim_stale_topology_pin_resolution_jobs(
+        &self,
+        operation_id: &str,
+        lease_timeout_secs: i64,
+        now: i64,
+    ) -> Result<u64> {
+        if lease_timeout_secs <= 0 {
+            bail!("pin-resolution lease timeout must be positive");
+        }
+        let stale_before = now.saturating_sub(lease_timeout_secs);
+        self.backend
+            .execute(
+                "UPDATE topology_pin_resolution_jobs
+                 SET state = 'pending',
+                     started_at = NULL,
+                     finished_at = NULL,
+                     error = NULL,
+                     resource_version = resource_version + 1
+                 WHERE operation_id = ?1
+                   AND state = 'running'
+                   AND started_at <= ?2",
+                &vals![operation_id, stale_before],
+            )
+            .await
+    }
+
+    /// Moves an endpoint listener pin to its sealed replacement generation.
+    ///
+    /// The source pin, desired-generation pointer, target listener grant pin,
+    /// and target-boundary pin change in one checked transaction fenced by the
+    /// active `running` pin-resolution job (`job.operation_id`, `job.pin_id`,
+    /// `job.resource_version`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when `job.operation_id` is empty, any source or target
+    /// seal is stale, the pin-resolution job fence does not match, or on
+    /// database failure.
     pub async fn execute_endpoint_pin_move(
         &self,
         job: &TopologyPinResolutionJobRecord,
+        actor_kind: &str,
+        actor_id: Option<i64>,
+        actor_label: &str,
+    ) -> Result<()> {
+        if job.operation_id.trim().is_empty() {
+            bail!("endpoint pin move requires a non-empty operation_id");
+        }
+        self.execute_endpoint_pin_move_inner(job, true, actor_kind, actor_id, actor_label)
+            .await
+    }
+
+    async fn execute_endpoint_pin_move_inner(
+        &self,
+        job: &TopologyPinResolutionJobRecord,
+        require_job_fence: bool,
         actor_kind: &str,
         actor_id: Option<i64>,
         actor_label: &str,
@@ -3257,28 +3321,52 @@ impl Database {
             "resource_generation": replacement_generation,
             "resource_version": replacement_version + 1,
         }))?;
+        let delete_listener_pin = if require_job_fence {
+            Statement::new(
+                "DELETE FROM endpoint_scope_grant_pins
+                 WHERE endpoint_id = ?1 AND endpoint_generation = ?2
+                   AND consumer_scope_key = ?3 AND target_kind = 'listener'
+                   AND target_stable_id = ?1 AND target_generation_key = ?2
+                   AND target_configuration_digest = ?4
+                   AND EXISTS (SELECT 1 FROM topology_pin_resolution_jobs job
+                     WHERE job.operation_id = ?5 AND job.pin_id = ?6
+                       AND job.state = 'running' AND job.resource_version = ?7)",
+                vals![
+                    job.source_target_stable_id,
+                    job.source_target_generation_key,
+                    job.source_consumer_scope_key,
+                    job.source_target_configuration_digest,
+                    job.operation_id,
+                    job.pin_id,
+                    job.resource_version
+                ],
+            )
+            .expecting(1)
+        } else {
+            // Standalone staged activation must never bypass an active
+            // coordinated pin-resolution job that already owns this pin.
+            Statement::new(
+                "DELETE FROM endpoint_scope_grant_pins
+                 WHERE endpoint_id = ?1 AND endpoint_generation = ?2
+                   AND consumer_scope_key = ?3 AND target_kind = 'listener'
+                   AND target_stable_id = ?1 AND target_generation_key = ?2
+                   AND target_configuration_digest = ?4
+                   AND NOT EXISTS (SELECT 1 FROM topology_pin_resolution_jobs job
+                     WHERE job.pin_id = ?5
+                       AND job.state IN ('pending', 'running'))",
+                vals![
+                    job.source_target_stable_id,
+                    job.source_target_generation_key,
+                    job.source_consumer_scope_key,
+                    job.source_target_configuration_digest,
+                    job.pin_id
+                ],
+            )
+            .expecting(1)
+        };
         self.backend
             .checked_batch(&[
-                Statement::new(
-                    "DELETE FROM endpoint_scope_grant_pins
-                     WHERE endpoint_id = ?1 AND endpoint_generation = ?2
-                       AND consumer_scope_key = ?3 AND target_kind = 'listener'
-                       AND target_stable_id = ?1 AND target_generation_key = ?2
-                       AND target_configuration_digest = ?4
-                       AND (?5 = '' OR EXISTS (SELECT 1 FROM topology_pin_resolution_jobs job
-                         WHERE job.operation_id = ?5 AND job.pin_id = ?6
-                           AND job.state = 'running' AND job.resource_version = ?7))",
-                    vals![
-                        job.source_target_stable_id,
-                        job.source_target_generation_key,
-                        job.source_consumer_scope_key,
-                        job.source_target_configuration_digest,
-                        job.operation_id,
-                        job.pin_id,
-                        job.resource_version
-                    ],
-                )
-                .expecting(1),
+                delete_listener_pin,
                 Statement::new(
                     "DELETE FROM network_policy_serving_pins
                      WHERE pin_id = ?1 AND boundary_id = ?2 AND revision = ?3
@@ -3514,7 +3602,7 @@ impl Database {
             error: None,
             resource_version: 1,
         };
-        self.execute_endpoint_pin_move(&job, actor_kind, actor_id, actor_label)
+        self.execute_endpoint_pin_move_inner(&job, false, actor_kind, actor_id, actor_label)
             .await?;
         self.endpoint(endpoint_id)
             .await?
@@ -3642,8 +3730,9 @@ impl Database {
             .await?
             .context("coordinated boundary no longer exists")?;
         let now = unix_now();
-        let mut statements = vec![Statement::new(
-            "UPDATE network_policy_revision_lifecycle
+        let mut statements = vec![
+            Statement::new(
+                "UPDATE network_policy_revision_lifecycle
              SET state = 'active', activated_at = ?4,
                  resource_version = resource_version + 1
              WHERE boundary_id = ?1 AND revision = ?2 AND state = 'activating'
@@ -3656,16 +3745,17 @@ impl Database {
                    AND operation.state = 'running' AND operation.resource_version = ?6)
                AND NOT EXISTS (SELECT 1 FROM topology_pin_resolution_jobs job
                  WHERE job.operation_id = ?5 AND job.state <> 'succeeded')",
-            vals![
-                boundary_id,
-                target_revision,
-                target_content_digest,
-                now,
-                operation_id,
-                expected_operation_version
-            ],
-        )
-        .expecting(1)];
+                vals![
+                    boundary_id,
+                    target_revision,
+                    target_content_digest,
+                    now,
+                    operation_id,
+                    expected_operation_version
+                ],
+            )
+            .expecting(1),
+        ];
         if let Some(default_cas) = default_cas {
             statements.push(
                 Statement::new(
@@ -5187,10 +5277,11 @@ mod tests {
     #[tokio::test]
     async fn domain_mutations_are_version_checked_and_paged() {
         let db = Database::open_in_memory().await.unwrap();
-        assert!(db
-            .create_delivery_domain("instance", None, "www.example.test:443", "plan-invalid")
-            .await
-            .is_err());
+        assert!(
+            db.create_delivery_domain("instance", None, "www.example.test:443", "plan-invalid")
+                .await
+                .is_err()
+        );
         let first = db
             .create_delivery_domain("instance", None, "WWW.Example.test", "plan-create")
             .await
@@ -5202,11 +5293,17 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(recovered.stable_id, first.stable_id);
-        assert!(db
-            .delivery_domain_created_by_plan("another-plan", "instance", None, "www.example.test",)
+        assert!(
+            db.delivery_domain_created_by_plan(
+                "another-plan",
+                "instance",
+                None,
+                "www.example.test",
+            )
             .await
             .unwrap()
-            .is_none());
+            .is_none()
+        );
         let dns = DeliveryDnsConfigurationSpec::HubManaged {
             provider: "cloudflare".to_owned(),
             zone_id: "zone:test".to_owned(),
@@ -5219,8 +5316,8 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(configured.resource_version, 2);
-        assert!(db
-            .delivery_domain_matches_configuration_plan(
+        assert!(
+            db.delivery_domain_matches_configuration_plan(
                 &first.stable_id,
                 2,
                 "plan-dns",
@@ -5228,9 +5325,10 @@ mod tests {
                 None,
             )
             .await
-            .unwrap());
-        assert!(!db
-            .delivery_domain_matches_configuration_plan(
+            .unwrap()
+        );
+        assert!(
+            !db.delivery_domain_matches_configuration_plan(
                 &first.stable_id,
                 2,
                 "another-plan",
@@ -5238,7 +5336,8 @@ mod tests {
                 None,
             )
             .await
-            .unwrap());
+            .unwrap()
+        );
         assert_eq!(
             configured.dns_configuration_json.as_deref(),
             Some(
@@ -5248,15 +5347,16 @@ mod tests {
         let certificate = DeliveryCertificateConfigurationSpec::External {
             certificate_secret_ref: "secret:certificate:1".to_owned(),
         };
-        assert!(db
-            .configure_delivery_domain_certificate(
+        assert!(
+            db.configure_delivery_domain_certificate(
                 &first.stable_id,
                 &certificate,
                 1,
                 "plan-certificate",
             )
             .await
-            .is_err());
+            .is_err()
+        );
         let page = db
             .list_delivery_domains_page("instance", 1, None)
             .await
@@ -5378,8 +5478,8 @@ mod tests {
             previous_revision: None,
             previous_resource_version: None,
         };
-        assert!(db
-            .activate_network_policy_revision(
+        assert!(
+            db.activate_network_policy_revision(
                 "boundary:test",
                 1,
                 "overlap",
@@ -5394,9 +5494,10 @@ mod tests {
                 &[],
             )
             .await
-            .is_err());
-        assert!(db
-            .reconcile_network_policy_revision(
+            .is_err()
+        );
+        assert!(
+            db.reconcile_network_policy_revision(
                 "boundary:test",
                 1,
                 "verified",
@@ -5406,9 +5507,10 @@ mod tests {
                 1,
             )
             .await
-            .is_err());
-        assert!(db
-            .reconcile_network_policy_revision(
+            .is_err()
+        );
+        assert!(
+            db.reconcile_network_policy_revision(
                 "boundary:test",
                 1,
                 "verified",
@@ -5418,7 +5520,8 @@ mod tests {
                 1,
             )
             .await
-            .is_err());
+            .is_err()
+        );
         let observed = db
             .reconcile_network_policy_revision(
                 "boundary:test",
@@ -5437,8 +5540,8 @@ mod tests {
             previous_revision: None,
             previous_resource_version: None,
         };
-        assert!(db
-            .activate_network_policy_revision(
+        assert!(
+            db.activate_network_policy_revision(
                 "boundary:test",
                 1,
                 "overlap",
@@ -5453,7 +5556,8 @@ mod tests {
                 &[],
             )
             .await
-            .is_err());
+            .is_err()
+        );
         let active = db
             .activate_network_policy_revision(
                 "boundary:test",
@@ -5498,8 +5602,8 @@ mod tests {
             previous_revision: Some(1),
             previous_resource_version: Some(99),
         };
-        assert!(db
-            .activate_network_policy_revision(
+        assert!(
+            db.activate_network_policy_revision(
                 "boundary:test",
                 2,
                 "overlap",
@@ -5514,7 +5618,8 @@ mod tests {
                 &[],
             )
             .await
-            .is_err());
+            .is_err()
+        );
         let existing_default = NetworkPolicyDefaultCas {
             boundary_resource_version: 3,
             previous_revision: Some(1),
@@ -5589,8 +5694,8 @@ mod tests {
                 .lifecycle_state,
             "active"
         );
-        assert!(db
-            .reconcile_network_policy_revision(
+        assert!(
+            db.reconcile_network_policy_revision(
                 "boundary:test",
                 1,
                 "verified",
@@ -5600,7 +5705,8 @@ mod tests {
                 2,
             )
             .await
-            .is_err());
+            .is_err()
+        );
 
         let endpoint_spec = EndpointRevisionSpec {
             boundary_revision: 1,
@@ -5664,8 +5770,8 @@ mod tests {
             grant_generation: 1,
             resource_version: 1,
         };
-        assert!(db
-            .stage_endpoint_generation(
+        assert!(
+            db.stage_endpoint_generation(
                 "endpoint:test",
                 &endpoint_spec,
                 &owner_grant,
@@ -5679,15 +5785,17 @@ mod tests {
                 2,
             )
             .await
-            .is_err());
+            .is_err()
+        );
         let unchanged = db.endpoint("endpoint:test").await.unwrap().unwrap();
         assert_eq!(unchanged.desired_generation, Some(1));
         assert_eq!(unchanged.resource_version, 2);
-        assert!(db
-            .endpoint_revision("endpoint:test", 2)
-            .await
-            .unwrap()
-            .is_none());
+        assert!(
+            db.endpoint_revision("endpoint:test", 2)
+                .await
+                .unwrap()
+                .is_none()
+        );
         let leaked_events: i64 = db
             .backend
             .query_opt(
@@ -5766,16 +5874,18 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(retained_observation.state, "healthy");
-        assert!(db
-            .endpoint_revision("endpoint:test", 2)
-            .await
-            .unwrap()
-            .is_some());
-        assert!(db
-            .endpoint_revision("endpoint:test", 3)
-            .await
-            .unwrap()
-            .is_none());
+        assert!(
+            db.endpoint_revision("endpoint:test", 2)
+                .await
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            db.endpoint_revision("endpoint:test", 3)
+                .await
+                .unwrap()
+                .is_none()
+        );
         let pins = db
             .network_policy_serving_pins("boundary:test", 1)
             .await
@@ -5786,5 +5896,212 @@ mod tests {
         db.delete_endpoint("endpoint:test", 4, "user", Some(1), "test")
             .await
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn execute_endpoint_pin_move_rejects_empty_operation_id_and_stale_reclaim_fences_worker()
+    {
+        let db = Database::open_in_memory().await.unwrap();
+        let boundary_id = "instance:public";
+        let endpoint_spec = EndpointRevisionSpec {
+            boundary_revision: 1,
+            ingress_kind: "hub".to_owned(),
+            listener_configuration: "listener:fence".to_owned(),
+            tls_configuration: "{\"provider\":\"external\",\"certificate_ref\":\"secret:test\",\"require_client_certificate\":false}".to_owned(),
+            probe_configuration: "{\"provider\":\"native_file\",\"signerSecretRef\":\"test-probe-key\",\"publicKey\":\"11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo\"}".to_owned(),
+        };
+        let ep = db
+            .create_endpoint(
+                "endpoint:fence",
+                "instance",
+                None,
+                "https",
+                &EndpointHostInput::Ipv4([192, 0, 2, 77]),
+                443,
+                boundary_id,
+                &endpoint_spec,
+                None,
+                "test",
+                "req:ep-fence",
+            )
+            .await
+            .unwrap();
+        let owner_grant = EndpointGrantCarryForward {
+            consumer_scope_key: "instance".to_owned(),
+            grant_generation: 1,
+            resource_version: 1,
+        };
+        let staged = db
+            .stage_endpoint_generation(
+                &ep.id,
+                &endpoint_spec,
+                &owner_grant,
+                &[],
+                "test",
+                "req:stage-fence",
+                ep.resource_version,
+            )
+            .await
+            .unwrap();
+        let ep_after_stage = db.endpoint(&ep.id).await.unwrap().unwrap();
+        let pin = db
+            .network_policy_serving_pins(boundary_id, 1)
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|p| p.target_stable_id == ep.id)
+            .unwrap();
+
+        // Empty operation_id must be rejected on `execute_endpoint_pin_move`.
+        let forged_empty_op = TopologyPinResolutionJobRecord {
+            operation_id: String::new(),
+            pin_id: pin.pin_id.clone(),
+            action_kind: "move_endpoint".to_owned(),
+            source_boundary_id: pin.boundary_id.clone(),
+            source_boundary_revision: pin.revision,
+            source_consumer_scope_key: pin.consumer_scope_key.clone(),
+            source_grant_generation: pin.grant_generation,
+            source_usage_kind: pin.usage_kind.clone(),
+            source_target_kind: pin.target_kind.clone(),
+            source_target_stable_id: pin.target_stable_id.clone(),
+            source_target_generation_key: pin.target_generation_key,
+            source_target_configuration_digest: pin.target_configuration_digest.clone(),
+            source_target_resource_version: ep_after_stage.resource_version,
+            replacement_target_kind: Some("endpoint".to_owned()),
+            replacement_target_stable_id: Some(ep.id.clone()),
+            replacement_target_generation_key: Some(staged.generation),
+            replacement_target_configuration_digest: Some(staged.content_digest.clone()),
+            replacement_target_resource_version: Some(ep_after_stage.resource_version),
+            state: "running".to_owned(),
+            attempt: 1,
+            error: None,
+            resource_version: 1,
+        };
+        assert!(
+            db.execute_endpoint_pin_move(&forged_empty_op, "system", None, "test")
+                .await
+                .is_err()
+        );
+
+        // Seed an active operation + pending pin-resolution job for this pin.
+        let op_id = "op:fence-reclaim";
+        let now = unix_now();
+        db.backend
+            .execute(
+                "INSERT INTO topology_operations
+                   (operation_id, operation_kind, authorization_scope_key, control_permission,
+                    primary_target_kind, primary_target_stable_id, state, created_at, started_at)
+                 VALUES (?1, 'network_policy_coordination', 'instance', 'route.manage',
+                         'network_policy', ?2, 'running', ?3, ?3)",
+                &vals![op_id, boundary_id, now],
+            )
+            .await
+            .unwrap();
+        db.backend
+            .execute(
+                "INSERT INTO topology_pin_resolution_jobs
+                   (operation_id, pin_id, action_kind, source_boundary_id, source_boundary_revision,
+                    source_consumer_scope_key, source_grant_generation, source_usage_kind,
+                    source_target_kind, source_target_stable_id, source_target_generation_key,
+                    source_target_configuration_digest, source_target_resource_version,
+                    replacement_target_kind, replacement_target_stable_id,
+                    replacement_target_generation_key, replacement_target_configuration_digest,
+                    replacement_target_resource_version, state, attempt, resource_version)
+                 VALUES (?1, ?2, 'move_endpoint', ?3, ?4, ?5, ?6, ?7, 'endpoint', ?8, ?9, ?10, ?11,
+                         'endpoint', ?8, ?12, ?13, ?11, 'pending', 0, 1)",
+                &vals![
+                    op_id,
+                    pin.pin_id,
+                    pin.boundary_id,
+                    pin.revision,
+                    pin.consumer_scope_key,
+                    pin.grant_generation,
+                    pin.usage_kind,
+                    ep.id,
+                    pin.target_generation_key,
+                    pin.target_configuration_digest,
+                    ep_after_stage.resource_version,
+                    staged.generation,
+                    staged.content_digest
+                ],
+            )
+            .await
+            .unwrap();
+
+        // Standalone activation must not bypass an active pin-resolution job.
+        assert!(
+            db.activate_staged_endpoint_generation(
+                &ep.id,
+                staged.generation,
+                ep_after_stage.resource_version,
+                false,
+                "system",
+                None,
+                "test",
+            )
+            .await
+            .is_err()
+        );
+
+        // Claim the job (simulating a worker that then stalls).
+        let stale_worker_job = db
+            .claim_topology_pin_resolution_job(op_id, &pin.pin_id, 1)
+            .await
+            .unwrap()
+            .expect("initial claim succeeds");
+        assert_eq!(stale_worker_job.state, "running");
+        assert_eq!(stale_worker_job.resource_version, 2);
+
+        // Before lease expiry, reclaim does nothing.
+        assert_eq!(
+            db.reclaim_stale_topology_pin_resolution_jobs(
+                op_id,
+                PIN_RESOLUTION_JOB_LEASE_TIMEOUT_SECS,
+                now + 10,
+            )
+            .await
+            .unwrap(),
+            0
+        );
+
+        // After lease expiry, reclaim moves `running -> pending` and bumps resource_version.
+        assert_eq!(
+            db.reclaim_stale_topology_pin_resolution_jobs(
+                op_id,
+                PIN_RESOLUTION_JOB_LEASE_TIMEOUT_SECS,
+                now + PIN_RESOLUTION_JOB_LEASE_TIMEOUT_SECS + 10,
+            )
+            .await
+            .unwrap(),
+            1
+        );
+        let jobs = db.topology_pin_resolution_jobs(op_id).await.unwrap();
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0].state, "pending");
+        assert_eq!(jobs[0].resource_version, 3);
+
+        // Stale worker holding old version 2 is now fenced out.
+        assert!(
+            db.execute_endpoint_pin_move(&stale_worker_job, "system", None, "stale-worker")
+                .await
+                .is_err()
+        );
+
+        // Fresh worker re-claims version 3 -> 4 and completes the move cleanly.
+        let fresh_job = db
+            .claim_topology_pin_resolution_job(op_id, &pin.pin_id, jobs[0].resource_version)
+            .await
+            .unwrap()
+            .expect("reclaimed job can be claimed");
+        assert_eq!(fresh_job.state, "running");
+        assert_eq!(fresh_job.resource_version, 4);
+        db.execute_endpoint_pin_move(&fresh_job, "system", None, "fresh-worker")
+            .await
+            .unwrap();
+        db.acknowledge_topology_pin_resolution_job(&fresh_job)
+            .await
+            .unwrap();
+        let done = db.topology_pin_resolution_jobs(op_id).await.unwrap();
+        assert_eq!(done[0].state, "succeeded");
     }
 }

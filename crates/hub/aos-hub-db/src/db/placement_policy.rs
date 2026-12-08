@@ -7,14 +7,14 @@
 
 use std::collections::BTreeSet;
 
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use crate::backend::Statement;
 
-use super::{unix_now, Database, SurfaceTarget};
+use super::{Database, SurfaceTarget, unix_now};
 
 /// Stable placement-policy identity and its optional current revision.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -837,13 +837,14 @@ impl Database {
         let now = unix_now();
         let publication_id = format!("policy-publication:{}", Uuid::new_v4().simple());
         self.backend
-            .batch(&[
+            .checked_batch(&[
                 Statement::new(
                     "UPDATE placement_policy_revisions SET state = 'published',
                      content_digest = ?2, published_at = ?3
                      WHERE id = ?1 AND state = 'building' AND build_version = ?4",
                     vals![revision_id, digest, now, expected_build_version],
-                ),
+                )
+                .expecting(1),
                 Statement::new(
                     "UPDATE placement_policy_heads SET current_revision_id = ?2,
                      current_revision_state = 'published',
@@ -857,7 +858,8 @@ impl Database {
                         now,
                         expected_policy_version
                     ],
-                ),
+                )
+                .expecting(1),
                 Statement::new(
                     "INSERT INTO placement_policy_publications
                      (publication_id, policy_revision_id, policy_id, revision_state,
@@ -872,7 +874,8 @@ impl Database {
                         actor,
                         now
                     ],
-                ),
+                )
+                .expecting(1),
             ])
             .await?;
         let published = self
@@ -894,38 +897,167 @@ mod tests {
 
     #[test]
     fn rejects_open_or_cross_kind_revision_shapes() {
-        assert!(validate_revision_spec(&PlacementPolicyRevisionSpec {
+        assert!(
+            validate_revision_spec(&PlacementPolicyRevisionSpec {
+                kind: "ordered_failover".to_string(),
+                local_boundary_id: Some("unexpected".to_string()),
+                local_boundary_revision: None,
+                allow_remote_fallback: None,
+                hash_rule: None,
+                expected_group_count: 1,
+                expected_member_count: 1,
+                retry_on: Vec::new(),
+            })
+            .is_err()
+        );
+        assert!(
+            validate_revision_spec(&PlacementPolicyRevisionSpec {
+                kind: "hash_partition".to_string(),
+                local_boundary_id: None,
+                local_boundary_revision: None,
+                allow_remote_fallback: None,
+                hash_rule: Some("hash_range_v1".to_string()),
+                expected_group_count: 1,
+                expected_member_count: 1,
+                retry_on: vec!["presence_mismatch".to_string()],
+            })
+            .is_ok()
+        );
+        assert!(
+            validate_revision_spec(&PlacementPolicyRevisionSpec {
+                kind: "ordered_failover".to_string(),
+                local_boundary_id: None,
+                local_boundary_revision: None,
+                allow_remote_fallback: None,
+                hash_rule: None,
+                expected_group_count: 1,
+                expected_member_count: 1,
+                retry_on: vec!["origin_503".to_string(), "origin_503".to_string()],
+            })
+            .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn publish_placement_policy_revision_rolls_back_atomically_on_stale_policy_version() {
+        let (db, registry_id, spec, _, _) = crate::db::fixtures::route_fixture().await;
+        let placement_id = spec.placement_id.expect("fixture placement");
+        let surface = SurfaceTarget::Registry(registry_id);
+        let policy = db
+            .create_placement_policy_identity(surface, "policy:cas-check", "cas-check", "token-1")
+            .await
+            .expect("create policy");
+        assert_eq!(policy.resource_version, 1);
+        assert!(policy.current_revision_id.is_none());
+
+        let revision_spec = PlacementPolicyRevisionSpec {
             kind: "ordered_failover".to_string(),
-            local_boundary_id: Some("unexpected".to_string()),
+            local_boundary_id: None,
             local_boundary_revision: None,
             allow_remote_fallback: None,
             hash_rule: None,
             expected_group_count: 1,
             expected_member_count: 1,
-            retry_on: Vec::new(),
-        })
-        .is_err());
-        assert!(validate_revision_spec(&PlacementPolicyRevisionSpec {
-            kind: "hash_partition".to_string(),
-            local_boundary_id: None,
-            local_boundary_revision: None,
-            allow_remote_fallback: None,
-            hash_rule: Some("hash_range_v1".to_string()),
-            expected_group_count: 1,
-            expected_member_count: 1,
-            retry_on: vec!["presence_mismatch".to_string()],
-        })
-        .is_ok());
-        assert!(validate_revision_spec(&PlacementPolicyRevisionSpec {
-            kind: "ordered_failover".to_string(),
-            local_boundary_id: None,
-            local_boundary_revision: None,
-            allow_remote_fallback: None,
-            hash_rule: None,
-            expected_group_count: 1,
-            expected_member_count: 1,
-            retry_on: vec!["origin_503".to_string(), "origin_503".to_string()],
-        })
-        .is_err());
+            retry_on: vec!["origin_503".to_string()],
+        };
+        let rev = db
+            .begin_placement_policy_revision(
+                &policy.id,
+                &spec.consumer_scope_key,
+                &revision_spec,
+                policy.resource_version,
+                "user:test",
+            )
+            .await
+            .expect("begin revision");
+        let rev = db
+            .add_placement_policy_group(
+                &rev.id,
+                rev.build_version,
+                "primary",
+                0,
+                "ordered",
+                None,
+                None,
+            )
+            .await
+            .expect("add group");
+        let rev = db
+            .add_placement_policy_complete_member(
+                &rev.id,
+                rev.build_version,
+                "primary",
+                placement_id,
+                0,
+            )
+            .await
+            .expect("add member");
+
+        // Stale expected_policy_version must abort the entire transaction so
+        // revision, head, and publications never diverge.
+        assert!(
+            db.publish_placement_policy_revision(
+                &rev.id,
+                rev.build_version,
+                policy.resource_version + 1,
+                "user:test",
+            )
+            .await
+            .is_err()
+        );
+
+        let unchanged_rev = db
+            .placement_policy_revision(&rev.id)
+            .await
+            .expect("load rev")
+            .expect("rev exists");
+        assert_eq!(unchanged_rev.state, "building");
+        assert!(unchanged_rev.content_digest.is_none());
+        assert!(unchanged_rev.published_at.is_none());
+
+        let unchanged_head = db
+            .placement_policy_identity(&policy.id)
+            .await
+            .expect("load head")
+            .expect("head exists");
+        assert_eq!(unchanged_head.resource_version, 1);
+        assert!(unchanged_head.current_revision_id.is_none());
+
+        let pub_count: i64 = db
+            .backend
+            .query_opt(
+                "SELECT COUNT(*) FROM placement_policy_publications WHERE policy_revision_id = ?1",
+                &vals![rev.id],
+            )
+            .await
+            .expect("query publications")
+            .expect("count row")
+            .get(0)
+            .expect("count");
+        assert_eq!(pub_count, 0);
+
+        // Publishing with the exact expected_policy_version commits all three atomically.
+        let published = db
+            .publish_placement_policy_revision(
+                &rev.id,
+                rev.build_version,
+                policy.resource_version,
+                "user:test",
+            )
+            .await
+            .expect("publish succeeds with current version");
+        assert_eq!(published.state, "published");
+        assert!(published.content_digest.is_some());
+
+        let advanced_head = db
+            .placement_policy_identity(&policy.id)
+            .await
+            .expect("load advanced head")
+            .expect("head exists");
+        assert_eq!(advanced_head.resource_version, 2);
+        assert_eq!(
+            advanced_head.current_revision_id.as_deref(),
+            Some(rev.id.as_str())
+        );
     }
 }

@@ -605,19 +605,90 @@ impl Database {
         plan_id: &str,
         founder_user_id: Option<i64>,
     ) -> Result<i64> {
+        self.create_org_from_plan_for_owner(slug, name, plan_id, founder_user_id, None)
+            .await
+    }
+
+    /// Creates an organization attributed to an immutable control plan and,
+    /// when `owner_user_id` is `Some`, atomically enforces `max_orgs_per_owner`
+    /// and grants `owner` membership inside the same checked transaction.
+    ///
+    /// Locking the owning `users` row before evaluating `(SELECT COUNT(*) ...) < ?`
+    /// prevents concurrent org creations under `READ COMMITTED` from exceeding
+    /// the per-owner cap.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`OrgOwnerLimitExceeded`] when `owner_user_id` already owns at
+    /// least `max_orgs_per_owner` organizations, or an error for invalid
+    /// identity, duplicate slug/plan, inactive user, or database failure.
+    pub async fn create_org_from_plan_for_owner(
+        &self,
+        slug: &str,
+        name: &str,
+        plan_id: &str,
+        owner_user_id: Option<i64>,
+        max_orgs_per_owner: Option<i64>,
+    ) -> Result<i64> {
         aos_hub_model::domain::iam::validate_org_slug(slug)
             .map_err(|error| anyhow::anyhow!("invalid org slug '{slug}': {error}"))?;
-        let org_id = self.max_id("orgs").await? + 1;
-        let consumer_scope_key = format!("org:{}", uuid::Uuid::new_v4().simple());
+        let incarnation = uuid::Uuid::new_v4();
+        let org_id = portable_relational_id(incarnation);
+        let consumer_scope_key = format!("org:{}", incarnation.simple());
         let now = unix_now();
-        let mut statements = vec![
-            Statement::new(
-                "INSERT INTO orgs
-                 (id, stable_id, slug, name, created_at, updated_at, creation_plan_id)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?5, ?6)",
-                vals![org_id, consumer_scope_key, slug, name, now, plan_id],
-            )
-            .expecting(1),
+
+        let mut statements = Vec::with_capacity(7);
+        if let Some(user_id) = owner_user_id {
+            // Serialize concurrent org creations for the same owner before the
+            // SQL count guard runs under READ COMMITTED.
+            statements.push(CheckedStatement::row_lock(
+                "users",
+                "created_at",
+                "id = ?1 AND deleted_at IS NULL",
+                vals![user_id],
+                1,
+            ));
+            statements.push(
+                Statement::new(
+                    "INSERT INTO orgs
+                     (id, stable_id, slug, name, created_at, updated_at, creation_plan_id)
+                     SELECT ?1, ?2, ?3, ?4, ?5, ?5, ?6
+                     FROM users u
+                     WHERE u.id = ?7 AND u.deleted_at IS NULL
+                       AND (CAST(?8 AS BIGINT) IS NULL OR (
+                         SELECT COUNT(*)
+                         FROM memberships m
+                         JOIN authorization_scopes s ON s.scope_key = m.scope_key
+                         WHERE m.principal_kind = 'user'
+                           AND m.principal_id = ?7
+                           AND m.role = 'owner'
+                           AND s.kind = 'organization'
+                       ) < ?8)",
+                    vals![
+                        org_id,
+                        consumer_scope_key,
+                        slug,
+                        name,
+                        now,
+                        plan_id,
+                        user_id,
+                        max_orgs_per_owner
+                    ],
+                )
+                .expecting(1),
+            );
+        } else {
+            statements.push(
+                Statement::new(
+                    "INSERT INTO orgs
+                     (id, stable_id, slug, name, created_at, updated_at, creation_plan_id)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?5, ?6)",
+                    vals![org_id, consumer_scope_key, slug, name, now, plan_id],
+                )
+                .expecting(1),
+            );
+        }
+        statements.extend([
             Statement::new(
                 "INSERT INTO org_usage (org_id, used_bytes, object_count, updated_at)
                  VALUES (?1, 0, 0, 0)",
@@ -647,8 +718,8 @@ impl Database {
                 vals![consumer_scope_key],
             )
             .unchecked(),
-        ];
-        if let Some(user_id) = founder_user_id {
+        ]);
+        if let Some(user_id) = owner_user_id {
             let incarnation_id = uuid::Uuid::new_v4().simple().to_string();
             statements.push(
                 Statement::new(
@@ -662,7 +733,15 @@ impl Database {
                 .expecting(1),
             );
         }
-        self.backend.checked_batch(&statements).await?;
+
+        if let Err(error) = self.backend.checked_batch(&statements).await {
+            if let (Some(user_id), Some(max_orgs)) = (owner_user_id, max_orgs_per_owner)
+                && self.count_user_owned_orgs(user_id).await? >= max_orgs
+            {
+                return Err(OrgOwnerLimitExceeded { max_orgs }.into());
+            }
+            return Err(error);
+        }
         Ok(org_id)
     }
 
