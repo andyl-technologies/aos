@@ -269,7 +269,7 @@ impl RpcService {
         update: bool,
     ) -> Result<pb::TopologyPlanResponse, RpcError> {
         let claims = self.require_claims(auth)?;
-        let _host = Self::endpoint_host(req.host.clone())?;
+        let host = Self::endpoint_host(req.host.clone())?;
         let port = u16::try_from(req.effective_port)
             .map_err(|_| RpcError::invalid("effectivePort exceeds 65535"))?;
         if port == 0 || !matches!(req.scheme.as_str(), "http" | "https") {
@@ -473,6 +473,14 @@ impl RpcService {
                 "endpoint TLS configuration must match the immutable scheme",
             ));
         }
+        let boundary = self
+            .db
+            .network_policy(&req.network_policy_id)
+            .await
+            .map_err(RpcError::internal)?
+            .ok_or_else(|| RpcError::not_found("network policy"))?;
+        aos_hub_db::db::validate_endpoint_host_for_boundary(&host, &boundary.kind)
+            .map_err(|error| RpcError::invalid(format!("{error:#}")))?;
         let new_boundary = self
             .db
             .network_policy_revision(&req.network_policy_id, revision.boundary_revision)

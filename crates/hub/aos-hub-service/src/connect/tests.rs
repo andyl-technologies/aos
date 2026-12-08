@@ -2,10 +2,10 @@
 
 use std::sync::Arc;
 
-use axum::extract::Request;
-use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
-use axum::response::{IntoResponse, Response};
 use aos_hub_api::CONNECT_PROTOCOL_VERSION_HEADER;
+use axum::extract::Request;
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
+use axum::response::{IntoResponse, Response};
 
 use crate::service::RpcError;
 use crate::web::browse::{self, Rendered};
@@ -16,11 +16,11 @@ use super::browse_routes::{
     browse_page_response, browse_response,
 };
 use super::routing::{
-    attestation_matches_route, attested_access_matches_route, canonical_request_path,
-    configured_control_authority, delivery_audience, is_reserved_control_path,
-    is_route_browse_path, private_control_response, public_browse_delivery_path,
-    registry_document_path, request_endpoint, require_route_access, serve_resolved_delivery,
-    RegistryDocument, DOMAIN_PROBE_PATH,
+    DOMAIN_PROBE_PATH, RegistryDocument, attestation_matches_route, attested_access_matches_route,
+    canonical_request_path, configured_control_authority, delivery_audience,
+    is_reserved_control_path, is_route_browse_path, private_control_response,
+    public_browse_delivery_path, registry_document_path, request_endpoint, require_route_access,
+    serve_resolved_delivery,
 };
 use super::rpc_routes::topology::*;
 use super::transport::{error_response, validate_connect_headers};
@@ -404,8 +404,8 @@ fn attested_access_is_bound_to_exact_route_and_revision() {
     let route = aos_hub_db::db::InboundRouteRecord {
         id: "route-1".into(),
         configuration_generation: 3,
-        configuration_digest:
-            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into(),
+        configuration_digest: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+            .into(),
         base_path: "/cache".into(),
         surface: aos_hub_db::db::SurfaceTarget::BinaryCache(1),
         target_slug: "cache".into(),
@@ -619,6 +619,55 @@ fn capability_classifier_separates_registry_git_nix_and_web() {
         delivery_audience(aos_hub_db::db::SurfaceTarget::BinaryCache(2), "objects/aa"),
         DeliveryAudience::Web
     );
+
+    // Live route classifier and model capability classifier must agree on every path.
+    let cache = aos_hub_db::db::SurfaceTarget::BinaryCache(2);
+    for path in [
+        "nix-cache-info",
+        "query-paths",
+        "nar",
+        "nar/abc.nar.zst",
+        "abc.narinfo",
+        "HEAD",
+        "info",
+        "info/refs",
+        "objects",
+        "objects/aa/bb",
+        "releases",
+        "releases/1.0",
+        "channels",
+        "channels/stable",
+        "images",
+        "images/aos.qcow2",
+        "tuf",
+        "tuf/timestamp.json",
+        "publication-receipts",
+        "publication-receipts/aa.json",
+        "-/packages",
+        "",
+    ] {
+        for (surface, model_surface) in [
+            (
+                registry,
+                aos_hub_model::delivery::DeliverySurfaceKind::Registry,
+            ),
+            (
+                cache,
+                aos_hub_model::delivery::DeliverySurfaceKind::BinaryCache,
+            ),
+        ] {
+            let expected = match aos_hub_model::delivery::classify_capability(model_surface, path) {
+                aos_hub_model::delivery::DeliveryCapability::Git => DeliveryAudience::Git,
+                aos_hub_model::delivery::DeliveryCapability::NixCache => DeliveryAudience::NixCache,
+                aos_hub_model::delivery::DeliveryCapability::Web => DeliveryAudience::Web,
+            };
+            assert_eq!(
+                delivery_audience(surface, path),
+                expected,
+                "live-vs-model drift on {surface:?} {path:?}"
+            );
+        }
+    }
 }
 
 #[test]
@@ -654,8 +703,7 @@ impl ControlHostFixture {
             .await
             .unwrap();
 
-        let (mut service, _) =
-            crate::service::cache_upload_tests::delivery_test_service().await;
+        let (mut service, _) = crate::service::cache_upload_tests::delivery_test_service().await;
         service.db = Arc::new(db);
         service.external_url = CONTROL_ORIGIN.to_string();
 
@@ -996,7 +1044,11 @@ async fn connect_error_response_emits_structured_details_and_retry_after() {
     let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
     assert_eq!(body["code"], "resource_exhausted");
     assert_eq!(body["details"][0]["type"], "aos.hub.v1.ErrorDetail");
-    assert!(body["details"][0]["value"].as_str().is_some_and(|v| !v.is_empty()));
+    assert!(
+        body["details"][0]["value"]
+            .as_str()
+            .is_some_and(|v| !v.is_empty())
+    );
     assert_eq!(body["details"][0]["debug"]["reason"], "RATE_LIMITED");
     assert_eq!(body["details"][0]["debug"]["retryAfterSeconds"], "19");
 
@@ -1168,6 +1220,7 @@ async fn non_public_or_attested_route_on_public_surface_never_emits_public_cache
         surface_path: "nix-cache-info".into(),
         audience: DeliveryAudience::NixCache,
         attested,
+        verified_local_boundary: None,
     };
 
     // Baseline: unattested public route on a public surface emits public Cache-Control.
@@ -1213,4 +1266,514 @@ async fn non_public_or_attested_route_on_public_surface_never_emits_public_cache
         );
         assert_eq!(response.headers()[header::VARY], "Authorization, Cookie");
     }
+}
+
+#[tokio::test]
+async fn hub_redirect_enforces_boundary_https_method_presence_policy_and_preconditions() {
+    use aos_hub_db::db::{
+        CacheObjectPresenceObservation, NewSurfacePlacementSpec, PlacementPolicyRevisionSpec,
+        SetSurfaceObject, SurfaceTarget,
+    };
+    use aos_hub_model::secret_version::BoundSecretVersionResolver;
+    use sha2::{Digest as _, Sha256};
+
+    let (mut service, db) = crate::service::cache_upload_tests::delivery_test_service().await;
+    let secret_ref = "vault://redir/presign/v1";
+    let secret_value = b"AKIAIOSFODNN7EXAMPLE:wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY:us-east-1";
+    let fingerprint = hex::encode(Sha256::digest(secret_value));
+    let resolver =
+        BoundSecretVersionResolver::new_bytes([(secret_ref.to_owned(), secret_value.to_vec())])
+            .unwrap();
+    service = service.with_secret_versions(Arc::new(resolver));
+    let svc = Arc::new(service);
+
+    let org_id = db.create_org("redir", "Redir").await.unwrap();
+    let org = db.org_by_id(org_id).await.unwrap().unwrap();
+    let cache_id = db
+        .create_binary_cache(
+            Some(org_id),
+            "redir-cache",
+            "Redir Cache",
+            "public",
+            40,
+            "zstd",
+            false,
+        )
+        .await
+        .unwrap();
+
+    // Create a primary HTTPS binding (with valid presign credentials) and a
+    // second HTTPS binding without object presence so we can test policy
+    // selection and presence-checked failover.
+    let https_binding = db
+        .create_topology_binding(
+            Some(org_id),
+            "binding:redir-https",
+            &org.stable_id,
+            "redir-https",
+            "s3",
+            None,
+            Some("cache-bucket"),
+            Some("root"),
+            Some("https"),
+            Some("dns"),
+            Some(b"storage.example.test"),
+            Some(443),
+            Some("us-east-1"),
+            Some("private"),
+        )
+        .await
+        .unwrap();
+    let cred = db
+        .set_binding_credential_revision(
+            https_binding,
+            "presign",
+            secret_ref,
+            0,
+            &fingerprint,
+            "test",
+        )
+        .await
+        .unwrap();
+    db.validate_binding_credential_revision(
+        https_binding,
+        "presign",
+        cred.generation,
+        "valid",
+        None,
+        1,
+    )
+    .await
+    .unwrap();
+
+    let empty_binding = db
+        .create_topology_binding(
+            Some(org_id),
+            "binding:redir-empty",
+            &org.stable_id,
+            "redir-empty",
+            "s3",
+            None,
+            Some("cache-bucket"),
+            Some("root"),
+            Some("https"),
+            Some("dns"),
+            Some(b"empty.example.test"),
+            Some(443),
+            Some("us-east-1"),
+            Some("private"),
+        )
+        .await
+        .unwrap();
+    let empty_cred = db
+        .set_binding_credential_revision(
+            empty_binding,
+            "presign",
+            secret_ref,
+            0,
+            &fingerprint,
+            "test",
+        )
+        .await
+        .unwrap();
+    db.validate_binding_credential_revision(
+        empty_binding,
+        "presign",
+        empty_cred.generation,
+        "valid",
+        None,
+        1,
+    )
+    .await
+    .unwrap();
+
+    let https_placement = db
+        .create_surface_placement(&NewSurfacePlacementSpec {
+            surface: SurfaceTarget::BinaryCache(cache_id),
+            name: "https-primary".into(),
+            binding_id: https_binding,
+            prefix: "p1".into(),
+            kind: "complete".into(),
+            desired_state: "active".into(),
+            hash_range: None,
+            desired_read_enabled: true,
+            read_order: 1,
+            requires_conditional_writes: false,
+        })
+        .await
+        .unwrap();
+    db.observe_surface_placement(https_placement.id, "ready", "complete", 1)
+        .await
+        .unwrap();
+
+    let empty_placement = db
+        .create_surface_placement(&NewSurfacePlacementSpec {
+            surface: SurfaceTarget::BinaryCache(cache_id),
+            name: "https-empty".into(),
+            binding_id: empty_binding,
+            prefix: "p2".into(),
+            kind: "complete".into(),
+            desired_state: "active".into(),
+            hash_range: None,
+            desired_read_enabled: true,
+            read_order: 0,
+            requires_conditional_writes: false,
+        })
+        .await
+        .unwrap();
+    db.observe_surface_placement(empty_placement.id, "ready", "complete", 1)
+        .await
+        .unwrap();
+
+    // Inventory the object ONLY on `https_placement` (not `empty_placement`).
+    let key = "nar/0123456789abcdef.nar.zst";
+    let hash = "sha256:abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789";
+    let object = db
+        .create_surface_object(&SetSurfaceObject {
+            surface: SurfaceTarget::BinaryCache(cache_id),
+            object_key: key.into(),
+            content_hash: Some(hash.into()),
+            size: Some(100),
+            object_kind: "immutable".into(),
+            mutable_publication_id: None,
+        })
+        .await
+        .unwrap();
+    db.begin_cache_inventory_topology(cache_id, 2, 0, "redir-inv", 1, 100)
+        .await
+        .unwrap();
+    for (placement, present) in [(&https_placement, true), (&empty_placement, false)] {
+        if present {
+            db.stage_cache_surface_object_identity(
+                cache_id,
+                2,
+                placement.id,
+                "redir-inv",
+                &object.object_key,
+                hash,
+                100,
+            )
+            .await
+            .unwrap();
+            db.stage_cache_object_presence(
+                "redir-inv",
+                &CacheObjectPresenceObservation {
+                    provider_version: None,
+                    cache_id,
+                    object_key: object.object_key.clone(),
+                    placement_id: placement.id,
+                    state: "present".into(),
+                    observed_hash: Some(hash.into()),
+                    observed_size: Some(100),
+                    etag: Some("etag-1".into()),
+                    inventory_generation: 2,
+                    observed_at: 2,
+                },
+            )
+            .await
+            .unwrap();
+        }
+        db.stage_cache_inventory_manifest(
+            cache_id,
+            2,
+            placement.id,
+            "redir-inv",
+            &format!("manifest-{}", placement.id),
+            if present { 1 } else { 0 },
+            3,
+        )
+        .await
+        .unwrap();
+    }
+    db.publish_cache_inventory_topology(cache_id, 2, "redir-inv", "redir-agg", 0, "redir-pub", 4)
+        .await
+        .unwrap();
+
+    // Publish an ordered_failover policy selecting `https-primary` explicitly.
+    let policy = db
+        .create_placement_policy_identity(
+            SurfaceTarget::BinaryCache(cache_id),
+            "policy:redir-https",
+            "redir-https",
+            "tok-redir",
+        )
+        .await
+        .unwrap();
+    let rev = db
+        .begin_placement_policy_revision(
+            &policy.id,
+            &org.stable_id,
+            &PlacementPolicyRevisionSpec {
+                kind: "ordered_failover".into(),
+                local_boundary_id: None,
+                local_boundary_revision: None,
+                allow_remote_fallback: None,
+                hash_rule: None,
+                expected_group_count: 1,
+                expected_member_count: 1,
+                retry_on: vec!["origin_503".into()],
+            },
+            policy.resource_version,
+            "test",
+        )
+        .await
+        .unwrap();
+    let rev = db
+        .add_placement_policy_group(&rev.id, rev.build_version, "g1", 0, "ordered", None, None)
+        .await
+        .unwrap();
+    let rev = db
+        .add_placement_policy_complete_member(
+            &rev.id,
+            rev.build_version,
+            "g1",
+            https_placement.id,
+            0,
+        )
+        .await
+        .unwrap();
+    let published_policy = db
+        .publish_placement_policy_revision(
+            &rev.id,
+            rev.build_version,
+            policy.resource_version,
+            "test",
+        )
+        .await
+        .unwrap();
+
+    let make_redirect = |access_policy_kind: &str,
+                         placement_id: Option<i64>,
+                         policy_rev_id: Option<String>,
+                         path: &str| ResolvedRoute {
+        route: aos_hub_db::db::InboundRouteRecord {
+            id: "route:redir".into(),
+            configuration_generation: 1,
+            configuration_digest: "c".repeat(64),
+            base_path: String::new(),
+            surface: SurfaceTarget::BinaryCache(cache_id),
+            target_slug: "redir-cache".into(),
+            mode: "hub_redirect".into(),
+            access_policy_kind: access_policy_kind.into(),
+            access_boundary_id: None,
+            access_boundary_revision: None,
+            external_provider_kind: None,
+            external_provider_resource_id: None,
+            external_provider_revision: None,
+            placement_id,
+            placement_policy_revision_id: policy_rev_id,
+            serves_git: false,
+            serves_cache: true,
+            serves_web: false,
+            serves_oci: false,
+            ready: true,
+        },
+        surface_path: path.into(),
+        audience: DeliveryAudience::NixCache,
+        attested: false,
+        verified_local_boundary: None,
+    };
+
+    // 1. Boundary confinement: external_provider and unconfined private_network are refused.
+    for policy_kind in ["external_provider", "private_network"] {
+        let resp = serve_resolved_delivery(
+            Arc::clone(&svc),
+            Method::GET,
+            HeaderMap::new(),
+            make_redirect(policy_kind, Some(https_placement.id), None, key),
+            None,
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN, "{policy_kind}");
+        assert!(resp.headers().get(header::LOCATION).is_none());
+    }
+
+    // 2. Presence verification & failover:
+    // 2a. Pinned to `empty_placement` where the active object is absent -> fails closed
+    // with 503 (never signs an unchecked redirect and never fabricates a false 404 for
+    // an authoritatively present surface object).
+    let absent_pinned = serve_resolved_delivery(
+        Arc::clone(&svc),
+        Method::GET,
+        HeaderMap::new(),
+        make_redirect("public", Some(empty_placement.id), None, key),
+        None,
+    )
+    .await;
+    assert_eq!(absent_pinned.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert!(absent_pinned.headers().get(header::LOCATION).is_none());
+
+    // 2b. Default placement order (`empty_placement` order 0, `https_placement` order 1)
+    // skips the absent copy and redirects over HTTPS to the verified present copy.
+    let failover_resp = serve_resolved_delivery(
+        Arc::clone(&svc),
+        Method::GET,
+        HeaderMap::new(),
+        make_redirect("public", None, None, key),
+        None,
+    )
+    .await;
+    assert_eq!(failover_resp.status(), StatusCode::TEMPORARY_REDIRECT);
+    let failover_loc = failover_resp
+        .headers()
+        .get(header::LOCATION)
+        .unwrap()
+        .to_str()
+        .unwrap();
+    assert!(
+        failover_loc.starts_with("https://storage.example.test:443/cache-bucket/root/p1/"),
+        "expected HTTPS redirect to present placement, got {failover_loc}"
+    );
+
+    // 2c. Completely absent object returns 404 instead of signing an unchecked copy.
+    let absent_resp = serve_resolved_delivery(
+        Arc::clone(&svc),
+        Method::GET,
+        HeaderMap::new(),
+        make_redirect(
+            "public",
+            Some(https_placement.id),
+            None,
+            "nar/does-not-exist.nar.zst",
+        ),
+        None,
+    )
+    .await;
+    assert_eq!(absent_resp.status(), StatusCode::NOT_FOUND);
+    assert!(absent_resp.headers().get(header::LOCATION).is_none());
+
+    // 4. Preconditions evaluated BEFORE redirecting:
+    // 4a. Matching If-None-Match -> 304 Not Modified (no redirect).
+    let mut inm_headers = HeaderMap::new();
+    inm_headers.insert(
+        header::IF_NONE_MATCH,
+        HeaderValue::from_str(&format!("\"{hash}\"")).unwrap(),
+    );
+    let not_modified = serve_resolved_delivery(
+        Arc::clone(&svc),
+        Method::GET,
+        inm_headers,
+        make_redirect("public", Some(https_placement.id), None, key),
+        None,
+    )
+    .await;
+    assert_eq!(not_modified.status(), StatusCode::NOT_MODIFIED);
+    assert!(not_modified.headers().get(header::LOCATION).is_none());
+    assert_eq!(
+        not_modified
+            .headers()
+            .get(header::ETAG)
+            .and_then(|v| v.to_str().ok()),
+        Some(format!("\"{hash}\"").as_str())
+    );
+
+    // 4b. Mismatched If-Match -> 412 Precondition Failed (no redirect).
+    let mut im_headers = HeaderMap::new();
+    im_headers.insert(header::IF_MATCH, HeaderValue::from_static("\"other-etag\""));
+    let precond_failed = serve_resolved_delivery(
+        Arc::clone(&svc),
+        Method::GET,
+        im_headers,
+        make_redirect("public", Some(https_placement.id), None, key),
+        None,
+    )
+    .await;
+    assert_eq!(precond_failed.status(), StatusCode::PRECONDITION_FAILED);
+    assert!(precond_failed.headers().get(header::LOCATION).is_none());
+
+    // 4c. Unsatisfiable Range -> 416 Range Not Satisfiable (no redirect).
+    let mut range_headers = HeaderMap::new();
+    range_headers.insert(header::RANGE, HeaderValue::from_static("bytes=500-600"));
+    let unsatisfiable = serve_resolved_delivery(
+        Arc::clone(&svc),
+        Method::GET,
+        range_headers.clone(),
+        make_redirect("public", Some(https_placement.id), None, key),
+        None,
+    )
+    .await;
+    assert_eq!(unsatisfiable.status(), StatusCode::RANGE_NOT_SATISFIABLE);
+    assert!(unsatisfiable.headers().get(header::LOCATION).is_none());
+    assert_eq!(
+        unsatisfiable.headers()[header::CONTENT_RANGE],
+        "bytes */100"
+    );
+
+    // 4d. Unsatisfiable Range with non-matching If-Range ignores Range and redirects.
+    range_headers.insert(header::IF_RANGE, HeaderValue::from_static("\"stale-etag\""));
+    let ignored_range = serve_resolved_delivery(
+        Arc::clone(&svc),
+        Method::GET,
+        range_headers,
+        make_redirect("public", Some(https_placement.id), None, key),
+        None,
+    )
+    .await;
+    assert_eq!(ignored_range.status(), StatusCode::TEMPORARY_REDIRECT);
+
+    // 5. Method scoping (HEAD vs GET) AND placement-policy selection:
+    let get_resp = serve_resolved_delivery(
+        Arc::clone(&svc),
+        Method::GET,
+        HeaderMap::new(),
+        make_redirect("public", None, Some(published_policy.id.clone()), key),
+        None,
+    )
+    .await;
+    assert_eq!(get_resp.status(), StatusCode::TEMPORARY_REDIRECT);
+    let get_location = get_resp.headers()[header::LOCATION]
+        .to_str()
+        .unwrap()
+        .to_owned();
+    assert!(get_location.starts_with("https://storage.example.test:443/"));
+    assert_eq!(
+        get_resp.headers()[header::CACHE_CONTROL],
+        "private, no-store"
+    );
+    assert_eq!(get_resp.headers()[header::REFERRER_POLICY], "no-referrer");
+
+    let head_resp = serve_resolved_delivery(
+        Arc::clone(&svc),
+        Method::HEAD,
+        HeaderMap::new(),
+        make_redirect("public", None, Some(published_policy.id), key),
+        None,
+    )
+    .await;
+    assert_eq!(head_resp.status(), StatusCode::TEMPORARY_REDIRECT);
+    let head_location = head_resp.headers()[header::LOCATION]
+        .to_str()
+        .unwrap()
+        .to_owned();
+    assert!(head_location.starts_with("https://storage.example.test:443/"));
+
+    // Extract X-Amz-Date from the HEAD URL and verify the signature matches
+    // SigV4 HEAD (not GET!).
+    let head_parsed = url::Url::parse(&head_location).unwrap();
+    let amz_date = head_parsed
+        .query_pairs()
+        .find(|(k, _)| k == "X-Amz-Date")
+        .map(|(_, v)| v.into_owned())
+        .unwrap();
+    let params = crate::sigv4::PresignParams {
+        access_key: "AKIAIOSFODNN7EXAMPLE",
+        secret_key: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+        region: "us-east-1",
+        service: "s3",
+        scheme: "https",
+        host: "storage.example.test:443",
+        path: &format!("/cache-bucket/root/p1/{key}"),
+        expires_secs: 300,
+        amz_date: &amz_date,
+    };
+    let expected_head = crate::sigv4::presign_head_url(&params).unwrap();
+    let expected_get = crate::sigv4::presign_get_url(&params).unwrap();
+    assert_eq!(
+        head_location, expected_head,
+        "HEAD redirect must sign a HEAD SigV4 URL"
+    );
+    assert_ne!(
+        head_location, expected_get,
+        "HEAD redirect must never sign a GET SigV4 URL"
+    );
 }

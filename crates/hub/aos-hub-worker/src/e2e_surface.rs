@@ -386,8 +386,60 @@ pub(crate) async fn configure_hub_route(
         }
     };
 
+    const LOCAL_E2E_BOUNDARY_ID: &str = "boundary:worker-e2e-local";
+    if db.network_policy(LOCAL_E2E_BOUNDARY_ID).await?.is_none() {
+        db.create_network_policy(
+            LOCAL_E2E_BOUNDARY_ID,
+            "instance",
+            None,
+            "worker-e2e-local",
+            &aos_hub_db::db::NetworkPolicyIdentitySpec::SourceAllowlist {
+                logical_id: "worker-e2e-local".to_string(),
+            },
+            &aos_hub_db::db::NetworkPolicyRevisionSpec {
+                protected_transport_required: false,
+                trusted_ingress_kind: "none".to_string(),
+                trusted_ingress_configuration: "{}".to_string(),
+                source_allowlist_cidrs: Some(r#"["127.0.0.1/32","::1/128"]"#.to_string()),
+                probe_location_configuration: "probe:worker-e2e-local".to_string(),
+            },
+            "workerd-e2e",
+            "worker-e2e-local-boundary",
+        )
+        .await?;
+        db.reconcile_network_policy_revision(
+            LOCAL_E2E_BOUNDARY_ID,
+            1,
+            "verified",
+            false,
+            "none",
+            None,
+            1,
+        )
+        .await?;
+        let default_cas = aos_hub_db::db::NetworkPolicyDefaultCas {
+            boundary_resource_version: 1,
+            previous_revision: None,
+            previous_resource_version: None,
+        };
+        db.activate_network_policy_revision(
+            LOCAL_E2E_BOUNDARY_ID,
+            1,
+            "overlap",
+            Some(&default_cas),
+            2,
+            "system",
+            None,
+            "workerd-e2e",
+            None,
+            &[],
+            &[],
+            &[],
+        )
+        .await?;
+    }
     let boundary = GrantResource::NetworkPolicy {
-        id: PUBLIC_BOUNDARY_ID,
+        id: LOCAL_E2E_BOUNDARY_ID,
     };
     if !db
         .list_consumer_scope_grants(boundary)
@@ -412,7 +464,7 @@ pub(crate) async fn configure_hub_route(
             "http",
             &EndpointHostInput::Ipv4([127, 0, 0, 1]),
             MAIN_HTTP_PORT,
-            PUBLIC_BOUNDARY_ID,
+            LOCAL_E2E_BOUNDARY_ID,
             &EndpointRevisionSpec {
                 boundary_revision: 1,
                 ingress_kind: "hub".to_string(),
@@ -554,7 +606,50 @@ pub(crate) async fn configure_oci_route(
     } else {
         format!("worker-e2e-oci-{registry_id}")
     };
-    let boundary_id = PUBLIC_BOUNDARY_ID;
+    let boundary_id = "boundary:worker-e2e-local";
+    if db.network_policy(boundary_id).await?.is_none() {
+        db.create_network_policy(
+            boundary_id,
+            "instance",
+            None,
+            "worker-e2e-local",
+            &aos_hub_db::db::NetworkPolicyIdentitySpec::SourceAllowlist {
+                logical_id: "worker-e2e-local".to_string(),
+            },
+            &aos_hub_db::db::NetworkPolicyRevisionSpec {
+                protected_transport_required: false,
+                trusted_ingress_kind: "none".to_string(),
+                trusted_ingress_configuration: "{}".to_string(),
+                source_allowlist_cidrs: Some(r#"["127.0.0.1/32","::1/128"]"#.to_string()),
+                probe_location_configuration: "probe:worker-e2e-local".to_string(),
+            },
+            "workerd-e2e",
+            "worker-e2e-local-boundary",
+        )
+        .await?;
+        db.reconcile_network_policy_revision(boundary_id, 1, "verified", false, "none", None, 1)
+            .await?;
+        let default_cas = aos_hub_db::db::NetworkPolicyDefaultCas {
+            boundary_resource_version: 1,
+            previous_revision: None,
+            previous_resource_version: None,
+        };
+        db.activate_network_policy_revision(
+            boundary_id,
+            1,
+            "overlap",
+            Some(&default_cas),
+            2,
+            "system",
+            None,
+            "workerd-e2e",
+            None,
+            &[],
+            &[],
+            &[],
+        )
+        .await?;
+    }
 
     let boundary = GrantResource::NetworkPolicy { id: boundary_id };
     if !db
@@ -758,8 +853,12 @@ impl DoE2eSurface {
         let Some(row) = cursor.raw().next().transpose()? else {
             return Ok(None);
         };
-        let [SqlStorageValue::Integer(byte_size), SqlStorageValue::String(content_hash), SqlStorageValue::String(strong_etag), SqlStorageValue::String(provider_version)] =
-            row.as_slice()
+        let [
+            SqlStorageValue::Integer(byte_size),
+            SqlStorageValue::String(content_hash),
+            SqlStorageValue::String(strong_etag),
+            SqlStorageValue::String(provider_version),
+        ] = row.as_slice()
         else {
             anyhow::bail!("test object metadata row had an invalid shape");
         };
@@ -886,8 +985,12 @@ impl SurfaceFetch for DoE2eSurface {
         let mut evidence = std::collections::BTreeMap::new();
         for row in cursor.raw() {
             let row = row?;
-            let [SqlStorageValue::String(object_key), SqlStorageValue::Integer(byte_size), SqlStorageValue::String(strong_etag), SqlStorageValue::String(provider_version)] =
-                row.as_slice()
+            let [
+                SqlStorageValue::String(object_key),
+                SqlStorageValue::Integer(byte_size),
+                SqlStorageValue::String(strong_etag),
+                SqlStorageValue::String(provider_version),
+            ] = row.as_slice()
             else {
                 anyhow::bail!("test object listing row had an invalid shape");
             };
@@ -929,8 +1032,11 @@ impl SurfaceFetch for DoE2eSurface {
         let Some(row) = cursor.raw().next().transpose()? else {
             return Ok(None);
         };
-        let [SqlStorageValue::Integer(size), SqlStorageValue::String(etag), SqlStorageValue::String(version)] =
-            row.as_slice()
+        let [
+            SqlStorageValue::Integer(size),
+            SqlStorageValue::String(etag),
+            SqlStorageValue::String(version),
+        ] = row.as_slice()
         else {
             anyhow::bail!("test inventory metadata row had an invalid shape");
         };
@@ -1156,8 +1262,11 @@ impl SurfaceWrite for DoE2eSurface {
         let Some(row) = cursor.raw().next().transpose()? else {
             return Ok(SurfaceDeleteOutcome::NotFound);
         };
-        let [SqlStorageValue::String(content_hash), SqlStorageValue::Integer(size), SqlStorageValue::String(provider_version)] =
-            row.as_slice()
+        let [
+            SqlStorageValue::String(content_hash),
+            SqlStorageValue::Integer(size),
+            SqlStorageValue::String(provider_version),
+        ] = row.as_slice()
         else {
             anyhow::bail!("test object identity row had an invalid shape");
         };
@@ -1274,8 +1383,11 @@ impl SurfaceWrite for DoE2eSurface {
         }
         anyhow::ensure!(rows.len() == parts.len(), "multipart part count changed");
         for (row, expected) in rows.into_iter().zip(parts) {
-            let [SqlStorageValue::Integer(part_number), body_value, SqlStorageValue::String(etag)] =
-                row.as_slice()
+            let [
+                SqlStorageValue::Integer(part_number),
+                body_value,
+                SqlStorageValue::String(etag),
+            ] = row.as_slice()
             else {
                 anyhow::bail!("test multipart row had an invalid shape");
             };

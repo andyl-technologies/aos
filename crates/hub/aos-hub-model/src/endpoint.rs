@@ -149,10 +149,17 @@ impl EndpointOrigin {
     ///
     /// Returns [`EndpointOriginError`] for unsupported schemes, URL aliases,
     /// userinfo, non-root paths, queries/fragments, invalid IDNA/IP literals,
-    /// IPv6 zones/mapped addresses, or a missing effective port.
+    /// IPv6 zones/mapped addresses, leading-zero or zero ports, or a missing
+    /// effective port.
     pub fn parse(value: &str) -> Result<Self, EndpointOriginError> {
-        let url = Url::parse(value).map_err(|error| EndpointOriginError::InvalidUrl {
-            detail: error.to_string(),
+        let url = Url::parse(value).map_err(|error| {
+            if has_leading_zero_port(value) {
+                EndpointOriginError::InvalidPort
+            } else {
+                EndpointOriginError::InvalidUrl {
+                    detail: error.to_string(),
+                }
+            }
         })?;
         Self::from_url(value, &url)
     }
@@ -186,8 +193,14 @@ impl EndpointOrigin {
         authority: &str,
     ) -> Result<Self, EndpointOriginError> {
         let value = format!("{}://{authority}/", scheme.as_str());
-        let url = Url::parse(&value).map_err(|error| EndpointOriginError::InvalidAuthority {
-            detail: error.to_string(),
+        let url = Url::parse(&value).map_err(|error| {
+            if has_leading_zero_port(&value) {
+                EndpointOriginError::InvalidPort
+            } else {
+                EndpointOriginError::InvalidAuthority {
+                    detail: error.to_string(),
+                }
+            }
         })?;
         Self::from_url(&value, &url)
     }
@@ -278,6 +291,11 @@ impl EndpointOrigin {
         }
         if authority_contains_zone_id(original) {
             return Err(EndpointOriginError::Ipv6ZoneId);
+        }
+        // Inspect the raw authority port before url::Url normalization strips
+        // leading zeros (e.g. `:0443` -> default 443, `:080` -> 80, `:00` -> 0).
+        if has_leading_zero_port(original) {
+            return Err(EndpointOriginError::InvalidPort);
         }
         let host = match url.host().ok_or(EndpointOriginError::MissingHost)? {
             Host::Domain(name) => DeliveryHost::Dns(normalize_dns_name(name)?),
@@ -413,6 +431,28 @@ fn authority_contains_zone_id(value: &str) -> bool {
         .is_some_and(|(host, _after)| host.contains('%'))
 }
 
+fn has_leading_zero_port(value: &str) -> bool {
+    let trimmed = value.trim();
+    let Some((_, rest)) = trimmed.split_once("://") else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let hostport = authority.rsplit_once('@').map_or(authority, |(_, hp)| hp);
+    let port = if let Some(bracketed) = hostport.strip_prefix('[') {
+        bracketed
+            .split_once(']')
+            .and_then(|(_, after)| after.strip_prefix(':'))
+    } else {
+        hostport.rsplit_once(':').map(|(_, port)| port)
+    };
+    port.is_some_and(|port| {
+        let digits = port.trim();
+        !digits.is_empty()
+            && digits.bytes().all(|byte| byte.is_ascii_digit())
+            && digits.starts_with('0')
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -453,49 +493,61 @@ mod tests {
     #[test]
     fn request_validation_requires_exact_scheme_authority_port_and_sni() {
         let endpoint = EndpointOrigin::parse("https://example.com:8443").unwrap();
-        assert!(endpoint
-            .validate_request(
-                DeliveryScheme::Https,
-                "EXAMPLE.com:8443",
-                Some(TlsEndpointIdentity::DnsSni("example.com")),
-            )
-            .is_ok());
-        assert!(endpoint
-            .validate_request(DeliveryScheme::Http, "example.com:8443", None)
-            .is_err());
-        assert!(endpoint
-            .validate_request(DeliveryScheme::Https, "example.com", None)
-            .is_err());
-        assert!(endpoint
-            .validate_request(DeliveryScheme::Https, "example.com:8443", None)
-            .is_err());
-        assert!(endpoint
-            .validate_request(
-                DeliveryScheme::Https,
-                "example.com:8443",
-                Some(TlsEndpointIdentity::DnsSni("other.example")),
-            )
-            .is_err());
+        assert!(
+            endpoint
+                .validate_request(
+                    DeliveryScheme::Https,
+                    "EXAMPLE.com:8443",
+                    Some(TlsEndpointIdentity::DnsSni("example.com")),
+                )
+                .is_ok()
+        );
+        assert!(
+            endpoint
+                .validate_request(DeliveryScheme::Http, "example.com:8443", None)
+                .is_err()
+        );
+        assert!(
+            endpoint
+                .validate_request(DeliveryScheme::Https, "example.com", None)
+                .is_err()
+        );
+        assert!(
+            endpoint
+                .validate_request(DeliveryScheme::Https, "example.com:8443", None)
+                .is_err()
+        );
+        assert!(
+            endpoint
+                .validate_request(
+                    DeliveryScheme::Https,
+                    "example.com:8443",
+                    Some(TlsEndpointIdentity::DnsSni("other.example")),
+                )
+                .is_err()
+        );
 
         let ip = EndpointOrigin::parse("https://192.0.2.10:8443").unwrap();
-        assert!(ip
-            .validate_request(
+        assert!(
+            ip.validate_request(
                 DeliveryScheme::Https,
                 "192.0.2.10:8443",
                 Some(TlsEndpointIdentity::IpSubjectAltName(IpAddr::V4(
                     Ipv4Addr::new(192, 0, 2, 10),
                 ))),
             )
-            .is_ok());
-        assert!(ip
-            .validate_request(
+            .is_ok()
+        );
+        assert!(
+            ip.validate_request(
                 DeliveryScheme::Https,
                 "192.0.2.10:8443",
                 Some(TlsEndpointIdentity::IpSubjectAltName(IpAddr::V4(
                     Ipv4Addr::new(192, 0, 2, 11),
                 ))),
             )
-            .is_err());
+            .is_err()
+        );
     }
 
     #[test]
@@ -541,5 +593,61 @@ mod tests {
             let endpoint = EndpointOrigin::parse(origin).unwrap();
             assert_eq!(hex::encode(endpoint.identity_digest(&boundary)), expected);
         }
+    }
+
+    #[test]
+    fn rejects_leading_zero_ports_before_url_normalization() {
+        for origin in [
+            "https://example.com:0443",
+            "https://example.com:0443/",
+            "http://example.com:080",
+            "http://example.com:00",
+            "https://example.com:0",
+            "https://example.com:08443",
+            "https://example.com:0000443",
+            "https://example.com:099999",
+            "https://192.0.2.10:0443",
+            "https://[2001:db8::1]:0443",
+            "http://[2001:db8::1]:0080",
+        ] {
+            assert_eq!(
+                EndpointOrigin::parse(origin),
+                Err(EndpointOriginError::InvalidPort),
+                "expected InvalidPort for {origin}"
+            );
+        }
+
+        for (scheme, authority) in [
+            (DeliveryScheme::Https, "example.com:0443"),
+            (DeliveryScheme::Http, "example.com:080"),
+            (DeliveryScheme::Https, "example.com:00"),
+            (DeliveryScheme::Https, "[2001:db8::1]:0443"),
+        ] {
+            assert_eq!(
+                EndpointOrigin::parse_authority(scheme, authority),
+                Err(EndpointOriginError::InvalidPort),
+                "expected InvalidPort for authority {authority}"
+            );
+        }
+
+        // Canonical non-leading-zero ports continue to parse normally.
+        assert_eq!(
+            EndpointOrigin::parse("https://example.com:443")
+                .unwrap()
+                .port(),
+            443
+        );
+        assert_eq!(
+            EndpointOrigin::parse("http://example.com:8080")
+                .unwrap()
+                .port(),
+            8080
+        );
+        assert_eq!(
+            EndpointOrigin::parse("https://[2001:db8::1]:8443")
+                .unwrap()
+                .port(),
+            8443
+        );
     }
 }

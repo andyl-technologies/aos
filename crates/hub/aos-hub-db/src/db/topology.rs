@@ -633,6 +633,16 @@ fn validate_route_spec(spec: &RouteSpec) -> Result<String> {
     if spec.serves_oci && (!base_path.is_empty() || spec.mode != "hub_proxy") {
         bail!("an OCI route must use the root path and hub-proxy delivery");
     }
+    if spec.mode == "hub_redirect"
+        && matches!(
+            spec.access_policy_kind.as_str(),
+            "external_provider" | "private_network"
+        )
+    {
+        bail!(
+            "hub-redirect mode cannot enforce external-provider or unconfined private-network boundaries"
+        );
+    }
     let policy: serde_json::Value = serde_json::from_str(&spec.access_policy_json)
         .context("route access policy is not valid JSON")?;
     if !policy.is_object() {
@@ -5442,6 +5452,26 @@ pub(super) mod tests {
         assert!(validate_route_spec(&spec).is_err());
         spec.mode = "hub_proxy".to_string();
         assert_eq!(validate_route_spec(&spec).unwrap(), "");
+
+        // hub_redirect rejects external_provider and unconfined private_network policies.
+        let mut redirect = spec.clone();
+        redirect.serves_oci = false;
+        redirect.serves_cache = true;
+        redirect.mode = "hub_redirect".to_string();
+        assert!(validate_route_spec(&redirect).is_ok());
+
+        let mut external_redirect = redirect.clone();
+        external_redirect.access_policy_kind = "external_provider".to_string();
+        external_redirect.external_provider_kind = Some("cloudflare".to_string());
+        external_redirect.external_provider_resource_id = Some("app-1".to_string());
+        external_redirect.external_provider_revision = Some("rev-1".to_string());
+        assert!(validate_route_spec(&external_redirect).is_err());
+
+        let mut private_redirect = redirect;
+        private_redirect.access_policy_kind = "private_network".to_string();
+        private_redirect.access_boundary_id = Some("boundary:corp".to_string());
+        private_redirect.access_boundary_revision = Some(1);
+        assert!(validate_route_spec(&private_redirect).is_err());
     }
 
     #[tokio::test]
@@ -5523,7 +5553,7 @@ pub(super) mod tests {
             &registry.owner_scope_key,
             registry.org_id,
             "https",
-            &crate::db::EndpointHostInput::Ipv4([192, 0, 2, 9]),
+            &crate::db::EndpointHostInput::Ipv4([93, 184, 216, 9]),
             443,
             "instance:public",
             &endpoint_spec,
@@ -5536,7 +5566,7 @@ pub(super) mod tests {
         let secondary_reservation_digest = [8_u8; 32];
         let mut secondary_spec = primary_spec.clone();
         secondary_spec.endpoint_id = "endpoint:oci-secondary".to_string();
-        let secondary_url = "https://192.0.2.9";
+        let secondary_url = "https://93.184.216.9";
         assert!(
             db.create_route(
                 "route:oci-secondary",

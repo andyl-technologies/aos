@@ -25,9 +25,9 @@ use aos_hub_native::db::{
     ReleaseRow, ReleaseSnapshotArtifact, RouteSpec, SurfaceTarget, TokenAuth,
 };
 use aos_hub_native::domain::{Permission, Principal};
-use aos_hub_native::server::{router, AppState};
+use aos_hub_native::server::{AppState, router};
 use axum::body::Body;
-use axum::http::{header, Request, StatusCode};
+use axum::http::{Request, StatusCode, header};
 use sha2::{Digest as _, Sha256};
 use tower::ServiceExt;
 
@@ -818,12 +818,16 @@ async fn topology_placement_mutations_enforce_tenancy_cas_and_plan_apply() {
     assert_eq!(created["spec"]["kind"], "complete");
     assert_eq!(created["spec"]["desiredState"], "active");
     assert_eq!(created["spec"]["desiredReadEnabled"], true);
-    assert!(!created["status"]["effectiveReadEnabled"]
-        .as_bool()
-        .unwrap_or(false));
-    assert!(!created["status"]["effectiveWriteEnabled"]
-        .as_bool()
-        .unwrap_or(false));
+    assert!(
+        !created["status"]["effectiveReadEnabled"]
+            .as_bool()
+            .unwrap_or(false)
+    );
+    assert!(
+        !created["status"]["effectiveWriteEnabled"]
+            .as_bool()
+            .unwrap_or(false)
+    );
     assert_eq!(created["observation"]["state"], "provisioning");
     assert_eq!(created["observation"]["completeness"], "unknown");
     assert!(created.get("id").is_none());
@@ -1208,7 +1212,7 @@ async fn topology_placement_mutations_enforce_tenancy_cas_and_plan_apply() {
         &owner_scope,
         Some(org),
         "http",
-        &EndpointHostInput::Ipv4([192, 0, 2, 44]),
+        &EndpointHostInput::Ipv4([93, 184, 216, 44]),
         8420,
         "instance:public",
         &EndpointRevisionSpec {
@@ -1285,10 +1289,11 @@ async fn topology_placement_mutations_enforce_tenancy_cas_and_plan_apply() {
         "route-pinned drain: {resp}"
     );
     assert_eq!(resp["message"], "placement is pinned by a direct route");
-    assert!(db
-        .delete_route(&route.id, route.resource_version, "user", None, "test")
-        .await
-        .unwrap());
+    assert!(
+        db.delete_route(&route.id, route.resource_version, "user", None, "test")
+            .await
+            .unwrap()
+    );
 
     let drain = |expected: &str| {
         serde_json::json!({
@@ -1362,11 +1367,13 @@ async fn topology_placement_mutations_enforce_tenancy_cas_and_plan_apply() {
     )
     .await;
     assert_eq!(status, StatusCode::OK, "delete plan: {resp}");
-    assert!(resp["plan"]["effects"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .any(|effect| effect.as_str() == Some("leave backing storage objects unchanged")));
+    assert!(
+        resp["plan"]["effects"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|effect| effect.as_str() == Some("leave backing storage objects unchanged"))
+    );
 
     let delete_plan_id = resp["plan"]["planId"].as_str().unwrap();
     let delete_confirmation = resp["plan"]["confirmationHash"].as_str().unwrap();
@@ -1936,10 +1943,12 @@ async fn documentation_api_preserves_private_registry_bearer_authorization() {
                 response.headers()[header::CACHE_CONTROL],
                 "private, no-store"
             );
-            assert!(response.headers()[header::VARY]
-                .to_str()
-                .unwrap()
-                .contains("Authorization"));
+            assert!(
+                response.headers()[header::VARY]
+                    .to_str()
+                    .unwrap()
+                    .contains("Authorization")
+            );
         }
         let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
             .await

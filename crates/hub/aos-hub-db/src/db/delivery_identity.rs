@@ -1178,6 +1178,49 @@ pub fn validate_endpoint_revision_spec(spec: &EndpointRevisionSpec) -> Result<()
     Ok(())
 }
 
+/// Validates an endpoint host against the network-policy realm it binds to.
+///
+/// IPv4-mapped IPv6 aliases are always rejected regardless of boundary kind.
+/// When the endpoint is in the public realm (`boundary_kind == "public"`),
+/// literal IPv4 and IPv6 addresses must be globally routable (rejecting
+/// private, loopback, link-local, unspecified, multicast, unique-local,
+/// documentation, and other non-global ranges). Endpoints bound to an
+/// admitted private network boundary may use private or local IP literals.
+///
+/// # Errors
+///
+/// Returns an error when an IPv6 literal is IPv4-mapped or when a public-realm
+/// endpoint specifies a non-global IPv4 or IPv6 address.
+pub fn validate_endpoint_host_for_boundary(
+    host: &EndpointHostInput,
+    boundary_kind: &str,
+) -> Result<()> {
+    match host {
+        EndpointHostInput::Domain(_) => Ok(()),
+        EndpointHostInput::Ipv4(octets) => {
+            let address = Ipv4Addr::from(*octets);
+            if boundary_kind == "public"
+                && !aos_hub_model::url_guard::is_global_ip(IpAddr::V4(address))
+            {
+                bail!("public endpoint rejects non-global IPv4 address {address}");
+            }
+            Ok(())
+        }
+        EndpointHostInput::Ipv6(octets) => {
+            let address = Ipv6Addr::from(*octets);
+            if address.to_ipv4_mapped().is_some() {
+                bail!("endpoint rejects IPv4-mapped IPv6 aliases");
+            }
+            if boundary_kind == "public"
+                && !aos_hub_model::url_guard::is_global_ip(IpAddr::V6(address))
+            {
+                bail!("public endpoint rejects non-global IPv6 address {address}");
+            }
+            Ok(())
+        }
+    }
+}
+
 impl Database {
     /// Resolves the one HTTPS/443 terminator identity pinned for a domain.
     ///
@@ -4178,12 +4221,13 @@ impl Database {
                 )
             }
         };
-        let origin =
-            EndpointOrigin::parse(&format!("{scheme}://{rendered_host}:{effective_port}"))?;
         let boundary = self
             .network_policy(network_policy_id)
             .await?
             .context("endpoint boundary does not exist")?;
+        validate_endpoint_host_for_boundary(host, &boundary.kind)?;
+        let origin =
+            EndpointOrigin::parse(&format!("{scheme}://{rendered_host}:{effective_port}"))?;
         let fingerprint: [u8; 32] = hex::decode(&boundary.identity_fingerprint)
             .context("decoding boundary identity fingerprint")?
             .try_into()
@@ -5916,7 +5960,7 @@ mod tests {
                 "instance",
                 None,
                 "https",
-                &EndpointHostInput::Ipv4([192, 0, 2, 77]),
+                &EndpointHostInput::Ipv4([93, 184, 216, 77]),
                 443,
                 boundary_id,
                 &endpoint_spec,
@@ -6103,5 +6147,217 @@ mod tests {
             .unwrap();
         let done = db.topology_pin_resolution_jobs(op_id).await.unwrap();
         assert_eq!(done[0].state, "succeeded");
+    }
+
+    #[tokio::test]
+    async fn public_endpoints_reject_non_global_ip_literals_while_private_boundaries_admit_them() {
+        let db = Database::open_in_memory().await.unwrap();
+        let tls_spec = EndpointRevisionSpec {
+            boundary_revision: 1,
+            ingress_kind: "hub".to_owned(),
+            listener_configuration: "listener:ip-guard".to_owned(),
+            tls_configuration: "{\"provider\":\"external\",\"certificate_ref\":\"secret:test\",\"require_client_certificate\":false}".to_owned(),
+            probe_configuration: "{\"provider\":\"native_file\",\"signerSecretRef\":\"test-probe-key\",\"publicKey\":\"11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo\"}".to_owned(),
+        };
+
+        let non_global_public_hosts: Vec<(&str, EndpointHostInput)> = vec![
+            ("loopback-v4", EndpointHostInput::Ipv4([127, 0, 0, 1])),
+            ("rfc1918-10", EndpointHostInput::Ipv4([10, 0, 0, 1])),
+            ("rfc1918-172", EndpointHostInput::Ipv4([172, 16, 0, 1])),
+            ("rfc1918-192", EndpointHostInput::Ipv4([192, 168, 1, 1])),
+            (
+                "link-local-v4",
+                EndpointHostInput::Ipv4([169, 254, 169, 254]),
+            ),
+            ("unspecified-v4", EndpointHostInput::Ipv4([0, 0, 0, 0])),
+            ("multicast-v4", EndpointHostInput::Ipv4([224, 0, 0, 1])),
+            (
+                "loopback-v6",
+                EndpointHostInput::Ipv6(Ipv6Addr::LOCALHOST.octets()),
+            ),
+            (
+                "unspecified-v6",
+                EndpointHostInput::Ipv6(Ipv6Addr::UNSPECIFIED.octets()),
+            ),
+            (
+                "ula-v6",
+                EndpointHostInput::Ipv6("fd00::1".parse::<Ipv6Addr>().unwrap().octets()),
+            ),
+            (
+                "link-local-v6",
+                EndpointHostInput::Ipv6("fe80::1".parse::<Ipv6Addr>().unwrap().octets()),
+            ),
+            (
+                "multicast-v6",
+                EndpointHostInput::Ipv6("ff02::1".parse::<Ipv6Addr>().unwrap().octets()),
+            ),
+            (
+                "ipv4-mapped-public-v6",
+                EndpointHostInput::Ipv6(
+                    "::ffff:93.184.216.34".parse::<Ipv6Addr>().unwrap().octets(),
+                ),
+            ),
+            (
+                "ipv4-mapped-private-v6",
+                EndpointHostInput::Ipv6("::ffff:10.0.0.1".parse::<Ipv6Addr>().unwrap().octets()),
+            ),
+        ];
+
+        for (label, host) in &non_global_public_hosts {
+            let err = db
+                .create_endpoint(
+                    &format!("endpoint:pub-reject-{label}"),
+                    "instance",
+                    None,
+                    "https",
+                    host,
+                    443,
+                    "instance:public",
+                    &tls_spec,
+                    None,
+                    "test",
+                    &format!("req:pub-reject-{label}"),
+                )
+                .await
+                .expect_err(&format!(
+                    "public endpoint must reject non-global host {label}"
+                ));
+            let msg = format!("{err:#}");
+            assert!(
+                msg.contains("non-global") || msg.contains("IPv4-mapped"),
+                "unexpected error for {label}: {msg}"
+            );
+        }
+
+        // Globally routable IPv4 and IPv6 literals are accepted on the public boundary.
+        db.create_endpoint(
+            "endpoint:pub-global-v4",
+            "instance",
+            None,
+            "https",
+            &EndpointHostInput::Ipv4([93, 184, 216, 34]),
+            443,
+            "instance:public",
+            &tls_spec,
+            None,
+            "test",
+            "req:pub-global-v4",
+        )
+        .await
+        .unwrap();
+        db.create_endpoint(
+            "endpoint:pub-global-v6",
+            "instance",
+            None,
+            "https",
+            &EndpointHostInput::Ipv6("2606:4700:4700::1111".parse::<Ipv6Addr>().unwrap().octets()),
+            443,
+            "instance:public",
+            &tls_spec,
+            None,
+            "test",
+            "req:pub-global-v6",
+        )
+        .await
+        .unwrap();
+
+        // Legitimate private-network endpoints accept private/loopback IPv4 & IPv6 literals,
+        // while still rejecting IPv4-mapped IPv6 aliases.
+        db.create_network_policy(
+            "boundary:private-corp",
+            "instance",
+            None,
+            "corp-vpc",
+            &NetworkPolicyIdentitySpec::Vpc {
+                provider: "aws".to_owned(),
+                account_or_tenant: "acct-1".to_owned(),
+                resource_id: "vpc-123".to_owned(),
+            },
+            &revision_spec(),
+            "test",
+            "req:boundary-private-corp",
+        )
+        .await
+        .unwrap();
+        db.reconcile_network_policy_revision(
+            "boundary:private-corp",
+            1,
+            "verified",
+            true,
+            "none",
+            None,
+            1,
+        )
+        .await
+        .unwrap();
+        let default_cas = NetworkPolicyDefaultCas {
+            boundary_resource_version: 1,
+            previous_revision: None,
+            previous_resource_version: None,
+        };
+        db.activate_network_policy_revision(
+            "boundary:private-corp",
+            1,
+            "overlap",
+            Some(&default_cas),
+            2,
+            "system",
+            None,
+            "test",
+            None,
+            &[],
+            &[],
+            &[],
+        )
+        .await
+        .unwrap();
+
+        db.create_endpoint(
+            "endpoint:priv-v4",
+            "instance",
+            None,
+            "https",
+            &EndpointHostInput::Ipv4([10, 42, 0, 5]),
+            8443,
+            "boundary:private-corp",
+            &tls_spec,
+            None,
+            "test",
+            "req:priv-v4",
+        )
+        .await
+        .unwrap();
+        db.create_endpoint(
+            "endpoint:priv-v6",
+            "instance",
+            None,
+            "https",
+            &EndpointHostInput::Ipv6("fd00:abcd::1".parse::<Ipv6Addr>().unwrap().octets()),
+            8443,
+            "boundary:private-corp",
+            &tls_spec,
+            None,
+            "test",
+            "req:priv-v6",
+        )
+        .await
+        .unwrap();
+        assert!(
+            db.create_endpoint(
+                "endpoint:priv-mapped-v6",
+                "instance",
+                None,
+                "https",
+                &EndpointHostInput::Ipv6("::ffff:10.42.0.5".parse::<Ipv6Addr>().unwrap().octets()),
+                8443,
+                "boundary:private-corp",
+                &tls_spec,
+                None,
+                "test",
+                "req:priv-mapped-v6",
+            )
+            .await
+            .is_err()
+        );
     }
 }

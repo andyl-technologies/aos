@@ -500,6 +500,18 @@ pub struct PlacementReadPlan {
     pub miss_is_inconsistent: bool,
 }
 
+/// Optional route-level placement selection applied on top of surface eligibility.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct RoutePlacementSelection {
+    /// Single pinned placement id when the route pins one placement.
+    pub placement_id: Option<i64>,
+    /// Published placement-policy revision id when the route uses a policy.
+    pub placement_policy_revision_id: Option<String>,
+    /// Verified boundary `(boundary_id, revision)` observed for this request,
+    /// used by `local_then_remote` policies to classify `local` vs `remote`.
+    pub verified_local_boundary: Option<(String, i64)>,
+}
+
 /// Input for creating a domain resource.
 #[derive(Debug, Clone)]
 pub struct NewDomain {

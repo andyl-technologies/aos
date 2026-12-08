@@ -56,9 +56,9 @@ impl RpcService {
                 .has_pending_invitation(&email)
                 .await
                 .map_err(RpcError::internal)?
-            {
-                return Ok(true);
-            }
+        {
+            return Ok(true);
+        }
         Ok(false)
     }
 
@@ -128,9 +128,10 @@ impl RpcService {
         registry: &RegistryRecord,
     ) -> bool {
         if let Some(org_id) = registry.org_id
-            && !matches!(self.db.org_is_active(org_id).await, Ok(true)) {
-                return false;
-            }
+            && !matches!(self.db.org_is_active(org_id).await, Ok(true))
+        {
+            return false;
+        }
         if registry.visibility == "public" || registry.org_id.is_none() {
             return true;
         }
@@ -253,8 +254,16 @@ impl RpcService {
             rootfs_sha256: String::new(),
             uki: None,
             release_verification: "verified".to_string(),
-            store_path: if store_backed { image.store_path } else { Default::default() },
-            nar_hash: if store_backed { image.nar_hash } else { Default::default() },
+            store_path: if store_backed {
+                image.store_path
+            } else {
+                Default::default()
+            },
+            nar_hash: if store_backed {
+                image.nar_hash
+            } else {
+                Default::default()
+            },
             nar_size: if store_backed { image.nar_size } else { 0 },
             cache_urls: cache_urls.to_vec(),
         })
@@ -383,13 +392,14 @@ impl RpcService {
         path: &str,
         request: crate::image_http::ImageHttpRequest<'_>,
         cacheable: bool,
+        placement_selection: Option<&aos_hub_db::db::RoutePlacementSelection>,
     ) -> Result<RegistryServeOutcome, RpcError> {
-        use crate::image_http::plan_image_response;
         use crate::image_http::ImageAccess;
         use crate::image_http::ImageHttpMetadata;
+        use crate::image_http::plan_image_response;
         use aos_hub_db::db::IndexedSystemImageObject;
         use axum::body::Body;
-        use axum::http::{header, HeaderName, HeaderValue, StatusCode};
+        use axum::http::{HeaderName, HeaderValue, StatusCode, header};
 
         let object = self
             .db
@@ -436,11 +446,18 @@ impl RpcService {
         };
         if self.hybrid_delivery {
             return self
-                .hybrid_signed_image_delivery(registry.id, path, &metadata, access, &plan)
+                .hybrid_signed_image_delivery(
+                    registry.id,
+                    path,
+                    &metadata,
+                    access,
+                    &plan,
+                    placement_selection,
+                )
                 .await;
         }
         let requested = (plan.status == 206).then_some((body_range.start, body_range.end));
-        let read = match placement_read::stream_verified_image_from_placements(
+        let read = match placement_read::stream_verified_image_from_placements_for_route(
             self.db.as_ref(),
             self.surface.as_ref(),
             registry.id,
@@ -448,6 +465,7 @@ impl RpcService {
             &metadata.sha256,
             metadata.byte_size,
             requested,
+            placement_selection,
         )
         .await
         .map_err(RpcError::surface_read)?
@@ -485,7 +503,7 @@ impl RpcService {
         read: crate::fetch::StreamedRead,
         publicly_cacheable: bool,
     ) -> Result<axum::response::Response, RpcError> {
-        use axum::http::{header, StatusCode};
+        use axum::http::{StatusCode, header};
         let ct = keymap::content_type(path);
         let cc = keymap::cache_control(path);
         let mut builder = axum::response::Response::builder();
@@ -562,11 +580,12 @@ impl RpcService {
             ));
         }
         if let Some(expected) = plan.confirmation_hash.as_deref()
-            && confirmation_hash != Some(expected) {
-                return Err(RpcError::FailedPrecondition(
-                    "confirmation hash does not match the reviewed plan".to_string(),
-                ));
-            }
+            && confirmation_hash != Some(expected)
+        {
+            return Err(RpcError::FailedPrecondition(
+                "confirmation hash does not match the reviewed plan".to_string(),
+            ));
+        }
         if plan.applied_at.is_none() {
             if plan.apply_idempotency_key.is_some()
                 && plan.apply_idempotency_key.as_deref() != Some(idempotency_key)
@@ -903,10 +922,11 @@ impl RpcService {
         metadata: &crate::image_http::ImageHttpMetadata,
         access: crate::image_http::ImageAccess,
         response_plan: &crate::image_http::ImageResponsePlan,
+        placement_selection: Option<&aos_hub_db::db::RoutePlacementSelection>,
     ) -> Result<RegistryServeOutcome, RpcError> {
+        use aos_hub_db::hybrid_ingress::HYBRID_DELIVERY_HEADER;
         use aos_hub_db::hybrid_ingress::HybridDeliveryTarget;
         use aos_hub_db::hybrid_ingress::HybridPlannedDelivery;
-        use aos_hub_db::hybrid_ingress::HYBRID_DELIVERY_HEADER;
 
         let body_range = response_plan.body_range.ok_or_else(|| {
             RpcError::FailedPrecondition("signed image delivery has no body range".into())
@@ -918,6 +938,7 @@ impl RpcService {
             path,
             &metadata.sha256,
             metadata.byte_size,
+            placement_selection,
         )
         .await
         .map_err(RpcError::surface_read)?
@@ -972,7 +993,7 @@ impl RpcService {
     pub(in crate::service) fn private_delivery_response(
         mut response: axum::response::Response,
     ) -> axum::response::Response {
-        use axum::http::{header, HeaderValue};
+        use axum::http::{HeaderValue, header};
 
         response.headers_mut().insert(
             header::CACHE_CONTROL,
