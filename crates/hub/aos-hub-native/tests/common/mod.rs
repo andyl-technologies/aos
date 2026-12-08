@@ -10,7 +10,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use aos_hub_native::surface::object::{
-    encode_loose, encode_tree, hash_object, ObjectKind, Oid, TreeEntry,
+    ObjectKind, Oid, TreeEntry, encode_loose, encode_tree, hash_object,
 };
 use aos_hub_native::surface::sshsig;
 use aos_hub_native::surface::tag::render_tag_payload;
@@ -112,8 +112,68 @@ pub async fn configure_hub_route(
             (cache.org_id, cache.visibility)
         }
     };
+    const LOCAL_BOUNDARY_ID: &str = "boundary:local-test";
+    if db
+        .network_policy(LOCAL_BOUNDARY_ID)
+        .await
+        .unwrap()
+        .is_none()
+    {
+        db.create_network_policy(
+            LOCAL_BOUNDARY_ID,
+            "instance",
+            None,
+            "local-test",
+            &aos_hub_native::db::NetworkPolicyIdentitySpec::SourceAllowlist {
+                logical_id: "local-test".to_string(),
+            },
+            &aos_hub_native::db::NetworkPolicyRevisionSpec {
+                protected_transport_required: false,
+                trusted_ingress_kind: "none".to_string(),
+                trusted_ingress_configuration: "{}".to_string(),
+                source_allowlist_cidrs: Some(r#"["127.0.0.1/32","::1/128"]"#.to_string()),
+                probe_location_configuration: "probe:local-test".to_string(),
+            },
+            "test",
+            "request:local-test-boundary",
+        )
+        .await
+        .unwrap();
+        db.reconcile_network_policy_revision(
+            LOCAL_BOUNDARY_ID,
+            1,
+            "verified",
+            false,
+            "none",
+            None,
+            1,
+        )
+        .await
+        .unwrap();
+        let default_cas = aos_hub_native::db::NetworkPolicyDefaultCas {
+            boundary_resource_version: 1,
+            previous_revision: None,
+            previous_resource_version: None,
+        };
+        db.activate_network_policy_revision(
+            LOCAL_BOUNDARY_ID,
+            1,
+            "overlap",
+            Some(&default_cas),
+            2,
+            "system",
+            None,
+            "test",
+            None,
+            &[],
+            &[],
+            &[],
+        )
+        .await
+        .unwrap();
+    }
     let boundary = aos_hub_native::db::GrantResource::NetworkPolicy {
-        id: "instance:public",
+        id: LOCAL_BOUNDARY_ID,
     };
     let boundary_grants = db.list_consumer_scope_grants(boundary).await.unwrap();
     if !boundary_grants
@@ -138,7 +198,7 @@ pub async fn configure_hub_route(
             "http",
             &EndpointHostInput::Ipv4([127, 0, 0, 1]),
             8420,
-            "instance:public",
+            LOCAL_BOUNDARY_ID,
             &EndpointRevisionSpec {
                 boundary_revision: 1,
                 ingress_kind: "hub".to_string(),
@@ -811,9 +871,9 @@ pub fn standard_registry_with_commit_message(
 #[allow(dead_code)]
 pub fn system_image_registry(root: &Path) -> SystemImageFixture {
     use aos_registry_format::manifest::{
-        immutable_image_contract_object_key, immutable_image_object_key,
         ImageArtifactContractDocumentReference, ImageArtifactContractReference, ImageCompression,
-        ImageDelivery, ImageEntry, ImageTarget,
+        ImageDelivery, ImageEntry, ImageTarget, immutable_image_contract_object_key,
+        immutable_image_object_key,
     };
     use sha2::Digest as _;
 

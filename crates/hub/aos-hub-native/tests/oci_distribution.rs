@@ -13,7 +13,6 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use aos_hub_api as pb;
-use aos_hub_db::db::oci_blob_object_key;
 use aos_hub_db::db::ClaimOciUpload;
 use aos_hub_db::db::IndexOciRepositoryCatalog;
 use aos_hub_db::db::OciBlobClaimOutcome;
@@ -21,9 +20,10 @@ use aos_hub_db::db::OciCatalogObject;
 use aos_hub_db::db::OciCatalogProjection;
 use aos_hub_db::db::OciImageConfigProjection;
 use aos_hub_db::db::OciLayerProjection;
+use aos_hub_db::db::oci_blob_object_key;
 use aos_hub_native::auth::extract::AuthState;
 use aos_hub_native::auth::jwt::{
-    JwtKeys, OciClaims, OciRepositoryGrant, OciTokenGrant, OCI_AUTHORIZATION_CLAIMS_VERSION,
+    JwtKeys, OCI_AUTHORIZATION_CLAIMS_VERSION, OciClaims, OciRepositoryGrant, OciTokenGrant,
 };
 use aos_hub_native::db::{
     Database, EndpointHostInput, EndpointRevisionSpec, NewTopologyOperation,
@@ -31,22 +31,22 @@ use aos_hub_native::db::{
     SurfaceTarget,
 };
 use aos_hub_native::domain::{Permission, Principal, Scope};
-use aos_hub_native::server::{router, AppState};
+use aos_hub_native::server::{AppState, router};
 use aos_oci::{
     PlatformSelector, PullOptions, PushOptions, RegistryClient, RegistryReference, TransferEvent,
 };
 use aos_oci_types::{
-    to_canonical_json, Annotations, Descriptor, HistoryEntry, ImageConfig, ImageIndex,
-    ImageManifest, ImageRuntimeConfig, MediaType, Platform, RepositoryName, RootFs, RootFsType,
-    Sha256Digest, Tag,
+    Annotations, Descriptor, HistoryEntry, ImageConfig, ImageIndex, ImageManifest,
+    ImageRuntimeConfig, MediaType, Platform, RepositoryName, RootFs, RootFsType, Sha256Digest, Tag,
+    to_canonical_json,
 };
 use base64::Engine as _;
 use hmac::{Hmac, Mac as _};
+use reqwest::StatusCode;
 use reqwest::header::{
     ACCEPT, CACHE_CONTROL, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, ETAG, IF_NONE_MATCH, LINK,
     LOCATION, RANGE, VARY, WWW_AUTHENTICATE,
 };
-use reqwest::StatusCode;
 use sha2::{Digest as _, Sha256};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -417,8 +417,68 @@ async fn configure_oci_route(
     port: u16,
     access_policy_kind: &str,
 ) {
+    const LOCAL_BOUNDARY_ID: &str = "boundary:native-oci-local";
+    if db
+        .network_policy(LOCAL_BOUNDARY_ID)
+        .await
+        .unwrap()
+        .is_none()
+    {
+        db.create_network_policy(
+            LOCAL_BOUNDARY_ID,
+            "instance",
+            None,
+            "native-oci-local",
+            &aos_hub_native::db::NetworkPolicyIdentitySpec::SourceAllowlist {
+                logical_id: "native-oci-local".to_string(),
+            },
+            &aos_hub_native::db::NetworkPolicyRevisionSpec {
+                protected_transport_required: false,
+                trusted_ingress_kind: "none".to_string(),
+                trusted_ingress_configuration: "{}".to_string(),
+                source_allowlist_cidrs: Some(r#"["127.0.0.1/32","::1/128"]"#.to_string()),
+                probe_location_configuration: "probe:native-oci-local".to_string(),
+            },
+            "test",
+            "request:native-oci-local-boundary",
+        )
+        .await
+        .unwrap();
+        db.reconcile_network_policy_revision(
+            LOCAL_BOUNDARY_ID,
+            1,
+            "verified",
+            false,
+            "none",
+            None,
+            1,
+        )
+        .await
+        .unwrap();
+        let default_cas = aos_hub_native::db::NetworkPolicyDefaultCas {
+            boundary_resource_version: 1,
+            previous_revision: None,
+            previous_resource_version: None,
+        };
+        db.activate_network_policy_revision(
+            LOCAL_BOUNDARY_ID,
+            1,
+            "overlap",
+            Some(&default_cas),
+            2,
+            "system",
+            None,
+            "test",
+            None,
+            &[],
+            &[],
+            &[],
+        )
+        .await
+        .unwrap();
+    }
     let boundary = aos_hub_native::db::GrantResource::NetworkPolicy {
-        id: "instance:public",
+        id: LOCAL_BOUNDARY_ID,
     };
     let grants = db.list_consumer_scope_grants(boundary).await.unwrap();
     if !grants
@@ -442,7 +502,7 @@ async fn configure_oci_route(
         "http",
         &EndpointHostInput::Ipv4([127, 0, 0, 1]),
         port,
-        "instance:public",
+        LOCAL_BOUNDARY_ID,
         &EndpointRevisionSpec {
             boundary_revision: 1,
             ingress_kind: "hub".to_string(),
@@ -1423,11 +1483,13 @@ async fn native_oci_protocol_transcript_matches_worker_v1() {
         .unwrap();
     transcript.status("distribution.public.tags-list", tags.status());
     let tags: serde_json::Value = tags.json().await.unwrap();
-    assert!(tags["tags"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .any(|tag| tag == "parity"));
+    assert!(
+        tags["tags"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|tag| tag == "parity")
+    );
 
     let empty = b"{}";
     let empty_digest = Sha256Digest::digest(empty);
@@ -1524,10 +1586,12 @@ async fn native_oci_protocol_transcript_matches_worker_v1() {
         "distribution.private.manifest-anonymous",
         private_anonymous.status(),
     );
-    assert!(private_anonymous.headers()[WWW_AUTHENTICATE]
-        .to_str()
-        .unwrap()
-        .contains(&format!("{}/v2/token", private.authority)));
+    assert!(
+        private_anonymous.headers()[WWW_AUTHENTICATE]
+            .to_str()
+            .unwrap()
+            .contains(&format!("{}/v2/token", private.authority))
+    );
     let private_token_response = private
         .http
         .get(format!("{}v2/token", private.origin))
@@ -1828,20 +1892,24 @@ async fn manifest_admission_stages_before_validation_and_claims_each_digest_once
     let rejected_body = rejected.text().await.unwrap();
     assert_eq!(rejected_status, StatusCode::BAD_REQUEST, "{rejected_body}");
     assert!(rejected_body.contains("MANIFEST_BLOB_UNKNOWN"));
-    assert!(!registry
-        .surface_root
-        .join("objects")
-        .join(oci_blob_object_key(missing_digest))
-        .exists());
-    assert!(registry
-        .db
-        .oci_manifest_for_repository(
-            repository.id,
-            &aos_oci_types::ManifestReference::Digest(missing_digest),
-        )
-        .await
-        .unwrap()
-        .is_none());
+    assert!(
+        !registry
+            .surface_root
+            .join("objects")
+            .join(oci_blob_object_key(missing_digest))
+            .exists()
+    );
+    assert!(
+        registry
+            .db
+            .oci_manifest_for_repository(
+                repository.id,
+                &aos_oci_types::ManifestReference::Digest(missing_digest),
+            )
+            .await
+            .unwrap()
+            .is_none()
+    );
     let usage_after_missing = registry.db.org_usage(registry.org_id).await.unwrap();
     assert_eq!(
         usage_after_missing.used_bytes,
@@ -1855,11 +1923,13 @@ async fn manifest_admission_stages_before_validation_and_claims_each_digest_once
 
     let (_, race_bytes) = novel_manifest(&registry, "concurrent-identical-manifest");
     let race_digest = Sha256Digest::digest(&race_bytes);
-    assert!(!registry
-        .surface_root
-        .join("objects")
-        .join(oci_blob_object_key(race_digest))
-        .exists());
+    assert!(
+        !registry
+            .surface_root
+            .join("objects")
+            .join(oci_blob_object_key(race_digest))
+            .exists()
+    );
     let usage_before_race = registry.db.org_usage(registry.org_id).await.unwrap();
     let first = put_manifest_bytes(
         &registry,
@@ -1931,20 +2001,24 @@ async fn manifest_admission_stages_before_validation_and_claims_each_digest_once
     )
     .await;
     assert_eq!(rejected.status(), StatusCode::SERVICE_UNAVAILABLE);
-    assert!(!registry
-        .surface_root
-        .join("objects")
-        .join(oci_blob_object_key(over_quota_digest))
-        .exists());
-    assert!(registry
-        .db
-        .oci_manifest_for_repository(
-            repository.id,
-            &aos_oci_types::ManifestReference::Digest(over_quota_digest),
-        )
-        .await
-        .unwrap()
-        .is_none());
+    assert!(
+        !registry
+            .surface_root
+            .join("objects")
+            .join(oci_blob_object_key(over_quota_digest))
+            .exists()
+    );
+    assert!(
+        registry
+            .db
+            .oci_manifest_for_repository(
+                repository.id,
+                &aos_oci_types::ManifestReference::Digest(over_quota_digest),
+            )
+            .await
+            .unwrap()
+            .is_none()
+    );
     let usage_after_rejection = registry.db.org_usage(registry.org_id).await.unwrap();
     assert_eq!(
         usage_after_rejection.used_bytes,
@@ -2186,10 +2260,12 @@ async fn authenticated_upload_lifecycle_and_real_client_preserve_exact_bytes() {
         .unwrap();
     assert_eq!(referrers.status(), StatusCode::OK);
     let referrers = ImageIndex::from_json(&referrers.bytes().await.unwrap()).unwrap();
-    assert!(referrers
-        .manifests
-        .iter()
-        .any(|descriptor| descriptor.digest == artifact.digest));
+    assert!(
+        referrers
+            .manifests
+            .iter()
+            .any(|descriptor| descriptor.digest == artifact.digest)
+    );
 }
 
 #[tokio::test]
@@ -3097,11 +3173,13 @@ async fn soft_deleted_registry_owner_stops_every_distribution_endpoint_immediate
     let token: serde_json::Value = exchange.json().await.unwrap();
     let pull_token = token["token"].as_str().unwrap().to_string();
 
-    assert!(registry
-        .db
-        .soft_delete_org(registry.org_id, 86_400)
-        .await
-        .unwrap());
+    assert!(
+        registry
+            .db
+            .soft_delete_org(registry.org_id, 86_400)
+            .await
+            .unwrap()
+    );
     let requests = [
         registry.http.get(format!("{}v2/", registry.origin)),
         registry

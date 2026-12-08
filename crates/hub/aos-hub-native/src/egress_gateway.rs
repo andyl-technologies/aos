@@ -40,6 +40,10 @@ pub struct EgressGateway {
     keys: Arc<BTreeMap<String, Vec<u8>>>,
     client: reqwest::Client,
     nonce_database: Arc<Database>,
+    #[cfg(test)]
+    url_validator: Arc<dyn Fn(&str) -> Result<()> + Send + Sync>,
+    #[cfg(test)]
+    peer_validator: Arc<dyn Fn(SocketAddr) -> Result<()> + Send + Sync>,
 }
 
 impl EgressGateway {
@@ -70,7 +74,55 @@ impl EgressGateway {
             keys: Arc::new(keyring),
             client: crate::fetch::hardened_client().await,
             nonce_database,
+            #[cfg(test)]
+            url_validator: Arc::new(aos_hub_model::url_guard::is_safe_remote_url),
+            #[cfg(test)]
+            peer_validator: Arc::new(validate_peer),
         })
+    }
+
+    #[cfg(test)]
+    fn with_test_transport(
+        keys: Vec<(String, Vec<u8>)>,
+        nonce_database: Arc<Database>,
+        client: reqwest::Client,
+        url_validator: impl Fn(&str) -> Result<()> + Send + Sync + 'static,
+        peer_validator: impl Fn(SocketAddr) -> Result<()> + Send + Sync + 'static,
+    ) -> Result<Self> {
+        let mut keyring = BTreeMap::new();
+        for (key_id, key) in keys {
+            validate_key_id(&key_id)?;
+            keyring.insert(key_id, key);
+        }
+        Ok(Self {
+            keys: Arc::new(keyring),
+            client,
+            nonce_database,
+            url_validator: Arc::new(url_validator),
+            peer_validator: Arc::new(peer_validator),
+        })
+    }
+
+    fn check_url(&self, url: &str) -> Result<()> {
+        #[cfg(test)]
+        {
+            (self.url_validator)(url)
+        }
+        #[cfg(not(test))]
+        {
+            aos_hub_model::url_guard::is_safe_remote_url(url)
+        }
+    }
+
+    fn check_peer(&self, peer: SocketAddr) -> Result<()> {
+        #[cfg(test)]
+        {
+            (self.peer_validator)(peer)
+        }
+        #[cfg(not(test))]
+        {
+            validate_peer(peer)
+        }
     }
 
     /// Returns the gateway router with a hard request-body limit.
@@ -239,10 +291,13 @@ impl EgressGateway {
 
         let method = reqwest::Method::from_bytes(method.as_bytes()).context("invalid method")?;
         let mut request_body = Some(reqwest::Body::wrap_stream(ReaderStream::new(spool)));
-        let mut current = url::Url::parse(target_url).context("invalid target URL")?;
+        let initial = url::Url::parse(target_url).context("invalid target URL")?;
+        let mut current = initial.clone();
+        let mut require_https = initial.scheme() == "https";
+        let mut active_authorization = authorization;
         let mut redirects = 0;
-        let response = loop {
-            aos_hub_model::url_guard::is_safe_remote_url(current.as_str())?;
+        let (response, peer) = loop {
+            self.check_url(current.as_str())?;
             anyhow::ensure!(
                 current.username().is_empty()
                     && current.password().is_none()
@@ -259,7 +314,7 @@ impl EgressGateway {
             if let Some(value) = if_match {
                 request = request.header(reqwest::header::IF_MATCH, value);
             }
-            if let Some(value) = authorization {
+            if let Some(value) = active_authorization {
                 request = request.header(reqwest::header::AUTHORIZATION, value);
             }
             if let Some(value) = webhook_event {
@@ -275,8 +330,13 @@ impl EgressGateway {
                 request = request.body(body);
             }
             let response = request.send().await.context("upstream transport failed")?;
-            if !response.status().is_redirection() {
-                break response;
+            // Validate the connected peer on EVERY hop before following any redirect.
+            let peer = response
+                .remote_addr()
+                .context("upstream peer address is unavailable")?;
+            self.check_peer(peer)?;
+            if !is_followed_redirect_status(response.status()) {
+                break (response, peer);
             }
             anyhow::ensure!(
                 matches!(method, reqwest::Method::GET | reqwest::Method::HEAD),
@@ -293,25 +353,19 @@ impl EgressGateway {
                 .context("redirect omitted Location")?
                 .to_str()
                 .context("redirect Location is not text")?;
-            let next = current
-                .join(location)
-                .context("invalid redirect Location")?;
-            if authorization.is_some() {
-                anyhow::ensure!(
-                    current.scheme() == next.scheme()
-                        && current.host_str() == next.host_str()
-                        && current.port_or_known_default() == next.port_or_known_default(),
-                    "authenticated redirect changed origin"
-                );
-            }
-            current = next;
+            let hop = resolve_redirect_hop(
+                &initial,
+                &current,
+                location,
+                require_https,
+                active_authorization,
+            )?;
+            current = hop.next_url;
+            require_https = hop.require_https;
+            active_authorization = hop.authorization;
             redirects += 1;
         };
 
-        let peer = response
-            .remote_addr()
-            .context("upstream peer address is unavailable")?;
-        validate_peer(peer)?;
         let final_url = response.url().to_string();
         let status = response.status();
         if response
@@ -412,6 +466,55 @@ fn require_fresh_past_timestamp(timestamp: i64, now: i64) -> Result<()> {
     anyhow::ensure!(age >= 0, "egress timestamp is in the future");
     anyhow::ensure!(age <= CLOCK_SKEW_SECS, "egress timestamp is stale");
     Ok(())
+}
+
+fn is_followed_redirect_status(status: StatusCode) -> bool {
+    matches!(status.as_u16(), 301 | 302 | 303 | 307 | 308)
+}
+
+fn same_origin(left: &url::Url, right: &url::Url) -> bool {
+    left.scheme() == right.scheme()
+        && left.host_str() == right.host_str()
+        && left.port_or_known_default() == right.port_or_known_default()
+}
+
+struct RedirectHop<'a> {
+    next_url: url::Url,
+    require_https: bool,
+    authorization: Option<&'a str>,
+}
+
+/// Resolves and validates one redirect hop against HTTPS-downgrade and
+/// initial-origin credential-stripping rules.
+fn resolve_redirect_hop<'a>(
+    initial: &url::Url,
+    current: &url::Url,
+    location: &str,
+    require_https: bool,
+    active_authorization: Option<&'a str>,
+) -> Result<RedirectHop<'a>> {
+    let next = current
+        .join(location)
+        .context("invalid redirect Location")?;
+    let next_require_https = require_https || current.scheme() == "https";
+    anyhow::ensure!(
+        !next_require_https || next.scheme() == "https",
+        "redirect downgraded HTTPS to cleartext"
+    );
+    // Once a redirect leaves the initial origin, permanently strip
+    // Authorization so neither a third-party hop (A -> B -> B) nor a bounce
+    // back to the initial origin (A -> B -> A) can re-attach credentials.
+    let next_authorization = if same_origin(initial, &next) {
+        active_authorization
+    } else {
+        None
+    };
+    let next_is_https = next.scheme() == "https";
+    Ok(RedirectHop {
+        next_url: next,
+        require_https: next_require_https || next_is_https,
+        authorization: next_authorization,
+    })
 }
 
 fn validate_peer(peer: SocketAddr) -> Result<()> {
@@ -585,10 +688,12 @@ mod tests {
             .unwrap();
         let response = router.oneshot(request).await.unwrap();
         assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
-        assert!(database
-            .admit_egress_request(nonce, &request_digest, now, now + CLOCK_SKEW_SECS)
-            .await
-            .unwrap());
+        assert!(
+            database
+                .admit_egress_request(nonce, &request_digest, now, now + CLOCK_SKEW_SECS)
+                .await
+                .unwrap()
+        );
     }
 
     #[tokio::test]
@@ -646,6 +751,434 @@ mod tests {
         assert_eq!(
             router.oneshot(request).await.unwrap().status(),
             StatusCode::BAD_GATEWAY
+        );
+    }
+
+    #[test]
+    fn redirect_policy_follows_only_real_redirects_blocks_downgrades_and_strips_auth_cross_origin()
+    {
+        for status in [
+            StatusCode::MOVED_PERMANENTLY,
+            StatusCode::FOUND,
+            StatusCode::SEE_OTHER,
+            StatusCode::TEMPORARY_REDIRECT,
+            StatusCode::PERMANENT_REDIRECT,
+        ] {
+            assert!(is_followed_redirect_status(status), "{status}");
+        }
+        for status in [
+            StatusCode::OK,
+            StatusCode::MULTIPLE_CHOICES,
+            StatusCode::NOT_MODIFIED,
+            StatusCode::USE_PROXY,
+            StatusCode::NOT_FOUND,
+        ] {
+            assert!(!is_followed_redirect_status(status), "{status}");
+        }
+
+        // HTTPS -> HTTP downgrade must be refused.
+        let initial_https = url::Url::parse("https://a.example/start").unwrap();
+        let downgrade = resolve_redirect_hop(
+            &initial_https,
+            &initial_https,
+            "http://a.example/cleartext",
+            true,
+            Some("Bearer secret"),
+        );
+        assert!(downgrade.is_err());
+
+        // HTTP -> HTTPS -> HTTP downgrade must also be refused.
+        let initial_http = url::Url::parse("http://a.example/start").unwrap();
+        let upgraded = resolve_redirect_hop(
+            &initial_http,
+            &initial_http,
+            "https://a.example/secure",
+            false,
+            Some("Bearer secret"),
+        )
+        .unwrap();
+        assert!(upgraded.require_https);
+        assert!(upgraded.authorization.is_none());
+        assert!(
+            resolve_redirect_hop(
+                &initial_http,
+                &upgraded.next_url,
+                "http://a.example/back",
+                upgraded.require_https,
+                upgraded.authorization,
+            )
+            .is_err()
+        );
+
+        // Same-origin redirect keeps Authorization; A -> B -> B and A -> B -> A strip it permanently.
+        let same = resolve_redirect_hop(
+            &initial_https,
+            &initial_https,
+            "/next",
+            true,
+            Some("Bearer secret"),
+        )
+        .unwrap();
+        assert_eq!(same.authorization, Some("Bearer secret"));
+
+        let hop_b = resolve_redirect_hop(
+            &initial_https,
+            &initial_https,
+            "https://b.example/hop",
+            true,
+            Some("Bearer secret"),
+        )
+        .unwrap();
+        assert_eq!(hop_b.authorization, None);
+
+        let hop_b2 = resolve_redirect_hop(
+            &initial_https,
+            &hop_b.next_url,
+            "https://b.example/hop2",
+            hop_b.require_https,
+            hop_b.authorization,
+        )
+        .unwrap();
+        assert_eq!(hop_b2.authorization, None);
+
+        let hop_back_to_a = resolve_redirect_hop(
+            &initial_https,
+            &hop_b.next_url,
+            "https://a.example/bounce-back",
+            hop_b.require_https,
+            hop_b.authorization,
+        )
+        .unwrap();
+        assert_eq!(hop_back_to_a.authorization, None);
+    }
+
+    fn signed_fetch_request(
+        key: &[u8],
+        nonce: &str,
+        target_url: &str,
+        authorization: Option<&str>,
+    ) -> Request {
+        let now = aos_hub_model::clock::now_unix_secs();
+        let digest = egress_protocol::body_sha256(&[]);
+        let evidence = SignedRequestParts {
+            timestamp: now,
+            nonce,
+            target_url,
+            method: "GET",
+            body_sha256: &digest,
+            content_type: None,
+            range: None,
+            if_match: None,
+            authorization,
+            webhook_event: None,
+            webhook_signature: None,
+            webhook_delivery_id: None,
+        };
+        let signature = egress_protocol::sign_request(key, &evidence).unwrap();
+        let mut builder = Request::builder()
+            .method("POST")
+            .uri("/v1/fetch")
+            .header("x-aos-egress-contract", egress_protocol::CONTRACT)
+            .header("x-aos-egress-key-id", "current")
+            .header("x-aos-egress-timestamp", now.to_string())
+            .header("x-aos-egress-nonce", nonce)
+            .header("x-aos-egress-target-url", target_url)
+            .header("x-aos-egress-upstream-method", "GET")
+            .header("x-aos-egress-body-sha256", digest)
+            .header("x-aos-egress-signature", signature);
+        if let Some(auth) = authorization {
+            builder = builder.header("x-aos-egress-upstream-authorization", auth);
+        }
+        builder.body(Body::empty()).unwrap()
+    }
+
+    async fn spawn_mock_server(app: axum::Router) -> SocketAddr {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        addr
+    }
+
+    #[tokio::test]
+    async fn gateway_passes_through_304_strips_auth_on_a_b_a_and_validates_every_hop_peer() {
+        use std::sync::Mutex;
+
+        let seen_auth = Arc::new(Mutex::new(Vec::<(String, Option<String>)>::new()));
+        let bounce_final_hit = Arc::new(std::sync::atomic::AtomicBool::new(false));
+
+        // Server B: records Authorization, can redirect back to A or stay on B.
+        let addr_a_holder = Arc::new(tokio::sync::OnceCell::<SocketAddr>::new());
+        let seen_b = Arc::clone(&seen_auth);
+        let addr_a_for_b = Arc::clone(&addr_a_holder);
+        let app_b = axum::Router::new()
+            .route(
+                "/to-a",
+                get({
+                    let seen_b = Arc::clone(&seen_b);
+                    let addr_a_for_b = Arc::clone(&addr_a_for_b);
+                    move |headers: HeaderMap| async move {
+                        let auth = headers
+                            .get(axum::http::header::AUTHORIZATION)
+                            .and_then(|v| v.to_str().ok())
+                            .map(str::to_owned);
+                        seen_b.lock().unwrap().push(("B:/to-a".into(), auth));
+                        let a = addr_a_for_b.get().unwrap();
+                        (
+                            StatusCode::FOUND,
+                            [(axum::http::header::LOCATION, format!("http://{a}/final-a"))],
+                        )
+                    }
+                }),
+            )
+            .route(
+                "/to-b2",
+                get({
+                    let seen_b = Arc::clone(&seen_b);
+                    move |headers: HeaderMap| async move {
+                        let auth = headers
+                            .get(axum::http::header::AUTHORIZATION)
+                            .and_then(|v| v.to_str().ok())
+                            .map(str::to_owned);
+                        seen_b.lock().unwrap().push(("B:/to-b2".into(), auth));
+                        (
+                            StatusCode::FOUND,
+                            [(axum::http::header::LOCATION, "/final-b".to_string())],
+                        )
+                    }
+                }),
+            )
+            .route(
+                "/final-b",
+                get({
+                    let seen_b = Arc::clone(&seen_b);
+                    move |headers: HeaderMap| async move {
+                        let auth = headers
+                            .get(axum::http::header::AUTHORIZATION)
+                            .and_then(|v| v.to_str().ok())
+                            .map(str::to_owned);
+                        seen_b.lock().unwrap().push(("B:/final-b".into(), auth));
+                        (StatusCode::OK, "ok-b")
+                    }
+                }),
+            );
+        let addr_b = spawn_mock_server(app_b).await;
+
+        let seen_a = Arc::clone(&seen_auth);
+        let final_hit_a = Arc::clone(&bounce_final_hit);
+        let app_a = axum::Router::new()
+            .route("/not-modified", get(|| async { StatusCode::NOT_MODIFIED }))
+            .route("/choices", get(|| async { StatusCode::MULTIPLE_CHOICES }))
+            .route(
+                "/start-a-b-a",
+                get({
+                    let seen_a = Arc::clone(&seen_a);
+                    move |headers: HeaderMap| async move {
+                        let auth = headers
+                            .get(axum::http::header::AUTHORIZATION)
+                            .and_then(|v| v.to_str().ok())
+                            .map(str::to_owned);
+                        seen_a.lock().unwrap().push(("A:/start-a-b-a".into(), auth));
+                        (
+                            StatusCode::FOUND,
+                            [(
+                                axum::http::header::LOCATION,
+                                format!("http://{addr_b}/to-a"),
+                            )],
+                        )
+                    }
+                }),
+            )
+            .route(
+                "/start-a-b-b",
+                get({
+                    let seen_a = Arc::clone(&seen_a);
+                    move |headers: HeaderMap| async move {
+                        let auth = headers
+                            .get(axum::http::header::AUTHORIZATION)
+                            .and_then(|v| v.to_str().ok())
+                            .map(str::to_owned);
+                        seen_a.lock().unwrap().push(("A:/start-a-b-b".into(), auth));
+                        (
+                            StatusCode::FOUND,
+                            [(
+                                axum::http::header::LOCATION,
+                                format!("http://{addr_b}/to-b2"),
+                            )],
+                        )
+                    }
+                }),
+            )
+            .route(
+                "/start-same",
+                get({
+                    let seen_a = Arc::clone(&seen_a);
+                    move |headers: HeaderMap| async move {
+                        let auth = headers
+                            .get(axum::http::header::AUTHORIZATION)
+                            .and_then(|v| v.to_str().ok())
+                            .map(str::to_owned);
+                        seen_a.lock().unwrap().push(("A:/start-same".into(), auth));
+                        (
+                            StatusCode::FOUND,
+                            [(axum::http::header::LOCATION, "/final-a".to_string())],
+                        )
+                    }
+                }),
+            )
+            .route(
+                "/final-a",
+                get({
+                    let seen_a = Arc::clone(&seen_a);
+                    let final_hit_a = Arc::clone(&final_hit_a);
+                    move |headers: HeaderMap| async move {
+                        final_hit_a.store(true, std::sync::atomic::Ordering::SeqCst);
+                        let auth = headers
+                            .get(axum::http::header::AUTHORIZATION)
+                            .and_then(|v| v.to_str().ok())
+                            .map(str::to_owned);
+                        seen_a.lock().unwrap().push(("A:/final-a".into(), auth));
+                        (StatusCode::OK, "ok-a")
+                    }
+                }),
+            );
+        let addr_a = spawn_mock_server(app_a).await;
+        addr_a_holder.set(addr_a).unwrap();
+
+        let key = vec![13_u8; 32];
+        let database = Arc::new(Database::open_in_memory().await.unwrap());
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap();
+        let router = EgressGateway::with_test_transport(
+            vec![("current".to_string(), key.clone())],
+            Arc::clone(&database),
+            client.clone(),
+            |_| Ok(()),
+            |_| Ok(()),
+        )
+        .unwrap()
+        .router();
+
+        // 1. Non-redirect 3xx (`304`, `300`) are returned directly without Location.
+        let r304 = router
+            .clone()
+            .oneshot(signed_fetch_request(
+                &key,
+                "nonce304abcdefghijklmnopqrstuvwxyz0123456789",
+                &format!("http://{addr_a}/not-modified"),
+                None,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(r304.status(), StatusCode::NOT_MODIFIED);
+
+        let r300 = router
+            .clone()
+            .oneshot(signed_fetch_request(
+                &key,
+                "nonce300abcdefghijklmnopqrstuvwxyz0123456789",
+                &format!("http://{addr_a}/choices"),
+                None,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(r300.status(), StatusCode::MULTIPLE_CHOICES);
+
+        // 2. A -> B -> A strips Authorization on B AND keeps it stripped on bounce back to A.
+        let r_aba = router
+            .clone()
+            .oneshot(signed_fetch_request(
+                &key,
+                "nonceabaabcdefghijklmnopqrstuvwxyz0123456789",
+                &format!("http://{addr_a}/start-a-b-a"),
+                Some("Bearer top-secret"),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(r_aba.status(), StatusCode::OK);
+        assert_eq!(
+            *seen_auth.lock().unwrap(),
+            vec![
+                ("A:/start-a-b-a".into(), Some("Bearer top-secret".into())),
+                ("B:/to-a".into(), None),
+                ("A:/final-a".into(), None),
+            ]
+        );
+        seen_auth.lock().unwrap().clear();
+
+        // 3. A -> B -> B strips Authorization on both B hops.
+        let r_abb = router
+            .clone()
+            .oneshot(signed_fetch_request(
+                &key,
+                "nonceabbabcdefghijklmnopqrstuvwxyz0123456789",
+                &format!("http://{addr_a}/start-a-b-b"),
+                Some("Bearer top-secret"),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(r_abb.status(), StatusCode::OK);
+        assert_eq!(
+            *seen_auth.lock().unwrap(),
+            vec![
+                ("A:/start-a-b-b".into(), Some("Bearer top-secret".into())),
+                ("B:/to-b2".into(), None),
+                ("B:/final-b".into(), None),
+            ]
+        );
+        seen_auth.lock().unwrap().clear();
+
+        // 4. Same-origin A -> A preserves Authorization.
+        let r_aa = router
+            .clone()
+            .oneshot(signed_fetch_request(
+                &key,
+                "nonceaaabcdefghijklmnopqrstuvwxyz01234567890",
+                &format!("http://{addr_a}/start-same"),
+                Some("Bearer top-secret"),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(r_aa.status(), StatusCode::OK);
+        assert_eq!(
+            *seen_auth.lock().unwrap(),
+            vec![
+                ("A:/start-same".into(), Some("Bearer top-secret".into())),
+                ("A:/final-a".into(), Some("Bearer top-secret".into())),
+            ]
+        );
+
+        // 5. Per-hop peer validation: reject intermediate hop B even though A (initial & final) is allowed!
+        bounce_final_hit.store(false, std::sync::atomic::Ordering::SeqCst);
+        let strict_router = EgressGateway::with_test_transport(
+            vec![("current".to_string(), key.clone())],
+            Arc::clone(&database),
+            client,
+            |_| Ok(()),
+            move |peer| {
+                anyhow::ensure!(peer != addr_b, "intermediate hop peer is non-global");
+                Ok(())
+            },
+        )
+        .unwrap()
+        .router();
+        let rejected = strict_router
+            .oneshot(signed_fetch_request(
+                &key,
+                "noncehopabcdefghijklmnopqrstuvwxyz0123456789",
+                &format!("http://{addr_a}/start-a-b-a"),
+                None,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(rejected.status(), StatusCode::BAD_GATEWAY);
+        assert!(
+            !bounce_final_hit.load(std::sync::atomic::Ordering::SeqCst),
+            "gateway must refuse intermediate bad peer before following its redirect back to A"
         );
     }
 }

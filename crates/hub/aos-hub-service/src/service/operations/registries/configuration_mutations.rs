@@ -338,12 +338,12 @@ impl RpcService {
         path: &str,
         image_request: crate::image_http::ImageHttpRequest<'_>,
     ) -> Result<RegistryServeOutcome, RpcError> {
-        self.registry_serve_with_cache_policy(auth, registry, path, image_request, true)
+        self.registry_serve_with_cache_policy(auth, registry, path, image_request, true, None)
             .await
     }
 
     /// Serves one registry machine object with an explicit route-level shared
-    /// cacheability decision.
+    /// cacheability decision and optional route placement selection.
     ///
     /// A response is shared-cacheable only when the route posture is anonymous
     /// with no ingress assertion (`route_allows_shared_cache == true`), the
@@ -359,6 +359,7 @@ impl RpcService {
         path: &str,
         image_request: crate::image_http::ImageHttpRequest<'_>,
         route_allows_shared_cache: bool,
+        placement_selection: Option<&aos_hub_db::db::RoutePlacementSelection>,
     ) -> Result<RegistryServeOutcome, RpcError> {
         let signed_image_path = path.starts_with("images/");
         if !signed_image_path && !keymap::is_machine_path(path) {
@@ -379,7 +380,13 @@ impl RpcService {
             && matches!(auth, ReadAuthorization::AuthorizationHeader(None));
         if signed_image_path {
             return self
-                .serve_signed_image_object(&registry, path, image_request, cacheable)
+                .serve_signed_image_object(
+                    &registry,
+                    path,
+                    image_request,
+                    cacheable,
+                    placement_selection,
+                )
                 .await;
         }
         let range_header = image_request
@@ -405,6 +412,7 @@ impl RpcService {
                     path,
                     requirement,
                     cacheable,
+                    placement_selection,
                 )
                 .await
                 .map(|response| {
@@ -416,13 +424,14 @@ impl RpcService {
         }
 
         let requested = parse_byte_range(range_header);
-        let read = match placement_read::stream_from_placements_with_requirement(
+        let read = match placement_read::stream_from_placements_with_requirement_for_route(
             self.db.as_ref(),
             self.surface.as_ref(),
             SurfaceTarget::Registry(registry.id),
             path,
             requested,
             requirement,
+            placement_selection,
         )
         .await
         .map_err(RpcError::surface_read)?

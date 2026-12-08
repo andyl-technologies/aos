@@ -432,6 +432,21 @@ impl RpcService {
             external_provider_resource_id,
             external_provider_revision,
         ) = Self::route_access_policy_fields(access_policy)?;
+        if mode == "hub_redirect" && endpoint.scheme != "https" {
+            return Err(RpcError::invalid(
+                "hub-redirect routes require an HTTPS endpoint",
+            ));
+        }
+        if mode == "hub_redirect"
+            && matches!(
+                access_policy_kind.as_str(),
+                "external_provider" | "private_network"
+            )
+        {
+            return Err(RpcError::invalid(
+                "hub-redirect mode is not permitted on external-provider or unconfined private-network routes",
+            ));
+        }
         if spec.enabled
             && access_policy_kind == "public"
             && !self

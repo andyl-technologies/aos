@@ -70,8 +70,8 @@ use aos_hub_model::webhook::backoff_secs;
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 
-const EXPECTED_TOTAL_REPLAYED: usize = 129;
-const EXPECTED_TOTAL_SKIPPED: usize = 26;
+const EXPECTED_TOTAL_REPLAYED: usize = 130;
+const EXPECTED_TOTAL_SKIPPED: usize = 25;
 
 #[derive(Default)]
 struct SuiteCounts {
@@ -211,7 +211,7 @@ fn replays_all_hub_model_formal_conformance_vectors() {
     let endpoint_origin = replay_endpoint_origin(&root, &mut failures);
     assert_eq!(
         (endpoint_origin.replayed, endpoint_origin.skipped),
-        (18, 1),
+        (19, 0),
         "endpoint-origin.json"
     );
     totals.accumulate(endpoint_origin);
@@ -1386,14 +1386,6 @@ fn replay_endpoint_origin(root: &Path, failures: &mut Vec<String>) -> SuiteCount
         let name = case["name"].as_str().expect("case name");
         let input = &case["input"];
         let expected = &case["expected"];
-
-        // Known spec-vs-impl discrepancy: `EndpointOrigin::parse` delegates
-        // initial URL parsing to `url::Url::parse`, which normalizes `:0443`
-        // to port `443` before `EndpointOrigin::from_url` runs.
-        if name == "leading-zero-port-refused" {
-            counts.skipped += 1;
-            continue;
-        }
 
         counts.replayed += 1;
         match input["op"].as_str().expect("endpoint-origin op") {

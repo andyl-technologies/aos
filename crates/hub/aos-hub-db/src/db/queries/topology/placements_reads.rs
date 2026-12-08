@@ -48,12 +48,255 @@ impl Database {
         surface: SurfaceTarget,
         requirement: PlacementReadRequirement<'_>,
     ) -> Result<PlacementReadPlan> {
+        self.readable_surface_placements_with_kinds(surface, requirement, false)
+            .await
+    }
+
+    /// Lists placements that may safely serve one route-scoped read.
+    ///
+    /// When `selection` is absent or names neither a pinned placement nor a
+    /// placement-policy revision, this preserves the default `(read_order,
+    /// name, id)` complete non-archive fallback of
+    /// [`Self::readable_surface_placements`].
+    ///
+    /// When `selection` pins one placement, only that eligible complete
+    /// placement is returned. When it names a published placement-policy
+    /// revision, this evaluates `ordered_failover`, `local_then_remote`, or
+    /// `hash_partition` (including shard placements whose hash bucket matches
+    /// the object's partition key for immutable reads, plus `complete_fallback`
+    /// groups) while enforcing the exact same presence, completeness, and
+    /// publication-watermark consistency rules.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when both a pinned placement and a policy revision are
+    /// supplied, when the named policy revision is missing, unpublished, or
+    /// belongs to another surface, or on database failure.
+    pub async fn readable_surface_placements_for_route(
+        &self,
+        surface: SurfaceTarget,
+        requirement: PlacementReadRequirement<'_>,
+        object_key: Option<&str>,
+        selection: Option<&RoutePlacementSelection>,
+    ) -> Result<PlacementReadPlan> {
+        let Some(selection) = selection else {
+            return self.readable_surface_placements(surface, requirement).await;
+        };
+        if selection.placement_id.is_none() && selection.placement_policy_revision_id.is_none() {
+            return self.readable_surface_placements(surface, requirement).await;
+        }
+        if selection.placement_id.is_some() && selection.placement_policy_revision_id.is_some() {
+            bail!("route cannot specify both a pinned placement and a placement policy");
+        }
+
+        if let Some(pinned_id) = selection.placement_id {
+            let mut plan = self
+                .readable_surface_placements_with_kinds(surface, requirement, false)
+                .await?;
+            plan.candidates
+                .retain(|placement| placement.id == pinned_id);
+            return Ok(plan);
+        }
+
+        let Some(revision_id) = selection.placement_policy_revision_id.as_deref() else {
+            return self.readable_surface_placements(surface, requirement).await;
+        };
+        let revision = self
+            .placement_policy_revision(revision_id)
+            .await?
+            .context("route placement policy revision does not exist")?;
+        if revision.state != "published" {
+            bail!("route placement policy revision is not published");
+        }
+        if revision.surface != surface {
+            bail!("route placement policy revision belongs to another surface");
+        }
+        let (groups, members) = self.placement_policy_revision_shape(revision_id).await?;
+
+        // Mutable registry pointers are never served from shard placements.
+        let allow_shards = revision.spec.kind == "hash_partition"
+            && !matches!(
+                requirement,
+                PlacementReadRequirement::RegistryCurrentPublication(_)
+            );
+        let base_plan = self
+            .readable_surface_placements_with_kinds(surface, requirement, allow_shards)
+            .await?;
+
+        let eligible_by_id: std::collections::HashMap<i64, SurfacePlacementRecord> = base_plan
+            .candidates
+            .into_iter()
+            .map(|placement| (placement.id, placement))
+            .collect();
+
+        let mut selected = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        let mut push_group = |group_id: &str, bucket: Option<i64>, permit_shards: bool| {
+            for member in members.iter().filter(|member| member.group_id == group_id) {
+                if member.placement_kind == "shard" {
+                    if !permit_shards {
+                        continue;
+                    }
+                    let Some(bucket) = bucket else {
+                        continue;
+                    };
+                    let (Some(start), Some(end)) = (member.range_start, member.range_end) else {
+                        continue;
+                    };
+                    if !(start <= bucket && bucket < end) {
+                        continue;
+                    }
+                }
+                if let Some(placement) = eligible_by_id.get(&member.placement_id)
+                    && seen.insert(placement.id)
+                {
+                    selected.push(placement.clone());
+                }
+            }
+        };
+
+        match revision.spec.kind.as_str() {
+            "ordered_failover" => {
+                for group in groups.iter().filter(|group| group.purpose == "ordered") {
+                    push_group(&group.group_id, None, false);
+                }
+            }
+            "local_then_remote" => {
+                let is_local = match (
+                    selection.verified_local_boundary.as_ref(),
+                    revision.spec.local_boundary_id.as_deref(),
+                    revision.spec.local_boundary_revision,
+                ) {
+                    (
+                        Some((request_boundary, request_rev)),
+                        Some(policy_boundary),
+                        Some(policy_rev),
+                    ) if request_boundary == policy_boundary && *request_rev == policy_rev => {
+                        self.boundary_revision_is_active_and_verified(policy_boundary, policy_rev)
+                            .await?
+                    }
+                    _ => false,
+                };
+                if is_local {
+                    for group in groups.iter().filter(|group| group.purpose == "local") {
+                        push_group(&group.group_id, None, false);
+                    }
+                    if revision.spec.allow_remote_fallback == Some(true) {
+                        for group in groups.iter().filter(|group| group.purpose == "remote") {
+                            push_group(&group.group_id, None, false);
+                        }
+                    }
+                } else {
+                    for group in groups.iter().filter(|group| group.purpose == "remote") {
+                        push_group(&group.group_id, None, false);
+                    }
+                }
+            }
+            "hash_partition" => {
+                let effective_key = match requirement {
+                    PlacementReadRequirement::ImmutableObject(key)
+                    | PlacementReadRequirement::RegistryCurrentPublication(key) => Some(key),
+                    PlacementReadRequirement::Untracked => object_key,
+                };
+                if allow_shards && let Some(key) = effective_key {
+                    let partition_key = self.surface_object_partition_key(surface, key).await?;
+                    let (_, bucket) = aos_hub_model::delivery::hash_range_v1(&partition_key);
+                    let bucket = i64::from(bucket);
+                    for group in groups.iter().filter(|group| {
+                        group.purpose == "hash_range"
+                            && group.range_start.is_some_and(|start| start <= bucket)
+                            && group.range_end.is_some_and(|end| bucket < end)
+                    }) {
+                        push_group(&group.group_id, Some(bucket), true);
+                    }
+                }
+                for group in groups
+                    .iter()
+                    .filter(|group| group.purpose == "complete_fallback")
+                {
+                    push_group(&group.group_id, None, false);
+                }
+            }
+            other => bail!("unsupported placement policy kind '{other}'"),
+        }
+
+        Ok(PlacementReadPlan {
+            has_configured_placements: base_plan.has_configured_placements,
+            has_policy_only_shards: false,
+            candidates: selected,
+            miss_is_inconsistent: base_plan.miss_is_inconsistent,
+        })
+    }
+
+    async fn boundary_revision_is_active_and_verified(
+        &self,
+        boundary_id: &str,
+        revision: i64,
+    ) -> Result<bool> {
+        Ok(self
+            .backend
+            .query_opt(
+                "SELECT 1
+                 FROM network_policy_revisions r
+                 JOIN network_policy_revision_lifecycle l
+                   ON l.boundary_id = r.boundary_id AND l.revision = r.revision
+                 JOIN network_policy_observations o
+                   ON o.boundary_id = r.boundary_id AND o.revision = r.revision
+                 WHERE r.boundary_id = ?1 AND r.revision = ?2
+                   AND l.state = 'active'
+                   AND o.state = 'verified'
+                   AND o.protected_transport_observed = r.protected_transport_required
+                   AND o.trusted_ingress_observed = r.trusted_ingress_kind",
+                &vals![boundary_id, revision],
+            )
+            .await?
+            .is_some())
+    }
+
+    async fn surface_object_partition_key(
+        &self,
+        surface: SurfaceTarget,
+        object_key: &str,
+    ) -> Result<[u8; 32]> {
         let (registry_id, cache_id) = surface.ids();
-        let eligibility = "p.effective_read_enabled = 1
+        let row = self
+            .backend
+            .query_opt(
+                "SELECT partition_key FROM surface_objects
+                 WHERE (registry_id = ?1 OR cache_id = ?2)
+                   AND object_key = ?3
+                   AND lifecycle_state = 'active'",
+                &vals![registry_id, cache_id, object_key],
+            )
+            .await?;
+        if let Some(row) = row
+            && let Some(bytes) = row.get::<Option<Vec<u8>>>(0)?
+            && let Ok(key) = <[u8; 32]>::try_from(bytes.as_slice())
+        {
+            return Ok(key);
+        }
+        Ok(sha2::Sha256::digest(object_key.as_bytes()).into())
+    }
+
+    async fn readable_surface_placements_with_kinds(
+        &self,
+        surface: SurfaceTarget,
+        requirement: PlacementReadRequirement<'_>,
+        allow_shards: bool,
+    ) -> Result<PlacementReadPlan> {
+        let (registry_id, cache_id) = surface.ids();
+        let kind_clause = if allow_shards {
+            "p.kind IN ('complete', 'shard')"
+        } else {
+            "p.kind = 'complete'"
+        };
+        let eligibility = format!(
+            "p.effective_read_enabled = 1
             AND p.state IN ('ready', 'degraded')
-            AND p.kind = 'complete'
+            AND {kind_clause}
             AND p.completeness = 'complete'
-            AND p.derived_role <> 'archive'";
+            AND p.derived_role <> 'archive'"
+        );
         let (sql, values) = match requirement {
             PlacementReadRequirement::RegistryCurrentPublication(object_key) => {
                 let Some(registry_id) = registry_id else {

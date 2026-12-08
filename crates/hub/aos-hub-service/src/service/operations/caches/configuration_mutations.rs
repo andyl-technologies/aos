@@ -171,7 +171,33 @@ impl RpcService {
         if placement.cache_id.is_none() || !placement.effective_read_enabled {
             anyhow::bail!("cache read presign requires an effective cache placement");
         }
-        self.presign_placement(placement, path, now, None, None)
+        self.presign_surface_read_for_method(
+            placement,
+            path,
+            aos_hub_model::delivery_http::DeliveryMethod::Get,
+            now,
+        )
+        .await
+    }
+
+    /// Mints a method-scoped HTTPS presigned URL (`GET` or `HEAD`) for one
+    /// readable surface placement.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the placement is not read-enabled, the origin
+    /// binding is not HTTPS, credential resolution fails, or SigV4 signing fails.
+    pub async fn presign_surface_read_for_method(
+        &self,
+        placement: &aos_hub_db::db::SurfacePlacementRecord,
+        path: &str,
+        method: aos_hub_model::delivery_http::DeliveryMethod,
+        now: i64,
+    ) -> anyhow::Result<Option<String>> {
+        if !placement.effective_read_enabled {
+            anyhow::bail!("read presign requires a read-enabled placement");
+        }
+        self.presign_placement_for_read_method(placement, path, method, now)
             .await
     }
 
@@ -200,12 +226,12 @@ impl RpcService {
         path: &str,
         range_header: Option<&str>,
     ) -> Result<Option<axum::response::Response>, RpcError> {
-        self.cache_serve_with_cache_policy(auth, cache, path, range_header, true)
+        self.cache_serve_with_cache_policy(auth, cache, path, range_header, true, None)
             .await
     }
 
     /// Serves one binary-cache object with an explicit route-level shared
-    /// cacheability decision.
+    /// cacheability decision and optional route placement selection.
     ///
     /// A response is shared-cacheable only when the route posture is anonymous
     /// with no ingress assertion (`route_allows_shared_cache == true`), the
@@ -221,6 +247,7 @@ impl RpcService {
         path: &str,
         range_header: Option<&str>,
         route_allows_shared_cache: bool,
+        placement_selection: Option<&aos_hub_db::db::RoutePlacementSelection>,
     ) -> Result<Option<axum::response::Response>, RpcError> {
         use axum::http::header;
         // As for registries, discard the route's potentially stale snapshot.
@@ -258,17 +285,18 @@ impl RpcService {
             let surface = SurfaceTarget::BinaryCache(cache.id);
             let requirement = placement_read::requirement_for_path(surface, path);
             return self
-                .hybrid_surface_delivery(surface, path, requirement, cacheable)
+                .hybrid_surface_delivery(surface, path, requirement, cacheable, placement_selection)
                 .await;
         }
 
         let requested = parse_byte_range(range_header);
-        match placement_read::stream_from_placements(
+        match placement_read::stream_from_placements_for_route(
             self.db.as_ref(),
             self.surface.as_ref(),
             SurfaceTarget::BinaryCache(cache.id),
             path,
             requested,
+            placement_selection,
         )
         .await
         .map_err(RpcError::surface_read)?
@@ -529,15 +557,21 @@ impl RpcService {
         path: &str,
         requirement: PlacementReadRequirement<'_>,
         cacheable: bool,
+        placement_selection: Option<&aos_hub_db::db::RoutePlacementSelection>,
     ) -> Result<Option<axum::response::Response>, RpcError> {
-        use crate::placement_read::classify_read_error;
         use crate::placement_read::ReadFailureClass;
-        use aos_hub_db::hybrid_ingress::HybridDeliveryTarget;
+        use crate::placement_read::classify_read_error;
         use aos_hub_db::hybrid_ingress::HYBRID_DELIVERY_HEADER;
+        use aos_hub_db::hybrid_ingress::HybridDeliveryTarget;
 
         let plan = self
             .db
-            .readable_surface_placements(surface, requirement)
+            .readable_surface_placements_for_route(
+                surface,
+                requirement,
+                Some(path),
+                placement_selection,
+            )
             .await
             .map_err(RpcError::surface_read)?;
         if !plan.has_configured_placements

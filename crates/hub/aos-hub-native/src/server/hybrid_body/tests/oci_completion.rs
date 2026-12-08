@@ -51,9 +51,54 @@ async fn current_registry() -> (Arc<Database>, String) {
         })
         .await
         .unwrap();
+    const LOCAL_BOUNDARY_ID: &str = "boundary:completion-local";
+    db.create_network_policy(
+        LOCAL_BOUNDARY_ID,
+        "instance",
+        None,
+        "completion-local",
+        &aos_hub_db::db::NetworkPolicyIdentitySpec::SourceAllowlist {
+            logical_id: "completion-local".into(),
+        },
+        &aos_hub_db::db::NetworkPolicyRevisionSpec {
+            protected_transport_required: false,
+            trusted_ingress_kind: "none".into(),
+            trusted_ingress_configuration: "{}".into(),
+            source_allowlist_cidrs: Some(r#"["127.0.0.1/32","::1/128"]"#.into()),
+            probe_location_configuration: "probe:completion-local".into(),
+        },
+        "test",
+        "completion-local-boundary",
+    )
+    .await
+    .unwrap();
+    db.reconcile_network_policy_revision(LOCAL_BOUNDARY_ID, 1, "verified", false, "none", None, 1)
+        .await
+        .unwrap();
+    let default_cas = aos_hub_db::db::NetworkPolicyDefaultCas {
+        boundary_resource_version: 1,
+        previous_revision: None,
+        previous_resource_version: None,
+    };
+    db.activate_network_policy_revision(
+        LOCAL_BOUNDARY_ID,
+        1,
+        "overlap",
+        Some(&default_cas),
+        2,
+        "system",
+        None,
+        "test",
+        None,
+        &[],
+        &[],
+        &[],
+    )
+    .await
+    .unwrap();
     db.grant_consumer_scope(
         GrantResource::NetworkPolicy {
-            id: "instance:public",
+            id: LOCAL_BOUNDARY_ID,
         },
         &owner.stable_id,
         "explicit",
@@ -76,7 +121,7 @@ async fn current_registry() -> (Arc<Database>, String) {
         "https",
         &EndpointHostInput::Ipv4([127, 0, 0, 1]),
         443,
-        "instance:public",
+        LOCAL_BOUNDARY_ID,
         &endpoint_spec,
         Some(1),
         "test",
@@ -173,8 +218,8 @@ async fn current_registry() -> (Arc<Database>, String) {
     let bearer = keys.mint(&auth, 900).unwrap();
     let claims = keys.verify(&bearer).unwrap();
     let scope = db.registry_authorization_scope(registry).await.unwrap();
-    assert!(!db
-        .direct_iam_statements(
+    assert!(
+        !db.direct_iam_statements(
             &claims,
             &scope,
             Permission::Publish,
@@ -182,7 +227,8 @@ async fn current_registry() -> (Arc<Database>, String) {
         )
         .await
         .unwrap()
-        .is_empty());
+        .is_empty()
+    );
     let registry = db.registry_by_id(registry).await.unwrap().unwrap();
     let repository = aos_oci_types::RepositoryName::parse("repo").unwrap();
     let oci = keys
