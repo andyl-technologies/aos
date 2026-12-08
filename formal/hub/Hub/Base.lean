@@ -18,6 +18,8 @@ The types every module uses for time, versions, and keyed state.
 
 * `Map.empty_get`, `Map.set_same`, `Map.set_other`, `Map.erase_same`,
   `Map.erase_other`: what a lookup returns after a write or a delete.
+* `Map.set_get`, `Map.erase_get`: the same read backwards, from a lookup that
+  found something to where it came from.
 -/
 
 namespace Hub
@@ -67,6 +69,28 @@ def erase (m : Map κ ν) (k : κ) : Map κ ν :=
 /-- A delete leaves every other key alone. -/
 @[simp] theorem erase_other (m : Map κ ν) {j k : κ} (apart : j ≠ k) : m.erase k j = m j := by
   simp [erase, apart]
+
+/-- A lookup that finds something after a write found the written value at
+the written key, or the old value at another key. -/
+theorem set_get {m : Map κ ν} {j k : κ} {v found : ν} (lookup : m.set k v j = some found) :
+    (j = k ∧ found = v) ∨ (j ≠ k ∧ m j = some found) := by
+  by_cases same : j = k
+  · subst same
+    rw [set_same] at lookup
+    exact .inl ⟨rfl, (Option.some.inj lookup).symm⟩
+  · rw [set_other m v same] at lookup
+    exact .inr ⟨same, lookup⟩
+
+/-- A lookup that finds something after a delete is at another key, and found
+what was there before. -/
+theorem erase_get {m : Map κ ν} {j k : κ} {found : ν} (lookup : m.erase k j = some found) :
+    j ≠ k ∧ m j = some found := by
+  by_cases same : j = k
+  · subst same
+    rw [erase_same] at lookup
+    cases lookup
+  · rw [erase_other m same] at lookup
+    exact ⟨same, lookup⟩
 
 end Map
 

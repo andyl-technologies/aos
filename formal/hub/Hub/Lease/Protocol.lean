@@ -31,8 +31,8 @@ design and what backs each guard; this module is its definition.
   current holder's.
 * `check_sound`, `check_complete`: the decision accepts exactly the allowed
   steps.
-* `replay_reaches`, `trace_reaches`: a replay takes
-  only steps of the protocol.
+* `replay_reaches`, `trace_reaches`: a replay takes only steps of the
+  protocol.
 -/
 
 namespace Hub.Lease
@@ -187,7 +187,7 @@ current holder's. -/
 theorem holds_iff [DecidableEq τ] {s : State α τ ρ} {a : α} :
     holds s a = true ↔
       ∃ c h, s.memory a = some c ∧ s.holder = some h ∧ h.token = c.token := by
-  cases hm : s.memory a <;> cases hh : s.holder <;> simp [holds, hm, hh]
+  cases remembered : s.memory a <;> cases held : s.holder <;> simp [holds, remembered, held]
 
 /-- When a step may happen.
 
@@ -265,44 +265,38 @@ def reason (s : State α τ ρ) : Event α τ ρ → Refusal
 
 /-- Decides whether a step is allowed, and says why not. -/
 def check [DecidableEq τ] (s : State α τ ρ) (e : Event α τ ρ) : Except Refusal Unit :=
-  if Allowed s e then .ok () else .error (reason s e)
+  checkWith Allowed reason s e
 
 /-- A step the check accepts is allowed. -/
 theorem check_sound [DecidableEq τ] {s : State α τ ρ} {e : Event α τ ρ}
-    (accepted : check s e = .ok ()) :
-    Allowed s e := by
-  unfold check at accepted
-  split at accepted
-  · assumption
-  · cases accepted
+    (accepted : check s e = .ok ()) : Allowed s e :=
+  checkWith_iff.mp accepted
 
 /-- An allowed step is accepted. -/
-theorem check_complete [DecidableEq τ] {s : State α τ ρ} {e : Event α τ ρ} (allowed : Allowed s e) :
-    check s e = .ok () := by
-  simp [check, allowed]
+theorem check_complete [DecidableEq τ] {s : State α τ ρ} {e : Event α τ ρ}
+    (allowed : Allowed s e) : check s e = .ok () :=
+  checkWith_iff.mpr allowed
 
 /-- Replays steps from a state, stopping at the first refusal. -/
 def replay [DecidableEq α] [DecidableEq τ] (tm : Timing) (s : State α τ ρ)
-    (events : List (Event α τ ρ)) :
-    Except (Nat × Refusal) (State α τ ρ) :=
+    (events : List (Event α τ ρ)) : Except (Nat × Refusal) (State α τ ρ) :=
   replayFrom check (apply tm) 0 s events
 
 /-- Replays steps from a state, recording for each whether it was accepted. A
 refused step changes nothing and the replay continues. -/
-def trace [DecidableEq α] [DecidableEq τ] (tm : Timing) (s : State α τ ρ) (events : List (Event α τ ρ)) :
-    List (Except Refusal Unit) × State α τ ρ :=
+def trace [DecidableEq α] [DecidableEq τ] (tm : Timing) (s : State α τ ρ)
+    (events : List (Event α τ ρ)) : List (Except Refusal Unit) × State α τ ρ :=
   traceWith check (apply tm) s events
 
 /-- A replay that finishes took only steps of the protocol, so every theorem
 about reachable states holds of its result. -/
 theorem replay_reaches [DecidableEq α] [DecidableEq τ] {events : List (Event α τ ρ)}
-    {s t : State α τ ρ}
-    (done : replay tm s events = .ok t) : Star (Step tm) s t :=
+    {s t : State α τ ρ} (done : replay tm s events = .ok t) : Star (Step tm) s t :=
   replayFrom_reaches (fun _ _ => check_sound) done
 
 /-- A trace takes only steps of the protocol. -/
-theorem trace_reaches [DecidableEq α] [DecidableEq τ] (events : List (Event α τ ρ)) (s : State α τ ρ) :
-    Star (Step tm) s (trace tm s events).2 :=
+theorem trace_reaches [DecidableEq α] [DecidableEq τ] (events : List (Event α τ ρ))
+    (s : State α τ ρ) : Star (Step tm) s (trace tm s events).2 :=
   traceWith_reaches (fun _ _ => check_sound) s events
 
 end Hub.Lease

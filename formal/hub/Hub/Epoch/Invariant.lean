@@ -18,7 +18,6 @@ them valid because the instantiation proved its mutation class harmless
 
 ## Theorems
 
-* `set_get`, `erase_get`: what a lookup finds after a write or a delete.
 * `Inv.initial`, `Inv.step`, `Inv.reach`: the invariant holds initially, is
   kept by every step, and so holds in every reachable state.
 * `apply_plan_valid`: a plan that may be applied is valid for the resource it
@@ -40,6 +39,8 @@ them valid because the instantiation proved its mutation class harmless
 
 namespace Hub.Epoch
 
+open Map (set_get erase_get)
+
 variable {σ μ π κ : Type} {sys : System σ μ π} {quiet : μ → Bool}
 
 /-! ## The invariant -/
@@ -59,27 +60,6 @@ structure Inv (sys : System σ μ π) (s : State σ π κ) : Prop where
   applied_bounded : ∀ a ∈ s.applied, a.epoch < s.epoch
   /-- Applied plans were captured at strictly increasing epochs. -/
   applied_ordered : s.applied.Pairwise fun newer older => older.epoch < newer.epoch
-
-/-- A lookup after a write is the written value at that key and the old value
-elsewhere. -/
-theorem set_get [DecidableEq κ] {ν : Type} {m : Map κ ν} {a b : κ} {x y : ν}
-    (h : m.set a x b = some y) : (b = a ∧ y = x) ∨ (b ≠ a ∧ m b = some y) := by
-  by_cases hb : b = a
-  · subst hb
-    rw [Map.set_same] at h
-    exact .inl ⟨rfl, (Option.some.inj h).symm⟩
-  · rw [Map.set_other m x hb] at h
-    exact .inr ⟨hb, h⟩
-
-/-- A lookup that finds something after a delete is at another key. -/
-theorem erase_get [DecidableEq κ] {ν : Type} {m : Map κ ν} {a b : κ} {y : ν}
-    (h : m.erase a b = some y) : b ≠ a ∧ m b = some y := by
-  by_cases hb : b = a
-  · subst hb
-    rw [Map.erase_same] at h
-    cases h
-  · rw [Map.erase_other m hb] at h
-    exact ⟨hb, h⟩
 
 /-- A resource before any mutation or collection satisfies the invariant. -/
 theorem Inv.initial (sys : System σ μ π) (resource : σ) :

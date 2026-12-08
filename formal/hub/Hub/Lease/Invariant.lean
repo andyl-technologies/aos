@@ -19,7 +19,6 @@ single actor per generation.
 
 ## Theorems
 
-* `set_get`, `erase_get`: what a lookup finds after a write or a delete.
 * `Inv.initial`, `Inv.acquire`, `Inv.renew`, `Inv.write`, `Inv.release`,
   `Inv.crash`, `Inv.step`, `Inv.reach`: the invariant holds initially, is kept
   by each step, and so holds in every reachable state.
@@ -49,6 +48,7 @@ single actor per generation.
 namespace Hub.Lease
 
 open Hub.Clock
+open Map (set_get erase_get)
 
 variable {α τ ρ : Type} [DecidableEq α] [DecidableEq τ] {tm : Timing}
 
@@ -81,29 +81,6 @@ structure Inv (s : State α τ ρ) : Prop where
   log_bounded : ∀ c ∈ s.log, c.generation ≤ s.generation
   /-- Writes committed in generation order. -/
   log_ordered : s.log.Pairwise fun newer older => older.generation ≤ newer.generation
-
-omit [DecidableEq τ] in
-/-- A lookup after a write is the written value at that key and the old value
-elsewhere. -/
-theorem set_get {m : Map α (Claim τ)} {a b : α} {x c : Claim τ} (h : m.set a x b = some c) :
-    (b = a ∧ c = x) ∨ (b ≠ a ∧ m b = some c) := by
-  by_cases hb : b = a
-  · subst hb
-    rw [Map.set_same] at h
-    exact .inl ⟨rfl, (Option.some.inj h).symm⟩
-  · rw [Map.set_other m x hb] at h
-    exact .inr ⟨hb, h⟩
-
-omit [DecidableEq τ] in
-/-- A lookup that finds something after a delete is at another key. -/
-theorem erase_get {m : Map α (Claim τ)} {a b : α} {c : Claim τ} (h : m.erase a b = some c) :
-    b ≠ a ∧ m b = some c := by
-  by_cases hb : b = a
-  · subst hb
-    rw [Map.erase_same] at h
-    cases h
-  · rw [Map.erase_other m hb] at h
-    exact ⟨hb, h⟩
 
 omit [DecidableEq α] [DecidableEq τ] in
 /-- The lease before anyone has held it satisfies the invariant. -/
@@ -261,7 +238,7 @@ theorem Inv.step {s t : State α τ ρ} (inv : Inv s) (step : Step tm s t) : Inv
 
 /-- The invariant holds in every state reachable from one where it holds. -/
 theorem Inv.reach {s t : State α τ ρ} (run : Star (Step tm) s t) (inv : Inv s) : Inv t :=
-  Star.invariant (inv := Inv) (fun _ _ i st => Inv.step i st) run inv
+  Star.invariant (fun _ _ kept step => kept.step step) run inv
 
 /-! ## Safety -/
 
@@ -277,12 +254,16 @@ theorem step_extends {s t : State α τ ρ} (step : Step tm s t) :
     s.generation ≤ t.generation ∧ (∀ g ∈ s.grants, g ∈ t.grants) ∧
       ∀ c ∈ t.log, c ∈ s.log ∨ s.generation ≤ c.generation := by
   obtain ⟨e, _, rfl⟩ := step
+  -- A step that leaves the generation, the grants, and the log alone.
+  have untouched : s.generation ≤ s.generation ∧ (∀ g ∈ s.grants, g ∈ s.grants) ∧
+      ∀ c ∈ s.log, c ∈ s.log ∨ s.generation ≤ c.generation :=
+    ⟨Nat.le_refl _, fun _ hg => hg, fun _ hc => .inl hc⟩
   cases e with
   | acquire a now token =>
     exact ⟨Nat.le_succ _, fun g hg => List.mem_cons_of_mem _ hg, fun c hc => .inl hc⟩
   | renew a now =>
     simp only [apply]
-    split <;> exact ⟨Nat.le_refl _, fun g hg => hg, fun c hc => .inl hc⟩
+    split <;> exact untouched
   | write a now v =>
     simp only [apply]
     split
@@ -291,9 +272,9 @@ theorem step_extends {s t : State α τ ρ} (step : Step tm s t) :
       rcases hc with rfl | hc
       · exact .inr (Nat.le_refl _)
       · exact .inl hc
-    · exact ⟨Nat.le_refl _, fun g hg => hg, fun c hc => .inl hc⟩
-  | release a => exact ⟨Nat.le_refl _, fun g hg => hg, fun c hc => .inl hc⟩
-  | crash a => exact ⟨Nat.le_refl _, fun g hg => hg, fun c hc => .inl hc⟩
+    · exact untouched
+  | release a => exact untouched
+  | crash a => exact untouched
 
 /-- Over any run the generation never decreases, grants are never forgotten,
 and every write committed during the run carries a generation at least the
@@ -345,30 +326,30 @@ new token. -/
 theorem stale_token_never_current {s t : State α τ ρ} (run : Star (Step tm) s t)
     {g : Grant α τ} (hg : g ∈ s.grants) (stale : ∀ h, s.holder = some h → h.token ≠ g.token) :
     ∀ h, t.holder = some h → h.token ≠ g.token := by
-  have both : g ∈ t.grants ∧ ∀ h, t.holder = some h → h.token ≠ g.token := by
-    refine Star.invariant
-      (inv := fun u => g ∈ u.grants ∧ ∀ h, u.holder = some h → h.token ≠ g.token)
-      ?_ run ⟨hg, stale⟩
-    rintro u _ ⟨hgu, staleU⟩ ⟨e, allowed, rfl⟩
-    cases e with
-    | acquire a now token =>
-      refine ⟨List.mem_cons_of_mem _ hgu, fun h hh => ?_⟩
-      simp only [apply, Option.some.injEq] at hh
-      subst hh
-      exact fun same => unused_iff.mp allowed.2 g hgu same.symm
-    | renew a now =>
-      obtain ⟨c, h, hm, hh, tok⟩ := holds_iff.mp allowed
-      simp only [apply, hm]
-      refine ⟨hgu, fun h' hh' => ?_⟩
-      simp only [Option.some.injEq] at hh'
-      subst hh'
-      exact fun same => staleU h hh (tok.trans same)
-    | write a now v =>
-      simp only [apply]
-      split <;> exact ⟨hgu, staleU⟩
-    | release a => exact ⟨hgu, fun h hh => nomatch hh⟩
-    | crash a => exact ⟨hgu, staleU⟩
-  exact both.2
+  -- The grant has to be carried along: an acquisition is refused the token
+  -- only because the grant is still on record.
+  refine (Star.invariant
+    (inv := fun u => g ∈ u.grants ∧ ∀ h, u.holder = some h → h.token ≠ g.token)
+    ?_ run ⟨hg, stale⟩).2
+  rintro u _ ⟨hgu, staleU⟩ ⟨e, allowed, rfl⟩
+  cases e with
+  | acquire a now token =>
+    refine ⟨List.mem_cons_of_mem _ hgu, fun h hh => ?_⟩
+    simp only [apply, Option.some.injEq] at hh
+    subst hh
+    exact fun same => unused_iff.mp allowed.2 g hgu same.symm
+  | renew a now =>
+    obtain ⟨c, h, hm, hh, tok⟩ := holds_iff.mp allowed
+    simp only [apply, hm]
+    refine ⟨hgu, fun h' hh' => ?_⟩
+    simp only [Option.some.injEq] at hh'
+    subst hh'
+    exact fun same => staleU h hh (tok.trans same)
+  | write a now v =>
+    simp only [apply]
+    split <;> exact ⟨hgu, staleU⟩
+  | release a => exact ⟨hgu, fun h hh => nomatch hh⟩
+  | crash a => exact ⟨hgu, staleU⟩
 
 omit [DecidableEq α] in
 /-- A write by a holder that was taken over is refused, and so changes
@@ -383,7 +364,7 @@ theorem superseded_write_refused {s : State α τ ρ} {a : α} {c : Claim τ} (n
     rw [remembers] at hm
     cases hm
     exact stale h hh tok
-  simp [check, refused, reason, remembers]
+  simp [check, checkWith, refused, reason, remembers]
 
 omit [DecidableEq τ] in
 /-- A crash changes no durable field: the holder record, the generation, and
