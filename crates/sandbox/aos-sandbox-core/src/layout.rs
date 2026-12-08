@@ -53,6 +53,8 @@ pub enum Item<'a> {
     Work,
     /// Indirect Nix GC root symlinks.
     GcRoots,
+    /// Host-layered Nix configuration modules bind-mounted read-only at `/run/host/config`.
+    Config,
     /// Named snapshot directory.
     Snapshot(&'a str),
     /// Named immutable export directory.
@@ -74,6 +76,7 @@ impl Item<'_> {
             Self::OverlayWork => "overlay-work".to_string(),
             Self::Work => "work".to_string(),
             Self::GcRoots => "gcroots".to_string(),
+            Self::Config => "config".to_string(),
             Self::Snapshot(name) => format!("snapshots/{name}"),
             Self::Exported(name) => format!("exports/{name}"),
             Self::Cache(index) => format!("caches/{index}"),

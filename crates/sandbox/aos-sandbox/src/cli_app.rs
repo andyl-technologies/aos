@@ -164,17 +164,18 @@ fn execute_invocation(sock_path: &Path, inv: &Invocation) -> Result<i32, (i32, S
                 return Ok(status_code);
             }
             let base_spec = build_spec_from_flags(sock_path, inv, None, Some(&status_reply))?;
+            let config_modules = load_config_modules_from_flags(inv)?;
             let dry_run = has_flag(inv, "dry-run");
-            let reply = rpc_simple(
-                sock_path,
-                &json!({
-                    "version": 1,
-                    "do": "configure",
-                    "sandbox": id,
-                    "spec": base_spec.to_json(),
-                    "dry_run": dry_run,
-                }),
-            )?;
+            let mut req_obj = Map::new();
+            req_obj.insert("version".to_string(), json!(1));
+            req_obj.insert("do".to_string(), json!("configure"));
+            req_obj.insert("sandbox".to_string(), json!(id));
+            req_obj.insert("spec".to_string(), base_spec.to_json());
+            req_obj.insert("dry_run".to_string(), json!(dry_run));
+            if let Some(mods) = config_modules {
+                req_obj.insert("config_modules".to_string(), json!(mods));
+            }
+            let reply = rpc_simple(sock_path, &Value::Object(req_obj))?;
             let code = check_reply(&reply)?;
             if code == 0 && dry_run {
                 return Ok(print_dry_run_plan(&reply, json_output));
@@ -926,6 +927,8 @@ fn cmd_create(sock_path: &Path, inv: &Invocation) -> Result<i32, (i32, String)> 
     };
     let has_seed = seed_path.is_some();
 
+    let config_modules = load_config_modules_from_flags(inv)?;
+
     let mut req_obj = Map::new();
     req_obj.insert("version".to_string(), json!(1));
     req_obj.insert("do".to_string(), json!("create"));
@@ -936,6 +939,9 @@ fn cmd_create(sock_path: &Path, inv: &Invocation) -> Result<i32, (i32, String)> 
     );
     req_obj.insert("seed".to_string(), json!(has_seed));
     req_obj.insert("dry_run".to_string(), json!(dry_run));
+    if let Some(mods) = config_modules {
+        req_obj.insert("config_modules".to_string(), json!(mods));
+    }
     if let Some(tref) = seed_terrane_flag {
         req_obj.insert(
             "seed_terrane".to_string(),
@@ -1920,6 +1926,12 @@ fn print_status_human(reply: &Value) {
         let names: Vec<&str> = atts.iter().filter_map(Value::as_str).collect();
         println!("attachments:\t{}", names.join(", "));
     }
+    if let Some(mods) = reply.get("configModules").and_then(Value::as_array)
+        && !mods.is_empty()
+    {
+        let names: Vec<&str> = mods.iter().filter_map(Value::as_str).collect();
+        println!("config:\t\t{}", names.join(", "));
+    }
     if let Some(res) = reply.get("residue").and_then(Value::as_array)
         && !res.is_empty()
     {
@@ -2626,4 +2638,86 @@ fn apply_spec_overlay(spec: &mut Spec, overlay: &Value) -> Result<(), (i32, Stri
             .collect();
     }
     Ok(())
+}
+
+const MAX_CONFIG_MODULES: usize = 32;
+const MAX_CONFIG_MODULE_BYTES: u64 = 1_048_576;
+
+/// Reads `--config <path.nix>` modules using the caller's unprivileged
+/// credentials and normalizes each filename to a deterministic `00-host-NN-*`
+/// entrypoint name accepted by `apm config add`.
+fn load_config_modules_from_flags(inv: &Invocation) -> Result<Option<Vec<Value>>, (i32, String)> {
+    let paths = flag_values(inv, "config");
+    if paths.is_empty() {
+        return Ok(None);
+    }
+    if paths.len() > MAX_CONFIG_MODULES {
+        return Err((
+            2,
+            format!(
+                "too many --config modules (got {}, max {MAX_CONFIG_MODULES})",
+                paths.len()
+            ),
+        ));
+    }
+
+    let mut modules = Vec::with_capacity(paths.len());
+    for (idx, raw_path) in paths.into_iter().enumerate() {
+        let path = Path::new(raw_path);
+        let meta = fs::metadata(path)
+            .map_err(|e| (1, format!("read --config `{raw_path}` metadata: {e}")))?;
+        if !meta.is_file() {
+            return Err((2, format!("--config `{raw_path}` is not a regular file")));
+        }
+        if meta.len() > MAX_CONFIG_MODULE_BYTES {
+            return Err((
+                2,
+                format!(
+                    "--config `{raw_path}` exceeds maximum size of {MAX_CONFIG_MODULE_BYTES} bytes"
+                ),
+            ));
+        }
+
+        let content = fs::read_to_string(path)
+            .map_err(|e| (1, format!("read --config `{raw_path}` as UTF-8: {e}")))?;
+        if content.contains('\0') {
+            return Err((2, format!("--config `{raw_path}` contains NUL bytes")));
+        }
+
+        let raw_stem = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("module")
+            .strip_suffix(".nix")
+            .unwrap_or_else(|| {
+                path.file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("module")
+            });
+        let sanitized: String = raw_stem
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') {
+                    c
+                } else {
+                    '-'
+                }
+            })
+            .take(48)
+            .collect();
+        let trimmed = sanitized.trim_matches(|c| c == '.' || c == '-');
+        let stem = if trimmed.is_empty() {
+            "module"
+        } else {
+            trimmed
+        };
+        let name = format!("00-host-{idx:02}-{stem}.nix");
+
+        modules.push(json!({
+            "name": name,
+            "content": content,
+        }));
+    }
+
+    Ok(Some(modules))
 }

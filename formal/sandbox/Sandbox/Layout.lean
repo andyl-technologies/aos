@@ -25,6 +25,7 @@ user and no sandbox can read it directly.
 | `sandboxes/ID/upper/`, `overlay-work/` | The overlay's upper and work directories; stored IDs are the sandbox's view. | `aos-sbx-rootfs` |
 | `sandboxes/ID/work/` | The workspace, mounted at `/work`. | `aos-sbx-rootfs`, `aos-sbx-tree` |
 | `sandboxes/ID/gcroots/` | One symbolic link per registered store root, each an indirect GC root. | `aos-sbx-store` |
+| `sandboxes/ID/config/` | Host-layered `.nix` configuration modules bind-mounted read-only at `/run/host/config`. | daemon |
 | `sandboxes/ID/snapshots/NAME/` | `upper/`, `work/`, `roots.json`, `gcroots/`: one snapshot. | `aos-sbx-rootfs` |
 | `sandboxes/ID/exports/NAME/` | One export: an immutable tree. | `aos-sbx-tree` |
 | `sandboxes/ID/caches/N/` | `data/` and `overlay-work/` of the spec's Nth cache. | `aos-sbx-rootfs` |
@@ -100,6 +101,7 @@ inductive Item where
   | overlayWork
   | work
   | gcroots
+  | config
   | snapshot (name : Text)
   | exported (name : Text)
   | cache (index : Nat)
@@ -114,6 +116,7 @@ def Item.relative : Item → Text
   | .overlayWork => t!"overlay-work"
   | .work => t!"work"
   | .gcroots => t!"gcroots"
+  | .config => t!"config"
   | .snapshot name => t!"snapshots/" ++ name
   | .exported name => t!"exports/" ++ name
   | .cache index => t!"caches/" ++ decimal index

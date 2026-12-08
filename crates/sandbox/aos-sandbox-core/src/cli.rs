@@ -372,6 +372,7 @@ const fn flag_switch(long: &'static str) -> FlagDef {
 const CONFIGURE_FLAGS: &[FlagDef] = &[
     flag_one("image", ValueKind::StorePath),
     flag_many("root", ValueKind::StorePath),
+    flag_many("config", ValueKind::Path),
     flag_one("memory", ValueKind::Size),
     flag_one("cpu", ValueKind::Number),
     flag_one("tasks", ValueKind::Number),
@@ -395,6 +396,7 @@ const CONFIGURE_FLAGS: &[FlagDef] = &[
 const CREATE_FLAGS: &[FlagDef] = &[
     flag_one("image", ValueKind::StorePath),
     flag_many("root", ValueKind::StorePath),
+    flag_many("config", ValueKind::Path),
     flag_one("memory", ValueKind::Size),
     flag_one("cpu", ValueKind::Number),
     flag_one("tasks", ValueKind::Number),

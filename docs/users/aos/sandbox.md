@@ -74,6 +74,67 @@ aos sandbox create build --profile rust-dev --memory 4G
 aos sandbox create ci --spec ./sandbox-spec.json --dry-run --json
 ```
 
+## Native AOS Nix configuration (first-boot layering, live APM, and declarative host sandboxes)
+
+Sandboxes run the same native AOS abilities and `apm` runtime (`AOS_RUNTIME=container`)
+as containerized and bare-metal AOS hosts. You can configure a sandbox using standard
+AOS Nix modules in three composable ways:
+
+1. **First-boot cloud-init-style `--config` layering**: pass one or more `.nix` modules
+   at creation or reconfiguration time; the host stages them read-only at `/run/host/config`,
+   and guest `aos-sandbox-config.service` adopts and activates them via `apm config apply`
+   before `multi-user.target` (so `aos sandbox start` returns only once converged):
+
+   ```sh
+   aos sandbox create app --memory 512M --disk 512M --config ./app-policy.nix
+   aos sandbox start app
+
+   # Later update the host-layered modules (interactive runtime modules stay intact)
+   aos sandbox stop app
+   aos sandbox configure app --config ./app-policy-v2.nix
+   aos sandbox start app
+   ```
+
+2. **Hot runtime updates via `apm config`**: inside any running sandbox, add, apply,
+   diff, or roll back Nix modules live without restarting:
+
+   ```sh
+   aos sandbox exec app -- apm config add /work/override.nix --name 50-override.nix
+   aos sandbox exec app -- apm config apply
+   aos sandbox exec app -- apm config rollback --generation 1
+   ```
+
+3. **Declarative host-side sandboxes (`aos.sandbox.sandboxes.<name>`)**: declare
+   persistent sandboxes directly in the host Nix configuration, reconciled on activation
+   by `aos-sandbox-reconcile.service`:
+
+   ```nix
+   {
+     aos.sandbox = {
+       enable = true;
+       sandboxes.worker = {
+         autoStart = true;
+         memory = 512 * 1024 * 1024;
+         disk = 512 * 1024 * 1024;
+         roots = [ pkgs.ripgrep ];
+         configFiles = [ ./worker-base.nix ];
+         configuration = ''
+           { ... }: {
+             aos.users.groups.worker.gid = 2200;
+             aos.users.users.worker = {
+               uid = 2200;
+               group = "worker";
+               home = "/var/empty";
+               shell = "/bin/bash";
+               description = "Sandbox Worker";
+             };
+           }
+         '';
+       };
+     };
+   }
+   ```
+
 ## Snapshots, branching, and hibernation
 
 ```sh
