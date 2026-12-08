@@ -399,6 +399,28 @@ in
       assert "complete -F _aos_sandbox aos-sandbox" in run_as("alice", "aos-sandbox completions bash")
       assert "hibernate" in run_as("alice", "aos-sandbox completions fish")
 
+      #     h) Interactive shell UX, `--start`, guest user/group resolution, supplementary groups,
+      #        and login profile (`AOS_SANDBOX_NAME`, `XDG_RUNTIME_DIR`, `/bin/bash -l`).
+      rc_stopped, out_stopped, _ = vm.execute(_as_cmd("alice", "aos-sandbox shell alpha </dev/null 2>&1"))
+      out_stopped_s = out_stopped.decode("utf-8", "replace") if isinstance(out_stopped, bytes) else out_stopped
+      assert rc_stopped != 0 and "--start" in out_stopped_s, (rc_stopped, out_stopped_s)
+
+      shell_probe = "printf 'PROBE:%s|%s|%s|%s|%s|%s|%s\\n' \"$(id -u)\" \"$(id -g)\" \"$USER\" \"$SHELL\" \"$AOS_SANDBOX_NAME\" \"$XDG_RUNTIME_DIR\" \"$GREETING\"; test -d \"$XDG_RUNTIME_DIR\" && echo XDG_OK; exit\n"
+      shell_out = run_as(
+          "alice",
+          f"printf '%s' {shlex.quote(shell_probe)} | aos-sandbox shell --start --user sandbox --env GREETING=hi alpha",
+      )
+      assert "sandbox@alpha:/work$" in shell_out, shell_out
+      assert "PROBE:1000|1000|sandbox|/bin/bash|alpha|/run/user/1000|hi" in shell_out, shell_out
+      assert "XDG_OK" in shell_out, shell_out
+
+      run_as("alice", "aos-sandbox exec alpha -- /bin/sh -c 'echo devs:x:2050:sandbox >> /etc/group'")
+      groups_out = run_as("alice", "aos-sandbox exec --user sandbox alpha -- id -Gn").strip().split()
+      assert "sandbox" in groups_out and "devs" in groups_out, groups_out
+      assert run_as("alice", "aos-sandbox exec --user sandbox --group devs alpha -- id -g").strip() == "2050"
+      fail_as("alice", "aos-sandbox exec --user ghost alpha -- true")
+      run_as("alice", "aos-sandbox stop alpha")
+
       # 11. Clean teardown.
       run_as("alice", "aos-sandbox stop secbox")
       run_as("alice", "aos-sandbox remove secbox")

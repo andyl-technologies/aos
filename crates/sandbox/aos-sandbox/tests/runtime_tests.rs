@@ -1069,3 +1069,145 @@ fn terrane_bridge_publish_resolve_materialize_and_policy_checks() {
     .expect("parse refresh");
     assert_eq!(ref_inv.command.words, &["refresh"]);
 }
+
+#[test]
+fn guest_identity_resolution_and_login_shell_ux() {
+    use aos_sandbox::daemon_server::{resolve_guest_identity_from_root, select_login_shell_argv};
+    use aos_sandbox_core::cli::parse;
+    use aos_sandbox_core::spec::{Limits, Network, Spec};
+    use aos_sandbox_core::wire::ExecCommand;
+
+    let tmp = tempfile::TempDir::new().expect("tempdir");
+    fs::create_dir_all(tmp.path().join("etc")).expect("mkdir etc");
+    fs::write(
+        tmp.path().join("etc/passwd"),
+        concat!(
+            "root:x:0:0:root:/root:/bin/bash\n",
+            "sandbox:x:1000:1000:sandbox:/home/sandbox:/bin/bash\n",
+            "nobody:x:65534:65534:nobody:/:/bin/false\n",
+        ),
+    )
+    .expect("write passwd");
+    fs::write(
+        tmp.path().join("etc/group"),
+        concat!(
+            "root:x:0:\n",
+            "sandbox:x:1000:\n",
+            "wheel:x:10:sandbox,root\n",
+            "devs:x:2000:sandbox\n",
+        ),
+    )
+    .expect("write group");
+
+    let spec = Spec {
+        version: 1,
+        name: "dev".to_string(),
+        base: "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-base".to_string(),
+        roots: Vec::new(),
+        limits: Limits {
+            memory: 1_073_741_824,
+            cpu: 100,
+            tasks: 256,
+            disk: 1_073_741_824,
+        },
+        fuse: false,
+        network: Network {
+            dns: false,
+            allow: Vec::new(),
+            publish: Vec::new(),
+        },
+        caches: Vec::new(),
+        attachments: Vec::new(),
+        secrets: Vec::new(),
+        sockets: Vec::new(),
+        user: 0,
+        group: 0,
+        workdir: "/work".to_string(),
+        env: Vec::new(),
+    };
+
+    let base_cmd = ExecCommand {
+        argv: vec!["/bin/sh".to_string(), "-i".to_string()],
+        env: Vec::new(),
+        user: None,
+        group: None,
+        workdir: None,
+        tty: true,
+        detach: false,
+        limit: 1_048_576,
+    };
+
+    // 1. Named user resolves UID, primary GID, account shell, and supplementary groups.
+    let by_name = resolve_guest_identity_from_root(
+        tmp.path(),
+        &spec,
+        &base_cmd,
+        Some("sandbox"),
+        None,
+    )
+    .expect("resolve sandbox");
+    assert_eq!(by_name.uid, 1000);
+    assert_eq!(by_name.gid, 1000);
+    assert_eq!(by_name.groups, vec![1000, 10, 2000]);
+    assert_eq!(by_name.account.name, "sandbox");
+    assert_eq!(by_name.account.home, "/home/sandbox");
+    assert_eq!(by_name.account.shell, "/bin/bash");
+
+    // 2. Numeric --user without --group inherits user's primary GID from guest /etc/passwd.
+    let mut uid_only_cmd = base_cmd.clone();
+    uid_only_cmd.user = Some(1000);
+    let by_uid = resolve_guest_identity_from_root(tmp.path(), &spec, &uid_only_cmd, None, None)
+        .expect("resolve uid 1000");
+    assert_eq!(by_uid.uid, 1000);
+    assert_eq!(by_uid.gid, 1000);
+    assert_eq!(by_uid.groups, vec![1000, 10, 2000]);
+
+    // 3. Explicit --group by name overrides primary GID while retaining supplementary memberships.
+    let by_group_name = resolve_guest_identity_from_root(
+        tmp.path(),
+        &spec,
+        &base_cmd,
+        Some("sandbox"),
+        Some("devs"),
+    )
+    .expect("resolve group devs");
+    assert_eq!(by_group_name.uid, 1000);
+    assert_eq!(by_group_name.gid, 2000);
+    assert_eq!(by_group_name.groups, vec![2000, 10]);
+
+    // 4. Unknown guest user or group fails closed.
+    assert!(
+        resolve_guest_identity_from_root(tmp.path(), &spec, &base_cmd, Some("ghost"), None)
+            .is_err()
+    );
+    assert!(
+        resolve_guest_identity_from_root(tmp.path(), &spec, &base_cmd, None, Some("nogrp"))
+            .is_err()
+    );
+
+    // 5. Login shell selection uses account shell with `-l` and falls back for nologin shells.
+    assert_eq!(
+        select_login_shell_argv("/bin/bash"),
+        vec!["/bin/bash".to_string(), "-l".to_string()]
+    );
+    assert_eq!(
+        select_login_shell_argv("/bin/false"),
+        vec!["/bin/sh".to_string(), "-i".to_string()]
+    );
+
+    // 6. CLI parses `shell --start --user sandbox --group devs --env FOO=bar dev`.
+    let shell_inv = parse(&[
+        "shell".to_string(),
+        "--start".to_string(),
+        "--user".to_string(),
+        "sandbox".to_string(),
+        "--group".to_string(),
+        "devs".to_string(),
+        "--env".to_string(),
+        "FOO=bar".to_string(),
+        "dev".to_string(),
+    ])
+    .expect("parse shell flags");
+    assert_eq!(shell_inv.command.words, &["shell"]);
+    assert_eq!(shell_inv.args, vec!["dev".to_string()]);
+}

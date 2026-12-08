@@ -225,6 +225,8 @@ inductive Kind where
   | switch
   /-- Signal number (`1..64`) or POSIX signal name (`TERM`, `SIGKILL`, ...). -/
   | signal
+  /-- A guest user or group: a name or a numeric ID. -/
+  | user
   /-- Anything. -/
   | free
   deriving Repr, DecidableEq
@@ -275,6 +277,7 @@ def accepts : Kind → Text → Bool
   | .phase, raw => [t!"stopped", t!"running", t!"frozen", t!"removed"].contains raw
   | .switch, raw => raw = t!"on" || raw = t!"off"
   | .signal, raw => (signal? raw).isSome
+  | .user, raw => validName raw || (number? raw).isSome
   | .free, _ => true
 
 /-! ## Commands -/
@@ -325,8 +328,8 @@ def runFlags : List Flag :=
   [switch t!"tty", switch t!"no-tty", switch t!"no-stdin", switch t!"detach",
    one t!"output-limit" .size, one t!"stdout-limit" .size, one t!"stderr-limit" .size,
    one t!"timeout" .number, one t!"shell" .free,
-   one t!"user" .number, one t!"group" .number,
-   one t!"workdir" .free, many t!"env" .assign]
+   one t!"user" .user, one t!"group" .user,
+   one t!"workdir" .free, many t!"env" .assign, switch t!"start"]
 
 /-- The sandbox argument every per-sandbox command starts with. -/
 def box : Text × Kind := (t!"sandbox", .sandbox)
@@ -360,7 +363,10 @@ def commands : List Command :=
    ⟨[t!"stats"], [box], false, [switch t!"json"], t!"stats"⟩,
    ⟨[t!"wait"], [box], false, [one t!"for" .phase, one t!"timeout" .number], t!"wait"⟩,
    ⟨[t!"exec"], [box], true, runFlags, t!"exec"⟩,
-   ⟨[t!"shell"], [box], false, [one t!"user" .number, one t!"workdir" .free], t!"exec"⟩,
+   ⟨[t!"shell"], [box], false,
+      [one t!"user" .user, one t!"group" .user, one t!"workdir" .free,
+       many t!"env" .assign, switch t!"start"],
+      t!"exec"⟩,
    ⟨[t!"forward"], [box, (t!"ports", .free)], false, [], t!"dial"⟩,
    ⟨[t!"job", t!"list"], [box], false, [switch t!"json"], t!"job"⟩,
    ⟨[t!"job", t!"logs"], [box, (t!"job", .number)], false, [switch t!"follow"], t!"job"⟩,

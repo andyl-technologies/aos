@@ -2912,14 +2912,26 @@ async fn handle_exec(
         return Ok(());
     }
     if next(phase, Op::Exec).is_none() {
-        send_simple_audited(
-            config,
+        if write_audit(
+            &config.audit_socket,
+            &AuditRecord {
+                verb: "exec".to_string(),
+                sandbox: Some(id),
+                peer_uid: peer.uid,
+                peer_pid,
+                result: WireResult::Decided(Response::Rejected),
+                created: None,
+                detail: None,
+            },
+        )
+        .is_err()
+        {
+            let _ = write_json_frame(stream, &json!({"version": 1, "result": "unavailable"}));
+            return Ok(());
+        }
+        let _ = write_json_frame(
             stream,
-            "exec",
-            Some(id),
-            peer,
-            peer_pid,
-            WireResult::Decided(Response::Rejected),
+            &json!({"version": 1, "result": "rejected", "phase": phase.as_str()}),
         );
         return Ok(());
     }
@@ -2936,6 +2948,53 @@ async fn handle_exec(
         return Ok(());
     }
 
+    let root_path = PathBuf::from(Runtime::Root.path(id));
+    let user_name = raw_req.get("user_name").and_then(Value::as_str);
+    let group_name = raw_req.get("group_name").and_then(Value::as_str);
+    let resolved = match resolve_guest_identity_from_root(
+        &root_path,
+        &sbx.spec,
+        &command,
+        user_name,
+        group_name,
+    ) {
+        Ok(res) => res,
+        Err(msg) => {
+            if write_audit(
+                &config.audit_socket,
+                &AuditRecord {
+                    verb: "exec".to_string(),
+                    sandbox: Some(id),
+                    peer_uid: peer.uid,
+                    peer_pid,
+                    result: WireResult::Invalid,
+                    created: None,
+                    detail: Some(msg.clone()),
+                },
+            )
+            .is_err()
+            {
+                let _ = write_json_frame(stream, &json!({"version": 1, "result": "unavailable"}));
+                return Ok(());
+            }
+            let _ = write_json_frame(
+                stream,
+                &json!({"version": 1, "result": "invalid", "message": msg}),
+            );
+            return Ok(());
+        }
+    };
+
+    let argv = if raw_req
+        .get("login_shell")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+    {
+        select_login_shell_argv(&resolved.account.shell)
+    } else {
+        command.argv.clone()
+    };
+
     if write_audit(
         &config.audit_socket,
         &AuditRecord {
@@ -2945,7 +3004,7 @@ async fn handle_exec(
             peer_pid,
             result: WireResult::Decided(Response::Ok),
             created: None,
-            detail: command.argv.first().cloned(),
+            detail: argv.first().cloned(),
         },
     )
     .is_err()
@@ -2954,10 +3013,21 @@ async fn handle_exec(
         return Ok(());
     }
 
-    let (uid, gid) = identity(&sbx.spec, &command);
-    let account = lookup_sandbox_account(id, uid);
     let term = raw_req.get("term").and_then(Value::as_str);
-    let env_entries: Vec<Value> = environment(&sbx.spec, &account, &command, term)
+    let mut env_pairs = environment(&sbx.spec, &resolved.account, &command, term);
+    let mut insert_default_env = |key: &str, val: String| {
+        if !env_pairs.iter().any(|(k, _)| k == key) {
+            env_pairs.push((key.to_string(), EnvValue::Literal(val)));
+        }
+    };
+    insert_default_env("AOS_SANDBOX_NAME", sbx.spec.name.clone());
+    insert_default_env("AOS_SANDBOX_ID", id.to_string());
+    let user_runtime_dir = format!("/run/user/{}", resolved.uid);
+    if command.tty || root_path.join(user_runtime_dir.trim_start_matches('/')).is_dir() {
+        insert_default_env("XDG_RUNTIME_DIR", user_runtime_dir);
+    }
+
+    let env_entries: Vec<Value> = env_pairs
         .into_iter()
         .map(|(k, v)| match v {
             EnvValue::Literal(val) => json!({"name": k, "value": val}),
@@ -2967,11 +3037,12 @@ async fn handle_exec(
 
     let job = json!({
         "do": "spawn",
-        "argv": command.argv,
+        "argv": argv,
         "env": env_entries,
         "cwd": workdir(&sbx.spec, &command),
-        "uid": uid,
-        "gid": gid,
+        "uid": resolved.uid,
+        "gid": resolved.gid,
+        "groups": resolved.groups,
         "tty": command.tty,
         "rows": raw_req.get("rows").and_then(Value::as_u64).unwrap_or(24),
         "cols": raw_req.get("cols").and_then(Value::as_u64).unwrap_or(80),
@@ -5440,33 +5511,189 @@ fn cleanup_sandbox_views(id: u64) {
     }
 }
 
-fn lookup_sandbox_account(id: u64, uid: u32) -> Account {
-    let passwd_path = Path::new(&Runtime::Root.path(id)).join("etc/passwd");
-    if let Ok(contents) = fs::read_to_string(&passwd_path) {
-        for line in contents.lines() {
-            let trimmed = line.trim();
-            if trimmed.is_empty() || trimmed.starts_with('#') {
-                continue;
-            }
-            let parts: Vec<&str> = trimmed.split(':').collect();
-            if parts.len() >= 7 && parts[2].parse::<u32>().ok() == Some(uid) {
-                return Account {
-                    name: parts[0].to_string(),
-                    home: if parts[5].is_empty() {
-                        "/work".to_string()
-                    } else {
-                        parts[5].to_string()
-                    },
-                    shell: if parts[6].is_empty() {
-                        "/bin/sh".to_string()
-                    } else {
-                        parts[6].to_string()
-                    },
-                };
-            }
+/// Resolved guest execution identity derived from guest `/etc/passwd` and `/etc/group`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedGuestIdentity {
+    /// Numeric guest UID.
+    pub uid: u32,
+    /// Numeric guest primary GID.
+    pub gid: u32,
+    /// Primary plus supplementary guest GIDs (primary GID first, deduplicated).
+    pub groups: Vec<u32>,
+    /// Account metadata (`name`, `home`, `shell`).
+    pub account: Account,
+}
+
+struct PasswdEntry {
+    name: String,
+    uid: u32,
+    gid: u32,
+    home: String,
+    shell: String,
+}
+
+fn parse_guest_passwd(root: &Path) -> Vec<PasswdEntry> {
+    let mut entries = Vec::new();
+    let Ok(contents) = fs::read_to_string(root.join("etc/passwd")) else {
+        return entries;
+    };
+    for line in contents.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let parts: Vec<&str> = trimmed.split(':').collect();
+        if parts.len() < 7 {
+            continue;
+        }
+        let (Ok(uid), Ok(gid)) = (parts[2].parse::<u32>(), parts[3].parse::<u32>()) else {
+            continue;
+        };
+        entries.push(PasswdEntry {
+            name: parts[0].to_string(),
+            uid,
+            gid,
+            home: if parts[5].is_empty() {
+                "/work".to_string()
+            } else {
+                parts[5].to_string()
+            },
+            shell: if parts[6].is_empty() {
+                "/bin/sh".to_string()
+            } else {
+                parts[6].to_string()
+            },
+        });
+    }
+    entries
+}
+
+fn lookup_guest_group_id(root: &Path, group_name: &str) -> Option<u32> {
+    let contents = fs::read_to_string(root.join("etc/group")).ok()?;
+    for line in contents.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let parts: Vec<&str> = trimmed.split(':').collect();
+        if parts.len() >= 3 && parts[0] == group_name {
+            return parts[2].parse::<u32>().ok();
         }
     }
-    default_account(uid)
+    None
+}
+
+fn lookup_guest_supplementary_groups(root: &Path, username: &str, primary_gid: u32) -> Vec<u32> {
+    let mut groups = vec![primary_gid];
+    let Ok(contents) = fs::read_to_string(root.join("etc/group")) else {
+        return groups;
+    };
+    for line in contents.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let parts: Vec<&str> = trimmed.split(':').collect();
+        if parts.len() < 4 {
+            continue;
+        }
+        let Ok(gid) = parts[2].parse::<u32>() else {
+            continue;
+        };
+        if parts[3]
+            .split(',')
+            .any(|member| !member.is_empty() && member.trim() == username)
+            && !groups.contains(&gid)
+        {
+            groups.push(gid);
+        }
+    }
+    groups
+}
+
+/// Resolves guest UID, primary GID, supplementary GIDs, and account metadata
+/// from a sandbox root's `/etc/passwd` and `/etc/group`.
+///
+/// When an explicit `--user` (name or UID) is supplied without an explicit
+/// `--group`, the user's primary GID from guest `/etc/passwd` is selected
+/// instead of inheriting the sandbox default GID.
+///
+/// # Errors
+/// Returns a descriptive error string when a named guest user or group does
+/// not exist in the sandbox's `/etc/passwd` or `/etc/group`.
+pub fn resolve_guest_identity_from_root(
+    root: &Path,
+    spec: &Spec,
+    command: &aos_sandbox_core::wire::ExecCommand,
+    user_name: Option<&str>,
+    group_name: Option<&str>,
+) -> Result<ResolvedGuestIdentity, String> {
+    let passwd = parse_guest_passwd(root);
+    let (default_uid, default_gid) = identity(spec, command);
+
+    let (uid, passwd_entry) = if let Some(name) = user_name {
+        let entry = passwd
+            .into_iter()
+            .find(|e| e.name == name)
+            .ok_or_else(|| format!("unknown guest user `{name}`"))?;
+        (entry.uid, Some(entry))
+    } else {
+        let entry = passwd.into_iter().find(|e| e.uid == default_uid);
+        (default_uid, entry)
+    };
+
+    let explicit_user = user_name.is_some() || command.user.is_some();
+    let gid = if let Some(gname) = group_name {
+        lookup_guest_group_id(root, gname)
+            .ok_or_else(|| format!("unknown guest group `{gname}`"))?
+    } else if let Some(g) = command.group {
+        g
+    } else if explicit_user {
+        passwd_entry.as_ref().map_or(default_gid, |e| e.gid)
+    } else {
+        default_gid
+    };
+
+    let account = match passwd_entry {
+        Some(entry) => Account {
+            name: entry.name,
+            home: entry.home,
+            shell: entry.shell,
+        },
+        None => default_account(uid),
+    };
+
+    let groups = lookup_guest_supplementary_groups(root, &account.name, gid);
+
+    Ok(ResolvedGuestIdentity {
+        uid,
+        gid,
+        groups,
+        account,
+    })
+}
+
+/// Selects the interactive login shell argv for `aos sandbox shell`.
+///
+/// Uses the guest account's configured login shell with `-l` when it is a
+/// usable shell path, falling back to `["/bin/sh", "-i"]` for non-login shells
+/// such as `/bin/false` or `/sbin/nologin`.
+#[must_use]
+pub fn select_login_shell_argv(account_shell: &str) -> Vec<String> {
+    let trimmed = account_shell.trim();
+    if trimmed.is_empty()
+        || matches!(
+            trimmed,
+            "/bin/false"
+                | "/usr/bin/false"
+                | "/sbin/nologin"
+                | "/usr/sbin/nologin"
+                | "/bin/nologin"
+        )
+    {
+        return vec!["/bin/sh".to_string(), "-i".to_string()];
+    }
+    vec![trimmed.to_string(), "-l".to_string()]
 }
 
 fn default_account(uid: u32) -> Account {

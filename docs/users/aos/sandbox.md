@@ -36,12 +36,12 @@ aos sandbox limits
 # Dry-run spec and policy validation
 aos sandbox create dev --memory 1G --disk 2G --dry-run
 
-# Create, start, and enter an interactive shell
+# Create and enter an interactive login shell (auto-starting if stopped, resolving guest usernames)
 aos sandbox create dev --memory 1G --disk 2G --dns on
-aos sandbox start dev
-aos sandbox shell dev
+aos sandbox shell --start --user sandbox dev
 
-# Run a single command with a timeout or shell string
+# Run a single command with a timeout, guest user/group, or shell string
+aos sandbox exec --user sandbox --env MODE=debug dev -- id
 aos sandbox exec --timeout 30 --shell "ls -la /work" dev
 
 # Cleanly hibernate (snapshot + stop) and later resume

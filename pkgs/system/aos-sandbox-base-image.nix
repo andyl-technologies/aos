@@ -138,9 +138,9 @@ in
           # Multi-user guest accounts: root, systemd-journal, sandbox (UID 1000),
           # nixbld1..32 (UID 30001..30032, GID 30000), and nobody.
           cat > "$root/etc/passwd" << 'EOF'
-          root:x:0:0:root:/root:/bin/sh
+          root:x:0:0:root:/root:/bin/bash
           systemd-journal:x:190:190:systemd-journal:/:/bin/false
-          sandbox:x:1000:1000:sandbox:/home/sandbox:/bin/sh
+          sandbox:x:1000:1000:sandbox:/home/sandbox:/bin/bash
           nobody:x:65534:65534:nobody:/:/bin/false
           EOF
 
@@ -182,6 +182,36 @@ in
           ID=aos-sandbox
           VERSION_ID="0.2"
           PRETTY_NAME="AOS Sandbox Base Image"
+          EOF
+
+          # Interactive login profile and bash configuration with sandbox-aware prompt.
+          cat > "$root/etc/profile" << 'EOF'
+          export PATH="/run/current-system/sw/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+          if [ -z "''${XDG_RUNTIME_DIR:-}" ]; then
+            _uid="$(id -u 2>/dev/null || true)"
+            if [ -n "$_uid" ] && [ -d "/run/user/$_uid" ]; then
+              export XDG_RUNTIME_DIR="/run/user/$_uid"
+            fi
+            unset _uid
+          fi
+          if [ -n "''${BASH_VERSION:-}" ]; then
+            if [ -f /etc/bash.bashrc ]; then
+              . /etc/bash.bashrc
+            fi
+            if [ -f "$HOME/.bashrc" ]; then
+              . "$HOME/.bashrc"
+            fi
+          fi
+          EOF
+
+          cat > "$root/etc/bash.bashrc" << 'EOF'
+          case $- in
+            *i*) ;;
+            *) return ;;
+          esac
+          _sbx_host="''${AOS_SANDBOX_NAME:-$(hostname 2>/dev/null || echo sandbox)}"
+          PS1="\u@''${_sbx_host}:\w\$ "
+          unset _sbx_host
           EOF
 
           # Empty machine-id mountpoint so guest systemd initializes a fresh ephemeral ID.
@@ -238,7 +268,7 @@ in
           [Service]
           Type=oneshot
           RemainAfterExit=yes
-          ExecStart=/bin/sh -c 'mkdir -p /home/sandbox /var/tmp /var/empty /nix/var/nix/daemon-socket /nix/var/nix/builds && chmod 1777 /var/tmp && chmod 0755 /root /home /home/sandbox && chown 1000:1000 /home/sandbox && chmod 0555 /var/empty'
+          ExecStart=/bin/sh -c 'mkdir -p /home/sandbox /var/tmp /var/empty /run/user/0 /run/user/1000 /nix/var/nix/daemon-socket /nix/var/nix/builds && chmod 1777 /var/tmp && chmod 0755 /root /home /home/sandbox && chown 1000:1000 /home/sandbox && chmod 0700 /run/user/0 /run/user/1000 && chown 0:0 /run/user/0 && chown 1000:1000 /run/user/1000 && chmod 0555 /var/empty'
           EOF
 
           cat > "$u/systemd-journald.socket" << 'EOF'

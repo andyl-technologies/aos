@@ -956,6 +956,28 @@ fn cmd_create(sock_path: &Path, inv: &Invocation) -> Result<i32, (i32, String)> 
 
 fn cmd_exec(sock_path: &Path, inv: &Invocation, is_shell: bool) -> Result<i32, (i32, String)> {
     let id = resolve_sandbox_id(sock_path, &inv.args[0])?;
+
+    if has_flag(inv, "start") {
+        let status = rpc_simple(
+            sock_path,
+            &json!({"version": 1, "do": "status", "sandbox": id}),
+        )?;
+        let status_code = check_reply(&status)?;
+        if status_code != 0 {
+            return Ok(status_code);
+        }
+        if status.get("phase").and_then(Value::as_str) == Some("stopped") {
+            let started = rpc_simple(
+                sock_path,
+                &json!({"version": 1, "do": "start", "sandbox": id, "secrets": {}}),
+            )?;
+            let start_code = check_reply(&started)?;
+            if start_code != 0 {
+                return Ok(start_code);
+            }
+        }
+    }
+
     let detach = !is_shell && has_flag(inv, "detach");
     let no_tty = has_flag(inv, "no-tty");
     let tty = if detach || no_tty {
@@ -1004,6 +1026,9 @@ fn cmd_exec(sock_path: &Path, inv: &Invocation, is_shell: bool) -> Result<i32, (
     req.insert("tty".to_string(), json!(tty));
     req.insert("detach".to_string(), json!(detach));
     req.insert("limit".to_string(), json!(limit));
+    if is_shell {
+        req.insert("login_shell".to_string(), json!(true));
+    }
     if let Some(t) = flag_value(inv, "timeout").and_then(|s| s.parse::<u64>().ok()) {
         req.insert("timeout".to_string(), json!(t));
     }
@@ -1013,11 +1038,19 @@ fn cmd_exec(sock_path: &Path, inv: &Invocation, is_shell: bool) -> Result<i32, (
     if let Some(el) = flag_value(inv, "stderr-limit").and_then(parse_size) {
         req.insert("stderr_limit".to_string(), json!(el));
     }
-    if let Some(u) = flag_value(inv, "user").and_then(|s| s.parse::<u32>().ok()) {
-        req.insert("user".to_string(), json!(u));
+    if let Some(raw_user) = flag_value(inv, "user") {
+        if let Ok(u) = raw_user.parse::<u32>() {
+            req.insert("user".to_string(), json!(u));
+        } else {
+            req.insert("user_name".to_string(), json!(raw_user));
+        }
     }
-    if let Some(g) = flag_value(inv, "group").and_then(|s| s.parse::<u32>().ok()) {
-        req.insert("group".to_string(), json!(g));
+    if let Some(raw_group) = flag_value(inv, "group") {
+        if let Ok(g) = raw_group.parse::<u32>() {
+            req.insert("group".to_string(), json!(g));
+        } else {
+            req.insert("group_name".to_string(), json!(raw_group));
+        }
     }
     if let Some(wd) = flag_value(inv, "workdir") {
         req.insert("workdir".to_string(), json!(wd));
@@ -1036,6 +1069,15 @@ fn cmd_exec(sock_path: &Path, inv: &Invocation, is_shell: bool) -> Result<i32, (
     let reply = read_json_frame(&mut stream).map_err(|e| (125, format!("read exec reply: {e}")))?;
     if reply.get("result").and_then(Value::as_str) != Some("ok") {
         let _ = check_reply(&reply);
+        if reply.get("result").and_then(Value::as_str) == Some("rejected")
+            && reply.get("phase").and_then(Value::as_str) == Some("stopped")
+            && !has_flag(inv, "start")
+        {
+            eprintln!(
+                "hint: sandbox `{}` is stopped; run `aos sandbox start {}` or pass `--start`",
+                inv.args[0], inv.args[0]
+            );
+        }
         return Ok(125);
     }
 
