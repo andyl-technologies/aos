@@ -1,0 +1,22 @@
+[package]
+name = "aos-crypto"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+description = "WASM-safe HMAC-SHA256 envelopes, strict Ed25519 parsing/verification, key-spec parsing, and CSPRNG nonces"
+
+[dependencies]
+aos-core.workspace = true
+base64.workspace = true
+ed25519-dalek.workspace = true
+hmac.workspace = true
+rand.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+zeroize.workspace = true
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+getrandom_03 = { package = "getrandom", version = "0.3", features = ["wasm_js"] }
+
+[lints]
+workspace = true

@@ -444,31 +444,19 @@ fn timestamp_signing_keys(
 }
 
 fn parse_key_paths(values: &[String]) -> Result<BTreeMap<String, PathBuf>> {
-    let mut paths = BTreeMap::new();
-    for value in values {
-        let (key_id, path) = value
-            .split_once('=')
-            .context("key specification must use KEY_ID=PATH")?;
-        if key_id.is_empty()
-            || path.is_empty()
-            || paths
-                .insert(key_id.to_owned(), PathBuf::from(path))
-                .is_some()
-        {
-            bail!("key specifications must contain unique nonempty key ids and paths");
-        }
-    }
-    Ok(paths)
+    aos_crypto::key_spec::parse_key_specs(values)
+        .context("key specifications must contain unique nonempty KEY_ID=PATH entries")
+        .map(|specs| {
+            specs
+                .into_iter()
+                .map(|spec| (spec.key_id.to_owned(), PathBuf::from(spec.path)))
+                .collect()
+        })
 }
 
 fn fresh_nonce(seen: &mut BTreeSet<String>) -> Result<String> {
-    for _ in 0..8 {
-        let nonce = hex::encode(rand::random::<[u8; 32]>());
-        if seen.insert(nonce.clone()) {
-            return Ok(nonce);
-        }
-    }
-    bail!("could not allocate a unique timestamp signer nonce")
+    aos_crypto::nonce::try_unique_random_hex::<32>(seen)
+        .context("could not allocate a unique timestamp signer nonce")
 }
 
 fn read_canonical<T: serde::de::DeserializeOwned>(path: &Path, label: &str) -> Result<T> {

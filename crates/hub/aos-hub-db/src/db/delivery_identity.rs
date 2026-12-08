@@ -11,8 +11,6 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use anyhow::{bail, Context, Result};
-use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
-use rand::Rng as _;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use unicode_normalization::UnicodeNormalization;
@@ -1159,13 +1157,7 @@ pub fn validate_endpoint_revision_spec(spec: &EndpointRevisionSpec) -> Result<()
         bail!("invalid endpoint probe signer provider");
     }
     validate_identity_string(&probe.signer_secret_ref, "probe signer secret reference")?;
-    let public_key = URL_SAFE_NO_PAD
-        .decode(&probe.public_key)
-        .context("endpoint probe public key is not base64url")?;
-    let public_key: [u8; 32] = public_key
-        .try_into()
-        .map_err(|_| anyhow::anyhow!("endpoint probe public key must contain 32 bytes"))?;
-    ed25519_dalek::VerifyingKey::from_bytes(&public_key)
+    aos_crypto::ed25519::parse_verifying_key_base64url(&probe.public_key)
         .context("endpoint probe public key is invalid")?;
     if canonical_json(&probe)? != spec.probe_configuration {
         bail!("probe configuration must use the exact canonical field projection");
@@ -1249,8 +1241,8 @@ impl Database {
                 &vals![now],
             )
             .await?;
-        let random: [u8; 32] = rand::rng().random();
-        let candidate = URL_SAFE_NO_PAD.encode(random);
+        let candidate = aos_crypto::nonce::try_random_base64url_fixed::<32>()
+            .context("generating domain probe challenge nonce")?;
         self.backend
             .execute(
                 "INSERT INTO domain_probe_challenges

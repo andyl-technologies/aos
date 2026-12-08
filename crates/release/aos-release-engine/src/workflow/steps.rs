@@ -538,8 +538,8 @@ impl Driver<'_> {
             authority_key: keys::spec(&authority),
             authority_verification_identity: authority.verification_identity,
             authority_timeout_seconds: config.signer.timeout_seconds,
-            executor_nonce: fresh_nonce(),
-            authority_nonce: fresh_nonce(),
+            executor_nonce: fresh_nonce()?,
+            authority_nonce: fresh_nonce()?,
             qualified_at: "now".to_owned(),
             output: directory.join(if admit { "signed" } else { "prepared" }),
         };
@@ -686,8 +686,8 @@ impl Driver<'_> {
 }
 
 /// Returns a fresh 32-byte lowercase hexadecimal nonce.
-fn fresh_nonce() -> String {
-    hex::encode(rand::random::<[u8; 32]>())
+fn fresh_nonce() -> Result<String> {
+    aos_crypto::nonce::try_random_hex_fixed::<32>().context("generating workflow nonce")
 }
 
 /// Returns the current time as RFC 3339 UTC with second precision.

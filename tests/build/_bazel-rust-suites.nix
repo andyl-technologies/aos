@@ -41,6 +41,7 @@ in rec {
     workspace = rustWorkspace;
     targets = [
       "//crates/core/aos-core:aos_core_test"
+      "//crates/core/aos-crypto:aos_crypto_test"
       "//crates/boot/aos-boot-identity:aos_boot_identity_test"
       "//crates/linux/aos-linux-project-quota:aos_linux_project_quota_test"
       "//crates/artifacts/aos-nar:aos_nar_test"

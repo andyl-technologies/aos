@@ -36,6 +36,7 @@ members = [
     "cli/aos-nix-docs",
 
     "core/aos-core",
+    "core/aos-crypto",
     "core/aos-fs",
     "core/aos-http",
     "core/aos-sshsig",
@@ -283,6 +284,7 @@ aos-linux-project-quota = { path = "linux/aos-linux-project-quota" }
 crucible-store-s3 = { path = "crucible/crucible-store-s3" }
 crucible-campaign = { path = "crucible/crucible-campaign" }
 aos-core = { path = "core/aos-core" }
+aos-crypto = { path = "core/aos-crypto" }
 aos-fs = { path = "core/aos-fs" }
 aos-http = { path = "core/aos-http" }
 aos-sshsig = { path = "core/aos-sshsig" }

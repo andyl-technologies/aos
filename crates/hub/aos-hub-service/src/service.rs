@@ -1881,20 +1881,11 @@ fn normalize_signing_key_mutation(
             "custody must be 'external'; secret-provider custody requires immutable provider-resolution proof",
         ));
     }
-    let bytes = base64::engine::general_purpose::STANDARD_NO_PAD
-        .decode(&request.public_key)
-        .map_err(|_| RpcError::invalid("public_key must be canonical unpadded base64"))?;
-    let bytes: [u8; 32] = bytes
-        .try_into()
-        .map_err(|_| RpcError::invalid("Ed25519 public_key must contain 32 bytes"))?;
-    ed25519_dalek::VerifyingKey::from_bytes(&bytes)
-        .map_err(|_| RpcError::invalid("public_key is not a valid Ed25519 key"))?;
-    if base64::engine::general_purpose::STANDARD_NO_PAD.encode(bytes) != request.public_key {
-        return Err(RpcError::invalid(
-            "public_key must use canonical unpadded base64",
-        ));
-    }
-    let expected_fingerprint = hex::encode(Sha256::digest(bytes));
+    let verifying_key =
+        aos_crypto::ed25519::parse_verifying_key_base64_unpadded(&request.public_key).map_err(
+            |_| RpcError::invalid("public_key must be a valid canonical unpadded base64 Ed25519 key"),
+        )?;
+    let expected_fingerprint = hex::encode(Sha256::digest(verifying_key.as_bytes()));
     if request.public_key_fingerprint != expected_fingerprint {
         return Err(RpcError::invalid(
             "public_key_fingerprint does not match public_key",

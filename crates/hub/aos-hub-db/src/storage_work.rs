@@ -5,7 +5,7 @@
 //! beside storage and returns a bounded semantic result. SQL decisions remain
 //! with Native.
 
-use hmac::{Hmac, Mac as _};
+use aos_core::digest::encode_hex;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 
@@ -914,11 +914,12 @@ impl StorageWorkKey {
         if body.len() > MAX_PLAN_BYTES {
             return Err(StorageWorkError::InvalidPlan);
         }
-        let mut mac =
-            Hmac::<Sha256>::new_from_slice(&self.bytes).map_err(|_| StorageWorkError::WeakKey)?;
-        mac.update(b"aos-storage-work-v1\0");
-        mac.update(body);
-        Ok(hex::encode(mac.finalize().into_bytes()))
+        let tag = aos_crypto::envelope::hmac_sha256_parts(
+            &self.bytes,
+            &[b"aos-storage-work-v1\0", body],
+        )
+        .map_err(|_| StorageWorkError::WeakKey)?;
+        Ok(encode_hex(&tag))
     }
 
     /// Verifies the exact body and parses one bounded storage plan.
@@ -951,15 +952,15 @@ impl StorageWorkKey {
             return Err(StorageWorkError::InvalidPlan);
         }
         let signature = hex::decode(signature).map_err(|_| StorageWorkError::InvalidSignature)?;
-        if signature.len() != 32 {
-            return Err(StorageWorkError::InvalidSignature);
-        }
-        let mut mac =
-            Hmac::<Sha256>::new_from_slice(&self.bytes).map_err(|_| StorageWorkError::WeakKey)?;
-        mac.update(b"aos-storage-work-v1\0");
-        mac.update(body);
-        mac.verify_slice(&signature)
-            .map_err(|_| StorageWorkError::InvalidSignature)
+        aos_crypto::envelope::verify_hmac_sha256_parts(
+            &self.bytes,
+            &[b"aos-storage-work-v1\0", body],
+            &signature,
+        )
+        .map_err(|err| match err {
+            aos_crypto::EnvelopeError::InvalidKey => StorageWorkError::WeakKey,
+            _ => StorageWorkError::InvalidSignature,
+        })
     }
 }
 

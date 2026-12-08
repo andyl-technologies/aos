@@ -16,7 +16,6 @@
 //! ```
 
 use anyhow::{ensure, Result};
-use ed25519_dalek::{Signature, VerifyingKey};
 use serde::{Deserialize, Serialize};
 
 use super::{MirrorAcceptanceArtifact, MirrorAcceptanceExecution};
@@ -430,22 +429,12 @@ impl MirrorPackAcceptanceArtifact {
     ) -> Result<()> {
         mirror.verify(trusted_public_hex, latest_now)?;
         self.validate_unsigned(mirror, latest_now)?;
-        ensure!(
-            valid_direct_digest(trusted_public_hex)
-                && self.signature.len() == 128
-                && self
-                    .signature
-                    .bytes()
-                    .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)),
-            "pack reviewer key or signature malformed"
-        );
-        let public: [u8; 32] = hex::decode(trusted_public_hex)?
-            .try_into()
-            .map_err(|_| anyhow::anyhow!("pack reviewer key malformed"))?;
-        let signature = Signature::from_slice(&hex::decode(&self.signature)?)?;
-        VerifyingKey::from_bytes(&public)?
-            .verify_strict(&self.signing_bytes()?, &signature)
-            .map_err(|_| anyhow::anyhow!("pack inspection acceptance signature invalid"))?;
+        aos_crypto::ed25519::verify_strict_hex(
+            trusted_public_hex,
+            &self.signing_bytes()?,
+            &self.signature,
+        )
+        .map_err(|_| anyhow::anyhow!("pack inspection acceptance signature invalid"))?;
         Ok(())
     }
 

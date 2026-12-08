@@ -12,7 +12,6 @@ use aos_hub_db::storage_authority::external_object::copy::metadata::EXTERNAL_COP
 use aos_hub_db::storage_work::StorageBindingPublication;
 use aos_hub_db::storage_work::StorageWorkKey;
 use aos_hub_db::storage_work::STORAGE_WORK_SIGNATURE_HEADER;
-use rand::TryRngCore as _;
 use worker::{Env, Headers, Method, Request, RequestInit, Response};
 
 use super::super::{
@@ -174,13 +173,11 @@ pub(crate) async fn fetch(mut request: Request, env: &Env) -> worker::Result<Res
         }
         let selector = reply.selector(&query)?;
         let scope = domain.selector_scope(&object, &selector)?;
-        let mut nonce = [0_u8; 32];
-        rand::rngs::OsRng
-            .try_fill_bytes(&mut nonce)
+        let nonce = aos_crypto::nonce::try_random_hex_fixed::<32>()
             .map_err(|_| anyhow::anyhow!("copy lookup correlation unavailable"))?;
         let message = discovery::Request {
             domain: discovery::DOMAIN.into(),
-            nonce: hex::encode(nonce),
+            nonce,
             scope,
             selector,
         };

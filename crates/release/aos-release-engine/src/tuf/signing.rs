@@ -7,7 +7,7 @@
 use std::collections::BTreeSet;
 use std::time::Duration;
 
-use anyhow::{Context as _, Result, bail};
+use anyhow::{Context as _, Result};
 use aos_release_coordinator::signer::ExternalSigner;
 use aos_release_format::canonical;
 use aos_release_format::digest::Sha256Digest;
@@ -186,11 +186,6 @@ pub(super) fn metadata_version<T: Serialize>(metadata: &T) -> Result<u64> {
 }
 
 fn fresh_nonce(seen: &mut BTreeSet<String>) -> Result<String> {
-    for _ in 0..8 {
-        let nonce = hex::encode(rand::random::<[u8; 32]>());
-        if seen.insert(nonce.clone()) {
-            return Ok(nonce);
-        }
-    }
-    bail!("could not allocate a unique TUF signer nonce")
+    aos_crypto::nonce::try_unique_random_hex::<32>(seen)
+        .context("could not allocate a unique TUF signer nonce")
 }

@@ -15,7 +15,7 @@
 //! ```
 
 use aos_oci_types::Sha256Digest;
-use hmac::{Hmac, Mac as _};
+use aos_core::digest::encode_hex;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 
@@ -326,11 +326,9 @@ impl StorageWorkKey {
         if body.len() > MAX_FROZEN_CLEANUP_BYTES {
             return Err(StorageWorkError::InvalidPlan);
         }
-        let mut mac =
-            Hmac::<Sha256>::new_from_slice(&self.bytes).map_err(|_| StorageWorkError::WeakKey)?;
-        mac.update(SIGNATURE_DOMAIN);
-        mac.update(body);
-        Ok(hex::encode(mac.finalize().into_bytes()))
+        let tag = aos_crypto::envelope::hmac_sha256_parts(&self.bytes, &[SIGNATURE_DOMAIN, body])
+            .map_err(|_| StorageWorkError::WeakKey)?;
+        Ok(encode_hex(&tag))
     }
 
     /// Authenticates bounded cleanup bytes before parsing and validating their scope.
@@ -350,12 +348,15 @@ impl StorageWorkKey {
             return Err(StorageWorkError::InvalidPlan);
         }
         let signature = hex::decode(signature).map_err(|_| StorageWorkError::InvalidSignature)?;
-        let mut mac =
-            Hmac::<Sha256>::new_from_slice(&self.bytes).map_err(|_| StorageWorkError::WeakKey)?;
-        mac.update(SIGNATURE_DOMAIN);
-        mac.update(body);
-        mac.verify_slice(&signature)
-            .map_err(|_| StorageWorkError::InvalidSignature)?;
+        aos_crypto::envelope::verify_hmac_sha256_parts(
+            &self.bytes,
+            &[SIGNATURE_DOMAIN, body],
+            &signature,
+        )
+        .map_err(|err| match err {
+            aos_crypto::EnvelopeError::InvalidKey => StorageWorkError::WeakKey,
+            _ => StorageWorkError::InvalidSignature,
+        })?;
 
         let request: StorageFrozenCleanupRequest =
             serde_json::from_slice(body).map_err(|_| StorageWorkError::InvalidPlan)?;

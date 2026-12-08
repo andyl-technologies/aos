@@ -16,7 +16,7 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
-use anyhow::{Result, bail};
+use anyhow::{Context as _, Result, bail};
 use aos_release_format::canonical;
 use aos_release_format::digest::Sha256Digest;
 use aos_release_format::receipt::{
@@ -68,7 +68,8 @@ pub(super) async fn sign<T: Serialize>(
     )?;
     let canonical_payload = canonical::to_vec(payload)?;
     let digest = Sha256Digest::separated(RECEIPT_SIGNATURE_DOMAIN, &canonical_payload);
-    let nonce = hex::encode(rand::random::<[u8; 32]>());
+    let nonce = aos_crypto::nonce::try_random_hex_fixed::<32>()
+        .context("generating release-evidence signing nonce")?;
     let request = SigningRequest {
         schema_version: SIGNING_REQUEST_DOMAIN.to_owned(),
         request_id: format!("{}-{}", scope.artifact_kind, &nonce[..24]),

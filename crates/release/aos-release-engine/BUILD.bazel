@@ -18,6 +18,7 @@ COMMON_DEPS = [
     "//crates/artifacts/aos-oci-types:aos_oci_types",
     "//crates/cli/aos-cli-ui:aos_cli_ui",
     "//crates/core/aos-core:aos_core",
+    "//crates/core/aos-crypto:aos_crypto",
     "//crates/core/aos-fs:aos_fs",
     "//crates/core/aos-http:aos_http",
     "//crates/hub/aos-hub-api:aos_hub_api",

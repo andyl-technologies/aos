@@ -268,7 +268,7 @@ impl StaticSurface {
         let partition = partition_tag_payload(request, tag_object, committed)?;
         let payload = partition.payload();
 
-        let nonce = fresh_nonce();
+        let nonce = fresh_nonce()?;
         let signing = SigningRequest {
             schema_version: SIGNING_REQUEST_DOMAIN.to_owned(),
             request_id: format!(

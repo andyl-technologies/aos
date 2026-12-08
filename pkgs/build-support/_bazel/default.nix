@@ -319,6 +319,7 @@
       "artifacts/aos-nar"
       "artifacts/aos-oci-types"
       "core/aos-core"
+      "core/aos-crypto"
       "core/aos-sshsig"
       "hub/aos-hub-api"
       "hub/aos-hub-console"

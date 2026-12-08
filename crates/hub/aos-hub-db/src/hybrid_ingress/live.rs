@@ -251,15 +251,8 @@ impl HybridIngressKey {
         if bytes.len() > 4096 {
             return Err(HybridIngressError::Malformed);
         }
-        let payload = URL_SAFE_NO_PAD.encode(bytes);
-        let mut mac =
-            HmacSha256::new_from_slice(&self.bytes).map_err(|_| HybridIngressError::WeakKey)?;
-        mac.update(DOMAIN);
-        mac.update(payload.as_bytes());
-        Ok(format!(
-            "{payload}.{}",
-            URL_SAFE_NO_PAD.encode(mac.finalize().into_bytes())
-        ))
+        aos_crypto::envelope::sign_hmac_sha256_compact_domain(&self.bytes, DOMAIN, &bytes)
+            .map_err(map_envelope_error)
     }
 
     /// Authenticates the exact fresh request and purpose before upstream dispatch.
@@ -274,16 +267,14 @@ impl HybridIngressKey {
     ) -> Result<HybridLiveDeliveryTarget, HybridIngressError> {
         validate_assertion(request)?;
         validate_intrinsic_lifetime(request)?;
-        let (payload, bytes, signature_bytes) = decode_compact_frame(compact, 6144)?;
-        if bytes.len() > 4096 {
-            return Err(HybridIngressError::Malformed);
-        }
-        let mut mac =
-            HmacSha256::new_from_slice(&self.bytes).map_err(|_| HybridIngressError::WeakKey)?;
-        mac.update(DOMAIN);
-        mac.update(payload.as_bytes());
-        mac.verify_slice(&signature_bytes)
-            .map_err(|_| HybridIngressError::InvalidSignature)?;
+        let bytes = aos_crypto::envelope::verify_hmac_sha256_compact_domain_bounded(
+            &self.bytes,
+            DOMAIN,
+            compact,
+            Some(6144),
+            Some(4096),
+        )
+        .map_err(map_envelope_error)?;
         let target = correlate_recorded_grant(&bytes, request)?;
         if latest_now < request.issued_at || latest_now >= request.expires_at {
             return Err(HybridIngressError::InvalidTime);

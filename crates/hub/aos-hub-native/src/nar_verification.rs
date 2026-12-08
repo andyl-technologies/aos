@@ -23,9 +23,6 @@ const MAX_NAR_DECOMPRESSION_MEMORY_BYTES: u64 = 256 * 1024 * 1024;
 /// Returns an error when the trusted-key set is empty, the narinfo cannot be
 /// parsed, it has no signature, or no signature verifies with a trusted key.
 pub fn verify_narinfo_signature(narinfo: &str, trusted_keys: &[String]) -> Result<()> {
-    use base64::Engine as _;
-    use ed25519_dalek::{Signature, Verifier, VerifyingKey};
-
     if trusted_keys.is_empty() {
         anyhow::bail!("cannot verify narinfo signature: trusted key set is empty");
     }
@@ -63,12 +60,7 @@ pub fn verify_narinfo_signature(narinfo: &str, trusted_keys: &[String]) -> Resul
         let Some((signature_name, signature_base64)) = signature_line.split_once(':') else {
             continue;
         };
-        let Ok(signature_bytes) =
-            base64::engine::general_purpose::STANDARD.decode(signature_base64)
-        else {
-            continue;
-        };
-        let Ok(signature) = Signature::from_slice(&signature_bytes) else {
+        let Ok(signature) = aos_crypto::ed25519::parse_signature_base64(signature_base64) else {
             continue;
         };
 
@@ -82,11 +74,10 @@ pub fn verify_narinfo_signature(narinfo: &str, trusted_keys: &[String]) -> Resul
                 continue;
             }
 
-            let Ok(verifying_key) = VerifyingKey::from_bytes(&raw_key) else {
+            let Ok(verifying_key) = aos_crypto::ed25519::parse_verifying_key_bytes(&raw_key) else {
                 continue;
             };
-            if verifying_key
-                .verify(fingerprint.as_bytes(), &signature)
+            if aos_crypto::ed25519::verify_strict(&verifying_key, fingerprint.as_bytes(), &signature)
                 .is_ok()
             {
                 return Ok(());

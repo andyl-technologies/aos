@@ -15,6 +15,7 @@ aos-advisory.workspace = true
 aos-assessment.workspace = true
 aos-cli-ui.workspace = true
 aos-core.workspace = true
+aos-crypto.workspace = true
 aos-fs.workspace = true
 aos-http.workspace = true
 aos-nix.workspace = true

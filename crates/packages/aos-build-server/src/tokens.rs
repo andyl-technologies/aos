@@ -18,7 +18,6 @@ use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
-use rand::Rng;
 use rusqlite::{Connection, OptionalExtension, params};
 
 /// One hour in seconds, used as the grace period during token rotation.
@@ -122,8 +121,8 @@ impl TokenStore {
 
         // Build the plaintext token: aos_{view}_{32 random hex chars}
         let view_tag = views.first().map(|v| v.as_str()).unwrap_or("default");
-        let random_bytes: [u8; 16] = rand::rng().random();
-        let random_hex = hex::encode(random_bytes);
+        let random_hex = aos_crypto::nonce::try_random_hex_fixed::<16>()
+            .context("generating provisioning token randomness")?;
         let plaintext = format!("aos_{view_tag}_{random_hex}");
 
         let hash = sha256_hex(&plaintext);
@@ -395,8 +394,8 @@ impl TokenStore {
             .first()
             .map(|v| v.as_str())
             .unwrap_or("default");
-        let random_bytes: [u8; 16] = rand::rng().random();
-        let random_hex = hex::encode(random_bytes);
+        let random_hex = aos_crypto::nonce::try_random_hex_fixed::<16>()
+            .context("generating provisioning token randomness")?;
         let plaintext = format!("aos_{view_tag}_{random_hex}");
         let hash = sha256_hex(&plaintext);
 

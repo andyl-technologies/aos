@@ -32,7 +32,6 @@ use aos_hub_db::storage_authority::lease::EpochLeaseIssuerJournal;
 use aos_hub_db::storage_authority::lease::IssuerTransition;
 use aos_hub_db::storage_authority::lease::LeaseClock;
 use aos_hub_db::storage_authority::lease::LeaseInteger;
-use rand::TryRngCore as _;
 
 mod control_replay;
 mod filesystem;
@@ -309,19 +308,14 @@ impl AuthorityJournal {
         receipt: Option<&recovery::ClockRecoveryReceipt>,
     ) -> Result<AuthorityClockSession> {
         let lock = self.file.lock_exclusive()?;
-        let mut random = [0_u8; 32];
-        rand::rngs::OsRng
-            .try_fill_bytes(&mut random)
+        let candidate = aos_crypto::nonce::try_random_hex_fixed::<32>()
             .map_err(|_| anyhow::anyhow!("clock session entropy unavailable"))?;
         let session = match receipt {
             Some(receipt) => {
                 sqlite::recovery::consume(self, receipt)?;
                 receipt.review.plan.successor_session.clone()
             }
-            None => {
-                let candidate = hex::encode(random);
-                sqlite::begin_or_resume_clock_session(self, &candidate)?
-            }
+            None => sqlite::begin_or_resume_clock_session(self, &candidate)?,
         };
         Ok(AuthorityClockSession {
             journal: self.clone(),

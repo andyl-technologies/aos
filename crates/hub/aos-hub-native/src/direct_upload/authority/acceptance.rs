@@ -12,7 +12,6 @@ use std::{collections::BTreeMap, path::Path};
 
 use anyhow::{ensure, Context as _, Result};
 use aos_hub_db::direct_upload::*;
-use ed25519_dalek::VerifyingKey;
 
 const MAX_ACCEPTANCE_BYTES: usize = 256 * 1024;
 
@@ -99,10 +98,8 @@ impl NativeDirectUploadAcceptances {
                 valid_direct_identity(identity),
                 "invalid direct reviewer identity"
             );
-            let bytes: [u8; 32] = hex::decode(key_hex)?
-                .try_into()
+            aos_crypto::ed25519::parse_verifying_key_hex(key_hex)
                 .map_err(|_| anyhow::anyhow!("invalid direct reviewer key"))?;
-            VerifyingKey::from_bytes(&bytes)?;
         }
         let reviewer = review_keys
             .get(&artifact.reviewer_key_id)

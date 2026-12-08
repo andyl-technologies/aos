@@ -361,13 +361,8 @@ fn is_signing_only_dir(path: &Path) -> Result<bool> {
 }
 
 fn fresh_nonce(seen: &mut BTreeSet<String>) -> Result<String> {
-    for _ in 0..8 {
-        let nonce = hex::encode(rand::random::<[u8; 32]>());
-        if seen.insert(nonce.clone()) {
-            return Ok(nonce);
-        }
-    }
-    bail!("could not allocate a unique manifest signer nonce")
+    aos_crypto::nonce::try_unique_random_hex::<32>(seen)
+        .context("could not allocate a unique manifest signer nonce")
 }
 
 fn append_finalized_journal(

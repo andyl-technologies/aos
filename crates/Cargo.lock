@@ -434,6 +434,7 @@ dependencies = [
  "aos-build-api",
  "aos-build-client",
  "aos-core",
+ "aos-crypto",
  "aos-fs",
  "aos-nar",
  "aos-nix",
@@ -602,6 +603,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "aos-crypto"
+version = "0.1.0"
+dependencies = [
+ "aos-core",
+ "base64 0.22.1",
+ "ed25519-dalek",
+ "getrandom 0.3.4",
+ "hmac 0.12.1",
+ "rand 0.9.4",
+ "sha2 0.10.9",
+ "thiserror 2.0.18",
+ "zeroize",
+]
+
+[[package]]
 name = "aos-deployment"
 version = "0.1.0"
 dependencies = [
@@ -691,6 +707,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "aos-core",
+ "aos-crypto",
  "aos-http",
  "aos-hub-api",
  "aos-transfer",
@@ -744,6 +761,7 @@ dependencies = [
  "anyhow",
  "aos-assessment",
  "aos-core",
+ "aos-crypto",
  "aos-hub-api",
  "aos-hub-model",
  "aos-module-docs",
@@ -782,6 +800,7 @@ dependencies = [
  "aes-gcm",
  "anyhow",
  "aos-core",
+ "aos-crypto",
  "aos-hub-api",
  "aos-module-docs",
  "aos-oci-types",
@@ -816,6 +835,7 @@ dependencies = [
  "anyhow",
  "aos-assessment",
  "aos-core",
+ "aos-crypto",
  "aos-fs",
  "aos-http",
  "aos-hub-api",
@@ -883,6 +903,7 @@ dependencies = [
  "anyhow",
  "aos-assessment",
  "aos-core",
+ "aos-crypto",
  "aos-hub-api",
  "aos-hub-db",
  "aos-hub-model",
@@ -944,6 +965,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "aos-core",
+ "aos-crypto",
  "aos-hub-api",
  "aos-hub-db",
  "aos-hub-model",
@@ -1068,6 +1090,7 @@ dependencies = [
  "aos-assessment",
  "aos-cli-ui",
  "aos-core",
+ "aos-crypto",
  "aos-fs",
  "aos-http",
  "aos-nix",
@@ -1518,6 +1541,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "aos-core",
+ "aos-crypto",
  "aos-fs",
  "aos-http",
  "aos-image-finalizer",
@@ -1549,6 +1573,7 @@ dependencies = [
  "anyhow",
  "aos-cli-ui",
  "aos-core",
+ "aos-crypto",
  "aos-fs",
  "aos-http",
  "aos-hub-api",
@@ -1590,6 +1615,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "aos-core",
+ "aos-crypto",
  "aos-module-format",
  "aos-registry-format",
  "base64 0.22.1",

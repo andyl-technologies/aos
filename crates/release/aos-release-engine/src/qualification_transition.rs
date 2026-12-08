@@ -158,10 +158,9 @@ pub(super) async fn sign(signing: AdmissionSigning<'_>, printer: &Printer) -> Re
         )?),
         _ => None,
     };
-    let (key_id, path) = args
-        .authority_key
-        .split_once('=')
-        .context("authority key must be KEY_ID=PATH")?;
+    let authority_spec = aos_crypto::key_spec::parse_key_spec(&args.authority_key)
+        .context("authority key must be nonempty KEY_ID=PATH")?;
+    let (key_id, path) = (authority_spec.key_id, authority_spec.path);
     let plan_digest = Sha256Digest::of_bytes(&canonical::to_vec(plan)?);
     let admission = RingApproval {
         schema_version: QUALIFICATION_ADMISSION.into(),

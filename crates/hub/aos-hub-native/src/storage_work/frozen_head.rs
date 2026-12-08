@@ -139,7 +139,8 @@ impl RemoteStorageWorkClient {
         )?;
         let request = StorageFrozenCleanupCustodyRequest {
             version: 1,
-            nonce: hex::encode(rand::random::<[u8; 32]>()),
+            nonce: aos_crypto::nonce::try_random_hex_fixed::<32>()
+                .context("generating frozen cleanup nonce")?,
             issued_at: now,
             expires_at,
             request_id: uuid::Uuid::new_v4().simple().to_string(),

@@ -23,7 +23,7 @@
 
 use anyhow::{bail, Context, Result};
 use base64::Engine as _;
-use ed25519_dalek::{Signer as _, SigningKey, Verifier as _, VerifyingKey};
+use ed25519_dalek::{Signer as _, SigningKey, VerifyingKey};
 
 /// The `name:base64(pubkey)` line a client pins in `trusted-public-keys`.
 ///
@@ -45,13 +45,8 @@ pub fn nix_public_key_line(key_name: &str, key: &VerifyingKey) -> String {
 /// Returns an error when the public key is not canonical unpadded base64 or
 /// does not contain one valid 32-byte Ed25519 verification key.
 pub fn nix_public_key_from_raw(key_name: &str, public_key: &str) -> Result<String> {
-    let bytes = base64::engine::general_purpose::STANDARD_NO_PAD
-        .decode(public_key)
-        .context("signing-key public key is not canonical base64")?;
-    let bytes: [u8; 32] = bytes
-        .try_into()
-        .map_err(|_| anyhow::anyhow!("signing-key public key is not 32 bytes"))?;
-    let key = VerifyingKey::from_bytes(&bytes).context("signing-key public key is invalid")?;
+    let key = aos_crypto::ed25519::parse_verifying_key_base64_unpadded(public_key)
+        .context("signing-key public key is invalid")?;
     Ok(nix_public_key_line(key_name, &key))
 }
 
@@ -188,14 +183,8 @@ fn parse_fields(narinfo: &str) -> Result<NarinfoFields> {
 /// Returns an error for malformed narinfo fields, malformed public key or
 /// signature bytes, a missing selected-key signature, or failed verification.
 pub fn verify_narinfo(narinfo: &str, key_name: &str, public_key: &str) -> Result<()> {
-    let public_key = base64::engine::general_purpose::STANDARD_NO_PAD
-        .decode(public_key)
-        .context("signing-key public key is not canonical base64")?;
-    let public_key: [u8; 32] = public_key
-        .try_into()
-        .map_err(|_| anyhow::anyhow!("signing-key public key is not 32 bytes"))?;
-    let verifying_key =
-        VerifyingKey::from_bytes(&public_key).context("signing-key public key is invalid")?;
+    let verifying_key = aos_crypto::ed25519::parse_verifying_key_base64_unpadded(public_key)
+        .context("signing-key public key is invalid")?;
     let fields = parse_fields(narinfo)?;
     let fingerprint = fingerprint(
         &fields.store_path,
@@ -208,13 +197,9 @@ pub fn verify_narinfo(narinfo: &str, key_name: &str, public_key: &str) -> Result
         .lines()
         .find_map(|line| line.strip_prefix(&prefix))
         .context("narinfo is missing the selected signing-key signature")?;
-    let signature = base64::engine::general_purpose::STANDARD
-        .decode(encoded)
-        .context("narinfo signature is not base64")?;
-    let signature = ed25519_dalek::Signature::from_slice(&signature)
-        .context("narinfo signature is not Ed25519")?;
-    verifying_key
-        .verify(fingerprint.as_bytes(), &signature)
+    let signature = aos_crypto::ed25519::parse_signature_base64(encoded)
+        .context("narinfo signature is not a valid Ed25519 signature")?;
+    aos_crypto::ed25519::verify_strict(&verifying_key, fingerprint.as_bytes(), &signature)
         .context("narinfo signature verification failed")
 }
 
@@ -269,6 +254,8 @@ pub fn sign_narinfo(narinfo: &str, key_name: &str, signing_key: &SigningKey) -> 
 
 #[cfg(test)]
 mod tests {
+    use ed25519_dalek::Verifier as _;
+
     use super::*;
 
     const NARINFO: &str = "StorePath: /nix/store/aaaa-foo-1.0\n\
