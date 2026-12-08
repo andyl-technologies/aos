@@ -1064,9 +1064,11 @@ impl Database {
                       AND prerequisite.plan_id = dependent.plan_id
                       AND prerequisite.placement_id = dependent.placement_id
                      WHERE dependent.cache_id = ?1 AND dependent.plan_id = ?2
-                       AND dependent.action_id = ?3 AND dependent.phase = 'nar'
+                       AND dependent.action_id = ?3
+                       AND dependent.phase IN ('nar', 'narinfo')
                        AND prerequisite.action_id = ?4
-                       AND prerequisite.phase = 'narinfo'",
+                       AND prerequisite.phase = 'narinfo'
+                       AND dependent.action_id <> prerequisite.action_id",
                     vals![
                         input.cache_id,
                         input.plan_id,
@@ -2898,6 +2900,66 @@ impl Database {
                 .context("NAR deletion has no same-placement narinfo prerequisite")?;
             dependencies.insert((action_id, prerequisite_action_id.clone()));
         }
+        // Order same-placement narinfo deletions referrer-first so a dependency's
+        // narinfo is never deleted while an uncollected referrer still points to
+        // it. Mutual reference cycles are broken deterministically to keep the
+        // dependency graph acyclic and deadlock-free.
+        let planned_object_ids = objects
+            .iter()
+            .map(|object| object.cache_object_id)
+            .collect::<BTreeSet<_>>();
+        let reference_rows = self
+            .backend
+            .query(
+                "SELECT cache_object_id, referenced_cache_object_id
+                 FROM cache_object_references
+                 WHERE cache_id = ?1 AND referenced_cache_object_id IS NOT NULL
+                 ORDER BY cache_object_id, referenced_cache_object_id",
+                &vals![cache_id],
+            )
+            .await?;
+        let mut placements_by_object: BTreeMap<i64, Vec<(i64, String)>> = BTreeMap::new();
+        for ((cache_object_id, placement_id), action_id) in &narinfo_by_object_placement {
+            placements_by_object
+                .entry(*cache_object_id)
+                .or_default()
+                .push((*placement_id, action_id.clone()));
+        }
+        let mut narinfo_prereqs: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        for row in reference_rows {
+            let referrer_id: i64 = row.get(0)?;
+            let target_id: i64 = row.get(1)?;
+            if referrer_id == target_id
+                || !planned_object_ids.contains(&referrer_id)
+                || !planned_object_ids.contains(&target_id)
+            {
+                continue;
+            }
+            let Some(target_placements) = placements_by_object.get(&target_id) else {
+                continue;
+            };
+            for (placement_id, target_action_id) in target_placements {
+                let Some(referrer_action_id) =
+                    narinfo_by_object_placement.get(&(referrer_id, *placement_id))
+                else {
+                    continue;
+                };
+                if target_action_id == referrer_action_id
+                    || dependency_creates_cycle(
+                        &narinfo_prereqs,
+                        target_action_id,
+                        referrer_action_id,
+                    )
+                {
+                    continue;
+                }
+                narinfo_prereqs
+                    .entry(target_action_id.clone())
+                    .or_default()
+                    .insert(referrer_action_id.clone());
+                dependencies.insert((target_action_id.clone(), referrer_action_id.clone()));
+            }
+        }
         let dependencies = dependencies
             .into_iter()
             .map(
@@ -2943,6 +3005,30 @@ impl Database {
             .await?
             .context("created cache GC plan disappeared")
     }
+}
+
+/// Returns whether adding `dependent -> prerequisite` would close a cycle.
+fn dependency_creates_cycle(
+    prerequisites: &BTreeMap<String, BTreeSet<String>>,
+    dependent: &str,
+    prerequisite: &str,
+) -> bool {
+    let mut stack = vec![prerequisite];
+    let mut visited = BTreeSet::new();
+    while let Some(node) = stack.pop() {
+        if node == dependent {
+            return true;
+        }
+        if !visited.insert(node) {
+            continue;
+        }
+        if let Some(next_nodes) = prerequisites.get(node) {
+            for next in next_nodes {
+                stack.push(next.as_str());
+            }
+        }
+    }
+    false
 }
 
 /// Builds the leading statements of `apply_cache_gc_plan_topology`.

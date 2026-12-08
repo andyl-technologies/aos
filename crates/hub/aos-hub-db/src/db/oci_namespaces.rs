@@ -429,11 +429,25 @@ impl Database {
             ),
             route_params,
         );
+        let mut statements = vec![
+            reservation_statement.unchecked(),
+            route_statement.expecting(1),
+        ];
+        if spec.enabled
+            && let Some(registry_id) = spec.default_registry_id
+        {
+            statements.push(
+                Statement::new(
+                    "UPDATE oci_registry_state
+                     SET mutation_epoch = mutation_epoch + 1, updated_at = ?2
+                     WHERE registry_id = ?1",
+                    vals![registry_id, now],
+                )
+                .unchecked(),
+            );
+        }
         self.backend
-            .checked_batch(&[
-                reservation_statement.unchecked(),
-                route_statement.expecting(1),
-            ])
+            .checked_batch(&statements)
             .await
             .context("creating instance OCI route")?;
         self.instance_oci_route(id)
@@ -502,30 +516,51 @@ impl Database {
         if current.endpoint_id != spec.endpoint_id {
             bail!("an instance OCI route endpoint identity is immutable");
         }
-        let affected = self
-            .backend
-            .execute(
-                "UPDATE instance_oci_routes
-                 SET endpoint_generation = ?3, endpoint_ingress_kind = ?4,
-                     access_policy_kind = ?5, access_policy_json = ?6,
-                     access_policy_digest = ?7, default_registry_id = ?8, enabled = ?9,
-                     resource_version = resource_version + 1, updated_at = ?10
-                 WHERE id = ?1 AND resource_version = ?2",
-                &vals![
-                    id,
-                    expected_version,
-                    spec.endpoint_generation,
-                    spec.endpoint_ingress_kind,
-                    spec.access_policy_kind,
-                    spec.access_policy_json,
-                    spec.access_policy_digest,
-                    spec.default_registry_id,
-                    spec.enabled,
-                    unix_now()
-                ],
-            )
-            .await?;
-        Ok(affected == 1)
+        let now = unix_now();
+        let mut statements = vec![Statement::new(
+            "UPDATE instance_oci_routes
+             SET endpoint_generation = ?3, endpoint_ingress_kind = ?4,
+                 access_policy_kind = ?5, access_policy_json = ?6,
+                 access_policy_digest = ?7, default_registry_id = ?8, enabled = ?9,
+                 resource_version = resource_version + 1, updated_at = ?10
+             WHERE id = ?1 AND resource_version = ?2",
+            vals![
+                id,
+                expected_version,
+                spec.endpoint_generation,
+                spec.endpoint_ingress_kind,
+                spec.access_policy_kind,
+                spec.access_policy_json,
+                spec.access_policy_digest,
+                spec.default_registry_id,
+                spec.enabled,
+                now
+            ],
+        )
+        .expecting(1)];
+        if spec.enabled
+            && let Some(registry_id) = spec.default_registry_id
+        {
+            statements.push(
+                Statement::new(
+                    "UPDATE oci_registry_state
+                     SET mutation_epoch = mutation_epoch + 1, updated_at = ?2
+                     WHERE registry_id = ?1",
+                    vals![registry_id, now],
+                )
+                .unchecked(),
+            );
+        }
+        match self.backend.checked_batch(&statements).await {
+            Ok(()) => Ok(true),
+            Err(error) => {
+                let refreshed = self.instance_oci_route(id).await?;
+                if refreshed.is_none_or(|route| route.resource_version != expected_version) {
+                    return Ok(false);
+                }
+                Err(error)
+            }
+        }
     }
 
     /// Deletes a disabled instance OCI route, leaving its reservation in place.
@@ -799,11 +834,21 @@ impl Database {
                 vals![registry_id, enabled, now, expected_version],
             )
         };
-        match self
-            .backend
-            .checked_batch(&[lock, write.expecting(1)])
-            .await
-        {
+        let mut statements = vec![lock, write.expecting(1)];
+        if enabled {
+            // Invalidates in-review retiring OCI GC plans that froze a disabled
+            // exposure state before this namespace was enabled.
+            statements.push(
+                Statement::new(
+                    "UPDATE oci_registry_state
+                     SET mutation_epoch = mutation_epoch + 1, updated_at = ?2
+                     WHERE registry_id = ?1",
+                    vals![registry_id, now],
+                )
+                .unchecked(),
+            );
+        }
+        match self.backend.checked_batch(&statements).await {
             Ok(()) => Ok(true),
             Err(error) => {
                 if self.registry_by_id(registry_id).await?.is_none() {
@@ -978,6 +1023,13 @@ impl Database {
                     "UPDATE registry_oci_namespaces
                      SET enabled = 1, resource_version = resource_version + 1, updated_at = ?2
                      WHERE registry_id = ?1 AND enabled = 0",
+                    vals![registry_id, now],
+                )
+                .unchecked(),
+                Statement::new(
+                    "UPDATE oci_registry_state
+                     SET mutation_epoch = mutation_epoch + 1, updated_at = ?2
+                     WHERE registry_id = ?1",
                     vals![registry_id, now],
                 )
                 .unchecked(),

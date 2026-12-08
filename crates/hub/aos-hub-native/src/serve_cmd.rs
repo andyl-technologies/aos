@@ -836,6 +836,12 @@ pub(crate) async fn run_serve(
             Arc::clone(&inventory_writers),
         ),
     );
+    let oci_untracked_repair_controller = Arc::new(
+        aos_hub_service::oci_gc_controller::OciUntrackedRepairController::new(
+            Arc::clone(&inventory_db),
+            Arc::clone(&inventory_writers),
+        ),
+    );
     let oci_inventory_controller = Arc::new(
         aos_hub_service::oci_inventory_controller::OciProviderInventoryController::new(
             Arc::clone(&inventory_db),
@@ -861,11 +867,17 @@ pub(crate) async fn run_serve(
         let inventory_surfaces = Arc::clone(&inventory_surfaces);
         let inventory_writers = Arc::clone(&inventory_writers);
         let oci_gc_controller = Arc::clone(&oci_gc_controller);
+        let oci_untracked_repair_controller = Arc::clone(&oci_untracked_repair_controller);
         let conditional_delete_probes = Arc::clone(&conditional_delete_probes);
         let gc_actor = if hybrid {
             "hybrid-oci-gc"
         } else {
             "native-oci-gc"
+        };
+        let repair_actor = if hybrid {
+            "hybrid-oci-untracked-repair"
+        } else {
+            "native-oci-untracked-repair"
         };
         supervisor.spawn_periodic(
             "storage-recovery-and-gc",
@@ -877,6 +889,7 @@ pub(crate) async fn run_serve(
                 let inventory_surfaces = Arc::clone(&inventory_surfaces);
                 let inventory_writers = Arc::clone(&inventory_writers);
                 let oci_gc_controller = Arc::clone(&oci_gc_controller);
+                let oci_untracked_repair_controller = Arc::clone(&oci_untracked_repair_controller);
                 let conditional_delete_probes = Arc::clone(&conditional_delete_probes);
                 async move {
                     if let Err(error) = direct_upload_reaper.reap(now_secs()).await {
@@ -944,6 +957,15 @@ pub(crate) async fn run_serve(
                             tracing::warn!(
                                 error = %format!("{error:#}"),
                                 "OCI GC deletion controller pass failed"
+                            );
+                        }
+                        if let Err(error) = oci_untracked_repair_controller
+                            .run_due(repair_actor, now_secs(), 100)
+                            .await
+                        {
+                            tracing::warn!(
+                                error = %format!("{error:#}"),
+                                "OCI untracked repair controller pass failed"
                             );
                         }
                         if let Err(error) =
@@ -1016,6 +1038,7 @@ pub(crate) async fn run_serve(
         domain_controller,
         cache_gc,
         oci_gc: oci_gc_controller,
+        oci_untracked_repair: oci_untracked_repair_controller,
         oci_inventory: oci_inventory_controller,
         conditional_delete_probes,
         hybrid,

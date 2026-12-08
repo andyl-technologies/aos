@@ -489,7 +489,9 @@ impl Database {
                  WHERE placement.cache_id = ?1
                    AND placement.desired_state <> 'offline')
                AND NOT EXISTS (SELECT 1 FROM cache_write_tickets ticket
-                 WHERE ticket.cache_id = ?1 AND ticket.active_cache_slot = 1)",
+                 WHERE ticket.cache_id = ?1 AND ticket.active_cache_slot = 1)
+               AND NOT EXISTS (SELECT 1 FROM object_deletion_jobs job
+                 WHERE job.cache_id = ?1 AND job.active_slot = 1)",
                 vals![
                     cache_id,
                     generation,

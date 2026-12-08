@@ -749,14 +749,19 @@ impl Database {
                          AND binding.kind IN ('local_fs', 'deployment_r2'))
                      OR credential.validation_state = 'valid')
                    AND NOT EXISTS (SELECT 1 FROM oci_gc_registry_locks registry_lock
-                     WHERE registry_lock.registry_id = entry.registry_id)",
+                     WHERE registry_lock.registry_id = entry.registry_id)
+                   AND (?7 = 'delete' OR NOT EXISTS (
+                     SELECT 1 FROM oci_registry_purge_fences purge_fence
+                     WHERE purge_fence.registry_id = entry.registry_id
+                       AND purge_fence.state = 'collecting'))",
                 &vals![
                     input.registry_id,
                     input.placement_id,
                     input.inventory_generation_id,
                     input.object_key,
                     input.expected_mutation_epoch,
-                    oldest_capability
+                    oldest_capability,
+                    input.repair_kind.as_str()
                 ],
             )
             .await?
@@ -790,8 +795,27 @@ impl Database {
             })?);
         let id = new_untracked_repair_id();
         self.backend
-            .checked_batch(&[Statement::new(
-                "INSERT INTO oci_untracked_repair_plans
+            .checked_batch(&[
+                // Lock oci_registry_state first so repair planning serializes
+                // against concurrent GC apply and purge-fence acquisition.
+                Statement::new(
+                    "UPDATE oci_registry_state SET updated_at = updated_at
+                     WHERE registry_id = ?1 AND mutation_epoch = ?2
+                       AND NOT EXISTS (SELECT 1 FROM oci_gc_registry_locks registry_lock
+                         WHERE registry_lock.registry_id = ?1)
+                       AND (?3 = 'delete' OR NOT EXISTS (
+                         SELECT 1 FROM oci_registry_purge_fences purge_fence
+                         WHERE purge_fence.registry_id = ?1
+                           AND purge_fence.state = 'collecting'))",
+                    vals![
+                        input.registry_id,
+                        input.expected_mutation_epoch,
+                        input.repair_kind.as_str()
+                    ],
+                )
+                .expecting(1),
+                Statement::new(
+                    "INSERT INTO oci_untracked_repair_plans
                    (id, registry_id, placement_id, placement_name, placement_prefix,
                     placement_resource_version, placement_write_spec_version,
                     placement_observation_version, binding_id, binding_resource_version,
@@ -819,6 +843,12 @@ impl Database {
                      AND entry.registry_id = ?2 AND entry.object_key = ?19
                      AND entry.classification = 'untracked' AND entry.deleted_at IS NULL
                      AND registry_state.mutation_epoch = ?28)
+                   AND NOT EXISTS (SELECT 1 FROM oci_gc_registry_locks registry_lock
+                     WHERE registry_lock.registry_id = ?2)
+                   AND (?24 = 'delete' OR NOT EXISTS (
+                     SELECT 1 FROM oci_registry_purge_fences purge_fence
+                     WHERE purge_fence.registry_id = ?2
+                       AND purge_fence.state = 'collecting'))
                    AND NOT EXISTS (
                      SELECT 1 FROM staged_release_objects staged_object
                      JOIN staged_release_revisions staged_revision
@@ -828,44 +858,45 @@ impl Database {
                      WHERE staged_object.registry_id = ?2 AND staged_object.object_key = ?19
                        AND (staged_revision.retire_after IS NULL
                          OR staged_revision.retire_after > ?30))",
-                vals![
-                    id,
-                    input.registry_id,
-                    input.placement_id,
-                    row.get::<String>(10)?,
-                    row.get::<String>(11)?,
-                    row.get::<i64>(12)?,
-                    row.get::<i64>(13)?,
-                    row.get::<i64>(14)?,
-                    row.get::<i64>(15)?,
-                    row.get::<i64>(16)?,
-                    row.get::<i64>(17)?,
-                    row.get::<Option<String>>(18)?,
-                    row.get::<Option<i64>>(19)?,
-                    row.get::<String>(20)?,
-                    row.get::<i64>(21)?,
-                    input.inventory_generation_id,
-                    inventory_digest_string,
-                    row.get::<i64>(4)?,
-                    input.object_key,
-                    object_digest_string,
-                    observed_hash_string,
-                    i64::try_from(byte_size)?,
-                    row.get::<String>(9)?,
-                    input.repair_kind.as_str(),
-                    input
-                        .adopt_media_type
-                        .as_ref()
-                        .map(|value| (*value).as_str()),
-                    input.actor_id,
-                    input.idempotency_key,
-                    input.expected_mutation_epoch,
-                    confirmation_hash.to_string(),
-                    input.now,
-                    expires_at
-                ],
-            )
-            .expecting(1)])
+                    vals![
+                        id,
+                        input.registry_id,
+                        input.placement_id,
+                        row.get::<String>(10)?,
+                        row.get::<String>(11)?,
+                        row.get::<i64>(12)?,
+                        row.get::<i64>(13)?,
+                        row.get::<i64>(14)?,
+                        row.get::<i64>(15)?,
+                        row.get::<i64>(16)?,
+                        row.get::<i64>(17)?,
+                        row.get::<Option<String>>(18)?,
+                        row.get::<Option<i64>>(19)?,
+                        row.get::<String>(20)?,
+                        row.get::<i64>(21)?,
+                        input.inventory_generation_id,
+                        inventory_digest_string,
+                        row.get::<i64>(4)?,
+                        input.object_key,
+                        object_digest_string,
+                        observed_hash_string,
+                        i64::try_from(byte_size)?,
+                        row.get::<String>(9)?,
+                        input.repair_kind.as_str(),
+                        input
+                            .adopt_media_type
+                            .as_ref()
+                            .map(|value| (*value).as_str()),
+                        input.actor_id,
+                        input.idempotency_key,
+                        input.expected_mutation_epoch,
+                        confirmation_hash.to_string(),
+                        input.now,
+                        expires_at
+                    ],
+                )
+                .expecting(1),
+            ])
             .await?;
         self.oci_untracked_repair_plan_for_actor(&id, &input.actor_id)
             .await?
@@ -952,6 +983,24 @@ impl Database {
         }
         self.backend
             .checked_batch(&[
+                // Lock oci_registry_state first so repair apply serializes
+                // against concurrent GC apply and purge-fence transitions.
+                Statement::new(
+                    "UPDATE oci_registry_state SET updated_at = updated_at
+                     WHERE registry_id = ?1 AND mutation_epoch = ?2
+                       AND NOT EXISTS (SELECT 1 FROM oci_gc_registry_locks registry_lock
+                         WHERE registry_lock.registry_id = ?1)
+                       AND (?3 = 'delete' OR NOT EXISTS (
+                         SELECT 1 FROM oci_registry_purge_fences purge_fence
+                         WHERE purge_fence.registry_id = ?1
+                           AND purge_fence.state = 'collecting'))",
+                    vals![
+                        current.registry_id,
+                        current.captured_mutation_epoch,
+                        current.repair_kind.as_str()
+                    ],
+                )
+                .expecting(1),
                 Statement::new(
                     "UPDATE oci_untracked_repair_plans
                  SET state = 'pending', apply_idempotency_key = ?4, applied_at = ?7,
@@ -959,6 +1008,12 @@ impl Database {
                  WHERE id = ?1 AND actor_id = ?2 AND state = 'planned'
                    AND resource_version = ?3 AND confirmation_hash = ?5
                    AND expires_at > ?7 AND captured_mutation_epoch = ?6
+                   AND NOT EXISTS (SELECT 1 FROM oci_gc_registry_locks registry_lock
+                     WHERE registry_lock.registry_id = oci_untracked_repair_plans.registry_id)
+                   AND (repair_kind = 'delete' OR NOT EXISTS (
+                     SELECT 1 FROM oci_registry_purge_fences purge_fence
+                     WHERE purge_fence.registry_id = oci_untracked_repair_plans.registry_id
+                       AND purge_fence.state = 'collecting'))
                    AND NOT EXISTS (
                      SELECT 1 FROM staged_release_objects staged_object
                      JOIN staged_release_revisions staged_revision

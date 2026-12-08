@@ -218,6 +218,8 @@ pub(crate) struct MaintenanceContext {
     pub(crate) domain_controller: Arc<aos_hub_service::topology_probe::DomainProbeController>,
     pub(crate) cache_gc: Arc<aos_hub_service::gc_controller::CacheGcDeletionController>,
     pub(crate) oci_gc: Arc<aos_hub_service::oci_gc_controller::OciGcDeletionController>,
+    pub(crate) oci_untracked_repair:
+        Arc<aos_hub_service::oci_gc_controller::OciUntrackedRepairController>,
     pub(crate) oci_inventory:
         Arc<aos_hub_service::oci_inventory_controller::OciProviderInventoryController>,
     pub(crate) conditional_delete_probes:
@@ -350,8 +352,23 @@ pub(crate) async fn execute_maintenance_job(
         }
         Job::RunOciGc => {
             if ctx.oci_gc_enabled {
+                let repair_actor = if ctx.hybrid {
+                    "hybrid-oci-untracked-repair"
+                } else {
+                    "native-oci-untracked-repair"
+                };
                 if let Err(error) = ctx.oci_gc.run_due(gc_actor, now_secs, 100).await {
                     tracing::warn!(error = %format!("{error:#}"), "on-demand OCI GC pass failed");
+                }
+                if let Err(error) = ctx
+                    .oci_untracked_repair
+                    .run_due(repair_actor, now_secs, 100)
+                    .await
+                {
+                    tracing::warn!(
+                        error = %format!("{error:#}"),
+                        "on-demand OCI untracked repair pass failed"
+                    );
                 }
             }
         }
