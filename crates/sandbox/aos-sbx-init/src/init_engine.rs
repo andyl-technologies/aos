@@ -575,6 +575,17 @@ fn handle_spawn(state: &mut InitState, conn: OwnedFd, req: &Value, fds: Vec<Owne
         .to_string();
     let uid = req.get("uid").and_then(Value::as_u64).unwrap_or(0) as u32;
     let gid = req.get("gid").and_then(Value::as_u64).unwrap_or(0) as u32;
+    let mut groups: Vec<u32> = req
+        .get("groups")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|v| v.as_u64().and_then(|g| u32::try_from(g).ok()))
+        .take(64)
+        .collect();
+    if !groups.contains(&gid) {
+        groups.insert(0, gid);
+    }
     let tty = req.get("tty").and_then(Value::as_bool).unwrap_or(false);
     let detach = req.get("detach").and_then(Value::as_bool).unwrap_or(false);
     let base_limit = req
@@ -643,6 +654,7 @@ fn handle_spawn(state: &mut InitState, conn: OwnedFd, req: &Value, fds: Vec<Owne
             &cwd,
             uid,
             gid,
+            &groups,
             ChildStdio::DetachedPipe(pipe_w),
         ) {
             Ok(pid) => {
@@ -676,6 +688,7 @@ fn handle_spawn(state: &mut InitState, conn: OwnedFd, req: &Value, fds: Vec<Owne
     }
 
     if tty {
+        ensure_user_runtime_dir(uid, gid);
         match open_pty_pair(rows, cols) {
             Ok((master, slave)) => {
                 match spawn_child_process(
@@ -684,6 +697,7 @@ fn handle_spawn(state: &mut InitState, conn: OwnedFd, req: &Value, fds: Vec<Owne
                     &cwd,
                     uid,
                     gid,
+                    &groups,
                     ChildStdio::PtySlave(slave),
                 ) {
                     Ok(pid) => {
@@ -731,6 +745,7 @@ fn handle_spawn(state: &mut InitState, conn: OwnedFd, req: &Value, fds: Vec<Owne
         &cwd,
         uid,
         gid,
+        &groups,
         ChildStdio::Pipes(in_fd, out_fd, err_fd),
     ) {
         Ok(pid) => {
@@ -782,12 +797,25 @@ fn parse_env_list(req: &Value) -> Vec<EnvSpec> {
     out
 }
 
+fn ensure_user_runtime_dir(uid: u32, gid: u32) {
+    let dir = format!("/run/user/{uid}");
+    let _ = fs::create_dir_all(&dir);
+    if let Ok(c_dir) = CString::new(dir) {
+        // SAFETY: Valid NUL-terminated path for chmod/chown on user runtime directory.
+        unsafe {
+            let _ = libc::chmod(c_dir.as_ptr(), 0o700);
+            let _ = libc::chown(c_dir.as_ptr(), uid, gid);
+        }
+    }
+}
+
 fn spawn_child_process(
     argv: &[String],
     env_specs: &[EnvSpec],
     cwd: &str,
     uid: u32,
     gid: u32,
+    groups: &[u32],
     stdio: ChildStdio,
 ) -> Result<libc::pid_t, u16> {
     let (err_r, err_w) = create_pipe().map_err(|_| libc::EMFILE as u16)?;
@@ -827,7 +855,7 @@ fn spawn_child_process(
 
     if pid == 0 {
         drop(err_r);
-        child_exec_inner(&c_argv, &env_pairs, &c_cwd, uid, gid, stdio, err_w);
+        child_exec_inner(&c_argv, &env_pairs, &c_cwd, uid, gid, groups, stdio, err_w);
     }
 
     drop(err_w);
@@ -859,6 +887,7 @@ fn child_exec_inner(
     c_cwd: &CString,
     uid: u32,
     gid: u32,
+    groups: &[u32],
     stdio: ChildStdio,
     err_w: OwnedFd,
 ) -> ! {
@@ -916,8 +945,12 @@ fn child_exec_inner(
     // Drop groups, group, and user in exact required order.
     // SAFETY: Standard POSIX credential drop in child process.
     unsafe {
-        let gids = [gid];
-        let _ = libc::setgroups(1, gids.as_ptr());
+        if groups.is_empty() {
+            let gids = [gid];
+            let _ = libc::setgroups(1, gids.as_ptr());
+        } else {
+            let _ = libc::setgroups(groups.len(), groups.as_ptr());
+        }
         if libc::setgid(gid) != 0 {
             fail(
                 io::Error::last_os_error()

@@ -257,6 +257,8 @@ pub enum ValueKind {
     Switch,
     /// Signal number (`1..=64`) or POSIX signal name (`TERM`, `SIGKILL`, ...).
     Signal,
+    /// Guest user or group name or numeric ID.
+    User,
     /// Any string.
     Free,
 }
@@ -312,6 +314,7 @@ pub fn accepts(kind: ValueKind, raw: &str) -> bool {
         ValueKind::Phase => matches!(raw, "stopped" | "running" | "frozen" | "removed"),
         ValueKind::Switch => matches!(raw, "on" | "off"),
         ValueKind::Signal => parse_signal(raw).is_some(),
+        ValueKind::User => valid_name(raw) || parse_number(raw).is_some(),
         ValueKind::Free => true,
     }
 }
@@ -430,10 +433,11 @@ const RUN_FLAGS: &[FlagDef] = &[
     flag_one("stderr-limit", ValueKind::Size),
     flag_one("timeout", ValueKind::Number),
     flag_one("shell", ValueKind::Free),
-    flag_one("user", ValueKind::Number),
-    flag_one("group", ValueKind::Number),
+    flag_one("user", ValueKind::User),
+    flag_one("group", ValueKind::User),
     flag_one("workdir", ValueKind::Free),
     flag_many("env", ValueKind::Assign),
+    flag_switch("start"),
 ];
 
 const BOX_ARG: (&str, ValueKind) = ("sandbox", ValueKind::Sandbox);
@@ -587,8 +591,11 @@ pub const COMMANDS: &[CommandDef] = &[
         args: &[BOX_ARG],
         rest: false,
         flags: &[
-            flag_one("user", ValueKind::Number),
+            flag_one("user", ValueKind::User),
+            flag_one("group", ValueKind::User),
             flag_one("workdir", ValueKind::Free),
+            flag_many("env", ValueKind::Assign),
+            flag_switch("start"),
         ],
         sends: "exec",
     },
