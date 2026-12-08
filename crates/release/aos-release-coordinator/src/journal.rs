@@ -6,8 +6,8 @@
 //! existing path is never replaced and a crash leaves either no output or a
 //! complete one.
 
-use std::fs::{self, File};
-use std::io::Write as _;
+#[cfg(test)]
+use std::fs;
 use std::path::Path;
 
 use anyhow::{Context as _, Result, bail};
@@ -154,52 +154,12 @@ pub fn persist_tree(output: &Path, files: &[(&str, &[u8])], label: &str) -> Resu
     if output.exists() {
         bail!("{label} output already exists: {}", output.display());
     }
-    let parent = output
-        .parent()
-        .filter(|path| !path.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    fs::create_dir_all(parent)?;
-    let temporary = tempfile::Builder::new()
-        .prefix(".aos-release-evidence-")
-        .tempdir_in(parent)?;
-    let root = temporary.path().join("tree");
-    fs::create_dir(&root)?;
-    for (name, bytes) in files {
+    for (name, _) in files {
         aos_release_format::artifact::BundlePath::parse(*name)
             .with_context(|| format!("invalid evidence file name {name}"))?;
-        let path = root.join(name);
-        if let Some(directory) = path.parent() {
-            fs::create_dir_all(directory)?;
-        }
-        let mut file = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&path)
-            .with_context(|| format!("evidence output repeats {name}"))?;
-        file.write_all(bytes)?;
-        file.sync_all()?;
     }
-    sync_directories(&root)?;
-    rustix::fs::renameat_with(
-        rustix::fs::CWD,
-        &root,
-        rustix::fs::CWD,
-        output,
-        rustix::fs::RenameFlags::NOREPLACE,
-    )
-    .with_context(|| format!("installing {label} output {}", output.display()))?;
-    File::open(parent)?.sync_all()?;
-    Ok(())
-}
-
-fn sync_directories(path: &Path) -> Result<()> {
-    for entry in fs::read_dir(path)? {
-        let entry = entry?;
-        if entry.file_type()?.is_dir() {
-            sync_directories(&entry.path())?;
-        }
-    }
-    File::open(path)?.sync_all()?;
+    aos_fs::tree::persist_tree(output, files, aos_fs::Durability::Full)
+        .with_context(|| format!("installing {label} output {}", output.display()))?;
     Ok(())
 }
 

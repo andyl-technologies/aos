@@ -9,7 +9,7 @@
 
 use std::{
     fs::File,
-    io::{Read, Write},
+    io::Read,
     path::{Path, PathBuf},
 };
 
@@ -102,23 +102,14 @@ pub(super) fn write_new(path: &Path, value: &impl Serialize) -> Result<String> {
         bytes.len() <= 256 * 1024,
         "operator journal document exceeds its bound"
     );
-    let parent = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    let mut temporary = tempfile::NamedTempFile::new_in(parent)
-        .map_err(|_| anyhow::anyhow!("operator output cannot be created"))?;
-    temporary
-        .write_all(&bytes)
-        .map_err(|_| anyhow::anyhow!("operator output cannot be written"))?;
-    temporary
-        .as_file()
-        .sync_all()
-        .map_err(|_| anyhow::anyhow!("operator output cannot be synchronized"))?;
-    temporary
-        .persist_noclobber(path)
-        .map_err(|_| anyhow::anyhow!("operator output exists or cannot be installed"))?;
-    File::open(parent)?.sync_all()?;
+    aos_fs::write_atomic(
+        path,
+        &bytes,
+        aos_fs::AtomicWriteOptions::new()
+            .mode(0o600)
+            .overwrite(aos_fs::OverwritePolicy::FailIfExists),
+    )
+    .map_err(|_| anyhow::anyhow!("operator output exists or cannot be installed"))?;
     Ok(digest(&bytes))
 }
 

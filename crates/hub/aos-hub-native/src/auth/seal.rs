@@ -272,12 +272,17 @@ fn load_or_create_key(root: &Path) -> Result<Vec<u8>> {
 }
 
 fn is_already_exists(error: &anyhow::Error) -> bool {
-    error
-        .downcast_ref::<std::io::Error>()
-        .is_some_and(|io| io.kind() == std::io::ErrorKind::AlreadyExists)
-        || error
-            .downcast_ref::<rustix::io::Errno>()
-            .is_some_and(|errno| *errno == rustix::io::Errno::EXIST)
+    error.chain().any(|cause| {
+        cause
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(|io| io.kind() == std::io::ErrorKind::AlreadyExists)
+            || cause
+                .downcast_ref::<aos_fs::FsError>()
+                .is_some_and(aos_fs::FsError::is_already_exists)
+            || cause
+                .downcast_ref::<rustix::io::Errno>()
+                .is_some_and(|errno| *errno == rustix::io::Errno::EXIST)
+    })
 }
 
 /// Reads one native secret from a non-symlink regular file in a trusted directory.
@@ -622,44 +627,15 @@ fn write_key_0600(path: &Path, key: &[u8]) -> Result<()> {
     #[cfg(unix)]
     {
         let (parent_fd, name) = open_secure_secret_parent(path)?;
-        let temporary_name = format!(
-            ".{}.{}.tmp",
-            name.to_string_lossy(),
-            uuid::Uuid::new_v4().simple()
-        );
-        let fd = rustix::fs::openat(
+        aos_fs::write_atomic_at(
             &parent_fd,
-            &temporary_name,
-            rustix::fs::OFlags::WRONLY
-                | rustix::fs::OFlags::CREATE
-                | rustix::fs::OFlags::EXCL
-                | rustix::fs::OFlags::CLOEXEC
-                | rustix::fs::OFlags::NOFOLLOW,
-            rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR,
+            name,
+            key,
+            aos_fs::AtomicWriteOptions::new()
+                .mode(0o600)
+                .overwrite(aos_fs::OverwritePolicy::FailIfExists),
         )
-        .with_context(|| format!("creating a temporary key beside {}", path.display()))?;
-        let mut file = fs::File::from(fd);
-        let result = (|| {
-            std::io::Write::write_all(&mut file, key)
-                .with_context(|| format!("writing temporary key for {}", path.display()))?;
-            file.sync_all()
-                .with_context(|| format!("syncing temporary key for {}", path.display()))?;
-            rustix::fs::renameat_with(
-                &parent_fd,
-                &temporary_name,
-                &parent_fd,
-                name,
-                rustix::fs::RenameFlags::NOREPLACE,
-            )
-            .with_context(|| format!("installing {} without replacement", path.display()))?;
-            rustix::fs::fsync(&parent_fd)
-                .with_context(|| format!("syncing parent of {}", path.display()))?;
-            Ok(())
-        })();
-        if result.is_err() {
-            let _ = rustix::fs::unlinkat(&parent_fd, &temporary_name, rustix::fs::AtFlags::empty());
-        }
-        result
+        .with_context(|| format!("installing {} without replacement", path.display()))
     }
     #[cfg(not(unix))]
     {

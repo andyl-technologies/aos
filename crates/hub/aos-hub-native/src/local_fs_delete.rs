@@ -321,16 +321,13 @@ fn precondition_failed() -> SurfaceDeleteOutcome {
 }
 
 async fn sync_parent_directory(path: &Path) -> Result<()> {
-    if let Some(parent) = path.parent() {
-        let directory = tokio::fs::File::open(parent)
-            .await
-            .with_context(|| format!("opening directory {} for sync", parent.display()))?;
-        directory
-            .sync_all()
-            .await
-            .with_context(|| format!("syncing directory {}", parent.display()))?;
-    }
-    Ok(())
+    let target = path.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        aos_fs::sync_parent(&target)
+            .with_context(|| format!("syncing parent directory of {}", target.display()))
+    })
+    .await
+    .context("joining parent directory sync task")?
 }
 
 #[cfg(test)]

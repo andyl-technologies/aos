@@ -17,7 +17,7 @@ use crate::direct_upload::DirectClientError;
 #[derive(Clone)]
 pub(super) struct PrivateFile {
     parent: Arc<File>,
-    file: Arc<File>,
+    file: Arc<aos_fs::FileLock>,
     name: String,
     path: PathBuf,
     device: u64,
@@ -75,7 +75,7 @@ impl PrivateFile {
         {
             return Err(DirectClientError::Checkpoint);
         }
-        rustix::fs::flock(&file, rustix::fs::FlockOperation::NonBlockingLockExclusive)
+        let file = aos_fs::FileLock::try_lock_exclusive(file)
             .map_err(|_| DirectClientError::Checkpoint)?;
         let result = Self {
             parent: Arc::new(parent),
@@ -107,6 +107,7 @@ impl PrivateFile {
             .map_err(|_| DirectClientError::Checkpoint)?;
         let file = self
             .file
+            .file()
             .metadata()
             .map_err(|_| DirectClientError::Checkpoint)?;
         let named = rustix::fs::statat(&*self.parent, &self.name, AtFlags::SYMLINK_NOFOLLOW)
@@ -154,6 +155,7 @@ impl PrivateFile {
 
     pub(super) fn sync_creation(&self) -> Result<(), DirectClientError> {
         self.file
+            .file()
             .sync_all()
             .map_err(|_| DirectClientError::Checkpoint)?;
         self.parent

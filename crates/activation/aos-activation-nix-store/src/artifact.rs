@@ -585,9 +585,7 @@ fn remove_regular_if_present(path: &Path) -> Result<()> {
 }
 
 fn sync_directory(path: &Path) -> Result<()> {
-    File::open(path)
-        .with_context(|| format!("opening directory {}", path.display()))?
-        .sync_all()
+    aos_fs::sync_directory(path)
         .with_context(|| format!("syncing directory {}", path.display()))
 }
 

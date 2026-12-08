@@ -1,48 +1,15 @@
 //! Bounded private canonical documents, published without following or replacing links.
 
-use std::fs::File;
-use std::io::Write as _;
 use std::os::fd::OwnedFd;
 use std::path::Path;
 
 use anyhow::{ensure, Context, Result};
-use rustix::fs::{FileType, Mode, OFlags, RenameFlags};
 
 use super::MAX_DOCUMENT_BYTES;
-
-fn inspect_private_directory(fd: &OwnedFd) -> Result<()> {
-    let stat = rustix::fs::fstat(fd)?;
-    let mode = stat.st_mode;
-    let owner = stat.st_uid == 0 || stat.st_uid == rustix::process::geteuid().as_raw();
-    ensure!(
-        FileType::from_raw_mode(mode) == FileType::Directory && owner && mode & 0o077 == 0,
-        "operator directory custody is invalid (owner {}, mode {:o})",
-        stat.st_uid,
-        mode & 0o7777,
-    );
-    Ok(())
-}
 
 fn parent(path: &Path) -> Result<(OwnedFd, &std::ffi::OsStr)> {
     aos_fs::open_private_parent(path, aos_fs::CustodyPolicy::system_or_user_private())
         .context("validating operator private parent directory")
-}
-
-fn write_file(directory: &OwnedFd, name: &str, bytes: &[u8]) -> Result<()> {
-    ensure!(
-        bytes.len() <= MAX_DOCUMENT_BYTES,
-        "operator document exceeds bound"
-    );
-    let fd = rustix::fs::openat(
-        directory,
-        name,
-        OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-        Mode::RUSR | Mode::WUSR,
-    )?;
-    let mut file = File::from(fd);
-    file.write_all(bytes)?;
-    file.sync_all()?;
-    Ok(())
 }
 
 pub(super) fn publish_directory(path: &Path, documents: &[(&str, Vec<u8>)]) -> Result<()> {
@@ -50,30 +17,24 @@ pub(super) fn publish_directory(path: &Path, documents: &[(&str, Vec<u8>)]) -> R
         !documents.is_empty() && documents.len() <= 2,
         "operator document set invalid"
     );
+    let mut files = Vec::with_capacity(documents.len());
     for (name, bytes) in documents {
         ensure!(
             !name.contains('/') && bytes.len() <= MAX_DOCUMENT_BYTES,
             "operator document exceeds bound"
         );
+        files.push((*name, bytes.as_slice()));
     }
     let (parent, name) = parent(path)?;
-    let temporary = format!(".operator-bootstrap-{}.partial", uuid::Uuid::new_v4());
-    rustix::fs::mkdirat(&parent, &temporary, Mode::RUSR | Mode::WUSR | Mode::XUSR)?;
-    let directory = rustix::fs::openat(
+    aos_fs::tree::persist_tree_at(
         &parent,
-        &temporary,
-        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-        Mode::empty(),
-    )?;
-    inspect_private_directory(&directory)?;
-    for (filename, bytes) in documents {
-        write_file(&directory, filename, bytes)?;
-    }
-    rustix::fs::fsync(&directory)?;
-    // A failed attempt retains its private partial directory for inspection.
-    // The final name is published only after every bounded document is durable.
-    rustix::fs::renameat_with(&parent, &temporary, &parent, name, RenameFlags::NOREPLACE)?;
-    rustix::fs::fsync(&parent)?;
+        name,
+        &files,
+        0o700,
+        0o600,
+        aos_fs::Durability::Full,
+    )
+    .with_context(|| format!("publishing private operator directory {}", path.display()))?;
     Ok(())
 }
 

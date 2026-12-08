@@ -35,6 +35,7 @@ transfer = [
 
 direct-upload = [
     "transfer",
+    "aos-fs?/sqlite",
     "dep:aos-hub-api",
     "dep:base64",
     "dep:md-5",

@@ -3,30 +3,17 @@
 use super::*;
 
 pub(super) fn write_private_record<T: Serialize>(
-    directory: &Path,
+    _directory: &Path,
     destination: &Path,
     value: &T,
 ) -> Result<()> {
-    let sequence = TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed);
-    let temporary = destination.with_extension(format!("{}.{}.tmp", std::process::id(), sequence));
     let bytes = aos_core::json::to_vec(value)?;
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&temporary)
-        .context("creating provider record temporary file")?;
-    let result = (|| -> Result<()> {
-        file.write_all(&bytes)?;
-        file.sync_all()?;
-        fs::rename(&temporary, destination)?;
-        File::open(directory)?.sync_all()?;
-        Ok(())
-    })();
-    if result.is_err() {
-        let _ = fs::remove_file(&temporary);
-    }
-    result
+    aos_fs::write_atomic(
+        destination,
+        &bytes,
+        aos_fs::AtomicWriteOptions::new().mode(0o600),
+    )
+    .context("writing provider record atomically")
 }
 
 pub(super) fn read_private_record<T: for<'de> Deserialize<'de>>(

@@ -74,14 +74,14 @@ fn cache_write_failure_child() {
     let source = source.path().to_str().unwrap();
 
     for compressed in [false, true] {
-        let destination = output.path().join("nar");
-        let temporary = output.path().join("nar.tmp");
-        std::os::unix::fs::symlink("/dev/full", &temporary).unwrap();
-
+        let full = std::fs::OpenOptions::new()
+            .write(true)
+            .open("/dev/full")
+            .unwrap();
         let result = if compressed {
-            compress_nar_to_file(source, &destination, NAR_ZSTD_LEVEL, 1)
+            generate::compress_nar_to_writer(source, full, NAR_ZSTD_LEVEL, 1)
         } else {
-            dump_nar_to_file(source, &destination)
+            generate::dump_nar_to_writer(source, full)
         };
 
         let error = result.unwrap_err();
@@ -91,8 +91,22 @@ fn cache_write_failure_child() {
                 .is_some_and(|error| error.raw_os_error() == Some(28))),
             "destination write error was lost: {error:#}"
         );
-        assert!(!temporary.exists(), "failed NAR was retained");
-        assert!(!destination.exists(), "failed NAR was published");
+
+        // Also verify StagedFile cleans up its unique temporary file on publish failure.
+        let blocked_dir = output.path().join(if compressed { "dir-zstd" } else { "dir-plain" });
+        std::fs::create_dir(&blocked_dir).unwrap();
+        let publish_result = if compressed {
+            compress_nar_to_file(source, &blocked_dir, NAR_ZSTD_LEVEL, 1)
+        } else {
+            dump_nar_to_file(source, &blocked_dir)
+        };
+        assert!(publish_result.is_err());
+        let leftover_temps: Vec<_> = std::fs::read_dir(output.path())
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|entry| entry.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(leftover_temps.is_empty(), "failed NAR temporary file was retained");
     }
 
     std::fs::write(receipt, "verified").unwrap();

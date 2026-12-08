@@ -7,7 +7,7 @@ description = "Multi-tenant AOS registry management WebUI and read index"
 
 [dependencies]
 aos-core.workspace = true
-aos-fs.workspace = true
+aos-fs = { workspace = true, features = ["sqlite"] }
 aos-http = { workspace = true }
 aos-registry-client = { workspace = true }
 aos-nar.workspace = true

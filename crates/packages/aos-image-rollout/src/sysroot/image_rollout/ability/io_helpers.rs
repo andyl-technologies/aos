@@ -138,32 +138,18 @@ pub(super) fn install_exact_root(path: &Path, target: &str) -> Result<()> {
         Err(error) => return Err(error.into()),
     }
 
-    let temporary = path.with_extension(format!("new-{}", std::process::id()));
-    ensure!(
-        fs::symlink_metadata(&temporary)
-            .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound),
-        "rollout root temporary path is occupied"
-    );
-    symlink(target, &temporary)?;
-    let published = rustix::fs::renameat_with(
-        rustix::fs::CWD,
-        &temporary,
-        rustix::fs::CWD,
+    aos_fs::atomic_symlink(
+        Path::new(target),
         path,
-        rustix::fs::RenameFlags::NOREPLACE,
-    );
-    if let Err(error) = published {
-        let _ = fs::remove_file(&temporary);
-        return Err(error).with_context(|| {
-            format!(
-                "publishing rollout root {} without replacement",
-                path.display()
-            )
-        });
-    }
-    if let Some(parent) = path.parent() {
-        sync_directory(parent)?;
-    }
+        aos_fs::OverwritePolicy::FailIfExists,
+        aos_fs::Durability::Full,
+    )
+    .with_context(|| {
+        format!(
+            "publishing rollout root {} without replacement",
+            path.display()
+        )
+    })?;
     Ok(())
 }
 

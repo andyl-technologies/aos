@@ -270,7 +270,12 @@ pub async fn restore_postgres(
         .collect();
     let ordered_tables =
         tokio::task::spawn_blocking(move || -> Result<Vec<(String, Vec<String>)>> {
-            let connection = Connection::open(&staged_for_order)?;
+            let connection = aos_fs::sqlite::open(
+                &staged_for_order,
+                aos_fs::sqlite::SqliteProfile::ReadOnly {
+                    busy_timeout: std::time::Duration::from_secs(5),
+                },
+            )?;
             topological_table_order(&connection, &retained_tables)
         })
         .await
@@ -449,18 +454,18 @@ struct StagedSqliteRestore {
 
 impl StagedSqliteRestore {
     fn create(path: &Path, catalogue: CompiledSqliteSnapshotCatalogue) -> Result<Self> {
-        let connection = Connection::open(path)?;
+        let connection = aos_fs::sqlite::open_unconfigured(path, true)?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt as _;
             std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
         }
-        connection.execute_batch(
-            "PRAGMA page_size=4096;
-             PRAGMA foreign_keys=ON;
-             PRAGMA ignore_check_constraints=OFF;
-             PRAGMA journal_mode=DELETE;",
+        connection.pragma_update(None, "page_size", 4096_u32)?;
+        aos_fs::sqlite::configure(
+            &connection,
+            aos_fs::sqlite::SqliteProfile::strict_delete_journal(),
         )?;
+        connection.pragma_update(None, "ignore_check_constraints", "OFF")?;
 
         // Create the exact compiled production schema objects (no default seed rows).
         for kind in [ObjectKind::Table, ObjectKind::Index, ObjectKind::View] {
