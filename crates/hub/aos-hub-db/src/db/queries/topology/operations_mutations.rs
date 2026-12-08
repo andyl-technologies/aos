@@ -241,7 +241,7 @@ impl Database {
             .execute(
                 "UPDATE topology_plans SET applied_at = ?4,
                  apply_idempotency_key = ?2, apply_result_json = ?3
-                 WHERE plan_id = ?1 AND applied_at IS NULL",
+                 WHERE plan_id = ?1 AND apply_idempotency_key = ?2 AND applied_at IS NULL",
                 &vals![plan_id, idempotency_key, result_json, applied_at],
             )
             .await?;
@@ -252,24 +252,29 @@ impl Database {
             .topology_plan(plan_id)
             .await?
             .context("topology plan does not exist")?;
-        if current.apply_idempotency_key.as_deref() == Some(idempotency_key)
+        if current.applied_at.is_some()
+            && current.apply_idempotency_key.as_deref() == Some(idempotency_key)
             && current.apply_result_json.as_deref() == Some(result_json)
         {
             return Ok(());
         }
-        bail!("topology plan was already applied with another idempotency key or result")
+        bail!(
+            "topology plan is unreserved, reserved by another key, or already applied with a different result"
+        )
     }
 
     /// Durably reserves one plan for an idempotent apply attempt.
     ///
-    /// The reservation is written before the domain mutation. A process that
-    /// crashes after the mutation can therefore recognize the same retry and
-    /// run operation-specific outcome recovery; another key is fenced out.
+    /// The reservation is written before the domain mutation and is strictly
+    /// non-reentrant: a second concurrent attempt with the same
+    /// `idempotency_key` while the first is in flight is rejected rather than
+    /// allowed to double-mutate. Callers may inspect the terminal outcome via
+    /// [`Self::topology_plan`] when a retry races with completion.
     ///
     /// # Errors
     ///
-    /// Returns an error for an empty key, unknown/consumed plan, conflicting
-    /// reservation, or database failure.
+    /// Returns an error for an empty key, unknown/consumed plan, an already
+    /// in-flight reservation, a conflicting reservation, or database failure.
     pub async fn begin_topology_plan_apply(
         &self,
         plan_id: &str,
@@ -295,7 +300,12 @@ impl Database {
         if current.applied_at.is_none()
             && current.apply_idempotency_key.as_deref() == Some(idempotency_key)
         {
-            return Ok(());
+            bail!("topology plan apply is already in flight for this idempotency key");
+        }
+        if current.applied_at.is_some()
+            && current.apply_idempotency_key.as_deref() == Some(idempotency_key)
+        {
+            bail!("topology plan was already applied with this idempotency key");
         }
         bail!("topology plan is consumed or reserved by another idempotency key")
     }
@@ -1159,34 +1169,86 @@ impl Database {
                 payload_json: row.get(10)?,
                 occurred_at: row.get(11)?,
             };
-            anyhow::ensure!(
-                aos_hub_model::webhook::is_safe_event_header_value(&event.event_name)
-                    && aos_hub_model::webhook::is_supported_event_type(&event.event_name),
-                "topology event name is outside the webhook taxonomy"
-            );
-            validate_json_value(&event.payload_json, "topology event payload")?;
-            anyhow::ensure!(
-                event.payload_json.len() <= 1024 * 1024,
-                "topology event payload exceeds webhook materialization limit"
-            );
-            let mut statements = vec![Statement::new(
-                "INSERT INTO audit_log
+            let invalid_reason =
+                if !aos_hub_model::webhook::is_safe_event_header_value(&event.event_name)
+                    || !aos_hub_model::webhook::is_supported_event_type(&event.event_name)
+                {
+                    Some("topology event name is outside the webhook taxonomy")
+                } else if validate_json_value(&event.payload_json, "topology event payload")
+                    .is_err()
+                {
+                    Some("topology event payload is malformed JSON")
+                } else if event.payload_json.len() > 1024 * 1024 {
+                    Some("topology event payload exceeds webhook materialization limit")
+                } else {
+                    None
+                };
+            if let Some(reason) = invalid_reason {
+                // Dead-letter malformed outbox rows in place rather than aborting
+                // the batch so one corrupt row cannot head-of-line block later events.
+                tracing::warn!(
+                    event_id = %event.event_id,
+                    event_name = %event.event_name,
+                    reason,
+                    "dead-lettering malformed topology outbox event"
+                );
+                let dead_letter_detail = serde_json::json!({
+                    "dead_lettered": true,
+                    "event_id": event.event_id,
+                    "event_name": event.event_name,
+                    "reason": reason,
+                })
+                .to_string();
+                self.backend
+                    .checked_batch(&[
+                        Statement::new(
+                            "INSERT INTO audit_log
+                             (outbox_event_id, change_id, actor_kind, actor_id, actor_label,
+                              action, scope, result_commit, result_tag, detail, created_at)
+                             SELECT ?1, NULL, ?2, ?3, ?4, 'topology.outbox.dead_lettered',
+                                    ?5, NULL, NULL, ?6, ?7
+                              WHERE NOT EXISTS (SELECT 1 FROM audit_log WHERE outbox_event_id = ?1)",
+                            vals![
+                                event.event_id,
+                                event.actor_kind,
+                                event.actor_id,
+                                event.actor_label,
+                                event.owner_scope_key,
+                                dead_letter_detail,
+                                event.occurred_at
+                            ],
+                        )
+                        .unchecked(),
+                        Statement::new(
+                            "UPDATE topology_event_outbox SET materialized_at = ?2
+                             WHERE event_id = ?1 AND materialized_at IS NULL",
+                            vals![event.event_id, unix_now()],
+                        )
+                        .expecting(1),
+                    ])
+                    .await?;
+                continue;
+            }
+            let mut statements = vec![
+                Statement::new(
+                    "INSERT INTO audit_log
                  (outbox_event_id, change_id, actor_kind, actor_id, actor_label,
                   action, scope, result_commit, result_tag, detail, created_at)
                  SELECT ?1, NULL, ?2, ?3, ?4, ?5, ?6, NULL, NULL, ?7, ?8
                   WHERE NOT EXISTS (SELECT 1 FROM audit_log WHERE outbox_event_id = ?1)",
-                vals![
-                    event.event_id,
-                    event.actor_kind,
-                    event.actor_id,
-                    event.actor_label,
-                    event.event_name,
-                    event.owner_scope_key,
-                    event.payload_json,
-                    event.occurred_at
-                ],
-            )
-            .unchecked()];
+                    vals![
+                        event.event_id,
+                        event.actor_kind,
+                        event.actor_id,
+                        event.actor_label,
+                        event.event_name,
+                        event.owner_scope_key,
+                        event.payload_json,
+                        event.occurred_at
+                    ],
+                )
+                .unchecked(),
+            ];
             if let Some(org_id) = event.org_id {
                 for hook in self.list_webhooks(org_id).await? {
                     if hook.active && hook.subscribes_to(&event.event_name) {

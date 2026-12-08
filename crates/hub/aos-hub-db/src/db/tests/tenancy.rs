@@ -25,8 +25,8 @@ async fn planned_project_create_and_delete_emit_one_atomic_history_chain() {
     assert_eq!(db.list_revisions(&create_id).await.unwrap().len(), 1);
 
     let stale_delete = uuid::Uuid::new_v4().to_string();
-    assert!(!db
-        .delete_project_at_version(
+    assert!(
+        !db.delete_project_at_version(
             org,
             project_id,
             2,
@@ -36,12 +36,13 @@ async fn planned_project_create_and_delete_emit_one_atomic_history_chain() {
             "owner@acme.test",
         )
         .await
-        .unwrap());
+        .unwrap()
+    );
     assert!(db.changeset(&stale_delete).await.unwrap().is_none());
 
     let delete_id = uuid::Uuid::new_v4().to_string();
-    assert!(db
-        .delete_project_at_version(
+    assert!(
+        db.delete_project_at_version(
             org,
             project_id,
             1,
@@ -51,7 +52,8 @@ async fn planned_project_create_and_delete_emit_one_atomic_history_chain() {
             "owner@acme.test",
         )
         .await
-        .unwrap());
+        .unwrap()
+    );
     assert!(db.project_by_path(org, "infra").await.unwrap().is_none());
     assert_eq!(db.list_revisions(&delete_id).await.unwrap().len(), 1);
     assert_eq!(db.materialize_topology_events().await.unwrap(), 2);
@@ -121,10 +123,11 @@ async fn deleted_co_owner_cannot_mask_the_last_live_human_owner() {
         .unwrap();
 
     assert!(db.delete_user(remaining).await.is_err());
-    assert!(db
-        .revoke_membership("user", remaining, &scope)
-        .await
-        .is_err());
+    assert!(
+        db.revoke_membership("user", remaining, &scope)
+            .await
+            .is_err()
+    );
     assert_eq!(owner_count(&db, &scope).await, 1);
 }
 
@@ -231,10 +234,11 @@ async fn sole_owner_delete_blocked_then_transfer_succeeds() {
     assert!(db.validate_token(&secret).await.unwrap().is_some());
     assert!(db.validate_session(&session).await.unwrap().is_some());
 
-    assert!(db
-        .transfer_org_ownership(org, alice, i64::MAX)
-        .await
-        .is_err());
+    assert!(
+        db.transfer_org_ownership(org, alice, i64::MAX)
+            .await
+            .is_err()
+    );
     assert_eq!(db.sole_owned_orgs(alice).await.unwrap(), vec!["acme"]);
 
     // Transfer ownership to Bob, then Alice is deletable.
@@ -248,9 +252,11 @@ async fn sole_owner_delete_blocked_then_transfer_succeeds() {
     let _ = token_id;
     // Bob now owns acme.
     let grants = db.effective_scopes(Principal::user(bob)).await.unwrap();
-    assert!(grants
-        .iter()
-        .any(|(s, r)| s.as_str() == org_scope && *r == Role::Owner));
+    assert!(
+        grants
+            .iter()
+            .any(|(s, r)| s.as_str() == org_scope && *r == Role::Owner)
+    );
 }
 
 #[tokio::test]
@@ -408,4 +414,72 @@ async fn owner_guard_version_bumps_on_upsert_soft_delete_and_restore() {
         v4 > v3,
         "soft_delete_org_at_version must bump owner_guard_version"
     );
+}
+
+#[tokio::test]
+async fn create_org_from_plan_for_owner_enforces_owner_cap_atomically() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("org-cap-atomic.sqlite");
+    let db = Database::open(&path).await.unwrap();
+    let user_id = db.create_user("cap-user@example.test", None).await.unwrap();
+
+    let (r1, r2, r3, r4) = tokio::join!(
+        db.create_org_from_plan_for_owner("cap-org-1", "Org 1", "plan:1", Some(user_id), Some(2)),
+        db.create_org_from_plan_for_owner("cap-org-2", "Org 2", "plan:2", Some(user_id), Some(2)),
+        db.create_org_from_plan_for_owner("cap-org-3", "Org 3", "plan:3", Some(user_id), Some(2)),
+        db.create_org_from_plan_for_owner("cap-org-4", "Org 4", "plan:4", Some(user_id), Some(2)),
+    );
+    let results = [r1, r2, r3, r4];
+    let successes = results.iter().filter(|res| res.is_ok()).count();
+    let cap_errors = results
+        .iter()
+        .filter(|res| {
+            res.as_ref()
+                .err()
+                .and_then(|err| err.downcast_ref::<OrgOwnerLimitExceeded>())
+                .is_some()
+        })
+        .count();
+    assert_eq!(successes, 2);
+    assert_eq!(cap_errors, 2);
+    assert_eq!(db.count_user_owned_orgs(user_id).await.unwrap(), 2);
+}
+
+#[tokio::test]
+async fn create_managed_registry_enforces_org_registry_quota_atomically() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("reg-cap-atomic.sqlite");
+    let db = Database::open(&path).await.unwrap();
+    let org_id = db.create_org("reg-cap-org", "Reg Cap Org").await.unwrap();
+    db.set_org_quota(
+        org_id,
+        &OrgQuota {
+            max_bytes: None,
+            max_objects: None,
+            max_registries: Some(2),
+            max_tokens: None,
+        },
+    )
+    .await
+    .unwrap();
+
+    let (r1, r2, r3, r4) = tokio::join!(
+        db.create_managed_registry(org_id, "", "reg-1", "private", &[], false),
+        db.create_managed_registry(org_id, "", "reg-2", "private", &[], false),
+        db.create_managed_registry(org_id, "", "reg-3", "private", &[], false),
+        db.create_managed_registry(org_id, "", "reg-4", "private", &[], false),
+    );
+    let results = [r1, r2, r3, r4];
+    let successes = results.iter().filter(|res| res.is_ok()).count();
+    let quota_errors = results
+        .iter()
+        .filter(|res| {
+            res.as_ref()
+                .err()
+                .is_some_and(|err| format!("{err:#}").contains("org registry quota of 2 reached"))
+        })
+        .count();
+    assert_eq!(successes, 2);
+    assert_eq!(quota_errors, 2);
+    assert_eq!(db.org_registry_count(org_id).await.unwrap(), 2);
 }

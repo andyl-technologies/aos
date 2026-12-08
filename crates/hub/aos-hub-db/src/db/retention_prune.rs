@@ -7,7 +7,7 @@
 //! dependent child rows before parent rows and guarding every parent delete
 //! against live references.
 
-use anyhow::{ensure, Result};
+use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 
 use super::Database;
@@ -535,7 +535,8 @@ impl Database {
     }
 
     /// Prunes up to `limit` materialized rows from `topology_event_outbox`
-    /// older than `cutoff`.
+    /// older than `cutoff` that have no remaining open (non-terminal)
+    /// `webhook_deliveries` rows.
     ///
     /// # Errors
     ///
@@ -547,10 +548,15 @@ impl Database {
                 "DELETE FROM topology_event_outbox
                  WHERE event_id IN (
                    SELECT event_id FROM (
-                     SELECT event_id FROM topology_event_outbox
-                     WHERE materialized_at IS NOT NULL
-                       AND materialized_at <= ?1
-                     ORDER BY materialized_at, event_id
+                     SELECT o.event_id FROM topology_event_outbox o
+                     WHERE o.materialized_at IS NOT NULL
+                       AND o.materialized_at <= ?1
+                       AND NOT EXISTS (
+                         SELECT 1 FROM webhook_deliveries d
+                         WHERE d.outbox_event_id = o.event_id
+                           AND d.status NOT IN ('delivered', 'failed')
+                       )
+                     ORDER BY o.materialized_at, o.event_id
                      LIMIT ?2
                    ) AS materialized_topology_outbox
                  )",
@@ -1747,8 +1753,8 @@ mod tests {
     #[tokio::test]
     async fn policy_validation_rejects_invalid_bounds() {
         let db = setup_db().await;
-        assert!(db
-            .prune_retention_batch(
+        assert!(
+            db.prune_retention_batch(
                 1000,
                 &RetentionPrunePolicy {
                     batch_size: 0,
@@ -1756,9 +1762,10 @@ mod tests {
                 }
             )
             .await
-            .is_err());
-        assert!(db
-            .prune_retention_batch(
+            .is_err()
+        );
+        assert!(
+            db.prune_retention_batch(
                 1000,
                 &RetentionPrunePolicy {
                     batch_size: MAX_PRUNE_BATCH_SIZE + 1,
@@ -1766,9 +1773,10 @@ mod tests {
                 }
             )
             .await
-            .is_err());
-        assert!(db
-            .prune_retention_batch(
+            .is_err()
+        );
+        assert!(
+            db.prune_retention_batch(
                 1000,
                 &RetentionPrunePolicy {
                     operational_retention_secs: -1,
@@ -1776,7 +1784,8 @@ mod tests {
                 }
             )
             .await
-            .is_err());
+            .is_err()
+        );
     }
 
     #[tokio::test]
@@ -2046,5 +2055,83 @@ mod tests {
                 .unwrap();
             assert_eq!(remaining, 0, "expected {table} rows to be pruned");
         }
+    }
+
+    #[tokio::test]
+    async fn prune_materialized_topology_outbox_retains_events_with_open_webhook_deliveries() {
+        let db = setup_db().await;
+        let org_id = db.create_org("outbox-prune", "Outbox Prune").await.unwrap();
+        let webhook_id = db
+            .seed_webhook_for_test(
+                org_id,
+                "https://hooks.example.test/outbox",
+                "native://outbox-prune/webhook/v1",
+                "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                &[],
+            )
+            .await
+            .unwrap();
+        let now = 5_000_000_i64;
+        let old = now - DEFAULT_OPERATIONAL_RETENTION_SECS - 100;
+
+        db.backend
+            .execute(
+                "INSERT INTO topology_event_outbox
+                   (event_id, event_name, owner_scope_key, resource_kind, resource_stable_id,
+                    actor_kind, actor_label, payload_json, occurred_at, materialized_at)
+                 VALUES
+                   ('ob-open-delivery', 'registry.updated', 'instance', 'registry', 'r1', 'system', 'sys', '{}', ?1, ?1),
+                   ('ob-done-delivery', 'registry.updated', 'instance', 'registry', 'r2', 'system', 'sys', '{}', ?1, ?1)",
+                &vals![old],
+            )
+            .await
+            .unwrap();
+        db.backend
+            .execute(
+                "INSERT INTO webhook_deliveries
+                   (delivery_id, outbox_event_id, webhook_id, event, payload, status, attempts,
+                    created_at, delivered_at, next_attempt_at)
+                 VALUES
+                   ('del-pending', 'ob-open-delivery', ?1, 'registry.updated', '{}', 'pending', 0, ?2, NULL, ?3),
+                   ('del-done', 'ob-done-delivery', ?1, 'registry.updated', '{}', 'delivered', 1, ?2, ?2, NULL)",
+                &vals![webhook_id, old, now + 60],
+            )
+            .await
+            .unwrap();
+
+        let pruned_first = db
+            .prune_materialized_topology_outbox(old + 1, 100)
+            .await
+            .unwrap();
+        assert_eq!(pruned_first, 1);
+
+        let surviving: Vec<String> = db
+            .backend
+            .query(
+                "SELECT event_id FROM topology_event_outbox ORDER BY event_id",
+                &[],
+            )
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|row| row.get(0).unwrap())
+            .collect();
+        assert_eq!(surviving, vec!["ob-open-delivery"]);
+
+        // Once the open webhook delivery reaches a terminal state, the outbox row can be pruned.
+        db.backend
+            .execute(
+                "UPDATE webhook_deliveries
+                 SET status = 'delivered', delivered_at = ?1, next_attempt_at = NULL
+                 WHERE delivery_id = 'del-pending'",
+                &vals![now],
+            )
+            .await
+            .unwrap();
+        let pruned_second = db
+            .prune_materialized_topology_outbox(old + 1, 100)
+            .await
+            .unwrap();
+        assert_eq!(pruned_second, 1);
     }
 }

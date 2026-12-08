@@ -2,12 +2,16 @@
 
 use std::collections::BTreeSet;
 
-use anyhow::{bail, Context as _, Result};
+use anyhow::{Context as _, Result, bail};
 use aos_assessment::model::AssessmentProfile;
 
+use crate::backend::Statement;
 use crate::db::Database;
 
-use super::records::{decode_schedule_row, AssessmentScheduleRecord};
+use super::records::{AssessmentScheduleRecord, decode_schedule_row};
+
+/// Maximum compare-and-swap retry attempts for schedule upserts.
+const MAX_SCHEDULE_CAS_RETRIES: usize = 8;
 
 impl Database {
     /// Lists recurring schedules configured for `registry_id`.
@@ -73,94 +77,145 @@ impl Database {
         let next_due_at = now.saturating_add(interval_seconds);
         let enabled_int = if enabled { 1_i64 } else { 0_i64 };
 
-        if let Some(existing_row) = self
-            .backend
-            .query_opt(
-                "SELECT schedule_id, registry_id, name, profiles_json, interval_seconds, enabled,
-                        service_account_id, next_due_at, last_run_at, last_scan_id, revision,
-                        created_by, updated_at
-                 FROM assessment_schedules
-                 WHERE registry_id = ?1 AND name = ?2",
-                &vals![registry_id, name],
-            )
-            .await?
-        {
-            let existing = decode_schedule_row(&existing_row)?;
-            let next_rev = existing.revision + 1;
-            self.backend
-                .execute(
-                    "UPDATE assessment_schedules
-                     SET profiles_json = ?1, interval_seconds = ?2, enabled = ?3,
-                         service_account_id = ?4, next_due_at = ?5, revision = ?6,
-                         created_by = ?7, updated_at = ?8
-                     WHERE schedule_id = ?9",
-                    &vals![
+        for attempt in 0..MAX_SCHEDULE_CAS_RETRIES {
+            if let Some(existing_row) = self
+                .backend
+                .query_opt(
+                    "SELECT schedule_id, registry_id, name, profiles_json, interval_seconds, enabled,
+                            service_account_id, next_due_at, last_run_at, last_scan_id, revision,
+                            created_by, updated_at
+                     FROM assessment_schedules
+                     WHERE registry_id = ?1 AND name = ?2",
+                    &vals![registry_id, name],
+                )
+                .await?
+            {
+                let existing = decode_schedule_row(&existing_row)?;
+                let next_rev = existing.revision + 1;
+                match self
+                    .backend
+                    .checked_batch(&[Statement::new(
+                        "UPDATE assessment_schedules
+                         SET profiles_json = ?1, interval_seconds = ?2, enabled = ?3,
+                             service_account_id = ?4, next_due_at = ?5, revision = ?6,
+                             created_by = ?7, updated_at = ?8
+                         WHERE schedule_id = ?9 AND revision = ?10",
+                        vals![
+                            profiles_json,
+                            interval_seconds,
+                            enabled_int,
+                            service_account_id,
+                            next_due_at,
+                            next_rev,
+                            actor,
+                            now,
+                            existing.schedule_id,
+                            existing.revision
+                        ],
+                    )
+                    .expecting(1)])
+                    .await
+                {
+                    Ok(()) => {
+                        return Ok(AssessmentScheduleRecord {
+                            schedule_id: existing.schedule_id,
+                            registry_id,
+                            name: name.to_owned(),
+                            profiles: sorted_profiles,
+                            interval_seconds,
+                            enabled,
+                            service_account_id,
+                            next_due_at,
+                            last_run_at: existing.last_run_at,
+                            last_scan_id: existing.last_scan_id,
+                            revision: next_rev,
+                            created_by: actor.to_owned(),
+                            updated_at: now,
+                        });
+                    }
+                    Err(error) => {
+                        // Retry on optimistic-concurrency conflict (for example, a concurrent
+                        // `advance_assessment_schedule_due` or delete) so metadata stays
+                        // monotonic and due-slot progress is never clobbered.
+                        let current_revision: Option<i64> = self
+                            .backend
+                            .query_opt(
+                                "SELECT revision FROM assessment_schedules WHERE schedule_id = ?1",
+                                &vals![existing.schedule_id],
+                            )
+                            .await?
+                            .map(|row| row.get(0))
+                            .transpose()?;
+                        if current_revision != Some(existing.revision)
+                            && attempt + 1 < MAX_SCHEDULE_CAS_RETRIES
+                        {
+                            continue;
+                        }
+                        return Err(error);
+                    }
+                }
+            }
+
+            let schedule_id = format!("sched-{}", uuid::Uuid::new_v4().simple());
+            match self
+                .backend
+                .checked_batch(&[Statement::new(
+                    "INSERT INTO assessment_schedules
+                        (schedule_id, registry_id, name, profiles_json, interval_seconds, enabled,
+                         service_account_id, next_due_at, revision, created_by, updated_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 1, ?9, ?10)",
+                    vals![
+                        schedule_id,
+                        registry_id,
+                        name,
                         profiles_json,
                         interval_seconds,
                         enabled_int,
                         service_account_id,
                         next_due_at,
-                        next_rev,
                         actor,
-                        now,
-                        existing.schedule_id
+                        now
                     ],
                 )
-                .await?;
-            return Ok(AssessmentScheduleRecord {
-                schedule_id: existing.schedule_id,
-                registry_id,
-                name: name.to_owned(),
-                profiles: sorted_profiles,
-                interval_seconds,
-                enabled,
-                service_account_id,
-                next_due_at,
-                last_run_at: existing.last_run_at,
-                last_scan_id: existing.last_scan_id,
-                revision: next_rev,
-                created_by: actor.to_owned(),
-                updated_at: now,
-            });
+                .expecting(1)])
+                .await
+            {
+                Ok(()) => {
+                    return Ok(AssessmentScheduleRecord {
+                        schedule_id,
+                        registry_id,
+                        name: name.to_owned(),
+                        profiles: sorted_profiles,
+                        interval_seconds,
+                        enabled,
+                        service_account_id,
+                        next_due_at,
+                        last_run_at: None,
+                        last_scan_id: None,
+                        revision: 1,
+                        created_by: actor.to_owned(),
+                        updated_at: now,
+                    });
+                }
+                Err(error) => {
+                    let created_concurrently = self
+                        .backend
+                        .query_opt(
+                            "SELECT 1 FROM assessment_schedules
+                             WHERE registry_id = ?1 AND name = ?2",
+                            &vals![registry_id, name],
+                        )
+                        .await?
+                        .is_some();
+                    if created_concurrently && attempt + 1 < MAX_SCHEDULE_CAS_RETRIES {
+                        continue;
+                    }
+                    return Err(error);
+                }
+            }
         }
 
-        let schedule_id = format!("sched-{}", uuid::Uuid::new_v4().simple());
-        self.backend
-            .execute(
-                "INSERT INTO assessment_schedules
-                    (schedule_id, registry_id, name, profiles_json, interval_seconds, enabled,
-                     service_account_id, next_due_at, revision, created_by, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 1, ?9, ?10)",
-                &vals![
-                    schedule_id,
-                    registry_id,
-                    name,
-                    profiles_json,
-                    interval_seconds,
-                    enabled_int,
-                    service_account_id,
-                    next_due_at,
-                    actor,
-                    now
-                ],
-            )
-            .await?;
-
-        Ok(AssessmentScheduleRecord {
-            schedule_id,
-            registry_id,
-            name: name.to_owned(),
-            profiles: sorted_profiles,
-            interval_seconds,
-            enabled,
-            service_account_id,
-            next_due_at,
-            last_run_at: None,
-            last_scan_id: None,
-            revision: 1,
-            created_by: actor.to_owned(),
-            updated_at: now,
-        })
+        bail!("exhausted CAS retries upserting assessment schedule '{name}'")
     }
 
     /// Deletes a recurring schedule scoped to `registry_id`.

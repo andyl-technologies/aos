@@ -26,14 +26,6 @@ impl RpcService {
         {
             return Ok(response);
         }
-        self.begin_control_plan_apply(
-            auth,
-            &req.plan_id,
-            "create_registry",
-            &req.idempotency_key,
-            Some(&req.confirmation_hash),
-        )
-        .await?;
         let (plan, input): (_, RegistryCreatePlanInput) = self
             .load_control_plan(
                 auth,
@@ -44,12 +36,37 @@ impl RpcService {
             .await?;
         let claims = self.require_claims(auth)?;
         let org = self.org_or_not_found(&input.request.org_slug).await?;
+        // Authorize before reserving the plan so a denied retry cannot strand it.
         self.require_permission(
             &claims,
             Permission::RegistryConfigure,
             &Scope::parse(&org.stable_id),
         )
         .await?;
+        if let Err(error) = self
+            .begin_control_plan_apply(
+                auth,
+                &req.plan_id,
+                "create_registry",
+                &req.idempotency_key,
+                Some(&req.confirmation_hash),
+            )
+            .await
+        {
+            if let Some(response) = self
+                .replayed_control_result(
+                    auth,
+                    &req.plan_id,
+                    "create_registry",
+                    Some(&req.confirmation_hash),
+                    &req.idempotency_key,
+                )
+                .await?
+            {
+                return Ok(response);
+            }
+            return Err(error);
+        }
         if org.id != input.org_id {
             return Err(RpcError::FailedPrecondition(
                 "registry owner identity changed after planning".to_string(),
@@ -106,14 +123,6 @@ impl RpcService {
         {
             return Ok(response);
         }
-        self.begin_control_plan_apply(
-            auth,
-            &req.plan_id,
-            "update_registry",
-            &req.idempotency_key,
-            Some(&req.confirmation_hash),
-        )
-        .await?;
         let (plan, input): (_, RegistryUpdatePlanInput) = self
             .load_control_plan(
                 auth,
@@ -124,12 +133,37 @@ impl RpcService {
             .await?;
         let claims = self.require_claims(auth)?;
         let registry = self.registry_or_not_found(&input.request.slug).await?;
+        // Authorize before reserving the plan so a denied retry cannot strand it.
         self.require_permission(
             &claims,
             Permission::RegistryConfigure,
             &self.registry_scope(&registry).await?,
         )
         .await?;
+        if let Err(error) = self
+            .begin_control_plan_apply(
+                auth,
+                &req.plan_id,
+                "update_registry",
+                &req.idempotency_key,
+                Some(&req.confirmation_hash),
+            )
+            .await
+        {
+            if let Some(response) = self
+                .replayed_control_result(
+                    auth,
+                    &req.plan_id,
+                    "update_registry",
+                    Some(&req.confirmation_hash),
+                    &req.idempotency_key,
+                )
+                .await?
+            {
+                return Ok(response);
+            }
+            return Err(error);
+        }
         if registry.id != input.registry_id || registry.owner_scope_key != input.owner_scope_key {
             return Err(RpcError::FailedPrecondition(
                 "registry identity changed after planning".to_string(),
@@ -163,17 +197,16 @@ impl RpcService {
             .update_mask
             .iter()
             .any(|field| field == "trust_keys");
-        if trust_keys_updated
-            && let Err(error) = self.reindexer.reindex(&record).await {
-                // The configuration mutation is already durable. Indexing records
-                // its own failed status, and the periodic reconciler can safely
-                // retry without making this applied control plan look replayable.
-                tracing::warn!(
-                    registry = %record.slug,
-                    error = %format!("{error:#}"),
-                    "registry trust update could not refresh the signed index"
-                );
-            }
+        if trust_keys_updated && let Err(error) = self.reindexer.reindex(&record).await {
+            // The configuration mutation is already durable. Indexing records
+            // its own failed status, and the periodic reconciler can safely
+            // retry without making this applied control plan look replayable.
+            tracing::warn!(
+                registry = %record.slug,
+                error = %format!("{error:#}"),
+                "registry trust update could not refresh the signed index"
+            );
+        }
         let status = self
             .db
             .index_status(record.id)
@@ -657,13 +690,13 @@ impl RpcService {
                 && object.byte_size as u64
                     > complete_upload_limit
                         .min(aos_registry_format::pack_index::MAX_PUBLISHED_PACK_BYTES)
-                {
-                    return Err(RpcError::invalid(format!(
-                        "Git pack exceeds the {}-byte whole-upload limit",
-                        complete_upload_limit
-                            .min(aos_registry_format::pack_index::MAX_PUBLISHED_PACK_BYTES)
-                    )));
-                }
+            {
+                return Err(RpcError::invalid(format!(
+                    "Git pack exceeds the {}-byte whole-upload limit",
+                    complete_upload_limit
+                        .min(aos_registry_format::pack_index::MAX_PUBLISHED_PACK_BYTES)
+                )));
+            }
             if !publication_nar_path_matches_sha256(&object.path, &object.sha256) {
                 return Err(RpcError::invalid(
                     "publication NAR object path must identify its declared SHA-256",
@@ -883,11 +916,12 @@ impl RpcService {
                 .staged_publication_state(&req.publication_id)
                 .await
                 .map_err(RpcError::internal)?
-                && !matches!(state.as_str(), "releasing" | "released") {
-                    return Err(RpcError::FailedPrecondition(
-                        "staged release publication requires explicit finalization".into(),
-                    ));
-                }
+                && !matches!(state.as_str(), "releasing" | "released")
+            {
+                return Err(RpcError::FailedPrecondition(
+                    "staged release publication requires explicit finalization".into(),
+                ));
+            }
             if publication.state == "ready" {
                 // A retry is also the explicit recovery path when publication
                 // became ready before head promotion, lease release, or index
@@ -1242,11 +1276,12 @@ impl RpcService {
             .staged_publication_state(&req.publication_id)
             .await
             .map_err(RpcError::internal)?
-            && state == "releasing" {
-                return Err(RpcError::FailedPrecondition(
-                    "frozen staged release finalization must be resumed".into(),
-                ));
-            }
+            && state == "releasing"
+        {
+            return Err(RpcError::FailedPrecondition(
+                "frozen staged release finalization must be resumed".into(),
+            ));
+        }
         if publication.state == "failed" {
             self.lease.release(registry.id, &req.publication_id).await;
             return self

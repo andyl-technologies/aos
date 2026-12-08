@@ -789,101 +789,103 @@ impl Database {
             .map_or((None, None), |range| (Some(range.start), Some(range.end)));
         let (registry_id, cache_id) = input.surface.ids();
         let now = unix_now();
-        let affected = match self
+        let batch_result = self
             .backend
-            .execute(
-                "INSERT INTO surface_placements
-                (registry_id, cache_id, name, binding_id,
-                 consumer_scope_key, binding_grant_generation, binding_grant_state,
-                 prefix, kind,
-                 desired_state, desired_read_enabled, read_order,
-                 hash_range_start, hash_range_end, write_spec_version,
-                 requires_conditional_writes, created_at, updated_at)
-             SELECT ?1, ?2, ?3, b.id, g.consumer_scope_key, g.grant_generation, g.state,
-                    ?5, ?6, ?7, ?8, ?9, ?10, ?11, 1, ?12, ?13, ?13
-             FROM bindings b
-             LEFT JOIN registries r ON r.id = ?1
-             LEFT JOIN binary_caches c ON c.id = ?2
-             JOIN binding_consumer_scopes g
-               ON g.binding_id = b.id
-              AND g.consumer_scope_key = COALESCE(r.owner_scope_key, c.owner_scope_key)
-              AND g.state = 'active'
-             WHERE b.id = ?4
-               AND ((CAST(?1 AS BIGINT) IS NOT NULL AND r.id IS NOT NULL)
-                 OR (CAST(?2 AS BIGINT) IS NOT NULL AND c.id IS NOT NULL))
-               AND (CAST(?1 AS BIGINT) IS NULL OR NOT EXISTS (
-                 SELECT 1 FROM oci_gc_registry_locks registry_lock
-                 WHERE registry_lock.registry_id = ?1))
-               AND NOT EXISTS (SELECT 1 FROM surface_placements existing
-                 WHERE existing.binding_id = b.id
-                   AND (existing.prefix = '' OR ?5 = ''
-                     OR existing.prefix = ?5
-                     OR (substr(existing.prefix, 1, length(?5)) = ?5
-                       AND substr(existing.prefix, length(?5) + 1, 1) = '/')
-                     OR (substr(?5, 1, length(existing.prefix)) = existing.prefix
-                       AND substr(?5, length(existing.prefix) + 1, 1) = '/')))",
-                &vals![
-                    registry_id,
-                    cache_id,
-                    input.name,
-                    input.binding_id,
-                    prefix,
-                    input.kind,
-                    input.desired_state,
-                    input.desired_read_enabled,
-                    input.read_order,
-                    hash_range_start,
-                    hash_range_end,
-                    input.requires_conditional_writes,
-                    now
-                ],
-            )
-            .await
-        {
-            Ok(affected) => affected,
-            Err(error) => {
-                // SQL engines format uniqueness failures differently. Inspect
-                // the now-authoritative rows after the failed statement so a
-                // concurrent winner and an ordinary duplicate receive the same
-                // typed result without parsing backend error strings.
-                let placements = self.list_surface_placements(input.surface).await?;
-                if placements
-                    .iter()
-                    .any(|placement| placement.name == input.name)
-                {
-                    return Err(SurfacePlacementCreateFailure::new(
-                        SurfacePlacementCreateFailureKind::AlreadyExists,
-                        format!("placement '{}' already exists", input.name),
-                    )
-                    .into());
-                }
-                if self
-                    .backend
-                    .query_opt(
-                        "SELECT 1 FROM surface_placements existing
-                         WHERE existing.binding_id = ?1
-                           AND (existing.prefix = '' OR ?2 = ''
-                             OR existing.prefix = ?2
-                             OR (substr(existing.prefix, 1, length(?2)) = ?2
-                               AND substr(existing.prefix, length(?2) + 1, 1) = '/')
-                             OR (substr(?2, 1, length(existing.prefix)) = existing.prefix
-                               AND substr(?2, length(existing.prefix) + 1, 1) = '/'))
-                         LIMIT 1",
-                        &vals![input.binding_id, prefix],
-                    )
-                    .await?
-                    .is_some()
-                {
-                    return Err(SurfacePlacementCreateFailure::new(
-                        SurfacePlacementCreateFailureKind::Conflict,
-                        "binding prefix overlaps another placement namespace",
-                    )
-                    .into());
-                }
-                return Err(error);
+            .checked_batch(&[
+                // Lock the owning binding row first so concurrent placement
+                // creations on the same binding serialize before the
+                // prefix-overlap `NOT EXISTS` guard runs under READ COMMITTED.
+                CheckedStatement::row_lock(
+                    "bindings",
+                    "resource_version",
+                    "id = ?1",
+                    vals![input.binding_id],
+                    1,
+                ),
+                Statement::new(
+                    "INSERT INTO surface_placements
+                    (registry_id, cache_id, name, binding_id,
+                     consumer_scope_key, binding_grant_generation, binding_grant_state,
+                     prefix, kind,
+                     desired_state, desired_read_enabled, read_order,
+                     hash_range_start, hash_range_end, write_spec_version,
+                     requires_conditional_writes, created_at, updated_at)
+                 SELECT ?1, ?2, ?3, b.id, g.consumer_scope_key, g.grant_generation, g.state,
+                        ?5, ?6, ?7, ?8, ?9, ?10, ?11, 1, ?12, ?13, ?13
+                 FROM bindings b
+                 LEFT JOIN registries r ON r.id = ?1
+                 LEFT JOIN binary_caches c ON c.id = ?2
+                 JOIN binding_consumer_scopes g
+                   ON g.binding_id = b.id
+                  AND g.consumer_scope_key = COALESCE(r.owner_scope_key, c.owner_scope_key)
+                  AND g.state = 'active'
+                 WHERE b.id = ?4
+                   AND ((CAST(?1 AS BIGINT) IS NOT NULL AND r.id IS NOT NULL)
+                     OR (CAST(?2 AS BIGINT) IS NOT NULL AND c.id IS NOT NULL))
+                   AND (CAST(?1 AS BIGINT) IS NULL OR NOT EXISTS (
+                     SELECT 1 FROM oci_gc_registry_locks registry_lock
+                     WHERE registry_lock.registry_id = ?1))
+                   AND NOT EXISTS (SELECT 1 FROM surface_placements existing
+                     WHERE existing.binding_id = b.id
+                       AND (existing.prefix = '' OR ?5 = ''
+                         OR existing.prefix = ?5
+                         OR (substr(existing.prefix, 1, length(?5)) = ?5
+                           AND substr(existing.prefix, length(?5) + 1, 1) = '/')
+                         OR (substr(?5, 1, length(existing.prefix)) = existing.prefix
+                           AND substr(?5, length(existing.prefix) + 1, 1) = '/')))",
+                    vals![
+                        registry_id,
+                        cache_id,
+                        input.name,
+                        input.binding_id,
+                        prefix,
+                        input.kind,
+                        input.desired_state,
+                        input.desired_read_enabled,
+                        input.read_order,
+                        hash_range_start,
+                        hash_range_end,
+                        input.requires_conditional_writes,
+                        now
+                    ],
+                )
+                .expecting(1),
+                Statement::new(
+                    "INSERT INTO surface_placement_observations
+                     (placement_id, state, completeness, observed_at)
+                     SELECT id, 'provisioning', 'unknown', ?3
+                     FROM surface_placements
+                     WHERE binding_id = ?1 AND prefix = ?2",
+                    vals![input.binding_id, prefix, now],
+                )
+                .expecting(1),
+                Statement::new(
+                    "INSERT INTO registry_placement_publication_watermarks
+                     (placement_id, registry_id, mutable_publication_id, observed_at)
+                     SELECT id, registry_id, NULL, ?3
+                     FROM surface_placements
+                     WHERE binding_id = ?1 AND prefix = ?2 AND registry_id IS NOT NULL",
+                    vals![input.binding_id, prefix, now],
+                )
+                .expecting(u64::from(registry_id.is_some())),
+            ])
+            .await;
+        if let Err(error) = batch_result {
+            // SQL engines format uniqueness failures differently. Inspect
+            // the now-authoritative rows after the failed statement so a
+            // concurrent winner and an ordinary duplicate receive the same
+            // typed result without parsing backend error strings.
+            let placements = self.list_surface_placements(input.surface).await?;
+            if placements
+                .iter()
+                .any(|placement| placement.name == input.name)
+            {
+                return Err(SurfacePlacementCreateFailure::new(
+                    SurfacePlacementCreateFailureKind::AlreadyExists,
+                    format!("placement '{}' already exists", input.name),
+                )
+                .into());
             }
-        };
-        if affected != 1 {
             if self
                 .backend
                 .query_opt(
@@ -907,36 +909,21 @@ impl Database {
                 )
                 .into());
             }
-            return Err(SurfacePlacementCreateFailure::new(
-                SurfacePlacementCreateFailureKind::InvalidArgument,
-                "surface and binding must exist in a compatible scope",
-            )
-            .into());
+            let message = format!("{error:#}");
+            if message.contains("checked batch expected")
+                || message.contains("checked lock group expected")
+            {
+                return Err(SurfacePlacementCreateFailure::new(
+                    SurfacePlacementCreateFailureKind::InvalidArgument,
+                    "surface and binding must exist in a compatible scope",
+                )
+                .into());
+            }
+            return Err(error);
         }
-        let placement = self
-            .surface_placement_at(input.binding_id, &prefix)
+        self.surface_placement_at(input.binding_id, &prefix)
             .await?
-            .context("created placement disappeared")?;
-        self.backend
-            .execute(
-                "INSERT INTO surface_placement_observations
-                 (placement_id, state, completeness, observed_at)
-                 VALUES (?1, 'provisioning', 'unknown', ?2)",
-                &vals![placement.id, now],
-            )
-            .await?;
-        self.backend
-            .execute(
-                "INSERT INTO registry_placement_publication_watermarks
-                 (placement_id, registry_id, mutable_publication_id, observed_at)
-                 SELECT id, registry_id, NULL, ?2 FROM surface_placements
-                 WHERE id = ?1 AND registry_id IS NOT NULL",
-                &vals![placement.id, now],
-            )
-            .await?;
-        self.surface_placement(placement.id)
-            .await?
-            .context("created placement disappeared after observation")
+            .context("created placement disappeared")
     }
 
     /// Returns a placement by id.
@@ -1304,11 +1291,13 @@ impl Database {
             return Ok(false);
         }
 
-        let mut statements = vec![Statement::new(
-            format!("UPDATE surface_placements SET updated_at = updated_at WHERE {guard}"),
-            values.clone(),
-        )
-        .expecting(1)];
+        let mut statements = vec![
+            Statement::new(
+                format!("UPDATE surface_placements SET updated_at = updated_at WHERE {guard}"),
+                values.clone(),
+            )
+            .expecting(1),
+        ];
         statements.extend(cleanup::delete_terminal_direct_upload_sessions_statements(
             cleanup::PLACEMENT_SESSION_FILTER,
             None,
@@ -1429,11 +1418,13 @@ impl Database {
             return Ok(false);
         }
 
-        let mut statements = vec![Statement::new(
-            format!("UPDATE surface_placements SET updated_at = updated_at WHERE {guard}"),
-            values.clone(),
-        )
-        .expecting(1)];
+        let mut statements = vec![
+            Statement::new(
+                format!("UPDATE surface_placements SET updated_at = updated_at WHERE {guard}"),
+                values.clone(),
+            )
+            .expecting(1),
+        ];
         statements.extend(cleanup::delete_terminal_direct_upload_sessions_statements(
             cleanup::PLACEMENT_SESSION_FILTER,
             None,
