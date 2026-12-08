@@ -16,10 +16,10 @@ pub(super) struct Measurements {
     pub(super) metadata: DirectQueueMeasurement,
 }
 
-fn input<'a>(
-    selection: &'a DirectReviewSelection,
+fn input(
+    selection: &DirectReviewSelection,
     kind: Kind,
-) -> Result<&'a super::selection::ReviewedFile> {
+) -> Result<&super::selection::ReviewedFile> {
     let mut matches = selection
         .reports
         .iter()

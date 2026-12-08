@@ -73,6 +73,7 @@ impl DirectProtectedExternalProfile {
     rename_all_fields = "camelCase",
     deny_unknown_fields
 )]
+#[allow(clippy::large_enum_variant)]
 pub enum DirectProtectedProfile {
     /// Actual managed material publication, private policy and runtime reference.
     Managed {

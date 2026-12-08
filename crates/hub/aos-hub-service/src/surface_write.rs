@@ -361,6 +361,7 @@ pub struct PlacementCopyPolicy {
 }
 
 /// Resolves the [`SurfaceWrite`] for one explicit physical placement.
+#[allow(clippy::too_many_arguments)]
 #[cfg_attr(not(target_arch = "wasm32"), async_trait::async_trait)]
 #[cfg_attr(target_arch = "wasm32", async_trait::async_trait(?Send))]
 pub trait SurfaceWriteProvider: BackendBounds {

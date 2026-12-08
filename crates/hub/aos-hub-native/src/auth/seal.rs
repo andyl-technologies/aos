@@ -333,7 +333,7 @@ fn read_secret_file_with_limit(
 ) -> Result<Zeroizing<Vec<u8>>> {
     #[cfg(unix)]
     {
-        return read_secret_file_unix(path, limit, strict_archive);
+        read_secret_file_unix(path, limit, strict_archive)
     }
     #[cfg(not(unix))]
     {
@@ -378,10 +378,10 @@ fn read_secret_file_unix(
     );
     anyhow::ensure!(
         if strict_archive {
-            u32::from(metadata.st_mode) & 0o077 == 0
+            metadata.st_mode & 0o077 == 0
         } else {
-            secret_file_mode_is_secure(path, u32::from(metadata.st_mode))
-                || secret_file_acl_is_secure(&fd, u32::from(metadata.st_mode))
+            secret_file_mode_is_secure(path, metadata.st_mode)
+                || secret_file_acl_is_secure(&fd, metadata.st_mode)
         },
         "secret file {} grants group/other permissions",
         path.display()
@@ -432,7 +432,7 @@ fn open_secure_secret_parent(path: &Path) -> Result<(std::os::fd::OwnedFd, &std:
 #[cfg(unix)]
 fn inspect_archive_ancestor(fd: &std::os::fd::OwnedFd) -> Result<()> {
     let metadata = rustix::fs::fstat(fd)?;
-    let mode = u32::from(metadata.st_mode);
+    let mode = metadata.st_mode;
     // A root-owned sticky ancestor permits /tmp traversal without admitting
     // writable final parents. Same-owner custody remains a trusted boundary.
     let root_sticky = metadata.st_uid == 0 && mode & 0o1000 != 0;
@@ -500,7 +500,7 @@ fn open_secure_secret_parent_with_policy(
     anyhow::ensure!(
         rustix::fs::FileType::from_raw_mode(metadata.st_mode) == rustix::fs::FileType::Directory
             && trusted_secret_owner(metadata.st_uid)
-            && secret_parent_mode_is_secure(u32::from(metadata.st_mode)),
+            && secret_parent_mode_is_secure(metadata.st_mode),
         "secret parent {} must be a non-writable directory owned by root or the effective user",
         parent.display()
     );
@@ -559,7 +559,7 @@ fn private_runtime_acl(acl: &[u8], effective_user: u32) -> bool {
     }
 
     let mut required_entries = 0_u8;
-    for entry in entries.chunks_exact(8) {
+    for entry in entries.as_chunks::<8>().0 {
         let tag = u16::from_le_bytes([entry[0], entry[1]]);
         let permissions = u16::from_le_bytes([entry[2], entry[3]]);
         let identity = u32::from_le_bytes([entry[4], entry[5], entry[6], entry[7]]);
@@ -659,7 +659,7 @@ fn write_key_0600(path: &Path, key: &[u8]) -> Result<()> {
         if result.is_err() {
             let _ = rustix::fs::unlinkat(&parent_fd, &temporary_name, rustix::fs::AtFlags::empty());
         }
-        return result;
+        result
     }
     #[cfg(not(unix))]
     {
@@ -802,7 +802,8 @@ mod tests {
         let dir = private_tempdir();
         let root = dir.path();
         // No env override for this test.
-        std::env::remove_var("AOS_HUB_SECRET_KEY_FILE");
+        // SAFETY: test-only environment mutation serialized by test setup.
+        unsafe { std::env::remove_var("AOS_HUB_SECRET_KEY_FILE"); }
 
         let first = instance_sealer(root).unwrap();
         let sealed = first.seal("persisted").unwrap();
@@ -927,7 +928,8 @@ mod tests {
     fn concurrent_key_creation_returns_the_single_persisted_key() {
         use std::sync::{Arc, Barrier};
 
-        std::env::remove_var("AOS_HUB_SECRET_KEY_FILE");
+        // SAFETY: test-only environment mutation serialized by test setup.
+        unsafe { std::env::remove_var("AOS_HUB_SECRET_KEY_FILE"); }
         let dir = private_tempdir();
         let root = dir.path().to_path_buf();
         let barrier = Arc::new(Barrier::new(8));

@@ -1113,11 +1113,17 @@ async fn render_metrics(state: &AppState) -> Result<String, anyhow::Error> {
     let reused_bytes = oci
         .catalog_logical_bytes
         .saturating_sub(oci.catalog_unique_bytes);
-    let reuse_ratio = if oci.catalog_logical_bytes == 0 {
-        0.0
+    let reuse_ratio_micros = if oci.catalog_logical_bytes == 0 {
+        0_u128
     } else {
-        reused_bytes as f64 / oci.catalog_logical_bytes as f64
+        let logical = u128::from(oci.catalog_logical_bytes);
+        (u128::from(reused_bytes) * 1_000_000 + logical / 2) / logical
     };
+    let reuse_ratio = format!(
+        "{}.{:06}",
+        reuse_ratio_micros / 1_000_000,
+        reuse_ratio_micros % 1_000_000
+    );
 
     let mut out = String::new();
     let _ = writeln!(
@@ -1234,7 +1240,7 @@ async fn render_metrics(state: &AppState) -> Result<String, anyhow::Error> {
          aos_hub_oci_catalog_bytes{{kind=\"reused\"}} {}\n\
          # HELP aos_hub_oci_reuse_ratio Fraction of logical catalog bytes reused through registry deduplication.\n\
          # TYPE aos_hub_oci_reuse_ratio gauge\n\
-         aos_hub_oci_reuse_ratio {:.6}\n\
+         aos_hub_oci_reuse_ratio {}\n\
          # HELP aos_hub_oci_provider_inventory_objects Physical objects in current complete provider inventory heads.\n\
          # TYPE aos_hub_oci_provider_inventory_objects gauge\n\
          aos_hub_oci_provider_inventory_objects {}\n\

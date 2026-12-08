@@ -18,13 +18,12 @@ pub(crate) fn contains_private_namespace(path: &str) -> bool {
         let mut decoded = Vec::with_capacity(bytes.len());
         let mut index = 0;
         while index < bytes.len() {
-            if bytes[index] == b'%' && index + 2 < bytes.len() {
-                if let (Some(high), Some(low)) = (hex(bytes[index + 1]), hex(bytes[index + 2])) {
+            if bytes[index] == b'%' && index + 2 < bytes.len()
+                && let (Some(high), Some(low)) = (hex(bytes[index + 1]), hex(bytes[index + 2])) {
                     decoded.push(high * 16 + low);
                     index += 3;
                     continue;
                 }
-            }
             decoded.push(bytes[index]);
             index += 1;
         }

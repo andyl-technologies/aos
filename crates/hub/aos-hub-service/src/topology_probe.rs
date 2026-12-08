@@ -466,6 +466,7 @@ struct PublicationManifestRoute {
 }
 
 /// Longest validity window a signed publication manifest may declare.
+#[allow(clippy::type_complexity)]
 const MAX_PUBLICATION_MANIFEST_VALIDITY_SECS: i64 = 24 * 60 * 60;
 
 /// Source of verified signed publication manifests.
@@ -477,6 +478,7 @@ enum RouteManifestSource {
     Static(PublicationManifestSet),
     Reloadable {
         verifying_key: String,
+        #[allow(clippy::type_complexity)]
         loader: Arc<dyn Fn() -> Result<Option<(String, String)>> + Send + Sync>,
         cached: std::sync::Mutex<CachedRouteManifest>,
     },
@@ -607,6 +609,7 @@ impl SignedManifestRouteObservationProvider {
     ///
     /// Returns an error if the initial manifest cannot be read, parsed, or
     /// verified.
+    #[allow(clippy::type_complexity)]
     pub fn from_reloadable_loader(
         verifying_key: String,
         http: Arc<dyn HttpClient>,
@@ -906,6 +909,7 @@ pub trait DomainProbeTerminatorProvider: aos_hub_db::backend::BackendBounds {
 
 #[derive(Clone, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[allow(clippy::type_complexity)]
 struct DomainProbeTerminatorManifestEntry {
     /// Specific endpoint ID, `"*"`, or omitted for a deployment/scope-level fallback.
     #[serde(default)]
@@ -934,6 +938,7 @@ enum TerminatorLookupKey {
 enum TerminatorManifestSource {
     Static(std::collections::BTreeMap<TerminatorLookupKey, [u8; 32]>),
     Reloadable {
+        #[allow(clippy::type_complexity)]
         loader: Arc<dyn Fn() -> Result<Option<(String, String)>> + Send + Sync>,
         cached: std::sync::Mutex<(
             String,
@@ -1035,6 +1040,7 @@ impl ManifestDomainProbeTerminatorProvider {
     ///
     /// Returns an error if `provider_kind` is unsupported or the initial
     /// manifest cannot be read or parsed.
+    #[allow(clippy::type_complexity)]
     pub fn from_reloadable_loader(
         provider_kind: &str,
         loader: Arc<dyn Fn() -> Result<Option<(String, String)>> + Send + Sync>,
@@ -1219,6 +1225,7 @@ impl DomainTlsProbeVerifier {
         Self
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn verify(
         &self,
         response: &[u8],
@@ -1512,11 +1519,10 @@ impl TopologyProbeScheduler for DatabaseTopologyProbeScheduler {
                 && targets[0].generation_key == generation_key
                 && targets[0].configuration_digest == configuration_digest
             {
-                if matches!(existing.state.as_str(), "pending" | "running") {
-                    if let Some(wakeup) = &self.wakeup {
+                if matches!(existing.state.as_str(), "pending" | "running")
+                    && let Some(wakeup) = &self.wakeup {
                         wakeup.enqueue(&Job::RunTopologyProbes).await?;
                     }
-                }
                 return Ok(existing);
             }
             anyhow::bail!("probe idempotency key is already used by another operation");
@@ -1558,11 +1564,10 @@ impl TopologyProbeScheduler for DatabaseTopologyProbeScheduler {
                 }
             }
         }?;
-        if matches!(operation.state.as_str(), "pending" | "running") {
-            if let Some(wakeup) = &self.wakeup {
+        if matches!(operation.state.as_str(), "pending" | "running")
+            && let Some(wakeup) = &self.wakeup {
                 wakeup.enqueue(&Job::RunTopologyProbes).await?;
             }
-        }
         Ok(operation)
     }
 
@@ -2899,6 +2904,7 @@ pub(crate) async fn reconcile_colocated_write_authorities(
     Ok(reconciled)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn measure_domain_once(
     http: &dyn HttpClient,
     tls_verifier: &DomainTlsProbeVerifier,

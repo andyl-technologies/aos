@@ -12,6 +12,7 @@ impl Database {
     ///
     /// Returns an error for mismatched evidence, a placement outside the
     /// publication, a terminal publication, or database failure.
+    #[allow(clippy::too_many_arguments)]
     pub async fn record_registry_publication_object_presence(
         &self,
         publication_id: &str,
@@ -45,6 +46,7 @@ impl Database {
     ///
     /// Returns an error for mismatched evidence, a stale publication or placement,
     /// malformed input, or a database failure.
+    #[allow(clippy::too_many_arguments)]
     pub async fn refresh_ready_registry_publication_object_presence(
         &self,
         publication_id: &str,
@@ -921,7 +923,7 @@ impl Database {
                 && self
                     .changeset(change_id)
                     .await?
-                    .map_or(false, |changeset| changeset.status == "applied")
+                    .is_some_and(|changeset| changeset.status == "applied")
                 && self
                     .list_revisions(change_id)
                     .await?
@@ -1050,7 +1052,7 @@ impl Database {
             if self
                 .registry_by_id(registry_id)
                 .await?
-                .map_or(true, |record| record.resource_version != expected_version)
+                .is_none_or(|record| record.resource_version != expected_version)
                 || (visibility != "public"
                     && self
                         .surface_has_enabled_public_route(SurfaceTarget::Registry(registry_id))
@@ -1467,6 +1469,7 @@ impl Database {
     ///
     /// Returns an error when either resource version changed, the publication
     /// no longer admits the object, or the database operation fails.
+    #[allow(clippy::too_many_arguments)]
     pub async fn record_registry_publication_object_presence_fenced(
         &self,
         publication_id: &str,
@@ -1494,6 +1497,7 @@ impl Database {
 }
 
 impl Database {
+    #[allow(clippy::too_many_arguments)]
     pub(in crate::db) async fn record_registry_publication_object_presence_with_fence(
         &self,
         publication_id: &str,

@@ -1,7 +1,7 @@
 [package]
 name = "aos-hub-console"
 version = "0.1.0"
-edition = "2021"
+edition.workspace = true
 license.workspace = true
 description = "Typed Leptos management application for the AOS Hub control plane"
 
@@ -14,7 +14,6 @@ path = "src/main.rs"
 
 [dependencies]
 async-lock = "3.4.2"
-aos-module-docs.workspace = true
 aos-hub-ui.workspace = true
 aos-hub-api.workspace = true
 aos-registry-format.workspace = true

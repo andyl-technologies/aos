@@ -18,6 +18,7 @@ impl RpcService {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(in crate::service) async fn create_control_plan<T: serde::Serialize>(
         &self,
         claims: &Claims,
@@ -139,13 +140,12 @@ impl RpcService {
                 "plan is expired, consumed, or belongs to another actor/operation".to_string(),
             ));
         }
-        if let Some(expected) = plan.confirmation_hash.as_deref() {
-            if confirmation_hash != Some(expected) {
+        if let Some(expected) = plan.confirmation_hash.as_deref()
+            && confirmation_hash != Some(expected) {
                 return Err(RpcError::FailedPrecondition(
                     "confirmation hash does not match the reviewed plan".to_string(),
                 ));
             }
-        }
         let input = serde_json::from_str(&plan.input_versions_json).map_err(RpcError::internal)?;
         Ok((plan, input))
     }
@@ -184,13 +184,12 @@ impl RpcService {
                 "plan expired before apply began".to_string(),
             ));
         }
-        if let Some(expected) = plan.confirmation_hash.as_deref() {
-            if confirmation_hash != Some(expected) {
+        if let Some(expected) = plan.confirmation_hash.as_deref()
+            && confirmation_hash != Some(expected) {
                 return Err(RpcError::FailedPrecondition(
                     "confirmation hash does not match the reviewed plan".to_string(),
                 ));
             }
-        }
         self.db
             .begin_topology_plan_apply(plan_id, idempotency_key)
             .await

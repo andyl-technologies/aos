@@ -21,7 +21,6 @@
 //! wasm32 Worker (whose R2 futures are `?Send`).
 
 use aos_hub_model::storage::DocumentationInspection;
-use aos_hub_model::storage::MAX_CACHE_NARINFO_BYTES;
 use aos_hub_model::storage::WORKER_MAX_SURFACE_LIST_CURSOR_BYTES;
 use std::collections::BTreeMap;
 
@@ -373,6 +372,7 @@ pub struct SurfaceInventoryHashChunk {
 ///
 /// Mirrors the native hub's surface reader so the relocated read logic (facade,
 /// git walk) is single-source across both deployments.
+#[allow(clippy::too_many_arguments)]
 #[cfg_attr(not(target_arch = "wasm32"), async_trait::async_trait)]
 #[cfg_attr(target_arch = "wasm32", async_trait::async_trait(?Send))]
 pub trait SurfaceFetch: BackendBounds {

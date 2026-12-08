@@ -461,8 +461,8 @@ impl Database {
             .into_iter()
             .collect();
 
-        if let Some(key) = idempotency_key {
-            if let Some(existing) = self
+        if let Some(key) = idempotency_key
+            && let Some(existing) = self
                 .backend
                 .query_opt(
                     "SELECT scan_id, registry_id, inventory_id, profiles_json, state, requested_by,
@@ -477,7 +477,6 @@ impl Database {
             {
                 return Ok((decode_scan_row(&existing)?, false));
             }
-        }
 
         let scan_id = format!("scan-{}", uuid::Uuid::new_v4().simple());
         let profiles_json =

@@ -163,8 +163,8 @@ impl RpcService {
             .update_mask
             .iter()
             .any(|field| field == "trust_keys");
-        if trust_keys_updated {
-            if let Err(error) = self.reindexer.reindex(&record).await {
+        if trust_keys_updated
+            && let Err(error) = self.reindexer.reindex(&record).await {
                 // The configuration mutation is already durable. Indexing records
                 // its own failed status, and the periodic reconciler can safely
                 // retry without making this applied control plan look replayable.
@@ -174,7 +174,6 @@ impl RpcService {
                     "registry trust update could not refresh the signed index"
                 );
             }
-        }
         let status = self
             .db
             .index_status(record.id)
@@ -654,8 +653,8 @@ impl RpcService {
                         .min(aos_registry_format::pack_index::MAX_PUBLISHED_PACK_INDEX_BYTES,)
                 )));
             }
-            if keymap::is_git_pack_path(&object.path) {
-                if object.byte_size as u64
+            if keymap::is_git_pack_path(&object.path)
+                && object.byte_size as u64
                     > complete_upload_limit
                         .min(aos_registry_format::pack_index::MAX_PUBLISHED_PACK_BYTES)
                 {
@@ -665,7 +664,6 @@ impl RpcService {
                             .min(aos_registry_format::pack_index::MAX_PUBLISHED_PACK_BYTES)
                     )));
                 }
-            }
             if !publication_nar_path_matches_sha256(&object.path, &object.sha256) {
                 return Err(RpcError::invalid(
                     "publication NAR object path must identify its declared SHA-256",
@@ -885,13 +883,11 @@ impl RpcService {
                 .staged_publication_state(&req.publication_id)
                 .await
                 .map_err(RpcError::internal)?
-            {
-                if !matches!(state.as_str(), "releasing" | "released") {
+                && !matches!(state.as_str(), "releasing" | "released") {
                     return Err(RpcError::FailedPrecondition(
                         "staged release publication requires explicit finalization".into(),
                     ));
                 }
-            }
             if publication.state == "ready" {
                 // A retry is also the explicit recovery path when publication
                 // became ready before head promotion, lease release, or index
@@ -1140,7 +1136,7 @@ impl RpcService {
                 .registry_publication_state(registry.id)
                 .await
                 .map_err(RpcError::internal)?
-                .ok_or_else(|| RpcError::Internal)?;
+                .ok_or(RpcError::Internal)?;
             self.db
                 .commit_ready_registry_publication(
                     registry.id,
@@ -1246,13 +1242,11 @@ impl RpcService {
             .staged_publication_state(&req.publication_id)
             .await
             .map_err(RpcError::internal)?
-        {
-            if state == "releasing" {
+            && state == "releasing" {
                 return Err(RpcError::FailedPrecondition(
                     "frozen staged release finalization must be resumed".into(),
                 ));
             }
-        }
         if publication.state == "failed" {
             self.lease.release(registry.id, &req.publication_id).await;
             return self

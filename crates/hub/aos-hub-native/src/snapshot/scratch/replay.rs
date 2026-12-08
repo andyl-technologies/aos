@@ -235,11 +235,10 @@ impl MemoryReplay {
         // rows are deliberately absent, so no captured defaults are duplicated.
         for kind in [ObjectKind::Table, ObjectKind::Index, ObjectKind::View] {
             for definition in self.catalogue.definitions() {
-                if definition.kind() == kind {
-                    if let Some(sql) = definition.sql() {
+                if definition.kind() == kind
+                    && let Some(sql) = definition.sql() {
                         self.execute(sql, Failure::Schema)?;
                     }
-                }
             }
         }
         Ok(())

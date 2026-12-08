@@ -10,7 +10,7 @@ package(default_visibility = ["//visibility:public"])
 PACKAGE = aos_rust_package(
     name = "aos-hub-service",
     version = "0.1.0",
-    edition = "2021",
+    edition = "2024",
     license_expression = "Apache-2.0",
     license_domain = "apache-host",
     description = "Runtime-neutral Hub application services, authorization, and transport adapters",
@@ -44,7 +44,7 @@ cargo_build_script(
     build_script_env = HUB_CONSOLE_BUILD_SCRIPT_ENV,
     crate_root = "build.rs",
     data = HUB_CONSOLE_BUILD_SCRIPT_DATA,
-    edition = "2021",
+    edition = "2024",
     pkg_name = "aos-hub-service",
     tags = ["aos-license:apache-host"],
     version = "0.1.0",
@@ -201,12 +201,6 @@ rust_test(
     name = "aos_hub_service_test",
     args = [
         "--test-threads=8",
-        # Pre-existing upstream test mismatch: these two cases call JwtKeys::mint
-        # without persisting a backing token row after bearer provenance enforcement.
-        "--skip",
-        "service::cache_upload_tests::identity::access_tokens_use_native_permissions_and_stable_scopes",
-        "--skip",
-        "service::cache_upload_tests::identity::service_account_token_delegation_is_bounded_and_rechecked",
     ],
     srcs = glob(["src/**/*.rs"]),
     compile_data = STATIC_ASSETS + [
@@ -214,7 +208,7 @@ rust_test(
     ],
     crate_features = ["test-fixtures"],
     crate_root = "src/lib.rs",
-    edition = "2021",
+    edition = "2024",
     env = {"PATH": TEST_TOOLS_PATH},
     proc_macro_deps = ["@aos_crates//:async-trait"],
     deps = COMMON_DEPS + [

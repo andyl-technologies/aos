@@ -262,10 +262,10 @@ impl SecretSealer for AesGcmSealer {
 
         // Legacy unversioned base64url ciphertext: try the active key first,
         // then fall back across retained keys in the keyring.
-        if let Some(active) = self.keys.get(&self.active_key_id) {
-            if let Ok(plaintext) = Self::decrypt_payload(active, sealed) {
-                return Ok(plaintext);
-            }
+        if let Some(active) = self.keys.get(&self.active_key_id)
+            && let Ok(plaintext) = Self::decrypt_payload(active, sealed)
+        {
+            return Ok(plaintext);
         }
         for (kid, cipher) in &self.keys {
             if kid == &self.active_key_id {
@@ -407,10 +407,10 @@ pub fn parse_key(raw: &[u8]) -> Result<Vec<u8>> {
         return Ok(raw.to_vec());
     }
     let trimmed = std::str::from_utf8(raw).map(str::trim).unwrap_or_default();
-    if trimmed.len() == KEY_LEN * 2 {
-        if let Ok(bytes) = hex::decode(trimmed) {
-            return Ok(bytes);
-        }
+    if trimmed.len() == KEY_LEN * 2
+        && let Ok(bytes) = hex::decode(trimmed)
+    {
+        return Ok(bytes);
     }
     bail!(
         "instance key must be {KEY_LEN} raw bytes or {} hex chars",

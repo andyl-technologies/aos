@@ -377,11 +377,10 @@ impl Drop for Stage {
             &self.temporary_name,
             AtFlags::SYMLINK_NOFOLLOW,
         );
-        if let (Ok(own), Ok(named)) = (own, named) {
-            if own.st_dev == named.st_dev && own.st_ino == named.st_ino {
+        if let (Ok(own), Ok(named)) = (own, named)
+            && own.st_dev == named.st_dev && own.st_ino == named.st_ino {
                 let _ = fs::unlinkat(&self.parent.fd, &self.temporary_name, AtFlags::REMOVEDIR);
             }
-        }
     }
 }
 

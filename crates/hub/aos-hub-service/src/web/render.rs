@@ -245,16 +245,18 @@ pub fn escape(text: &str) -> String {
 #[must_use]
 pub fn human_size(bytes: u64) -> String {
     const UNITS: [&str; 5] = ["B", "KiB", "MiB", "GiB", "TiB"];
-    let mut value = bytes as f64;
+    let mut divisor = 1_u128;
     let mut unit = 0;
-    while value >= 1024.0 && unit < UNITS.len() - 1 {
-        value /= 1024.0;
+    let bytes_u128 = u128::from(bytes);
+    while unit + 1 < UNITS.len() && bytes_u128 >= divisor * 1024 {
+        divisor *= 1024;
         unit += 1;
     }
     if unit == 0 {
         format!("{bytes} B")
     } else {
-        format!("{value:.1} {}", UNITS[unit])
+        let tenths = (bytes_u128 * 10 + divisor / 2) / divisor;
+        format!("{}.{} {}", tenths / 10, tenths % 10, UNITS[unit])
     }
 }
 

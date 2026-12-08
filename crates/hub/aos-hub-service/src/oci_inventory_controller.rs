@@ -669,6 +669,7 @@ impl OciProviderInventoryController {
             .map(Some)
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn process_generation(
         &self,
         placement: &aos_hub_db::db::SurfacePlacementRecord,
@@ -804,6 +805,7 @@ impl OciProviderInventoryController {
         Ok(InventoryGenerationProgress::Complete)
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn enumerate_and_append(
         &self,
         fetch: &dyn SurfaceFetch,
@@ -972,8 +974,8 @@ impl OciProviderInventoryController {
                     // Fast path 1: reuse verified SHA-256 directly from listing
                     // evidence when `(object_key, provider_version, etag, size)`
                     // match the latest completed inventory head.
-                    if let Some(listed) = page.evidence.get(path) {
-                        if let Some(reused) = try_reuse_from_listed_evidence(
+                    if let Some(listed) = page.evidence.get(path)
+                        && let Some(reused) = try_reuse_from_listed_evidence(
                             path,
                             object_digest,
                             listed,
@@ -985,7 +987,6 @@ impl OciProviderInventoryController {
                             page_entries.push(reused);
                             continue;
                         }
-                    }
 
                     let Some(head) =
                         before_dispatch_deadline(dispatch, fetch.inventory_head(path)).await?
@@ -1478,8 +1479,8 @@ impl InventoryContinuation {
         self.validate_identity_for_generation(generation)?;
         if let Some(progress) = &generation.object_progress {
             progress.validate_for(generation)?;
-            if let Some(hint) = &self.object {
-                if hint.checkpoint_ordinal == generation.checkpoint_ordinal {
+            if let Some(hint) = &self.object
+                && hint.checkpoint_ordinal == generation.checkpoint_ordinal {
                     hint.validate_for(generation, generation.provider_cursor.as_deref())?;
                     anyhow::ensure!(
                         hint.next_offset <= progress.object.next_offset,
@@ -1494,7 +1495,6 @@ impl InventoryContinuation {
                         );
                     }
                 }
-            }
             return Ok(Some(progress.object.clone()));
         }
         let Some(object) = &self.object else {
@@ -1515,18 +1515,21 @@ impl InventoryContinuation {
 type InventoryObjectContinuation = aos_hub_db::db::OciInventoryObjectProgress;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(clippy::large_enum_variant)]
 enum InventoryGenerationProgress {
     Complete,
     Continue(Option<InventoryObjectContinuation>),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(clippy::large_enum_variant)]
 enum InventoryEnumerationProgress {
     Complete(u64),
     Continue(Option<InventoryObjectContinuation>),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(clippy::large_enum_variant)]
 enum InventoryObjectProgress {
     Complete(OciProviderInventoryEntryInput),
     Continue(InventoryObjectContinuation),

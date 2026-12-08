@@ -454,6 +454,7 @@ impl Database {
     ///
     /// Returns an error for invalid identity/spec fields, uniqueness conflicts,
     /// or database failure.
+    #[allow(clippy::too_many_arguments)]
     pub async fn create_topology_binding(
         &self,
         org_id: Option<i64>,

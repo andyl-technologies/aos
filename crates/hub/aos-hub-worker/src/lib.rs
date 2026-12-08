@@ -3365,10 +3365,11 @@ mod entry {
                         };
                     }
                     if path == "/_admin/recovery/bookmark" {
+                        const MAX_SAFE_JS_TIMESTAMP_MS: u64 = (1_u64 << 53) - 1;
                         #[derive(serde::Deserialize)]
                         #[serde(deny_unknown_fields)]
                         struct BookmarkRequest {
-                            timestamp_ms: Option<f64>,
+                            timestamp_ms: Option<u64>,
                         }
                         let body: BookmarkRequest = match req.json().await {
                             Ok(body) => body,
@@ -3381,10 +3382,10 @@ mod entry {
                         };
                         if body
                             .timestamp_ms
-                            .is_some_and(|timestamp| !timestamp.is_finite() || timestamp < 0.0)
+                            .is_some_and(|timestamp| timestamp > MAX_SAFE_JS_TIMESTAMP_MS)
                         {
                             return Response::error(
-                                "recovery timestamp must be finite and non-negative",
+                                "recovery timestamp exceeds safe JavaScript integer range",
                                 400,
                             );
                         }
@@ -3395,7 +3396,11 @@ mod entry {
                                 return Response::error(format!("recovery identity: {error}"), 500);
                             }
                         };
-                        let bookmark = match self.pitr.bookmark(body.timestamp_ms).await {
+                        let bookmark = match self
+                            .pitr
+                            .bookmark(body.timestamp_ms.map(|ms| ms as f64))
+                            .await
+                        {
                             Ok(bookmark) => bookmark,
                             Err(error) => {
                                 return Response::error(format!("recovery bookmark: {error}"), 500);

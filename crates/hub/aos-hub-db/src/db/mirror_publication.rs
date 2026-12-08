@@ -595,6 +595,7 @@ impl Database {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn catalogue_statement(
     original: &MirrorOriginal,
     prior: Option<&SurfaceObjectRecord>,

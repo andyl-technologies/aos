@@ -868,7 +868,8 @@ async fn exercise(db: &Database) {
     // contract assertions use placeholder hosts, so opt out of the
     // local/internal-address rejection (the non-HTTP scheme rejection still
     // applies). Production never sets this.
-    std::env::set_var("AOS_HUB_ALLOW_LOCAL_REMOTES", "1");
+    // SAFETY: test-only environment mutation serialized by test setup.
+    unsafe { std::env::set_var("AOS_HUB_ALLOW_LOCAL_REMOTES", "1"); }
 
     // -- orgs, projects, users -------------------------------------------------
     let org = db.create_org("acme", "Acme, Inc.").await.unwrap();

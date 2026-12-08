@@ -86,8 +86,8 @@ impl RpcService {
         permission: Permission,
     ) -> Result<Claims, RpcError> {
         let claims = self.require_claims(auth)?;
-        if let Some(org_id) = registry.org_id {
-            if !self
+        if let Some(org_id) = registry.org_id
+            && !self
                 .db
                 .org_is_active(org_id)
                 .await
@@ -95,7 +95,6 @@ impl RpcService {
             {
                 return Err(RpcError::not_found("registry"));
             }
-        }
         let scope = self.registry_scope(registry).await?;
         self.require_permission(&claims, permission, &scope).await?;
         Ok(claims)
@@ -1044,8 +1043,8 @@ impl RpcService {
                 .map_err(RpcError::internal)?;
             return Ok(scan);
         }
-        if let Some(provider) = &self.assessment_provider {
-            if let Some(updated) = crate::assessment::execute_assessment_scan(
+        if let Some(provider) = &self.assessment_provider
+            && let Some(updated) = crate::assessment::execute_assessment_scan(
                 &self.db,
                 provider.as_ref(),
                 registry_id,
@@ -1057,7 +1056,6 @@ impl RpcService {
             {
                 return Ok(updated);
             }
-        }
         Ok(scan)
     }
 }

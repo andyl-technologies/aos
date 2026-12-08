@@ -9,7 +9,7 @@ package(default_visibility = ["//visibility:public"])
 PACKAGE = aos_rust_package(
     name = "aos-hub-worker",
     version = "0.1.0",
-    edition = "2021",
+    edition = "2024",
     license_expression = "Apache-2.0",
     license_domain = "apache-host",
     description = "Cloudflare Worker shell for AOS Hub over HubDb colocated SQLite, R2 surfaces, and the shared runtime-neutral application",
@@ -34,7 +34,6 @@ WORKER_COMMON_DEPS = [
     "md-5",
     "rand",
     "ruzstd",
-    "semver",
     "send_wrapper",
     "serde",
     "serde-wasm-bindgen",

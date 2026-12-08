@@ -24,6 +24,7 @@ use aos_hub_db::storage_work::StorageCapabilities;
 use aos_hub_db::storage_work::StorageCredentialMaterial;
 use aos_hub_db::storage_work::StorageCredentialSelector;
 use aos_hub_db::storage_work::StorageGitObjectProjection;
+#[cfg(test)]
 use aos_hub_db::storage_work::StorageOciChunkSource;
 use aos_hub_db::storage_work::StorageWorkKey;
 use aos_hub_db::storage_work::StorageWorkOperation;
@@ -541,15 +542,14 @@ impl RemoteStorageWorkClient {
             .map_err(|_| anyhow::anyhow!("published binding state is poisoned"))?
             .get(&binding.id)
             .cloned();
-        if let Some(published) = &published {
-            if published.expires_at > now.saturating_add(60)
+        if let Some(published) = &published
+            && published.expires_at > now.saturating_add(60)
                 && published.binding_resource_version == desired.binding_resource_version
                 && published.binding_spec_revision()? == desired.binding_spec_revision()?
                 && published.credentials == desired.credentials
             {
                 return Ok(());
             }
-        }
 
         // The replay fence uses Unix seconds. A changed binding in the same
         // second needs a fresh issue time before the Worker can admit it.
@@ -1000,12 +1000,10 @@ impl RemoteStorageWorkClient {
                 exchange.finish("invalid_plan");
                 if error == aos_hub_db::storage_work::StorageWorkError::InvalidTime
                     && now > plan.expires_at
-                {
-                    if let Some(failure) = last_read_failure.take() {
+                    && let Some(failure) = last_read_failure.take() {
                         return Err(anyhow::Error::new(error)
                             .context(read_retry::ExpiredReadPlan { failure }));
                     }
-                }
                 return Err(error.into());
             }
             let mut observed_attempt = execute_observation::AttemptObservation::new(
@@ -1733,7 +1731,7 @@ fn validate_result(plan: &StorageWorkPlan, result: &StorageWorkResult) -> Result
                     && result.source_bytes <= *max_source_bytes
                     && expected_sha256
                         .as_ref()
-                        .map_or(true, |expected| { sha256.eq_ignore_ascii_case(expected) }),
+                        .is_none_or(|expected| { sha256.eq_ignore_ascii_case(expected) }),
                 "storage Worker verification result does not match the selected object"
             );
         }
@@ -2366,8 +2364,8 @@ impl HybridSurfaceFetch {
             }
         }
         protected_inspection::validate_current(self, plan, &result, &binding).await?;
-        if let Some(observation) = observation {
-            if let (Some(placement_digest), Some(binding_digest)) = (
+        if let Some(observation) = observation
+            && let (Some(placement_digest), Some(binding_digest)) = (
                 telemetry::context::fact_digest(&(
                     placement.id,
                     placement.resource_version,
@@ -2384,7 +2382,6 @@ impl HybridSurfaceFetch {
                 commitments.insert("bindingStateSha256", binding_digest);
                 observation.after_sql(commitments);
             }
-        }
         Ok(result)
     }
 
@@ -2418,8 +2415,8 @@ impl HybridSurfaceFetch {
                 if aos_hub_db::hybrid_ingress::live::live_path(path) {
                     return Ok(None);
                 }
-                if let Some(registry_id) = self.placement.registry_id {
-                    if crate::mirror::hybrid::fetch_through(&self.db, &self.work, registry_id, path)
+                if let Some(registry_id) = self.placement.registry_id
+                    && crate::mirror::hybrid::fetch_through(&self.db, &self.work, registry_id, path)
                         .await?
                     {
                         let refreshed = self.work.plan_for_placement(
@@ -2438,7 +2435,6 @@ impl HybridSurfaceFetch {
                             ),
                         };
                     }
-                }
                 Ok(None)
             }
             StorageWorkOutcome::Head {
@@ -2597,8 +2593,8 @@ impl SurfaceFetch for HybridSurfaceFetch {
             })
             .cloned()
             .collect();
-        if let Some(registry_id) = self.placement.registry_id {
-            if !missing_live.is_empty() {
+        if let Some(registry_id) = self.placement.registry_id
+            && !missing_live.is_empty() {
                 let returned = crate::mirror::hybrid::live_metadata_batch(
                     &self.db,
                     &self.work,
@@ -2610,7 +2606,6 @@ impl SurfaceFetch for HybridSurfaceFetch {
                     observations.insert(path, bytes);
                 }
             }
-        }
         paths
             .iter()
             .map(|path| {

@@ -548,8 +548,8 @@ async fn observe(State(window): State<Arc<Window>>, request: Request, next: Next
 }
 
 fn tap(body: Body, member: &Arc<Mutex<Member>>, reply: bool) -> Body {
-    if body.is_end_stream() {
-        if let Ok(mut state) = member.lock() {
+    if body.is_end_stream()
+        && let Ok(mut state) = member.lock() {
             let frames = if reply {
                 &mut state.reply
             } else {
@@ -557,7 +557,6 @@ fn tap(body: Body, member: &Arc<Mutex<Member>>, reply: bool) -> Body {
             };
             frames.eof = true;
         }
-    }
     Body::new(TappedBody {
         inner: body,
         member: Arc::clone(member),
@@ -602,8 +601,8 @@ impl HttpBody for TappedBody {
 
 impl Drop for TappedBody {
     fn drop(&mut self) {
-        if self.inner.is_end_stream() {
-            if let Ok(mut state) = self.member.lock() {
+        if self.inner.is_end_stream()
+            && let Ok(mut state) = self.member.lock() {
                 let frames = if self.reply {
                     &mut state.reply
                 } else {
@@ -611,7 +610,6 @@ impl Drop for TappedBody {
                 };
                 frames.eof = true;
             }
-        }
     }
 }
 

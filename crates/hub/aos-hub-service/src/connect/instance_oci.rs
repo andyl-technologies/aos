@@ -29,6 +29,7 @@ use aos_hub_db::db::InboundInstanceOciRoute;
 /// Returns a rendered Distribution error for an unready route, a malformed or
 /// unsupported path, an unknown or ambiguous repository name, token scopes
 /// that span registries, or an unavailable catalog.
+#[allow(clippy::result_large_err)]
 pub(super) async fn rewrite_for_instance_oci_route(
     svc: &RpcService,
     mut request: Request,
@@ -111,8 +112,8 @@ pub(super) async fn rewrite_for_instance_oci_route(
 
     // The Worker's single-registry affinity hint cannot describe a shared
     // authority; a stale hint must not steer requests toward one registry.
-    if let Some(kv) = &svc.kv {
-        if let Err(error) = oci::clear_oci_route_projection(kv.as_ref(), &authority).await {
+    if let Some(kv) = &svc.kv
+        && let Err(error) = oci::clear_oci_route_projection(kv.as_ref(), &authority).await {
             tracing::warn!(
                 authority,
                 route_id = route.id,
@@ -120,7 +121,6 @@ pub(super) async fn rewrite_for_instance_oci_route(
                 "clearing OCI route projection for instance route failed"
             );
         }
-    }
 
     request.extensions_mut().insert(ResolvedOciRoute {
         registry_id,
@@ -149,6 +149,7 @@ pub(super) async fn rewrite_for_instance_oci_route(
 }
 
 /// Resolves one wire repository name, failing closed on ambiguity.
+#[allow(clippy::result_large_err)]
 async fn resolve_repository(
     svc: &RpcService,
     catalog: &OciNamespaceCatalog,
@@ -200,6 +201,7 @@ async fn resolve_repository(
 ///
 /// Tokens are minted per registry, so a scope list that spans registries is
 /// rejected rather than partially honored.
+#[allow(clippy::result_large_err)]
 async fn resolve_token_scopes(
     svc: &RpcService,
     catalog: &OciNamespaceCatalog,

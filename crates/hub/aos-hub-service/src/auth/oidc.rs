@@ -360,9 +360,6 @@ fn validate_callback_params(params: &CallbackParams) -> Result<()> {
 #[derive(Debug, Deserialize)]
 struct TokenResponse {
     id_token: String,
-    #[serde(default)]
-    #[allow(dead_code)]
-    access_token: Option<String>,
 }
 
 /// One JWK from the IdP's JWKS document (RSA keys only).
@@ -497,7 +494,6 @@ pub async fn complete_login(
         !token.id_token.is_empty() && token.id_token.len() <= MAX_ID_TOKEN_BYTES,
         "OIDC id_token length is invalid"
     );
-    let _ = &token.access_token; // reserved for at_hash / userinfo later
 
     // 3/4. Verify the id_token against the JWKS and the flow's nonce.
     let claims = verify_id_token(http, &config, &token.id_token, &flow.nonce).await?;
@@ -600,11 +596,11 @@ async fn verify_id_token(
             );
         }
         anyhow::ensure!(
-            key.n.as_ref().map_or(true, |value| value.len() <= 1400),
+            key.n.as_ref().is_none_or(|value| value.len() <= 1400),
             "JWK modulus is too large"
         );
         anyhow::ensure!(
-            key.e.as_ref().map_or(true, |value| value.len() <= 16),
+            key.e.as_ref().is_none_or(|value| value.len() <= 16),
             "JWK exponent is too large"
         );
     }

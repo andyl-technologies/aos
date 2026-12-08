@@ -238,12 +238,11 @@ impl TaskSupervisor {
                     }
                 }
 
-                if let Ok(mut guard) = statuses.lock() {
-                    if let Some(entry) = guard.get_mut(&task_name) {
+                if let Ok(mut guard) = statuses.lock()
+                    && let Some(entry) = guard.get_mut(&task_name) {
                         entry.restarts = entry.restarts.saturating_add(1);
                         entry.last_heartbeat_unix = now_unix_secs();
                     }
-                }
 
                 tokio::select! {
                     () = token.cancelled() => break,
@@ -252,11 +251,10 @@ impl TaskSupervisor {
                 backoff = (backoff * 2).min(MAX_PANIC_BACKOFF);
             }
 
-            if let Ok(mut guard) = statuses.lock() {
-                if let Some(entry) = guard.get_mut(&task_name) {
+            if let Ok(mut guard) = statuses.lock()
+                && let Some(entry) = guard.get_mut(&task_name) {
                     entry.running = false;
                 }
-            }
         });
 
         if let Ok(mut guard) = self.handles.lock() {
@@ -316,11 +314,10 @@ impl TaskSupervisor {
 }
 
 fn record_heartbeat(statuses: &Arc<Mutex<BTreeMap<String, TaskStatus>>>, name: &str) {
-    if let Ok(mut guard) = statuses.lock() {
-        if let Some(entry) = guard.get_mut(name) {
+    if let Ok(mut guard) = statuses.lock()
+        && let Some(entry) = guard.get_mut(name) {
             entry.last_heartbeat_unix = now_unix_secs();
         }
-    }
 }
 
 fn now_unix_secs() -> i64 {

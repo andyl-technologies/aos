@@ -219,13 +219,11 @@ fn error_response(err: &RpcError) -> Response {
     if matches!(
         status,
         StatusCode::TOO_MANY_REQUESTS | StatusCode::SERVICE_UNAVAILABLE
-    ) {
-        if let Some(retry_after_secs) = err.retry_after_secs() {
-            if let Ok(value) = HeaderValue::from_str(&retry_after_secs.max(1).to_string()) {
+    )
+        && let Some(retry_after_secs) = err.retry_after_secs()
+            && let Ok(value) = HeaderValue::from_str(&retry_after_secs.max(1).to_string()) {
                 response.headers_mut().insert(header::RETRY_AFTER, value);
             }
-        }
-    }
     response
 }
 
@@ -251,6 +249,7 @@ fn decode_request<Req: DeserializeOwned>(body: &Bytes) -> Result<Req, RpcError> 
 }
 
 /// Validates the headers required by a Connect unary JSON request.
+#[allow(clippy::result_large_err)]
 fn validate_connect_headers(headers: &HeaderMap) -> Result<(), Response> {
     let content_type = headers
         .get(header::CONTENT_TYPE)
@@ -266,13 +265,12 @@ fn validate_connect_headers(headers: &HeaderMap) -> Result<(), Response> {
     }
 
     let mut encodings = headers.get_all(header::CONTENT_ENCODING).iter();
-    if let Some(encoding) = encodings.next() {
-        if encodings.next().is_some() || !encoding.as_bytes().eq_ignore_ascii_case(b"identity") {
+    if let Some(encoding) = encodings.next()
+        && (encodings.next().is_some() || !encoding.as_bytes().eq_ignore_ascii_case(b"identity")) {
             return Err(error_response(&RpcError::Unimplemented(
                 "unsupported Content-Encoding; supported encodings: identity".to_string(),
             )));
         }
-    }
 
     let mut versions = headers.get_all(CONNECT_PROTOCOL_VERSION_HEADER).iter();
     let version = versions
@@ -778,6 +776,7 @@ pub struct ResolvedRoute {
 ///
 /// Returns `401 Unauthorized` for an absent verifier, duplicate/malformed
 /// header, invalid signature, expired assertion, or request mismatch.
+#[allow(clippy::result_large_err)]
 pub fn apply_delivery_attestation(
     mut request: Request,
     verifier: Option<&crate::delivery_attestation::IngressAssertionVerifier>,
@@ -807,11 +806,10 @@ pub fn apply_delivery_attestation(
         .headers()
         .get(header::HOST)
         .and_then(|value| value.to_str().ok());
-    if let (Some(uri), Some(host)) = (uri_authority, host_authority) {
-        if uri != host {
+    if let (Some(uri), Some(host)) = (uri_authority, host_authority)
+        && uri != host {
             return Err(StatusCode::UNAUTHORIZED.into_response());
         }
-    }
     let authority = uri_authority
         .or(host_authority)
         .ok_or_else(|| StatusCode::UNAUTHORIZED.into_response())?;
@@ -923,6 +921,7 @@ fn canonical_endpoint_host(host: &str) -> Result<aos_hub_db::db::InboundEndpoint
 /// # Errors
 ///
 /// Returns an error for malformed, noncanonical, or userinfo-bearing authorities.
+#[allow(clippy::result_unit_err)]
 pub fn attested_authority_host(authority: &str) -> Result<aos_hub_db::db::InboundEndpointHost, ()> {
     let authority = authority
         .parse::<axum::http::uri::Authority>()
@@ -966,11 +965,10 @@ fn request_endpoint(
         ))
     };
     let (host, port) = parse_authority(authority)?;
-    if let (Some(uri), Some(header)) = (uri_authority.as_ref(), host_authority.as_ref()) {
-        if parse_authority(uri)? != parse_authority(header)? {
+    if let (Some(uri), Some(header)) = (uri_authority.as_ref(), host_authority.as_ref())
+        && parse_authority(uri)? != parse_authority(header)? {
             return Err(());
         }
-    }
     if evidence.scheme == "https" && evidence.tls_identity.as_ref() != Some(&host) {
         return Err(());
     }
@@ -1023,6 +1021,7 @@ fn strip_route_base_path<'a>(base_path: &str, request_path: &'a str) -> Option<&
 /// # Errors
 ///
 /// Returns an error when either origin is malformed or noncanonical.
+#[allow(clippy::result_unit_err)]
 pub fn hybrid_control_authority_matches(external_url: &str, authority: &str) -> Result<bool, ()> {
     let expected = configured_control_authority(external_url)?;
     let actual = configured_control_authority(&format!("https://{authority}"))?;
@@ -1039,6 +1038,7 @@ pub fn hybrid_control_authority_matches(external_url: &str, authority: &str) -> 
 ///
 /// Returns an error for invalid authority/path, a database failure, or an
 /// OCI-shaped route that does not admit OCI or has an invalid Distribution path.
+#[allow(clippy::result_unit_err)]
 pub async fn resolve_hybrid_oci_path(
     db: &aos_hub_db::db::Database,
     authority: &str,
@@ -1229,10 +1229,7 @@ fn configured_control_authority(
         return Err(());
     }
     let scheme = url.scheme().to_owned();
-    let port = url
-        .port_or_known_default()
-        .and_then(|port| u16::try_from(port).ok())
-        .ok_or(())?;
+    let port = url.port_or_known_default().ok_or(())?;
     Ok((
         canonical_endpoint_host(url.host_str().ok_or(())?)?,
         port,
@@ -1372,6 +1369,7 @@ fn attested_access_matches_route(
 /// Returns an early 404 for a disallowed route capability, 421 for a direct
 /// route, 503 for an unready Hub route, or 400 for an invalid internal rewrite
 /// URI.
+#[allow(clippy::result_large_err)]
 pub async fn rewrite_for_route(
     svc: &RpcService,
     mut request: Request,
@@ -1559,9 +1557,9 @@ pub async fn rewrite_for_route(
                 ));
             }
         };
-        if let Some(kv) = &svc.kv {
-            if let Ok(Some(registry)) = svc.db.registry_by_id(registry_id).await {
-                if let Err(error) = crate::oci::refresh_oci_route_projection(
+        if let Some(kv) = &svc.kv
+            && let Ok(Some(registry)) = svc.db.registry_by_id(registry_id).await
+                && let Err(error) = crate::oci::refresh_oci_route_projection(
                     kv.as_ref(),
                     &authority,
                     &registry.stable_id,
@@ -1575,8 +1573,6 @@ pub async fn rewrite_for_route(
                         "OCI route projection write-through failed"
                     );
                 }
-            }
-        }
         request
             .extensions_mut()
             .insert(crate::oci::ResolvedOciRoute {
@@ -1649,11 +1645,10 @@ pub async fn rewrite_for_route(
     let browse_authorizes_registry = audience == DeliveryAudience::Web
         && browse_namespace
         && matches!(route.access_policy_kind.as_str(), "public" | "hub_auth");
-    if !browse_authorizes_registry {
-        if let Err(error) = require_route_access(svc, route, access_headers, attestation).await {
+    if !browse_authorizes_registry
+        && let Err(error) = require_route_access(svc, route, access_headers, attestation).await {
             return Err(error_response(&error));
         }
-    }
     if route.mode == "direct" {
         return Err(StatusCode::MISDIRECTED_REQUEST.into_response());
     }
@@ -2004,7 +1999,6 @@ async fn dispatch_route(
 /// Native-only (see `dispatch_route`); the Worker bridges
 /// [`rewrite_for_route`] directly.
 #[cfg(not(target_arch = "wasm32"))]
-#[must_use]
 pub fn with_route_dispatch(
     router: Router,
     service: Arc<RpcService>,
@@ -2028,7 +2022,6 @@ pub fn with_route_dispatch(
 /// handshake and enforcing the configured SNI identity. Plain listeners use
 /// [`with_route_dispatch`].
 #[cfg(not(target_arch = "wasm32"))]
-#[must_use]
 pub fn with_route_dispatch_transport(
     router: Router,
     service: Arc<RpcService>,
@@ -2058,13 +2051,11 @@ pub fn router(service: Arc<RpcService>) -> Router {
 }
 
 /// Builds the Connect-JSON router without browse pages.
-#[must_use]
 pub fn rpc_router(service: Arc<RpcService>) -> Router {
     build(service, false)
 }
 
 /// Builds the Connect-JSON router with the shared session-aware browse surface.
-#[must_use]
 pub fn rpc_browse_router(service: Arc<RpcService>) -> Router {
     build(service, true)
 }

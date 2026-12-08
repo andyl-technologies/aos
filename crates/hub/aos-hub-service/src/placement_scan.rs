@@ -426,7 +426,7 @@ impl PlacementScanController {
         if let Some(path) = policy_path.as_deref() {
             anyhow::ensure!(
                 writes
-                    .placement_copy_policy(operation, claim_token, &source, destination, &path)
+                    .placement_copy_policy(operation, claim_token, &source, destination, path)
                     .await?
                     == policy,
                 "installed placement copy policy changed during enumeration"
@@ -871,14 +871,28 @@ async fn copy_surface_object(
     match result {
         Ok((parts, received)) => {
             if let Err(error) = writer.complete_multipart(path, &upload_id, &parts).await {
-                let _ = writer.abort_multipart(path, &upload_id).await;
+                if let Err(abort_error) = writer.abort_multipart(path, &upload_id).await {
+                    tracing::warn!(
+                        path,
+                        upload_id,
+                        error = %abort_error,
+                        "failed to abort multipart upload after completion error"
+                    );
+                }
                 return Err(error);
             }
             writer.settle_multipart(path, &upload_id).await?;
             Ok(received)
         }
         Err(error) => {
-            let _ = writer.abort_multipart(path, &upload_id).await;
+            if let Err(abort_error) = writer.abort_multipart(path, &upload_id).await {
+                tracing::warn!(
+                    path,
+                    upload_id,
+                    error = %abort_error,
+                    "failed to abort multipart upload after stream failure"
+                );
+            }
             Err(error)
         }
     }

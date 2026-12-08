@@ -176,6 +176,7 @@ pub struct OciInventoryObjectProgress {
 }
 
 impl OciInventoryObjectProgress {
+    #[allow(clippy::too_many_arguments)]
     pub fn initial(
         placement_id: i64,
         checkpoint_ordinal: u64,

@@ -1412,8 +1412,7 @@ impl Database {
                     input.now,
                 )
                 .await?
-            {
-                if existing.state == "complete"
+                && existing.state == "complete"
                     && existing.final_digest == Some(input.digest)
                     && (existing.uploaded_size == input.byte_size
                         || (existing.authenticated_source_bytes == Some(input.byte_size)
@@ -1427,7 +1426,6 @@ impl Database {
                 {
                     return Ok(existing);
                 }
-            }
             return Err(error).context("completing OCI upload");
         }
         self.oci_upload(
@@ -1719,11 +1717,10 @@ impl Database {
             false,
         );
         if let Err(error) = self.backend.checked_batch(&statements).await {
-            if let Some(existing) = self.oci_upload(upload_id, writer_id, token_id, now).await? {
-                if existing.state == "cancelled" {
+            if let Some(existing) = self.oci_upload(upload_id, writer_id, token_id, now).await?
+                && existing.state == "cancelled" {
                     return Ok(existing);
                 }
-            }
             return Err(error).context("cancelling OCI upload");
         }
         self.oci_upload(upload_id, writer_id, token_id, now)
@@ -1802,6 +1799,7 @@ impl Database {
         self.backend.checked_batch(&statements).await
     }
 }
+#[allow(clippy::too_many_arguments)]
 fn release_upload_statements(
     upload_id: &str,
     writer_id: Option<&str>,

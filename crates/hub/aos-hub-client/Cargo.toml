@@ -27,5 +27,10 @@ url = { workspace = true }
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }
 
-[lints]
-workspace = true
+[lints.clippy]
+all = { level = "deny", priority = -1 }
+disallowed_methods = "allow"
+disallowed_types = "allow"
+expect_used = "deny"
+float_arithmetic = "deny"
+unwrap_used = "deny"

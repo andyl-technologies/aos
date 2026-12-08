@@ -23,12 +23,8 @@ mod provider;
 mod selection;
 
 // The existing offline reviewer owns the bounded file and output custody rules.
-// Both tools use that implementation rather than adding another filesystem policy.
-#[path = "oci_sdk_review/files.rs"]
-mod files;
-
-#[path = "oci_sdk_review/observations.rs"]
-mod clock_records;
+// Both tools share that module rather than adding another filesystem policy.
+use crate::oci_sdk_review::{files, observations as clock_records};
 
 pub use selection::{
     ExternalMirrorReviewCandidate, ExternalMirrorReviewSelection, MirrorClockFiles,

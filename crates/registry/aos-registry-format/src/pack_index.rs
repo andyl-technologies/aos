@@ -242,10 +242,18 @@ fn parse_pack_entries(path: &str, bytes: &[u8]) -> Result<Vec<PackedEntry>> {
     if bytes.len() as u64 > MAX_PUBLISHED_PACK_BYTES {
         bail!("companion pack exceeds its publication limit");
     }
+    if bytes.len() < 12 + OBJECT_ID_BYTES {
+        bail!("companion pack is truncated");
+    }
+    let trailer_start = bytes.len() - OBJECT_ID_BYTES;
     let mut parser = stream::PackStream::new(expected_pack_checksum(path)?);
-    for chunk in bytes.chunks(stream::CHUNK_BYTES) {
+    // Feed only the payload before the fixed trailer so truncated object or
+    // delta headers cannot consume trailer checksum bytes as entry data.
+    for chunk in bytes[..trailer_start].chunks(stream::CHUNK_BYTES) {
         parser.feed(chunk)?;
     }
+    parser.expect_trailer()?;
+    parser.feed(&bytes[trailer_start..])?;
     parser.finish().map(|pack| pack.entries)
 }
 

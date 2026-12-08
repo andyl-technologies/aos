@@ -1175,14 +1175,13 @@ impl RpcService {
             .registry_oci_namespace(registry.id)
             .await
             .map_err(RpcError::internal)?;
-        if namespace.enabled {
-            if let Some(route) = routes.first() {
+        if namespace.enabled
+            && let Some(route) = routes.first() {
                 return Ok(Some(ContainerDistributionExposure {
                     origin: route.canonical_url.clone(),
                     namespace: Some(registry.slug.clone()),
                 }));
             }
-        }
         Ok(routes
             .iter()
             .find(|route| route.default_registry_id == Some(registry.id))

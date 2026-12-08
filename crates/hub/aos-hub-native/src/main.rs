@@ -846,7 +846,7 @@ struct BackupBookmarkArgs {
     url: String,
     /// Approximate UTC Unix timestamp in milliseconds; omit for current state.
     #[arg(long)]
-    timestamp_ms: Option<f64>,
+    timestamp_ms: Option<u64>,
     /// The deployment's HUB_SEAL_KEY (falls back to the environment).
     #[arg(long)]
     seal_key: Option<String>,
@@ -3319,7 +3319,7 @@ mod production_vm_coverage {
         else {
             panic!("expected backup-bookmark command");
         };
-        assert_eq!(backup.timestamp_ms, Some(1_788_541_200_000.0));
+        assert_eq!(backup.timestamp_ms, Some(1_788_541_200_000));
 
         let restore = Cli::try_parse_from([
             "aos-hub",

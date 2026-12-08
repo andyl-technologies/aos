@@ -1478,11 +1478,10 @@ impl CurrentAuthenticationPolicy {
             .providers
             .iter()
             .all(|provider| provider.issuer == first.issuer);
-        if let SessionAuthentication::Oidc(issuer) = authentication {
-            if one_issuer && issuer == &first.issuer {
+        if let SessionAuthentication::Oidc(issuer) = authentication
+            && one_issuer && issuer == &first.issuer {
                 return AuthenticationPolicyDecision::Allowed;
             }
-        }
         if one_issuer {
             AuthenticationPolicyDecision::RequireSso(&first.org_slug)
         } else {
@@ -1775,7 +1774,7 @@ pub(crate) async fn oidc_callback(
     // Honor the staged redirect only for same-origin relative paths (a leading
     // single `/`), so a forged `next` can never bounce the browser off-site.
     let target = safe_return_path(login.redirect_after.as_deref()).unwrap_or("/");
-    let mut response = Redirect::to(&target).into_response();
+    let mut response = Redirect::to(target).into_response();
     if let Err(err) = append_set_cookie(&mut response, &cookie) {
         return internal(err);
     }
@@ -2391,7 +2390,7 @@ pub(crate) async fn passkey_login_finish(
                 AuthenticationPolicyDecision::RequireSso(org_slug) => {
                     return (
                         StatusCode::FORBIDDEN,
-                        Json(serde_json::json!({ "redirect": sso_start_path(&org_slug, None) })),
+                        Json(serde_json::json!({ "redirect": sso_start_path(org_slug, None) })),
                     )
                         .into_response();
                 }

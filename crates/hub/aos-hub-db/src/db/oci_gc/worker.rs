@@ -555,11 +555,10 @@ impl Database {
         if now < 0 {
             bail!("OCI GC candidate finalization time is invalid");
         }
-        if let Some(existing) = self.oci_gc_candidate(generation_id, digest).await? {
-            if matches!(existing.state.as_str(), "physically_absent" | "complete") {
+        if let Some(existing) = self.oci_gc_candidate(generation_id, digest).await?
+            && matches!(existing.state.as_str(), "physically_absent" | "complete") {
                 return Ok(existing);
             }
-        }
         self.backend
             .checked_batch(&[Statement::new(
                 "UPDATE oci_gc_candidates

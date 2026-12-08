@@ -274,8 +274,8 @@ impl RpcService {
             Ok(owner) => owner,
             Err(response) => return response,
         };
-        if self.hybrid_delivery && method == Method::PUT {
-            if let OciRequest::Manifest { reference, .. } = &request {
+        if self.hybrid_delivery && method == Method::PUT
+            && let OciRequest::Manifest { reference, .. } = &request {
                 let phase = headers
                     .get(HYBRID_UPLOAD_PHASE_HEADER)
                     .and_then(|value| value.to_str().ok())
@@ -297,7 +297,6 @@ impl RpcService {
                     )
                     .await;
             }
-        }
         if let Some(phase) = headers
             .get(HYBRID_UPLOAD_PHASE_HEADER)
             .and_then(|value| value.to_str().ok())
@@ -422,6 +421,8 @@ impl RpcService {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::result_large_err)]
     async fn authorize_hybrid_oci_final(
         &self,
         registry: &RegistryRecord,
@@ -567,6 +568,7 @@ impl RpcService {
         })
     }
 
+    #[allow(clippy::result_large_err)]
     async fn preflight_hybrid_oci_chunk(
         &self,
         registry: &RegistryRecord,
@@ -767,6 +769,7 @@ impl RpcService {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn complete_hybrid_oci_chunk(
         &self,
         registry: &RegistryRecord,
@@ -1022,6 +1025,7 @@ impl RpcService {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn begin_blob_upload(
         &self,
         registry: &RegistryRecord,
@@ -1338,7 +1342,14 @@ impl RpcService {
         }
         let mut next_sha256 = upload.sha256.clone();
         if next_sha256.update(&bytes).is_err() {
-            let _ = writer.delete(&staging_object_key).await;
+            if let Err(error) = writer.delete(&staging_object_key).await {
+                tracing::warn!(
+                    upload_id,
+                    staging_object_key,
+                    %error,
+                    "failed to delete staged OCI chunk after digest state failure"
+                );
+            }
             return upload_error(
                 StatusCode::BAD_REQUEST,
                 DistributionErrorCode::BlobUploadInvalid,
@@ -1382,9 +1393,15 @@ impl RpcService {
                         .oci_upload_references_staging_key(upload_id, &staging_object_key)
                         .await,
                     Ok(false)
-                ) {
-                    let _ = writer.delete(&staging_object_key).await;
-                }
+                )
+                    && let Err(error) = writer.delete(&staging_object_key).await {
+                        tracing::warn!(
+                            upload_id,
+                            staging_object_key,
+                            %error,
+                            "failed to delete unreferenced staged OCI chunk"
+                        );
+                    }
                 upload_error(
                     StatusCode::CONFLICT,
                     DistributionErrorCode::BlobUploadInvalid,
@@ -1445,8 +1462,8 @@ impl RpcService {
             upload: cancelled,
             chunks,
         };
-        if cleanup.upload.cleanup_state != "complete" {
-            if let Err(error) =
+        if cleanup.upload.cleanup_state != "complete"
+            && let Err(error) =
                 cleanup_upload_staging(&self.db, self.surface_write.as_ref(), &cleanup, now()).await
             {
                 tracing::warn!(
@@ -1455,12 +1472,12 @@ impl RpcService {
                     "cancelled OCI upload left staging cleanup pending"
                 );
             }
-        }
         let mut response = StatusCode::NO_CONTENT.into_response();
         add_distribution_version(&mut response);
         response
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn finalize_blob_upload(
         &self,
         registry: &RegistryRecord,
@@ -1839,13 +1856,18 @@ impl RpcService {
             .surface_write
             .placement_writer_at_revision(&placement, &revision)
             .await
-        {
-            if let Some(provider_upload_id) = provider_upload_id {
-                let _ = writer
+            && let Some(provider_upload_id) = provider_upload_id
+                && let Err(error) = writer
                     .settle_multipart(&oci_blob_object_key(digest), &provider_upload_id)
-                    .await;
-            }
-        }
+                    .await
+                {
+                    tracing::warn!(
+                        upload_id,
+                        provider_upload_id,
+                        %error,
+                        "failed to settle completed OCI multipart upload"
+                    );
+                }
         let cleanup = OciUploadCleanupRecord {
             upload: completed,
             chunks,
@@ -1862,6 +1884,7 @@ impl RpcService {
         completed_upload_response(repository, digest)
     }
 
+    #[allow(clippy::result_large_err)]
     async fn external_oci_completion_statements(
         &self,
         upload: &OciUploadRecord,
@@ -1926,6 +1949,7 @@ impl RpcService {
         Ok(statements)
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn materialize_blob(
         &self,
         registry_id: i64,
@@ -2247,6 +2271,7 @@ async fn abort_materialization(
     }
 }
 
+#[allow(clippy::result_large_err)]
 fn upload_owner(service: &RpcService, headers: &HeaderMap) -> Result<String, Response> {
     let token = headers
         .get(header::AUTHORIZATION)
@@ -2347,14 +2372,13 @@ pub(crate) fn parse_start_query(query: &str) -> Result<StartQuery, &'static str>
         {
             return Err("direct OCI operation identity must be canonical lowercase hex");
         }
-        if let Some(size) = size {
-            if !query
+        if let Some(size) = size
+            && !query
                 .split('&')
                 .any(|field| field.strip_prefix("size=") == Some(size.to_string().as_str()))
             {
                 return Err("direct OCI size must be canonical decimal");
             }
-        }
     }
     Ok(StartQuery {
         mount,
@@ -2447,11 +2471,10 @@ fn upload_progress_response(
             .headers_mut()
             .insert("docker-upload-uuid", upload_id);
     }
-    if offset > 0 {
-        if let Ok(range) = HeaderValue::from_str(&format!("0-{}", offset - 1)) {
+    if offset > 0
+        && let Ok(range) = HeaderValue::from_str(&format!("0-{}", offset - 1)) {
             response.headers_mut().insert(header::RANGE, range);
         }
-    }
     add_distribution_version(&mut response);
     response
 }

@@ -203,6 +203,7 @@ impl HybridSurfaceWrites {
 
 /// Counts Native-exposed metadata bytes without interpreting upstream completion
 /// as consumption. Current SQL and the original cutoff remain the caller's checks.
+#[allow(clippy::too_many_arguments)]
 async fn exchange_cleanup(
     http: &reqwest::Client,
     url: &str,

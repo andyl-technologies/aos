@@ -414,14 +414,13 @@ fn validate_catalog_with_readbacks(
                 .iter()
                 .find(|candidate| candidate.descriptor.digest == child.digest)
                 .context("OCI index child projection is absent")?;
-            if let Some(OciCatalogProjection::Manifest { platform, .. }) = &target.projection {
-                if child.platform.as_ref() != platform.as_ref() {
+            if let Some(OciCatalogProjection::Manifest { platform, .. }) = &target.projection
+                && child.platform.as_ref() != platform.as_ref() {
                     bail!(
                         "OCI index platform for {} conflicts with its exact image config",
                         child.digest
                     );
                 }
-            }
         }
     }
 
@@ -1367,6 +1366,7 @@ pub struct OciAdminProjectionReconciliationRoot {
 
 /// Bounded parsed form of one exact manifest object.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(clippy::large_enum_variant)]
 pub enum OciCatalogProjection {
     /// OCI or Docker image manifest.
     Manifest {

@@ -220,8 +220,8 @@ fn collect_plan_pin_impacts(
 ) {
     match value {
         serde_json::Value::Object(fields) => {
-            if fields.contains_key("action_kind") {
-                if let Some(source) = fields.get("source").and_then(serde_json::Value::as_object) {
+            if fields.contains_key("action_kind")
+                && let Some(source) = fields.get("source").and_then(serde_json::Value::as_object) {
                     let text = |name: &str| {
                         source
                             .get(name)
@@ -278,7 +278,6 @@ fn collect_plan_pin_impacts(
                         );
                     }
                 }
-            }
             for child in fields.values() {
                 collect_plan_pin_impacts(child, impacts);
             }
@@ -546,6 +545,7 @@ fn add_release_retention_reasons(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn insert_retention_reason(
     reasons: &mut BTreeMap<String, aos_hub_db::db::RetentionRefreshReason>,
     source_kind: &str,
@@ -1118,6 +1118,7 @@ fn normalize_service_account_name(value: &str) -> Result<String, RpcError> {
 }
 
 /// Build the wire [`pb::Webhook`] for a webhook subscription under `org_slug`.
+#[allow(clippy::too_many_arguments)]
 fn webhook_message(
     id: i64,
     org_slug: String,
@@ -1304,12 +1305,12 @@ pub fn advance_multipart_sha256(
         "multipart SHA-256 state is invalid"
     );
     let mut state = [0_u32; 8];
-    for (word, bytes) in state.iter_mut().zip(state_bytes.chunks_exact(4)) {
-        *word = u32::from_be_bytes(bytes.try_into()?);
+    for (word, bytes) in state.iter_mut().zip(state_bytes.as_chunks::<4>().0) {
+        *word = u32::from_be_bytes(*bytes);
     }
 
     let complete = body.len() / 64 * 64;
-    for chunk in body[..complete].chunks_exact(64) {
+    for chunk in body[..complete].as_chunks::<64>().0 {
         let block = sha2::digest::generic_array::GenericArray::clone_from_slice(chunk);
         sha2::compress256(&mut state, std::slice::from_ref(&block));
     }
@@ -1325,7 +1326,7 @@ pub fn advance_multipart_sha256(
                 .context("multipart SHA-256 bit length overflowed")?
                 .to_be_bytes(),
         );
-        for chunk in tail.chunks_exact(64) {
+        for chunk in tail.as_chunks::<64>().0 {
             let block = sha2::digest::generic_array::GenericArray::clone_from_slice(chunk);
             sha2::compress256(&mut state, std::slice::from_ref(&block));
         }

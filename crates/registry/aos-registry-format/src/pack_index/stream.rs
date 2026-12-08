@@ -379,6 +379,21 @@ impl PackStream {
         }
     }
 
+    pub(super) fn expect_trailer(&self) -> Result<()> {
+        match &self.state {
+            State::Trailer { length: 0, .. } => Ok(()),
+            State::Reference { .. } => bail!("reference-delta base is truncated"),
+            State::Object(_) | State::Offset { .. } | State::Inflate(_) => {
+                bail!("companion pack entry is truncated")
+            }
+            State::Header { .. } => bail!("companion pack is truncated"),
+            State::Trailer { .. } | State::Complete => {
+                bail!("companion pack has trailing bytes")
+            }
+            State::Failed => bail!("pack stream previously failed"),
+        }
+    }
+
     pub(super) fn finish(self) -> Result<ParsedPack> {
         ensure!(
             matches!(self.state, State::Complete),

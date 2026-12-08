@@ -25,6 +25,7 @@ pub(in crate::oci::upload) struct HybridManifestAuthority {
 }
 
 impl HybridManifestAuthority {
+    #[allow(clippy::result_large_err)]
     pub(in crate::oci::upload) async fn resolve(
         service: &RpcService,
         registry: &RegistryRecord,
@@ -44,6 +45,7 @@ impl HybridManifestAuthority {
         })
     }
 
+    #[allow(clippy::result_large_err)]
     pub(in crate::oci::upload) async fn recheck(
         &self,
         service: &RpcService,
@@ -66,6 +68,7 @@ impl HybridManifestAuthority {
         Ok(())
     }
 
+    #[allow(clippy::result_large_err)]
     pub(in crate::oci::upload) async fn statements(
         &self,
         service: &RpcService,

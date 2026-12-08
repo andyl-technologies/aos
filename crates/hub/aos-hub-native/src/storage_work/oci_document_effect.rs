@@ -12,6 +12,7 @@ use aos_hub_service::fetch::SurfaceObjectEvidence;
 use super::HybridSurfaceWrites;
 
 impl HybridSurfaceWrites {
+    #[allow(clippy::too_many_arguments)]
     pub(super) async fn compose_managed_oci(
         &self,
         destination: &SurfacePlacementRecord,

@@ -125,6 +125,7 @@ pub fn package_index(
 /// Native-hub shim over
 /// [`aos_hub_service::web::browse_pages::package_page`].
 #[must_use]
+#[allow(clippy::too_many_arguments)]
 pub fn package_page(
     registry: &RegistryRecord,
     status: Option<&IndexStatus>,
@@ -200,6 +201,7 @@ pub fn channels_index(
 
 /// The signed system-image catalog with direct disk-download actions.
 #[must_use]
+#[allow(clippy::too_many_arguments)]
 pub fn images_page(
     registry: &RegistryRecord,
     status: Option<&IndexStatus>,

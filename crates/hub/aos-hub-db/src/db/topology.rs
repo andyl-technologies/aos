@@ -2125,6 +2125,7 @@ impl Database {
     ///
     /// Returns an error for an invalid closed revision, stale gateway version,
     /// missing exact grants, path collision, or database failure.
+    #[allow(clippy::too_many_arguments)]
     pub async fn revise_gateway(
         &self,
         gateway_id: &str,
@@ -2707,12 +2708,10 @@ impl Database {
         self.backend
             .query(
                 &sql,
-                &vec![
-                    host_value,
+                &[host_value,
                     crate::value::Value::Int(i64::from(effective_port)),
                     crate::value::Value::Text(scheme.to_owned()),
-                    crate::value::Value::Text(ingress_kind.to_owned()),
-                ],
+                    crate::value::Value::Text(ingress_kind.to_owned())],
             )
             .await?
             .iter()
@@ -2854,7 +2853,7 @@ impl Database {
                      WHERE {predicate}
                      LIMIT 1"
                 ),
-                &vec![value],
+                &[value],
             )
             .await?
             .is_some())
@@ -2973,19 +2972,18 @@ impl Database {
             if placement.kind != "complete" {
                 bail!("a pinned route target must be a complete placement");
             }
-            if direct {
-                if Some(placement.binding_id) != spec.target_binding_id
+            if direct
+                && (Some(placement.binding_id) != spec.target_binding_id
                     || Some(placement.prefix.as_str()) != spec.target_placement_prefix.as_deref()
                     || join_route_segments(
                         spec.gateway_client_base_path.as_deref().unwrap_or_default(),
                         &placement.prefix,
-                    )? != base_path
+                    )? != base_path)
                 {
                     bail!(
                         "direct route path and binding must derive from its gateway and placement"
                     );
                 }
-            }
         }
         if let Some(policy_revision_id) = spec.placement_policy_revision_id.as_deref() {
             let policy_revision = self
@@ -4838,15 +4836,14 @@ impl Database {
                 &vals![change_id, registry_id, route.canonical_url],
             )
             .await?;
-        if let Some(row) = existing {
-            if row.get::<i64>(0)? == cache_id
+        if let Some(row) = existing
+            && row.get::<i64>(0)? == cache_id
                 && row.get::<String>(1)? == route.route_id
                 && row.get::<i64>(2)? == route.configuration_generation
                 && row.get::<String>(3)? == route.configuration_digest
             {
                 return Ok(());
             }
-        }
         bail!("managed consumer-cache intent has no exact route advertisement or conflicts")
     }
 

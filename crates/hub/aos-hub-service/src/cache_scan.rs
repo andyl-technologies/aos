@@ -348,8 +348,8 @@ pub async fn rescan_cache(
         now,
     )
     .await;
-    if result.is_err() {
-        if let Err(cleanup_error) = db
+    if result.is_err()
+        && let Err(cleanup_error) = db
             .fail_cache_inventory_topology(cache.id, generation, &owner_token)
             .await
         {
@@ -360,7 +360,6 @@ pub async fn rescan_cache(
                 "cache inventory cleanup failed; the ownership lease will permit takeover"
             );
         }
-    }
     result
 }
 
@@ -464,8 +463,8 @@ pub async fn rescan_cache_bounded(
     let generation = state.generation;
     let owner_token = state.owner_token.clone();
     let result = step_bounded_inventory(db, surfaces, cache, &placements, state, budget, now).await;
-    if result.is_err() {
-        if let Err(cleanup_error) = db
+    if result.is_err()
+        && let Err(cleanup_error) = db
             .fail_cache_inventory_topology(cache.id, generation, &owner_token)
             .await
         {
@@ -476,7 +475,6 @@ pub async fn rescan_cache_bounded(
                 "bounded cache inventory cleanup failed; the ownership lease will permit takeover"
             );
         }
-    }
     result
 }
 
@@ -526,8 +524,8 @@ pub async fn recover_expired_cache_writes(
         match recover_one_cache_write(db, surfaces, writers, ticket, now).await {
             Ok(()) => recovered += 1,
             Err(error) => {
-                if let Some(current) = db.cache_write_ticket(&ticket.ticket_id).await? {
-                    if matches!(
+                if let Some(current) = db.cache_write_ticket(&ticket.ticket_id).await?
+                    && matches!(
                         current.state.as_str(),
                         "observing" | "active" | "completing"
                     ) {
@@ -544,7 +542,6 @@ pub async fn recover_expired_cache_writes(
                             tracing::warn!(ticket = %ticket.ticket_id, error = %format!("{defer_error:#}"), "deferring cache write recovery failed");
                         }
                     }
-                }
                 tracing::warn!(ticket = %ticket.ticket_id, error = %crate::jobs::redacted_operation_failure(&format!("{error:#}")), "cache write recovery deferred");
             }
         }
@@ -638,8 +635,8 @@ async fn recover_one_cache_write(
                 .await
         }
         Some(MultipartAbortOutcome::PossiblyCompleted) | None => {
-            if classification == ExpiredWriteClassification::Replacement {
-                if let Some(observed) = observed.as_ref() {
+            if classification == ExpiredWriteClassification::Replacement
+                && let Some(observed) = observed.as_ref() {
                     let observed = db
                         .observe_expired_cache_write_ticket_size(
                             &ticket.ticket_id,
@@ -656,7 +653,6 @@ async fn recover_one_cache_write(
                         )
                         .await;
                 }
-            }
             // Never release an attempted write from absence or an unchanged
             // prior object. Preserve the declaration and GC fence until a
             // complete placement inventory covers the ticket.
@@ -905,7 +901,7 @@ async fn build_inventory(
                             generation,
                             placement.id,
                             owner_token,
-                            &surface_object,
+                            surface_object,
                         )
                         .await?,
                     )
@@ -924,8 +920,8 @@ async fn build_inventory(
                         size,
                     })
                 };
-                if let Some(staged) = staged_surface_object {
-                    if staged_surface_ids.insert(staged.object_key.clone()) {
+                if let Some(staged) = staged_surface_object
+                    && staged_surface_ids.insert(staged.object_key.clone()) {
                         retained_budget.record(staged.object_key.len())?;
                         stage_observed_surface_object(
                             db,
@@ -935,11 +931,10 @@ async fn build_inventory(
                             placement.id,
                             owner_token,
                             &staged,
-                            &observed,
+                            observed,
                         )
                         .await?;
                     }
-                }
 
                 if !path.ends_with(".narinfo") {
                     continue;
@@ -996,7 +991,7 @@ async fn build_inventory(
                             placement.id,
                             owner_token,
                             &narinfo,
-                            &observed,
+                            observed,
                         )
                         .await?;
                     }
@@ -1742,6 +1737,7 @@ async fn stage_observed_surface_object_idempotent(
     .await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn stage_observed_surface_object(
     db: &Database,
     cache_id: i64,
@@ -1920,6 +1916,7 @@ async fn stage_existing_cache_surface_object(
     .await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn stage_cache_surface_object(
     db: &Database,
     cache_id: i64,

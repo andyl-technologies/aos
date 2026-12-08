@@ -343,8 +343,8 @@ fn request_kind(path: &str, body: Option<&[u8]>) -> RequestShardKind {
         return RequestShardKind::Tenant;
     }
     if path.contains(".TopologyService/") {
-        if let Some(body) = body {
-            if let Ok(value) = serde_json::from_slice::<serde_json::Value>(body) {
+        if let Some(body) = body
+            && let Ok(value) = serde_json::from_slice::<serde_json::Value>(body) {
                 if json_has_any_key(&value, &["cache", "cacheId", "cacheSlug"]) {
                     return RequestShardKind::Cache;
                 }
@@ -355,7 +355,6 @@ fn request_kind(path: &str, body: Option<&[u8]>) -> RequestShardKind {
                     return RequestShardKind::Registry;
                 }
             }
-        }
         return RequestShardKind::Tenant;
     }
     if !is_connect_path(path) && path != "/" && !path.starts_with("/_") {
@@ -371,17 +370,15 @@ fn resource_key_from_path(kind: RequestShardKind, path: &str) -> Option<String> 
         "BinaryCacheService/UploadObject/",
         "BinaryCacheService/UploadPart/",
     ] {
-        if let Some(rest) = path.split_once(marker).map(|(_, rest)| rest) {
-            if let Some(identity) = rest.split('/').find(|part| !part.is_empty()) {
+        if let Some(rest) = path.split_once(marker).map(|(_, rest)| rest)
+            && let Some(identity) = rest.split('/').find(|part| !part.is_empty()) {
                 return Some(format!("path-id:{identity}"));
             }
-        }
     }
-    if kind == RequestShardKind::Registry {
-        if let Some(slug) = browse_registry_slug(path) {
+    if kind == RequestShardKind::Registry
+        && let Some(slug) = browse_registry_slug(path) {
             return Some(format!("registry:{slug}"));
         }
-    }
     None
 }
 
@@ -454,11 +451,10 @@ fn find_json_string(
     match value {
         serde_json::Value::Object(fields) => {
             for candidate in candidates {
-                if let Some(value) = fields.get(*candidate).and_then(serde_json::Value::as_str) {
-                    if !value.is_empty() {
+                if let Some(value) = fields.get(*candidate).and_then(serde_json::Value::as_str)
+                    && !value.is_empty() {
                         return Some(format!("{candidate}:{value}"));
                     }
-                }
             }
             fields
                 .values()

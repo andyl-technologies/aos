@@ -679,7 +679,6 @@ version = "0.1.0"
 dependencies = [
  "aos-hub-api",
  "aos-hub-ui",
- "aos-module-docs",
  "aos-registry-format",
  "async-lock",
  "base64 0.22.1",
@@ -775,7 +774,6 @@ dependencies = [
 name = "aos-hub-native"
 version = "0.1.0"
 dependencies = [
- "aes-gcm",
  "anyhow",
  "aos-assessment",
  "aos-core",
@@ -784,15 +782,12 @@ dependencies = [
  "aos-hub-db",
  "aos-hub-model",
  "aos-hub-service",
- "aos-module-docs",
  "aos-nar",
- "aos-nix-cache",
  "aos-oci",
  "aos-oci-types",
  "aos-registry-authoring",
  "aos-registry-client",
  "aos-registry-format",
- "argon2",
  "async-trait",
  "axum",
  "base64 0.22.1",
@@ -913,7 +908,6 @@ dependencies = [
  "aos-hub-model",
  "aos-hub-native",
  "aos-hub-service",
- "aos-module-docs",
  "aos-oci-types",
  "aos-registry-format",
  "async-trait",
@@ -928,7 +922,6 @@ dependencies = [
  "md-5 0.11.0",
  "rand 0.9.4",
  "ruzstd",
- "semver",
  "send_wrapper",
  "serde",
  "serde-wasm-bindgen",

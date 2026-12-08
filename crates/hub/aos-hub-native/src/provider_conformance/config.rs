@@ -104,7 +104,7 @@ pub(super) fn load(path: &Path) -> Result<Loaded> {
                 .bytes()
                 .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, b'-' | b'.'))
             && config.staging_prefix.len() <= 512
-            && config.staging_prefix.split('/').last() == Some(".aos-direct-upload")
+            && config.staging_prefix.split('/').next_back() == Some(".aos-direct-upload")
             && config
                 .staging_prefix
                 .split('/')

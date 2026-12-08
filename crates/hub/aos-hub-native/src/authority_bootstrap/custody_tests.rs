@@ -173,7 +173,8 @@ pub(super) async fn custody_client(
     let server = tokio::spawn(async move {
         axum::serve(tls, app).await.unwrap();
     });
-    std::env::set_var("SSL_CERT_FILE", files.join("hub-hybrid-fleet-ca.crt"));
+    // SAFETY: test-only environment mutation serialized by test setup.
+    unsafe { std::env::set_var("SSL_CERT_FILE", files.join("hub-hybrid-fleet-ca.crt")); }
     let client = Arc::new(
         RemoteStorageWorkClient::new(&origin, "qualification-deployment".into(), KEY).unwrap(),
     );
@@ -340,7 +341,8 @@ async fn actual_plan_apply_queue_staged_operator_material_authenticates_native_c
         }
         server.abort();
     }
-    std::env::remove_var("SSL_CERT_FILE");
+    // SAFETY: test-only environment mutation serialized by test setup.
+    unsafe { std::env::remove_var("SSL_CERT_FILE"); }
 }
 
 #[tokio::test]
@@ -373,7 +375,8 @@ async fn cold_native_adopts_signed_current_snapshot_and_preserves_live_hash_acro
     assert_eq!(controls.adoptions.load(Ordering::SeqCst), 2);
     assert_eq!(controls.revokes.load(Ordering::SeqCst), 0);
     server.abort();
-    std::env::remove_var("SSL_CERT_FILE");
+    // SAFETY: test-only environment mutation serialized by test setup.
+    unsafe { std::env::remove_var("SSL_CERT_FILE"); }
 }
 
 #[tokio::test]
@@ -448,7 +451,8 @@ async fn unstaged_task_remains_unknown_and_actual_authenticated_retry_reuses_ori
     );
     assert_eq!(controls.probes.load(Ordering::SeqCst), 1);
     server.abort();
-    std::env::remove_var("SSL_CERT_FILE");
+    // SAFETY: test-only environment mutation serialized by test setup.
+    unsafe { std::env::remove_var("SSL_CERT_FILE"); }
 }
 
 #[tokio::test]
@@ -475,5 +479,6 @@ async fn cold_native_rejects_rotated_sql_or_forged_adoption_and_revokes_raced_sn
         );
         server.abort();
     }
-    std::env::remove_var("SSL_CERT_FILE");
+    // SAFETY: test-only environment mutation serialized by test setup.
+    unsafe { std::env::remove_var("SSL_CERT_FILE"); }
 }

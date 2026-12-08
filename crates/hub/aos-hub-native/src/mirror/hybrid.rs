@@ -57,6 +57,7 @@ struct PreparedObject {
     committed: bool,
 }
 
+#[allow(clippy::large_enum_variant)]
 enum Admission {
     Ready(PreparedObject),
     Active {
@@ -508,7 +509,7 @@ async fn run_publication_step(
         "mirror control changed retained original"
     );
     db.validate_mirror_import_authority(original).await?;
-    let placement = db
+    let _placement = db
         .surface_placement(original.placement_id)
         .await?
         .context("mirror placement disappeared")?;

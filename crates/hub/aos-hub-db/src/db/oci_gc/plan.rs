@@ -895,11 +895,9 @@ impl Database {
                     &input.idempotency_key,
                 )
                 .await?
-            {
-                if existing.policy_resource_version == input.expected_resource_version {
+                && existing.policy_resource_version == input.expected_resource_version {
                     return Ok(existing);
                 }
-            }
             return Err(error);
         }
         self.oci_gc_generation(input.registry_id, &generation_id)
@@ -1630,7 +1628,7 @@ impl Database {
         }
         if unreferenced.len() > RECONCILE_BATCH {
             blockers.push(PlanBlocker {
-                kind: "pending_unreferenced_reconciliation".into(),
+                kind: "pending_unreferenced_reconciliation",
                 digest: None,
                 detail: "bounded unreferenced-time reconciliation requires another pass".into(),
             });
@@ -1876,8 +1874,8 @@ impl Database {
                     queue.push_back((target.clone(), depth + 1));
                 }
             }
-            if retain_referrers {
-                if let Some(referrers) = reverse_referrers.get(&digest) {
+            if retain_referrers
+                && let Some(referrers) = reverse_referrers.get(&digest) {
                     for referrer in referrers {
                         roots.insert(FrozenRoot {
                             kind: "referrer".into(),
@@ -1888,7 +1886,6 @@ impl Database {
                         queue.push_back((referrer.clone(), depth + 1));
                     }
                 }
-            }
         }
         Ok(live)
     }

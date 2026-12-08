@@ -9,7 +9,7 @@ package(default_visibility = ["//visibility:public"])
 PACKAGE = aos_rust_package(
     name = "aos-hub-console",
     version = "0.1.0",
-    edition = "2021",
+    edition = "2024",
     license_expression = "Apache-2.0",
     license_domain = "apache-host",
     description = "Typed Leptos management application for the AOS Hub control plane",
@@ -28,7 +28,6 @@ filegroup(
 CONSOLE_DEPS = [
     "//crates/hub/aos-hub-api:aos_hub_api",
     "//crates/hub/aos-hub-ui:aos_hub_ui",
-    "//crates/modules/aos-module-docs:aos_module_docs",
     "//crates/registry/aos-registry-format:aos_registry_format",
 ] + aos_crates_deps([
     "async-lock",

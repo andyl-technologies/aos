@@ -202,7 +202,8 @@ async fn spawn_idp() -> (String, IdpState) {
     // explicit loopback escape hatch as the outbound URL guard so this in-test
     // cleartext listener can exercise the real flow without weakening release
     // builds or accepting non-loopback HTTP issuers.
-    std::env::set_var("AOS_HUB_ALLOW_LOCAL_REMOTES", "1");
+    // SAFETY: test-only environment mutation serialized by test setup.
+    unsafe { std::env::set_var("AOS_HUB_ALLOW_LOCAL_REMOTES", "1"); }
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
     let idp = IdpState::new(&base);

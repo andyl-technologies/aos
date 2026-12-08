@@ -2291,15 +2291,14 @@ impl Database {
                     "admitted" | "ambiguous" | "confirmed"
                 ) {
                     require_same_part_body(&existing, part_size, body_digest)?;
-                    if let Ok(Some(ticket)) = self.cache_write_ticket(ticket_id).await {
-                        if ticket.state == "active"
+                    if let Ok(Some(ticket)) = self.cache_write_ticket(ticket_id).await
+                        && ticket.state == "active"
                             && ticket.resource_version >= expected_version
                             && ticket.uploaded_size >= existing.admitted_size
                             && ticket.uploaded_size <= ticket.declared_size
                         {
                             return Ok(ticket);
                         }
-                    }
                 }
             }
             return Err(error);
@@ -5635,6 +5634,7 @@ impl Database {
     ///
     /// Returns an error for malformed identity, a missing placement or building
     /// inventory, duplicate manifest identity, or database failure.
+    #[allow(clippy::too_many_arguments)]
     pub async fn stage_cache_inventory_manifest(
         &self,
         cache_id: i64,
@@ -10194,6 +10194,7 @@ impl Database {
     ///
     /// Returns an error for incomplete closure coverage, stale topology or
     /// inventory, malformed physical evidence, or database failure.
+    #[allow(clippy::too_many_arguments)]
     pub async fn build_cache_gc_plan_topology(
         &self,
         cache_id: i64,
@@ -11400,7 +11401,6 @@ impl Database {
     /// # Errors
     ///
     /// Returns an error when fixture insertion fails.
-    #[cfg(any(test, feature = "test-fixtures", feature = "do-e2e-test-support"))]
     pub async fn install_do_e2e_topology_fixture(&self) -> Result<()> {
         if let Some(cache) = self.binary_cache_by_slug("flat-cache").await? {
             if self.cache_gc_topology_state(cache.id).await?.is_some() {

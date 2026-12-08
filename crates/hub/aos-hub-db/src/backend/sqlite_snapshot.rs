@@ -592,15 +592,14 @@ pub async fn backup_sqlite_online(source_path: &Path, destination_path: &Path) -
         !destination_str.is_empty() && !destination_str.contains('\0'),
         "SQLite backup destination path is invalid"
     );
-    if let Some(parent) = destination_path.parent() {
-        if !parent.as_os_str().is_empty() {
+    if let Some(parent) = destination_path.parent()
+        && !parent.as_os_str().is_empty() {
             ensure!(
                 parent.is_dir(),
                 "SQLite backup destination parent directory does not exist: {}",
                 parent.display()
             );
         }
-    }
 
     let options = SqliteConnectOptions::new()
         .filename(source_path)

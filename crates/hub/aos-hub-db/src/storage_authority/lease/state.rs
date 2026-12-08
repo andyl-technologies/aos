@@ -703,6 +703,7 @@ impl EpochLeaseVerifier {
     /// Returns an error for malformed/untrusted envelope, snapshot/profile/key/
     /// effect mismatch, stale/forked epoch, a fork at the retained maximum
     /// sequence, issuance rollback across epochs, denial or invalid time.
+    #[allow(clippy::too_many_arguments)]
     pub fn validate_lease(
         &self,
         bytes: &[u8],

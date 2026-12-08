@@ -275,13 +275,13 @@ impl RpcService {
         {
             PlacementReadOutcome::Found(read) => {
                 let response = Self::streamed_surface_response(path, read.value, cacheable)?;
-                return Ok(Some(if cacheable {
+                Ok(Some(if cacheable {
                     response
                 } else {
                     Self::private_delivery_response(response)
-                }));
+                }))
             }
-            PlacementReadOutcome::NotFound => return Ok(None),
+            PlacementReadOutcome::NotFound => Ok(None),
         }
     }
 
@@ -511,7 +511,13 @@ impl RpcService {
             // 10× the resolution TTL is a generous margin over any cached entry's
             // lifetime (and clock skew); the value is irrelevant (presence is).
             let ttl = crate::cache::HOT_TTL_SECS * 10;
-            let _ = kv.put(&format!("tokrev:{token_id}"), b"1", Some(ttl)).await;
+            if let Err(error) = kv.put(&format!("tokrev:{token_id}"), b"1", Some(ttl)).await {
+                tracing::warn!(
+                    token_id,
+                    %error,
+                    "failed to write token revocation marker to KV"
+                );
+            }
         }
     }
 }

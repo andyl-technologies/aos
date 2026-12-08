@@ -9,8 +9,10 @@ use aos_hub_db::mirror_guard::batch::verify_mirror_guard_batch_reply;
 use aos_hub_db::mirror_guard::batch::MirrorGuardBatchItem;
 use aos_hub_db::mirror_guard::batch::MirrorGuardBatchLookup;
 use aos_hub_db::mirror_guard::batch::VerifiedMirrorGuardBatchItem;
-use aos_hub_db::mirror_guard::batch::MIRROR_CANDIDATE_GUARD_BATCH_LOOKUP_PATH;
-use aos_hub_db::mirror_guard::batch::MIRROR_EXTERNAL_FUNCTIONAL_GUARD_BATCH_LOOKUP_PATH;
+#[cfg(test)]
+use aos_hub_db::mirror_guard::batch::{
+    MIRROR_CANDIDATE_GUARD_BATCH_LOOKUP_PATH, MIRROR_EXTERNAL_FUNCTIONAL_GUARD_BATCH_LOOKUP_PATH,
+};
 use aos_hub_db::mirror_guard::batch::MIRROR_GUARD_BATCH_LOOKUP_PATH;
 use aos_hub_db::mirror_guard::batch::MIRROR_GUARD_BATCH_MAX_ITEMS;
 

@@ -173,11 +173,10 @@ impl IngressObservation {
 
     pub(super) fn request_body(&self, body: Body) -> Body {
         // Preserve a real empty inner stream even if its wrapper is never polled.
-        if body.is_end_stream() {
-            if let Ok(mut state) = self.0.lock() {
+        if body.is_end_stream()
+            && let Ok(mut state) = self.0.lock() {
                 state.request.eof = true;
             }
-        }
 
         Body::new(ObservedBody {
             inner: body,
@@ -206,11 +205,10 @@ impl IngressObservation {
             state.status = Some(response.status().as_u16());
         }
         let (parts, body) = response.into_parts();
-        if body.is_end_stream() {
-            if let Ok(mut state) = self.0.lock() {
+        if body.is_end_stream()
+            && let Ok(mut state) = self.0.lock() {
                 state.reply.eof = true;
             }
-        }
 
         let response = Response::from_parts(
             parts,
@@ -230,11 +228,10 @@ impl IngressObservation {
 
 impl Drop for IngressObservation {
     fn drop(&mut self) {
-        if Arc::strong_count(&self.0) == 1 {
-            if let Ok(mut state) = self.0.lock() {
+        if Arc::strong_count(&self.0) == 1
+            && let Ok(mut state) = self.0.lock() {
                 state.emit();
             }
-        }
     }
 }
 
