@@ -78,3 +78,17 @@ rust_test(
         "//crates/hub/aos-hub-api:aos_hub_api",
     ],
 )
+
+rust_test(
+    name = "formal_conformance_vectors",
+    srcs = ["tests/formal_conformance_vectors.rs"],
+    data = ["//formal/hub/vectors:vectors"],
+    edition = "2024",
+    deps = [
+        ":aos_hub_model",
+    ] + aos_crates_deps([
+        "hex",
+        "serde_json",
+        "sha2",
+    ]),
+)

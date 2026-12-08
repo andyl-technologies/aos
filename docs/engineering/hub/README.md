@@ -32,6 +32,10 @@ earlier one defines. Terms used across pages are collected in the
 | [oci-gc-and-registry-deletion.md](oci-gc-and-registry-deletion.md) | The OCI blob inventory, OCI GC run states, and the `delete_registry` operation and its blockers. |
 | [configuration.md](configuration.md) | SQL configuration change-sets and revert, git-backed change requests, and webhook events, signing, and durable delivery. |
 | [control-plane.md](control-plane.md) | The API, CLI, and web console parity contract, the plan/apply mutation protocol, CLI and browser authentication flows, the checked manifests, and the public browser's release, support, and Docs views. |
+| [formal-model.md](formal-model.md) | The Lean specification the Hub is being brought into conformance with: how it is organized, the longevity rules every protocol is held to, its areas, composite machines, fairness and timed bounds, restore, limits, and conformance vectors. |
+| [formal-model-assumptions.md](formal-model-assumptions.md) | The platform facts the formal model takes as given, by area, with where the model relies on each and how an implementation confirms it, and the constants the specification chose. |
+| [formal-model-theorems/README.md](formal-model-theorems/README.md) | What the formal model proves: the headline theorems across areas, and one page per area with every module, its headline theorems, its exits, and its counterexamples. |
+| [formal-model-conformance/README.md](formal-model-conformance/README.md) | Where the implementation stands against the formal model today: a ranked summary and one page per area, each difference with its code location, status, consequence, and supporting theorem. |
 
 ## Crates
 
