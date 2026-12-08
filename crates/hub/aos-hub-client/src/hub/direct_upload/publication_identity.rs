@@ -9,11 +9,10 @@ use aos_hub_api::direct_upload::{
 };
 use aos_hub_api::{WhoAmIRequest, WhoAmIResponse};
 use aos_transfer::direct_upload::DirectClientError;
-use serde::{Serialize, de::DeserializeOwned};
 
 use super::{
-    super::{HubClient, HubTopologyMethod},
-    DirectHubControl, DirectUploadOptions,
+    super::{HubClient, hub_rpc},
+    DirectHubControl, DirectUploadOptions, PublicationRpc,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -109,9 +108,9 @@ pub async fn discover_publication_transport(
 ) -> Result<PublicationTransferDiscovery, DirectClientError> {
     let hub = authenticate(hub, options).await?;
     let control = DirectHubControl::new(&hub)?.with_metrics(options.metrics.clone());
-    let reply: WhoAmIResponse = control
+    let reply = control
         .publication_call(
-            HubTopologyMethod::WhoAmI,
+            hub_rpc::WhoAmI,
             &WhoAmIRequest {},
             aos_hub_api::direct_upload::MAX_DIRECT_CONTROL_BYTES,
         )
@@ -288,12 +287,12 @@ impl PublicationControl {
         })
     }
 
-    pub(super) async fn call<T: Serialize, R: DeserializeOwned>(
+    pub(super) async fn call<M: PublicationRpc>(
         &self,
-        method: HubTopologyMethod,
-        request: &T,
+        method: M,
+        request: &M::Request,
         maximum_reply: usize,
-    ) -> Result<R, DirectClientError> {
+    ) -> Result<M::Response, DirectClientError> {
         let mut state = self.state.lock().await;
         for attempt in 0..3 {
             let hub = authenticate(&self.original, &self.options).await?;
@@ -337,9 +336,9 @@ async fn authenticate(
 }
 
 async fn prove(control: &DirectHubControl) -> Result<Identity, DirectClientError> {
-    let reply: WhoAmIResponse = control
+    let reply = control
         .publication_call(
-            HubTopologyMethod::WhoAmI,
+            hub_rpc::WhoAmI,
             &WhoAmIRequest {},
             aos_hub_api::direct_upload::MAX_DIRECT_CONTROL_BYTES,
         )

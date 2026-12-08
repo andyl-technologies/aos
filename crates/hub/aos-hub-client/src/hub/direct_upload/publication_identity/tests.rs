@@ -141,9 +141,9 @@ async fn renewal_proves_and_sends_same_owned_bearer_without_shared_token_reread(
         ..Default::default()
     };
     let control = PublicationControl::new(&hub, &options).await.unwrap();
-    let _: RegistryPublicationManifestSession = control
+    let _ = control
         .call(
-            HubTopologyMethod::BeginRegistryPublicationManifest,
+            hub_rpc::BeginRegistryPublicationManifest,
             &BeginRegistryPublicationManifestRequest::default(),
             256 * 1024,
         )
