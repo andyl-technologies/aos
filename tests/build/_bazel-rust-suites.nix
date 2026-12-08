@@ -119,6 +119,7 @@ in rec {
       "//crates/cli/aos-cli-ui:aos_cli_ui_test"
       "//crates/cli/aos-closure-analysis:aos_closure_analysis_test"
       "//crates/cli/aos-nix-docs:aos_nix_docs_test"
+      "//crates/core/aos-http:aos_http_test"
       "//crates/hub/aos-hub-api:aos_hub_api_test"
       "//crates/hub/aos-hub-client:aos_hub_client_test"
       "//crates/linux/aos-systemd-client:aos_systemd_client_test"

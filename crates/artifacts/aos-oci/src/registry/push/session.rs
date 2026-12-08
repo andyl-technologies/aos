@@ -214,6 +214,7 @@ pub(super) async fn query_upload(
 /// # Errors
 /// Refuses failed presence checks, publication authority, transport, response
 /// status, or returned digest validation. An unknown PUT is never replayed.
+#[allow(clippy::too_many_arguments)]
 pub(in crate::registry) async fn put_manifest(
     client: &RegistryClient,
     #[cfg(unix)] direct: Option<&crate::registry::direct::DirectOciAuthority>,

@@ -1026,14 +1026,17 @@ impl HubClient {
         // Reuse the shared base-URL validation (http(s) scheme, parseable) so a
         // typo fails fast with the same message as the other clients.
         let base = validate_base_url(base_url)?;
-        let http = reqwest::Client::builder()
-            .timeout(std::time::Duration::from_secs(HUB_TIMEOUT_SECS))
-            .build()
-            .context("building the hub HTTP client")?;
-        let upload_http = reqwest::Client::builder()
-            .connect_timeout(std::time::Duration::from_secs(HUB_TIMEOUT_SECS))
-            .build()
-            .context("building the hub upload HTTP client")?;
+        let http = aos_http::client::build_client(
+            &aos_http::client::HttpClientConfig::default()
+                .with_timeout(Some(std::time::Duration::from_secs(HUB_TIMEOUT_SECS))),
+        )
+        .context("building the hub HTTP client")?;
+        let upload_http = aos_http::client::build_client(
+            &aos_http::client::HttpClientConfig::default()
+                .with_connect_timeout(std::time::Duration::from_secs(HUB_TIMEOUT_SECS))
+                .with_read_timeout(None),
+        )
+        .context("building the hub upload HTTP client")?;
         Ok(Self {
             http,
             upload_http,
@@ -1060,6 +1063,9 @@ impl HubClient {
         Req: Serialize + ?Sized,
         Resp: DeserializeOwned,
     {
+        /// Maximum Connect-JSON unary RPC response body accepted from the hub (64 MiB).
+        const MAX_HUB_RPC_RESPONSE_BYTES: u64 = 64 * 1024 * 1024;
+
         let url = format!("{}{full_method}", self.base);
         let request = self.connect_json_request(&url, req);
         if full_method == "aos.hub.v1.PublishService/FinalizeStagedRelease" {
@@ -1071,8 +1077,7 @@ impl HubClient {
             .with_context(|| format!("contacting the hub at {url}"))?;
 
         let status = response.status();
-        let body = response
-            .bytes()
+        let body = aos_http::body::read_body_capped(response, MAX_HUB_RPC_RESPONSE_BYTES)
             .await
             .with_context(|| format!("reading the hub response from {url}"))?;
 
@@ -1104,6 +1109,8 @@ impl HubClient {
         Req: Serialize + ?Sized,
         Resp: DeserializeOwned,
     {
+        const MAX_HUB_RPC_RESPONSE_BYTES: u64 = 64 * 1024 * 1024;
+
         let url = format!("{}{full_method}", self.base);
         let response = self
             .connect_json_request(&url, req)
@@ -1112,8 +1119,7 @@ impl HubClient {
             .with_context(|| format!("contacting the hub at {url}"))?;
 
         let status = response.status();
-        let body = response
-            .bytes()
+        let body = aos_http::body::read_body_capped(response, MAX_HUB_RPC_RESPONSE_BYTES)
             .await
             .with_context(|| format!("reading the hub response from {url}"))?;
         decode_optional_response(status, &body, &url)

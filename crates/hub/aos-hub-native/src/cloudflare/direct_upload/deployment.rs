@@ -400,10 +400,11 @@ pub async fn inspect_hybrid_direct_upload(
         external_selectors,
     };
     let request = sign_direct_worker_deployment_request(&guard, &challenge)?;
-    let client = reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .timeout(std::time::Duration::from_secs(25))
-        .build()?;
+    let client = aos_http::client::build_client(
+        &aos_http::client::HttpClientConfig::default()
+            .with_redirect_policy(aos_http::client::RedirectPolicy::None)
+            .with_timeout(Some(std::time::Duration::from_secs(25))),
+    )?;
     let response = client
         .post(format!(
             "{}{}",
@@ -426,21 +427,14 @@ pub async fn inspect_hybrid_direct_upload(
         .and_then(|value| value.to_str().ok())
         .context("protected deployment discovery signature absent")?
         .to_owned();
-    let mut response = response;
-    let mut body = Vec::new();
-    while let Some(chunk) = response
-        .chunk()
+    let body = aos_http::body::read_body_capped(response, MAX_DIRECT_CAPABILITY_BYTES as u64)
         .await
-        .map_err(|_| anyhow::anyhow!("protected deployment discovery body failed"))?
-    {
-        ensure!(
-            body.len()
-                .checked_add(chunk.len())
-                .is_some_and(|size| size <= MAX_DIRECT_CAPABILITY_BYTES),
-            "protected deployment discovery exceeds limit"
-        );
-        body.extend_from_slice(&chunk);
-    }
+        .map_err(|error| match error {
+            aos_http::body::BodyReadError::Oversized { .. } => {
+                anyhow::anyhow!("protected deployment discovery exceeds limit")
+            }
+            _ => anyhow::anyhow!("protected deployment discovery body failed"),
+        })?;
     let latest = u64::try_from(aos_hub_model::clock::now_unix_secs())?;
     let reply =
         verify_direct_worker_deployment_reply(&guard, &signature, &body, &challenge, latest)?;

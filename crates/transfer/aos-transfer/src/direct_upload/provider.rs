@@ -6,7 +6,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -18,7 +18,7 @@ use aos_hub_api::direct_upload::{
 use futures_util::StreamExt as _;
 use reqwest::header::{HeaderName, HeaderValue, ETAG};
 use tokio::sync::OnceCell;
-use url::{Host, Url};
+use url::Url;
 
 use super::{PartChecksumAlgorithm, PartSource};
 
@@ -342,7 +342,7 @@ impl ProviderTransport {
         if let Some(ledger) = &mut ledger {
             ledger.dispatch();
         }
-        let mut response = request
+        let response = request
             .send()
             .await
             .map_err(|_| ProviderError::Unavailable)?;
@@ -365,27 +365,25 @@ impl ProviderTransport {
         if let Some(ledger) = &mut ledger {
             ledger.etag(&etag);
         }
-        if response
-            .content_length()
-            .is_some_and(|length| length > MAX_PROVIDER_RESPONSE_BYTES)
-        {
-            return Err(ProviderError::Rejected);
-        }
-        let mut received = 0_u64;
-        while let Some(chunk) = response.chunk().await.map_err(|_| {
-            if let Some(ledger) = &mut ledger {
-                ledger.reply_failed();
+        aos_http::body::drain_body_capped_observed(
+            response,
+            MAX_PROVIDER_RESPONSE_BYTES,
+            |chunk| {
+                if let Some(ledger) = &mut ledger {
+                    ledger.reply_chunk(chunk);
+                }
+            },
+        )
+        .await
+        .map_err(|error| match error {
+            aos_http::body::BodyReadError::Transport(_) => {
+                if let Some(ledger) = &mut ledger {
+                    ledger.reply_failed();
+                }
+                ProviderError::Unavailable
             }
-            ProviderError::Unavailable
-        })? {
-            if let Some(ledger) = &mut ledger {
-                ledger.reply_chunk(&chunk);
-            }
-            received = received
-                .checked_add(chunk.len() as u64)
-                .filter(|bytes| *bytes <= MAX_PROVIDER_RESPONSE_BYTES)
-                .ok_or(ProviderError::Rejected)?;
-        }
+            _ => ProviderError::Rejected,
+        })?;
         if let Some(ledger) = &mut ledger {
             ledger.reply_eof();
             ledger.accepted();
@@ -430,42 +428,37 @@ impl ProviderTransport {
         origin: &str,
     ) -> Result<reqwest::Client, ProviderError> {
         let private_ranges = self.private_origins.get(origin);
-        let host = url.host().ok_or(ProviderError::InvalidGrant)?;
-        let port = url
-            .port_or_known_default()
-            .ok_or(ProviderError::InvalidGrant)?;
-        let mut builder = reqwest::Client::builder()
-            .no_proxy()
-            .https_only(true)
-            .redirect(reqwest::redirect::Policy::none())
-            .connect_timeout(self.options.connect_timeout)
-            .timeout(self.options.request_timeout)
-            .pool_max_idle_per_host(32);
-        for root in &self.options.additional_roots {
-            builder = builder.add_root_certificate(root.clone());
-        }
-        match host {
-            Host::Ipv4(address) => check_selected_address(IpAddr::V4(address), private_ranges)?,
-            Host::Ipv6(address) => check_selected_address(IpAddr::V6(address), private_ranges)?,
-            Host::Domain(domain) => {
-                let addresses = tokio::time::timeout(
-                    self.options.connect_timeout,
-                    tokio::net::lookup_host((domain, port)),
-                )
-                .await
-                .map_err(|_| ProviderError::Unavailable)?
-                .map_err(|_| ProviderError::Unavailable)?;
-                let addresses: Vec<SocketAddr> = addresses.take(17).collect();
-                if addresses.is_empty() || addresses.len() > 16 {
-                    return Err(ProviderError::InvalidGrant);
-                }
-                for address in &addresses {
-                    check_selected_address(address.ip(), private_ranges)?;
-                }
-                builder = builder.resolve_to_addrs(domain, &addresses);
-            }
-        }
-        builder.build().map_err(|_| ProviderError::Unavailable)
+        let config = aos_http::client::HttpClientConfig::default()
+            .with_no_proxy(true)
+            .with_https_only(true)
+            .with_redirect_policy(aos_http::client::RedirectPolicy::None)
+            .with_connect_timeout(self.options.connect_timeout)
+            .with_read_timeout(None)
+            .with_timeout(Some(self.options.request_timeout))
+            .with_pool_max_idle_per_host(Some(32))
+            .with_additional_roots(self.options.additional_roots.iter().cloned());
+        aos_http::ssrf::resolve_and_pin_client(
+            url,
+            config,
+            Some(self.options.connect_timeout),
+            None,
+            Some(16),
+            |address| {
+                check_selected_address(address, private_ranges)
+                    .map_err(|_| "provider address rejected".to_owned())
+            },
+        )
+        .await
+        .map_err(|error| match error {
+            aos_http::ssrf::SsrfError::InvalidHost
+            | aos_http::ssrf::SsrfError::BlockedAddress(_)
+            | aos_http::ssrf::SsrfError::NoAddresses { .. }
+            | aos_http::ssrf::SsrfError::TooManyAddresses { .. } => ProviderError::InvalidGrant,
+            aos_http::ssrf::SsrfError::LookupTimeout { .. }
+            | aos_http::ssrf::SsrfError::LookupFailed { .. }
+            | aos_http::ssrf::SsrfError::Cancelled
+            | aos_http::ssrf::SsrfError::ClientBuild(_) => ProviderError::Unavailable,
+        })
     }
 }
 

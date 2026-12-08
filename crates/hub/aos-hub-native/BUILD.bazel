@@ -36,6 +36,7 @@ COMMON_DEPS = [
     "//crates/artifacts/aos-nar:aos_nar",
     "//crates/artifacts/aos-oci-types:aos_oci_types",
     "//crates/core/aos-fs:aos_fs",
+    "//crates/core/aos-http:aos_http",
     "//crates/registry/aos-registry-client:aos_registry_client",
     "//crates/registry/aos-registry-format:aos_registry_format",
     "//crates/release/aos-assessment:aos_assessment",

@@ -164,10 +164,11 @@ impl super::DirectUploadTransportFactory for NativeDirectUploadRuntime {
             deployment == self.deployment,
             "direct Native deployment changed"
         );
-        let http = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .timeout(Duration::from_secs(30))
-            .build()?;
+        let http = aos_http::client::build_client(
+            &aos_http::client::HttpClientConfig::default()
+                .with_redirect_policy(aos_http::client::RedirectPolicy::None)
+                .with_timeout(Some(Duration::from_secs(30))),
+        )?;
         let authority = NativeDirectUploadAuthority {
             db: Arc::clone(&db),
             rpc,

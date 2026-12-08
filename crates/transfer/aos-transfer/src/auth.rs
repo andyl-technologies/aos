@@ -347,7 +347,7 @@ impl AuthStore {
             return Ok(false);
         };
 
-        let mut resp = client
+        let resp = client
             .post(&refresh.token_url)
             .bearer_auth(&refresh.provisioning_token)
             .header("Content-Type", "application/x-www-form-urlencoded")
@@ -357,15 +357,10 @@ impl AuthStore {
             .context("token refresh request failed")?;
 
         let status = resp.status();
-        let mut raw_body = Vec::new();
-        while let Some(chunk) = resp.chunk().await.context("reading token refresh response")? {
-            if raw_body.len().saturating_add(chunk.len()) > MAX_TOKEN_REFRESH_BODY_BYTES {
-                anyhow::bail!(
-                    "token refresh response exceeded {MAX_TOKEN_REFRESH_BODY_BYTES} byte limit"
-                );
-            }
-            raw_body.extend_from_slice(&chunk);
-        }
+        let raw_body =
+            aos_http::body::read_body_capped(resp, MAX_TOKEN_REFRESH_BODY_BYTES as u64)
+                .await
+                .context("reading token refresh response")?;
 
         if !status.is_success() {
             let body = String::from_utf8_lossy(&raw_body);

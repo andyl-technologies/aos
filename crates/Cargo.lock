@@ -321,6 +321,7 @@ dependencies = [
  "aos-cli-ui",
  "aos-core",
  "aos-fs",
+ "aos-http",
  "aos-package-maintenance",
  "aos-release-format",
  "clap",
@@ -643,6 +644,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "aos-http"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "aos-core",
+ "futures-util",
+ "reqwest",
+ "rustls",
+ "rustls-native-certs",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.18",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "url",
+ "webpki-roots",
+]
+
+[[package]]
 name = "aos-hub-api"
 version = "0.1.0"
 dependencies = [
@@ -665,6 +686,7 @@ name = "aos-hub-client"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "aos-http",
  "aos-hub-api",
  "aos-transfer",
  "async-trait",
@@ -790,6 +812,7 @@ dependencies = [
  "aos-assessment",
  "aos-core",
  "aos-fs",
+ "aos-http",
  "aos-hub-api",
  "aos-hub-client",
  "aos-hub-db",
@@ -1040,6 +1063,7 @@ dependencies = [
  "aos-cli-ui",
  "aos-core",
  "aos-fs",
+ "aos-http",
  "aos-nix",
  "aos-package-maintenance",
  "aos-sshsig",
@@ -1173,6 +1197,7 @@ dependencies = [
  "anyhow",
  "aos-core",
  "aos-fs",
+ "aos-http",
  "aos-hub-api",
  "aos-hub-client",
  "aos-oci-types",
@@ -1369,6 +1394,7 @@ dependencies = [
  "aos-deployment",
  "aos-deployment-format",
  "aos-fs",
+ "aos-http",
  "aos-hub-api",
  "aos-hub-client",
  "aos-module-docs",
@@ -1487,6 +1513,7 @@ dependencies = [
  "anyhow",
  "aos-core",
  "aos-fs",
+ "aos-http",
  "aos-image-finalizer",
  "aos-nar",
  "aos-nix-cache",
@@ -1517,6 +1544,7 @@ dependencies = [
  "aos-cli-ui",
  "aos-core",
  "aos-fs",
+ "aos-http",
  "aos-hub-api",
  "aos-hub-client",
  "aos-image-finalizer",
@@ -1651,6 +1679,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "aos-fs",
+ "aos-http",
  "aos-hub-api",
  "async-trait",
  "aws-config",
@@ -1667,8 +1696,6 @@ dependencies = [
  "reqwest",
  "rusqlite",
  "rustix",
- "rustls",
- "rustls-native-certs",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -1678,7 +1705,6 @@ dependencies = [
  "tokio-util",
  "tracing",
  "url",
- "webpki-roots",
  "zeroize",
 ]
 

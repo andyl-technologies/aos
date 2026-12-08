@@ -599,32 +599,20 @@ const MAX_NARINFO_BYTES: usize = 1024 * 1024;
 /// Reads a UTF-8 HTTP response body up to `max_bytes` without buffering an
 /// unbounded stream in memory.
 async fn read_bounded_utf8_body(
-    mut response: reqwest::Response,
+    response: reqwest::Response,
     max_bytes: usize,
 ) -> Result<String> {
-    if response
-        .content_length()
-        .is_some_and(|content_length| content_length > max_bytes as u64)
-    {
-        bail!("response exceeds the {max_bytes}-byte limit");
-    }
-
-    let mut bytes = Vec::new();
-    while let Some(chunk) = response.chunk().await.context("reading response chunk")? {
-        let next_len = bytes
-            .len()
-            .checked_add(chunk.len())
-            .context("response size overflow")?;
-        if next_len > max_bytes {
-            bail!("response exceeds the {max_bytes}-byte limit");
-        }
-        bytes
-            .try_reserve(chunk.len())
-            .context("reserving narinfo response buffer")?;
-        bytes.extend_from_slice(&chunk);
-    }
-
-    String::from_utf8(bytes).context("response body is not valid UTF-8")
+    aos_http::body::read_utf8_capped(response, max_bytes as u64)
+        .await
+        .map_err(|error| match error {
+            aos_http::body::BodyReadError::Oversized { .. } => {
+                anyhow::anyhow!("response exceeds the {max_bytes}-byte limit")
+            }
+            aos_http::body::BodyReadError::InvalidUtf8(err) => {
+                anyhow::Error::new(err).context("response body is not valid UTF-8")
+            }
+            other => anyhow::Error::new(other).context("reading response chunk"),
+        })
 }
 
 /// Probe each mirror for one entry: fetch the `.narinfo`, cross-check its

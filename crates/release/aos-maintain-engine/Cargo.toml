@@ -16,6 +16,7 @@ aos-assessment.workspace = true
 aos-cli-ui.workspace = true
 aos-core.workspace = true
 aos-fs.workspace = true
+aos-http.workspace = true
 aos-nix.workspace = true
 aos-package-maintenance.workspace = true
 aos-sshsig.workspace = true

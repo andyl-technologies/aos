@@ -6,12 +6,18 @@ license.workspace = true
 description = "Verified OCI layout, archive, and Distribution operations for AOS"
 publish = false
 
-[lints]
-workspace = true
+[lints.clippy]
+all = { level = "deny", priority = -1 }
+disallowed_methods = "allow"
+disallowed_types = "allow"
+expect_used = "deny"
+float_arithmetic = "deny"
+unwrap_used = "deny"
 
 [dependencies]
 aos-core = { workspace = true }
 aos-fs = { workspace = true }
+aos-http = { workspace = true }
 aos-hub-api = { workspace = true }
 aos-hub-client = { workspace = true }
 aos-oci-types = { workspace = true }

@@ -9,7 +9,6 @@ use std::fmt;
 use std::time::Duration;
 
 use aos_transfer::direct_upload::DirectClientError;
-use tokio_stream::StreamExt as _;
 
 use super::{super::HubClient, DirectHubAuthentication};
 
@@ -52,13 +51,14 @@ impl DirectProvisioningAuthentication {
         if secret.is_empty() || secret.len() > 8192 {
             return Err(DirectClientError::Invalid);
         }
-        let http = reqwest::Client::builder()
-            .no_proxy()
-            .redirect(reqwest::redirect::Policy::none())
-            .connect_timeout(Duration::from_secs(10))
-            .timeout(Duration::from_secs(30))
-            .build()
-            .map_err(|_| DirectClientError::Invalid)?;
+        let http = aos_http::client::build_client(
+            &aos_http::client::HttpClientConfig::default()
+                .with_no_proxy(true)
+                .with_redirect_policy(aos_http::client::RedirectPolicy::None)
+                .with_connect_timeout(Duration::from_secs(10))
+                .with_timeout(Some(Duration::from_secs(30))),
+        )
+        .map_err(|_| DirectClientError::Invalid)?;
         Ok(Self {
             origin,
             secret,
@@ -101,25 +101,14 @@ impl DirectHubAuthentication for DirectProvisioningAuthentication {
                 DirectClientError::Denied
             });
         }
-        if response
-            .content_length()
-            .is_some_and(|size| size > MAX_GRANT_BYTES as u64)
-        {
-            return Err(DirectClientError::Invalid);
-        }
-        let mut bytes = Vec::new();
-        let mut stream = response.bytes_stream();
-        while let Some(chunk) = stream.next().await {
-            let chunk = chunk.map_err(|_| DirectClientError::ControlUnavailable)?;
-            if bytes
-                .len()
-                .checked_add(chunk.len())
-                .is_none_or(|size| size > MAX_GRANT_BYTES)
-            {
-                return Err(DirectClientError::Invalid);
-            }
-            bytes.extend_from_slice(&chunk);
-        }
+        let bytes = aos_http::body::read_body_capped(response, MAX_GRANT_BYTES as u64)
+            .await
+            .map_err(|error| match error {
+                aos_http::body::BodyReadError::Transport(_) => {
+                    DirectClientError::ControlUnavailable
+                }
+                _ => DirectClientError::Invalid,
+            })?;
         let grant: crate::TokenGrant =
             serde_json::from_slice(&bytes).map_err(|_| DirectClientError::Invalid)?;
         let seconds = u64::try_from(grant.expires_in).map_err(|_| DirectClientError::Invalid)?;

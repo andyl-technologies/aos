@@ -37,6 +37,7 @@ members = [
 
     "core/aos-core",
     "core/aos-fs",
+    "core/aos-http",
     "core/aos-sshsig",
 
     "crucible/crucible-campaign",
@@ -283,6 +284,7 @@ crucible-store-s3 = { path = "crucible/crucible-store-s3" }
 crucible-campaign = { path = "crucible/crucible-campaign" }
 aos-core = { path = "core/aos-core" }
 aos-fs = { path = "core/aos-fs" }
+aos-http = { path = "core/aos-http" }
 aos-sshsig = { path = "core/aos-sshsig" }
 aos-oci-types = { path = "artifacts/aos-oci-types" }
 aos-oci = { path = "artifacts/aos-oci" }

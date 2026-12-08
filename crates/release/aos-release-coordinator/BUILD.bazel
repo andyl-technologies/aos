@@ -23,6 +23,7 @@ rust_library(
         "//crates/artifacts/aos-nar:aos_nar",
         "//crates/core/aos-core:aos_core",
         "//crates/core/aos-fs:aos_fs",
+        "//crates/core/aos-http:aos_http",
         "//crates/packages/aos-nix-cache:aos_nix_cache",
         "//crates/registry/aos-registry-client:aos_registry_client",
         "//crates/registry/aos-registry-format:aos_registry_format",

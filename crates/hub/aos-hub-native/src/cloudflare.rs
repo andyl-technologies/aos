@@ -1265,12 +1265,13 @@ const ADMIN_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_sec
 /// Redirects are disabled so the `x-hub-seal` header is never forwarded to
 /// another origin, and explicit connect/request timeouts bound hung peers.
 fn admin_http_client() -> Result<reqwest::Client> {
-    reqwest::Client::builder()
-        .connect_timeout(ADMIN_CONNECT_TIMEOUT)
-        .timeout(ADMIN_REQUEST_TIMEOUT)
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .context("building Worker admin HTTP client")
+    aos_http::client::build_client(
+        &aos_http::client::HttpClientConfig::default()
+            .with_connect_timeout(ADMIN_CONNECT_TIMEOUT)
+            .with_timeout(Some(ADMIN_REQUEST_TIMEOUT))
+            .with_redirect_policy(aos_http::client::RedirectPolicy::None),
+    )
+    .context("building Worker admin HTTP client")
 }
 
 /// Idempotent — re-running resets the root password.

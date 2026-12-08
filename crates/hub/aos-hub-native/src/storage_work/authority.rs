@@ -130,7 +130,7 @@ impl RemoteStorageWorkClient {
             crate::outbound_inventory::Image::Nonsecret(&body),
             None,
         );
-        let mut response = self
+        let response = self
             .http
             .post(endpoint.as_str())
             .header("content-type", "application/json")
@@ -151,15 +151,18 @@ impl RemoteStorageWorkClient {
             .context("authority response signature is missing")?
             .to_str()?
             .to_owned();
-        let mut bytes = Vec::new();
-        while let Some(chunk) = response.chunk().await? {
-            outbound.exposed(&chunk);
-            ensure!(
-                chunk.len() <= MAX_AUTHORITY_CONTROL_BYTES.saturating_sub(bytes.len()),
-                "authority response exceeds its wire bound"
-            );
-            bytes.extend_from_slice(&chunk);
-        }
+        let bytes = aos_http::body::read_body_capped_observed(
+            response,
+            MAX_AUTHORITY_CONTROL_BYTES as u64,
+            |chunk| outbound.exposed(chunk),
+        )
+        .await
+        .map_err(|error| match error {
+            aos_http::body::BodyReadError::Oversized { .. } => {
+                anyhow::anyhow!("authority response exceeds its wire bound")
+            }
+            other => anyhow::Error::new(other),
+        })?;
         outbound.eof();
         verify_authority_message(&self.key, true, &signature, &bytes)?;
         let reply: StorageAuthorityResponse = serde_json::from_slice(&bytes)?;

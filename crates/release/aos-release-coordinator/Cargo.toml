@@ -9,6 +9,7 @@ description = "Verified publication preparation, durable release journals, and e
 anyhow.workspace = true
 aos-core.workspace = true
 aos-fs.workspace = true
+aos-http.workspace = true
 aos-image-finalizer.workspace = true
 aos-nar.workspace = true
 aos-nix-cache.workspace = true
