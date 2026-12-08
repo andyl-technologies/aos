@@ -24,7 +24,8 @@ them valid because the instantiation proved its mutation class harmless
   is about to be applied to.
 * `applied_plans_valid`: every plan ever applied was valid when applied.
 * `one_apply_per_epoch`: at most one plan was ever applied from each epoch.
-* `epoch_monotone`: the epoch never decreases.
+* `apply_planned`: what an apply does when the collector holds a plan.
+* `apply_epoch_le`, `epoch_monotone`: the epoch never decreases.
 * `apply_apply_one_winner`: of two collectors ready at one epoch, whichever
   applies first makes the other's apply refused.
 * `mutate_defeats_apply`: a mutation that commits first makes a ready
@@ -69,6 +70,17 @@ theorem Inv.initial (sys : System σ μ π) (resource : σ) :
     applied_valid := fun _ h => nomatch h
     applied_bounded := fun _ h => nomatch h
     applied_ordered := .nil }
+
+/-- What an apply does when the collector holds a plan: the plan's change, a
+bumped epoch, the capture consumed, and the record of the apply. -/
+theorem apply_planned [DecidableEq κ] {s : State σ π κ} {c : κ} {cap : Capture π} {p : π}
+    (captured : s.captures c = some cap) (planned : cap.plan = some p) :
+    apply sys s (.apply c) =
+      { resource := sys.run p s.resource
+        epoch := s.epoch + 1
+        captures := s.captures.erase c
+        applied := ⟨c, cap.epoch, p, sys.valid p s.resource⟩ :: s.applied } := by
+  simp only [apply, captured, planned]
 
 /-- Every step keeps the invariant, provided every quiet mutation class is
 harmless. -/
@@ -118,13 +130,7 @@ theorem Inv.step [DecidableEq κ] (sound : Sound sys quiet) {s t : State σ π �
       · exact inv.plan_valid b cap' p' old hp current
   | apply c =>
     obtain ⟨cap, p, hc, hp, current⟩ := ready_iff.mp allowed
-    have shape : apply sys s (.apply c) =
-        { resource := sys.run p s.resource
-          epoch := s.epoch + 1
-          captures := s.captures.erase c
-          applied := ⟨c, cap.epoch, p, sys.valid p s.resource⟩ :: s.applied } := by
-      simp only [apply, hc, hp]
-    rw [shape]
+    rw [apply_planned hc hp]
     refine ⟨?_, ?_, ?_, ?_, ?_⟩
     · intro b cap' hb
       exact Nat.le_succ_of_le (inv.captures_bounded b cap' (erase_get hb).2)
@@ -154,7 +160,7 @@ theorem Inv.step [DecidableEq κ] (sound : Sound sys quiet) {s t : State σ π �
 /-- The invariant holds in every state reachable from one where it holds. -/
 theorem Inv.reach [DecidableEq κ] (sound : Sound sys quiet) {s t : State σ π κ}
     (run : Star (Step sys quiet) s t) (inv : Inv sys s) : Inv sys t :=
-  Star.invariant (inv := Inv sys) (fun _ _ i st => Inv.step sound i st) run inv
+  Star.invariant (fun _ _ kept step => kept.step sound step) run inv
 
 /-! ## Safety -/
 
@@ -200,6 +206,25 @@ theorem one_apply_per_epoch {s : State σ π κ} (inv : Inv sys s) {a a' : Appli
       · exact ih restOrdered x hx y hy eq
   exact unique s.applied inv.applied_ordered a ha a' ha' same
 
+/-- No event lowers the epoch. -/
+theorem apply_epoch_le [DecidableEq κ] (s : State σ π κ) (e : Event μ π κ) :
+    s.epoch ≤ (apply sys s e).epoch := by
+  cases e with
+  | mutate m expect => exact Nat.le_succ _
+  | quiet m => exact Nat.le_refl _
+  | capture c => exact Nat.le_refl _
+  | plan c p =>
+    simp only [apply]
+    split <;> exact Nat.le_refl _
+  | apply c =>
+    simp only [apply]
+    split
+    · split
+      · exact Nat.le_succ _
+      · exact Nat.le_refl _
+    · exact Nat.le_refl _
+  | crash c => exact Nat.le_refl _
+
 /-- The epoch never decreases. -/
 theorem epoch_monotone [DecidableEq κ] {s t : State σ π κ} (run : Star (Step sys quiet) s t) :
     s.epoch ≤ t.epoch := by
@@ -207,22 +232,7 @@ theorem epoch_monotone [DecidableEq κ] {s t : State σ π κ} (run : Star (Step
   | refl => exact Nat.le_refl _
   | tail _ step ih =>
     obtain ⟨e, _, rfl⟩ := step
-    refine Nat.le_trans ih ?_
-    cases e with
-    | mutate m expect => exact Nat.le_succ _
-    | quiet m => exact Nat.le_refl _
-    | capture c => exact Nat.le_refl _
-    | plan c p =>
-      simp only [apply]
-      split <;> exact Nat.le_refl _
-    | apply c =>
-      simp only [apply]
-      split
-      · split
-        · exact Nat.le_succ _
-        · exact Nat.le_refl _
-      · exact Nat.le_refl _
-    | crash c => exact Nat.le_refl _
+    exact Nat.le_trans ih (apply_epoch_le _ e)
 
 /-! ## Races -/
 
@@ -234,13 +244,7 @@ theorem apply_apply_one_winner [DecidableEq κ] {s : State σ π κ} {c c' : κ}
     ¬ Allowed sys quiet (apply sys s (.apply c)) (.apply c') := by
   obtain ⟨cap, p, hc, hp, _⟩ := ready_iff.mp first
   obtain ⟨cap', _, hc', _, current'⟩ := ready_iff.mp second
-  have shape : apply sys s (.apply c) =
-      { resource := sys.run p s.resource
-        epoch := s.epoch + 1
-        captures := s.captures.erase c
-        applied := ⟨c, cap.epoch, p, sys.valid p s.resource⟩ :: s.applied } := by
-    simp only [apply, hc, hp]
-  rw [shape]
+  rw [apply_planned hc hp]
   intro after
   obtain ⟨cap₂, _, hc₂, _, current₂⟩ := ready_iff.mp after
   have old := (erase_get hc₂).2
