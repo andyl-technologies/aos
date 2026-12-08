@@ -453,10 +453,6 @@ fn read_receipt(
 }
 
 fn random_identity() -> Result<String> {
-    use rand::TryRngCore as _;
-    let mut bytes = [0_u8; 32];
-    rand::rngs::OsRng
-        .try_fill_bytes(&mut bytes)
-        .map_err(|_| anyhow::anyhow!("recovery entropy unavailable"))?;
-    Ok(hex::encode(bytes))
+    aos_crypto::nonce::try_random_hex_fixed::<32>()
+        .map_err(|_| anyhow::anyhow!("recovery entropy unavailable"))
 }

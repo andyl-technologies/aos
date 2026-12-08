@@ -13,7 +13,6 @@
 //! ```
 
 use anyhow::{ensure, Context as _, Result};
-use ed25519_dalek::{Signature, VerifyingKey};
 use serde::{Deserialize, Serialize};
 
 use crate::direct_upload::direct_worker_emulated_script_id;
@@ -243,17 +242,15 @@ impl ControlledExternalMirrorArtifact {
                 && self.script_version == script
                 && self.protected_profile.digest()? == profile.digest()?
                 && matches!(profile, DirectProtectedProfile::External { .. })
-                && self.direct_evidence_sha256 == direct_evidence
-                && valid_direct_digest(trusted_public_hex),
+                && self.direct_evidence_sha256 == direct_evidence,
             "controlled External Mirror differs from the actual current runtime"
         );
-        let public: [u8; 32] = hex::decode(trusted_public_hex)?
-            .try_into()
-            .map_err(|_| anyhow::anyhow!("controlled Mirror reviewer key invalid"))?;
-        let signature = Signature::from_slice(&hex::decode(&self.signature)?)?;
-        VerifyingKey::from_bytes(&public)?
-            .verify_strict(&self.signing_bytes()?, &signature)
-            .map_err(|_| anyhow::anyhow!("controlled Mirror signature invalid"))
+        aos_crypto::ed25519::verify_strict_hex(
+            trusted_public_hex,
+            &self.signing_bytes()?,
+            &self.signature,
+        )
+        .map_err(|_| anyhow::anyhow!("controlled Mirror signature invalid"))
     }
 
     /// Restricts an actual Native original to this finite namespace and source.

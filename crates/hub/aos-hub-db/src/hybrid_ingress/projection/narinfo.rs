@@ -277,23 +277,17 @@ impl HybridNarinfoProjection {
             .iter()
             .find(|signature| signature.key_name == key_name)
             .context("narinfo projection omitted the selected key")?;
-        let public_key = base64::engine::general_purpose::STANDARD_NO_PAD
-            .decode(public_key)
-            .context("narinfo public key is not base64")?;
-        let public_key: [u8; 32] = public_key
-            .try_into()
-            .map_err(|_| anyhow::anyhow!("narinfo public key is not 32 bytes"))?;
-        let key = ed25519_dalek::VerifyingKey::from_bytes(&public_key)?;
-        let signature = base64::engine::general_purpose::STANDARD.decode(&signature.signature)?;
-        let signature = ed25519_dalek::Signature::from_slice(&signature)?;
+        let key = aos_crypto::ed25519::parse_verifying_key_base64_unpadded(public_key)
+            .context("narinfo public key is invalid")?;
+        let signature = aos_crypto::ed25519::parse_signature_base64(&signature.signature)
+            .context("narinfo projection signature is malformed")?;
         let fingerprint = aos_hub_model::nix_sign::fingerprint(
             &self.store_path,
             &self.nar_hash,
             decimal(&self.nar_size)?,
             &self.references,
         );
-        use ed25519_dalek::Verifier as _;
-        key.verify(fingerprint.as_bytes(), &signature)
+        aos_crypto::ed25519::verify_strict(&key, fingerprint.as_bytes(), &signature)
             .context("narinfo projection signature failed")
     }
 }

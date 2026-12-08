@@ -205,7 +205,7 @@ impl StaticSurface {
         require_planned_key(plan, SignerRole::SurfaceReceipt, &key.key.key_id)?;
         let payload = canonical::to_vec(receipt)?;
         let digest = Sha256Digest::separated(RECEIPT_SIGNATURE_DOMAIN, &payload);
-        let nonce = fresh_nonce();
+        let nonce = fresh_nonce()?;
         let request = SigningRequest {
             schema_version: SIGNING_REQUEST_DOMAIN.to_owned(),
             request_id: format!("{artifact_kind}-{}", &nonce[..24]),
@@ -768,8 +768,8 @@ pub(super) fn require_planned_key(
 }
 
 /// Returns a fresh 32-byte lowercase hexadecimal signer nonce.
-pub(super) fn fresh_nonce() -> String {
-    hex::encode(rand::random::<[u8; 32]>())
+pub(super) fn fresh_nonce() -> Result<String> {
+    aos_crypto::nonce::try_random_hex_fixed::<32>().context("generating static surface nonce")
 }
 
 /// Returns the current time as RFC 3339 UTC with second precision.

@@ -27,6 +27,7 @@ do-e2e = ["aos-hub-service/do-e2e-test-support"]
 
 [dependencies]
 aos-core = { workspace = true }
+aos-crypto = { workspace = true }
 aos-hub-model = { workspace = true }
 aos-hub-db = { workspace = true }
 # The pure, wasm-clean registry reader — the exact verifier the native hub

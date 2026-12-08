@@ -14,7 +14,6 @@ use std::{
     time::Instant,
 };
 
-use rand::TryRngCore as _;
 use serde_json::{json, Value};
 use sha2::{Digest as _, Sha256};
 
@@ -61,14 +60,12 @@ impl Window {
     /// Returns an error if policy encoding or fallible epoch generation fails.
     pub(super) fn new(policy: Policy, start: Instant, end: Instant) -> anyhow::Result<Arc<Self>> {
         let policy_sha256 = hex::encode(Sha256::digest(serde_json::to_vec(&policy)?));
-        let mut process_epoch = [0_u8; 16];
-        rand::rngs::OsRng
-            .try_fill_bytes(&mut process_epoch)
+        let process_epoch = aos_crypto::nonce::try_random_hex_fixed::<16>()
             .map_err(|_| anyhow::anyhow!("outbound observation epoch unavailable"))?;
         Ok(Arc::new(Self {
             policy,
             policy_sha256,
-            process_epoch: hex::encode(process_epoch),
+            process_epoch,
             start,
             end,
             counts: Mutex::new(Counts {

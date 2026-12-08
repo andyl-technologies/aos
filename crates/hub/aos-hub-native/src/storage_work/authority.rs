@@ -17,7 +17,6 @@ use aos_hub_db::storage_authority::control::STORAGE_AUTHORITY_CONTROL_PATH;
 use aos_hub_db::storage_authority::PhysicalStorageAuthorityId;
 use aos_hub_db::storage_authority::StorageAuthorityRemoteWatermark;
 use aos_hub_db::storage_work::STORAGE_WORK_SIGNATURE_HEADER;
-use rand::TryRngCore as _;
 
 use super::RemoteStorageWorkClient;
 
@@ -99,15 +98,13 @@ impl RemoteStorageWorkClient {
         operation: StorageAuthorityOperation,
     ) -> Result<StorageAuthorityResponse> {
         let now = aos_hub_model::clock::now_unix_secs();
-        let mut nonce = [0_u8; 32];
-        rand::rngs::OsRng
-            .try_fill_bytes(&mut nonce)
+        let nonce = aos_crypto::nonce::try_random_hex_fixed::<32>()
             .map_err(|_| anyhow::anyhow!("authority nonce generation failed"))?;
         let request = StorageAuthorityRequest {
             version: 1,
             deployment_id: self.deployment_id.clone(),
             guard_namespace_id,
-            nonce: hex::encode(nonce),
+            nonce,
             issued_at: now,
             expires_at: now
                 .checked_add(30)

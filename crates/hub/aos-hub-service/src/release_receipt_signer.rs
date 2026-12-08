@@ -13,7 +13,7 @@ use aos_release_format::receipt::{
 };
 use aos_release_format::receipt::{SignedEnvelope, RECEIPT_SIGNATURE_DOMAIN, SIGNED_RECEIPT};
 use base64::{engine::general_purpose::STANDARD, Engine as _};
-use ed25519_dalek::{Signer as _, SigningKey, VerifyingKey};
+use ed25519_dalek::{Signer as _, SigningKey};
 use serde::Deserialize;
 use serde::Serialize;
 
@@ -286,9 +286,9 @@ fn decode_public_keys(
             if key_id.is_empty() {
                 bail!("{role} key id is empty");
             }
-            let bytes = decode_key(&encoded, label)?;
-            VerifyingKey::from_bytes(&bytes).with_context(|| format!("parsing {label}"))?;
-            Ok((key_id, bytes))
+            let key = aos_crypto::ed25519::parse_verifying_key_base64(&encoded)
+                .with_context(|| format!("parsing {label}"))?;
+            Ok((key_id, key.to_bytes()))
         })
         .collect()
 }

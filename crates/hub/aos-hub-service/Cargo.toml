@@ -8,6 +8,7 @@ description = "Runtime-neutral Hub application services, authorization, and tran
 [dependencies]
 serde_urlencoded.workspace = true
 aos-core.workspace = true
+aos-crypto.workspace = true
 aos-assessment = { workspace = true }
 aos-hub-model = { workspace = true }
 aos-hub-db = { workspace = true }

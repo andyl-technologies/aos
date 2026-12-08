@@ -17,6 +17,7 @@ PACKAGE = aos_rust_package(
 COMMON_DEPS = [
     "//crates/artifacts/aos-oci-types:aos_oci_types",
     "//crates/core/aos-core:aos_core",
+    "//crates/core/aos-crypto:aos_crypto",
     "//crates/hub/aos-hub-api:aos_hub_api",
     "//crates/modules/aos-module-docs:aos_module_docs",
     "//crates/registry/aos-registry-format:aos_registry_format",

@@ -8,6 +8,7 @@ description = "Verified publication preparation, durable release journals, and e
 [dependencies]
 anyhow.workspace = true
 aos-core.workspace = true
+aos-crypto.workspace = true
 aos-fs.workspace = true
 aos-http.workspace = true
 aos-image-finalizer.workspace = true

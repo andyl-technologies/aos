@@ -171,21 +171,14 @@ pub(super) fn plan_requirement(plan: &ReleasePlan, role: TufRole) -> Result<&Sig
 }
 
 pub(super) fn parse_key_paths(values: &[String]) -> Result<BTreeMap<String, PathBuf>> {
-    let mut paths = BTreeMap::new();
-    for value in values {
-        let (key_id, path) = value
-            .split_once('=')
-            .context("TUF key specification must use KEY_ID=PATH")?;
-        if key_id.is_empty()
-            || path.is_empty()
-            || paths
-                .insert(key_id.to_string(), PathBuf::from(path))
-                .is_some()
-        {
-            bail!("TUF key specifications require unique nonempty ids and paths");
-        }
-    }
-    Ok(paths)
+    aos_crypto::key_spec::parse_key_specs(values)
+        .context("TUF key specifications require unique nonempty KEY_ID=PATH entries")
+        .map(|specs| {
+            specs
+                .into_iter()
+                .map(|spec| (spec.key_id.to_owned(), PathBuf::from(spec.path)))
+                .collect()
+        })
 }
 
 #[cfg(test)]

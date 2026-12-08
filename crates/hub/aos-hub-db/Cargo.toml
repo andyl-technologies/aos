@@ -9,6 +9,7 @@ description = "Hub migrations, persistence queries, and portable SQL backend abs
 zeroize.workspace = true
 aes-gcm.workspace = true
 aos-core.workspace = true
+aos-crypto.workspace = true
 aos-hub-api.workspace = true
 futures-util.workspace = true
 axum = { version = "0.8", default-features = false, features = ["json"] }

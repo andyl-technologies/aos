@@ -403,7 +403,6 @@ pub(super) async fn effect<R: 'static>(
     root: Rc<Owner<R>>,
 ) -> Result<()> {
     use aos_hub_db::storage_authority::lease::LeaseEffect;
-    use rand::TryRngCore as _;
 
     provider.current()?;
     let cohort = &provider.domain.profile.profile.write_cohort;
@@ -432,12 +431,10 @@ pub(super) async fn effect<R: 'static>(
         provider.object.clock(),
     )?;
     let stamp = journal.next_stamp()?;
-    let mut random = [0_u8; 32];
-    rand::rngs::OsRng
-        .try_fill_bytes(&mut random)
+    let nonce = aos_crypto::nonce::try_random_hex_fixed::<32>()
         .map_err(|_| anyhow::anyhow!("mirror dispatch randomness unavailable"))?;
     journal
-        .begin(effect, hex::encode(random), validated.next_floor)
+        .begin(effect, nonce, validated.next_floor)
         .await?;
 
     let object = provider.object.clone();
