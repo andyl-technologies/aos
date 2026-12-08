@@ -49,10 +49,12 @@ aos-hub-api = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }
 
 [package.metadata.aos]
-# The retained-control hard-cut gate scans every production source root.
+# The retained-control hard-cut gate scans every production source root, and
+# formal conformance vector replay reads `formal/hub/vectors`.
 test_source_inputs = [
     "crates",
     "api",
+    "formal/hub/vectors",
     "modules",
     "pkgs",
     "systems",

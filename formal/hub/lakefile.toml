@@ -1,0 +1,29 @@
+# Formal model of AOS Hub as a distributed system. The project has no
+# dependencies, so `lake build` never reaches the network. Every warning is an
+# error: a proof left as `sorry` fails the build before the axiom audit runs.
+name = "hub"
+version = "0.1.0"
+defaultTargets = ["Hub", "HubAudit", "hub-model"]
+
+[leanOptions]
+autoImplicit = false
+warningAsError = true
+
+[[lean_lib]]
+name = "Hub"
+
+# Importing the audit runs it: elaboration fails when any model declaration
+# depends on an axiom outside Lean's standard three.
+[[lean_lib]]
+name = "HubAudit"
+
+# JSON translation for the reference executable. Not part of the model: it
+# proves nothing and is not covered by the axiom audit.
+[[lean_lib]]
+name = "Reference"
+
+# Executable reference model. Implementations replay the vectors in
+# `vectors/` against it; see `docs/engineering/hub/formal-model.md`.
+[[lean_exe]]
+name = "hub-model"
+root = "Main"
