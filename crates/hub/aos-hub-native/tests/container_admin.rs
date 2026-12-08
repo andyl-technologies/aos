@@ -7,7 +7,7 @@ use aos_hub_api as pb;
 use aos_hub_native::auth::extract::AuthState;
 use aos_hub_native::auth::jwt::JwtKeys;
 use aos_hub_native::db::{
-    Database, OciRegistryPurgeFenceAction, PlanOciGc, PlanOciRegistryPurgeFence, TokenAuth,
+    Database, OciRegistryPurgeFenceAction, PlanOciGc, PlanOciRegistryPurgeFence,
 };
 use aos_hub_native::domain::{Permission, Principal, Scope};
 use aos_hub_native::server::{router, AppState};
@@ -64,18 +64,19 @@ impl RunningHub {
             .registry_authorization_scope(registry_id)
             .await
             .unwrap();
-        self.keys
-            .mint_browser_session(
-                &TokenAuth {
-                    token_id: token_id.to_string(),
-                    owner: Principal::user(user_id),
-                    scope: Scope::parse(&scope),
-                    permissions,
-                    expires_at: None,
-                },
-                900,
+        let (_, secret) = self
+            .db
+            .create_token(
+                Principal::user(user_id),
+                &scope,
+                &permissions,
+                Some(token_id),
+                None,
             )
-            .unwrap()
+            .await
+            .unwrap();
+        let auth = self.db.validate_token(&secret).await.unwrap().unwrap();
+        self.keys.mint(&auth, 900).unwrap()
     }
 
     async fn response<Req>(
@@ -321,6 +322,8 @@ async fn spawn_hub_with_rollout(
         route_reservation_keyring: None,
         container_rollout,
         release_evidence: None,
+        supervisor: None,
+        maintenance_jobs: None,
     });
     let app = router(state).await;
     let server = tokio::spawn(async move {
@@ -459,6 +462,7 @@ async fn direct_connect_requests_cannot_bypass_container_rollout_gates() {
                 &pb::ListContainerGcBlockersRequest {
                     registry: hub.registry.clone(),
                     run_id: "gc-run".to_string(),
+                    ..Default::default()
                 },
             )
             .await
@@ -1146,6 +1150,7 @@ async fn reviewed_container_administration_is_private_actor_bound_and_idempotent
     let gc_blockers = pb::ListContainerGcBlockersRequest {
         registry: hub.registry.clone(),
         run_id: "missing-gc-run".to_string(),
+        ..Default::default()
     };
     let gc_actions = pb::ListContainerGcPlacementActionsRequest {
         registry: hub.registry.clone(),
@@ -1373,6 +1378,7 @@ async fn reviewed_container_administration_is_private_actor_bound_and_idempotent
             &pb::ListContainerGcBlockersRequest {
                 registry: hub.registry.clone(),
                 run_id: gc_run.run_id.clone(),
+                ..Default::default()
             },
         )
         .await;

@@ -23,7 +23,8 @@
         running=$(${pkgs.coreutils}/bin/readlink /run/current-system)
         test "$running" != "$blocked"
       fi
-    '').overrideAttrs (_: {
+    '')
+    .overrideAttrs (_: {
       module = ./_image-acceptance-boot-policy;
       moduleDeps = [pkgs.service-management];
     });

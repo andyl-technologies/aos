@@ -900,7 +900,7 @@ impl Database {
                        AND object.byte_size = ?8 AND object.object_kind = ?9
                        AND object.object_key = ?10
                        AND object.descriptor_json = ?11
-                       AND ((object.projection_json IS NULL AND ?12 IS NULL)
+                       AND ((object.projection_json IS NULL AND CAST(?12 AS TEXT) IS NULL)
                          OR object.projection_json = ?12))
                    AND EXISTS (SELECT 1 FROM oci_publication_object_placements evidence
                      WHERE evidence.publication_id = oci_publication_sessions.id
@@ -975,7 +975,7 @@ impl Database {
                    AND digest = ?2 AND media_type = ?3 AND byte_size = ?4
                    AND object_kind = ?5 AND object_key = ?6
                    AND descriptor_json = ?7
-                   AND ((projection_json IS NULL AND ?8 IS NULL) OR projection_json = ?8)",
+                   AND ((projection_json IS NULL AND CAST(?8 AS TEXT) IS NULL) OR projection_json = ?8)",
                 &vals![
                     input.publication_id,
                     input.descriptor.digest.to_string(),
@@ -1336,8 +1336,8 @@ impl Database {
                    AND EXISTS (SELECT 1 FROM oci_repository_objects link
                      WHERE link.repository_id = repository.id AND link.digest = ?4
                        AND link.object_kind = 'manifest')
-                   AND ((?7 IS NULL AND current.name IS NULL)
-                     OR (?7 IS NOT NULL AND current.resource_version = ?7
+                   AND ((CAST(?7 AS BIGINT) IS NULL AND current.name IS NULL)
+                     OR (CAST(?7 AS BIGINT) IS NOT NULL AND current.resource_version = ?7
                        AND current.source_kind = 'manual'))",
             vals![
                 history_id,
@@ -1634,7 +1634,23 @@ impl Database {
         if now <= 0 {
             bail!("OCI manifest deletion time must be positive");
         }
+        let digest_text = digest.to_string();
         let statements = vec![
+            // Lock and advance oci_registry_state first so concurrent OCI GC,
+            // purge-fence, tag, and upload writers serialize on the same row
+            // before repository-object deletion and registry-wide reference checks.
+            Statement::new(
+                "UPDATE oci_registry_state SET mutation_epoch = mutation_epoch + 1,
+                    updated_at = ?2
+                 WHERE registry_id = (SELECT registry_id FROM oci_repositories WHERE id = ?1)
+                   AND NOT EXISTS (SELECT 1 FROM oci_gc_registry_locks registry_lock
+                     WHERE registry_lock.registry_id = oci_registry_state.registry_id)
+                   AND NOT EXISTS (SELECT 1 FROM oci_registry_purge_fences purge_fence
+                     WHERE purge_fence.registry_id = oci_registry_state.registry_id
+                       AND purge_fence.state = 'collecting')",
+                vals![repository_id, now],
+            )
+            .expecting(1),
             Statement::new(
                 "DELETE FROM oci_repository_objects
                  WHERE repository_id = ?1 AND digest = ?2 AND object_kind = 'manifest'
@@ -1642,30 +1658,36 @@ impl Database {
                      WHERE tag.repository_id = ?1 AND tag.digest = ?2)
                    AND NOT EXISTS (SELECT 1 FROM oci_release_roots root
                      WHERE root.repository_id = ?1 AND root.index_digest = ?2)",
-                vals![repository_id, digest.to_string()],
+                vals![repository_id, digest_text.clone()],
             )
             .expecting(1),
+            // Stamp unreferenced_since on the shared registry-wide oci_blobs row
+            // only when no tag, signed release root, verified evidence, or active
+            // parent manifest anywhere in the registry still references it.
             Statement::new(
                 "UPDATE oci_blobs SET unreferenced_since = ?3, updated_at = ?3
                  WHERE registry_id = (SELECT registry_id FROM oci_repositories WHERE id = ?1)
-                   AND digest = ?2 AND lifecycle_state = 'active'",
-                vals![repository_id, digest.to_string(), now],
+                   AND digest = ?2 AND lifecycle_state = 'active'
+                   AND NOT EXISTS (SELECT 1 FROM oci_tags tag
+                     WHERE tag.registry_id = oci_blobs.registry_id
+                       AND tag.digest = oci_blobs.digest)
+                   AND NOT EXISTS (SELECT 1 FROM oci_release_roots root
+                     WHERE root.registry_id = oci_blobs.registry_id
+                       AND root.index_digest = oci_blobs.digest)
+                   AND NOT EXISTS (SELECT 1 FROM oci_release_evidence evidence
+                     WHERE evidence.registry_id = oci_blobs.registry_id
+                       AND evidence.referrer_digest = oci_blobs.digest
+                       AND evidence.verification = 'verified')
+                   AND NOT EXISTS (SELECT 1 FROM oci_descriptor_edges edge
+                     JOIN oci_blobs parent
+                       ON parent.registry_id = edge.registry_id
+                      AND parent.digest = edge.manifest_digest
+                     WHERE edge.registry_id = oci_blobs.registry_id
+                       AND edge.target_digest = oci_blobs.digest
+                       AND parent.lifecycle_state = 'active')",
+                vals![repository_id, digest_text, now],
             )
-            .expecting(1),
-            Statement::new(
-                "UPDATE oci_registry_state SET mutation_epoch = mutation_epoch + 1,
-                    updated_at = ?3
-                 WHERE registry_id = (SELECT registry_id FROM oci_repositories WHERE id = ?1)
-                   AND NOT EXISTS (SELECT 1 FROM oci_gc_registry_locks registry_lock
-                     WHERE registry_lock.registry_id = oci_registry_state.registry_id)
-                   AND NOT EXISTS (SELECT 1 FROM oci_registry_purge_fences purge_fence
-                     WHERE purge_fence.registry_id = oci_registry_state.registry_id
-                       AND purge_fence.state = 'collecting')
-                   AND NOT EXISTS (SELECT 1 FROM oci_repository_objects
-                     WHERE repository_id = ?1 AND digest = ?2)",
-                vals![repository_id, digest.to_string(), now],
-            )
-            .expecting(1),
+            .unchecked(),
         ];
         self.backend.checked_batch(&statements).await
     }
@@ -1784,7 +1806,7 @@ impl Database {
                    AND state = 'preparing' AND expires_at > ?4
                    AND resource_version = ?5 AND registry_id = ?6
                    AND repository_id = ?7 AND root_digest = ?8
-                   AND ((target_tag IS NULL AND ?9 IS NULL) OR target_tag = ?9)
+                   AND ((target_tag IS NULL AND CAST(?9 AS VARCHAR) IS NULL) OR target_tag = ?9)
                    AND source_kind = ?10
                    AND (SELECT COUNT(*) FROM oci_publication_objects object
                      WHERE object.publication_id = oci_publication_sessions.id) = ?11
@@ -1910,13 +1932,13 @@ impl Database {
                        AND NOT EXISTS (SELECT 1 FROM channel_partitions partition
                          WHERE partition.channel_id = channel.id
                            AND partition.release <> oci_publication_sessions.release_tag)))
-                   AND ((?9 IS NULL)
-                     OR (?12 IS NULL AND NOT EXISTS (SELECT 1 FROM oci_tags tag
+                   AND ((CAST(?9 AS VARCHAR) IS NULL)
+                     OR (CAST(?12 AS BIGINT) IS NULL AND NOT EXISTS (SELECT 1 FROM oci_tags tag
                        WHERE tag.repository_id = ?7 AND tag.name = ?9))
-                     OR (?12 IS NOT NULL AND EXISTS (SELECT 1 FROM oci_tags tag
+                     OR (CAST(?12 AS BIGINT) IS NOT NULL AND EXISTS (SELECT 1 FROM oci_tags tag
                        WHERE tag.repository_id = ?7 AND tag.name = ?9
                          AND tag.resource_version = ?12
-                         AND (?13 IS NULL OR tag.digest = ?13))))",
+                         AND (CAST(?13 AS VARCHAR) IS NULL OR tag.digest = ?13))))",
             vals![
                 publication_id,
                 writer_id,
@@ -1938,6 +1960,17 @@ impl Database {
         )
         .expecting(1)];
         if matches!(publication.source_kind.as_str(), "release" | "channel") {
+            // The indexer locks this registry before replacing derived roots.
+            // Acquire the same lock first: an UPDATE waiting on a deleted root
+            // cannot see its replacement in PostgreSQL's statement snapshot.
+            statements.insert(
+                0,
+                Statement::new(
+                    "UPDATE registries SET updated_at = updated_at WHERE id = ?1",
+                    vals![publication.registry_id],
+                )
+                .expecting(1),
+            );
             let release_tag = publication
                 .release_tag
                 .as_deref()
@@ -1947,7 +1980,7 @@ impl Database {
                 .as_deref()
                 .context("release publication lost its signed sidecar digest")?;
             statements.insert(
-                0,
+                1,
                 Statement::new(
                     "UPDATE oci_release_roots
                      SET publication_fence = publication_fence + 1
@@ -2013,7 +2046,7 @@ impl Database {
                            AND object.digest = ?3 AND object.media_type = ?4
                            AND object.byte_size = ?5 AND object.object_kind = ?6
                            AND object.object_key = ?7
-                           AND ((object.projection_json IS NULL AND ?9 IS NULL)
+                           AND ((object.projection_json IS NULL AND CAST(?9 AS TEXT) IS NULL)
                              OR object.projection_json = ?9)
                            AND evidence.placement_id = ?8)",
                     vals![

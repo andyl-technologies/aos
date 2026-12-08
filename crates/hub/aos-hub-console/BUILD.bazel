@@ -31,9 +31,15 @@ CONSOLE_DEPS = [
     "//crates/modules/aos-module-docs:aos_module_docs",
     "//crates/registry/aos-registry-format:aos_registry_format",
 ] + aos_crates_deps([
+    "async-lock",
+    "base64",
+    "hex",
+    "md-5",
     "serde",
     "serde_json",
+    "sha2",
     "thiserror",
+    "url",
 ]) + select({
     "@platforms//cpu:wasm32": [
         "@aos_wasm_crates//:futures",

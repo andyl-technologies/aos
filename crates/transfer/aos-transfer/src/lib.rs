@@ -61,3 +61,19 @@ pub use types::{
     HashAlgorithm, HashSpec, Method, TransferBody, TransferOutput, TransferRequest, TransferResult,
     TransferSink,
 };
+
+/// The shared transfer manager used by CLI and service workflows.
+///
+/// `TransferEngine` remains as the compatibility name while callers migrate
+/// to the manager terminology. Both names refer to the same implementation and
+/// therefore share identical pooling, retry, resume, integrity, and progress
+/// behavior.
+#[cfg(feature = "transfer")]
+pub type TransferManager = TransferEngine;
+
+/// Configuration for [`TransferManager`].
+#[cfg(feature = "transfer")]
+pub type TransferManagerConfig = TransferEngineConfig;
+
+#[cfg(feature = "direct-upload")]
+pub mod direct_upload;

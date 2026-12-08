@@ -54,6 +54,63 @@ pub enum RateClass {
     OidcLogin,
 }
 
+/// Configurable per-operation abuse-bound classes for mutating API surfaces.
+///
+/// Separate from [`RateClass`] so deployment shells can opt in to budgets for
+/// mutating Connect RPCs and OCI pushes without breaking existing fixed-class
+/// shell adapters or test fixtures.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum OperationRateClass {
+    /// Mutating Connect RPCs (`Plan*` / apply calls) keyed per authenticated principal.
+    MutatingConnectRpc,
+    /// OCI manifest/blob push operations keyed per principal or repository scope.
+    OciPush,
+}
+
+impl OperationRateClass {
+    /// Returns the stable coordinator counter name for this operation class.
+    #[must_use]
+    pub const fn class_name(self) -> &'static str {
+        match self {
+            Self::MutatingConnectRpc => "mutating_connect_rpc",
+            Self::OciPush => "oci_push",
+        }
+    }
+}
+
+/// Optional per-minute budgets for [`OperationRateClass`] enforcement.
+///
+/// A `None` budget leaves the corresponding class unmetered (preserving
+/// existing unlimited behavior for unit and integration tests).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct OperationRateBudgets {
+    /// Per-minute budget for mutating Connect RPCs, or `None` when disabled.
+    pub mutating_connect_rpc: Option<i64>,
+    /// Per-minute budget for OCI pushes, or `None` when disabled.
+    pub oci_push: Option<i64>,
+}
+
+impl OperationRateBudgets {
+    /// Returns a production-oriented default policy bounding mutating Connect
+    /// RPCs (120/min) and OCI pushes (240/min) per key.
+    #[must_use]
+    pub const fn recommended() -> Self {
+        Self {
+            mutating_connect_rpc: Some(120),
+            oci_push: Some(240),
+        }
+    }
+
+    /// Returns the configured per-window budget for `class`, if metering is enabled.
+    #[must_use]
+    pub const fn budget_for(self, class: OperationRateClass) -> Option<i64> {
+        match class {
+            OperationRateClass::MutatingConnectRpc => self.mutating_connect_rpc,
+            OperationRateClass::OciPush => self.oci_push,
+        }
+    }
+}
+
 /// The limiter's verdict for one [`RateLimiter::check`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RateDecision {
@@ -84,6 +141,19 @@ pub trait RateLimiter: BackendBounds {
     /// *not* counted (so validation failures never consume budget — the caller
     /// gates cheap checks first).
     async fn check(&self, class: RateClass, key: &str, now: i64) -> RateDecision;
+
+    /// Record an attempt for an [`OperationRateClass`] at time `now`.
+    ///
+    /// Implementations that do not configure operation-level budgets default to
+    /// [`RateDecision::Allowed`].
+    async fn check_operation(
+        &self,
+        _class: OperationRateClass,
+        _key: &str,
+        _now: i64,
+    ) -> RateDecision {
+        RateDecision::Allowed
+    }
 }
 
 /// The fixed-window length, in seconds, for the [`CoordinatorRateLimiter`].
@@ -109,13 +179,31 @@ const WINDOW_SECS: i64 = 60;
 /// [`admit`]: Coordinator::admit
 pub struct CoordinatorRateLimiter {
     coordinator: Arc<dyn Coordinator>,
+    operation_budgets: OperationRateBudgets,
 }
 
 impl CoordinatorRateLimiter {
-    /// Builds a limiter over a shared [`Coordinator`].
+    /// Builds a limiter over a shared [`Coordinator`] with default class
+    /// budgets and operation-level budgets disabled.
     #[must_use]
     pub fn new(coordinator: Arc<dyn Coordinator>) -> CoordinatorRateLimiter {
-        CoordinatorRateLimiter { coordinator }
+        CoordinatorRateLimiter {
+            coordinator,
+            operation_budgets: OperationRateBudgets::default(),
+        }
+    }
+
+    /// Builds a limiter over a shared [`Coordinator`] with explicit
+    /// operation-level budgets for mutating Connect RPCs and OCI pushes.
+    #[must_use]
+    pub fn with_operation_budgets(
+        coordinator: Arc<dyn Coordinator>,
+        operation_budgets: OperationRateBudgets,
+    ) -> CoordinatorRateLimiter {
+        CoordinatorRateLimiter {
+            coordinator,
+            operation_budgets,
+        }
     }
 
     /// The per-window attempt budget for a metered class.
@@ -182,6 +270,39 @@ impl RateLimiter for CoordinatorRateLimiter {
             }
         }
     }
+
+    async fn check_operation(
+        &self,
+        class: OperationRateClass,
+        key: &str,
+        now: i64,
+    ) -> RateDecision {
+        let Some(budget) = self.operation_budgets.budget_for(class) else {
+            return RateDecision::Allowed;
+        };
+        if budget <= 0 {
+            let window = now.div_euclid(WINDOW_SECS);
+            let window_end = (window + 1) * WINDOW_SECS;
+            return RateDecision::Limited {
+                retry_after: (window_end - now).max(1),
+            };
+        }
+        let name = class.class_name();
+        let window = now.div_euclid(WINDOW_SECS);
+        match self.coordinator.admit(name, key, window, budget).await {
+            Ok(true) => RateDecision::Allowed,
+            Ok(false) => {
+                let window_end = (window + 1) * WINDOW_SECS;
+                RateDecision::Limited {
+                    retry_after: (window_end - now).max(1),
+                }
+            }
+            Err(err) => {
+                tracing::warn!(class = name, key, error = %format!("{err:#}"), "operation rate-limit admit failed; failing open");
+                RateDecision::Allowed
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -237,5 +358,57 @@ mod tests {
             limiter.check(RateClass::BrowseSearch, "owner-a", now).await,
             RateDecision::Allowed
         );
+    }
+
+    #[tokio::test]
+    async fn operation_budgets_bound_mutating_rpcs_and_oci_pushes_when_configured() {
+        use super::{OperationRateBudgets, OperationRateClass};
+
+        let disabled = CoordinatorRateLimiter::new(Arc::new(InMemoryCoordinator::new()));
+        assert_eq!(
+            disabled
+                .check_operation(OperationRateClass::MutatingConnectRpc, "u1", 100)
+                .await,
+            RateDecision::Allowed
+        );
+
+        let configured = CoordinatorRateLimiter::with_operation_budgets(
+            Arc::new(InMemoryCoordinator::new()),
+            OperationRateBudgets {
+                mutating_connect_rpc: Some(2),
+                oci_push: Some(1),
+            },
+        );
+        let now = 3_000_000;
+        assert_eq!(
+            configured
+                .check_operation(OperationRateClass::MutatingConnectRpc, "u1", now)
+                .await,
+            RateDecision::Allowed
+        );
+        assert_eq!(
+            configured
+                .check_operation(OperationRateClass::MutatingConnectRpc, "u1", now)
+                .await,
+            RateDecision::Allowed
+        );
+        assert!(matches!(
+            configured
+                .check_operation(OperationRateClass::MutatingConnectRpc, "u1", now)
+                .await,
+            RateDecision::Limited { retry_after } if retry_after >= 1
+        ));
+        assert_eq!(
+            configured
+                .check_operation(OperationRateClass::OciPush, "u1", now)
+                .await,
+            RateDecision::Allowed
+        );
+        assert!(matches!(
+            configured
+                .check_operation(OperationRateClass::OciPush, "u1", now)
+                .await,
+            RateDecision::Limited { retry_after } if retry_after >= 1
+        ));
     }
 }

@@ -531,7 +531,30 @@ const REGISTRY_FACTS_SQL: &str = "SELECT registry.resource_version,
         + (SELECT COUNT(*) FROM oci_publication_sessions
             WHERE registry_id = ?1 AND state IN('preparing', 'committing'))
         + (SELECT COUNT(*) FROM oci_leases
-            WHERE registry_id = ?1 AND expires_at > ?2),
+            WHERE registry_id = ?1 AND expires_at > ?2)
+        + (SELECT COUNT(*) FROM direct_upload_sessions s
+            WHERE s.state NOT IN ('committed', 'aborted')
+              AND (s.owner_scope_key = registry.scope_key
+                OR s.publication_id IN (
+                  SELECT publication_id FROM registry_publications WHERE registry_id = ?1)
+                OR s.oci_upload_id IN (
+                  SELECT id FROM oci_upload_sessions WHERE registry_id = ?1)
+                OR EXISTS (
+                  SELECT 1 FROM direct_upload_session_placements p
+                  JOIN surface_placements sp ON sp.id = p.placement_id
+                  WHERE p.session_id = s.session_id AND p.deployment_id = s.deployment_id
+                    AND sp.registry_id = ?1)
+                OR EXISTS (
+                  SELECT 1 FROM direct_upload_baselines b
+                  JOIN surface_placements sp ON sp.id = b.placement_id
+                  WHERE b.session_id = s.session_id AND b.deployment_id = s.deployment_id
+                    AND sp.registry_id = ?1)))
+        + (SELECT COUNT(*) FROM native_direct_uploads n
+            WHERE n.state NOT IN ('committed', 'aborted')
+              AND (n.oci_upload_id IN (
+                  SELECT id FROM oci_upload_sessions WHERE registry_id = ?1)
+                OR n.materialization_placement_id IN (
+                  SELECT id FROM surface_placements WHERE registry_id = ?1))),
        (SELECT COUNT(*) FROM registry_publications
          WHERE registry_id = ?1 AND state IN('preparing', 'writing_pointers'))
         + (SELECT COUNT(*) FROM registry_publication_multipart_uploads

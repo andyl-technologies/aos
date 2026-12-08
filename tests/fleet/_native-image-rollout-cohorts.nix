@@ -40,7 +40,8 @@
         qualified = ./_native-image-qualified-source.nix;
         selection = ./_native-image-selection-source.nix;
         retirement = ./_native-image-retirement-source.nix;
-      }.${
+      }
+      .${
         purpose
       };
     packageModule.aos.packages.aos-image-qualification = {

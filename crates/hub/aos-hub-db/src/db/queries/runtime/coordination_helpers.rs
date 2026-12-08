@@ -61,12 +61,25 @@ impl Database {
         family_id: &str,
         now: i64,
     ) -> Result<()> {
+        // Atomically revoke both the refresh-token family and its backing
+        // access-token row so previously minted access JWTs fail live
+        // provenance checks immediately on reuse or explicit revocation.
         self.backend
-            .execute(
-                "UPDATE refresh_token_families SET revoked_at = ?2
-                 WHERE id = ?1 AND revoked_at IS NULL",
-                &vals![family_id, now],
-            )
+            .checked_batch(&[
+                Statement::new(
+                    "UPDATE refresh_token_families SET revoked_at = ?2
+                     WHERE id = ?1 AND revoked_at IS NULL",
+                    vals![family_id, now],
+                )
+                .unchecked(),
+                Statement::new(
+                    "UPDATE tokens SET revoked_at = ?2
+                     WHERE revoked_at IS NULL
+                       AND id IN (SELECT token_id FROM refresh_token_families WHERE id = ?1)",
+                    vals![family_id, now],
+                )
+                .unchecked(),
+            ])
             .await?;
         Ok(())
     }

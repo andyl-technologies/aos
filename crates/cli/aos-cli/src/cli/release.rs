@@ -323,6 +323,9 @@ pub struct ReleaseAdvanceArgs {
 
     #[command(flatten)]
     pub work_config: ReleaseWorkConfigArgs,
+
+    #[command(flatten)]
+    pub direct_upload: super::DirectUploadArgs,
 }
 
 #[derive(Args)]
@@ -337,6 +340,9 @@ pub struct ReleaseDestinationArgs {
 
     #[command(flatten)]
     pub work_config: ReleaseWorkConfigArgs,
+
+    #[command(flatten)]
+    pub direct_upload: super::DirectUploadArgs,
 }
 
 #[derive(Args)]
@@ -780,6 +786,9 @@ pub struct ReleaseBootstrapArgs {
     /// New bootstrap evidence directory; existing paths are never replaced
     #[arg(long)]
     pub output: PathBuf,
+
+    #[command(flatten)]
+    pub direct_upload: super::DirectUploadArgs,
 }
 
 #[derive(Subcommand)]
@@ -816,6 +825,9 @@ pub struct ReleaseTimestampPublishArgs {
     /// New timestamp publication evidence directory
     #[arg(long)]
     pub output: PathBuf,
+
+    #[command(flatten)]
+    pub direct_upload: super::DirectUploadArgs,
 }
 
 #[derive(Args)]
@@ -1294,6 +1306,9 @@ pub struct ReleasePublishArgs {
     /// New receipt-and-journal directory; existing paths are never replaced
     #[arg(long)]
     pub output: PathBuf,
+
+    #[command(flatten)]
+    pub direct_upload: super::DirectUploadArgs,
 }
 
 #[derive(Args, Clone)]

@@ -11,18 +11,34 @@ use anyhow::{bail, Result};
 
 use super::Database;
 
+/// Maximum clock skew tolerated between gateway replicas when pruning expired
+/// egress nonces (seconds).
+///
+/// A nonce row is retained until `expires_at + EGRESS_NONCE_SKEW_GRACE_SECS < accepted_at`
+/// so a fast-clock replica cannot prune a nonce that a slower replica still
+/// considers unexpired and would otherwise accept on replay.
+pub const EGRESS_NONCE_SKEW_GRACE_SECS: i64 = 30;
+
+/// Maximum permitted lifetime of an admitted egress nonce ahead of admission
+/// (60s replay window plus 30s clock-skew margin).
+pub const EGRESS_NONCE_MAX_LIFETIME_SECS: i64 = 90;
+
 impl Database {
     /// Atomically admits one authenticated egress request exactly once.
     ///
-    /// Expired rows are reclaimed before the guarded insert. The insert itself
-    /// is one database statement whose primary-key conflict is reported as
-    /// `Ok(false)`, so two replicas cannot both observe admission. Callers must
-    /// not start an upstream request unless this method returns `Ok(true)`.
+    /// Rows that have passed their expiry by more than
+    /// [`EGRESS_NONCE_SKEW_GRACE_SECS`] are reclaimed before the guarded
+    /// insert. The insert itself is one database statement whose primary-key
+    /// conflict is reported as `Ok(false)`, so two replicas cannot both observe
+    /// admission. Callers must not start an upstream request unless this method
+    /// returns `Ok(true)`.
     ///
     /// # Errors
     ///
     /// Returns an error when the nonce or request digest is malformed, the
-    /// expiry is not after admission, or the database operation fails.
+    /// expiry is not after admission, the expiry exceeds
+    /// [`EGRESS_NONCE_MAX_LIFETIME_SECS`] beyond `accepted_at`, or the database
+    /// operation fails.
     pub async fn admit_egress_request(
         &self,
         nonce: &str,
@@ -45,11 +61,21 @@ impl Database {
         if expires_at <= accepted_at {
             bail!("hardened-egress nonce expiry must be in the future at admission");
         }
+        let max_expires_at = accepted_at.saturating_add(EGRESS_NONCE_MAX_LIFETIME_SECS);
+        if expires_at > max_expires_at {
+            bail!(
+                "hardened-egress nonce expiry exceeds maximum lifetime ({EGRESS_NONCE_MAX_LIFETIME_SECS}s)"
+            );
+        }
 
+        // Only prune nonces whose expiry plus the replica skew bound has
+        // strictly passed, so a fast replica never forgets a nonce a slower
+        // replica would still honour.
+        let prune_before = accepted_at.saturating_sub(EGRESS_NONCE_SKEW_GRACE_SECS);
         self.backend
             .execute(
-                "DELETE FROM egress_request_nonces WHERE expires_at <= ?1",
-                &vals![accepted_at],
+                "DELETE FROM egress_request_nonces WHERE expires_at < ?1",
+                &vals![prune_before],
             )
             .await?;
         let changed = self
@@ -126,5 +152,63 @@ mod tests {
                 .await
                 .is_err());
         }
+    }
+
+    #[tokio::test]
+    async fn skew_grace_prevents_premature_nonce_pruning_and_caps_lifetime() {
+        let database = Database::open_in_memory().await.unwrap();
+        let digest = "c".repeat(64);
+        let nonce_one = "nonceoneabcdefghijklmnopqrstuvwxyz012345678";
+        let nonce_two = "noncetwoabcdefghijklmnopqrstuvwxyz012345678";
+        let nonce_three = "noncethreeabcdefghijklmnopqrstuvwxyz0123456";
+
+        // Excessive expiry beyond the bounded lifetime is refused.
+        assert!(database
+            .admit_egress_request(
+                nonce_one,
+                &digest,
+                1_700_000_000,
+                1_700_000_000 + EGRESS_NONCE_MAX_LIFETIME_SECS + 1,
+            )
+            .await
+            .is_err());
+
+        // Admit nonce_one expiring at 1_700_000_060.
+        assert!(database
+            .admit_egress_request(nonce_one, &digest, 1_700_000_000, 1_700_000_060)
+            .await
+            .unwrap());
+
+        // A fast-clock replica admitting nonce_two within the skew grace window
+        // after nonce_one's expiry must not prune nonce_one.
+        let within_grace = 1_700_000_060 + EGRESS_NONCE_SKEW_GRACE_SECS;
+        assert!(database
+            .admit_egress_request(nonce_two, &digest, within_grace, within_grace + 60)
+            .await
+            .unwrap());
+
+        // A slower replica that still considers nonce_one unexpired must still
+        // see the retained row and reject the replay.
+        assert!(!database
+            .admit_egress_request(nonce_one, &digest, 1_700_000_055, 1_700_000_060)
+            .await
+            .unwrap());
+
+        // Once the expiry plus skew grace has strictly passed, pruning reclaims
+        // nonce_one cleanly.
+        let past_grace = 1_700_000_060 + EGRESS_NONCE_SKEW_GRACE_SECS + 1;
+        assert!(database
+            .admit_egress_request(nonce_three, &digest, past_grace, past_grace + 60)
+            .await
+            .unwrap());
+        let retained = database
+            .backend
+            .query_opt(
+                "SELECT 1 FROM egress_request_nonces WHERE nonce = ?1",
+                &vals![nonce_one],
+            )
+            .await
+            .unwrap();
+        assert!(retained.is_none());
     }
 }

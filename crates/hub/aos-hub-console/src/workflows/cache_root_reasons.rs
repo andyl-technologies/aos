@@ -4,9 +4,9 @@
 //! subscriptions, release identities, manual roots, and leases. This is the
 //! operator-facing bridge between retention configuration and safe GC.
 
+use crate::mutation::spawn_workflow_task as spawn_local;
 use leptos::ev::SubmitEvent;
 use leptos::prelude::*;
-use leptos::task::spawn_local;
 
 use crate::components::{HashValue, HelpTooltip, InlineError, StatusBadge};
 use crate::transport::ApiClient;

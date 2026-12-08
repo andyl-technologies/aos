@@ -54,6 +54,17 @@ in
     # libraries are needed beyond the stdenv C compiler.
     cargoFlags = "-p garage";
     doCheck = false;
+    patches = [
+      ./garage-patches/0002-sqlite-writer-transactions.patch
+      ./garage-patches/0003-conditional-writes.patch
+    ];
+    # New source files ship beside the patches so each patch only edits
+    # upstream files; see garage-patches/README.md.
+    postPatch = ''
+      cp ${./garage-patches/sqlite-writer-transactions.rs} src/db/sqlite_writer_transactions.rs
+      cp ${./garage-patches/conditional-writes.rs} src/api/s3/conditional.rs
+      cp ${./garage-patches/conditional-writes-integration.rs} src/garage/tests/s3/conditional.rs
+    '';
     runtimeDeps = [];
 
     module = ./_garage-config;
@@ -155,11 +166,41 @@ in
           ''
         else throw "the Garage native module contract checks failed";
 
+      sqlite-transactions = self.overrideAttrs (_previous: {
+        pname = "garage-sqlite-transactions";
+        cargoFlags = "-p garage_db --features bundled-libs";
+        doCheck = true;
+        cargoTestFlags = "-p garage_db --features bundled-libs --lib";
+      });
+
+      # Runs the precondition unit tests and the upstream-style integration
+      # tests, which start the freshly built garage binary on loopback ports.
+      # The tests' AWS SDK client loads a native root store at construction
+      # even though it only speaks plain HTTP, so it needs a CA bundle.
+      conditional-writes = self.overrideAttrs (previous: {
+        pname = "garage-conditional-writes";
+        doCheck = true;
+        cargoEnv =
+          (previous.cargoEnv or {})
+          // {
+            SSL_CERT_FILE = "${pkgs.ca-certificates}/etc/ssl/certs/ca-certificates.crt";
+          };
+        cargoTestFlags = "--no-fail-fast -p garage_api_s3 -p garage conditional";
+      });
+
       lifecycle = import ./_garage-tests/lifecycle.nix {
         inherit testing self renderedConfig;
         coreutils = pkgs.coreutils;
         grep = pkgs.grep;
         iproute2 = pkgs.iproute2;
+      };
+
+      conditional-writes-runtime = import ./_garage-tests/conditional-writes.nix {
+        inherit testing self renderedConfig;
+        coreutils = pkgs.coreutils;
+        grep = pkgs.grep;
+        iproute2 = pkgs.iproute2;
+        python3 = pkgs.python3;
       };
     };
 

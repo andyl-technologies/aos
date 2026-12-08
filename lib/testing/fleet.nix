@@ -99,6 +99,7 @@
       extraModules = m.extraModules or [];
       extraClosures = m.extraClosures or [];
       hostStoreMount = m.hostStoreMount or false;
+      filterUnicast = m.filterUnicast or false;
       metadata = m.metadata or {};
       varSizeMiB = m.varSizeMiB or 256;
       imageDiskMiB = m.imageDiskMiB or 40960;
@@ -106,6 +107,7 @@
       extraDisks = m.extraDisks or [];
       expectAgent = m.expectAgent or true;
       memoryMiB = m.memoryMiB or 2048;
+      vcpuCount = m.vcpuCount or 2;
       tpm = m.tpm or false;
       hostAliases = m.hostAliases or [];
       name = mname;
@@ -204,6 +206,11 @@
         # harness creates an unresolvable ordering cycle.
         ++ lib.optional (m.bakesAgent && m.system.config.aos.packages ? aos-test-agent) {
           aos.packages.aos-test-agent.bundle = lib.mkForce false;
+        }
+        ++ lib.optional (m.bootMode == "image") {
+          # Fleet guests immediately decode these disks. Maximum compression
+          # adds minutes per machine without helping their boot or assertions.
+          aos.image.deliveryCompressionLevel = lib.mkDefault 1;
         }
         ++ m.extraModules;
     };
@@ -320,7 +327,7 @@
           m.extraDisks;
       in
         {
-          inherit (m) name ip mac debugMac index packages bootMode tpm varProvisioning varSizeMiB memoryMiB expectAgent hostStoreMount;
+          inherit (m) name ip mac debugMac index packages bootMode tpm varProvisioning varSizeMiB memoryMiB vcpuCount expectAgent hostStoreMount filterUnicast;
           extraDisks =
             resolvedExtraDisks
             ++ lib.optional (m.bootMode == "installer") installerDisk;
@@ -377,8 +384,8 @@
     # qemu. The driver consumes this JSON and starts each VM in order,
     # then exposes each machine to the testScript as a Python global
     # named after `mb.name` (e.g. controlplane, worker). Per-machine RAM
-    # comes from the spec's `memoryMiB` (default 2 GiB); vCPU count is a
-    # uniform 2 per machine.
+    # comes from the spec's `memoryMiB` (default 2 GiB), and CPU count from
+    # `vcpuCount` (default 2).
     manifest =
       {
         inherit name timeout;
@@ -395,13 +402,14 @@
                 inherit (mb) name mac ip;
                 transport = "qemu";
                 memory_mib = mb.memoryMiB;
-                vcpu_count = 2;
+                vcpu_count = mb.vcpuCount;
                 # vTPM: when set, the driver launches a
                 # per-machine swtpm and wires QEMU's tpm-tis to it.
                 tpm = mb.tpm;
                 expect_agent = mb.expectAgent;
                 extra_disks = mb.extraDisks;
                 host_store_mount = mb.hostStoreMount;
+                filter_unicast = mb.filterUnicast;
                 swtpm_bin = "${pkgs.swtpm}/bin/swtpm";
               }
               // (
@@ -640,7 +648,7 @@
             "${pkgs.qemu}/bin/qemu-system-x86_64" \
               "''${QEMU_ACCEL_ARGS[@]}" \
               -m ${toString mb.memoryMiB} \
-              -smp 2 \
+              -smp ${toString mb.vcpuCount} \
               -nographic \
               -kernel "''${VMLINUZ_${mb.name}}" \
               -initrd "''${INITRD_${mb.name}}" \

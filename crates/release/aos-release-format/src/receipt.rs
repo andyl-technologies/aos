@@ -21,7 +21,13 @@ use crate::validation::{
     require_utc_rfc3339,
 };
 
+pub mod historical;
 mod surface;
+
+pub use historical::{
+    ChannelReceiptV1, PublicationReceiptV1, QualificationReceiptV1, SIGNED_RECEIPT_V1,
+    SignedReceiptEnvelopeV1,
+};
 
 pub use surface::{CHANNEL_RECEIPT, ChannelReceipt, PUBLICATION_RECEIPT, PublicationReceipt};
 

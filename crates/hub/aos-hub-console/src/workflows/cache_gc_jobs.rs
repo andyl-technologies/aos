@@ -3,11 +3,12 @@
 //! Logical tombstoning and physical placement deletion are separate. Failed
 //! physical jobs remain auditable and require reviewed retry or abandonment.
 
+use crate::mutation::spawn_workflow_task as spawn_local;
 use leptos::ev::SubmitEvent;
 use leptos::prelude::*;
-use leptos::task::spawn_local;
 
 use crate::components::{HashValue, HelpTooltip, InlineError, ReviewedPlanCard, StatusBadge};
+use crate::formatting::format_utc_timestamp;
 use crate::mutation::{idempotency_key, PendingPlan};
 use crate::transport::ApiClient;
 
@@ -91,6 +92,7 @@ fn DeletionJobCard(
     cache_id: String,
     job: aos_hub_api::CacheGcDeletionJob,
 ) -> impl IntoView {
+    let can_execute = client.allows("cache.gc.execute");
     let job_id = job.job_id.clone();
     let version = job.resource_version.clone();
     view! {
@@ -103,14 +105,16 @@ fn DeletionJobCard(
                 <div><span>"Operation"</span><code>{job.operation_id}</code></div>
                 <div><span>"Placement"</span><code>{job.placement_id}</code></div>
                 <div><span>"Attempts"</span><strong>{job.attempts}</strong></div>
-                <div><span>"Next attempt"</span><strong>{job.next_attempt_at}</strong></div>
+                <div><span>"Next attempt"</span><strong>{format_utc_timestamp(job.next_attempt_at, "not scheduled")}</strong></div>
                 <div><span>"Resource version"</span><code>{job.resource_version}</code></div>
             </div>
             {(!job.last_error.is_empty()).then(|| view! { <InlineError detail=job.last_error/> })}
-            <div class="form-actions">
-                <JobAction client=client.clone() cache_id=cache_id.clone() job_id=job_id.clone() version=version.clone() action=JobActionKind::Retry/>
-                <JobAction client=client cache_id=cache_id job_id=job_id version=version action=JobActionKind::Abandon/>
-            </div>
+            {can_execute.then(|| view! {
+                <div class="form-actions">
+                    <JobAction client=client.clone() cache_id=cache_id.clone() job_id=job_id.clone() version=version.clone() action=JobActionKind::Retry/>
+                    <JobAction client=client cache_id=cache_id job_id=job_id version=version action=JobActionKind::Abandon/>
+                </div>
+            })}
         </article>
     }
 }

@@ -1,8 +1,8 @@
 //! Immutable manifest, platform, layer, referrer, and provenance inspection.
 
+use crate::mutation::spawn_workflow_task as spawn_local;
 use leptos::ev::SubmitEvent;
 use leptos::prelude::*;
-use leptos::task::spawn_local;
 
 use crate::components::{HashValue, InlineError, StatusBadge};
 use crate::transport::{ApiClient, TransportError};

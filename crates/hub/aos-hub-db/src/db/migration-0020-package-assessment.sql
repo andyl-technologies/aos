@@ -2,7 +2,7 @@
 -- alerts, recurring schedules, and time-bounded security dispositions.
 
 CREATE TABLE assessment_inventories (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    id INTEGER PRIMARY KEY,
     registry_id INTEGER NOT NULL REFERENCES registries(id) ON DELETE CASCADE,
     inventory_digest KEYTEXT128 NOT NULL,
     revision INTEGER NOT NULL,

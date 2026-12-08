@@ -15,7 +15,7 @@ use crate::backend::{
 
 pub(super) async fn exists(transport: &HttpTransport, relative_path: &str) -> Result<bool> {
     let url = transport.static_file_url(relative_path);
-    let req = transport.add_headers(TransferRequest::head(&url));
+    let req = transport.add_headers(TransferRequest::head(&url)).await?;
     let result = transport.engine.execute(req).await?;
     Ok(result.status < 400)
 }
@@ -29,7 +29,7 @@ pub(super) async fn static_file_identity(
     // metadata. Stream the representation itself through a resumable hashing
     // sink without spilling a temporary copy to disk.
     let sink = Arc::new(StreamingSha256Sink::new());
-    let mut req = transport.add_headers(TransferRequest::get(&url));
+    let mut req = transport.add_headers(TransferRequest::get(&url)).await?;
     req.output = TransferOutput::Sink(Arc::clone(&sink) as Arc<dyn aos_transfer::TransferSink>);
     req.resume = true;
     let result = match transport.engine.execute(req).await {
@@ -57,14 +57,14 @@ pub(super) async fn static_file_identity(
 
 pub(super) async fn has_narinfo(transport: &HttpTransport, store_hash: &str) -> Result<bool> {
     let url = transport.narinfo_url(store_hash);
-    let req = transport.add_headers(TransferRequest::head(&url));
+    let req = transport.add_headers(TransferRequest::head(&url)).await?;
     let result = transport.engine.execute(req).await?;
     Ok(result.status < 400)
 }
 
 pub(super) async fn get_narinfo(transport: &HttpTransport, store_hash: &str) -> Result<String> {
     let url = transport.narinfo_url(store_hash);
-    let req = transport.add_headers(TransferRequest::get(&url));
+    let req = transport.add_headers(TransferRequest::get(&url)).await?;
     let result = transport
         .engine
         .execute(req)
@@ -92,7 +92,7 @@ pub(super) async fn put_narinfo(
         None,
         None,
     );
-    let req = transport.add_headers(req);
+    let req = transport.add_headers(req).await?;
     transport
         .engine
         .execute(req)
@@ -103,7 +103,9 @@ pub(super) async fn put_narinfo(
 
 pub(super) async fn get_nar(transport: &HttpTransport, url: &str) -> Result<Vec<u8>> {
     let full_url = transport.nar_url(url);
-    let req = transport.add_headers(TransferRequest::get(&full_url));
+    let req = transport
+        .add_headers(TransferRequest::get(&full_url))
+        .await?;
     let result = transport
         .engine
         .execute(req)
@@ -127,7 +129,7 @@ pub(super) async fn put_nar(transport: &HttpTransport, filename: &str, data: &[u
         None,
         None,
     );
-    let req = transport.add_headers(req);
+    let req = transport.add_headers(req).await?;
     transport
         .engine
         .execute(req)
@@ -161,7 +163,7 @@ pub(super) async fn put_cache_info(transport: &HttpTransport, content: &str) -> 
         None,
         None,
     );
-    let req = transport.add_headers(req);
+    let req = transport.add_headers(req).await?;
     let result = transport
         .engine
         .execute(req)
@@ -194,7 +196,7 @@ pub(super) async fn put_static_file(
         content_disposition,
         sha256,
     );
-    let req = transport.add_headers(req);
+    let req = transport.add_headers(req).await?;
     let result = transport
         .engine
         .execute(req)

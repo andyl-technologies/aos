@@ -12,7 +12,8 @@
     else "NOPASSWD";
   # Privileged lookup follows system profiles, never the user's PAM PATH.
   securePath =
-    config.system.build.systemPath or (lib.concatStringsSep ":" [
+    config.system.build.systemPath
+    or (lib.concatStringsSep ":" [
       "/run/wrappers/bin"
       "/var/lib/profiles/system-packages/current/bin"
       "/var/lib/profiles/system-packages/current/sbin"

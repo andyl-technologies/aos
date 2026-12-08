@@ -1,14 +1,43 @@
 # Hosted AOS Hub backup and recovery runbook
 
-This runbook covers the Cloudflare Worker deployments at
-`aos.staging.andyl.org` and `aos.andyl.org`. Back up the environments
-independently when taking backups, and never place either environment's secrets
-in the repository. A full backup is required before changing a stateful production
-environment. Staging deployments do not require a full backup; the complete
-recovery procedure below is optional for staging. Database resets and destructive
-rebuilds still require explicit approval.
+This runbook covers backup and recovery for hosted AOS Hub deployments across
+all three deployment modes (**Workers-Only**, **Native + Cloudflare Workers
+Hybrid**, and **Native-Only**), with primary procedures for the Cloudflare
+Worker deployments at `aos.staging.andyl.org` and `aos.andyl.org`. Back up the
+environments independently when taking backups, and never place either
+environment's secrets in the repository. A full backup is required before
+changing a stateful production environment. Staging deployments do not require
+a full backup; the complete recovery procedure below is optional for staging.
+Database resets and destructive rebuilds still require explicit approval.
 
-## What is actually sharded
+All three deployment modes share the relational schema identity
+`aos-hub/canonical-serving/27` (`27` ordered migrations in
+`crates/hub/aos-hub-db/src/db/mod.rs`). Verify the active schema identity
+matches the target binary before restoring state.
+
+## Native-Only and Hybrid database backup and restore
+
+For **Native-Only** or **Native + Workers Hybrid** deployments, the relational
+system of record lives in the Native Hub's SQLite or PostgreSQL database rather
+than a Cloudflare Durable Object:
+
+- **PostgreSQL (`--database-url-file`)**: take a logical snapshot with
+  `pg_dump --format=custom --file=hub-$(date -u +%Y%m%dT%H%M%SZ).dump "$DATABASE_URL"`
+  (or managed cloud PostgreSQL automated PITR snapshots) together with
+  `secret.key` / `HUB_SEAL_KEY`, `HUB_JWT_SECRET`, and an object-storage
+  inventory. Restore into an empty database with `pg_restore --clean --if-exists --dbname="$DATABASE_URL" hub-*.dump`,
+  start the matching `aos-hub` binary, and verify with `curl -fsS .../health`
+  and `aos hub doctor`.
+- **SQLite (`hub.db`)**: stop `aos-hub.service` (or use SQLite's online backup
+  API so WAL state is captured consistently) and archive `hub.db`, any
+  `-wal`/`-shm` files, `secret.key`, and local/S3 storage inventory together.
+  Never copy a live `hub.db` without its WAL state.
+- **Hybrid edge state**: in Hybrid mode, the Cloudflare Worker's KV sessions
+  and edge caches are disposable and warm from the Native origin after recovery;
+  R2 surface objects still require independent object backup or replay from
+  retained closed release bundles.
+
+## What is actually sharded (Workers-Only)
 
 The current Worker does not shard relational ownership across many databases.
 One named `HubDb` Durable Object (`HUB_DATABASE_INSTANCE`) contains the complete

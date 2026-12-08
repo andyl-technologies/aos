@@ -237,7 +237,9 @@ def exercise(hub, require_assets, serve_only=False):
     }, "placement")
     hub.check(True, "organization, registry, shared storage grant and placement created through reviewed APIs")
 
-    for path in ["/-/instance", "/-/org/workflow-test", "/workflow-test/main/-/settings",
+    for path in ["/-/instance", "/-/org/workflow-test", "/-/org/workflow-test/setup",
+                 "/-/caches", "/-/caches/shared", "/-/caches/shared/tokens",
+                 "/workflow-test/main/-/settings",
                  "/workflow-test/main/-/settings/delivery", "/workflow-test/main/-/settings/placements",
                  "/-/org/workflow-test/caches/builds"]:
         status, body, _ = hub.request(path)
@@ -245,6 +247,25 @@ def exercise(hub, require_assets, serve_only=False):
 
     if serve_only:
         return
+
+    status, account_html, _ = hub.request("/-/account")
+    hub.check(
+        status == 200 and b"/-/settings/tokens" not in account_html,
+        "account page renders without broken settings/tokens links",
+    )
+    status, _, _ = hub.request("/-/reauth")
+    hub.check(status == 200, "reauth confirmation page is reachable")
+
+    memberships_rpc = hub.rpc("IdentityService", "ListMemberships", {"scope": scope})
+    hub.check(isinstance(memberships_rpc, dict), "IdentityService/ListMemberships responds over Connect-JSON")
+    memberships_cli = hub.cli("org member list", "--scope", scope)
+    hub.check(isinstance(memberships_cli, dict), "aos hub org member list reads scope memberships")
+
+    doctor_report = hub.cli("doctor")
+    hub.check(
+        doctor_report.get("healthy") is True and len(doctor_report.get("checks", [])) >= 2,
+        "aos hub doctor reports healthy checks against native Hub",
+    )
 
     intent = {
         "surface": surface, "ownerScopeKey": scope, "placementName": "primary",
@@ -269,6 +290,15 @@ def exercise(hub, require_assets, serve_only=False):
     rejected = hub.cli("delivery apply", "--plan-id", plan["plan_id"], "--confirm-hash", "wrong-hash",
                        "--idempotency-key", "unreviewed-apply", "--yes", succeeds=False)
     hub.check("confirmation" in rejected.lower(), "setup rejects an incorrect review confirmation")
+    bad_confirm = hub.rpc("DeliveryService", "ApplyDeliveryDestination", {
+        "planId": plan["plan_id"], "confirmationHash": "wrong-hash",
+        "idempotencyKey": "unreviewed-apply-detail",
+    }, expected=400)
+    bad_details = bad_confirm.get("details") or []
+    hub.check(
+        any(item.get("type") == "aos.hub.v1.ErrorDetail" for item in bad_details),
+        "Connect-JSON rejection includes structured aos.hub.v1.ErrorDetail",
+    )
     apply = ("delivery apply", "--plan-id", plan["plan_id"], "--confirm-hash", plan["confirmation_hash"],
              "--idempotency-key", "setup-apply", "--yes")
     workflow = hub.cli(*apply)["workflow"]
@@ -366,6 +396,60 @@ def exercise(hub, require_assets, serve_only=False):
     shown = local_cli("profile show")
     hub.check(shown["profile"]["origin"] == hub.url,
               "profile show reports the active Hub profile")
+    local_logout = local_cli("logout", "--local", "--hub", "http://127.0.0.1:9")
+    hub.check(local_logout.get("revoked") is False,
+              "logout --local removes an unreachable profile without remote revocation")
+    remaining_profiles = local_cli("profile list").get("profiles", [])
+    hub.check(len(remaining_profiles) == 1 and remaining_profiles[0]["origin"] == hub.url,
+              "logout --local preserves other stored Hub profiles")
+
+    # Zero-config `serve --dev --seed` must start without HUB_* env vars,
+    # respond on /healthz and Connect-JSON, and exit cleanly on SIGTERM.
+    dev_root = hub.root / "dev-smoke"
+    dev_env = {k: v for k, v in os.environ.items() if not k.startswith("HUB_")}
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        dev_port = listener.getsockname()[1]
+    dev_url = f"http://127.0.0.1:{dev_port}"
+    dev_log = (hub.root / "dev-serve.log").open("ab")
+    dev_proc = subprocess.Popen(
+        [hub.binary, "--root", str(dev_root), "serve", "--dev", "--seed",
+         "--listen", f"127.0.0.1:{dev_port}", "--reindex-interval", "0"],
+        stdout=dev_log, stderr=subprocess.STDOUT, env=dev_env,
+    )
+    try:
+        deadline = time.monotonic() + 60
+        dev_ready = False
+        while time.monotonic() < deadline:
+            if dev_proc.poll() is not None:
+                dev_log.flush()
+                detail = (hub.root / "dev-serve.log").read_text(errors="replace")[-2000:]
+                raise RuntimeError(f"dev Hub exited early (code {dev_proc.returncode}): {detail}")
+            try:
+                req = urllib.request.Request(dev_url + "/healthz")
+                with hub.http.open(req, timeout=5) as resp:
+                    if resp.status == 200:
+                        dev_ready = True
+                        break
+            except (urllib.error.URLError, TimeoutError, ConnectionError):
+                pass
+            time.sleep(0.1)
+        hub.check(dev_ready, "zero-config serve --dev --seed starts healthy without HUB_* env vars")
+        rpc_req = urllib.request.Request(
+            dev_url + "/aos.hub.v1.RegistryService/ListRegistries",
+            data=b"{}",
+            headers={"Content-Type": "application/json", "connect-protocol-version": "1"},
+        )
+        with hub.http.open(rpc_req, timeout=15) as resp:
+            hub.check(resp.status == 200, "zero-config dev Hub serves Connect-JSON RegistryService/ListRegistries")
+        dev_proc.terminate()
+        exit_code = dev_proc.wait(timeout=15)
+        hub.check(exit_code == 0, "native Hub exits cleanly on SIGTERM")
+    finally:
+        if dev_proc.poll() is None:
+            dev_proc.kill()
+            dev_proc.wait(timeout=5)
+        dev_log.close()
 
 
 def main():

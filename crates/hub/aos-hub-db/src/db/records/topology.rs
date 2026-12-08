@@ -308,6 +308,8 @@ pub struct SurfacePlacementBlockers {
     pub publication: bool,
     /// Active registry-publication progress exists for the placement.
     pub active_publication: bool,
+    /// Non-terminal direct-upload sessions reference the placement.
+    pub active_direct_upload: bool,
     /// Object-deletion jobs refer to the placement.
     pub deletion_job: bool,
     /// A topology operation refers to the placement.
@@ -421,6 +423,8 @@ pub struct PlacementScanPresence {
     pub observed_size: Option<i64>,
     /// Backend-issued strong entity tag, when available.
     pub etag: Option<String>,
+    /// Provider upload incarnation of the observed physical bytes.
+    pub provider_version: Option<String>,
 }
 
 /// Earlier byte-verified evidence eligible for strong-version scan reuse.
@@ -436,6 +440,8 @@ pub struct ReusablePlacementEvidence {
     pub observed_size: Option<i64>,
     /// Provider-issued strong version identifier.
     pub etag: Option<String>,
+    /// Upload incarnation of the previously byte-verified physical object.
+    pub provider_version: Option<String>,
 }
 
 /// Operator-confirmed equivalence between two exact surface placements.
@@ -734,6 +740,8 @@ pub struct TopologyPlanRecord {
     pub actor_kind: String,
     /// Actor database id, when applicable.
     pub actor_id: Option<i64>,
+    /// Original immutable principal UUID; absent only for legacy/internal plans.
+    pub actor_incarnation: Option<String>,
     /// Human-readable actor label.
     pub actor_label: String,
     /// Authorization scope.
@@ -773,6 +781,8 @@ pub struct NewTopologyPlan {
     pub actor_kind: String,
     /// Actor database id, when applicable.
     pub actor_id: Option<i64>,
+    /// Original immutable principal UUID; absent only for legacy/internal plans.
+    pub actor_incarnation: Option<String>,
     /// Human-readable actor label.
     pub actor_label: String,
     /// Authorization scope.
@@ -1037,6 +1047,7 @@ impl SurfacePlacementBlockers {
             || self.object_presence
             || self.publication
             || self.active_publication
+            || self.active_direct_upload
             || self.deletion_job
             || self.topology_operation
     }

@@ -27,7 +27,12 @@
       packages = [pkgs.aos-host-policy pkgs.systemd pkgs.aos-storage-provisioning-provider];
       scope = ["test" "baked-storage"];
       operatorModules = configuration;
-    }).config.aos.provisioning.storage.partitions;
+    })
+    .config
+    .aos
+    .provisioning
+    .storage
+    .partitions;
   production = evaluate [];
   baked = evaluate (sources "kernel" "baked");
   operator = evaluate ((sources "kernel" "baked")
@@ -60,7 +65,9 @@
       (buildDisk {
         system = {};
         varSizeMiB = 2048;
-      }).phases).script;
+      })
+      .phases)
+    .script;
   contains = text: needle: builtins.length (lib.splitString needle text) > 1;
 in {
   productionDefaultsUnchanged = production.swap.sizeMin == "2G" && production.swap.sizeMax == "2G" && production.var.sizeMin == "4G" && production.var.sizeMax == null && production.var.grow;

@@ -96,7 +96,10 @@ pub(super) async fn try_mount(
     Ok(MountOutcome::Unavailable)
 }
 
-pub(super) fn validate_remote_blob_head(response: &reqwest::Response, descriptor: &Descriptor) -> Result<()> {
+pub(in crate::registry) fn validate_remote_blob_head(
+    response: &reqwest::Response,
+    descriptor: &Descriptor,
+) -> Result<()> {
     if let Some(length) = response.headers().get(CONTENT_LENGTH) {
         let length = length
             .to_str()
@@ -206,8 +209,14 @@ pub(super) async fn query_upload(
     Ok(Some((next, offset)))
 }
 
-pub(super) async fn put_manifest(
+/// Publishes exact manifest bytes or reuses an identical immutable legacy document.
+///
+/// # Errors
+/// Refuses failed presence checks, publication authority, transport, response
+/// status, or returned digest validation. An unknown PUT is never replayed.
+pub(in crate::registry) async fn put_manifest(
     client: &RegistryClient,
+    #[cfg(unix)] direct: Option<&crate::registry::direct::DirectOciAuthority>,
     reference: &RegistryReference,
     manifest_reference: &str,
     media_type: MediaType,
@@ -222,15 +231,42 @@ pub(super) async fn put_manifest(
     let commit = CancellationToken::new();
     let cancellation = cancellation.unwrap_or(&commit);
     let expected_digest = Sha256Digest::digest(&bytes);
-    let response = client
-        .send(
-            Method::PUT,
-            url,
+    let bytes = Bytes::from(bytes);
+    #[cfg(unix)]
+    let legacy = direct.is_none();
+    #[cfg(not(unix))]
+    let legacy = true;
+    if legacy
+        && manifest_reference == expected_digest.to_string()
+        && manifest::already_present(
+            client,
+            url.clone(),
             scope,
-            &headers,
-            Some(Bytes::from(bytes)),
+            media_type,
+            expected_digest,
+            bytes.len(),
             cancellation,
         )
+        .await?
+    {
+        return Ok(());
+    }
+
+    #[cfg(unix)]
+    let response = if let Some(direct) = direct {
+        // Hybrid receives this bounded document at the Worker only. Its
+        // storage-local parser sends a signed compact projection to Native.
+        direct
+            .put_manifest(client, url, &headers, bytes, cancellation)
+            .await?
+    } else {
+        client
+            .send(Method::PUT, url, scope, &headers, Some(bytes), cancellation)
+            .await?
+    };
+    #[cfg(not(unix))]
+    let response = client
+        .send(Method::PUT, url, scope, &headers, Some(bytes), cancellation)
         .await?;
     check_response(
         &response,

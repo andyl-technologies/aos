@@ -47,8 +47,12 @@ use serde::de::DeserializeOwned;
 use serde::Serialize;
 use unicode_normalization::UnicodeNormalization as _;
 
-use crate::service::{ReadAuthorization, RegistryServeOutcome, RpcError, RpcService};
-use crate::web::browse::{self, Rendered};
+use crate::service::ReadAuthorization;
+use crate::service::RegistryServeOutcome;
+use crate::service::RpcError;
+use crate::service::RpcService;
+use crate::web::browse;
+use crate::web::browse::Rendered;
 use crate::web::host_delivery::HostRoutes;
 
 /// The reserved human-namespace marker segment (`/{slug}/-/…`).
@@ -174,11 +178,55 @@ fn text_plain_response(body: String) -> Response {
 }
 
 /// Render an [`RpcError`] as the Connect-JSON error envelope plus HTTP status.
+///
+/// When structured reason or retry metadata is available, attaches a standard
+/// Connect `details` entry (`type: "aos.hub.v1.ErrorDetail"`, unpadded base64
+/// protobuf `value`, and ProtoJSON `debug`) and emits `Retry-After` on `429`
+/// (`resource_exhausted`) and `503` (`unavailable`).
 fn error_response(err: &RpcError) -> Response {
+    use base64::Engine as _;
+
     let status =
         StatusCode::from_u16(err.http_status()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
-    let body = Json(serde_json::json!({ "code": err.code(), "message": err.message() }));
-    (status, body).into_response()
+    let mut payload = serde_json::Map::new();
+    payload.insert(
+        "code".to_string(),
+        serde_json::Value::String(err.code().to_string()),
+    );
+    payload.insert(
+        "message".to_string(),
+        serde_json::Value::String(err.message().to_string()),
+    );
+    if let Some(detail) = err.wire_detail() {
+        let encoded = base64::engine::general_purpose::STANDARD_NO_PAD
+            .encode(aos_hub_api::encode_error_detail(&detail));
+        let mut entry = serde_json::Map::new();
+        entry.insert(
+            "type".to_string(),
+            serde_json::Value::String("aos.hub.v1.ErrorDetail".to_string()),
+        );
+        entry.insert("value".to_string(), serde_json::Value::String(encoded));
+        if let Ok(debug) = serde_json::to_value(&detail) {
+            entry.insert("debug".to_string(), debug);
+        }
+        payload.insert(
+            "details".to_string(),
+            serde_json::Value::Array(vec![serde_json::Value::Object(entry)]),
+        );
+    }
+
+    let mut response = (status, Json(serde_json::Value::Object(payload))).into_response();
+    if matches!(
+        status,
+        StatusCode::TOO_MANY_REQUESTS | StatusCode::SERVICE_UNAVAILABLE
+    ) {
+        if let Some(retry_after_secs) = err.retry_after_secs() {
+            if let Ok(value) = HeaderValue::from_str(&retry_after_secs.max(1).to_string()) {
+                response.headers_mut().insert(header::RETRY_AFTER, value);
+            }
+        }
+    }
+    response
 }
 
 /// Pull the raw `Authorization` header value, if present and ASCII.
@@ -250,8 +298,8 @@ async fn unary<Req, Resp, F, Fut>(
     call: F,
 ) -> Response
 where
-    Req: DeserializeOwned,
-    Resp: Serialize,
+    Req: DeserializeOwned + 'static,
+    Resp: Serialize + 'static,
     F: FnOnce(Arc<RpcService>, Option<String>, Req) -> Fut,
     Fut: std::future::Future<Output = Result<Resp, RpcError>>,
 {
@@ -263,16 +311,24 @@ where
         Ok(req) => req,
         Err(err) => return error_response(&err),
     };
+    let evidence = aos_hub_db::application_body_observation::rpc::request::<Req, Resp>(&req, &body);
     match call(svc, auth, req).await {
-        Ok(resp) => (
-            [
-                (header::CACHE_CONTROL, "no-store"),
-                (header::PRAGMA, "no-cache"),
-                (header::REFERRER_POLICY, "no-referrer"),
-            ],
-            Json(resp),
-        )
-            .into_response(),
+        Ok(resp) => {
+            let evidence = aos_hub_db::application_body_observation::rpc::reply(evidence, &resp);
+            let mut response = (
+                [
+                    (header::CACHE_CONTROL, "no-store"),
+                    (header::PRAGMA, "no-cache"),
+                    (header::REFERRER_POLICY, "no-referrer"),
+                ],
+                Json(resp),
+            )
+                .into_response();
+            if let Some(evidence) = evidence {
+                response.extensions_mut().insert(evidence);
+            }
+            response
+        }
         Err(err) => error_response(&err),
     }
 }
@@ -709,6 +765,8 @@ pub struct ResolvedRoute {
     pub surface_path: String,
     /// Capability selected from the surface kind and path.
     pub audience: DeliveryAudience,
+    /// Whether the request carried a verified ingress attestation.
+    pub attested: bool,
 }
 
 /// Verifies a configured ingress assertion and replaces any existing evidence.
@@ -861,9 +919,11 @@ fn canonical_endpoint_host(host: &str) -> Result<aos_hub_db::db::InboundEndpoint
 }
 
 /// Extracts and canonicalizes the host from an already authenticated authority.
-pub(crate) fn attested_authority_host(
-    authority: &str,
-) -> Result<aos_hub_db::db::InboundEndpointHost, ()> {
+///
+/// # Errors
+///
+/// Returns an error for malformed, noncanonical, or userinfo-bearing authorities.
+pub fn attested_authority_host(authority: &str) -> Result<aos_hub_db::db::InboundEndpointHost, ()> {
     let authority = authority
         .parse::<axum::http::uri::Authority>()
         .map_err(|_| ())?;
@@ -952,6 +1012,62 @@ fn strip_route_base_path<'a>(base_path: &str, request_path: &'a str) -> Option<&
         Some(rest) if rest.starts_with('/') => Some(&rest[1..]),
         _ => None,
     }
+}
+
+/// Checks an authenticated hybrid authority against the configured control origin.
+///
+/// Native's listener Host may name its private origin. Only the authenticated
+/// public authority is compared using the same canonical control URL rules as
+/// delivery routing.
+///
+/// # Errors
+///
+/// Returns an error when either origin is malformed or noncanonical.
+pub fn hybrid_control_authority_matches(external_url: &str, authority: &str) -> Result<bool, ()> {
+    let expected = configured_control_authority(external_url)?;
+    let actual = configured_control_authority(&format!("https://{authority}"))?;
+    Ok(actual == expected)
+}
+
+/// Resolves the exact OCI path for pre-body hybrid ingress classification.
+///
+/// Callers supply an already authenticated public authority. This applies the
+/// same canonical path and most-specific route selection as delivery dispatch;
+/// it does not authorize a repository operation or replace the later router.
+///
+/// # Errors
+///
+/// Returns an error for invalid authority/path, a database failure, or an
+/// OCI-shaped route that does not admit OCI or has an invalid Distribution path.
+pub async fn resolve_hybrid_oci_path(
+    db: &aos_hub_db::db::Database,
+    authority: &str,
+    path: &str,
+) -> Result<Option<crate::oci::OciRequest>, ()> {
+    let authority = authority
+        .parse::<axum::http::uri::Authority>()
+        .map_err(|_| ())?;
+    let host = attested_authority_host(authority.as_str())?;
+    let port = authority.port_u16().unwrap_or(443);
+    let path = canonical_request_path(path)?;
+    let routes = db
+        .inbound_routes(&host, port, "https", "layer7")
+        .await
+        .map_err(|_| ())?;
+    let Some((route, relative)) = routes.iter().find_map(|route| {
+        strip_route_base_path(&route.base_path, &path).map(|relative| (route, relative))
+    }) else {
+        return Ok(None);
+    };
+    if relative != "v2" && !relative.starts_with("v2/") {
+        return Ok(None);
+    }
+    if !route.serves_oci {
+        return Err(());
+    }
+    crate::oci::parse_oci_path(relative)
+        .map(Some)
+        .map_err(|_| ())
 }
 
 fn delivery_audience(surface: aos_hub_db::db::SurfaceTarget, path: &str) -> DeliveryAudience {
@@ -1166,7 +1282,7 @@ async fn require_route_access(
         "public" => Ok(()),
         "hub_auth" => {
             if let Some(value) = authorization.as_deref() {
-                svc.require_claims(Some(value)).map(|_| ())
+                svc.require_live_claims(Some(value)).await.map(|_| ())
             } else {
                 let secret = session_secret.ok_or_else(|| {
                     RpcError::Unauthenticated("authentication is required".into())
@@ -1272,12 +1388,16 @@ pub async fn rewrite_for_route(
         Err(()) => return Err(StatusCode::SERVICE_UNAVAILABLE.into_response()),
     };
     let is_control_authority = control_authority == (host.clone(), port, scheme.clone());
-    let Ok(routes) = svc
+    let routes = match svc
         .db
         .inbound_routes(&host, port, &scheme, &ingress_kind)
         .await
-    else {
-        return Err(StatusCode::SERVICE_UNAVAILABLE.into_response());
+    {
+        Ok(routes) => routes,
+        Err(error) => {
+            tracing::warn!(error = %format!("{error:#}"), "loading inbound delivery routes failed");
+            return Err(StatusCode::SERVICE_UNAVAILABLE.into_response());
+        }
     };
     let host_is_delivery = if routes.is_empty() {
         match svc.db.endpoint_host_exists(&host).await {
@@ -1519,6 +1639,7 @@ pub async fn rewrite_for_route(
         .extensions()
         .get::<crate::delivery_attestation::VerifiedIngressAssertion>()
         .cloned();
+    let attested = attestation.is_some();
     // Browser reads apply the registry visibility matrix in `browse_dispatch`:
     // hidden registries deliberately look absent instead of issuing an
     // authentication challenge. Keep transport-attested route boundaries here,
@@ -1543,6 +1664,7 @@ pub async fn rewrite_for_route(
         route: route.clone(),
         surface_path: surface_path.to_owned(),
         audience,
+        attested,
     });
     let mut rewritten = "/_aos-internal/delivery".to_owned();
     if let Some(query) = request.uri().query() {
@@ -1613,13 +1735,16 @@ async fn serve_resolved_delivery(
             .into_response();
     }
 
+    let route_allows_shared_cache =
+        resolved.route.access_policy_kind == "public" && !resolved.attested;
+
     if resolved.audience == DeliveryAudience::Web {
         let browse_path = resolved
             .surface_path
             .strip_prefix("-/")
             .or_else(|| (resolved.surface_path == "-").then_some(""))
             .unwrap_or(&resolved.surface_path);
-        return browse_dispatch(
+        let response = browse_dispatch(
             svc,
             headers,
             resolved.route.target_slug,
@@ -1628,6 +1753,11 @@ async fn serve_resolved_delivery(
             None,
         )
         .await;
+        return if route_allows_shared_cache {
+            response
+        } else {
+            private_control_response(response)
+        };
     }
     match resolved.route.surface {
         aos_hub_db::db::SurfaceTarget::Registry(registry_id) => {
@@ -1663,11 +1793,12 @@ async fn serve_resolved_delivery(
                 now,
             };
             match svc
-                .registry_serve(
+                .registry_serve_with_cache_policy(
                     authorization,
                     &registry,
                     &resolved.surface_path,
                     image_request,
+                    route_allows_shared_cache,
                 )
                 .await
             {
@@ -1683,13 +1814,14 @@ async fn serve_resolved_delivery(
                 Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
             };
             match svc
-                .cache_serve(
+                .cache_serve_with_cache_policy(
                     authorization,
                     &cache,
                     &resolved.surface_path,
                     headers
                         .get(header::RANGE)
                         .and_then(|value| value.to_str().ok()),
+                    route_allows_shared_cache,
                 )
                 .await
             {
@@ -1854,6 +1986,8 @@ async fn dispatch_route(
     if request.extensions().get::<VerifiedTransport>().is_none() {
         request.extensions_mut().insert(default_transport);
     }
+    // Hybrid handlers issue signed delivery grants for bulk reads; their
+    // surface provider rejects origin-side object streaming.
     match rewrite_for_route(&svc, request).await {
         Ok(request) => next.run(request).await,
         Err(response) => response,
@@ -1933,6 +2067,18 @@ pub fn rpc_router(service: Arc<RpcService>) -> Router {
 #[must_use]
 pub fn rpc_browse_router(service: Arc<RpcService>) -> Router {
     build(service, true)
+}
+
+// Deployment adapters intercept these metadata controls with the independently
+// configured signed transport. The bare shared router has no physical authority
+// dependencies and never admits provider work or bulk request bytes.
+async fn protected_direct_upload_required(headers: HeaderMap) -> Response {
+    if let Err(response) = validate_connect_headers(&headers) {
+        return response;
+    }
+    error_response(&RpcError::Unavailable(
+        "direct upload protected transport is unavailable".into(),
+    ))
 }
 
 /// Builds the shared router with optional browse and token-exchange surfaces.
@@ -2113,6 +2259,35 @@ fn build(service: Arc<RpcService>, mount_browse: bool) -> Router {
         "/aos.hub.v1.SigningKeyService/SetSigningKeyUsage",
         apply_set_signing_key_usage
     );
+    // DirectUploadService uses the deployment's protected metadata dispatch.
+    r = r.route(
+        "/aos.hub.v1.DirectUploadService/GetCapabilities",
+        post(protected_direct_upload_required),
+    );
+    r = r.route(
+        "/aos.hub.v1.DirectUploadService/BeginBatch",
+        post(protected_direct_upload_required),
+    );
+    r = r.route(
+        "/aos.hub.v1.DirectUploadService/StatusBatch",
+        post(protected_direct_upload_required),
+    );
+    r = r.route(
+        "/aos.hub.v1.DirectUploadService/GrantPartsBatch",
+        post(protected_direct_upload_required),
+    );
+    r = r.route(
+        "/aos.hub.v1.DirectUploadService/ReportPartsBatch",
+        post(protected_direct_upload_required),
+    );
+    r = r.route(
+        "/aos.hub.v1.DirectUploadService/CompleteBatch",
+        post(protected_direct_upload_required),
+    );
+    r = r.route(
+        "/aos.hub.v1.DirectUploadService/Abort",
+        post(protected_direct_upload_required),
+    );
     // RegistryMirrorService — registry-owned upstream synchronization.
     r = rpc_route!(
         r,
@@ -2171,6 +2346,22 @@ fn build(service: Arc<RpcService>, mount_browse: bool) -> Router {
         r,
         "/aos.hub.v1.ProjectService/DeleteProject",
         apply_delete_project
+    );
+    // Permanent physical authority decisions remain instance-root only.
+    r = rpc_route!(
+        r,
+        "/aos.hub.v1.StorageAuthorityService/PlanStorageAuthorityDecision",
+        plan_storage_authority_decision
+    );
+    r = rpc_route!(
+        r,
+        "/aos.hub.v1.StorageAuthorityService/StorageAuthorityDecision",
+        apply_storage_authority_decision
+    );
+    r = rpc_route!(
+        r,
+        "/aos.hub.v1.StorageAuthorityService/GetAuthority",
+        get_storage_authority
     );
     // BindingService — final topology identity/spec lifecycle.
     r = rpc_route!(
@@ -3375,6 +3566,11 @@ fn build(service: Arc<RpcService>, mount_browse: bool) -> Router {
     );
     r = rpc_route!(
         r,
+        "/aos.hub.v1.IdentityService/ListMemberships",
+        list_memberships
+    );
+    r = rpc_route!(
+        r,
         "/aos.hub.v1.IdentityService/GetMembership",
         get_membership
     );
@@ -3656,16 +3852,74 @@ fn build(service: Arc<RpcService>, mount_browse: bool) -> Router {
         put(
             |State(state): State<SharedState>,
              Path((publication_id, object_id)): Path<(String, i64)>,
+             hybrid_origin: Option<
+                axum::extract::Extension<aos_hub_db::hybrid_ingress::HybridOriginRequest>,
+            >,
              headers: HeaderMap,
              request: Request| {
                 let svc = from_state(state);
                 send_bridge(async move {
+                    let body = request.into_body();
+                    if let Some(phase) = headers
+                        .get(aos_hub_db::hybrid_ingress::HYBRID_UPLOAD_PHASE_HEADER)
+                        .and_then(|value| value.to_str().ok())
+                    {
+                        if hybrid_origin.is_none() {
+                            return StatusCode::FORBIDDEN.into_response();
+                        }
+                        let body = match axum::body::to_bytes(body, 64 * 1024).await {
+                            Ok(body) => body,
+                            Err(_) => return StatusCode::PAYLOAD_TOO_LARGE.into_response(),
+                        };
+                        return match phase {
+                            "admit" => {
+                                if !body.is_empty() {
+                                    return StatusCode::BAD_REQUEST.into_response();
+                                }
+                                match svc
+                                    .admit_hybrid_registry_publication_object(
+                                        auth_header(&headers).as_deref(),
+                                        &publication_id,
+                                        object_id,
+                                    )
+                                    .await
+                                {
+                                    Ok(admission) => Json(admission).into_response(),
+                                    Err(error) => error_response(&error),
+                                }
+                            }
+                            "complete" => {
+                                let request = serde_json::from_slice::<
+                                    aos_hub_db::hybrid_ingress::HybridPublicationUploadCompletionRequest,
+                                >(&body);
+                                match request {
+                                    Ok(request) => match svc
+                                        .complete_hybrid_registry_publication_object(
+                                            auth_header(&headers).as_deref(),
+                                            &publication_id,
+                                            object_id,
+                                            request,
+                                        )
+                                        .await
+                                    {
+                                        Ok(()) => StatusCode::CREATED.into_response(),
+                                        Err(error) => error_response(&error),
+                                    },
+                                    Err(_) => StatusCode::BAD_REQUEST.into_response(),
+                                }
+                            }
+                            _ => StatusCode::BAD_REQUEST.into_response(),
+                        };
+                    }
+                    if hybrid_origin.is_some() {
+                        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+                    }
                     match svc
                         .upload_registry_publication_object(
                             auth_header(&headers).as_deref(),
                             &publication_id,
                             object_id,
-                            request.into_body(),
+                            body,
                         )
                         .await
                     {
@@ -3681,10 +3935,88 @@ fn build(service: Arc<RpcService>, mount_browse: bool) -> Router {
         put(
             |State(state): State<SharedState>,
              Path((upload_id, part_number)): Path<(String, u32)>,
+             hybrid_origin: Option<
+                axum::extract::Extension<aos_hub_db::hybrid_ingress::HybridOriginRequest>,
+            >,
              headers: HeaderMap,
-             body: Bytes| {
+             request: Request| {
                 let svc = from_state(state);
                 send_bridge(async move {
+                    if let Some(phase) = headers
+                        .get(aos_hub_db::hybrid_ingress::HYBRID_UPLOAD_PHASE_HEADER)
+                        .and_then(|value| value.to_str().ok())
+                    {
+                        if hybrid_origin.is_none() {
+                            return StatusCode::FORBIDDEN.into_response();
+                        }
+                        let body = match axum::body::to_bytes(request.into_body(), 256 * 1024).await
+                        {
+                            Ok(body) => body,
+                            Err(_) => return StatusCode::PAYLOAD_TOO_LARGE.into_response(),
+                        };
+                        return match phase {
+                            "preflight" if body.is_empty() => match svc
+                                .preflight_hybrid_registry_publication_part(
+                                    auth_header(&headers).as_deref(),
+                                    &upload_id,
+                                    part_number,
+                                )
+                                .await
+                            {
+                                Ok(preflight) => Json(preflight).into_response(),
+                                Err(error) => error_response(&error),
+                            },
+                            "admit" => match serde_json::from_slice::<
+                                aos_hub_db::hybrid_ingress::HybridPublicationPartAdmissionRequest,
+                            >(&body)
+                            {
+                                Ok(admission) => match svc
+                                    .admit_hybrid_registry_publication_part(
+                                        auth_header(&headers).as_deref(),
+                                        &upload_id,
+                                        part_number,
+                                        admission,
+                                    )
+                                    .await
+                                {
+                                    Ok(admitted) => Json(admitted).into_response(),
+                                    Err(error) => error_response(&error),
+                                },
+                                Err(_) => StatusCode::BAD_REQUEST.into_response(),
+                            },
+                            "complete" => match serde_json::from_slice::<
+                                aos_hub_db::hybrid_ingress::HybridPublicationPartCompletionRequest,
+                            >(&body)
+                            {
+                                Ok(completion) => match svc
+                                    .complete_hybrid_registry_publication_part(
+                                        auth_header(&headers).as_deref(),
+                                        &upload_id,
+                                        part_number,
+                                        completion,
+                                    )
+                                    .await
+                                {
+                                    Ok(part) => Json(part).into_response(),
+                                    Err(error) => error_response(&error),
+                                },
+                                Err(_) => StatusCode::BAD_REQUEST.into_response(),
+                            },
+                            _ => StatusCode::BAD_REQUEST.into_response(),
+                        };
+                    }
+                    if hybrid_origin.is_some() {
+                        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+                    }
+                    let body = match axum::body::to_bytes(
+                        request.into_body(),
+                        CONNECT_REQUEST_BODY_LIMIT_BYTES,
+                    )
+                    .await
+                    {
+                        Ok(body) => body,
+                        Err(_) => return StatusCode::PAYLOAD_TOO_LARGE.into_response(),
+                    };
                     match svc
                         .upload_registry_publication_multipart_part(
                             auth_header(&headers).as_deref(),
@@ -3931,10 +4263,86 @@ fn build(service: Arc<RpcService>, mount_browse: bool) -> Router {
         put(
             |State(state): State<SharedState>,
              Path((cache_id, ticket_id, encoded_path)): Path<(String, String, String)>,
+             hybrid_origin: Option<
+                axum::extract::Extension<aos_hub_db::hybrid_ingress::HybridOriginRequest>,
+            >,
              headers: HeaderMap,
              body: Bytes| {
                 let svc = from_state(state);
                 send_bridge(async move {
+                    if let Some(phase) = headers
+                        .get(aos_hub_db::hybrid_ingress::HYBRID_UPLOAD_PHASE_HEADER)
+                        .and_then(|value| value.to_str().ok())
+                    {
+                        if hybrid_origin.is_none() {
+                            return StatusCode::FORBIDDEN.into_response();
+                        }
+                        return match phase {
+                            "preflight" => {
+                                if !body.is_empty() {
+                                    return StatusCode::BAD_REQUEST.into_response();
+                                }
+                                match svc
+                                    .preflight_hybrid_cache_upload(
+                                        auth_header(&headers).as_deref(),
+                                        &cache_id,
+                                        &ticket_id,
+                                        &encoded_path,
+                                    )
+                                    .await
+                                {
+                                    Ok(preflight) => Json(preflight).into_response(),
+                                    Err(error) => error_response(&error),
+                                }
+                            }
+                            "admit" => {
+                                let request = serde_json::from_slice::<
+                                    aos_hub_db::hybrid_ingress::HybridCacheUploadAdmissionRequest,
+                                >(&body);
+                                match request {
+                                    Ok(request) => match svc
+                                        .admit_hybrid_cache_upload(
+                                            auth_header(&headers).as_deref(),
+                                            &cache_id,
+                                            &ticket_id,
+                                            &encoded_path,
+                                            request,
+                                        )
+                                        .await
+                                    {
+                                        Ok(admission) => Json(admission).into_response(),
+                                        Err(error) => error_response(&error),
+                                    },
+                                    Err(_) => StatusCode::BAD_REQUEST.into_response(),
+                                }
+                            }
+                            "complete" => {
+                                let request = serde_json::from_slice::<
+                                    aos_hub_db::hybrid_ingress::HybridCacheUploadCompletionRequest,
+                                >(&body);
+                                match request {
+                                    Ok(request) => match svc
+                                        .complete_hybrid_cache_upload(
+                                            auth_header(&headers).as_deref(),
+                                            &cache_id,
+                                            &ticket_id,
+                                            &encoded_path,
+                                            request,
+                                        )
+                                        .await
+                                    {
+                                        Ok(()) => StatusCode::CREATED.into_response(),
+                                        Err(error) => error_response(&error),
+                                    },
+                                    Err(_) => StatusCode::BAD_REQUEST.into_response(),
+                                }
+                            }
+                            _ => StatusCode::BAD_REQUEST.into_response(),
+                        };
+                    }
+                    if hybrid_origin.is_some() {
+                        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+                    }
                     match svc
                         .upload_cache_object(
                             auth_header(&headers).as_deref(),
@@ -3972,10 +4380,91 @@ fn build(service: Arc<RpcService>, mount_browse: bool) -> Router {
         put(
             |State(state): State<SharedState>,
              Path((upload_id, part_number)): Path<(String, u32)>,
+             hybrid_origin: Option<
+                axum::extract::Extension<aos_hub_db::hybrid_ingress::HybridOriginRequest>,
+            >,
              headers: HeaderMap,
-             body: Bytes| {
+             request: Request| {
                 let svc = from_state(state);
                 send_bridge(async move {
+                    if let Some(phase) = headers
+                        .get(aos_hub_db::hybrid_ingress::HYBRID_UPLOAD_PHASE_HEADER)
+                        .and_then(|value| value.to_str().ok())
+                    {
+                        if hybrid_origin.is_none() {
+                            return StatusCode::FORBIDDEN.into_response();
+                        }
+                        let body = match axum::body::to_bytes(request.into_body(), 4096).await {
+                            Ok(body) => body,
+                            Err(_) => return StatusCode::PAYLOAD_TOO_LARGE.into_response(),
+                        };
+                        return match phase {
+                            "preflight" if body.is_empty() => match svc
+                                .preflight_hybrid_cache_part(
+                                    auth_header(&headers).as_deref(),
+                                    &upload_id,
+                                    part_number,
+                                )
+                                .await
+                            {
+                                Ok(preflight) => Json(preflight).into_response(),
+                                Err(error) => error_response(&error),
+                            },
+                            "admit" => match serde_json::from_slice::<
+                                aos_hub_db::hybrid_ingress::HybridCachePartAdmissionRequest,
+                            >(&body)
+                            {
+                                Ok(admission) => match svc
+                                    .admit_hybrid_cache_part(
+                                        auth_header(&headers).as_deref(),
+                                        &upload_id,
+                                        part_number,
+                                        admission,
+                                    )
+                                    .await
+                                {
+                                    Ok(admitted) => Json(admitted).into_response(),
+                                    Err(error) => error_response(&error),
+                                },
+                                Err(_) => StatusCode::BAD_REQUEST.into_response(),
+                            },
+                            "complete" => match serde_json::from_slice::<
+                                aos_hub_db::hybrid_ingress::HybridCachePartCompletionRequest,
+                            >(&body)
+                            {
+                                Ok(completion) => match svc
+                                    .complete_hybrid_cache_part(
+                                        auth_header(&headers).as_deref(),
+                                        &upload_id,
+                                        part_number,
+                                        completion,
+                                    )
+                                    .await
+                                {
+                                    Ok(part) => Json(aos_hub_api::CacheMultipartPart {
+                                        part_number: part.part_number,
+                                        etag: part.etag,
+                                    })
+                                    .into_response(),
+                                    Err(error) => error_response(&error),
+                                },
+                                Err(_) => StatusCode::BAD_REQUEST.into_response(),
+                            },
+                            _ => StatusCode::BAD_REQUEST.into_response(),
+                        };
+                    }
+                    if hybrid_origin.is_some() {
+                        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+                    }
+                    let body = match axum::body::to_bytes(
+                        request.into_body(),
+                        CONNECT_REQUEST_BODY_LIMIT_BYTES,
+                    )
+                    .await
+                    {
+                        Ok(body) => body,
+                        Err(_) => return StatusCode::PAYLOAD_TOO_LARGE.into_response(),
+                    };
                     match svc
                         .upload_cache_multipart_part(
                             auth_header(&headers).as_deref(),
@@ -4260,7 +4749,8 @@ fn build(service: Arc<RpcService>, mount_browse: bool) -> Router {
         // First-party static assets (`/_assets/*`) the browse pages + console
         // link. Served from the shared router so the Worker exposes them too
         // (otherwise its CSS/JS/fonts 404).
-        use crate::web::{assets, runtime_documentation};
+        use crate::web::assets;
+        use crate::web::runtime_documentation;
         r = r
             .route(
                 "/-/runtime-abilities",
@@ -5250,10 +5740,12 @@ mod tests {
     /// `route-probes.example.test:443` endpoint, the shape the topology
     /// controller creates for container delivery.
     async fn control_host_topology(oci_route_enabled: bool) -> aos_hub_db::db::Database {
-        use aos_hub_db::db::{
-            EndpointHostInput, EndpointRevisionSpec, GrantResource, NewSurfacePlacementSpec,
-            RouteSpec, SurfaceTarget,
-        };
+        use aos_hub_db::db::EndpointHostInput;
+        use aos_hub_db::db::EndpointRevisionSpec;
+        use aos_hub_db::db::GrantResource;
+        use aos_hub_db::db::NewSurfacePlacementSpec;
+        use aos_hub_db::db::RouteSpec;
+        use aos_hub_db::db::SurfaceTarget;
         use sha2::{Digest as _, Sha256};
 
         let db = aos_hub_db::db::Database::open_in_memory().await.unwrap();
@@ -5502,5 +5994,241 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(unknown_host, StatusCode::MISDIRECTED_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn connect_error_response_emits_structured_details_and_retry_after() {
+        let rate_limited = error_response(&RpcError::rate_limited("rate limit exceeded", 19));
+        assert_eq!(rate_limited.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(
+            rate_limited
+                .headers()
+                .get(header::RETRY_AFTER)
+                .and_then(|v| v.to_str().ok()),
+            Some("19")
+        );
+        let bytes = axum::body::to_bytes(rate_limited.into_body(), 1024 * 16)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["code"], "resource_exhausted");
+        assert_eq!(body["details"][0]["type"], "aos.hub.v1.ErrorDetail");
+        assert!(body["details"][0]["value"].as_str().is_some_and(|v| !v.is_empty()));
+        assert_eq!(body["details"][0]["debug"]["reason"], "RATE_LIMITED");
+        assert_eq!(body["details"][0]["debug"]["retryAfterSeconds"], "19");
+
+        let unavailable = error_response(&RpcError::unavailable_retry_after("try later", 7));
+        assert_eq!(unavailable.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            unavailable
+                .headers()
+                .get(header::RETRY_AFTER)
+                .and_then(|v| v.to_str().ok()),
+            Some("7")
+        );
+
+        let stale = error_response(&RpcError::FailedPrecondition(
+            "membership resource version is stale".into(),
+        ));
+        assert_eq!(stale.status(), StatusCode::BAD_REQUEST);
+        assert!(stale.headers().get(header::RETRY_AFTER).is_none());
+        let stale_bytes = axum::body::to_bytes(stale.into_body(), 1024 * 16)
+            .await
+            .unwrap();
+        let stale_body: serde_json::Value = serde_json::from_slice(&stale_bytes).unwrap();
+        assert_eq!(
+            stale_body["details"][0]["debug"]["reason"],
+            "STALE_RESOURCE_VERSION"
+        );
+    }
+
+    #[tokio::test]
+    async fn hub_auth_route_on_public_surface_rejects_revoked_jwt() {
+        use aos_hub_model::domain::{Permission, Principal, Role, Scope};
+
+        let fixture = ControlHostFixture::new(false).await;
+        let db = &fixture.service.db;
+        let registry = db
+            .registry_by_slug("route-probes/route-probes")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(registry.visibility, "public");
+
+        let user_id = db
+            .create_user("revoked-jwt@example.test", None)
+            .await
+            .unwrap();
+        db.grant_membership(
+            "user",
+            user_id,
+            Scope::root().as_str(),
+            Role::Admin.as_str(),
+        )
+        .await
+        .unwrap();
+        let (token_id, secret) = db
+            .create_token(
+                Principal::user(user_id),
+                Scope::root().as_str(),
+                &[Permission::Read],
+                Some("hub-auth-test"),
+                None,
+            )
+            .await
+            .unwrap();
+        let token_auth = db.validate_token(&secret).await.unwrap().unwrap();
+        let jwt = fixture.service.jwt_keys.mint(&token_auth, 3600).unwrap();
+
+        let route = aos_hub_db::db::InboundRouteRecord {
+            id: "route:hub-auth-public".into(),
+            configuration_generation: 1,
+            configuration_digest: "a".repeat(64),
+            base_path: String::new(),
+            surface: aos_hub_db::db::SurfaceTarget::Registry(registry.id),
+            target_slug: registry.slug.clone(),
+            mode: "hub_proxy".into(),
+            access_policy_kind: "hub_auth".into(),
+            access_boundary_id: None,
+            access_boundary_revision: None,
+            external_provider_kind: None,
+            external_provider_resource_id: None,
+            external_provider_revision: None,
+            placement_id: None,
+            placement_policy_revision_id: None,
+            serves_git: true,
+            serves_cache: false,
+            serves_web: false,
+            serves_oci: false,
+            ready: true,
+        };
+
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::AUTHORIZATION,
+            HeaderValue::from_str(&format!("Bearer {jwt}")).unwrap(),
+        );
+        assert!(
+            require_route_access(&fixture.service, &route, headers.clone(), None)
+                .await
+                .is_ok(),
+            "live token JWT must be admitted on a hub_auth route"
+        );
+
+        // Revoke the backing token; the still-unexpired JWT must now be
+        // rejected even though the target surface has `visibility == "public"`.
+        db.revoke_token(&token_id).await.unwrap();
+        let err = require_route_access(&fixture.service, &route, headers, None)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, RpcError::Unauthenticated(_)),
+            "revoked JWT must be rejected as Unauthenticated, got {err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn non_public_or_attested_route_on_public_surface_never_emits_public_cache_control() {
+        let fixture = ControlHostFixture::new(false).await;
+        let org = fixture
+            .service
+            .db
+            .org_by_slug("route-probes")
+            .await
+            .unwrap()
+            .unwrap();
+        let cache_id = fixture
+            .service
+            .db
+            .create_binary_cache(
+                Some(org.id),
+                "public-cache",
+                "Public Cache",
+                "public",
+                40,
+                "zstd",
+                true,
+            )
+            .await
+            .unwrap();
+        let cache = fixture
+            .service
+            .db
+            .binary_cache_by_id(cache_id)
+            .await
+            .unwrap()
+            .unwrap();
+
+        let make_resolved = |access_policy_kind: &str, attested: bool| ResolvedRoute {
+            route: aos_hub_db::db::InboundRouteRecord {
+                id: format!("route:{access_policy_kind}"),
+                configuration_generation: 1,
+                configuration_digest: "b".repeat(64),
+                base_path: String::new(),
+                surface: aos_hub_db::db::SurfaceTarget::BinaryCache(cache.id),
+                target_slug: cache.slug.clone(),
+                mode: "hub_proxy".into(),
+                access_policy_kind: access_policy_kind.into(),
+                access_boundary_id: None,
+                access_boundary_revision: None,
+                external_provider_kind: None,
+                external_provider_resource_id: None,
+                external_provider_revision: None,
+                placement_id: None,
+                placement_policy_revision_id: None,
+                serves_git: false,
+                serves_cache: true,
+                serves_web: false,
+                serves_oci: false,
+                ready: true,
+            },
+            surface_path: "nix-cache-info".into(),
+            audience: DeliveryAudience::NixCache,
+            attested,
+        };
+
+        // Baseline: unattested public route on a public surface emits public Cache-Control.
+        let public_resp = serve_resolved_delivery(
+            Arc::clone(&fixture.service),
+            Method::GET,
+            HeaderMap::new(),
+            make_resolved("public", false),
+            None,
+        )
+        .await;
+        assert_eq!(public_resp.status(), StatusCode::OK);
+        let public_cc = public_resp.headers()[header::CACHE_CONTROL]
+            .to_str()
+            .unwrap();
+        assert!(
+            public_cc.contains("public"),
+            "expected public cache-control on unattested public route, got {public_cc}"
+        );
+
+        // Non-public route postures or attested requests on the same public
+        // surface with NO Authorization header must never emit `public`.
+        for (policy, attested) in [
+            ("private_network", true),
+            ("private_network", false),
+            ("external_provider", true),
+            ("hub_auth", false),
+            ("public", true),
+        ] {
+            let response = serve_resolved_delivery(
+                Arc::clone(&fixture.service),
+                Method::GET,
+                HeaderMap::new(),
+                make_resolved(policy, attested),
+                None,
+            )
+            .await;
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(
+                response.headers()[header::CACHE_CONTROL],
+                "private, no-store",
+                "policy={policy} attested={attested} must emit private, no-store"
+            );
+            assert_eq!(response.headers()[header::VARY], "Authorization, Cookie");
+        }
     }
 }

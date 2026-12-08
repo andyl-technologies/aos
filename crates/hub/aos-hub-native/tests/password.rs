@@ -51,6 +51,8 @@ async fn app_state(db: Arc<Database>) -> Arc<AppState> {
         route_reservation_keyring: None,
         container_rollout: aos_hub_service::container_rollout::ContainerRollout::all_enabled(),
         release_evidence: None,
+        supervisor: None,
+        maintenance_jobs: None,
     })
 }
 

@@ -218,6 +218,10 @@ impl RpcService {
             Some(RpcError::FailedPrecondition(
                 "placement has active registry-publication state".to_string(),
             ))
+        } else if blockers.active_direct_upload {
+            Some(RpcError::FailedPrecondition(
+                "placement has active direct upload sessions".to_string(),
+            ))
         } else if blockers.publication && !registry_placement {
             Some(RpcError::FailedPrecondition(
                 "placement has registry-publication state".to_string(),

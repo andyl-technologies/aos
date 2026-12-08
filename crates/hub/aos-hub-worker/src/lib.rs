@@ -124,6 +124,15 @@
 pub mod keymap;
 
 #[cfg(any(target_arch = "wasm32", test))]
+mod worker_jobs;
+
+#[cfg(any(target_arch = "wasm32", test))]
+mod cache_rescan;
+
+#[cfg(any(target_arch = "wasm32", test))]
+mod control_receipt;
+
+#[cfg(any(target_arch = "wasm32", test))]
 mod delivery_ingress;
 
 // The method-agnostic nested-console bridge seam is compiled for the Worker
@@ -131,7 +140,13 @@ mod delivery_ingress;
 // this module makes the routing boundary testable without a JS runtime.
 #[cfg(any(target_arch = "wasm32", test))]
 mod bridge_dispatch;
+#[cfg(any(target_arch = "wasm32", test))]
+mod maintenance;
 
+#[cfg(target_arch = "wasm32")]
+mod authority_issuer_storage;
+#[cfg(any(test, target_arch = "wasm32"))]
+pub(crate) mod binding_custody;
 #[cfg(target_arch = "wasm32")]
 pub mod bridge;
 #[cfg(target_arch = "wasm32")]
@@ -140,22 +155,105 @@ pub mod consoleports;
 mod coordinator_protocol;
 #[cfg(target_arch = "wasm32")]
 pub mod coordinatorobj;
+#[cfg(target_arch = "wasm32")]
+pub(crate) mod direct_digest;
+#[cfg(any(test, target_arch = "wasm32"))]
+mod direct_guard;
+#[cfg(any(test, target_arch = "wasm32"))]
+mod direct_upload;
+#[cfg(target_arch = "wasm32")]
+mod oci_cleanup;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[path = "oci_cleanup/permission.rs"]
+mod oci_cleanup_permission_tests;
+#[cfg(any(test, target_arch = "wasm32"))]
+mod oci_cleanup_state;
+#[cfg(any(test, target_arch = "wasm32"))]
+mod oci_document_effect;
+#[cfg(any(test, target_arch = "wasm32"))]
+mod oci_manifest_ingress;
+#[cfg(any(test, all(target_arch = "wasm32", feature = "do-e2e")))]
+mod oci_profile_load_observer;
+#[cfg(target_arch = "wasm32")]
+mod oci_projection;
+#[cfg(test)]
+#[path = "oci_projection/lifetime.rs"]
+mod oci_projection_lifetime;
+#[cfg(target_arch = "wasm32")]
+mod oci_sdk_emulation;
+#[cfg(target_arch = "wasm32")]
+pub use direct_upload::HybridDirectUpload;
 #[cfg(all(target_arch = "wasm32", feature = "do-e2e"))]
 mod e2e_surface;
 #[cfg(target_arch = "wasm32")]
 pub mod edgeratelimit;
+#[cfg(any(test, target_arch = "wasm32"))]
+pub mod external_object;
 #[cfg(any(target_arch = "wasm32", test))]
 mod frozen_surface_access;
 #[cfg(target_arch = "wasm32")]
 pub mod handlers;
 #[cfg(target_arch = "wasm32")]
+mod hybrid;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[path = "external_object/request_capacity/progress.rs"]
+mod provider_response_progress_tests;
+
+#[cfg(any(test, target_arch = "wasm32"))]
+mod runtime_gate;
+
+#[cfg(target_arch = "wasm32")]
+mod mirror_live;
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[path = "mirror_live/batch.rs"]
+mod mirror_live_batch_tests;
+
+#[cfg(target_arch = "wasm32")]
+mod digest;
+#[cfg(any(test, target_arch = "wasm32"))]
+mod documentation_projection;
+
+#[cfg(target_arch = "wasm32")]
+pub mod hybrid_authority;
+#[cfg(target_arch = "wasm32")]
+pub mod hybrid_authority_issuer;
+#[cfg(any(test, target_arch = "wasm32"))]
+mod hybrid_authority_issuer_deadline;
+#[cfg(any(test, target_arch = "wasm32"))]
+mod hybrid_authority_not_before;
+#[cfg(any(test, target_arch = "wasm32"))]
+mod hybrid_authority_state;
+#[cfg(target_arch = "wasm32")]
+pub mod hybrid_binding;
+#[cfg(any(test, target_arch = "wasm32"))]
+mod hybrid_frozen_cleanup;
+#[cfg(target_arch = "wasm32")]
+pub mod hybrid_object;
+#[cfg(any(test, target_arch = "wasm32"))]
+mod hybrid_object_state;
+#[cfg(target_arch = "wasm32")]
 pub mod indexer;
+#[cfg(any(target_arch = "wasm32", test))]
+mod tree_projection;
+#[cfg(any(target_arch = "wasm32", test))]
+mod validated_cache;
 // Pure (no `worker`/wasm dependency) DO-SQLite placeholder translation, so it
 // is unit-tested on the native target too — see [`placeholder`].
+mod hybrid_front;
+mod mirror_import;
 #[cfg(target_arch = "wasm32")]
 pub(crate) mod pitr;
 pub mod placeholder;
+mod private_namespace;
 pub(crate) mod r2_adapter;
+
+#[cfg(any(test, all(target_arch = "wasm32", feature = "do-e2e")))]
+mod managed_gc_sdk_observer;
+#[cfg(any(test, target_arch = "wasm32"))]
+mod oci_inventory_plan;
+#[cfg(target_arch = "wasm32")]
+mod oci_inventory_surface;
 #[cfg(target_arch = "wasm32")]
 mod remotebackend;
 mod remoteprotocol;
@@ -456,7 +554,8 @@ mod index_build_identity_tests {
 
     #[test]
     fn registry_deletion_follow_ups_rerun_topology_passes_within_a_bound() {
-        use aos_hub_service::jobs::{Job, JobEnvelope};
+        use aos_hub_service::jobs::Job;
+        use aos_hub_service::jobs::JobEnvelope;
 
         let root = JobEnvelope::new(Job::RunTopologyProbes);
         assert!(registry_deletion_follow_up(&root, false).unwrap().is_none());
@@ -486,7 +585,8 @@ mod index_build_identity_tests {
 
     #[test]
     fn inventory_continuations_are_deterministic_bounded_queue_children() {
-        use aos_hub_service::jobs::{Job, JobEnvelope};
+        use aos_hub_service::jobs::Job;
+        use aos_hub_service::jobs::JobEnvelope;
 
         let root = JobEnvelope::new(Job::InventoryOciProviders);
         let cursor = "oci-provider-inventory-v1:generation:claim".to_string();
@@ -540,12 +640,19 @@ mod entry {
     use aos_hub_db::db::TokenAuth;
     use aos_hub_model::auth::jwt::JwtKeys;
     #[cfg(feature = "do-e2e")]
-    use aos_hub_model::domain::{Permission, Principal, Role, Scope};
+    use aos_hub_model::domain::Permission;
+    #[cfg(feature = "do-e2e")]
+    use aos_hub_model::domain::Principal;
+    #[cfg(feature = "do-e2e")]
+    use aos_hub_model::domain::Role;
+    #[cfg(feature = "do-e2e")]
+    use aos_hub_model::domain::Scope;
     use aos_hub_service::fetch::SurfaceProvider as _;
     use aos_hub_service::kv::KvStore as _;
     use aos_hub_service::ratelimit::RateLimiter;
     use aos_hub_service::service::RpcService;
-    use aos_hub_service::web::console::{console_router, ConsoleDeps};
+    use aos_hub_service::web::console::console_router;
+    use aos_hub_service::web::console::ConsoleDeps;
     use axum::Router;
 
     use crate::consoleports::{
@@ -581,6 +688,35 @@ mod entry {
     const HUB_RELEASE_EVIDENCE_CONFIG: &str = "HUB_RELEASE_EVIDENCE_CONFIG";
     /// Staged request-execution cutover: `off`, `read`, or `on`.
     const HUB_REQUEST_SHARDING: &str = "HUB_REQUEST_SHARDING";
+    /// Explicit deployment topology: `worker_only` or `hybrid`.
+    const HUB_TOPOLOGY: &str = "HUB_TOPOLOGY";
+
+    /// Verifies the internal auth header (`x-hub-seal`) in constant time
+    /// against `HUB_INTERNAL_AUTH_TOKEN` (falling back to `HUB_SEAL_KEY` when
+    /// the dedicated internal auth token is not configured).
+    fn verify_internal_auth(env: &Env, req: &Request) -> bool {
+        let Ok(expected) = crate::remotebackend::resolve_internal_auth_token(env) else {
+            return false;
+        };
+        let supplied = req
+            .headers()
+            .get("x-hub-seal")
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        crate::remoteprotocol::constant_time_secret_eq(&expected, &supplied)
+    }
+
+    fn hybrid_mode(env: &Env) -> Result<bool> {
+        match env.var(HUB_TOPOLOGY).map(|value| value.to_string()) {
+            Err(_) => Ok(false),
+            Ok(value) if value == "worker_only" => Ok(false),
+            Ok(value) if value == "hybrid" => Ok(true),
+            Ok(value) => Err(worker::Error::RustError(format!(
+                "{HUB_TOPOLOGY} must be worker_only or hybrid; got {value:?}"
+            ))),
+        }
+    }
     /// Optional fail-closed OCI Distribution pull rollout flag.
     const HUB_OCI_PULL_ENABLED: &str = "HUB_OCI_PULL_ENABLED";
     /// Optional fail-closed OCI Distribution push rollout flag.
@@ -880,7 +1016,15 @@ mod entry {
             ),
             None,
         )
-        .with_container_rollout(container_rollout(env)?);
+        .with_container_rollout(container_rollout(env)?)
+        .with_deployment_id(
+            env.var(HUB_DEPLOYMENT_ID)
+                .ok()
+                .map(|value| value.to_string()),
+        )
+        .map_err(|_| {
+            worker::Error::RustError("configured deployment identity is invalid".into())
+        })?;
 
         let service = Arc::new(service);
         let egress = worker_egress(env)?;
@@ -1244,6 +1388,15 @@ mod entry {
         .with_kv(Arc::new(crate::workerkv::WorkerKv::new(
             env.kv(crate::handlers::bindings::KV_SESSIONS)?,
         )));
+        service = service
+            .with_deployment_id(
+                env.var(HUB_DEPLOYMENT_ID)
+                    .ok()
+                    .map(|value| value.to_string()),
+            )
+            .map_err(|_| {
+                worker::Error::RustError("configured deployment identity is invalid".into())
+            })?;
         if let Ok(keys) = env.var("HUB_REGISTRY_CACHE_PUBLIC_KEYS") {
             service = service
                 .with_registry_cache_public_keys(serde_json::from_str(&keys.to_string()).map_err(
@@ -1309,25 +1462,69 @@ mod entry {
         // errors land in Workers Logs (idempotent; see `crate::tracinglog`).
         crate::tracinglog::init();
 
+        // Reserved stage objects have no public origin or object-store route.
+        // This precedes every Native/service/bucket binding lookup.
+        if crate::private_namespace::contains_private_namespace(req.url()?.path()) {
+            return Response::error("not found", 404);
+        }
+
+        match env
+            .var("HUB_RUNTIME_ROLE")
+            .ok()
+            .map(|role| role.to_string())
+            .as_deref()
+        {
+            Some("authority_issuer") => {
+                return crate::hybrid_authority_issuer::fetch(req, &env).await
+            }
+            None | Some("hub_executor") => {}
+            Some(_) => return Response::error("unknown runtime role", 503),
+        }
+        if env.secret("HUB_AUTHORITY_ISSUER_SEED").is_ok()
+            || env.secret("HUB_AUTHORITY_PUBLISHER_KEY").is_ok()
+        {
+            return Response::error("ordinary executor contains issuer capability", 503);
+        }
+        if req.url()?.path() == aos_hub_db::storage_authority::lease::control::ISSUER_CONTROL_PATH {
+            return crate::hybrid_authority_issuer::forward(req, &env).await;
+        }
+        let hybrid = hybrid_mode(&env)?;
+        if hybrid && req.url()?.path() == DEPLOYMENT_ID_PATH {
+            if !matches!(req.method(), Method::Get | Method::Head) {
+                return Response::error("method not allowed", 405);
+            }
+            let expected = env.var(HUB_DEPLOYMENT_ID)?.to_string();
+            let response = crate::hybrid::proxy(req, &env).await?;
+            if response.status_code() != 200
+                || response.headers().get("x-aos-deployment-id")?.as_deref()
+                    != Some(expected.as_str())
+            {
+                return Response::error("hybrid origin deployment mismatch", 503);
+            }
+            return Ok(response);
+        }
+
         // Manual jobs must have the same isolation as queue deliveries. R2
         // reads and hashing must not occupy the authoritative database turn.
         if req.method() == Method::Post && req.url()?.path() == "/_internal/job" {
-            let expected_seal = env
-                .secret(HUB_SEAL_KEY)
-                .map(|secret| secret.to_string())
-                .unwrap_or_default();
-            let supplied_seal = req.headers().get("x-hub-seal")?.unwrap_or_default();
-            if expected_seal.is_empty() || supplied_seal != expected_seal {
-                return Response::error("forbidden", 403);
-            }
+            return match crate::worker_jobs::dispatch(hybrid, || async {
+                if !verify_internal_auth(&env, &req) {
+                    return Response::error("forbidden", 403);
+                }
 
-            let envelope: aos_hub_service::jobs::JobEnvelope = match req.json().await {
-                Ok(envelope) => envelope,
-                Err(error) => return Response::error(format!("job decode: {error}"), 400),
-            };
-            return match run_job_envelope(&envelope, None, &env).await {
-                Ok(()) => Response::ok("ok"),
-                Err(error) => Response::error(format!("job: {error}"), 500),
+                let envelope: aos_hub_service::jobs::JobEnvelope = match req.json().await {
+                    Ok(envelope) => envelope,
+                    Err(error) => return Response::error(format!("job decode: {error}"), 400),
+                };
+                match run_job_envelope(&envelope, None, &env).await {
+                    Ok(()) => Response::ok("ok"),
+                    Err(error) => Response::error(format!("job: {error}"), 500),
+                }
+            })
+            .await
+            {
+                Ok(response) => response,
+                Err(_) => Response::error("not found", 404),
             };
         }
 
@@ -1357,11 +1554,30 @@ mod entry {
         }
 
         #[cfg(feature = "do-e2e")]
+        if req.method() == Method::Post && req.url()?.path() == "/_e2e/external-copy-stream" {
+            return crate::external_object::copy_conformance_fetch(req, &env).await;
+        }
+
+        #[cfg(feature = "do-e2e")]
+        if req.method() == Method::Post && req.url()?.path() == "/_e2e/direct-guard" {
+            return crate::direct_guard::conformance_fetch(req, &env).await;
+        }
+
+        #[cfg(feature = "do-e2e")]
+        if req.method() == Method::Post && req.url()?.path() == "/_e2e/direct-journal" {
+            return crate::direct_upload::storage::conformance::fetch(req, &env).await;
+        }
+
+        #[cfg(feature = "do-e2e")]
         if req.method() == Method::Post && req.url()?.path() == "/_e2e/direct-egress" {
             return match crate::consoleports::e2e_assert_direct_egress().await {
                 Ok(()) => Response::ok("ok"),
                 Err(error) => Response::error(format!("direct egress contract: {error:#}"), 500),
             };
+        }
+
+        if hybrid {
+            return crate::hybrid::fetch(req, &env, &ctx).await;
         }
 
         let browse_target = anonymous_browse_target(&req)?;
@@ -1492,6 +1708,9 @@ mod entry {
     #[worker::event(scheduled)]
     async fn scheduled(_event: ScheduledEvent, env: Env, _ctx: ScheduleContext) {
         crate::tracinglog::init();
+        if hybrid_mode(&env).unwrap_or(true) {
+            return;
+        }
         use aos_hub_service::jobs::Queue as _;
         let result = match crate::workerqueue::WorkerQueue::from_env(&env) {
             Ok(queue) => {
@@ -1519,6 +1738,9 @@ mod entry {
         _ctx: Context,
     ) -> Result<()> {
         crate::tracinglog::init();
+        if hybrid_mode(&env)? {
+            return crate::direct_upload::verification::consume(&batch, &env).await;
+        }
         #[derive(serde::Deserialize)]
         #[serde(untagged)]
         enum QueuedJobBody {
@@ -1601,17 +1823,20 @@ mod entry {
         parent: &aos_hub_service::jobs::JobEnvelope,
     ) -> Result<()> {
         let now = now_for_worker();
-        let db = aos_hub_db::db::Database::attach(job_backend(state, env));
-        db.prune_expired_invitation_secrets(now, 1_000)
-            .await
-            .map_err(|error| {
-                worker::Error::RustError(format!("prune expired invitation credentials: {error:#}"))
-            })?;
-        db.prune_expired_oidc_flows(now, 1_000)
-            .await
-            .map_err(|error| {
-                worker::Error::RustError(format!("prune expired OIDC flows: {error:#}"))
-            })?;
+        let db = Arc::new(aos_hub_db::db::Database::attach(job_backend(state, env)));
+        let maint = crate::maintenance::run_database_maintenance(Arc::clone(&db), now).await;
+        if let Some(retention) = &maint.retention {
+            let total = retention.total_deleted();
+            if total > 0 {
+                worker::console_log!("scheduled: retention_prune deleted {total} rows");
+            }
+        }
+        for slug in &maint.purged_orgs {
+            worker::console_log!("scheduled: purged expired org {slug}");
+        }
+        for error in &maint.errors {
+            worker::console_error!("scheduled: maintenance error: {error}");
+        }
         let (_, newly_materialized_delivery_ids) = db
             .materialize_topology_events_with_delivery_ids()
             .await
@@ -1749,7 +1974,7 @@ mod entry {
             })?;
             return Ok(());
         }
-        let signature = aos_hub_service::webhook::sign_body_bytes(
+        let signature = aos_hub_model::webhook::sign_body_bytes(
             secret.expose_bytes(),
             delivery.payload.as_bytes(),
         );
@@ -1800,14 +2025,13 @@ mod entry {
         response_code: Option<i64>,
     ) -> Result<()> {
         let attempts = delivery.attempts + 1;
-        let (status, next_attempt_at) = if attempts >= aos_hub_service::webhook::MAX_ATTEMPTS {
+        let (status, next_attempt_at) = if attempts >= aos_hub_model::webhook::MAX_ATTEMPTS {
             ("failed", None)
         } else {
             (
                 "pending",
                 Some(
-                    now_for_worker()
-                        .saturating_add(aos_hub_service::webhook::backoff_secs(attempts)),
+                    now_for_worker().saturating_add(aos_hub_model::webhook::backoff_secs(attempts)),
                 ),
             )
         };
@@ -1834,6 +2058,10 @@ mod entry {
         env: &Env,
     ) -> Result<()> {
         use aos_hub_db::db::WorkerJobClaim;
+
+        crate::worker_jobs::require_worker_only(hybrid_mode(env)?).map_err(|_| {
+            worker::Error::RustError("Worker logical jobs are unavailable in Hybrid".into())
+        })?;
 
         envelope
             .validate()
@@ -1927,10 +2155,11 @@ mod entry {
         match &envelope.job {
             Job::DispatchMaintenance => run_cron(state, env, envelope).await?,
             Job::RunTopologyProbes => {
-                // Registry deletion does not depend on domain-probe
-                // configuration, so a probe failure must not stall it.
+                // Registry deletion and due full-mirror syncs do not depend on
+                // domain-probe configuration, so a probe failure must not stall them.
                 let probes = run_domain_probes(make(), env).await;
                 run_registry_deletions(make(), env, envelope).await?;
+                run_due_mirror_syncs(make(), env).await;
                 probes?;
             }
             Job::RecoverCacheWrites => {
@@ -2074,12 +2303,17 @@ mod entry {
                 })?;
                 let egress = worker_egress(env)?;
                 let db = Arc::new(aos_hub_db::db::Database::attach(make()));
+                let legacy = crate::surface::R2SurfaceProvider::new(
+                    bucket,
+                    Arc::clone(&db),
+                    secret_versions,
+                    egress,
+                );
                 let surfaces: Arc<dyn aos_hub_service::fetch::SurfaceProvider> =
-                    Arc::new(crate::surface::R2SurfaceProvider::new(
-                        bucket,
+                    Arc::new(crate::oci_inventory_surface::InventorySurfaceProvider::new(
+                        env.clone(),
                         Arc::clone(&db),
-                        secret_versions,
-                        egress,
+                        legacy,
                     ));
                 let stats = aos_hub_service::oci_inventory_controller::OciProviderInventoryController::new(
                     db, surfaces,
@@ -2334,35 +2568,14 @@ mod entry {
                 })?;
                 let egress = worker_egress(env)?;
                 let db = Arc::new(aos_hub_db::db::Database::attach(make()));
-                let Some(cache) = db.binary_cache_by_id(*cache_id).await.map_err(|error| {
-                    worker::Error::RustError(format!("job rescan cache load {cache_id}: {error:#}"))
-                })?
-                else {
-                    worker::console_log!("job rescan cache {cache_id}: cache gone");
-                    return Ok(());
-                };
-                if cache.deleted_at.is_some() {
-                    worker::console_log!("job rescan cache {cache_id}: cache deleted");
-                    return Ok(());
-                }
                 let provider = crate::surface::R2SurfaceProvider::new(
                     bucket,
                     Arc::clone(&db),
                     secret_versions,
                     egress,
                 );
-                let stats = aos_hub_service::cache_scan::rescan_cache(&db, &provider, &cache)
-                    .await
-                    .map_err(|error| {
-                        worker::Error::RustError(format!("job rescan cache {cache_id}: {error:#}"))
-                    })?;
-                worker::console_log!(
-                    "job rescan cache {}: +{} -{} ={}",
-                    cache_id,
-                    stats.added,
-                    stats.removed,
-                    stats.unchanged
-                );
+                crate::cache_rescan::run_rescan_cache_job(env, db, &provider, envelope, *cache_id)
+                    .await?;
             }
             Job::ResetIndex { registry_id } => {
                 let db = aos_hub_db::db::Database::attach(make());
@@ -2488,7 +2701,7 @@ mod entry {
                         "job refresh publication object: strong version missing".into(),
                     )
                 })?;
-                let etag = aos_hub_service::surface_write::strong_if_match_etag(&etag)
+                let etag = aos_hub_model::delivery_http::strong_if_match_etag(&etag)
                     .map_err(|error| worker::Error::RustError(format!("{error:#}")))?;
                 db.refresh_ready_registry_publication_object_presence(
                     &publication_id,
@@ -2609,6 +2822,45 @@ mod entry {
         Ok(())
     }
 
+    async fn run_due_mirror_syncs(backend: Box<dyn aos_hub_db::backend::Backend>, env: &Env) {
+        let Ok(bucket) = env.bucket(crate::handlers::bindings::R2) else {
+            worker::console_error!("mirror sync: R2 binding missing");
+            return;
+        };
+        let Ok(secret_versions) = crate::secretversions::from_env(env) else {
+            worker::console_error!("mirror sync: secret-version resolver unavailable");
+            return;
+        };
+        let Ok(egress) = worker_egress(env) else {
+            worker::console_error!("mirror sync: Worker egress client unavailable");
+            return;
+        };
+        let db = Arc::new(aos_hub_db::db::Database::attach(backend));
+        let origin_fetch: Arc<dyn aos_hub_service::fetch::OriginFetch> =
+            Arc::new(crate::surface::WorkerOriginFetch::new(Arc::clone(&egress)));
+        let surface_write: Arc<dyn aos_hub_service::surface_write::SurfaceWriteProvider> =
+            Arc::new(crate::surface::R2SurfaceWriteProvider::new(
+                bucket,
+                Arc::clone(&db),
+                secret_versions,
+                egress,
+            ));
+        let report = crate::maintenance::sync_due_mirrors(
+            &db,
+            &origin_fetch,
+            &surface_write,
+            now_for_worker(),
+        )
+        .await;
+        if !report.synced.is_empty() || !report.failed.is_empty() {
+            worker::console_log!(
+                "mirror sync: synced={} failed={}",
+                report.synced.len(),
+                report.failed.len()
+            );
+        }
+    }
+
     async fn run_domain_probes(
         backend: Box<dyn aos_hub_db::backend::Backend>,
         env: &Env,
@@ -2632,22 +2884,21 @@ mod entry {
         )
         .map_err(|error| worker::Error::RustError(format!("domain probes: {error:#}")))?;
         let mut route_adapters =
-            aos_hub_service::topology_probe::ControllerOwnedRouteObservationProvider::new()
-                .with_external(Arc::new(
+            aos_hub_service::topology_probe::ControllerOwnedRouteObservationProvider::new();
+        if let Ok(token) = env.secret(HUB_CLOUDFLARE_API_TOKEN) {
+            let token = token.to_string();
+            if !token.is_empty() {
+                route_adapters = route_adapters.with_external(Arc::new(
                     aos_hub_service::topology_probe::CloudflareRouteControlPlane::new(
                         Arc::new(WorkerCloudflareControlPlaneClient::new(
                             Arc::clone(&egress),
-                            env.secret(HUB_CLOUDFLARE_API_TOKEN)
-                                .map_err(|error| {
-                                    worker::Error::RustError(format!(
-                                    "domain probes: Cloudflare API token is not configured: {error}"
-                                ))
-                                })?
-                                .to_string(),
+                            token,
                         )),
                         Arc::clone(&route_http),
                     ),
                 ));
+            }
+        }
         match (
             env.secret(HUB_ROUTE_PUBLICATION_MANIFEST).ok(),
             env.var(HUB_ROUTE_PUBLICATION_PUBLIC_KEY).ok(),
@@ -2979,6 +3230,31 @@ mod entry {
                         "/_admin/recovery/bookmark" | "/_admin/recovery/restore"
                     )
                 });
+            #[cfg(feature = "do-e2e")]
+            if req.method() == Method::Post && req.url()?.path() == "/_e2e/schema-initialization" {
+                if !verify_internal_auth(&self.env, &req) {
+                    return Response::error("forbidden", 403);
+                }
+                let action = req.text().await?;
+                let backend = crate::sqldobackend::SqlDoBackend::new(self.state.storage());
+                let before = backend
+                    .e2e_schema_fingerprint()
+                    .await
+                    .map_err(|error| worker::Error::RustError(error.to_string()))?;
+                let result = match action.as_str() {
+                    "seed-master2" => backend.e2e_seed_master_two().await,
+                    "initialize" => self.ensure_migrated().await,
+                    "inspect" => Ok(()),
+                    _ => return Response::error("unknown fixture action", 400),
+                };
+                let after = backend
+                    .e2e_schema_fingerprint()
+                    .await
+                    .map_err(|error| worker::Error::RustError(error.to_string()))?;
+                return Response::from_json(
+                    &serde_json::json!({"accepted":result.is_ok(),"before":before,"after":after}),
+                );
+            }
             if !recovery_request {
                 if let Err(err) = self.ensure_migrated().await {
                     return Response::error(format!("hubdb migrate: {err:#}"), 500);
@@ -3029,18 +3305,7 @@ mod entry {
                         || path == "/_admin/recovery/bookmark"
                         || path == "/_admin/recovery/restore")
                 {
-                    let want = self
-                        .env
-                        .secret(HUB_SEAL_KEY)
-                        .map(|s| s.to_string())
-                        .unwrap_or_default();
-                    let got = req
-                        .headers()
-                        .get("x-hub-seal")
-                        .ok()
-                        .flatten()
-                        .unwrap_or_default();
-                    if want.is_empty() || got != want {
+                    if !verify_internal_auth(&self.env, &req) {
                         return Response::error("forbidden", 403);
                     }
                     if path == crate::remotebackend::REMOTE_SQL_PATH {
@@ -3554,12 +3819,19 @@ mod entry {
                 .create_session(user_id, 3_600, 0)
                 .await
                 .map_err(|error| worker::Error::RustError(format!("e2e session: {error:#}")))?;
+            let session_auth = db
+                .validate_session(&session)
+                .await
+                .map_err(|_| worker::Error::RustError("e2e session validation failed".into()))?
+                .ok_or_else(|| worker::Error::RustError("e2e session validation failed".into()))?;
             let jwt = JwtKeys::from_secret(self.env.secret(HUB_JWT_SECRET)?.to_string().as_bytes());
             let token = jwt
                 .mint_browser_session(
                     &TokenAuth {
-                        token_id: "workerd-e2e".into(),
+                        token_id: format!("browser-session-{user_id}"),
                         owner: Principal::user(user_id),
+                        owner_incarnation: Some(session_auth.owner_incarnation),
+                        browser_session_id_hash: Some(session_auth.session_id_hash),
                         scope: Scope::root(),
                         permissions: vec![
                             Permission::IamAdmin,

@@ -35,8 +35,18 @@ transfer = [
     "dep:zeroize",
 ]
 
+direct-upload = [
+    "transfer",
+    "dep:aos-hub-api",
+    "dep:base64",
+    "dep:md-5",
+    "dep:rusqlite",
+    "dep:rustix",
+]
+
 [dependencies]
 aos-fs = { workspace = true, optional = true }
+aos-hub-api = { workspace = true, optional = true }
 
 # HTTP / TLS
 reqwest = { workspace = true, features = ["stream"], optional = true }
@@ -55,6 +65,8 @@ futures-util = { workspace = true, optional = true }
 sha2 = { workspace = true, optional = true }
 digest = { workspace = true, optional = true }
 hex = { workspace = true, optional = true }
+base64 = { workspace = true, optional = true }
+md-5 = { workspace = true, optional = true }
 
 # S3
 aws-sdk-s3 = { workspace = true, optional = true }
@@ -70,6 +82,8 @@ tokio-util = { workspace = true, optional = true }
 # Serialization (for auth token refresh)
 serde = { workspace = true, features = ["derive"], optional = true }
 serde_json = { workspace = true }
+rusqlite = { workspace = true, features = ["limits"], optional = true }
+rustix = { workspace = true, features = ["fs", "process"], optional = true }
 
 # Error handling
 anyhow = { workspace = true }
@@ -83,6 +97,8 @@ rand = { workspace = true, optional = true }
 zeroize = { workspace = true, optional = true }
 
 [dev-dependencies]
+# The loopback HTTP fixture does not construct a TLS trust store.
+aws-smithy-http-client = { version = "1.1.12", default-features = false, features = ["default-client"] }
 tempfile = { workspace = true }
 
 [lints.clippy]

@@ -17,6 +17,19 @@ pub struct MembershipSnapshot {
     pub role: String,
 }
 
+/// One live direct membership resolved to its public principal reference.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScopeMembershipRecord {
+    /// Principal kind (`"user"` or `"service_account"`).
+    pub principal_kind: String,
+    /// Public principal reference (user email or `"<org>/<name>"`).
+    pub principal_ref: String,
+    /// Canonical authorization scope key.
+    pub scope: String,
+    /// Assigned role name.
+    pub role: String,
+}
+
 /// An organization-owned non-human principal.
 #[derive(Debug, Clone)]
 pub struct ServiceAccountRecord {
@@ -218,6 +231,10 @@ pub struct AccessTokenMetadata {
 /// bumps `last_seen_at`.
 #[derive(Debug, Clone)]
 pub struct SessionAuth {
+    /// Original immutable user UUID retained when this session was minted.
+    pub owner_incarnation: String,
+    /// SHA-256 of the validated cookie, never the cookie secret.
+    pub session_id_hash: String,
     /// The authenticated user's id.
     pub user_id: i64,
     /// `1` when the session is sudo-capable (re-authenticated recently).

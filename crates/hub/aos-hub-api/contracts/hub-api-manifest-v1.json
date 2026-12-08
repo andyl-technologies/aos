@@ -31,6 +31,27 @@
    "manifest_version" : "aos.hub.api/v1",
    "methods" : [
       {
+         "method" : "PlanStorageAuthorityDecision",
+         "path" : "aos.hub.v1.StorageAuthorityService/PlanStorageAuthorityDecision",
+         "request" : "PlanStorageAuthorityDecisionRequest",
+         "response" : "TopologyPlanResponse",
+         "service" : "StorageAuthorityService"
+      },
+      {
+         "method" : "StorageAuthorityDecision",
+         "path" : "aos.hub.v1.StorageAuthorityService/StorageAuthorityDecision",
+         "request" : "ApplyStorageAuthorityDecisionRequest",
+         "response" : "StorageAuthorityDecisionResponse",
+         "service" : "StorageAuthorityService"
+      },
+      {
+         "method" : "GetAuthority",
+         "path" : "aos.hub.v1.StorageAuthorityService/GetAuthority",
+         "request" : "GetStorageAuthorityRequest",
+         "response" : "StorageAuthorityProjection",
+         "service" : "StorageAuthorityService"
+      },
+      {
          "method" : "GetRegistryMetadata",
          "path" : "aos.hub.v1.RegistryService/GetRegistryMetadata",
          "request" : "GetRegistryRequest",
@@ -2943,6 +2964,13 @@
          "service" : "IdentityService"
       },
       {
+         "method" : "ListMemberships",
+         "path" : "aos.hub.v1.IdentityService/ListMemberships",
+         "request" : "ListMembershipsRequest",
+         "response" : "ListMembershipsResponse",
+         "service" : "IdentityService"
+      },
+      {
          "method" : "GetMembership",
          "path" : "aos.hub.v1.IdentityService/GetMembership",
          "request" : "GetMembershipRequest",
@@ -3139,6 +3167,55 @@
          "service" : "IdentityService"
       },
       {
+         "method" : "GetCapabilities",
+         "path" : "aos.hub.v1.DirectUploadService/GetCapabilities",
+         "request" : "DirectGetCapabilities",
+         "response" : "DirectUploadCapabilities",
+         "service" : "DirectUploadService"
+      },
+      {
+         "method" : "BeginBatch",
+         "path" : "aos.hub.v1.DirectUploadService/BeginBatch",
+         "request" : "DirectBeginBatch",
+         "response" : "DirectUploadResponse",
+         "service" : "DirectUploadService"
+      },
+      {
+         "method" : "StatusBatch",
+         "path" : "aos.hub.v1.DirectUploadService/StatusBatch",
+         "request" : "DirectStatusBatch",
+         "response" : "DirectUploadResponse",
+         "service" : "DirectUploadService"
+      },
+      {
+         "method" : "GrantPartsBatch",
+         "path" : "aos.hub.v1.DirectUploadService/GrantPartsBatch",
+         "request" : "DirectGrantPartsBatch",
+         "response" : "DirectUploadResponse",
+         "service" : "DirectUploadService"
+      },
+      {
+         "method" : "ReportPartsBatch",
+         "path" : "aos.hub.v1.DirectUploadService/ReportPartsBatch",
+         "request" : "DirectReportPartsBatch",
+         "response" : "DirectUploadResponse",
+         "service" : "DirectUploadService"
+      },
+      {
+         "method" : "CompleteBatch",
+         "path" : "aos.hub.v1.DirectUploadService/CompleteBatch",
+         "request" : "DirectCompleteBatch",
+         "response" : "DirectUploadResponse",
+         "service" : "DirectUploadService"
+      },
+      {
+         "method" : "Abort",
+         "path" : "aos.hub.v1.DirectUploadService/Abort",
+         "request" : "DirectAbortBatch",
+         "response" : "DirectUploadResponse",
+         "service" : "DirectUploadService"
+      },
+      {
          "method" : "GetAssessmentStatus",
          "path" : "aos.hub.v1.AssessmentService/GetAssessmentStatus",
          "request" : "GetAssessmentStatusRequest",
@@ -3306,9 +3383,10 @@
       "response_field" : "next_page_token"
    },
    "protobuf_package" : "aos.hub.v1",
-   "protobuf_source" : "crates/packages/aos-build-api/src/proto/aos/hub/v1/hub.proto",
-   "rpc_count" : 360,
+   "protobuf_source" : "api/proto/aos/hub/v1/hub.proto",
+   "rpc_count" : 476,
    "services" : [
+      "StorageAuthorityService",
       "RegistryService",
       "OrganizationService",
       "SigningKeyService",
@@ -3343,6 +3421,7 @@
       "DeliveryControllerService",
       "RouteControllerService",
       "TopologyControllerService",
-      "BinaryCacheUploadControllerService"
+      "BinaryCacheUploadControllerService",
+      "DirectUploadService"
    ]
 }

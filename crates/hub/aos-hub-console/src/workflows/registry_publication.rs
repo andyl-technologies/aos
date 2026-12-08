@@ -12,6 +12,8 @@ use leptos::prelude::*;
 use crate::components::{HashValue, HelpTooltip, InlineError, StatusBadge};
 use crate::transport::ApiClient;
 
+mod direct;
+
 /// Renders registry publication begin, resume, upload, commit, and abort flows.
 #[component]
 pub(super) fn RegistryPublicationWorkflow(client: ApiClient, registry_id: String) -> impl IntoView {
@@ -71,13 +73,7 @@ fn PublicationBegin(
         error.set(None);
         busy.set(true);
         spawn_local(async move {
-            match client
-                .call::<_, aos_hub_api::RegistryPublication>(
-                    aos_hub_api::PUBLISH_SERVICE_BEGIN_REGISTRY_PUBLICATION_PATH,
-                    &request,
-                )
-                .await
-            {
+            match direct::begin(&client, request).await {
                 Ok(response) => publication.set(Some(response)),
                 Err(failure) => error.set(Some(failure.to_string())),
             }
@@ -209,7 +205,7 @@ fn PublicationSession(
             <p>"Choose the exact file for each path. The Hub verifies declared size and SHA-256 on every required placement. Mutable pointers remain blocked until immutable objects complete."</p>
             <div class="binding-list">
                 {value.objects.iter().cloned().map(|object| view! {
-                    <PublicationObjectUpload client=client.clone() object=object/>
+                    <PublicationObjectUpload client=client.clone() publication=publication owner=value.clone() object=object/>
                 }).collect_view()}
             </div>
             <PublicationLifecycle client=client publication=publication value=value/>
@@ -220,17 +216,25 @@ fn PublicationSession(
 #[component]
 fn PublicationObjectUpload(
     client: ApiClient,
+    publication: RwSignal<Option<aos_hub_api::RegistryPublication>>,
+    owner: aos_hub_api::RegistryPublication,
     object: aos_hub_api::RegistryPublicationObject,
 ) -> impl IntoView {
     let status = RwSignal::new(None::<String>);
+    let progress = RwSignal::new(None::<crate::workflows::cache_objects::direct::UploadProgress>);
     let error = RwSignal::new(None::<String>);
     let busy = RwSignal::new(false);
     let expected_size = object.byte_size;
-    let upload_url = object.upload_url.clone();
-    let upload_available = !upload_url.is_empty();
+    let upload_available = !object.verified
+        && (object.kind == "immutable" && owner.state == "preparing"
+            || object.kind == "mutable_pointer" && owner.state == "writing_pointers");
+    let selected_object = object.clone();
     let on_file = move |event: Event| {
         let input = event_target::<leptos::web_sys::HtmlInputElement>(&event);
-        let Some(file) = input.files().and_then(|files| files.get(0)) else {
+        let file = input.files().and_then(|files| files.get(0));
+        // Clear the native input so re-selecting the same file to resume fires change.
+        input.set_value("");
+        let Some(file) = file else {
             return;
         };
         if file.size() != expected_size as f64 {
@@ -241,15 +245,21 @@ fn PublicationObjectUpload(
             return;
         }
         let client = client.clone();
-        let upload_url = upload_url.clone();
+        let object = selected_object.clone();
+        let owner = owner.clone();
         error.set(None);
         status.set(None);
+        progress.set(None);
         busy.set(true);
         spawn_local(async move {
-            match client.put_publication_object(&upload_url, &file).await {
-                Ok(()) => status.set(Some("Verified on every required placement".to_string())),
+            match direct::upload(&client, &owner, &object, file, Some(progress)).await {
+                Ok(value) => {
+                    publication.set(Some(value));
+                    status.set(Some("Verified on every required placement".to_string()));
+                }
                 Err(failure) => error.set(Some(failure.to_string())),
             }
+            progress.set(None);
             busy.set(false);
         });
     };
@@ -265,8 +275,27 @@ fn PublicationObjectUpload(
                 <div><span>"Media type"</span><code>{object.media_type}</code></div>
                 <div><span>"Object ID"</span><strong>{object.object_id}</strong></div>
             </div>
-            <input type="file" disabled=!upload_available || busy.get() on:change=on_file/>
+            <input type="file" disabled=move || !upload_available || busy.get() on:change=on_file/>
             {(object.kind == "mutable_pointer").then(|| view! { <p class="muted">"Upload this only after every immutable object. The Hub rejects out-of-order pointer bytes."</p> })}
+            {move || progress.get().map(|current| {
+                let percent = current.percent();
+                view! {
+                    <div class="upload-progress" role="status" aria-live="polite">
+                        <p class="field-note">
+                            {format!(
+                                "{}: {} / {} parts · {} / {} bytes ({}%)",
+                                current.phase,
+                                current.parts_completed,
+                                current.parts_total,
+                                current.bytes_uploaded,
+                                current.bytes_total,
+                                percent,
+                            )}
+                        </p>
+                        <progress value=percent.to_string() max="100"></progress>
+                    </div>
+                }
+            })}
             {move || status.get().map(|value| view! { <StatusBadge state=value positive=true/> })}
             {move || error.get().map(|detail| view! { <InlineError detail=detail/> })}
         </article>

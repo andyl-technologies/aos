@@ -8,9 +8,11 @@ use crate::mutation::spawn_workflow_task as spawn_local;
 use leptos::ev::SubmitEvent;
 use leptos::prelude::*;
 
-use crate::components::{EmptyState, HelpTooltip, InlineError, ReviewedPlanCard, StatusBadge};
-use crate::mutation::{idempotency_key, PendingPlan};
-use crate::transport::ApiClient;
+use crate::components::{
+    CopyButton, EmptyState, HelpTooltip, InlineError, ReviewedPlanCard, StatusBadge,
+};
+use crate::mutation::{idempotency_key, watch_draft, PendingPlan};
+use crate::transport::{ApiClient, TransportError};
 
 use super::organization_scope::organization_authorization_scope;
 
@@ -98,9 +100,17 @@ async fn resolve_token_scope(
     Ok(scope)
 }
 
+#[derive(Clone)]
+enum TokenInventoryResult {
+    Listed(Vec<aos_hub_api::TokenInfo>),
+    SelfOnlyUnavailable,
+}
+
 #[component]
 fn AccessTokenSettings(client: ApiClient, scope: String) -> impl IntoView {
-    let can_list = client.allows("tokens.manage");
+    let can_manage = client.allows("tokens.manage");
+    let can_self = client.allows("tokens.self");
+    let can_list = can_manage || can_self;
     let list_client = client.clone();
     let list_scope = scope.clone();
     let tokens = LocalResource::new(move || {
@@ -108,9 +118,9 @@ fn AccessTokenSettings(client: ApiClient, scope: String) -> impl IntoView {
         let scope = list_scope.clone();
         async move {
             if !can_list {
-                return Ok(Vec::new());
+                return Ok(TokenInventoryResult::Listed(Vec::new()));
             }
-            client
+            match client
                 .collect_pages::<_, aos_hub_api::ListAccessTokensResponse, _, _, _>(
                     aos_hub_api::IDENTITY_SERVICE_LIST_ACCESS_TOKENS_PATH,
                     move |page_token| aos_hub_api::ListAccessTokensRequest {
@@ -121,7 +131,13 @@ fn AccessTokenSettings(client: ApiClient, scope: String) -> impl IntoView {
                     |response| (response.tokens, response.next_page_token),
                 )
                 .await
-                .map_err(|failure| failure.to_string())
+            {
+                Ok(tokens) => Ok(TokenInventoryResult::Listed(tokens)),
+                Err(TransportError::Http { status: 403, .. }) if can_self && !can_manage => {
+                    Ok(TokenInventoryResult::SelfOnlyUnavailable)
+                }
+                Err(failure) => Err(failure.to_string()),
+            }
         }
     });
     let default_owner = client
@@ -130,7 +146,8 @@ fn AccessTokenSettings(client: ApiClient, scope: String) -> impl IntoView {
         .map(|principal| format!("user:{}", principal.email))
         .unwrap_or_default();
     let inventory_client = client.clone();
-    let can_issue = client.allows("tokens.self") || client.allows("tokens.manage");
+    let self_retire_client = client.clone();
+    let can_issue = can_self || can_manage;
     let issue_client = client;
 
     view! {
@@ -148,12 +165,16 @@ fn AccessTokenSettings(client: ApiClient, scope: String) -> impl IntoView {
                 <Suspense fallback=move || view! { <p class="loading-row">"Loading tokens…"</p> }>
                     {move || {
                         let client = inventory_client.clone();
+                        let self_retire_client = self_retire_client.clone();
                         Suspend::new(async move {
                             match tokens.await.as_ref() {
-                                Ok(_) if !can_list => view! {
-                                    <p class="muted">"You can create a token for yourself below. Listing all tokens for this resource requires token-management permission."</p>
+                                Ok(TokenInventoryResult::SelfOnlyUnavailable) => view! {
+                                    <div class="subworkflow">
+                                        <p class="muted">"You can issue and revoke your own tokens at this scope. View your token IDs on your " <a href="/-/account">"Account page"</a> " or revoke one directly by Token ID below."</p>
+                                        <RetireOwnTokenById client=self_retire_client/>
+                                    </div>
                                 }.into_any(),
-                                Ok(tokens) if tokens.is_empty() => view! {
+                                Ok(TokenInventoryResult::Listed(tokens)) if tokens.is_empty() => view! {
                                     <EmptyState
                                         title="No access tokens".to_string()
                                         detail="Issue a short-lived credential for yourself or a service account."
@@ -163,7 +184,7 @@ fn AccessTokenSettings(client: ApiClient, scope: String) -> impl IntoView {
                                     />
                                 }
                                 .into_any(),
-                                Ok(tokens) => view! {
+                                Ok(TokenInventoryResult::Listed(tokens)) => view! {
                                     <div class="binding-list">
                                         {tokens.iter().cloned().map(|token| view! {
                                             <AccessTokenCard client=client.clone() token=token/>
@@ -184,6 +205,66 @@ fn AccessTokenSettings(client: ApiClient, scope: String) -> impl IntoView {
                 })}
             </section>
         </div>
+    }
+}
+
+#[component]
+fn RetireOwnTokenById(client: ApiClient) -> impl IntoView {
+    let token_id = RwSignal::new(String::new());
+    let pending = RwSignal::new(None::<PendingPlan>);
+    let error = RwSignal::new(None::<String>);
+    let busy = RwSignal::new(false);
+    let draft_epoch = watch_draft(
+        move || {
+            let _ = token_id.get();
+        },
+        pending,
+        error,
+    );
+    let plan_client = client.clone();
+    let on_plan = move |event: SubmitEvent| {
+        event.prevent_default();
+        let id = token_id.get_untracked().trim().to_string();
+        if id.is_empty() {
+            error.set(Some("Enter a token ID to retire".to_string()));
+            return;
+        }
+        let key = idempotency_key("access-token-retire-self");
+        let request = aos_hub_api::PlanRetireAccessTokenRequest {
+            token_id: id,
+            expected_resource_version: "active".to_string(),
+            idempotency_key: key.clone(),
+        };
+        begin_plan(
+            plan_client.clone(),
+            aos_hub_api::IDENTITY_SERVICE_PLAN_RETIRE_ACCESS_TOKEN_PATH,
+            request,
+            key,
+            pending,
+            error,
+            busy,
+            Some(draft_epoch),
+        );
+    };
+    let apply = apply_retirement(client, pending, error, busy);
+
+    view! {
+        <form class="stacked-form" on:submit=on_plan>
+            <label>
+                <span>"Revoke own token by ID"</span>
+                <input
+                    required
+                    placeholder="Token ID from /-/account"
+                    prop:value=move || token_id.get()
+                    on:input=move |event| token_id.set(event_target_value(&event))
+                />
+            </label>
+            <button class="danger-button" type="submit" disabled=move || busy.get()>
+                "Review retirement"
+            </button>
+        </form>
+        {move || error.get().map(|detail| view! { <InlineError detail=detail/> })}
+        <PlanReview pending=pending busy=busy on_apply=apply/>
     }
 }
 
@@ -215,6 +296,7 @@ fn AccessTokenCard(client: ApiClient, token: aos_hub_api::TokenInfo) -> impl Int
             pending,
             error,
             busy,
+            None,
         );
     };
     let apply = apply_retirement(client, pending, error, busy);
@@ -252,24 +334,87 @@ fn AccessTokenCard(client: ApiClient, token: aos_hub_api::TokenInfo) -> impl Int
     }
 }
 
+const PERMISSION_GROUPS: &[(&str, &[(&str, &str)])] = &[
+    (
+        "Registry & publishing",
+        &[
+            ("read", "Read (read)"),
+            ("publish", "Publish releases & cache objects (publish)"),
+            ("channel.advance", "Advance channels (channel.advance)"),
+            ("keys.manage", "Manage signing keys (keys.manage)"),
+            ("registry.configure", "Configure registry / caches (registry.configure)"),
+        ],
+    ),
+    (
+        "Infrastructure & delivery",
+        &[
+            ("binding.read", "Read bindings (binding.read)"),
+            ("binding.manage", "Manage bindings (binding.manage)"),
+            ("binding.grant", "Grant bindings (binding.grant)"),
+            ("domain.read", "Read domains (domain.read)"),
+            ("domain.manage", "Manage domains (domain.manage)"),
+            ("network_policy.read", "Read network policies (network_policy.read)"),
+            ("network_policy.manage", "Manage network policies (network_policy.manage)"),
+            ("network_policy.grant", "Grant network policies (network_policy.grant)"),
+            ("endpoint.read", "Read endpoints (endpoint.read)"),
+            ("endpoint.manage", "Manage endpoints (endpoint.manage)"),
+            ("endpoint.grant", "Grant endpoints (endpoint.grant)"),
+            ("gateway.read", "Read gateways (gateway.read)"),
+            ("gateway.manage", "Manage gateways (gateway.manage)"),
+            ("gateway.grant", "Grant gateways (gateway.grant)"),
+            ("placement.read", "Read placements (placement.read)"),
+            ("placement.manage", "Manage placements (placement.manage)"),
+            ("route.read", "Read routes (route.read)"),
+            ("route.manage", "Manage routes (route.manage)"),
+        ],
+    ),
+    (
+        "Identity & audit",
+        &[
+            ("tokens.self", "Manage own tokens (tokens.self)"),
+            ("tokens.manage", "Manage scope tokens (tokens.manage)"),
+            ("members.manage", "Manage members & webhooks (members.manage)"),
+            ("audit.read", "Read audit & operations (audit.read)"),
+            ("iam.admin", "IAM & danger-zone admin (iam.admin)"),
+        ],
+    ),
+];
+
 #[component]
 fn IssueAccessToken(client: ApiClient, scope: String, default_owner: String) -> impl IntoView {
     let can_choose_owner = client.allows("tokens.manage");
     let authenticated_owner = default_owner.clone();
     let owner = RwSignal::new(default_owner);
-    let permissions = RwSignal::new("read".to_string());
+    let selected_permissions = RwSignal::new(vec!["read".to_string()]);
+    let custom_permissions = RwSignal::new(String::new());
     let ttl_seconds = RwSignal::new("3600".to_string());
     let comment = RwSignal::new(String::new());
     let pending = RwSignal::new(None::<PendingPlan>);
     let issued = RwSignal::new(None::<aos_hub_api::AccessTokenResponse>);
     let error = RwSignal::new(None::<String>);
     let busy = RwSignal::new(false);
+    let draft_epoch = watch_draft(
+        move || {
+            let _ = owner.get();
+            let _ = selected_permissions.get();
+            let _ = custom_permissions.get();
+            let _ = ttl_seconds.get();
+            let _ = comment.get();
+        },
+        pending,
+        error,
+    );
     let plan_client = client.clone();
 
     let on_plan = move |event: SubmitEvent| {
         event.prevent_default();
 
-        let permissions = match parse_permissions(&permissions.get_untracked()) {
+        let combined = format!(
+            "{} {}",
+            selected_permissions.get_untracked().join(" "),
+            custom_permissions.get_untracked(),
+        );
+        let permissions = match parse_permissions(&combined) {
             Ok(permissions) => permissions,
             Err(detail) => {
                 error.set(Some(detail));
@@ -316,6 +461,7 @@ fn IssueAccessToken(client: ApiClient, scope: String, default_owner: String) -> 
             pending,
             error,
             busy,
+            Some(draft_epoch),
         );
     };
 
@@ -364,14 +510,49 @@ fn IssueAccessToken(client: ApiClient, scope: String, default_owner: String) -> 
                         on:input=move |event| owner.set(event_target_value(&event))
                     />
                 </label>
-                <label>
-                    <span>"Permissions"</span>
-                    <textarea
-                        required
-                        prop:value=move || permissions.get()
-                        on:input=move |event| permissions.set(event_target_value(&event))
-                    ></textarea>
-                    <small>"Separate permissions with commas or spaces. The token cannot exceed your current permissions."</small>
+                <div class="full-field">
+                    <span class="field-label">"Permissions"</span>
+                    <small>"The token cannot exceed your current live grants."</small>
+                    {PERMISSION_GROUPS.iter().map(|(group_label, verbs)| {
+                        let group_label = *group_label;
+                        view! {
+                            <fieldset class="choice-field">
+                                <legend>{group_label}</legend>
+                                <div class="checkbox-grid">
+                                    {verbs.iter().map(|(verb, label)| {
+                                        let verb_str = *verb;
+                                        let label = *label;
+                                        view! {
+                                            <label class="checkbox-field">
+                                                <input
+                                                    type="checkbox"
+                                                    prop:checked=move || selected_permissions.get().iter().any(|item| item == verb_str)
+                                                    on:change=move |event| {
+                                                        let checked = event_target_checked(&event);
+                                                        selected_permissions.update(|items| {
+                                                            items.retain(|item| item != verb_str);
+                                                            if checked {
+                                                                items.push(verb_str.to_string());
+                                                            }
+                                                        });
+                                                    }
+                                                />
+                                                <span>{label}</span>
+                                            </label>
+                                        }
+                                    }).collect_view()}
+                                </div>
+                            </fieldset>
+                        }
+                    }).collect_view()}
+                </div>
+                <label class="full-field">
+                    <span>"Additional custom permissions (optional)"</span>
+                    <input
+                        placeholder="Comma- or space-separated extra verbs"
+                        prop:value=move || custom_permissions.get()
+                        on:input=move |event| custom_permissions.set(event_target_value(&event))
+                    />
                 </label>
                 <label>
                     <span>"Lifetime (seconds)"</span>
@@ -410,8 +591,16 @@ fn IssuedToken(token: aos_hub_api::AccessTokenResponse) -> impl IntoView {
             <h3>"Copy this token now"</h3>
             <p>"The Hub cannot return this secret again after this browser session leaves the page."</p>
             <div class="resource-identity">
-                <div><span>"Token ID"</span><code>{token.token_id}</code></div>
-                <div><span>"Secret"</span><code>{token.secret}</code></div>
+                <div class="copy-row">
+                    <span>"Token ID"</span>
+                    <code>{token.token_id.clone()}</code>
+                    <CopyButton value=token.token_id label="Copy ID" aria_label="Copy token ID"/>
+                </div>
+                <div class="copy-row">
+                    <span>"Secret"</span>
+                    <code>{token.secret.clone()}</code>
+                    <CopyButton value=token.secret label="Copy secret" aria_label="Copy one-time token secret"/>
+                </div>
             </div>
             <button class="secondary-button" type="button" on:click=move |_| reload()>
                 "I stored the secret"
@@ -444,6 +633,7 @@ fn parse_ttl(value: &str) -> Result<i64, String> {
         .ok_or_else(|| "Token lifetime must be a non-negative number".to_string())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn begin_plan<RequestMessage>(
     client: ApiClient,
     path: &'static str,
@@ -452,9 +642,11 @@ fn begin_plan<RequestMessage>(
     pending: RwSignal<Option<PendingPlan>>,
     error: RwSignal<Option<String>>,
     busy: RwSignal<bool>,
+    draft_epoch: Option<RwSignal<u64>>,
 ) where
     RequestMessage: serde::Serialize + 'static,
 {
+    let planned_epoch = draft_epoch.map(|epoch| epoch.get_untracked());
     error.set(None);
     pending.set(None);
     busy.set(true);
@@ -465,9 +657,14 @@ fn begin_plan<RequestMessage>(
             .await
             .map_err(|failure| failure.to_string())
             .and_then(|response| PendingPlan::from_response(response, key));
-        match result {
-            Ok(reviewed) => pending.set(Some(reviewed)),
-            Err(detail) => error.set(Some(detail)),
+        let is_current = draft_epoch
+            .zip(planned_epoch)
+            .is_none_or(|(epoch, planned)| epoch.get_untracked() == planned);
+        if is_current {
+            match result {
+                Ok(reviewed) => pending.set(Some(reviewed)),
+                Err(detail) => error.set(Some(detail)),
+            }
         }
         busy.set(false);
     });

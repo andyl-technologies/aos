@@ -3,6 +3,54 @@
 use super::*;
 
 impl RpcService {
+    /// Lists live direct membership grants at one authorization scope.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RpcError::InvalidArgument`] for an invalid scope, principal
+    /// kind filter, or page token; an authentication or authorization error
+    /// when the caller lacks `members.manage` at the scope; and
+    /// [`RpcError::Internal`] on database failure.
+    pub async fn list_memberships(
+        &self,
+        auth: Option<&str>,
+        req: pb::ListMembershipsRequest,
+    ) -> Result<pb::ListMembershipsResponse, RpcError> {
+        let claims = self.require_claims(auth)?;
+        let scope = parse_authorization_scope(&req.scope)?;
+        let principal_kind = match req.principal_kind.trim() {
+            "" => None,
+            kind @ ("user" | "service_account") => Some(kind),
+            other => {
+                return Err(RpcError::invalid(format!(
+                    "unknown principal kind '{other}'"
+                )));
+            }
+        };
+        self.require_permission(&claims, Permission::MembersManage, &scope)
+            .await?;
+        let memberships = self
+            .db
+            .list_memberships_at_scope(scope.as_str(), principal_kind)
+            .await
+            .map_err(RpcError::internal)?
+            .into_iter()
+            .map(|record| pb::MembershipResponse {
+                principal_kind: record.principal_kind,
+                principal_ref: record.principal_ref,
+                scope: record.scope,
+                role: record.role.clone(),
+                resource_version: record.role,
+            })
+            .collect();
+        let (memberships, next_page_token) =
+            paginate(memberships, req.page_size, &req.page_token)?;
+        Ok(pb::ListMembershipsResponse {
+            memberships,
+            next_page_token,
+        })
+    }
+
     /// Reads one direct membership grant and its exact revision.
     pub async fn get_membership(
         &self,

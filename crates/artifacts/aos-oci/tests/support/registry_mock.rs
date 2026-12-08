@@ -86,6 +86,9 @@ pub struct RegistryState {
     pub interrupt_blob_once: AtomicBool,
     pub stall_blob_once: AtomicBool,
     pub fail_patch_once: AtomicBool,
+    pub patch_delay_millis: AtomicU64,
+    pub active_delayed_patches: AtomicU64,
+    pub peak_delayed_patches: AtomicU64,
     pub cancel_failures_remaining: AtomicU64,
     pub delay_cancel_response_once: AtomicBool,
     pub cancel_response_stalled: Notify,
@@ -219,6 +222,9 @@ impl TestRegistry {
             interrupt_blob_once: AtomicBool::new(interrupt_blob_once),
             stall_blob_once: AtomicBool::new(false),
             fail_patch_once: AtomicBool::new(fail_patch_once),
+            patch_delay_millis: AtomicU64::new(0),
+            active_delayed_patches: AtomicU64::new(0),
+            peak_delayed_patches: AtomicU64::new(0),
             cancel_failures_remaining: AtomicU64::new(0),
             delay_cancel_response_once: AtomicBool::new(false),
             cancel_response_stalled: Notify::new(),
@@ -619,6 +625,7 @@ fn manifest_response(
         return Response::builder()
             .status(StatusCode::OK)
             .header(CONTENT_TYPE, media_type)
+            .header(CONTENT_LENGTH, bytes.len())
             .header("docker-content-digest", digest.to_string())
             .body(if method == Method::HEAD {
                 Body::empty()
@@ -761,6 +768,15 @@ async fn upload_response(
         return builder.body(Body::empty()).expect("query upload response");
     }
     if method == Method::PATCH {
+        let delay = state.patch_delay_millis.load(Ordering::SeqCst);
+        if delay != 0 {
+            let active = state.active_delayed_patches.fetch_add(1, Ordering::SeqCst) + 1;
+            state
+                .peak_delayed_patches
+                .fetch_max(active, Ordering::SeqCst);
+            tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
+            state.active_delayed_patches.fetch_sub(1, Ordering::SeqCst);
+        }
         if state.stall_patch_once.swap(false, Ordering::SeqCst) {
             return std::future::pending::<Response<Body>>().await;
         }

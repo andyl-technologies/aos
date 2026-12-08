@@ -961,7 +961,11 @@ impl Database {
                 "UPDATE binary_caches SET name = ?3, visibility = ?4, priority = ?5,
              compression = ?6, want_mass_query = ?7,
              resource_version = resource_version + 1, updated_at = ?8
-             WHERE id = ?1 AND resource_version = ?2 AND deleted_at IS NULL",
+             WHERE id = ?1 AND resource_version = ?2 AND deleted_at IS NULL
+               AND (?4 = 'public' OR NOT EXISTS (
+                 SELECT 1 FROM routes r
+                 WHERE r.cache_id = ?1 AND r.enabled = 1
+                   AND r.access_policy_kind = 'public'))",
                 &vals![
                     id,
                     expected_version,
@@ -975,6 +979,59 @@ impl Database {
             )
             .await?
             == 1)
+    }
+
+    /// Returns whether a registry or binary-cache surface currently has
+    /// `public` visibility.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error on database failure.
+    pub async fn surface_is_public(&self, surface: SurfaceTarget) -> Result<bool> {
+        match surface {
+            SurfaceTarget::Registry(registry_id) => Ok(self
+                .registry_by_id(registry_id)
+                .await?
+                .is_some_and(|registry| registry.visibility == "public")),
+            SurfaceTarget::BinaryCache(cache_id) => Ok(self
+                .binary_cache_by_id(cache_id)
+                .await?
+                .is_some_and(|cache| cache.visibility == "public")),
+        }
+    }
+
+    /// Returns whether a surface currently has at least one enabled route with
+    /// an anonymous (`public`) access policy.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error on database failure.
+    pub async fn surface_has_enabled_public_route(&self, surface: SurfaceTarget) -> Result<bool> {
+        let row = match surface {
+            SurfaceTarget::Registry(registry_id) => {
+                self.backend
+                    .query_opt(
+                        "SELECT 1 FROM routes
+                         WHERE registry_id = ?1 AND enabled = 1
+                           AND access_policy_kind = 'public'
+                         LIMIT 1",
+                        &vals![registry_id],
+                    )
+                    .await?
+            }
+            SurfaceTarget::BinaryCache(cache_id) => {
+                self.backend
+                    .query_opt(
+                        "SELECT 1 FROM routes
+                         WHERE cache_id = ?1 AND enabled = 1
+                           AND access_policy_kind = 'public'
+                         LIMIT 1",
+                        &vals![cache_id],
+                    )
+                    .await?
+            }
+        };
+        Ok(row.is_some())
     }
 
     /// Tombstones an unreferenced binary cache with optimistic concurrency.
@@ -1003,7 +1060,12 @@ impl Database {
                AND NOT EXISTS (SELECT 1 FROM cache_write_tickets ticket
                  WHERE ticket.cache_id = ?1 AND (ticket.active_cache_slot = 1 OR
                    (ticket.state = 'completed'
-                     AND ticket.covered_inventory_generation IS NULL)))",
+                     AND ticket.covered_inventory_generation IS NULL)))
+               AND NOT EXISTS (SELECT 1 FROM direct_upload_sessions session
+                 WHERE session.state NOT IN ('committed', 'aborted')
+                   AND (session.cache_id = ?1
+                     OR session.cache_ticket_id IN (
+                       SELECT ticket_id FROM cache_write_tickets WHERE cache_id = ?1)))",
                 &vals![id, expected_version, now],
             )
             .await?
@@ -2960,6 +3022,12 @@ impl Database {
         .to_string();
         let reservation_id = format!("route-url:{}", Uuid::new_v4().simple());
         let (registry_id, cache_id) = surface.ids();
+        if spec.enabled
+            && spec.access_policy_kind == "public"
+            && !self.surface_is_public(surface).await?
+        {
+            bail!("an enabled public route requires a public surface");
+        }
         let now = unix_now();
         let endpoint = self
             .endpoint(&spec.endpoint_id)
@@ -3000,13 +3068,23 @@ impl Database {
         );
         self.backend
             .checked_batch(&[
+                // Lock the owning surface row while admitting an enabled route
+                // so concurrent visibility narrowing and route creation
+                // serialize on the same row.
                 Statement::new(
                     "UPDATE registries SET updated_at = updated_at
-                     WHERE id = ?1 AND ?2 = 1 AND ?3 = 1",
-                    vals![registry_id, spec.serves_oci, spec.enabled],
+                     WHERE id = ?1 AND ?2 = 1",
+                    vals![registry_id, spec.enabled],
+                )
+                .unchecked(),
+                Statement::new(
+                    "UPDATE binary_caches SET updated_at = updated_at
+                     WHERE id = ?1 AND ?2 = 1",
+                    vals![cache_id, spec.enabled],
                 )
                 .unchecked(),
                 reservation_statement.unchecked(),
+                // KEYTEXT64 casts keep nullable route IDs typed in PostgreSQL.
                 Statement::new(
                     "INSERT INTO routes (id, url_reservation_id, resource_version,
                  endpoint_id, endpoint_generation, endpoint_ingress_kind, consumer_scope_key,
@@ -3022,7 +3100,7 @@ impl Database {
                  SELECT ?1, ?2, 1, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12,
                    ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24,
                    ?25, ?26, ?27, ?28, ?29, ?30, ?31, ?32, ?32
-                 WHERE (?33 IS NULL OR EXISTS (
+                 WHERE (CAST(?33 AS VARCHAR(64)) IS NULL OR EXISTS (
                    SELECT 1 FROM routes predecessor
                    WHERE predecessor.id = ?33 AND predecessor.resource_version = ?34
                      AND predecessor.enabled = 1
@@ -3033,7 +3111,15 @@ impl Database {
                      SELECT 1 FROM routes active
                      JOIN route_oci_capabilities capability
                        ON capability.route_id = active.id
-                     WHERE active.registry_id = ?13 AND active.enabled = 1))",
+                     WHERE active.registry_id = ?13 AND active.enabled = 1))
+                   AND (?31 = 0 OR ?16 != 'public'
+                     OR EXISTS (
+                       SELECT 1 FROM registries surface
+                       WHERE surface.id = ?13 AND surface.visibility = 'public')
+                     OR EXISTS (
+                       SELECT 1 FROM binary_caches surface
+                       WHERE surface.id = ?14 AND surface.visibility = 'public'
+                         AND surface.deleted_at IS NULL))",
                     vals![
                         id,
                         reservation_id,
@@ -3076,7 +3162,7 @@ impl Database {
                 Statement::new(
                     "INSERT INTO route_oci_capabilities (route_id, serves_web, created_at)
                      SELECT ?1, ?2, ?3 WHERE ?4 = 1
-                       AND EXISTS (SELECT 1 FROM routes WHERE id = ?1)",
+                       AND EXISTS (SELECT 1 FROM routes WHERE id = CAST(?1 AS VARCHAR(64)))",
                     vals![id, spec.serves_web, now, spec.serves_oci],
                 )
                 .unchecked(),
@@ -3084,7 +3170,7 @@ impl Database {
                     "INSERT INTO route_replacements
                      (successor_route_id, predecessor_route_id,
                       predecessor_resource_version, created_at)
-                     SELECT ?1, ?2, ?3, ?4 WHERE ?2 IS NOT NULL
+                     SELECT ?1, ?2, ?3, ?4 WHERE CAST(?2 AS VARCHAR(64)) IS NOT NULL
                        AND EXISTS (SELECT 1 FROM routes WHERE id = ?1)",
                     vals![
                         id,
@@ -3160,6 +3246,7 @@ impl Database {
                     ],
                 )
                 .unchecked(),
+                // Absent gateway IDs need an explicit KEYTEXT64 type in PostgreSQL.
                 Statement::new(
                     "INSERT INTO gateway_scope_grant_pins
                      (pin_id, gateway_id, generation, consumer_scope_key,
@@ -3168,7 +3255,8 @@ impl Database {
                       resource_version)
                      SELECT ?1, ?2, ?3, ?4, grant_generation, 'active', 'route',
                        ?5, 1, ?6, 1 FROM gateway_revision_route_scopes
-                     WHERE ?2 IS NOT NULL AND gateway_id = ?2 AND generation = ?3
+                     WHERE CAST(?2 AS VARCHAR(64)) IS NOT NULL
+                       AND gateway_id = CAST(?2 AS VARCHAR(64)) AND generation = ?3
                        AND consumer_scope_key = ?4 AND state = 'active' AND ?7 = 1",
                     vals![
                         format!("gateway-pin:{}", Uuid::new_v4().simple()),
@@ -3212,6 +3300,7 @@ impl Database {
                     ],
                 )
                 .unchecked(),
+                // Public routes have no access boundary, so type that NULL explicitly.
                 Statement::new(
                     "INSERT INTO network_policy_serving_pins
                      (pin_id, boundary_id, revision, consumer_scope_key,
@@ -3225,7 +3314,8 @@ impl Database {
                      JOIN network_policy_revision_lifecycle l
                        ON l.boundary_id = s.boundary_id AND l.revision = ?3
                       AND l.state = 'active'
-                     WHERE ?2 IS NOT NULL AND s.boundary_id = ?2
+                     WHERE CAST(?2 AS VARCHAR(64)) IS NOT NULL
+                       AND s.boundary_id = CAST(?2 AS VARCHAR(64))
                        AND s.consumer_scope_key = ?4 AND s.state = 'active' AND ?9 = 1",
                     vals![
                         format!("boundary-pin:{}", Uuid::new_v4().simple()),
@@ -3517,7 +3607,13 @@ impl Database {
         })
         .to_string();
         let now = unix_now();
-        let (registry_id, _) = existing.surface.ids();
+        let (registry_id, cache_id) = existing.surface.ids();
+        if spec.enabled
+            && spec.access_policy_kind == "public"
+            && !self.surface_is_public(existing.surface).await?
+        {
+            bail!("an enabled public route requires a public surface");
+        }
         let endpoint = self
             .endpoint(&spec.endpoint_id)
             .await?
@@ -3533,10 +3629,19 @@ impl Database {
         }))?;
         self.backend
             .checked_batch(&[
+                // Lock the owning surface row while enabling/updating a route
+                // so concurrent visibility narrowing and route updates
+                // serialize on the same row.
                 Statement::new(
                     "UPDATE registries SET updated_at = updated_at
-                     WHERE id = ?1 AND ?2 = 1 AND ?3 = 1",
-                    vals![registry_id, spec.serves_oci, spec.enabled],
+                     WHERE id = ?1 AND ?2 = 1",
+                    vals![registry_id, spec.enabled],
+                )
+                .unchecked(),
+                Statement::new(
+                    "UPDATE binary_caches SET updated_at = updated_at
+                     WHERE id = ?1 AND ?2 = 1",
+                    vals![cache_id, spec.enabled],
                 )
                 .unchecked(),
                 Statement::new(
@@ -3630,6 +3735,16 @@ impl Database {
                  WHERE id = ?1 AND resource_version = ?31
                    AND (?32 = 0 OR EXISTS (
                      SELECT 1 FROM route_oci_capabilities WHERE route_id = ?1))
+                   AND (?29 = 0 OR ?14 != 'public'
+                     OR EXISTS (
+                       SELECT 1 FROM registries surface
+                       WHERE surface.id = routes.registry_id
+                         AND surface.visibility = 'public')
+                     OR EXISTS (
+                       SELECT 1 FROM binary_caches surface
+                       WHERE surface.id = routes.cache_id
+                         AND surface.visibility = 'public'
+                         AND surface.deleted_at IS NULL))
                    AND EXISTS (
                    SELECT 1 FROM route_configurations WHERE route_id = ?1
                      AND configuration_generation = ?2 AND configuration_digest = ?3)",
@@ -4001,9 +4116,17 @@ impl Database {
             }
         };
         let (registry_id, cache_id) = surface.ids();
-        let surface_predicate = match surface {
-            SurfaceTarget::Registry(_) => "registry_id = ?1 AND cache_id IS NULL",
-            SurfaceTarget::BinaryCache(_) => "registry_id IS NULL AND cache_id = ?2",
+        let (surface_id, surface_predicate, update_route_predicate) = match surface {
+            SurfaceTarget::Registry(id) => (
+                id,
+                "registry_id = ?1 AND cache_id IS NULL",
+                "r.registry_id = ?1 AND r.cache_id IS NULL",
+            ),
+            SurfaceTarget::BinaryCache(id) => (
+                id,
+                "registry_id IS NULL AND cache_id = ?1",
+                "r.registry_id IS NULL AND r.cache_id = ?1",
+            ),
         };
         let route_surface_predicate = match surface {
             SurfaceTarget::Registry(_) => "r.registry_id = ?1 AND r.cache_id IS NULL",
@@ -4014,15 +4137,15 @@ impl Database {
             self.backend
                 .execute(
                     &format!(
-                        "UPDATE route_advertisements SET route_id = ?4,
-                         resource_version = resource_version + 1, updated_at = ?5
-                         WHERE {surface_predicate} AND audience = ?3
-                           AND resource_version = ?6 AND EXISTS (
-                             SELECT 1 FROM routes r WHERE r.id = ?4
-                               AND {route_surface_predicate}
+                        "UPDATE route_advertisements SET route_id = ?3,
+                         resource_version = resource_version + 1, updated_at = ?4
+                         WHERE {surface_predicate} AND audience = ?2
+                           AND resource_version = ?5 AND EXISTS (
+                             SELECT 1 FROM routes r WHERE r.id = ?3
+                               AND {update_route_predicate}
                                AND r.enabled = 1 AND {capability} = 1)"
                     ),
-                    &vals![registry_id, cache_id, audience, route_id, now, expected],
+                    &vals![surface_id, audience, route_id, now, expected],
                 )
                 .await?
         } else {
@@ -4057,19 +4180,18 @@ impl Database {
         surface: SurfaceTarget,
         audience: &str,
     ) -> Result<Option<RouteAdvertisementRecord>> {
-        let (registry_id, cache_id) = surface.ids();
-        let surface_predicate = match surface {
-            SurfaceTarget::Registry(_) => "registry_id = ?1 AND cache_id IS NULL",
-            SurfaceTarget::BinaryCache(_) => "registry_id IS NULL AND cache_id = ?2",
+        let (surface_id, surface_predicate) = match surface {
+            SurfaceTarget::Registry(id) => (id, "registry_id = ?1 AND cache_id IS NULL"),
+            SurfaceTarget::BinaryCache(id) => (id, "registry_id IS NULL AND cache_id = ?1"),
         };
         self.backend
             .query_opt(
                 &format!(
                     "SELECT registry_id, cache_id, audience, route_id,
                  resource_version, created_at, updated_at FROM route_advertisements
-                 WHERE {surface_predicate} AND audience = ?3"
+                 WHERE {surface_predicate} AND audience = ?2"
                 ),
-                &vals![registry_id, cache_id, audience],
+                &vals![surface_id, audience],
             )
             .await?
             .map(|row| {
@@ -4264,10 +4386,11 @@ impl Database {
         surface: SurfaceTarget,
         audience: &str,
     ) -> Result<Option<ReadyRouteAdvertisementIdentity>> {
-        let (registry_id, cache_id) = surface.ids();
-        let surface_predicate = match surface {
-            SurfaceTarget::Registry(_) => "cr.registry_id = ?1 AND cr.cache_id IS NULL",
-            SurfaceTarget::BinaryCache(_) => "cr.registry_id IS NULL AND cr.cache_id = ?2",
+        // Bind only the selected identity. PostgreSQL cannot infer the type of
+        // an unused NULL parameter left by the other surface branch.
+        let (surface_id, surface_predicate) = match surface {
+            SurfaceTarget::Registry(id) => (id, "cr.registry_id = ?1 AND cr.cache_id IS NULL"),
+            SurfaceTarget::BinaryCache(id) => (id, "cr.registry_id IS NULL AND cr.cache_id = ?1"),
         };
         self.backend
             .query_opt(
@@ -4291,7 +4414,7 @@ impl Database {
                   AND ao.configuration_digest = h.configuration_digest
                   AND ao.access_policy_digest = h.access_policy_digest
                   AND ao.state = 'verified'
-                 WHERE {surface_predicate} AND cr.audience = ?3
+                 WHERE {surface_predicate} AND cr.audience = ?2
                    AND r.enabled = 1
                    AND (r.mode <> 'direct' OR EXISTS (
                      SELECT 1 FROM direct_route_evidence de
@@ -4316,7 +4439,7 @@ impl Database {
                        AND eo.state = 'healthy' AND eo.listener_observed = 1
                        AND (e.scheme = 'http' OR eo.tls_observed = 1)))"
                 ),
-                &vals![registry_id, cache_id, audience],
+                &vals![surface_id, audience],
             )
             .await?
             .map(|row| {

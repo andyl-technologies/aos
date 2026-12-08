@@ -76,6 +76,7 @@ fn to_engine_command(command: &ReleaseCommand) -> engine::ReleaseCommand {
                 accept_transaction: args.accept_transaction,
                 work: args.work_config.work.clone(),
                 config: args.work_config.config.clone(),
+                direct_upload: args.direct_upload.options(),
             })
         }
         ReleaseCommand::Publish(args) => {
@@ -84,6 +85,7 @@ fn to_engine_command(command: &ReleaseCommand) -> engine::ReleaseCommand {
                 to: args.to.clone(),
                 work: args.work_config.work.clone(),
                 config: args.work_config.config.clone(),
+                direct_upload: args.direct_upload.options(),
             })
         }
         ReleaseCommand::Status(args) => engine::ReleaseCommand::Status(engine::ReleaseWorkArgs {
@@ -463,6 +465,7 @@ fn to_engine_step_command(command: &ReleaseStepCommand) -> engine::ReleaseStepCo
                         token: args.surface_access.token.clone(),
                         config: args.surface_access.config.clone(),
                         output: args.output.clone(),
+                        direct_upload: args.direct_upload.options(),
                     })
                 }
             })
@@ -536,6 +539,7 @@ fn to_engine_step_command(command: &ReleaseStepCommand) -> engine::ReleaseStepCo
                 token: args.surface_access.token.clone(),
                 config: args.surface_access.config.clone(),
                 output: args.output.clone(),
+                direct_upload: args.direct_upload.options(),
             })
         }
         ReleaseStepCommand::QualifyRun(args) => {
@@ -589,6 +593,7 @@ fn to_engine_step_command(command: &ReleaseStepCommand) -> engine::ReleaseStepCo
                 token: args.surface_access.token.clone(),
                 config: args.surface_access.config.clone(),
                 output: args.output.clone(),
+                direct_upload: args.direct_upload.options(),
             })
         }
         ReleaseStepCommand::Channel { command } => {

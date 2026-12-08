@@ -1,33 +1,41 @@
 # Operate AOS Hub in production
 
-AOS Hub has two deployment models:
+AOS Hub supports three deployment modes:
 
-- the native server is one process with a SQLite system of record and local or
-  S3-compatible storage;
-- the Cloudflare Worker uses Durable Object SQLite, R2, KV, provider rate
-  limits, and scheduled maintenance.
+- **Native-Only** — a single native `aos-hub` process backed by SQLite or
+  PostgreSQL (`--database-url-file`) and local or S3-compatible object storage;
+- **Native + Cloudflare Workers Hybrid** — a Native Hub (typically backed by
+  PostgreSQL) behind a Cloudflare Worker public edge and R2 delivery surface;
+- **Workers-Only** — a standalone Cloudflare Worker using Durable Object
+  SQLite, R2, KV, provider rate limits, and scheduled maintenance.
 
-Choose the model before provisioning data. The local `aos-hub` command
-cannot open a Worker's Durable Object database, and the native state
-directory is not a Worker backup format. Both models are administered through
-the console and the remote `aos hub` client; the examples below assume an
-`aos hub login` session with sufficient authority.
+Choose the mode before provisioning data. The local `aos-hub` command cannot
+open a Workers-Only Durable Object database, and a native SQLite state
+directory is not a Worker backup format. All three modes are administered
+through the console, the Connect API, and the remote `aos hub` client; the
+examples below assume an `aos hub login` session with sufficient authority.
 
 Use [Trust an internal AOS Hub deployment](trust.md) to assign signing,
 administrative, storage, and client-bootstrap authority before deployment.
 
 ## Choose a topology
 
-Use the native server when the organization wants direct control of the
-database, storage, service lifecycle, and network. It is a single-instance
-SQLite service today. Do not place two native Hub processes over the same state
-directory or shared SQLite file, and do not describe it as active-active.
+Use **Native-Only** when the organization wants direct control of the database,
+storage, service lifecycle, and network. With SQLite, run a single native
+process per state directory (do not place two processes over one SQLite file).
+With PostgreSQL (`--database-url-file`), configure your PostgreSQL primary and
+backup topology separately from the Hub process.
 
-Use the Worker when provider-managed edge deployment, R2 storage, and Durable
-Object serialization fit the operating model. Recovery, logs, domains, and
-resource limits then depend on the Cloudflare account and its retention.
+Use **Native + Cloudflare Workers Hybrid** when you want PostgreSQL and native
+control-plane authority paired with Cloudflare Workers edge caching and R2
+artifact delivery; see the
+[hybrid deployment runbook](../../maintainers/aos-hub-hybrid-deployment.md).
 
-For either model, separate the Hub system of record, object storage, public DNS
+Use **Workers-Only** when provider-managed edge deployment, R2 storage, and
+Durable Object serialization fit the operating model. Recovery, logs, domains,
+and resource limits then depend on the Cloudflare account and its retention.
+
+For every mode, separate the Hub system of record, object storage, public DNS
 and TLS, authentication material, backups, and observability.
 
 ## Put the native server behind TLS
@@ -48,7 +56,7 @@ bind the native service to loopback and set its public origin:
 
 Terminate TLS in a reverse proxy or load balancer that preserves the original
 `Host` header, supports streaming bodies, allows the required upload size and
-duration, and probes `/healthz` on the private listener.
+duration, and probes `/-/health` on the private listener.
 
 The native server does not currently trust forwarded client-address headers.
 Its pre-authentication rate limiter therefore sees the proxy peer rather than
@@ -58,10 +66,18 @@ proxy, and do not trust arbitrary forwarding headers at the edge.
 Verify the public path, not only loopback:
 
 ```sh
-curl -fsS http://127.0.0.1:8420/healthz
-curl -fsS https://hub.example.com/healthz
+curl -fsS http://127.0.0.1:8420/-/health
+curl -fsS https://hub.example.com/-/health
 curl -fsS https://hub.example.com/metrics | sed -n '1,40p'
 ```
+
+The canonical Native health endpoint is `/-/health`; `/healthz` remains a
+local compatibility alias. The handler checks database reachability and returns
+the current registry count. In hybrid mode, health uses the same signed ingress
+and configured public control authority as other Native control routes. An
+unsigned request to the Native origin is refused; use the public Worker route
+or an independently authenticated operator probe. Sign the exact `/-/health`
+path before sending it, with an empty GET body.
 
 Restrict `/metrics` at the proxy if operational inventory should not be public.
 The application route itself does not require authentication.
@@ -95,7 +111,8 @@ aos hub instance identity update apply \
 ```
 
 The local `aos-hub init`, `reset-root`, and `index` commands bypass public HTTP
-authorization. Limit shell and state-directory access accordingly.
+authorization. Limit shell and state-directory access accordingly; day-two
+administration runs through `aos hub`, the Connect API, or the web console.
 
 ## Configure identities and automation
 
@@ -155,15 +172,16 @@ behavior when the identity provider is unavailable.
 
 The recovery set consists of:
 
-- `hub.db` and any SQLite WAL files;
+- the SQLite database (`hub.db` and any WAL files) **or** a consistent
+  PostgreSQL dump/snapshot when running with `--database-url-file`;
 - `secret.key`, or the file named by `AOS_HUB_SECRET_KEY_FILE`;
 - local registry and cache bindings;
 - externally stored S3-compatible objects at a consistent point;
 - reverse-proxy and AOS service configuration;
 - external domains, IdP settings, and recovery identities.
 
-The safest simple backup stops the service and snapshots the complete state
-root and bound storage together:
+For a SQLite-backed native Hub, the safest simple backup stops the service and
+snapshots the complete state root and bound storage together:
 
 ```sh
 systemctl stop aos-hub.service
@@ -173,19 +191,23 @@ test -f /var/lib/aos-hub/secret.key
 # Snapshot or copy the complete state and bound storage here.
 
 systemctl start aos-hub.service
-curl -fsS http://127.0.0.1:8420/healthz
+curl -fsS http://127.0.0.1:8420/-/health
 ```
 
-If the service cannot stop, use SQLite's online-backup mechanism and a storage
-snapshot procedure with defined object/database ordering. Copying a live
-`hub.db` while ignoring its WAL files is not a backup.
+For a PostgreSQL-backed native Hub (including Hybrid mode), take a consistent
+`pg_dump --format=custom` or physical PITR basebackup plus WAL archive
+alongside `secret.key` and object storage inventory. If a SQLite service cannot
+stop, use SQLite's online-backup mechanism and a storage snapshot procedure with
+defined object/database ordering. Copying a live `hub.db` while ignoring its
+WAL files is not a backup.
 
 Test restoration on an isolated listener. Restore service-account ownership,
 start a compatible Hub build, sign in to the restored instance, and verify:
 
 ```sh
-curl -fsS http://127.0.0.1:8420/healthz
+curl -fsS http://127.0.0.1:8420/-/health
 aos hub login --hub '<restored-hub-url>'
+aos hub doctor
 aos hub org list
 aos hub registry list
 aos hub cache list
@@ -293,7 +315,7 @@ aos hub cache root create plan acme/builds STORE_HASH \
 
 For the native server, collect:
 
-- `/healthz` availability and latency;
+- `/-/health` availability and latency;
 - registry states, especially `failed` and persistent `stale`;
 - webhook pending and failed counts;
 - cache objects, bytes, GC runs, and reclaimed bytes;
@@ -312,8 +334,8 @@ systemctl show aos-hub.service \
   -p ActiveState -p SubState -p NRestarts -p Result
 ```
 
-The Worker does not expose native `/healthz` or `/metrics`. Use Workers Logs and
-metrics plus public and authenticated application probes.
+A Worker-only installation does not expose native `/-/health` or `/metrics`.
+Use Workers Logs and metrics plus public and authenticated application probes.
 
 ## Upgrade and roll back
 

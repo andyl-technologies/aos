@@ -9,18 +9,23 @@ use leptos::ev::SubmitEvent;
 use leptos::prelude::*;
 
 use crate::components::{HashValue, HelpTooltip, InlineError, ReviewedPlanCard, StatusBadge};
-use crate::mutation::{idempotency_key, PendingPlan};
+use crate::mutation::{idempotency_key, watch_draft, PendingPlan};
 use crate::transport::ApiClient;
 
 /// Renders a registry's ordered consumer-cache stack and validation result.
 #[component]
 pub(super) fn RegistryCacheStack(client: ApiClient, registry_id: String) -> impl IntoView {
+    let can_create_cache = client.allows("registry.configure");
     let stack = stack_resource(client.clone(), registry_id.clone());
     let validation = validation_resource(client.clone(), registry_id.clone());
     let caches = cache_resource(client.clone());
-    let create_href = registry_id
-        .split_once('/')
-        .map(|(organization, _)| format!("/-/org/{organization}/caches/new"));
+    let create_href = can_create_cache
+        .then(|| {
+            registry_id
+                .split_once('/')
+                .map(|(organization, _)| format!("/-/org/{organization}/caches/new"))
+        })
+        .flatten();
     let view_client = client;
     let view_registry = registry_id;
 
@@ -295,6 +300,13 @@ fn CacheStackEntry(
     let pending = RwSignal::new(None::<PendingPlan>);
     let error = RwSignal::new(None::<String>);
     let busy = RwSignal::new(false);
+    let draft_epoch = watch_draft(
+        move || {
+            let _ = before.get();
+        },
+        pending,
+        error,
+    );
     let plan_client = client.clone();
     let entry_id = entry.entry_id.clone();
 
@@ -324,6 +336,7 @@ fn CacheStackEntry(
             pending,
             error,
             busy,
+            draft_epoch,
         );
     });
     let apply = apply_callback(client, pending, error, busy, completed);
@@ -385,6 +398,17 @@ fn CacheStackAdd(
     let pending = RwSignal::new(None::<PendingPlan>);
     let error = RwSignal::new(None::<String>);
     let busy = RwSignal::new(false);
+    let draft_epoch = watch_draft(
+        move || {
+            let _ = source_kind.get();
+            let _ = managed_value.get();
+            let _ = external_value.get();
+            let _ = before.get();
+            let _ = mirror_with.get();
+        },
+        pending,
+        error,
+    );
     let plan_client = client.clone();
 
     let on_plan = move |event: SubmitEvent| {
@@ -422,6 +446,7 @@ fn CacheStackAdd(
             pending,
             error,
             busy,
+            draft_epoch,
         );
     };
     let apply = apply_callback(client, pending, error, busy, completed);
@@ -497,6 +522,7 @@ fn validate_external_url(value: &str) -> Result<String, String> {
     Ok(url.href())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn begin_plan(
     client: ApiClient,
     registry_id: String,
@@ -505,8 +531,10 @@ fn begin_plan(
     pending: RwSignal<Option<PendingPlan>>,
     error: RwSignal<Option<String>>,
     busy: RwSignal<bool>,
+    draft_epoch: RwSignal<u64>,
 ) {
     let key = idempotency_key("cache-stack-change");
+    let planned_epoch = draft_epoch.get_untracked();
     let request = aos_hub_api::PlanCreateConsumerCacheChangesetRequest {
         registry_id,
         change: Some(change),
@@ -526,7 +554,10 @@ fn begin_plan(
             .map_err(|failure| failure.to_string())
             .and_then(|response| PendingPlan::from_response(response, key));
         match result {
-            Ok(reviewed) => pending.set(Some(reviewed)),
+            Ok(reviewed) if draft_epoch.get_untracked() == planned_epoch => {
+                pending.set(Some(reviewed));
+            }
+            Ok(_) => {}
             Err(detail) => error.set(Some(detail)),
         }
         busy.set(false);

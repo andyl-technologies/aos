@@ -26,6 +26,35 @@
 use std::path::Path;
 use std::process::Command;
 
+/// Returns the active Nix store directory path without a trailing slash.
+///
+/// Resolves in order:
+/// 1. `AOS_NIX_STORE_DIR` (when set and non-empty),
+/// 2. `<AOS_ROOT>/store` (when `AOS_ROOT` is set and non-empty),
+/// 3. `NIX_STORE_DIR` (when set and non-empty),
+/// 4. `/nix/store`.
+pub fn store_dir() -> String {
+    if let Ok(explicit) = std::env::var("AOS_NIX_STORE_DIR") {
+        let trimmed = explicit.trim_end_matches('/');
+        if !trimmed.is_empty() {
+            return trimmed.to_owned();
+        }
+    }
+    if let Ok(root) = std::env::var("AOS_ROOT") {
+        let trimmed = root.trim_end_matches('/');
+        if !trimmed.is_empty() {
+            return format!("{trimmed}/store");
+        }
+    }
+    if let Ok(nix_store) = std::env::var("NIX_STORE_DIR") {
+        let trimmed = nix_store.trim_end_matches('/');
+        if !trimmed.is_empty() {
+            return trimmed.to_owned();
+        }
+    }
+    "/nix/store".to_owned()
+}
+
 /// Returns the Nix store/state env bindings derived from `AOS_ROOT`.
 ///
 /// Produces `NIX_STORE_DIR`, `NIX_STATE_DIR`, and `NIX_LOG_DIR` pairs pointing

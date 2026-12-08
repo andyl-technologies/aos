@@ -5,7 +5,8 @@
       testing = {};
       self = pkgs.nginx;
       inherit pkgs;
-    }).native-contract;
+    })
+    .native-contract;
 in
   pkgs.runCommand "nginx-config-module-check" {} ''
     test -s ${contract}/result

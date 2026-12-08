@@ -41,7 +41,8 @@
         runtimeConfiguration = args.runtimeConfiguration or [];
         evaluationInput = args.evaluationInput or null;
         osRelease =
-          args.osRelease or (
+          args.osRelease
+          or (
             if config.aos ? system
             then {inherit (config.aos.system) name version;}
             else null
@@ -62,6 +63,22 @@
         registryFiles = args.registryFiles or [];
         evidenceOverrides = args.evidenceOverrides or [];
         platform = platformFor args.targetPlatform;
+      };
+
+    companionDefinitions = args:
+      lib.optionalAttrs (args.pkgs ? aos-hub) {
+        aos-hub =
+          (import ./hub-definition.nix {
+            inherit (args) pkgs;
+            aosSystem = args.pkgs.stdenv.hostPlatform.system;
+          })
+          .config;
+        aos-hub-bootstrap =
+          (import ./hub-bootstrap-definition.nix {
+            inherit (args) pkgs;
+            aosSystem = args.pkgs.stdenv.hostPlatform.system;
+          })
+          .config;
       };
 
     buildContainer = args:

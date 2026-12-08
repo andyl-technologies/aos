@@ -36,11 +36,15 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::db::{Database, DueDelivery};
-use aos_hub_model::secret_version::{verify_secret_fingerprint, SecretVersionResolver};
+use aos_hub_model::secret_version::verify_secret_fingerprint;
+use aos_hub_model::secret_version::SecretVersionResolver;
 
-pub use aos_hub_service::webhook::{
-    backoff_secs, dispatch, sign_body, sign_body_bytes, WebhookEvent, MAX_ATTEMPTS,
-};
+pub use aos_hub_model::webhook::backoff_secs;
+pub use aos_hub_model::webhook::sign_body;
+pub use aos_hub_model::webhook::sign_body_bytes;
+pub use aos_hub_model::webhook::WebhookEvent;
+pub use aos_hub_model::webhook::MAX_ATTEMPTS;
+pub use aos_hub_service::webhook::dispatch;
 
 /// Per-request timeout for a delivery `POST`.
 const DELIVERY_TIMEOUT_SECS: u64 = 15;
@@ -203,6 +207,33 @@ async fn schedule_retry(
     Ok(())
 }
 
+/// Runs one bounded sweep of due outbound webhook deliveries.
+///
+/// Called periodically by the task supervisor inside `aos-hub serve` and by
+/// [`run_delivery_worker`].
+pub async fn deliver_due_pass(
+    db: &Database,
+    http: &reqwest::Client,
+    secrets: &dyn SecretVersionResolver,
+) {
+    let due = match db.claim_due_deliveries(now(), 100, 30).await {
+        Ok(due) => due,
+        Err(err) => {
+            tracing::warn!(error = %format!("{err:#}"), "listing due webhook deliveries");
+            return;
+        }
+    };
+    for delivery in &due {
+        if let Err(err) = deliver_one(http, db, secrets, delivery).await {
+            tracing::warn!(
+                delivery_id = delivery.id,
+                error = %format!("{err:#}"),
+                "recording webhook delivery outcome"
+            );
+        }
+    }
+}
+
 /// Run the webhook delivery worker until the process exits.
 ///
 /// Every [`WORKER_INTERVAL_SECS`] seconds it sweeps the queue for due
@@ -217,24 +248,10 @@ pub async fn run_delivery_worker(
     secrets: Arc<dyn SecretVersionResolver>,
 ) {
     let mut tick = tokio::time::interval(Duration::from_secs(WORKER_INTERVAL_SECS));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         tick.tick().await;
-        let due = match db.claim_due_deliveries(now(), 100, 30).await {
-            Ok(due) => due,
-            Err(err) => {
-                tracing::warn!(error = %format!("{err:#}"), "listing due webhook deliveries");
-                continue;
-            }
-        };
-        for delivery in &due {
-            if let Err(err) = deliver_one(&http, &db, secrets.as_ref(), delivery).await {
-                tracing::warn!(
-                    delivery_id = delivery.id,
-                    error = %format!("{err:#}"),
-                    "recording webhook delivery outcome"
-                );
-            }
-        }
+        deliver_due_pass(&db, &http, secrets.as_ref()).await;
     }
 }
 

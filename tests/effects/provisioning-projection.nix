@@ -12,7 +12,11 @@
   project = modules:
     ((evaluate false modules).extendModules {
       checkDefinitionPaths = [["aos" "provisioning"]];
-    }).config.aos.provisioning.storage;
+    })
+    .config
+    .aos
+    .provisioning
+    .storage;
   rejects = value: !(builtins.tryEval (builtins.deepSeq value true)).success;
   valid = {
     aos.provisioning.storage = {
@@ -87,7 +91,11 @@ in {
     # Models the old extension bug, which silently dropped the source-view map.
     packageImportRoots = {};
     checkDefinitionPaths = [["aos" "provisioning"]];
-  }).config.aos.provisioning.storage; true;
+  })
+  .config
+  .aos
+  .provisioning
+  .storage; true;
   provisioningTypoRejected = assert rejects (project [valid {aos.provisioning.stroage = {};}]); true;
   storageTypoRejected = assert rejects (project [valid {aos.provisioning.storage.partitons = {};}]); true;
   malformedAncestorRejected = assert rejects (project [{aos.provisioning = 42;}]); true;
@@ -115,14 +123,22 @@ in {
       _module.freeformType = lib.types.attrs;
       aos.futurePackage.enabled = true;
     }
-  ]).partitions.var.sizeMin
+  ])
+  .partitions
+  .var
+  .sizeMin
   == "8G"; true;
   trustedPathsSurviveExtension = assert rejects
   (((evaluate false [valid]).extendModules {
       checkDefinitionPaths = [["aos" "provisioning"]];
-    }).extendModules {
+    })
+    .extendModules {
       modules = [{aos.provisioning.stroage = {};}];
-    }).config.aos.provisioning.storage; true;
+    })
+  .config
+  .aos
+  .provisioning
+  .storage; true;
   falseGuardsRemainInactive = assert conditional.partitions.var.sizeMin == "8G"; true;
   mergeAndPrioritiesRemainTyped = assert merged.partitions.var.sizeMin == "12G";
   assert merged.partitions.swap.sizeMin == "2G"; true;

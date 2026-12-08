@@ -27,6 +27,22 @@
       handle = "jwt-secret";
       environment = "HUB_JWT_SECRET_FILE";
     };
+    instanceSecretKey = {
+      handle = "instance-secret-key";
+      environment = "AOS_HUB_SECRET_KEY_FILE";
+    };
+    databaseUrl = {
+      handle = "database-url";
+      environment = "HUB_DATABASE_URL_FILE";
+    };
+    hybridIngressKey = {
+      handle = "hybrid-ingress-key";
+      environment = "HUB_HYBRID_INGRESS_KEY_FILE";
+    };
+    storageWorkKey = {
+      handle = "storage-work-key";
+      environment = "HUB_STORAGE_WORK_KEY_FILE";
+    };
     deliveryAttestationKey = {
       handle = "delivery-attestation-key";
       environment = "HUB_DELIVERY_ATTESTATION_KEY_FILE";
@@ -75,6 +91,18 @@
       handle = "tls-private-key";
       environment = "HUB_TLS_PRIVATE_KEY_FILE";
     };
+    directUploadAcceptance = {
+      handle = "direct-upload-acceptance";
+      environment = "HUB_DIRECT_UPLOAD_ACCEPTANCE_FILE";
+    };
+    directUploadReviewKeys = {
+      handle = "direct-upload-review-keys";
+      environment = "HUB_DIRECT_UPLOAD_REVIEW_KEYS_FILE";
+    };
+    directUploadGuardKey = {
+      handle = "direct-upload-guard-key";
+      environment = "HUB_DIRECT_UPLOAD_GUARD_KEY_FILE";
+    };
   };
   credentialNames = builtins.attrNames credentialFields;
   configuredCredentialNames = builtins.filter (name: cfg.credentials.${name} != null) credentialNames;
@@ -87,8 +115,20 @@
     cfg.credentials.releasePublicationKeys
     cfg.credentials.qualificationKeys
   ];
-  releaseEvidenceConfigured = builtins.any (value: value != null) releaseEvidenceValues;
+  releaseEvidenceConfigured =
+    builtins.any (value: value != null) (builtins.tail releaseEvidenceValues);
   releaseEvidenceComplete = builtins.all (value: value != null) releaseEvidenceValues;
+  directUploadCredentialValues = [
+    cfg.credentials.directUploadAcceptance
+    cfg.credentials.directUploadReviewKeys
+    cfg.credentials.directUploadGuardKey
+  ];
+  directUploadConfigured = builtins.any (value: value != null) directUploadCredentialValues;
+  directUploadComplete = builtins.all (value: value != null) directUploadCredentialValues;
+  boolToEnv = value:
+    if value
+    then "true"
+    else "false";
   usesTls = cfg.credentials.tlsCertificate != null;
   boundedString = types.str;
   endpoint = types.strMatching "https://[!-~]+";
@@ -113,9 +153,21 @@
   environmentVariables =
     {
       HUB_DNS_JSON_ENDPOINT = cfg.dnsJsonEndpoint;
+      HUB_OCI_PULL_ENABLED = boolToEnv cfg.oci.pullEnabled;
+      HUB_OCI_PUSH_ENABLED = boolToEnv cfg.oci.pushEnabled;
+      HUB_OCI_VERIFIED_PUBLICATION_ENABLED = boolToEnv cfg.oci.verifiedPublicationEnabled;
+      HUB_OCI_ADMINISTRATION_ENABLED = boolToEnv cfg.oci.administrationEnabled;
+      HUB_OCI_GC_ENABLED = boolToEnv cfg.oci.gcEnabled;
+    }
+    // lib.optionalAttrs (cfg.deploymentId != null) {
+      HUB_DEPLOYMENT_ID = cfg.deploymentId;
+    }
+    // lib.optionalAttrs cfg.hybrid.enable {
+      HUB_HYBRID_WORKER_URL = cfg.hybrid.workerUrl;
+      HUB_HYBRID_ORIGIN_URL = cfg.hybrid.originUrl;
+      HUB_HYBRID_UPLOAD_MODE = cfg.hybrid.uploadMode;
     }
     // lib.optionalAttrs releaseEvidenceComplete {
-      HUB_DEPLOYMENT_ID = cfg.deploymentId;
       HUB_RELEASE_RECEIPT_KEY_ID = cfg.releaseReceiptKeyId;
       HUB_CHANNEL_RECEIPT_KEY_ID = cfg.channelReceiptKeyId;
     }
@@ -173,6 +225,7 @@
             "--reindex-interval"
             (toString cfg.reindexInterval)
           ]
+          ++ lib.optionals cfg.hybrid.enable ["--topology" "hybrid"]
           ++ lib.optionals (cfg.externalUrl != null) ["--external-url" cfg.externalUrl]
         ))
       ];
@@ -180,7 +233,7 @@
       stop = [];
       post_stop = [];
       restart = "always";
-      restart_delay_millis = 5000;
+      restart_delay_millis = 15000;
       remain_after_exit = false;
       start_timeout_millis = 90000;
       stop_timeout_millis = 90000;
@@ -189,14 +242,14 @@
       (resultOf "network-readiness" "resource")
       (resultOf "state-storage" "resource")
     ];
+    # Network and allocation receipts order native effects. They are not
+    # service identities and must not become systemd unit dependencies.
     dependencies = {
-      after = [
-        (resultOf "network-readiness" "resource")
-        (resultOf "state-storage" "resource")
-      ];
+      after = [];
       before = [];
-      requires = [(resultOf "state-storage" "resource")];
-      wants = [(resultOf "network-readiness" "resource")];
+      requires = [];
+      wants = [];
+      required_mounts = [(resultOf "state-storage" "path")];
     };
     supervision = {
       startup_protocol = "process";
@@ -272,6 +325,55 @@ in {
       default = "/var/lib/aos-hub";
       description = "Persistent directory containing the hub database and local storage bindings.";
     };
+    hybrid = {
+      uploadMode = lib.mkOption {
+        type = types.enum ["direct" "worker_proxy"];
+        default = "direct";
+        description = "Client upload transport. Worker proxy compatibility keeps upload bytes in Workers; direct requires signed provider URLs.";
+      };
+      enable = lib.mkOption {
+        type = types.bool;
+        default = false;
+        description = "Enable Worker-fronted Native Hub serving with remote storage processing.";
+      };
+      workerUrl = lib.mkOption {
+        type = types.nullOr endpoint;
+        default = null;
+        description = "HTTPS origin of the paired storage Worker.";
+      };
+      originUrl = lib.mkOption {
+        type = types.nullOr endpoint;
+        default = null;
+        description = "Private HTTPS origin the Worker uses to reach this Native Hub.";
+      };
+    };
+    oci = {
+      pullEnabled = lib.mkOption {
+        type = types.bool;
+        default = true;
+        description = "Enable OCI Distribution discovery and repository pulls.";
+      };
+      pushEnabled = lib.mkOption {
+        type = types.bool;
+        default = true;
+        description = "Enable OCI Distribution discovery and repository pushes.";
+      };
+      verifiedPublicationEnabled = lib.mkOption {
+        type = types.bool;
+        default = true;
+        description = "Enable verified AOS container publication transactions.";
+      };
+      administrationEnabled = lib.mkOption {
+        type = types.bool;
+        default = true;
+        description = "Enable reviewed container repository, tag, and retention mutations.";
+      };
+      gcEnabled = lib.mkOption {
+        type = types.bool;
+        default = true;
+        description = "Enable reviewed OCI garbage collection.";
+      };
+    };
     externalUrl = lib.mkOption {
       type = optionalString;
       default = null;
@@ -322,6 +424,23 @@ in {
 
       assertions = [
         {
+          assertion =
+            !serviceEnabled
+            || !cfg.hybrid.enable
+            || (cfg.deploymentId
+              != null
+              && cfg.hybrid.workerUrl != null
+              && cfg.hybrid.originUrl != null
+              && cfg.credentials.databaseUrl != null
+              && cfg.credentials.hybridIngressKey != null
+              && cfg.credentials.storageWorkKey != null
+              && cfg.credentials.jwtSecret != null
+              && cfg.credentials.instanceSecretKey != null
+              && cfg.externalUrl != null
+              && lib.hasPrefix "https://" cfg.externalUrl);
+          message = "hybrid Hub requires deploymentId, HTTPS externalUrl, workerUrl and originUrl, plus databaseUrl, hybridIngressKey, storageWorkKey, jwtSecret, and instanceSecretKey credentials";
+        }
+        {
           assertion = !serviceEnabled || cfg.credentials.routeReservationKeys != null;
           message = "aos.registry-hub.credentials.routeReservationKeys is required";
         }
@@ -344,6 +463,10 @@ in {
         {
           assertion = !serviceEnabled || cfg.credentials.tlsCertificate == null || (cfg.externalUrl != null && lib.hasPrefix "https://" cfg.externalUrl);
           message = "native Hub TLS requires an HTTPS externalUrl";
+        }
+        {
+          assertion = !serviceEnabled || !directUploadConfigured || (cfg.hybrid.enable && directUploadComplete);
+          message = "directUploadAcceptance, directUploadReviewKeys, and directUploadGuardKey credentials must be configured together and require hybrid mode";
         }
         {
           assertion = !serviceEnabled || cfg.releaseReceiptKeyId == null || cfg.channelReceiptKeyId == null || cfg.releaseReceiptKeyId != cfg.channelReceiptKeyId;

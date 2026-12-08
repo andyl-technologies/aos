@@ -195,6 +195,80 @@ impl Database {
         Ok(())
     }
 
+    /// Inserts an instance-config value only if `key` is not already present.
+    ///
+    /// Returns `Ok(true)` if this call inserted the row, or `Ok(false)` if an
+    /// existing row already occupied `key`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error on database failure.
+    pub async fn instance_config_set_if_absent(&self, key: &str, value: &str) -> Result<bool> {
+        let inserted = self
+            .backend
+            .execute(
+                "INSERT INTO instance_config (config_key, value) VALUES (?1, ?2)
+                 ON CONFLICT(config_key) DO NOTHING",
+                &vals![key, value],
+            )
+            .await?;
+        Ok(inserted == 1)
+    }
+
+    /// Atomically replaces an instance-config value guarded by its expected
+    /// current value.
+    ///
+    /// Returns `Ok(true)` if the row was updated, or `Ok(false)` if a
+    /// concurrent writer modified or deleted the row.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error on database failure.
+    pub async fn instance_config_cas(
+        &self,
+        key: &str,
+        expected_value: &str,
+        new_value: &str,
+    ) -> Result<bool> {
+        let updated = self
+            .backend
+            .execute(
+                "UPDATE instance_config
+                 SET value = ?1
+                 WHERE config_key = ?2 AND value = ?3",
+                &vals![new_value, key, expected_value],
+            )
+            .await?;
+        Ok(updated == 1)
+    }
+
+    /// Returns the raw sealed `draft_signing_key` value from `instance_config`,
+    /// if initialized.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error on database failure.
+    pub async fn sealed_draft_signing_key(&self) -> Result<Option<String>> {
+        self.instance_config_get(Self::DRAFT_SIGNING_KEY).await
+    }
+
+    /// Atomically replaces the sealed `draft_signing_key` in `instance_config`
+    /// guarded by its expected ciphertext.
+    ///
+    /// Returns `Ok(true)` when updated or `Ok(false)` on a concurrent update.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error on database failure.
+    pub async fn reseal_draft_signing_key(
+        &self,
+        expected_sealed: &str,
+        new_sealed: &str,
+    ) -> Result<bool> {
+        self.instance_config_cas(Self::DRAFT_SIGNING_KEY, expected_sealed, new_sealed)
+            .await
+    }
+
     /// Delete an instance-config value by key (a no-op when the key is unset).
     ///
     /// # Errors
