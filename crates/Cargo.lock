@@ -3345,6 +3345,7 @@ dependencies = [
  "crucible-qemu-host",
  "crucible-qemu-protocol",
  "crucible-qemu-shmem",
+ "crucible-ram",
  "crucible-session",
  "crucible-store",
  "crucible-store-s3",
