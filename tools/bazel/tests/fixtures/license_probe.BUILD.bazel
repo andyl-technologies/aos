@@ -1,0 +1,72 @@
+load("//tools/bazel/rules:compile.bzl", "rust_library")
+load("//tools/bazel/rules:license.bzl", "aos_license_check")
+
+rust_library(
+    name = "apache_links_gpl",
+    srcs = ["lib.rs"],
+    crate_root = "lib.rs",
+    license_domain = "apache-host",
+    deps = ["//crates/crucible/crucible-qemu-debug-gateway:crucible_qemu_debug_gateway"],
+)
+
+aos_license_check(
+    name = "check_apache_links_gpl",
+    license_domain = "apache-host",
+    roots = [":apache_links_gpl"],
+)
+
+rust_library(
+    name = "permissive_links_apache",
+    srcs = ["lib.rs"],
+    crate_root = "lib.rs",
+    license_domain = "permissive-protocol",
+    deps = ["//crates/crucible/crucible-determinism:crucible_determinism"],
+)
+
+aos_license_check(
+    name = "check_permissive_links_apache",
+    license_domain = "permissive-protocol",
+    roots = [":permissive_links_apache"],
+)
+
+rust_library(
+    name = "permissive_links_gpl",
+    srcs = ["lib.rs"],
+    crate_root = "lib.rs",
+    license_domain = "permissive-protocol",
+    deps = ["//crates/crucible/crucible-qemu-debug-gateway:crucible_qemu_debug_gateway"],
+)
+
+aos_license_check(
+    name = "check_permissive_links_gpl",
+    license_domain = "permissive-protocol",
+    roots = [":permissive_links_gpl"],
+)
+
+rust_library(
+    name = "gpl_links_apache",
+    srcs = ["lib.rs"],
+    crate_root = "lib.rs",
+    license_domain = "gpl-qemu",
+    deps = ["//crates/crucible/crucible-determinism:crucible_determinism"],
+)
+
+aos_license_check(
+    name = "check_gpl_links_apache",
+    license_domain = "gpl-qemu",
+    roots = [":gpl_links_apache"],
+)
+
+rust_library(
+    name = "gpl_links_apache_crate",
+    srcs = ["lib.rs"],
+    crate_root = "lib.rs",
+    license_domain = "gpl-qemu",
+    deps = ["@aos_crates//:ciborium"],
+)
+
+aos_license_check(
+    name = "check_gpl_links_apache_crate",
+    license_domain = "gpl-qemu",
+    roots = [":gpl_links_apache_crate"],
+)

@@ -23,21 +23,7 @@
       cp -a ${workspace.source}/. "$out/"
       chmod -R u+w "$out"
       ${lib.optionalString edited ''
-        ${pkgs.python3}/bin/python3 - "$out" <<'PY'
-        from pathlib import Path
-        import sys
-
-        root = Path(sys.argv[1]) / "tools/bazel/tests/fixture"
-        for filename, original, replacement in [
-            ("main.rs", "fixture_library::answer()", "fixture_library::answer() + 1"),
-            ("main.cc", "fixture_answer()", "fixture_answer() + 1"),
-        ]:
-            path = root / filename
-            text = path.read_text()
-            if text.count(original) != 1:
-                raise ValueError(f"fixture edit no longer applies: {filename}")
-            path.write_text(text.replace(original, replacement))
-        PY
+        ${pkgs.python3}/bin/python3 ${../../tools/bazel/tests/mutate_fixture.py} "$out"
       ''}
     '';
   build = name: edited: sharedBuildCache:
