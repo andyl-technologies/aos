@@ -342,6 +342,30 @@ namespace. Host-only abilities (EROFS `/etc`, kernel modules/sysctls, host
 `nftables`, `networkd`/`resolved`, host `nix-store-provider`, EFI boot commit,
 and TPM attestation) remain disabled via `aos.initSystem.container = true`.
 
+### First-boot `--config` layering and declarative host sandboxes
+
+- **Host staging (`Item::Config`)**: `aos sandbox create` and `aos sandbox configure`
+  accept repeatable `--config <path.nix>` flags. The unprivileged CLI reads each
+  module with the caller's credentials and sends normalized `00-host-NN-<stem>.nix`
+  entries to `aos-sandboxd`, which validates and atomically writes them under
+  `/var/lib/aos-sandbox/sandboxes/<id>/config/`. When non-empty, `aos-sandboxd`
+  passes `--bind-ro=...:/run/host/config` to `systemd-nspawn`.
+- **Guest convergence (`aos-sandbox-config.service`)**: ordered
+  `After=aos-container-startup.service dbus.service` and `Before=multi-user.target`
+  with `ConditionDirectoryNotEmpty=/run/host/config`. It hashes sorted
+  `/run/host/config/*.nix`, skips evaluation immediately when the digest matches
+  `/var/lib/apm/sandbox-config-adopted.sha256`, and otherwise syncs only
+  `00-host-*.nix` entries in `/var/lib/aos/config/modules.d` (preserving
+  interactive runtime modules added inside the sandbox) and runs
+  `apm config apply`. Because `systemd-nspawn` uses `--notify-ready=yes`,
+  `aos sandbox start` blocks until first-boot configuration has converged.
+- **Declarative host sandboxes**: `aos.sandbox.sandboxes.<name>` in
+  `modules/services/sandbox.nix` generates an idempotent
+  `aos-sandbox-reconcile.service` oneshot unit (gated on
+  `ConditionPathIsDirectory=/var/lib/aos-sandbox`) that creates, configures, and
+  optionally starts host-declared sandboxes with their Nix `configFiles`,
+  inline `configuration`, and store `roots`.
+
 ## Not built
 
 - **Sandboxes created from inside a sandbox.** A sandbox runs nested

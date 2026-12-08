@@ -717,11 +717,91 @@ in
           ln -s poweroff.target "$u/reboot.target"
           ln -s poweroff.target "$u/exit.target"
 
+          cat > "$root/usr/lib/aos-container/apply-host-config" << 'EOF'
+          #!${bash}/bin/bash
+          set -euo pipefail
+
+          export PATH="${apm}/bin:${nix}/bin:${coreutils}/bin:${findutils}/bin:/usr/bin:/bin"
+          export AOS_RUNTIME="container"
+          export NIX_REMOTE="local"
+          unset AOS_CONTAINER_READ_ONLY
+
+          config_dir="/run/host/config"
+          worktree="/var/lib/aos/config/modules.d"
+          stamp="/var/lib/apm/sandbox-config-adopted.sha256"
+
+          [ -d "$config_dir" ] || exit 0
+
+          mapfile -t host_files < <(LC_ALL=C find "$config_dir" -maxdepth 1 -type f -name '*.nix' | LC_ALL=C sort)
+          [ "''${#host_files[@]}" -gt 0 ] || exit 0
+
+          read -r digest _ < <(
+            for f in "''${host_files[@]}"; do
+              printf '%s\0' "$(basename "$f")"
+              cat "$f"
+              printf '\0'
+            done | sha256sum
+          )
+
+          if [ -f "$stamp" ] && [ "$(cat "$stamp" 2>/dev/null || true)" = "$digest" ]; then
+            exit 0
+          fi
+
+          mkdir -p "$worktree" /var/lib/apm
+
+          # Prune host-layered modules removed from `/run/host/config` while
+          # preserving any interactive runtime modules added inside the sandbox.
+          for existing in "$worktree"/00-host-*.nix; do
+            [ -e "$existing" ] || continue
+            base="$(basename "$existing")"
+            if [ ! -f "$config_dir/$base" ]; then
+              apm config remove --worktree "$worktree" "$base"
+            fi
+          done
+
+          for f in "''${host_files[@]}"; do
+            base="$(basename "$f")"
+            if [ -e "$worktree/$base" ]; then
+              apm config replace --worktree "$worktree" "$base" "$f"
+            else
+              apm config add --worktree "$worktree" --name "$base" "$f"
+            fi
+          done
+
+          apm config apply --worktree "$worktree"
+
+          stamp_tmp=$(mktemp "$stamp.fresh.XXXXXXXXXX")
+          printf '%s\n' "$digest" > "$stamp_tmp"
+          chmod 0644 "$stamp_tmp"
+          mv --no-copy -T "$stamp_tmp" "$stamp"
+          EOF
+          chmod 0755 "$root/usr/lib/aos-container/apply-host-config"
+
+          cat > "$u/aos-sandbox-config.service" << 'EOF'
+          [Unit]
+          Description=Adopt host-layered AOS sandbox Nix configuration
+          After=aos-container-startup.service dbus.service
+          Wants=aos-container-startup.service
+          Before=multi-user.target
+          ConditionDirectoryNotEmpty=/run/host/config
+
+          [Service]
+          Type=oneshot
+          RemainAfterExit=yes
+          TimeoutStartSec=5min
+          Environment=AOS_RUNTIME=container
+          ExecStart=/usr/lib/aos-container/apply-host-config
+
+          [Install]
+          WantedBy=multi-user.target
+          EOF
+
           ln -s ../sandbox-setup.service "$u/sysinit.target.wants/sandbox-setup.service"
           ln -s ../systemd-journald.service "$u/sysinit.target.wants/systemd-journald.service"
           ln -s ../systemd-journald.socket "$u/sockets.target.wants/systemd-journald.socket"
           ln -s ../systemd-journald-dev-log.socket "$u/sockets.target.wants/systemd-journald-dev-log.socket"
           ln -s ../nix-daemon.socket "$u/sockets.target.wants/nix-daemon.socket"
+          ln -s ../aos-sandbox-config.service "$u/multi-user.target.wants/aos-sandbox-config.service"
         '';
       }
     ];

@@ -5,7 +5,7 @@
 //! opens and validates `/etc/aos/sandbox/policy.json`, runs locks -> checks ->
 //! audit -> changes -> reply in the exact order specified by `Sandbox.Daemon`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::CString;
 use std::fs;
 use std::io::{self, Write};
@@ -432,6 +432,21 @@ async fn handle_connection(
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
             let seed_terrane = raw_req.get("seed_terrane").cloned();
+            let config_modules = match parse_config_modules(raw_req.get("config_modules")) {
+                Ok(mods) => mods,
+                Err(_) => {
+                    send_simple_audited(
+                        config,
+                        &mut stream,
+                        "create",
+                        None,
+                        &peer,
+                        cred.pid,
+                        WireResult::Invalid,
+                    );
+                    return Ok(());
+                }
+            };
             handle_create(
                 config,
                 &policy,
@@ -442,6 +457,7 @@ async fn handle_connection(
                 grants,
                 seed,
                 seed_terrane,
+                config_modules,
                 dry_run,
                 &mut stream,
             )?;
@@ -752,6 +768,7 @@ async fn handle_connection(
             if let Some(owner_name) = lookup_username(sbx.meta.owner) {
                 obj.insert("ownerName".to_string(), json!(owner_name));
             }
+            obj.insert("configModules".to_string(), json!(list_config_modules(id)));
             obj.insert("network".to_string(), sbx.spec.network.to_json());
             obj.insert("spec".to_string(), sbx.spec.to_json());
             obj.insert(
@@ -1390,6 +1407,21 @@ async fn handle_connection(
                 .get("dry_run")
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
+            let config_modules = match parse_config_modules(raw_req.get("config_modules")) {
+                Ok(mods) => mods,
+                Err(_) => {
+                    send_simple_audited(
+                        config,
+                        &mut stream,
+                        "configure",
+                        Some(id),
+                        &peer,
+                        cred.pid,
+                        WireResult::Invalid,
+                    );
+                    return Ok(());
+                }
+            };
             handle_configure(
                 config,
                 systemd,
@@ -1398,6 +1430,7 @@ async fn handle_connection(
                 cred.pid,
                 id,
                 spec,
+                config_modules,
                 dry_run,
                 &mut stream,
             )
@@ -1560,6 +1593,7 @@ fn handle_create(
     grants: Vec<Grant>,
     seed: bool,
     seed_terrane: Option<Value>,
+    config_modules: Option<Vec<(String, String)>>,
     dry_run: bool,
     stream: &mut UnixStream,
 ) -> Result<(), String> {
@@ -1827,6 +1861,10 @@ fn handle_create(
     if let Err(err) = write_meta(&meta)
         .and_then(|()| write_spec(fresh_id, &spec))
         .and_then(|()| write_access(fresh_id, &grants))
+        .and_then(|()| match &config_modules {
+            Some(mods) => write_config_modules(fresh_id, mods),
+            None => Ok(()),
+        })
     {
         let _ = run_helper(
             config,
@@ -2251,6 +2289,13 @@ async fn handle_fork(
     if let Err(err) = write_meta(&meta)
         .and_then(|()| write_spec(child_id, &child_spec))
         .and_then(|()| write_access(child_id, &[]))
+        .and_then(|()| {
+            if peer.uid == parent.meta.owner {
+                copy_config_modules(id, child_id)
+            } else {
+                Ok(())
+            }
+        })
     {
         let _ = run_helper(
             config,
@@ -2688,8 +2733,19 @@ async fn start_sandbox_resources(
         uid_base: policy.uid_base,
         init: policy.init.clone(),
     };
+    let config_bind_ro = if list_config_modules(id).is_empty() {
+        None
+    } else {
+        Some(format!("{}:/run/host/config", Item::Config.path(id)))
+    };
     let start_unit_res = systemd
-        .start_sandbox_unit(&host, &sbx.spec, &config.nspawn_bin, exec_sock_fd)
+        .start_sandbox_unit(
+            &host,
+            &sbx.spec,
+            &config.nspawn_bin,
+            exec_sock_fd,
+            config_bind_ro.as_deref(),
+        )
         .await;
     // Always unstage secrets immediately once the unit starts or fails.
     unstage_secrets(id);
@@ -3686,6 +3742,7 @@ async fn handle_configure(
     peer_pid: u32,
     id: u64,
     new_spec: Spec,
+    config_modules: Option<Vec<(String, String)>>,
     dry_run: bool,
     stream: &mut UnixStream,
 ) -> Result<(), String> {
@@ -3962,7 +4019,10 @@ async fn handle_configure(
         }
     }
 
-    if let Err(err) = write_spec(id, &new_spec) {
+    if let Err(err) = write_spec(id, &new_spec).and_then(|()| match &config_modules {
+        Some(mods) => write_config_modules(id, mods),
+        None => Ok(()),
+    }) {
         let _ = write_json_frame(
             stream,
             &json!({"version": 1, "result": "failed", "step": "configure", "message": err.to_string()}),
@@ -6016,4 +6076,143 @@ fn default_account(uid: u32) -> Account {
             shell: "/bin/sh".to_string(),
         }
     }
+}
+
+const MAX_CONFIG_MODULES: usize = 32;
+const MAX_CONFIG_MODULE_BYTES: usize = 1_048_576;
+
+/// Parses and validates an optional `config_modules` array from a `create` or
+/// `configure` request.
+fn parse_config_modules(raw: Option<&Value>) -> Result<Option<Vec<(String, String)>>, String> {
+    let Some(val) = raw else {
+        return Ok(None);
+    };
+    let arr = val
+        .as_array()
+        .ok_or_else(|| "config_modules must be an array".to_string())?;
+    if arr.len() > MAX_CONFIG_MODULES {
+        return Err(format!("too many config_modules (max {MAX_CONFIG_MODULES})"));
+    }
+
+    let mut seen = BTreeSet::new();
+    let mut out = Vec::with_capacity(arr.len());
+    for entry in arr {
+        let name = entry
+            .get("name")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "config module missing name".to_string())?;
+        let content = entry
+            .get("content")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "config module missing content".to_string())?;
+        if !valid_config_module_name(name) {
+            return Err(format!("invalid config module name `{name}`"));
+        }
+        if content.len() > MAX_CONFIG_MODULE_BYTES || content.contains('\0') {
+            return Err(format!("invalid config module content for `{name}`"));
+        }
+        if !seen.insert(name.to_string()) {
+            return Err(format!("duplicate config module `{name}`"));
+        }
+        out.push((name.to_string(), content.to_string()));
+    }
+
+    Ok(Some(out))
+}
+
+fn valid_config_module_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 96
+        && name.starts_with("00-host-")
+        && name.ends_with(".nix")
+        && !name.contains("..")
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+}
+
+/// Atomically writes host-layered Nix configuration modules under
+/// `/var/lib/aos-sandbox/sandboxes/<id>/config/` (`0755`, files `0644`).
+fn write_config_modules(id: u64, modules: &[(String, String)]) -> io::Result<()> {
+    let target = PathBuf::from(Item::Config.path(id));
+    if modules.is_empty() {
+        if target.exists() {
+            fs::remove_dir_all(&target)?;
+        }
+        return Ok(());
+    }
+
+    let staging = PathBuf::from(sandbox_dir(id)).join(".config.staging");
+    let backup = PathBuf::from(sandbox_dir(id)).join(".config.old");
+    if staging.exists() {
+        fs::remove_dir_all(&staging)?;
+    }
+    if backup.exists() {
+        fs::remove_dir_all(&backup)?;
+    }
+    fs::create_dir_all(&staging)?;
+    fs::set_permissions(&staging, fs::Permissions::from_mode(0o755))?;
+
+    for (name, content) in modules {
+        let dest = staging.join(name);
+        fs::write(&dest, content.as_bytes())?;
+        fs::set_permissions(&dest, fs::Permissions::from_mode(0o644))?;
+    }
+
+    let had_target = target.exists();
+    if had_target {
+        fs::rename(&target, &backup)?;
+    }
+    if let Err(err) = fs::rename(&staging, &target) {
+        if had_target {
+            let _ = fs::rename(&backup, &target);
+        }
+        let _ = fs::remove_dir_all(&staging);
+        return Err(err);
+    }
+    if had_target {
+        let _ = fs::remove_dir_all(&backup);
+    }
+    Ok(())
+}
+
+/// Lists sorted host-layered `.nix` module filenames staged for sandbox `id`.
+fn list_config_modules(id: u64) -> Vec<String> {
+    let dir = PathBuf::from(Item::Config.path(id));
+    let Ok(entries) = fs::read_dir(&dir) else {
+        return Vec::new();
+    };
+    let mut names: Vec<String> = entries
+        .filter_map(Result::ok)
+        .filter_map(|e| {
+            let ft = e.file_type().ok()?;
+            if !ft.is_file() {
+                return None;
+            }
+            let name = e.file_name().into_string().ok()?;
+            if name.ends_with(".nix") {
+                Some(name)
+            } else {
+                None
+            }
+        })
+        .collect();
+    names.sort();
+    names
+}
+
+/// Copies host-layered Nix config modules from `parent_id` to `child_id` on
+/// same-owner fork.
+fn copy_config_modules(parent_id: u64, child_id: u64) -> io::Result<()> {
+    let names = list_config_modules(parent_id);
+    if names.is_empty() {
+        return Ok(());
+    }
+    let src_dir = PathBuf::from(Item::Config.path(parent_id));
+    let mut modules = Vec::with_capacity(names.len());
+    for name in names {
+        let content = fs::read_to_string(src_dir.join(&name))?;
+        modules.push((name, content));
+    }
+    write_config_modules(child_id, &modules)
 }

@@ -11,7 +11,34 @@
     modules = [
       ../../systems/_server-vm.nix
       {
-        aos.sandbox.enable = true;
+        aos.sandbox = {
+          enable = true;
+          sandboxes.declared-worker = {
+            autoStart = true;
+            memory = 536870912;
+            cpu = 200;
+            tasks = 256;
+            disk = 268435456;
+            roots = [pkgs.socat];
+            configuration = ''
+              { ... }: {
+                aos.abilities.configuration.operations.file.effects.declared-worker-motd.input = {
+                  path = "/etc/declared-worker-motd";
+                  content = "declared-host-sandbox-ok\n";
+                  mode = "0644";
+                };
+                aos.users.groups.declgrp.gid = 2300;
+                aos.users.users.decluser = {
+                  uid = 2300;
+                  group = "declgrp";
+                  home = "/var/empty";
+                  shell = "/bin/bash";
+                  description = "Declared Host Sandbox User";
+                };
+              }
+            '';
+          };
+        };
         environment.systemPackages = [
           pkgs.gawk
           pkgs.nix
@@ -33,9 +60,9 @@ in
     name = "sandbox-store";
     system = sandboxSystem;
     memory = 2048;
-    timeout = 360;
+    timeout = 540;
     kernelParams = ["earlycon=uart,io,0x3f8"];
-    extraDisks = [{sizeMiB = 512;}];
+    extraDisks = [{sizeMiB = 768;}];
     testScript = ''
       import json
       import shlex
@@ -394,5 +421,115 @@ in
       assert gawk_after == "restarted-ok", gawk_after
       run_as("alice", "aos-sandbox stop alpha")
       run_as("alice", "aos-sandbox remove alpha")
+
+      # 9. First-boot cloud-init-style `--config` Nix layering + hot runtime overlay + `--config` update!
+      cloud_v1 = textwrap.dedent("""
+          { ... }: {
+            aos.abilities.configuration.operations.file.effects.cloud-motd.input = {
+              path = "/etc/first-boot-motd";
+              content = "cloud-init-v1\\n";
+              mode = "0644";
+            };
+            aos.users.groups.cloudgrp.gid = 2200;
+            aos.users.users.clouduser = {
+              uid = 2200;
+              group = "cloudgrp";
+              home = "/var/empty";
+              shell = "/bin/bash";
+              description = "First-Boot Layered User";
+            };
+          }
+      """).strip() + "\n"
+      cloud_v2 = textwrap.dedent("""
+          { ... }: {
+            aos.abilities.configuration.operations.file.effects.cloud-motd.input = {
+              path = "/etc/first-boot-motd";
+              content = "cloud-init-v2\\n";
+              mode = "0644";
+            };
+            aos.users.groups.cloudgrp.gid = 2200;
+            aos.users.users.clouduser = {
+              uid = 2200;
+              group = "cloudgrp";
+              home = "/var/empty";
+              shell = "/bin/bash";
+              description = "First-Boot Layered User";
+            };
+          }
+      """).strip() + "\n"
+      runtime_overlay = textwrap.dedent("""
+          { ... }: {
+            aos.abilities.configuration.operations.file.effects.runtime-overlay.input = {
+              path = "/etc/runtime-overlay-motd";
+              content = "runtime-overlay-ok\\n";
+              mode = "0644";
+            };
+          }
+      """).strip() + "\n"
+      run_as("alice", f"cat > /tmp/cloud-v1.nix <<'NIX'\n{cloud_v1}NIX\n")
+      run_as("alice", f"cat > /tmp/cloud-v2.nix <<'NIX'\n{cloud_v2}NIX\n")
+
+      run_as(
+          "alice",
+          f"aos-sandbox create layered --image {shlex.quote(BASE_IMAGE)} "
+          "--disk 256M --memory 512M --cpu 200 --tasks 256 "
+          "--config /tmp/cloud-v1.nix",
+      )
+      st_layered = json.loads(run_as("alice", "aos-sandbox status --json layered"))
+      assert st_layered.get("configModules") == ["00-host-00-cloud-v1.nix"], st_layered
+
+      # First start must converge `/run/host/config` BEFORE `aos-sandbox start` returns!
+      run_as("alice", "aos-sandbox start layered", timeout=150)
+      assert run_as("alice", "aos-sandbox exec layered -- systemctl is-system-running").strip() == "running"
+      assert run_as("alice", "aos-sandbox exec layered -- systemctl is-active aos-sandbox-config.service").strip() == "active"
+      assert run_as("alice", "aos-sandbox exec layered -- cat /etc/first-boot-motd").strip() == "cloud-init-v1"
+      assert run_as("alice", "aos-sandbox exec layered -- id -u clouduser").strip() == "2200"
+      assert run_as("alice", "aos-sandbox exec layered -- id -g clouduser").strip() == "2200"
+      receipt_v1 = run_as("alice", "aos-sandbox exec layered -- cat /var/lib/apm/sandbox-config-adopted.sha256").strip()
+      assert len(receipt_v1) == 64, receipt_v1
+
+      # Layer an interactive runtime config module ON TOP of the host-provided first-boot config.
+      run_as(
+          "alice",
+          "aos-sandbox exec layered -- /bin/sh -c "
+          + shlex.quote(
+              f"cat > /tmp/runtime-overlay.nix <<'NIX'\n{runtime_overlay}NIX\n"
+              "apm config add /tmp/runtime-overlay.nix --name 60-runtime-overlay.nix && "
+              "apm config apply"
+          ),
+          timeout=120,
+      )
+      assert run_as("alice", "aos-sandbox exec layered -- cat /etc/runtime-overlay-motd").strip() == "runtime-overlay-ok"
+      assert run_as("alice", "aos-sandbox exec layered -- cat /etc/first-boot-motd").strip() == "cloud-init-v1"
+
+      # Update host `--config` via `configure` + restart: host module updates to v2,
+      # while the interactive runtime module `60-runtime-overlay.nix` is preserved!
+      run_as("alice", "aos-sandbox stop layered")
+      run_as("alice", "aos-sandbox configure layered --config /tmp/cloud-v2.nix")
+      run_as("alice", "aos-sandbox start layered", timeout=150)
+      assert run_as("alice", "aos-sandbox exec layered -- cat /etc/first-boot-motd").strip() == "cloud-init-v2"
+      assert run_as("alice", "aos-sandbox exec layered -- cat /etc/runtime-overlay-motd").strip() == "runtime-overlay-ok"
+      receipt_v2 = run_as("alice", "aos-sandbox exec layered -- cat /var/lib/apm/sandbox-config-adopted.sha256").strip()
+      assert receipt_v2 != receipt_v1 and len(receipt_v2) == 64, (receipt_v1, receipt_v2)
+
+      # Second restart with unchanged config takes the SHA-256 fast path cleanly.
+      run_as("alice", "aos-sandbox stop layered")
+      run_as("alice", "aos-sandbox start layered", timeout=90)
+      assert run_as("alice", "aos-sandbox exec layered -- cat /etc/first-boot-motd").strip() == "cloud-init-v2"
+      run_as("alice", "aos-sandbox stop layered")
+      run_as("alice", "aos-sandbox remove layered")
+
+      # 10. Declarative host-side sandbox (`aos.sandbox.sandboxes.declared-worker`) via `aos-sandbox-reconcile.service`!
+      vm.succeed("systemctl start aos-sandbox-reconcile.service", timeout=180)
+      assert vm.succeed("aos-sandbox exec declared-worker -- systemctl is-system-running").strip() == "running"
+      assert vm.succeed("aos-sandbox exec declared-worker -- cat /etc/declared-worker-motd").strip() == "declared-host-sandbox-ok"
+      assert vm.succeed("aos-sandbox exec declared-worker -- id -u decluser").strip() == "2300"
+      assert vm.succeed("aos-sandbox exec declared-worker -- id -g decluser").strip() == "2300"
+      socat_out = vm.succeed(f"aos-sandbox exec declared-worker -- {shlex.quote(SOCAT_PKG)}/bin/socat -V")
+      assert "socat" in socat_out, socat_out
+
+      # Re-running `aos-sandbox-reconcile.service` is completely idempotent.
+      vm.succeed("systemctl restart aos-sandbox-reconcile.service", timeout=90)
+      assert vm.succeed("aos-sandbox exec declared-worker -- cat /etc/declared-worker-motd").strip() == "declared-host-sandbox-ok"
     '';
   }

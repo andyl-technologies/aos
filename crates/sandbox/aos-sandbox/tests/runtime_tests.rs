@@ -1327,3 +1327,47 @@ fn multi_user_sessions_and_host_side_guest_mapping() {
     assert_eq!(loaded.mapped_guest_user(&carol), Some("groupguest"));
     assert_eq!(loaded.mapped_guest_user(&owner), None);
 }
+
+#[test]
+fn first_boot_config_flag_parsing_and_layout() {
+    use aos_sandbox_core::cli::parse;
+    use aos_sandbox_core::layout::Item;
+
+    // 1. `create` accepts repeatable `--config <path.nix>`.
+    let create_inv = parse(&[
+        "create".to_string(),
+        "dev".to_string(),
+        "--config".to_string(),
+        "./base.nix".to_string(),
+        "--config".to_string(),
+        "/etc/aos/extra.nix".to_string(),
+    ])
+    .expect("parse create --config");
+    assert_eq!(create_inv.command.words, &["create"]);
+    let cfgs: Vec<&str> = create_inv
+        .flags
+        .iter()
+        .filter(|(k, _)| k == "config")
+        .filter_map(|(_, v)| v.as_deref())
+        .collect();
+    assert_eq!(cfgs, vec!["./base.nix", "/etc/aos/extra.nix"]);
+
+    // 2. `configure` also accepts repeatable `--config <path.nix>`.
+    let cfg_inv = parse(&[
+        "configure".to_string(),
+        "dev".to_string(),
+        "--config".to_string(),
+        "./updated.nix".to_string(),
+    ])
+    .expect("parse configure --config");
+    assert_eq!(cfg_inv.command.words, &["configure"]);
+    assert!(
+        cfg_inv
+            .flags
+            .iter()
+            .any(|(k, v)| k == "config" && v.as_deref() == Some("./updated.nix"))
+    );
+
+    // 3. Persistent `Item::Config` path sits beneath the sandbox directory.
+    assert_eq!(Item::Config.path(7), "/var/lib/aos-sandbox/sandboxes/7/config");
+}
