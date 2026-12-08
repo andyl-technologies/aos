@@ -188,8 +188,10 @@ impl Database {
         }
 
         // This lookup bypasses hot JWT/token caches and validates the original
-        // stored token owner UUID, lifecycle and current account incarnation.
-        let Some(auth) = self.current_token_authority(&claims.sub).await? else {
+        // stored token owner UUID, lifecycle and current account incarnation
+        // without intersecting today's memberships, so losing one grant at an
+        // ancestor scope does not break unrelated descendant access.
+        let Some(auth) = self.token_provenance(&claims.sub).await? else {
             return Ok(None);
         };
         if auth.owner != principal

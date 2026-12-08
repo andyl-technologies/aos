@@ -430,27 +430,29 @@ impl Database {
         if !self.principal_is_live("user", user_id).await? {
             return Ok(false);
         }
+        // Include soft-deleted organizations in the grace window so deleting a
+        // soft-deleted org's sole owner followed by `restore_org` can never
+        // produce an ownerless active organization.
         let owned_scopes = self
             .backend
             .query(
                 "SELECT o.stable_id FROM orgs o JOIN memberships membership
                    ON membership.scope_key = o.stable_id
                   AND membership.principal_kind = 'user'
-                  AND membership.principal_id = ?1 AND membership.role = 'owner'
-                 WHERE o.deleted_at IS NULL",
+                  AND membership.principal_id = ?1 AND membership.role = 'owner'",
                 &vals![user_id],
             )
             .await?
             .iter()
             .map(|row| row.get::<String>(0))
             .collect::<Result<Vec<_>>>()?;
-        // Derive the orgs the user solely owns in one query (an owner grant at a
-        // non-deleted org with no *other* live owner) and refuse the delete when
-        // any remain. The race a concurrent demote could open — dropping an
-        // org's other owner between this read and the delete — is closed not by
-        // an interactive transaction but by repeating the same NOT EXISTS guard
-        // in the soft-delete's WHERE, so the user can never be deleted while
-        // sole owner of any org.
+        // Derive the orgs the user solely owns in one query (an owner grant at
+        // any org, including soft-deleted orgs still in their restore window,
+        // with no *other* live owner) and refuse the delete when any remain.
+        // The race a concurrent demote could open — dropping an org's other
+        // owner between this read and the delete — is closed by repeating the
+        // same NOT EXISTS guard in the soft-delete's WHERE, so the user can
+        // never be deleted while sole owner of any org.
         let blocking: Vec<String> = self
             .backend
             .query(
@@ -458,8 +460,7 @@ impl Database {
                  JOIN memberships m
                    ON m.scope_key = o.stable_id AND m.principal_kind = 'user'
                   AND m.principal_id = ?1 AND m.role = 'owner'
-                 WHERE o.deleted_at IS NULL
-                   AND NOT EXISTS (
+                 WHERE NOT EXISTS (
                      SELECT 1 FROM memberships m2
                      WHERE m2.scope_key = o.stable_id
                        AND m2.principal_kind = 'user' AND m2.role = 'owner'
@@ -481,7 +482,7 @@ impl Database {
         }
         // Guarded soft-delete: applies only if the user still owns no org solely
         // (re-evaluated atomically here), and only if not already deleted.
-        let mut statements = Vec::with_capacity(owned_scopes.len() + 4);
+        let mut statements = Vec::with_capacity(owned_scopes.len() + 6);
         for scope in owned_scopes {
             statements.push(
                 Statement::new(
@@ -510,8 +511,7 @@ impl Database {
                  JOIN memberships m
                    ON m.scope_key = o.stable_id AND m.principal_kind = 'user'
                   AND m.principal_id = ?1 AND m.role = 'owner'
-                 WHERE o.deleted_at IS NULL
-                   AND NOT EXISTS (
+                 WHERE NOT EXISTS (
                      SELECT 1 FROM memberships m2
                      WHERE m2.scope_key = o.stable_id
                        AND m2.principal_kind = 'user' AND m2.role = 'owner'
@@ -531,6 +531,25 @@ impl Database {
                 "UPDATE tokens SET revoked_at = ?2
                  WHERE owner_kind = 'user' AND owner_id = ?1 AND revoked_at IS NULL",
                 vals![user_id, now].to_vec(),
+            )
+            .unchecked(),
+            Statement::new(
+                "UPDATE refresh_token_families SET revoked_at = ?2
+                 WHERE revoked_at IS NULL
+                   AND token_id IN (
+                     SELECT id FROM tokens
+                      WHERE owner_kind = 'user' AND owner_id = ?1)",
+                vals![user_id, now].to_vec(),
+            )
+            .unchecked(),
+            Statement::new(
+                "UPDATE device_codes SET denied = 1
+                 WHERE delivered_at IS NULL AND denied = 0
+                   AND (approved_by_user = ?1
+                     OR issued_token_id IN (
+                       SELECT id FROM tokens
+                        WHERE owner_kind = 'user' AND owner_id = ?1))",
+                vals![user_id].to_vec(),
             )
             .unchecked(),
             Statement::new(

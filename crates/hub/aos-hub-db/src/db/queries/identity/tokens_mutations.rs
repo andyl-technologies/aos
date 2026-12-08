@@ -85,6 +85,38 @@ impl Database {
 
     // -- auth: provisioning tokens ------------------------------------------
 
+    /// Captures the current `owner_guard_version` for `scope` and every
+    /// ancestor scope up to `instance`, ordered from `scope` to `instance`.
+    ///
+    /// Callers must capture these versions *before* reading memberships so any
+    /// intervening membership or organization-lifecycle mutation bumps at
+    /// least one captured version and trips the committing `checked_batch`
+    /// fence.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error on database failure.
+    pub async fn scope_guard_versions(&self, scope: &str) -> Result<Vec<(String, i64)>> {
+        if !aos_hub_model::domain::Scope::is_canonical(scope) {
+            return Ok(Vec::new());
+        }
+        let rows = self
+            .backend
+            .query(
+                "SELECT a.scope_key, a.owner_guard_version
+                   FROM authorization_scope_ancestors c
+                   JOIN authorization_scopes a ON a.scope_key = c.ancestor_scope_key
+                  WHERE c.descendant_scope_key = ?1
+                    AND a.retired_at IS NULL
+                  ORDER BY c.depth",
+                &vals![scope],
+            )
+            .await?;
+        rows.iter()
+            .map(|row| Ok((row.get::<String>(0)?, row.get::<i64>(1)?)))
+            .collect()
+    }
+
     /// Mint a provisioning token owned by `owner`, returning `(id, secret)`.
     ///
     /// The caller is handed the plaintext `secret` exactly once; only its
@@ -95,7 +127,8 @@ impl Database {
     ///
     /// # Errors
     ///
-    /// Returns an error on database failure, including a hash collision.
+    /// Returns an error on database failure, a concurrent grant change, or a
+    /// hash collision.
     pub async fn create_token(
         &self,
         owner: aos_hub_model::domain::Principal,
@@ -103,6 +136,44 @@ impl Database {
         permissions: &[aos_hub_model::domain::Permission],
         comment: Option<&str>,
         expires_at: Option<i64>,
+    ) -> Result<(String, String)> {
+        if !aos_hub_model::domain::Scope::is_canonical(scope) {
+            bail!("invalid stable authorization scope");
+        }
+        // Capture guard versions *before* reading memberships so any concurrent
+        // revoke/demote/org-delete bumps a captured version and rolls back the
+        // committing batch.
+        let guard_versions = self.scope_guard_versions(scope).await?;
+        self.create_token_fenced(
+            owner,
+            scope,
+            permissions,
+            comment,
+            expires_at,
+            &guard_versions,
+        )
+        .await
+    }
+
+    /// Mint a provisioning token fenced by previously captured
+    /// `owner_guard_version` values for `scope` and its ancestors.
+    ///
+    /// RPC callers capture [`Database::scope_guard_versions`] before checking
+    /// caller and owner memberships, then pass those versions here so any
+    /// concurrent membership change fails the committing `checked_batch`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error on invalid scope, insufficient owner grants, a changed
+    /// `owner_guard_version`, or database failure.
+    pub async fn create_token_fenced(
+        &self,
+        owner: aos_hub_model::domain::Principal,
+        scope: &str,
+        permissions: &[aos_hub_model::domain::Permission],
+        comment: Option<&str>,
+        expires_at: Option<i64>,
+        guard_versions: &[(String, i64)],
     ) -> Result<(String, String)> {
         if !aos_hub_model::domain::Scope::is_canonical(scope) {
             bail!("invalid stable authorization scope");
@@ -131,16 +202,16 @@ impl Database {
         let (secret, hash) = aos_hub_model::auth::token::generate_token();
         let id = uuid::Uuid::new_v4().to_string();
         let perms_json = serde_json::to_string(&permission_names(permissions))?;
-        let affected = self
-            .backend
-            .execute(
-                "INSERT INTO tokens
+        let canonical_scope = aos_hub_model::domain::Scope::parse(scope);
+        let mut sql = String::from(
+            "INSERT INTO tokens
              (id, hash, owner_kind, owner_id, scope_key, permissions, comment, created_at,
               expires_at, revoked_at, last_used_at, owner_incarnation)
              SELECT ?1, ?2, ?3, ?4, a.scope_key, ?6, ?7, ?8, ?9, NULL, NULL,
                     CAST(?10 AS TEXT)
              FROM authorization_scopes a LEFT JOIN orgs o ON o.id = a.org_id
-             WHERE a.scope_key = ?5 AND (a.org_id IS NULL OR o.deleted_at IS NULL)
+             WHERE a.scope_key = ?5 AND a.retired_at IS NULL
+               AND (a.org_id IS NULL OR o.deleted_at IS NULL)
                AND ((?3 = 'user' AND EXISTS (
                       SELECT 1 FROM users u WHERE u.id = ?4 AND u.deleted_at IS NULL
                         AND u.principal_incarnation = CAST(?10 AS TEXT)))
@@ -149,23 +220,31 @@ impl Database {
                       JOIN orgs owner_org ON owner_org.id = s.org_id
                        WHERE s.id = ?4 AND owner_org.deleted_at IS NULL
                          AND s.principal_incarnation = CAST(?10 AS TEXT))))",
-                &vals![
-                    id,
-                    hash,
-                    owner.kind.as_str(),
-                    owner.id,
-                    aos_hub_model::domain::Scope::parse(scope).as_str(),
-                    perms_json,
-                    comment,
-                    unix_now(),
-                    expires_at,
-                    owner_incarnation,
-                ],
-            )
-            .await?;
-        if affected != 1 {
-            bail!("token scope does not identify a live authorization scope");
-        }
+        );
+        let mut params = vals![
+            id,
+            hash,
+            owner.kind.as_str(),
+            owner.id,
+            canonical_scope.as_str(),
+            perms_json,
+            comment,
+            unix_now(),
+            expires_at,
+            owner_incarnation,
+        ]
+        .to_vec();
+        append_guard_version_predicates(
+            &mut sql,
+            &mut params,
+            canonical_scope.as_str(),
+            guard_versions,
+            "a",
+        )?;
+        self.backend
+            .checked_batch(&[Statement::new(sql, params).expecting(1)])
+            .await
+            .context("token scope or owner grants changed before token creation")?;
         Ok((id, secret))
     }
 
@@ -210,7 +289,8 @@ impl Database {
         self.live_token_auth_by_id(token_id, false).await
     }
 
-    /// Revoke a token by id, stamping `revoked_at = now`.
+    /// Revoke a token by id, stamping `revoked_at = now` on the token and any
+    /// active refresh-token families backed by it in one atomic batch.
     ///
     /// A no-op when the id is unknown or already revoked.
     ///
@@ -218,11 +298,21 @@ impl Database {
     ///
     /// Returns an error on database failure.
     pub async fn revoke_token(&self, token_id: &str) -> Result<()> {
+        let now = unix_now();
         self.backend
-            .execute(
-                "UPDATE tokens SET revoked_at = ?2 WHERE id = ?1 AND revoked_at IS NULL",
-                &vals![token_id, unix_now()],
-            )
+            .checked_batch(&[
+                Statement::new(
+                    "UPDATE tokens SET revoked_at = ?2 WHERE id = ?1 AND revoked_at IS NULL",
+                    vals![token_id, now],
+                )
+                .unchecked(),
+                Statement::new(
+                    "UPDATE refresh_token_families SET revoked_at = ?2
+                      WHERE token_id = ?1 AND revoked_at IS NULL",
+                    vals![token_id, now],
+                )
+                .unchecked(),
+            ])
             .await?;
         Ok(())
     }
@@ -325,6 +415,7 @@ impl Database {
         if !self.principal_is_live(&owner_kind, owner_id).await? {
             return Ok(None);
         }
+        let guard_versions = self.scope_guard_versions(&scope).await?;
         let Some(context) = self.authorization_context(&scope).await? else {
             return Ok(None);
         };
@@ -339,6 +430,41 @@ impl Database {
         }
         let (secret, hash) = aos_hub_model::auth::token::generate_token();
         let new_id = uuid::Uuid::new_v4().to_string();
+        let mut insert_sql = String::from(
+            "INSERT INTO tokens
+                 (id, hash, owner_kind, owner_id, scope_key, permissions, comment, created_at,
+                  expires_at, revoked_at, last_used_at, owner_incarnation)
+                 SELECT ?1, ?2, ?3, ?4, a.scope_key, ?6, ?7, ?8, ?9, NULL, NULL, ?10
+                 FROM authorization_scopes a LEFT JOIN orgs o ON o.id = a.org_id
+                 WHERE a.scope_key = ?5 AND a.retired_at IS NULL
+                   AND (a.org_id IS NULL OR o.deleted_at IS NULL)
+                   AND ((?3 = 'user' AND EXISTS (
+                          SELECT 1 FROM users u WHERE u.id = ?4 AND u.deleted_at IS NULL AND u.principal_incarnation = ?10))
+                     OR (?3 = 'service_account' AND EXISTS (
+                          SELECT 1 FROM service_accounts s
+                          JOIN orgs owner_org ON owner_org.id = s.org_id
+                           WHERE s.id = ?4 AND owner_org.deleted_at IS NULL AND s.principal_incarnation = ?10)))",
+        );
+        let mut insert_params = vals![
+            new_id,
+            hash,
+            owner_kind,
+            owner_id,
+            scope,
+            perms_json,
+            comment,
+            now,
+            expires_at,
+            owner_incarnation
+        ]
+        .to_vec();
+        append_guard_version_predicates(
+            &mut insert_sql,
+            &mut insert_params,
+            &scope,
+            &guard_versions,
+            "a",
+        )?;
         self.backend
             .checked_batch(&[
                 Statement::new(
@@ -348,26 +474,7 @@ impl Database {
                     vals![token_id, now, owner_incarnation].to_vec(),
                 )
                 .expecting(1),
-                Statement::new(
-                    "INSERT INTO tokens
-                 (id, hash, owner_kind, owner_id, scope_key, permissions, comment, created_at,
-                  expires_at, revoked_at, last_used_at, owner_incarnation)
-                 SELECT ?1, ?2, ?3, ?4, a.scope_key, ?6, ?7, ?8, ?9, NULL, NULL, ?10
-                 FROM authorization_scopes a LEFT JOIN orgs o ON o.id = a.org_id
-                 WHERE a.scope_key = ?5 AND (a.org_id IS NULL OR o.deleted_at IS NULL)
-                   AND ((?3 = 'user' AND EXISTS (
-                          SELECT 1 FROM users u WHERE u.id = ?4 AND u.deleted_at IS NULL AND u.principal_incarnation = ?10))
-                     OR (?3 = 'service_account' AND EXISTS (
-                          SELECT 1 FROM service_accounts s
-                          JOIN orgs owner_org ON owner_org.id = s.org_id
-                           WHERE s.id = ?4 AND owner_org.deleted_at IS NULL AND s.principal_incarnation = ?10)))",
-                    vals![
-                        new_id, hash, owner_kind, owner_id, scope, perms_json, comment, now,
-                        expires_at, owner_incarnation
-                    ]
-                    .to_vec(),
-                )
-                .expecting(1),
+                Statement::new(insert_sql, insert_params).expecting(1),
             ])
             .await?;
         Ok(Some((new_id, secret)))
@@ -422,6 +529,7 @@ impl Database {
         let (refresh_token, refresh_hash) = aos_hub_model::auth::token::generate_refresh_token();
         let next_expires_at = (now + aos_hub_model::auth::token::REFRESH_TOKEN_IDLE_TTL_SECS)
             .min(absolute_expires_at);
+        let rotation_grace_cutoff = now.saturating_sub(ROTATION_GRACE_SECS);
         let rotated = self
             .backend
             .checked_batch(&[
@@ -440,8 +548,28 @@ impl Database {
                 .expecting(1),
                 Statement::new(
                     "UPDATE refresh_token_families SET last_used_at = ?2
-                     WHERE id = ?1 AND revoked_at IS NULL AND absolute_expires_at > ?2",
-                    vals![family_id, now],
+                     WHERE id = ?1 AND token_id = ?4
+                       AND revoked_at IS NULL AND absolute_expires_at > ?2
+                       AND EXISTS (
+                         SELECT 1 FROM tokens t
+                         JOIN authorization_scopes a ON a.scope_key = t.scope_key
+                         LEFT JOIN orgs o ON o.id = a.org_id
+                          WHERE t.id = ?4
+                            AND t.revoked_at IS NULL
+                            AND (t.expires_at IS NULL OR t.expires_at > ?2)
+                            AND (t.rotated_at IS NULL OR t.rotated_at > ?3)
+                            AND a.retired_at IS NULL
+                            AND (a.org_id IS NULL OR o.deleted_at IS NULL)
+                            AND ((t.owner_kind = 'user' AND EXISTS (
+                                   SELECT 1 FROM users u
+                                    WHERE u.id = t.owner_id AND u.deleted_at IS NULL
+                                      AND u.principal_incarnation = t.owner_incarnation))
+                              OR (t.owner_kind = 'service_account' AND EXISTS (
+                                   SELECT 1 FROM service_accounts s
+                                   JOIN orgs owner_org ON owner_org.id = s.org_id
+                                    WHERE s.id = t.owner_id AND owner_org.deleted_at IS NULL
+                                      AND s.principal_incarnation = t.owner_incarnation))))",
+                    vals![family_id, now, rotation_grace_cutoff, token_id],
                 )
                 .expecting(1),
             ])
@@ -465,7 +593,26 @@ impl Database {
                     .is_some();
                 if consumed {
                     self.revoke_refresh_family(&family_id, now).await?;
-                    Ok(RefreshTokenResult::Reused)
+                    return Ok(RefreshTokenResult::Reused);
+                }
+                let family_revoked = self
+                    .backend
+                    .query_opt(
+                        "SELECT revoked_at FROM refresh_token_families WHERE id = ?1",
+                        &vals![family_id],
+                    )
+                    .await?
+                    .and_then(|row| row.get::<Option<i64>>(0).ok())
+                    .flatten()
+                    .is_some();
+                if family_revoked
+                    || self
+                        .live_token_auth_by_id(&token_id, false)
+                        .await?
+                        .is_none()
+                {
+                    self.revoke_refresh_family(&family_id, now).await?;
+                    Ok(RefreshTokenResult::Invalid)
                 } else {
                     Err(error)
                 }
@@ -610,6 +757,7 @@ impl Database {
         let scope: String = row.get(0)?;
         let perms_json: String = row.get(1)?;
         let requested_scope = aos_hub_model::domain::Scope::parse(&scope);
+        let guard_versions = self.scope_guard_versions(requested_scope.as_str()).await?;
         let requested_context = self
             .authorization_context(requested_scope.as_str())
             .await?
@@ -633,17 +781,8 @@ impl Database {
         // and refresh-token families. Discard its generated plaintext so the
         // one-time device code can never be replayed as an ordinary bearer.
         let (_discarded_secret, authority_hash) = aos_hub_model::auth::token::generate_token();
-        self.backend
-            .checked_batch(&[
-                Statement::new(
-                    "UPDATE device_codes SET approved_by_user = ?2
-                      WHERE user_code = ?1 AND approved_by_user IS NULL AND denied = 0
-                        AND expires_at > ?3",
-                    vals![user_code, approver.id, now],
-                )
-                .expecting(1),
-                Statement::new(
-                    "INSERT INTO tokens
+        let mut insert_sql = String::from(
+            "INSERT INTO tokens
                  (id, hash, owner_kind, owner_id, scope_key, permissions, comment, created_at,
                   expires_at, revoked_at, last_used_at, owner_incarnation)
                  SELECT ?1, ?8, ?2, ?3, a.scope_key, ?5,
@@ -661,21 +800,37 @@ impl Database {
                           SELECT 1 FROM service_accounts s
                           JOIN orgs owner_org ON owner_org.id = s.org_id
                            WHERE s.id = ?3 AND owner_org.deleted_at IS NULL AND s.principal_incarnation = ?10)))",
-                    vals![
-                        token_id,
-                        approver.kind.as_str(),
-                        approver.id,
-                        requested_scope.as_str(),
-                        perms_out,
-                        now,
-                        user_code,
-                        authority_hash,
-                        now + aos_hub_model::auth::token::REFRESH_TOKEN_ABSOLUTE_TTL_SECS,
-                        owner_incarnation,
-                    ]
-                    .to_vec(),
+        );
+        let mut insert_params = vals![
+            token_id,
+            approver.kind.as_str(),
+            approver.id,
+            requested_scope.as_str(),
+            perms_out,
+            now,
+            user_code,
+            authority_hash,
+            now + aos_hub_model::auth::token::REFRESH_TOKEN_ABSOLUTE_TTL_SECS,
+            owner_incarnation,
+        ]
+        .to_vec();
+        append_guard_version_predicates(
+            &mut insert_sql,
+            &mut insert_params,
+            requested_scope.as_str(),
+            &guard_versions,
+            "a",
+        )?;
+        self.backend
+            .checked_batch(&[
+                Statement::new(
+                    "UPDATE device_codes SET approved_by_user = ?2
+                      WHERE user_code = ?1 AND approved_by_user IS NULL AND denied = 0
+                        AND expires_at > ?3",
+                    vals![user_code, approver.id, now],
                 )
                 .expecting(1),
+                Statement::new(insert_sql, insert_params).expecting(1),
                 Statement::new(
                     "UPDATE device_codes SET issued_token_id = ?2
                  WHERE user_code = ?1 AND approved_by_user = ?3
@@ -768,14 +923,38 @@ impl Database {
         let (refresh_token, refresh_hash) = aos_hub_model::auth::token::generate_refresh_token();
         let absolute_expires_at = now + aos_hub_model::auth::token::REFRESH_TOKEN_ABSOLUTE_TTL_SECS;
         let refresh_expires_at = now + aos_hub_model::auth::token::REFRESH_TOKEN_IDLE_TTL_SECS;
+        let rotation_grace_cutoff = now.saturating_sub(ROTATION_GRACE_SECS);
         let delivered = self
             .backend
             .checked_batch(&[
                 Statement::new(
                     "UPDATE device_codes SET delivered_at = ?2, last_polled_at = ?2
-                     WHERE device_code_hash = ?1 AND delivered_at IS NULL
-                       AND expires_at > ?2",
-                    vals![hash, now],
+                     WHERE device_code_hash = ?1
+                       AND denied = 0
+                       AND delivered_at IS NULL
+                       AND expires_at > ?2
+                       AND approved_by_user IS NOT NULL
+                       AND issued_token_id = ?3
+                       AND EXISTS (
+                         SELECT 1 FROM tokens t
+                         JOIN authorization_scopes a ON a.scope_key = t.scope_key
+                         LEFT JOIN orgs o ON o.id = a.org_id
+                          WHERE t.id = ?3
+                            AND t.revoked_at IS NULL
+                            AND (t.expires_at IS NULL OR t.expires_at > ?2)
+                            AND (t.rotated_at IS NULL OR t.rotated_at > ?4)
+                            AND a.retired_at IS NULL
+                            AND (a.org_id IS NULL OR o.deleted_at IS NULL)
+                            AND ((t.owner_kind = 'user' AND EXISTS (
+                                   SELECT 1 FROM users u
+                                    WHERE u.id = t.owner_id AND u.deleted_at IS NULL
+                                      AND u.principal_incarnation = t.owner_incarnation))
+                              OR (t.owner_kind = 'service_account' AND EXISTS (
+                                   SELECT 1 FROM service_accounts s
+                                   JOIN orgs owner_org ON owner_org.id = s.org_id
+                                    WHERE s.id = t.owner_id AND owner_org.deleted_at IS NULL
+                                      AND s.principal_incarnation = t.owner_incarnation))))",
+                    vals![hash, now, token_id, rotation_grace_cutoff],
                 )
                 .expecting(1),
                 Statement::new(
@@ -801,22 +980,65 @@ impl Database {
                 refresh_expires_in: refresh_expires_at - now,
             })),
             Err(error) => {
-                let already_delivered = self
+                let state = self
                     .backend
                     .query_opt(
-                        "SELECT delivered_at FROM device_codes WHERE device_code_hash = ?1",
+                        "SELECT denied, delivered_at, expires_at FROM device_codes
+                          WHERE device_code_hash = ?1",
                         &vals![aos_hub_model::auth::token::sha256_hex(device_code_secret)],
                     )
-                    .await?
-                    .and_then(|row| row.get::<Option<i64>>(0).ok())
-                    .flatten()
-                    .is_some();
-                if already_delivered {
-                    Ok(DevicePollResult::Expired)
-                } else {
-                    Err(error)
+                    .await?;
+                if let Some(row) = state {
+                    let denied: i64 = row.get(0)?;
+                    let delivered_at: Option<i64> = row.get(1)?;
+                    let expires_at: i64 = row.get(2)?;
+                    if denied != 0 {
+                        return Ok(DevicePollResult::Denied);
+                    }
+                    if delivered_at.is_some()
+                        || expires_at <= now
+                        || self
+                            .live_token_auth_by_id(&token_id, false)
+                            .await?
+                            .is_none()
+                    {
+                        return Ok(DevicePollResult::Expired);
+                    }
                 }
+                Err(error)
             }
         }
     }
+}
+
+fn append_guard_version_predicates(
+    sql: &mut String,
+    params: &mut Vec<crate::value::Value>,
+    scope: &str,
+    guard_versions: &[(String, i64)],
+    target_alias: &str,
+) -> Result<()> {
+    let Some((target_scope, target_version)) = guard_versions.first() else {
+        bail!("authorization scope guard versions are unavailable for '{scope}'");
+    };
+    if target_scope != scope {
+        bail!("authorization scope guard versions do not match target scope '{scope}'");
+    }
+    let version_param = params.len() + 1;
+    params.push(crate::value::Value::Int(*target_version));
+    sql.push_str(&format!(
+        " AND {target_alias}.owner_guard_version = ?{version_param}"
+    ));
+    for (ancestor_scope, ancestor_version) in &guard_versions[1..] {
+        let scope_param = params.len() + 1;
+        params.push(crate::value::Value::Text(ancestor_scope.clone()));
+        let ver_param = params.len() + 1;
+        params.push(crate::value::Value::Int(*ancestor_version));
+        sql.push_str(&format!(
+            " AND EXISTS (SELECT 1 FROM authorization_scopes g \
+             WHERE g.scope_key = ?{scope_param} AND g.retired_at IS NULL \
+               AND g.owner_guard_version = ?{ver_param})"
+        ));
+    }
+    Ok(())
 }

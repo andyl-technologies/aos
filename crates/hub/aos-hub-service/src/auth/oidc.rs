@@ -769,13 +769,51 @@ async fn grant_mapped_roles(
     mapped.dedup();
 
     for role in mapped {
-        db.grant_membership(
-            principal.kind.as_str(),
-            principal.id,
-            scope.as_str(),
-            role.as_str(),
-        )
-        .await?;
+        if let Err(error) = db
+            .grant_membership(
+                principal.kind.as_str(),
+                principal.id,
+                scope.as_str(),
+                role.as_str(),
+            )
+            .await
+        {
+            if aos_hub_db::db::is_last_owner_error(&error) {
+                tracing::warn!(
+                    user_id = principal.id,
+                    scope = scope.as_str(),
+                    attempted_role = role.as_str(),
+                    issuer = config.issuer.as_str(),
+                    "skipping OIDC role mapping that would demote the sole organization owner"
+                );
+                let detail = format!(
+                    "preserved sole owner membership; skipped mapped role={} issuer={}",
+                    role.as_str(),
+                    config.issuer,
+                );
+                if let Err(audit_error) = db
+                    .record_audit(
+                        "system",
+                        Some(principal.id),
+                        "oidc",
+                        "oidc.role_mapping.skipped_last_owner",
+                        scope.as_str(),
+                        None,
+                        None,
+                        None,
+                        Some(&detail),
+                    )
+                    .await
+                {
+                    tracing::warn!(
+                        error = %format!("{audit_error:#}"),
+                        "recording skipped OIDC role mapping audit"
+                    );
+                }
+                continue;
+            }
+            return Err(error);
+        }
     }
     Ok(())
 }
@@ -983,6 +1021,68 @@ mod tests {
         assert!(
             err.to_string().contains("key limit"),
             "expected a key-limit error, got: {err:#}"
+        );
+    }
+
+    #[tokio::test]
+    async fn grant_mapped_roles_preserves_sole_owner_and_records_audit() {
+        let db = Database::open_in_memory().await.unwrap();
+        let owner_id = db.create_user("owner@oidc.test", None).await.unwrap();
+        let org_id = db
+            .create_org_from_plan("oidc-owner", "OIDC Owner", "plan-oidc", Some(owner_id))
+            .await
+            .unwrap();
+        let org = db.org_by_id(org_id).await.unwrap().unwrap();
+
+        let mut config = test_idp_config("https://idp.example");
+        config.org_id = org_id;
+        config.groups_claim = Some("groups".to_string());
+        config.role_map.insert("staff".to_string(), Role::Viewer);
+        config.default_role = Role::Viewer;
+
+        let verifier_id = "verifier-oidc-owner";
+        db.add_org_domain(org_id, "oidc.test").await.unwrap();
+        assert!(db.verify_org_domain("oidc.test").await.unwrap());
+        db.link_or_create_identity(
+            verifier_id,
+            &config.issuer,
+            "sub-owner",
+            Some("owner@oidc.test"),
+            true,
+            org_id,
+            false,
+        )
+        .await
+        .unwrap();
+
+        let mut extra = BTreeMap::new();
+        extra.insert("groups".to_string(), serde_json::json!(["staff"]));
+        let claims = IdTokenClaims {
+            sub: "sub-owner".to_string(),
+            nonce: None,
+            email: Some("owner@oidc.test".to_string()),
+            email_verified: Some(true),
+            extra,
+        };
+
+        // OIDC sign-in must succeed without demoting or locking out the sole owner.
+        grant_mapped_roles(&db, &config, verifier_id, &claims)
+            .await
+            .unwrap();
+
+        let snapshot = db
+            .membership_snapshot("user", owner_id, &org.stable_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(snapshot.role, Role::Owner.as_str());
+
+        let audit = db.list_audit(&org.stable_id).await.unwrap();
+        assert!(
+            audit
+                .iter()
+                .any(|entry| entry.action == "oidc.role_mapping.skipped_last_owner"),
+            "expected audit entry for skipped sole-owner OIDC role mapping"
         );
     }
 }

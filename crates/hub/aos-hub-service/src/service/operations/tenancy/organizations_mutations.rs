@@ -59,19 +59,9 @@ impl RpcService {
                     "organization identity was claimed after planning".to_string(),
                 ));
             }
-            let claims = self.require_claims(auth)?;
-            if let Some(principal) = claims_principal(&claims)
-                && principal.kind == PrincipalKind::User {
-                    self.db
-                        .grant_membership(
-                            principal.kind.as_str(),
-                            principal.id,
-                            &org.stable_id,
-                            Role::Owner.as_str(),
-                        )
-                        .await
-                        .map_err(RpcError::internal)?;
-                }
+            // Organization creation and founder owner membership commit in the
+            // same transaction, so an exact plan recovery already holds the
+            // founder grant.
             pb::OrganizationResponse {
                 organization: Some(organization_message(&org)),
             }
