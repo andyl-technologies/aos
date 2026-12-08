@@ -1,9 +1,8 @@
 ##! Oniguruma — regular expression library
 {
   lib,
-  mkDerivation,
+  mkAutotoolsPackage,
   mkGithubUpstream,
-  gnumake,
 }: let
   upstream = mkGithubUpstream {
     unitId = "oniguruma-6";
@@ -52,7 +51,7 @@
   };
   inherit (upstream) version;
 in
-  mkDerivation {
+  mkAutotoolsPackage {
     platformSupport = lib.packagePlatform.presets.linuxAndDarwinPublic;
     pname = "oniguruma";
     smokeTest = lib.qualification.cCompileProbe {
@@ -79,41 +78,12 @@ in
     src = upstream.components.main.sources.source;
     update = upstream.update;
 
-    buildDeps = [gnumake];
     runtimeDeps = [];
     propagatedDeps = [];
 
-    phases = [
-      {
-        name = "unpack";
-        script = ''
-          tar xf $src
-          cd onig-${version}
-        '';
-      }
-      {
-        name = "configure";
-        script = ''
-          ./configure \
-            $configureFlags \
-            --prefix=$out \
-            --enable-shared \
-            --disable-static \
-            --enable-posix-api=yes
-        '';
-      }
-      {
-        name = "build";
-        script = ''
-          make -j$NIX_BUILD_CORES
-        '';
-      }
-      {
-        name = "install";
-        script = ''
-          make install
-        '';
-      }
+    configureFlags = [
+      "--enable-shared"
+      "--enable-posix-api=yes"
     ];
 
     checks = {

@@ -1,13 +1,12 @@
 ##! libmnl — Minimalistic Netlink library
 {
   lib,
-  mkDerivation,
+  mkAutotoolsPackage,
   fetchurl,
-  gnumake,
 }: let
   version = "1.0.5";
 in
-  mkDerivation {
+  mkAutotoolsPackage {
     platformSupport = lib.packagePlatform.presets.linuxPublic;
     pname = "libmnl";
     smokeTest = lib.qualification.cCompileProbe {
@@ -38,40 +37,10 @@ in
       hash = "sha256-J0ubkZ7zFSv7PaOhPJUN1g1uK81UIw/+yimNA7QNBSU=";
     };
 
-    buildDeps = [gnumake];
     runtimeDeps = [];
     propagatedDeps = [];
 
-    phases = [
-      {
-        name = "unpack";
-        script = ''
-          tar xf $src
-          cd libmnl-${version}
-        '';
-      }
-      {
-        name = "configure";
-        script = ''
-          ./configure \
-            --prefix=$out \
-            --disable-static \
-            --enable-shared
-        '';
-      }
-      {
-        name = "build";
-        script = ''
-          make -j$NIX_BUILD_CORES
-        '';
-      }
-      {
-        name = "install";
-        script = ''
-          make install
-        '';
-      }
-    ];
+    configureFlags = ["--enable-shared"];
 
     checks = {
       testing,

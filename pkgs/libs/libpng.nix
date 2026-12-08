@@ -1,15 +1,13 @@
 ##! libpng — PNG reference library
 {
   lib,
-  mkDerivation,
+  mkAutotoolsPackage,
   fetchurl,
-  gnumake,
   zlib,
-  stdenv,
 }: let
   version = "1.6.58";
 in
-  mkDerivation {
+  mkAutotoolsPackage {
     platformSupport = lib.packagePlatform.presets.linuxAndDarwinPublic;
     pname = "libpng";
     smokeTest = lib.qualification.cCompileProbe {
@@ -40,47 +38,12 @@ in
       hash = "sha256-KOtAP1Hw90BSSRMs7P6C6lwO+X8bMsWmWCiBSuDTR3U=";
     };
 
-    buildDeps = [gnumake];
     runtimeDeps = [zlib];
     propagatedDeps = [zlib];
 
-    phases = [
-      {
-        name = "unpack";
-        script = ''
-          tar xf "$src"
-          cd libpng-${version}
-        '';
-      }
-      {
-        name = "configure";
-        script = ''
-          $CONFIG_SHELL ./configure $configureFlags --prefix="$out"
-        '';
-      }
-      {
-        name = "build";
-        script = ''
-          make -j"$NIX_BUILD_CORES"
-        '';
-      }
-      {
-        name = "check";
-        # Cross-target test programs run during target qualification.
-        script =
-          if stdenv.isCross
-          then ":"
-          else ''
-            make check
-          '';
-      }
-      {
-        name = "install";
-        script = ''
-          make install
-        '';
-      }
-    ];
+    dontDisableStatic = true;
+    # Cross-target test programs run during target qualification.
+    doCheck = true;
 
     checks = {
       testing,

@@ -1,14 +1,13 @@
 ##! Check — Unit testing framework for C
 {
   lib,
-  mkDerivation,
+  mkAutotoolsPackage,
   fetchurl,
-  gnumake,
   pkg-config,
 }: let
   version = "0.15.2";
 in
-  mkDerivation {
+  mkAutotoolsPackage {
     platformSupport = lib.packagePlatform.presets.linuxAndDarwinPublic;
     pname = "check";
     smokeTest = lib.qualification.cCompileProbe {
@@ -49,33 +48,14 @@ in
       urls = ["https://github.com/libcheck/check/releases/download/${version}/check-${version}.tar.gz"];
       hash = "sha256-qN5OC6z7TXbdHGGN7SY1I7U7hdkqFG2INesaUpMvogo=";
     };
-    buildDeps = [gnumake pkg-config];
+    buildDeps = [pkg-config];
     runtimeDeps = [];
     propagatedDeps = [];
-    phases = [
-      {
-        name = "unpack";
-        script = ''
-          tar xf "$src"
-          cd check-${version}
-        '';
-      }
-      {
-        name = "configure";
-        script = ''./configure $configureFlags --prefix="$out"'';
-      }
-      {
-        name = "build";
-        script = ''make -j"$NIX_BUILD_CORES"'';
-      }
-      {
-        name = "install";
-        script = ''
-          make install
-          test -x "$out/bin/checkmk"
-        '';
-      }
-    ];
+
+    dontDisableStatic = true;
+    postInstall = ''
+      test -x "$out/bin/checkmk"
+    '';
     checks = {
       testing,
       self,

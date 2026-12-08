@@ -1,14 +1,10 @@
 ##! smartmontools — S.M.A.R.T. disk monitoring tools (smartctl, smartd)
 {
   lib,
-  mkDerivation,
+  mkAutotoolsPackage,
   service-management,
   storage-interface,
   fetchurl,
-  gnumake,
-  patch,
-  patchelf,
-  pkg-config,
   bash,
   coreutils,
   curl,
@@ -19,7 +15,7 @@
 }: let
   version = "7.5";
 in
-  mkDerivation {
+  mkAutotoolsPackage {
     platformSupport = lib.packagePlatform.presets.linuxAndDarwinPublic;
     pname = "smartmontools";
     smokeTest = lib.qualification.pythonScriptProbe {
@@ -48,7 +44,6 @@ in
       hash = "sha256-aQuDyjMTeNqeoNnWEAjEsi3eOROHubutfyk4fyWV924=";
     };
 
-    buildDeps = [gnumake];
     runtimeDeps =
       if stdenv.hostPlatform.isDarwin
       then [bash coreutils curl gnupg sed]
@@ -68,50 +63,21 @@ in
       buildPackages.patchelf
     ];
 
-    phases = [
-      {
-        name = "unpack";
-        script = ''
-          tar xf $src
-          cd smartmontools-${version}
-        '';
-      }
-      {
-        name = "configure";
-        script = ''
-          ./configure \
-            $configureFlags \
-            --prefix=$out \
-            --sysconfdir=$out/etc \
-            --without-systemdsystemunitdir \
-            --without-nvme-devicescan
-        '';
-      }
-      {
-        name = "build";
-        script = ''
-          make -j$NIX_BUILD_CORES
-        '';
-      }
-      {
-        name = "install";
-        script =
-          if stdenv.hostPlatform.isDarwin
-          then ''
-            make install
-            updateScript="$out/sbin/update-smart-drivedb"
-            if [ -f "$updateScript" ]; then
-              sed -i \
-                -e "1s|^#!.*|#!${bash}/bin/bash|" \
-                -e "s|^export PATH=.*|export PATH=\"${curl}/bin:${gnupg}/bin:${coreutils}/bin:${sed}/bin\"|" \
-                "$updateScript"
-            fi
-          ''
-          else ''
-            make install
-          '';
-      }
+    dontDisableStatic = true;
+    configureFlags = [
+      "--sysconfdir=$out/etc"
+      "--without-systemdsystemunitdir"
+      "--without-nvme-devicescan"
     ];
+    postInstall = lib.optionalString stdenv.hostPlatform.isDarwin ''
+      updateScript="$out/sbin/update-smart-drivedb"
+      if [ -f "$updateScript" ]; then
+        sed -i \
+          -e "1s|^#!.*|#!${bash}/bin/bash|" \
+          -e "s|^export PATH=.*|export PATH=\"${curl}/bin:${gnupg}/bin:${coreutils}/bin:${sed}/bin\"|" \
+          "$updateScript"
+      fi
+    '';
 
     meta = {
       description = "S.M.A.R.T. disk monitoring tools (smartctl, smartd)";

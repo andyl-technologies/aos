@@ -1,16 +1,15 @@
 ##! libidn2 — IDNA2008 and Unicode TR46 implementation
 {
   lib,
-  mkDerivation,
+  mkAutotoolsPackage,
   fetchurl,
-  gnumake,
   pkg-config,
   gettext,
   libunistring,
 }: let
   version = "2.3.8";
 in
-  mkDerivation {
+  mkAutotoolsPackage {
     platformSupport = lib.packagePlatform.presets.linuxAndDarwinPublic;
     pname = "libidn2";
     smokeTest = lib.qualification.cCompileProbe {
@@ -41,36 +40,14 @@ in
       hash = "sha256-9VeRG/YXFiHh9y/zX1sYJbs1tS7UUyXc3ukx5dPAeHo=";
     };
 
-    buildDeps = [gnumake pkg-config gettext];
+    buildDeps = [pkg-config gettext];
     runtimeDeps = [libunistring];
     propagatedDeps = [libunistring];
 
-    phases = [
-      {
-        name = "unpack";
-        script = ''
-          tar xf "$src"
-          cd libidn2-${version}
-        '';
-      }
-      {
-        name = "configure";
-        script = ''
-          ./configure \
-            $configureFlags \
-            --prefix="$out" \
-            --enable-shared \
-            --enable-static
-        '';
-      }
-      {
-        name = "build";
-        script = ''make -j"$NIX_BUILD_CORES"'';
-      }
-      {
-        name = "install";
-        script = ''make install'';
-      }
+    dontDisableStatic = true;
+    configureFlags = [
+      "--enable-shared"
+      "--enable-static"
     ];
 
     checks = {

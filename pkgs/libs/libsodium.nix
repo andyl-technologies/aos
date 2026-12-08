@@ -1,13 +1,12 @@
 ##! libsodium — Modern cryptography library
 {
   lib,
-  mkDerivation,
+  mkAutotoolsPackage,
   fetchurl,
-  gnumake,
 }: let
   version = "1.0.22";
 in
-  mkDerivation {
+  mkAutotoolsPackage {
     platformSupport = lib.packagePlatform.presets.linuxAndDarwinPublic;
     pname = "libsodium";
     smokeTest = lib.qualification.cCompileProbe {
@@ -38,41 +37,10 @@ in
       hash = "sha256-WDi7DD2mFIwk6+Ux0e0Sl96ah66nfUJrzZnyieaBYxw=";
     };
 
-    buildDeps = [gnumake];
     runtimeDeps = [];
     propagatedDeps = [];
 
-    phases = [
-      {
-        name = "unpack";
-        script = ''
-          tar xf $src
-          cd libsodium-${version}-RELEASE
-        '';
-      }
-      {
-        name = "configure";
-        script = ''
-          ./configure \
-            $configureFlags \
-            --prefix=$out \
-            --enable-shared \
-            --disable-static
-        '';
-      }
-      {
-        name = "build";
-        script = ''
-          make -j$NIX_BUILD_CORES
-        '';
-      }
-      {
-        name = "install";
-        script = ''
-          make install
-        '';
-      }
-    ];
+    configureFlags = ["--enable-shared"];
 
     meta = {
       description = "libsodium — modern, easy-to-use cryptography library";

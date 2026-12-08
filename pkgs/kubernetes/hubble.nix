@@ -1,13 +1,12 @@
 ##! Hubble — Cilium observability CLI
 {
   lib,
-  mkDerivation,
+  mkGoPackage,
   fetchurl,
-  buildPackages,
 }: let
   version = "1.19.4";
 in
-  mkDerivation {
+  mkGoPackage {
     platformSupport = lib.packagePlatform.presets.linuxAndDarwinToolchain;
     pname = "hubble";
     smokeTest = lib.qualification.pythonScriptProbe {
@@ -37,47 +36,9 @@ in
       hash = "sha256-gujQYujyz+7K7aGfMANQ1rRT1tFYTyER9qd2NyKZQ2Y=";
     };
 
-    # Use the Linux-hosted compiler when producing Darwin commands.  The
-    # target Go distribution is a Mach-O runtime artifact and cannot execute
-    # during this build.
-    buildDeps = [buildPackages.go];
     runtimeDeps = [];
-
-    phases = [
-      {
-        name = "unpack";
-        script = ''
-          tar xf $src
-          cd hubble-${version}
-        '';
-      }
-      {
-        name = "build";
-        script = ''
-          export GOPATH=$TMPDIR/go
-          export GOCACHE="''${GOCACHE:-$TMPDIR/go-cache}"
-          export CGO_ENABLED=0
-          export GOPROXY=off
-          export GOFLAGS="-trimpath -mod=vendor"
-          if [ -n "''${AOS_CROSS_COMPILING:-}" ]; then
-            export GOOS="$AOS_GOOS"
-            export GOARCH="$AOS_GOARCH"
-          fi
-          mkdir -p "$GOPATH" "$GOCACHE"
-
-          go build -ldflags "-s -w \
-            -X github.com/cilium/hubble/pkg/version.Version=v${version}" \
-            -o hubble .
-        '';
-      }
-      {
-        name = "install";
-        script = ''
-          mkdir -p $out/bin
-          install -m 755 hubble $out/bin/
-        '';
-      }
-    ];
+    ldflags = "-s -w -X github.com/cilium/hubble/pkg/version.Version=v${version}";
+    doCheck = false;
 
     checks = {
       testing,

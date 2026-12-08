@@ -1,16 +1,14 @@
 ##! CloudCore — KubeEdge cloud-side component
 {
   lib,
-  mkDerivation,
-  fetchurl,
-  buildPackages,
+  mkGoPackage,
   kubeedgeSource,
   service-management,
   nftables,
 }: let
   inherit (kubeedgeSource) version src;
 in
-  mkDerivation {
+  mkGoPackage {
     platformSupport = lib.packagePlatform.presets.linuxPublic;
     pname = "cloudcore";
     smokeTest = lib.qualification.pythonScriptProbe {
@@ -34,51 +32,20 @@ in
     version = "=${version}";
     inherit src;
 
-    buildDeps = [buildPackages.go];
     runtimeDeps = [];
 
     module = ./_cloudcore-config;
     moduleDeps = [service-management nftables];
 
-    phases = [
-      {
-        name = "unpack";
-        script = ''
-          tar xf $src
-          cd kubeedge-${version}
-        '';
-      }
-      {
-        name = "build";
-        script = ''
-          export GOPATH=$TMPDIR/go
-          export GOCACHE=$TMPDIR/go-cache
-          export CGO_ENABLED=0
-          export GOPROXY=off
-          if [ -n "''${AOS_CROSS_COMPILING:-}" ]; then
-            export GOOS="$AOS_GOOS"
-            export GOARCH="$AOS_GOARCH"
-          fi
-          # KubeEdge uses a Go workspace (go.work) but the vendor dir was
-          # created from go.mod replace directives. Disable workspace mode
-          # so -mod=vendor uses go.mod consistently with vendor/modules.txt.
-          export GOWORK=off
-          export GOFLAGS="-trimpath -mod=vendor"
-          mkdir -p "$GOPATH" "$GOCACHE"
-
-          go build -ldflags "-s -w \
-            -X github.com/kubeedge/kubeedge/pkg/version.Version=v${version}" \
-            -o cloudcore ./cloud/cmd/cloudcore
-        '';
-      }
-      {
-        name = "install";
-        script = ''
-          mkdir -p $out/bin
-          install -m 755 cloudcore $out/bin/
-        '';
-      }
-    ];
+    goPackage = "./cloud/cmd/cloudcore";
+    # KubeEdge uses a Go workspace (go.work) but the vendor dir was
+    # created from go.mod replace directives. Disable workspace mode
+    # so -mod=vendor uses go.mod consistently with vendor/modules.txt.
+    goEnv = {
+      GOWORK = "off";
+    };
+    ldflags = "-s -w -X github.com/kubeedge/kubeedge/pkg/version.Version=v${version}";
+    doCheck = false;
 
     checks = {
       testing,

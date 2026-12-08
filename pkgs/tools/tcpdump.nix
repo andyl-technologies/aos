@@ -1,14 +1,13 @@
 ##! tcpdump — Network packet analyzer
 {
   lib,
-  mkDerivation,
+  mkAutotoolsPackage,
   fetchurl,
-  gnumake,
   libpcap,
 }: let
   version = "4.99.6";
 in
-  mkDerivation {
+  mkAutotoolsPackage {
     platformSupport = lib.packagePlatform.presets.linuxAndDarwinPublic;
     pname = "tcpdump";
     smokeTest = lib.qualification.commandProbe {
@@ -115,40 +114,9 @@ in
       hash = "sha256-WDmSGg9n19j6PazZzUHkTInMuGfoptshbWJijH/RSwk=";
     };
 
-    buildDeps = [
-      gnumake
-    ];
     runtimeDeps = [libpcap];
 
-    phases = [
-      {
-        name = "unpack";
-        script = ''
-          tar xf $src
-          cd tcpdump-${version}
-        '';
-      }
-      {
-        name = "configure";
-        script = ''
-          ./configure \
-            $configureFlags \
-            --prefix=$out
-        '';
-      }
-      {
-        name = "build";
-        script = ''
-          make -j$NIX_BUILD_CORES
-        '';
-      }
-      {
-        name = "install";
-        script = ''
-          make install
-        '';
-      }
-    ];
+    dontDisableStatic = true;
 
     meta = {
       description = "tcpdump — network packet analyzer";

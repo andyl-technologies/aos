@@ -1,16 +1,15 @@
 ##! libnetfilter_conntrack — Userspace library for in-kernel connection tracking
 {
   lib,
-  mkDerivation,
+  mkAutotoolsPackage,
   fetchurl,
-  gnumake,
   pkg-config,
   libmnl,
   libnfnetlink,
 }: let
   version = "1.1.1";
 in
-  mkDerivation {
+  mkAutotoolsPackage {
     platformSupport = lib.packagePlatform.presets.linuxPublic;
     pname = "libnetfilter_conntrack";
     smokeTest = lib.qualification.commandProbe {
@@ -101,43 +100,11 @@ in
       hash = "sha256-dp0+r1f6T72wXdEoc7bLmlvnhE2JN+Iitkc4HUQoSCA=";
     };
 
-    buildDeps = [
-      gnumake
-      pkg-config
-    ];
+    buildDeps = [pkg-config];
     runtimeDeps = [libmnl];
     propagatedDeps = [libnfnetlink];
 
-    phases = [
-      {
-        name = "unpack";
-        script = ''
-          tar xf $src
-          cd libnetfilter_conntrack-${version}
-        '';
-      }
-      {
-        name = "configure";
-        script = ''
-          ./configure \
-            --prefix=$out \
-            --disable-static \
-            --enable-shared
-        '';
-      }
-      {
-        name = "build";
-        script = ''
-          make -j$NIX_BUILD_CORES
-        '';
-      }
-      {
-        name = "install";
-        script = ''
-          make install
-        '';
-      }
-    ];
+    configureFlags = ["--enable-shared"];
 
     checks = {
       testing,

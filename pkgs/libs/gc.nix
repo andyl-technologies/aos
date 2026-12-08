@@ -1,8 +1,7 @@
 ##! gc — Boehm-Demers-Weiser conservative garbage collector
 {
-  mkDerivation,
+  mkAutotoolsPackage,
   mkGithubUpstream,
-  gnumake,
   stdenv,
   lib,
   libatomic_ops,
@@ -57,7 +56,7 @@
   isDarwinCross = stdenv.isCross && stdenv.hostPlatform.isDarwin;
   needsExternalAtomicOps = stdenv.isCross && stdenv.hostPlatform.isLinux;
 in
-  mkDerivation {
+  mkAutotoolsPackage {
     platformSupport = lib.packagePlatform.presets.linuxAndDarwinPublic;
     pname = "gc";
     smokeTest = lib.qualification.cCompileProbe {
@@ -87,72 +86,29 @@ in
     src = upstream.components.main.sources.source;
     update = upstream.update;
 
-    buildDeps = [gnumake];
     runtimeDeps = lib.optional needsExternalAtomicOps libatomic_ops;
     propagatedDeps = [];
+
+    preConfigure = lib.optionalString isDarwinCross ''
+      # Libtool treats any -single_module diagnostic as rejection and
+      # falls back to a relocatable C++ prelink.  Modern ld64 treats
+      # single-module dylibs as the default and warns that the option
+      # is obsolete, while ld64.lld intentionally does not implement
+      # the fallback's `-r`.  Seed the successful semantic result so
+      # Libtool uses its normal one-step Darwin dylib link.
+      export lt_cv_apple_cc_single_mod=yes
+    '';
 
     # The upstream compiler-intrinsics probe is an AC_RUN_IFELSE and is
     # unconditionally skipped while cross-compiling.  Darwin Clang provides
     # the required atomic builtins, so select that supported backend directly.
     configureFlags =
-      if isDarwinCross
-      then "--with-libatomic-ops=none"
-      else "";
-
-    phases =
-      [
-        {
-          name = "unpack";
-          script = ''
-            tar xf $src
-            cd gc-${version}
-          '';
-        }
-      ]
-      ++ (
-        if isDarwinCross
-        then [
-          {
-            name = "darwin-libtool";
-            script = ''
-              # Libtool treats any -single_module diagnostic as rejection and
-              # falls back to a relocatable C++ prelink.  Modern ld64 treats
-              # single-module dylibs as the default and warns that the option
-              # is obsolete, while ld64.lld intentionally does not implement
-              # the fallback's `-r`.  Seed the successful semantic result so
-              # Libtool uses its normal one-step Darwin dylib link.
-              export lt_cv_apple_cc_single_mod=yes
-            '';
-          }
-        ]
-        else []
-      )
+      lib.optional isDarwinCross "--with-libatomic-ops=none"
       ++ [
-        {
-          name = "configure";
-          script = ''
-            ./configure \
-              $configureFlags \
-              --prefix=$out \
-              --enable-shared \
-              --disable-static \
-              --enable-cplusplus \
-              --enable-large-config \
-              --enable-threads=posix
-          '';
-        }
-        {
-          name = "build";
-          script = ''
-            make -j$NIX_BUILD_CORES
-          '';
-        }
-        {
-          name = "install";
-          script = ''
-            make install
-          '';
-        }
+        "--enable-shared"
+        "--enable-cplusplus"
+        "--enable-large-config"
+        "--enable-threads=posix"
       ];
 
     meta = {

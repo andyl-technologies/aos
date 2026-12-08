@@ -356,6 +356,7 @@ assert !sharedBazelRemoteExec || sharedBazelRemoteSocket != null; let
     mkCargoNextestCheck
     mkGoPackage
     mkBazelPackage
+    mkAutotoolsPackage
     mkCmakePackage
     mkMesonPackage
     mkPythonPackage
@@ -470,6 +471,8 @@ assert !sharedBazelRemoteExec || sharedBazelRemoteSocket != null; let
     acceptsCatalogIdentity =
       fnArgs
       ? mkDerivation
+      || fnArgs ? mkGoPackage
+      || fnArgs ? mkAutotoolsPackage
       || fnArgs ? mkCmakePackage
       || fnArgs ? mkMesonPackage
       || fnArgs ? mkPythonPackage;
@@ -581,7 +584,7 @@ assert !sharedBazelRemoteExec || sharedBazelRemoteSocket != null; let
       inherit (bazelSupport) aosBazelToolchains aosBazelCrates aosBazelRepositories;
       inherit (bazelSupport) mkAosBazelWorkspace mkAosBazelBuild mkAosBazelPackage mkAosBazelCheck;
       inherit (bazelSupport) aosBazelWorkspace mkAosBazelShell aosBazelLauncher;
-      inherit mkCargoPackage mkAosCargoPackage mkCargoArtifacts mkCargoNextestCheck mkGoPackage mkBazelPackage mkCmakePackage mkMesonPackage mkPythonPackage;
+      inherit mkCargoPackage mkAosCargoPackage mkCargoArtifacts mkCargoNextestCheck mkGoPackage mkBazelPackage mkAutotoolsPackage mkCmakePackage mkMesonPackage mkPythonPackage;
       inherit mkOciTools ociTools mkOciMultiPlatformContainer mkOciPackageEvidence;
       inherit callPackage;
       inherit (lib) mkShell;

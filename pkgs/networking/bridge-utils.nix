@@ -1,14 +1,13 @@
 ##! bridge-utils — Legacy Linux Ethernet bridge administration tools
 {
   lib,
-  mkDerivation,
+  mkAutotoolsPackage,
   fetchurl,
   autoconf,
-  gnumake,
 }: let
   version = "1.7.1";
 in
-  mkDerivation {
+  mkAutotoolsPackage {
     platformSupport = lib.packagePlatform.presets.linuxPublic;
     pname = "bridge-utils";
     smokeTest = lib.qualification.pythonScriptProbe {
@@ -34,43 +33,21 @@ in
       urls = ["https://kernel.org/pub/linux/utils/net/bridge-utils/bridge-utils-${version}.tar.xz"];
       hash = "sha256-ph2L5PGhQFxgyO841UTwwYwFszubB+W0sxAzU2Fl5g4=";
     };
-    buildDeps = [autoconf gnumake];
+    buildDeps = [autoconf];
     runtimeDeps = [];
     propagatedDeps = [];
-    phases = [
-      {
-        name = "unpack";
-        script = ''
-          tar xf "$src"
-          cd bridge-utils-${version}
-        '';
-      }
-      {
-        name = "patch";
-        script = ''
-          sed -i '/AC_PROG_RANLIB/a AC_CHECK_TOOL([AR], [ar])' configure.ac
-          sed -i 's/^AR=ar$/AR=@AR@/' libbridge/Makefile.in
-        '';
-      }
-      {
-        name = "configure";
-        script = ''
-          autoconf
-          ./configure $configureFlags --prefix="$out"
-        '';
-      }
-      {
-        name = "build";
-        script = ''make -j"$NIX_BUILD_CORES"'';
-      }
-      {
-        name = "install";
-        script = ''
-          make install
-          test -x "$out/sbin/brctl"
-        '';
-      }
-    ];
+
+    dontDisableStatic = true;
+    postPatch = ''
+      sed -i '/AC_PROG_RANLIB/a AC_CHECK_TOOL([AR], [ar])' configure.ac
+      sed -i 's/^AR=ar$/AR=@AR@/' libbridge/Makefile.in
+    '';
+    preConfigure = ''
+      autoconf
+    '';
+    postInstall = ''
+      test -x "$out/sbin/brctl"
+    '';
     checks = {
       testing,
       self,

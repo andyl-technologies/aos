@@ -1,14 +1,13 @@
 ##! X11 transport interface headers
 {
   lib,
-  mkDerivation,
+  mkAutotoolsPackage,
   fetchurl,
-  gnumake,
   pkg-config,
 }: let
   version = "1.5.2";
 in
-  mkDerivation {
+  mkAutotoolsPackage {
     # The installed transport sources and pkg-config metadata contain no host machine code.
     platformSupport = lib.packagePlatform.presets.anyHostPublic;
 
@@ -20,47 +19,19 @@ in
       hash = "sha256-XFy/40dkqRMdBI8DwxwZ5X+0xoLWdxPqtqZVQbTf+Gw=";
     };
 
-    buildDeps = [gnumake pkg-config];
+    buildDeps = [pkg-config];
     runtimeDeps = [];
     propagatedDeps = [];
 
-    phases = [
-      {
-        name = "unpack";
-        script = ''
-          tar xf "$src"
-          cd xtrans-${version}
-        '';
-      }
-      {
-        name = "configure";
-        script = ''
-          $CONFIG_SHELL ./configure $configureFlags --prefix="$out"
-        '';
-      }
-      {
-        name = "build";
-        script = ''
-          make -j"$NIX_BUILD_CORES"
-        '';
-      }
-      {
-        name = "check";
-        script = ''
-          make check
-        '';
-      }
-      {
-        name = "install";
-        script = ''
-          make install
-          mkdir -p "$out/lib/pkgconfig"
-          ln -s ../../share/pkgconfig/xtrans.pc "$out/lib/pkgconfig/xtrans.pc"
-          mkdir -p "$out/share/licenses/xtrans"
-          cp COPYING "$out/share/licenses/xtrans/"
-        '';
-      }
-    ];
+    dontDisableStatic = true;
+    doCheck = true;
+    doCrossCheck = true;
+    postInstall = ''
+      mkdir -p "$out/lib/pkgconfig"
+      ln -s ../../share/pkgconfig/xtrans.pc "$out/lib/pkgconfig/xtrans.pc"
+      mkdir -p "$out/share/licenses/xtrans"
+      cp COPYING "$out/share/licenses/xtrans/"
+    '';
 
     meta = {
       description = "X11 transport interface headers";

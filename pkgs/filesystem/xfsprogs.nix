@@ -1,9 +1,8 @@
 ##! xfsprogs — XFS filesystem utilities (mkfs.xfs, xfs_repair, xfs_info, etc.)
 {
   lib,
-  mkDerivation,
+  mkAutotoolsPackage,
   fetchurl,
-  gnumake,
   pkg-config,
   gettext,
   inih,
@@ -12,7 +11,7 @@
 }: let
   version = "7.1.1";
 in
-  mkDerivation {
+  mkAutotoolsPackage {
     platformSupport = lib.packagePlatform.presets.linuxPublic;
     pname = "xfsprogs";
     smokeTest = lib.qualification.commandProbe {
@@ -123,49 +122,26 @@ in
     };
 
     buildDeps = [
-      gnumake
       pkg-config
       gettext
     ];
     runtimeDeps = [util-linux inih liburcu];
     propagatedDeps = [util-linux inih liburcu];
 
-    phases = [
-      {
-        name = "unpack";
-        script = ''
-          tar xf $src
-          cd xfsprogs-${version}
-          for f in install-sh libtool ltmain.sh config.guess config.sub depcomp missing compile; do
-            if test -f "$f"; then
-              sed -i '1s|^#! */bin/sh|#!'"$CONFIG_SHELL"'|; 1s|^#! */bin/bash|#!'"$CONFIG_SHELL"'|; 1s|^#! */usr/bin/env bash|#!'"$CONFIG_SHELL"'|' "$f"
-            fi
-          done
-        '';
-      }
-      {
-        name = "configure";
-        script = ''
-          ./configure \
-            --prefix=$out \
-            --enable-lib64=no \
-            --disable-blkid
-        '';
-      }
-      {
-        name = "build";
-        script = ''
-          make -j$NIX_BUILD_CORES V=1
-        '';
-      }
-      {
-        name = "install";
-        script = ''
-          make install
-          make install-dev
-        '';
-      }
+    dontDisableStatic = true;
+    postUnpack = ''
+      for f in install-sh libtool ltmain.sh config.guess config.sub depcomp missing compile; do
+        if test -f "$f"; then
+          sed -i '1s|^#! */bin/sh|#!'"$CONFIG_SHELL"'|; 1s|^#! */bin/bash|#!'"$CONFIG_SHELL"'|; 1s|^#! */usr/bin/env bash|#!'"$CONFIG_SHELL"'|' "$f"
+        fi
+      done
+    '';
+    configureFlags = [
+      "--enable-lib64=no"
+      "--disable-blkid"
     ];
+    buildFlags = ["V=1"];
+    installTargets = ["install" "install-dev"];
 
     meta = {
       description = "XFS filesystem utilities (mkfs.xfs, xfs_repair, xfs_info, etc.)";

@@ -1,15 +1,14 @@
 ##! acl — POSIX Access Control Lists userspace library and tools
 {
   lib,
-  mkDerivation,
+  mkAutotoolsPackage,
   fetchurl,
-  gnumake,
   gettext,
   attr,
 }: let
   version = "2.4.0";
 in
-  mkDerivation {
+  mkAutotoolsPackage {
     platformSupport = lib.packagePlatform.presets.linuxPublic;
     pname = "acl";
     smokeTest = lib.qualification.cCompileProbe {
@@ -45,7 +44,7 @@ in
       hash = "sha256-5mETFFbScIoBxhSg9ADhHX0b+utvPnS3W7mAty8BYaM=";
     };
 
-    buildDeps = [gnumake gettext];
+    buildDeps = [gettext];
     runtimeDeps = [attr];
     propagatedDeps = [attr];
 
@@ -62,36 +61,7 @@ in
     hardeningDisable = ["strictflexarrays3"];
     hardeningEnable = ["strictflexarrays1"];
 
-    phases = [
-      {
-        name = "unpack";
-        script = ''
-          tar xf $src
-          cd acl-${version}
-        '';
-      }
-      {
-        name = "configure";
-        script = ''
-          ./configure \
-            --prefix=$out \
-            --disable-static \
-            --disable-nls
-        '';
-      }
-      {
-        name = "build";
-        script = ''
-          make -j$NIX_BUILD_CORES
-        '';
-      }
-      {
-        name = "install";
-        script = ''
-          make install
-        '';
-      }
-    ];
+    configureFlags = ["--disable-nls"];
 
     meta = {
       description = "POSIX Access Control Lists userspace library and tools";

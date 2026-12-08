@@ -14,9 +14,9 @@
     mkMesonPackage = args: buildPackages.mkMesonPackage (args // {pname = "fontenc-indexer-bootstrap";});
   };
   indexer = import ../tools/mkfontscale.nix {
-    inherit (buildPackages) fetchurl stdenv freetype zlib bzip2 xorgproto;
+    inherit (buildPackages) fetchurl freetype zlib bzip2 xorgproto;
     inherit lib;
-    mkDerivation = args: buildPackages.mkDerivation (args // {pname = "font-encoding-indexer";});
+    mkAutotoolsPackage = args: buildPackages.mkAutotoolsPackage (args // {pname = "font-encoding-indexer";});
     inherit buildPackages;
     libfontenc = bootstrapFontenc;
   };

@@ -1,9 +1,8 @@
 ##! cups-full — Common UNIX Printing System libraries and services
 {
   lib,
-  mkDerivation,
+  mkAutotoolsPackage,
   fetchurl,
-  gnumake,
   pkg-config,
   bash,
   acl,
@@ -16,7 +15,7 @@
 }: let
   version = "2.4.12";
 in
-  mkDerivation {
+  mkAutotoolsPackage {
     # The complete service recipe links Linux PAM and the Linux ACL library.
     platformSupport = lib.packagePlatform.presets.linuxPublic;
 
@@ -30,10 +29,7 @@ in
       hash = "sha256-sd3hkaSuJ2DEciDILKYVWijDgnAebBoBWdEFSZAjHVk=";
     };
 
-    buildDeps = [
-      gnumake
-      pkg-config
-    ];
+    buildDeps = [pkg-config];
     runtimeDeps = [
       acl
       avahi-core
@@ -46,72 +42,49 @@ in
     ];
     propagatedDeps = [];
 
-    phases = [
-      {
-        name = "unpack";
-        script = ''
-          tar xf "$src"
-          cd cups-${version}
-
-          # AOS exposes optional mail transports through the composed system
-          # profile. Keep the notifier feature while avoiding an undeclared
-          # FHS sendmail path.
-          sed -i \
-            's|/usr/sbin/sendmail|/run/current-system/sw/bin/sendmail|g' \
-            notifier/mailto.c scheduler/process.c
-        '';
-      }
-      {
-        name = "configure";
-        script = ''
-          "$CONFIG_SHELL" ./configure \
-            $configureFlags \
-            --prefix="$out" \
-            --sysconfdir=/etc \
-            --localstatedir=/var \
-            --runstatedir=/run \
-            --with-components=all \
-            --with-tls=gnutls \
-            --with-dnssd=avahi \
-            --enable-libusb \
-            --enable-acl \
-            --enable-shared \
-            --disable-static
-        '';
-      }
-      {
-        name = "build";
-        script = ''make -j"$NIX_BUILD_CORES"'';
-      }
-      {
-        name = "install";
-        script = ''
-          make install BUILDROOT="$out"
-
-          # BUILDROOT redirects runtime /etc and /var paths and also prefixes
-          # the Nix store program path. Flatten that latter prefix only.
-          if [ -d "$out$out" ]; then
-            cp -a "$out$out"/. "$out"/
-            rm -rf "$out/nix"
-          fi
-
-          find "$out" -type f | while read file; do
-            [ "$(head -c 2 "$file")" = '#!' ] || continue
-
-            firstLine=$(head -n 1 "$file")
-            case "$firstLine" in
-              '#!/bin/sh'*|'#!/bin/bash'*|'#!/usr/bin/env sh'*|'#!/usr/bin/env bash'*)
-                sed -i '1s|.*|#!${bash}/bin/bash|' "$file"
-                ;;
-            esac
-          done
-
-          ! find "$out" -type f -exec \
-            grep -aEl '(^|[^[:alnum:]_./-])(/bin/(sh|bash)|/usr/sbin/sendmail)' {} + \
-            | grep .
-        '';
-      }
+    postUnpack = ''
+      # AOS exposes optional mail transports through the composed system
+      # profile. Keep the notifier feature while avoiding an undeclared
+      # FHS sendmail path.
+      sed -i \
+        's|/usr/sbin/sendmail|/run/current-system/sw/bin/sendmail|g' \
+        notifier/mailto.c scheduler/process.c
+    '';
+    configureFlags = [
+      "--sysconfdir=/etc"
+      "--localstatedir=/var"
+      "--runstatedir=/run"
+      "--with-components=all"
+      "--with-tls=gnutls"
+      "--with-dnssd=avahi"
+      "--enable-libusb"
+      "--enable-acl"
+      "--enable-shared"
     ];
+    installFlags = [''BUILDROOT="$out"''];
+    postInstall = ''
+      # BUILDROOT redirects runtime /etc and /var paths and also prefixes
+      # the Nix store program path. Flatten that latter prefix only.
+      if [ -d "$out$out" ]; then
+        cp -a "$out$out"/. "$out"/
+        rm -rf "$out/nix"
+      fi
+
+      find "$out" -type f | while read file; do
+        [ "$(head -c 2 "$file")" = '#!' ] || continue
+
+        firstLine=$(head -n 1 "$file")
+        case "$firstLine" in
+          '#!/bin/sh'*|'#!/bin/bash'*|'#!/usr/bin/env sh'*|'#!/usr/bin/env bash'*)
+            sed -i '1s|.*|#!${bash}/bin/bash|' "$file"
+            ;;
+        esac
+      done
+
+      ! find "$out" -type f -exec \
+        grep -aEl '(^|[^[:alnum:]_./-])(/bin/(sh|bash)|/usr/sbin/sendmail)' {} + \
+        | grep .
+    '';
 
     checks = {
       testing,

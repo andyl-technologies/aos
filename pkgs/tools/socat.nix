@@ -1,18 +1,14 @@
 ##! socat — Multipurpose relay for bidirectional data transfer
 {
   lib,
-  mkDerivation,
+  mkAutotoolsPackage,
   fetchurl,
-  gnumake,
-  patch,
-  patchelf,
-  pkg-config,
   openssl,
   buildPackages,
 }: let
   version = "1.8.1.3";
 in
-  mkDerivation {
+  mkAutotoolsPackage {
     platformSupport = lib.packagePlatform.presets.linuxAndDarwinPublic;
     pname = "socat";
     smokeTest = lib.qualification.singleCommandProbe {
@@ -43,7 +39,6 @@ in
       hash = "sha256-JbxkdikrLmFCIJicd7C2/Kh7slJdl0ezGmY5sftgJBg=";
     };
 
-    buildDeps = [gnumake];
     runtimeDeps = [openssl];
     propagatedDeps = [];
 
@@ -56,42 +51,11 @@ in
       buildPackages.patchelf
     ];
 
-    phases = [
-      {
-        name = "unpack";
-        script = ''
-          tar xf $src
-          cd socat-${version}
-        '';
-      }
-      {
-        name = "patch";
-        script = ''
-          patch -p1 < ${./socat-openssl-4.patch}
-        '';
-      }
-      {
-        name = "configure";
-        script = ''
-          ./configure \
-            $configureFlags \
-            --prefix=$out \
-            --enable-openssl \
-            --with-openssl=${openssl}
-        '';
-      }
-      {
-        name = "build";
-        script = ''
-          make -j$NIX_BUILD_CORES
-        '';
-      }
-      {
-        name = "install";
-        script = ''
-          make install
-        '';
-      }
+    patches = [./socat-openssl-4.patch];
+    dontDisableStatic = true;
+    configureFlags = [
+      "--enable-openssl"
+      "--with-openssl=${openssl}"
     ];
 
     meta = {

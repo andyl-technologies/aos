@@ -1,9 +1,8 @@
 ##! libusb1 — userspace USB device access library
 {
   lib,
-  mkDerivation,
+  mkAutotoolsPackage,
   mkGithubUpstream,
-  gnumake,
   stdenv,
 }: let
   upstream = mkGithubUpstream {
@@ -54,7 +53,7 @@
   };
   inherit (upstream) version;
 in
-  mkDerivation {
+  mkAutotoolsPackage {
     platformSupport = lib.packagePlatform.presets.linuxAndDarwinPublic;
     pname = "libusb1";
     smokeTest = lib.qualification.cCompileProbe {
@@ -86,61 +85,18 @@ in
     src = upstream.components.main.sources.source;
     update = upstream.update;
 
-    buildDeps = [gnumake];
     runtimeDeps = [];
     propagatedDeps = [];
 
-    phases =
-      [
-        {
-          name = "unpack";
-          script = ''
-            tar xf $src
-            cd libusb-${version}
-          '';
-        }
-      ]
-      ++ (
-        if stdenv.isCross && stdenv.hostPlatform.isDarwin
-        then [
-          {
-            name = "darwin-build-paths";
-            script = ''
-              export CFLAGS="$CFLAGS \
-                -ffile-prefix-map=$PWD=. \
-                -fdebug-prefix-map=$PWD=."
-            '';
-          }
-        ]
-        else []
-      )
-      ++ [
-        {
-          # --disable-udev: we don't link libudev, so hotplug notifications are
-          # unavailable, but device enumeration via sysfs still works — which is
-          # all GnuPG's scdaemon internal CCID driver needs to find a card reader.
-          name = "configure";
-          script = ''
-            ./configure \
-              $configureFlags \
-              --prefix=$out \
-              --disable-static \
-              --disable-udev
-          '';
-        }
-        {
-          name = "build";
-          script = ''
-            make -j$NIX_BUILD_CORES
-          '';
-        }
-        {
-          name = "install";
-          script = ''
-            make install
-          '';
-        }
-      ];
+    preConfigure = lib.optionalString (stdenv.isCross && stdenv.hostPlatform.isDarwin) ''
+      export CFLAGS="$CFLAGS \
+        -ffile-prefix-map=$PWD=. \
+        -fdebug-prefix-map=$PWD=."
+    '';
+    # --disable-udev: we don't link libudev, so hotplug notifications are
+    # unavailable, but device enumeration via sysfs still works — which is
+    # all GnuPG's scdaemon internal CCID driver needs to find a card reader.
+    configureFlags = ["--disable-udev"];
 
     meta = {
       description = "Userspace library for accessing USB devices";
