@@ -223,6 +223,7 @@ impl ControlledExternalMirrorArtifact {
     ///
     /// # Errors
     /// Refuses foreign signatures, expired facts or changed current prerequisites.
+    #[allow(clippy::too_many_arguments)]
     pub fn require_current(
         &self,
         deployment: &str,

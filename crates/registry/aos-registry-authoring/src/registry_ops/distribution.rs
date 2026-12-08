@@ -1,6 +1,6 @@
 //! Static cache, web, and origin publication with upload configuration.
 
-use crate::registry::membership::{CacheMembership, HeadMembership};
+use crate::registry::membership::HeadMembership;
 use crate::registry::webgen::WebConfig;
 use crate::registry::{nixcache, objectstore, state, static_upload, webgen};
 use crate::registry_ops::config::{
@@ -32,20 +32,21 @@ pub async fn run_cache(
     printer: &Printer,
 ) -> Result<()> {
     match command {
-        CacheCommand::Generate {
-            output,
-            key,
-            registry_key,
-            registry_key_id,
-            cache_url,
-            upload_urls,
-            auth,
-            priority,
-            no_commit,
-            registry,
-            jobs,
-            no_skip,
-        } => {
+        CacheCommand::Generate(args) => {
+            let crate::commands::CacheGenerateArgs {
+                output,
+                key,
+                registry_key,
+                registry_key_id,
+                cache_url,
+                upload_urls,
+                auth,
+                priority,
+                no_commit,
+                registry,
+                jobs,
+                no_skip,
+            } = args.as_ref();
             let registry_name = resolve_registry_name(config, registry.as_deref())?;
             let dir = config.scope.registries_path().join(&registry_name);
             let upload_urls = resolve_upload_urls(config, &registry_name, upload_urls);
@@ -85,16 +86,13 @@ pub async fn run_cache(
                         .context("creating remote cache membership checker")?,
                 )
             };
-            let membership = membership
-                .as_ref()
-                .map(|membership| membership as &dyn CacheMembership);
             let report = nixcache::generate_static_cache(
                 &dir,
                 &output,
                 key.as_deref(),
                 *priority,
                 *jobs,
-                membership,
+                membership.as_ref(),
                 *no_skip,
                 printer,
             )
@@ -122,8 +120,8 @@ pub async fn run_cache(
 
             let mut cache_pointer_updated = false;
             let mut committed = false;
-            if let Some(cache_url) = cache_url {
-                if nixcache::upsert_registry_cache(&dir, cache_url, *priority)? {
+            if let Some(cache_url) = cache_url
+                && nixcache::upsert_registry_cache(&dir, cache_url, *priority)? {
                     cache_pointer_updated = true;
                     printer.info(&format!("Updated registry.toml [caches] -> {cache_url}"));
                     if !*no_commit {
@@ -144,7 +142,6 @@ pub async fn run_cache(
                         committed = true;
                     }
                 }
-            }
 
             if printer.mode() == OutputMode::Json {
                 printer.json(&serde_json::json!({

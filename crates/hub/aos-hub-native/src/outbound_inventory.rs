@@ -13,7 +13,7 @@
 //! native_remote_storage_inventory {"event":"begin|offered|terminal|end", ...}
 //! ```
 
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, LazyLock, OnceLock};
 
 mod guard;
 mod policy;
@@ -71,8 +71,7 @@ pub fn initialize() -> anyhow::Result<()> {
 // response-consumption helpers. Operator JSON cannot assert roster completeness.
 fn roster_sha256() -> &'static str {
     use sha2::{Digest as _, Sha256};
-    static DIGEST: OnceLock<String> = OnceLock::new();
-    DIGEST.get_or_init(|| {
+    static DIGEST: LazyLock<String> = LazyLock::new(|| {
         let mut hash = Sha256::new();
         hash.update(b"aos.native.remote-storage-dispatch-roster.v1\0");
         macro_rules! source {
@@ -103,7 +102,8 @@ fn roster_sha256() -> &'static str {
         source!("storage_work/oci_projection/exchange.rs");
         source!("direct_upload/authority/transport.rs");
         hex::encode(hash.finalize())
-    })
+    });
+    DIGEST.as_str()
 }
 
 #[cfg(test)]

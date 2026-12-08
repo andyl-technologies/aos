@@ -78,37 +78,25 @@
 in
   callPackage ./_glycin-loader.nix {
     loaderName = "glycin-image-rs";
-    smokeTest = lib.qualification.commandProbe {
+    smokeTest = lib.qualification.singleCommandProbe {
       primary = {
         input = "The generated PNG and JPEG registrations and a private D-Bus socket.";
         operation = "Start the loader and negotiate its process protocol.";
         expected = "Registrations target the executable, which completes D-Bus authentication.";
-        artifacts = [];
         files."probe.py" = probeScript;
-        steps = [
-          {
-            argv = ["@python@" "probe.py" "primary"];
-            exit_code = 0;
-            stdout.exact = "registered and started private D-Bus loader\n";
-            stderr.exact = "";
-          }
-        ];
+        argv = ["@python@" "probe.py" "primary"];
+        stdout = "registered and started private D-Bus loader\n";
+        stderr = "";
       };
       badInput = {
         input = "A nonnumeric private D-Bus file descriptor.";
         operation = "Start the loader with the malformed descriptor argument.";
         expected = "The loader rejects the argument before connecting.";
-        artifacts = [];
         files."probe.py" = probeScript;
-        steps = [
-          {
-            argv = ["@python@" "probe.py" "bad-input"];
-            exit_code = 0;
-            observes_rejection = true;
-            stdout.exact = "rejected invalid D-Bus descriptor\n";
-            stderr.exact = "";
-          }
-        ];
+        argv = ["@python@" "probe.py" "bad-input"];
+        exitCode = 0;
+        stdout = "rejected invalid D-Bus descriptor\n";
+        stderr = "";
       };
     };
   }

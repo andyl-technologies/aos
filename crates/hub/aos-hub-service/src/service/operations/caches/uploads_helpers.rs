@@ -111,13 +111,11 @@ impl RpcService {
             .staged_publication_state(&publication.publication_id)
             .await
             .map_err(RpcError::internal)?
-        {
-            if matches!(state.as_str(), "discarded" | "superseded") {
+            && matches!(state.as_str(), "discarded" | "superseded") {
                 return Err(RpcError::FailedPrecondition(
                     "staged release inventory is retired".into(),
                 ));
             }
-        }
         if object.object_kind == "immutable" && publication.state != "preparing" {
             return Err(RpcError::FailedPrecondition(
                 "immutable upload phase is closed".into(),
@@ -131,13 +129,11 @@ impl RpcService {
             .staged_publication_state(&publication.publication_id)
             .await
             .map_err(RpcError::internal)?
-        {
-            if state != "releasing" {
+            && state != "releasing" {
                 return Err(RpcError::FailedPrecondition(
                     "staged release pointers require explicit finalization".into(),
                 ));
             }
-        }
         if !self
             .db
             .registry_publication_class_is_complete(&publication.publication_id, "immutable")
@@ -684,7 +680,7 @@ impl RpcService {
             )
             .await
         {
-            Ok(attached) => return Ok(attached.ticket_id),
+            Ok(attached) => Ok(attached.ticket_id),
             Err(attach_error) => {
                 let current = self
                     .db

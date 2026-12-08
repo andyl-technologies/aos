@@ -1,9 +1,8 @@
 ##! GNU Texinfo — Documentation system
 {
   lib,
-  mkDerivation,
+  mkAutotoolsPackage,
   fetchurl,
-  gnumake,
   perl,
   stdenv,
 }: let
@@ -38,7 +37,7 @@
     ''
     else "";
 in
-  mkDerivation {
+  mkAutotoolsPackage {
     platformSupport = lib.packagePlatform.presets.linuxAndDarwinPublic;
     pname = "texinfo";
     smokeTest = lib.qualification.singleCommandProbe {
@@ -75,61 +74,39 @@ in
       hash = "sha256-UfdOsPUc+phzuFJk391dRuiVfslbiPD7di9j2eFkxy4=";
     };
 
-    buildDeps = [
-      gnumake
-      perl
-    ];
+    buildDeps = [perl];
     runtimeDeps = [perl];
     propagatedDeps = [];
 
-    phases = [
-      {
-        name = "unpack";
-        script = ''
-          tar xf $src
-          cd texinfo-${version}
-          # Build helpers use native Perl; the installed scripts are retargeted
-          # to the Darwin Perl after make has finished executing them.
-          nativePerl=$(command -v perl)
-          for f in maintain/*.pl tp/maintain/*.pl; do
-            if [ -f "$f" ]; then
-              ref_time=$(stat -c %Y "$f")
-              sed -i "1s|#!.*/usr/bin/perl|#!$nativePerl|" "$f"
-              sed -i "1s|#!.*/usr/bin/env perl|#!$nativePerl|" "$f"
-              touch -d "@$ref_time" "$f"
-            fi
-          done
-        '';
-      }
-      {
-        name = "configure";
-        script =
-          darwinNativeCompilerSetup
-          + ''
-            ./configure \
-              $configureFlags \
-              --prefix=$out \
-              --disable-nls
-          '';
-      }
-      {
-        name = "build";
-        script = ''
-          # Prevent automake/autoconf regeneration if any generated file
-          # becomes out of date (e.g. from regenerate_file_lists.pl runs)
-          make -j$NIX_BUILD_CORES AUTOMAKE=true AUTOCONF=true ACLOCAL=true AUTOHEADER=true
-        '';
-      }
-      {
-        name = "install";
-        script = ''
-          make install
-          nativePerlRoot=$(dirname "$(dirname "$(command -v perl)")")
-          grep -IrlZ -F "$nativePerlRoot" "$out" 2>/dev/null \
-            | xargs -0 -r sed -i "s|$nativePerlRoot|${perl}|g"
-        '';
-      }
+    dontDisableStatic = true;
+    postUnpack = ''
+      # Build helpers use native Perl; the installed scripts are retargeted
+      # to the Darwin Perl after make has finished executing them.
+      nativePerl=$(command -v perl)
+      for f in maintain/*.pl tp/maintain/*.pl; do
+        if [ -f "$f" ]; then
+          ref_time=$(stat -c %Y "$f")
+          sed -i "1s|#!.*/usr/bin/perl|#!$nativePerl|" "$f"
+          sed -i "1s|#!.*/usr/bin/env perl|#!$nativePerl|" "$f"
+          touch -d "@$ref_time" "$f"
+        fi
+      done
+    '';
+    preConfigure = darwinNativeCompilerSetup;
+    configureFlags = ["--disable-nls"];
+    # Prevent automake/autoconf regeneration if any generated file
+    # becomes out of date (e.g. from regenerate_file_lists.pl runs)
+    buildFlags = [
+      "AUTOMAKE=true"
+      "AUTOCONF=true"
+      "ACLOCAL=true"
+      "AUTOHEADER=true"
     ];
+    postInstall = ''
+      nativePerlRoot=$(dirname "$(dirname "$(command -v perl)")")
+      grep -IrlZ -F "$nativePerlRoot" "$out" 2>/dev/null \
+        | xargs -0 -r sed -i "s|$nativePerlRoot|${perl}|g"
+    '';
 
     meta = {
       description = "GNU Texinfo — documentation system for online and printed output";

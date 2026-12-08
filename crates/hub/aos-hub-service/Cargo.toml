@@ -1,7 +1,7 @@
 [package]
 name = "aos-hub-service"
 version = "0.1.0"
-edition = "2021"
+edition.workspace = true
 license.workspace = true
 description = "Runtime-neutral Hub application services, authorization, and transport adapters"
 
@@ -138,3 +138,11 @@ uuid = { workspace = true, features = ["js"] }
 # state + handler futures satisfy axum's `Send + Sync` bounds (sound with one
 # thread). Native uses the identity bridge and needs no such dep.
 send_wrapper = { version = "0.6", features = ["futures"] }
+
+[lints.clippy]
+all = { level = "deny", priority = -1 }
+disallowed_methods = "allow"
+disallowed_types = "allow"
+expect_used = "deny"
+float_arithmetic = "deny"
+unwrap_used = "deny"

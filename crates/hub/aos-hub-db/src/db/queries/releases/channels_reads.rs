@@ -83,13 +83,10 @@ impl Database {
             let bucket: Option<i64> = row.get(3)?;
             let release: Option<String> = row.get(4)?;
             if let (Some(bucket), Some(release), Some(channel)) = (bucket, release, out.last_mut())
-            {
-                if let Ok(bucket) = usize::try_from(bucket) {
-                    if let Some(slot) = channel.partitions.get_mut(bucket) {
+                && let Ok(bucket) = usize::try_from(bucket)
+                    && let Some(slot) = channel.partitions.get_mut(bucket) {
                         *slot = Some(release);
                     }
-                }
-            }
         }
         Ok(out)
     }

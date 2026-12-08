@@ -19,7 +19,7 @@
 use super::args::*;
 use super::{ColorMode, CompilerArguments};
 use crate::util::OsStrExt;
-use std::{collections::HashSet, ffi::OsString, fmt, fs::{self,File}, io::{Read, BufReader}, path::{Path,PathBuf}, sync::LazyLock};
+use std::{collections::BTreeSet, ffi::OsString, fmt, fs, io::{BufReader, Read}, path::{Path, PathBuf}, sync::LazyLock};
 
 /// Parsed cacheable `rustc` invocation arguments and extracted metadata.
 #[derive(Debug,PartialEq)]
@@ -48,7 +48,7 @@ pub struct ParsedArguments {
     /// We don't need to track `profile-generate` since it's users work to make sure
     /// the `profdata` been generated from profraw files.
     ///
-    /// For more information, see https://doc.rust-lang.org/rustc/profile-guided-optimization.html
+    /// For more information, see <https://doc.rust-lang.org/rustc/profile-guided-optimization.html>.
     pub profile: Option<PathBuf>,
     /// If `-Z profile` has been enabled, we will use a GCC-compatible, gcov-based
     /// coverage implementation.
@@ -58,11 +58,11 @@ pub struct ParsedArguments {
     ///
     /// We need to add the profile into our outputs to enable distributed compilation.
     ///
-    /// For more information, see https://doc.rust-lang.org/rustc/instrument-coverage.html
+    /// For more information, see <https://doc.rust-lang.org/rustc/instrument-coverage.html>.
     pub gcno: Option<PathBuf>,
-    /// rustc says that emits .rlib for --emit=metadata
-    /// https://github.com/rust-lang/rust/issues/54852
-    pub emit: HashSet<String>,
+    /// rustc says that emits `.rlib` for `--emit=metadata`:
+    /// <https://github.com/rust-lang/rust/issues/54852>.
+    pub emit: BTreeSet<String>,
     /// The value of any `--color` option passed on the commandline.
     pub color_mode: ColorMode,
     /// Whether `--json` was passed to this invocation.
@@ -81,7 +81,7 @@ pub struct CrateTypes {
 }
 
 /// Emit types that we will cache.
-static ALLOWED_EMIT: LazyLock<HashSet<&'static str>> =
+static ALLOWED_EMIT: LazyLock<BTreeSet<&'static str>> =
     LazyLock::new(|| ["link", "metadata", "dep-info"].iter().copied().collect());
 
 macro_rules! make_os_string {
@@ -98,7 +98,7 @@ macro_rules! make_os_string {
 struct ArgCrateTypes {
     rlib: bool,
     staticlib: bool,
-    others: HashSet<String>,
+    others: BTreeSet<String>,
 }
 impl FromArg for ArgCrateTypes {
     fn process(arg: OsString) -> ArgParseResult<Self> {
@@ -106,7 +106,7 @@ impl FromArg for ArgCrateTypes {
         let mut crate_types = ArgCrateTypes {
             rlib: false,
             staticlib: false,
-            others: HashSet::new(),
+            others: BTreeSet::new(),
         };
         for ty in arg.split(',') {
             match ty {
@@ -139,22 +139,6 @@ impl IntoArg for ArgCrateTypes {
         let types_string = types.join(",");
         types_string.into()
     }
-    fn into_arg_string(self, _transformer: PathTransformerFn<'_>) -> ArgToStringResult {
-        let ArgCrateTypes {
-            rlib,
-            staticlib,
-            others,
-        } = self;
-        let mut types: Vec<_> = others
-            .iter()
-            .map(String::as_str)
-            .chain(if rlib { Some("rlib") } else { None })
-            .chain(if staticlib { Some("staticlib") } else { None })
-            .collect();
-        types.sort_unstable();
-        let types_string = types.join(",");
-        Ok(types_string)
-    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -176,10 +160,6 @@ impl IntoArg for ArgLinkLibrary {
     fn into_arg_os_string(self) -> OsString {
         let ArgLinkLibrary { kind, name } = self;
         make_os_string!(kind, "=", name)
-    }
-    fn into_arg_string(self, _transformer: PathTransformerFn<'_>) -> ArgToStringResult {
-        let ArgLinkLibrary { kind, name } = self;
-        Ok(format!("{}={}", kind, name))
     }
 }
 
@@ -206,10 +186,6 @@ impl IntoArg for ArgLinkPath {
         let ArgLinkPath { kind, path } = self;
         make_os_string!(kind, "=", path)
     }
-    fn into_arg_string(self, transformer: PathTransformerFn<'_>) -> ArgToStringResult {
-        let ArgLinkPath { kind, path } = self;
-        Ok(format!("{}={}", kind, path.into_arg_string(transformer)?))
-    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -232,14 +208,6 @@ impl IntoArg for ArgCodegen {
             make_os_string!(opt)
         }
     }
-    fn into_arg_string(self, transformer: PathTransformerFn<'_>) -> ArgToStringResult {
-        let ArgCodegen { opt, value } = self;
-        Ok(if let Some(value) = value {
-            format!("{}={}", opt, value.into_arg_string(transformer)?)
-        } else {
-            opt
-        })
-    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -261,14 +229,6 @@ impl IntoArg for ArgUnstable {
         } else {
             make_os_string!(opt)
         }
-    }
-    fn into_arg_string(self, transformer: PathTransformerFn<'_>) -> ArgToStringResult {
-        let ArgUnstable { opt, value } = self;
-        Ok(if let Some(value) = value {
-            format!("{}={}", opt, value.into_arg_string(transformer)?)
-        } else {
-            opt
-        })
     }
 }
 
@@ -293,10 +253,6 @@ impl IntoArg for ArgExtern {
     fn into_arg_os_string(self) -> OsString {
         let ArgExtern { name, path } = self;
         make_os_string!(name, "=", path)
-    }
-    fn into_arg_string(self, transformer: PathTransformerFn<'_>) -> ArgToStringResult {
-        let ArgExtern { name, path } = self;
-        Ok(format!("{}={}", name, path.into_arg_string(transformer)?))
     }
 }
 
@@ -340,13 +296,6 @@ impl IntoArg for ArgTarget {
             ArgTarget::Unsure(s) => s,
         }
     }
-    fn into_arg_string(self, transformer: PathTransformerFn<'_>) -> ArgToStringResult {
-        Ok(match self {
-            ArgTarget::Name(s) => s,
-            ArgTarget::Path(p) => p.into_arg_string(transformer)?,
-            ArgTarget::Unsure(s) => s.into_arg_string(transformer)?,
-        })
-    }
 }
 
 ArgData! {
@@ -374,7 +323,7 @@ use self::ArgData::*;
 
 
 // These are taken from https://github.com/rust-lang/rust/blob/b671c32ddc8c36d50866428d83b7716233356721/src/librustc/session/config.rs#L1186
-counted_array!(static ARGS: [ArgInfo<ArgData>; _] = [
+static ARGS: &[ArgInfo<ArgData>] = &[
     flag!("-", TooHardFlag),
     take_arg!("--allow", OsString, CanBeSeparated(b'='), PassThrough),
     take_arg!("--cap-lints", OsString, CanBeSeparated(b'='), PassThrough),
@@ -412,7 +361,7 @@ counted_array!(static ARGS: [ArgInfo<ArgData>; _] = [
     take_arg!("-Z", ArgUnstable, CanBeSeparated, Unstable),
     take_arg!("-l", ArgLinkLibrary, CanBeSeparated, LinkLibrary),
     take_arg!("-o", PathBuf, CanBeSeparated, TooHardPath),
-]);
+];
 
 /// Split the contents of a rustc `@response` file into arguments.
 ///
@@ -421,7 +370,7 @@ counted_array!(static ARGS: [ArgInfo<ArgData>; _] = [
 /// (unlike GCC), and does not recursively expand `@file` directives found
 /// inside a response file.
 ///
-/// Rustc reference: https://github.com/rust-lang/rust/blob/main/compiler/rustc_driver_impl/src/args.rs
+/// Rustc reference: <https://github.com/rust-lang/rust/blob/main/compiler/rustc_driver_impl/src/args.rs>.
 pub fn split_rust_response_file_args(contents: &str) -> Vec<OsString> {
     contents
         .lines()
@@ -499,15 +448,10 @@ impl Iterator for ExpandResponseFile<'_> {
                 && let Some(path) = arg.to_str().and_then(|text| text.strip_prefix("@shell:"))
             {
                 let shell_file = self.cwd.join(path);
-                let contents = match fs::read_to_string(&shell_file) {
-                    Ok(contents) => contents,
-                    Err(error) => {
-                        debug!("failed to read @shell-file `{}`: {}", shell_file.display(), error);
-                        return Some(self.observed_argument(arg));
-                    }
+                let Ok(contents) = fs::read_to_string(&shell_file) else {
+                    return Some(self.observed_argument(arg));
                 };
                 let Some(arguments) = split_rust_shell_response_file_args(&contents) else {
-                    debug!("failed to parse @shell-file `{}`", shell_file.display());
                     return Some(self.observed_argument(arg));
                 };
                 // rustc does not recursively expand @file tokens produced by
@@ -523,8 +467,7 @@ impl Iterator for ExpandResponseFile<'_> {
             let mut contents = String::new();
             let res = fs::File::open(&file)
                 .and_then(|f| BufReader::new(f).read_to_string(&mut contents));
-            if let Err(e) = res {
-                debug!("failed to read @-file `{}`: {}", file.display(), e);
+            if res.is_err() {
                 return Some(arg);
             }
             let new_args = split_rust_response_file_args(&contents);
@@ -540,7 +483,7 @@ impl Iterator for ExpandResponseFile<'_> {
 pub fn parse_arguments(arguments: &[OsString], cwd: &Path) -> CompilerArguments<ParsedArguments> {
     let mut args = vec![];
 
-    let mut emit: Option<HashSet<String>> = None;
+    let mut emit: Option<BTreeSet<String>> = None;
     let mut input = None;
     let mut output_dir = None;
     let mut crate_name = None;
@@ -563,11 +506,11 @@ pub fn parse_arguments(arguments: &[OsString], cwd: &Path) -> CompilerArguments<
     // and interpreting it as a list of more arguments.
     let it = ExpandResponseFile::new(cwd, arguments);
 
-    for (idx, arg) in ArgsIter::new(it, &ARGS[..]).enumerate() {
+    for (idx, arg) in ArgsIter::new(it, ARGS).enumerate() {
         let arg = try_or_cannot_cache!(arg, "argument parse");
         match arg.get_data() {
             Some(TooHardFlag) | Some(TooHardPath(_)) => {
-                cannot_cache!(arg.flag_str().expect("Can't be Argument::Raw/UnknownFlag",))
+                cannot_cache!(arg.flag_str().unwrap_or("unknown flag"))
             }
             Some(NotCompilationFlag) | Some(NotCompilation(_)) => {
                 return CompilerArguments::NotCompilation;
@@ -691,7 +634,6 @@ pub fn parse_arguments(arguments: &[OsString], cwd: &Path) -> CompilerArguments<
             let $x = if let Some($x) = $x {
                 $x
             } else {
-                debug!("Can't cache compilation, missing `{}`", stringify!($x));
                 cannot_cache!(concat!("missing ", stringify!($x)));
             };
         };
@@ -806,9 +748,8 @@ impl ParsedArguments {
 #[cfg(test)]
 mod test {
     use super::*;
-use itertools::Itertools;
-use std::ffi::OsStr;
-use std::io::{self,Write};
+    use std::fs::File;
+    use std::io::Write;
     fn _parse_arguments(arguments: &[String]) -> CompilerArguments<ParsedArguments> {
         let arguments = arguments.iter().map(OsString::from).collect::<Vec<_>>();
         parse_arguments(&arguments, ".".as_ref())

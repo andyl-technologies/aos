@@ -16,7 +16,8 @@ use leptos::prelude::*;
 
 use crate::app::refresh;
 use crate::components::{CopyableCommand, EmptyState, InlineError, ReviewedPlanCard, StatusBadge};
-use crate::mutation::{idempotency_key, scoped_workflow_tasks, watch_draft, PendingPlan};
+pub(super) use crate::formatting::{display_or, format_bytes};
+use crate::mutation::{PendingPlan, idempotency_key, scoped_workflow_tasks, watch_draft};
 use crate::transport::ApiClient;
 
 use self::gc::ContainerGc;
@@ -409,7 +410,9 @@ fn DeleteContainerRepositoryForm(
         event.prevent_default();
         pending.set(None);
         if confirmation.get_untracked().trim() != required {
-            error.set(Some("Type the exact repository name to continue.".to_string()));
+            error.set(Some(
+                "Type the exact repository name to continue.".to_string(),
+            ));
             return;
         }
         let planned_epoch = draft_epoch.get_untracked();
@@ -497,24 +500,4 @@ fn RepositoryPullCommands(distribution_reference: String) -> impl IntoView {
             </div>
         }
     })
-}
-
-pub(super) fn display_or(value: &str, fallback: &str) -> String {
-    if value.is_empty() {
-        fallback.to_string()
-    } else {
-        value.to_string()
-    }
-}
-
-pub(super) fn format_bytes(value: u64) -> String {
-    const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
-    const MIB: f64 = 1024.0 * 1024.0;
-    if value >= 1024 * 1024 * 1024 {
-        format!("{:.2} GiB", value as f64 / GIB)
-    } else if value >= 1024 * 1024 {
-        format!("{:.1} MiB", value as f64 / MIB)
-    } else {
-        format!("{value} bytes")
-    }
 }

@@ -17,7 +17,6 @@
 //! This module is **test-only** (gated by `#[cfg(any(test, feature = "test-support"))]`):
 //! production registry operations use libgit2 and never exec `git`. It survives
 //! to build hermetic git fixtures in tests.
-#![allow(dead_code)]
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -103,25 +102,11 @@ fn transport_path(
 /// SSH signing/verifying subprocess at a signer that proved it can complete an
 /// actual `ssh-keygen -Y sign` operation.
 pub fn add_ssh_program_config(command: &mut std::process::Command) {
-    if let Some(path) = ssh_keygen_path() {
+    if let Some(path) = SSH_KEYGEN.as_deref() {
         command
             .arg("-c")
             .arg(format!("gpg.ssh.program={}", path.display()));
     }
-}
-
-/// Build an `ssh-keygen` command using the same working signer selection.
-pub fn ssh_keygen() -> std::process::Command {
-    match ssh_keygen_path() {
-        Some(path) => std::process::Command::new(path),
-        None => std::process::Command::new("ssh-keygen"),
-    }
-}
-
-/// Returns the cached path to a working `ssh-keygen` binary capable of
-/// `ssh-keygen -Y sign`, if one was found in the environment.
-pub fn ssh_keygen_path() -> Option<&'static Path> {
-    SSH_KEYGEN.as_deref()
 }
 
 fn find_working_ssh_keygen() -> Option<PathBuf> {
@@ -178,24 +163,6 @@ fn ssh_keygen_can_sign(candidate: &Path) -> bool {
         .arg(&payload)
         .output()
         .is_ok_and(|output| output.status.success())
-}
-
-/// Read a value from the host's *global* git configuration.
-///
-/// This is the one deliberate host-configuration read: it captures the
-/// maintainer's identity into a freshly created registry clone so that
-/// commit attribution survives the hermetic invocations above. Returns
-/// `None` when the key is unset (or git itself is unavailable).
-pub fn host_config_value(key: &str) -> Option<String> {
-    let output = std::process::Command::new("git")
-        .args(["config", "--global", "--get", key])
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    let value = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    (!value.is_empty()).then_some(value)
 }
 
 #[cfg(test)]

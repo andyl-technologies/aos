@@ -23,7 +23,7 @@ use http_body::{Frame, SizeHint};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 use std::pin::Pin;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::task::{Context, Poll};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::time::Instant;
@@ -67,13 +67,13 @@ struct Window {
 }
 
 fn source_sha256() -> &'static str {
-    static SOURCE: OnceLock<String> = OnceLock::new();
-    SOURCE.get_or_init(|| {
+    static SOURCE: LazyLock<String> = LazyLock::new(|| {
         let mut hash = Sha256::new();
         hash.update(include_bytes!("body_frames.rs"));
         hash.update(include_bytes!("body_inventory.rs"));
         hex::encode(hash.finalize())
-    })
+    });
+    SOURCE.as_str()
 }
 
 impl Window {
@@ -548,8 +548,8 @@ async fn observe(State(window): State<Arc<Window>>, request: Request, next: Next
 }
 
 fn tap(body: Body, member: &Arc<Mutex<Member>>, reply: bool) -> Body {
-    if body.is_end_stream() {
-        if let Ok(mut state) = member.lock() {
+    if body.is_end_stream()
+        && let Ok(mut state) = member.lock() {
             let frames = if reply {
                 &mut state.reply
             } else {
@@ -557,7 +557,6 @@ fn tap(body: Body, member: &Arc<Mutex<Member>>, reply: bool) -> Body {
             };
             frames.eof = true;
         }
-    }
     Body::new(TappedBody {
         inner: body,
         member: Arc::clone(member),
@@ -602,8 +601,8 @@ impl HttpBody for TappedBody {
 
 impl Drop for TappedBody {
     fn drop(&mut self) {
-        if self.inner.is_end_stream() {
-            if let Ok(mut state) = self.member.lock() {
+        if self.inner.is_end_stream()
+            && let Ok(mut state) = self.member.lock() {
                 let frames = if self.reply {
                     &mut state.reply
                 } else {
@@ -611,7 +610,6 @@ impl Drop for TappedBody {
                 };
                 frames.eof = true;
             }
-        }
     }
 }
 

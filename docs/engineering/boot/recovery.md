@@ -36,7 +36,7 @@ emergency and rescue targets, so a failure cannot reach `sulogin`.
 dm-verity images add a boot-identity guard before any storage effect:
 
 1. The upstream `systemd-veritysetup-generator` is not installed as a
-   generator. A copy lives at `lib/systemd/aos-systemd-veritysetup-generator`,
+   generator. A copy lives inside the initrd at `/lib/systemd/aos-systemd-veritysetup-generator`,
    and `systemd-debug-generator` and `systemd-run-generator` are omitted, so
    command-line unit controls cannot be honored.
 2. A runtime service validates `/proc/cmdline` with `aos-boot-identity`

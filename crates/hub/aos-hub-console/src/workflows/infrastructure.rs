@@ -9,9 +9,9 @@ use leptos::ev::SubmitEvent;
 use leptos::prelude::*;
 
 use crate::components::{HelpTooltip, InlineError, ReviewedPlanCard, StatusBadge};
-use crate::mutation::{idempotency_key, watch_draft, PendingPlan};
-use crate::route::{ConsoleRoute, ConsoleScope};
+use crate::mutation::{PendingPlan, idempotency_key, watch_draft};
 use crate::transport::ApiClient;
+use aos_hub_ui::{ConsoleRoute, ConsoleScope};
 
 use super::gateways::{binding_option_label, endpoint_option_label, gateway_option_label};
 use super::networking::NetworkingWorkflow;
@@ -562,7 +562,7 @@ fn StorageCredentialEditor(client: ApiClient, binding: aos_hub_api::Binding) -> 
                 )
                 .await
             {
-                Ok(_) => reload(),
+                Ok(_) => crate::app::refresh(),
                 Err(failure) => error.set(Some(failure.to_string())),
             }
             busy.set(false);
@@ -659,7 +659,7 @@ fn StorageCredentialValidation(client: ApiClient, binding: aos_hub_api::Binding)
                 )
                 .await
             {
-                Ok(_) => reload(),
+                Ok(_) => crate::app::refresh(),
                 Err(failure) => error.set(Some(failure.to_string())),
             }
             busy.set(false);
@@ -750,7 +750,7 @@ fn StorageGrantEditor(
                 )
                 .await
             {
-                Ok(_) => reload(),
+                Ok(_) => crate::app::refresh(),
                 Err(failure) => error.set(Some(failure.to_string())),
             };
             busy.set(false);
@@ -814,7 +814,7 @@ fn StorageGrantRow(
                 )
                 .await
             {
-                Ok(_) => reload(),
+                Ok(_) => crate::app::refresh(),
                 Err(failure) => error.set(Some(failure.to_string())),
             };
             busy.set(false);
@@ -871,7 +871,7 @@ fn BindingDelete(client: ApiClient, binding: aos_hub_api::Binding) -> impl IntoV
                 )
                 .await
             {
-                Ok(_) => reload(),
+                Ok(_) => crate::app::refresh(),
                 Err(failure) => error.set(Some(failure.to_string())),
             };
             busy.set(false);
@@ -1144,7 +1144,7 @@ fn TopologyDefaultsForm(
                 )
                 .await
             {
-                Ok(_) => reload(),
+                Ok(_) => crate::app::refresh(),
                 Err(failure) => error.set(Some(failure.to_string())),
             };
             busy.set(false);
@@ -1265,14 +1265,7 @@ fn binding_ref(
     })
 }
 fn yes_no(value: bool) -> &'static str {
-    if value {
-        "Yes"
-    } else {
-        "No"
-    }
-}
-fn reload() {
-    crate::app::refresh();
+    if value { "Yes" } else { "No" }
 }
 
 #[cfg(test)]

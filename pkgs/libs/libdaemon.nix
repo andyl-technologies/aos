@@ -1,15 +1,14 @@
 ##! libdaemon — Lightweight C library for writing Unix daemons
 {
-  mkDerivation,
+  mkAutotoolsPackage,
   fetchurl,
   lib,
   stdenv,
-  gnumake,
   file,
 }: let
   version = "0.14";
 in
-  mkDerivation {
+  mkAutotoolsPackage {
     # The Unix daemon library uses the glibc and Darwin UNIX03 interfaces.
     platformSupport = lib.packagePlatform.presets.linuxAndDarwinPublic;
 
@@ -23,45 +22,21 @@ in
       hash = "sha256-/SPrX2+Ybcx+cIMHNVujKJq+A8w4H8R6gLykpQqmuDQ=";
     };
 
-    buildDeps = [gnumake file];
+    buildDeps = [file];
     runtimeDeps = [];
     propagatedDeps = [];
 
-    phases = [
-      {
-        name = "unpack";
-        script = ''
-          tar xf "$src"
-          cd libdaemon-${version}
+    postUnpack = ''
+      sed -i 's|/usr/bin/file|${file}/bin/file|g' configure
+    '';
 
-          sed -i 's|/usr/bin/file|${file}/bin/file|g' configure
-        '';
-      }
-      {
-        name = "configure";
-        script =
-          # The setpgrp signature probe must run a target program. glibc
-          # and Darwin's default UNIX03 interface both declare setpgrp(void).
-          lib.optionalString stdenv.isCross ''
-            export ac_cv_func_setpgrp_void=yes
-          ''
-          + ''
-            "$CONFIG_SHELL" ./configure \
-              $configureFlags \
-              --prefix="$out" \
-              --enable-shared \
-              --disable-static
-          '';
-      }
-      {
-        name = "build";
-        script = ''make -j"$NIX_BUILD_CORES"'';
-      }
-      {
-        name = "install";
-        script = ''make install'';
-      }
-    ];
+    # The setpgrp signature probe must run a target program. glibc
+    # and Darwin's default UNIX03 interface both declare setpgrp(void).
+    preConfigure = lib.optionalString stdenv.isCross ''
+      export ac_cv_func_setpgrp_void=yes
+    '';
+
+    configureFlags = ["--enable-shared"];
 
     meta = {
       description = "Lightweight C library for writing Unix daemons";

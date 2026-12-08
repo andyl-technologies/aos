@@ -252,8 +252,10 @@ pub struct SessionAuth {
 /// Authentication evidence retained with a browser session.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(tag = "method", content = "provider", rename_all = "snake_case")]
+#[derive(Default)]
 pub enum SessionAuthentication {
     /// A session created before authentication evidence was recorded.
+    #[default]
     LegacyLocal,
     /// A local password was verified.
     Password,
@@ -265,11 +267,6 @@ pub enum SessionAuthentication {
     Oidc(String),
 }
 
-impl Default for SessionAuthentication {
-    fn default() -> Self {
-        Self::LegacyLocal
-    }
-}
 
 impl SessionAuthentication {
     /// Converts authentication evidence into its persisted columns.

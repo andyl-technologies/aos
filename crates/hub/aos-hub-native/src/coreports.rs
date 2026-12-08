@@ -246,8 +246,7 @@ impl aos_hub_service::topology_probe::StorageCredentialProbeProvider
                         let cond_path = format!("{probe_path}.if-none-match");
                         let probe_now = aos_hub_model::clock::now_unix_secs();
                         if let Ok(cond_url) = surface.conditional_create_url(&cond_path, probe_now)
-                        {
-                            if let Ok(first) = send_without_request_url(
+                            && let Ok(first) = send_without_request_url(
                                 self.client
                                     .put(&cond_url)
                                     .header(reqwest::header::IF_NONE_MATCH, "*")
@@ -264,8 +263,7 @@ impl aos_hub_service::topology_probe::StorageCredentialProbeProvider
                                     let second_now = aos_hub_model::clock::now_unix_secs();
                                     if let Ok(second_url) =
                                         surface.conditional_create_url(&cond_path, second_now)
-                                    {
-                                        if let Ok(second) = send_without_request_url(
+                                        && let Ok(second) = send_without_request_url(
                                             self.client
                                                 .put(&second_url)
                                                 .header(reqwest::header::IF_NONE_MATCH, "*")
@@ -281,15 +279,14 @@ impl aos_hub_service::topology_probe::StorageCredentialProbeProvider
                                             conditional_writes_supported = second_status
                                                 == reqwest::StatusCode::PRECONDITION_FAILED;
                                         }
-                                    }
                                     // Best-effort cleanup; write-only credentials may lack
                                     // DELETE permission, so cleanup status is informational.
                                     if let Ok(delete_url) = surface.object_url(
                                         S3Method::Delete,
                                         &cond_path,
                                         aos_hub_model::clock::now_unix_secs(),
-                                    ) {
-                                        if let Ok(cleanup_status) =
+                                    )
+                                        && let Ok(cleanup_status) =
                                             self.send(reqwest::Method::DELETE, &delete_url).await
                                         {
                                             statuses.insert(
@@ -297,10 +294,8 @@ impl aos_hub_service::topology_probe::StorageCredentialProbeProvider
                                                 cleanup_status.as_u16().into(),
                                             );
                                         }
-                                    }
                                 }
                             }
-                        }
                     }
                     multipart_ok
                 } else {
@@ -459,16 +454,7 @@ impl aos_hub_service::topology_probe::CloudflareControlPlaneClient
             .send()
             .await?
             .error_for_status()?;
-        anyhow::ensure!(
-            response.content_length().unwrap_or(0) <= 1024 * 1024,
-            "Cloudflare API response exceeds 1 MiB"
-        );
-        let bytes = response.bytes().await?;
-        anyhow::ensure!(
-            bytes.len() <= 1024 * 1024,
-            "Cloudflare API response exceeds 1 MiB"
-        );
-        Ok(bytes.to_vec())
+        crate::fetch::read_body_capped(response, 1024 * 1024, "Cloudflare API response").await
     }
 }
 
@@ -1971,9 +1957,9 @@ impl core_fetch::OriginFetch for ReqwestOriginFetch {
         // `Content-Range: bytes start-end/total` on a 206 gives both the served
         // range and the full size; a plain 200 carries the size in
         // `Content-Length` and serves the whole object.
-        let served;
-        let total;
-        if status == reqwest::StatusCode::PARTIAL_CONTENT {
+        
+        
+        let (served, total) = if status == reqwest::StatusCode::PARTIAL_CONTENT {
             let cr = resp
                 .headers()
                 .get(header::CONTENT_RANGE)
@@ -1992,14 +1978,12 @@ impl core_fetch::OriginFetch for ReqwestOriginFetch {
                     cr.2
                 );
             }
-            served = Some((cr.0, cr.1));
-            total = cr.2;
+            (Some((cr.0, cr.1)), cr.2)
         } else {
-            served = None;
-            total = resp
+            (None, resp
                 .content_length()
-                .context("origin 200 without a Content-Length")?;
-        }
+                .context("origin 200 without a Content-Length")?)
+        };
         // `reqwest::Error` satisfies `Body::from_stream`'s `Into<BoxError>` bound,
         // so the chunked body streams straight through with no re-wrapping.
         Ok(Some(core_fetch::StreamedRead {
@@ -2187,9 +2171,9 @@ impl core_fetch::SurfaceFetch for S3Fetch {
                 status.as_u16(),
             ));
         }
-        let served;
-        let total;
-        if status == reqwest::StatusCode::PARTIAL_CONTENT {
+        
+        
+        let (served, total) = if status == reqwest::StatusCode::PARTIAL_CONTENT {
             let cr = resp
                 .headers()
                 .get(header::CONTENT_RANGE)
@@ -2204,14 +2188,12 @@ impl core_fetch::SurfaceFetch for S3Fetch {
                     cr.2
                 );
             }
-            served = Some((cr.0, cr.1));
-            total = cr.2;
+            (Some((cr.0, cr.1)), cr.2)
         } else {
-            served = None;
-            total = resp
+            (None, resp
                 .content_length()
-                .context("s3 200 without a Content-Length")?;
-        }
+                .context("s3 200 without a Content-Length")?)
+        };
         let strong_etag = resp
             .headers()
             .get(header::ETAG)
@@ -2284,8 +2266,8 @@ impl core_fetch::SurfaceFetch for S3Fetch {
         let (keys, next, truncated) = aos_hub_service::s3surface::parse_list_objects_v2(&body)?;
         let mut paths = Vec::new();
         for key in keys {
-            if let Some(relative) = self.surface.relative_from_key(&key) {
-                if !relative.is_empty() {
+            if let Some(relative) = self.surface.relative_from_key(&key)
+                && !relative.is_empty() {
                     anyhow::ensure!(
                         relative.starts_with(prefix),
                         "S3 listing returned an object outside the requested prefix"
@@ -2296,7 +2278,6 @@ impl core_fetch::SurfaceFetch for S3Fetch {
                         "S3 listing page exceeds the requested key limit"
                     );
                 }
-            }
         }
         paths.sort();
         paths.dedup();
@@ -2583,16 +2564,7 @@ fn s3_conditional_delete_outcome(
 /// Parse a `Content-Range: bytes START-END/TOTAL` value into `(start, end, total)`.
 ///
 /// Returns `None` for an unsatisfiable (`bytes */TOTAL`) or malformed value.
-pub(crate) fn parse_content_range(value: &str) -> Option<(u64, u64, u64)> {
-    let rest = value.trim().strip_prefix("bytes ")?;
-    let (range, total) = rest.split_once('/')?;
-    let (start, end) = range.split_once('-')?;
-    Some((
-        start.trim().parse().ok()?,
-        end.trim().parse().ok()?,
-        total.trim().parse().ok()?,
-    ))
-}
+pub(crate) use aos_hub_service::fetch::parse_content_range;
 
 #[cfg(test)]
 #[path = "coreports_frozen_tests.rs"]

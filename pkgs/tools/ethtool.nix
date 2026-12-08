@@ -1,15 +1,14 @@
 ##! ethtool — Utility for querying/controlling network device driver and hardware
 {
   lib,
-  mkDerivation,
+  mkAutotoolsPackage,
   fetchurl,
-  gnumake,
   pkg-config,
   libmnl,
 }: let
   version = "7.1";
 in
-  mkDerivation {
+  mkAutotoolsPackage {
     platformSupport = lib.packagePlatform.presets.linuxPublic;
     pname = "ethtool";
     smokeTest = lib.qualification.pythonScriptProbe {
@@ -38,42 +37,12 @@ in
       hash = "sha256-TXjCbtwCVbyS9LmVtf1mEI11/5Zu1GlPYCWm03C8JJY=";
     };
 
-    buildDeps = [
-      gnumake
-      pkg-config
-    ];
+    buildDeps = [pkg-config];
     runtimeDeps = [libmnl];
     propagatedDeps = [];
 
-    phases = [
-      {
-        name = "unpack";
-        script = ''
-          tar xf $src
-          cd ethtool-${version}
-        '';
-      }
-      {
-        name = "configure";
-        script = ''
-          ./configure \
-            --prefix=$out \
-            --sbindir=$out/sbin
-        '';
-      }
-      {
-        name = "build";
-        script = ''
-          make -j$NIX_BUILD_CORES
-        '';
-      }
-      {
-        name = "install";
-        script = ''
-          make install
-        '';
-      }
-    ];
+    dontDisableStatic = true;
+    configureFlags = ["--sbindir=$out/sbin"];
 
     meta = {
       description = "ethtool — utility for controlling network drivers and hardware";

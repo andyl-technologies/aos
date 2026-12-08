@@ -393,7 +393,7 @@ pub enum HubIdentityProviderCmd {
     /// Create or replace the identity-provider configuration.
     Set {
         #[command(subcommand)]
-        command: HubIdentityProviderSetCmd,
+        command: Box<HubIdentityProviderSetCmd>,
     },
     /// Remove the identity-provider configuration.
     Remove {
@@ -402,42 +402,46 @@ pub enum HubIdentityProviderCmd {
     },
 }
 
+/// Arguments for planning an organization identity-provider replacement.
+#[derive(Args, Debug, Clone)]
+pub struct HubIdentityProviderSetPlanArgs {
+    #[command(flatten)]
+    pub request: HubReviewedPlanArgs,
+    pub org: String,
+    #[arg(long)]
+    pub issuer: String,
+    #[arg(long)]
+    pub authorization_endpoint: String,
+    #[arg(long)]
+    pub token_endpoint: String,
+    #[arg(long)]
+    pub jwks_uri: String,
+    #[arg(long)]
+    pub client_id: String,
+    #[arg(long, env = "AOS_OIDC_CLIENT_SECRET", hide_env_values = true)]
+    pub client_secret: Option<String>,
+    #[arg(long, conflicts_with = "client_secret")]
+    pub clear_client_secret: bool,
+    #[arg(long, default_value = "openid email profile")]
+    pub scopes: String,
+    #[arg(long)]
+    pub groups_claim: Option<String>,
+    #[arg(long, default_value = "{}")]
+    pub role_map_json: String,
+    #[arg(long)]
+    pub allow_jit: bool,
+    #[arg(long)]
+    pub enforce_sso: bool,
+    #[arg(long, default_value = "viewer")]
+    pub default_role: String,
+    #[arg(long, value_name = "VERSION_OR_ABSENT")]
+    pub if_version: String,
+}
+
 #[derive(Subcommand)]
 pub enum HubIdentityProviderSetCmd {
     /// Create and print an immutable replacement plan.
-    Plan {
-        #[command(flatten)]
-        request: HubReviewedPlanArgs,
-        org: String,
-        #[arg(long)]
-        issuer: String,
-        #[arg(long)]
-        authorization_endpoint: String,
-        #[arg(long)]
-        token_endpoint: String,
-        #[arg(long)]
-        jwks_uri: String,
-        #[arg(long)]
-        client_id: String,
-        #[arg(long, env = "AOS_OIDC_CLIENT_SECRET", hide_env_values = true)]
-        client_secret: Option<String>,
-        #[arg(long, conflicts_with = "client_secret")]
-        clear_client_secret: bool,
-        #[arg(long, default_value = "openid email profile")]
-        scopes: String,
-        #[arg(long)]
-        groups_claim: Option<String>,
-        #[arg(long, default_value = "{}")]
-        role_map_json: String,
-        #[arg(long)]
-        allow_jit: bool,
-        #[arg(long)]
-        enforce_sso: bool,
-        #[arg(long, default_value = "viewer")]
-        default_role: String,
-        #[arg(long, value_name = "VERSION_OR_ABSENT")]
-        if_version: String,
-    },
+    Plan(Box<HubIdentityProviderSetPlanArgs>),
     /// Apply an exact previously reviewed replacement plan.
     Apply(HubReviewedApplyArgs),
 }

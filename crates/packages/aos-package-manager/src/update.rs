@@ -54,14 +54,13 @@ async fn run_with_options(
     suggest_system_scope: bool,
 ) -> Result<()> {
     // If a specific registry was requested, validate it exists.
-    if let Some(name) = registry_filter {
-        if config.find_registry(name).is_none() {
+    if let Some(name) = registry_filter
+        && config.find_registry(name).is_none() {
             return Err(RegistrySyncError {
                 message: format!("registry '{name}' not found"),
             }
             .into());
         }
-    }
 
     let cache_dir = config.cache_path();
     let registries_dir = config.scope.registries_path();
@@ -84,11 +83,10 @@ async fn run_with_options(
         }
 
         // If a filter is set, skip non-matching registries.
-        if let Some(name) = registry_filter {
-            if reg_config.name != name {
+        if let Some(name) = registry_filter
+            && reg_config.name != name {
                 continue;
             }
-        }
 
         any_synced = true;
 

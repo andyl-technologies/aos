@@ -12,17 +12,20 @@ import re
 import sys
 
 EXPECTED_ENTRIES = {"gcc": 86, "clang": 100, "rust": 37}
-TABLE_START = re.compile(r"counted_array!\(\s*(?:pub\s+)?static\s+ARGS\b")
+TABLE_START = re.compile(
+    r"(?:counted_array!\(\s*)?(?:pub\s+)?static\s+ARGS\s*:\s*(?:&)?\[[^\]]+\]\s*=\s*(?:&)?\["
+)
 ENTRY = re.compile(r"\b(flag|take_arg)!\(\s*(\"[^\"]+\"|ARCH_FLAG)\s*,([^\n]*)")
 
 
 def entries(source):
     start = TABLE_START.search(source)
     assert start is not None, "compiler option table is missing"
-    end = source.find("]);", start.start())
+    closing = "]);" if start.group(0).startswith("counted_array!") else "];"
+    end = source.find(closing, start.end())
     assert end >= 0, "compiler option table is unterminated"
 
-    for line in source[start.start():end].splitlines():
+    for line in source[start.end():end].splitlines():
         declaration = ENTRY.search(line.split("//", 1)[0])
         if declaration is None:
             continue

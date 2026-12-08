@@ -246,14 +246,13 @@ impl JobEnvelope {
         {
             bail!("job operation identity must be lowercase hexadecimal");
         }
-        if let Some(continuation) = &self.continuation {
-            if continuation.sequence == 0
+        if let Some(continuation) = &self.continuation
+            && (continuation.sequence == 0
                 || continuation.cursor.is_empty()
-                || continuation.cursor.len() > 2_048
+                || continuation.cursor.len() > 2_048)
             {
                 bail!("job continuation is invalid");
             }
-        }
         Ok(())
     }
 

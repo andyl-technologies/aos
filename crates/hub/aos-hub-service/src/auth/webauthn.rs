@@ -706,6 +706,7 @@ struct AttestationObject {
 /// `fmt != "none"`, any `clientDataJSON` or `authenticatorData` check fails,
 /// the attested credential data is absent, or the credential cannot be
 /// persisted.
+#[allow(clippy::too_many_arguments)]
 pub async fn finish_registration(
     db: &Database,
     user_id: i64,

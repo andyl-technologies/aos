@@ -1,9 +1,8 @@
 ##! nghttp2 — HTTP/2 C library
 {
   lib,
-  mkDerivation,
+  mkAutotoolsPackage,
   mkGithubUpstream,
-  gnumake,
   pkg-config,
   stdenv,
 }: let
@@ -54,7 +53,7 @@
   };
   inherit (upstream) version;
 in
-  mkDerivation {
+  mkAutotoolsPackage {
     platformSupport = lib.packagePlatform.presets.linuxAndDarwinPublic;
     pname = "nghttp2";
     smokeTest = lib.qualification.cCompileProbe {
@@ -80,56 +79,21 @@ in
     src = upstream.components.main.sources.source;
     update = upstream.update;
 
-    buildDeps = [
-      gnumake
-      pkg-config
-    ];
+    buildDeps = [pkg-config];
     runtimeDeps = [];
     propagatedDeps = [];
 
-    phases = [
-      {
-        name = "unpack";
-        script = ''
-          tar xf $src
-          cd nghttp2-${version}
-        '';
-      }
-      {
-        name = "configure";
-        script = ''
-          ./configure \
-            $configureFlags \
-            --prefix=$out \
-            --enable-lib-only \
-            --enable-shared \
-            --disable-static \
-            --disable-examples
-        '';
-      }
-      {
-        name = "build";
-        script = ''
-          make -j$NIX_BUILD_CORES
-        '';
-      }
-      {
-        name = "install";
-        script =
-          if stdenv.isCross && stdenv.hostPlatform.isDarwin
-          then ''
-            make install
-
-              # Keep upstream's generic build-tree examples from resembling
-              # an unsanitized Nix sandbox path in published outputs.
-              sed -i 's|/build/|/build-tree/|g' \
-                "$out/share/doc/nghttp2/README.rst"
-          ''
-          else ''
-            make install
-          '';
-      }
+    configureFlags = [
+      "--enable-lib-only"
+      "--enable-shared"
+      "--disable-examples"
     ];
+    postInstall = lib.optionalString (stdenv.isCross && stdenv.hostPlatform.isDarwin) ''
+      # Keep upstream's generic build-tree examples from resembling
+      # an unsanitized Nix sandbox path in published outputs.
+      sed -i 's|/build/|/build-tree/|g' \
+        "$out/share/doc/nghttp2/README.rst"
+    '';
 
     meta = {
       description = "nghttp2 — HTTP/2 C library";

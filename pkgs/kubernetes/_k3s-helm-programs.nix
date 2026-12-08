@@ -1,9 +1,9 @@
 ##! Builds Helm and both plugins used by the K3s Helm job lifecycle.
 {
   mkDerivation,
+  mkGoPackage,
   fetchurl,
   fetchGoModules,
-  buildPackages,
   glibc,
 }: let
   sources = import ./_k3s-helm-sources.nix {inherit mkDerivation fetchurl;};
@@ -15,7 +15,7 @@
     command,
     versionFlags,
     cgo ? false,
-    tags ? "",
+    tags ? [],
     prepare ? "",
   }: let
     modules = fetchGoModules {
@@ -24,61 +24,26 @@
       hash = moduleHash;
     };
   in
-    mkDerivation {
-      inherit pname version src;
-      buildDeps = [buildPackages.go];
+    mkGoPackage {
+      inherit pname version src tags;
+      goModules = modules;
+      goPackage = command;
+      goOutput = pname;
+      cgoEnabled = cgo;
+      goEnv = {
+        GOTOOLCHAIN = "local";
+      };
+      ldflags = "-s -w ${versionFlags}";
+      doCheck = false;
       runtimeDeps =
         if cgo
         then [glibc]
         else [];
-      passthru.evidenceSources = [src modules];
-      phases = [
-        {
-          name = "unpack";
-          script = ''
-            mkdir source
-            if [ -d "$src" ]; then
-              cp -R "$src"/. source/
-              chmod -R u+w source
-            else
-              tar xf "$src" --strip-components=1 -C source
-            fi
-            cd source
-          '';
-        }
-        {
-          name = "build";
-          script = ''
-            export GOPATH="${modules}"
-            export GOCACHE="''${GOCACHE:-$TMPDIR/go-cache}"
-            export GOPROXY=off
-            export GOTOOLCHAIN=local
-            export CGO_ENABLED=${
-              if cgo
-              then "1"
-              else "0"
-            }
-            export GOMAXPROCS="$NIX_BUILD_CORES"
-            if [ -n "''${AOS_CROSS_COMPILING:-}" ]; then
-              export GOOS="$AOS_GOOS"
-              export GOARCH="$AOS_GOARCH"
-            fi
-
-            ${prepare}
-            go build -mod=readonly -p "$NIX_BUILD_CORES" -trimpath \
-              -tags "${tags}" -ldflags "-s -w ${versionFlags}" \
-              -o ${pname} ${command}
-          '';
-        }
-        {
-          name = "install";
-          script = ''
-            mkdir -p "$out/bin" "$out/share/licenses/${pname}"
-            install -m 0755 ${pname} "$out/bin/${pname}"
-            cp LICENSE "$out/share/licenses/${pname}/"
-          '';
-        }
-      ];
+      preBuild = prepare;
+      postInstall = ''
+        mkdir -p "$out/share/licenses/${pname}"
+        cp LICENSE "$out/share/licenses/${pname}/"
+      '';
       meta = {
         description = "${pname} for the source-built K3s Helm job";
         license = "Apache-2.0";
@@ -93,7 +58,7 @@
     command = "./cmd/helm-set-status";
     versionFlags = "-X main.version=0.3.0";
     cgo = true;
-    tags = "static_build netcgo osusergo";
+    tags = ["static_build" "netcgo" "osusergo"];
   };
   mapKubeApis = buildProgram {
     pname = "mapkubeapis";

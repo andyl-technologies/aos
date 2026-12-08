@@ -43,40 +43,7 @@ assert_symlink_not_exists() {
   fi
 }
 
-assert_store_valid() {
-  path="$1"
-  label="$2"
-  if nix-store --check-validity "$path" > "/tmp/surface-valid-$label.out" 2>&1; then
-    pass "$label valid in store"
-  else
-    cat "/tmp/surface-valid-$label.out"
-    fail "$label should be valid in store"
-  fi
-}
-
-assert_store_missing() {
-  path="$1"
-  label="$2"
-  if nix-store --check-validity "$path" > "/tmp/surface-missing-$label.out" 2>&1; then
-    cat "/tmp/surface-missing-$label.out"
-    fail "$label should be missing from store"
-  else
-    pass "$label missing from store"
-  fi
-}
-
-delete_store_path() {
-  path="$1"
-  label="$2"
-  if nix-store --delete --ignore-liveness "$path" > "/tmp/surface-delete-$label.out" 2>&1; then
-    pass "$label deleted before apm download"
-  else
-    cat "/tmp/surface-delete-$label.out"
-    fail "$label should be deletable before apm download"
-    return 1
-  fi
-  assert_store_missing "$path" "$label"
-}
+APM_STORE_LOG_PREFIX="surface"
 
 generation_count() {
   find "$PROFILE" -maxdepth 1 -type d -name 'gen-*' | wc -l | tr -d ' '

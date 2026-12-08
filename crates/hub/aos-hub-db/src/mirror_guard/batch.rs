@@ -127,6 +127,7 @@ pub enum MirrorGuardBatchRefusal {
 /// Returns an exact positive or explicit refusal at its original batch position.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+#[allow(clippy::large_enum_variant)]
 pub enum MirrorGuardBatchResult {
     /// Proves the complete retained positive progress.
     Positive {
@@ -186,6 +187,7 @@ pub struct MirrorGuardBatchReply {
 
 /// Preserves a verified positive proof or explicit refused original.
 #[derive(Clone, Debug)]
+#[allow(clippy::large_enum_variant)]
 pub enum VerifiedMirrorGuardBatchItem {
     /// Carries the existing opaque proof accepted by checked final SQL.
     Positive(VerifiedMirrorGuardProof),

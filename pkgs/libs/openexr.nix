@@ -1,7 +1,7 @@
 ##! OpenEXR — high-dynamic-range image libraries and tools.
 {
   lib,
-  mkDerivation,
+  mkCmakePackage,
   fetchurl,
   buildPackages,
   stdenv,
@@ -13,7 +13,7 @@
   # A two-by-two scanline image written by this package's RgbaOutputFile API.
   imageFixtureBase85 = "b}umj0ssI2V`yP+Ze?t90ApxuX>)V{NdN!<K>z^&000000003100031002S&0RR91000000RR910RR91M*sl;000000003100031002?|0RR91000000RR910RR910Ap`$aB^jHb7^mG0Ap`$aB^jHb7^mG0096100d-VbYWL%Ze(wF0Ag==GHC!1000000000000001000010001FX>)LFVR=_+Ze(wF0Ag==GHC!1000000000000001000010001NX>Mgta%5$40BmV)WlwTsWpV%k00000aA|mDY(aByWn*+wVRUJ40A_4&VRQfl000000DwPpV{&C>ZdYk;WN&vvWo~q3asYNRW&j8P00000000000047ia%E+1S7~l!Z+BN|WOQf%W^8X^bN~bZ00000fIk3J0RR91000000000W00000JODfZ00000002AyJOBUyJODfZJODfZ002Ay002A";
 in
-  mkDerivation {
+  mkCmakePackage {
     platformSupport = lib.packagePlatform.presets.linuxAndDarwinPublic;
     pname = "openexr";
     smokeTest = lib.qualification.commandProbe {
@@ -95,79 +95,43 @@ in
       hash = "1amxprzv1f9sfk5mrinyc4xi52v237j1kwm4wf5zk72dxaqdapj4";
     };
 
-    buildDeps = [buildPackages.cmake buildPackages.gnumake buildPackages.pkg-config buildPackages.python3 buildPackages.help2man];
+    extraBuildDeps = [buildPackages.pkg-config buildPackages.python3 buildPackages.help2man];
     runtimeDeps = [imath libdeflate openjph];
     # Downstream pkg-config queries also resolve the private codec requirements.
     propagatedDeps = [imath libdeflate openjph];
 
-    phases =
-      [
-        {
-          name = "unpack";
-          script = ''
-            tar xf "$src"
-            cd openexr-${version}
-            # Test fixtures belong in the sandbox's writable temporary directory.
-            sed -i "s|/var/tmp/|$TMPDIR/|g" \
-              src/test/OpenEXRCoreTest/main.cpp src/test/OpenEXRTest/tmpDir.h
-            ${
-              if stdenv.isCross
-              then ''
-                # help2man executes each tool. Use the matching native build for
-                # documentation while compiling the target libraries and tools.
-                sed -i 's|''${CMAKE_CURRENT_BINARY_DIR}/../bin/|${buildPackages.openexr}/bin/|g' docs/CMakeLists.txt
-                ${lib.optionalString stdenv.hostPlatform.isDarwin ''
-                  # Cross installation cannot repair Mach-O build RPATHs.
-                  # Preserve the stdenv's policy instead of upstream's override.
-                  sed -i \
-                    's|^set(CMAKE_BUILD_WITH_INSTALL_RPATH FALSE)$|set(CMAKE_BUILD_WITH_INSTALL_RPATH TRUE)|' \
-                    cmake/OpenEXRSetup.cmake
-                ''}
-              ''
-              else ""
-            }
-          '';
-        }
-        {
-          name = "configure";
-          script = ''
-            cmake -S . -B build $cmakeFlags \
-              -DCMAKE_INSTALL_PREFIX="$out" -DCMAKE_INSTALL_LIBDIR=lib \
-              -DCMAKE_BUILD_TYPE=Release \
-              -DCMAKE_PREFIX_PATH="${imath};${libdeflate};${openjph}" \
-              -DFETCHCONTENT_FULLY_DISCONNECTED=ON -DBUILD_TESTING=ON \
-              -DOPENEXR_INSTALL_DOCS=ON -DOPENEXR_INSTALL_DEVELOPER_TOOLS=ON
-          '';
-        }
-        {
-          name = "build";
-          script = ''
-            cmake --build build --parallel "$NIX_BUILD_CORES"
-          '';
-        }
-      ]
-      ++ (
-        if stdenv.isCross
-        then []
-        else [
-          {
-            name = "check";
-            script = ''
-              ctest --test-dir build --output-on-failure --parallel "$NIX_BUILD_CORES"
-            '';
-          }
-        ]
-      )
-      ++ [
-        {
-          name = "install";
-          script = ''
-            cmake --install build
-            mkdir -p "$out/share/licenses/openexr"
-            cp LICENSE.md "$out/share/licenses/openexr/"
-          '';
-        }
-      ];
+    postUnpack =
+      ''
+        # Test fixtures belong in the sandbox's writable temporary directory.
+        sed -i "s|/var/tmp/|$TMPDIR/|g" \
+          src/test/OpenEXRCoreTest/main.cpp src/test/OpenEXRTest/tmpDir.h
+      ''
+      + lib.optionalString stdenv.isCross ''
+        # help2man executes each tool. Use the matching native build for
+        # documentation while compiling the target libraries and tools.
+        sed -i 's|''${CMAKE_CURRENT_BINARY_DIR}/../bin/|${buildPackages.openexr}/bin/|g' docs/CMakeLists.txt
+        ${lib.optionalString stdenv.hostPlatform.isDarwin ''
+          # Cross installation cannot repair Mach-O build RPATHs.
+          # Preserve the stdenv's policy instead of upstream's override.
+          sed -i \
+            's|^set(CMAKE_BUILD_WITH_INSTALL_RPATH FALSE)$|set(CMAKE_BUILD_WITH_INSTALL_RPATH TRUE)|' \
+            cmake/OpenEXRSetup.cmake
+        ''}
+      '';
+
+    cmakeFlags = [
+      "-DCMAKE_PREFIX_PATH=${imath};${libdeflate};${openjph}"
+      "-DFETCHCONTENT_FULLY_DISCONNECTED=ON"
+      "-DBUILD_TESTING=ON"
+      "-DOPENEXR_INSTALL_DOCS=ON"
+      "-DOPENEXR_INSTALL_DEVELOPER_TOOLS=ON"
+    ];
+    doCheck = true;
+    ctestFlags = ["--parallel" "\"$NIX_BUILD_CORES\""];
+    postInstall = ''
+      mkdir -p "$out/share/licenses/openexr"
+      cp LICENSE.md "$out/share/licenses/openexr/"
+    '';
 
     meta = {
       description = "High-dynamic-range image libraries, codecs, and conversion tools";

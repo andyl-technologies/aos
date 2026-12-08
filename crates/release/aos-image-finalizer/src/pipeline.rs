@@ -11,7 +11,7 @@ use aos_release_format::canonical;
 use aos_release_format::digest::Sha256Digest;
 
 use crate::assembly::{AssemblyFileKind, UnsignedImageAssemblyV1};
-use crate::bundle::seal_image_artifacts;
+use crate::bundle::{SealImageRequest, seal_image_artifacts};
 use crate::disk::build_logical_disk;
 use crate::finalize::prepare_filesystems;
 use crate::formats::build_disk_formats;
@@ -142,21 +142,21 @@ pub async fn finalize_image_set(
         AssemblyFileKind::SecureBootCertificate,
     )?
     .copy_new(&secure_boot_certificate)?;
-    let sealed = seal_image_artifacts(
+    let sealed = seal_image_artifacts(&SealImageRequest {
         assembly_root,
         assembly,
-        &prepared,
-        &efi,
-        &disk,
-        &formats,
-        &bundle_work,
-        &secure_boot_certificate,
-        &tar,
-        &bundle_zstd,
-        &openssl,
+        prepared: &prepared,
+        efi: &efi,
+        disk: &disk,
+        formats: &formats,
+        work: &bundle_work,
+        secure_boot_certificate: &secure_boot_certificate,
+        tar: &tar,
+        zstd: &bundle_zstd,
+        openssl: &openssl,
         signer,
         authorizer,
-    )
+    })
     .await?;
 
     let final_root = work.join("finalized");
@@ -254,7 +254,7 @@ pub async fn finalize_image_set(
             None,
         ),
     ] {
-        let relative = BundlePath::parse(&format!("artifacts/{name}"))?;
+        let relative = BundlePath::parse(format!("artifacts/{name}"))?;
         let destination = final_root.join(relative.as_str());
         fs::rename(source, &destination)
             .with_context(|| format!("installing finalized artifact {}", destination.display()))?;

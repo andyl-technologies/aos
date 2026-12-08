@@ -1,42 +1,20 @@
 //! Bounded OCI GC run, candidate, action, purge, and metrics projections.
 
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result, bail};
 use aos_oci_types::{MediaType, RepositoryName, Sha256Digest};
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use base64::Engine as _;
-use serde::{Deserialize, Serialize};
 
 use super::{
+    OCI_GC_MAX_INVENTORY_AGE_SECONDS, OCI_GC_MAX_PAGE_SIZE, OCI_OPERATIONS_STUCK_SECONDS,
     OciGcBlockerRecord, OciGcCandidateRecord, OciGcGenerationRecord, OciGcMetrics, OciGcPage,
     OciGcPlacementActionRecord, OciOperationsMetrics, OciRegistryPurgeBlockers,
-    OCI_GC_MAX_INVENTORY_AGE_SECONDS, OCI_GC_MAX_PAGE_SIZE, OCI_OPERATIONS_STUCK_SECONDS,
 };
-use crate::db::validate_key_bytes;
 use crate::db::Database;
+use crate::db::pagination::{self, PageContext};
+use crate::db::validate_key_bytes;
 use crate::value::Row;
 
-const CURSOR_VERSION: u8 = 1;
-const CURSOR_MAX_BYTES: usize = 2_048;
 const MAX_BLOCKERS: i64 = 1_000;
-
-#[derive(Debug, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct CursorEnvelope {
-    version: u8,
-    registry_id: i64,
-    selector_digest: String,
-    mutation_epoch: i64,
-    after_primary: String,
-    after_secondary: String,
-}
-
-struct PageContext {
-    registry_id: i64,
-    mutation_epoch: i64,
-    selector: String,
-    after_primary: Option<String>,
-    after_secondary: Option<String>,
-}
+const CURSOR_LABEL: &str = "OCI GC";
 
 impl Database {
     pub(super) async fn oci_gc_generation_by_plan_key(
@@ -663,18 +641,8 @@ impl Database {
         selector: &str,
         cursor: Option<&str>,
     ) -> Result<PageContext> {
-        let epoch = self
-            .backend
-            .query_opt(
-                "SELECT COALESCE(state.mutation_epoch, 0)
-                 FROM registries registry LEFT JOIN oci_registry_state state
-                   ON state.registry_id = registry.id WHERE registry.id = ?1",
-                &vals![registry_id],
-            )
-            .await?
-            .context("OCI registry does not exist")?
-            .get(0)?;
-        page_context(registry_id, epoch, selector, cursor)
+        let epoch = pagination::registry_mutation_epoch(self, registry_id).await?;
+        pagination::decode_page_context(registry_id, epoch, selector, cursor, CURSOR_LABEL)
     }
 
     async fn oci_gc_run_page_context(
@@ -691,7 +659,7 @@ impl Database {
             )
             .await?
             .context("OCI GC generation does not exist")?;
-        page_context(row.get(0)?, row.get(1)?, selector, cursor)
+        pagination::decode_page_context(row.get(0)?, row.get(1)?, selector, cursor, CURSOR_LABEL)
     }
 }
 
@@ -828,10 +796,7 @@ pub(super) fn row_to_action(row: &Row) -> Result<OciGcPlacementActionRecord> {
 }
 
 fn validate_page_size(limit: u32) -> Result<i64> {
-    if limit == 0 || limit > OCI_GC_MAX_PAGE_SIZE {
-        bail!("OCI GC page size must be between 1 and {OCI_GC_MAX_PAGE_SIZE}");
-    }
-    Ok(i64::from(limit) + 1)
+    pagination::validate_page_size(limit, OCI_GC_MAX_PAGE_SIZE, CURSOR_LABEL)
 }
 
 fn validate_run_state_filter(state: Option<&str>) -> Result<()> {
@@ -855,86 +820,18 @@ fn validate_action_state_filter(state: Option<&str>) -> Result<()> {
     Ok(())
 }
 
-fn page_context(
-    registry_id: i64,
-    mutation_epoch: i64,
-    selector: &str,
-    cursor: Option<&str>,
-) -> Result<PageContext> {
-    let Some(encoded) = cursor else {
-        return Ok(PageContext {
-            registry_id,
-            mutation_epoch,
-            selector: selector.into(),
-            after_primary: None,
-            after_secondary: None,
-        });
-    };
-    if encoded.is_empty() || encoded.len() > CURSOR_MAX_BYTES {
-        bail!("OCI GC cursor has an invalid size");
-    }
-    let bytes = URL_SAFE_NO_PAD
-        .decode(encoded)
-        .context("OCI GC cursor is not canonical base64url")?;
-    if URL_SAFE_NO_PAD.encode(&bytes) != encoded {
-        bail!("OCI GC cursor is not canonical base64url");
-    }
-    let envelope =
-        serde_json::from_slice::<CursorEnvelope>(&bytes).context("OCI GC cursor is malformed")?;
-    if envelope.version != CURSOR_VERSION
-        || envelope.registry_id != registry_id
-        || envelope.mutation_epoch != mutation_epoch
-        || envelope.selector_digest != selector_digest(selector)
-        || envelope.after_primary.is_empty()
-        || envelope.after_primary.len() > 512
-        || envelope.after_secondary.len() > 512
-    {
-        bail!("OCI GC cursor is stale or belongs to another selector");
-    }
-    Ok(PageContext {
-        registry_id,
-        mutation_epoch,
-        selector: selector.into(),
-        after_primary: Some(envelope.after_primary),
-        after_secondary: (!envelope.after_secondary.is_empty()).then_some(envelope.after_secondary),
-    })
-}
-
 fn finish_page<T>(
-    mut items: Vec<T>,
+    items: Vec<T>,
     limit: u32,
     context: &PageContext,
     key: impl FnOnce(&T) -> (String, String),
 ) -> Result<OciGcPage<T>> {
-    let has_more = items.len() > limit as usize;
-    if has_more {
-        items.pop();
-    }
-    let next_cursor = if has_more {
-        let last = items
-            .last()
-            .context("OCI GC page lost its keyset boundary")?;
-        let (after_primary, after_secondary) = key(last);
-        Some(URL_SAFE_NO_PAD.encode(serde_json::to_vec(&CursorEnvelope {
-            version: CURSOR_VERSION,
-            registry_id: context.registry_id,
-            selector_digest: selector_digest(&context.selector),
-            mutation_epoch: context.mutation_epoch,
-            after_primary,
-            after_secondary,
-        })?))
-    } else {
-        None
-    };
+    let (items, next_cursor) = pagination::finish_page(items, limit, context, CURSOR_LABEL, key)?;
     Ok(OciGcPage {
         items,
         next_cursor,
         captured_mutation_epoch: context.mutation_epoch,
     })
-}
-
-fn selector_digest(selector: &str) -> String {
-    Sha256Digest::digest(selector.as_bytes()).to_string()
 }
 
 fn count(row: &Row, index: usize, kind: &str) -> Result<u64> {

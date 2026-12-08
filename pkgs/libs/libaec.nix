@@ -1,9 +1,7 @@
 ##! libaec — Adaptive entropy coding and SZIP compatibility libraries
 {
-  mkDerivation,
+  mkCmakePackage,
   fetchurl,
-  cmake,
-  gnumake,
   buildPackages,
   stdenv,
 }: let
@@ -12,7 +10,7 @@
     exec ${buildPackages.gnumake}/bin/make SHELL=${buildPackages.bash}/bin/bash "$@"
   '';
 in
-  mkDerivation {
+  mkCmakePackage {
     platformSupport = {
       build = [
         {
@@ -38,45 +36,19 @@ in
       hash = "sha256-emQySjf3X5bKjg9tGtnRMFewE7taBSmMQ0afZHakAjI=";
     };
 
-    buildDeps = [cmake gnumake buildMake];
+    extraBuildDeps = [buildMake];
     runtimeDeps = [];
-    phases = [
-      {
-        name = "unpack";
-        script = ''
-          tar xf "$src"
-          cd libaec-${version}
-        '';
-      }
-      {
-        name = "configure";
-        script = ''
-          cmake -S . -B build \
-            -DCMAKE_MAKE_PROGRAM=${buildMake}/bin/make \
-            -DCMAKE_INSTALL_PREFIX="$out" \
-            -DCMAKE_INSTALL_LIBDIR=lib \
-            -DCMAKE_BUILD_TYPE=Release \
-            -DBUILD_SHARED_LIBS=ON \
-            -DBUILD_TESTING=ON
-        '';
-      }
-      {
-        name = "build";
-        script = ''cmake --build build --parallel "$NIX_BUILD_CORES"'';
-      }
-      {
-        name = "check";
-        script = ''ctest --test-dir build --output-on-failure --no-tests=error'';
-      }
-      {
-        name = "install";
-        script = ''
-          cmake --install build
-          mkdir -p "$out/share/licenses/libaec"
-          cp LICENSE.txt "$out/share/licenses/libaec/LICENSE.txt"
-        '';
-      }
+    cmakeFlags = [
+      "-DCMAKE_MAKE_PROGRAM=${buildMake}/bin/make"
+      "-DBUILD_SHARED_LIBS=ON"
+      "-DBUILD_TESTING=ON"
     ];
+    doCheck = true;
+    ctestFlags = ["--no-tests=error"];
+    postInstall = ''
+      mkdir -p "$out/share/licenses/libaec"
+      cp LICENSE.txt "$out/share/licenses/libaec/LICENSE.txt"
+    '';
 
     meta = {
       description = "Lossless adaptive entropy coding with SZIP-compatible encoding and decoding";

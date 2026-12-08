@@ -1,7 +1,5 @@
 //! CLI parsing and presentation for external signer maintenance.
 
-use std::fs::File;
-use std::io::Write as _;
 use std::path::Path;
 use std::time::Duration;
 
@@ -80,18 +78,10 @@ fn parse_key_spec(value: &str) -> Result<(&str, &Path)> {
 }
 
 fn write_new_file(path: &Path, bytes: &[u8]) -> Result<()> {
-    let parent = path
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    let mut temporary = tempfile::NamedTempFile::new_in(parent)
-        .with_context(|| format!("creating signer response beside {}", path.display()))?;
-    temporary.write_all(bytes)?;
-    temporary.as_file_mut().sync_all()?;
-    temporary
-        .persist_noclobber(path)
-        .map_err(|error| error.error)
-        .with_context(|| format!("installing signer response {}", path.display()))?;
-    File::open(parent)?.sync_all()?;
-    Ok(())
+    aos_fs::write_atomic(
+        path,
+        bytes,
+        aos_fs::AtomicWriteOptions::new().overwrite(aos_fs::OverwritePolicy::FailIfExists),
+    )
+    .with_context(|| format!("installing signer response {}", path.display()))
 }

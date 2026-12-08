@@ -61,7 +61,6 @@
 //! `complete`.
 
 use std::fs::{self, File};
-use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context as _, Result, bail};
@@ -896,30 +895,18 @@ pub(super) fn write_new_json<T: Serialize>(path: &Path, value: &T) -> Result<()>
 pub(super) fn write_new_file(path: &Path, bytes: &[u8]) -> Result<()> {
     let parent = parent_of(path);
     fs::create_dir_all(parent)?;
-    let mut temporary = tempfile::NamedTempFile::new_in(parent)
-        .with_context(|| format!("creating a temporary file beside {}", path.display()))?;
-    temporary.write_all(bytes)?;
-    temporary.as_file_mut().sync_all()?;
-    temporary
-        .persist_noclobber(path)
-        .map_err(|error| error.error)
-        .with_context(|| format!("installing new file {}", path.display()))?;
-    File::open(parent)?.sync_all()?;
-    Ok(())
+    aos_fs::write_atomic(
+        path,
+        bytes,
+        aos_fs::AtomicWriteOptions::new().overwrite(aos_fs::OverwritePolicy::FailIfExists),
+    )
+    .with_context(|| format!("installing new file {}", path.display()))
 }
 
 /// Replaces a file through a synced temporary and an atomic rename.
 fn replace_file(path: &Path, bytes: &[u8]) -> Result<()> {
-    let parent = parent_of(path);
-    let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
-    temporary.write_all(bytes)?;
-    temporary.as_file_mut().sync_all()?;
-    temporary
-        .persist(path)
-        .map_err(|error| error.error)
-        .with_context(|| format!("replacing {}", path.display()))?;
-    File::open(parent)?.sync_all()?;
-    Ok(())
+    aos_fs::write_atomic(path, bytes, aos_fs::AtomicWriteOptions::new())
+        .with_context(|| format!("replacing {}", path.display()))
 }
 
 /// Moves `from` to `to` without replacing an existing path.

@@ -38,8 +38,7 @@ pub(super) fn validate_row(name: &str, table: &TableContract, row: &Row) -> Resu
     };
     if let Some(column) =
         identity_column.filter(|name| table.columns.iter().any(|column| column.name == *name))
-    {
-        if let Some(value) = cells.get::<Option<String>>(column)? {
+        && let Some(value) = cells.get::<Option<String>>(column)? {
             let parsed = uuid::Uuid::parse_str(&value)
                 .map_err(|_| anyhow::anyhow!("snapshot principal incarnation is invalid"))?;
             ensure!(
@@ -49,7 +48,6 @@ pub(super) fn validate_row(name: &str, table: &TableContract, row: &Row) -> Resu
                 "snapshot principal incarnation is invalid"
             );
         }
-    }
     if name.starts_with("direct_upload_") || name == "direct_oci_allocations" {
         ensure!(
             crate::direct_upload::valid_direct_identity(&cells.get::<String>("deployment_id")?),

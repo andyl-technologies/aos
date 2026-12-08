@@ -4,6 +4,7 @@
 //! subscriptions, release identities, manual roots, and leases. This is the
 //! operator-facing bridge between retention configuration and safe GC.
 
+use crate::formatting::display_or;
 use crate::mutation::spawn_workflow_task as spawn_local;
 use leptos::ev::SubmitEvent;
 use leptos::prelude::*;
@@ -141,13 +142,5 @@ fn RootReasonCard(reason: aos_hub_api::RootReason) -> impl IntoView {
                 <div><span>"Reason key"</span><code>{reason.reason_key}</code></div>
             </div>
         </article>
-    }
-}
-
-fn display_or(value: &str, fallback: &str) -> String {
-    if value.is_empty() {
-        fallback.to_string()
-    } else {
-        value.to_string()
     }
 }

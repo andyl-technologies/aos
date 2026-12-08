@@ -298,236 +298,20 @@ in
       {
         name = "patch-source";
         script = ''
-          nativePython=$(command -v python3)
-
-          # kernel-install and its complete plugin set live with ukify in the
-          # tools output. Preserve administrator overrides in /etc/kernel.
-          test "$(grep -Fc '"/usr/lib/kernel/install.d"' src/kernel-install/kernel-install.c)" -eq 1
-          sed -i \
-            "s|\"/usr/lib/kernel/install.d\"|\"$tools/lib/kernel/install.d\"|" \
-            src/kernel-install/kernel-install.c
-
-          # libseccomp is loaded on demand, so DT_NEEDED-based RPATH shrinking
-          # cannot retain its search directory. Bind the loader to the AOS
-          # library explicitly so syscall filters work without host libraries.
-          test "$(grep -Fc '"libseccomp.so.2"' src/shared/seccomp-util.c)" -eq 1
-          sed -i \
-            's|"libseccomp.so.2"|"${libseccomp}/lib/libseccomp.so.2"|' \
-            src/shared/seccomp-util.c
-
-          # Configure executes helpers such as git-setup.sh directly. Bind
-          # their interpreters through the standard build-environment helper.
-          patchShebangs .
-
-          # Preserve Python shebang pinning for non-executable sources too.
-          for f in $(find . -type f -name '*.py'); do
-            if head -1 "$f" | grep -q '^#!'; then
-              sed -i "1s|#!/usr/bin/env python3|#!$nativePython|" "$f"
-              sed -i "1s|#!/usr/bin/python3|#!$nativePython|" "$f"
-            fi
-          done
-
-          # linux/vm_sockets.h needs struct sockaddr/sa_family_t from sys/socket.h.
-          # glibc 2.39's linux/vm_sockets.h doesn't include it automatically.
-          sed -i 's|#include <linux/vm_sockets.h>|#include <sys/socket.h>\n#include <linux/vm_sockets.h>|' \
-            src/basic/socket-util.h
-
-          # Rewrite hardcoded binary paths that don't have a meson
-          # `-D<tool>-path=` equivalent.
-          sed -i 's|/sbin/modprobe|${kmod}/sbin/modprobe|g' units/modprobe@.service
-          sed -i "s|/usr/lib/systemd/catalog/|$out/lib/systemd/catalog/|g" \
-            src/libsystemd/sd-journal/catalog.c
-
-          # Replace DEFAULT_PATH macros with the Nix store bin path.
-          # systemd uses these to resolve bare names in ExecStart= (e.g.
-          # systemd-tmpfiles, udevadm, journalctl).  Upstream defaults to
-          # /usr/{,local/}{s,}bin which don't exist on AOS.
-          # (Same approach as NixOS: single $out/bin, no FHS paths.)
-          sed -i \
-            -e 's|#define DEFAULT_PATH_WITH_FULL_SBIN .*|#define DEFAULT_PATH_WITH_FULL_SBIN "'"$out"'/bin:'"$out"'/lib/systemd"|' \
-            -e 's|#define DEFAULT_PATH_WITH_LOCAL_SBIN .*|#define DEFAULT_PATH_WITH_LOCAL_SBIN DEFAULT_PATH_WITH_FULL_SBIN|' \
-            -e 's|#define DEFAULT_PATH_WITHOUT_SBIN .*|#define DEFAULT_PATH_WITHOUT_SBIN DEFAULT_PATH_WITH_FULL_SBIN|' \
-            -e 's|#define DEFAULT_PATH_COMPAT .*|#define DEFAULT_PATH_COMPAT DEFAULT_PATH_WITH_FULL_SBIN|' \
-            src/basic/path-util.h
+          AOS_LIBSECCOMP=${libseccomp}
+          AOS_KMOD=${kmod}
+          . ${./_systemd/patch-source.sh}
         '';
       }
       {
         name = "configure";
         script = ''
-                  # Ensure meson's Python module, pefile, and pyelftools
-                  # are findable both at meson-configure time and when
-                  # ninja later invokes patched python3 scripts (e.g.
-                  # src/boot/generate-hwids-section.py which imports
-                  # ukify → pefile).
-                  nativeMesonRoot=$(dirname "$(dirname "$(command -v meson)")")
-                  export PYTHONPATH="$nativeMesonRoot/lib/python3/site-packages:${ukifyPythonPath}''${PYTHONPATH:+:$PYTHONPATH}"
-
-                  # systemd's meson.build uses `pymod.find_installation(
-                  # 'python3', modules: ['elftools'])` — meson's python
-                  # module runs the probe through `subprocess.run` with
-                  # an env-sanitized child, so the parent's PYTHONPATH
-                  # export above does NOT reach that check. Wrap python3
-                  # with a shell script that re-exports PYTHONPATH and
-                  # exec's the real interpreter; put the wrapper first
-                  # in PATH so meson's `find_program('python3')` lands
-                  # on it. (The exported PYTHONPATH at phase level
-                  # still handles the ninja build path, which invokes
-                  # scripts by their pinned store-path shebangs.)
-                  mkdir -p .python-wrapper/bin
-                  cat > .python-wrapper/bin/python3 << PYW
-          #!$CONFIG_SHELL
-          export PYTHONPATH="${ukifyPythonPath}\''${PYTHONPATH:+:\$PYTHONPATH}"
-          exec $(command -v python3) "\$@"
-          PYW
-                  chmod +x .python-wrapper/bin/python3
-                  export PATH="$(pwd)/.python-wrapper/bin:$PATH"
-
-                  # Explicit RPATH so systemd binaries find their own shared libs
-                  export LDFLAGS="''${LDFLAGS:-} -Wl,-rpath,$out/lib -Wl,-rpath,$out/lib/systemd"
-
-                  # Override compiled-in binary paths so systemd references its
-                  # own store path at runtime (not /lib/systemd/systemd).
-                  export CFLAGS="''${CFLAGS:-} \
-                    -Wno-error=missing-prototypes -Wno-error=return-type \
-                    -DSYSTEMD_BINARY_PATH=\"\\\"$out/lib/systemd/systemd\\\"\" \
-                    -DSYSTEMD_CGROUP_AGENTS_PATH=\"\\\"$out/lib/systemd/systemd-cgroups-agent\\\"\""
-
-                  # Strip linux-headers from C_INCLUDE_PATH so we can add it as
-                  # -I in build.ninja with controlled ordering (GCC ignores -I for
-                  # dirs already in C_INCLUDE_PATH, which is treated as -isystem).
-                  export C_INCLUDE_PATH="$(echo "$C_INCLUDE_PATH" | tr ':' '\n' | grep -v linux-headers | tr '\n' ':' | sed 's/:$//')"
-
-                  mkdir -p build && cd build
-                  meson setup .. \
-                    $mesonFlags \
-                    --prefix=$out \
-                    --sysconfdir=/etc \
-                    -Dwerror=false \
-                    --buildtype=release \
-                    -Dmode=release \
-                    -Dsysvinit-path="" \
-                    -Dsysvrcnd-path="" \
-                    -Dutmp=true \
-                    -Dhibernate=false \
-                    -Dldconfig=false \
-                    -Dresolve=true \
-                    -Defi=true \
-                    -Dbootloader=enabled \
-                    -Dukify=enabled \
-                    -Dsbat-distro=aos \
-                    -Dsbat-distro-generation=1 \
-                    '-Dsbat-distro-summary=ANDYL OS' \
-                    -Dsbat-distro-pkgname=systemd \
-                    -Dsbat-distro-version=${version} \
-                    -Dsbat-distro-url=https://andyl.com \
-                    -Dtpm=true \
-                    -Denvironment-d=false \
-                    -Dbinfmt=false \
-                    -Drepart=enabled \
-                    -Dcoredump=true \
-                    -Dpstore=false \
-                    -Doomd=true \
-                    -Dlogind=true \
-                    -Dhostnamed=true \
-                    -Dlocaled=false \
-                    -Dmachined=false \
-                    -Dportabled=false \
-                    -Dsysext=false \
-                    -Duserdb=false \
-                    -Dhomed=disabled \
-                    -Dnetworkd=true \
-                    -Dtimedated=true \
-                    -Dtimesyncd=true \
-                    -Dremote=disabled \
-                    -Dnss-myhostname=true \
-                    -Dnss-mymachines=disabled \
-                    -Dnss-resolve=enabled \
-                    -Dnss-systemd=true \
-                    -Dfirstboot=false \
-                    -Drandomseed=true \
-                    -Dbacklight=false \
-                    -Dvconsole=false \
-                    -Dquotacheck=false \
-                    -Dsysusers=true \
-                    -Dtmpfiles=true \
-                    -Dimportd=disabled \
-                    -Dhwdb=true \
-                    -Drfkill=false \
-                    -Dxdg-autostart=false \
-                    -Dman=disabled \
-                    -Dhtml=disabled \
-                    -Dtranslations=false \
-                    -Dinstall-sysconfdir=false \
-                    -Dcreate-log-dirs=false \
-                    -Dsshconfdir=no \
-                    -Dsshdconfdir=no \
-                    -Dacl=enabled \
-                    -Dpam=enabled \
-                    -Dlibcryptsetup=enabled \
-                    -Dlibcryptsetup-plugins=enabled \
-                    -Dseccomp=enabled \
-                    -Dselinux=enabled \
-                    -Dapparmor=disabled \
-                    -Daudit=enabled \
-                    -Dkmod=enabled \
-                    -Dblkid=enabled \
-                    -Dfdisk=enabled \
-                    -Dgnutls=disabled \
-                    -Dopenssl=enabled \
-                    -Dp11kit=disabled \
-                    -Dlibfido2=disabled \
-                    -Dtpm2=enabled \
-                    -Dlibcurl=disabled \
-                    -Dlibidn2=disabled \
-                    -Dlibidn=disabled \
-                    -Dlibiptc=disabled \
-                    -Dqrencode=disabled \
-                    -Dgcrypt=disabled \
-                    -Delfutils=enabled \
-                    -Dzlib=enabled \
-                    -Dlz4=enabled \
-                    -Dxz=enabled \
-                    -Dzstd=enabled \
-                    -Ddefault-dnssec=no \
-                    -Ddefault-mdns=no \
-                    -Ddefault-llmnr=no \
-                    -Dmount-path=${util-linux}/bin/mount \
-                    -Dumount-path=${util-linux}/bin/umount \
-                    -Dagetty-path=${util-linux}/sbin/agetty \
-                    -Dswapon-path=${util-linux}/sbin/swapon \
-                    -Dswapoff-path=${util-linux}/sbin/swapoff \
-                    -Dsulogin-path=${util-linux}/sbin/sulogin \
-                    -Dnologin-path=${util-linux}/sbin/nologin \
-                    -Dkmod-path=${kmod}/bin/kmod \
-                    -Ddbuspolicydir=$out/share/dbus-1/system.d \
-                    -Ddbussessionservicedir=$out/share/dbus-1/services \
-                    -Ddbussystemservicedir=$out/share/dbus-1/system-services \
-                    -Ddbus-interfaces-dir=$out/share/dbus-1/interfaces
-
-                  # systemd's src/include/override/ has replacement headers (sys/syscall.h,
-                  # sys/socket.h, sys/mount.h, linux/keyctl.h, etc.) that use
-                  # #include_next to chain to glibc while adding missing defines
-                  # (SCM_MAX_FD, KEY_POS_VIEW, __NR_setxattrat, struct xattr_args...).
-                  #
-                  # Problem: cc-wrapper injects -isystem /glibc/include BEFORE meson's
-                  # -isystem for the override dir, so glibc headers always win.
-                  #
-                  # Fix: AFTER meson generates build.ninja (so configure checks are
-                  # unaffected), promote overrides from -isystem to -I and append
-                  # linux-headers -I so the search order is:
-                  #   1. override/ (-I, has fallback defines + #include_next)
-                  #   2. linux-headers (-I, newer kernel UAPI than glibc's bundled copy)
-                  #   3. glibc (-isystem from cc-wrapper)
-                  sed -i 's|-isystem\.\./src/include/override|-I../src/include/override|g' build.ninja
-                  sed -i 's|-isystemsrc/include/override|-Isrc/include/override|g' build.ninja
-                  sed -i 's|-isystem\.\./src/include/uapi|-I../src/include/uapi -I${linux-headers}/include|g' build.ninja
-
-                  # Rename conflicting defines in config.h so our CFLAGS
-                  # -DSYSTEMD_BINARY_PATH etc. take effect without warnings.
-                  sed -i \
-                    -e 's/SYSTEMD_BINARY_PATH/_SYSTEMD_BINARY_PATH_MESON/' \
-                    -e 's/SYSTEMD_CGROUP_AGENTS_PATH/_SYSTEMD_CGROUP_AGENTS_PATH_MESON/' \
-                    config.h
+          AOS_UKIFY_PYTHON_PATH=${ukifyPythonPath}
+          AOS_VERSION=${version}
+          AOS_UTIL_LINUX=${util-linux}
+          AOS_KMOD=${kmod}
+          AOS_LINUX_HEADERS=${linux-headers}
+          . ${./_systemd/configure.sh}
         '';
       }
       {
@@ -538,144 +322,24 @@ in
       }
       {
         name = "install";
-        # DESTDIR=/ satisfies systemd's "test -n $DESTDIR" guard that skips
-        # live-system mutations during packaging.  With --prefix=$out, all
-        # install paths are already absolute Nix store paths, so DESTDIR=/
-        # is effectively a no-op for prefix-relative targets.
         script = ''
-          DESTDIR=/ ninja install
-
-          # This target realizes the provider-neutral boot-integrity-failure
-          # milestone for the selected systemd boot platform.
-          cp ${./aos-boot-integrity-failure.target} \
-            "$out/lib/systemd/system/aos-boot-integrity-failure.target"
-
-          # Source generators must run with native Python during the cross
-          # build. Retarget installed scripts to the AArch64 interpreter.
-          nativePythonRoot=$(dirname "$(dirname "$(command -v python3)")")
-          nativePythonRefs=$(mktemp)
-          if grep -IrlZ -F "$nativePythonRoot" "$out" > "$nativePythonRefs" 2>/dev/null; then
-            xargs -0 -r sed -i "s|$nativePythonRoot|${python3}|g" < "$nativePythonRefs"
-          else
-            grepStatus=$?
-            # No references is expected when upstream installed scripts
-            # already use the target interpreter. Preserve real grep errors.
-            [ "$grepStatus" -eq 1 ] || exit "$grepStatus"
-          fi
-          rm -f "$nativePythonRefs"
-
-          # Upstream leaves several installed helpers on host-global
-          # interpreters, which do not exist on AOS. Keep the explicit list in
-          # sync with the installed systemd and kernel-install entry points.
-          for script in \
-            "$out/lib/kernel/install.d/50-depmod.install" \
-            "$out/lib/kernel/install.d/90-loaderentry.install" \
-            "$out/lib/kernel/install.d/90-uki-copy.install" \
-            "$out/lib/systemd/systemd-update-helper"; do
-            sed -i "1c #!${bash}/bin/bash" "$script"
-          done
-          sed -i "1c #!${python3}/bin/python3" \
-            "$out/lib/kernel/install.d/60-ukify.install"
-
-          mkdir -p "$out/libexec"
-          sed 's|@bash@|${bash}|g' \
-            ${./aos-systemd-verity-root-setup.sh.in} \
-            > "$out/libexec/aos-systemd-verity-root-setup"
-          chmod 0555 "$out/libexec/aos-systemd-verity-root-setup"
-
-          sed \
-            -e 's|@bash@|${bash}|g' \
-            -e "s|@systemd_creds@|$out/bin/systemd-creds|g" \
-            ${./aos-systemd-boot-credential-seal.sh.in} \
-            > "$out/libexec/aos-boot-credential-seal"
-          chmod 0555 "$out/libexec/aos-boot-credential-seal"
+          AOS_BOOT_INTEGRITY_TARGET=${./aos-boot-integrity-failure.target} \
+          AOS_PYTHON3=${python3} \
+          AOS_BASH=${bash} \
+          AOS_VERITY_ROOT_SETUP_IN=${./aos-systemd-verity-root-setup.sh.in} \
+          AOS_BOOT_CREDENTIAL_SEAL_IN=${./aos-systemd-boot-credential-seal.sh.in} \
+          "$CONFIG_SHELL" ${./_systemd/install.sh}
         '';
       }
       {
         name = "wrap-runtime-tools";
-        # systemd's LUKS2 token plugins (libcryptsetup-token-*.so) are loaded
-        # via dlopen from $out/lib/cryptsetup/. DT_RPATH on the binary does not
-        # propagate to libraries loaded via dlopen, so
-        # systemd-cryptsetup and systemd-cryptenroll need LD_LIBRARY_PATH
-        # extended at runtime to find them. nixpkgs handles this with
-        # wrapProgram (makeWrapper); AOS has no wrapProgram, so we inline
-        # the equivalent shell wrapper.
-        #
-        # Note on escapes: the heredoc body must contain the literal text
-        # `${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}` so the fallback is
-        # evaluated at wrapper RUNTIME, not at cat time. Both $ signs are
-        # escaped with \ so the unquoted heredoc doesn't expand them at
-        # cat time. (stdenv/setup.sh:47 sets LD_LIBRARY_PATH during the
-        # build from buildInputs, so an unescaped ${LD_LIBRARY_PATH:+...}
-        # would fire at cat time and produce a trailing-colon path — a
-        # classic ld.so CWD-search bug.)
         script = ''
-          # Meson does not preserve the cc-wrapper RPATH on every target.
-          # First resolve direct dependencies and discard unused build paths,
-          # then retain the declared runtime paths for systemd's dlopen calls.
-          # Those libraries are deliberately absent from DT_NEEDED.
-          find "$out" -type f | while read -r executable; do
-            patchelf --print-needed "$executable" >/dev/null 2>&1 || continue
-            patchelf --add-rpath \
-              "$out/lib:$out/lib/systemd:${systemdRuntimeLibraryPath}" \
-              "$executable"
-            patchelf --shrink-rpath "$executable"
-            patchelf --add-rpath \
-              "$out/lib:$out/lib/systemd:${systemdRuntimeLibraryPath}" \
-              "$executable"
-          done
-
-          for f in bin/systemd-cryptsetup bin/systemd-cryptenroll; do
-            if [ -x "$out/$f" ]; then
-              wrapped="$out/$f"
-              mv "$wrapped" "$wrapped.unwrapped"
-              cat > "$wrapped" << EOF
-          #!${bash}/bin/bash
-          export LD_LIBRARY_PATH="$out/lib/cryptsetup\''${LD_LIBRARY_PATH:+:\$LD_LIBRARY_PATH}"
-          exec "$wrapped.unwrapped" "\$@"
-          EOF
-              chmod +x "$wrapped"
-            fi
-          done
-
-          # ukify: pefile must be importable when the wrapped shebang
-          # runs. systemd's meson install lays the script down with a
-          # plain python3 shebang — we relocate it into the `tools`
-          # output (so the python3 / pefile / pyelftools refs don't
-          # land in PID-1 systemd's closure) and emit a bash wrapper
-          # that exports PYTHONPATH pointing at python3-pefile's
-          # site-packages before invoking python3 on the original
-          # script.
-          if [ -x "$out/bin/ukify" ]; then
-            mkdir -p "$tools/bin"
-            mv "$out/bin/ukify" "$tools/bin/.ukify-unwrapped"
-            sed -i "1c #!${python3}/bin/python3" \
-              "$tools/bin/.ukify-unwrapped"
-            cat > "$tools/bin/ukify" << EOF
-          #!${bash}/bin/bash
-          export PATH="${binutils}/bin:\$PATH"
-          export PYTHONPATH="${ukifyPythonPath}\''${PYTHONPATH:+:\$PYTHONPATH}"
-          exec "${python3}/bin/python3" "$tools/bin/.ukify-unwrapped" "\$@"
-          EOF
-            chmod +x "$tools/bin/ukify"
-          fi
-
-          mkdir -p "$tools/lib/kernel"
-          mv "$out/bin/kernel-install" "$tools/bin/kernel-install"
-          mv "$out/lib/kernel/install.d" "$tools/lib/kernel/install.d"
-
-          # The Python plugin imports ukify as a module, so point it at the
-          # unwrapped source instead of the public shell launcher. Both tools
-          # receive the same pefile and pyelftools module search path.
-          ukify_hook="$tools/lib/kernel/install.d/60-ukify.install"
-          mv "$ukify_hook" "$ukify_hook.unwrapped"
-          cat > "$ukify_hook" << EOF
-          #!${bash}/bin/bash
-          export PYTHONPATH="${ukifyPythonPath}\''${PYTHONPATH:+:\$PYTHONPATH}"
-          export KERNEL_INSTALL_UKIFY="\''${KERNEL_INSTALL_UKIFY:-$tools/bin/.ukify-unwrapped}"
-          exec "${python3}/bin/python3" "$ukify_hook.unwrapped" "\$@"
-          EOF
-          chmod +x "$ukify_hook"
+          AOS_SYSTEMD_RUNTIME_LIBRARY_PATH=${systemdRuntimeLibraryPath} \
+          AOS_BASH=${bash} \
+          AOS_BINUTILS=${binutils} \
+          AOS_UKIFY_PYTHON_PATH=${ukifyPythonPath} \
+          AOS_PYTHON3=${python3} \
+          "$CONFIG_SHELL" ${./_systemd/wrap-runtime-tools.sh}
         '';
       }
       {
@@ -798,74 +462,15 @@ in
       {
         name = "verify-runtime-configuration-paths";
         script = ''
-          # PID 1 must retain dlopen libraries without inheriting the tools
-          # used by separate assembly and native-handler executables.
-          pid1_rpath=$(patchelf --print-rpath "$out/lib/systemd/systemd")
-          case ":$pid1_rpath:" in
-            *":${cryptsetup}/lib:"*) ;;
-            *) echo "systemd PID 1 is missing its cryptsetup library path" >&2; exit 1 ;;
-          esac
-          for tool in ${lib.concatStringsSep " " (map toString [python3 cpio dosfstools erofs-utils fakeroot mtools aos-recovery pe-tools])}; do
-            case ":$pid1_rpath:" in
-              *":$tool/lib:"*)
-                echo "systemd PID 1 retains an unrelated tool library path: $tool" >&2
-                exit 1
-                ;;
-            esac
-          done
-
-          for executable in aos-systemd-credential-encrypt aos-systemd-boot-platform aos-systemd-boot-measurements aos-systemd-image-stage; do
-            test -x "$handlers/bin/$executable"
-            test ! -e "$out/bin/$executable"
-            test ! -L "$out/bin/$executable"
-          done
-          grep -F -- '--nix-store "${nix}/bin/nix-store"' \
-            "$handlers/bin/aos-systemd-image-stage" >/dev/null
-
-          # Administrator state belongs to the live /etc overlay. Compiling
-          # the output path into systemd would let runtime tools mutate the
-          # package through the writable /nix overlay.
-          grep -F '/etc/profile.d/70-systemd-shell-extra.sh' \
-            "$out/lib/tmpfiles.d/20-systemd-shell-extra.conf" >/dev/null
-          grep -F '/etc/profile.d/80-systemd-osc-context.sh' \
-            "$out/lib/tmpfiles.d/20-systemd-osc-context.conf" >/dev/null
-          if grep -F "$out/etc/profile.d" \
-            "$out/lib/tmpfiles.d/20-systemd-shell-extra.conf" \
-            "$out/lib/tmpfiles.d/20-systemd-osc-context.conf" >/dev/null; then
-            echo "systemd tmpfiles targets its immutable output" >&2
-            exit 1
-          fi
-
-          test ! -e "$out/etc"
-
-          ${
+          AOS_CRYPTSETUP=${cryptsetup} \
+          AOS_FORBIDDEN_TOOLS="${lib.concatStringsSep " " (map toString [python3 cpio dosfstools erofs-utils fakeroot mtools aos-recovery pe-tools])}" \
+          AOS_NIX=${nix} \
+          AOS_IS_CROSS=${
             if stdenv.isCross
-            then ''
-              echo "skipping target systemd path execution while cross-compiling"
-            ''
-            else ''
-              # Reaching request parsing proves every pinned staging tool
-              # exists and resolves inside its retained package output.
-              if printf '%s' '{}' | "$handlers/bin/aos-systemd-image-stage" \
-                > stage-probe.out 2> stage-probe.err; then
-                echo "image staging accepted an incomplete request" >&2
-                exit 1
-              fi
-              test ! -s stage-probe.out
-              grep -F 'missing field `schema`' stage-probe.err >/dev/null
-
-              test "$($out/bin/systemd-path system-configuration)" = /etc
-
-              unitPaths="$($out/bin/systemd-analyze unit-paths)"
-              printf '%s\n' "$unitPaths" \
-                | grep -Fx /etc/systemd/system >/dev/null
-              if printf '%s\n' "$unitPaths" \
-                | grep -Fx "$out/etc/systemd/system" >/dev/null; then
-                echo "systemd runtime unit lookup includes its immutable output" >&2
-                exit 1
-              fi
-            ''
-          }
+            then "1"
+            else "0"
+          } \
+          "$CONFIG_SHELL" ${./_systemd/verify-runtime-paths.sh}
         '';
       }
     ];

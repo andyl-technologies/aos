@@ -1,14 +1,13 @@
 ##! attr — userspace library and tools for POSIX extended attributes
 {
   lib,
-  mkDerivation,
+  mkAutotoolsPackage,
   fetchurl,
-  gnumake,
   gettext,
 }: let
   version = "2.6.0";
 in
-  mkDerivation {
+  mkAutotoolsPackage {
     platformSupport = lib.packagePlatform.presets.linuxPublic;
     pname = "attr";
     smokeTest = lib.qualification.cCompileProbe {
@@ -45,40 +44,11 @@ in
       hash = "sha256-bIohSKe4UEO2hJK85DMWsOLiFPxOYox+3geOduIWMws=";
     };
 
-    buildDeps = [gnumake gettext];
+    buildDeps = [gettext];
     runtimeDeps = [];
     propagatedDeps = [];
 
-    phases = [
-      {
-        name = "unpack";
-        script = ''
-          tar xf $src
-          cd attr-${version}
-        '';
-      }
-      {
-        name = "configure";
-        script = ''
-          ./configure \
-            --prefix=$out \
-            --disable-static \
-            --disable-nls
-        '';
-      }
-      {
-        name = "build";
-        script = ''
-          make -j$NIX_BUILD_CORES
-        '';
-      }
-      {
-        name = "install";
-        script = ''
-          make install
-        '';
-      }
-    ];
+    configureFlags = ["--disable-nls"];
 
     meta = {
       description = "Library and tools for manipulating POSIX extended attributes";

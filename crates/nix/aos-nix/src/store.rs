@@ -322,11 +322,7 @@ impl NixCli {
             .map(String::from)
             .collect();
 
-        let deriver = if deriver_str == "unknown-deriver" || deriver_str.is_empty() {
-            None
-        } else {
-            Some(deriver_str)
-        };
+        let deriver = normalize_deriver(Some(deriver_str));
 
         Ok(PathInfo {
             path: store_path.to_string(),
@@ -378,27 +374,7 @@ impl NixCli {
             if !output.status.success() {
                 anyhow::bail!("nix path-info --json failed");
             }
-            // The response is a JSON object keyed by store path.
-            let entries: BTreeMap<String, NixPathInfoJson> =
-                serde_json::from_slice(&output.stdout).context("parsing nix path-info --json")?;
-            for &path in chunk {
-                let entry = entries
-                    .get(path)
-                    .with_context(|| format!("nix path-info returned no entry for {path}"))?;
-                results.push(PathInfo {
-                    path: path.to_string(),
-                    nar_hash: aos_nar::cache::normalize_sha256_nix32(&entry.nar_hash),
-                    nar_size: entry.nar_size,
-                    references: entry.references.clone(),
-                    deriver: entry
-                        .deriver
-                        .clone()
-                        .filter(|d| !d.is_empty() && d != "unknown-deriver"),
-                    // Match the per-path `path_info`: upstream signatures are not
-                    // carried into the re-published narinfo.
-                    signatures: Vec::new(),
-                });
-            }
+            results.extend(parse_path_info_batch_json(&output.stdout, chunk)?);
         }
         Ok(results)
     }
@@ -434,6 +410,35 @@ fn add_cross_system_arg(command: &mut Command, cross_system: Option<&str>) {
     }
 }
 
+/// Filters empty and sentinel `"unknown-deriver"` strings to `None`.
+fn normalize_deriver(value: Option<String>) -> Option<String> {
+    value.filter(|deriver| !deriver.is_empty() && deriver != "unknown-deriver")
+}
+
+/// Parses a `nix path-info --json` response object in the exact requested path order.
+fn parse_path_info_batch_json(bytes: &[u8], requested: &[&str]) -> Result<Vec<PathInfo>> {
+    // The response is a JSON object keyed by store path.
+    let entries: BTreeMap<String, NixPathInfoJson> =
+        serde_json::from_slice(bytes).context("parsing nix path-info --json")?;
+    let mut results = Vec::with_capacity(requested.len());
+    for &path in requested {
+        let entry = entries
+            .get(path)
+            .with_context(|| format!("nix path-info returned no entry for {path}"))?;
+        results.push(PathInfo {
+            path: path.to_string(),
+            nar_hash: aos_nar::cache::normalize_sha256_nix32(&entry.nar_hash),
+            nar_size: entry.nar_size,
+            references: entry.references.clone(),
+            deriver: normalize_deriver(entry.deriver.clone()),
+            // Match the per-path `path_info`: upstream signatures are not
+            // carried into the re-published narinfo.
+            signatures: Vec::new(),
+        });
+    }
+    Ok(results)
+}
+
 /// Runs a single `nix-store -q <flag> <path>` query and returns its
 /// trimmed stdout. Stderr is discarded; failures map to an error.
 fn run_nix_store_query(path: &str, flag: &str) -> Result<String> {
@@ -450,4 +455,109 @@ fn run_nix_store_query(path: &str, flag: &str) -> Result<String> {
         .context("invalid utf-8")?
         .trim()
         .to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn empty_batch_queries_short_circuit_without_spawning_nix() -> Result<()> {
+        let cli = NixCli::new(0);
+        assert!(cli.closure_many(&[])?.is_empty());
+        assert!(cli.path_info_batch(&[])?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn add_cross_system_arg_appends_only_when_present() {
+        let mut without = Command::new("nix-build");
+        add_cross_system_arg(&mut without, None);
+        assert_eq!(without.get_args().count(), 0);
+
+        let mut with_target = Command::new("nix-build");
+        add_cross_system_arg(&mut with_target, Some("aarch64-linux"));
+        let args: Vec<_> = with_target
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(args, vec!["--argstr", "crossSystem", "aarch64-linux"]);
+    }
+
+    #[test]
+    fn normalize_deriver_drops_empty_and_unknown_sentinel() {
+        assert_eq!(normalize_deriver(None), None);
+        assert_eq!(normalize_deriver(Some(String::new())), None);
+        assert_eq!(normalize_deriver(Some("unknown-deriver".to_owned())), None);
+        assert_eq!(
+            normalize_deriver(Some("/nix/store/abc-foo.drv".to_owned())),
+            Some("/nix/store/abc-foo.drv".to_owned())
+        );
+    }
+
+    #[test]
+    fn parse_path_info_batch_json_preserves_order_and_normalizes_fields() -> Result<()> {
+        // SHA-256 of empty bytes in SRI form: sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=
+        let sri_empty = "sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=";
+        let expected_nix32 = aos_nar::cache::normalize_sha256_nix32(sri_empty);
+        assert!(expected_nix32.starts_with("sha256:"));
+
+        let payload = serde_json::json!({
+            "/nix/store/aaa-first": {
+                "narHash": sri_empty,
+                "narSize": 128,
+                "references": ["/nix/store/bbb-second"],
+                "deriver": "/nix/store/aaa-first.drv",
+                "signatures": ["upstream:ignored"]
+            },
+            "/nix/store/bbb-second": {
+                "narHash": sri_empty,
+                "narSize": 64,
+                "references": [],
+                "deriver": "unknown-deriver"
+            },
+            "/nix/store/ccc-third": {
+                "narHash": sri_empty,
+                "narSize": 32,
+                "deriver": ""
+            }
+        });
+        let bytes = serde_json::to_vec(&payload)?;
+
+        // Request in reverse order to prove input order is preserved over map key order.
+        let requested = [
+            "/nix/store/ccc-third",
+            "/nix/store/bbb-second",
+            "/nix/store/aaa-first",
+        ];
+        let infos = parse_path_info_batch_json(&bytes, &requested)?;
+        assert_eq!(infos.len(), 3);
+
+        assert_eq!(infos[0].path, "/nix/store/ccc-third");
+        assert_eq!(infos[0].nar_size, 32);
+        assert_eq!(infos[0].deriver, None);
+        assert!(infos[0].references.is_empty());
+
+        assert_eq!(infos[1].path, "/nix/store/bbb-second");
+        assert_eq!(infos[1].nar_hash, expected_nix32);
+        assert_eq!(infos[1].deriver, None);
+
+        assert_eq!(infos[2].path, "/nix/store/aaa-first");
+        assert_eq!(infos[2].nar_size, 128);
+        assert_eq!(infos[2].references, vec!["/nix/store/bbb-second"]);
+        assert_eq!(
+            infos[2].deriver.as_deref(),
+            Some("/nix/store/aaa-first.drv")
+        );
+        assert!(infos[2].signatures.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn parse_path_info_batch_json_rejects_missing_path_and_invalid_json() {
+        assert!(parse_path_info_batch_json(b"{not-json", &["/nix/store/a"]).is_err());
+        let err = parse_path_info_batch_json(b"{}", &["/nix/store/missing"])
+            .expect_err("missing entry must error");
+        assert!(err.to_string().contains("/nix/store/missing"));
+    }
 }

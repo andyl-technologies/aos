@@ -919,9 +919,9 @@ impl NativeDirectUploadAuthority {
     }
 
     fn latest_now(&self) -> Result<u64> {
-        Ok(current_time()?
+        current_time()?
             .checked_add(self.clock_uncertainty_seconds)
-            .context("direct qualified clock overflow")?)
+            .context("direct qualified clock overflow")
     }
 
     async fn cache_baseline_activation(

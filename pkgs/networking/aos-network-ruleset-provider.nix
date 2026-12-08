@@ -17,36 +17,21 @@ in
       "nftables.env" = "AOS_NFT_EXECUTABLE=${nftables}/sbin/nft";
     };
 
-    smokeTest = lib.qualification.commandProbe {
+    smokeTest = lib.qualification.singleCommandProbe {
       primary = {
         input = "The local native handler version command.";
         operation = "Print the packaged version without accessing the host firewall.";
         expected = "The executable reports its package version.";
-        files = {};
-        artifacts = [];
-        steps = [
-          {
-            argv = ["@out@/bin/aos-network-ruleset-provider" "--version"];
-            exit_code = 0;
-            stdout.exact = "aos-network-ruleset-provider ${version}\n";
-            stderr.exact = "";
-          }
-        ];
+        argv = ["@out@/bin/aos-network-ruleset-provider" "--version"];
+        stdout = "aos-network-ruleset-provider ${version}\n";
+        stderr = "";
       };
       badInput = {
         input = "An unsupported process action without an invocation.";
         operation = "Reject the action before dispatching any host operation.";
         expected = "The handler fails with no standard output.";
-        files = {};
-        artifacts = [];
-        steps = [
-          {
-            argv = ["@out@/bin/aos-network-ruleset-provider" "invalid-action"];
-            exit_code = 1;
-            observes_rejection = true;
-            stdout.exact = "";
-          }
-        ];
+        argv = ["@out@/bin/aos-network-ruleset-provider" "invalid-action"];
+        stdout = "";
       };
     };
 

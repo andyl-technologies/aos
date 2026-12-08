@@ -8,6 +8,7 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use anyhow::{Result, anyhow};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 /// Configuration for the connection pool.
@@ -72,11 +73,10 @@ impl ConnectionPool {
     /// before the per-host permit so that all callers take locks in a
     /// consistent order.
     ///
-    /// # Panics
+    /// # Errors
     ///
-    /// Panics if an internal semaphore has been closed. The pool never
-    /// closes its semaphores, so this cannot happen in normal use.
-    pub async fn acquire(&self, host: &str) -> PoolPermit {
+    /// Returns an error if the global or per-host semaphore has been closed.
+    pub async fn acquire(&self, host: &str) -> Result<PoolPermit> {
         // Get or create the per-host semaphore.
         let host_sem = {
             let mut sems = self
@@ -89,25 +89,23 @@ impl ConnectionPool {
         };
 
         // Acquire both permits (global first to prevent deadlock with
-        // consistent ordering). Pool semaphores are never closed.
-        #[allow(clippy::expect_used)]
+        // consistent ordering).
         let global_permit = self
             .global_semaphore
             .clone()
             .acquire_owned()
             .await
-            .expect("global semaphore closed");
+            .map_err(|_| anyhow!("global connection pool semaphore closed"))?;
 
-        #[allow(clippy::expect_used)]
         let host_permit = host_sem
             .acquire_owned()
             .await
-            .expect("host semaphore closed");
+            .map_err(|_| anyhow!("per-host connection pool semaphore closed"))?;
 
-        PoolPermit {
+        Ok(PoolPermit {
             _host_permit: host_permit,
             _global_permit: global_permit,
-        }
+        })
     }
 
     /// Get the pool configuration.
@@ -140,7 +138,7 @@ mod tests {
         assert_eq!(pool.global_semaphore.available_permits(), max_total);
 
         {
-            let _permit = pool.acquire("example.com").await;
+            let _permit = pool.acquire("example.com").await.expect("acquire permit");
             assert_eq!(pool.global_semaphore.available_permits(), max_total - 1);
         }
 
@@ -156,12 +154,12 @@ mod tests {
         };
         let pool = Arc::new(ConnectionPool::new(config));
 
-        let _p1 = pool.acquire("a.com").await;
-        let _p2 = pool.acquire("a.com").await;
+        let _p1 = pool.acquire("a.com").await.expect("acquire a1");
+        let _p2 = pool.acquire("a.com").await.expect("acquire a2");
 
         // Third acquire for same host would block. Instead, verify
         // we can acquire for a different host.
-        let _p3 = pool.acquire("b.com").await;
+        let _p3 = pool.acquire("b.com").await.expect("acquire b1");
 
         assert_eq!(pool.global_semaphore.available_permits(), 7);
     }
@@ -171,11 +169,24 @@ mod tests {
         let pool = ConnectionPool::new(PoolConfig::default());
         let max_total = pool.config().max_total_connections;
 
-        let _p1 = pool.acquire("host1.com").await;
-        let _p2 = pool.acquire("host2.com").await;
-        let _p3 = pool.acquire("host3.com").await;
+        let _p1 = pool.acquire("host1.com").await.expect("acquire host1");
+        let _p2 = pool.acquire("host2.com").await.expect("acquire host2");
+        let _p3 = pool.acquire("host3.com").await.expect("acquire host3");
 
         assert_eq!(pool.global_semaphore.available_permits(), max_total - 3);
+    }
+
+    #[tokio::test]
+    async fn test_closed_semaphore_returns_error() {
+        let pool = ConnectionPool::new(PoolConfig::default());
+        pool.global_semaphore.close();
+
+        let err = pool
+            .acquire("example.com")
+            .await
+            .err()
+            .expect("closed semaphore must return error");
+        assert!(err.to_string().contains("semaphore closed"));
     }
 
     #[test]

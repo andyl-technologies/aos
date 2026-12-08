@@ -19,7 +19,7 @@ use crate::input::{VerifiedInput, digest_regular_file, verified_tool};
 use crate::pcr::{
     PcrSections, SignedPcrPolicyV1, UkiMeasurementV1, sign_pcr_policy, sign_uki_measurement,
 };
-use crate::recovery::finalize_recovery;
+use crate::recovery::{RecoveryFinalizeSpec, finalize_recovery};
 use crate::request::{ImageRequestAuthorizer, ImageSigningIntent, verify_intent};
 use crate::signer::ImageSigner;
 use crate::tools::PinnedTool;
@@ -174,28 +174,34 @@ pub async fn build_signed_efi_artifacts(
     )?;
 
     let uki_budget = mebibytes(assembly.budgets.uki_mib)?;
-    let (uki_a, pcr_a, measurement_a, operations_a) = build_normal_uki(
-        "uki-a",
+    let ctx = UkiBuildContext {
         assembly,
-        &kernel,
-        &stub,
-        &prepared.initrd,
-        &os_release,
-        &cmdline_a,
-        &sbat,
-        &expected_sbat,
-        &pcr_public_key,
-        &secure_boot_certificate,
-        &output,
-        &scratch,
-        &ukify,
-        &objcopy,
-        &measure,
-        &openssl,
-        &sbverify,
+        kernel: &kernel,
+        stub: &stub,
+        sbat: &sbat,
+        expected_sbat: &expected_sbat,
+        pcr_public_key: &pcr_public_key,
+        certificate: &secure_boot_certificate,
+        output: &output,
+        scratch: &scratch,
+        ukify: &ukify,
+        objcopy: &objcopy,
+        measure: &measure,
+        openssl: &openssl,
+        sbverify: &sbverify,
         signer,
         authorizer,
-        uki_budget,
+        maximum_bytes: uki_budget,
+    };
+
+    let (uki_a, pcr_a, measurement_a, operations_a) = build_normal_uki(
+        &ctx,
+        &UkiSlotInputs {
+            name: "uki-a",
+            initrd: &prepared.initrd,
+            os_release: &os_release,
+            cmdline: &cmdline_a,
+        },
     )
     .await?;
     verify_uki_sections(
@@ -214,27 +220,13 @@ pub async fn build_signed_efi_artifacts(
     )
     .await?;
     let (uki_b, pcr_b, measurement_b, operations_b) = build_normal_uki(
-        "uki-b",
-        assembly,
-        &kernel,
-        &stub,
-        &prepared.initrd,
-        &os_release,
-        &cmdline_b,
-        &sbat,
-        &expected_sbat,
-        &pcr_public_key,
-        &secure_boot_certificate,
-        &output,
-        &scratch,
-        &ukify,
-        &objcopy,
-        &measure,
-        &openssl,
-        &sbverify,
-        signer,
-        authorizer,
-        uki_budget,
+        &ctx,
+        &UkiSlotInputs {
+            name: "uki-b",
+            initrd: &prepared.initrd,
+            os_release: &os_release,
+            cmdline: &cmdline_b,
+        },
     )
     .await?;
     verify_uki_sections(
@@ -253,36 +245,29 @@ pub async fn build_signed_efi_artifacts(
     )
     .await?;
     let recovery = finalize_recovery(
-        assembly,
-        &uki_a,
-        &uki_b,
-        &prepared.verity.root_hash,
-        &prepared.recovery_initrd_a,
-        &prepared.recovery_initrd_b,
-        &secure_boot_certificate,
-        work,
-        signer,
-        authorizer,
+        &RecoveryFinalizeSpec {
+            assembly,
+            normal_uki_a: &uki_a,
+            normal_uki_b: &uki_b,
+            root_hash: &prepared.verity.root_hash,
+            recovery_initrd_a: &prepared.recovery_initrd_a,
+            recovery_initrd_b: &prepared.recovery_initrd_b,
+            secure_boot_certificate: &secure_boot_certificate,
+            work,
+            signer,
+            authorizer,
+        },
         &mut resolve_owner_nar_hash,
     )
     .await?;
     let (recovery_uki_a, recovery_operation_a) = build_recovery_uki(
-        "recovery-uki-a",
-        assembly,
-        &kernel,
-        &stub,
-        &recovery.initrd_a,
-        &recovery_os_release_a,
-        &recovery_cmdline,
-        &sbat,
-        &secure_boot_certificate,
-        &output,
-        &scratch,
-        &ukify,
-        &sbverify,
-        signer,
-        authorizer,
-        uki_budget,
+        &ctx,
+        &UkiSlotInputs {
+            name: "recovery-uki-a",
+            initrd: &recovery.initrd_a,
+            os_release: &recovery_os_release_a,
+            cmdline: &recovery_cmdline,
+        },
     )
     .await?;
     verify_uki_sections(
@@ -313,22 +298,13 @@ pub async fn build_signed_efi_artifacts(
     )
     .await?;
     let (recovery_uki_b, recovery_operation_b) = build_recovery_uki(
-        "recovery-uki-b",
-        assembly,
-        &kernel,
-        &stub,
-        &recovery.initrd_b,
-        &recovery_os_release_b,
-        &recovery_cmdline,
-        &sbat,
-        &secure_boot_certificate,
-        &output,
-        &scratch,
-        &ukify,
-        &sbverify,
-        signer,
-        authorizer,
-        uki_budget,
+        &ctx,
+        &UkiSlotInputs {
+            name: "recovery-uki-b",
+            initrd: &recovery.initrd_b,
+            os_release: &recovery_os_release_b,
+            cmdline: &recovery_cmdline,
+        },
     )
     .await?;
     verify_uki_sections(
@@ -360,16 +336,13 @@ pub async fn build_signed_efi_artifacts(
     .await?;
     let bootloader = output.join("systemd-boot.efi");
     let bootloader_operation = sign_pe(
-        assembly,
-        "bootloader",
-        1,
-        &unsigned_bootloader,
-        &bootloader,
-        &secure_boot_certificate,
-        &sbverify,
-        signer,
-        authorizer,
-        uki_budget,
+        &ctx,
+        &PeSignSpec {
+            artifact_kind: "bootloader",
+            sbat_generation: 1,
+            unsigned: &unsigned_bootloader,
+            signed: &bootloader,
+        },
     )
     .await?;
 
@@ -396,36 +369,67 @@ pub async fn build_signed_efi_artifacts(
     })
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn build_normal_uki(
-    name: &str,
-    assembly: &UnsignedImageAssemblyV1,
-    kernel: &Path,
-    stub: &Path,
-    initrd: &Path,
-    os_release: &Path,
-    cmdline: &Path,
-    sbat: &Path,
-    expected_sbat: &PathBuf,
-    pcr_public_key: &Path,
-    certificate: &Path,
-    output: &Path,
-    scratch: &Path,
-    ukify: &PinnedTool,
-    objcopy: &PinnedTool,
-    measure: &PinnedTool,
-    openssl: &PinnedTool,
-    sbverify: &PinnedTool,
-    signer: &dyn ImageSigner,
-    authorizer: &dyn ImageRequestAuthorizer,
+/// Shared assembly metadata, verified tools, and signing hooks for EFI artifact construction.
+struct UkiBuildContext<'a> {
+    assembly: &'a UnsignedImageAssemblyV1,
+    kernel: &'a Path,
+    stub: &'a Path,
+    sbat: &'a Path,
+    expected_sbat: &'a PathBuf,
+    pcr_public_key: &'a Path,
+    certificate: &'a Path,
+    output: &'a Path,
+    scratch: &'a Path,
+    ukify: &'a PinnedTool,
+    objcopy: &'a PinnedTool,
+    measure: &'a PinnedTool,
+    openssl: &'a PinnedTool,
+    sbverify: &'a PinnedTool,
+    signer: &'a dyn ImageSigner,
+    authorizer: &'a dyn ImageRequestAuthorizer,
     maximum_bytes: u64,
+}
+
+/// Slot-specific inputs differentiating normal and recovery UKI builds.
+struct UkiSlotInputs<'a> {
+    name: &'a str,
+    initrd: &'a Path,
+    os_release: &'a Path,
+    cmdline: &'a Path,
+}
+
+/// Section and output parameters for a single `ukify build` invocation.
+struct UkiBuildSpec<'a> {
+    stub: &'a Path,
+    kernel: &'a Path,
+    initrd: &'a Path,
+    os_release: &'a Path,
+    cmdline: &'a Path,
+    sbat: &'a Path,
+    pcr_public_key: Option<&'a Path>,
+    pcr_signature: Option<&'a Path>,
+    output: &'a Path,
+    maximum_bytes: u64,
+}
+
+/// Parameters for Authenticode-signing one EFI PE binary.
+struct PeSignSpec<'a> {
+    artifact_kind: &'a str,
+    sbat_generation: u64,
+    unsigned: &'a Path,
+    signed: &'a Path,
+}
+
+async fn build_normal_uki(
+    ctx: &UkiBuildContext<'_>,
+    slot: &UkiSlotInputs<'_>,
 ) -> Result<(
     PathBuf,
     SignedPcrPolicyV1,
     UkiMeasurementV1,
     Vec<SignatureResponse>,
 )> {
-    let operation = scratch.join(name);
+    let operation = ctx.scratch.join(slot.name);
     fs::create_dir(&operation)?;
 
     // ukify detects the kernel release and adds .uname even without an explicit
@@ -433,90 +437,91 @@ async fn build_normal_uki(
     // otherwise the signed policy cannot match the UKI's live PCR 11.
     let measurement_input = operation.join("measurement-input.efi");
     build_uki(
-        ukify,
-        stub,
-        kernel,
-        initrd,
-        os_release,
-        cmdline,
-        sbat,
-        Some(pcr_public_key),
-        None,
-        &measurement_input,
-        maximum_bytes,
+        ctx.ukify,
+        &UkiBuildSpec {
+            stub: ctx.stub,
+            kernel: ctx.kernel,
+            initrd: slot.initrd,
+            os_release: slot.os_release,
+            cmdline: slot.cmdline,
+            sbat: ctx.sbat,
+            pcr_public_key: Some(ctx.pcr_public_key),
+            pcr_signature: None,
+            output: &measurement_input,
+            maximum_bytes: ctx.maximum_bytes,
+        },
     )
     .await?;
     let uname = operation.join("uname");
-    extract_section(objcopy, &measurement_input, "uname", &uname).await?;
+    extract_section(ctx.objcopy, &measurement_input, "uname", &uname).await?;
     let uname = (uname.metadata()?.len() != 0).then_some(uname);
 
     let pcr = sign_pcr_policy(
-        assembly,
+        ctx.assembly,
         &PcrSections {
-            linux: kernel,
-            osrel: os_release,
-            cmdline,
-            initrd,
-            sbat: expected_sbat,
-            pcrpkey: pcr_public_key,
+            linux: ctx.kernel,
+            osrel: slot.os_release,
+            cmdline: slot.cmdline,
+            initrd: slot.initrd,
+            sbat: ctx.expected_sbat,
+            pcrpkey: ctx.pcr_public_key,
             uname: uname.as_deref(),
         },
         &operation.join("pcr"),
-        measure,
-        openssl,
-        signer,
-        authorizer,
+        ctx.measure,
+        ctx.openssl,
+        ctx.signer,
+        ctx.authorizer,
     )
     .await?;
     let unsigned = operation.join("unsigned.efi");
     build_uki(
-        ukify,
-        stub,
-        kernel,
-        initrd,
-        os_release,
-        cmdline,
-        sbat,
-        Some(pcr_public_key),
-        Some(&pcr.signed_policy),
-        &unsigned,
-        maximum_bytes,
+        ctx.ukify,
+        &UkiBuildSpec {
+            stub: ctx.stub,
+            kernel: ctx.kernel,
+            initrd: slot.initrd,
+            os_release: slot.os_release,
+            cmdline: slot.cmdline,
+            sbat: ctx.sbat,
+            pcr_public_key: Some(ctx.pcr_public_key),
+            pcr_signature: Some(&pcr.signed_policy),
+            output: &unsigned,
+            maximum_bytes: ctx.maximum_bytes,
+        },
     )
     .await?;
-    let mut expected_sections = vec![("sbat", expected_sbat), ("pcrsig", &pcr.signed_policy)];
+    let mut expected_sections = vec![("sbat", ctx.expected_sbat), ("pcrsig", &pcr.signed_policy)];
     if let Some(uname) = uname.as_ref() {
         expected_sections.push(("uname", uname));
     }
     verify_uki_sections(
-        objcopy,
+        ctx.objcopy,
         &unsigned,
         &expected_sections,
         &operation.join("verify-unsigned"),
     )
     .await?;
-    let finalized = output.join(format!("{name}.efi"));
+    let finalized = ctx.output.join(format!("{}.efi", slot.name));
     let authenticode = sign_pe(
-        assembly,
-        "uki",
-        assembly.sbat_generation,
-        &unsigned,
-        &finalized,
-        certificate,
-        sbverify,
-        signer,
-        authorizer,
-        maximum_bytes,
+        ctx,
+        &PeSignSpec {
+            artifact_kind: "uki",
+            sbat_generation: ctx.assembly.sbat_generation,
+            unsigned: &unsigned,
+            signed: &finalized,
+        },
     )
     .await?;
     let measurement = sign_uki_measurement(
-        assembly,
+        ctx.assembly,
         &finalized,
         pcr.expected_ready_pcr11,
-        pcr_public_key,
+        ctx.pcr_public_key,
         &operation,
-        openssl,
-        signer,
-        authorizer,
+        ctx.openssl,
+        ctx.signer,
+        ctx.authorizer,
     )
     .await?;
     let operations = vec![
@@ -527,140 +532,101 @@ async fn build_normal_uki(
     Ok((finalized, pcr, measurement, operations))
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn build_recovery_uki(
-    name: &str,
-    assembly: &UnsignedImageAssemblyV1,
-    kernel: &Path,
-    stub: &Path,
-    initrd: &Path,
-    os_release: &Path,
-    cmdline: &Path,
-    sbat: &Path,
-    certificate: &Path,
-    output: &Path,
-    scratch: &Path,
-    ukify: &PinnedTool,
-    sbverify: &PinnedTool,
-    signer: &dyn ImageSigner,
-    authorizer: &dyn ImageRequestAuthorizer,
-    maximum_bytes: u64,
+    ctx: &UkiBuildContext<'_>,
+    slot: &UkiSlotInputs<'_>,
 ) -> Result<(PathBuf, SignatureResponse)> {
-    let operation = scratch.join(name);
+    let operation = ctx.scratch.join(slot.name);
     fs::create_dir(&operation)?;
     let unsigned = operation.join("unsigned.efi");
     build_uki(
-        ukify,
-        stub,
-        kernel,
-        initrd,
-        os_release,
-        cmdline,
-        sbat,
-        None,
-        None,
-        &unsigned,
-        maximum_bytes,
+        ctx.ukify,
+        &UkiBuildSpec {
+            stub: ctx.stub,
+            kernel: ctx.kernel,
+            initrd: slot.initrd,
+            os_release: slot.os_release,
+            cmdline: slot.cmdline,
+            sbat: ctx.sbat,
+            pcr_public_key: None,
+            pcr_signature: None,
+            output: &unsigned,
+            maximum_bytes: ctx.maximum_bytes,
+        },
     )
     .await?;
-    let finalized = output.join(format!("{name}.efi"));
+    let finalized = ctx.output.join(format!("{}.efi", slot.name));
     let response = sign_pe(
-        assembly,
-        "recovery-uki",
-        assembly.sbat_generation,
-        &unsigned,
-        &finalized,
-        certificate,
-        sbverify,
-        signer,
-        authorizer,
-        maximum_bytes,
+        ctx,
+        &PeSignSpec {
+            artifact_kind: "recovery-uki",
+            sbat_generation: ctx.assembly.sbat_generation,
+            unsigned: &unsigned,
+            signed: &finalized,
+        },
     )
     .await?;
     Ok((finalized, response))
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn build_uki(
-    ukify: &PinnedTool,
-    stub: &Path,
-    kernel: &Path,
-    initrd: &Path,
-    os_release: &Path,
-    cmdline: &Path,
-    sbat: &Path,
-    pcr_public_key: Option<&Path>,
-    pcr_signature: Option<&Path>,
-    output: &Path,
-    maximum_bytes: u64,
-) -> Result<()> {
+async fn build_uki(ukify: &PinnedTool, spec: &UkiBuildSpec<'_>) -> Result<()> {
     let mut command = vec![
         OsString::from("build"),
-        option_path("--stub=", stub),
-        option_path("--linux=", kernel),
-        option_path("--initrd=", initrd),
-        option_path("--cmdline=@", cmdline),
-        option_path("--os-release=@", os_release),
-        option_path("--sbat=@", sbat),
+        option_path("--stub=", spec.stub),
+        option_path("--linux=", spec.kernel),
+        option_path("--initrd=", spec.initrd),
+        option_path("--cmdline=@", spec.cmdline),
+        option_path("--os-release=@", spec.os_release),
+        option_path("--sbat=@", spec.sbat),
     ];
-    if let Some(public_key) = pcr_public_key {
+    if let Some(public_key) = spec.pcr_public_key {
         command.push(option_path("--pcrpkey=", public_key));
     }
-    if let Some(signature) = pcr_signature {
+    if let Some(signature) = spec.pcr_signature {
         // ukify's join command only updates a .pcrsig section that already exists.
         command.push(option_path("--section=.pcrsig:@", signature));
     }
-    command.push(option_path("--output=", output));
+    command.push(option_path("--output=", spec.output));
     let _ = ukify.run(command, MAX_TOOL_STDOUT_BYTES).await?;
-    require_bounded_file(output, maximum_bytes)?;
+    require_bounded_file(spec.output, spec.maximum_bytes)?;
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn sign_pe(
-    assembly: &UnsignedImageAssemblyV1,
-    artifact_kind: &str,
-    sbat_generation: u64,
-    unsigned: &Path,
-    signed: &Path,
-    certificate: &Path,
-    sbverify: &PinnedTool,
-    signer: &dyn ImageSigner,
-    authorizer: &dyn ImageRequestAuthorizer,
-    maximum_bytes: u64,
-) -> Result<SignatureResponse> {
-    let (_, payload_digest) = digest_regular_file(unsigned)?;
+async fn sign_pe(ctx: &UkiBuildContext<'_>, spec: &PeSignSpec<'_>) -> Result<SignatureResponse> {
+    let (_, payload_digest) = digest_regular_file(spec.unsigned)?;
     let intent = ImageSigningIntent {
-        assembly_policy_id: &assembly.signer_roles.secure_boot,
+        assembly_policy_id: &ctx.assembly.signer_roles.secure_boot,
         role: SignerRole::SecureBootDb,
         algorithm: SignatureAlgorithm::Authenticode,
         operation: SigningOperation::SignPe,
         context: SigningContext::Pe {
-            platform: assembly.platform,
-            system_variant: assembly.system_variant.clone(),
-            pe_machine: pe_machine(assembly.platform)?.to_owned(),
-            sbat_generation,
-            artifact_kind: artifact_kind.to_owned(),
+            platform: ctx.assembly.platform,
+            system_variant: ctx.assembly.system_variant.clone(),
+            pe_machine: pe_machine(ctx.assembly.platform)?.to_owned(),
+            sbat_generation: spec.sbat_generation,
+            artifact_kind: spec.artifact_kind.to_owned(),
         },
         payload_digest,
     };
-    let request = authorizer.authorize(&intent)?;
+    let request = ctx.authorizer.authorize(&intent)?;
     verify_intent(&request, &intent)?;
-    let response = signer
-        .transform(&request, unsigned, signed, maximum_bytes)
+    let response = ctx
+        .signer
+        .transform(&request, spec.unsigned, spec.signed, ctx.maximum_bytes)
         .await?;
     verify_response_binding(&request, &response)?;
-    let (_, output_digest) = digest_regular_file(signed)?;
-    let (_, certificate_digest) = digest_regular_file(certificate)?;
+    let (_, output_digest) = digest_regular_file(spec.signed)?;
+    let (_, certificate_digest) = digest_regular_file(ctx.certificate)?;
     if response.output_digest != Some(output_digest)
         || response.verification_material_digest != certificate_digest
     {
         bail!("Authenticode signer response differs from signed bytes or db certificate");
     }
-    verify_pe_machine(signed, pe_machine(assembly.platform)?)?;
-    let _ = sbverify
+    verify_pe_machine(spec.signed, pe_machine(ctx.assembly.platform)?)?;
+    let _ = ctx
+        .sbverify
         .run(
-            ["--cert", path_text(certificate)?, path_text(signed)?],
+            ["--cert", path_text(ctx.certificate)?, path_text(spec.signed)?],
             MAX_TOOL_STDOUT_BYTES,
         )
         .await?;

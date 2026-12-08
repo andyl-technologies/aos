@@ -162,7 +162,7 @@ impl Deref for Cli {
 #[derive(Subcommand)]
 pub enum ApmCommand {
     #[command(flatten)]
-    Package(aos_package_manager::PackageCommand),
+    Package(Box<aos_package_manager::PackageCommand>),
     /// Generate shell completions
     Completions {
         /// Shell to generate completions for
@@ -215,7 +215,7 @@ impl Deref for ApmCli {
 #[derive(Subcommand)]
 pub enum AprCommand {
     #[command(flatten)]
-    Registry(aos_registry_authoring::RegistryCommand),
+    Registry(Box<aos_registry_authoring::RegistryCommand>),
     /// Generate shell completions
     Completions {
         /// Shell to generate completions for

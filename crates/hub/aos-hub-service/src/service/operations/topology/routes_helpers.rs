@@ -234,6 +234,7 @@ impl RpcService {
         Ok((target, owner_scope_key))
     }
 
+    #[allow(clippy::type_complexity)]
     pub(in crate::service) fn route_access_policy_fields(
         policy: pb::DeliveryAccessPolicy,
     ) -> Result<

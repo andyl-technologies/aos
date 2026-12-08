@@ -175,8 +175,8 @@ impl RpcService {
                 self.require_read(header, registry).await
             }
             ReadAuthorization::SessionCookie(secret) => {
-                if let Some(org_id) = registry.org_id {
-                    if !self
+                if let Some(org_id) = registry.org_id
+                    && !self
                         .db
                         .org_is_active(org_id)
                         .await
@@ -184,7 +184,6 @@ impl RpcService {
                     {
                         return Err(RpcError::not_found("registry"));
                     }
-                }
                 if registry.visibility == "public" || registry.org_id.is_none() {
                     aos_hub_db::hybrid_ingress::observation::record_existing_check(
                         "registry_public_read_policy",
@@ -234,8 +233,8 @@ impl RpcService {
                 }
             }
             ReadAuthorization::PreauthorizedSession => {
-                if let Some(org_id) = registry.org_id {
-                    if !self
+                if let Some(org_id) = registry.org_id
+                    && !self
                         .db
                         .org_is_active(org_id)
                         .await
@@ -243,7 +242,6 @@ impl RpcService {
                     {
                         return Err(RpcError::not_found("registry"));
                     }
-                }
                 Ok(())
             }
         }
@@ -298,8 +296,8 @@ impl RpcService {
         auth: Option<&str>,
         registry: &RegistryRecord,
     ) -> Result<(), RpcError> {
-        if let Some(org_id) = registry.org_id {
-            if !self
+        if let Some(org_id) = registry.org_id
+            && !self
                 .db
                 .org_is_active(org_id)
                 .await
@@ -307,7 +305,6 @@ impl RpcService {
             {
                 return Err(RpcError::not_found("registry"));
             }
-        }
         if registry.visibility == "public" || registry.org_id.is_none() {
             aos_hub_db::hybrid_ingress::observation::record_existing_check(
                 "registry_public_read_policy",

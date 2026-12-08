@@ -469,6 +469,7 @@ fn filter_query(query: &BrowseQuery) -> String {
 }
 
 /// Renders the registry-wide release directory.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn releases_page(
     registry: &RegistryRecord,
     status: Option<&IndexStatus>,
@@ -557,6 +558,7 @@ pub(crate) fn releases_page(
 }
 
 /// Renders an individual release's contents and publication details.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn release_page(
     registry: &RegistryRecord,
     status: Option<&IndexStatus>,
@@ -813,11 +815,12 @@ fn channel_participation(slug: &str, version: &str, channels: &[ChannelSummary])
 
 /// Formats a percentage of the protocol's 256 rollout buckets.
 pub(crate) fn percentage(count: usize) -> String {
-    let value = count as f64 * 100.0 / 256.0;
-    if value.fract() == 0.0 {
-        format!("{value:.0}")
+    let scaled = count as u128 * 100;
+    if scaled.is_multiple_of(256) {
+        format!("{}", scaled / 256)
     } else {
-        format!("{value:.1}")
+        let tenths = (count as u128 * 1000 + 128) / 256;
+        format!("{}.{}", tenths / 10, tenths % 10)
     }
 }
 

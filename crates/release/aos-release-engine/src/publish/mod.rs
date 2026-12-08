@@ -1,0 +1,418 @@
+//! `aos maintain release step publish`: place a finalized bundle on one destination.
+//!
+//! One command serves staging and production destinations on Hub and static
+//! surfaces. Before any upload it verifies the bundle, its build-phase
+//! observations, and the journal (`finalized`, with every `after` surface
+//! role already published). A production destination additionally requires
+//! the staging publication receipt, the destination's signed staging-phase
+//! qualification (`--evidence`), and fresh fitness attestations.
+//!
+//! A composed surface given with `--surface` is admitted only after its TUF
+//! chain verifies against independently trusted root keys and binds this
+//! manifest; the published surface then holds exactly the projected bundle
+//! plus those verified additions (TUF metadata, public manifest, and the
+//! release record the delegated role authorizes).
+//!
+//! The bundle is projected into the machine surface layout, uploaded through
+//! the destination's [`SurfaceClient`](super::surface), read back
+//! anonymously, and receipted. A surface that already holds this release for
+//! another destination (candidate then stable on one production surface) is
+//! verified by read-back instead of a second upload and serves its existing
+//! receipt. The output is the destination's `receipt.json` and a successor
+//! `release-journal.jsonl` with a `published` entry.
+
+mod continuity;
+mod overlay;
+mod stage;
+
+use anyhow::{Context as _, Result, bail};
+use aos_cli_ui::output::Printer;
+use aos_registry_authoring::registry::hub_publication::inventory::publication_from_root;
+use aos_registry_format::staging::{StageRecord, StageRevision, StageState};
+use aos_release_coordinator::readback::SurfaceObject;
+use aos_release_coordinator::surface_layout::{self, Overlay, ProjectedSurface};
+use aos_release_format::canonical;
+use aos_release_format::plan::{PlannedDestination, SurfaceRole};
+use aos_release_format::receipt::PublicationReceipt;
+use aos_release_format::state::ReleaseState;
+
+use self::continuity::{ProductionContinuity, production_continuity};
+use self::overlay::verify_overlay;
+pub(super) use self::stage::inspect_staged_upload;
+use self::stage::{
+    candidate_revision, materialize_container_stage, persist_stage_file, persist_stage_record,
+};
+use super::access::{self, SignerNeed};
+use super::capture;
+use super::journal::{self, Journal, Transition};
+use super::surface::{
+    Promotion, PublicationRequest, SignedReceipt, SurfaceClient, key_map,
+    verify_publication_receipt,
+};
+use super::verify::{VerifiedBundle, verified_bundle};
+use crate::options::ReleasePublishArgs;
+
+/// Verifies, publishes, reads back, and receipts one destination.
+pub(super) async fn run(args: &ReleasePublishArgs, printer: &Printer) -> Result<()> {
+    let bundle = verified_bundle(&args.bundle, &args.trusted_keys)?;
+    let plan = &bundle.plan;
+    let destination = plan.destination(&args.to)?;
+    let manifest_digest = bundle.summary.manifest_digest;
+
+    let journal = Journal::read(&args.journal, "release journal")?;
+    journal.require_release(plan, manifest_digest)?;
+    journal.summary.can_publish(plan, &destination.name)?;
+
+    let continuity = match destination.surface {
+        SurfaceRole::Staging => {
+            if args.predecessor_receipt.is_some() || !args.evidence.is_empty() {
+                bail!("staging destinations take no predecessor receipt or qualification evidence");
+            }
+            None
+        }
+        SurfaceRole::Production => {
+            Some(production_continuity(args, &bundle, destination, &journal)?)
+        }
+    };
+    super::fitness_gate::require_fitness(
+        plan,
+        destination,
+        &args.fitness,
+        args.config.as_deref(),
+        &bundle.manifest_keys,
+    )?;
+
+    let client = access::connect_with_direct_upload(
+        plan,
+        destination.surface,
+        args.token.as_deref(),
+        args.config.as_deref(),
+        SignerNeed::Receipts,
+        args.direct_upload.options(),
+    )
+    .await?;
+    let receipt_keys = key_map(&args.receipt_keys)?;
+    client.verify_identity().await?;
+
+    // A surface already holding this release is verified, not rewritten, so
+    // a composed overlay (newer TUF metadata) is not part of that check.
+    let reused = journal
+        .summary
+        .surface_holds_publication(destination.surface);
+    let composed = match args.surface.as_deref() {
+        Some(surface) if !reused => Some((surface, verify_overlay(args, surface, &bundle)?)),
+        _ => None,
+    };
+    let overlay = composed
+        .as_ref()
+        .map(|(root, additions)| Overlay { root, additions });
+    let projection = surface_layout::plan_surface_layout(&args.bundle, &bundle.manifest.payload)?;
+    let projected = surface_layout::materialize(
+        &args.bundle,
+        &bundle.captured.files,
+        &projection,
+        &bundle.captured.manifest_bytes,
+        overlay.as_ref(),
+    )?;
+    if args.stage_only || args.staged_upload.is_some() {
+        materialize_container_stage(args, projected.root(), &projection, &bundle)?;
+    }
+    let _stage_lock = if args.stage_only || args.staged_upload.is_some() {
+        let output = args.staged_upload.as_deref().unwrap_or(&args.output);
+        std::fs::create_dir_all(output)?;
+        let lock = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(output.join(".stage.lock"))?;
+        lock.try_lock()
+            .context("another process is updating or finalizing this candidate")?;
+        Some(lock)
+    } else {
+        None
+    };
+    let stage = if args.stage_only || args.staged_upload.is_some() {
+        Some(candidate_revision(args, projected.root(), &bundle, client.as_ref()).await?)
+    } else {
+        None
+    };
+    if args.stage_only {
+        let revision = stage.as_ref().context("candidate revision is absent")?;
+        return run_stage_only(
+            args,
+            client.as_ref(),
+            &projected,
+            &bundle,
+            destination,
+            revision,
+            printer,
+        )
+        .await;
+    }
+
+    if let (Some(revision), Some(output)) = (&stage, args.staged_upload.as_deref()) {
+        persist_stage_record(
+            output,
+            &StageRecord {
+                revision: revision.clone(),
+                state: StageState::Releasing,
+                released_version: None,
+            },
+        )?;
+    }
+    let receipt = if reused {
+        verify_existing_publication(client.as_ref(), &projected, &bundle).await?
+    } else {
+        publish_new(
+            client.as_ref(),
+            &projected,
+            &bundle,
+            destination,
+            continuity.as_ref(),
+            stage.as_ref(),
+            printer,
+        )
+        .await?
+    };
+    client.verify_identity().await?;
+    if let (Some(revision), Some(output)) = (&stage, args.staged_upload.as_deref()) {
+        persist_stage_record(
+            output,
+            &StageRecord {
+                revision: revision.clone(),
+                state: StageState::Released,
+                released_version: Some(revision.release_id.clone()),
+            },
+        )?;
+    }
+
+    let view = verify_publication_receipt(plan, destination, &receipt, &receipt_keys)?;
+    require_receipt_binds(&view, &bundle, &journal, continuity.as_ref(), reused)?;
+
+    let mut evidence = vec![receipt.digest];
+    if let Some(continuity) = &continuity {
+        evidence.extend(
+            continuity
+                .qualifications
+                .iter()
+                .map(|admitted| admitted.digest),
+        );
+    }
+    let successor = journal::append(
+        &journal.entries,
+        Transition {
+            new_state: ReleaseState::Published,
+            destination: Some(&destination.name),
+            operation_ids: vec![view.operation_id.clone()],
+            evidence,
+            recorded_at: if reused {
+                journal::now_utc()
+            } else {
+                view.committed_at.clone()
+            },
+        },
+    )?;
+    journal::persist_tree(
+        &args.output,
+        &[
+            ("receipt.json", &receipt.bytes),
+            ("release-journal.jsonl", &successor),
+        ],
+        "publication",
+    )?;
+
+    if printer.json_if_active(&serde_json::json!({
+        "schema_version": "aos.release.publish-result/v1",
+        "destination": destination.name,
+        "release_id": plan.release_id,
+        "bundle_digest": bundle.bundle_digest,
+        "surface_kind": view.surface_kind,
+        "surface_identity": view.surface_identity,
+        "operation_id": view.operation_id,
+        "receipt_digest": receipt.digest,
+        "reused_publication": reused,
+        "output": args.output,
+    })) {
+        return Ok(());
+    }
+    printer.success(&format!(
+        "Published and publicly verified {} to {} as {}{}",
+        plan.release_id,
+        destination.name,
+        view.operation_id,
+        if reused {
+            " (existing publication)"
+        } else {
+            ""
+        }
+    ));
+    Ok(())
+}
+
+async fn run_stage_only(
+    args: &ReleasePublishArgs,
+    client: &dyn SurfaceClient,
+    projected: &ProjectedSurface,
+    bundle: &VerifiedBundle,
+    destination: &PlannedDestination,
+    revision: &StageRevision,
+    printer: &Printer,
+) -> Result<()> {
+    persist_stage_record(
+        &args.output,
+        &StageRecord {
+            revision: revision.clone(),
+            state: StageState::Draft,
+            released_version: None,
+        },
+    )?;
+    let staged = client
+        .stage_surface(projected.root(), revision, printer)
+        .await?;
+    client.read_back(&staged.publication.objects).await?;
+    client.verify_identity().await?;
+    persist_stage_record(&args.output, &staged.record)?;
+    let result = serde_json::json!({
+        "schema_version": "aos.registry-staged-upload/v1",
+        "destination": destination.name,
+        "release_id": bundle.plan.release_id,
+        "bundle_digest": bundle.bundle_digest,
+        "manifest_digest": bundle.summary.manifest_digest,
+        "operation_id": staged.publication.operation_id,
+        "stage": staged.record,
+    });
+    persist_stage_file(
+        &args.output.join("staged-upload.json"),
+        &canonical::to_vec(&result)?,
+    )?;
+    let prior_journal = capture::control_file(&args.journal, "release journal")?;
+    persist_stage_file(&args.output.join("release-journal.jsonl"), &prior_journal)?;
+    if !printer.json_if_active(&result) {
+        printer.success(&format!(
+            "Uploaded and verified candidate {} revision {} to {}",
+            revision.id, revision.revision, destination.name
+        ));
+    }
+    Ok(())
+}
+
+/// Uploads a new publication, reads it back, and obtains its receipt.
+async fn publish_new(
+    client: &dyn SurfaceClient,
+    projected: &ProjectedSurface,
+    bundle: &VerifiedBundle,
+    destination: &PlannedDestination,
+    continuity: Option<&ProductionContinuity>,
+    stage: Option<&StageRevision>,
+    printer: &Printer,
+) -> Result<SignedReceipt> {
+    let plan = &bundle.plan;
+    let publication = match stage {
+        Some(revision) => {
+            client
+                .finalize_stage(
+                    projected.root(),
+                    revision,
+                    &plan.registry_base_commit,
+                    printer,
+                )
+                .await?
+        }
+        None => {
+            client
+                .publish_surface(projected.root(), &plan.registry_base_commit, printer)
+                .await?
+        }
+    };
+    client.verify_identity().await?;
+    client.read_back(&publication.objects).await?;
+
+    let promotion = continuity
+        .map(|continuity| {
+            let first = continuity
+                .qualifications
+                .first()
+                .context("production publication lacks admitted qualification")?;
+            Ok::<_, anyhow::Error>(Promotion {
+                staging_receipt: &continuity.staging_receipt,
+                qualification_payload: &first.payload,
+                signed_qualification: &first.signed,
+            })
+        })
+        .transpose()?;
+    let receipt = client
+        .receipt(&PublicationRequest {
+            plan,
+            destination,
+            bundle_digest: bundle.bundle_digest,
+            manifest_digest: bundle.summary.manifest_digest,
+            publication: &publication,
+            promotion,
+        })
+        .await?;
+
+    // The receipt consumers fetch anonymously must be the committed one.
+    let public = client.published_receipt(bundle.bundle_digest).await?;
+    if public != receipt {
+        bail!("anonymous receipt read-back differs from the committed receipt");
+    }
+    Ok(receipt)
+}
+
+/// Verifies a publication another destination already placed on this surface.
+///
+/// Every immutable projected object and the manifest are read back; mutable
+/// pointers may legitimately have moved since and are not compared.
+async fn verify_existing_publication(
+    client: &dyn SurfaceClient,
+    projected: &ProjectedSurface,
+    bundle: &VerifiedBundle,
+) -> Result<SignedReceipt> {
+    let pinned = publication_from_root(projected.root(), &bundle.plan.registry)?;
+    let objects = pinned
+        .request
+        .objects
+        .iter()
+        .filter(|object| object.kind != "mutable_pointer")
+        .map(|object| {
+            Ok(SurfaceObject {
+                path: object.path.clone(),
+                sha256: object.sha256.clone(),
+                byte_size: u64::try_from(object.byte_size)?,
+                mutable: false,
+                media_type: object.media_type.clone(),
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    client.read_back(&objects).await?;
+    client.published_receipt(bundle.bundle_digest).await
+}
+
+/// Requires the receipt to bind this bundle and its staging continuity.
+fn require_receipt_binds(
+    view: &PublicationReceipt,
+    bundle: &VerifiedBundle,
+    journal: &Journal,
+    continuity: Option<&ProductionContinuity>,
+    reused: bool,
+) -> Result<()> {
+    if view.release_id != bundle.plan.release_id
+        || view.manifest_digest != bundle.summary.manifest_digest
+        || view.bundle_digest != bundle.bundle_digest
+    {
+        bail!("publication receipt does not bind the exact release bundle");
+    }
+    match (continuity, view.predecessor_receipt_digest) {
+        (None, None) => Ok(()),
+        (Some(continuity), Some(predecessor)) if !reused => {
+            if predecessor != continuity.staging_receipt.digest {
+                bail!("production receipt names a different staging publication");
+            }
+            Ok(())
+        }
+        // A reused production publication was admitted with a staging
+        // receipt that this journal already recorded.
+        (Some(_), Some(predecessor)) if journal.contains_evidence(predecessor) => Ok(()),
+        _ => bail!("publication receipt continuity differs from the destination's role"),
+    }
+}

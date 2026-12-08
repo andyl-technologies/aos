@@ -208,16 +208,16 @@ async fn run_attempt(
     }
 
     if args.prepare_only {
-        persist(
-            &args.output,
-            &publication.bytes,
-            &report_bytes,
-            &reports,
-            b"",
-            b"",
-            b"",
-            &[],
-        )?;
+        persist(&QualificationPersistRequest {
+            output: &args.output,
+            staging: &publication.bytes,
+            report: &report_bytes,
+            executor_reports: &reports,
+            receipt: b"",
+            signed_receipt: b"",
+            signing_response: b"",
+            review_paths: &[],
+        })?;
         printer.success("Collected qualification observations for independent review; no authority signature was requested");
         return Ok(());
     }
@@ -259,16 +259,17 @@ async fn run_attempt(
     };
     let (receipt, signed_receipt, signing_response) =
         sign_receipt(args, plan, destination, receipt).await?;
-    persist(
-        &args.output,
-        &publication.bytes,
-        &report_bytes,
-        &reports,
-        &canonical::to_vec(&receipt)?,
-        &signed_receipt,
-        &signing_response,
-        &args.review_receipts,
-    )?;
+    let receipt_bytes = canonical::to_vec(&receipt)?;
+    persist(&QualificationPersistRequest {
+        output: &args.output,
+        staging: &publication.bytes,
+        report: &report_bytes,
+        executor_reports: &reports,
+        receipt: &receipt_bytes,
+        signed_receipt: &signed_receipt,
+        signing_response: &signing_response,
+        review_paths: &args.review_receipts,
+    })?;
 
     if printer.json_if_active(&serde_json::json!({
         "schema_version": "aos.release.qualify-run-result/v1",
@@ -718,17 +719,29 @@ fn bounded_timeout(seconds: u64, label: &str) -> Result<Duration> {
     Ok(Duration::from_secs(seconds))
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(super) fn persist(
-    output: &Path,
-    staging: &[u8],
-    report: &[u8],
-    executor_reports: &BTreeMap<String, Vec<u8>>,
-    receipt: &[u8],
-    signed_receipt: &[u8],
-    signing_response: &[u8],
-    review_paths: &[PathBuf],
-) -> Result<()> {
+/// Artifacts persisted atomically for a qualification run or transition.
+pub(super) struct QualificationPersistRequest<'a> {
+    pub(super) output: &'a Path,
+    pub(super) staging: &'a [u8],
+    pub(super) report: &'a [u8],
+    pub(super) executor_reports: &'a BTreeMap<String, Vec<u8>>,
+    pub(super) receipt: &'a [u8],
+    pub(super) signed_receipt: &'a [u8],
+    pub(super) signing_response: &'a [u8],
+    pub(super) review_paths: &'a [PathBuf],
+}
+
+pub(super) fn persist(request: &QualificationPersistRequest<'_>) -> Result<()> {
+    let QualificationPersistRequest {
+        output,
+        staging,
+        report,
+        executor_reports,
+        receipt,
+        signed_receipt,
+        signing_response,
+        review_paths,
+    } = *request;
     if output.exists() {
         bail!(
             "qualification run output already exists: {}",

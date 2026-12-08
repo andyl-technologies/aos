@@ -2091,6 +2091,7 @@ impl Database {
     ///
     /// Returns an error for invalid typed identity/revision fields, duplicate
     /// identity, an invalid owner, or a database failure.
+    #[allow(clippy::too_many_arguments)]
     pub async fn create_network_policy(
         &self,
         id: &str,
@@ -2480,6 +2481,7 @@ impl Database {
     ///
     /// Returns an error for invalid observation shape, a stale/missing
     /// lifecycle row, or a database failure.
+    #[allow(clippy::too_many_arguments)]
     pub async fn reconcile_network_policy_revision(
         &self,
         boundary_id: &str,
@@ -2629,6 +2631,7 @@ impl Database {
     ///
     /// Returns an error for invalid activation mode, unverified/stale state,
     /// an invalid or changed default-pointer seal, or a database failure.
+    #[allow(clippy::too_many_arguments)]
     pub async fn activate_network_policy_revision(
         &self,
         boundary_id: &str,
@@ -2677,8 +2680,8 @@ impl Database {
         if current.resource_version != expected_version || current.lifecycle_state != "staged" {
             bail!("boundary revision is stale or not staged");
         }
-        if let Some(default_cas) = default_cas {
-            if default_cas.boundary_resource_version <= 0
+        if let Some(default_cas) = default_cas
+            && (default_cas.boundary_resource_version <= 0
                 || (default_cas.previous_revision.is_some()
                     != default_cas.previous_resource_version.is_some())
                 || default_cas
@@ -2686,11 +2689,10 @@ impl Database {
                     .is_some_and(|revision| revision <= 0)
                 || default_cas
                     .previous_resource_version
-                    .is_some_and(|version| version <= 0)
+                    .is_some_and(|version| version <= 0))
             {
                 bail!("invalid plan-sealed boundary default CAS");
             }
-        }
         let now = unix_now();
         let target_state = if activation_mode == "coordinated" {
             "activating"
@@ -3432,6 +3434,7 @@ impl Database {
     ///
     /// Returns an error for stale source/target state, dependent source uses,
     /// an ineligible boundary lifecycle, or database failure.
+    #[allow(clippy::too_many_arguments)]
     pub async fn activate_staged_endpoint_generation(
         &self,
         endpoint_id: &str,
@@ -3816,6 +3819,7 @@ impl Database {
     ///
     /// Returns an error for a stale lifecycle, live pins, the public singleton,
     /// or a database failure.
+    #[allow(clippy::too_many_arguments)]
     pub async fn retire_network_policy_revision(
         &self,
         boundary_id: &str,

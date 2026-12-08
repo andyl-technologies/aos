@@ -9,9 +9,9 @@ use leptos::ev::SubmitEvent;
 use leptos::prelude::*;
 
 use crate::components::{HelpTooltip, InlineError, ReviewedPlanCard, StatusBadge};
-use crate::mutation::{idempotency_key, watch_draft, PendingPlan};
-use crate::route::{ConsoleRoute, ConsoleScope};
+use crate::mutation::{PendingPlan, idempotency_key, watch_draft};
 use crate::transport::ApiClient;
+use aos_hub_ui::{ConsoleRoute, ConsoleScope};
 
 use super::network_policies::NetworkPolicyWorkflow;
 use super::organization_scope::organization_authorization_scope;
@@ -425,7 +425,9 @@ fn DomainCertificateEditor(client: ApiClient, domain: aos_hub_api::Domain) -> im
                 .and_then(|response| PendingPlan::from_response(response, idempotency_key));
             if draft_epoch.get_untracked() == planned_epoch {
                 match result {
-                    Ok(reviewed) => pending.set(Some((reviewed, DomainConfigurationKind::Certificate))),
+                    Ok(reviewed) => {
+                        pending.set(Some((reviewed, DomainConfigurationKind::Certificate)))
+                    }
                     Err(detail) => error.set(Some(detail)),
                 };
             }
@@ -462,7 +464,7 @@ fn domain_configuration_apply(
                 )
                 .await
             {
-                Ok(_) => reload(),
+                Ok(_) => crate::app::refresh(),
                 Err(failure) => error.set(Some(failure.to_string())),
             };
             busy.set(false);
@@ -518,7 +520,7 @@ fn DomainVerify(client: ApiClient, domain: aos_hub_api::Domain) -> impl IntoView
                 )
                 .await
             {
-                Ok(_) => reload(),
+                Ok(_) => crate::app::refresh(),
                 Err(failure) => error.set(Some(failure.to_string())),
             };
             busy.set(false);
@@ -575,7 +577,7 @@ fn DomainDelete(client: ApiClient, domain: aos_hub_api::Domain) -> impl IntoView
                 )
                 .await
             {
-                Ok(_) => reload(),
+                Ok(_) => crate::app::refresh(),
                 Err(failure) => error.set(Some(failure.to_string())),
             };
             busy.set(false);
@@ -585,15 +587,8 @@ fn DomainDelete(client: ApiClient, domain: aos_hub_api::Domain) -> impl IntoView
 }
 
 fn state_or_unknown(state: &str) -> &str {
-    if state.is_empty() {
-        "unknown"
-    } else {
-        state
-    }
+    if state.is_empty() { "unknown" } else { state }
 }
 fn format_timestamp(value: i64) -> String {
     crate::formatting::format_utc_timestamp(value, "Not observed")
-}
-fn reload() {
-    crate::app::refresh();
 }

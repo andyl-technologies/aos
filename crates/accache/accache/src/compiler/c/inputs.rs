@@ -1,8 +1,8 @@
 //! Plugin, prefix, profile, and environment-search input discovery for GCC and Clang.
 
+use super::CCompileContext;
 use super::super::Invocation;
-use crate::model::{self, Manifest};
-use accache_frontend::compiler::c::ParsedArguments;
+use crate::model;
 use anyhow::{Result, ensure};
 use std::{
     collections::BTreeMap,
@@ -10,28 +10,21 @@ use std::{
     path::{Path, PathBuf},
 };
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn discover_compiler_inputs(
     invocation: &mut Invocation,
-    compiler: &str,
-    common: &[String],
-    preprocessing: &[String],
-    expanded: &[String],
-    parsed: &ParsedArguments,
-    environment: &BTreeMap<String, String>,
-    manifest: &Manifest,
-    is_clang: bool,
+    context: &CCompileContext<'_>,
 ) -> Result<()> {
-    if common
+    if context
+        .common
         .iter()
         .any(|arg| arg.contains("plugin") || arg == "-load")
     {
-        invocation.extension_reads(manifest)?;
+        invocation.extension_reads(context.manifest)?;
     }
 
     // -B can name a directory or a filename prefix for compiler subprograms.
     // Their contents matter even when the compiler path is fixed.
-    for arg in common {
+    for arg in context.common {
         if let Some(prefix) = arg
             .strip_prefix("-B")
             .filter(|prefix| !prefix.is_empty())
@@ -53,7 +46,7 @@ pub(super) fn discover_compiler_inputs(
                 if matches!(prefix, "-specs=" | "--specs=") {
                     // GCC specs can include other specs files, including files
                     // that affect only assembly and leave -E output unchanged.
-                    invocation.extension_reads(manifest)?;
+                    invocation.extension_reads(context.manifest)?;
                     let parent = Path::new(path)
                         .parent()
                         .filter(|parent| !parent.as_os_str().is_empty())
@@ -68,11 +61,11 @@ pub(super) fn discover_compiler_inputs(
         }
     }
 
-    if !is_clang {
-        discover_gcc_profile_and_env_dirs(invocation, compiler, expanded, parsed, environment)?;
+    if !context.is_clang {
+        discover_gcc_profile_and_env_dirs(invocation, context)?;
     }
 
-    for pair in preprocessing.windows(2) {
+    for pair in context.preprocessing.windows(2) {
         if matches!(
             pair[0].as_str(),
             "-include-pch" | "-ivfsoverlay" | "-vfsoverlay" | "--vfsoverlay"
@@ -85,15 +78,17 @@ pub(super) fn discover_compiler_inputs(
 
 fn discover_gcc_profile_and_env_dirs(
     invocation: &mut Invocation,
-    compiler: &str,
-    expanded: &[String],
-    parsed: &ParsedArguments,
-    environment: &BTreeMap<String, String>,
+    context: &CCompileContext<'_>,
 ) -> Result<()> {
-    if expanded.iter().any(|arg| arg == "-fbranch-probabilities") {
+    if context
+        .expanded
+        .iter()
+        .any(|arg| arg == "-fbranch-probabilities")
+    {
         // GCC omits gcda feedback files from its preprocessor depfile. The
         // object directory is the default profile search location.
-        let profile_directory = expanded
+        let profile_directory = context
+            .expanded
             .iter()
             .filter_map(|arg| arg.strip_prefix("-fprofile-dir="))
             .next_back();
@@ -106,7 +101,8 @@ fn discover_gcc_profile_and_env_dirs(
         let directory = profile_directory
             .map(PathBuf::from)
             .or_else(|| {
-                parsed
+                context
+                    .parsed
                     .outputs
                     .get("obj")
                     .and_then(|output| output.path.parent())
@@ -119,7 +115,7 @@ fn discover_gcc_profile_and_env_dirs(
         }
     }
 
-    if let Some(path) = environment.get("COMPILER_PATH") {
+    if let Some(path) = context.environment.get("COMPILER_PATH") {
         // GCC may select as, cc1, or another subprogram from these directories.
         // The environment value alone does not identify a replaced executable.
         for directory in path.split(':') {
@@ -131,11 +127,11 @@ fn discover_gcc_profile_and_env_dirs(
         }
     }
 
-    if let Some(prefix) = environment.get("GCC_EXEC_PREFIX") {
+    if let Some(prefix) = context.environment.get("GCC_EXEC_PREFIX") {
         // GCC derives both libexec and target-specific bin directories from
         // this prefix. Ask its driver for the actual subprogram search list.
         compiler_prefix_inputs(invocation, prefix)?;
-        gcc_program_search_dirs(invocation, compiler, environment)?;
+        gcc_program_search_dirs(invocation, context.compiler, context.environment)?;
     }
     Ok(())
 }
@@ -197,4 +193,89 @@ fn gcc_program_search_dirs(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::compiler::test_manifest;
+    use accache_frontend::compiler::{c::CCompilerKind, gcc};
+    use std::ffi::OsString;
+
+    fn parse_gcc_args(args: &[&str]) -> accache_frontend::compiler::c::ParsedArguments {
+        let raw: Vec<OsString> = args.iter().map(OsString::from).collect();
+        match gcc::parse_arguments(&raw, Path::new("."), gcc::ARGS, false, CCompilerKind::Gcc) {
+            accache_frontend::compiler::CompilerArguments::Ok(parsed) => parsed,
+            other => panic!("expected cacheable GCC compile, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn discover_compiler_inputs_tracks_profiles_pch_overlays_specs_and_compiler_path() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let tools_dir = dir.path().join("tools");
+        let specs_dir = dir.path().join("specs");
+        fs::create_dir(&tools_dir).expect("create tools dir");
+        fs::create_dir(&specs_dir).expect("create specs dir");
+        let specs_file = specs_dir.join("custom.specs");
+        fs::write(&specs_file, "").expect("write specs");
+
+        let parsed = parse_gcc_args(&["-c", "foo.c", "-o", "foo.o"]);
+        let common = vec![
+            "-fauto-profile".to_owned(),
+            "-fprofile-sample-use=sample.prof".to_owned(),
+            format!("-specs={}", specs_file.display()),
+        ];
+        let preprocessing = vec![
+            "-include-pch".to_owned(),
+            "precompiled.pch".to_owned(),
+            "-ivfsoverlay".to_owned(),
+            "vfs.yaml".to_owned(),
+        ];
+        let expanded = vec!["-c".into(), "foo.c".into(), "-o".into(), "foo.o".into()];
+        let mut environment = BTreeMap::new();
+        environment.insert(
+            "COMPILER_PATH".to_owned(),
+            tools_dir.to_string_lossy().into_owned(),
+        );
+
+        // `-specs=` requires declared `manifest.read_roots`.
+        let empty_manifest = test_manifest(Vec::new());
+        let empty_context = CCompileContext {
+            compiler: "gcc",
+            parsed: &parsed,
+            expanded: &expanded,
+            common: &common,
+            preprocessing: &preprocessing,
+            environment: &environment,
+            manifest: &empty_manifest,
+            is_clang: false,
+        };
+        assert!(
+            discover_compiler_inputs(&mut Invocation::empty_for_test(), &empty_context).is_err()
+        );
+
+        // With `read_roots` declared, all implicit inputs and search dirs are tracked.
+        let manifest = test_manifest(vec![dir.path().to_string_lossy().into_owned()]);
+        let context = CCompileContext {
+            compiler: "gcc",
+            parsed: &parsed,
+            expanded: &expanded,
+            common: &common,
+            preprocessing: &preprocessing,
+            environment: &environment,
+            manifest: &manifest,
+            is_clang: false,
+        };
+        let mut invocation = Invocation::empty_for_test();
+        discover_compiler_inputs(&mut invocation, &context).expect("discover compiler inputs");
+
+        assert!(invocation.extra_inputs.contains(Path::new("fbdata.afdo")));
+        assert!(invocation.extra_inputs.contains(Path::new("sample.prof")));
+        assert!(invocation.extra_inputs.contains(&specs_file));
+        assert!(invocation.extra_inputs.contains(Path::new("precompiled.pch")));
+        assert!(invocation.extra_inputs.contains(Path::new("vfs.yaml")));
+        assert!(invocation.recursive_dirs.contains(&specs_dir));
+        assert!(invocation.read_dirs.contains(&tools_dir));
+    }
 }

@@ -128,9 +128,7 @@ fn read_opt_string(
         .and_then(|b| String::from_utf8(b).ok().map(|s| s.trim().to_string())))
 }
 
-// ---------------------------------------------------------------------------
 // AOS-META drive
-// ---------------------------------------------------------------------------
 
 /// The AOS-native `AOS-META` drive channel.
 pub struct AosMetadataFetcher {
@@ -186,9 +184,7 @@ impl PlatformFetcher for AosMetadataFetcher {
     }
 }
 
-// ---------------------------------------------------------------------------
 // NoCloud cidata
-// ---------------------------------------------------------------------------
 
 /// The NoCloud `cidata` channel (ISO9660 or vfat).
 pub struct NoCloudFetcher {
@@ -263,9 +259,7 @@ impl PlatformFetcher for NoCloudFetcher {
     }
 }
 
-// ---------------------------------------------------------------------------
 // OpenStack config-2
-// ---------------------------------------------------------------------------
 
 /// The OpenStack `config-2` config-drive channel.
 pub struct ConfigDriveFetcher {
@@ -388,9 +382,7 @@ impl PlatformFetcher for ConfigDriveFetcher {
     }
 }
 
-// ---------------------------------------------------------------------------
 // QEMU fw_cfg
-// ---------------------------------------------------------------------------
 
 /// Default `fw_cfg` sysfs root (overridable for tests).
 pub const FW_CFG_ROOT: &str = "/sys/firmware/qemu_fw_cfg/by_name";

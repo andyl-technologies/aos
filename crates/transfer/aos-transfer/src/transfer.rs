@@ -140,7 +140,6 @@ impl TransferEngine {
     /// - the average speed stays below the configured minimum after
     ///   the grace period, or
     /// - writing to the output destination fails.
-    #[allow(clippy::disallowed_methods)]
     pub async fn execute(&self, request: TransferRequest) -> Result<TransferResult> {
         self.execute_observed(request, &NoopObserver).await
     }
@@ -153,7 +152,6 @@ impl TransferEngine {
     /// # Errors
     ///
     /// Returns the same errors as [`execute`](Self::execute).
-    #[allow(clippy::disallowed_methods)]
     pub async fn execute_observed(
         &self,
         request: TransferRequest,
@@ -202,7 +200,7 @@ impl TransferEngine {
                 tokio::time::sleep(delay).await;
             }
 
-            let _permit = self.pool.acquire(&host).await;
+            let _permit = self.pool.acquire(&host).await?;
             let credential = self.auth.get(&url);
 
             // Use the streaming path for GET requests, legacy path for others.
@@ -217,17 +215,17 @@ impl TransferEngine {
                 });
                 match proto.execute(&request, credential.as_ref()).await {
                     Ok(result) => {
-                        if let Some(maximum) = request.maximum_bytes {
-                            if result.bytes_transferred > maximum {
-                                let error = anyhow::anyhow!(
-                                    "response from {url} exceeds the {maximum} byte limit"
-                                );
-                                observer.observe(TransferEvent::Failed {
-                                    url: &url,
-                                    error: &error,
-                                });
-                                return Err(error);
-                            }
+                        if let Some(maximum) = request.maximum_bytes
+                            && result.bytes_transferred > maximum
+                        {
+                            let error = anyhow::anyhow!(
+                                "response from {url} exceeds the {maximum} byte limit"
+                            );
+                            observer.observe(TransferEvent::Failed {
+                                url: &url,
+                                error: &error,
+                            });
+                            return Err(error);
                         }
 
                         // Hash verification on body if available.
@@ -317,10 +315,10 @@ impl TransferEngine {
                             if let Some(parent) = path.parent() {
                                 tokio::fs::create_dir_all(parent).await?;
                             }
-                            if result.resumed {
-                                if let Some(ref mut prefix_hasher) = hasher {
-                                    hash_file_prefix(path, prefix_hasher).await?;
-                                }
+                            if result.resumed
+                                && let Some(ref mut prefix_hasher) = hasher
+                            {
+                                hash_file_prefix(path, prefix_hasher).await?;
                             }
                             let file = if result.resumed {
                                 tokio::fs::OpenOptions::new()
@@ -358,17 +356,17 @@ impl TransferEngine {
                             .ok_or_else(|| {
                                 anyhow::anyhow!("transfer byte count overflow for {url}")
                             })?;
-                        if let Some(maximum) = request.maximum_bytes {
-                            if next_bytes > maximum {
-                                let err = anyhow::anyhow!(
-                                    "response from {url} exceeds the {maximum} byte limit"
-                                );
-                                observer.observe(TransferEvent::Failed {
-                                    url: &url,
-                                    error: &err,
-                                });
-                                return Err(err);
-                            }
+                        if let Some(maximum) = request.maximum_bytes
+                            && next_bytes > maximum
+                        {
+                            let err = anyhow::anyhow!(
+                                "response from {url} exceeds the {maximum} byte limit"
+                            );
+                            observer.observe(TransferEvent::Failed {
+                                url: &url,
+                                error: &err,
+                            });
+                            return Err(err);
                         }
 
                         // Hash update.
@@ -404,10 +402,13 @@ impl TransferEngine {
                         if let Some(min_speed) = self.min_speed {
                             let elapsed = transfer_start.elapsed();
                             if elapsed > self.min_speed_duration {
-                                let speed = received_this_attempt as f64 / elapsed.as_secs_f64();
-                                if speed < min_speed as f64 {
+                                let elapsed_nanos = elapsed.as_nanos().max(1);
+                                let speed = u128::from(received_this_attempt)
+                                    .saturating_mul(1_000_000_000)
+                                    / elapsed_nanos;
+                                if speed < u128::from(min_speed) {
                                     let err = anyhow::anyhow!(
-                                        "transfer speed {:.0} B/s below minimum {} B/s for {}",
+                                        "transfer speed {} B/s below minimum {} B/s for {}",
                                         speed,
                                         min_speed,
                                         url
@@ -499,21 +500,19 @@ impl TransferEngine {
                             .is_some_and(|s| s == reqwest::StatusCode::UNAUTHORIZED)
                             || err_msg.contains("HTTP 401");
 
-                        if is_401 {
-                            if let Some(ref host_str) = extract_host(&url) {
-                                if let Ok(http_client) = crate::http_client::default_client()
-                                    && self
-                                        .auth
-                                        .refresh_token(host_str, &http_client)
-                                        .await
-                                        .unwrap_or(false)
-                                {
-                                    tracing::info!("refreshed auth token for {host_str}, retrying");
-                                    token_refreshed = true;
-                                    last_err = Some(err);
-                                    continue;
-                                }
-                            }
+                        if is_401
+                            && let Some(ref host_str) = extract_host(&url)
+                            && let Ok(http_client) = crate::http_client::default_client()
+                            && self
+                                .auth
+                                .refresh_token(host_str, &http_client)
+                                .await
+                                .unwrap_or(false)
+                        {
+                            tracing::info!("refreshed auth token for {host_str}, retrying");
+                            token_refreshed = true;
+                            last_err = Some(err);
+                            continue;
                         }
                     }
 
@@ -555,7 +554,7 @@ impl TransferEngine {
         let credential = self.auth.get(url);
         let proto = self.protocol_for_url(url)?;
 
-        let _permit = self.pool.acquire(&host).await;
+        let _permit = self.pool.acquire(&host).await?;
 
         let mut result = proto.execute(request, credential.as_ref()).await?;
 
@@ -953,7 +952,7 @@ mod tests {
             ))
             .await
             .unwrap_err();
-        assert!(format!("{err}").contains("hash mismatch"));
+        assert!(err.to_string().contains("hash mismatch"));
     }
 
     #[tokio::test]
@@ -996,7 +995,7 @@ mod tests {
             .await
             .unwrap_err();
 
-        assert!(format!("{err}").contains("exceeds the 4 byte limit"));
+        assert!(err.to_string().contains("exceeds the 4 byte limit"));
     }
 
     #[tokio::test]

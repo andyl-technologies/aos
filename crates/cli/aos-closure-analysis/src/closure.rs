@@ -168,7 +168,7 @@ impl ClosureGraph {
                 })
             })
             .collect();
-        found.sort_by(|a, b| b.exclusive.cmp(&a.exclusive));
+        found.sort_by_key(|suspect| std::cmp::Reverse(suspect.exclusive));
         found
     }
 }

@@ -1,16 +1,15 @@
 ##! libnl — Linux Netlink protocol library suite
 {
   lib,
-  mkDerivation,
+  mkAutotoolsPackage,
   fetchurl,
-  gnumake,
   pkg-config,
   flex,
   bison,
 }: let
   version = "3.12.0";
 in
-  mkDerivation {
+  mkAutotoolsPackage {
     platformSupport = lib.packagePlatform.presets.linuxPublic;
     pname = "libnl";
     smokeTest = lib.qualification.cCompileProbe {
@@ -50,7 +49,6 @@ in
     };
 
     buildDeps = [
-      gnumake
       pkg-config
       flex
       bison
@@ -58,36 +56,9 @@ in
     runtimeDeps = [];
     propagatedDeps = [];
 
-    phases = [
-      {
-        name = "unpack";
-        script = ''
-          tar xf $src
-          cd libnl-${version}
-        '';
-      }
-      {
-        name = "configure";
-        script = ''
-          ./configure \
-            --prefix=$out \
-            --sysconfdir=$out/etc \
-            --enable-shared \
-            --disable-static
-        '';
-      }
-      {
-        name = "build";
-        script = ''
-          make -j$NIX_BUILD_CORES
-        '';
-      }
-      {
-        name = "install";
-        script = ''
-          make install
-        '';
-      }
+    configureFlags = [
+      "--sysconfdir=$out/etc"
+      "--enable-shared"
     ];
 
     checks = {

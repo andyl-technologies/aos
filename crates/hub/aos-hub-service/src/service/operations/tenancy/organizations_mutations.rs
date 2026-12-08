@@ -60,8 +60,8 @@ impl RpcService {
                 ));
             }
             let claims = self.require_claims(auth)?;
-            if let Some(principal) = claims_principal(&claims) {
-                if principal.kind == PrincipalKind::User {
+            if let Some(principal) = claims_principal(&claims)
+                && principal.kind == PrincipalKind::User {
                     self.db
                         .grant_membership(
                             principal.kind.as_str(),
@@ -72,7 +72,6 @@ impl RpcService {
                         .await
                         .map_err(RpcError::internal)?;
                 }
-            }
             pb::OrganizationResponse {
                 organization: Some(organization_message(&org)),
             }
@@ -81,8 +80,8 @@ impl RpcService {
                 .await?
         };
         let claims = self.require_claims(auth)?;
-        if let Some(organization) = response.organization.as_ref() {
-            if let Err(error) = self
+        if let Some(organization) = response.organization.as_ref()
+            && let Err(error) = self
                 .db
                 .record_audit(
                     &claims.owner_kind,
@@ -99,7 +98,6 @@ impl RpcService {
             {
                 tracing::warn!(error = %format!("{error:#}"), "recording organization creation audit");
             }
-        }
         self.complete_control_plan(&plan.plan_id, &req.idempotency_key, &response)
             .await?;
         Ok(response)

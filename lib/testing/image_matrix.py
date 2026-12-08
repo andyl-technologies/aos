@@ -24,6 +24,7 @@ if (_SUPPORT_ROOT / "aos_qualification").is_dir() and str(_SUPPORT_ROOT) not in 
 from aos_qualification.common import (
     canonical as _common_canonical,
     hash_file,
+    raw_hex_digest,
     read_json,
     run as _common_run,
 )
@@ -63,7 +64,7 @@ def canonical(value: Any) -> bytes:
 def digest(value: Any) -> str:
     """Identifies a structured input without relying on dictionary ordering."""
 
-    return hashlib.sha256(canonical(value)).hexdigest()
+    return raw_hex_digest(value, ensure_ascii=True, trailing_newline=True)
 
 
 def is_sha256(value: Any) -> bool:

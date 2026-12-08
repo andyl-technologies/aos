@@ -7,7 +7,7 @@ use aos_registry_format::{keymap, refs};
 
 use super::*;
 use crate::registry::static_upload::{StaticOriginClass, collect_static_origin_files};
-use aos_registry_client::registry::transport::{RegistryRead as _, RegistryTransport};
+use aos_registry_client::registry::transport::RegistryTransport;
 
 const MAX_POINTER_BYTES: u64 = 256 * 1024 * 1024;
 
@@ -331,10 +331,11 @@ async fn authenticated_hub_reader(
         reqwest::header::AUTHORIZATION,
         format!("Bearer {token}").parse()?,
     );
-    let client = reqwest::Client::builder()
+    let http_config = aos_transfer::http_client::HttpClientConfig::default()
+        .with_redirect_policy(aos_transfer::http_client::RedirectPolicy::None)
+        .with_timeout(Some(std::time::Duration::from_secs(30)));
+    let client = aos_transfer::http_client::client_builder(&http_config)
         .default_headers(headers)
-        .redirect(reqwest::redirect::Policy::none())
-        .timeout(std::time::Duration::from_secs(30))
         .build()?;
     let engine = std::sync::Arc::new(aos_transfer::TransferEngine::with_http_client(
         aos_transfer::TransferEngineConfig::default(),
@@ -384,7 +385,7 @@ fn merge_release_advertisement(
 }
 
 pub(super) fn pointer_digest(bytes: &[u8]) -> String {
-    format!("sha256:{}", hex::encode(Sha256::digest(bytes)))
+    aos_core::Sha256Digest::of_bytes(bytes).to_string()
 }
 
 pub(super) fn regular_files(root: &Path) -> Result<Vec<(String, PathBuf)>> {

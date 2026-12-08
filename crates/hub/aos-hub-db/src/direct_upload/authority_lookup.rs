@@ -28,6 +28,7 @@ pub const DIRECT_AUTHORITY_LOOKUP_SIGNATURE_HEADER: &str = "x-aos-direct-authori
     rename_all_fields = "camelCase",
     deny_unknown_fields
 )]
+#[allow(clippy::large_enum_variant)]
 pub enum DirectAuthorityLookupOperation {
     /// Independently computed positively closed original stage evidence.
     Stage {

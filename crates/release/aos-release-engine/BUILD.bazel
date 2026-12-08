@@ -17,6 +17,7 @@ COMMON_DEPS = [
     "//crates/artifacts/aos-nar:aos_nar",
     "//crates/artifacts/aos-oci-types:aos_oci_types",
     "//crates/cli/aos-cli-ui:aos_cli_ui",
+    "//crates/core/aos-fs:aos_fs",
     "//crates/hub/aos-hub-api:aos_hub_api",
     "//crates/hub/aos-hub-client:aos_hub_client",
     "//crates/nix/aos-nix:aos_nix",
@@ -54,6 +55,20 @@ rust_library(
     proc_macro_deps = ["@aos_crates//:async-trait"],
     deps = COMMON_DEPS + [
         "//crates/release/aos-release-format:aos_release_format",
+    ],
+)
+
+rust_library(
+    name = "aos_release_engine_clap",
+    crate_features = ["clap"],
+    crate_name = "aos_release_engine",
+    srcs = glob(["src/**/*.rs"]),
+    crate_root = "src/lib.rs",
+    package = PACKAGE,
+    proc_macro_deps = ["@aos_crates//:async-trait"],
+    deps = COMMON_DEPS + [
+        "//crates/release/aos-release-format:aos_release_format",
+        "@aos_crates//:clap",
     ],
 )
 

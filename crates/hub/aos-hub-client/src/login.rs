@@ -26,6 +26,8 @@ use crate::validate_base_url;
 
 /// Per-request timeout for the login exchange.
 const LOGIN_TIMEOUT_SECS: u64 = 30;
+/// Maximum HTTP response body accepted from OAuth / token endpoints (1 MiB).
+const MAX_LOGIN_RESPONSE_BYTES: usize = 1024 * 1024;
 
 /// A short-lived hub access grant returned by `POST /oauth2/token`.
 ///
@@ -98,10 +100,7 @@ pub async fn exchange_token(base_url: &str, provisioning_secret: &str) -> Result
     let base = validate_base_url(base_url)?;
     let url = format!("{}oauth2/token", ensure_trailing_slash(&base.to_string()));
 
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(LOGIN_TIMEOUT_SECS))
-        .build()
-        .context("building the login HTTP client")?;
+    let client = oauth_client()?;
 
     let response = client
         .post(&url)
@@ -111,26 +110,8 @@ pub async fn exchange_token(base_url: &str, provisioning_secret: &str) -> Result
         .await
         .with_context(|| format!("contacting the hub at {url}"))?;
 
-    let status = response.status();
-    if !status.is_success() {
-        // The hub returns a short plain-text reason on failure; surface it
-        // (the body never echoes the secret).
-        let detail = response.text().await.unwrap_or_default();
-        let detail = detail.trim();
-        anyhow::bail!(
-            "token exchange rejected ({status}){}",
-            if detail.is_empty() {
-                String::new()
-            } else {
-                format!(": {detail}")
-            }
-        );
-    }
-
-    response
-        .json::<TokenGrant>()
-        .await
-        .context("parsing the hub's token grant")
+    let body = require_success_body(response, "token exchange").await?;
+    serde_json::from_slice::<TokenGrant>(&body).context("parsing the hub's token grant")
 }
 
 /// Starts an interactive device authorization for the AOS CLI.
@@ -161,10 +142,8 @@ pub async fn start_device_authorization(
         .send()
         .await
         .with_context(|| format!("contacting the hub at {url}"))?;
-    require_success(response, "device authorization")
-        .await?
-        .json::<DeviceAuthorization>()
-        .await
+    let body = require_success_body(response, "device authorization").await?;
+    serde_json::from_slice::<DeviceAuthorization>(&body)
         .context("parsing the hub's device authorization")
 }
 
@@ -187,17 +166,14 @@ pub async fn poll_device_token(base_url: &str, device_code: &str) -> Result<Devi
         .send()
         .await
         .with_context(|| format!("polling the hub at {url}"))?;
-    if response.status().is_success() {
-        return response
-            .json::<TokenGrant>()
-            .await
+    let status = response.status();
+    let body = read_bounded_body(response, "device token response").await?;
+    if status.is_success() {
+        return serde_json::from_slice::<TokenGrant>(&body)
             .map(DeviceTokenPoll::Granted)
             .context("parsing the hub's device token grant");
     }
-    let status = response.status();
-    let error = response
-        .json::<OAuthError>()
-        .await
+    let error = serde_json::from_slice::<OAuthError>(&body)
         .context("parsing the hub's device-token error")?;
     match error.error.as_str() {
         "authorization_pending" => Ok(DeviceTokenPoll::Pending),
@@ -235,11 +211,8 @@ pub async fn refresh_token(base_url: &str, refresh_token: &str) -> Result<TokenG
         .send()
         .await
         .with_context(|| format!("refreshing credentials at {url}"))?;
-    require_success(response, "token refresh")
-        .await?
-        .json::<TokenGrant>()
-        .await
-        .context("parsing the hub's refreshed token grant")
+    let body = require_success_body(response, "token refresh").await?;
+    serde_json::from_slice::<TokenGrant>(&body).context("parsing the hub's refreshed token grant")
 }
 
 /// Revokes the refresh-token family containing `refresh_token`.
@@ -272,6 +245,31 @@ fn oauth_client() -> Result<reqwest::Client> {
         .context("building the login HTTP client")
 }
 
+async fn read_bounded_body(mut response: reqwest::Response, label: &str) -> Result<Vec<u8>> {
+    if let Some(length) = response.content_length()
+        && length > MAX_LOGIN_RESPONSE_BYTES as u64
+    {
+        anyhow::bail!("{label} exceeds {MAX_LOGIN_RESPONSE_BYTES}-byte limit");
+    }
+    let mut body = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .with_context(|| format!("reading {label}"))?
+    {
+        if body.len().saturating_add(chunk.len()) > MAX_LOGIN_RESPONSE_BYTES {
+            anyhow::bail!("{label} exceeds {MAX_LOGIN_RESPONSE_BYTES}-byte limit");
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
+}
+
+async fn require_success_body(response: reqwest::Response, operation: &str) -> Result<Vec<u8>> {
+    let response = require_success(response, operation).await?;
+    read_bounded_body(response, &format!("{operation} response")).await
+}
+
 async fn require_success(
     response: reqwest::Response,
     operation: &str,
@@ -280,7 +278,10 @@ async fn require_success(
     if status.is_success() {
         return Ok(response);
     }
-    let detail = response.text().await.unwrap_or_default();
+    let detail = read_bounded_body(response, &format!("{operation} error response"))
+        .await
+        .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+        .unwrap_or_default();
     let detail = detail.trim();
     anyhow::bail!(
         "{operation} rejected ({status}){}",

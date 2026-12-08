@@ -367,15 +367,13 @@ impl SftpProtocol {
                     authenticated = try_agent_auth(&session, user);
                 }
 
-                if !authenticated {
-                    if let Some(kp) = key_path {
-                        if session
-                            .userauth_pubkey_file(user, None, Path::new(kp), password.as_deref())
-                            .is_ok()
-                        {
-                            authenticated = true;
-                        }
-                    }
+                if !authenticated
+                    && let Some(kp) = key_path
+                    && session
+                        .userauth_pubkey_file(user, None, Path::new(kp), password.as_deref())
+                        .is_ok()
+                {
+                    authenticated = true;
                 }
             }
             Some(Credential::SshPassword {
@@ -577,13 +575,14 @@ fn try_agent_auth(session: &Session, username: &str) -> bool {
         return false;
     }
 
-    if let Ok(mut agent) = session.agent() {
-        if agent.connect().is_ok() && agent.list_identities().is_ok() {
-            let identities: Vec<_> = agent.identities().unwrap_or_default();
-            for identity in &identities {
-                if agent.userauth(username, identity).is_ok() {
-                    return true;
-                }
+    if let Ok(mut agent) = session.agent()
+        && agent.connect().is_ok()
+        && agent.list_identities().is_ok()
+    {
+        let identities: Vec<_> = agent.identities().unwrap_or_default();
+        for identity in &identities {
+            if agent.userauth(username, identity).is_ok() {
+                return true;
             }
         }
     }
@@ -602,27 +601,27 @@ impl Protocol for SftpProtocol {
 
         let session = self.get_session(&host, port, username.as_deref(), auth)?;
 
-        if request.method == Method::Put {
-            if let Some(precondition) = WritePrecondition::from_headers(&request.headers)? {
-                let data = match &request.body {
-                    Some(TransferBody::Bytes(data)) => data.clone(),
-                    Some(TransferBody::File(path)) => tokio::fs::read(path)
-                        .await
-                        .with_context(|| format!("reading {}", path.display()))?,
-                    Some(TransferBody::Stream(_)) => {
-                        anyhow::bail!("stream body not supported for conditional SFTP writes");
-                    }
-                    None => Vec::new(),
-                };
-                return atomic::conditional_put(
-                    session,
-                    remote_path,
-                    data,
-                    precondition,
-                    LOCK_WAIT,
-                )
-                .await;
-            }
+        if request.method == Method::Put
+            && let Some(precondition) = WritePrecondition::from_headers(&request.headers)?
+        {
+            let data = match &request.body {
+                Some(TransferBody::Bytes(data)) => data.clone(),
+                Some(TransferBody::File(path)) => tokio::fs::read(path)
+                    .await
+                    .with_context(|| format!("reading {}", path.display()))?,
+                Some(TransferBody::Stream(_)) => {
+                    anyhow::bail!("stream body not supported for conditional SFTP writes");
+                }
+                None => Vec::new(),
+            };
+            return atomic::conditional_put(
+                session,
+                remote_path,
+                data,
+                precondition,
+                LOCK_WAIT,
+            )
+            .await;
         }
 
         match request.method {

@@ -18,7 +18,7 @@ use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path};
 
 use anyhow::{Context, Result, bail, ensure};
-use aos_activation::activation::{Action, Invocation};
+use aos_activation::activation::Invocation;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
@@ -35,20 +35,15 @@ pub async fn execute(
     creds: Option<&str>,
     shells: Option<(&str, &str)>,
 ) -> Result<Value> {
-    ensure!(
-        action == "observe" || (action == "apply") == (invocation.action == Action::Apply),
-        "action differs from admitted invocation"
-    );
+    aos_activation::provider::validate_purpose_action(action, invocation.action)?;
     let identity = &invocation.effect.identity;
     ensure!(identity.len() >= 3, "effect identity has no operation");
     let ability = &identity[identity.len() - 3];
     let operation = &identity[identity.len() - 2];
     ensure!(
-        invocation.revision.len() == 64
-            && invocation
-                .revision
-                .bytes()
-                .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase()),
+        format!("sha256:{}", invocation.revision)
+            .parse::<aos_core::Sha256Digest>()
+            .is_ok(),
         "invalid effect revision"
     );
 

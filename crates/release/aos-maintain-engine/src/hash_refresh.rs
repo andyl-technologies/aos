@@ -8,7 +8,7 @@
 
 use std::collections::BTreeSet;
 use std::fs;
-use std::io::{Read as _, Write as _};
+use std::io::Read as _;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
@@ -622,21 +622,8 @@ fn wait_cancellable(child: &mut Child, cancel: &AtomicBool) -> Result<ExitStatus
 }
 
 fn replace_file(path: &Path, mode: u32, contents: &[u8]) -> Result<()> {
-    let parent = path
-        .parent()
-        .ok_or_else(|| anyhow::anyhow!("package owner has no parent directory"))?;
-    let mut temporary = tempfile::NamedTempFile::new_in(parent)
-        .with_context(|| format!("creating replacement for {}", path.display()))?;
-    temporary
-        .as_file_mut()
-        .set_permissions(fs::Permissions::from_mode(mode))?;
-    temporary.write_all(contents)?;
-    temporary.as_file_mut().sync_all()?;
-    temporary
-        .persist(path)
-        .map_err(|error| error.error)
-        .with_context(|| format!("replacing package owner {}", path.display()))?;
-    Ok(())
+    aos_fs::write_atomic(path, contents, aos_fs::AtomicWriteOptions::new().mode(mode))
+        .with_context(|| format!("replacing package owner {}", path.display()))
 }
 
 #[cfg(test)]

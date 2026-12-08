@@ -1,16 +1,15 @@
 ##! strace — System call tracer for Linux
 {
   lib,
-  mkDerivation,
+  mkAutotoolsPackage,
   fetchurl,
   stdenv,
-  gnumake,
   linux-headers,
 }: let
   version = "7.2";
   isLinuxCross = stdenv.isCross && stdenv.hostPlatform.isLinux;
 in
-  mkDerivation {
+  mkAutotoolsPackage {
     platformSupport = lib.packagePlatform.presets.linuxPublic;
     pname = "strace";
     smokeTest = lib.qualification.commandProbe {
@@ -93,7 +92,7 @@ in
       hash = "sha256-S95iRpJokNzugk9uasQqBnUvR9d+UJfYbjwNbUtwn+U=";
     };
 
-    buildDeps = [gnumake] ++ lib.optionals (!isLinuxCross) [linux-headers];
+    buildDeps = lib.optionals (!isLinuxCross) [linux-headers];
     runtimeDeps = [];
     propagatedDeps = [];
 
@@ -104,41 +103,15 @@ in
     hardeningDisable = ["strictflexarrays3"];
     hardeningEnable = ["strictflexarrays1"];
 
-    phases = [
-      {
-        name = "unpack";
-        script = ''
-          tar xf $src
-          cd strace-${version}
-        '';
-      }
-      {
-        name = "configure";
-        script =
-          lib.optionalString isLinuxCross ''
-            # Kernel declarations describe the traced target, not the build
-            # machine selected by executable build-dependency splicing.
-            export C_INCLUDE_PATH="${linux-headers}/include''${C_INCLUDE_PATH:+:$C_INCLUDE_PATH}"
-          ''
-          + ''
-            ./configure \
-              --prefix=$out \
-              --disable-mpers \
-              --enable-static=no
-          '';
-      }
-      {
-        name = "build";
-        script = ''
-          make -j$NIX_BUILD_CORES
-        '';
-      }
-      {
-        name = "install";
-        script = ''
-          make install
-        '';
-      }
+    dontDisableStatic = true;
+    preConfigure = lib.optionalString isLinuxCross ''
+      # Kernel declarations describe the traced target, not the build
+      # machine selected by executable build-dependency splicing.
+      export C_INCLUDE_PATH="${linux-headers}/include''${C_INCLUDE_PATH:+:$C_INCLUDE_PATH}"
+    '';
+    configureFlags = [
+      "--disable-mpers"
+      "--enable-static=no"
     ];
 
     meta = {

@@ -43,12 +43,11 @@ pub(super) fn copies(
     for row in rows {
         let session: String = row.get(2)?;
         let deployment: String = row.get(10)?;
-        if let Some(last) = groups.last_mut() {
-            if last.deployment == deployment && last.session == session {
+        if let Some(last) = groups.last_mut()
+            && last.deployment == deployment && last.session == session {
                 last.copies.push(row);
                 continue;
             }
-        }
         groups.push(SourceGroup {
             deployment,
             session,

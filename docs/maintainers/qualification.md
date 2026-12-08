@@ -1,30 +1,29 @@
 # Release qualification
 
-AOS uses one versioned qualification contract
-([`qualification/`](../../qualification/default.nix)) for every registry and
-destination. Each **destination** selects a named **profile** defining gates,
-claims, soak, review count, matrix completeness, environment fitness, and
-rollout rings. Operators cannot waive individual gates; the only permitted
-relaxation is a signed [profile override](#profile-overrides). Follow the
-[release checklist](release-checklist.md) for sequence and
-[canonical releases](canonical-releases.md) for commands.
+AOS applies one versioned qualification contract
+([`qualification/`](../../qualification/default.nix)) across all registries and
+destinations. Each **destination** selects a **profile** defining gates, claims,
+soak, reviews, matrix completeness, fitness, and rollout rings. Individual gates
+cannot be waived; only a signed [profile override](#profile-overrides) can relax
+overridable fields. See [release checklist](release-checklist.md) and
+[canonical releases](canonical-releases.md).
 
 ## Pages
 
 | Page | Contents |
 | --- | --- |
-| [Qualification support matrix and acceptance checks](qualification-acceptance.md) | Assurance levels, test axes, required coverage, per-target acceptance checks, and package roles |
-| [Qualification results and approvals](qualification-results.md) | Requirements, scoped gate digests, release journal, collecting/reviewing/signing reports, reuse, and release records |
-| [Qualification executors](qualification-executors.md) | Executor packaging, ability/image/container scenarios, request/report schemas, and operator setup |
+| [Qualification support matrix and acceptance checks](qualification-acceptance.md) | Assurance levels, test axes, coverage, acceptance checks, package roles |
+| [Qualification results and approvals](qualification-results.md) | Requirements, gate digests, journal, review/signing, reuse, release records |
+| [Qualification executors](qualification-executors.md) | Executor packaging, ability/image/container scenarios, schemas, operator setup |
 
 ## Destinations and profiles
 
 ### Surfaces and destinations
 
-A **surface** is a `staging` or `production` endpoint (AOS Hub deployment or
-[static origin](#static-surfaces)), independent of unpublished
+A **surface** is a `staging` or `production` endpoint (Hub or
+[static origin](#static-surfaces)), distinct from
 [release stages](../engineering/registry/release-stages.md). A **destination**
-is `<surface role>/<channel>` within the plan's registry:
+is `<surface role>/<channel>`:
 
 | Destination | Registry tier | Profile | Published after |
 | --- | --- | --- | --- |
@@ -34,10 +33,10 @@ is `<surface role>/<channel>` within the plan's registry:
 | `production/candidate` | production | `functional` | staging publication |
 | `production/stable` | production | `soak` | staging publication |
 
-Per-train channels (e.g. `stable-2026.3`) select the destination of their
-prefix. Version class restricts planned destinations: `-dev.YYYYMMDD.N` plans
-`edge` only; `-rc.N` plans `candidate` only; final `YYYY.M.P` plans `candidate`
-and `stable` (same bundle); qualification snapshots plan none.
+Per-train channels (`stable-2026.3`) inherit their prefix destination. Version
+class restricts destinations: `-dev.YYYYMMDD.N` plans `edge` only; `-rc.N` plans
+`candidate` only; final `YYYY.M.P` plans `candidate` and `stable` (same bundle);
+snapshots plan none.
 
 ### Profiles
 
@@ -52,25 +51,22 @@ Defined in [`qualification/modules/profiles.nix`](../../qualification/modules/pr
 
 - **Native ability requirements:** `ability-native-activation`,
   `ability-native-kubernetes`, `ability-native-recovery`,
-  `ability-crucible-baseline`, and `ability-native-adapter-matrix`.
-- **Floors (enforced in Nix and Rust):** every profile requires
-  `build-integrity`; `qualified` claims require `rollout-observation` and soak
-  `>= 1` day; rings strictly increase and end at 256; candidate/stable
-  destinations with claims require `>= 1` reviewer (`release-evidence` key).
-- **Hold points:** `staging/*` runs `build` only; `production/edge` adds
-  staging-phase tests (changed targets/cells); `production/candidate` tests all
-  targets/cells at staging plus `rollout-health`; `production/stable` adds
-  per-ring `rollout-health`, 7-day soak `complete`-phase tests, and threshold
-  completion approvals. Non-`soak` destinations complete automatically on their
-  final ring.
+  `ability-crucible-baseline`, `ability-native-adapter-matrix`.
+- **Floors (Nix + Rust):** every profile requires `build-integrity`; `qualified`
+  requires `rollout-observation` and soak `>= 1` day; rings strictly increase to
+  256; candidate/stable with claims require `>= 1` `release-evidence` reviewer.
+- **Hold points:** `staging/*` runs `build`; `production/edge` tests changed
+  targets/cells; `production/candidate` tests all targets/cells plus
+  `rollout-health`; `production/stable` adds per-ring `rollout-health`, 7-day
+  soak `complete` tests, and threshold completion approvals. Non-`soak`
+  destinations complete on their final ring.
 
 ### Change scoping
 
-`smoke` scopes obligations via `aos.release.change-scope/v1` comparing image,
-OCI, and per-cell package digests against the predecessor manifest. `qualify-run`
-and publication recompute it from the finalized manifest and fail on
-disagreement. Missing predecessor or qualification-snapshot predecessor marks
-everything affected; non-scoped profiles ignore change scope.
+`smoke` computes `aos.release.change-scope/v1` from image, OCI, and per-cell
+package digests against the predecessor manifest. `qualify-run` and publication
+recompute it and fail closed on drift; missing or snapshot predecessors mark
+everything affected.
 
 ```json
 {
@@ -85,11 +81,10 @@ everything affected; non-scoped profiles ignore change scope.
 
 ### Fitness attestations
 
-Periodic recovery drills (`aos.release.fitness-attestation/v1`, stored under
-`<fitness_root>/<kind>/<performed_at>.json` signed by `release-evidence`)
-replace per-release recovery exercises. Automated kinds expire after **14 days**;
-operator kinds expire after **90 days**. Any binding mismatch invalidates an
-attestation regardless of age.
+Signed recovery drills (`aos.release.fitness-attestation/v1` at
+`<fitness_root>/<kind>/<performed_at>.json`, signed by `release-evidence`)
+replace per-release drills. Automated kinds expire after **14 days**; operator
+kinds after **90 days**. Any live binding mismatch invalidates an attestation.
 
 | Kind | Runner | Bindings | Required checks |
 | --- | --- | --- | --- |
@@ -99,20 +94,20 @@ attestation regardless of age.
 | `hub-restore` | operator (quarterly) | `surface`, `hub-schema` | `isolated-hub-restore`, `portable-database-export-import`, `anonymous-readback-of-restored-deployment` |
 | `key-rotation` | operator (quarterly) | `signer-roster`, `surface` | `registry-key-rotation-trust-continuity`, `unauthorized-replacement-rejected`, `interrupted-publication-single-final-state` |
 
-Bindings compare against live values: `surface` (Hub deployment ID or static
-`.aos-surface`), `hub-schema` (Hub schema version, or `null` for static
-surfaces), `signer-roster` (canonical `aos.release.signer-roster/v1` digest),
-`tooling` (release tooling closure store-path digest), and `alert-config`
-(`[alert]` config digest). Record operator drills via `aos maintain release
-fitness run <kind> --report PATH` (strict `aos.release.fitness-report/v1`; keep
-the raw report in restricted storage — the attestation carries only its
-`evidence_digest`). See [fitness exercises](release-checklist.md#fitness-exercises).
+Live bindings: `surface` (Hub deployment ID or `.aos-surface`), `hub-schema`
+(Hub schema version or `null` for static), `signer-roster`
+(`aos.release.signer-roster/v1` digest), `tooling` (closure store-path digest),
+and `alert-config` (`[alert]` digest). Record operator drills with
+`aos maintain release fitness run <kind> --report PATH`
+(`aos.release.fitness-report/v1`; keep raw reports restricted, as the
+attestation stores only `evidence_digest`). See
+[fitness exercises](release-checklist.md#fitness-exercises).
 
 ### Profile overrides
 
-An emergency relaxes **only** fields marked overridable (`soak_seconds >= 86400`
-and `rings` ending at 256 on `production/stable`) via threshold
-`release-evidence` signatures over `aos.release.profile-override/v1`:
+Threshold `release-evidence` signatures over `aos.release.profile-override/v1`
+may relax **only** `soak_seconds >= 86400` and `rings` (ending at 256) on
+`production/stable`:
 
 ```json
 {
@@ -129,37 +124,34 @@ and `rings` ending at 256 on `production/stable`) via threshold
 ```
 
 Overrides never waive gates, claims, reviews, matrix completeness, transaction
-review, fitness, thresholds, authorization, read-back, or staging-before-production.
-Because the plan embeds override digests, overrides must be supplied before
-building (allowing a reviewed `<prefix>hotfix-*` branch per
-[generate the plan](release-step-commands.md#generate-the-plan)); post-build
-overrides fail closed.
+review, fitness, thresholds, authorization, read-back, or staging-first order.
+Must be supplied before building (enabling an overridden `<prefix>hotfix-*`
+branch per [generate the plan](release-step-commands.md#generate-the-plan));
+post-build overrides fail closed.
 
 ## Inspecting contracts, static surfaces, and train support
 
-Inspect or export the contract (`aos.release.qualification-contract/v1`,
-embedded in `aos.release.plan/v1` by `new`):
+Inspect the exported contract (`aos.release.qualification-contract/v1`):
 
 ```sh
 aos maintain release step contract --registry andyl/main --to production/stable
 ```
 
-Every plan binds a `qualification_predecessor` (retained signed bundle + keys
-for change scoping and image update executors; first public releases use a
+Plans bind `qualification_predecessor` (first public releases use a
 [qualification snapshot](release-step-commands.md#create-a-first-qualification-predecessor)).
 
 ### Static surfaces
 
-All requirements apply unchanged to [static origins](release-static-surfaces.md#static-surfaces)
-(filesystem, S3, SFTP read back over HTTPS or `file://`): surface identity
-comes from `<readback>/.aos-surface`, receipts are `aos.release.publication-receipt/v1`
-signed by `surface-receipt`, `hub-schema` binding is `null`, and `hub-restore`
-restores origin objects + generation records into isolation.
+Requirements apply identically to [static origins](release-static-surfaces.md#static-surfaces)
+(filesystem/S3/SFTP with HTTPS or `file://` read-back): surface identity is
+`<readback>/.aos-surface`, receipts are `aos.release.publication-receipt/v1`
+signed by `surface-receipt`, `hub-schema` is `null`, and `hub-restore` restores
+origin objects and generation records into isolation.
 
 ### Release-train support
 
 Declared in [`qualification/modules/support.nix`](../../qualification/modules/support.nix)
-and carried in the exported contract and signed `registry.toml` `[support]`:
+and published in signed `registry.toml` `[support]`:
 
 ```nix
 qualification.support = {
@@ -168,14 +160,10 @@ qualification.support = {
 };
 ```
 
-A stable release `major.minor.patch` belongs to train `major.minor`. `master`
-declares `default`; each `train/YYYY.M` branch declares only its own
-`trains."YYYY.M"` (registry finalization rejects contracts naming another train,
-so backports can extend only their own train). Validated in Nix and Rust (no
-leading-zero train keys, valid dates, LTS requires `supported_until`, rolling
-count `> 0`).
-
-Contract changes are reviewed as release-authority changes; historical policy
-bytes are retained per release, and unknown schemas fail closed. The assurance
-structure draws on ISO/IEC/IEEE 15026-2 and ISO/IEC 25010 as engineering
-references, not formal certification claims.
+`major.minor.patch` belongs to train `major.minor`. `master` declares `default`;
+`train/YYYY.M` branches declare only `trains."YYYY.M"` (finalization rejects
+foreign trains). Validated in Nix and Rust (no leading zeros, valid dates, LTS
+requires `supported_until`, rolling count `> 0`). Contract changes are
+release-authority changes; unknown schemas fail closed. The assurance structure
+references ISO/IEC/IEEE 15026-2 and ISO/IEC 25010 as engineering guides, not
+formal certifications.

@@ -115,9 +115,9 @@ impl DirectHubControl {
     /// Refuses direct-required, unknown or failed policy discovery without
     /// exposing the response or credential.
     pub async fn require_legacy_transport(&self) -> Result<(), DirectClientError> {
-        let reply: aos_hub_api::WhoAmIResponse = self
+        let reply = self
             .publication_call(
-                super::HubTopologyMethod::WhoAmI,
+                super::hub_rpc::WhoAmI,
                 &aos_hub_api::WhoAmIRequest {},
                 MAX_DIRECT_CONTROL_BYTES,
             )
@@ -239,29 +239,13 @@ impl DirectHubControl {
         decode_direct_control(&bytes).map_err(|_| DirectClientError::Invalid)
     }
 
-    pub(super) async fn publication_call<T: Serialize, R: DeserializeOwned>(
+    pub(super) async fn publication_call<M: PublicationRpc>(
         &self,
-        method: super::HubTopologyMethod,
-        request: &T,
+        _method: M,
+        request: &M::Request,
         maximum_reply: usize,
-    ) -> Result<R, DirectClientError> {
-        use super::HubTopologyMethod::*;
-        if !matches!(
-            method,
-            GetRegistry
-                | ListRegistryPublications
-                | GetRegistryPublication
-                | BeginRegistryPublicationManifest
-                | AppendRegistryPublicationManifest
-                | SealRegistryPublicationManifest
-                | CommitRegistryPublication
-                | WhoAmI
-        ) {
-            return Err(DirectClientError::Invalid);
-        }
-        let bytes = self
-            .post_bytes(method.path(), request, maximum_reply)
-            .await?;
+    ) -> Result<M::Response, DirectClientError> {
+        let bytes = self.post_bytes(M::method(), request, maximum_reply).await?;
         serde_json::from_slice(&bytes).map_err(|_| DirectClientError::Invalid)
     }
 
@@ -412,3 +396,16 @@ impl DirectUploadControl for DirectHubControl {
         Ok(response)
     }
 }
+
+/// Closed subset of Hub RPC markers permitted on the credential-confined
+/// direct-publication control channel.
+pub(super) trait PublicationRpc: super::HubRpc + Copy {}
+
+impl PublicationRpc for super::hub_rpc::GetRegistry {}
+impl PublicationRpc for super::hub_rpc::ListRegistryPublications {}
+impl PublicationRpc for super::hub_rpc::GetRegistryPublication {}
+impl PublicationRpc for super::hub_rpc::BeginRegistryPublicationManifest {}
+impl PublicationRpc for super::hub_rpc::AppendRegistryPublicationManifest {}
+impl PublicationRpc for super::hub_rpc::SealRegistryPublicationManifest {}
+impl PublicationRpc for super::hub_rpc::CommitRegistryPublication {}
+impl PublicationRpc for super::hub_rpc::WhoAmI {}

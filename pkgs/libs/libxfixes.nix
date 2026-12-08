@@ -1,19 +1,18 @@
 ##! X11 region and cursor extension library
 {
-  mkDerivation,
+  mkAutotoolsPackage,
   libxcb,
   libxau,
   libxdmcp,
   fetchurl,
   buildPackages,
-  stdenv,
   lib,
   xorgproto,
   libx11,
 }: let
   version = "6.0.1";
 in
-  mkDerivation {
+  mkAutotoolsPackage {
     platformSupport = lib.packagePlatform.presets.linuxAndDarwinPublic;
     pname = "libxfixes";
     inherit version;
@@ -23,52 +22,18 @@ in
       hash = "sha256-tpX5PNJJlCGrAtInREWOZQzMiMHUyBMNYCACE6vALVg=";
     };
 
-    buildDeps = [buildPackages.gnumake buildPackages.pkg-config];
+    buildDeps = [buildPackages.pkg-config];
     runtimeDeps = [xorgproto libx11];
     # Libtool archives carry the complete static-link transport closure.
     # Preserve those library references through the runtime scrub phase.
     propagatedDeps = [libxcb libxau libxdmcp libx11];
 
-    phases =
-      [
-        {
-          name = "unpack";
-          script = ''
-            tar xf "$src"
-            cd libXfixes-${version}
-          '';
-        }
-        {
-          name = "configure";
-          script = ''
-            $CONFIG_SHELL ./configure $configureFlags --prefix="$out"
-          '';
-        }
-        {
-          name = "build";
-          script = ''
-            make -j"$NIX_BUILD_CORES"
-          '';
-        }
-      ]
-      ++ lib.optionals (!stdenv.isCross) [
-        {
-          name = "check";
-          script = ''
-            make check
-          '';
-        }
-      ]
-      ++ [
-        {
-          name = "install";
-          script = ''
-            make install
-            mkdir -p "$out/share/licenses/libxfixes"
-            cp COPYING "$out/share/licenses/libxfixes/"
-          '';
-        }
-      ];
+    dontDisableStatic = true;
+    doCheck = true;
+    postInstall = ''
+      mkdir -p "$out/share/licenses/libxfixes"
+      cp COPYING "$out/share/licenses/libxfixes/"
+    '';
 
     meta = {
       description = "X11 region and cursor extension library";

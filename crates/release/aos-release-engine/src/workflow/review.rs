@@ -527,3 +527,171 @@ async fn approve_completion(
     ));
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+    use std::time::UNIX_EPOCH;
+
+    use aos_release_format::plan::SurfaceRole;
+    use aos_release_format::qualification::claims::{
+        AssuranceLevel, ClaimDisposition, ClaimOutcome,
+    };
+    use aos_release_format::qualification::QualificationPhase;
+
+    use super::super::planner::{AdvancedRing, PhaseFacts};
+    use super::*;
+
+    fn ready_for_completion_facts() -> DestinationFacts {
+        let mut phases = BTreeMap::new();
+        phases.insert(
+            Phase::Complete,
+            PhaseFacts {
+                has_cases: true,
+                prepared: true,
+                accepted_reviews: 2,
+                rejected: false,
+                signed: true,
+                stale: false,
+            },
+        );
+        DestinationFacts {
+            name: "production/stable".to_owned(),
+            surface: SurfaceRole::Production,
+            state: Some(ReleaseState::Rolling),
+            uploaded_candidate: None,
+            after_blocker: None,
+            bootstrap_blocker: None,
+            fitness_blocker: None,
+            surface_metadata: None,
+            review_threshold: 2,
+            phases,
+            ring_observations: vec![300, 600],
+            advanced: vec![
+                AdvancedRing {
+                    ring: 1,
+                    committed_at: UNIX_EPOCH,
+                },
+                AdvancedRing {
+                    ring: 2,
+                    committed_at: UNIX_EPOCH,
+                },
+            ],
+            published_at: Some(UNIX_EPOCH),
+            soak_seconds: 0,
+            requires_completion: true,
+            completion_threshold: 2,
+            completion_approvals: 1,
+        }
+    }
+
+    #[test]
+    fn awaits_completion_enforces_state_rings_phase_and_threshold_boundaries() {
+        let base = ready_for_completion_facts();
+        assert!(awaits_completion(&base));
+
+        let mut wrong_state = base.clone();
+        wrong_state.state = Some(ReleaseState::Published);
+        assert!(!awaits_completion(&wrong_state));
+
+        let mut no_completion = base.clone();
+        no_completion.requires_completion = false;
+        assert!(!awaits_completion(&no_completion));
+
+        let mut rings_pending = base.clone();
+        rings_pending.advanced.pop();
+        assert!(!awaits_completion(&rings_pending));
+
+        let mut unsigned_complete = base.clone();
+        unsigned_complete
+            .phases
+            .get_mut(&Phase::Complete)
+            .unwrap()
+            .signed = false;
+        assert!(!awaits_completion(&unsigned_complete));
+
+        let mut stale_complete = base.clone();
+        stale_complete
+            .phases
+            .get_mut(&Phase::Complete)
+            .unwrap()
+            .stale = true;
+        assert!(!awaits_completion(&stale_complete));
+
+        let mut no_cases_complete = base.clone();
+        let complete = no_cases_complete.phases.get_mut(&Phase::Complete).unwrap();
+        complete.has_cases = false;
+        complete.signed = false;
+        assert!(awaits_completion(&no_cases_complete));
+
+        let mut threshold_met = base.clone();
+        threshold_met.completion_approvals = threshold_met.completion_threshold;
+        assert!(!awaits_completion(&threshold_met));
+    }
+
+    #[test]
+    fn report_summary_renders_empty_and_claim_lines() {
+        let plan_digest = Sha256Digest::of_bytes(b"plan");
+        let report_digest = Sha256Digest::of_bytes(b"report");
+        let base_report = QualificationReport {
+            claims: Vec::new(),
+            destination: "production/stable".to_owned(),
+            phase: QualificationPhase::Staging,
+            admitted_at: "2026-01-01T00:00:00Z".to_owned(),
+            schema_version: "aos.release.qualification-report/v1".to_owned(),
+            staging_receipt_digest: Sha256Digest::of_bytes(b"staging"),
+            manifest_digest: Sha256Digest::of_bytes(b"manifest"),
+            evidence: Vec::new(),
+        };
+
+        let empty_lines = report_summary(
+            "production/stable",
+            Phase::Staging,
+            plan_digest,
+            report_digest,
+            &base_report,
+        );
+        assert!(empty_lines.iter().any(|l| l == "Destination: production/stable"));
+        assert!(empty_lines.iter().any(|l| l == "Cases: none selected at this hold point"));
+
+        let mut with_claims = base_report;
+        with_claims.claims = vec![
+            ClaimOutcome {
+                case_id: "vm-boot".to_owned(),
+                claim_id: "boot-health".to_owned(),
+                required_assurance: AssuranceLevel::A2,
+                achieved_assurance: AssuranceLevel::A2,
+                disposition: ClaimDisposition::Passed,
+                blocks_release: true,
+                environment_digest: None,
+            },
+            ClaimOutcome {
+                case_id: "advisory".to_owned(),
+                claim_id: "advisory-note".to_owned(),
+                required_assurance: AssuranceLevel::A1,
+                achieved_assurance: AssuranceLevel::A1,
+                disposition: ClaimDisposition::Passed,
+                blocks_release: false,
+                environment_digest: None,
+            },
+        ];
+        let claim_lines = report_summary(
+            "production/stable",
+            Phase::Rollout(1),
+            plan_digest,
+            report_digest,
+            &with_claims,
+        );
+        assert!(!claim_lines.iter().any(|l| l.contains("none selected")));
+        assert!(
+            claim_lines
+                .iter()
+                .any(|l| l.contains("vm-boot boot-health") && l.ends_with(" (blocking)"))
+        );
+        assert!(
+            claim_lines
+                .iter()
+                .any(|l| l.contains("advisory advisory-note") && !l.ends_with(" (blocking)"))
+        );
+    }
+}

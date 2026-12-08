@@ -1,238 +1,164 @@
 # Implementation and validation
 
-## Delivery sequence
-
-Each phase must keep Native-only and Worker-only modes buildable and tested.
-Hybrid is a third, explicit deployment mode with one canonical Hub API; it
-must not fork business rules or database queries into the edge Worker.
-
-1. **Measure the current paths.** Capture cold and warm logged-in page traces,
-   concurrent upload impact, index byte flows, request hop counts, and costs in
-   staging. Record the client region, Worker colo, Durable Object location,
-   request class, dataset, and test window. This is the baseline for the later
-   acceptance gates.
-2. **Enable Native PostgreSQL serving.** Wire the existing PostgreSQL backend
-   into Native `serve` and administrative commands, add connection and migration
-   controls, and qualify the Hub schema and critical transactions against a
-   real PostgreSQL service. Keep local SQLite as the Native-only default.
-3. **Add the hybrid edge.** Add a Worker mode whose public routes distinguish
-   cacheable delivery, Worker-owned byte paths, and Native-owned control/API/Web
-   paths. Implement private-origin authentication, canonical public origin and
-   client context forwarding, bounded body and response handling, release
-   compatibility probes, and cache invalidation after authoritative commits.
-4. **Add the storage-work protocol.** Introduce typed inspection, query,
-   upload, inventory, and conditional-delete contracts with bounded plans and
-   results. Connect Native orchestration to the Worker executor; retain local
-   adapters for Native-only and Worker-only. Validate R2 first and S3 through
-   the same binding contract before claiming S3 support.
-5. **Move bulk workflows.** Update indexing and publication first, then
-   downloads, OCI, inventory, mirroring, and GC. Ensure each workflow's SQL
-   commit checks the relevant surface and binding revisions. Add object-scoped
-   parse caches only after the uncached protocol is correct and measured.
-6. **Qualify and deploy staging.** Provision a fresh hybrid instance, initialize
-   it, republish needed data, and run the real browser, API, CLI, Nix-cache,
-   image, and OCI paths under simultaneous bulk work. Add deployment automation
-   and an operator runbook for the GCP and Cloudflare halves.
-7. **Add portability.** Implement the whole-Hub snapshot format and CLI restore
-   checks described in [state and portability](state-deployment-and-portability.md).
-   This phase can follow initial staging qualification. An admin UI wizard can
-   follow the command and restore protocol.
+Hybrid is a third, explicit Hub deployment mode alongside Native-only and
+Worker-only. All three modes share one canonical Hub API and domain service;
+hybrid does not fork business rules or database queries into the edge Worker.
 
 ## Code boundaries
 
-The shared router and domain services in `aos-hub-service` remain the source of
-API and authorization behavior. `aos-hub-native` (the `aos-hub` binary) owns
-PostgreSQL connections, background orchestration, and the trusted origin server.
-`aos-hub-worker` owns public ingress, safe cache and shielding, object byte
-paths, and the storage executor. The storage-work request and result schemas
-belong in a shared, runtime-neutral crate or protocol module. The Native caller
-uses a client adapter; Worker-only can call an in-process adapter rather than
-HTTP to itself.
+| Crate | Hybrid responsibility |
+| --- | --- |
+| `crates/hub/aos-hub-service` | Canonical HTTP/Connect-JSON router, IAM, authorization, indexer, publication, and retention/GC domain logic. |
+| `crates/hub/aos-hub-db` | PostgreSQL and SQLite `Database` backends, schema migrations, and the shared, runtime-neutral `StorageWorkPlan` / `StorageWorkOperation` wire protocol (`src/storage_work.rs`). |
+| `crates/hub/aos-hub-native` | The `aos-hub` binary: `--topology hybrid` / `HUB_TOPOLOGY=hybrid` serving against PostgreSQL, verified edge ingress context, background orchestration, remote storage-work client, and Cloudflare Worker configuration/activation commands. |
+| `crates/hub/aos-hub-worker` | Public edge ingress (`HUB_TOPOLOGY = "hybrid"`), static console assets, safe public caching and shielding, object byte paths, direct-upload staging/verification, Durable Object mutation guards, and the `/_internal/storage/v1/*` executor. |
+| `crates/hub/aos-hub-console` | Shared web console bundle built from the same commit for both Native and Worker; Native checks the Worker's `console_asset_version` capability before opening its listener. |
 
-The existing `SurfaceProvider`/`SurfaceFetch` and `SurfaceWriteProvider` seams
-can support local and remote adapters, but the indexer cannot remain a sequence
-of full-object `fetch` calls in hybrid. Add a typed inspection/query port for
-the narrow data the indexer needs, with local implementations for the existing
-modes. Keep signature, trust-root, monotonic-floor, and database-commit
-decisions in the canonical Hub code. Remote parse results are untrusted inputs
-that Native validates before committing authoritative state.
+Storage access crosses the runtime boundary through typed storage-work ports
+rather than raw bulk object fetches:
 
-The GCP application platform in `infra` should own the Native service and
-database deployment. AOS Hub should publish the runtime configuration and
-health/compatibility contracts that platform needs, without making provider
-provisioning part of the request path. The Cloudflare deployment code gains a
-hybrid profile for the public Worker and its object bindings. The two artifacts
-carry compatible protocol versions and one deployment identity; a mismatched
-pair fails readiness rather than serving partially. Infrastructure registration
-also owns the Cloudflare buckets, upload CORS, lifecycle rules, verification
-queues, and automated credential bootstrap described in the
-[deployment contract](state-deployment-and-portability.md#cloudflare-resource-provisioning).
-Provider module tests and emulated fleet tests qualify configuration and local
-behavior separately from the final hosted provider and performance gates.
+- **Indexing and inspection:** `aos-hub-service` drives indexing through
+  `SurfaceFetch` (including `fetch_metadata_batch`) and typed inspection
+  operations. Native-only and Worker-only use in-process adapters; hybrid uses
+  the remote storage-work client in `aos-hub-native/src/storage_work.rs` to
+  execute batched metadata reads (`inspect_metadata_objects`), documentation
+  parsing (`inspect_documentation`, `inspect_documentation_content`), Git and
+  pack inspection, and streaming hashes beside storage. Native validates every
+  remote result before committing SQL.
+- **Mutations, uploads, and GC:** Direct uploads, inline visibility writes,
+  OCI manifest/blob publication, inventory scans, mirroring, and conditional
+  deletes route bulk bytes through Worker storage adapters and per-key mutation
+  guards while Native retains admission, quota, revision fencing, and SQL
+  commits.
+- **Deployment packaging:** Companion infrastructure owns GCP Native service
+  and Cloud SQL provisioning alongside Cloudflare R2 buckets, upload CORS,
+  lifecycle rules, queues, and automated credential bootstrap described in the
+  [deployment contract](state-deployment-and-portability.md#cloudflare-resource-provisioning).
+  AOS publishes the container images (`container-aos-hub-oci`,
+  `container-aos-hub-bootstrap-oci`) and Worker profile renderer
+  (`aos-hub worker render-hybrid-config`). Native and Worker negotiate protocol
+  versions, console asset identity, and deployment identity at startup; a
+  mismatch fails readiness closed.
 
-## Acceptance gates
+## Validation suites and acceptance gates
 
-The initial staging test must exercise a simple logged-in page, parallel
-multipart uploads to the same registry and to several registries, large
-immutable downloads, indexing a full release, inventory, and GC. At minimum,
-record p50/p95/p99 time to first byte, throughput, errors, SQL pool usage,
-cross-cloud request count, bytes on each hop, cache hits, Worker CPU and
-duration, and object-store requests. Compare with the current Worker-only and
-Native-only baselines under the same data and client region.
+Local contract coverage runs against source-built components separately from
+hosted provider qualification:
 
-- A simple warm authenticated page should reach p95 time to first byte below
-  500 ms and p99 below 1 second from the primary test region. A parallel upload
-  run should not raise its p95 by more than 25% over the no-upload baseline.
-  If the target is missed, the measured stage and hop must be identified before
-  hybrid is promoted.
-- No complete bulk object body (NAR, image, bundle, OCI layer, upload, or
-  mirror copy) may transit Native in hybrid. An explicitly bounded signed
-  metadata payload or object slice needed for Native verification is allowed
-  and measured. GCP outbound storage traffic consists of bounded plans and
-  control responses; inbound storage traffic consists of bounded projections
-  and verification inputs. Measure response-size distributions and alert on
-  unexpectedly large storage-work payloads.
-- Indexing must show bounded, batched cross-cloud work; the number of
-  Native-to-Worker calls and bytes must be recorded per release. Large bundles
-  must be parsed or projected on the storage side. The same signed fixtures
-  must produce identical authoritative indexes across all runtime modes.
-- Concurrent uploads must not serialize through a single Durable Object or
-  database transaction while bytes are moving. A publication or inventory
-  pointer changes only after object verification and an authoritative commit.
-- Public immutable cache hits may survive a Native outage if their identity
-  and authorization are independently valid. Authenticated control and private
-  reads fail closed when Native or its authorization state is unavailable.
-  Storage-work plans with expired or stale binding generations are rejected.
-- Native-only and Worker-only retain their existing public API semantics, URL
-  shapes, authorization behavior, and storage integrity checks. Cross-mode
-  contract tests run from the same fixtures and compare observable results.
+- `checks.fleet.hub-native-container` qualifies the Native Hub container image
+  in AOS-built containerd/runc.
+- `tests/fleet/hub-hybrid.nix` runs a multi-VM contract test with separate
+  client, PostgreSQL Native Hub, Miniflare/workerd Worker with R2 emulation,
+  and Garage S3 machines, comparing hybrid against Worker-only on the same
+  signed fixtures.
+- Rust unit and integration tests across `aos-hub-db`, `aos-hub-service`,
+  `aos-hub-native`, and `aos-hub-worker` verify protocol codecs, fencing,
+  idempotency, and failure modes.
+
+Hosted staging and production promotion requires measured evidence on the real
+Cloudflare Worker, Cloud SQL PostgreSQL, and R2/S3 providers covering browser
+pages, parallel multipart uploads, large immutable downloads, full release
+indexing, inventory, mirroring, and GC. Record p50/p95/p99 TTFB, throughput,
+errors, SQL pool usage, cross-cloud request counts, bytes per network boundary,
+cache hits, Worker CPU/duration, and object-store requests against the
+Worker-only and Native-only baselines:
+
+- **Authenticated page latency:** Warm authenticated pages target p95 TTFB
+  below 500 ms and p99 below 1 s from the primary test region; concurrent
+  uploads may not raise p95 by more than 25% over the no-upload baseline.
+- **Zero bulk transit through Native:** No complete NAR, image, bundle, OCI
+  layer, upload body, or mirror copy transits Native. GCP outbound traffic is
+  bounded plans and control responses; inbound traffic is bounded projections
+  and verification inputs. Application byte accounting retains offered plan
+  bytes and observed response-body bytes on cancelled or rejected exchanges,
+  separately from validated-result and storage-source counters, and marks
+  discarded unread HTTP error bodies. Provider network telemetry remains
+  authoritative for billed wire bytes across R2 and S3 boundaries.
+- **Bounded, parity-checked indexing:** Indexing batches cross-cloud calls,
+  parses large bundles beside storage, and produces identical authoritative
+  indexes across Native-only, Worker-only, and hybrid from the same signed
+  fixtures.
+- **Concurrent uploads and fail-closed isolation:** Uploads do not serialize
+  through a single Durable Object or SQL transaction while bytes move. Public
+  immutable cache hits may survive a Native outage only when identity and
+  authorization are independently valid; authenticated control, private reads,
+  and stale binding generations fail closed.
 
 ### External admission scale and safety
 
-Managed external execution is a separate launch gate. Metadata publication,
-Watermark, SQL acknowledgement or the fixed-ledger foundation alone cannot pass
-it. Declare the execution policy, protocol/key boundaries and each workload's
-accepted throughput/latency/error envelope before qualification.
+Managed external execution is a separate launch gate that requires declaring
+the execution policy, protocol/key boundaries, and workload envelopes before
+qualification. Metadata publication, Watermark checks, or SQL acknowledgement
+alone do not satisfy it.
 
-For bounded leases, record configured TTL `T` and actual renewal interval `R`,
-minimum/maximum allowed TTL, qualified clock/dispatch uncertainty, maximum active
-exact renewal cohorts `C`, cache/region/isolate cold-start fanout,
-refresh retry bounds and a measured issuer RPC/CPU/durable-commit budget with
-headroom. Steady renewal is approximately `C/R` calls per second, not a request
-per object. The ideal `C/T` model applies only to expiry-spaced renewal; early
-renewal/jitter can make `R < T`. Duplicate caches and cold starts increase calls.
-The cohort includes
-association, purpose, executor, prefix and effect restrictions. Test:
+For `bounded_lease`, record configured TTL `T`, actual renewal interval `R`,
+min/max TTL, qualified clock and dispatch uncertainty, maximum active exact
+renewal cohorts `C` (scoped by association, purpose, executor, prefix, and
+effect), cold-start fanout, retry bounds, and issuer RPC/CPU/commit headroom.
+Steady renewal approximates `C/R` calls/s (early refresh or jitter can make
+`R < T`, and cold isolates increase fanout). Qualification covers:
 
-- Steady traffic at the declared maximum `C`, using the shortest configured TTL;
-  renewal coalescing/jitter must fit the measured issuer budget and preserve
-  concurrent control/cutoff latency. Also test the largest TTL and attestation
-  expiry cap to establish the actual longest revocation window.
-- Simultaneous cold cohorts, regional/isolate startup and retry storms at the
-  declared fanout. Record actual renewal calls, queue time and p50/p95/p99,
-  signature CPU, bytes and commits. No assumed fleet-wide shared cache; no
-  unbounded refresh retries or issuance from a cached/unsigned epoch.
-- Many independent keys plus declared worst per-key/session bursts, tiny-object
-  writes and parallel multipart parts. Trace actual stage latency and RPCs:
-  ordinary leased effects have no global identity or per-effect issuer round
-  trip, and no gate holds streaming bodies serially. Bound each hot guard/session
-  and record backpressure/errors rather than claiming unlimited bucket scale.
-- An issuer outage through token expiry, verifier/key rotation, lagging or rolled
-  back clocks, and executor pause at the final expiry check. New dispatch fails
-  closed when time/continuation bounds or renewed tokens cannot be established.
+- Steady traffic at maximum `C` with the shortest TTL (checking coalescing and
+  concurrent control/cutoff latency) and with the largest TTL plus attestation
+  expiry cap (establishing the longest revocation window).
+- Simultaneous cold cohorts, regional/isolate startup, and retry storms with
+  recorded queue wait, p50/p95/p99 latency, signature CPU, bytes, and SQLite
+  commits—without assuming a fleet-wide cache or unbounded retries.
+- Many independent keys plus worst-case per-key/session bursts, small writes,
+  and parallel multipart parts, verifying no per-effect issuer round trip and
+  no serial streaming gate.
+- Issuer outage through token expiry, verifier/key rotation, clock lag or
+  rollback, and executor pause at the final expiry check, failing closed when
+  bounds cannot be established.
+- Fault injection for pre/post-issuance denial, lost replies, stale leases,
+  same-generation forks, cutoff/reopen, credential rotation with unknown late
+  I/O, duplicate part attempts, session freeze against in-flight parts,
+  receipt-persistence failure, byte-identical recreation, SQL restore, and
+  runtime restart. Neither HEAD nor TTL may settle an unknown effect.
+- All-writer audit across Native-only, Worker-only, and hybrid producers,
+  issuer key isolation, refusal of direct final-key presigned PUTs, and
+  lifetime-preserving partition history. Authority-wide drain requires complete
+  partitioned guard-directory settlement rather than SQL or provider listing.
 
-Correctness qualification injects denial before/after issuance, lost issuance
-replies, old lease use at unseen and advanced keys, same-generation forks,
-cutoff/reopen and credential rotation while an old key has unknown late provider
-I/O. The recorded cutoff must include every issued token; it never reports drain.
-Prove other eligible keys resume only after cutoff and reviewed exclusivity,
-while unknown keys, incarnations and receipts survive. Exercise duplicate part
-attempts, session freeze against in-flight parts, unknown create/abort/completion,
-receipt-persistence failure, byte-identical recreation, SQL restore and actual
-runtime restart/persistence. A provider HEAD or TTL must settle no unknown effect.
+Qualify `immediate_reservation` separately for any strict purpose, including
+Begin/Settle rates, unresolved accounting, and generation rollover costs.
+Neither policy enables external DELETE until every visible writer, frozen
+claim/receipt chain, and actual provider deletion semantics are qualified.
 
-Audit every Native-only, Worker-only and Hybrid producer, retained writer,
-alternate alias and presigned path at actual dispatch. Uncoordinated writers and
-already issued bypass capabilities must be excluded before managed activation.
-Prove issuer private-key isolation, verifier-only object execution, exact ordinary
-application authorization and all immutable input projections. Direct final-key
-presigned PUT and unqualified staged/part alternatives must reject. Preserve
-permanent namespace/identity/key history through partition migration; empty
-journal adoption must reject. A full drain claim additionally requires complete
-partitioned guard-directory settlement, never SQL/provider listing alone.
+### Direct-upload launch gates
 
-Qualify immediate reservation separately for any strict purpose, including its
-Begin/Settle rate, unresolved accounting and generation rollover costs. Neither
-policy enables external DELETE until every visible writer, frozen stamp/grant/
-claim/receipt chain and actual provider deletion semantics are qualified. Publish
-measurements by configured policy and purpose; no successful metadata fixture
-or performance model substitutes for these runtime/provider gates.
+Qualify the actual Managed R2 and external S3/R2 providers independently on the
+real deployed Worker and publisher CLI:
 
-The byte budget is a launch gate, not a promise that another provider's egress
-is free. R2 and S3 have different transfer and request economics; the measured
-report must attribute each provider and each cloud boundary separately.
-Application accounting must retain offered plans and observed response-body
-bytes when an exchange is cancelled or its result is rejected. Keep this
-accounting separate from validated-result and storage-source counters, mark
-HTTP error bodies that were discarded unread, and use provider telemetry for
-framing, internal prefetch, and actual billed wire usage. Offered request bytes
-are not proof that the destination received them.
+- **Staged multipart correctness:** Exercise parallel out-of-order parts, sparse
+  resume after restart, exact replay, changed input/geometry rejection,
+  checksum corruption, embedded completion errors, lost create/close/promote/abort
+  replies, receipt-persistence failures, and same-number part replacement.
+  Verify signed `UploadPart` URLs fail after Complete and Abort (including
+  in-flight races) and that unknown state survives expiry, SQL restore,
+  credential rotation, and provider HEAD/listing.
+- **Metadata throughput and zero Native bulk:** Run the publisher with
+  thousands of small metadata files and large multipart objects, recording
+  active transfers, spool memory, grant/control bytes, provider request counts,
+  batch refusals, stage latency, and dependency barrier ordering. Browser gates
+  verify exact-origin CORS, required checksum headers, ETag exposure, and
+  expired grants. Verify Native refuses body routes before polling even with
+  forged headers, and that GCP traffic stays metadata-sized with no silent
+  proxy fallback.
+- **Foreground and queued verification:** Qualify foreground and queued
+  profiles separately on the actual Worker runner and provider, including an
+  object above the foreground budget, consumer restart, lost enqueue/completion
+  replies, conditional-read source replacement, Native authorization
+  revocation, expired machine delegation, and whole-invocation wall/CPU/memory
+  measurements. Measure batched metadata queue sends and read-evidence pages
+  alongside actual concurrency.
 
-## Direct-upload launch gates
+## Failure and recovery checks
 
-Qualify the actual managed R2 and external S3/R2 provider independently. The
-common staged client/server path must transfer parallel out-of-order parts,
-resume a sparse session after process/runtime restart, preserve exact operation
-replay, and reject changed source/geometry/revision. Test checksum corruption,
-full-SHA/composite-checksum confusion, embedded completion errors, lost create,
-close, promotion and abort acknowledgments, receipt-persistence failure and
-same-number part replacement. Retained unknown state must survive clock expiry,
-SQL restore, credential rotation and provider HEAD/listing.
-
-Exercise the actual signed UploadPart capability after successful completion and
-abort, including an already started request racing completion. Prove completed
-staging/final bytes remain immutable under the selected materialization contract;
-an S3 emulator or another provider's documentation cannot qualify R2. Distinguish
-upload-ID closure and exact final publication from eventual resource reclamation
-and account for acknowledged abort with still-running part uploads. Do not enable
-external final-key DELETE solely because staged upload tests pass.
-
-Use the real publisher command with thousands of small independent metadata
-files and large multipart objects. Record active transfers, source spool memory,
-aggregate grant/control bytes, RPC/provider request count, batch refusals,
-p50/p95/p99 stage latency and dependency visibility ordering. Demonstrate batched
-control rather than per-file/per-part serial Native calls. Browser gates cover
-exact-origin CORS, required checksum headers, ETag exposure and expired grants;
-CLI gates cover interruption/checkpoint resume and redacted failures. A Native
-body that fails if polled must be refused before consumption even with forged
-phase headers. Captured Worker-origin requests contain bounded metadata only;
-verify actual GCP ingress/egress stays metadata-sized through upload, hash and
-promotion. No unavailable-capability test may pass by proxying bulk bytes to
-Native. Report configured direct-provider readiness separately from intended
-target design state and preserve all failed qualification artifacts.
-
-Qualify foreground and queued verification separately on the actual Worker
-runner and each intended provider. For queued work, include an object above the
-measured foreground budget, a consumer restart, lost enqueue and completion
-acknowledgments, conditional-read source replacement, Native authorization
-revocation, and expired machine delegation. Measure the whole consumer
-invocation's wall and CPU time, memory, bytes read from storage, and bytes sent
-to Native. Prove that a pending status never starts another provider upload or
-crosses the publication barrier. A platform time limit alone does not qualify
-an object size or authorize a retry after an unknown read effect.
-
-For thousands of small metadata objects, measure bounded queue send batches and
-Native read-evidence pages alongside actual object concurrency. A one-object
-consumer setting for large archives is not evidence of metadata throughput.
-
-## Failure and recovery tests
-
-Inject a Native origin outage, PostgreSQL outage, Worker storage executor
-outage, R2/S3 timeout, stale placement revision, expired work plan, partial
-multipart upload, duplicate result delivery, cache eviction, and Worker
-revision mismatch. Verify that retries use idempotency keys, stale results do
-not commit, GC cannot delete a newly rooted object, private content does not
-fall through a public cache, and operators can identify the stalled job and
-resume or abandon it. Trace one request or job across the edge, Native,
-PostgreSQL, storage executor, and object store without logging credentials or
-private object contents.
+Inject Native origin outage, PostgreSQL outage, Worker storage-executor outage,
+R2/S3 timeout, stale placement revision, expired work plan, partial multipart
+upload, duplicate result delivery, cache eviction, and Worker revision mismatch.
+Verify idempotent retries, stale-result rejection, GC root safety, private
+cache isolation, operator visibility into stalled jobs, and end-to-end request
+correlation across edge, Native, PostgreSQL, storage executor, and object store
+without logging credentials or private object contents.

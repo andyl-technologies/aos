@@ -1,7 +1,5 @@
 //! Read-only Git and Nix evaluation that freezes a canonical release plan.
 
-use std::fs::File;
-use std::io::Write as _;
 use std::path::Path;
 use std::process::{Command, Output};
 
@@ -566,23 +564,12 @@ fn require_lower_hex_oid(value: &str, object_format: &str, label: &str) -> Resul
 }
 
 fn write_new_file(path: &Path, bytes: &[u8]) -> Result<()> {
-    let parent = path
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    let mut temporary = tempfile::NamedTempFile::new_in(parent)
-        .with_context(|| format!("creating release plan beside {}", path.display()))?;
-    temporary.write_all(bytes)?;
-    temporary.as_file_mut().sync_all()?;
-    temporary
-        .persist_noclobber(path)
-        .map_err(|error| error.error)
-        .with_context(|| format!("installing new release plan {}", path.display()))?;
-    File::open(parent)
-        .with_context(|| format!("opening release plan directory {}", parent.display()))?
-        .sync_all()
-        .context("synchronizing release plan directory")?;
-    Ok(())
+    aos_fs::write_atomic(
+        path,
+        bytes,
+        aos_fs::AtomicWriteOptions::new().overwrite(aos_fs::OverwritePolicy::FailIfExists),
+    )
+    .with_context(|| format!("installing new release plan {}", path.display()))
 }
 
 #[cfg(test)]

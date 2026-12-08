@@ -1,14 +1,13 @@
 ##! libbsd — BSD compatibility interfaces for Linux
 {
   lib,
-  mkDerivation,
+  mkAutotoolsPackage,
   fetchurl,
-  gnumake,
   libmd,
 }: let
   version = "0.12.2";
 in
-  mkDerivation {
+  mkAutotoolsPackage {
     platformSupport = lib.packagePlatform.presets.linuxPublic;
     pname = "libbsd";
     smokeTest = lib.qualification.cCompileProbe {
@@ -39,51 +38,21 @@ in
       hash = "sha256-uIzJFj0MZSqvOamZkdl03bocOpcR248bWDivKhRzEBQ=";
     };
 
-    buildDeps = [gnumake];
     runtimeDeps = [libmd];
     # libbsd.so is an ld script whose GROUP contains AS_NEEDED(-lmd), so every
     # downstream link against -lbsd must also be able to resolve libmd.
     propagatedDeps = [libmd];
 
-    phases = [
-      {
-        name = "unpack";
-        script = ''
-          tar xf $src
-          cd libbsd-${version}
-        '';
-      }
-      {
-        name = "configure";
-        script = ''
-          ./configure \
-            $configureFlags \
-            --prefix=$out \
-            --enable-shared \
-            --disable-static
-        '';
-      }
-      {
-        name = "build";
-        script = ''
-          make -j$NIX_BUILD_CORES
-        '';
-      }
-      {
-        name = "install";
-        script = ''
-          make install
-
-          mkdir -p "$out/share/licenses/libbsd"
-          cp COPYING "$out/share/licenses/libbsd/COPYING"
-        '';
-      }
-    ];
+    configureFlags = ["--enable-shared"];
+    postInstall = ''
+      mkdir -p "$out/share/licenses/libbsd"
+      cp COPYING "$out/share/licenses/libbsd/COPYING"
+    '';
 
     meta = {
       description = "BSD compatibility interfaces for Linux";
       homepage = "https://libbsd.freedesktop.org/";
-      platforms = ["x86_64-linux" "aarch64-linux"];
+      platforms = lib.packagePlatform.presets.linuxSystems;
       license = [
         "BSD-2-Clause"
         "BSD-3-Clause"

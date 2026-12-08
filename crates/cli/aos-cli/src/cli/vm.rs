@@ -7,7 +7,7 @@ use clap::{Args, Subcommand, ValueEnum};
 #[derive(Subcommand)]
 pub enum VmCommand {
     /// Prepare and run an AOS image with QEMU.
-    Run(VmRunArgs),
+    Run(Box<VmRunArgs>),
     /// List local VM state directories and running status.
     List(VmListArgs),
     /// Stop a running local VM by name.

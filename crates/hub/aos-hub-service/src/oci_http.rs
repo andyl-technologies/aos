@@ -294,11 +294,10 @@ fn parse_if_range(value: Option<&[u8]>, now: HttpTimestamp) -> (Option<IfRangeCo
     if let Ok(tag) = EntityTag::parse_bytes(value) {
         return (Some(IfRangeCondition::EntityTag(tag)), true);
     }
-    if let Ok(value) = std::str::from_utf8(value) {
-        if let Ok(date) = HttpTimestamp::parse_http_date(value, now) {
+    if let Ok(value) = std::str::from_utf8(value)
+        && let Ok(date) = HttpTimestamp::parse_http_date(value, now) {
             return (Some(IfRangeCondition::Date(date)), true);
         }
-    }
     (None, false)
 }
 

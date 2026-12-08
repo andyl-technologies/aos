@@ -20,7 +20,7 @@ use super::args::*;
 use super::c::{ArtifactDescriptor, CCompilerKind, ParsedArguments};
 use super::{ColorMode, CompilerArguments, Language, clang};
 use crate::util::OsStrExt;
-use std::{collections::HashMap, env, ffi::OsString, fs::{self, File}, io::Read, path::{Path,PathBuf}};
+use std::{collections::BTreeMap, ffi::OsString, fs::File, io::Read, path::{Path, PathBuf}};
 
 ArgData! { pub
     TooHardFlag,
@@ -76,7 +76,8 @@ use self::ArgData::*;
 const ARCH_FLAG: &str = "-arch";
 
 // Mostly taken from https://github.com/ccache/ccache/blob/master/src/ccache/compopt.cpp#L52-L183
-counted_array!(pub static ARGS: [ArgInfo<ArgData>; _] = [
+/// Sorted GCC command-line option table used by [`ArgsIter`].
+pub static ARGS: &[ArgInfo<ArgData>] = &[
     flag!("-", TooHardFlag),
     flag!("--coverage", Coverage),
     take_arg!("--param", OsString, Separated, PassThrough),
@@ -167,7 +168,7 @@ counted_array!(pub static ARGS: [ArgInfo<ArgData>; _] = [
     take_arg!("-x", OsString, CanBeSeparated, Language),
     take_arg!("-z", OsString, CanBeSeparated, PassThrough),
     take_arg!("@", OsString, Concatenated, TooHard),
-]);
+];
 
 /// Parse `arguments`, determining whether it is supported.
 ///
@@ -224,7 +225,6 @@ where
     let mut color_mode = ColorMode::Auto;
     let mut seen_arch = None;
     let mut serialize_diagnostics = None;
-    let dont_cache_multiarch = env::var("SCCACHE_CACHE_MULTIARCH").is_err();
 
     // Custom iterator to expand `@` arguments which stand for reading a file
     // and interpreting it as a list of more arguments.
@@ -258,15 +258,17 @@ where
 
         match arg.get_data() {
             Some(TooHardFlag) | Some(TooHard(_)) => {
-                cannot_cache!(arg.flag_str().expect("Can't be Argument::Raw/UnknownFlag",))
+                cannot_cache!(arg.flag_str().unwrap_or("unknown flag"))
             }
             Some(ModuleOnlyFlag) => module_only_flag = true,
             Some(PedanticFlag) | Some(Standard(_)) => {}
             Some(SplitDwarf) => split_dwarf = true,
             Some(DoCompilation) => {
                 compilation = true;
-                compilation_flag =
-                    OsString::from(arg.flag_str().expect("Compilation flag expected"));
+                let Some(flag) = arg.flag_str() else {
+                    cannot_cache!("missing compilation flag");
+                };
+                compilation_flag = OsString::from(flag);
             }
             Some(ProfileGenerate) => profile_generate = true,
             Some(ClangProfileUse(path)) => {
@@ -308,7 +310,10 @@ where
                 }
             }
             Some(DepTarget(s)) => {
-                dep_flag = OsString::from(arg.flag_str().expect("Dep target flag expected"));
+                let Some(flag) = arg.flag_str() else {
+                    cannot_cache!("missing dep target flag");
+                };
+                dep_flag = OsString::from(flag);
                 dep_target = Some(s.clone());
             }
             Some(DepArgumentPath(path)) => {
@@ -344,13 +349,8 @@ where
                 };
             }
             Some(Arch(arch)) => {
-                match seen_arch {
-                    Some(s) if &s != arch && dont_cache_multiarch => {
-                        cannot_cache!(
-                            "multiple different -arch, and SCCACHE_CACHE_MULTIARCH not set"
-                        )
-                    }
-                    _ => {}
+                if seen_arch.as_ref().is_some_and(|seen| seen != arch) {
+                    cannot_cache!("multiple different -arch");
                 }
                 seen_arch = Some(arch.clone());
             }
@@ -441,7 +441,7 @@ where
 
     let xclang_it = ExpandIncludeFile::new(cwd, &xclangs);
     let mut follows_plugin_arg = false;
-    for arg in ArgsIter::new(xclang_it, (&ARGS[..], &clang::ARGS[..])) {
+    for arg in ArgsIter::new(xclang_it, (ARGS, clang::ARGS)) {
         let arg = try_or_cannot_cache!(arg, "argument parse");
         let args = match arg.get_data() {
             Some(SplitDwarf)
@@ -557,16 +557,25 @@ where
         Some(l) => l,
         None => cannot_cache!("unknown source language"),
     };
-    let mut outputs = HashMap::new();
+    let mut outputs = BTreeMap::new();
     let output = match output_arg {
         // We can't cache compilation that doesn't go to a file
-        None => PathBuf::from(Path::new(&input).with_extension("o").file_name().unwrap()),
+        None => {
+            let default_output = Path::new(&input).with_extension("o");
+            let Some(file_name) = default_output.file_name() else {
+                cannot_cache!("input has no file name");
+            };
+            PathBuf::from(file_name)
+        }
         Some(o) => o,
     };
     if split_dwarf {
         let dwo = output.with_extension("dwo");
+        let Some(dwo_str) = dwo.to_str() else {
+            cannot_cache!("non-UTF-8 split dwarf path");
+        };
         common_args.push(OsString::from(
-            "-D_gsplit_dwarf_path=".to_owned() + dwo.to_str().unwrap(),
+            "-D_gsplit_dwarf_path=".to_owned() + dwo_str,
         ));
         // -gsplit-dwarf doesn't guarantee .dwo file if no -g is specified
         outputs.insert(
@@ -746,8 +755,7 @@ impl Iterator for ExpandIncludeFile<'_> {
             // [1]: https://gcc.gnu.org/onlinedocs/gcc/Overall-Options.html#Overall-Options
             let mut contents = String::new();
             let res = File::open(&file).and_then(|mut f| f.read_to_string(&mut contents));
-            if let Err(e) = res {
-                debug!("failed to read @-file `{}`: {}", file.display(), e);
+            if res.is_err() {
                 return Some(arg);
             }
             let new_args = split_gnu_response_file_args(&contents);
@@ -825,7 +833,6 @@ mod test {
     use super::*;
     use itertools::assert_equal;
     use std::io::Write;
-    use temp_env::{with_var, with_var_unset};
 
     fn parse_with(
         args: &[&str],
@@ -833,7 +840,7 @@ mod test {
         kind: CCompilerKind,
     ) -> CompilerArguments<ParsedArguments> {
         let os_args: Vec<OsString> = args.iter().map(OsString::from).collect();
-        parse_arguments(&os_args, ".".as_ref(), &ARGS[..], plusplus, kind)
+        parse_arguments(&os_args, ".".as_ref(), ARGS, plusplus, kind)
     }
 
     fn parse_gcc(args: &[&str]) -> CompilerArguments<ParsedArguments> {
@@ -1139,30 +1146,20 @@ mod test {
 
     #[test]
     fn test_parse_arguments_multiarch() {
-        with_var_unset("SCCACHE_CACHE_MULTIARCH", || {
-            assert_eq!(
-                CompilerArguments::CannotCache(
-                    "multiple different -arch, and SCCACHE_CACHE_MULTIARCH not set",
-                    None
-                ),
-                parse_gcc(&["-fPIC", "-arch", "arm64", "-arch", "i386", "-o", "foo.o", "-c", "foo.cpp"])
-            );
-        });
+        assert_eq!(
+            CompilerArguments::CannotCache("multiple different -arch", None),
+            parse_gcc(&[
+                "-fPIC", "-arch", "arm64", "-arch", "i386", "-o", "foo.o", "-c", "foo.cpp"
+            ])
+        );
 
-        parse_ok(&["-arch", "arm64", "-o", "foo.o", "-c", "foo.cpp"]);
+        let single = parse_ok(&["-arch", "arm64", "-o", "foo.o", "-c", "foo.cpp"]);
+        assert_eq!(ovec!["-arch", "arm64"], single.arch_args);
 
-        with_var("SCCACHE_CACHE_MULTIARCH", Some("1"), || {
-            parse_ok(&["-arch", "arm64", "-arch", "arm64", "-o", "foo.o", "-c", "foo.cpp"]);
-            let a = parse_ok(&[
-                "-fPIC", "-arch", "arm64", "-arch", "i386", "-o", "foo.o", "-c", "foo.cpp",
-            ]);
-            assert_eq!(Some("foo.cpp"), a.input.to_str());
-            assert_eq!(Language::Cxx, a.language);
-            assert_map_contains!(a.outputs, ("obj", req("foo.o")));
-            assert!(a.preprocessor_args.is_empty());
-            assert_eq!(ovec!["-fPIC"], a.common_args);
-            assert_eq!(ovec!["-arch", "arm64", "-arch", "i386"], a.arch_args);
-        });
+        let repeated = parse_ok(&[
+            "-arch", "arm64", "-arch", "arm64", "-o", "foo.o", "-c", "foo.cpp",
+        ]);
+        assert_eq!(ovec!["-arch", "arm64", "-arch", "arm64"], repeated.arch_args);
     }
 
     #[test]

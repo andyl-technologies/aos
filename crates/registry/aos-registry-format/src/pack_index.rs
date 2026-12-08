@@ -135,7 +135,7 @@ pub fn validate_against_pack(path: &str, index: &[u8], pack: &[u8]) -> Result<()
         .into_iter()
         .map(|(entry, _)| entry)
         .collect::<Vec<_>>();
-    actual.sort_by(|left, right| left.oid.cmp(&right.oid));
+    actual.sort_by_key(|left| left.oid);
     if actual != expected {
         bail!("pack index does not describe its companion pack");
     }
@@ -180,8 +180,8 @@ fn parse_index(path: &str, bytes: &[u8]) -> Result<Vec<IndexEntry>> {
 
     let object_ids = &bytes[object_ids_start..object_ids_end];
     let mut counts = [0_u32; 256];
-    let mut prior: Option<&[u8]> = None;
-    for oid in object_ids.chunks_exact(OBJECT_ID_BYTES) {
+    let mut prior: Option<&[u8; OBJECT_ID_BYTES]> = None;
+    for oid in object_ids.as_chunks::<OBJECT_ID_BYTES>().0 {
         if prior.is_some_and(|value| value >= oid) {
             bail!("pack index object ids are not strictly sorted");
         }
@@ -242,10 +242,18 @@ fn parse_pack_entries(path: &str, bytes: &[u8]) -> Result<Vec<PackedEntry>> {
     if bytes.len() as u64 > MAX_PUBLISHED_PACK_BYTES {
         bail!("companion pack exceeds its publication limit");
     }
+    if bytes.len() < 12 + OBJECT_ID_BYTES {
+        bail!("companion pack is truncated");
+    }
+    let trailer_start = bytes.len() - OBJECT_ID_BYTES;
     let mut parser = stream::PackStream::new(expected_pack_checksum(path)?);
-    for chunk in bytes.chunks(stream::CHUNK_BYTES) {
+    // Feed only the payload before the fixed trailer so truncated object or
+    // delta headers cannot consume trailer checksum bytes as entry data.
+    for chunk in bytes[..trailer_start].chunks(stream::CHUNK_BYTES) {
         parser.feed(chunk)?;
     }
+    parser.expect_trailer()?;
+    parser.feed(&bytes[trailer_start..])?;
     parser.finish().map(|pack| pack.entries)
 }
 

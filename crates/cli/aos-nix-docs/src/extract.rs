@@ -167,8 +167,7 @@ fn extract_language_ref(entries: &mut Vec<DocEntry>) {
                     .name
                     .to_ascii_lowercase()
                     .replace(' ', "-")
-                    .replace('(', "")
-                    .replace(')', "")
+                    .replace(['(', ')'], "")
             );
             entries.push(DocEntry {
                 path: doc_path,
@@ -188,10 +187,6 @@ fn extract_language_ref(entries: &mut Vec<DocEntry>) {
         }
     }
 }
-
-// ---------------------------------------------------------------------------
-// Helpers
-// ---------------------------------------------------------------------------
 
 /// Converts a parsed [`nix_parser::ItemDoc`] into a [`DocEntry`].
 fn item_to_entry(

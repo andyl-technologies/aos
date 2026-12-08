@@ -73,37 +73,25 @@ in
   mkDerivation {
     platformSupport = lib.packagePlatform.presets.linuxAndDarwinPublic;
     pname = "gdk-pixbuf";
-    smokeTest = lib.qualification.commandProbe {
+    smokeTest = lib.qualification.singleCommandProbe {
       primary = {
         input = "A one-pixel red RGBA PNG image.";
         operation = "Decode the image and emit its GdkPixdata C representation.";
         expected = "The generated pixdata contains the expected dimensions and red pixel.";
-        artifacts = [];
         files."probe.py" = probeScript;
-        steps = [
-          {
-            argv = ["@python@" "probe.py" "primary"];
-            exit_code = 0;
-            stdout.exact = "decoded red PNG pixel\n";
-            stderr.exact = "";
-          }
-        ];
+        argv = ["@python@" "probe.py" "primary"];
+        stdout = "decoded red PNG pixel\n";
+        stderr = "";
       };
       badInput = {
         input = "Text mislabeled as a PNG image.";
         operation = "Decode the malformed file through the GDK-Pixbuf command.";
         expected = "The image loader rejects the malformed data.";
-        artifacts = [];
         files."probe.py" = probeScript;
-        steps = [
-          {
-            argv = ["@python@" "probe.py" "bad-input"];
-            exit_code = 0;
-            observes_rejection = true;
-            stdout.exact = "rejected malformed PNG\n";
-            stderr.exact = "";
-          }
-        ];
+        argv = ["@python@" "probe.py" "bad-input"];
+        exitCode = 0;
+        stdout = "rejected malformed PNG\n";
+        stderr = "";
       };
     };
     # Keep module compatibility at this release until a broader policy is reviewed.

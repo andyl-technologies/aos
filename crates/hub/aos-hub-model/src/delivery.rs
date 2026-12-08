@@ -60,14 +60,14 @@ impl RouteAdvertisementPath {
         &'a self,
         base: &RouteAdvertisementBasePath,
     ) -> Result<&'a str, RoutePathError> {
-        if base.0 .0 == "/" {
+        if base.0.0 == "/" {
             return Ok(self.0.strip_prefix('/').unwrap_or(&self.0));
         }
-        if self.0 == base.0 .0 {
+        if self.0 == base.0.0 {
             return Ok("");
         }
         self.0
-            .strip_prefix(&base.0 .0)
+            .strip_prefix(&base.0.0)
             .and_then(|suffix| suffix.strip_prefix('/'))
             .ok_or(RoutePathError::NotBelowBase)
     }
@@ -268,11 +268,9 @@ pub fn longest_prefix_match<'a, T>(
         let Ok(relative_path) = request_path.relative_to(&candidate.base_path) else {
             continue;
         };
-        let replace = selected
-            .map(|(current, _)| {
-                candidate.base_path.as_str().len() > current.base_path.as_str().len()
-            })
-            .unwrap_or(true);
+        let replace = selected.is_none_or(|(current, _)| {
+            candidate.base_path.as_str().len() > current.base_path.as_str().len()
+        });
         if replace {
             selected = Some((candidate, relative_path));
         }

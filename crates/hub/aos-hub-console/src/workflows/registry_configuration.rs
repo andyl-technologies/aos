@@ -4,6 +4,7 @@
 //! read-only audit views. Draft Git change requests remain separate because
 //! promotion is performed by the signed `apr change merge` workflow.
 
+use crate::formatting::display_or;
 use crate::mutation::spawn_workflow_task as spawn_local;
 use leptos::ev::SubmitEvent;
 use leptos::prelude::*;
@@ -543,13 +544,5 @@ fn ChangeRequestCard(request: aos_hub_api::ChangeRequest) -> impl IntoView {
                 })
                 .collect_view()}
         </article>
-    }
-}
-
-fn display_or(value: &str, fallback: &str) -> String {
-    if value.is_empty() {
-        fallback.to_string()
-    } else {
-        value.to_string()
     }
 }

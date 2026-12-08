@@ -371,10 +371,21 @@ mod pointer_bytes {
     use base64::Engine as _;
     use serde::{Deserialize as _, Deserializer, Serializer};
 
+    /// Serializes raw pointer bytes as standard base64 text.
+    ///
+    /// # Errors
+    ///
+    /// Propagates any error returned by `serializer`.
     pub fn serialize<S: Serializer>(bytes: &[u8], serializer: S) -> Result<S::Ok, S::Error> {
         serializer.serialize_str(&base64::engine::general_purpose::STANDARD.encode(bytes))
     }
 
+    /// Deserializes standard base64 text into raw pointer bytes.
+    ///
+    /// # Errors
+    ///
+    /// Returns a deserialization error if the input is not a string or contains
+    /// invalid base64.
     pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<u8>, D::Error> {
         let encoded = String::deserialize(deserializer)?;
         base64::engine::general_purpose::STANDARD

@@ -1,11 +1,8 @@
 ##! lsof — List open files
 {
   lib,
-  mkDerivation,
+  mkAutotoolsPackage,
   fetchurl,
-  gnumake,
-  patch,
-  patchelf,
   pkg-config,
   linux-headers,
   libtirpc,
@@ -14,7 +11,7 @@
 }: let
   version = "4.99.7";
 in
-  mkDerivation {
+  mkAutotoolsPackage {
     platformSupport = lib.packagePlatform.presets.linuxAndDarwinPublic;
     pname = "lsof";
     smokeTest = lib.qualification.pythonScriptProbe {
@@ -45,15 +42,8 @@ in
     };
 
     buildDeps =
-      [
-        gnumake
-        pkg-config
-      ]
-      ++ (
-        if stdenv.hostPlatform.isDarwin
-        then []
-        else [linux-headers]
-      );
+      [pkg-config]
+      ++ lib.optional (!stdenv.hostPlatform.isDarwin) linux-headers;
     runtimeDeps =
       if stdenv.hostPlatform.isDarwin
       then []
@@ -69,48 +59,19 @@ in
       buildPackages.patchelf
     ];
 
-    phases = [
-      {
-        name = "unpack";
-        script = ''
-          tar xf $src
-          cd lsof-${version}
-        '';
-      }
-      {
-        name = "configure";
-        script = ''
-          ./configure \
-            $configureFlags \
-            --prefix=$out \
-            --disable-dependency-tracking \
-            ${
-            if stdenv.hostPlatform.isDarwin
-            then ""
-            else "--with-libtirpc"
-          }
-        '';
-      }
-      {
-        name = "build";
-        script = ''
-          cat > soelim-wrapper <<SCRIPT
-          #!$CONFIG_SHELL
-          cat "\$@"
-          SCRIPT
-          chmod +x soelim-wrapper
-          PATH="$PWD:$PATH"
-          ln -s soelim-wrapper soelim
-          make -j$NIX_BUILD_CORES
-        '';
-      }
-      {
-        name = "install";
-        script = ''
-          make install
-        '';
-      }
-    ];
+    dontDisableStatic = true;
+    configureFlags =
+      ["--disable-dependency-tracking"]
+      ++ lib.optional (!stdenv.hostPlatform.isDarwin) "--with-libtirpc";
+    preBuild = ''
+      cat > soelim-wrapper <<SCRIPT
+      #!$CONFIG_SHELL
+      cat "\$@"
+      SCRIPT
+      chmod +x soelim-wrapper
+      PATH="$PWD:$PATH"
+      ln -s soelim-wrapper soelim
+    '';
 
     meta = {
       description = "List open files";

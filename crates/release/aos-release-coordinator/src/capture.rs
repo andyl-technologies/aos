@@ -1,7 +1,6 @@
 //! Descriptor-relative, no-follow capture of an immutable bundle snapshot.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::ffi::CStr;
 use std::fs::{self, File};
 use std::io::Read as _;
 use std::os::fd::OwnedFd;
@@ -429,6 +428,14 @@ fn is_immutable_surface_path(relative: &str) -> bool {
     true
 }
 
+struct TreeCopyConfig<'a> {
+    source_root: &'a Path,
+    destination: &'a Path,
+    reserve_release_controls: bool,
+    durable: bool,
+    stage_mode: TreeStageMode,
+}
+
 fn copy_tree(
     source: &Path,
     destination: &Path,
@@ -450,18 +457,15 @@ fn copy_tree(
         )
     })?;
 
-    let mut state = CaptureState::default();
-    copy_payload_directory(
-        source,
-        &root,
-        "",
-        0,
-        &mut state,
+    let config = TreeCopyConfig {
+        source_root: source,
         destination,
         reserve_release_controls,
         durable,
         stage_mode,
-    )?;
+    };
+    let mut state = CaptureState::default();
+    copy_payload_directory(&config, &root, "", 0, &mut state)?;
     let reopened = open(
         source,
         OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
@@ -473,17 +477,12 @@ fn copy_tree(
     Ok(state.files)
 }
 
-#[allow(clippy::too_many_arguments)]
 fn copy_payload_directory(
-    source_root: &Path,
+    config: &TreeCopyConfig<'_>,
     directory: &OwnedFd,
     relative: &str,
     depth: usize,
     state: &mut CaptureState,
-    destination: &Path,
-    reserve_release_controls: bool,
-    durable: bool,
-    stage_mode: TreeStageMode,
 ) -> Result<()> {
     if depth > MAX_DEPTH {
         bail!("release payload exceeds maximum depth of {MAX_DEPTH}");
@@ -511,7 +510,7 @@ fn copy_payload_directory(
         } else {
             format!("{relative}/{name}")
         };
-        if reserve_release_controls
+        if config.reserve_release_controls
             && matches!(
                 child_path.as_str(),
                 "release-plan.json" | "release-manifest.json"
@@ -519,22 +518,12 @@ fn copy_payload_directory(
         {
             bail!("release payload uses reserved control path {child_path}");
         }
-        let target = destination.join(&child_path);
+        let target = config.destination.join(&child_path);
         if metadata.is_dir() {
             fs::create_dir(&target)?;
-            copy_payload_directory(
-                source_root,
-                &child,
-                &child_path,
-                depth + 1,
-                state,
-                destination,
-                reserve_release_controls,
-                durable,
-                stage_mode,
-            )?;
+            copy_payload_directory(config, &child, &child_path, depth + 1, state)?;
         } else if metadata.is_file() {
-            let should_link = match stage_mode {
+            let should_link = match config.stage_mode {
                 TreeStageMode::CopyAll => false,
                 TreeStageMode::LinkReadOnlyImmutable => is_read_only(metadata.mode()),
                 TreeStageMode::LinkSurfaceImmutable => {
@@ -544,13 +533,13 @@ fn copy_payload_directory(
             if should_link {
                 stage_immutable_regular(
                     child,
-                    &source_root.join(&child_path),
+                    &config.source_root.join(&child_path),
                     &child_path,
                     &target,
                     state,
                 )?;
             } else {
-                copy_payload_regular(child, &child_path, &target, state, durable)?;
+                copy_payload_regular(child, &child_path, &target, state, config.durable)?;
             }
         } else {
             bail!("release payload contains a symlink or special file: {child_path}");
@@ -786,7 +775,7 @@ impl std::io::Write for DigestWriter<'_> {
 fn directory_entries(directory: &OwnedFd) -> Result<Vec<String>> {
     let fresh = openat(
         directory,
-        CStr::from_bytes_with_nul(b".\0")?,
+        c".",
         OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
         Mode::empty(),
     )?;

@@ -1,9 +1,8 @@
 ##! Shared X.Org documentation stylesheets and cross-reference databases.
 {
   lib,
-  mkDerivation,
+  mkMesonPackage,
   fetchurl,
-  buildPackages,
 }: let
   version = "1.12.1";
   probeScript = ''
@@ -31,40 +30,26 @@
     print("xorg-sgml-doctools data passed")
   '';
 in
-  mkDerivation {
+  mkMesonPackage {
     platformSupport = lib.packagePlatform.presets.linuxAndDarwinPublic;
     pname = "xorg-sgml-doctools";
-    smokeTest = lib.qualification.commandProbe {
+    smokeTest = lib.qualification.singleCommandProbe {
       primary = {
         input = "The installed X.Org stylesheet, CSS, and documentation databases.";
         operation = "Parse the XML resources and resolve the documented CSS parameter.";
         expected = "The stylesheet selects the installed X.Org CSS resource.";
-        files = {};
-        artifacts = [];
-        steps = [
-          {
-            argv = ["@python@" "-c" probeScript "@out@/share/sgml/X11" "html.stylesheet"];
-            exit_code = 0;
-            stdout.exact = "xorg-sgml-doctools data passed\n";
-            stderr.exact = "";
-          }
-        ];
+        argv = ["@python@" "-c" probeScript "@out@/share/sgml/X11" "html.stylesheet"];
+        stdout = "xorg-sgml-doctools data passed\n";
+        stderr = "";
       };
       badInput = {
         input = "A stylesheet parameter name absent from the installed X.Org stylesheet.";
         operation = "Resolve the unknown parameter against the installed stylesheet.";
         expected = "The lookup rejects the unknown parameter.";
-        files = {};
-        artifacts = [];
-        steps = [
-          {
-            argv = ["@python@" "-c" probeScript "@out@/share/sgml/X11" "aos-unknown-parameter"];
-            exit_code = 7;
-            observes_rejection = true;
-            stdout.exact = "";
-            stderr.exact = "xorg-sgml-doctools rejected unknown parameter\n";
-          }
-        ];
+        argv = ["@python@" "-c" probeScript "@out@/share/sgml/X11" "aos-unknown-parameter"];
+        exitCode = 7;
+        stdout = "";
+        stderr = "xorg-sgml-doctools rejected unknown parameter\n";
       };
     };
     # Keep module compatibility at this release until a broader policy is reviewed.
@@ -73,33 +58,14 @@ in
       urls = ["https://www.x.org/releases/individual/doc/xorg-sgml-doctools-${version}.tar.xz"];
       hash = "0vvdnl1x82mr2phcq9z6dg94mas56zdmbm6lmkaqjkkbf3058p8a";
     };
-    buildDeps = [buildPackages.meson buildPackages.ninja];
     runtimeDeps = [];
-    phases = [
-      {
-        name = "unpack";
-        script = ''
-          tar xf "$src"
-          cd xorg-sgml-doctools-${version}
-        '';
-      }
-      {
-        name = "configure";
-        script = ''
-          meson setup build $mesonFlags --prefix="$out" --libdir=lib
-        '';
-      }
-      {
-        name = "install";
-        script = ''
-          meson install -C build
-          mkdir -p "$out/lib/pkgconfig" "$out/share/licenses/xorg-sgml-doctools"
-          ln -s ../../share/pkgconfig/xorg-sgml-doctools.pc "$out/lib/pkgconfig/xorg-sgml-doctools.pc"
-          cp COPYING "$out/share/licenses/xorg-sgml-doctools/"
-          test -s "$out/share/sgml/X11/xorg.xsl"
-        '';
-      }
-    ];
+    mesonBuildType = null;
+    postInstall = ''
+      mkdir -p "$out/lib/pkgconfig" "$out/share/licenses/xorg-sgml-doctools"
+      ln -s ../../share/pkgconfig/xorg-sgml-doctools.pc "$out/lib/pkgconfig/xorg-sgml-doctools.pc"
+      cp COPYING "$out/share/licenses/xorg-sgml-doctools/"
+      test -s "$out/share/sgml/X11/xorg.xsl"
+    '';
     meta = {
       description = "Shared X.Org documentation stylesheets and cross-reference databases";
       homepage = "https://www.x.org/";

@@ -13,17 +13,21 @@
 //! - public callers use safe quota capability types;
 //! - wrappers validate pinned filesystem and syscall invariants.
 //!
-//! Module map: the private `linux_project_quota` module owns pinned ext4 project-quota
-//! installation, usage verification, and fail-closed release authority.
+//! Module map:
+//! - `ioctl`: raw `FS_IOC_FS{GET,SET}XATTR` ioctls and `quotactl_fd` wrappers.
+//! - `reservation`: ephemeral [`LinuxProjectQuotaReservation`], limits, and error types.
+//! - `verify`: read-back validation, root checks, and persistent [`LinuxProjectQuotaBinding`].
 
 #![deny(unsafe_op_in_unsafe_fn)]
 #![deny(missing_docs)]
 #![deny(rustdoc::broken_intra_doc_links)]
 
-mod linux_project_quota;
+mod ioctl;
+mod reservation;
+mod verify;
 
-pub use linux_project_quota::{
-    LinuxProjectQuotaBinding, LinuxProjectQuotaError, LinuxProjectQuotaInstallError,
-    LinuxProjectQuotaLimits, LinuxProjectQuotaReleaseError, LinuxProjectQuotaReservation,
-    validate_project_quota_root,
+pub use reservation::{
+    LinuxProjectQuotaError, LinuxProjectQuotaInstallError, LinuxProjectQuotaLimits,
+    LinuxProjectQuotaReleaseError, LinuxProjectQuotaReservation,
 };
+pub use verify::{LinuxProjectQuotaBinding, validate_project_quota_root};

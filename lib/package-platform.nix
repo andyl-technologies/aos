@@ -192,6 +192,10 @@ in rec {
       target = [];
       role = "public-package";
     };
+    linuxSystems = ["x86_64-linux" "aarch64-linux"];
+    linuxX86Systems = ["x86_64-linux"];
+    darwinSystems = ["x86_64-darwin" "aarch64-darwin"];
+    linuxAndDarwinSystems = ["x86_64-linux" "aarch64-linux" "x86_64-darwin" "aarch64-darwin"];
   };
 
   supports = platformIdentity: constraints: let

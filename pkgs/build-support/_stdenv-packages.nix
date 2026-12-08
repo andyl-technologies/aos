@@ -277,7 +277,7 @@ in
             stderr = "nuke-refs: -e needs a store path\n";
           };
         };
-      } (import ../../lib/build-support/nuke-references {
+      } (lib.build.nukeReferences {
         mkDerivation = args:
           withDefaultMaintainers (rawMkDerivation args);
         # Build-time scrubbing must not depend on the interactive Bash it

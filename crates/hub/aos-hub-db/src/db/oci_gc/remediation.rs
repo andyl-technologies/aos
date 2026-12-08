@@ -525,8 +525,8 @@ impl Database {
             .await?
             .context("OCI registry does not exist")?
             .get(0)?;
-        if let Some(cursor) = cursor {
-            if cursor.captured_mutation_epoch != captured_mutation_epoch
+        if let Some(cursor) = cursor
+            && (cursor.captured_mutation_epoch != captured_mutation_epoch
                 || self
                     .backend
                     .query_opt(
@@ -538,11 +538,10 @@ impl Database {
                         &vals![registry_id, cursor.generation_id, captured_mutation_epoch],
                     )
                     .await?
-                    .is_none()
+                    .is_none())
             {
                 bail!("OCI untracked inventory cursor is stale");
             }
-        }
         let rows = self
             .backend
             .query(

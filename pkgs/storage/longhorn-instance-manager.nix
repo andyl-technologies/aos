@@ -1,15 +1,14 @@
 ##! Longhorn Instance Manager — Engine and replica process manager
 {
   lib,
-  mkDerivation,
+  mkGoPackage,
   fetchurl,
-  buildPackages,
   zlib,
   libqcow,
 }: let
   version = "1.8.1";
 in
-  mkDerivation {
+  mkGoPackage {
     platformSupport = lib.packagePlatform.presets.linuxPublic;
     pname = "longhorn-instance-manager";
     smokeTest = lib.qualification.pythonScriptProbe {
@@ -40,43 +39,10 @@ in
       hash = "sha256-DA/MwHcPNtWrySn2ZaWbWmKc/MspHsZxrAAuUPqmYpA=";
     };
 
-    buildDeps = [buildPackages.go];
     runtimeDeps = [zlib libqcow];
-
-    phases = [
-      {
-        name = "unpack";
-        script = ''
-          tar xf $src
-          cd longhorn-instance-manager-${version}
-        '';
-      }
-      {
-        name = "build";
-        script = ''
-          export GOPATH=$TMPDIR/go
-          export GOCACHE="''${GOCACHE:-$TMPDIR/go-cache}"
-          export CGO_ENABLED=1
-          export GOPROXY=off
-          if [ -n "''${AOS_CROSS_COMPILING:-}" ]; then
-            export GOOS="$AOS_GOOS"
-            export GOARCH="$AOS_GOARCH"
-          fi
-          export GOFLAGS="-trimpath -mod=vendor"
-          mkdir -p "$GOPATH" "$GOCACHE"
-
-          go build -ldflags "-s -w -X main.Version=${version}" \
-            -o longhorn-instance-manager .
-        '';
-      }
-      {
-        name = "install";
-        script = ''
-          mkdir -p $out/bin
-          install -m 755 longhorn-instance-manager $out/bin/
-        '';
-      }
-    ];
+    cgoEnabled = true;
+    ldflags = "-s -w -X main.Version=${version}";
+    doCheck = false;
 
     checks = {
       testing,

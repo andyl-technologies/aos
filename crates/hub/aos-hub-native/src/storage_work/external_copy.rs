@@ -356,6 +356,7 @@ impl HybridSurfaceWrites {
         .await
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) async fn copy_external_with_policy(
         &self,
         operation: &TopologyOperationRecord,

@@ -1,6 +1,6 @@
 ##! X11 resize, rotate and reflection extension library
 {
-  mkDerivation,
+  mkAutotoolsPackage,
   libxcb,
   libxau,
   libxdmcp,
@@ -18,15 +18,15 @@
   # XORG_CHECK_MALLOC_ZERO runs a target program, so cross builds state the
   # answer a native build would detect. glibc's realloc(p, 0) frees and
   # returns NULL, while Darwin returns a minimum-sized allocation.
-  malloc0Flag =
-    lib.optionalString stdenv.isCross
+  malloc0Flags =
+    lib.optional stdenv.isCross
     (
       if stdenv.hostPlatform.isDarwin
-      then " --disable-malloc0returnsnull"
-      else " --enable-malloc0returnsnull"
+      then "--disable-malloc0returnsnull"
+      else "--enable-malloc0returnsnull"
     );
 in
-  mkDerivation {
+  mkAutotoolsPackage {
     platformSupport = lib.packagePlatform.presets.linuxAndDarwinPublic;
     pname = "libxrandr";
     inherit version;
@@ -36,52 +36,19 @@ in
       hash = "sha256-GtWwZTdfSoWRWqYGEcxkB8BgSSohTX+dryFL51LDtNM=";
     };
 
-    buildDeps = [buildPackages.gnumake buildPackages.pkg-config];
+    buildDeps = [buildPackages.pkg-config];
     runtimeDeps = [xorgproto libx11 libxext libxrender];
     # Libtool archives carry the complete static-link transport closure.
     # Preserve those library references through the runtime scrub phase.
     propagatedDeps = [libxcb libxau libxdmcp xorgproto libx11 libxext libxrender];
 
-    phases =
-      [
-        {
-          name = "unpack";
-          script = ''
-            tar xf "$src"
-            cd libXrandr-${version}
-          '';
-        }
-        {
-          name = "configure";
-          script = ''
-            $CONFIG_SHELL ./configure $configureFlags --prefix="$out"${malloc0Flag}
-          '';
-        }
-        {
-          name = "build";
-          script = ''
-            make -j"$NIX_BUILD_CORES"
-          '';
-        }
-      ]
-      ++ lib.optionals (!stdenv.isCross) [
-        {
-          name = "check";
-          script = ''
-            make check
-          '';
-        }
-      ]
-      ++ [
-        {
-          name = "install";
-          script = ''
-            make install
-            mkdir -p "$out/share/licenses/libxrandr"
-            cp COPYING "$out/share/licenses/libxrandr/"
-          '';
-        }
-      ];
+    dontDisableStatic = true;
+    configureFlags = malloc0Flags;
+    doCheck = true;
+    postInstall = ''
+      mkdir -p "$out/share/licenses/libxrandr"
+      cp COPYING "$out/share/licenses/libxrandr/"
+    '';
 
     meta = {
       description = "X11 resize, rotate and reflection extension library";

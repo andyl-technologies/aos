@@ -1,9 +1,8 @@
 ##! libxcrypt — Extended crypt library for DES/MD5/SHA/Blowfish password hashing
 {
   lib,
-  mkDerivation,
+  mkAutotoolsPackage,
   mkGithubUpstream,
-  gnumake,
   perl,
 }: let
   upstream = mkGithubUpstream {
@@ -54,7 +53,7 @@
   };
   inherit (upstream) version;
 in
-  mkDerivation {
+  mkAutotoolsPackage {
     platformSupport = lib.packagePlatform.presets.linuxAndDarwinPublic;
     pname = "libxcrypt";
     smokeTest = lib.qualification.cCompileProbe {
@@ -81,45 +80,14 @@ in
     src = upstream.components.main.sources.source;
     update = upstream.update;
 
-    buildDeps = [
-      gnumake
-      perl
-    ];
+    buildDeps = [perl];
     runtimeDeps = [];
     propagatedDeps = [];
 
-    phases = [
-      {
-        name = "unpack";
-        script = ''
-          tar xf $src
-          cd libxcrypt-${version}
-        '';
-      }
-      {
-        name = "configure";
-        script = ''
-          ./configure \
-            $configureFlags \
-            --prefix=$out \
-            --enable-hashes=strong,glibc \
-            --enable-obsolete-api=no \
-            --disable-failure-tokens \
-            --disable-static
-        '';
-      }
-      {
-        name = "build";
-        script = ''
-          make -j$NIX_BUILD_CORES
-        '';
-      }
-      {
-        name = "install";
-        script = ''
-          make install
-        '';
-      }
+    configureFlags = [
+      "--enable-hashes=strong,glibc"
+      "--enable-obsolete-api=no"
+      "--disable-failure-tokens"
     ];
 
     meta = {

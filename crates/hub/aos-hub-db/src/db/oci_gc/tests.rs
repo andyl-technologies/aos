@@ -4850,7 +4850,7 @@ async fn provider_inventory_and_gc_plan_exceed_old_2000_blob_cliff() {
         .unwrap();
 
     // Append the 2,050 entries in 5 chunked pages of 410 entries and seal.
-    let mut gen = database
+    let mut generation = database
         .begin_oci_provider_inventory(&BeginOciProviderInventory {
             registry_id,
             placement_id: placement.id,
@@ -4868,13 +4868,13 @@ async fn provider_inventory_and_gc_plan_exceed_old_2000_blob_cliff() {
     for (page_idx, chunk) in chunks.iter().enumerate() {
         let next_cursor =
             (page_idx + 1 < chunks.len()).then(|| format!("oci-blobs-v1:page-{}", page_idx + 1));
-        gen = database
+        generation = database
             .append_oci_provider_inventory_page(&AppendOciProviderInventoryPage {
-                generation_id: gen.id.clone(),
+                generation_id: generation.id.clone(),
                 collector_id: "scale-collector".into(),
                 collector_claim_token: "scale-claim-token".into(),
-                expected_checkpoint_ordinal: gen.checkpoint_ordinal,
-                expected_provider_cursor: gen.provider_cursor.clone(),
+                expected_checkpoint_ordinal: generation.checkpoint_ordinal,
+                expected_provider_cursor: generation.provider_cursor.clone(),
                 next_provider_cursor: next_cursor,
                 last_listed_key: chunk.last().map(|entry| entry.object_key.clone()),
                 entries: chunk.to_vec(),
@@ -4886,10 +4886,10 @@ async fn provider_inventory_and_gc_plan_exceed_old_2000_blob_cliff() {
     }
     let sealed = database
         .complete_oci_provider_inventory(&CompleteOciProviderInventory {
-            generation_id: gen.id.clone(),
+            generation_id: generation.id.clone(),
             collector_id: "scale-collector".into(),
             collector_claim_token: "scale-claim-token".into(),
-            expected_checkpoint_ordinal: gen.checkpoint_ordinal,
+            expected_checkpoint_ordinal: generation.checkpoint_ordinal,
             observed_at: now,
             now,
         })

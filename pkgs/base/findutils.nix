@@ -74,6 +74,6 @@ in
       description = "GNU find, xargs, and locate utilities";
       homepage = "https://www.gnu.org/software/findutils/";
       license = "GPL-3.0-or-later";
-      platforms = ["x86_64-linux" "aarch64-linux" "x86_64-darwin" "aarch64-darwin"];
+      platforms = lib.packagePlatform.presets.linuxAndDarwinSystems;
     };
   }

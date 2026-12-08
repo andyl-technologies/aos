@@ -256,14 +256,13 @@ pub(crate) async fn validate_candidate(
         );
     }
 
-    if let Some(head) = surface.fetch_bounded("HEAD", 4096).await? {
-        if let Some(default) = parse_head(std::str::from_utf8(&head)?) {
+    if let Some(head) = surface.fetch_bounded("HEAD", 4096).await?
+        && let Some(default) = parse_head(std::str::from_utf8(&head)?) {
             ensure!(
                 default != revision.source_branch,
                 "stage source branch cannot be the reserved default channel"
             );
         }
-    }
 
     // An existing non-default channel is reserved too. Probe the complete
     // bounded namespace because a partially rolled out channel may occupy any

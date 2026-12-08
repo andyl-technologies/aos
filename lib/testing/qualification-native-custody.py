@@ -7,25 +7,22 @@ provide authority for their own source bytes.
 
 from __future__ import annotations
 
-import hashlib
 import json
 from pathlib import Path
 import re
 import subprocess
+import sys
 from typing import Any, Callable
+
+_SUPPORT_ROOT = Path(__file__).resolve().parent
+if (_SUPPORT_ROOT / "aos_qualification").is_dir() and str(_SUPPORT_ROOT) not in sys.path:
+    sys.path.insert(0, str(_SUPPORT_ROOT))
+
+from aos_qualification.common import sha256_bytes, sha256_file as file_digest
 
 DIGEST = re.compile(r"sha256:[0-9a-f]{64}").fullmatch
 STORE_ROOT = re.compile(r"/nix/store/[0-9a-z]{32}-[^/\x00]+$").fullmatch
 MAX_DOCUMENT_BYTES = 16 * 1024 * 1024
-
-
-def file_digest(path: Path) -> str:
-    """Hashes original file bytes in bounded memory."""
-    hasher = hashlib.sha256()
-    with path.open("rb") as stream:
-        for contents in iter(lambda: stream.read(1024 * 1024), b""):
-            hasher.update(contents)
-    return "sha256:" + hasher.hexdigest()
 
 
 def verify_file(identity: Any, expected: Path, *, document: bool) -> bytes | None:
@@ -137,5 +134,5 @@ def adoption_invocation(cohort: dict[str, Any], documents: dict[str, dict[str, b
     contents = documents[locator].get("admission.json")
     if not isinstance(contents, bytes) or not 0 < len(contents) <= MAX_DOCUMENT_BYTES:
         raise RuntimeError("fixture adoption has no bounded original admission bytes")
-    receipt_digest = "sha256:" + hashlib.sha256(contents).hexdigest()
+    receipt_digest = sha256_bytes(contents)
     return driver, "adopt-native-fixture", locator, receipt_digest, nix_store, profile

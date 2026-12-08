@@ -6,7 +6,7 @@ use anyhow::{Context, Result, bail};
 use aos_registry_format::tuf::*;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
-use sha2::{Digest, Sha256};
+use aos_core::Sha256Digest;
 use ssh_key::PublicKey;
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
@@ -36,6 +36,7 @@ pub struct CommitMetadataFiles {
 /// threshold, metadata is expired, versions go backwards, snapshot or
 /// timestamp hashes do not match, or the targets catalog does not match
 /// the selected commit's non-`tuf/` files.
+#[allow(clippy::too_many_arguments)]
 pub fn verify_commit_metadata(
     repo_dir: &Path,
     registry: &str,
@@ -606,7 +607,7 @@ fn verify_file_meta(path: &str, bytes: &[u8], length: u64, sha256: &str) -> Resu
 
 /// Returns the lowercase hexadecimal SHA-256 digest of the supplied bytes.
 pub fn sha256_digest(bytes: &[u8]) -> String {
-    format!("sha256:{}", hex::encode(Sha256::digest(bytes)))
+    Sha256Digest::of_bytes(bytes).to_string()
 }
 
 fn load_commit_metadata(repo_dir: &Path, commit: &str) -> Result<Option<CommitMetadataFiles>> {

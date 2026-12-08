@@ -309,21 +309,108 @@ in rec {
   goPhases = {
     goModules ? null,
     goPackage ? ".",
-    goOutput,
+    goOutput ? null,
+    goTargets ? null,
+    goEnv ? {},
     cgoEnabled ? false,
     ldflags ? "-s -w",
     tags ? [],
     doCheck ? true,
     goTestFlags ? "./...",
     doParallelCheck ? true,
+    sourceRoot ? null,
+    postUnpack ? "",
   }: let
-    tagsFlag =
-      if tags != []
-      then "-tags ${builtins.concatStringsSep "," tags}"
+    shellQuote = value: "'${builtins.replaceStrings ["'"] ["'\"'\"'"] (toString value)}'";
+    formatTagsFlag = targetTags:
+      if targetTags != []
+      then "-tags ${builtins.concatStringsSep "," targetTags}"
       else "";
+    tagsFlag = formatTagsFlag tags;
+    goEnvExports = builtins.concatStringsSep "\n" (
+      builtins.map
+      (name: "export ${name}=${shellQuote goEnv.${name}}")
+      (builtins.attrNames goEnv)
+    );
+    effectiveUnpackPhase =
+      if sourceRoot == null && postUnpack == ""
+      then unpackPhase
+      else {
+        name = "unpack";
+        script =
+          ''
+            if [ -d "$src" ]; then
+              cp -r "$src" source
+              chmod -R u+w source
+            elif [ -f "$src" ]; then
+              case "$src" in
+                *.tar.gz|*.tgz)   tar xzf "$src" ;;
+                *.tar.bz2|*.tbz2) tar xjf "$src" ;;
+                *.tar.xz|*.txz)   tar xJf "$src" ;;
+                *.tar.zst)         tar --zstd -xf "$src" ;;
+                *.tar)             tar xf "$src" ;;
+                *.zip)             unzip "$src" ;;
+                *)                 echo "Unknown archive format: $src"; exit 1 ;;
+              esac
+            else
+              echo "Source not found: $src"
+              exit 1
+            fi
+          ''
+          + (
+            if sourceRoot != null
+            then ''
+              cd ${sourceRoot}
+            ''
+            else ''
+              if [ -d source ]; then
+                cd source
+              else
+                ndirs=$(ls -d */ 2>/dev/null | wc -l)
+                if [ "$ndirs" -eq 1 ]; then
+                  cd "$(ls -d */)"
+                fi
+              fi
+            ''
+          )
+          + (
+            if postUnpack != ""
+            then "\n${postUnpack}\n"
+            else ""
+          );
+      };
+    buildTargetScript = target: let
+      targetTagsFlag = formatTagsFlag (target.tags or tags);
+      targetLdflags = target.ldflags or ldflags;
+      targetPackage = target.subPackage or ".";
+      targetModDir = target.goModDir or null;
+      targetModules = target.goModules or null;
+      buildCmd = ''
+        go build \
+          -ldflags "${targetLdflags}" \
+          ${targetTagsFlag} \
+          -o "$TMPDIR/go-bin/${target.outputName}" \
+          ${targetPackage}
+      '';
+      withModules =
+        if targetModules != null
+        then ''
+          GOPATH="${targetModules}" GOFLAGS="-trimpath -mod=readonly" GOPROXY=off \
+            ${buildCmd}
+        ''
+        else buildCmd;
+    in
+      if targetModDir != null
+      then ''
+        (
+          cd "${targetModDir}"
+          ${withModules}
+        )
+      ''
+      else withModules;
   in
     [
-      unpackPhase
+      effectiveUnpackPhase
       {
         name = "configure";
         script =
@@ -364,17 +451,28 @@ in rec {
                 export GOPROXY="https://proxy.golang.org,direct"
               fi
             ''
+          )
+          + (
+            if goEnvExports != ""
+            then "\n${goEnvExports}\n"
+            else ""
           );
       }
       {
         name = "build";
-        script = ''
-          go build \
-            -ldflags "${ldflags}" \
-            ${tagsFlag} \
-            -o "${goOutput}" \
-            ${goPackage}
-        '';
+        script =
+          if goTargets != null
+          then ''
+            mkdir -p "$TMPDIR/go-bin"
+            ${builtins.concatStringsSep "\n" (builtins.map buildTargetScript goTargets)}
+          ''
+          else ''
+            go build \
+              -ldflags "${ldflags}" \
+              ${tagsFlag} \
+              -o "${goOutput}" \
+              ${goPackage}
+          '';
       }
     ]
     ++ (
@@ -405,10 +503,20 @@ in rec {
     ++ [
       {
         name = "install";
-        script = ''
-          mkdir -p "$out/bin"
-          install -m 755 "${goOutput}" "$out/bin/"
-        '';
+        script =
+          if goTargets != null
+          then ''
+            mkdir -p "$out/bin"
+            ${builtins.concatStringsSep "\n" (
+              builtins.map
+              (target: ''install -m 755 "$TMPDIR/go-bin/${target.outputName}" "$out/bin/${target.outputName}"'')
+              goTargets
+            )}
+          ''
+          else ''
+            mkdir -p "$out/bin"
+            install -m 755 "${goOutput}" "$out/bin/"
+          '';
       }
       fixupPhase
     ];

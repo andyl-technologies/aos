@@ -324,13 +324,11 @@ fn with_connection_mode<T>(
     } else if guard
         .last_quick_check
         .is_none_or(|last| last.elapsed() >= QUICK_CHECK_INTERVAL)
-    {
-        if let Some(conn) = guard.connection.as_mut() {
+        && let Some(conn) = guard.connection.as_mut() {
             let integrity: String = conn.query_row("PRAGMA quick_check", [], |row| row.get(0))?;
             ensure!(integrity == "ok", "issuer journal integrity check failed");
             guard.last_quick_check = Some(Instant::now());
         }
-    }
 
     let conn = guard
         .connection

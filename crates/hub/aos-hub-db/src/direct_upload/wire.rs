@@ -232,7 +232,7 @@ pub fn sign_direct_logical_reply(
         "invalid direct logical public authority"
     );
     envelope.reply.validate(&envelope.context.deployment_id)?;
-    validate_permission_context(&envelope, None)?;
+    validate_permission_context(envelope, None)?;
     sign_control(key, REPLY_DOMAIN, envelope)
 }
 

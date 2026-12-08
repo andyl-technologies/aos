@@ -261,7 +261,7 @@ pub fn ensure_unused(device: &Path) -> Result<(), MediaError> {
     let mut nodes = partitions(&sys)?;
     nodes.push(sys);
 
-    let mountinfo = fs::read_to_string("/proc/self/mountinfo")?;
+    let mounts = crate::mountinfo::read_current()?;
     for node in nodes {
         if fs::read_dir(node.join("holders"))?.next().is_some() {
             return Err(MediaError::Topology(format!(
@@ -271,10 +271,7 @@ pub fn ensure_unused(device: &Path) -> Result<(), MediaError> {
         }
         let device_id = fs::read_to_string(node.join("dev"))?;
         let device_id = device_id.trim();
-        if mountinfo
-            .lines()
-            .any(|line| line.split_ascii_whitespace().nth(2) == Some(device_id))
-        {
+        if crate::mountinfo::is_device_mounted(&mounts, device_id) {
             return Err(MediaError::Topology(format!(
                 "{} is mounted",
                 node.display()

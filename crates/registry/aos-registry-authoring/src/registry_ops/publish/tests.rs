@@ -105,24 +105,28 @@ async fn native_release_publication_requires_an_active_committed_signer() {
         scope: ProfileScope::User,
     };
 
-    let error = super::publish_canonical_release_entry(
-        &config,
-        registry.path(),
-        "test",
-        "/nix/store/00000000000000000000000000000000-example",
-        "example",
-        "1",
-        "x86_64-linux",
-        "Native package",
-        None,
-        "Apache-2.0",
-        "AOS test",
-        &mut signer.signer,
-        &super::StoreQueries::new(),
-        &aos_cli_ui::output::Printer::new(0, true, false),
-    )
-    .await
-    .unwrap_err();
+    let store = super::StoreQueries::new();
+    let printer = aos_cli_ui::output::Printer::new(0, true, false);
+    let target = super::RegistryPublishTarget {
+        config: &config,
+        dir: registry.path(),
+        name: "test",
+        store: &store,
+        printer: &printer,
+    };
+    let entry = super::CanonicalReleaseEntry {
+        store_path: "/nix/store/00000000000000000000000000000000-example",
+        package: "example",
+        version: "1",
+        platform: "x86_64-linux",
+        description: "Native package",
+        homepage: None,
+        license: "Apache-2.0",
+        maintainer: "AOS test",
+    };
+    let error = super::publish_canonical_release_entry(&target, &entry, &mut signer.signer)
+        .await
+        .unwrap_err();
 
     assert!(
         format!("{error:#}").contains("revoked in keys.toml"),

@@ -16,7 +16,7 @@ use futures_util::stream::{StreamExt, TryStreamExt};
 use sha2::{Digest, Sha256};
 use tokio::sync::Semaphore;
 
-use crate::registry::membership::CacheMembership;
+use crate::registry::membership::HeadMembership;
 use crate::registry::store::StoreMap;
 
 use super::closure_discovery::{
@@ -47,13 +47,14 @@ use super::{
 /// span mixed store directories, a path is missing from the local Nix
 /// store, a `nix`/`nix-store` invocation fails, or an output file cannot be
 /// written.
+#[allow(clippy::too_many_arguments)]
 pub async fn generate_static_cache(
     registry_dir: &Path,
     output_dir: &Path,
     key_path: Option<&Path>,
     priority: u32,
     jobs: Option<usize>,
-    membership: Option<&dyn CacheMembership>,
+    membership: Option<&HeadMembership>,
     no_skip: bool,
     printer: &Printer,
 ) -> Result<StaticCacheReport> {
@@ -81,13 +82,14 @@ pub async fn generate_static_cache(
 ///
 /// Returns an error for mixed store directories, missing local paths, failed
 /// Nix invocations, or unwritable cache files.
+#[allow(clippy::too_many_arguments)]
 pub async fn generate_static_cache_with_roots(
     registry_dir: &Path,
     output_dir: &Path,
     key_path: Option<&Path>,
     priority: u32,
     jobs: Option<usize>,
-    membership: Option<&dyn CacheMembership>,
+    membership: Option<&HeadMembership>,
     no_skip: bool,
     additional_roots: &[String],
     printer: &Printer,
@@ -197,7 +199,7 @@ pub async fn generate_static_cache_with_roots(
 
     // Largest first (LPT): big NARs start while permits are free, so their
     // long pole overlaps all the small work instead of stranding at the tail.
-    entries.sort_by(|a, b| b.info.nar_size.cmp(&a.info.nar_size));
+    entries.sort_by_key(|a| std::cmp::Reverse(a.info.nar_size));
 
     // Phase B: compress (or reuse) each NAR and write its narinfo, bounded by
     // a `workers`-permit budget. A dominant NAR acquires several permits and
@@ -286,7 +288,7 @@ pub async fn generate_static_cache_with_roots(
 async fn partition_remote_absent<T, F>(
     items: Vec<T>,
     hash_of: F,
-    membership: Option<&dyn CacheMembership>,
+    membership: Option<&HeadMembership>,
     workers: usize,
 ) -> Result<(Vec<T>, Vec<T>)>
 where

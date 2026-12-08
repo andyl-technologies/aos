@@ -164,11 +164,9 @@ impl UserData {
                     );
                     validate_bundle_url(&pointer.url)?;
                     anyhow::ensure!(
-                        pointer.sha256.len() == 64
-                            && pointer
-                                .sha256
-                                .bytes()
-                                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)),
+                        format!("sha256:{}", pointer.sha256)
+                            .parse::<aos_core::Sha256Digest>()
+                            .is_ok(),
                         "bundle pointer requires lowercase SHA-256"
                     );
                     let body = http

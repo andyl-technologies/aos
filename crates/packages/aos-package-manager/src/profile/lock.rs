@@ -4,7 +4,8 @@ use std::fs::File;
 use std::os::unix::fs::MetadataExt;
 
 use anyhow::{Context, Result, ensure};
-use rustix::fs::{FlockOperation, Mode, OFlags};
+use aos_fs::FileLock;
+use rustix::fs::{Mode, OFlags};
 
 use super::Profile;
 
@@ -14,7 +15,7 @@ use super::Profile;
 /// publication. A transaction journal lock alone cannot prevent two callers
 /// from preparing different changes against the same earlier generation.
 pub struct ProfileMutationGuard {
-    file: File,
+    lock: FileLock,
 }
 
 impl Profile {
@@ -35,15 +36,14 @@ impl Profile {
             Mode::RUSR | Mode::WUSR,
         )
         .context("opening profile mutation lock")?;
-        let file = File::from(descriptor);
-        rustix::fs::flock(&file, FlockOperation::NonBlockingLockExclusive).with_context(|| {
+        let lock = FileLock::try_lock_exclusive(File::from(descriptor)).with_context(|| {
             format!(
                 "profile mutation is already active: {}",
                 self.path.display()
             )
         })?;
-        let guard = ProfileMutationGuard { file };
-        let metadata = guard.file.metadata()?;
+        let guard = ProfileMutationGuard { lock };
+        let metadata = guard.lock.file().metadata()?;
         ensure!(
             metadata.is_file()
                 && metadata.uid() == rustix::process::geteuid().as_raw()
@@ -52,14 +52,6 @@ impl Profile {
             "profile mutation lock must be a private regular file owned by the caller"
         );
         Ok(guard)
-    }
-}
-
-impl Drop for ProfileMutationGuard {
-    fn drop(&mut self) {
-        // Explicit unlock ends ownership even if a concurrently forked child
-        // still holds the open file description before its close-on-exec step.
-        let _ = rustix::fs::flock(&self.file, FlockOperation::Unlock);
     }
 }
 
@@ -73,7 +65,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let profile = Profile::open_at(directory.path().into(), ProfileScope::User).unwrap();
         let guard = profile.lock_mutation().unwrap();
-        let inherited = guard.file.try_clone().unwrap();
+        let inherited = guard.lock.file().try_clone().unwrap();
 
         assert!(profile.lock_mutation().is_err());
         drop(guard);

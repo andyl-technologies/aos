@@ -238,24 +238,22 @@ pub async fn deploy_hybrid_with_extras(
 
     // Auto-provision acceptance KV namespaces when IDs were not pre-supplied.
     let mut resolved = cfg.clone();
-    if let Some(trust) = resolved.direct_upload_trust.as_mut() {
-        if trust.namespace_id.is_empty() {
+    if let Some(trust) = resolved.direct_upload_trust.as_mut()
+        && trust.namespace_id.is_empty() {
             let title = crate::cloudflare::hybrid_acceptance_kv_title(
                 &resolved.name,
                 "HUB_DIRECT_UPLOAD_ACCEPTANCE",
             );
             trust.namespace_id = crate::cloudflare::ensure_kv_namespace(assets, &title).await?;
         }
-    }
-    if let Some(trust) = resolved.mirror_trust.as_mut() {
-        if trust.namespace_id.is_empty() {
+    if let Some(trust) = resolved.mirror_trust.as_mut()
+        && trust.namespace_id.is_empty() {
             let title = crate::cloudflare::hybrid_acceptance_kv_title(
                 &resolved.name,
                 "HUB_MIRROR_ACCEPTANCE",
             );
             trust.namespace_id = crate::cloudflare::ensure_kv_namespace(assets, &title).await?;
         }
-    }
 
     let source = crate::cloudflare::render_hybrid_wrangler_toml_with_extras(&resolved, extras)?;
     let work = tempfile::Builder::new()

@@ -168,11 +168,10 @@ fn footer_links_html() -> String {
         ("privacy", &chrome.privacy_url),
         ("support", &chrome.support_url),
     ] {
-        if let Some(u) = url {
-            if !u.is_empty() {
+        if let Some(u) = url
+            && !u.is_empty() {
                 links.push(format!("<a href=\"{}\">{}</a>", escape(u), label));
             }
-        }
     }
     if links.is_empty() {
         String::new()
@@ -379,14 +378,13 @@ pub fn page_with_session(
         }
         let _ = write!(statline, "indexed at unix {at}");
     }
-    if let Some(s) = &state.state {
-        if s != "fresh" {
+    if let Some(s) = &state.state
+        && s != "fresh" {
             if !statline.is_empty() {
                 statline.push_str(" · ");
             }
             let _ = write!(statline, "index state: {}", escape(s));
         }
-    }
     if !statline.is_empty() {
         statline.push_str(" · ");
     }
@@ -934,10 +932,10 @@ pub fn reauth_page(options: &ReauthPageOptions<'_>, started: Instant) -> String 
         rt = escape(options.return_to),
     );
     let next_q: String = url::form_urlencoded::byte_serialize(options.return_to.as_bytes()).collect();
-    let _ = write!(
+    let _ = writeln!(
         body,
         "<p class=\"dim\">Using SSO? \
-         <a href=\"/login?next={next_q}\">re-authenticate with your sign-in provider →</a></p>\n",
+         <a href=\"/login?next={next_q}\">re-authenticate with your sign-in provider →</a></p>",
     );
     page_with_session(
         "confirm identity",
@@ -1309,7 +1307,7 @@ pub fn account_page(
         body.push_str("<div class=\"token-list\">\n");
         for token in tokens {
             let short_id = token.id.chars().take(12).collect::<String>();
-            let suffix = (token.id.chars().count() > 12).then_some("…").unwrap_or("");
+            let suffix = if token.id.chars().count() > 12 { "…" } else { "" };
             let manage_link = token.manage_href.as_deref().map_or_else(
                 String::new,
                 |href| format!("<a class=\"token-manage\" href=\"{}\">manage →</a>", escape(href)),

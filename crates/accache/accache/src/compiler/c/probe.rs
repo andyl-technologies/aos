@@ -1,14 +1,11 @@
 //! Private dependency-probe argument construction and assembler side-output tracking.
 
-use super::{gcc_driver_depfile, gcc_reports::is_gcc_debug_dump_arg};
-use crate::{
-    compiler::{Invocation, output_name, strings},
-    model::Manifest,
-};
+use super::{CCompileContext, gcc_driver_depfile, gcc_reports::is_gcc_debug_dump_arg};
+use crate::compiler::{Invocation, output_name, strings};
 use accache_frontend::compiler::{
     Language,
-    c::ParsedArguments,
     args::{ArgDisposition, ArgsIter, Argument},
+    c::ParsedArguments,
     clang, gcc,
 };
 use anyhow::{Result, ensure};
@@ -17,26 +14,27 @@ use std::{
     path::{Path, PathBuf},
 };
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn configure_dependency_probe(
     invocation: &mut Invocation,
-    parsed: &ParsedArguments,
-    expanded: &[String],
-    common: &[String],
-    preprocessing: &[String],
+    context: &CCompileContext<'_>,
     cc1_depfile: Option<&Path>,
     gcc_depfile: Option<&Path>,
-    manifest: &Manifest,
-    is_clang: bool,
 ) -> Result<()> {
-    let parsed_depfile = parsed.outputs.get("d").map(|output| output.path.as_path());
-    let (preprocessing, forwarded_depfile, mixed_clang_depfile) =
-        probe_preprocessor_args(preprocessing, invocation, is_clang, parsed_depfile)?;
+    let parsed_depfile = context
+        .parsed
+        .outputs
+        .get("d")
+        .map(|output| output.path.as_path());
+    let (preprocessing, forwarded_depfile, mixed_clang_depfile) = probe_preprocessor_args(
+        context.preprocessing,
+        invocation,
+        context.is_clang,
+        parsed_depfile,
+    )?;
 
     reconcile_forwarded_depfiles(
         invocation,
-        parsed,
-        expanded,
+        context,
         parsed_depfile,
         forwarded_depfile.as_deref(),
         gcc_depfile,
@@ -44,38 +42,39 @@ pub(super) fn configure_dependency_probe(
     )?;
 
     let mut scan = Vec::new();
-    if let Some(language) = if is_clang {
-        parsed.language.to_clang_arg()
+    if let Some(language) = if context.is_clang {
+        context.parsed.language.to_clang_arg()
     } else {
-        parsed.language.to_gcc_arg()
+        context.parsed.language.to_gcc_arg()
     } {
         scan.extend(["-x".into(), language.into()]);
     }
 
-    filter_common_scan_args(common, expanded, parsed, invocation, is_clang, &mut scan)?;
+    filter_common_scan_args(context, invocation, &mut scan)?;
     scan.extend(preprocessing);
-    scan.extend(strings(parsed.arch_args.clone())?);
+    scan.extend(strings(context.parsed.arch_args.clone())?);
 
-    if !configure_language_probe(invocation, parsed, manifest, is_clang, &mut scan)? {
+    if !configure_language_probe(invocation, context, &mut scan)? {
         return Ok(());
     }
 
-    if parsed.double_dash_input {
+    if context.parsed.double_dash_input {
         scan.push("--".into());
     }
-    scan.push(parsed.input.to_string_lossy().into_owned());
+    scan.push(context.parsed.input.to_string_lossy().into_owned());
     invocation.scan_args = Some(scan);
 
     // A missing -MF still produces the conventional object-adjacent depfile.
-    if expanded
+    if context
+        .expanded
         .iter()
         .any(|arg| matches!(arg.as_str(), "-MD" | "-MMD"))
-        && parsed.language.needs_c_preprocessing()
+        && context.parsed.language.needs_c_preprocessing()
         && forwarded_depfile.is_none()
-        && !parsed.outputs.contains_key("d")
+        && !context.parsed.outputs.contains_key("d")
         && cc1_depfile.is_none()
         && gcc_depfile.is_none()
-        && let Some(object) = parsed.outputs.get("obj")
+        && let Some(object) = context.parsed.outputs.get("obj")
     {
         invocation.output(&object.path.with_extension("d"), false)?;
     }
@@ -84,8 +83,7 @@ pub(super) fn configure_dependency_probe(
 
 fn reconcile_forwarded_depfiles(
     invocation: &mut Invocation,
-    parsed: &ParsedArguments,
-    expanded: &[String],
+    context: &CCompileContext<'_>,
     parsed_depfile: Option<&Path>,
     forwarded_depfile: Option<&Path>,
     gcc_depfile: Option<&Path>,
@@ -95,12 +93,13 @@ fn reconcile_forwarded_depfiles(
         // Clang uses the object-adjacent or driver -MF destination when a
         // forwarded dependency request also carries CPP flags. The named
         // -Wp destination is ignored in that form.
-        let object = parsed
+        let object = context
+            .parsed
             .outputs
             .get("obj")
             .ok_or_else(|| anyhow::anyhow!("Clang mixed -Wp has no object output"))?;
-        let actual =
-            gcc_driver_depfile(expanded).unwrap_or_else(|| object.path.with_extension("d"));
+        let actual = gcc_driver_depfile(context.expanded)
+            .unwrap_or_else(|| object.path.with_extension("d"));
         let actual_name = output_name(&actual)?;
         if let Some(path) = parsed_depfile {
             let parsed_name = output_name(path)?;
@@ -127,16 +126,16 @@ fn reconcile_forwarded_depfiles(
 }
 
 fn filter_common_scan_args(
-    common: &[String],
-    expanded: &[String],
-    parsed: &ParsedArguments,
+    context: &CCompileContext<'_>,
     invocation: &mut Invocation,
-    is_clang: bool,
     scan: &mut Vec<String>,
 ) -> Result<()> {
+    let common = context.common;
+    let is_clang = context.is_clang;
+
     // Diagnostics and auxiliary outputs from the probe belong to its private
     // temporary directory, never to the caller's final output destinations.
-    let clang_z_spellings = collect_clang_z_spellings(expanded, is_clang)?;
+    let clang_z_spellings = collect_clang_z_spellings(context.expanded, is_clang)?;
     let mut clang_z_index = 0;
     let mut assembler_depfile = false;
     let mut assembler_listing_file = false;
@@ -176,7 +175,7 @@ fn filter_common_scan_args(
         }
         if arg == "-Xassembler" && common.get(index + 1).is_some_and(|next| next == "--MD") {
             ensure!(
-                parsed.uses_external_assembler && !assembler_depfile,
+                context.parsed.uses_external_assembler && !assembler_depfile,
                 "assembler dependency output cannot be tracked"
             );
             ensure!(
@@ -198,7 +197,7 @@ fn filter_common_scan_args(
             && let Some(listing) = assembler_listing_option(option)
         {
             ensure!(
-                parsed.uses_external_assembler,
+                context.parsed.uses_external_assembler,
                 "assembler listing requires an external assembler"
             );
             ensure!(
@@ -219,7 +218,7 @@ fn filter_common_scan_args(
         if let Some(payload) = arg.strip_prefix("-Wa,")
             && handle_wa_payload(
                 payload,
-                parsed,
+                context.parsed,
                 invocation,
                 &mut assembler_depfile,
                 &mut assembler_listing_file,
@@ -258,7 +257,7 @@ fn collect_clang_z_spellings(expanded: &[String], is_clang: bool) -> Result<Vec<
     let mut spellings = Vec::new();
     for argument in ArgsIter::new(
         expanded.iter().map(|arg| OsString::from(arg.as_str())),
-        (&gcc::ARGS[..], &clang::ARGS[..]),
+        (gcc::ARGS, clang::ARGS),
     )
     .with_double_dashes()
     {
@@ -356,11 +355,12 @@ fn should_drop_probe_arg(arg: &str, is_clang: bool) -> bool {
 /// should be scheduled (Clang raw assembler or already-preprocessed C/C++).
 fn configure_language_probe(
     invocation: &mut Invocation,
-    parsed: &ParsedArguments,
-    manifest: &Manifest,
-    is_clang: bool,
+    context: &CCompileContext<'_>,
     scan: &mut Vec<String>,
 ) -> Result<bool> {
+    let parsed = context.parsed;
+    let manifest = context.manifest;
+    let is_clang = context.is_clang;
     if parsed.language == Language::Assembler {
         // Native assembler includes are invisible to the C preprocessor. Run
         // the assembler in the probe directory and request its dependency file.
@@ -473,6 +473,10 @@ fn probe_preprocessor_args(
                             anyhow::anyhow!("-Wp dependency output has no filename")
                         })?;
                         ensure!(!filename.is_empty(), "-Wp dependency output has no filename");
+                        ensure!(
+                            requested_depfile.is_none(),
+                            "multiple forwarded dependency outputs cannot be tracked"
+                        );
                         requested_depfile = Some(filename);
                     }
                     "-M" | "-MM" | "-MF" | "-MG" => {
@@ -516,6 +520,14 @@ fn probe_preprocessor_args(
                     let filename = arguments.get(index + 3).ok_or_else(|| {
                         anyhow::anyhow!("direct preprocessor dependency output has no filename")
                     })?;
+                    ensure!(
+                        !filename.is_empty(),
+                        "direct preprocessor dependency output has no filename"
+                    );
+                    ensure!(
+                        forwarded_depfile.is_none() && !mixed_clang_depfile,
+                        "multiple forwarded dependency outputs cannot be tracked"
+                    );
                     forwarded_depfile = Some(filename);
                     index += 4;
                     continue;
@@ -570,4 +582,128 @@ fn configure_assembly_scan(
     }
     scan.push(input.to_string_lossy().into_owned());
     invocation.assembly_scan_args = Some(scan);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn strings_vec(items: &[&str]) -> Vec<String> {
+        items.iter().map(|item| (*item).to_owned()).collect()
+    }
+
+    #[test]
+    fn probe_preprocessor_args_rejects_multiple_depfiles_in_single_wp_token() {
+        let mut invocation = Invocation::empty_for_test();
+        let err = probe_preprocessor_args(
+            &strings_vec(&["-Wp,-MD,a.d,-MD,b.d"]),
+            &mut invocation,
+            false,
+            None,
+        )
+        .expect_err("duplicate -MD in single -Wp token must fail");
+        assert!(
+            err.to_string()
+                .contains("multiple forwarded dependency outputs")
+        );
+
+        let err = probe_preprocessor_args(
+            &strings_vec(&["-Wp,-MD,a.d,-MMD,b.d"]),
+            &mut invocation,
+            true,
+            None,
+        )
+        .expect_err("mixed -MD and -MMD in single -Wp token must fail");
+        assert!(
+            err.to_string()
+                .contains("multiple forwarded dependency outputs")
+        );
+    }
+
+    #[test]
+    fn probe_preprocessor_args_rejects_conflicting_or_empty_xpreprocessor_depfiles() {
+        let mut invocation = Invocation::empty_for_test();
+        let err = probe_preprocessor_args(
+            &strings_vec(&["-Wp,-MD,a.d", "-Xpreprocessor", "-MD", "-Xpreprocessor", "b.d"]),
+            &mut invocation,
+            false,
+            None,
+        )
+        .expect_err("-Wp plus -Xpreprocessor depfiles must fail");
+        assert!(
+            err.to_string()
+                .contains("multiple forwarded dependency outputs")
+        );
+
+        let err = probe_preprocessor_args(
+            &strings_vec(&[
+                "-Xpreprocessor",
+                "-MD",
+                "-Xpreprocessor",
+                "a.d",
+                "-Xpreprocessor",
+                "-MMD",
+                "-Xpreprocessor",
+                "b.d",
+            ]),
+            &mut invocation,
+            false,
+            None,
+        )
+        .expect_err("repeated -Xpreprocessor depfiles must fail");
+        assert!(
+            err.to_string()
+                .contains("multiple forwarded dependency outputs")
+        );
+
+        let err = probe_preprocessor_args(
+            &strings_vec(&["-Xpreprocessor", "-MD", "-Xpreprocessor", ""]),
+            &mut invocation,
+            false,
+            None,
+        )
+        .expect_err("empty -Xpreprocessor depfile path must fail");
+        assert!(err.to_string().contains("no filename"));
+    }
+
+    #[test]
+    fn probe_preprocessor_args_tracks_single_forwarded_depfile_and_preserves_other_cpp_flags() {
+        let mut gcc_inv = Invocation::empty_for_test();
+        let (probe, depfile, mixed) = probe_preprocessor_args(
+            &strings_vec(&["-Wp,-DFOO=1,-MD,out.d"]),
+            &mut gcc_inv,
+            false,
+            None,
+        )
+        .expect("single -Wp depfile for GCC");
+        assert_eq!(probe, vec!["-Wp,-DFOO=1"]);
+        assert_eq!(depfile, Some(PathBuf::from("out.d")));
+        assert!(!mixed);
+        assert_eq!(gcc_inv.outputs, vec!["out.d"]);
+
+        let mut clang_inv = Invocation::empty_for_test();
+        let (probe, depfile, mixed) = probe_preprocessor_args(
+            &strings_vec(&["-Wp,-DFOO=1,-MD,out.d"]),
+            &mut clang_inv,
+            true,
+            None,
+        )
+        .expect("mixed -Wp depfile for Clang");
+        assert_eq!(probe, vec!["-Wp,-DFOO=1"]);
+        assert!(depfile.is_none());
+        assert!(mixed);
+
+        let mut xpp_inv = Invocation::empty_for_test();
+        let (probe, depfile, mixed) = probe_preprocessor_args(
+            &strings_vec(&["-Xpreprocessor", "-MD", "-Xpreprocessor", "xpp.d"]),
+            &mut xpp_inv,
+            false,
+            None,
+        )
+        .expect("single -Xpreprocessor depfile for GCC");
+        assert!(probe.is_empty());
+        assert_eq!(depfile, Some(PathBuf::from("xpp.d")));
+        assert!(!mixed);
+        assert_eq!(xpp_inv.outputs, vec!["xpp.d"]);
+    }
 }

@@ -24,11 +24,11 @@ rust_library(
     package = PACKAGE,
     deps = [
         "//crates/cli/aos-cli-ui:aos_cli_ui",
+        "//crates/core/aos-fs:aos_fs",
         "//crates/nix/aos-nix:aos_nix",
         "@aos_crates//:anyhow",
         "@aos_crates//:crossterm",
         "@aos_crates//:ratatui",
-        "@aos_crates//:regex",
         "@aos_crates//:serde",
         "@aos_crates//:serde_json",
         "@aos_crates//:tokio",

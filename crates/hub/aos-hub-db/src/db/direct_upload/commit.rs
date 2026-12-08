@@ -124,8 +124,8 @@ impl Database {
                     .checked_batch(&item.statements)
                     .await
             };
-            if result.is_ok() {
-                if let Some(observation) = item.observation {
+            if result.is_ok()
+                && let Some(observation) = item.observation {
                     observation.direct_commit(
                         deployment,
                         item.commit.record,
@@ -134,7 +134,6 @@ impl Database {
                         Some(&item.statements),
                     );
                 }
-            }
             results[item.index] = Some(result);
         }
 

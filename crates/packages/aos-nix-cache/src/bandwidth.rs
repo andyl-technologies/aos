@@ -155,6 +155,7 @@ pub fn parse_bandwidth(s: &str) -> anyhow::Result<u64> {
         .parse::<f64>()
         .map_err(|_| anyhow::anyhow!("invalid bandwidth value: {num_str}"))?;
 
+    #[allow(clippy::float_arithmetic)]
     let result = num * multiplier as f64;
     if result < 0.0 || result > u64::MAX as f64 {
         anyhow::bail!(

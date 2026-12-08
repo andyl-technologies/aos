@@ -51,8 +51,7 @@ impl RpcService {
             .user_email(principal.id)
             .await
             .map_err(RpcError::internal)?
-        {
-            if self
+            && self
                 .db
                 .has_pending_invitation(&email)
                 .await
@@ -60,7 +59,6 @@ impl RpcService {
             {
                 return Ok(true);
             }
-        }
         Ok(false)
     }
 
@@ -129,11 +127,10 @@ impl RpcService {
         claims: Option<&Claims>,
         registry: &RegistryRecord,
     ) -> bool {
-        if let Some(org_id) = registry.org_id {
-            if !matches!(self.db.org_is_active(org_id).await, Ok(true)) {
+        if let Some(org_id) = registry.org_id
+            && !matches!(self.db.org_is_active(org_id).await, Ok(true)) {
                 return false;
             }
-        }
         if registry.visibility == "public" || registry.org_id.is_none() {
             return true;
         }
@@ -256,8 +253,8 @@ impl RpcService {
             rootfs_sha256: String::new(),
             uki: None,
             release_verification: "verified".to_string(),
-            store_path: store_backed.then_some(image.store_path).unwrap_or_default(),
-            nar_hash: store_backed.then_some(image.nar_hash).unwrap_or_default(),
+            store_path: if store_backed { image.store_path } else { Default::default() },
+            nar_hash: if store_backed { image.nar_hash } else { Default::default() },
             nar_size: if store_backed { image.nar_size } else { 0 },
             cache_urls: cache_urls.to_vec(),
         })
@@ -564,13 +561,12 @@ impl RpcService {
                 "plan belongs to another actor or operation".to_string(),
             ));
         }
-        if let Some(expected) = plan.confirmation_hash.as_deref() {
-            if confirmation_hash != Some(expected) {
+        if let Some(expected) = plan.confirmation_hash.as_deref()
+            && confirmation_hash != Some(expected) {
                 return Err(RpcError::FailedPrecondition(
                     "confirmation hash does not match the reviewed plan".to_string(),
                 ));
             }
-        }
         if plan.applied_at.is_none() {
             if plan.apply_idempotency_key.is_some()
                 && plan.apply_idempotency_key.as_deref() != Some(idempotency_key)
@@ -608,7 +604,7 @@ impl RpcService {
                 self.require_permission(
                     &claims,
                     Permission::RegistryConfigure,
-                    &self.registry_scope(&registry).await?,
+                    &self.registry_scope(registry).await?,
                 )
                 .await?;
                 self.db

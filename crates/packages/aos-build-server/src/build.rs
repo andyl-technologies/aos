@@ -585,6 +585,12 @@ pub struct BuildManager {
     active_count: AtomicU64,
 }
 
+impl Default for BuildManager {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl BuildManager {
     /// Creates an empty manager with no active builds.
     pub fn new() -> Self {

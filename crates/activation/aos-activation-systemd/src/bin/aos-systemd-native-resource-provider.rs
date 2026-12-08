@@ -2,17 +2,32 @@
 
 #![forbid(unsafe_code)]
 
-use std::io::{Read, Write};
+use std::io::Write;
 
 use anyhow::{Context, Result, bail};
 use aos_activation::activation::Invocation;
+use aos_activation::provider::read_bounded_document;
 use aos_activation_systemd::resource_effects;
+
+const MAX_DOCUMENT_BYTES: u64 = 256 * 1024;
+const MAX_IDENTITY_AUTHORITY_BYTES: u64 = 64 * 1024 * 1024;
 
 #[tokio::main]
 async fn main() {
     if let Err(error) = run().await {
         eprintln!("native systemd resource: {error:#}");
         std::process::exit(1);
+    }
+}
+
+fn resolve_shells<'a>(
+    login_shell: Option<&'a str>,
+    nologin_shell: Option<&'a str>,
+) -> Result<Option<(&'a str, &'a str)>> {
+    match (login_shell, nologin_shell) {
+        (Some(login), Some(nologin)) => Ok(Some((login, nologin))),
+        (None, None) => Ok(None),
+        _ => bail!("both pinned shell executables are required"),
     }
 }
 
@@ -44,38 +59,25 @@ async fn run() -> Result<()> {
         }
         // The packaged wrapper supplies these pinned tools for dispatch. Seed
         // rendering does not execute them or require a running manager.
-        let mut bytes = Vec::new();
-        std::io::stdin().take(262_145).read_to_end(&mut bytes)?;
-        if bytes.len() > 262_144 {
-            bail!("resource group seeds exceed 256 KiB");
-        }
+        let bytes = read_bounded_document(std::io::stdin().lock(), MAX_DOCUMENT_BYTES)
+            .context("reading resource group seeds (256 KiB bound)")?;
         return resource_effects::render_resource_groups(&bytes, std::path::Path::new(&output));
     }
     if action == "restore-identities" {
         if arguments.next().is_some() {
             bail!("unexpected identity restoration option");
         }
-        let mut bytes = Vec::new();
-        std::io::stdin().take(67_108_865).read_to_end(&mut bytes)?;
-        if bytes.len() > 67_108_864 {
-            bail!("retained identity authority exceeds 64 MiB");
-        }
-        let shells = match (login_shell.as_deref(), nologin_shell.as_deref()) {
-            (Some(login), Some(nologin)) => Some((login, nologin)),
-            (None, None) => None,
-            _ => bail!("both pinned shell executables are required"),
-        };
+        let bytes = read_bounded_document(std::io::stdin().lock(), MAX_IDENTITY_AUTHORITY_BYTES)
+            .context("reading retained identity authority (64 MiB bound)")?;
+        let shells = resolve_shells(login_shell.as_deref(), nologin_shell.as_deref())?;
         return resource_effects::restore_identities(&bytes, shells);
     }
     if arguments.next().is_some() || !matches!(action.as_str(), "apply" | "remove" | "observe") {
         bail!("expected apply, remove, or observe");
     }
 
-    let mut bytes = Vec::new();
-    std::io::stdin().take(262_145).read_to_end(&mut bytes)?;
-    if bytes.len() > 262_144 {
-        bail!("invocation exceeds 256 KiB");
-    }
+    let bytes = read_bounded_document(std::io::stdin().lock(), MAX_DOCUMENT_BYTES)
+        .context("reading native resource invocation (256 KiB bound)")?;
     let limits = aos_core::limits::JsonLimits {
         max_bytes: 262_144,
         max_depth: 64,
@@ -83,11 +85,7 @@ async fn run() -> Result<()> {
         max_string_bytes: 65_536,
     };
     let invocation: Invocation = limits.decode(&bytes, "native resource invocation")?;
-    let shells = match (login_shell.as_deref(), nologin_shell.as_deref()) {
-        (Some(login), Some(nologin)) => Some((login, nologin)),
-        (None, None) => None,
-        _ => bail!("both pinned shell executables are required"),
-    };
+    let shells = resolve_shells(login_shell.as_deref(), nologin_shell.as_deref())?;
     let output =
         resource_effects::execute(&invocation, &action, credentials.as_deref(), shells).await?;
     serde_json::to_writer(std::io::stdout().lock(), &output)?;

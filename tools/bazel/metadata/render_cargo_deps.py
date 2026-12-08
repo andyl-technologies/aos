@@ -231,6 +231,249 @@ def find_vendored_crate_dir(vendor: Path, crate_id: str) -> Path:
     raise FileNotFoundError(f"vendored crate directory not found for {crate_id} under {vendor}")
 
 
+def prepare_offline_workspace(
+    scratch: Path,
+    workspace: Path,
+    cargo_config_text: str,
+    cargo_path: Path,
+) -> tuple[Path, Path, dict[str, str]]:
+    """Copies the workspace into scratch and seeds an offline CARGO_HOME."""
+    ws = scratch / "ws"
+    shutil.copytree(workspace, ws)
+    for root_dir, _dir_names, file_names in os.walk(ws):
+        os.chmod(root_dir, 0o755)
+        for file_name in file_names:
+            os.chmod(Path(root_dir) / file_name, 0o644)
+
+    cargo_home = scratch / "cargo-home"
+    cargo_home.mkdir()
+    (cargo_home / "config.toml").write_text(cargo_config_text)
+    # Seed the crates.io sparse-index config.json so cargo-bazel splice can
+    # run cargo tree offline across all supported triples without network.
+    for index_dir_name in (
+        "index.crates.io-1949cf8c6b5b557f",
+        "index.crates.io-6f17d22bba15001f",
+    ):
+        index_dir = cargo_home / "registry/index" / index_dir_name
+        (index_dir / ".cache").mkdir(parents=True, exist_ok=True)
+        config_json = '{"dl":"https://static.crates.io/crates","api":"https://crates.io"}\n'
+        (index_dir / "config.json").write_text(config_json)
+        (index_dir / ".cache/config.json").write_text(config_json)
+
+    cargo_config_path = scratch / "cargo-config.toml"
+    cargo_config_path.write_text(cargo_config_text)
+    (ws / ".cargo").mkdir(exist_ok=True)
+    (ws / ".cargo/config.toml").write_text(cargo_config_text)
+
+    env = {
+        "PATH": f"{cargo_path.parent}:{os.environ.get('PATH', '')}",
+        "HOME": str(scratch),
+        "CARGO_HOME": str(cargo_home),
+        "CARGO_NET_OFFLINE": "true",
+        "LANG": "C",
+        "LC_ALL": "C",
+        "TZ": "UTC",
+    }
+    return ws, cargo_config_path, env
+
+
+def write_cargo_bazel_configs(
+    scratch: Path,
+    ws: Path,
+    cargo_config_path: Path,
+    repository_name: str,
+    platforms: list[str],
+    annotations: dict[str, dict],
+) -> tuple[Path, Path]:
+    """Writes cargo-bazel config.json and splicing.json manifests."""
+    config_path = scratch / "config.json"
+    config_path.write_text(
+        json.dumps(
+            {
+                "generate_binaries": False,
+                "generate_build_scripts": True,
+                "annotations": annotations,
+                "supported_platform_triples": platforms,
+                "rendering": {
+                    "repository_name": repository_name,
+                    "regen_command": "nix-build",
+                    "generate_cargo_toml_env_vars": True,
+                    "generate_rules_license_metadata": False,
+                    "generate_target_compatible_with": True,
+                    "incompatible_no_root_alias_targets": False,
+                },
+            },
+            indent=2,
+        )
+        + "\n"
+    )
+    splicing_path = scratch / "splicing.json"
+    splicing_path.write_text(
+        json.dumps(
+            {
+                "cargo_config": str(cargo_config_path),
+                "direct_packages": {},
+                "manifests": {str(ws / "Cargo.toml"): "//:Cargo.toml"},
+                "resolver_version": "2",
+            },
+            indent=2,
+        )
+        + "\n"
+    )
+    return config_path, splicing_path
+
+
+def run_splice_and_generate(
+    scratch: Path,
+    ws: Path,
+    cargo_config_path: Path,
+    config_path: Path,
+    splicing_path: Path,
+    options: argparse.Namespace,
+    env: dict[str, str],
+) -> Path:
+    """Runs `cargo-bazel splice` followed by `cargo-bazel generate`."""
+    spliced_ws = scratch / "spliced-ws"
+    spliced_ws.mkdir()
+    spliced_out = scratch / "spliced"
+    common = [
+        "--config",
+        str(config_path),
+        "--splicing-manifest",
+        str(splicing_path),
+        "--cargo",
+        str(options.cargo),
+        "--rustc",
+        str(options.rustc),
+        "--nonhermetic-root-bazel-workspace-dir",
+        str(ws),
+    ]
+    subprocess.run(
+        [
+            str(options.cargo_bazel),
+            "splice",
+            *common,
+            "--workspace-dir",
+            str(spliced_ws),
+            "--output-dir",
+            str(spliced_out),
+            "--repository-name",
+            options.repository_name,
+            "--cargo-lockfile",
+            str(ws / "Cargo.lock"),
+        ],
+        env=env,
+        cwd=ws,
+        check=True,
+    )
+
+    rendered = scratch / "rendered"
+    subprocess.run(
+        [
+            str(options.cargo_bazel),
+            "generate",
+            *common,
+            "--cargo-config",
+            str(cargo_config_path),
+            "--repin",
+            "--metadata",
+            str(spliced_out / "metadata.json"),
+            "--cargo-lockfile",
+            str(spliced_out / "Cargo.lock"),
+            "--lockfile",
+            str(scratch / "context.json"),
+            "--repository-dir",
+            str(rendered),
+            "--paths-to-track",
+            str(scratch / "paths.json"),
+            "--warnings-output-path",
+            str(scratch / "warnings.json"),
+            "--hub-packages-output-path",
+            str(scratch / "hub-packages.json"),
+        ],
+        env=env,
+        cwd=ws,
+        check=True,
+    )
+    return rendered
+
+
+def materialize_repository(rendered: Path, options: argparse.Namespace) -> None:
+    """Rewrites generated BUILD files, links vendored sources, and writes manifest."""
+    out = options.output
+    out.mkdir(parents=True, exist_ok=True)
+    (out / "REPO.bazel").write_text("")
+
+    root_build = rewrite_bazel_text(
+        (rendered / "BUILD.bazel").read_text(),
+        options.repository_name,
+        license_domain=None,
+    )
+    (out / "BUILD.bazel").write_text(root_build)
+
+    for helper in ("defs.bzl", "crates.bzl"):
+        helper_src = rendered / helper
+        if helper_src.is_file():
+            helper_text = rewrite_bazel_text(
+                helper_src.read_text(),
+                options.repository_name,
+                license_domain=None,
+            )
+            (out / helper).write_text(helper_text)
+
+    crates_out = out / "crates"
+    crates_out.mkdir(exist_ok=True)
+    crate_entries: list[tuple[str, Path, str, str | None]] = []
+    for build_file in sorted(rendered.glob("BUILD.*.bazel")):
+        crate_id = build_file.name[len("BUILD.") : -len(".bazel")]
+        source_dir = find_vendored_crate_dir(options.vendor, crate_id)
+        # cargo-bazel replaces '+' build metadata with '-' in repository labels.
+        crate_dir_name = crate_id.replace("+", "-")
+        dest_dir = crates_out / crate_dir_name
+        materialize_crate_sources(source_dir, dest_dir)
+        rewritten = rewrite_bazel_text(
+            build_file.read_text(),
+            options.repository_name,
+            license_domain=None,
+        )
+        license_expr: str | None = None
+        manifest_path = source_dir / "Cargo.toml"
+        if manifest_path.is_file():
+            license_expr = tomllib.loads(manifest_path.read_text()).get("package", {}).get("license")
+        crate_entries.append((crate_dir_name, dest_dir, rewritten, license_expr))
+
+    if options.license_domain == "spdx":
+        resolved_domains = resolve_spdx_crate_domains(
+            {name: (lic, text) for name, _, text, lic in crate_entries}
+        )
+    else:
+        resolved_domains = {name: options.license_domain for name, _, _, _ in crate_entries}
+
+    crate_count = 0
+    for crate_dir_name, dest_dir, rewritten, _ in crate_entries:
+        final_build = rewrite_bazel_text(
+            rewritten,
+            options.repository_name,
+            license_domain=resolved_domains[crate_dir_name],
+        )
+        (dest_dir / "BUILD.bazel").write_text(final_build)
+        crate_count += 1
+
+    (out / "aos-crates-manifest.json").write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "repository_name": options.repository_name,
+                "license_domain": options.license_domain,
+                "crate_count": crate_count,
+            },
+            indent=2,
+            sort_keys=True,
+        )
+        + "\n"
+    )
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--workspace", required=True, type=Path)
@@ -254,212 +497,16 @@ def main() -> None:
 
     with tempfile.TemporaryDirectory() as scratch_str:
         scratch = Path(scratch_str)
-        ws = scratch / "ws"
-        shutil.copytree(options.workspace, ws)
-        for root_dir, dir_names, file_names in os.walk(ws):
-            os.chmod(root_dir, 0o755)
-            for file_name in file_names:
-                os.chmod(Path(root_dir) / file_name, 0o644)
-        cargo_home = scratch / "cargo-home"
-        cargo_home.mkdir()
-        (cargo_home / "config.toml").write_text(cargo_config_text)
-        # Seed the crates.io sparse-index config.json so cargo-bazel splice can
-        # run cargo tree offline across all supported triples without network.
-        for index_dir_name in (
-            "index.crates.io-1949cf8c6b5b557f",
-            "index.crates.io-6f17d22bba15001f",
-        ):
-            index_dir = cargo_home / "registry/index" / index_dir_name
-            (index_dir / ".cache").mkdir(parents=True, exist_ok=True)
-            config_json = '{"dl":"https://static.crates.io/crates","api":"https://crates.io"}\n'
-            (index_dir / "config.json").write_text(config_json)
-            (index_dir / ".cache/config.json").write_text(config_json)
-
-        cargo_config_path = scratch / "cargo-config.toml"
-        cargo_config_path.write_text(cargo_config_text)
-        (ws / ".cargo").mkdir(exist_ok=True)
-        (ws / ".cargo/config.toml").write_text(cargo_config_text)
-
-        env = {
-            "PATH": f"{options.cargo.parent}:{os.environ.get('PATH', '')}",
-            "HOME": str(scratch),
-            "CARGO_HOME": str(cargo_home),
-            "CARGO_NET_OFFLINE": "true",
-            "LANG": "C",
-            "LC_ALL": "C",
-            "TZ": "UTC",
-        }
-
-        config_path = scratch / "config.json"
-        config_path.write_text(
-            json.dumps(
-                {
-                    "generate_binaries": False,
-                    "generate_build_scripts": True,
-                    "annotations": annotations,
-                    "supported_platform_triples": platforms,
-                    "rendering": {
-                        "repository_name": options.repository_name,
-                        "regen_command": "nix-build",
-                        "generate_cargo_toml_env_vars": True,
-                        "generate_rules_license_metadata": False,
-                        "generate_target_compatible_with": True,
-                        "incompatible_no_root_alias_targets": False,
-                    },
-                },
-                indent=2,
-            )
-            + "\n"
+        ws, cargo_config_path, env = prepare_offline_workspace(
+            scratch, options.workspace, cargo_config_text, options.cargo
         )
-        splicing_path = scratch / "splicing.json"
-        splicing_path.write_text(
-            json.dumps(
-                {
-                    "cargo_config": str(cargo_config_path),
-                    "direct_packages": {},
-                    "manifests": {str(ws / "Cargo.toml"): "//:Cargo.toml"},
-                    "resolver_version": "2",
-                },
-                indent=2,
-            )
-            + "\n"
+        config_path, splicing_path = write_cargo_bazel_configs(
+            scratch, ws, cargo_config_path, options.repository_name, platforms, annotations
         )
-
-        spliced_ws = scratch / "spliced-ws"
-        spliced_ws.mkdir()
-        spliced_out = scratch / "spliced"
-        common = [
-            "--config",
-            str(config_path),
-            "--splicing-manifest",
-            str(splicing_path),
-            "--cargo",
-            str(options.cargo),
-            "--rustc",
-            str(options.rustc),
-            "--nonhermetic-root-bazel-workspace-dir",
-            str(ws),
-        ]
-        subprocess.run(
-            [
-                str(options.cargo_bazel),
-                "splice",
-                *common,
-                "--workspace-dir",
-                str(spliced_ws),
-                "--output-dir",
-                str(spliced_out),
-                "--repository-name",
-                options.repository_name,
-                "--cargo-lockfile",
-                str(ws / "Cargo.lock"),
-            ],
-            env=env,
-            cwd=ws,
-            check=True,
+        rendered = run_splice_and_generate(
+            scratch, ws, cargo_config_path, config_path, splicing_path, options, env
         )
-
-        rendered = scratch / "rendered"
-        subprocess.run(
-            [
-                str(options.cargo_bazel),
-                "generate",
-                *common,
-                "--cargo-config",
-                str(cargo_config_path),
-                "--repin",
-                "--metadata",
-                str(spliced_out / "metadata.json"),
-                "--cargo-lockfile",
-                str(spliced_out / "Cargo.lock"),
-                "--lockfile",
-                str(scratch / "context.json"),
-                "--repository-dir",
-                str(rendered),
-                "--paths-to-track",
-                str(scratch / "paths.json"),
-                "--warnings-output-path",
-                str(scratch / "warnings.json"),
-                "--hub-packages-output-path",
-                str(scratch / "hub-packages.json"),
-            ],
-            env=env,
-            cwd=ws,
-            check=True,
-        )
-
-        out = options.output
-        out.mkdir(parents=True, exist_ok=True)
-        (out / "REPO.bazel").write_text("")
-
-        root_build = rewrite_bazel_text(
-            (rendered / "BUILD.bazel").read_text(),
-            options.repository_name,
-            license_domain=None,
-        )
-        (out / "BUILD.bazel").write_text(root_build)
-
-        for helper in ("defs.bzl", "crates.bzl"):
-            helper_src = rendered / helper
-            if helper_src.is_file():
-                helper_text = rewrite_bazel_text(
-                    helper_src.read_text(),
-                    options.repository_name,
-                    license_domain=None,
-                )
-                (out / helper).write_text(helper_text)
-
-        crates_out = out / "crates"
-        crates_out.mkdir(exist_ok=True)
-        crate_entries: list[tuple[str, Path, str, str | None]] = []
-        for build_file in sorted(rendered.glob("BUILD.*.bazel")):
-            crate_id = build_file.name[len("BUILD.") : -len(".bazel")]
-            source_dir = find_vendored_crate_dir(options.vendor, crate_id)
-            # cargo-bazel replaces '+' build metadata with '-' in repository labels.
-            crate_dir_name = crate_id.replace("+", "-")
-            dest_dir = crates_out / crate_dir_name
-            materialize_crate_sources(source_dir, dest_dir)
-            rewritten = rewrite_bazel_text(
-                build_file.read_text(),
-                options.repository_name,
-                license_domain=None,
-            )
-            license_expr: str | None = None
-            manifest_path = source_dir / "Cargo.toml"
-            if manifest_path.is_file():
-                license_expr = tomllib.loads(manifest_path.read_text()).get("package", {}).get("license")
-            crate_entries.append((crate_dir_name, dest_dir, rewritten, license_expr))
-
-        if options.license_domain == "spdx":
-            resolved_domains = resolve_spdx_crate_domains(
-                {name: (lic, text) for name, _, text, lic in crate_entries}
-            )
-        else:
-            resolved_domains = {name: options.license_domain for name, _, _, _ in crate_entries}
-
-        crate_count = 0
-        for crate_dir_name, dest_dir, rewritten, _ in crate_entries:
-            final_build = rewrite_bazel_text(
-                rewritten,
-                options.repository_name,
-                license_domain=resolved_domains[crate_dir_name],
-            )
-            (dest_dir / "BUILD.bazel").write_text(final_build)
-            crate_count += 1
-
-        (out / "aos-crates-manifest.json").write_text(
-            json.dumps(
-                {
-                    "schema_version": 1,
-                    "repository_name": options.repository_name,
-                    "license_domain": options.license_domain,
-                    "crate_count": crate_count,
-                },
-                indent=2,
-                sort_keys=True,
-            )
-            + "\n"
-        )
+        materialize_repository(rendered, options)
 
 
 if __name__ == "__main__":

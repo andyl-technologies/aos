@@ -1,13 +1,12 @@
 ##! hwdata — Hardware identification databases
 {
   lib,
-  mkDerivation,
+  mkAutotoolsPackage,
   fetchurl,
-  gnumake,
 }: let
   version = "0.411";
 in
-  mkDerivation {
+  mkAutotoolsPackage {
     platformSupport = lib.packagePlatform.presets.linuxAndDarwinPublic;
     pname = "hwdata";
     smokeTest = lib.qualification.singleCommandProbe {
@@ -45,29 +44,12 @@ in
       hash = "sha256-11RiGB+9MHIo4KSLjRRJ8Xc+pLHxfoodVjRpB/mZzjM=";
     };
 
-    buildDeps = [gnumake];
     runtimeDeps = [];
     propagatedDeps = [];
 
-    phases = [
-      {
-        name = "unpack";
-        script = ''
-          tar xf "$src"
-          cd hwdata-${version}
-        '';
-      }
-      {
-        name = "configure";
-        script = ''
-          ./configure --prefix="$out" --datadir="$out/share"
-        '';
-      }
-      {
-        name = "install";
-        script = ''make install'';
-      }
-    ];
+    dontDisableStatic = true;
+    configureFlags = [''--datadir="$out/share"''];
+    doBuild = false;
 
     meta = {
       description = "Hardware identification databases";

@@ -19,8 +19,6 @@ aos-core = { workspace = true }
 aos-fs = { workspace = true }
 aos-module-docs = { workspace = true }
 aos-transfer = { workspace = true, features = ["transfer"] }
-aos-hub-client = { workspace = true }
-aos-hub-api = { workspace = true }
 aos-storage-layout = { workspace = true }
 aos-platform-metadata = { workspace = true }
 aos-registry-format = { workspace = true }
@@ -50,7 +48,9 @@ ed25519-dalek = { workspace = true }
 ssh-key = { workspace = true }
 
 [lints.clippy]
+all = { level = "deny", priority = -1 }
 disallowed_methods = "allow"
 disallowed_types = "allow"
 expect_used = "deny"
+float_arithmetic = "deny"
 unwrap_used = "deny"

@@ -233,11 +233,10 @@ impl RpcService {
         if registry.visibility != "public" {
             return Ok(None);
         }
-        if let Some(org_id) = registry.org_id {
-            if !matches!(self.db.org_is_active(org_id).await, Ok(true)) {
+        if let Some(org_id) = registry.org_id
+            && !matches!(self.db.org_is_active(org_id).await, Ok(true)) {
                 return Ok(None);
             }
-        }
         Ok(Some(registry))
     }
 
@@ -335,7 +334,7 @@ impl RpcService {
         self.require_permission(
             &claims,
             Permission::RegistryConfigure,
-            &self.registry_scope(&registry).await?,
+            &self.registry_scope(registry).await?,
         )
         .await?;
         Ok(claims)
@@ -509,16 +508,14 @@ impl RpcService {
                     byte_size: object.expected_size,
                     kind: object.object_kind,
                     media_type: publication_media_type(&object.object_key).into(),
-                    upload_url: (object.expected_size <= max_complete_upload)
-                        .then(|| {
+                    upload_url: if object.expected_size <= max_complete_upload { {
                             format!(
                                 "{}/aos.hub.v1.PublishService/UploadObject/{}/{}",
                                 self.external_url.trim_end_matches('/'),
                                 publication_id,
                                 object.surface_object_id
                             )
-                        })
-                        .unwrap_or_default(),
+                        } } else { Default::default() },
                     verified: object.verified,
                 })
                 .collect()

@@ -275,3 +275,142 @@ pub(super) fn is_gcc_debug_dump_arg(arg: &str) -> bool {
     // -dumpbase foo form changes the dump basename.
     arg.starts_with("-d") && arg.len() > 2 && !matches!(arg, "-dumpbase" | "-dumpdir")
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use accache_frontend::compiler::{c::CCompilerKind, gcc};
+
+    fn parse_gcc_args(args: &[&str]) -> ParsedArguments {
+        let raw: Vec<OsString> = args.iter().map(OsString::from).collect();
+        match gcc::parse_arguments(&raw, Path::new("."), gcc::ARGS, false, CCompilerKind::Gcc) {
+            accache_frontend::compiler::CompilerArguments::Ok(parsed) => parsed,
+            other => panic!("expected cacheable GCC compile, got {other:?}"),
+        }
+    }
+
+    fn strings_vec(items: &[&str]) -> Vec<String> {
+        items.iter().map(|item| (*item).to_owned()).collect()
+    }
+
+    #[test]
+    fn discover_gcc_reports_registers_sarif_opt_records_and_explicit_dumps() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let parsed = parse_gcc_args(&["-c", "src/foo.c", "-o", "foo.o"]);
+
+        let mut invocation = Invocation::empty_for_test();
+        discover_gcc_reports(
+            &strings_vec(&[
+                "-c",
+                "src/foo.c",
+                "-o",
+                "foo.o",
+                "-fdiagnostics-format=sarif-file",
+                "-fsave-optimization-record",
+                "-fdiagnostics-add-output=sarif:file=explicit.sarif",
+                "-fopt-info-vec=vec.txt",
+                "-fopt-info-missed=stderr",
+            ]),
+            &parsed,
+            dir.path(),
+            &mut invocation,
+        )
+        .expect("discover reports");
+
+        assert!(invocation.outputs.contains(&"foo.c.sarif".to_owned()));
+        assert!(
+            invocation
+                .outputs
+                .contains(&"foo.c.opt-record.json.gz".to_owned())
+        );
+        assert!(invocation.outputs.contains(&"explicit.sarif".to_owned()));
+        assert!(invocation.outputs.contains(&"vec.txt".to_owned()));
+        assert!(!invocation.outputs.iter().any(|out| out == "stderr"));
+
+        // `-fno-save-optimization-record` cancels an earlier `-fsave-optimization-record`.
+        let mut cancelled = Invocation::empty_for_test();
+        discover_gcc_reports(
+            &strings_vec(&[
+                "-c",
+                "src/foo.c",
+                "-o",
+                "foo.o",
+                "-fsave-optimization-record",
+                "-fno-save-optimization-record",
+            ]),
+            &parsed,
+            dir.path(),
+            &mut cancelled,
+        )
+        .expect("cancelled opt record");
+        assert!(cancelled.outputs.is_empty());
+    }
+
+    #[test]
+    fn discover_gcc_reports_tracks_ada_specs_and_rejects_unreplayable_or_conflicting_flags() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let parsed = parse_gcc_args(&["-c", "foo.c", "-o", "foo.o"]);
+
+        let mut ada_inv = Invocation::empty_for_test();
+        discover_gcc_reports(
+            &strings_vec(&["-c", "foo.c", "-o", "foo.o", "-fdump-ada-spec"]),
+            &parsed,
+            dir.path(),
+            &mut ada_inv,
+        )
+        .expect("ada spec dynamic outputs");
+        let dynamic = ada_inv
+            .dynamic_outputs
+            .as_ref()
+            .expect("dynamic outputs for Ada specs");
+        assert_eq!(dynamic.suffix, ".ads");
+
+        // Combining Ada specs with implicit object-adjacent dumps fails closed.
+        assert!(
+            discover_gcc_reports(
+                &strings_vec(&["-c", "foo.c", "-o", "foo.o", "-fdump-ada-spec", "-fdump-tree-all"]),
+                &parsed,
+                dir.path(),
+                &mut Invocation::empty_for_test(),
+            )
+            .is_err()
+        );
+
+        // Timing, analyzer stderr, and custom dump naming with reports are rejected.
+        assert!(
+            discover_gcc_reports(
+                &strings_vec(&["-c", "foo.c", "-o", "foo.o", "-time"]),
+                &parsed,
+                dir.path(),
+                &mut Invocation::empty_for_test(),
+            )
+            .is_err()
+        );
+        assert!(
+            discover_gcc_reports(
+                &strings_vec(&["-c", "foo.c", "-o", "foo.o", "-fdump-analyzer-stderr"]),
+                &parsed,
+                dir.path(),
+                &mut Invocation::empty_for_test(),
+            )
+            .is_err()
+        );
+        assert!(
+            discover_gcc_reports(
+                &strings_vec(&[
+                    "-c",
+                    "foo.c",
+                    "-o",
+                    "foo.o",
+                    "-dumpbase",
+                    "custom",
+                    "-fdiagnostics-format=sarif-file"
+                ]),
+                &parsed,
+                dir.path(),
+                &mut Invocation::empty_for_test(),
+            )
+            .is_err()
+        );
+    }
+}

@@ -1,8 +1,8 @@
 //! Browser management application for the AOS Hub control plane.
 //!
-//! This crate is the single client-side settings application. [`route`] owns
-//! the closed canonical deep-link registry and is compiled on every target for
-//! contract tests. On `wasm32`, [`transport`] exchanges the ambient browser
+//! This crate is the single client-side settings application. [`aos_hub_ui`]
+//! owns the closed canonical deep-link registry and is compiled on every target
+//! for contract tests. On `wasm32`, [`transport`] exchanges the ambient browser
 //! session for an in-memory bearer and invokes generated Connect paths with the
 //! ProtoJSON types from [`aos_hub_api`]. [`app`] renders the shared settings
 //! shell.
@@ -13,7 +13,6 @@
 //! server-rendered management fallback.
 
 pub mod formatting;
-pub mod route;
 #[cfg(any(target_arch = "wasm32", test))]
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 mod staging;
@@ -38,8 +37,10 @@ mod cache_upload_lifecycle_model;
 pub mod app;
 #[cfg(target_arch = "wasm32")]
 pub mod components;
-#[cfg(any(target_arch = "wasm32", test))]
-#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+#[cfg(target_arch = "wasm32")]
+pub mod mutation;
+#[cfg(all(not(target_arch = "wasm32"), test))]
+#[allow(dead_code)]
 mod mutation;
 #[cfg(any(target_arch = "wasm32", test))]
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]

@@ -6,6 +6,7 @@
 
 use std::{cell::RefCell, rc::Rc};
 
+use crate::formatting::display_or;
 use crate::mutation::spawn_workflow_task as spawn_local;
 use futures::{channel::oneshot, future::AbortHandle};
 use leptos::ev::{Event, MouseEvent, SubmitEvent};
@@ -797,13 +798,5 @@ fn ClosureDetail(closure: aos_hub_api::CacheClosureResponse) -> impl IntoView {
                 }).collect_view()}
             </div>
         </article>
-    }
-}
-
-fn display_or(value: &str, fallback: &str) -> String {
-    if value.is_empty() {
-        fallback.to_string()
-    } else {
-        value.to_string()
     }
 }

@@ -375,9 +375,7 @@ impl NixRunner {
         Ok(())
     }
 
-    // ------------------------------------------------------------------
     // Internal helpers
-    // ------------------------------------------------------------------
 
     /// Return the path to `default.nix` within the project root.
     pub(super) fn default_nix(&self) -> PathBuf {

@@ -36,68 +36,52 @@ in
       inherit providers mkProvider mkMirror;
     };
 
-    smokeTest = lib.qualification.commandProbe {
+    smokeTest = lib.qualification.singleCommandProbe {
       primary = {
         input = "The packaged provider mirror and its CLI configuration.";
         operation = "Inspect every mirrored provider and start each plugin outside OpenTofu.";
         expected = "Each provider is an executable plugin that refuses direct use, and the configuration names the mirror.";
-        files = {
-          "probe.py" = ''
-            import glob, os, subprocess
+        files."probe.py" = ''
+          import glob, os, subprocess
 
-            root = "@out@/share/opentofu/plugins/registry.opentofu.org/hashicorp"
-            found = set()
-            for path in glob.glob(root + "/*/*/*/terraform-provider-*"):
-                assert os.access(path, os.X_OK), path
-                result = subprocess.run([path], capture_output=True, text=True)
-                assert result.returncode == 1, (path, result.returncode)
-                assert "This binary is a plugin" in result.stderr, result.stderr
-                found.add(path.split("/")[-4])
-            expected = {${lib.concatMapStringsSep ", " (name: ''"${name}"'') (builtins.attrNames providers)}}
-            assert found == expected, found
+          root = "@out@/share/opentofu/plugins/registry.opentofu.org/hashicorp"
+          found = set()
+          for path in glob.glob(root + "/*/*/*/terraform-provider-*"):
+              assert os.access(path, os.X_OK), path
+              result = subprocess.run([path], capture_output=True, text=True)
+              assert result.returncode == 1, (path, result.returncode)
+              assert "This binary is a plugin" in result.stderr, result.stderr
+              found.add(path.split("/")[-4])
+          expected = {${lib.concatMapStringsSep ", " (name: ''"${name}"'') (builtins.attrNames providers)}}
+          assert found == expected, found
 
-            with open("@out@/share/opentofu/tofurc") as handle:
-                config = handle.read()
-            assert "@out@/share/opentofu/plugins" in config, config
-            print("opentofu provider mirror passed")
-          '';
-        };
-        steps = [
-          {
-            argv = ["@python@" "probe.py"];
-            exit_code = 0;
-            stdout.exact = "opentofu provider mirror passed\n";
-            stderr.exact = "";
-          }
-        ];
-        artifacts = [];
+          with open("@out@/share/opentofu/tofurc") as handle:
+              config = handle.read()
+          assert "@out@/share/opentofu/plugins" in config, config
+          print("opentofu provider mirror passed")
+        '';
+        argv = ["@python@" "probe.py"];
+        stdout = "opentofu provider mirror passed\n";
+        stderr = "";
       };
       badInput = {
         input = "An unknown command-line flag passed to a mirrored provider.";
         operation = "Start the null provider with the unsupported flag.";
         expected = "The provider rejects the flag before serving the plugin protocol.";
-        files = {
-          "probe.py" = ''
-            import glob, subprocess, sys
+        files."probe.py" = ''
+          import glob, subprocess, sys
 
-            pattern = "@out@/share/opentofu/plugins/registry.opentofu.org/hashicorp/null/*/*/terraform-provider-null_*"
-            (provider,) = glob.glob(pattern)
-            result = subprocess.run([provider, "-aos-invalid-flag"], capture_output=True)
-            assert result.returncode == 2, result.returncode
-            sys.stderr.write("opentofu provider rejected invalid input\n")
-            raise SystemExit(7)
-          '';
-        };
-        steps = [
-          {
-            argv = ["@python@" "probe.py"];
-            exit_code = 7;
-            observes_rejection = true;
-            stdout.exact = "";
-            stderr.exact = "opentofu provider rejected invalid input\n";
-          }
-        ];
-        artifacts = [];
+          pattern = "@out@/share/opentofu/plugins/registry.opentofu.org/hashicorp/null/*/*/terraform-provider-null_*"
+          (provider,) = glob.glob(pattern)
+          result = subprocess.run([provider, "-aos-invalid-flag"], capture_output=True)
+          assert result.returncode == 2, result.returncode
+          sys.stderr.write("opentofu provider rejected invalid input\n")
+          raise SystemExit(7)
+        '';
+        argv = ["@python@" "probe.py"];
+        exitCode = 7;
+        stdout = "";
+        stderr = "opentofu provider rejected invalid input\n";
       };
     };
 

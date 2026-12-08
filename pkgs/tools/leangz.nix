@@ -21,54 +21,28 @@ in
   mkCargoPackage {
     platformSupport = lib.packagePlatform.presets.linuxPublic;
     pname = "leangz";
-    smokeTest = lib.qualification.commandProbe {
-      "primary" = {
-        "artifacts" = [];
-        "expected" = "leantar reports its packaged release.";
-        "files" = {};
-        "input" = "No archive input.";
-        "operation" = "Print the leantar version.";
-        "steps" = [
-          {
-            "argv" = [
-              "@out@/bin/leantar"
-              "--version"
-            ];
-            "exit_code" = 0;
-            "stderr" = {
-              "exact" = "";
-            };
-            "stdout" = {
-              "exact" = "leantar ${version}\n";
-            };
-          }
-        ];
+    smokeTest = lib.qualification.singleCommandProbe {
+      primary = {
+        input = "No archive input.";
+        operation = "Print the leantar version.";
+        expected = "leantar reports its packaged release.";
+        argv = ["@out@/bin/leantar" "--version"];
+        stdout = "leantar ${version}\n";
+        stderr = "";
       };
-      "badInput" = {
-        "artifacts" = [];
-        "expected" = "leantar rejects a file that is not an ltar archive.";
-        "files" = {
-          "invalid.ltar" = "not an ltar archive\n";
-        };
-        "input" = "A text file named as an ltar archive.";
-        "operation" = "Extract the malformed archive.";
-        "steps" = [
-          {
-            "argv" = [
-              "@python@"
-              "-c"
-              "import sys\nimport subprocess\nresult = subprocess.run([\"@out@/bin/leantar\", \"-x\", \"invalid.ltar\"], capture_output=True, text=True)\nassert result.returncode != 0, result\n\nsys.stderr.write(\"leantar rejected invalid input\\n\")\nraise SystemExit(7)\n"
-            ];
-            "exit_code" = 7;
-            "observes_rejection" = true;
-            "stderr" = {
-              "exact" = "leantar rejected invalid input\n";
-            };
-            "stdout" = {
-              "exact" = "";
-            };
-          }
+      badInput = {
+        input = "A text file named as an ltar archive.";
+        operation = "Extract the malformed archive.";
+        expected = "leantar rejects a file that is not an ltar archive.";
+        files."invalid.ltar" = "not an ltar archive\n";
+        argv = [
+          "@python@"
+          "-c"
+          "import sys\nimport subprocess\nresult = subprocess.run([\"@out@/bin/leantar\", \"-x\", \"invalid.ltar\"], capture_output=True, text=True)\nassert result.returncode != 0, result\n\nsys.stderr.write(\"leantar rejected invalid input\\n\")\nraise SystemExit(7)\n"
         ];
+        exitCode = 7;
+        stdout = "";
+        stderr = "leantar rejected invalid input\n";
       };
     };
 

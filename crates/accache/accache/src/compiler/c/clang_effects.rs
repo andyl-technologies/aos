@@ -55,7 +55,7 @@ pub(super) fn parse_cc1_depfile(expanded: &[String]) -> Result<Option<PathBuf>> 
         if index == 0 || expanded[index - 1] != "-Xclang" {
             // The driver accepts this spelling but does not forward it to
             // cc1, leaving the pinned frontend with a nonexistent output.
-            ensure!(false, "Clang driver ignores -dependency-file");
+            anyhow::bail!("Clang driver ignores -dependency-file");
         }
         ensure!(
             expanded.get(index + 1).is_some_and(|next| next == "-Xclang"),
@@ -100,5 +100,95 @@ fn clang_forwarded_arg(arguments: &[String], index: usize) -> Option<(&str, usiz
         arguments.get(index + 1).map(|value| (value.as_str(), 2))
     } else {
         argument.strip_prefix("-Xclang=").map(|value| (value, 1))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use accache_frontend::compiler::{c::CCompilerKind, clang, gcc};
+    use std::{ffi::OsString, path::Path};
+
+    fn strings_vec(items: &[&str]) -> Vec<String> {
+        items.iter().map(|item| (*item).to_owned()).collect()
+    }
+
+    #[test]
+    fn parse_cc1_depfile_validates_xclang_forwarding() {
+        assert!(
+            parse_cc1_depfile(&strings_vec(&["-c", "foo.c", "-dependency-file", "foo.d"])).is_err()
+        );
+        assert!(
+            parse_cc1_depfile(&strings_vec(&[
+                "-c",
+                "foo.c",
+                "-Xclang",
+                "-dependency-file",
+                "foo.d"
+            ]))
+            .is_err()
+        );
+        assert!(
+            parse_cc1_depfile(&strings_vec(&[
+                "-c",
+                "foo.c",
+                "-Xclang",
+                "-dependency-file",
+                "-Xclang",
+                ""
+            ]))
+            .is_err()
+        );
+
+        let depfile = parse_cc1_depfile(&strings_vec(&[
+            "-c",
+            "foo.c",
+            "-Xclang",
+            "-dependency-file",
+            "-Xclang",
+            "cc1.d",
+        ]))
+        .expect("forwarded cc1 depfile");
+        assert_eq!(depfile, Some(PathBuf::from("cc1.d")));
+    }
+
+    #[test]
+    fn register_optimization_record_registers_optional_yaml_beside_object() {
+        let raw: Vec<OsString> = [
+            "-c",
+            "foo.c",
+            "-o",
+            "build/foo.o",
+            "-foptimization-record-passes=inline",
+        ]
+        .into_iter()
+        .map(OsString::from)
+        .collect();
+        let accache_frontend::compiler::CompilerArguments::Ok(parsed) = gcc::parse_arguments(
+            &raw,
+            Path::new("."),
+            (gcc::ARGS, clang::ARGS),
+            false,
+            CCompilerKind::Clang,
+        ) else {
+            panic!("expected cacheable clang compile");
+        };
+
+        let mut invocation = Invocation::empty_for_test();
+        register_optimization_record(
+            &strings_vec(&[
+                "-c",
+                "foo.c",
+                "-o",
+                "build/foo.o",
+                "-foptimization-record-passes=inline",
+            ]),
+            &parsed,
+            &mut invocation,
+        )
+        .expect("register opt record");
+
+        assert_eq!(invocation.outputs, vec!["build/foo.opt.yaml"]);
+        assert!(invocation.optional_outputs.contains("build/foo.opt.yaml"));
     }
 }

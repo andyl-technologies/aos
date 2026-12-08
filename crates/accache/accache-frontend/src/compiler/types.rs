@@ -17,7 +17,6 @@
 //! Language classification, color-mode settings, and top-level parse outcomes.
 
 use std::path::Path;
-use serde::{Serialize, Deserialize};
 
 /// Possible results of parsing compiler arguments.
 #[derive(Debug, PartialEq, Eq)]
@@ -93,10 +92,7 @@ impl Language {
             | Some("h++") | Some("tcc") => Some(Language::CxxHeader),
             Some("cppm") | Some("ixx") => Some(Language::CxxModule),
             Some("rs") => Some(Language::Rust),
-            e => {
-                trace!("Unknown source extension: {}", e.unwrap_or("(None)"));
-                None
-            }
+            _ => None,
         }
     }
 
@@ -128,24 +124,6 @@ impl Language {
         )
     }
 
-    /// Returns whether this language represents a C or C++ header file.
-    pub fn is_c_like_header(self) -> bool {
-        matches!(
-            self,
-            Language::CHeader | Language::CxxHeader | Language::GenericHeader
-        )
-    }
-
-    /// Maps a preprocessable language to its corresponding preprocessed variant.
-    pub fn to_c_preprocessed_language(self) -> Option<Language> {
-        match self {
-            Language::AssemblerToPreprocess => Some(Language::Assembler),
-            Language::C => Some(Language::CPreprocessed),
-            Language::Cxx => Some(Language::CxxPreprocessed),
-            _ => None,
-        }
-    }
-
     /// Common implementation for GCC and Clang language argument mapping.
     fn to_compiler_arg(self) -> Option<&'static str> {
         match self {
@@ -163,24 +141,29 @@ impl Language {
         }
     }
 
-    /// Returns the GCC-specific language argument for the `-x` flag
-    /// https://gcc.gnu.org/onlinedocs/gcc/Overall-Options.html
+    /// Returns the GCC-specific language argument for the `-x` flag.
+    ///
+    /// See <https://gcc.gnu.org/onlinedocs/gcc/Overall-Options.html>.
     pub fn to_gcc_arg(self) -> Option<&'static str> {
         self.to_compiler_arg()
     }
 
-    /// Returns the Clang-specific language argument for the `-x` flag
-    /// https://github.com/llvm/llvm-project/blob/main/clang/include/clang/Driver/Types.def
+    /// Returns the Clang-specific language argument for the `-x` flag.
+    ///
+    /// See <https://github.com/llvm/llvm-project/blob/main/clang/include/clang/Driver/Types.def>.
     pub fn to_clang_arg(self) -> Option<&'static str> {
         self.to_compiler_arg()
     }
 }
 
 /// The state of `--color` options passed to a compiler.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum ColorMode {
+    /// Explicit `--color=never` or equivalent.
     Off,
+    /// Explicit `--color=always` or equivalent.
     On,
+    /// Default terminal-detected coloring (`--color=auto`).
     #[default]
     Auto,
 }

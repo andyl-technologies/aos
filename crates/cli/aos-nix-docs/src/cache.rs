@@ -10,15 +10,11 @@
 //! is invalid when its schema is outdated or a `.nix` file under `lib/` is
 //! newer than the index's `built_at` timestamp (see [`is_cache_valid`]).
 
-use std::io::Write as _;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{Context, Result};
 
 use crate::model::{DOC_INDEX_SCHEMA_VERSION, DocIndex};
-
-static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// Returns the cache file path for a local source root.
 ///
@@ -74,55 +70,12 @@ pub fn save_cache(cache_file: &Path, index: &DocIndex) -> Result<()> {
         .with_context(|| format!("creating cache directory {}", parent.display()))?;
 
     let data = serde_json::to_string(index).context("serializing doc index")?;
-    let file_name = cache_file
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("doc-cache.json");
-    let pid = std::process::id();
-
-    // Write into an exclusive sibling temp file and rename atomically so
-    // concurrent readers never observe a truncated cache file.
-    let (tmp_path, mut tmp_file) = loop {
-        let seq = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let candidate = parent.join(format!(".{file_name}.{pid}.{seq}.tmp"));
-        match std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&candidate)
-        {
-            Ok(file) => break (candidate, file),
-            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(err) => {
-                return Err(err).with_context(|| {
-                    format!("creating temporary cache file {}", candidate.display())
-                });
-            }
-        }
-    };
-
-    let write_result = (|| -> Result<()> {
-        tmp_file
-            .write_all(data.as_bytes())
-            .with_context(|| format!("writing cache to {}", tmp_path.display()))?;
-        tmp_file
-            .sync_all()
-            .with_context(|| format!("syncing cache {}", tmp_path.display()))?;
-        drop(tmp_file);
-        std::fs::rename(&tmp_path, cache_file).with_context(|| {
-            format!(
-                "renaming cache {} to {}",
-                tmp_path.display(),
-                cache_file.display()
-            )
-        })?;
-        Ok(())
-    })();
-
-    if write_result.is_err() {
-        let _ = std::fs::remove_file(&tmp_path);
-    }
-
-    write_result
+    aos_fs::write_atomic(
+        cache_file,
+        data.as_bytes(),
+        aos_fs::AtomicWriteOptions::new().mode(0o644),
+    )
+    .with_context(|| format!("writing cache at {}", cache_file.display()))
 }
 
 /// Checks whether a cached index is still valid.
@@ -138,11 +91,9 @@ pub fn is_cache_valid(root: &Path, index: &DocIndex) -> bool {
 
     let built_at = index.built_at;
 
-    for dir_name in &["lib"] {
-        let dir = root.join(dir_name);
-        if dir.is_dir() && has_newer_nix_file(&dir, built_at) {
-            return false;
-        }
+    let dir = root.join("lib");
+    if dir.is_dir() && has_newer_nix_file(&dir, built_at) {
+        return false;
     }
 
     true

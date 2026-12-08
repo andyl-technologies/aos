@@ -203,8 +203,8 @@ pub async fn run(
     let current_by_hash = roots_by_hash(&current_roots);
     let target_by_hash = roots_by_hash(&target_roots);
 
-    if json_mode {
-        if dry_run {
+    if json_mode
+        && dry_run {
             let registries = load_registries(config)?;
             printer.json(&rollback_result_json(
                 "planned",
@@ -223,7 +223,6 @@ pub async fn run(
             ));
             return Ok(());
         }
-    }
 
     if printer.mode() != OutputMode::Json && (!added.is_empty() || !removed.is_empty()) {
         if !added.is_empty() {
@@ -269,6 +268,7 @@ pub async fn run(
 }
 
 /// Build the JSON document emitted for `apm rollback` (planned or applied).
+#[allow(clippy::too_many_arguments)]
 fn rollback_result_json(
     status: &str,
     requested_generation: Option<u32>,
@@ -347,7 +347,7 @@ fn all_roots_json(roots: &[(String, PathBuf)], registries: &RegistrySet) -> Vec<
 
 /// Render one root as JSON, attaching package name/version/registry when the
 /// hash is known to an enabled registry cache.
-fn root_json(hash: &str, path: &PathBuf, registries: &RegistrySet) -> serde_json::Value {
+fn root_json(hash: &str, path: &std::path::Path, registries: &RegistrySet) -> serde_json::Value {
     for registry in registries.registries() {
         if let Some(package) = registry.get_by_hash(hash) {
             return serde_json::json!({

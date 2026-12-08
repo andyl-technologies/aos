@@ -12,7 +12,7 @@ use crate::components::{
     CopyButton, HelpTooltip, InlineError, ProviderProbeEditor, ReviewedPlanCard, StatusBadge,
 };
 use crate::mutation::{idempotency_key, watch_draft, PendingPlan};
-use crate::route::{
+use aos_hub_ui::{
     delivery_draft_prerequisites, delivery_public_path, delivery_workflow_action,
     DeliverySetupAccess, DeliveryWorkflowAction,
 };
@@ -315,7 +315,7 @@ fn DeliveryDestinationForm(
             {
                 Ok(_) => {
                     busy.set(false);
-                    super::routes::reload();
+                    crate::app::refresh();
                 }
                 Err(failure) => {
                     error.set(Some(failure.to_string()));
@@ -629,7 +629,7 @@ fn DeliveryWorkflowCard(
             {
                 Ok(_) => {
                     busy.set(false);
-                    super::routes::reload();
+                    crate::app::refresh();
                 }
                 Err(failure) => {
                     error.set(Some(failure.to_string()));
@@ -658,7 +658,7 @@ fn DeliveryWorkflowCard(
             {
                 Ok(_) => {
                     busy.set(false);
-                    super::routes::reload();
+                    crate::app::refresh();
                 }
                 Err(failure) => {
                     error.set(Some(failure.to_string()));
@@ -714,7 +714,7 @@ fn DeliveryWorkflowCard(
             {
                 Ok(_) => {
                     busy.set(false);
-                    super::routes::reload();
+                    crate::app::refresh();
                 }
                 Err(failure) => {
                     error.set(Some(failure.to_string()));

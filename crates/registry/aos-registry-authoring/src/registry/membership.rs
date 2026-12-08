@@ -5,25 +5,12 @@
 //! conservative rule is that a narinfo is considered present only when every
 //! publishing destination already has the `<hash>.narinfo` object.
 //!
-//! The [`CacheMembership`] trait is the seam a future bulk membership index
-//! (NixOS RFC 195) would replace: callers depend only on `narinfo(hash) -> bool`,
-//! not on the per-destination `HEAD` requests [`HeadMembership`] issues today.
+//! [`HeadMembership`] issues concurrent `HEAD` requests across all upload
+//! destinations to answer `narinfo(hash) -> bool`.
 
 use anyhow::Result;
 use aos_nix_cache::backend::{self, AuthOptions, CacheBackend};
-use async_trait::async_trait;
 use futures_util::future::try_join_all;
-
-/// Checks whether store-path narinfos are already visible remotely.
-#[async_trait]
-pub trait CacheMembership: Send + Sync {
-    /// Returns whether `<store_hash>.narinfo` is present on every destination.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when a destination cannot be queried.
-    async fn narinfo(&self, store_hash: &str) -> Result<bool>;
-}
 
 /// Narinfo membership backed by concurrent `HEAD` requests against upload
 /// destinations.
@@ -50,11 +37,13 @@ impl HeadMembership {
     pub fn new(backends: Vec<Box<dyn CacheBackend>>) -> Self {
         Self { backends }
     }
-}
 
-#[async_trait]
-impl CacheMembership for HeadMembership {
-    async fn narinfo(&self, store_hash: &str) -> Result<bool> {
+    /// Returns whether `<store_hash>.narinfo` is present on every destination.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when a destination cannot be queried.
+    pub async fn narinfo(&self, store_hash: &str) -> Result<bool> {
         if self.backends.is_empty() {
             return Ok(false);
         }

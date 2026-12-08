@@ -91,6 +91,8 @@ fn check_configuration(
     Ok(())
 }
 
+// Monotonic deadline bounds waiting for live PID 1 re-execution on the host.
+#[allow(clippy::disallowed_methods)]
 async fn reexecute() -> Result<()> {
     let manager = PinnedSystemdManager::connect().await?;
     let bus = manager.incarnation().bus_id().to_owned();
@@ -100,10 +102,10 @@ async fn reexecute() -> Result<()> {
 
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
-        if let Ok(current) = PinnedSystemdManager::connect().await {
-            if current.incarnation().bus_id() != bus || current.incarnation().owner() != owner {
-                return Ok(());
-            }
+        if let Ok(current) = PinnedSystemdManager::connect().await
+            && (current.incarnation().bus_id() != bus || current.incarnation().owner() != owner)
+        {
+            return Ok(());
         }
         ensure!(
             Instant::now() < deadline,

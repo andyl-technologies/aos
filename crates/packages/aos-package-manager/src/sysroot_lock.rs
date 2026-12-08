@@ -58,8 +58,8 @@ pub fn check_sysroot_lock(
 
     let mut violations = Vec::new();
     for (name, (pkg_hash, pkg_version)) in &package_map {
-        if let Some((sys_hash, sys_version)) = sysroot_map.get(name) {
-            if pkg_hash != sys_hash {
+        if let Some((sys_hash, sys_version)) = sysroot_map.get(name)
+            && pkg_hash != sys_hash {
                 violations.push(SysrootLockViolation {
                     name: name.clone(),
                     sysroot_version: sys_version.clone(),
@@ -68,7 +68,6 @@ pub fn check_sysroot_lock(
                     package_hash: pkg_hash.clone(),
                 });
             }
-        }
     }
 
     // Sort by name for deterministic output.

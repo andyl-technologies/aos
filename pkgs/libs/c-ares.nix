@@ -1,14 +1,12 @@
 ##! c-ares — Asynchronous DNS request library
 {
   lib,
-  mkDerivation,
+  mkCmakePackage,
   fetchurl,
-  cmake,
-  ninja,
 }: let
   version = "1.34.8";
 in
-  mkDerivation {
+  mkCmakePackage {
     platformSupport = lib.packagePlatform.presets.linuxAndDarwinPublic;
     pname = "c-ares";
     smokeTest = lib.qualification.cCompileProbe {
@@ -41,40 +39,15 @@ in
       hash = "sha256-wiK21oEJb5RE0sSGPSwRdAGeJ8rMoKSlwRTTbdfXv3g=";
     };
 
-    buildDeps = [cmake ninja];
     runtimeDeps = [];
     propagatedDeps = [];
 
-    phases = [
-      {
-        name = "unpack";
-        script = ''
-          tar xf "$src"
-          cd c-ares-${version}
-        '';
-      }
-      {
-        name = "configure";
-        script = ''
-          cmake -S . -B build -G Ninja \
-            $cmakeFlags \
-            -DCMAKE_BUILD_TYPE=Release \
-            -DCMAKE_INSTALL_PREFIX="$out" \
-            -DCMAKE_INSTALL_LIBDIR=lib \
-            -DCARES_SHARED=ON \
-            -DCARES_STATIC=ON \
-            -DCARES_BUILD_TOOLS=ON \
-            -DCARES_BUILD_TESTS=OFF
-        '';
-      }
-      {
-        name = "build";
-        script = ''ninja -C build -j"$NIX_BUILD_CORES"'';
-      }
-      {
-        name = "install";
-        script = ''ninja -C build install'';
-      }
+    cmakeGenerator = "Ninja";
+    cmakeFlags = [
+      "-DCARES_SHARED=ON"
+      "-DCARES_STATIC=ON"
+      "-DCARES_BUILD_TOOLS=ON"
+      "-DCARES_BUILD_TESTS=OFF"
     ];
 
     checks = {

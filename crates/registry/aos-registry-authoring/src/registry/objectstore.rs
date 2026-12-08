@@ -380,11 +380,10 @@ fn collect_tree(
                     }
                 }
             }
-            Some(git2::ObjectType::Blob) => {
-                if seen.insert(oid) {
+            Some(git2::ObjectType::Blob)
+                if seen.insert(oid) => {
                     out.push(oid);
                 }
-            }
             // Submodule gitlinks and other kinds are not stored here.
             _ => {}
         }

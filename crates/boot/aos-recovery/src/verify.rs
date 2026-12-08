@@ -12,9 +12,10 @@ use std::fmt;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::Command;
 
-use aos_boot_identity::{BootSlot, parse_normal};
+use aos_boot_identity::{BootSlot, parse_normal, pe::read_uki_text};
+use aos_boot_media::{MediaError, digest, mountinfo, stderr_reason};
 
 use crate::device::discover_host_layout;
 use crate::trust;
@@ -28,7 +29,6 @@ const MAX_MANIFEST_BYTES: u64 = 64 * 1024;
 const MAX_SIGNATURE_BYTES: u64 = 16 * 1024;
 const MAX_NORMAL_UKIS: usize = 64;
 const MAX_UKI_BYTES: u64 = 512 * 1024 * 1024;
-const MAX_TEXT_SECTION_BYTES: u64 = 64 * 1024;
 
 const MANIFEST_FILTER: &str = r#"
   def exact_keys($keys): (keys | sort) == ($keys | sort);
@@ -252,7 +252,7 @@ fn verify_slot_boundaries(
     manifest: &ManifestSlot,
     candidates: &[PathBuf],
     verify_uki_signature: impl Fn(&Path) -> Result<(), VerificationError>,
-    extract_section: impl Fn(&Path, &str, &str) -> Result<String, VerificationError>,
+    extract_section: impl Fn(&Path, &str) -> Result<String, VerificationError>,
     verify_verity: impl Fn(&str) -> Result<(), VerificationError>,
 ) -> Result<VerifiedSlot, VerificationError> {
     if candidates.len() != 1 {
@@ -266,7 +266,7 @@ fn verify_slot_boundaries(
 
     verify_uki_signature(uki)?;
 
-    let cmdline = extract_section(uki, ".cmdline", "normal.cmdline")?;
+    let cmdline = extract_section(uki, "cmdline")?;
     let identity = parse_normal(&cmdline)
         .map_err(|error| VerificationError::BootIdentity(error.to_string()))?;
     if identity.slot != slot {
@@ -276,7 +276,7 @@ fn verify_slot_boundaries(
         return Err(VerificationError::RootHashMismatch);
     }
 
-    let os_release = extract_section(uki, ".osrel", "normal.osrel")?;
+    let os_release = extract_section(uki, "osrel")?;
     let release = release_version(&os_release)?;
     if release != manifest.release {
         return Err(VerificationError::ReleaseIdentity(format!(
@@ -340,22 +340,15 @@ fn read_manifest_slot(slot: BootSlot) -> Result<ManifestSlot, VerificationError>
 }
 
 fn mount_esp_read_only(device: &Path) -> Result<(), VerificationError> {
-    let mountinfo = fs::read_to_string("/proc/self/mountinfo")?;
-    for line in mountinfo.lines() {
-        let fields: Vec<&str> = line.split_ascii_whitespace().collect();
-        if fields.get(4) != Some(&ESP_MOUNT) {
-            continue;
-        }
-        let read_only = fields
-            .get(5)
-            .is_some_and(|options| options.split(',').any(|option| option == "ro"));
-        let separator = fields.iter().position(|field| *field == "-");
-        let vfat = separator
-            .and_then(|index| fields.get(index + 1))
-            .is_some_and(|filesystem| *filesystem == "vfat");
-        let source_matches = separator
-            .and_then(|index| fields.get(index + 2))
-            .and_then(|source| fs::canonicalize(source).ok())
+    let mounts = mountinfo::read_current()?;
+    if let Some(entry) = mountinfo::find_by_mount_point(&mounts, ESP_MOUNT)
+        .into_iter()
+        .next()
+    {
+        let read_only = entry.has_option("ro");
+        let vfat = entry.fs_type == "vfat";
+        let source_matches = fs::canonicalize(&entry.source)
+            .ok()
             .zip(fs::canonicalize(device).ok())
             .is_some_and(|(source, expected)| source == expected);
         return if read_only && vfat && source_matches {
@@ -427,66 +420,15 @@ fn sha256(path: &Path) -> Result<String, VerificationError> {
         .map_err(|error| VerificationError::Helper(error.to_string()))
 }
 
-fn extract_text_section(
-    uki: &Path,
-    section: &str,
-    output_name: &str,
-) -> Result<String, VerificationError> {
-    extract_text_section_in(
-        Path::new(WORK_DIR),
-        uki,
-        section,
-        output_name,
-        |uki_path, sec, out_path| {
-            let output = Command::new("/bin/objcopy")
-                .args(["-O", "binary", "--only-section", sec])
-                .arg(uki_path)
-                .arg(out_path)
-                .output()?;
-            if !output.status.success() {
-                return Err(VerificationError::Helper(stderr_reason(&output)));
-            }
-            Ok(())
-        },
-    )
-}
-
-fn extract_text_section_in(
-    work_dir: &Path,
-    uki: &Path,
-    section: &str,
-    output_name: &str,
-    extract: impl Fn(&Path, &str, &Path) -> Result<(), VerificationError>,
-) -> Result<String, VerificationError> {
-    let output_path = work_dir.join(output_name);
-    if output_path.exists() {
-        fs::remove_file(&output_path)?;
-    }
-    extract(uki, section, &output_path)?;
-    bounded_file(&output_path, MAX_TEXT_SECTION_BYTES)?;
-    let mut bytes = fs::read(output_path)?;
-    while bytes.last() == Some(&0) {
-        bytes.pop();
-    }
-    if bytes.contains(&0) {
-        return Err(VerificationError::Helper(format!(
-            "UKI section {section} contains an interior NUL"
-        )));
-    }
-    String::from_utf8(bytes).map_err(|error| VerificationError::Helper(error.to_string()))
+fn extract_text_section(uki: &Path, section: &str) -> Result<String, VerificationError> {
+    read_uki_text(uki, section).map_err(|error| VerificationError::Helper(error.to_string()))
 }
 
 fn bounded_file(path: impl AsRef<Path>, maximum: u64) -> Result<(), VerificationError> {
-    let path = path.as_ref();
-    let metadata = fs::symlink_metadata(path)?;
-    if !metadata.file_type().is_file() || metadata.len() == 0 || metadata.len() > maximum {
-        return Err(VerificationError::Helper(format!(
-            "{} is not a regular file within the {}-byte limit",
-            path.display(),
-            maximum
-        )));
-    }
-    Ok(())
+    digest::bounded_regular(path.as_ref(), maximum).map_err(|error| match error {
+        MediaError::Io(io_error) => VerificationError::Io(io_error),
+        other => VerificationError::Helper(other.to_string()),
+    })
 }
 
 fn release_version(os_release: &str) -> Result<String, VerificationError> {
@@ -537,15 +479,6 @@ where
             "{program}: {}",
             stderr_reason(&output)
         )))
-    }
-}
-
-fn stderr_reason(output: &Output) -> String {
-    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
-    if stderr.is_empty() {
-        format!("exit status {}", output.status)
-    } else {
-        stderr
     }
 }
 
@@ -614,12 +547,6 @@ mod tests {
             cursor += raw_size;
         }
         image
-    }
-
-    fn copy_pe_section(uki: &Path, section: &str, out: &Path) -> Result<(), VerificationError> {
-        let stripped = section.strip_prefix('.').unwrap_or(section);
-        aos_boot_identity::pe::copy_section(uki, stripped, out)
-            .map_err(|error| VerificationError::Helper(error.to_string()))
     }
 
     fn valid_cmdline(slot: BootSlot, root_hash: &str) -> String {
@@ -726,44 +653,50 @@ mod tests {
     #[test]
     fn extract_text_section_handles_nul_padding_interior_nul_and_utf8() -> io::Result<()> {
         let dir = ScratchDir::new("section")?;
-        let work = dir.path().join("work");
-        fs::create_dir(&work)?;
 
         // Trailing NUL bytes are stripped from valid PE sections.
-        let valid_pe = build_synthetic_pe(&[
-            (".cmdline", b"root=/dev/mapper/root\0\0\0"),
-            (".badnul", b"abc\0def"),
-            (".badutf8", &[0xff, 0xfe]),
-        ]);
-        let uki = dir.path().join("valid.efi");
-        fs::write(&uki, valid_pe)?;
-
-        let cmdline =
-            extract_text_section_in(&work, &uki, ".cmdline", "out.cmdline", copy_pe_section);
+        let valid_uki = dir.path().join("valid.efi");
+        fs::write(
+            &valid_uki,
+            build_synthetic_pe(&[(".cmdline", b"root=/dev/mapper/root\0\0\0")]),
+        )?;
+        let cmdline = extract_text_section(&valid_uki, "cmdline");
         assert!(matches!(cmdline.as_deref(), Ok("root=/dev/mapper/root")));
 
-        let interior_nul =
-            extract_text_section_in(&work, &uki, ".badnul", "out.nul", copy_pe_section);
-        assert!(matches!(interior_nul, Err(VerificationError::Helper(_))));
+        let bad_nul_uki = dir.path().join("badnul.efi");
+        fs::write(&bad_nul_uki, build_synthetic_pe(&[(".cmdline", b"abc\0def")]))?;
+        assert!(matches!(
+            extract_text_section(&bad_nul_uki, "cmdline"),
+            Err(VerificationError::Helper(_))
+        ));
 
-        let invalid_utf8 =
-            extract_text_section_in(&work, &uki, ".badutf8", "out.utf8", copy_pe_section);
-        assert!(matches!(invalid_utf8, Err(VerificationError::Helper(_))));
+        let bad_utf8_uki = dir.path().join("badutf8.efi");
+        fs::write(
+            &bad_utf8_uki,
+            build_synthetic_pe(&[(".osrel", &[0xff, 0xfe])]),
+        )?;
+        assert!(matches!(
+            extract_text_section(&bad_utf8_uki, "osrel"),
+            Err(VerificationError::Helper(_))
+        ));
 
-        // Oversized section exceeding MAX_TEXT_SECTION_BYTES is rejected.
-        let oversized = extract_text_section_in(&work, &uki, ".big", "out.big", |_, _, out| {
-            fs::write(out, vec![b'a'; (MAX_TEXT_SECTION_BYTES + 1) as usize])?;
-            Ok(())
-        });
-        assert!(matches!(oversized, Err(VerificationError::Helper(_))));
+        // Oversized section exceeding MAX_IDENTITY_TEXT_BYTES is rejected.
+        let oversized_payload = vec![b'a'; (aos_boot_identity::pe::MAX_IDENTITY_TEXT_BYTES + 1) as usize];
+        let oversized_uki = dir.path().join("oversized.efi");
+        fs::write(
+            &oversized_uki,
+            build_synthetic_pe(&[(".cmdline", &oversized_payload)]),
+        )?;
+        assert!(matches!(
+            extract_text_section(&oversized_uki, "cmdline"),
+            Err(VerificationError::Helper(_))
+        ));
         Ok(())
     }
 
     #[test]
     fn verify_slot_boundaries_enforces_every_security_gate() -> io::Result<()> {
         let dir = ScratchDir::new("slot")?;
-        let work = dir.path().join("work");
-        fs::create_dir(&work)?;
 
         let root_hash = "0123456789abcdef".repeat(4);
         let cmdline_a = valid_cmdline(BootSlot::A, &root_hash);
@@ -782,9 +715,7 @@ mod tests {
             root_hash: root_hash.clone(),
             uki_sha256: "cc".repeat(32),
         };
-        let extract = |path: &Path, sec: &str, name: &str| {
-            extract_text_section_in(&work, path, sec, name, copy_pe_section)
-        };
+        let extract = extract_text_section;
 
         // Happy path succeeds and detects sd-boot counted entry suffix `+`.
         let verified = verify_slot_boundaries(

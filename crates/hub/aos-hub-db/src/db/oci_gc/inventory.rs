@@ -1383,14 +1383,13 @@ impl Database {
             .as_ref()
             .map(row_to_inventory_generation)
             .transpose()?;
-        if let Some(existing) = record.as_ref() {
-            if existing.placement_resource_version != input.expected_placement_resource_version
+        if let Some(existing) = record.as_ref()
+            && (existing.placement_resource_version != input.expected_placement_resource_version
                 || existing.placement_observation_version
-                    != input.expected_placement_observation_version
+                    != input.expected_placement_observation_version)
             {
                 bail!("OCI provider inventory begin idempotency conflict");
             }
-        }
         Ok(record)
     }
 

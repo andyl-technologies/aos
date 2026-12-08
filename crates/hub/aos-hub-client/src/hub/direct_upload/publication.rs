@@ -11,7 +11,7 @@ use sha2::{Digest as _, Sha256};
 
 use super::publication_identity::{PublicationControl, PublicationTransferDiscovery};
 use super::{
-    super::{HubClient, HubTopologyMethod},
+    super::{HubClient, hub_rpc},
     DirectHubControl, DirectUploadCoordinator, DirectUploadOptions,
 };
 
@@ -167,7 +167,7 @@ pub async fn prepare_direct_publication(
     }
     let registry: GetRegistryResponse = control
         .call(
-            HubTopologyMethod::GetRegistry,
+            hub_rpc::GetRegistry,
             &GetRegistryRequest {
                 slug: request.registry.clone(),
             },
@@ -201,7 +201,7 @@ pub async fn prepare_direct_publication(
     } else if header.parent_publication_id.is_empty() {
         let existing: ListRegistryPublicationsResponse = control
             .call(
-                HubTopologyMethod::ListRegistryPublications,
+                hub_rpc::ListRegistryPublications,
                 &ListRegistryPublicationsRequest {
                     registry: request.registry.clone(),
                     state: "ready".into(),
@@ -227,7 +227,7 @@ pub async fn prepare_direct_publication(
     };
     let session: RegistryPublicationManifestSession = control
         .call(
-            HubTopologyMethod::BeginRegistryPublicationManifest,
+            hub_rpc::BeginRegistryPublicationManifest,
             &begin,
             direct_upload::MAX_DIRECT_CONTROL_BYTES,
         )
@@ -260,7 +260,7 @@ pub async fn prepare_direct_publication(
         let expected = admitted + chunk.len();
         let reply: RegistryPublicationManifestSession = control
             .call(
-                HubTopologyMethod::AppendRegistryPublicationManifest,
+                hub_rpc::AppendRegistryPublicationManifest,
                 &append,
                 direct_upload::MAX_DIRECT_CONTROL_BYTES,
             )
@@ -273,7 +273,7 @@ pub async fn prepare_direct_publication(
     }
     let publication: RegistryPublication = control
         .call(
-            HubTopologyMethod::SealRegistryPublicationManifest,
+            hub_rpc::SealRegistryPublicationManifest,
             &SealRegistryPublicationManifestRequest {
                 publication_id: session.publication_id.clone(),
                 lease_token: session.lease_token,
@@ -320,7 +320,7 @@ pub async fn commit_direct_publication(
     let publication_id = &prepared.publication.publication_id;
     let reply: RegistryPublication = control
         .call(
-            HubTopologyMethod::CommitRegistryPublication,
+            hub_rpc::CommitRegistryPublication,
             &CommitRegistryPublicationRequest {
                 publication_id: publication_id.to_owned(),
             },

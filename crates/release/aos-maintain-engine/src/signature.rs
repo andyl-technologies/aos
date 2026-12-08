@@ -21,12 +21,11 @@
 //!   the manifest, and matches the target artifact's SHA-256 digest against
 //!   the streamed source hash.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::fs;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context as _, Result, bail};
@@ -35,7 +34,6 @@ use aos_package_maintenance::plan::{SourceIntent, SourceVerificationIntent};
 use aos_package_maintenance::run::SourceAssuranceOutcome;
 use base64::Engine as _;
 use ed25519_dalek::{Signature, VerifyingKey};
-use futures_util::StreamExt as _;
 use url::Url;
 
 use super::confinement::wait_with_timeout;
@@ -48,8 +46,6 @@ const MAX_DETACHED_PAYLOAD_MEMORY_BYTES: u64 = 512 * 1024 * 1024;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const GPGV_TIMEOUT_SECONDS: u64 = 30;
-const USER_AGENT_VALUE: &str =
-    "aos-maintain/0.1 (+https://github.com/andyl-technologies/aos/issues)";
 
 /// Verifies a downloaded source against its planned verification contract.
 ///
@@ -462,9 +458,7 @@ fn is_hex_sha256(value: &str) -> bool {
     value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
-// ---------------------------------------------------------------------------
-// Pinned Ed25519 key & signature parsing
-// ---------------------------------------------------------------------------
+// Pinned Ed25519 key and signature parsing.
 
 struct PinnedEd25519Key {
     verifying_key: VerifyingKey,
@@ -525,9 +519,7 @@ fn parse_ed25519_signature(bytes: &[u8]) -> Result<Signature> {
     Ok(Signature::from_bytes(&raw))
 }
 
-// ---------------------------------------------------------------------------
-// OpenPGP ASCII-armor dearmoring (RFC 4880 Section 6) & keyring resolution
-// ---------------------------------------------------------------------------
+// OpenPGP ASCII-armor dearmoring (RFC 4880 Section 6) and keyring resolution.
 
 fn resolve_pinned_keyring(repo_root: &Path, relative: &str) -> Result<PathBuf> {
     if relative.trim().is_empty() {
@@ -665,20 +657,20 @@ fn pgp_crc24(data: &[u8]) -> u32 {
     crc & 0x00FF_FFFF
 }
 
-// ---------------------------------------------------------------------------
-// Bounded HTTP fetching & helpers
-// ---------------------------------------------------------------------------
+// Bounded HTTP fetching and helpers.
 
 fn read_bounded_payload(path: &Path) -> Result<Vec<u8>> {
-    let meta = fs::metadata(path)
-        .with_context(|| format!("inspecting staged source payload {}", path.display()))?;
-    if meta.len() > MAX_DETACHED_PAYLOAD_MEMORY_BYTES {
-        bail!(
+    let mut file = fs::File::open(path)
+        .with_context(|| format!("opening staged source payload {}", path.display()))?;
+    let limit = usize::try_from(MAX_DETACHED_PAYLOAD_MEMORY_BYTES).unwrap_or(usize::MAX);
+    aos_fs::read_bounded(&mut file, limit).map_err(|error| match error {
+        aos_fs::FsError::ExceedsLimit { .. } => anyhow::anyhow!(
             "source payload exceeds {} bytes in-memory signature verification limit",
             MAX_DETACHED_PAYLOAD_MEMORY_BYTES
-        );
-    }
-    fs::read(path).with_context(|| format!("reading staged source payload {}", path.display()))
+        ),
+        other => anyhow::Error::new(other)
+            .context(format!("reading staged source payload {}", path.display())),
+    })
 }
 
 fn read_bounded_stream(mut reader: impl std::io::Read, max_bytes: usize) -> Result<Vec<u8>> {
@@ -707,23 +699,11 @@ fn url_filename(raw: &str) -> Option<String> {
     Some(segment.to_string())
 }
 
-fn is_allowed_transport(url: &Url) -> bool {
-    if url.scheme() == "https" {
-        return true;
-    }
-    #[cfg(test)]
-    if url.scheme() == "http" && matches!(url.host_str(), Some("127.0.0.1" | "localhost" | "[::1]"))
-    {
-        return true;
-    }
-    false
-}
-
 async fn fetch_bounded_bytes(
     urls: &[String],
     allowed_redirect_hosts: &[String],
     max_bytes: usize,
-    label: &str,
+    label: &'static str,
 ) -> Result<Vec<u8>> {
     let mut last_error = None;
     for candidate in urls {
@@ -739,56 +719,16 @@ async fn fetch_one_bounded(
     url: &str,
     redirect_hosts: &[String],
     max_bytes: usize,
-    label: &str,
+    label: &'static str,
 ) -> Result<Vec<u8>> {
     let parsed = Url::parse(url).with_context(|| format!("parsing {label} URL"))?;
-    if !is_allowed_transport(&parsed)
-        || !parsed.username().is_empty()
-        || parsed.password().is_some()
-    {
-        bail!("{label} URL violates HTTPS-only uncredentialed transport policy");
-    }
-    let initial_host = parsed
-        .host_str()
-        .ok_or_else(|| anyhow::anyhow!("{label} URL has no host"))?
-        .to_ascii_lowercase();
-    let mut hosts = redirect_hosts
-        .iter()
-        .map(|h| h.to_ascii_lowercase())
-        .collect::<BTreeSet<_>>();
-    hosts.insert(initial_host);
-    let policy_hosts = Arc::new(hosts);
-
-    let builder = reqwest::Client::builder()
-        .connect_timeout(CONNECT_TIMEOUT)
-        .timeout(REQUEST_TIMEOUT)
-        .redirect(reqwest::redirect::Policy::custom(move |attempt| {
-            let target = attempt.url();
-            if attempt.previous().len() >= 10 {
-                return attempt.error("signature redirect limit exceeded");
-            }
-            let safe = is_allowed_transport(target)
-                && target.username().is_empty()
-                && target.password().is_none()
-                && target
-                    .host_str()
-                    .is_some_and(|host| policy_hosts.contains(&host.to_ascii_lowercase()));
-            if safe {
-                attempt.follow()
-            } else {
-                attempt.error("signature redirect escaped planned HTTPS host allowlist")
-            }
-        }))
-        .user_agent(USER_AGENT_VALUE);
-    #[cfg(test)]
-    let builder = if matches!(parsed.host_str(), Some("127.0.0.1" | "localhost" | "[::1]")) {
-        builder.no_proxy()
-    } else {
-        builder
-    };
-    let client = builder
-        .build()
-        .context("building upstream signature HTTP client")?;
+    let client = crate::http::allowlisted_https_client(
+        &parsed,
+        redirect_hosts,
+        Some(CONNECT_TIMEOUT),
+        Some(REQUEST_TIMEOUT),
+        label,
+    )?;
 
     let response = client
         .get(parsed)
@@ -798,23 +738,7 @@ async fn fetch_one_bounded(
         .error_for_status()
         .with_context(|| format!("{label} HTTP request failed"))?;
 
-    if response
-        .content_length()
-        .is_some_and(|size| size > u64::try_from(max_bytes).unwrap_or(u64::MAX))
-    {
-        bail!("{label} exceeds maximum allowed size of {max_bytes} bytes");
-    }
-
-    let mut body = Vec::new();
-    let mut stream = response.bytes_stream();
-    while let Some(chunk) = stream.next().await {
-        let chunk = chunk.with_context(|| format!("reading {label} body"))?;
-        if body.len().saturating_add(chunk.len()) > max_bytes {
-            bail!("{label} exceeds maximum allowed size of {max_bytes} bytes");
-        }
-        body.extend_from_slice(&chunk);
-    }
-    Ok(body)
+    crate::http::read_bounded_body(response, max_bytes, label).await
 }
 
 /// Test helper constructing an OpenSSH SSHSIG PEM block using pure Rust

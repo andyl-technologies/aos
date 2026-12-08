@@ -599,9 +599,7 @@ fn sorted_versions(pkg: &MergedPackage) -> Vec<&(String, BTreeMap<String, Packag
     versions
 }
 
-// ---------------------------------------------------------------------------
 // HTML rendering
-// ---------------------------------------------------------------------------
 
 /// Self-contained, first-party page chrome shared by every generated page.
 ///
@@ -899,9 +897,7 @@ fn escape(text: &str) -> String {
     out
 }
 
-// ---------------------------------------------------------------------------
 // IO + serialization helpers
-// ---------------------------------------------------------------------------
 
 /// Serialize a value to pretty JSON with a trailing newline.
 fn to_json_pretty<T: Serialize>(value: &T) -> Result<String> {

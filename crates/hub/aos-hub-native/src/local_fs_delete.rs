@@ -9,9 +9,9 @@
 //! mistaken for the inventoried object.
 
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::sync::{Arc, LazyLock, Mutex, Weak};
 
-use anyhow::{bail, Context as _, Result};
+use anyhow::{Context as _, Result, bail};
 use sha2::{Digest as _, Sha256};
 
 use aos_hub_service::surface_write;
@@ -20,14 +20,13 @@ use aos_hub_service::surface_write::SurfaceDeletePrecondition;
 
 type ObjectLock = tokio::sync::Mutex<()>;
 
-static OBJECT_LOCKS: OnceLock<Mutex<std::collections::BTreeMap<PathBuf, Weak<ObjectLock>>>> =
-    OnceLock::new();
+static OBJECT_LOCKS: LazyLock<Mutex<std::collections::BTreeMap<PathBuf, Weak<ObjectLock>>>> =
+    LazyLock::new(|| Mutex::new(std::collections::BTreeMap::new()));
 
 /// Locks one resolved object path against native writes and deletes.
 pub(crate) async fn lock_object(path: &Path) -> tokio::sync::OwnedMutexGuard<()> {
     let lock = {
-        let locks = OBJECT_LOCKS.get_or_init(|| Mutex::new(std::collections::BTreeMap::new()));
-        let mut locks = locks
+        let mut locks = OBJECT_LOCKS
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         locks.retain(|_, lock| lock.strong_count() > 0);

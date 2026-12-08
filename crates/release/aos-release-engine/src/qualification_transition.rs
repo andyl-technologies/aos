@@ -242,16 +242,17 @@ pub(super) async fn sign(signing: AdmissionSigning<'_>, printer: &Printer) -> Re
     if verified != admission {
         bail!("qualification signer changed admission");
     }
-    qualification_run::persist(
-        &args.output,
-        &publication.bytes,
+    let response_bytes = canonical::to_vec(&response)?;
+    qualification_run::persist(&qualification_run::QualificationPersistRequest {
+        output: &args.output,
+        staging: &publication.bytes,
         report,
-        reports,
-        &payload,
-        &signed,
-        &canonical::to_vec(&response)?,
-        &args.review_receipts,
-    )?;
+        executor_reports: reports,
+        receipt: &payload,
+        signed_receipt: &signed,
+        signing_response: &response_bytes,
+        review_paths: &args.review_receipts,
+    })?;
     printer.success(&format!(
         "Signed {phase:?} qualification of {} for {}",
         destination.name, plan.release_id

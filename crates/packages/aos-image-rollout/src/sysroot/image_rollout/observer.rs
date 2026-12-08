@@ -1,6 +1,5 @@
 //! Read-only physical observations of one explicitly selected native image rollout.
 
-use std::fs;
 use std::io::{self, Read as _, Write as _};
 use std::path::Path;
 
@@ -63,21 +62,8 @@ pub fn run_from_process() -> Result<()> {
 }
 
 fn read_bounded(path: &Path) -> Result<Vec<u8>> {
-    let metadata = fs::symlink_metadata(path)?;
-    ensure!(
-        metadata.file_type().is_file(),
-        "observed path is not a regular file"
-    );
-    ensure!(
-        metadata.len() <= 1024 * 1024,
-        "observed file exceeds the canonical document bound"
-    );
-    let bytes = fs::read(path)?;
-    ensure!(
-        bytes.len() as u64 <= 1024 * 1024,
-        "observed file grew beyond the canonical document bound"
-    );
-    Ok(bytes)
+    let mut file = aos_fs::open_regular_nofollow(path, false)?;
+    aos_fs::read_bounded(&mut file, 1024 * 1024).map_err(Into::into)
 }
 
 fn read_optional_digest(path: &Path) -> Result<Option<Sha256Digest>> {
@@ -85,8 +71,14 @@ fn read_optional_digest(path: &Path) -> Result<Option<Sha256Digest>> {
         Ok(bytes) => Ok(Some(Sha256Digest::of_bytes(&bytes))),
         Err(error)
             if error
-                .downcast_ref::<io::Error>()
-                .is_some_and(|io| io.kind() == io::ErrorKind::NotFound) =>
+                .downcast_ref::<aos_fs::FsError>()
+                .is_some_and(|fs_error| {
+                    matches!(
+                        fs_error,
+                        aos_fs::FsError::Io { source, .. }
+                            if source.kind() == io::ErrorKind::NotFound
+                    )
+                }) =>
         {
             Ok(None)
         }

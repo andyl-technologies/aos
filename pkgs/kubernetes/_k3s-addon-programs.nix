@@ -1,9 +1,8 @@
 ##! Source-built programs used by K3s's embedded addon manifests.
 {
-  mkDerivation,
+  mkGoPackage,
   fetchurl,
   fetchGoModules,
-  buildPackages,
   bash,
 }: let
   # Match the addon versions in the pinned K3s release. These are source
@@ -30,52 +29,22 @@
       hash = moduleHash;
     };
   in
-    mkDerivation {
+    mkGoPackage {
       inherit pname version src;
-      buildDeps = [buildPackages.go];
+      goModules = modules;
+      goPackage = command;
+      goOutput = pname;
+      goEnv = {
+        GOTOOLCHAIN = "local";
+      };
+      ldflags = "-s -w ${versionFlags}";
+      doCheck = false;
       runtimeDeps = additionalRuntimeDeps;
-      passthru.evidenceSources = [src modules];
-
-      phases = [
-        {
-          name = "unpack";
-          script = ''
-            mkdir source
-            tar xf "$src" --strip-components=1 -C source
-            cd source
-            ${patchScript}
-          '';
-        }
-        {
-          name = "build";
-          script = ''
-            export GOPATH="${modules}"
-            export GOCACHE="''${GOCACHE:-$TMPDIR/go-cache}"
-            export GOPROXY=off
-            export GOTOOLCHAIN=local
-            export GOFLAGS=-mod=readonly
-            export CGO_ENABLED=0
-            export GOMAXPROCS="$NIX_BUILD_CORES"
-            if [ -n "''${AOS_CROSS_COMPILING:-}" ]; then
-              export GOOS="$AOS_GOOS"
-              export GOARCH="$AOS_GOARCH"
-            fi
-            mkdir -p "$GOCACHE"
-
-            go build -p "$NIX_BUILD_CORES" -trimpath \
-              -ldflags "-s -w ${versionFlags}" \
-              -o ${pname} ${command}
-          '';
-        }
-        {
-          name = "install";
-          script = ''
-            mkdir -p "$out/bin" "$out/share/licenses/${pname}"
-            install -m 0755 ${pname} "$out/bin/${pname}"
-            cp LICENSE "$out/share/licenses/${pname}/"
-          '';
-        }
-      ];
+      postUnpack = patchScript;
+      postInstall = ''
+        mkdir -p "$out/share/licenses/${pname}"
+        cp LICENSE "$out/share/licenses/${pname}/"
+      '';
 
       meta = {
         description = "${pname} for the source-built K3s addon images";

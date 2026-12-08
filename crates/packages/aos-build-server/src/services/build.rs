@@ -78,10 +78,10 @@ impl BuildService for BuildServiceImpl {
         let live_stream = tokio_stream::wrappers::BroadcastStream::new(rx).filter_map(
             move |result| match result {
                 Ok(event) => {
-                    if let Some(max_id) = highest_replayed {
-                        if event.id <= max_id {
-                            return None;
-                        }
+                    if let Some(max_id) = highest_replayed
+                        && event.id <= max_id
+                    {
+                        return None;
                     }
                     Some(Ok(internal_to_proto(&event, "")))
                 }

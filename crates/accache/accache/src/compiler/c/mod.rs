@@ -18,8 +18,8 @@ mod probe;
 use super::{Invocation, parsed, strings};
 use crate::model::Manifest;
 use accache_frontend::compiler::{
-    args::{ArgDisposition, ArgParseError, ArgsIter, Argument},
-    c::CCompilerKind,
+    args::{ArgDisposition, ArgParseError, ArgsIter, Argument, IntoArg},
+    c::{CCompilerKind, ParsedArguments},
     clang, gcc,
 };
 use anyhow::{Result, ensure};
@@ -28,6 +28,18 @@ use std::{
     ffi::OsString,
     path::{Path, PathBuf},
 };
+
+/// Shared read-only context passed across C/C++ input discovery and probe phases.
+pub(super) struct CCompileContext<'a> {
+    pub(super) compiler: &'a str,
+    pub(super) parsed: &'a ParsedArguments,
+    pub(super) expanded: &'a [String],
+    pub(super) common: &'a [String],
+    pub(super) preprocessing: &'a [String],
+    pub(super) environment: &'a BTreeMap<String, String>,
+    pub(super) manifest: &'a Manifest,
+    pub(super) is_clang: bool,
+}
 
 pub(super) fn configure(
     invocation: &mut Invocation,
@@ -79,28 +91,24 @@ pub(super) fn configure(
 
     let common = strings(parsed.common_args.clone())?;
     let preprocessing = strings(parsed.preprocessor_args.clone())?;
-    inputs::discover_compiler_inputs(
-        invocation,
+    let context = CCompileContext {
         compiler,
-        &common,
-        &preprocessing,
-        &expanded,
-        &parsed,
+        parsed: &parsed,
+        expanded: &expanded,
+        common: &common,
+        preprocessing: &preprocessing,
         environment,
         manifest,
         is_clang,
-    )?;
+    };
+
+    inputs::discover_compiler_inputs(invocation, &context)?;
 
     probe::configure_dependency_probe(
         invocation,
-        &parsed,
-        &expanded,
-        &common,
-        &preprocessing,
+        &context,
         cc1_depfile.as_deref(),
         gcc_depfile.as_deref(),
-        manifest,
-        is_clang,
     )
 }
 
@@ -134,7 +142,7 @@ fn parse_compiler_args(
         gcc::parse_arguments(
             arguments,
             cwd,
-            (&gcc::ARGS[..], &clang::ARGS[..]),
+            (gcc::ARGS, clang::ARGS),
             plusplus,
             CCompilerKind::Clang,
         )
@@ -142,7 +150,7 @@ fn parse_compiler_args(
         gcc::parse_arguments(
             arguments,
             cwd,
-            &gcc::ARGS[..],
+            gcc::ARGS,
             plusplus,
             CCompilerKind::Gcc,
         )
@@ -155,7 +163,7 @@ fn compute_key_arguments(expanded: &[String], is_clang: bool) -> Result<Vec<Stri
             expanded,
             ArgsIter::new(
                 expanded.iter().map(|arg| OsString::from(arg.as_str())),
-                (&gcc::ARGS[..], &clang::ARGS[..]),
+                (gcc::ARGS, clang::ARGS),
             )
             .with_double_dashes(),
         )
@@ -164,7 +172,7 @@ fn compute_key_arguments(expanded: &[String], is_clang: bool) -> Result<Vec<Stri
             expanded,
             ArgsIter::new(
                 expanded.iter().map(|arg| OsString::from(arg.as_str())),
-                &gcc::ARGS[..],
+                gcc::ARGS,
             ),
         )
     }
@@ -227,23 +235,54 @@ fn register_diagnostic_and_aux_outputs(
     is_clang: bool,
     invocation: &mut Invocation,
 ) -> Result<()> {
-    for (index, arg) in expanded.iter().enumerate() {
-        // sccache's Clang table classifies serialized diagnostics as pass-through;
-        // accache must still restore the resulting side file on a hit.
-        if matches!(
-            arg.as_str(),
-            "--serialize-diagnostics" | "-serialize-diagnostics" | "-aux-info"
-        ) && let Some(output) = expanded.get(index + 1)
-        {
-            invocation.output(Path::new(output), false)?;
-        }
-        if !is_clang
-            && let Some(output) = arg.strip_prefix("-aux-info=")
-        {
-            // GCC also accepts the joined spelling, which the pinned
-            // frontend treats as an otherwise ordinary compiler flag.
-            ensure!(!output.is_empty(), "GCC auxiliary output path is empty");
-            invocation.output(Path::new(output), false)?;
+    let raw = expanded.iter().map(|arg| OsString::from(arg.as_str()));
+    if is_clang {
+        collect_diagnostic_and_aux_outputs(
+            true,
+            ArgsIter::new(raw, (gcc::ARGS, clang::ARGS)).with_double_dashes(),
+            invocation,
+        )
+    } else {
+        collect_diagnostic_and_aux_outputs(
+            false,
+            ArgsIter::new(raw, gcc::ARGS).with_double_dashes(),
+            invocation,
+        )
+    }
+}
+
+fn collect_diagnostic_and_aux_outputs(
+    is_clang: bool,
+    mut parsed: impl Iterator<Item = std::result::Result<Argument<gcc::ArgData>, ArgParseError>>,
+    invocation: &mut Invocation,
+) -> Result<()> {
+    while let Some(argument) = parsed.next() {
+        match argument? {
+            // Stop once POSIX end-of-options is reached; later tokens are
+            // positional inputs even if spelled like `-aux-info`.
+            Argument::Raw(raw) if raw == "--" => break,
+            // sccache's Clang table classifies `--serialize-diagnostics` as
+            // pass-through, and GCC classifies `-aux-info` as pass-through;
+            // accache must still restore the resulting side file on a hit.
+            Argument::WithValue("--serialize-diagnostics" | "-aux-info", data, _) => {
+                let output = data.into_arg_os_string();
+                invocation.output(Path::new(&output), false)?;
+            }
+            Argument::UnknownFlag(flag) if flag == "-serialize-diagnostics" => {
+                if let Some(next) = parsed.next() {
+                    let output = next?.to_os_string();
+                    invocation.output(Path::new(&output), false)?;
+                }
+            }
+            Argument::UnknownFlag(flag) if !is_clang => {
+                if let Some(output) = flag.to_str().and_then(|s| s.strip_prefix("-aux-info=")) {
+                    // GCC also accepts the joined spelling, which the pinned
+                    // frontend treats as an otherwise ordinary compiler flag.
+                    ensure!(!output.is_empty(), "GCC auxiliary output path is empty");
+                    invocation.output(Path::new(output), false)?;
+                }
+            }
+            _ => {}
         }
     }
     Ok(())
@@ -302,4 +341,120 @@ pub(super) fn gcc_driver_depfile(args: &[String]) -> Option<PathBuf> {
         index += 1;
     }
     selected
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn strings_vec(items: &[&str]) -> Vec<String> {
+        items.iter().map(|item| (*item).to_owned()).collect()
+    }
+
+    #[test]
+    fn register_diagnostic_and_aux_outputs_ignores_double_dash_and_flag_values() {
+        // After `--`, `-aux-info` is a positional filename, not a flag.
+        let mut after_double_dash = Invocation::empty_for_test();
+        register_diagnostic_and_aux_outputs(
+            &strings_vec(&["-c", "--", "-aux-info", "foo.c"]),
+            true,
+            &mut after_double_dash,
+        )
+        .expect("double dash args");
+        assert!(after_double_dash.outputs.is_empty());
+
+        // Joined `-aux-info=` after `--` must also be ignored.
+        let mut joined_after_double_dash = Invocation::empty_for_test();
+        register_diagnostic_and_aux_outputs(
+            &strings_vec(&["-c", "--", "-aux-info=bad.aux"]),
+            false,
+            &mut joined_after_double_dash,
+        )
+        .expect("joined after double dash");
+        assert!(joined_after_double_dash.outputs.is_empty());
+
+        // Flag values spelled `-aux-info` or `--serialize-diagnostics` must not
+        // misclassify the following argv token as a side output.
+        let mut as_flag_values = Invocation::empty_for_test();
+        register_diagnostic_and_aux_outputs(
+            &strings_vec(&[
+                "-c",
+                "-o",
+                "-aux-info",
+                "-MT",
+                "--serialize-diagnostics",
+                "foo.c",
+            ]),
+            false,
+            &mut as_flag_values,
+        )
+        .expect("flag values");
+        assert!(as_flag_values.outputs.is_empty());
+
+        // Real flags before `--` are registered for both GCC and Clang.
+        let mut gcc_inv = Invocation::empty_for_test();
+        register_diagnostic_and_aux_outputs(
+            &strings_vec(&["-c", "foo.c", "-aux-info", "a.aux", "-aux-info=b.aux"]),
+            false,
+            &mut gcc_inv,
+        )
+        .expect("gcc aux outputs");
+        assert_eq!(gcc_inv.outputs, vec!["a.aux", "b.aux"]);
+
+        let mut clang_inv = Invocation::empty_for_test();
+        register_diagnostic_and_aux_outputs(
+            &strings_vec(&[
+                "-c",
+                "foo.c",
+                "--serialize-diagnostics",
+                "one.dia",
+                "-serialize-diagnostics",
+                "two.dia",
+            ]),
+            true,
+            &mut clang_inv,
+        )
+        .expect("clang diagnostic outputs");
+        assert_eq!(clang_inv.outputs, vec!["one.dia", "two.dia"]);
+
+        // Empty joined `-aux-info=` fails closed.
+        let mut empty_joined = Invocation::empty_for_test();
+        assert!(
+            register_diagnostic_and_aux_outputs(
+                &strings_vec(&["-c", "foo.c", "-aux-info="]),
+                false,
+                &mut empty_joined,
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn compute_key_arguments_strips_pipe_flag_only_outside_values_and_positionals() {
+        let stripped = compute_key_arguments(&strings_vec(&["-c", "-pipe", "foo.c"]), false)
+            .expect("strip -pipe");
+        assert_eq!(stripped, vec!["-c", "foo.c"]);
+
+        // `-pipe` as an `-o` value or after `--` is not the `-pipe` flag.
+        let value = compute_key_arguments(&strings_vec(&["-c", "-o", "-pipe", "foo.c"]), false)
+            .expect("preserve -o value");
+        assert_eq!(value, vec!["-c", "-o", "-pipe", "foo.c"]);
+
+        let positional = compute_key_arguments(&strings_vec(&["-c", "--", "-pipe"]), true)
+            .expect("preserve positional after --");
+        assert_eq!(positional, vec!["-c", "--", "-pipe"]);
+    }
+
+    #[test]
+    fn reject_unsupported_flags_and_gcc_driver_depfile_precedence() {
+        assert!(reject_unsupported_flags(&strings_vec(&["-parallel-jobs=4"]), true).is_err());
+        assert!(reject_unsupported_flags(&strings_vec(&["-wrapper", "echo"]), false).is_err());
+        assert!(reject_unsupported_flags(&strings_vec(&["-ftime-report"]), false).is_err());
+        assert!(reject_unsupported_flags(&strings_vec(&["-c", "foo.c"]), true).is_ok());
+
+        assert_eq!(
+            gcc_driver_depfile(&strings_vec(&["-MF", "first.d", "-MFsecond.d"])),
+            Some(PathBuf::from("second.d"))
+        );
+    }
 }

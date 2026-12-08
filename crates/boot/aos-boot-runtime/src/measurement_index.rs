@@ -6,13 +6,15 @@ use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 
 use anyhow::{Context, Result, bail, ensure};
+use aos_boot_identity::pe::read_uki_text;
+use aos_boot_media::digest::is_canonical as is_canonical_sha256;
+use aos_boot_media::mountinfo::{find_by_mount_point, read_current as read_mountinfo};
 use serde::Deserialize;
 use serde_json::Value;
 
 use crate::image_profile::{BOOT_ROOT, IMAGE_PROFILE, PayloadSource};
 
 const BOOT_STORAGE_METADATA: &str = "/run/current-system/meta/boot-storage.json";
-const MOUNTINFO: &str = "/proc/self/mountinfo";
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -31,26 +33,26 @@ struct UkiMeasurement {
 /// Returns an error for an unretained verifier/key, malformed signed metadata,
 /// an ambiguous UKI, mismatched UKI bytes, or invalid signed root measurements.
 pub(crate) fn run(arguments: &[String]) -> Result<()> {
-    let [
-        openssl_flag,
-        openssl,
-        objcopy_flag,
-        objcopy,
-        key_flag,
-        public_key,
-    ] = arguments
-    else {
-        bail!(
-            "usage: aos-systemd-boot-measurements --openssl PATH --objcopy PATH --pcr-public-key PATH"
-        );
+    // `--objcopy PATH` is retained as an accepted compatibility flag for
+    // callers that still pass it; PE section extraction runs in pure Rust.
+    let (openssl, public_key) = match arguments {
+        [openssl_flag, openssl, key_flag, public_key]
+            if openssl_flag == "--openssl" && key_flag == "--pcr-public-key" =>
+        {
+            (openssl, public_key)
+        }
+        [openssl_flag, openssl, objcopy_flag, _objcopy, key_flag, public_key]
+            if openssl_flag == "--openssl"
+                && objcopy_flag == "--objcopy"
+                && key_flag == "--pcr-public-key" =>
+        {
+            (openssl, public_key)
+        }
+        _ => bail!(
+            "usage: aos-systemd-boot-measurements --openssl PATH [--objcopy PATH] --pcr-public-key PATH"
+        ),
     };
-    ensure!(
-        openssl_flag == "--openssl"
-            && objcopy_flag == "--objcopy"
-            && key_flag == "--pcr-public-key",
-        "image verifier arguments are not canonical"
-    );
-    for path in [openssl, objcopy, public_key] {
+    for path in [openssl, public_key] {
         let path = Path::new(path);
         ensure!(
             path.is_absolute()
@@ -63,16 +65,12 @@ pub(crate) fn run(arguments: &[String]) -> Result<()> {
             "image verifier inputs must be canonical immutable files"
         );
     }
-    let evidence = verified_evidence(
-        Path::new(public_key),
-        Path::new(openssl),
-        Path::new(objcopy),
-    )?;
+    let evidence = verified_evidence(Path::new(public_key), Path::new(openssl))?;
     std::io::stdout().write_all(&serde_json::to_vec(&evidence)?)?;
     Ok(())
 }
 
-fn verified_evidence(public_key: &Path, openssl: &Path, objcopy: &Path) -> Result<Value> {
+fn verified_evidence(public_key: &Path, openssl: &Path) -> Result<Value> {
     validate_boot_mount()?;
     let images: Value = serde_json::from_slice(&read_bounded(
         &Path::new(IMAGE_PROFILE).join("state.json"),
@@ -178,34 +176,16 @@ fn verified_evidence(public_key: &Path, openssl: &Path, objcopy: &Path) -> Resul
         "signed measurement belongs to a different boot artifact"
     );
 
-    let cmdline_path = stage.path().join("cmdline");
-    let status = Command::new(objcopy)
-        .env_clear()
-        .args(["-O", "binary", "--only-section=.cmdline"])
-        .arg(&captured)
-        .arg(&cmdline_path)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::inherit())
-        .status()?;
-    ensure!(
-        status.success(),
-        "extracting signed UKI command line failed"
-    );
-    let cmdline = read_bounded(&cmdline_path, 64 * 1024)?;
-    let cmdline = std::str::from_utf8(&cmdline)?.trim_end_matches('\0');
-    ensure!(
-        !cmdline.contains('\0'),
-        "signed UKI command line contains an embedded NUL"
-    );
-    let root_hash = unique_parameter(cmdline, "roothash")?;
+    let cmdline = read_uki_text(&captured, "cmdline")
+        .context("extracting signed UKI command line failed")?;
+    let root_hash = unique_parameter(&cmdline, "roothash")?;
     if let Some(root_hash) = &root_hash {
         ensure!(
-            is_lower_hex_digest(root_hash),
+            is_canonical_sha256(root_hash),
             "signed root hash is not canonical SHA-256"
         );
     }
-    let root_uuid = unique_parameter(cmdline, "aos.verity-uuid")?;
+    let root_uuid = unique_parameter(&cmdline, "aos.verity-uuid")?;
     if let Some(uuid) = &root_uuid {
         ensure!(
             uuid.len() == 36
@@ -262,30 +242,16 @@ fn validate_boot_mount() -> Result<()> {
         !metadata.esp_devices.is_empty(),
         "boot storage metadata has no ESP devices"
     );
-    let mountinfo = fs::read_to_string(MOUNTINFO)?;
-    let matches = mountinfo
-        .lines()
-        .filter_map(|line| {
-            let fields = line.split_whitespace().collect::<Vec<_>>();
-            let separator = fields.iter().position(|field| *field == "-")?;
-            (fields.get(4) == Some(&BOOT_ROOT)).then(|| {
-                (
-                    fields.get(separator + 2).copied().unwrap_or_default(),
-                    fields.get(5).copied().unwrap_or_default(),
-                )
-            })
-        })
-        .collect::<Vec<_>>();
-    let [(source, options)] = matches.as_slice() else {
+    let mounts = read_mountinfo()?;
+    let matches = find_by_mount_point(&mounts, BOOT_ROOT);
+    let [entry] = matches.as_slice() else {
         bail!("boot storage mount is absent or ambiguous");
     };
     ensure!(
-        options
-            .split(',')
-            .any(|option| option == "ro" || option == "rw"),
+        entry.has_option("ro") || entry.has_option("rw"),
         "boot storage mount has no access mode"
     );
-    let source = Path::new(source);
+    let source = Path::new(&entry.source);
     ensure!(
         metadata
             .esp_devices
@@ -404,24 +370,17 @@ fn parse_measurement(document: &str) -> Result<UkiMeasurement> {
         .strip_prefix("expected_pcr11=sha256:")
         .context("measurement metadata has no PCR 11 digest")?;
     ensure!(
-        is_lower_hex_digest(uki_sha256),
+        is_canonical_sha256(uki_sha256),
         "boot artifact digest is not canonical SHA-256"
     );
     ensure!(
-        is_lower_hex_digest(expected_pcr11),
+        is_canonical_sha256(expected_pcr11),
         "PCR 11 digest is not canonical SHA-256"
     );
     Ok(UkiMeasurement {
         uki_sha256: uki_sha256.to_string(),
         expected_pcr11: format!("sha256:{expected_pcr11}"),
     })
-}
-
-fn is_lower_hex_digest(value: &str) -> bool {
-    value.len() == 64
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
 fn sha256_file(path: &Path) -> Result<String> {

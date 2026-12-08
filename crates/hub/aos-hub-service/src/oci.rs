@@ -1301,13 +1301,12 @@ impl RpcService {
         ]
         .iter()
         .any(|name| headers.contains_key(name));
-        if allow_direct_delivery && !private && *method == Method::GET && !has_conditions {
-            if let Ok(Some(destination)) = self
+        if allow_direct_delivery && !private && *method == Method::GET && !has_conditions
+            && let Ok(Some(destination)) = self
                 .db
                 .public_object_delivery_url(registry_id, &object_key, &digest.encoded(), byte_size)
                 .await
-            {
-                if let Ok(location) = HeaderValue::from_str(&destination) {
+                && let Ok(location) = HeaderValue::from_str(&destination) {
                     let mut redirect = Response::new(Body::empty());
                     *redirect.status_mut() = StatusCode::TEMPORARY_REDIRECT;
                     redirect.headers_mut().insert(header::LOCATION, location);
@@ -1324,8 +1323,6 @@ impl RpcService {
                     );
                     return redirect;
                 }
-            }
-        }
         if self.hybrid_delivery {
             use aos_hub_db::hybrid_ingress::HybridDeliveryTarget;
             use aos_hub_db::hybrid_ingress::HybridPlannedDelivery;

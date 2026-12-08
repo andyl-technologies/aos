@@ -1,9 +1,8 @@
 ##! libxml2 — XML parsing library (GNOME)
 {
   lib,
-  mkDerivation,
+  mkAutotoolsPackage,
   fetchurl,
-  gnumake,
   pkg-config,
   zlib,
   bash,
@@ -11,7 +10,7 @@
 }: let
   version = "2.15.4";
 in
-  mkDerivation {
+  mkAutotoolsPackage {
     platformSupport = lib.packagePlatform.presets.linuxAndDarwinPublic;
     pname = "libxml2";
     smokeTest = lib.qualification.cCompileProbe {
@@ -49,75 +48,28 @@ in
       hash = "sha256-mAh/0YHZBwck8/vGXHN32wMDjrkr2II3Ta/0SUATiCE=";
     };
 
-    buildDeps = [gnumake pkg-config];
+    buildDeps = [pkg-config];
     runtimeDeps =
       [zlib]
-      ++ (
-        if stdenv.hostPlatform.isDarwin
-        then [bash]
-        else []
-      );
+      ++ lib.optional stdenv.hostPlatform.isDarwin bash;
 
-    phases =
-      [
-        {
-          name = "unpack";
-          script = ''
-            tar xf $src
-            cd libxml2-${version}
-          '';
-        }
-      ]
-      ++ (
-        if stdenv.isCross && stdenv.hostPlatform.isDarwin
-        then [
-          {
-            name = "darwin-build-paths";
-            script = ''
-              export CFLAGS="$CFLAGS \
-                -ffile-prefix-map=$PWD=. \
-                -fdebug-prefix-map=$PWD=."
-            '';
-          }
-        ]
-        else []
-      )
-      ++ [
-        {
-          name = "configure";
-          script = ''
-            ./configure \
-              $configureFlags \
-              --prefix=$out \
-              --disable-static \
-              --enable-shared \
-              --with-zlib=${zlib} \
-              --without-python \
-              --without-icu \
-              --without-lzma \
-              --without-readline \
-              --without-history
-          '';
-        }
-        {
-          name = "build";
-          script = ''
-            make -j$NIX_BUILD_CORES
-          '';
-        }
-        {
-          name = "install";
-          script =
-            if stdenv.hostPlatform.isDarwin
-            then ''
-              make install
-              sed -i "1s|^#!.*|#!${bash}/bin/bash|" "$out/bin/xml2-config"
-            ''
-            else ''
-              make install
-            '';
-        }
-      ];
+    preConfigure = lib.optionalString (stdenv.isCross && stdenv.hostPlatform.isDarwin) ''
+      export CFLAGS="$CFLAGS \
+        -ffile-prefix-map=$PWD=. \
+        -fdebug-prefix-map=$PWD=."
+    '';
+    configureFlags = [
+      "--enable-shared"
+      "--with-zlib=${zlib}"
+      "--without-python"
+      "--without-icu"
+      "--without-lzma"
+      "--without-readline"
+      "--without-history"
+    ];
+    postInstall = lib.optionalString stdenv.hostPlatform.isDarwin ''
+      sed -i "1s|^#!.*|#!${bash}/bin/bash|" "$out/bin/xml2-config"
+    '';
 
     meta = {
       description = "libxml2 — XML C parser and toolkit";

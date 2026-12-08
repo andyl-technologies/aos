@@ -86,8 +86,9 @@ pub(crate) use metadata::record_named_output;
 pub(crate) use native_artifacts::publish_native_documents;
 
 pub(crate) use provenance::require_active_registry_key;
-pub use publish::publish;
+pub use publish::{PublishRequest, publish};
 pub(crate) use publish::{
+    CanonicalNamedOutput, CanonicalReleaseEntry, RegistryPublishTarget,
     preload_canonical_release_entries, publish_canonical_named_output,
     publish_canonical_release_entry,
 };
@@ -104,8 +105,6 @@ pub use tags::{sign, tag};
 pub use trust::{run_keys, run_trust};
 
 pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
-    use sha2::{Digest, Sha256};
-
-    hex::encode(Sha256::digest(bytes))
+    aos_core::Sha256Digest::of_bytes(bytes).hex()
 }
 pub use workflow::{commit_changes, diff, log, merge, pull, push, run_branch, run_change, status};

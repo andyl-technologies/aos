@@ -1,15 +1,14 @@
 ##! Longhorn Engine — Block device data plane
 {
   lib,
-  mkDerivation,
+  mkGoPackage,
   fetchurl,
-  buildPackages,
   zlib,
   libqcow,
 }: let
   version = "1.8.1";
 in
-  mkDerivation {
+  mkGoPackage {
     platformSupport = lib.packagePlatform.presets.linuxPublic;
     pname = "longhorn-engine";
     smokeTest = lib.qualification.pythonScriptProbe {
@@ -40,43 +39,10 @@ in
       hash = "sha256-y5xSKdDfVtoZncdjadhxSpokmakfJ8H2VHbT1dhz2hI=";
     };
 
-    buildDeps = [buildPackages.go];
     runtimeDeps = [zlib libqcow];
-
-    phases = [
-      {
-        name = "unpack";
-        script = ''
-          tar xf $src
-          cd longhorn-engine-${version}
-        '';
-      }
-      {
-        name = "build";
-        script = ''
-          export GOPATH=$TMPDIR/go
-          export GOCACHE="''${GOCACHE:-$TMPDIR/go-cache}"
-          export CGO_ENABLED=1
-          export GOPROXY=off
-          if [ -n "''${AOS_CROSS_COMPILING:-}" ]; then
-            export GOOS="$AOS_GOOS"
-            export GOARCH="$AOS_GOARCH"
-          fi
-          export GOFLAGS="-trimpath -mod=vendor"
-          mkdir -p "$GOPATH" "$GOCACHE"
-
-          go build -ldflags "-s -w -X main.Version=${version}" \
-            -o longhorn-engine .
-        '';
-      }
-      {
-        name = "install";
-        script = ''
-          mkdir -p $out/bin
-          install -m 755 longhorn-engine $out/bin/
-        '';
-      }
-    ];
+    cgoEnabled = true;
+    ldflags = "-s -w -X main.Version=${version}";
+    doCheck = false;
 
     checks = {
       testing,

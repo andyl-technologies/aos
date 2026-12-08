@@ -1,6 +1,6 @@
 """Audits every canonical Hub settings page without mutating fixture state.
 
-The driver reuses the real Chrome DevTools transport from ``hub-settings-browser``.
+The driver reuses the real Chrome DevTools transport from ``_chrome_devtools``.
 It signs in to an isolated native fixture, enumerates the closed route contract,
 then records closed and expanded page semantics, layout width, requests, and
 desktop/narrow screenshots. It never submits a mutation form.
@@ -8,27 +8,18 @@ desktop/narrow screenshots. It never submits a mutation form.
 
 import argparse
 import base64
-import importlib.util
 import json
 from pathlib import Path
 import time
 import urllib.parse
 
-
-HERE = Path(__file__).resolve().parent
-SPEC = importlib.util.spec_from_file_location("hub_settings_browser", HERE / "hub-settings-browser.py")
-if SPEC is None or SPEC.loader is None:
-    raise SystemExit("cannot load hub-settings-browser.py")
-MODULE = importlib.util.module_from_spec(SPEC)
-SPEC.loader.exec_module(MODULE)
-ChromePipe = MODULE.ChromePipe
-DevToolsError = MODULE.DevToolsError
+from _chrome_devtools import ChromePipe, DevToolsError
 
 
 # Keep the browser matrix explicit rather than deriving it from the visible
 # navigation. Create pages are deliberately absent from persistent navigation,
 # and a permissions change must not silently reduce coverage. These paths mirror
-# the final route contract in aos-hub-console-contract.
+# the final route contract in aos-hub-ui.
 INSTANCE_SUFFIXES = (
     "",
     "bindings", "bindings/new", "domains", "domains/new",
@@ -46,8 +37,8 @@ ORGANIZATION_SUFFIXES = (
 )
 REGISTRY_SUFFIXES = (
     "", "placements", "delivery", "caches", "access", "signing-keys", "tokens",
-    "containers", "mirror", "configuration", "change-requests", "publish-history", "operations",
-    "danger",
+    "containers", "mirror", "configuration", "change-requests", "publish-history",
+    "assessments", "operations", "danger",
 )
 CACHE_SUFFIXES = (
     "", "placements", "delivery", "objects", "integrations", "access",
@@ -209,7 +200,7 @@ class Audit:
         canonical_paths += paths("/-/org/workflow-test", ORGANIZATION_SUFFIXES)
         canonical_paths += paths("/workflow-test/main/-/settings", REGISTRY_SUFFIXES)
         canonical_paths += paths("/-/org/workflow-test/caches/builds", CACHE_SUFFIXES)
-        self.check(len(canonical_paths) == 74, "canonical route matrix contains all 74 settings pages")
+        self.check(len(canonical_paths) == 75, "canonical route matrix contains all 75 settings pages")
         for path in canonical_paths:
             self.inspect(path)
         catalog_redirects = {

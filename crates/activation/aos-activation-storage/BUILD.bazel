@@ -24,6 +24,7 @@ rust_library(
     package = PACKAGE,
     deps = [
         "//crates/activation/aos-activation:aos_activation",
+        "//crates/boot/aos-boot-media:aos_boot_media",
         "//crates/boot/aos-storage-layout:aos_storage_layout",
         "//crates/core/aos-core:aos_core",
         "//crates/core/aos-fs:aos_fs",

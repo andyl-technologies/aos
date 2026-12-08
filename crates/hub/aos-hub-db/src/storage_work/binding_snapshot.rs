@@ -213,6 +213,7 @@ impl StorageBindingPublication {
 /// Signed Native instruction to publish or revoke one external binding.
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+#[allow(clippy::large_enum_variant)]
 pub enum StorageBindingControl {
     /// Publishes an exact immutable snapshot and its provider credentials.
     Publish {

@@ -82,12 +82,11 @@ in
   mkCargoPackage {
     platformSupport = lib.packagePlatform.presets.linuxAndDarwinPublic;
     pname = "cargo-c";
-    smokeTest = lib.qualification.commandProbe {
+    smokeTest = lib.qualification.singleCommandProbe {
       primary = {
         input = "A dependency-free Rust crate exporting one C function.";
         operation = "Build its C ABI and inspect the library, header, and pkg-config file.";
         expected = "The exported function returns 42 when called through the generated library.";
-        artifacts = [];
         files = {
           "Cargo.toml" =
             manifest
@@ -98,36 +97,25 @@ in
           "src/lib.rs" = librarySource;
           "probe.py" = probeScript;
         };
-        steps = [
-          {
-            argv = ["@python@" "probe.py" "primary"];
-            exit_code = 0;
-            stdout.exact = "built and called C ABI library\n";
-            stderr.exact = "";
-            timeout_seconds = 180;
-          }
-        ];
+        argv = ["@python@" "probe.py" "primary"];
+        stdout = "built and called C ABI library\n";
+        stderr = "";
+        timeoutSeconds = 180;
       };
       badInput = {
         input = "The same crate without cargo-c's required capi feature.";
         operation = "Request a C ABI build from the incomplete crate manifest.";
         expected = "Cargo-c rejects the crate before compilation.";
-        artifacts = [];
         files = {
           "Cargo.toml" = manifest;
           "src/lib.rs" = librarySource;
           "probe.py" = probeScript;
         };
-        steps = [
-          {
-            argv = ["@python@" "probe.py" "bad-input"];
-            exit_code = 0;
-            observes_rejection = true;
-            stdout.exact = "rejected crate without capi feature\n";
-            stderr.exact = "";
-            timeout_seconds = 180;
-          }
-        ];
+        argv = ["@python@" "probe.py" "bad-input"];
+        exitCode = 0;
+        stdout = "rejected crate without capi feature\n";
+        stderr = "";
+        timeoutSeconds = 180;
       };
     };
     # Keep module compatibility at this release until a broader policy is reviewed.

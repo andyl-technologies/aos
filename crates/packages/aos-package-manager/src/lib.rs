@@ -33,8 +33,6 @@ pub(crate) mod credential;
 pub mod deployment;
 pub mod deps;
 pub mod desired;
-pub mod documentation;
-mod documentation_lsp;
 pub mod download;
 pub mod error;
 pub mod environment;

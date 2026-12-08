@@ -176,7 +176,13 @@ in
         testing,
         self,
         pkgs,
-      }: {
+      }: let
+        writeFixture = dest: file: ''
+          cat > ${dest} << 'AOS_GO_FIXTURE_EOF'
+          ${lib.removeSuffix "\n" (builtins.readFile file)}
+          AOS_GO_FIXTURE_EOF
+        '';
+      in {
         hello = testing.mkVMTest {
           name = "toolchain-go-hello";
           rootfsDeps = [self];
@@ -188,21 +194,7 @@ in
             mkdir -p "$GOPATH" "$GOCACHE"
 
             mkdir -p /tmp/testpkg
-            cat > /tmp/testpkg/main.go << 'EOF'
-            package main
-
-            import (
-                "fmt"
-                "sort"
-                "strings"
-            )
-
-            func main() {
-                words := []string{"gamma", "alpha", "beta"}
-                sort.Strings(words)
-                fmt.Println(strings.Join(words, ","))
-            }
-            EOF
+            ${writeFixture "/tmp/testpkg/main.go" ./_check-fixtures/hello.go}
 
             cd /tmp/testpkg
             go mod init testpkg
@@ -225,24 +217,7 @@ in
             mkdir -p "$GOPATH" "$GOCACHE"
 
             mkdir -p /tmp/cgopkg
-            cat > /tmp/cgopkg/main.go << 'GOEOF'
-            package main
-
-            /*
-            #include <stdlib.h>
-
-            static int c_add(int a, int b) {
-                return a + b;
-            }
-            */
-            import "C"
-            import "fmt"
-
-            func main() {
-                result := C.c_add(C.int(17), C.int(25))
-                fmt.Printf("cgo-result=%d\n", int(result))
-            }
-            GOEOF
+            ${writeFixture "/tmp/cgopkg/main.go" ./_check-fixtures/cgo-add.go}
 
             cd /tmp/cgopkg
             go mod init cgopkg
@@ -272,23 +247,7 @@ in
             func Add(a, b int) int { return a + b }
             EOF
 
-            cat > /tmp/testpkg/math_test.go << 'EOF'
-            package testpkg
-
-            import "testing"
-
-            func TestAdd(t *testing.T) {
-                if Add(2, 3) != 5 {
-                    t.Fatal("2+3 != 5")
-                }
-            }
-
-            func TestAddNegative(t *testing.T) {
-                if Add(-1, 1) != 0 {
-                    t.Fatal("-1+1 != 0")
-                }
-            }
-            EOF
+            ${writeFixture "/tmp/testpkg/math_test.go" ./_check-fixtures/math_test.go}
 
             cd /tmp/testpkg
             go test -v ./...
@@ -359,20 +318,7 @@ in
             export LD_LIBRARY_PATH="$OPENSSL/lib:$LD_LIBRARY_PATH"
 
             mkdir -p /tmp/sslpkg
-            cat > /tmp/sslpkg/main.go << 'GOEOF'
-            package main
-
-            /*
-            #include <openssl/crypto.h>
-            */
-            import "C"
-            import "fmt"
-
-            func main() {
-                ver := C.GoString(C.OpenSSL_version(C.OPENSSL_VERSION))
-                fmt.Printf("go-openssl: %s\n", ver)
-            }
-            GOEOF
+            ${writeFixture "/tmp/sslpkg/main.go" ./_check-fixtures/cgo-openssl.go}
 
             cd /tmp/sslpkg
             go mod init sslpkg
@@ -403,20 +349,7 @@ in
             export LD_LIBRARY_PATH="$ZLIB/lib:$LD_LIBRARY_PATH"
 
             mkdir -p /tmp/zpkg
-            cat > /tmp/zpkg/main.go << 'GOEOF'
-            package main
-
-            /*
-            #include <zlib.h>
-            */
-            import "C"
-            import "fmt"
-
-            func main() {
-                ver := C.GoString(C.zlibVersion())
-                fmt.Printf("go-zlib: %s\n", ver)
-            }
-            GOEOF
+            ${writeFixture "/tmp/zpkg/main.go" ./_check-fixtures/cgo-zlib.go}
 
             cd /tmp/zpkg
             go mod init zpkg
@@ -533,29 +466,7 @@ in
             export PATH="${self}/bin:$PATH"
             mkdir -p /tmp/gopath /tmp/gocache
 
-            cat > /tmp/hello.go << 'EOF'
-            package main
-
-            import (
-                "fmt"
-                "runtime"
-            )
-
-            func main() {
-                fmt.Printf("Hello from Go %s on %s/%s\n", runtime.Version(), runtime.GOOS, runtime.GOARCH)
-                // Test basic computation
-                result := fibonacci(10)
-                if result != 55 {
-                    panic("fibonacci(10) != 55")
-                }
-                fmt.Printf("fibonacci(10) = %d\n", result)
-            }
-
-            func fibonacci(n int) int {
-                if n <= 1 { return n }
-                return fibonacci(n-1) + fibonacci(n-2)
-            }
-            EOF
+            ${writeFixture "/tmp/hello.go" ./_check-fixtures/hello-fib.go}
 
             echo "==> Building Go program"
             go build -o /tmp/hello /tmp/hello.go
@@ -588,68 +499,7 @@ in
             export LD_LIBRARY_PATH="${pkgs.zlib}/lib:$LD_LIBRARY_PATH"
             mkdir -p /tmp/gopath /tmp/gocache /tmp/cgotest
 
-            cat > /tmp/cgotest/main.go << 'EOF'
-            package main
-
-            /*
-            #include <zlib.h>
-            #include <stdlib.h>
-            #include <string.h>
-
-            int do_compress(const char *src, int srcLen, char *dst, int *dstLen) {
-                uLong dl = (uLong)*dstLen;
-                int ret = compress((Bytef *)dst, &dl, (const Bytef *)src, (uLong)srcLen);
-                *dstLen = (int)dl;
-                return ret;
-            }
-
-            int do_uncompress(const char *src, int srcLen, char *dst, int *dstLen) {
-                uLong dl = (uLong)*dstLen;
-                int ret = uncompress((Bytef *)dst, &dl, (const Bytef *)src, (uLong)srcLen);
-                *dstLen = (int)dl;
-                return ret;
-            }
-            */
-            import "C"
-            import (
-                "fmt"
-                "unsafe"
-            )
-
-            func main() {
-                src := "Hello from Go CGO with zlib compression!"
-                srcC := C.CString(src)
-                defer C.free(unsafe.Pointer(srcC))
-
-                // Compress
-                dstLen := C.int(256)
-                dst := (*C.char)(C.malloc(256))
-                defer C.free(unsafe.Pointer(dst))
-
-                ret := C.do_compress(srcC, C.int(len(src)), dst, &dstLen)
-                if ret != 0 {
-                    panic(fmt.Sprintf("compress failed: %d", ret))
-                }
-                fmt.Printf("Compressed %d -> %d bytes\n", len(src), dstLen)
-
-                // Uncompress
-                outLen := C.int(256)
-                out := (*C.char)(C.malloc(256))
-                defer C.free(unsafe.Pointer(out))
-
-                ret = C.do_uncompress(dst, dstLen, out, &outLen)
-                if ret != 0 {
-                    panic(fmt.Sprintf("uncompress failed: %d", ret))
-                }
-
-                result := C.GoStringN(out, outLen)
-                if result != src {
-                    panic(fmt.Sprintf("round-trip mismatch: got %q", result))
-                }
-                fmt.Printf("Round-trip OK: %q\n", result)
-                fmt.Println("Go CGO full: PASS")
-            }
-            EOF
+            ${writeFixture "/tmp/cgotest/main.go" ./_check-fixtures/cgo-full.go}
 
             echo "==> Building Go CGO program with zlib"
             cd /tmp/cgotest
@@ -707,53 +557,7 @@ in
             EOF
             chmod +x /tmp/clang-cgo
 
-            cat > /tmp/cgo-integration/main.go << 'GOEOF'
-            package main
-
-            /*
-            #include <zlib.h>
-            #include <stdlib.h>
-            #include <string.h>
-
-            int z_roundtrip(const char *src, int srcLen) {
-                unsigned long packedLen = compressBound((unsigned long)srcLen);
-                unsigned char *packed = (unsigned char *)malloc(packedLen);
-                unsigned char unpacked[128];
-                unsigned long unpackedLen = sizeof(unpacked);
-                int ret;
-
-                if (packed == NULL) {
-                    return -100;
-                }
-
-                ret = compress(packed, &packedLen, (const unsigned char *)src, (unsigned long)srcLen);
-                if (ret != Z_OK) {
-                    free(packed);
-                    return ret;
-                }
-
-                ret = uncompress(unpacked, &unpackedLen, packed, packedLen);
-                free(packed);
-                if (ret != Z_OK) {
-                    return ret;
-                }
-                if (unpackedLen != (unsigned long)srcLen) {
-                    return -101;
-                }
-                return memcmp(src, unpacked, (size_t)srcLen);
-            }
-            */
-            import "C"
-            import "fmt"
-
-            func main() {
-                input := "go cgo compiler integration"
-                if rc := C.z_roundtrip(C.CString(input), C.int(len(input))); rc != 0 {
-                    panic(fmt.Sprintf("zlib roundtrip failed: %d", int(rc)))
-                }
-                fmt.Println("go-cgo-compiler-ok")
-            }
-            GOEOF
+            ${writeFixture "/tmp/cgo-integration/main.go" ./_check-fixtures/cgo-gcc-clang.go}
 
             cat > /tmp/cgo-integration/go.mod << 'GOEOF'
             module cgo-integration

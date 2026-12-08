@@ -108,9 +108,6 @@ in
       description = "LLVM runtimes for ${stdenv.hostPlatform.system}";
       homepage = "https://llvm.org/";
       license = "Apache-2.0 WITH LLVM-exception";
-      platforms = [
-        "x86_64-darwin"
-        "aarch64-darwin"
-      ];
+      platforms = lib.packagePlatform.presets.darwinSystems;
     };
   }

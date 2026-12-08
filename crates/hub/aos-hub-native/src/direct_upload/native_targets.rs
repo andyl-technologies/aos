@@ -55,6 +55,7 @@ impl NativeUploadTargets {
 }
 
 /// Carries the current accounting owner during target preparation.
+#[allow(clippy::large_enum_variant)]
 pub(crate) enum TargetOwner {
     Cache(BinaryCache),
     Publication,

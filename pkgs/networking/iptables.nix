@@ -1,9 +1,8 @@
 ##! iptables — Linux packet filtering framework
 {
   lib,
-  mkDerivation,
+  mkAutotoolsPackage,
   fetchurl,
-  gnumake,
   pkg-config,
   flex,
   bison,
@@ -15,7 +14,7 @@
 }: let
   version = "1.8.13";
 in
-  mkDerivation {
+  mkAutotoolsPackage {
     platformSupport = lib.packagePlatform.presets.linuxPublic;
     pname = "iptables";
     smokeTest = lib.qualification.singleCommandProbe {
@@ -66,7 +65,6 @@ in
     };
 
     buildDeps = [
-      gnumake
       pkg-config
       flex
       bison
@@ -80,41 +78,14 @@ in
     ];
     propagatedDeps = [];
 
-    phases = [
-      {
-        name = "unpack";
-        script = ''
-          tar xf $src
-          cd iptables-${version}
-        '';
-      }
-      {
-        name = "configure";
-        script = ''
-          ./configure \
-            --prefix=$out \
-            --sbindir=$out/sbin \
-            --enable-shared \
-            --disable-static \
-            --enable-devel \
-            --enable-libipq \
-            --enable-bpf-compiler \
-            --enable-nfsynproxy \
-            --enable-nftables
-        '';
-      }
-      {
-        name = "build";
-        script = ''
-          make -j$NIX_BUILD_CORES
-        '';
-      }
-      {
-        name = "install";
-        script = ''
-          make install
-        '';
-      }
+    configureFlags = [
+      "--sbindir=$out/sbin"
+      "--enable-shared"
+      "--enable-devel"
+      "--enable-libipq"
+      "--enable-bpf-compiler"
+      "--enable-nfsynproxy"
+      "--enable-nftables"
     ];
 
     meta = {

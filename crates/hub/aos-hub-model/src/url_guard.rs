@@ -67,24 +67,6 @@ pub fn require_http_scheme(raw: &str) -> Result<url::Url> {
     }
 }
 
-/// Reject a network-origin URL that is non-HTTP or a local/internal literal IP.
-///
-/// This is the **pure** SSRF pre-check: it enforces an `http(s)://` scheme and,
-/// when the host is an IP literal, rejects loopback, link-local (cloud
-/// metadata), private/unique-local, unspecified, and documentation/benchmarking
-/// ranges via [`is_global_ip`]. A *hostname* host is accepted here because
-/// resolving it requires DNS, which this IO-free function does not perform:
-///
-/// - the native hub wraps this with a write-time DNS pre-check and a
-///   connect-time validating resolver (closing the DNS-rebinding TOCTOU), and
-/// - the Cloudflare Worker relies on the platform's egress policy.
-///
-/// The scheme and literal-IP rejections run identically on every target.
-///
-/// # Errors
-///
-/// Returns a [`FetchError`] when the scheme is not `http(s)`, the URL has no
-/// host, or a literal-IP host is local/internal.
 /// Whether the SSRF local/internal-address guard is relaxed by the
 /// `AOS_HUB_ALLOW_LOCAL_REMOTES` dev/test escape hatch.
 ///
@@ -125,6 +107,24 @@ pub fn allow_local_remotes() -> bool {
     }
 }
 
+/// Reject a network-origin URL that is non-HTTP or a local/internal literal IP.
+///
+/// This is the **pure** SSRF pre-check: it enforces an `http(s)://` scheme and,
+/// when the host is an IP literal, rejects loopback, link-local (cloud
+/// metadata), private/unique-local, unspecified, and documentation/benchmarking
+/// ranges via [`is_global_ip`]. A *hostname* host is accepted here because
+/// resolving it requires DNS, which this IO-free function does not perform:
+///
+/// - the native hub wraps this with a write-time DNS pre-check and a
+///   connect-time validating resolver (closing the DNS-rebinding TOCTOU), and
+/// - the Cloudflare Worker relies on the platform's egress policy.
+///
+/// The scheme and literal-IP rejections run identically on every target.
+///
+/// # Errors
+///
+/// Returns a [`FetchError`] when the scheme is not `http(s)`, the URL has no
+/// host, or a literal-IP host is local/internal.
 pub fn is_safe_remote_url(raw: &str) -> Result<()> {
     let url = require_http_scheme(raw)?;
     if !url.username().is_empty() || url.password().is_some() || url.fragment().is_some() {

@@ -8,15 +8,14 @@ use crate::mutation::spawn_workflow_task as spawn_local;
 use leptos::ev::SubmitEvent;
 use leptos::prelude::*;
 
-use crate::components::{HelpTooltip, InlineError, ReviewedPlanCard, StatusBadge};
-use crate::mutation::{idempotency_key, watch_draft, PendingPlan};
-use crate::route::{
-    delivery_setup_access, route_selection_for_audience, ConsoleRoute, ConsoleScope,
-};
+use crate::components::{HelpTooltip, InlineError, PlanReview, StatusBadge};
+use crate::formatting::required;
+use crate::mutation::{PendingPlan, PlanState, idempotency_key, watch_draft};
 use crate::transport::ApiClient;
+use aos_hub_ui::{ConsoleRoute, ConsoleScope, delivery_setup_access, route_selection_for_audience};
 
 use super::access_policy::{
-    access_policy_name, canonical_path, AccessPolicyFields, AccessPolicySignals,
+    AccessPolicyFields, AccessPolicySignals, access_policy_name, canonical_path,
 };
 use super::cache_integrations::CacheIntegrationWorkflow;
 use super::delivery_workflow::DeliveryDestinationWorkflows;
@@ -587,24 +586,20 @@ fn RouteCreateForm(
             idempotency_key: idempotency_key.clone(),
             update_mask: Vec::new(),
         };
-        plan(
+        PlanState::from_signals(pending, error, busy).begin(
             plan_client.clone(),
             aos_hub_api::ROUTE_SERVICE_PLAN_CREATE_ROUTE_PATH,
             request,
             idempotency_key,
-            pending,
-            error,
-            busy,
             Some(draft_epoch),
         );
     };
-    let on_apply = apply_route(
-        client,
-        aos_hub_api::ROUTE_SERVICE_CREATE_ROUTE_PATH,
-        pending,
-        error,
-        busy,
-    );
+    let on_apply = PlanState::from_signals(pending, error, busy)
+        .apply_with::<_, aos_hub_api::RouteResponse>(
+            client,
+            aos_hub_api::ROUTE_SERVICE_CREATE_ROUTE_PATH,
+            PendingPlan::route_apply,
+        );
     view! { <section class="panel editor-panel"><div class="section-heading"><div><p class="section-kicker">"Guided setup"</p><h2>"Create route"<HelpTooltip term="Create route" summary="Choose named topology resources; exact stable IDs and generations are pinned automatically."/></h2></div></div><form class="editor-form" on:submit=on_plan><label><span>"Route name"</span><input prop:value=move || stable_id.get() on:input=move |event| stable_id.set(event_target_value(&event))/></label><label><span>"Endpoint"</span><select required prop:value=move || signals.endpoint_id.get() on:change=on_endpoint_change>{endpoint_choices.iter().map(|endpoint| view! { <option value=endpoint.stable_id.clone()>{endpoint_option_label(endpoint)}</option> }).collect_view()}</select>{endpoint_choices.is_empty().then(|| view! { <small>"No endpoints are available in this surface's owner scope."</small> })}</label><label><span>"Endpoint generation"</span><input readonly aria-readonly="true" prop:value=move || signals.endpoint_generation.get()/></label><label><span>"Base path"</span><input required prop:value=move || signals.base_path.get() on:input=move |event| signals.base_path.set(event_target_value(&event))/></label><label><span>"Delivery mode"</span><select prop:value=move || signals.mode.get() on:change=move |event| signals.mode.set(event_target_value(&event))><option value="hub-proxy">"Hub proxy"</option><option value="hub-redirect">"Hub redirect"</option><option value="direct">"Direct gateway"</option></select></label>{move || if signals.mode.get() == "direct" { view! { <label><span>"Placement"</span><select required prop:value=move || signals.target_ref.get() on:change=move |event| signals.target_ref.set(event_target_value(&event))>{direct_placement_choices.iter().map(|placement| view! { <option value=placement.name.clone()>{format!("{} · {}", placement.name, placement.binding_name)}</option> }).collect_view()}</select></label><label><span>"Gateway"</span><select required prop:value=move || signals.gateway_ref.get() on:change=move |event| signals.gateway_ref.set(event_target_value(&event))>{gateway_choices.iter().map(|gateway| view! { <option value=format!("{}@{}", gateway.stable_id, gateway.desired_generation)>{gateway_option_label(gateway)}</option> }).collect_view()}</select>{gateway_choices.is_empty().then(|| view! { <small>"No gateways are available. Create one from Settings or the owning organization first."</small> })}</label> }.into_any() } else { let on_target_kind_change = on_target_kind_change.clone(); let policy_choices = policy_choices.clone(); let hub_placement_choices = hub_placement_choices.clone(); let boundaries = boundaries.clone(); view! { <label><span>"Target kind"</span><select prop:value=move || signals.target_kind.get() on:change=move |event| on_target_kind_change.run(event_target_value(&event))><option value="placement">"Placement"</option><option value="policy">"Placement policy revision"</option></select></label>{move || { let policy_choices = policy_choices.clone(); let hub_placement_choices = hub_placement_choices.clone(); if signals.target_kind.get() == "policy" { view! { <label><span>"Placement policy"</span><select required prop:value=move || signals.target_ref.get() on:change=move |event| signals.target_ref.set(event_target_value(&event))>{policy_choices.iter().map(|policy| view! { <option value=format!("{}@{}", policy.name, policy.current_revision)>{format!("{} · revision {}", policy.name, policy.current_revision)}</option> }).collect_view()}</select></label> }.into_any() } else { view! { <label><span>"Placement"</span><select required prop:value=move || signals.target_ref.get() on:change=move |event| signals.target_ref.set(event_target_value(&event))>{hub_placement_choices.iter().map(|placement| view! { <option value=placement.name.clone()>{format!("{} · {}", placement.name, placement.binding_name)}</option> }).collect_view()}</select></label> }.into_any() }}}<AccessPolicyFields signals=signals.access allow_hub_auth=true boundaries=boundaries/> }.into_any() }}<label class="checkbox-field"><input type="checkbox" prop:checked=move || signals.serves_git.get() on:change=move |event| signals.serves_git.set(event_target_checked(&event))/><span>"Serve Git"</span></label><label class="checkbox-field"><input type="checkbox" prop:checked=move || signals.serves_cache.get() on:change=move |event| signals.serves_cache.set(event_target_checked(&event))/><span>"Serve Nix cache"</span></label><label class="checkbox-field"><input type="checkbox" prop:checked=move || signals.serves_web.get() on:change=move |event| signals.serves_web.set(event_target_checked(&event))/><span>"Serve Web"</span></label><label class="checkbox-field"><input type="checkbox" prop:checked=move || signals.serves_oci.get() on:change=move |event| signals.serves_oci.set(event_target_checked(&event))/><span>"Serve OCI"</span></label><div class="form-actions"><button class="button" type="submit" disabled=move || busy.get() || signals.endpoint_id.get().is_empty() || signals.target_ref.get().is_empty()>"Review route"</button></div></form><PlanReview pending=pending error=error busy=busy on_apply=on_apply/></section> }
 }
 
@@ -704,24 +699,20 @@ fn RouteUpdate(
                 "spec.capabilities".to_string(),
             ],
         };
-        plan(
+        PlanState::from_signals(pending, error, busy).begin(
             plan_client.clone(),
             aos_hub_api::ROUTE_SERVICE_PLAN_UPDATE_ROUTE_PATH,
             request,
             idempotency_key,
-            pending,
-            error,
-            busy,
             Some(draft_epoch),
         );
     };
-    let on_apply = apply_route(
-        client,
-        aos_hub_api::ROUTE_SERVICE_UPDATE_ROUTE_PATH,
-        pending,
-        error,
-        busy,
-    );
+    let on_apply = PlanState::from_signals(pending, error, busy)
+        .apply_with::<_, aos_hub_api::RouteResponse>(
+            client,
+            aos_hub_api::ROUTE_SERVICE_UPDATE_ROUTE_PATH,
+            PendingPlan::route_apply,
+        );
     view! { <section class="subworkflow"><h4>"Update route generation"</h4><form class="stacked-form" on:submit=on_plan><RouteFields signals=signals immutable_identity=true choices=choices/><button class="secondary-button" type="submit" disabled=move || busy.get()>"Review update"</button></form><PlanReview pending=pending error=error busy=busy on_apply=on_apply/></section> }
 }
 
@@ -749,14 +740,11 @@ fn RouteLifecycle(client: ApiClient, route: aos_hub_api::Route) -> impl IntoView
             "delete" => aos_hub_api::ROUTE_SERVICE_PLAN_DELETE_ROUTE_PATH,
             _ => return,
         };
-        plan(
+        PlanState::from_signals(pending, error, busy).begin(
             plan_client.clone(),
             path,
             request,
             idempotency_key,
-            pending,
-            error,
-            busy,
             None,
         );
     });
@@ -777,7 +765,7 @@ fn RouteLifecycle(client: ApiClient, route: aos_hub_api::Route) -> impl IntoView
                 .call::<_, serde_json::Value>(path, &reviewed.delete_apply())
                 .await
             {
-                Ok(_) => reload(),
+                Ok(_) => crate::app::refresh(),
                 Err(failure) => error.set(Some(failure.to_string())),
             }
             busy.set(false);
@@ -865,24 +853,20 @@ fn RouteReplace(
             expected_resource_version: version.clone(),
             idempotency_key: idempotency_key.clone(),
         };
-        plan(
+        PlanState::from_signals(pending, error, busy).begin(
             plan_client.clone(),
             aos_hub_api::ROUTE_SERVICE_PLAN_REPLACE_ROUTE_PATH,
             request,
             idempotency_key,
-            pending,
-            error,
-            busy,
             Some(draft_epoch),
         );
     };
-    let on_apply = apply_route(
-        client,
-        aos_hub_api::ROUTE_SERVICE_REPLACE_ROUTE_PATH,
-        pending,
-        error,
-        busy,
-    );
+    let on_apply = PlanState::from_signals(pending, error, busy)
+        .apply_with::<_, aos_hub_api::RouteResponse>(
+            client,
+            aos_hub_api::ROUTE_SERVICE_REPLACE_ROUTE_PATH,
+            PendingPlan::route_apply,
+        );
     view! { <section class="subworkflow danger-subworkflow"><h4>"Replace route identity"</h4><p>"Endpoint or URL-path identity changes create a distinct disabled successor; they never mutate the live route in place."</p><form class="editor-form" on:submit=on_plan><label><span>"Successor name"</span><input prop:value=move || successor_id.get() on:input=move |event| successor_id.set(event_target_value(&event))/></label><RouteFields signals=signals immutable_identity=false choices=choices/><button class="danger-button" type="submit" disabled=move || busy.get()>"Review replacement"</button></form><PlanReview pending=pending error=error busy=busy on_apply=on_apply/></section> }
 }
 
@@ -941,37 +925,20 @@ fn RouteAdvertisements(
             expected_resource_version,
             idempotency_key: idempotency_key.clone(),
         };
-        plan(
+        PlanState::from_signals(pending, error, busy).begin(
             plan_client.clone(),
             aos_hub_api::ROUTE_SERVICE_PLAN_SET_ROUTE_ADVERTISEMENT_PATH,
             request,
             idempotency_key,
-            pending,
-            error,
-            busy,
             Some(draft_epoch),
         );
     };
-    let on_apply = Callback::new(move |()| {
-        let Some(reviewed) = pending.get_untracked() else {
-            return;
-        };
-        let client = client.clone();
-        busy.set(true);
-        spawn_local(async move {
-            match client
-                .call::<_, aos_hub_api::RouteAdvertisementResponse>(
-                    aos_hub_api::ROUTE_SERVICE_SET_ROUTE_ADVERTISEMENT_PATH,
-                    &reviewed.route_advertisement_apply(),
-                )
-                .await
-            {
-                Ok(_) => reload(),
-                Err(failure) => error.set(Some(failure.to_string())),
-            }
-            busy.set(false);
-        });
-    });
+    let on_apply = PlanState::from_signals(pending, error, busy)
+        .apply_with::<_, aos_hub_api::RouteAdvertisementResponse>(
+        client,
+        aos_hub_api::ROUTE_SERVICE_SET_ROUTE_ADVERTISEMENT_PATH,
+        PendingPlan::route_advertisement_apply,
+    );
     view! { <section class="panel editor-panel"><div class="section-heading"><div><p class="section-kicker">"Audience defaults"</p><div class="section-title"><h2>"Route advertisements"</h2><HelpTooltip term="Route advertisements" summary="Each audience resolves to one enabled route while alternate routes remain simultaneously available."/></div></div></div><div class="compact-list">{canonical.into_iter().map(|value| view! { <div class="compact-list-row"><div><strong>{value.audience}</strong><code>{value.route_id}</code></div></div> }).collect_view()}</div>{can_manage.then(|| view! { <form class="editor-form" on:submit=on_plan><label><span>"Audience"</span><select prop:value=move || audience.get() on:change=move |event| { let selected = event_target_value(&event); audience.set(selected.clone()); route_id.set(route_selection_for_audience(&selected, &selected_advertisements, &selected_enabled_routes)); }><option value="git">"Git"</option><option value="nix_cache">"Nix cache"</option><option value="web">"Web"</option></select></label><label><span>"Enabled route"</span><select prop:value=move || route_id.get() on:change=move |event| route_id.set(event_target_value(&event))>{routes.iter().filter(|route| route.spec.as_ref().is_some_and(|spec| spec.enabled)).map(|route| view! { <option value=route.stable_id.clone()>{route.canonical_rendered_url.clone()}</option> }).collect_view()}</select></label><div class="form-actions"><button class="secondary-button" type="submit" disabled=move || busy.get()>"Review canonical selection"</button></div></form><PlanReview pending=pending error=error busy=busy on_apply=on_apply/> })}</section> }
 }
 
@@ -984,7 +951,7 @@ fn build_spec(
         &signals.endpoint_generation.get_untracked(),
         "Endpoint generation",
     )?;
-    let endpoint_id = required(&signals.endpoint_id.get_untracked(), "Endpoint stable ID")?;
+    let endpoint_id = required(signals.endpoint_id.get_untracked(), "Endpoint stable ID")?;
     let capabilities = aos_hub_api::RouteCapabilities {
         serves_git: signals.serves_git.get_untracked(),
         serves_cache: signals.serves_cache.get_untracked(),
@@ -1005,7 +972,7 @@ fn build_spec(
         (
             String::new(),
             Target::DirectGatewayPlacement(aos_hub_api::DirectGatewayPlacementTarget {
-                placement_name: required(&signals.target_ref.get_untracked(), "Placement")?,
+                placement_name: required(signals.target_ref.get_untracked(), "Placement")?,
                 gateway_id,
                 gateway_generation,
             }),
@@ -1027,7 +994,7 @@ fn build_spec(
             })
         } else {
             Target::HubPlacement(aos_hub_api::HubPlacementTarget {
-                placement_name: required(&signals.target_ref.get_untracked(), "Placement")?,
+                placement_name: required(signals.target_ref.get_untracked(), "Placement")?,
                 delivery_kind,
             })
         };
@@ -1105,84 +1072,7 @@ fn positive_generation(value: &str, field: &str) -> Result<i64, String> {
         Ok(generation)
     }
 }
-fn required(value: &str, field: &str) -> Result<String, String> {
-    let value = value.trim();
-    if value.is_empty() {
-        Err(format!("{field} is required"))
-    } else {
-        Ok(value.to_string())
-    }
-}
 
-#[component]
-fn PlanReview(
-    pending: RwSignal<Option<PendingPlan>>,
-    error: RwSignal<Option<String>>,
-    busy: RwSignal<bool>,
-    on_apply: Callback<()>,
-) -> impl IntoView {
-    view! { {move || error.get().map(|detail| view! { <InlineError detail=detail/> })}{move || pending.get().map(|reviewed| view! { <ReviewedPlanCard plan=reviewed.plan applying=busy.get() on_apply=on_apply on_cancel=Callback::new(move |()| pending.set(None))/> })} }
-}
-fn plan<Req: serde::Serialize + 'static>(
-    client: ApiClient,
-    path: &'static str,
-    request: Req,
-    idempotency_key: String,
-    pending: RwSignal<Option<PendingPlan>>,
-    error: RwSignal<Option<String>>,
-    busy: RwSignal<bool>,
-    draft_epoch: Option<RwSignal<u64>>,
-) {
-    let planned_epoch = draft_epoch.map(|epoch| (epoch, epoch.get_untracked()));
-    busy.set(true);
-    error.set(None);
-    pending.set(None);
-    spawn_local(async move {
-        let result = client
-            .call::<_, aos_hub_api::TopologyPlanResponse>(path, &request)
-            .await
-            .map_err(|failure| failure.to_string())
-            .and_then(|response| PendingPlan::from_response(response, idempotency_key));
-        match result {
-            Ok(reviewed)
-                if planned_epoch
-                    .as_ref()
-                    .map_or(true, |(epoch, planned)| epoch.get_untracked() == *planned) =>
-            {
-                pending.set(Some(reviewed));
-            }
-            Ok(_) => {}
-            Err(detail) => error.set(Some(detail)),
-        }
-        busy.set(false);
-    });
-}
-
-fn apply_route(
-    client: ApiClient,
-    path: &'static str,
-    pending: RwSignal<Option<PendingPlan>>,
-    error: RwSignal<Option<String>>,
-    busy: RwSignal<bool>,
-) -> Callback<()> {
-    Callback::new(move |()| {
-        let Some(reviewed) = pending.get_untracked() else {
-            return;
-        };
-        let client = client.clone();
-        busy.set(true);
-        spawn_local(async move {
-            match client
-                .call::<_, aos_hub_api::RouteResponse>(path, &reviewed.route_apply())
-                .await
-            {
-                Ok(_) => reload(),
-                Err(failure) => error.set(Some(failure.to_string())),
-            }
-            busy.set(false);
-        });
-    })
-}
 pub(super) fn registry_surface(path: &str) -> aos_hub_api::SurfaceRef {
     aos_hub_api::SurfaceRef {
         target: Some(aos_hub_api::surface_ref::Target::RegistrySlug(
@@ -1196,7 +1086,4 @@ fn cache_surface(path: &str) -> aos_hub_api::SurfaceRef {
             path.to_string(),
         )),
     }
-}
-pub(super) fn reload() {
-    crate::app::refresh();
 }

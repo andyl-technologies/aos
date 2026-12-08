@@ -12,17 +12,20 @@ import tarfile
 
 
 EXPECTED_ENTRIES = {"gcc": 86, "clang": 100, "rust": 37}
-TABLE_START = re.compile(r"counted_array!\(\s*(?:pub\s+)?static\s+ARGS\b")
+TABLE_START = re.compile(
+    r"(?:counted_array!\(\s*)?(?:pub\s+)?static\s+ARGS\s*:\s*(?:&)?\[[^\]]+\]\s*=\s*(?:&)?\["
+)
 
 
 def option_table(source):
     match = TABLE_START.search(source)
     assert match is not None, "compiler option table is missing"
-    end = source.find("]);", match.start())
+    closing = "]);" if match.group(0).startswith("counted_array!") else "];"
+    end = source.find(closing, match.end())
     assert end >= 0, "compiler option table is unterminated"
 
-    table = source[match.start():end + 3]
-    without_comments = re.sub(r"//[^\n]*", "", table)
+    body = source[match.end():end]
+    without_comments = re.sub(r"//[^\n]*", "", body)
     normalized = re.sub(r"\s+", "", without_comments)
     count = normalized.count("flag!(") + normalized.count("take_arg!(")
     return normalized, count

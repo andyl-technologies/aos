@@ -143,7 +143,6 @@ pub(super) async fn run(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn sign_narinfos(
     cache: &Path,
     plan: &ReleasePlan,

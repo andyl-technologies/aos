@@ -6,8 +6,6 @@
 //! change scope, that is, with every population affecting. Both forms report
 //! the platforms whose release the contract defers.
 
-use std::io::Write as _;
-
 use anyhow::{Context as _, Result};
 use aos_cli_ui::output::Printer;
 use aos_nix::NixRunner;
@@ -32,16 +30,11 @@ pub(super) fn run(args: &ReleaseContractArgs, nix: &NixRunner, printer: &Printer
     let tier = registry_policy(&args.registry)?.tier();
     let bytes = canonical::to_vec(&contract)?;
     if let Some(path) = &args.output {
-        let parent = path
-            .parent()
-            .filter(|path| !path.as_os_str().is_empty())
-            .unwrap_or_else(|| std::path::Path::new("."));
-        let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
-        temporary.write_all(&bytes)?;
-        temporary.as_file_mut().sync_all()?;
-        temporary
-            .persist_noclobber(path)
-            .map_err(|error| error.error)?;
+        aos_fs::write_atomic(
+            path,
+            &bytes,
+            aos_fs::AtomicWriteOptions::new().overwrite(aos_fs::OverwritePolicy::FailIfExists),
+        )?;
     }
     let digest = contract.digest()?;
 

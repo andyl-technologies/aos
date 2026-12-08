@@ -56,7 +56,7 @@ use sha2::{Digest, Sha256};
 
 use crate::registry::repo;
 use crate::registry::transport::join_cache_url;
-use crate::registry::transport::{RegistryRead, RegistryTransport};
+use crate::registry::transport::RegistryTransport;
 
 /// Upper bound on objects fetched in a single sync, a backstop against a
 /// malicious or broken origin advertising an unbounded graph. Real registries
@@ -258,9 +258,9 @@ pub async fn fetch_with_optional_head(
             let reader = &reader;
             let budget = &budget;
             verified.invalidate();
-            stream::iter(missing.into_iter())
+            stream::iter(missing)
                 .map(|oid| async move {
-                    fetch_loose(reader, base_url, objects_dir, &oid, progress, &budget).await
+                    fetch_loose(reader, base_url, objects_dir, &oid, progress, budget).await
                 })
                 .buffer_unordered(MAX_CONCURRENCY)
                 .collect::<Vec<_>>()

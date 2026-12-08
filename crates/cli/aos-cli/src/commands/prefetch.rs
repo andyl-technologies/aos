@@ -31,9 +31,7 @@ use aos_transfer::{
     TransferObserver,
 };
 
-// -----------------------------------------------------------------------
-// Nix-evaluated source metadata
-// -----------------------------------------------------------------------
+// Nix-evaluated source metadata.
 
 /// A package's `fetchurl` source as evaluated from Nix: mirror URLs plus
 /// the currently declared output hash.
@@ -65,9 +63,7 @@ fn discover_sources(nix: &NixRunner) -> Result<BTreeMap<String, Option<SourceInf
     Ok(map)
 }
 
-// -----------------------------------------------------------------------
-// async fetcher with mirror fallover
-// -----------------------------------------------------------------------
+// Async fetcher with mirror failover.
 
 /// A successful fetch: the computed SRI hash, the byte count, the wall
 /// time, and which mirror ultimately served the file.
@@ -168,9 +164,7 @@ impl TransferObserver for PrefetchProgress {
     }
 }
 
-// -----------------------------------------------------------------------
-// update: write hashes back into individual package .nix files
-// -----------------------------------------------------------------------
+// Write computed hashes back into individual package `.nix` files.
 
 /// Find the .nix file for a package by globbing `pkgs/**/<name>.nix` and
 /// replace the `hash = "..."` value in-place.  When `old_hash` is provided,
@@ -193,32 +187,26 @@ fn update_package_hash(
         return Ok(false);
     }
 
+    // When the old hash is known, match it specifically to avoid updating
+    // the wrong field in files with multiple hashes (e.g. per-arch).
+    let re = if let Some(old) = old_hash {
+        let old_pattern = format!(r#"hash\s*=\s*"{}""#, regex::escape(old));
+        Regex::new(&old_pattern)
+            .with_context(|| format!("compiling hash regex for '{name}'"))?
+    } else {
+        Regex::new(r#"hash\s*=\s*"[^"]*""#).context("compiling default hash update regex")?
+    };
+    let replacement = format!(r#"hash = "{new_hash}""#);
+
     let mut updated_any = false;
     for path in &matches {
         let content =
             std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
 
-        // When the old hash is known, match it specifically to avoid updating
-        // the wrong field in files with multiple hashes (e.g. per-arch).
-        let new_content = if let Some(old) = old_hash {
-            let old_pattern = format!(r#"hash\s*=\s*"{}""#, regex::escape(old));
-            let re = Regex::new(&old_pattern)
-                .with_context(|| format!("compiling hash regex for '{name}'"))?;
-            if re.is_match(&content) {
-                let replacement = format!(r#"hash = "{new_hash}""#);
-                re.replace(&content, replacement.as_str()).to_string()
-            } else {
-                continue;
-            }
+        let new_content = if re.is_match(&content) {
+            re.replace(&content, replacement.as_str()).to_string()
         } else {
-            let re = Regex::new(r#"hash\s*=\s*"[^"]*""#)
-                .context("compiling default hash update regex")?;
-            if re.is_match(&content) {
-                let replacement = format!(r#"hash = "{new_hash}""#);
-                re.replace(&content, replacement.as_str()).to_string()
-            } else {
-                continue;
-            }
+            continue;
         };
 
         if new_content != content {
@@ -231,9 +219,7 @@ fn update_package_hash(
     Ok(updated_any)
 }
 
-// -----------------------------------------------------------------------
-// command entry point
-// -----------------------------------------------------------------------
+// Command entry point.
 
 /// Validates `aos prefetch` user arguments before repository discovery or Nix evaluation.
 ///
@@ -274,6 +260,7 @@ pub(crate) fn validate_args(packages: &[String], all: bool, jobs: usize) -> Resu
 /// the package set fails, if none of the requested packages have `fetchurl`
 /// sources, or if any source fails to download from all of its mirrors (the
 /// remaining sources are still fetched and reported first).
+#[allow(clippy::too_many_arguments)]
 pub async fn run(
     nix: &NixRunner,
     printer: &Printer,
@@ -366,7 +353,7 @@ pub async fn run(
 
     let wall_elapsed = wall_start.elapsed();
 
-    // ---- results --------------------------------------------------------
+    // Report results and accumulate verified hashes.
 
     let mut hashes: BTreeMap<String, String> = BTreeMap::new();
     let mut failures: Vec<String> = Vec::new();
@@ -397,7 +384,6 @@ pub async fn run(
         }
     }
 
-    // ---- update individual package .nix files ----------------------------
     // Apply file updates before emitting JSON so `--json --update` writes
     // computed hashes rather than returning early.
 

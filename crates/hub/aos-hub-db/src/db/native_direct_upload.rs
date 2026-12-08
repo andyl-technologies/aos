@@ -509,17 +509,15 @@ impl Database {
         )
         .expecting(1)];
 
-        if let Some(ticket_id) = cache_ticket_id {
-            if let Some(ticket) = self.cache_write_ticket(ticket_id).await? {
-                if matches!(ticket.state.as_str(), "observing" | "active" | "completing") {
+        if let Some(ticket_id) = cache_ticket_id
+            && let Some(ticket) = self.cache_write_ticket(ticket_id).await?
+                && matches!(ticket.state.as_str(), "observing" | "active" | "completing") {
                     statements.extend(Self::reap_cache_write_ticket_statements(
                         ticket_id,
                         ticket.resource_version,
                         now,
                     ));
                 }
-            }
-        }
 
         if let Some(upload_id) = &record.oci_upload_id {
             let active_oci = self

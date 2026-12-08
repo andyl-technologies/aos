@@ -166,10 +166,14 @@ pub async fn apm_main() {
         false,
     ));
     let printer = printer(cli.verbose, cli.quiet, cli.json, cli.progress, cli.color);
-    exit_with_result(
-        aos_image_rollout::run_package_command(command, cli.dry_run, cli.yes, &printer).await,
-        &printer,
-    );
+    let result = if let Some(result) =
+        aos_package_docs_lsp::try_run_package_command(command, &printer).await
+    {
+        result
+    } else {
+        aos_image_rollout::run_package_command(command, cli.dry_run, cli.yes, &printer).await
+    };
+    exit_with_result(result, &printer);
 }
 
 /// Parses and runs the private on-host package lifecycle helper.
@@ -198,10 +202,14 @@ pub async fn package_runtime_main() {
         false,
     ));
     let printer = printer(cli.verbose, cli.quiet, cli.json, cli.progress, cli.color);
-    exit_with_result(
-        aos_image_rollout::run_package_command(command, cli.dry_run, cli.yes, &printer).await,
-        &printer,
-    );
+    let result = if let Some(result) =
+        aos_package_docs_lsp::try_run_package_command(command, &printer).await
+    {
+        result
+    } else {
+        aos_image_rollout::run_package_command(command, cli.dry_run, cli.yes, &printer).await
+    };
+    exit_with_result(result, &printer);
 }
 
 /// Runs authenticated host metadata adoption or initrd receipt handoff.
@@ -418,18 +426,13 @@ async fn run(cli: &Cli, printer: &Printer) -> Result<()> {
     }
 
     if let Commands::LanguageServer { system, documents } = &cli.command {
-        return aos_package_manager::run(
-            &aos_package_manager::PackageCommand::Docs {
-                command: aos_package_manager::DocumentationCommand::Lsp {
-                    system: *system,
-                    documents: documents.clone(),
-                },
+        let package_command = aos_package_manager::PackageCommand::Docs {
+            command: aos_package_manager::DocumentationCommand::Lsp {
+                system: *system,
+                documents: documents.clone(),
             },
-            false,
-            false,
-            printer,
-        )
-        .await;
+        };
+        return aos_package_docs_lsp::run_package_command(&package_command, printer).await;
     }
 
     if let Some(mut command) = cli
@@ -445,13 +448,8 @@ async fn run(cli: &Cli, printer: &Printer) -> Result<()> {
         {
             *token = commands::auth::resolve_hub_token(token.as_deref());
         }
-        return aos_package_manager::run(
-            &aos_package_manager::PackageCommand::Docs { command },
-            false,
-            false,
-            printer,
-        )
-        .await;
+        let package_command = aos_package_manager::PackageCommand::Docs { command };
+        return aos_package_docs_lsp::run_package_command(&package_command, printer).await;
     }
 
     if let Commands::Doc { command } = &cli.command
@@ -740,10 +738,11 @@ mod tests {
         assert!(current.command.is_runtime_internal());
         assert!(matches!(
             result.command,
-            ApmCommand::Package(aos_package_manager::PackageCommand::DeploymentResult {
-                generation: 7,
-                ..
-            })
+            ApmCommand::Package(ref command)
+                if matches!(
+                    command.as_ref(),
+                    aos_package_manager::PackageCommand::DeploymentResult { generation: 7, .. }
+                )
         ));
         assert!(
             ApmCli::try_parse_from([

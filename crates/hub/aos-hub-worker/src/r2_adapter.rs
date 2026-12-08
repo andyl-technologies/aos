@@ -99,16 +99,29 @@ where
     }
 
     /// Atomically writes one object.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the underlying R2 bucket write fails.
     pub async fn put(&self, key: &str, bytes: &[u8]) -> Result<()> {
         self.adapter.put(key, bytes).await
     }
 
     /// Idempotently deletes one object.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the underlying R2 bucket delete fails.
     pub async fn delete(&self, key: &str) -> Result<()> {
         self.adapter.delete(key).await
     }
 
     /// Reads and validates object identity metadata without requesting its body.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the R2 head call fails or returns an invalid upload
+    /// version or weak/malformed ETag.
     pub async fn head(&self, key: &str) -> Result<Option<R2HeadObject>> {
         let Some(object) = self.adapter.head(key).await? else {
             return Ok(None);
@@ -173,6 +186,12 @@ where
     }
 
     /// Lists and validates one raw R2 page.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `limit == 0`, `cursor` exceeds the cursor byte
+    /// bound, the underlying R2 listing fails, or the returned page violates
+    /// size, key, version, ETag, or forward-progress invariants.
     pub async fn list(
         &self,
         prefix: &str,
@@ -205,6 +224,12 @@ where
     }
 
     /// Reads a small body only after its metadata passes the semantic cap.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the metadata lookup or body read fails, the object
+    /// exceeds `maximum` or `usize::MAX`, or the object disappears or changes
+    /// length between `head` and `read`.
     pub async fn read_bounded(&self, key: &str, maximum: usize) -> Result<Option<Vec<u8>>> {
         let Some(object) = self.head(key).await? else {
             return Ok(None);
@@ -225,11 +250,20 @@ where
     }
 
     /// Creates one multipart upload.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the underlying R2 multipart creation fails.
     pub async fn create_multipart(&self, key: &str) -> Result<String> {
         self.adapter.create_multipart(key).await
     }
 
     /// Resumes an upload by exact key/id and writes one valid part.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `upload_id` is empty, `part_number == 0`, `bytes` is
+    /// empty, the underlying part upload fails, or R2 returns an empty ETag.
     pub async fn upload_part(
         &self,
         key: &str,
@@ -251,6 +285,12 @@ where
     }
 
     /// Sorts and validates a complete part manifest before calling R2.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `upload_id` is empty, `parts` is empty or exceeds
+    /// [`MAX_R2_MULTIPART_PARTS`], any part has number `0`, an empty ETag, or a
+    /// duplicate part number, or completing the upload in R2 fails.
     pub async fn complete_multipart(
         &self,
         key: &str,
@@ -277,6 +317,10 @@ where
     }
 
     /// Maps any indistinguishable abort error to conservative ambiguity.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `upload_id` is empty.
     pub async fn abort_multipart(
         &self,
         key: &str,

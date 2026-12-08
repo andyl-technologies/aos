@@ -1,11 +1,8 @@
 ##! nlohmann-json — JSON for Modern C++ (header-only)
 {
   lib,
-  mkDerivation,
+  mkCmakePackage,
   mkGithubUpstream,
-  gnumake,
-  cmake,
-  ninja,
 }: let
   upstream = mkGithubUpstream {
     unitId = "nlohmann-json-3";
@@ -44,7 +41,7 @@
   };
   inherit (upstream) version;
 in
-  mkDerivation {
+  mkCmakePackage {
     platformSupport = lib.packagePlatform.presets.linuxAndDarwinPublic;
     pname = "nlohmann-json";
     smokeTest = lib.qualification.cCompileProbe {
@@ -73,50 +70,19 @@ in
     src = upstream.components.main.sources.source;
     update = upstream.update;
 
-    buildDeps = [
-      gnumake
-      cmake
-      ninja
-    ];
     runtimeDeps = [];
     propagatedDeps = [];
 
-    phases = [
-      {
-        name = "unpack";
-        script = ''
-          tar xf $src
-          cd json-${version}
-        '';
-      }
-      {
-        name = "configure";
-        script = ''
-          cmake -S . -B build -G Ninja \
-            $cmakeFlags \
-            -DCMAKE_BUILD_TYPE=Release \
-            -DCMAKE_INSTALL_PREFIX=$out \
-            -DCMAKE_INSTALL_LIBDIR=lib \
-            -DJSON_BuildTests=OFF \
-            -DJSON_MultipleHeaders=ON
-        '';
-      }
-      {
-        name = "build";
-        script = ''
-          ninja -C build -j$NIX_BUILD_CORES
-        '';
-      }
-      {
-        name = "install";
-        script = ''
-          ninja -C build install
-          # pkgconfig file installed to share/pkgconfig — symlink to lib/pkgconfig
-          mkdir -p $out/lib/pkgconfig
-          ln -sf ../../share/pkgconfig/nlohmann_json.pc $out/lib/pkgconfig/nlohmann_json.pc
-        '';
-      }
+    cmakeGenerator = "Ninja";
+    cmakeFlags = [
+      "-DJSON_BuildTests=OFF"
+      "-DJSON_MultipleHeaders=ON"
     ];
+    postInstall = ''
+      # pkgconfig file installed to share/pkgconfig — symlink to lib/pkgconfig
+      mkdir -p "$out/lib/pkgconfig"
+      ln -sf ../../share/pkgconfig/nlohmann_json.pc "$out/lib/pkgconfig/nlohmann_json.pc"
+    '';
 
     checks = {
       testing,

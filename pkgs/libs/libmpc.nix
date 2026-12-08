@@ -1,16 +1,15 @@
 ##! libmpc — GNU library for multiprecision complex arithmetic
 {
   lib,
-  mkDerivation,
+  mkAutotoolsPackage,
   fetchurl,
-  gnumake,
   gmp,
   mpfr,
   stdenv,
 }: let
   version = "1.3.1";
 in
-  mkDerivation {
+  mkAutotoolsPackage {
     platformSupport = lib.packagePlatform.presets.linuxAndDarwinPublic;
     pname = "libmpc";
     smokeTest = lib.qualification.pythonScriptProbe {
@@ -41,7 +40,6 @@ in
       hash = "sha256-q2QkkvXPiCt0qgy3MM1BCoHtzb7IlRg86TDnBsHHWbg=";
     };
 
-    buildDeps = [gnumake];
     runtimeDeps = [
       gmp
       mpfr
@@ -51,50 +49,18 @@ in
       mpfr
     ];
 
-    phases = [
-      {
-        name = "unpack";
-        script = ''
-          tar xf $src
-          cd mpc-${version}
-        '';
-      }
-      {
-        name = "configure";
-        script = ''
-          ${
-            if stdenv.hostPlatform.isDarwin
-            then ''
-              # Mach-O debug symbols retain compilation and object paths even
-              # after stripping. Remap the sandbox prefix at compile time so
-              # cached libraries contain no ephemeral /build references.
-              export CFLAGS="''${CFLAGS:-} -ffile-prefix-map=$PWD=. -fdebug-prefix-map=$PWD=. -fdebug-compilation-dir=."
-            ''
-            else ""
-          }
+    preConfigure = lib.optionalString stdenv.hostPlatform.isDarwin ''
+      # Mach-O debug symbols retain compilation and object paths even
+      # after stripping. Remap the sandbox prefix at compile time so
+      # cached libraries contain no ephemeral /build references.
+      export CFLAGS="''${CFLAGS:-} -ffile-prefix-map=$PWD=. -fdebug-prefix-map=$PWD=. -fdebug-compilation-dir=."
+    '';
 
-          ./configure \
-            $configureFlags \
-            --prefix=$out \
-            --with-gmp=${gmp} \
-            --with-mpfr=${mpfr} \
-            --enable-shared \
-            --disable-static \
-            --with-pic
-        '';
-      }
-      {
-        name = "build";
-        script = ''
-          make -j$NIX_BUILD_CORES
-        '';
-      }
-      {
-        name = "install";
-        script = ''
-          make install
-        '';
-      }
+    configureFlags = [
+      "--with-gmp=${gmp}"
+      "--with-mpfr=${mpfr}"
+      "--enable-shared"
+      "--with-pic"
     ];
 
     meta = {

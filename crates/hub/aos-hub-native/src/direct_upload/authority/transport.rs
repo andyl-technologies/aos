@@ -260,6 +260,7 @@ impl NativeDirectUploadAuthority {
 
 // Kept separate so real HTTP tests select observation without mutating process
 // environment. The authority still owns its existing lookup slot across awaits.
+#[allow(clippy::too_many_arguments)]
 async fn post_exchange(
     http: &reqwest::Client,
     origin: &str,

@@ -34,7 +34,7 @@ pub(super) fn put(root: &Path, relative: &str, source: &Path, expected: &str) ->
         .truncate(false)
         .write(true)
         .open(&lock_path)?;
-    let transfer_lock = crate::upload_resume::TransferLock::acquire(lock)
+    let transfer_lock = aos_fs::FileLock::try_lock_exclusive(lock)
         .context("another process is transferring this filesystem object")?;
     let partial_path = private.join(format!("{identity}.part"));
     let mut partial = std::fs::OpenOptions::new()

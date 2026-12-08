@@ -26,7 +26,7 @@ pub const MAX_RESULT_BYTES: usize = 256 * 1024;
 /// Maximum canonical documentation query output plus its fixed result envelope.
 /// All other operations retain [`MAX_RESULT_BYTES`]; NAR bytes stay at storage.
 pub const MAX_DOCUMENTATION_CONTENT_RESULT_BYTES: usize =
-    (aos_module_docs::MAX_DOCUMENT_BYTES + 2) / 3 * 4 + 1024;
+    aos_module_docs::MAX_DOCUMENT_BYTES.div_ceil(3) * 4 + 1024;
 /// Maximum full-object verification size in the streaming R2 executor.
 pub const MAX_VERIFY_SOURCE_BYTES: u64 = 16 * 1024 * 1024 * 1024;
 /// Maximum decoded Git object content returned by one storage-local inspection.
@@ -119,6 +119,7 @@ const MAX_PLAN_LIFETIME_SECONDS: i64 = 30;
 /// The exact storage operation admitted by one plan.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+#[allow(clippy::large_enum_variant)]
 pub enum StorageWorkOperation {
     /// Reads up to 32 fresh metadata paths under one exact source selection.
     InspectMirrorLiveMetadataBatch {
@@ -1425,10 +1426,9 @@ impl StorageWorkPlan {
                 use base64::Engine as _;
                 if !admitted_probe_path(path)
                     || content_base64.len() > 5_464
-                    || base64::engine::general_purpose::STANDARD
+                    || !base64::engine::general_purpose::STANDARD
                         .decode(content_base64)
                         .is_ok_and(|bytes| bytes.len() <= 4 * 1024)
-                        == false
                 {
                     return Err(StorageWorkError::InvalidPlan);
                 }

@@ -519,7 +519,6 @@ pub(super) async fn route(printer: &Printer, command: &HubRouteCmd) -> Result<()
                         spec: Some(replacement_spec),
                         expected_resource_version: if_version.clone().unwrap_or_default(),
                         idempotency_key: request.idempotency_key.clone(),
-                        ..Default::default()
                     },
                     &request.idempotency_key,
                 )
@@ -544,7 +543,6 @@ pub(super) async fn route(printer: &Printer, command: &HubRouteCmd) -> Result<()
                     route_id: route.clone(),
                     machine_path: path.clone().unwrap_or_default(),
                     access_class: access_class.clone(),
-                    ..Default::default()
                 },
             )
             .await
@@ -636,7 +634,6 @@ pub(super) async fn route(printer: &Printer, command: &HubRouteCmd) -> Result<()
                         route_id: route.clone(),
                         expected_resource_version: if_version.clone().unwrap_or_default(),
                         idempotency_key: request.idempotency_key.clone(),
-                        ..Default::default()
                     },
                     &request.idempotency_key,
                 )

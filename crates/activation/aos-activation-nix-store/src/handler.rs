@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result, bail, ensure};
 use aos_activation::activation::{Action, Invocation};
+use aos_activation::provider::validate_purpose_action;
 use aos_core::Sha256Digest;
 use aos_module_format::AbilityValue;
 use serde::{Deserialize, Serialize};
@@ -51,15 +52,8 @@ impl NixStoreProvider {
     /// registration stream, or requested store operation is invalid or cannot
     /// complete within its supplied deadline.
     pub fn handle(&self, purpose: &str, input: &[u8]) -> Result<Vec<u8>> {
-        ensure!(
-            matches!(purpose, "apply" | "remove" | "observe"),
-            "unknown native Nix store purpose"
-        );
         let invocation: Invocation = aos_core::json::from_slice(input, "Nix store invocation")?;
-        ensure!(
-            purpose == "observe" || (purpose == "apply") == (invocation.action == Action::Apply),
-            "action differs from argv"
-        );
+        validate_purpose_action(purpose, invocation.action)?;
         let ability = invocation
             .effect
             .identity

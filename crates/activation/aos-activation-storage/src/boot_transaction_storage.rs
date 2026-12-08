@@ -9,6 +9,7 @@ use std::path::{Component, Path};
 
 use anyhow::{Context as _, Result, bail, ensure};
 use aos_activation::activation::{Action, Invocation};
+use aos_activation::provider::validate_purpose_action;
 use aos_core::limits::JsonLimits;
 use serde::Deserialize;
 use serde_json::json;
@@ -33,18 +34,13 @@ struct Desired {
 /// missing storage, or a symbolic link substituted for the journal directory.
 pub fn handle(operation: &str, bytes: &[u8]) -> Result<Vec<u8>> {
     let invocation: Invocation = LIMITS.decode(bytes, "boot storage invocation")?;
+    validate_purpose_action(operation, invocation.action)?;
     let desired: Desired =
         serde_json::from_value(invocation.input).context("decoding boot storage input")?;
     validate_path(&desired.path)?;
 
     let output = match operation {
-        "remove" => {
-            ensure!(
-                invocation.action == Action::Remove,
-                "remove action differs from invocation"
-            );
-            json!({})
-        }
+        "remove" => json!({}),
         "apply" | "observe" => {
             let metadata = fs::symlink_metadata(&desired.path);
             let ready = match metadata {
@@ -61,10 +57,6 @@ pub fn handle(operation: &str, bytes: &[u8]) -> Result<Vec<u8>> {
                     json!({"status": "indeterminate"})
                 }
             } else {
-                ensure!(
-                    invocation.action == Action::Apply,
-                    "apply action differs from invocation"
-                );
                 ensure!(
                     ready,
                     "boot transaction storage has not been mounted by the bootstrap sequence"

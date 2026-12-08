@@ -345,17 +345,15 @@ impl Database {
 
         match candidate.target_kind.as_str() {
             "cache_object" => {
-                if let Some(ticket_id) = &candidate.cache_ticket_id {
-                    if let Some(ticket) = self.cache_write_ticket(ticket_id).await? {
-                        if matches!(ticket.state.as_str(), "observing" | "active" | "completing") {
+                if let Some(ticket_id) = &candidate.cache_ticket_id
+                    && let Some(ticket) = self.cache_write_ticket(ticket_id).await?
+                        && matches!(ticket.state.as_str(), "observing" | "active" | "completing") {
                             statements.extend(Self::reap_cache_write_ticket_statements(
                                 ticket_id,
                                 ticket.resource_version,
                                 now,
                             ));
                         }
-                    }
-                }
             }
             "oci_blob" => {
                 if let Some(upload_id) = &candidate.oci_upload_id {

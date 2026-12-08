@@ -210,17 +210,31 @@ pub(super) async fn register_narinfos(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
+/// Parameters for uploading a Hub-admitted static file.
+pub(super) struct AdmittedStaticFile<'a> {
+    pub(super) relative_path: &'a str,
+    pub(super) admitted_url: &'a str,
+    pub(super) source: &'a Path,
+    pub(super) content_type: Option<&'a str>,
+    pub(super) cache_control: Option<&'a str>,
+    pub(super) content_disposition: Option<&'a str>,
+    pub(super) sha256: Option<&'a str>,
+}
+
 pub(super) async fn put_admitted_static_file(
     transport: &HttpTransport,
-    relative_path: &str,
-    admitted_url: &str,
-    source: &Path,
-    content_type: Option<&str>,
-    cache_control: Option<&str>,
-    content_disposition: Option<&str>,
-    sha256: Option<&str>,
+    upload: &AdmittedStaticFile<'_>,
 ) -> Result<()> {
+    let AdmittedStaticFile {
+        relative_path,
+        admitted_url,
+        source,
+        content_type,
+        cache_control,
+        content_disposition,
+        sha256,
+    } = *upload;
+
     let mut req = TransferRequest::put_file(admitted_url, source.to_path_buf());
     add_static_metadata_headers(
         &mut req,

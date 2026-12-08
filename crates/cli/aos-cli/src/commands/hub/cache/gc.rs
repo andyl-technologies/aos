@@ -30,7 +30,7 @@ async fn cache_gc_policy(printer: &Printer, command: &HubCacheGcPolicyCmd) -> Re
             )
             .await
         }
-        HubCacheGcPolicyCmd::Set { command } => match command {
+        HubCacheGcPolicyCmd::Set { command } => match command.as_ref() {
             HubCacheGcPolicySetCmd::Plan(crate::cli::HubCacheGcPolicySetPlanArgs {
                 request,
                 cache,

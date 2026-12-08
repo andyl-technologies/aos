@@ -300,7 +300,7 @@ in
     meta = {
       description = "Darling core macOS compatibility runtime for x86_64 Linux";
       homepage = "https://www.darlinghq.org/";
-      platforms = ["x86_64-linux"];
+      platforms = lib.packagePlatform.presets.linuxX86Systems;
       license = [
         "GPL-3.0-or-later"
         "GPL-2.0-or-later WITH GCC-exception-2.0"

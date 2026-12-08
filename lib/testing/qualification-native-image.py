@@ -8,11 +8,17 @@ and durable deployment completion on the guest.
 
 from __future__ import annotations
 
-import hashlib
 import json
 import pathlib
 import re
+import sys
 from typing import Any
+
+_SUPPORT_ROOT = pathlib.Path(__file__).resolve().parent
+if (_SUPPORT_ROOT / "aos_qualification").is_dir() and str(_SUPPORT_ROOT) not in sys.path:
+    sys.path.insert(0, str(_SUPPORT_ROOT))
+
+from aos_qualification.common import sha256_bytes
 
 
 BUNDLE_FILES = {
@@ -40,8 +46,7 @@ def store_root(path: Any) -> str:
 
 def check_file(contents: bytes, fact: dict[str, Any]) -> None:
     """Requires the exact captured file length and SHA256 identity."""
-    actual = "sha256:" + hashlib.sha256(contents).hexdigest()
-    if len(contents) != fact["size_bytes"] or actual != fact["sha256"]:
+    if len(contents) != fact["size_bytes"] or sha256_bytes(contents) != fact["sha256"]:
         raise RuntimeError("native deployment bytes differ from the captured assembly")
 
 
@@ -76,9 +81,7 @@ def validate_documents(stage: str, documents: dict[str, bytes], platform: str) -
     if (not isinstance(admission, dict) or set(admission) != {"schema", "roots"}
             or admission["schema"] != "aos.package.admission"):
         raise RuntimeError("image bundle has an unsupported admission catalog")
-    if documents["admission-sha256"].rstrip(b"\n") != (
-        "sha256:" + hashlib.sha256(documents["admission.json"]).hexdigest()
-    ).encode():
+    if documents["admission-sha256"].rstrip(b"\n") != sha256_bytes(documents["admission.json"]).encode():
         raise RuntimeError("image admission digest differs from its exact catalog")
     roots = {}
     for root in admission["roots"]:

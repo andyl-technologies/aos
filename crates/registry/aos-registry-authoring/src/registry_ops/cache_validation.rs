@@ -590,6 +590,43 @@ fn remove_missing_cache_entries_from_package(
     Ok(removed)
 }
 
+/// Maximum `.narinfo` response size accepted from a remote cache probe.
+///
+/// Matches the repository-wide 1 MiB narinfo cap so a misbehaving or hostile
+/// mirror cannot exhaust memory during `apr validate`.
+const MAX_NARINFO_BYTES: usize = 1024 * 1024;
+
+/// Reads a UTF-8 HTTP response body up to `max_bytes` without buffering an
+/// unbounded stream in memory.
+async fn read_bounded_utf8_body(
+    mut response: reqwest::Response,
+    max_bytes: usize,
+) -> Result<String> {
+    if response
+        .content_length()
+        .is_some_and(|content_length| content_length > max_bytes as u64)
+    {
+        bail!("response exceeds the {max_bytes}-byte limit");
+    }
+
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response.chunk().await.context("reading response chunk")? {
+        let next_len = bytes
+            .len()
+            .checked_add(chunk.len())
+            .context("response size overflow")?;
+        if next_len > max_bytes {
+            bail!("response exceeds the {max_bytes}-byte limit");
+        }
+        bytes
+            .try_reserve(chunk.len())
+            .context("reserving narinfo response buffer")?;
+        bytes.extend_from_slice(&chunk);
+    }
+
+    String::from_utf8(bytes).context("response body is not valid UTF-8")
+}
+
 /// Probe each mirror for one entry: fetch the `.narinfo`, cross-check its
 /// store path and NAR hash against the registry metadata, then `HEAD` the
 /// NAR it references. The first cache that fully matches wins; every
@@ -608,19 +645,21 @@ async fn validate_cache_entry(
         );
 
         let narinfo = match client.get(&narinfo_url).send().await {
-            Ok(response) if response.status().is_success() => match response.text().await {
-                Ok(text) => match narinfo::parse(&text) {
-                    Ok(narinfo) => narinfo,
+            Ok(response) if response.status().is_success() => {
+                match read_bounded_utf8_body(response, MAX_NARINFO_BYTES).await {
+                    Ok(text) => match narinfo::parse(&text) {
+                        Ok(narinfo) => narinfo,
+                        Err(err) => {
+                            details.push(format!("{narinfo_url}: invalid narinfo: {err}"));
+                            continue;
+                        }
+                    },
                     Err(err) => {
-                        details.push(format!("{narinfo_url}: invalid narinfo: {err}"));
+                        details.push(format!("{narinfo_url}: failed reading narinfo body: {err}"));
                         continue;
                     }
-                },
-                Err(err) => {
-                    details.push(format!("{narinfo_url}: failed reading narinfo body: {err}"));
-                    continue;
                 }
-            },
+            }
             Ok(response) => {
                 details.push(format!("{narinfo_url}: HTTP {}", response.status()));
                 continue;
@@ -682,3 +721,70 @@ async fn validate_cache_entry(
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod bounded_body_tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    async fn serve_once(body: Vec<u8>, chunked: bool) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback");
+        let addr = listener.local_addr().expect("local addr");
+
+        tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.expect("accept");
+            let mut req = [0_u8; 4096];
+            let _ = stream.read(&mut req).await;
+
+            if chunked {
+                let header =
+                    "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+                let _ = stream.write_all(header.as_bytes()).await;
+                let chunk_hdr = format!("{:x}\r\n", body.len());
+                let _ = stream.write_all(chunk_hdr.as_bytes()).await;
+                let _ = stream.write_all(&body).await;
+                let _ = stream.write_all(b"\r\n0\r\n\r\n").await;
+            } else {
+                let header = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(header.as_bytes()).await;
+                let _ = stream.write_all(&body).await;
+            }
+            let _ = stream.shutdown().await;
+        });
+
+        format!("http://{addr}/test.narinfo")
+    }
+
+    #[tokio::test]
+    async fn read_bounded_utf8_body_enforces_limit_for_sized_and_chunked_responses() {
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .expect("build client");
+
+        let exact_url = serve_once(b"hello".to_vec(), false).await;
+        let resp = client.get(&exact_url).send().await.expect("get exact");
+        assert_eq!(
+            read_bounded_utf8_body(resp, 5).await.expect("within limit"),
+            "hello"
+        );
+
+        let sized_over = serve_once(b"hello!".to_vec(), false).await;
+        let resp = client.get(&sized_over).send().await.expect("get sized over");
+        assert!(read_bounded_utf8_body(resp, 5).await.is_err());
+
+        let chunked_over = serve_once(b"hello!".to_vec(), true).await;
+        let resp = client
+            .get(&chunked_over)
+            .send()
+            .await
+            .expect("get chunked over");
+        assert!(read_bounded_utf8_body(resp, 5).await.is_err());
+    }
+}

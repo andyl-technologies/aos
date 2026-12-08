@@ -551,6 +551,7 @@ in {
       FIXTURE_TOOL_PROJECT = ${builtins.toJSON (toString fixtureToolPublication.project)}
       FIXTURE_TOOL = ${builtins.toJSON (toString fixtureTool)}
       FIXTURES_SETUP_PREAMBLE = ${builtins.toJSON fixtures.setupPreamble}
+      HUB_OCI_LIB = ${builtins.toJSON "${./_hub_oci}"}
     ''
     + builtins.readFile ./_hub-oci.py;
 }

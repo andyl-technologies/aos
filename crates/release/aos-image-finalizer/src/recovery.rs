@@ -70,6 +70,30 @@ struct RecoverySlot {
     uki_sha256: String,
 }
 
+/// Inputs required to sign a recovery-slot manifest and inject it into both recovery initrds.
+pub struct RecoveryFinalizeSpec<'a> {
+    /// Unsigned image assembly contract being finalized.
+    pub assembly: &'a UnsignedImageAssemblyV1,
+    /// Signed normal slot-A UKI whose digest is bound into the manifest.
+    pub normal_uki_a: &'a Path,
+    /// Signed normal slot-B UKI whose digest is bound into the manifest.
+    pub normal_uki_b: &'a Path,
+    /// Hex-encoded dm-verity root hash for the finalized root filesystem.
+    pub root_hash: &'a str,
+    /// Prepared slot-A recovery initrd archive before manifest injection.
+    pub recovery_initrd_a: &'a Path,
+    /// Prepared slot-B recovery initrd archive before manifest injection.
+    pub recovery_initrd_b: &'a Path,
+    /// Secure Boot db certificate matching the detached-signing key.
+    pub secure_boot_certificate: &'a Path,
+    /// Scratch/output working directory for recovery staging.
+    pub work: &'a Path,
+    /// External signing provider for the detached manifest signature.
+    pub signer: &'a dyn ImageSigner,
+    /// Policy authorizer gating signing requests.
+    pub authorizer: &'a dyn ImageRequestAuthorizer,
+}
+
 /// Signs the exact normal-slot identities and injects them into both recoveries.
 ///
 /// # Errors
@@ -77,20 +101,22 @@ struct RecoverySlot {
 /// Returns an error for tool drift, unauthorized signing, invalid detached
 /// signature, recovery archive reconstruction failure, or an initrd budget
 /// violation.
-#[allow(clippy::too_many_arguments)]
 pub async fn finalize_recovery(
-    assembly: &UnsignedImageAssemblyV1,
-    normal_uki_a: &Path,
-    normal_uki_b: &Path,
-    root_hash: &str,
-    recovery_initrd_a: &Path,
-    recovery_initrd_b: &Path,
-    secure_boot_certificate: &Path,
-    work: &Path,
-    signer: &dyn ImageSigner,
-    authorizer: &dyn ImageRequestAuthorizer,
+    spec: &RecoveryFinalizeSpec<'_>,
     mut resolve_owner_nar_hash: impl FnMut(&str) -> Result<String>,
 ) -> Result<FinalizedRecoveryV1> {
+    let RecoveryFinalizeSpec {
+        assembly,
+        normal_uki_a,
+        normal_uki_b,
+        root_hash,
+        recovery_initrd_a,
+        recovery_initrd_b,
+        secure_boot_certificate,
+        work,
+        signer,
+        authorizer,
+    } = *spec;
     aos_release_format::digest::Sha256Digest::parse(&format!("sha256:{root_hash}"))?;
     let zstd_spec = verified_tool(assembly, "zstd", &mut resolve_owner_nar_hash)?;
     let cpio_spec = verified_tool(assembly, "cpio", &mut resolve_owner_nar_hash)?;

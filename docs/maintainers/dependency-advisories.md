@@ -12,7 +12,7 @@ Native components are listed in
 literal AOS package version or to an exact `*-sys` package in a lockfile.
 Entries that carry security backports (such as `libssh2`) also declare each
 patch's identity, repository-relative path, and SHA-256 digest. Both
-`tools/advisory-gate.py` and `aos maintain advisory check` resolve every
+`aos-advisory-gate` and `aos maintain advisory check` resolve every
 declared patch file, compute its SHA-256 digest, cross-check recipe `backports`
 declarations when present, and fail closed if a patch file is missing or its
 digest does not match. A package or patch update therefore fails the gate until
@@ -21,7 +21,7 @@ the native identity, patch hashes, and snapshot are reviewed together.
 ## Hermetic gate vs. live wall-clock checks
 
 Because `checks.advisories` is a cached Nix derivation, it invokes
-`tools/advisory-gate.py --hermetic`. Hermetic validation verifies snapshot
+`aos-advisory-gate check --hermetic`. Hermetic validation verifies snapshot
 structure, RustSec `cargo-deny` output, native-inventory versions and patch
 SHA-256 digests, and deterministic exception bounds (every exception must expire
 on or after `generated_on` and no more than 90 days after `generated_on`)
@@ -29,7 +29,7 @@ without reading the host clock.
 
 Live wall-clock freshness (the 31-day snapshot window) and live exception
 expiry against the current UTC date are enforced by `aos maintain advisory
-check` (or `tools/advisory-gate.py --today YYYY-MM-DD`).
+check` (or `aos-advisory-gate check --today YYYY-MM-DD`).
 
 ## Maintainer advisory commands
 

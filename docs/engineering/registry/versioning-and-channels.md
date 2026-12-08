@@ -116,7 +116,7 @@ buckets stay untouched on `1.0.0`.
 and (user scope) `~/.config/apm` (`ProfileScope::config_layers` in
 `crates/registry/aos-registry-client/src/types.rs`). At most one tracking field
 may be set (`TrackingMode` in
-`crates/registry/aos-registry-format/src/consumer.rs`):
+`crates/registry/aos-registry-format/src/consumer/config.rs`):
 
 | Config field | `TrackingMode` | Behavior |
 |---|---|---|

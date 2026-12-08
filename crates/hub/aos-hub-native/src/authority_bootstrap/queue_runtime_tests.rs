@@ -141,10 +141,11 @@ async fn actual_signed_uploads_drain_verification_queues() {
         tokio::time::sleep(std::time::Duration::from_millis(25)).await;
     }
     let ready: serde_json::Value = serde_json::from_slice(&std::fs::read(ready).unwrap()).unwrap();
-    std::env::set_var(
+    // SAFETY: test-only environment mutation serialized by test setup.
+    unsafe { std::env::set_var(
         "SSL_CERT_FILE",
         repository.join("tests/fixtures/hub-hybrid-fleet-ca.crt"),
-    );
+    ); }
     let client = RemoteStorageWorkClient::new(
         ready["origin"].as_str().unwrap(),
         "qualification-deployment".into(),
@@ -174,7 +175,8 @@ async fn actual_signed_uploads_drain_verification_queues() {
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     };
     server.abort();
-    std::env::remove_var("SSL_CERT_FILE");
+    // SAFETY: test-only environment mutation serialized by test setup.
+    unsafe { std::env::remove_var("SSL_CERT_FILE"); }
     assert!(
         status.success(),
         "signed queue test failed; inspect private runtime log"

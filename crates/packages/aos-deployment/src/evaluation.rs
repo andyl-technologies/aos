@@ -474,10 +474,6 @@ impl Evaluation {
         )
     }
 
-    #[allow(
-        clippy::disallowed_methods,
-        reason = "evaluation uses one monotonic subprocess deadline"
-    )]
     fn run_output(
         &self,
         staging: &Path,
@@ -488,10 +484,6 @@ impl Evaluation {
         self.run_output_checked(staging, timeout_ms, cancellation, output, true)
     }
 
-    #[allow(
-        clippy::disallowed_methods,
-        reason = "evaluation uses one monotonic subprocess deadline"
-    )]
     fn run_output_checked(
         &self,
         staging: &Path,
@@ -544,10 +536,6 @@ impl EvaluationSession<'_> {
         self.evaluation.checked_state(value)
     }
 
-    #[allow(
-        clippy::disallowed_methods,
-        reason = "each evaluation query uses one monotonic subprocess deadline"
-    )]
     fn run_output_checked(
         &mut self,
         timeout_ms: u64,

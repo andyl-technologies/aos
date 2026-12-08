@@ -35,7 +35,7 @@ pub enum HubInstanceCmd {
     /// Manage instance-owned OCI root routes that serve registry namespaces
     OciRoute {
         #[command(subcommand)]
-        command: HubInstanceOciRouteCmd,
+        command: Box<HubInstanceOciRouteCmd>,
     },
 }
 

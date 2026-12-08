@@ -477,13 +477,12 @@ impl RpcService {
         {
             return Err(RpcError::invalid("release tags cannot be empty"));
         }
-        if let Some(recent) = selector.recent_releases.as_ref() {
-            if !(1..=100).contains(&recent.count) {
+        if let Some(recent) = selector.recent_releases.as_ref()
+            && !(1..=100).contains(&recent.count) {
                 return Err(RpcError::invalid(
                     "recent release count must be 1 through 100",
                 ));
             }
-        }
         Ok(())
     }
 
@@ -583,9 +582,7 @@ impl RpcService {
             cache_id: cache_id.to_string(),
             store_hash: root.store_hash.clone(),
             reason: root.reason.clone(),
-            created_by: include_actor
-                .then(|| root.created_by.clone())
-                .unwrap_or_default(),
+            created_by: if include_actor { root.created_by.clone() } else { Default::default() },
             created_at: root.created_at,
             deleted_at: root.deleted_at,
             current_lease,

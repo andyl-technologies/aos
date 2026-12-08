@@ -6,7 +6,7 @@
 //! manifest and config bytes remain storage-local.
 
 use aos_hub_db::oci_projection::manifest_original_digest;
-use aos_oci_types::{ManifestReference, MediaType, Sha256Digest};
+use aos_oci_types::{ManifestReference, Sha256Digest};
 use axum::body::{to_bytes, Body};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse as _, Response};
@@ -165,6 +165,8 @@ impl RpcService {
         .await
     }
 
+    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::result_large_err)]
     async fn reserve_hybrid_manifest_authorized(
         &self,
         registry: &RegistryRecord,
@@ -444,6 +446,7 @@ impl RpcService {
         })
     }
 
+    #[allow(clippy::result_large_err)]
     async fn load_hybrid_manifest_staging(
         &self,
         repository: &OciRepositoryRecord,
@@ -710,6 +713,7 @@ impl RpcService {
     }
 }
 
+#[allow(clippy::result_large_err)]
 fn private_manifest_upload(query: Option<&str>) -> Result<Option<String>, Response> {
     let values: Vec<(String, String)> = serde_urlencoded::from_str(query.unwrap_or_default())
         .map_err(|_| manifest_invalid("manifest query is invalid"))?;

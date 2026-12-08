@@ -21,6 +21,7 @@ pub(super) fn print_stage_record(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn stage_registry_release(
     dir: &Path,
     registry: &str,
@@ -403,36 +404,39 @@ pub(super) async fn publish_release_store_path(
     printer: &Printer,
 ) -> Result<()> {
     let (key, key_id) = publish_opts.publish_signing_args();
-    publish_to_registry_directory(
-        &publish_opts.config,
+    let store = StoreQueries::new();
+    let target = RegistryPublishTarget {
+        config: &publish_opts.config,
         dir,
-        &publish_opts.registry,
-        &publish_opts.store_path,
-        publish_opts.name.as_deref(),
-        publish_opts.version.as_deref(),
-        publish_opts.platform.as_deref(),
-        publish_opts.description.as_deref(),
-        publish_opts.homepage.as_deref(),
-        publish_opts.license.as_deref(),
-        publish_opts.maintainer.as_deref(),
-        publish_opts.sysroot,
-        publish_opts.previous.as_deref(),
-        publish_opts.source_drv.as_deref(),
-        &publish_opts.image_payload_paths,
-        &publish_opts.image_disk_paths,
-        &publish_opts.image_info_paths,
-        &publish_opts.image_formats,
-        &publish_opts.image_contract_schemas,
-        publish_opts.bless,
-        false,
-        true,
-        publish_opts.message.as_deref(),
+        name: &publish_opts.registry,
+        store: &store,
+        printer,
+    };
+    let request = PublishRequest {
+        store_path: &publish_opts.store_path,
+        name_override: publish_opts.name.as_deref(),
+        version_override: publish_opts.version.as_deref(),
+        platform_override: publish_opts.platform.as_deref(),
+        description: publish_opts.description.as_deref(),
+        homepage: publish_opts.homepage.as_deref(),
+        license: publish_opts.license.as_deref(),
+        maintainer: publish_opts.maintainer.as_deref(),
+        sysroot: publish_opts.sysroot,
+        previous: publish_opts.previous.as_deref(),
+        source_drv: publish_opts.source_drv.as_deref(),
+        image_payload_paths: &publish_opts.image_payload_paths,
+        image_disk_paths: &publish_opts.image_disk_paths,
+        image_info_paths: &publish_opts.image_info_paths,
+        image_formats: &publish_opts.image_formats,
+        image_contract_schemas: &publish_opts.image_contract_schemas,
+        bless: publish_opts.bless,
+        no_ca: false,
+        no_commit: true,
+        message: publish_opts.message.as_deref(),
         key,
         key_id,
-        None,
-        &StoreQueries::new(),
-        printer,
-    )
-    .await
+        registry: None,
+    };
+    publish_to_registry_directory(&target, &request, None).await
 }
 

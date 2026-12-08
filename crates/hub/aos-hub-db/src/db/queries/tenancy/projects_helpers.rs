@@ -3,6 +3,7 @@
 use super::*;
 
 impl Database {
+    #[allow(clippy::too_many_arguments)]
     pub(in crate::db) async fn create_project_with_plan(
         &self,
         org_id: i64,

@@ -688,3 +688,67 @@ pub(super) fn reject_insecure_bearer(hub: &str, token: Option<&str>) -> Result<(
     Ok(())
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validate_sha256_accepts_lowercase_hex_and_rejects_malformed() {
+        assert!(validate_sha256(&"a".repeat(64)).is_ok());
+        assert!(validate_sha256(&"0123456789abcdef".repeat(4)).is_ok());
+        assert!(validate_sha256(&"A".repeat(64)).is_err());
+        assert!(validate_sha256(&"a".repeat(63)).is_err());
+        assert!(validate_sha256(&"a".repeat(65)).is_err());
+        assert!(validate_sha256(&format!("{}g", "a".repeat(63))).is_err());
+    }
+
+    #[test]
+    fn validate_cache_url_enforces_https_or_loopback_and_rejects_query_or_creds() {
+        assert!(validate_cache_url("https://cache.example/aos").is_ok());
+        assert!(validate_cache_url("http://127.0.0.1:8080/cache").is_ok());
+        assert!(validate_cache_url("http://[::1]:8080/cache").is_ok());
+
+        assert!(validate_cache_url("http://cache.example/aos").is_err());
+        assert!(validate_cache_url("https://user:pass@cache.example/aos").is_err());
+        assert!(validate_cache_url("https://cache.example/aos?sig=1").is_err());
+        assert!(validate_cache_url("https://cache.example/aos#frag").is_err());
+        assert!(validate_cache_url("file:///tmp/cache").is_err());
+    }
+
+    #[test]
+    fn reject_insecure_bearer_blocks_plaintext_remote_tokens_only() {
+        assert!(reject_insecure_bearer("https://hub.example", Some("tok")).is_ok());
+        assert!(reject_insecure_bearer("http://127.0.0.1:8080", Some("tok")).is_ok());
+        assert!(reject_insecure_bearer("http://[::1]:8080", Some("tok")).is_ok());
+        assert!(reject_insecure_bearer("http://hub.example", None).is_ok());
+
+        assert!(reject_insecure_bearer("http://hub.example", Some("tok")).is_err());
+        assert!(reject_insecure_bearer("ftp://hub.example", None).is_err());
+        assert!(reject_insecure_bearer("not a url", Some("tok")).is_err());
+    }
+
+    #[test]
+    fn secure_image_sink_enforces_signed_size_ceiling_and_tracks_hash() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let output = dir.path().join("aos-server.qcow2");
+        let mut dest = SecureDestination::open(&output, true, None)?;
+        let sink = dest.take_sink(5)?;
+
+        sink.write(b"abc")?;
+        assert_eq!(sink.position()?, 3);
+        // Exceeding expected_size must fail before mutating the file.
+        assert!(sink.write(b"def").is_err());
+        assert_eq!(sink.position()?, 3);
+
+        sink.write(b"de")?;
+        sink.flush()?;
+        sink.sync_data()?;
+        dest.restore_sink(sink)?;
+
+        let expected_hash = format!("{:x}", Sha256::digest(b"abcde"));
+        assert_eq!(dest.current_len()?, 5);
+        assert_eq!(dest.final_sha256()?, expected_hash);
+        Ok(())
+    }
+}
+

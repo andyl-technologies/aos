@@ -482,8 +482,8 @@ pub(super) fn closure_contains_any_inner(
         }
         visited.insert(ref_hash.clone());
 
-        if let Some(ref_meta) = registries.resolve_hash_in(registry_name, ref_hash) {
-            if closure_contains_any_inner(
+        if let Some(ref_meta) = registries.resolve_hash_in(registry_name, ref_hash)
+            && closure_contains_any_inner(
                 ref_meta,
                 registry_name,
                 registries,
@@ -492,7 +492,6 @@ pub(super) fn closure_contains_any_inner(
             ) {
                 return true;
             }
-        }
     }
     false
 }

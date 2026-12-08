@@ -243,6 +243,7 @@ fn run_with_diagnostics(
     result
 }
 
+#[allow(clippy::too_many_arguments)]
 fn exchange_io(
     child: &mut Child,
     leader: &OwnedFd,

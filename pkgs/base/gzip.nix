@@ -108,6 +108,6 @@ in
       description = "GNU gzip compression utility";
       homepage = "https://www.gnu.org/software/gzip/";
       license = "GPL-3.0-or-later";
-      platforms = ["x86_64-linux" "aarch64-linux" "x86_64-darwin" "aarch64-darwin"];
+      platforms = lib.packagePlatform.presets.linuxAndDarwinSystems;
     };
   }

@@ -1125,13 +1125,12 @@ impl RpcService {
         {
             return Err(SurfaceWriteOutcome::BadPath("unsafe or non-machine path"));
         }
-        if let Some(path_sha256) = keymap::image_object_sha256(path) {
-            if expected_sha256 != Some(path_sha256) {
+        if let Some(path_sha256) = keymap::image_object_sha256(path)
+            && expected_sha256 != Some(path_sha256) {
                 return Err(SurfaceWriteOutcome::BadPath(
                     "immutable image multipart upload requires its path-bound SHA-256",
                 ));
             }
-        }
         if expected_sha256.is_some_and(|sha256| {
             sha256.len() != 64
                 || !sha256
@@ -1192,8 +1191,8 @@ impl RpcService {
             // authoritative recovery path for this size. Terminalize only the
             // exact pre-mutation ticket under the current topology; a racing
             // activation advances its version and makes this CAS a no-op.
-            if declared_size > self.effective_complete_upload_bytes().await as i64 {
-                if let Some(single) = self
+            if declared_size > self.effective_complete_upload_bytes().await as i64
+                && let Some(single) = self
                     .db
                     .reusable_cache_write_ticket(
                         cache.id,
@@ -1220,7 +1219,6 @@ impl RpcService {
                     )
                     .await;
                 }
-            }
 
             for state in ["completing", "active"] {
                 if let Some(ticket) = self
