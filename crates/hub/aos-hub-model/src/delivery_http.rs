@@ -2592,53 +2592,26 @@ fn parse_decimal(value: &[u8]) -> Result<u32, HttpDateError> {
 }
 
 fn days_in_month(year: i32, month: u8) -> u8 {
-    match month {
-        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
-        4 | 6 | 9 | 11 => 30,
-        2 if year % 4 == 0 && (year % 100 != 0 || year % 400 == 0) => 29,
-        2 => 28,
-        _ => 0,
-    }
+    aos_core::time::days_in_month(i64::from(year), u32::from(month)) as u8
 }
 
 fn days_from_civil(year: i32, month: u8, day: u8) -> i64 {
-    let year = i64::from(year) - i64::from(month <= 2);
-    let era = year.div_euclid(400);
-    let year_of_era = year - era * 400;
-    let month = i64::from(month);
-    let day_of_year = (153 * (month + if month > 2 { -3 } else { 9 }) + 2) / 5 + i64::from(day) - 1;
-    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
-    era * 146_097 + day_of_era - 719_468
+    aos_core::time::days_from_civil(i64::from(year), u32::from(month), u32::from(day))
 }
 
 fn split_timestamp(seconds: i64) -> (i32, u8, u8, u8, u8, u8, usize) {
     let days = seconds.div_euclid(86_400);
     let seconds_of_day = seconds.rem_euclid(86_400);
-    let (year, month, day) = civil_from_days(days);
+    let (year, month, day) = aos_core::time::civil_from_days(days);
     (
         year,
-        month,
-        day,
+        month as u8,
+        day as u8,
         (seconds_of_day / 3_600) as u8,
         (seconds_of_day % 3_600 / 60) as u8,
         (seconds_of_day % 60) as u8,
         (days + 4).rem_euclid(7) as usize,
     )
-}
-
-fn civil_from_days(days: i64) -> (i32, u8, u8) {
-    let days = days + 719_468;
-    let era = days.div_euclid(146_097);
-    let day_of_era = days - era * 146_097;
-    let year_of_era =
-        (day_of_era - day_of_era / 1_460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
-    let mut year = year_of_era + era * 400;
-    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
-    let month_prime = (5 * day_of_year + 2) / 153;
-    let day = day_of_year - (153 * month_prime + 2) / 5 + 1;
-    let month = month_prime + if month_prime < 10 { 3 } else { -9 };
-    year += i64::from(month <= 2);
-    (year as i32, month as u8, day as u8)
 }
 
 #[cfg(test)]

@@ -83,25 +83,8 @@ fn validate_pubkey_string(key: &str) -> Result<()> {
 }
 
 /// Escape a string for embedding inside a Nix double-quoted string literal.
-/// Covers the four sequences Nix interprets: `\\`, `\"`, `\${`, and `\n`.
-fn nix_string_quote(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() + 2);
-    out.push('"');
-    for c in s.chars() {
-        match c {
-            '\\' => out.push_str("\\\\"),
-            '"' => out.push_str("\\\""),
-            '\n' => out.push_str("\\n"),
-            // Forbid the `${...}` antiquote sequence by escaping the `$`
-            // whenever it precedes a `{`. Cheaper to escape every `$` —
-            // the result is still a valid string literal and identical
-            // when read back.
-            '$' => out.push_str("\\$"),
-            c => out.push(c),
-        }
-    }
-    out.push('"');
-    out
+fn nix_string_quote(s: &str) -> Result<String> {
+    aos_core::text::escape_nix_string(s).context("escaping Nix string literal")
 }
 
 /// `aos test [subcommand]` — run test layers.
@@ -283,7 +266,7 @@ fn build_eval_suites(
     printer: &Printer,
     jobs: usize,
 ) -> Result<Vec<(String, PathBuf)>> {
-    let root = nix_string_quote(&nix.root().to_string_lossy());
+    let root = nix_string_quote(&nix.root().to_string_lossy())?;
     let expression = format!("builtins.attrNames ((import {root} {{}}).checks.eval-suites)");
     let suites: Vec<String> =
         serde_json::from_value(nix.eval_expr_json_with_timeout(&expression, EVAL_SUITE_LIMIT)?)
@@ -428,9 +411,9 @@ fn run_fleet_interactive(
     let root = nix.root().to_string_lossy().to_string();
     let expr = format!(
         "((import {root_lit} {{}}).checks.fleet.{suite}.driverInteractive) {key_lit}",
-        root_lit = nix_string_quote(&root),
+        root_lit = nix_string_quote(&root)?,
         suite = suite,
-        key_lit = nix_string_quote(key),
+        key_lit = nix_string_quote(key)?,
     );
 
     printer.info(&format!("Building interactive driver for fleet/{suite}..."));

@@ -90,28 +90,13 @@ pub struct ClosureView {
 /// for repeat rows while still bounding work if a response lies about its size.
 pub const MAX_ROWS: usize = 50_000;
 
-/// Format a byte count as a short binary-unit label (`B`/`KiB`/`MiB`/`GiB`).
+/// Format a byte count as a short binary-unit label (`B`/`KiB`/`MiB`/`GiB`/`TiB`/`PiB`).
 ///
 /// Mirrors the hub's server-side `human_size` so the SPA and the no-JS page
 /// agree. Negative inputs are clamped to zero.
 #[must_use]
 pub fn human_size(bytes: i64) -> String {
-    let bytes = bytes.max(0) as u64;
-    const UNITS: [&str; 4] = ["B", "KiB", "MiB", "GiB"];
-    if bytes < 1024 {
-        return format!("{bytes} B");
-    }
-    let mut divisor: u128 = 1024;
-    let mut unit = 1;
-    let bytes128 = u128::from(bytes);
-    while unit + 1 < UNITS.len() && bytes128 >= divisor * 1024 {
-        divisor *= 1024;
-        unit += 1;
-    }
-    let scaled_tenths = (bytes128 * 10 + divisor / 2) / divisor;
-    let whole = scaled_tenths / 10;
-    let tenths = scaled_tenths % 10;
-    format!("{whole}.{tenths} {}", UNITS[unit])
+    aos_core::fmt::format_bytes_iec_signed(bytes)
 }
 
 /// Build the [`ClosureView`] for a closure rooted at `root_hash`.

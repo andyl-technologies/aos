@@ -7,7 +7,7 @@
 use super::{pb, RpcError};
 use aos_hub_db::storage_authority::*;
 
-const MAX_PORTABLE_INTEGER: i64 = 9_007_199_254_740_991;
+const MAX_PORTABLE_INTEGER: i64 = aos_core::json::MAX_EXACT_INTEGER as i64;
 
 /// Converts structural wire input without changing exact replay after expiry.
 ///

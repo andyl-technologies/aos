@@ -92,27 +92,11 @@ pub use conditional_read::presign_versioned_conditional_range;
 /// Format a Unix timestamp (seconds) as SigV4's ISO-8601 *basic* UTC
 /// `YYYYMMDDTHHMMSSZ`.
 ///
-/// Pure and `wasm`-clean (no `chrono`/`time`): converts days-since-epoch to a
-/// civil date with Howard Hinnant's algorithm. Negative timestamps (pre-1970)
-/// are clamped to the epoch — the signer only ever sees "now".
+/// Negative timestamps (pre-1970) are clamped to the epoch — the signer only
+/// ever sees "now".
 #[must_use]
 pub fn amz_date_from_unix(secs: i64) -> String {
-    let secs = secs.max(0);
-    let days = secs / 86_400;
-    let rem = secs % 86_400;
-    let (hour, min, sec) = (rem / 3600, (rem % 3600) / 60, rem % 60);
-    // days since 1970-01-01 -> civil (y, m, d). Shift epoch to 0000-03-01.
-    let z = days + 719_468;
-    let era = z / 146_097;
-    let doe = z - era * 146_097;
-    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
-    let y = yoe + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let y = if m <= 2 { y + 1 } else { y };
-    format!("{y:04}{m:02}{d:02}T{hour:02}{min:02}{sec:02}Z")
+    aos_core::time::format_amz_date_utc(secs)
 }
 
 /// HMAC-SHA256 of `data` under `key`.
@@ -135,19 +119,7 @@ fn sha256_hex(data: &[u8]) -> String {
 /// is `%XX` with uppercase hex. When `encode_slash` is false, `/` is left as-is
 /// (used for the canonical URI path); when true, `/` is encoded (query values).
 fn uri_encode(input: &str, encode_slash: bool) -> String {
-    let mut out = String::with_capacity(input.len());
-    for &byte in input.as_bytes() {
-        let keep = byte.is_ascii_alphanumeric()
-            || matches!(byte, b'-' | b'_' | b'.' | b'~')
-            || (byte == b'/' && !encode_slash);
-        if keep {
-            out.push(byte as char);
-        } else {
-            out.push('%');
-            out.push_str(&format!("{byte:02X}"));
-        }
-    }
-    out
+    aos_core::text::percent_encode_rfc3986(input, encode_slash)
 }
 
 /// Build a presigned `GET` URL valid for [`PresignParams::expires_secs`].

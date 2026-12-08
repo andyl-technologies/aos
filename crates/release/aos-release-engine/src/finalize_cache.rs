@@ -22,6 +22,7 @@ use aos_release_format::signing::{
 use base64::Engine as _;
 
 use crate::options::ReleaseFinalizeCacheArgs;
+use crate::read_canonical;
 
 use super::capture;
 use aos_release_coordinator::signer::ExternalSigner;
@@ -283,12 +284,6 @@ fn fresh_nonce(seen: &mut BTreeSet<String>) -> Result<String> {
         }
     }
     bail!("could not allocate a unique narinfo signer nonce")
-}
-
-fn read_canonical(path: &Path, label: &str) -> Result<Vec<u8>> {
-    let bytes = capture::control_file(path, label)?;
-    canonical::require_canonical(&bytes, label)?;
-    Ok(bytes)
 }
 
 #[cfg(test)]

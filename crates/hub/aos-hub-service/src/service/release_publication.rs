@@ -10,8 +10,6 @@
 //! and a distinct staging deployment advances its own channels from its
 //! committed staging receipt.
 
-use std::time::{Duration, UNIX_EPOCH};
-
 use aos_hub_api as pb;
 use aos_release_format::canonical;
 use aos_release_format::digest::Sha256Digest;
@@ -640,7 +638,7 @@ fn parse_digest(value: &str) -> Result<Sha256Digest, RpcError> {
 
 fn format_time(now: i64) -> Result<String, RpcError> {
     let seconds = u64::try_from(now).map_err(invalid)?;
-    Ok(humantime::format_rfc3339_seconds(UNIX_EPOCH + Duration::from_secs(seconds)).to_string())
+    Ok(aos_core::time::format_iso8601_utc(seconds))
 }
 
 fn receipt_message(receipt_digest: String, signed_receipt_json: String) -> pb::ReleaseReceipt {

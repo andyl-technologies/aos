@@ -460,8 +460,5 @@ pub use aos_hub_service::maintenance::purge_expired_orgs;
 
 /// Current Unix time in seconds.
 fn now_secs() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0)
+    aos_hub_model::clock::now_unix_secs()
 }

@@ -121,7 +121,7 @@ fn narinfo_store_hash(entry: &str) -> String {
 }
 
 /// Initial cursor preceding all exact JavaScript Unix timestamps.
-pub const CACHE_WRITE_RECOVERY_CURSOR_START: i64 = -9_007_199_254_740_991;
+pub const CACHE_WRITE_RECOVERY_CURSOR_START: i64 = -(aos_core::json::MAX_EXACT_INTEGER as i64);
 
 #[cfg(test)]
 mod tests {

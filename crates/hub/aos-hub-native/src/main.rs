@@ -221,10 +221,7 @@ async fn ensure_root(db: &Database, email: &str, plaintext: &str) -> Result<(Str
 }
 
 fn now_secs() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0)
+    aos_hub_model::clock::now_unix_secs()
 }
 
 /// Generates a unique per-instance `(collector_id, idempotency_prefix)` pair

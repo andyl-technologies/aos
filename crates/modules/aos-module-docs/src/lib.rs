@@ -122,16 +122,3 @@ fn search_row<const N: usize>(
         terms,
     }
 }
-
-fn escape_html_into(input: &str, output: &mut String) {
-    for character in input.chars() {
-        match character {
-            '&' => output.push_str("&amp;"),
-            '<' => output.push_str("&lt;"),
-            '>' => output.push_str("&gt;"),
-            '"' => output.push_str("&quot;"),
-            '\'' => output.push_str("&#39;"),
-            _ => output.push(character),
-        }
-    }
-}

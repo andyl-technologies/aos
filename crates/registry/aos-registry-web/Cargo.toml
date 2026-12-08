@@ -13,6 +13,7 @@ name = "aos-registry-spa"
 path = "src/main.rs"
 
 [dependencies]
+aos-core = { workspace = true }
 # In-browser verification reuses the *exact* reader the hub indexer and apm
 # run — the pure, wasm-clean surface core. No divergent parser.
 aos-registry-format = { workspace = true }

@@ -10,6 +10,7 @@ default = []
 test-fixtures = []
 
 [dependencies]
+aos-core.workspace = true
 aos-hub-api.workspace = true
 aos-module-docs.workspace = true
 ed25519-dalek.workspace = true

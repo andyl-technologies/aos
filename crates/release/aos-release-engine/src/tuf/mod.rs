@@ -77,7 +77,7 @@ pub(super) async fn run(
 
 fn load_tuf_context(args: &ReleaseTufArgs) -> Result<LoadedTufContext> {
     let now = parse_utc(&args.now, "TUF verification time")?;
-    let plan_bytes = read_canonical(&args.plan, "release plan")?;
+    let plan_bytes = crate::read_canonical(&args.plan, "release plan")?;
     let plan: ReleasePlan = canonical::from_slice(&plan_bytes, "release plan")?;
     plan.validate()?;
     let plan_digest = Sha256Digest::of_bytes(&plan_bytes);
@@ -109,7 +109,7 @@ fn load_tuf_context(args: &ReleaseTufArgs) -> Result<LoadedTufContext> {
         .map(|path| load_release_record(path, &plan, summary.manifest_digest))
         .transpose()?;
 
-    let root_bytes = read_canonical(&args.root, "TUF root")?;
+    let root_bytes = crate::read_canonical(&args.root, "TUF root")?;
     let root: TufEnvelopeV1<RootMetadataV1> = canonical::from_slice(&root_bytes, "TUF root")?;
     let previous_root = args
         .previous_root
@@ -286,14 +286,8 @@ pub(super) fn write_new(path: &Path, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
-fn read_canonical(path: &Path, label: &str) -> Result<Vec<u8>> {
-    let bytes = capture::control_file(path, label)?;
-    canonical::require_canonical(&bytes, label)?;
-    Ok(bytes)
-}
-
 fn read_tuf_root(path: &Path, label: &str) -> Result<TufEnvelopeV1<RootMetadataV1>> {
-    canonical::from_slice(&read_canonical(path, label)?, label)
+    canonical::from_slice(&crate::read_canonical(path, label)?, label)
 }
 
 pub(super) fn parse_utc(value: &str, label: &str) -> Result<SystemTime> {

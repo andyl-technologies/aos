@@ -28,7 +28,7 @@ use super::{
 /// Bounds independent destination-part turns retained by one physical journal.
 pub(crate) const MAX_PENDING_DESTINATION_PARTS: usize = 64;
 
-pub(in crate::external_object) const MAX_INCARNATION: u64 = 9_007_199_254_740_991;
+pub(in crate::external_object) const MAX_INCARNATION: u64 = aos_core::json::MAX_EXACT_INTEGER;
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
