@@ -230,33 +230,6 @@ Paths are abbreviated: `db/` is `crates/hub/aos-hub-db/src/`, `worker/` is
   `authority-system/ledger-ahead-issuer-jumps-by-denial`.
 - **Kind.** correctness.
 
-### AUTH-12 Lease validation and the key's intent are not one write
-
-- **Requires.** At a key, a begin validates the lease against the floor,
-  persists the raised floor, and persists the mutation guard's intent in one
-  write. The lease's purpose must cover the operation, and a deletion also
-  needs the guard's reviewed incarnation. Every other step is the mutation
-  guard's alone.
-- **Code today.** `EpochLeaseFloor` is per full object key and holds
-  generation, digests, sequence, payload digest, `denied`, `retired`, and the
-  clock floor (`db/storage_authority/lease/state.rs:494-519`). No single
-  transaction composing it with the effect guard's pending intent was found.
-- **Status.** confirmed for the floor record. reported for the absence of a
-  single transaction, which is a search result and not a line read.
-- **Consequence.** With two writes, a crash between them leaves a floor
-  raised without its intent or an intent recorded without the raised floor.
-  The theorems about a key hold only when the two are written together.
-- **Support.** `intent_needs_lease`, `flight_under_validated_lease`,
-  `settle_only_by_guard`, `pending_blocks_every_lease`,
-  `delete_needs_reviewed_incarnation`, `mutations_never_interleave`,
-  `mutation_under_validated_epoch`; counterexample
-  `floorless_mutations_interleave` against
-  `durable_floor_refuses_interleaving`; vectors
-  `authority-system/key-works-only-through-guard`,
-  `authority-system/verifier-without-floor-without-rule`,
-  `authority-system/verifier-floor-refuses-older-epoch`.
-- **Kind.** correctness.
-
 ### AUTH-13 Nothing is ever pruned
 
 - **Requires.** Superseded records can be removed, and removing them changes
@@ -326,6 +299,17 @@ These were read and match the specification:
   control requests (`db/storage_authority/control.rs:51`, `:459-466`) and
   issuer requests (`db/storage_authority/lease/control.rs:274-278`), with a
   30 second maximum lifetime.
+- Lease validation and pending intent persistence in one atomic commit
+  (formerly `AUTH-12`, confirmed): the Worker external-object guard
+  (`worker/external_object/state.rs:329-399`,
+  `worker/external_object/storage.rs:218-250`, `:339-385`) validates the
+  lease against the retained floor in `Head::begin`, sets both `next.floor`
+  and `next.pending` on the `Head` record, and persists the updated `Head` in
+  one atomic Durable Object storage transaction (`commit`), with
+  `Head::terminal` clearing `pending` alongside receipt persistence
+  (`intent_needs_lease`, `flight_under_validated_lease`,
+  `mutations_never_interleave`,
+  `authority-system/key-works-only-through-guard`).
 
 `observe_trusted_denial` (`db/storage_authority/lease/state.rs:609`) is
 called only from tests (`db/storage_authority/lease/tests.rs:822`, `:915`,

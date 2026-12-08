@@ -1344,9 +1344,12 @@ fn replay_webhook(root: &Path, failures: &mut Vec<String>) -> SuiteCounts {
         let expected = &case["expected"];
 
         if name != "backoff-schedule" {
-            // Delivery state-machine transitions, posting-window admission
-            // bounds, and timestamped replay-verification envelopes belong to
-            // the worker/service runtime rather than `aos_hub_model::webhook`.
+            // Delivery state-machine transitions and posting-window admission
+            // bounds belong to the worker/service runtime. The two signature
+            // vectors (`signature-replay` and
+            // `signed-bytes-cover-identity-timestamp-body`) are skipped
+            // because `aos_hub_model::webhook::sign_body` currently signs body
+            // bytes only (`CTL-16`).
             counts.skipped += 1;
             continue;
         }

@@ -53,9 +53,9 @@ the code and the model, not reproduced on a running system.
 - **Code today.** The Durable Object backend checks row counts and rolls back
   on a mismatch (`crates/hub/aos-hub-worker/src/sqldobackend.rs:721-753`).
   The collection apply batch ends with an assertion row
-  (`crates/hub/aos-hub-db/src/db/gc_topology.rs:7556-7600`, `CHECK(ok = 1)`
+  (`crates/hub/aos-hub-db/src/db/gc_topology/plans.rs:2206-2250`, `CHECK(ok = 1)`
   at `crates/hub/aos-hub-db/src/db/schema.sql:3320`). One statement in that
-  batch is `.unchecked()` (`gc_topology.rs:7545-7555`, the placement update),
+  batch is `.unchecked()` (`crates/hub/aos-hub-db/src/db/gc_topology/plans.rs:2194-2204`, the placement update),
   so the assertion is its only check.
 - **Status.** confirmed. Whether each real assertion meets the three
   conditions was not examined.
@@ -89,7 +89,7 @@ the code and the model, not reproduced on a running system.
   order. A batch that needs the state row names it in its first statement.
 - **Code today.** The collection apply batch's former lock-order violation is
   fixed: `cache_gc_plan_apply_prefix_statements`
-  (`crates/hub/aos-hub-db/src/db/gc_topology.rs:10684-10700`) now locks and
+  (`crates/hub/aos-hub-db/src/db/gc_topology/plans.rs:2953-2970`) now locks and
   advances `cache_gc_state` first before inserting into
   `cache_gc_apply_claims`. The lock orders of the remaining batches have not
   been surveyed, and usage-row-before-state-row ordering has not been checked
@@ -149,7 +149,7 @@ the code and the model, not reproduced on a running system.
 - **Code today.** `CheckedStatement` carries an expected row count
   (`crates/hub/aos-hub-db/src/backend/mod.rs`). Which set-valued statements
   leave it unset was not surveyed, beyond the one `.unchecked()` placement
-  update of SQL-4 (`crates/hub/aos-hub-db/src/db/gc_topology.rs:7545-7555`).
+  update of SQL-4 (`crates/hub/aos-hub-db/src/db/gc_topology/plans.rs:2194-2204`).
 - **Status.** reported. Only the statement named was read.
 - **Consequence.** A set-valued statement with no asserted count can match
   nothing and its batch still commits. An assertion of "at least one row"
@@ -165,7 +165,7 @@ the code and the model, not reproduced on a running system.
 
 - **Collection apply lock-first exclusion on PostgreSQL (formerly `SQL-1`).**
   `cache_gc_plan_apply_prefix_statements`
-  (`crates/hub/aos-hub-db/src/db/gc_topology.rs:10684-10700`, confirmed)
+  (`crates/hub/aos-hub-db/src/db/gc_topology/plans.rs:2953-2970`, confirmed)
   now locks and advances `cache_gc_state` in the first statement of the apply
   batch, before inserting into `cache_gc_apply_claims` with `NOT EXISTS` over
   `cache_write_tickets`. Under PostgreSQL `READ COMMITTED`, apply and

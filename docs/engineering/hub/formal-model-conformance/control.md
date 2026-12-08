@@ -591,21 +591,31 @@ which part.
 ### CTL-30 Assessment scan completion updates alerts without comparing revision
 
 - **Requires.** Alert transitions written when an assessment scan completes
-  compare the alert's expected `revision` in the committing batch, so a
-  concurrent acknowledgement cannot be overwritten or lose its revision
-  increment (`Hub.Control.Assessment`).
+  compare the alert's expected `revision` in the committing batch, schedule
+  updates compare `revision` against concurrent due-time advances, and
+  inventory and idempotent scan admissions commit atomically without
+  select-then-insert races (`Hub.Control.Assessment`).
 - **Code today.** `Database::complete_assessment_scan`
-  (`db/assessment.rs:754-957`) loads `assessment_alerts` before building its
+  (`db/assessment.rs:738-957`) loads `assessment_alerts` before building its
   `checked_batch`, then emits unchecked `UPDATE assessment_alerts ... WHERE
   alert_id = ?` statements (`:840-854`, `:865-876`, `:942-947`) with no
-  `AND revision = ?` predicate. `Database::acknowledge_assessment_alert`
+  `AND revision = ?` predicate, whereas `Database::acknowledge_assessment_alert`
   (`db/assessment.rs:1197-1237`) guards its update with `AND revision = ?`
-  and increments `revision`.
+  and increments `revision`. Companion assessment mutations share the same
+  shape: `Database::upsert_assessment_schedule` (`db/assessment.rs:1292-1373`)
+  updates with `WHERE schedule_id = ?9` (`:1338-1357`) and omits
+  `AND revision = ?`, racing with `Database::advance_assessment_schedule_due`
+  (`:1469-1495`, guarded by `WHERE schedule_id = ?5 AND revision = ?6`), and
+  both `Database::admit_assessment_inventory` (`:324-387`) and
+  `Database::create_assessment_scan` (`:445-525`) perform a separate `SELECT`
+  before `INSERT`.
 - **Status.** confirmed.
 - **Consequence.** A concurrent `acknowledge_assessment_alert` that commits
   between the scan's initial `SELECT` and its `checked_batch` has its
   acknowledgement or revision bump silently overwritten by the scan's alert
-  reopen or resolution update.
+  reopen or resolution update; a concurrent `upsert_assessment_schedule` can
+  overwrite `advance_assessment_schedule_due`; and concurrent inventory or
+  idempotent scan admissions can race on their `SELECT`-then-`INSERT` paths.
 - **Support.** `Hub.Control.Assessment`.
 - **Kind.** correctness.
 
@@ -622,14 +632,16 @@ confirmed.
   `crates/hub/aos-hub-model/tests/fixtures/retained-control-method-classification-v1.json`
   now contain 476 methods with 0 missing and 0 extra, and
   `IdentityService/ListMemberships` is classified as `read`.
-- Package assessment invariants (`Hub.Control.Assessment`): monotonic
-  per-registry inventory revisions (`db/assessment.rs:324-387`), scan
+- Package assessment invariants (`Hub.Control.Assessment`): sequential
+  per-registry inventory revisions (`db/assessment.rs:324-387`) and scan
   admission idempotency per `(registry_id, idempotency_key)`
-  (`db/assessment.rs:445-525`), partial-coverage alert preservation (only
-  `(subject_ref, profile)` pairs with `CoverageState::Complete` are
-  auto-resolved, `db/assessment.rs:922-955`), schedule interval bounds of
-  `300..=2_592_000` seconds (`db/assessment.rs:1309-1310`), and time-bounded
-  disposition expiry and revocation (`db/assessment.rs:1503-1615`).
+  (`db/assessment.rs:445-525`, modulo the select-then-insert races in
+  [CTL-30](#ctl-30-assessment-scan-completion-updates-alerts-without-comparing-revision)),
+  partial-coverage alert preservation (only `(subject_ref, profile)` pairs
+  with `CoverageState::Complete` are auto-resolved, `db/assessment.rs:922-955`),
+  schedule interval bounds of `300..=2_592_000` seconds
+  (`db/assessment.rs:1309-1310`), and time-bounded disposition expiry and
+  revocation (`db/assessment.rs:1503-1615`).
 - The webhook cap of 100 per organization is a guarded insert under the
   organization row lock (`db/queries/webhooks/delivery_mutations.rs:132-158`),
   and upload bytes are charged in the batch that creates the upload

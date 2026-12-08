@@ -58,7 +58,7 @@ severity and by the evidence recorded for each item.
 | 9 | [RUN-9](runtime.md#run-9-placement-copies-are-unfenced-and-the-last-copy-can-be-removed) | A placement can be deleted while it holds the only verified copy of live objects, and a late copy by a superseded scan can leave wrong bytes in a placement marked complete. A drain guard added as the fix must require fresh evidence, or it loses the last copy from a stale presence row ([RUN-17](runtime.md#run-17-nothing-requires-fresh-evidence-before-a-placement-leaves-service)). | confirmed |
 | 10 | [PUB-P2](publication.md#pub-p2-a-failed-publication-leaves-its-pointers-installed) | Failing a publication now clears its pending watermark so later publications are not deadlocked, but partially written pointers remain in the store instead of being restored to the previous head. | confirmed |
 | 11 | [OCI-14](oci.md#oci-14-registry-deletion-does-not-wait-for-write-requests-to-settle), [OCI-11](oci.md#oci-11-a-pusher-adopts-bytes-it-finds-at-the-canonical-key) | Purge-fence Begin now locks and advances `oci_registry_state` first and Abort releases unconditionally, but a registry can still be deleted while an unsettled provider write sent before the fence can still land, leaving an object with no record; a push adopts bytes at the canonical key for which a recorded delete may still be in flight. | confirmed |
-| 12 | [CACHE-2](cache.md#cache-2-scan-and-deletion-overlap), [CACHE-8](cache.md#cache-8-a-nar-job-runs-once-its-narinfo-jobs-are-merely-terminal), [CACHE-22](cache.md#cache-22-nothing-orders-a-dependencys-deletion-after-its-referrers) | A cache scan reactivates a deleted object's row; a NAR or a dependency is deleted under a served narinfo. | confirmed; see each entry |
+| 12 | [CACHE-2](cache.md#cache-2-scan-and-deletion-overlap), [CACHE-8](cache.md#cache-8-deletion-dependencies-enforce-nar-under-narinfo-only-not-inter-path-referrers), [CACHE-22](cache.md#cache-22-nothing-orders-a-dependencys-deletion-after-its-referrers) | A cache scan reactivates a deleted object's row; NAR-under-narinfo ordering is enforced (`CACHE-8`), but a dependency can still be deleted under a served referrer (`CACHE-22`). | confirmed |
 | 13 | [CTL-2](control.md#ctl-2-apply-is-several-transactions), [CTL-5](control.md#ctl-5-permission-is-re-checked-outside-the-mutations-transaction-after-the-reservation) | A crash between a mutation and its completing transaction leaves a plan reserved forever with the change committed; a permission revoked between the service-layer check and the mutation still applies. | confirmed |
 | 14 | [LIFE-9](lifecycle.md#life-9-key-rotation-keeps-no-durable-record), [LIFE-22](lifecycle.md#life-22-only-an-archive-at-the-binarys-exact-generation-restores-and-no-archive-is-retained-by-rule), [LIFE-23](lifecycle.md#life-23-an-interrupted-mysql-initialization-cannot-be-resumed) | A key rotation run while a replica lacks the new key leaves sealed rows no replica can open; every backup older than the latest migration is unrestorable by the current binary; a crash during MySQL initialization leaves a database nothing can finish. | confirmed |
 | 15 | [OCI-4](oci.md#oci-4-manifest-delete-checks-roots-in-one-repository), [OCI-3](oci.md#oci-3-the-planner-stamps-rows-unreferenced-on-its-own), [OCI-2](oci.md#oci-2-writers-that-check-the-lock-and-do-not-advance-the-epoch) | Manifest deletion now checks cross-repository tags, release roots, verified evidence, and parent manifests, but still omits live leases and active upload sessions when stamping `unreferenced_since`; the planner can still stamp rows on its own and skip the grace period; writers that test the lock by subquery neither serialize with an apply nor void its plan. | confirmed for the statements read; see each entry |
@@ -78,7 +78,7 @@ row says why.
 | [OCI-19](oci.md#oci-19-cancelling-a-plan-leaves-its-action-rows-pending) | Cancelling an OCI plan leaves its action rows pending. | confirmed for the plan-time insert and for cancel | A row leak, not a stranded lock: only actions of an applying run that holds the lock are claimable. The expiry path was not opened. |
 | [OCI-20](oci.md#oci-20-whether-anything-can-start-under-the-deletion-fence-is-unexamined) | Whether a planned run past expiry, or a new repair plan, can start under the registry deletion fence. | reported | The code's fence statement already requires no active session, run, or repair. The specification states the rule (`quiesced`) because without it a deletion strands live sessions, runs, and jobs. |
 | [KER-7](kernels.md#ker-7-the-read-path-does-not-consult-the-routes-placement-policy) | The read path consults no route-policy planner. | confirmed | Configured placement policies are ignored on reads and shard-only objects cannot be served. Every candidate is still an eligible, complete copy of the same verified object, so nothing is lost or disclosed. |
-| [CTL-30](control.md#ctl-30-assessment-scan-completion-updates-alerts-without-comparing-revision) | Assessment scan completion updates alerts without comparing `revision`. | confirmed | Affects concurrent alert acknowledgements during scan completion, overwriting an acknowledgement or revision bump without losing package data or escalating privilege. |
+| [CTL-30](control.md#ctl-30-assessment-scan-completion-updates-alerts-without-comparing-revision) | Assessment alert updates, schedule upserts, and inventory/scan admissions lack CAS or atomic guards. | confirmed | Affects concurrent alert acknowledgements, schedule due-time advances, and concurrent inventory/scan admission without losing package data or escalating privilege. |
 | [RUN-14](runtime.md#run-14-the-scan-claim-token-and-the-ingress-envelope-name-no-incarnation) | The scan claim token and the ingress envelope do not name the deployment incarnation. | reported | Listed with the restore row above. The notes give no file or line, and the envelope half matters only once a nonce store exists. |
 
 ## Pages
@@ -91,15 +91,15 @@ reassigned. Each page has a matching page of theorems in
 | Page | Area | Items | Entries |
 | --- | --- | --- | --- |
 | [sql.md](sql.md) | SQL transactions | `SQL-` | 7 |
-| [effects.md](effects.md) | Object store and effects | `EFF-` | 13 |
+| [effects.md](effects.md) | Object store and effects | `EFF-` | 12 |
 | [coordination.md](coordination.md) | Clocks, leases, epochs, and jobs | `CO-` | 14 |
-| [iam.md](iam.md) | Authorization and identity | `IAM-` | 19 |
-| [kernels.md](kernels.md) | Retention and delivery kernels | `KER-` | 12 |
+| [iam.md](iam.md) | Authorization and identity | `IAM-` | 20 |
+| [kernels.md](kernels.md) | Retention and delivery kernels | `KER-` | 9 |
 | [lifecycle.md](lifecycle.md) | Lifecycle | `LIFE-` | 21 |
-| [authority.md](authority.md) | Storage authority | `AUTH-` | 11 |
+| [authority.md](authority.md) | Storage authority | `AUTH-` | 10 |
 | [cache.md](cache.md) | Binary cache | `CACHE-` | 38 |
-| [oci.md](oci.md) | OCI registry | `OCI-` | 18 |
-| [upload.md](upload.md) | Direct upload | `UP-` | 15 |
-| [publication.md](publication.md) | Publication | `PUB-` | 42 |
+| [oci.md](oci.md) | OCI registry | `OCI-` | 17 |
+| [upload.md](upload.md) | Direct upload | `UP-` | 17 |
+| [publication.md](publication.md) | Publication | `PUB-` | 43 |
 | [control.md](control.md) | Control plane | `CTL-` | 26 |
 | [runtime.md](runtime.md) | Runtime | `RUN-` | 15 |

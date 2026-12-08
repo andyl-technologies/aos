@@ -231,6 +231,36 @@ is cited by its last component.
   `nothing_partial_discoverable`.
 - **Kind.** correctness.
 
+### PUB-P4 Mirror publication promotion is still two transactions and commit does not retire the previous head
+
+- **Requires.** Moving a publication to `ready`, updating
+  `registry_publication_state.current_publication_id`, retiring the previous
+  head row, and releasing the pointer slot occur in one atomic transaction on
+  every publisher path, so no `ready` non-head publication exists and a
+  replayed commit is a no-op.
+- **Code today.** The service commit path now calls
+  `commit_ready_registry_publication`
+  (`DB/queries/registries/configuration_mutations_registry_publication_class_is_complete.rs:349-410`,
+  called from
+  `SVC/service/operations/registries/configuration_mutations.rs:1145`), which
+  combines `writing_pointers -> ready` and the `current_publication_id` flip
+  in one `checked_batch`. However, the hybrid mirror driver
+  (`NATIVE/mirror/hybrid/publication.rs:209-228`) still runs
+  `advance_registry_publication("writing_pointers", "ready")` and
+  `set_current_registry_publication` in two separate transactions, and
+  `commit_ready_registry_publication` itself never retires the previous head
+  row in `registry_publications` (`:357-406`).
+- **Status.** confirmed.
+- **Consequence.** A crash in the mirror driver between
+  `advance_registry_publication` and `set_current_registry_publication` leaves
+  a `ready` publication that is not the head, and superseded heads remain in
+  `ready` rather than moving to a retired state.
+- **Support.** `no_ready_non_head`, `commit_installs_everywhere`,
+  `commit_replay_is_noop`, `head_can_be_replaced`; counterexample
+  `ready_without_flip_is_overtaken`; vector
+  `publication/ready-and-head-are-one-step`.
+- **Kind.** correctness.
+
 ### PUB-P5 No deadline or background recovery for a publication
 
 - **Requires.** Every publication has a deadline (24 hours while preparing,
@@ -845,15 +875,6 @@ is cited by its last component.
   `prune_abandoned_staged_releases` (`DB/retention_prune.rs:1103-1132`,
   formerly `PUB-S1`, confirmed) now selects `WHERE state = 'draft'` only, so
   `releasing` stages are never pruned.
-- Atomic ready-and-head promotion (formerly `PUB-P4`, confirmed):
-  `commit_ready_registry_publication`
-  (`DB/queries/registries/configuration_mutations_registry_publication_class_is_complete.rs:349-410`,
-  called from
-  `SVC/service/operations/registries/configuration_mutations.rs:1145`) combines
-  `writing_pointers -> ready` and the `registry_publication_state` head flip
-  in one `checked_batch`, and replaying commit on an already-ready
-  publication idempotently promotes a stranded head and releases the publish
-  lease.
 - Phase-scoped object presence recording (formerly `PUB-P7`, confirmed):
   `registry_publication_object_presence_statements`
   (`DB/queries/registries/configuration_mutations_record_registry_publication_object_presence.rs:1533-1630`)
