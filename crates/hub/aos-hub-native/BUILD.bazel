@@ -20,7 +20,10 @@ LIB_SRCS = glob(
     exclude = [
         "src/authority_bootstrap/**/*.rs",
         "src/bin/**/*.rs",
+        "src/cli_args.rs",
         "src/main.rs",
+        "src/serve_cmd.rs",
+        "src/worker_cmd.rs",
     ],
 )
 
@@ -145,13 +148,17 @@ rust_library(
 
 MAIN_SRCS = [
     "src/main.rs",
+    "src/cli_args.rs",
     "src/database_input.rs",
     "src/indexing.rs",
     "src/logging.rs",
     "src/mirror_live_install.rs",
     "src/password_input.rs",
+    "src/serve_cmd.rs",
+    "src/serve_helpers.rs",
     "src/signing_input.rs",
     "src/snapshot_input.rs",
+    "src/worker_cmd.rs",
 ] + glob(["src/mirror_live_install/**/*.rs"])
 
 rust_binary(
