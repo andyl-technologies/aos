@@ -3,20 +3,18 @@
 //! Installs the fixed 3-rule seccomp filter (`Confine.initRules`) before
 //! reading any input and links `/run/secrets -> /run/host/credentials`.
 //!
-//! When the base image provides `/lib/systemd/systemd` and `aos-sbx-init` runs
-//! as PID 1, it forks a dedicated exec agent child into
-//! `/sys/fs/cgroup/aos-agent.scope` (preserving FD 3 `exec.sock`) and then
+//! When running as sandbox PID 1, forks a dedicated exec agent child into
+//! `/sys/fs/cgroup/aos-agent.scope` (preserving FD 3 `exec.sock`), runs
+//! Phase-1 native AOS container setup (`/usr/lib/aos-container/setup`), and
 //! `execve`s `/lib/systemd/systemd` as PID 1 so the sandbox boots full guest
-//! systemd under the inherited seccomp profile. For minimal non-systemd images
-//! (or non-PID-1 unit tests), it notifies `NOTIFY_SOCKET` directly and serves
-//! `exec.sock` in-process.
+//! systemd and native AOS abilities under the inherited seccomp profile.
+//! Non-PID-1 test invocations run `run_agent_loop` directly in-process.
 
 use std::collections::BTreeMap;
 use std::ffi::CString;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
-use std::os::unix::net::UnixDatagram;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -32,6 +30,8 @@ const LISTEN_FD: RawFd = 3;
 const MAX_REQ_BYTES: usize = 65_536;
 const JOBS_DIR: &str = "/run/aos/jobs";
 const GUEST_SYSTEMD_PATH: &str = "/lib/systemd/systemd";
+const CONTAINER_SETUP_PATH: &str = "/usr/lib/aos-container/setup";
+const CONTAINER_DEPLOYMENT_PATH: &str = "/usr/lib/aos-container/native-deployment";
 const AGENT_CGROUP_SCOPE: &str = "/sys/fs/cgroup/aos-agent.scope";
 
 struct AttachedProc {
@@ -119,12 +119,8 @@ pub fn run_init_with_config(
     }
     let _ = fs::create_dir_all(jobs_dir);
 
-    if link_secrets && std::process::id() == 1 && Path::new(GUEST_SYSTEMD_PATH).exists() {
+    if link_secrets && std::process::id() == 1 {
         return handoff_to_systemd(listen_fd, jobs_dir);
-    }
-
-    if std::process::id() == 1 {
-        notify_systemd_ready();
     }
 
     run_agent_loop(listen_fd, jobs_dir)
@@ -132,9 +128,23 @@ pub fn run_init_with_config(
 
 /// Forks the exec/job agent into a dedicated leaf cgroup scope
 /// (`/sys/fs/cgroup/aos-agent.scope`) so guest `systemd` can enable controllers
-/// on the root cgroup without hitting Linux cgroupv2 `EBUSY`, then replaces
-/// PID 1 with `/lib/systemd/systemd` under the inherited seccomp filter.
+/// on the root cgroup without hitting Linux cgroupv2 `EBUSY`, runs Phase-1
+/// native container setup, and replaces PID 1 with `/lib/systemd/systemd`
+/// under the inherited seccomp filter.
 fn handoff_to_systemd(listen_fd: RawFd, jobs_dir: &Path) -> io::Result<()> {
+    for required in [
+        GUEST_SYSTEMD_PATH,
+        CONTAINER_SETUP_PATH,
+        CONTAINER_DEPLOYMENT_PATH,
+    ] {
+        if !Path::new(required).exists() {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("sandbox base image missing required runtime asset `{required}`"),
+            ));
+        }
+    }
+
     let (sync_r, sync_w) = create_pipe()?;
 
     // SAFETY: Single-threaded PID 1 forking the exec agent before exec'ing guest systemd.
@@ -187,6 +197,12 @@ fn handoff_to_systemd(listen_fd: RawFd, jobs_dir: &Path) -> io::Result<()> {
         let _ = libc::close(listen_fd);
     }
 
+    // Run Phase-1 native container setup (`ExecutionPolicy::Installation`) before
+    // `execve`ing guest systemd so bootstrap units (D-Bus, container startup,
+    // `/etc/aos/init.json`) and `.aos-container-ready` (bound to PID 1's start
+    // time, which persists across `execve`) exist before systemd parses units.
+    run_container_setup()?;
+
     let c_systemd = CString::new(GUEST_SYSTEMD_PATH)
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid systemd path"))?;
     let argv_ptrs = [c_systemd.as_ptr(), std::ptr::null()];
@@ -201,6 +217,7 @@ fn handoff_to_systemd(listen_fd: RawFd, jobs_dir: &Path) -> io::Result<()> {
                 | "SYSTEMD_UNIT_PATH"
                 | "SYSTEMD_GENERATOR_PATH"
                 | "PATH"
+                | "AOS_RUNTIME"
         ) {
             continue;
         }
@@ -208,14 +225,20 @@ fn handoff_to_systemd(listen_fd: RawFd, jobs_dir: &Path) -> io::Result<()> {
             env_cstrings.push(pair);
         }
     }
-    if let Ok(unit_path) = CString::new("SYSTEMD_UNIT_PATH=/etc/systemd/system:/run/systemd/system")
-    {
+    if let Ok(rt) = CString::new("AOS_RUNTIME=container") {
+        env_cstrings.push(rt);
+    }
+    if let Ok(unit_path) = CString::new(
+        "SYSTEMD_UNIT_PATH=/etc/systemd/system:/run/systemd/system:/usr/lib/systemd/system",
+    ) {
         env_cstrings.push(unit_path);
     }
     if let Ok(gen_path) = CString::new("SYSTEMD_GENERATOR_PATH=/etc/systemd/system-generators") {
         env_cstrings.push(gen_path);
     }
-    if let Ok(path_env) = CString::new("PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin") {
+    if let Ok(path_env) = CString::new(
+        "PATH=/var/lib/profiles/per-user/root/current/bin:/var/lib/profiles/per-user/root/current/sbin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+    ) {
         env_cstrings.push(path_env);
     }
     let mut envp_ptrs: Vec<*const libc::c_char> = env_cstrings.iter().map(|s| s.as_ptr()).collect();
@@ -228,17 +251,58 @@ fn handoff_to_systemd(listen_fd: RawFd, jobs_dir: &Path) -> io::Result<()> {
     Err(io::Error::last_os_error())
 }
 
-/// Sends `READY=1` to `NOTIFY_SOCKET` when running as PID 1 without guest systemd
-/// so `systemd-nspawn --notify-ready=yes` completes activation cleanly.
-fn notify_systemd_ready() {
-    let Some(sock_path) = std::env::var_os("NOTIFY_SOCKET") else {
-        return;
-    };
-    if sock_path.is_empty() {
-        return;
+/// Runs `/usr/lib/aos-container/setup --setup-only` synchronously under PID 1's
+/// seccomp profile before handing PID 1 off to guest `systemd`.
+fn run_container_setup() -> io::Result<()> {
+    let c_setup = CString::new(CONTAINER_SETUP_PATH)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid setup path"))?;
+    let c_arg = CString::new("--setup-only")
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid setup arg"))?;
+    let argv_ptrs = [c_setup.as_ptr(), c_arg.as_ptr(), std::ptr::null()];
+    let env_cstrings = [
+        CString::new("AOS_RUNTIME=container")
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "bad env"))?,
+        CString::new("NIX_REMOTE=local")
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "bad env"))?,
+        CString::new("PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin")
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "bad env"))?,
+    ];
+    let mut envp_ptrs: Vec<*const libc::c_char> = env_cstrings.iter().map(|s| s.as_ptr()).collect();
+    envp_ptrs.push(std::ptr::null());
+
+    // SAFETY: Single-threaded PID 1 forking Phase-1 setup helper before exec'ing systemd.
+    let pid = unsafe { libc::fork() };
+    if pid < 0 {
+        return Err(io::Error::last_os_error());
     }
-    if let Ok(sock) = UnixDatagram::unbound() {
-        let _ = sock.send_to(b"READY=1\n", Path::new(&sock_path));
+    if pid == 0 {
+        // SAFETY: Child immediately execs `/usr/lib/aos-container/setup --setup-only`.
+        unsafe {
+            libc::execve(c_setup.as_ptr(), argv_ptrs.as_ptr(), envp_ptrs.as_ptr());
+            libc::_exit(127);
+        }
+    }
+
+    let mut status: libc::c_int = 0;
+    loop {
+        // SAFETY: Waiting for the direct Phase-1 setup child process.
+        let rc = unsafe { libc::waitpid(pid, &raw mut status, 0) };
+        if rc < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(err);
+        }
+        break;
+    }
+
+    if libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::other(format!(
+            "container setup `{CONTAINER_SETUP_PATH}` failed with wait status {status}"
+        )))
     }
 }
 

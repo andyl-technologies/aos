@@ -49,7 +49,7 @@ host owns.
 | `aos-sbx-store` | Registers host GC roots, mounts the sandbox's writable XFS-quota `/nix/store` and `/nix/var`, and keeps lower read-only closure mounts equal to its roots. |
 | `aos-sbx-bind` | Opens attachment sources as the owner and keeps the attachment mounts equal to the spec. |
 | `aos-sbx-exec` | Hands a command request and fresh pipe ends to a sandbox's PID 1. |
-| `aos-sbx-init` | Confined seccomp trampoline and command/PTY agent inside a sandbox: installs the seccomp filter first, forks the exec agent into `/sys/fs/cgroup/aos-agent.scope`, and hands PID 1 to guest `/lib/systemd/systemd` when present. |
+| `aos-sbx-init` | Confined seccomp trampoline and command/PTY agent inside a sandbox: installs the seccomp filter first, forks the exec agent into `/sys/fs/cgroup/aos-agent.scope`, runs Phase-1 native container setup, and hands PID 1 to guest `/lib/systemd/systemd`. |
 
 ## Confinement
 
@@ -309,6 +309,38 @@ unconditionally by `Sandbox.Unit.argv_no_host_nix_daemon`). All builds run
 inside the sandbox's own cgroup, XFS project quota, and network namespace,
 writing only to the sandbox-local store. Artifacts meant to outlive the sandbox
 are published explicitly to Terrane or immutable exports.
+
+## Native AOS abilities and APM runtime
+
+`pkgs.aos-sandbox-base-image` is evaluated through the same `lib.evalPackageModules`
+and native container deployment pipeline (`aos.initSystem.container = true`, profile
+scope `["profile" "/var/lib/profiles/per-user/root"]`) used by AOS OCI containers.
+It ships D-Bus, `apm`, `aos-package-runtime`, `aos-configuration-provider`,
+`aos-filesystem-provider`, `aos-init-provider`, `aos-host-policy`, and
+`systemd.handlers` in its authenticated deployment bundle at
+`/usr/lib/aos-container/native-deployment`.
+
+Boot follows AOS's two-phase container activation contract:
+
+1. Before `execve("/lib/systemd/systemd")`, `aos-sbx-init` runs
+   `/usr/lib/aos-container/setup --setup-only` synchronously to materialize
+   Phase-1 installation effects (bootstrap units for `dbus.service`,
+   `aos-container-startup.service`, and `multi-user.target`) and record the
+   PID 1 start time in `/nix/var/nix/.aos-container-ready`. Because `execve`
+   preserves PID 1's kernel start time, the readiness marker matches guest
+   `systemd` across the handoff.
+2. Guest `systemd` starts `dbus.service` and `aos-container-startup.service`,
+   which runs Phase-2 complete activation and publishes
+   `/run/aos/container-service-ready` before `multi-user.target` signals
+   `sd_notify(READY=1)` to `systemd-nspawn`.
+
+Inside a running sandbox, `AOS_RUNTIME=container` is set by default for `exec`,
+`shell`, and systemd units, so live `apm config add/apply/rollback`, `apm switch`,
+and `apm install` operate identically to containerized and bare-metal AOS while
+staying confined to the sandbox's writable overlay, local Nix store, and user
+namespace. Host-only abilities (EROFS `/etc`, kernel modules/sysctls, host
+`nftables`, `networkd`/`resolved`, host `nix-store-provider`, EFI boot commit,
+and TPM attestation) remain disabled via `aos.initSystem.container = true`.
 
 ## Not built
 

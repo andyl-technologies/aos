@@ -359,8 +359,6 @@ fn cmd_down(id: u64) -> Result<(), (i32, String)> {
         make_tree_writable_for_remove(&xfs_trees);
         let _ = fs::remove_dir_all(&xfs_trees);
     }
-    let legacy_run_trees = PathBuf::from(run_dir(id)).join("terrane-trees");
-    let _ = fs::remove_dir_all(&legacy_run_trees);
     Ok(())
 }
 

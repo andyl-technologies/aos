@@ -3167,11 +3167,25 @@ async fn handle_exec(
 
     let term = raw_req.get("term").and_then(Value::as_str);
     let mut env_pairs = environment(&sbx.spec, &resolved.account, &effective_command, term);
+    let explicit_path = sbx.spec.env.iter().any(|(k, _)| k == "PATH")
+        || effective_command.env.iter().any(|(k, _)| k == "PATH");
+    if !explicit_path {
+        for (k, v) in &mut env_pairs {
+            if k == "PATH"
+                && let EnvValue::Literal(val) = v
+            {
+                *val = format!(
+                    "/var/lib/profiles/per-user/root/current/bin:/var/lib/profiles/per-user/root/current/sbin:{val}"
+                );
+            }
+        }
+    }
     let mut insert_default_env = |key: &str, val: String| {
         if !env_pairs.iter().any(|(k, _)| k == key) {
             env_pairs.push((key.to_string(), EnvValue::Literal(val)));
         }
     };
+    insert_default_env("AOS_RUNTIME", "container".to_string());
     insert_default_env("AOS_SANDBOX_NAME", sbx.spec.name.clone());
     insert_default_env("AOS_SANDBOX_ID", id.to_string());
     let user_runtime_dir = format!("/run/user/{}", resolved.uid);
