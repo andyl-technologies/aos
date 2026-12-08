@@ -1,8 +1,9 @@
-//! Pure-Rust IPv4 and IPv6 global-routability predicates for SSRF guards.
+//! Pure-Rust IPv4/IPv6 global-routability predicates, loopback host checks,
+//! and URL string helpers.
 //!
-//! These helpers evaluate IANA special-purpose address registries without
-//! performing any DNS resolution or socket I/O, so they remain portable across
-//! native and WebAssembly targets.
+//! These helpers evaluate IANA special-purpose address registries and URL
+//! strings without performing any DNS resolution, socket I/O, or native URL
+//! parsing, so they remain portable across native and WebAssembly targets.
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
@@ -89,10 +90,228 @@ pub fn is_global_ipv6(v6: Ipv6Addr) -> bool {
         && is_global_unicast_space
 }
 
+/// Returns `base` with a trailing `/` so relative path segments join cleanly.
+///
+/// If `base` already ends with `/`, it is returned unchanged; otherwise a
+/// single `/` is appended.
+#[must_use]
+pub fn ensure_trailing_slash(base: &str) -> String {
+    if base.ends_with('/') {
+        base.to_owned()
+    } else {
+        format!("{base}/")
+    }
+}
+
+/// Redacts embedded userinfo credentials from a URL or DSN string.
+///
+/// Operates purely on the string form (`scheme://user:pass@host...` becomes
+/// `scheme://user:***@host...`, while token-only `scheme://token@host...` and
+/// password-only `scheme://:pass@host...` become `scheme://***@host...`).
+/// Because it does not rely on strict URL parsing, credentials are stripped
+/// even from database DSNs or malformed URLs that a strict parser would reject.
+///
+/// Strings without an authority userinfo component (no `://`, or no `@` before
+/// the authority ends at `/`, `?`, or `#`) are returned unchanged.
+#[must_use]
+pub fn redact_url_credentials(raw: &str) -> String {
+    let Some(scheme_sep) = raw.find("://") else {
+        return raw.to_owned();
+    };
+
+    let scheme = &raw[..scheme_sep];
+    if scheme.is_empty()
+        || scheme
+            .bytes()
+            .any(|b| b.is_ascii_whitespace() || matches!(b, b'/' | b'?' | b'#' | b'@'))
+    {
+        return raw.to_owned();
+    }
+
+    let authority_start = scheme_sep + 3;
+    let after_scheme = &raw[authority_start..];
+    let authority_len = after_scheme
+        .find(['/', '?', '#'])
+        .unwrap_or(after_scheme.len());
+    let authority = &after_scheme[..authority_len];
+
+    // Use the rightmost `@` in the authority so an unencoded `@` inside a
+    // password does not split userinfo early and leak the remaining bytes.
+    let Some(at_pos) = authority.rfind('@') else {
+        return raw.to_owned();
+    };
+
+    let userinfo = &authority[..at_pos];
+    if userinfo.is_empty() {
+        return raw.to_owned();
+    }
+
+    let host_and_rest = &after_scheme[at_pos + 1..];
+    match userinfo.split_once(':') {
+        Some((user, _)) if !user.is_empty() => {
+            format!("{scheme}://{user}:***@{host_and_rest}")
+        }
+        _ => format!("{scheme}://***@{host_and_rest}"),
+    }
+}
+
+/// Reports whether `host` is a strict IP-literal loopback address.
+///
+/// Accepts any IPv4 address in `127.0.0.0/8` as well as IPv6 loopback in
+/// either bare (`::1`) or URL-bracketed (`[::1]`) form. Rejects `"localhost"`
+/// and all other hostnames, making this suitable for bearer-token transport
+/// guards where DNS or `/etc/hosts` indirection must not be trusted.
+#[must_use]
+pub fn is_loopback_ip_host_str(host: &str) -> bool {
+    if let Some(inner) = host.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+        return inner.parse::<Ipv6Addr>().is_ok_and(|ip| ip.is_loopback());
+    }
+
+    host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
+}
+
+/// Reports whether `host` is a loopback IP literal or `"localhost"`.
+///
+/// Accepts `127.0.0.0/8`, `::1`, bracketed `[::1]` (as returned by
+/// `url::Url::host_str()`), and ASCII case-insensitive `"localhost"`. Intended
+/// for development/test loopback opt-ins where `"localhost"` is explicitly
+/// permitted; use [`is_loopback_ip_host_str`] for strict credential transport
+/// guards.
+#[must_use]
+pub fn is_loopback_host_str(host: &str) -> bool {
+    host.eq_ignore_ascii_case("localhost") || is_loopback_ip_host_str(host)
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ensure_trailing_slash_appends_single_slash_when_missing() {
+        assert_eq!(
+            ensure_trailing_slash("https://hub.example"),
+            "https://hub.example/"
+        );
+        assert_eq!(
+            ensure_trailing_slash("https://hub.example/"),
+            "https://hub.example/"
+        );
+        assert_eq!(
+            ensure_trailing_slash("https://hub.example/prefix"),
+            "https://hub.example/prefix/"
+        );
+        assert_eq!(
+            ensure_trailing_slash("https://hub.example/prefix/"),
+            "https://hub.example/prefix/"
+        );
+        assert_eq!(ensure_trailing_slash(""), "/");
+    }
+
+    #[test]
+    fn redact_url_credentials_strips_passwords_and_tokens_safely() {
+        assert_eq!(
+            redact_url_credentials("postgresql://user:secret@host/db"),
+            "postgresql://user:***@host/db"
+        );
+        assert_eq!(
+            redact_url_credentials("mysql://app:p%40ss@db.internal:3306/hub?ssl-mode=required"),
+            "mysql://app:***@db.internal:3306/hub?ssl-mode=required"
+        );
+        // Unencoded `@` and `:` inside passwords must not leak.
+        assert_eq!(
+            redact_url_credentials("postgresql://user:p@ss:word@db.internal:5432/hub"),
+            "postgresql://user:***@db.internal:5432/hub"
+        );
+        // Token-only and password-only userinfo collapse to `***`.
+        assert_eq!(
+            redact_url_credentials("https://ghp_secret_token@github.com/org/repo"),
+            "https://***@github.com/org/repo"
+        );
+        assert_eq!(
+            redact_url_credentials("https://:secret@example.com/path"),
+            "https://***@example.com/path"
+        );
+        // Malformed URLs with spaces in host still have credentials stripped.
+        assert_eq!(
+            redact_url_credentials("postgresql://app:s3cret@bad host:5432/hub"),
+            "postgresql://app:***@bad host:5432/hub"
+        );
+        // Non-credential URLs and non-URLs pass through unchanged.
+        assert_eq!(
+            redact_url_credentials("postgres://host/db"),
+            "postgres://host/db"
+        );
+        assert_eq!(
+            redact_url_credentials("https://example.com/path?email=user@example.com#frag@1"),
+            "https://example.com/path?email=user@example.com#frag@1"
+        );
+        assert_eq!(redact_url_credentials("not a url"), "not a url");
+        assert_eq!(redact_url_credentials("sqlite::memory:"), "sqlite::memory:");
+        assert_eq!(
+            redact_url_credentials("https://@example.com/"),
+            "https://@example.com/"
+        );
+    }
+
+    #[test]
+    fn loopback_host_str_predicates_handle_ipv4_bracketed_ipv6_and_localhost() {
+        for strict_ip in [
+            "127.0.0.1",
+            "127.0.0.2",
+            "127.255.255.254",
+            "::1",
+            "[::1]",
+            "0:0:0:0:0:0:0:1",
+            "[0:0:0:0:0:0:0:1]",
+        ] {
+            assert!(
+                is_loopback_ip_host_str(strict_ip),
+                "expected strict loopback IP: {strict_ip}"
+            );
+            assert!(
+                is_loopback_host_str(strict_ip),
+                "expected loopback host: {strict_ip}"
+            );
+        }
+
+        for localhost_variant in ["localhost", "LOCALHOST", "LocalHost"] {
+            assert!(
+                !is_loopback_ip_host_str(localhost_variant),
+                "strict loopback IP must reject hostname: {localhost_variant}"
+            );
+            assert!(
+                is_loopback_host_str(localhost_variant),
+                "loopback host must accept localhost: {localhost_variant}"
+            );
+        }
+
+        for rejected in [
+            "",
+            "example.com",
+            "sub.localhost",
+            "localhost.localdomain",
+            "10.0.0.1",
+            "169.254.169.254",
+            "0.0.0.0",
+            "::",
+            "[127.0.0.1]",
+            "127.0.0.1:8080",
+            "[::1]:8080",
+            "::ffff:127.0.0.1",
+            "[::ffff:127.0.0.1]",
+            "fe80::1",
+        ] {
+            assert!(
+                !is_loopback_ip_host_str(rejected),
+                "strict loopback IP must reject: {rejected}"
+            );
+            assert!(
+                !is_loopback_host_str(rejected),
+                "loopback host must reject: {rejected}"
+            );
+        }
+    }
 
     #[test]
     fn ipv4_global_predicate_enforces_iana_special_ranges() {

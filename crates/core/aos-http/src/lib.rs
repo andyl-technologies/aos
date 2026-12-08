@@ -24,11 +24,15 @@
 //! - [`retry`]: HTTP status retry classification ([`ErrorClass`],
 //!   [`classify_http_status`]) and bounded RFC 9110 `Retry-After` parsing
 //!   ([`parse_retry_after_header`]).
+//! - [`url`]: [`::url::Url`] origin normalization, base-URL validation, loopback
+//!   predicates, same-origin checks, bearer transport guards, and credential
+//!   redaction.
 
 pub mod body;
 pub mod client;
 pub mod retry;
 pub mod ssrf;
+pub mod url;
 
 /// Direct access to AOS TLS root store and `rustls` client configuration.
 pub mod tls {
@@ -52,4 +56,8 @@ pub use retry::{
 pub use ssrf::{
     SsrfError, ValidatingResolver, resolve_and_pin_addrs, resolve_and_pin_client,
     validate_ip_global, validate_remote_url_host,
+};
+pub use url::{
+    UrlError, ensure_trailing_slash, is_loopback_ip_url, is_loopback_url, normalize_origin,
+    redact_url, reject_insecure_bearer, same_origin, validate_base_url,
 };

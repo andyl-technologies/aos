@@ -23,6 +23,7 @@ use anyhow::{Context, Result};
 use serde::Deserialize;
 
 use crate::validate_base_url;
+use aos_http::url::ensure_trailing_slash;
 
 /// Per-request timeout for the login exchange.
 const LOGIN_TIMEOUT_SECS: u64 = 30;
@@ -98,7 +99,7 @@ pub async fn exchange_token(base_url: &str, provisioning_secret: &str) -> Result
     // Reuse the shared base-URL validation (http(s) scheme, parseable) so a
     // typo fails fast with the same message as the ConnectRPC clients.
     let base = validate_base_url(base_url)?;
-    let url = format!("{}oauth2/token", ensure_trailing_slash(&base.to_string()));
+    let url = format!("{}oauth2/token", ensure_trailing_slash(base.as_str()));
 
     let client = oauth_client()?;
 
@@ -128,7 +129,7 @@ pub async fn start_device_authorization(
     let base = validate_base_url(base_url)?;
     let url = format!(
         "{}oauth2/device_authorization",
-        ensure_trailing_slash(&base.to_string())
+        ensure_trailing_slash(base.as_str())
     );
     let client = oauth_client()?;
     let permission = permissions.join(" ");
@@ -155,7 +156,7 @@ pub async fn start_device_authorization(
 /// expired grant, unsupported response, or malformed token response.
 pub async fn poll_device_token(base_url: &str, device_code: &str) -> Result<DeviceTokenPoll> {
     let base = validate_base_url(base_url)?;
-    let url = format!("{}oauth2/token", ensure_trailing_slash(&base.to_string()));
+    let url = format!("{}oauth2/token", ensure_trailing_slash(base.as_str()));
     let response = oauth_client()?
         .post(&url)
         .form(&[
@@ -200,7 +201,7 @@ pub async fn poll_device_token(base_url: &str, device_code: &str) -> Result<Devi
 /// replayed refresh credential, or malformed token response.
 pub async fn refresh_token(base_url: &str, refresh_token: &str) -> Result<TokenGrant> {
     let base = validate_base_url(base_url)?;
-    let url = format!("{}oauth2/token", ensure_trailing_slash(&base.to_string()));
+    let url = format!("{}oauth2/token", ensure_trailing_slash(base.as_str()));
     let response = oauth_client()?
         .post(&url)
         .form(&[
@@ -223,7 +224,7 @@ pub async fn refresh_token(base_url: &str, refresh_token: &str) -> Result<TokenG
 /// revocation request.
 pub async fn revoke_refresh_token(base_url: &str, refresh_token: &str) -> Result<()> {
     let base = validate_base_url(base_url)?;
-    let url = format!("{}oauth2/revoke", ensure_trailing_slash(&base.to_string()));
+    let url = format!("{}oauth2/revoke", ensure_trailing_slash(base.as_str()));
     let response = oauth_client()?
         .post(&url)
         .form(&[
@@ -284,14 +285,4 @@ async fn require_success(
             format!(": {detail}")
         }
     )
-}
-
-/// Returns `s` with a single trailing slash so `format!("{base}oauth2/token")`
-/// joins cleanly whether or not the caller's URL already ended in `/`.
-fn ensure_trailing_slash(s: &str) -> String {
-    if s.ends_with('/') {
-        s.to_string()
-    } else {
-        format!("{s}/")
-    }
 }

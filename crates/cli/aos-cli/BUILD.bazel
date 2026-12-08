@@ -48,6 +48,7 @@ rust_library(
         "//crates/cli/aos-nix-docs:aos_nix_docs",
         "//crates/core/aos-core:aos_core",
         "//crates/core/aos-fs:aos_fs",
+        "//crates/core/aos-http:aos_http",
         "//crates/hub/aos-hub-api:aos_hub_api",
         "//crates/hub/aos-hub-client:aos_hub_client",
         "//crates/modules/aos-module-docs:aos_module_docs",

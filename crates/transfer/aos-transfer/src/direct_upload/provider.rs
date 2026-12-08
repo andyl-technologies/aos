@@ -483,18 +483,8 @@ pub(super) fn checked_origin(value: &str) -> Result<String, ProviderError> {
     if value.len() > 2048 {
         return Err(ProviderError::InvalidGrant);
     }
-    let url = Url::parse(value).map_err(|_| ProviderError::InvalidGrant)?;
-    if url.scheme() != "https"
-        || url.host_str().is_none()
-        || !url.username().is_empty()
-        || url.password().is_some()
-        || url.query().is_some()
-        || url.fragment().is_some()
-        || url.path() != "/"
-    {
-        return Err(ProviderError::InvalidGrant);
-    }
-    let origin = url.origin().ascii_serialization();
+    let origin =
+        aos_http::url::normalize_origin(value, true).map_err(|_| ProviderError::InvalidGrant)?;
     if value != origin && value != format!("{origin}/") {
         return Err(ProviderError::InvalidGrant);
     }
