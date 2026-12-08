@@ -675,4 +675,204 @@ mod tests {
         assert!(verify_journal_pair(&state, None, Some(&wrong_policy)).is_err());
         Ok(())
     }
+
+    #[test]
+    fn event_validate_for_journal_enforces_body_and_depth_limits() {
+        let small = Event::Pruned { sequence: 1 };
+        assert!(small.validate_for_journal(JournalLimits::default()).is_ok());
+
+        let tiny_body = JournalLimits {
+            max_body_bytes: 8,
+            ..JournalLimits::default()
+        };
+        assert!(small.validate_for_journal(tiny_body).is_err());
+
+        let deep_doc = json!({"a": {"b": {"c": {"d": 1}}}});
+        let deep_event = Event::Prepared {
+            sequence: 1,
+            document: deep_doc,
+            packages: ResolvedPackages {
+                system: "x86_64-linux".to_owned(),
+                artifacts: Vec::new(),
+                modules: Vec::new(),
+            },
+            policy: ExecutionPolicy::Complete,
+        };
+        let shallow_limits = JournalLimits {
+            max_depth: 3,
+            ..JournalLimits::default()
+        };
+        assert!(deep_event.validate_for_journal(shallow_limits).is_err());
+    }
+
+    #[test]
+    fn pending_accessors_and_pruning_gates_follow_state_transitions() -> Result<()> {
+        let first = empty_deployment(&["profile", "gates"], "v1")?;
+        let second = empty_deployment(&["profile", "gates"], "v2")?;
+        let mut state = GenerationState::default();
+
+        assert!(state.pending_deployment().is_none());
+        assert_eq!(state.pending_sequence(), None);
+        assert_eq!(state.next_sequence()?, 1);
+
+        state.replay(&prepared_event(1, &first, ExecutionPolicy::Complete)?)?;
+        assert_eq!(state.pending_sequence(), Some(1));
+        assert_eq!(
+            state.pending_deployment().map(|d| d.id().unwrap()),
+            Some(first.id()?)
+        );
+        assert!(state.next_reconciliation_attempt().is_err());
+
+        state.replay(&Event::Committed {
+            sequence: 1,
+            outputs: BTreeMap::new(),
+            deferred: BTreeSet::new(),
+        })?;
+        assert!(state.pending_deployment().is_none());
+        assert_eq!(state.next_reconciliation_attempt()?, 1);
+
+        let content1 = first.id()?;
+        state.replay(&Event::ReconciliationPrepared {
+            sequence: 1,
+            attempt: 1,
+            content: content1.clone(),
+            policy: ExecutionPolicy::Installation,
+        })?;
+        assert_eq!(state.pending_sequence(), Some(1));
+        assert_eq!(
+            state.pending_deployment().map(|d| d.id().unwrap()),
+            Some(content1.clone())
+        );
+        assert_eq!(
+            state.reconciliation.as_ref().map(Reconciliation::identity),
+            Some(format!("reconcile-1-1-{content1}"))
+        );
+        assert!(state.next_sequence().is_err());
+        assert!(state.next_reconciliation_attempt().is_err());
+
+        state.replay(&Event::Reconciled {
+            sequence: 1,
+            attempt: 1,
+            outputs: BTreeMap::new(),
+            deferred: BTreeSet::new(),
+        })?;
+        assert_eq!(state.next_reconciliation_attempt()?, 2);
+
+        state.replay(&prepared_event(2, &second, ExecutionPolicy::Complete)?)?;
+        state.replay(&Event::Committed {
+            sequence: 2,
+            outputs: BTreeMap::new(),
+            deferred: BTreeSet::new(),
+        })?;
+        state.replay(&Event::Pruning { sequence: 1 })?;
+        assert!(state.next_sequence().is_err());
+        assert!(state.next_reconciliation_attempt().is_err());
+        assert!(
+            state
+                .replay(&prepared_event(3, &first, ExecutionPolicy::Complete)?)
+                .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn verify_journal_pair_checks_active_pending_and_reconciliation_journals() -> Result<()> {
+        let first = empty_deployment(&["profile", "active"], "v1")?;
+        let second = empty_deployment(&["profile", "active"], "v2")?;
+        let mut state = GenerationState::default();
+
+        // Active pending publication checks identity, graph document, and policy.
+        state.replay(&prepared_event(1, &first, ExecutionPolicy::Installation)?)?;
+        let pending_id = package_identity(1, &first.id()?);
+        verify_journal_pair(
+            &state,
+            Some((
+                &pending_id,
+                first.graph().document(),
+                ExecutionPolicy::Installation,
+            )),
+            None,
+        )?;
+        assert!(
+            verify_journal_pair(
+                &state,
+                Some((
+                    &pending_id,
+                    first.graph().document(),
+                    ExecutionPolicy::Complete,
+                )),
+                None,
+            )
+            .is_err()
+        );
+        assert!(
+            verify_journal_pair(
+                &state,
+                Some((
+                    &pending_id,
+                    &json!({"schema": "aos.activation.graph", "nodes": {}, "order": ["x"]}),
+                    ExecutionPolicy::Installation,
+                )),
+                None,
+            )
+            .is_err()
+        );
+
+        // Completed receipt matching pending generation is accepted before commit.
+        let pending_receipt = CompletedTransaction {
+            transaction: pending_id.clone(),
+            content: ExecutionPolicy::Installation
+                .content_fingerprint(first.graph(), first.retire())?,
+            policy: ExecutionPolicy::Installation,
+            outputs: BTreeMap::new(),
+            deferred: BTreeSet::new(),
+        };
+        verify_journal_pair(&state, None, Some(&pending_receipt))?;
+
+        state.replay(&Event::Committed {
+            sequence: 1,
+            outputs: BTreeMap::new(),
+            deferred: BTreeSet::new(),
+        })?;
+
+        // Active reconciliation verifies reconcile identity and policy.
+        let content1 = first.id()?;
+        state.replay(&Event::ReconciliationPrepared {
+            sequence: 1,
+            attempt: 1,
+            content: content1.clone(),
+            policy: ExecutionPolicy::Complete,
+        })?;
+        let reconcile_id = format!("reconcile-1-1-{content1}");
+        let reconcile_receipt = CompletedTransaction {
+            transaction: reconcile_id.clone(),
+            content: ExecutionPolicy::Complete
+                .content_fingerprint(first.graph(), first.retire())?,
+            policy: ExecutionPolicy::Complete,
+            outputs: BTreeMap::new(),
+            deferred: BTreeSet::new(),
+        };
+        verify_journal_pair(
+            &state,
+            Some((
+                &reconcile_id,
+                first.graph().document(),
+                ExecutionPolicy::Complete,
+            )),
+            Some(&reconcile_receipt),
+        )?;
+        assert!(
+            verify_journal_pair(
+                &state,
+                Some((
+                    &package_identity(2, &second.id()?),
+                    first.graph().document(),
+                    ExecutionPolicy::Complete,
+                )),
+                Some(&reconcile_receipt),
+            )
+            .is_err()
+        );
+        Ok(())
+    }
 }

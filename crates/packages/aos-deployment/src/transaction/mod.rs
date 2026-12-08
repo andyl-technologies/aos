@@ -779,4 +779,45 @@ mod tests {
         assert_eq!(clean.generations().len(), 1);
         Ok(())
     }
+
+    #[test]
+    fn apply_rejects_scope_change_and_converge_reconciles_unchanged_deployment() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let limits = journal_limits();
+        let cancel = CancellationToken::default();
+        let first = empty_deployment(&["profile", "alpha"], "v1")?;
+        let second = empty_deployment(&["profile", "alpha"], "v2")?;
+        let wrong_scope = empty_deployment(&["profile", "beta"], "v1")?;
+
+        // Inspecting an uninitialized directory fails closed without creating files.
+        assert!(inspect(dir.path(), limits).is_err());
+
+        let mut tx = Transactions::open(dir.path(), MockStore::default(), limits)?;
+        assert!(tx.current().is_none());
+        assert!(tx.pending().is_none());
+        assert_eq!(tx.pending_sequence(), None);
+        assert_eq!(tx.pending_policy(), None);
+        assert!(tx.pending_live_package()?.is_none());
+        assert!(!tx.pending_reconciliation());
+
+        let gen1 = tx.converge(&first, &cancel)?;
+        assert_eq!(gen1.sequence, 1);
+
+        // Converging the exact same content reconciles in place without publishing gen 2.
+        let converged_same = tx.converge(&first, &cancel)?;
+        assert_eq!(converged_same.sequence, 1);
+        assert_eq!(tx.generations().len(), 1);
+
+        // Switching scope inside an established journal directory fails closed.
+        let scope_err = tx
+            .apply(&wrong_scope, &cancel)
+            .expect_err("scope change must fail");
+        assert!(scope_err.to_string().contains("different installation scope"));
+
+        // Converging changed content publishes generation 2.
+        let gen2 = tx.converge(&second, &cancel)?;
+        assert_eq!(gen2.sequence, 2);
+        assert_eq!(tx.generations().len(), 2);
+        Ok(())
+    }
 }
