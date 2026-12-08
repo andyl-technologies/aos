@@ -135,13 +135,13 @@ theorem Agree.refl (k : Skew) (a : Nat) : Agree k a a :=
   ⟨Nat.le_add_right a k.bound, Nat.le_add_right a k.bound⟩
 
 /-- Agreement does not depend on which reading is named first. -/
-theorem Agree.symm {k : Skew} {a b : Nat} (h : Agree k a b) : Agree k b a :=
-  ⟨h.2, h.1⟩
+theorem Agree.symm {k : Skew} {a b : Nat} (agree : Agree k a b) : Agree k b a :=
+  ⟨agree.2, agree.1⟩
 
 /-- Readings that respect a bound respect every looser bound. -/
-theorem Agree.weaken {k wider : Skew} {a b : Nat} (h : Agree k a b)
+theorem Agree.weaken {k wider : Skew} {a b : Nat} (agree : Agree k a b)
     (looser : k.bound ≤ wider.bound) : Agree wider a b := by
-  have ⟨ab, ba⟩ := h
+  have ⟨_, _⟩ := agree
   exact ⟨by omega, by omega⟩
 
 /-- Under the deployed bound, readings five seconds apart agree and readings
@@ -253,18 +253,19 @@ def Allowed (c : Clocks α) : Event α → Prop
   | .advance a to => c a ≤ to
   | .elapse _ => True
 
+variable [DecidableEq α]
+
 /-- The readings after a change. -/
-def apply [DecidableEq α] (c : Clocks α) : Event α → Clocks α
+def apply (c : Clocks α) : Event α → Clocks α
   | .advance a to => fun b => if b = a then to else c b
   | .elapse seconds => fun b => c b + seconds
 
 /-- One change of the clocks. -/
-def Step [DecidableEq α] (c d : Clocks α) : Prop :=
+def Step (c d : Clocks α) : Prop :=
   ∃ e, Allowed c e ∧ d = apply c e
 
 /-- No actor's clock moves backwards in one change. -/
-theorem step_monotone [DecidableEq α] {c d : Clocks α} (step : Step c d) (a : α) :
-    c a ≤ d a := by
+theorem step_monotone {c d : Clocks α} (step : Step c d) (a : α) : c a ≤ d a := by
   obtain ⟨e, allowed, rfl⟩ := step
   cases e with
   | advance b to =>
@@ -275,15 +276,14 @@ theorem step_monotone [DecidableEq α] {c d : Clocks α} (step : Step c d) (a : 
   | elapse seconds => exact Nat.le_add_right _ _
 
 /-- No actor's clock moves backwards in a run. -/
-theorem reach_monotone [DecidableEq α] {c d : Clocks α} (run : Star Step c d) (a : α) :
-    c a ≤ d a := by
+theorem reach_monotone {c d : Clocks α} (run : Star Step c d) (a : α) : c a ≤ d a := by
   induction run with
   | refl => exact Nat.le_refl _
   | tail _ step ih => exact Nat.le_trans ih (step_monotone step a)
 
 /-- Time passing for everyone keeps a bound that already holds. -/
-theorem elapse_keeps_within [DecidableEq α] {k : Skew} {c : Clocks α} (within : Within k c)
-    (seconds : Nat) : Within k (apply c (.elapse seconds)) := by
+theorem elapse_keeps_within {k : Skew} {c : Clocks α} (within : Within k c) (seconds : Nat) :
+    Within k (apply c (.elapse seconds)) := by
   intro a b
   have ⟨_, _⟩ := within a b
   simp only [apply, Agree]
@@ -296,8 +296,9 @@ the protocol. -/
 theorem advance_can_break_within :
     ∃ (c : Clocks Bool) (e : Event Bool),
       Within Skew.standard c ∧ Allowed c e ∧ ¬ Within Skew.standard (apply c e) := by
-  refine ⟨fun _ => 0, .advance true 60, fun a b => Agree.refl _ _, Nat.zero_le _, fun within => ?_⟩
-  have h := (within true false).1
-  simp [apply, Skew.standard] at h
+  refine ⟨fun _ => 0, .advance true 60, fun _ _ => Agree.refl _ _, Nat.zero_le _, ?_⟩
+  intro within
+  have ahead := (within true false).1
+  simp [apply, Skew.standard] at ahead
 
 end Hub.Clock

@@ -82,9 +82,9 @@ excludes it by the invariant.
 
 ## Theorems
 
-* `Run.reaches`, `Run.invariant`: every later position of a run is reachable
-  from every earlier one, so an invariant that holds at one position holds at
-  every later one.
+* `Run.reaches`, `Run.reaches_le`, `Run.invariant`: every later position of a
+  run is reachable from every earlier one, so an invariant that holds at one
+  position holds at every later one.
 * `Run.fromState`: a state with nothing forced to happen has a run, the one
   that stutters forever.
 * `weaklyFair_of_disabled`: an action that is disabled from some position on
@@ -128,14 +128,18 @@ theorem Run.reaches (r : Run step) (n : Nat) : ∀ k, Star step (r.state n) (r.s
       rw [position, same]
       exact earlier
 
+/-- A position of a run is reachable from every position at or before it. -/
+theorem Run.reaches_le (r : Run step) {n m : Nat} (le : n ≤ m) :
+    Star step (r.state n) (r.state m) := by
+  have reach := r.reaches n (m - n)
+  rwa [Nat.add_sub_cancel' le] at reach
+
 /-- An invariant that holds at one position of a run holds at every later
 position. -/
 theorem Run.invariant (r : Run step) {inv : σ → Prop}
     (preserve : ∀ s t, inv s → step s t → inv t) {n m : Nat} (le : n ≤ m)
-    (holds : inv (r.state n)) : inv (r.state m) := by
-  have reach := r.reaches n (m - n)
-  rw [Nat.add_sub_cancel' le] at reach
-  exact Star.invariant preserve reach holds
+    (holds : inv (r.state n)) : inv (r.state m) :=
+  Star.invariant preserve (r.reaches_le le) holds
 
 /-- The run that stays in one state forever. -/
 def Run.fromState (step : σ → σ → Prop) (s : σ) : Run step :=
@@ -177,11 +181,9 @@ theorem Eventually.later {r : Run step} {goal : σ → Prop} {n m : Nat} (le : n
 /-- A goal that is eventual on a run is reachable from the position it is
 eventual from. -/
 theorem Eventually.canReach {r : Run step} {goal : σ → Prop} {n : Nat}
-    (eventual : Eventually r goal n) : CanReach step goal (r.state n) := by
-  obtain ⟨m, le, holds⟩ := eventual
-  have reach := r.reaches n (m - n)
-  rw [Nat.add_sub_cancel' le] at reach
-  exact ⟨_, reach, holds⟩
+    (eventual : Eventually r goal n) : CanReach step goal (r.state n) :=
+  let ⟨_, le, holds⟩ := eventual
+  ⟨_, r.reaches_le le, holds⟩
 
 /-! ## The leads-to rule -/
 

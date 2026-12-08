@@ -25,7 +25,9 @@ namespace Hub
 
 /-- The reflexive transitive closure of a step relation. -/
 inductive Star {σ : Type} (step : σ → σ → Prop) : σ → σ → Prop where
+  /-- The run of no steps. -/
   | refl (s : σ) : Star step s s
+  /-- A run followed by one more step. -/
   | tail {s t u : σ} : Star step s t → step t u → Star step s u
 
 namespace Star
@@ -38,21 +40,21 @@ theorem invariant {inv : σ → Prop} (preserve : ∀ s t, inv s → step s t �
     {s t : σ} (reach : Star step s t) (init : inv s) : inv t := by
   induction reach with
   | refl => exact init
-  | tail _ hstep ih => exact preserve _ _ ih hstep
+  | tail _ last ih => exact preserve _ _ ih last
 
 /-- One step is a run. -/
-theorem single {s t : σ} (h : step s t) : Star step s t :=
-  .tail (.refl s) h
+theorem single {s t : σ} (one : step s t) : Star step s t :=
+  .tail (.refl s) one
 
 /-- Runs compose. -/
 theorem trans {s t u : σ} (first : Star step s t) (second : Star step t u) : Star step s u := by
   induction second with
   | refl => exact first
-  | tail _ hstep ih => exact .tail ih hstep
+  | tail _ last ih => exact .tail ih last
 
 /-- A step followed by a run is a run. -/
-theorem head {s t u : σ} (h : step s t) (rest : Star step t u) : Star step s u :=
-  trans (single h) rest
+theorem head {s t u : σ} (first : step s t) (rest : Star step t u) : Star step s u :=
+  trans (single first) rest
 
 end Star
 
@@ -65,18 +67,18 @@ namespace CanReach
 variable {σ : Type} {step : σ → σ → Prop} {good : σ → Prop}
 
 /-- A goal that already holds can be reached. -/
-theorem now {s : σ} (h : good s) : CanReach step good s :=
-  ⟨s, .refl s, h⟩
+theorem now {s : σ} (holds : good s) : CanReach step good s :=
+  ⟨s, .refl s, holds⟩
 
 /-- A goal reachable from a later state is reachable from an earlier one. -/
 theorem extend {s t : σ} (run : Star step s t) (later : CanReach step good t) :
     CanReach step good s :=
-  let ⟨u, rest, h⟩ := later
-  ⟨u, run.trans rest, h⟩
+  let ⟨u, rest, holds⟩ := later
+  ⟨u, run.trans rest, holds⟩
 
 /-- A goal reachable after one step is reachable. -/
-theorem after {s t : σ} (h : step s t) (later : CanReach step good t) : CanReach step good s :=
-  extend (.single h) later
+theorem after {s t : σ} (one : step s t) (later : CanReach step good t) : CanReach step good s :=
+  extend (.single one) later
 
 end CanReach
 

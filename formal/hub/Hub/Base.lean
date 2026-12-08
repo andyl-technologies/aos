@@ -16,8 +16,8 @@ The types every module uses for time, versions, and keyed state.
 
 ## Theorems
 
-* `Map.empty_get`, `Map.set_same`, `Map.set_other`, `Map.erase_same`, `Map.erase_other`: what a
-  lookup returns after a write or a delete.
+* `Map.empty_get`, `Map.set_same`, `Map.set_other`, `Map.erase_same`,
+  `Map.erase_other`: what a lookup returns after a write or a delete.
 -/
 
 namespace Hub
@@ -38,6 +38,7 @@ variable {κ ν : Type}
 /-- The map holding nothing. -/
 def empty : Map κ ν := fun _ => none
 
+/-- The empty map holds nothing at any key. -/
 @[simp] theorem empty_get (k : κ) : (empty : Map κ ν) k = none := rfl
 
 variable [DecidableEq κ]
@@ -50,17 +51,22 @@ def set (m : Map κ ν) (k : κ) (v : ν) : Map κ ν :=
 def erase (m : Map κ ν) (k : κ) : Map κ ν :=
   fun j => if j = k then none else m j
 
+/-- A written key reads back the value written. -/
 @[simp] theorem set_same (m : Map κ ν) (k : κ) (v : ν) : m.set k v k = some v := by
   simp [set]
 
-@[simp] theorem set_other (m : Map κ ν) {j k : κ} (v : ν) (h : j ≠ k) : m.set k v j = m j := by
-  simp [set, h]
+/-- A write leaves every other key alone. -/
+@[simp] theorem set_other (m : Map κ ν) {j k : κ} (v : ν) (apart : j ≠ k) :
+    m.set k v j = m j := by
+  simp [set, apart]
 
+/-- A deleted key reads back nothing. -/
 @[simp] theorem erase_same (m : Map κ ν) (k : κ) : m.erase k k = none := by
   simp [erase]
 
-@[simp] theorem erase_other (m : Map κ ν) {j k : κ} (h : j ≠ k) : m.erase k j = m j := by
-  simp [erase, h]
+/-- A delete leaves every other key alone. -/
+@[simp] theorem erase_other (m : Map κ ν) {j k : κ} (apart : j ≠ k) : m.erase k j = m j := by
+  simp [erase, apart]
 
 end Map
 
