@@ -690,6 +690,7 @@ name = "aos-hub-client"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "aos-core",
  "aos-http",
  "aos-hub-api",
  "aos-transfer",
@@ -1684,6 +1685,7 @@ name = "aos-transfer"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "aos-core",
  "aos-fs",
  "aos-http",
  "aos-hub-api",

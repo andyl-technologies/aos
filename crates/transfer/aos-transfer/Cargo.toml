@@ -44,6 +44,7 @@ direct-upload = [
 ]
 
 [dependencies]
+aos-core = { workspace = true }
 aos-fs = { workspace = true, optional = true }
 aos-http = { workspace = true, optional = true }
 aos-hub-api = { workspace = true, optional = true }

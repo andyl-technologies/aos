@@ -21,7 +21,6 @@
 //! version 1 (`AOSJNL1`), fails with [`JournalError::UnsupportedFormat`].
 
 use std::fmt;
-use std::io::{self, Write};
 
 use aos_core::{Sha256Digest, json, limits::JsonLimits};
 use serde::Serialize;
@@ -286,39 +285,12 @@ fn preflight_encoded_size<T>(value: &T, limit: usize) -> Result<(), PreflightErr
 where
     T: Serialize,
 {
-    let mut writer = LimitedWriter {
-        remaining: limit,
-        exceeded: false,
-    };
+    let mut writer = aos_core::io::LimitedWriter::counting(limit as u64);
     let result = serde_json::to_writer(&mut writer, value);
-    if writer.exceeded {
+    if writer.exceeded() {
         return Err(PreflightError::Limit);
     }
     result.map_err(PreflightError::Serialize)
-}
-
-struct LimitedWriter {
-    remaining: usize,
-    exceeded: bool,
-}
-
-impl Write for LimitedWriter {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        if bytes.len() > self.remaining {
-            self.exceeded = true;
-            return Err(io::Error::new(
-                io::ErrorKind::FileTooLarge,
-                "serialized value exceeds configured byte limit",
-            ));
-        }
-
-        self.remaining -= bytes.len();
-        Ok(bytes.len())
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
 }
 
 /// A complete header that passed structural and checksum validation.

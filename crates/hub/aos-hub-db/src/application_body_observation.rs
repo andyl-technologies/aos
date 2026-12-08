@@ -9,7 +9,6 @@ use axum::response::Response;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 use std::future::Future;
-use std::io::{self, Write};
 
 pub mod publication;
 pub mod rpc;
@@ -177,29 +176,6 @@ pub fn enabled() -> bool {
     }
 }
 
-struct HashWriter {
-    digest: Sha256,
-    bytes: u64,
-    maximum: u64,
-}
-
-impl Write for HashWriter {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        let next = self
-            .bytes
-            .checked_add(bytes.len() as u64)
-            .filter(|value| *value <= self.maximum)
-            .ok_or_else(|| io::Error::other("encoder commitment exceeds bound"))?;
-        self.digest.update(bytes);
-        self.bytes = next;
-        Ok(bytes.len())
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
-}
-
 pub fn canonical(value: &impl Serialize, maximum: u64) -> Option<EncodedImage> {
     if !enabled() {
         return None;
@@ -209,15 +185,12 @@ pub fn canonical(value: &impl Serialize, maximum: u64) -> Option<EncodedImage> {
 
 // Validation remains usable outside an emission scope; this helper emits no record.
 fn canonical_image(value: &impl Serialize, maximum: u64) -> Option<EncodedImage> {
-    let mut writer = HashWriter {
-        digest: Sha256::new(),
-        bytes: 0,
-        maximum,
-    };
+    let mut writer = aos_core::io::LimitedWriter::new(aos_core::io::Sha256Writer::sink(), maximum);
     serde_json::to_writer(&mut writer, value).ok()?;
+    let (_, digest, byte_size) = writer.into_inner().finalize();
     Some(EncodedImage {
-        byte_size: writer.bytes.to_string(),
-        sha256: hex::encode(writer.digest.finalize()),
+        byte_size: byte_size.to_string(),
+        sha256: digest.hex(),
     })
 }
 

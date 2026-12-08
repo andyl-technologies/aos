@@ -212,18 +212,14 @@ fn decompress_nar_bounded(
 }
 
 fn read_to_end_bounded<R: std::io::Read>(reader: R, size_limit: usize) -> Result<Vec<u8>> {
-    use std::io::Read as _;
-
-    let mut output = Vec::new();
-    reader
-        .take((size_limit as u64).saturating_add(1))
-        .read_to_end(&mut output)
-        .context("decompressing NAR")?;
-    if output.len() > size_limit {
-        anyhow::bail!("decompressed NAR exceeds the {size_limit}-byte size limit");
-    }
-
-    Ok(output)
+    aos_core::io::read_bounded(reader, size_limit).map_err(|error| match error {
+        aos_core::io::BoundedReadError::ExceedsLimit { limit } => {
+            anyhow::anyhow!("decompressed NAR exceeds the {limit}-byte size limit")
+        }
+        aos_core::io::BoundedReadError::Io(source) => {
+            anyhow::Error::new(source).context("decompressing NAR")
+        }
+    })
 }
 
 fn sha256_hash_matches(declared: &str, digest: &[u8]) -> Option<bool> {

@@ -35,7 +35,7 @@ impl RpcService {
     pub fn require_claims(&self, auth: Option<&str>) -> Result<Claims, RpcError> {
         let header =
             auth.ok_or_else(|| RpcError::Unauthenticated("missing Authorization header".into()))?;
-        let token = header.strip_prefix("Bearer ").ok_or_else(|| {
+        let token = aos_core::net::extract_bearer_token(header).ok_or_else(|| {
             RpcError::Unauthenticated("Authorization header must start with Bearer".into())
         })?;
         self.jwt_keys

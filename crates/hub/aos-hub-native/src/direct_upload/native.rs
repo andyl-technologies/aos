@@ -111,7 +111,7 @@ impl NativeDirectUpload {
         let authorization = authorizations
             .next()
             .and_then(|header| header.to_str().ok())
-            .and_then(|value| value.strip_prefix("Bearer "))
+            .and_then(aos_core::net::extract_bearer_token)
             .ok_or(StatusCode::UNAUTHORIZED)?;
         if authorizations.next().is_some() {
             return Err(StatusCode::UNAUTHORIZED);

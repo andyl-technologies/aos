@@ -150,8 +150,7 @@ pub fn create_access_token(
 /// signature is invalid, the token is expired, or the claims cannot be
 /// deserialized.
 pub fn claims_from_bearer_header(auth_header: &str, secret: &[u8]) -> Result<Claims> {
-    let token = auth_header
-        .strip_prefix("Bearer ")
+    let token = aos_core::net::extract_bearer_token(auth_header)
         .context("Authorization header must start with Bearer")?;
 
     let mut validation = Validation::new(Algorithm::HS256);
@@ -317,7 +316,7 @@ pub async fn oauth2_token_handler(
         return (StatusCode::UNAUTHORIZED, "missing Authorization header").into_response();
     };
 
-    let Some(secret) = auth_header.strip_prefix("Bearer ") else {
+    let Some(secret) = aos_core::net::extract_bearer_token(auth_header) else {
         return (
             StatusCode::UNAUTHORIZED,
             "Authorization header must start with Bearer",

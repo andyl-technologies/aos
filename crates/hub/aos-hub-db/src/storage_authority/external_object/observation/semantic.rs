@@ -10,8 +10,6 @@
 //!  profile_selector,expected_profile_fingerprint}
 //! ```
 
-use std::io::{self, Write};
-
 use anyhow::{ensure, Result};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
@@ -260,33 +258,9 @@ fn valid_digest(value: &str) -> bool {
 }
 
 fn encode<T: Serialize>(value: &T, maximum: usize) -> Result<Vec<u8>> {
-    let mut writer = BoundedEncoding {
-        bytes: Vec::new(),
-        maximum,
-    };
+    let mut writer = aos_core::io::LimitedWriter::new(Vec::new(), maximum as u64);
     serde_json::to_writer(&mut writer, value)?;
-    Ok(writer.bytes)
-}
-
-struct BoundedEncoding {
-    bytes: Vec<u8>,
-    maximum: usize,
-}
-
-impl Write for BoundedEncoding {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        self.bytes
-            .len()
-            .checked_add(bytes.len())
-            .filter(|length| *length <= self.maximum)
-            .ok_or_else(|| io::Error::other("semantic encoding oversized"))?;
-        self.bytes.extend_from_slice(bytes);
-        Ok(bytes.len())
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
+    Ok(writer.into_inner())
 }
 
 #[cfg(test)]

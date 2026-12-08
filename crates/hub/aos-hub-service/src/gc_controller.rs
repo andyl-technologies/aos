@@ -290,8 +290,15 @@ fn deletion_request_id(job: &ObjectDeletionJobRecord) -> String {
 }
 
 fn retry_delay(initial: i64, maximum: i64, attempt: i64) -> i64 {
-    let shift = u32::try_from(attempt.saturating_sub(1).min(62)).unwrap_or(62);
-    initial.checked_shl(shift).unwrap_or(maximum).min(maximum)
+    let base = std::time::Duration::from_secs(u64::try_from(initial.max(0)).unwrap_or(0));
+    let cap = std::time::Duration::from_secs(u64::try_from(maximum.max(0)).unwrap_or(0));
+    let step = u32::try_from(attempt.saturating_sub(1).max(0)).unwrap_or(u32::MAX);
+    i64::try_from(
+        aos_core::retry::ExponentialBackoff::new(base, cap)
+            .delay_for_attempt(step)
+            .as_secs(),
+    )
+    .unwrap_or(maximum)
 }
 
 #[allow(clippy::type_complexity)]

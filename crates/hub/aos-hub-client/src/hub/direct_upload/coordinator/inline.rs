@@ -386,9 +386,8 @@ fn more_severe(current: Option<DirectClientError>, next: DirectClientError) -> D
 
 /// Returns the pause before inline replay `attempt`, counting the first as 1.
 fn inline_retry_delay(attempt: u32) -> Duration {
-    INLINE_RETRY_INITIAL_DELAY
-        .saturating_mul(1u32 << attempt.saturating_sub(1).min(16))
-        .min(INLINE_RETRY_MAXIMUM_DELAY)
+    aos_core::retry::ExponentialBackoff::new(INLINE_RETRY_INITIAL_DELAY, INLINE_RETRY_MAXIMUM_DELAY)
+        .delay_for_attempt(attempt.saturating_sub(1))
 }
 
 #[cfg(test)]

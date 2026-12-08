@@ -14,6 +14,7 @@ PACKAGE = aos_rust_package(
 )
 
 COMMON_DEPS = [
+    "//crates/core/aos-core:aos_core",
     "//crates/core/aos-http:aos_http",
     "@aos_crates//:anyhow",
     "@aos_crates//:aws-config",

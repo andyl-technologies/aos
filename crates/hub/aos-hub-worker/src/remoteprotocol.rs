@@ -7,7 +7,6 @@
 
 use anyhow::{Context as _, Result};
 use serde::{Deserialize, Serialize};
-use subtle::ConstantTimeEq as _;
 
 use aos_hub_db::value::Row;
 use aos_hub_db::value::Value;
@@ -25,7 +24,7 @@ pub(crate) fn constant_time_secret_eq(expected: &str, supplied: &str) -> bool {
     if expected.is_empty() {
         return false;
     }
-    bool::from(expected.as_bytes().ct_eq(supplied.as_bytes()))
+    aos_core::crypto::constant_time_secret_eq(expected.as_bytes(), supplied.as_bytes())
 }
 
 /// One serialized SQL operation sent to the database Durable Object.

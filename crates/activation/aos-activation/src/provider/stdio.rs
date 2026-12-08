@@ -64,19 +64,15 @@ where
 ///
 /// Returns an error when reading fails or the payload exceeds `max_bytes`.
 pub fn read_bounded_document(reader: impl Read, max_bytes: u64) -> Result<Vec<u8>> {
-    let mut input = Vec::new();
-    let limit = max_bytes
-        .checked_add(1)
-        .context("invocation byte bound overflow")?;
-    reader
-        .take(limit)
-        .read_to_end(&mut input)
-        .context("reading bounded invocation")?;
-    ensure!(
-        u64::try_from(input.len()).unwrap_or(u64::MAX) <= max_bytes,
-        "invocation exceeds the canonical ability document bound"
-    );
-    Ok(input)
+    let limit = usize::try_from(max_bytes).context("invocation byte bound overflow")?;
+    aos_core::io::read_bounded(reader, limit).map_err(|error| match error {
+        aos_core::io::BoundedReadError::ExceedsLimit { .. } => {
+            anyhow::anyhow!("invocation exceeds the canonical ability document bound")
+        }
+        aos_core::io::BoundedReadError::Io(source) => {
+            anyhow::Error::new(source).context("reading bounded invocation")
+        }
+    })
 }
 
 /// Writes a provider response to `writer`, failing closed beyond `max_bytes`.

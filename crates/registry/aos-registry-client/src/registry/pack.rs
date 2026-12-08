@@ -141,27 +141,17 @@ fn copy_bounded(
     writer: &mut impl Write,
     maximum_bytes: u64,
 ) -> Result<u64> {
-    let mut total = 0u64;
-    let mut buffer = [0u8; 128 * 1024];
-    loop {
-        let read = reader
-            .read(&mut buffer)
-            .context("decompressing zstd pack")?;
-        if read == 0 {
-            break;
+    aos_core::io::copy_bounded(reader, writer, maximum_bytes).map_err(|error| match error {
+        aos_core::io::BoundedCopyError::ExceedsLimit { limit } => {
+            anyhow::anyhow!("decompressed pack exceeds {limit} byte limit")
         }
-        let next = total
-            .checked_add(read as u64)
-            .context("decompressed pack size overflow")?;
-        if next > maximum_bytes {
-            bail!("decompressed pack exceeds {maximum_bytes} byte limit");
+        aos_core::io::BoundedCopyError::Read(source) => {
+            anyhow::Error::new(source).context("decompressing zstd pack")
         }
-        writer
-            .write_all(&buffer[..read])
-            .context("writing decompressed pack")?;
-        total = next;
-    }
-    Ok(total)
+        aos_core::io::BoundedCopyError::Write(source) => {
+            anyhow::Error::new(source).context("writing decompressed pack")
+        }
+    })
 }
 
 /// Complete a thin pack with bases from `repo`.

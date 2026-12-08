@@ -100,7 +100,7 @@ impl HttpTransport {
                 .headers
                 .iter()
                 .find(|(name, _)| name.eq_ignore_ascii_case("authorization"))
-                .and_then(|(_, value)| value.strip_prefix("Bearer "))
+                .and_then(|(_, value)| aos_core::net::extract_bearer_token(value))
                 .map(str::to_owned)
                 .or_else(|| match self.engine.auth().get(&self.origin) {
                     Some(aos_transfer::Credential::Bearer { ref token, .. }) => Some(token.clone()),
@@ -134,7 +134,7 @@ impl HttpTransport {
                 .headers
                 .iter()
                 .find(|(name, _)| name.eq_ignore_ascii_case("authorization"))
-                .and_then(|(_, value)| value.strip_prefix("Bearer "))
+                .and_then(|(_, value)| aos_core::net::extract_bearer_token(value))
                 .map(str::to_owned)
                 .or_else(|| match self.engine.auth().get(&self.origin) {
                     Some(aos_transfer::Credential::Bearer { ref token, .. }) => Some(token.clone()),
