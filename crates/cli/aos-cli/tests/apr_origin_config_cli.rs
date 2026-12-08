@@ -1,5 +1,5 @@
-//! End-to-end coverage for `apr origin config` and the persisted
-//! upload-default fallback used by `apr origin upload`.
+//! End-to-end coverage for `apr origin config`, `apr origin upload`,
+//! authoring clones, and verified signed-channel release workflows.
 
 #[path = "support/cli_harness.rs"]
 mod cli_harness;
@@ -7,20 +7,22 @@ mod cli_harness;
 mod registry_fixture;
 
 use std::fs;
-use std::path::Path;
+use std::path::PathBuf;
 
 use anyhow::{Context, Result};
 use cli_harness::{
-    StaticHttpServer, configure_fixture_git_identity, git_stdout, output_text, run_apm_json as run_aos_package_json,
-    run_apr, run_apr_err, git_supports_sha256,
+    StaticHttpServer, configure_fixture_git_identity, git_stdout, git_supports_sha256, output_text,
+    run_apm_json as run_aos_package_json, run_apr, run_apr_err,
 };
 use registry_fixture::{
     extract_public_key, registry_dir, write_fixture_package_version, write_registry_config,
 };
+use serde_json::Value;
+use tempfile::TempDir;
 
 #[test]
 fn apr_origin_config_requires_registry_config() -> Result<()> {
-    let tmp = tempfile::TempDir::new()?;
+    let tmp = TempDir::new()?;
     let home = tmp.path().join("home");
     fs::create_dir_all(&home)?;
 
@@ -44,7 +46,7 @@ fn apr_origin_config_requires_registry_config() -> Result<()> {
 
 #[test]
 fn apr_origin_config_sets_shows_and_unsets_upload_defaults() -> Result<()> {
-    let tmp = tempfile::TempDir::new()?;
+    let tmp = TempDir::new()?;
     let home = tmp.path().join("home");
     write_registry_config(&home, "core")?;
     let config_path = home.join(".config/apm/registries.d/core.toml");
@@ -124,7 +126,7 @@ fn apr_origin_config_sets_shows_and_unsets_upload_defaults() -> Result<()> {
 
 #[test]
 fn apr_origin_config_rejects_setting_and_unsetting_the_same_field() -> Result<()> {
-    let tmp = tempfile::TempDir::new()?;
+    let tmp = TempDir::new()?;
     let home = tmp.path().join("home");
     write_registry_config(&home, "core")?;
 
@@ -156,7 +158,7 @@ fn apr_origin_config_rejects_setting_and_unsetting_the_same_field() -> Result<()
 
 #[test]
 fn apr_origin_upload_falls_back_to_persisted_upload_urls() -> Result<()> {
-    let tmp = tempfile::TempDir::new()?;
+    let tmp = TempDir::new()?;
     let home = tmp.path().join("home");
     if !git_supports_sha256(&home)? {
         eprintln!("skipping apr origin upload e2e: git cannot initialize a sha256 repository");
@@ -200,7 +202,7 @@ fn apr_origin_upload_falls_back_to_persisted_upload_urls() -> Result<()> {
 
 #[test]
 fn apr_commit_refuses_unsafe_paths_and_pre_staged_changes() -> Result<()> {
-    let tmp = tempfile::TempDir::new()?;
+    let tmp = TempDir::new()?;
     let home = tmp.path().join("home");
     if !git_supports_sha256(&home)? {
         eprintln!("skipping apr commit boundary test: git cannot initialize a sha256 repository");
@@ -208,7 +210,7 @@ fn apr_commit_refuses_unsafe_paths_and_pre_staged_changes() -> Result<()> {
     }
     run_apr(&home, &["create", "core"])?;
     let registry = registry_dir(&home, "core");
-    write_fixture_package(&registry)?;
+    write_fixture_package_version(&registry, "1.0.0")?;
 
     let unsafe_path = run_apr_err(
         &home,
@@ -253,394 +255,105 @@ fn apr_commit_refuses_unsafe_paths_and_pre_staged_changes() -> Result<()> {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn apr_add_authoring_clone_supports_release_upload_workflow() -> Result<()> {
-    let tmp = tempfile::TempDir::new()?;
-    let seed_home = tmp.path().join("seed-home");
-    let maintainer_home = tmp.path().join("maintainer-home");
-    let consumer_home = tmp.path().join("consumer-home");
-    let consumer_system_dir = tmp.path().join("consumer-etc-apm");
-    if !git_supports_sha256(&seed_home)? {
-        eprintln!(
-            "skipping apr add authoring clone e2e: git cannot initialize a sha256 repository"
-        );
+async fn apr_add_authoring_clone_creates_worktree_and_publishes_initial_release() -> Result<()> {
+    let Some(env) = AuthoringCloneEnv::setup().await? else {
         return Ok(());
-    }
+    };
 
-    run_apr(&seed_home, &["create", "origin-default-reg"])?;
-    let seed_registry = registry_dir(&seed_home, "origin-default-reg");
-    let default_branch = git_stdout(
-        &seed_registry,
-        &["symbolic-ref", "--short", "HEAD"],
-        "reading seed registry branch",
-    )?;
-    let remote = tmp.path().join("origin-default.git");
-    git_stdout(
-        tmp.path(),
-        &[
-            "init",
-            "--bare",
-            "--object-format=sha256",
-            remote.to_str().unwrap_or_default(),
-        ],
-        "initializing bare registry origin",
-    )?;
-    git_stdout(
-        &seed_registry,
-        &[
-            "remote",
-            "add",
-            "origin",
-            remote.to_str().unwrap_or_default(),
-        ],
-        "adding registry origin",
-    )?;
-    git_stdout(
-        &seed_registry,
-        &["push", "origin", &default_branch],
-        "pushing seed registry",
-    )?;
-
-    let remote_url = format!("file://{}", remote.display());
-    run_apr(
-        &maintainer_home,
-        &[
-            "add",
-            "--no-verify",
-            &remote_url,
-            "--name",
-            "origin-default-reg",
-            "--branch",
-            &default_branch,
-        ],
-    )?;
-
-    let maintainer_registry = registry_dir(&maintainer_home, "origin-default-reg");
     assert!(
-        maintainer_registry.join(".git").is_dir(),
+        env.maintainer_registry.join(".git").is_dir(),
         "apr add should leave an authoring clone at {}",
-        maintainer_registry.display(),
+        env.maintainer_registry.display(),
     );
     let inside = git_stdout(
-        &maintainer_registry,
+        &env.maintainer_registry,
         &["rev-parse", "--is-inside-work-tree"],
         "checking maintainer clone worktree",
     )?;
     assert_eq!(inside, "true");
     let branch = git_stdout(
-        &maintainer_registry,
+        &env.maintainer_registry,
         &["branch", "--show-current"],
         "checking maintainer clone branch",
     )?;
-    assert_eq!(branch, default_branch);
+    assert_eq!(branch, env.default_branch);
 
-    write_fixture_package(&maintainer_registry)?;
-    configure_fixture_git_identity(&maintainer_registry)?;
     git_stdout(
-        &maintainer_registry,
-        &["add", "packages/f/fixture-tool.toml"],
-        "staging fixture package",
-    )?;
-    git_stdout(
-        &maintainer_registry,
-        &["commit", "-m", "publish fixture package metadata"],
-        "committing fixture package",
-    )?;
-
-    run_apr(
-        &maintainer_home,
-        &["status", "--registry", "origin-default-reg"],
-    )?;
-    let key_output = run_apr(
-        &maintainer_home,
-        &[
-            "keys",
-            "generate",
-            "release",
-            "--registry",
-            "origin-default-reg",
-        ],
-    )?;
-    let release_key = maintainer_home.join(".config/apm/keys/origin-default-reg-release.key");
-    assert!(
-        release_key.exists(),
-        "apr keys generate should write {}",
-        release_key.display(),
-    );
-    // Releases are signed only by active roster keys. The seed registry has an
-    // empty roster, so the maintainer bootstraps it with the generated key.
-    let release_trust_key = extract_public_key(&key_output)?;
-    run_apr(
-        &maintainer_home,
-        &[
-            "keys",
-            "add",
-            "release",
-            &release_trust_key,
-            "--registry",
-            "origin-default-reg",
-        ],
-    )?;
-
-    let upload_dir = tmp.path().join("origin-default-upload");
-    let upload_url = format!("file://{}", upload_dir.display());
-    let release = run_apr(
-        &maintainer_home,
-        &[
-            "release",
-            "1.0.0",
-            "--registry",
-            "origin-default-reg",
-            "--key",
-            release_key.to_str().context("release key path utf-8")?,
-        ],
-    )?;
-    assert!(
-        release.contains("Released origin-default-reg 1.0.0"),
-        "{release}"
-    );
-    // The fixture's placeholder store path can't be cached, so the release is
-    // local; `apr origin upload` publishes the git origin for the consumer.
-    run_apr(
-        &maintainer_home,
-        &[
-            "origin",
-            "upload",
-            "--registry",
-            "origin-default-reg",
-            "--upload-url",
-            &upload_url,
-        ],
-    )?;
-    git_stdout(
-        &maintainer_registry,
+        &env.maintainer_registry,
         &["rev-parse", "1.0.0^{tag}"],
         "checking release tag",
     )?;
     assert!(
-        upload_dir.join("HEAD").exists(),
+        env.upload_dir.join("HEAD").exists(),
         "uploaded origin is missing HEAD in {}",
-        upload_dir.display(),
+        env.upload_dir.display(),
     );
     assert!(
-        upload_dir
+        env.upload_dir
             .join("releases/1/0/0/objects/info/packs")
             .exists(),
         "uploaded origin is missing release pack metadata in {}",
-        upload_dir.display(),
+        env.upload_dir.display(),
     );
 
-    let server = StaticHttpServer::spawn(upload_dir.clone()).await?;
-    let uploaded_origin_url = server.base_url();
-    let added = run_aos_package_json(
-        &consumer_home,
-        &consumer_system_dir,
-        &[
-            "--json",
-            "registry",
-            "add",
-            &uploaded_origin_url,
-            "--no-verify",
-            "--name",
-            "origin-default-reg",
-            "--branch",
-            &default_branch,
-        ],
-        "registry add",
-    )?;
+    let added = env.consumer_add_branch()?;
     assert_eq!(added["action"], "registry_add");
     assert_eq!(added["registry"], "origin-default-reg");
     assert_eq!(added["synced"], true, "{added}");
     assert_eq!(added["packages"], 1, "{added}");
 
     let listed = run_aos_package_json(
-        &consumer_home,
-        &consumer_system_dir,
+        &env.consumer_home,
+        &env.consumer_system_dir,
         &["--json", "list", "--registry", "origin-default-reg"],
         "list",
     )?;
-    let entries = listed
-        .as_array()
-        .context("package list JSON should be an array")?;
-    assert_eq!(entries.len(), 1, "{listed}");
-    assert_eq!(entries[0]["name"], "fixture-tool");
-    assert_eq!(entries[0]["registry"], "origin-default-reg");
-    assert_eq!(entries[0]["version"], "1.0.0");
-
-    write_fixture_package_version(&maintainer_registry, "1.1.0")?;
-    git_stdout(
-        &maintainer_registry,
-        &["add", "packages/f/fixture-tool.toml"],
-        "staging fixture package update",
-    )?;
-    git_stdout(
-        &maintainer_registry,
-        &["commit", "-m", "publish fixture package update"],
-        "committing fixture package update",
-    )?;
-    let release = run_apr(
-        &maintainer_home,
-        &[
-            "release",
-            "1.1.0",
-            "--registry",
-            "origin-default-reg",
-            "--key",
-            release_key.to_str().context("release key path utf-8")?,
-        ],
-    )?;
-    assert!(
-        release.contains("Released origin-default-reg 1.1.0"),
-        "{release}"
-    );
-    run_apr(
-        &maintainer_home,
-        &[
-            "origin",
-            "upload",
-            "--registry",
-            "origin-default-reg",
-            "--upload-url",
-            &upload_url,
-        ],
-    )?;
-
-    let updated = run_aos_package_json(
-        &consumer_home,
-        &consumer_system_dir,
-        &["--json", "update", "--registry", "origin-default-reg"],
-        "update uploaded origin",
-    )?;
-    assert_eq!(updated["action"], "update");
-    assert_eq!(updated["registry"], "origin-default-reg");
-    assert_eq!(updated["updated"], 1, "{updated}");
-    let registries = updated["registries"]
-        .as_array()
-        .context("update JSON should contain registries array")?;
-    assert_eq!(registries.len(), 1, "{updated}");
-    assert_eq!(registries[0]["registry"], "origin-default-reg");
-    assert_eq!(registries[0]["status"], "updated");
-    assert_eq!(registries[0]["packages"], 1, "{updated}");
-    assert_eq!(registries[0]["updated"], 1, "{updated}");
-
-    let listed = run_aos_package_json(
-        &consumer_home,
-        &consumer_system_dir,
-        &["--json", "list", "--registry", "origin-default-reg"],
-        "list after uploaded origin update",
-    )?;
-    let entries = listed
-        .as_array()
-        .context("updated package list JSON should be an array")?;
-    assert_eq!(entries.len(), 1, "{listed}");
-    assert_eq!(entries[0]["name"], "fixture-tool");
-    assert_eq!(entries[0]["registry"], "origin-default-reg");
-    assert_eq!(entries[0]["version"], "1.1.0");
+    assert_single_listed_package(&listed, "fixture-tool", "origin-default-reg", "1.0.0")?;
 
     Ok(())
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn apr_release_channel_upload_supports_verified_consumer_sync() -> Result<()> {
-    let tmp = tempfile::TempDir::new()?;
-    let maintainer_home = tmp.path().join("maintainer-home");
-    let consumer_home = tmp.path().join("consumer-home");
-    let consumer_system_dir = tmp.path().join("consumer-etc-apm");
-    if !git_supports_sha256(&maintainer_home)? {
-        eprintln!("skipping signed channel e2e: git cannot initialize a sha256 repository");
+async fn apr_add_authoring_clone_updates_consumer_on_subsequent_release() -> Result<()> {
+    let Some(env) = AuthoringCloneEnv::setup().await? else {
         return Ok(());
-    }
+    };
+    env.consumer_add_branch()?;
 
-    let key_output = run_apr(
-        &maintainer_home,
-        &["keys", "generate", "initial", "--registry", "signed-reg"],
-    )?;
-    let trust_key = extract_public_key(&key_output)?;
-    let key_path = maintainer_home.join(".config/apm/keys/signed-reg-initial.key");
+    env.commit_and_release("1.1.0", "publish fixture package update")?;
 
-    run_apr(
-        &maintainer_home,
-        &[
-            "create",
-            "signed-reg",
-            "--trust-key",
-            &trust_key,
-            "--key",
-            key_path.to_str().context("initial key path utf-8")?,
-        ],
+    let updated = run_aos_package_json(
+        &env.consumer_home,
+        &env.consumer_system_dir,
+        &["--json", "update", "--registry", "origin-default-reg"],
+        "update uploaded origin",
     )?;
+    assert_single_registry_update(&updated, "origin-default-reg", 1, 1)?;
 
-    let maintainer_registry = registry_dir(&maintainer_home, "signed-reg");
-    write_fixture_package(&maintainer_registry)?;
-    run_apr(
-        &maintainer_home,
-        &[
-            "commit",
-            "packages/f/fixture-tool.toml",
-            "--message",
-            "publish signed fixture package metadata",
-            "--registry",
-            "signed-reg",
-            "--key",
-            key_path
-                .to_str()
-                .context("fixture signing key path utf-8")?,
-        ],
+    let listed = run_aos_package_json(
+        &env.consumer_home,
+        &env.consumer_system_dir,
+        &["--json", "list", "--registry", "origin-default-reg"],
+        "list after uploaded origin update",
     )?;
+    assert_single_listed_package(&listed, "fixture-tool", "origin-default-reg", "1.1.0")?;
 
-    let upload_dir = tmp.path().join("signed-reg-upload");
-    let upload_url = format!("file://{}", upload_dir.display());
-    let release = run_apr(
-        &maintainer_home,
-        &[
-            "release",
-            "1.0.0",
-            "--registry",
-            "signed-reg",
-            "--key",
-            key_path.to_str().context("release key path utf-8")?,
-            "--channel",
-            "stable",
-            "--init-channel",
-        ],
-    )?;
-    assert!(release.contains("Released signed-reg 1.0.0"), "{release}");
-    // Placeholder store path → no cache; publish the git origin (incl. the
-    // freshly-initialized channel partitions) with `apr origin upload`.
-    run_apr(
-        &maintainer_home,
-        &[
-            "origin",
-            "upload",
-            "--registry",
-            "signed-reg",
-            "--upload-url",
-            &upload_url,
-        ],
-    )?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn apr_release_channel_upload_supports_verified_consumer_sync_and_advance() -> Result<()> {
+    let Some(env) = SignedChannelEnv::setup().await? else {
+        return Ok(());
+    };
+
     assert!(
-        upload_dir.join("channels/stable/00").exists(),
+        env.upload_dir.join("channels/stable/00").exists(),
         "uploaded signed channel is missing a partition in {}",
-        upload_dir.display(),
+        env.upload_dir.display(),
     );
 
-    let server = StaticHttpServer::spawn(upload_dir.clone()).await?;
-    let added = run_aos_package_json(
-        &consumer_home,
-        &consumer_system_dir,
-        &[
-            "--json",
-            "registry",
-            "add",
-            &server.base_url(),
-            "--trust-key",
-            &trust_key,
-            "--name",
-            "signed-reg",
-            "--channel",
-            "stable",
-        ],
-        "verified channel registry add",
-    )?;
+    let added = env.consumer_add_verified_channel()?;
     assert_eq!(added["action"], "registry_add");
     assert_eq!(added["registry"], "signed-reg");
     assert_eq!(added["synced"], true, "{added}");
@@ -649,109 +362,51 @@ async fn apr_release_channel_upload_supports_verified_consumer_sync() -> Result<
     assert_eq!(added["trusted_key_pinned"], true, "{added}");
 
     let listed = run_aos_package_json(
-        &consumer_home,
-        &consumer_system_dir,
+        &env.consumer_home,
+        &env.consumer_system_dir,
         &["--json", "list", "--registry", "signed-reg"],
         "verified channel list",
     )?;
-    let entries = listed
-        .as_array()
-        .context("signed package list JSON should be an array")?;
-    assert_eq!(entries.len(), 1, "{listed}");
-    assert_eq!(entries[0]["name"], "fixture-tool");
-    assert_eq!(entries[0]["registry"], "signed-reg");
-    assert_eq!(entries[0]["version"], "1.0.0");
+    assert_single_listed_package(&listed, "fixture-tool", "signed-reg", "1.0.0")?;
 
-    write_fixture_package_version(&maintainer_registry, "1.1.0")?;
-    run_apr(
-        &maintainer_home,
-        &[
-            "commit",
-            "packages/f/fixture-tool.toml",
-            "--message",
-            "publish signed fixture package update",
-            "--registry",
-            "signed-reg",
-            "--key",
-            key_path
-                .to_str()
-                .context("fixture signing key path utf-8")?,
-        ],
-    )?;
-
-    let release = run_apr(
-        &maintainer_home,
-        &[
-            "release",
-            "1.1.0",
-            "--registry",
-            "signed-reg",
-            "--key",
-            key_path.to_str().context("release key path utf-8")?,
-            "--channel",
-            "stable",
-            "--count",
-            "256",
-        ],
-    )?;
-    assert!(release.contains("Released signed-reg 1.1.0"), "{release}");
-    assert!(
-        release.contains("Advanced channel 'stable' 256 partition(s) to 1.1.0"),
-        "{release}",
-    );
-    run_apr(
-        &maintainer_home,
-        &[
-            "origin",
-            "upload",
-            "--registry",
-            "signed-reg",
-            "--upload-url",
-            &upload_url,
-        ],
-    )?;
+    env.publish_and_advance("1.1.0", "publish signed fixture package update")?;
 
     let updated = run_aos_package_json(
-        &consumer_home,
-        &consumer_system_dir,
+        &env.consumer_home,
+        &env.consumer_system_dir,
         &["--json", "update", "--registry", "signed-reg"],
         "verified channel update",
     )?;
-    assert_eq!(updated["action"], "update");
-    assert_eq!(updated["registry"], "signed-reg");
-    assert_eq!(updated["updated"], 1, "{updated}");
-    let registries = updated["registries"]
-        .as_array()
-        .context("verified channel update JSON should contain registries array")?;
-    assert_eq!(registries.len(), 1, "{updated}");
-    assert_eq!(registries[0]["registry"], "signed-reg");
-    assert_eq!(registries[0]["status"], "updated");
-    assert_eq!(registries[0]["packages"], 1, "{updated}");
-    assert_eq!(registries[0]["updated"], 1, "{updated}");
+    assert_single_registry_update(&updated, "signed-reg", 1, 1)?;
 
     let listed = run_aos_package_json(
-        &consumer_home,
-        &consumer_system_dir,
+        &env.consumer_home,
+        &env.consumer_system_dir,
         &["--json", "list", "--registry", "signed-reg"],
         "verified channel list after advance",
     )?;
-    let entries = listed
-        .as_array()
-        .context("advanced signed package list JSON should be an array")?;
-    assert_eq!(entries.len(), 1, "{listed}");
-    assert_eq!(entries[0]["name"], "fixture-tool");
-    assert_eq!(entries[0]["registry"], "signed-reg");
-    assert_eq!(entries[0]["version"], "1.1.0");
+    assert_single_listed_package(&listed, "fixture-tool", "signed-reg", "1.1.0")?;
 
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn apr_release_channel_unpublish_removes_package_on_verified_consumer_update() -> Result<()> {
+    let Some(env) = SignedChannelEnv::setup().await? else {
+        return Ok(());
+    };
+    env.consumer_add_verified_channel()?;
+
+    let key_str = env.key_path.to_str().context("unpublish key path utf-8")?;
     let unpublished = run_apr(
-        &maintainer_home,
+        &env.maintainer_home,
         &[
             "unpublish",
             "fixture-tool",
             "--registry",
             "signed-reg",
             "--key",
-            key_path.to_str().context("unpublish key path utf-8")?,
+            key_str,
             "--message",
             "retire signed fixture package",
         ],
@@ -765,33 +420,33 @@ async fn apr_release_channel_upload_supports_verified_consumer_sync() -> Result<
         "{unpublished}",
     );
     assert!(
-        !maintainer_registry
+        !env.maintainer_registry
             .join("packages/f/fixture-tool.toml")
             .exists(),
         "apr unpublish should remove the package file from the authoring clone",
     );
     let commit_message = git_stdout(
-        &maintainer_registry,
+        &env.maintainer_registry,
         &["log", "-1", "--pretty=%B"],
         "checking signed unpublish commit message",
     )?;
     assert_eq!(commit_message, "retire signed fixture package");
 
     let release = run_apr(
-        &maintainer_home,
+        &env.maintainer_home,
         &[
             "release",
             "1.2.0",
             "--registry",
             "signed-reg",
             "--key",
-            key_path.to_str().context("release key path utf-8")?,
+            key_str,
             "--channel",
             "stable",
             "--count",
             "256",
             "--upload-url",
-            &upload_url,
+            &env.upload_url,
         ],
     )?;
     assert!(release.contains("Released signed-reg 1.2.0"), "{release}");
@@ -800,21 +455,21 @@ async fn apr_release_channel_upload_supports_verified_consumer_sync() -> Result<
         "{release}",
     );
     git_stdout(
-        &maintainer_registry,
+        &env.maintainer_registry,
         &["rev-parse", "1.2.0^{tag}"],
         "checking post-unpublish release tag",
     )?;
     assert!(
-        upload_dir
+        env.upload_dir
             .join("releases/1/2/0/objects/info/packs")
             .exists(),
         "uploaded origin is missing post-unpublish release pack metadata in {}",
-        upload_dir.display(),
+        env.upload_dir.display(),
     );
 
     let updated = run_aos_package_json(
-        &consumer_home,
-        &consumer_system_dir,
+        &env.consumer_home,
+        &env.consumer_system_dir,
         &["--json", "update", "--registry", "signed-reg"],
         "verified channel update after unpublish",
     )?;
@@ -833,8 +488,8 @@ async fn apr_release_channel_upload_supports_verified_consumer_sync() -> Result<
     assert_eq!(registries[0]["removed"], 1, "{updated}");
 
     let listed = run_aos_package_json(
-        &consumer_home,
-        &consumer_system_dir,
+        &env.consumer_home,
+        &env.consumer_system_dir,
         &["--json", "list", "--registry", "signed-reg"],
         "verified channel list after unpublish",
     )?;
@@ -850,6 +505,410 @@ async fn apr_release_channel_upload_supports_verified_consumer_sync() -> Result<
     Ok(())
 }
 
-fn write_fixture_package(registry: &Path) -> Result<()> {
-    write_fixture_package_version(registry, "1.0.0")
+struct AuthoringCloneEnv {
+    _tmp: TempDir,
+    maintainer_home: PathBuf,
+    maintainer_registry: PathBuf,
+    consumer_home: PathBuf,
+    consumer_system_dir: PathBuf,
+    default_branch: String,
+    release_key: PathBuf,
+    upload_dir: PathBuf,
+    upload_url: String,
+    server: StaticHttpServer,
+}
+
+impl AuthoringCloneEnv {
+    async fn setup() -> Result<Option<Self>> {
+        let tmp = TempDir::new()?;
+        let seed_home = tmp.path().join("seed-home");
+        let maintainer_home = tmp.path().join("maintainer-home");
+        let consumer_home = tmp.path().join("consumer-home");
+        let consumer_system_dir = tmp.path().join("consumer-etc-apm");
+        if !git_supports_sha256(&seed_home)? {
+            eprintln!(
+                "skipping apr add authoring clone e2e: git cannot initialize a sha256 repository"
+            );
+            return Ok(None);
+        }
+
+        run_apr(&seed_home, &["create", "origin-default-reg"])?;
+        let seed_registry = registry_dir(&seed_home, "origin-default-reg");
+        let default_branch = git_stdout(
+            &seed_registry,
+            &["symbolic-ref", "--short", "HEAD"],
+            "reading seed registry branch",
+        )?;
+        let remote = tmp.path().join("origin-default.git");
+        git_stdout(
+            tmp.path(),
+            &[
+                "init",
+                "--bare",
+                "--object-format=sha256",
+                remote.to_str().unwrap_or_default(),
+            ],
+            "initializing bare registry origin",
+        )?;
+        git_stdout(
+            &seed_registry,
+            &[
+                "remote",
+                "add",
+                "origin",
+                remote.to_str().unwrap_or_default(),
+            ],
+            "adding registry origin",
+        )?;
+        git_stdout(
+            &seed_registry,
+            &["push", "origin", &default_branch],
+            "pushing seed registry",
+        )?;
+
+        let remote_url = format!("file://{}", remote.display());
+        run_apr(
+            &maintainer_home,
+            &[
+                "add",
+                "--no-verify",
+                &remote_url,
+                "--name",
+                "origin-default-reg",
+                "--branch",
+                &default_branch,
+            ],
+        )?;
+        let maintainer_registry = registry_dir(&maintainer_home, "origin-default-reg");
+        configure_fixture_git_identity(&maintainer_registry)?;
+
+        run_apr(
+            &maintainer_home,
+            &["status", "--registry", "origin-default-reg"],
+        )?;
+        let key_output = run_apr(
+            &maintainer_home,
+            &[
+                "keys",
+                "generate",
+                "release",
+                "--registry",
+                "origin-default-reg",
+            ],
+        )?;
+        let release_key = maintainer_home.join(".config/apm/keys/origin-default-reg-release.key");
+        assert!(
+            release_key.exists(),
+            "apr keys generate should write {}",
+            release_key.display(),
+        );
+        let release_trust_key = extract_public_key(&key_output)?;
+        run_apr(
+            &maintainer_home,
+            &[
+                "keys",
+                "add",
+                "release",
+                &release_trust_key,
+                "--registry",
+                "origin-default-reg",
+            ],
+        )?;
+
+        let upload_dir = tmp.path().join("origin-default-upload");
+        let upload_url = format!("file://{}", upload_dir.display());
+        let server = StaticHttpServer::spawn(upload_dir.clone()).await?;
+        let env = Self {
+            _tmp: tmp,
+            maintainer_home,
+            maintainer_registry,
+            consumer_home,
+            consumer_system_dir,
+            default_branch,
+            release_key,
+            upload_dir,
+            upload_url,
+            server,
+        };
+        env.commit_and_release("1.0.0", "publish fixture package metadata")?;
+        Ok(Some(env))
+    }
+
+    fn commit_and_release(&self, version: &str, message: &str) -> Result<()> {
+        write_fixture_package_version(&self.maintainer_registry, version)?;
+        git_stdout(
+            &self.maintainer_registry,
+            &["add", "packages/f/fixture-tool.toml"],
+            "staging fixture package",
+        )?;
+        git_stdout(
+            &self.maintainer_registry,
+            &["commit", "-m", message],
+            "committing fixture package",
+        )?;
+        let release = run_apr(
+            &self.maintainer_home,
+            &[
+                "release",
+                version,
+                "--registry",
+                "origin-default-reg",
+                "--key",
+                self.release_key
+                    .to_str()
+                    .context("release key path utf-8")?,
+            ],
+        )?;
+        assert!(
+            release.contains(&format!("Released origin-default-reg {version}")),
+            "{release}",
+        );
+        run_apr(
+            &self.maintainer_home,
+            &[
+                "origin",
+                "upload",
+                "--registry",
+                "origin-default-reg",
+                "--upload-url",
+                &self.upload_url,
+            ],
+        )?;
+        Ok(())
+    }
+
+    fn consumer_add_branch(&self) -> Result<Value> {
+        run_aos_package_json(
+            &self.consumer_home,
+            &self.consumer_system_dir,
+            &[
+                "--json",
+                "registry",
+                "add",
+                &self.server.base_url(),
+                "--no-verify",
+                "--name",
+                "origin-default-reg",
+                "--branch",
+                &self.default_branch,
+            ],
+            "registry add",
+        )
+    }
+}
+
+struct SignedChannelEnv {
+    _tmp: TempDir,
+    maintainer_home: PathBuf,
+    maintainer_registry: PathBuf,
+    consumer_home: PathBuf,
+    consumer_system_dir: PathBuf,
+    trust_key: String,
+    key_path: PathBuf,
+    upload_dir: PathBuf,
+    upload_url: String,
+    server: StaticHttpServer,
+}
+
+impl SignedChannelEnv {
+    async fn setup() -> Result<Option<Self>> {
+        let tmp = TempDir::new()?;
+        let maintainer_home = tmp.path().join("maintainer-home");
+        let consumer_home = tmp.path().join("consumer-home");
+        let consumer_system_dir = tmp.path().join("consumer-etc-apm");
+        if !git_supports_sha256(&maintainer_home)? {
+            eprintln!("skipping signed channel e2e: git cannot initialize a sha256 repository");
+            return Ok(None);
+        }
+
+        let key_output = run_apr(
+            &maintainer_home,
+            &["keys", "generate", "initial", "--registry", "signed-reg"],
+        )?;
+        let trust_key = extract_public_key(&key_output)?;
+        let key_path = maintainer_home.join(".config/apm/keys/signed-reg-initial.key");
+        let key_str = key_path.to_str().context("initial key path utf-8")?;
+
+        run_apr(
+            &maintainer_home,
+            &[
+                "create",
+                "signed-reg",
+                "--trust-key",
+                &trust_key,
+                "--key",
+                key_str,
+            ],
+        )?;
+
+        let maintainer_registry = registry_dir(&maintainer_home, "signed-reg");
+        write_fixture_package_version(&maintainer_registry, "1.0.0")?;
+        run_apr(
+            &maintainer_home,
+            &[
+                "commit",
+                "packages/f/fixture-tool.toml",
+                "--message",
+                "publish signed fixture package metadata",
+                "--registry",
+                "signed-reg",
+                "--key",
+                key_str,
+            ],
+        )?;
+
+        let upload_dir = tmp.path().join("signed-reg-upload");
+        let upload_url = format!("file://{}", upload_dir.display());
+        let release = run_apr(
+            &maintainer_home,
+            &[
+                "release",
+                "1.0.0",
+                "--registry",
+                "signed-reg",
+                "--key",
+                key_str,
+                "--channel",
+                "stable",
+                "--init-channel",
+            ],
+        )?;
+        assert!(release.contains("Released signed-reg 1.0.0"), "{release}");
+        run_apr(
+            &maintainer_home,
+            &[
+                "origin",
+                "upload",
+                "--registry",
+                "signed-reg",
+                "--upload-url",
+                &upload_url,
+            ],
+        )?;
+
+        let server = StaticHttpServer::spawn(upload_dir.clone()).await?;
+        Ok(Some(Self {
+            _tmp: tmp,
+            maintainer_home,
+            maintainer_registry,
+            consumer_home,
+            consumer_system_dir,
+            trust_key,
+            key_path,
+            upload_dir,
+            upload_url,
+            server,
+        }))
+    }
+
+    fn consumer_add_verified_channel(&self) -> Result<Value> {
+        run_aos_package_json(
+            &self.consumer_home,
+            &self.consumer_system_dir,
+            &[
+                "--json",
+                "registry",
+                "add",
+                &self.server.base_url(),
+                "--trust-key",
+                &self.trust_key,
+                "--name",
+                "signed-reg",
+                "--channel",
+                "stable",
+            ],
+            "verified channel registry add",
+        )
+    }
+
+    fn publish_and_advance(&self, version: &str, message: &str) -> Result<()> {
+        let key_str = self.key_path.to_str().context("signing key path utf-8")?;
+        write_fixture_package_version(&self.maintainer_registry, version)?;
+        run_apr(
+            &self.maintainer_home,
+            &[
+                "commit",
+                "packages/f/fixture-tool.toml",
+                "--message",
+                message,
+                "--registry",
+                "signed-reg",
+                "--key",
+                key_str,
+            ],
+        )?;
+        let release = run_apr(
+            &self.maintainer_home,
+            &[
+                "release",
+                version,
+                "--registry",
+                "signed-reg",
+                "--key",
+                key_str,
+                "--channel",
+                "stable",
+                "--count",
+                "256",
+            ],
+        )?;
+        assert!(
+            release.contains(&format!("Released signed-reg {version}")),
+            "{release}",
+        );
+        assert!(
+            release.contains(&format!(
+                "Advanced channel 'stable' 256 partition(s) to {version}"
+            )),
+            "{release}",
+        );
+        run_apr(
+            &self.maintainer_home,
+            &[
+                "origin",
+                "upload",
+                "--registry",
+                "signed-reg",
+                "--upload-url",
+                &self.upload_url,
+            ],
+        )?;
+        Ok(())
+    }
+}
+
+fn assert_single_listed_package(
+    listed: &Value,
+    name: &str,
+    registry: &str,
+    version: &str,
+) -> Result<()> {
+    let entries = listed
+        .as_array()
+        .context("package list JSON should be an array")?;
+    assert_eq!(entries.len(), 1, "{listed}");
+    assert_eq!(entries[0]["name"], name);
+    assert_eq!(entries[0]["registry"], registry);
+    assert_eq!(entries[0]["version"], version);
+    Ok(())
+}
+
+fn assert_single_registry_update(
+    updated: &Value,
+    registry: &str,
+    packages: u64,
+    updated_count: u64,
+) -> Result<()> {
+    assert_eq!(updated["action"], "update");
+    assert_eq!(updated["registry"], registry);
+    assert_eq!(updated["updated"], updated_count, "{updated}");
+    let registries = updated["registries"]
+        .as_array()
+        .context("update JSON should contain registries array")?;
+    assert_eq!(registries.len(), 1, "{updated}");
+    assert_eq!(registries[0]["registry"], registry);
+    assert_eq!(registries[0]["status"], "updated");
+    assert_eq!(registries[0]["packages"], packages, "{updated}");
+    assert_eq!(registries[0]["updated"], updated_count, "{updated}");
+    Ok(())
 }
