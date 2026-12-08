@@ -498,27 +498,20 @@ pub(super) fn closure_contains_any_inner(
 
 /// Recursively walk a directory, collecting file paths relative to the root.
 pub(super) fn walk_dir(root: &Path, current: &Path, files: &mut Vec<String>) -> Result<()> {
-    let entries = std::fs::read_dir(current)
-        .map_err(|e| anyhow::anyhow!("reading directory {}: {e}", current.display()))?;
+    let entries = aos_fs::tree::walk_files(
+        current,
+        aos_fs::tree::WalkOptions::new().symlinks(aos_fs::tree::SymlinkPolicy::Preserve),
+    )
+    .map_err(|e| anyhow::anyhow!("reading directory {}: {e}", current.display()))?;
 
-    for entry in entries {
-        let entry = entry?;
-        let path = entry.path();
-        let relative = path
+    for rel in entries {
+        let full = current.join(&rel);
+        let relative = full
             .strip_prefix(root)
-            .unwrap_or(&path)
+            .unwrap_or(&full)
             .to_string_lossy()
-            .to_string();
-
-        let file_type = entry
-            .file_type()
-            .with_context(|| format!("reading file type for {}", path.display()))?;
-
-        if file_type.is_dir() {
-            walk_dir(root, &path, files)?;
-        } else {
-            files.push(relative);
-        }
+            .into_owned();
+        files.push(relative);
     }
 
     Ok(())

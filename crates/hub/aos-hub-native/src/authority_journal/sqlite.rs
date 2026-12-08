@@ -10,7 +10,7 @@ use aos_hub_db::storage_authority::lease::IssuerTransition;
 use aos_hub_db::storage_authority::lease::LeaseClock;
 use aos_hub_db::storage_authority::lease::LeaseInteger;
 use aos_hub_db::storage_authority::StorageAuthorityAdmissionState;
-use rusqlite::{params, Connection, OpenFlags, TransactionBehavior};
+use rusqlite::{params, Connection, TransactionBehavior};
 use serde::{de::DeserializeOwned, Serialize};
 
 use super::control_replay::RetainedControl;
@@ -355,15 +355,9 @@ fn open_persistent_connection(
         let size = std::fs::symlink_metadata(&adapter.file.path)?.len();
         ensure!(size > 0, "issuer journal file is empty");
     }
-    let connection = Connection::open_with_flags(
-        &adapter.file.path,
-        OpenFlags::SQLITE_OPEN_READ_WRITE
-            | OpenFlags::SQLITE_OPEN_NOFOLLOW
-            | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )?;
+    let connection = aos_fs::sqlite::open_unconfigured(&adapter.file.path, false)?;
     adapter.file.validate_current()?;
     connection.busy_timeout(Duration::from_secs(5))?;
-    connection.set_db_config(rusqlite::config::DbConfig::SQLITE_DBCONFIG_DEFENSIVE, true)?;
     if !initializing {
         let application: i32 =
             connection.pragma_query_value(None, "application_id", |row| row.get(0))?;
@@ -373,24 +367,12 @@ fn open_persistent_connection(
             "issuer journal schema identity changed"
         );
     }
-    let journal_mode: String =
-        connection.pragma_query_value(None, "journal_mode", |row| row.get(0))?;
-    if journal_mode != "wal" {
-        let updated: String =
-            connection.pragma_update_and_check(None, "journal_mode", "WAL", |row| row.get(0))?;
-        ensure!(
-            updated == "wal",
-            "issuer journal failed to enter WAL mode (got {updated})"
-        );
-    }
-    connection.execute_batch(
-        "PRAGMA synchronous = FULL; PRAGMA trusted_schema = OFF; PRAGMA foreign_keys = ON; PRAGMA temp_store = MEMORY; PRAGMA mmap_size = 0;",
+    aos_fs::sqlite::configure(
+        &connection,
+        aos_fs::sqlite::SqliteProfile::DurableWal {
+            busy_timeout: Duration::from_secs(5),
+        },
     )?;
-    let synchronous: i64 = connection.pragma_query_value(None, "synchronous", |row| row.get(0))?;
-    ensure!(
-        synchronous == 2,
-        "issuer journal requires FULL synchronous commits"
-    );
     let integrity: String = connection.query_row("PRAGMA quick_check", [], |row| row.get(0))?;
     ensure!(integrity == "ok", "issuer journal integrity check failed");
     Ok(connection)

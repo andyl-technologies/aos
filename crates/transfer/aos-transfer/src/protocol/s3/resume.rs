@@ -9,7 +9,6 @@
 //! {"upload_id":"provider-id","part_size":8388608,"parts":[[1,"etag"]]}
 //! ```
 
-use std::io::Write as _;
 use std::path::PathBuf;
 
 use crate::MultipartSource;
@@ -71,15 +70,13 @@ impl ResumeJournal {
     }
 
     pub(super) fn write(&self, checkpoint: &Checkpoint) -> Result<()> {
-        let parent = self.path.parent().context("upload journal has no parent")?;
-        let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
-        temporary.write_all(&serde_json::to_vec(checkpoint)?)?;
-        temporary.as_file().sync_all()?;
-        temporary
-            .persist(&self.path)
-            .context("replacing durable multipart checkpoint")?;
-        std::fs::File::open(parent)?.sync_all()?;
-        Ok(())
+        let bytes = serde_json::to_vec(checkpoint)?;
+        aos_fs::write_atomic(
+            &self.path,
+            &bytes,
+            aos_fs::AtomicWriteOptions::new().mode(0o600),
+        )
+        .context("replacing durable multipart checkpoint")
     }
 
     pub(super) fn clear(&self) -> Result<()> {

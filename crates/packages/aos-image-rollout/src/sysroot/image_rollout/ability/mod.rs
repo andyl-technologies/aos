@@ -8,6 +8,7 @@
 use std::fs;
 use std::fs::OpenOptions;
 use std::os::unix::fs::OpenOptionsExt as _;
+#[cfg(test)]
 use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 
@@ -21,7 +22,7 @@ use super::{ImageRolloutRequest, MAX_RETENTION_MILLIS, RolloutImageIdentity};
 use super::{qualified_rollout_record, validate_active_rollout_selection};
 use crate::sysroot::{
     load_image_generation_state_pub, record_pending_image_selection, remove_file_durable,
-    sync_directory, write_atomic_durable,
+    write_atomic_durable,
 };
 
 const EXECUTION_SCHEMA: &str = "aos.ability.native-image-rollout-state/v1";

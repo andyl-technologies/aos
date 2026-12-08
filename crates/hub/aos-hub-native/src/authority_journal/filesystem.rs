@@ -37,7 +37,7 @@ impl PrivateFile {
 
     // The open descriptor owns the flock until the clock/service or explicit
     // operator operation ends. No sidecar or path-only lock can substitute.
-    pub(super) fn lock_exclusive(&self) -> Result<std::fs::File> {
+    pub(super) fn lock_exclusive(&self) -> Result<aos_fs::FileLock> {
         self.validate_current()?;
         let file = OpenOptions::new()
             .read(true)
@@ -50,10 +50,10 @@ impl PrivateFile {
             metadata.dev() == self.device && metadata.ino() == self.inode,
             "issuer journal lock file was replaced"
         );
-        rustix::fs::flock(&file, rustix::fs::FlockOperation::NonBlockingLockExclusive)
+        let lock = aos_fs::FileLock::try_lock_exclusive(file)
             .context("unresolved clock session: issuer or operator holds the journal inode lock")?;
         self.validate_current()?;
-        Ok(file)
+        Ok(lock)
     }
 
     pub(super) fn create_new(path: &Path, boundary: &HubDataBoundary) -> Result<Self> {

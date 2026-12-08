@@ -758,19 +758,21 @@ async fn write_verified(root: &std::path::Path, path: &str, bytes: &[u8]) -> Res
 /// Write `bytes` to `target` atomically (create parents, write a temp sibling,
 /// rename over the target) so a concurrent reader never sees a partial file.
 async fn write_atomic(target: &std::path::Path, bytes: &[u8]) -> Result<()> {
-    if let Some(parent) = target.parent() {
-        tokio::fs::create_dir_all(parent)
-            .await
-            .with_context(|| format!("creating {}", parent.display()))?;
-    }
-    let tmp = target.with_extension(format!("tmp-{}", uuid::Uuid::new_v4()));
-    tokio::fs::write(&tmp, bytes)
-        .await
-        .with_context(|| format!("writing {}", tmp.display()))?;
-    tokio::fs::rename(&tmp, target)
-        .await
-        .with_context(|| format!("renaming into {}", target.display()))?;
-    Ok(())
+    let target = target.to_path_buf();
+    let payload = bytes.to_vec();
+    tokio::task::spawn_blocking(move || {
+        aos_fs::write_atomic(
+            &target,
+            &payload,
+            aos_fs::AtomicWriteOptions::new()
+                .mode(0o644)
+                .create_parents(true)
+                .durability(aos_fs::Durability::None),
+        )
+        .with_context(|| format!("atomically writing {}", target.display()))
+    })
+    .await
+    .context("joining mirror atomic write task")?
 }
 
 /// Parse a tag payload without signature verification, still enforcing name

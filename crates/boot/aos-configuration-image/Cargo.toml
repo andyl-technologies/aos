@@ -8,6 +8,7 @@ description = "Deterministic configuration images, verified boot mounting, and c
 [dependencies]
 aos-boot-media.workspace = true
 aos-core.workspace = true
+aos-fs.workspace = true
 anyhow.workspace = true
 aos-activation.workspace = true
 base64.workspace = true

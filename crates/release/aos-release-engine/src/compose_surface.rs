@@ -247,17 +247,8 @@ fn install_mutable(path: &Path, bytes: &[u8]) -> Result<()> {
 }
 
 fn sync_directories(path: &Path) -> Result<()> {
-    for entry in fs::read_dir(path)? {
-        let entry = entry?;
-        let metadata = entry.file_type()?;
-        if metadata.is_dir() {
-            sync_directories(&entry.path())?;
-        } else if !metadata.is_file() {
-            bail!("composed surface contains a non-regular object");
-        }
-    }
-    File::open(path)?.sync_all()?;
-    Ok(())
+    aos_fs::tree::sync_directory_tree(path, false)
+        .context("composed surface contains a non-regular object or failed sync")
 }
 
 #[cfg(test)]

@@ -46,7 +46,11 @@ pub(super) fn limits(connection: &Connection) -> Result<(), DirectClientError> {
 }
 
 pub(super) fn configure(connection: &Connection) -> Result<(), DirectClientError> {
-    connection.execute_batch("PRAGMA journal_mode=DELETE; PRAGMA synchronous=EXTRA; PRAGMA trusted_schema=OFF; PRAGMA temp_store=MEMORY; PRAGMA foreign_keys=ON;").map_err(|_| DirectClientError::Checkpoint)?;
+    aos_fs::sqlite::configure(
+        connection,
+        aos_fs::sqlite::SqliteProfile::strict_delete_journal(),
+    )
+    .map_err(|_| DirectClientError::Checkpoint)?;
     connection
         .pragma_update(None, "max_page_count", PAGE_COUNT_LIMIT)
         .map_err(|_| DirectClientError::Checkpoint)?;

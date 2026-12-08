@@ -10,7 +10,7 @@ use super::frame::{
     FrameCursor, HEADER_LENGTH, JournalError, JournalLimits, JournalPayload, JournalRecord,
     MAGIC_LENGTH, RecoveryReport, encode,
 };
-use rustix::fs::{FlockOperation, Mode, OFlags};
+use rustix::fs::{Mode, OFlags};
 
 /// A newly opened journal together with its verified recovery report.
 #[derive(Debug)]
@@ -64,7 +64,7 @@ impl<T> JournalSnapshot<T> {
 /// Retaining this guard prevents a writer from changing the journal while a
 /// caller reads related state protected by the same journal ownership order.
 pub struct JournalReader<T> {
-    _file: LockedFile,
+    _file: aos_fs::FileLock,
     snapshot: JournalSnapshot<T>,
 }
 
@@ -94,40 +94,11 @@ impl<T> JournalReader<T> {
 /// required by their filesystem boundary.
 pub struct FileJournal<T> {
     path: PathBuf,
-    file: LockedFile,
+    file: aos_fs::FileLock,
     limits: JournalLimits,
     next_sequence: u64,
     requires_recovery: bool,
     marker: PhantomData<fn() -> T>,
-}
-
-// A fork can temporarily retain the open description despite CLOEXEC. Release
-// the advisory lock at the controller's ownership boundary, rather than waiting
-// for every inherited descriptor to close in another process.
-struct LockedFile(File);
-
-impl std::ops::Deref for LockedFile {
-    type Target = File;
-
-    fn deref(&self) -> &File {
-        &self.0
-    }
-}
-
-impl std::ops::DerefMut for LockedFile {
-    fn deref_mut(&mut self) -> &mut File {
-        &mut self.0
-    }
-}
-
-impl Drop for LockedFile {
-    fn drop(&mut self) {
-        while let Err(error) = rustix::fs::flock(&self.0, FlockOperation::Unlock) {
-            if error != rustix::io::Errno::INTR {
-                break;
-            }
-        }
-    }
 }
 
 impl<T> std::fmt::Debug for FileJournal<T> {
@@ -243,13 +214,13 @@ where
     ) -> Result<JournalOpenResult<T>, JournalError> {
         let path = path.as_ref().to_path_buf();
         let (file, created) = open_private(&path)?;
-        rustix::fs::flock(&file, FlockOperation::NonBlockingLockExclusive)
-            .map_err(|source| io_error("acquire exclusive lock", &path, source.into()))?;
-        let mut file = LockedFile(file);
-        validate_private_regular_file(&file, &path)?;
+        let mut file = aos_fs::FileLock::try_lock_exclusive(file)
+            .map_err(|error| fs_io_error("acquire exclusive lock", &path, error))?;
+        validate_private_regular_file(file.file(), &path)?;
 
         if created {
-            file.sync_all()
+            file.file()
+                .sync_all()
                 .map_err(|source| io_error("sync newly created file", &path, source))?;
         }
         // Sync after the lock on every open. This closes the race where a
@@ -257,14 +228,17 @@ where
         // made the containing directory durable.
         sync_parent(&path)?;
 
-        let recovery = recover::<T>(&mut file, &path, limits)?;
+        let recovery = recover::<T>(file.file_mut(), &path, limits)?;
         if recovery.discarded_torn_bytes() != 0 {
-            file.set_len(recovery.valid_bytes())
+            file.file()
+                .set_len(recovery.valid_bytes())
                 .map_err(|source| io_error("truncate torn tail", &path, source))?;
-            file.sync_all()
+            file.file()
+                .sync_all()
                 .map_err(|source| io_error("sync torn-tail repair", &path, source))?;
         }
-        file.seek(SeekFrom::Start(recovery.valid_bytes()))
+        file.file_mut()
+            .seek(SeekFrom::Start(recovery.valid_bytes()))
             .map_err(|source| io_error("seek to append position", &path, source))?;
 
         let next_sequence = match recovery.records().last() {
@@ -325,6 +299,7 @@ where
             .ok_or_else(|| JournalError::Limit("journal byte capacity overflow".to_string()))?;
         let current_length = self
             .file
+            .file_mut()
             .stream_position()
             .map_err(|source| io_error("read capacity position", &self.path, source))?;
         let resulting_length = current_length
@@ -360,6 +335,7 @@ where
         })?;
         let current_length = self
             .file
+            .file_mut()
             .stream_position()
             .map_err(|source| io_error("read append position", &self.path, source))?;
         let resulting_length = current_length
@@ -379,9 +355,11 @@ where
         }
         self.requires_recovery = true;
         self.file
+            .file_mut()
             .write_all(&encoded)
             .map_err(|source| io_error("append", &self.path, source))?;
         self.file
+            .file()
             .sync_all()
             .map_err(|source| io_error("sync append", &self.path, source))?;
 
@@ -408,15 +386,14 @@ fn read_locked_file<T>(
 where
     T: JournalPayload,
 {
-    rustix::fs::flock(&file, FlockOperation::NonBlockingLockShared)
-        .map_err(|source| io_error("acquire shared lock", path, source.into()))?;
-    let mut file = LockedFile(file);
-    validate_private_regular_file(&file, path)?;
+    let mut file = aos_fs::FileLock::try_lock_shared(file)
+        .map_err(|error| fs_io_error("acquire shared lock", path, error))?;
+    validate_private_regular_file(file.file(), path)?;
     let RecoveryReport {
         records,
         valid_bytes,
         discarded_torn_bytes,
-    } = recover::<T>(&mut file, path, limits)?;
+    } = recover::<T>(file.file_mut(), path, limits)?;
 
     Ok(JournalReader {
         _file: file,
@@ -580,11 +557,14 @@ fn sync_parent(path: &Path) -> Result<(), JournalError> {
     let parent = path.parent().ok_or_else(|| {
         JournalError::Limit(format!("journal path {} has no parent", path.display()))
     })?;
-    let directory = File::open(parent)
-        .map_err(|source| io_error("open containing directory", parent, source))?;
-    directory
-        .sync_all()
-        .map_err(|source| io_error("sync containing directory", parent, source))
+    aos_fs::sync_parent(path).map_err(|error| fs_io_error("sync containing directory", parent, error))
+}
+
+fn fs_io_error(operation: &'static str, path: &Path, error: aos_fs::FsError) -> JournalError {
+    match error {
+        aos_fs::FsError::Io { source, .. } => io_error(operation, path, source),
+        other => JournalError::Limit(format!("{operation} {}: {other}", path.display())),
+    }
 }
 
 fn io_error(operation: &'static str, path: &Path, source: std::io::Error) -> JournalError {
@@ -657,7 +637,7 @@ mod tests {
         let path = directory.path().join("execution.journal");
         let limits = JournalLimits::default();
         let opened = FileJournal::<TestEvent>::open(&path, limits).unwrap();
-        let inherited = opened.journal.file.0.try_clone().unwrap();
+        let inherited = opened.journal.file.file().try_clone().unwrap();
         assert!(FileJournal::<TestEvent>::open(&path, limits).is_err());
 
         drop(opened);

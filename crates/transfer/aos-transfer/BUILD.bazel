@@ -14,7 +14,6 @@ PACKAGE = aos_rust_package(
 )
 
 COMMON_DEPS = [
-    "//crates/core/aos-fs:aos_fs",
     "//crates/core/aos-http:aos_http",
     "@aos_crates//:anyhow",
     "@aos_crates//:aws-config",
@@ -46,7 +45,9 @@ rust_library(
     crate_root = "src/lib.rs",
     package = PACKAGE,
     proc_macro_deps = ["@aos_crates//:async-trait"],
-    deps = COMMON_DEPS,
+    deps = COMMON_DEPS + [
+        "//crates/core/aos-fs:aos_fs",
+    ],
 )
 
 rust_library(
@@ -61,6 +62,7 @@ rust_library(
     package = PACKAGE,
     proc_macro_deps = ["@aos_crates//:async-trait"],
     deps = COMMON_DEPS + [
+        "//crates/core/aos-fs:aos_fs_sqlite",
         "//crates/hub/aos-hub-api:aos_hub_api",
         "@aos_crates//:base64",
         "@aos_crates//:md-5",

@@ -442,7 +442,7 @@ impl AuthorityJournal {
 pub struct AuthorityClockSession {
     journal: AuthorityJournal,
     session: String,
-    _lock: std::fs::File,
+    _lock: aos_fs::FileLock,
 }
 
 impl AuthorityClockSession {

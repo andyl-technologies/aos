@@ -202,14 +202,13 @@ pub(crate) fn read_and_validate_pack_index_pair(
 /// Atomically creates a new durable file without overwriting an existing one,
 /// fsyncing both the file and its parent directory.
 pub(crate) fn write_new_durable(path: &Path, bytes: &[u8]) -> Result<()> {
-    let parent = path.parent().context("durable target path lacks a parent")?;
-    std::fs::create_dir_all(parent)?;
-    let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
-    temporary.write_all(bytes)?;
-    temporary.as_file().sync_all()?;
-    temporary
-        .persist_noclobber(path)
-        .map_err(|error| error.error)?;
-    aos_fs::sync_directory(parent)?;
-    Ok(())
+    aos_fs::write_atomic(
+        path,
+        bytes,
+        aos_fs::AtomicWriteOptions::new()
+            .mode(0o644)
+            .create_parents(true)
+            .overwrite(aos_fs::OverwritePolicy::FailIfExists),
+    )
+    .with_context(|| format!("writing durable file {}", path.display()))
 }

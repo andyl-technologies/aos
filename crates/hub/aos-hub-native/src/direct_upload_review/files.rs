@@ -1,10 +1,6 @@
 //! Bounded selected report reads and protected reviewer-key custody.
 
-use std::{
-    fs::File,
-    io::{Read, Write},
-    path::Path,
-};
+use std::{fs::File, io::Read, path::Path};
 
 use anyhow::{ensure, Result};
 use serde::de::DeserializeOwned;
@@ -111,21 +107,13 @@ pub(super) fn public_key(bytes: &[u8]) -> Result<String> {
 }
 
 pub(super) fn write_new(path: &Path, bytes: &[u8]) -> Result<()> {
-    let parent = path
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    let mut temporary = tempfile::NamedTempFile::new_in(parent)
-        .map_err(|_| anyhow::anyhow!("review output cannot be created"))?;
-    temporary
-        .write_all(bytes)
-        .map_err(|_| anyhow::anyhow!("review output cannot be written"))?;
-    temporary
-        .as_file()
-        .sync_all()
-        .map_err(|_| anyhow::anyhow!("review output cannot be synchronized"))?;
-    temporary
-        .persist_noclobber(path)
-        .map_err(|_| anyhow::anyhow!("review output already exists or cannot be installed"))?;
+    aos_fs::write_atomic(
+        path,
+        bytes,
+        aos_fs::AtomicWriteOptions::new()
+            .mode(0o600)
+            .overwrite(aos_fs::OverwritePolicy::FailIfExists),
+    )
+    .map_err(|_| anyhow::anyhow!("review output already exists or cannot be installed"))?;
     Ok(())
 }

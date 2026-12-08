@@ -12,9 +12,7 @@ mod unit;
 pub use unit::render_resource_groups;
 mod watchdog;
 
-use std::fs::{self, File, OpenOptions};
-use std::io::Write;
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::fs;
 use std::path::{Component, Path};
 
 use anyhow::{Context, Result, bail, ensure};
@@ -48,15 +46,10 @@ pub async fn execute(
     );
 
     private_directory(Path::new(STATE_ROOT))?;
-    let lock = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .mode(0o600)
-        .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
-        .open(Path::new(STATE_ROOT).join(".lock"))?;
-    rustix::fs::flock(&lock, rustix::fs::FlockOperation::LockExclusive)?;
+    let _lock = aos_fs::FileLock::open_private(
+        &Path::new(STATE_ROOT).join(".lock"),
+        aos_fs::LockMode::Exclusive,
+    )?;
 
     let result = match (ability.as_str(), operation.as_str()) {
         ("credential", "deliver") => credential::execute(invocation, action, creds),
@@ -158,16 +151,8 @@ fn private_directory(path: &Path) -> Result<()> {
 
 fn atomic_write(path: &Path, bytes: &[u8], mode: u32) -> Result<()> {
     reject_symlink_ancestors(path)?;
-    let parent = path.parent().context("resource has no parent")?;
-    let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
-    temporary
-        .as_file()
-        .set_permissions(fs::Permissions::from_mode(mode))?;
-    temporary.write_all(bytes)?;
-    temporary.as_file().sync_all()?;
-    temporary.persist(path).map_err(|error| error.error)?;
-    File::open(parent)?.sync_all()?;
-    Ok(())
+    aos_fs::write_atomic(path, bytes, aos_fs::AtomicWriteOptions::new().mode(mode))
+        .with_context(|| format!("writing {}", path.display()))
 }
 
 fn state_path(invocation: &Invocation, kind: &str) -> std::path::PathBuf {

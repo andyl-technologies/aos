@@ -1653,44 +1653,41 @@ fn validate_upload_id(upload_id: &str) -> Result<String> {
 /// Mirrors the hub's original `gitwrite::write_atomic` so a concurrent reader
 /// never observes a half-written object or ref.
 async fn write_atomic(target: &Path, bytes: &[u8]) -> Result<()> {
-    if let Some(parent) = target.parent() {
-        tokio::fs::create_dir_all(parent)
-            .await
-            .with_context(|| format!("creating {}", parent.display()))?;
-        sync_directory(parent).await?;
-        sync_parent_directory(parent).await?;
-    }
-    let tmp = target.with_extension(format!("tmp-{}", uuid::Uuid::new_v4()));
-    use tokio::io::AsyncWriteExt as _;
-    let mut file = tokio::fs::File::create(&tmp)
-        .await
-        .with_context(|| format!("creating {}", tmp.display()))?;
-    file.write_all(bytes)
-        .await
-        .with_context(|| format!("writing {}", tmp.display()))?;
-    file.flush()
-        .await
-        .with_context(|| format!("flushing {}", tmp.display()))?;
-    file.sync_all()
-        .await
-        .with_context(|| format!("syncing {}", tmp.display()))?;
-    drop(file);
-    tokio::fs::rename(&tmp, target)
-        .await
-        .with_context(|| format!("renaming into {}", target.display()))?;
-    sync_parent_directory(target).await?;
-    Ok(())
+    let target = target.to_path_buf();
+    let payload = bytes.to_vec();
+    tokio::task::spawn_blocking(move || -> Result<()> {
+        if let Some(parent) = target.parent() {
+            std::fs::create_dir_all(parent)
+                .with_context(|| format!("creating {}", parent.display()))?;
+            aos_fs::sync_directory(parent)
+                .with_context(|| format!("syncing directory {}", parent.display()))?;
+            if let Some(grandparent) = parent.parent()
+                && !grandparent.as_os_str().is_empty()
+            {
+                aos_fs::sync_directory(grandparent)
+                    .with_context(|| format!("syncing directory {}", grandparent.display()))?;
+            }
+        }
+        aos_fs::write_atomic(
+            &target,
+            &payload,
+            aos_fs::AtomicWriteOptions::new().mode(0o644),
+        )
+        .with_context(|| format!("atomically writing {}", target.display()))
+    })
+    .await
+    .context("joining atomic write task")?
 }
 
 /// Persists directory-entry changes in `path`.
 async fn sync_directory(path: &Path) -> Result<()> {
-    let directory = tokio::fs::File::open(path)
-        .await
-        .with_context(|| format!("opening directory {} for sync", path.display()))?;
-    directory
-        .sync_all()
-        .await
-        .with_context(|| format!("syncing directory {}", path.display()))
+    let dir = path.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        aos_fs::sync_directory(&dir)
+            .with_context(|| format!("syncing directory {}", dir.display()))
+    })
+    .await
+    .context("joining directory sync task")?
 }
 
 /// Persists the directory entry that names `path`.

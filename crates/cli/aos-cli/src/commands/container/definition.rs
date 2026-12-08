@@ -309,40 +309,27 @@ pub(super) fn default_build_output(name: &str, format: ArtifactFormat) -> PathBu
 pub(super) fn atomic_copy(source: &Path, output: &Path) -> Result<()> {
     let parent = output_parent(output);
     ensure!(parent.is_dir(), "output parent does not exist");
-    let mut temporary =
-        tempfile::NamedTempFile::new_in(parent).context("creating temporary output")?;
+    let mut staged = aos_fs::StagedFile::new(output, aos_fs::AtomicWriteOptions::new().mode(0o644))
+        .context("creating temporary output")?;
     let mut input = fs::File::open(source)
         .with_context(|| format!("opening built artifact {}", source.display()))?;
-    std::io::copy(&mut input, temporary.as_file_mut()).context("copying built artifact")?;
-    temporary
-        .as_file_mut()
-        .sync_all()
-        .context("syncing built artifact")?;
-    temporary
-        .persist(output)
-        .map_err(|error| error.error)
+    std::io::copy(&mut input, staged.as_file_mut()).context("copying built artifact")?;
+    staged
+        .persist(aos_fs::OverwritePolicy::Replace, aos_fs::Durability::Full)
         .with_context(|| format!("persisting {}", output.display()))?;
-    aos_fs::sync_directory(parent)
-        .with_context(|| format!("syncing output directory {}", parent.display()))?;
     Ok(())
 }
 
 pub(super) fn atomic_symlink(source: &Path, output: &Path) -> Result<()> {
     let parent = output_parent(output);
     ensure!(parent.is_dir(), "output parent does not exist");
-    let temporary_directory = tempfile::Builder::new()
-        .prefix(".aos-container-link-")
-        .tempdir_in(parent)
-        .context("creating private output-link staging directory")?;
-    let temporary = temporary_directory.path().join("link");
-    #[cfg(unix)]
-    std::os::unix::fs::symlink(source, &temporary).context("creating temporary output symlink")?;
-    #[cfg(not(unix))]
-    return Err(anyhow::anyhow!(
-        "OCI layout output links require a Unix host"
-    ));
-    fs::rename(&temporary, output)
-        .with_context(|| format!("installing output link {}", output.display()))?;
+    aos_fs::atomic_symlink(
+        source,
+        output,
+        aos_fs::OverwritePolicy::Replace,
+        aos_fs::Durability::Full,
+    )
+    .with_context(|| format!("installing output link {}", output.display()))?;
     Ok(())
 }
 

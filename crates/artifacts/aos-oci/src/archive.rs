@@ -363,24 +363,17 @@ fn atomic_tar(
 ) -> Result<()> {
     let parent = output_parent(output);
     ensure!(parent.is_dir(), "archive output parent does not exist");
-    let mut temporary = NamedTempFile::new_in(parent).context("creating temporary archive")?;
+    let mut staged = aos_fs::StagedFile::new(output, aos_fs::AtomicWriteOptions::new().mode(0o644))
+        .context("creating temporary archive")?;
     {
-        let mut builder = Builder::new(temporary.as_file_mut());
+        let mut builder = Builder::new(staged.as_file_mut());
         builder.mode(tar::HeaderMode::Deterministic);
         populate(&mut builder)?;
         builder.finish().context("finishing tar archive")?;
     }
-    temporary
-        .as_file_mut()
-        .sync_all()
-        .context("syncing tar archive")?;
-    temporary
-        .persist(output)
-        .map_err(|error| error.error)
+    staged
+        .persist(aos_fs::OverwritePolicy::Replace, aos_fs::Durability::Full)
         .with_context(|| format!("persisting archive to {}", output.display()))?;
-    #[cfg(unix)]
-    aos_fs::sync_directory(parent)
-        .with_context(|| format!("syncing archive parent directory {}", parent.display()))?;
     Ok(())
 }
 

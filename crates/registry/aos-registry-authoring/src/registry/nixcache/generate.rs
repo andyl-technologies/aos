@@ -640,14 +640,24 @@ pub(super) fn compress_nar_to_file(
     level: i32,
     threads: u32,
 ) -> Result<(String, u64)> {
-    let mut tmp = dest.as_os_str().to_owned();
-    tmp.push(".tmp");
-    let tmp = PathBuf::from(tmp);
+    let mut staged = aos_fs::StagedFile::new(dest, aos_fs::AtomicWriteOptions::new().mode(0o644))
+        .with_context(|| format!("creating temporary file for {}", dest.display()))?;
+    let digest = compress_nar_to_writer(store_path, staged.as_file_mut(), level, threads)?;
+    staged
+        .persist(aos_fs::OverwritePolicy::Replace, aos_fs::Durability::None)
+        .with_context(|| format!("publishing {}", dest.display()))?;
+    Ok(digest)
+}
 
+pub(super) fn compress_nar_to_writer<W: Write>(
+    store_path: &str,
+    output: W,
+    level: i32,
+    threads: u32,
+) -> Result<(String, u64)> {
     let mut dump = aos_nix::NarDumpPipeline::new(store_path).spawn_stdout()?;
-    let file = File::create(&tmp).with_context(|| format!("creating {}", tmp.display()))?;
     let mut encoder =
-        zstd::stream::write::Encoder::new(HashingWriter::new(BufWriter::new(file)), level)
+        zstd::stream::write::Encoder::new(HashingWriter::new(BufWriter::new(output)), level)
             .context("initializing zstd encoder")?;
     if threads > 1 {
         encoder
@@ -668,30 +678,28 @@ pub(super) fn compress_nar_to_file(
         Ok(digest) => digest,
         Err(err) => {
             drop(dump);
-            let _ = std::fs::remove_file(&tmp);
             return Err(err);
         }
     };
 
-    if let Err(err) = dump.finish() {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(err);
-    }
-
-    std::fs::rename(&tmp, dest)
-        .with_context(|| format!("renaming {} -> {}", tmp.display(), dest.display()))?;
+    dump.finish()?;
     Ok(digest)
 }
 
 /// Streams an uncompressed NAR into the cache while hashing the exact bytes.
 pub(super) fn dump_nar_to_file(store_path: &str, dest: &Path) -> Result<(String, u64)> {
-    let mut tmp = dest.as_os_str().to_owned();
-    tmp.push(".tmp");
-    let tmp = PathBuf::from(tmp);
+    let mut staged = aos_fs::StagedFile::new(dest, aos_fs::AtomicWriteOptions::new().mode(0o644))
+        .with_context(|| format!("creating temporary file for {}", dest.display()))?;
+    let digest = dump_nar_to_writer(store_path, staged.as_file_mut())?;
+    staged
+        .persist(aos_fs::OverwritePolicy::Replace, aos_fs::Durability::None)
+        .with_context(|| format!("publishing {}", dest.display()))?;
+    Ok(digest)
+}
 
+pub(super) fn dump_nar_to_writer<W: Write>(store_path: &str, output: W) -> Result<(String, u64)> {
     let mut dump = aos_nix::NarDumpPipeline::new(store_path).spawn_stdout()?;
-    let file = File::create(&tmp).with_context(|| format!("creating {}", tmp.display()))?;
-    let mut writer = HashingWriter::new(BufWriter::new(file));
+    let mut writer = HashingWriter::new(BufWriter::new(output));
     let copy_result = io::copy(&mut dump, &mut writer).context("copying plain NAR stream");
     let digest = copy_result.and_then(|_| writer.finish().context("flushing plain NAR"));
 
@@ -701,17 +709,11 @@ pub(super) fn dump_nar_to_file(store_path: &str, dest: &Path) -> Result<(String,
         Ok(digest) => digest,
         Err(err) => {
             drop(dump);
-            let _ = std::fs::remove_file(&tmp);
             return Err(err);
         }
     };
 
-    if let Err(err) = dump.finish() {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(err);
-    }
-    std::fs::rename(&tmp, dest)
-        .with_context(|| format!("renaming {} -> {}", tmp.display(), dest.display()))?;
+    dump.finish()?;
     Ok(digest)
 }
 

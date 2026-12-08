@@ -1,8 +1,7 @@
 //! Bounded private evidence custody, installed byte hashing and new outputs.
 
 use std::{
-    fs::File,
-    io::{Read, Write},
+    io::Read,
     path::Path,
     process::{Command, Stdio},
 };
@@ -198,35 +197,13 @@ fn output_parent(path: &Path) -> Result<(std::os::fd::OwnedFd, &std::ffi::OsStr)
 
 pub(crate) fn write_new(path: &Path, bytes: &[u8]) -> Result<()> {
     let (parent, name) = output_parent(path)?;
-    let temporary = format!(".oci-review-{}.tmp", uuid::Uuid::new_v4().simple());
-    let descriptor = rustix::fs::openat(
+    aos_fs::write_atomic_at(
         &parent,
-        &temporary,
-        rustix::fs::OFlags::WRONLY
-            | rustix::fs::OFlags::CREATE
-            | rustix::fs::OFlags::EXCL
-            | rustix::fs::OFlags::NOFOLLOW
-            | rustix::fs::OFlags::CLOEXEC,
-        rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR,
-    )?;
-    let mut file = File::from(descriptor);
-    let result = (|| {
-        file.write_all(bytes)?;
-        file.sync_all()?;
-        rustix::fs::renameat_with(
-            &parent,
-            &temporary,
-            &parent,
-            name,
-            rustix::fs::RenameFlags::NOREPLACE,
-        )?;
-        rustix::fs::fsync(&parent)?;
-        Ok(())
-    })();
-    if result.is_err() {
-        let _ = rustix::fs::unlinkat(&parent, &temporary, rustix::fs::AtFlags::empty());
-    }
-    result.map_err(|_: anyhow::Error| {
-        anyhow::anyhow!("OCI output already exists or custody/write failed")
-    })
+        name,
+        bytes,
+        aos_fs::AtomicWriteOptions::new()
+            .mode(0o600)
+            .overwrite(aos_fs::OverwritePolicy::FailIfExists),
+    )
+    .map_err(|_| anyhow::anyhow!("OCI output already exists or custody/write failed"))
 }
