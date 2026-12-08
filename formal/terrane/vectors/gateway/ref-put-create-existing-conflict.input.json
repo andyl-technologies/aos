@@ -1,0 +1,72 @@
+{
+  "config": {
+    "issuers": [
+      "issuer-1"
+    ],
+    "info": "store 6f1c format 1"
+  },
+  "objects": [
+    {
+      "id": "blake3:c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1",
+      "children": []
+    }
+  ],
+  "store": [
+    {
+      "domain": "public",
+      "packs": [
+        {
+          "id": "blake3:19994ef9fb4ef943873d21b3686a61681b05e04e97d29292f7c60cd5f43464b5",
+          "index": "54524e504b49445819994ef9fb4ef943873d21b3686a61681b05e04e97d29292f7c60cd5f43464b500c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1000800000000000000"
+        }
+      ],
+      "refs": [
+        {
+          "name": "heads/main",
+          "record": {
+            "target": "blake3:c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1",
+            "seq": 3,
+            "epoch": 0
+          }
+        }
+      ]
+    }
+  ],
+  "now": 1000,
+  "request": {
+    "method": "PUT",
+    "url": "/v1/public/refs/heads/main",
+    "ifNoneMatch": "*",
+    "body": {
+      "record": {
+        "target": "blake3:deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef",
+        "seq": 1,
+        "epoch": 99
+      }
+    },
+    "token": {
+      "subject": "team-build",
+      "expiry": 100000,
+      "holder": "team-key",
+      "grants": [
+        {
+          "domain": "public",
+          "pattern": "heads/main",
+          "verbs": [
+            "commit"
+          ]
+        }
+      ],
+      "signature": {
+        "key": "issuer-1"
+      }
+    },
+    "proof": {
+      "timestamp": 1000,
+      "nonce": "n-create-conflict",
+      "signature": {
+        "key": "team-key"
+      }
+    }
+  }
+}

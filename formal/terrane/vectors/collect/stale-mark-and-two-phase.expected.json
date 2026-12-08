@@ -1,0 +1,15 @@
+{"steps":
+ [{"reason": "staleMark", "accepted": false},
+  {"accepted": true},
+  {"accepted": true},
+  {"reason": "markBudgetExceeded", "accepted": false},
+  {"accepted": true},
+  {"accepted": true},
+  {"accepted": true},
+  {"accepted": true}],
+ "resolvable": [],
+ "refs": [],
+ "readable": ["o1"],
+ "packs": [{"tombstone": 140, "members": ["o1"], "id": "p1", "born": 60}],
+ "now": 140,
+ "lease": 1}

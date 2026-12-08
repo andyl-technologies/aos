@@ -215,6 +215,9 @@ inductive Caveat where
   | ref (pattern : Pattern)
   /-- The ref `name`, in the request's domain, has exactly the epoch `value`. -/
   | epoch (name : Path) (value : Nat)
+  /-- Read-selector provenance restriction: narrows permitted provenance read
+  selectors by requiring every `(key, value)` label listed here. -/
+  | provenance (requiredLabels : List (Bytes × Bytes))
   deriving DecidableEq, Repr
 
 /-- One thing a caller asks to do. An operation that touches two refs, such
@@ -229,10 +232,26 @@ structure Request where
   verb : Verb
   deriving DecidableEq, Repr
 
-/-- Whether a pattern covers a request's ref. A request for a domain's
-objects names no ref and is covered by every pattern. -/
+/-- Canonical ref namespace component `"wal"` (`"wal"` in ASCII) used when
+authorizing writer WAL appends so `Grant.pattern` and `Caveat.ref` apply
+strictly to `["wal", writerId]` instead of bypassing pattern checks via `ref = none`. -/
+def walRefSpace : Bytes :=
+  [0x77, 0x61, 0x6C]
+
+/-- Whether a ref pattern is scoped to the WAL writer namespace (`wal/...`).
+WAL-scoped grants and caveats authorize only WAL inbox operations (`ref = some
+["wal", writerId]`) and NEVER cover domain-wide main-store object operations
+(`ref = none`, such as `PUT /v1/<domain>/packs/<id>` or main-store pack reads). -/
+def Pattern.isWalScoped (p : Pattern) : Bool :=
+  match p.segments with
+  | .literal s :: _ => decide (s = walRefSpace)
+  | _ => false
+
+/-- Whether a pattern covers a request's ref. A request for a domain's main-store
+objects (`ref = none`) is covered by every non-WAL pattern, and NEVER by a
+WAL-scoped pattern (`wal/...`). -/
 def refCovered (pattern : Pattern) : Option Path → Bool
-  | none => true
+  | none => !pattern.isWalScoped
   | some name => pattern.covers name
 
 /-- Whether a grant covers a request: the same domain, verbs that are
@@ -242,11 +261,13 @@ def Grant.covers (grant : Grant) (request : Request) : Bool :=
     refCovered grant.pattern request.ref
 
 /-- Whether a caveat holds for a request, given the clock and the epoch of
-every ref. -/
+every ref. Provenance caveats narrow read selectors in `Terrane.Provenance`
+and do not depend on the storage request verb. -/
 def Caveat.holds (now : Nat) (epochs : Domain → Path → Nat) (request : Request) : Caveat → Bool
   | .before time => decide (now < time)
   | .ref pattern => refCovered pattern request.ref
   | .epoch name value => decide (epochs request.domain name = value)
+  | .provenance _ => true
 
 /-- A grant whose verbs are only `fork` and `read` covers no `commit`
 request: being allowed to fork a ref never lets its holder advance it. -/
@@ -272,6 +293,10 @@ structure RootBlock where
   expiry : Nat
   /-- The public key of the token's first holder. -/
   holder : Key
+  /-- Optional canonical immutable issuer-signed claims `(key, value)` carried
+  exclusively in the root authority block (e.g., `writer_id`, origin tier).
+  Attenuation blocks can never add or alter root claims. -/
+  claims : List (Bytes × Bytes) := []
   deriving DecidableEq, Repr
 
 /-- An attenuation block. -/
@@ -719,9 +744,45 @@ theorem authorize_issued {issued : RootBlock → Prop} {formed : Preimage → Pr
   cases injective _ _ wellFormed blockFormed same
   exact wasIssued
 
-/-- Every allowed request is in a readable domain. -/
+/-- Whether a ref path lies in the WAL writer namespace (`wal/...`). -/
+def isWalPath : Path → Bool
+  | s :: _ => decide (s = walRefSpace)
+  | [] => false
+
+/-- Whether an optional request ref lies in the WAL writer namespace (`wal/...`). -/
+def isWalRef : Option Path → Bool
+  | none => false
+  | some path => isWalPath path
+
+/-- A pattern covering any non-WAL request ref (`none`, or a path not starting
+with `"wal"`) cannot be WAL-scoped, so it also covers `ref = none`. -/
+theorem refCovered_nonWal_implies_none {pattern : Pattern} {ref : Option Path}
+    (nonWal : isWalRef ref = false) (cov : refCovered pattern ref = true) :
+    refCovered pattern none = true := by
+  cases ref with
+  | none => exact cov
+  | some path =>
+    simp only [refCovered, Pattern.covers] at cov ⊢
+    cases hSegs : pattern.segments with
+    | nil => simp [Pattern.isWalScoped, hSegs]
+    | cons seg rest =>
+      cases seg with
+      | any => simp [Pattern.isWalScoped, hSegs]
+      | literal s =>
+        rw [hSegs] at cov
+        cases path with
+        | nil => simp [coversFrom] at cov
+        | cons first tail =>
+          simp only [coversFrom, Segment.admits, Bool.and_eq_true, decide_eq_true_eq] at cov
+          simp only [isWalRef, isWalPath, decide_eq_false_iff_not] at nonWal
+          have hNe : s ≠ walRefSpace := fun h => nonWal (cov.1.trans h)
+          simp [Pattern.isWalScoped, hSegs, hNe]
+
+/-- Every allowed non-WAL request (`ref = none` or a ref outside `wal/...`) is
+in a readable domain. -/
 theorem authorized_readable {token : Token} {domain : Domain} {ref : Option Path} {verb : Verb}
     {possession : Signature}
+    (nonWal : isWalRef ref = false)
     (allowed : authorize scheme issuers now epochs token ⟨domain, ref, verb⟩ possession = true) :
     domain ∈ token.readable := by
   simp only [authorize, Bool.and_eq_true] at allowed
@@ -730,15 +791,15 @@ theorem authorized_readable {token : Token} {domain : Domain} {ref : Option Path
   simp only [Scope.permits, Bool.and_eq_true, List.all_eq_true, List.any_eq_true, Grant.covers,
     decide_eq_true_eq] at weaker ⊢
   intro grants layer
-  obtain ⟨grant, isGrant, front, -⟩ := weaker.1 grants layer
-  exact ⟨grant, isGrant, front, rfl⟩
+  obtain ⟨grant, isGrant, front, hCov⟩ := weaker.1 grants layer
+  exact ⟨grant, isGrant, front, refCovered_nonWal_implies_none nonWal hCov⟩
 
-/-- In a domain the token cannot read, every request is refused. -/
+/-- In a domain the token cannot read, every non-WAL request is refused. -/
 theorem unreadable_refused {token : Token} {domain : Domain} (hidden : domain ∉ token.readable)
-    (ref : Option Path) (verb : Verb) (possession : Signature) :
+    (ref : Option Path) (nonWal : isWalRef ref = false) (verb : Verb) (possession : Signature) :
     authorize scheme issuers now epochs token ⟨domain, ref, verb⟩ possession = false := by
   apply Bool.eq_false_iff.mpr
-  exact fun allowed => hidden (authorized_readable allowed)
+  exact fun allowed => hidden (authorized_readable nonWal allowed)
 
 /-! ## The job token -/
 
@@ -875,5 +936,224 @@ theorem Token.id_inj {hash : Hash} (collisionFree : CollisionFree hash)
     (same : a.id hash scheme = b.id hash scheme) : a.root = b.root := by
   have encoded := (collisionFree _ _ _ _ same).2
   exact Preimage.root.inj (injective _ _ formedA formedB encoded)
+
+/-! ## Provenance caveats and writer Proof-of-Possession binding -/
+
+/-- Whether a single caveat permits a read selector carrying `selectorLabels`.
+Only `.provenance` caveats restrict provenance selectors; all other caveats
+leave selector labels unconstrained. -/
+def Caveat.permitsSelector (selectorLabels : List (Bytes × Bytes)) : Caveat → Bool
+  | .provenance required => required.all fun kv => decide (kv ∈ selectorLabels)
+  | _ => true
+
+/-- Whether every `Caveat.provenance` in a token's attenuation chain permits a
+read selector carrying `selectorLabels`. -/
+def Token.permitsSelector (token : Token) (selectorLabels : List (Bytes × Bytes)) : Bool :=
+  token.links.all fun link =>
+    link.block.caveats.all fun caveat => caveat.permitsSelector selectorLabels
+
+/-- Appending an attenuation block never widens the provenance read selectors
+a token permits. -/
+theorem provenance_attenuation_monotone (token : Token) (block : Block) (signature : Signature)
+    (selectorLabels : List (Bytes × Bytes))
+    (allowed : (token.append block signature).permitsSelector selectorLabels = true) :
+    token.permitsSelector selectorLabels = true := by
+  simp only [Token.permitsSelector, Token.append, List.all_append, Bool.and_eq_true] at allowed
+  exact allowed.1
+
+/-- Adding a `Caveat.provenance` requires every label in `required` to be
+present in `selectorLabels`. -/
+theorem provenance_caveat_enforced {token : Token} {link : Link} (member : link ∈ token.links)
+    {required selectorLabels : List (Bytes × Bytes)}
+    (caveatMem : Caveat.provenance required ∈ link.block.caveats)
+    (allowed : token.permitsSelector selectorLabels = true) :
+    ∀ kv ∈ required, kv ∈ selectorLabels := by
+  simp only [Token.permitsSelector, List.all_eq_true] at allowed
+  have hc := allowed link member (.provenance required) caveatMem
+  simpa [Caveat.permitsSelector] using hc
+
+/-- Canonical claim key `"writer_id"` (`"writer_id"` in ASCII) binding a
+writer token's issuer-signed authority block to its WAL writer inbox. -/
+def writerIdClaimKey : Bytes :=
+  [0x77, 0x72, 0x69, 0x74, 0x65, 0x72, 0x5F, 0x69, 0x64]
+
+/-- A WAL-scoped grant (`wal/...`) never covers a domain-wide main-store object
+request (`ref = none`), and a WAL-scoped `.ref` caveat never holds for `ref = none`. -/
+theorem wal_grant_never_covers_main_store {pattern : Pattern}
+    (wal : pattern.isWalScoped = true) (domain : Domain) (verbs : List Verb)
+    (verb : Verb) (now : Nat) (epochs : Domain → Path → Nat) :
+    (Grant.mk domain pattern verbs).covers ⟨domain, none, verb⟩ = false ∧
+      Caveat.holds now epochs ⟨domain, none, verb⟩ (.ref pattern) = false := by
+  simp [Grant.covers, Caveat.holds, refCovered, wal]
+
+/-- A token whose root grants are all WAL-scoped (`wal/...`) never passes
+`authorize` for any main-store object request (`ref = none`, such as
+`PUT /v1/<domain>/packs/<id>` or `GET /v1/<domain>/packs/<id>`). -/
+theorem wal_token_cannot_authorize_main_store {scheme : Scheme} {issuers : List Key}
+    {now : Nat} {epochs : Domain → Path → Nat} {token : Token}
+    (allWal : ∀ g ∈ token.root.grants, g.pattern.isWalScoped = true)
+    (domain : Domain) (verb : Verb) (possession : Signature) :
+    authorize scheme issuers now epochs token ⟨domain, none, verb⟩ possession = false := by
+  have hAny : token.root.grants.any (fun g => g.covers ⟨domain, none, verb⟩) = false := by
+    rw [List.any_eq_false]
+    intro g hg
+    simp [Grant.covers, refCovered, allWal g hg]
+  have hRoot : token.root.scope.permits now epochs ⟨domain, none, verb⟩ = false := by
+    simp [RootBlock.scope, Scope.permits, hAny]
+  have hTok : token.scope.permits now epochs ⟨domain, none, verb⟩ = false := by
+    have hAux : ∀ (links : List Link) (acc : Scope),
+        acc.permits now epochs ⟨domain, none, verb⟩ = false →
+        (links.foldl (fun s l => s.meet l.block.scope) acc).permits now epochs
+          ⟨domain, none, verb⟩ = false := by
+      intro links
+      induction links with
+      | nil => intro acc hAcc; exact hAcc
+      | cons l ls ih =>
+        intro acc hAcc
+        simp only [List.foldl_cons]
+        exact ih _ (by simp [Scope.permits_meet, hAcc])
+    exact hAux token.links token.root.scope hRoot
+  simp [authorize, hTok]
+
+/-- The ref path `["wal", writerId]` authorized for a writer's WAL inbox. -/
+def walRefPath (writerId : Bytes) : Path :=
+  [walRefSpace, writerId]
+
+/-- Proof-of-Possession binding tuple for a WAL writer token: binds the
+token's active holder public key, target domain, writer identifier, and
+expected root expiry together. -/
+structure WriterBinding where
+  /-- Public key of the token's final holder (must sign WAL segments). -/
+  holder : Key
+  /-- Domain the writer is authorized to append WAL segments under. -/
+  domain : Domain
+  /-- Writer inbox identifier under `<domain>/wal/<writerId>/`. -/
+  writerId : Bytes
+  /-- Expected root expiry bound in the issuer-signed authority block. -/
+  expiry : Nat
+  deriving DecidableEq, Repr
+
+/-- Whether a writer identifier is a valid non-wildcard UTF-8 protocol name
+(forbidding `*` and `**` pattern metacharacters as well as `/` and control bytes). -/
+def validWriterId (writerId : Bytes) : Bool :=
+  validUtf8Name writerId && writerId != [0x2A] && writerId != [0x2A, 0x2A]
+
+/-- Whether `token` carries no `Caveat.epoch` attenuation caveats (required for
+offline WAL writer tokens so pull-time epoch bumps never brick historical
+uncompacted WAL segments; retroactive revocation uses `RecallTarget.tokenId`). -/
+def Token.noEpochCaveats (token : Token) : Bool :=
+  token.links.all fun link =>
+    link.block.caveats.all fun c =>
+      match c with
+      | .epoch _ _ => false
+      | _ => true
+
+/-- Whether `token` authorizes a writer to append to `(binding.domain,
+binding.writerId)` at server-observed object creation time `serverCreatedAt`:
+1. `binding.writerId` is a valid non-wildcard UTF-8 protocol name;
+2. `token` carries no `Caveat.epoch` caveats;
+3. the token chain verifies from configured `issuers`;
+4. the final holder key equals `binding.holder`;
+5. `serverCreatedAt < token.root.expiry` and `token.root.expiry = binding.expiry`
+   (validated against `serverCreatedAt` rather than reader pull-time `now`, so
+   short-lived writer tokens do not brick uncompacted WALs when compaction is paused);
+6. the issuer-signed root block carries `(writerIdClaimKey, binding.writerId)`;
+7. every block grants `commit` on `some (walRefPath binding.writerId)` in
+   `binding.domain`, enforcing `Grant.pattern` and `Caveat.ref`! -/
+def Token.authorizesWriter (scheme : Scheme) (issuers : List Key) (serverCreatedAt : Nat)
+    (epochs : Domain → Path → Nat) (token : Token) (binding : WriterBinding) : Bool :=
+  validWriterId binding.writerId &&
+    token.noEpochCaveats &&
+    token.verified scheme issuers &&
+    token.scope.permits serverCreatedAt epochs
+      ⟨binding.domain, some (walRefPath binding.writerId), .commit⟩ &&
+    decide (token.holder = binding.holder) &&
+    decide (token.root.expiry = binding.expiry) &&
+    decide ((writerIdClaimKey, binding.writerId) ∈ token.root.claims)
+
+/-- Full Proof-of-Possession writer binding check including an explicit PoP
+signature over `⟨binding.domain, some (walRefPath binding.writerId), .commit⟩`. -/
+def Token.bindsWriter (scheme : Scheme) (issuers : List Key) (serverCreatedAt : Nat)
+    (epochs : Domain → Path → Nat) (token : Token) (binding : WriterBinding)
+    (possession : Signature) : Bool :=
+  validWriterId binding.writerId &&
+    token.noEpochCaveats &&
+    authorize scheme issuers serverCreatedAt epochs token
+      ⟨binding.domain, some (walRefPath binding.writerId), .commit⟩ possession &&
+    decide (token.holder = binding.holder) &&
+    decide (token.root.expiry = binding.expiry) &&
+    decide ((writerIdClaimKey, binding.writerId) ∈ token.root.claims)
+
+/-- Unpacks `Token.authorizesWriter` into its individual cryptographic and
+scope guarantees. -/
+theorem authorizesWriter_spec {scheme : Scheme} {issuers : List Key} {serverCreatedAt : Nat}
+    {epochs : Domain → Path → Nat} {token : Token} {binding : WriterBinding}
+    (auth : token.authorizesWriter scheme issuers serverCreatedAt epochs binding = true) :
+    validWriterId binding.writerId = true ∧
+      token.noEpochCaveats = true ∧
+      token.verified scheme issuers = true ∧
+      token.scope.permits serverCreatedAt epochs
+        ⟨binding.domain, some (walRefPath binding.writerId), .commit⟩ = true ∧
+      token.holder = binding.holder ∧
+      token.root.expiry = binding.expiry ∧
+      serverCreatedAt < binding.expiry ∧
+      (writerIdClaimKey, binding.writerId) ∈ token.root.claims := by
+  simp only [Token.authorizesWriter, Bool.and_eq_true, decide_eq_true_eq] at auth
+  obtain ⟨⟨⟨⟨⟨⟨hWid, hNoEp⟩, hVer⟩, hPerm⟩, hHolder⟩, hExp⟩, hClaim⟩ := auth
+  have hLive : serverCreatedAt < token.root.expiry := by
+    rw [Token.scope_permits, RootBlock.scope_permits] at hPerm
+    simp only [Bool.and_eq_true, decide_eq_true_eq] at hPerm
+    exact hPerm.1.2
+  exact ⟨hWid, hNoEp, hVer, hPerm, hHolder, hExp, hExp ▸ hLive, hClaim⟩
+
+/-- A valid writer binding implies `authorize` on `some (walRefPath writerId)`,
+valid non-wildcard writerId, no `Caveat.epoch`, exact holder match,
+`serverCreatedAt < expiry`, and the issuer-signed root `writer_id` claim. -/
+theorem bindsWriter_spec {scheme : Scheme} {issuers : List Key} {serverCreatedAt : Nat}
+    {epochs : Domain → Path → Nat} {token : Token} {binding : WriterBinding}
+    {possession : Signature}
+    (bound : token.bindsWriter scheme issuers serverCreatedAt epochs binding possession = true) :
+    validWriterId binding.writerId = true ∧
+      token.noEpochCaveats = true ∧
+      authorize scheme issuers serverCreatedAt epochs token
+        ⟨binding.domain, some (walRefPath binding.writerId), .commit⟩ possession = true ∧
+      token.holder = binding.holder ∧
+      token.root.expiry = binding.expiry ∧
+      serverCreatedAt < binding.expiry ∧
+      (writerIdClaimKey, binding.writerId) ∈ token.root.claims := by
+  simp only [Token.bindsWriter, Bool.and_eq_true, decide_eq_true_eq] at bound
+  obtain ⟨⟨⟨⟨⟨hWid, hNoEp⟩, auth⟩, hHolder⟩, hExp⟩, hClaim⟩ := bound
+  have hLive :=
+    ((authorize_iff token ⟨binding.domain, some (walRefPath binding.writerId), .commit⟩
+      possession).mp auth).live
+  exact ⟨hWid, hNoEp, auth, hHolder, hExp, hExp ▸ hLive, hClaim⟩
+
+/-- Catalog read authorization combining standard token authorization (`authorize`)
+with mandatory `Caveat.provenance` enforcement over `selectorLabels`. -/
+def authorizeCatalog (scheme : Scheme) (issuers : List Key) (now : Nat)
+    (epochs : Domain → Path → Nat) (token : Token) (request : Request)
+    (selectorLabels : List (Bytes × Bytes)) (possession : Signature) : Bool :=
+  authorize scheme issuers now epochs token request possession &&
+    token.permitsSelector selectorLabels
+
+/-- Attenuation is monotone for `authorizeCatalog`: appending a block never
+widens either the storage/ref permissions or the permitted provenance selectors. -/
+theorem authorizeCatalog_monotone {scheme : Scheme} {issuers : List Key} {now : Nat}
+    {epochs : Domain → Path → Nat} {token : Token} {block : Block} {signature : Signature}
+    {request : Request} {selectorLabels : List (Bytes × Bytes)} {possession : Signature}
+    (allowed : authorizeCatalog scheme issuers now epochs (token.append block signature)
+      request selectorLabels possession = true) :
+    token.verified scheme issuers = true ∧
+      token.scope.permits now epochs request = true ∧
+      token.permitsSelector selectorLabels = true := by
+  simp only [authorizeCatalog, Bool.and_eq_true] at allowed
+  have hMono := attenuation_monotone allowed.1
+  have hProv := provenance_attenuation_monotone token block signature selectorLabels allowed.2
+  exact ⟨hMono.1, hMono.2.1, hProv⟩
+
+/-- Attenuation cannot spoof or alter a writer token's root `claims` (such as
+`writer_id` or expiry): appending blocks preserves `token.root.claims`. -/
+theorem root_claims_immutable (token : Token) (block : Block) (signature : Signature) :
+    (token.append block signature).root.claims = token.root.claims := rfl
 
 end Terrane.Authz

@@ -1,6 +1,7 @@
 import Terrane.History
 import Terrane.Ident
 import Terrane.Format.Layout
+import Terrane.Format.Pack
 
 /-!
 # The commit
@@ -156,7 +157,9 @@ def fields (c : Commit) : List Cbor.Value :=
   [digestValue c.tree, .array (c.parents.map digestValue), textValue c.author, .uint c.time,
     textValue c.message, digestValue c.token, .bytes c.signer]
 
-/-- The commit layout: the covered items, then the signature. -/
+/-- The commit layout: the covered items, then the signature. Enforces unique
+parent identifiers (`parents.Nodup`) and the 1 MiB encoded commit ceiling
+(`Pack.maxDecompressed .commit`). -/
 def layout : Layout Commit where
   toValue c := .array (fields c ++ [.bytes c.signature])
   fromValue
@@ -164,25 +167,37 @@ def layout : Layout Commit where
         .bytes signature] =>
       (readDigest tree).bind fun tree =>
       (traverse readDigest parents).bind fun parents =>
-      (readText author).bind fun author =>
-      (readText message).bind fun message =>
-      (readDigest token).map fun token =>
-      ⟨tree, parents, author, time, message, token, signer, signature⟩
+      if !parents.Nodup then none
+      else
+        (readText author).bind fun author =>
+        (readText message).bind fun message =>
+        (readDigest token).bind fun token =>
+          let c : Commit := ⟨tree, parents, author, time, message, token, signer, signature⟩
+          if (Cbor.encode (.array (fields c ++ [.bytes c.signature]))).length ≤
+              Pack.maxDecompressed .commit then
+            some c
+          else none
     | _ => none
 
 /-- The bytes of a commit. -/
 def encode (c : Commit) : Bytes := layout.encode c
 
-/-- The commit some bytes hold, or `none` if they are not exactly one. -/
-def decode (bytes : Bytes) : Option Commit := layout.decode bytes
+/-- The commit some bytes hold, or `none` if they exceed the 1 MiB commit body
+ceiling (`Pack.maxDecompressed .commit`) or are not a valid canonical commit
+encoding. Rejects oversized inputs BEFORE CBOR decoding. -/
+def decode (bytes : Bytes) : Option Commit :=
+  if bytes.length ≤ Pack.maxDecompressed .commit then layout.decode bytes else none
 
-/-- A commit that can be stored: every identifier is 32 bytes, and the time,
-the number of parents, and the length of every string are below 2^64. -/
+/-- A commit that can be stored: every identifier is 32 bytes, parents are
+distinct (`parents.Nodup`), every integer and string length is below 2^64, and
+the encoded commit fits within `Pack.maxDecompressed .commit` (1 MiB). -/
 structure Representable (c : Commit) : Prop where
   /-- The tree identifier is 32 bytes. -/
   tree : c.tree.bytes.length = 32
   /-- Every parent identifier is 32 bytes. -/
   parents : ∀ p ∈ c.parents, p.bytes.length = 32
+  /-- Parent identifiers are distinct (no duplicate parent entries). -/
+  parentsNodup : c.parents.Nodup
   /-- The number of parents is below 2^64. -/
   parentCount : c.parents.length < Cbor.limit
   /-- The author's UTF-8 length is below 2^64. -/
@@ -197,18 +212,57 @@ structure Representable (c : Commit) : Prop where
   signer : c.signer.length < Cbor.limit
   /-- The signature's length is below 2^64. -/
   signature : c.signature.length < Cbor.limit
+  /-- The canonical CBOR encoding fits within the 1 MiB commit body ceiling. -/
+  encodedSize : (encode c).length ≤ Pack.maxDecompressed .commit
+
+/-- Computable decision procedure for `Representable`. -/
+def representable (c : Commit) : Bool :=
+  (c.tree.bytes.length == 32) &&
+    c.parents.all (fun p => p.bytes.length == 32) &&
+    decide c.parents.Nodup &&
+    decide (c.parents.length < Cbor.limit) &&
+    decide (c.author.toUTF8.data.toList.length < Cbor.limit) &&
+    decide (c.time < Cbor.limit) &&
+    decide (c.message.toUTF8.data.toList.length < Cbor.limit) &&
+    (c.token.bytes.length == 32) &&
+    decide (c.signer.length < Cbor.limit) &&
+    decide (c.signature.length < Cbor.limit) &&
+    decide ((encode c).length ≤ Pack.maxDecompressed .commit)
+
+/-- `representable c = true` iff `Representable c`. -/
+theorem representable_iff (c : Commit) : representable c = true ↔ Representable c := by
+  simp only [representable, Bool.and_eq_true, beq_iff_eq, List.all_eq_true, decide_eq_true_eq]
+  constructor
+  · rintro ⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨hT, hP⟩, hNd⟩, hPc⟩, hA⟩, hTm⟩, hM⟩, hTok⟩, hSig⟩, hSgn⟩, hSz⟩
+    exact ⟨hT, hP, hNd, hPc, hA, hTm, hM, hTok, hSig, hSgn, hSz⟩
+  · intro ok
+    exact ⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨ok.tree, ok.parents⟩, ok.parentsNodup⟩, ok.parentCount⟩, ok.author⟩,
+      ok.time⟩, ok.message⟩, ok.token⟩, ok.signer⟩, ok.signature⟩, ok.encodedSize⟩
+
+/-- Every valid UTF-8 Lean `String` passes `validUtf8` on its UTF-8 byte list. -/
+private theorem validUtf8_string (s : String) : validUtf8 s.toUTF8.data.toList = true := by
+  have same : ByteArray.mk s.toUTF8.data.toList.toArray = s.toByteArray := by
+    rw [Array.toArray_toList]
+    rfl
+  simp only [validUtf8, same, String.fromUTF8?, s.isValidUTF8, ↓reduceDIte, Option.isSome_some]
 
 /-- The commit layout reads only what it writes. -/
 theorem exact : layout.Exact := by
   intro v c h
   simp only [layout] at h
   split at h
-  · simp only [Option.bind_eq_some_iff, Option.map_eq_some_iff] at h
-    obtain ⟨tree, readTree, parents, readParents, author, readAuthor, message, readMessage,
-      token, readToken, rfl⟩ := h
-    simp [layout, fields, digestValue_of_readDigest readTree, digestValue_of_readDigest readToken,
-      textValue_of_readText readAuthor, textValue_of_readText readMessage,
-      traverse_inv (fun _ _ => digestValue_of_readDigest) readParents]
+  · simp only [Option.bind_eq_some_iff] at h
+    obtain ⟨tree, readTree, parents, readParents, hRest⟩ := h
+    split at hRest
+    · simp at hRest
+    · simp only [Option.bind_eq_some_iff] at hRest
+      obtain ⟨author, readAuthor, message, readMessage, token, readToken, hEnd⟩ := hRest
+      split at hEnd
+      · cases hEnd
+        simp [layout, fields, digestValue_of_readDigest readTree, digestValue_of_readDigest readToken,
+          textValue_of_readText readAuthor, textValue_of_readText readMessage,
+          traverse_inv (fun _ _ => digestValue_of_readDigest) readParents]
+      · simp at hEnd
   · cases h
 
 /-- A representable commit is valid. -/
@@ -221,50 +275,82 @@ theorem valid_of {c : Commit} (ok : Representable c) : layout.Valid c := by
   · simp only [layout, fields, textValue, digestValue, Cbor.Value.wellFormed, Cbor.wellFormedItems,
       Cbor.wellFormedItems_iff, List.cons_append, List.nil_append, List.length_cons,
       List.length_nil, List.length_map, List.mem_map, Bool.and_true, Bool.and_eq_true,
-      decide_eq_true_eq, ok.tree, ok.token]
+      decide_eq_true_eq, ok.tree, ok.token, validUtf8_string]
     refine ⟨eight, digest, ⟨ok.parentCount, ?_⟩, ok.author, ok.time, ok.message, digest,
       ok.signer, ok.signature⟩
     rintro v ⟨p, member, rfl⟩
     simp only [Cbor.Value.wellFormed, decide_eq_true_eq, ok.parents p member]
     exact digest
-  · simp [layout, fields, (readDigest_digestValue_iff _).mpr ok.tree,
-      (readDigest_digestValue_iff _).mpr ok.token, parentsRead, readText_textValue]
+  · have hSz := ok.encodedSize
+    simp only [encode, Layout.encode, layout, fields, List.cons_append, List.nil_append] at hSz
+    simp [layout, fields, (readDigest_digestValue_iff _).mpr ok.tree,
+      (readDigest_digestValue_iff _).mpr ok.token, parentsRead, readText_textValue,
+      ok.parentsNodup, hSz]
 
 /-- A valid commit is representable. -/
 theorem representable_of {c : Commit} (valid : layout.Valid c) : Representable c := by
   obtain ⟨wellFormed, read⟩ := valid
-  simp only [layout, fields, List.cons_append, List.nil_append, Option.bind_eq_some_iff,
-    Option.map_eq_some_iff] at read
-  obtain ⟨tree, readTree, parents, readParents, author, _, message, _, token, readToken, same⟩ :=
-    read
-  have treeWhole := (readDigest_digestValue_iff c.tree).mp
-    (by rw [readTree, ← same])
-  have tokenWhole := (readDigest_digestValue_iff c.token).mp
-    (by rw [readToken, ← same])
-  have parentsWhole := traverse_self_iff.mp
-    (show traverse readDigest (c.parents.map digestValue) = some c.parents by
-      rw [readParents, ← same])
-  simp only [layout, fields, textValue, digestValue, Cbor.Value.wellFormed, Cbor.wellFormedItems,
-    List.cons_append, List.nil_append, List.length_map, Bool.and_true, Bool.and_eq_true,
-    decide_eq_true_eq] at wellFormed
-  obtain ⟨_, _, ⟨count, _⟩, authorSmall, timeSmall, messageSmall, _, signerSmall,
-    signatureSmall⟩ := wellFormed
-  exact ⟨treeWhole, fun p member => (readDigest_digestValue_iff p).mp (parentsWhole p member),
-    count, authorSmall, timeSmall, messageSmall, tokenWhole, signerSmall, signatureSmall⟩
+  simp only [layout, fields, List.cons_append, List.nil_append, Option.bind_eq_some_iff] at read
+  obtain ⟨tree, readTree, parents, readParents, hRest⟩ := read
+  split at hRest
+  · simp at hRest
+  · rename_i hNodupBool
+    have hNodup : parents.Nodup := by simpa using hNodupBool
+    simp only [Option.bind_eq_some_iff] at hRest
+    obtain ⟨author, _, message, _, token, readToken, hEnd⟩ := hRest
+    by_cases hSz : (Cbor.encode (Cbor.Value.array
+        [digestValue tree, Cbor.Value.array (List.map digestValue parents), textValue author,
+          Cbor.Value.uint c.time, textValue message, digestValue token,
+          Cbor.Value.bytes c.signer, Cbor.Value.bytes c.signature])).length ≤
+        Pack.maxDecompressed .commit
+    · simp only [hSz, ↓reduceIte, Option.some.injEq] at hEnd
+      have hTree : tree = c.tree := congrArg (·.tree) hEnd
+      have hParents : parents = c.parents := congrArg (·.parents) hEnd
+      have hAuthor : author = c.author := congrArg (·.author) hEnd
+      have hMessage : message = c.message := congrArg (·.message) hEnd
+      have hToken : token = c.token := congrArg (·.token) hEnd
+      subst hTree hParents hAuthor hMessage hToken
+      have treeWhole := (readDigest_digestValue_iff c.tree).mp readTree
+      have tokenWhole := (readDigest_digestValue_iff c.token).mp readToken
+      have parentsWhole := traverse_self_iff.mp readParents
+      simp only [layout, fields, textValue, digestValue, Cbor.Value.wellFormed, Cbor.wellFormedItems,
+        List.cons_append, List.nil_append, List.length_map, Bool.and_true, Bool.and_eq_true,
+        decide_eq_true_eq] at wellFormed
+      obtain ⟨_, _, ⟨count, _⟩, ⟨authorSmall, _⟩, timeSmall, ⟨messageSmall, _⟩, _, signerSmall,
+        signatureSmall⟩ := wellFormed
+      exact ⟨treeWhole, fun p member => (readDigest_digestValue_iff p).mp (parentsWhole p member),
+        hNodup, count, authorSmall, timeSmall, messageSmall, tokenWhole, signerSmall,
+        signatureSmall, hSz⟩
+    · simp [hSz] at hEnd
+
+/-- Every decoded commit has encoded byte length at most
+`Pack.maxDecompressed .commit` (1 MiB) and distinct parent identifiers. -/
+theorem commit_encode_le_maxDecompressed {bytes : Bytes} {c : Commit}
+    (h : decode bytes = some c) :
+    (encode c).length ≤ Pack.maxDecompressed .commit ∧ c.parents.Nodup := by
+  unfold decode at h
+  split at h
+  · have rep := representable_of (Layout.encode_of_decode exact h).2
+    exact ⟨rep.encodedSize, rep.parentsNodup⟩
+  · cases h
 
 /-- A commit is valid exactly when it is representable. -/
 theorem valid_iff (c : Commit) : layout.Valid c ↔ Representable c :=
   ⟨representable_of, valid_of⟩
 
 /-- A representable commit is read back from its bytes. -/
-theorem decode_encode {c : Commit} (ok : Representable c) : decode (encode c) = some c :=
-  layout.decode_encode (valid_of ok)
+theorem decode_encode {c : Commit} (ok : Representable c) : decode (encode c) = some c := by
+  simp only [decode, ok.encodedSize, ↓reduceIte]
+  exact layout.decode_encode (valid_of ok)
 
 /-- Bytes that decode as a commit are its encoding, and it is
 representable. -/
 theorem encode_of_decode {bytes : Bytes} {c : Commit} (h : decode bytes = some c) :
-    encode c = bytes ∧ Representable c :=
-  ⟨(Layout.encode_of_decode exact h).1, representable_of (Layout.encode_of_decode exact h).2⟩
+    encode c = bytes ∧ Representable c := by
+  unfold decode at h
+  split at h
+  · exact ⟨(Layout.encode_of_decode exact h).1, representable_of (Layout.encode_of_decode exact h).2⟩
+  · cases h
 
 /-- Different representable commits have different bytes. -/
 theorem encode_injective {a b : Commit} (okA : Representable a) (okB : Representable b)
@@ -277,11 +363,14 @@ theorem encode_injective {a b : Commit} (okA : Representable a) (okB : Represent
 def id (c : Commit) : Digest :=
   Ident.id .commit (encode c)
 
-/-- Under collision-freedom the identifier determines every field of the
-commit, the signature included. -/
-theorem id_injective (free : CollisionFree Ident.id) {a b : Commit} (okA : Representable a)
-    (okB : Representable b) (same : id a = id b) : a = b :=
-  encode_injective okA okB (free _ _ _ _ same).2
+/-- Constructive collision extractor: two representable commits with the same
+identifier either agree on every field (signature included) or exhibit a
+`Blake3Collision`. -/
+theorem id_injective {a b : Commit} (okA : Representable a)
+    (okB : Representable b) (same : id a = id b) : a = b ∨ Blake3Collision := by
+  rcases Ident.collisionFree same with hEq | hColl
+  · exact .inl (encode_injective okA okB hEq.2)
+  · exact .inr hColl
 
 /-! ## Signing -/
 
@@ -394,12 +483,15 @@ theorem ed25519Sized_sign {scheme : Scheme} (sized : scheme.Ed25519Sized) (secre
   simp [ed25519Sized, sign, sized.1, sized.2]
 
 /-- Signing a representable commit under an Ed25519-sized scheme preserves
-`Representable`. -/
+`Representable` whenever the signed encoding fits within `Pack.maxDecompressed .commit`. -/
 theorem representable_sign {scheme : Scheme} (sized : scheme.Ed25519Sized) {c : Commit}
-    (ok : Representable c) (secret : Bytes) : Representable (sign scheme secret c) :=
+    (ok : Representable c) (secret : Bytes)
+    (fits : (encode (sign scheme secret c)).length ≤ Pack.maxDecompressed .commit) :
+    Representable (sign scheme secret c) :=
   { ok with
     signer := by rw [sign, sized.1]; exact lt_limit (by omega)
-    signature := by rw [sign, sized.2]; exact lt_limit (by omega) }
+    signature := by rw [sign, sized.2]; exact lt_limit (by omega)
+    encodedSize := fits }
 
 /-- Any commit that passes strict Ed25519 verification has a 32-byte signer
 key and a 64-byte signature. -/
@@ -421,8 +513,6 @@ representable commits with the same signed bytes differ at most in their
 signatures. -/
 theorem preimage_injective {a b : Commit} (okA : Representable a) (okB : Representable b)
     (same : preimage a = preimage b) : { a with signature := b.signature } = b := by
-  have moved : Representable { a with signature := b.signature } :=
-    { okA with signature := okB.signature }
   have covered : ∀ c : Commit, Representable c → (unsigned c).wellFormed = true := by
     intro c ok
     have whole := (valid_of ok).1
@@ -432,11 +522,16 @@ theorem preimage_injective {a b : Commit} (okA : Representable a) (okB : Represe
   have items : fields a = fields b := by
     have values := Cbor.encode_injective (covered a okA) (covered b okB) (Ident.preimage_injective same).2
     simpa [unsigned] using values
-  apply layout.encode_injective (valid_of moved) (valid_of okB)
-  show Cbor.encode (.array (fields { a with signature := b.signature } ++ [.bytes b.signature])) =
-    Cbor.encode (.array (fields b ++ [.bytes b.signature]))
-  rw [← items]
-  rfl
+  have hEncEq : encode { a with signature := b.signature } = encode b := by
+    show Cbor.encode (.array (fields { a with signature := b.signature } ++ [.bytes b.signature])) =
+      Cbor.encode (.array (fields b ++ [.bytes b.signature]))
+    have hFieldsMoved : fields { a with signature := b.signature } = fields a := rfl
+    rw [hFieldsMoved, items]
+  have moved : Representable { a with signature := b.signature } :=
+    { okA with
+      signature := okB.signature
+      encodedSize := hEncEq ▸ okB.encodedSize }
+  exact layout.encode_injective (valid_of moved) (valid_of okB) hEncEq
 
 /-- The signed bytes are never the bytes a commit identifier is computed
 from: seven items are signed, eight are identified. A signature can

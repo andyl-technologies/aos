@@ -18,6 +18,8 @@ A token is one canonical CBOR value (`Terrane.Cbor`), built from arrays:
 ```text
 token    [root, bytes signature, [link, ...]]
 root     [text subject, [grant, ...], uint expiry, bytes holder]
+       | [text subject, [grant, ...], uint expiry, bytes holder, claims]  (only when claims ≠ [])
+claims   [[text key, text value], ...]           strictly ascending by key
 link     [block, bytes signature]
 block    [[grant, ...], [caveat, ...], bytes holder]
 grant    [domain, pattern, [verb, ...]]
@@ -25,7 +27,10 @@ domain   uint 0 (public) | text name (private)
 pattern  [[segment, ...], uint 0 | uint 1]      1 when the pattern ends in **
 segment  text name (literal) | uint 0 (*)
 verb     uint: 0 read, 1 fork, 2 commit, 3 tag, 4 admin
-caveat   [uint 0, uint time] | [uint 1, pattern] | [uint 2, [text, ...], uint epoch]
+caveat   [uint 0, uint time]
+       | [uint 1, pattern]
+       | [uint 2, [text, ...], uint epoch]
+       | [uint 3, [[text qualifiedKey, text value], ...]]  non-empty, strictly sorted by (k, v)
 ```
 
 A holder key is 32 bytes and a signature is 64 bytes. Every CBOR major type 3
@@ -214,14 +219,65 @@ def domainValid : Domain → Bool
   | .private name => validUtf8Name name
 
 /-- Whether a pattern segment is valid: a literal segment is a valid UTF-8
-protocol name (`validUtf8Name`). -/
+protocol name (`validUtf8Name`) and is neither `*` (`[0x2A]`) nor `**`
+(`[0x2A, 0x2A]`), matching `Authz.Segment.wellFormed`. -/
 def segmentValid : Segment → Bool
-  | .literal name => validUtf8Name name
+  | .literal name => validUtf8Name name && decide (name ≠ [0x2A]) && decide (name ≠ [0x2A, 0x2A])
   | .any => true
 
-/-- Whether every literal segment of a pattern is a valid UTF-8 protocol name. -/
+/-- Whether a pattern is wire-valid: every segment passes `segmentValid` and the
+pattern is not empty (`⟨[], false⟩`), matching `Authz.Pattern.wellFormed` plus
+strict UTF-8 protocol-name validation on literals. -/
 def patternValid (pattern : Pattern) : Bool :=
-  pattern.segments.all segmentValid
+  pattern.segments.all segmentValid && (pattern.rest || !pattern.segments.isEmpty)
+
+/-- Every wire-valid pattern segment satisfies `Authz.Segment.wellFormed`. -/
+theorem segmentValid_iff_wellFormed_utf8 (s : Segment) :
+    segmentValid s = true ↔
+      s.wellFormed = true ∧ (∀ name, s = .literal name → validUtf8Name name = true) := by
+  cases s with
+  | any => simp [segmentValid, Authz.Segment.wellFormed]
+  | literal name =>
+    simp only [segmentValid, Authz.Segment.wellFormed, Bool.and_eq_true, decide_eq_true_eq,
+      Authz.Segment.literal.injEq, forall_eq']
+    constructor
+    · rintro ⟨⟨hUtf8, hNe1⟩, hNe2⟩
+      exact ⟨⟨⟨validName_of_validUtf8Name hUtf8, hNe1⟩, hNe2⟩, hUtf8⟩
+    · rintro ⟨⟨⟨_, hNe1⟩, hNe2⟩, hUtf8⟩
+      exact ⟨⟨hUtf8, hNe1⟩, hNe2⟩
+
+/-- `patternValid` aligns strictly with `Authz.Pattern.wellFormed` (rejecting
+empty `⟨[], false⟩` and wildcard literals `*` / `**`), additionally enforcing
+`validUtf8Name` on every literal segment. -/
+theorem patternValid_iff_wellFormed_utf8 (pattern : Pattern) :
+    patternValid pattern = true ↔
+      pattern.wellFormed = true ∧
+        (∀ name, Authz.Segment.literal name ∈ pattern.segments → validUtf8Name name = true) := by
+  simp only [patternValid, Authz.Pattern.wellFormed, Bool.and_eq_true, List.all_eq_true]
+  constructor
+  · rintro ⟨hSegs, hNonEmpty⟩
+    refine ⟨⟨fun s hs => ((segmentValid_iff_wellFormed_utf8 s).mp (hSegs s hs)).1, hNonEmpty⟩,
+      fun name hMem => ((segmentValid_iff_wellFormed_utf8 _).mp (hSegs _ hMem)).2 name rfl⟩
+  · rintro ⟨⟨hWf, hNonEmpty⟩, hUtf8⟩
+    refine ⟨fun s hs => ?_, hNonEmpty⟩
+    refine (segmentValid_iff_wellFormed_utf8 s).mpr ⟨hWf s hs, ?_⟩
+    intro name hEq
+    subst hEq
+    exact hUtf8 name hs
+
+/-- Every wire-valid pattern is well-formed under `Authz.Pattern.wellFormed`. -/
+theorem patternValid_implies_wellFormed {pattern : Pattern} (h : patternValid pattern = true) :
+    pattern.wellFormed = true :=
+  ((patternValid_iff_wellFormed_utf8 pattern).mp h).1
+
+/-- The empty pattern `⟨[], false⟩` is rejected by `patternValid`. -/
+theorem patternValid_empty_false : patternValid ⟨[], false⟩ = false := rfl
+
+/-- Wildcard literals `*` and `**` are rejected by `patternValid`. -/
+theorem patternValid_wildcard_literal_false (rest : Bool) :
+    patternValid ⟨[.literal [0x2A]], rest⟩ = false ∧
+      patternValid ⟨[.literal [0x2A, 0x2A]], rest⟩ = false := by
+  decide +revert
 
 /-- Whether every component of a ref path is a valid UTF-8 protocol name. -/
 def pathValid (path : Path) : Bool :=
@@ -231,16 +287,76 @@ def pathValid (path : Path) : Bool :=
 def grantValid (grant : Grant) : Bool :=
   domainValid grant.domain && patternValid grant.pattern
 
-/-- Whether a caveat's pattern or ref path is valid. -/
+/-- Whether a list of `(key, value)` root claims is strictly sorted by key (so
+no duplicate keys exist and wire representation is unique). -/
+def claimsSorted : List (Bytes × Bytes) → Bool
+  | [] => true
+  | [_] => true
+  | a :: b :: rest => decide (a.1 < b.1) && claimsSorted (b :: rest)
+
+/-- Whether a list of `(qualifiedKey, value)` provenance caveat requirements is
+strictly sorted lexicographically by `(k, v)`, allowing multi-valued label
+requirements while keeping canonical uniqueness. -/
+def provenanceSorted : List (Bytes × Bytes) → Bool
+  | [] => true
+  | [_] => true
+  | a :: b :: rest =>
+    (decide (a.1 < b.1) || (decide (a.1 = b.1) && decide (a.2 < b.2))) &&
+      provenanceSorted (b :: rest)
+
+/-- Qualified prefix for origin provenance labels (`origin.<name>`). -/
+def originKeyPrefix : Bytes := ascii "origin."
+
+/-- Qualified prefix for endorsed provenance labels (`endorsed.<name>`). -/
+def endorsedKeyPrefix : Bytes := ascii "endorsed."
+
+/-- Whether a `Caveat.provenance` qualified key is strictly scoped to
+`"origin.<validUtf8Name>"` or `"endorsed.<validUtf8Name>"`. Forbids `"local.*"`
+(host-local labels cannot be constrained in portable token caveats) and
+unscoped keys. -/
+def provenanceKeyValid (k : Bytes) : Bool :=
+  (k.take originKeyPrefix.length == originKeyPrefix &&
+    validUtf8Name (k.drop originKeyPrefix.length)) ||
+  (k.take endorsedKeyPrefix.length == endorsedKeyPrefix &&
+    validUtf8Name (k.drop endorsedKeyPrefix.length))
+
+/-- Local labels (`"local.*"`) are never valid `Caveat.provenance` keys. -/
+theorem provenanceKeyValid_local_false (rest : Bytes) :
+    provenanceKeyValid (ascii "local." ++ rest) = false := by
+  have h1 : ((ascii "local." ++ rest).take originKeyPrefix.length == originKeyPrefix) = false := by
+    refine beq_false_of_ne fun heq => ?_
+    have h0 := congrArg List.head? heq
+    simp [originKeyPrefix, ascii] at h0
+  have h2 : ((ascii "local." ++ rest).take endorsedKeyPrefix.length == endorsedKeyPrefix) = false := by
+    refine beq_false_of_ne fun heq => ?_
+    have h0 := congrArg List.head? heq
+    simp [endorsedKeyPrefix, ascii] at h0
+  simp [provenanceKeyValid, h1, h2]
+
+/-- Whether a list of canonical root claims is valid: strictly sorted unique
+keys, valid UTF-8 protocol name keys, and `0x00`-free valid UTF-8 values. -/
+def claimsValid (claims : List (Bytes × Bytes)) : Bool :=
+  claimsSorted claims &&
+    claims.all fun kv => validUtf8Name kv.1 && validUtf8 kv.2 && !kv.2.contains 0x00
+
+/-- Whether a `Caveat.provenance` label list is valid: non-empty, strictly
+sorted by `(k, v)`, valid qualified keys, and `0x00`-free valid UTF-8 values. -/
+def provenanceLabelsValid (labels : List (Bytes × Bytes)) : Bool :=
+  !labels.isEmpty && provenanceSorted labels &&
+    labels.all fun kv => provenanceKeyValid kv.1 && validUtf8 kv.2 && !kv.2.contains 0x00
+
+/-- Whether a caveat's pattern, ref path, or provenance labels are valid. -/
 def caveatValid : Caveat → Bool
   | .before _ => true
   | .ref pattern => patternValid pattern
   | .epoch name _ => pathValid name
+  | .provenance labels => provenanceLabelsValid labels
 
-/-- Whether an authority block's text fields are valid: its subject is valid
-UTF-8 (`validUtf8`) and every grant is valid. -/
+/-- Whether an authority block's text fields and claims are valid: its subject
+is valid UTF-8 (`validUtf8`), every grant is valid, and its optional claims
+are canonical and valid UTF-8. -/
 def rootValid (block : RootBlock) : Bool :=
-  validUtf8 block.subject && block.grants.all grantValid
+  validUtf8 block.subject && block.grants.all grantValid && claimsValid block.claims
 
 /-- Whether an attenuation block's grants and caveats are valid. -/
 def blockValid (block : Block) : Bool :=
@@ -292,10 +408,10 @@ def segmentValue : Segment → Value
   | .literal name => .text name
   | .any => .uint 0
 
-/-- Reads a pattern segment. Refuses literal segments that are not valid
-UTF-8 protocol names (`validUtf8Name`). -/
+/-- Reads a pattern segment. Refuses literal segments that fail `segmentValid`
+(non-UTF-8 protocol names or wildcard literals `"*"` / `"**"`). -/
 def segmentOf : Value → Option Segment
-  | .text name => if validUtf8Name name then some (.literal name) else none
+  | .text name => if segmentValid (.literal name) then some (.literal name) else none
   | .uint 0 => some .any
   | _ => none
 
@@ -303,12 +419,17 @@ def segmentOf : Value → Option Segment
 def patternValue (pattern : Pattern) : Value :=
   .array [.array (pattern.segments.map segmentValue), .uint (if pattern.rest then 1 else 0)]
 
-/-- Reads a pattern. -/
+/-- Reads a pattern, enforcing `patternValid` (non-empty unless `rest = true`,
+and every segment valid). -/
 def patternOf : Value → Option Pattern
   | .array [.array segments, .uint flag] =>
     match collect segmentOf segments, flag with
-    | some segments, 0 => some ⟨segments, false⟩
-    | some segments, 1 => some ⟨segments, true⟩
+    | some segments, 0 =>
+      let pat : Pattern := ⟨segments, false⟩
+      if patternValid pat then some pat else none
+    | some segments, 1 =>
+      let pat : Pattern := ⟨segments, true⟩
+      if patternValid pat then some pat else none
     | _, _ => none
   | _ => none
 
@@ -339,29 +460,83 @@ def grantOf : Value → Option Grant
     | _, _, _ => none
   | _ => none
 
+/-- Encodes a canonical claim list as an array of `[text key, text value]`
+pairs. -/
+def claimsValue (claims : List (Bytes × Bytes)) : Value :=
+  .array (claims.map fun kv => .array [.text kv.1, .text kv.2])
+
+/-- Reads one `[text key, text value]` pair, refusing invalid UTF-8 keys/values
+or `0x00` bytes in values. -/
+def claimPairOf : Value → Option (Bytes × Bytes)
+  | .array [.text k, .text v] =>
+    if validUtf8Name k && validUtf8 v && !v.contains 0x00 then some (k, v) else none
+  | _ => none
+
+/-- Reads a canonical claim list, requiring strict key ordering and valid
+UTF-8 keys/values. -/
+def claimsOf : Value → Option (List (Bytes × Bytes))
+  | .array items =>
+    match collect claimPairOf items with
+    | some claims => if claimsSorted claims then some claims else none
+    | none => none
+  | _ => none
+
+/-- Reads one `[text qualifiedKey, text value]` pair for `Caveat.provenance`,
+refusing `0x00` bytes in values. -/
+def provenancePairOf : Value → Option (Bytes × Bytes)
+  | .array [.text k, .text v] =>
+    if provenanceKeyValid k && validUtf8 v && !v.contains 0x00 then some (k, v) else none
+  | _ => none
+
+/-- Reads a `Caveat.provenance` label list, requiring non-emptiness, strict
+`(k, v)` ordering, and valid qualified UTF-8 keys/values. -/
+def provenanceLabelsOf : Value → Option (List (Bytes × Bytes))
+  | .array items =>
+    match collect provenancePairOf items with
+    | some labels =>
+      if !labels.isEmpty && provenanceSorted labels then some labels else none
+    | none => none
+  | _ => none
+
 /-- A caveat: a number for its kind, then its fields. -/
 def caveatValue : Caveat → Value
   | .before time => .array [.uint 0, .uint time]
   | .ref pattern => .array [.uint 1, patternValue pattern]
   | .epoch name value => .array [.uint 2, pathValue name, .uint value]
+  | .provenance labels => .array [.uint 3, claimsValue labels]
 
 /-- Reads a caveat. -/
 def caveatOf : Value → Option Caveat
   | .array [.uint 0, .uint time] => some (.before time)
   | .array [.uint 1, pattern] => (patternOf pattern).map .ref
   | .array [.uint 2, name, .uint value] => (pathOf name).map fun name => .epoch name value
+  | .array [.uint 3, labels] => (provenanceLabelsOf labels).map .provenance
   | _ => none
 
-/-- The authority block: subject, grants, expiry, holder key. -/
+/-- The authority block: subject, grants, expiry, holder key, and an optional
+5th element carrying non-empty canonical claims. When `claims = []`, emits the
+exact 4-element array for backwards compatibility with all v1 tokens. -/
 def rootValue (block : RootBlock) : Value :=
-  .array [.text block.subject, .array (block.grants.map grantValue), .uint block.expiry,
-    .bytes block.holder]
+  if block.claims.isEmpty then
+    .array [.text block.subject, .array (block.grants.map grantValue), .uint block.expiry,
+      .bytes block.holder]
+  else
+    .array [.text block.subject, .array (block.grants.map grantValue), .uint block.expiry,
+      .bytes block.holder, claimsValue block.claims]
 
-/-- Reads an authority block. Refuses a subject that is not valid UTF-8. -/
+/-- Reads an authority block. Refuses a subject that is not valid UTF-8, and
+refuses an empty 5th element so canonical encoding stays injective. -/
 def rootOf : Value → Option RootBlock
   | .array [.text subject, .array grants, .uint expiry, .bytes holder] =>
     if validUtf8 subject then
-      (collect grantOf grants).map fun grants => ⟨subject, grants, expiry, holder⟩
+      (collect grantOf grants).map fun grants => ⟨subject, grants, expiry, holder, []⟩
+    else none
+  | .array [.text subject, .array grants, .uint expiry, .bytes holder, claims] =>
+    if validUtf8 subject then
+      match collect grantOf grants, claimsOf claims with
+      | some grants, some cs =>
+        if cs.isEmpty then none else some ⟨subject, grants, expiry, holder, cs⟩
+      | _, _ => none
     else none
   | _ => none
 
@@ -435,15 +610,18 @@ theorem segment_roundtrip {segment : Segment} (valid : segmentValid segment = tr
     segmentOf (segmentValue segment) = some segment := by
   cases segment with
   | any => rfl
-  | literal name => simp [segmentValue, segmentOf, segmentValid] at valid ⊢; exact valid
+  | literal name =>
+    simp [segmentValue, segmentOf, valid]
 
 /-- A valid pattern is read back. -/
 theorem pattern_roundtrip {pattern : Pattern} (valid : patternValid pattern = true) :
     patternOf (patternValue pattern) = some pattern := by
   obtain ⟨segments, rest⟩ := pattern
-  simp only [patternValid, List.all_eq_true] at valid
-  have read := collect_map fun s mem => segment_roundtrip (valid s mem)
-  cases rest <;> simp [patternValue, patternOf, read]
+  have hSegs : ∀ s ∈ segments, segmentValid s = true := by
+    simp only [patternValid, Bool.and_eq_true, List.all_eq_true] at valid
+    exact valid.1
+  have read := collect_map fun s mem => segment_roundtrip (hSegs s mem)
+  cases rest <;> simp [patternValue, patternOf, read, valid]
 
 /-- A valid ref name is read back. -/
 theorem path_roundtrip {path : Path} (valid : pathValid path = true) :
@@ -461,6 +639,29 @@ theorem grant_roundtrip {grant : Grant} (valid : grantValid grant = true) :
     collect_map fun v _ => verb_roundtrip v
   simp [grantValue, grantOf, domain_roundtrip valid.1, pattern_roundtrip valid.2, verbs]
 
+/-- Valid canonical claims are read back. -/
+theorem claims_roundtrip {claims : List (Bytes × Bytes)} (valid : claimsValid claims = true) :
+    claimsOf (claimsValue claims) = some claims := by
+  simp only [claimsValid, Bool.and_eq_true, List.all_eq_true] at valid
+  have pairs : collect claimPairOf (claims.map fun kv => Value.array [.text kv.1, .text kv.2]) =
+      some claims :=
+    collect_map fun kv mem => by
+      have h := valid.2 kv mem
+      simp only [claimPairOf, h.1.1, h.1.2, h.2, Bool.and_self, ↓reduceIte]
+  simp [claimsValue, claimsOf, pairs, valid.1]
+
+/-- Valid provenance caveat labels are read back. -/
+theorem provenanceLabels_roundtrip {labels : List (Bytes × Bytes)}
+    (valid : provenanceLabelsValid labels = true) :
+    provenanceLabelsOf (claimsValue labels) = some labels := by
+  simp only [provenanceLabelsValid, Bool.and_eq_true, List.all_eq_true] at valid
+  have pairs : collect provenancePairOf (labels.map fun kv => Value.array [.text kv.1, .text kv.2]) =
+      some labels :=
+    collect_map fun kv mem => by
+      have h := valid.2 kv mem
+      simp only [provenancePairOf, h.1.1, h.1.2, h.2, Bool.and_self, ↓reduceIte]
+  simp [claimsValue, provenanceLabelsOf, pairs, valid.1.1, valid.1.2]
+
 /-- A valid caveat is read back. -/
 theorem caveat_roundtrip {caveat : Caveat} (valid : caveatValid caveat = true) :
     caveatOf (caveatValue caveat) = some caveat := by
@@ -468,13 +669,20 @@ theorem caveat_roundtrip {caveat : Caveat} (valid : caveatValid caveat = true) :
   | before _ => rfl
   | ref pattern => simp [caveatValue, caveatOf, pattern_roundtrip valid]
   | epoch name value => simp [caveatValue, caveatOf, path_roundtrip valid]
+  | provenance labels => simp [caveatValue, caveatOf, provenanceLabels_roundtrip valid]
 
 /-- A valid authority block is read back. -/
 theorem root_roundtrip {block : RootBlock} (valid : rootValid block = true) :
     rootOf (rootValue block) = some block := by
+  obtain ⟨subject, grants, expiry, holder, claims⟩ := block
   simp only [rootValid, Bool.and_eq_true, List.all_eq_true] at valid
-  have grants := collect_map fun g mem => grant_roundtrip (valid.2 g mem)
-  simp [rootValue, rootOf, valid.1, grants]
+  have hGrants := collect_map fun g mem => grant_roundtrip (valid.1.2 g mem)
+  cases claims with
+  | nil =>
+    simp [rootValue, rootOf, valid.1.1, hGrants]
+  | cons hd tl =>
+    have hClaims := claims_roundtrip valid.2
+    simp [rootValue, rootOf, valid.1.1, hGrants, hClaims]
 
 /-- A valid attenuation block is read back. -/
 theorem block_roundtrip {block : Block} (valid : blockValid block = true) :
@@ -531,24 +739,30 @@ def maxCaveatsPerBlock : Nat := 64
 /-- Maximum number of segments in any ref pattern. -/
 def maxPatternSegments : Nat := 64
 
+/-- Maximum number of claims in a root authority block or provenance caveat. -/
+def maxClaims : Nat := 64
+
 /-- Whether a pattern respects the segment-count bound (`maxPatternSegments`). -/
 def patternWithinLimits (pattern : Pattern) : Bool :=
   decide (pattern.segments.length ≤ maxPatternSegments)
 
-/-- Whether a caveat respects the pattern segment bound. -/
+/-- Whether a caveat respects the pattern segment and claim bounds. -/
 def caveatWithinLimits : Caveat → Bool
   | .before _ => true
   | .ref pattern => patternWithinLimits pattern
   | .epoch _ _ => true
+  | .provenance labels => decide (labels.length ≤ maxClaims)
 
 /-- Whether a token and its encoded byte length stay within the wire DoS
 bounds: total bytes at most `maxTokenBytes`, chain length at most `maxLinks`,
 grants per block at most `maxGrantsPerBlock`, caveats per block at most
-`maxCaveatsPerBlock`, and pattern segments at most `maxPatternSegments`. -/
+`maxCaveatsPerBlock`, pattern segments at most `maxPatternSegments`, and
+root claims at most `maxClaims`. -/
 def withinLimits (token : Token) (encodedLen : Nat) : Bool :=
   decide (encodedLen ≤ maxTokenBytes) &&
     decide (token.links.length ≤ maxLinks) &&
     decide (token.root.grants.length ≤ maxGrantsPerBlock) &&
+    decide (token.root.claims.length ≤ maxClaims) &&
     (token.root.grants.all fun grant => patternWithinLimits grant.pattern) &&
     (token.links.all fun link =>
       decide (link.block.grants.length ≤ maxGrantsPerBlock) &&
@@ -573,38 +787,54 @@ def wellFormed (token : Token) : Bool :=
 def encode (token : Token) : Bytes :=
   Cbor.encode (tokenValue token)
 
-/-- The token some bytes denote. The last test states strictness: the bytes
-must be the encoding of the token read from them. A reader that decodes CBOR
-strictly and matches the shapes above exactly performs the same test. -/
+/-- The token some bytes denote. Rejects inputs exceeding `maxTokenBytes` before
+decoding CBOR, enforces `withinLimits` alongside `wellFormed`, and requires
+strict canonical re-encoding. -/
 def decode (bytes : Bytes) : Option Token :=
-  match (Cbor.decode bytes).bind tokenOf with
-  | some token => if wellFormed token && encode token == bytes then some token else none
-  | none => none
+  if bytes.length > maxTokenBytes then none
+  else
+    match (Cbor.decode bytes).bind tokenOf with
+    | some token =>
+      if wellFormed token && withinLimits token bytes.length && encode token == bytes then
+        some token
+      else none
+    | none => none
 
-/-- A well-formed token is read back from its bytes. -/
-theorem decode_encode {token : Token} (wf : wellFormed token = true) :
+/-- A well-formed token within wire DoS limits is read back from its bytes. -/
+theorem decode_encode {token : Token} (wf : wellFormed token = true)
+    (lim : withinLimits token (encode token).length = true) :
     decode (encode token) = some token := by
   have parts : (tokenValue token).wellFormed = true ∧ tokenValid token = true := by
     simp only [wellFormed, Bool.and_eq_true] at wf
     exact ⟨wf.1.1, wf.2⟩
-  simp [decode, encode, Cbor.decode_encode _ parts.1, token_roundtrip parts.2, wf]
+  have hLen : (encode token).length ≤ maxTokenBytes := by
+    simp only [withinLimits, Bool.and_eq_true, decide_eq_true_eq] at lim
+    exact lim.1.1.1.1.1
+  have hNotGt : ¬ (encode token).length > maxTokenBytes := by omega
+  have hEnc : Cbor.decode (encode token) = some (tokenValue token) :=
+    Cbor.decode_encode _ parts.1
+  simp [decode, hNotGt, hEnc, token_roundtrip parts.2, wf, lim]
 
-/-- `decode` accepts exactly the encodings of well-formed tokens: a token has
-one byte string, and nothing else is read as a token. -/
+/-- `decode` accepts exactly the encodings of well-formed, limit-respecting
+tokens: a token has one byte string, and nothing else is read as a token. -/
 theorem decode_eq_some_iff (bytes : Bytes) (token : Token) :
-    decode bytes = some token ↔ wellFormed token = true ∧ encode token = bytes := by
+    decode bytes = some token ↔
+      wellFormed token = true ∧ withinLimits token bytes.length = true ∧ encode token = bytes := by
   constructor
   · intro read
     unfold decode at read
     split at read
-    · split at read
-      · next checked =>
-        cases read
-        simpa using checked
-      · cases read
     · cases read
-  · rintro ⟨wf, rfl⟩
-    exact decode_encode wf
+    · split at read
+      · split at read
+        · next checked =>
+          cases read
+          simp only [Bool.and_eq_true, beq_iff_eq] at checked
+          exact ⟨checked.1.1, checked.1.2, checked.2⟩
+        · cases read
+      · cases read
+  · rintro ⟨wf, lim, rfl⟩
+    exact decode_encode wf lim
 
 /-! ## Signed messages -/
 
@@ -892,13 +1122,14 @@ not this scheme or does not hold a well-formed token. -/
 def parseAuthorization (value : Bytes) : Option Token :=
   if value.take 8 = authorizationScheme then (Base64.decode (value.drop 8)).bind decode else none
 
-/-- A well-formed token is read back from its header. -/
-theorem parseAuthorization_authorization {token : Token} (wf : wellFormed token = true) :
+/-- A well-formed, limit-respecting token is read back from its header. -/
+theorem parseAuthorization_authorization {token : Token} (wf : wellFormed token = true)
+    (lim : withinLimits token (encode token).length = true) :
     parseAuthorization (authorization token) = some token := by
   have length : authorizationScheme.length = 8 := by decide
   unfold parseAuthorization authorization
   rw [List.take_left' length, List.drop_left' length]
-  simp [Base64.decode_encode, decode_encode wf]
+  simp [Base64.decode_encode, decode_encode wf lim]
 
 /-- The name of the header that carries the request's proof of possession. -/
 def proofName : Bytes := ascii "Terrane-Proof"

@@ -1,0 +1,8 @@
+{
+ "pinnedLibCoexistenceOk": true,
+ "missingShardUnauthorized": true,
+ "hotcacheClosureSize": 2,
+ "fullClosureSize": 2,
+ "forgedUnauthorized": true,
+ "equiv": true
+}

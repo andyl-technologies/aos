@@ -1,0 +1,15 @@
+{
+  "args": [
+    "token",
+    "attenuate",
+    "/etc/terrane/writer.tok",
+    "--provenance",
+    "origin.tier=prod",
+    "--provenance",
+    "endorsed.reviewed=true",
+    "--holder",
+    "/etc/terrane/sub.pub",
+    "--output",
+    "/etc/terrane/sub.tok"
+  ]
+}

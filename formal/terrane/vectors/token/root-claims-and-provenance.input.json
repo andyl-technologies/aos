@@ -1,0 +1,60 @@
+{
+  "encode": {
+    "blocks": [
+      {
+        "caveats": [
+          {
+            "provenance": [
+              {
+                "key": "endorsed.qa",
+                "value": "pass"
+              },
+              {
+                "key": "origin.builder",
+                "value": "hermetic-a"
+              },
+              {
+                "key": "origin.builder",
+                "value": "hermetic-b"
+              }
+            ]
+          }
+        ],
+        "grants": [
+          {
+            "domain": "public",
+            "pattern": "wal/writer-ci",
+            "verbs": [
+              "commit"
+            ]
+          }
+        ],
+        "holder": "2222222222222222222222222222222222222222222222222222222222222222",
+        "signature": "b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2"
+      }
+    ],
+    "claims": [
+      {
+        "key": "builder",
+        "value": "hermetic-x86"
+      },
+      {
+        "key": "writer_id",
+        "value": "writer-ci"
+      }
+    ],
+    "expiry": 1900000000,
+    "grants": [
+      {
+        "domain": "public",
+        "pattern": "wal/writer-ci",
+        "verbs": [
+          "commit"
+        ]
+      }
+    ],
+    "holder": "1111111111111111111111111111111111111111111111111111111111111111",
+    "signature": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+    "subject": "writer-ci"
+  }
+}

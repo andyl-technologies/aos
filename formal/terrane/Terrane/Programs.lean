@@ -3,7 +3,7 @@ import Terrane.Host.Seal
 /-!
 # The programs
 
-Terrane is eight programs. This module is the table of them (`programs`):
+Terrane is nine programs. This module is the table of them (`programs`):
 for each, what it does, which modules specify it, which `terrane-model`
 commands it must reproduce, the user it runs as, and what it must never
 hold. The root documentation is generated from this table.
@@ -124,13 +124,14 @@ structure Program where
 /-- The commands programs reproduce, each named for its directory under
 `vectors/`. -/
 def modelCommands : List String :=
-  ["actions", "authorize", "blake3", "blame", "cache", "cbor", "checkout", "chunk", "cli",
-   "collect", "commit", "composefs", "config", "content", "diff", "domains", "edge", "evict",
-   "fuse", "gateway", "gear", "ident", "index", "keys", "manifest", "merge", "mergebase", "mount",
-   "nar", "narinfo", "nixbase32", "nixcache", "node", "oci", "overlay", "pack", "packindex",
-   "pattern", "procedure", "publish", "realize", "reapi", "reclaim", "records", "recover",
-   "refrecord", "refs", "retention", "route", "seal", "sha256", "shape", "shards", "status",
-   "store", "storepath", "tiers", "token", "treeid", "trust", "trustview", "view"]
+  ["actions", "authorize", "blake3", "blame", "cache", "catalog", "cbor", "checkout", "chunk",
+   "cli", "collect", "commit", "composefs", "config", "content", "diff", "domains", "edge",
+   "evict", "fuse", "gateway", "gear", "ident", "index", "keys", "manifest", "merge", "mergebase",
+   "mount", "multimap", "nar", "narinfo", "nixbase32", "nixcache", "node", "oci", "overlay",
+   "pack", "packindex", "pattern", "procedure", "provenance", "publish", "realize", "reapi",
+   "reclaim", "records", "recover", "refrecord", "refs", "retention", "route", "seal", "sha256",
+   "shape", "shards", "status", "store", "storepath", "tiers", "token", "treeid", "trust",
+   "trustview", "view", "wal"]
 
 /-- The command that prints this table. The project's check replays it; no
 program reproduces it. -/
@@ -159,6 +160,7 @@ def terrane : Program where
      "Terrane.Tree", "Terrane.Prolly", "Terrane.Algebra", "Terrane.History", "Terrane.Refs",
      "Terrane.Store", "Terrane.Publish", "Terrane.Collect.Protocol", "Terrane.Collect.Writer",
      "Terrane.Tiers", "Terrane.Authz", "Terrane.Authz.Pattern", "Terrane.Domains",
+     "Terrane.Domains.CatalogPromote",
      "Terrane.Trust", "Terrane.Surface", "Terrane.Overlay", "Terrane.Mount", "Terrane.Composefs",
      "Terrane.Realize", "Terrane.Wire", "Terrane.Wire.Body", "Terrane.Wire.Errors",
      "Terrane.Format.Gear", "Terrane.Format.Manifest", "Terrane.Format.Node",
@@ -167,13 +169,16 @@ def terrane : Program where
      "Terrane.Format.Keys", "Terrane.Format.KeyListing", "Terrane.Format.Records",
      "Terrane.Format.Token", "Terrane.Format.Index", "Terrane.Cache.Layout",
      "Terrane.Cache.Retention", "Terrane.Cache.Retention.Side", "Terrane.Cache.Retention.Reapi",
-     "Terrane.Cache.Retention.Oci", "Terrane.Cache.Retention.Actions"]
+     "Terrane.Cache.Retention.Oci", "Terrane.Cache.Retention.Actions",
+     "Terrane.Wal.Keys", "Terrane.Wal.Segment", "Terrane.Wal.Overlay",
+     "Terrane.Multimap.Core", "Terrane.Multimap.Manifest",
+     "Terrane.Provenance.Labels", "Terrane.Provenance.Recall", "Terrane.Provenance.Router"]
   vectors :=
     ["cli", "procedure", "checkout", "blake3", "cbor", "ident", "chunk", "gear", "content",
      "manifest", "node", "treeid", "shape", "diff", "merge", "mergebase", "blame", "commit",
      "refs", "refrecord", "publish", "pack", "packindex", "keys", "records", "store", "tiers",
      "authorize", "pattern", "token", "overlay", "mount", "view", "composefs", "realize", "index",
-     "retention", "route", "status"]
+     "retention", "route", "status", "wal", "multimap", "provenance"]
   denied := [.cacheWrite, .sealedWrite]
 
 /-- The gateway. -/
@@ -187,10 +192,12 @@ def terraned : Program where
      "Terrane.Wire.Gateway", "Terrane.Wire.Gateway.Model", "Terrane.Store", "Terrane.Refs",
      "Terrane.History", "Terrane.Publish", "Terrane.Collect", "Terrane.Collect.Protocol",
      "Terrane.Collect.Check", "Terrane.Collect.Writer", "Terrane.Authz", "Terrane.Authz.Pattern",
-     "Terrane.Authz.Disclosure", "Terrane.Domains", "Terrane.Trust", "Terrane.Trust.View",
+     "Terrane.Authz.Disclosure", "Terrane.Domains", "Terrane.Domains.CatalogPromote", "Terrane.Trust", "Terrane.Trust.View",
      "Terrane.Tiers", "Terrane.Surface", "Terrane.Nar", "Terrane.Sha256", "Terrane.Nix.Base32",
      "Terrane.Nix.StorePath", "Terrane.Nix.Narinfo", "Terrane.Nix.Cache", "Terrane.Nix.Serve",
-     "Terrane.Cache.Layout", "Terrane.Cache.Store", "Terrane.Cache.Reapi", "Terrane.Cache.Oci",
+     "Terrane.Nix.Catalog",
+     "Terrane.Cache.Layout", "Terrane.Cache.Store", "Terrane.Cache.Reapi",
+     "Terrane.Cache.ReapiCatalog", "Terrane.Cache.Oci",
      "Terrane.Cache.Oci.Names", "Terrane.Cache.Oci.Invariant", "Terrane.Cache.Oci.Simulates",
      "Terrane.Cache.Actions", "Terrane.Cache.Actions.Key", "Terrane.Cache.Actions.Order",
      "Terrane.Chunker", "Terrane.Content", "Terrane.Tree", "Terrane.Prolly", "Terrane.Algebra",
@@ -198,13 +205,17 @@ def terraned : Program where
      "Terrane.Format.TreeId", "Terrane.Format.TreeLoad", "Terrane.Format.Commit",
      "Terrane.Format.Pack", "Terrane.Format.PackIndex", "Terrane.Format.RefRecord",
      "Terrane.Format.Keys", "Terrane.Format.KeyListing", "Terrane.Format.Records",
-     "Terrane.Format.Token"]
+     "Terrane.Format.Token",
+     "Terrane.Wal.Keys", "Terrane.Wal.Segment", "Terrane.Wal.Overlay",
+     "Terrane.Multimap.Core", "Terrane.Multimap.Manifest",
+     "Terrane.Provenance.Labels", "Terrane.Provenance.Recall", "Terrane.Provenance.Router"]
   vectors :=
     ["config", "blake3", "sha256", "cbor", "ident", "chunk", "gear", "content", "manifest",
      "node", "treeid", "shape", "commit", "refs", "refrecord", "publish", "collect", "pack",
      "packindex", "keys", "records", "store", "tiers", "authorize", "pattern", "token", "trust",
      "trustview", "domains", "nar", "view", "route", "status", "gateway", "nixbase32",
-     "storepath", "narinfo", "nixcache", "reapi", "oci", "actions"]
+     "storepath", "narinfo", "nixcache", "reapi", "oci", "actions",
+     "wal", "multimap", "provenance", "catalog"]
   denied := [.clientKey, .issuerKey, .storeDelete, .cacheWrite, .sealedWrite]
 
 /-- The collector. -/
@@ -215,14 +226,39 @@ def collector : Program where
   identity := .system "terrane-gc"
   modules :=
     ["Terrane.Config", "Terrane.Collect", "Terrane.Collect.Protocol", "Terrane.Collect.Invariant",
-     "Terrane.Collect.Check", "Terrane.Procedure", "Terrane.Store", "Terrane.Refs",
-     "Terrane.Format.Manifest", "Terrane.Format.Node", "Terrane.Format.Commit",
+     "Terrane.Collect.Check", "Terrane.Collect.Catalog", "Terrane.Procedure", "Terrane.Store",
+     "Terrane.Refs", "Terrane.Format.Manifest", "Terrane.Format.Node", "Terrane.Format.Commit",
      "Terrane.Format.Pack", "Terrane.Format.PackIndex", "Terrane.Format.RefRecord",
-     "Terrane.Format.Keys", "Terrane.Format.KeyListing", "Terrane.Format.Records"]
+     "Terrane.Format.Keys", "Terrane.Format.KeyListing", "Terrane.Format.Records",
+     "Terrane.Wal.Keys", "Terrane.Wal.Segment", "Terrane.Wal.Overlay",
+     "Terrane.Multimap.Core", "Terrane.Multimap.Manifest",
+     "Terrane.Provenance.Labels", "Terrane.Provenance.Recall"]
   vectors :=
-    ["config", "collect", "procedure", "blake3", "cbor", "ident", "refs", "manifest", "node",
-     "commit", "refrecord", "pack", "packindex", "keys", "records", "store"]
+    ["config", "collect", "catalog", "procedure", "blake3", "cbor", "ident", "refs", "manifest",
+     "node", "commit", "refrecord", "pack", "packindex", "keys", "records", "store", "wal",
+     "multimap", "provenance"]
   denied := [.token, .clientKey, .issuerKey, .refWrite, .cacheWrite, .sealedWrite]
+
+/-- The optional maintenance/compaction daemon. Compacts writer WAL segments
+into immutable L1 manifests and refreshes short-TTL snapshot Timestamps; never
+deletes WAL segments or old packs inline and never writes refs. -/
+def compactor : Program where
+  name := "terrane-compact"
+  role := "Optional maintenance/compaction daemon: folds validated WAL segments into " ++
+    "immutable numbered L1 manifests, updates watermarks and Hotcaches, and refreshes " ++
+    "short-TTL snapshot Timestamps; never deletes WALs or packs."
+  identity := .system "terrane-compact"
+  modules :=
+    ["Terrane.Config", "Terrane.Store", "Terrane.Tree", "Terrane.Prolly",
+     "Terrane.Authz", "Terrane.Authz.Pattern", "Terrane.Domains",
+     "Terrane.Format.Keys", "Terrane.Format.KeyListing", "Terrane.Format.Records",
+     "Terrane.Format.Token", "Terrane.Format.Commit",
+     "Terrane.Wal.Keys", "Terrane.Wal.Segment", "Terrane.Wal.Overlay",
+     "Terrane.Multimap.Core", "Terrane.Multimap.Manifest",
+     "Terrane.Provenance.Labels", "Terrane.Provenance.Recall", "Terrane.Provenance.Router"]
+  vectors :=
+    ["wal", "multimap", "provenance", "keys", "records", "store", "token"]
+  denied := [.clientKey, .issuerKey, .refWrite, .storeDelete, .cacheWrite, .sealedWrite]
 
 /-- The host cache daemon. -/
 def cached : Program where
@@ -301,7 +337,7 @@ def edge : Program where
 
 /-- Every program. -/
 def programs : List Program :=
-  [terrane, terraned, collector, cached, sealer, fuse, job, edge]
+  [terrane, terraned, collector, compactor, cached, sealer, fuse, job, edge]
 
 /-- Without repeats, keeping the first occurrence of each name. -/
 def unique : List String → List String
@@ -403,5 +439,9 @@ theorem one_collector :
 /-- No two daemons run as the same user, so file ownership tells them
 apart. -/
 theorem daemon_users_distinct : (programs.filterMap (·.user)).Nodup := by decide
+
+/-- The optional maintenance/compaction daemon never holds `storeDelete`,
+enforcing strict decoupling between compaction and garbage collection. -/
+theorem compactor_never_deletes : compactor.mayHold .storeDelete = false := by decide
 
 end Terrane.Programs

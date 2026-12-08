@@ -832,4 +832,214 @@ theorem canonical_filter {entries : Entries} (canon : Canonical (.dir entries))
     (fun _ _ mem => (canon.entry (List.mem_filter.mp mem).1).1)
     (fun _ _ mem => (canon.entry (List.mem_filter.mp mem).1).2)
 
+/-! ## File-size and content-reference consistency -/
+
+/-- Every file node in the tree reports the actual byte length of its
+referenced content (`contentSize content = some size`), recursively through
+every directory. Kept separate from `Canonical` so structural tree operations
+remain store-independent. -/
+inductive SizeConsistent (contentSize : ContentRef → Option Nat) : Node → Prop where
+  /-- A regular file's declared `size` equals its backing content size. -/
+  | file (executable : Bool) (size : Nat) (content : ContentRef)
+      (ok : contentSize content = some size) :
+    SizeConsistent contentSize (.file executable size content)
+  /-- A symbolic link has no file content reference. -/
+  | symlink (target : Bytes) : SizeConsistent contentSize (.symlink target)
+  /-- A directory is size-consistent when every entry is. -/
+  | dir (es : Entries) (nodes : ∀ n x, (n, x) ∈ es → SizeConsistent contentSize x) :
+    SizeConsistent contentSize (.dir es)
+
+/-- Every file node in the tree matches its `ContentRef` form against the
+chunker threshold `minChunk`: `.inline` iff `size ≤ minChunk`, and `.chunked`
+iff `minChunk < size`, recursively through every directory. -/
+inductive RefKindConsistent (minChunk : Nat) : Node → Prop where
+  /-- An inline single-chunk file has `size ≤ minChunk`. -/
+  | fileInline (executable : Bool) (size : Nat) (chunk : Digest) (le : size ≤ minChunk) :
+    RefKindConsistent minChunk (.file executable size (.inline chunk))
+  /-- A chunked multi-chunk manifest file has `minChunk < size`. -/
+  | fileChunked (executable : Bool) (size : Nat) (manifest : Digest) (gt : minChunk < size) :
+    RefKindConsistent minChunk (.file executable size (.chunked manifest))
+  /-- A symbolic link has no content reference. -/
+  | symlink (target : Bytes) : RefKindConsistent minChunk (.symlink target)
+  /-- A directory is reference-kind-consistent when every entry is. -/
+  | dir (es : Entries) (nodes : ∀ n x, (n, x) ∈ es → RefKindConsistent minChunk x) :
+    RefKindConsistent minChunk (.dir es)
+
+/-- The empty directory is size-consistent for any content-size oracle. -/
+theorem SizeConsistent.empty {contentSize : ContentRef → Option Nat} :
+    SizeConsistent contentSize (.dir []) :=
+  .dir [] fun _ _ mem => nomatch mem
+
+/-- Every entry of a size-consistent directory is size-consistent. -/
+theorem SizeConsistent.entry {contentSize : ContentRef → Option Nat} {es : Entries}
+    (ok : SizeConsistent contentSize (.dir es)) {n : Bytes} {x : Node} (mem : (n, x) ∈ es) :
+    SizeConsistent contentSize x := by
+  cases ok with
+  | dir _ nodes => exact nodes n x mem
+
+/-- An entry found in a size-consistent directory is size-consistent. -/
+theorem SizeConsistent.find {contentSize : ContentRef → Option Nat} {es : Entries}
+    (ok : SizeConsistent contentSize (.dir es)) {n : Bytes} {x : Node}
+    (found : Tree.find n es = some x) : SizeConsistent contentSize x :=
+  ok.entry (mem_of_find found)
+
+/-- Inserting a size-consistent node keeps a directory size-consistent. -/
+theorem SizeConsistent.insert {contentSize : ContentRef → Option Nat} {es : Entries} {name : Bytes}
+    {node : Node} (ok : SizeConsistent contentSize (.dir es))
+    (okNode : SizeConsistent contentSize node) :
+    SizeConsistent contentSize (.dir (Tree.insert name node es)) := by
+  refine .dir _ fun n x mem => ?_
+  rcases mem_insert mem with eq | old
+  · cases eq; exact okNode
+  · exact ok.entry old
+
+/-- Erasing an entry keeps a directory size-consistent. -/
+theorem SizeConsistent.erase {contentSize : ContentRef → Option Nat} {es : Entries} (name : Bytes)
+    (ok : SizeConsistent contentSize (.dir es)) :
+    SizeConsistent contentSize (.dir (Tree.erase name es)) :=
+  .dir _ fun _ _ mem => ok.entry (List.mem_filter.mp mem).1
+
+/-- Every node reached by `Tree.lookup` in a size-consistent tree is
+size-consistent. -/
+theorem SizeConsistent.lookup {contentSize : ContentRef → Option Nat} {tree node : Node}
+    (ok : SizeConsistent contentSize tree) :
+    ∀ {path : Path}, Tree.lookup tree path = some node → SizeConsistent contentSize node := by
+  intro path
+  induction path generalizing tree with
+  | nil =>
+    intro found
+    cases found
+    exact ok
+  | cons name rest ih =>
+    intro found
+    cases tree with
+    | dir entries =>
+      rw [lookup_dir] at found
+      cases step : Tree.find name entries with
+      | none => simp [step] at found
+      | some next =>
+        rw [step] at found
+        exact ih (ok.find step) found
+    | file _ _ _ => simp [Tree.lookup, Tree.child] at found
+    | symlink _ => simp [Tree.lookup, Tree.child] at found
+
+/-- Putting a size-consistent node into a size-consistent tree produces a
+size-consistent tree. -/
+theorem SizeConsistent.put {contentSize : ContentRef → Option Nat} {root new result : Node}
+    {path : Path} (okRoot : SizeConsistent contentSize root)
+    (okNew : SizeConsistent contentSize new) (done : Tree.put root path new = some result) :
+    SizeConsistent contentSize result := by
+  induction path generalizing root result with
+  | nil =>
+    cases done
+    exact okNew
+  | cons name rest ih =>
+    cases root with
+    | file => simp [Tree.put] at done
+    | symlink => simp [Tree.put] at done
+    | dir es =>
+      simp only [Tree.put] at done
+      split at done
+      · split at done
+        · next next found =>
+          cases stepped : Tree.put next rest new with
+          | none => simp [stepped] at done
+          | some next' =>
+            simp only [stepped, Option.map_some, Option.some.injEq] at done
+            subst done
+            exact okRoot.insert (ih (okRoot.find found) stepped)
+        · split at done
+          · cases done
+            exact okRoot.insert okNew
+          · cases done
+      · cases done
+
+/-- Removing an entry from a size-consistent tree produces a size-consistent
+tree. -/
+theorem SizeConsistent.remove {contentSize : ContentRef → Option Nat} {root result : Node}
+    {path : Path} (okRoot : SizeConsistent contentSize root)
+    (done : Tree.remove root path = some result) :
+    SizeConsistent contentSize result := by
+  induction path generalizing root result with
+  | nil => cases done
+  | cons name rest ih =>
+    cases root with
+    | file => simp [Tree.remove] at done
+    | symlink => simp [Tree.remove] at done
+    | dir es =>
+      simp only [Tree.remove] at done
+      split at done
+      · next next found =>
+        split at done
+        · cases done
+          exact okRoot.erase name
+        · cases stepped : Tree.remove next rest with
+          | none => simp [stepped] at done
+          | some next' =>
+            simp only [stepped, Option.map_some, Option.some.injEq] at done
+            subst done
+            exact okRoot.insert (ih (okRoot.find found) stepped)
+      · cases done
+
+/-- In a size-consistent file node with `size = 0`, any bytes read from its
+content reference are empty (`[]`). -/
+theorem SizeConsistent.empty_bytes {read : ContentRef → Option Bytes} {executable : Bool}
+    {content : ContentRef} {bytes : Bytes}
+    (ok : SizeConsistent (fun ref => (read ref).map List.length) (.file executable 0 content))
+    (hRead : read content = some bytes) : bytes = [] := by
+  cases ok with
+  | file _ _ _ hSize =>
+    rw [hRead] at hSize
+    simp only [Option.map_some, Option.some.injEq] at hSize
+    exact List.eq_nil_of_length_eq_zero hSize
+
+/-- Partial / resident size consistency: for every regular file, whenever its
+content reference is currently present in `contentSize`, the actual byte length
+agrees with the declared `size` (so a corrupt `size = 0` file backed by
+non-empty resident content is rejected, while lazily unfetched files with
+`contentSize content = none` remain permitted). -/
+inductive ResidentSizeConsistent (contentSize : ContentRef → Option Nat) : Node → Prop where
+  | file (executable : Bool) (size : Nat) (content : ContentRef)
+      (ok : ∀ actual, contentSize content = some actual → actual = size) :
+      ResidentSizeConsistent contentSize (.file executable size content)
+  | symlink (target : Bytes) : ResidentSizeConsistent contentSize (.symlink target)
+  | dir (es : Entries) (nodes : ∀ n x, (n, x) ∈ es → ResidentSizeConsistent contentSize x) :
+      ResidentSizeConsistent contentSize (.dir es)
+
+/-- Total `SizeConsistent` implies `ResidentSizeConsistent`. -/
+theorem ResidentSizeConsistent.of_sizeConsistent {contentSize : ContentRef → Option Nat}
+    {node : Node} (ok : SizeConsistent contentSize node) :
+    ResidentSizeConsistent contentSize node := by
+  induction ok with
+  | file executable size content hSize =>
+    exact .file executable size content fun actual hAct => by
+      rw [hSize] at hAct
+      exact (Option.some.inj hAct).symm
+  | symlink target => exact .symlink target
+  | dir es _ ih => exact .dir es ih
+
+/-- Looking up any path in a `ResidentSizeConsistent` tree yields a
+`ResidentSizeConsistent` node. -/
+theorem ResidentSizeConsistent.lookup {contentSize : ContentRef → Option Nat} {root node : Node}
+    {path : Path} (ok : ResidentSizeConsistent contentSize root)
+    (found : Tree.lookup root path = some node) :
+    ResidentSizeConsistent contentSize node := by
+  induction path generalizing root with
+  | nil =>
+    cases found
+    exact ok
+  | cons name rest ih =>
+    cases root with
+    | file => simp [Tree.lookup, Tree.child] at found
+    | symlink => simp [Tree.lookup, Tree.child] at found
+    | dir es =>
+      cases ok with
+      | dir _ nodes =>
+        simp only [Tree.lookup, Tree.child] at found
+        cases hFind : find name es with
+        | none => simp [hFind] at found
+        | some child =>
+          rw [hFind] at found
+          exact ih (nodes name child (mem_of_find hFind)) found
+
 end Terrane.Tree

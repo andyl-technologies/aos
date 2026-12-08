@@ -99,14 +99,20 @@ def parseStep (j : Json) : Except String (List (Op String)) := do
   | "chmod" => return [.chmod name]
   | "fsync" => return [.fsync name]
   | "link" => return [.link name ⟨← field String j "id", ← field Nat j "length"⟩]
-  | "fsyncDir" => return [.fsyncDir]
+  | "fsyncDir" =>
+    match (j.getObjValAs? String "fanout").toOption with
+    | some fan => return [.fsyncDir fan]
+    | none =>
+      match (j.getObjValAs? String "id").toOption with
+      | some id => return [.fsyncDir (fanout id)]
+      | none => return [.fsyncDir ""]
   | "unlink" => return [.unlink name]
   | "crash" =>
     let keep ← field (List String) j "keep"
     return [.crash (fun _ => []) keep.contains]
   | "seal" =>
     return procedure name (← field Nat j "inode") (bytes (← field String j "source"))
-      ⟨← field String j "id", ← field Nat j "length"⟩
+      ⟨← field String j "id", ← field Nat j "length"⟩ fanout
   | other => throw s!"unknown step {other}"
 
 /-- The sealed ids and staging names an operation mentions. -/
@@ -127,7 +133,12 @@ def run (j : Json) : Except String Json := do
     | "text" => pure measure
     | "blake3" => pure measureBlake3
     | other => throw s!"unknown ids {other}"
-  let (final, results) := Seal.run measure Fs.empty ops
+  let usesFanout := ops.any fun op =>
+    match op with
+    | .fsyncDir fan => !fan.isEmpty
+    | _ => false
+  let fanoutOf := if usesFanout then fanout else fun _ => ""
+  let (final, results) := Seal.run measure Fs.empty ops fanoutOf
   let ids := (ops.flatMap fun op => (mentions op).1).eraseDups
   let names := (ops.flatMap fun op => (mentions op).2).eraseDups
   return Json.mkObj
@@ -316,10 +327,13 @@ end EvictCommand
 input:  {"limit": L, "grace": G, "now": T,
          "ids": "text" | "blake3",                                optional ("text")
          "verify": "fast" | "full",                               optional ("fast")
+         "expectedVerity": {ID: DIGEST, ...} | null,              optional (null)
          "staging": [N, ...],
          "pending": [ID, ...],                                    optional ([])
          "sealed": [{"id": ID, "content": TEXT, "verity": B,
-                     "mode": MODE, "writers": N}, ...],           ("writers" optional: 0)
+                     "mode": MODE, "writers": N,                  ("writers" optional: 0)
+                     "cacheGroup": B,                             optional (true)
+                     "verityDigest": DIGEST | null}, ...],        optional (null)
          "entries": [{"key": ID, "body": TEXT, "place": PLACE}, ...],
          "quarantined": [{"id": Q, "key": ID, "size": N}, ...],   optional ([])
          "leases": [{"id": N, "keys": [ID, ...], "expiry": T, "released": B}, ...]}
@@ -332,8 +346,8 @@ output: {"sealed": [ID, ...], "staging": [N, ...], "pending": [ID, ...],
                       "name": N | ID, "reason": REASON}, ...],
          "missing": [ID, ...]}
 REASON: "stagingResidue" | "pendingResidue" | "invalidName" | "unreadable"
-      | "verityMissing" | "wrongMode" | "openWriter" | "measurementMismatch"
-      | "pendingDelete" | "digestMismatch"
+      | "verityMissing" | "wrongMode" | "openWriter" | "verityDigestMismatch"
+      | "measurementMismatch" | "pendingDelete" | "digestMismatch"
 ```
 
 The input is any directory state: `staging` lists the names in `staging/`,
@@ -355,6 +369,7 @@ def reasonName : Reason → String
   | .verityMissing => "verityMissing"
   | .wrongMode => "wrongMode"
   | .openWriter => "openWriter"
+  | .verityDigestMismatch => "verityDigestMismatch"
   | .measurementMismatch => "measurementMismatch"
   | .pendingDelete => "pendingDelete"
   | .digestMismatch => "digestMismatch"
@@ -365,9 +380,15 @@ structure Sealed where
   file : Seal.File
 
 def parseSealed (j : Json) : Except String Sealed := do
+  let verityDigest? : Option Digest ←
+    match j.getObjVal? "verityDigest" with
+    | .ok (.str s) => pure (some ⟨bytes s⟩)
+    | .ok .null => pure none
+    | .ok _ => throw "verityDigest must be a string or null"
+    | .error _ => pure none
   return ⟨← field String j "id",
     ⟨bytes (← field String j "content"), fieldOr Nat j "writers" 0, ← field Bool j "verity",
-      ← parseMode (← field String j "mode"), false⟩⟩
+      ← parseMode (← field String j "mode"), false, fieldOr Bool j "cacheGroup" true, verityDigest?⟩⟩
 
 def parseEntry (j : Json) : Except String (Cache.Entry String) := do
   return ⟨← field String j "key", bytes (← field String j "body"),
@@ -379,9 +400,9 @@ takes a distinct inode after them. -/
 def toFs (sealed : List Sealed) (staging : List Nat) (pending : List String) : Seal.Fs String :=
   { inode := fun i =>
       if i < sealed.length then sealed[i]?.map (·.file)
-      else if i < sealed.length + staging.length then some ⟨[], 0, false, stagingMode, false⟩
+      else if i < sealed.length + staging.length then some ⟨[], 0, false, stagingMode, false, true, none⟩
       else if i < sealed.length + staging.length + pending.length then
-        some ⟨[], 0, true, sealedMode, true⟩
+        some ⟨[], 0, true, sealedMode, true, true, none⟩
       else none
     staging := fun name => (staging.idxOf? name).map (sealed.length + ·)
     sealed := fun id => (sealed.map (·.id)).idxOf? id
@@ -391,10 +412,23 @@ def toFs (sealed : List Sealed) (staging : List Nat) (pending : List String) : S
 def removed (source : String) (name : Json) (reason : Reason) : Json :=
   Json.mkObj [("from", source), ("name", name), ("reason", reasonName reason)]
 
+def parseExpectedVerity (j : Json) : Except String (Option (String → Option Digest)) := do
+  match j.getObjVal? "expectedVerity" with
+  | .error _ => pure none
+  | .ok .null => pure none
+  | .ok (.obj m) =>
+    let pairs ← m.toList.mapM fun (k, v) => do
+      match v with
+      | .str s => pure (k, (⟨bytes s⟩ : Digest))
+      | _ => throw s!"expectedVerity[{k}] must be a string"
+    pure (some fun id => (pairs.find? fun p => p.1 == id).map (·.2))
+  | .ok _ => throw "expectedVerity must be a JSON object"
+
 def run (j : Json) : Except String Json := do
   let sealed ← (fieldOr (List Json) j "sealed" []).mapM parseSealed
   let staging := fieldOr (List Nat) j "staging" []
   let pending := fieldOr (List String) j "pending" []
+  let expectedVerity ← parseExpectedVerity j
   let (measureSealed, validName) ← match fieldOr String j "ids" "text" with
     | "text" => pure (measure, fun _ : String => true)
     | "blake3" => pure (measureBlake3, validSealedHex)
@@ -404,7 +438,9 @@ def run (j : Json) : Except String Json := do
     | "full" => pure true
     | other => throw s!"unknown verify mode {other}"
   let fs := toFs sealed staging pending
-  let fs' := if fullVerify then fullAuditFs validName measureSealed fs else recoverFs validName fs
+  let fs' :=
+    if fullVerify then fullAuditFs validName measureSealed fs expectedVerity
+    else recoverFs validName fs expectedVerity
   let ids := (sealed.map (·.id)).eraseDups
   let pendingIds := pending.eraseDups
   let quarantined ← (fieldOr (List Json) j "quarantined" []).mapM CacheCommand.parseQuarantined
@@ -427,8 +463,8 @@ def run (j : Json) : Except String Json := do
   let removedSealed := ids.filterMap fun id => do
     let inode ← fs.sealed id
     let reason ←
-      if fullVerify then fullAuditVerdict validName measureSealed fs id inode
-      else sealedVerdict validName fs id inode
+      if fullVerify then fullAuditVerdict validName measureSealed fs id inode expectedVerity
+      else sealedVerdict validName fs id inode expectedVerity
     pure (removed "sealed" id reason)
   let removedCache := (removals measure state).map fun (key, reason) => removed "cache" key reason
   return Json.mkObj

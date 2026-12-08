@@ -1,0 +1,16 @@
+{
+  "body": {
+    "refs": []
+  },
+  "bytes": "80",
+  "detail": null,
+  "effects": [],
+  "outcome": "ok",
+  "remembered": [
+    {
+      "nonce": "n-wellformed",
+      "timestamp": 1000
+    }
+  ],
+  "status": 200
+}

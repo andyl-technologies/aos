@@ -1,0 +1,43 @@
+{
+  "tree": {
+    "type": "dir",
+    "entries": []
+  },
+  "requests": [
+    {
+      "repo": "library/app",
+      "call": "headManifest",
+      "reference": {
+        "tag": ".hidden"
+      }
+    },
+    {
+      "repo": "library/app",
+      "call": "getManifest",
+      "reference": {
+        "tag": "-bad"
+      }
+    },
+    {
+      "repo": "library/app",
+      "call": "headManifest",
+      "reference": {
+        "digest": "sha256:short"
+      }
+    },
+    {
+      "repo": "library/app",
+      "call": "getManifest",
+      "reference": {
+        "digest": "md5:0000"
+      }
+    },
+    {
+      "repo": "library/app",
+      "call": "headManifest",
+      "reference": {
+        "tag": "v1.0"
+      }
+    }
+  ]
+}

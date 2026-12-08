@@ -1,0 +1,98 @@
+{
+  "commits": [
+    {
+      "id": "c0",
+      "signer": "alice",
+      "parents": [],
+      "holds": [
+        "",
+        "café"
+      ]
+    },
+    {
+      "id": "j1",
+      "signer": "job",
+      "parents": [
+        "c0"
+      ],
+      "holds": [
+        "",
+        "café",
+        "café/notes.txt"
+      ]
+    },
+    {
+      "id": "f",
+      "signer": "alice",
+      "parents": [
+        "c0",
+        "j1"
+      ],
+      "holds": [
+        "",
+        "café",
+        "café/notes.txt"
+      ]
+    }
+  ],
+  "refs": [
+    {
+      "name": "heads/main",
+      "commit": "f"
+    }
+  ],
+  "head": "f",
+  "selector": {
+    "kind": "acceptedBy",
+    "keys": [
+      "alice"
+    ],
+    "baseline": "heads/main"
+  },
+  "tree": {
+    "type": "dir",
+    "entries": [
+      {
+        "name": "café",
+        "node": {
+          "type": "dir",
+          "entries": [
+            {
+              "name": "notes.txt",
+              "node": {
+                "type": "file",
+                "executable": false,
+                "size": 4,
+                "content": {
+                  "inline": "blake3:0101010101010101010101010101010101010101010101010101010101010101"
+                }
+              }
+            }
+          ]
+        }
+      }
+    ]
+  },
+  "introduced": [
+    {
+      "path": [],
+      "commit": "c0"
+    },
+    {
+      "path": [
+        "café"
+      ],
+      "commit": "c0"
+    },
+    {
+      "path": [
+        "café",
+        "notes.txt"
+      ],
+      "commit": "j1",
+      "carriedBy": [
+        "f"
+      ]
+    }
+  ]
+}

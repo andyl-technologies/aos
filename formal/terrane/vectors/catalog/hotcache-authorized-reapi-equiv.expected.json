@@ -1,0 +1,8 @@
+{
+ "shardCount": 2,
+ "missingShardRejected": true,
+ "hotcacheResult": "action-result-wal-v2",
+ "fullResult": "action-result-wal-v2",
+ "forgedRejected": true,
+ "equiv": true
+}

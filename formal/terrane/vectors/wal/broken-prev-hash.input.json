@@ -1,0 +1,9 @@
+{
+  "breakPrevHashSeq": 2,
+  "dropSeqs": [],
+  "op": "overlayGap",
+  "reloadWatermarkSeq": 0,
+  "staleWatermarkSeq": 0,
+  "totalSegments": 3,
+  "writer": "writer-corrupt"
+}

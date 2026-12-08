@@ -1,0 +1,9 @@
+{
+  "op": "resolveObject",
+  "readerDomain": "public",
+  "hintDomain": "public",
+  "hintWriter": "..",
+  "fallbackDomain": "public",
+  "fallbackNonce": "short",
+  "payload": "secret-bytes"
+}

@@ -336,84 +336,109 @@ theorem simulates (contents : Contents) (op : Op) {tree : Node} (canon : Canonic
     | some error => rfl
     | none =>
       have accepted := manifestRefusal_none refusal
-      have cleanRefs : ∀ hash ∈ refs, 0x0A ∉ hash := fun hash mem =>
-        validHash_clean (accepted.2.2.1 hash mem).1
-      have cleanMRefs : ∀ child ∈ manifestRefs, 0x0A ∉ child := fun child mem => by
-        have parsed := (accepted.2.2.2.1 child mem).1
-        cases hp : parseDigest child with
-        | none => simp [hp] at parsed
-        | some h => exact parseDigest_clean hp
-      simp only [Except.map, project_setRepo, Except.ok.injEq, Registry.mk.injEq, true_and]
-      refine ⟨?_, ?_, ?_, ?_, ?_, ?_⟩
-      · funext r d
-        by_cases same : r = repo
-        · subst same
-          simp only [ite_true, true_and, Tree.find_insert, manifest_eq]
-          split
-          · exact bytesOf_file contents bytes
-          · rfl
-        · simp [same]
-      · funext r d
-        by_cases same : r = repo
-        · subst same
-          simp only [ite_true, true_and, Tree.find_insert, mediaType_eq]
-          split
-          · exact bytesOf_file contents mediaType
-          · rfl
-        · simp [same]
-      · funext r d
-        by_cases same : r = repo
-        · subst same
-          simp only [ite_true, true_and, Tree.find_insert, refs_eq]
-          split
-          · rw [bytesOf_file, linesOf, lines_unlines refs cleanRefs]
-          · rfl
-        · simp [same]
-      · funext r d
-        by_cases same : r = repo
-        · subst same
-          simp only [ite_true, true_and, manifestRefs_eq]
-          cases hEmpty : manifestRefs.isEmpty with
-          | true =>
-            have hNil : manifestRefs = [] := List.isEmpty_iff.mp hEmpty
-            subst hNil
-            simp only [ite_true, Tree.find_erase]
+      cases hExist : ((project contents tree).manifest repo (digestOf bytes)).isSome with
+      | true =>
+        simp only [↓reduceIte, Except.map, project_setRepo, Except.ok.injEq,
+          Registry.mk.injEq, true_and]
+        refine ⟨?_, ?_, ?_, ?_, ?_, ?_⟩
+        · funext r d; by_cases same : r = repo <;> simp [same, manifest_eq]
+        · funext r d; by_cases same : r = repo <;> simp [same, mediaType_eq]
+        · funext r d; by_cases same : r = repo <;> simp [same, refs_eq]
+        · funext r d; by_cases same : r = repo <;> simp [same, manifestRefs_eq]
+        · funext r d; by_cases same : r = repo <;> simp [same, subject_eq]
+        · funext r t
+          by_cases same : r = repo
+          · subst same
+            simp only [ite_true, true_and, tag_eq]
+            cases reference with
+            | tag name =>
+              simp only [Tree.find_insert, Reference.tag.injEq]
+              by_cases named : t = name
+              · simp [named, tagOf, parseTarget_target]
+              · have other : ¬ name = t := fun eq => named eq.symm
+                simp [named, other]
+            | digest digest => simp
+          · simp [same]
+      | false =>
+        simp only [Bool.false_eq_true, ↓reduceIte]
+        have cleanRefs : ∀ hash ∈ refs, 0x0A ∉ hash := fun hash mem =>
+          validHash_clean (accepted.2.2.1 hash mem).1
+        have cleanMRefs : ∀ child ∈ manifestRefs, 0x0A ∉ child := fun child mem => by
+          have parsed := (accepted.2.2.2.1 child mem).1
+          cases hp : parseDigest child with
+          | none => simp [hp] at parsed
+          | some h => exact parseDigest_clean hp
+        simp only [Except.map, project_setRepo, Except.ok.injEq, Registry.mk.injEq, true_and]
+        refine ⟨?_, ?_, ?_, ?_, ?_, ?_⟩
+        · funext r d
+          by_cases same : r = repo
+          · subst same
+            simp only [ite_true, true_and, Tree.find_insert, manifest_eq]
             split
+            · exact bytesOf_file contents bytes
             · rfl
-            · rfl
-          | false =>
-            simp only [Bool.false_eq_true, ite_false, Tree.find_insert]
+          · simp [same]
+        · funext r d
+          by_cases same : r = repo
+          · subst same
+            simp only [ite_true, true_and, Tree.find_insert, mediaType_eq]
             split
-            · rw [bytesOf_file, linesOf, lines_unlines manifestRefs cleanMRefs]
+            · exact bytesOf_file contents mediaType
             · rfl
-        · simp [same]
-      · funext r d
-        by_cases same : r = repo
-        · subst same
-          simp only [ite_true, true_and, subject_eq]
-          cases subject with
-          | none =>
-            simp only [Tree.find_erase]
-            split <;> rfl
-          | some s =>
-            simp only [Tree.find_insert]
+          · simp [same]
+        · funext r d
+          by_cases same : r = repo
+          · subst same
+            simp only [ite_true, true_and, Tree.find_insert, refs_eq]
             split
-            · exact bytesOf_file contents s
+            · rw [bytesOf_file, linesOf, lines_unlines refs cleanRefs]
             · rfl
-        · simp [same]
-      · funext r t
-        by_cases same : r = repo
-        · subst same
-          simp only [ite_true, true_and, tag_eq]
-          cases reference with
-          | tag name =>
-            simp only [Tree.find_insert, Reference.tag.injEq]
-            by_cases named : t = name
-            · simp [named, tagOf, parseTarget_target]
-            · have other : ¬ name = t := fun eq => named eq.symm
-              simp [named, other]
-          | digest digest => simp
-        · simp [same]
+          · simp [same]
+        · funext r d
+          by_cases same : r = repo
+          · subst same
+            simp only [ite_true, true_and, manifestRefs_eq]
+            cases hEmpty : manifestRefs.isEmpty with
+            | true =>
+              have hNil : manifestRefs = [] := List.isEmpty_iff.mp hEmpty
+              subst hNil
+              simp only [ite_true, Tree.find_erase]
+              split
+              · rfl
+              · rfl
+            | false =>
+              simp only [Bool.false_eq_true, ite_false, Tree.find_insert]
+              split
+              · rw [bytesOf_file, linesOf, lines_unlines manifestRefs cleanMRefs]
+              · rfl
+          · simp [same]
+        · funext r d
+          by_cases same : r = repo
+          · subst same
+            simp only [ite_true, true_and, subject_eq]
+            cases subject with
+            | none =>
+              simp only [Tree.find_erase]
+              split <;> rfl
+            | some s =>
+              simp only [Tree.find_insert]
+              split
+              · exact bytesOf_file contents s
+              · rfl
+          · simp [same]
+        · funext r t
+          by_cases same : r = repo
+          · subst same
+            simp only [ite_true, true_and, tag_eq]
+            cases reference with
+            | tag name =>
+              simp only [Tree.find_insert, Reference.tag.injEq]
+              by_cases named : t = name
+              · simp [named, tagOf, parseTarget_target]
+              · have other : ¬ name = t := fun eq => named eq.symm
+                simp [named, other]
+            | digest digest => simp
+          · simp [same]
   | deleteManifest repo digest =>
     simp only [apply, step]
     split

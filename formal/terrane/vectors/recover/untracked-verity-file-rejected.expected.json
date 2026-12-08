@@ -1,0 +1,29 @@
+{
+  "entries": [],
+  "leases": [],
+  "ledger": {
+    "pending": 0,
+    "reserved": 0,
+    "resident": 0
+  },
+  "missing": [],
+  "now": 10,
+  "pending": [],
+  "quarantined": [],
+  "removed": [
+    {
+      "from": "sealed",
+      "name": "untracked",
+      "reason": "verityDigestMismatch"
+    },
+    {
+      "from": "sealed",
+      "name": "untracked-no-digest",
+      "reason": "verityDigestMismatch"
+    }
+  ],
+  "sealed": [
+    "tracked"
+  ],
+  "staging": []
+}

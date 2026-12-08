@@ -1,0 +1,41 @@
+{
+  "args": [],
+  "flags": [
+    {
+      "name": "subject",
+      "value": "ci-writer"
+    },
+    {
+      "name": "grant",
+      "value": "wal/writer-1=commit"
+    },
+    {
+      "name": "claim",
+      "value": "tier=prod"
+    },
+    {
+      "name": "claim",
+      "value": "region=us-east"
+    },
+    {
+      "name": "expires",
+      "value": "1900000000"
+    },
+    {
+      "name": "holder",
+      "value": "/etc/terrane/holder.pub"
+    },
+    {
+      "name": "key",
+      "value": "/etc/terrane/issuer.sec"
+    },
+    {
+      "name": "output",
+      "value": "/etc/terrane/writer.tok"
+    }
+  ],
+  "words": [
+    "token",
+    "issue"
+  ]
+}

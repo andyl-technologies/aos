@@ -1,0 +1,2089 @@
+import Terrane.Nix.Cache
+import Terrane.Provenance.Router
+import Terrane.Realize
+
+/-!
+# Nix Multi-Realization Catalog Projection & Content-Pinned DAG Closures
+
+Non-bit-identical Nix realizations for the same input-addressed store path
+`/nix/store/<hash>-<name>` coexist inside the labeled multimap under namespace
+`"nix"` (`key := storePath.hash`). To prevent **input-addressed mix-and-match**,
+**same-hash/different-name mismatches**, and **cross-tier fallback** across
+transitive dependencies while **preserving multi-realization coexistence**, every
+Nix catalog binding records **full-StorePath content-pinned references**
+`refs : List (StorePath × Digest)` pairing each referenced `StorePath` (both
+hash AND name) with the exact `narHash` it was built against.
+
+## Well-Formed Pre-Filtering, Metadata Digest Binding & Pinned Coexistence
+
+1. `BindingValid cfg b` validates:
+   * `b.storePath.valid`, `b.variant.ns = "nix"`, `b.variant.key = b.storePath.hash`,
+     `b.variant.contentId = b.narHash`,
+   * `b.variant.metadata = nixBindingMetadataDigest b.storePath b.narinfo b.refs`
+     (cryptographically binding `narinfo` and `refs` into the multimap variant
+     so duplicate variants cannot disagree on `narinfo` or `refs`!),
+   * every `(refPath, _)` in `b.refs` has `refPath.valid = true`, AND
+   * `Narinfo.read cfg.storeDir b.narinfo` succeeds with `facts.path = b.storePath`,
+     `facts.narSize = b.narSize`, and `b.refs` covering every full `StorePath`
+     in `facts.references` (preventing same-hash/different-name substitution!).
+2. When resolving a content-pinned transitive edge `(refPath, refNar)`,
+   `selectBinding` filters admitted candidates to `b.storePath = refPath ∧
+   b.narHash = refNar` **before** calling `Provenance.select`, preserving
+   multi-realization coexistence while failing closed on any conflict or
+   unadmitted/recalled pin.
+3. `authorizedCanonicalizeClosure` composes `Authz.authorize`,
+   `selectorAdmittedByToken`, `freshnessPolicyAllowed`, full `Manifest` ↔
+   `Snapshot` ↔ `l1` binding, `collectValidatedWalEntries`, and
+   `Multimap.overlayAttributed` end-to-end with `canonicalizeClosure`.
+
+## Real `Terrane.Nix.Cache` Projection & Non-Vacuous Virtual `/nix/store` Equivalence
+
+`buildCacheTree` projects a canonicalized closure into a genuine `Node` tree
+with `narinfo/<hash>` and `store/<base>` via `Terrane.Nix.Cache.written`.
+`buildCacheTree_wellFormed` proves `Terrane.Nix.Cache.WellFormed cfg c tree`
+even when `cfg.allowDangling = false`. `http_virtual_store_equiv` proves that
+for every `(h, b)` in the closure and every subpath `sub : Path`,
+`Realize.treeSees` on the projected virtual `/nix/store` tree returns the EXACT
+same node attributes, symlink targets, and file bytes as the parsed NAR subtree
+`Nar.store c.write lit` whose `Nar.serialize c.read` reproduces the exact HTTP
+NAR archive byte-for-byte!
+-/
+
+namespace Terrane.Nix.Catalog
+
+open Terrane.Ident (ascii)
+open Terrane.Provenance
+
+/-- Multimap namespace for Nix realizations. -/
+def nixNamespace : Bytes := ascii "nix"
+
+/-- Domain separation tag for Nix NAR catalog `contentId` digests. -/
+def narContentDomain : Bytes := ascii "terrane-nar-v1"
+
+/-- Domain-separated BLAKE3 digest for a Nix NAR payload used as the catalog
+`contentId` (preventing cross-object digest collisions with `Ident.id` /
+`Ident.fileId` / `RecallTarget.contentDigest`, while keeping protocol-level
+SHA-256 `NarHash` inside `.narinfo` unchanged). -/
+def narContentId (nar : Bytes) : Digest :=
+  ⟨Blake3.hash256 (narContentDomain ++ 0x00 :: nar)⟩
+
+/-- Domain separation tag binding `(storePath, narinfo, refs)` into
+`Variant.metadata`. -/
+def nixBindingMetaDomain : Bytes := ascii "terrane-nix-binding-meta-v1"
+
+theorem nixBindingMetaDomain_no_zero : (0 : UInt8) ∉ nixBindingMetaDomain := by decide
+
+/-- Canonical CBOR value committed by `nixBindingMetadataDigest`. -/
+def nixBindingMetadataValue (storePath : StorePath) (narinfo : Bytes)
+    (refs : List (StorePath × Digest)) : Cbor.Value :=
+  .array [
+    .bytes storePath.hash,
+    .bytes storePath.name,
+    .bytes narinfo,
+    .array (refs.map fun r => .array [.bytes r.1.hash, .bytes r.1.name, .bytes r.2.bytes])
+  ]
+
+/-- Canonical CBOR digest binding `(storePath, narinfo, refs)` into a variant's
+`metadata` field so identical variants cannot carry differing `narinfo` or
+`refs`. -/
+def nixBindingMetadataDigest (storePath : StorePath) (narinfo : Bytes)
+    (refs : List (StorePath × Digest)) : Bytes :=
+  Blake3.hash256 (nixBindingMetaDomain ++ 0x00 :: Cbor.encode (nixBindingMetadataValue storePath narinfo refs))
+
+private theorem map_nixRef_inj : ∀ {xs ys : List (StorePath × Digest)},
+    xs.map (fun r => Cbor.Value.array [.bytes r.1.hash, .bytes r.1.name, .bytes r.2.bytes]) =
+      ys.map (fun r => Cbor.Value.array [.bytes r.1.hash, .bytes r.1.name, .bytes r.2.bytes]) →
+    xs = ys
+  | [], [], _ => rfl
+  | _ :: _, [], h => by cases h
+  | [], _ :: _, h => by cases h
+  | (⟨h₁, n₁⟩, ⟨d₁⟩) :: xs, (⟨h₂, n₂⟩, ⟨d₂⟩) :: ys, h => by
+    simp only [List.map_cons, List.cons.injEq, Cbor.Value.array.injEq, Cbor.Value.bytes.injEq] at h
+    obtain ⟨⟨rfl, rfl, rfl, _⟩, hRest⟩ := h
+    rw [map_nixRef_inj hRest]
+
+/-- **Constructive Collision Extractor for `nixBindingMetadataDigest`:**
+Two CBOR-well-formed `(storePath, narinfo, refs)` triples producing the same
+`nixBindingMetadataDigest` are either identical or constructively exhibit a
+`Blake3Collision`! -/
+theorem nixBindingMetadataDigest_injective
+    {sp₁ sp₂ : StorePath} {ni₁ ni₂ : Bytes} {refs₁ refs₂ : List (StorePath × Digest)}
+    (wf₁ : (nixBindingMetadataValue sp₁ ni₁ refs₁).wellFormed = true)
+    (wf₂ : (nixBindingMetadataValue sp₂ ni₂ refs₂).wellFormed = true)
+    (same : nixBindingMetadataDigest sp₁ ni₁ refs₁ = nixBindingMetadataDigest sp₂ ni₂ refs₂) :
+    (sp₁ = sp₂ ∧ ni₁ = ni₂ ∧ refs₁ = refs₂) ∨ Blake3Collision := by
+  rcases Blake3.eq_or_collision same with hPre | hColl
+  · obtain ⟨_, hEnc⟩ :=
+      Ident.zero_terminated_injective nixBindingMetaDomain_no_zero nixBindingMetaDomain_no_zero hPre
+    have hVal := Cbor.encode_injective wf₁ wf₂ hEnc
+    unfold nixBindingMetadataValue at hVal
+    simp only [Cbor.Value.array.injEq, List.cons.injEq, Cbor.Value.bytes.injEq] at hVal
+    obtain ⟨hH, hN, hNi, hRefs, _⟩ := hVal
+    cases sp₁; cases sp₂
+    simp only at hH hN
+    subst hH; subst hN; subst hNi
+    exact .inl ⟨rfl, rfl, map_nixRef_inj hRefs⟩
+  · exact .inr hColl
+
+/-- One content-pinned Nix realization binding stored in the labeled multimap. -/
+structure NixBinding where
+  /-- Validated Nix store path (`<32-char-hash>-<name>`). -/
+  storePath : StorePath
+  /-- Content digest of the NAR archive (`objects/<narHash>/`). -/
+  narHash : Digest
+  /-- Uncompressed NAR size in bytes. -/
+  narSize : Nat
+  /-- Content-pinned transitive references `(refStorePath, refNarHash)` pinning
+  both full `StorePath` (hash + name) and exact `narHash`. -/
+  refs : List (StorePath × Digest)
+  /-- Raw `.narinfo` bytes associated with this realization. -/
+  narinfo : Bytes
+  /-- Underlying provenance variant in the labeled multimap. -/
+  variant : Variant
+  deriving DecidableEq, Repr
+
+/-- Well-formedness check run BEFORE tier selection: checks store-path validity,
+variant/namespace/key/contentId/metadata-digest consistency, CBOR well-formedness
+of `nixBindingMetadataValue`, valid `refs` store paths with 32-byte `narHash`es,
+and `.narinfo` agreement (covering every full `StorePath` in `facts.references`). -/
+def BindingValid (cfg : Cache.Config) (b : NixBinding) : Bool :=
+  b.storePath.valid &&
+    (b.variant.ns == nixNamespace) &&
+    (b.variant.key == b.storePath.hash) &&
+    (b.variant.contentId == b.narHash) &&
+    (nixBindingMetadataValue b.storePath b.narinfo b.refs).wellFormed &&
+    (b.variant.metadata == nixBindingMetadataDigest b.storePath b.narinfo b.refs) &&
+    (b.refs.all fun r => r.1.valid && (r.2.bytes.length == 32)) &&
+    match Narinfo.read cfg.storeDir b.narinfo with
+    | .error _ => false
+    | .ok (_, facts) =>
+      (facts.path == b.storePath) &&
+        (facts.narSize == b.narSize) &&
+        facts.references.all fun ref => b.refs.any fun r => r.1 == ref
+
+/-- Failure modes when canonicalizing a Nix DAG closure (all fail closed). -/
+inductive ClosureError where
+  /-- A root or transitive reference had no admitted non-recalled variant under `sel`. -/
+  | missing (storeHash : Bytes)
+  /-- An admitted variant exists for `storeHash`, but NOT with the pinned `(StorePath, narHash)`. -/
+  | pinMismatch (storeHash : Bytes) (expected actual : Digest)
+  /-- Diamond conflict: two edges pinned `storeHash` to different `StorePath`s or `narHash`es. -/
+  | conflict (storeHash : Bytes) (first second : Digest)
+  /-- Closure walk exceeded fuel budget. -/
+  | fuelExhausted
+  /-- Authorization, manifest/snapshot binding, or WAL chain verification failed. -/
+  | unauthorized
+  deriving DecidableEq, Repr
+
+/-- A canonicalized Nix closure mapping each reachable store-path hash to one
+unique `NixBinding`. -/
+abbrev CanonicalClosure := List (Bytes × NixBinding)
+
+/-- Looks up a store-path hash inside a `CanonicalClosure`. -/
+def closureLookup (closure : CanonicalClosure) (storeHash : Bytes) : Option NixBinding :=
+  (closure.find? fun p => p.1 == storeHash).map Prod.snd
+
+/-- Picks the best `NixBinding` using the exact same deterministic tie-breaking
+order (`Provenance.variantBetter`) as `Provenance.pickBestVariant`. -/
+def pickBestNixBinding : List NixBinding → Option NixBinding
+  | [] => none
+  | hd :: tl =>
+    some (tl.foldl (fun best cand =>
+      if Provenance.variantBetter cand.variant best.variant then cand else best) hd)
+
+private theorem foldl_pickNixBinding_mem (init : NixBinding) (bs : List NixBinding) :
+    bs.foldl (fun best cand =>
+      if Provenance.variantBetter cand.variant best.variant then cand else best) init ∈ init :: bs := by
+  induction bs generalizing init with
+  | nil => exact List.mem_cons_self
+  | cons hd tl ih =>
+    simp only [List.foldl_cons]
+    split
+    · exact List.mem_cons_of_mem _ (ih hd)
+    · rcases List.mem_cons.mp (ih init) with hEq | h
+      · rw [hEq]; exact List.mem_cons_self
+      · exact List.mem_cons_of_mem _ (List.mem_cons_of_mem _ h)
+
+private theorem pickBestNixBinding_mem {bs : List NixBinding} {win : NixBinding}
+    (h : pickBestNixBinding bs = some win) : win ∈ bs := by
+  cases bs with
+  | nil => cases h
+  | cons hd tl =>
+    simp only [pickBestNixBinding, Option.some.injEq] at h
+    rw [← h]
+    exact foldl_pickNixBinding_mem hd tl
+
+/-- Walks tiers in descending priority order:
+- First picks the best admitted (valid, pin-matching, non-recalled) binding in
+  `tier`.
+- If none exists in `tier`:
+  1. Checks `hasLiveValidUnpinned` FIRST (`validAll` — valid bindings for
+     `storeHash` BEFORE `pinned?` filtering — has a live non-recalled binding in
+     `tier`): if so, unconditionally blocks fallback (`false`) so a live
+     higher-tier release can NEVER be downgraded to a lower tier even if an
+     unrelated old binding in `tier` is later recalled (`recall_monotone_blocks_tier2_downgrade`).
+  2. Otherwise, checks `anyRecalled` over unfiltered `allKeyVariants` (covering
+     scrubbed, unparseable, and unpinned recalled records) → enforces
+     `tier.allowFallbackOnRecall`.
+  3. Otherwise (tier miss or only corrupt/unparseable non-recalled records,
+     aligned with `ReapiCatalog`), falls back via `tier.allowFallbackOnMiss`. -/
+def selectBindingFromTiers (requiredLocal : List ScopedLabel) (recalls : RecallSet)
+    (allKeyVariants : List Variant) (validAll valid : List NixBinding) :
+    List Tier → Option NixBinding
+  | [] => none
+  | tier :: rest =>
+    let tierValid := valid.filter fun b => Variant.satisfiesTier requiredLocal tier b.variant
+    let tierAdmitted := tierValid.filter fun b => !isRecalled recalls b.variant
+    match pickBestNixBinding tierAdmitted with
+    | some win => some win
+    | none =>
+      let tierRaw := allKeyVariants.filter (Variant.satisfiesTier requiredLocal tier)
+      let anyRecalled := tierRaw.any (isRecalled recalls)
+      let hasLiveValidUnpinned :=
+        validAll.any fun b =>
+          Variant.satisfiesTier requiredLocal tier b.variant && !isRecalled recalls b.variant
+      let allowFb :=
+        if hasLiveValidUnpinned then false
+        else if anyRecalled then tier.allowFallbackOnRecall
+        else tier.allowFallbackOnMiss
+      if allowFb then
+        selectBindingFromTiers requiredLocal recalls allKeyVariants validAll valid rest
+      else none
+
+private theorem selectBindingFromTiers_spec {req : List ScopedLabel} {recalls : RecallSet}
+    {allKeyVariants : List Variant} {validAll valid : List NixBinding} {tiers : List Tier}
+    {b : NixBinding}
+    (h : selectBindingFromTiers req recalls allKeyVariants validAll valid tiers = some b) :
+    b ∈ valid ∧ isRecalled recalls b.variant = false ∧
+      ∃ tier ∈ tiers, Variant.satisfiesTier req tier b.variant = true := by
+  induction tiers with
+  | nil => cases h
+  | cons tier rest ih =>
+    unfold selectBindingFromTiers at h
+    dsimp only at h
+    cases hPick : pickBestNixBinding
+        ((valid.filter fun b => Variant.satisfiesTier req tier b.variant).filter
+          fun b => !isRecalled recalls b.variant) with
+    | some win =>
+      rw [hPick] at h
+      cases h
+      have hMem := pickBestNixBinding_mem hPick
+      obtain ⟨hInTier, hNotRec⟩ := List.mem_filter.mp hMem
+      obtain ⟨hInValid, hSat⟩ := List.mem_filter.mp hInTier
+      simp only [Bool.not_eq_true'] at hNotRec
+      exact ⟨hInValid, hNotRec, tier, List.mem_cons_self, hSat⟩
+    | none =>
+      rw [hPick] at h
+      dsimp only at h
+      cases hFb : (if (validAll.any fun b =>
+              Variant.satisfiesTier req tier b.variant && !isRecalled recalls b.variant)
+          then false
+          else if ((allKeyVariants.filter (Variant.satisfiesTier req tier)).any (isRecalled recalls))
+          then tier.allowFallbackOnRecall
+          else tier.allowFallbackOnMiss) with
+      | false =>
+        rw [hFb] at h
+        cases h
+      | true =>
+        rw [hFb] at h
+        simp only [↓reduceIte] at h
+        obtain ⟨hInV, hNotRec, t, htMem, htSat⟩ := ih h
+        exact ⟨hInV, hNotRec, t, List.mem_cons_of_mem _ htMem, htSat⟩
+
+/-- Selects a valid Nix binding for `storeHash` (matching `pinned?` when
+provided) while enforcing `freshnessPolicyAllowed`, `checkFreshness`, recall
+barriers over unfiltered `allVariants`, and live higher-tier barriers over
+`validAll` (before `pinned?` filtering). -/
+def selectBindingWithVariants (cfg : Cache.Config) (env : RouterEnv) (snap : Snapshot)
+    (ts : Option Timestamp) (allVariants : List Variant) (bindings : List NixBinding)
+    (sel : Selector) (storeHash : Bytes) (pinned? : Option (StorePath × Digest)) :
+    Option NixBinding :=
+  if !freshnessPolicyAllowed env.minFreshness sel.freshness then
+    none
+  else if !checkFreshness env.sigScheme env.snapshotKeys env.tsKeys env.storeId env.domain
+      sel.freshness sel.localFloorSeq env.now snap ts then
+    none
+  else
+    let allKeyVariants := allVariants.filter fun v => v.ns == nixNamespace && v.key == storeHash
+    let validAll := bindings.filter fun b =>
+      BindingValid cfg b && (b.storePath.hash == storeHash)
+    let valid := validAll.filter fun b =>
+      match pinned? with
+      | none => true
+      | some (expPath, expNar) => (b.storePath == expPath) && (b.narHash == expNar)
+    selectBindingFromTiers sel.requiredLocal snap.recalls allKeyVariants validAll valid
+      (sortTiersDesc sel.tiers)
+
+/-- Selects a valid Nix binding for `storeHash`, evaluating recall and live
+higher-tier barriers over all unfiltered `bindings.map NixBinding.variant` before
+`BindingValid` or `pinned?` filtering. -/
+def selectBinding (cfg : Cache.Config) (env : RouterEnv) (snap : Snapshot)
+    (ts : Option Timestamp) (bindings : List NixBinding) (sel : Selector)
+    (storeHash : Bytes) (pinned? : Option (StorePath × Digest)) : Option NixBinding :=
+  selectBindingWithVariants cfg env snap ts (bindings.map NixBinding.variant) bindings sel
+    storeHash pinned?
+
+/-- Every binding returned by `selectBindingWithVariants` is in `bindings`,
+satisfies `BindingValid cfg`, matches `storeHash` (and exact `(expPath, expNar)`
+if pinned), is non-recalled, and satisfies a permitted tier in `sel.tiers`. -/
+theorem selectBindingWithVariants_spec {cfg : Cache.Config} {env : RouterEnv} {snap : Snapshot}
+    {ts : Option Timestamp} {allVariants : List Variant} {bindings : List NixBinding}
+    {sel : Selector} {storeHash : Bytes} {pinned? : Option (StorePath × Digest)} {b : NixBinding}
+    (picked : selectBindingWithVariants cfg env snap ts allVariants bindings sel storeHash pinned? = some b) :
+    b ∈ bindings ∧
+      BindingValid cfg b = true ∧
+      b.storePath.hash = storeHash ∧
+      (∀ expPath expNar, pinned? = some (expPath, expNar) →
+        b.storePath = expPath ∧ b.narHash = expNar) ∧
+      isRecalled snap.recalls b.variant = false ∧
+      ∃ tier ∈ sel.tiers, Variant.satisfiesTier sel.requiredLocal tier b.variant = true := by
+  unfold selectBindingWithVariants at picked
+  split at picked; · cases picked
+  split at picked; · cases picked
+  dsimp only at picked
+  obtain ⟨hInValid, hNotRec, t, htMem, htSat⟩ := selectBindingFromTiers_spec picked
+  obtain ⟨hInAll, hPinFilt⟩ := List.mem_filter.mp hInValid
+  obtain ⟨hbMem, hAllFilt⟩ := List.mem_filter.mp hInAll
+  simp only [Bool.and_eq_true, beq_iff_eq] at hAllFilt
+  have hPin : ∀ expPath expNar, pinned? = some (expPath, expNar) →
+      b.storePath = expPath ∧ b.narHash = expNar := by
+    intro expPath expNar hEq
+    rw [hEq] at hPinFilt
+    simp only [Bool.and_eq_true, beq_iff_eq] at hPinFilt
+    exact hPinFilt
+  exact ⟨hbMem, hAllFilt.1, hAllFilt.2, hPin, hNotRec, t, mem_sortTiersDesc.mp htMem, htSat⟩
+
+/-- Every binding returned by `selectBinding` is in `bindings`, satisfies
+`BindingValid cfg`, matches `storeHash` (and exact `(expPath, expNar)` if
+pinned), and is non-recalled and admitted by `sel`. -/
+theorem selectBinding_spec {cfg : Cache.Config} {env : RouterEnv} {snap : Snapshot}
+    {ts : Option Timestamp} {bindings : List NixBinding} {sel : Selector}
+    {storeHash : Bytes} {pinned? : Option (StorePath × Digest)} {b : NixBinding}
+    (picked : selectBinding cfg env snap ts bindings sel storeHash pinned? = some b) :
+    b ∈ bindings ∧
+      BindingValid cfg b = true ∧
+      b.storePath.hash = storeHash ∧
+      (∀ expPath expNar, pinned? = some (expPath, expNar) →
+        b.storePath = expPath ∧ b.narHash = expNar) ∧
+      isRecalled snap.recalls b.variant = false ∧
+      ∃ tier ∈ sel.tiers, Variant.satisfiesTier sel.requiredLocal tier b.variant = true :=
+  selectBindingWithVariants_spec picked
+
+/-- **Scrubbed Recalled Variant Blocks Fallback (`allowFallbackOnRecall = false`):**
+If an unfiltered Tier-1 variant `v ∈ allVariants` for `(nixNamespace, storeHash)`
+is recalled in `snap.recalls`, and Tier 1 has `allowFallbackOnRecall = false`
+with no surviving valid non-recalled Tier-1 binding (e.g., because `v`'s payload
+was scrubbed so `decodeNix = none`), `selectBindingWithVariants` returns `none`
+EVEN IF `allowFallbackOnMiss = true` and lower tiers have live valid bindings! -/
+theorem scrubbed_recalled_variant_blocks_fallback {cfg : Cache.Config} {env : RouterEnv}
+    {snap : Snapshot} {ts : Option Timestamp} {allVariants : List Variant}
+    {bindings : List NixBinding} {sel : Selector} {storeHash : Bytes}
+    {pinned? : Option (StorePath × Digest)} {primary : Tier} {rest : List Tier}
+    (hTiers : sortTiersDesc sel.tiers = primary :: rest)
+    (hBarrier : primary.allowFallbackOnRecall = false)
+    (hScrubbed : ∃ v ∈ allVariants, v.ns = nixNamespace ∧ v.key = storeHash ∧
+      Variant.satisfiesTier sel.requiredLocal primary v = true ∧
+      isRecalled snap.recalls v = true)
+    (hNoSurvivor : ∀ b ∈ bindings, BindingValid cfg b = true → b.storePath.hash = storeHash →
+      Variant.satisfiesTier sel.requiredLocal primary b.variant = true →
+      isRecalled snap.recalls b.variant = true) :
+    selectBindingWithVariants cfg env snap ts allVariants bindings sel storeHash pinned? = none := by
+  unfold selectBindingWithVariants
+  split; · rfl
+  split; · rfl
+  dsimp only
+  rw [hTiers]
+  unfold selectBindingFromTiers
+  dsimp only
+  have hAdmNil : ((((bindings.filter fun b => BindingValid cfg b && (b.storePath.hash == storeHash)).filter
+      fun b => match pinned? with | none => true | some (expPath, expNar) => (b.storePath == expPath) && (b.narHash == expNar)).filter
+      fun b => Variant.satisfiesTier sel.requiredLocal primary b.variant).filter
+      fun b => !isRecalled snap.recalls b.variant) = [] := by
+    apply List.filter_eq_nil_iff.mpr
+    intro b hb
+    obtain ⟨hInV, hSat⟩ := List.mem_filter.mp hb
+    obtain ⟨hInAll, _⟩ := List.mem_filter.mp hInV
+    obtain ⟨hbMem, hFilt⟩ := List.mem_filter.mp hInAll
+    simp only [Bool.and_eq_true, beq_iff_eq] at hFilt
+    have hRec := hNoSurvivor b hbMem hFilt.1 hFilt.2 hSat
+    simp [hRec]
+  have hAnyRec : (((allVariants.filter fun v => v.ns == nixNamespace && v.key == storeHash).filter
+      (Variant.satisfiesTier sel.requiredLocal primary)).any (isRecalled snap.recalls)) = true := by
+    obtain ⟨v, hvMem, hvNs, hvKey, hvSat, hvRec⟩ := hScrubbed
+    exact List.any_eq_true.mpr ⟨v, List.mem_filter.mpr
+      ⟨List.mem_filter.mpr ⟨hvMem, by simp [hvNs, hvKey]⟩, hvSat⟩, hvRec⟩
+  rw [hAdmNil, hAnyRec, hBarrier]
+  cases ((bindings.filter fun b => BindingValid cfg b && (b.storePath.hash == storeHash)).any
+    fun b => Variant.satisfiesTier sel.requiredLocal primary b.variant && !isRecalled snap.recalls b.variant) <;> rfl
+
+/-- **Pinned Edge Cannot Bypass Recall Barrier:**
+Even when resolving a pinned transitive edge `pinned? = some (expPath, expNar)`
+matching a lower-priority Tier-2 binding, if Tier 1 (`allowFallbackOnRecall = false`)
+had a recalled variant for `storeHash` (even with a DIFFERENT `(StorePath, narHash)`
+than `(expPath, expNar)`!) and no surviving valid pin-matching Tier-1 binding,
+`selectBinding` returns `none`! -/
+theorem pinned_edge_cannot_bypass_recall_barrier {cfg : Cache.Config} {env : RouterEnv}
+    {snap : Snapshot} {ts : Option Timestamp} {bindings : List NixBinding}
+    {sel : Selector} {storeHash : Bytes} {expPath : StorePath} {expNar : Digest}
+    {primary : Tier} {rest : List Tier}
+    (hTiers : sortTiersDesc sel.tiers = primary :: rest)
+    (hBarrier : primary.allowFallbackOnRecall = false)
+    (hRecalled : ∃ b ∈ bindings, b.variant.ns = nixNamespace ∧ b.variant.key = storeHash ∧
+      Variant.satisfiesTier sel.requiredLocal primary b.variant = true ∧
+      isRecalled snap.recalls b.variant = true)
+    (hNoPinnedSurvivor : ∀ b ∈ bindings, BindingValid cfg b = true → b.storePath = expPath →
+      b.narHash = expNar → Variant.satisfiesTier sel.requiredLocal primary b.variant = true →
+      isRecalled snap.recalls b.variant = true) :
+    selectBinding cfg env snap ts bindings sel storeHash (some (expPath, expNar)) = none := by
+  unfold selectBinding selectBindingWithVariants
+  split; · rfl
+  split; · rfl
+  dsimp only
+  rw [hTiers]
+  unfold selectBindingFromTiers
+  dsimp only
+  have hAdmNil : ((((bindings.filter fun b => BindingValid cfg b && (b.storePath.hash == storeHash)).filter
+      fun b => (b.storePath == expPath) && (b.narHash == expNar)).filter
+      fun b => Variant.satisfiesTier sel.requiredLocal primary b.variant).filter
+      fun b => !isRecalled snap.recalls b.variant) = [] := by
+    apply List.filter_eq_nil_iff.mpr
+    intro b hb
+    obtain ⟨hInV, hSat⟩ := List.mem_filter.mp hb
+    obtain ⟨hInAll, hPin⟩ := List.mem_filter.mp hInV
+    obtain ⟨hbMem, hAll⟩ := List.mem_filter.mp hInAll
+    simp only [Bool.and_eq_true, beq_iff_eq] at hAll hPin
+    have hRec := hNoPinnedSurvivor b hbMem hAll.1 hPin.1 hPin.2 hSat
+    simp [hRec]
+  have hAnyRec : ((((bindings.map NixBinding.variant).filter
+      fun v => v.ns == nixNamespace && v.key == storeHash).filter
+      (Variant.satisfiesTier sel.requiredLocal primary)).any (isRecalled snap.recalls)) = true := by
+    obtain ⟨b, hbMem, hbNs, hbKey, hbSat, hbRec⟩ := hRecalled
+    exact List.any_eq_true.mpr ⟨b.variant, List.mem_filter.mpr
+      ⟨List.mem_filter.mpr ⟨List.mem_map.mpr ⟨b, hbMem, rfl⟩, by simp [hbNs, hbKey]⟩, hbSat⟩, hbRec⟩
+  rw [hAdmNil, hAnyRec, hBarrier]
+  cases ((bindings.filter fun b => BindingValid cfg b && (b.storePath.hash == storeHash)).any
+    fun b => Variant.satisfiesTier sel.requiredLocal primary b.variant && !isRecalled snap.recalls b.variant) <;> rfl
+
+/-- **Recall Monotonicity (Live Tier-1 Pin Barrier Cannot Be Weakened by Unrelated Recalls, P0-3):**
+Even when `primary.allowFallbackOnRecall = true` AND `primary.allowFallbackOnMiss = true`,
+and even if an unrelated Tier-1 variant for `storeHash` is recalled, if Tier 1 holds
+a live valid non-recalled binding `bLive` for `storeHash` and no valid non-recalled
+Tier-1 binding matches the requested pin `(expPath, expNar)`, `selectBindingWithVariants`
+unconditionally returns `none` (refusing to downgrade to Tier 2)! -/
+theorem recall_monotone_blocks_tier2_downgrade {cfg : Cache.Config} {env : RouterEnv}
+    {snap : Snapshot} {ts : Option Timestamp} {allVariants : List Variant}
+    {bindings : List NixBinding} {sel : Selector} {storeHash : Bytes}
+    {expPath : StorePath} {expNar : Digest} {primary : Tier} {rest : List Tier}
+    {bLive : NixBinding}
+    (hTiers : sortTiersDesc sel.tiers = primary :: rest)
+    (hLiveMem : bLive ∈ bindings)
+    (hLiveValid : BindingValid cfg bLive = true)
+    (hLiveHash : bLive.storePath.hash = storeHash)
+    (hLiveSat : Variant.satisfiesTier sel.requiredLocal primary bLive.variant = true)
+    (hLiveNotRec : isRecalled snap.recalls bLive.variant = false)
+    (hNoPinnedSurvivor : ∀ b ∈ bindings, BindingValid cfg b = true → b.storePath = expPath →
+      b.narHash = expNar → Variant.satisfiesTier sel.requiredLocal primary b.variant = true →
+      isRecalled snap.recalls b.variant = true) :
+    selectBindingWithVariants cfg env snap ts allVariants bindings sel storeHash
+      (some (expPath, expNar)) = none := by
+  unfold selectBindingWithVariants
+  split; · rfl
+  split; · rfl
+  dsimp only
+  rw [hTiers]
+  unfold selectBindingFromTiers
+  dsimp only
+  have hAdmNil : ((((bindings.filter fun b => BindingValid cfg b && (b.storePath.hash == storeHash)).filter
+      fun b => (b.storePath == expPath) && (b.narHash == expNar)).filter
+      fun b => Variant.satisfiesTier sel.requiredLocal primary b.variant).filter
+      fun b => !isRecalled snap.recalls b.variant) = [] := by
+    apply List.filter_eq_nil_iff.mpr
+    intro b hb
+    obtain ⟨hInV, hSat⟩ := List.mem_filter.mp hb
+    obtain ⟨hInAll, hPin⟩ := List.mem_filter.mp hInV
+    obtain ⟨hbMem, hAll⟩ := List.mem_filter.mp hInAll
+    simp only [Bool.and_eq_true, beq_iff_eq] at hAll hPin
+    have hRec := hNoPinnedSurvivor b hbMem hAll.1 hPin.1 hPin.2 hSat
+    simp [hRec]
+  have hHasLive : ((bindings.filter fun b => BindingValid cfg b && (b.storePath.hash == storeHash)).any
+      fun b => Variant.satisfiesTier sel.requiredLocal primary b.variant &&
+        !isRecalled snap.recalls b.variant) = true :=
+    List.any_eq_true.mpr ⟨bLive, List.mem_filter.mpr ⟨hLiveMem, by simp [hLiveValid, hLiveHash]⟩,
+      by simp [hLiveSat, hLiveNotRec]⟩
+  rw [hAdmNil, hHasLive]
+  rfl
+
+/-- Worklist item during fixpoint closure canonicalization:
+`(storeHash, pinned (StorePath × Digest)?)`. Roots carry `none`; transitive
+references carry `some (refPath, refNarHash)`. -/
+abbrev WorkItem := Bytes × Option (StorePath × Digest)
+
+/-- Iterative fixpoint worker for `canonicalizeClosure`. -/
+def canonicalizeLoop (resolve : Bytes → Option (StorePath × Digest) → Option NixBinding) :
+    Nat → CanonicalClosure → List WorkItem → Except ClosureError CanonicalClosure
+  | _, closure, [] => .ok closure
+  | 0, _, _ :: _ => .error .fuelExhausted
+  | fuel + 1, closure, (h, pinned?) :: queue =>
+    match closureLookup closure h with
+    | some existing =>
+      match pinned? with
+      | none => canonicalizeLoop resolve fuel closure queue
+      | some (expPath, expNar) =>
+        if (existing.storePath == expPath) && (existing.narHash == expNar) then
+          canonicalizeLoop resolve fuel closure queue
+        else
+          .error (.conflict h existing.narHash expNar)
+    | none =>
+      match resolve h pinned? with
+      | some b =>
+        match pinned? with
+        | some (expPath, expNar) =>
+          if (b.storePath == expPath) && (b.narHash == expNar) then
+            let nextQueue := queue ++ b.refs.map fun r => (r.1.hash, some (r.1, r.2))
+            canonicalizeLoop resolve fuel ((h, b) :: closure) nextQueue
+          else
+            .error (.pinMismatch h expNar b.narHash)
+        | none =>
+          let nextQueue := queue ++ b.refs.map fun r => (r.1.hash, some (r.1, r.2))
+          canonicalizeLoop resolve fuel ((h, b) :: closure) nextQueue
+      | none =>
+        match pinned? with
+        | none => .error (.missing h)
+        | some (_, expNar) =>
+          match resolve h none with
+          | some actual => .error (.pinMismatch h expNar actual.narHash)
+          | none => .error (.missing h)
+
+/-- Fixpoint closure canonicalization with explicit unfiltered `allVariants` (used
+by `authorizedCanonicalizeClosure` so recalled records whose payload failed
+`decodeNix` still trigger `allowFallbackOnRecall`), enforcing
+`freshnessPolicyAllowed` and `checkFreshness` upfront even when `roots = []`! -/
+def canonicalizeClosureWithVariants (cfg : Cache.Config) (env : RouterEnv) (snap : Snapshot)
+    (ts : Option Timestamp) (allVariants : List Variant) (bindings : List NixBinding)
+    (sel : Selector) (fuel : Nat) (roots : List Bytes) : Except ClosureError CanonicalClosure :=
+  if !freshnessPolicyAllowed env.minFreshness sel.freshness then
+    .error .unauthorized
+  else if !checkFreshness env.sigScheme env.snapshotKeys env.tsKeys env.storeId env.domain
+      sel.freshness sel.localFloorSeq env.now snap ts then
+    .error .unauthorized
+  else
+    canonicalizeLoop (selectBindingWithVariants cfg env snap ts allVariants bindings sel) fuel []
+      (roots.map fun r => (r, none))
+
+/-- Fixpoint closure canonicalization for a set of root store-path hashes under
+a single provenance `Selector` and cache config `cfg`, checking freshness upfront
+even when `roots = []`. -/
+def canonicalizeClosure (cfg : Cache.Config) (env : RouterEnv) (snap : Snapshot)
+    (ts : Option Timestamp) (bindings : List NixBinding) (sel : Selector)
+    (fuel : Nat) (roots : List Bytes) : Except ClosureError CanonicalClosure :=
+  canonicalizeClosureWithVariants cfg env snap ts (bindings.map NixBinding.variant)
+    bindings sel fuel roots
+
+/-- **End-to-End Authorized Nix Closure Canonicalization:**
+Composes full token wire well-formedness (`Format.Token.wellFormed` +
+`withinLimits`), `Authz.authorize` on `some ["catalog", "nix"]` (never
+`ref = none`), `selectorAdmittedByToken`, `freshnessPolicyAllowed`, direct
+store-bound `checkFreshness` (enforced BEFORE walking `roots` so `roots = []`
+can NEVER bypass freshness!), full `Manifest` ↔ `Snapshot` ↔ `l1` binding
+(including `storeId` equality) against canonical `Multimap.multimapRoot l1`,
+`collectValidatedWalEntries`, `Multimap.overlayAttributed`, and
+`variantOfRecord` (with per-record `localLabels`) with
+`canonicalizeClosureWithVariants`! Passes ALL unfiltered overlaid `Variant`s so
+scrubbed recalled Tier-1 records still trigger `allowFallbackOnRecall = false`! -/
+def authorizedCanonicalizeClosure (hash : Hash) (cfg : Cache.Config) (env : RouterEnv)
+    (token : Authz.Token) (possession : Authz.Signature)
+    (manifest : Multimap.Manifest)
+    (l1 : Multimap.Multimap)
+    (budget : Wal.Budget)
+    (pulledByWriter : List (Bytes × List Wal.ListedWalObject))
+    (snap : Snapshot) (ts : Option Timestamp)
+    (policies : List QuorumPolicy) (localLabels : Multimap.Record → List (Bytes × Bytes))
+    (endorsements : List Endorsement)
+    (closureOf : Multimap.Record → Option Digest)
+    (decodeNix : Multimap.Record → Variant → Option NixBinding)
+    (sel : Selector) (fuel : Nat) (roots : List Bytes)
+    (reloadedAfterGap : Bool := false) :
+    Except ClosureError CanonicalClosure :=
+  if !Format.Token.wellFormed token ||
+     !Format.Token.withinLimits token (Format.Token.encode token).length then
+    .error .unauthorized
+  else if !Authz.authorize env.authScheme env.issuers env.now env.epochs token
+        ⟨env.domain, some (catalogRefPath nixNamespace), .read⟩ possession then
+    .error .unauthorized
+  else if !selectorAdmittedByToken token sel then
+    .error .unauthorized
+  else if !freshnessPolicyAllowed env.minFreshness sel.freshness then
+    .error .unauthorized
+  else if !checkFreshness env.sigScheme env.snapshotKeys env.tsKeys env.storeId env.domain
+        sel.freshness sel.localFloorSeq env.now snap ts then
+    .error .unauthorized
+  else if !manifest.wellFormed ||
+          manifest.storeId != env.storeId ||
+          manifest.domain != env.domain ||
+          snap.storeId != env.storeId ||
+          snap.domain != env.domain ||
+          snap.manifestSeq != manifest.seq ||
+          snap.catalogRoot != manifest.treeRoot ||
+          snap.recallRoot != manifest.recallRoot ||
+          snap.manifestHash != Multimap.manifestHash manifest ||
+          Multimap.multimapRoot l1 != manifest.treeRoot ||
+          !Multimap.isCanonical l1 ||
+          !Multimap.isValid l1 then
+    .error .unauthorized
+  else
+    match collectValidatedWalEntries env.sigScheme env.authScheme env.issuers
+        budget env.storeId env.domain env.epochs manifest pulledByWriter reloadedAfterGap with
+    | none => .error .unauthorized
+    | some l0Entries =>
+      let overlaid := Multimap.overlayAttributed hash env.authScheme l1 l0Entries
+      let allVariants := overlaid.map (variantOfRecord env policies localLabels endorsements closureOf)
+      let bindings := overlaid.filterMap fun r =>
+        let v := variantOfRecord env policies localLabels endorsements closureOf r
+        match decodeNix r v with
+        | some b => if b.variant == v then some b else none
+        | none => none
+      canonicalizeClosureWithVariants cfg env snap ts allVariants bindings sel fuel roots
+
+/-! ## Loop Invariants, Termination & Formal Guarantees -/
+
+/-- No duplicate store-path hashes exist in `closure`. -/
+def UniquePaths (closure : CanonicalClosure) : Prop :=
+  (closure.map Prod.fst).Nodup
+
+/-- Every entry `(h, b)` in `closure` was resolved by `resolve h pinned? = some b`. -/
+def AllResolved (resolve : Bytes → Option (StorePath × Digest) → Option NixBinding)
+    (closure : CanonicalClosure) : Prop :=
+  ∀ h b, (h, b) ∈ closure → ∃ pinned?, resolve h pinned? = some b
+
+/-- Every content-pinned edge `(rPath, rNar)` of every binding in `closure` is
+either already satisfied in `closure` with exact `(storePath = rPath, narHash = rNar)`,
+OR still pending in `queue` with `(rPath.hash, some (rPath, rNar))`. -/
+def EdgesCovered (closure : CanonicalClosure) (queue : List WorkItem) : Prop :=
+  ∀ h b, (h, b) ∈ closure → ∀ rPath rNar, (rPath, rNar) ∈ b.refs →
+    (∃ rb, (rPath.hash, rb) ∈ closure ∧ rb.storePath = rPath ∧ rb.narHash = rNar) ∨
+      (rPath.hash, some (rPath, rNar)) ∈ queue
+
+private theorem closureLookup_none_iff {closure : CanonicalClosure} {h : Bytes} :
+    closureLookup closure h = none ↔ h ∉ closure.map Prod.fst := by
+  unfold closureLookup
+  induction closure with
+  | nil => simp
+  | cons p rest ih =>
+    simp only [List.find?_cons, List.map_cons, List.mem_cons, not_or]
+    by_cases hEq : p.1 = h
+    · simp [hEq]
+    · have hB : (p.1 == h) = false := beq_false_of_ne hEq
+      simp only [hB]
+      rw [ih]
+      constructor
+      · intro hNot; exact ⟨fun hSame => hEq hSame.symm, hNot⟩
+      · intro hAnd; exact hAnd.2
+
+private theorem closureLookup_some_mem {closure : CanonicalClosure} {h : Bytes} {b : NixBinding}
+    (found : closureLookup closure h = some b) : (h, b) ∈ closure := by
+  unfold closureLookup at found
+  cases hf : closure.find? (fun p => p.1 == h) with
+  | none => rw [hf] at found; cases found
+  | some p =>
+    rw [hf] at found
+    cases found
+    have hMem := List.mem_of_find?_eq_some hf
+    have hPred := List.find?_some hf
+    simp only [beq_iff_eq] at hPred
+    cases p; simp only at hPred; subst hPred; exact hMem
+
+private theorem canonicalizeLoop_inv
+    {resolve : Bytes → Option (StorePath × Digest) → Option NixBinding} :
+    ∀ (fuel : Nat) (closure : CanonicalClosure) (queue : List WorkItem) (out : CanonicalClosure),
+      UniquePaths closure →
+      AllResolved resolve closure →
+      EdgesCovered closure queue →
+      (∀ h b, (h, b) ∈ closure → ∀ h' b', (h', b') ∈ closure → h = h' → b = b') →
+      canonicalizeLoop resolve fuel closure queue = .ok out →
+      UniquePaths out ∧ AllResolved resolve out ∧ EdgesCovered out [] ∧
+        (∀ p ∈ closure, p ∈ out) ∧
+        (∀ item ∈ queue, ∃ b, (item.1, b) ∈ out ∧
+          ∀ expPath expNar, item.2 = some (expPath, expNar) →
+            b.storePath = expPath ∧ b.narHash = expNar)
+  | _, closure, [], out, hU, hR, hE, _, hOk => by
+    simp only [canonicalizeLoop, Except.ok.injEq] at hOk
+    subst hOk
+    exact ⟨hU, hR, hE, fun _ hp => hp, fun _ h => by cases h⟩
+  | 0, _, _ :: _, _, _, _, _, _, hOk => by cases hOk
+  | fuel + 1, closure, (h, pinned?) :: queue, out, hU, hR, hE, hFunc, hOk => by
+    unfold canonicalizeLoop at hOk
+    cases hLook : closureLookup closure h with
+    | some existing =>
+      rw [hLook] at hOk
+      have hExMem : (h, existing) ∈ closure := closureLookup_some_mem hLook
+      cases pinned? with
+      | none =>
+        have hE' : EdgesCovered closure queue := by
+          intro x bx hxb rPath rNar hRef
+          rcases hE x bx hxb rPath rNar hRef with hIn | hQ
+          · exact .inl hIn
+          · rcases List.mem_cons.mp hQ with hHead | hTail
+            · cases hHead
+            · exact .inr hTail
+        have ⟨u, r, e, sub, qCov⟩ := canonicalizeLoop_inv fuel closure queue out hU hR hE' hFunc hOk
+        refine ⟨u, r, e, sub, fun item hItem => ?_⟩
+        rcases List.mem_cons.mp hItem with rfl | hTl
+        · exact ⟨existing, sub _ hExMem, fun _ _ hN => by cases hN⟩
+        · exact qCov item hTl
+      | some exp =>
+        obtain ⟨expPath, expNar⟩ := exp
+        dsimp only at hOk
+        split at hOk
+        · rename_i hMatch
+          simp only [Bool.and_eq_true, beq_iff_eq] at hMatch
+          have hE' : EdgesCovered closure queue := by
+            intro x bx hxb rPath rNar hRef
+            rcases hE x bx hxb rPath rNar hRef with hIn | hQ
+            · exact .inl hIn
+            · rcases List.mem_cons.mp hQ with hHead | hTail
+              · cases hHead
+                exact .inl ⟨existing, hExMem, hMatch.1, hMatch.2⟩
+              · exact .inr hTail
+          have ⟨u, r, e, sub, qCov⟩ := canonicalizeLoop_inv fuel closure queue out hU hR hE' hFunc hOk
+          refine ⟨u, r, e, sub, fun item hItem => ?_⟩
+          rcases List.mem_cons.mp hItem with rfl | hTl
+          · exact ⟨existing, sub _ hExMem, fun ep en hEq => by cases hEq; exact hMatch⟩
+          · exact qCov item hTl
+        · cases hOk
+    | none =>
+      rw [hLook] at hOk
+      have hNotIn : h ∉ closure.map Prod.fst := closureLookup_none_iff.mp hLook
+      cases hRes : resolve h pinned? with
+      | none =>
+        rw [hRes] at hOk
+        cases pinned? with
+        | none => cases hOk
+        | some exp =>
+          dsimp only at hOk
+          cases hRes2 : resolve h none with
+          | none => rw [hRes2] at hOk; cases hOk
+          | some _ => rw [hRes2] at hOk; cases hOk
+      | some b =>
+        rw [hRes] at hOk
+        have stepOk : ∀ (hPin : ∀ ep en, pinned? = some (ep, en) → b.storePath = ep ∧ b.narHash = en)
+            (hRec : canonicalizeLoop resolve fuel ((h, b) :: closure)
+              (queue ++ b.refs.map fun r => (r.1.hash, some (r.1, r.2))) = .ok out),
+            UniquePaths out ∧ AllResolved resolve out ∧ EdgesCovered out [] ∧
+              (∀ p ∈ closure, p ∈ out) ∧
+              (∀ item ∈ (h, pinned?) :: queue, ∃ bx, (item.1, bx) ∈ out ∧
+                ∀ ep en, item.2 = some (ep, en) → bx.storePath = ep ∧ bx.narHash = en) := by
+          intro hPin hRec
+          have hU' : UniquePaths ((h, b) :: closure) :=
+            List.nodup_cons.mpr ⟨hNotIn, hU⟩
+          have hR' : AllResolved resolve ((h, b) :: closure) := by
+            intro x bx hxb
+            rcases List.mem_cons.mp hxb with hEq | hOld
+            · cases hEq; exact ⟨pinned?, hRes⟩
+            · exact hR x bx hOld
+          have hFunc' : ∀ x bx, (x, bx) ∈ (h, b) :: closure →
+              ∀ y by_, (y, by_) ∈ (h, b) :: closure → x = y → bx = by_ := by
+            intro x bx hx y by_ hy hxy
+            rcases List.mem_cons.mp hx with h1 | h1 <;> rcases List.mem_cons.mp hy with h2 | h2
+            · cases h1; cases h2; rfl
+            · cases h1
+              exact absurd (hxy ▸ List.mem_map.mpr ⟨(y, by_), h2, rfl⟩) hNotIn
+            · cases h2
+              exact absurd (hxy.symm ▸ List.mem_map.mpr ⟨(x, bx), h1, rfl⟩) hNotIn
+            · exact hFunc x bx h1 y by_ h2 hxy
+          have hE' : EdgesCovered ((h, b) :: closure)
+              (queue ++ b.refs.map fun r => (r.1.hash, some (r.1, r.2))) := by
+            intro x bx hxb rPath rNar hRef
+            rcases List.mem_cons.mp hxb with hEq | hOld
+            · cases hEq
+              exact .inr (List.mem_append_right _ (List.mem_map.mpr ⟨(rPath, rNar), hRef, rfl⟩))
+            · rcases hE x bx hOld rPath rNar hRef with ⟨rb, hrb, hP, hNar⟩ | hQ
+              · exact .inl ⟨rb, List.mem_cons_of_mem _ hrb, hP, hNar⟩
+              · rcases List.mem_cons.mp hQ with hHead | hTail
+                · cases hHead
+                  have hB := hPin rPath rNar rfl
+                  exact .inl ⟨b, List.mem_cons_self, hB.1, hB.2⟩
+                · exact .inr (List.mem_append_left _ hTail)
+          have ⟨u, r, e, sub, qCov⟩ := canonicalizeLoop_inv fuel ((h, b) :: closure)
+            (queue ++ b.refs.map fun r => (r.1.hash, some (r.1, r.2))) out hU' hR' hE' hFunc' hRec
+          refine ⟨u, r, e, fun p hp => sub p (List.mem_cons_of_mem _ hp), fun item hItem => ?_⟩
+          rcases List.mem_cons.mp hItem with rfl | hTl
+          · exact ⟨b, sub (h, b) List.mem_cons_self, hPin⟩
+          · exact qCov item (List.mem_append_left _ hTl)
+        cases pinned? with
+        | none =>
+          exact stepOk (fun _ _ hN => by cases hN) hOk
+        | some exp =>
+          obtain ⟨expPath, expNar⟩ := exp
+          dsimp only at hOk
+          split at hOk
+          · rename_i hEq
+            simp only [Bool.and_eq_true, beq_iff_eq] at hEq
+            exact stepOk (fun ep en hSome => by cases hSome; exact hEq) hOk
+          · cases hOk
+
+private theorem canonicalizeClosureWithVariants_ok_inv {cfg : Cache.Config} {env : RouterEnv}
+    {snap : Snapshot} {ts : Option Timestamp} {allVariants : List Variant}
+    {bindings : List NixBinding} {sel : Selector} {fuel : Nat} {roots : List Bytes}
+    {closure : CanonicalClosure}
+    (ok : canonicalizeClosureWithVariants cfg env snap ts allVariants bindings sel fuel roots = .ok closure) :
+    freshnessPolicyAllowed env.minFreshness sel.freshness = true ∧
+      checkFreshness env.sigScheme env.snapshotKeys env.tsKeys env.storeId env.domain
+        sel.freshness sel.localFloorSeq env.now snap ts = true ∧
+      canonicalizeLoop (selectBindingWithVariants cfg env snap ts allVariants bindings sel) fuel []
+        (roots.map fun r => (r, none)) = .ok closure := by
+  unfold canonicalizeClosureWithVariants at ok
+  split at ok; · cases ok
+  rename_i hPol
+  split at ok; · cases ok
+  rename_i hFresh
+  simp only [Bool.not_eq_true', Bool.not_eq_false] at hPol hFresh
+  exact ⟨hPol, hFresh, ok⟩
+
+/-- **Unique Realization per Store Path:** In any canonicalized closure, every
+reachable store-path hash maps to at most one `NixBinding` / `(StorePath, narHash)`. -/
+theorem canonicalize_unique_narHash {cfg : Cache.Config} {env : RouterEnv} {snap : Snapshot}
+    {ts : Option Timestamp} {bindings : List NixBinding} {sel : Selector}
+    {fuel : Nat} {roots : List Bytes} {closure : CanonicalClosure}
+    (ok : canonicalizeClosure cfg env snap ts bindings sel fuel roots = .ok closure)
+    {h : Bytes} {b₁ b₂ : NixBinding}
+    (m₁ : (h, b₁) ∈ closure) (m₂ : (h, b₂) ∈ closure) :
+    b₁ = b₂ ∧ b₁.narHash = b₂.narHash := by
+  have hLoop := (canonicalizeClosureWithVariants_ok_inv ok).2.2
+  have hU : UniquePaths closure :=
+    (canonicalizeLoop_inv fuel [] (roots.map fun r => (r, none)) closure
+      List.nodup_nil (fun _ _ h => by cases h) (fun _ _ h => by cases h) (fun _ _ h => by cases h) hLoop).1
+  have hEq : b₁ = b₂ := by
+    clear ok hLoop
+    revert m₁ m₂ hU
+    induction closure with
+    | nil => intro m₁ _ _; cases m₁
+    | cons p rest ih =>
+      intro m₁ m₂ hU
+      simp only [UniquePaths, List.map_cons, List.nodup_cons] at hU
+      rcases List.mem_cons.mp m₁ with h1 | h1 <;> rcases List.mem_cons.mp m₂ with h2 | h2
+      · rw [← h1] at h2; cases h2; rfl
+      · subst h1
+        exact absurd (List.mem_map.mpr ⟨(h, b₂), h2, rfl⟩) hU.1
+      · subst h2
+        exact absurd (List.mem_map.mpr ⟨(h, b₁), h1, rfl⟩) hU.1
+      · exact ih h1 h2 hU.2
+  exact ⟨hEq, congrArg NixBinding.narHash hEq⟩
+
+/-- **Closure Provenance Admission & Validity (With Explicit Unfiltered Variants):** -/
+theorem canonicalizeWithVariants_all_admitted {cfg : Cache.Config} {env : RouterEnv}
+    {snap : Snapshot} {ts : Option Timestamp} {allVariants : List Variant}
+    {bindings : List NixBinding} {sel : Selector}
+    {fuel : Nat} {roots : List Bytes} {closure : CanonicalClosure}
+    (ok : canonicalizeClosureWithVariants cfg env snap ts allVariants bindings sel fuel roots = .ok closure)
+    {h : Bytes} {b : NixBinding} (mem : (h, b) ∈ closure) :
+    BindingValid cfg b = true ∧
+      b.storePath.hash = h ∧
+      isRecalled snap.recalls b.variant = false ∧
+      ∃ tier ∈ sel.tiers, Variant.satisfiesTier sel.requiredLocal tier b.variant = true := by
+  have hLoop := (canonicalizeClosureWithVariants_ok_inv ok).2.2
+  have ⟨_, hR, _, _, _⟩ := canonicalizeLoop_inv fuel [] (roots.map fun r => (r, none)) closure
+    List.nodup_nil (fun _ _ h => by cases h) (fun _ _ h => by cases h) (fun _ _ h => by cases h) hLoop
+  obtain ⟨pinned?, hSel⟩ := hR h b mem
+  obtain ⟨_, hVal, hHash, _, hNotRec, hTier⟩ := selectBindingWithVariants_spec hSel
+  exact ⟨hVal, hHash, hNotRec, hTier⟩
+
+/-- **Closure Provenance Admission & Validity:** Every binding in a
+canonicalized closure is `BindingValid cfg`, was admitted under `sel`, and is
+NOT recalled in `snap.recalls`. -/
+theorem canonicalize_all_admitted {cfg : Cache.Config} {env : RouterEnv} {snap : Snapshot}
+    {ts : Option Timestamp} {bindings : List NixBinding} {sel : Selector}
+    {fuel : Nat} {roots : List Bytes} {closure : CanonicalClosure}
+    (ok : canonicalizeClosure cfg env snap ts bindings sel fuel roots = .ok closure)
+    {h : Bytes} {b : NixBinding} (mem : (h, b) ∈ closure) :
+    BindingValid cfg b = true ∧
+      b.storePath.hash = h ∧
+      isRecalled snap.recalls b.variant = false ∧
+      ∃ tier ∈ sel.tiers, Variant.satisfiesTier sel.requiredLocal tier b.variant = true :=
+  canonicalizeWithVariants_all_admitted ok mem
+
+/-- **Content-Pinned Transitive Closure (With Explicit Unfiltered Variants):** -/
+theorem canonicalizeWithVariants_content_pinned {cfg : Cache.Config} {env : RouterEnv}
+    {snap : Snapshot} {ts : Option Timestamp} {allVariants : List Variant}
+    {bindings : List NixBinding} {sel : Selector}
+    {fuel : Nat} {roots : List Bytes} {closure : CanonicalClosure}
+    (ok : canonicalizeClosureWithVariants cfg env snap ts allVariants bindings sel fuel roots = .ok closure) :
+    (∀ r ∈ roots, ∃ b, (r, b) ∈ closure) ∧
+      (∀ h b, (h, b) ∈ closure → ∀ rPath rNar, (rPath, rNar) ∈ b.refs →
+        ∃ rb, (rPath.hash, rb) ∈ closure ∧ rb.storePath = rPath ∧ rb.narHash = rNar) := by
+  have hLoop := (canonicalizeClosureWithVariants_ok_inv ok).2.2
+  have ⟨_, _, hE, _, hQ⟩ := canonicalizeLoop_inv fuel [] (roots.map fun r => (r, none)) closure
+    List.nodup_nil (fun _ _ h => by cases h) (fun _ _ h => by cases h) (fun _ _ h => by cases h) hLoop
+  constructor
+  · intro r hr
+    obtain ⟨b, hb, _⟩ := hQ (r, none) (List.mem_map.mpr ⟨r, hr, rfl⟩)
+    exact ⟨b, hb⟩
+  · intro h b hb rPath rNar hRef
+    rcases hE h b hb rPath rNar hRef with hIn | hEmpty
+    · exact hIn
+    · cases hEmpty
+
+/-- **Content-Pinned Transitive Closure (Full `StorePath` + `narHash`):**
+Every root AND every content-pinned transitive reference `(rPath, rNar)` of
+every binding in a canonicalized closure is present in the closure with exact
+`storePath = rPath` AND `narHash = rNar`. -/
+theorem canonicalize_content_pinned {cfg : Cache.Config} {env : RouterEnv} {snap : Snapshot}
+    {ts : Option Timestamp} {bindings : List NixBinding} {sel : Selector}
+    {fuel : Nat} {roots : List Bytes} {closure : CanonicalClosure}
+    (ok : canonicalizeClosure cfg env snap ts bindings sel fuel roots = .ok closure) :
+    (∀ r ∈ roots, ∃ b, (r, b) ∈ closure) ∧
+      (∀ h b, (h, b) ∈ closure → ∀ rPath rNar, (rPath, rNar) ∈ b.refs →
+        ∃ rb, (rPath.hash, rb) ∈ closure ∧ rb.storePath = rPath ∧ rb.narHash = rNar) :=
+  canonicalizeWithVariants_content_pinned ok
+
+/-- **Multi-Hop Diamond Conflict Rejection (Hash-Name OR NAR-Hash Conflict):**
+If two paths inside any candidate closure pin the same store-path hash to
+conflicting `StorePath`s OR conflicting `narHash`es, `canonicalizeClosure`
+ALWAYS fails closed! -/
+theorem canonicalize_rejects_diamond_conflict {cfg : Cache.Config} {env : RouterEnv}
+    {snap : Snapshot} {ts : Option Timestamp} {bindings : List NixBinding}
+    {sel : Selector} {fuel : Nat} {roots : List Bytes}
+    {h₁ h₂ : Bytes} {b₁ b₂ : NixBinding} {p₁ p₂ : StorePath} {nar₁ nar₂ : Digest}
+    (sameHash : p₁.hash = p₂.hash)
+    (diff : p₁ ≠ p₂ ∨ nar₁ ≠ nar₂)
+    (edge₁ : (p₁, nar₁) ∈ b₁.refs) (edge₂ : (p₂, nar₂) ∈ b₂.refs)
+    (closure : CanonicalClosure)
+    (ok : canonicalizeClosure cfg env snap ts bindings sel fuel roots = .ok closure)
+    (in₁ : (h₁, b₁) ∈ closure) (in₂ : (h₂, b₂) ∈ closure) : False := by
+  have hPin := (canonicalize_content_pinned ok).2
+  obtain ⟨rc₁, hrc₁, hP₁, hNar₁⟩ := hPin h₁ b₁ in₁ p₁ nar₁ edge₁
+  obtain ⟨rc₂, hrc₂, hP₂, hNar₂⟩ := hPin h₂ b₂ in₂ p₂ nar₂ edge₂
+  rw [← sameHash] at hrc₂
+  have hSame := (canonicalize_unique_narHash ok hrc₁ hrc₂).1
+  subst hSame
+  rcases diff with hDiffP | hDiffN
+  · exact hDiffP (hP₁.symm.trans hP₂)
+  · exact hDiffN (hNar₁.symm.trans hNar₂)
+
+/-- **Multi-Hop Unadmitted-Pin Rejection:** If any binding in a canonicalized
+closure pins `(rPath, rNar)` for which NO admitted valid binding with
+`storePath = rPath ∧ narHash = rNar` exists under `sel`, `canonicalizeClosure`
+ALWAYS fails closed. -/
+theorem canonicalize_rejects_unadmitted_pin {cfg : Cache.Config} {env : RouterEnv}
+    {snap : Snapshot} {ts : Option Timestamp} {bindings : List NixBinding}
+    {sel : Selector} {fuel : Nat} {roots : List Bytes}
+    {h : Bytes} {b : NixBinding} {rPath : StorePath} {rNar : Digest}
+    (edge : (rPath, rNar) ∈ b.refs)
+    (noAdmitted : ∀ rb ∈ bindings, BindingValid cfg rb = true → rb.storePath = rPath →
+      rb.narHash = rNar → isRecalled snap.recalls rb.variant = false →
+      ∀ tier ∈ sel.tiers, Variant.satisfiesTier sel.requiredLocal tier rb.variant = false)
+    (closure : CanonicalClosure)
+    (ok : canonicalizeClosure cfg env snap ts bindings sel fuel roots = .ok closure)
+    (inClosure : (h, b) ∈ closure) : False := by
+  have hLoop := (canonicalizeClosureWithVariants_ok_inv ok).2.2
+  have ⟨_, hR, _, _, _⟩ := canonicalizeLoop_inv fuel [] (roots.map fun r => (r, none)) closure
+    List.nodup_nil (fun _ _ h => by cases h) (fun _ _ h => by cases h) (fun _ _ h => by cases h) hLoop
+  obtain ⟨rb, hrb, hP, hNar⟩ := (canonicalize_content_pinned ok).2 h b inClosure rPath rNar edge
+  obtain ⟨pinned?, hSel⟩ := hR rPath.hash rb hrb
+  obtain ⟨hMem, hVal, _, _, hNotRec, tier, hTier, hMatch⟩ := selectBindingWithVariants_spec hSel
+  have hFalse := noAdmitted rb hMem hVal hP hNar hNotRec tier hTier
+  rw [hFalse] at hMatch; cases hMatch
+
+/-- **No `roots = []` Freshness Bypass in `canonicalizeClosure`:** Even when
+`roots = []`, an invalid or stale snapshot/timestamp or disallowed freshness
+policy ALWAYS fails closed with `.error .unauthorized`! -/
+theorem canonicalize_checks_freshness_empty_roots {cfg : Cache.Config} {env : RouterEnv}
+    {snap : Snapshot} {ts : Option Timestamp} {bindings : List NixBinding}
+    {sel : Selector} {fuel : Nat}
+    (stale : freshnessPolicyAllowed env.minFreshness sel.freshness = false ∨
+      checkFreshness env.sigScheme env.snapshotKeys env.tsKeys env.storeId env.domain
+        sel.freshness sel.localFloorSeq env.now snap ts = false) :
+    canonicalizeClosure cfg env snap ts bindings sel fuel [] = .error .unauthorized := by
+  unfold canonicalizeClosure canonicalizeClosureWithVariants
+  rcases stale with hPol | hFresh
+  · simp [hPol]
+  · split; · rfl
+    simp [hFresh]
+
+/-- **No `roots = []` Freshness Bypass:** Even when `roots = []`, an invalid or
+stale snapshot/timestamp (`checkFreshness = false`) ALWAYS fails closed with
+`.error .unauthorized`! -/
+theorem authorizedCanonicalizeClosure_checks_freshness {hash : Hash} {cfg : Cache.Config}
+    {env : RouterEnv} {token : Authz.Token} {possession : Authz.Signature}
+    {manifest : Multimap.Manifest} {l1 : Multimap.Multimap} {budget : Wal.Budget}
+    {pulledByWriter : List (Bytes × List Wal.ListedWalObject)}
+    {snap : Snapshot} {ts : Option Timestamp}
+    {policies : List QuorumPolicy} {localLabels : Multimap.Record → List (Bytes × Bytes)}
+    {endorsements : List Endorsement}
+    {closureOf : Multimap.Record → Option Digest}
+    {decodeNix : Multimap.Record → Variant → Option NixBinding}
+    {sel : Selector} {fuel : Nat} {roots : List Bytes} {reloadedAfterGap : Bool}
+    (stale : checkFreshness env.sigScheme env.snapshotKeys env.tsKeys env.storeId env.domain
+      sel.freshness sel.localFloorSeq env.now snap ts = false) :
+    authorizedCanonicalizeClosure hash cfg env token possession manifest l1 budget
+      pulledByWriter snap ts policies localLabels endorsements closureOf decodeNix sel fuel roots
+      reloadedAfterGap = .error .unauthorized := by
+  unfold authorizedCanonicalizeClosure
+  split; · rfl
+  split; · rfl
+  split; · rfl
+  split; · rfl
+  simp [stale]
+
+/-- **End-to-End Authorized Nix Closure Soundness:**
+Any closure returned by `authorizedCanonicalizeClosure` satisfies full token
+wire well-formedness, `some ["catalog", "nix"]` authorization,
+`Caveat.provenance` admission, freshness policy AND direct store-bound
+`checkFreshness` (even for `roots = []`), canonical `Manifest` ↔ `Snapshot` ↔
+`Multimap.multimapRoot l1` binding (including `storeId`), unique realizations,
+full `StorePath` + `narHash` content pinning, and non-recalled admission for
+every entry! -/
+theorem authorizedCanonicalizeClosure_sound {hash : Hash} {cfg : Cache.Config} {env : RouterEnv}
+    {token : Authz.Token} {possession : Authz.Signature}
+    {manifest : Multimap.Manifest}
+    {l1 : Multimap.Multimap}
+    {budget : Wal.Budget}
+    {pulledByWriter : List (Bytes × List Wal.ListedWalObject)}
+    {snap : Snapshot} {ts : Option Timestamp}
+    {policies : List QuorumPolicy} {localLabels : Multimap.Record → List (Bytes × Bytes)}
+    {endorsements : List Endorsement}
+    {closureOf : Multimap.Record → Option Digest}
+    {decodeNix : Multimap.Record → Variant → Option NixBinding}
+    {sel : Selector} {fuel : Nat} {roots : List Bytes} {closure : CanonicalClosure}
+    {reloadedAfterGap : Bool}
+    (ok : authorizedCanonicalizeClosure hash cfg env token possession manifest l1 budget
+      pulledByWriter snap ts policies localLabels endorsements closureOf decodeNix sel fuel roots
+      reloadedAfterGap = .ok closure) :
+    Format.Token.wellFormed token = true ∧
+      Format.Token.withinLimits token (Format.Token.encode token).length = true ∧
+      Authz.authorize env.authScheme env.issuers env.now env.epochs token
+        ⟨env.domain, some (catalogRefPath nixNamespace), .read⟩ possession = true ∧
+      selectorAdmittedByToken token sel = true ∧
+      freshnessPolicyAllowed env.minFreshness sel.freshness = true ∧
+      checkFreshness env.sigScheme env.snapshotKeys env.tsKeys env.storeId env.domain
+        sel.freshness sel.localFloorSeq env.now snap ts = true ∧
+      manifest.wellFormed = true ∧
+      manifest.storeId = env.storeId ∧
+      snap.storeId = env.storeId ∧
+      snap.manifestHash = Multimap.manifestHash manifest ∧
+      Multimap.multimapRoot l1 = manifest.treeRoot ∧
+      Multimap.isCanonical l1 = true ∧
+      Multimap.isValid l1 = true ∧
+      (∀ h b, (h, b) ∈ closure →
+        BindingValid cfg b = true ∧ isRecalled snap.recalls b.variant = false ∧
+          ∃ tier ∈ sel.tiers, Variant.satisfiesTier sel.requiredLocal tier b.variant = true) ∧
+      (∀ h b, (h, b) ∈ closure → ∀ rPath rNar, (rPath, rNar) ∈ b.refs →
+        ∃ rb, (rPath.hash, rb) ∈ closure ∧ rb.storePath = rPath ∧ rb.narHash = rNar) := by
+  unfold authorizedCanonicalizeClosure at ok
+  split at ok; · cases ok
+  rename_i hTokWf
+  split at ok; · cases ok
+  rename_i hAuth
+  split at ok; · cases ok
+  rename_i hAdm
+  split at ok; · cases ok
+  rename_i hPol
+  split at ok; · cases ok
+  rename_i hFresh
+  split at ok; · cases ok
+  rename_i hBind
+  cases hWal : collectValidatedWalEntries env.sigScheme env.authScheme env.issuers
+      budget env.storeId env.domain env.epochs manifest pulledByWriter reloadedAfterGap with
+  | none => rw [hWal] at ok; cases ok
+  | some l0Entries =>
+    rw [hWal] at ok
+    dsimp only at ok
+    simp only [Bool.not_eq_true', Bool.or_eq_true, bne_iff_ne, not_or,
+      Bool.not_eq_false, Decidable.not_not] at hTokWf hAuth hAdm hPol hFresh hBind
+    refine ⟨hTokWf.1, hTokWf.2, hAuth, hAdm, hPol, hFresh,
+      hBind.1.1.1.1.1.1.1.1.1.1.1, hBind.1.1.1.1.1.1.1.1.1.1.2,
+      hBind.1.1.1.1.1.1.1.1.2, hBind.1.1.1.2, hBind.1.1.2,
+      hBind.1.2, hBind.2, ?_, ?_⟩
+    · intro h b hb
+      have hA := canonicalizeWithVariants_all_admitted ok hb
+      exact ⟨hA.1, hA.2.2.1, hA.2.2.2⟩
+    · exact (canonicalizeWithVariants_content_pinned ok).2
+
+/-! ## Explicit Termination / Fuel Bound (Even Under Reference Cycles) -/
+
+/-- Sum of `b.refs.length` over bindings whose `storePath.hash` has not yet been
+added to `closure`. -/
+def remainingEdgeBudget (bindings : List NixBinding) (closure : CanonicalClosure) : Nat :=
+  (bindings.filter fun b => !(closure.map Prod.fst).contains b.storePath.hash).foldl
+    (fun acc b => acc + b.refs.length) 0
+
+private theorem foldl_add_shift (xs : List NixBinding) (init : Nat) :
+    xs.foldl (fun acc b => acc + b.refs.length) init =
+      init + xs.foldl (fun acc b => acc + b.refs.length) 0 := by
+  induction xs generalizing init with
+  | nil => simp
+  | cons x rest ih =>
+    simp only [List.foldl_cons]
+    rw [ih (init + x.refs.length), ih (0 + x.refs.length)]
+    omega
+
+private theorem remainingEdgeBudget_mono (xs : List NixBinding) (h : Bytes) (seen : List Bytes) :
+    (xs.filter fun y => !(h :: seen).contains y.storePath.hash).foldl
+        (fun acc y => acc + y.refs.length) 0 ≤
+      (xs.filter fun y => !seen.contains y.storePath.hash).foldl
+        (fun acc y => acc + y.refs.length) 0 := by
+  induction xs with
+  | nil => simp
+  | cons z zs ih =>
+    rw [List.filter_cons, List.filter_cons]
+    have hHead : (h :: seen).contains z.storePath.hash =
+        ((z.storePath.hash == h) || seen.contains z.storePath.hash) := by
+      cases hEq : (z.storePath.hash == h) <;> simp_all
+    rw [hHead]
+    cases hz1 : seen.contains z.storePath.hash <;>
+      cases hz2 : (z.storePath.hash == h) <;>
+      simp only [Bool.or_true, Bool.or_false,
+        Bool.not_true, Bool.not_false, Bool.false_eq_true, ite_true, ite_false,
+        List.foldl_cons, Nat.zero_add]
+    · rw [foldl_add_shift _ z.refs.length, foldl_add_shift _ z.refs.length]; omega
+    · rw [foldl_add_shift _ z.refs.length]; omega
+    · exact ih
+    · exact ih
+
+private theorem remainingEdgeBudget_add_le {bindings : List NixBinding}
+    {closure : CanonicalClosure} {h : Bytes} {b : NixBinding}
+    (hbMem : b ∈ bindings) (hbHash : b.storePath.hash = h)
+    (hNotIn : h ∉ closure.map Prod.fst) :
+    remainingEdgeBudget bindings ((h, b) :: closure) + b.refs.length ≤
+      remainingEdgeBudget bindings closure := by
+  unfold remainingEdgeBudget
+  have hNotC : (closure.map Prod.fst).contains h = false := by
+    cases hc : (closure.map Prod.fst).contains h with
+    | false => rfl
+    | true => exact absurd (List.contains_iff_mem.mp hc) hNotIn
+  have hStep : ∀ (xs : List NixBinding), b ∈ xs →
+      (xs.filter fun y => !(h :: closure.map Prod.fst).contains y.storePath.hash).foldl
+          (fun acc y => acc + y.refs.length) 0 + b.refs.length ≤
+        (xs.filter fun y => !(closure.map Prod.fst).contains y.storePath.hash).foldl
+          (fun acc y => acc + y.refs.length) 0 := by
+    intro xs
+    induction xs with
+    | nil => intro hm; cases hm
+    | cons x rest ih =>
+      intro hm
+      rw [List.filter_cons, List.filter_cons]
+      have hHead : (h :: closure.map Prod.fst).contains x.storePath.hash =
+          ((x.storePath.hash == h) || (closure.map Prod.fst).contains x.storePath.hash) := by
+        cases hEq : (x.storePath.hash == h) <;> simp_all
+      rw [hHead]
+      rcases List.mem_cons.mp hm with rfl | hbRest
+      · simp only [hbHash, beq_self_eq_true, Bool.true_or, Bool.not_true,
+          hNotC, Bool.not_false, Bool.false_eq_true, ite_true, ite_false,
+          List.foldl_cons, Nat.zero_add]
+        rw [foldl_add_shift _ b.refs.length]
+        have hM := remainingEdgeBudget_mono rest h (closure.map Prod.fst)
+        omega
+      · have ih' := ih hbRest
+        cases hx1 : (closure.map Prod.fst).contains x.storePath.hash <;>
+          cases hx2 : (x.storePath.hash == h) <;>
+          simp only [Bool.or_true, Bool.or_false,
+            Bool.not_true, Bool.not_false, Bool.false_eq_true, ite_true, ite_false,
+            List.foldl_cons, Nat.zero_add]
+        · rw [foldl_add_shift _ x.refs.length, foldl_add_shift _ x.refs.length]; omega
+        · rw [foldl_add_shift _ x.refs.length]; omega
+        · exact ih'
+        · exact ih'
+  simpa only [List.map_cons] using hStep bindings hbMem
+
+/-- **Explicit Termination & Fuel Bound:** For any finite candidate set `bindings`,
+whenever `fuel ≥ roots.length + totalEdges(bindings)`, `canonicalizeClosure`
+NEVER returns `.error .fuelExhausted` (even in the presence of reference cycles!). -/
+theorem canonicalizeLoop_terminates {bindings : List NixBinding}
+    {resolve : Bytes → Option (StorePath × Digest) → Option NixBinding}
+    (hResolveIn : ∀ h p b, resolve h p = some b → b ∈ bindings ∧ b.storePath.hash = h) :
+    ∀ (fuel : Nat) (closure : CanonicalClosure) (queue : List WorkItem),
+      queue.length + remainingEdgeBudget bindings closure ≤ fuel →
+      canonicalizeLoop resolve fuel closure queue ≠ .error .fuelExhausted
+  | _, _, [], _ => by simp [canonicalizeLoop]
+  | 0, _, _ :: _, hFuel => by simp at hFuel
+  | fuel + 1, closure, (h, pinned?) :: queue, hFuel => by
+    unfold canonicalizeLoop
+    cases hLook : closureLookup closure h with
+    | some existing =>
+      cases pinned? with
+      | none =>
+        exact canonicalizeLoop_terminates hResolveIn fuel closure queue (by simp at hFuel; omega)
+      | some exp =>
+        dsimp only
+        split
+        · exact canonicalizeLoop_terminates hResolveIn fuel closure queue (by simp at hFuel; omega)
+        · simp
+    | none =>
+      have hNotIn : h ∉ closure.map Prod.fst := closureLookup_none_iff.mp hLook
+      cases hRes : resolve h pinned? with
+      | none =>
+        cases pinned? with
+        | none => simp
+        | some _ => dsimp only; cases resolve h none <;> simp
+      | some b =>
+        obtain ⟨hbMem, hbHash⟩ := hResolveIn h pinned? b hRes
+        have hDrop := remainingEdgeBudget_add_le hbMem hbHash hNotIn
+        have hNextFuel : (queue ++ b.refs.map fun r => (r.1.hash, some (r.1, r.2))).length +
+            remainingEdgeBudget bindings ((h, b) :: closure) ≤ fuel := by
+          simp only [List.length_append, List.length_map]
+          simp only [List.length_cons] at hFuel
+          omega
+        cases pinned? with
+        | none =>
+          exact canonicalizeLoop_terminates hResolveIn fuel ((h, b) :: closure)
+            (queue ++ b.refs.map fun r => (r.1.hash, some (r.1, r.2))) hNextFuel
+        | some exp =>
+          dsimp only
+          split
+          · exact canonicalizeLoop_terminates hResolveIn fuel ((h, b) :: closure)
+              (queue ++ b.refs.map fun r => (r.1.hash, some (r.1, r.2))) hNextFuel
+          · simp
+
+/-- Total edge count across all bindings in `bindings`. -/
+def totalEdges (bindings : List NixBinding) : Nat :=
+  bindings.foldl (fun acc b => acc + b.refs.length) 0
+
+/-- **Closure Canonicalization Terminates Within Explicit Fuel Bound:**
+`fuel ≥ roots.length + totalEdges bindings` guarantees `canonicalizeClosure`
+never exhausts fuel (even on arbitrary reference graphs with cycles). -/
+theorem canonicalize_terminates {cfg : Cache.Config} {env : RouterEnv} {snap : Snapshot}
+    {ts : Option Timestamp} {bindings : List NixBinding} {sel : Selector}
+    {roots : List Bytes} {fuel : Nat}
+    (enough : roots.length + totalEdges bindings ≤ fuel) :
+    canonicalizeClosure cfg env snap ts bindings sel fuel roots ≠ .error .fuelExhausted := by
+  unfold canonicalizeClosure canonicalizeClosureWithVariants
+  split; · simp
+  split; · simp
+  apply canonicalizeLoop_terminates (bindings := bindings)
+  · intro h p b hSel
+    obtain ⟨hm, _, hh, _⟩ := selectBindingWithVariants_spec hSel
+    exact ⟨hm, hh⟩
+  · have hRem : remainingEdgeBudget bindings [] = totalEdges bindings := by
+      unfold remainingEdgeBudget totalEdges
+      congr 1
+      clear enough
+      induction bindings with
+      | nil => rfl
+      | cons _ _ ih => rw [List.filter_cons]; exact congrArg (List.cons _) ih
+    rw [List.length_map, hRem]
+    exact enough
+
+/-! ## Real `Terrane.Nix.Cache` Projection & Non-Vacuous Virtual `/nix/store` Equivalence -/
+
+/-- Projects a canonicalized closure into a genuine `Terrane.Nix.Cache` `Node`
+tree (`narinfo/<hash>` + `store/<base>`) by folding `Cache.written` over the
+closure. Verifies BOTH domain-separated `narContentId nar == b.narHash`
+(closing cross-object BLAKE3 collision and BLAKE3 vs SHA-256 mismatch between
+`b.narHash` and `b.narinfo`) AND `Cache.admit`!
+Returns `none` if any NAR payload is missing, mismatches `b.narHash`, or fails
+`Cache.admit`. -/
+def buildCacheTree (cfg : Cache.Config) (c : Cache.Content)
+    (narPayload : Digest → Option Bytes) : CanonicalClosure → Option Node
+  | [] => some (.dir [])
+  | (h, b) :: rest =>
+    match buildCacheTree cfg c narPayload rest with
+    | none => none
+    | some tree =>
+      match narPayload b.narHash with
+      | none => none
+      | some nar =>
+        if narContentId nar == b.narHash then
+          match Cache.admit cfg b.narinfo nar with
+          | .error _ => none
+          | .ok (_, facts, lit) =>
+            if facts.path.hash == h then
+              some (Cache.written c tree facts b.narinfo lit)
+            else none
+        else none
+
+private def looseConfig (cfg : Cache.Config) : Cache.Config :=
+  { cfg with allowDangling := true }
+
+private theorem admit_loose (cfg : Cache.Config) (text nar : Bytes) :
+    Cache.admit (looseConfig cfg) text nar = Cache.admit cfg text nar := rfl
+
+private theorem record_loose (cfg : Cache.Config) (c : Cache.Content) (tree : Node) (hash : Bytes) :
+    Cache.record (looseConfig cfg) c tree hash = Cache.record cfg c tree hash := rfl
+
+private theorem lookup_append (tree : Node) (p₁ p₂ : Path) :
+    Tree.lookup tree (p₁ ++ p₂) = (Tree.lookup tree p₁).bind fun n => Tree.lookup n p₂ := by
+  induction p₁ generalizing tree with
+  | nil => simp [Tree.lookup]
+  | cons name rest ih =>
+    simp only [List.cons_append, Tree.lookup]
+    cases Tree.child tree name with
+    | none => rfl
+    | some next => exact ih next
+
+private theorem written_store_node {cfg : Cache.Config} {c : Cache.Content} {tree : Node}
+    (wf : Cache.WellFormed cfg c tree) (facts : Narinfo.Facts) (text : Bytes) (lit : Nar.Lit)
+    (base : Bytes) :
+    Tree.lookup (Cache.written c tree facts text lit) [Cache.storeName, base] =
+      if base = facts.path.base then some (Nar.store c.write lit)
+      else Tree.lookup tree [Cache.storeName, base] := by
+  obtain ⟨root, rfl⟩ := wf.root
+  simp only [Cache.lookup_dirAt]
+  change Tree.find base (Cache.storeEntries (Cache.written c (.dir root) facts text lit)) =
+    if base = facts.path.base then some (Nar.store c.write lit)
+    else Tree.find base (Cache.storeEntries (.dir root))
+  by_cases hEq : base = facts.path.base <;>
+    simp [Cache.written, Cache.storeEntries_rebuild, Tree.find_insert, hEq]
+
+private theorem buildCacheTree_loose_wf {cfg : Cache.Config} {c : Cache.Content}
+    {narPayload : Digest → Option Bytes} :
+    ∀ (closure : CanonicalClosure) (tree : Node),
+      UniquePaths closure →
+      buildCacheTree cfg c narPayload closure = some tree →
+      Cache.WellFormed (looseConfig cfg) c tree ∧
+        (∀ h, Cache.holds tree h = true ↔ ∃ b, (h, b) ∈ closure) ∧
+        (∀ h b, (h, b) ∈ closure →
+          ∃ info facts lit nar,
+            narPayload b.narHash = some nar ∧
+            narContentId nar = b.narHash ∧
+            Narinfo.read cfg.storeDir b.narinfo = .ok (info, facts) ∧
+            Nar.parse nar = some lit ∧
+            Nar.serialize c.read (Nar.store c.write lit) = some nar ∧
+            Tree.lookup tree [Cache.storeName, facts.path.base] = some (Nar.store c.write lit) ∧
+            Cache.record cfg c tree h = some (info, facts) ∧
+            Cache.entry cfg c tree h = some ⟨Narinfo.serve info, nar⟩ ∧
+            Cache.archive c tree facts.path.base = some nar ∧
+            Base32.encode (Sha256.hash nar) = facts.narHash ∧
+            nar.length = facts.narSize)
+  | [], tree, _, hBuild => by
+    simp only [buildCacheTree, Option.some.injEq] at hBuild
+    subst hBuild
+    refine ⟨Cache.empty_wellFormed (looseConfig cfg) c, ?_, fun _ _ h => by cases h⟩
+    intro h
+    simp [Cache.holds, Cache.infoEntries, Cache.dirAt, Tree.child, Tree.find]
+  | (h, b) :: rest, tree, hU, hBuild => by
+    simp only [UniquePaths, List.map_cons, List.nodup_cons] at hU
+    unfold buildCacheTree at hBuild
+    cases hPrev : buildCacheTree cfg c narPayload rest with
+    | none => simp [hPrev] at hBuild
+    | some prev =>
+      simp only [hPrev] at hBuild
+      cases hNar : narPayload b.narHash with
+      | none => simp [hNar] at hBuild
+      | some nar =>
+        simp only [hNar] at hBuild
+        split at hBuild
+        · rename_i hB3
+          simp only [beq_iff_eq] at hB3
+          cases hAdm : Cache.admit cfg b.narinfo nar with
+          | error _ => simp [hAdm] at hBuild
+          | ok triple =>
+            obtain ⟨info, facts, lit⟩ := triple
+            simp only [hAdm] at hBuild
+            split at hBuild
+            · rename_i hHashEq
+              simp only [beq_iff_eq] at hHashEq
+              simp only [Option.some.injEq] at hBuild
+              subst hBuild
+              have ⟨wfPrev, hHoldsPrev, hEntriesPrev⟩ :=
+                buildCacheTree_loose_wf rest prev hU.2 hPrev
+              have hAdmLoose : Cache.admit (looseConfig cfg) b.narinfo nar = .ok (info, facts, lit) := by
+                simpa [admit_loose] using hAdm
+              have hFresh : Cache.holds prev facts.path.hash = false := by
+                cases hH : Cache.holds prev facts.path.hash with
+                | false => rfl
+                | true =>
+                  obtain ⟨b', hb'⟩ := (hHoldsPrev facts.path.hash).mp hH
+                  rw [hHashEq] at hb'
+                  exact absurd (List.mem_map.mpr ⟨(h, b'), hb', rfl⟩) hU.1
+              have hMissingNone : Cache.missing (looseConfig cfg) (Cache.holds prev) facts = none := by
+                simp [Cache.missing, looseConfig]
+              have wfNow : Cache.WellFormed (looseConfig cfg) c (Cache.written c prev facts b.narinfo lit) :=
+                Cache.written_wellFormed wfPrev hAdmLoose hFresh hMissingNone
+              have hAdmParts := Cache.admit_ok hAdmLoose
+              refine ⟨wfNow, ?_, ?_⟩
+              · intro x
+                rw [Cache.written_holds wfPrev, Bool.or_eq_true, decide_eq_true_eq, hHoldsPrev x, hHashEq]
+                constructor
+                · rintro (rfl | ⟨bx, hbx⟩)
+                  · exact ⟨b, List.mem_cons_self⟩
+                  · exact ⟨bx, List.mem_cons_of_mem _ hbx⟩
+                · rintro ⟨bx, hbx⟩
+                  rcases List.mem_cons.mp hbx with hEq | hOld
+                  · cases hEq; exact .inl rfl
+                  · exact .inr ⟨bx, hOld⟩
+              · intro x bx hxb
+                rcases List.mem_cons.mp hxb with hEq | hOld
+                · cases hEq
+                  have hRec := Cache.written_record (lit := lit) wfPrev hAdmParts.1 h
+                  have hEnt := Cache.written_entry wfPrev hAdmLoose h
+                  have hArc := Cache.written_archive (facts := facts) (text := b.narinfo) wfPrev hAdmParts.2.1 facts.path.base
+                  have hNode := written_store_node wfPrev facts b.narinfo lit facts.path.base
+                  simp only [hHashEq, ↓reduceIte] at hRec hEnt
+                  simp only [↓reduceIte] at hArc hNode
+                  refine ⟨info, facts, lit, nar, hNar, hB3, hAdmParts.1, hAdmParts.2.1,
+                    Nar.serialize_store c.round hAdmParts.2.1, hNode, ?_, ?_, hArc,
+                    hAdmParts.2.2.1, hAdmParts.2.2.2⟩
+                  · simpa [record_loose] using hRec
+                  · simpa [Cache.entry, record_loose] using hEnt
+                · have hNe : x ≠ h := fun hSame =>
+                    hU.1 (hSame ▸ List.mem_map.mpr ⟨(x, bx), hOld, rfl⟩)
+                  obtain ⟨info', facts', lit', nar', hNar', hB3', hRead', hParse', hSer', hNode',
+                    hRec', hEnt', hArc', hSha', hLen'⟩ := hEntriesPrev x bx hOld
+                  have hRecNew := Cache.written_record (lit := lit) wfPrev hAdmParts.1 x
+                  have hEntNew := Cache.written_entry wfPrev hAdmLoose x
+                  have hBaseNe : facts'.path.base ≠ facts.path.base := by
+                    exact Cache.base_differs wfPrev (by simpa [record_loose] using hRec')
+                      (Narinfo.read_valid hAdmParts.1).2 rfl (by rw [hHashEq]; exact hNe)
+                  have hArcNew := Cache.written_archive (facts := facts) (text := b.narinfo) wfPrev hAdmParts.2.1 facts'.path.base
+                  have hNodeNew := written_store_node wfPrev facts b.narinfo lit facts'.path.base
+                  simp only [hHashEq, hNe, ↓reduceIte] at hRecNew hEntNew
+                  simp only [hBaseNe, ↓reduceIte] at hArcNew hNodeNew
+                  refine ⟨info', facts', lit', nar', hNar', hB3', hRead', hParse', hSer',
+                    by rw [hNodeNew]; exact hNode', ?_, ?_,
+                    by rw [hArcNew]; exact hArc', hSha', hLen'⟩
+                  · simpa [record_loose, hRec'] using hRecNew
+                  · rw [← hEnt']; simpa [Cache.entry, record_loose] using hEntNew
+            · cases hBuild
+        · cases hBuild
+
+/-- **Genuine `Terrane.Nix.Cache.WellFormed` Projection (Including Strict Closed
+Reference Checking `cfg.allowDangling = false`!):**
+Projecting a canonicalized closure via `buildCacheTree` yields a `Node` tree
+satisfying `Terrane.Nix.Cache.WellFormed cfg c tree` — discharging `wf.closed`
+directly from `canonicalize_content_pinned` and `BindingValid`! -/
+theorem buildCacheTree_wellFormed {cfg : Cache.Config} {c : Cache.Content}
+    {env : RouterEnv} {snap : Snapshot} {ts : Option Timestamp}
+    {bindings : List NixBinding} {sel : Selector} {fuel : Nat} {roots : List Bytes}
+    {closure : CanonicalClosure} {narPayload : Digest → Option Bytes} {tree : Node}
+    (ok : canonicalizeClosure cfg env snap ts bindings sel fuel roots = .ok closure)
+    (built : buildCacheTree cfg c narPayload closure = some tree) :
+    Cache.WellFormed cfg c tree ∧
+      (∀ h, Cache.holds tree h = true ↔ ∃ b, (h, b) ∈ closure) := by
+  have okLoop : canonicalizeLoop
+      (selectBindingWithVariants cfg env snap ts (bindings.map NixBinding.variant) bindings sel)
+      fuel [] (roots.map fun r => (r, none)) = .ok closure := by
+    unfold canonicalizeClosure canonicalizeClosureWithVariants at ok
+    split at ok; · cases ok
+    split at ok; · cases ok
+    exact ok
+  have ⟨hU, _, _, _, _⟩ := canonicalizeLoop_inv fuel [] (roots.map fun r => (r, none)) closure
+    List.nodup_nil (fun _ _ h => by cases h) (fun _ _ h => by cases h) (fun _ _ h => by cases h) okLoop
+  have ⟨wfLoose, hHolds, hEntries⟩ := buildCacheTree_loose_wf closure tree hU built
+  refine ⟨⟨wfLoose.root, wfLoose.canonical, wfLoose.bound, ?_, wfLoose.listed⟩, hHolds⟩
+  intro _strict h info facts hRec ref hRefMem
+  have hPresent : Cache.holds tree h = true := Cache.record_holds (cfg := looseConfig cfg) hRec
+  obtain ⟨b, hbMem⟩ := (hHolds h).mp hPresent
+  have hVal := (canonicalize_all_admitted ok hbMem).1
+  obtain ⟨info', facts', _, _, _, _, hReadB, _, _, _, hRec', _⟩ := hEntries h b hbMem
+  rw [hRec] at hRec'
+  cases hRec'
+  unfold BindingValid at hVal
+  rw [hReadB] at hVal
+  simp only [Bool.and_eq_true, List.all_eq_true, List.any_eq_true, beq_iff_eq] at hVal
+  obtain ⟨⟨rPath, rNar⟩, hRefInB, hEqPath⟩ := hVal.2.2 ref hRefMem
+  obtain ⟨rb, hrbMem, _, _⟩ := (canonicalize_content_pinned ok).2 h b hbMem rPath rNar hRefInB
+  rw [← hEqPath]
+  exact (hHolds rPath.hash).mpr ⟨rb, hrbMem⟩
+
+/-- **Non-Vacuous HTTP Binary Cache vs. Virtual `/nix/store` Tree Equivalence:**
+Given a canonicalized closure projected via `buildCacheTree` into a well-formed
+`Terrane.Nix.Cache` `tree`, and ANY host `(sealing, store)` faithful to the
+content store (`∀ ref, store (sealing ref) = c.read ref`):
+1. HTTP `GET <hash>.narinfo` (`Cache.getNarinfo`) equals `(Cache.entry cfg c tree hash).map (·.narinfo)`.
+2. For EVERY `(h, b) ∈ closure`, there exist `(info, facts, lit, nar)` such that:
+   * `Narinfo.read cfg.storeDir b.narinfo = .ok (info, facts)` with `facts.path = b.storePath`
+     (preserving `Sig:` and `References:` via `Narinfo.serve info`),
+   * HTTP `Cache.entry` serves `⟨Narinfo.serve info, nar⟩` and `Cache.archive` /
+     `Cache.getNar` serve `nar` (with `Nar.parse nar = some lit` and
+     `Nar.serialize c.read (Nar.store c.write lit) = some nar`),
+   * `Tree.lookup tree [Cache.storeName, b.storePath.base] = some (Nar.store c.write lit)`, AND
+   * For **EVERY subpath `sub : Path`**, the virtual `/nix/store` tree view
+     `Realize.treeSees sealing store tree ([Cache.storeName, b.storePath.base] ++ sub)`
+     is **byte-for-byte identical** (attributes, symlink targets, and file bytes)
+     to `Realize.treeSees sealing store (Nar.store c.write lit) sub`, reading file
+     bytes through the EXACT same `c.read` that `Nar.serialize` uses for HTTP!
+3. The mounted `store/` directory contains EXACTLY the store paths in `closure`. -/
+theorem http_virtual_store_equiv {cfg : Cache.Config} {c : Cache.Content}
+    {env : RouterEnv} {snap : Snapshot} {ts : Option Timestamp}
+    {bindings : List NixBinding} {sel : Selector} {fuel : Nat} {roots : List Bytes}
+    {closure : CanonicalClosure} {narPayload : Digest → Option Bytes} {tree : Node}
+    (ok : canonicalizeClosure cfg env snap ts bindings sel fuel roots = .ok closure)
+    (built : buildCacheTree cfg c narPayload closure = some tree)
+    (sealing : ContentRef → Digest) (store : Digest → Option Bytes)
+    (hFaithful : ∀ ref, store (sealing ref) = c.read ref) :
+    (∀ h, Cache.getNarinfo c tree h = (Cache.entry cfg c tree h).map (·.narinfo)) ∧
+    (∀ h b, (h, b) ∈ closure →
+      ∃ (info : Narinfo) (facts : Narinfo.Facts) (lit : Nar.Lit) (nar : Bytes),
+        narPayload b.narHash = some nar ∧
+        narContentId nar = b.narHash ∧
+        Narinfo.read cfg.storeDir b.narinfo = .ok (info, facts) ∧
+        facts.path = b.storePath ∧
+        Nar.parse nar = some lit ∧
+        Nar.serialize c.read (Nar.store c.write lit) = some nar ∧
+        Cache.entry cfg c tree h = some ⟨Narinfo.serve info, nar⟩ ∧
+        Cache.archive c tree b.storePath.base = some nar ∧
+        (Cache.getNar cfg c tree facts.narHash).isSome = true ∧
+        Tree.lookup tree [Cache.storeName, b.storePath.base] = some (Nar.store c.write lit) ∧
+        (∀ sub : Path,
+          Realize.treeSees sealing store tree ([Cache.storeName, b.storePath.base] ++ sub) =
+            Realize.treeSees sealing store (Nar.store c.write lit) sub) ∧
+        (∀ sub : Path, ∀ exec sz ref,
+          Tree.lookup (Nar.store c.write lit) sub = some (.file exec sz ref) →
+          (Realize.treeSees sealing store tree ([Cache.storeName, b.storePath.base] ++ sub)).bind
+            Realize.Seen.bytes = c.read ref)) ∧
+    (∀ base : Bytes,
+      (Realize.treeSees sealing store tree [Cache.storeName, base]).isSome = true ↔
+        ∃ h info facts, Cache.record cfg c tree h = some (info, facts) ∧ facts.path.base = base) := by
+  have okLoop : canonicalizeLoop
+      (selectBindingWithVariants cfg env snap ts (bindings.map NixBinding.variant) bindings sel)
+      fuel [] (roots.map fun r => (r, none)) = .ok closure := by
+    unfold canonicalizeClosure canonicalizeClosureWithVariants at ok
+    split at ok; · cases ok
+    split at ok; · cases ok
+    exact ok
+  have ⟨hU, _, _, _, _⟩ := canonicalizeLoop_inv fuel [] (roots.map fun r => (r, none)) closure
+    List.nodup_nil (fun _ _ h => by cases h) (fun _ _ h => by cases h) (fun _ _ h => by cases h) okLoop
+  have ⟨wf, _⟩ := buildCacheTree_wellFormed ok built
+  have ⟨_, _, hEntries⟩ := buildCacheTree_loose_wf closure tree hU built
+  refine ⟨fun h => Cache.getNarinfo_entry wf h, ?_, ?_⟩
+  · intro h b hb
+    have hVal := (canonicalize_all_admitted ok hb).1
+    obtain ⟨info, facts, lit, nar, hNar, hB3, hRead, hParse, hSer, hNode, hRec, hEnt, hArc, _, _⟩ :=
+      hEntries h b hb
+    have hPathEq : facts.path = b.storePath := by
+      unfold BindingValid at hVal
+      rw [hRead] at hVal
+      simp only [Bool.and_eq_true, beq_iff_eq] at hVal
+      exact hVal.2.1.1
+    have hNodeB : Tree.lookup tree [Cache.storeName, b.storePath.base] = some (Nar.store c.write lit) := by
+      rw [← hPathEq]; exact hNode
+    have hArcB : Cache.archive c tree b.storePath.base = some nar := by
+      rw [← hPathEq]; exact hArc
+    have hSub : ∀ sub : Path,
+        Realize.treeSees sealing store tree ([Cache.storeName, b.storePath.base] ++ sub) =
+          Realize.treeSees sealing store (Nar.store c.write lit) sub := by
+      intro sub
+      simp only [Realize.treeSees, lookup_append, hNodeB, Option.bind_some]
+    refine ⟨info, facts, lit, nar, hNar, hB3, hRead, hPathEq, hParse, hSer, hEnt, hArcB,
+      Cache.getNar_some wf hRec, hNodeB, hSub, ?_⟩
+    intro sub exec sz ref hFile
+    rw [hSub sub]
+    simp [Realize.treeSees, hFile, Format.Index.referenceOf, hFaithful]
+  · intro base
+    simp only [Realize.treeSees, Option.isSome_map, Cache.lookup_dirAt]
+    exact Cache.store_lists wf base
+
+/-- **Multi-Realization Pinned Coexistence:** If an older valid binding `bOld`
+(with `bOld.storePath` and `bOld.narHash`) is admitted by `sel` and NOT
+recalled, then even when a newer rebuild `bNew` (`bNew.narHash ≠ bOld.narHash`)
+coexists in `bindings` under the same store-path hash, resolving a pinned edge
+`(h, some (bOld.storePath, bOld.narHash))` still succeeds and selects a valid
+admitted binding with exact `(bOld.storePath, bOld.narHash)`! -/
+theorem canonicalize_pinned_coexistence {cfg : Cache.Config} {env : RouterEnv}
+    {snap : Snapshot} {ts : Option Timestamp} {bindings : List NixBinding}
+    {sel : Selector} {h : Bytes} {bOld : NixBinding}
+    (hMem : bOld ∈ bindings)
+    (hVal : BindingValid cfg bOld = true)
+    (hHash : bOld.storePath.hash = h)
+    (hPol : freshnessPolicyAllowed env.minFreshness sel.freshness = true)
+    (hFresh : checkFreshness env.sigScheme env.snapshotKeys env.tsKeys env.storeId env.domain
+      sel.freshness sel.localFloorSeq env.now snap ts = true)
+    (hNotRec : isRecalled snap.recalls bOld.variant = false)
+    (tier : Tier) (hTier : tier ∈ sel.tiers)
+    (hMatch : Variant.satisfiesTier sel.requiredLocal tier bOld.variant = true)
+    (hNoHigherBlocking : ∀ t ∈ sel.tiers, t ≠ tier →
+      t.allowFallbackOnMiss = true ∧
+      ∀ b ∈ bindings, b.variant.ns = nixNamespace → b.variant.key = h →
+        Variant.satisfiesTier sel.requiredLocal t b.variant = false) :
+    ∃ b, selectBinding cfg env snap ts bindings sel h (some (bOld.storePath, bOld.narHash)) = some b ∧
+      b.storePath = bOld.storePath ∧ b.narHash = bOld.narHash := by
+  let validAll := bindings.filter fun b =>
+    BindingValid cfg b && (b.storePath.hash == h)
+  let valid := validAll.filter fun b =>
+    (b.storePath == bOld.storePath) && (b.narHash == bOld.narHash)
+  let keyVars := (bindings.map NixBinding.variant).filter fun v =>
+    v.ns == nixNamespace && v.key == h
+  have hInValid : bOld ∈ valid := by
+    refine List.mem_filter.mpr ⟨List.mem_filter.mpr ⟨hMem, ?_⟩, by simp⟩
+    simp [hVal, hHash]
+  cases hSel : selectBinding cfg env snap ts bindings sel h (some (bOld.storePath, bOld.narHash)) with
+  | some b =>
+    have hP := (selectBinding_spec hSel).2.2.2.1 bOld.storePath bOld.narHash rfl
+    exact ⟨b, rfl, hP.1, hP.2⟩
+  | none =>
+    exfalso
+    unfold selectBinding selectBindingWithVariants at hSel
+    simp only [hPol, hFresh, Bool.not_true, Bool.false_eq_true, ↓reduceIte] at hSel
+    have hTierPick : pickBestNixBinding
+        ((valid.filter fun b => Variant.satisfiesTier sel.requiredLocal tier b.variant).filter
+          fun b => !isRecalled snap.recalls b.variant) ≠ none := by
+      have hCand : bOld ∈
+          (valid.filter fun b => Variant.satisfiesTier sel.requiredLocal tier b.variant).filter
+            fun b => !isRecalled snap.recalls b.variant :=
+        List.mem_filter.mpr ⟨List.mem_filter.mpr ⟨hInValid, hMatch⟩, by simp [hNotRec]⟩
+      cases hF : (valid.filter fun b => Variant.satisfiesTier sel.requiredLocal tier b.variant).filter
+          fun b => !isRecalled snap.recalls b.variant with
+      | nil => rw [hF] at hCand; cases hCand
+      | cons _ _ => simp [pickBestNixBinding]
+    have hNotNone : ∀ (ts : List Tier), (∀ t ∈ ts, t ∈ sel.tiers) → tier ∈ ts →
+        selectBindingFromTiers sel.requiredLocal snap.recalls keyVars validAll valid ts ≠ none := by
+      intro ts
+      induction ts with
+      | nil => intro _ hIn; cases hIn
+      | cons t rest ih =>
+        intro hSub hIn
+        unfold selectBindingFromTiers
+        dsimp only
+        cases hBest : pickBestNixBinding
+            ((valid.filter fun b => Variant.satisfiesTier sel.requiredLocal t b.variant).filter
+              fun b => !isRecalled snap.recalls b.variant) with
+        | some _ => simp
+        | none =>
+          rcases List.mem_cons.mp hIn with rfl | hInRest
+          · exact absurd hBest hTierPick
+          · by_cases hEq : t = tier
+            · subst hEq; exact absurd hBest hTierPick
+            · have ⟨hMiss, hNoMatch⟩ := hNoHigherBlocking t (hSub t List.mem_cons_self) hEq
+              have hRawEmpty : keyVars.filter (Variant.satisfiesTier sel.requiredLocal t) = [] := by
+                cases hR : keyVars.filter (Variant.satisfiesTier sel.requiredLocal t) with
+                | nil => rfl
+                | cons v _ =>
+                  have hvIn : v ∈ keyVars.filter (Variant.satisfiesTier sel.requiredLocal t) := by
+                    rw [hR]; exact List.mem_cons_self
+                  obtain ⟨hvKey, hvSat⟩ := List.mem_filter.mp hvIn
+                  obtain ⟨hvMap, hvNK⟩ := List.mem_filter.mp hvKey
+                  obtain ⟨b, hbMem, rfl⟩ := List.mem_map.mp hvMap
+                  simp only [Bool.and_eq_true, beq_iff_eq] at hvNK
+                  rw [hNoMatch b hbMem hvNK.1 hvNK.2] at hvSat
+                  cases hvSat
+              have hNoLive : (validAll.any fun b =>
+                  Variant.satisfiesTier sel.requiredLocal t b.variant &&
+                    !isRecalled snap.recalls b.variant) = false := by
+                apply List.any_eq_false.mpr
+                intro b hbInAll
+                obtain ⟨hbMem, hbFilt⟩ := List.mem_filter.mp hbInAll
+                simp only [BindingValid, Bool.and_eq_true, beq_iff_eq] at hbFilt
+                have hNs : b.variant.ns = nixNamespace := hbFilt.1.1.1.1.1.1.1.2
+                have hKey : b.variant.key = h := hbFilt.1.1.1.1.1.1.2.trans hbFilt.2
+                simp [hNoMatch b hbMem hNs hKey]
+              simp only [hRawEmpty, List.any_nil, hNoLive, Bool.false_eq_true,
+                ↓reduceIte, hMiss]
+              exact ih (fun x hx => hSub x (List.mem_cons_of_mem _ hx)) hInRest
+    exact hNotNone (sortTiersDesc sel.tiers) (fun t ht => mem_sortTiersDesc.mp ht)
+      (mem_sortTiersDesc.mpr hTier) hSel
+
+/-! ## Hotcache-Accelerated Authorized Nix Closure Canonicalization & Equivalence -/
+
+private def decodeNixRecord (env : RouterEnv) (policies : List QuorumPolicy)
+    (localLabels : Multimap.Record → List (Bytes × Bytes)) (endorsements : List Endorsement)
+    (closureOf : Multimap.Record → Option Digest)
+    (decodeNix : Multimap.Record → Variant → Option NixBinding)
+    (r : Multimap.Record) : Option NixBinding :=
+  let v := variantOfRecord env policies localLabels endorsements closureOf r
+  match decodeNix r v with
+  | some b => if b.variant == v then some b else none
+  | none => none
+
+private def canonicalizeLoopFallible
+    (resolve : Bytes → Option (StorePath × Digest) → Except ClosureError (Option NixBinding)) :
+    Nat → CanonicalClosure → List WorkItem → Except ClosureError CanonicalClosure
+  | _, closure, [] => .ok closure
+  | 0, _, _ :: _ => .error .fuelExhausted
+  | fuel + 1, closure, (h, pinned?) :: queue =>
+    match closureLookup closure h with
+    | some existing =>
+      match pinned? with
+      | none => canonicalizeLoopFallible resolve fuel closure queue
+      | some (expPath, expNar) =>
+        if (existing.storePath == expPath) && (existing.narHash == expNar) then
+          canonicalizeLoopFallible resolve fuel closure queue
+        else
+          .error (.conflict h existing.narHash expNar)
+    | none =>
+      match resolve h pinned? with
+      | .error err => .error err
+      | .ok (some b) =>
+        match pinned? with
+        | some (expPath, expNar) =>
+          if (b.storePath == expPath) && (b.narHash == expNar) then
+            let nextQueue := queue ++ b.refs.map fun r => (r.1.hash, some (r.1, r.2))
+            canonicalizeLoopFallible resolve fuel ((h, b) :: closure) nextQueue
+          else
+            .error (.pinMismatch h expNar b.narHash)
+        | none =>
+          let nextQueue := queue ++ b.refs.map fun r => (r.1.hash, some (r.1, r.2))
+          canonicalizeLoopFallible resolve fuel ((h, b) :: closure) nextQueue
+      | .ok none =>
+        match pinned? with
+        | none => .error (.missing h)
+        | some (_, expNar) =>
+          match resolve h none with
+          | .error err => .error err
+          | .ok (some actual) => .error (.pinMismatch h expNar actual.narHash)
+          | .ok none => .error (.missing h)
+
+/-- **Hotcache-Accelerated End-to-End Authorized Nix Closure Canonicalization:**
+Verifies token, `Authz.authorize`, `Caveat.provenance`, freshness,
+`Manifest` ↔ `Snapshot`, and `hotcacheDigest hc == manifest.hotcacheHash`
+(plus `hc.root`, `bloomBits`), then walks the closure lazily using
+`Multimap.hotcacheLookup` per `storeHash` overlaid ONLY with matching L0 WAL
+entries. Fails closed with `.error .unauthorized` on any forged Hotcache or
+missing/tampered shard! -/
+def hotcacheAuthorizedCanonicalizeClosure (hash : Hash) (cfg : Cache.Config) (env : RouterEnv)
+    (token : Authz.Token) (possession : Authz.Signature)
+    (manifest : Multimap.Manifest)
+    (hc : Multimap.Hotcache)
+    (fetchShard : Digest → Option (List Multimap.Record))
+    (budget : Wal.Budget)
+    (pulledByWriter : List (Bytes × List Wal.ListedWalObject))
+    (snap : Snapshot) (ts : Option Timestamp)
+    (policies : List QuorumPolicy) (localLabels : Multimap.Record → List (Bytes × Bytes))
+    (endorsements : List Endorsement)
+    (closureOf : Multimap.Record → Option Digest)
+    (decodeNix : Multimap.Record → Variant → Option NixBinding)
+    (sel : Selector) (fuel : Nat) (roots : List Bytes)
+    (reloadedAfterGap : Bool := false) :
+    Except ClosureError CanonicalClosure :=
+  if !Format.Token.wellFormed token ||
+     !Format.Token.withinLimits token (Format.Token.encode token).length then
+    .error .unauthorized
+  else if !Authz.authorize env.authScheme env.issuers env.now env.epochs token
+        ⟨env.domain, some (catalogRefPath nixNamespace), .read⟩ possession then
+    .error .unauthorized
+  else if !selectorAdmittedByToken token sel then
+    .error .unauthorized
+  else if !freshnessPolicyAllowed env.minFreshness sel.freshness then
+    .error .unauthorized
+  else if !checkFreshness env.sigScheme env.snapshotKeys env.tsKeys env.storeId env.domain
+        sel.freshness sel.localFloorSeq env.now snap ts then
+    .error .unauthorized
+  else if !manifest.wellFormed ||
+          manifest.storeId != env.storeId ||
+          manifest.domain != env.domain ||
+          snap.storeId != env.storeId ||
+          snap.domain != env.domain ||
+          snap.manifestSeq != manifest.seq ||
+          snap.catalogRoot != manifest.treeRoot ||
+          snap.recallRoot != manifest.recallRoot ||
+          snap.manifestHash != Multimap.manifestHash manifest ||
+          hc.root != manifest.treeRoot ||
+          Multimap.hotcacheDigest hc != manifest.hotcacheHash ||
+          !Multimap.hotcacheWellFormed hc ||
+          hc.bloomBits == 0 ||
+          hc.bloom.length != hc.bloomBits then
+    .error .unauthorized
+  else
+    match collectValidatedWalEntries env.sigScheme env.authScheme env.issuers
+        budget env.storeId env.domain env.epochs manifest pulledByWriter reloadedAfterGap with
+    | none => .error .unauthorized
+    | some l0Entries =>
+      let resolveLazy (storeHash : Bytes) (pinned? : Option (StorePath × Digest)) :
+          Except ClosureError (Option NixBinding) :=
+        match Multimap.hotcacheLookup manifest hc fetchShard nixNamespace storeHash with
+        | none => .error .unauthorized
+        | some l1KeyRecs =>
+          let l0KeyRecs := Multimap.normalize
+            ((l0Entries.filter fun ae => ae.entry.ns == nixNamespace && ae.entry.key == storeHash).map
+              (Multimap.recordOfAttributed hash env.authScheme))
+          let keyRecs := Multimap.merge l1KeyRecs l0KeyRecs
+          let keyVariants := keyRecs.map
+            (variantOfRecord env policies localLabels endorsements closureOf)
+          let keyBindings := keyRecs.filterMap
+            (decodeNixRecord env policies localLabels endorsements closureOf decodeNix)
+          .ok (selectBindingWithVariants cfg env snap ts keyVariants keyBindings sel storeHash pinned?)
+      canonicalizeLoopFallible resolveLazy fuel [] (roots.map fun r => (r, none))
+
+/-- **Forged Hotcache Fail-Closed (Nix Closure):** If `hotcacheDigest hc ≠
+manifest.hotcacheHash`, `hotcacheAuthorizedCanonicalizeClosure` ALWAYS fails
+closed with `.error .unauthorized` (even when `roots = []`). -/
+theorem hotcacheAuthorizedCanonicalizeClosure_forged_rejected
+    (hash : Hash) (cfg : Cache.Config) (env : RouterEnv)
+    (token : Authz.Token) (possession : Authz.Signature)
+    (manifest : Multimap.Manifest) (hc : Multimap.Hotcache)
+    (fetchShard : Digest → Option (List Multimap.Record))
+    (budget : Wal.Budget)
+    (pulledByWriter : List (Bytes × List Wal.ListedWalObject))
+    (snap : Snapshot) (ts : Option Timestamp)
+    (policies : List QuorumPolicy) (localLabels : Multimap.Record → List (Bytes × Bytes))
+    (endorsements : List Endorsement) (closureOf : Multimap.Record → Option Digest)
+    (decodeNix : Multimap.Record → Variant → Option NixBinding)
+    (sel : Selector) (fuel : Nat) (roots : List Bytes) (reloadedAfterGap : Bool := false)
+    (forged : Multimap.hotcacheDigest hc ≠ manifest.hotcacheHash) :
+    hotcacheAuthorizedCanonicalizeClosure hash cfg env token possession manifest hc fetchShard
+      budget pulledByWriter snap ts policies localLabels endorsements closureOf decodeNix
+      sel fuel roots reloadedAfterGap = .error .unauthorized := by
+  have hBne : (Multimap.hotcacheDigest hc != manifest.hotcacheHash) = true := bne_iff_ne.mpr forged
+  unfold hotcacheAuthorizedCanonicalizeClosure
+  repeat (first | rfl | (split <;> first | rfl | simp [hBne]))
+
+private theorem filter_map_variantOfRecord_nix (env : RouterEnv) (policies : List QuorumPolicy)
+    (localLabels : Multimap.Record → List (Bytes × Bytes)) (endorsements : List Endorsement)
+    (closureOf : Multimap.Record → Option Digest) (rs : List Multimap.Record) (ns key : Bytes) :
+    (rs.map (variantOfRecord env policies localLabels endorsements closureOf)).filter
+      (fun v => v.ns == ns && v.key == key) =
+      (Multimap.lookup rs ns key).map
+        (variantOfRecord env policies localLabels endorsements closureOf) := by
+  induction rs with
+  | nil => rfl
+  | cons r rest ih =>
+    unfold Multimap.lookup at ih ⊢
+    simp only [List.map_cons, List.filter_cons, variantOfRecord]
+    by_cases hMatch : (r.rkey.ns == ns && r.rkey.key == key) = true
+    · simp only [hMatch, ite_true, List.map_cons]
+      exact congrArg _ ih
+    · have hF : (r.rkey.ns == ns && r.rkey.key == key) = false := Bool.eq_false_iff.mpr hMatch
+      simp [hF, ih]
+
+private theorem lookup_idempotent_nix (rs : List Multimap.Record) (ns key : Bytes) :
+    Multimap.lookup (Multimap.lookup rs ns key) ns key = Multimap.lookup rs ns key := by
+  induction rs with
+  | nil => rfl
+  | cons r rest ih =>
+    unfold Multimap.lookup at ih ⊢
+    simp only [List.filter_cons]
+    by_cases hMatch : (r.rkey.ns == ns && r.rkey.key == key) = true
+    · simp only [hMatch, ite_true, List.filter_cons]
+      exact congrArg _ ih
+    · have hF : (r.rkey.ns == ns && r.rkey.key == key) = false := Bool.eq_false_iff.mpr hMatch
+      simp [hF, ih]
+
+private theorem filter_filterMap_lookup {α : Type} (rs : List Multimap.Record)
+    (ns key : Bytes) (f : Multimap.Record → Option α) (pred : α → Bool)
+    (hBound : ∀ r a, f r = some a → pred a = true → r.rkey.ns = ns ∧ r.rkey.key = key) :
+    (rs.filterMap f).filter pred = ((Multimap.lookup rs ns key).filterMap f).filter pred := by
+  induction rs with
+  | nil => rfl
+  | cons r rest ih =>
+    unfold Multimap.lookup at ih ⊢
+    simp only [List.filterMap_cons, List.filter_cons]
+    cases hf : f r with
+    | none =>
+      by_cases hm : (r.rkey.ns == ns && r.rkey.key == key) = true
+      · simp [hm, hf, ih]
+      · have hF : (r.rkey.ns == ns && r.rkey.key == key) = false := Bool.eq_false_iff.mpr hm
+        simp [hF, ih]
+    | some a =>
+      cases hp : pred a with
+      | true =>
+        have ⟨hNs, hKey⟩ := hBound r a hf hp
+        simp [hNs, hKey, hf, hp, ih]
+      | false =>
+        by_cases hm : (r.rkey.ns == ns && r.rkey.key == key) = true
+        · simp [hm, hf, hp, ih]
+        · have hF : (r.rkey.ns == ns && r.rkey.key == key) = false := Bool.eq_false_iff.mpr hm
+          simp [hF, hp, ih]
+
+private theorem canonicalizeLoopFallible_eq_of_ok
+    {resolveF : Bytes → Option (StorePath × Digest) → Except ClosureError (Option NixBinding)}
+    {resolve : Bytes → Option (StorePath × Digest) → Option NixBinding}
+    (hAgree : ∀ h p, resolveF h p = .ok (resolve h p)) :
+    ∀ (fuel : Nat) (closure : CanonicalClosure) (queue : List WorkItem),
+      canonicalizeLoopFallible resolveF fuel closure queue =
+        canonicalizeLoop resolve fuel closure queue
+  | fuel, _, [] => by cases fuel <;> rfl
+  | 0, _, _ :: _ => rfl
+  | fuel + 1, closure, (h, pinned?) :: queue => by
+    unfold canonicalizeLoopFallible canonicalizeLoop
+    cases closureLookup closure h with
+    | some existing =>
+      cases pinned? with
+      | none => exact canonicalizeLoopFallible_eq_of_ok hAgree fuel closure queue
+      | some exp =>
+        dsimp only
+        split
+        · exact canonicalizeLoopFallible_eq_of_ok hAgree fuel closure queue
+        · rfl
+    | none =>
+      rw [hAgree h pinned?]
+      cases resolve h pinned? with
+      | some b =>
+        cases pinned? with
+        | some exp =>
+          dsimp only
+          split
+          · exact canonicalizeLoopFallible_eq_of_ok hAgree fuel ((h, b) :: closure) _
+          · rfl
+        | none => exact canonicalizeLoopFallible_eq_of_ok hAgree fuel ((h, b) :: closure) _
+      | none =>
+        cases pinned? with
+        | none => rfl
+        | some exp =>
+          dsimp only
+          rw [hAgree h none]
+          cases resolve h none <;> rfl
+
+/-- **End-to-End Hotcache Fast-Path Observational Equivalence (Nix Closure):**
+Whenever `(hc, externalShards) = buildHotcacheWithShards manifest.treeRoot l1 bloomBits shardSize`,
+`manifest.treeRoot = multimapRoot l1`, `hotcacheLayout.Valid hc`,
+`manifest.hotcacheHash = hotcacheDigest hc`, `isCanonical l1`, `isValid l1`,
+`0 < bloomBits`, and `fetchShard` faithfully serves `externalShards`,
+`hotcacheAuthorizedCanonicalizeClosure` returns the EXACT same
+`Except ClosureError CanonicalClosure` as `authorizedCanonicalizeClosure`! -/
+theorem hotcacheAuthorizedCanonicalizeClosure_equiv
+    (hash : Hash) (cfg : Cache.Config) (env : RouterEnv)
+    (token : Authz.Token) (possession : Authz.Signature)
+    (manifest : Multimap.Manifest) (l1 : Multimap.Multimap)
+    (hc : Multimap.Hotcache) (externalShards : List (Digest × List Multimap.Record))
+    (bloomBits shardSize : Nat)
+    (fetchShard : Digest → Option (List Multimap.Record))
+    (budget : Wal.Budget)
+    (pulledByWriter : List (Bytes × List Wal.ListedWalObject))
+    (snap : Snapshot) (ts : Option Timestamp)
+    (policies : List QuorumPolicy) (localLabels : Multimap.Record → List (Bytes × Bytes))
+    (endorsements : List Endorsement) (closureOf : Multimap.Record → Option Digest)
+    (decodeNix : Multimap.Record → Variant → Option NixBinding)
+    (sel : Selector) (fuel : Nat) (roots : List Bytes) (reloadedAfterGap : Bool := false)
+    (hBuilt : Multimap.buildHotcacheWithShards manifest.treeRoot l1 bloomBits shardSize =
+      (hc, externalShards))
+    (hRoot : Multimap.multimapRoot l1 = manifest.treeRoot)
+    (hHcValid : Multimap.hotcacheLayout.Valid hc)
+    (hHcHash : Multimap.hotcacheDigest hc = manifest.hotcacheHash)
+    (hCan : Multimap.isCanonical l1 = true)
+    (hVal : Multimap.isValid l1 = true)
+    (hPos : 0 < bloomBits)
+    (hStore : ∀ p ∈ externalShards, fetchShard p.1 = some p.2) :
+    hotcacheAuthorizedCanonicalizeClosure hash cfg env token possession manifest hc fetchShard
+      budget pulledByWriter snap ts policies localLabels endorsements closureOf decodeNix
+      sel fuel roots reloadedAfterGap =
+    authorizedCanonicalizeClosure hash cfg env token possession manifest l1
+      budget pulledByWriter snap ts policies localLabels endorsements closureOf decodeNix
+      sel fuel roots reloadedAfterGap := by
+  have hHcEq : hc = (Multimap.buildHotcacheWithShards manifest.treeRoot l1 bloomBits shardSize).1 := by
+    rw [hBuilt]
+  have hShEq : externalShards =
+      (Multimap.buildHotcacheWithShards manifest.treeRoot l1 bloomBits shardSize).2 := by
+    rw [hBuilt]
+  have hHcRoot : hc.root = manifest.treeRoot := by
+    rw [hHcEq]; rfl
+  have hHcBits : hc.bloomBits = bloomBits := by
+    rw [hHcEq]; rfl
+  have hHcLen : hc.bloom.length = hc.bloomBits := by
+    rw [hHcEq]; exact Multimap.buildBloom_length bloomBits l1
+  have hBitsNe0 : (hc.bloomBits == 0) = false := by
+    rw [hHcBits]; exact beq_false_of_ne (by omega)
+  have hHcWf : Multimap.hotcacheWellFormed hc = true :=
+    (Multimap.hotcacheWellFormed_iff hc).mpr ⟨hHcValid, by
+      rw [hHcEq]
+      exact Multimap.buildHotcacheWithShards_shardsOrdered manifest.treeRoot hCan hVal bloomBits shardSize⟩
+  have hRootBne : (Multimap.multimapRoot l1 != manifest.treeRoot) = false := by simp [hRoot]
+  have hHcBne : (Multimap.hotcacheDigest hc != manifest.hotcacheHash) = false := by simp [hHcHash]
+  have hHcRootBne : (hc.root != manifest.treeRoot) = false := by simp [hHcRoot]
+  have hHcLenBne : (hc.bloom.length != hc.bloomBits) = false := by simp [hHcLen]
+  have hCanL1 : Multimap.Canonical l1 := Multimap.isCanonical_iff.mp hCan
+  unfold hotcacheAuthorizedCanonicalizeClosure authorizedCanonicalizeClosure
+  simp only [hRootBne, hHcBne, hHcRootBne, hHcWf, hBitsNe0, hHcLenBne, hCan, hVal,
+    Bool.not_true, Bool.or_false]
+  split
+  · rfl
+  · split
+    · rfl
+    · split
+      · rfl
+      · split
+        · rfl
+        · rename_i hPolOk
+          split
+          · rfl
+          · rename_i hFreshOk
+            split
+            · rfl
+            · cases hWal : collectValidatedWalEntries env.sigScheme env.authScheme env.issuers
+                  budget env.storeId env.domain env.epochs manifest pulledByWriter reloadedAfterGap with
+              | none => rfl
+              | some l0Entries =>
+                dsimp only [canonicalizeClosureWithVariants]
+                simp only [hPolOk, hFreshOk, Bool.false_eq_true, ite_false]
+                refine canonicalizeLoopFallible_eq_of_ok (fun storeHash pinned? => ?_) fuel [] _
+                have hLook : Multimap.hotcacheLookup manifest hc fetchShard nixNamespace storeHash =
+                    some (Multimap.lookup l1 nixNamespace storeHash) := by
+                  rw [hHcEq]
+                  exact Multimap.hotcache_lookup_equiv manifest l1 hCan hVal hPos shardSize
+                    (hHcEq ▸ hHcValid) (hHcEq ▸ hHcHash) (hShEq ▸ hStore) nixNamespace storeHash
+                rw [hLook]
+                dsimp only
+                rw [← Multimap.lookup_overlayAttributed_eq hash env.authScheme hCanL1 l0Entries
+                  nixNamespace storeHash]
+                congr 1
+                unfold selectBindingWithVariants
+                simp only [hPolOk, hFreshOk, Bool.false_eq_true, ite_false]
+                have hVarEq :
+                    ((Multimap.lookup (Multimap.overlayAttributed hash env.authScheme l1 l0Entries)
+                      nixNamespace storeHash).map
+                      (variantOfRecord env policies localLabels endorsements closureOf)).filter
+                      (fun v => v.ns == nixNamespace && v.key == storeHash) =
+                    ((Multimap.overlayAttributed hash env.authScheme l1 l0Entries).map
+                      (variantOfRecord env policies localLabels endorsements closureOf)).filter
+                      (fun v => v.ns == nixNamespace && v.key == storeHash) := by
+                  rw [filter_map_variantOfRecord_nix, filter_map_variantOfRecord_nix,
+                    lookup_idempotent_nix]
+                have hFiltAllEq :
+                    ((Multimap.overlayAttributed hash env.authScheme l1 l0Entries).filterMap
+                      (decodeNixRecord env policies localLabels endorsements closureOf decodeNix)).filter
+                      (fun b => BindingValid cfg b && (b.storePath.hash == storeHash)) =
+                    ((Multimap.lookup (Multimap.overlayAttributed hash env.authScheme l1 l0Entries)
+                      nixNamespace storeHash).filterMap
+                      (decodeNixRecord env policies localLabels endorsements closureOf decodeNix)).filter
+                      (fun b => BindingValid cfg b && (b.storePath.hash == storeHash)) := by
+                  refine filter_filterMap_lookup _ nixNamespace storeHash _ _ fun r b hDec hPred => ?_
+                  unfold decodeNixRecord at hDec
+                  dsimp only at hDec
+                  cases hDN : decodeNix r (variantOfRecord env policies localLabels endorsements closureOf r) with
+                  | none => rw [hDN] at hDec; cases hDec
+                  | some b' =>
+                    rw [hDN] at hDec
+                    dsimp only at hDec
+                    split at hDec
+                    · rename_i hVarEq'
+                      cases hDec
+                      simp only [beq_iff_eq] at hVarEq'
+                      simp only [BindingValid, Bool.and_eq_true, beq_iff_eq] at hPred
+                      have hNs : b.variant.ns = nixNamespace := hPred.1.1.1.1.1.1.1.2
+                      have hKey : b.variant.key = b.storePath.hash := hPred.1.1.1.1.1.1.2
+                      have hHashEq : b.storePath.hash = storeHash := hPred.2
+                      rw [hVarEq'] at hNs hKey
+                      simp only [variantOfRecord] at hNs hKey
+                      exact ⟨hNs, hKey.trans hHashEq⟩
+                    · cases hDec
+                rw [hVarEq, ← hFiltAllEq]
+                rfl
+
+/-- **Single Bad Writer Cannot DoS Nix Closure Selection (Arbitrary List Position):**
+Inserting an unrelated bad writer `(badWriter, badObjs)` at ANY position
+`left ++ [(badWriter, badObjs)] ++ right` leaves
+`authorizedCanonicalizeClosure` completely unchanged when `badWriter` produces
+`.corruptChain` (for any `reloaded : Bool`) or `.gapDetected` (after L1 reload
+`reloaded = true`). -/
+theorem single_bad_writer_cannot_dos_nix_catalog {hash : Hash} {cfg : Cache.Config}
+    {env : RouterEnv} {token : Authz.Token} {possession : Authz.Signature}
+    {manifest : Multimap.Manifest} {l1 : Multimap.Multimap}
+    {budget : Wal.Budget} {left right : List (Bytes × List Wal.ListedWalObject)}
+    {snap : Snapshot} {ts : Option Timestamp}
+    {policies : List QuorumPolicy} {localLabels : Multimap.Record → List (Bytes × Bytes)}
+    {endorsements : List Endorsement} {closureOf : Multimap.Record → Option Digest}
+    {decodeNix : Multimap.Record → Variant → Option NixBinding}
+    {sel : Selector} {fuel : Nat} {roots : List Bytes}
+    {badWriter : Bytes} {badObjs : List Wal.ListedWalObject}
+    (hFreshWriter : badWriter ∉ (left ++ right).map Prod.fst) :
+    (∀ seq reason,
+      Wal.scanWriterSlots badWriter (manifest.watermarkOf badWriter)
+        (Wal.pullWriterSlots env.sigScheme env.authScheme env.issuers budget env.storeId env.domain
+          badWriter env.epochs badObjs) = .corruptChain badWriter seq reason →
+      ∀ reloaded : Bool,
+        authorizedCanonicalizeClosure hash cfg env token possession manifest l1 budget
+          (left ++ (badWriter, badObjs) :: right) snap ts policies localLabels endorsements
+          closureOf decodeNix sel fuel roots reloaded =
+        authorizedCanonicalizeClosure hash cfg env token possession manifest l1 budget
+          (left ++ right) snap ts policies localLabels endorsements
+          closureOf decodeNix sel fuel roots reloaded) ∧
+    (∀ expected,
+      Wal.scanWriterSlots badWriter (manifest.watermarkOf badWriter)
+        (Wal.pullWriterSlots env.sigScheme env.authScheme env.issuers budget env.storeId env.domain
+          badWriter env.epochs badObjs) = .gapDetected badWriter expected →
+      authorizedCanonicalizeClosure hash cfg env token possession manifest l1 budget
+        (left ++ (badWriter, badObjs) :: right) snap ts policies localLabels endorsements
+        closureOf decodeNix sel fuel roots true =
+      authorizedCanonicalizeClosure hash cfg env token possession manifest l1 budget
+        (left ++ right) snap ts policies localLabels endorsements
+        closureOf decodeNix sel fuel roots true) := by
+  constructor
+  · intro seq reason hCorrupt reloaded
+    unfold authorizedCanonicalizeClosure
+    rw [collectValidatedWalEntries_insert_bad env.sigScheme env.authScheme env.issuers budget
+      env.storeId env.domain env.epochs manifest reloaded left right badWriter badObjs
+      hFreshWriter (.inl ⟨seq, reason, hCorrupt⟩)]
+  · intro expected hGap
+    unfold authorizedCanonicalizeClosure
+    rw [collectValidatedWalEntries_insert_bad env.sigScheme env.authScheme env.issuers budget
+      env.storeId env.domain env.epochs manifest true left right badWriter badObjs
+      hFreshWriter (.inr ⟨rfl, expected, hGap⟩)]
+
+end Terrane.Nix.Catalog

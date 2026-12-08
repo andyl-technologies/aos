@@ -97,9 +97,10 @@ def answer (reader : Reader) (readable : List Domain) (shelves : Domain → Shel
   | .packGet domain pack =>
     if (serveRead reader readable shelves now token request (.packGet domain pack)).outcome.success
     then
-      ⟨.redirect (reader.sign (.pack domain pack ((shelves domain).nonceOf pack))
-          (now + presignLifetime)),
-        .none⟩
+      match (shelves domain).findPack pack with
+      | some (nonce, _) =>
+        ⟨.redirect (reader.sign (.pack domain pack nonce) (now + presignLifetime)), .none⟩
+      | none => absent
     else absent
   | route => serveRead reader readable shelves now token request route
 
@@ -178,9 +179,10 @@ theorem pack_redirect (config : Config) {domain : Domain} {pack : Digest}
     (parsed : parse request.method request.path request.query = some (.packGet domain pack)) :
     handle config.toReader home shelves now request =
       if (Gateway.handle config ⟨shelves, Replay.empty⟩ now request).response.outcome.success then
-        ⟨.redirect (config.sign (.pack domain pack ((shelves domain).nonceOf pack))
-            (now + presignLifetime)),
-          .none⟩
+        match (shelves domain).findPack pack with
+        | some (nonce, _) =>
+          ⟨.redirect (config.sign (.pack domain pack nonce) (now + presignLifetime)), .none⟩
+        | none => absent
       else absent := by
   unfold handle Gateway.handle
   simp only [parsed, served, Bool.not_true, Bool.false_eq_true, ↓reduceIte, reduceCtorEq]
@@ -188,7 +190,7 @@ theorem pack_redirect (config : Config) {domain : Domain} {pack : Digest}
   | none => simp [refusal, absent, Outcome.success]
   | some pair =>
     obtain ⟨token, proof⟩ := pair
-    obtain ⟨needed, req, -, -, -, -, known⟩ := credentials_sound passed
+    obtain ⟨needed, req, -, -, -, -, -, known⟩ := credentials_sound passed
     simp only [Route.required, Option.some.injEq] at req
     subst req
     simp only [served_no_effect config token.readable token (route := .packGet domain pack) rfl,

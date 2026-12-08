@@ -1226,36 +1226,34 @@ theorem obtained_measures {env : Env} (sound : env.Sound) {lease descriptor : Na
   obtain ⟨file, present, good⟩ := sound.inv id descriptor (sound.sealed lease id descriptor obtained)
   simp [Env.bytes, present, good.2.2.2.2]
 
-/-- READ returns exactly the file's bytes: when `bytes` are the file's
-bytes, so that the index records their sealed-file id, the descriptor OPEN
-obtained reads `bytes`. The one cryptographic assumption is that BLAKE3 has
-no collisions. -/
-theorem read_exact {env : Env} (sound : env.Sound)
-    (blake3 : ∀ x y, Blake3.hash256 x = Blake3.hash256 y → x = y) {lease descriptor : Nat} {id : Digest}
+/-- READ returns exactly the file's bytes (or constructively exhibits a
+`Blake3Collision`): when `bytes` are the file's bytes, so that the index
+records their sealed-file id, the descriptor OPEN obtained reads `bytes`. -/
+theorem read_exact {env : Env} (sound : env.Sound) {lease descriptor : Nat} {id : Digest}
     {bytes : Bytes} (recorded : Format.Index.fileId bytes = id)
-    (obtained : env.obtain lease id = some descriptor) : env.bytes descriptor = bytes :=
-  Format.Index.fileId_injective blake3 ((obtained_measures sound obtained).trans recorded.symm)
+    (obtained : env.obtain lease id = some descriptor) :
+    env.bytes descriptor = bytes ∨ Blake3Collision :=
+  Format.Index.fileId_injective ((obtained_measures sound obtained).trans recorded.symm)
 
-/-- A read of an open file delivers the requested range of the file's
-bytes whether or not the OPEN reply named a backing id: the kernel's read
-of the registered backing file and the server's READ reply are the same
-range of the same sealed file. `bytes` are the file's bytes, `id` the
-sealed-file id the index records for them, and `descriptor` what OPEN
-obtained for the handle. -/
+/-- A read of an open file delivers the requested range of the file's bytes
+whether or not the OPEN reply named a backing id (or constructively exhibits a
+`Blake3Collision`): the kernel's read of the registered backing file and the
+server's READ reply are the same range of the same sealed file. -/
 theorem delivered_exact (index : Index) (config : Config) {env : Env} (sound : env.Sound)
-    (blake3 : ∀ x y, Blake3.hash256 x = Blake3.hash256 y → x = y) {state : State}
-    {ino handle descriptor backingId : Nat} {passthrough : Bool} {path : Path} {id : Digest} {bytes : Bytes}
-    (offset size : Nat)
+    {state : State} {ino handle descriptor backingId : Nat} {passthrough : Bool} {path : Path}
+    {id : Digest} {bytes : Bytes} (offset size : Nat)
     (recorded : Format.Index.fileId bytes = id) (obtained : env.obtain config.lease id = some descriptor)
     (named : state.path ino = some path)
     (opened : state.handles.lookup handle = some (.file ino descriptor passthrough))
     (backed : config.passthrough = true → state.backingDescriptor backingId = some descriptor) :
     delivered index config env state ino handle offset size (if config.passthrough then some backingId else none) =
-      some (Content.slice offset size bytes) := by
-  have same := read_exact sound blake3 recorded obtained
-  cases pass : config.passthrough
-  · simp [delivered, read_reply index config env named opened, same]
-  · simp [delivered, backed pass, Env.read, same]
+      some (Content.slice offset size bytes) ∨ Blake3Collision := by
+  rcases read_exact sound recorded obtained with same | hColl
+  · refine .inl ?_
+    cases pass : config.passthrough
+    · simp [delivered, read_reply index config env named opened, same]
+    · simp [delivered, backed pass, Env.read, same]
+  · exact .inr hColl
 
 /-- In READDIRPLUS, `.` and `..` are never children of a valid canonical
 tree, so they carry `fuse_dirent.ino = unknownIno` and `none`
@@ -1285,5 +1283,131 @@ theorem enterAll_dot_dotDot {index : Index} (valid : Format.Index.Valid index) (
             cases ok
         simp [Tree.lookup, Tree.child, notFound]
   simp [enterAll, absent]
+
+/-- Opening an empty regular file (`attr.size = 0`) allocates `.emptyFile ino`
+with no backing registration and without invoking `env.obtain`, and any
+subsequent `.read` on that handle returns `.data []`. -/
+theorem openFile_empty_reads_empty {index : Index} (valid : Format.Index.Valid index)
+    (config : Config) (env : Env) {state : State} {ino offset size : Nat} {path : Path}
+    {executable : Bool} {content : ContentRef}
+    (named : state.path ino = some path)
+    (here : Tree.lookup index.tree path = some (.file executable 0 content)) :
+    let opened := step index config env state (.openFile ino false)
+    opened.1.handles.lookup state.nextHandle = some (.emptyFile ino) ∧
+      opened.2 = .opened state.nextHandle none ∧
+      step index config env opened.1 (.read ino state.nextHandle offset size) =
+        (opened.1, .data []) := by
+  have hOpen := open_empty_reply valid config env named here
+  have hQuiet := quiet_counts index config env state (request := .openFile ino false) rfl
+  have hPath : (step index config env state (.openFile ino false)).1.path ino = some path := by
+    unfold State.path at named ⊢
+    rw [hQuiet.1, hQuiet.2]
+    exact named
+  have hHandle : (step index config env state (.openFile ino false)).1.handles.lookup state.nextHandle =
+      some (.emptyFile ino) := by
+    rw [hOpen]
+    exact allocate_lookup state (.emptyFile ino)
+  refine ⟨hHandle, by rw [hOpen], ?_⟩
+  exact read_empty_reply index config env hPath hHandle
+
+/-- Connects `Format.Index.ResidentSizeConsistent` directly to `Fuse.attrAt`:
+for any valid, resident-size-consistent index, the `size` attribute reported by
+`attrAt` on any regular file whose sealed bytes are present in `store` equals
+that sealed file's byte length. -/
+theorem attrAt_size_matches_store {index : Index} (valid : Format.Index.Valid index)
+    {store : Digest → Option Bytes}
+    (consistent : Format.Index.ResidentSizeConsistent store index)
+    {path : Path} {attr : Attr} {executable : Bool} {size : Nat} {content : ContentRef}
+    {bytes : Bytes}
+    (here : Tree.lookup index.tree path = some (.file executable size content))
+    (hasAttr : attrAt index path = some attr)
+    (stored : store (index.sealing content) = some bytes) :
+    attr.size = bytes.length := by
+  have hAttrEq : attr = Mount.attr (.file executable size content) := by
+    rw [attrAt_tree valid, here] at hasAttr
+    exact (Option.some.inj hasAttr).symm
+  rw [hAttrEq]
+  exact Format.Index.Index.residentSizeConsistent_attr consistent here stored
+
+/-- Under `Format.Index.ResidentSizeConsistent` against the sealed directory
+(usable on lazy FUSE mounts without requiring empty or unfetched files to be
+resident) and `Host.Seal.Inv Format.Index.fileId env.fs`, for any non-empty
+regular file (`0 < attr.size`), `openFile` followed by:
+* any `read` from offset `0` with `len ≥ attr.size` delivers the full file of
+  exact length `attr.size`;
+* any `read` from `offset ≥ attr.size` returns EOF (`[]`). -/
+theorem read_bytes_length_matches_attr {index : Index} (valid : Format.Index.Valid index)
+    (config : Config) {env : Env}
+    (sealed : ∀ lease id file, env.obtain lease id = some file → env.fs.sealed id = some file)
+    (inv : Host.Seal.Inv Format.Index.fileId env.fs)
+    (consistent : Format.Index.ResidentSizeConsistent
+      (fun id => (env.fs.sealed id).bind fun i => (env.fs.inode i).map (·.content)) index)
+    {state : State} {ino descriptor : Nat} {path : Path} {attr : Attr}
+    {executable : Bool} {size : Nat} {content : ContentRef}
+    (named : state.path ino = some path)
+    (here : Tree.lookup index.tree path = some (.file executable size content))
+    (hasAttr : attrAt index path = some attr)
+    (pos : 0 < attr.size)
+    (obtained : env.obtain config.lease (index.sealing content) = some descriptor) :
+    let opened := step index config env state (.openFile ino false)
+    ∃ bytes,
+      bytes.length = attr.size ∧
+      (∀ len, attr.size ≤ len →
+        step index config env opened.1 (.read ino state.nextHandle 0 len) =
+          (opened.1, .data bytes)) ∧
+      (∀ offset len, attr.size ≤ offset →
+        step index config env opened.1 (.read ino state.nextHandle offset len) =
+          (opened.1, .data [])) := by
+  have hAttrEq : attr = Mount.attr (.file executable size content) := by
+    rw [attrAt_tree valid, here] at hasAttr
+    exact (Option.some.inj hasAttr).symm
+  have hSizeEq : attr.size = size := by rw [hAttrEq]; rfl
+  have hNonzero : size ≠ 0 := by omega
+  have hSealed : env.fs.sealed (index.sealing content) = some descriptor :=
+    sealed config.lease (index.sealing content) descriptor obtained
+  obtain ⟨f, hInode, _⟩ := inv (index.sealing content) descriptor hSealed
+  have hStore : ((env.fs.sealed (index.sealing content)).bind fun i =>
+      (env.fs.inode i).map (·.content)) = some f.content := by
+    simp [hSealed, hInode]
+  have hLenEq : attr.size = f.content.length :=
+    attrAt_size_matches_store valid consistent here hasAttr hStore
+  have hBytes : env.bytes descriptor = f.content := by
+    simp [Env.bytes, hInode]
+  have hOpen := open_reply valid config env named here hNonzero obtained
+  have hQuiet := quiet_counts index config env state (request := .openFile ino false) rfl
+  have hPath : (step index config env state (.openFile ino false)).1.path ino = some path := by
+    unfold State.path at named ⊢
+    rw [hQuiet.1, hQuiet.2]
+    exact named
+  have hReadAt : ∀ offset len,
+      step index config env (step index config env state (.openFile ino false)).1
+        (.read ino state.nextHandle offset len) =
+      ((step index config env state (.openFile ino false)).1,
+        .data (Content.slice offset len f.content)) := by
+    intro offset len
+    rw [← hBytes]
+    cases hPass : config.passthrough
+    · have hHandle : (step index config env state (.openFile ino false)).1.handles.lookup state.nextHandle =
+          some (.file ino descriptor false) := by
+        rw [hOpen, hPass]
+        exact allocate_lookup state (.file ino descriptor false)
+      exact read_reply index config env hPath hHandle
+    · have hHandle : (step index config env state (.openFile ino false)).1.handles.lookup state.nextHandle =
+          some (.file ino descriptor true) := by
+        have hNext : (state.acquireBacking ino descriptor).1.nextHandle = state.nextHandle := by
+          unfold State.acquireBacking
+          cases state.backings.lookup ino <;> rfl
+        rw [hOpen, hPass]
+        simp only [↓reduceIte, State.allocate, hNext, List.lookup, beq_self_eq_true]
+      exact read_reply index config env hPath hHandle
+  refine ⟨f.content, hLenEq.symm, fun len hGe => ?_, fun offset len hOff => ?_⟩
+  · rw [hReadAt 0 len]
+    have hSlice : Content.slice 0 len f.content = f.content := by
+      simp [Content.slice, List.take_of_length_le (by omega : f.content.length ≤ len)]
+    rw [hSlice]
+  · rw [hReadAt offset len]
+    have hSlice : Content.slice offset len f.content = [] := by
+      simp [Content.slice, List.drop_eq_nil_of_le (by omega : f.content.length ≤ offset)]
+    rw [hSlice]
 
 end Terrane.Fuse

@@ -418,11 +418,14 @@ theorem private_closed {s : Store} (sound : Sound children s) {d : Domain}
 
 /-! ## Folding into another domain -/
 
-/-- The store after a fold into `target`: the copied objects arrive as one
-new pack, then the target's ref is set to the folded commit. -/
+/-- The store after a fold into `target`: when `members` is non-empty, the
+copied objects arrive as one new pack and then the target's ref is set to the
+folded commit; when `members` is empty (the target already sees every reachable
+object), no empty pack is uploaded and only the target's ref is updated. -/
 def Store.fold (s : Store) (target : Domain) (name : Path) (commit pack : Digest)
     (members : List Digest) : Store :=
-  (s.addPack target pack members).setRef target name commit
+  if members.isEmpty then s.setRef target name commit
+  else (s.addPack target pack members).setRef target name commit
 
 /-- A valid choice of objects to copy when folding `commit` from `source`
 into `target`: only objects of the folded commit that `source` can supply are
@@ -453,14 +456,22 @@ theorem FoldPlan.resolved {s : Store} {source target : Domain} {commit pack : Di
   · simp only [Store.visible, Bool.or_eq_true] at seen
     exact seen.imp .inl .inl
 
-/-- A planned fold is two steps of the model: a pack upload, then a ref
-write that passes the check. -/
+/-- A planned fold is one step (`publish`) when `members = []` (no empty pack
+is ever emitted) or two steps (`upload`, then `publish`) when `members ≠ []`. -/
 theorem fold_reachable {s : Store} {source target : Domain} {commit : Digest}
     {members : List Digest} (plan : FoldPlan children s source target commit members)
     (name : Path) (pack : Digest) :
-    Star (Step children) s (s.fold target name commit pack members) :=
-  .tail (.tail (.refl s) (.upload s target pack members))
-    (.publish _ target name commit (plan.resolved (pack := pack)))
+    Star (Step children) s (s.fold target name commit pack members) := by
+  unfold Store.fold
+  cases members with
+  | nil =>
+    simp only [List.isEmpty_nil, ↓reduceIte]
+    exact .tail (.refl s) (.publish s target name commit fun x reach =>
+      (plan.2 x reach).resolve_left (by simp))
+  | cons m ms =>
+    simp only [List.isEmpty_cons, Bool.false_eq_true, ↓reduceIte]
+    exact .tail (.tail (.refl s) (.upload s target pack (m :: ms)))
+      (.publish _ target name commit (plan.resolved (pack := pack)))
 
 /-- The reference rule holds after a planned fold. -/
 theorem fold_sound {s : Store} {source target : Domain} {commit : Digest}
@@ -474,14 +485,16 @@ theorem fold_holds (s : Store) (target : Domain) (name : Path) (commit pack : Di
     (members : List Digest) (x : Digest) :
     ((s.fold target name commit pack members) target).holds x =
       ((s target).holds x || members.contains x) := by
-  simp [Store.fold, Store.setRef, Store.update, Store.addPack, Shelf.holds, Bool.or_comm]
+  cases members <;>
+    simp [Store.fold, Store.setRef, Store.update, Store.addPack, Shelf.holds, Bool.or_comm]
 
 /-- A fold changes nothing in any domain but the target. The source keeps its
 objects and its refs. -/
 theorem fold_other (s : Store) {target d : Domain} (name : Path) (commit pack : Digest)
     (members : List Digest) (other : d ≠ target) :
     (s.fold target name commit pack members) d = s d := by
-  simp [Store.fold, Store.setRef, Store.update, Store.addPack, other]
+  cases members <;>
+    simp [Store.fold, Store.setRef, Store.update, Store.addPack, other]
 
 /-- The computed copy set is exactly the objects of the folded commit that
 the target cannot already see. -/
@@ -531,6 +544,34 @@ theorem foldFrom_reachable (rank : Digest → Nat)
     exact fold_reachable
       (fold_members_plan rank acyclic s source target enough fun _ reach =>
         resolves_sound supplied reach) name pack
+  · cases folded
+
+/-- `foldFrom` never emits an empty pack (`members = []`): every new pack
+added to `target` holds at least one object. -/
+theorem foldFrom_no_empty_pack {s t : Store} {source target : Domain}
+    {name : Path} {commit pack : Digest} {fuel : Nat}
+    (folded : s.foldFrom children fuel source target name commit pack = some t)
+    (noEmptyBefore : ∀ d p ms, (p, ms) ∈ (s d).packs → ms ≠ []) :
+    ∀ d p ms, (p, ms) ∈ (t d).packs → ms ≠ [] := by
+  unfold Store.foldFrom at folded
+  split at folded
+  · cases folded
+    intro d p ms hMem
+    unfold Store.fold at hMem
+    cases hM : foldMembers children fuel s target commit with
+    | nil =>
+      simp only [hM, List.isEmpty_nil, ↓reduceIte, Store.setRef, Store.update] at hMem
+      split at hMem
+      · exact noEmptyBefore target p ms hMem
+      · exact noEmptyBefore d p ms hMem
+    | cons m rest =>
+      simp only [hM, List.isEmpty_cons, Bool.false_eq_true, ↓reduceIte, Store.setRef,
+        Store.addPack, Store.update] at hMem
+      split at hMem
+      · rcases List.mem_cons.mp hMem with hNew | hOld
+        · cases hNew; simp
+        · exact noEmptyBefore target p ms hOld
+      · exact noEmptyBefore d p ms hMem
   · cases folded
 
 /-! ## What a caller observes -/

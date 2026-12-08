@@ -42,8 +42,9 @@ the digest of `size` bytes the text denotes. -/
 
 /-- The `nixbase32` command. -/
 def nixbase32 (j : Json) : Except String Json :=
-  match j.getObjValAs? String "encode" with
-  | .ok digits => do
+  match j.getObjVal? "encode" with
+  | .ok v => do
+    let digits ← v.getStr?
     let digest ← Reference.Surface.unhex digits
     return Json.mkObj [("text", nameToJson (Base32.encode digest))]
   | .error _ => do
@@ -190,6 +191,7 @@ def errorToJson : Cache.Error → Json
   | .referenced => "referenced"
   | .badSignature => "badSignature"
   | .signaturePresent => "signaturePresent"
+  | .stagingFull => "stagingFull"
 
 /-- A response body as JSON: hexadecimal for binary bytes, a string for
 text. -/
@@ -222,17 +224,49 @@ def compressionFromJson (name : String) : Except String Cache.Compression :=
   | "xz" => pure .xz
   | other => throw s!"unknown compression {other}"
 
-/-- The `nixcache` command. -/
+/-- The `nixcache` command. Rejects malformed JSON types on optional fields
+(`config`, `priority`, `allowDangling`, `maxStagedPerKey`, `maxStagedInfos`,
+`maxStagedNars`, `decompress`, `at`) instead of silently falling back to
+defaults. -/
 def nixcache (j : Json) : Except String Json := do
-  let config := (j.getObjVal? "config").toOption.getD (Json.mkObj [])
+  let config ←
+    match j.getObjVal? "config" with
+    | .ok v =>
+      let _ ← v.getObj?
+      pure v
+    | .error _ => pure (Json.mkObj [])
+  let priority ←
+    match config.getObjVal? "priority" with
+    | .ok v => v.getNat?
+    | .error _ => pure 40
+  let allowDangling ←
+    match config.getObjVal? "allowDangling" with
+    | .ok v => v.getBool?
+    | .error _ => pure false
+  let maxStagedPerKey ←
+    match config.getObjVal? "maxStagedPerKey" with
+    | .ok v => v.getNat?
+    | .error _ => pure 4
+  let maxStagedInfos ←
+    match config.getObjVal? "maxStagedInfos" with
+    | .ok v => v.getNat?
+    | .error _ => pure 1024
+  let maxStagedNars ←
+    match config.getObjVal? "maxStagedNars" with
+    | .ok v => v.getNat?
+    | .error _ => pure 1024
   let cfg : Cache.Config := {
     storeDir := ← bytesOr config "storeDir" StorePath.defaultStoreDir
-    priority := (config.getObjValAs? Nat "priority").toOption.getD 40
-    allowDangling := (config.getObjValAs? Bool "allowDangling").toOption.getD false
+    priority := priority
+    allowDangling := allowDangling
+    maxStagedPerKey := maxStagedPerKey
+    maxStagedInfos := maxStagedInfos
+    maxStagedNars := maxStagedNars
   }
   let decompTable : List ((Cache.Compression × Bytes) × Bytes) ←
-    match j.getObjValAs? (Array Json) "decompress" with
-    | .ok arr =>
+    match j.getObjVal? "decompress" with
+    | .ok v =>
+      let arr ← v.getArr?
       arr.toList.mapM fun entry => do
         let comp ← compressionFromJson (← entry.getObjValAs? String "compression")
         let compressed ← nameFromJson (← entry.getObjVal? "compressed")
@@ -250,8 +284,11 @@ def nixcache (j : Json) : Except String Json := do
     let method ← methodFromJson (← item.getObjValAs? String "method")
     let path ← nameFromJson (← item.getObjVal? "path")
     let body ← bytesOr item "body" []
-    if let .ok now := item.getObjValAs? Nat "at" then
+    match item.getObjVal? "at" with
+    | .ok v =>
+      let now ← v.getNat?
       state := Cache.tick now state
+    | .error _ => pure ()
     let (response, next) := Cache.request cfg content method path body state decompress
     state := next
     responses := responses.push (Json.mkObj ([("status", (response.status : Json)),

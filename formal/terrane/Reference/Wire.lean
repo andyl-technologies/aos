@@ -53,8 +53,16 @@ def hexDialect : Dialect where
   key := unhex
   signature j _ := do unhex (← fromJson? j)
 
-/-- A symbolic signature: the key, a zero byte, and the signed bytes. -/
-def sign (key message : Bytes) : Bytes := key ++ 0 :: message
+/-- A 32-byte symbolic public key derived deterministically from its label
+(or raw bytes if prefixed with `"raw:"` so negative tests can exercise bad key
+lengths). -/
+def symbolicKey (name : String) : Bytes :=
+  if name.startsWith "raw:" then bytes (name.drop 4).toString
+  else Blake3.hash256 (bytes name)
+
+/-- A 64-byte symbolic signature binding `key` and `message`. -/
+def sign (key message : Bytes) : Bytes :=
+  Blake3.hash256 (key ++ 0 :: message) ++ Blake3.hash256 (key ++ 1 :: message)
 
 /-- The symbolic signature algorithm: a signature verifies under a key
 exactly when it names that key and those bytes. -/
@@ -63,12 +71,12 @@ def verify (key message signature : Bytes) : Bool := signature == sign key messa
 /-- `{"key": K}` signs the bytes the model says are signed at that position;
 `{"key": K, "over": TEXT}` signs other bytes. -/
 def symbolic : Dialect where
-  key name := pure (bytes name)
+  key name := pure (symbolicKey name)
   signature j message := do
     let key ← j.getObjValAs? String "key"
     match j.getObjValAs? String "over" with
-    | .ok other => pure (sign (bytes key) (bytes other))
-    | .error _ => pure (sign (bytes key) message.bytes)
+    | .ok other => pure (sign (symbolicKey key) (bytes other))
+    | .error _ => pure (sign (symbolicKey key) message.bytes)
 
 def parseToken (dialect : Dialect) (j : Json) : Except String Authz.Token := do
   let root : Authz.RootBlock := {
@@ -76,6 +84,7 @@ def parseToken (dialect : Dialect) (j : Json) : Except String Authz.Token := do
     grants := ← (← j.getObjValAs? (List Json) "grants").mapM Security.Authorize.parseGrant
     expiry := ← j.getObjValAs? Nat "expiry"
     holder := ← dialect.key (← j.getObjValAs? String "holder")
+    claims := ← Security.Authorize.parseClaims j
   }
   let signature ← dialect.signature (← j.getObjVal? "signature") (.root root)
   let mut token : Authz.Token := { root, signature, links := [] }
@@ -113,19 +122,27 @@ def caveatJson : Authz.Caveat → Json
   | .ref pattern => Json.mkObj [("ref", Json.str (patternText pattern))]
   | .epoch name value =>
     Json.mkObj [("epoch", Json.mkObj [("ref", Json.str (refText name)), ("value", toJson value)])]
+  | .provenance labels =>
+    Json.mkObj [("provenance", Json.arr (labels.map fun kv =>
+      Json.mkObj [("key", Json.str (text kv.1)), ("value", Json.str (text kv.2))]).toArray)]
 
 def tokenJson (token : Authz.Token) : Json :=
-  Json.mkObj [
+  let base := [
     ("subject", Json.str (text token.root.subject)),
     ("grants", Json.arr (token.root.grants.map grantJson).toArray),
     ("expiry", toJson token.root.expiry),
-    ("holder", Json.str (hex token.root.holder)),
+    ("holder", Json.str (hex token.root.holder))]
+  let withClaims :=
+    if token.root.claims.isEmpty then base
+    else base ++ [("claims", Json.arr (token.root.claims.map fun kv =>
+      Json.mkObj [("key", Json.str (text kv.1)), ("value", Json.str (text kv.2))]).toArray)]
+  Json.mkObj (withClaims ++ [
     ("signature", Json.str (hex token.signature)),
     ("blocks", Json.arr (token.links.map fun link => Json.mkObj [
       ("grants", Json.arr (link.block.grants.map grantJson).toArray),
       ("caveats", Json.arr (link.block.caveats.map caveatJson).toArray),
       ("holder", Json.str (hex link.block.holder)),
-      ("signature", Json.str (hex link.signature))]).toArray)]
+      ("signature", Json.str (hex link.signature))]).toArray)])
 
 /-! ## `token`: bytes, headers, signed bytes, freshness
 
@@ -225,6 +242,9 @@ def run (j : Json) : Except String Json := do
   if let .ok source := j.getObjVal? "encode" then return ← encodeRun source j
   if let .ok value := j.getObjValAs? String "decode" then
     return Json.mkObj [("token", orNull tokenJson (parseAuthorization (bytes value)))]
+  if let .ok rawHex := j.getObjValAs? String "decodeHex" then
+    let raw ← unhex rawHex
+    return Json.mkObj [("token", orNull tokenJson (Format.Token.decode raw))]
   if let .ok source := j.getObjVal? "proof" then
     let proof : Proof := {
       timestamp := ← source.getObjValAs? Nat "timestamp"
@@ -504,24 +524,34 @@ def parseRows (j : Json) (key : String) : Except String (List (Refs.Name × Refs
   (fieldOr (List Json) j key []).mapM fun row => do
     pure (← parseName (← row.getObjValAs? String "name"), ← parseRecord (← row.getObjVal? "record"))
 
+/-- Default 16-byte nonce for legacy test JSON fixtures that omit `"nonce"` /
+`"packNonce"`. Production `Gateway.Shelf` stores an explicit `(packId, nonce)`
+key for every pack and tombstone with no fallback. -/
+private def fixtureNonce : Bytes := List.replicate Format.Keys.nonceBytes 0
+
 def parseShelf (j : Json) : Except String Shelf := do
-  let packRows ← (fieldOr (List Json) j "packs" []).mapM fun row => do
+  let packs ← (fieldOr (List Json) j "packs" []).mapM fun row => do
     match Format.Pack.decodeIndex (← unhex (← row.getObjValAs? String "index")) with
     | some index =>
       let id ← parseDigest (← row.getObjValAs? String "id")
       let nonce ← match optional String row "nonce" with
         | some value => unhex value
-        | none => pure defaultNonce
-      pure ((id, index), (id, nonce))
+        | none => pure fixtureNonce
+      pure ((id, nonce), index)
     | none => throw "not a pack index"
   let tombstones ← (fieldOr (List Json) j "tombstones" []).mapM fun row => do
     let value : Format.Records.Tombstone :=
       ⟨← row.getObjValAs? Nat "epoch", ← row.getObjValAs? Nat "written"⟩
-    pure (← parseDigest (← row.getObjValAs? String "pack"), value,
-      ← row.getObjValAs? Nat "modified")
+    let id ← parseDigest (← row.getObjValAs? String "pack")
+    let nonce ← match optional String row "nonce" with
+      | some value => unhex value
+      | none =>
+        match packs.find? (fun p => p.1.1 == id) with
+        | some p => pure p.1.2
+        | none => pure fixtureNonce
+    pure ((id, nonce), value, ← row.getObjValAs? Nat "modified")
   return {
-    packs := packRows.map (·.1)
-    packNonces := packRows.map (·.2)
+    packs
     tombstones
     refs := ← parseRows j "refs"
     logs := ← parseRows j "logs"
@@ -549,11 +579,11 @@ def parseConfig (j : Json) : Except String Config := do
   let invalidCommits ← digests j "invalidCommits"
   let packNonce ← match optional String config "packNonce" with
     | some value => unhex value
-    | none => pure defaultNonce
+    | none => pure fixtureNonce
   let standard := Collect.Timing.standard
   return {
     verify := verify
-    issuers := (fieldOr (List String) config "issuers" []).map bytes
+    issuers := (fieldOr (List String) config "issuers" []).map symbolicKey
     children := fun id => (objects.lookup id).getD []
     -- A chain of references in an acyclic graph passes through each listed
     -- object at most once and ends at one more.
@@ -567,7 +597,7 @@ def parseConfig (j : Json) : Except String Config := do
     timing := { standard with
       delay := fieldOr Nat config "delay" standard.delay
       skew := fieldOr Nat config "skew" standard.skew }
-    descends := fun new old => ancestry.contains (new, old)
+    descends := fun old new => ancestry.contains (new, old)
     stamp := fun commit => (stamps.lookup commit).getD (⟨[]⟩, 0)
     packNonce := packNonce
     commitValid := fun commit => !invalidCommits.contains commit
@@ -598,9 +628,12 @@ def parseRequest (j : Json) : Except String Request := do
   let token ← match j.getObjVal? "token" with
     | .ok source => some <$> parseToken symbolic source
     | .error _ => pure none
-  let range := match j.getObjValAs? (List Nat) "range" with
-    | .ok [first, length] => some (first, length)
-    | _ => none
+  let range ← match j.getObjVal? "range" with
+    | .error _ | .ok .null => pure none
+    | .ok val =>
+      match fromJson? (α := List Nat) val with
+      | .ok [first, length] => pure (some (first, length))
+      | _ => throw "range must be a pair [offset, length] of natural numbers"
   let unsigned : Request := {
     method, path, query, token, proof := none
     ifMatch := (optional String j "ifMatch").map bytes

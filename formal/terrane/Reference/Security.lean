@@ -177,9 +177,18 @@ def parseGrant (j : Json) : Except String Grant := do
     verbs := ← (← j.getObjValAs? (List String) "verbs").mapM parseVerb
   }
 
+def parseClaims (j : Json) : Except String (List (Bytes × Bytes)) := do
+  let raw := fieldOr (List Json) j "claims" []
+  raw.mapM fun entry => do
+    pure (bytes (← entry.getObjValAs? String "key"), bytes (← entry.getObjValAs? String "value"))
+
 def parseCaveat (j : Json) : Except String Caveat := do
   if let .ok time := j.getObjValAs? Nat "before" then return .before time
   if let .ok source := j.getObjValAs? String "ref" then return .ref (← parsePattern source)
+  if let .ok labels := j.getObjValAs? (List Json) "provenance" then
+    let pairs ← labels.mapM fun entry => do
+      pure (bytes (← entry.getObjValAs? String "key"), bytes (← entry.getObjValAs? String "value"))
+    return .provenance pairs
   let fence ← j.getObjVal? "epoch"
   return .epoch (refName (← fence.getObjValAs? String "ref")) (← fence.getObjValAs? Nat "value")
 
@@ -198,6 +207,7 @@ def parseToken (j : Json) : Except String Token := do
     grants := ← (← j.getObjValAs? (List Json) "grants").mapM parseGrant
     expiry := ← j.getObjValAs? Nat "expiry"
     holder := bytes (← j.getObjValAs? String "holder")
+    claims := ← parseClaims j
   }
   let signature ← parseSignature (← j.getObjVal? "signature") (.root root)
   let mut token : Token := { root, signature, links := [] }
@@ -296,6 +306,10 @@ structure Setting where
   resolve : Path → Option String
   head : String
   selector : Selector String
+  /-- Per-commit optional list of entry names held by that commit's tree;
+  `none` means the fixture did not specify per-commit tree membership (all
+  entries assumed present). -/
+  commitHolds : String → Option (List String)
 
 def parseSelector (j : Json) : Except String (Selector String) := do
   match ← j.getObjValAs? String "kind" with
@@ -318,11 +332,12 @@ def parseSetting (j : Json) : Except String Setting := do
     let id ← row.getObjValAs? String "id"
     let signer ← row.getObjValAs? String "signer"
     let parents ← row.getObjValAs? (List String) "parents"
-    pure (id, signer, parents)
+    let holds := (row.getObjValAs? (List String) "holds").toOption
+    pure (id, signer, parents, holds)
   let ids := commits.map (·.1)
   let head ← j.getObjValAs? String "head"
   known ids head
-  for (_, _, parents) in commits do
+  for (_, _, parents, _) in commits do
     parents.forM (known ids)
   let refs ← (fieldOr (List Json) j "refs" []).mapM fun row => do
     let commit ← row.getObjValAs? String "commit"
@@ -331,12 +346,13 @@ def parseSetting (j : Json) : Except String Setting := do
   return {
     history := {
       signer := fun id => ((commits.lookup id).map (·.1)).getD ""
-      parents := fun id => ((commits.lookup id).map (·.2)).getD []
+      parents := fun id => ((commits.lookup id).map (·.2.1)).getD []
     }
     ids
     resolve := fun name => refs.lookup name
     head
     selector := ← parseSelector (← j.getObjVal? "selector")
+    commitHolds := fun id => (commits.lookup id).bind (·.2.2)
   }
 
 def run (j : Json) : Except String Json := do
@@ -349,9 +365,13 @@ def run (j : Json) : Except String Json := do
     carried.forM (known setting.ids)
     pure (name, (⟨commit, carried⟩ : Origin String))
   -- A parent chain in an acyclic graph is no longer than the commit list.
-  let passes := setting.selector.admits setting.history setting.ids.length setting.ids
-    setting.resolve setting.head
-  let shown := viewItems passes (fun name => (entries.lookup name).getD (Origin.direct "")) entries
+  let holdsFor (name : String) (commit : String) : Bool :=
+    match setting.commitHolds commit with
+    | none => true
+    | some held => held.contains name
+  let shown := entries.filter fun (name, orig) =>
+    setting.selector.admits setting.history setting.ids.length setting.ids
+      setting.resolve setting.head (holdsFor name) orig
   return Json.mkObj [("visible", toJson (shown.map (·.1)))]
 
 def runView (j : Json) : Except String Json := do
@@ -366,8 +386,16 @@ def runView (j : Json) : Except String Json := do
   match ← Reference.Tree.canonicalField j "tree" with
   | .error refusal => return refusal
   | .ok tree =>
+    let decodeSeg (seg : Bytes) : String :=
+      match String.fromUTF8? (ByteArray.mk seg.toArray) with
+      | some s => s
+      | none => String.ofList (seg.map fun b => Char.ofNat b.toNat)
+    let holdsOf (path : Path) (commit : String) : Bool :=
+      match setting.commitHolds commit with
+      | none => true
+      | some held => held.contains (String.intercalate "/" (path.map decodeSeg))
     let keep := setting.selector.keeps setting.history setting.ids.length setting.ids
-      setting.resolve setting.head fun path => introduced.lookup path
+      setting.resolve setting.head holdsOf fun path => introduced.lookup path
     return Json.mkObj [("tree", Reference.Tree.nodeToJson (viewTree keep tree))]
 
 end Trust

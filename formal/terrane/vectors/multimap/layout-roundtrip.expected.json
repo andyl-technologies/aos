@@ -1,0 +1,9 @@
+{
+  "compactLeaseOk": true,
+  "entryValueOk": true,
+  "hotcacheBadPaddingRejected": true,
+  "hotcacheOk": true,
+  "manifestOk": true,
+  "packDirEntryOk": true,
+  "packHintOk": true
+}

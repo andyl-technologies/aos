@@ -113,9 +113,11 @@ theorem writeRef_authorized
     (wrote : writeRef scheme issuers now epochs children fuel token possession s d name verb
       commit = some t) :
     authorize scheme issuers now epochs token ⟨d, some name, verb⟩ possession = true ∧
-      d ∈ token.readable :=
-  have allowed := (writeRef_some wrote).1
-  ⟨allowed, authorized_readable allowed⟩
+      d ∈ token.readable := by
+  obtain ⟨allowed, accepted, -⟩ := writeRef_some wrote
+  refine ⟨allowed, Classical.byContradiction fun hidden => ?_⟩
+  rw [Token.observe, Domains.publish_unreadable fuel s hidden commit] at accepted
+  simp at accepted
 
 /-- Every object of a commit written to a ref of domain `d` is held by `d`
 or by `public`, before the write and after it. A token that reads several
@@ -152,6 +154,6 @@ theorem writeRef_sound
 theorem writeRef_unreadable (hidden : d ∉ token.readable) :
     writeRef scheme issuers now epochs children fuel token possession s d name verb commit =
       none := by
-  simp [writeRef, unreadable_refused hidden]
+  simp [writeRef, Token.observe, Domains.publish_unreadable fuel s hidden commit]
 
 end Terrane.Authz

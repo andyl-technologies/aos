@@ -1,4 +1,5 @@
 import Terrane.Collect.Invariant
+import Terrane.Domains
 
 /-!
 # Garbage collection
@@ -102,16 +103,19 @@ packs an open session just uploaded, which needs `window + skew <= grace`.
 * **Two-phase Mark (`Timing.markBudget`, `markBudget_snapshot`).** A mark is
   taken in two phases:
   - *Phase 1 (Ref Snapshot)*: record the store time `t_start`, `LIST`
-    `<domain>/refs/`, `GET` every ref record (collecting each ref's `head`
-    and active `retired` entries), and record `t_end`. Phase 1 MUST finish
-    strictly within `Timing.markBudget` (`delay - (window + skew + listLag)`,
+    `<e>/refs/` for EVERY disclosure domain `e` with `Domains.mayReference e d = true`
+    (so collecting `public` snapshots `public/refs/` AND every
+    `private/<name>/refs/`; collecting `private/<name>` snapshots only
+    `private/<name>/refs/`), `GET` every ref record (collecting each ref's
+    `head` and active `retired` entries), and record `t_end`. Phase 1 MUST
+    finish strictly within `Timing.markBudget` (`delay - (window + skew + listLag)`,
     3,300 s = 55 minutes under `Timing.standard`), i.e.,
     `t_end < t_start + tm.markBudget`; otherwise the collector MUST abort the
     mark and restart.
   - *Phase 2 (Graph Walk)*: walk the immutable content-addressed object graph
-    from the Phase 1 root commits. Because every object (commit, node,
-    manifest, chunk) is immutable, Phase 2 is unbounded in duration (subject
-    only to renewing the collector lease).
+    from the Phase 1 root commits, installing `Mark.taken := t_start`. Because
+    every object (commit, node, manifest, chunk) is immutable, Phase 2 is
+    unbounded in duration (subject only to renewing the collector lease).
 * **Delete order and orphan tombstone sweep.** When deleting a doomed pack,
   the collector MUST delete keys in the strict order:
   1. `<domain>/packs/<aa>/<id>-<nonce>.idx` (index first, hiding the pack
@@ -181,8 +185,10 @@ theorem Inv.quiet {s : State ι α ρ ω} (noWriters : ∀ w, s.writers w = none
     (noMark : s.mark = none) (noTombstones : ∀ p ∈ s.packs, p.tombstone = none)
     (refPast : ∀ x ∈ s.refs, x.created ≤ s.now)
     (stored : ∀ x ∈ s.refs, ∀ c ∈ x.values tm s.now, ∀ o, Reachable g [c] o →
-      Readable s.packs o) : Inv tm g s where
+      Readable s.packs o)
+    (noMarkStart : s.markStarted = none := by rfl) : Inv tm g s where
   mark_past := fun m hm => by rw [noMark] at hm; cases hm
+  markStart_past := fun t ht => by rw [noMarkStart] at ht; cases ht
   writer_past := fun w session hw => by rw [noWriters] at hw; cases hw
   ref_past := refPast
   tomb_old := fun p hp time ht => by rw [noTombstones p hp] at ht; cases ht
@@ -274,11 +280,12 @@ omit [DecidableEq ι] [DecidableEq α] [DecidableEq ρ] [DecidableEq ω] in
 is. -/
 theorem stale_collector_refused {s : State ι α ρ ω} {epoch : Nat} (stale : epoch ≠ s.lease)
     (i : ι) (objects : List α) :
-    ¬ Allowed tm g s (.mark epoch objects) ∧ ¬ Allowed tm g s (.tombstone epoch i) ∧
+    ¬ Allowed tm g s (.mark epoch objects) ∧ ¬ Allowed tm g s (.markStart epoch) ∧
+      ¬ Allowed tm g s (.markEnd epoch objects) ∧ ¬ Allowed tm g s (.tombstone epoch i) ∧
       ¬ Allowed tm g s (.restore epoch i) ∧ ¬ Allowed tm g s (.delete epoch i) ∧
       ¬ Allowed tm g s (.compact epoch i objects) :=
-  ⟨fun h => stale h.1, fun h => stale h.1, fun h => stale h, fun h => stale h.1,
-    fun h => stale h.1⟩
+  ⟨fun h => stale h.1, fun h => stale h, fun h => stale h.1, fun h => stale h.1,
+    fun h => stale h, fun h => stale h.1, fun h => stale h.1⟩
 
 /-- The lease epoch never falls. -/
 theorem lease_mono (run : Star (Step tm g) s₀ s) : s₀.lease ≤ s.lease := by
@@ -287,9 +294,15 @@ theorem lease_mono (run : Star (Step tm g) s₀ s) : s₀.lease ≤ s.lease := b
   | tail _ step ih =>
     obtain ⟨e, _, rfl⟩ := step
     refine Nat.le_trans ih ?_
-    cases e <;> simp only [apply, State.notes, State.setHead, Nat.le_refl, Nat.le_succ]
-    simp only [State.addPack]
-    split <;> exact Nat.le_refl _
+    cases e with
+    | upload _ _ _ =>
+      simp only [apply, State.notes, State.addPack]
+      split <;> exact Nat.le_refl _
+    | markEnd _ _ =>
+      simp only [apply]
+      split <;> exact Nat.le_refl _
+    | takeover => exact Nat.le_succ _
+    | _ => simp only [apply, State.notes, State.setHead, Nat.le_refl]
 
 /-- Once a collector's epoch is stale it stays stale: it tombstones and
 deletes nothing in any later state. -/
@@ -297,7 +310,8 @@ theorem stale_collector_never_acts (run : Star (Step tm g) s₀ s) {epoch : Nat}
     (stale : epoch < s₀.lease) (i : ι) :
     ¬ Allowed tm g s (.tombstone epoch i) ∧ ¬ Allowed tm g s (.delete epoch i) :=
   have stale' : epoch ≠ s.lease := Nat.ne_of_lt (Nat.lt_of_lt_of_le stale (lease_mono run))
-  ⟨(stale_collector_refused stale' i []).2.1, (stale_collector_refused stale' i []).2.2.2.1⟩
+  ⟨(stale_collector_refused stale' i []).2.2.2.1,
+    (stale_collector_refused stale' i []).2.2.2.2.2.1⟩
 
 /-! ## The grace window and uploads -/
 
@@ -307,7 +321,7 @@ theorem young_never_tombstoned {s : State ι α ρ ω} {epoch : Nat} {p : Pack �
     (hp : p ∈ s.packs) (recent : s.now ≤ p.born + tm.grace) :
     ¬ Allowed tm g s (.tombstone epoch p.id) := by
   rintro ⟨_, m, _, candidate⟩
-  exact Nat.lt_irrefl _ (Nat.lt_of_lt_of_le (candidate.2 p hp rfl).2.1 recent)
+  exact Nat.lt_irrefl _ (Nat.lt_of_lt_of_le (candidate.2 p hp rfl).2.2.1 recent)
 
 omit [DecidableEq ι] [DecidableEq α] [DecidableEq ρ] [DecidableEq ω] in
 /-- A pack uploaded during a session stays resolvable for as long as the
@@ -501,7 +515,8 @@ theorem unretained_swap_unsafe (tm : Timing) :
   have a₃ : Allowed tm g s₂ (.tombstone 0 ()) := by
     refine ⟨rfl, ⟨start, []⟩, rfl, ⟨_, List.mem_singleton.mpr rfl, rfl⟩, fun p hp _ => ?_⟩
     rw [List.mem_singleton.mp hp]
-    exact ⟨rfl, by show 0 + tm.grace < tm.grace + 1; omega, fun _ _ h => nomatch h⟩
+    exact ⟨rfl, by show 0 + tm.grace ≤ tm.grace + 1; omega,
+      by show 0 + tm.grace < tm.grace + 1; omega, fun _ _ h => nomatch h⟩
   have a₄ : Allowed tm g s₃ (.commit false false none () false) :=
     ⟨⟨start, [()], []⟩, rfl, by show start ≤ start + tm.window + tm.skew; omega,
       ⟨(fun x hx => nomatch hx), fun h => absurd rfl h⟩, (fun h => nomatch h),
@@ -535,5 +550,113 @@ theorem unretained_swap_unsafe (tm : Timing) :
       (), rfl, .root (known ())⟩
   · rintro ⟨p, hp, _⟩
     cases hp
+
+/-! ## Cross-domain garbage collection (`Domains.mayReference`) -/
+
+section CrossDomain
+
+private theorem reachable_prepend {g : Graph Digest} {a b z : Digest}
+    (hEdge : b ∈ g.refs a) (hReach : Reachable g [b] z) : Reachable g [a] z := by
+  induction hReach with
+  | root hMem =>
+    simp only [List.mem_singleton] at hMem
+    subst hMem
+    exact .ref (.root (List.mem_singleton.mpr rfl)) hEdge
+  | ref _ hStep ih => exact .ref ih hStep
+
+private theorem domains_reach_snoc {children : Digest → List Digest} {a b c : Digest}
+    (h1 : Domains.Reach children a b) (h2 : c ∈ children b) : Domains.Reach children a c := by
+  induction h1 with
+  | self _ => exact .step h2 (.self _)
+  | step hFirst _ ih => exact .step hFirst (ih h2)
+
+/-- Reachability in `Terrane.Domains` (`Domains.Reach children c x`) coincides
+with reachability in `Terrane.Store` (`Store.Reachable ⟨children⟩ [c] x`). -/
+theorem domains_reach_iff_store_reachable (children : Digest → List Digest) (c x : Digest) :
+    Domains.Reach children c x ↔ Reachable ⟨children⟩ [c] x := by
+  constructor
+  · intro h
+    induction h with
+    | self a => exact .root (List.mem_singleton.mpr rfl)
+    | step hChild _ ih => exact reachable_prepend hChild ih
+  · intro h
+    induction h with
+    | root hMem =>
+      simp only [List.mem_singleton] at hMem
+      subst hMem
+      exact .self _
+    | ref _ hEdge ih => exact domains_reach_snoc ih hEdge
+
+/-- A multi-domain collector state for target domain `d` is a `Collect.State`
+whose ref list carries domain-tagged refs `(e, refPath)` covering every domain
+`e` with `Domains.mayReference e d = true` (when `d = .public`, both `public`
+and every `private/<name>` domain). -/
+def CoversReferencingDomains (d : Domains.Domain)
+    (refsOf : Domains.Domain → List (Ref Path Digest))
+    (s : State ι Digest (Domains.Domain × Path) ω) : Prop :=
+  ∀ e, Domains.mayReference e d = true →
+    ∀ r ∈ refsOf e, ⟨(e, r.name), r.created, r.head, r.retired⟩ ∈ s.refs
+
+/-- Cross-domain GC safety: running `Collect.Step` on a state for target domain
+`d` (in particular `d = .public`) whose ref set covers every domain `e` with
+`Domains.mayReference e d = true` preserves readability of every object
+reachable from every live ref in every referencing domain — including every
+`public` pack referenced by a live `private/<name>` ref. -/
+theorem cross_domain_collect_preserves_public [DecidableEq ι] [DecidableEq ω]
+    {children : Digest → List Digest}
+    {s₀ s : State ι Digest (Domains.Domain × Path) ω}
+    {refsOf : Domains.Domain → List (Ref Path Digest)}
+    (valid : tm.Valid) (init : Inv tm ⟨children⟩ s₀)
+    (run : Star (Step tm ⟨children⟩) s₀ s)
+    (d : Domains.Domain) (covers : CoversReferencingDomains d refsOf s) :
+    ∀ e, Domains.mayReference e d = true →
+      ∀ r ∈ refsOf e, ∀ c, r.head = some c →
+        ∀ x, Domains.Reach children c x → Readable s.packs x := by
+  intro e hMay r hr c hHead x hReach
+  have hRefIn : ⟨(e, r.name), r.created, r.head, r.retired⟩ ∈ s.refs := covers e hMay r hr
+  have hRooted : Rooted ⟨children⟩ s.refs x :=
+    ⟨⟨(e, r.name), r.created, r.head, r.retired⟩, hRefIn, c, hHead,
+      (domains_reach_iff_store_reachable children c x).mp hReach⟩
+  exact reachable_readable valid run init x hRooted
+
+/-- A `public` pack `p` holding an object `x` referenced by a listed ref in any
+`private/<name>` domain is ALWAYS marked live by a cross-domain mark
+(`Complete`) and therefore NEVER satisfies `Candidate` (cannot be tombstoned)
+when `p` is the sole un-tombstoned pack holding `x`. -/
+theorem public_pack_protected_by_private_ref {children : Digest → List Digest}
+    {s : State ι Digest (Domains.Domain × Path) ω}
+    {refsOf : Domains.Domain → List (Ref Path Digest)}
+    (covers : CoversReferencingDomains .public refsOf s)
+    {privName : Bytes} {r : Ref Path Digest} {c x : Digest} {m : Mark Digest}
+    (hr : r ∈ refsOf (.«private» privName)) (hListed : r.created + tm.listLag ≤ s.now)
+    (hHead : r.head = some c) (hReach : Domains.Reach children c x)
+    (hComplete : Complete tm ⟨children⟩ s m.live)
+    {i : ι} {p : Pack ι Digest} (hp : p ∈ s.packs) (hId : p.id = i) (hx : x ∈ p.members)
+    (hSole : ∀ q ∈ s.packs, q.id ≠ i → q.tombstone = none → x ∉ q.members) :
+    ¬ Candidate tm s m i := by
+  have hMay : Domains.mayReference (.«private» privName) .public = true := by
+    simp [Domains.mayReference]
+  have hRefIn : ⟨(.«private» privName, r.name), r.created, r.head, r.retired⟩ ∈ s.refs :=
+    covers (.«private» privName) hMay r hr
+  have hLive : x ∈ m.live :=
+    hComplete _ hRefIn hListed c (mem_values.mpr (.inl hHead)) x
+      ((domains_reach_iff_store_reachable children c x).mp hReach)
+  intro hCand
+  obtain ⟨q, hq, hNe, hNoTomb, hInQ⟩ := (hCand.2 p hp hId).2.2.2 x hx hLive
+  exact hSole q hq hNe hNoTomb hInQ
+
+/-- Connecting cross-domain GC deletion to `Domains.Step.collect`: when no
+member of a pack `pack` in domain `d` is reachable from any ref of any domain
+`e` with `Domains.mayReference e d = true`, removing `pack` from `d` is a
+valid `Domains.Step.collect` transition. -/
+theorem cross_domain_delete_is_domains_step (children : Digest → List Digest)
+    (store : Domains.Store) (d : Domains.Domain) (pack : Digest)
+    (hUnreferenced : ∀ row ∈ (store d).packs, row.1 = pack → ∀ x ∈ row.2,
+      ∀ e ref, Domains.mayReference e d = true → ref ∈ (store e).refs →
+        ¬ Domains.Reach children ref.2 x) :
+    Domains.Step children store (store.removePack d pack) :=
+  Domains.Step.collect store d pack hUnreferenced
+
+end CrossDomain
 
 end Terrane.Collect

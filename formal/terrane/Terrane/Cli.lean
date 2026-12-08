@@ -2,6 +2,7 @@ import Terrane.Ident
 import Terrane.Refs
 import Terrane.Algebra
 import Terrane.Authz
+import Terrane.Format.Token
 
 /-!
 # The command line
@@ -306,22 +307,41 @@ inductive StoreUrl where
 def hostChar (c : Char) : Bool :=
   c.isLower || c.isDigit || c = '.' || c = '-'
 
+/-- Whether `host` is a valid non-empty lowercase hostname or bucket name:
+only `hostChar` characters, not `.` or `..`, and no empty dot-separated label
+(rejecting leading/trailing `.` and `..`). -/
+def validHost (host : Text) : Bool :=
+  !host.isEmpty && host != t!"." && host != t!".." && host.all hostChar &&
+    (splitOn '.' host).all fun label => !label.isEmpty
+
+/-- Whether `authority` is a valid `host` or `host:port` gateway authority
+(`validHost host` and optional decimal port in `1..65535`). -/
+def validGatewayHost (authority : Text) : Bool :=
+  match splitFirst ':' authority with
+  | none => validHost authority
+  | some (host, portText) =>
+    validHost host &&
+      match number? portText with
+      | some port => decide (0 < port && port ≤ 65535)
+      | none => false
+
 /-- Path components with nothing to normalize: none empty, `.`, or `..`, and
 no NUL. -/
 def cleanParts (parts : List Text) : Bool :=
   parts.all fun part => !part.isEmpty && part != t!"." && part != t!".." && !part.contains '\x00'
 
-/-- Reads `bucket` or `bucket/prefix`. -/
+/-- Reads `bucket` or `bucket/prefix`, rejecting `.`, `..`, empty, and
+malformed dot-label bucket names. -/
 def bucket? (rest : Text) : Option (Text × Text) :=
   let (bucket, under) : Text × Text :=
     match splitFirst '/' rest with
     | some (bucket, under) => (bucket, under)
     | none => (rest, [])
-  if !bucket.isEmpty && bucket.all hostChar && (under.isEmpty || cleanParts (splitOn '/' under))
+  if validHost bucket && (under.isEmpty || cleanParts (splitOn '/' under))
   then some (bucket, under) else none
 
 /-- Reads a store URL. A directory path is absolute and already normal. A
-gateway is a host, optionally with a port, and nothing after the `/`. -/
+gateway is a valid `host[:port]`, optionally with a single trailing `/`. -/
 def storeUrl? (raw : Text) : Option StoreUrl :=
   match after t!"file://" raw, after t!"s3://" raw, after t!"gs://" raw, after t!"https://" raw with
   | some path, _, _, _ =>
@@ -332,32 +352,52 @@ def storeUrl? (raw : Text) : Option StoreUrl :=
   | _, _, some rest, _ => (bucket? rest).map fun (bucket, under) => .gs bucket under
   | _, _, _, some rest =>
     let host := if rest.getLast? = some '/' then rest.dropLast else rest
-    if !host.isEmpty && host.all (fun c => hostChar c || c = ':') then some (.gateway host)
+    if validGatewayHost host then some (.gateway host)
     else none
   | _, _, _, _ => none
 
-/-- Reads a disclosure domain: `public`, or the name of a private domain,
-which is 1 to 63 characters of `a-z`, `0-9`, `.`, and `-`, and a valid UTF-8
-protocol name (`validUtf8Name`, which excludes `.` and `..`). -/
+/-- Whether a byte is an ASCII character permitted in a private disclosure
+domain name (`a-z`, `0-9`, `.`, `-`). -/
+def domainByteOk (b : UInt8) : Bool :=
+  (0x61 ≤ b && b ≤ 0x7A) || (0x30 ≤ b && b ≤ 0x39) || b == 0x2E || b == 0x2D
+
+/-- Canonical disclosure-domain validation shared by both `Cli` and `Config`:
+`.public` is valid; `.private name` must be at most 63 bytes of `[a-z0-9.-]`,
+distinct from `"public"`, and satisfy `validUtf8Name` (excluding empty, `.`,
+`..`, `/`, and NUL). -/
+def domainValid : Domains.Domain → Bool
+  | .public => true
+  | .private name =>
+    decide (name.length ≤ 63) &&
+      name != bytes t!"public" &&
+      name.all domainByteOk &&
+      validUtf8Name name
+
+/-- Reads a disclosure domain: `public`, or a private domain passing the
+unified `domainValid` rule (`1..63` bytes of `[a-z0-9.-]`, `≠ "public"`, and
+`validUtf8Name`). -/
 def domain? (raw : Text) : Option Domains.Domain :=
   if raw = t!"public" then some .public
-  else if raw.length ≤ 63 && raw.all hostChar && validUtf8Name (bytes raw) then
-    some (.private (bytes raw))
-  else none
+  else
+    let d := Domains.Domain.private (bytes raw)
+    if domainValid d then some d else none
 
-/-- Every parsed private domain has a valid UTF-8 protocol name, so `.` and
-`..` (and empty, NUL, `/`, or control-byte names) are never accepted as
-disclosure domains. -/
+/-- Every parsed private domain satisfies `domainValid` and `validUtf8Name`, so
+`.` and `..` (and empty, `"public"`, overlong, NUL, `/`, or non-`[a-z0-9.-]`
+names) are never accepted as disclosure domains. -/
 theorem domain?_valid {raw : Text} {name : Bytes}
-    (h : domain? raw = some (.private name)) : validUtf8Name name = true := by
+    (h : domain? raw = some (.private name)) :
+    domainValid (.private name) = true ∧ validUtf8Name name = true := by
   unfold domain? at h
   split at h
   · simp at h
-  · split at h
+  · dsimp only at h
+    split at h
     · next ok =>
       simp only [Option.some.injEq, Domains.Domain.private.injEq] at h
       subst h
-      simp only [Bool.and_eq_true] at ok
+      refine ⟨ok, ?_⟩
+      simp only [domainValid, Bool.and_eq_true] at ok
       exact ok.2
     · simp at h
 
@@ -377,15 +417,68 @@ def verb? (raw : Text) : Option Authz.Verb :=
   else if raw = t!"admin" then some .admin
   else none
 
+/-- Reads a ref-name or WAL pattern, enforcing BOTH `Authz.Pattern.parse` AND
+wire-format `Format.Token.patternValid` (`validUtf8Name` on every literal
+segment, rejecting ASCII control characters `0x01..0x1F`/`0x7F` and wildcard
+literals) as well as the `Format.Token.maxPatternSegments` bound. -/
+def pattern? (raw : Text) : Option Authz.Pattern :=
+  match Authz.Pattern.parse (bytes raw) with
+  | some pat =>
+    if Format.Token.patternValid pat &&
+        decide (pat.segments.length ≤ Format.Token.maxPatternSegments) then
+      some pat
+    else none
+  | none => none
+
+/-- Every parsed pattern satisfies `Format.Token.patternValid` and the wire
+segment-count limit (`Format.Token.maxPatternSegments`). -/
+theorem pattern?_valid {raw : Text} {pat : Authz.Pattern} (h : pattern? raw = some pat) :
+    Format.Token.patternValid pat = true ∧ pat.segments.length ≤ Format.Token.maxPatternSegments := by
+  unfold pattern? at h
+  cases hP : Authz.Pattern.parse (bytes raw) with
+  | none => simp [hP] at h
+  | some p =>
+    simp only [hP] at h
+    split at h
+    · rename_i hOk
+      simp only [Option.some.injEq] at h
+      subst h
+      simp only [Bool.and_eq_true, decide_eq_true_eq] at hOk
+      exact hOk
+    · simp at h
+
 /-- Reads a grant: `PATTERN=VERB[,VERB...]`, split at the first `=`. The
-grant's domain is the one `--domain` names. -/
+grant's domain is the one `--domain` names. Recognizes both ref patterns
+(`heads/**`, `tags/*`) and writer-scoped WAL patterns (`wal/<writerId>`,
+`wal/*`), enforcing wire-format `Format.Token.patternValid` and
+`Format.Token.maxPatternSegments`. -/
 def grant? (raw : Text) : Option (Authz.Pattern × List Authz.Verb) :=
   match splitFirst '=' raw with
   | some (pattern, verbs) =>
-    match Authz.Pattern.parse (bytes pattern), (splitOn ',' verbs).mapM verb? with
+    match pattern? pattern, (splitOn ',' verbs).mapM verb? with
     | some pattern, some verbs => some (pattern, verbs)
     | _, _ => none
   | none => none
+
+/-- Every parsed grant carries a wire-valid pattern (`Format.Token.patternValid`)
+within `Format.Token.maxPatternSegments`. -/
+theorem grant?_patternValid {raw : Text} {pat : Authz.Pattern} {verbs : List Authz.Verb}
+    (h : grant? raw = some (pat, verbs)) :
+    Format.Token.patternValid pat = true ∧ pat.segments.length ≤ Format.Token.maxPatternSegments := by
+  unfold grant? at h
+  cases hs : splitFirst '=' raw with
+  | none => simp [hs] at h
+  | some pair =>
+    simp only [hs] at h
+    cases hp : pattern? pair.1 with
+    | none => simp [hp] at h
+    | some p =>
+      cases hv : (splitOn ',' pair.2).mapM verb? with
+      | none => simp [hp, hv] at h
+      | some vs =>
+        simp only [hp, hv, Option.some.injEq, Prod.mk.injEq] at h
+        obtain ⟨rfl, rfl⟩ := h
+        exact pattern?_valid hp
 
 /-- Reads an epoch caveat: `REF=N`. -/
 def epoch? (raw : Text) : Option (Refs.Name × Nat) :=
@@ -395,6 +488,73 @@ def epoch? (raw : Text) : Option (Refs.Name × Nat) :=
     | some name, some value => some (name, value)
     | _, _ => none
   | none => none
+
+/-- Reads a root claim for `token issue --claim KEY=VALUE`: `KEY` must be a
+valid UTF-8 protocol name (`validUtf8Name`) and `VALUE` must be valid NUL-free
+UTF-8, matching `Format.Token.claimsValid`. -/
+def claim? (raw : Text) : Option (Bytes × Bytes) :=
+  match splitFirst '=' raw with
+  | some (key, value) =>
+    let kb := bytes key
+    let vb := bytes value
+    if validUtf8Name kb && validUtf8 vb && !vb.contains 0x00 then some (kb, vb)
+    else none
+  | none => none
+
+/-- Reads a provenance caveat requirement for `token attenuate --provenance
+QUALIFIED_KEY=VALUE`: `QUALIFIED_KEY` must satisfy
+`Format.Token.provenanceKeyValid` (`origin.<validUtf8Name>` or
+`endorsed.<validUtf8Name>`, forbidding `local.*` and unscoped keys) and
+`VALUE` must be valid NUL-free UTF-8, matching
+`Format.Token.provenanceLabelsValid`. -/
+def provenance? (raw : Text) : Option (Bytes × Bytes) :=
+  match splitFirst '=' raw with
+  | some (key, value) =>
+    let kb := bytes key
+    let vb := bytes value
+    if Format.Token.provenanceKeyValid kb && validUtf8 vb && !vb.contains 0x00 then some (kb, vb)
+    else none
+  | none => none
+
+/-- Writer-scoped WAL grant patterns (`wal/<writerId>=commit`) are accepted
+by `grant?`. -/
+theorem grant?_wal_accepted : (grant? t!"wal/writer-1=commit").isSome = true := by decide
+
+/-- Every parsed `--claim` produces a valid UTF-8 protocol name key and
+NUL-free valid UTF-8 value. -/
+theorem claim?_valid {raw : Text} {k v : Bytes} (h : claim? raw = some (k, v)) :
+    validUtf8Name k = true ∧ validUtf8 v = true ∧ (0x00 : UInt8) ∉ v := by
+  unfold claim? at h
+  cases hs : splitFirst '=' raw with
+  | none => simp [hs] at h
+  | some pair =>
+    simp only [hs] at h
+    split at h
+    · next ok =>
+      simp only [Option.some.injEq, Prod.mk.injEq] at h
+      obtain ⟨rfl, rfl⟩ := h
+      simp only [Bool.and_eq_true, Bool.not_eq_true', List.contains_eq_mem,
+        decide_eq_false_iff_not] at ok
+      exact ⟨ok.1.1, ok.1.2, ok.2⟩
+    · simp at h
+
+/-- Every parsed `--provenance` requirement carries a valid `origin.*` or
+`endorsed.*` key and a NUL-free valid UTF-8 value. -/
+theorem provenance?_valid {raw : Text} {k v : Bytes} (h : provenance? raw = some (k, v)) :
+    Format.Token.provenanceKeyValid k = true ∧ validUtf8 v = true ∧ (0x00 : UInt8) ∉ v := by
+  unfold provenance? at h
+  cases hs : splitFirst '=' raw with
+  | none => simp [hs] at h
+  | some pair =>
+    simp only [hs] at h
+    split at h
+    · next ok =>
+      simp only [Option.some.injEq, Prod.mk.injEq] at h
+      obtain ⟨rfl, rfl⟩ := h
+      simp only [Bool.and_eq_true, Bool.not_eq_true', List.contains_eq_mem,
+        decide_eq_false_iff_not] at ok
+      exact ⟨ok.1.1, ok.1.2, ok.2⟩
+    · simp at h
 
 /-- The kind of a positional argument or of a flag's value. -/
 inductive Kind where
@@ -418,12 +578,16 @@ inductive Kind where
   | policy
   /-- A decimal number. -/
   | number
-  /-- `PATTERN=VERB[,VERB...]`. -/
+  /-- `PATTERN=VERB[,VERB...]` (ref or `wal/<writerId>` pattern). -/
   | grant
-  /-- A ref-name pattern. -/
+  /-- A ref-name or WAL pattern. -/
   | pattern
   /-- `REF=N`. -/
   | epoch
+  /-- `KEY=VALUE` root claim for `token issue --claim`. -/
+  | claim
+  /-- `(origin|endorsed).<name>=VALUE` provenance caveat for `token attenuate --provenance`. -/
+  | provenance
   /-- A cache surface: `reapi`, `oci`, or `actions`. -/
   | cache
   /-- Anything. -/
@@ -443,10 +607,21 @@ def accepts : Kind → Text → Bool
   | .policy, raw => (policy? raw).isSome
   | .number, raw => (number? raw).isSome
   | .grant, raw => (grant? raw).isSome
-  | .pattern, raw => (Authz.Pattern.parse (bytes raw)).isSome
+  | .pattern, raw => (pattern? raw).isSome
   | .epoch, raw => (epoch? raw).isSome
+  | .claim, raw => (claim? raw).isSome
+  | .provenance, raw => (provenance? raw).isSome
   | .cache, raw => raw = t!"reapi" || raw = t!"oci" || raw = t!"actions"
   | .text, _ => true
+
+/-- Every text accepted by `Kind.pattern` parses to a wire-valid pattern
+(`Format.Token.patternValid`) within `Format.Token.maxPatternSegments`. -/
+theorem accepts_pattern_valid {raw : Text} (h : accepts .pattern raw = true) :
+    ∃ pat, pattern? raw = some pat ∧ Format.Token.patternValid pat = true ∧
+      pat.segments.length ≤ Format.Token.maxPatternSegments := by
+  simp only [accepts, Option.isSome_iff_exists] at h
+  obtain ⟨pat, hPat⟩ := h
+  exact ⟨pat, hPat, pattern?_valid hPat⟩
 
 /-! ## Commands -/
 
@@ -559,11 +734,12 @@ def commands : List Command :=
       [switch t!"writable", switch t!"image"]⟩,
    ⟨[t!"unmount"], [arg t!"dir" .path], []⟩,
    ⟨[t!"token", t!"issue"], [],
-      [one t!"subject" .text, many t!"grant" .grant, one t!"expires" .number,
-       one t!"holder" .path, one t!"key" .path, one t!"output" .path]⟩,
+      [one t!"subject" .text, many t!"grant" .grant, many t!"claim" .claim,
+       one t!"expires" .number, one t!"holder" .path, one t!"key" .path, one t!"output" .path]⟩,
    ⟨[t!"token", t!"attenuate"], [arg t!"file" .path],
       [many t!"grant" .grant, one t!"before" .number, one t!"within" .pattern,
-       one t!"epoch" .epoch, one t!"holder" .path, one t!"output" .path]⟩,
+       one t!"epoch" .epoch, many t!"provenance" .provenance, one t!"holder" .path,
+       one t!"output" .path]⟩,
    ⟨[t!"token", t!"show"], [arg t!"file" .path], []⟩,
    ⟨[t!"gc"], [], [switch t!"dry-run"]⟩,
    ⟨[t!"retain"], [arg t!"cache" .cache], [one t!"age" .number, switch t!"dry-run"]⟩,
@@ -689,7 +865,39 @@ structure Scan where
   flags : List (Text × Option Text)
   deriving Repr, DecidableEq
 
-/-- Records one use of a flag, after checking its value. -/
+/-- Cross-flag validation run when adding a repeatable flag:
+* `--claim` forbids duplicate claim keys (aligning with strict key ordering in
+  `Format.Token.claimsValid`) and caps total claims at `Format.Token.maxClaims`.
+* `--provenance` forbids duplicate `(key, value)` pairs and caps total
+  provenance caveats at `Format.Token.maxClaims`.
+* `--grant` caps total grants per block at `Format.Token.maxGrantsPerBlock`. -/
+def flagUseAllowed (flag : Flag) (raw : Text) (used : List (Text × Option Text)) : Bool :=
+  let priorCount := (used.filter fun u => u.1 == flag.long).length
+  match flag.value with
+  | some .claim =>
+    match claim? raw with
+    | none => false
+    | some (k, _) =>
+      decide (priorCount < Format.Token.maxClaims) &&
+        !(used.any fun u =>
+          u.1 == flag.long &&
+            match u.2.bind claim? with
+            | some (k', _) => k' == k
+            | none => false)
+  | some .provenance =>
+    match provenance? raw with
+    | none => false
+    | some kv =>
+      decide (priorCount < Format.Token.maxClaims) &&
+        !(used.any fun u =>
+          u.1 == flag.long &&
+            match u.2.bind provenance? with
+            | some kv' => kv' == kv
+            | none => false)
+  | some .grant => decide (priorCount < Format.Token.maxGrantsPerBlock)
+  | _ => true
+
+/-- Records one use of a flag, after checking its value and cross-flag rules. -/
 def addFlag (flag : Flag) (value : Option Text) (acc : Scan) : Except Error Scan :=
   if !flag.many && acc.flags.any (fun used => used.1 = flag.long) then
     .error (.repeated flag.long)
@@ -699,7 +907,8 @@ def addFlag (flag : Flag) (value : Option Text) (acc : Scan) : Except Error Scan
     | none, some _ => .error (.unexpectedValue flag.long)
     | some _, none => .error (.missingValue flag.long)
     | some kind, some raw =>
-      if accepts kind raw then .ok { acc with flags := acc.flags ++ [(flag.long, some raw)] }
+      if accepts kind raw && flagUseAllowed flag raw acc.flags then
+        .ok { acc with flags := acc.flags ++ [(flag.long, some raw)] }
       else .error (.badValue flag.long raw)
 
 /-- Scans the tokens after the command's words against the flags it
@@ -800,6 +1009,7 @@ theorem addFlag_declared {flags : List Flag} {flag : Flag} {value : Option Text}
         simp only [takes] at h
         split at h
         · next accepted =>
+          simp only [Bool.and_eq_true] at accepted
           simp only [Except.ok.injEq] at h
           subst h
           intro use inFlags
@@ -807,7 +1017,7 @@ theorem addFlag_declared {flags : List Flag} {flag : Flag} {value : Option Text}
           · exact declared use old
           · rw [List.mem_singleton] at new
             subst new
-            exact ⟨flag, mem, rfl, by simpa [takes] using accepted⟩
+            exact ⟨flag, mem, rfl, by simpa [takes] using accepted.1⟩
         · simp at h
 
 /-- Recording a flag leaves the positional arguments alone. -/
@@ -899,6 +1109,240 @@ theorem scan_sound {flags : List Flag} :
             · exact plain a old
             · rw [List.mem_singleton] at new
               exact new ▸ noDash
+
+/-- Cross-flag invariants enforced by `flagUseAllowed` across every repeatable
+token flag in `flags`:
+* `--claim` values are bounded by `Format.Token.maxClaims` and have unique keys;
+* `--provenance` values are bounded by `Format.Token.maxClaims` and have unique
+  `(key, value)` pairs;
+* `--grant` values are bounded by `Format.Token.maxGrantsPerBlock`. -/
+def FlagLimits (flags : List Flag) (used : List (Text × Option Text)) : Prop :=
+  ∀ flag ∈ flags,
+    let uses := used.filter fun u => u.1 == flag.long
+    match flag.value with
+    | some .claim =>
+      uses.length ≤ Format.Token.maxClaims ∧
+        (uses.filterMap fun u => u.2.bind fun raw => (claim? raw).map Prod.fst).Nodup
+    | some .provenance =>
+      uses.length ≤ Format.Token.maxClaims ∧
+        (uses.filterMap fun u => u.2.bind provenance?).Nodup
+    | some .grant =>
+      uses.length ≤ Format.Token.maxGrantsPerBlock
+    | _ => True
+
+private theorem eq_of_long_eq {flags : List Flag} {f₁ f₂ : Flag}
+    (hNodup : (flags.map (·.long)).Nodup) (h₁ : f₁ ∈ flags) (h₂ : f₂ ∈ flags)
+    (hEq : f₁.long = f₂.long) : f₁ = f₂ := by
+  induction flags with
+  | nil => cases h₁
+  | cons hd tl ih =>
+    simp only [List.map_cons, List.nodup_cons] at hNodup
+    rcases List.mem_cons.mp h₁ with rfl | h₁'
+    · rcases List.mem_cons.mp h₂ with rfl | h₂'
+      · rfl
+      · exact absurd (hEq ▸ List.mem_map.mpr ⟨f₂, h₂', rfl⟩) hNodup.1
+    · rcases List.mem_cons.mp h₂ with rfl | h₂'
+      · exact absurd (hEq.symm ▸ List.mem_map.mpr ⟨f₁, h₁', rfl⟩) hNodup.1
+      · exact ih hNodup.2 h₁' h₂'
+
+private theorem nodup_append_singleton {α : Type} {xs : List α} {x : α}
+    (hNodup : xs.Nodup) (hNotMem : x ∉ xs) : (xs ++ [x]).Nodup := by
+  rw [List.nodup_append]
+  refine ⟨hNodup, List.nodup_cons.mpr ⟨by simp, List.nodup_nil⟩, ?_⟩
+  intro a ha b hb hEq
+  rw [List.mem_singleton] at hb
+  subst hb
+  exact hNotMem (hEq ▸ ha)
+
+/-- Recording a flag preserves all cross-flag uniqueness and cardinality bounds. -/
+theorem addFlag_limits {flags : List Flag} {flag : Flag} {value : Option Text} {acc out : Scan}
+    (hNodup : (flags.map (·.long)).Nodup) (mem : flag ∈ flags)
+    (limits : FlagLimits flags acc.flags) (h : addFlag flag value acc = .ok out) :
+    FlagLimits flags out.flags := by
+  unfold addFlag at h
+  split at h
+  · simp at h
+  · cases takes : flag.value with
+    | none =>
+      cases value with
+      | some _ => simp [takes] at h
+      | none =>
+        simp only [takes, Except.ok.injEq] at h
+        subst h
+        intro f hf
+        have hPrior := limits f hf
+        by_cases hLong : flag.long = f.long
+        · have hSame : flag = f := eq_of_long_eq hNodup mem hf hLong
+          subst hSame
+          simp [takes]
+        · have hNe : (flag.long == f.long) = false := beq_false_of_ne hLong
+          simpa [List.filter_append, hNe] using hPrior
+    | some kind =>
+      cases value with
+      | none => simp [takes] at h
+      | some raw =>
+        simp only [takes] at h
+        split at h
+        · next accepted =>
+          simp only [Bool.and_eq_true] at accepted
+          simp only [Except.ok.injEq] at h
+          subst h
+          intro f hf
+          have hPrior := limits f hf
+          by_cases hLong : flag.long = f.long
+          · have hSame : flag = f := eq_of_long_eq hNodup mem hf hLong
+            subst hSame
+            have hAllowed := accepted.2
+            unfold flagUseAllowed at hAllowed
+            simp only [takes] at hAllowed ⊢
+            cases kind with
+            | claim =>
+              cases hCl : claim? raw with
+              | none => simp [hCl] at hAllowed
+              | some kv =>
+                rcases kv with ⟨k, v⟩
+                simp only [hCl, Bool.and_eq_true, decide_eq_true_eq, Bool.not_eq_true',
+                  List.any_eq_false] at hAllowed
+                simp only [takes] at hPrior
+                refine ⟨?_, ?_⟩
+                · simp only [List.filter_append, List.filter_cons, List.filter_nil,
+                    beq_self_eq_true, ↓reduceIte, List.length_append, List.length_cons,
+                    List.length_nil]
+                  exact hAllowed.1
+                · simp only [List.filter_append, List.filter_cons, List.filter_nil,
+                    beq_self_eq_true, ↓reduceIte, List.filterMap_append, List.filterMap_cons,
+                    List.filterMap_nil, Option.bind_some, hCl, Option.map_some]
+                  refine nodup_append_singleton hPrior.2 ?_
+                  intro hIn
+                  simp only [List.mem_filterMap, List.mem_filter, beq_iff_eq] at hIn
+                  obtain ⟨u, ⟨huMem, huLong⟩, huBind⟩ := hIn
+                  have hNo := hAllowed.2 u huMem
+                  simp only [huLong, beq_self_eq_true] at hNo
+                  cases hU2 : u.2.bind claim? with
+                  | none =>
+                    cases hOpt : u.2 with
+                    | none => simp [hOpt] at huBind
+                    | some r' =>
+                      simp only [hOpt, Option.bind_some] at hU2 huBind
+                      simp [hU2] at huBind
+                  | some kv' =>
+                    rcases kv' with ⟨k', v'⟩
+                    have hEq : k' = k := by
+                      cases hOpt : u.2 with
+                      | none => simp [hOpt] at huBind
+                      | some r' =>
+                        simp only [hOpt, Option.bind_some] at hU2 huBind
+                        simp only [hU2, Option.map_some, Option.some.injEq] at huBind
+                        exact huBind
+                    simp [hU2, hEq] at hNo
+            | provenance =>
+              cases hPr : provenance? raw with
+              | none => simp [hPr] at hAllowed
+              | some kv =>
+                simp only [hPr, Bool.and_eq_true, decide_eq_true_eq, Bool.not_eq_true',
+                  List.any_eq_false] at hAllowed
+                simp only [takes] at hPrior
+                refine ⟨?_, ?_⟩
+                · simp only [List.filter_append, List.filter_cons, List.filter_nil,
+                    beq_self_eq_true, ↓reduceIte, List.length_append, List.length_cons,
+                    List.length_nil]
+                  exact hAllowed.1
+                · simp only [List.filter_append, List.filter_cons, List.filter_nil,
+                    beq_self_eq_true, ↓reduceIte, List.filterMap_append, List.filterMap_cons,
+                    List.filterMap_nil, Option.bind_some, hPr]
+                  refine nodup_append_singleton hPrior.2 ?_
+                  intro hIn
+                  simp only [List.mem_filterMap, List.mem_filter, beq_iff_eq] at hIn
+                  obtain ⟨u, ⟨huMem, huLong⟩, huBind⟩ := hIn
+                  have hNo := hAllowed.2 u huMem
+                  simp only [huLong, beq_self_eq_true, huBind] at hNo
+                  exact hNo ⟨trivial, trivial⟩
+            | grant =>
+              simp only [decide_eq_true_eq] at hAllowed
+              simp only [List.filter_append, List.filter_cons, List.filter_nil,
+                beq_self_eq_true, ↓reduceIte, List.length_append, List.length_cons,
+                List.length_nil]
+              exact hAllowed
+            | _ => trivial
+          · have hNe : (flag.long == f.long) = false := beq_false_of_ne hLong
+            simpa [List.filter_append, hNe] using hPrior
+        · simp at h
+
+/-- Scanning preserves all cross-flag uniqueness and cardinality bounds. -/
+theorem scan_limits {flags : List Flag} (hNodup : (flags.map (·.long)).Nodup) :
+    ∀ (tokens : List Text) (pending : Option Flag) (acc out : Scan),
+      (∀ flag, pending = some flag → flag ∈ flags) → FlagLimits flags acc.flags →
+      scan flags tokens pending acc = .ok out →
+      FlagLimits flags out.flags := by
+  intro tokens
+  induction tokens with
+  | nil =>
+    intro pending acc out _ limits h
+    cases pending with
+    | none =>
+      simp only [scan, Except.ok.injEq] at h
+      exact h ▸ limits
+    | some _ => simp [scan] at h
+  | cons token rest ih =>
+    intro pending acc out known limits h
+    cases pending with
+    | some flag =>
+      simp only [scan] at h
+      split at h
+      · simp at h
+      · cases added : addFlag flag (some token) acc with
+        | error _ => simp [added] at h
+        | ok acc' =>
+          simp only [added] at h
+          exact ih none acc' out (by simp)
+            (addFlag_limits hNodup (known flag rfl) limits added) h
+    | none =>
+      simp only [scan] at h
+      split at h
+      · simp only [Except.ok.injEq] at h
+        exact h ▸ limits
+      · split at h
+        · split at h
+          · simp at h
+          · next flag found =>
+            have mem := List.mem_of_find?_eq_some found
+            split at h
+            · exact ih (some flag) acc out (fun other eq => by cases eq; exact mem) limits h
+            · next inline _ _ _ =>
+              cases added : addFlag flag inline acc with
+              | error _ => simp [added] at h
+              | ok acc' =>
+                simp only [added] at h
+                exact ih none acc' out (by simp) (addFlag_limits hNodup mem limits added) h
+        · split at h
+          · simp at h
+          · exact ih none { acc with args := acc.args ++ [token] } out (by simp) limits h
+
+/-- Every parsed command line enforces cross-flag token bounds: unique `--claim`
+keys (≤ `Format.Token.maxClaims`), unique `--provenance` `(key, value)` pairs
+(≤ `Format.Token.maxClaims`), and ≤ `Format.Token.maxGrantsPerBlock` grants. -/
+theorem parse_flag_limits {tokens : List Text} {invocation : Invocation}
+    (h : parse tokens = .ok invocation) :
+    FlagLimits invocation.command.allFlags invocation.flags := by
+  unfold parse at h
+  split at h
+  · simp at h
+  · next command rest chosen =>
+    split at h
+    · simp at h
+    · next scanned ran =>
+      split at h
+      · simp at h
+      · simp only [Except.ok.injEq] at h
+        subst h
+        have hNodup := flags_distinct command (choose_exact chosen).1
+        have hEmpty : FlagLimits command.allFlags [] := by
+          intro f _
+          cases f.value with
+          | none => trivial
+          | some kind =>
+            cases kind <;> simp [Format.Token.maxClaims, Format.Token.maxGrantsPerBlock]
+        exact scan_limits hNodup rest none _ scanned (by simp) hEmpty ran
 
 /-- A parsed command line uses only flags its command accepts, each with a
 value exactly when it takes one, and that value acceptable for its kind. An

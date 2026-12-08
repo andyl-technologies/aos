@@ -189,11 +189,18 @@ theorem actions_corrupt_side_aborts_sweep (contents : Contents) (age now : Nat)
   simp [actionsCommit, corrupt]
 
 /-- The stamp a gateway gives a key of a version: the written time of the
-entry's path, from the tree's side file and history. This is the `stamp`
-that `Actions.lookup` takes. -/
+entry's path, from the tree's side file and history. Returns `none` (failing
+closed) if `.terrane/used` is corrupt rather than silently falling back to an
+empty side file with timestamp `0`. -/
 def stampOf (contents : Contents) (tree : Node) (added : Path → Option Nat) (version : Bytes) :
-    Bytes → Nat :=
-  fun key => stamp ((sideOf contents tree).getD []) added (Actions.entryPath version key)
+    Option (Bytes → Nat) :=
+  (sideOf contents tree).map fun side key => stamp side added (Actions.entryPath version key)
+
+/-- A corrupt `.terrane/used` causes `stampOf` to fail closed with `none`. -/
+theorem stampOf_corrupt_none (contents : Contents) (added : Path → Option Nat) (version : Bytes)
+    {tree : Node} (corrupt : sideOf contents tree = none) :
+    stampOf contents tree added version = none := by
+  simp [stampOf, corrupt]
 
 /-- The published tree shows what the swept tree shows. -/
 theorem actions_commit_project {contents : Contents} {age now : Nat} {added : Path → Option Nat}
@@ -273,41 +280,49 @@ theorem cleanPath_entry {contents : Contents} {tree : Node} {version key : Bytes
 history's answer on the new ref, where the retention commit is the first
 commit and so added nothing. -/
 theorem actions_commit_stamp {contents : Contents} {age now : Nat} {added : Path → Option Nat}
-    {tree : Node} {removed : List ActionsEntry} {published : Node}
-    (canon : Canonical tree)
+    {tree : Node} {side : Side} {removed : List ActionsEntry} {published : Node}
+    (canon : Canonical tree) (readable : sideOf contents tree = some side)
+    (addedBounded : ∀ p t, added p = some t → t < Cbor.limit)
     (committed : actionsCommit contents age now added tree = some (removed, published))
     {after : Path → Option Nat} {version key : Bytes}
     (first : after (Actions.entryPath version key) = none)
     (present : (Actions.project contents published version key).isSome = true) :
-    stampOf contents published after version key = stampOf contents tree added version key := by
-  cases readable : sideOf contents tree with
-  | none => simp [actionsCommit, readable] at committed
-  | some side =>
-    have swept : (Actions.project contents
-        (actionsRetain contents age now side added tree).2 version key).isSome = true := by
-      rw [← actions_commit_project readable committed]
-      exact present
-    have norm : Actions.normalizeKey key = key := by
-      simp only [Actions.project] at swept
-      split at swept
-      · next h =>
-        simp only [Bool.and_eq_true, decide_eq_true_eq] at h
-        exact h.2
-      · cases swept
-    have canonSwept : Canonical (actionsRetain contents age now side added tree).2 :=
-      retain_wellFormed (Actions.lawful contents) actionsDelete _ _ canon
-    have listed := actions_complete contents canonSwept ⟨version, key, norm⟩ swept
-    have survives : Actions.entryPath version key ∈
-        ((actionsEntries contents
-          (actionsRetain contents age now side added tree).2).map
-            actionsPath).filter cleanPath :=
-      List.mem_filter.mpr ⟨List.mem_map.mpr ⟨⟨version, key, norm⟩, listed, rfl⟩,
-        cleanPath_entry swept⟩
-    simp only [actionsCommit, readable, Option.map_some, Option.some.injEq,
-      Prod.mk.injEq] at committed
-    rw [← committed.2]
-    simp only [stampOf, readable, sideOf_squashTree, Option.getD_some]
-    exact squash_stamp side added survives first
+    ∃ sBefore sAfter,
+      stampOf contents tree added version = some sBefore ∧
+      stampOf contents published after version = some sAfter ∧
+      sAfter key = sBefore key := by
+  have swept : (Actions.project contents
+      (actionsRetain contents age now side added tree).2 version key).isSome = true := by
+    rw [← actions_commit_project readable committed]
+    exact present
+  have norm : Actions.normalizeKey key = key := by
+    simp only [Actions.project] at swept
+    split at swept
+    · next h =>
+      simp only [Bool.and_eq_true, decide_eq_true_eq] at h
+      exact h.2
+    · cases swept
+  have canonSwept : Canonical (actionsRetain contents age now side added tree).2 :=
+    retain_wellFormed (Actions.lawful contents) actionsDelete _ _ canon
+  have listed := actions_complete contents canonSwept ⟨version, key, norm⟩ swept
+  have survives : Actions.entryPath version key ∈
+      ((actionsEntries contents
+        (actionsRetain contents age now side added tree).2).map
+          actionsPath).filter cleanPath :=
+    List.mem_filter.mpr ⟨List.mem_map.mpr ⟨⟨version, key, norm⟩, listed, rfl⟩,
+      cleanPath_entry swept⟩
+  have sideBounded : ∀ row ∈ side, row.time < Cbor.limit :=
+    fun row hr => (sideOf_clean readable row hr).2.2
+  simp only [actionsCommit, readable, Option.map_some, Option.some.injEq,
+    Prod.mk.injEq] at committed
+  rw [← committed.2]
+  refine ⟨fun k => stamp side added (Actions.entryPath version k),
+    fun k => stamp (squash side added (((actionsEntries contents
+      (actionsRetain contents age now side added tree).2).map actionsPath).filter cleanPath))
+      after (Actions.entryPath version k),
+    by simp [stampOf, readable],
+    by simp [stampOf, sideOf_squashTree _ _ _ _ _ sideBounded addedBounded], ?_⟩
+  exact squash_stamp side added survives first
 
 /-- A lookup is not disturbed by a retention commit. If it answered with an
 entry that was not expired, it gives the same key and archive on the
@@ -315,20 +330,47 @@ published tree, with stamps read from the published side file. -/
 theorem actions_commit_lookup {contents : Contents} {age now : Nat} {added : Path → Option Nat}
     {tree : Node} {side : Side} {removed : List ActionsEntry} {published : Node}
     (canon : Canonical tree) (readable : sideOf contents tree = some side)
+    (addedBounded : ∀ p t, added p = some t → t < Cbor.limit)
     (committed : actionsCommit contents age now added tree = some (removed, published))
     {after : Path → Option Nat} {version : Bytes}
     (first : ∀ key, after (Actions.entryPath version key) = none)
+    {sBefore : Bytes → Nat}
+    (hBefore : stampOf contents tree added version = some sBefore)
     {key found archive : Bytes} {restoreKeys : List Bytes}
-    (hit : Actions.lookup contents tree (stampOf contents tree added version) version key
-      restoreKeys = some (found, archive))
+    (hit : Actions.lookup contents tree sBefore version key restoreKeys = some (found, archive))
     (young : expired age now side added (Actions.entryPath version found) = false) :
-    Actions.lookup contents published (stampOf contents published after version) version key
-        restoreKeys =
-      some (found, archive) := by
+    ∃ sAfter,
+      stampOf contents published after version = some sAfter ∧
+      Actions.lookup contents published sAfter version key restoreKeys = some (found, archive) := by
+  have sideBounded : ∀ row ∈ side, row.time < Cbor.limit :=
+    fun row hr => (sideOf_clean readable row hr).2.2
+  have hPub : ∃ sAfter, stampOf contents published after version = some sAfter ∧
+      ∀ other, (Actions.project contents published version other).isSome = true →
+        sAfter other = sBefore other := by
+    simp only [stampOf, readable, Option.map_some, Option.some.injEq] at hBefore
+    subst hBefore
+    simp only [actionsCommit, readable, Option.map_some, Option.some.injEq,
+      Prod.mk.injEq] at committed
+    refine ⟨fun k => stamp (squash side added (((actionsEntries contents
+        (actionsRetain contents age now side added tree).2).map actionsPath).filter cleanPath))
+        after (Actions.entryPath version k), ?_, fun other present => ?_⟩
+    · rw [← committed.2]
+      simp [stampOf, sideOf_squashTree _ _ _ _ _ sideBounded addedBounded]
+    · have hComm' : actionsCommit contents age now added tree = some (removed, published) := by
+        simp [actionsCommit, readable, committed.1, committed.2]
+      obtain ⟨sB, sA, hsB, hsA, hEq⟩ :=
+        actions_commit_stamp canon readable addedBounded hComm' (first other) present
+      simp only [stampOf, readable, Option.map_some, Option.some.injEq] at hsB
+      rw [← committed.2] at hsA
+      simp only [stampOf, sideOf_squashTree _ _ _ _ _ sideBounded addedBounded,
+        Option.map_some, Option.some.injEq] at hsA
+      rw [hsA, hsB]
+      exact hEq
+  obtain ⟨sAfter, hsAfter, hSameStamp⟩ := hPub
+  refine ⟨sAfter, hsAfter, ?_⟩
   refine Actions.lookup_survives canon (actions_commit_canonical canon committed)
     (fun other present => actions_commit_keeps canon committed present)
-    (fun other present => actions_commit_stamp canon committed (first other) present)
-    hit ?_
+    hSameStamp hit ?_
   have before : (Actions.project contents tree version found).isSome = true := by
     simp only [Actions.lookup, Option.bind_eq_some_iff, Option.map_eq_some_iff,
       Prod.mk.injEq] at hit
@@ -350,12 +392,16 @@ theorem actions_commit_lookup {contents : Contents} {age now : Nat} {added : Pat
 /-- An entry committed after a carried entry's time is preferred to it. Both
 stamps are in one order: `fresh` was added by a commit at `time`, and `old`
 has only its carried time. -/
-theorem newer_beats_carried (contents : Contents) (tree : Node) {added : Path → Option Nat}
-    {version fresh old : Bytes} {time : Nat}
+theorem newer_beats_carried (contents : Contents) (tree : Node) {side : Side}
+    (readable : sideOf contents tree = some side) {added : Path → Option Nat}
+    {version fresh old : Bytes} {time : Nat} {s : Bytes → Nat}
+    (hs : stampOf contents tree added version = some s)
     (new : added (Actions.entryPath version fresh) = some time)
     (carried : added (Actions.entryPath version old) = none)
-    (later : timeOf true ((sideOf contents tree).getD []) (Actions.entryPath version old) < time) :
-    Actions.beats (stampOf contents tree added version) fresh old = true := by
-  simp [Actions.beats, stampOf, stamp, new, carried, later]
+    (later : timeOf true side (Actions.entryPath version old) < time) :
+    Actions.beats s fresh old = true := by
+  simp only [stampOf, readable, Option.map_some, Option.some.injEq] at hs
+  subst hs
+  simp [Actions.beats, stamp, new, carried, later]
 
 end Terrane.Cache.Retention

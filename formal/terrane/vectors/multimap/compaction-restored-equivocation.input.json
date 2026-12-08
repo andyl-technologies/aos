@@ -1,0 +1,8 @@
+{
+ "op": "compactionEdge",
+ "observedMaxEpoch": 7,
+ "newHolder": "compactor-restored",
+ "storeNow": 1000,
+ "newTerm": 600,
+ "margin": 30
+}

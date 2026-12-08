@@ -141,6 +141,7 @@ theorem split_domain {key : Key} {d : Domain} {tail : List Bytes}
   | probe nonce => exact absurd parts (outside (by decide) (by decide))
   | lease => exact absurd parts (outside (by decide) (by decide))
   | tombstone d' id nonce => exact absurd parts (outside (by decide) (by decide))
+  | walTombstone d' writer id nonce => exact absurd parts (outside (by decide) (by decide))
   | pack d' id nonce =>
     obtain ⟨rfl, rfl⟩ := domainParts_append_inj parts
     exact .inl ⟨id, nonce, rfl, rfl⟩
@@ -224,12 +225,45 @@ theorem list_trash {key : Key} (valid : key.valid = true) :
     | probe nonce => exact absurd (List.cons.inj parts).1 (by decide)
     | lease => exact absurd (List.cons.inj (List.cons.inj parts).2).1 (by decide)
     | tombstone d id nonce => exact ⟨d, id, nonce, rfl⟩
+    | walTombstone _ _ _ _ => exact absurd (List.cons.inj (List.cons.inj parts).2).1 (by decide)
     | pack d id nonce => exact absurd parts (inDomain d _)
     | index d id nonce => exact absurd parts (inDomain d _)
     | ref d name => exact absurd parts (inDomain d _)
     | log d name seq => exact absurd parts (inDomain d _)
   · rintro ⟨d, id, nonce, rfl⟩
     exact ⟨domainParts d ++ [packStem id nonce], by simp, rfl⟩
+
+/-- `gc/trash-wal/`: prefix for crashed-writer WAL delta-pack tombstones,
+strictly disjoint from main-store `gc/trash/`. -/
+def walTrashPrefix : Bytes :=
+  listPrefix [gcPart, trashWalPart]
+
+/-- Listing with `gc/trash-wal/` returns exactly the WAL delta-pack tombstones
+and never collides with main-store `gc/trash/` tombstones. -/
+theorem list_walTrash {key : Key} (valid : key.valid = true) :
+    walTrashPrefix <+: render key ↔ ∃ d writer id nonce, key = .walTombstone d writer id nonce := by
+  have clean : NoSlash [gcPart, trashWalPart] := .cons (by decide) (.cons (by decide) .nil)
+  rw [walTrashPrefix, listed_iff valid (List.cons_ne_nil _ _) clean]
+  constructor
+  · rintro ⟨back, -, parts⟩
+    have notPublic : gcPart ≠ publicPart := by decide
+    have notPrivate : gcPart ≠ privatePart := by decide
+    have inDomain : ∀ (d : Domain) (rest : List Bytes),
+        domainParts d ++ rest ≠ [gcPart, trashWalPart] ++ back := by
+      intro d rest same
+      exact (domainParts_head same.symm).elim notPublic notPrivate
+    cases key with
+    | store => exact absurd (List.cons.inj parts).1 (by decide)
+    | probe nonce => exact absurd (List.cons.inj parts).1 (by decide)
+    | lease => exact absurd (List.cons.inj (List.cons.inj parts).2).1 (by decide)
+    | tombstone _ _ _ => exact absurd (List.cons.inj (List.cons.inj parts).2).1 (by decide)
+    | walTombstone d writer id nonce => exact ⟨d, writer, id, nonce, rfl⟩
+    | pack d id nonce => exact absurd parts (inDomain d _)
+    | index d id nonce => exact absurd parts (inDomain d _)
+    | ref d name => exact absurd parts (inDomain d _)
+    | log d name seq => exact absurd parts (inDomain d _)
+  · rintro ⟨d, writer, id, nonce, rfl⟩
+    exact ⟨domainParts d ++ [writer, packStem id nonce], by simp, rfl⟩
 
 /-- Without filtering out `/` in the remainder, `logsPrefix d name` matches
 the log entries of `name` and of every ref whose path extends `name` (such
@@ -328,5 +362,343 @@ theorem log_order (d : Domain) (name : Refs.Name) {a b : Nat} (ha : a < seqLimit
   intro a b ha hb lt
   simp only [shape]
   exact append_lt_append _ ((seq_order ha hb).mpr lt)
+
+/-! ## Catalog, Provenance & Per-Domain Lease Listing Prefixes -/
+
+/-- `<domain>/catalog/hotcache/`: every bundled Hotcache of a domain. -/
+def hotcachePrefix (d : Domain) : Bytes :=
+  listPrefix (domainParts d ++ [catalogPart, hotcachePart])
+
+/-- `<domain>/catalog/shards/`: every external multimap shard of a domain. -/
+def shardsPrefix (d : Domain) : Bytes :=
+  listPrefix (domainParts d ++ [catalogPart, shardsPart])
+
+/-- `<domain>/catalog/pack-dir/`: every consolidated pack-dir node of a domain. -/
+def packDirPrefix (d : Domain) : Bytes :=
+  listPrefix (domainParts d ++ [catalogPart, packDirPart])
+
+/-- `<domain>/provenance/snapshots/`: every signed Snapshot of a domain. -/
+def snapshotsPrefix (d : Domain) : Bytes :=
+  listPrefix (domainParts d ++ [provenancePart, snapshotsPart])
+
+/-- `<domain>/provenance/endorsements/<target64>/`: every signed Endorsement
+targeting `target` in domain `d`. -/
+def endorsementsPrefix (d : Domain) (target : Digest) : Bytes :=
+  listPrefix (domainParts d ++ [provenancePart, endorsementsPart, hexId target])
+
+/-- `<domain>/leases/`: every per-domain maintenance lease of a domain. -/
+def leasesPrefix (d : Domain) : Bytes :=
+  listPrefix (domainParts d ++ [leasesPart])
+
+/-- A valid `CatalogKey`'s text begins with a component prefix iff its
+components begin with that prefix's components and continue. -/
+theorem CatalogKey.listed_iff {front : List Bytes} {key : CatalogKey} (valid : key.valid = true)
+    (nonempty : front ≠ []) (clean : NoSlash front) :
+    listPrefix front <+: key.render ↔ ∃ back, back ≠ [] ∧ key.parts = front ++ back := by
+  constructor
+  · rintro ⟨tail, same⟩
+    have split := congrArg Refs.split same
+    rw [CatalogKey.split_render valid, listPrefix, List.append_assoc, List.singleton_append,
+      split_join_append tail nonempty clean] at split
+    exact ⟨Refs.split tail, Refs.split_ne_nil tail, split.symm⟩
+  · rintro ⟨back, more, parts⟩
+    refine ⟨Refs.join back, ?_⟩
+    rw [CatalogKey.render, parts, join_append nonempty more, listPrefix, List.append_assoc,
+      List.singleton_append]
+
+/-- Listing with a domain's prefix returns exactly that domain's `CatalogKey`s
+and no `CatalogKey` of any other domain. -/
+theorem list_domain_catalog {key : CatalogKey} {d : Domain} (valid : key.valid = true)
+    (named : domainValid d = true) :
+    domainPrefix d <+: key.render ↔ key.domain = d := by
+  rw [domainPrefix, CatalogKey.listed_iff valid (domainParts_ne_nil d) (domainParts_noSlash named)]
+  constructor
+  · rintro ⟨back, -, parts⟩
+    exact (domainParts_append_inj parts).1
+  · intro owner
+    subst owner
+    exact ⟨key.relParts, CatalogKey.relParts_ne_nil key, rfl⟩
+
+/-- Listing with `<domain>/manifests/` returns exactly that domain's numbered
+manifests and `_latest` hint. -/
+theorem list_manifests {key : CatalogKey} {d : Domain} (valid : key.valid = true)
+    (named : domainValid d = true) :
+    manifestsPrefix d <+: key.render ↔ (∃ seq, key = .manifest d seq) ∨ key = .manifestLatest d := by
+  have hPre : manifestsPrefix d = listPrefix (domainParts d ++ [manifestsPart]) := rfl
+  have clean : NoSlash (domainParts d ++ [manifestsPart]) :=
+    (domainParts_noSlash named).append (.cons (by decide) .nil)
+  rw [hPre, CatalogKey.listed_iff valid (by simp) clean]
+  constructor
+  · rintro ⟨back, -, parts⟩
+    rw [List.append_assoc] at parts
+    obtain ⟨hd, hRel⟩ := domainParts_append_inj parts
+    cases key <;> simp only [CatalogKey.domain] at hd <;> subst hd <;>
+      simp only [CatalogKey.relParts, List.cons_append, List.nil_append, List.cons.injEq] at hRel
+    · exact .inl ⟨_, rfl⟩
+    · exact .inr rfl
+    · exact absurd hRel.1 (by decide)
+    · exact absurd hRel.1 (by decide)
+    · exact absurd hRel.1 (by decide)
+    · exact absurd hRel.1 (by decide)
+    · exact absurd hRel.1 (by decide)
+    · exact absurd hRel.1 (by decide)
+    · exact absurd hRel.1 (by decide)
+  · rintro (⟨seq, rfl⟩ | rfl)
+    · exact ⟨[seqText seq ++ manifestSuffix], by simp,
+        by simp [CatalogKey.parts, CatalogKey.domain, CatalogKey.relParts]⟩
+    · exact ⟨[latestPart], by simp,
+        by simp [CatalogKey.parts, CatalogKey.domain, CatalogKey.relParts]⟩
+
+/-- Listing with `<domain>/catalog/hotcache/` returns exactly that domain's Hotcaches. -/
+theorem list_hotcache {key : CatalogKey} {d : Domain} (valid : key.valid = true)
+    (named : domainValid d = true) :
+    hotcachePrefix d <+: key.render ↔ ∃ dig, key = .hotcache d dig := by
+  have clean : NoSlash (domainParts d ++ [catalogPart, hotcachePart]) :=
+    (domainParts_noSlash named).append (.cons (by decide) (.cons (by decide) .nil))
+  rw [hotcachePrefix, CatalogKey.listed_iff valid (by simp) clean]
+  constructor
+  · rintro ⟨back, -, parts⟩
+    rw [List.append_assoc] at parts
+    obtain ⟨hd, hRel⟩ := domainParts_append_inj parts
+    cases key <;> simp only [CatalogKey.domain] at hd <;> subst hd <;>
+      simp only [CatalogKey.relParts, List.cons_append, List.nil_append, List.cons.injEq] at hRel
+    · exact absurd hRel.1 (by decide)
+    · exact absurd hRel.1 (by decide)
+    · exact ⟨_, rfl⟩
+    · exact absurd hRel.2.1 (by decide)
+    · exact absurd hRel.2.1 (by decide)
+    · exact absurd hRel.1 (by decide)
+    · exact absurd hRel.1 (by decide)
+    · exact absurd hRel.1 (by decide)
+    · exact absurd hRel.1 (by decide)
+  · rintro ⟨dig, rfl⟩
+    exact ⟨[hexId dig ++ cborSuffix], by simp,
+      by simp [CatalogKey.parts, CatalogKey.domain, CatalogKey.relParts]⟩
+
+/-- Listing with `<domain>/catalog/shards/` returns exactly that domain's external shards. -/
+theorem list_shards {key : CatalogKey} {d : Domain} (valid : key.valid = true)
+    (named : domainValid d = true) :
+    shardsPrefix d <+: key.render ↔ ∃ nid, key = .hotcacheShard d nid := by
+  have clean : NoSlash (domainParts d ++ [catalogPart, shardsPart]) :=
+    (domainParts_noSlash named).append (.cons (by decide) (.cons (by decide) .nil))
+  rw [shardsPrefix, CatalogKey.listed_iff valid (by simp) clean]
+  constructor
+  · rintro ⟨back, -, parts⟩
+    rw [List.append_assoc] at parts
+    obtain ⟨hd, hRel⟩ := domainParts_append_inj parts
+    cases key <;> simp only [CatalogKey.domain] at hd <;> subst hd <;>
+      simp only [CatalogKey.relParts, List.cons_append, List.nil_append, List.cons.injEq] at hRel
+    · exact absurd hRel.1 (by decide)
+    · exact absurd hRel.1 (by decide)
+    · exact absurd hRel.2.1 (by decide)
+    · exact ⟨_, rfl⟩
+    · exact absurd hRel.2.1 (by decide)
+    · exact absurd hRel.1 (by decide)
+    · exact absurd hRel.1 (by decide)
+    · exact absurd hRel.1 (by decide)
+    · exact absurd hRel.1 (by decide)
+  · rintro ⟨nid, rfl⟩
+    exact ⟨[hexId nid ++ cborSuffix], by simp,
+      by simp [CatalogKey.parts, CatalogKey.domain, CatalogKey.relParts]⟩
+
+/-- Listing with `<domain>/catalog/pack-dir/` returns exactly that domain's pack-dir nodes. -/
+theorem list_packDir {key : CatalogKey} {d : Domain} (valid : key.valid = true)
+    (named : domainValid d = true) :
+    packDirPrefix d <+: key.render ↔ ∃ nid, key = .packDir d nid := by
+  have clean : NoSlash (domainParts d ++ [catalogPart, packDirPart]) :=
+    (domainParts_noSlash named).append (.cons (by decide) (.cons (by decide) .nil))
+  rw [packDirPrefix, CatalogKey.listed_iff valid (by simp) clean]
+  constructor
+  · rintro ⟨back, -, parts⟩
+    rw [List.append_assoc] at parts
+    obtain ⟨hd, hRel⟩ := domainParts_append_inj parts
+    cases key <;> simp only [CatalogKey.domain] at hd <;> subst hd <;>
+      simp only [CatalogKey.relParts, List.cons_append, List.nil_append, List.cons.injEq] at hRel
+    · exact absurd hRel.1 (by decide)
+    · exact absurd hRel.1 (by decide)
+    · exact absurd hRel.2.1 (by decide)
+    · exact absurd hRel.2.1 (by decide)
+    · exact ⟨_, rfl⟩
+    · exact absurd hRel.1 (by decide)
+    · exact absurd hRel.1 (by decide)
+    · exact absurd hRel.1 (by decide)
+    · exact absurd hRel.1 (by decide)
+  · rintro ⟨nid, rfl⟩
+    exact ⟨[hexId nid ++ cborSuffix], by simp,
+      by simp [CatalogKey.parts, CatalogKey.domain, CatalogKey.relParts]⟩
+
+/-- Listing with `<domain>/provenance/snapshots/` returns exactly that domain's Snapshots. -/
+theorem list_snapshots {key : CatalogKey} {d : Domain} (valid : key.valid = true)
+    (named : domainValid d = true) :
+    snapshotsPrefix d <+: key.render ↔ ∃ seq, key = .snapshot d seq := by
+  have clean : NoSlash (domainParts d ++ [provenancePart, snapshotsPart]) :=
+    (domainParts_noSlash named).append (.cons (by decide) (.cons (by decide) .nil))
+  rw [snapshotsPrefix, CatalogKey.listed_iff valid (by simp) clean]
+  constructor
+  · rintro ⟨back, -, parts⟩
+    rw [List.append_assoc] at parts
+    obtain ⟨hd, hRel⟩ := domainParts_append_inj parts
+    cases key <;> simp only [CatalogKey.domain] at hd <;> subst hd <;>
+      simp only [CatalogKey.relParts, List.cons_append, List.nil_append, List.cons.injEq] at hRel
+    · exact absurd hRel.1 (by decide)
+    · exact absurd hRel.1 (by decide)
+    · exact absurd hRel.1 (by decide)
+    · exact absurd hRel.1 (by decide)
+    · exact absurd hRel.1 (by decide)
+    · exact ⟨_, rfl⟩
+    · exact absurd hRel.2.1 (by decide)
+    · exact absurd hRel.2.1 (by decide)
+    · exact absurd hRel.1 (by decide)
+  · rintro ⟨seq, rfl⟩
+    exact ⟨[seqText seq ++ cborSuffix], by simp,
+      by simp [CatalogKey.parts, CatalogKey.domain, CatalogKey.relParts]⟩
+
+/-- Listing with `<domain>/provenance/endorsements/<target64>/` returns exactly
+the endorsements targeting `target` in domain `d`. -/
+theorem list_endorsements {key : CatalogKey} {d : Domain} {target : Digest}
+    (valid : key.valid = true) (named : domainValid d = true) (htLen : target.bytes.length = 32) :
+    endorsementsPrefix d target <+: key.render ↔ ∃ id, key = .endorsement d target id := by
+  have clean : NoSlash (domainParts d ++ [provenancePart, endorsementsPart, hexId target]) :=
+    (domainParts_noSlash named).append
+      (.cons (by decide) (.cons (by decide) (.cons (hexEncode_no_slash target.bytes) .nil)))
+  rw [endorsementsPrefix, CatalogKey.listed_iff valid (by simp) clean]
+  constructor
+  · rintro ⟨back, -, parts⟩
+    rw [List.append_assoc] at parts
+    obtain ⟨hd, hRel⟩ := domainParts_append_inj parts
+    cases key <;> simp only [CatalogKey.domain] at hd <;> subst hd <;>
+      simp only [CatalogKey.relParts, List.cons_append, List.nil_append, List.cons.injEq] at hRel
+    · exact absurd hRel.1 (by decide)
+    · exact absurd hRel.1 (by decide)
+    · exact absurd hRel.1 (by decide)
+    · exact absurd hRel.1 (by decide)
+    · exact absurd hRel.1 (by decide)
+    · exact absurd hRel.2.1 (by decide)
+    · exact absurd hRel.2.1 (by decide)
+    · rename_i t' id
+      have htEq : t' = target := by
+        have hDec := congrArg Ident.hexDecode hRel.2.2.1
+        simp only [hexId, Ident.hexDecode_hexEncode, Option.some.injEq] at hDec
+        cases t'; cases target; exact congrArg Digest.mk hDec
+      subst htEq
+      exact ⟨id, rfl⟩
+    · exact absurd hRel.1 (by decide)
+  · rintro ⟨id, rfl⟩
+    exact ⟨[hexId id ++ cborSuffix], by simp,
+      by simp [CatalogKey.parts, CatalogKey.domain, CatalogKey.relParts]⟩
+
+/-- Listing with `<domain>/leases/` returns exactly `<domain>/leases/compact`. -/
+theorem list_leases {key : CatalogKey} {d : Domain} (valid : key.valid = true)
+    (named : domainValid d = true) :
+    leasesPrefix d <+: key.render ↔ key = .compactLease d := by
+  have clean : NoSlash (domainParts d ++ [leasesPart]) :=
+    (domainParts_noSlash named).append (.cons (by decide) .nil)
+  rw [leasesPrefix, CatalogKey.listed_iff valid (by simp) clean]
+  constructor
+  · rintro ⟨back, -, parts⟩
+    rw [List.append_assoc] at parts
+    obtain ⟨hd, hRel⟩ := domainParts_append_inj parts
+    cases key <;> simp only [CatalogKey.domain] at hd <;> subst hd <;>
+      simp only [CatalogKey.relParts, List.cons_append, List.nil_append, List.cons.injEq] at hRel
+    · exact absurd hRel.1 (by decide)
+    · exact absurd hRel.1 (by decide)
+    · exact absurd hRel.1 (by decide)
+    · exact absurd hRel.1 (by decide)
+    · exact absurd hRel.1 (by decide)
+    · exact absurd hRel.1 (by decide)
+    · exact absurd hRel.1 (by decide)
+    · exact absurd hRel.1 (by decide)
+    · rfl
+  · rintro rfl
+    exact ⟨[compactPart], by simp,
+      by simp [CatalogKey.parts, CatalogKey.domain, CatalogKey.relParts]⟩
+
+/-- None of the catalog, provenance, endorsement, or per-domain lease prefixes
+ever match any main-store `Format.Keys.Key`. -/
+theorem catalog_prefixes_disjoint_format_key {k : Key} {d : Domain} {target : Digest}
+    (valid : k.valid = true) (named : domainValid d = true) :
+    ¬ (manifestsPrefix d <+: render k) ∧
+    ¬ (hotcachePrefix d <+: render k) ∧
+    ¬ (shardsPrefix d <+: render k) ∧
+    ¬ (packDirPrefix d <+: render k) ∧
+    ¬ (snapshotsPrefix d <+: render k) ∧
+    ¬ (endorsementsPrefix d target <+: render k) ∧
+    ¬ (leasesPrefix d <+: render k) := by
+  have check : ∀ (sub : Bytes) (rest : List Bytes),
+      sub ≠ packsPart → sub ≠ refsPart → sub ≠ logsPart → (0x2F : UInt8) ∉ sub → NoSlash rest →
+      ¬ (listPrefix (domainParts d ++ sub :: rest) <+: render k) := by
+    intro sub rest hP hR hL hNs hRest hPref
+    have clean : NoSlash (domainParts d ++ sub :: rest) :=
+      (domainParts_noSlash named).append (.cons hNs hRest)
+    obtain ⟨back, -, parts⟩ := (listed_iff valid (by simp) clean).mp hPref
+    rw [List.append_assoc] at parts
+    rcases split_domain parts with
+      ⟨_, _, _, tail⟩ | ⟨_, _, _, tail⟩ | ⟨_, _, tail⟩ | ⟨_, _, _, tail⟩
+    · exact hP (List.cons.inj tail).1
+    · exact hP (List.cons.inj tail).1
+    · exact hR (List.cons.inj tail).1
+    · exact hL (List.cons.inj tail).1
+  refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
+  · exact check manifestsPart [] (by decide) (by decide) (by decide) (by decide) .nil
+  · exact check catalogPart [hotcachePart] (by decide) (by decide) (by decide) (by decide) (.cons (by decide) .nil)
+  · exact check catalogPart [shardsPart] (by decide) (by decide) (by decide) (by decide) (.cons (by decide) .nil)
+  · exact check catalogPart [packDirPart] (by decide) (by decide) (by decide) (by decide) (.cons (by decide) .nil)
+  · exact check provenancePart [snapshotsPart] (by decide) (by decide) (by decide) (by decide) (.cons (by decide) .nil)
+  · exact check provenancePart [endorsementsPart, hexId target] (by decide) (by decide) (by decide) (by decide)
+      (.cons (by decide) (.cons (hexEncode_no_slash target.bytes) .nil))
+  · exact check leasesPart [] (by decide) (by decide) (by decide) (by decide) .nil
+
+/-- Reverse prefix-disjointness direction: none of the main-store listing
+prefixes (`packsPrefix`, `refsPrefix`, `logsPrefix`, `trashPrefix`,
+`walTrashPrefix`) ever match any valid `CatalogKey`. -/
+theorem format_prefixes_disjoint_catalog_key {ck : CatalogKey} {d : Domain} {name : Refs.Name}
+    (valid : ck.valid = true) (named : domainValid d = true) (refOk : name.valid = true) :
+    ¬ (packsPrefix d <+: ck.render) ∧
+    ¬ (refsPrefix d <+: ck.render) ∧
+    ¬ (logsPrefix d name <+: ck.render) ∧
+    ¬ (trashPrefix <+: ck.render) ∧
+    ¬ (walTrashPrefix <+: ck.render) := by
+  have checkDom : ∀ (sub : Bytes) (rest : List Bytes),
+      sub ≠ manifestsPart → sub ≠ catalogPart → sub ≠ provenancePart → sub ≠ leasesPart →
+      (0x2F : UInt8) ∉ sub → NoSlash rest →
+      ¬ (listPrefix (domainParts d ++ sub :: rest) <+: ck.render) := by
+    intro sub rest hM hC hP hL hNs hRest hPref
+    have clean : NoSlash (domainParts d ++ sub :: rest) :=
+      (domainParts_noSlash named).append (.cons hNs hRest)
+    obtain ⟨back, -, parts⟩ := (CatalogKey.listed_iff valid (by simp) clean).mp hPref
+    rw [List.append_assoc] at parts
+    obtain ⟨_, hRel⟩ := domainParts_append_inj parts
+    cases ck <;> simp only [CatalogKey.relParts, List.cons_append, List.cons.injEq] at hRel
+    · exact hM hRel.1.symm
+    · exact hM hRel.1.symm
+    · exact hC hRel.1.symm
+    · exact hC hRel.1.symm
+    · exact hC hRel.1.symm
+    · exact hP hRel.1.symm
+    · exact hP hRel.1.symm
+    · exact hP hRel.1.symm
+    · exact hL hRel.1.symm
+  have checkGc : ∀ (sub : Bytes), (0x2F : UInt8) ∉ sub →
+      ¬ (listPrefix [gcPart, sub] <+: ck.render) := by
+    intro sub hNs hPref
+    have clean : NoSlash [gcPart, sub] := .cons (by decide) (.cons hNs .nil)
+    obtain ⟨back, -, parts⟩ := (CatalogKey.listed_iff valid (by simp) clean).mp hPref
+    exact (domainParts_head parts.symm).elim (by decide) (by decide)
+  refine ⟨?_, ?_, ?_, ?_, ?_⟩
+  · exact checkDom packsPart [] (by decide) (by decide) (by decide) (by decide) (by decide) .nil
+  · exact checkDom refsPart [] (by decide) (by decide) (by decide) (by decide) (by decide) .nil
+  · exact checkDom logsPart (nameParts name) (by decide) (by decide) (by decide) (by decide)
+      (by decide) (nameParts_noSlash refOk)
+  · exact checkGc trashPart (by decide)
+  · exact checkGc trashWalPart (by decide)
+
+/-- Unified `<domain>/` partition across `Format.Keys.Key` and `CatalogKey`:
+a valid key in either family lies under `domainPrefix d` iff it belongs to
+domain `d` (either a main-store `pack`/`index`/`ref`/`log` or a `CatalogKey`
+under `manifests/`/`catalog/`/`provenance/`/`leases/`). -/
+theorem domain_prefix_union {d : Domain} (named : domainValid d = true) :
+    (∀ k : Key, k.valid = true → (domainPrefix d <+: render k ↔ k.domain? = some d)) ∧
+    (∀ ck : CatalogKey, ck.valid = true → (domainPrefix d <+: ck.render ↔ ck.domain = d)) :=
+  ⟨fun _ vk => list_domain vk named, fun _ vck => list_domain_catalog vck named⟩
 
 end Terrane.Format.Keys

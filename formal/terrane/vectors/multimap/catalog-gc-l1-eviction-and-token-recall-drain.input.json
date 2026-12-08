@@ -1,0 +1,336 @@
+{
+  "op": "catalogGc",
+  "packDomains": [
+    { "pid": "pack-evict", "domain": "private:team-a" },
+    { "pid": "pack-live", "domain": "private:team-a" }
+  ],
+  "variantObjects": [
+    { "variant": "v-tok", "objects": ["obj-evict"] },
+    { "variant": "v-exp", "objects": ["obj-evict"] },
+    { "variant": "v-live", "objects": ["obj-live"] }
+  ],
+  "timing": {
+    "writerTtl": 100,
+    "readerTtl": 100,
+    "listLag": 50,
+    "grace": 300,
+    "variantTtl": 500
+  },
+  "events": [
+    {
+      "kind": "writerStart",
+      "domain": "private:team-a",
+      "writer": "w-tok",
+      "tokenId": "tok-revoked",
+      "baseL1Epoch": 0
+    },
+    {
+      "kind": "writerAppendWal",
+      "domain": "private:team-a",
+      "writer": "w-tok",
+      "seq": 1,
+      "deltaPacks": [
+        { "id": "pack-evict", "members": ["obj-evict"] }
+      ],
+      "contentIds": ["obj-evict"],
+      "variants": [
+        {
+          "key": "pkg-revoked",
+          "variant": "v-tok",
+          "content": "c-tok",
+          "unsignedPayload": "p-tok",
+          "tokenRootSubject": "tok-revoked",
+          "tokenRootExpiry": 400,
+          "attestedAt": 100
+        }
+      ]
+    },
+    {
+      "kind": "writerStart",
+      "domain": "private:team-a",
+      "writer": "w-good",
+      "tokenId": "tok-good",
+      "baseL1Epoch": 0
+    },
+    {
+      "kind": "writerAppendWal",
+      "domain": "private:team-a",
+      "writer": "w-good",
+      "seq": 1,
+      "deltaPacks": [
+        { "id": "pack-live", "members": ["obj-live"] }
+      ],
+      "contentIds": ["obj-evict", "obj-live"],
+      "variants": [
+        {
+          "key": "pkg-expiring",
+          "variant": "v-exp",
+          "content": "c-exp",
+          "unsignedPayload": "p-exp",
+          "tokenId": "tok-good",
+          "attestedAt": 50
+        },
+        {
+          "key": "pkg-live",
+          "variant": "v-live",
+          "content": "c-live",
+          "unsignedPayload": "p-live",
+          "tokenId": "tok-good",
+          "attestedAt": 1000
+        }
+      ]
+    },
+    {
+      "kind": "compact",
+      "domain": "private:team-a",
+      "seq": 1,
+      "compactorEpoch": 1,
+      "newPacks": [],
+      "objects": ["obj-evict", "obj-live"],
+      "variants": [
+        {
+          "key": "pkg-revoked",
+          "variant": "v-tok",
+          "content": "c-tok",
+          "unsignedPayload": "p-tok",
+          "tokenRootSubject": "tok-revoked",
+          "tokenRootExpiry": 400,
+          "attestedAt": 100
+        },
+        {
+          "key": "pkg-expiring",
+          "variant": "v-exp",
+          "content": "c-exp",
+          "unsignedPayload": "p-exp",
+          "tokenId": "tok-good",
+          "attestedAt": 50
+        },
+        {
+          "key": "pkg-live",
+          "variant": "v-live",
+          "content": "c-live",
+          "unsignedPayload": "p-live",
+          "tokenId": "tok-good",
+          "attestedAt": 1000
+        }
+      ],
+      "watermarks": [
+        { "writer": "w-good", "seq": 1 },
+        { "writer": "w-tok", "seq": 1 }
+      ]
+    },
+    {
+      "kind": "addRecall",
+      "domain": "private:team-a",
+      "recallScope": "private:team-a",
+      "rootExpiry": 400,
+      "entry": {
+        "kind": "token",
+        "target": "tok-revoked",
+        "tokenExpiry": 400,
+        "reason": "compromised-writer-token"
+      }
+    },
+    {
+      "kind": "addRecall",
+      "domain": "private:team-a",
+      "recallScope": "private:team-a",
+      "entry": {
+        "kind": "content",
+        "target": "c-perm-bad",
+        "reason": "permanent-content-recall"
+      }
+    },
+    {
+      "kind": "tick",
+      "domain": "private:team-a",
+      "elapsed": 600
+    },
+    {
+      "kind": "mark",
+      "domain": "private:team-a"
+    },
+    {
+      "kind": "deleteWal",
+      "domain": "private:team-a",
+      "writer": "w-tok",
+      "seq": 1
+    },
+    {
+      "kind": "deleteWal",
+      "domain": "private:team-a",
+      "writer": "w-good",
+      "seq": 1
+    },
+    {
+      "kind": "pruneRecall",
+      "domain": "private:team-a",
+      "recallScope": "private:team-a"
+    },
+    {
+      "kind": "compact",
+      "domain": "private:team-a",
+      "seq": 2,
+      "compactorEpoch": 1,
+      "newPacks": [],
+      "objects": [],
+      "variants": [],
+      "watermarks": [
+        { "writer": "w-good", "seq": 1 },
+        { "writer": "w-tok", "seq": 1 }
+      ]
+    },
+    {
+      "kind": "compact",
+      "domain": "private:team-a",
+      "seq": 2,
+      "compactorEpoch": 1,
+      "newPacks": [],
+      "objects": [],
+      "variants": [
+        {
+          "key": "pkg-live",
+          "variant": "v-live",
+          "content": "c-live",
+          "unsignedPayload": "p-live",
+          "tokenId": "tok-good",
+          "attestedAt": 1000
+        }
+      ],
+      "watermarks": [
+        { "writer": "w-good", "seq": 1 },
+        { "writer": "w-tok", "seq": 1 }
+      ]
+    },
+    {
+      "kind": "compact",
+      "domain": "private:team-a",
+      "seq": 2,
+      "compactorEpoch": 1,
+      "newPacks": [],
+      "objects": ["obj-live"],
+      "variants": [
+        {
+          "key": "pkg-live",
+          "variant": "v-live",
+          "content": "c-live",
+          "unsignedPayload": "p-live",
+          "tokenId": "tok-good",
+          "attestedAt": 1000
+        }
+      ],
+      "watermarks": [
+        { "writer": "w-good", "seq": 1 },
+        { "writer": "w-tok", "seq": 1 }
+      ]
+    },
+    {
+      "kind": "compact",
+      "domain": "private:team-a",
+      "seq": 3,
+      "compactorEpoch": 1,
+      "newPacks": [],
+      "objects": ["obj-evict", "obj-live"],
+      "variants": [
+        {
+          "key": "pkg-revoked",
+          "variant": "v-tok",
+          "content": "c-tok",
+          "unsignedPayload": "p-tok",
+          "tokenRootSubject": "tok-revoked",
+          "tokenRootExpiry": 400,
+          "attestedAt": 100
+        },
+        {
+          "key": "pkg-live",
+          "variant": "v-live",
+          "content": "c-live",
+          "unsignedPayload": "p-live",
+          "tokenId": "tok-good",
+          "attestedAt": 1000
+        }
+      ],
+      "watermarks": [
+        { "writer": "w-good", "seq": 1 },
+        { "writer": "w-tok", "seq": 1 }
+      ]
+    },
+    {
+      "kind": "tick",
+      "domain": "private:team-a",
+      "elapsed": 400
+    },
+    {
+      "kind": "mark",
+      "domain": "private:team-a"
+    },
+    {
+      "kind": "deleteManifest",
+      "domain": "private:team-a",
+      "seq": 1
+    },
+    {
+      "kind": "mark",
+      "domain": "private:team-a"
+    },
+    {
+      "kind": "tombstonePack",
+      "domain": "private:team-a",
+      "pid": "pack-evict"
+    },
+    {
+      "kind": "pruneRecall",
+      "domain": "private:team-a",
+      "recallScope": "private:team-a"
+    },
+    {
+      "kind": "writerStart",
+      "domain": "private:team-a",
+      "writer": "w-tok-late",
+      "tokenId": "tok-revoked",
+      "baseL1Epoch": 2
+    },
+    {
+      "kind": "writerAppendWal",
+      "domain": "private:team-a",
+      "writer": "w-tok-late",
+      "seq": 1,
+      "deltaPacks": [],
+      "contentIds": ["obj-evict"],
+      "variants": [
+        {
+          "key": "pkg-revoked",
+          "variant": "v-tok",
+          "content": "c-tok",
+          "unsignedPayload": "p-tok",
+          "tokenRootSubject": "tok-revoked",
+          "tokenRootExpiry": 400,
+          "attestedAt": 100
+        }
+      ]
+    },
+    {
+      "kind": "tick",
+      "domain": "private:team-a",
+      "elapsed": 400
+    },
+    {
+      "kind": "mark",
+      "domain": "private:team-a"
+    },
+    {
+      "kind": "deletePack",
+      "domain": "private:team-a",
+      "pid": "pack-evict"
+    }
+  ],
+  "probeRecall": {
+    "domain": "private:team-a",
+    "key": "pkg-perm",
+    "variant": "v-perm",
+    "content": "c-perm-bad",
+    "unsignedPayload": "p-perm",
+    "tokenId": "tok-good",
+    "attestedAt": 100
+  }
+}

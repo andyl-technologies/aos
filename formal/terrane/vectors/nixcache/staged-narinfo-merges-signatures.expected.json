@@ -1,0 +1,61 @@
+{
+  "responses": [
+    {
+      "result": "done",
+      "status": 200,
+      "verb": "commit"
+    },
+    {
+      "result": "done",
+      "status": 200,
+      "verb": "commit"
+    },
+    {
+      "result": "done",
+      "status": 200,
+      "verb": "commit"
+    },
+    {
+      "body": "StorePath: /nix/store/1b9p07z77phvv2hf6gm9f28syp39f1ag-libfoo-2.3\nURL: nar/15fzlwr9xdwy5mvsymxj6n2ijh9h0l5hsrw7y7951bhdh3aib1l5.nar\nCompression: none\nFileHash: sha256:15fzlwr9xdwy5mvsymxj6n2ijh9h0l5hsrw7y7951bhdh3aib1l5\nFileSize: 472\nNarHash: sha256:15fzlwr9xdwy5mvsymxj6n2ijh9h0l5hsrw7y7951bhdh3aib1l5\nNarSize: 472\nReferences: \nSig: cache-a-1:c2lnLWE=\nSig: cache-b-1:c2lnLWI=\n",
+      "result": "ok",
+      "status": 200,
+      "verb": "read"
+    }
+  ],
+  "staged": {
+    "narinfos": [],
+    "nars": []
+  },
+  "tree": {
+    "dir": {
+      "narinfo": {
+        "dir": {
+          "1b9p07z77phvv2hf6gm9f28syp39f1ag": {
+            "file": {
+              "executable": false,
+              "text": "StorePath: /nix/store/1b9p07z77phvv2hf6gm9f28syp39f1ag-libfoo-2.3\nURL: nar/15fzlwr9xdwy5mvsymxj6n2ijh9h0l5hsrw7y7951bhdh3aib1l5.nar\nCompression: none\nFileHash: sha256:15fzlwr9xdwy5mvsymxj6n2ijh9h0l5hsrw7y7951bhdh3aib1l5\nFileSize: 472\nNarHash: sha256:15fzlwr9xdwy5mvsymxj6n2ijh9h0l5hsrw7y7951bhdh3aib1l5\nNarSize: 472\nReferences: \nSig: cache-a-1:c2lnLWE=\nSig: cache-b-1:c2lnLWI=\n"
+            }
+          }
+        }
+      },
+      "store": {
+        "dir": {
+          "1b9p07z77phvv2hf6gm9f28syp39f1ag-libfoo-2.3": {
+            "dir": {
+              "lib": {
+                "dir": {
+                  "libfoo.txt": {
+                    "file": {
+                      "executable": false,
+                      "text": "foo library\n"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}

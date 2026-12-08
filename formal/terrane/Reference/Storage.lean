@@ -204,6 +204,8 @@ def parseStep (j : Json) : Except String (Input String String String String) := 
     match optional (List String) j "live" with
     | some live => return .event (.mark (← number "epoch") live)
     | none => return .markAll (← number "epoch")
+  | "markStart" => return .event (.markStart (← number "epoch"))
+  | "markEnd" => return .event (.markEnd (← number "epoch") (listed String j "live"))
   | "tombstone" => return .event (.tombstone (← number "epoch") (← text "pack"))
   | "restore" => return .event (.restore (← number "epoch") (← text "pack"))
   | "delete" => return .event (.delete (← number "epoch") (← text "pack"))
@@ -224,6 +226,9 @@ def refusalName : Refusal → String
   | .staleLease => "staleLease"
   | .incompleteMark => "incompleteMark"
   | .noMark => "noMark"
+  | .noMarkStarted => "noMarkStarted"
+  | .markBudgetExceeded => "markBudgetExceeded"
+  | .staleMark => "staleMark"
   | .noSuchPack => "noSuchPack"
   | .alreadyTombstoned => "alreadyTombstoned"
   | .tooYoung => "tooYoung"

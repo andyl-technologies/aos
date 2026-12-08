@@ -1,0 +1,34 @@
+{
+ "tiers": [
+  {
+   "kind": "bucket",
+   "location": "s3://terrane-home/store",
+   "home": true
+  }
+ ],
+ "issuers": [
+  "0101010101010101010101010101010101010101010101010101010101010101"
+ ],
+ "cache": {
+  "directory": "/",
+  "limit": 1048576,
+  "grace": 60
+ },
+ "exposures": [
+  {
+   "view": "heads/main",
+   "surface": "mount",
+   "endpoint": "/srv/main",
+   "reader": "following",
+   "writer": null,
+   "tokenFile": "/"
+  }
+ ],
+ "ipcDir": "/",
+ "catalogTiming": {
+  "writerTtl": 3600,
+  "readerTtl": 3600,
+  "listLag": 3600,
+  "grace": 7200
+ }
+}

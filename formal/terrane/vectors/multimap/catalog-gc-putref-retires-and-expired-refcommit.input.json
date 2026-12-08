@@ -1,0 +1,88 @@
+{
+  "op": "catalogGc",
+  "packDomains": [
+    { "pid": "pack-v1", "domain": "public" },
+    { "pid": "pack-v2", "domain": "public" }
+  ],
+  "timing": {
+    "writerTtl": 100,
+    "readerTtl": 100,
+    "listLag": 50,
+    "grace": 300,
+    "variantTtl": 500
+  },
+  "events": [
+    {
+      "kind": "refWriterUpload",
+      "domain": "public",
+      "id": 1,
+      "pid": "pack-v1",
+      "members": ["obj-v1"]
+    },
+    {
+      "kind": "refCommit",
+      "domain": "public",
+      "id": 1,
+      "name": "main",
+      "objects": ["obj-v1"]
+    },
+    {
+      "kind": "tick",
+      "domain": "public",
+      "elapsed": 400
+    },
+    {
+      "kind": "refWriterUpload",
+      "domain": "public",
+      "id": 2,
+      "pid": "pack-v2",
+      "members": ["obj-v2"]
+    },
+    {
+      "kind": "putRef",
+      "domain": "public",
+      "name": "main",
+      "objects": ["obj-v2"]
+    },
+    {
+      "kind": "tick",
+      "domain": "public",
+      "elapsed": 100
+    },
+    {
+      "kind": "mark",
+      "domain": "public"
+    },
+    {
+      "kind": "tombstonePack",
+      "domain": "public",
+      "pid": "pack-v1"
+    },
+    {
+      "kind": "tick",
+      "domain": "public",
+      "elapsed": 150
+    },
+    {
+      "kind": "refCommit",
+      "domain": "public",
+      "id": 2,
+      "name": "stale",
+      "objects": ["obj-v2"]
+    },
+    {
+      "kind": "tick",
+      "domain": "public",
+      "elapsed": 200
+    },
+    {
+      "kind": "mark",
+      "domain": "public"
+    },
+    {
+      "kind": "tombstonePack",
+      "domain": "public",
+      "pid": "pack-v1"
+    }
+  ]
+}

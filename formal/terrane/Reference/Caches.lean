@@ -135,13 +135,18 @@ namespace ReapiCommand
 
 open Terrane.Cache.Reapi
 
-/-- Reads a digest algorithm name. Defaults to `sha256`. -/
+/-- Reads a digest algorithm name. Defaults to `sha256` only when `"alg"` is
+omitted; rejects wrong JSON types (e.g., numbers or booleans) and unknown
+algorithm names. -/
 def algFromJson (j : Json) : Except String DigestAlg :=
-  match j.getObjValAs? String "alg" with
-  | .ok "sha256" => pure .sha256
-  | .ok "blake3" => pure .blake3
-  | .ok other => throw s!"unknown digest algorithm {other}"
+  match j.getObjVal? "alg" with
   | .error _ => pure .sha256
+  | .ok v =>
+    match v.getStr? with
+    | .ok "sha256" => pure .sha256
+    | .ok "blake3" => pure .blake3
+    | .ok other => throw s!"unknown digest algorithm {other}"
+    | .error err => throw err
 
 /-- Writes a digest algorithm name. -/
 def algName : DigestAlg → String
@@ -179,6 +184,10 @@ def requestFromJson (j : Json) : Except String Request := do
     | "updateActionResult" =>
       pure (.write (.updateActionResult (← digestFromJson (← j.getObjVal? "action"))
         (← textField j "result")))
+    | "evictBlob" =>
+      pure (.write (.evictBlob (← algFromJson j) (← textField j "hash")))
+    | "evictResult" =>
+      pure (.write (.evictResult (← algFromJson j) (← textField j "hash")))
     | other => throw s!"unknown call {other}"
   return ⟨instanceName, call⟩
 
@@ -213,10 +222,19 @@ def responseToJson (verb : Authz.Verb) (response : Response) : Json :=
 
 /-- The `reapi` command. -/
 def run (j : Json) : Except String Json := do
-  let configJson := (j.getObjVal? "config").toOption.getD (Json.mkObj [])
+  let configJson ←
+    match j.getObjVal? "config" with
+    | .ok v =>
+      let _ ← v.getObj?
+      pure v
+    | .error _ => pure (Json.mkObj [])
+  let actionCacheUpdateEnabled ←
+    match configJson.getObjVal? "actionCacheUpdateEnabled" with
+    | .ok v => v.getBool?
+    | .error _ => pure true
   let cfg : Config := {
     instanceName := ← textFieldOr configJson "instanceName" []
-    actionCacheUpdateEnabled := (configJson.getObjValAs? Bool "actionCacheUpdateEnabled").toOption.getD true
+    actionCacheUpdateEnabled := actionCacheUpdateEnabled
   }
   let tree ← litFromJson (← j.getObjVal? "tree")
   let table ← listFieldOr j "outputs" fun entry => do
@@ -227,13 +245,16 @@ def run (j : Json) : Except String Json := do
         ← listFieldOr entry "outputTrees" digestFromJson⟩ : ActionOutputs))
   let childTable ← listFieldOr j "treeChildren" fun entry => do
     return (← textField entry "bytes", ← listField entry "digests" digestFromJson)
-  let depth := (j.getObjValAs? Nat "treeDepth").toOption.getD 4
+  let depth ←
+    match j.getObjVal? "treeDepth" with
+    | .ok v => v.getNat?
+    | .error _ => pure 4
   let calls ← listField j "requests" requestFromJson
   if !check contents tree then return notWellFormed
   return played <| play
     (fun req current =>
-      let outputs : Bytes → List BlobDigest :=
-        if treeOutTable.isEmpty then fun result => (table.lookup result).getD []
+      let outputs : Bytes → Option (List BlobDigest) :=
+        if treeOutTable.isEmpty then fun result => some ((table.lookup result).getD [])
         else
           let store := project contents current
           let direct := fun result => (treeOutTable.lookup result).getD ⟨[], []⟩
@@ -251,10 +272,11 @@ namespace OciCommand
 
 open Terrane.Cache.Oci
 
-/-- Reads a manifest reference. -/
+/-- Reads a manifest reference. Checks `"tag"` before `"digest"`, rejecting
+non-string `"tag"` values instead of silently falling back to `"digest"`. -/
 def referenceFromJson (j : Json) : Except String Reference :=
-  match j.getObjValAs? String "tag" with
-  | .ok name => pure (.tag (utf8 name))
+  match j.getObjVal? "tag" with
+  | .ok v => do return .tag (utf8 (← v.getStr?))
   | .error _ => do return .digest (utf8 (← j.getObjValAs? String "digest"))
 
 /-- A string field as bytes. -/
@@ -384,7 +406,11 @@ def requestFromJson (j : Json) : Except String Request := do
       let blocks ← listField j "blocks" fun b => do
         return (← textField b "id", ← textField b "bytes")
       let blockList ← listField j "blockList" nameFromJson
-      let size := (j.getObjValAs? Nat "size").toOption
+      let size ←
+        match j.getObjVal? "size" with
+        | .ok Json.null => pure none
+        | .ok v => pure (some (← v.getNat?))
+        | .error _ => pure none
       let time ← j.getObjValAs? Nat "time"
       return .saveBlocks version key blocks blockList size time
     | .error _ =>
@@ -452,15 +478,19 @@ def serve (request : Request) (state : State) : Json × State :=
           | .ok next => (Json.mkObj [("saved", true)], ((entryPath version key, time) :: added, next))
           | .error error => (refused error, state)
   | .lookup version key restoreKeys =>
-    let stamp := Retention.stampOf contents tree (fun path => List.lookup path added) version
-    match lookup contents tree stamp version key restoreKeys with
-    | some (found, archive) =>
-      (Json.mkObj [("hit", Json.mkObj [("key", nameToJson found), ("archive", nameToJson archive)])],
-        state)
-    | none => (Json.mkObj [("miss", true)], state)
+    match Retention.stampOf contents tree (fun path => List.lookup path added) version with
+    | none => (Json.mkObj [("refused", "corruptSide")], state)
+    | some stamp =>
+      match lookup contents tree stamp version key restoreKeys with
+      | some (found, archive) =>
+        (Json.mkObj [("hit", Json.mkObj [("key", nameToJson found), ("archive", nameToJson archive)])],
+          state)
+      | none => (Json.mkObj [("miss", true)], state)
   | .evict version key =>
     match apply contents (.evict version key) tree with
-    | .ok next => (Json.mkObj [("evicted", true)], (added, next))
+    | .ok next =>
+      let path := entryPath version key
+      (Json.mkObj [("evicted", true)], (added.filter fun item => item.1 != path, next))
     | .error error => (refused error, state)
   | .path version key =>
     (Json.mkObj [("path", pathToJson (entryPath version key)),

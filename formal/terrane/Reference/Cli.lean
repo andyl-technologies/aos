@@ -137,7 +137,18 @@ input:  {"tiers": [{"kind": "directory" | "shared" | "bucket" | "gateway",
                     "listLag": N},
          "gateway": null | {"address": STRING, "tlsCert": STRING | null,
                             "tlsKey": STRING | null, "maxPack": N},
-         "ipcDir": STRING | null}
+         "ipcDir": STRING | null,
+         "catalogTiming": null | {"writerTtl": N, "readerTtl": N,
+                                  "listLag": N, "grace": N},
+         "catalog": null | {"storeId": HEX, "snapshotKeys": [HEX, ...],
+                            "tsKeys": [HEX, ...], "compactLeaseTerm": N,
+                            "compactLeaseMargin": N, "minFreshness": N | null,
+                            "quorumRules": [{"labelKey": STRING, "labelValue": STRING,
+                                             "authorizedEndorsers": [HEX, ...],
+                                             "threshold": N}, ...],
+                            "routes": [{"prefix": STRING, "cred": STRING,
+                                        "bucket": STRING,
+                                        "mode": "readWrite" | "createOnly" | "readOnly"}, ...]}}
 output: {"problems": [{"problem": CODE, "about": [STRING, ...]}, ...]}
      or {"error": "unknownKey", "key": STRING}
 ```
@@ -145,8 +156,9 @@ output: {"problems": [{"problem": CODE, "about": [STRING, ...]}, ...]}
 The input is a `Terrane.Config` with the field names of the structure, which
 are also the keys of the TOML file. The answer is `Terrane.Config.problems`
 in order, each as `Problem.code`; an empty list is a valid configuration.
-`domain`, `retention`, `stagingAge`, `timing`, `caches`, `gateway`, and
-`ipcDir` may be left out and then have the structure's defaults. An unknown
+`domain`, `retention`, `stagingAge`, `timing`, `caches`, `gateway`, `ipcDir`,
+`catalogTiming`, and `catalog` may be left out and then have the structure's
+defaults. An unknown
 key at any object level is refused with `{"error": "unknownKey", "key": ...}`.
 Any other required field that is missing, or a field of the wrong JSON type,
 is an error of the command, not a problem. -/
@@ -163,7 +175,8 @@ def checkKnownKeys (allowed : List String) (j : Json) : Except String Unit := do
 
 /-- Allowed keys at each configuration object level. -/
 def configAllowedKeys : List String :=
-  ["tiers", "issuers", "cache", "caches", "exposures", "stagingAge", "timing", "gateway", "ipcDir"]
+  ["tiers", "issuers", "cache", "caches", "exposures", "stagingAge", "timing", "gateway",
+    "ipcDir", "catalogTiming", "catalog"]
 
 def tierAllowedKeys : List String := ["kind", "location", "home"]
 def cacheAllowedKeys : List String := ["directory", "limit", "grace"]
@@ -171,6 +184,13 @@ def domainCacheAllowedKeys : List String := ["domain", "directory", "projectId",
 def exposureAllowedKeys : List String :=
   ["view", "domain", "surface", "endpoint", "reader", "writer", "tokenFile", "retention"]
 def timingAllowedKeys : List String := ["window", "grace", "delay", "skew", "listLag"]
+def catalogTimingAllowedKeys : List String := ["writerTtl", "readerTtl", "listLag", "grace"]
+def catalogAllowedKeys : List String :=
+  ["storeId", "snapshotKeys", "tsKeys", "compactLeaseTerm", "compactLeaseMargin",
+    "minFreshness", "quorumRules", "routes"]
+def quorumRuleAllowedKeys : List String :=
+  ["labelKey", "labelValue", "authorizedEndorsers", "threshold"]
+def routeAllowedKeys : List String := ["prefix", "cred", "bucket", "mode"]
 def gatewayAllowedKeys : List String := ["address", "tlsCert", "tlsKey", "maxPack"]
 
 /-- Finds the first unknown key in a JSON object or any of its known nested
@@ -195,6 +215,18 @@ def unknownConfigKey (j : Json) : Except String (Option String) := do
   if let .ok gateway := j.getObjVal? "gateway" then
     if gateway != .null then
       if let some key ← firstUnknownKey gatewayAllowedKeys gateway then return some key
+  if let .ok ct := j.getObjVal? "catalogTiming" then
+    if ct != .null then
+      if let some key ← firstUnknownKey catalogTimingAllowedKeys ct then return some key
+  if let .ok cat := j.getObjVal? "catalog" then
+    if cat != .null then
+      if let some key ← firstUnknownKey catalogAllowedKeys cat then return some key
+      if let .ok rules := cat.getObjValAs? (List Json) "quorumRules" then
+        for rule in rules do
+          if let some key ← firstUnknownKey quorumRuleAllowedKeys rule then return some key
+      if let .ok routes := cat.getObjValAs? (List Json) "routes" then
+        for route in routes do
+          if let some key ← firstUnknownKey routeAllowedKeys route then return some key
   return none
 
 /-- Reads a disclosure domain from a JSON string (`"public"` or private name). -/
@@ -276,14 +308,72 @@ def exposureFromJson (j : Json) : Except String Config.Exposure := do
     domain
   }
 
+/-- Decodes a lowercase hexadecimal byte string. -/
+def hexBytesFromJson (digits : String) : Except String Bytes :=
+  match Ident.hexDecode (Reference.Tree.utf8 digits) with
+  | some bytes => pure bytes
+  | none => throw s!"not lowercase hexadecimal: {digits}"
+
+/-- Reads one endorsement quorum rule from `[catalog].quorumRules`. -/
+def quorumRuleFromJson (j : Json) : Except String Config.QuorumRuleConfig := do
+  checkKnownKeys quorumRuleAllowedKeys j
+  let authorizedEndorsers ←
+    (← j.getObjValAs? (List String) "authorizedEndorsers").mapM hexBytesFromJson
+  return {
+    labelKey := Reference.Tree.utf8 (← j.getObjValAs? String "labelKey")
+    labelValue := Reference.Tree.utf8 (← j.getObjValAs? String "labelValue")
+    authorizedEndorsers
+    threshold := ← j.getObjValAs? Nat "threshold"
+  }
+
+/-- Reads one prefix-scoped object-store route from `[catalog].routes`. -/
+def routeFromJson (j : Json) : Except String (Store.Route Cli.Text Cli.Text) := do
+  checkKnownKeys routeAllowedKeys j
+  let mode ← match ← j.getObjValAs? String "mode" with
+    | "readWrite" => pure Store.Mode.readWrite
+    | "createOnly" => pure .createOnly
+    | "readOnly" => pure .readOnly
+    | other => throw s!"unknown route mode {other}"
+  return {
+    prefix_ := Reference.Tree.utf8 (← j.getObjValAs? String "prefix")
+    cred := (← j.getObjValAs? String "cred").toList
+    bucket := (← j.getObjValAs? String "bucket").toList
+    mode
+  }
+
+/-- Reads the optional `[catalog]` block. -/
+def catalogFromJson (j : Json) : Except String Config.CatalogConfig := do
+  checkKnownKeys catalogAllowedKeys j
+  let storeId ← hexBytesFromJson (← j.getObjValAs? String "storeId")
+  let snapshotKeys ← (← j.getObjValAs? (List String) "snapshotKeys").mapM hexBytesFromJson
+  let tsKeys ← (← j.getObjValAs? (List String) "tsKeys").mapM hexBytesFromJson
+  let compactLeaseTerm ← j.getObjValAs? Nat "compactLeaseTerm"
+  let compactLeaseMargin ← j.getObjValAs? Nat "compactLeaseMargin"
+  let minFreshness ← match j.getObjVal? "minFreshness" with
+    | .error _ | .ok .null => pure none
+    | .ok v => some <$> v.getNat?
+  let quorumRules ← match j.getObjVal? "quorumRules" with
+    | .error _ | .ok .null => pure []
+    | .ok arr => (← arr.getArr?).toList.mapM quorumRuleFromJson
+  let routes ← match j.getObjVal? "routes" with
+    | .error _ | .ok .null => pure []
+    | .ok arr => (← arr.getArr?).toList.mapM routeFromJson
+  return {
+    storeId
+    snapshotKeys
+    tsKeys
+    compactLeaseTerm
+    compactLeaseMargin
+    minFreshness
+    quorumRules
+    routes
+  }
+
 /-- Reads a configuration, rejecting any unknown key at any object level. -/
 def configFromJson (j : Json) : Except String Terrane.Config := do
   checkKnownKeys configAllowedKeys j
   let tiers ← (← j.getObjValAs? (List Json) "tiers").mapM tierFromJson
-  let issuers ← (← j.getObjValAs? (List String) "issuers").mapM fun digits =>
-    match Ident.hexDecode (Reference.Tree.utf8 digits) with
-    | some bytes => pure bytes
-    | none => throw s!"not lowercase hexadecimal: {digits}"
+  let issuers ← (← j.getObjValAs? (List String) "issuers").mapM hexBytesFromJson
   let cache ← match ← j.getObjVal? "cache" with
     | .null => pure none
     | cache => do
@@ -295,7 +385,7 @@ def configFromJson (j : Json) : Except String Terrane.Config := do
     | .ok arr => (← arr.getArr?).toList.mapM domainCacheFromJson
   let exposures ← (← j.getObjValAs? (List Json) "exposures").mapM exposureFromJson
   let timing ← match j.getObjVal? "timing" with
-    | .error _ => pure Collect.Timing.standard
+    | .error _ | .ok .null => pure Collect.Timing.standard
     | .ok timing => do
       checkKnownKeys timingAllowedKeys timing
       pure {
@@ -311,10 +401,23 @@ def configFromJson (j : Json) : Except String Terrane.Config := do
   let ipcDir ← match j.getObjVal? "ipcDir" with
     | .error _ | .ok .null => pure none
     | .ok dir => pure (some (← dir.getStr?).toList)
+  let catalogTiming ← match j.getObjVal? "catalogTiming" with
+    | .error _ | .ok .null => pure none
+    | .ok ct => do
+      checkKnownKeys catalogTimingAllowedKeys ct
+      pure (some {
+        writerTtl := ← ct.getObjValAs? Nat "writerTtl"
+        readerTtl := ← ct.getObjValAs? Nat "readerTtl"
+        listLag := ← ct.getObjValAs? Nat "listLag"
+        grace := ← ct.getObjValAs? Nat "grace"
+      })
+  let catalog ← match j.getObjVal? "catalog" with
+    | .error _ | .ok .null => pure none
+    | .ok cat => some <$> catalogFromJson cat
   let base : Terrane.Config :=
-    { tiers, issuers, cache, exposures, timing, caches, gateway, ipcDir }
+    { tiers, issuers, cache, exposures, timing, caches, gateway, ipcDir, catalogTiming, catalog }
   match j.getObjVal? "stagingAge" with
-  | .error _ => return base
+  | .error _ | .ok .null => return base
   | .ok age => return { base with stagingAge := ← age.getNat? }
 
 /-- The `config` command. -/

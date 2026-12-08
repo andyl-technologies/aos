@@ -1,0 +1,25 @@
+{
+  "domain": "public",
+  "duplicateWriterEquivocation": true,
+  "freshness": "monotonic",
+  "l1Records": [],
+  "now": 1000,
+  "op": "authorizedSelect",
+  "queryKey": "pkg-a",
+  "queryNs": "nix",
+  "tiers": [
+    {
+      "allowFallbackOnMiss": false,
+      "allowFallbackOnRecall": false,
+      "name": "hydra-ci",
+      "priority": 10,
+      "requiredLabels": [
+        {
+          "key": "builder",
+          "scope": "origin",
+          "value": "hydra"
+        }
+      ]
+    }
+  ]
+}

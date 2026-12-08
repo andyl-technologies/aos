@@ -593,8 +593,10 @@ def plan (w : World α) : Command α → Except Refusal (Steps α)
           .ok { before := reads, site := .home, asked := [], origin := none, packs := [],
                 swap := none }
         else if w.ancestor ours theirs then
-          .ok { before := reads, site := .home, asked := [theirs], origin := none, packs := [],
-                swap := some (ref, some ours, some theirs, true) }
+          if !(w.closure theirs).all w.present then .error .notFound
+          else
+            .ok { before := reads, site := .home, asked := w.closure theirs, origin := none,
+                  packs := [], swap := some (ref, some ours, some theirs, true) }
         else
           .ok (publish w (reads ++ [.prepare objects, .sign merged]) ref (some ours) merged
             objects true)
@@ -610,10 +612,10 @@ def plan (w : World α) : Command α → Except Refusal (Steps α)
   | .tag name commit =>
     if name.space ≠ .tags then .error .wrongSpace
     else if (w.refs name).isSome then .error .tagFixed
-    else if !w.present commit then .error .notFound
+    else if !w.present commit || !(w.closure commit).all w.present then .error .notFound
     else
-      .ok { before := [.readRef .home name], site := .home, asked := [commit], origin := none,
-            packs := [], swap := some (name, none, some commit, false) }
+      .ok { before := [.readRef .home name], site := .home, asked := w.closure commit,
+            origin := none, packs := [], swap := some (name, none, some commit, false) }
   | .delete ref =>
     if ref.space = .tags then .error .tagFixed
     else
@@ -1123,11 +1125,13 @@ theorem plan_descends {s : Steps α} {ref : Name} {expect new : Option α}
             simp at swaps
           · split at planned
             · next forward =>
-              simp only [Except.ok.injEq] at planned
-              subst planned
-              simp only [Option.some.injEq, Prod.mk.injEq] at swaps
-              obtain ⟨_, rfl, rfl, _⟩ := swaps
-              exact ⟨ours, theirs, rfl, rfl, forward⟩
+              split at planned
+              · simp at planned
+              · simp only [Except.ok.injEq] at planned
+                subst planned
+                simp only [Option.some.injEq, Prod.mk.injEq] at swaps
+                obtain ⟨_, rfl, rfl, _⟩ := swaps
+                exact ⟨ours, theirs, rfl, rfl, forward⟩
             · simp only [Except.ok.injEq] at planned
               subst planned
               simp only [publish, Option.some.injEq, Prod.mk.injEq] at swaps
@@ -1246,6 +1250,154 @@ theorem fork_collect {new source : Name} {c : α} {tm : Collect.Timing} {g : Sto
   ⟨_, fork_effects branch found free, by simp [Effect.event, found, free], held,
     Collect.fork_allowed fresh unused⟩
 
+/-- Applies a sequence of `has` confirmations for `writer`, matching the
+`asked` list emitted by a procedure's `Effect.has`. -/
+def applyHasList (tm : Collect.Timing) (writer : ω)
+    (state : Collect.State ι α Name ω) (objects : List α) :
+    Collect.State ι α Name ω :=
+  objects.foldl (fun st o => Collect.apply tm st (.has writer o)) state
+
+private theorem applyHasList_refs (tm : Collect.Timing) (writer : ω)
+    (state : Collect.State ι α Name ω) (objects : List α) :
+    (applyHasList tm writer state objects).refs = state.refs ∧
+      (applyHasList tm writer state objects).now = state.now := by
+  induction objects generalizing state with
+  | nil => exact ⟨rfl, rfl⟩
+  | cons o rest ih =>
+    simpa [applyHasList, Collect.apply, Collect.State.notes] using
+      ih (Collect.apply tm state (.has writer o))
+
+private theorem applyHasList_known (tm : Collect.Timing) (writer : ω)
+    (state : Collect.State ι α Name ω) (objects : List α) (hNonempty : objects ≠ []) :
+    ∃ session, (applyHasList tm writer state objects).writers writer = some session ∧
+      session.first = (match state.writers writer with | some prev => prev.first | none => state.now) ∧
+      (∀ o ∈ objects, o ∈ session.known) := by
+  induction objects generalizing state with
+  | nil => exact absurd rfl hNonempty
+  | cons o rest ih =>
+    have hStep : (Collect.apply tm state (.has writer o)).writers writer =
+        some (Collect.note state.now [o] [] (state.writers writer)) := by
+      simp [Collect.apply, Collect.State.notes]
+    cases rest with
+    | nil =>
+      refine ⟨Collect.note state.now [o] [] (state.writers writer), ?_, ?_, ?_⟩
+      · simpa [applyHasList] using hStep
+      · cases state.writers writer <;> rfl
+      · intro x hx
+        simp only [List.mem_singleton] at hx
+        subst hx
+        simp [Collect.note]
+    | cons o2 rest2 =>
+      obtain ⟨session, hW, hFirst, hTail⟩ := ih (Collect.apply tm state (.has writer o)) (by simp)
+      have hKeep : ∀ (s' : Collect.State ι α Name ω) (xs : List α) (prev : Collect.Writer α),
+          s'.writers writer = some prev →
+          ∃ sess, (applyHasList tm writer s' xs).writers writer = some sess ∧
+            ∀ x ∈ prev.known, x ∈ sess.known := by
+        intro s' xs
+        induction xs generalizing s' with
+        | nil =>
+          intro prev hPrev
+          exact ⟨prev, hPrev, fun _ h => h⟩
+        | cons y ys ihy =>
+          intro prev hPrev
+          have hNext : (Collect.apply tm s' (.has writer y)).writers writer =
+              some (Collect.note s'.now [y] [] (some prev)) := by
+            simp [Collect.apply, Collect.State.notes, hPrev]
+          obtain ⟨sess, hSess, hSub⟩ := ihy (Collect.apply tm s' (.has writer y)) _ hNext
+          refine ⟨sess, hSess, fun x hx => hSub x ?_⟩
+          simp [Collect.note, hx]
+      obtain ⟨sess', hW', hKnown'⟩ :=
+        hKeep (Collect.apply tm state (.has writer o)) (o2 :: rest2) _ hStep
+      have hEq : sess' = session := by
+        rw [hW] at hW'
+        exact (Option.some.inj hW').symm
+      subst hEq
+      refine ⟨sess', hW, ?_, ?_⟩
+      · rw [hFirst, hStep]
+        cases state.writers writer <;> rfl
+      · intro x hx
+        rcases List.mem_cons.mp hx with rfl | hInTail
+        · exact hKnown' x (by simp [Collect.note])
+        · exact hTail x hInTail
+
+/-- A fast-forward merge asks `has` for the entire closure of `theirs`, so
+every object reachable from `theirs` enters `session.known` and the resulting
+`.commit` event is allowed by `Collect.Allowed` (preventing GC from deleting a
+tombstoned data pack inside `theirs`'s closure). -/
+theorem ff_merge_collect_allowed {ref : Name} {ours theirs merged : α} {objects : List α}
+    {tm : Collect.Timing} {g : Store.Graph α} {state : Collect.State ι α Name ω} {writer : ω}
+    (branch : ref.space ≠ .tags) (found : w.refs ref = some ours)
+    (present : w.present theirs = true) (notBack : w.ancestor theirs ours = false)
+    (forward : w.ancestor ours theirs = true)
+    (closurePresent : (w.closure theirs).all w.present = true)
+    (closureCovers : ∀ o, Store.Reachable g [theirs] o → o ∈ w.closure theirs)
+    (reachesOld : Store.Reachable g [theirs] ours)
+    (fresh : state.writers writer = none)
+    (expects : Collect.Expects state.refs ref (some ours)) :
+    ∃ s, plan w (.merge ref theirs merged objects) = .ok s ∧
+      s.asked = w.closure theirs ∧
+      Collect.Allowed tm g (applyHasList tm writer state s.asked)
+        (.commit writer ref (some ours) theirs true) := by
+  have hPlan : plan w (.merge ref theirs merged objects) =
+      .ok { before := [.readRef .home ref, .fetch .home [ours, theirs]], site := .home,
+            asked := w.closure theirs, origin := none, packs := [],
+            swap := some (ref, some ours, some theirs, true) } := by
+    simp [plan, branch, found, present, notBack, forward, closurePresent]
+  refine ⟨_, hPlan, rfl, ?_⟩
+  have hNonempty : w.closure theirs ≠ [] := by
+    intro hEmpty
+    have hIn : theirs ∈ w.closure theirs :=
+      closureCovers theirs (Store.Reachable.root (List.mem_singleton.mpr rfl))
+    simp [hEmpty] at hIn
+  obtain ⟨session, hW, hFirst, hKnown⟩ := applyHasList_known tm writer state (w.closure theirs) hNonempty
+  obtain ⟨hRefs, hNow⟩ := applyHasList_refs tm writer state (w.closure theirs)
+  rw [fresh] at hFirst
+  refine ⟨session, hW, ?_, ?_, ?_, ?_⟩
+  · simp only [hNow, hFirst]; omega
+  · rwa [hRefs]
+  · intro _ old hOld
+    cases hOld
+    exact reachesOld
+  · intro o hReach
+    exact .inl (hKnown o (closureCovers o hReach))
+
+/-- Creating a tag asks `has` for the entire closure of `commit`, so every
+object reachable from `commit` enters `session.known` and the resulting
+`.commit` event is allowed by `Collect.Allowed`. -/
+theorem tag_collect_allowed {name : Name} {commit : α}
+    {tm : Collect.Timing} {g : Store.Graph α} {state : Collect.State ι α Name ω} {writer : ω}
+    (isTag : name.space = .tags) (free : w.refs name = none)
+    (present : w.present commit = true)
+    (closurePresent : (w.closure commit).all w.present = true)
+    (closureCovers : ∀ o, Store.Reachable g [commit] o → o ∈ w.closure commit)
+    (fresh : state.writers writer = none)
+    (unused : ∀ x ∈ state.refs, x.name ≠ name) :
+    ∃ s, plan w (.tag name commit) = .ok s ∧
+      s.asked = w.closure commit ∧
+      Collect.Allowed tm g (applyHasList tm writer state s.asked)
+        (.commit writer name none commit false) := by
+  have hPlan : plan w (.tag name commit) =
+      .ok { before := [.readRef .home name], site := .home,
+            asked := w.closure commit, origin := none, packs := [],
+            swap := some (name, none, some commit, false) } := by
+    simp [plan, isTag, free, present, closurePresent]
+  refine ⟨_, hPlan, rfl, ?_⟩
+  have hNonempty : w.closure commit ≠ [] := by
+    intro hEmpty
+    have hIn : commit ∈ w.closure commit :=
+      closureCovers commit (Store.Reachable.root (List.mem_singleton.mpr rfl))
+    simp [hEmpty] at hIn
+  obtain ⟨session, hW, hFirst, hKnown⟩ := applyHasList_known tm writer state (w.closure commit) hNonempty
+  obtain ⟨hRefs, hNow⟩ := applyHasList_refs tm writer state (w.closure commit)
+  rw [fresh] at hFirst
+  refine ⟨session, hW, ?_, ?_, ?_, ?_⟩
+  · simp only [hNow, hFirst]; omega
+  · rw [hRefs]
+    exact ⟨fun x hx hName => absurd hName (unused x hx), fun h => absurd rfl h⟩
+  · intro h; simp at h
+  · intro o hReach
+    exact .inl (hKnown o (closureCovers o hReach))
+
 end Fork
 
 /-! ## Keys -/
@@ -1290,24 +1442,56 @@ theorem Effect.keys_class (domain : Domains.Domain) (packId : List α → Digest
 /-! ## Store-level init and restore -/
 
 /-- The requests of `terrane restore`, after it has read `STORE` (entity tag
-`tag`) and listed every tombstone `(domain, packId, nonce)`:
+`tag`) and listed every main-store tombstone `(domain, packId, nonce)` and
+WAL delta-pack tombstone `(domain, writer, packId, nonce)`:
 `Format.Records.restore`. It swaps the store record to one with a fresh UUID,
-deletes the collector's lease, and deletes every tombstone, in that order. -/
+deletes the collector's lease, and deletes every main-store and WAL tombstone,
+in that order. -/
 def restore (fresh : Format.Records.StoreRecord) (tag : Nat)
-    (tombstones : List (Domains.Domain × Digest × Bytes)) :
+    (tombstones : List (Domains.Domain × Digest × Bytes))
+    (walTombstones : List (Domains.Domain × Bytes × Digest × Bytes) := []) :
     List (Store.Request Format.Keys.Key Bytes) :=
-  Format.Records.restore fresh tag tombstones
+  Format.Records.restore fresh tag tombstones walTombstones
 
-/-- A restore addresses no key of any domain: no ref, log entry, pack, or
-index. It works outside the domains, and no domain effect works there
+/-- A restore on `Format.Keys.Key` addresses no key of any domain: no ref, log
+entry, pack, or index. It works outside the domains (`STORE`, `gc/lease`,
+`gc/trash/...`, `gc/trash-wal/...`), and no domain effect works there
 (`Effect.keys_domain`). -/
 theorem restore_keys (fresh : Format.Records.StoreRecord) (tag : Nat)
-    (tombstones : List (Domains.Domain × Digest × Bytes)) :
-    ∀ request ∈ restore fresh tag tombstones, request.key.domain? = none := by
+    (tombstones : List (Domains.Domain × Digest × Bytes))
+    (walTombstones : List (Domains.Domain × Bytes × Digest × Bytes) := []) :
+    ∀ request ∈ restore fresh tag tombstones walTombstones, request.key.domain? = none := by
   intro request mem
-  simp only [restore, Format.Records.restore, Format.Records.tombstoneKeys, List.mem_cons,
-    List.mem_map] at mem
-  rcases mem with rfl | ⟨key, rfl | ⟨entry, _, rfl⟩, rfl⟩ <;> rfl
+  simp only [restore, Format.Records.restore, Format.Records.tombstoneKeys,
+    Format.Records.walTombstoneKeys, List.mem_cons, List.mem_map, List.mem_append] at mem
+  rcases mem with rfl | ⟨key, rfl | ⟨entry, _, rfl⟩ | ⟨entry, _, rfl⟩, rfl⟩ <;> rfl
+
+/-- Complete raw byte-keyed `terrane restore` sequence including per-domain
+catalog compaction lease cleanup (`<domain>/leases/compact`). -/
+def restoreWithCatalog (fresh : Format.Records.StoreRecord) (tag : Nat)
+    (tombstones : List (Domains.Domain × Digest × Bytes))
+    (walTombstones : List (Domains.Domain × Bytes × Digest × Bytes) := [])
+    (compactLeaseDomains : List Domains.Domain := []) :
+    List (Store.Request Bytes Bytes) :=
+  Format.Records.restoreRaw fresh tag tombstones walTombstones compactLeaseDomains
+
+/-- Every request in `restoreWithCatalog` targets either a non-domain store key
+(`STORE`, `gc/lease`, `gc/trash/...`, `gc/trash-wal/...`) or a per-domain
+catalog compaction lease (`<domain>/leases/compact`); it never touches any ref,
+log entry, pack, index, WAL segment, or catalog manifest. -/
+theorem restoreWithCatalog_keys (fresh : Format.Records.StoreRecord) (tag : Nat)
+    (tombstones : List (Domains.Domain × Digest × Bytes))
+    (walTombstones : List (Domains.Domain × Bytes × Digest × Bytes))
+    (compactLeaseDomains : List Domains.Domain) :
+    ∀ request ∈ restoreWithCatalog fresh tag tombstones walTombstones compactLeaseDomains,
+      (∃ k : Format.Keys.Key, k.domain? = none ∧ request.key = Format.Keys.render k) ∨
+      (∃ d ∈ compactLeaseDomains, request = .delete (Format.Keys.compactLeaseKey d)) := by
+  intro request mem
+  simp only [restoreWithCatalog, Format.Records.restoreRaw, List.mem_append, List.mem_map] at mem
+  rcases mem with ⟨req, hReq, rfl⟩ | ⟨d, hd, rfl⟩
+  · refine .inl ⟨req.key, restore_keys fresh tag tombstones walTombstones req hReq, ?_⟩
+    cases req <;> rfl
+  · exact .inr ⟨d, hd, rfl⟩
 
 /-- Runs `terrane init` against a bucket: executes the conditional-write
 startup probe on `PROBE/<probeNonce>` with two distinct byte payloads, and

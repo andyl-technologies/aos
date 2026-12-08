@@ -78,6 +78,8 @@ def Anchored (g : Graph α) (refs : List (Ref ρ α)) (first : Nat) (c : α) : P
 structure Inv (tm : Timing) (g : Graph α) (s : State ι α ρ ω) : Prop where
   /-- The mark was not taken in the future. -/
   mark_past : ∀ m, s.mark = some m → m.taken ≤ s.now
+  /-- Any in-flight non-atomic mark started in the past or present. -/
+  markStart_past : ∀ t, s.markStarted = some t → t ≤ s.now
   /-- No session began in the future. -/
   writer_past : ∀ w session, s.writers w = some session → session.first ≤ s.now
   /-- No ref was created in the future. -/
@@ -273,6 +275,7 @@ theorem Inv.notes (inv : Inv tm g s) (w : ω) {objects commits : List α}
     (held : ∀ c ∈ commits, ∃ x ∈ s.refs, x.head = some c) :
     Inv tm g (s.notes w objects commits) where
   mark_past := inv.mark_past
+  markStart_past := inv.markStart_past
   ref_past := inv.ref_past
   tomb_old := inv.tomb_old
   rooted := inv.rooted
@@ -323,6 +326,7 @@ theorem Inv.ease (inv : Inv tm g s) {packs : List (Pack ι α)} (ease : Eases s.
       ∃ p ∈ s.packs, p.born = p'.born ∧ p.tombstone = some time) :
     Inv tm g { s with packs := packs } where
   mark_past := inv.mark_past
+  markStart_past := inv.markStart_past
   writer_past := inv.writer_past
   ref_past := inv.ref_past
   seen := inv.seen
@@ -486,7 +490,8 @@ theorem Inv.setHead (valid : tm.Valid) (inv : Inv tm g s) (r : ρ) (head : Optio
       Covered tm g s.packs (s.setHead tm r head descends).refs s.mark s.now created o :=
     fun past h => h.transfer (fun p hp => ⟨p, hp, rfl, fun _ h => h⟩) (Nat.le_refl _) past
       (fun at_ lo hi => Prot.evolve ev lo (by omega)) (fun _ h => h)
-  refine { mark_past := inv.mark_past, writer_past := inv.writer_past, tomb_old := inv.tomb_old,
+  refine { mark_past := inv.mark_past, markStart_past := inv.markStart_past,
+           writer_past := inv.writer_past, tomb_old := inv.tomb_old,
            known := inv.known, ref_past := ?_, rooted := ?_, seen := ?_ }
   · intro x' hx'
     simp only [State.setHead] at hx'
@@ -517,11 +522,12 @@ omit [DecidableEq ι] [DecidableEq α] [DecidableEq ρ] [DecidableEq ω] in
 being marked: its objects' tombstones are younger than `delay`, or an older
 ref the mark does list protects them. -/
 theorem Inv.mark (inv : Inv tm g s) {live : List α} (complete : Complete tm g s live) :
-    Inv tm g { s with mark := some ⟨s.now, live⟩ } where
+    Inv tm g { s with mark := some ⟨s.now, live⟩, markStarted := none } where
   mark_past := by
     intro m hm
     cases hm
     exact Nat.le_refl _
+  markStart_past := by intro t ht; cases ht
   writer_past := inv.writer_past
   ref_past := inv.ref_past
   tomb_old := inv.tomb_old
@@ -535,6 +541,52 @@ theorem Inv.mark (inv : Inv tm g s) {live : List α} (complete : Complete tm g s
     by_cases listed : x.created + tm.listLag ≤ s.now
     · exact complete x hx listed c hc o reach
     · have late : time + tm.delay ≤ s.now := late
+      rcases (cover time ht).1 s.now (Nat.le_refl _) (by omega) with early | ⟨y, hy, old, c', hc', reach'⟩
+      · omega
+      · exact complete y hy old c' hc' o reach'
+
+omit [DecidableEq ι] [DecidableEq α] [DecidableEq ρ] [DecidableEq ω] in
+/-- Starting Phase 1 of a non-atomic mark keeps the invariant. -/
+theorem Inv.markStart (inv : Inv tm g s) :
+    Inv tm g { s with markStarted := some s.now } where
+  mark_past := inv.mark_past
+  markStart_past := by
+    intro t ht
+    cases ht
+    exact Nat.le_refl _
+  writer_past := inv.writer_past
+  ref_past := inv.ref_past
+  tomb_old := inv.tomb_old
+  known := inv.known
+  seen := inv.seen
+  rooted := inv.rooted
+
+omit [DecidableEq ι] [DecidableEq α] [DecidableEq ρ] [DecidableEq ω] in
+/-- Finishing Phase 1 of a non-atomic mark started at `startedAt` installs
+`Mark.taken := startedAt` (strictly conservative relative to `s.now`) and keeps
+the invariant. -/
+theorem Inv.markEnd (inv : Inv tm g s) {startedAt : Nat} {live : List α}
+    (started : s.markStarted = some startedAt) (complete : Complete tm g s live) :
+    Inv tm g { s with mark := some ⟨startedAt, live⟩, markStarted := none } where
+  mark_past := by
+    intro m hm
+    cases hm
+    exact inv.markStart_past startedAt started
+  markStart_past := by intro t ht; cases ht
+  writer_past := inv.writer_past
+  ref_past := inv.ref_past
+  tomb_old := inv.tomb_old
+  known := inv.known
+  seen := inv.seen
+  rooted := by
+    intro x hx c hc o reach
+    obtain ⟨p, hp, ho, cover⟩ := inv.rooted x hx c hc o reach
+    refine ⟨p, hp, ho, fun time ht => ⟨(cover time ht).1, fun m hm late => ?_⟩⟩
+    cases hm
+    have hStartLe : startedAt ≤ s.now := inv.markStart_past startedAt started
+    by_cases listed : x.created + tm.listLag ≤ s.now
+    · exact complete x hx listed c hc o reach
+    · have lateNow : time + tm.delay ≤ s.now := Nat.le_trans late hStartLe
       rcases (cover time ht).1 s.now (Nat.le_refl _) (by omega) with early | ⟨y, hy, old, c', hc', reach'⟩
       · omega
       · exact complete y hy old c' hc' o reach'
@@ -559,6 +611,7 @@ theorem Inv.tombstone (valid : tm.Valid) (inv : Inv tm g s) {m : Mark α} {i : �
     (candidate : Candidate tm s m i) :
     Inv tm g { s with packs := s.packs.map (entomb s.now i) } where
   mark_past := inv.mark_past
+  markStart_past := inv.markStart_past
   writer_past := inv.writer_past
   ref_past := inv.ref_past
   seen := inv.seen
@@ -567,7 +620,7 @@ theorem Inv.tombstone (valid : tm.Valid) (inv : Inv tm g s) {m : Mark α} {i : �
     obtain ⟨p, hp, rfl⟩ := List.mem_map.mp hp'
     rw [(entomb_spec s.now i p).2.1]
     rcases (entomb_spec s.now i p).2.2 time ht with ⟨named, rfl⟩ | old
-    · exact ⟨(candidate.2 p hp named).2.1, Nat.le_refl _⟩
+    · exact ⟨(candidate.2 p hp named).2.2.1, Nat.le_refl _⟩
     · exact inv.tomb_old p hp time old
   rooted := by
     intro x hx c hc o reach
@@ -598,6 +651,7 @@ theorem Inv.delete (valid : tm.Valid) (inv : Inv tm g s) {m : Mark α} (hm : s.m
     {i : ι} (doomed : Doomed tm s m i) :
     Inv tm g { s with packs := s.packs.filter fun p => decide (p.id ≠ i) } where
   mark_past := inv.mark_past
+  markStart_past := inv.markStart_past
   writer_past := inv.writer_past
   ref_past := inv.ref_past
   seen := inv.seen
@@ -671,6 +725,11 @@ theorem Inv.step (valid : tm.Valid) (inv : Inv tm g s) {e : Event ι α ρ ω}
               | exact inv.seen x session hx
   | unref r => exact inv.setHead valid r none false (fun h => nomatch h) (fun _ h => nomatch h)
   | mark epoch live => exact inv.mark allowed.2
+  | markStart epoch => exact inv.markStart
+  | markEnd epoch live =>
+    obtain ⟨_, startedAt, hStart, _, hComplete⟩ := allowed
+    simp only [apply, hStart]
+    exact inv.markEnd hStart hComplete
   | tombstone epoch i =>
     obtain ⟨_, m, _, candidate⟩ := allowed
     exact inv.tombstone valid candidate
@@ -685,9 +744,11 @@ theorem Inv.step (valid : tm.Valid) (inv : Inv tm g s) {e : Event ι α ρ ω}
     · rw [List.mem_singleton.mp hp'] at ht
       cases ht
   | takeover =>
-    refine { inv with mark_past := ?_, rooted := ?_ }
+    refine { inv with mark_past := ?_, markStart_past := ?_, rooted := ?_ }
     · intro m hm
       cases hm
+    · intro t ht
+      cases ht
     · exact fun x hx c hc o reach =>
         (inv.rooted x hx c hc o reach).transfer (fun p hp => ⟨p, hp, rfl, fun _ h => h⟩)
           (Nat.le_refl _) (inv.ref_past x hx) (fun _ _ _ h => h) (fun _ h => nomatch h)
@@ -695,6 +756,7 @@ theorem Inv.step (valid : tm.Valid) (inv : Inv tm g s) {e : Event ι α ρ ω}
     have later : s.now ≤ s.now + elapsed := Nat.le_add_right _ _
     exact
       { mark_past := fun m hm => Nat.le_trans (inv.mark_past m hm) later
+        markStart_past := fun t ht => Nat.le_trans (inv.markStart_past t ht) later
         writer_past := fun w session hw => Nat.le_trans (inv.writer_past w session hw) later
         ref_past := fun x hx => Nat.le_trans (inv.ref_past x hx) later
         tomb_old := fun p hp time ht =>

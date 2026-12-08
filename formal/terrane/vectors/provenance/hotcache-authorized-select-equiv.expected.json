@@ -1,0 +1,12 @@
+{
+ "shardCount": 3,
+ "missingShardRejected": true,
+ "l1WinMetadata": "from-l1-only",
+ "l1WinEquiv": true,
+ "hotcacheMetadata": "from-wal-fast",
+ "fullMetadata": "from-wal-fast",
+ "forgedRejected": true,
+ "equiv": true,
+ "bloomFalsePositiveTriggered": true,
+ "bloomFalsePositiveEquiv": true
+}

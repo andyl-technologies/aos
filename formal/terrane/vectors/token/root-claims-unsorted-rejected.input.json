@@ -1,0 +1,27 @@
+{
+  "encode": {
+    "claims": [
+      {
+        "key": "writer_id",
+        "value": "writer-ci"
+      },
+      {
+        "key": "builder",
+        "value": "hermetic-x86"
+      }
+    ],
+    "expiry": 1900000000,
+    "grants": [
+      {
+        "domain": "public",
+        "pattern": "wal/writer-ci",
+        "verbs": [
+          "commit"
+        ]
+      }
+    ],
+    "holder": "1111111111111111111111111111111111111111111111111111111111111111",
+    "signature": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+    "subject": "writer-ci"
+  }
+}

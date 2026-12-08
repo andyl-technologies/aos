@@ -36,8 +36,9 @@ identifier. The empty directory is one empty leaf.
 names, the root last. File chunks and manifests are written by the content
 store (`Format.Manifest.store`), not here.
 
-A tree is `representable` when every number in it can be written: sizes,
-lengths, and twice each directory's entry count are below 2^64, and
+A tree is `representable` when every number in it can be written: file sizes,
+name lengths, and twice each directory's entry count are below 2^64, symlink
+targets are at most `Format.Node.maxSymlinkTarget` (4095) bytes, and
 identifiers are 32 bytes. Every tree an implementation can hold is.
 
 ## What an implementer must do
@@ -406,7 +407,7 @@ implementation can hold passes. -/
 def representable : Terrane.Node → Bool
   | .file _ size content =>
     decide (size < Cbor.limit) && decide ((contentId content).bytes.length = 32)
-  | .symlink target => decide (target.length < Cbor.limit)
+  | .symlink target => decide (target.length ≤ maxSymlinkTarget)
   | .dir entries => decide (2 * entries.length < Cbor.limit) && representableEntries entries
 
 /-- Whether every entry has a name short enough to write and a representable
@@ -506,5 +507,78 @@ theorem written_bounded : ∀ (tree : Terrane.Node), ∀ o ∈ written tree,
   intro tree o member
   obtain ⟨stored, inNodes, rfl⟩ := List.mem_map.mp member
   exact ⟨stored, rfl, nodes tree stored inNodes⟩
+
+/-- Every node in every Prolly level built from items with `≤ 255`-byte names
+and representable entries encodes within `Pack.maxDecompressed .node`. -/
+theorem levels_fit_pack_limit {items : List Item}
+    (each : ∀ item ∈ items, item.1.length ≤ 255 ∧ item.2.Representable) :
+    ∀ l ∈ levels items, ∀ node ∈ l, (encode node).length ≤ Pack.maxDecompressed .node := by
+  have positive : 0 < profile.limit := by decide
+  let good (_ : Nat) (nodes : List Stored) : Prop :=
+    ∀ node ∈ nodes, (encode node).length ≤ Pack.maxDecompressed .node ∧
+      ∀ n ∈ node.names, n.length ≤ 255
+  have step : ∀ level nodes, good level nodes → good (level + 1) (above level nodes) := by
+    intro level nodes prev node inAbove
+    simp only [above, List.mem_map] at inAbove
+    obtain ⟨group, inCut, rfl⟩ := inAbove
+    have short : group.length ≤ 1024 := Prolly.cut_bounded _ _ positive group inCut
+    have eachChild : ∀ c ∈ group, c.lastName.length ≤ 255 ∧ c.id.bytes.length = 32 := by
+      intro c member
+      obtain ⟨childNode, inNodes, rfl⟩ := List.mem_map.mp (mem_of_cut inCut member)
+      exact ⟨lastName_of (P := fun n => n.length ≤ 255) (by simp) (prev childNode inNodes).2,
+        Ident.id_length _ _⟩
+    refine ⟨prolly_inner_fits_pack_limit short eachChild, ?_⟩
+    intro n hn
+    simp only [Stored.names, List.mem_map] at hn
+    obtain ⟨c, inGroup, rfl⟩ := hn
+    exact (eachChild c inGroup).1
+  have first : good 0 (leaves items) := by
+    cases items with
+    | nil =>
+      intro node member
+      simp only [leaves, List.mem_singleton] at member
+      subst member
+      exact ⟨prolly_leaf_fits_pack_limit (by simp) (fun _ h => nomatch h),
+        fun _ h => nomatch h⟩
+    | cons head rest =>
+      intro node member
+      simp only [leaves, List.mem_map] at member
+      obtain ⟨group, inCut, rfl⟩ := member
+      have short : group.length ≤ 1024 := Prolly.cut_bounded _ _ positive group inCut
+      have eachItem : ∀ item ∈ group, item.1.length ≤ 255 ∧ item.2.Representable :=
+        fun item inGroup => each item (mem_of_cut inCut inGroup)
+      refine ⟨prolly_leaf_fits_pack_limit short eachItem, ?_⟩
+      intro n hn
+      simp only [Stored.names, List.mem_map] at hn
+      obtain ⟨item, inGroup, rfl⟩ := hn
+      exact (eachItem item inGroup).1
+  intro l member node inLevel
+  obtain ⟨_, _, ok⟩ := stack_all good step _ 0 (leaves items) first l member
+  exact (ok node inLevel).1
+
+/-- Every node object written for a canonical, representable tree encodes
+within `Pack.maxDecompressed .node` (16 MiB). -/
+theorem nodesOf_fit_pack_limit {tree : Terrane.Node} (canon : Tree.Canonical tree)
+    (ok : representable tree = true) :
+    ∀ node ∈ nodesOf tree, (encode node).length ≤ Pack.maxDecompressed .node := by
+  induction tree using Tree.Node.induct with
+  | file => intro node h; cases h
+  | symlink => intro node h; cases h
+  | dir es ih =>
+    intro node member
+    simp only [nodesOf, List.mem_append, mem_nodesOfEntries, List.mem_flatten] at member
+    rcases member with ⟨e, inEntries, inChild⟩ | ⟨l, inLevels, inLevel⟩
+    · exact ih e.1 e.2 inEntries (canon.entry inEntries).2 (representable_entry ok inEntries) node inChild
+    · refine levels_fit_pack_limit ?_ l inLevels node inLevel
+      intro item inItems
+      rw [itemsOf_eq_map] at inItems
+      obtain ⟨e, inEntries, rfl⟩ := List.mem_map.mp inItems
+      have hValidName : validName e.1 = true := (canon.entry inEntries).1
+      have hNameLen : e.1.length ≤ 255 := by
+        simp only [validName, Bool.and_eq_true, decide_eq_true_eq] at hValidName
+        exact hValidName.1.1.1.1.2
+      have hRep := (itemsOf_representable ok).1 (e.1, entryOf e.2)
+        (by rw [itemsOf_eq_map]; exact List.mem_map.mpr ⟨e, inEntries, rfl⟩)
+      exact ⟨hNameLen, hRep.2⟩
 
 end Terrane.Format.Node

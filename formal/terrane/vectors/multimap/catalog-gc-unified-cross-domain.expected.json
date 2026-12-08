@@ -1,0 +1,82 @@
+{
+  "finalManifestSeqs": [
+    1
+  ],
+  "finalPackIds": [
+    "pub-pack-1"
+  ],
+  "finalWalCount": 0,
+  "probeRecalledAfterTrace": null,
+  "steps": [
+    {
+      "allowed": true,
+      "kind": "compact",
+      "manifestCount": 1,
+      "packCount": 1,
+      "recallCount": 0,
+      "step": 0,
+      "storeNow": 0,
+      "walCount": 0
+    },
+    {
+      "allowed": true,
+      "kind": "putRef",
+      "manifestCount": 1,
+      "packCount": 1,
+      "recallCount": 0,
+      "step": 1,
+      "storeNow": 0,
+      "walCount": 0
+    },
+    {
+      "allowed": true,
+      "kind": "zombieCompact",
+      "manifestCount": 2,
+      "packCount": 1,
+      "recallCount": 0,
+      "step": 2,
+      "storeNow": 0,
+      "walCount": 0
+    },
+    {
+      "allowed": true,
+      "kind": "tick",
+      "manifestCount": 2,
+      "packCount": 1,
+      "recallCount": 0,
+      "step": 3,
+      "storeNow": 400,
+      "walCount": 0
+    },
+    {
+      "allowed": true,
+      "kind": "mark",
+      "manifestCount": 2,
+      "packCount": 1,
+      "recallCount": 0,
+      "step": 4,
+      "storeNow": 400,
+      "walCount": 0
+    },
+    {
+      "allowed": false,
+      "kind": "tombstonePack",
+      "manifestCount": 2,
+      "packCount": 1,
+      "recallCount": 0,
+      "step": 5,
+      "storeNow": 400,
+      "walCount": 0
+    },
+    {
+      "allowed": true,
+      "kind": "deleteManifest",
+      "manifestCount": 1,
+      "packCount": 1,
+      "recallCount": 0,
+      "step": 6,
+      "storeNow": 400,
+      "walCount": 0
+    }
+  ]
+}

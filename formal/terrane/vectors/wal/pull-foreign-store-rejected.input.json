@@ -1,0 +1,20 @@
+{
+  "op": "pullValidation",
+  "cases": [
+    {
+      "label": "matching-store",
+      "writer": "writer-a",
+      "tokenExpiry": 10000,
+      "serverCreatedAt": 500,
+      "attestedAt": 490
+    },
+    {
+      "label": "foreign-store-rejected",
+      "writer": "writer-a",
+      "tokenExpiry": 10000,
+      "serverCreatedAt": 500,
+      "attestedAt": 490,
+      "foreignStore": true
+    }
+  ]
+}

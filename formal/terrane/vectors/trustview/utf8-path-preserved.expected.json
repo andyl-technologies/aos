@@ -1,0 +1,26 @@
+{
+  "tree": {
+    "type": "dir",
+    "entries": [
+      {
+        "node": {
+          "type": "dir",
+          "entries": [
+            {
+              "node": {
+                "type": "file",
+                "size": 4,
+                "executable": false,
+                "content": {
+                  "inline": "blake3:0101010101010101010101010101010101010101010101010101010101010101"
+                }
+              },
+              "name": "notes.txt"
+            }
+          ]
+        },
+        "name": "café"
+      }
+    ]
+  }
+}

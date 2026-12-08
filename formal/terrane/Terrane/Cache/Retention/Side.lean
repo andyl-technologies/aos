@@ -223,9 +223,18 @@ def stamp (side : Side) (added : Path → Option Nat) (entry : Path) : Nat :=
 def seen (side : Side) (added : Path → Option Nat) (entry : Path) : Nat :=
   max (stamp side added entry) (usedAt side entry)
 
-/-- Whether an entry was last seen more than `age` before `now`. -/
+/-- Whether an entry was last seen more than `age` before `now`, written in
+overflow-safe subtraction form (`age < now ∧ seen < now - age`) so fixed-width
+`u64` implementations never wrap around on `seen + age`. -/
 def expired (age now : Nat) (side : Side) (added : Path → Option Nat) (entry : Path) : Bool :=
-  decide (seen side added entry + age < now)
+  decide (age < now) && decide (seen side added entry < now - age)
+
+/-- The overflow-safe subtraction form of `expired` is equivalent to the exact
+mathematical inequality `seen + age < now` over `Nat`. -/
+theorem expired_iff_nat (age now : Nat) (side : Side) (added : Path → Option Nat) (entry : Path) :
+    expired age now side added entry = true ↔ seen side added entry + age < now := by
+  simp only [expired, Bool.and_eq_true, decide_eq_true_eq]
+  omega
 
 /-- An entry that a commit after the ref's first one added has that commit's
 time as its stamp. Nothing in the side file overrides history. -/
@@ -241,8 +250,8 @@ theorem lost_batch {age now : Nat} {side : Side} {added : Path → Option Nat}
     expired age now side added entry = true := by
   have grows := record_extends side batch entry
   have carried := record_carried side batch entry
-  have late' : seen (record side batch) added entry + age < now := of_decide_eq_true late
-  refine decide_eq_true ?_
+  have late' : seen (record side batch) added entry + age < now := (expired_iff_nat _ _ _ _ _).mp late
+  refine (expired_iff_nat _ _ _ _ _).mpr ?_
   unfold seen stamp at late' ⊢
   rw [carried] at late'
   split at late' <;> omega
@@ -392,8 +401,8 @@ def cutSpace : Bytes → Option (Bytes × Bytes)
     else (cutSpace rest).map fun (first, after) => (b :: first, after)
 
 /-- Reads one line. Refuses any kind but `c` and `u`, a missing first or second
-space (`0x20`), a time that is not a canonical decimal number, an empty path,
-or any empty path component. -/
+space (`0x20`), a time that is not a canonical decimal number below `Cbor.limit`
+(`2^64`), an empty path, or any empty path component. -/
 def decodeRow (line : Bytes) : Option Row :=
   match line with
   | kind :: space :: rest =>
@@ -404,12 +413,47 @@ def decodeRow (line : Bytes) : Option Row :=
         else
           let parts := Refs.split pathBytes
           if parts.all (!·.isEmpty) then
-            (Wire.parseDecimal timeBytes).map fun time =>
-              ⟨decide (kind = 0x63), parts, time⟩
+            (Wire.parseDecimal timeBytes).bind fun time =>
+              if time < Cbor.limit then some ⟨decide (kind = 0x63), parts, time⟩
+              else none
           else none
       | none => none
     else none
   | _ => none
+
+/-- Every decoded row has its timestamp strictly below `Cbor.limit` (`2^64`),
+preventing `u64` overflow in Rust implementations. -/
+theorem decodeRow_bounded {line : Bytes} {row : Row} (h : decodeRow line = some row) :
+    row.time < Cbor.limit := by
+  unfold decodeRow at h
+  cases line with
+  | nil => cases h
+  | cons kind rest1 =>
+    cases rest1 with
+    | nil => cases h
+    | cons space rest =>
+      simp only at h
+      split at h
+      · cases hCut : cutSpace rest with
+        | none => simp [hCut] at h
+        | some pair =>
+          rw [hCut] at h
+          simp only at h
+          split at h
+          · cases h
+          · split at h
+            · cases hDec : Wire.parseDecimal pair.1 with
+              | none => simp [hDec] at h
+              | some time =>
+                rw [hDec] at h
+                simp only [Option.bind_some] at h
+                split at h
+                · next hLt =>
+                  cases h
+                  exact hLt
+                · cases h
+            · cases h
+      · cases h
 
 /-- Reads lines as rows; one bad line refuses the file. -/
 def decodeRows : List Bytes → Option Side
@@ -419,15 +463,29 @@ def decodeRows : List Bytes → Option Side
     | some row, some rows => some (row :: rows)
     | _, _ => none
 
-/-- Reads the bytes of `.terrane/used`. -/
+/-- Reads the bytes of `.terrane/used`. Fails closed (`none`) on any non-empty
+file that does not end with a line feed (`0x0A`), preventing mid-line truncation
+from being parsed as a valid partial side file. -/
 def decodeSide (bytes : Bytes) : Option Side :=
-  decodeRows (lines bytes)
+  if bytes.isEmpty || bytes.getLast? == some 0x0A then
+    decodeRows (lines bytes)
+  else none
 
-/-- A row that can be written on one line: its path has at least one component,
-and every component is non-empty and holds no `/` or line feed. Every path a
-cache surface gives an entry is such a path. -/
+/-- Any non-empty side file missing its trailing line feed (`0x0A`) fails
+closed with `none`. -/
+theorem decodeSide_rejects_truncated {bytes : Bytes}
+    (nonempty : bytes ≠ []) (noNewline : bytes.getLast? ≠ some 0x0A) :
+    decodeSide bytes = none := by
+  have hNotEmpty : bytes.isEmpty = false := List.isEmpty_eq_false_iff.mpr nonempty
+  have hNe : (bytes.getLast? == some 0x0A) = false := beq_false_of_ne noNewline
+  simp [decodeSide, hNotEmpty, hNe]
+
+/-- A row that can be written on one line and decoded cleanly: its path has at
+least one component, every component is non-empty and holds no `/` or line feed,
+and its timestamp fits below `Cbor.limit` (`2^64`). -/
 def Row.Clean (row : Row) : Prop :=
-  row.path ≠ [] ∧ ∀ name ∈ row.path, name ≠ [] ∧ 0x2F ∉ name ∧ 0x0A ∉ name
+  row.path ≠ [] ∧ (∀ name ∈ row.path, name ≠ [] ∧ 0x2F ∉ name ∧ 0x0A ∉ name) ∧
+    row.time < Cbor.limit
 
 /-- Text without a space, then a space, is cut at that space. -/
 theorem cutSpace_append (first rest : Bytes) (clean : 0x20 ∉ first) :
@@ -499,17 +557,18 @@ theorem mem_join {b : UInt8} : ∀ {parts : List Bytes}, b ∈ Refs.join parts �
 /-- A clean row is read back from its line. -/
 theorem decodeRow_encodeRow {row : Row} (clean : row.Clean) : decodeRow (encodeRow row) = some row := by
   obtain ⟨carried, path, time⟩ := row
-  have split := Refs.split_join clean.1 fun name mem => (clean.2 name mem).2.1
+  have split := Refs.split_join clean.1 fun name mem => (clean.2.1 name mem).2.1
   have joinedNe : (Refs.join path).isEmpty = false :=
-    List.isEmpty_eq_false_iff.mpr (join_ne_nil clean.1 fun name mem => (clean.2 name mem).1)
+    List.isEmpty_eq_false_iff.mpr (join_ne_nil clean.1 fun name mem => (clean.2.1 name mem).1)
   have partsNe : path.all (fun p => !p.isEmpty) = true :=
     List.all_eq_true.mpr fun name mem => by
-      simp [List.isEmpty_eq_false_iff.mpr (clean.2 name mem).1]
+      simp [List.isEmpty_eq_false_iff.mpr (clean.2.1 name mem).1]
   have kind : (kindByte carried = 0x63 ∨ kindByte carried = 0x75) ∧
       decide (kindByte carried = 0x63) = carried := by
     cases carried <;> decide
+  have hBound : time < Cbor.limit := clean.2.2
   simp only [decodeRow, encodeRow, cutSpace_append _ _ (decimal_clean time).1, Wire.parseDecimal_decimal,
-    kind.1, and_self, joinedNe, Bool.false_eq_true, ↓reduceIte, Option.map_some, kind.2]
+    kind.1, and_self, joinedNe, Bool.false_eq_true, ↓reduceIte, Option.bind_some, hBound, kind.2]
   simp only at split
   simp [split, partsNe]
 
@@ -524,7 +583,7 @@ theorem encodeRow_clean {row : Row} (clean : row.Clean) : 0x0A ∉ encodeRow row
   · cases space
   · rcases mem_join path with slash | ⟨name, listed, inName⟩
     · cases slash
-    · exact (clean.2 name listed).2.2 inName
+    · exact (clean.2.1 name listed).2.2 inName
 
 /-- Clean rows are read back from their lines. -/
 theorem decodeRows_encode {side : Side} (clean : ∀ row ∈ side, row.Clean) :
@@ -535,13 +594,192 @@ theorem decodeRows_encode {side : Side} (clean : ∀ row ∈ side, row.Clean) :
     simp [decodeRows, decodeRow_encodeRow (clean row List.mem_cons_self),
       ih fun other mem => clean other (List.mem_cons_of_mem _ mem)]
 
+private theorem getLast?_append_of_nonempty : ∀ (a b : Bytes), b ≠ [] →
+    (a ++ b).getLast? = b.getLast?
+  | [], _, _ => rfl
+  | x :: xs, b, hb => by
+    have ih := getLast?_append_of_nonempty xs b hb
+    have hB : ∃ c, b.getLast? = some c := by
+      cases hEq : b.getLast? with
+      | some c => exact ⟨c, rfl⟩
+      | none => exact absurd (List.getLast?_eq_none_iff.mp hEq) hb
+    obtain ⟨c, hc⟩ := hB
+    simp [List.getLast?_cons, ih, hc]
+
+private theorem unlines_ends_lf : ∀ (items : List Bytes),
+    items = [] ∨ (unlines items).getLast? = some 0x0A
+  | [] => .inl rfl
+  | item :: rest => by
+    refine .inr ?_
+    cases rest with
+    | nil =>
+      rw [unlines, unlines, getLast?_append_of_nonempty item [0x0A] (by simp)]
+      rfl
+    | cons next tail =>
+      rcases unlines_ends_lf (next :: tail) with hNil | hLast
+      · cases hNil
+      · have hNe : unlines (next :: tail) ≠ [] := by
+          intro hE
+          have hEmpty : (unlines (next :: tail)).getLast? = none := by rw [hE]; rfl
+          rw [hLast] at hEmpty
+          cases hEmpty
+        have hEq : unlines (item :: next :: tail) = (item ++ [0x0A]) ++ unlines (next :: tail) := by
+          simp [unlines]
+        rw [hEq, getLast?_append_of_nonempty _ _ hNe]
+        exact hLast
+
 /-- The side file reads back as written. -/
 theorem decodeSide_encodeSide {side : Side} (clean : ∀ row ∈ side, row.Clean) :
     decodeSide (encodeSide side) = some side := by
-  rw [decodeSide, encodeSide, lines_unlines, decodeRows_encode clean]
+  have hEnd : ((encodeSide side).isEmpty || (encodeSide side).getLast? == some 0x0A) = true := by
+    rcases unlines_ends_lf (side.map encodeRow) with hE | hL
+    · simp [encodeSide, hE, unlines]
+    · simp [encodeSide, hL]
+  rw [decodeSide]
+  simp only [hEnd, ↓reduceIte]
+  rw [encodeSide, lines_unlines, decodeRows_encode clean]
   intro line mem
   obtain ⟨row, listed, rfl⟩ := List.mem_map.mp mem
   exact encodeRow_clean (clean row listed)
+
+private theorem linesFrom_no_lf : ∀ (cur rest : Bytes),
+    0x0A ∉ cur → ∀ line ∈ linesFrom cur rest, 0x0A ∉ line
+  | cur, [], hCur, line, hMem => by
+    simp only [linesFrom] at hMem
+    split at hMem
+    · cases hMem
+    · rw [List.mem_singleton.mp hMem]; exact hCur
+  | cur, b :: rest, hCur, line, hMem => by
+    simp only [linesFrom] at hMem
+    split at hMem
+    · rcases List.mem_cons.mp hMem with rfl | hTail
+      · exact hCur
+      · exact linesFrom_no_lf [] rest (by simp) line hTail
+    · next hNe =>
+      refine linesFrom_no_lf (cur ++ [b]) rest ?_ line hMem
+      intro hIn
+      rcases List.mem_append.mp hIn with h1 | h2
+      · exact hCur h1
+      · exact hNe (List.mem_singleton.mp h2).symm
+
+private theorem cutSpace_snd_mem : ∀ {rest first second : Bytes},
+    cutSpace rest = some (first, second) → ∀ b ∈ second, b ∈ rest
+  | [], _, _, h, _, _ => by cases h
+  | x :: tail, first, second, h, b, hb => by
+    simp only [cutSpace] at h
+    split at h
+    · cases h
+      exact List.mem_cons_of_mem _ hb
+    · cases hRec : cutSpace tail with
+      | none => simp [hRec] at h
+      | some p =>
+        rw [hRec] at h
+        cases h
+        exact List.mem_cons_of_mem _ (cutSpace_snd_mem hRec b hb)
+
+private theorem split_props : ∀ (bs : Bytes),
+    Refs.split bs ≠ [] ∧
+    (∀ part ∈ Refs.split bs, 0x2F ∉ part ∧ ∀ b ∈ part, b ∈ bs)
+  | [] => by
+    refine ⟨by simp [Refs.split], fun part hp => ?_⟩
+    rw [Refs.split, List.mem_singleton] at hp
+    subst hp
+    exact ⟨by simp, fun _ hb => nomatch hb⟩
+  | x :: tail => by
+    obtain ⟨hTailNe, hTailProp⟩ := split_props tail
+    simp only [Refs.split]
+    split
+    · refine ⟨List.cons_ne_nil _ _, fun part hp => ?_⟩
+      rcases List.mem_cons.mp hp with rfl | hIn
+      · exact ⟨by simp, fun _ hb => nomatch hb⟩
+      · obtain ⟨hNoSlash, hSub⟩ := hTailProp part hIn
+        exact ⟨hNoSlash, fun b hb => List.mem_cons_of_mem _ (hSub b hb)⟩
+    · next hNe =>
+      cases hS : Refs.split tail with
+      | nil => exact absurd hS hTailNe
+      | cons head rest =>
+        simp only [Refs.pushFront]
+        refine ⟨List.cons_ne_nil _ _, fun part hp => ?_⟩
+        rcases List.mem_cons.mp hp with rfl | hIn
+        · obtain ⟨hNoSlash, hSub⟩ := hTailProp head (by rw [hS]; exact List.mem_cons_self)
+          refine ⟨fun hSlash => ?_, fun b hb => ?_⟩
+          · rcases List.mem_cons.mp hSlash with hEq | hInH
+            · exact hNe hEq.symm
+            · exact hNoSlash hInH
+          · rcases List.mem_cons.mp hb with rfl | hInH
+            · exact List.mem_cons_self
+            · exact List.mem_cons_of_mem _ (hSub b hInH)
+        · obtain ⟨hNoSlash, hSub⟩ := hTailProp part (by rw [hS]; exact List.mem_cons_of_mem _ hIn)
+          exact ⟨hNoSlash, fun b hb => List.mem_cons_of_mem _ (hSub b hb)⟩
+
+private theorem decodeRow_clean {line : Bytes} {row : Row}
+    (noLf : 0x0A ∉ line) (h : decodeRow line = some row) : row.Clean := by
+  unfold decodeRow at h
+  cases line with
+  | nil => cases h
+  | cons kind rest1 =>
+    cases rest1 with
+    | nil => cases h
+    | cons space rest =>
+      simp only at h
+      split at h
+      · cases hCut : cutSpace rest with
+        | none => simp [hCut] at h
+        | some pair =>
+          rw [hCut] at h
+          simp only at h
+          split at h
+          · cases h
+          · split at h
+            · next hAllNe =>
+              cases hDec : Wire.parseDecimal pair.1 with
+              | none => simp [hDec] at h
+              | some time =>
+                rw [hDec] at h
+                simp only [Option.bind_some] at h
+                split at h
+                · next hLt =>
+                  cases h
+                  have ⟨hPartsNe, hSplitProp⟩ := split_props pair.2
+                  refine ⟨hPartsNe, fun name hName => ?_, hLt⟩
+                  have hNameNe : name ≠ [] := by
+                    have hB := List.all_eq_true.mp hAllNe name hName
+                    exact List.isEmpty_eq_false_iff.mp (by simpa using hB)
+                  obtain ⟨hNoSlash, hSub⟩ := hSplitProp name hName
+                  have hNoLfName : 0x0A ∉ name := fun hLf =>
+                    noLf (List.mem_cons_of_mem _ (List.mem_cons_of_mem _
+                      (cutSpace_snd_mem hCut 0x0A (hSub 0x0A hLf))))
+                  exact ⟨hNameNe, hNoSlash, hNoLfName⟩
+                · cases h
+            · cases h
+      · cases h
+
+private theorem decodeRows_clean : ∀ {ls : List Bytes} {side : Side},
+    (∀ l ∈ ls, 0x0A ∉ l) → decodeRows ls = some side → ∀ row ∈ side, row.Clean
+  | [], _, _, h => by cases h; intro _ hm; cases hm
+  | l :: rest, side, hNoLf, h => by
+    simp only [decodeRows] at h
+    cases hRow : decodeRow l with
+    | none => simp [hRow] at h
+    | some r =>
+      cases hRest : decodeRows rest with
+      | none => simp [hRow, hRest] at h
+      | some rs =>
+        simp only [hRow, hRest, Option.some.injEq] at h
+        subst h
+        intro row hMem
+        rcases List.mem_cons.mp hMem with rfl | hIn
+        · exact decodeRow_clean (hNoLf l List.mem_cons_self) hRow
+        · exact decodeRows_clean (fun x hx => hNoLf x (List.mem_cons_of_mem _ hx)) hRest row hIn
+
+/-- Every row decoded by `decodeSide` satisfies `Row.Clean` (valid path and
+timestamp `< Cbor.limit`). -/
+theorem decodeSide_clean {bytes : Bytes} {side : Side} (h : decodeSide bytes = some side) :
+    ∀ row ∈ side, row.Clean := by
+  unfold decodeSide at h
+  split at h
+  · exact decodeRows_clean (fun l hl => linesFrom_no_lf [] bytes (by simp) l hl) h
+  · cases h
 
 /-! ## The file in a tree -/
 
@@ -575,29 +813,107 @@ theorem corrupt_side_aborts_sweep {α : Type} {contents : Contents} {tree : Node
   rw [sideOf_corrupt present stored corrupt]
   rfl
 
+/-- Every row returned by `sideOf` satisfies `Row.Clean`. -/
+theorem sideOf_clean {contents : Contents} {tree : Node} {side : Side}
+    (readable : sideOf contents tree = some side) : ∀ row ∈ side, row.Clean := by
+  unfold sideOf at readable
+  cases hLook : Tree.lookup tree [sideDir, usedFile] with
+  | none =>
+    rw [hLook] at readable
+    cases readable
+    intro _ hm; cases hm
+  | some node =>
+    rw [hLook] at readable
+    cases node with
+    | dir _ => cases readable
+    | symlink _ => cases readable
+    | file _ _ content =>
+      obtain ⟨bytes, _, hDec⟩ := Option.bind_eq_some_iff.mp readable
+      exact decodeSide_clean hDec
+
+/-- Whether a path can be written on one line of the side file. -/
+def cleanPath (path : Path) : Bool :=
+  decide (path ≠ [] ∧ ∀ name ∈ path, name ≠ [] ∧ 0x2F ∉ name ∧ 0x0A ∉ name)
+
 /-- The tree with its side file replaced. -/
 def setSide (contents : Contents) (tree : Node) (side : Side) : Node :=
   setEntry tree sideDir usedFile (contents.file (encodeSide side))
 
 /-- The tree after a gateway commits a batch of use marks, failing closed
-(`none`) if the existing side file is corrupt. This is the only write a read
-ever causes. -/
+(`none`) if the existing side file is corrupt. Unclean paths (`[]`, empty
+components, `/`, or `\n`) and out-of-range timestamps (`≥ Cbor.limit`) are
+filtered out so `recordUse` can never brick `.terrane/used`. This is the only
+write a read ever causes. -/
 def recordUse (contents : Contents) (tree : Node) (batch : List (Path × Nat)) : Option Node :=
-  (sideOf contents tree).map fun side => setSide contents tree (record side batch)
+  (sideOf contents tree).map fun side =>
+    setSide contents tree
+      (record side (batch.filter fun p => cleanPath p.1 && decide (p.2 < Cbor.limit)))
 
 /-- A side file that was written is the side file that is read. -/
 theorem sideOf_setSide (contents : Contents) (tree : Node) {side : Side}
     (clean : ∀ row ∈ side, row.Clean) : sideOf contents (setSide contents tree side) = some side := by
   simp [sideOf, setSide, lookup_setEntry, Contents.file, contents.round, decodeSide_encodeSide clean]
 
+private theorem put_clean {carried : Bool} {path : Path} {time : Nat} {side : Side}
+    (hPath : cleanPath path = true) (hTime : time < Cbor.limit)
+    (hSide : ∀ row ∈ side, row.Clean) :
+    ∀ row ∈ put carried path time side, row.Clean := by
+  have hPathP := of_decide_eq_true hPath
+  induction side with
+  | nil =>
+    intro row hm
+    rw [List.mem_singleton.mp hm]
+    exact ⟨hPathP.1, hPathP.2, hTime⟩
+  | cons r rest ih =>
+    intro row hm
+    simp only [put] at hm
+    split at hm
+    · rcases List.mem_cons.mp hm with rfl | hIn
+      · exact ⟨hPathP.1, hPathP.2, hTime⟩
+      · exact hSide row hIn
+    · split at hm
+      · rcases List.mem_cons.mp hm with rfl | hIn
+        · have hr := hSide r List.mem_cons_self
+          exact ⟨hr.1, hr.2.1, Nat.max_lt.mpr ⟨hr.2.2, hTime⟩⟩
+        · exact hSide row (List.mem_cons_of_mem _ hIn)
+      · rcases List.mem_cons.mp hm with hHead | hIn
+        · subst hHead
+          exact hSide row List.mem_cons_self
+        · exact ih (fun x hx => hSide x (List.mem_cons_of_mem _ hx)) row hIn
+
+private theorem record_clean {side : Side} {batch : List (Path × Nat)}
+    (hSide : ∀ row ∈ side, row.Clean)
+    (hBatch : ∀ p ∈ batch, cleanPath p.1 = true ∧ p.2 < Cbor.limit) :
+    ∀ row ∈ record side batch, row.Clean := by
+  unfold record
+  induction batch generalizing side with
+  | nil => exact hSide
+  | cons used rest ih =>
+    rw [List.foldl_cons]
+    have hUsed := hBatch used List.mem_cons_self
+    exact ih (put_clean hUsed.1 hUsed.2 hSide) fun p hp => hBatch p (List.mem_cons_of_mem _ hp)
+
+/-- Recording a batch of use marks always produces a readable side file whose
+contents equal `record` on the filtered clean entries; unclean paths or
+out-of-range timestamps can never brick `.terrane/used`. -/
+theorem sideOf_recordUse {contents : Contents} {tree tree' : Node} {side : Side}
+    {batch : List (Path × Nat)}
+    (readable : sideOf contents tree = some side)
+    (recorded : recordUse contents tree batch = some tree') :
+    sideOf contents tree' =
+      some (record side (batch.filter fun p => cleanPath p.1 && decide (p.2 < Cbor.limit))) := by
+  simp only [recordUse, readable, Option.map_some, Option.some.injEq] at recorded
+  rw [← recorded]
+  refine sideOf_setSide contents tree (record_clean (sideOf_clean readable) ?_)
+  intro p hp
+  have hFilt := (List.mem_filter.mp hp).2
+  simp only [Bool.and_eq_true, decide_eq_true_eq] at hFilt
+  exact hFilt
+
 /-- Writing the side file keeps a tree canonical. -/
 theorem setSide_canonical {contents : Contents} {tree : Node} (canon : Canonical tree) (side : Side) :
     Canonical (setSide contents tree side) :=
   canonical_setEntry canon (by decide) (by decide) (.file _ _ _)
-
-/-- Whether a path can be written on one line of the side file. -/
-def cleanPath (path : Path) : Bool :=
-  decide (path ≠ [] ∧ ∀ name ∈ path, name ≠ [] ∧ 0x2F ∉ name ∧ 0x0A ∉ name)
 
 /-- The tree a retention commit publishes: the swept tree with the side file
 replaced by the survivors' rows. A survivor whose path cannot be written on
@@ -607,15 +923,51 @@ def squashTree (contents : Contents) (side : Side) (added : Path → Option Nat)
     (survivors : List Path) (tree : Node) : Node :=
   setSide contents tree (squash side added (survivors.filter cleanPath))
 
-/-- The side file of a published retention commit is the survivors' rows. -/
+private theorem timeOf_lt_of_bounded {carried : Bool} {side : Side} {entry : Path}
+    (hBound : ∀ row ∈ side, row.time < Cbor.limit) : timeOf carried side entry < Cbor.limit := by
+  induction side with
+  | nil =>
+    simp only [timeOf]
+    decide
+  | cons r rest ih =>
+    simp only [timeOf]
+    split
+    · exact Nat.max_lt.mpr ⟨hBound r List.mem_cons_self,
+        ih fun x hx => hBound x (List.mem_cons_of_mem _ hx)⟩
+    · exact ih fun x hx => hBound x (List.mem_cons_of_mem _ hx)
+
+/-- The side file of a published retention commit is the survivors' rows,
+whenever the existing side file and commit history timestamps fit below
+`Cbor.limit` (`2^64`). -/
 theorem sideOf_squashTree (contents : Contents) (side : Side) (added : Path → Option Nat)
-    (survivors : List Path) (tree : Node) :
+    (survivors : List Path) (tree : Node)
+    (sideBounded : ∀ row ∈ side, row.time < Cbor.limit)
+    (addedBounded : ∀ p t, added p = some t → t < Cbor.limit) :
     sideOf contents (squashTree contents side added survivors tree) =
       some (squash side added (survivors.filter cleanPath)) := by
-  refine sideOf_setSide contents tree fun row mem => ?_
-  have listed := squash_paths side added _ row mem
-  have clean : row.path ≠ [] ∧ ∀ name ∈ row.path, name ≠ [] ∧ 0x2F ∉ name ∧ 0x0A ∉ name :=
-    of_decide_eq_true (List.mem_filter.mp listed).2
-  exact clean
+  have hStampLt : ∀ p, stamp side added p < Cbor.limit := fun p => by
+    unfold stamp
+    cases hA : added p with
+    | some t => exact addedBounded p t hA
+    | none => exact timeOf_lt_of_bounded sideBounded
+  have hUsedLt : ∀ p, usedAt side p < Cbor.limit := fun _ => timeOf_lt_of_bounded sideBounded
+  have hFoldClean : ∀ (paths : List Path) (rows : Side),
+      (∀ p ∈ paths, cleanPath p = true) → (∀ r ∈ rows, r.Clean) →
+      ∀ r ∈ paths.foldl
+          (fun rows entry =>
+            put false entry (usedAt side entry) (put true entry (stamp side added entry) rows))
+          rows,
+        r.Clean := by
+    intro paths
+    induction paths with
+    | nil => intro rows _ hRows; exact hRows
+    | cons first rest ih =>
+      intro rows hPaths hRows
+      rw [List.foldl_cons]
+      have hFirst := hPaths first List.mem_cons_self
+      exact ih _ (fun p hp => hPaths p (List.mem_cons_of_mem _ hp))
+        (put_clean hFirst (hUsedLt first) (put_clean hFirst (hStampLt first) hRows))
+  refine sideOf_setSide contents tree (hFoldClean (survivors.filter cleanPath) []
+    (fun p hp => (List.mem_filter.mp hp).2) (fun _ hm => nomatch hm))
 
 end Terrane.Cache.Retention

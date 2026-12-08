@@ -1,0 +1,26 @@
+{
+  "problems": [
+    {
+      "about": [
+        "/srv/team-b"
+      ],
+      "problem": "mountWithoutCache"
+    },
+    {
+      "about": [
+        "/var/cache/terrane/base"
+      ],
+      "problem": "nestedCacheDirectory"
+    },
+    {
+      "about": [
+        "/var/cache/terrane/base/team-a"
+      ],
+      "problem": "nestedCacheDirectory"
+    },
+    {
+      "about": [],
+      "problem": "bothCacheAndCaches"
+    }
+  ]
+}

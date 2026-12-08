@@ -1,0 +1,11 @@
+{
+  "cacheTreeBuilt": true,
+  "closureSize": 2,
+  "narinfoCount": 2,
+  "status": "ok",
+  "storeEntryCount": 2,
+  "variants": [
+    "dep-cyc",
+    "app-cyc"
+  ]
+}

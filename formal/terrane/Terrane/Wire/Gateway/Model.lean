@@ -50,15 +50,14 @@ Every accepted request is about a readable domain
 * Pack PUT carries the pack and nothing else. The gateway derives the index
   (`Format.Pack.indexOf`) and runs `Format.Pack.verify` on the uploaded
   bytes and that index (`verified`); zstd decompression is the one
-  parameter. A pack that is not there is stored with its index under a fresh
-  16-byte per-upload nonce (`config.packNonce`, forming non-reusable
-  `<id>-<nonce>` storage keys). A pack that is there is not rewritten, and
-  what happens next follows `Terrane.Collect`: without a tombstone the answer
-  is `ok`; under a tombstone younger than `delay - skew` (`recent`, which is
-  `Collect.young`) the tombstone for that pack's nonce is removed and the
-  answer is `ok`; under an older one nothing is written and the answer is
-  `pending`, so the client asks `has` again. A tombstone whose pack is gone
-  is the collector's to remove, and is answered `pending` too.
+  parameter. If a live (un-tombstoned) upload of that pack already exists
+  in the domain, nothing is written and the answer is `ok`. Otherwise —
+  including when every previous upload of that pack is tombstoned — the
+  gateway NEVER deletes tombstones or reuses `<id>-<old_nonce>`: it uploads
+  a fresh copy under a fresh 16-byte per-upload nonce (`config.packNonce`,
+  forming non-reusable `<id>-<nonce>` storage keys), answering `pending`
+  only if `(pack, config.packNonce)` itself collides with a tombstoned
+  upload, or `quota` if the store has insufficient room.
 * Ref PUT requires exactly one condition, reads the current record, turns
   the condition into the expected record (`Condition.expected`), requires
   `admin` when the new record raises the epoch, requires every object
@@ -75,12 +74,16 @@ Every accepted request is about a readable domain
 
 ## Effects
 
-`Effect` is everything the gateway ever writes: a pack with its index, the
-removal of a young tombstone, a ref record, a log entry. `Effect.operations`
-gives the requests each one sends to the object store. Every request names a
-`Format.Keys.Key`, so the text of every key is `Format.Keys.render`'s, under
-the prefix `Format.Keys.domainPrefix` of the route's domain; the URL spells
-the domain with the same components (`Wire.Route.components_domain`,
+`Effect` is everything the gateway can write: a pack with its index
+(`putPack`), a ref record (`swapRef`), and a log entry (`appendLog`).
+`Effect.restore` and `recent` are retained for backwards compatibility with
+historical effect encoders and `recent_young`, and are NEVER emitted by
+`servePackPut` (which always uses a fresh per-upload nonce instead of
+removing tombstones). `Effect.operations` gives the requests each effect
+sends to the object store. Every request names a `Format.Keys.Key`, so the
+text of every key is `Format.Keys.render`'s, under the prefix
+`Format.Keys.domainPrefix` of the route's domain; the URL spells the domain
+with the same components (`Wire.Route.components_domain`,
 `Wire.key_domain`). Read routes are handled by `serveRead`, which takes only
 the read half of the configuration (`Reader`) and returns no effects.
 
@@ -98,49 +101,56 @@ open Terrane.Format
 
 /-! ## The store as the gateway reads it -/
 
-/-- The fallback 16-byte nonce (all zeros) used when a shelf does not record an
-explicit nonce for a stored pack. -/
-def defaultNonce : Bytes := List.replicate Keys.nonceBytes 0
-
-/-- What one domain holds, as the gateway reads it from the bucket. -/
+/-- What one domain holds, as the gateway reads it from the bucket. Packs and
+tombstones are keyed by `(packId, nonce)` matching the non-reusable object-store
+keys `<domain>/packs/<id>-<nonce>.pack` and `gc/trash/<domain>/<id>-<nonce>`. -/
 structure Shelf where
-  /-- Every pack of the domain: its identifier and its stored index. -/
-  packs : List (Digest × Pack.Index)
-  /-- The 16-byte per-upload storage nonce of each pack, forming its
-  non-reusable `.pack`, `.idx`, and `gc/trash/` keys (`<id>-<nonce>`). -/
-  packNonces : List (Digest × Bytes) := []
-  /-- The tombstones of the domain's packs: the pack, the value under the
-  tombstone key, and that key's modification time as the store reports it. -/
-  tombstones : List (Digest × Records.Tombstone × Nat)
+  /-- Every pack upload of the domain: its `(packId, nonce)` key and stored index. -/
+  packs : List ((Digest × Bytes) × Pack.Index)
+  /-- The tombstones of the domain's packs: the `(packId, nonce)` key, the
+  tombstone value, and that key's modification time as the store reports it. -/
+  tombstones : List ((Digest × Bytes) × Records.Tombstone × Nat)
   /-- The ref records, each name at most once. -/
   refs : List (Refs.Name × Refs.Record)
   /-- The ref log entries, newest first. -/
   logs : List (Refs.Name × Refs.Record)
 
 /-- A domain that holds nothing. -/
-def Shelf.empty : Shelf := ⟨[], [], [], [], []⟩
+def Shelf.empty : Shelf := ⟨[], [], [], []⟩
 
-/-- The storage nonce of a pack in this domain, or `defaultNonce` when none
-was explicitly recorded. -/
-def Shelf.nonceOf (shelf : Shelf) (pack : Digest) : Bytes :=
-  (shelf.packNonces.lookup pack).getD defaultNonce
-
-/-- Whether every explicitly recorded pack nonce in this domain has the
-16-byte length `Keys.nonceBytes`. -/
+/-- Whether every stored pack nonce in this domain has the 16-byte length
+`Keys.nonceBytes`. -/
 def Shelf.noncesValid (shelf : Shelf) : Bool :=
-  shelf.packNonces.all fun row => row.2.length == Keys.nonceBytes
+  shelf.packs.all fun row => row.1.2.length == Keys.nonceBytes
 
 /-- The record of a ref, or `none` when the name was never written. -/
 def Shelf.record (shelf : Shelf) (name : Refs.Name) : Option Refs.Record :=
   shelf.refs.lookup name
 
+/-- Whether a specific `(packId, nonce)` upload has no tombstone. -/
+def Shelf.live (shelf : Shelf) (key : Digest × Bytes) : Bool :=
+  (shelf.tombstones.lookup key).isNone
+
+/-- Finds a live (un-tombstoned) upload `(nonce, index)` for `pack`, if one
+exists in this domain. -/
+def Shelf.findLivePack (shelf : Shelf) (pack : Digest) : Option (Bytes × Pack.Index) :=
+  (shelf.packs.find? fun row => row.1.1 == pack && shelf.live row.1).map fun row => (row.1.2, row.2)
+
+/-- Finds an upload `(nonce, index)` for `pack`, preferring a live upload over a
+tombstoned one. Returns `none` when no upload for `pack` is stored. -/
+def Shelf.findPack (shelf : Shelf) (pack : Digest) : Option (Bytes × Pack.Index) :=
+  match shelf.findLivePack pack with
+  | some hit => some hit
+  | none => (shelf.packs.find? fun row => row.1.1 == pack).map fun row => (row.1.2, row.2)
+
 /-- Every pack of the domain with the objects its index lists. -/
 def Shelf.members (shelf : Shelf) : List (Digest × List Digest) :=
-  shelf.packs.map fun row => (row.1, row.2.rows.map (·.id))
+  shelf.packs.map fun row => (row.1.1, row.2.rows.map (·.id))
 
-/-- Whether a pack has no tombstone. -/
-def Shelf.live (shelf : Shelf) (pack : Digest) : Bool :=
-  (shelf.tombstones.lookup pack).isNone
+/-- Every live (un-tombstoned) pack upload of the domain with the objects its
+index lists. -/
+def Shelf.liveMembers (shelf : Shelf) : List (Digest × List Digest) :=
+  (shelf.packs.filter fun row => shelf.live row.1).map fun row => (row.1.1, row.2.rows.map (·.id))
 
 /-- The commit a record names, or `none` for a deleted ref. -/
 def commitOf (record : Refs.Record) : Option Digest :=
@@ -148,12 +158,12 @@ def commitOf (record : Refs.Record) : Option Digest :=
   | .commit id => some id
   | .deleted => none
 
-/-- A domain as `Domains` sees it. With `live` set, packs with a tombstone
-are left out: that is the view `has` and the ref-write check use. Without
-it every pack counts: that is the view readers use. Deleted refs name no
-commit and are left out of both. -/
+/-- A domain as `Domains` sees it. With `live` set, tombstoned `(packId, nonce)`
+uploads are left out: that is the view `has` and the ref-write check use.
+Without it every stored upload counts: that is the view readers use. Deleted
+refs name no commit and are left out of both. -/
 def Shelf.view (shelf : Shelf) (live : Bool) : Domains.Shelf where
-  packs := if live then shelf.members.filter fun row => shelf.live row.1 else shelf.members
+  packs := if live then shelf.liveMembers else shelf.members
   refs := shelf.refs.filterMap fun row => (commitOf row.2).map fun id => (refPath row.1, id)
 
 /-- A store as `Domains` sees it. -/
@@ -213,8 +223,8 @@ structure Config extends Reader where
   commit it stopped reaching (`Refs.retiredAfter`) and, less `skew`, how old
   a tombstone an upload may remove. -/
   timing : Collect.Timing
-  /-- Whether the first commit is the second or has it as an ancestor
-  (`History.descends` over the stored commits). -/
+  /-- Whether the second commit is the first or has the first as an ancestor
+  (`History.descends h old new` over the stored commits). -/
   descends : Digest → Digest → Bool
   /-- The token identifier and the time recorded in a stored commit
   (`Format.Commit`), for the ref log. Consulted only for a commit the
@@ -382,12 +392,11 @@ def apply (shelves : Domain → Shelf) : Effect → Domain → Shelf
   | .putPack domain pack nonce _ index =>
     update shelves domain
       { shelves domain with
-        packs := (pack, index) :: (shelves domain).packs
-        packNonces := (pack, nonce) :: (shelves domain).packNonces }
-  | .restore domain pack _ =>
+        packs := ((pack, nonce), index) :: (shelves domain).packs }
+  | .restore domain pack nonce =>
     update shelves domain
       { shelves domain with
-        tombstones := (shelves domain).tombstones.filter fun row => row.1 != pack }
+        tombstones := (shelves domain).tombstones.filter fun row => row.1 != (pack, nonce) }
   | .swapRef domain name _ new =>
     update shelves domain
       { shelves domain with
@@ -407,12 +416,15 @@ structure Result where
 
 /-! ## Credentials -/
 
-/-- Whether a request with a token and a proof may be acted on: it is fresh
-and new, and `Authz` allows what the route requires. `shelves` is the store
-as the token may see it. -/
+/-- Whether a request with a token and a proof may be acted on: the token is
+wire well-formed (`Format.Token.wellFormed`), obeys wire DoS bounds
+(`Format.Token.withinLimits`), the proof is fresh and new, and `Authz` allows
+what the route requires. `shelves` is the store as the token may see it. -/
 def passes (reader : Reader) (shelves : Domain → Shelf) (replay : Replay) (now : Nat)
     (request : Request) (needed : Authz.Request) (token : Authz.Token) (proof : Proof) : Bool :=
-  replay.accepts now proof.timestamp proof.nonce &&
+  Format.Token.wellFormed token &&
+    Format.Token.withinLimits token (Format.Token.encode token).length &&
+    replay.accepts now proof.timestamp proof.nonce &&
     Authz.authorize (Format.Token.scheme reader.verify (request.envelope proof)) reader.issuers now
       (epochs shelves) token needed proof.signature
 
@@ -467,6 +479,28 @@ def presignLifetime : Nat := 900
 /-- The answer `absent`, with no body. -/
 def absent : Response := ⟨.absent, .none⟩
 
+/-- Exact byte length of a pack described by its stored `Pack.Index` (8-byte
+header plus all indexed frames). -/
+def packSizeOf (index : Pack.Index) : Nat :=
+  index.rows.foldl (fun acc row => max acc (row.offset + Pack.frameHeaderSize + row.length))
+    Pack.packHeaderSize
+
+/-- Whether a byte range `(off, len)` is non-empty (`0 < len`), free of `u64`
+overflow (`off + len < Cbor.limit`), and fully within `packSize`
+(`off + len ≤ packSize`), as required for direct gateway `packGet` slicing. -/
+def validByteRange (packSize off len : Nat) : Bool :=
+  decide (0 < len) && decide (off + len < Cbor.limit) && decide (off + len ≤ packSize)
+
+/-- Whether a `presign` byte range `(off, len)` is satisfiable per RFC 9110
+section 14.1.2: non-empty (`0 < len`), bounded by `Pack.limit`, free of `u64`
+overflow (`off + len < Cbor.limit`), and starting within the pack
+(`off < packSize`). Object-store Range GETs clamp `last-pos` to `packSize - 1`
+when `off < packSize` while rejecting `off ≥ packSize` as
+`416 Range Not Satisfiable`. -/
+def validPresignRange (packSize off len : Nat) : Bool :=
+  decide (0 < len) && decide (len ≤ Pack.limit) &&
+    decide (off + len < Cbor.limit) && decide (off < packSize)
+
 /-- Handles a route that only reads. `shelves` is the store as the token
 may see it. -/
 def serveRead (reader : Reader) (readable : List Domain) (shelves : Domain → Shelf) (now : Nat)
@@ -478,25 +512,36 @@ def serveRead (reader : Reader) (readable : List Domain) (shelves : Domain → S
     | some ids =>
       ⟨.ok, .bitmap (presentOf (reader.ask readable (view true shelves) (.has domain ids)))⟩
   | .packGet domain pack =>
-    match membersOf (reader.ask readable (view false shelves) (.index domain pack)) with
-    | some _ =>
-      ⟨if request.range.isSome then .partialContent else .ok, .pack domain pack request.range⟩
-    | none => absent
+    match membersOf (reader.ask readable (view false shelves) (.index domain pack)),
+      (shelves domain).findPack pack with
+    | some _, some (_, stored) =>
+      match request.range with
+      | none => ⟨.ok, .pack domain pack none⟩
+      | some (off, len) =>
+        if validByteRange (packSizeOf stored) off len then
+          ⟨.partialContent, .pack domain pack (some (off, len))⟩
+        else ⟨.invalid, .none⟩
+    | _, _ => absent
   | .index domain pack =>
     match membersOf (reader.ask readable (view false shelves) (.index domain pack)),
-      (shelves domain).packs.lookup pack with
-    | some _, some stored => ⟨.ok, .index stored⟩
+      (shelves domain).findPack pack with
+    | some _, some (_, stored) => ⟨.ok, .index stored⟩
     | _, _ => absent
   | .presign domain =>
     match decodeWith rangesOf request.body with
     | none => ⟨.invalid, .none⟩
     | some ranges =>
-      ⟨.ok, .links (ranges.map fun range =>
-        (keyOf (reader.ask readable (view false shelves) (.presign domain range.pack))).map
-          fun key =>
-            ⟨reader.sign (.pack key.1 key.2 ((shelves key.1).nonceOf key.2))
-                (now + presignLifetime),
-              now + presignLifetime⟩)⟩
+      if ranges.all (fun r => decide (0 < r.length) && decide (r.length ≤ Pack.limit) &&
+          decide (r.offset + r.length < Cbor.limit)) then
+        ⟨.ok, .links (ranges.map fun range =>
+          (keyOf (reader.ask readable (view false shelves) (.presign domain range.pack))).bind
+            fun key =>
+              ((shelves key.1).findPack key.2).bind fun pair =>
+                if validPresignRange (packSizeOf pair.2) range.offset range.length then
+                  some ⟨reader.sign (.pack key.1 key.2 pair.1) (now + presignLifetime),
+                    now + presignLifetime⟩
+                else none)⟩
+      else ⟨.invalid, .none⟩
   | .refGet domain name =>
     match (shelves domain).record name with
     | none => absent
@@ -526,8 +571,13 @@ later of the time written in it and the key's modification time. -/
 def recent (timing : Collect.Timing) (now : Nat) (mark : Records.Tombstone × Nat) : Bool :=
   decide (now + timing.skew < mark.1.since mark.2 + timing.delay)
 
-/-- Handles a pack upload. -/
-def servePackPut (config : Config) (shelves : Domain → Shelf) (now : Nat) (request : Request)
+/-- Handles a pack upload. If a live (un-tombstoned) upload of `pack` already
+exists in `domain`, the request is an idempotent `ok`. Otherwise—including when
+previous uploads of `pack` are tombstoned—the gateway never deletes tombstones
+or reuses `<id>-<old_nonce>`; it uploads a fresh copy under `config.packNonce`
+(failing with `pending` only if `(pack, config.packNonce)` itself collides with
+a tombstoned upload, or `quota` if the store has insufficient room). -/
+def servePackPut (config : Config) (shelves : Domain → Shelf) (_now : Nat) (request : Request)
     (domain : Domain) (pack : Digest) : Response × List Effect :=
   if !config.writable then (⟨.readOnly, .none⟩, [])
   else if config.maxPack < request.body.length then (⟨.tooLarge, .none⟩, [])
@@ -535,22 +585,23 @@ def servePackPut (config : Config) (shelves : Domain → Shelf) (now : Nat) (req
     match verified config pack request.body with
     | none => (⟨.invalid, .none⟩, [])
     | some index =>
-      match (shelves domain).packs.lookup pack, (shelves domain).tombstones.lookup pack with
-      | some _, none => (⟨.ok, .none⟩, [])
-      | some _, some mark =>
-        if recent config.timing now mark then
-          (⟨.ok, .none⟩, [.restore domain pack ((shelves domain).nonceOf pack)])
-        else (⟨.pending, .none⟩, [])
-      | none, some _ => (⟨.pending, .none⟩, [])
-      | none, none =>
-        if config.room < request.body.length then (⟨.quota, .none⟩, [])
+      match (shelves domain).findLivePack pack with
+      | some _ => (⟨.ok, .none⟩, [])
+      | none =>
+        if (shelves domain).tombstones.lookup (pack, config.packNonce) |>.isSome then
+          (⟨.pending, .none⟩, [])
+        else if config.room < request.body.length then (⟨.quota, .none⟩, [])
         else (⟨.created, .none⟩, [.putPack domain pack config.packNonce request.body index])
 
 /-- The record a conditional write expects, or `none` when the condition
-already fails against the current record: a swap that names another `seq`,
-or any swap of a name without a record. A `create` expects no record. -/
+already fails against the current record: a `create` (`If-None-Match: *`)
+against an existing ref, a swap that names another `seq`, or any swap of a
+name without a record. -/
 def Condition.expected (current : Option Refs.Record) : Condition → Option (Option Refs.Record)
-  | .create => some none
+  | .create =>
+    match current with
+    | none => some none
+    | some _ => none
   | .swap seq =>
     match current with
     | some record => if record.seq = seq then some (some record) else none
@@ -572,7 +623,7 @@ def ancestry (config : Config) (current : Option Refs.Record) (new : Refs.Record
   match current, new.target with
   | some old, .commit id =>
     match old.target with
-    | .commit replaced => config.descends id replaced
+    | .commit replaced => config.descends replaced id
     | .deleted => false
   | _, _ => false
 

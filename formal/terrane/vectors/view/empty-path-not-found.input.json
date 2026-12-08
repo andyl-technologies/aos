@@ -1,0 +1,18 @@
+{
+  "tree": {
+    "dir": {
+      "home": {
+        "dir": {
+          "note": {
+            "file": {
+              "executable": false,
+              "text": "hello"
+            }
+          }
+        }
+      }
+    }
+  },
+  "subdir": "home",
+  "path": ""
+}

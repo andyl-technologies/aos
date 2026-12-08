@@ -36,22 +36,38 @@ directories as merged directories and xwhiteouts as normal files. With
 owner of the upper directory) and emits Linux 6.7+ `user.overlay.whiteout`
 xwhiteouts when `mknod` of char device `0:0` is unavailable.
 
-### Writable mount ownership and `MOUNT_ATTR_IDMAP`
+### Writable mount ownership (FUSE-layer presentation and user namespaces)
 
-The read-only lower mount reports uid `0`, gid `0`, and non-writable modes
-(`0444`/`0555`, `no_write_bits`). To allow non-root build users to write to
-a writable overlayfs mount and commit safely without running as root or
-holding `CAP_SYS_ADMIN`:
+Linux rejects `mount_setattr(..., MOUNT_ATTR_IDMAP)` on overlayfs `fsmount`
+descriptors with `-EINVAL` (`overlay_fs_type` does not advertise
+`FS_ALLOW_IDMAP`). To let an unprivileged build user write to a writable
+overlayfs mount and commit safely without running as root or holding
+`CAP_SYS_ADMIN`, Terrane uses two valid Linux mechanisms:
 
-* `upperdir` and `workdir` MUST be owned by the unprivileged build/commit
-  user (or mapped to it) on a filesystem supporting `user.*` xattrs;
-* attach an idmapped mount via `mount_setattr` with `MOUNT_ATTR_IDMAP`
-  (Linux 5.12+, supported by overlayfs since Linux 5.19) on the detached
-  mount descriptor from `fsmount`, mapping the fixed lower uid/gid `0` to
-  the build user's uid/gid so the build user owns lower entries (enabling
-  `chmod`/copy-up and directory mutations under normal DAC checks) while
-  `userxattr` keeps all upper-layer overlayfs metadata readable without
-  `CAP_SYS_ADMIN`.
+* **FUSE-layer presentation (`fuseAttr`):** when `terrane-fuse` serves the
+  read-only lower layer for a writable overlayfs mount (`forWritableLower = true`),
+  it reports the build user's `(uid, gid)` and owner-writable modes (`0644` /
+  `0755` for files, `0755` for directories) while the FUSE mount itself stays
+  read-only (`MOUNT_ATTR_RDONLY`). Overlayfs sees the build user as owner of
+  lower entries and triggers normal copy-up to `upperdir` on write, while
+  preserving the executable bit (`copyUp_stable_fuseAttr`).
+* **Unprivileged user namespace (`UsernsMap`):** alternatively, the build runs
+  inside a user namespace whose `uid_map`/`gid_map` maps container `(0, 0)` to
+  the host build user's `(buildUid, buildGid)` alongside `upperdir`/`workdir`
+  owned by that user and `userxattr` so upper-layer overlayfs metadata lives in
+  `user.overlay.*`. Inside the user namespace, host `buildUid:buildGid` files
+  (`upperdir`, `workdir`, or a `fuseAttr buildUid buildGid` lower layer) appear
+  as container `(0, 0)` (`UsernsMap.toInsideOwner`), new files created by
+  container root `(0, 0)` are owned by host `buildUid:buildGid`
+  (`UsernsMap.toHostOwner`), and unmapped host `(0, 0)` composefs lower-layer
+  inodes appear as `overflowId` (`65534`, `nobody`) — readable via world-read
+  `0444`/`0555` bits and copied up into `upperdir` owned by container `(0, 0)`
+  (= host `buildUid:buildGid`).
+
+In both cases `upperdir` and `workdir` MUST be owned by the build/commit user
+on a filesystem supporting `user.*` xattrs, and `writableMountAttrs` attaches
+overlayfs with `MOUNT_ATTR_NOSUID` and `MOUNT_ATTR_NODEV` — NEVER
+`MOUNT_ATTR_IDMAP` (`writable_no_idmap_on_overlay`).
 
 The read-only mount is read by users other than the one the server runs
 as: build users, and the kernel acting for the overlayfs mounts above it. It
@@ -825,14 +841,145 @@ def imageConfig (image sealedDir : Bytes) : List Config :=
 /-- The writable mount's `fsconfig` calls on `fsopen("overlay")`, in order,
 before `FSCONFIG_CMD_CREATE`. `userxattr` keeps overlayfs metadata in
 `user.overlay.*` so unprivileged committers never hit silent `-ENODATA` on
-`trusted.overlay.*`. When exposing to a non-root build user, apply
-`mount_setattr` with `MOUNT_ATTR_IDMAP` on the detached mount descriptor
-from `fsmount` before `move_mount`, attaching with `nosuid` and `nodev`. -/
+`trusted.overlay.*`. Attach the detached mount descriptor from `fsmount` with
+`writableMountAttrs` (`nosuid` and `nodev`, NEVER `MOUNT_ATTR_IDMAP`, which
+Linux rejects with `-EINVAL` on overlayfs); non-root build-user ownership comes
+from FUSE-layer presentation (`fuseAttr`) or an unprivileged user namespace
+(`UsernsMap`). -/
 def writableConfig (lower upper work : Bytes) : List Config :=
   [.descriptor (ascii "lowerdir+") lower, .descriptor (ascii "upperdir") upper,
     .descriptor (ascii "workdir") work, .string (ascii "redirect_dir") (ascii "nofollow"),
     .string (ascii "metacopy") (ascii "off"), .string (ascii "index") (ascii "off"),
     .flag (ascii "userxattr")]
+
+/-- Mount attributes passed to `mount_setattr` / `fsmount` when attaching a
+mount descriptor. -/
+inductive MountAttr where
+  | rdonly
+  | nosuid
+  | nodev
+  | idmap
+  deriving DecidableEq, Repr
+
+/-- Whether Linux permits `attr` directly on an overlayfs `fsmount` descriptor.
+Linux rejects `MOUNT_ATTR_IDMAP` directly on overlayfs with `-EINVAL`. -/
+def MountAttr.validOnOverlay : MountAttr → Bool
+  | .idmap => false
+  | _ => true
+
+/-- Attach attributes for the writable overlayfs mount (`nosuid`, `nodev`). -/
+def writableMountAttrs : List MountAttr :=
+  [.nosuid, .nodev]
+
+/-- Every attribute attached to the writable overlayfs mount is valid on Linux
+overlayfs; `MOUNT_ATTR_IDMAP` is never passed on an overlayfs descriptor. -/
+theorem writable_no_idmap_on_overlay :
+    .idmap ∉ writableMountAttrs ∧ writableMountAttrs.all MountAttr.validOnOverlay = true := by
+  decide
+
+/-- FUSE-layer attribute presentation for a read-only lower mount. When
+`forWritableLower = false`, this is the standalone read-only policy `attr`
+(`uid = 0, gid = 0, 0444/0555`). When `forWritableLower = true`, `terrane-fuse`
+reports `(uid, gid)` and owner-writable modes (`0644`/`0755` for files, `0755`
+for directories) so overlayfs DAC allows the build user to copy-up and mutate
+directories while the FUSE mount itself remains `MOUNT_ATTR_RDONLY`. -/
+def fuseAttr (uid gid : Nat) (forWritableLower : Bool) (node : Node) : Attr :=
+  if !forWritableLower then attr node
+  else
+    match node with
+    | .file executable size _ =>
+      { kind := .regular, mode := if executable then 0o755 else 0o644, uid := uid, gid := gid,
+        nlink := 1, size := size, blocks := (size + 511) / 512, time := 1 }
+    | .symlink target =>
+      { kind := .symlink, mode := 0o777, uid := uid, gid := gid, nlink := 1,
+        size := target.length, blocks := 0, time := 1 }
+    | .dir entries =>
+      { kind := .directory, mode := 0o755, uid := uid, gid := gid,
+        nlink := 2 + subdirectories entries, size := 0, blocks := 0, time := 1 }
+
+/-- When `forWritableLower = false`, `fuseAttr` is identical to `attr`. -/
+theorem fuseAttr_readOnly (uid gid : Nat) (node : Node) :
+    fuseAttr uid gid false node = attr node := rfl
+
+/-- In writable-lower FUSE presentation, every regular file and directory is
+owned by `(uid, gid)` with owner-write (`0o200`) and owner-read (`0o400`)
+enabled, and directories have owner-traverse (`0o100`) enabled, permitting
+unprivileged overlayfs copy-up without `MOUNT_ATTR_IDMAP`. -/
+theorem fuseAttr_owner_writable (uid gid : Nat) (node : Node) :
+    (fuseAttr uid gid true node).uid = uid ∧
+      (fuseAttr uid gid true node).gid = gid ∧
+      ((fuseAttr uid gid true node).mode &&& 0o600 = 0o600) ∧
+      (∀ entries, node = .dir entries → (fuseAttr uid gid true node).mode &&& 0o700 = 0o700) := by
+  cases node with
+  | file exec size id =>
+    cases exec <;> simp [fuseAttr]
+  | symlink target =>
+    simp [fuseAttr]
+  | dir entries =>
+    simp [fuseAttr]
+
+/-- A file copied up from a `fuseAttr uid gid true` lower layer with its mode
+unchanged still commits to the exact same Terrane node (`Overlay.present`). -/
+theorem copyUp_stable_fuseAttr (below : Option Node) (uid gid : Nat) (executable : Bool)
+    (size : Nat) (content : ContentRef) :
+    Overlay.present below (.file (fuseAttr uid gid true (.file executable size content)).mode size
+        content) =
+      some (.file executable size content) := by
+  cases executable <;> simp [Overlay.present, fuseAttr, Overlay.executable]
+
+/-- Linux `overflowuid` / `overflowgid` (`65534`, `nobody`/`nogroup`) reported
+inside a user namespace for host inodes whose UID/GID has no entry in
+`uid_map`/`gid_map`. -/
+def overflowId : Nat := 65534
+
+/-- A single-entry Linux user-namespace UID/GID mapping (`uid_map`/`gid_map`:
+`inside outside 1`), associating `inside` inside the user namespace with
+`outside` on the host. -/
+structure UsernsMap where
+  insideUid : Nat
+  outsideUid : Nat
+  insideGid : Nat
+  outsideGid : Nat
+  deriving DecidableEq, Repr
+
+/-- Translates an inside-namespace `(uid, gid)` to the host `(uid, gid)` (the
+ownership assigned on the host when a process inside the userns creates a file
+in `upperdir`), returning `none` if unmapped. -/
+def UsernsMap.toHostOwner (m : UsernsMap) (insideUid insideGid : Nat) : Option (Nat × Nat) :=
+  if insideUid = m.insideUid ∧ insideGid = m.insideGid then
+    some (m.outsideUid, m.outsideGid)
+  else none
+
+/-- Translates a host-layer inode's `(hostUid, hostGid)` as observed from
+inside the user namespace (`from_kuid_munged` / `from_kgid_munged`): host
+`outsideUid`/`outsideGid` appears as `insideUid`/`insideGid`, while any
+unmapped host owner (such as host `0:0` on a composefs lower layer when
+`outsideUid ≠ 0`) appears as `overflowId` (`65534`, `nobody`). -/
+def UsernsMap.toInsideOwner (m : UsernsMap) (hostUid hostGid : Nat) : Nat × Nat :=
+  (if hostUid = m.outsideUid then m.insideUid else overflowId,
+   if hostGid = m.outsideGid then m.insideGid else overflowId)
+
+/-- Inside the userns, files created by container root `(0, 0)` are owned on
+the host by `(buildUid, buildGid)`. -/
+theorem userns_toHost_root_is_build (buildUid buildGid : Nat) :
+    (UsernsMap.mk 0 buildUid 0 buildGid).toHostOwner 0 0 = some (buildUid, buildGid) := rfl
+
+/-- Host files owned by `(buildUid, buildGid)` (`upperdir`, `workdir`, or a
+`fuseAttr buildUid buildGid` lower layer) appear as container root `(0, 0)`
+inside the userns. -/
+theorem userns_toInside_build_is_root (buildUid buildGid : Nat) :
+    (UsernsMap.mk 0 buildUid 0 buildGid).toInsideOwner buildUid buildGid = (0, 0) := by
+  simp [UsernsMap.toInsideOwner]
+
+/-- Unmapped host `(0, 0)` lower-layer inodes (e.g., an initial-userns
+composefs image when `buildUid ≠ 0 ∧ buildGid ≠ 0`) appear inside the userns as
+`overflowId` (`65534`, `nobody`) rather than root or `buildUid` — they are
+readable via world-read `0444`/`0555` bits and copied up into `upperdir` under
+container `(0, 0)` (= host `buildUid:buildGid`). -/
+theorem userns_toInside_hostRoot_is_overflow {buildUid buildGid : Nat}
+    (hUid : buildUid ≠ 0) (hGid : buildGid ≠ 0) :
+    (UsernsMap.mk 0 buildUid 0 buildGid).toInsideOwner 0 0 = (overflowId, overflowId) := by
+  simp [UsernsMap.toInsideOwner, hUid.symm, hGid.symm]
 
 /-- The image mount's calls, or nothing when a path is not absolute or
 contains a NUL byte. -/
