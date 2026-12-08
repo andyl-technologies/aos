@@ -2276,7 +2276,7 @@ fn upload_owner(service: &RpcService, headers: &HeaderMap) -> Result<String, Res
     let token = headers
         .get(header::AUTHORIZATION)
         .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.strip_prefix("Bearer "))
+        .and_then(aos_core::net::extract_bearer_token)
         .ok_or_else(|| {
             upload_error(
                 StatusCode::UNAUTHORIZED,
@@ -2311,7 +2311,7 @@ fn upload_token_allows(
     headers
         .get(header::AUTHORIZATION)
         .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.strip_prefix("Bearer "))
+        .and_then(aos_core::net::extract_bearer_token)
         .and_then(|token| service.jwt_keys.verify_oci_claims(token).ok())
         .is_some_and(|claims| {
             claims.registry == registry.stable_id

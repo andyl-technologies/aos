@@ -681,7 +681,7 @@ impl RpcService {
         }
         let header = authorization
             .ok_or_else(|| RpcError::Unauthenticated("OCI repository token is required".into()))?;
-        let token = header.strip_prefix("Bearer ").ok_or_else(|| {
+        let token = aos_core::net::extract_bearer_token(header).ok_or_else(|| {
             RpcError::Unauthenticated("Authorization header must start with Bearer".into())
         })?;
         let claims = self

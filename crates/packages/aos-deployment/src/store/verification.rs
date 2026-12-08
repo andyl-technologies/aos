@@ -304,21 +304,8 @@ fn wait_for_store_command(
 
 fn read_bounded(mut reader: impl Read, limit: u64) -> Result<Vec<u8>, std::io::Error> {
     let capacity = usize::try_from(limit).unwrap_or(usize::MAX);
-    let mut retained = Vec::with_capacity(capacity.min(64 * 1024));
-    let mut total = 0_u64;
-    let mut buffer = [0_u8; 16 * 1024];
-    loop {
-        let count = reader.read(&mut buffer)?;
-        if count == 0 {
-            break;
-        }
-        total = total.saturating_add(count as u64);
-        if retained.len() < capacity {
-            let remaining = capacity - retained.len();
-            retained.extend_from_slice(&buffer[..count.min(remaining)]);
-        }
-    }
-    if total > limit {
+    let (retained, truncated) = aos_core::io::read_bounded_draining(&mut reader, capacity)?;
+    if truncated {
         return Err(std::io::Error::other(format!(
             "subprocess output exceeds {limit} bytes"
         )));

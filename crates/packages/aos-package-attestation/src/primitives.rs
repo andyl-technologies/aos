@@ -222,22 +222,7 @@ pub fn strip_sha256(s: &str) -> &str {
 /// Constant-time ASCII case-insensitive comparison for hex digest strings.
 #[must_use]
 pub fn ct_eq(a: &str, b: &str) -> bool {
-    let a = a.as_bytes();
-    let b = b.as_bytes();
-    if a.len() != b.len() {
-        return false;
-    }
-
-    let mut diff = 0_u8;
-    for (&lhs, &rhs) in a.iter().zip(b.iter()) {
-        // Branchless ASCII uppercase -> lowercase normalization before XOR.
-        #[allow(clippy::manual_range_contains)]
-        let l = lhs | (u8::from((lhs >= b'A') & (lhs <= b'Z')) * 0x20);
-        #[allow(clippy::manual_range_contains)]
-        let r = rhs | (u8::from((rhs >= b'A') & (rhs <= b'Z')) * 0x20);
-        diff |= l ^ r;
-    }
-    std::hint::black_box(diff) == 0
+    aos_core::crypto::constant_time_eq_ascii_case(a.as_bytes(), b.as_bytes())
 }
 
 #[cfg(test)]

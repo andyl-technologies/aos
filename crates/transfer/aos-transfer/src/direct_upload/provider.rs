@@ -6,7 +6,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -507,31 +507,31 @@ fn check_selected_address(
 }
 
 fn check_address(address: IpAddr, allow_private: bool) -> Result<(), ProviderError> {
+    if aos_core::net::is_metadata_or_link_local(address) {
+        return Err(ProviderError::InvalidGrant);
+    }
+
     let forbidden = match address {
-        IpAddr::V4(address) => {
-            address.is_unspecified()
-                || address.is_link_local()
-                || address.is_multicast()
-                || address.octets()[0] == 0
-                || address.octets()[0] >= 224
+        IpAddr::V4(v4) => {
+            v4.is_unspecified()
+                || v4.is_multicast()
+                || v4.octets()[0] == 0
+                || v4.octets()[0] >= 224
         }
-        IpAddr::V6(address) => {
+        IpAddr::V6(v6) => {
             // `to_ipv4` also maps ::1 to 0.0.0.1. Loopback is a distinct
-            // operator-only exemption, while mapped metadata stays refused.
-            if address.is_loopback() {
+            // operator-only exemption, while mapped metadata/reserved stay refused.
+            if v6.is_loopback() {
                 return if allow_private {
                     Ok(())
                 } else {
                     Err(ProviderError::InvalidGrant)
                 };
             }
-            if let Some(mapped) = address.to_ipv4() {
+            if let Some(mapped) = v6.to_ipv4() {
                 return check_address(IpAddr::V4(mapped), allow_private);
             }
-            address.is_unspecified()
-                || address.is_unicast_link_local()
-                || address.is_multicast()
-                || address.segments() == [0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254]
+            v6.is_unspecified() || v6.is_multicast()
         }
     };
     if forbidden {
@@ -540,41 +540,11 @@ fn check_address(address: IpAddr, allow_private: bool) -> Result<(), ProviderErr
     if allow_private {
         return Ok(());
     }
-    let allowed = match address {
-        IpAddr::V4(address) => remote_ipv4(address),
-        IpAddr::V6(address) => remote_ipv6(address),
-    };
-    if allowed {
+    if aos_core::net::is_global_ip_unwrapping_ipv4_mapped(address) {
         Ok(())
     } else {
         Err(ProviderError::InvalidGrant)
     }
-}
-
-fn remote_ipv4(address: Ipv4Addr) -> bool {
-    let octets = address.octets();
-    !(address.is_loopback()
-        || address.is_private()
-        || address.is_link_local()
-        || address.is_multicast()
-        || address.is_unspecified()
-        || octets[0] == 0
-        || (octets[0] == 100 && (64..=127).contains(&octets[1]))
-        || (octets[0] == 192 && octets[1] == 0 && octets[2] == 0)
-        || (octets[0] == 198 && matches!(octets[1], 18 | 19))
-        || octets[0] >= 224)
-}
-
-fn remote_ipv6(address: Ipv6Addr) -> bool {
-    if let Some(address) = address.to_ipv4() {
-        return remote_ipv4(address);
-    }
-    !(address.is_loopback()
-        || address.is_unique_local()
-        || address.is_unicast_link_local()
-        || address.is_multicast()
-        || address.is_unspecified()
-        || address.segments()[0] & 0xffc0 == 0xfec0)
 }
 
 #[cfg(test)]

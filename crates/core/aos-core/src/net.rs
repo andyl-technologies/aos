@@ -1,19 +1,72 @@
-//! Pure-Rust IPv4/IPv6 global-routability predicates, loopback host checks,
-//! and URL string helpers.
+//! Pure-Rust IPv4/IPv6 global-routability predicates, cloud-metadata and
+//! link-local guards, loopback host checks, URL string helpers, and HTTP header
+//! parsers (`Content-Range`, `Authorization: Bearer`).
 //!
-//! These helpers evaluate IANA special-purpose address registries and URL
-//! strings without performing any DNS resolution, socket I/O, or native URL
-//! parsing, so they remain portable across native and WebAssembly targets.
+//! These helpers evaluate IANA special-purpose address registries, URL
+//! strings, and HTTP header values without performing any DNS resolution,
+//! socket I/O, or native URL parsing, so they remain portable across native
+//! and WebAssembly targets.
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
+/// AWS EC2 IPv6 instance metadata service address (`fd00:ec2::254`).
+const AWS_IPV6_METADATA_SEGMENTS: [u16; 8] = [0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254];
+
 /// Reports whether an IP address is globally routable (not local, private,
 /// reserved, documentation, or tunnel-embedded).
+///
+/// Rejects IPv4-mapped IPv6 addresses (`::ffff:0:0/96`) because they lie
+/// outside IPv6 global unicast space (`2000::/3`). Use
+/// [`is_global_ip_unwrapping_ipv4_mapped`] when callers intentionally permit
+/// dual-stack `::ffff:a.b.c.d` addresses targeting globally routable IPv4 hosts.
 #[must_use]
 pub fn is_global_ip(address: IpAddr) -> bool {
     match address {
         IpAddr::V4(v4) => is_global_ipv4(v4),
         IpAddr::V6(v6) => is_global_ipv6(v6),
+    }
+}
+
+/// Reports whether an IP address is globally routable, unwrapping IPv4-mapped
+/// IPv6 addresses (`::ffff:a.b.c.d`) to evaluate their embedded IPv4 address.
+///
+/// Unlike strict [`is_global_ip`], which rejects all of `::ffff:0:0/96` as
+/// outside `2000::/3`, this helper inspects `v6.to_ipv4_mapped()` and delegates
+/// to [`is_global_ipv4`]. All IANA special-purpose checks of
+/// [`is_global_ipv4`] and [`is_global_ipv6`] still apply, and deprecated
+/// IPv4-compatible IPv6 addresses (`::a.b.c.d`) remain rejected.
+#[must_use]
+pub fn is_global_ip_unwrapping_ipv4_mapped(address: IpAddr) -> bool {
+    match address {
+        IpAddr::V4(v4) => is_global_ipv4(v4),
+        IpAddr::V6(v6) => v6
+            .to_ipv4_mapped()
+            .map_or_else(|| is_global_ipv6(v6), is_global_ipv4),
+    }
+}
+
+/// Reports whether `address` is a link-local or cloud instance metadata
+/// address that must stay blocked even under operator private-network
+/// exemptions.
+///
+/// Matches:
+/// - IPv4 link-local `169.254.0.0/16` (including IMDS `169.254.169.254` and
+///   ECS task metadata `169.254.170.2`),
+/// - IPv6 link-local `fe80::/10`,
+/// - AWS EC2 IPv6 IMDS `fd00:ec2::254`, and
+/// - IPv4-mapped (`::ffff:169.254.0.0/112`) and deprecated IPv4-compatible
+///   (`::169.254.0.0/112`) encodings of the IPv4 link-local range.
+#[must_use]
+pub fn is_metadata_or_link_local(address: IpAddr) -> bool {
+    match address {
+        IpAddr::V4(v4) => v4.is_link_local(),
+        IpAddr::V6(v6) => {
+            let segs = v6.segments();
+            let is_link_local = (segs[0] & 0xffc0) == 0xfe80;
+            let is_aws_imds_v6 = segs == AWS_IPV6_METADATA_SEGMENTS;
+            let is_embedded_v4_link_local = v6.to_ipv4().is_some_and(|v4| v4.is_link_local());
+            is_link_local || is_aws_imds_v6 || is_embedded_v4_link_local
+        }
     }
 }
 
@@ -180,6 +233,100 @@ pub fn is_loopback_ip_host_str(host: &str) -> bool {
 #[must_use]
 pub fn is_loopback_host_str(host: &str) -> bool {
     host.eq_ignore_ascii_case("localhost") || is_loopback_ip_host_str(host)
+}
+
+/// Parsed HTTP `Content-Range` byte range per RFC 9110.
+///
+/// Represents `bytes <start>-<end>/<total>` or `bytes <start>-<end>/*` with
+/// guaranteed invariants `start <= end` and, when `total` is `Some(total)`,
+/// `end < total`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ContentRange {
+    /// Inclusive zero-based first byte offset.
+    pub start: u64,
+    /// Inclusive zero-based last byte offset (`start <= end`).
+    pub end: u64,
+    /// Complete representation length in bytes, or `None` when the header
+    /// carries `*` (`bytes start-end/*`).
+    pub total: Option<u64>,
+}
+
+/// Strictly parses an HTTP `Content-Range` header of the form
+/// `bytes <start>-<end>/<total|*>` per RFC 9110.
+///
+/// Rejects:
+/// - units other than `bytes`,
+/// - unsatisfied range responses (`bytes */<total>`),
+/// - non-digit characters, signs (`+`/`-`), internal spaces, leading zeros on
+///   multi-digit integers, or `u64` overflow,
+/// - inverted ranges (`start > end`), and
+/// - out-of-bounds endpoints (`end >= total`, including `total == 0`).
+#[must_use]
+pub fn parse_content_range(header: &str) -> Option<ContentRange> {
+    let trimmed = header.trim_ascii();
+    let rest = trimmed.strip_prefix("bytes ")?;
+    let (range, total_raw) = rest.split_once('/')?;
+    let (start_raw, end_raw) = range.split_once('-')?;
+
+    let start = parse_strict_u64(start_raw)?;
+    let end = parse_strict_u64(end_raw)?;
+    if start > end {
+        return None;
+    }
+
+    let total = if total_raw == "*" {
+        None
+    } else {
+        let parsed = parse_strict_u64(total_raw)?;
+        if end >= parsed {
+            return None;
+        }
+        Some(parsed)
+    };
+
+    Some(ContentRange { start, end, total })
+}
+
+/// Parses a canonical base-10 `u64` with ASCII digits only and no leading
+/// zeros on multi-digit values.
+fn parse_strict_u64(raw: &str) -> Option<u64> {
+    if raw.is_empty() || (raw.len() > 1 && raw.starts_with('0')) {
+        return None;
+    }
+    if !raw.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    raw.parse().ok()
+}
+
+/// Extracts the token from an HTTP `Authorization: Bearer <token>` header
+/// value.
+///
+/// Matches the `Bearer` authentication scheme ASCII case-insensitively per
+/// RFC 9110 and RFC 6750, trims optional leading/trailing ASCII whitespace and
+/// spaces/tabs separating the scheme from the token, and rejects empty tokens
+/// or tokens containing ASCII whitespace or control characters.
+#[must_use]
+pub fn extract_bearer_token(header: &str) -> Option<&str> {
+    let trimmed = header.trim_ascii();
+    let scheme_end = trimmed
+        .bytes()
+        .position(|byte| byte == b' ' || byte == b'\t')?;
+    let (scheme, rest) = trimmed.split_at(scheme_end);
+    if !scheme.eq_ignore_ascii_case("bearer") {
+        return None;
+    }
+
+    let token = rest.trim_ascii_start();
+    if token.is_empty()
+        || token
+            .bytes()
+            .any(|byte| byte.is_ascii_whitespace() || byte.is_ascii_control())
+    {
+        return None;
+    }
+
+    Some(token)
 }
 
 #[cfg(test)]
@@ -377,6 +524,178 @@ mod tests {
         ] {
             let ip: Ipv6Addr = rejected.parse().unwrap();
             assert!(!is_global_ipv6(ip), "expected {rejected} to be rejected");
+        }
+    }
+
+    #[test]
+    fn unwrapping_global_ip_evaluates_ipv4_mapped_and_blocks_internal_mapped() {
+        assert!(is_global_ip_unwrapping_ipv4_mapped(
+            "::ffff:1.1.1.1".parse().unwrap()
+        ));
+        assert!(is_global_ip_unwrapping_ipv4_mapped(
+            "::ffff:93.184.216.34".parse().unwrap()
+        ));
+        assert!(is_global_ip_unwrapping_ipv4_mapped(
+            "2606:4700:4700::1111".parse().unwrap()
+        ));
+        assert!(is_global_ip_unwrapping_ipv4_mapped(
+            "8.8.8.8".parse().unwrap()
+        ));
+
+        // Strict `is_global_ip` still rejects IPv4-mapped addresses.
+        assert!(!is_global_ip("::ffff:1.1.1.1".parse().unwrap()));
+
+        for blocked in [
+            "::ffff:127.0.0.1",
+            "::ffff:10.0.0.1",
+            "::ffff:169.254.169.254",
+            "::ffff:100.64.0.1",
+            "::ffff:192.0.2.1",
+            "::ffff:198.18.0.1",
+            "::ffff:224.0.0.1",
+            "::ffff:255.255.255.255",
+            "::8.8.8.8", // deprecated IPv4-compatible remains rejected
+            "2001:db8::1",
+            "2002:0808:0808::1",
+            "2001::1",
+            "fd00:ec2::254",
+        ] {
+            let ip: IpAddr = blocked.parse().unwrap();
+            assert!(
+                !is_global_ip_unwrapping_ipv4_mapped(ip),
+                "expected {blocked} to be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn metadata_or_link_local_catches_ipv4_ipv6_imds_and_embedded_forms() {
+        for blocked in [
+            "169.254.169.254",
+            "169.254.170.2",
+            "169.254.0.1",
+            "fe80::1",
+            "febf::ffff",
+            "fd00:ec2::254",
+            "::ffff:169.254.169.254",
+            "::169.254.169.254",
+        ] {
+            let ip: IpAddr = blocked.parse().unwrap();
+            assert!(
+                is_metadata_or_link_local(ip),
+                "expected {blocked} to be classified as metadata/link-local"
+            );
+        }
+
+        for allowed in [
+            "127.0.0.1",
+            "10.0.0.1",
+            "1.1.1.1",
+            "::1",
+            "fd00::1",
+            "fd00:ec2::253",
+            "2606:4700:4700::1111",
+            "::ffff:10.0.0.1",
+        ] {
+            let ip: IpAddr = allowed.parse().unwrap();
+            assert!(
+                !is_metadata_or_link_local(ip),
+                "expected {allowed} not to be metadata/link-local"
+            );
+        }
+    }
+
+    #[test]
+    fn parse_content_range_accepts_rfc9110_ranges_and_rejects_malformed() {
+        assert_eq!(
+            parse_content_range("bytes 0-9/100"),
+            Some(ContentRange {
+                start: 0,
+                end: 9,
+                total: Some(100),
+            })
+        );
+        assert_eq!(
+            parse_content_range(" bytes 10-19/20 "),
+            Some(ContentRange {
+                start: 10,
+                end: 19,
+                total: Some(20),
+            })
+        );
+        assert_eq!(
+            parse_content_range("bytes 0-0/1"),
+            Some(ContentRange {
+                start: 0,
+                end: 0,
+                total: Some(1),
+            })
+        );
+        assert_eq!(
+            parse_content_range("bytes 0-9/*"),
+            Some(ContentRange {
+                start: 0,
+                end: 9,
+                total: None,
+            })
+        );
+
+        for invalid in [
+            "",
+            "bytes */100",
+            "bytes */*",
+            "items 0-9/100",
+            "BYTES 0-9/100",
+            "bytes 10-9/100",
+            "bytes 0-100/100",
+            "bytes 0-0/0",
+            "bytes 00-9/100",
+            "bytes 0-09/100",
+            "bytes 0-9/0100",
+            "bytes +0-9/100",
+            "bytes -1-9/100",
+            "bytes 0 - 9/100",
+            "bytes 0-9/ 100",
+            "bytes 0-9/18446744073709551616",
+            "bytes 0-9/100 extra",
+        ] {
+            assert_eq!(
+                parse_content_range(invalid),
+                None,
+                "expected {invalid:?} to be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn extract_bearer_token_handles_case_whitespace_and_rejects_invalid() {
+        assert_eq!(extract_bearer_token("Bearer tok123"), Some("tok123"));
+        assert_eq!(extract_bearer_token("bearer tok123"), Some("tok123"));
+        assert_eq!(
+            extract_bearer_token("BEARER\t  abc.def-1_2/+="),
+            Some("abc.def-1_2/+=")
+        );
+        assert_eq!(
+            extract_bearer_token("  Bearer  secret:val  "),
+            Some("secret:val")
+        );
+
+        for invalid in [
+            "",
+            "Bearer",
+            "Bearer ",
+            "Bearer   ",
+            "Basic dXNlcjpwYXNz",
+            "Bearer2 tok123",
+            "Bearer tok extra",
+            "Bearer tok\r\nx-injected: 1",
+            "Bearer tok\x00",
+        ] {
+            assert_eq!(
+                extract_bearer_token(invalid),
+                None,
+                "expected {invalid:?} to be rejected"
+            );
         }
     }
 }

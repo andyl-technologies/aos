@@ -33,7 +33,10 @@ pub(crate) async fn check_console_ready_with_retry(
     max_wait: Duration,
 ) -> Result<()> {
     let deadline = tokio::time::Instant::now() + max_wait;
-    let mut backoff = CONSOLE_READY_INITIAL_BACKOFF;
+    let backoff = aos_core::retry::ExponentialBackoff::new(
+        CONSOLE_READY_INITIAL_BACKOFF,
+        CONSOLE_READY_MAX_BACKOFF,
+    );
     let mut attempt: u32 = 0;
 
     loop {
@@ -59,7 +62,9 @@ pub(crate) async fn check_console_ready_with_retry(
                     });
                 }
                 let remaining = deadline.saturating_duration_since(now);
-                let sleep_for = backoff.min(remaining);
+                let sleep_for = backoff
+                    .delay_for_attempt(attempt.saturating_sub(1))
+                    .min(remaining);
                 tracing::warn!(
                     attempt,
                     retry_ms = sleep_for.as_millis() as u64,
@@ -67,7 +72,6 @@ pub(crate) async fn check_console_ready_with_retry(
                     "hybrid Worker console readiness check failed; retrying"
                 );
                 tokio::time::sleep(sleep_for).await;
-                backoff = (backoff * 2).min(CONSOLE_READY_MAX_BACKOFF);
             }
         }
     }

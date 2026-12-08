@@ -609,34 +609,11 @@ fn signature_input(response: bool, body: &[u8]) -> Result<Vec<u8>> {
 // Reject while streaming into a counter, without allocating an oversized JSON
 // buffer for a model supplied directly by Native or another in-process caller.
 fn encoded_within_budget(value: &impl Serialize, maximum: usize) -> Result<bool> {
-    let mut budget = EncodedBudget {
-        remaining: maximum,
-        exceeded: false,
-    };
+    let mut budget = aos_core::io::LimitedWriter::counting(maximum as u64);
     match serde_json::to_writer(&mut budget, value) {
         Ok(()) => Ok(true),
-        Err(_) if budget.exceeded => Ok(false),
+        Err(_) if budget.exceeded() => Ok(false),
         Err(error) => Err(error.into()),
-    }
-}
-
-struct EncodedBudget {
-    remaining: usize,
-    exceeded: bool,
-}
-
-impl std::io::Write for EncodedBudget {
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        if bytes.len() > self.remaining {
-            self.exceeded = true;
-            return Err(std::io::Error::other("encoded authority budget exceeded"));
-        }
-        self.remaining -= bytes.len();
-        Ok(bytes.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
     }
 }
 

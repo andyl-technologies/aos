@@ -229,53 +229,111 @@ pub fn compute_retry_delay(config: &RetryConfig, attempt: u32) -> Duration {
 /// Exponential backoff: `initial_delay * backoff_factor^attempt`,
 /// clamped to `max_delay`, optionally jittered over `0..=delay`.
 ///
-/// Uses checked/clamped arithmetic so extreme `attempt` counts or non-finite /
-/// non-positive `backoff_factor` values never panic in [`Duration`].
-#[allow(clippy::float_arithmetic)]
+/// Decodes `backoff_factor` via IEEE 754 bit fields and computes all scaling
+/// with pure-integer [`aos_core::retry::ExponentialBackoff`] arithmetic so
+/// extreme `attempt` counts or non-finite / non-positive `backoff_factor`
+/// values never panic in [`Duration`].
 fn compute_delay(config: &RetryConfig, attempt: u32) -> Duration {
-    let max_nanos = config.max_delay.as_nanos();
-    let initial_nanos = config.initial_delay.as_nanos().min(max_nanos);
+    let Some((num, den)) = f64_to_ratio(config.backoff_factor) else {
+        let backoff =
+            aos_core::retry::ExponentialBackoff::new(config.initial_delay, config.max_delay)
+                .with_ratio(1, 1);
+        return apply_optional_jitter(&backoff, attempt, config.jitter);
+    };
 
-    let clamped_nanos: u128 = if max_nanos == 0 || initial_nanos == 0 {
-        0
-    } else if !config.backoff_factor.is_finite() || config.backoff_factor <= 0.0 {
-        initial_nanos
-    } else if config.backoff_factor <= 1.0 {
-        let factor = config.backoff_factor.powi(i32::try_from(attempt).unwrap_or(i32::MAX));
-        let scaled = (initial_nanos as f64) * factor;
-        if scaled.is_finite() && scaled >= 0.0 {
-            (scaled as u128).min(max_nanos)
-        } else {
-            initial_nanos
-        }
-    } else {
-        // Multiply step-by-step with clamping to max_nanos so overflow never occurs.
-        let mut current = initial_nanos as f64;
-        let max_f64 = max_nanos as f64;
+    if num < den {
+        // Handle shrinking multipliers (0 < factor < 1) with pure integer
+        // division, then apply the same optional full jitter.
+        let mut nanos = config.initial_delay.as_nanos().min(config.max_delay.as_nanos());
+        let num_u128 = u128::from(num);
+        let den_u128 = u128::from(den);
         for _ in 0..attempt {
-            current *= config.backoff_factor;
-            if !current.is_finite() || current >= max_f64 {
-                current = max_f64;
+            let next = nanos.saturating_mul(num_u128) / den_u128;
+            if next == nanos || next == 0 {
+                nanos = next;
                 break;
             }
+            nanos = next;
         }
-        if current.is_finite() && current >= 0.0 {
-            (current as u128).min(max_nanos)
-        } else {
-            max_nanos
-        }
-    };
+        let secs = u64::try_from(nanos / 1_000_000_000).unwrap_or(u64::MAX);
+        let subsec = (nanos % 1_000_000_000) as u32;
+        let shrunk = Duration::new(secs, subsec);
+        let backoff =
+            aos_core::retry::ExponentialBackoff::new(shrunk, config.max_delay).with_ratio(1, 1);
+        return apply_optional_jitter(&backoff, 0, config.jitter);
+    }
 
-    let delay_nanos = if config.jitter && clamped_nanos > 0 {
-        let mut rng = rand::rng();
-        rng.random_range(0..=clamped_nanos)
+    let backoff = aos_core::retry::ExponentialBackoff::new(config.initial_delay, config.max_delay)
+        .with_ratio(num, den);
+    apply_optional_jitter(&backoff, attempt, config.jitter)
+}
+
+fn apply_optional_jitter(
+    backoff: &aos_core::retry::ExponentialBackoff,
+    attempt: u32,
+    jitter: bool,
+) -> Duration {
+    if jitter {
+        let sample: u64 = rand::rng().random();
+        backoff.delay_with_jitter_percent(attempt, 100, sample)
     } else {
-        clamped_nanos
+        backoff.delay_for_attempt(attempt)
+    }
+}
+
+/// Converts a positive finite normal `f64` multiplier to a reduced integer
+/// ratio `(num, den)` without floating-point arithmetic.
+fn f64_to_ratio(factor: f64) -> Option<(u32, u32)> {
+    const SCALE: u32 = 1_000_000;
+
+    let bits = factor.to_bits();
+    let sign = bits >> 63;
+    let exp_bits = ((bits >> 52) & 0x7ff) as i32;
+    let frac = bits & ((1_u64 << 52) - 1);
+
+    // Reject negative, zero, subnormal, infinity, and NaN.
+    if sign != 0 || exp_bits == 0 || exp_bits == 0x7ff {
+        return None;
+    }
+
+    let mantissa = u128::from((1_u64 << 52) | frac);
+    let exp = exp_bits - 1023 - 52;
+    let scaled = mantissa.checked_mul(u128::from(SCALE))?;
+    let rounded = if exp >= 0 {
+        let shift = u32::try_from(exp).ok()?;
+        if shift >= 128 {
+            return Some((u32::MAX, 1));
+        }
+        scaled.checked_shl(shift).unwrap_or(u128::MAX)
+    } else {
+        let shift = u32::try_from(-exp).ok()?;
+        if shift >= 128 {
+            0
+        } else {
+            let half = 1_u128 << (shift - 1);
+            scaled.saturating_add(half) >> shift
+        }
     };
 
-    let secs = u64::try_from(delay_nanos / 1_000_000_000).unwrap_or(u64::MAX);
-    let subsec_nanos = (delay_nanos % 1_000_000_000) as u32;
-    Duration::new(secs, subsec_nanos)
+    if rounded == 0 {
+        return Some((0, 1));
+    }
+    if rounded > u128::from(u32::MAX) {
+        return Some((u32::MAX, 1));
+    }
+
+    let num = rounded as u32;
+    let divisor = gcd_u32(num, SCALE);
+    Some((num / divisor, SCALE / divisor))
+}
+
+const fn gcd_u32(mut a: u32, mut b: u32) -> u32 {
+    while b != 0 {
+        let rem = a % b;
+        a = b;
+        b = rem;
+    }
+    a
 }
 
 #[cfg(test)]

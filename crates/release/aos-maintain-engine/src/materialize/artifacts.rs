@@ -391,18 +391,8 @@ fn bounded_output(
 }
 
 fn bounded_read(mut reader: impl std::io::Read) -> Result<(Vec<u8>, bool)> {
-    let mut retained = Vec::new();
-    let mut buffer = [0_u8; 64 * 1024];
-    let mut truncated = false;
-    loop {
-        let count = reader.read(&mut buffer)?;
-        if count == 0 {
-            break;
-        }
-        let remaining = MAX_MATERIALIZER_LOG_BYTES.saturating_sub(retained.len());
-        let accepted = remaining.min(count);
-        retained.extend_from_slice(&buffer[..accepted]);
-        truncated |= accepted < count;
-    }
-    Ok((retained, truncated))
+    Ok(aos_core::io::read_bounded_draining(
+        &mut reader,
+        MAX_MATERIALIZER_LOG_BYTES,
+    )?)
 }

@@ -136,9 +136,8 @@ impl DirectUploadTransport {
             .cloned()
             .ok_or(StatusCode::UNAUTHORIZED)?;
         let authorization = single_header(request.headers(), header::AUTHORIZATION.as_str())?;
-        let bearer = authorization
-            .strip_prefix("Bearer ")
-            .ok_or(StatusCode::UNAUTHORIZED)?;
+        let bearer =
+            aos_core::net::extract_bearer_token(&authorization).ok_or(StatusCode::UNAUTHORIZED)?;
         let claims = self
             .jwt_keys
             .verify(bearer)

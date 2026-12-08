@@ -13,7 +13,6 @@ use aos_nar::cache::{
 };
 use aos_nar::info::store_hash;
 use futures_util::stream::{StreamExt, TryStreamExt};
-use sha2::{Digest, Sha256};
 use tokio::sync::Semaphore;
 
 use crate::registry::membership::HeadMembership;
@@ -608,10 +607,11 @@ pub(super) fn nar_payload_matches(
         NarCompression::Xz => bail!("static cache verification does not accept xz"),
     };
     let mut bounded = reader.take(expected_size.saturating_add(1));
-    let mut hasher = HashingWriter::new(io::sink());
+    let mut hasher = aos_core::io::Sha256Writer::sink();
     io::copy(&mut bounded, &mut hasher)
         .with_context(|| format!("verifying NAR payload {}", nar_path.display()))?;
-    let (actual_hash, actual_size) = hasher.finish().context("finalizing NAR payload hash")?;
+    let (_, actual_digest, actual_size) = hasher.finalize();
+    let actual_hash = actual_digest.to_string();
     Ok(actual_size == expected_size
         && canonical_sha256_hex(&actual_hash)? == canonical_sha256_hex(expected_hash)?)
 }
@@ -620,9 +620,10 @@ pub(super) fn nar_payload_matches(
 pub(super) fn file_digest(nar_path: &Path) -> Result<(String, u64)> {
     let mut file =
         File::open(nar_path).with_context(|| format!("reading {}", nar_path.display()))?;
-    let mut hasher = HashingWriter::new(io::sink());
+    let mut hasher = aos_core::io::Sha256Writer::sink();
     io::copy(&mut file, &mut hasher).with_context(|| format!("hashing {}", nar_path.display()))?;
-    hasher.finish().context("finalizing reused NAR hash")
+    let (_, digest, size) = hasher.finalize();
+    Ok((digest.to_string(), size))
 }
 
 
@@ -656,9 +657,11 @@ pub(super) fn compress_nar_to_writer<W: Write>(
     threads: u32,
 ) -> Result<(String, u64)> {
     let mut dump = aos_nix::NarDumpPipeline::new(store_path).spawn_stdout()?;
-    let mut encoder =
-        zstd::stream::write::Encoder::new(HashingWriter::new(BufWriter::new(output)), level)
-            .context("initializing zstd encoder")?;
+    let mut encoder = zstd::stream::write::Encoder::new(
+        aos_core::io::Sha256Writer::new(BufWriter::new(output)),
+        level,
+    )
+    .context("initializing zstd encoder")?;
     if threads > 1 {
         encoder
             .multithread(threads)
@@ -667,8 +670,10 @@ pub(super) fn compress_nar_to_writer<W: Write>(
 
     let copy_result = io::copy(&mut dump, &mut encoder).context("compressing NAR stream");
     let digest = copy_result.and_then(|_| {
-        let writer = encoder.finish().context("finalizing zstd stream")?;
-        writer.finish().context("flushing compressed NAR")
+        let mut writer = encoder.finish().context("finalizing zstd stream")?;
+        writer.flush().context("flushing compressed NAR")?;
+        let (_, digest, size) = writer.finalize();
+        Ok((digest.to_string(), size))
     });
 
     // A failed destination write leaves unread bytes in the pipe. Drop `dump`
@@ -699,9 +704,13 @@ pub(super) fn dump_nar_to_file(store_path: &str, dest: &Path) -> Result<(String,
 
 pub(super) fn dump_nar_to_writer<W: Write>(store_path: &str, output: W) -> Result<(String, u64)> {
     let mut dump = aos_nix::NarDumpPipeline::new(store_path).spawn_stdout()?;
-    let mut writer = HashingWriter::new(BufWriter::new(output));
+    let mut writer = aos_core::io::Sha256Writer::new(BufWriter::new(output));
     let copy_result = io::copy(&mut dump, &mut writer).context("copying plain NAR stream");
-    let digest = copy_result.and_then(|_| writer.finish().context("flushing plain NAR"));
+    let digest = copy_result.and_then(|_| {
+        writer.flush().context("flushing plain NAR")?;
+        let (_, digest, size) = writer.finalize();
+        Ok((digest.to_string(), size))
+    });
 
     // Plain NARs have the same producer pipe as compressed NARs; drop `dump`
     // to terminate and reap the producer before returning the write error.
@@ -715,46 +724,5 @@ pub(super) fn dump_nar_to_writer<W: Write>(store_path: &str, output: W) -> Resul
 
     dump.finish()?;
     Ok(digest)
-}
-
-/// A [`Write`] wrapper that forwards bytes to an inner writer while hashing
-/// them (SHA-256) and counting them. Used to compute a compressed NAR's
-/// `FileHash`/`FileSize` as it streams to disk.
-pub(super) struct HashingWriter<W: Write> {
-    inner: W,
-    hasher: Sha256,
-    count: u64,
-}
-
-impl<W: Write> HashingWriter<W> {
-    /// Wraps `inner`, starting an empty hash and zero byte count.
-    fn new(inner: W) -> Self {
-        Self {
-            inner,
-            hasher: Sha256::new(),
-            count: 0,
-        }
-    }
-
-    /// Flushes the inner writer and returns the `(file_hash, file_size)` of
-    /// everything written so far.
-    fn finish(mut self) -> io::Result<(String, u64)> {
-        self.inner.flush()?;
-        let digest = self.hasher.finalize();
-        Ok((format!("sha256:{}", hex::encode(digest)), self.count))
-    }
-}
-
-impl<W: Write> Write for HashingWriter<W> {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        let n = self.inner.write(buf)?;
-        self.hasher.update(&buf[..n]);
-        self.count += n as u64;
-        Ok(n)
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        self.inner.flush()
-    }
 }
 

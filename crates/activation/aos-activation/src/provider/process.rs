@@ -242,16 +242,13 @@ pub fn run_command_bounded(
 }
 
 fn read_bounded(reader: impl Read, max_bytes: u64) -> Result<Vec<u8>> {
-    let mut bytes = Vec::new();
-    let limit = max_bytes
-        .checked_add(1)
-        .context("command output byte bound overflow")?;
-    reader.take(limit).read_to_end(&mut bytes)?;
-    ensure!(
-        u64::try_from(bytes.len()).unwrap_or(u64::MAX) <= max_bytes,
-        "native command output exceeds the bound"
-    );
-    Ok(bytes)
+    let limit = usize::try_from(max_bytes).context("command output byte bound overflow")?;
+    aos_core::io::read_bounded(reader, limit).map_err(|error| match error {
+        aos_core::io::BoundedReadError::ExceedsLimit { .. } => {
+            anyhow::anyhow!("native command output exceeds the bound")
+        }
+        aos_core::io::BoundedReadError::Io(source) => source.into(),
+    })
 }
 
 fn join_reader(reader: thread::JoinHandle<Result<Vec<u8>>>, stream: &str) -> Result<Vec<u8>> {

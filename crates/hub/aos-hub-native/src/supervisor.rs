@@ -201,7 +201,9 @@ impl TaskSupervisor {
         let task_name = name.clone();
 
         let handle = tokio::spawn(async move {
-            let mut backoff = INITIAL_PANIC_BACKOFF;
+            let backoff_schedule =
+                aos_core::retry::ExponentialBackoff::new(INITIAL_PANIC_BACKOFF, MAX_PANIC_BACKOFF);
+            let mut restart_attempt: u32 = 0;
             loop {
                 if token.is_cancelled() {
                     break;
@@ -214,6 +216,7 @@ impl TaskSupervisor {
                 };
                 let fut = factory(ctx);
                 let outcome = tokio::spawn(fut).await;
+                let backoff = backoff_schedule.delay_for_attempt(restart_attempt);
                 match outcome {
                     Ok(()) => {
                         if token.is_cancelled() {
@@ -248,7 +251,7 @@ impl TaskSupervisor {
                     () = token.cancelled() => break,
                     () = tokio::time::sleep(backoff) => {}
                 }
-                backoff = (backoff * 2).min(MAX_PANIC_BACKOFF);
+                restart_attempt = restart_attempt.saturating_add(1);
             }
 
             if let Ok(mut guard) = statuses.lock()

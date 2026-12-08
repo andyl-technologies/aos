@@ -7,7 +7,6 @@
 use aos_hub_api::direct_upload::encode_direct_control;
 use aos_hub_api::*;
 use aos_transfer::direct_upload::{DirectClientError, DirectPublicationHeader};
-use sha2::{Digest as _, Sha256};
 
 use super::publication_identity::{PublicationControl, PublicationTransferDiscovery};
 use super::{
@@ -57,10 +56,9 @@ pub fn publication_inventory_digest(
         ));
     }
     entries.sort();
-    let mut digest = Sha256::new();
-    serde_json::to_writer(&mut DigestWriter(&mut digest), &entries)
-        .map_err(|_| DirectClientError::Invalid)?;
-    Ok(hex::encode(digest.finalize()))
+    let mut digest = aos_core::io::Sha256Writer::sink();
+    serde_json::to_writer(&mut digest, &entries).map_err(|_| DirectClientError::Invalid)?;
+    Ok(digest.finalize_digest().hex())
 }
 
 /// Retains a publication with its server-proved original pre-admission actor.
@@ -131,17 +129,6 @@ impl PreparedDirectPublication {
 impl std::fmt::Debug for PreparedDirectPublication {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter.write_str("PreparedDirectPublication([authenticated metadata])")
-    }
-}
-
-struct DigestWriter<'a>(&'a mut Sha256);
-impl std::io::Write for DigestWriter<'_> {
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        self.0.update(bytes);
-        Ok(bytes.len())
-    }
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
     }
 }
 
@@ -344,6 +331,8 @@ pub async fn commit_direct_publication(
 
 #[cfg(test)]
 mod tests {
+    use sha2::{Digest as _, Sha256};
+
     use super::*;
 
     #[test]

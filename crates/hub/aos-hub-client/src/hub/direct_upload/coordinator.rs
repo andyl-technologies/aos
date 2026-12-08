@@ -500,9 +500,8 @@ const RETRY_MAXIMUM_DELAY: Duration = Duration::from_secs(2);
 
 /// Returns the pause before replay `attempt`, counting the first replay as 1.
 fn retry_delay(attempt: u32) -> Duration {
-    RETRY_INITIAL_DELAY
-        .saturating_mul(1u32 << attempt.saturating_sub(1).min(16))
-        .min(RETRY_MAXIMUM_DELAY)
+    aos_core::retry::ExponentialBackoff::new(RETRY_INITIAL_DELAY, RETRY_MAXIMUM_DELAY)
+        .delay_for_attempt(attempt.saturating_sub(1))
 }
 
 /// Whole-batch resumes after the engine's own control replays are spent.
@@ -513,9 +512,8 @@ const MAX_BATCH_REPLAYS: u32 = 3;
 /// These follow an outage that already outlasted the engine's control
 /// replays, so they start at one second and double to four.
 fn batch_replay_delay(replay: u32) -> Duration {
-    Duration::from_secs(1)
-        .saturating_mul(1u32 << replay.saturating_sub(1).min(16))
-        .min(Duration::from_secs(4))
+    aos_core::retry::ExponentialBackoff::new(Duration::from_secs(1), Duration::from_secs(4))
+        .delay_for_attempt(replay.saturating_sub(1))
 }
 
 /// Sends one retained Complete page, replaying it while only unavailable.

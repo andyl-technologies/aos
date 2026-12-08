@@ -8,7 +8,7 @@
 //! envelopes use separate domains, full exact request correlation and a 64 KiB
 //! bound. No returned profile alone establishes private-policy qualification.
 
-use std::{collections::BTreeSet, io};
+use std::collections::BTreeSet;
 
 use anyhow::{ensure, Result};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
@@ -278,31 +278,11 @@ fn domain_bytes(domain: &[u8], bytes: &[u8]) -> Vec<u8> {
 }
 
 fn encode_capability<T: Serialize>(value: &T) -> Result<Vec<u8>> {
-    let mut writer = CapabilityWriter(Vec::new());
+    let mut writer =
+        aos_core::io::LimitedWriter::new(Vec::new(), MAX_DIRECT_CAPABILITY_BYTES as u64);
     serde_json::to_writer(&mut writer, value)
         .map_err(|_| anyhow::anyhow!("invalid or excessive direct capability encoding"))?;
-    Ok(writer.0)
-}
-
-struct CapabilityWriter(Vec<u8>);
-
-impl io::Write for CapabilityWriter {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        if self
-            .0
-            .len()
-            .checked_add(bytes.len())
-            .is_none_or(|n| n > MAX_DIRECT_CAPABILITY_BYTES)
-        {
-            return Err(io::Error::other("direct capability control exceeds limit"));
-        }
-        self.0.extend_from_slice(bytes);
-        Ok(bytes.len())
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
+    Ok(writer.into_inner())
 }
 
 #[cfg(test)]

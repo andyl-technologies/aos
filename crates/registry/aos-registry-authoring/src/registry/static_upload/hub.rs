@@ -190,7 +190,7 @@ async fn authenticate(
             if !name.trim().eq_ignore_ascii_case("authorization") {
                 return None;
             }
-            value.trim().strip_prefix("Bearer ")
+            aos_core::net::extract_bearer_token(value)
         })
         .context("Hub publication upload needs a provisioning token or explicit bearer")?;
     HubClient::connect_with_token(origin, token)

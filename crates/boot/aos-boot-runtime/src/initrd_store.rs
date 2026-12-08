@@ -158,18 +158,35 @@ fn preserve_with(
         let transfer = (|| -> Result<Payload> {
             let input = child.stdout.take().context("store export has no stdout")?;
             let mut encoder = zstd::stream::write::Encoder::new(
-                LimitedWriter {
-                    output: &mut temporary,
-                    remaining: COMPRESSED_BYTES,
-                },
+                aos_core::io::LimitedWriter::new(&mut temporary, COMPRESSED_BYTES),
                 9,
             )?;
-            let bytes = io::copy(&mut input.take(EXPORT_BYTES + 1), &mut encoder)?;
+            let bytes = io::copy(&mut input.take(EXPORT_BYTES + 1), &mut encoder).map_err(|err| {
+                if err
+                    .get_ref()
+                    .and_then(|inner| inner.downcast_ref::<aos_core::io::LimitExceeded>())
+                    .is_some()
+                {
+                    anyhow::anyhow!("retained initrd transport exceeds its compressed bound")
+                } else {
+                    err.into()
+                }
+            })?;
             ensure!(
                 bytes <= EXPORT_BYTES,
                 "retained initrd export exceeds its expansion bound"
             );
-            encoder.finish()?;
+            encoder.finish().map_err(|err| {
+                if err
+                    .get_ref()
+                    .and_then(|inner| inner.downcast_ref::<aos_core::io::LimitExceeded>())
+                    .is_some()
+                {
+                    anyhow::anyhow!("retained initrd transport exceeds its compressed bound")
+                } else {
+                    err.into()
+                }
+            })?;
             let compressed_bytes = temporary.metadata()?.len();
             temporary.sync_all()?;
             temporary.seek(SeekFrom::Start(0))?;
@@ -449,28 +466,6 @@ fn hash_reader(input: &mut impl Read) -> Result<String> {
         hash.update(&bytes[..count]);
     }
     Ok(hex::encode(hash.finalize()))
-}
-
-struct LimitedWriter<W> {
-    output: W,
-    remaining: u64,
-}
-
-impl<W: Write> Write for LimitedWriter<W> {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        if bytes.len() as u64 > self.remaining {
-            return Err(io::Error::other(
-                "retained initrd transport exceeds its compressed bound",
-            ));
-        }
-        let count = self.output.write(bytes)?;
-        self.remaining -= count as u64;
-        Ok(count)
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        self.output.flush()
-    }
 }
 
 #[cfg(test)]

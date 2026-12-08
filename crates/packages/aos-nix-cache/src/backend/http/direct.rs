@@ -31,7 +31,7 @@ impl HttpBackend {
                     .headers
                     .iter()
                     .find(|(name, _)| name.eq_ignore_ascii_case("authorization"))
-                    .and_then(|(_, value)| value.strip_prefix("Bearer "));
+                    .and_then(|(_, value)| aos_core::net::extract_bearer_token(value));
                 let hub_identified = self.transport.is_hub();
                 if !hub_identified {
                     return Ok(None);
