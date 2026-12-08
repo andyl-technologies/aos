@@ -20,7 +20,7 @@ Where in the code:
 - placement read planning and failover are in
   `crates/hub/aos-hub-service/src/placement_read.rs`; and
 - retention roots and cache garbage collection (GC) are persisted by
-  `crates/hub/aos-hub-db/src/db/gc_topology.rs`.
+  `crates/hub/aos-hub-db/src/db/gc_topology/`.
 
 ## Goals
 

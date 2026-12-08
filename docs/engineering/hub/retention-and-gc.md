@@ -10,7 +10,7 @@ Where in the code:
 - selector evaluation, the SemVer requirement grammar, and recent-release
   ordering: `crates/hub/aos-hub-model/src/retention.rs`;
 - retention, root-reason, object-presence, mark, plan, and apply persistence:
-  `crates/hub/aos-hub-db/src/db/gc_topology.rs`;
+  `crates/hub/aos-hub-db/src/db/gc_topology/`;
 - cache physical inventory: `crates/hub/aos-hub-service/src/cache_scan.rs`;
 - physical deletion of cache objects:
   `crates/hub/aos-hub-service/src/gc_controller.rs`;

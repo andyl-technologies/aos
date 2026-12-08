@@ -350,7 +350,7 @@ Partition-key derivation has these additional normative vectors:
 ## Logical objects and physical presence
 
 Code: object, presence, and inventory persistence for caches is in
-`crates/hub/aos-hub-db/src/db/gc_topology.rs`; physical placement scans are
+`crates/hub/aos-hub-db/src/db/gc_topology/`; physical placement scans are
 driven by `crates/hub/aos-hub-service/src/placement_scan.rs`.
 
 Multiple placements require separate logical inventory from physical presence:
