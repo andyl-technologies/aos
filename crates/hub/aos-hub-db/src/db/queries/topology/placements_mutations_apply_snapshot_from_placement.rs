@@ -2,6 +2,52 @@
 
 use super::*;
 
+/// Refuses deleting an in-service placement (`desired_state <> 'offline'`) that
+/// holds the sole remaining verified (`present`) copy of any live object.
+///
+/// Empty placements, offline/drained placements, and placements whose live
+/// objects all have another verified copy on another active in-service placement
+/// remain delete-eligible. Objects linked solely to failed or retired registry
+/// publications are historical and do not block registry-placement deletion.
+const SOLE_LIVE_COPY_DRAIN_GUARD: &str = "(desired_state = 'offline'
+  OR NOT EXISTS (
+    SELECT 1
+    FROM object_placements op
+    JOIN surface_objects so ON so.id = op.surface_object_id
+    WHERE op.placement_id = ?1
+      AND op.state = 'present'
+      AND so.lifecycle_state = 'active'
+      AND (
+        so.cache_id IS NOT NULL
+        OR EXISTS (
+          SELECT 1 FROM oci_blobs blob
+          WHERE blob.surface_object_id = so.id
+            AND blob.lifecycle_state = 'active'
+        )
+        OR EXISTS (
+          SELECT 1 FROM registry_publication_objects rpo
+          JOIN registry_publications pub
+            ON pub.publication_id = rpo.publication_id
+          WHERE rpo.surface_object_id = so.id
+            AND pub.state NOT IN ('failed', 'retired')
+        )
+        OR NOT EXISTS (
+          SELECT 1 FROM registry_publication_objects rpo
+          WHERE rpo.surface_object_id = so.id
+        )
+      )
+      AND NOT EXISTS (
+        SELECT 1
+        FROM object_placements other_op
+        JOIN surface_placements other_p
+          ON other_p.id = other_op.placement_id
+        WHERE other_op.surface_object_id = op.surface_object_id
+          AND other_op.placement_id <> ?1
+          AND other_op.state = 'present'
+          AND other_p.desired_state = 'active'
+      )
+  ))";
+
 impl Database {
     /// Atomically applies an index snapshot from an exact authoritative placement.
     ///
@@ -1245,6 +1291,7 @@ impl Database {
             "id = ?1 AND resource_version = ?2
                AND NOT EXISTS (SELECT 1 FROM surface_write_authorities a
                  WHERE a.desired_placement_id = ?1 OR a.observed_placement_id = ?1)
+               AND {SOLE_LIVE_COPY_DRAIN_GUARD}
                AND NOT EXISTS (SELECT 1 FROM cache_write_tickets ticket
                  WHERE ticket.placement_id = ?1 AND (ticket.active_cache_slot = 1 OR
                    (ticket.state = 'completed'
@@ -1378,6 +1425,7 @@ impl Database {
             "id = ?1 AND resource_version = ?2 AND registry_id IS NOT NULL
           AND NOT EXISTS (SELECT 1 FROM surface_write_authorities a
             WHERE a.desired_placement_id = ?1 OR a.observed_placement_id = ?1)
+          AND {SOLE_LIVE_COPY_DRAIN_GUARD}
           AND NOT EXISTS (SELECT 1 FROM registry_publication_placements progress
             WHERE progress.placement_id = ?1
               AND progress.state IN ('preparing', 'writing_pointers'))

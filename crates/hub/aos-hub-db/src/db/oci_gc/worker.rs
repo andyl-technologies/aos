@@ -1338,6 +1338,9 @@ impl Database {
         }
         let remaining_after_clean = remaining.saturating_sub(generation_rows.len());
         if remaining_after_clean > 0 && now >= OCI_GC_FAILED_RUN_LOCK_EXPIRY_SECONDS {
+            let _ = self
+                .fail_stalled_oci_gc_placement_actions(now, limit)
+                .await?;
             let expired_cutoff = now.saturating_sub(OCI_GC_FAILED_RUN_LOCK_EXPIRY_SECONDS);
             let failed_rows = self
                 .backend
@@ -1373,6 +1376,78 @@ impl Database {
             finalized_candidates,
             finalized_generations,
         })
+    }
+
+    /// Transitions stalled `pending` or lease-expired `claimed` placement actions
+    /// belonging to applying runs past the lock deadline into `failed`.
+    ///
+    /// This prevents a topology drift, revoked credential, or crashed worker from
+    /// leaving an applying run permanently wedged with non-terminal actions so
+    /// [`Database::finalize_failed_oci_gc_generation`] can release the registry
+    /// GC lock with explicit leak accounting.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for invalid bounds/time or selector database failure.
+    pub async fn fail_stalled_oci_gc_placement_actions(&self, now: i64, limit: u32) -> Result<u64> {
+        if now < 0 || limit == 0 || limit > 250 {
+            bail!("OCI GC stalled-action sweep selector is invalid");
+        }
+        if now < OCI_GC_FAILED_RUN_LOCK_EXPIRY_SECONDS {
+            return Ok(0);
+        }
+        let expired_cutoff = now.saturating_sub(OCI_GC_FAILED_RUN_LOCK_EXPIRY_SECONDS);
+        let stalled_rows = self
+            .backend
+            .query(
+                "SELECT action.id, action.resource_version
+                 FROM oci_gc_placement_actions action
+                 JOIN oci_gc_runs run ON run.id = action.run_id
+                 JOIN oci_gc_registry_locks registry_lock
+                   ON registry_lock.run_id = run.id
+                  AND registry_lock.registry_id = run.registry_id
+                 WHERE run.state = 'applying'
+                   AND registry_lock.acquired_at <= ?1
+                   AND (action.state = 'pending'
+                     OR (action.state = 'claimed' AND action.lease_expires_at <= ?2))
+                 ORDER BY registry_lock.acquired_at, action.id
+                 LIMIT ?3",
+                &vals![expired_cutoff, now, i64::from(limit)],
+            )
+            .await?;
+        let mut failed = 0_u64;
+        for row in stalled_rows {
+            let action_id: String = row.get(0)?;
+            let expected_version: i64 = row.get(1)?;
+            let updated = self
+                .backend
+                .checked_batch(&[Statement::new(
+                    "UPDATE oci_gc_placement_actions
+                     SET state = 'failed',
+                         worker_id = NULL,
+                         claim_token = NULL,
+                         lease_expires_at = NULL,
+                         last_error = 'placement action stalled past applying run deadline',
+                         resource_version = resource_version + 1
+                     WHERE id = ?1 AND resource_version = ?2
+                       AND (state = 'pending'
+                         OR (state = 'claimed' AND lease_expires_at <= ?3))
+                       AND EXISTS (SELECT 1 FROM oci_gc_runs run
+                         JOIN oci_gc_registry_locks registry_lock
+                           ON registry_lock.run_id = run.id
+                          AND registry_lock.registry_id = run.registry_id
+                         WHERE run.id = oci_gc_placement_actions.run_id
+                           AND run.state = 'applying'
+                           AND registry_lock.acquired_at <= ?4)",
+                    vals![action_id, expected_version, now, expired_cutoff],
+                )
+                .expecting(1)])
+                .await;
+            if updated.is_ok() {
+                failed = failed.saturating_add(1);
+            }
+        }
+        Ok(failed)
     }
 
     /// Deletes drained snapshot lease-attribution holds after collector convergence.

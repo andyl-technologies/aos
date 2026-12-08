@@ -335,15 +335,17 @@ impl PlacementScanController {
             "destination",
         )
         .await?;
-        let mut writer: Option<Box<dyn SurfaceWrite>> = None;
+        let cache_quota_target = self.binary_cache_replication_quota_org(surface).await?;
+        let catalogue_sizes = catalogue
+            .iter()
+            .filter_map(|object| object.size.map(|size| (object.object_key.clone(), size)))
+            .collect::<BTreeMap<_, _>>();
         let mut cursor = None;
         let mut prior_path: Option<String> = None;
         let mut budget = SurfaceListingBudget::default();
         let mut pages = 0_usize;
-        let mut copied_objects = 0_i64;
-        let mut copied_bytes = 0_u64;
-        let mut reused_objects = 0_i64;
         let mut first_page = Some(first_page);
+        let mut enumerated: Vec<(String, Option<SurfaceListedEvidence>)> = Vec::new();
         loop {
             pages = pages
                 .checked_add(1)
@@ -363,43 +365,79 @@ impl PlacementScanController {
                 }
                 budget.record(&path)?;
                 prior_path = Some(path.clone());
-                if matching_listing_evidence(
-                    source_evidence.get(&path),
-                    destination_evidence.get(&path),
-                )? {
-                    if policy.is_some() {
-                        anyhow::ensure!(
-                            writes
-                                .placement_copy_policy(
-                                    operation,
-                                    claim_token,
-                                    &source,
-                                    destination,
-                                    &path
-                                )
-                                .await?
-                                == policy,
-                            "installed placement copy policy changed before LIST reuse"
-                        );
-                    }
-                    reused_objects = reused_objects
-                        .checked_add(1)
-                        .context("placement copy reuse count overflow")?;
-                    continue;
+                let evidence = source_evidence.get(&path).cloned();
+                enumerated.push((path, evidence));
+            }
+            cursor = page.next_cursor;
+            if cursor.is_none() {
+                break;
+            }
+        }
+
+        // Always copy NAR payloads before .narinfo metadata so readers on the
+        // destination placement never observe a .narinfo pointing to an absent NAR.
+        enumerated.sort_by(|(left, _), (right, _)| {
+            replication_copy_priority(left)
+                .cmp(&replication_copy_priority(right))
+                .then_with(|| left.cmp(right))
+        });
+
+        let mut writer: Option<Box<dyn SurfaceWrite>> = None;
+        let mut copied_objects = 0_i64;
+        let mut copied_bytes = 0_u64;
+        let mut reused_objects = 0_i64;
+        for (path, source_item_evidence) in enumerated {
+            if matching_listing_evidence(
+                source_item_evidence.as_ref(),
+                destination_evidence.get(&path),
+            )? {
+                if policy.is_some() {
+                    anyhow::ensure!(
+                        writes
+                            .placement_copy_policy(
+                                operation,
+                                claim_token,
+                                &source,
+                                destination,
+                                &path
+                            )
+                            .await?
+                            == policy,
+                        "installed placement copy policy changed before LIST reuse"
+                    );
                 }
-                let size = match writes
+                reused_objects = reused_objects
+                    .checked_add(1)
+                    .context("placement copy reuse count overflow")?;
+                continue;
+            }
+            let declared_size = source_item_evidence
+                .as_ref()
+                .map(|evidence| evidence.size)
+                .or_else(|| catalogue_sizes.get(&path).copied())
+                .unwrap_or(0);
+            let ticket = self
+                .begin_replication_cache_ticket(
+                    cache_quota_target,
+                    destination,
+                    &path,
+                    declared_size,
+                )
+                .await?;
+            let copy_result: Result<u64> = async {
+                match writes
                     .copy_placement_object_with_policy(
                         operation,
                         claim_token,
                         &source,
                         destination,
                         &path,
-                        source_evidence.get(&path),
+                        source_item_evidence.as_ref(),
                         policy.as_ref(),
                     )
                     .await?
                 {
-                    Some(size) => size,
+                    Some(size) => Ok(size),
                     None => {
                         if writer.is_none() {
                             writer = Some(writes.placement_writer(destination).await?);
@@ -407,20 +445,20 @@ impl PlacementScanController {
                         let writer = writer
                             .as_deref()
                             .context("placement copy writer was not initialized")?;
-                        copy_surface_object(fetch.as_ref(), writer, &path).await?
+                        copy_surface_object(fetch.as_ref(), writer, &path).await
                     }
-                };
-                copied_objects = copied_objects
-                    .checked_add(1)
-                    .context("placement copy object count overflow")?;
-                copied_bytes = copied_bytes
-                    .checked_add(size)
-                    .context("placement copy byte count overflow")?;
+                }
             }
-            cursor = page.next_cursor;
-            if cursor.is_none() {
-                break;
-            }
+            .await;
+            let size = self
+                .finish_replication_cache_ticket(cache_quota_target, ticket, copy_result)
+                .await?;
+            copied_objects = copied_objects
+                .checked_add(1)
+                .context("placement copy object count overflow")?;
+            copied_bytes = copied_bytes
+                .checked_add(size)
+                .context("placement copy byte count overflow")?;
         }
         if let Some(path) = policy_path.as_deref() {
             anyhow::ensure!(
@@ -449,6 +487,95 @@ impl PlacementScanController {
             detail,
             policy_fence,
         })
+    }
+
+    async fn binary_cache_replication_quota_org(
+        &self,
+        surface: SurfaceTarget,
+    ) -> Result<Option<(i64, Option<i64>)>> {
+        let SurfaceTarget::BinaryCache(cache_id) = surface else {
+            return Ok(None);
+        };
+        let cache = self
+            .db
+            .binary_cache_by_id(cache_id)
+            .await?
+            .context("binary cache disappeared during placement replication")?;
+        Ok(Some((cache_id, cache.org_id)))
+    }
+
+    async fn begin_replication_cache_ticket(
+        &self,
+        cache_quota_target: Option<(i64, Option<i64>)>,
+        destination: &SurfacePlacementRecord,
+        object_key: &str,
+        declared_size: i64,
+    ) -> Result<Option<aos_hub_db::db::CacheWriteTicketRecord>> {
+        let Some((cache_id, org_id)) = cache_quota_target else {
+            return Ok(None);
+        };
+        let now = clock::now_unix_secs();
+        let ticket_id = format!("repl-{}", uuid::Uuid::new_v4().simple());
+        let quota_delta_bytes = if org_id.is_some() { declared_size } else { 0 };
+        self.db
+            .begin_cache_replication_write_ticket(
+                &ticket_id,
+                cache_id,
+                destination.id,
+                destination.resource_version,
+                object_key,
+                declared_size,
+                org_id,
+                quota_delta_bytes,
+                0,
+                now.saturating_add(CLAIM_LEASE_SECONDS),
+                now,
+            )
+            .await
+    }
+
+    async fn finish_replication_cache_ticket(
+        &self,
+        cache_quota_target: Option<(i64, Option<i64>)>,
+        ticket: Option<aos_hub_db::db::CacheWriteTicketRecord>,
+        copy_result: Result<u64>,
+    ) -> Result<u64> {
+        let now = clock::now_unix_secs();
+        match copy_result {
+            Ok(size) => {
+                let observed_size =
+                    i64::try_from(size).context("replicated cache object size overflowed")?;
+                if let Some(ticket) = ticket {
+                    self.db
+                        .complete_cache_replication_write_ticket(
+                            &ticket.ticket_id,
+                            ticket.resource_version,
+                            observed_size,
+                            now,
+                        )
+                        .await?;
+                } else if let Some((_, Some(org_id))) = cache_quota_target
+                    && observed_size > 0
+                {
+                    self.db.add_org_usage(org_id, observed_size, 0).await?;
+                }
+                Ok(size)
+            }
+            Err(error) => {
+                if let Some(ticket) = ticket {
+                    let _ = self
+                        .db
+                        .abort_cache_write_ticket(
+                            &ticket.ticket_id,
+                            ticket.resource_version,
+                            "failed",
+                            now,
+                        )
+                        .await;
+                }
+                Err(error)
+            }
+        }
     }
 
     async fn recheck_copy_policy(
@@ -739,6 +866,18 @@ impl PlacementScanController {
             )
             .await?;
         Ok(())
+    }
+}
+
+/// Orders replication copy keys so binary-cache NAR payloads (`nar/`) are always
+/// materialized before `.narinfo` metadata files that reference them.
+fn replication_copy_priority(path: &str) -> u8 {
+    if path.starts_with("nar/") {
+        0
+    } else if path.ends_with(".narinfo") {
+        2
+    } else {
+        1
     }
 }
 
@@ -2716,5 +2855,311 @@ mod tests {
                 "complete"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn binary_cache_replication_copies_nars_before_narinfos_with_write_tickets_and_quota() {
+        struct OrderedCopySurface {
+            placement: String,
+            objects: Arc<Mutex<HashMap<String, BTreeMap<String, Vec<u8>>>>>,
+            write_order: Arc<Mutex<Vec<String>>>,
+        }
+
+        #[async_trait::async_trait]
+        impl SurfaceFetch for OrderedCopySurface {
+            async fn fetch(&self, path: &str) -> Result<Option<Vec<u8>>> {
+                Ok(self
+                    .objects
+                    .lock()
+                    .unwrap()
+                    .get(&self.placement)
+                    .and_then(|map| map.get(path))
+                    .cloned())
+            }
+
+            async fn list_page(
+                &self,
+                _prefix: &str,
+                cursor: Option<&str>,
+                limit: usize,
+            ) -> Result<SurfaceListPage> {
+                let paths = self
+                    .objects
+                    .lock()
+                    .unwrap()
+                    .get(&self.placement)
+                    .map(|map| {
+                        map.keys()
+                            .filter(|key| cursor.is_none_or(|after| key.as_str() > after))
+                            .take(limit)
+                            .cloned()
+                            .collect::<Vec<_>>()
+                    })
+                    .unwrap_or_default();
+                Ok(SurfaceListPage {
+                    paths,
+                    evidence: BTreeMap::new(),
+                    next_cursor: None,
+                })
+            }
+
+            async fn inventory_evidence(
+                &self,
+                path: &str,
+            ) -> Result<Option<crate::fetch::SurfaceObjectEvidence>> {
+                Ok(self
+                    .objects
+                    .lock()
+                    .unwrap()
+                    .get(&self.placement)
+                    .and_then(|map| map.get(path))
+                    .map(|bytes| crate::fetch::SurfaceObjectEvidence {
+                        provider_version: None,
+                        sha256: Sha256::digest(bytes).into(),
+                        size: i64::try_from(bytes.len()).unwrap(),
+                        strong_etag: Some(format!("\"{}\"", hex::encode(Sha256::digest(bytes)))),
+                    }))
+            }
+
+            fn describe(&self) -> String {
+                format!("ordered test surface {}", self.placement)
+            }
+        }
+
+        #[async_trait::async_trait]
+        impl SurfaceWrite for OrderedCopySurface {
+            async fn write(&self, path: &str, bytes: &[u8]) -> Result<()> {
+                self.write_order.lock().unwrap().push(path.to_string());
+                self.objects
+                    .lock()
+                    .unwrap()
+                    .entry(self.placement.clone())
+                    .or_default()
+                    .insert(path.to_string(), bytes.to_vec());
+                Ok(())
+            }
+
+            async fn delete(&self, path: &str) -> Result<()> {
+                if let Some(map) = self.objects.lock().unwrap().get_mut(&self.placement) {
+                    map.remove(path);
+                }
+                Ok(())
+            }
+        }
+
+        #[derive(Clone, Default)]
+        struct OrderedCopyProvider {
+            objects: Arc<Mutex<HashMap<String, BTreeMap<String, Vec<u8>>>>>,
+            write_order: Arc<Mutex<Vec<String>>>,
+        }
+
+        #[async_trait::async_trait]
+        impl SurfaceProvider for OrderedCopyProvider {
+            async fn placement_fetcher(
+                &self,
+                placement: &SurfacePlacementRecord,
+            ) -> Result<Box<dyn SurfaceFetch>> {
+                Ok(Box::new(OrderedCopySurface {
+                    placement: placement.name.clone(),
+                    objects: Arc::clone(&self.objects),
+                    write_order: Arc::clone(&self.write_order),
+                }))
+            }
+        }
+
+        #[async_trait::async_trait]
+        impl SurfaceWriteProvider for OrderedCopyProvider {
+            async fn placement_writer(
+                &self,
+                placement: &SurfacePlacementRecord,
+            ) -> Result<Box<dyn SurfaceWrite>> {
+                Ok(Box::new(OrderedCopySurface {
+                    placement: placement.name.clone(),
+                    objects: Arc::clone(&self.objects),
+                    write_order: Arc::clone(&self.write_order),
+                }))
+            }
+
+            async fn placement_writer_at_revision(
+                &self,
+                placement: &SurfacePlacementRecord,
+                _revision: &aos_hub_db::db::BindingWriteRevisionRecord,
+            ) -> Result<Box<dyn SurfaceWrite>> {
+                self.placement_writer(placement).await
+            }
+
+            async fn placement_deleter(
+                &self,
+                placement: &SurfacePlacementRecord,
+                _expected_binding_resource_version: i64,
+                _delete_credential_generation: i64,
+            ) -> Result<Box<dyn SurfaceWrite>> {
+                self.placement_writer(placement).await
+            }
+        }
+
+        let (db, source, _scan_op) = cache_scan_fixture().await;
+        let cache_id = source.cache_id.unwrap();
+        let cache = db.binary_cache_by_id(cache_id).await.unwrap().unwrap();
+        let org_id = cache.org_id.unwrap();
+        // Configure validated write credentials on the binding so real
+        // destination cache_write_tickets are created around replicated writes.
+        let cred = db
+            .set_binding_credential_revision(
+                source.binding_id,
+                "write",
+                "secret://cache-repl/write/v1",
+                0,
+                &"1".repeat(64),
+                "test",
+            )
+            .await
+            .unwrap();
+        let cred = db
+            .validate_binding_credential_revision(
+                source.binding_id,
+                "write",
+                cred.generation,
+                "valid",
+                None,
+                cred.head_resource_version,
+            )
+            .await
+            .unwrap();
+        let rev = db
+            .create_binding_write_revision(&aos_hub_db::db::NewBindingWriteRevision {
+                binding_id: source.binding_id,
+                write_credential_generation: cred.generation,
+                writes_supported: true,
+                conditional_writes_supported: true,
+                revision_fingerprint: "write-fp".into(),
+                capability_fingerprint: "cap-fp".into(),
+            })
+            .await
+            .unwrap();
+        db.observe_binding_write_revision(source.binding_id, rev.revision, "valid", None, None)
+            .await
+            .unwrap();
+        let write_state = db
+            .binding_write_state(source.binding_id)
+            .await
+            .unwrap()
+            .unwrap();
+        db.set_current_binding_write_revision(
+            source.binding_id,
+            rev.revision,
+            write_state.resource_version,
+        )
+        .await
+        .unwrap();
+
+        let destination = db
+            .create_surface_placement(&NewSurfacePlacementSpec {
+                surface: SurfaceTarget::BinaryCache(cache_id),
+                name: "replica".into(),
+                binding_id: source.binding_id,
+                prefix: "caches/placement-cache-replica".into(),
+                kind: "complete".into(),
+                desired_state: "active".into(),
+                hash_range: None,
+                desired_read_enabled: true,
+                read_order: 1,
+                requires_conditional_writes: false,
+            })
+            .await
+            .unwrap();
+
+        let narinfo_key = "000000000000000000000000000000aa.narinfo";
+        let nar_key = "nar/000000000000000000000000000000aa.nar.zst";
+        let narinfo_bytes =
+            b"StorePath: /nix/store/000000000000000000000000000000aa-pkg\n".to_vec();
+        let nar_bytes = b"compressed-nar-payload-bytes".to_vec();
+        let expected_bytes = i64::try_from(narinfo_bytes.len() + nar_bytes.len()).unwrap();
+
+        for (key, bytes) in [(narinfo_key, &narinfo_bytes), (nar_key, &nar_bytes)] {
+            db.create_surface_object(&SetSurfaceObject {
+                surface: SurfaceTarget::BinaryCache(cache_id),
+                object_key: key.into(),
+                content_hash: Some(hex::encode(Sha256::digest(bytes))),
+                size: Some(i64::try_from(bytes.len()).unwrap()),
+                object_kind: "immutable".into(),
+                mutable_publication_id: None,
+            })
+            .await
+            .unwrap();
+        }
+
+        let operation = db
+            .create_topology_operation(&NewTopologyOperation {
+                operation_id: "replicate-cache-ordered".into(),
+                operation_kind: "replicate_placement".into(),
+                control_permission: Permission::StorageManage,
+                targets: vec![
+                    NewTopologyOperationTarget {
+                        role: "source".into(),
+                        target: NewTopologyOperationTargetRef::Placement(source.id),
+                        generation_key: source.resource_version,
+                        configuration_digest: String::new(),
+                    },
+                    NewTopologyOperationTarget {
+                        role: "primary".into(),
+                        target: NewTopologyOperationTargetRef::Placement(destination.id),
+                        generation_key: destination.resource_version,
+                        configuration_digest: String::new(),
+                    },
+                ],
+                detail_json: serde_json::json!({"phase":"pending"}).to_string(),
+                progress_total: None,
+            })
+            .await
+            .unwrap();
+
+        let provider = OrderedCopyProvider::default();
+        {
+            let mut objects = provider.objects.lock().unwrap();
+            let src = objects.entry(source.name.clone()).or_default();
+            src.insert(narinfo_key.into(), narinfo_bytes.clone());
+            src.insert(nar_key.into(), nar_bytes.clone());
+        }
+        let usage_before = db.org_usage(org_id).await.unwrap();
+        let controller = PlacementScanController::new(Arc::clone(&db), Arc::new(provider.clone()))
+            .with_writes(Arc::new(provider.clone()));
+        assert_eq!(controller.run_due(2).await.unwrap(), 2);
+
+        let op = db
+            .topology_operation(&operation.operation_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(op.state, "succeeded", "{:?}", op.error);
+
+        // CACHE-31: nar/ payload MUST be copied before .narinfo metadata.
+        let order = provider.write_order.lock().unwrap().clone();
+        assert_eq!(order, vec![nar_key.to_string(), narinfo_key.to_string()]);
+
+        // CACHE-32: destination cache_write_tickets were acquired and completed.
+        let tickets: i64 = db
+            .fixture_backend()
+            .query_opt(
+                "SELECT COUNT(*) FROM cache_write_tickets
+                 WHERE cache_id = ?1 AND placement_id = ?2 AND state = 'completed'",
+                &[
+                    aos_hub_db::value::Value::Int(cache_id),
+                    aos_hub_db::value::Value::Int(destination.id),
+                ],
+            )
+            .await
+            .unwrap()
+            .unwrap()
+            .get(0)
+            .unwrap();
+        assert_eq!(tickets, 2);
+
+        // CACHE-33: replicated bytes are accounted in org_usage.
+        let usage_after = db.org_usage(org_id).await.unwrap();
+        assert_eq!(
+            usage_after.used_bytes,
+            usage_before.used_bytes + expected_bytes
+        );
     }
 }

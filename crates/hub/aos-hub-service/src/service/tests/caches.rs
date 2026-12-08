@@ -922,3 +922,260 @@ async fn commit_registry_publication_replay_promotes_stranded_ready_head_and_rel
         Some(pub1)
     );
 }
+
+#[tokio::test]
+async fn abort_registry_publication_multipart_handles_partial_backends_and_possibly_completed() {
+    let payload = b"verified-immutable-payload".to_vec();
+    let payload_hash = hex::encode(Sha256::digest(&payload));
+    let payload_size = i64::try_from(payload.len()).unwrap();
+
+    let (service, db, _lease, auth) = injected_service(
+        vec![
+            // Upload 2 (PossiblyCompleted + absent object -> abort succeeds)
+            FetchBehavior::Missing,
+            // Upload 3 (PossiblyCompleted + exact immutable match -> abort succeeds)
+            FetchBehavior::Evidence {
+                bytes: payload.clone(),
+                strong_etag: "\"etag-match\"".into(),
+            },
+            // Upload 4 (PossiblyCompleted + mismatched object -> abort fails closed)
+            FetchBehavior::Evidence {
+                bytes: b"unexpected-corrupt-bytes".to_vec(),
+                strong_etag: "\"etag-bad\"".into(),
+            },
+        ],
+        vec![
+            // Upload 1: partial backend (1 of 2 created) -> abort succeeds
+            WriteBehavior::Success,
+            // Upload 2: PossiblyCompleted -> readback Missing -> abort succeeds
+            WriteBehavior::AbortPossiblyCompleted,
+            // Upload 3: PossiblyCompleted -> readback matching immutable -> abort succeeds
+            WriteBehavior::AbortPossiblyCompleted,
+            // Upload 4: PossiblyCompleted -> readback mismatch -> abort fails closed
+            WriteBehavior::AbortPossiblyCompleted,
+        ],
+    )
+    .await;
+
+    let org_id = db.create_org("mp-abort", "MP Abort").await.unwrap();
+    let registry_id = db
+        .create_managed_registry(org_id, "", "main", "private", &[], false)
+        .await
+        .unwrap();
+    let org = db.org_by_id(org_id).await.unwrap().unwrap();
+    let binding_id = db
+        .create_topology_binding(
+            Some(org_id),
+            "binding-mp-abort",
+            &org.stable_id,
+            "registry",
+            "r2",
+            None,
+            Some("mp-abort"),
+            Some("registry"),
+            Some("https"),
+            Some("dns"),
+            Some(b"storage.example.invalid"),
+            Some(443),
+            Some("auto"),
+            Some("private"),
+        )
+        .await
+        .unwrap();
+    let p1 = db
+        .create_surface_placement(&NewSurfacePlacementSpec {
+            surface: SurfaceTarget::Registry(registry_id),
+            name: "primary".into(),
+            binding_id,
+            prefix: "p1".into(),
+            kind: "complete".into(),
+            desired_state: "active".into(),
+            hash_range: None,
+            desired_read_enabled: true,
+            read_order: 0,
+            requires_conditional_writes: false,
+        })
+        .await
+        .unwrap();
+    let p2 = db
+        .create_surface_placement(&NewSurfacePlacementSpec {
+            surface: SurfaceTarget::Registry(registry_id),
+            name: "secondary".into(),
+            binding_id,
+            prefix: "p2".into(),
+            kind: "complete".into(),
+            desired_state: "active".into(),
+            hash_range: None,
+            desired_read_enabled: true,
+            read_order: 1,
+            requires_conditional_writes: false,
+        })
+        .await
+        .unwrap();
+
+    let pub_id = "mpabortpublication0000000000000001";
+    db.create_registry_publication(&NewRegistryPublication {
+        publication_id: pub_id.into(),
+        registry_id,
+        generation: "mp-abort-gen".into(),
+        manifest_digest: "a".repeat(64),
+        refs_digest: "b".repeat(64),
+        default_commit: Some("c".repeat(64)),
+        parent_publication_id: None,
+    })
+    .await
+    .unwrap();
+    for p in [&p1, &p2] {
+        db.set_registry_publication_placement(&SetRegistryPublicationPlacement {
+            publication_id: pub_id.into(),
+            placement_id: p.id,
+            required: true,
+            state: "preparing".into(),
+            observed_at: 1,
+        })
+        .await
+        .unwrap();
+    }
+    db.admit_registry_publication_manifest_objects(
+        registry_id,
+        pub_id,
+        &[aos_hub_db::db::RegistryPublicationManifestObject {
+            object_key: "objects/mp-abort".into(),
+            expected_hash: payload_hash.clone(),
+            expected_size: payload_size,
+            object_kind: "immutable".into(),
+        }],
+    )
+    .await
+    .unwrap();
+    let obj = db
+        .surface_object_named(SurfaceTarget::Registry(registry_id), "objects/mp-abort")
+        .await
+        .unwrap()
+        .unwrap();
+
+    let seed_upload = |upload_id: &str, attach_backend: bool| {
+        let db = Arc::clone(&db);
+        let upload_id = upload_id.to_string();
+        let pub_id = pub_id.to_string();
+        let p1_id = p1.id;
+        let p1_ver = p1.resource_version;
+        let obj_id = obj.id;
+        async move {
+            let now = aos_hub_model::clock::now_unix_secs();
+            db.fixture_backend()
+                .execute(
+                    "INSERT INTO registry_publication_multipart_uploads
+                           (upload_id, publication_id, registry_id, surface_object_id,
+                            state, active_object_slot, expires_at, created_at)
+                         VALUES (?1, ?2, ?3, ?4, 'active', 1, ?5, ?6)",
+                    &[
+                        aos_hub_db::value::Value::Text(upload_id.clone()),
+                        aos_hub_db::value::Value::Text(pub_id),
+                        aos_hub_db::value::Value::Int(registry_id),
+                        aos_hub_db::value::Value::Int(obj_id),
+                        aos_hub_db::value::Value::Int(now + 300),
+                        aos_hub_db::value::Value::Int(now),
+                    ],
+                )
+                .await
+                .unwrap();
+            if attach_backend {
+                db.fixture_backend()
+                    .execute(
+                        "INSERT INTO registry_publication_multipart_backends
+                               (upload_id, placement_id, placement_resource_version,
+                                backend_upload_id, state)
+                             VALUES (?1, ?2, ?3, 'backend-1', 'ready')",
+                        &[
+                            aos_hub_db::value::Value::Text(upload_id.clone()),
+                            aos_hub_db::value::Value::Int(p1_id),
+                            aos_hub_db::value::Value::Int(p1_ver),
+                        ],
+                    )
+                    .await
+                    .unwrap();
+            }
+            db.registry_publication_multipart_upload(&upload_id)
+                .await
+                .unwrap()
+                .unwrap()
+        }
+    };
+
+    // CACHE-39a: 0 backends created (creation crashed before attaching any backend).
+    let zero_backend = seed_upload("mp-abort-zero", false).await;
+    service
+        .abort_registry_publication_multipart_record(Some(&auth), zero_backend)
+        .await
+        .unwrap();
+    assert_eq!(
+        db.registry_publication_multipart_upload("mp-abort-zero")
+            .await
+            .unwrap()
+            .unwrap()
+            .state,
+        "aborted"
+    );
+
+    // CACHE-39b: Partial backend creation (1 of 2 required placements created).
+    let partial = seed_upload("mp-abort-partial", true).await;
+    service
+        .abort_registry_publication_multipart_record(Some(&auth), partial)
+        .await
+        .unwrap();
+    assert_eq!(
+        db.registry_publication_multipart_upload("mp-abort-partial")
+            .await
+            .unwrap()
+            .unwrap()
+            .state,
+        "aborted"
+    );
+
+    // CACHE-40a: PossiblyCompleted + absent object on read-back -> settles aborted.
+    let absent = seed_upload("mp-abort-absent", true).await;
+    service
+        .abort_registry_publication_multipart_record(Some(&auth), absent)
+        .await
+        .unwrap();
+    assert_eq!(
+        db.registry_publication_multipart_upload("mp-abort-absent")
+            .await
+            .unwrap()
+            .unwrap()
+            .state,
+        "aborted"
+    );
+
+    // CACHE-40b: PossiblyCompleted + verified matching immutable bytes -> settles aborted.
+    let verified = seed_upload("mp-abort-verified", true).await;
+    service
+        .abort_registry_publication_multipart_record(Some(&auth), verified)
+        .await
+        .unwrap();
+    assert_eq!(
+        db.registry_publication_multipart_upload("mp-abort-verified")
+            .await
+            .unwrap()
+            .unwrap()
+            .state,
+        "aborted"
+    );
+
+    // CACHE-40c: PossiblyCompleted + mismatched bytes on read-back -> fails closed.
+    let mismatch = seed_upload("mp-abort-mismatch", true).await;
+    let err = service
+        .abort_registry_publication_multipart_record(Some(&auth), mismatch)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, RpcError::FailedPrecondition(_)));
+    assert_eq!(
+        db.registry_publication_multipart_upload("mp-abort-mismatch")
+            .await
+            .unwrap()
+            .unwrap()
+            .state,
+        "active"
+    );
+}

@@ -1677,7 +1677,24 @@ impl Database {
                       AND parent.digest = edge.manifest_digest
                      WHERE edge.registry_id = oci_blobs.registry_id
                        AND edge.target_digest = oci_blobs.digest
-                       AND parent.lifecycle_state = 'active')",
+                       AND parent.lifecycle_state = 'active')
+                   AND NOT EXISTS (SELECT 1 FROM oci_leases lease
+                     WHERE lease.registry_id = oci_blobs.registry_id
+                       AND lease.digest = oci_blobs.digest
+                       AND lease.expires_at > ?3)
+                   AND NOT EXISTS (SELECT 1 FROM oci_upload_sessions upload
+                     WHERE upload.registry_id = oci_blobs.registry_id
+                       AND upload.state IN ('active', 'completing')
+                       AND (upload.expected_digest = oci_blobs.digest
+                         OR upload.final_digest = oci_blobs.digest))
+                   AND NOT EXISTS (SELECT 1 FROM oci_publication_sessions publication
+                     LEFT JOIN oci_publication_objects pub_obj
+                       ON pub_obj.publication_id = publication.id
+                      AND pub_obj.digest = oci_blobs.digest
+                     WHERE publication.registry_id = oci_blobs.registry_id
+                       AND publication.state IN ('preparing', 'committing')
+                       AND (publication.root_digest = oci_blobs.digest
+                         OR pub_obj.digest IS NOT NULL))",
                 vals![repository_id, digest_text, now],
             )
             .unchecked(),

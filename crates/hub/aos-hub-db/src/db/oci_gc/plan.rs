@@ -91,8 +91,14 @@ impl Database {
         let mut roots = self
             .collect_oci_gc_hard_roots(input.registry_id, &policy, input.now, input.retire_registry)
             .await?;
-        self.reconcile_oci_unreferenced_since(input.registry_id, input.now, &roots, &mut blockers)
-            .await?;
+        self.reconcile_oci_unreferenced_since(
+            input.registry_id,
+            captured_epoch,
+            input.now,
+            &roots,
+            &mut blockers,
+        )
+        .await?;
         let grace_roots = self
             .collect_oci_gc_grace_roots(
                 input.registry_id,
@@ -336,14 +342,38 @@ impl Database {
                 &vals![input.generation_id],
             )
             .await?;
+        let applied_epoch = plan
+            .captured_mutation_epoch
+            .checked_add(1)
+            .context("OCI mutation epoch overflowed")?;
         let mut statements = Vec::with_capacity(candidate_rows.len() * 5 + 8);
+        // Lock and advance oci_registry_state FIRST so apply serializes against
+        // concurrent purge-fence acquisition and OCI writers before acquiring
+        // oci_gc_registry_locks.
+        statements.push(
+            Statement::new(
+                "UPDATE oci_registry_state
+                 SET mutation_epoch = mutation_epoch + 1, updated_at = ?2
+                 WHERE registry_id = ?1 AND mutation_epoch = ?3
+                   AND NOT EXISTS (SELECT 1 FROM oci_registry_purge_fences purge_fence
+                     WHERE purge_fence.registry_id = ?1
+                       AND purge_fence.state = 'collecting')
+                   AND NOT EXISTS (SELECT 1 FROM oci_gc_registry_locks registry_lock
+                     WHERE registry_lock.registry_id = ?1)",
+                vals![plan.registry_id, input.now, plan.captured_mutation_epoch],
+            )
+            .expecting(1),
+        );
         statements.push(
             Statement::new(
                 "INSERT INTO oci_gc_registry_locks(registry_id, run_id, acquired_at)
                  SELECT registry_id, id, ?2 FROM oci_gc_runs
                  WHERE id = ?1 AND state = 'planned'
                    AND NOT EXISTS (SELECT 1 FROM oci_gc_registry_locks registry_lock
-                    WHERE registry_lock.registry_id = oci_gc_runs.registry_id)",
+                    WHERE registry_lock.registry_id = oci_gc_runs.registry_id)
+                   AND NOT EXISTS (SELECT 1 FROM oci_registry_purge_fences purge_fence
+                    WHERE purge_fence.registry_id = oci_gc_runs.registry_id
+                      AND purge_fence.state = 'collecting')",
                 vals![input.generation_id, input.now],
             )
             .expecting(1),
@@ -363,14 +393,6 @@ impl Database {
                 vals![input.generation_id],
             )
             .unchecked(),
-        );
-        statements.push(
-            Statement::new(
-                "UPDATE oci_registry_state SET updated_at = updated_at
-                 WHERE registry_id = ?1 AND mutation_epoch = ?2",
-                vals![plan.registry_id, plan.captured_mutation_epoch],
-            )
-            .expecting(1),
         );
         statements.push(policy_guard_statement(
             plan.registry_id,
@@ -445,7 +467,7 @@ impl Database {
                         plan.registry_id,
                         digest,
                         input.now,
-                        plan.captured_mutation_epoch,
+                        applied_epoch,
                         input.generation_id
                     ],
                 )
@@ -506,7 +528,7 @@ impl Database {
                 .expecting(1),
             ]);
         }
-        statements.extend([
+        statements.push(
             Statement::new(
                 "UPDATE oci_gc_runs SET state = 'applying', apply_idempotency_key = ?2,
                     applied_mutation_epoch = captured_mutation_epoch + 1,
@@ -522,14 +544,7 @@ impl Database {
                 ],
             )
             .expecting(1),
-            Statement::new(
-                "UPDATE oci_registry_state
-                 SET mutation_epoch = mutation_epoch + 1, updated_at = ?2
-                 WHERE registry_id = ?1 AND mutation_epoch = ?3",
-                vals![plan.registry_id, input.now, plan.captured_mutation_epoch],
-            )
-            .expecting(1),
-        ]);
+        );
         self.backend.checked_batch(&statements).await?;
         self.oci_gc_generation(plan.registry_id, &input.generation_id)
             .await?
@@ -1569,9 +1584,10 @@ impl Database {
     /// Stamps the first authoritative unreferenced observation in bounded
     /// batches. NULL remains fail-closed: current hard roots and rows not yet
     /// visited by reconciliation are protected from candidacy.
-    async fn reconcile_oci_unreferenced_since(
+    pub(super) async fn reconcile_oci_unreferenced_since(
         &self,
         registry_id: i64,
+        captured_epoch: i64,
         now: i64,
         roots: &BTreeSet<FrozenRoot>,
         blockers: &mut Vec<PlanBlocker>,
@@ -1621,8 +1637,10 @@ impl Database {
                 .execute(
                     "UPDATE oci_blobs SET unreferenced_since = ?3, updated_at = ?3
                      WHERE registry_id = ?1 AND digest = ?2
-                       AND lifecycle_state = 'active' AND unreferenced_since IS NULL",
-                    &vals![registry_id, digest, now],
+                       AND lifecycle_state = 'active' AND unreferenced_since IS NULL
+                       AND EXISTS (SELECT 1 FROM oci_registry_state
+                         WHERE registry_id = ?1 AND mutation_epoch = ?4)",
+                    &vals![registry_id, digest, now, captured_epoch],
                 )
                 .await?;
         }

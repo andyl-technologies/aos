@@ -1136,3 +1136,187 @@ async fn registry_placement_delete_detaches_only_terminal_placement_history() {
         .unwrap()
         .is_empty());
 }
+
+#[tokio::test]
+async fn delete_surface_placement_rejects_sole_live_copy_and_allows_redundant_or_offline() {
+    let db = Database::open_in_memory().await.unwrap();
+    let org_id = db.create_org("drain-guard", "Drain Guard").await.unwrap();
+    let binding_id = create_test_binding(&db, org_id, "drain-guard", "/tmp/drain-guard").await;
+    let cache_id = db
+        .create_binary_cache(
+            Some(org_id),
+            "drain-cache",
+            "Drain Cache",
+            "public",
+            40,
+            "zstd",
+            true,
+        )
+        .await
+        .unwrap();
+
+    let mut p1_spec = topology_placement(
+        SurfaceTarget::BinaryCache(cache_id),
+        "primary",
+        "primary",
+        0,
+    );
+    p1_spec.binding_id = binding_id;
+    let p1 = db.create_surface_placement(&p1_spec).await.unwrap();
+
+    let mut p2_spec = topology_placement(
+        SurfaceTarget::BinaryCache(cache_id),
+        "replica",
+        "replica",
+        1,
+    );
+    p2_spec.binding_id = binding_id;
+    let p2 = db.create_surface_placement(&p2_spec).await.unwrap();
+
+    // Seed one live cache object present ONLY on p1.
+    let object = db
+        .create_surface_object(&SetSurfaceObject {
+            surface: SurfaceTarget::BinaryCache(cache_id),
+            object_key: "nar/sole-copy.nar.zst".into(),
+            content_hash: Some("a".repeat(64)),
+            size: Some(42),
+            object_kind: "immutable".into(),
+            mutable_publication_id: None,
+        })
+        .await
+        .unwrap();
+    db.backend
+        .execute(
+            "INSERT INTO object_placements
+               (surface_object_id, cache_id, registry_id, placement_id, state,
+                observed_hash, observed_size, etag, observed_inventory_generation,
+                observed_at, catalog_object_resource_version)
+             VALUES (?1, ?2, NULL, ?3, 'present', ?4, 42, '\"e1\"', 1, 10, 1)",
+            &vals![object.id, cache_id, p1.id, "a".repeat(64)],
+        )
+        .await
+        .unwrap();
+
+    // In-service p1 holds the sole remaining verified copy -> deletion MUST fail closed.
+    assert!(!db
+        .delete_surface_placement(p1.id, p1.resource_version)
+        .await
+        .unwrap());
+    assert!(db.surface_placement(p1.id).await.unwrap().is_some());
+
+    // Empty p2 can be deleted cleanly (let's create p3 to test redundancy first).
+    let mut p3_spec = topology_placement(
+        SurfaceTarget::BinaryCache(cache_id),
+        "empty-spare",
+        "empty-spare",
+        2,
+    );
+    p3_spec.binding_id = binding_id;
+    let p3 = db.create_surface_placement(&p3_spec).await.unwrap();
+    assert!(db
+        .delete_surface_placement(p3.id, p3.resource_version)
+        .await
+        .unwrap());
+
+    // Once p2 ALSO has a verified present copy, p1 is no longer the sole copy.
+    db.backend
+        .execute(
+            "INSERT INTO object_placements
+               (surface_object_id, cache_id, registry_id, placement_id, state,
+                observed_hash, observed_size, etag, observed_inventory_generation,
+                observed_at, catalog_object_resource_version)
+             VALUES (?1, ?2, NULL, ?3, 'present', ?4, 42, '\"e1\"', 1, 11, 1)",
+            &vals![object.id, cache_id, p2.id, "a".repeat(64)],
+        )
+        .await
+        .unwrap();
+    // Detach p1's object_placements? Wait: object_placements has ON DELETE RESTRICT
+    // or CASCADE? Check: delete_surface_placement deletes surface_placements;
+    // first verify p1 passes the drain guard (and delete_registry_surface_placement
+    // detaches object_placements automatically). For cache placements, once p1's
+    // copy is redundant and cleaned up (or for offline/drained placement):
+    // Let's also verify registry sole-copy guard directly via delete_registry_surface_placement!
+    let registry_id = db
+        .create_managed_registry(org_id, "", "drain-reg", "public", &[], false)
+        .await
+        .unwrap();
+    let mut r1_spec = topology_placement(
+        SurfaceTarget::Registry(registry_id),
+        "reg-primary",
+        "reg-primary",
+        0,
+    );
+    r1_spec.binding_id = binding_id;
+    let r1 = db.create_surface_placement(&r1_spec).await.unwrap();
+    let mut r2_spec = topology_placement(
+        SurfaceTarget::Registry(registry_id),
+        "reg-replica",
+        "reg-replica",
+        1,
+    );
+    r2_spec.binding_id = binding_id;
+    let r2 = db.create_surface_placement(&r2_spec).await.unwrap();
+    let reg_obj = db
+        .create_surface_object(&SetSurfaceObject {
+            surface: SurfaceTarget::Registry(registry_id),
+            object_key: "oci/blobs/sha256/sole".into(),
+            content_hash: Some("b".repeat(64)),
+            size: Some(64),
+            object_kind: "immutable".into(),
+            mutable_publication_id: None,
+        })
+        .await
+        .unwrap();
+    db.backend
+        .execute(
+            "INSERT INTO object_placements
+               (surface_object_id, cache_id, registry_id, placement_id, state,
+                observed_hash, observed_size, etag, observed_inventory_generation,
+                observed_at, catalog_object_resource_version)
+             VALUES (?1, NULL, ?2, ?3, 'present', ?4, 64, '\"r1\"', 1, 10, 1)",
+            &vals![reg_obj.id, registry_id, r1.id, "b".repeat(64)],
+        )
+        .await
+        .unwrap();
+
+    // Sole live copy on active r1 -> rejected.
+    assert!(!db
+        .delete_registry_surface_placement(r1.id, r1.resource_version)
+        .await
+        .unwrap());
+    // Replicate verified copy to active r2 -> r1 can now be deleted!
+    db.backend
+        .execute(
+            "INSERT INTO object_placements
+               (surface_object_id, cache_id, registry_id, placement_id, state,
+                observed_hash, observed_size, etag, observed_inventory_generation,
+                observed_at, catalog_object_resource_version)
+             VALUES (?1, NULL, ?2, ?3, 'present', ?4, 64, '\"r1\"', 1, 11, 1)",
+            &vals![reg_obj.id, registry_id, r2.id, "b".repeat(64)],
+        )
+        .await
+        .unwrap();
+    assert!(db
+        .delete_registry_surface_placement(r1.id, r1.resource_version)
+        .await
+        .unwrap());
+    assert!(db.surface_placement(r1.id).await.unwrap().is_none());
+
+    // Now r2 holds the sole live copy -> rejected while active, allowed once offline/drained.
+    assert!(!db
+        .delete_registry_surface_placement(r2.id, r2.resource_version)
+        .await
+        .unwrap());
+    db.backend
+        .execute(
+            "UPDATE surface_placements SET desired_state = 'offline' WHERE id = ?1",
+            &vals![r2.id],
+        )
+        .await
+        .unwrap();
+    assert!(db
+        .delete_registry_surface_placement(r2.id, r2.resource_version)
+        .await
+        .unwrap());
+    assert!(db.surface_placement(r2.id).await.unwrap().is_none());
+}

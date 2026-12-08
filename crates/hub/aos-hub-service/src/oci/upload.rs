@@ -1720,89 +1720,82 @@ impl RpcService {
                 match pending {
                     Ok(Some(evidence)) => (evidence, None),
                     Ok(None) => {
-                        let probe = self
-                            .probe_materialized_blob(
-                                claimed.registry_id,
+                        // Fail closed without overwriting if an existing uncatalogued
+                        // object at the canonical key is corrupt, but never adopt
+                        // existing canonical bytes: a fresh Claimed upload always
+                        // materializes under its own claim (OCI-11).
+                        if self
+                            .verify_canonical_blob_not_corrupt(
                                 &placement,
                                 digest,
                                 claimed.uploaded_size,
                             )
-                            .await;
-                        match probe {
-                            Ok(Some(evidence)) => (evidence, None),
-                            Ok(None) => {
-                                let staging = if chunks.is_empty() {
-                                    None
-                                } else {
-                                    match exact_upload_placement(
-                                        &self.db,
-                                        claimed.registry_id,
-                                        claimed.staging_placement_id,
-                                        claimed.staging_binding_id,
-                                        claimed.staging_binding_write_revision,
-                                    )
-                                    .await
-                                    {
-                                        Ok(placement) => Some(placement),
-                                        Err(_) => {
-                                            return unavailable_response(
-                                                "frozen upload staging reader is unavailable",
-                                                false,
-                                            );
-                                        }
-                                    }
-                                };
-                                if staging.as_ref().is_some_and(|(placement, _)| {
-                                    claimed.staging_placement_resource_version
-                                        != Some(placement.resource_version)
-                                }) {
+                            .await
+                            .is_err()
+                        {
+                            return unavailable_response(
+                                "existing canonical blob bytes failed verification",
+                                false,
+                            );
+                        }
+                        let staging = if chunks.is_empty() {
+                            None
+                        } else {
+                            match exact_upload_placement(
+                                &self.db,
+                                claimed.registry_id,
+                                claimed.staging_placement_id,
+                                claimed.staging_binding_id,
+                                claimed.staging_binding_write_revision,
+                            )
+                            .await
+                            {
+                                Ok(placement) => Some(placement),
+                                Err(_) => {
                                     return unavailable_response(
-                                        "frozen upload staging placement changed",
+                                        "frozen upload staging reader is unavailable",
                                         false,
                                     );
                                 }
-                                let (materialized, latest_version) =
-                                    run_with_completion_lease_heartbeat(
-                                        &self.db,
-                                        &claimed,
-                                        digest,
-                                        !is_external_oci,
-                                        std::time::Duration::from_secs(
-                                            COMPLETION_LEASE_HEARTBEAT_SECONDS as u64,
-                                        ),
-                                        COMPLETION_LEASE_SECONDS,
-                                        self.materialize_blob(
-                                            claimed.registry_id,
-                                            &placement,
-                                            &revision,
-                                            staging.as_ref().map(|(placement, _)| placement),
-                                            digest,
-                                            claimed.uploaded_size,
-                                            &chunks,
-                                            None,
-                                            Some((
-                                                &claimed,
-                                                authenticated.as_ref(),
-                                                registry,
-                                                repository,
-                                            )),
-                                        ),
-                                    )
-                                    .await;
-                                claimed_resource_version = latest_version;
-                                match materialized {
-                                    Ok(materialized) => materialized,
-                                    Err(()) => {
-                                        return unavailable_response(
-                                            "uploaded blob could not be materialized",
-                                            false,
-                                        );
-                                    }
-                                }
                             }
+                        };
+                        if staging.as_ref().is_some_and(|(placement, _)| {
+                            claimed.staging_placement_resource_version
+                                != Some(placement.resource_version)
+                        }) {
+                            return unavailable_response(
+                                "frozen upload staging placement changed",
+                                false,
+                            );
+                        }
+                        let (materialized, latest_version) = run_with_completion_lease_heartbeat(
+                            &self.db,
+                            &claimed,
+                            digest,
+                            !is_external_oci,
+                            std::time::Duration::from_secs(
+                                COMPLETION_LEASE_HEARTBEAT_SECONDS as u64,
+                            ),
+                            COMPLETION_LEASE_SECONDS,
+                            self.materialize_blob(
+                                claimed.registry_id,
+                                &placement,
+                                &revision,
+                                staging.as_ref().map(|(placement, _)| placement),
+                                digest,
+                                claimed.uploaded_size,
+                                &chunks,
+                                None,
+                                Some((&claimed, authenticated.as_ref(), registry, repository)),
+                            ),
+                        )
+                        .await;
+                        claimed_resource_version = latest_version;
+                        match materialized {
+                            Ok(materialized) => materialized,
                             Err(()) => {
                                 return unavailable_response(
-                                    "canonical blob bytes failed verification",
+                                    "uploaded blob could not be materialized",
                                     false,
                                 );
                             }
@@ -2244,6 +2237,74 @@ impl RpcService {
             .await
             .map_err(|_| ())?;
         Ok(Some(evidence))
+    }
+
+    /// Verifies that any uncatalogued bytes already at a digest-addressed
+    /// canonical key are not corrupt before materializing a fresh claim.
+    ///
+    /// Unlike `probe_materialized_blob`, this helper performs no database
+    /// writes and never adopts existing canonical bytes as proof of upload.
+    pub(super) async fn verify_canonical_blob_not_corrupt(
+        &self,
+        placement: &aos_hub_db::db::SurfacePlacementRecord,
+        digest: Sha256Digest,
+        byte_size: u64,
+    ) -> Result<(), ()> {
+        let path = oci_blob_object_key(digest);
+        let fetcher = self
+            .surface
+            .placement_fetcher(placement)
+            .await
+            .map_err(|_| ())?;
+        if self.hybrid_delivery {
+            let binding = self
+                .db
+                .binding(placement.binding_id)
+                .await
+                .map_err(|_| ())?
+                .ok_or(())?;
+            if !binding.is_instance_default && matches!(binding.kind.as_str(), "s3" | "r2") {
+                return Ok(());
+            }
+            let evidence = fetcher
+                .inventory_evidence_bounded(&path, byte_size.max(1))
+                .await
+                .map_err(|_| ())?;
+            let Some(evidence) = evidence else {
+                return Ok(());
+            };
+            if evidence.size != i64::try_from(byte_size).map_err(|_| ())?
+                || evidence.sha256 != *digest.as_bytes()
+            {
+                return Err(());
+            }
+            return Ok(());
+        }
+        match fetcher.size(&path).await.map_err(|_| ())? {
+            None => return Ok(()),
+            Some(observed) if observed != byte_size => return Err(()),
+            Some(_) => {}
+        }
+        let Some(read) = fetcher.fetch_stream(&path, None).await.map_err(|_| ())? else {
+            return Ok(());
+        };
+        if read.total != byte_size || read.range.is_some() {
+            return Err(());
+        }
+        let mut state = aos_hub_db::db::OciSha256State::initial();
+        let mut observed = 0_u64;
+        let mut stream = read.body.into_data_stream();
+        while let Some(chunk) = stream.try_next().await.map_err(|_| ())? {
+            observed = observed.checked_add(chunk.len() as u64).ok_or(())?;
+            if observed > byte_size {
+                return Err(());
+            }
+            state.update(&chunk).map_err(|_| ())?;
+        }
+        if observed != byte_size || state.final_digest().map_err(|_| ())? != digest {
+            return Err(());
+        }
+        Ok(())
     }
 }
 

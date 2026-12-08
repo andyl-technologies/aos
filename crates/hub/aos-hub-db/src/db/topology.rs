@@ -3417,6 +3417,17 @@ impl Database {
                 occurred_at: now,
             })
             .expecting(1),
+            // Enabling an OCI route invalidates in-review retiring OCI GC
+            // plans that froze a disabled exposure state.
+            Statement::new(
+                "UPDATE oci_registry_state
+                 SET mutation_epoch = mutation_epoch + 1, updated_at = ?2
+                 WHERE ?3 = 1
+                   AND registry_id = (SELECT r.registry_id FROM routes r
+                     WHERE r.id = ?1 AND r.enabled = 1 AND r.registry_id IS NOT NULL)",
+                vals![id, now, i64::from(spec.serves_oci && spec.enabled)],
+            )
+            .unchecked(),
         ]);
         self.backend.checked_batch(&statements).await?;
         self.route(id).await?.context("created route disappeared")
@@ -4032,6 +4043,17 @@ impl Database {
                 occurred_at: now,
             })
             .expecting(1),
+            // Enabling an OCI route invalidates in-review retiring OCI GC
+            // plans that froze a disabled exposure state.
+            Statement::new(
+                "UPDATE oci_registry_state
+                 SET mutation_epoch = mutation_epoch + 1, updated_at = ?2
+                 WHERE ?3 = 1
+                   AND registry_id = (SELECT r.registry_id FROM routes r
+                     WHERE r.id = ?1 AND r.enabled = 1 AND r.registry_id IS NOT NULL)",
+                vals![id, now, i64::from(spec.serves_oci && spec.enabled)],
+            )
+            .unchecked(),
         ]);
         self.backend.checked_batch(&statements).await?;
         self.route(id).await?.context("updated route disappeared")

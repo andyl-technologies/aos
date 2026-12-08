@@ -636,63 +636,58 @@ impl RpcService {
                 (evidence, None)
             }
             OciBlobClaimOutcome::Claimed => {
-                match self
-                    .probe_materialized_blob(
-                        claimed.registry_id,
+                // Never delete or overwrite a prior corrupt shared CAS object,
+                // and never adopt uncatalogued canonical bytes as proof: a fresh
+                // Claimed manifest always materializes under its own claim (OCI-11).
+                if self
+                    .verify_canonical_blob_not_corrupt(
                         &materialization,
                         digest,
                         claimed.uploaded_size,
                     )
                     .await
+                    .is_err()
                 {
-                    Ok(Some(evidence)) => (evidence, None),
-                    Ok(None) => {
-                        let (staging, _) = exact_upload_placement(
-                            &self.db,
-                            claimed.registry_id,
-                            claimed.staging_placement_id,
-                            claimed.staging_binding_id,
-                            claimed.staging_binding_write_revision,
-                        )
-                        .await
-                        .map_err(|_| {
-                            unavailable_response("frozen manifest staging is unavailable", false)
-                        })?;
-                        let (materialized, latest_version) = run_with_completion_lease_heartbeat(
-                            &self.db,
-                            &claimed,
-                            digest,
-                            !is_external_oci,
-                            Duration::from_secs(COMPLETION_LEASE_HEARTBEAT_SECONDS as u64),
-                            COMPLETION_LEASE_SECONDS,
-                            self.materialize_blob(
-                                claimed.registry_id,
-                                &materialization,
-                                &materialization_revision,
-                                Some(&staging),
-                                digest,
-                                claimed.uploaded_size,
-                                chunks,
-                                managed_effect,
-                                Some((&claimed, authenticated, registry, repository)),
-                            ),
-                        )
-                        .await;
-                        claimed_resource_version = latest_version;
-                        materialized.map_err(|_| {
-                            unavailable_response("manifest bytes could not be materialized", false)
-                        })?
-                    }
-                    Err(()) => {
-                        // Never delete a digest-addressed path on failed
-                        // readback: it may be a shared CAS object written by a
-                        // prior publication whose catalog evidence was lost.
-                        return Err(unavailable_response(
-                            "existing manifest bytes failed verification",
-                            false,
-                        ));
-                    }
+                    return Err(unavailable_response(
+                        "existing manifest bytes failed verification",
+                        false,
+                    ));
                 }
+                let (staging, _) = exact_upload_placement(
+                    &self.db,
+                    claimed.registry_id,
+                    claimed.staging_placement_id,
+                    claimed.staging_binding_id,
+                    claimed.staging_binding_write_revision,
+                )
+                .await
+                .map_err(|_| {
+                    unavailable_response("frozen manifest staging is unavailable", false)
+                })?;
+                let (materialized, latest_version) = run_with_completion_lease_heartbeat(
+                    &self.db,
+                    &claimed,
+                    digest,
+                    !is_external_oci,
+                    Duration::from_secs(COMPLETION_LEASE_HEARTBEAT_SECONDS as u64),
+                    COMPLETION_LEASE_SECONDS,
+                    self.materialize_blob(
+                        claimed.registry_id,
+                        &materialization,
+                        &materialization_revision,
+                        Some(&staging),
+                        digest,
+                        claimed.uploaded_size,
+                        chunks,
+                        managed_effect,
+                        Some((&claimed, authenticated, registry, repository)),
+                    ),
+                )
+                .await;
+                claimed_resource_version = latest_version;
+                materialized.map_err(|_| {
+                    unavailable_response("manifest bytes could not be materialized", false)
+                })?
             }
             OciBlobClaimOutcome::InProgress => {
                 return Err(unavailable_response(
