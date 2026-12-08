@@ -3459,8 +3459,8 @@ mod production_vm_coverage {
             .ancestors()
             .find(|candidate| candidate.join("crates/Cargo.toml").is_file())
             .expect("native operation coverage requires the AOS source workspace");
-        let source = fs::read_to_string(repository.join("tests/vm/hub-native-operations.nix"))
-            .expect("native Hub operation test must be readable")
+        let source = fs::read_to_string(repository.join("tests/vm/_hub-native-operations.sh"))
+            .expect("native Hub operation test script must be readable")
             .lines()
             .filter(|line| !line.trim_start().starts_with('#'))
             .collect::<Vec<_>>()
