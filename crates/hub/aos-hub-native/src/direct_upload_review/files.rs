@@ -17,38 +17,25 @@ const OBSERVATION_LIMIT: u64 = 64 * 1024 * 1024;
 const INSTALLED_FILE_LIMIT: u64 = 16 * 1024 * 1024 * 1024;
 
 fn open_regular(path: &Path) -> Result<File> {
-    let mut options = std::fs::OpenOptions::new();
-    options.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        options.custom_flags(
-            (rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK).bits() as i32,
-        );
-    }
-    let file = options
-        .open(path)
-        .map_err(|_| anyhow::anyhow!("review input cannot be opened"))?;
-    ensure!(
-        file.metadata()
-            .map_err(|_| anyhow::anyhow!("review input metadata unavailable"))?
-            .is_file(),
-        "review input must be a regular file"
-    );
-    Ok(file)
+    aos_fs::open_regular(path, aos_fs::OpenRegularOptions::nofollow()).map_err(|error| match error {
+        aos_fs::FsError::NotRegularFile => anyhow::anyhow!("review input must be a regular file"),
+        _ => anyhow::anyhow!("review input cannot be opened"),
+    })
 }
 
 pub(super) fn read_bytes(path: &Path, limit: u64) -> Result<Vec<u8>> {
-    let mut bytes = Vec::new();
-    open_regular(path)?
-        .take(limit + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|_| anyhow::anyhow!("review input cannot be read"))?;
-    ensure!(
-        u64::try_from(bytes.len())? <= limit,
-        "review input exceeds its bound"
-    );
-    Ok(bytes)
+    let max_bytes = usize::try_from(limit).unwrap_or(usize::MAX);
+    aos_fs::read_regular(path, aos_fs::RegularReadOptions::nofollow(max_bytes)).map_err(|error| {
+        match error {
+            aos_fs::FsError::NotRegularFile => {
+                anyhow::anyhow!("review input must be a regular file")
+            }
+            aos_fs::FsError::ExceedsLimit { .. } => {
+                anyhow::anyhow!("review input exceeds its bound")
+            }
+            _ => anyhow::anyhow!("review input cannot be read"),
+        }
+    })
 }
 
 pub(super) fn digest(bytes: &[u8]) -> String {

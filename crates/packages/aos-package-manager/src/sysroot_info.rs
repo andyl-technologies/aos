@@ -5,7 +5,6 @@
 //! controller or boot-configuration adoption stack in `aos-image-rollout`.
 
 use std::collections::HashSet;
-use std::io::Read as _;
 use std::path::Path;
 
 use anyhow::{Context, Result, bail, ensure};
@@ -160,25 +159,19 @@ pub fn read_immutable_metadata(root: &Path, toplevel: &Path, name: &str) -> Resu
         directory = openat(&directory, *component, directory_flags, Mode::empty())
             .context("image metadata has a symlink or non-directory parent")?;
     }
-    let descriptor = openat(
+    let max_bytes = usize::try_from(MAX_IMAGE_METADATA_BYTES).unwrap_or(usize::MAX);
+    let bytes = aos_fs::read_regular_at(
         &directory,
-        *filename,
-        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK,
-        Mode::empty(),
+        filename,
+        aos_fs::RegularReadOptions::nofollow(max_bytes),
     )
-    .context("opening immutable image metadata")?;
-    let file = std::fs::File::from(descriptor);
-    ensure!(
-        file.metadata()?.is_file(),
-        "image metadata is not a regular file"
-    );
-    let mut bytes = Vec::new();
-    file.take(MAX_IMAGE_METADATA_BYTES + 1)
-        .read_to_end(&mut bytes)?;
-    ensure!(
-        bytes.len() as u64 <= MAX_IMAGE_METADATA_BYTES,
-        "image metadata exceeds its byte limit"
-    );
+    .map_err(|error| match error {
+        aos_fs::FsError::NotRegularFile => anyhow::anyhow!("image metadata is not a regular file"),
+        aos_fs::FsError::ExceedsLimit { .. } => {
+            anyhow::anyhow!("image metadata exceeds its byte limit")
+        }
+        other => anyhow::Error::new(other).context("opening immutable image metadata"),
+    })?;
     Ok(std::str::from_utf8(&bytes)
         .context("image metadata is not UTF-8")?
         .trim()

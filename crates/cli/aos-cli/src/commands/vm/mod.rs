@@ -135,13 +135,12 @@ pub(super) fn resolve_named_state_dir(explicit: Option<&Path>, name: &str) -> Re
 
 #[cfg(unix)]
 pub(super) fn set_private_directory_permissions(path: &Path) -> Result<()> {
-    let metadata = fs::symlink_metadata(path)
-        .with_context(|| format!("inspecting VM state directory {}", path.display()))?;
-    if !metadata.file_type().is_dir() {
-        bail!("VM state path {} is not a directory", path.display());
-    }
-    fs::set_permissions(path, fs::Permissions::from_mode(0o700))
-        .with_context(|| format!("securing VM state directory {}", path.display()))
+    aos_fs::open_private_dir(
+        path,
+        aos_fs::CustodyPolicy::system_or_user_private().enforce_leaf_mode(true),
+    )
+    .with_context(|| format!("securing VM state directory {}", path.display()))?;
+    Ok(())
 }
 
 #[cfg(not(unix))]

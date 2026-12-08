@@ -52,27 +52,22 @@ pub(crate) fn copy_and_hash_exact(
 /// Opens `path` as a regular file without following symlinks and reads its
 /// entire contents bounded by `maximum_bytes`, failing if the file changes size.
 pub(crate) fn read_bounded_regular_nofollow(path: &Path, maximum_bytes: u64) -> Result<Vec<u8>> {
-    let mut source = aos_fs::open_regular_nofollow(path, false)
-        .with_context(|| format!("opening {} without following links", path.display()))?;
-    let metadata = source
-        .metadata()
-        .with_context(|| format!("reading metadata for {}", path.display()))?;
-    if !metadata.is_file() || metadata.len() > maximum_bytes {
-        bail!(
-            "{} is absent or exceeds its publication limit",
-            path.display()
-        );
-    }
     let limit = usize::try_from(maximum_bytes).context("publication size limit overflow")?;
-    let bytes = aos_fs::read_bounded(&mut source, limit)
-        .with_context(|| format!("reading {}", path.display()))?;
-    if bytes.len() as u64 != metadata.len() {
-        bail!(
+    aos_fs::read_regular(
+        path,
+        aos_fs::RegularReadOptions::nofollow(limit).require_unchanged(),
+    )
+    .map_err(|error| match error {
+        aos_fs::FsError::NotRegularFile | aos_fs::FsError::ExceedsLimit { .. } => {
+            anyhow::anyhow!("{} is absent or exceeds its publication limit", path.display())
+        }
+        aos_fs::FsError::ChangedDuringRead { .. } => anyhow::anyhow!(
             "{} changed or exceeds its publication limit",
             path.display()
-        );
-    }
-    Ok(bytes)
+        ),
+        other => anyhow::Error::new(other)
+            .context(format!("reading {} without following links", path.display())),
+    })
 }
 
 /// Reads an already-opened pinned file handle from offset 0, ensuring it stays

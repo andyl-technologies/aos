@@ -23,9 +23,7 @@
 //! A seeded, already installed generation instead records its original artifact
 //! name in `source_path`. Only staged sources are read from the image profile.
 
-use std::fs::{self, OpenOptions};
-use std::io::Read as _;
-use std::os::unix::fs::OpenOptionsExt as _;
+use std::fs;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context as _, Result, ensure};
@@ -247,21 +245,16 @@ fn osrel_value<'a>(osrel: &'a str, key: &str) -> Result<&'a str> {
 }
 
 fn read_regular_bounded(path: &Path, limit: u64) -> Result<Vec<u8>> {
-    ensure!(
-        fs::symlink_metadata(path)?.is_file(),
-        "recovery source is not regular"
-    );
-    let file = OpenOptions::new()
-        .read(true)
-        .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
-        .open(path)?;
-    let mut bytes = Vec::new();
-    file.take(limit + 1).read_to_end(&mut bytes)?;
-    ensure!(
-        bytes.len() as u64 <= limit,
-        "recovery source exceeds its byte bound"
-    );
-    Ok(bytes)
+    let max_bytes = usize::try_from(limit).unwrap_or(usize::MAX);
+    aos_fs::read_regular(path, aos_fs::RegularReadOptions::nofollow(max_bytes)).map_err(|error| {
+        match error {
+            aos_fs::FsError::NotRegularFile => anyhow::anyhow!("recovery source is not regular"),
+            aos_fs::FsError::ExceedsLimit { .. } => {
+                anyhow::anyhow!("recovery source exceeds its byte bound")
+            }
+            other => anyhow::Error::new(other),
+        }
+    })
 }
 
 #[cfg(test)]

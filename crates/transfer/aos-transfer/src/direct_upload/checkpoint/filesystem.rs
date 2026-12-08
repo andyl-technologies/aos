@@ -173,75 +173,14 @@ impl PrivateFile {
 /// Refuses relative/dotdot paths, symlinks, foreign/writable custody, nonprivate
 /// existing final directories or directory creation/durability failure.
 pub fn ensure_private_checkpoint_directory(path: &Path) -> Result<(), DirectClientError> {
-    if !path.is_absolute()
-        || path.as_os_str().len() > 4096
-        || path
-            .components()
-            .any(|component| matches!(component, Component::ParentDir | Component::CurDir))
-    {
+    if path.as_os_str().len() > 4096 {
         return Err(DirectClientError::Checkpoint);
     }
-    let uid = rustix::process::geteuid().as_raw();
-    if uid == 65534 {
+    let fd = aos_fs::open_private_dir(path, aos_fs::CustodyPolicy::user_private().create_missing(true))
+        .map_err(|_| DirectClientError::Checkpoint)?;
+    let stat = rustix::fs::fstat(&fd).map_err(|_| DirectClientError::Checkpoint)?;
+    if stat.st_mode & 0o7777 != 0o700 {
         return Err(DirectClientError::Checkpoint);
     }
-    let mut current = File::from(
-        rustix::fs::open(
-            "/",
-            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-            Mode::empty(),
-        )
-        .map_err(|_| DirectClientError::Checkpoint)?,
-    );
-    let mut components = path
-        .components()
-        .filter_map(|component| {
-            if let Component::Normal(value) = component {
-                Some(value)
-            } else {
-                None
-            }
-        })
-        .peekable();
-    while let Some(component) = components.next() {
-        let metadata = current
-            .metadata()
-            .map_err(|_| DirectClientError::Checkpoint)?;
-        let sticky_root = metadata.uid() == 0 && metadata.mode() & 0o1000 != 0;
-        if ![uid, 0].contains(&metadata.uid()) || (metadata.mode() & 0o022 != 0 && !sticky_root) {
-            return Err(DirectClientError::Checkpoint);
-        }
-        let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-        let descriptor = match rustix::fs::openat(&current, component, flags, Mode::empty()) {
-            Ok(descriptor) => descriptor,
-            Err(rustix::io::Errno::NOENT) => {
-                match rustix::fs::mkdirat(&current, component, Mode::RUSR | Mode::WUSR | Mode::XUSR)
-                {
-                    Ok(()) | Err(rustix::io::Errno::EXIST) => {}
-                    Err(_) => return Err(DirectClientError::Checkpoint),
-                }
-                let descriptor = rustix::fs::openat(&current, component, flags, Mode::empty())
-                    .map_err(|_| DirectClientError::Checkpoint)?;
-                current
-                    .sync_all()
-                    .map_err(|_| DirectClientError::Checkpoint)?;
-                descriptor
-            }
-            Err(_) => return Err(DirectClientError::Checkpoint),
-        };
-        current = File::from(descriptor);
-        if components.peek().is_none() {
-            let metadata = current
-                .metadata()
-                .map_err(|_| DirectClientError::Checkpoint)?;
-            if metadata.uid() != uid || metadata.mode() & 0o7777 != 0o700 {
-                return Err(DirectClientError::Checkpoint);
-            }
-            current
-                .sync_all()
-                .map_err(|_| DirectClientError::Checkpoint)?;
-            return Ok(());
-        }
-    }
-    Err(DirectClientError::Checkpoint)
+    rustix::fs::fsync(&fd).map_err(|_| DirectClientError::Checkpoint)
 }

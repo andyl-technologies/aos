@@ -3,9 +3,7 @@
 //! Enforces private directory permissions (`0700`), private file modes (`0600`),
 //! symlink refusal, strict document size bounds, and canonical JSON serialization.
 
-use std::fs::{self, File};
-use std::io::Read as _;
-use std::os::unix::fs::PermissionsExt as _;
+use std::fs;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context as _, Result, bail};
@@ -72,30 +70,27 @@ fn absolute_environment_path(name: &str) -> Result<Option<PathBuf>> {
 }
 
 pub(super) fn secure_directory(path: &Path) -> Result<()> {
-    if let Ok(metadata) = fs::symlink_metadata(path) {
-        if !metadata.is_dir() || metadata.file_type().is_symlink() {
-            bail!(
-                "maintenance state path is not a real directory: {}",
-                path.display()
-            );
-        }
-    } else {
-        fs::create_dir_all(path)
-            .with_context(|| format!("creating maintenance state directory {}", path.display()))?;
-    }
-    fs::set_permissions(path, fs::Permissions::from_mode(0o700))
-        .with_context(|| format!("protecting maintenance state directory {}", path.display()))?;
+    aos_fs::open_private_dir(
+        path,
+        aos_fs::CustodyPolicy::system_or_user_private()
+            .create_missing(true)
+            .enforce_leaf_mode(true),
+    )
+    .with_context(|| format!("securing maintenance state directory {}", path.display()))?;
     Ok(())
 }
 
 pub(super) fn read_bounded_regular_file(path: &Path, maximum: u64, label: &str) -> Result<Vec<u8>> {
-    let metadata = path
-        .symlink_metadata()
-        .with_context(|| format!("inspecting {label} {}", path.display()))?;
-    if !metadata.is_file() || metadata.file_type().is_symlink() || metadata.len() > maximum {
-        bail!("{label} is unsafe or oversized");
-    }
-    fs::read(path).with_context(|| format!("reading {label}"))
+    let max_bytes = usize::try_from(maximum).unwrap_or(usize::MAX);
+    aos_fs::read_regular(path, aos_fs::RegularReadOptions::nofollow(max_bytes)).map_err(|error| {
+        match error {
+            aos_fs::FsError::NotRegularFile | aos_fs::FsError::ExceedsLimit { .. } => {
+                anyhow::anyhow!("{label} is unsafe or oversized")
+            }
+            other => anyhow::Error::new(other)
+                .context(format!("reading {label} {}", path.display())),
+        }
+    })
 }
 
 pub(super) fn atomic_write<T>(directory: &Path, name: &str, value: &T) -> Result<()>
@@ -162,33 +157,33 @@ pub(super) fn read_optional<T>(path: &Path, label: &str) -> Result<Option<T>>
 where
     T: DeserializeOwned,
 {
-    match path.symlink_metadata() {
-        Ok(metadata) => {
-            if !metadata.is_file() || metadata.file_type().is_symlink() {
-                bail!("{label} path is not a regular file");
-            }
-            Ok(Some(read_required(path, label)?))
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(error).with_context(|| format!("inspecting {label}")),
-    }
+    let max_bytes = usize::try_from(MAX_STATE_DOCUMENT_BYTES).unwrap_or(usize::MAX);
+    let Some(bytes) =
+        aos_fs::read_regular_optional(path, aos_fs::RegularReadOptions::nofollow(max_bytes))
+            .map_err(|error| match error {
+                aos_fs::FsError::NotRegularFile => {
+                    anyhow::anyhow!("{label} path is not a regular file")
+                }
+                aos_fs::FsError::ExceedsLimit { .. } => {
+                    anyhow::anyhow!("{label} exceeds size limit")
+                }
+                other => anyhow::Error::new(other).context(format!("reading {label}")),
+            })?
+    else {
+        return Ok(None);
+    };
+    json::from_slice(&bytes, label).map(Some)
 }
 
 pub(super) fn read_required<T>(path: &Path, label: &str) -> Result<T>
 where
     T: DeserializeOwned,
 {
-    let file = File::open(path).with_context(|| format!("opening {label}"))?;
-    let length = file.metadata()?.len();
-    if length > MAX_STATE_DOCUMENT_BYTES {
-        bail!("{label} exceeds size limit");
-    }
-    let capacity = usize::try_from(length).context("state document length does not fit memory")?;
-    let mut bytes = Vec::with_capacity(capacity);
-    file.take(MAX_STATE_DOCUMENT_BYTES + 1)
-        .read_to_end(&mut bytes)?;
-    if bytes.len() as u64 > MAX_STATE_DOCUMENT_BYTES {
-        bail!("{label} exceeds size limit");
-    }
+    let max_bytes = usize::try_from(MAX_STATE_DOCUMENT_BYTES).unwrap_or(usize::MAX);
+    let bytes = aos_fs::read_regular(path, aos_fs::RegularReadOptions::nofollow(max_bytes))
+        .map_err(|error| match error {
+            aos_fs::FsError::ExceedsLimit { .. } => anyhow::anyhow!("{label} exceeds size limit"),
+            other => anyhow::Error::new(other).context(format!("reading {label}")),
+        })?;
     json::from_slice(&bytes, label)
 }

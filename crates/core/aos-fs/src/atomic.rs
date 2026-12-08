@@ -4,7 +4,6 @@ use std::ffi::{OsStr, OsString};
 use std::fs::File;
 use std::io::{self, Read, Write as _};
 use std::os::fd::AsFd;
-use std::os::unix::fs::MetadataExt as _;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -14,6 +13,8 @@ use rustix::fs::{
 };
 use rustix::process::{Gid, Uid};
 use thiserror::Error;
+
+use crate::read::{OpenRegularOptions, open_regular_at};
 
 static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 const MAX_TEMP_ATTEMPTS: usize = 1024;
@@ -57,6 +58,32 @@ pub enum FsError {
         max_bytes: usize,
     },
 
+    /// File metadata or directory entry changed while reading.
+    #[error("file changed during read: {path}")]
+    ChangedDuringRead {
+        /// Display path or entry name of the mutated file.
+        path: String,
+    },
+
+    /// File or directory failed ownership, mode, or path-custody verification.
+    #[error("unsafe custody for {path}: {reason}")]
+    UnsafeCustody {
+        /// Display path or descriptor label that failed custody validation.
+        path: String,
+        /// Human-readable explanation of the violated custody invariant.
+        reason: String,
+    },
+
+    /// Regular file contents were not valid UTF-8.
+    #[error("file is not valid UTF-8: {path}: {source}")]
+    InvalidUtf8 {
+        /// Display path of the file whose contents failed UTF-8 decoding.
+        path: String,
+        /// Underlying UTF-8 decoding error.
+        #[source]
+        source: std::string::FromUtf8Error,
+    },
+
     /// Underlying operating-system I/O error.
     #[error("{operation}: {source}")]
     Io {
@@ -66,6 +93,20 @@ pub enum FsError {
         #[source]
         source: io::Error,
     },
+}
+
+impl FsError {
+    /// Returns `true` when this error wraps an OS `NotFound` (`ENOENT`) error.
+    #[must_use]
+    pub fn is_not_found(&self) -> bool {
+        matches!(self, Self::Io { source, .. } if source.kind() == io::ErrorKind::NotFound)
+    }
+
+    /// Returns `true` when this error indicates the input exceeded a byte limit.
+    #[must_use]
+    pub const fn is_exceeds_limit(&self) -> bool {
+        matches!(self, Self::ExceedsLimit { .. })
+    }
 }
 
 /// Controls whether an atomic write flushes file and parent-directory metadata.
@@ -353,8 +394,10 @@ pub fn open_regular_nofollow(path: &Path, require_single_link: bool) -> Result<F
 /// Opens `name` inside `dir` without following symlinks and verifies it is a
 /// regular file.
 ///
-/// When `require_single_link` is `true`, also rejects files whose hard-link
-/// count differs from 1.
+/// Opens with `O_NONBLOCK` so named pipes (FIFOs) fail closed immediately as
+/// [`FsError::NotRegularFile`] instead of blocking waiting for a writer. When
+/// `require_single_link` is `true`, also rejects files whose hard-link count
+/// differs from 1.
 ///
 /// # Errors
 ///
@@ -365,27 +408,12 @@ pub fn open_regular_nofollow_at(
     name: &OsStr,
     require_single_link: bool,
 ) -> Result<File, FsError> {
-    let fd = openat(
-        dir,
-        name,
-        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-        Mode::empty(),
-    )
-    .map_err(|error| io_err("opening regular file without following symlinks", error))?;
-    let file = File::from(fd);
-    let metadata = file.metadata().map_err(|source| FsError::Io {
-        operation: "statting opened file",
-        source,
-    })?;
-    if !metadata.is_file() {
-        return Err(FsError::NotRegularFile);
-    }
-    if require_single_link && metadata.nlink() != 1 {
-        return Err(FsError::MultipleHardLinks {
-            links: metadata.nlink(),
-        });
-    }
-    Ok(file)
+    let options = if require_single_link {
+        OpenRegularOptions::nofollow().require_single_link()
+    } else {
+        OpenRegularOptions::nofollow()
+    };
+    open_regular_at(dir, name, options)
 }
 
 fn create_unique_temp(dir: &impl AsFd, target_name: &OsStr) -> Result<(OsString, File), FsError> {
@@ -413,7 +441,7 @@ fn create_unique_temp(dir: &impl AsFd, target_name: &OsStr) -> Result<(OsString,
     Err(FsError::TempNameExhausted)
 }
 
-fn io_err(operation: &'static str, error: rustix::io::Errno) -> FsError {
+pub(crate) fn io_err(operation: &'static str, error: rustix::io::Errno) -> FsError {
     FsError::Io {
         operation,
         source: io::Error::from(error),
@@ -425,7 +453,7 @@ fn io_err(operation: &'static str, error: rustix::io::Errno) -> FsError {
 mod tests {
     use std::fs;
     use std::io::Cursor;
-    use std::os::unix::fs::symlink;
+    use std::os::unix::fs::{MetadataExt as _, symlink};
 
     use tempfile::TempDir;
 
@@ -520,5 +548,23 @@ mod tests {
             Err(FsError::MultipleHardLinks { links: 2 })
         ));
         assert!(open_regular_nofollow_at(&dir_fd, OsStr::new("real.txt"), false).is_ok());
+    }
+
+    #[test]
+    fn open_regular_nofollow_at_rejects_fifo_without_blocking() {
+        let dir = TempDir::new().unwrap();
+        let fifo = dir.path().join("pipe");
+        rustix::fs::mknodat(
+            rustix::fs::CWD,
+            &fifo,
+            rustix::fs::FileType::Fifo,
+            Mode::RUSR | Mode::WUSR,
+            0,
+        )
+        .unwrap();
+
+        let dir_fd = File::open(dir.path()).unwrap();
+        let err = open_regular_nofollow_at(&dir_fd, OsStr::new("pipe"), false).unwrap_err();
+        assert!(matches!(err, FsError::NotRegularFile));
     }
 }

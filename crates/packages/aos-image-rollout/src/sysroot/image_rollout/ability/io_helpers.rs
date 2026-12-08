@@ -59,21 +59,21 @@ pub(super) fn numeric_suffix(name: &str, prefix: &str) -> bool {
 }
 
 pub(super) fn read_regular_bounded(path: &Path, limit: u64) -> Result<Vec<u8>> {
-    let mut file = aos_fs::open_regular_nofollow(path, false)
-        .context("opening rollout lease file without following symlinks")?;
-    let expected_len = file.metadata()?.len();
-    ensure!(
-        expected_len <= limit,
-        "rollout lease file is not a bounded regular file"
-    );
     let max_bytes = usize::try_from(limit).unwrap_or(usize::MAX);
-    let bytes = aos_fs::read_bounded(&mut file, max_bytes)
-        .context("reading bounded rollout lease file")?;
-    ensure!(
-        bytes.len() as u64 == expected_len,
-        "rollout lease file changed while reading"
-    );
-    Ok(bytes)
+    aos_fs::read_regular(
+        path,
+        aos_fs::RegularReadOptions::nofollow(max_bytes).require_unchanged(),
+    )
+    .map_err(|error| match error {
+        aos_fs::FsError::NotRegularFile | aos_fs::FsError::ExceedsLimit { .. } => {
+            anyhow::anyhow!("rollout lease file is not a bounded regular file")
+        }
+        aos_fs::FsError::ChangedDuringRead { .. } => {
+            anyhow::anyhow!("rollout lease file changed while reading")
+        }
+        other => anyhow::Error::new(other)
+            .context("reading bounded rollout lease file without following symlinks"),
+    })
 }
 
 pub(super) fn unique_image<'a>(
@@ -102,17 +102,13 @@ pub(super) fn image_matches(generation: &ImageGeneration, identity: &RolloutImag
 }
 
 pub(super) fn ensure_private_directory(path: &Path) -> Result<()> {
-    fs::create_dir_all(path)?;
-    let metadata = fs::symlink_metadata(path)?;
-    ensure!(
-        metadata.is_dir() && !metadata.file_type().is_symlink(),
-        "rollout state path is not a directory"
-    );
-    fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
-    ensure!(
-        fs::symlink_metadata(path)?.permissions().mode() & 0o777 == 0o700,
-        "rollout state directory is not root-private"
-    );
+    aos_fs::open_private_dir(
+        path,
+        aos_fs::CustodyPolicy::system_or_user_private()
+            .create_missing(true)
+            .enforce_leaf_mode(true),
+    )
+    .context("ensuring private rollout state directory")?;
     Ok(())
 }
 

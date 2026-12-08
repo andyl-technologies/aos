@@ -57,29 +57,15 @@ impl Directory {
     /// opening any component fails, or any traversed directory violates custody
     /// checks.
     pub fn open(path: &Path, private: bool) -> Result<Self> {
-        let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-        let mut fd = fs::openat(
-            fs::CWD,
-            if path.is_absolute() {
-                Path::new("/")
-            } else {
-                Path::new(".")
-            },
-            flags,
-            Mode::empty(),
-        )?;
-        inspect_directory(&fd, false)?;
-        for component in path.components() {
-            match component {
-                Component::Normal(name) => {
-                    fd = fs::openat(&fd, name, flags, Mode::empty())?;
-                    inspect_directory(&fd, false)?;
-                }
-                Component::RootDir | Component::CurDir => {}
-                _ => anyhow::bail!("snapshot directory path is invalid"),
-            }
-        }
-        inspect_directory(&fd, private)?;
+        let normalized = if path.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            path
+        };
+        let policy = aos_fs::CustodyPolicy::system_or_user_private()
+            .leaf_mode(if private { 0o700 } else { 0o755 });
+        let fd = aos_fs::open_private_dir(normalized, policy)
+            .map_err(|error| anyhow::Error::new(error).context("snapshot directory custody is invalid"))?;
         Ok(Self { fd })
     }
 
@@ -92,14 +78,16 @@ impl Directory {
     /// fails, or the opened file fails regular-file custody checks.
     pub fn file(&self, name: &str) -> Result<File> {
         ensure!(FILES.contains(&name), "snapshot filename is invalid");
-        let fd = fs::openat(
+        aos_fs::open_regular_at(
             &self.fd,
-            name,
-            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
-            Mode::empty(),
-        )?;
-        inspect_file(&fd, true)?;
-        Ok(File::from(fd))
+            std::ffi::OsStr::new(name),
+            aos_fs::OpenRegularOptions::nofollow()
+                .require_single_link()
+                .require_private(),
+        )
+        .map_err(|error| {
+            anyhow::Error::new(error).context("snapshot regular file custody is invalid")
+        })
     }
 
     /// Verifies that this directory contains exactly the three expected

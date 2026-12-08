@@ -220,20 +220,18 @@ fn unique_parameter(cmdline: &str, name: &str) -> Result<Option<String>> {
 }
 
 fn read_bounded(path: &Path, limit: u64) -> Result<Vec<u8>> {
-    let metadata = fs::symlink_metadata(path)?;
-    ensure!(
-        metadata.is_file() && metadata.len() <= limit,
-        "boot evidence is not a bounded regular file"
-    );
-    let mut bytes = Vec::new();
-    fs::File::open(path)?
-        .take(limit + 1)
-        .read_to_end(&mut bytes)?;
-    ensure!(
-        bytes.len() as u64 <= limit,
-        "boot evidence grew beyond its bound"
-    );
-    Ok(bytes)
+    let max_bytes = usize::try_from(limit).unwrap_or(usize::MAX);
+    aos_fs::read_regular(path, aos_fs::RegularReadOptions::nofollow(max_bytes)).map_err(|error| {
+        match error {
+            aos_fs::FsError::NotRegularFile => {
+                anyhow::anyhow!("boot evidence is not a bounded regular file")
+            }
+            aos_fs::FsError::ExceedsLimit { .. } => {
+                anyhow::anyhow!("boot evidence grew beyond its bound")
+            }
+            other => anyhow::Error::new(other),
+        }
+    })
 }
 
 fn validate_boot_mount() -> Result<()> {
