@@ -6,7 +6,7 @@ use super::{
     HubAccessArgs, HubChannelCmd, HubConfigCmd, HubPackageCmd, HubPaginationArgs, HubPublishCmd,
     ReviewedCmd, ReviewedOpCmd,
 };
-use crate::cli::{HubContainerCmd, HubReviewedPlanArgs};
+use crate::cli::{HubContainerCmd, HubReviewedApplyArgs, HubReviewedPlanArgs};
 
 #[derive(Subcommand)]
 pub enum HubRegistryCmd {
@@ -75,6 +75,11 @@ pub enum HubRegistryCmd {
     Configuration {
         #[command(subcommand)]
         command: HubConfigCmd,
+    },
+    /// Show or draft committed registry metadata (name, description, README, support)
+    Metadata {
+        #[command(subcommand)]
+        command: HubRegistryMetadataCmd,
     },
     /// Inspect and administer OCI container repositories
     Container {
@@ -281,3 +286,42 @@ pub struct HubRegistryCacheStackRemovePlanArgs {
 }
 
 pub type HubRegistryCacheStackRemoveCmd = ReviewedCmd<HubRegistryCacheStackRemovePlanArgs>;
+
+#[derive(Subcommand)]
+pub enum HubRegistryMetadataCmd {
+    /// Show committed registry metadata and its Git commit resource version
+    Show {
+        #[command(flatten)]
+        access: HubAccessArgs,
+        registry: String,
+    },
+    /// Draft a metadata changeset for a registry through immutable review
+    Update {
+        #[command(subcommand)]
+        command: HubRegistryMetadataUpdateCmd,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum HubRegistryMetadataUpdateCmd {
+    /// Create and print an immutable registry-metadata update plan
+    Plan {
+        #[command(flatten)]
+        request: HubReviewedPlanArgs,
+        registry: String,
+        #[arg(long)]
+        name: Option<String>,
+        #[arg(long)]
+        description: Option<String>,
+        #[arg(long)]
+        readme: Option<String>,
+        #[arg(long)]
+        default_release: Option<String>,
+        #[arg(long)]
+        support_toml: Option<String>,
+        #[arg(long, value_name = "VERSION")]
+        if_version: String,
+    },
+    /// Apply an exact previously reviewed registry-metadata update plan
+    Apply(HubReviewedApplyArgs),
+}

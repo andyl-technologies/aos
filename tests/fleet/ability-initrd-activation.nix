@@ -90,7 +90,8 @@
   initrdController =
     (builtins.head (builtins.filter
       (node: builtins.elem "boot-preparations.aos-ability-initrd-controller" node.identity)
-      (builtins.attrValues selectedInitrd.graph.nodes))).input;
+      (builtins.attrValues selectedInitrd.graph.nodes)))
+    .input;
   observerOrderedBeforeController =
     builtins.elem observerUnit initrdController.dependencies.requires
     && builtins.elem observerUnit initrdController.dependencies.after

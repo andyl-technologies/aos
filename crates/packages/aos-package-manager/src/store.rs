@@ -40,7 +40,9 @@ use aos_registry_format::consumer::PackageMeta;
 /// in dependency order.
 ///
 /// Privileged AOS management retains its local export import, after callers
-/// authenticate the payload through the registry's provenance policy.
+/// authenticate the payload through the registry's provenance policy. It
+/// streams archive decoding into Nix without retaining the full NAR in memory
+/// or writing a decompressed copy beside the cache entry.
 ///
 /// # Errors
 ///
@@ -172,9 +174,10 @@ async fn import_privileged_nar(
     deriver: Option<&str>,
     compression: &str,
 ) -> Result<String> {
-    if !matches!(compression, "none" | "zstd" | "xz") {
-        bail!("unsupported NAR compression '{compression}'");
-    }
+    ensure!(
+        matches!(compression, "none" | "zstd" | "xz"),
+        "unsupported NAR compression '{compression}'"
+    );
 
     // Resolve the store directory references are rooted under, so bare
     // basenames from the narinfo become full paths in the export trailer.
@@ -200,18 +203,34 @@ async fn import_privileged_nar(
             .stderr(Stdio::piped())
             .spawn()
             .context("spawning nix-store --import")?;
-        let write_result = {
-            let mut stdin = child
-                .stdin
-                .take()
-                .context("no stdin for nix-store --import")?;
-            stream_privileged_nar_export(&nar_path_owned, &compression_owned, &trailer, &mut stdin)
-        };
-        let output = child
-            .wait_with_output()
-            .context("waiting for nix-store --import")?;
-        write_result?;
-        Ok(output)
+        let mut stdin = child
+            .stdin
+            .take()
+            .context("no stdin for nix-store --import")?;
+
+        // Feed bounded chunks while draining both output pipes. An importer
+        // refusal must not deadlock its diagnostics behind a blocked writer.
+        std::thread::scope(|scope| {
+            let writer = scope.spawn(move || {
+                stream_privileged_nar_export(
+                    &nar_path_owned,
+                    &compression_owned,
+                    &trailer,
+                    &mut stdin,
+                )
+            });
+            let output = child
+                .wait_with_output()
+                .context("waiting for nix-store --import");
+            let write_result = writer
+                .join()
+                .map_err(|_| anyhow::anyhow!("NAR import writer panicked"))?;
+            let output = output?;
+            if output.status.success() {
+                write_result.context("writing export stream")?;
+            }
+            Ok(output)
+        })
     })
     .await
     .context("import task panicked")??;

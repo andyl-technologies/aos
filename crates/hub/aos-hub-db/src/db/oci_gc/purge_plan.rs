@@ -13,7 +13,8 @@ use uuid::Uuid;
 
 use super::{OciRegistryPurgeBlockers, OciRegistryPurgeFenceRecord};
 use crate::backend::Statement;
-use crate::db::{validate_key_bytes, Database};
+use crate::db::validate_key_bytes;
+use crate::db::Database;
 
 /// Reviewed registry purge-fence transition.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -179,9 +180,9 @@ impl Database {
             OciRegistryPurgeFenceAction::Abort => self
                 .backend
                 .query_opt(
-                    "SELECT registry_state.mutation_epoch
+                    "SELECT COALESCE(registry_state.mutation_epoch, 0)
                      FROM oci_registry_purge_fences fence
-                     JOIN oci_registry_state registry_state
+                     LEFT JOIN oci_registry_state registry_state
                        ON registry_state.registry_id = fence.registry_id
                      WHERE fence.registry_id = ?1 AND fence.actor_id = ?2
                        AND fence.state = 'collecting' AND fence.resource_version = ?3",
@@ -314,7 +315,18 @@ impl Database {
         .unchecked()];
         match plan.action {
             OciRegistryPurgeFenceAction::Begin => {
+                let next_mutation_epoch = plan.captured_mutation_epoch.saturating_add(1);
                 statements.extend([
+                    // Lock and advance oci_registry_state first so concurrent OCI
+                    // upload/tag writers serialize on the same row before any
+                    // quiescence NOT EXISTS check runs.
+                    Statement::new(
+                        "UPDATE oci_registry_state
+                         SET mutation_epoch = mutation_epoch + 1, updated_at = ?3
+                         WHERE registry_id = ?1 AND mutation_epoch = ?2",
+                        vals![plan.registry_id, plan.captured_mutation_epoch, input.now],
+                    )
+                    .expecting(1),
                     Statement::new(
                         "DELETE FROM oci_registry_purge_fences
                          WHERE registry_id = ?1 AND state = 'aborted'",
@@ -356,7 +368,7 @@ impl Database {
                         vals![
                             plan.registry_id,
                             plan.expected_resource_version,
-                            plan.captured_mutation_epoch,
+                            next_mutation_epoch,
                             input.now
                         ],
                     )
@@ -375,33 +387,37 @@ impl Database {
                             input.actor_id,
                             plan.id,
                             plan.expected_resource_version,
-                            plan.captured_mutation_epoch,
+                            next_mutation_epoch,
                             input.now
                         ],
                     )
                     .expecting(1),
                 ]);
             }
-            OciRegistryPurgeFenceAction::Abort => statements.push(
+            OciRegistryPurgeFenceAction::Abort => statements.extend([
+                // Serialize fence release on oci_registry_state without pinning
+                // mutation_epoch so a stuck fence can always be aborted cleanly.
+                Statement::new(
+                    "UPDATE oci_registry_state SET updated_at = ?2
+                     WHERE registry_id = ?1",
+                    vals![plan.registry_id, input.now],
+                )
+                .expecting(1),
                 Statement::new(
                     "UPDATE oci_registry_purge_fences
-                     SET state = 'aborted', aborted_at = ?5,
+                     SET state = 'aborted', aborted_at = ?4,
                          resource_version = resource_version + 1
                      WHERE registry_id = ?1 AND actor_id = ?2
-                       AND state = 'collecting' AND resource_version = ?3
-                       AND EXISTS (SELECT 1 FROM oci_registry_state registry_state
-                         WHERE registry_state.registry_id = ?1
-                           AND registry_state.mutation_epoch = ?4)",
+                       AND state = 'collecting' AND resource_version = ?3",
                     vals![
                         plan.registry_id,
                         input.actor_id,
                         plan.expected_resource_version,
-                        plan.captured_mutation_epoch,
                         input.now
                     ],
                 )
                 .expecting(1),
-            ),
+            ]),
         }
         statements.push(
             Statement::new(

@@ -407,7 +407,7 @@ assert !sharedBazelRemoteExec || sharedBazelRemoteSocket != null; let
     src = aosWorkspaceVendorSource;
     name = "aos-workspace-vendor";
     sourceRoot = "source";
-    hash = "sha256-TldLqPJKnrGoLaRfT8EmHV/6kWidGl9tGn06uteb1A0=";
+    hash = "sha256-PsJnqVYj9KOZblBfW9cN4AOKZRD/+HzBXTLkk1pzH+w=";
   };
 
   # Auto-discover package recipes and their source-owner paths in a single
@@ -550,7 +550,6 @@ assert !sharedBazelRemoteExec || sharedBazelRemoteSocket != null; let
     builtins.mapAttrs platformSupport.annotate (
       platformSupport.selectTargetPackages targetSystem self allPackageNames
     );
-
   maintenanceInventory = import ./build-support/_maintenance-inventory.nix {
     inherit lib stdenv self platformSupport packageNames discoveredPackageOwners;
   };

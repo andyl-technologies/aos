@@ -20,7 +20,8 @@
     variant: let
       secureBoot = aos.systems.${variant}.config.aos.boot.secureBoot;
       supported = builtins.tryEval (
-        aos.systems.${variant}.build ? image
+        aos.systems.${variant}.build
+        ? image
         && secureBoot.enable
         && !secureBoot.externalFinalization.enable
       );

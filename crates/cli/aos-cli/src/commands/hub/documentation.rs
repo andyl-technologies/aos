@@ -2,9 +2,14 @@
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::cli::{HubAccessArgs, HubDocumentationCmd};
+use crate::cli::{
+    HubAccessArgs, HubDocumentationCmd, HubDocumentationReporterCmd,
+    HubDocumentationReporterConfigureCmd,
+};
 use crate::commands::hub::client::hub_client;
-use crate::commands::hub::mutation::topology_read;
+use crate::commands::hub::mutation::{
+    apply_topology_plan, topology_apply, topology_plan, topology_read,
+};
 use crate::commands::hub::output::print_hub_json;
 use crate::commands::input::read_bounded_file;
 use anyhow::{Context as _, Result};
@@ -173,7 +178,20 @@ pub(super) async fn documentation(printer: &Printer, command: &HubDocumentationC
                 accepted.canonical_json == canonical_json,
                 "Hub changed native reporter assertion bytes"
             );
-            printer.json(&serde_json::json!({"report":report,"authority":accepted.authority,"receivedAt":accepted.received_at,"expiresAt":accepted.expires_at,"liveStateVerified":false}));
+            if printer.mode() == OutputMode::Json {
+                printer.json(&serde_json::json!({
+                    "report": report,
+                    "authority": accepted.authority,
+                    "receivedAt": accepted.received_at,
+                    "expiresAt": accepted.expires_at,
+                    "liveStateVerified": false,
+                }));
+            } else {
+                printer.success(&format!(
+                    "reported deployment overlay for {deployment} (authority={}, expires_at={})",
+                    accepted.authority, accepted.expires_at
+                ));
+            }
             Ok(())
         }
         HubDocumentationCmd::Search {
@@ -355,6 +373,86 @@ pub(super) async fn documentation(printer: &Printer, command: &HubDocumentationC
             println!("{url}");
             Ok(())
         }
+        HubDocumentationCmd::Reporter { command } => match command {
+            HubDocumentationReporterCmd::Configure { command } => match command {
+                HubDocumentationReporterConfigureCmd::Plan {
+                    request,
+                    registry,
+                    deployment,
+                    principal_kind,
+                    principal,
+                    enabled,
+                    disabled,
+                    if_version,
+                } => {
+                    let expected_resource_version = if_version
+                        .as_deref()
+                        .filter(|v| !v.is_empty() && *v != "absent")
+                        .map(|v| {
+                            v.parse::<u64>()
+                                .context("--if-version must be an unsigned integer")
+                        })
+                        .transpose()?
+                        .unwrap_or_default();
+                    let effective_enabled = if *disabled { false } else { *enabled };
+                    let client =
+                        hub_client(&request.access.hub, request.access.token.as_deref()).await?;
+                    topology_plan(
+                        printer,
+                        &client,
+                        HubTopologyMethod::PlanConfigureAbilityDeploymentReporter,
+                        &hub_types::PlanConfigureAbilityDeploymentReporterRequest {
+                            registry: registry.clone(),
+                            deployment: deployment.clone(),
+                            principal_kind: principal_kind.clone(),
+                            principal_ref: principal.clone(),
+                            enabled: effective_enabled,
+                            expected_resource_version,
+                            idempotency_key: request.idempotency_key.clone(),
+                        },
+                        &request.idempotency_key,
+                    )
+                    .await
+                }
+                HubDocumentationReporterConfigureCmd::Apply(apply) => {
+                    let client =
+                        hub_client(&apply.access.hub, apply.access.token.as_deref()).await?;
+                    topology_apply::<_, hub_types::AbilityDeploymentReporter, _>(
+                        printer,
+                        &client,
+                        HubTopologyMethod::ConfigureAbilityDeploymentReporter,
+                        apply,
+                        apply_topology_plan,
+                    )
+                    .await
+                }
+            },
+            HubDocumentationReporterCmd::Overlay {
+                access,
+                registry,
+                deployment,
+                registry_commit,
+                package,
+                version,
+                platform,
+            } => {
+                let client = hub_client(&access.hub, access.token.as_deref()).await?;
+                topology_read::<_, hub_types::PackageAbilityDeploymentResponse>(
+                    printer,
+                    &client,
+                    HubTopologyMethod::GetPackageAbilityDeployment,
+                    &hub_types::GetPackageAbilityDeploymentRequest {
+                        registry: registry.clone(),
+                        deployment: deployment.clone(),
+                        registry_commit: registry_commit.clone(),
+                        package: package.clone(),
+                        version: version.clone(),
+                        platform: platform.clone(),
+                    },
+                )
+                .await
+            }
+        },
     }
 }
 

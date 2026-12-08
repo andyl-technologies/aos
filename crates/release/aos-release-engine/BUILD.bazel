@@ -29,6 +29,7 @@ COMMON_DEPS = [
     "@aos_crates//:anyhow",
     "@aos_crates//:base64",
     "@aos_crates//:ed25519-dalek",
+    "@aos_crates//:futures-util",
     "@aos_crates//:hex",
     "@aos_crates//:humantime",
     "@aos_crates//:rand",

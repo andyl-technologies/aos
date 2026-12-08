@@ -53,7 +53,8 @@
   barrier =
     (builtins.head (builtins.filter
       (node: builtins.elem "boot-preparations.aos-ability-initrd-handoff-barrier" node.identity)
-      (builtins.attrValues initrdGraph.nodes))).input;
+      (builtins.attrValues initrdGraph.nodes)))
+    .input;
 in
   assert lib.all
   (unit: builtins.elem unit barrier.dependencies.requires && builtins.elem unit barrier.dependencies.after)

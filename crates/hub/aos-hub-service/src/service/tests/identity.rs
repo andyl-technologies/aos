@@ -98,13 +98,9 @@ async fn bearer_permissions_follow_parent_lifecycle_and_provenance() {
             .await
     );
 
-    let session_auth = TokenAuth {
-        token_id: format!("browser-session-{owner_id}"),
-        owner,
-        scope: Scope::root(),
-        permissions: vec![Permission::Read],
-        expires_at: None,
-    };
+    let session_auth =
+        crate::service::authentication::browser_test_auth(&db, owner_id, vec![Permission::Read])
+            .await;
     let session_bearer = service
         .jwt_keys
         .mint_browser_session(&session_auth, 300)
@@ -345,23 +341,19 @@ async fn access_tokens_use_native_permissions_and_stable_scopes() {
         .unwrap()
         .unwrap();
     let jwt_keys = JwtKeys::from_secret(b"injected-write-flow-test-key");
-    let token = jwt_keys
-        .mint(
-            &TokenAuth {
-                token_id: "self-service-token".into(),
-                owner: Principal::user(owner_id),
-                scope: Scope::root(),
-                permissions: vec![
-                    Permission::Read,
-                    Permission::Publish,
-                    Permission::TokensManage,
-                    Permission::TokensSelf,
-                ],
-                expires_at: None,
-            },
-            3600,
-        )
-        .unwrap();
+    let token_authority = crate::service::authentication::provisioned_test_auth(
+        &db,
+        Principal::user(owner_id),
+        Scope::root(),
+        &[
+            Permission::Read,
+            Permission::Publish,
+            Permission::TokensManage,
+            Permission::TokensSelf,
+        ],
+    )
+    .await;
+    let token = jwt_keys.mint(&token_authority, 3600).unwrap();
     let auth = format!("Bearer {token}");
     let plan = service
         .plan_issue_access_token(
@@ -435,18 +427,14 @@ async fn human_access_tokens_are_limited_to_the_authenticated_owner() {
         .unwrap();
 
     let jwt_keys = JwtKeys::from_secret(b"injected-write-flow-test-key");
-    let token = jwt_keys
-        .mint(
-            &TokenAuth {
-                token_id: "token-admin".into(),
-                owner: Principal::user(administrator_id),
-                scope: Scope::root(),
-                permissions: vec![Permission::TokensManage, Permission::MembersManage],
-                expires_at: None,
-            },
-            3600,
-        )
-        .unwrap();
+    let token_authority = crate::service::authentication::provisioned_test_auth(
+        &db,
+        Principal::user(administrator_id),
+        Scope::root(),
+        &[Permission::TokensManage, Permission::MembersManage],
+    )
+    .await;
+    let token = jwt_keys.mint(&token_authority, 3600).unwrap();
     let auth = format!("Bearer {token}");
 
     let result = service
@@ -500,18 +488,14 @@ async fn service_account_token_delegation_is_bounded_and_rechecked() {
     .unwrap();
 
     let jwt_keys = JwtKeys::from_secret(b"injected-write-flow-test-key");
-    let token = jwt_keys
-        .mint(
-            &TokenAuth {
-                token_id: "service-token-admin".into(),
-                owner: Principal::user(administrator_id),
-                scope: Scope::root(),
-                permissions: vec![Permission::Read, Permission::TokensManage],
-                expires_at: None,
-            },
-            3600,
-        )
-        .unwrap();
+    let token_authority = crate::service::authentication::provisioned_test_auth(
+        &db,
+        Principal::user(administrator_id),
+        Scope::root(),
+        &[Permission::Read, Permission::TokensManage],
+    )
+    .await;
+    let token = jwt_keys.mint(&token_authority, 3600).unwrap();
     let auth = format!("Bearer {token}");
     let request = |permission: &str, idempotency_key: &str| pb::PlanIssueAccessTokenRequest {
         owner: "service_account:token-delegation/publisher".into(),
@@ -574,7 +558,7 @@ async fn service_account_token_delegation_is_bounded_and_rechecked() {
             },
         )
         .await;
-    assert!(matches!(stale, Err(RpcError::FailedPrecondition(_))));
+    assert!(matches!(stale, Err(RpcError::Unauthenticated(_))));
 }
 
 #[tokio::test]
@@ -1172,13 +1156,7 @@ async fn invitation_acceptance_atomically_creates_membership_for_matching_user()
     let token = service
         .jwt_keys
         .mint_browser_session(
-            &TokenAuth {
-                token_id: "invitee-session".into(),
-                owner: Principal::user(invitee),
-                scope: Scope::root(),
-                permissions: Vec::new(),
-                expires_at: None,
-            },
+            &crate::service::authentication::browser_test_auth(&db, invitee, Vec::new()).await,
             3600,
         )
         .unwrap();
@@ -1341,4 +1319,118 @@ fn retention_reason_row_identity_is_refresh_local() {
     assert_ne!(first, successor);
     assert_eq!(first.len(), 64);
     assert_eq!(successor.len(), 64);
+}
+
+#[tokio::test]
+async fn list_memberships_paginates_filters_and_enforces_members_manage() {
+    let (service, db, _lease, _auth) = injected_service(vec![], vec![]).await;
+    let org_id = db.create_org("acme-members", "Acme Members").await.unwrap();
+    let org = db.org_by_slug("acme-members").await.unwrap().unwrap();
+
+    let owner_id = db.find_or_create_user("owner@acme.test").await.unwrap();
+    let dev_id = db.find_or_create_user("dev@acme.test").await.unwrap();
+    let sa_id = db.create_service_account(org_id, "ci-bot").await.unwrap();
+
+    db.grant_membership("user", owner_id, &org.stable_id, "owner")
+        .await
+        .unwrap();
+    db.grant_membership("user", dev_id, &org.stable_id, "developer")
+        .await
+        .unwrap();
+    db.grant_membership("service_account", sa_id, &org.stable_id, "maintainer")
+        .await
+        .unwrap();
+
+    let (_, owner_secret) = db
+        .create_token(
+            Principal::user(owner_id),
+            &org.stable_id,
+            &[Permission::MembersManage],
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    let owner_token = db.validate_token(&owner_secret).await.unwrap().unwrap();
+    let owner_auth = format!(
+        "Bearer {}",
+        service.jwt_keys.mint(&owner_token, 3_600).unwrap()
+    );
+    let (_, viewer_secret) = db
+        .create_token(
+            Principal::user(dev_id),
+            &org.stable_id,
+            &[Permission::Read],
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    let viewer_token = db.validate_token(&viewer_secret).await.unwrap().unwrap();
+    let viewer_auth = format!(
+        "Bearer {}",
+        service.jwt_keys.mint(&viewer_token, 3_600).unwrap()
+    );
+
+    assert!(matches!(
+        service
+            .list_memberships(
+                Some(&viewer_auth),
+                pb::ListMembershipsRequest {
+                    scope: org.stable_id.clone(),
+                    principal_kind: String::new(),
+                    page_size: 10,
+                    page_token: String::new(),
+                },
+            )
+            .await,
+        Err(RpcError::PermissionDenied(_))
+    ));
+
+    let page1 = service
+        .list_memberships(
+            Some(&owner_auth),
+            pb::ListMembershipsRequest {
+                scope: org.stable_id.clone(),
+                principal_kind: String::new(),
+                page_size: 2,
+                page_token: String::new(),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(page1.memberships.len(), 2);
+    assert!(!page1.next_page_token.is_empty());
+
+    let page2 = service
+        .list_memberships(
+            Some(&owner_auth),
+            pb::ListMembershipsRequest {
+                scope: org.stable_id.clone(),
+                principal_kind: String::new(),
+                page_size: 2,
+                page_token: page1.next_page_token,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(page2.memberships.len(), 1);
+    assert!(page2.next_page_token.is_empty());
+
+    let sa_only = service
+        .list_memberships(
+            Some(&owner_auth),
+            pb::ListMembershipsRequest {
+                scope: org.stable_id.clone(),
+                principal_kind: "service_account".into(),
+                page_size: 10,
+                page_token: String::new(),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(sa_only.memberships.len(), 1);
+    assert_eq!(sa_only.memberships[0].principal_ref, "acme-members/ci-bot");
+    assert_eq!(sa_only.memberships[0].role, "maintainer");
+    assert_eq!(sa_only.memberships[0].resource_version, "maintainer");
 }

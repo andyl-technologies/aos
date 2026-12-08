@@ -1,0 +1,193 @@
+--- a/src/api/s3/copy.rs
++++ b/src/api/s3/copy.rs
+@@ -388,6 +388,7 @@
+ 		source_stream.map_err(|e| Error::from(GarageError::from(e))),
+ 		&dest_info.key.to_string(),
+ 		checksum_mode,
++		None,
+ 	)
+ 	.await
+ }
+--- a/src/api/s3/error.rs
++++ b/src/api/s3/error.rs
+@@ -59,6 +59,10 @@
+ 	#[error("At least one of the preconditions you specified did not hold")]
+ 	PreconditionFailed,
+ 
++	/// A conditional write conflicted with a write made while it was in progress
++	#[error("A conflicting operation occurred during this conditional request, retry it")]
++	ConditionalRequestConflict,
++
+ 	/// Parts specified in CMU request do not match parts actually uploaded
+ 	#[error("Parts given to CompleteMultipartUpload do not match uploaded parts")]
+ 	InvalidPart,
+@@ -152,6 +156,7 @@
+ 			Error::NoSuchKey => "NoSuchKey",
+ 			Error::NoSuchUpload => "NoSuchUpload",
+ 			Error::PreconditionFailed => "PreconditionFailed",
++			Error::ConditionalRequestConflict => "ConditionalRequestConflict",
+ 			Error::InvalidPart => "InvalidPart",
+ 			Error::InvalidPartOrder => "InvalidPartOrder",
+ 			Error::EntityTooSmall => "EntityTooSmall",
+@@ -179,6 +184,7 @@
+ 			| Error::NoSuchCORSConfiguration
+ 			| Error::NoSuchLifecycleConfiguration => StatusCode::NOT_FOUND,
+ 			Error::PreconditionFailed => StatusCode::PRECONDITION_FAILED,
++			Error::ConditionalRequestConflict => StatusCode::CONFLICT,
+ 			Error::InvalidRange(_) => StatusCode::RANGE_NOT_SATISFIABLE,
+ 			Error::InvalidXmlSe(_) => StatusCode::INTERNAL_SERVER_ERROR,
+ 			Error::AuthorizationHeaderMalformed { .. }
+--- a/src/api/s3/lib.rs
++++ b/src/api/s3/lib.rs
+@@ -5,6 +5,7 @@
+ pub mod error;
+ 
+ mod bucket;
++mod conditional;
+ mod copy;
+ pub mod cors;
+ mod delete;
+--- a/src/api/s3/multipart.rs
++++ b/src/api/s3/multipart.rs
+@@ -25,6 +25,7 @@
+ use garage_api_common::signature::checksum::*;
+ 
+ use crate::api_server::{ReqBody, ResBody};
++use crate::conditional::{current_version_supersedes, insert_object, lock_key, WritePreconditions};
+ use crate::encryption::{has_encryption_header, EncryptionParams, OekDerivationInfo};
+ use crate::error::*;
+ use crate::put::*;
+@@ -287,6 +288,7 @@
+ 	let (req_head, req_body) = req.into_parts();
+ 
+ 	let expected_checksum = request_checksum_value(&req_head.headers)?;
++	let preconditions = WritePreconditions::parse(&req_head.headers)?;
+ 	let req_checksum_algorithm = request_checksum_algorithm_and_type(
+ 		&req_head.headers,
+ 		expected_checksum.map(|x| x.algorithm()),
+@@ -479,8 +481,25 @@
+ 		final_version.blocks.items()[0].1.hash,
+ 	));
+ 
++	// For a conditional completion, hold the key lock from the precondition check
++	// until the version is committed; see the `conditional` module for the guarantees.
++	let key_lock = match &preconditions {
++		None => None,
++		Some(preconditions) => {
++			let key_lock = lock_key(*bucket_id, &key).await;
++			let current = garage.object_table.get(bucket_id, &key).await?;
++			preconditions.check(current.as_ref())?;
++			// The upload's timestamp was fixed at CreateMultipartUpload, so a version
++			// written since then supersedes it and this completion would be lost.
++			if current_version_supersedes(current.as_ref(), &object_version) {
++				return Err(Error::ConditionalRequestConflict);
++			}
++			Some(key_lock)
++		}
++	};
++
+ 	let final_object = Object::new(*bucket_id, key.clone(), vec![object_version]);
+-	garage.object_table.insert(&final_object).await?;
++	insert_object(garage, final_object, key_lock).await?;
+ 
+ 	// Send response saying ok we're done
+ 	let result = s3_xml::CompleteMultipartUploadResult {
+--- a/src/api/s3/post_object.rs
++++ b/src/api/s3/post_object.rs
+@@ -279,6 +279,7 @@
+ 		StreamLimiter::new(stream, conditions.content_length),
+ 		&key,
+ 		ChecksumMode::Verify(expected_checksums),
++		None,
+ 	)
+ 	.await?;
+ 
+--- a/src/api/s3/put.rs
++++ b/src/api/s3/put.rs
+@@ -35,6 +35,7 @@
+ use garage_api_common::signature::checksum::*;
+ 
+ use crate::api_server::{ReqBody, ResBody};
++use crate::conditional::{insert_object, lock_key, WritePreconditions};
+ use crate::encryption::{EncryptionParams, OekDerivationInfo};
+ use crate::error::*;
+ use crate::website::X_AMZ_WEBSITE_REDIRECT_LOCATION;
+@@ -77,6 +78,7 @@
+ 		extra: request_checksum_value(req.headers())?,
+ 	};
+ 	let trailer_checksum_algorithm = request_trailer_checksum_algorithm(req.headers())?;
++	let preconditions = WritePreconditions::parse(req.headers())?;
+ 
+ 	let meta = ObjectVersionMetaInner {
+ 		headers,
+@@ -120,6 +122,7 @@
+ 			checksummer,
+ 			trailer_algo: trailer_checksum_algorithm,
+ 		},
++		preconditions.as_ref(),
+ 	)
+ 	.await?;
+ 
+@@ -131,6 +134,7 @@
+ 	Ok(resp.body(empty_body())?)
+ }
+ 
++#[allow(clippy::too_many_arguments)]
+ pub(crate) async fn save_stream<S: Stream<Item = Result<Bytes, Error>> + Unpin>(
+ 	ctx: &ReqCtx,
+ 	version_uuid: Uuid,
+@@ -139,16 +143,29 @@
+ 	body: S,
+ 	key: &String,
+ 	checksum_mode: ChecksumMode,
++	preconditions: Option<&WritePreconditions>,
+ ) -> Result<SaveStreamResult, Error> {
+ 	let ReqCtx {
+ 		garage, bucket_id, ..
+ 	} = ctx;
+ 
+ 	let mut chunker = StreamChunker::new(body, garage.config.block_size);
++
++	// For a conditional write, hold the key lock from the precondition check until
++	// the new version is committed; see the `conditional` module for the guarantees.
++	// The lock is taken before the version timestamp is computed, so the winning
++	// write is also the current version.
++	let key_lock = match preconditions {
++		None => None,
++		Some(_) => Some(lock_key(*bucket_id, key).await),
++	};
+ 	let (first_block_opt, existing_object) = try_join!(
+ 		chunker.next(),
+ 		garage.object_table.get(bucket_id, key).map_err(Error::from),
+ 	)?;
++	if let Some(preconditions) = preconditions {
++		preconditions.check(existing_object.as_ref())?;
++	}
+ 
+ 	let first_block = first_block_opt.unwrap_or_default();
+ 
+@@ -214,7 +231,7 @@
+ 		};
+ 
+ 		let object = Object::new(*bucket_id, key.into(), vec![object_version]);
+-		garage.object_table.insert(&object).await?;
++		insert_object(garage, object, key_lock).await?;
+ 
+ 		return Ok(SaveStreamResult {
+ 			version_uuid,
+@@ -310,7 +327,7 @@
+ 		first_block_hash,
+ 	));
+ 	let object = Object::new(*bucket_id, key.into(), vec![object_version]);
+-	garage.object_table.insert(&object).await?;
++	insert_object(garage, object, key_lock).await?;
+ 
+ 	// We were not interrupted, everything went fine.
+ 	// We won't have to clean up on drop.
+--- a/src/garage/tests/s3/mod.rs
++++ b/src/garage/tests/s3/mod.rs
+@@ -1,3 +1,4 @@
++mod conditional;
+ mod list;
+ mod multipart;
+ mod objects;

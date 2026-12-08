@@ -33,7 +33,7 @@ a signed `1.0.0` release and a `stable` channel.
 The health endpoint should report a healthy database:
 
 ```sh
-curl -fsS http://127.0.0.1:8420/healthz
+curl -fsS http://127.0.0.1:8420/-/health
 ```
 
 Read the registry through the unary JSON API:
@@ -41,6 +41,7 @@ Read the registry through the unary JSON API:
 ```sh
 curl -fsS \
   -H 'Content-Type: application/json' \
+  -H 'Connect-Protocol-Version: 1' \
   -d '{"slug":"demo/cdn"}' \
   http://127.0.0.1:8420/aos.hub.v1.RegistryService/GetRegistry
 ```

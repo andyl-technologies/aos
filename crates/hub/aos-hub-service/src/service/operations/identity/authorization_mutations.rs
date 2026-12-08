@@ -25,7 +25,7 @@ impl RpcService {
 
     /// Verify the bearer JWT carried in a raw `Authorization` header value.
     ///
-    /// `auth` is the verbatim header (e.g. `"Bearer eyJ…"`); the caller's
+    /// `auth` is the verbatim header (e.g. `"Bearer eyJ…"` ); the caller's
     /// transport supplies it. Mirrors the native hub's `require_claims`.
     ///
     /// # Errors
@@ -41,6 +41,36 @@ impl RpcService {
         self.jwt_keys
             .verify(token)
             .map_err(|e| RpcError::Unauthenticated(e.to_string()))
+    }
+
+    /// Verify the bearer JWT and confirm its backing credential and owner
+    /// incarnation remain live in storage.
+    ///
+    /// Gates that authenticate a caller without running
+    /// [`Self::require_permission`] (such as `hub_auth` delivery routes on
+    /// public surfaces) must use this check so revoked tokens, revoked
+    /// sessions, and deleted principals are rejected immediately.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RpcError::Unauthenticated`] when the header is absent, fails
+    /// JWT verification, or no longer has live provenance, and
+    /// [`RpcError::Internal`] on database failure.
+    pub(crate) async fn require_live_claims(&self, auth: Option<&str>) -> Result<Claims, RpcError> {
+        let claims = self.require_claims(auth)?;
+        if !self.claims_have_live_provenance(&claims).await? {
+            return Err(RpcError::Unauthenticated(
+                "bearer credential is no longer active".into(),
+            ));
+        }
+        self.db
+            .current_authenticated_actor(&claims)
+            .await
+            .map_err(RpcError::internal)?
+            .ok_or_else(|| {
+                RpcError::Unauthenticated("bearer credential is no longer active".into())
+            })?;
+        Ok(claims)
     }
 
     /// Verify an *optional* bearer JWT.
@@ -153,16 +183,67 @@ impl RpcService {
         if !token_allows(claims, perm, &context) {
             return Err(denied());
         }
-        let principal = claims_principal(claims).ok_or_else(denied)?;
+        let principal = self.current_principal(claims).await?;
         let grants = self
             .db
             .effective_scopes(principal)
             .await
             .map_err(RpcError::internal)?;
         if iam::allow(&grants, perm, &context) {
+            // IAM awaits may observe a replacement in a recyclable numeric
+            // slot. Recheck the exact signed owner and credential before success.
+            self.current_principal(claims).await?;
+            let observed_kind = match perm {
+                Permission::Read => Some("permission_read"),
+                Permission::Publish => Some("permission_publish"),
+                _ => None,
+            };
+            if let Some(kind) = observed_kind {
+                aos_hub_db::hybrid_ingress::observation::record_existing_check(
+                    kind,
+                    &(
+                        claims,
+                        principal,
+                        scope.as_str(),
+                        aos_hub_db::hybrid_ingress::observation::grant_projection(&grants),
+                    ),
+                );
+            }
             Ok(())
         } else {
+            let observed_kind = match perm {
+                Permission::Read => Some("permission_read"),
+                Permission::Publish => Some("permission_publish"),
+                _ => None,
+            };
+            if let Some(kind) = observed_kind {
+                aos_hub_db::hybrid_ingress::observation::record_existing_outcome(
+                    kind,
+                    false,
+                    &(
+                        claims,
+                        principal,
+                        scope.as_str(),
+                        aos_hub_db::hybrid_ingress::observation::grant_projection(&grants),
+                    ),
+                );
+            }
             Err(denied())
         }
+    }
+}
+
+impl RpcService {
+    /// Selects the upload transport advertised by an enabled hybrid origin.
+    ///
+    /// Worker proxy mode retains signed ingress and Native body restrictions.
+    /// It does not provide a fallback when direct controls fail.
+    #[must_use]
+    pub fn with_hybrid_upload_mode(
+        mut self,
+        mode: aos_hub_db::hybrid_upload::HybridUploadMode,
+    ) -> Self {
+        self.hybrid_upload_mode = mode;
+        self
     }
 }

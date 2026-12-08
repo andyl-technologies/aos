@@ -800,6 +800,7 @@ pub(super) fn publication_args(
         } else {
             work.published(name)
         },
+        direct_upload: session.direct_upload.clone(),
     })
 }
 

@@ -3,7 +3,7 @@
 use clap::{Args, Subcommand};
 
 use super::{HubAccessArgs, HubPaginationArgs, ReviewedCmd, ReviewedOpCmd};
-use crate::cli::{HubReviewedOperationApplyArgs, HubReviewedPlanArgs};
+use crate::cli::{HubReviewedApplyArgs, HubReviewedOperationApplyArgs, HubReviewedPlanArgs};
 
 #[derive(Subcommand)]
 pub enum HubPlacementCmd {
@@ -68,6 +68,11 @@ pub enum HubPlacementCmd {
     Promotion {
         #[command(subcommand)]
         command: HubPlacementPromotionCmd,
+    },
+    /// Inspect or explicitly clear a surface's write authority
+    WriteAuthority {
+        #[command(subcommand)]
+        command: HubPlacementWriteAuthorityCmd,
     },
     /// Drain a placement or cancel a drain through immutable review
     Drain {
@@ -417,3 +422,34 @@ pub struct HubPlacementEvictionPlanArgs {
 }
 
 pub type HubPlacementEvictionCmd = ReviewedOpCmd<HubPlacementEvictionPlanArgs>;
+
+#[derive(Subcommand)]
+pub enum HubPlacementWriteAuthorityCmd {
+    /// Show a surface's desired and observed write authority
+    Show {
+        #[command(flatten)]
+        access: HubAccessArgs,
+        /// Typed surface: registry:<slug> or cache:<slug>
+        surface: String,
+    },
+    /// Explicitly remove write authority (read-only surface) through immutable review
+    Remove {
+        #[command(subcommand)]
+        command: HubPlacementWriteAuthorityRemoveCmd,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum HubPlacementWriteAuthorityRemoveCmd {
+    /// Create and print an immutable write-authority removal plan
+    Plan {
+        #[command(flatten)]
+        request: HubReviewedPlanArgs,
+        /// Typed surface: registry:<slug> or cache:<slug>
+        surface: String,
+        #[arg(long, value_name = "VERSION")]
+        if_version: String,
+    },
+    /// Apply an exact previously reviewed write-authority removal plan
+    Apply(HubReviewedApplyArgs),
+}

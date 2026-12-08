@@ -18,7 +18,6 @@
   shutdownTest = builtins.readFile ../../crates/crucible/crucible-qemu-host/tests/shutdown.rs;
   lifecycleSource = builtins.readFile ./phase0-lifecycle.c;
 
-
   inherit (import ./_lib.nix {inherit lib;}) hasInfix failuresFor;
 
   failures =

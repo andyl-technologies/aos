@@ -105,7 +105,7 @@ pub(super) async fn query_missing(
     let mut req = TransferRequest::post(&url, body);
     req.headers
         .push(("Content-Type".to_string(), "application/json".to_string()));
-    let req = transport.add_headers(req);
+    let req = transport.add_headers(req).await?;
     let result = transport
         .engine
         .execute(req)
@@ -127,7 +127,7 @@ pub(super) async fn upload_pack(transport: &HttpTransport, data: &[u8]) -> Resul
         "Content-Type".to_string(),
         "application/octet-stream".to_string(),
     ));
-    let req = transport.add_headers(req);
+    let req = transport.add_headers(req).await?;
     let result = transport
         .engine
         .execute(req)

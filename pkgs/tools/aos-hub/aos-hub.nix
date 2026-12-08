@@ -17,6 +17,7 @@
   mkAosCargoPackage,
   mkCargoArtifacts,
   mkCargoDummySource,
+  aosWorkspaceSliceFor,
   aosWorkspaceVendor,
   libssh2,
   openssl,
@@ -25,6 +26,7 @@
   protobuf,
   sqlite,
   zlib,
+  zstd,
   aos-hub-console-dist,
   service-management,
   aos-filesystem-provider,
@@ -69,6 +71,11 @@
     else protobuf;
   cargoDeps = aosWorkspaceVendor;
   cargoEnv = {
+    # Keep the full Native suite within the service image's closure budget.
+    # Both dependency artifacts and real binaries use the same release profile.
+    CARGO_PROFILE_RELEASE_OPT_LEVEL = "s";
+    CARGO_PROFILE_RELEASE_LTO = "thin";
+    CARGO_PROFILE_RELEASE_CODEGEN_UNITS = "1";
     OPENSSL_DIR = "${openssl}";
     OPENSSL_LIB_DIR = "${openssl}/lib";
     OPENSSL_INCLUDE_DIR = "${openssl}/include";
@@ -84,6 +91,11 @@
   cargoArtifactContract = {
     family = "aos-hub-native-postgres-release";
     features = ["postgres"];
+    releaseProfile = {
+      optLevel = "s";
+      lto = "thin";
+      codegenUnits = 1;
+    };
     nativeInputs = map toString [openssl sqlite libssh2 buildPkgConfig buildProtobuf aos-hub-console-dist];
   };
   cargoArtifacts = mkCargoArtifacts {
@@ -95,39 +107,50 @@
       cargoRoot = "crates";
     };
     cargoRoot = "crates";
-    cargoFlags = "-p aos-hub-native --features postgres";
+    cargoFlags = "-p aos-hub-native --features postgres --bin aos-hub --bin aos-hub-egress --bin aos-hub-authority --bin aos-hub-authority-bootstrap --bin aos-hub-direct-review --bin aos-hub-provider-conformance --bin aos-hub-provider-readback";
     buildDeps = [buildPerl buildPkgConfig openssl sqlite buildProtobuf aos-hub-console-dist];
-    runtimeDeps = [openssl sqlite libssh2 zlib];
+    runtimeDeps = [openssl sqlite libssh2 zlib zstd];
   };
+  nativeSource =
+    (aosWorkspaceSliceFor {
+      cargoFlags = "-p aos-hub-native --features postgres";
+    })
+    .src;
 in
   if stdenv.hostPlatform.isLinux
   then
     mkAosBazelPackage {
       pname = "aos-hub";
       inherit version platformSupport smokeTest meta;
+      src = nativeSource;
       packageLabel = "//crates/hub/aos-hub-native:postgres_package";
       packageName = "aos-hub-native";
       hubConsoleDist = aos-hub-console-dist;
-      runtimeDeps = [openssl sqlite libssh2 zlib];
+      runtimeDeps = [openssl sqlite libssh2 zlib zstd];
       module = ./_aos-hub;
       moduleDeps = [service-management aos-filesystem-provider];
+      passthru = {
+        cargoArtifactContract = cargoArtifactContract // {inherit cargoEnv;};
+        inherit cargoDeps cargoEnv;
+        evidenceSources = [nativeSource cargoDeps];
+      };
     }
   else
     mkAosCargoPackage {
       pname = "aos-hub";
       inherit version platformSupport smokeTest meta;
 
-      # Build the hub package's control-plane and fixed egress binaries.
+      # Build the control plane, fixed egress and retained authority operator tools.
       # PostgreSQL is the strongly-consistent shared nonce store for replicated
       # aos-hub-egress deployments. SQLite remains available for a singleton.
-      cargoFlags = "-p aos-hub-native --features postgres";
+      cargoFlags = "-p aos-hub-native --features postgres --bin aos-hub --bin aos-hub-egress --bin aos-hub-authority --bin aos-hub-authority-bootstrap --bin aos-hub-direct-review --bin aos-hub-provider-conformance --bin aos-hub-provider-readback";
 
       inherit cargoDeps cargoArtifacts cargoEnv cargoArtifactContract;
       cargoRoot = "crates";
 
       buildDeps = [buildPerl buildPkgConfig openssl sqlite buildProtobuf];
       # libgit2 still links zlib for compressed Git objects.
-      runtimeDeps = [openssl sqlite libssh2 zlib];
+      runtimeDeps = [openssl sqlite libssh2 zlib zstd];
 
       module = ./_aos-hub;
       moduleDeps = [service-management aos-filesystem-provider];

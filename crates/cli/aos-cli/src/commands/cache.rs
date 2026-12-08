@@ -344,6 +344,10 @@ fn validate_compression(compression: Option<&str>) -> Result<()> {
 fn auth_from_args(args: &CacheAuthArgs) -> AuthOptions {
     let token = crate::commands::auth::resolve_cache_token(args.token.as_deref());
     AuthOptions {
+        hub_origin: None,
+        hub_registry: None,
+        #[cfg(unix)]
+        direct_upload: args.direct_upload.options(),
         token,
         view: args.view.clone(),
         http_user: args.http_user.clone(),

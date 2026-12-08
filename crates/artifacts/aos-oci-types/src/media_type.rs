@@ -44,10 +44,10 @@ pub enum MediaType {
     AosContainerRelease,
     /// AOS realized Nix closure inventory.
     AosNixClosure,
-    /// AOS native deployment contract emitted for container artifacts.
-    AosArtifactDeployment,
     /// AOS static package abilities and unresolved launch obligations.
     AosContainerStaticAbilities,
+    /// Versioned native deployment document retained with an image.
+    AosArtifactDeployment,
     /// AOS corresponding-source closure inventory.
     AosSourceClosure,
     /// Deterministic gzip-compressed AOS corresponding-source archive.
@@ -80,8 +80,8 @@ impl MediaType {
         Self::OciEmptyJson,
         Self::AosContainerRelease,
         Self::AosNixClosure,
-        Self::AosArtifactDeployment,
         Self::AosContainerStaticAbilities,
+        Self::AosArtifactDeployment,
         Self::AosSourceClosure,
         Self::AosSourceArchive,
         Self::AosLicenseReport,
@@ -116,10 +116,10 @@ impl MediaType {
             "application/vnd.oci.empty.v1+json" => Ok(Self::OciEmptyJson),
             "application/vnd.aos.container-release.v1+json" => Ok(Self::AosContainerRelease),
             "application/vnd.aos.nix-closure.v1+json" => Ok(Self::AosNixClosure),
-            "application/vnd.aos.artifact.deployment.v1+json" => Ok(Self::AosArtifactDeployment),
             "application/vnd.aos.container.static-abilities.v1+json" => {
                 Ok(Self::AosContainerStaticAbilities)
             }
+            "application/vnd.aos.artifact.deployment.v1+json" => Ok(Self::AosArtifactDeployment),
             "application/vnd.aos.source-closure.v1+json" => Ok(Self::AosSourceClosure),
             "application/vnd.aos.source-closure.v1.tar+gzip" => Ok(Self::AosSourceArchive),
             "application/vnd.aos.license-report.v1+json" => Ok(Self::AosLicenseReport),
@@ -157,10 +157,10 @@ impl MediaType {
             Self::OciEmptyJson => "application/vnd.oci.empty.v1+json",
             Self::AosContainerRelease => "application/vnd.aos.container-release.v1+json",
             Self::AosNixClosure => "application/vnd.aos.nix-closure.v1+json",
-            Self::AosArtifactDeployment => "application/vnd.aos.artifact.deployment.v1+json",
             Self::AosContainerStaticAbilities => {
                 "application/vnd.aos.container.static-abilities.v1+json"
             }
+            Self::AosArtifactDeployment => "application/vnd.aos.artifact.deployment.v1+json",
             Self::AosSourceClosure => "application/vnd.aos.source-closure.v1+json",
             Self::AosSourceArchive => "application/vnd.aos.source-closure.v1.tar+gzip",
             Self::AosLicenseReport => "application/vnd.aos.license-report.v1+json",
@@ -210,8 +210,8 @@ impl MediaType {
             self,
             Self::AosContainerRelease
                 | Self::AosNixClosure
-                | Self::AosArtifactDeployment
                 | Self::AosContainerStaticAbilities
+                | Self::AosArtifactDeployment
                 | Self::AosSourceClosure
                 | Self::AosLicenseReport
                 | Self::SpdxJson

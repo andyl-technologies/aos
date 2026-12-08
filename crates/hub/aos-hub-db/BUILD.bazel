@@ -17,14 +17,18 @@ PACKAGE = aos_rust_package(
 COMMON_DEPS = [
     "//crates/artifacts/aos-oci-types:aos_oci_types",
     "//crates/core/aos-core:aos_core",
+    "//crates/hub/aos-hub-api:aos_hub_api",
     "//crates/modules/aos-module-docs:aos_module_docs",
     "//crates/registry/aos-registry-format:aos_registry_format",
     "//crates/release/aos-assessment:aos_assessment",
     "//crates/release/aos-release-format:aos_release_format",
 ] + aos_crates_deps([
+    "aes-gcm",
     "anyhow",
+    "axum",
     "base64",
     "ed25519-dalek",
+    "futures-util",
     "hex",
     "hmac",
     "rand",
@@ -38,6 +42,7 @@ COMMON_DEPS = [
     "unicode-normalization",
     "url",
     "uuid",
+    "zeroize",
 ]) + select({
     "@platforms//cpu:wasm32": [],
     "//conditions:default": [
@@ -46,7 +51,13 @@ COMMON_DEPS = [
     ],
 })
 
-SQL_FILES = glob(["src/**/*.sql"])
+SQL_FILES = glob([
+    "src/**/*.sql",
+    "src/**/*.tsv",
+    "src/**/*.sha256",
+]) + [
+    "//crates/hub/aos-hub-service:observation_sources",
+]
 
 rust_library(
     name = "aos_hub_db",
@@ -137,12 +148,21 @@ rust_library(
     ],
 )
 
+filegroup(
+    name = "direct_upload_observation_sources",
+    srcs = [
+        "src/direct_upload/authority_lookup.rs",
+        "src/direct_upload/capabilities_wire.rs",
+        "src/direct_upload/final_guard.rs",
+        "src/direct_upload/wire.rs",
+    ],
+)
+
 rust_test(
     name = "aos_hub_db_test",
     args = ["--test-threads=8"],
     crate = ":aos_hub_db",
     deps = [
-        "@aos_crates//:futures-util",
         "@aos_crates//:rusqlite",
         "@aos_crates//:tempfile",
     ],

@@ -11,10 +11,11 @@ mod common;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
-use aos_hub_model::secret_version::{ResolvedSecretVersion, SecretVersionResolver};
+use aos_hub_model::secret_version::ResolvedSecretVersion;
+use aos_hub_model::secret_version::SecretVersionResolver;
 use aos_hub_native::auth::extract::AuthState;
 use aos_hub_native::auth::jwt::JwtKeys;
-use aos_hub_native::db::{Database, DueDelivery, TokenAuth};
+use aos_hub_native::db::{Database, DueDelivery};
 use aos_hub_native::domain::{Permission, Principal, Scope};
 use aos_hub_native::server::{router, AppState};
 use aos_hub_native::webhook::{self, WebhookEvent};
@@ -188,23 +189,21 @@ async fn app_state(db: Arc<Database>) -> Arc<AppState> {
         route_reservation_keyring: None,
         container_rollout: aos_hub_service::container_rollout::ContainerRollout::all_enabled(),
         release_evidence: None,
+        supervisor: None,
+        maintenance_jobs: None,
     })
 }
 
 /// Mint a bearer JWT for `principal` scoped to `scope` with `perms`.
-fn bearer(principal: Principal, scope: &str, perms: &[Permission]) -> String {
-    let keys = JwtKeys::from_secret(TEST_JWT_SECRET);
-    keys.mint_browser_session(
-        &TokenAuth {
-            token_id: "test-token".into(),
-            owner: principal,
-            scope: Scope::parse(scope),
-            permissions: perms.to_vec(),
-            expires_at: None,
-        },
-        900,
+async fn bearer(db: &Database, principal: Principal, scope: &str, perms: &[Permission]) -> String {
+    common::current_bearer(
+        db,
+        &JwtKeys::from_secret(TEST_JWT_SECRET),
+        principal,
+        scope,
+        perms,
     )
-    .unwrap()
+    .await
 }
 
 /// POST a Connect-JSON RPC body, returning `(status, body)`.
@@ -670,14 +669,16 @@ async fn webhook_rpc_create_list_delete_with_authz() {
         .create_user("webhook-admin@acme.test", None)
         .await
         .unwrap();
-    let admin = bearer(
-        Principal::user(admin_id),
-        &org_scope,
-        &[Permission::MembersManage],
-    );
     db.grant_membership("user", admin_id, &org_scope, "admin")
         .await
         .unwrap();
+    let admin = bearer(
+        &db,
+        Principal::user(admin_id),
+        &org_scope,
+        &[Permission::MembersManage],
+    )
+    .await;
 
     for (secret_version_ref, credential_fingerprint) in [
         (
@@ -794,10 +795,16 @@ async fn webhook_rpc_create_list_delete_with_authz() {
         .create_user("webhook-viewer@acme.test", None)
         .await
         .unwrap();
-    let viewer = bearer(Principal::user(viewer_id), &org_scope, &[Permission::Read]);
     db.grant_membership("user", viewer_id, &org_scope, "viewer")
         .await
         .unwrap();
+    let viewer = bearer(
+        &db,
+        Principal::user(viewer_id),
+        &org_scope,
+        &[Permission::Read],
+    )
+    .await;
     let (status, _body) = rpc(
         &app,
         "WebhookService/PlanCreateWebhook",

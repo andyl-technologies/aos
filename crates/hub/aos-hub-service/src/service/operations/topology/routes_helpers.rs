@@ -431,6 +431,18 @@ impl RpcService {
             external_provider_resource_id,
             external_provider_revision,
         ) = Self::route_access_policy_fields(access_policy)?;
+        if spec.enabled
+            && access_policy_kind == "public"
+            && !self
+                .db
+                .surface_is_public(surface)
+                .await
+                .map_err(RpcError::internal)?
+        {
+            return Err(RpcError::FailedPrecondition(
+                "an enabled public route requires a public surface".to_string(),
+            ));
+        }
         let access_policy_digest = hex::encode(Sha256::digest(access_policy_json.as_bytes()));
         let capabilities = spec
             .capabilities
@@ -918,6 +930,25 @@ impl RpcService {
                 "route is already {}",
                 if route.enabled { "enabled" } else { "disabled" }
             )));
+        }
+        if operation == "enable" {
+            let snapshot = self
+                .db
+                .route_snapshot(&route.id)
+                .await
+                .map_err(RpcError::internal)?
+                .ok_or_else(|| RpcError::not_found("route configuration"))?;
+            if snapshot.spec.access_policy_kind == "public"
+                && !self
+                    .db
+                    .surface_is_public(route.surface)
+                    .await
+                    .map_err(RpcError::internal)?
+            {
+                return Err(RpcError::FailedPrecondition(
+                    "an enabled public route requires a public surface".to_string(),
+                ));
+            }
         }
         if operation == "delete" && route.enabled {
             return Err(RpcError::FailedPrecondition(

@@ -415,7 +415,8 @@ impl Database {
 fn fence_statements(
     input: &PrepareRegistryDeletion<'_>,
     captured_mutation_epoch: i64,
-) -> [crate::backend::CheckedStatement; 4] {
+) -> [crate::backend::CheckedStatement; 5] {
+    let next_mutation_epoch = captured_mutation_epoch.saturating_add(1);
     [
         Statement::new(
             "INSERT INTO oci_registry_state
@@ -425,6 +426,13 @@ fn fence_statements(
             vals![input.registry_id, input.now],
         )
         .unchecked(),
+        Statement::new(
+            "UPDATE oci_registry_state
+             SET mutation_epoch = mutation_epoch + 1, updated_at = ?3
+             WHERE registry_id = ?1 AND mutation_epoch = ?2",
+            vals![input.registry_id, captured_mutation_epoch, input.now],
+        )
+        .expecting(1),
         Statement::new(
             "DELETE FROM oci_registry_purge_fences
              WHERE registry_id = ?1 AND state = 'aborted'",
@@ -468,7 +476,7 @@ fn fence_statements(
             vals![
                 input.registry_id,
                 input.expected_version,
-                captured_mutation_epoch,
+                next_mutation_epoch,
                 input.now
             ],
         )
@@ -487,7 +495,7 @@ fn fence_statements(
                 input.actor_id,
                 input.operation_id,
                 input.expected_version,
-                captured_mutation_epoch,
+                next_mutation_epoch,
                 input.now
             ],
         )

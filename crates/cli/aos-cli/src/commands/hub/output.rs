@@ -118,6 +118,7 @@ macro_rules! impl_hub_cli_response {
 }
 
 impl_hub_cli_response! {
+    AbilityDeploymentReporter => "ability_deployment_reporter",
     AcceptInvitationResponse => "accept_invitation_response",
     AccessTokenResponse => "access_token_response",
     AccessTokenRetirementResponse => "access_token_retirement_response",
@@ -125,6 +126,7 @@ impl_hub_cli_response! {
     BindingCredentialResponse => "binding_credential_response",
     BindingResponse => "binding_response",
     BindingWriteRevisionResponse => "binding_write_revision_response",
+    CacheClosureResponse => "cache_closure_response",
     CacheGcDeletionJobResponse => "cache_gc_deletion_job_response",
     CacheGcGenerationResponse => "cache_gc_generation_response",
     CacheGcPlanResponse => "cache_gc_plan_response",
@@ -165,6 +167,7 @@ impl_hub_cli_response! {
     GatewayRoutePreviewResponse => "gateway_route_preview_response",
     GetBindingResponse => "get_binding_response",
     GetCacheGcPolicyResponse => "get_cache_gc_policy_response",
+    GetCacheObjectResponse => "get_cache_object_response",
     GetChangesetResponse => "get_changeset_response",
     GetChannelResponse => "get_channel_response",
     GetImageResponse => "get_image_response",
@@ -216,6 +219,7 @@ impl_hub_cli_response! {
     ListImagesResponse => "list_images_response",
     ListInstanceOciRoutesResponse => "list_instance_oci_routes_response",
     ListInvitationsResponse => "list_invitations_response",
+    ListMembershipsResponse => "list_memberships_response",
     ListNetworkPoliciesResponse => "list_network_policies_response",
     ListNetworkPolicyRevisionsResponse => "list_network_policy_revisions_response",
     ListObjectPresenceResponse => "list_object_presence_response",
@@ -273,6 +277,8 @@ impl_hub_cli_response! {
     ServiceAccountResponse => "service_account_response",
     SigningKeyResponse => "signing_key_response",
     SigningKeyUsageResponse => "signing_key_usage_response",
+    StorageAuthorityDecisionResponse => "storage_authority_decision_response",
+    StorageAuthorityProjection => "storage_authority_projection",
     TestPlacementPolicyRevisionResponse => "test_placement_policy_revision_response",
     TopologyDefaultsResponse => "topology_defaults_response",
     TopologyPlanResponse => "topology_plan_response",

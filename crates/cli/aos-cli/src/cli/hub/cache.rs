@@ -48,6 +48,11 @@ pub enum HubCacheCmd {
         #[command(subcommand)]
         command: HubCacheRootCmd,
     },
+    /// Search and inspect cached store objects and closures
+    Objects {
+        #[command(subcommand)]
+        command: HubCacheObjectsCmd,
+    },
     /// Manage manual-root leases
     Lease {
         #[command(subcommand)]
@@ -732,5 +737,39 @@ pub enum HubCacheIntegrationCmd {
         cache: String,
         #[arg(long)]
         registry: String,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum HubCacheObjectsCmd {
+    /// Search cached store objects by hash or store-path substring
+    Search {
+        #[command(flatten)]
+        access: HubAccessArgs,
+        /// Qualified cache ref (`<org>/<cache>`) or stable id
+        cache: String,
+        /// Optional search substring
+        #[arg(long, default_value = "")]
+        query: String,
+        #[command(flatten)]
+        pagination: HubPaginationArgs,
+    },
+    /// Show metadata for one cached store object
+    Show {
+        #[command(flatten)]
+        access: HubAccessArgs,
+        /// Qualified cache ref (`<org>/<cache>`) or stable id
+        cache: String,
+        /// Nix store hash (32-char nixbase32)
+        store_hash: String,
+    },
+    /// Inspect the transitive reference closure of one cached store object
+    Closure {
+        #[command(flatten)]
+        access: HubAccessArgs,
+        /// Qualified cache ref (`<org>/<cache>`) or stable id
+        cache: String,
+        /// Nix store hash (32-char nixbase32)
+        store_hash: String,
     },
 }

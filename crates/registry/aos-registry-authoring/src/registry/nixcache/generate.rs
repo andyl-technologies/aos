@@ -659,18 +659,22 @@ pub(super) fn compress_nar_to_file(
         writer.finish().context("flushing compressed NAR")
     });
 
-    if let Err(err) = dump.finish() {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(err);
-    }
-
+    // A failed destination write leaves unread bytes in the pipe. Drop `dump`
+    // before returning so its process group is killed and reaped without
+    // blocking or masking the original write error.
     let digest = match digest {
         Ok(digest) => digest,
         Err(err) => {
+            drop(dump);
             let _ = std::fs::remove_file(&tmp);
             return Err(err);
         }
     };
+
+    if let Err(err) = dump.finish() {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err);
+    }
 
     std::fs::rename(&tmp, dest)
         .with_context(|| format!("renaming {} -> {}", tmp.display(), dest.display()))?;
@@ -689,18 +693,21 @@ pub(super) fn dump_nar_to_file(store_path: &str, dest: &Path) -> Result<(String,
     let copy_result = io::copy(&mut dump, &mut writer).context("copying plain NAR stream");
     let digest = copy_result.and_then(|_| writer.finish().context("flushing plain NAR"));
 
-    if let Err(err) = dump.finish() {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(err);
-    }
-
+    // Plain NARs have the same producer pipe as compressed NARs; drop `dump`
+    // to terminate and reap the producer before returning the write error.
     let digest = match digest {
         Ok(digest) => digest,
         Err(err) => {
+            drop(dump);
             let _ = std::fs::remove_file(&tmp);
             return Err(err);
         }
     };
+
+    if let Err(err) = dump.finish() {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err);
+    }
     std::fs::rename(&tmp, dest)
         .with_context(|| format!("renaming {} -> {}", tmp.display(), dest.display()))?;
     Ok(digest)

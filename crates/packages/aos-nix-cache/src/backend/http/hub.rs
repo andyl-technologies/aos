@@ -53,7 +53,7 @@ pub(super) async fn create_object_upload(
     .to_string();
     let mut req = TransferRequest::post(&url, body.into_bytes());
     add_connect_json_headers(&mut req);
-    let req = transport.add_headers(req);
+    let req = transport.add_headers(req).await?;
     let result = transport.engine.execute(req).await?;
     anyhow::ensure!(
         result.status < 400,
@@ -85,7 +85,7 @@ pub(super) async fn upload_to_admitted_url(
     // stay on the Hub control origin and require the caller's normal auth.
     let req = TransferRequest::put(url, data.to_vec());
     let req = if transport.is_hub_proxy_url(url) {
-        transport.add_headers(req)
+        transport.add_headers(req).await?
     } else {
         req
     };
@@ -125,7 +125,7 @@ pub(super) async fn create_object_uploads(
     .to_string();
     let mut req = TransferRequest::post(&url, body.into_bytes());
     add_connect_json_headers(&mut req);
-    let req = transport.add_headers(req);
+    let req = transport.add_headers(req).await?;
     let result = transport.engine.execute(req).await?;
     anyhow::ensure!(
         result.status < 400,
@@ -197,7 +197,10 @@ pub(super) async fn register_narinfos(
     .to_string();
     let mut req = TransferRequest::post(&url, body.into_bytes());
     add_connect_json_headers(&mut req);
-    let result = transport.engine.execute(transport.add_headers(req)).await?;
+    let result = transport
+        .engine
+        .execute(transport.add_headers(req).await?)
+        .await?;
     anyhow::ensure!(
         result.status < 400,
         "registering cache narinfos failed with HTTP {}: {}",
@@ -227,7 +230,7 @@ pub(super) async fn put_admitted_static_file(
         sha256,
     );
     let req = if transport.is_hub_proxy_url(admitted_url) {
-        transport.add_headers(req)
+        transport.add_headers(req).await?
     } else {
         req
     };
@@ -263,7 +266,7 @@ pub(super) async fn initiate_multipart(
     };
     let mut req = TransferRequest::post(&url, serde_json::to_vec(&body)?);
     add_connect_json_headers(&mut req);
-    let req = transport.add_headers(req);
+    let req = transport.add_headers(req).await?;
     let result = transport
         .engine
         .execute(req)
@@ -301,7 +304,7 @@ pub(super) async fn upload_part(
     );
     let mut req = TransferRequest::put(&url, data.to_vec());
     add_static_metadata_headers(&mut req, Some("application/x-nix-nar"), None, None, None);
-    let req = transport.add_headers(req);
+    let req = transport.add_headers(req).await?;
     let result = match transport.engine.execute(req).await {
         Ok(result) => result,
         Err(error)
@@ -356,7 +359,7 @@ pub(super) async fn complete_multipart(
     }))?;
     let mut req = TransferRequest::post(&url, payload);
     add_connect_json_headers(&mut req);
-    let req = transport.add_headers(req);
+    let req = transport.add_headers(req).await?;
     let result = match transport.engine.execute(req).await {
         Ok(result) => result,
         Err(error)
@@ -394,7 +397,7 @@ pub(super) async fn abort_multipart(
         serde_json::to_vec(&serde_json::json!({ "uploadId": upload_id }))?,
     );
     add_connect_json_headers(&mut req);
-    let req = transport.add_headers(req);
+    let req = transport.add_headers(req).await?;
     let result = transport
         .engine
         .execute(req)

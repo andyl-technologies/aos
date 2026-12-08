@@ -85,6 +85,8 @@ pub struct ReleaseAdvanceArgs {
     pub work: Option<PathBuf>,
     /// Explicit maintainer configuration file override.
     pub config: Option<PathBuf>,
+    /// Optional Hub direct-upload policy and retry-journal overrides.
+    pub direct_upload: aos_hub_client::DirectUploadOptions,
 }
 
 /// Options for publishing a previously uploaded destination.
@@ -98,6 +100,8 @@ pub struct ReleaseDestinationArgs {
     pub work: Option<PathBuf>,
     /// Explicit maintainer configuration file override.
     pub config: Option<PathBuf>,
+    /// Optional Hub direct-upload policy and retry-journal overrides.
+    pub direct_upload: aos_hub_client::DirectUploadOptions,
 }
 
 /// Options selecting a release work directory and maintainer configuration.
@@ -472,6 +476,8 @@ pub struct ReleaseBootstrapArgs {
     pub config: Option<PathBuf>,
     /// New bootstrap evidence output directory.
     pub output: PathBuf,
+    /// Optional Hub direct-upload policy and retry-journal overrides.
+    pub direct_upload: aos_hub_client::DirectUploadOptions,
 }
 
 /// TUF timestamp renewal and publication subcommands.
@@ -510,6 +516,8 @@ pub struct ReleaseTimestampPublishArgs {
     pub config: Option<PathBuf>,
     /// New timestamp publication evidence directory.
     pub output: PathBuf,
+    /// Optional Hub direct-upload policy and retry-journal overrides.
+    pub direct_upload: aos_hub_client::DirectUploadOptions,
 }
 
 /// Options for signing a fresh TUF timestamp.
@@ -850,6 +858,8 @@ pub struct ReleasePublishArgs {
     pub config: Option<PathBuf>,
     /// New receipt-and-journal output directory.
     pub output: PathBuf,
+    /// Optional Hub direct-upload policy and retry-journal overrides.
+    pub direct_upload: aos_hub_client::DirectUploadOptions,
 }
 
 /// Options for executing and signing one destination's qualification phase.

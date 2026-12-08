@@ -58,7 +58,6 @@
   advancedSpec = builtins.readFile ../../docs/engineering/crucible/exploration.md;
   defaultChecks = builtins.readFile ./default.nix;
 
-
   inherit (import ./_lib.nix {inherit lib;}) hasInfix failuresFor;
 
   forbiddenCallbackApis = [

@@ -33,6 +33,7 @@ fn verified_release_inventory_is_closed_sorted_and_rejects_missing_layers() {
     let release = support::add_signed_release_graph(&fixture);
     let graph = aos_oci::registry::verified_release_graph(fixture.root(), &release)
         .expect("complete graph inventory");
+    // The signed graph includes the Native abilities manifest and its payload.
     assert_eq!(graph.len(), 20);
     assert!(graph.windows(2).all(|pair| pair[0].digest < pair[1].digest));
     assert!(
@@ -125,6 +126,11 @@ async fn interrupted_signed_release_graph_resumes_offsets_and_withholds_all_tags
 #[tokio::test]
 async fn signed_release_push_uploads_every_evidence_object_by_digest_only() {
     let harness = TestHarness::for_push(None).await;
+    harness
+        .registry
+        .state
+        .patch_delay_millis
+        .store(20, Ordering::SeqCst);
     let release = support::add_signed_release_graph(&harness.fixture);
     let reference = harness.registry.digest_reference(&release.oci.index.digest);
     let client = RegistryClient::new(&reference, Some(&harness.registry.origin), None)
@@ -139,12 +145,45 @@ async fn signed_release_push_uploads_every_evidence_object_by_digest_only() {
         .expect("complete signed graph push");
     assert_eq!(pushed.root_index_digest, release.oci.index.digest);
     assert_eq!(pushed.object_count, 20);
+    let parallel = harness
+        .registry
+        .state
+        .peak_delayed_patches
+        .load(Ordering::SeqCst);
+    assert!(parallel >= 2, "independent blobs must overlap");
+    assert!(
+        parallel <= 4,
+        "legacy uploads must respect their slot limit"
+    );
+    assert_eq!(
+        harness
+            .registry
+            .state
+            .active_delayed_patches
+            .load(Ordering::SeqCst),
+        0
+    );
+
+    let events = harness.registry.state.events();
+    let first_manifest = events
+        .iter()
+        .position(|event| event.starts_with("PUT:/v2/aos/manifests/"))
+        .expect("immutable documents published");
+    assert!(
+        events[first_manifest..]
+            .iter()
+            .all(|event| !event.contains("/blobs/uploads/"))
+    );
 
     for descriptor in [
         &release.oci.index,
         &release.oci.platform_manifests[0],
         &release.nix.closure,
-        &release.evidence.abilities,
+        release
+            .evidence
+            .abilities
+            .as_ref()
+            .expect("legacy abilities fixture"),
         &release.evidence.sbom,
         &release.evidence.source,
         &release.evidence.license,
@@ -571,6 +610,22 @@ async fn duplicate_blobs_are_reused_and_cross_repository_mounts_use_both_grants(
             .iter()
             .any(|event| event.starts_with("PATCH:/v2/aos/blobs/uploads/")),
         "events: {events:?}"
+    );
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| event.starts_with("manifest:sha256:"))
+            .count(),
+        2,
+        "the immutable manifest and index are each published once: {events:?}"
+    );
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| event.as_str() == "manifest:latest")
+            .count(),
+        2,
+        "each publication still commits its tag: {events:?}"
     );
 
     assert!(harness.registry.state.token_scopes().iter().any(|scopes| {

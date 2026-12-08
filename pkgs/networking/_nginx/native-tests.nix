@@ -21,7 +21,8 @@
       scope = ["test" "nginx"];
       packages = [self];
       operatorModules = [{aos.services.nginx = documentSettings;}];
-    }).config;
+    })
+    .config;
   managedDocuments = (evaluate (documentSettings // {enable = true;})).config;
   standaloneDirectories = standalone.aos.abilities.filesystem.operations.directory.effects;
   documentDirectory = relativePath: standaloneDirectories."nginx-document-${builtins.hashString "sha256" relativePath}";

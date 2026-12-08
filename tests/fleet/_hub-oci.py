@@ -1619,8 +1619,8 @@ publisher.fail(hub_command(
 # The native Hub inventories the public placement on its maintenance tick.
 # The placement holds the seeded keys plus the published binary cache and
 # git objects, yet a complete generation bound to the current mutation
-# epoch must have paged exactly one object per checkpoint and only the
-# blobs: its page count and object count both equal the blob count on disk.
+# epoch must have enumerated only the blobs, paging at INVENTORY_PAGE_SIZE
+# (16) objects per checkpoint.
 for key in SEEDED_NON_OCI_KEYS:
     hub.succeed(f"test -f {PUBLIC_PLACEMENT_ROOT}/{key}")
 hub.succeed(
@@ -1653,9 +1653,10 @@ state, page_count, object_count, started_at = hub.succeed(
     f"{SQLITE} {shlex.quote(CURRENT_INVENTORY_QUERY)}"
 ).split()
 inventory = (state, int(page_count), int(object_count), int(started_at))
+expected_pages = (blob_count + 15) // 16
 assert inventory[0] == "complete", inventory
 assert inventory[3] >= inventory_seeded_at, (inventory, inventory_seeded_at)
-assert inventory[1] == blob_count, (inventory, blob_count)
+assert inventory[1] == expected_pages, (inventory, expected_pages, blob_count)
 assert inventory[2] == blob_count, (inventory, blob_count)
 
 # A plan created only to inspect blockers must not hold registry deletion

@@ -109,6 +109,7 @@ pub async fn run(command: &ContainerCommand, verbose: u8, printer: &Printer) -> 
             .await
         }
         ContainerCommand::Push {
+            direct,
             source,
             reference,
             platform,
@@ -124,6 +125,7 @@ pub async fn run(command: &ContainerCommand, verbose: u8, printer: &Printer) -> 
                 mount_from,
                 hub.as_deref(),
                 resolved_token.as_deref(),
+                direct,
                 verbose,
                 printer,
             )
@@ -139,6 +141,7 @@ pub async fn run(command: &ContainerCommand, verbose: u8, printer: &Printer) -> 
             output,
         } => finalize_signature(inputs, signer, signature, output, printer),
         ContainerCommand::Publish {
+            direct,
             name,
             reference,
             release,
@@ -158,6 +161,7 @@ pub async fn run(command: &ContainerCommand, verbose: u8, printer: &Printer) -> 
         } => {
             publish(
                 PublishInput {
+                    direct,
                     name,
                     reference,
                     release_path: release,
@@ -740,7 +744,11 @@ mod tests {
                 closure: evidence_descriptor(MediaType::AosNixClosure, "closure"),
             },
             evidence: ContainerReferrers {
-                abilities: evidence_descriptor(MediaType::AosContainerStaticAbilities, "abilities"),
+                deployment: None,
+                abilities: Some(evidence_descriptor(
+                    MediaType::AosContainerStaticAbilities,
+                    "abilities",
+                )),
                 sbom: evidence_descriptor(MediaType::SpdxJson, "sbom"),
                 source: evidence_descriptor(MediaType::AosSourceClosure, "source"),
                 license: evidence_descriptor(MediaType::AosLicenseReport, "license"),

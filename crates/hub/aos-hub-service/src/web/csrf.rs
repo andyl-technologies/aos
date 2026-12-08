@@ -54,10 +54,23 @@ pub fn mint_csrf_token(session_secret: &str) -> String {
     aos_hub_model::auth::token::sha256_hex(&format!("aos-csrf:{session_secret}"))
 }
 
-/// Verifies a CSRF synchronizer token against a session secret.
+/// Verifies a CSRF synchronizer token against a session secret using a
+/// constant-time byte comparison.
 #[must_use]
 pub fn verify_csrf_token(session_secret: &str, token: &str) -> bool {
-    mint_csrf_token(session_secret) == token
+    let expected = mint_csrf_token(session_secret);
+    constant_time_eq(expected.as_bytes(), token.as_bytes())
+}
+
+fn constant_time_eq(expected: &[u8], supplied: &[u8]) -> bool {
+    if expected.len() != supplied.len() {
+        return false;
+    }
+    let mut diff = 0_u8;
+    for (&lhs, &rhs) in expected.iter().zip(supplied.iter()) {
+        diff |= lhs ^ rhs;
+    }
+    std::hint::black_box(diff) == 0
 }
 
 #[cfg(test)]
@@ -70,6 +83,14 @@ mod tests {
         assert!(verify_csrf_token("session-secret", &token));
         assert!(!verify_csrf_token("other-secret", &token));
         assert!(!verify_csrf_token("session-secret", "garbage"));
+        assert!(!verify_csrf_token("session-secret", ""));
+        let mut flipped = token.clone().into_bytes();
+        let last = flipped.len() - 1;
+        flipped[last] ^= 0x01;
+        assert!(!verify_csrf_token(
+            "session-secret",
+            std::str::from_utf8(&flipped).unwrap_or("x")
+        ));
     }
 
     #[test]

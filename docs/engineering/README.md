@@ -171,6 +171,9 @@ makes it. The [code style guide](code-style.md#documentation) gives the rules.
   candidates and their publication boundaries.
 - [Web surface](registry/web-surface.md) covers the static pages and optional
   WASM application a registry serves.
+- [External mirror destinations](registry/external-mirrors.md) covers external
+  S3 destination requirements, publication fencing, retained cleanup, and local
+  functional qualification for Git registry mirrors.
 - [Implementation](registry/implementation.md) maps the design onto the
   producer, consumer, and shared wire-format crates.
 - [Comparison with APT](registry/apt-comparison.md) gives the design rationale
@@ -203,6 +206,10 @@ makes it. The [code style guide](code-style.md#documentation) gives the rules.
 - [Runtime](hub/runtime.md) covers the shared application core, runtime ports,
   the database backend, the native and Worker runtimes, and the Worker
   outbound boundary.
+- [Hybrid runtime topology](hub/hybrid/README.md) covers the Native + Cloudflare
+  Workers hybrid mode: edge ingress, PostgreSQL authority, the bounded
+  storage-work protocol, direct uploads, physical storage authority, and
+  qualification gates.
 
 ## Release publishing
 

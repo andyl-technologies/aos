@@ -111,6 +111,8 @@ pub enum ContainerCommand {
     },
     /// Push a verified definition or local OCI artifact
     Push {
+        #[command(flatten)]
+        direct: super::DirectUploadArgs,
         /// Container definition name or local OCI path
         source: String,
         /// AUTHORITY/REPOSITORY[:TAG|@DIGEST]
@@ -156,6 +158,8 @@ pub enum ContainerCommand {
     },
     /// Finalize a complete graph from an indexed signed AOS release
     Publish {
+        #[command(flatten)]
+        direct: super::DirectUploadArgs,
         /// Container definition name
         name: String,
         /// AUTHORITY/[REGISTRY-SLUG/]REPOSITORY[:TAG|@DIGEST]

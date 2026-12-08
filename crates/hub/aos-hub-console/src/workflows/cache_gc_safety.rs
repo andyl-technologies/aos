@@ -9,6 +9,7 @@ use leptos::ev::SubmitEvent;
 use leptos::prelude::*;
 
 use crate::components::{HashValue, HelpTooltip, InlineError, ReviewedPlanCard, StatusBadge};
+use crate::formatting::format_utc_timestamp;
 use crate::mutation::{idempotency_key, PendingPlan};
 use crate::transport::ApiClient;
 
@@ -21,6 +22,7 @@ pub(super) fn GcSafetyControls(
     exact_plan: RwSignal<Option<aos_hub_api::CacheGcPlan>>,
     acknowledgement_required: bool,
 ) -> impl IntoView {
+    let can_execute = client.allows("cache.gc.execute");
     let ack_client = client.clone();
     let ack_cache = cache_id.clone();
     view! {
@@ -28,7 +30,7 @@ pub(super) fn GcSafetyControls(
             <details class="panel advanced-controls"><summary>"Load an existing candidate plan"</summary>
                 <GcPlanInspector client=client cache_id=cache_id selected=exact_plan/>
             </details>
-            {move || if acknowledgement_required {
+            {move || if acknowledgement_required && can_execute {
                 exact_plan.get().map(|plan| view! {
                     <FirstSweepAcknowledgement client=ack_client.clone() cache_id=ack_cache.clone() generation_version=generation_version.clone() gc_plan_id=plan.plan_id/>
                 }).into_any()
@@ -115,7 +117,7 @@ pub(super) fn GcPlanDetail(plan: aos_hub_api::CacheGcPlan) -> impl IntoView {
                 <div><span>"Root set"</span><code>{plan.root_set_version}</code></div>
                 <div><span>"Object set"</span><code>{plan.object_set_version}</code></div>
                 <div><span>"Topology"</span><code>{plan.topology_version}</code></div>
-                <div><span>"Expires"</span><strong>{plan.expires_at}</strong></div>
+                <div><span>"Expires"</span><strong>{format_utc_timestamp(plan.expires_at, "no expiry")}</strong></div>
             </div>
             <h4>{format!("{} object candidates", plan.candidates.len())}</h4>
             <div class="compact-list">

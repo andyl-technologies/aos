@@ -9,7 +9,7 @@ use super::plan_model::{
     canonical_digest, oci_gc_grace_cutoff, EffectivePolicy, FrozenCandidate, FrozenRoot,
     PlanBlocker,
 };
-use super::{OCI_GC_MAX_CANDIDATES, OCI_GC_MAX_OBJECTS};
+use super::{OCI_GC_MAX_CANDIDATES, OCI_GC_MAX_OBJECTS, OCI_GC_SCAN_PAGE_SIZE};
 use crate::db::Database;
 
 impl Database {
@@ -24,66 +24,106 @@ impl Database {
         let history_seconds = i64::try_from(policy.deleted_tag_history_seconds)
             .context("OCI tag-history retention exceeds int64")?;
         let cutoff = now.saturating_sub(history_seconds);
-        let rows = self
-            .backend
-            .query(
-                "SELECT repository_id, name, prior_digest, next_digest,
-                        source_kind, changed_at, id
-                 FROM oci_tag_history history WHERE registry_id = ?1
-                   AND (history.changed_at >= ?2
-                     OR (history.source_kind = 'manual' AND
-                       (SELECT COUNT(*) FROM oci_tag_history newer
-                        WHERE newer.repository_id = history.repository_id
-                          AND newer.name = history.name
-                          AND newer.source_kind = 'manual'
-                          AND (newer.changed_at > history.changed_at
-                            OR (newer.changed_at = history.changed_at
-                              AND newer.id >= history.id))) <= ?3))
-                 ORDER BY repository_id, name, changed_at DESC, id DESC
-                 LIMIT ?4",
-                &vals![
-                    registry_id,
-                    cutoff,
-                    i64::from(policy.recent_manual_tag_revisions),
-                    i64::try_from(OCI_GC_MAX_OBJECTS + 1)?
-                ],
-            )
-            .await?;
-        if rows.len() > OCI_GC_MAX_OBJECTS {
-            bail!("retained OCI tag history exceeds the object bound");
-        }
+        let page_limit = i64::try_from(OCI_GC_SCAN_PAGE_SIZE)?;
         let mut manual_seen: BTreeMap<(i64, String), u32> = BTreeMap::new();
-        for row in &rows {
-            let repository_id: i64 = row.get(0)?;
-            let name: String = row.get(1)?;
-            let source_kind: String = row.get(4)?;
-            let changed_at: i64 = row.get(5)?;
-            let history_id: String = row.get(6)?;
-            let recent_by_age = changed_at >= cutoff;
-            let recent_manual = if source_kind == "manual" {
-                let count = manual_seen
-                    .entry((repository_id, name.clone()))
-                    .or_default();
-                *count += 1;
-                *count <= policy.recent_manual_tag_revisions
-            } else {
-                false
+        let mut scanned = 0_usize;
+        let mut cursor: Option<(i64, String, i64, String)> = None;
+        loop {
+            let (after_repo, after_name, after_changed, after_id) = match &cursor {
+                Some((repo, name, changed, id)) => (
+                    Some(*repo),
+                    Some(name.as_str()),
+                    Some(*changed),
+                    Some(id.as_str()),
+                ),
+                None => (None, None, None, None),
             };
-            if !(recent_by_age || recent_manual) {
-                continue;
+            let rows = self
+                .backend
+                .query(
+                    "SELECT repository_id, name, prior_digest, next_digest,
+                            source_kind, changed_at, id
+                     FROM oci_tag_history history WHERE registry_id = ?1
+                       AND (history.changed_at >= ?2
+                         OR (history.source_kind = 'manual' AND
+                           (SELECT COUNT(*) FROM oci_tag_history newer
+                            WHERE newer.repository_id = history.repository_id
+                              AND newer.name = history.name
+                              AND newer.source_kind = 'manual'
+                              AND (newer.changed_at > history.changed_at
+                                OR (newer.changed_at = history.changed_at
+                                  AND newer.id >= history.id))) <= ?3))
+                       AND (CAST(?4 AS BIGINT) IS NULL
+                         OR history.repository_id > ?4
+                         OR (history.repository_id = ?4 AND (
+                           history.name > ?5
+                           OR (history.name = ?5 AND (
+                             history.changed_at < ?6
+                             OR (history.changed_at = ?6 AND history.id < ?7)
+                           ))
+                         )))
+                     ORDER BY repository_id, name, changed_at DESC, id DESC
+                     LIMIT ?8",
+                    &vals![
+                        registry_id,
+                        cutoff,
+                        i64::from(policy.recent_manual_tag_revisions),
+                        after_repo,
+                        after_name,
+                        after_changed,
+                        after_id,
+                        page_limit
+                    ],
+                )
+                .await?;
+            if rows.is_empty() {
+                break;
             }
-            for digest in [row.get::<Option<String>>(2)?, row.get::<Option<String>>(3)?]
-                .into_iter()
-                .flatten()
-            {
-                roots.insert(FrozenRoot {
-                    kind: "tag_history".into(),
-                    digest: canonical_digest(digest)?,
-                    source_id: history_id.clone(),
-                    // History retains the registry-global bytes and closure.
-                    // The original repository link may be removed independently.
-                    repository_id: None,
-                });
+            for row in &rows {
+                scanned = scanned
+                    .checked_add(1)
+                    .context("OCI tag-history scan count overflowed")?;
+                if scanned > OCI_GC_MAX_OBJECTS {
+                    bail!("retained OCI tag history exceeds the object bound");
+                }
+                let repository_id: i64 = row.get(0)?;
+                let name: String = row.get(1)?;
+                let source_kind: String = row.get(4)?;
+                let changed_at: i64 = row.get(5)?;
+                let history_id: String = row.get(6)?;
+                cursor = Some((repository_id, name.clone(), changed_at, history_id.clone()));
+                let recent_by_age = changed_at >= cutoff;
+                let recent_manual = if source_kind == "manual" {
+                    let count = manual_seen
+                        .entry((repository_id, name.clone()))
+                        .or_default();
+                    *count += 1;
+                    *count <= policy.recent_manual_tag_revisions
+                } else {
+                    false
+                };
+                if !(recent_by_age || recent_manual) {
+                    continue;
+                }
+                for digest in [row.get::<Option<String>>(2)?, row.get::<Option<String>>(3)?]
+                    .into_iter()
+                    .flatten()
+                {
+                    roots.insert(FrozenRoot {
+                        kind: "tag_history".into(),
+                        digest: canonical_digest(digest)?,
+                        source_id: history_id.clone(),
+                        // History retains the registry-global bytes and closure.
+                        // The original repository link may be removed independently.
+                        repository_id: None,
+                    });
+                    if roots.len() > OCI_GC_MAX_OBJECTS {
+                        bail!("OCI GC hard-root set exceeds the {OCI_GC_MAX_OBJECTS}-object bound");
+                    }
+                }
+            }
+            if rows.len() < OCI_GC_SCAN_PAGE_SIZE {
+                break;
             }
         }
         Ok(())
@@ -122,7 +162,7 @@ impl Database {
                        AND object.lifecycle_state = 'active'
                        AND stored_blob.unreferenced_since IS NOT NULL
                        AND stored_blob.unreferenced_since <= ?2
-                       AND (?3 IS NULL OR stored_blob.digest > ?3)
+                       AND (CAST(?3 AS VARCHAR) IS NULL OR stored_blob.digest > ?3)
                        AND NOT EXISTS (SELECT 1 FROM oci_descriptor_edges inbound
                          JOIN oci_blobs source
                            ON source.registry_id = inbound.registry_id
@@ -170,25 +210,45 @@ impl Database {
                     });
                     continue;
                 }
-                let repository_rows = self
-                    .backend
-                    .query(
-                        "SELECT repository.id, repository.name
-                         FROM oci_repository_objects link JOIN oci_repositories repository
-                           ON repository.id = link.repository_id
-                          AND repository.registry_id = link.registry_id
-                         WHERE link.registry_id = ?1 AND link.digest = ?2
-                         ORDER BY repository.name, repository.id LIMIT ?3",
-                        &vals![registry_id, digest, i64::try_from(OCI_GC_MAX_OBJECTS + 1)?],
-                    )
-                    .await?;
-                if repository_rows.len() > OCI_GC_MAX_OBJECTS {
-                    bail!("OCI GC candidate repository set exceeds the object bound");
+                let mut repositories = Vec::new();
+                let mut repo_cursor: Option<(String, i64)> = None;
+                let repo_page_limit = i64::try_from(OCI_GC_SCAN_PAGE_SIZE)?;
+                loop {
+                    let (after_name, after_id) = match &repo_cursor {
+                        Some((name, id)) => (Some(name.as_str()), Some(*id)),
+                        None => (None, None),
+                    };
+                    let repository_rows = self
+                        .backend
+                        .query(
+                            "SELECT repository.id, repository.name
+                             FROM oci_repository_objects link JOIN oci_repositories repository
+                               ON repository.id = link.repository_id
+                              AND repository.registry_id = link.registry_id
+                             WHERE link.registry_id = ?1 AND link.digest = ?2
+                               AND (CAST(?3 AS VARCHAR) IS NULL
+                                 OR repository.name > ?3
+                                 OR (repository.name = ?3 AND repository.id > ?4))
+                             ORDER BY repository.name, repository.id LIMIT ?5",
+                            &vals![registry_id, digest, after_name, after_id, repo_page_limit],
+                        )
+                        .await?;
+                    if repository_rows.is_empty() {
+                        break;
+                    }
+                    for repository in &repository_rows {
+                        let repo_id: i64 = repository.get(0)?;
+                        let repo_name: String = repository.get(1)?;
+                        repo_cursor = Some((repo_name.clone(), repo_id));
+                        repositories.push((repo_id, repo_name));
+                        if repositories.len() > OCI_GC_MAX_OBJECTS {
+                            bail!("OCI GC candidate repository set exceeds the object bound");
+                        }
+                    }
+                    if repository_rows.len() < OCI_GC_SCAN_PAGE_SIZE {
+                        break;
+                    }
                 }
-                let repositories = repository_rows
-                    .iter()
-                    .map(|repository| Ok((repository.get(0)?, repository.get(1)?)))
-                    .collect::<Result<Vec<_>>>()?;
                 let byte_size = u64::try_from(row.get::<i64>(2)?)
                     .context("persisted OCI candidate size is negative")?;
                 let unreferenced_since: i64 = row.get(6)?;

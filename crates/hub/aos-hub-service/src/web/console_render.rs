@@ -25,8 +25,12 @@ use aos_hub_model::clock::Instant;
 use std::fmt::Write as _;
 use std::sync::{OnceLock, RwLock};
 
-use crate::web::render::{authenticated_navigation, escape, masthead, table as render_table};
-use aos_hub_db::db::{ChannelSummary, WebauthnCredentialRecord};
+use crate::web::render::authenticated_navigation;
+use crate::web::render::escape;
+use crate::web::render::masthead;
+use crate::web::render::table as render_table;
+use aos_hub_db::db::ChannelSummary;
+use aos_hub_db::db::WebauthnCredentialRecord;
 use aos_hub_model::domain::Permission;
 
 /// Items per page for the console's paginated lists (orgs, members, tokens,
@@ -750,74 +754,107 @@ pub fn channel_grid_pre(channel: &ChannelSummary) -> String {
 
 // -- console page builders --------------------------------------------------
 
-/// The login page: an email + password form, a one-time email-link form, and
-/// an optional "Sign in with a passkey" button.
+/// Display options for the no-JS login ceremony rendered by [`login_page`].
+#[derive(Clone, Debug)]
+pub struct LoginPageOptions<'a> {
+    /// Inline error shown above the sign-in forms.
+    pub error: Option<&'a str>,
+    /// Per-request CSP nonce enabling the inline passkey sign-in button.
+    pub passkey_nonce: Option<&'a str>,
+    /// Validated same-origin destination carried through authentication.
+    pub next: Option<&'a str>,
+    /// Whether the deployment currently permits email + password sign-in.
+    pub password_login_enabled: bool,
+    /// Explicit `?mode=magic` bypass for optional-SSO domains.
+    pub magic_mode: bool,
+    /// Optional email prefill carried from an optional-SSO fallback link.
+    pub email_prefill: Option<&'a str>,
+}
+
+impl Default for LoginPageOptions<'_> {
+    fn default() -> Self {
+        Self {
+            error: None,
+            passkey_nonce: None,
+            next: None,
+            password_login_enabled: true,
+            magic_mode: false,
+            email_prefill: None,
+        }
+    }
+}
+
+/// The login page: an optional email + password form, a one-time email-link
+/// form, and an optional "Sign in with a passkey" button.
 ///
-/// `error` renders an inline error (e.g. a malformed address or a failed
-/// password attempt). The forms `POST` anonymously — `/login/password` for the
-/// password sign-in, `/login` for the magic link — and carry no CSRF token
-/// because the caller is anonymous (no ambient cookie to forge against).
+/// `options.error` renders an inline error (e.g. a malformed address or a
+/// failed password attempt). The forms `POST` anonymously — `/login/password`
+/// for the password sign-in, `/login` for the magic link — and carry no CSRF
+/// token because the caller is anonymous (no ambient cookie to forge against).
 ///
-/// Three no-JS sign-in routes are offered side by side so the page is clear:
+/// Up to three no-JS sign-in routes are offered side by side:
 ///
-/// - **password** — email + password fields posting to `/login/password`.
-///   When a user has no password set the attempt fails generically, never
-///   revealing whether the email exists.
-/// - **email link** — the email-only magic-link form posting to `/login`.
-/// - **passkey** — only when `passkey_nonce` is `Some` (see below).
-///
-/// `passkey_nonce` is `Some(nonce)` on the canonical `GET /login` render, where
-/// the handler also sets a `script-src 'nonce-…'` CSP: it adds a passkey button
-/// and the first-party inline script that drives `navigator.credentials.get`.
-/// It is `None` on no-JS error re-renders, which still show the password and
-/// email forms (a plain reload restores the passkey button). `next` is a
-/// handler-validated same-origin path carried by every sign-in method.
+/// - **password** — email + password fields posting to `/login/password`,
+///   hidden when `options.password_login_enabled` is `false`.
+/// - **email link** — the email-only magic-link form posting to `/login`. When
+///   `options.magic_mode` is `true`, a hidden `mode=magic` field bypasses the
+///   optional-SSO prompt (never enforced SSO).
+/// - **passkey** — only when `options.passkey_nonce` is `Some`.
 #[must_use]
-pub fn login_page(
-    error: Option<&str>,
-    passkey_nonce: Option<&str>,
-    next: Option<&str>,
-    started: Instant,
-) -> String {
+pub fn login_page(options: &LoginPageOptions<'_>, started: Instant) -> String {
     let mut body = String::from("<h1>Log in</h1>\n");
-    if let Some(error) = error {
+    if let Some(error) = options.error {
         let _ = writeln!(body, "<p class=\"bad\">{}</p>", escape(error));
     }
-    // Email + password sign-in.
-    let next_field = next.map_or_else(String::new, |path| {
+    let next_field = options.next.map_or_else(String::new, |path| {
         format!(
             "<input type=\"hidden\" name=\"next\" value=\"{}\">\n",
             escape(path)
         )
     });
+    let email_value = options.email_prefill.map_or_else(String::new, |email| {
+        format!(" value=\"{}\"", escape(email))
+    });
+    if options.password_login_enabled && !options.magic_mode {
+        let _ = write!(
+            body,
+            "<p class=\"dim\">Sign in with your email and password.</p>\n\
+             <form class=\"console\" method=\"post\" action=\"/login/password\">\n\
+             {next_field}\
+             <label>email <input type=\"email\" name=\"email\" required \
+             placeholder=\"you@example.com\"{email_value}></label>\n\
+             <label>password <input type=\"password\" name=\"password\" required \
+             autocomplete=\"current-password\"></label>\n\
+             <button>sign in with password</button>\n</form>\n",
+        );
+    }
+    let magic_intro = if options.password_login_enabled && !options.magic_mode {
+        "Or have us email you a one-time sign-in link instead."
+    } else {
+        "Have us email you a one-time sign-in link."
+    };
+    let mode_field = if options.magic_mode {
+        "<input type=\"hidden\" name=\"mode\" value=\"magic\">\n"
+    } else {
+        ""
+    };
     let _ = write!(
         body,
-        "<p class=\"dim\">Sign in with your email and password.</p>\n\
-         <form class=\"console\" method=\"post\" action=\"/login/password\">\n\
-         {next_field}\
-         <label>email <input type=\"email\" name=\"email\" required \
-         placeholder=\"you@example.com\"></label>\n\
-         <label>password <input type=\"password\" name=\"password\" required \
-         autocomplete=\"current-password\"></label>\n\
-         <button>sign in with password</button>\n</form>\n",
-    );
-    // One-time email-link sign-in (no password required).
-    let _ = write!(
-        body,
-        "<p class=\"dim\">Or have us email you a one-time sign-in link instead.</p>\n\
+        "<p class=\"dim\">{magic_intro}</p>\n\
          <form class=\"console\" method=\"post\" action=\"/login\">\n\
          {next_field}\
+         {mode_field}\
          <label>email <input type=\"email\" name=\"email\" required \
-         placeholder=\"you@example.com\"></label>\n\
+         placeholder=\"you@example.com\"{email_value}></label>\n\
          <button>send sign-in link</button>\n</form>\n",
     );
-    if let Some(nonce) = passkey_nonce {
+    if let Some(nonce) = options.passkey_nonce {
         body.push_str(
             "<p class=\"dim\">Already set up a passkey?</p>\n\
              <p><button type=\"button\" id=\"passkey-login\">sign in with a passkey</button></p>\n\
              <p id=\"passkey-error\" class=\"bad\"></p>\n",
         );
-        let _ = write!(body, "{}", passkey_login_script(nonce, next));
+        let _ = write!(body, "{}", passkey_login_script(nonce, options.next));
     }
     page_with_session(
         "log in",
@@ -828,47 +865,78 @@ pub fn login_page(
     )
 }
 
+/// Display options for the sudo re-authentication ceremony ([`reauth_page`]).
+#[derive(Clone, Debug)]
+pub struct ReauthPageOptions<'a> {
+    /// Signed-in account email address.
+    pub email: &'a str,
+    /// Per-session CSRF synchronizer token.
+    pub csrf: &'a str,
+    /// Validated same-origin destination after re-authentication.
+    pub return_to: &'a str,
+    /// Inline failure detail from a previous attempt.
+    pub error: Option<&'a str>,
+    /// Whether the user has a local password and password sign-in is enabled.
+    pub password_enabled: bool,
+    /// Per-request CSP nonce when the user has a registered passkey.
+    pub passkey_nonce: Option<&'a str>,
+}
+
 /// The "confirm your identity" (sudo re-authentication) page.
 ///
 /// The most destructive console actions (registry/org deletion, password
-/// change, credential minting) require a *recently* re-authenticated session
-/// (a "sudo" window). When a logged-in user attempts one outside that window,
-/// this page lets them re-confirm in place — re-enter their password — rather
-/// than dead-ending on a bare `403`. `return_to` is the path to send them back
-/// to afterwards (the page they were on), carried through the form and the
-/// passwordless fallback link. `error` shows a failed attempt.
+/// change, passkey management) require a *recently* re-authenticated session
+/// (a "sudo" window). Password, passkey, magic-link, and SSO accounts can all
+/// refresh sudo and return directly to `options.return_to`.
 #[must_use]
-pub fn reauth_page(
-    email: &str,
-    csrf: &str,
-    return_to: &str,
-    error: Option<&str>,
-    started: Instant,
-) -> String {
+pub fn reauth_page(options: &ReauthPageOptions<'_>, started: Instant) -> String {
     let mut body = String::from("<h1>Confirm your identity</h1>\n");
     body.push_str(
         "<p class=\"dim\">For your security, this action needs a recent sign-in. \
-         Re-enter your password to continue — you'll return to where you were.</p>\n",
+         Confirm your identity below to continue — you'll return to where you were.</p>\n",
     );
-    if let Some(error) = error {
+    if let Some(error) = options.error {
         let _ = writeln!(body, "<p class=\"bad\">{}</p>", escape(error));
+    }
+    if options.password_enabled {
+        let _ = write!(
+            body,
+            "<form class=\"console\" method=\"post\" action=\"/-/reauth\">\n{csrf}\
+             <input type=\"hidden\" name=\"return_to\" value=\"{rt}\">\n\
+             <label>password <input type=\"password\" name=\"password\" required \
+             autocomplete=\"current-password\"></label>\n\
+             <button>confirm with password</button>\n</form>\n",
+            csrf = csrf_field(options.csrf),
+            rt = escape(options.return_to),
+        );
+    }
+    if let Some(nonce) = options.passkey_nonce {
+        body.push_str(
+            "<p class=\"dim\">Confirm with your registered passkey.</p>\n\
+             <p><button type=\"button\" id=\"passkey-login\">confirm with passkey</button></p>\n\
+             <p id=\"passkey-error\" class=\"bad\"></p>\n",
+        );
+        let _ = write!(
+            body,
+            "{}",
+            passkey_login_script(nonce, Some(options.return_to))
+        );
     }
     let _ = write!(
         body,
-        "<form class=\"console\" method=\"post\" action=\"/-/reauth\">\n{csrf}\
-         <input type=\"hidden\" name=\"return_to\" value=\"{rt}\">\n\
-         <label>password <input type=\"password\" name=\"password\" required \
-         autocomplete=\"current-password\"></label>\n\
-         <button>confirm and continue</button>\n</form>\n",
-        csrf = csrf_field(csrf),
-        rt = escape(return_to),
+        "<p class=\"dim\">Or confirm with a one-time link emailed to <code>{email}</code>.</p>\n\
+         <form class=\"console\" method=\"post\" action=\"/login\">\n\
+         <input type=\"hidden\" name=\"email\" value=\"{email}\">\n\
+         <input type=\"hidden\" name=\"mode\" value=\"magic\">\n\
+         <input type=\"hidden\" name=\"next\" value=\"{rt}\">\n\
+         <button>email confirmation link</button>\n</form>\n",
+        email = escape(options.email),
+        rt = escape(options.return_to),
     );
-    // Passwordless accounts (SSO / magic-link) re-authenticate through the login
-    // flow, which mints a fresh sudo session and honors `next`.
-    let next_q: String = url::form_urlencoded::byte_serialize(return_to.as_bytes()).collect();
+    let next_q: String = url::form_urlencoded::byte_serialize(options.return_to.as_bytes()).collect();
     let _ = write!(
         body,
-        "<p class=\"dim\">No password set? \
+        "<p class=\"dim\">Using SSO? \
          <a href=\"/login?next={next_q}\">re-authenticate with your sign-in provider →</a></p>\n",
     );
     page_with_session(
@@ -876,7 +944,7 @@ pub fn reauth_page(
         &[(String::new(), "confirm identity".into())],
         &body,
         &StateLine::timed(started),
-        &indicator(email),
+        &indicator(options.email),
     )
 }
 
@@ -948,11 +1016,12 @@ pub fn login_sso_page(
             escape(path)
         )),
     );
+    let encoded_email: String = url::form_urlencoded::byte_serialize(email.as_bytes()).collect();
     let login_fallback = next.map_or_else(
-        || "/login".to_string(),
+        || format!("/login?mode=magic&email={encoded_email}"),
         |path| {
             let encoded: String = url::form_urlencoded::byte_serialize(path.as_bytes()).collect();
-            format!("/login?next={encoded}")
+            format!("/login?mode=magic&email={encoded_email}&next={encoded}")
         },
     );
     let _ = writeln!(
@@ -1036,7 +1105,13 @@ document.getElementById('passkey-add').addEventListener('click', async function(
   var csrf=document.getElementById('passkey-csrf').value;
   var label=document.getElementById('passkey-label').value;
   try{
-    var opts=await (await fetch('/-/account/passkeys/begin',{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:'csrf='+encodeURIComponent(csrf)})).json();
+    var beginRes=await fetch('/-/account/passkeys/begin',{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:'csrf='+encodeURIComponent(csrf)});
+    var opts=null;try{opts=await beginRes.json();}catch(e){}
+    if(!beginRes.ok){
+      if(opts&&opts.reauth_url){window.location=opts.reauth_url;return;}
+      err.textContent=(opts&&opts.error)||'Could not start passkey registration.';
+      return;
+    }
     var ex=(opts.exclude_credentials||[]).map(function(id){return {type:'public-key',id:b64uToBuf(id)};});
     var cred=await navigator.credentials.create({publicKey:{
       challenge:b64uToBuf(opts.challenge),
@@ -1050,7 +1125,10 @@ document.getElementById('passkey-add').addEventListener('click', async function(
     }});
     var body={csrf:csrf,label:label,client_data_json:bufToB64u(cred.response.clientDataJSON),attestation_object:bufToB64u(cred.response.attestationObject)};
     var r=await fetch('/-/account/passkeys/finish',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
-    if(r.ok){window.location.reload();}else{err.textContent='Could not register the passkey.';}
+    if(r.ok){window.location.reload();return;}
+    var finishErr=null;try{finishErr=await r.json();}catch(e){}
+    if(finishErr&&finishErr.reauth_url){window.location=finishErr.reauth_url;return;}
+    err.textContent='Could not register the passkey.';
   }catch(e){err.textContent='Passkey registration was cancelled or failed.';}
 });
 "#;
@@ -1124,20 +1202,60 @@ pub fn passkeys_page(
     )
 }
 
+/// One resolved token row displayed on `/-/account`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AccountTokenItem {
+    /// Stable token identifier.
+    pub id: String,
+    /// Human-readable scope display path (or raw scope key if retired).
+    pub scope_label: String,
+    /// Canonical token management route for the token's scope, when resolvable.
+    pub manage_href: Option<String>,
+    /// Granted permissions on the token.
+    pub permissions: Vec<Permission>,
+}
+
+/// Maps an authorization `scope_key` and its resolved display path to the
+/// canonical token-management route in [`aos_hub_ui`].
+#[must_use]
+pub fn token_manage_href(scope_key: &str, display_path: Option<&str>) -> Option<String> {
+    if scope_key == "instance" {
+        return Some("/-/instance/tokens".to_string());
+    }
+    let display = display_path?.trim();
+    if display.is_empty() {
+        return None;
+    }
+    if scope_key.starts_with("org:") {
+        Some(format!("/-/org/{display}/tokens"))
+    } else if scope_key.starts_with("reg:") {
+        Some(format!("/{display}/-/settings/tokens"))
+    } else if scope_key.starts_with("cache:") {
+        match display.split_once('/') {
+            Some((org, cache)) => Some(format!("/-/org/{org}/caches/{cache}/tokens")),
+            None => Some(format!("/-/caches/{display}/tokens")),
+        }
+    } else if scope_key.starts_with("prj:") {
+        display
+            .split_once('/')
+            .map(|(org, _)| format!("/-/org/{org}/tokens"))
+    } else {
+        None
+    }
+}
+
 /// The account profile page: email, password, sessions, tokens, passkeys.
 ///
-/// `tokens` are `(id, scope, permissions)` tuples across every scope the
-/// user owns. `password_set` reflects whether the account currently has a
-/// password configured (it controls the heading and copy of the
-/// set/change-password form). `error` renders an inline error banner above
-/// the password form (e.g. a rejected set-password attempt). The sessions
-/// section offers a "sign out everywhere" button; the passkeys section links
-/// to the dedicated management page ([`passkeys_page`]).
+/// `tokens` lists every active provisioning token owned by the user, already
+/// resolved to human-readable scopes and canonical management URLs.
+/// `password_set` reflects whether the account currently has a password
+/// configured (it controls the heading and copy of the set/change-password
+/// form). `error` renders an inline error banner above the password form.
 #[must_use]
 pub fn account_page(
     email: &str,
     csrf: &str,
-    tokens: &[(String, String, Vec<Permission>)],
+    tokens: &[AccountTokenItem],
     password_set: bool,
     error: Option<&str>,
     started: Instant,
@@ -1189,23 +1307,27 @@ pub fn account_page(
         body.push_str("<p class=\"dim\">No provisioning tokens.</p>\n");
     } else {
         body.push_str("<div class=\"token-list\">\n");
-        for (id, scope, permissions) in tokens {
-            let short_id = id.chars().take(12).collect::<String>();
-            let suffix = (id.chars().count() > 12).then_some("…").unwrap_or("");
+        for token in tokens {
+            let short_id = token.id.chars().take(12).collect::<String>();
+            let suffix = (token.id.chars().count() > 12).then_some("…").unwrap_or("");
+            let manage_link = token.manage_href.as_deref().map_or_else(
+                String::new,
+                |href| format!("<a class=\"token-manage\" href=\"{}\">manage →</a>", escape(href)),
+            );
             let _ = writeln!(
                 body,
                 "<section class=\"token-item\"><div class=\"token-head\">\
                  <code class=\"token-id\" title=\"{}\">{}{}</code>\
                  <code class=\"token-scope\">{}</code>\
-                 <a class=\"token-manage\" href=\"/{}/-/settings/tokens\">manage →</a></div>\
+                 {manage_link}</div>\
                  <div class=\"token-permissions\"><span class=\"dim\">permissions</span> {}</div></section>",
-                escape(id),
+                escape(&token.id),
                 escape(&short_id),
                 suffix,
-                escape(scope),
-                escape(scope),
+                escape(&token.scope_label),
                 escape(
-                    &permissions
+                    &token
+                        .permissions
                         .iter()
                         .map(|permission| permission.as_str())
                         .collect::<Vec<_>>()
@@ -1336,11 +1458,12 @@ mod tests {
     #[test]
     fn account_tokens_use_stacked_bounded_rows() {
         let id = "0123456789abcdef0123456789abcdef".to_string();
-        let tokens = vec![(
-            id.clone(),
-            "andyl/main".to_string(),
-            vec![Permission::Read, Permission::Publish],
-        )];
+        let tokens = vec![AccountTokenItem {
+            id: id.clone(),
+            scope_label: "andyl/main".to_string(),
+            manage_href: Some("/andyl/main/-/settings/tokens".to_string()),
+            permissions: vec![Permission::Read, Permission::Publish],
+        }];
 
         let html = account_page(
             "user@example.test",
@@ -1354,10 +1477,59 @@ mod tests {
         assert!(html.contains("class=\"token-list\""));
         assert!(html.contains("class=\"token-head\""));
         assert!(html.contains("class=\"token-permissions\""));
+        assert!(html.contains("<a class=\"token-manage\" href=\"/andyl/main/-/settings/tokens\">"));
         assert!(html.contains("<a href=\"/-/instance\"><svg class=\"menu-icon\""));
         assert!(html.contains("</svg>settings</a>"));
         assert!(html.contains(&format!("title=\"{id}\"")));
         assert!(html.contains(">0123456789ab…</code>"));
         assert!(!html.contains("<th>permissions</th>"));
+    }
+
+    #[test]
+    fn token_manage_href_resolves_canonical_scope_routes() {
+        assert_eq!(
+            token_manage_href("instance", Some("instance")).as_deref(),
+            Some("/-/instance/tokens")
+        );
+        assert_eq!(
+            token_manage_href("org:01900000-0000-7000-8000-000000000001", Some("acme")).as_deref(),
+            Some("/-/org/acme/tokens")
+        );
+        assert_eq!(
+            token_manage_href("reg:01900000-0000-7000-8000-000000000002", Some("acme/main"))
+                .as_deref(),
+            Some("/acme/main/-/settings/tokens")
+        );
+        assert_eq!(
+            token_manage_href("cache:01900000-0000-7000-8000-000000000003", Some("acme/build"))
+                .as_deref(),
+            Some("/-/org/acme/caches/build/tokens")
+        );
+        assert_eq!(
+            token_manage_href("cache:01900000-0000-7000-8000-000000000004", Some("shared"))
+                .as_deref(),
+            Some("/-/caches/shared/tokens")
+        );
+        assert_eq!(
+            token_manage_href("prj:01900000-0000-7000-8000-000000000005", Some("acme/core"))
+                .as_deref(),
+            Some("/-/org/acme/tokens")
+        );
+    }
+
+    #[test]
+    fn login_page_hides_password_form_when_disabled_and_sets_magic_mode() {
+        let html = login_page(
+            &LoginPageOptions {
+                password_login_enabled: false,
+                magic_mode: true,
+                email_prefill: Some("user@acme.example"),
+                ..Default::default()
+            },
+            Instant::now(),
+        );
+        assert!(!html.contains("action=\"/login/password\""));
+        assert!(html.contains("name=\"mode\" value=\"magic\""));
+        assert!(html.contains("value=\"user@acme.example\""));
     }
 }

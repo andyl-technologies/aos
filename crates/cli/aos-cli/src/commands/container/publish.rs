@@ -31,6 +31,7 @@ use super::transfer::{
 use super::{cancellation_on_signal, finish_reporter, progress_reporter};
 
 pub(super) struct PublishInput<'a> {
+    pub(super) direct: &'a crate::cli::DirectUploadArgs,
     pub(super) name: &'a str,
     pub(super) reference: &'a str,
     pub(super) release_path: &'a Path,
@@ -51,6 +52,7 @@ pub(super) struct PublishInput<'a> {
 
 pub(super) async fn publish(input: PublishInput<'_>, printer: &Printer) -> Result<()> {
     let PublishInput {
+        direct,
         name,
         reference,
         release_path,
@@ -228,8 +230,10 @@ pub(super) async fn publish(input: PublishInput<'_>, printer: &Printer) -> Resul
     let registry_client = RegistryClient::new(
         &immutable_reference,
         Some(registry_origin),
-        Some(registry_token.clone()),
+        Some(registry_token),
     )?;
+    #[cfg(unix)]
+    let registry_client = registry_client.with_direct_upload_options(direct.options());
     let cancellation = CancellationToken::new();
     let signal = cancellation_on_signal(cancellation.clone());
     let (events, reporter) = progress_reporter(
@@ -277,12 +281,12 @@ pub(super) async fn publish(input: PublishInput<'_>, printer: &Printer) -> Resul
             container,
             &object_directory,
         )?;
-        aos_registry_authoring::registry::container_stage::upload_container_stage_with_options(
+        aos_registry_authoring::registry::container_stage::upload_container_stage_with_client(
             &record.revision,
             &object_directory,
             registry_origin,
             namespace,
-            Some(registry_token),
+            &registry_client,
             &options,
             &mount_from,
         )

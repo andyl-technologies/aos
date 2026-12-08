@@ -55,7 +55,8 @@
         then filesystem.persistentAllocate
         else filesystem.allocate
       )
-      key).path;
+      key)
+    .path;
   credentialPath = role: name: (outputs credentials "${role}-${name}").path;
   effect = ability: operation: key: input: {
     aos.abilities.${ability}.operations.${operation}.effects."${consumerInstance}.${key}" = {

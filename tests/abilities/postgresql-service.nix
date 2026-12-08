@@ -71,7 +71,8 @@
   settingAccepted = value:
     (builtins.tryEval (builtins.deepSeq
       (evaluate {settings.application_name = value;}).config.aos.postgresql.settings
-      true)).success;
+      true))
+    .success;
 in
   assert settingAccepted "" && settingAccepted "application\tname";
   assert !(settingAccepted "application\nname") && !(settingAccepted "application\rname");

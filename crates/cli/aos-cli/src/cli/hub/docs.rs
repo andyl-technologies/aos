@@ -5,6 +5,7 @@ use std::path::PathBuf;
 use clap::Subcommand;
 
 use super::{HubAccessArgs, HubPaginationArgs};
+use crate::cli::{HubReviewedApplyArgs, HubReviewedPlanArgs};
 
 #[derive(Subcommand)]
 pub enum HubDocumentationCmd {
@@ -146,4 +147,60 @@ pub enum HubDocumentationCmd {
         #[arg(long)]
         platform: Option<String>,
     },
+    /// Configure ability deployment reporters and inspect reported overlays
+    Reporter {
+        #[command(subcommand)]
+        command: HubDocumentationReporterCmd,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum HubDocumentationReporterCmd {
+    /// Configure an ability deployment reporter slot through immutable review
+    Configure {
+        #[command(subcommand)]
+        command: HubDocumentationReporterConfigureCmd,
+    },
+    /// Fetch one reported package ability deployment overlay
+    Overlay {
+        #[command(flatten)]
+        access: HubAccessArgs,
+        #[arg(long)]
+        registry: String,
+        #[arg(long)]
+        deployment: String,
+        #[arg(long)]
+        registry_commit: String,
+        #[arg(long)]
+        package: String,
+        #[arg(long)]
+        version: String,
+        #[arg(long)]
+        platform: String,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum HubDocumentationReporterConfigureCmd {
+    /// Create and print an immutable ability-deployment-reporter configuration plan
+    Plan {
+        #[command(flatten)]
+        request: HubReviewedPlanArgs,
+        #[arg(long)]
+        registry: String,
+        #[arg(long)]
+        deployment: String,
+        #[arg(long, value_parser = ["user", "service_account"])]
+        principal_kind: String,
+        #[arg(long)]
+        principal: String,
+        #[arg(long, default_value_t = true)]
+        enabled: bool,
+        #[arg(long)]
+        disabled: bool,
+        #[arg(long, value_name = "VERSION")]
+        if_version: Option<String>,
+    },
+    /// Apply an exact previously reviewed ability-deployment-reporter configuration plan
+    Apply(HubReviewedApplyArgs),
 }

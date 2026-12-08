@@ -152,6 +152,39 @@ fn paired_promotion_fixture(root: &Path) -> (PathBuf, PathBuf, InstalledBootEntr
 }
 
 #[test]
+fn unmeasured_candidate_promotion_accepts_no_sidecars_but_refuses_partial_pairs() {
+    let directory = tempfile::tempdir().unwrap();
+    let (boot, profile, mut evidence) = paired_promotion_fixture(directory.path());
+    let source = profile.join("candidates/2/candidate.efi");
+    let uki = recovery_pe("B");
+    fs::write(&source, &uki).unwrap();
+    evidence.uki_sha256 = Some(Sha256Digest::of_bytes(&uki).to_string());
+    evidence.uki_byte_size = Some(uki.len() as u64);
+    let measurement = PathBuf::from(format!("{}.measurement", source.display()));
+    let signature = PathBuf::from(format!("{}.measurement.sig", source.display()));
+    fs::remove_file(&signature).unwrap();
+
+    assert!(promote_staged_payload(&evidence, &boot, &profile, false).is_err());
+    assert!(!boot.join(&evidence.installed_entry).exists());
+    fs::remove_file(measurement).unwrap();
+
+    promote_staged_payload(&evidence, &boot, &profile, false).unwrap();
+
+    assert_eq!(fs::read(boot.join(&evidence.installed_entry)).unwrap(), uki);
+    for suffix in [".measurement", ".measurement.sig"] {
+        assert!(
+            !boot
+                .join(format!("{}{suffix}", evidence.installed_entry))
+                .exists()
+        );
+    }
+    assert!(
+        boot.join(&evidence.recovery.as_ref().unwrap().uki_path)
+            .exists()
+    );
+}
+
+#[test]
 fn missing_or_changed_recovery_never_exposes_a_normal_candidate() {
     let directory = tempfile::tempdir().unwrap();
     let (boot, profile, evidence) = paired_promotion_fixture(directory.path());

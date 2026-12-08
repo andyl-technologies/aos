@@ -129,14 +129,17 @@ async fn resolve_context(
 #[component]
 fn OperationInventory(client: ApiClient, context: OperationContext) -> impl IntoView {
     let state = RwSignal::new(String::new());
+    let refresh_tick = RwSignal::new(0_u64);
+    let has_active = RwSignal::new(false);
     let inventory_client = client.clone();
     let inventory_scope = context.scope.clone();
     let operations = LocalResource::new(move || {
         let client = inventory_client.clone();
         let scope = inventory_scope.clone();
         let state = state.get();
+        let _tick = refresh_tick.get();
         async move {
-            client
+            let result = client
                 .collect_pages::<_, aos_hub_api::ListOperationsResponse, _, _, _>(
                     aos_hub_api::OPERATION_SERVICE_LIST_OPERATIONS_PATH,
                     move |page_token| aos_hub_api::ListOperationsRequest {
@@ -148,9 +151,28 @@ fn OperationInventory(client: ApiClient, context: OperationContext) -> impl Into
                     },
                     |response| (response.operations, response.next_page_token),
                 )
-                .await
+                .await;
+            if let Ok(list) = &result {
+                let active = list.iter().any(|item| {
+                    item.operation
+                        .as_ref()
+                        .is_some_and(|op| matches!(op.state.as_str(), "pending" | "running"))
+                });
+                has_active.set(active);
+            }
+            result
         }
     });
+    if let Ok(handle) = leptos::leptos_dom::helpers::set_interval_with_handle(
+        move || {
+            if has_active.get_untracked() {
+                refresh_tick.update(|tick| *tick = tick.wrapping_add(1));
+            }
+        },
+        std::time::Duration::from_secs(3),
+    ) {
+        on_cleanup(move || handle.clear());
+    }
     let view_client = client;
 
     view! {
@@ -161,18 +183,30 @@ fn OperationInventory(client: ApiClient, context: OperationContext) -> impl Into
                     <h2>"Operations"</h2>
                     <p>{format!("Inspect work owned by {} and its topology descendants.", context.label)}</p>
                 </div>
-                <label>
-                    <span>"State"</span>
-                    <select on:change=move |event| state.set(event_target_value(&event))>
-                        <option value="">"All states"</option>
-                        <option value="pending">"Pending"</option>
-                        <option value="running">"Running"</option>
-                        <option value="succeeded">"Succeeded"</option>
-                        <option value="failed">"Failed"</option>
-                        <option value="cancelled">"Cancelled"</option>
-                    </select>
-                </label>
+                <div class="form-actions">
+                    <label>
+                        <span>"State"</span>
+                        <select on:change=move |event| state.set(event_target_value(&event))>
+                            <option value="">"All states"</option>
+                            <option value="pending">"Pending"</option>
+                            <option value="running">"Running"</option>
+                            <option value="succeeded">"Succeeded"</option>
+                            <option value="failed">"Failed"</option>
+                            <option value="cancelled">"Cancelled"</option>
+                        </select>
+                    </label>
+                    <button
+                        class="secondary-button"
+                        type="button"
+                        on:click=move |_| refresh_tick.update(|tick| *tick = tick.wrapping_add(1))
+                    >
+                        "Refresh"
+                    </button>
+                </div>
             </div>
+            {move || has_active.get().then(|| view! {
+                <p class="muted">"Active operations detected — refreshing automatically every 3 seconds."</p>
+            })}
             <div class="resource-identity">
                 <div><span>"Authorization scope"</span><code>{context.scope}</code></div>
             </div>
@@ -205,12 +239,29 @@ fn OperationInventory(client: ApiClient, context: OperationContext) -> impl Into
     }
 }
 
+fn can_manage_operations(client: &ApiClient) -> bool {
+    [
+        "iam.admin",
+        "registry.configure",
+        "binding.manage",
+        "domain.manage",
+        "network_policy.manage",
+        "endpoint.manage",
+        "gateway.manage",
+        "placement.manage",
+        "route.manage",
+    ]
+    .iter()
+    .any(|permission| client.allows(permission))
+}
+
 #[component]
 fn OperationCard(client: ApiClient, operation: aos_hub_api::OperationDetail) -> impl IntoView {
     let reference = operation.operation.clone().unwrap_or_default();
     let positive = reference.state == "succeeded";
-    let can_cancel = matches!(reference.state.as_str(), "pending" | "running");
-    let can_retry = matches!(reference.state.as_str(), "failed" | "cancelled");
+    let can_mutate = can_manage_operations(&client);
+    let can_cancel = can_mutate && matches!(reference.state.as_str(), "pending" | "running");
+    let can_retry = can_mutate && matches!(reference.state.as_str(), "failed" | "cancelled");
     let progress = operation
         .total_units
         .map(|total| format!("{} / {total}", operation.completed_units))
@@ -368,23 +419,31 @@ fn OperationAction(
     }
 }
 
+fn prefixed_target(prefix: &str, id: &str) -> String {
+    if id.contains(':') {
+        id.to_string()
+    } else {
+        format!("{prefix}:{id}")
+    }
+}
+
 fn target_label(target: &aos_hub_api::OperationTarget) -> String {
     use aos_hub_api::operation_target::Target;
 
     match target.target.as_ref() {
-        Some(Target::RegistryId(id)) => format!("registry:{id}"),
-        Some(Target::BinaryCacheId(id)) => format!("cache:{id}"),
-        Some(Target::PlacementId(id)) => format!("placement:{id}"),
-        Some(Target::DomainId(id)) => format!("domain:{id}"),
-        Some(Target::NetworkPolicyId(id)) => format!("boundary:{id}"),
-        Some(Target::EndpointId(id)) => format!("endpoint:{id}"),
-        Some(Target::GatewayId(id)) => format!("gateway:{id}"),
-        Some(Target::RouteId(id)) => format!("route:{id}"),
-        Some(Target::PlacementPolicyId(id)) => format!("policy:{id}"),
-        Some(Target::RetentionSubscriptionId(id)) => format!("retention:{id}"),
-        Some(Target::PopulationTargetId(id)) => format!("population:{id}"),
-        Some(Target::CacheGcGenerationId(id)) => format!("gc-generation:{id}"),
-        Some(Target::BindingId(id)) => format!("storage-binding:{id}"),
+        Some(Target::RegistryId(id)) => prefixed_target("registry", id),
+        Some(Target::BinaryCacheId(id)) => prefixed_target("cache", id),
+        Some(Target::PlacementId(id)) => prefixed_target("placement", id),
+        Some(Target::DomainId(id)) => prefixed_target("domain", id),
+        Some(Target::NetworkPolicyId(id)) => prefixed_target("boundary", id),
+        Some(Target::EndpointId(id)) => prefixed_target("endpoint", id),
+        Some(Target::GatewayId(id)) => prefixed_target("gateway", id),
+        Some(Target::RouteId(id)) => prefixed_target("route", id),
+        Some(Target::PlacementPolicyId(id)) => prefixed_target("policy", id),
+        Some(Target::RetentionSubscriptionId(id)) => prefixed_target("retention", id),
+        Some(Target::PopulationTargetId(id)) => prefixed_target("population", id),
+        Some(Target::CacheGcGenerationId(id)) => prefixed_target("gc-generation", id),
+        Some(Target::BindingId(id)) => prefixed_target("storage-binding", id),
         None => "unknown target".to_string(),
     }
 }
@@ -427,7 +486,16 @@ mod tests {
             generation_key: 4,
             configuration_digest: "0123456789abcdef".to_string(),
         };
-        assert_eq!(target_label(&target), "cache:cache:abc");
+        assert_eq!(target_label(&target), "cache:abc");
+        let bare_target = aos_hub_api::OperationTarget {
+            role: "primary".to_string(),
+            target: Some(aos_hub_api::operation_target::Target::BinaryCacheId(
+                "abc".to_string(),
+            )),
+            generation_key: 4,
+            configuration_digest: "0123456789abcdef".to_string(),
+        };
+        assert_eq!(target_label(&bare_target), "cache:abc");
         assert_eq!(generation_label(&target), "generation 4 · 0123456789ab");
     }
 }

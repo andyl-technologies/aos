@@ -21,7 +21,8 @@
       source =
         if package ? override
         then package
-        else pkgs.${package.name}
+        else
+          pkgs.${package.name}
           or (throw "external kernel package '${package.name}' has no source recipe");
     in
       if builtins.toString source != builtins.toString package

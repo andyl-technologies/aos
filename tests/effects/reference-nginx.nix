@@ -84,8 +84,11 @@ let
             };
           }
         ];
-      }).deployment.graph
-      true)).success;
+      })
+      .deployment
+      .graph
+      true))
+    .success;
 in {
   retainedServices = assert builtins.length nodes == 13; true;
   setupReadiness = assert service.dependencies == [(id setup)]; true;

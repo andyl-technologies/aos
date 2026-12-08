@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, ensure};
 use aos_core::Sha256Digest;
 
-use crate::image_profile::{BOOT_ROOT, IMAGE_PROFILE, PayloadSource};
+use crate::image_profile::{BOOT_ROOT, IMAGE_PROFILE, PayloadSource, validate_measurement_sidecars};
 use crate::recovery::{RecoveryEntry, RecoveryPayload};
 
 use super::storage::remove_regular_payload;
@@ -98,12 +98,24 @@ pub(super) fn promote_staged_payload(
     let mut sidecars = Vec::new();
     for suffix in [".measurement", ".measurement.sig"] {
         let sidecar = PathBuf::from(format!("{}{suffix}", source.display()));
+        let metadata = match fs::symlink_metadata(&sidecar) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error.into()),
+        };
         ensure!(
-            fs::symlink_metadata(&sidecar)?.is_file(),
+            metadata.is_file(),
             "staged measurement sidecar is not regular"
         );
         sidecars.push((suffix, fs::read(sidecar)?));
     }
+    validate_measurement_sidecars(
+        &source,
+        sidecars.iter().any(|(suffix, _)| *suffix == ".measurement"),
+        sidecars
+            .iter()
+            .any(|(suffix, _)| *suffix == ".measurement.sig"),
+    )?;
 
     // Recovery is independently durable even when replay finds consumed tries.
     if let Some((recovery, payload)) = &recovery_payload {

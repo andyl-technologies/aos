@@ -11,6 +11,8 @@
 //!   `RegisterCacheNarinfos`, and typed resumable multipart uploads).
 
 mod aos_server;
+#[cfg(unix)]
+mod direct;
 mod generic;
 mod hub;
 
@@ -51,17 +53,108 @@ pub(super) struct HttpTransport {
     pub(super) origin: String,
     /// Extra headers added to every request targeting this origin.
     pub(super) headers: Vec<(String, String)>,
+    /// Active HTTP protocol mode negotiated for this origin.
+    pub(super) mode: RwLock<HttpMode>,
+    #[cfg(unix)]
+    pub(super) direct_options: aos_hub_client::DirectUploadOptions,
+    #[cfg(unix)]
+    pub(super) legacy_direct_bearer:
+        tokio::sync::OnceCell<tokio::sync::Mutex<aos_hub_client::PinnedLegacyBearer>>,
     /// Configured transport and streaming tuning options.
     pub(super) transfer: TransferOptions,
 }
 
 impl HttpTransport {
+    pub(super) fn current_mode(&self) -> HttpMode {
+        self.mode
+            .read()
+            .map(|guard| *guard)
+            .unwrap_or_else(|poisoned| *poisoned.into_inner())
+    }
+
+    pub(super) fn set_mode(&self, mode: HttpMode) {
+        let mut guard = self
+            .mode
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *guard = mode;
+    }
+
+    pub(super) fn is_hub(&self) -> bool {
+        matches!(self.current_mode(), HttpMode::Hub { .. })
+    }
+
     /// Appends the backend's extra headers to a request.
-    pub(super) fn add_headers(&self, mut req: TransferRequest) -> TransferRequest {
+    pub(super) async fn add_headers(&self, mut req: TransferRequest) -> Result<TransferRequest> {
         for (k, v) in &self.headers {
             req.headers.push((k.clone(), v.clone()));
         }
-        req
+        #[cfg(not(unix))]
+        {
+            req = self.guard_unsupported_hub_upload(req).await?;
+        }
+        #[cfg(unix)]
+        if let Some(bearer) = self.legacy_direct_bearer.get() {
+            let mut bearer = bearer.lock().await;
+            let token = self
+                .headers
+                .iter()
+                .find(|(name, _)| name.eq_ignore_ascii_case("authorization"))
+                .and_then(|(_, value)| value.strip_prefix("Bearer "))
+                .map(str::to_owned)
+                .or_else(|| match self.engine.auth().get(&self.origin) {
+                    Some(aos_transfer::Credential::Bearer { ref token, .. }) => Some(token.clone()),
+                    _ => None,
+                })
+                .ok_or_else(|| anyhow::anyhow!("legacy Hub credential renewal is unavailable"))?;
+            let hub = aos_hub_client::HubClient::connect_with_token(&self.origin, &token)?;
+            bearer.refresh(&hub, &self.direct_options).await?;
+            bearer.apply(&mut req)?;
+        }
+        Ok(req)
+    }
+
+    // Downloads retain their existing transport even when uploads require a
+    // journal adapter unavailable on this platform. Positive-Hub POSTs here
+    // are upload controls; standalone query-missing does not set Hub mode.
+    #[cfg(any(not(unix), test))]
+    pub(super) async fn guard_unsupported_hub_upload(
+        &self,
+        mut req: TransferRequest,
+    ) -> Result<TransferRequest> {
+        if self.is_hub()
+            && matches!(
+                req.method,
+                aos_transfer::Method::Put
+                    | aos_transfer::Method::Post
+                    | aos_transfer::Method::Delete
+            )
+        {
+            let token = self
+                .headers
+                .iter()
+                .find(|(name, _)| name.eq_ignore_ascii_case("authorization"))
+                .and_then(|(_, value)| value.strip_prefix("Bearer "))
+                .map(str::to_owned)
+                .or_else(|| match self.engine.auth().get(&self.origin) {
+                    Some(aos_transfer::Credential::Bearer { ref token, .. }) => Some(token.clone()),
+                    _ => None,
+                })
+                .ok_or_else(|| {
+                    anyhow::anyhow!("Hub upload policy needs an authenticated bearer")
+                })?;
+            let hub = aos_hub_client::HubClient::connect_with_token(&self.origin, &token)?;
+            aos_hub_client::DirectHubControl::new(&hub)?
+                .require_legacy_transport()
+                .await?;
+            // The request sends the same owned bearer used for policy proof,
+            // without a later shared-cache substitution.
+            req.headers
+                .retain(|(name, _)| !name.eq_ignore_ascii_case("authorization"));
+            req.headers
+                .push(("Authorization".into(), format!("Bearer {token}")));
+        }
+        Ok(req)
     }
 
     /// Returns whether the caller supplied an explicit `Authorization` header.
@@ -106,12 +199,15 @@ impl HttpTransport {
 /// AOS Hub origins.
 pub struct HttpBackend {
     transport: HttpTransport,
-    mode: RwLock<HttpMode>,
+    /// Whether the backend authenticated via an AOS provisioning token.
+    is_aos: bool,
     /// Whether the backend authenticated via provisioning token or carries an
     /// explicit `Authorization` header capable of Hub admission discovery.
     has_auth: bool,
     /// Aggregate in-flight multipart body budget for this Hub origin.
     multipart_part_permits: Semaphore,
+    #[cfg(unix)]
+    direct: tokio::sync::OnceCell<Option<Arc<aos_hub_client::DirectUploadCoordinator>>>,
 }
 
 impl HttpBackend {
@@ -147,34 +243,50 @@ impl HttpBackend {
             }
         }
 
+        let is_aos = auth.token.is_some();
+        #[cfg(unix)]
+        let mut direct_options = auth.direct_upload.clone();
+        #[cfg(unix)]
+        if let Some(secret) = &auth.token {
+            direct_options.authentication = Some(Arc::new(
+                aos_hub_client::DirectProvisioningAuthentication::new(&origin, secret.clone())?,
+            ));
+        }
+
         let transport = HttpTransport {
             engine,
             base_url,
             origin,
             headers,
+            mode: RwLock::new(HttpMode::Generic),
+            #[cfg(unix)]
+            direct_options,
+            #[cfg(unix)]
+            legacy_direct_bearer: tokio::sync::OnceCell::new(),
             transfer: TransferOptions::default(),
         };
 
-        let mode = if let Some(ref provisioning_token) = auth.token {
+        if let Some(ref provisioning_token) = auth.token {
             let caps = aos_server::authenticate(&transport, provisioning_token).await?;
-            if caps.is_hub {
+            let mode = if caps.is_hub {
                 HttpMode::Hub {
                     multipart_v1: caps.multipart_v1,
                 }
             } else {
                 HttpMode::AosServer
-            }
-        } else {
-            HttpMode::Generic
-        };
+            };
+            transport.set_mode(mode);
+        }
 
-        let has_auth = auth.token.is_some() || transport.has_explicit_authorization_header();
+        let has_auth = is_aos || transport.has_explicit_authorization_header();
 
         Ok(Self {
             transport,
-            mode: RwLock::new(mode),
+            is_aos,
             has_auth,
             multipart_part_permits: Semaphore::new(hub::HUB_MULTIPART_PART_CONCURRENCY),
+            #[cfg(unix)]
+            direct: tokio::sync::OnceCell::new(),
         })
     }
 
@@ -186,23 +298,36 @@ impl HttpBackend {
     }
 
     fn current_mode(&self) -> HttpMode {
-        self.mode
-            .read()
-            .map(|guard| *guard)
-            .unwrap_or_else(|poisoned| *poisoned.into_inner())
+        self.transport.current_mode()
     }
 
     fn promote_to_hub(&self) {
-        let mut guard = self
-            .mode
-            .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        *guard = HttpMode::Hub { multipart_v1: true };
+        self.transport.set_mode(HttpMode::Hub { multipart_v1: true });
     }
 }
 
 #[async_trait]
 impl CacheBackend for HttpBackend {
+    #[cfg(unix)]
+    async fn direct_coordinator(
+        &self,
+        jobs: usize,
+        bytes_per_second: u64,
+    ) -> Result<Option<Arc<aos_hub_client::DirectUploadCoordinator>>> {
+        self.discover_direct(jobs, bytes_per_second).await
+    }
+
+    #[cfg(unix)]
+    async fn finish_direct_uploads(&self) -> Result<()> {
+        if let Some(Some(coordinator)) = self.direct.get() {
+            coordinator
+                .finish(std::time::Duration::from_secs(3600))
+                .await?;
+            eprintln!("Direct upload client: {}", coordinator.diagnostic_summary());
+        }
+        Ok(())
+    }
+
     async fn exists(&self, relative_path: &str) -> Result<bool> {
         generic::exists(&self.transport, relative_path).await
     }
@@ -220,6 +345,13 @@ impl CacheBackend for HttpBackend {
         content_disposition: Option<&str>,
         sha256: Option<&str>,
     ) -> Result<()> {
+        #[cfg(unix)]
+        if self
+            .stage_direct_file(relative_path, source, sha256)
+            .await?
+        {
+            return Ok(());
+        }
         let size = std::fs::metadata(source)
             .with_context(|| format!("stat static file {}", source.display()))?
             .len();
@@ -289,6 +421,17 @@ impl CacheBackend for HttpBackend {
     }
 
     async fn put_narinfo(&self, store_hash: &str, content: &str) -> Result<()> {
+        #[cfg(unix)]
+        if self
+            .stage_direct_bytes(
+                &format!("{store_hash}.narinfo"),
+                content.as_bytes(),
+                aos_hub_api::direct_upload::DirectDependencyPhase::Visibility,
+            )
+            .await?
+        {
+            return Ok(());
+        }
         match self.current_mode() {
             HttpMode::Hub { .. } => {
                 let path = format!("{store_hash}.narinfo");
@@ -313,6 +456,17 @@ impl CacheBackend for HttpBackend {
     }
 
     async fn put_nar(&self, filename: &str, data: &[u8]) -> Result<()> {
+        #[cfg(unix)]
+        if self
+            .stage_direct_bytes(
+                &format!("nar/{filename}"),
+                data,
+                aos_hub_api::direct_upload::DirectDependencyPhase::Content,
+            )
+            .await?
+        {
+            return Ok(());
+        }
         match self.current_mode() {
             HttpMode::Hub { multipart_v1 } => {
                 let path = format!("nar/{filename}");
@@ -340,18 +494,38 @@ impl CacheBackend for HttpBackend {
     }
 
     async fn ensure_cache_info(&self, _store_dir: &str) -> Result<()> {
+        #[cfg(unix)]
+        if self
+            .stage_direct_bytes(
+                "nix-cache-info",
+                b"StoreDir: /nix/store\nWantMassQuery: 1\nPriority: 30\n",
+                aos_hub_api::direct_upload::DirectDependencyPhase::Visibility,
+            )
+            .await?
+        {
+            return Ok(());
+        }
         // HTTP caches are assumed to already serve nix-cache-info.
         Ok(())
     }
 
     async fn put_cache_info(&self, content: &str) -> Result<()> {
-        match self.current_mode() {
-            HttpMode::AosServer | HttpMode::Hub { .. } => {
-                // Server/Hub cache-info is served dynamically from the view/cache.
-                Ok(())
-            }
-            HttpMode::Generic => generic::put_cache_info(&self.transport, content).await,
+        #[cfg(unix)]
+        if self
+            .stage_direct_bytes(
+                "nix-cache-info",
+                content.as_bytes(),
+                aos_hub_api::direct_upload::DirectDependencyPhase::Visibility,
+            )
+            .await?
+        {
+            return Ok(());
         }
+        if self.is_aos {
+            // AOS server cache-info is served dynamically from the view.
+            return Ok(());
+        }
+        generic::put_cache_info(&self.transport, content).await
     }
     async fn upload_pack(&self, data: &[u8]) -> Result<Vec<String>> {
         aos_server::upload_pack(&self.transport, data).await

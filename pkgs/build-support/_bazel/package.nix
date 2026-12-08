@@ -15,6 +15,7 @@
   mkAosBazelPackage = args @ {
     pname,
     version,
+    src ? null,
     packageLabel,
     catalogName ? null,
     build ? null,
@@ -156,8 +157,7 @@
   in
     addBuilderOverrides mkAosBazelPackage args (
       pkgs.mkDerivation ({
-          inherit pname version runtimeDeps propagatedDeps meta;
-          src = null;
+          inherit pname version src runtimeDeps propagatedDeps meta;
           sharedBuildCache = false;
           buildDeps = [pkgs.buildPackages.python3] ++ buildDeps;
           # Dynamic Bazel-linked binaries link libgcc_s from the AOS GCC runtime

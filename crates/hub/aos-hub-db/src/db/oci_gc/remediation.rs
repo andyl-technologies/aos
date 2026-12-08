@@ -11,7 +11,8 @@ use serde::Serialize;
 use uuid::Uuid;
 
 use crate::backend::Statement;
-use crate::db::{validate_key_bytes, Database};
+use crate::db::validate_key_bytes;
+use crate::db::Database;
 
 /// Durable write fence that precedes final provider-empty inventory.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -330,6 +331,15 @@ impl Database {
                     vals![registry_id, now],
                 )
                 .unchecked(),
+                // Lock and bump oci_registry_state first so concurrent OCI
+                // writers serialize on the same row before quiescence checks.
+                Statement::new(
+                    "UPDATE oci_registry_state
+                     SET mutation_epoch = mutation_epoch + 1, updated_at = ?2
+                     WHERE registry_id = ?1",
+                    vals![registry_id, now],
+                )
+                .expecting(1),
                 Statement::new(
                     "DELETE FROM oci_registry_purge_fences
                      WHERE registry_id = ?1 AND state = 'aborted'",
@@ -444,15 +454,33 @@ impl Database {
             bail!("OCI registry purge abort identity is invalid");
         }
         self.backend
-            .checked_batch(&[Statement::new(
-                "UPDATE oci_registry_purge_fences
-                 SET state = 'aborted', aborted_at = ?4,
-                     resource_version = resource_version + 1
-                 WHERE registry_id = ?1 AND actor_id = ?2
-                   AND state = 'collecting' AND resource_version = ?3",
-                vals![registry_id, actor_id, expected_resource_version, now],
-            )
-            .expecting(1)])
+            .checked_batch(&[
+                Statement::new(
+                    "INSERT INTO oci_registry_state
+                       (registry_id, mutation_epoch, charged_bytes,
+                        charged_objects, updated_at)
+                     SELECT id, 0, 0, 0, ?2 FROM registries
+                     WHERE id = ?1
+                     ON CONFLICT(registry_id) DO NOTHING",
+                    vals![registry_id, now],
+                )
+                .unchecked(),
+                Statement::new(
+                    "UPDATE oci_registry_state SET updated_at = ?2
+                     WHERE registry_id = ?1",
+                    vals![registry_id, now],
+                )
+                .expecting(1),
+                Statement::new(
+                    "UPDATE oci_registry_purge_fences
+                     SET state = 'aborted', aborted_at = ?4,
+                         resource_version = resource_version + 1
+                     WHERE registry_id = ?1 AND actor_id = ?2
+                       AND state = 'collecting' AND resource_version = ?3",
+                    vals![registry_id, actor_id, expected_resource_version, now],
+                )
+                .expecting(1),
+            ])
             .await?;
         self.oci_registry_purge_fence(registry_id)
             .await?
@@ -546,7 +574,7 @@ impl Database {
                   AND capability.binding_write_revision = inventory.binding_write_revision
                  WHERE entry.registry_id = ?1 AND entry.classification = 'untracked'
                    AND entry.deleted_at IS NULL
-                   AND (?2 IS NULL OR entry.generation_id > ?2
+                   AND (CAST(?2 AS VARCHAR) IS NULL OR entry.generation_id > ?2
                      OR (entry.generation_id = ?2 AND entry.object_key > ?3))
                  ORDER BY entry.generation_id, entry.object_key LIMIT ?4",
                 &vals![
@@ -719,7 +747,7 @@ impl Database {
                    AND capability.state = 'valid' AND capability.observed_at >= ?6
                    AND ((capability.delete_credential_purpose IS NULL
                          AND capability.delete_credential_generation IS NULL
-                         AND binding.kind IN('local_fs', 'deployment_r2'))
+                         AND binding.kind IN ('local_fs', 'deployment_r2'))
                      OR credential.validation_state = 'valid')
                    AND NOT EXISTS (SELECT 1 FROM oci_gc_registry_locks registry_lock
                      WHERE registry_lock.registry_id = entry.registry_id)",
@@ -993,7 +1021,7 @@ impl Database {
                        AND capability.state = 'valid'
                        AND ((oci_untracked_repair_plans.delete_credential_purpose IS NULL
                              AND oci_untracked_repair_plans.delete_credential_generation IS NULL
-                             AND binding.kind IN('local_fs', 'deployment_r2'))
+                             AND binding.kind IN ('local_fs', 'deployment_r2'))
                          OR (credential.validation_state = 'valid'
                            AND credential_head.current_generation =
                              oci_untracked_repair_plans.delete_credential_generation)))",

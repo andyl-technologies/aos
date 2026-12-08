@@ -19,7 +19,7 @@ pub use aos_hub_api as hub_types;
 pub use aos_hub_api::{
     HashRangeV1, Placement, PlacementObservation, PlacementSpec, PlacementStatus,
 };
-pub use hub::{hub_rpc, HubClient, HubRpc, HubSurfaceRef};
+pub use hub::{hub_rpc, DirectHubControl, HubClient, HubRpc, HubSurfaceRef};
 pub use login::{
     exchange_token, poll_device_token, refresh_token, revoke_refresh_token,
     start_device_authorization, DeviceAuthorization, DeviceTokenPoll, TokenGrant,
@@ -51,3 +51,12 @@ mod tests {
         assert_eq!(uri.to_string(), "https://hub.example/prefix/");
     }
 }
+
+#[cfg(unix)]
+pub use hub::{
+    DirectHubAuthentication, DirectInlineFile, DirectInlineOutcome,
+    DirectProvisioningAuthentication, DirectStageFile, DirectStagePath, DirectUploadCoordinator,
+    DirectUploadOptions, PinnedLegacyBearer, PreparedDirectPublication,
+    PublicationTransferDiscovery, checkpoint_namespace, commit_direct_publication,
+    discover_publication_transport, prepare_direct_publication, publication_inventory_digest,
+};

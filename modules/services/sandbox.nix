@@ -353,22 +353,20 @@ in {
         RateLimitBurst=0
       '';
 
-      environment.etc."systemd/system/systemd-journald@aos-audit.socket.d/override.conf".source =
-        builtins.toFile "journald-aos-audit-socket-override.conf" ''
-          [Unit]
-          StopWhenUnneeded=no
+      environment.etc."systemd/system/systemd-journald@aos-audit.socket.d/override.conf".source = builtins.toFile "journald-aos-audit-socket-override.conf" ''
+        [Unit]
+        StopWhenUnneeded=no
 
-          [Socket]
-          SocketMode=0600
-          SocketUser=0
-          SocketGroup=0
-        '';
+        [Socket]
+        SocketMode=0600
+        SocketUser=0
+        SocketGroup=0
+      '';
 
-      environment.etc."systemd/system/systemd-journald@aos-sandbox.socket.d/override.conf".source =
-        builtins.toFile "journald-aos-sandbox-socket-override.conf" ''
-          [Unit]
-          StopWhenUnneeded=no
-        '';
+      environment.etc."systemd/system/systemd-journald@aos-sandbox.socket.d/override.conf".source = builtins.toFile "journald-aos-sandbox-socket-override.conf" ''
+        [Unit]
+        StopWhenUnneeded=no
+      '';
 
       systemd.slices."aos-sandbox" = {
         description = "Slice containing all AOS local sandboxes";

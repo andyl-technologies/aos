@@ -1,0 +1,732 @@
+//! Per-original row locks for direct authorization under read-committed SQL.
+//!
+//! Eligibility predicates run after these checked no-op updates. Referenced
+//! authority rows remain locked through commit. Session progress shares reads;
+//! target and accounting mutations acquire exclusive locks from the outset.
+//! Sorted distinct keys bound the work to the original, rather than its parts.
+
+use std::collections::hash_map::DefaultHasher;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::hash::{Hash as _, Hasher as _};
+
+use anyhow::{ensure, Context as _, Result};
+
+use super::super::{Database, DirectUploadSessionRecord};
+use crate::backend::CheckedStatement;
+use crate::direct_upload::DirectActorKind;
+use crate::direct_upload::DirectActorSlot;
+use crate::direct_upload::DirectPhysicalContext;
+use crate::direct_upload::DirectPlacement;
+use crate::value::Value;
+
+fn lock(table: &str, column: &str, predicate: &str, values: Vec<Value>) -> CheckedStatement {
+    // Most selectors bind a complete primary key. The authority selector uses
+    // desired topology instead, so retain its independent set-lock snapshot.
+    if table == "surface_write_authorities" {
+        CheckedStatement::row_lock(table, column, predicate, values, 1)
+    } else {
+        CheckedStatement::point_lock(table, column, predicate, values)
+    }
+}
+
+/// Locks an optional authority row without inventing an existence requirement.
+fn optional_lock(
+    table: &str,
+    column: &str,
+    predicate: &str,
+    values: Vec<Value>,
+) -> CheckedStatement {
+    let mut statement = CheckedStatement::row_lock(table, column, predicate, values, 0);
+    statement.expected_rows = None;
+    statement
+}
+
+impl Database {
+    /// Locks the current credential and one exact granting membership before IAM eligibility.
+    ///
+    /// Shared owner locks are deduplicated by the direct transaction runner.
+    /// No provider material or cross-request permission cache participates.
+    ///
+    /// # Errors
+    /// Rejects missing actor, current granting membership, malformed claims or SQL failure.
+    pub async fn direct_iam_statements(
+        &self,
+        claims: &aos_hub_model::auth::jwt::Claims,
+        scope: &str,
+        permission: aos_hub_model::domain::Permission,
+        now: i64,
+    ) -> Result<Vec<CheckedStatement>> {
+        use aos_hub_model::domain::iam::role_grants;
+        use aos_hub_model::domain::Role;
+        let eligibility = self
+            .direct_iam_fence(claims, scope, permission, now)
+            .await?;
+        let kind = match claims.owner_kind.as_str() {
+            "user" => DirectActorKind::User,
+            "service_account" => DirectActorKind::ServiceAccount,
+            _ => anyhow::bail!("direct actor kind differs"),
+        };
+        let actor = DirectActorSlot {
+            kind,
+            numeric_id: crate::direct_upload::WireInteger::new(u64::try_from(claims.owner_id)?),
+            incarnation: claims
+                .owner_incarnation
+                .clone()
+                .context("direct actor incarnation absent")?,
+        };
+        let mut result = self.direct_owner_locks(scope, &actor).await?;
+        if let Some(session) = &claims.browser_session_id_hash {
+            result.push(lock(
+                "sessions",
+                "last_seen_at",
+                "id_hash = ?1 AND user_id = ?2 AND owner_incarnation = ?3",
+                vals![session, claims.owner_id, &actor.incarnation],
+            ));
+        } else {
+            result.push(lock(
+                "tokens",
+                "last_used_at",
+                "id = ?1 AND owner_kind = ?2 AND owner_id = ?3 AND owner_incarnation = ?4",
+                vals![
+                    &claims.sub,
+                    &claims.owner_kind,
+                    claims.owner_id,
+                    &actor.incarnation
+                ],
+            ));
+        }
+        let roles = [
+            Role::Owner,
+            Role::Admin,
+            Role::Maintainer,
+            Role::Developer,
+            Role::Viewer,
+        ]
+        .into_iter()
+        .filter(|role| role_grants(*role).contains(&permission))
+        .map(|role| format!("'{}'", role.as_str()))
+        .collect::<Vec<_>>()
+        .join(", ");
+        let grant = self.backend.query_opt(&format!(
+            "SELECT membership.id, membership.scope_key, membership.role FROM memberships membership
+             JOIN authorization_scope_ancestors ancestry ON ancestry.ancestor_scope_key = membership.scope_key
+             JOIN authorization_scopes granted ON granted.scope_key = membership.scope_key
+             LEFT JOIN orgs org ON org.id = granted.org_id
+             WHERE ancestry.descendant_scope_key = ?1 AND membership.principal_kind = ?2 AND membership.principal_id = ?3
+               AND membership.role IN ({roles}) AND granted.retired_at IS NULL AND (granted.org_id IS NULL OR org.deleted_at IS NULL)
+             ORDER BY membership.id LIMIT 1"), &vals![scope, &claims.owner_kind, claims.owner_id],
+        ).await?.context("direct current granting membership absent")?;
+        result.push(lock("memberships", "role", "id = ?1 AND principal_kind = ?2 AND principal_id = ?3 AND scope_key = ?4 AND role = ?5",
+            vals![grant.get::<i64>(0)?, &claims.owner_kind, claims.owner_id, grant.get::<String>(1)?, grant.get::<String>(2)?]));
+        result.push(eligibility);
+        Ok(result)
+    }
+
+    pub(crate) async fn direct_owner_locks(
+        &self,
+        scope: &str,
+        actor: &DirectActorSlot,
+    ) -> Result<Vec<CheckedStatement>> {
+        let rows = self.backend.query(
+            "SELECT scope.scope_key, scope.org_id FROM authorization_scopes scope
+             JOIN authorization_scope_ancestors ancestry ON ancestry.ancestor_scope_key = scope.scope_key
+             WHERE ancestry.descendant_scope_key = ?1 ORDER BY scope.scope_key LIMIT 9", &vals![scope],
+        ).await?;
+        ensure!(
+            !rows.is_empty() && rows.len() <= 8,
+            "direct scope ancestry is absent or unbounded"
+        );
+        let mut orgs = BTreeSet::new();
+        let mut scopes = BTreeSet::new();
+        for row in rows {
+            scopes.insert(row.get::<String>(0)?);
+            if let Some(org) = row.get::<Option<i64>>(1)? {
+                orgs.insert(org);
+            }
+        }
+        let actor_id = i64::try_from(actor.numeric_id.get())?;
+        let table = match actor.kind {
+            DirectActorKind::User => "users",
+            DirectActorKind::ServiceAccount => {
+                let row = self
+                    .backend
+                    .query_opt(
+                        "SELECT org_id FROM service_accounts WHERE id = ?1",
+                        &vals![actor_id],
+                    )
+                    .await?
+                    .context("direct actor is absent")?;
+                orgs.insert(row.get::<i64>(0)?);
+                "service_accounts"
+            }
+        };
+        let mut result = Vec::new();
+        for id in orgs {
+            result.push(lock("orgs", "updated_at", "id = ?1", vals![id]));
+            // Absence means unlimited, but must not permit a concurrent cap
+            // insertion to race a successful reservation.
+            result.push(CheckedStatement::unchecked(
+                "INSERT INTO org_quotas(org_id) VALUES (?1) ON CONFLICT(org_id) DO NOTHING",
+                vals![id],
+            ));
+            result.push(lock("org_quotas", "max_bytes", "org_id = ?1", vals![id]));
+            result.push(optional_lock(
+                "org_usage",
+                "used_bytes",
+                "org_id = ?1",
+                vals![id],
+            ));
+        }
+        for scope in scopes {
+            result.push(lock(
+                "authorization_scopes",
+                "retired_at",
+                "scope_key = ?1",
+                vals![scope],
+            ));
+        }
+        result.push(lock(
+            table,
+            "principal_incarnation",
+            "id = ?1 AND principal_incarnation = ?2",
+            vals![actor_id, &actor.incarnation],
+        ));
+        Ok(result)
+    }
+
+    pub(crate) async fn direct_topology_locks(
+        &self,
+        placements: &[DirectPlacement],
+    ) -> Result<Vec<CheckedStatement>> {
+        ensure!(
+            !placements.is_empty() && placements.len() <= 64,
+            "direct original placement set is unbounded"
+        );
+        let mut bindings = BTreeMap::new();
+        let mut writes = BTreeSet::new();
+        let mut heads = BTreeMap::new();
+        let mut credentials = BTreeSet::new();
+        let mut selected = BTreeMap::new();
+        for placement in placements {
+            let binding = i64::try_from(placement.binding_id.get())?;
+            let version = i64::try_from(placement.binding_resource_version.get())?;
+            ensure!(
+                bindings
+                    .insert(binding, version)
+                    .is_none_or(|old| old == version),
+                "direct original binding versions disagree"
+            );
+            writes.insert((
+                binding,
+                i64::try_from(placement.binding_write_revision.get())?,
+            ));
+            ensure!(
+                selected
+                    .insert(i64::try_from(placement.placement_id.get())?, placement)
+                    .is_none(),
+                "direct original placement is duplicated"
+            );
+            if matches!(placement.physical, DirectPhysicalContext::External { .. }) {
+                for credential in [
+                    &placement.write_credential,
+                    &placement.read_credential,
+                    &placement.presign_credential,
+                ] {
+                    let key = (binding, credential.purpose.clone());
+                    let generation = i64::try_from(credential.generation.get())?;
+                    ensure!(
+                        heads
+                            .insert(key, Some(generation))
+                            .is_none_or(|old| old == Some(generation)),
+                        "direct original credential heads disagree"
+                    );
+                    credentials.insert((binding, credential.purpose.clone(), generation));
+                }
+            }
+        }
+        // The managed public credential refs are runtime identities. Lock the
+        // real immutable SQL writer credential as well, without replacing those
+        // refs with synthetic provider material or requiring an external head.
+        let mut writer_rows = Vec::new();
+        for &(binding, revision) in &writes {
+            let row = self.backend.query_opt(
+                "SELECT write_credential_purpose, write_credential_generation FROM binding_write_revisions WHERE binding_id = ?1 AND revision = ?2",
+                &vals![binding, revision],
+            ).await?.context("direct original writer revision disappeared")?;
+            let purpose: String = row.get(0)?;
+            let generation: i64 = row.get(1)?;
+            credentials.insert((binding, purpose.clone(), generation));
+            writer_rows.push((binding, revision, purpose, generation));
+        }
+        let mut result = Vec::new();
+        for (id, version) in bindings {
+            result.push(lock(
+                "bindings",
+                "updated_at",
+                "id = ?1 AND resource_version = ?2",
+                vals![id, version],
+            ));
+        }
+        for ((binding, purpose), generation) in heads {
+            result.push(lock(
+                "binding_credential_heads",
+                "updated_at",
+                "binding_id = ?1 AND purpose = ?2 AND current_generation = ?3",
+                vals![binding, purpose, generation],
+            ));
+        }
+        for (binding, purpose, generation) in credentials {
+            result.push(lock(
+                "binding_credential_revisions",
+                "validated_at",
+                "binding_id = ?1 AND purpose = ?2 AND generation = ?3",
+                vals![binding, purpose, generation],
+            ));
+        }
+        for binding in writes
+            .iter()
+            .map(|(binding, _)| *binding)
+            .collect::<BTreeSet<_>>()
+        {
+            result.push(optional_lock(
+                "binding_write_state",
+                "updated_at",
+                "binding_id = ?1",
+                vals![binding],
+            ));
+        }
+        for (binding, revision, purpose, generation) in writer_rows {
+            result.push(lock("binding_write_revisions", "created_at", "binding_id = ?1 AND revision = ?2 AND write_credential_purpose = ?3 AND write_credential_generation = ?4", vals![binding, revision, purpose, generation]));
+            result.push(lock(
+                "binding_write_observations",
+                "validated_at",
+                "binding_id = ?1 AND revision = ?2",
+                vals![binding, revision],
+            ));
+        }
+        for (&id, placement) in &selected {
+            result.push(lock(
+                "surface_write_authorities",
+                "updated_at",
+                "desired_placement_id = ?1 AND desired_binding_write_revision = ?2",
+                vals![id, i64::try_from(placement.binding_write_revision.get())?],
+            ));
+        }
+        for (id, placement) in selected {
+            result.push(lock(
+                "surface_placements",
+                "updated_at",
+                "id = ?1 AND resource_version = ?2",
+                vals![
+                    id,
+                    i64::try_from(placement.placement_resource_version.get())?
+                ],
+            ));
+            result.push(lock(
+                "surface_placement_observations",
+                "observed_at",
+                "placement_id = ?1",
+                vals![id],
+            ));
+            result.push(lock("surface_placement_write_capabilities", "created_at", "placement_id = ?1 AND placement_write_spec_version = ?2 AND binding_write_revision = ?3", vals![id, i64::try_from(placement.write_spec_version.get())?, i64::try_from(placement.binding_write_revision.get())?]));
+        }
+        Ok(result)
+    }
+
+    pub(crate) fn direct_batch<'a>(
+        &'a self,
+        record: &'a DirectUploadSessionRecord,
+    ) -> DirectAuthorityBatch<'a> {
+        DirectAuthorityBatch { db: self, record }
+    }
+}
+
+pub(crate) struct DirectAuthorityBatch<'a> {
+    db: &'a Database,
+    record: &'a DirectUploadSessionRecord,
+}
+
+impl DirectAuthorityBatch<'_> {
+    /// Retains per-session progress while sharing publication authority reads.
+    ///
+    /// No target or accounting mutation may be supplied. A publication's rows
+    /// remain protected against every writer through commit; independent upload
+    /// sessions can hold the same read authority concurrently. Other target
+    /// adapters retain their existing exclusive transaction path.
+    pub(crate) async fn checked_session_batch(
+        &self,
+        statements: &[CheckedStatement],
+    ) -> Result<()> {
+        let shared = matches!(self.record.owner, super::super::DirectSqlOwner::Publication);
+        self.run(statements, shared).await
+    }
+
+    pub(crate) async fn checked_batch(&self, statements: &[CheckedStatement]) -> Result<()> {
+        self.run(statements, false).await
+    }
+
+    async fn run(&self, statements: &[CheckedStatement], shared: bool) -> Result<()> {
+        let mut transaction = DirectTransaction::default();
+        self.plan(statements, shared)
+            .await?
+            .append_to(&mut transaction);
+        self.db.run_direct_plan(&transaction.plan).await
+    }
+
+    /// Builds this original's authority locks and statements without executing them.
+    async fn plan(&self, statements: &[CheckedStatement], shared: bool) -> Result<DirectPlan> {
+        let mut locks = self
+            .db
+            .direct_owner_locks(
+                &self.record.owner_scope_key,
+                &self.record.admission.actor_slot,
+            )
+            .await?;
+        locks.extend(self.db.direct_target_parent_locks(self.record).await?);
+        locks.extend(
+            self.db
+                .direct_topology_locks(&self.record.admission.placements)
+                .await?,
+        );
+        let barrier = self.pointer_barrier_position(statements)?;
+        if barrier.is_some() {
+            locks.extend(self.db.direct_target_dependency_locks(self.record).await?);
+        }
+
+        let mut statements = statements.to_vec();
+        if shared {
+            for statement in locks.iter_mut().chain(&mut statements) {
+                statement.share_postgres_authority();
+            }
+        }
+        let barrier = barrier.and_then(|index| statements.get(index).cloned());
+        Ok(DirectPlan {
+            locks,
+            statements,
+            barrier,
+        })
+    }
+
+    /// Finds where `statements` evaluate this publication's pointer barrier.
+    ///
+    /// The immutable dependency set is locked only to hold the barrier's
+    /// inputs still between its evaluation and commit. A transaction that never
+    /// evaluates the barrier relies on none of those rows, so it does not lock
+    /// every immutable object of the publication. The barrier is recognized by
+    /// its exact fence statement for this original's publication.
+    fn pointer_barrier_position(&self, statements: &[CheckedStatement]) -> Result<Option<usize>> {
+        let crate::direct_upload::DirectUploadTarget::PublicationObject { publication_id, .. } =
+            &self.record.admission.intent.target
+        else {
+            return Ok(None);
+        };
+        let barrier = Database::direct_publication_phase_fence(publication_id, true)?;
+        Ok(statements.iter().position(|statement| {
+            statement.statement.sql == barrier.statement.sql
+                && statement.statement.params == barrier.statement.params
+        }))
+    }
+}
+
+/// One original's authority locks and its eligibility and mutation statements.
+struct DirectPlan {
+    locks: Vec<CheckedStatement>,
+    statements: Vec<CheckedStatement>,
+    /// The exact pointer-barrier fence among `statements`, when evaluated.
+    barrier: Option<CheckedStatement>,
+}
+
+impl DirectPlan {
+    /// Appends this plan to a transaction, keeping each exact row lock once.
+    ///
+    /// Native authority plans use these same lock builders, and originals of
+    /// one group share their owner, parent and dependency rows. A statement
+    /// identical to a lock already held earlier in the transaction is skipped,
+    /// so shared rows keep their first, globally consistent position.
+    ///
+    /// Eligibility and target mutations are never deduplicated, with one
+    /// exception: the publication pointer barrier. Its fence reads only the
+    /// publication phase, the required placements and their watermarks, and
+    /// the immutable objects' declarations, catalogue rows, presence copies,
+    /// evidence, effective placements and provenance sessions. No statement a
+    /// pointer original contributes writes any of those rows. Pointer commits
+    /// write their own `mutable_pointer` object's catalogue, presence and
+    /// evidence rows (an object has one kind per publication), usage
+    /// accounting, and their own session and receipt; baseline retention
+    /// writes only `direct_upload_baselines`. Every other statement touching
+    /// barrier rows is a checked no-op lock. An exact fence repeated later in
+    /// the same transaction would therefore observe the same rows, which the
+    /// dependency locks already hold, so it is evaluated once, at its first
+    /// position.
+    fn append_to(self, transaction: &mut DirectTransaction) {
+        // A single original keeps its complete lock prefix, as before.
+        let first = transaction.plan.is_empty();
+        for lock in self.locks {
+            if transaction.locks.insert(&lock) || first {
+                transaction.plan.push(lock);
+            }
+        }
+
+        for statement in self.statements {
+            if transaction.locks.contains(&statement) {
+                continue;
+            }
+            let is_barrier = self
+                .barrier
+                .as_ref()
+                .is_some_and(|barrier| same_statement(barrier, &statement));
+            if is_barrier && !transaction.barriers.insert(&statement) {
+                continue;
+            }
+            transaction.plan.push(statement);
+        }
+    }
+}
+
+/// Statements of one transaction and the authority it already holds.
+#[derive(Default)]
+struct DirectTransaction {
+    plan: Vec<CheckedStatement>,
+    /// Row locks already acquired earlier in `plan`.
+    locks: StatementSet,
+    /// Pointer-barrier fences already evaluated earlier in `plan`.
+    barriers: StatementSet,
+}
+
+/// A set of exact checked statements with expected constant-time membership.
+///
+/// Group plans can hold thousands of dependency locks, so membership must not
+/// rescan every held statement. Buckets are keyed by [`statement_key`] and
+/// confirmed with [`same_statement`], so a hash collision never merges two
+/// different statements.
+#[derive(Default)]
+struct StatementSet {
+    buckets: HashMap<u64, Vec<CheckedStatement>>,
+}
+
+impl StatementSet {
+    fn contains(&self, statement: &CheckedStatement) -> bool {
+        self.buckets
+            .get(&statement_key(statement))
+            .is_some_and(|bucket| bucket.iter().any(|held| same_statement(held, statement)))
+    }
+
+    /// Adds `statement`, reporting whether it was absent.
+    fn insert(&mut self, statement: &CheckedStatement) -> bool {
+        let bucket = self.buckets.entry(statement_key(statement)).or_default();
+        if bucket.iter().any(|held| same_statement(held, statement)) {
+            return false;
+        }
+        bucket.push(statement.clone());
+        true
+    }
+}
+
+/// Reports whether two statements are the same exact lock or fence.
+///
+/// SQL, bound values, the required row count and the PostgreSQL lock form
+/// (including shared mode) must all agree.
+fn same_statement(left: &CheckedStatement, right: &CheckedStatement) -> bool {
+    left.statement.sql == right.statement.sql
+        && left.statement.params == right.statement.params
+        && left.expected_rows == right.expected_rows
+        && left.postgres_lock_sql == right.postgres_lock_sql
+}
+
+/// Hashes every field [`same_statement`] compares.
+///
+/// Equal statements always hash equally. `Value` has no `Hash`, so each
+/// parameter is hashed by variant and content; floats hash their bit pattern
+/// with both zeros normalized, matching `f64` equality.
+fn statement_key(statement: &CheckedStatement) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    statement.statement.sql.hash(&mut hasher);
+    statement.statement.params.len().hash(&mut hasher);
+    for value in &statement.statement.params {
+        match value {
+            Value::Null => 0_u8.hash(&mut hasher),
+            Value::Int(value) => {
+                1_u8.hash(&mut hasher);
+                value.hash(&mut hasher);
+            }
+            Value::Real(value) => {
+                2_u8.hash(&mut hasher);
+                let bits = if *value == 0.0 { 0 } else { value.to_bits() };
+                bits.hash(&mut hasher);
+            }
+            Value::Text(value) => {
+                3_u8.hash(&mut hasher);
+                value.hash(&mut hasher);
+            }
+            Value::Bytes(value) => {
+                4_u8.hash(&mut hasher);
+                value.hash(&mut hasher);
+            }
+        }
+    }
+    statement.expected_rows.hash(&mut hasher);
+    statement.postgres_lock_sql.hash(&mut hasher);
+    hasher.finish()
+}
+
+impl Database {
+    async fn run_direct_plan(&self, plan: &[CheckedStatement]) -> Result<()> {
+        let result = self.backend.checked_batch(plan).await;
+        if result.is_err() {
+            self.invalidate_direct_dependency_plan();
+        }
+        result
+    }
+
+    /// Builds one transaction plan for several originals.
+    ///
+    /// Each original contributes exactly the plan its own single-original
+    /// transaction would run in the same lock mode. Rows shared by the group,
+    /// such as owner, publication and immutable dependency locks, appear once,
+    /// as does each publication's pointer barrier.
+    ///
+    /// # Errors
+    /// Returns the first lock or plan construction failure.
+    pub(crate) async fn direct_group_plan(
+        &self,
+        group: &[(&DirectUploadSessionRecord, Vec<CheckedStatement>)],
+        shared: bool,
+    ) -> Result<Vec<CheckedStatement>> {
+        let mut transaction = DirectTransaction::default();
+        for (record, statements) in group {
+            self.direct_batch(record)
+                .plan(statements, shared)
+                .await?
+                .append_to(&mut transaction);
+        }
+        Ok(transaction.plan)
+    }
+
+    /// Commits several originals' plans in one transaction.
+    ///
+    /// With `shared` unset, each original contributes the plan its own
+    /// [`DirectAuthorityBatch::checked_batch`] would run. With it set, each
+    /// contributes the shared-read plan of
+    /// [`DirectAuthorityBatch::checked_session_batch`] for a publication
+    /// original, which must carry no target or accounting mutation. Rows
+    /// shared by the group are locked and checked once, so the transaction
+    /// holds them for one lock acquisition rather than one per original. The
+    /// group commits or rolls back as a whole.
+    ///
+    /// # Errors
+    /// Returns the first plan, eligibility or SQL failure; nothing commits.
+    pub(crate) async fn checked_direct_group(
+        &self,
+        group: &[(&DirectUploadSessionRecord, Vec<CheckedStatement>)],
+        shared: bool,
+    ) -> Result<()> {
+        let plan = self.direct_group_plan(group, shared).await?;
+        self.run_direct_plan(&plan).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn lock(id: i64) -> CheckedStatement {
+        CheckedStatement::point_lock("orgs", "updated_at", "id = ?1", vals![id])
+    }
+
+    fn mutation(id: i64) -> CheckedStatement {
+        CheckedStatement::exact(
+            "UPDATE direct_upload_sessions SET updated_at = ?2 WHERE session_id = ?1",
+            vals![format!("session-{id}"), id],
+            1,
+        )
+    }
+
+    fn pointer_plan(id: i64, barrier: &CheckedStatement) -> DirectPlan {
+        DirectPlan {
+            locks: vec![lock(1), lock(2), lock(100 + id)],
+            statements: vec![lock(1), barrier.clone(), mutation(id)],
+            barrier: Some(barrier.clone()),
+        }
+    }
+
+    fn count(plan: &[CheckedStatement], wanted: &CheckedStatement) -> usize {
+        plan.iter()
+            .filter(|statement| same_statement(statement, wanted))
+            .count()
+    }
+
+    fn position(plan: &[CheckedStatement], wanted: &CheckedStatement) -> Option<usize> {
+        plan.iter()
+            .position(|statement| same_statement(statement, wanted))
+    }
+
+    #[test]
+    fn statement_key_matches_exact_statement_equality() {
+        let mut set = StatementSet::default();
+        assert!(set.insert(&lock(1)));
+        assert!(!set.insert(&lock(1)));
+        assert!(set.contains(&lock(1)));
+        assert_eq!(statement_key(&lock(1)), statement_key(&lock(1)));
+
+        // Bound values, row counts and the PostgreSQL lock mode all matter.
+        assert!(!set.contains(&lock(2)));
+        let mut counted = lock(1);
+        counted.expected_rows = Some(2);
+        assert!(!set.contains(&counted));
+        let mut shared = lock(1);
+        shared.share_postgres_authority();
+        assert!(!set.contains(&shared));
+        assert!(set.insert(&shared));
+
+        // Float zeros compare equal, so they must share a key.
+        let zero = CheckedStatement::unchecked("SELECT ?1", vec![Value::Real(0.0)]);
+        let negative = CheckedStatement::unchecked("SELECT ?1", vec![Value::Real(-0.0)]);
+        assert_eq!(statement_key(&zero), statement_key(&negative));
+        assert!(set.insert(&zero));
+        assert!(!set.insert(&negative));
+    }
+
+    #[test]
+    fn pointer_group_evaluates_barrier_and_dependency_locks_once() {
+        let barrier = Database::direct_publication_phase_fence("publication", true).unwrap();
+        let other = Database::direct_publication_phase_fence("other", true).unwrap();
+        let mut transaction = DirectTransaction::default();
+        for id in 0..5 {
+            pointer_plan(id, &barrier).append_to(&mut transaction);
+        }
+        DirectPlan {
+            locks: vec![lock(1)],
+            statements: vec![other.clone(), mutation(9)],
+            barrier: Some(other.clone()),
+        }
+        .append_to(&mut transaction);
+        let plan = &transaction.plan;
+
+        assert_eq!(count(plan, &barrier), 1);
+        assert_eq!(count(plan, &other), 1);
+        assert_eq!(count(plan, &lock(1)), 1);
+        assert_eq!(count(plan, &lock(2)), 1);
+        for id in 0..5 {
+            assert_eq!(count(plan, &lock(100 + id)), 1);
+            assert_eq!(count(plan, &mutation(id)), 1);
+        }
+        assert_eq!(count(plan, &mutation(9)), 1);
+
+        // The fence keeps its first position: after the first original's
+        // locks and before every mutation.
+        assert!(position(plan, &lock(100)) < position(plan, &barrier));
+        assert!(position(plan, &barrier) < position(plan, &mutation(0)));
+    }
+
+    #[test]
+    fn single_original_keeps_its_complete_lock_prefix() {
+        let mut transaction = DirectTransaction::default();
+        DirectPlan {
+            locks: vec![lock(1), lock(1)],
+            statements: vec![lock(1), mutation(1), mutation(1)],
+            barrier: None,
+        }
+        .append_to(&mut transaction);
+        assert_eq!(transaction.plan.len(), 4);
+    }
+}

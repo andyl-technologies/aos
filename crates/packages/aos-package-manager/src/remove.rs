@@ -132,6 +132,8 @@ async fn run_inner(
         crate::confirm::confirm()?;
     }
 
+    crate::install::native::validate_package_envelopes(&installed, &[])?;
+
     let profile = Profile::open(config.scope)?;
 
     // Create new generation, copying roots except removed ones.
@@ -252,6 +254,8 @@ pub async fn run_autoremove(
     if !yes && !config.settings.assume_yes {
         crate::confirm::confirm()?;
     }
+
+    crate::install::native::validate_package_envelopes(&installed, &[])?;
 
     let profile = Profile::open(config.scope)?;
 

@@ -1,0 +1,15 @@
+# Generation-twenty-eight retained inline Visibility pointer originals.
+direct_inline_objects	retain	session_id	text	no	1	retain
+direct_inline_objects	retain	deployment_id	text	no	0	retain
+direct_inline_objects	retain	principal_id	text	no	0	retain
+direct_inline_objects	retain	client_operation_id	text	no	0	retain
+direct_inline_objects	retain	logical_fingerprint	text	no	0	fingerprint
+direct_inline_objects	retain	publication_id	text	no	0	retain
+direct_inline_objects	retain	surface_object_id	integer	no	0	retain
+direct_inline_objects	retain	owner_scope_key	text	no	0	retain
+direct_inline_objects	retain	admission_json	text	no	0	private_json
+direct_inline_objects	retain	conditions_json	text	no	0	private_json
+direct_inline_objects	retain	state	text	no	0	retain
+direct_inline_objects	retain	receipts_json	text	yes	0	private_json
+direct_inline_objects	retain	created_at	integer	no	0	retain
+direct_inline_objects	retain	committed_at	integer	yes	0	retain

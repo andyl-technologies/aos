@@ -46,6 +46,8 @@ pub use registry::*;
 pub use route::*;
 pub use topology::*;
 
+use std::path::PathBuf;
+
 use clap::{Args, Subcommand};
 
 use super::{
@@ -157,6 +159,9 @@ pub enum HubCmd {
         /// Hub base URL; defaults to the active profile
         #[arg(long, env = "AOS_HUB")]
         hub: Option<String>,
+        /// Remove the local profile without calling the remote revocation endpoint
+        #[arg(long)]
+        local: bool,
     },
     /// Manage stored local Hub authentication profiles
     Profile {
@@ -172,6 +177,21 @@ pub enum HubCmd {
     Whoami {
         #[command(flatten)]
         access: HubAccessArgs,
+    },
+    /// Diagnose Hub connectivity, credentials, server capabilities, and active operations
+    Doctor {
+        #[command(flatten)]
+        access: HubAccessArgs,
+    },
+    /// Declaratively plan or apply a Hub registry, storage, placement, and delivery workflow
+    Setup {
+        #[command(subcommand)]
+        command: HubSetupCmd,
+    },
+    /// Inspect and govern physical storage-authority decisions
+    StorageAuthority {
+        #[command(subcommand)]
+        command: HubStorageAuthorityCmd,
     },
     /// Manage scoped access-token generations
     AccessToken {
@@ -268,4 +288,54 @@ pub enum HubCmd {
         #[command(subcommand)]
         command: Box<HubMaintainCmd>,
     },
+}
+
+#[derive(Subcommand)]
+pub enum HubSetupCmd {
+    /// Preview the reviewed plans required by a declarative setup TOML file
+    Plan {
+        #[command(flatten)]
+        access: HubAccessArgs,
+        /// Path to the declarative Hub setup TOML file
+        #[arg(short = 'f', long = "file", value_name = "FILE")]
+        file: PathBuf,
+    },
+    /// Execute the reviewed plan/apply workflow described by a declarative setup TOML file
+    Apply {
+        #[command(flatten)]
+        access: HubAccessArgs,
+        /// Path to the declarative Hub setup TOML file
+        #[arg(short = 'f', long = "file", value_name = "FILE")]
+        file: PathBuf,
+        /// Confirm non-interactive application of each generated plan
+        #[arg(long)]
+        yes: bool,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum HubStorageAuthorityCmd {
+    /// Show a physical storage authority and its desired admission state
+    Show {
+        #[command(flatten)]
+        access: HubAccessArgs,
+        /// Stable storage-authority identifier
+        authority_id: String,
+    },
+    /// Create a reviewed plan for a JSON-encoded StorageAuthorityDecision
+    Plan {
+        #[command(flatten)]
+        access: HubAccessArgs,
+        /// Path to a JSON file containing a StorageAuthorityDecision object
+        #[arg(short = 'f', long = "decision-file", value_name = "FILE")]
+        decision_file: PathBuf,
+        /// Expected authority/binding/admission version (empty or "absent" for creation)
+        #[arg(long, default_value = "")]
+        if_version: String,
+        /// Stable idempotency key for retrying this plan request
+        #[arg(long)]
+        idempotency_key: Option<String>,
+    },
+    /// Apply a reviewed storage-authority decision plan
+    Apply(HubReviewedApplyArgs),
 }

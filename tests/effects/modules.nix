@@ -123,7 +123,12 @@ in {
         }
       ];
     }
-  ]).config.aos.activation.graph.nodes
+  ])
+  .config
+  .aos
+  .activation
+  .graph
+  .nodes
   == {}; true;
   mergedInput = assert effect.input.values
   == {
@@ -146,7 +151,12 @@ in {
     {
       aos.abilities.kernel.operations.apply.effects.host.enable = false;
     }
-  ]).config.aos.activation.graph.nodes
+  ])
+  .config
+  .aos
+  .activation
+  .graph
+  .nodes
   == {}; true;
   dependencies = assert builtins.length connected.order == 2;
   assert (builtins.elemAt connected.order 0) == builtins.head connected.nodes.${builtins.elemAt connected.order 1}.dependencies; true;
@@ -164,7 +174,11 @@ in {
     producer
     composition
     {aos.abilities.files.operations.prepare.effects.database.lifetime = "transaction";}
-  ]).config.aos.activation.graph
+  ])
+  .config
+  .aos
+  .activation
+  .graph
   true; true;
   disabledProducer = assert rejected [
     producer
@@ -199,7 +213,18 @@ in {
         program = program // {outPath = fixturePayload "alternative";};
       };
     }
-  ]).config.aos.abilities.kernel.operations.apply.effects.host.execution.program.outPath
+  ])
+  .config
+  .aos
+  .abilities
+  .kernel
+  .operations
+  .apply
+  .effects
+  .host
+  .execution
+  .program
+  .outPath
   == fixturePayload "alternative"; true;
   undeclaredInput = assert rejected [
     declaration
@@ -235,5 +260,16 @@ in {
           else null;
       };
     }
-  ]).config.aos.abilities.kernel.operations.apply.effects.host.execution.settings.verify; true;
+  ])
+  .config
+  .aos
+  .abilities
+  .kernel
+  .operations
+  .apply
+  .effects
+  .host
+  .execution
+  .settings
+  .verify; true;
 }

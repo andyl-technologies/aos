@@ -42,6 +42,10 @@
   version = system.config.aos.system.version;
 
   budgets = system.config.aos.image.budgets;
+  deliveryCompressionLevel = system.config.aos.image.deliveryCompressionLevel;
+  deliveryCompressionArgs =
+    lib.optionalString (deliveryCompressionLevel >= 20) "--ultra "
+    + "-${toString deliveryCompressionLevel} --long=27 -T1 --no-progress";
   espStartSector = 2048; # 1 MiB GPT + alignment
 
   # UEFI ESP partition GUID.
@@ -609,7 +613,7 @@
             # inactive slots and fixed partition headroom cost almost nothing
             # on the wire. The logical disk digest below still authenticates
             # the exact bytes reconstructed before writing physical media.
-            zstd --ultra -22 --long=27 -T1 --no-progress \
+            zstd ${deliveryCompressionArgs} \
               image.raw -o "$out/$IMAGE_FILENAME"
             disk_size_bytes=$(stat -c %s "$out/$IMAGE_FILENAME")
             if [ "$disk_size_bytes" -gt $(( MAX_DOWNLOAD_MIB * 1048576 )) ]; then
