@@ -105,10 +105,11 @@ async fn account_replacement_during_iam_await_denies_erroring_and_filter_gates()
             .unwrap();
         let (claims, _) = super::tests::claims(&service, user).await;
 
-        // The first membership read belongs to live token validation. The
-        // second is the RPC's IAM lookup. Replace the account after preserving
-        // that lookup's positive rows and before returning its await result.
-        backend.remaining.store(2, Ordering::SeqCst);
+        // Provenance verification reads stored token grants rather than
+        // memberships, so the first membership read is the RPC's live IAM
+        // lookup. Replace the account after preserving that lookup's positive
+        // rows and before returning its await result.
+        backend.remaining.store(1, Ordering::SeqCst);
         if filter {
             assert!(
                 !service

@@ -12,7 +12,7 @@ impl RpcService {
             BearerProvenance::AccessToken => {
                 let Some(parent) = self
                     .db
-                    .revalidate_token(&claims.sub)
+                    .token_provenance(&claims.sub)
                     .await
                     .map_err(RpcError::internal)?
                 else {

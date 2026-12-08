@@ -81,40 +81,101 @@ impl Database {
     /// Returns an error on database failure.
     pub async fn soft_delete_org(&self, org_id: i64, grace_secs: i64) -> Result<bool> {
         let now = unix_now();
-        let n = self
+        let result = self
             .backend
-            .execute(
-                "UPDATE orgs SET deleted_at = ?2, purge_after = ?3
-             WHERE id = ?1 AND deleted_at IS NULL
-               AND NOT EXISTS (SELECT 1 FROM cache_write_tickets ticket
-                 JOIN binary_caches cache ON cache.id = ticket.cache_id
-                 WHERE cache.org_id = ?1 AND (ticket.active_cache_slot = 1 OR
-                   (ticket.state = 'completed'
-                     AND ticket.covered_inventory_generation IS NULL)))",
-                &vals![org_id, now, now + grace_secs],
-            )
-            .await?;
-        Ok(n > 0)
+            .checked_batch(&[
+                Statement::new(
+                    "UPDATE orgs SET deleted_at = ?2, purge_after = ?3
+                  WHERE id = ?1 AND deleted_at IS NULL
+                    AND NOT EXISTS (SELECT 1 FROM cache_write_tickets ticket
+                      JOIN binary_caches cache ON cache.id = ticket.cache_id
+                      WHERE cache.org_id = ?1 AND (ticket.active_cache_slot = 1 OR
+                        (ticket.state = 'completed'
+                          AND ticket.covered_inventory_generation IS NULL)))",
+                    vals![org_id, now, now + grace_secs],
+                )
+                .expecting(1),
+                Statement::new(
+                    "UPDATE authorization_scopes
+                        SET owner_guard_version = owner_guard_version + 1
+                      WHERE org_id = ?1",
+                    vals![org_id],
+                )
+                .unchecked(),
+            ])
+            .await;
+        match result {
+            Ok(()) => Ok(true),
+            Err(error) => {
+                let eligible = self
+                    .backend
+                    .query_opt(
+                        "SELECT 1 FROM orgs
+                          WHERE id = ?1 AND deleted_at IS NULL
+                            AND NOT EXISTS (SELECT 1 FROM cache_write_tickets ticket
+                              JOIN binary_caches cache ON cache.id = ticket.cache_id
+                              WHERE cache.org_id = ?1 AND (ticket.active_cache_slot = 1 OR
+                                (ticket.state = 'completed'
+                                  AND ticket.covered_inventory_generation IS NULL)))",
+                        &vals![org_id],
+                    )
+                    .await?
+                    .is_some();
+                if eligible {
+                    Err(error)
+                } else {
+                    Ok(false)
+                }
+            }
+        }
     }
 
     /// Restore a soft-deleted org within its grace window.
     ///
-    /// Clears `deleted_at`/`purge_after`, returning the org to active serving.
+    /// Clears `deleted_at`/`purge_after` and bumps `owner_guard_version` on the
+    /// org's scopes in one transaction, returning the org to active serving.
     /// Returns `Ok(false)` when the org is unknown or was not soft-deleted.
     ///
     /// # Errors
     ///
     /// Returns an error on database failure.
     pub async fn restore_org(&self, org_id: i64) -> Result<bool> {
-        let n = self
+        let result = self
             .backend
-            .execute(
-                "UPDATE orgs SET deleted_at = NULL, purge_after = NULL
-             WHERE id = ?1 AND deleted_at IS NOT NULL",
-                &vals![org_id],
-            )
-            .await?;
-        Ok(n > 0)
+            .checked_batch(&[
+                Statement::new(
+                    "UPDATE orgs SET deleted_at = NULL, purge_after = NULL
+                      WHERE id = ?1 AND deleted_at IS NOT NULL",
+                    vals![org_id],
+                )
+                .expecting(1),
+                Statement::new(
+                    "UPDATE authorization_scopes
+                        SET owner_guard_version = owner_guard_version + 1
+                      WHERE org_id = ?1",
+                    vals![org_id],
+                )
+                .unchecked(),
+            ])
+            .await;
+        match result {
+            Ok(()) => Ok(true),
+            Err(error) => {
+                let restorable = self
+                    .backend
+                    .query_opt(
+                        "SELECT 1 FROM orgs WHERE id = ?1 AND deleted_at IS NOT NULL",
+                        &vals![org_id],
+                    )
+                    .await?
+                    .is_some();
+                if restorable {
+                    Err(error)
+                } else {
+                    Ok(false)
+                }
+            }
+        }
     }
 
     /// Hard-delete an org row, cascading to everything it owns.
@@ -481,17 +542,17 @@ impl Database {
     ///
     /// An org's human owners are non-deleted users holding the `owner` role at
     /// the org's own immutable scope (`scope_key == org.stable_id`). This
-    /// returns the slugs of orgs for which `user_id` is the only human owner —
-    /// exactly the orgs whose
-    /// ownership must be transferred before the user can be deleted.
-    /// Soft-deleted orgs are skipped (they are en route to purge
-    /// anyway).
+    /// returns the slugs of orgs — including soft-deleted orgs still in their
+    /// restore grace window — for which `user_id` is the only human owner, so
+    /// restoring a soft-deleted org can never yield an ownerless active
+    /// organization.
     ///
     /// # Errors
     ///
     /// Returns an error on database failure.
     pub async fn sole_owned_orgs(&self, user_id: i64) -> Result<Vec<String>> {
-        // Orgs where the user is an owner at the org scope.
+        // Orgs where the user is an owner at the org scope (including
+        // soft-deleted orgs that may still be restored).
         let rows = self
             .backend
             .query(
@@ -502,7 +563,7 @@ impl Database {
               AND m.principal_id = ?1
               AND m.role = 'owner'
              JOIN users owner_user ON owner_user.id = m.principal_id
-             WHERE o.deleted_at IS NULL AND owner_user.deleted_at IS NULL",
+             WHERE owner_user.deleted_at IS NULL",
                 &vals![user_id],
             )
             .await?;
@@ -529,58 +590,79 @@ impl Database {
         Ok(sole)
     }
 
-    /// Creates an organization attributed to an immutable control plan.
+    /// Creates an organization attributed to an immutable control plan, and
+    /// optionally grants `founder_user_id` the `owner` role in the same
+    /// atomic transaction.
     ///
     /// # Errors
     ///
-    /// Returns an error for invalid identity, duplicate slug/plan, or database
-    /// failure.
-    pub async fn create_org_from_plan(&self, slug: &str, name: &str, plan_id: &str) -> Result<i64> {
+    /// Returns an error for invalid identity, duplicate slug/plan, a missing
+    /// or deleted founder user, or database failure.
+    pub async fn create_org_from_plan(
+        &self,
+        slug: &str,
+        name: &str,
+        plan_id: &str,
+        founder_user_id: Option<i64>,
+    ) -> Result<i64> {
         aos_hub_model::domain::iam::validate_org_slug(slug)
             .map_err(|error| anyhow::anyhow!("invalid org slug '{slug}': {error}"))?;
         let org_id = self.max_id("orgs").await? + 1;
         let consumer_scope_key = format!("org:{}", uuid::Uuid::new_v4().simple());
         let now = unix_now();
-        self.backend
-            .checked_batch(&[
+        let mut statements = vec![
+            Statement::new(
+                "INSERT INTO orgs
+                 (id, stable_id, slug, name, created_at, updated_at, creation_plan_id)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?5, ?6)",
+                vals![org_id, consumer_scope_key, slug, name, now, plan_id],
+            )
+            .expecting(1),
+            Statement::new(
+                "INSERT INTO org_usage (org_id, used_bytes, object_count, updated_at)
+                 VALUES (?1, 0, 0, 0)",
+                vals![org_id],
+            )
+            .expecting(1),
+            Statement::new(
+                "INSERT INTO authorization_scopes
+                 (scope_key, kind, org_id, parent_scope_key, resource_stable_id, created_at)
+                 VALUES (?1, 'organization', ?2, 'instance', ?1, ?3)",
+                vals![consumer_scope_key, org_id, now],
+            )
+            .expecting(1),
+            Statement::new(
+                "INSERT INTO authorization_scope_ancestors
+                 (descendant_scope_key, ancestor_scope_key, depth)
+                 VALUES (?1, ?1, 0)",
+                vals![consumer_scope_key],
+            )
+            .expecting(1),
+            Statement::new(
+                "INSERT INTO authorization_scope_ancestors
+                 (descendant_scope_key, ancestor_scope_key, depth)
+                 SELECT ?1, ancestor_scope_key, depth + 1
+                   FROM authorization_scope_ancestors
+                  WHERE descendant_scope_key = 'instance'",
+                vals![consumer_scope_key],
+            )
+            .unchecked(),
+        ];
+        if let Some(user_id) = founder_user_id {
+            let incarnation_id = uuid::Uuid::new_v4().simple().to_string();
+            statements.push(
                 Statement::new(
-                    "INSERT INTO orgs
-                     (id, stable_id, slug, name, created_at, updated_at, creation_plan_id)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?5, ?6)",
-                    vals![org_id, consumer_scope_key, slug, name, now, plan_id],
+                    "INSERT INTO memberships
+                     (principal_kind, principal_id, scope_key, role, created_at, incarnation_id)
+                     SELECT 'user', u.id, ?2, 'owner', ?3, ?4
+                       FROM users u
+                      WHERE u.id = ?1 AND u.deleted_at IS NULL",
+                    vals![user_id, consumer_scope_key, now, incarnation_id],
                 )
                 .expecting(1),
-                Statement::new(
-                    "INSERT INTO org_usage (org_id, used_bytes, object_count, updated_at)
-                     VALUES (?1, 0, 0, 0)",
-                    vals![org_id],
-                )
-                .expecting(1),
-                Statement::new(
-                    "INSERT INTO authorization_scopes
-                     (scope_key, kind, org_id, parent_scope_key, resource_stable_id, created_at)
-                     VALUES (?1, 'organization', ?2, 'instance', ?1, ?3)",
-                    vals![consumer_scope_key, org_id, now],
-                )
-                .expecting(1),
-                Statement::new(
-                    "INSERT INTO authorization_scope_ancestors
-                     (descendant_scope_key, ancestor_scope_key, depth)
-                     VALUES (?1, ?1, 0)",
-                    vals![consumer_scope_key],
-                )
-                .expecting(1),
-                Statement::new(
-                    "INSERT INTO authorization_scope_ancestors
-                     (descendant_scope_key, ancestor_scope_key, depth)
-                     SELECT ?1, ancestor_scope_key, depth + 1
-                       FROM authorization_scope_ancestors
-                      WHERE descendant_scope_key = 'instance'",
-                    vals![consumer_scope_key],
-                )
-                .unchecked(),
-            ])
-            .await?;
+            );
+        }
+        self.backend.checked_batch(&statements).await?;
         Ok(org_id)
     }
 
@@ -646,28 +728,61 @@ impl Database {
         plan_id: &str,
     ) -> Result<bool> {
         let now = unix_now();
-        Ok(self
+        let result = self
             .backend
-            .execute(
-                "UPDATE orgs SET deleted_at = ?2, purge_after = ?3,
-                 resource_version = resource_version + 1, updated_at = ?2,
-                 mutation_plan_id = ?5 WHERE id = ?1 AND deleted_at IS NULL
-                 AND resource_version = ?4
-                 AND NOT EXISTS (SELECT 1 FROM cache_write_tickets ticket
-                   JOIN binary_caches cache ON cache.id = ticket.cache_id
-                   WHERE cache.org_id = ?1 AND (ticket.active_cache_slot = 1 OR
-                     (ticket.state = 'completed'
-                       AND ticket.covered_inventory_generation IS NULL)))",
-                &vals![
-                    org_id,
-                    now,
-                    now + grace_secs,
-                    expected_resource_version,
-                    plan_id
-                ],
-            )
-            .await?
-            == 1)
+            .checked_batch(&[
+                Statement::new(
+                    "UPDATE orgs SET deleted_at = ?2, purge_after = ?3,
+                     resource_version = resource_version + 1, updated_at = ?2,
+                     mutation_plan_id = ?5 WHERE id = ?1 AND deleted_at IS NULL
+                     AND resource_version = ?4
+                     AND NOT EXISTS (SELECT 1 FROM cache_write_tickets ticket
+                       JOIN binary_caches cache ON cache.id = ticket.cache_id
+                       WHERE cache.org_id = ?1 AND (ticket.active_cache_slot = 1 OR
+                         (ticket.state = 'completed'
+                           AND ticket.covered_inventory_generation IS NULL)))",
+                    vals![
+                        org_id,
+                        now,
+                        now + grace_secs,
+                        expected_resource_version,
+                        plan_id
+                    ],
+                )
+                .expecting(1),
+                Statement::new(
+                    "UPDATE authorization_scopes
+                        SET owner_guard_version = owner_guard_version + 1
+                      WHERE org_id = ?1",
+                    vals![org_id],
+                )
+                .unchecked(),
+            ])
+            .await;
+        match result {
+            Ok(()) => Ok(true),
+            Err(error) => {
+                let eligible = self
+                    .backend
+                    .query_opt(
+                        "SELECT 1 FROM orgs
+                          WHERE id = ?1 AND deleted_at IS NULL AND resource_version = ?2
+                            AND NOT EXISTS (SELECT 1 FROM cache_write_tickets ticket
+                              JOIN binary_caches cache ON cache.id = ticket.cache_id
+                              WHERE cache.org_id = ?1 AND (ticket.active_cache_slot = 1 OR
+                                (ticket.state = 'completed'
+                                  AND ticket.covered_inventory_generation IS NULL)))",
+                        &vals![org_id, expected_resource_version],
+                    )
+                    .await?
+                    .is_some();
+                if eligible {
+                    Err(error)
+                } else {
+                    Ok(false)
+                }
+            }
+        }
     }
 
     /// Returns whether the latest organization mutation used the exact plan.

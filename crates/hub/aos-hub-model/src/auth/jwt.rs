@@ -120,19 +120,26 @@ pub struct Claims {
 }
 
 impl Claims {
-    /// Returns whether these claims exactly describe a live parent token.
+    /// Returns whether these claims match a live parent token's identity and
+    /// stay within its stored permission set.
+    ///
+    /// Every permission carried in `self.perms` must be present in
+    /// `parent.permissions` (and `self.perms` must be non-empty). Callers pass
+    /// the parent token's persisted grant set so revoking one unrelated owner
+    /// permission does not invalidate the whole bearer credential; request
+    /// authorization separately intersects each requested `(permission,
+    /// target_scope)` with the owner's live memberships.
     #[must_use]
     pub fn matches_token_auth(&self, parent: &TokenAuth) -> bool {
-        let mut parent_permissions = parent
-            .permissions
-            .iter()
-            .map(|permission| permission.as_str())
-            .collect::<Vec<_>>();
-        let mut claimed_permissions = self.perms.iter().map(String::as_str).collect::<Vec<_>>();
-        parent_permissions.sort_unstable();
-        parent_permissions.dedup();
-        claimed_permissions.sort_unstable();
-        claimed_permissions.dedup();
+        if self.perms.is_empty() {
+            return false;
+        }
+        let all_claimed_in_parent = self.perms.iter().all(|claimed| {
+            parent
+                .permissions
+                .iter()
+                .any(|granted| granted.as_str() == claimed)
+        });
 
         parent.token_id == self.sub
             && parent.owner.kind.as_str() == self.owner_kind
@@ -140,7 +147,7 @@ impl Claims {
             && parent.owner_incarnation == self.owner_incarnation
             && parent.browser_session_id_hash == self.browser_session_id_hash
             && parent.scope.as_str() == self.scope
-            && parent_permissions == claimed_permissions
+            && all_claimed_in_parent
     }
 }
 
@@ -884,5 +891,35 @@ mod tests {
 
         grant.grants.reverse();
         assert!(keys.mint_oci(&grant, 300).is_err());
+    }
+
+    #[test]
+    fn matches_token_auth_checks_identity_and_non_empty_permission_subset() {
+        let keys = JwtKeys::random();
+        let parent = sample_auth();
+        let full_claims = keys.verify(&keys.mint(&parent, 900).unwrap()).unwrap();
+        assert!(full_claims.matches_token_auth(&parent));
+
+        // A narrowed bearer minted after partial grant loss stays within the
+        // parent's stored grant set.
+        let mut narrowed_auth = parent.clone();
+        narrowed_auth.permissions = vec![Permission::Read];
+        let narrowed_claims = keys
+            .verify(&keys.mint(&narrowed_auth, 900).unwrap())
+            .unwrap();
+        assert!(narrowed_claims.matches_token_auth(&parent));
+
+        // Empty claims or any permission outside the parent's stored set fail.
+        let mut empty_claims = full_claims.clone();
+        empty_claims.perms.clear();
+        assert!(!empty_claims.matches_token_auth(&parent));
+
+        let mut escalated_claims = full_claims.clone();
+        escalated_claims.perms.push("iam.admin".to_string());
+        assert!(!escalated_claims.matches_token_auth(&parent));
+
+        let mut wrong_scope = full_claims;
+        wrong_scope.scope = "instance".to_string();
+        assert!(!wrong_scope.matches_token_auth(&parent));
     }
 }

@@ -1631,3 +1631,614 @@ async fn webauthn_sign_count_update_uses_monotonic_cas() {
         6
     );
 }
+
+#[tokio::test]
+async fn replace_membership_if_current_blocks_admin_from_granting_or_revoking_maintainer_or_owner()
+{
+    use aos_hub_model::domain::Principal;
+
+    let db = Database::open_in_memory().await.unwrap();
+    let org_id = db.create_org("ceiling-db", "Ceiling DB").await.unwrap();
+    let org_scope = db.org_by_id(org_id).await.unwrap().unwrap().stable_id;
+    db.create_project(org_id, "proj", "Project").await.unwrap();
+    let project_scope = db.list_projects(org_id).await.unwrap()[0].scope_key.clone();
+
+    let owner = db.create_user("owner@ceiling.test", None).await.unwrap();
+    let admin = db.create_user("admin@ceiling.test", None).await.unwrap();
+    let target = db.create_user("target@ceiling.test", None).await.unwrap();
+    let maintainer = db
+        .create_user("maintainer@ceiling.test", None)
+        .await
+        .unwrap();
+
+    db.grant_membership("user", owner, &org_scope, "owner")
+        .await
+        .unwrap();
+    db.grant_membership("user", admin, &org_scope, "admin")
+        .await
+        .unwrap();
+    db.grant_membership("user", maintainer, &org_scope, "maintainer")
+        .await
+        .unwrap();
+
+    // Admin cannot grant Maintainer to another user or to themselves.
+    assert!(db
+        .replace_membership_if_current(
+            Principal::user(target),
+            &org_scope,
+            None,
+            Some("maintainer"),
+            Principal::user(admin),
+        )
+        .await
+        .is_err());
+    let admin_snapshot = db
+        .membership_snapshot("user", admin, &org_scope)
+        .await
+        .unwrap();
+    assert!(db
+        .replace_membership_if_current(
+            Principal::user(admin),
+            &org_scope,
+            admin_snapshot.as_ref(),
+            Some("maintainer"),
+            Principal::user(admin),
+        )
+        .await
+        .is_err());
+
+    // Admin cannot revoke or demote an existing Maintainer or Owner.
+    let maint_snapshot = db
+        .membership_snapshot("user", maintainer, &org_scope)
+        .await
+        .unwrap();
+    assert!(db
+        .replace_membership_if_current(
+            Principal::user(maintainer),
+            &org_scope,
+            maint_snapshot.as_ref(),
+            None,
+            Principal::user(admin),
+        )
+        .await
+        .is_err());
+    assert!(db
+        .replace_membership_if_current(
+            Principal::user(maintainer),
+            &org_scope,
+            maint_snapshot.as_ref(),
+            Some("viewer"),
+            Principal::user(admin),
+        )
+        .await
+        .is_err());
+    let owner_snapshot = db
+        .membership_snapshot("user", owner, &org_scope)
+        .await
+        .unwrap();
+    assert!(db
+        .replace_membership_if_current(
+            Principal::user(owner),
+            &org_scope,
+            owner_snapshot.as_ref(),
+            None,
+            Principal::user(admin),
+        )
+        .await
+        .is_err());
+
+    // Admin can still grant and revoke Developer.
+    db.replace_membership_if_current(
+        Principal::user(target),
+        &org_scope,
+        None,
+        Some("developer"),
+        Principal::user(admin),
+    )
+    .await
+    .unwrap();
+    let dev_snapshot = db
+        .membership_snapshot("user", target, &org_scope)
+        .await
+        .unwrap();
+    db.replace_membership_if_current(
+        Principal::user(target),
+        &org_scope,
+        dev_snapshot.as_ref(),
+        None,
+        Principal::user(admin),
+    )
+    .await
+    .unwrap();
+
+    // Owner can grant and revoke Maintainer.
+    db.replace_membership_if_current(
+        Principal::user(target),
+        &org_scope,
+        None,
+        Some("maintainer"),
+        Principal::user(owner),
+    )
+    .await
+    .unwrap();
+    let target_maint = db
+        .membership_snapshot("user", target, &org_scope)
+        .await
+        .unwrap();
+    db.replace_membership_if_current(
+        Principal::user(target),
+        &org_scope,
+        target_maint.as_ref(),
+        None,
+        Principal::user(owner),
+    )
+    .await
+    .unwrap();
+
+    // An actor with Admin at org + Maintainer at project covers Maintainer at
+    // the project scope and can grant it there, but not at the org scope.
+    db.grant_membership("user", admin, &project_scope, "maintainer")
+        .await
+        .unwrap();
+    db.replace_membership_if_current(
+        Principal::user(target),
+        &project_scope,
+        None,
+        Some("maintainer"),
+        Principal::user(admin),
+    )
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn revoke_token_cascades_to_refresh_token_families() {
+    use aos_hub_model::domain::{Permission, Principal};
+
+    let db = Database::open_in_memory().await.unwrap();
+    let user = db.create_user("cascade@acme.test", None).await.unwrap();
+    db.grant_membership("user", user, "instance", "owner")
+        .await
+        .unwrap();
+
+    let (device_code, user_code, _) = db
+        .start_device_authorization("instance", &[Permission::Read])
+        .await
+        .unwrap();
+    assert!(db
+        .approve_device(&user_code, Principal::user(user), &[])
+        .await
+        .unwrap());
+    let DevicePollResult::Approved(grant) = db.poll_device(&device_code).await.unwrap() else {
+        panic!("expected approved device grant");
+    };
+
+    db.revoke_token(&grant.auth.token_id).await.unwrap();
+
+    let family_revoked_at: Option<i64> = db
+        .backend
+        .query_opt(
+            "SELECT revoked_at FROM refresh_token_families WHERE token_id = ?1",
+            &vals![grant.auth.token_id],
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .get(0)
+        .unwrap();
+    assert!(
+        family_revoked_at.is_some(),
+        "revoke_token must atomically revoke refresh_token_families"
+    );
+    assert!(matches!(
+        db.rotate_refresh_token(&grant.refresh_token).await.unwrap(),
+        RefreshTokenResult::Invalid
+    ));
+}
+
+#[tokio::test]
+async fn delete_user_cascades_to_refresh_families_and_pending_device_codes() {
+    use aos_hub_model::domain::{Permission, Principal};
+
+    let db = Database::open_in_memory().await.unwrap();
+    let user = db.create_user("departing@acme.test", None).await.unwrap();
+    let keeper = db.create_user("keeper@acme.test", None).await.unwrap();
+    db.grant_membership("user", keeper, "instance", "owner")
+        .await
+        .unwrap();
+    db.grant_membership("user", user, "instance", "maintainer")
+        .await
+        .unwrap();
+
+    // Grant 1: delivered device grant with an active refresh family.
+    let (device_a, user_code_a, _) = db
+        .start_device_authorization("instance", &[Permission::Read])
+        .await
+        .unwrap();
+    assert!(db
+        .approve_device(&user_code_a, Principal::user(user), &[])
+        .await
+        .unwrap());
+    let DevicePollResult::Approved(grant_a) = db.poll_device(&device_a).await.unwrap() else {
+        panic!("expected approved device grant");
+    };
+
+    // Grant 2: approved by `user`, not yet polled/delivered.
+    let (device_b, user_code_b, _) = db
+        .start_device_authorization("instance", &[Permission::Read])
+        .await
+        .unwrap();
+    assert!(db
+        .approve_device(&user_code_b, Principal::user(user), &[])
+        .await
+        .unwrap());
+
+    assert!(db.delete_user(user).await.unwrap());
+
+    let family_revoked_at: Option<i64> = db
+        .backend
+        .query_opt(
+            "SELECT revoked_at FROM refresh_token_families WHERE token_id = ?1",
+            &vals![grant_a.auth.token_id],
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .get(0)
+        .unwrap();
+    assert!(
+        family_revoked_at.is_some(),
+        "delete_user must revoke active refresh_token_families"
+    );
+    assert!(matches!(
+        db.rotate_refresh_token(&grant_a.refresh_token)
+            .await
+            .unwrap(),
+        RefreshTokenResult::Invalid
+    ));
+
+    let denied_flag: i64 = db
+        .backend
+        .query_opt(
+            "SELECT denied FROM device_codes WHERE user_code = ?1",
+            &vals![user_code_b],
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .get(0)
+        .unwrap();
+    assert_eq!(
+        denied_flag, 1,
+        "delete_user must deny pending approved device_codes"
+    );
+    assert!(matches!(
+        db.poll_device(&device_b).await.unwrap(),
+        DevicePollResult::Denied
+    ));
+}
+
+#[tokio::test]
+async fn rotate_refresh_token_and_poll_device_enforce_live_token_in_batch() {
+    use crate::backend::{Backend, CheckedStatement, SqlxBackend, Statement};
+    use crate::dialect::Dialect;
+    use crate::value::{Row, Value};
+    use aos_hub_model::domain::{Permission, Principal};
+    use std::sync::Mutex;
+
+    struct BatchHookBackend {
+        inner: SqlxBackend,
+        hook: Arc<Mutex<Option<(String, String)>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl Backend for BatchHookBackend {
+        fn dialect(&self) -> Dialect {
+            self.inner.dialect()
+        }
+
+        async fn migrate_schema(&self) -> Result<()> {
+            self.inner.migrate_schema().await
+        }
+
+        async fn execute(&self, sql: &str, params: &[Value]) -> Result<u64> {
+            self.inner.execute(sql, params).await
+        }
+
+        async fn execute_insert(&self, sql: &str, params: &[Value]) -> Result<i64> {
+            self.inner.execute_insert(sql, params).await
+        }
+
+        async fn query(&self, sql: &str, params: &[Value]) -> Result<Vec<Row>> {
+            self.inner.query(sql, params).await
+        }
+
+        async fn execute_batch(&self, sql: &str) -> Result<()> {
+            self.inner.execute_batch(sql).await
+        }
+
+        async fn batch(&self, statements: &[Statement]) -> Result<()> {
+            self.inner.batch(statements).await
+        }
+
+        async fn checked_batch(&self, statements: &[CheckedStatement]) -> Result<()> {
+            let pending = self.hook.lock().unwrap().clone();
+            if let Some((prefix, inject_sql)) = pending {
+                if statements
+                    .iter()
+                    .any(|stmt| stmt.statement.sql.trim_start().starts_with(&prefix))
+                {
+                    *self.hook.lock().unwrap() = None;
+                    self.inner.execute(&inject_sql, &[]).await?;
+                }
+            }
+            self.inner.checked_batch(statements).await
+        }
+    }
+
+    let hook = Arc::new(Mutex::new(None::<(String, String)>));
+    let inner = SqlxBackend::connect_sqlite(":memory:").await.unwrap();
+    let db = Database::with_backend(Box::new(BatchHookBackend {
+        inner,
+        hook: Arc::clone(&hook),
+    }))
+    .await
+    .unwrap();
+
+    let user = db.create_user("race@acme.test", None).await.unwrap();
+    db.grant_membership("user", user, "instance", "owner")
+        .await
+        .unwrap();
+
+    // 1. Revoke the backing token right before `poll_device` commits its batch.
+    let (device_a, user_code_a, _) = db
+        .start_device_authorization("instance", &[Permission::Read])
+        .await
+        .unwrap();
+    assert!(db
+        .approve_device(&user_code_a, Principal::user(user), &[])
+        .await
+        .unwrap());
+    let token_a: String = db
+        .backend
+        .query_opt(
+            "SELECT issued_token_id FROM device_codes WHERE user_code = ?1",
+            &vals![user_code_a],
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .get(0)
+        .unwrap();
+    *hook.lock().unwrap() = Some((
+        "UPDATE device_codes SET delivered_at".to_string(),
+        format!("UPDATE tokens SET revoked_at = 1 WHERE id = '{token_a}'"),
+    ));
+    assert!(matches!(
+        db.poll_device(&device_a).await.unwrap(),
+        DevicePollResult::Expired
+    ));
+    let delivered_at: Option<i64> = db
+        .backend
+        .query_opt(
+            "SELECT delivered_at FROM device_codes WHERE user_code = ?1",
+            &vals![user_code_a],
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .get(0)
+        .unwrap();
+    assert!(
+        delivered_at.is_none(),
+        "poll_device must roll back delivery when token was revoked concurrently"
+    );
+
+    // 2. Revoke the backing token right before `rotate_refresh_token` commits.
+    let (device_b, user_code_b, _) = db
+        .start_device_authorization("instance", &[Permission::Read])
+        .await
+        .unwrap();
+    assert!(db
+        .approve_device(&user_code_b, Principal::user(user), &[])
+        .await
+        .unwrap());
+    let DevicePollResult::Approved(grant_b) = db.poll_device(&device_b).await.unwrap() else {
+        panic!("expected approved device grant");
+    };
+    *hook.lock().unwrap() = Some((
+        "UPDATE refresh_tokens SET consumed_at".to_string(),
+        format!(
+            "UPDATE tokens SET revoked_at = 1 WHERE id = '{}'",
+            grant_b.auth.token_id
+        ),
+    ));
+    assert!(matches!(
+        db.rotate_refresh_token(&grant_b.refresh_token)
+            .await
+            .unwrap(),
+        RefreshTokenResult::Invalid
+    ));
+    let refresh_count: i64 = db
+        .backend
+        .query_opt(
+            "SELECT COUNT(*) FROM refresh_tokens WHERE family_id IN (
+               SELECT id FROM refresh_token_families WHERE token_id = ?1)",
+            &vals![grant_b.auth.token_id],
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .get(0)
+        .unwrap();
+    assert_eq!(
+        refresh_count, 1,
+        "rotate_refresh_token must roll back new refresh token on concurrent revocation"
+    );
+}
+
+#[tokio::test]
+async fn create_token_rotate_token_and_approve_device_fence_on_owner_guard_version() {
+    use crate::backend::{Backend, CheckedStatement, SqlxBackend, Statement};
+    use crate::dialect::Dialect;
+    use crate::value::{Row, Value};
+    use aos_hub_model::domain::{Permission, Principal};
+    use std::sync::Mutex;
+
+    struct GuardBumpBackend {
+        inner: SqlxBackend,
+        hook: Arc<Mutex<Option<(String, String)>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl Backend for GuardBumpBackend {
+        fn dialect(&self) -> Dialect {
+            self.inner.dialect()
+        }
+
+        async fn migrate_schema(&self) -> Result<()> {
+            self.inner.migrate_schema().await
+        }
+
+        async fn execute(&self, sql: &str, params: &[Value]) -> Result<u64> {
+            self.inner.execute(sql, params).await
+        }
+
+        async fn execute_insert(&self, sql: &str, params: &[Value]) -> Result<i64> {
+            self.inner.execute_insert(sql, params).await
+        }
+
+        async fn query(&self, sql: &str, params: &[Value]) -> Result<Vec<Row>> {
+            self.inner.query(sql, params).await
+        }
+
+        async fn execute_batch(&self, sql: &str) -> Result<()> {
+            self.inner.execute_batch(sql).await
+        }
+
+        async fn batch(&self, statements: &[Statement]) -> Result<()> {
+            self.inner.batch(statements).await
+        }
+
+        async fn checked_batch(&self, statements: &[CheckedStatement]) -> Result<()> {
+            let pending = self.hook.lock().unwrap().clone();
+            if let Some((needle, inject_sql)) = pending {
+                if statements
+                    .iter()
+                    .any(|stmt| stmt.statement.sql.contains(&needle))
+                {
+                    *self.hook.lock().unwrap() = None;
+                    self.inner.execute(&inject_sql, &[]).await?;
+                }
+            }
+            self.inner.checked_batch(statements).await
+        }
+    }
+
+    let hook = Arc::new(Mutex::new(None::<(String, String)>));
+    let inner = SqlxBackend::connect_sqlite(":memory:").await.unwrap();
+    let db = Database::with_backend(Box::new(GuardBumpBackend {
+        inner,
+        hook: Arc::clone(&hook),
+    }))
+    .await
+    .unwrap();
+
+    let org_id = db.create_org("fence-org", "Fence Org").await.unwrap();
+    let org_scope = db.org_by_id(org_id).await.unwrap().unwrap().stable_id;
+    db.create_project(org_id, "app", "App").await.unwrap();
+    let project_scope = db.list_projects(org_id).await.unwrap()[0].scope_key.clone();
+    let user = db.create_user("fenced@acme.test", None).await.unwrap();
+    db.grant_membership("user", user, &org_scope, "owner")
+        .await
+        .unwrap();
+
+    // 1. Explicit stale ancestor guard version fails `create_token_fenced`.
+    let stale_versions = db.scope_guard_versions(&project_scope).await.unwrap();
+    let co_owner = db.create_user("co@acme.test", None).await.unwrap();
+    db.grant_membership("user", co_owner, &org_scope, "owner")
+        .await
+        .unwrap();
+    assert!(db
+        .create_token_fenced(
+            Principal::user(user),
+            &project_scope,
+            &[Permission::Read],
+            None,
+            None,
+            &stale_versions,
+        )
+        .await
+        .is_err());
+
+    // 2. Concurrent `owner_guard_version` bump right before `create_token` commits.
+    *hook.lock().unwrap() = Some((
+        "INSERT INTO tokens".to_string(),
+        format!(
+            "UPDATE authorization_scopes SET owner_guard_version = owner_guard_version + 1 \
+             WHERE scope_key = '{org_scope}'"
+        ),
+    ));
+    assert!(db
+        .create_token(
+            Principal::user(user),
+            &project_scope,
+            &[Permission::Read],
+            None,
+            None,
+        )
+        .await
+        .is_err());
+
+    // 3. Concurrent `owner_guard_version` bump right before `rotate_token` commits.
+    let (token_id, _) = db
+        .create_token(
+            Principal::user(user),
+            &project_scope,
+            &[Permission::Read],
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    *hook.lock().unwrap() = Some((
+        "UPDATE tokens SET rotated_at".to_string(),
+        format!(
+            "UPDATE authorization_scopes SET owner_guard_version = owner_guard_version + 1 \
+             WHERE scope_key = '{org_scope}'"
+        ),
+    ));
+    assert!(db.rotate_token(&token_id).await.is_err());
+    assert_eq!(
+        db.token_lifecycle_version(&token_id)
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("active"),
+        "failed rotate_token must roll back rotated_at"
+    );
+
+    // 4. Concurrent `owner_guard_version` bump right before `approve_device` commits.
+    let (_, user_code, _) = db
+        .start_device_authorization(&project_scope, &[Permission::Read])
+        .await
+        .unwrap();
+    *hook.lock().unwrap() = Some((
+        "UPDATE device_codes SET approved_by_user".to_string(),
+        format!(
+            "UPDATE authorization_scopes SET owner_guard_version = owner_guard_version + 1 \
+             WHERE scope_key = '{org_scope}'"
+        ),
+    ));
+    assert!(db
+        .approve_device(&user_code, Principal::user(user), &[])
+        .await
+        .is_err());
+    assert!(
+        db.pending_device_request(&user_code)
+            .await
+            .unwrap()
+            .is_some(),
+        "failed approve_device must roll back approved_by_user"
+    );
+}

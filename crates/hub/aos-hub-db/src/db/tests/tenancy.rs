@@ -284,3 +284,128 @@ async fn create_org_initializes_quota_usage() {
         "the initialized row accepts an atomic reservation"
     );
 }
+
+#[tokio::test]
+async fn create_org_from_plan_atomically_grants_founder_owner_and_rolls_back_if_deleted() {
+    use aos_hub_model::domain::{Principal, Role};
+
+    let db = Database::open_in_memory().await.unwrap();
+    let founder = db.create_user("founder@acme.test", None).await.unwrap();
+
+    let org_id = db
+        .create_org_from_plan("atomic-org", "Atomic Org", "plan-atomic-1", Some(founder))
+        .await
+        .unwrap();
+    let org = db.org_by_id(org_id).await.unwrap().unwrap();
+    let grants = db.effective_scopes(Principal::user(founder)).await.unwrap();
+    assert!(
+        grants
+            .iter()
+            .any(|(scope, role)| scope.as_str() == org.stable_id && *role == Role::Owner),
+        "founder must receive owner membership atomically on org creation"
+    );
+
+    // If the founding user is deleted or absent, the entire batch rolls back
+    // and no ownerless organization is persisted.
+    let deleted_user = db.create_user("deleted@acme.test", None).await.unwrap();
+    assert!(db.delete_user(deleted_user).await.unwrap());
+    assert!(db
+        .create_org_from_plan(
+            "ghost-org",
+            "Ghost Org",
+            "plan-atomic-2",
+            Some(deleted_user),
+        )
+        .await
+        .is_err());
+    assert!(
+        db.org_by_slug_including_deleted("ghost-org")
+            .await
+            .unwrap()
+            .is_none(),
+        "failed founder grant must roll back org creation"
+    );
+}
+
+#[tokio::test]
+async fn soft_deleted_org_blocks_sole_owner_deletion_until_purged() {
+    let db = Database::open_in_memory().await.unwrap();
+    let alice = db.create_user("alice@softdel.test", None).await.unwrap();
+    let org_id = db
+        .create_org_from_plan("softdel-org", "Softdel Org", "plan-softdel", Some(alice))
+        .await
+        .unwrap();
+    let scope = db.org_by_id(org_id).await.unwrap().unwrap().stable_id;
+
+    // Soft-delete the org with zero grace so it is still restorable until purged.
+    assert!(db.soft_delete_org(org_id, 0).await.unwrap());
+
+    // Alice is still sole owner while the org remains restorable.
+    assert_eq!(
+        db.sole_owned_orgs(alice).await.unwrap(),
+        vec!["softdel-org".to_string()]
+    );
+    assert!(
+        db.delete_user(alice).await.is_err(),
+        "deleting a soft-deleted org's sole owner must be refused"
+    );
+
+    // Restoring the org preserves Alice as its live human owner.
+    assert!(db.restore_org(org_id).await.unwrap());
+    assert_eq!(owner_count(&db, &scope).await, 1);
+
+    // After soft-deleting and hard-purging the org, Alice can be deleted.
+    assert!(db.soft_delete_org(org_id, 0).await.unwrap());
+    assert!(db.hard_purge_org(org_id, unix_now()).await.unwrap());
+    assert!(db.sole_owned_orgs(alice).await.unwrap().is_empty());
+    assert!(db.delete_user(alice).await.unwrap());
+}
+
+#[tokio::test]
+async fn owner_guard_version_bumps_on_upsert_soft_delete_and_restore() {
+    let db = Database::open_in_memory().await.unwrap();
+    let org_id = db.create_org("guard-bump", "Guard Bump").await.unwrap();
+    let scope = db.org_by_id(org_id).await.unwrap().unwrap().stable_id;
+    let alice = db.create_user("alice@guard.test", None).await.unwrap();
+
+    async fn version_of(db: &Database, scope: &str) -> i64 {
+        db.scope_guard_versions(scope)
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|(key, _)| key == scope)
+            .unwrap()
+            .1
+    }
+
+    let v0 = version_of(&db, &scope).await;
+
+    // Granting 'owner' routes through `upsert_live_membership_role`.
+    db.grant_membership("user", alice, &scope, "owner")
+        .await
+        .unwrap();
+    let v1 = version_of(&db, &scope).await;
+    assert!(
+        v1 > v0,
+        "upsert_live_membership_role must bump owner_guard_version"
+    );
+
+    assert!(db.soft_delete_org(org_id, 3_600).await.unwrap());
+    let v2 = version_of(&db, &scope).await;
+    assert!(v2 > v1, "soft_delete_org must bump owner_guard_version");
+
+    assert!(db.restore_org(org_id).await.unwrap());
+    let v3 = version_of(&db, &scope).await;
+    assert!(v3 > v2, "restore_org must bump owner_guard_version");
+
+    let org = db.org_by_id(org_id).await.unwrap().unwrap();
+    assert!(db
+        .soft_delete_org_at_version(org_id, 3_600, org.resource_version, "plan-soft-delete")
+        .await
+        .unwrap());
+    let v4 = version_of(&db, &scope).await;
+    assert!(
+        v4 > v3,
+        "soft_delete_org_at_version must bump owner_guard_version"
+    );
+}

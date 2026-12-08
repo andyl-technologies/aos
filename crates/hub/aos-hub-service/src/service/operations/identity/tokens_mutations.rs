@@ -111,6 +111,14 @@ impl RpcService {
                     .ok_or_else(|| RpcError::invalid(format!("unknown permission '{verb}'")))
             })
             .collect::<Result<Vec<_>, _>>()?;
+        // Capture owner_guard_version across the target scope's ancestry
+        // *before* checking caller and owner grants so any intervening
+        // membership revocation or org deletion trips the committing batch.
+        let guard_versions = self
+            .db
+            .scope_guard_versions(&input.scope)
+            .await
+            .map_err(RpcError::internal)?;
         self.authorize_access_token_issue(&claims, owner, &scope, &permissions)
             .await
             .map_err(|error| match error {
@@ -123,15 +131,20 @@ impl RpcService {
             (input.ttl_secs > 0).then_some(clock::now_unix_secs().saturating_add(input.ttl_secs));
         let (token_id, secret) = self
             .db
-            .create_token(
+            .create_token_fenced(
                 owner,
                 &input.scope,
                 &permissions,
                 input.comment.as_deref(),
                 expires_at,
+                &guard_versions,
             )
             .await
-            .map_err(RpcError::internal)?;
+            .map_err(|error| {
+                RpcError::FailedPrecondition(format!(
+                    "token issuance authority changed after planning: {error:#}"
+                ))
+            })?;
         let response = pb::AccessTokenResponse { token_id, secret };
         let persisted = pb::AccessTokenResponse {
             token_id: response.token_id.clone(),

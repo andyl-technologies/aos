@@ -118,7 +118,7 @@ impl FromRequestParts<Arc<AuthState>> for BearerAuth {
         if claims.provenance == BearerProvenance::AccessToken {
             let parent = state
                 .db
-                .revalidate_token(&claims.sub)
+                .token_provenance(&claims.sub)
                 .await
                 .map_err(|error| {
                     tracing::error!(%error, "bearer parent lookup failed");

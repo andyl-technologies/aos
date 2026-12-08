@@ -80,11 +80,30 @@ impl RpcService {
                     "owned-org limit reached ({MAX_ORGS_PER_OWNER} max); contact an instance admin"
                 )));
             }
-        let id = self
+        let founder_user_id = claims_principal(&claims)
+            .filter(|principal| principal.kind == PrincipalKind::User)
+            .map(|principal| principal.id);
+        let id = match self
             .db
-            .create_org_from_plan(&req.slug, &req.display_name, plan_id)
+            .create_org_from_plan(&req.slug, &req.display_name, plan_id, founder_user_id)
             .await
-            .map_err(|e| RpcError::AlreadyExists(format!("{e:#}")))?;
+        {
+            Ok(id) => id,
+            Err(error) => {
+                if let Some(user_id) = founder_user_id
+                    && !self
+                        .db
+                        .principal_is_live("user", user_id)
+                        .await
+                        .map_err(RpcError::internal)?
+                {
+                    return Err(RpcError::PermissionDenied(
+                        "creating user is no longer live".into(),
+                    ));
+                }
+                return Err(RpcError::AlreadyExists(format!("{error:#}")));
+            }
+        };
         let org = self
             .db
             .org_by_id(id)
@@ -93,19 +112,6 @@ impl RpcService {
             .ok_or_else(|| {
                 RpcError::internal(anyhow::anyhow!("org {id} vanished after creation"))
             })?;
-        // Auto-grant the creating user Owner on the new org.
-        if let Some(principal) = claims_principal(&claims)
-            && principal.kind == PrincipalKind::User {
-                self.db
-                    .grant_membership(
-                        principal.kind.as_str(),
-                        principal.id,
-                        &org.stable_id,
-                        Role::Owner.as_str(),
-                    )
-                    .await
-                    .map_err(RpcError::internal)?;
-            }
         Ok(pb::OrganizationResponse {
             organization: Some(organization_message(&org)),
         })
