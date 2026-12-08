@@ -328,7 +328,8 @@ pub fn procedure(ctx: ProcedureContext, request: &Request) -> Vec<Effect> {
         | Request::Stats(_)
         | Request::Wait(_)
         | Request::Snapshots(_)
-        | Request::Exports(_) => {
+        | Request::Exports(_)
+        | Request::Sessions(_) => {
             out.extend([
                 Effect::Check(Check::Authorize),
                 Effect::Audit,

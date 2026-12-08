@@ -1211,3 +1211,119 @@ fn guest_identity_resolution_and_login_shell_ux() {
     assert_eq!(shell_inv.command.words, &["shell"]);
     assert_eq!(shell_inv.args, vec!["dev".to_string()]);
 }
+
+#[test]
+fn multi_user_sessions_and_host_side_guest_mapping() {
+    use std::collections::BTreeMap;
+
+    use aos_sandbox::state::{LoadedSandbox, Meta};
+    use aos_sandbox_core::authz::{Grant, Peer, Share, Subject};
+    use aos_sandbox_core::cli::parse;
+    use aos_sandbox_core::lifecycle::Op;
+    use aos_sandbox_core::spec::{Limits, Network, Spec};
+    use aos_sandbox_core::wire::{Request, RequestKind};
+    use serde_json::json;
+
+    // 1. CLI parses `sessions` and `share --as <guest-user>`.
+    let sess_inv = parse(&[
+        "sessions".to_string(),
+        "--json".to_string(),
+        "dev".to_string(),
+    ])
+    .expect("parse sessions");
+    assert_eq!(sess_inv.command.words, &["sessions"]);
+    assert_eq!(sess_inv.command.sends, "sessions");
+
+    let share_inv = parse(&[
+        "share".to_string(),
+        "dev".to_string(),
+        "user:bob=operator".to_string(),
+        "--as".to_string(),
+        "sandbox".to_string(),
+    ])
+    .expect("parse share --as");
+    assert_eq!(share_inv.command.words, &["share"]);
+    assert!(
+        share_inv
+            .flags
+            .iter()
+            .any(|(k, v)| k == "as" && v.as_deref() == Some("sandbox"))
+    );
+
+    // 2. Wire `sessions` request decodes and requires Viewer (`Op::View`).
+    let req = Request::from_json(&json!({
+        "version": 1,
+        "do": "sessions",
+        "sandbox": 7,
+    }))
+    .expect("decode sessions");
+    assert_eq!(req, Request::Sessions(7));
+    assert_eq!(req.kind(), RequestKind::Operate(7, Op::View));
+
+    // 3. Host-side guest-user mapping prefers explicit user grant over group grant.
+    let mut guest_users = BTreeMap::new();
+    guest_users.insert(Subject::Group(200), "groupguest".to_string());
+    guest_users.insert(Subject::User(1001), "sandbox".to_string());
+
+    let loaded = LoadedSandbox {
+        meta: Meta {
+            id: 7,
+            owner: 1000,
+            slot: 0,
+            created: 0,
+        },
+        spec: Spec {
+            version: 1,
+            name: "dev".to_string(),
+            base: "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-base".to_string(),
+            roots: Vec::new(),
+            limits: Limits {
+                memory: 1_073_741_824,
+                cpu: 100,
+                tasks: 256,
+                disk: 1_073_741_824,
+            },
+            fuse: false,
+            network: Network {
+                dns: false,
+                allow: Vec::new(),
+                publish: Vec::new(),
+            },
+            caches: Vec::new(),
+            attachments: Vec::new(),
+            secrets: Vec::new(),
+            sockets: Vec::new(),
+            user: 0,
+            group: 0,
+            workdir: "/work".to_string(),
+            env: Vec::new(),
+        },
+        access: vec![
+            Grant {
+                subject: Subject::User(1001),
+                share: Share::Operator,
+            },
+            Grant {
+                subject: Subject::Group(200),
+                share: Share::Operator,
+            },
+        ],
+        guest_users,
+    };
+
+    let bob = Peer {
+        uid: 1001,
+        groups: vec![200],
+    };
+    let carol = Peer {
+        uid: 1002,
+        groups: vec![200],
+    };
+    let owner = Peer {
+        uid: 1000,
+        groups: vec![1000],
+    };
+    assert_eq!(loaded.mapped_guest_user(&bob), Some("sandbox"));
+    assert_eq!(loaded.mapped_guest_user(&carol), Some("groupguest"));
+    assert_eq!(loaded.mapped_guest_user(&owner), None);
+}

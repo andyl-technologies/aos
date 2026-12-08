@@ -280,6 +280,7 @@ def request (verb : String) (id fresh : Nat) (name : Text) (seed : Bool) :
   | "events" => pure (.events id)
   | "snapshots" => pure (.snapshots id)
   | "exports" => pure (.exports id)
+  | "sessions" => pure (.sessions id)
   | "exec" => pure (.exec id anyCommand)
   | "job" => pure (.job id 0 .list)
   | "dial" => pure (.dial id 0)

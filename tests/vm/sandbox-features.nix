@@ -419,6 +419,34 @@ in
       assert "sandbox" in groups_out and "devs" in groups_out, groups_out
       assert run_as("alice", "aos-sandbox exec --user sandbox --group devs alpha -- id -g").strip() == "2050"
       fail_as("alice", "aos-sandbox exec --user ghost alpha -- true")
+
+      #     i) Host-side multi-user sharing with `--as <guest-user>`, username display in
+      #        `list`/`access`, strict host-identity isolation inside the guest, and live
+      #        `sessions` tracking.
+      assert "owner=alice(" in run_as("alice", "aos-sandbox list")
+      run_as("alice", "aos-sandbox share alpha user:bob=operator --as sandbox")
+      access_human = run_as("alice", "aos-sandbox access alpha")
+      assert "alice(" in access_human and "bob(" in access_human and "[as sandbox]" in access_human, access_human
+      bob_id = run_as("bob", f"aos-sandbox exec {alpha_id} -- /bin/sh -c 'printf \"%s|%s|%s\" \"$(id -u)\" \"$(id -g)\" \"$USER\"'").strip()
+      assert bob_id == "1000|1000|sandbox", bob_id
+      # Host username `bob` must NEVER leak into the sandbox environment or `/etc/passwd`.
+      bob_env = run_as("bob", f"aos-sandbox exec {alpha_id} -- env")
+      assert "bob" not in bob_env, bob_env
+
+      # Active session visibility while an attached session is open, cleared once it exits.
+      vm.succeed(_as_cmd("bob", f"aos-sandbox exec --no-tty {alpha_id} -- sleep 30 >/tmp/bob-sess.out 2>&1 & echo $! > /tmp/bob-sess.pid"))
+      vm.wait_until_succeeds(_as_cmd(
+          "alice",
+          f"aos-sandbox sessions --json alpha | {shlex.quote(PY)} -c 'import json,sys; s=json.load(sys.stdin)[\"sessions\"]; sys.exit(0 if any(x.get(\"hostUser\")==\"bob\" and x.get(\"guestUser\")==\"sandbox\" for x in s) else 1)'",
+      ))
+      sess_human = run_as("alice", "aos-sandbox sessions alpha")
+      assert "host=bob(" in sess_human and "guest=sandbox(1000)" in sess_human, sess_human
+      vm.succeed("kill $(cat /tmp/bob-sess.pid) 2>/dev/null || true; rm -f /tmp/bob-sess.pid /tmp/bob-sess.out")
+      vm.wait_until_succeeds(_as_cmd(
+          "alice",
+          f"aos-sandbox sessions --json alpha | {shlex.quote(PY)} -c 'import json,sys; sys.exit(0 if len(json.load(sys.stdin)[\"sessions\"]) == 0 else 1)'",
+      ))
+      run_as("alice", "aos-sandbox unshare alpha user:bob")
       run_as("alice", "aos-sandbox stop alpha")
 
       # 11. Clean teardown.

@@ -36,6 +36,11 @@ const AGENT_CGROUP_SCOPE: &str = "/sys/fs/cgroup/aos-agent.scope";
 
 struct AttachedProc {
     pid: libc::pid_t,
+    session_id: u64,
+    uid: u32,
+    gid: u32,
+    tty: bool,
+    command: String,
     conn: OwnedFd,
     disconnect_kill_at: Option<Instant>,
     exec_deadline: Option<Instant>,
@@ -546,6 +551,7 @@ fn handle_new_connection(state: &mut InitState, conn: OwnedFd, buf: &mut [u8]) {
     match action {
         "spawn" => handle_spawn(state, conn, &req, fds),
         "jobs" => handle_jobs_list(state, conn, fds),
+        "sessions" => handle_sessions_list(state, conn, fds),
         "logs" => handle_job_logs(state, conn, &req, fds),
         "wait" => handle_job_wait(state, conn, &req),
         "kill" => handle_job_kill(state, conn, &req),
@@ -575,6 +581,8 @@ fn handle_spawn(state: &mut InitState, conn: OwnedFd, req: &Value, fds: Vec<Owne
         .to_string();
     let uid = req.get("uid").and_then(Value::as_u64).unwrap_or(0) as u32;
     let gid = req.get("gid").and_then(Value::as_u64).unwrap_or(0) as u32;
+    let session_id = req.get("sessionId").and_then(Value::as_u64).unwrap_or(0);
+    let command_summary = argv.join(" ");
     let mut groups: Vec<u32> = req
         .get("groups")
         .and_then(Value::as_array)
@@ -708,6 +716,11 @@ fn handle_spawn(state: &mut InitState, conn: OwnedFd, req: &Value, fds: Vec<Owne
                             pid,
                             AttachedProc {
                                 pid,
+                                session_id,
+                                uid,
+                                gid,
+                                tty: true,
+                                command: command_summary,
                                 conn,
                                 disconnect_kill_at: None,
                                 exec_deadline,
@@ -755,6 +768,11 @@ fn handle_spawn(state: &mut InitState, conn: OwnedFd, req: &Value, fds: Vec<Owne
                 pid,
                 AttachedProc {
                     pid,
+                    session_id,
+                    uid,
+                    gid,
+                    tty: false,
+                    command: command_summary,
                     conn,
                     disconnect_kill_at: None,
                     exec_deadline,
@@ -1284,6 +1302,32 @@ fn handle_jobs_list(state: &InitState, conn: OwnedFd, fds: Vec<OwnedFd>) {
         .collect();
     if let Ok(bytes) = serde_json::to_vec(&list) {
         // SAFETY: Writing JSON job listing to client pipe FD.
+        let _ = unsafe { libc::write(out_fd.as_raw_fd(), bytes.as_ptr().cast(), bytes.len()) };
+    }
+    let _ = send_reply(conn.as_fd(), Reply::Exited(0), &[]);
+}
+
+fn handle_sessions_list(state: &InitState, conn: OwnedFd, fds: Vec<OwnedFd>) {
+    let Some(out_fd) = fds.into_iter().next() else {
+        let _ = send_reply(conn.as_fd(), Reply::Failed(libc::EINVAL as u16), &[]);
+        return;
+    };
+    let list: Vec<Value> = state
+        .attached
+        .values()
+        .map(|s| {
+            json!({
+                "sessionId": s.session_id,
+                "pid": s.pid,
+                "uid": s.uid,
+                "gid": s.gid,
+                "tty": s.tty,
+                "command": s.command,
+            })
+        })
+        .collect();
+    if let Ok(bytes) = serde_json::to_vec(&list) {
+        // SAFETY: Writing JSON session listing to client pipe FD.
         let _ = unsafe { libc::write(out_fd.as_raw_fd(), bytes.as_ptr().cast(), bytes.len()) };
     }
     let _ = send_reply(conn.as_fd(), Reply::Exited(0), &[]);

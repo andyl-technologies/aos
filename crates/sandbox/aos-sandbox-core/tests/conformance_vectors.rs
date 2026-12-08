@@ -1233,6 +1233,7 @@ fn dummy_request(verb: &str, id: u64, fresh: u64, name: String, seed: bool) -> R
         "events" => Request::Events(id),
         "snapshots" => Request::Snapshots(id),
         "exports" => Request::Exports(id),
+        "sessions" => Request::Sessions(id),
         "exec" => Request::Exec { id, command },
         "job" => Request::Job {
             id,

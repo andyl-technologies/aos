@@ -22,7 +22,7 @@ use crate::spec::{
 pub const MAX_FRAME: usize = 2_097_152;
 
 /// Every valid request verb (`do` field).
-pub const VERBS: [&str; 35] = [
+pub const VERBS: [&str; 36] = [
     "list",
     "limits",
     "create",
@@ -40,6 +40,7 @@ pub const VERBS: [&str; 35] = [
     "events",
     "snapshots",
     "exports",
+    "sessions",
     "exec",
     "job",
     "dial",
@@ -199,6 +200,8 @@ pub enum Request {
     Snapshots(u64),
     /// List sandbox exports.
     Exports(u64),
+    /// List active attached sessions inside a running sandbox.
+    Sessions(u64),
     /// Execute a command inside a running sandbox.
     Exec {
         /// Sandbox ID.
@@ -360,6 +363,7 @@ impl Request {
             Self::Events(_) => "events",
             Self::Snapshots(_) => "snapshots",
             Self::Exports(_) => "exports",
+            Self::Sessions(_) => "sessions",
             Self::Exec { .. } => "exec",
             Self::Job { .. } => "job",
             Self::Dial { .. } => "dial",
@@ -401,6 +405,7 @@ impl Request {
             | Self::Events(id)
             | Self::Snapshots(id)
             | Self::Exports(id)
+            | Self::Sessions(id)
             | Self::ExportView { id, .. } => RequestKind::Operate(id, Op::View),
             Self::Exec { id, .. } => RequestKind::Operate(id, Op::Exec),
             Self::Job { id, .. } => RequestKind::Operate(id, Op::Job),
@@ -471,6 +476,7 @@ impl Request {
             "events" => Ok(Self::Events(get_u64(obj, "sandbox")?)),
             "snapshots" => Ok(Self::Snapshots(get_u64(obj, "sandbox")?)),
             "exports" => Ok(Self::Exports(get_u64(obj, "sandbox")?)),
+            "sessions" => Ok(Self::Sessions(get_u64(obj, "sandbox")?)),
             "exec" => Ok(Self::Exec {
                 id: get_u64(obj, "sandbox")?,
                 command: parse_exec_command(obj)?,

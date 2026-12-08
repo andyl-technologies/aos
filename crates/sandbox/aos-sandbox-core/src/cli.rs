@@ -600,6 +600,13 @@ pub const COMMANDS: &[CommandDef] = &[
         sends: "exec",
     },
     CommandDef {
+        words: &["sessions"],
+        args: &[BOX_ARG],
+        rest: false,
+        flags: &[flag_switch("json")],
+        sends: "sessions",
+    },
+    CommandDef {
         words: &["forward"],
         args: &[BOX_ARG, ("ports", ValueKind::Free)],
         rest: false,
@@ -808,7 +815,7 @@ pub const COMMANDS: &[CommandDef] = &[
         words: &["share"],
         args: &[BOX_ARG, ("grant", ValueKind::Grant)],
         rest: false,
-        flags: &[],
+        flags: &[flag_one("as", ValueKind::User)],
         sends: "share",
     },
     CommandDef {
