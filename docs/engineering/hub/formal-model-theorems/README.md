@@ -5,7 +5,7 @@ that an implementation relies on. There is one page per area. Each page has
 the area's module table (every module, what it specifies, and its headline
 theorems), then its exits and its counterexamples. Each module's opening
 comment in `formal/hub/Hub/` lists the rest, including the supporting
-lemmas: the library has 6,445 theorems in 398 modules, and these pages name
+lemmas: the library has 6,451 theorems in 398 modules, and these pages name
 the ones a reader should start from.
 
 ## How to read a page

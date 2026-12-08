@@ -28,9 +28,9 @@ to the Rust implementation: the model's executable prints the answer its
 definitions give for each input, and each part of the Hub must reproduce the
 vectors for the commands that cover it.
 
-The library is 398 modules with 6,445 theorems (6,399 not counting rewrite
+The library is 398 modules with 6,451 theorems (6,405 not counting rewrite
 lemmas marked `@[simp]`). Its executable has 130 model commands plus
-`programs`, and 1,642 checked-in vectors. The axiom audit covers 72,591
+`programs`, and 1,642 checked-in vectors. The axiom audit covers 72,597
 declarations.
 
 The model uses only Lean's core library. It is built by the AOS
@@ -326,9 +326,9 @@ table is the map.
 
 | Area | Modules | Theorems | Start from | Headline guarantees |
 | --- | --- | --- | --- | --- |
-| [SQL transactions and foundations](formal-model-theorems/sql.md) | 13 | 163 | `Hub.Relation`, then `Hub.Sql.Guard` | A transaction whose guards are all backed is one atomic step under statement-snapshot and transaction-snapshot isolation (`snapshot_invariant`, `serial`). One lock order rules out deadlock (`ordered_no_cycle`). A checked batch is all-or-nothing and idempotent under re-send (`Batch.commit_idempotent`). |
+| [SQL transactions and foundations](formal-model-theorems/sql.md) | 13 | 165 | `Hub.Relation`, then `Hub.Sql.Guard` | A transaction whose guards are all backed is one atomic step under statement-snapshot and transaction-snapshot isolation (`snapshot_invariant`, `serial`). One lock order rules out deadlock (`ordered_no_cycle`). A checked batch is all-or-nothing and idempotent under re-send (`Batch.commit_idempotent`). |
 | [Object store and effects](formal-model-theorems/effects.md) | 11 | 153 | `Hub.Effect` | At most one request can still take effect at a key, and settlement reads the truth (`one_at_a_time`, `settle_reads_truth`). Every pending intent is settled on a fair run (`pending_settles`). An operation is dispatched at most once with requests delayed and duplicated (`Transit.dispatched_once`). |
-| [Clocks, leases, epochs, and jobs](formal-model-theorems/coordination.md) | 20 | 235 | `Hub.Lease` | After a takeover no earlier token commits a write, whatever the clocks read (`fenced_out`). Every plan a collector applied was valid for the resource it was applied to (`applied_plans_valid`). A job that left the blocked phase finishes on every fair run (`finishes_eventually`). |
+| [Clocks, leases, epochs, and jobs](formal-model-theorems/coordination.md) | 20 | 239 | `Hub.Lease` | After a takeover no earlier token commits a write, whatever the clocks read (`fenced_out`). Every plan a collector applied was valid for the resource it was applied to (`applied_plans_valid`). A job that left the blocked phase finishes on every fair run (`finishes_eventually`). |
 | [Authorization and identity](formal-model-theorems/iam.md) | 36 | 682 | `Hub.Iam` | Every organization has a live human owner and every admission is sound, of one membership table (`owned_and_sound`). A revocation ends every dependent row in the same transaction (`coupled`). No credential carries a permission its minter lacked (`credentials_within_minter`). |
 | [Retention and delivery kernels](formal-model-theorems/kernels.md) | 33 | 571 | `Hub.Retention`, `Hub.Delivery` | Two origins holding the same verified representation give the same HTTP decision (`protocol_equivalent`). A response is served only from an eligible placement in the route's policy (`served_eligible`). Equal selector digests mean equal selections (`same_digest_same_selection`). |
 | [Lifecycle](formal-model-theorems/lifecycle.md) | 22 | 358 | `Hub.Lifecycle` | One restore fences everything handed out before it (`restore_fences_all`). A restore neither loses nor revives a publication (`served_is_published`). The minimum serving generation never passes a replica that can still commit (`start_excludes_only_stopped`). |
