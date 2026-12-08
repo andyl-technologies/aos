@@ -7,13 +7,13 @@
 
 use std::collections::BTreeSet;
 
-use anyhow::{bail, Result};
+use anyhow::{Result, bail};
 use sha2::{Digest as _, Sha256};
 
 use crate::application_body_observation::sql_projection::Pending;
 use crate::backend::CheckedStatement;
 
-use super::{validate_key_bytes, Database};
+use super::{Database, validate_key_bytes};
 
 /// Maximum manifest objects admitted by one database transaction.
 pub const MAX_REGISTRY_MANIFEST_ADMISSION_BATCH: usize = 256;
@@ -127,31 +127,37 @@ impl Database {
         {
             bail!("publication manifest session metadata does not match");
         }
-        if session.state == "accepting" && session.lease_expires_at.is_some_and(|at| at <= now) {
-            let affected = self
-                .backend
-                .execute(
-                    "UPDATE registry_publication_manifest_sessions
-                        SET lease_token = ?2, lease_expires_at = ?3,
-                            updated_at = ?4, resource_version = resource_version + 1
-                      WHERE publication_id = ?1 AND state = 'accepting'
-                        AND lease_expires_at <= ?4 AND resource_version = ?5",
-                    &vals![
-                        publication_id,
-                        lease_token,
-                        lease_expires_at,
-                        now,
-                        session.resource_version
-                    ],
-                )
-                .await?;
-            if affected != 1 {
-                bail!("publication manifest lease changed concurrently");
+        if session.state == "accepting" {
+            if session.lease_expires_at.is_some_and(|at| at <= now) {
+                let affected = self
+                    .backend
+                    .execute(
+                        "UPDATE registry_publication_manifest_sessions
+                            SET lease_token = ?2, lease_expires_at = ?3,
+                                updated_at = ?4, resource_version = resource_version + 1
+                          WHERE publication_id = ?1 AND state = 'accepting'
+                            AND lease_expires_at <= ?4 AND resource_version = ?5",
+                        &vals![
+                            publication_id,
+                            lease_token,
+                            lease_expires_at,
+                            now,
+                            session.resource_version
+                        ],
+                    )
+                    .await?;
+                if affected != 1 {
+                    bail!("publication manifest lease changed concurrently");
+                }
+                session = self
+                    .registry_publication_manifest_session(publication_id)
+                    .await?
+                    .ok_or_else(|| anyhow::anyhow!("publication manifest session disappeared"))?;
+            } else if session.lease_token != lease_token {
+                // Never disclose or hand over a live lease token owned by a
+                // different caller while the current lease is still unexpired.
+                bail!("publication manifest session is actively leased by another caller");
             }
-            session = self
-                .registry_publication_manifest_session(publication_id)
-                .await?
-                .ok_or_else(|| anyhow::anyhow!("publication manifest session disappeared"))?;
         }
         Ok(session)
     }
@@ -669,14 +675,15 @@ mod tests {
             expected_size: 10,
             object_kind: "immutable".into(),
         }];
-        assert!(db
-            .admit_registry_publication_manifest_objects(
+        assert!(
+            db.admit_registry_publication_manifest_objects(
                 registry_id,
                 "publication-page-test",
                 &conflicting,
             )
             .await
-            .is_err());
+            .is_err()
+        );
         let object = db
             .surface_object_named(SurfaceTarget::Registry(registry_id), "objects/aa/one")
             .await
@@ -720,6 +727,34 @@ mod tests {
         assert_eq!(session.next_chunk_index, 0);
         assert_eq!(session.admitted_object_count, 0);
 
+        // PUB-M1: another caller hitting an unexpired accepting session must
+        // get a conflict error rather than receiving the live lease token.
+        assert!(
+            db.begin_registry_publication_manifest_session(
+                publication_id,
+                registry_id,
+                &manifest_digest,
+                2,
+                "competing-lease",
+                101,
+            )
+            .await
+            .is_err()
+        );
+        // Exact same caller resuming with its own lease token still succeeds.
+        let resumed = db
+            .begin_registry_publication_manifest_session(
+                publication_id,
+                registry_id,
+                &manifest_digest,
+                2,
+                "lease-one",
+                101,
+            )
+            .await
+            .unwrap();
+        assert_eq!(resumed.lease_token, "lease-one");
+
         let immutable = [RegistryPublicationManifestObject {
             object_key: "objects/aa/one".into(),
             expected_hash: "c".repeat(64),
@@ -752,8 +787,8 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(replay, session);
-        assert!(db
-            .append_registry_publication_manifest_chunk(
+        assert!(
+            db.append_registry_publication_manifest_chunk(
                 publication_id,
                 "lease-one",
                 0,
@@ -762,9 +797,10 @@ mod tests {
                 102,
             )
             .await
-            .is_err());
-        assert!(db
-            .append_registry_publication_manifest_chunk(
+            .is_err()
+        );
+        assert!(
+            db.append_registry_publication_manifest_chunk(
                 publication_id,
                 "lease-one",
                 1,
@@ -773,7 +809,8 @@ mod tests {
                 103,
             )
             .await
-            .is_err());
+            .is_err()
+        );
         assert_eq!(
             db.registry_publication_manifest_session(publication_id)
                 .await
@@ -795,8 +832,8 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(reclaimed.lease_token, "lease-two");
-        assert!(db
-            .append_registry_publication_manifest_chunk(
+        assert!(
+            db.append_registry_publication_manifest_chunk(
                 publication_id,
                 "lease-one",
                 1,
@@ -810,7 +847,8 @@ mod tests {
                 2_001,
             )
             .await
-            .is_err());
+            .is_err()
+        );
         let complete = db
             .append_registry_publication_manifest_chunk(
                 publication_id,
@@ -999,9 +1037,11 @@ mod sql_checkpoint_tests {
             value["checkpoints"][0]["kind"],
             "manifest_append_retained_receipt"
         );
-        assert!(value["checkpoints"][0]
-            .get("expectedResourceVersion")
-            .is_none());
+        assert!(
+            value["checkpoints"][0]
+                .get("expectedResourceVersion")
+                .is_none()
+        );
         assert_eq!(
             value["checkpoints"][0]["observedSessionResourceVersion"],
             first.resource_version.to_string()

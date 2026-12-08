@@ -25,9 +25,9 @@
 
 use std::sync::{Arc, Mutex};
 
-use anyhow::{ensure, Result};
+use anyhow::{Result, ensure};
 use aos_hub_db::db::{
-    Database, ExpiredDirectUploadSession, NativeDirectUploadRecord, MAX_DIRECT_UPLOAD_REAP_PAGE,
+    Database, ExpiredDirectUploadSession, MAX_DIRECT_UPLOAD_REAP_PAGE, NativeDirectUploadRecord,
 };
 use async_trait::async_trait;
 
@@ -423,6 +423,11 @@ pub async fn reap_expired_direct_uploads_with_cursor(
             let Some(meta) = parse_native_journal_metadata(&candidate.state_json) else {
                 continue;
             };
+            if candidate.state == "blocked_unknown"
+                || aos_hub_db::db::native_direct_upload_journal_blocks_reap(&candidate.state_json)
+            {
+                continue;
+            }
             if meta.expires_at > cutoff {
                 continue;
             }
@@ -575,9 +580,10 @@ mod tests {
             upload: &NativeDirectUploadRecord,
             _now: i64,
         ) -> Result<()> {
-            assert!(
-                matches!(upload.state.as_str(), "aborting" | "blocked_unknown"),
-                "hook must only run after SQL CAS fenced native upload into non-terminal abort state, got {}",
+            assert_eq!(
+                upload.state.as_str(),
+                "aborting",
+                "hook must only run after SQL CAS fenced native upload into aborting state, got {}",
                 upload.state
             );
             self.native_calls.fetch_add(1, Ordering::SeqCst);
@@ -1089,7 +1095,7 @@ mod tests {
                     "owner": { "Cache": { "cache_id": 1, "ticket_id": ticket.ticket_id } }
                 },
                 "state": "active",
-                "pending": "proc:step"
+                "pending": null
             })
             .to_string(),
             resource_version: 1,
@@ -1295,10 +1301,11 @@ mod tests {
         late_commit.verified_sha256 = Some(sha);
         late_commit.verified_size = Some(1_024);
         late_commit.resource_version = 2;
-        assert!(db
-            .replace_native_direct_upload(&late_commit, 1, Vec::new())
-            .await
-            .is_err());
+        assert!(
+            db.replace_native_direct_upload(&late_commit, 1, Vec::new())
+                .await
+                .is_err()
+        );
     }
 
     #[tokio::test]
@@ -1320,7 +1327,7 @@ mod tests {
             state_json: serde_json::json!({
                 "original": { "expires_at": 100, "owner": "Publication" },
                 "state": "active",
-                "pending": "step"
+                "pending": null
             })
             .to_string(),
             resource_version: 1,
@@ -1456,5 +1463,149 @@ mod tests {
         let sweep4 = reaper.reap(503).await.unwrap();
         assert_eq!(sweep4.native_uploads_scanned, 2);
         assert_eq!(sweep4.native_uploads_reaped, 0);
+    }
+
+    #[tokio::test]
+    async fn reaper_never_claims_or_reaps_blocked_unknown_pending_or_promoting_native_uploads() {
+        let db = Arc::new(Database::open_in_memory().await.unwrap());
+        let sha = "f".repeat(64);
+        let blocked = NativeDirectUploadRecord {
+            session_id: "native-blocked-01".into(),
+            deployment_id: "deployment".into(),
+            principal_id: "principal-1".into(),
+            client_operation_id: "op-blocked-01".into(),
+            oci_upload_id: None,
+            state: "blocked_unknown".into(),
+            source_sha256: sha.clone(),
+            declared_size: 256,
+            verified_sha256: None,
+            verified_size: None,
+            materialization_placement_id: Some(1),
+            materialization_binding_id: Some(1),
+            state_json: serde_json::json!({
+                "original": { "expires_at": 100, "owner": "Publication" },
+                "state": "blocked_unknown",
+                "pending": "proc-1:complete-final-0"
+            })
+            .to_string(),
+            resource_version: 1,
+        };
+        let in_flight_pending = NativeDirectUploadRecord {
+            session_id: "native-pending-02".into(),
+            deployment_id: "deployment".into(),
+            principal_id: "principal-1".into(),
+            client_operation_id: "op-pending-02".into(),
+            oci_upload_id: None,
+            state: "completing".into(),
+            source_sha256: sha.clone(),
+            declared_size: 256,
+            verified_sha256: None,
+            verified_size: None,
+            materialization_placement_id: Some(1),
+            materialization_binding_id: Some(1),
+            state_json: serde_json::json!({
+                "original": { "expires_at": 100, "owner": "Publication" },
+                "state": "completing_staging",
+                "pending": "proc-1:complete-stage-0"
+            })
+            .to_string(),
+            resource_version: 1,
+        };
+        let promotion_latched = NativeDirectUploadRecord {
+            session_id: "native-promoting-03".into(),
+            deployment_id: "deployment".into(),
+            principal_id: "principal-1".into(),
+            client_operation_id: "op-promoting-03".into(),
+            oci_upload_id: None,
+            state: "verified".into(),
+            source_sha256: sha,
+            declared_size: 256,
+            verified_sha256: None,
+            verified_size: None,
+            materialization_placement_id: Some(1),
+            materialization_binding_id: Some(1),
+            state_json: serde_json::json!({
+                "original": { "expires_at": 100, "owner": "Publication" },
+                "state": "promoting",
+                "pending": null,
+                "destinations": [{ "final_upload": "upload-final-1", "final_object": null }]
+            })
+            .to_string(),
+            resource_version: 1,
+        };
+
+        let blocked = db.create_native_direct_upload(&blocked).await.unwrap();
+        let in_flight_pending = db
+            .create_native_direct_upload(&in_flight_pending)
+            .await
+            .unwrap();
+        let promotion_latched = db
+            .create_native_direct_upload(&promotion_latched)
+            .await
+            .unwrap();
+
+        // Direct DB claim/reap methods must all refuse these protected rows.
+        for protected in [&blocked, &in_flight_pending, &promotion_latched] {
+            assert!(
+                db.claim_expired_native_direct_upload_for_abort(protected)
+                    .await
+                    .unwrap()
+                    .is_none(),
+                "must not claim protected session {}",
+                protected.session_id
+            );
+            assert!(
+                !db.reap_expired_native_direct_upload(protected, None, 500)
+                    .await
+                    .unwrap(),
+                "must not reap protected session {}",
+                protected.session_id
+            );
+        }
+
+        // Full reaper sweep with hook must never invoke cleanup or mutate any of them.
+        let hook = Arc::new(RecordingHook {
+            direct_calls: AtomicU64::new(0),
+            native_calls: AtomicU64::new(0),
+            fail: AtomicBool::new(false),
+        });
+        let report = reap_expired_direct_uploads(
+            &db,
+            500,
+            DirectUploadReapConfig {
+                safety_grace_seconds: 60,
+                page_size: 16,
+                max_pages: 4,
+            },
+            Some(hook.as_ref()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(report.native_uploads_reaped, 0);
+        assert_eq!(hook.native_calls.load(Ordering::SeqCst), 0);
+
+        for (id, expected_state, expected_pending) in [
+            (
+                "native-blocked-01",
+                "blocked_unknown",
+                Some("proc-1:complete-final-0"),
+            ),
+            (
+                "native-pending-02",
+                "completing",
+                Some("proc-1:complete-stage-0"),
+            ),
+            ("native-promoting-03", "verified", None),
+        ] {
+            let row = db
+                .native_direct_upload("deployment", id)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(row.state, expected_state);
+            assert_eq!(row.resource_version, 1);
+            let json: serde_json::Value = serde_json::from_str(&row.state_json).unwrap();
+            assert_eq!(json["pending"].as_str(), expected_pending);
+        }
     }
 }

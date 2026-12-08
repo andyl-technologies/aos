@@ -73,7 +73,6 @@ impl Database {
                 && upload.uploaded_size == 0
                 && upload.sha256.total_bytes == 0
                 && upload.writer_id == upload.token_id
-                && upload.expires_at > now
                 && placement_id > 0
                 && placement_resource_version > 0
                 && binding_id > 0
@@ -84,12 +83,14 @@ impl Database {
             .resource_version
             .checked_add(1)
             .context("native OCI version exhausted")?;
+        // Post-permit OCI completion must not fail solely because the upload's
+        // original expiry passed while final bytes were being promoted/verified.
         let mut statements = vec![
             Statement::new(
                 "INSERT INTO oci_blob_claims(registry_id, digest, upload_id, claimed_at)
                  SELECT registry_id, ?2, id, ?3 FROM oci_upload_sessions
                  WHERE id = ?1 AND state = 'active' AND resource_version = ?4
-                   AND expires_at > ?3 AND expected_digest = ?2 AND expected_size = ?5
+                   AND expected_digest = ?2 AND expected_size = ?5
                    AND NOT EXISTS (SELECT 1 FROM oci_blobs blob
                      WHERE blob.registry_id = oci_upload_sessions.registry_id
                        AND blob.digest = ?2 AND blob.lifecycle_state = 'active')
@@ -103,11 +104,11 @@ impl Database {
                     materialization_binding_id = ?7, materialization_binding_write_revision = ?8,
                     resource_version = resource_version + 1
                  WHERE id = ?1 AND writer_id = ?9 AND token_id = ?9
-                   AND state = 'active' AND resource_version = ?10 AND expires_at > ?11
+                   AND state = 'active' AND resource_version = ?10
                    AND uploaded_size = 0 AND sha256_total_bytes = 0
                    AND expected_digest = ?2 AND expected_size = ?4
                    AND EXISTS (SELECT 1 FROM native_direct_uploads session
-                     WHERE session.deployment_id = ?12 AND session.session_id = ?13
+                     WHERE session.deployment_id = ?11 AND session.session_id = ?12
                        AND session.oci_upload_id = oci_upload_sessions.id AND session.principal_id = ?9
                        AND session.state = 'committed' AND session.source_sha256 = ?3
                        AND session.verified_sha256 = ?3 AND session.declared_size = ?4 AND session.verified_size = ?4
@@ -121,7 +122,7 @@ impl Database {
                        WHERE blob.registry_id = oci_upload_sessions.registry_id AND blob.digest = ?2
                          AND blob.lifecycle_state = 'active'))",
                 vals![upload.id, digest.to_string(), digest.encoded(), size, placement_id, placement_resource_version,
-                    binding_id, binding_write_revision, upload.writer_id, upload.resource_version, now, deployment, session_id],
+                    binding_id, binding_write_revision, upload.writer_id, upload.resource_version, deployment, session_id],
             ).expecting(1),
         ];
         statements.extend(Self::complete_oci_upload_statements(&CompleteOciUpload {

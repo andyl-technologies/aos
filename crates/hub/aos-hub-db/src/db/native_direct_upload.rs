@@ -4,7 +4,7 @@
 //! The caller owns provider execution and typed state validation. The journal
 //! contains public identifiers and progress, never credentials or signed URLs.
 
-use anyhow::{ensure, Context, Result};
+use anyhow::{Context, Result, ensure};
 
 use super::Database;
 use crate::backend::CheckedStatement;
@@ -316,11 +316,13 @@ impl Database {
         Ok(record.clone())
     }
 
-    /// Lists one bounded, cursor-ordered page of non-terminal
+    /// Lists one bounded, cursor-ordered page of reap-eligible non-terminal
     /// `native_direct_uploads` rows after `after_session_id`.
     ///
-    /// Pass `""` for the initial page, then advance using the last returned
-    /// record's `session_id`.
+    /// Terminal rows (`committed`, `aborted`) and unresolved `blocked_unknown`
+    /// rows are excluded so background reaping never touches unknown provider
+    /// outcomes. Pass `""` for the initial page, then advance using the last
+    /// returned record's `session_id`.
     ///
     /// # Errors
     ///
@@ -339,7 +341,7 @@ impl Database {
             .query(
                 &format!(
                     "SELECT {COLUMNS} FROM native_direct_uploads \
-                     WHERE state NOT IN ('committed', 'aborted') \
+                     WHERE state NOT IN ('committed', 'aborted', 'blocked_unknown') \
                        AND session_id > ?1 \
                      ORDER BY session_id \
                      LIMIT ?2"
@@ -353,12 +355,18 @@ impl Database {
     }
 
     /// Atomically fences one expired non-terminal `native_direct_uploads` row
-    /// into `'aborting'` (or preserves `'blocked_unknown'`) and increments
-    /// `resource_version` before any external provider cleanup hook executes.
+    /// into `'aborting'` and increments `resource_version` before any external
+    /// provider cleanup hook executes.
+    ///
+    /// Refuses `blocked_unknown` rows and rows with an active `pending`
+    /// provider mutation or latched final-key promotion (`baseline_checked`,
+    /// `final_upload`, or `final_object`) so background reaping never wipes an
+    /// uncertain fence or aborts mid-copy.
     ///
     /// Returns `Ok(Some(claimed))` with the updated state and incremented
     /// `resource_version` when this call won the CAS fence, or `Ok(None)` if a
-    /// concurrent commit, abort, or sibling reaper already modified the row.
+    /// concurrent commit, abort, promotion latch, pending mutation, unknown
+    /// outcome, or sibling reaper already modified or excluded the row.
     ///
     /// # Errors
     ///
@@ -373,25 +381,23 @@ impl Database {
             !matches!(record.state.as_str(), "committed" | "aborted"),
             "Native direct upload is already terminal"
         );
+        if record.state == "blocked_unknown" {
+            return Ok(None);
+        }
         let next_version = record
             .resource_version
             .checked_add(1)
             .context("Native direct upload revision exhausted")?;
 
-        let next_state = if record.state == "blocked_unknown" {
-            "blocked_unknown"
-        } else {
-            "aborting"
-        };
         let mut json: serde_json::Value = serde_json::from_str(&record.state_json)
             .context("Native direct upload progress is malformed")?;
-        if let Some(object) = json.as_object_mut() {
-            if next_state == "aborting" && object.contains_key("state") {
-                object.insert("state".into(), serde_json::Value::String("aborting".into()));
-            }
-            if object.contains_key("pending") {
-                object.insert("pending".into(), serde_json::Value::Null);
-            }
+        if native_journal_blocks_reap(&json) {
+            return Ok(None);
+        }
+        if let Some(object) = json.as_object_mut()
+            && object.contains_key("state")
+        {
+            object.insert("state".into(), serde_json::Value::String("aborting".into()));
         }
         let next_state_json = serde_json::to_string(&json)?;
         ensure!(
@@ -401,15 +407,14 @@ impl Database {
 
         let statements = [Statement::new(
             "UPDATE native_direct_uploads
-             SET state = ?4, state_json = ?5, resource_version = ?6
+             SET state = 'aborting', state_json = ?4, resource_version = ?5
              WHERE deployment_id = ?1 AND session_id = ?2
                AND resource_version = ?3
-               AND state NOT IN ('committed', 'aborted')",
+               AND state NOT IN ('committed', 'aborted', 'blocked_unknown')",
             vals![
                 &record.deployment_id,
                 &record.session_id,
                 record.resource_version,
-                next_state,
                 &next_state_json,
                 next_version
             ],
@@ -419,7 +424,7 @@ impl Database {
         match self.backend.checked_batch(&statements).await {
             Ok(()) => {
                 let mut claimed = record.clone();
-                claimed.state = next_state.to_owned();
+                claimed.state = "aborting".to_owned();
                 claimed.state_json = next_state_json;
                 claimed.resource_version = next_version;
                 Ok(Some(claimed))
@@ -431,7 +436,7 @@ impl Database {
                         "SELECT 1 FROM native_direct_uploads
                          WHERE deployment_id = ?1 AND session_id = ?2
                            AND resource_version = ?3
-                           AND state NOT IN ('committed', 'aborted')",
+                           AND state NOT IN ('committed', 'aborted', 'blocked_unknown')",
                         &vals![
                             &record.deployment_id,
                             &record.session_id,
@@ -453,8 +458,13 @@ impl Database {
     /// row to `aborted` and releases its held cache write ticket or OCI upload
     /// reservation inside one checked batch.
     ///
+    /// Refuses `blocked_unknown` rows and rows with an active `pending`
+    /// provider mutation or latched final-key promotion so background reaping
+    /// never wipes an uncertain fence or aborts mid-copy.
+    ///
     /// Returns `Ok(true)` if this call transitioned the upload to `aborted`,
-    /// or `Ok(false)` if a concurrent commit or abort won the CAS race.
+    /// or `Ok(false)` if a concurrent commit, abort, promotion latch, pending
+    /// mutation, or `blocked_unknown` transition won the CAS race.
     ///
     /// # Errors
     ///
@@ -472,6 +482,9 @@ impl Database {
             !matches!(record.state.as_str(), "committed" | "aborted"),
             "Native direct upload is already terminal"
         );
+        if record.state == "blocked_unknown" {
+            return Ok(false);
+        }
         let next_version = record
             .resource_version
             .checked_add(1)
@@ -479,13 +492,13 @@ impl Database {
 
         let mut json: serde_json::Value = serde_json::from_str(&record.state_json)
             .context("Native direct upload progress is malformed")?;
-        if let Some(object) = json.as_object_mut() {
-            if object.contains_key("state") {
-                object.insert("state".into(), serde_json::Value::String("aborted".into()));
-            }
-            if object.contains_key("pending") {
-                object.insert("pending".into(), serde_json::Value::Null);
-            }
+        if native_journal_blocks_reap(&json) {
+            return Ok(false);
+        }
+        if let Some(object) = json.as_object_mut()
+            && object.contains_key("state")
+        {
+            object.insert("state".into(), serde_json::Value::String("aborted".into()));
         }
         let next_state_json = serde_json::to_string(&json)?;
         ensure!(
@@ -493,31 +506,34 @@ impl Database {
             "Native direct upload reaped progress exceeds bound"
         );
 
-        let mut statements = vec![Statement::new(
-            "UPDATE native_direct_uploads
+        let mut statements = vec![
+            Statement::new(
+                "UPDATE native_direct_uploads
              SET state = 'aborted', state_json = ?4, resource_version = ?5
              WHERE deployment_id = ?1 AND session_id = ?2
                AND resource_version = ?3
-               AND state NOT IN ('committed', 'aborted')",
-            vals![
-                &record.deployment_id,
-                &record.session_id,
-                record.resource_version,
-                &next_state_json,
-                next_version
-            ],
-        )
-        .expecting(1)];
+               AND state NOT IN ('committed', 'aborted', 'blocked_unknown')",
+                vals![
+                    &record.deployment_id,
+                    &record.session_id,
+                    record.resource_version,
+                    &next_state_json,
+                    next_version
+                ],
+            )
+            .expecting(1),
+        ];
 
         if let Some(ticket_id) = cache_ticket_id
             && let Some(ticket) = self.cache_write_ticket(ticket_id).await?
-                && matches!(ticket.state.as_str(), "observing" | "active" | "completing") {
-                    statements.extend(Self::reap_cache_write_ticket_statements(
-                        ticket_id,
-                        ticket.resource_version,
-                        now,
-                    ));
-                }
+            && matches!(ticket.state.as_str(), "observing" | "active" | "completing")
+        {
+            statements.extend(Self::reap_cache_write_ticket_statements(
+                ticket_id,
+                ticket.resource_version,
+                now,
+            ));
+        }
 
         if let Some(upload_id) = &record.oci_upload_id {
             let active_oci = self
@@ -543,7 +559,7 @@ impl Database {
                         "SELECT 1 FROM native_direct_uploads
                          WHERE deployment_id = ?1 AND session_id = ?2
                            AND resource_version = ?3
-                           AND state NOT IN ('committed', 'aborted')",
+                           AND state NOT IN ('committed', 'aborted', 'blocked_unknown')",
                         &vals![
                             &record.deployment_id,
                             &record.session_id,
@@ -560,6 +576,55 @@ impl Database {
             }
         }
     }
+}
+
+/// Reports whether a `native_direct_uploads.state_json` document carries an
+/// active pending provider mutation or a latched final-key promotion that
+/// must never be reaped or wiped by background expiration.
+pub fn native_direct_upload_journal_blocks_reap(state_json: &str) -> bool {
+    let Ok(json) = serde_json::from_str::<serde_json::Value>(state_json) else {
+        return true;
+    };
+    native_journal_blocks_reap(&json)
+}
+
+fn native_journal_blocks_reap(json: &serde_json::Value) -> bool {
+    let Some(object) = json.as_object() else {
+        return true;
+    };
+    if object.get("pending").is_some_and(|value| !value.is_null()) {
+        return true;
+    }
+    if matches!(
+        object.get("state").and_then(serde_json::Value::as_str),
+        Some("blocked_unknown" | "promoting" | "committed" | "aborted")
+    ) {
+        return true;
+    }
+    if object
+        .get("baseline_checked")
+        .and_then(serde_json::Value::as_bool)
+        == Some(true)
+    {
+        return true;
+    }
+    if let Some(destinations) = object
+        .get("destinations")
+        .and_then(serde_json::Value::as_array)
+    {
+        for destination in destinations {
+            if destination
+                .get("final_upload")
+                .is_some_and(|value| !value.is_null())
+                || destination
+                    .get("final_object")
+                    .is_some_and(|value| !value.is_null())
+            {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 #[cfg(test)]

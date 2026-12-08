@@ -23,7 +23,7 @@
 //! }
 //! ```
 
-use anyhow::{bail, Result};
+use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 
@@ -228,6 +228,143 @@ pub(crate) fn recover_delete(
     Ok(None)
 }
 
+/// Tracks whether a recorded pending intent has actually been dispatched to
+/// the storage provider.
+///
+/// Pre-dispatch failures (`Reserved`) never contacted the provider and may be
+/// cleared cleanly without bricking the key. Once marked `Dispatched`, any
+/// failure leaves an unknown provider outcome that requires verified read-back
+/// or terminal receipt settlement.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum DispatchStage {
+    /// Intent reserved before provider I/O; safe to roll back on pre-dispatch failure.
+    Reserved,
+    /// Provider I/O was initiated; unknown outcomes must fail closed until settled.
+    Dispatched,
+}
+
+fn default_dispatched_stage() -> DispatchStage {
+    DispatchStage::Dispatched
+}
+
+/// Wraps a pending intent with its dispatch mark, defaulting legacy records
+/// without a `stage` field fail-closed to [`DispatchStage::Dispatched`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct PendingIntent<T> {
+    /// Exact frozen mutation or deletion intent.
+    pub intent: T,
+    /// Whether provider I/O was initiated for this intent.
+    #[serde(default = "default_dispatched_stage")]
+    pub stage: DispatchStage,
+}
+
+impl<T> PendingIntent<T> {
+    /// Creates an undispatched pending intent before provider I/O begins.
+    pub(crate) fn reserved(intent: T) -> Self {
+        Self {
+            intent,
+            stage: DispatchStage::Reserved,
+        }
+    }
+
+    /// Marks the pending intent as dispatched immediately before provider I/O.
+    pub(crate) fn mark_dispatched(&mut self) {
+        self.stage = DispatchStage::Dispatched;
+    }
+
+    /// Reports whether this pending intent may be rolled back cleanly after a
+    /// pre-dispatch failure without requiring provider settlement.
+    pub(crate) fn can_clear_undispatched(&self) -> bool {
+        self.stage == DispatchStage::Reserved
+    }
+}
+
+/// Verified read-back snapshot used to settle an unknown pending mutation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ReadbackObservation {
+    /// Exact observed byte length.
+    pub size: u64,
+    /// Strong provider ETag reported on read-back.
+    pub etag: String,
+    /// Provider upload incarnation version.
+    pub version: String,
+    /// Complete streamed SHA-256 hex digest when verified from full object bytes.
+    pub verified_sha256: Option<String>,
+}
+
+/// Outcome of a bounded read-back settlement probe for an unknown intent.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ReadbackSettlement<O> {
+    /// Positive read-back proof established the terminal outcome.
+    Settled(O),
+    /// Read-back could not conclusively prove settlement; remain fenced.
+    RemainsUnknown,
+}
+
+/// SHA-256 of the empty byte string, used to verify `EmptyPut` read-back.
+const EMPTY_SHA256: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+
+/// Attempts to settle an unknown `pending-mutation` from verified read-back
+/// evidence so keys are not permanently bricked when a write actually landed.
+///
+/// Fails closed (`RemainsUnknown`) whenever read-back cannot conclusively prove
+/// that the exact declared bytes landed:
+/// - `EmptyPut` requires an observed 0-byte object (and empty SHA-256 if
+///   supplied).
+/// - `MultipartCompletion` requires a valid strong ETag AND exact full-byte
+///   `verified_sha256` matching `expected_sha256` (never trusting ETag alone),
+///   plus exact size match when supplied.
+/// - `Mirror` and `StagingDelete` always remain unknown on bare read-back.
+///
+/// # Errors
+///
+/// Returns an error if the observed strong ETag is malformed.
+pub(crate) fn settle_unknown_mutation(
+    pending: &Mutation,
+    expected_sha256: Option<&str>,
+    expected_size: Option<u64>,
+    observed: Option<&ReadbackObservation>,
+) -> Result<ReadbackSettlement<MutationOutcome>> {
+    let Some(observed) = observed else {
+        return Ok(ReadbackSettlement::RemainsUnknown);
+    };
+    match pending.kind {
+        MutationKind::EmptyPut => {
+            if observed.size != 0 {
+                return Ok(ReadbackSettlement::RemainsUnknown);
+            }
+            if observed
+                .verified_sha256
+                .as_deref()
+                .is_some_and(|sha| sha != EMPTY_SHA256)
+            {
+                return Ok(ReadbackSettlement::RemainsUnknown);
+            }
+            Ok(ReadbackSettlement::Settled(MutationOutcome::Acknowledged))
+        }
+        MutationKind::MultipartCompletion => {
+            let Some(expected_sha256) = expected_sha256 else {
+                return Ok(ReadbackSettlement::RemainsUnknown);
+            };
+            if observed.verified_sha256.as_deref() != Some(expected_sha256) {
+                return Ok(ReadbackSettlement::RemainsUnknown);
+            }
+            if expected_size.is_some_and(|size| observed.size != size) {
+                return Ok(ReadbackSettlement::RemainsUnknown);
+            }
+            let strong_etag = aos_hub_model::delivery_http::strong_if_match_etag(&observed.etag)?;
+            Ok(ReadbackSettlement::Settled(
+                MutationOutcome::MultipartCompleted { etag: strong_etag },
+            ))
+        }
+        MutationKind::Mirror | MutationKind::StagingDelete => {
+            Ok(ReadbackSettlement::RemainsUnknown)
+        }
+    }
+}
+
 /// Matches the frozen incarnation against one provider metadata snapshot.
 pub(crate) fn matches_delete_observation(
     claim: &DeleteClaim,
@@ -241,9 +378,9 @@ pub(crate) fn matches_delete_observation(
 #[cfg(test)]
 mod tests {
     use super::{
-        ensure_ready, matches_delete_observation, observe_when_ready, recover_delete,
-        recover_mutation, DeleteClaim, DeleteOutcome, DeleteReceipt, Mutation, MutationKind,
-        MutationOutcome, MutationReceipt,
+        DeleteClaim, DeleteOutcome, DeleteReceipt, Mutation, MutationKind, MutationOutcome,
+        MutationReceipt, ensure_ready, matches_delete_observation, observe_when_ready,
+        recover_delete, recover_mutation,
     };
 
     fn claim(id: &str) -> DeleteClaim {
@@ -266,9 +403,11 @@ mod tests {
         let persisted = serde_json::to_vec(&original).unwrap();
         let restored: DeleteClaim = serde_json::from_slice(&persisted).unwrap();
         let error = recover_delete(&original, None, Some(&restored)).unwrap_err();
-        assert!(error
-            .to_string()
-            .contains("provider settlement is required"));
+        assert!(
+            error
+                .to_string()
+                .contains("provider settlement is required")
+        );
 
         let next = claim("action-two");
         assert!(recover_delete(&next, None, Some(&restored)).is_err());
@@ -316,10 +455,12 @@ mod tests {
             recover_delete(&legacy, Some(&restored), Some(&unrelated)).unwrap(),
             Some(restored.outcome.clone())
         );
-        assert!(recover_delete(&legacy, None, None)
-            .unwrap_err()
-            .to_string()
-            .contains("fresh inventory"));
+        assert!(
+            recover_delete(&legacy, None, None)
+                .unwrap_err()
+                .to_string()
+                .contains("fresh inventory")
+        );
         assert!(recover_delete(&legacy, None, Some(&legacy)).is_err());
     }
 
@@ -581,17 +722,21 @@ mod tests {
 
         // The provider would report absence. The production observation helper
         // must refuse before issuing HEAD, so GC cannot consume that absence.
-        assert!(observe_when_ready(Some(&restored), None, head)
-            .await
-            .is_err());
+        assert!(
+            observe_when_ready(Some(&restored), None, head)
+                .await
+                .is_err()
+        );
         assert_eq!(head_calls.get(), 0);
 
         // Inject completion of the lost provider operation after restart.
         // Knowing its new metadata is not a durable acknowledgement receipt.
         provider_object.set(Some("late-etag"));
-        assert!(observe_when_ready(Some(&restored), None, head)
-            .await
-            .is_err());
+        assert!(
+            observe_when_ready(Some(&restored), None, head)
+                .await
+                .is_err()
+        );
         assert_eq!(head_calls.get(), 0);
 
         // A settled key permits the same provider call; observation has no
@@ -602,5 +747,83 @@ mod tests {
         );
         assert_eq!(head_calls.get(), 1);
         assert_eq!(serde_json::to_vec(&restored).unwrap(), persisted);
+    }
+
+    #[test]
+    fn pending_intent_distinguishes_undispatched_reserved_from_dispatched() {
+        let mut pending = super::PendingIntent::reserved(mutation(MutationKind::EmptyPut, "op-1"));
+        assert!(pending.can_clear_undispatched());
+
+        pending.mark_dispatched();
+        assert!(!pending.can_clear_undispatched());
+
+        // Legacy JSON without `stage` must deserialize fail-closed as Dispatched.
+        let legacy = serde_json::json!({ "intent": pending.intent });
+        let decoded: super::PendingIntent<Mutation> = serde_json::from_value(legacy).unwrap();
+        assert_eq!(decoded.stage, super::DispatchStage::Dispatched);
+        assert!(!decoded.can_clear_undispatched());
+    }
+
+    #[test]
+    fn settle_unknown_mutation_settles_verified_writes_and_fails_closed_otherwise() {
+        let empty = mutation(MutationKind::EmptyPut, "empty-1");
+        let empty_obs = super::ReadbackObservation {
+            size: 0,
+            etag: "\"empty-etag\"".into(),
+            version: "v1".into(),
+            verified_sha256: Some(super::EMPTY_SHA256.into()),
+        };
+        assert_eq!(
+            super::settle_unknown_mutation(&empty, None, Some(0), Some(&empty_obs)).unwrap(),
+            super::ReadbackSettlement::Settled(MutationOutcome::Acknowledged)
+        );
+        assert_eq!(
+            super::settle_unknown_mutation(&empty, None, Some(0), None).unwrap(),
+            super::ReadbackSettlement::RemainsUnknown
+        );
+
+        let multipart = mutation(MutationKind::MultipartCompletion, "mp-1");
+        let expected_sha = "a".repeat(64);
+        let verified_obs = super::ReadbackObservation {
+            size: 1024,
+            etag: "\"mp-etag-1\"".into(),
+            version: "v2".into(),
+            verified_sha256: Some(expected_sha.clone()),
+        };
+        assert_eq!(
+            super::settle_unknown_mutation(
+                &multipart,
+                Some(&expected_sha),
+                Some(1024),
+                Some(&verified_obs),
+            )
+            .unwrap(),
+            super::ReadbackSettlement::Settled(MutationOutcome::MultipartCompleted {
+                etag: "\"mp-etag-1\"".into(),
+            })
+        );
+
+        // Missing or mismatched verified SHA-256 must fail closed (never trust ETag alone).
+        let unverified_obs = super::ReadbackObservation {
+            verified_sha256: None,
+            ..verified_obs.clone()
+        };
+        assert_eq!(
+            super::settle_unknown_mutation(
+                &multipart,
+                Some(&expected_sha),
+                Some(1024),
+                Some(&unverified_obs),
+            )
+            .unwrap(),
+            super::ReadbackSettlement::RemainsUnknown
+        );
+
+        // StagingDelete and Mirror never settle from bare read-back.
+        let delete = mutation(MutationKind::StagingDelete, "del-1");
+        assert_eq!(
+            super::settle_unknown_mutation(&delete, None, None, None).unwrap(),
+            super::ReadbackSettlement::RemainsUnknown
+        );
     }
 }

@@ -4,10 +4,10 @@
 //! boundary. The broker retains originals before provider effects and returns
 //! only sparse logical status and exact private-stage UploadPart capabilities.
 
-use anyhow::{ensure, Result};
+use anyhow::{Result, ensure};
 use aos_hub_db::direct_upload::*;
-use aos_hub_db::storage_work::StorageWorkKey;
 use aos_hub_db::storage_work::STORAGE_WORK_SIGNATURE_HEADER;
+use aos_hub_db::storage_work::StorageWorkKey;
 use wasm_bindgen::JsValue;
 use worker::{Env, Headers, Method, Request, RequestInit, Response};
 
@@ -24,7 +24,7 @@ use super::{
 };
 
 pub(super) use super::control::LogicalReply;
-pub(crate) use super::effects::{created, AbortPlacementReceipt};
+pub(crate) use super::effects::{AbortPlacementReceipt, created};
 
 pub(crate) async fn fetch(mut request: Request, env: &Env) -> worker::Result<Response> {
     if request.path() == DIRECT_INLINE_PUBLIC_PATH {
@@ -407,35 +407,80 @@ async fn execute(request: &mut Request, env: &Env) -> Result<DirectUploadRespons
                 )
                 .await;
                 match settled {
-                    Ok(reply) => {
+                    Ok(mut reply) => {
+                        let mut failed_sessions = Vec::new();
                         for status in &reply.reply.sessions {
                             if status.state == DirectSessionState::Aborted {
-                                if let Some(admission) = reply.reply.admissions.iter().find(|a| {
+                                let admission = reply.reply.admissions.iter().find(|a| {
                                     a.session_id == status.session.session_id
                                         && a.logical_fingerprint
                                             == status.session.logical_fingerprint
-                                }) {
-                                    if let Ok(Reply::Original {
-                                        complete: Some(complete),
-                                        ..
-                                    }) =
-                                        storage::call(env, admission, Operation::ReadOriginal).await
-                                    {
-                                        for placement in &admission.placements {
-                                            let _ =
+                                });
+                                let settlement = match admission {
+                                    Some(admission) => {
+                                        let placement_ids = admission
+                                            .placements
+                                            .iter()
+                                            .map(|placement| placement.placement_id)
+                                            .collect::<Vec<_>>();
+                                        journal::settle_aborted_session(
+                                            &placement_ids,
+                                            || async {
+                                                match storage::call(
+                                                    env,
+                                                    admission,
+                                                    Operation::ReadOriginal,
+                                                )
+                                                .await?
+                                                {
+                                                    Reply::Original { complete, .. } => {
+                                                        Ok(complete)
+                                                    }
+                                                    _ => anyhow::bail!(
+                                                        "direct abort original reply invalid"
+                                                    ),
+                                                }
+                                            },
+                                            |placement_id, complete| async move {
                                                 crate::direct_guard::release_aborted_reservation(
                                                     env,
                                                     admission,
-                                                    &complete,
-                                                    placement.placement_id,
+                                                    complete,
+                                                    placement_id,
                                                     &context,
                                                 )
-                                                .await;
-                                        }
+                                                .await
+                                            },
+                                            || async {
+                                                storage::call(
+                                                    env,
+                                                    admission,
+                                                    Operation::MarkSettled,
+                                                )
+                                                .await
+                                                .map(|_| ())
+                                            },
+                                        )
+                                        .await
                                     }
-                                    let _ =
-                                        storage::call(env, admission, Operation::MarkSettled).await;
+                                    None => Err(anyhow::anyhow!(
+                                        "direct aborted session admission absent"
+                                    )),
+                                };
+                                if let Err(error) = settlement {
+                                    failed_sessions
+                                        .push((status.session.session_id.clone(), error));
                                 }
+                            }
+                        }
+                        if !failed_sessions.is_empty() {
+                            reply.reply.sessions.retain(|status| {
+                                !failed_sessions
+                                    .iter()
+                                    .any(|(id, _)| id == &status.session.session_id)
+                            });
+                            for (session_id, error) in failed_sessions {
+                                response.errors.push(item_error(&session_id, &error));
                             }
                         }
                         merge_reply(&mut response, reply.reply);

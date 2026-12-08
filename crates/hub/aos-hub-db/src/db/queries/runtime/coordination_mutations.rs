@@ -1005,9 +1005,10 @@ impl Database {
                 )
                 .await?;
             if won == 1
-                && let Some(delivery) = self.delivery_for_claim(id, &claim_token).await? {
-                    claimed.push(delivery);
-                }
+                && let Some(delivery) = self.delivery_for_claim(id, &claim_token).await?
+            {
+                claimed.push(delivery);
+            }
         }
         Ok(claimed)
     }
@@ -1248,6 +1249,22 @@ impl Database {
         desired_generation: i64,
         fence: Option<&ControllerLeaseFence<'_>>,
     ) -> Result<SurfaceWriteAuthorityRecord> {
+        let authority = self
+            .surface_write_authority_by_id(authority_id)
+            .await?
+            .ok_or_else(|| {
+                SurfaceWriteAuthorityMutationFailure::new(
+                    "write authority reconciliation CAS is stale or no longer eligible",
+                )
+            })?;
+        let lock_authority = Statement::new(
+            "UPDATE surface_write_authorities
+             SET updated_at = updated_at
+             WHERE id = ?1 AND resource_version = ?2 AND desired_generation = ?3
+               AND reconciliation_state = 'pending'",
+            vals![authority_id, expected_version, desired_generation],
+        )
+        .expecting(1);
         let mutation = Statement::new(
             "UPDATE surface_write_authorities
              SET observed_placement_id = desired_placement_id,
@@ -1281,13 +1298,25 @@ impl Database {
                  WHERE t.cache_id = surface_write_authorities.cache_id
                    AND (t.active_cache_slot = 1 OR
                      (t.state = 'completed' AND t.covered_inventory_generation IS NULL)))
-               ",
+               AND NOT EXISTS (SELECT 1 FROM registry_publications pub
+                 WHERE pub.registry_id = surface_write_authorities.registry_id
+                   AND pub.state IN ('preparing', 'writing_pointers'))",
             vals![authority_id, expected_version, desired_generation, unix_now()],
         )
         .expecting(1);
-        let mut statements = Vec::with_capacity(2);
+        let mut statements = Vec::with_capacity(4);
         if let Some(fence) = fence {
             statements.push(Self::controller_lease_guard_statement(fence)?);
+        }
+        statements.push(lock_authority);
+        if let Some(registry_id) = authority.registry_id {
+            statements.push(
+                Statement::new(
+                    "UPDATE registries SET updated_at = updated_at WHERE id = ?1",
+                    vals![registry_id],
+                )
+                .expecting(1),
+            );
         }
         statements.push(mutation);
         self.backend.checked_batch(&statements).await.map_err(|_| {

@@ -50,20 +50,22 @@ mod staging_cache;
 
 use std::collections::BTreeMap;
 
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result, bail};
 use aos_oci_types::{
-    limits::MAX_JSON_BYTES as MAX_OCI_JSON_BYTES, ContainerDsseEnvelope, ContainerRelease,
-    Descriptor, ImageConfig, ImageIndex, ImageManifest, ManifestReference, MediaType,
-    RepositoryName, Sha256Digest, CONTAINER_DSSE_SIGNATURE_NAMESPACE,
+    CONTAINER_DSSE_SIGNATURE_NAMESPACE, ContainerDsseEnvelope, ContainerRelease, Descriptor,
+    ImageConfig, ImageIndex, ImageManifest, ManifestReference, MediaType, RepositoryName,
+    Sha256Digest, limits::MAX_JSON_BYTES as MAX_OCI_JSON_BYTES,
 };
 use aos_registry_format::manifest::RegistryRootConfig;
 use aos_registry_format::object::{Commit, ObjectKind, Oid};
-use aos_registry_format::refs::{parse_head, parse_info_refs, Refs};
+use aos_registry_format::refs::{Refs, parse_head, parse_info_refs};
 use aos_registry_format::sshsig;
-use aos_registry_format::tag::{parse_signed_tag, verify_signed_tag, SignedTag};
-use aos_registry_format::tagobject::{verify_name_binding, TagTarget};
+use aos_registry_format::tag::{SignedTag, parse_signed_tag, verify_signed_tag};
+use aos_registry_format::tagobject::{TagTarget, verify_name_binding};
 use axum::body::to_bytes;
-use futures_util::{future::try_join_all, TryStreamExt as _};
+use base64::Engine as _;
+use ed25519_dalek::VerifyingKey;
+use futures_util::{TryStreamExt as _, future::try_join_all};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use tracing::Instrument as _;
@@ -88,7 +90,7 @@ use aos_hub_db::db::ReleaseRow;
 use aos_hub_db::db::ReleaseSnapshotArtifact;
 use aos_hub_db::db::VerifiedContainerReleaseDescriptor;
 
-use self::load::{load_registry_tree_with_reader, load_release_tree_with_reader, ObjectReader};
+use self::load::{ObjectReader, load_registry_tree_with_reader, load_release_tree_with_reader};
 
 /// Maximum branches (channels) processed per index run.
 ///
@@ -479,19 +481,18 @@ async fn index_registry_inner(
             has_images,
             projection_complete,
             &advertised_commit,
+        ) && let Some(outcome) = index_incremental(
+            db,
+            fetch,
+            registry,
+            &refs,
+            default_channel.as_deref(),
+            indexed_placement_id,
         )
-            && let Some(outcome) = index_incremental(
-                db,
-                fetch,
-                registry,
-                &refs,
-                default_channel.as_deref(),
-                indexed_placement_id,
-            )
-            .await?
-            {
-                return Ok(outcome);
-            }
+        .await?
+        {
+            return Ok(outcome);
+        }
     }
 
     let reader = ObjectReader::new(fetch);
@@ -850,8 +851,7 @@ async fn index_registry_inner(
                 db.retain_release_notes(registry.id, &tag_oid.to_hex(), notes)
                     .await?;
                 let record =
-                    fetch_release_record(fetch, tag_name, &release_tree.root.registry.name)
-                        .await?;
+                    fetch_release_record(fetch, tag_name, &release_tree.root.registry.name).await?;
                 db.retain_release_record(registry.id, &tag_oid.to_hex(), record.as_deref())
                     .await?;
                 let manifest_digest = hex::encode(Sha256::digest(serde_json::to_vec(&artifacts)?));
@@ -1019,23 +1019,30 @@ async fn index_registry_inner(
         incremental: false,
         pending: false,
     };
+    let expected_generation = status.as_ref().map(|item| item.generation);
     if let Some(placement_id) = indexed_placement_id {
         reconcile_legacy_oci_admin_projections(db, fetch, registry.id, placement_id).await?;
         tracing::info!(phase = "snapshot", "registry index phase started");
-        db.apply_snapshot_with_image_presence(
+        db.apply_snapshot_with_image_presence_at_generation(
             registry.id,
             &snapshot,
             placement_id,
             &image_presence,
             aos_hub_model::clock::now_unix_secs(),
+            expected_generation,
         )
         .await?;
     } else if !image_presence.is_empty() {
         bail!("signed system images require an exact indexed placement");
     } else {
         tracing::info!(phase = "snapshot", "registry index phase started");
-        db.apply_snapshot_from_placement(registry.id, &snapshot, None)
-            .await?;
+        db.apply_snapshot_from_placement_at_generation(
+            registry.id,
+            &snapshot,
+            None,
+            expected_generation,
+        )
+        .await?;
     }
     tracing::info!(phase = "snapshot", "registry index phase completed");
 
@@ -1891,7 +1898,10 @@ fn release_snapshot_artifacts(
                     &entry.deployment,
                     &entry.module_documentation,
                     &entry.qualification,
-                ].into_iter().flatten() {
+                ]
+                .into_iter()
+                .flatten()
+                {
                     artifacts.push(ReleaseSnapshotArtifact {
                         package_name: package.package.name.clone(),
                         package_version: version.version.clone(),
@@ -3290,9 +3300,10 @@ async fn resolve_channels(
             present = true;
             partitions[bucket as usize] = Some(semver_str.clone());
             if let Ok(version) = semver::Version::parse(&semver_str)
-                && frontier.as_ref().is_none_or(|f| version > *f) {
-                    frontier = Some(version);
-                }
+                && frontier.as_ref().is_none_or(|f| version > *f)
+            {
+                frontier = Some(version);
+            }
         }
         if present {
             channels.push(ChannelSummary {
@@ -3399,11 +3410,11 @@ mod tests {
     use aos_hub_db::db::Database;
     use base64::Engine as _;
     use aos_oci_types::{
-        to_canonical_json, Annotations, ContainerDsseSignature, ContainerNixProvenance,
+        Annotations, CONTAINER_RELEASE_SCHEMA_VERSION, CONTAINER_SIGNATURE_INPUT_MEDIA_TYPE,
+        CONTAINER_SIGNATURE_INPUT_SCHEMA, ContainerDsseSignature, ContainerNixProvenance,
         ContainerOciRelease, ContainerReferrers, ContainerReleaseIdentity, ContainerSignatureInput,
         ContainerSignatureInputEvidence, NixDefinitionIdentity, NixOutputIdentity, Platform,
-        CONTAINER_RELEASE_SCHEMA_VERSION, CONTAINER_SIGNATURE_INPUT_MEDIA_TYPE,
-        CONTAINER_SIGNATURE_INPUT_SCHEMA,
+        to_canonical_json,
     };
 
     fn container_descriptor(media_type: MediaType, label: &str) -> Descriptor {
@@ -3531,12 +3542,14 @@ mod tests {
         let mut wrong_signature: ContainerDsseEnvelope =
             serde_json::from_slice(&wrong_signature_bytes).unwrap();
         wrong_signature.signatures[0].keyid = signer_id.clone();
-        assert!(verify_container_dsse(
-            &release,
-            &to_canonical_json(&wrong_signature).unwrap(),
-            &signer_id,
-        )
-        .is_err());
+        assert!(
+            verify_container_dsse(
+                &release,
+                &to_canonical_json(&wrong_signature).unwrap(),
+                &signer_id,
+            )
+            .is_err()
+        );
 
         let mut altered: ContainerDsseEnvelope = serde_json::from_slice(&bytes).unwrap();
         altered.signatures[0].sig = base64::engine::general_purpose::STANDARD.encode(b"malformed");
@@ -3724,9 +3737,11 @@ tools = { store_path = "/nix/store/cccccccccccccccccccccccccccccccc-compiler-too
         let artifacts = release_snapshot_artifacts(&[package]);
 
         assert_eq!(artifacts.len(), 4);
-        assert!(artifacts
-            .iter()
-            .all(|entry| entry.artifact_kind == "output"));
+        assert!(
+            artifacts
+                .iter()
+                .all(|entry| entry.artifact_kind == "output")
+        );
         assert_eq!(
             artifacts
                 .iter()
@@ -3903,9 +3918,11 @@ tools = { store_path = "/nix/store/cccccccccccccccccccccccccccccccc-compiler-too
         db.apply_snapshot(registry_id, &snapshot).await.unwrap();
         let registry = db.registry_by_id(registry_id).await.unwrap().unwrap();
 
-        assert!(index_registry(&db, &MissingFetch, &registry, Some(999))
-            .await
-            .is_err());
+        assert!(
+            index_registry(&db, &MissingFetch, &registry, Some(999))
+                .await
+                .is_err()
+        );
         assert!(
             reconcile_registry_replica(&db, &MissingFetch, &registry, 999)
                 .await
@@ -4048,13 +4065,15 @@ tools = { store_path = "/nix/store/cccccccccccccccccccccccccccccccc-compiler-too
                 "objects": objects,
             }))
             .unwrap();
-            assert!(validate_image_publication_receipt(
-                &bytes,
-                &commit,
-                registry,
-                &expected_receipt_objects()
-            )
-            .is_err());
+            assert!(
+                validate_image_publication_receipt(
+                    &bytes,
+                    &commit,
+                    registry,
+                    &expected_receipt_objects()
+                )
+                .is_err()
+            );
         }
     }
 
@@ -4083,29 +4102,35 @@ tools = { store_path = "/nix/store/cccccccccccccccccccccccccccccccc-compiler-too
             ]
         });
         let bytes = serde_json::to_vec(&value).unwrap();
-        assert!(validate_image_publication_receipt(
-            &bytes,
-            &"d".repeat(40),
-            registry,
-            &expected_receipt_objects(),
-        )
-        .is_err());
-        assert!(validate_image_publication_receipt(
-            &bytes,
-            &commit,
-            "different-registry",
-            &expected_receipt_objects(),
-        )
-        .is_err());
+        assert!(
+            validate_image_publication_receipt(
+                &bytes,
+                &"d".repeat(40),
+                registry,
+                &expected_receipt_objects(),
+            )
+            .is_err()
+        );
+        assert!(
+            validate_image_publication_receipt(
+                &bytes,
+                &commit,
+                "different-registry",
+                &expected_receipt_objects(),
+            )
+            .is_err()
+        );
         let mut wrong_digest = value;
         wrong_digest["catalogDigest"] = serde_json::json!("f".repeat(64));
-        assert!(validate_image_publication_receipt(
-            &serde_json::to_vec(&wrong_digest).unwrap(),
-            &commit,
-            registry,
-            &expected_receipt_objects(),
-        )
-        .is_err());
+        assert!(
+            validate_image_publication_receipt(
+                &serde_json::to_vec(&wrong_digest).unwrap(),
+                &commit,
+                registry,
+                &expected_receipt_objects(),
+            )
+            .is_err()
+        );
     }
 
     #[async_trait::async_trait]
@@ -4198,15 +4223,17 @@ tools = { store_path = "/nix/store/cccccccccccccccccccccccccccccccc-compiler-too
                 strong_etag: Some("\"fixture-version\"".into()),
             },
         };
-        assert!(verify_system_image_object(
-            &corrupted,
-            "images/raw".into(),
-            hex::encode(Sha256::digest(bytes)),
-            bytes.len() as i64,
-            &mut leases,
-        )
-        .await
-        .is_err());
+        assert!(
+            verify_system_image_object(
+                &corrupted,
+                "images/raw".into(),
+                hex::encode(Sha256::digest(bytes)),
+                bytes.len() as i64,
+                &mut leases,
+            )
+            .await
+            .is_err()
+        );
     }
 
     #[tokio::test]

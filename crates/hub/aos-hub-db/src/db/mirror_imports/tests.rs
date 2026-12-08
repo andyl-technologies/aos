@@ -14,8 +14,8 @@ use crate::dialect::Dialect;
 use crate::value::Row;
 use crate::value::Value;
 use std::sync::{
-    atomic::{AtomicBool, Ordering},
     Arc,
+    atomic::{AtomicBool, Ordering},
 };
 
 struct InterleavingBackend {
@@ -218,12 +218,12 @@ async fn commit_positive(
     progress: &MirrorProgress,
     now: i64,
 ) -> Result<MirrorImportRecord> {
-    use crate::mirror_guard::sign_mirror_guard_reply;
-    use crate::mirror_guard::verify_mirror_guard_reply;
     use crate::mirror_guard::MirrorGuardExecution;
     use crate::mirror_guard::MirrorGuardIssuer;
     use crate::mirror_guard::MirrorGuardLookup;
     use crate::mirror_guard::MirrorGuardReply;
+    use crate::mirror_guard::sign_mirror_guard_reply;
+    use crate::mirror_guard::verify_mirror_guard_reply;
     use crate::storage_work::StorageWorkKey;
 
     db.record_mirror_import_progress(original, progress, false, now)
@@ -320,8 +320,8 @@ pub(crate) async fn delete_after_existing_gc_fences(db: &Database, original: &Mi
     })
     .await
     .unwrap();
-    assert!(db
-        .delete_registry_at_version(
+    assert!(
+        db.delete_registry_at_version(
             original.registry_id,
             original.registry_resource_version,
             "mirror-positive-retirement",
@@ -330,7 +330,8 @@ pub(crate) async fn delete_after_existing_gc_fences(db: &Database, original: &Mi
             "test"
         )
         .await
-        .unwrap());
+        .unwrap()
+    );
 }
 
 #[tokio::test]
@@ -373,10 +374,11 @@ async fn refuses_changed_source_policy_destination_and_regressing_proofs() {
         original_digest: digest(&original).unwrap(),
         ..Default::default()
     };
-    assert!(db
-        .record_mirror_import_progress(&original, &empty, false, 3)
-        .await
-        .is_err());
+    assert!(
+        db.record_mirror_import_progress(&original, &empty, false, 3)
+            .await
+            .is_err()
+    );
     db.backend
         .execute(
             "UPDATE mirror_sources SET resource_version = resource_version + 1 WHERE registry_id = ?1",
@@ -424,10 +426,11 @@ async fn registry_fk_retains_lost_ack_and_exact_positive_retirement_unblocks_del
     let original = original(&db).await;
     let progress = progress(&original);
     db.admit_mirror_import(&original, 1).await.unwrap();
-    assert!(db
-        .retire_acknowledged_mirror_import(&original, &progress)
-        .await
-        .is_err());
+    assert!(
+        db.retire_acknowledged_mirror_import(&original, &progress)
+            .await
+            .is_err()
+    );
     commit_positive(&db, &original, &progress, 2).await.unwrap();
     let refusal = db
         .delete_registry_at_version(
@@ -441,14 +444,15 @@ async fn registry_fk_retains_lost_ack_and_exact_positive_retirement_unblocks_del
         .await
         .unwrap_err();
     assert!(refusal.to_string().contains("retains a mirror original"));
-    assert!(db
-        .backend
-        .execute(
-            "DELETE FROM registries WHERE id = ?1",
-            &vals![original.registry_id]
-        )
-        .await
-        .is_err());
+    assert!(
+        db.backend
+            .execute(
+                "DELETE FROM registries WHERE id = ?1",
+                &vals![original.registry_id]
+            )
+            .await
+            .is_err()
+    );
     assert!(db.mirror_import(&original.job_id).await.unwrap().is_some());
 
     let mut different = progress.clone();
@@ -458,10 +462,11 @@ async fn registry_fk_retains_lost_ack_and_exact_positive_retirement_unblocks_del
         .unwrap()
         .object
         .provider_version = Some("other-version".into());
-    assert!(db
-        .retire_acknowledged_mirror_import(&original, &different)
-        .await
-        .is_err());
+    assert!(
+        db.retire_acknowledged_mirror_import(&original, &different)
+            .await
+            .is_err()
+    );
     // This argument represents the exact positively returned guard ACK; the
     // actual guard archive/dispatch test belongs to the runtime integration gate.
     db.retire_acknowledged_mirror_import(&original, &progress)
@@ -488,10 +493,11 @@ async fn committed_replay_keeps_exact_proof_when_current_configuration_changes()
         )
         .await
         .unwrap();
-    assert!(db
-        .validate_mirror_import_authority(&original)
-        .await
-        .is_err());
+    assert!(
+        db.validate_mirror_import_authority(&original)
+            .await
+            .is_err()
+    );
     assert_eq!(
         db.record_mirror_import_progress(&original, &progress, true, 3)
             .await
@@ -507,10 +513,11 @@ async fn actual_source_delete_recreate_and_policy_changes_cannot_recycle_authori
     let original = original(&db).await;
     db.admit_mirror_import(&original, 1).await.unwrap();
     assert!(db.delete_mirror_source(original.registry_id).await.is_err());
-    assert!(db
-        .delete_registry_mirror_at_version(original.registry_id, 1)
-        .await
-        .is_err());
+    assert!(
+        db.delete_registry_mirror_at_version(original.registry_id, 1)
+            .await
+            .is_err()
+    );
     assert_eq!(
         db.registry_mirror(original.registry_id)
             .await
@@ -551,10 +558,11 @@ async fn actual_source_delete_recreate_and_policy_changes_cannot_recycle_authori
             .resource_version,
         3
     );
-    assert!(db
-        .validate_mirror_import_authority(&original)
-        .await
-        .is_err());
+    assert!(
+        db.validate_mirror_import_authority(&original)
+            .await
+            .is_err()
+    );
 }
 
 #[tokio::test]
@@ -590,10 +598,11 @@ async fn acknowledged_retirement_allows_source_delete_but_parent_pin_survives_re
     db.retire_acknowledged_mirror_import(&original, &progress)
         .await
         .unwrap();
-    assert!(db
-        .delete_registry_mirror_at_version(original.registry_id, 1)
-        .await
-        .unwrap());
+    assert!(
+        db.delete_registry_mirror_at_version(original.registry_id, 1)
+            .await
+            .unwrap()
+    );
     db.create_mirror_source(
         original.registry_id,
         &original.upstream_base,
@@ -619,10 +628,11 @@ async fn acknowledged_retirement_allows_source_delete_but_parent_pin_survives_re
             .resource_version
             > original.registry_resource_version
     );
-    assert!(db
-        .validate_mirror_import_authority(&original)
-        .await
-        .is_err());
+    assert!(
+        db.validate_mirror_import_authority(&original)
+            .await
+            .is_err()
+    );
     assert!(db.admit_mirror_import(&original, 3).await.is_err());
 }
 
@@ -881,14 +891,15 @@ async fn live_postgres_generation_four_refusal_explicit_reset_and_exact_mirror_l
         .await
         .unwrap();
     commit_positive(&db, &original, &progress, 3).await.unwrap();
-    assert!(db
-        .backend
-        .execute(
-            "DELETE FROM registries WHERE id = ?1",
-            &vals![original.registry_id]
-        )
-        .await
-        .is_err());
+    assert!(
+        db.backend
+            .execute(
+                "DELETE FROM registries WHERE id = ?1",
+                &vals![original.registry_id]
+            )
+            .await
+            .is_err()
+    );
     db.retire_acknowledged_mirror_import(&original, &progress)
         .await
         .unwrap();
@@ -967,23 +978,29 @@ async fn indexed_identity_preserves_long_legacy_paths_and_rejects_changed_scalar
     record
         .validate_index(Some(&legacy.path), Some(&legacy.source_path_digest()), None)
         .unwrap();
-    assert!(record
-        .validate_index(
-            Some("nar/other.nar"),
-            Some(&legacy.source_path_digest()),
-            None
-        )
-        .is_err());
-    assert!(record
-        .validate_index(Some(&legacy.path), Some(&"0".repeat(64)), None)
-        .is_err());
-    assert!(record
-        .validate_index(
-            Some(&legacy.path),
-            Some(&legacy.source_path_digest()),
-            Some(&"4".repeat(32))
-        )
-        .is_err());
+    assert!(
+        record
+            .validate_index(
+                Some("nar/other.nar"),
+                Some(&legacy.source_path_digest()),
+                None
+            )
+            .is_err()
+    );
+    assert!(
+        record
+            .validate_index(Some(&legacy.path), Some(&"0".repeat(64)), None)
+            .is_err()
+    );
+    assert!(
+        record
+            .validate_index(
+                Some(&legacy.path),
+                Some(&legacy.source_path_digest()),
+                Some(&"4".repeat(32))
+            )
+            .is_err()
+    );
     assert_eq!(serde_json::to_string(&record.original).unwrap(), canonical);
 }
 
@@ -1114,4 +1131,47 @@ async fn generation_five_serving_refuses_and_isolated_backfill_preserves_origina
     retained
         .validate_index(Some(&legacy.path), Some(&legacy.source_path_digest()), None)
         .unwrap();
+}
+
+#[tokio::test]
+async fn abort_uncommitted_mirror_import_clears_stale_row_and_refuses_committed() {
+    let db = Database::open_in_memory().await.unwrap();
+    let item = original(&db).await;
+    db.admit_mirror_import(&item, 10).await.unwrap();
+
+    // Drift pinned binding and registry versions so ordinary progress cannot run.
+    db.backend
+        .execute(
+            "UPDATE bindings SET resource_version = resource_version + 1 WHERE id = ?1",
+            &vals![item.binding_id],
+        )
+        .await
+        .unwrap();
+    db.backend
+        .execute(
+            "UPDATE registries SET resource_version = resource_version + 1 WHERE id = ?1",
+            &vals![item.registry_id],
+        )
+        .await
+        .unwrap();
+
+    // PUB-X2: mismatched digest is rejected; exact digest removes uncommitted row.
+    assert!(
+        db.abort_uncommitted_mirror_import(&item.job_id, &"0".repeat(64))
+            .await
+            .is_err()
+    );
+    let expected_digest = digest(&item).unwrap();
+    assert!(
+        db.abort_uncommitted_mirror_import(&item.job_id, &expected_digest)
+            .await
+            .unwrap()
+    );
+    assert!(db.mirror_import(&item.job_id).await.unwrap().is_none());
+    // Idempotent second call returns Ok(false).
+    assert!(
+        !db.abort_uncommitted_mirror_import(&item.job_id, &expected_digest)
+            .await
+            .unwrap()
+    );
 }

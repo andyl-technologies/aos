@@ -193,10 +193,11 @@ async fn cache_deletion_blocked_while_direct_upload_active_then_succeeds_after_r
     // Active direct upload blocks soft-delete, identity tombstone, and hard-delete.
     assert!(!db.soft_delete_binary_cache(1, 9_999).await.unwrap());
     let cache = db.binary_cache_by_id(1).await.unwrap().unwrap();
-    assert!(!db
-        .delete_binary_cache_identity(1, cache.resource_version)
-        .await
-        .unwrap());
+    assert!(
+        !db.delete_binary_cache_identity(1, cache.resource_version)
+            .await
+            .unwrap()
+    );
     assert!(db.delete_binary_cache(1).await.is_err());
 
     // Reap the expired session -> state = 'aborted', ticket released.
@@ -205,19 +206,21 @@ async fn cache_deletion_blocked_while_direct_upload_active_then_succeeds_after_r
         .await
         .unwrap();
     assert_eq!(expired.len(), 1);
-    assert!(db
-        .reap_expired_direct_upload_session(&expired[0], 100, 200)
-        .await
-        .unwrap());
+    assert!(
+        db.reap_expired_direct_upload_session(&expired[0], 100, 200)
+            .await
+            .unwrap()
+    );
 
     // Now deleting the binary cache succeeds cleanly and removes direct-upload rows.
     assert!(db.delete_binary_cache(1).await.unwrap());
     assert!(db.binary_cache_by_id(1).await.unwrap().is_none());
-    assert!(db
-        .direct_upload_session("deployment", &admitted.admission.session_id)
-        .await
-        .unwrap()
-        .is_none());
+    assert!(
+        db.direct_upload_session("deployment", &admitted.admission.session_id)
+            .await
+            .unwrap()
+            .is_none()
+    );
 }
 
 #[tokio::test]
@@ -234,11 +237,12 @@ async fn cache_deletion_succeeds_after_committed_direct_upload_with_all_child_ta
     // tables permanently bricked cache deletion here.
     assert!(db.delete_binary_cache(1).await.unwrap());
     assert!(db.binary_cache_by_id(1).await.unwrap().is_none());
-    assert!(db
-        .direct_upload_session("deployment", &committed.admission.session_id)
-        .await
-        .unwrap()
-        .is_none());
+    assert!(
+        db.direct_upload_session("deployment", &committed.admission.session_id)
+            .await
+            .unwrap()
+            .is_none()
+    );
 }
 
 #[tokio::test]
@@ -444,16 +448,19 @@ async fn placement_and_binding_deletion_blocked_while_active_then_succeed_after_
     let blockers = db.surface_placement_blockers(placement.id).await.unwrap();
     assert!(blockers.active_direct_upload);
     assert!(blockers.prevents_deletion());
-    assert!(!db
-        .delete_surface_placement(placement.id, placement.resource_version)
-        .await
-        .unwrap());
+    assert!(
+        !db.delete_surface_placement(placement.id, placement.resource_version)
+            .await
+            .unwrap()
+    );
 
     // Binding blockers also include active direct upload sessions.
     let binding_blockers = db.binding_delete_blockers(binding.id).await.unwrap();
-    assert!(binding_blockers
-        .iter()
-        .any(|b| b.contains("active direct upload")));
+    assert!(
+        binding_blockers
+            .iter()
+            .any(|b| b.contains("active direct upload"))
+    );
 
     // Reap the expired session -> transitions to aborted and frees ticket.
     let expired = db
@@ -461,46 +468,51 @@ async fn placement_and_binding_deletion_blocked_while_active_then_succeed_after_
         .await
         .unwrap();
     assert_eq!(expired.len(), 1);
-    assert!(db
-        .reap_expired_direct_upload_session(&expired[0], 100, 200)
-        .await
-        .unwrap());
+    assert!(
+        db.reap_expired_direct_upload_session(&expired[0], 100, 200)
+            .await
+            .unwrap()
+    );
 
     // Placement blockers clear and delete_surface_placement succeeds cleanly
     // once the surface write authority is removed.
     let blockers = db.surface_placement_blockers(placement.id).await.unwrap();
     assert!(!blockers.active_direct_upload);
-    assert!(db
-        .remove_surface_write_authority(
+    assert!(
+        db.remove_surface_write_authority(
             authority.id,
             &authority.incarnation_id,
             authority.resource_version,
             authority.observed_generation.unwrap(),
         )
         .await
-        .unwrap());
+        .unwrap()
+    );
     let placement = db.surface_placement(placement.id).await.unwrap().unwrap();
-    assert!(db
-        .delete_surface_placement(placement.id, placement.resource_version)
-        .await
-        .unwrap());
+    assert!(
+        db.delete_surface_placement(placement.id, placement.resource_version)
+            .await
+            .unwrap()
+    );
 
     // Binding deletion also succeeds cleanly with no ON DELETE RESTRICT failure.
     let binding = db.binding(binding.id).await.unwrap().unwrap();
-    assert!(db
-        .binding_delete_blockers(binding.id)
-        .await
-        .unwrap()
-        .is_empty());
-    assert!(db
-        .delete_topology_binding(
+    assert!(
+        db.binding_delete_blockers(binding.id)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        db.delete_topology_binding(
             binding.id,
             &binding.stable_id,
             &binding.owner_scope_key,
             binding.resource_version
         )
         .await
-        .unwrap());
+        .unwrap()
+    );
 }
 
 #[tokio::test]
@@ -698,10 +710,11 @@ async fn registry_and_org_deletion_blocked_while_direct_upload_active_then_succe
         .await
         .unwrap();
     assert_eq!(expired.len(), 1);
-    assert!(db
-        .reap_expired_direct_upload_session(&expired[0], 100, 200)
-        .await
-        .unwrap());
+    assert!(
+        db.reap_expired_direct_upload_session(&expired[0], 100, 200)
+            .await
+            .unwrap()
+    );
 
     // Delete the empty OCI repository via planned admin mutation -> verifies
     // direct_oci_allocations(repository_id) ON DELETE RESTRICT is unblocked too!
@@ -736,20 +749,22 @@ async fn registry_and_org_deletion_blocked_while_direct_upload_active_then_succe
 
     // Remove the write authority and placement from the registry so we can
     // commit registry deletion cleanly without needing a mock inventory scan.
-    assert!(db
-        .remove_surface_write_authority(
+    assert!(
+        db.remove_surface_write_authority(
             authority.id,
             &authority.incarnation_id,
             authority.resource_version,
             authority.observed_generation.unwrap(),
         )
         .await
-        .unwrap());
+        .unwrap()
+    );
     let placement = db.surface_placement(placement.id).await.unwrap().unwrap();
-    assert!(db
-        .delete_registry_surface_placement(placement.id, placement.resource_version)
-        .await
-        .unwrap());
+    assert!(
+        db.delete_registry_surface_placement(placement.id, placement.resource_version)
+            .await
+            .unwrap()
+    );
 
     let registry = db.registry_by_id(registry_id).await.unwrap().unwrap();
     db.prepare_registry_deletion(&PrepareRegistryDeletion {
@@ -786,4 +801,241 @@ async fn registry_and_org_deletion_blocked_while_direct_upload_active_then_succe
     // Finally, hard-purging the org succeeds cleanly as well.
     assert!(db.hard_purge_org(org_id, now + 10).await.unwrap());
     assert!(db.org_by_id(org_id).await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn post_permit_commit_and_abort_succeed_after_binding_and_placement_bump_and_expiry() {
+    let db = Database::open_in_memory().await.unwrap();
+    let admitted = original(&db).await;
+    let intent = complete(&admitted);
+    let retained = db
+        .retain_direct_complete("deployment", &admitted.admission.session_id, &intent, 11)
+        .await
+        .unwrap();
+    let stage_proof = stage(&retained, &intent);
+    db.retain_direct_verified_stage(
+        "deployment",
+        &retained,
+        &stage_proof,
+        DirectDependencyPhase::Content,
+        12,
+    )
+    .await
+    .unwrap();
+    let staged = db
+        .direct_upload_session("deployment", &admitted.admission.session_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let placement = &staged.admission.placements[0];
+    let complete_intent = staged.complete_intent.as_ref().unwrap();
+    let completion = DirectCompletionEvidence {
+        session_id: staged.admission.session_id.clone(),
+        logical_fingerprint: staged.admission.logical_fingerprint.clone(),
+        operation_id: complete_intent.operation_id.clone(),
+        part_count: 1,
+        sha256: stage_proof.sha256.clone(),
+        byte_size: stage_proof.byte_size,
+        projection: None,
+        placements: vec![DirectPlacementEvidence {
+            placement_id: WireInteger::new(1),
+            placement_resource_version: WireInteger::new(1),
+            write_spec_version: WireInteger::new(1),
+            binding_id: WireInteger::new(1),
+            binding_resource_version: WireInteger::new(1),
+            binding_write_revision: WireInteger::new(1),
+            manifest: complete_intent.manifests[0].clone(),
+            promotion_operation_id: direct_destination_promotion_operation_id(
+                &complete_intent.session,
+                WireInteger::new(1),
+                &complete_intent.operation_id,
+            )
+            .unwrap(),
+            staging_incarnation: stage_proof.placements[0].staging_incarnation.clone(),
+            final_incarnation: DirectObjectIncarnation::ProviderVersion {
+                version: "final-version".into(),
+            },
+            final_etag: "\"final-etag\"".into(),
+        }],
+    };
+    let guard = DirectFinalGuardRecord {
+        version: 1,
+        reservation: DirectDestinationBaselineBinding {
+            deployment_id: "deployment".into(),
+            session: complete_intent.session.clone(),
+            admission_expires_at: staged.admission.expires_at,
+            complete_operation_id: complete_intent.operation_id.clone(),
+            complete_intent_digest: complete_intent.fingerprint().unwrap(),
+            placement: placement.public_ref("deployment").unwrap(),
+            protected_profile_digest: placement.protected_profile_digest.clone(),
+            final_key_digest: direct_destination_key_digest(&placement.final_key).unwrap(),
+            scope: DirectDestinationReservationScope::Managed {
+                bucket_namespace: "bucket".into(),
+            },
+            reservation_operation_id: completion.placements[0].promotion_operation_id.clone(),
+            reservation_nonce: "6".repeat(64),
+            reservation_revision: WireInteger::new(1),
+        },
+        selected: DirectSelectedCompleteCommitment {
+            version: 1,
+            session: complete_intent.session.clone(),
+            operation_id: complete_intent.operation_id.clone(),
+            expected_resource_version: complete_intent.expected_resource_version,
+            complete_intent_digest: complete_intent.fingerprint().unwrap(),
+            manifest: complete_intent.manifests[0].clone(),
+            protected_profile_digest: placement.protected_profile_digest.clone(),
+        },
+        sha256: completion.sha256.clone(),
+        byte_size: completion.byte_size,
+        source_incarnation: completion.placements[0].staging_incarnation.clone(),
+        final_incarnation: completion.placements[0].final_incarnation.clone(),
+        final_etag: completion.placements[0].final_etag.clone(),
+    };
+    let baseline = DirectDestinationBaselineEvidence {
+        binding: guard.reservation.clone(),
+        observation_operation_id: "a".repeat(64),
+        issued_at: WireInteger::new(12),
+        expires_at: WireInteger::new(30),
+        state: DirectDestinationBaselineState::Missing {},
+    };
+    let activate = Database::activate_cache_write_ticket_statements(
+        "cache-single-pre",
+        1,
+        None,
+        0,
+        0,
+        None,
+        Some(&admitted.admission.intent.expected_sha256),
+        13,
+    )
+    .unwrap();
+    db.retain_direct_baselines("deployment", &staged, &[baseline], Vec::new(), activate, 13)
+        .await
+        .unwrap();
+    let baselined = db
+        .direct_upload_session("deployment", &admitted.admission.session_id)
+        .await
+        .unwrap()
+        .unwrap();
+
+    // Bump both placement and binding resource versions AND advance clock past
+    // `expires_at` after promotion permission was already latched.
+    db.backend
+        .execute(
+            "UPDATE surface_placements SET resource_version = resource_version + 1",
+            &[],
+        )
+        .await
+        .unwrap();
+    db.backend
+        .execute(
+            "UPDATE bindings SET resource_version = resource_version + 1",
+            &[],
+        )
+        .await
+        .unwrap();
+    let past_expiry = i64::try_from(admitted.admission.expires_at.get()).unwrap() + 500;
+    let ticket = db
+        .cache_write_ticket("cache-single-pre")
+        .await
+        .unwrap()
+        .unwrap();
+    let target = Database::complete_direct_cache_write_ticket_statements(
+        &baselined,
+        &completion,
+        "deployment",
+        ticket.resource_version,
+        past_expiry,
+    )
+    .unwrap();
+
+    // UP-3: post-permit commit MUST succeed instead of stranding promoted bytes.
+    db.commit_direct_upload(
+        "deployment",
+        &baselined,
+        &completion,
+        &[guard],
+        target,
+        past_expiry,
+    )
+    .await
+    .unwrap();
+    let committed = db
+        .direct_upload_session("deployment", &admitted.admission.session_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(committed.state, DirectSessionState::Committed);
+
+    // Also verify abort retention + settlement succeed after binding/placement bump and expiry.
+    let db_abort = Database::open_in_memory().await.unwrap();
+    let abort_admitted = original(&db_abort).await;
+    db_abort
+        .backend
+        .execute(
+            "UPDATE surface_placements SET resource_version = resource_version + 1",
+            &[],
+        )
+        .await
+        .unwrap();
+    db_abort
+        .backend
+        .execute(
+            "UPDATE bindings SET resource_version = resource_version + 1",
+            &[],
+        )
+        .await
+        .unwrap();
+    let abort_past_expiry = i64::try_from(abort_admitted.admission.expires_at.get()).unwrap() + 500;
+    let abort_req = DirectAbortRequest {
+        session: DirectSessionRef {
+            session_id: abort_admitted.admission.session_id.clone(),
+            logical_fingerprint: abort_admitted.admission.logical_fingerprint.clone(),
+        },
+        operation_id: "b".repeat(64),
+        expected_resource_version: abort_admitted.resource_version,
+    };
+    db_abort
+        .retain_direct_abort("deployment", &abort_req, abort_past_expiry)
+        .await
+        .unwrap();
+    let aborting = db_abort
+        .direct_upload_session("deployment", &abort_admitted.admission.session_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let evidence = DirectAbortEvidence {
+        session: abort_req.session.clone(),
+        operation_id: abort_req.operation_id.clone(),
+        outcome: DirectAbortOutcome::Aborted,
+        receipt_digest: Some("c".repeat(64)),
+    };
+    let abort_ticket = db_abort
+        .cache_write_ticket("cache-single-pre")
+        .await
+        .unwrap()
+        .unwrap();
+    let abort_target = Database::abort_cache_write_ticket_statements(
+        "cache-single-pre",
+        abort_ticket.resource_version,
+        "aborted",
+        abort_past_expiry,
+    )
+    .unwrap();
+    db_abort
+        .report_direct_abort_checked(
+            "deployment",
+            &aborting,
+            &evidence,
+            abort_target,
+            abort_past_expiry,
+        )
+        .await
+        .unwrap();
+    let aborted = db_abort
+        .direct_upload_session("deployment", &abort_admitted.admission.session_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(aborted.state, DirectSessionState::Aborted);
 }

@@ -35,135 +35,155 @@ impl NativeDirectUpload {
             .await?
             .context("Native completion original absent")?;
         let state: NativeUploadState = serde_json::from_str(&record.state_json)?;
-        let (mut record, mut state) = self.load(claims, &state.session).await?;
+        let (mut record, mut state) = self.load_for_settlement(claims, &state.session).await?;
         if state.state == DirectSessionState::Committed {
             return self.cleanup(&mut record, &mut state).await;
+        }
+        if state.state == DirectSessionState::BlockedUnknown {
+            if !self.settle_unknown(&mut record, &mut state).await? {
+                return Ok(());
+            }
+        }
+        if !promotion_latched(&state) {
+            self.targets
+                .authorize(
+                    claims,
+                    &state.original,
+                    aos_hub_model::clock::now_unix_secs(),
+                )
+                .await?;
         }
         ensure!(
             state.complete.is_some() && state.pending.is_none() && !terminal(state.state),
             "Native completion cannot resume an uncertain write"
         );
-        for index in 0..state.destinations.len() {
-            let pin = state.original.placements[index].clone();
-            let provider = self.provider(&pin, "write").await?;
-            let path = state.destinations[index].staging_path.clone();
-            let parts = state.manifest(index)?;
-            if state.destinations[index].staging_object.is_none() {
-                self.before_write(
-                    claims,
-                    &mut record,
-                    &mut state,
-                    format!("complete-stage-{index}"),
-                )
-                .await?;
-                let result = if state.original.intent.byte_size.get() == 0 {
-                    provider
-                        .empty(&path, None, aos_hub_model::clock::now_unix_secs())
-                        .await
-                } else {
-                    let upload = state.destinations[index]
-                        .staging_upload
-                        .as_deref()
-                        .context("Native staging upload absent")?;
-                    provider
-                        .complete(
+        if !promotion_latched(&state) {
+            for index in 0..state.destinations.len() {
+                let pin = state.original.placements[index].clone();
+                let provider = self.provider(&pin, "write").await?;
+                let path = state.destinations[index].staging_path.clone();
+                let parts = state.manifest(index)?;
+                if state.destinations[index].staging_object.is_none() {
+                    self.before_write(
+                        claims,
+                        &mut record,
+                        &mut state,
+                        format!("complete-stage-{index}"),
+                    )
+                    .await?;
+                    let result = if state.original.intent.byte_size.get() == 0 {
+                        provider
+                            .empty(&path, None, aos_hub_model::clock::now_unix_secs())
+                            .await
+                    } else {
+                        let upload = state.destinations[index]
+                            .staging_upload
+                            .as_deref()
+                            .context("Native staging upload absent")?;
+                        provider
+                            .complete(
+                                &path,
+                                upload,
+                                &state.original.intent,
+                                &state.destinations[index].placement,
+                                &parts,
+                                aos_hub_model::clock::now_unix_secs(),
+                            )
+                            .await
+                    };
+                    match result {
+                        Ok(object) => {
+                            state.destinations[index].staging_object = Some(object);
+                            state.pending = None;
+                        }
+                        Err(error) => {
+                            self.unknown(&mut record, &mut state).await?;
+                            return Err(error);
+                        }
+                    }
+                    self.save(&mut record, &state, Vec::new()).await?;
+                }
+                if !state.destinations[index].verified {
+                    let provider = self.provider(&pin, "read").await?;
+                    let object = state.destinations[index]
+                        .staging_object
+                        .as_ref()
+                        .context("Native closed stage absent")?;
+                    let narinfo = matches!(&state.original.intent.target, DirectUploadTarget::CacheObject { path, .. } if path.ends_with(".narinfo"));
+                    let result = provider
+                        .verify(
                             &path,
-                            upload,
+                            object,
                             &state.original.intent,
-                            &state.destinations[index].placement,
-                            &parts,
+                            narinfo,
                             aos_hub_model::clock::now_unix_secs(),
                         )
-                        .await
-                };
-                match result {
-                    Ok(object) => {
-                        state.destinations[index].staging_object = Some(object);
-                        state.pending = None;
+                        .await;
+                    let result = match result {
+                        Ok(result) => result,
+                        Err(error)
+                            if error.is::<crate::direct_upload::native_provider::NativeIntegrityMismatch>() =>
+                        {
+                            state.integrity_failed = true;
+                            self.save(&mut record, &state, Vec::new()).await?;
+                            return Err(error);
+                        }
+                        Err(error) => return Err(error),
+                    };
+                    if narinfo {
+                        let projection = HybridObjectProjection::Narinfo(
+                            HybridNarinfoProjection::from_bytes(&result.metadata)?,
+                        );
+                        ensure!(
+                            state
+                                .projection
+                                .as_ref()
+                                .is_none_or(|prior| prior == &projection),
+                            "Native metadata differs across destinations"
+                        );
+                        state.projection = Some(projection);
                     }
-                    Err(error) => {
-                        self.unknown(&mut record, &mut state).await?;
-                        return Err(error);
-                    }
+                    state.destinations[index].verified = true;
+                    state.verified_sha256 = Some(result.sha256);
+                    state.verified_size = Some(result.byte_size);
+                    self.save(&mut record, &state, Vec::new()).await?;
                 }
-                self.save(&mut record, &state, Vec::new()).await?;
             }
-            if !state.destinations[index].verified {
-                let provider = self.provider(&pin, "read").await?;
-                let object = state.destinations[index]
-                    .staging_object
-                    .as_ref()
-                    .context("Native closed stage absent")?;
-                let narinfo = matches!(&state.original.intent.target, DirectUploadTarget::CacheObject { path, .. } if path.ends_with(".narinfo"));
-                let result = provider
-                    .verify(
-                        &path,
-                        object,
-                        &state.original.intent,
-                        narinfo,
+            state.state = DirectSessionState::StagedVerified;
+            self.save(&mut record, &state, Vec::new()).await?;
+
+            if matches!(state.original.owner, NativeTargetOwner::Cache { .. }) {
+                if !state.baseline_checked {
+                    let provider = self.provider(&state.original.placements[0], "read").await?;
+                    state.baseline = provider
+                        .inspect(&state.original.path, aos_hub_model::clock::now_unix_secs())
+                        .await?;
+                    state.baseline_checked = true;
+                    self.save(&mut record, &state, Vec::new()).await?;
+                }
+                let prior =
+                    state
+                        .baseline
+                        .as_ref()
+                        .map(|baseline| aos_hub_db::db::WriteObjectIdentity {
+                            size: baseline.size,
+                            sha256: baseline.sha256.clone(),
+                            strong_etag: Some(baseline.etag.clone()),
+                        });
+                self.targets
+                    .activate_cache(
+                        claims,
+                        &state.original,
+                        prior.as_ref(),
                         aos_hub_model::clock::now_unix_secs(),
                     )
-                    .await;
-                let result = match result {
-                    Ok(result) => result,
-                    Err(error)
-                        if error
-                            .is::<crate::direct_upload::native_provider::NativeIntegrityMismatch>(
-                            ) =>
-                    {
-                        state.integrity_failed = true;
-                        self.save(&mut record, &state, Vec::new()).await?;
-                        return Err(error);
-                    }
-                    Err(error) => return Err(error),
-                };
-                if narinfo {
-                    let projection = HybridObjectProjection::Narinfo(
-                        HybridNarinfoProjection::from_bytes(&result.metadata)?,
-                    );
-                    ensure!(
-                        state
-                            .projection
-                            .as_ref()
-                            .is_none_or(|prior| prior == &projection),
-                        "Native metadata differs across destinations"
-                    );
-                    state.projection = Some(projection);
-                }
-                state.destinations[index].verified = true;
-                state.verified_sha256 = Some(result.sha256);
-                state.verified_size = Some(result.byte_size);
-                self.save(&mut record, &state, Vec::new()).await?;
-            }
-        }
-        state.state = DirectSessionState::StagedVerified;
-        self.save(&mut record, &state, Vec::new()).await?;
-
-        if matches!(state.original.owner, NativeTargetOwner::Cache { .. }) {
-            if !state.baseline_checked {
-                let provider = self.provider(&state.original.placements[0], "read").await?;
-                state.baseline = provider
-                    .inspect(&state.original.path, aos_hub_model::clock::now_unix_secs())
                     .await?;
-                state.baseline_checked = true;
-                self.save(&mut record, &state, Vec::new()).await?;
             }
-            let prior =
-                state
-                    .baseline
-                    .as_ref()
-                    .map(|baseline| aos_hub_db::db::WriteObjectIdentity {
-                        size: baseline.size,
-                        sha256: baseline.sha256.clone(),
-                        strong_etag: Some(baseline.etag.clone()),
-                    });
-            self.targets
-                .activate_cache(
-                    claims,
-                    &state.original,
-                    prior.as_ref(),
-                    aos_hub_model::clock::now_unix_secs(),
-                )
+
+            // Final pre-promotion authority and pin check: once promotion is
+            // latched in SQL, subsequent copy/commit steps settle without
+            // re-asserting mutable placement/binding/actor pins or expiry.
+            self.permit_promotion(claims, &mut record, &mut state)
                 .await?;
         }
 
@@ -172,18 +192,17 @@ impl NativeDirectUpload {
                 continue;
             }
             let provider = self
-                .provider(&state.original.placements[index], "write")
+                .provider_for_settlement(&state.original.placements[index], "write")
                 .await?;
             let final_path = state.original.path.clone();
             let parts = state.manifest(index)?;
             if state.original.intent.byte_size.get() == 0 {
                 let prior = self
-                    .provider(&state.original.placements[index], "read")
+                    .provider_for_settlement(&state.original.placements[index], "read")
                     .await?
                     .head(&final_path, aos_hub_model::clock::now_unix_secs())
                     .await?;
-                self.before_write(
-                    claims,
+                self.before_settlement_write(
                     &mut record,
                     &mut state,
                     format!("empty-final-{index}"),
@@ -209,8 +228,7 @@ impl NativeDirectUpload {
                 self.save(&mut record, &state, Vec::new()).await?;
             } else {
                 if state.destinations[index].final_upload.is_none() {
-                    self.before_write(
-                        claims,
+                    self.before_settlement_write(
                         &mut record,
                         &mut state,
                         format!("create-final-{index}"),
@@ -237,8 +255,7 @@ impl NativeDirectUpload {
                     {
                         continue;
                     }
-                    self.before_write(
-                        claims,
+                    self.before_settlement_write(
                         &mut record,
                         &mut state,
                         format!("copy-final-{index}-{}", part.part.part_number),
@@ -274,8 +291,7 @@ impl NativeDirectUpload {
                     }
                     self.save(&mut record, &state, Vec::new()).await?;
                 }
-                self.before_write(
-                    claims,
+                self.before_settlement_write(
                     &mut record,
                     &mut state,
                     format!("complete-final-{index}"),
@@ -318,7 +334,7 @@ impl NativeDirectUpload {
                 .as_ref()
                 .context("Native final object absent")?;
             let verification = self
-                .provider(pin, "read")
+                .provider_for_settlement(pin, "read")
                 .await?
                 .verify(
                     &state.original.path,
@@ -341,11 +357,9 @@ impl NativeDirectUpload {
                 provider_version: object.provider_version.clone(),
             });
         }
-        valid_claims(claims)?;
         let statements = self
             .targets
             .final_statements(
-                claims,
                 &state.original,
                 &finals,
                 state.projection.as_ref(),
@@ -367,7 +381,7 @@ impl NativeDirectUpload {
             let Some(object) = state.destinations[index].staging_object.clone() else {
                 continue;
             };
-            self.provider(&state.original.placements[index], "write")
+            self.provider_for_settlement(&state.original.placements[index], "write")
                 .await?
                 .delete(
                     &state.destinations[index].staging_path,
@@ -408,6 +422,45 @@ impl NativeDirectUpload {
         self.save(record, state, fences).await
     }
 
+    /// Latches promotion permission under current pins before any final-key write.
+    async fn permit_promotion(
+        &self,
+        claims: &Claims,
+        record: &mut NativeDirectUploadRecord,
+        state: &mut NativeUploadState,
+    ) -> Result<()> {
+        ensure!(
+            state.pending.is_none(),
+            "Native provider operation remains uncertain"
+        );
+        valid_claims(claims)?;
+        let now = aos_hub_model::clock::now_unix_secs();
+        ensure!(now < state.original.expires_at, "Native upload expired");
+        self.targets.authorize(claims, &state.original, now).await?;
+        let fences = self
+            .targets
+            .authority_statements(claims, &state.original, now)
+            .await?;
+        state.state = DirectSessionState::Promoting;
+        self.save(record, state, fences).await
+    }
+
+    /// Records a post-permit or abort provider write without re-asserting
+    /// mutable placement/binding/actor pins or session expiry.
+    async fn before_settlement_write(
+        &self,
+        record: &mut NativeDirectUploadRecord,
+        state: &mut NativeUploadState,
+        operation: String,
+    ) -> Result<()> {
+        ensure!(
+            state.pending.is_none(),
+            "Native provider operation remains uncertain"
+        );
+        state.pending = Some(format!("{}:{operation}", self.process_id));
+        self.save(record, state, Vec::new()).await
+    }
+
     async fn unknown(
         &self,
         record: &mut NativeDirectUploadRecord,
@@ -415,6 +468,110 @@ impl NativeDirectUpload {
     ) -> Result<()> {
         state.state = DirectSessionState::BlockedUnknown;
         self.save(record, state, Vec::new()).await
+    }
+
+    /// Attempts read-back settlement for a `BlockedUnknown` write by inspecting
+    /// whether the exact verified object landed (or confirming an abort).
+    ///
+    /// Returns `Ok(true)` when uncertainty was resolved and persisted so the
+    /// caller can resume settlement, or `Ok(false)` when the outcome remains
+    /// unverified (failing closed in `BlockedUnknown`).
+    pub(crate) async fn settle_unknown(
+        &self,
+        record: &mut NativeDirectUploadRecord,
+        state: &mut NativeUploadState,
+    ) -> Result<bool> {
+        if state.state != DirectSessionState::BlockedUnknown {
+            return Ok(false);
+        }
+        let Some(pending) = state.pending.as_deref() else {
+            return Ok(false);
+        };
+        let Some(operation) = parse_pending_operation(pending) else {
+            return Ok(false);
+        };
+        let now = aos_hub_model::clock::now_unix_secs();
+        match operation {
+            NativePendingOperation::CompleteStage(index) => {
+                let Some(pin) = state.original.placements.get(index).cloned() else {
+                    return Ok(false);
+                };
+                let Some(destination) = state.destinations.get(index) else {
+                    return Ok(false);
+                };
+                let staging_path = destination.staging_path.clone();
+                let provider = self.provider_for_settlement(&pin, "read").await?;
+                let Some(head) = provider.head(&staging_path, now).await? else {
+                    return Ok(false);
+                };
+                if provider
+                    .verify(&staging_path, &head, &state.original.intent, false, now)
+                    .await
+                    .is_err()
+                {
+                    return Ok(false);
+                }
+                state.destinations[index].staging_object = Some(head);
+                state.pending = None;
+                state.state = DirectSessionState::CompletingStaging;
+                self.save(record, state, Vec::new()).await?;
+                Ok(true)
+            }
+            NativePendingOperation::EmptyFinal(index)
+            | NativePendingOperation::CompleteFinal(index) => {
+                let Some(pin) = state.original.placements.get(index).cloned() else {
+                    return Ok(false);
+                };
+                if index >= state.destinations.len() {
+                    return Ok(false);
+                }
+                let final_path = state.original.path.clone();
+                let provider = self.provider_for_settlement(&pin, "read").await?;
+                let Some(head) = provider.head(&final_path, now).await? else {
+                    return Ok(false);
+                };
+                if provider
+                    .verify(&final_path, &head, &state.original.intent, false, now)
+                    .await
+                    .is_err()
+                {
+                    return Ok(false);
+                }
+                state.destinations[index].final_object = Some(head);
+                state.pending = None;
+                state.state = DirectSessionState::Promoting;
+                self.save(record, state, Vec::new()).await?;
+                Ok(true)
+            }
+            NativePendingOperation::AbortStage(index) => {
+                let Some(pin) = state.original.placements.get(index).cloned() else {
+                    return Ok(false);
+                };
+                let Some(destination) = state.destinations.get(index) else {
+                    return Ok(false);
+                };
+                if let Some(upload) = destination.staging_upload.clone() {
+                    let staging_path = destination.staging_path.clone();
+                    if self
+                        .provider_for_settlement(&pin, "write")
+                        .await?
+                        .abort(&staging_path, &upload, now)
+                        .await
+                        .is_err()
+                    {
+                        return Ok(false);
+                    }
+                    state.destinations[index].staging_upload = None;
+                }
+                state.pending = None;
+                state.state = DirectSessionState::Aborting;
+                self.save(record, state, Vec::new()).await?;
+                Ok(true)
+            }
+            NativePendingOperation::CreateStage(_)
+            | NativePendingOperation::CreateFinal(_)
+            | NativePendingOperation::CopyFinal { .. } => Ok(false),
+        }
     }
 
     pub(super) async fn abort(
@@ -427,10 +584,15 @@ impl NativeDirectUpload {
             .await
             .lock_owned()
             .await;
-        let (mut record, mut state) = self.load(claims, &item.session).await?;
+        let (mut record, mut state) = self.load_for_settlement(claims, &item.session).await?;
         if let Some(original) = &state.abort {
             ensure!(original == item, conflict());
             if state.state == DirectSessionState::Aborted {
+                return state.status(None);
+            }
+            if state.state == DirectSessionState::BlockedUnknown
+                && !self.settle_unknown(&mut record, &mut state).await?
+            {
                 return state.status(None);
             }
         } else {
@@ -450,15 +612,10 @@ impl NativeDirectUpload {
             let Some(upload) = state.destinations[index].staging_upload.clone() else {
                 continue;
             };
-            self.before_write(
-                claims,
-                &mut record,
-                &mut state,
-                format!("abort-stage-{index}"),
-            )
-            .await?;
+            self.before_settlement_write(&mut record, &mut state, format!("abort-stage-{index}"))
+                .await?;
             let result = self
-                .provider(&state.original.placements[index], "write")
+                .provider_for_settlement(&state.original.placements[index], "write")
                 .await?
                 .abort(
                     &state.destinations[index].staging_path,
@@ -476,14 +633,101 @@ impl NativeDirectUpload {
         }
         let statements = self
             .targets
-            .abort_statements(
-                claims,
-                &state.original,
-                aos_hub_model::clock::now_unix_secs(),
-            )
+            .abort_statements(&state.original, aos_hub_model::clock::now_unix_secs())
             .await?;
         state.state = DirectSessionState::Aborted;
         self.save(&mut record, &state, statements).await?;
         state.status(None)
+    }
+}
+
+/// Parsed pending provider operation recorded before dispatch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum NativePendingOperation {
+    CreateStage(usize),
+    CompleteStage(usize),
+    EmptyFinal(usize),
+    CreateFinal(usize),
+    CopyFinal { index: usize, part_number: u32 },
+    CompleteFinal(usize),
+    AbortStage(usize),
+}
+
+/// Parses `<process_id>:<operation>` into a typed pending provider operation.
+pub(crate) fn parse_pending_operation(pending: &str) -> Option<NativePendingOperation> {
+    let (_, operation) = pending.split_once(':')?;
+    if let Some(index) = operation.strip_prefix("create-stage-") {
+        return index.parse().ok().map(NativePendingOperation::CreateStage);
+    }
+    if let Some(index) = operation.strip_prefix("complete-stage-") {
+        return index
+            .parse()
+            .ok()
+            .map(NativePendingOperation::CompleteStage);
+    }
+    if let Some(index) = operation.strip_prefix("empty-final-") {
+        return index.parse().ok().map(NativePendingOperation::EmptyFinal);
+    }
+    if let Some(index) = operation.strip_prefix("create-final-") {
+        return index.parse().ok().map(NativePendingOperation::CreateFinal);
+    }
+    if let Some(rest) = operation.strip_prefix("copy-final-") {
+        let (index, part) = rest.split_once('-')?;
+        return Some(NativePendingOperation::CopyFinal {
+            index: index.parse().ok()?,
+            part_number: part.parse().ok()?,
+        });
+    }
+    if let Some(index) = operation.strip_prefix("complete-final-") {
+        return index
+            .parse()
+            .ok()
+            .map(NativePendingOperation::CompleteFinal);
+    }
+    if let Some(index) = operation.strip_prefix("abort-stage-") {
+        return index.parse().ok().map(NativePendingOperation::AbortStage);
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_pending_operation_handles_all_operation_kinds() {
+        assert_eq!(
+            parse_pending_operation("proc-1:create-stage-0"),
+            Some(NativePendingOperation::CreateStage(0))
+        );
+        assert_eq!(
+            parse_pending_operation("proc-1:complete-stage-2"),
+            Some(NativePendingOperation::CompleteStage(2))
+        );
+        assert_eq!(
+            parse_pending_operation("proc-1:empty-final-1"),
+            Some(NativePendingOperation::EmptyFinal(1))
+        );
+        assert_eq!(
+            parse_pending_operation("proc-1:create-final-0"),
+            Some(NativePendingOperation::CreateFinal(0))
+        );
+        assert_eq!(
+            parse_pending_operation("proc-1:copy-final-1-7"),
+            Some(NativePendingOperation::CopyFinal {
+                index: 1,
+                part_number: 7
+            })
+        );
+        assert_eq!(
+            parse_pending_operation("proc-1:complete-final-3"),
+            Some(NativePendingOperation::CompleteFinal(3))
+        );
+        assert_eq!(
+            parse_pending_operation("proc-1:abort-stage-0"),
+            Some(NativePendingOperation::AbortStage(0))
+        );
+        assert_eq!(parse_pending_operation("no-prefix"), None);
+        assert_eq!(parse_pending_operation("proc-1:unknown-0"), None);
     }
 }
