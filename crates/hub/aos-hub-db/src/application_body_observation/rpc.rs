@@ -89,6 +89,9 @@ pub fn reply<Resp: Serialize + 'static>(
     source.update(include_bytes!("../application_body_observation.rs"));
     source.update(include_bytes!("rpc.rs"));
     source.update(include_bytes!("../../../aos-hub-service/src/connect.rs"));
+    source.update(include_bytes!(
+        "../../../aos-hub-service/src/connect/transport.rs"
+    ));
     super::confirm_sql_constructor(prepared.kind);
     Some(BodyEvidence {
         constructor: prepared.kind,

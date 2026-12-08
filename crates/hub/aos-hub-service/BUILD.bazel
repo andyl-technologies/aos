@@ -31,6 +31,7 @@ filegroup(
     name = "observation_sources",
     srcs = [
         "src/connect.rs",
+        "src/connect/transport.rs",
         "src/direct_upload.rs",
         "src/service.rs",
         "src/service/operations/registries/configuration_mutations.rs",
