@@ -196,11 +196,7 @@ pub(super) fn canonical_bundle_root_hash(
         .ok_or_else(|| RestoreError::Manifest("bundle has no root-hash component".into()))?;
     let text = fs::read_to_string(&component.path)?;
     let root_hash = text.trim();
-    if root_hash.len() != 64
-        || !root_hash
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-    {
+    if !aos_boot_media::digest::is_canonical(root_hash) {
         return Err(RestoreError::Component(
             "root-hash is not canonical lowercase SHA-256".into(),
         ));

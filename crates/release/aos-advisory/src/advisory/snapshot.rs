@@ -85,9 +85,19 @@ pub struct SnapshotFieldChange {
 /// unsupported schema, has a non-positive max age, has an empty RustSec
 /// revision, or has an invalid `generated_on` date.
 pub fn load_snapshot(repo: &Path) -> Result<(AdvisorySnapshotFile, Vec<u8>)> {
-    let path = repo.join(SNAPSHOT_REL_PATH);
+    load_snapshot_from_path(&repo.join(SNAPSHOT_REL_PATH))
+}
+
+/// Loads and validates an advisory snapshot JSON file from an explicit `path`.
+///
+/// # Errors
+///
+/// Returns an error if the snapshot cannot be read or parsed, has an
+/// unsupported schema, has a non-positive max age, has an empty RustSec
+/// revision, or has an invalid `generated_on` date.
+pub fn load_snapshot_from_path(path: &Path) -> Result<(AdvisorySnapshotFile, Vec<u8>)> {
     let bytes =
-        fs::read(&path).with_context(|| format!("reading advisory snapshot {}", path.display()))?;
+        fs::read(path).with_context(|| format!("reading advisory snapshot {}", path.display()))?;
     let snapshot: AdvisorySnapshotFile = serde_json::from_slice(&bytes)
         .with_context(|| format!("parsing advisory snapshot {}", path.display()))?;
     if snapshot.schema != SNAPSHOT_SCHEMA {
@@ -110,8 +120,17 @@ pub fn load_snapshot(repo: &Path) -> Result<(AdvisorySnapshotFile, Vec<u8>)> {
 /// Returns an error if the file cannot be read or parsed or uses an
 /// unsupported schema identifier.
 pub fn load_exceptions(repo: &Path) -> Result<AdvisoryExceptionsFile> {
-    let path = repo.join(EXCEPTIONS_REL_PATH);
-    let bytes = fs::read(&path)
+    load_exceptions_from_path(&repo.join(EXCEPTIONS_REL_PATH))
+}
+
+/// Loads and validates an advisory exceptions JSON file from an explicit `path`.
+///
+/// # Errors
+///
+/// Returns an error if the file cannot be read or parsed or uses an
+/// unsupported schema identifier.
+pub fn load_exceptions_from_path(path: &Path) -> Result<AdvisoryExceptionsFile> {
+    let bytes = fs::read(path)
         .with_context(|| format!("reading advisory exceptions {}", path.display()))?;
     let file: AdvisoryExceptionsFile = serde_json::from_slice(&bytes)
         .with_context(|| format!("parsing advisory exceptions {}", path.display()))?;

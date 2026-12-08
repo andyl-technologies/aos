@@ -1,7 +1,7 @@
 ##! mozjpeg — JPEG encoder and decoder used by source-built Sharp/libvips.
 {
   lib,
-  mkDerivation,
+  mkCmakePackage,
   fetchurl,
   buildPackages,
   stdenv,
@@ -19,7 +19,7 @@
     hash = "sha256-pl+Hyt86YFLkTWMUyQb24okTUvgmRrim8Lj88sGJHnw=";
   };
 in
-  mkDerivation {
+  mkCmakePackage {
     platformSupport = lib.packagePlatform.presets.linuxAndDarwinPublic;
     pname = "mozjpeg";
     smokeTest = lib.qualification.commandProbe {
@@ -84,78 +84,32 @@ in
     # Keep module compatibility at this release until a broader policy is reviewed.
     version = "=${version}";
 
-    buildDeps =
-      [buildPackages.cmake buildPackages.gnumake buildPackages.nasm buildPackages.patch]
-      ++ (
-        if stdenv.hostPlatform.isDarwin
-        then [buildPackages.llvm]
-        else []
-      );
+    extraBuildDeps =
+      [buildPackages.nasm buildPackages.patch]
+      ++ lib.optional stdenv.hostPlatform.isDarwin buildPackages.llvm;
     runtimeDeps = [libpng zlib];
     propagatedDeps = [libpng zlib];
     passthru.evidenceSources = [src fdctFix ./_mozjpeg/standard-profile-tests.patch];
+
+    # Match Sharp's upstream correction for SIMD transform overflow and keep
+    # standard-profile fixture checksum assertions.
+    patches = [fdctFix ./_mozjpeg/standard-profile-tests.patch];
     # Enabling NASM makes CMake redetect Darwin binutils during configuration.
     cmakeFlags =
-      if stdenv.hostPlatform.isDarwin
-      then "-DCMAKE_INSTALL_NAME_TOOL=${buildPackages.llvm}/bin/llvm-install-name-tool"
-      else "";
-
-    phases =
-      [
-        {
-          name = "unpack";
-          script = ''
-            tar xf "$src"
-            cd mozjpeg-${revision}
-            # Match Sharp's upstream correction for SIMD transform overflow.
-            patch -p1 < ${fdctFix}
-            # These fixtures use the standard profile, as do the neighboring
-            # compatibility tests. Keep their original checksum assertions.
-            patch -p1 < ${./_mozjpeg/standard-profile-tests.patch}
-          '';
-        }
-        {
-          name = "configure";
-          script = ''
-            cmake -S . -B build $cmakeFlags \
-              -DCMAKE_INSTALL_PREFIX="$out" \
-              -DCMAKE_INSTALL_LIBDIR=lib \
-              -DCMAKE_BUILD_TYPE=Release \
-              -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
-              -DWITH_JPEG8=ON \
-              -DREQUIRE_SIMD=ON \
-              -DCMAKE_PREFIX_PATH="${libpng};${zlib}"
-          '';
-        }
-        {
-          name = "build";
-          script = ''
-            cmake --build build --parallel "$NIX_BUILD_CORES"
-          '';
-        }
-      ]
-      ++ (
-        if stdenv.isCross
-        then []
-        else [
-          {
-            name = "check";
-            script = ''
-              ctest --test-dir build --output-on-failure --parallel "$NIX_BUILD_CORES"
-            '';
-          }
-        ]
-      )
+      lib.optional stdenv.hostPlatform.isDarwin
+      "-DCMAKE_INSTALL_NAME_TOOL=${buildPackages.llvm}/bin/llvm-install-name-tool"
       ++ [
-        {
-          name = "install";
-          script = ''
-            cmake --install build
-            mkdir -p "$out/share/licenses/mozjpeg"
-            cp LICENSE.md README.ijg "$out/share/licenses/mozjpeg/"
-          '';
-        }
+        "-DCMAKE_POSITION_INDEPENDENT_CODE=ON"
+        "-DWITH_JPEG8=ON"
+        "-DREQUIRE_SIMD=ON"
+        "-DCMAKE_PREFIX_PATH=${libpng};${zlib}"
       ];
+    doCheck = true;
+    ctestFlags = ["--parallel" "\"$NIX_BUILD_CORES\""];
+    postInstall = ''
+      mkdir -p "$out/share/licenses/mozjpeg"
+      cp LICENSE.md README.ijg "$out/share/licenses/mozjpeg/"
+    '';
 
     meta = {
       description = "JPEG compression library with PNG input, SIMD, and TurboJPEG support";

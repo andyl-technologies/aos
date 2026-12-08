@@ -1,0 +1,99 @@
+load(":host_builtin_dirs.bzl", "HOST_BUILTIN_INCLUDE_DIRECTORIES")
+load(":unix_cc_toolchain_config.bzl", "cc_toolchain_config")
+load("@rules_cc//cc:defs.bzl", "cc_toolchain", "cc_toolchain_suite")
+
+package(default_visibility = ["//visibility:public"])
+
+filegroup(name = "empty")
+filegroup(
+    name = "compiler-files",
+    srcs = [
+        "compiler",
+        "host_builtin_dirs.bzl",
+        "unix_cc_toolchain_config.bzl",
+    ],
+)
+
+cc_toolchain_suite(
+    name = "toolchain",
+    toolchains = {
+        "k8": ":cc-compiler",
+        "k8|gcc": ":cc-compiler",
+    },
+)
+
+cc_toolchain(
+    name = "cc-compiler",
+    toolchain_identifier = "aos-linux-k8",
+    toolchain_config = ":config",
+    all_files = ":compiler-files",
+    ar_files = ":compiler-files",
+    as_files = ":compiler-files",
+    compiler_files = ":compiler-files",
+    dwp_files = ":empty",
+    linker_files = ":compiler-files",
+    objcopy_files = ":compiler-files",
+    strip_files = ":compiler-files",
+    supports_header_parsing = 1,
+    supports_param_files = 1,
+)
+
+toolchain(
+    name = "registered-toolchain",
+    exec_compatible_with = [
+        "@platforms//cpu:x86_64",
+        "@platforms//os:linux",
+    ],
+    target_compatible_with = [
+        "@platforms//cpu:x86_64",
+        "@platforms//os:linux",
+    ],
+    toolchain = ":cc-compiler",
+    toolchain_type = "@bazel_tools//tools/cpp:toolchain_type",
+)
+
+cc_toolchain_config(
+    name = "config",
+    cpu = "k8",
+    compiler = "gcc",
+    toolchain_identifier = "aos-linux-k8",
+    host_system_name = "x86_64-unknown-linux-gnu",
+    target_system_name = "x86_64-unknown-linux-gnu",
+    target_libc = "glibc",
+    abi_version = "local",
+    abi_libc_version = "local",
+    builtin_sysroot = "",
+    cxx_builtin_include_directories = HOST_BUILTIN_INCLUDE_DIRECTORIES,
+    tool_paths = {
+        "ar": "@buildPackagesCc@/bin/ar",
+        "c++filt": "@buildBinutils@/bin/c++filt",
+        "cpp": "@buildPackagesCc@/bin/cc",
+        "dwp": "@buildLlvm@/bin/llvm-dwp",
+        "gcc": "compiler",
+        "gcov": "@buildGcc@/bin/gcov",
+        "ld": "compiler",
+        "llvm-cov": "@buildLlvm@/bin/llvm-cov",
+        "llvm-profdata": "@buildLlvm@/bin/llvm-profdata",
+        "nm": "@buildPackagesCc@/bin/nm",
+        "objcopy": "@buildPackagesCc@/bin/objcopy",
+        "objdump": "@buildPackagesCc@/bin/objdump",
+        "strip": "@buildPackagesCc@/bin/strip",
+    },
+    compile_flags = ["-fno-omit-frame-pointer"],
+    dbg_compile_flags = ["-g"],
+    opt_compile_flags = ["-O2", "-DNDEBUG"],
+    conly_flags = [],
+    cxx_flags = [],
+    link_flags = [],
+    archive_flags = [],
+    link_libs = [],
+    opt_link_flags = [],
+    unfiltered_compile_flags = [],
+    coverage_compile_flags = ["--coverage"],
+    coverage_link_flags = ["--coverage"],
+    # AOS's native GNU ld does not implement the LLVM/lld --start-lib
+    # extension. Advertising it makes Bazel pass the option while linking
+    # execution-platform helpers such as singlejar.
+    supports_start_end_lib = False,
+    extra_flags_per_feature = {},
+)

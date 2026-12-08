@@ -113,7 +113,7 @@ pub async fn prepare_image(
 
     let cancellation = AbilityCancellationGuard::install()?;
     let epoch = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?;
-    let created_at = aos_package_manager::install::chrono_iso8601(epoch.as_secs().try_into()?);
+    let created_at = aos_core::time::format_iso8601_utc_signed(epoch.as_secs().try_into()?);
     let candidate = super::image_stage::stage_candidate(
         config,
         &registries,

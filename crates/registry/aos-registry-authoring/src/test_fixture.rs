@@ -142,7 +142,6 @@ impl RegistryFixture {
         &self.signing.private_key
     }
 
-    #[allow(dead_code)]
     pub fn write_registry_toml(&self, cache_url: &str) -> Result<()> {
         self.write_registry_toml_with_caches(&[(cache_url, 50)])
     }
@@ -396,7 +395,6 @@ key = "{}"
         }
     }
 
-    #[allow(dead_code)]
     pub fn signed_registry_config(&self, url: String, channel: &str) -> RegistryConfig {
         RegistryConfig {
             name: self.name.clone(),

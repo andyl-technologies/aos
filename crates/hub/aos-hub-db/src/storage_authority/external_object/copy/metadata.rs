@@ -95,6 +95,7 @@ impl CopyMetadataRequest {
     ///
     /// # Errors
     /// Refuses a missing source Read scope, changed pins or expired permission.
+    #[allow(clippy::too_many_arguments)]
     pub fn new_cross_binding(
         topology: CopyTopologyOriginal,
         source: CopyPlacementPin,

@@ -300,9 +300,11 @@ use crate::backend::SqlxBackend;
 /// Each argument is converted via [`ToValue`], so `i64`, `Option<i64>`,
 /// `&str`, `String`, `bool`, `u32`, … all bind directly.
 macro_rules! vals {
-    ($($v:expr),* $(,)?) => {
-        vec![$( crate::value::ToValue::to_value(&$v) ),*]
-    };
+    ($($v:expr),* $(,)?) => {{
+        #[allow(clippy::useless_vec)]
+        let values = vec![$( crate::value::ToValue::to_value(&$v) ),*];
+        values
+    }};
 }
 
 // Durable Object SQLite crosses the Wasm/JavaScript boundary once per SQL
@@ -481,6 +483,7 @@ pub use assessment::*;
 mod oci_namespaces;
 pub use oci_namespaces::*;
 mod oci_release_projection;
+mod pagination;
 mod placement_policy;
 mod publication_manifest_batch;
 mod registry_delete;
@@ -1004,11 +1007,10 @@ fn validate_placement_spec(
     if (kind == "shard") != hash_range.is_some() {
         bail!("only shard placements require a hash range");
     }
-    if let Some(range) = hash_range {
-        if range.start < 0 || range.start >= range.end || range.end > 65_536 {
+    if let Some(range) = hash_range
+        && (range.start < 0 || range.start >= range.end || range.end > 65_536) {
             bail!("shard hash range must be non-empty and half-open within 0..65536");
         }
-    }
     if kind == "archive" && desired_read_enabled {
         bail!("an archive placement cannot be read-enabled");
     }

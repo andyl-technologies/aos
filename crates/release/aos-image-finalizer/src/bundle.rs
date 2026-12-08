@@ -57,6 +57,36 @@ struct RecoveryBundleManifest<'a> {
     components: Vec<ArtifactFact>,
 }
 
+/// Inputs required to write canonical image metadata and seal the signed recovery bundle.
+pub struct SealImageRequest<'a> {
+    /// Captured assembly root directory holding verified public inputs.
+    pub assembly_root: &'a Path,
+    /// Unsigned image assembly contract being finalized.
+    pub assembly: &'a UnsignedImageAssemblyV1,
+    /// Prepared root filesystem, verity tree, and initrd artifacts.
+    pub prepared: &'a PreparedFilesystemsV1,
+    /// Signed EFI artifacts (normal/recovery UKIs, bootloader, measurements).
+    pub efi: &'a SignedEfiArtifactsV1,
+    /// Assembled logical disk image and partition layout.
+    pub disk: &'a LogicalDiskV1,
+    /// Derived download formats (raw.zst, qcow2, vmdk, vhd).
+    pub formats: &'a DiskFormatsV1,
+    /// Scratch/output working directory for bundle staging.
+    pub work: &'a Path,
+    /// Secure Boot db certificate matching the detached-signing key.
+    pub secure_boot_certificate: &'a Path,
+    /// Pinned GNU tar executable.
+    pub tar: &'a PinnedTool,
+    /// Pinned zstd compressor executable.
+    pub zstd: &'a PinnedTool,
+    /// Pinned OpenSSL executable used for independent signature verification.
+    pub openssl: &'a PinnedTool,
+    /// External signing provider for the recovery-bundle manifest.
+    pub signer: &'a dyn ImageSigner,
+    /// Policy authorizer gating signing requests.
+    pub authorizer: &'a dyn ImageRequestAuthorizer,
+}
+
 /// Writes canonical image metadata and seals a complete recovery archive.
 ///
 /// # Errors
@@ -64,22 +94,24 @@ struct RecoveryBundleManifest<'a> {
 /// Returns an error for file identity drift, unsafe bundle paths, unauthorized
 /// signing, invalid db-key signature, archive failure, or a download-budget
 /// violation.
-#[allow(clippy::too_many_arguments)]
 pub async fn seal_image_artifacts(
-    assembly_root: &Path,
-    assembly: &UnsignedImageAssemblyV1,
-    prepared: &PreparedFilesystemsV1,
-    efi: &SignedEfiArtifactsV1,
-    disk: &LogicalDiskV1,
-    formats: &DiskFormatsV1,
-    work: &Path,
-    secure_boot_certificate: &Path,
-    tar: &PinnedTool,
-    zstd: &PinnedTool,
-    openssl: &PinnedTool,
-    signer: &dyn ImageSigner,
-    authorizer: &dyn ImageRequestAuthorizer,
+    request: &SealImageRequest<'_>,
 ) -> Result<SealedImageArtifactsV1> {
+    let SealImageRequest {
+        assembly_root,
+        assembly,
+        prepared,
+        efi,
+        disk,
+        formats,
+        work,
+        secure_boot_certificate,
+        tar,
+        zstd,
+        openssl,
+        signer,
+        authorizer,
+    } = *request;
     let output = work.join("sealed-output");
     let bundle_tree = work.join("recovery-bundle-tree");
     let scratch = work.join("bundle-scratch");

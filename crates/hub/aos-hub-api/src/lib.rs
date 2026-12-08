@@ -12,12 +12,15 @@
 //! prost and Serde implementations remain compatible with
 //! `wasm32-unknown-unknown` and are reused by both deployment shells.
 
-#![allow(clippy::all)]
-
 /// Portable direct-upload models, bounds and canonical commitments.
 pub mod direct_upload;
 
-include!(concat!(env!("OUT_DIR"), "/connect_paths.rs"));
+#[allow(clippy::all)]
+mod connect_paths {
+    include!(concat!(env!("OUT_DIR"), "/connect_paths.rs"));
+}
+
+pub use connect_paths::*;
 
 /// Canonical header identifying the Connect unary protocol version.
 pub const CONNECT_PROTOCOL_VERSION_HEADER: &str = "connect-protocol-version";
@@ -58,7 +61,7 @@ where
 
 /// Normalizes an exact decimal/exponent spelling to a base-ten integer.
 fn normalize_protojson_integer(value: &str) -> Result<String, &'static str> {
-    let exponent_index = value.find(|character| matches!(character, 'e' | 'E'));
+    let exponent_index = value.find(['e', 'E']);
     let (mantissa, exponent) = match exponent_index {
         Some(index) => {
             let (mantissa, exponent_with_marker) = value.split_at(index);
@@ -100,7 +103,7 @@ fn normalize_protojson_integer(value: &str) -> Result<String, &'static str> {
         if digits.len().saturating_add(zeros) > 256 {
             return Err("ProtoJSON integer is too large");
         }
-        digits.extend(std::iter::repeat('0').take(zeros));
+        digits.extend(std::iter::repeat_n('0', zeros));
     } else {
         let remove = usize::try_from(shift.checked_neg().ok_or("integer exponent is too small")?)
             .map_err(|_| "integer exponent is too small")?;
@@ -194,6 +197,7 @@ where
 }
 
 /// Generated messages and ProtoJSON implementations for `aos.hub.v1`.
+#[allow(clippy::all, clippy::unwrap_used, clippy::expect_used)]
 pub mod hub_v1 {
     include!(concat!(env!("OUT_DIR"), "/aos.hub.v1.rs"));
     include!(concat!(env!("OUT_DIR"), "/aos.hub.v1.serde.rs"));

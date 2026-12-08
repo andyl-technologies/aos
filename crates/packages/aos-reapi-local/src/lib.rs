@@ -22,6 +22,7 @@
 pub mod executor;
 pub mod grpc;
 pub mod h2_unix;
+mod hpack;
 pub mod proto;
 pub mod service;
 pub mod store;

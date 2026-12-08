@@ -475,36 +475,28 @@ return receipts to Native before any SQL publication commit. Their wire
 schemas and idempotency rules are part of the storage protocol even though
 the client supplies the bytes on a separate route.
 
-The operation names describe intended state, not a claim that all parsers or
-provider combinations exist today. The first implementation should cover the
-actual indexer's object classes and its largest data-transfer paths, then add
-formats deliberately. Predicates are a typed, schema-specific expression such
-as selected package names or Git OIDs; there is no general SQL, JavaScript,
-Wasm upload, regular-expression program, unrestricted field path, or arbitrary
-HTTP fetch. An unsupported predicate fails rather than forcing a full-object
-return.
+The closed `StorageWorkOperation` enum in
+`crates/hub/aos-hub-db/src/storage_work.rs` defines the concrete wire
+operations across these families. Predicates are typed, schema-specific
+expressions such as selected package names or Git OIDs; there is no general
+SQL, JavaScript, Wasm upload, regular-expression program, unrestricted field
+path, or arbitrary HTTP fetch. An unsupported predicate fails closed rather
+than forcing a full-object return.
 
 ### Indexer integration
 
-Today `aos_hub_service::indexer` consumes `SurfaceFetch`, whose `fetch` and
-`fetch_bounded` methods return bytes. `ObjectReader::preload_bundles` can read
-an aggregate bundle or up to 256 shard bundles before a walk. Simply placing
-an HTTP implementation of `SurfaceFetch` between Native and R2 would send
-those bundles into GCP and retain the cross-cloud round trips this topology is
-meant to remove.
-
-Introduce a typed `SurfaceInspection` port alongside `SurfaceFetch`, with
-local adapters for Native-only and Workers-only modes and a remote adapter for
-hybrid mode. Refactor the indexer's object reader and semantic loaders to ask
-for verified objects or projections by identity in batches. In hybrid mode,
-the executor selects bundle entries and parses them beside storage; it returns
-only the requested decoded objects or narrower index fields. The Native Hub
-continues to resolve trust anchors, verify signed claims where the compact
-inputs permit it, enforce the rollback floor, choose the index snapshot, and
-commit SQL. Where a large object cannot be cryptographically checked from its
-projection, the Worker performs the byte-level hash and parser checks using
-shared code and returns authenticated observed evidence. Native does not infer
-verification from a filename or a claimed expected digest.
+`aos_hub_service::indexer` consumes `SurfaceFetch` (including
+`fetch_metadata_batch`) and typed storage-work operations. Native-only and
+Workers-only supply in-process adapters; hybrid supplies the remote
+storage-work client in `aos-hub-native/src/storage_work.rs`. Rather than
+hydrating `ObjectReader` bundles over HTTP into GCP, the Worker executor reads
+and parses requested Git objects, packs, and documentation NARs beside storage
+and returns only the bounded decoded objects or semantic projections. The
+Native Hub resolves trust anchors, verifies signed claims, enforces rollback
+floors, selects index snapshots, and commits SQL. Where a large object cannot
+be checked from a compact projection alone, the Worker verifies the bytes using
+shared format libraries and returns authenticated observed evidence; Native
+never infers verification from a filename or an unverified expected digest.
 
 Batch plans amortize cross-cloud latency. A plan may contain several explicit
 selectors within one placement and one parser family, subject to per-plan

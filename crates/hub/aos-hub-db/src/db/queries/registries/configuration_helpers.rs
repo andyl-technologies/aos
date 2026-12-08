@@ -171,11 +171,10 @@ impl Database {
             );
         }
         // Per-org registry-count quota (NULL/unset = unlimited).
-        if let Some(max_registries) = self.org_quota(org_id).await?.max_registries {
-            if self.org_registry_count(org_id).await? >= max_registries {
+        if let Some(max_registries) = self.org_quota(org_id).await?.max_registries
+            && self.org_registry_count(org_id).await? >= max_registries {
                 bail!("org registry quota of {max_registries} reached");
             }
-        }
         let incarnation = uuid::Uuid::new_v4();
         let id = portable_relational_id(incarnation);
         let stable_id = format!("registry:{}", incarnation.simple());

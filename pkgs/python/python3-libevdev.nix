@@ -1,15 +1,14 @@
 ##! Python bindings for the AOS input device library.
 {
   lib,
-  mkDerivation,
+  mkPythonPackage,
   fetchurl,
-  buildPackages,
   python3,
   libevdev,
-  stdenv,
 }: let
   version = "0.13.1";
-  sitePackages = "lib/python3.14/site-packages";
+  pythonMajorMinor = builtins.head (builtins.match "([0-9]+\\.[0-9]+).*" python3.version);
+  sitePackages = "lib/python${pythonMajorMinor}/site-packages";
   probeScript = ''
     import sys
 
@@ -32,40 +31,26 @@
         print("python3-libevdev event descriptor passed")
   '';
 in
-  mkDerivation {
+  mkPythonPackage {
     platformSupport = lib.packagePlatform.presets.linuxPublic;
     pname = "python3-libevdev";
-    smokeTest = lib.qualification.commandProbe {
+    smokeTest = lib.qualification.singleCommandProbe {
       primary = {
         input = "An in-memory input device with one enabled key.";
         operation = "Use the installed Python binding to configure and inspect the device.";
         expected = "The enabled key is present and a different key is absent.";
-        files = {};
-        artifacts = [];
-        steps = [
-          {
-            argv = ["@python@" "-c" probeScript "@out@/${sitePackages}" "valid"];
-            exit_code = 0;
-            stdout.exact = "python3-libevdev event descriptor passed\n";
-            stderr.exact = "";
-          }
-        ];
+        argv = ["@python@" "-c" probeScript "@out@/${sitePackages}" "valid"];
+        stdout = "python3-libevdev event descriptor passed\n";
+        stderr = "";
       };
       badInput = {
         input = "An invalid input-device file descriptor.";
         operation = "Construct a device through the installed Python binding.";
         expected = "The binding rejects it with InvalidFileError.";
-        files = {};
-        artifacts = [];
-        steps = [
-          {
-            argv = ["@python@" "-c" probeScript "@out@/${sitePackages}" "invalid"];
-            exit_code = 0;
-            observes_rejection = true;
-            stdout.exact = "python3-libevdev rejected invalid descriptor\n";
-            stderr.exact = "";
-          }
-        ];
+        argv = ["@python@" "-c" probeScript "@out@/${sitePackages}" "invalid"];
+        exitCode = 0;
+        stdout = "python3-libevdev rejected invalid descriptor\n";
+        stderr = "";
       };
     };
     # Keep the exact release until a broader upstream compatibility policy is verified.
@@ -74,52 +59,29 @@ in
       urls = ["https://files.pythonhosted.org/packages/86/ff/4f8ab38330965168be742b772bcd151a7a052ea17b2481c43a607875d4ed/libevdev-${version}.tar.gz"];
       hash = "13ay87cyka8hlyaid7mxwcw91fpsfdmws5qirfg7nxh12k6njcyw";
     };
-    buildDeps = [buildPackages.python3];
-    runtimeDeps = [python3 libevdev];
-    propagatedDeps = [python3 libevdev];
-    phases =
-      [
-        {
-          name = "unpack";
-          script = ''
-            tar xf "$src"
-            cd libevdev-${version}
-            # ctypes must resolve the packaged library without an ambient loader path.
-            sed -i 's|ctypes.CDLL("libevdev.so.2"|ctypes.CDLL("${libevdev}/lib/libevdev.so.2"|g' libevdev/_clib.py
-          '';
-        }
-        {
-          name = "install";
-          script = ''
-            mkdir -p "$out/${sitePackages}/libevdev-${version}.dist-info"
-            cp -R libevdev "$out/${sitePackages}/"
-            cp PKG-INFO "$out/${sitePackages}/libevdev-${version}.dist-info/METADATA"
-            mkdir -p "$out/share/licenses/python3-libevdev"
-            cp COPYING "$out/share/licenses/python3-libevdev/"
-          '';
-        }
-      ]
-      ++ (
-        if stdenv.isCross
-        then []
-        else [
-          {
-            name = "check";
-            script = ''
-              PYTHONPATH="$out/${sitePackages}" ${python3}/bin/python3 - <<'PY'
-              import libevdev
+    pythonDeps = [libevdev];
+    postUnpack = ''
+      # ctypes must resolve the packaged library without an ambient loader path.
+      sed -i 's|ctypes.CDLL("libevdev.so.2"|ctypes.CDLL("${libevdev}/lib/libevdev.so.2"|g' libevdev/_clib.py
+    '';
+    installModules = ["libevdev"];
+    licenseFiles = ["COPYING"];
+    distInfo = {
+      name = "libevdev";
+      fromPkgInfo = true;
+    };
+    installCheck = ''
+      PYTHONPATH="$site" ${python3}/bin/python3 - <<'PY'
+      import libevdev
 
-              assert libevdev.EV_KEY.KEY_A.value == 30
-              device = libevdev.Device()
-              device.name = "AOS input capability check"
-              device.enable(libevdev.EV_KEY.KEY_A)
-              assert device.has(libevdev.EV_KEY.KEY_A)
-              assert not device.has(libevdev.EV_KEY.KEY_B)
-              PY
-            '';
-          }
-        ]
-      );
+      assert libevdev.EV_KEY.KEY_A.value == 30
+      device = libevdev.Device()
+      device.name = "AOS input capability check"
+      device.enable(libevdev.EV_KEY.KEY_A)
+      assert device.has(libevdev.EV_KEY.KEY_A)
+      assert not device.has(libevdev.EV_KEY.KEY_B)
+      PY
+    '';
     meta = {
       description = "Python bindings for libevdev input devices";
       homepage = "https://gitlab.freedesktop.org/libevdev/python-libevdev";

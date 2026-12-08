@@ -1,6 +1,5 @@
 //! Bounded `systemd-repart`, `lsblk`, and `udevadm` execution helpers.
 
-use std::fs;
 use std::path::Path;
 use std::time::Instant;
 
@@ -9,8 +8,9 @@ use aos_storage_layout::normalize_marker_uuid;
 use serde_json::Value;
 
 use crate::process::{CommandDeadlineExpired, run_native};
+use crate::resolve_root_disk;
 
-use super::plan::{RenderedTarget, validate_device_path};
+use super::plan::RenderedTarget;
 use super::{Context, operation_deadline, remaining, run_success};
 
 /// Checks a timed-out write without ever dispatching that write again.
@@ -94,16 +94,7 @@ pub(super) fn all_unchanged(value: &Value) -> Result<bool> {
 }
 
 pub(super) fn root_disk(lsblk: &Path, root_device: &str, deadline: Instant) -> Result<String> {
-    validate_device_path(root_device)?;
-    let canonical = fs::canonicalize(root_device).context("resolving root storage device")?;
-    let parent = inspect_value(lsblk, &["-ndo", "PKNAME", "--"], &canonical, deadline)?;
-    ensure!(
-        !parent.contains('/'),
-        "lsblk returned an invalid parent device"
-    );
-    let disk = format!("/dev/{parent}");
-    validate_device_path(&disk)?;
-    Ok(disk)
+    resolve_root_disk(lsblk, root_device, remaining(deadline)?.min(5_000))
 }
 
 pub(super) fn inspect_value(

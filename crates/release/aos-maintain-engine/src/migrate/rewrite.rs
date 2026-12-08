@@ -273,36 +273,24 @@ pub(super) fn inspect_and_migrate(
         .clone()
         .or_else(|| repology_hint.map(str::to_string));
 
+    let render_spec = UpstreamRenderSpec {
+        unit_id: &unit_id,
+        family: &attr_name,
+        stream: &stream,
+        owner: owner_path,
+        version: &version,
+        discovery: &discovery,
+        repology: repology.as_deref(),
+        series,
+        version_scheme,
+        risk_floor,
+        explicit_risk: options.risk.is_some(),
+        templates: &extracted_fetch.templates,
+        hash: &extracted_fetch.hash,
+    };
     let upstream_binding = match helper {
-        HelperKind::MkGithubUpstream => render_github_upstream(
-            &unit_id,
-            &attr_name,
-            &stream,
-            owner_path,
-            &version,
-            &discovery,
-            repology.as_deref(),
-            series,
-            version_scheme,
-            risk_floor,
-            options.risk.is_some(),
-            &extracted_fetch.templates,
-            &extracted_fetch.hash,
-        )?,
-        HelperKind::MkUpstream => render_full_upstream(
-            &unit_id,
-            &attr_name,
-            &stream,
-            owner_path,
-            &version,
-            &discovery,
-            repology.as_deref(),
-            series,
-            version_scheme,
-            risk_floor,
-            &extracted_fetch.templates,
-            &extracted_fetch.hash,
-        )?,
+        HelperKind::MkGithubUpstream => render_github_upstream(&render_spec)?,
+        HelperKind::MkUpstream => render_full_upstream(&render_spec)?,
     };
 
     // Build byte-range edits on the original source so every unrelated comment
@@ -434,22 +422,38 @@ pub(super) fn inspect_and_migrate(
 }
 
 
-#[allow(clippy::too_many_arguments)]
-fn render_github_upstream(
-    unit_id: &str,
-    family: &str,
-    stream: &str,
-    owner: &str,
-    version: &str,
-    discovery: &DiscoverySpec,
-    repology: Option<&str>,
+struct UpstreamRenderSpec<'a> {
+    unit_id: &'a str,
+    family: &'a str,
+    stream: &'a str,
+    owner: &'a str,
+    version: &'a str,
+    discovery: &'a DiscoverySpec,
+    repology: Option<&'a str>,
     series: Option<SeriesSpec>,
-    version_scheme: &str,
+    version_scheme: &'a str,
     risk_floor: MaintainMigrateRisk,
     explicit_risk: bool,
-    templates: &[ParsedUrlTemplate],
-    hash: &str,
-) -> Result<String> {
+    templates: &'a [ParsedUrlTemplate],
+    hash: &'a str,
+}
+
+fn render_github_upstream(spec: &UpstreamRenderSpec<'_>) -> Result<String> {
+    let UpstreamRenderSpec {
+        unit_id,
+        family,
+        stream,
+        owner,
+        version,
+        discovery,
+        repology,
+        series,
+        version_scheme,
+        risk_floor,
+        explicit_risk,
+        templates,
+        hash,
+    } = *spec;
     let (repository, provider, tag_prefix) = match discovery {
         DiscoverySpec::GithubReleases {
             repository,
@@ -530,21 +534,22 @@ fn render_github_upstream(
     Ok(lines.join("\n"))
 }
 
-#[allow(clippy::too_many_arguments)]
-fn render_full_upstream(
-    unit_id: &str,
-    family: &str,
-    stream: &str,
-    owner: &str,
-    version: &str,
-    discovery: &DiscoverySpec,
-    repology: Option<&str>,
-    series: Option<SeriesSpec>,
-    version_scheme: &str,
-    risk_floor: MaintainMigrateRisk,
-    templates: &[ParsedUrlTemplate],
-    hash: &str,
-) -> Result<String> {
+fn render_full_upstream(spec: &UpstreamRenderSpec<'_>) -> Result<String> {
+    let UpstreamRenderSpec {
+        unit_id,
+        family,
+        stream,
+        owner,
+        version,
+        discovery,
+        repology,
+        series,
+        version_scheme,
+        risk_floor,
+        explicit_risk: _,
+        templates,
+        hash,
+    } = *spec;
     let upstream_id = discovery.upstream_id(version);
     let redirect_hosts = compute_redirect_hosts(templates);
     let repology_project = repology.unwrap_or(family);

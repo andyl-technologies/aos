@@ -185,7 +185,7 @@ pub(crate) async fn stage_candidate(
     verify_file(&metadata, document.byte_size, &document.sha256)?;
 
     let profile = Path::new(IMAGE_PROFILE_DIR);
-    let lock = OpenOptions::new()
+    let lock_file = OpenOptions::new()
         .read(true)
         .write(true)
         .create(true)
@@ -193,7 +193,7 @@ pub(crate) async fn stage_candidate(
         .mode(0o600)
         .custom_flags(libc::O_NOFOLLOW)
         .open(profile.join("candidate-stage.lock"))?;
-    rustix::fs::flock(&lock, rustix::fs::FlockOperation::NonBlockingLockExclusive)
+    let lock = aos_fs::FileLock::try_lock_exclusive(lock_file)
         .context("another candidate staging operation is active")?;
     let running = running_image_generation()?;
     let mut state = load_image_generation_state_pub(profile)?;
@@ -309,15 +309,15 @@ pub(crate) async fn stage_candidate(
         preflight.schema == "aos.image-candidate-stage-preflight" && preflight.generation == number,
         "staging preflight names another candidate"
     );
-    if preflight.retirement_required {
+    let _lock = if preflight.retirement_required {
         // The admitted retirement handler takes the same lock. Revalidate all
         // staging authority after it returns, before publishing a write intent.
-        rustix::fs::flock(&lock, rustix::fs::FlockOperation::Unlock)?;
+        let lock_file = lock.unlock()?;
         ensure!(
             super::image_rollout::retire_expired_image_lease(config, printer)?,
             "occupied inactive slot has no authenticated lease eligible for retirement"
         );
-        rustix::fs::flock(&lock, rustix::fs::FlockOperation::NonBlockingLockExclusive)
+        let relocked = aos_fs::FileLock::try_lock_exclusive(lock_file)
             .context("another image operation started during admitted retirement")?;
         let refreshed = load_image_generation_state_pub(profile)?;
         validate_refreshed_authority(&running, &state, &refreshed, number)?;
@@ -328,7 +328,10 @@ pub(crate) async fn stage_candidate(
             "running immutable image changed during retirement"
         );
         state = refreshed;
-    }
+        relocked
+    } else {
+        lock
+    };
     match std::fs::read(&intent_path) {
         Ok(bytes) => ensure!(
             serde_json::from_slice::<StageIntent>(&bytes)? == intent,
@@ -592,6 +595,7 @@ async fn import_toplevel(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn import_exact(
     config: &ApmConfig,
     registries: &RegistrySet,

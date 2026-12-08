@@ -117,11 +117,11 @@ pub(crate) fn spawn_workflow_task(task: impl Future<Output = ()> + 'static) {
 
 /// One exact reviewed mutation awaiting confirmation.
 #[derive(Clone, Debug, PartialEq)]
-pub(crate) struct PendingPlan {
+pub struct PendingPlan {
     /// Immutable server-issued plan.
-    pub(crate) plan: aos_hub_api::TopologyPlan,
+    pub plan: aos_hub_api::TopologyPlan,
     /// Idempotency key shared by the plan and apply request.
-    pub(crate) idempotency_key: String,
+    pub idempotency_key: String,
 }
 
 /// Invalidates a reviewed plan whenever any signal observed by `observe` changes.
@@ -191,6 +191,21 @@ pub(crate) fn reviewed_plan_resource_version(
         .ok_or_else(|| "The repair plan omitted its positive resource-version CAS.".to_string())
 }
 
+macro_rules! apply_envelopes {
+    ($($doc:literal $method:ident => $request:ident;)*) => {
+        $(
+            #[doc = $doc]
+            pub(crate) fn $method(&self) -> aos_hub_api::$request {
+                aos_hub_api::$request {
+                    plan_id: self.plan.plan_id.clone(),
+                    idempotency_key: self.idempotency_key.clone(),
+                    confirmation_hash: self.plan.confirmation_hash.clone(),
+                }
+            }
+        )*
+    };
+}
+
 impl PendingPlan {
     /// Extracts a complete pending plan from an API response.
     pub(crate) fn from_response(
@@ -209,217 +224,184 @@ impl PendingPlan {
         })
     }
 
-    /// Builds the common topology apply envelope for this exact plan.
-    pub(crate) fn topology_apply(&self) -> aos_hub_api::ApplyTopologyPlanRequest {
-        aos_hub_api::ApplyTopologyPlanRequest {
-            plan_id: self.plan.plan_id.clone(),
-            idempotency_key: self.idempotency_key.clone(),
-            confirmation_hash: self.plan.confirmation_hash.clone(),
+    apply_envelopes! {
+        "Builds the common topology apply envelope for this exact plan."
+        topology_apply => ApplyTopologyPlanRequest;
+        "Builds an organization apply envelope for this exact plan."
+        organization_apply => ApplyOrganizationMutationRequest;
+        "Builds a project apply envelope for this exact plan."
+        project_apply => ApplyProjectMutationRequest;
+        "Builds a registry apply envelope for this exact plan."
+        registry_apply => ApplyRegistryMutationRequest;
+        "Builds a binary-cache apply envelope for this exact plan."
+        cache_apply => ApplyBinaryCacheMutationRequest;
+        "Builds a cache policy/operation apply envelope for this exact plan."
+        cache_plan_apply => ApplyCachePlanRequest;
+        "Builds a container-administration apply envelope for this exact plan."
+        container_apply => ApplyContainerMutationRequest;
+        "Builds a topology-resource deletion envelope for this exact plan."
+        delete_apply => ApplyDeleteTopologyResourceRequest;
+        "Builds a storage-binding apply envelope for this exact plan."
+        binding_apply => ApplyBindingMutationRequest;
+        "Builds a storage-credential apply envelope for this exact plan."
+        storage_credential_apply => ApplyBindingCredentialRequest;
+        "Builds a consumer-scope grant apply envelope for this exact plan."
+        consumer_grant_apply => ApplyConsumerScopeGrantRequest;
+        "Builds a topology-defaults apply envelope for this exact plan."
+        topology_defaults_apply => ApplySetTopologyDefaultsRequest;
+        "Builds a domain-identity apply envelope for this exact plan."
+        domain_apply => ApplyDomainMutationRequest;
+        "Builds a domain-configuration apply envelope for this exact plan."
+        domain_configuration_apply => ApplyDomainConfigurationRequest;
+        "Builds a network-boundary identity apply envelope for this exact plan."
+        network_policy_apply => ApplyNetworkPolicyMutationRequest;
+        "Builds a network-boundary revision apply envelope for this exact plan."
+        network_policy_revision_apply => ApplyNetworkPolicyRevisionRequest;
+        "Builds a boundary lifecycle apply envelope for this exact plan."
+        network_policy_lifecycle_apply => ApplyNetworkPolicyLifecycleRequest;
+        "Builds a delivery-endpoint identity apply envelope for this exact plan."
+        endpoint_apply => ApplyEndpointMutationRequest;
+        "Builds an endpoint-generation apply envelope for this exact plan."
+        endpoint_generation_apply => ApplyEndpointGenerationRequest;
+        "Builds a storage-gateway mutation apply envelope for this exact plan."
+        gateway_apply => ApplyGatewayMutationRequest;
+        "Builds a delivery-route mutation apply envelope for this exact plan."
+        route_apply => ApplyRouteMutationRequest;
+        "Builds a canonical-route apply envelope for this exact plan."
+        route_advertisement_apply => ApplyRouteAdvertisementRequest;
+        "Builds a coordinated delivery-workflow apply envelope for this plan."
+        delivery_workflow_apply => ApplyDeliveryDestinationRequest;
+        "Builds a webhook mutation apply envelope for this exact plan."
+        webhook_apply => ApplyWebhookMutationRequest;
+    }
+}
+
+/// Signal bundle coordinating one plan/apply review flow in browser workflows.
+#[cfg(target_arch = "wasm32")]
+#[derive(Clone, Copy)]
+pub(crate) struct PlanState {
+    /// Server-issued plan awaiting confirmation.
+    pub(crate) pending: RwSignal<Option<PendingPlan>>,
+    /// Inline failure message from planning or applying.
+    pub(crate) error: RwSignal<Option<String>>,
+    /// Whether a plan or apply RPC is currently in flight.
+    pub(crate) busy: RwSignal<bool>,
+}
+
+#[cfg(target_arch = "wasm32")]
+impl PlanState {
+    /// Wraps an existing `(pending, error, busy)` signal triple.
+    pub(crate) fn from_signals(
+        pending: RwSignal<Option<PendingPlan>>,
+        error: RwSignal<Option<String>>,
+        busy: RwSignal<bool>,
+    ) -> Self {
+        Self {
+            pending,
+            error,
+            busy,
         }
     }
 
-    /// Builds an organization apply envelope for this exact plan.
-    pub(crate) fn organization_apply(&self) -> aos_hub_api::ApplyOrganizationMutationRequest {
-        aos_hub_api::ApplyOrganizationMutationRequest {
-            plan_id: self.plan.plan_id.clone(),
-            idempotency_key: self.idempotency_key.clone(),
-            confirmation_hash: self.plan.confirmation_hash.clone(),
-        }
+    /// Submits one typed planning RPC and stores the reviewed plan if the draft
+    /// epoch has not advanced while the request was in flight.
+    pub(crate) fn begin<RequestMessage>(
+        self,
+        client: crate::transport::ApiClient,
+        path: &'static str,
+        request: RequestMessage,
+        idempotency_key: String,
+        draft_epoch: Option<RwSignal<u64>>,
+    ) where
+        RequestMessage: serde::Serialize + 'static,
+    {
+        let planned_epoch = draft_epoch.map(|epoch| epoch.get_untracked());
+        self.error.set(None);
+        self.pending.set(None);
+        self.busy.set(true);
+
+        spawn_workflow_task(async move {
+            let result = client
+                .call(path, &request)
+                .await
+                .map_err(|failure| failure.to_string())
+                .and_then(|response| PendingPlan::from_response(response, idempotency_key));
+            let is_current = draft_epoch
+                .zip(planned_epoch)
+                .is_none_or(|(epoch, planned)| epoch.get_untracked() == planned);
+            if is_current {
+                match result {
+                    Ok(reviewed) => self.pending.set(Some(reviewed)),
+                    Err(detail) => self.error.set(Some(detail)),
+                }
+            }
+            self.busy.set(false);
+        });
     }
 
-    /// Builds a project apply envelope for this exact plan.
-    pub(crate) fn project_apply(&self) -> aos_hub_api::ApplyProjectMutationRequest {
-        aos_hub_api::ApplyProjectMutationRequest {
-            plan_id: self.plan.plan_id.clone(),
-            idempotency_key: self.idempotency_key.clone(),
-            confirmation_hash: self.plan.confirmation_hash.clone(),
-        }
+    /// Returns an apply callback that builds a typed request from the active
+    /// reviewed plan and invokes `on_success` on completion.
+    pub(crate) fn apply_with_outcome<ApplyRequest, ResponseMessage>(
+        self,
+        client: crate::transport::ApiClient,
+        path: &'static str,
+        build_request: impl Fn(&PendingPlan) -> ApplyRequest + Send + Sync + 'static,
+        on_success: impl Fn(ResponseMessage) + Send + Sync + 'static,
+    ) -> Callback<()>
+    where
+        ApplyRequest: serde::Serialize + 'static,
+        ResponseMessage: serde::de::DeserializeOwned + 'static,
+    {
+        let on_success = std::sync::Arc::new(on_success);
+        Callback::new(move |()| {
+            let Some(reviewed) = self.pending.get_untracked() else {
+                return;
+            };
+            let client = client.clone();
+            let request = build_request(&reviewed);
+            let on_success = std::sync::Arc::clone(&on_success);
+            self.busy.set(true);
+
+            spawn_workflow_task(async move {
+                match client.call::<_, ResponseMessage>(path, &request).await {
+                    Ok(response) => on_success(response),
+                    Err(failure) => self.error.set(Some(failure.to_string())),
+                }
+                self.busy.set(false);
+            });
+        })
     }
 
-    /// Builds a registry apply envelope for this exact plan.
-    pub(crate) fn registry_apply(&self) -> aos_hub_api::ApplyRegistryMutationRequest {
-        aos_hub_api::ApplyRegistryMutationRequest {
-            plan_id: self.plan.plan_id.clone(),
-            idempotency_key: self.idempotency_key.clone(),
-            confirmation_hash: self.plan.confirmation_hash.clone(),
-        }
+    /// Returns an apply callback that builds a typed request from the active
+    /// reviewed plan and refreshes the workflow on success.
+    pub(crate) fn apply_with<ApplyRequest, ResponseMessage>(
+        self,
+        client: crate::transport::ApiClient,
+        path: &'static str,
+        build_request: impl Fn(&PendingPlan) -> ApplyRequest + Send + Sync + 'static,
+    ) -> Callback<()>
+    where
+        ApplyRequest: serde::Serialize + 'static,
+        ResponseMessage: serde::de::DeserializeOwned + 'static,
+    {
+        self.apply_with_outcome::<ApplyRequest, ResponseMessage>(
+            client,
+            path,
+            build_request,
+            |_| crate::app::refresh(),
+        )
     }
 
-    /// Builds a binary-cache apply envelope for this exact plan.
-    pub(crate) fn cache_apply(&self) -> aos_hub_api::ApplyBinaryCacheMutationRequest {
-        aos_hub_api::ApplyBinaryCacheMutationRequest {
-            plan_id: self.plan.plan_id.clone(),
-            idempotency_key: self.idempotency_key.clone(),
-            confirmation_hash: self.plan.confirmation_hash.clone(),
-        }
-    }
-
-    /// Builds a cache policy/operation apply envelope for this exact plan.
-    pub(crate) fn cache_plan_apply(&self) -> aos_hub_api::ApplyCachePlanRequest {
-        aos_hub_api::ApplyCachePlanRequest {
-            plan_id: self.plan.plan_id.clone(),
-            idempotency_key: self.idempotency_key.clone(),
-            confirmation_hash: self.plan.confirmation_hash.clone(),
-        }
-    }
-
-    /// Builds a container-administration apply envelope for this exact plan.
-    pub(crate) fn container_apply(&self) -> aos_hub_api::ApplyContainerMutationRequest {
-        aos_hub_api::ApplyContainerMutationRequest {
-            plan_id: self.plan.plan_id.clone(),
-            idempotency_key: self.idempotency_key.clone(),
-            confirmation_hash: self.plan.confirmation_hash.clone(),
-        }
-    }
-
-    /// Builds a topology-resource deletion envelope for this exact plan.
-    pub(crate) fn delete_apply(&self) -> aos_hub_api::ApplyDeleteTopologyResourceRequest {
-        aos_hub_api::ApplyDeleteTopologyResourceRequest {
-            plan_id: self.plan.plan_id.clone(),
-            idempotency_key: self.idempotency_key.clone(),
-            confirmation_hash: self.plan.confirmation_hash.clone(),
-        }
-    }
-
-    /// Builds a storage-binding apply envelope for this exact plan.
-    pub(crate) fn binding_apply(&self) -> aos_hub_api::ApplyBindingMutationRequest {
-        aos_hub_api::ApplyBindingMutationRequest {
-            plan_id: self.plan.plan_id.clone(),
-            idempotency_key: self.idempotency_key.clone(),
-            confirmation_hash: self.plan.confirmation_hash.clone(),
-        }
-    }
-
-    /// Builds a storage-credential apply envelope for this exact plan.
-    pub(crate) fn storage_credential_apply(&self) -> aos_hub_api::ApplyBindingCredentialRequest {
-        aos_hub_api::ApplyBindingCredentialRequest {
-            plan_id: self.plan.plan_id.clone(),
-            idempotency_key: self.idempotency_key.clone(),
-            confirmation_hash: self.plan.confirmation_hash.clone(),
-        }
-    }
-
-    /// Builds a consumer-scope grant apply envelope for this exact plan.
-    pub(crate) fn consumer_grant_apply(&self) -> aos_hub_api::ApplyConsumerScopeGrantRequest {
-        aos_hub_api::ApplyConsumerScopeGrantRequest {
-            plan_id: self.plan.plan_id.clone(),
-            idempotency_key: self.idempotency_key.clone(),
-            confirmation_hash: self.plan.confirmation_hash.clone(),
-        }
-    }
-
-    /// Builds a topology-defaults apply envelope for this exact plan.
-    pub(crate) fn topology_defaults_apply(&self) -> aos_hub_api::ApplySetTopologyDefaultsRequest {
-        aos_hub_api::ApplySetTopologyDefaultsRequest {
-            plan_id: self.plan.plan_id.clone(),
-            idempotency_key: self.idempotency_key.clone(),
-            confirmation_hash: self.plan.confirmation_hash.clone(),
-        }
-    }
-
-    /// Builds a domain-identity apply envelope for this exact plan.
-    pub(crate) fn domain_apply(&self) -> aos_hub_api::ApplyDomainMutationRequest {
-        aos_hub_api::ApplyDomainMutationRequest {
-            plan_id: self.plan.plan_id.clone(),
-            idempotency_key: self.idempotency_key.clone(),
-            confirmation_hash: self.plan.confirmation_hash.clone(),
-        }
-    }
-
-    /// Builds a domain-configuration apply envelope for this exact plan.
-    pub(crate) fn domain_configuration_apply(
-        &self,
-    ) -> aos_hub_api::ApplyDomainConfigurationRequest {
-        aos_hub_api::ApplyDomainConfigurationRequest {
-            plan_id: self.plan.plan_id.clone(),
-            idempotency_key: self.idempotency_key.clone(),
-            confirmation_hash: self.plan.confirmation_hash.clone(),
-        }
-    }
-
-    /// Builds a network-boundary identity apply envelope for this exact plan.
-    pub(crate) fn network_policy_apply(&self) -> aos_hub_api::ApplyNetworkPolicyMutationRequest {
-        aos_hub_api::ApplyNetworkPolicyMutationRequest {
-            plan_id: self.plan.plan_id.clone(),
-            idempotency_key: self.idempotency_key.clone(),
-            confirmation_hash: self.plan.confirmation_hash.clone(),
-        }
-    }
-
-    /// Builds a network-boundary revision apply envelope for this exact plan.
-    pub(crate) fn network_policy_revision_apply(
-        &self,
-    ) -> aos_hub_api::ApplyNetworkPolicyRevisionRequest {
-        aos_hub_api::ApplyNetworkPolicyRevisionRequest {
-            plan_id: self.plan.plan_id.clone(),
-            idempotency_key: self.idempotency_key.clone(),
-            confirmation_hash: self.plan.confirmation_hash.clone(),
-        }
-    }
-
-    /// Builds a boundary lifecycle apply envelope for this exact plan.
-    pub(crate) fn network_policy_lifecycle_apply(
-        &self,
-    ) -> aos_hub_api::ApplyNetworkPolicyLifecycleRequest {
-        aos_hub_api::ApplyNetworkPolicyLifecycleRequest {
-            plan_id: self.plan.plan_id.clone(),
-            idempotency_key: self.idempotency_key.clone(),
-            confirmation_hash: self.plan.confirmation_hash.clone(),
-        }
-    }
-
-    /// Builds a delivery-endpoint identity apply envelope for this exact plan.
-    pub(crate) fn endpoint_apply(&self) -> aos_hub_api::ApplyEndpointMutationRequest {
-        aos_hub_api::ApplyEndpointMutationRequest {
-            plan_id: self.plan.plan_id.clone(),
-            idempotency_key: self.idempotency_key.clone(),
-            confirmation_hash: self.plan.confirmation_hash.clone(),
-        }
-    }
-
-    /// Builds an endpoint-generation apply envelope for this exact plan.
-    pub(crate) fn endpoint_generation_apply(&self) -> aos_hub_api::ApplyEndpointGenerationRequest {
-        aos_hub_api::ApplyEndpointGenerationRequest {
-            plan_id: self.plan.plan_id.clone(),
-            idempotency_key: self.idempotency_key.clone(),
-            confirmation_hash: self.plan.confirmation_hash.clone(),
-        }
-    }
-
-    /// Builds a storage-gateway mutation apply envelope for this exact plan.
-    pub(crate) fn gateway_apply(&self) -> aos_hub_api::ApplyGatewayMutationRequest {
-        aos_hub_api::ApplyGatewayMutationRequest {
-            plan_id: self.plan.plan_id.clone(),
-            idempotency_key: self.idempotency_key.clone(),
-            confirmation_hash: self.plan.confirmation_hash.clone(),
-        }
-    }
-
-    /// Builds a delivery-route mutation apply envelope for this exact plan.
-    pub(crate) fn route_apply(&self) -> aos_hub_api::ApplyRouteMutationRequest {
-        aos_hub_api::ApplyRouteMutationRequest {
-            plan_id: self.plan.plan_id.clone(),
-            idempotency_key: self.idempotency_key.clone(),
-            confirmation_hash: self.plan.confirmation_hash.clone(),
-        }
-    }
-
-    /// Builds a canonical-route apply envelope for this exact plan.
-    pub(crate) fn route_advertisement_apply(&self) -> aos_hub_api::ApplyRouteAdvertisementRequest {
-        aos_hub_api::ApplyRouteAdvertisementRequest {
-            plan_id: self.plan.plan_id.clone(),
-            idempotency_key: self.idempotency_key.clone(),
-            confirmation_hash: self.plan.confirmation_hash.clone(),
-        }
-    }
-
-    /// Builds a coordinated delivery-workflow apply envelope for this plan.
-    pub(crate) fn delivery_workflow_apply(&self) -> aos_hub_api::ApplyDeliveryDestinationRequest {
-        aos_hub_api::ApplyDeliveryDestinationRequest {
-            plan_id: self.plan.plan_id.clone(),
-            idempotency_key: self.idempotency_key.clone(),
-            confirmation_hash: self.plan.confirmation_hash.clone(),
-        }
+    /// Returns an apply callback using the common [`ApplyTopologyPlanRequest`].
+    pub(crate) fn apply_topology<ResponseMessage>(
+        self,
+        client: crate::transport::ApiClient,
+        path: &'static str,
+    ) -> Callback<()>
+    where
+        ResponseMessage: serde::de::DeserializeOwned + 'static,
+    {
+        self.apply_with::<_, ResponseMessage>(client, path, PendingPlan::topology_apply)
     }
 }
 

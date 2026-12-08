@@ -81,7 +81,7 @@ pub(super) async fn run(args: &ReleaseBootstrapArgs, printer: &Printer) -> Resul
         args.token.as_deref(),
         args.config.as_deref(),
         SignerNeed::Credentials,
-        args.direct_upload.clone(),
+        args.direct_upload.options(),
     )
     .await?;
     client.verify_identity().await?;
@@ -199,7 +199,7 @@ mod tests {
             token: None,
             config: None,
             output: temp.path().join("evidence"),
-            direct_upload: aos_hub_client::DirectUploadOptions::default(),
+            direct_upload: crate::options::ReleaseDirectUploadArgs::default(),
         };
         let publication = PublishedSurface {
             operation_id: "bootstrap-publication".into(),

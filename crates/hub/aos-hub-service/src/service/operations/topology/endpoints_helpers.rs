@@ -275,6 +275,7 @@ impl RpcService {
         if port == 0 || !matches!(req.scheme.as_str(), "http" | "https") {
             return Err(RpcError::invalid("scheme and effectivePort are required"));
         }
+        #[allow(clippy::type_complexity)]
         let (
             org_id,
             expected_resource_version,
@@ -873,6 +874,7 @@ impl RpcService {
     }
 
     /// Returns normalized endpoint columns for persistence.
+    #[allow(clippy::type_complexity)]
     pub(in crate::service) fn storage_endpoint_parts(
         spec: &pb::BindingSpec,
     ) -> (

@@ -276,10 +276,10 @@ fn container_stage_reference(
         "OCI candidate origin lacks a registry authority"
     );
     let wire_repository = namespaced_repository(namespace, &graph.repository)?;
-    Ok(RegistryReference::parse(&format!(
+    RegistryReference::parse(&format!(
         "{}/{}@{}",
         authority, wire_repository, graph.release.oci.index.digest,
-    ))?)
+    ))
 }
 
 /// Verifies the retained bytes form the exact declared closed OCI graph.

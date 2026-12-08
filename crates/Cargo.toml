@@ -85,6 +85,7 @@ members = [
     "packages/aos-image-rollout",
     "packages/aos-nix-cache",
     "packages/aos-package-attestation",
+    "packages/aos-package-docs-lsp",
     "packages/aos-package-manager",
     "packages/aos-reapi-local",
 
@@ -296,6 +297,7 @@ aos-build-client = { path = "packages/aos-build-client" }
 aos-nix-docs = { path = "cli/aos-nix-docs" }
 aos-module-docs = { path = "modules/aos-module-docs" }
 aos-package-attestation = { path = "packages/aos-package-attestation" }
+aos-package-docs-lsp = { path = "packages/aos-package-docs-lsp" }
 aos-image-rollout = { path = "packages/aos-image-rollout" }
 aos-package-manager = { path = "packages/aos-package-manager" }
 aos-platform-metadata = { path = "boot/aos-platform-metadata" }

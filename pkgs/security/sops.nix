@@ -59,7 +59,7 @@ in
       cp LICENSE "$out/share/licenses/sops/"
     '';
 
-    smokeTest = lib.qualification.commandProbe {
+    smokeTest = lib.qualification.singleCommandProbe {
       primary = {
         input = "A YAML document and a fixed age identity.";
         operation = "Encrypt the document to the identity's recipient and decrypt it again.";
@@ -93,15 +93,9 @@ in
             print("sops age roundtrip passed")
           '';
         };
-        steps = [
-          {
-            argv = ["@python@" "probe.py"];
-            exit_code = 0;
-            stdout.exact = "sops age roundtrip passed\n";
-            stderr.exact = "";
-          }
-        ];
-        artifacts = [];
+        argv = ["@python@" "probe.py"];
+        stdout = "sops age roundtrip passed\n";
+        stderr = "";
       };
       badInput = {
         input = "A YAML document without sops metadata.";
@@ -122,16 +116,10 @@ in
             raise SystemExit(7)
           '';
         };
-        steps = [
-          {
-            argv = ["@python@" "probe.py"];
-            exit_code = 7;
-            observes_rejection = true;
-            stdout.exact = "";
-            stderr.exact = "sops rejected invalid input\n";
-          }
-        ];
-        artifacts = [];
+        argv = ["@python@" "probe.py"];
+        exitCode = 7;
+        stdout = "";
+        stderr = "sops rejected invalid input\n";
       };
     };
 

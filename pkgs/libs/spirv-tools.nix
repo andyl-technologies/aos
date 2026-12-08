@@ -1,10 +1,9 @@
 ##! SPIR-V assembler, validator, optimizer and shared libraries
 {
-  mkDerivation,
+  mkCmakePackage,
   gcc-libs,
   fetchurl,
   buildPackages,
-  stdenv,
   lib,
   spirv-headers,
 }: let
@@ -26,7 +25,7 @@
     hash = "sha256-AM5iVgwlJFpZbd6IVprIJUD51/Cno7RJMYgGciXvz9w=";
   };
 in
-  mkDerivation {
+  mkCmakePackage {
     # The native tools and shared libraries use the GNU/Linux C++ runtime.
     platformSupport = lib.packagePlatform.presets.linuxPublic;
 
@@ -38,71 +37,46 @@ in
       hash = "sha256-gyf7jz6UcjRqAEyR27g6bl87NsOEbBQs+MDcj6yHEPM=";
     };
 
-    buildDeps = [buildPackages.cmake buildPackages.ninja buildPackages.python3 buildPackages.pkg-config];
+    extraBuildDeps = [buildPackages.python3 buildPackages.pkg-config];
     runtimeDeps = [spirv-headers gcc-libs];
     propagatedDeps = [spirv-headers];
     passthru.evidenceSources = [spirv-headers.src googletestSrc effceeSrc re2Src abseilSrc];
 
-    phases =
-      [
-        {
-          name = "unpack";
-          script = ''
-            tar xf "$src"
-            cd SPIRV-Tools-vulkan-sdk-${version}
-            tar xf ${spirv-headers.src} -C external
-            mv external/SPIRV-Headers-* external/spirv-headers
-            tar xf ${googletestSrc} -C external
-            mv external/googletest-* external/googletest
-            tar xf ${effceeSrc} -C external
-            mv external/effcee-* external/effcee
-            tar xf ${re2Src} -C external
-            mv external/re2-* external/re2
-            tar xf ${abseilSrc} -C external
-            mv external/abseil-cpp-* external/abseil_cpp
-          '';
-        }
-        {
-          name = "configure";
-          script = ''
-            # GCC's bootstrap search directory contains static C++ archives.
-            # Select the target's shared runtime before that fallback so its
-            # private exception and allocation symbols stay out of our ABI.
-            export NIX_LDFLAGS="$NIX_LDFLAGS -L${gcc-libs}/lib -Wl,-rpath,${gcc-libs}/lib"
-            # GCC 16 speculatively devirtualizes Timer calls as CumulativeTimer
-            # and diagnoses the unreachable derived-type access as array bounds.
-            cmake -S . -B build -G Ninja $cmakeFlags \
-              -DCMAKE_BUILD_TYPE=Release \
-              -DCMAKE_INSTALL_PREFIX="$out" \
-              -DCMAKE_CXX_FLAGS=-Wno-error=array-bounds \
-              -DCMAKE_INSTALL_LIBDIR=lib -DBUILD_SHARED_LIBS=ON -DSPIRV-Headers_SOURCE_DIR="$PWD/external/spirv-headers"
-          '';
-        }
-        {
-          name = "build";
-          script = ''
-            ninja -C build -j"$NIX_BUILD_CORES"
-          '';
-        }
-      ]
-      ++ lib.optionals (!stdenv.isCross) [
-        {
-          name = "check";
-          script = ''
-            ctest --test-dir build --output-on-failure -j"$NIX_BUILD_CORES"
-          '';
-        }
-      ]
-      ++ [
-        {
-          name = "install";
-          script = ''
-            ninja -C build install
-            mkdir -p "$out/share/licenses/spirv-tools"
-            cp -R LICENSE* "$out/share/licenses/spirv-tools/"
-          '';
-        }
-      ];
+    postUnpack = ''
+      tar xf ${spirv-headers.src} -C external
+      mv external/SPIRV-Headers-* external/spirv-headers
+      tar xf ${googletestSrc} -C external
+      mv external/googletest-* external/googletest
+      tar xf ${effceeSrc} -C external
+      mv external/effcee-* external/effcee
+      tar xf ${re2Src} -C external
+      mv external/re2-* external/re2
+      tar xf ${abseilSrc} -C external
+      mv external/abseil-cpp-* external/abseil_cpp
+    '';
+
+    preConfigure = ''
+      # GCC's bootstrap search directory contains static C++ archives.
+      # Select the target's shared runtime before that fallback so its
+      # private exception and allocation symbols stay out of our ABI.
+      export NIX_LDFLAGS="$NIX_LDFLAGS -L${gcc-libs}/lib -Wl,-rpath,${gcc-libs}/lib"
+    '';
+
+    cmakeGenerator = "Ninja";
+    # GCC 16 speculatively devirtualizes Timer calls as CumulativeTimer
+    # and diagnoses the unreachable derived-type access as array bounds.
+    cmakeFlags = [
+      "-DCMAKE_CXX_FLAGS=-Wno-error=array-bounds"
+      "-DBUILD_SHARED_LIBS=ON"
+    ];
+    cmakeConfigureFlags = ''-DSPIRV-Headers_SOURCE_DIR="$PWD/external/spirv-headers"'';
+    doCheck = true;
+    ctestFlags = ["-j\"$NIX_BUILD_CORES\""];
+
+    postInstall = ''
+      mkdir -p "$out/share/licenses/spirv-tools"
+      cp -R LICENSE* "$out/share/licenses/spirv-tools/"
+    '';
 
     meta = {
       description = "SPIR-V assembler, validator, optimizer and shared libraries";

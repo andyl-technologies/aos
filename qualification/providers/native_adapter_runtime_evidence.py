@@ -35,7 +35,7 @@ SUPPORTED_POSTCONDITIONS = {
 }
 INSPECTION_FIELDS = {
     "schema", "incompleteTailBytes", "transaction",
-    "pending", "completed", "desired", "retainedOutputs", "retiredEffects", "records",
+    "pending", "restoration", "completed", "desired", "retainedOutputs", "retiredEffects", "records",
 }
 
 
@@ -138,7 +138,8 @@ def inspect(value: Any) -> list[dict[str, Any]]:
                     transaction = None
             else:
                 raise RuntimeError("native journal has an unsupported event")
-    require(value["transaction"] == transaction and value["pending"] == pending,
+    require(value["transaction"] == transaction and value["pending"] == pending
+            and value["restoration"] is None,
             "native inspection summary differs from its records")
     completed = value["completed"]
     require((completed is None and last_completed is None)

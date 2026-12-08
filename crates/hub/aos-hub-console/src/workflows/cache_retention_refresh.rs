@@ -7,7 +7,7 @@ use crate::mutation::spawn_workflow_task as spawn_local;
 use leptos::prelude::*;
 
 use crate::components::{InlineError, ReviewedPlanCard};
-use crate::mutation::{idempotency_key, PendingPlan};
+use crate::mutation::{PendingPlan, idempotency_key};
 use crate::transport::ApiClient;
 
 /// Renders a reviewed refresh of every registry retention subscription.
@@ -103,7 +103,7 @@ fn RefreshAllEditor(client: ApiClient, cache_id: String, version: String) -> imp
                 )
                 .await
             {
-                Ok(_) => reload(),
+                Ok(_) => crate::app::refresh(),
                 Err(failure) => error.set(Some(failure.to_string())),
             }
             busy.set(false);
@@ -124,8 +124,4 @@ fn RefreshAllEditor(client: ApiClient, cache_id: String, version: String) -> imp
             })}
         </section>
     }
-}
-
-fn reload() {
-    crate::app::refresh();
 }

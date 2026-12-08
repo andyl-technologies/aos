@@ -353,6 +353,7 @@ impl MirrorAcceptanceArtifact {
     ///
     /// # Errors
     /// Returns an error for controlled evidence, stale or changed runtime pins.
+    #[allow(clippy::too_many_arguments)]
     pub fn require_production(
         &self,
         deployment: &str,

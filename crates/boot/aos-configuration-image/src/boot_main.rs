@@ -28,14 +28,14 @@ fn run() -> Result<()> {
         mkfs: PathBuf::from(env!("AOS_MKFS_EROFS")),
         fsck: PathBuf::from(env!("AOS_FSCK_EROFS")),
     };
-    boot::mount_generation(
+    boot::mount_generation(&boot::GenerationMountRequest {
         root,
-        &profile,
-        arguments[1].parse()?,
-        &binding,
-        Path::new(&arguments[2]),
-        Path::new(env!("AOS_PACKAGE_RUNTIME")),
-        Path::new(env!("AOS_MOUNT")),
-        &tools,
-    )
+        profile: &profile,
+        generation: arguments[1].parse()?,
+        binding: &binding,
+        destination: Path::new(&arguments[2]),
+        runtime: Path::new(env!("AOS_PACKAGE_RUNTIME")),
+        mount: Path::new(env!("AOS_MOUNT")),
+        tools: &tools,
+    })
 }

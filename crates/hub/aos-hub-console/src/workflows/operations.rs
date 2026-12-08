@@ -381,7 +381,7 @@ fn OperationAction(
                 .call::<_, aos_hub_api::OperationDetailResponse>(action.path(), &request)
                 .await
             {
-                Ok(_) => reload(),
+                Ok(_) => crate::app::refresh(),
                 Err(failure) => error.set(Some(failure.to_string())),
             }
             busy.set(false);
@@ -466,10 +466,6 @@ fn short_digest(digest: &str) -> &str {
 
 fn timestamp(value: i64) -> String {
     crate::components::format_timestamp(value, "Not recorded")
-}
-
-fn reload() {
-    crate::app::refresh();
 }
 
 #[cfg(test)]

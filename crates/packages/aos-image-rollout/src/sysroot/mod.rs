@@ -54,9 +54,7 @@ pub use activatability::{
     RetainedActivatabilityReport, RetainedActivationMode, RetainedTargetKind,
 };
 
-// ---------------------------------------------------------------------------
 // Kernel upgrade mode
-// ---------------------------------------------------------------------------
 
 /// How to complete an immutable system-image transition after staging.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -68,9 +66,7 @@ pub enum SystemTransitionMode {
     Reboot,
 }
 
-// ---------------------------------------------------------------------------
 // Constants
-// ---------------------------------------------------------------------------
 
 /// File name of the generation-state JSON inside the system profile dir.
 pub use aos_package_manager::sysroot_info::{
@@ -196,7 +192,7 @@ pub async fn install_system(
     }
 
     let epoch = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?;
-    let created_at = aos_package_manager::install::chrono_iso8601(epoch.as_secs().try_into()?);
+    let created_at = aos_core::time::format_iso8601_utc_signed(epoch.as_secs().try_into()?);
     let cancellation = aos_package_manager::AbilityCancellationGuard::install()?;
     let candidate = image_stage::stage_candidate(
         config,
@@ -273,7 +269,7 @@ pub async fn upgrade_system(
     // Delegate to install_system for the actual upgrade.
     install_system(
         config,
-        &[current_gen.package_name.clone()],
+        std::slice::from_ref(&current_gen.package_name),
         Some(&reg_name),
         None,
         None,
@@ -461,9 +457,7 @@ pub async fn rollback_image_generation(
     image_rollout::submit_image_selection(config, candidate, transition_mode, drain, printer)
 }
 
-// ---------------------------------------------------------------------------
 // Image download
-// ---------------------------------------------------------------------------
 
 /// Ensures an authenticated image artifact is present in the local store.
 async fn download_image(
@@ -789,13 +783,6 @@ mod tests {
         assert!(error.to_string().contains("immutable toplevel metadata"));
     }
 
-    #[test]
-    fn format_size_values() {
-        assert_eq!(format_size(500), "500 B");
-        assert_eq!(format_size(2048), "2.0 KiB");
-        assert_eq!(format_size(3_300_000), "3.1 MiB");
-        assert_eq!(format_size(2_147_483_648), "2.0 GiB");
-    }
     #[test]
     fn system_transition_mode_default() {
         let mode = SystemTransitionMode::default();

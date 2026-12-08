@@ -1,10 +1,8 @@
 ##! Imath — vector, matrix, and half-precision arithmetic for imaging.
 {
   lib,
-  mkDerivation,
+  mkCmakePackage,
   fetchurl,
-  buildPackages,
-  stdenv,
 }: let
   version = "3.2.3";
   probeSource = ''
@@ -51,7 +49,7 @@
     exit_code = 0;
   };
 in
-  mkDerivation {
+  mkCmakePackage {
     platformSupport = lib.packagePlatform.presets.linuxAndDarwinPublic;
     pname = "imath";
     smokeTest = lib.qualification.commandProbe {
@@ -97,55 +95,14 @@ in
       hash = "1y7r5pnyyvqbvr0disxy8zbnh4v9qzciahlxw04byi8zyari4371";
     };
 
-    buildDeps = [buildPackages.cmake buildPackages.gnumake];
     runtimeDeps = [];
-
-    phases =
-      [
-        {
-          name = "unpack";
-          script = ''
-            tar xf "$src"
-            cd Imath-${version}
-          '';
-        }
-        {
-          name = "configure";
-          script = ''
-            cmake -S . -B build $cmakeFlags \
-              -DCMAKE_INSTALL_PREFIX="$out" -DCMAKE_INSTALL_LIBDIR=lib \
-              -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON
-          '';
-        }
-        {
-          name = "build";
-          script = ''
-            cmake --build build --parallel "$NIX_BUILD_CORES"
-          '';
-        }
-      ]
-      ++ (
-        if stdenv.isCross
-        then []
-        else [
-          {
-            name = "check";
-            script = ''
-              ctest --test-dir build --output-on-failure --parallel "$NIX_BUILD_CORES"
-            '';
-          }
-        ]
-      )
-      ++ [
-        {
-          name = "install";
-          script = ''
-            cmake --install build
-            mkdir -p "$out/share/licenses/imath"
-            cp LICENSE.md "$out/share/licenses/imath/"
-          '';
-        }
-      ];
+    cmakeFlags = ["-DBUILD_TESTING=ON"];
+    doCheck = true;
+    ctestFlags = ["--parallel" "\"$NIX_BUILD_CORES\""];
+    postInstall = ''
+      mkdir -p "$out/share/licenses/imath"
+      cp LICENSE.md "$out/share/licenses/imath/"
+    '';
 
     meta = {
       description = "Vector, matrix, and half-precision arithmetic library";

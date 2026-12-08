@@ -425,8 +425,8 @@ impl RequestOutcome {
 
 impl Drop for RequestOutcome {
     fn drop(&mut self) {
-        if !self.completed {
-            if let Some(observer) = &self.observer {
+        if !self.completed
+            && let Some(observer) = &self.observer {
                 observer.record(
                     "request_abandoned",
                     json!({
@@ -435,7 +435,6 @@ impl Drop for RequestOutcome {
                     }),
                 );
             }
-        }
     }
 }
 

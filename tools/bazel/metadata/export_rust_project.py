@@ -112,117 +112,111 @@ def _load_build_script_cfgs(path: Path) -> list[str]:
     return cfgs
 
 
-def build_rust_project(
-    spec_paths: list[Path],
+def _normalize_crate_spec(
+    raw: dict,
     workspace: Path,
     execroot: Path,
     output_base: Path,
-    sysroot: Path,
 ) -> dict:
-    """Consolidates crate specs into a complete `rust-project.json` dictionary."""
-    workspace = workspace.resolve()
-    execroot = execroot.resolve()
-    output_base = output_base.resolve()
-    sysroot = sysroot.resolve()
+    """Expands placeholders and hydrates env files / build-script cfgs for one spec."""
+    root_module = expand_placeholder(raw["root_module"], workspace, execroot, output_base)
+    include_dirs = [
+        expand_placeholder(d, workspace, execroot, output_base)
+        for d in raw.get("source", {}).get("include_dirs", [])
+    ]
+    exclude_dirs = [
+        expand_placeholder(d, workspace, execroot, output_base)
+        for d in raw.get("source", {}).get("exclude_dirs", [])
+    ]
 
-    consolidated: dict[str, dict] = {}
-    for spec_path in spec_paths:
-        raw = json.loads(spec_path.read_text())
-        crate_id = raw["crate_id"]
-        entry = consolidated.get(crate_id)
+    env = {
+        k: expand_placeholder(v, workspace, execroot, output_base)
+        for k, v in raw.get("env", {}).items()
+    }
+    for env_file_raw in raw.get("aos_rustc_env_files", []):
+        env_file = Path(expand_placeholder(env_file_raw, workspace, execroot, output_base))
+        for key, value in _load_env_file(env_file).items():
+            env.setdefault(key, value)
 
-        root_module = expand_placeholder(raw["root_module"], workspace, execroot, output_base)
-        include_dirs = [
-            expand_placeholder(d, workspace, execroot, output_base)
-            for d in raw.get("source", {}).get("include_dirs", [])
-        ]
-        exclude_dirs = [
-            expand_placeholder(d, workspace, execroot, output_base)
-            for d in raw.get("source", {}).get("exclude_dirs", [])
-        ]
+    cfgs = list(raw.get("cfg", []))
+    if raw.get("aos_out_dir"):
+        out_dir = expand_placeholder(raw["aos_out_dir"], workspace, execroot, output_base)
+        env.setdefault("OUT_DIR", out_dir)
+        if out_dir not in include_dirs:
+            include_dirs.append(out_dir)
+    if raw.get("aos_build_script_flags"):
+        flags_file = Path(
+            expand_placeholder(raw["aos_build_script_flags"], workspace, execroot, output_base)
+        )
+        cfgs.extend(_load_build_script_cfgs(flags_file))
 
-        env = {
-            k: expand_placeholder(v, workspace, execroot, output_base)
-            for k, v in raw.get("env", {}).items()
+    build_info = raw.get("build")
+    if build_info:
+        build_info = {
+            "label": build_info["label"],
+            "build_file": expand_placeholder(
+                build_info["build_file"], workspace, execroot, output_base
+            ),
+            "target_kind": "test" if raw.get("is_test") else (
+                "bin" if raw.get("crate_type") == "bin" else "lib"
+            ),
         }
-        for env_file_raw in raw.get("aos_rustc_env_files", []):
-            env_file = Path(expand_placeholder(env_file_raw, workspace, execroot, output_base))
-            for key, value in _load_env_file(env_file).items():
-                env.setdefault(key, value)
 
-        cfgs = list(raw.get("cfg", []))
-        if raw.get("aos_out_dir"):
-            out_dir = expand_placeholder(raw["aos_out_dir"], workspace, execroot, output_base)
-            env.setdefault("OUT_DIR", out_dir)
-            if out_dir not in include_dirs:
-                include_dirs.append(out_dir)
-        if raw.get("aos_build_script_flags"):
-            flags_file = Path(
-                expand_placeholder(raw["aos_build_script_flags"], workspace, execroot, output_base)
-            )
-            cfgs.extend(_load_build_script_cfgs(flags_file))
+    proc_macro_dylib = raw.get("proc_macro_dylib_path")
+    if proc_macro_dylib:
+        proc_macro_dylib = expand_placeholder(
+            proc_macro_dylib, workspace, execroot, output_base
+        )
 
-        build_info = raw.get("build")
-        if build_info:
-            build_info = {
-                "label": build_info["label"],
-                "build_file": expand_placeholder(
-                    build_info["build_file"], workspace, execroot, output_base
-                ),
-                "target_kind": "test" if raw.get("is_test") else (
-                    "bin" if raw.get("crate_type") == "bin" else "lib"
-                ),
-            }
+    return {
+        "crate_id": raw["crate_id"],
+        "display_name": raw["display_name"],
+        "root_module": root_module,
+        "edition": raw["edition"],
+        "deps": list(raw.get("deps", [])),
+        "aliases": dict(raw.get("aliases", {})),
+        "cfg": list(dict.fromkeys(cfgs)),
+        "env": env,
+        "is_workspace_member": bool(raw.get("is_workspace_member", False)),
+        "is_proc_macro": raw.get("crate_type") == "proc-macro",
+        "is_test": bool(raw.get("is_test", False)),
+        "proc_macro_dylib_path": proc_macro_dylib,
+        "target": expand_placeholder(raw["target"], workspace, execroot, output_base)
+        if raw.get("target")
+        else None,
+        "source": {
+            "include_dirs": list(dict.fromkeys(include_dirs)),
+            "exclude_dirs": list(dict.fromkeys(exclude_dirs)),
+        },
+        "build": build_info,
+    }
 
-        proc_macro_dylib = raw.get("proc_macro_dylib_path")
-        if proc_macro_dylib:
-            proc_macro_dylib = expand_placeholder(
-                proc_macro_dylib, workspace, execroot, output_base
-            )
 
-        if entry is None:
-            consolidated[crate_id] = {
-                "crate_id": crate_id,
-                "display_name": raw["display_name"],
-                "root_module": root_module,
-                "edition": raw["edition"],
-                "deps": list(raw.get("deps", [])),
-                "aliases": dict(raw.get("aliases", {})),
-                "cfg": list(dict.fromkeys(cfgs)),
-                "env": env,
-                "is_workspace_member": bool(raw.get("is_workspace_member", False)),
-                "is_proc_macro": raw.get("crate_type") == "proc-macro",
-                "proc_macro_dylib_path": proc_macro_dylib,
-                "target": expand_placeholder(raw["target"], workspace, execroot, output_base)
-                if raw.get("target")
-                else None,
-                "source": {
-                    "include_dirs": list(dict.fromkeys(include_dirs)),
-                    "exclude_dirs": list(dict.fromkeys(exclude_dirs)),
-                },
-                "build": build_info,
-            }
-        else:
-            for dep in raw.get("deps", []):
-                if dep not in entry["deps"]:
-                    entry["deps"].append(dep)
-            entry["aliases"].update(raw.get("aliases", {}))
-            for cfg in cfgs:
-                if cfg not in entry["cfg"]:
-                    entry["cfg"].append(cfg)
-            for key, value in env.items():
-                entry["env"].setdefault(key, value)
-            for directory in include_dirs:
-                if directory not in entry["source"]["include_dirs"]:
-                    entry["source"]["include_dirs"].append(directory)
-            for directory in exclude_dirs:
-                if directory not in entry["source"]["exclude_dirs"]:
-                    entry["source"]["exclude_dirs"].append(directory)
-            if proc_macro_dylib and not entry["proc_macro_dylib_path"]:
-                entry["proc_macro_dylib_path"] = proc_macro_dylib
-            if build_info and (entry["build"] is None or raw.get("is_test")):
-                entry["build"] = build_info
+def _merge_crate_entry(entry: dict, normalized: dict) -> None:
+    """Merges a duplicate crate_id spec (e.g. unit-test target) into an existing entry."""
+    for dep in normalized["deps"]:
+        if dep not in entry["deps"]:
+            entry["deps"].append(dep)
+    entry["aliases"].update(normalized["aliases"])
+    for cfg in normalized["cfg"]:
+        if cfg not in entry["cfg"]:
+            entry["cfg"].append(cfg)
+    for key, value in normalized["env"].items():
+        entry["env"].setdefault(key, value)
+    for directory in normalized["source"]["include_dirs"]:
+        if directory not in entry["source"]["include_dirs"]:
+            entry["source"]["include_dirs"].append(directory)
+    for directory in normalized["source"]["exclude_dirs"]:
+        if directory not in entry["source"]["exclude_dirs"]:
+            entry["source"]["exclude_dirs"].append(directory)
+    if normalized["proc_macro_dylib_path"] and not entry["proc_macro_dylib_path"]:
+        entry["proc_macro_dylib_path"] = normalized["proc_macro_dylib_path"]
+    if normalized["build"] and (entry["build"] is None or normalized["is_test"]):
+        entry["build"] = normalized["build"]
 
+
+def _finalize_crates(consolidated: dict[str, dict]) -> list[dict]:
+    """Resolves crate_id dependencies into sorted rust-project.json crate indices."""
     ordered_ids = sorted(consolidated.keys())
     id_to_index = {crate_id: idx for idx, crate_id in enumerate(ordered_ids)}
 
@@ -261,12 +255,38 @@ def build_rust_project(
         if entry["build"]:
             crate_obj["build"] = entry["build"]
         crates.append(crate_obj)
+    return crates
+
+
+def build_rust_project(
+    spec_paths: list[Path],
+    workspace: Path,
+    execroot: Path,
+    output_base: Path,
+    sysroot: Path,
+) -> dict:
+    """Consolidates crate specs into a complete `rust-project.json` dictionary."""
+    workspace = workspace.resolve()
+    execroot = execroot.resolve()
+    output_base = output_base.resolve()
+    sysroot = sysroot.resolve()
+
+    consolidated: dict[str, dict] = {}
+    for spec_path in spec_paths:
+        raw = json.loads(spec_path.read_text())
+        normalized = _normalize_crate_spec(raw, workspace, execroot, output_base)
+        crate_id = normalized["crate_id"]
+        entry = consolidated.get(crate_id)
+        if entry is None:
+            consolidated[crate_id] = normalized
+        else:
+            _merge_crate_entry(entry, normalized)
 
     sysroot_src = sysroot / "developer/rust-src/library"
     return {
         "sysroot": str(sysroot),
         "sysroot_src": str(sysroot_src),
-        "crates": crates,
+        "crates": _finalize_crates(consolidated),
     }
 
 

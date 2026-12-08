@@ -1,14 +1,12 @@
 ##! libuv — Portable asynchronous I/O library
 {
   lib,
-  mkDerivation,
+  mkCmakePackage,
   fetchurl,
-  cmake,
-  ninja,
 }: let
   version = "1.52.1";
 in
-  mkDerivation {
+  mkCmakePackage {
     platformSupport = lib.packagePlatform.presets.linuxAndDarwinPublic;
     pname = "libuv";
     smokeTest = lib.qualification.cCompileProbe {
@@ -38,40 +36,15 @@ in
       hash = "sha256-ZtURuebjNMDmInnrI0+/srMRCxR5wJuVtEx6/KjP+ec=";
     };
 
-    buildDeps = [cmake ninja];
     runtimeDeps = [];
     propagatedDeps = [];
 
-    phases = [
-      {
-        name = "unpack";
-        script = ''
-          tar xf "$src"
-          cd libuv-v${version}
-        '';
-      }
-      {
-        name = "configure";
-        script = ''
-          cmake -S . -B build -G Ninja \
-            $cmakeFlags \
-            -DCMAKE_BUILD_TYPE=Release \
-            -DCMAKE_INSTALL_PREFIX="$out" \
-            -DCMAKE_INSTALL_LIBDIR=lib \
-            -DBUILD_TESTING=OFF \
-            -DLIBUV_BUILD_SHARED=ON \
-            -DLIBUV_BUILD_TESTS=OFF \
-            -DLIBUV_BUILD_BENCH=OFF
-        '';
-      }
-      {
-        name = "build";
-        script = ''ninja -C build -j"$NIX_BUILD_CORES"'';
-      }
-      {
-        name = "install";
-        script = ''ninja -C build install'';
-      }
+    cmakeGenerator = "Ninja";
+    cmakeFlags = [
+      "-DBUILD_TESTING=OFF"
+      "-DLIBUV_BUILD_SHARED=ON"
+      "-DLIBUV_BUILD_TESTS=OFF"
+      "-DLIBUV_BUILD_BENCH=OFF"
     ];
 
     checks = {

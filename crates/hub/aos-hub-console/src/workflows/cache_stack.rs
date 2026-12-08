@@ -4,12 +4,12 @@
 //! Stack entries may reference shared managed caches or external HTTP origins.
 //! Every mutation carries the exact stack version through immutable plan/apply.
 
-use crate::mutation::spawn_workflow_task as spawn_local;
+use crate::formatting::display_or;
 use leptos::ev::SubmitEvent;
 use leptos::prelude::*;
 
-use crate::components::{HashValue, HelpTooltip, InlineError, ReviewedPlanCard, StatusBadge};
-use crate::mutation::{idempotency_key, watch_draft, PendingPlan};
+use crate::components::{HashValue, HelpTooltip, InlineError, PlanReview, StatusBadge};
+use crate::mutation::{PendingPlan, PlanState, idempotency_key, watch_draft};
 use crate::transport::ApiClient;
 
 /// Renders a registry's ordered consumer-cache stack and validation result.
@@ -333,13 +333,15 @@ fn CacheStackEntry(
             registry_id.clone(),
             version.clone(),
             change,
-            pending,
-            error,
-            busy,
+            PlanState::from_signals(pending, error, busy),
             draft_epoch,
         );
     });
-    let apply = apply_callback(client, pending, error, busy, completed);
+    let apply = apply_callback(
+        client,
+        PlanState::from_signals(pending, error, busy),
+        completed,
+    );
     let move_action = on_action.clone();
 
     view! {
@@ -443,13 +445,15 @@ fn CacheStackAdd(
             registry_id.clone(),
             version.clone(),
             change,
-            pending,
-            error,
-            busy,
+            PlanState::from_signals(pending, error, busy),
             draft_epoch,
         );
     };
-    let apply = apply_callback(client, pending, error, busy, completed);
+    let apply = apply_callback(
+        client,
+        PlanState::from_signals(pending, error, busy),
+        completed,
+    );
 
     view! {
         <section class="subworkflow">
@@ -522,98 +526,47 @@ fn validate_external_url(value: &str) -> Result<String, String> {
     Ok(url.href())
 }
 
-#[allow(clippy::too_many_arguments)]
 fn begin_plan(
     client: ApiClient,
     registry_id: String,
     version: String,
     change: aos_hub_api::ConsumerCacheChange,
-    pending: RwSignal<Option<PendingPlan>>,
-    error: RwSignal<Option<String>>,
-    busy: RwSignal<bool>,
+    plan_state: PlanState,
     draft_epoch: RwSignal<u64>,
 ) {
     let key = idempotency_key("cache-stack-change");
-    let planned_epoch = draft_epoch.get_untracked();
     let request = aos_hub_api::PlanCreateConsumerCacheChangesetRequest {
         registry_id,
         change: Some(change),
         expected_resource_version: version,
         idempotency_key: key.clone(),
     };
-    error.set(None);
-    pending.set(None);
-    busy.set(true);
-    spawn_local(async move {
-        let result = client
-            .call(
-                aos_hub_api::CACHE_INTEGRATION_SERVICE_PLAN_CREATE_CONSUMER_CACHE_CHANGESET_PATH,
-                &request,
-            )
-            .await
-            .map_err(|failure| failure.to_string())
-            .and_then(|response| PendingPlan::from_response(response, key));
-        match result {
-            Ok(reviewed) if draft_epoch.get_untracked() == planned_epoch => {
-                pending.set(Some(reviewed));
-            }
-            Ok(_) => {}
-            Err(detail) => error.set(Some(detail)),
-        }
-        busy.set(false);
-    });
+    plan_state.begin(
+        client,
+        aos_hub_api::CACHE_INTEGRATION_SERVICE_PLAN_CREATE_CONSUMER_CACHE_CHANGESET_PATH,
+        request,
+        key,
+        Some(draft_epoch),
+    );
 }
 
 fn apply_callback(
     client: ApiClient,
-    pending: RwSignal<Option<PendingPlan>>,
-    error: RwSignal<Option<String>>,
-    busy: RwSignal<bool>,
+    plan_state: PlanState,
     completed: RwSignal<Option<String>>,
 ) -> Callback<()> {
-    Callback::new(move |()| {
-        let Some(reviewed) = pending.get_untracked() else {
-            return;
-        };
-        let client = client.clone();
-        busy.set(true);
-        spawn_local(async move {
-            match client
-                .call::<_, aos_hub_api::ConsumerCacheChangesetResponse>(
-                    aos_hub_api::CACHE_INTEGRATION_SERVICE_CREATE_CONSUMER_CACHE_CHANGESET_PATH,
-                    &reviewed.topology_apply(),
-                )
-                .await
-            {
-                Ok(response) => {
-                    pending.set(None);
-                    completed.set(Some(format!("Change request {} created ({}). The published sources are unchanged until merge and indexing.", response.change_id, response.state)));
-                }
-                Err(failure) => error.set(Some(failure.to_string())),
-            }
-            busy.set(false);
-        });
-    })
-}
-
-#[component]
-fn PlanReview(
-    pending: RwSignal<Option<PendingPlan>>,
-    error: RwSignal<Option<String>>,
-    busy: RwSignal<bool>,
-    on_apply: Callback<()>,
-) -> impl IntoView {
-    view! {
-        {move || error.get().map(|detail| view! { <InlineError detail=detail/> })}
-        {move || pending.get().map(|reviewed| view! {
-            <ReviewedPlanCard
-                plan=reviewed.plan
-                applying=busy.get()
-                on_apply=on_apply
-                on_cancel=Callback::new(move |()| pending.set(None))
-            />
-        })}
-    }
+    plan_state.apply_with_outcome::<_, aos_hub_api::ConsumerCacheChangesetResponse>(
+        client,
+        aos_hub_api::CACHE_INTEGRATION_SERVICE_CREATE_CONSUMER_CACHE_CHANGESET_PATH,
+        PendingPlan::topology_apply,
+        move |response| {
+            plan_state.pending.set(None);
+            completed.set(Some(format!(
+                "Change request {} created ({}). The published sources are unchanged until merge and indexing.",
+                response.change_id, response.state
+            )));
+        },
+    )
 }
 
 fn source_name(entry: &aos_hub_api::ConsumerCacheStackEntry) -> String {
@@ -625,14 +578,6 @@ fn source_name(entry: &aos_hub_api::ConsumerCacheStackEntry) -> String {
             format!("External cache · {}", external.url)
         }
         None => "Invalid cache source".to_string(),
-    }
-}
-
-fn display_or(value: &str, fallback: &str) -> String {
-    if value.is_empty() {
-        fallback.to_string()
-    } else {
-        value.to_string()
     }
 }
 

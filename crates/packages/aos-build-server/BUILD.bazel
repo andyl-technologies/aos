@@ -20,6 +20,7 @@ rust_library(
     package = PACKAGE,
     deps = [
         "//crates/artifacts/aos-nar:aos_nar",
+        "//crates/core/aos-core:aos_core",
         "//crates/core/aos-fs:aos_fs_sqlite",
         "//crates/nix/aos-nix:aos_nix",
         "//crates/packages/aos-build-api:aos_build_api",
@@ -27,10 +28,8 @@ rust_library(
         "@aos_crates//:axum",
         "@aos_crates//:base64",
         "@aos_crates//:connectrpc",
-        "@aos_crates//:futures",
         "@aos_crates//:futures-util",
         "@aos_crates//:hex",
-        "@aos_crates//:humantime",
         "@aos_crates//:humantime-serde",
         "@aos_crates//:jsonwebtoken",
         "@aos_crates//:libc",

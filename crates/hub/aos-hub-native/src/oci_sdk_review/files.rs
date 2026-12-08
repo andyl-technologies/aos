@@ -14,15 +14,15 @@ use zeroize::Zeroizing;
 
 use super::selection::ReviewedFile;
 
-pub(super) const DOCUMENT_LIMIT: u64 = 64 * 1024;
+pub(crate) const DOCUMENT_LIMIT: u64 = 64 * 1024;
 const INSTALLED_LIMIT: u64 = 512 * 1024 * 1024;
 const NAR_LIMIT: u64 = 16 * 1024 * 1024 * 1024;
 
-pub(super) fn digest(bytes: &[u8]) -> String {
+pub(crate) fn digest(bytes: &[u8]) -> String {
     hex::encode(Sha256::digest(bytes))
 }
 
-pub(super) fn private_bytes(path: &Path, limit: u64) -> Result<Zeroizing<Vec<u8>>> {
+pub(crate) fn private_bytes(path: &Path, limit: u64) -> Result<Zeroizing<Vec<u8>>> {
     crate::auth::seal::read_secret_file_zeroizing_capped(path, limit)
         .map_err(|_| anyhow::anyhow!("OCI review input custody, size or bytes changed"))
 }
@@ -41,7 +41,7 @@ pub(super) fn document<T: DeserializeOwned>(base: &Path, selected: &ReviewedFile
         .map_err(|_| anyhow::anyhow!("OCI review document is not a closed supported format"))
 }
 
-pub(super) fn hash_installed(path: &Path) -> Result<(String, u64)> {
+pub(crate) fn hash_installed(path: &Path) -> Result<(String, u64)> {
     use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
 
     let mut file = std::fs::OpenOptions::new()
@@ -178,7 +178,7 @@ pub(super) fn nar_hash(nix: &Path, store: &Path, expected: &str) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn public_key(bytes: &[u8]) -> Result<String> {
+pub(crate) fn public_key(bytes: &[u8]) -> Result<String> {
     let text =
         std::str::from_utf8(bytes).map_err(|_| anyhow::anyhow!("OCI reviewer key malformed"))?;
     let public = text.strip_suffix('\n').unwrap_or(text);
@@ -215,7 +215,7 @@ fn output_parent(path: &Path) -> Result<(std::os::fd::OwnedFd, &std::ffi::OsStr)
     )?;
     let inspect = |fd: &std::os::fd::OwnedFd, final_parent: bool| -> Result<()> {
         let metadata = rustix::fs::fstat(fd)?;
-        let mode = u32::from(metadata.st_mode);
+        let mode = metadata.st_mode;
         ensure!(
             (metadata.st_uid == 0 || metadata.st_uid == rustix::process::geteuid().as_raw())
                 && if final_parent {
@@ -243,7 +243,7 @@ fn output_parent(path: &Path) -> Result<(std::os::fd::OwnedFd, &std::ffi::OsStr)
     Ok((descriptor, name))
 }
 
-pub(super) fn write_new(path: &Path, bytes: &[u8]) -> Result<()> {
+pub(crate) fn write_new(path: &Path, bytes: &[u8]) -> Result<()> {
     let (parent, name) = output_parent(path)?;
     let temporary = format!(".oci-review-{}.tmp", uuid::Uuid::new_v4().simple());
     let descriptor = rustix::fs::openat(

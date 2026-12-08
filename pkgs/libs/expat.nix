@@ -1,14 +1,13 @@
 ##! Expat — XML parsing library
 {
   lib,
-  mkDerivation,
+  mkAutotoolsPackage,
   fetchurl,
-  gnumake,
   stdenv,
 }: let
   version = "2.8.4";
 in
-  mkDerivation {
+  mkAutotoolsPackage {
     platformSupport = lib.packagePlatform.presets.linuxAndDarwinPublic;
     pname = "expat";
     smokeTest = lib.qualification.cCompileProbe {
@@ -43,59 +42,18 @@ in
       hash = "sha256-ZWrhzI2jtOpRO7TiVPM+YkOTgITA7GI52oczdrCZhac=";
     };
 
-    buildDeps = [gnumake];
     runtimeDeps = [];
     propagatedDeps = [];
 
-    phases =
-      [
-        {
-          name = "unpack";
-          script = ''
-            tar xf $src
-            cd expat-${version}
-          '';
-        }
-      ]
-      ++ (
-        if stdenv.isCross && stdenv.hostPlatform.isDarwin
-        then [
-          {
-            name = "darwin-build-paths";
-            script = ''
-              export CFLAGS="$CFLAGS \
-                -ffile-prefix-map=$PWD=. \
-                -fdebug-prefix-map=$PWD=."
-            '';
-          }
-        ]
-        else []
-      )
-      ++ [
-        {
-          name = "configure";
-          script = ''
-            ./configure \
-              $configureFlags \
-              --prefix=$out \
-              --disable-static \
-              --enable-shared \
-              --without-docbook
-          '';
-        }
-        {
-          name = "build";
-          script = ''
-            make -j$NIX_BUILD_CORES
-          '';
-        }
-        {
-          name = "install";
-          script = ''
-            make install
-          '';
-        }
-      ];
+    preConfigure = lib.optionalString (stdenv.isCross && stdenv.hostPlatform.isDarwin) ''
+      export CFLAGS="$CFLAGS \
+        -ffile-prefix-map=$PWD=. \
+        -fdebug-prefix-map=$PWD=."
+    '';
+    configureFlags = [
+      "--enable-shared"
+      "--without-docbook"
+    ];
 
     checks = {
       testing,

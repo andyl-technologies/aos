@@ -1,13 +1,12 @@
 ##! pv — Pipeline progress monitor
 {
   lib,
-  mkDerivation,
+  mkAutotoolsPackage,
   fetchurl,
-  gnumake,
 }: let
   version = "1.11.0";
 in
-  mkDerivation {
+  mkAutotoolsPackage {
     platformSupport = lib.packagePlatform.presets.linuxAndDarwinPublic;
     pname = "pv";
     smokeTest = lib.qualification.singleCommandProbe {
@@ -37,31 +36,10 @@ in
       hash = "sha256-/ALJ/CuCsgqSzI2Y+ES+Y/IqvZh1Go5KvIdeHYA2Yus=";
     };
 
-    buildDeps = [gnumake];
     runtimeDeps = [];
     propagatedDeps = [];
 
-    phases = [
-      {
-        name = "unpack";
-        script = ''
-          tar xf "$src"
-          cd pv-${version}
-        '';
-      }
-      {
-        name = "configure";
-        script = ''./configure $configureFlags --prefix="$out"'';
-      }
-      {
-        name = "build";
-        script = ''make -j"$NIX_BUILD_CORES"'';
-      }
-      {
-        name = "install";
-        script = ''make install'';
-      }
-    ];
+    dontDisableStatic = true;
 
     checks = {
       testing,

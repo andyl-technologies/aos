@@ -384,3 +384,37 @@ pub fn ReviewedPlanCard(
         </section>
     }
 }
+
+/// Renders an optional inline error and reviewed plan card for a pending mutation.
+#[component]
+pub fn PlanReview(
+    /// Pending server-issued plan awaiting confirmation.
+    pending: RwSignal<Option<crate::mutation::PendingPlan>>,
+    /// Whether an apply request is currently in flight.
+    busy: RwSignal<bool>,
+    /// Explicit apply callback for the active reviewed plan.
+    on_apply: Callback<()>,
+    /// Optional inline error signal rendered directly above the review card.
+    #[prop(optional)]
+    error: Option<RwSignal<Option<String>>>,
+    /// Action button label shown on the review card.
+    #[prop(default = "Apply plan")]
+    action_label: &'static str,
+) -> impl IntoView {
+    view! {
+        {move || {
+            error
+                .and_then(|signal| signal.get())
+                .map(|detail| view! { <InlineError detail=detail/> })
+        }}
+        {move || pending.get().map(|reviewed| view! {
+            <ReviewedPlanCard
+                plan=reviewed.plan
+                applying=busy.get()
+                on_apply=on_apply
+                on_cancel=Callback::new(move |()| pending.set(None))
+                action_label=action_label
+            />
+        })}
+    }
+}

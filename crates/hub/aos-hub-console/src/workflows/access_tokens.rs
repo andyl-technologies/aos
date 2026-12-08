@@ -4,14 +4,15 @@
 //! Issuance returns the secret once after an explicit reviewed apply; the
 //! browser holds it only in component memory until the operator reloads.
 
+use crate::formatting::display_or;
 use crate::mutation::spawn_workflow_task as spawn_local;
 use leptos::ev::SubmitEvent;
 use leptos::prelude::*;
 
 use crate::components::{
-    CopyButton, EmptyState, HelpTooltip, InlineError, ReviewedPlanCard, StatusBadge,
+    CopyButton, EmptyState, HelpTooltip, InlineError, PlanReview, StatusBadge,
 };
-use crate::mutation::{idempotency_key, watch_draft, PendingPlan};
+use crate::mutation::{PendingPlan, PlanState, idempotency_key, watch_draft};
 use crate::transport::{ApiClient, TransportError};
 
 use super::organization_scope::organization_authorization_scope;
@@ -235,18 +236,19 @@ fn RetireOwnTokenById(client: ApiClient) -> impl IntoView {
             expected_resource_version: "active".to_string(),
             idempotency_key: key.clone(),
         };
-        begin_plan(
+        PlanState::from_signals(pending, error, busy).begin(
             plan_client.clone(),
             aos_hub_api::IDENTITY_SERVICE_PLAN_RETIRE_ACCESS_TOKEN_PATH,
             request,
             key,
-            pending,
-            error,
-            busy,
             Some(draft_epoch),
         );
     };
-    let apply = apply_retirement(client, pending, error, busy);
+    let apply = PlanState::from_signals(pending, error, busy)
+        .apply_topology::<aos_hub_api::AccessTokenRetirementResponse>(
+        client,
+        aos_hub_api::IDENTITY_SERVICE_RETIRE_ACCESS_TOKEN_PATH,
+    );
 
     view! {
         <form class="stacked-form" on:submit=on_plan>
@@ -288,18 +290,19 @@ fn AccessTokenCard(client: ApiClient, token: aos_hub_api::TokenInfo) -> impl Int
             expected_resource_version: plan_version.clone(),
             idempotency_key: key.clone(),
         };
-        begin_plan(
+        PlanState::from_signals(pending, error, busy).begin(
             plan_client.clone(),
             aos_hub_api::IDENTITY_SERVICE_PLAN_RETIRE_ACCESS_TOKEN_PATH,
             request,
             key,
-            pending,
-            error,
-            busy,
             None,
         );
     };
-    let apply = apply_retirement(client, pending, error, busy);
+    let apply = PlanState::from_signals(pending, error, busy)
+        .apply_topology::<aos_hub_api::AccessTokenRetirementResponse>(
+        client,
+        aos_hub_api::IDENTITY_SERVICE_RETIRE_ACCESS_TOKEN_PATH,
+    );
 
     view! {
         <article class="revision-card">
@@ -342,7 +345,10 @@ const PERMISSION_GROUPS: &[(&str, &[(&str, &str)])] = &[
             ("publish", "Publish releases & cache objects (publish)"),
             ("channel.advance", "Advance channels (channel.advance)"),
             ("keys.manage", "Manage signing keys (keys.manage)"),
-            ("registry.configure", "Configure registry / caches (registry.configure)"),
+            (
+                "registry.configure",
+                "Configure registry / caches (registry.configure)",
+            ),
         ],
     ),
     (
@@ -353,9 +359,18 @@ const PERMISSION_GROUPS: &[(&str, &[(&str, &str)])] = &[
             ("binding.grant", "Grant bindings (binding.grant)"),
             ("domain.read", "Read domains (domain.read)"),
             ("domain.manage", "Manage domains (domain.manage)"),
-            ("network_policy.read", "Read network policies (network_policy.read)"),
-            ("network_policy.manage", "Manage network policies (network_policy.manage)"),
-            ("network_policy.grant", "Grant network policies (network_policy.grant)"),
+            (
+                "network_policy.read",
+                "Read network policies (network_policy.read)",
+            ),
+            (
+                "network_policy.manage",
+                "Manage network policies (network_policy.manage)",
+            ),
+            (
+                "network_policy.grant",
+                "Grant network policies (network_policy.grant)",
+            ),
             ("endpoint.read", "Read endpoints (endpoint.read)"),
             ("endpoint.manage", "Manage endpoints (endpoint.manage)"),
             ("endpoint.grant", "Grant endpoints (endpoint.grant)"),
@@ -373,7 +388,10 @@ const PERMISSION_GROUPS: &[(&str, &[(&str, &str)])] = &[
         &[
             ("tokens.self", "Manage own tokens (tokens.self)"),
             ("tokens.manage", "Manage scope tokens (tokens.manage)"),
-            ("members.manage", "Manage members & webhooks (members.manage)"),
+            (
+                "members.manage",
+                "Manage members & webhooks (members.manage)",
+            ),
             ("audit.read", "Read audit & operations (audit.read)"),
             ("iam.admin", "IAM & danger-zone admin (iam.admin)"),
         ],
@@ -453,14 +471,11 @@ fn IssueAccessToken(client: ApiClient, scope: String, default_owner: String) -> 
             comment: comment.get_untracked().trim().to_string(),
         };
         issued.set(None);
-        begin_plan(
+        PlanState::from_signals(pending, error, busy).begin(
             plan_client.clone(),
             aos_hub_api::IDENTITY_SERVICE_PLAN_ISSUE_ACCESS_TOKEN_PATH,
             request,
             key,
-            pending,
-            error,
-            busy,
             Some(draft_epoch),
         );
     };
@@ -602,7 +617,7 @@ fn IssuedToken(token: aos_hub_api::AccessTokenResponse) -> impl IntoView {
                     <CopyButton value=token.secret label="Copy secret" aria_label="Copy one-time token secret"/>
                 </div>
             </div>
-            <button class="secondary-button" type="button" on:click=move |_| reload()>
+            <button class="secondary-button" type="button" on:click=move |_| crate::app::refresh()>
                 "I stored the secret"
             </button>
         </section>
@@ -633,104 +648,8 @@ fn parse_ttl(value: &str) -> Result<i64, String> {
         .ok_or_else(|| "Token lifetime must be a non-negative number".to_string())
 }
 
-#[allow(clippy::too_many_arguments)]
-fn begin_plan<RequestMessage>(
-    client: ApiClient,
-    path: &'static str,
-    request: RequestMessage,
-    key: String,
-    pending: RwSignal<Option<PendingPlan>>,
-    error: RwSignal<Option<String>>,
-    busy: RwSignal<bool>,
-    draft_epoch: Option<RwSignal<u64>>,
-) where
-    RequestMessage: serde::Serialize + 'static,
-{
-    let planned_epoch = draft_epoch.map(|epoch| epoch.get_untracked());
-    error.set(None);
-    pending.set(None);
-    busy.set(true);
-
-    spawn_local(async move {
-        let result = client
-            .call(path, &request)
-            .await
-            .map_err(|failure| failure.to_string())
-            .and_then(|response| PendingPlan::from_response(response, key));
-        let is_current = draft_epoch
-            .zip(planned_epoch)
-            .is_none_or(|(epoch, planned)| epoch.get_untracked() == planned);
-        if is_current {
-            match result {
-                Ok(reviewed) => pending.set(Some(reviewed)),
-                Err(detail) => error.set(Some(detail)),
-            }
-        }
-        busy.set(false);
-    });
-}
-
-fn apply_retirement(
-    client: ApiClient,
-    pending: RwSignal<Option<PendingPlan>>,
-    error: RwSignal<Option<String>>,
-    busy: RwSignal<bool>,
-) -> Callback<()> {
-    Callback::new(move |()| {
-        let Some(reviewed) = pending.get_untracked() else {
-            return;
-        };
-        let client = client.clone();
-        busy.set(true);
-
-        spawn_local(async move {
-            match client
-                .call::<_, aos_hub_api::AccessTokenRetirementResponse>(
-                    aos_hub_api::IDENTITY_SERVICE_RETIRE_ACCESS_TOKEN_PATH,
-                    &reviewed.topology_apply(),
-                )
-                .await
-            {
-                Ok(_) => reload(),
-                Err(failure) => error.set(Some(failure.to_string())),
-            }
-            busy.set(false);
-        });
-    })
-}
-
-#[component]
-fn PlanReview(
-    pending: RwSignal<Option<PendingPlan>>,
-    busy: RwSignal<bool>,
-    on_apply: Callback<()>,
-) -> impl IntoView {
-    view! {
-        {move || pending.get().map(|reviewed| view! {
-            <ReviewedPlanCard
-                plan=reviewed.plan
-                applying=busy.get()
-                on_apply=on_apply
-                on_cancel=Callback::new(move |()| pending.set(None))
-            />
-        })}
-    }
-}
-
-fn display_or(value: &str, fallback: &str) -> String {
-    if value.is_empty() {
-        fallback.to_string()
-    } else {
-        value.to_string()
-    }
-}
-
 fn display_timestamp(value: i64, fallback: &str) -> String {
     crate::components::format_timestamp(value, fallback)
-}
-
-fn reload() {
-    crate::app::refresh();
 }
 
 #[cfg(test)]

@@ -1,20 +1,14 @@
 ##! nghttp3 — HTTP/3 and QPACK library
 {
   lib,
-  mkDerivation,
+  mkCmakePackage,
   fetchurl,
-  cmake,
-  ninja,
   buildPackages,
   stdenv,
 }: let
   version = "1.18.0";
-  darwinInstallNameToolFlag =
-    if stdenv.isCross && stdenv.hostPlatform.isDarwin
-    then "-DCMAKE_INSTALL_NAME_TOOL=${buildPackages.llvm}/bin/llvm-install-name-tool"
-    else "";
 in
-  mkDerivation {
+  mkCmakePackage {
     platformSupport = lib.packagePlatform.presets.linuxAndDarwinPublic;
     pname = "nghttp3";
     smokeTest = lib.qualification.cCompileProbe {
@@ -43,40 +37,17 @@ in
       hash = "sha256-yiMmaLlKXh+1S0FjLMVkc6tIImSDgUQQ72KnBilOZAI=";
     };
 
-    buildDeps = [cmake ninja];
     runtimeDeps = [];
     propagatedDeps = [];
 
-    phases = [
-      {
-        name = "unpack";
-        script = ''
-          tar xf "$src"
-          cd nghttp3-${version}
-        '';
-      }
-      {
-        name = "configure";
-        script = ''
-          cmake -S . -B build -G Ninja \
-            $cmakeFlags \
-            ${darwinInstallNameToolFlag} \
-            -DCMAKE_BUILD_TYPE=Release \
-            -DCMAKE_INSTALL_PREFIX="$out" \
-            -DCMAKE_INSTALL_LIBDIR=lib \
-            -DENABLE_SHARED_LIB=ON \
-            -DENABLE_STATIC_LIB=OFF
-        '';
-      }
-      {
-        name = "build";
-        script = ''ninja -C build -j"$NIX_BUILD_CORES"'';
-      }
-      {
-        name = "install";
-        script = ''ninja -C build install'';
-      }
-    ];
+    cmakeGenerator = "Ninja";
+    cmakeFlags =
+      lib.optional (stdenv.isCross && stdenv.hostPlatform.isDarwin)
+      "-DCMAKE_INSTALL_NAME_TOOL=${buildPackages.llvm}/bin/llvm-install-name-tool"
+      ++ [
+        "-DENABLE_SHARED_LIB=ON"
+        "-DENABLE_STATIC_LIB=OFF"
+      ];
 
     checks = {
       testing,

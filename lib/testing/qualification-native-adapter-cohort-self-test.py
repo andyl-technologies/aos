@@ -35,6 +35,95 @@ def fleet_producer():
     return producer
 
 
+DEFAULT_POSTCONDITIONS = (
+    ("durable-attempt-state-classified", "journal-timeline"),
+    ("at-most-one-resource-owner", "ownership-inventory"),
+    ("foreign-resources-unchanged", "foreign-resource-snapshot"),
+    ("dependent-effects-not-executed", "dependency-barrier"),
+)
+
+
+def _make_cell(
+    cell_id: str,
+    operation: dict[str, object],
+    *,
+    adapter: str = "files",
+    action: str = "apply",
+    scenario_family: str = "durability-recovery",
+    scenario_id: str = "lose-external-result",
+    boundary: str = "after-external-return",
+    failure: str = "lost-result",
+    disposition: str = "reconciled-completed",
+) -> dict[str, object]:
+    """Builds a closed matrix cell fixture with default durability postconditions."""
+    return {
+        "id": cell_id,
+        "adapter": adapter,
+        "operation": operation,
+        "action": action,
+        "applicability": {
+            "required_actions": [],
+            "required_resource_lifetimes": [],
+            "requires_state_format": False,
+        },
+        "scenario": {"family": scenario_family, "id": scenario_id},
+        "boundary": boundary,
+        "failure": failure,
+        "candidate": "same",
+        "predecessor": "same",
+        "disposition": {"kind": "exact", "value": disposition},
+        "postconditions": [name for name, _ in DEFAULT_POSTCONDITIONS],
+        "postcondition_kinds": dict(DEFAULT_POSTCONDITIONS),
+    }
+
+
+def _make_record(
+    sequence: int,
+    event: str,
+    *,
+    transaction: str = "candidate",
+    dispatch: dict[str, object] | None = None,
+) -> dict[str, object]:
+    """Builds one checked journal frame record."""
+    return {
+        "sequence": sequence,
+        "event": event,
+        "transaction": transaction,
+        "dispatch": dispatch,
+    }
+
+
+def _make_inspection(
+    *,
+    transaction: str | None,
+    pending: dict[str, object] | None,
+    completed: dict[str, object] | None,
+    desired: dict[str, object] | None,
+    records: list[dict[str, object]],
+    restoration: dict[str, object] | None = None,
+    retained_outputs: dict[str, object] | None = None,
+    retired_effects: list[str] | None = None,
+) -> dict[str, object]:
+    """Builds a checked native activation inspection snapshot."""
+    return {
+        "schema": "aos.activation.inspection",
+        "incompleteTailBytes": 0,
+        "transaction": transaction,
+        "pending": pending,
+        "restoration": restoration,
+        "completed": completed,
+        "desired": desired,
+        "retainedOutputs": {} if retained_outputs is None else retained_outputs,
+        "retiredEffects": [] if retired_effects is None else retired_effects,
+        "records": records,
+    }
+
+
+def _make_reading(selected: dict[str, object], foreign_digest: str = "unchanged") -> dict[str, object]:
+    """Builds one independent selected/foreign substrate observation."""
+    return {"selected": copy.deepcopy(selected), "foreign": {"digest": foreign_digest}}
+
+
 class NativeCohortTests(unittest.TestCase):
     def setUp(self):
         self.cell_id = "files/filesystem/entry/apply/durability-recovery/lose-external-result"
@@ -51,39 +140,13 @@ class NativeCohortTests(unittest.TestCase):
             "dependencies": [],
         }
         operation = {"ability": "filesystem", "name": "entry"}
-        self.cell = {
-            "id": self.cell_id,
-            "adapter": "files",
-            "operation": operation,
-            "action": "apply",
-            "applicability": {"required_actions": [], "required_resource_lifetimes": [], "requires_state_format": False},
-            "scenario": {"family": "durability-recovery", "id": "lose-external-result"},
-            "boundary": "after-external-return",
-            "failure": "lost-result",
-            "candidate": "same",
-            "predecessor": "same",
-            "disposition": {"kind": "exact", "value": "reconciled-completed"},
-            "postconditions": [
-                "durable-attempt-state-classified",
-                "at-most-one-resource-owner",
-                "foreign-resources-unchanged",
-                "dependent-effects-not-executed",
-            ],
-            "postcondition_kinds": {
-                "durable-attempt-state-classified": "journal-timeline",
-                "at-most-one-resource-owner": "ownership-inventory",
-                "foreign-resources-unchanged": "foreign-resource-snapshot",
-                "dependent-effects-not-executed": "dependency-barrier",
-            },
-        }
+        self.cell = _make_cell(self.cell_id, operation)
         adapter = {"adapter": "files", "operation": operation, "handler": handler, "effects": [effect]}
         self.matrix = {
             "schema": "aos.qualification.native-operation-matrix-spec",
             "required_operations": [operation],
             "cells": [self.cell],
-            "surface": {
-                "adapters": [adapter],
-            },
+            "surface": {"adapters": [adapter]},
             "applicability": {
                 "schema": "aos.qualification.native-operation-matrix-applicability",
                 "applicable_cell_ids": [self.cell_id],
@@ -98,55 +161,28 @@ class NativeCohortTests(unittest.TestCase):
             "action": "apply",
             "journalSequence": 2,
         }
-        before = {
-            "schema": "aos.activation.inspection",
-            "incompleteTailBytes": 0,
-            "transaction": "candidate",
-            "pending": dispatch,
-            "completed": None,
-            "desired": graph,
-            "retainedOutputs": {},
-            "retiredEffects": [],
-            "records": [
-                {
-                    "sequence": 1,
-                    "event": "begin",
-                    "transaction": "candidate",
-                    "dispatch": None,
-                },
-                {
-                    "sequence": 2,
-                    "event": "started",
-                    "transaction": "candidate",
-                    "dispatch": dispatch,
-                },
+        before_records = [
+            _make_record(1, "begin"),
+            _make_record(2, "started", dispatch=dispatch),
+        ]
+        before = _make_inspection(
+            transaction="candidate",
+            pending=dispatch,
+            completed=None,
+            desired=graph,
+            records=before_records,
+        )
+        after = _make_inspection(
+            transaction=None,
+            pending=None,
+            completed={"transaction": "candidate", "content": "checked-content"},
+            desired=None,
+            records=[
+                *before_records,
+                _make_record(3, "finished", dispatch=dispatch),
+                _make_record(4, "commit"),
             ],
-        }
-        after = {
-            **before,
-            "transaction": None,
-            "pending": None,
-            "desired": None,
-            "completed": {
-                "transaction": "candidate",
-                "content": "checked-content",
-            },
-            "records": [
-                *before["records"],
-                {
-                    "sequence": 3,
-                    "event": "finished",
-                    "transaction": "candidate",
-                    "dispatch": dispatch,
-                },
-                {
-                    "sequence": 4,
-                    "event": "commit",
-                    "transaction": "candidate",
-                    "dispatch": None,
-                },
-            ],
-        }
+        )
         self.subject = {
             "schema": "aos.qualification.native-operation-subject",
             "cell": self.cell_id,
@@ -172,28 +208,13 @@ class NativeCohortTests(unittest.TestCase):
             "selectedGraph": graph,
             "journalBefore": before,
             "journalAfter": after,
-            "boundaries": [{**event, "boundary": phase} for phase in ["dispatch-returned", "observation-started", "observation-returned"]],
-            "baseline": {
-                "selected": {
-                    "exists": False,
-                    "owners": [],
-                },
-                "foreign": {
-                    "digest": "unchanged",
-                },
-            },
-            "unsettled": {
-                "selected": selected,
-                "foreign": {
-                    "digest": "unchanged",
-                },
-            },
-            "settled": {
-                "selected": copy.deepcopy(selected),
-                "foreign": {
-                    "digest": "unchanged",
-                },
-            },
+            "boundaries": [
+                {**event, "boundary": phase}
+                for phase in ("dispatch-returned", "observation-started", "observation-returned")
+            ],
+            "baseline": _make_reading({"exists": False, "owners": []}),
+            "unsettled": _make_reading(selected),
+            "settled": _make_reading(selected),
             "expectedSelected": copy.deepcopy(selected),
         }
 

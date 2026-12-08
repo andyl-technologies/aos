@@ -52,63 +52,38 @@ in
     mkDerivation {
       inherit pname platformSupport;
       inherit (k3s) version;
-      smokeTest = lib.qualification.commandProbe {
+      smokeTest = lib.qualification.pythonScriptProbe {
         primary = {
           input = "The installed ${pname} role entry points.";
           operation = "Verify the role launcher and K3s payload are executable.";
           expected = "All package-owned entry points are executable files.";
-          files = {};
-          steps = [
-            {
-              argv = [
-                "@python@"
-                "-c"
-                ''
-                  import os
-                  paths = [
-                      "@out@/bin/k3s-role-start",
-                      "@out@/libexec/k3s",
-                      "@out@/libexec/aos-kubernetes-provider",
-                  ]
-                  assert all(os.path.isfile(path) and os.access(path, os.X_OK) for path in paths)
-                  print("${pname} executables passed")
-                ''
-              ];
-              exit_code = 0;
-              stdout.exact = "${pname} executables passed\n";
-              stderr.exact = "";
-            }
-          ];
-          artifacts = [];
+          script = ''
+            import os
+            paths = [
+                "@out@/bin/k3s-role-start",
+                "@out@/libexec/k3s",
+                "@out@/libexec/aos-kubernetes-provider",
+            ]
+            assert all(os.path.isfile(path) and os.access(path, os.X_OK) for path in paths)
+            print("${pname} executables passed")
+          '';
+          stdout = "${pname} executables passed\n";
         };
         badInput = {
           input = "An unsupported K3s argument.";
           operation = "Invoke the packaged K3s payload with the unsupported argument.";
           expected = "K3s rejects the unsupported invocation.";
-          files = {};
-          steps = [
-            {
-              argv = [
-                "@python@"
-                "-c"
-                ''
-                  import subprocess, sys
-                  result = subprocess.run(
-                      ["@out@/libexec/k3s", "--aos-qualification-invalid"],
-                      capture_output=True,
-                  )
-                  assert result.returncode != 0
-                  sys.stderr.write("${pname} rejected invalid input\n")
-                  raise SystemExit(7)
-                ''
-              ];
-              exit_code = 7;
-              stdout.exact = "";
-              stderr.exact = "${pname} rejected invalid input\n";
-              observes_rejection = true;
-            }
-          ];
-          artifacts = [];
+          script = ''
+            import subprocess, sys
+            result = subprocess.run(
+                ["@out@/libexec/k3s", "--aos-qualification-invalid"],
+                capture_output=True,
+            )
+            assert result.returncode != 0
+            sys.stderr.write("${pname} rejected invalid input\n")
+            raise SystemExit(7)
+          '';
+          stderr = "${pname} rejected invalid input\n";
         };
       };
       src = null;

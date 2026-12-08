@@ -1,9 +1,8 @@
 ##! libffi — Foreign Function Interface library
 {
   lib,
-  mkDerivation,
+  mkAutotoolsPackage,
   mkGithubUpstream,
-  gnumake,
 }: let
   upstream = mkGithubUpstream {
     unitId = "libffi-3";
@@ -78,7 +77,7 @@
   };
   inherit (upstream) version;
 in
-  mkDerivation {
+  mkAutotoolsPackage {
     platformSupport = lib.packagePlatform.presets.linuxAndDarwinPublic;
     pname = "libffi";
     smokeTest = lib.qualification.cCompileProbe {
@@ -105,56 +104,29 @@ in
     src = upstream.components.main.sources.source;
     update = upstream.update;
 
-    buildDeps = [gnumake];
     runtimeDeps = [];
     propagatedDeps = [];
 
-    phases = [
-      {
-        name = "unpack";
-        script = ''
-          tar xf $src
-          cd libffi-${version}
-        '';
-      }
-      {
-        name = "configure";
-        script = ''
-          ./configure \
-            $configureFlags \
-            --prefix=$out \
-            --enable-shared \
-            --disable-static \
-            --disable-docs
-        '';
-      }
-      {
-        name = "build";
-        script = ''
-          make -j$NIX_BUILD_CORES
-        '';
-      }
-      {
-        name = "install";
-        script = ''
-          make install
-          # libffi installs to lib64/ on x86_64 — move to lib/ for AOS conventions
-          if [ -d "$out/lib64" ]; then
-            cp -a "$out/lib64/"* "$out/lib/"
-            rm -rf "$out/lib64"
-          fi
-          # Keep libtool and pkg-config metadata aligned with the normalized
-          # AOS lib/ layout. Downstream libtool consumers otherwise follow the
-          # original multilib path into the removed lib64 directory.
-          sed -i "s|$out/lib/../lib64|$out/lib|g" \
-            "$out/lib/libffi.la" "$out/lib/pkgconfig/libffi.pc"
-          # Some packages look for libffi headers in include/ not lib/libffi-*/include/
-          if [ -d "$out/lib/libffi-${version}/include" ]; then
-            cp -n "$out/lib/libffi-${version}/include/"*.h "$out/include/" 2>/dev/null || true
-          fi
-        '';
-      }
+    configureFlags = [
+      "--enable-shared"
+      "--disable-docs"
     ];
+    postInstall = ''
+      # libffi installs to lib64/ on x86_64 — move to lib/ for AOS conventions
+      if [ -d "$out/lib64" ]; then
+        cp -a "$out/lib64/"* "$out/lib/"
+        rm -rf "$out/lib64"
+      fi
+      # Keep libtool and pkg-config metadata aligned with the normalized
+      # AOS lib/ layout. Downstream libtool consumers otherwise follow the
+      # original multilib path into the removed lib64 directory.
+      sed -i "s|$out/lib/../lib64|$out/lib|g" \
+        "$out/lib/libffi.la" "$out/lib/pkgconfig/libffi.pc"
+      # Some packages look for libffi headers in include/ not lib/libffi-*/include/
+      if [ -d "$out/lib/libffi-${version}/include" ]; then
+        cp -n "$out/lib/libffi-${version}/include/"*.h "$out/include/" 2>/dev/null || true
+      fi
+    '';
 
     meta = {
       description = "libffi — a portable foreign function interface library";

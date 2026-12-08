@@ -1,9 +1,8 @@
 ##! pcre2 — Perl Compatible Regular Expressions (version 2)
 {
   lib,
-  mkDerivation,
+  mkAutotoolsPackage,
   mkGithubUpstream,
-  gnumake,
 }: let
   upstream = mkGithubUpstream {
     unitId = "pcre2-10";
@@ -53,7 +52,7 @@
   };
   inherit (upstream) version;
 in
-  mkDerivation {
+  mkAutotoolsPackage {
     platformSupport = lib.packagePlatform.presets.linuxAndDarwinPublic;
     pname = "pcre2";
     smokeTest = lib.qualification.cCompileProbe {
@@ -79,46 +78,17 @@ in
     src = upstream.components.main.sources.source;
     update = upstream.update;
 
-    buildDeps = [gnumake];
     runtimeDeps = [];
     propagatedDeps = [];
 
-    phases = [
-      {
-        name = "unpack";
-        script = ''
-          tar xf $src
-          cd pcre2-${version}
-        '';
-      }
-      {
-        name = "configure";
-        script = ''
-          ./configure \
-            $configureFlags \
-            --prefix=$out \
-            --enable-shared \
-            --disable-static \
-            --enable-unicode \
-            --enable-pcre2-8 \
-            --enable-pcre2-16 \
-            --enable-pcre2-32 \
-            --enable-jit=auto \
-            --enable-jit-sealloc
-        '';
-      }
-      {
-        name = "build";
-        script = ''
-          make -j$NIX_BUILD_CORES
-        '';
-      }
-      {
-        name = "install";
-        script = ''
-          make install
-        '';
-      }
+    configureFlags = [
+      "--enable-shared"
+      "--enable-unicode"
+      "--enable-pcre2-8"
+      "--enable-pcre2-16"
+      "--enable-pcre2-32"
+      "--enable-jit=auto"
+      "--enable-jit-sealloc"
     ];
 
     checks = {

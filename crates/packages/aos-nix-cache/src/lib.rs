@@ -18,14 +18,14 @@
 //!
 //! - [`resolve`] turns installable arguments (bare names, `-A` attrs, raw
 //!   expressions, direct store paths) into store paths via the Nix CLI.
-//! - [`push`] ([`run_push`]) enumerates the closure, queries the cache for
+//! - [`push()`] enumerates the closure, queries the cache for
 //!   missing paths, compresses NARs ([`compress`]), and uploads NAR +
 //!   narinfo pairs — batching small NARs into packs for AOS servers.
-//! - [`pull`] ([`run_pull`]) downloads narinfo + compressed NARs for paths
+//! - [`pull()`] downloads narinfo + compressed NARs for paths
 //!   missing locally and imports them with `nix-store --import`.
 //! - [`list`] ([`run_list`]) reports local-store vs cache presence for a
 //!   closure.
-//! - [`prefetch`] ([`run_prefetch`]) discovers fixed-output derivations
+//! - [`prefetch()`] discovers fixed-output derivations
 //!   ([`discover`]) in a build closure, realises the missing sources, and
 //!   pushes them so later builds never hit upstream mirrors.
 //! - [`bandwidth`] provides a shared token-bucket limiter and
@@ -46,9 +46,9 @@ pub use backend::{
     AuthOptions, CacheBackend, HubUploadCache, TransferOptions, from_url, from_url_with_options,
 };
 pub use list::run_list;
-pub use prefetch::run_prefetch;
+pub use prefetch::{PrefetchRequest, prefetch};
 pub use progress::{CacheReporter, ItemCounter, NoopCacheReporter};
-pub use pull::run_pull;
-pub use push::run_push;
+pub use pull::{PullRequest, pull};
+pub use push::{PushRequest, push};
 
 mod upload_resume;

@@ -18,7 +18,7 @@ fn stage_lock_releases_ownership_despite_a_retained_descriptor() {
     git2::Repository::init(temporary.path()).unwrap();
     let store = LocalStageStore::open(temporary.path()).unwrap();
     let lock = store.lock().unwrap();
-    let inherited = lock.file.try_clone().unwrap();
+    let inherited = lock.file().try_clone().unwrap();
 
     assert!(store.lock().is_err());
     drop(lock);

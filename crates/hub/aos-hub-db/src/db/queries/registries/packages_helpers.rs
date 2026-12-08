@@ -92,14 +92,13 @@ impl Database {
             // `out` is non-empty: the first iteration always pushes (its id
             // cannot equal the sentinel `None`), and later iterations only skip
             // the push when the current package's row is already on top.
-            if let Some(entry) = out.last_mut() {
-                if let Some(platform) = row.get::<Option<String>>(5)? {
+            if let Some(entry) = out.last_mut()
+                && let Some(platform) = row.get::<Option<String>>(5)? {
                     entry.platforms.push(platform);
                     if entry.closure_size.is_none() {
                         entry.closure_size = row.get::<Option<u64>>(6)?;
                     }
                 }
-            }
         }
 
         // The probe row (cap + 1th package) signals truncation; drop it so the

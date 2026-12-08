@@ -26,7 +26,6 @@ COMMON_DEPS = [
     "//crates/nix/aos-nix:aos_nix",
     "//crates/packages/aos-deployment:aos_deployment",
     "//crates/packages/aos-deployment-format:aos_deployment_format",
-    "//crates/packages/aos-package-attestation:aos_package_attestation",
     "//crates/packages/aos-package-manager:aos_package_manager",
     "//crates/registry/aos-registry-format:aos_registry_format",
     "@aos_crates//:anyhow",

@@ -165,9 +165,8 @@ pub(super) fn external_admission(
         };
         Ok(serde_json::to_string(&observation)?)
     })();
-    if let Ok(encoded) = encoded {
-        if encoded.len() <= 4096 {
+    if let Ok(encoded) = encoded
+        && encoded.len() <= 4096 {
             tracing::info!("external_oci_admission_actor_checked {encoded}");
         }
-    }
 }

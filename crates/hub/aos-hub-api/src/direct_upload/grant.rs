@@ -171,7 +171,7 @@ impl DirectPartGrant {
                     == Some(self.part.checksum.value.as_str()),
             "direct-upload grant header mismatch",
         )?;
-        let mut signed = vec!["content-length", "host", self.part.checksum.header_name()];
+        let mut signed = ["content-length", "host", self.part.checksum.header_name()];
         signed.sort_unstable();
         require(
             get("X-Amz-SignedHeaders")? == signed.join(";"),

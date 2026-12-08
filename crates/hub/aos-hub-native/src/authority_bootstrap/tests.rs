@@ -659,7 +659,8 @@ async fn protected_client(
     });
     // This bin's test process owns only these fixture HTTP clients; no production
     // trust store or unrelated test runner receives the disposable CA.
-    std::env::set_var("SSL_CERT_FILE", files.join("hub-hybrid-fleet-ca.crt"));
+    // SAFETY: test-only environment mutation serialized by test setup.
+    unsafe { std::env::set_var("SSL_CERT_FILE", files.join("hub-hybrid-fleet-ca.crt")); }
     let client =
         RemoteStorageWorkClient::new(&origin, "qualification-deployment".into(), KEY).unwrap();
     (client, publishes, revokes, server)
@@ -706,7 +707,8 @@ async fn actual_protected_hydration_acknowledges_pins_and_revokes_both_sql_races
         }
         server.abort();
     }
-    std::env::remove_var("SSL_CERT_FILE");
+    // SAFETY: test-only environment mutation serialized by test setup.
+    unsafe { std::env::remove_var("SSL_CERT_FILE"); }
 }
 
 #[cfg(feature = "postgres")]
@@ -782,7 +784,8 @@ async fn postgres_operator_role_derives_and_hydrates_with_only_selected_table_re
         .execute(&owner)
         .await
         .unwrap();
-    std::env::remove_var("SSL_CERT_FILE");
+    // SAFETY: test-only environment mutation serialized by test setup.
+    unsafe { std::env::remove_var("SSL_CERT_FILE"); }
 }
 
 #[tokio::test]

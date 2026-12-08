@@ -25,6 +25,89 @@ use std::fs::OpenOptions;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
+/// Inputs describing one store-path publication into a local registry clone.
+#[derive(Debug, Clone)]
+pub struct PublishRequest<'a> {
+    /// Nix store path to publish.
+    pub store_path: &'a str,
+    /// Optional explicit package name override (sysroot only).
+    pub name_override: Option<&'a str>,
+    /// Optional explicit package version override (sysroot only).
+    pub version_override: Option<&'a str>,
+    /// Optional explicit target platform override.
+    pub platform_override: Option<&'a str>,
+    /// Package description (required for sysroot publication).
+    pub description: Option<&'a str>,
+    /// Optional project homepage URL.
+    pub homepage: Option<&'a str>,
+    /// SPDX license expression (required for sysroot publication).
+    pub license: Option<&'a str>,
+    /// Maintainer contact string (required for sysroot publication).
+    pub maintainer: Option<&'a str>,
+    /// Whether this entry is an operating-system sysroot image.
+    pub sysroot: bool,
+    /// Optional predecessor version for delta upgrades.
+    pub previous: Option<&'a str>,
+    /// Optional explicit source derivation store path.
+    pub source_drv: Option<&'a str>,
+    /// Image payload store paths paired 1:1 with `image_disk_paths` etc.
+    pub image_payload_paths: &'a [String],
+    /// Encoded image disk store paths.
+    pub image_disk_paths: &'a [String],
+    /// Provider-owned image metadata store paths.
+    pub image_info_paths: &'a [String],
+    /// Image format identifiers (e.g. `raw`, `qcow2`).
+    pub image_formats: &'a [String],
+    /// Provider-owned image artifact-contract schema identifiers.
+    pub image_contract_schemas: &'a [String],
+    /// Whether to bless existing store-graph entries when rewriting.
+    pub bless: bool,
+    /// Disable content-address rewriting for this publication.
+    pub no_ca: bool,
+    /// Write files without creating a Git commit (sysroot only).
+    pub no_commit: bool,
+    /// Optional custom Git commit message.
+    pub message: Option<&'a str>,
+    /// Optional explicit signing key file path.
+    pub key: Option<&'a str>,
+    /// Optional signing key ID from `keys.toml`.
+    pub key_id: Option<&'a str>,
+    /// Optional target registry name override.
+    pub registry: Option<&'a str>,
+}
+
+/// Registry target and shared store/output handles for authoring into a clone.
+pub(crate) struct RegistryPublishTarget<'a> {
+    pub(crate) config: &'a ApmConfig,
+    pub(crate) dir: &'a Path,
+    pub(crate) name: &'a str,
+    pub(crate) store: &'a StoreQueries,
+    pub(crate) printer: &'a Printer,
+}
+
+/// Inputs for authoring one canonical package-platform release entry.
+pub(crate) struct CanonicalReleaseEntry<'a> {
+    pub(crate) store_path: &'a str,
+    pub(crate) package: &'a str,
+    pub(crate) version: &'a str,
+    pub(crate) platform: &'a str,
+    pub(crate) description: &'a str,
+    pub(crate) homepage: Option<&'a str>,
+    pub(crate) license: &'a str,
+    pub(crate) maintainer: &'a str,
+}
+
+/// Inputs for authoring one supplemental named output on a canonical entry.
+pub(crate) struct CanonicalNamedOutput<'a> {
+    pub(crate) dir: &'a Path,
+    pub(crate) registry: &'a str,
+    pub(crate) store_path: &'a str,
+    pub(crate) package: &'a str,
+    pub(crate) version: &'a str,
+    pub(crate) platform: &'a str,
+    pub(crate) output: &'a str,
+}
+
 /// `apr publish <STORE_PATH>` — records a built Nix store path in the
 /// registry.
 ///
@@ -52,68 +135,56 @@ use std::path::{Path, PathBuf};
 /// Policy-bearing internal components also fail
 /// when published directly, and aggregate roots fail unless their restricted
 /// component and corresponding source are direct runtime references.
-///
-#[allow(clippy::too_many_arguments)]
 pub async fn publish(
     config: &ApmConfig,
-    store_path: &str,
-    name_override: Option<&str>,
-    version_override: Option<&str>,
-    platform_override: Option<&str>,
-    description: Option<&str>,
-    homepage: Option<&str>,
-    license: Option<&str>,
-    maintainer: Option<&str>,
-    sysroot: bool,
-    previous: Option<&str>,
-    source_drv: Option<&str>,
-    image_payload_paths: &[String],
-    image_disk_paths: &[String],
-    image_info_paths: &[String],
-    image_formats: &[String],
-    image_contract_schemas: &[String],
-    bless: bool,
-    no_ca: bool,
-    no_commit: bool,
-    message: Option<&str>,
-    key: Option<&str>,
-    key_id: Option<&str>,
-    registry: Option<&str>,
+    request: &PublishRequest<'_>,
     printer: &Printer,
 ) -> Result<()> {
-    let registry_name = resolve_registry_name(config, registry)?;
+    let registry_name = resolve_registry_name(config, request.registry)?;
     let registry_dir = config.scope.registries_path().join(&registry_name);
 
-    if !sysroot {
+    if !request.sysroot {
         return super::inventory_publish::publish_evaluated_package(
             config,
             &registry_dir,
             &registry_name,
-            store_path,
-            name_override,
-            version_override,
-            platform_override,
-            description,
-            homepage,
-            license,
-            maintainer,
-            previous,
-            source_drv,
-            bless,
-            no_ca,
-            no_commit,
-            message,
-            key,
-            key_id,
+            request,
             printer,
         )
         .await;
     }
 
-    publish_to_registry_directory(
+    let store = StoreQueries::new();
+    let target = RegistryPublishTarget {
         config,
-        &registry_dir,
-        &registry_name,
+        dir: &registry_dir,
+        name: &registry_name,
+        store: &store,
+        printer,
+    };
+    publish_to_registry_directory(&target, request, None).await
+}
+
+/// Publishes one store output into an explicitly selected registry directory.
+///
+/// This is the package-materialization primitive used by an isolated release
+/// transaction. The ordinary CLI resolves its configured authoring clone
+/// before entering this function; release orchestration instead supplies its
+/// private clone and a [`StoreQueries`] shared by every entry of the release.
+/// Callers must hold the appropriate outer transaction lock.
+pub(crate) async fn publish_to_registry_directory(
+    target: &RegistryPublishTarget<'_>,
+    request: &PublishRequest<'_>,
+    external_provenance_signer: Option<&mut dyn ProvenanceSigner>,
+) -> Result<()> {
+    let RegistryPublishTarget {
+        config,
+        dir,
+        name,
+        store,
+        printer,
+    } = *target;
+    let PublishRequest {
         store_path,
         name_override,
         version_override,
@@ -136,51 +207,9 @@ pub async fn publish(
         message,
         key,
         key_id,
-        None,
-        &StoreQueries::new(),
-        printer,
-    )
-    .await
-}
+        ..
+    } = *request;
 
-/// Publishes one store output into an explicitly selected registry directory.
-///
-/// This is the package-materialization primitive used by an isolated release
-/// transaction. The ordinary CLI resolves its configured authoring clone
-/// before entering this function; release orchestration instead supplies its
-/// private clone and a [`StoreQueries`] shared by every entry of the release.
-/// Callers must hold the appropriate outer transaction lock.
-#[allow(clippy::too_many_arguments)]
-pub(crate) async fn publish_to_registry_directory(
-    config: &ApmConfig,
-    dir: &Path,
-    name: &str,
-    store_path: &str,
-    name_override: Option<&str>,
-    version_override: Option<&str>,
-    platform_override: Option<&str>,
-    description: Option<&str>,
-    homepage: Option<&str>,
-    license: Option<&str>,
-    maintainer: Option<&str>,
-    sysroot: bool,
-    previous: Option<&str>,
-    source_drv: Option<&str>,
-    image_payload_paths: &[String],
-    image_disk_paths: &[String],
-    image_info_paths: &[String],
-    image_formats: &[String],
-    image_contract_schemas: &[String],
-    bless: bool,
-    no_ca: bool,
-    no_commit: bool,
-    message: Option<&str>,
-    key: Option<&str>,
-    key_id: Option<&str>,
-    external_provenance_signer: Option<&mut dyn ProvenanceSigner>,
-    store: &StoreQueries,
-    printer: &Printer,
-) -> Result<()> {
     let description = required_publish_metadata(description, "--description", "No description")?;
     let license = required_publish_metadata(license, "--license", "unknown")?;
     let maintainer = required_publish_metadata(maintainer, "--maintainer", "unknown")?;
@@ -286,7 +315,7 @@ pub(crate) async fn publish_to_registry_directory(
         return Ok(());
     }
 
-    let _publish_lock = RegistryPublishLock::acquire_or_join_current_process(&dir)?;
+    let _publish_lock = RegistryPublishLock::acquire_or_join_current_process(dir)?;
 
     printer.step(2, 4, "Writing package TOML...");
     std::fs::create_dir_all(&pkg_dir)?;
@@ -319,9 +348,9 @@ pub(crate) async fn publish_to_registry_directory(
     std::fs::write(&toml_path, &new_content)?;
 
     printer.step(3, 4, "Computing realisation graph...");
-    let content_addressed = registry_content_addressed(&dir) && !no_ca;
+    let content_addressed = registry_content_addressed(dir) && !no_ca;
     let store_report =
-        write_store_files(store, &dir, &info.path, content_addressed, bless, printer)
+        write_store_files(store, dir, &info.path, content_addressed, bless, printer)
             .with_context(|| format!("writing store/ realisation graph for {}", info.path))?;
     let mut image_store_reports = Vec::with_capacity(image_infos.len() * 3);
     for image in &image_infos {
@@ -329,7 +358,7 @@ pub(crate) async fn publish_to_registry_directory(
             image_store_reports.push(
                 write_store_files(
                     store,
-                    &dir,
+                    dir,
                     &artifact.path,
                     content_addressed,
                     bless,
@@ -383,12 +412,12 @@ pub(crate) async fn publish_to_registry_directory(
         let msg = message.unwrap_or(&default_msg);
         let staged_paths = vec![toml_path.clone(), dir.join(store::STORE_DIR)];
         commit_registry_paths(
-            &dir,
+            dir,
             msg,
             &staged_paths,
             signing_key.as_ref().map(|k| k.path()),
         )?;
-        refresh_registry_object_store(&dir)
+        refresh_registry_object_store(dir)
             .context("refreshing dumb-HTTP object store after publish")?;
         committed = true;
         commit_message = Some(msg.to_string());
@@ -440,15 +469,15 @@ pub(crate) async fn publish_to_registry_directory(
             "previous": previous,
             "images": images,
             "package_file": toml_path
-                .strip_prefix(&dir)
+                .strip_prefix(dir)
                 .unwrap_or(&toml_path)
                 .display()
                 .to_string(),
             "committed": committed,
             "commit_message": commit_message,
-            "current": current_git_branch(&dir)?,
-            "head": current_git_head(&dir)?,
-            "branches": git_branch_entries(&dir)?,
+            "current": current_git_branch(dir)?,
+            "head": current_git_head(dir)?,
+            "branches": git_branch_entries(dir)?,
         }));
     }
 
@@ -466,54 +495,37 @@ pub(crate) async fn publish_to_registry_directory(
 /// Returns an error when package introspection, metadata validation,
 /// provenance signing, documentation generation, or store-graph authoring
 /// fails.
-#[allow(clippy::too_many_arguments)]
 pub(crate) async fn publish_canonical_release_entry(
-    config: &ApmConfig,
-    dir: &Path,
-    registry: &str,
-    store_path: &str,
-    package: &str,
-    version: &str,
-    platform: &str,
-    description: &str,
-    homepage: Option<&str>,
-    license: &str,
-    maintainer: &str,
+    target: &RegistryPublishTarget<'_>,
+    entry: &CanonicalReleaseEntry<'_>,
     provenance_signer: &mut dyn ProvenanceSigner,
-    store: &StoreQueries,
-    printer: &Printer,
 ) -> Result<()> {
-    publish_to_registry_directory(
-        config,
-        dir,
-        registry,
-        store_path,
-        Some(package),
-        Some(version),
-        Some(platform),
-        Some(description),
-        homepage,
-        Some(license),
-        Some(maintainer),
-        false,
-        None,
-        None,
-        &[],
-        &[],
-        &[],
-        &[],
-        &[],
-        false,
-        false,
-        true,
-        None,
-        None,
-        None,
-        Some(provenance_signer),
-        store,
-        printer,
-    )
-    .await
+    let request = PublishRequest {
+        store_path: entry.store_path,
+        name_override: Some(entry.package),
+        version_override: Some(entry.version),
+        platform_override: Some(entry.platform),
+        description: Some(entry.description),
+        homepage: entry.homepage,
+        license: Some(entry.license),
+        maintainer: Some(entry.maintainer),
+        sysroot: false,
+        previous: None,
+        source_drv: None,
+        image_payload_paths: &[],
+        image_disk_paths: &[],
+        image_info_paths: &[],
+        image_formats: &[],
+        image_contract_schemas: &[],
+        bless: false,
+        no_ca: false,
+        no_commit: true,
+        message: None,
+        key: None,
+        key_id: None,
+        registry: None,
+    };
+    publish_to_registry_directory(target, &request, Some(provenance_signer)).await
 }
 
 /// Loads the store metadata that authoring a release's entries will query.
@@ -602,18 +614,21 @@ pub(crate) fn preload_canonical_release_entries(
 /// Returns an error when the package coordinate is absent or mismatched, the
 /// output path fails publication policy, its target marker disagrees with the
 /// release platform, or catalog/store-graph authoring fails.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn publish_canonical_named_output(
-    dir: &Path,
-    registry: &str,
-    store_path: &str,
-    package: &str,
-    version: &str,
-    platform: &str,
-    output: &str,
+    entry: &CanonicalNamedOutput<'_>,
     store: &StoreQueries,
     printer: &Printer,
 ) -> Result<()> {
+    let CanonicalNamedOutput {
+        dir,
+        registry,
+        store_path,
+        package,
+        version,
+        platform,
+        output,
+    } = *entry;
+
     validate_registry_name(registry)?;
     validate_package_name(package)?;
     ensure_writable_registry_clone(registry, dir)?;
@@ -745,7 +760,7 @@ impl RegistryPublishLock {
                         .lines()
                         .any(|line| line.trim() == format!("pid={}", std::process::id()))
                     {
-                        return Ok(OpenOptions::new().read(true).open(&path)?);
+                        return OpenOptions::new().read(true).open(&path);
                     }
                 }
                 Err(err)

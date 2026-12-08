@@ -10,6 +10,7 @@ use crate::fetch::SurfaceListPage;
 use crate::surface_write::PlacementCopyPolicy;
 
 impl PlacementScanController {
+    #[allow(clippy::too_many_arguments)]
     pub(super) async fn copy_catalogue_objects(
         &self,
         operation: &TopologyOperationRecord,

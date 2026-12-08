@@ -10,7 +10,19 @@ import struct
 import tempfile
 import unittest
 
-from aos_qualification.common import digest
+from aos_qualification.ability import check_detail as ability_check_detail
+from aos_qualification.common import (
+    MAX_I_JSON_INTEGER,
+    canonical,
+    decode_strict_json,
+    digest,
+    raw_hex_digest,
+    read_unique_json,
+    sha256_bytes,
+    unique_object,
+    validate_json_value,
+)
+from aos_qualification.image import CHECK_DETAILS as IMAGE_CHECK_DETAILS
 from aos_qualification.nar import (
     EXPORT_MAGIC,
     NIX_BASE32,
@@ -212,6 +224,62 @@ class ScenarioHelperTests(unittest.TestCase):
             report["case_digest"], digest("aos.release.qualification-case/v2", case)
         )
         self.assertTrue(report["custom"])
+
+
+class CommonAndSubpackageTests(unittest.TestCase):
+    def test_unique_object_and_read_unique_json(self) -> None:
+        self.assertEqual(unique_object([("a", 1), ("b", 2)]), {"a": 1, "b": 2})
+        with self.assertRaises(ValueError):
+            unique_object([("a", 1), ("a", 2)], error_type=ValueError, label="doc")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            doc = pathlib.Path(tmp) / "doc.json"
+            doc.write_text('{"k": 1, "k": 2}', encoding="utf-8")
+            with self.assertRaises(RuntimeError):
+                read_unique_json(doc, label="doc")
+
+            ok_doc = pathlib.Path(tmp) / "ok.json"
+            ok_doc.write_text('{"k": 1}', encoding="utf-8")
+            self.assertEqual(read_unique_json(ok_doc, max_bytes=64), {"k": 1})
+            with self.assertRaises(RuntimeError):
+                read_unique_json(ok_doc, max_bytes=2)
+
+            link = pathlib.Path(tmp) / "link.json"
+            link.symlink_to(ok_doc)
+            with self.assertRaises(ValueError):
+                read_unique_json(
+                    link,
+                    error_type=ValueError,
+                    no_follow_symlink=True,
+                )
+
+    def test_strict_json_validation_and_digests(self) -> None:
+        self.assertEqual(decode_strict_json(b'{"a":1}', "sample"), {"a": 1})
+        with self.assertRaises(RuntimeError):
+            decode_strict_json(b'{"a":1.5}', "float")
+        with self.assertRaises(RuntimeError):
+            decode_strict_json(b'{"a":1,"a":2}', "dup")
+        with self.assertRaises(RuntimeError):
+            validate_json_value(MAX_I_JSON_INTEGER + 1)
+
+        self.assertEqual(
+            sha256_bytes(b"abc"),
+            "sha256:" + hashlib.sha256(b"abc").hexdigest(),
+        )
+        self.assertEqual(
+            raw_hex_digest({"b": 1, "a": 2}, ensure_ascii=True, trailing_newline=True),
+            hashlib.sha256(
+                canonical({"b": 1, "a": 2}, ensure_ascii=True, trailing_newline=True)
+            ).hexdigest(),
+        )
+
+    def test_image_and_ability_subpackages_expose_checks(self) -> None:
+        self.assertIn("uefi-boot", IMAGE_CHECK_DETAILS)
+        self.assertIn("authenticated", ability_check_detail("native-adapter-matrix"))
+        self.assertIn(
+            "container execution surface",
+            ability_check_detail("container-execution-surface-v1-sha256-abc"),
+        )
 
 
 if __name__ == "__main__":

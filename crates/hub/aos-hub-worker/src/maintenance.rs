@@ -9,12 +9,15 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
 
-use anyhow::{bail, ensure, Context as _, Result};
+use anyhow::{Context as _, Result, bail, ensure};
 use aos_hub_db::db::{Database, MirrorSource, RegistryRecord, SurfaceTarget};
 use aos_hub_service::fetch::OriginFetch;
+pub(crate) use aos_hub_service::maintenance::{
+    MirrorSyncBatchReport, due_full_mirror_registry_ids, purge_expired_orgs,
+};
 use aos_hub_service::retention_prune::{RetentionPruneController, RetentionSweepOutcome};
 use aos_hub_service::surface_write::SurfaceWriteProvider;
-use aos_registry_format::object::{decode_loose, parse_tree, ObjectKind, Oid};
+use aos_registry_format::object::{ObjectKind, Oid, decode_loose, parse_tree};
 use aos_registry_format::refs::{parse_head, parse_info_refs};
 use futures_util::StreamExt as _;
 
@@ -36,42 +39,6 @@ pub(crate) struct DatabaseMaintenanceReport {
     pub(crate) errors: Vec<String>,
 }
 
-/// Outcome of one scheduled Worker mirror-sync pass.
-#[derive(Debug, Default, PartialEq, Eq)]
-pub(crate) struct MirrorSyncBatchReport {
-    /// Registry IDs whose full mirror synced successfully.
-    pub(crate) synced: Vec<i64>,
-    /// Registry IDs whose sync attempt failed and was recorded in `mirror_sources`.
-    pub(crate) failed: Vec<i64>,
-}
-
-/// Hard-deletes every soft-deleted organization whose grace window elapsed by `now`.
-///
-/// Mirrors `aos_hub_native::export::purge_expired_orgs`: SQL rows cascade away,
-/// while errors on any single organization are logged without aborting remaining
-/// purgeable organizations.
-///
-/// # Errors
-///
-/// Returns an error if listing purgeable organizations fails.
-pub(crate) async fn purge_expired_orgs(db: &Database, now: i64) -> Result<Vec<String>> {
-    let mut purged = Vec::new();
-    for org in db.list_purgeable_orgs(now).await? {
-        match db.hard_purge_org(org.id, now).await {
-            Ok(true) => purged.push(org.slug),
-            Ok(false) => {}
-            Err(error) => {
-                tracing::warn!(
-                    org = %org.slug,
-                    error = %format!("{error:#}"),
-                    "worker maintenance: purging expired org failed"
-                );
-            }
-        }
-    }
-    Ok(purged)
-}
-
 /// Runs one bounded retention-pruning pass across all expired auth and terminal
 /// operational tables.
 ///
@@ -83,28 +50,6 @@ pub(crate) async fn run_retention_prune(
     now: i64,
 ) -> Result<RetentionSweepOutcome> {
     RetentionPruneController::new(db).run_pass(now).await
-}
-
-/// Reports whether a mirror source is a scheduled full mirror due at `now`.
-///
-/// Pull-through mirrors are served on demand and never scheduled here.
-#[must_use]
-pub(crate) fn is_mirror_due(source: &MirrorSource, now: i64) -> bool {
-    source.mode == "full"
-        && match source.last_sync_at {
-            None => true,
-            Some(last) => now.saturating_sub(last) >= source.schedule_secs,
-        }
-}
-
-/// Selects registry IDs for every full mirror due for synchronization at `now`.
-#[must_use]
-pub(crate) fn due_full_mirror_registry_ids(sources: &[(i64, MirrorSource)], now: i64) -> Vec<i64> {
-    sources
-        .iter()
-        .filter(|(_, source)| is_mirror_due(source, now))
-        .map(|(registry_id, _)| *registry_id)
-        .collect()
 }
 
 /// Executes the database-only Worker maintenance tasks (`retention_prune` and
@@ -154,53 +99,31 @@ pub(crate) async fn sync_due_mirrors(
     surface_write: &Arc<dyn SurfaceWriteProvider>,
     now: i64,
 ) -> MirrorSyncBatchReport {
-    let mut report = MirrorSyncBatchReport::default();
-    let sources = match db.list_mirror_sources().await {
-        Ok(sources) => sources,
-        Err(error) => {
-            tracing::warn!(
-                error = %format!("{error:#}"),
-                "worker maintenance: listing mirror sources failed"
-            );
-            return report;
-        }
-    };
-
-    for registry_id in due_full_mirror_registry_ids(&sources, now) {
-        let registry = match db.registry_by_id(registry_id).await {
-            Ok(Some(registry)) => registry,
-            Ok(None) => continue,
-            Err(error) => {
-                tracing::warn!(
-                    registry_id,
-                    error = %format!("{error:#}"),
-                    "worker maintenance: loading mirror registry failed"
-                );
-                report.failed.push(registry_id);
-                continue;
-            }
-        };
-        let Some((_, source)) = sources.iter().find(|(id, _)| *id == registry_id) else {
-            continue;
-        };
-        match sync_one_full_mirror(db, origin_fetch, surface_write, &registry, source, now).await {
-            Ok(()) => report.synced.push(registry_id),
-            Err(error) => {
-                let detail = format!("{error:#}");
-                tracing::warn!(
-                    slug = %registry.slug,
-                    error = %detail,
-                    "worker maintenance: full mirror sync failed"
-                );
-                let _ = db
-                    .update_mirror_sync(registry.id, now, "failed", Some(&detail), None)
-                    .await;
-                report.failed.push(registry_id);
+    aos_hub_service::maintenance::sync_due_mirrors(db, now, |registry, source| {
+        let db = Arc::clone(db);
+        let origin_fetch = Arc::clone(origin_fetch);
+        let surface_write = Arc::clone(surface_write);
+        async move {
+            match sync_one_full_mirror(&db, &origin_fetch, &surface_write, &registry, &source, now)
+                .await
+            {
+                Ok(()) => Ok(()),
+                Err(error) => {
+                    let detail = format!("{error:#}");
+                    tracing::warn!(
+                        slug = %registry.slug,
+                        error = %detail,
+                        "worker maintenance: full mirror sync failed"
+                    );
+                    let _ = db
+                        .update_mirror_sync(registry.id, now, "failed", Some(&detail), None)
+                        .await;
+                    Err(())
+                }
             }
         }
-    }
-
-    report
+    })
+    .await
 }
 
 async fn sync_one_full_mirror(

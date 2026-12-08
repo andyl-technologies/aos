@@ -8,7 +8,7 @@
   backendConfigurationInputs ? [],
   generatedConfiguration ? [],
 }: let
-  moduleDependencies = import ../../../../lib/packages/module-dependencies.nix;
+  moduleDependencies = lib.packageModuleDependencies;
   discard = value: builtins.unsafeDiscardStringContext (builtins.toString value);
   backendSource = builtins.path {
     path = ../.;

@@ -19,6 +19,7 @@ use aos_registry_format::consumer::PackageMeta;
 /// # Errors
 /// Returns an error for invalid original admission or companion identity,
 /// untrusted or malformed release metadata, failed transport, or cancellation.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn realize_module_upgrades(
     config: &ApmConfig,
     profile: &Profile,

@@ -1,12 +1,9 @@
 ##! libproxy — Automatic proxy configuration library
 {
   lib,
-  mkDerivation,
+  mkMesonPackage,
   fetchurl,
   stdenv,
-  meson,
-  ninja,
-  pkg-config,
   glib,
   util-linux,
   zlib,
@@ -17,7 +14,7 @@
 }: let
   version = "0.5.12";
 in
-  mkDerivation {
+  mkMesonPackage {
     platformSupport = lib.packagePlatform.presets.linuxAndDarwinPublic;
     pname = "libproxy";
     smokeTest = lib.qualification.singleCommandProbe {
@@ -64,7 +61,7 @@ in
       hash = "sha256-ofpVmRmYuApWdFCp6EOCQhpxdqhERslcqqi3LPCfqG8=";
     };
 
-    buildDeps = [meson ninja pkg-config glib.dev glib.tools];
+    extraBuildDeps = [glib.dev glib.tools];
     runtimeDeps =
       [glib]
       ++ lib.optional stdenv.hostPlatform.isLinux util-linux
@@ -76,68 +73,43 @@ in
       ];
     propagatedDeps = [glib curl];
 
-    phases = [
-      {
-        name = "unpack";
-        script = ''
-          tar xf "$src"
-          cd libproxy-${version}
+    postUnpack = ''
+      # Meson receives release sources without Git metadata, so the hook
+      # installer is intentionally inert but must remain executable.
+      chmod +x data/install-git-hook.sh
 
-          # Meson receives release sources without Git metadata, so the hook
-          # installer is intentionally inert but must remain executable.
-          chmod +x data/install-git-hook.sh
+      # Public libproxy headers expose GObject types. Advertise that
+      # requirement to dynamic consumers as well as static consumers.
+      sed -i \
+        "s/requires_private: 'gobject-2.0'/requires: 'gobject-2.0'/" \
+        src/libproxy/meson.build
+    '';
 
-          # Public libproxy headers expose GObject types. Advertise that
-          # requirement to dynamic consumers as well as static consumers.
-          sed -i \
-            "s/requires_private: 'gobject-2.0'/requires: 'gobject-2.0'/" \
-            src/libproxy/meson.build
-        '';
-      }
-      {
-        name = "configure";
-        script =
-          lib.optionalString (stdenv.isCross && stdenv.hostPlatform.isLinux) ''
-            # GLib build tools are native; the backend needs target metadata
-            # and the unversioned linker names in GLib's development output.
-            export PKG_CONFIG_PATH=${glib.dev}/lib/pkgconfig:$PKG_CONFIG_PATH
-            export LDFLAGS="-L${glib.dev}/lib $NIX_LDFLAGS ''${LDFLAGS:-}"
-          ''
-          + ''
-            export PKG_CONFIG_PATH="${gsettings-desktop-schemas}/share/pkgconfig:$PKG_CONFIG_PATH"
-            meson setup build \
-              $mesonFlags \
-              --prefix="$out" \
-              --buildtype=release \
-              -Drelease=true \
-              -Ddocs=false \
-              -Dintrospection=false \
-              -Dvapi=false
-          '';
-      }
-      {
-        name = "build";
-        script = ''
-          PYTHONPATH=${buildPackages.meson}/lib/python3/site-packages \
-            ninja -C build -j"$NIX_BUILD_CORES"
-        '';
-      }
-      {
-        name = "check";
-        script = ''
-          GSETTINGS_SCHEMA_DIR=${gsettings-desktop-schemas}/share/glib-2.0/schemas \
-            PYTHONPATH=${buildPackages.meson}/lib/python3/site-packages \
-            meson test -C build --print-errorlogs
-        '';
-      }
-      {
-        name = "install";
-        script = ''
-          PYTHONPATH=${buildPackages.meson}/lib/python3/site-packages \
-            ninja -C build install
-        '';
-      }
+    preConfigure =
+      lib.optionalString (stdenv.isCross && stdenv.hostPlatform.isLinux) ''
+        # GLib build tools are native; the backend needs target metadata
+        # and the unversioned linker names in GLib's development output.
+        export PKG_CONFIG_PATH=${glib.dev}/lib/pkgconfig:$PKG_CONFIG_PATH
+        export LDFLAGS="-L${glib.dev}/lib $NIX_LDFLAGS ''${LDFLAGS:-}"
+      ''
+      + ''
+        export PKG_CONFIG_PATH="${gsettings-desktop-schemas}/share/pkgconfig:$PKG_CONFIG_PATH"
+      '';
+
+    mesonLibdir = null;
+    mesonFlags = [
+      "-Drelease=true"
+      "-Ddocs=false"
+      "-Dintrospection=false"
+      "-Dvapi=false"
     ];
+
+    doCrossCheck = true;
+    checkPhase = ''
+      GSETTINGS_SCHEMA_DIR=${gsettings-desktop-schemas}/share/glib-2.0/schemas \
+        PYTHONPATH=${buildPackages.meson}/lib/python3/site-packages \
+        meson test -C build --print-errorlogs
+    '';
 
     checks = {
       testing,

@@ -308,8 +308,7 @@ impl Database {
             if let Some(existing) = self
                 .direct_upload_session(deployment, &admission.session_id)
                 .await?
-            {
-                if existing.admission == *admission
+                && existing.admission == *admission
                     && existing.owner == *owner
                     && existing.owner_scope_key == owner_scope_key
                 {
@@ -335,7 +334,6 @@ impl Database {
                     }
                     return Ok(existing);
                 }
-            }
             return Err(error).context("retaining direct admission");
         }
         if let Some(checkpoint) = checkpoint {
@@ -484,7 +482,7 @@ impl Database {
                     code: DirectItemErrorCode::Conflict
                 }
             );
-            self.direct_batch(&record)
+            self.direct_batch(record)
                 .checked_session_batch(&[current_guard(record, now)?])
                 .await?;
             return Ok(());
@@ -496,7 +494,7 @@ impl Database {
         integer(record.resource_version)?
             .checked_add(1)
             .context("direct resource version exhausted")?;
-        self.direct_batch(&record)
+        self.direct_batch(record)
             .checked_session_batch(&[
                 current_guard(record, now)?,
                 Statement::new(

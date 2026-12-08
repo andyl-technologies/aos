@@ -1,15 +1,12 @@
 ##! toml11 — TOML for Modern C++ (header-only)
 {
   lib,
-  mkDerivation,
+  mkCmakePackage,
   fetchurl,
-  gnumake,
-  cmake,
-  ninja,
 }: let
   version = "4.4.0";
 in
-  mkDerivation {
+  mkCmakePackage {
     platformSupport = lib.packagePlatform.presets.linuxAndDarwinPublic;
     pname = "toml11";
     smokeTest = lib.qualification.cCompileProbe {
@@ -44,46 +41,13 @@ in
       hash = "sha256-gVv+Z5KqEaE6EzuG5/D0Xtxdcet49ftmhsScf3krkEk=";
     };
 
-    buildDeps = [
-      gnumake
-      cmake
-      ninja
-    ];
     runtimeDeps = [];
     propagatedDeps = [];
 
-    phases = [
-      {
-        name = "unpack";
-        script = ''
-          tar xf $src
-          cd toml11-${version}
-        '';
-      }
-      {
-        name = "configure";
-        script = ''
-          cmake -S . -B build -G Ninja \
-            $cmakeFlags \
-            -DCMAKE_BUILD_TYPE=Release \
-            -DCMAKE_INSTALL_PREFIX=$out \
-            -DCMAKE_INSTALL_LIBDIR=lib \
-            -Dtoml11_BUILD_TEST=OFF \
-            -Dtoml11_BUILD_EXAMPLES=OFF
-        '';
-      }
-      {
-        name = "build";
-        script = ''
-          ninja -C build -j$NIX_BUILD_CORES
-        '';
-      }
-      {
-        name = "install";
-        script = ''
-          ninja -C build install
-        '';
-      }
+    cmakeGenerator = "Ninja";
+    cmakeFlags = [
+      "-Dtoml11_BUILD_TEST=OFF"
+      "-Dtoml11_BUILD_EXAMPLES=OFF"
     ];
 
     checks = {

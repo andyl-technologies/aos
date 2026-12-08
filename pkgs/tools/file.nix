@@ -1,15 +1,14 @@
 ##! file — determine file type using magic numbers
 {
   lib,
-  mkDerivation,
+  mkAutotoolsPackage,
   fetchurl,
-  gnumake,
   buildPackages,
   stdenv,
 }: let
   version = "5.48";
 in
-  mkDerivation {
+  mkAutotoolsPackage {
     platformSupport = lib.packagePlatform.presets.linuxAndDarwinPublic;
     pname = "file";
     smokeTest = lib.qualification.singleCommandProbe {
@@ -52,38 +51,11 @@ in
       hash = "sha256-7RRlaIOyOjZLQFfAVZXZMlLam8Rz0wEGUZUZ0NoUEoM=";
     };
 
-    buildDeps =
-      [gnumake]
-      ++ (
-        if stdenv.isCross
-        then [buildPackages.file]
-        else []
-      );
+    buildDeps = lib.optional stdenv.isCross buildPackages.file;
     runtimeDeps = [];
     propagatedDeps = [];
 
-    phases = [
-      {
-        name = "unpack";
-        script = ''
-          tar xf $src
-          cd file-${version}
-        '';
-      }
-      {
-        name = "build";
-        script = ''
-          $CONFIG_SHELL ./configure $configureFlags --prefix=$out
-          make -j$NIX_BUILD_CORES
-        '';
-      }
-      {
-        name = "install";
-        script = ''
-          make install
-        '';
-      }
-    ];
+    dontDisableStatic = true;
 
     meta = {
       description = "file — determine file type using magic numbers";

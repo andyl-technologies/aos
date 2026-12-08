@@ -1,16 +1,15 @@
 ##! libnetfilter_queue — Userspace API to packets queued by the kernel packet filter
 {
   lib,
-  mkDerivation,
+  mkAutotoolsPackage,
   fetchurl,
-  gnumake,
   pkg-config,
   libmnl,
   libnfnetlink,
 }: let
   version = "1.0.5";
 in
-  mkDerivation {
+  mkAutotoolsPackage {
     platformSupport = lib.packagePlatform.presets.linuxPublic;
     pname = "libnetfilter_queue";
     smokeTest = lib.qualification.cCompileProbe {
@@ -41,46 +40,14 @@ in
       hash = "sha256-+f88ETBdbgPYFAWVe9wRrqGODTFcPj9I2lOiS6JRufU=";
     };
 
-    buildDeps = [
-      gnumake
-      pkg-config
-    ];
+    buildDeps = [pkg-config];
     runtimeDeps = [
       libmnl
       libnfnetlink
     ];
     propagatedDeps = [];
 
-    phases = [
-      {
-        name = "unpack";
-        script = ''
-          tar xf $src
-          cd libnetfilter_queue-${version}
-        '';
-      }
-      {
-        name = "configure";
-        script = ''
-          ./configure \
-            --prefix=$out \
-            --disable-static \
-            --enable-shared
-        '';
-      }
-      {
-        name = "build";
-        script = ''
-          make -j$NIX_BUILD_CORES
-        '';
-      }
-      {
-        name = "install";
-        script = ''
-          make install
-        '';
-      }
-    ];
+    configureFlags = ["--enable-shared"];
 
     meta = {
       description = "libnetfilter_queue — userspace API to packets queued by the kernel packet filter";

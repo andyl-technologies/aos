@@ -71,11 +71,10 @@ impl Database {
                 .get(&key)
                 .context("authorization scope parent is missing")?;
             let org_id = *org_id;
-            if let Some(Some(child_org)) = expected_org {
-                if org_id != Some(child_org) && key != "instance" {
+            if let Some(Some(child_org)) = expected_org
+                && org_id != Some(child_org) && key != "instance" {
                     bail!("authorization scope parent crosses organization ownership");
                 }
-            }
             expected_org = Some(org_id);
             let parsed = aos_hub_model::domain::Scope::try_parse(&key)
                 .context("authorization scope parent is non-canonical")?;

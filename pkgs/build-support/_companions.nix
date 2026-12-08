@@ -22,7 +22,7 @@
     then throw "Package '${packageName}' sets qualification; declare its smoke test as smokeTest."
     else attrs.smokeTest or null;
 
-  moduleDependencies = import ../../lib/packages/module-dependencies.nix;
+  moduleDependencies = lib.packageModuleDependencies;
 
   # The companion document keeps its `aos.package.qualification` schema and
   # `qualificationDocument`/`qualificationArtifact` names, which published
@@ -99,7 +99,7 @@
     });
 
   deploymentLib = import ../../lib {system = stdenv.hostPlatform.system;};
-  compatibility = import ../../lib/packages/release-compatibility.nix {lib = deploymentLib;};
+  compatibility = deploymentLib.releaseCompatibility;
 
   nativeArtifactsFor = package: let
     packageName = artifactLib.nameFor package;

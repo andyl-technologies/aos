@@ -162,11 +162,10 @@ async fn restore_sqlite_inner(
         // `hard_link` fails atomically with EEXIST if `destination` already exists.
         std::fs::hard_link(&staged_for_publish, &destination)?;
         let _ = std::fs::remove_file(&staged_for_publish);
-        if let Some(parent_dir) = destination.parent().filter(|p| !p.as_os_str().is_empty()) {
-            if let Ok(dir) = std::fs::File::open(parent_dir) {
+        if let Some(parent_dir) = destination.parent().filter(|p| !p.as_os_str().is_empty())
+            && let Ok(dir) = std::fs::File::open(parent_dir) {
                 let _ = dir.sync_all();
             }
-        }
         Ok(())
     })
     .await
@@ -466,11 +465,10 @@ impl StagedSqliteRestore {
         // Create the exact compiled production schema objects (no default seed rows).
         for kind in [ObjectKind::Table, ObjectKind::Index, ObjectKind::View] {
             for definition in catalogue.definitions() {
-                if definition.kind() == kind {
-                    if let Some(sql) = definition.sql() {
+                if definition.kind() == kind
+                    && let Some(sql) = definition.sql() {
                         connection.execute_batch(sql)?;
                     }
-                }
             }
         }
 

@@ -83,23 +83,18 @@ impl LocalStageStore {
         now: SystemTime,
     ) -> Result<StageCacheGcReport> {
         let dry_run = dry_run || aos_registry_client::dry_run::active();
-        let _write_lock;
-        let _preview_lock;
-        if dry_run {
-            _write_lock = None;
-            _preview_lock = match File::open(self.root.join("lock")) {
-                Ok(file) => {
-                    rustix::fs::flock(&file, rustix::fs::FlockOperation::NonBlockingLockExclusive)
-                        .context("another local stage operation is running")?;
-                    Some(file)
-                }
+        let _lock = if dry_run {
+            match File::open(self.root.join("lock")) {
+                Ok(file) => Some(
+                    aos_fs::FileLock::try_lock_exclusive(file)
+                        .context("another local stage operation is running")?,
+                ),
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
                 Err(error) => return Err(error.into()),
-            };
+            }
         } else {
-            _write_lock = Some(self.lock()?);
-            _preview_lock = None;
-        }
+            Some(self.lock()?)
+        };
 
         let timestamp = now.duration_since(SystemTime::UNIX_EPOCH)?.as_secs();
         let revisions = self.retained_revisions_at(timestamp)?;

@@ -8,14 +8,11 @@
 
 use std::collections::BTreeMap;
 
-use crate::mutation::spawn_workflow_task as spawn_local;
 use leptos::ev::SubmitEvent;
 use leptos::prelude::*;
 
-use crate::components::{
-    CopyButton, EmptyState, HashValue, InlineError, ReviewedPlanCard, StatusBadge,
-};
-use crate::mutation::{idempotency_key, watch_draft, PendingPlan};
+use crate::components::{CopyButton, EmptyState, HashValue, InlineError, PlanReview, StatusBadge};
+use crate::mutation::{PendingPlan, PlanState, idempotency_key, watch_draft};
 use crate::transport::{ApiClient, TransportError};
 
 /// Identifies the resource whose signing settings are being edited.
@@ -379,16 +376,21 @@ fn EnrollKey(client: ApiClient, context: SigningContext) -> impl IntoView {
     let on_plan = move |event: SubmitEvent| {
         event.prevent_default();
         let raw_key = public_key.get_untracked();
-        let (canonical_key, computed_fp) = match crate::formatting::compute_ed25519_fingerprint(&raw_key) {
-            Ok(pair) => pair,
-            Err(detail) => {
-                error.set(Some(detail));
-                return;
-            }
-        };
+        let (canonical_key, computed_fp) =
+            match crate::formatting::compute_ed25519_fingerprint(&raw_key) {
+                Ok(pair) => pair,
+                Err(detail) => {
+                    error.set(Some(detail));
+                    return;
+                }
+            };
         let submitted_fp = {
             let current = fingerprint.get_untracked().trim().to_ascii_lowercase();
-            if current.is_empty() { computed_fp } else { current }
+            if current.is_empty() {
+                computed_fp
+            } else {
+                current
+            }
         };
         let key = idempotency_key("signing-key-enroll");
         let request = aos_hub_api::PlanSigningKeyMutationRequest {
@@ -400,24 +402,19 @@ fn EnrollKey(client: ApiClient, context: SigningContext) -> impl IntoView {
             expected_resource_version: String::new(),
             idempotency_key: key.clone(),
         };
-        begin_plan(
+        PlanState::from_signals(pending, error, busy).begin(
             plan_client.clone(),
             aos_hub_api::SIGNING_KEY_SERVICE_PLAN_ENROLL_SIGNING_KEY_PATH,
             request,
             key,
-            pending,
-            error,
-            busy,
             Some(draft_epoch),
         );
     };
-    let apply = apply::<aos_hub_api::SigningKeyResponse>(
-        client,
-        aos_hub_api::SIGNING_KEY_SERVICE_ENROLL_SIGNING_KEY_PATH,
-        pending,
-        error,
-        busy,
-    );
+    let apply = PlanState::from_signals(pending, error, busy)
+        .apply_topology::<aos_hub_api::SigningKeyResponse>(
+            client,
+            aos_hub_api::SIGNING_KEY_SERVICE_ENROLL_SIGNING_KEY_PATH,
+        );
 
     view! {
         <section class="subworkflow">
@@ -564,14 +561,11 @@ fn KeyLifecycle(client: ApiClient, keys: Vec<aos_hub_api::SigningKey>) -> impl I
             idempotency_key: key.clone(),
         };
         retire_pending.set(None);
-        begin_plan(
+        PlanState::from_signals(rotate_pending, error, busy).begin(
             rotate_client.clone(),
             aos_hub_api::SIGNING_KEY_SERVICE_PLAN_ROTATE_SIGNING_KEY_PATH,
             request,
             key,
-            rotate_pending,
-            error,
-            busy,
             Some(rotate_epoch),
         );
     };
@@ -591,31 +585,24 @@ fn KeyLifecycle(client: ApiClient, keys: Vec<aos_hub_api::SigningKey>) -> impl I
             idempotency_key: key.clone(),
         };
         rotate_pending.set(None);
-        begin_plan(
+        PlanState::from_signals(retire_pending, error, busy).begin(
             retire_client.clone(),
             aos_hub_api::SIGNING_KEY_SERVICE_PLAN_RETIRE_SIGNING_KEY_PATH,
             request,
             key,
-            retire_pending,
-            error,
-            busy,
             Some(retire_epoch),
         );
     };
 
-    let apply_rotate = apply::<aos_hub_api::SigningKeyResponse>(
+    let apply_rotate = PlanState::from_signals(rotate_pending, error, busy)
+        .apply_topology::<aos_hub_api::SigningKeyResponse>(
         client.clone(),
         aos_hub_api::SIGNING_KEY_SERVICE_ROTATE_SIGNING_KEY_PATH,
-        rotate_pending,
-        error,
-        busy,
     );
-    let apply_retire = apply::<aos_hub_api::SigningKeyResponse>(
+    let apply_retire = PlanState::from_signals(retire_pending, error, busy)
+        .apply_topology::<aos_hub_api::SigningKeyResponse>(
         client,
         aos_hub_api::SIGNING_KEY_SERVICE_RETIRE_SIGNING_KEY_PATH,
-        retire_pending,
-        error,
-        busy,
     );
 
     view! {
@@ -806,24 +793,19 @@ fn SigningUsageEditor(
             expected_resource_version: expected_version.clone(),
             idempotency_key: key.clone(),
         };
-        begin_plan(
+        PlanState::from_signals(pending, error, busy).begin(
             plan_client.clone(),
             aos_hub_api::SIGNING_KEY_SERVICE_PLAN_SET_SIGNING_KEY_USAGE_PATH,
             request,
             key,
-            pending,
-            error,
-            busy,
             Some(draft_epoch),
         );
     };
-    let apply = apply::<aos_hub_api::SigningKeyUsageResponse>(
-        client,
-        aos_hub_api::SIGNING_KEY_SERVICE_SET_SIGNING_KEY_USAGE_PATH,
-        pending,
-        error,
-        busy,
-    );
+    let apply = PlanState::from_signals(pending, error, busy)
+        .apply_topology::<aos_hub_api::SigningKeyUsageResponse>(
+            client,
+            aos_hub_api::SIGNING_KEY_SERVICE_SET_SIGNING_KEY_USAGE_PATH,
+        );
 
     view! {
         {current.clone().map(|usage| view! {
@@ -880,93 +862,4 @@ fn SigningUsageEditor(
         {move || error.get().map(|detail| view! { <InlineError detail=detail/> })}
         <PlanReview pending=pending busy=busy on_apply=apply/>
     }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn begin_plan<RequestMessage>(
-    client: ApiClient,
-    path: &'static str,
-    request: RequestMessage,
-    key: String,
-    pending: RwSignal<Option<PendingPlan>>,
-    error: RwSignal<Option<String>>,
-    busy: RwSignal<bool>,
-    draft_epoch: Option<RwSignal<u64>>,
-) where
-    RequestMessage: serde::Serialize + 'static,
-{
-    let planned_epoch = draft_epoch.map(|epoch| epoch.get_untracked());
-    error.set(None);
-    pending.set(None);
-    busy.set(true);
-
-    spawn_local(async move {
-        let result = client
-            .call(path, &request)
-            .await
-            .map_err(|failure| failure.to_string())
-            .and_then(|response| PendingPlan::from_response(response, key));
-        let is_current = draft_epoch
-            .zip(planned_epoch)
-            .is_none_or(|(epoch, planned)| epoch.get_untracked() == planned);
-        if is_current {
-            match result {
-                Ok(reviewed) => pending.set(Some(reviewed)),
-                Err(detail) => error.set(Some(detail)),
-            }
-        }
-        busy.set(false);
-    });
-}
-
-fn apply<ResponseMessage>(
-    client: ApiClient,
-    path: &'static str,
-    pending: RwSignal<Option<PendingPlan>>,
-    error: RwSignal<Option<String>>,
-    busy: RwSignal<bool>,
-) -> Callback<()>
-where
-    ResponseMessage: serde::de::DeserializeOwned + 'static,
-{
-    Callback::new(move |()| {
-        let Some(reviewed) = pending.get_untracked() else {
-            return;
-        };
-        let client = client.clone();
-        busy.set(true);
-
-        spawn_local(async move {
-            match client
-                .call::<_, ResponseMessage>(path, &reviewed.topology_apply())
-                .await
-            {
-                Ok(_) => reload(),
-                Err(failure) => error.set(Some(failure.to_string())),
-            }
-            busy.set(false);
-        });
-    })
-}
-
-#[component]
-fn PlanReview(
-    pending: RwSignal<Option<PendingPlan>>,
-    busy: RwSignal<bool>,
-    on_apply: Callback<()>,
-) -> impl IntoView {
-    view! {
-        {move || pending.get().map(|reviewed| view! {
-            <ReviewedPlanCard
-                plan=reviewed.plan
-                applying=busy.get()
-                on_apply=on_apply
-                on_cancel=Callback::new(move |()| pending.set(None))
-            />
-        })}
-    }
-}
-
-fn reload() {
-    crate::app::refresh();
 }

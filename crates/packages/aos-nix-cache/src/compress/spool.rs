@@ -188,10 +188,10 @@ fn create_spool_file() -> Result<File> {
     if let Ok(file) = create_spool_file_in(&preferred) {
         return Ok(file);
     }
-    if preferred != Path::new(FALLBACK_DISK_SPOOL_DIR) {
-        if let Ok(file) = create_spool_file_in(Path::new(FALLBACK_DISK_SPOOL_DIR)) {
-            return Ok(file);
-        }
+    if preferred != Path::new(FALLBACK_DISK_SPOOL_DIR)
+        && let Ok(file) = create_spool_file_in(Path::new(FALLBACK_DISK_SPOOL_DIR))
+    {
+        return Ok(file);
     }
     // Last-resort fallback for hermetic build sandboxes where both $HOME and
     // /var/tmp are read-only or absent and $TMPDIR points at the build scratch dir.

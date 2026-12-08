@@ -17,7 +17,6 @@ pub mod fmt;
 pub mod gc;
 pub mod graph;
 pub mod hub;
-pub(crate) mod hub_container;
 pub mod image;
 pub(crate) mod input;
 pub mod lint;

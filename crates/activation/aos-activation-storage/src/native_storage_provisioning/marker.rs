@@ -45,11 +45,9 @@ pub(super) fn checked_marker(
             rustix::fs::major(number),
             rustix::fs::minor(number)
         );
-        let mounts = fs::read_to_string("/proc/self/mountinfo")?;
+        let mounts = aos_boot_media::mountinfo::read_current()?;
         ensure!(
-            !mounts
-                .lines()
-                .any(|line| line.split_ascii_whitespace().nth(2) == Some(device_number.as_str())),
+            !aos_boot_media::mountinfo::is_device_mounted(&mounts, &device_number),
             "refusing to relabel a mounted provisioning marker"
         );
     }

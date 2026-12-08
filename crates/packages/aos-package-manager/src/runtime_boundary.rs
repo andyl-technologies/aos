@@ -162,13 +162,13 @@ pub fn validate_read_only_runtime(command_is_read_only: bool) -> Result<()> {
 /// Ordinary package and configuration commands are admitted here. Their
 /// ability graphs validate the handlers required by the selected environment.
 fn requires_host_runtime(command: &PackageCommand) -> bool {
-    match command {
-        PackageCommand::Image { .. } => true,
-        PackageCommand::Attest {
-            command: AttestCommand::Quote { .. },
-        } => true,
-        _ => false,
-    }
+    matches!(
+        command,
+        PackageCommand::Image { .. }
+            | PackageCommand::Attest {
+                command: AttestCommand::Quote { .. },
+            }
+    )
 }
 
 /// Returns whether a command is observational with respect to user state.

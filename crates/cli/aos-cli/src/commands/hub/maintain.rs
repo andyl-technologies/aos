@@ -240,13 +240,13 @@ async fn run_scan_cmd(printer: &Printer, command: &HubMaintainScanCmd) -> Result
                     idempotency_key: fresh_idempotency_key("scan-retry"),
                 })
                 .await?;
-            if !print_proto_json(printer, "maintain.scan.retry", &resp)? {
-                if let Some(scan) = &resp.scan {
-                    printer.success(&format!(
-                        "retried as scan {} ({})",
-                        scan.scan_id, scan.state
-                    ));
-                }
+            if !print_proto_json(printer, "maintain.scan.retry", &resp)?
+                && let Some(scan) = &resp.scan
+            {
+                printer.success(&format!(
+                    "retried as scan {} ({})",
+                    scan.scan_id, scan.state
+                ));
             }
             Ok(())
         }

@@ -1,0 +1,136 @@
+load(":unix_cc_toolchain_config.bzl", "cc_toolchain_config")
+load("@rules_cc//cc:defs.bzl", "cc_toolchain", "cc_toolchain_suite")
+@rulesJavaRuntimeLoad@
+package(default_visibility = ["//visibility:public"])
+
+platform(
+    name = "target-platform",
+    constraint_values = [
+        "@platforms//cpu:@darwinBazelCpuConstraint@",
+        "@platforms//os:osx",
+    ],
+)
+
+filegroup(name = "empty")
+filegroup(
+    name = "compiler-files",
+    srcs = [
+        "AOSBazelFoundation.h",
+        "compiler",
+        "unix_cc_toolchain_config.bzl",
+    ] + glob([
+        "frameworks/**",
+        "include/**",
+    ]),
+)
+
+# Java compilation executes with @local_jdk on Linux, but java_binary
+# analysis also requires a runtime compatible with the Darwin target.
+# bazel_nojdk never embeds this JDK; the installed bazelrc selects the AOS
+# Darwin JDK when the resulting Bazel runs on its host.
+java_runtime(
+    name = "darwin-java-runtime",
+    java_home = "@openjdk21@",
+    version = 21,
+)
+config_setting(
+    name = "darwin-java-runtime-setting",
+    values = {"java_runtime_version": "@bootstrapJavaRuntime@"},
+)
+toolchain(
+    name = "darwin-java-runtime-toolchain",
+    target_compatible_with = [
+        "@platforms//cpu:@darwinBazelCpuConstraint@",
+        "@platforms//os:osx",
+    ],
+    target_settings = [":darwin-java-runtime-setting"],
+    toolchain = ":darwin-java-runtime",
+    toolchain_type = "@bazel_tools//tools/jdk:runtime_toolchain_type",
+)
+
+cc_toolchain_suite(
+    name = "toolchain",
+    toolchains = {
+        "@darwinBazelCpu@": ":cc-compiler",
+        "@darwinBazelCpu@|clang": ":cc-compiler",
+    },
+)
+
+cc_toolchain(
+    name = "cc-compiler",
+    toolchain_identifier = "aos-@darwinBazelCpu@",
+    toolchain_config = ":config",
+    all_files = ":compiler-files",
+    ar_files = ":compiler-files",
+    as_files = ":compiler-files",
+    compiler_files = ":compiler-files",
+    dwp_files = ":empty",
+    linker_files = ":compiler-files",
+    objcopy_files = ":compiler-files",
+    strip_files = ":compiler-files",
+    supports_header_parsing = 1,
+    supports_param_files = 1,
+)
+
+toolchain(
+    name = "registered-toolchain",
+    exec_compatible_with = [
+        "@platforms//cpu:x86_64",
+        "@platforms//os:linux",
+    ],
+    target_compatible_with = [
+        "@platforms//cpu:@darwinBazelCpuConstraint@",
+        "@platforms//os:osx",
+    ],
+    toolchain = ":cc-compiler",
+    toolchain_type = "@bazel_tools//tools/cpp:toolchain_type",
+)
+
+cc_toolchain_config(
+    name = "config",
+    cpu = "@darwinBazelCpu@",
+    compiler = "clang",
+    toolchain_identifier = "aos-@darwinBazelCpu@",
+    host_system_name = "x86_64-unknown-linux-gnu",
+    target_system_name = "@darwinTargetTriple@",
+    target_libc = "macosx",
+    abi_version = "darwin",
+    abi_libc_version = "darwin",
+    builtin_sysroot = "@stdenvSdk@",
+    cxx_builtin_include_directories = [
+        "@stdenvDarwinRuntimes@/include/c++/v1",
+        "@stdenvCc@/lib/clang/aos-darwin/include",
+        "@buildLlvm@/lib/clang/@llvmMajor@/include",
+        "@stdenvSdk@/usr/include",
+        "@stdenvSdk@/System/Library/Frameworks",
+    ],
+    tool_paths = {
+        "ar": "@stdenvCc@/bin/ar",
+        "c++filt": "@buildLlvm@/bin/llvm-cxxfilt",
+        "cpp": "@stdenvCc@/bin/cc",
+        "dwp": "@buildLlvm@/bin/llvm-dwp",
+        "gcc": "compiler",
+        "gcov": "@buildLlvm@/bin/llvm-cov",
+        "ld": "compiler",
+        "llvm-cov": "@buildLlvm@/bin/llvm-cov",
+        "llvm-profdata": "@buildLlvm@/bin/llvm-profdata",
+        "nm": "@stdenvCc@/bin/nm",
+        "objcopy": "@stdenvCc@/bin/objcopy",
+        "objdump": "@stdenvCc@/bin/objdump",
+        "strip": "@stdenvCc@/bin/strip",
+    },
+    compile_flags = ["-Iaos-darwin-toolchain/include"@darwinMdnsCompileFlags@],
+    dbg_compile_flags = ["-g"],
+    opt_compile_flags = ["-O2", "-DNDEBUG"],
+    conly_flags = [],
+    cxx_flags = ["-stdlib=libc++"],
+    link_flags = ["-Faos-darwin-toolchain/frameworks"],
+    archive_flags = [],
+    link_libs = [],
+    opt_link_flags = [],
+    unfiltered_compile_flags = [],
+    coverage_compile_flags = [],
+    coverage_link_flags = [],
+    supports_start_end_lib = False,
+    extra_flags_per_feature = {},
+)

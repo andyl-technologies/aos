@@ -195,11 +195,11 @@ pub(super) fn short_label(store_path: &str) -> String {
     store_path
         .rsplit('/')
         .next()
-        .and_then(|basename| {
+        .map(|basename| {
             if basename.len() >= 33 {
-                Some(basename[33..].to_string())
+                basename[33..].to_string()
             } else {
-                Some(basename.to_string())
+                basename.to_string()
             }
         })
         .unwrap_or_else(|| store_path.to_string())

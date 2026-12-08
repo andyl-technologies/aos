@@ -10,7 +10,7 @@ Where in the code: the three relationships are the `integration_*.rs` and
 `retention_*.rs` operations in
 `crates/hub/aos-hub-service/src/service/operations/caches/`; retention
 subscriptions, refreshes, and root reasons are persisted by
-`crates/hub/aos-hub-db/src/db/gc_topology.rs`.
+`crates/hub/aos-hub-db/src/db/gc_topology/`.
 
 ## Independent resources
 

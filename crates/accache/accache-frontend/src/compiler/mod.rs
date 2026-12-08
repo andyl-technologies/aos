@@ -20,13 +20,15 @@
 //! and driver-specific argument extraction for [`gcc`], [`clang`], and [`rust`].
 
 #[macro_use]
-mod counted_array;
-#[macro_use]
 pub mod args;
 #[macro_use]
 mod types;
 pub use types::*;
+/// Shared C/C++ parsed argument structures and compiler-kind discriminants.
 pub mod c;
-pub mod gcc;
+/// Clang-specific compiler flag tables and profile-path resolution.
 pub mod clang;
+/// GCC compiler flag tables, `@file` response expansion, and argument parser.
+pub mod gcc;
+/// `rustc` compiler flag tables, response-file expansion, and argument parser.
 pub mod rust;

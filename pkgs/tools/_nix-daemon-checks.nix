@@ -6,7 +6,7 @@
   testing,
   ...
 }: let
-  artifactLib = import ../../lib/packages/artifacts.nix {};
+  artifactLib = lib.packageArtifacts;
   artifact = name: package: {
     inherit name;
     version = "1.0.0";

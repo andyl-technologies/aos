@@ -1,6 +1,6 @@
 ##! Wayland client/server libraries, scanner and EGL integration
 {
-  mkDerivation,
+  mkMesonPackage,
   gcc-libs,
   buildPackages,
   stdenv,
@@ -12,7 +12,7 @@
 }: let
   version = "1.23.1";
 in
-  mkDerivation {
+  mkMesonPackage {
     platformSupport = lib.packagePlatform.presets.linuxPublic;
     pname = "wayland";
     inherit version;
@@ -22,12 +22,8 @@ in
       hash = "sha256-hk+yqDmeLQ7DnVbp2bdTwJN3W+rcYCLOgfRBkpqB5e0=";
     };
 
-    buildDeps =
+    extraBuildDeps =
       [
-        buildPackages.meson
-        buildPackages.ninja
-        buildPackages.pkg-config
-        buildPackages.python3
         buildPackages.doxygen
         buildPackages.graphviz
         buildPackages.xmlto
@@ -41,54 +37,21 @@ in
     runtimeDeps = [expat libffi libxml2 gcc-libs];
     propagatedDeps = [expat libffi libxml2];
 
-    phases =
-      [
-        {
-          name = "unpack";
-          script = ''
-            tar xf "$src"
-            cd wayland-${version}
-            sed -i "1s|.*|#!${buildPackages.python3}/bin/python3|" doc/doxygen/gen-doxygen.py
-          '';
-        }
-        {
-          name = "configure";
-          script = ''
-            # glibc loads libgcc_s when pthread cancellation unwinds. Retain
-            # that runtime even when ordinary code has no explicit reference.
-            meson setup build $mesonFlags --prefix="$out" --libdir=lib \
-              --buildtype=release \
-              '-Dc_link_args=-Wl,--push-state,--no-as-needed,-l:libgcc_s.so.1,--pop-state'
-          '';
-        }
-        {
-          name = "build";
-          script = ''
-            PYTHONPATH="${buildPackages.meson}/lib/python3/site-packages" \
-              ninja -C build -j"$NIX_BUILD_CORES"
-          '';
-        }
-      ]
-      ++ lib.optionals (!stdenv.isCross) [
-        {
-          name = "check";
-          script = ''
-            PYTHONPATH="${buildPackages.meson}/lib/python3/site-packages" \
-              meson test -C build --print-errorlogs
-          '';
-        }
-      ]
-      ++ [
-        {
-          name = "install";
-          script = ''
-            PYTHONPATH="${buildPackages.meson}/lib/python3/site-packages" \
-              ninja -C build install
-            mkdir -p "$out/share/licenses/wayland"
-            cp COPYING "$out/share/licenses/wayland/"
-          '';
-        }
-      ];
+    postUnpack = ''
+      sed -i "1s|.*|#!${buildPackages.python3}/bin/python3|" doc/doxygen/gen-doxygen.py
+    '';
+
+    # glibc loads libgcc_s when pthread cancellation unwinds. Retain
+    # that runtime even when ordinary code has no explicit reference.
+    mesonFlags = [
+      "-Dc_link_args=-Wl,--push-state,--no-as-needed,-l:libgcc_s.so.1,--pop-state"
+    ];
+    doCheck = true;
+
+    postInstall = ''
+      mkdir -p "$out/share/licenses/wayland"
+      cp COPYING "$out/share/licenses/wayland/"
+    '';
 
     meta = {
       description = "Wayland client/server libraries, scanner and EGL integration";

@@ -7,7 +7,7 @@ package(default_visibility = ["//visibility:public"])
 PACKAGE = aos_rust_package(
     name = "aos-hub-ui",
     version = "0.1.0",
-    edition = "2021",
+    edition = "2024",
     license_expression = "Apache-2.0",
     license_domain = "apache-host",
     description = "Shared Hub navigation, routes, and presentation values",
@@ -25,8 +25,6 @@ rust_test(
     name = "aos_hub_ui_test",
     compile_data = [
         "//crates/hub/aos-hub-api:contracts",
-        "//crates/hub/aos-hub-console:console_srcs",
-        "//crates/hub/aos-hub-service:static_assets",
     ],
     crate = ":aos_hub_ui",
     deps = ["@aos_crates//:serde_json"],

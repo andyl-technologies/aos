@@ -342,6 +342,7 @@ fn publish_removal(
 // Helper functions
 
 /// Build the JSON document for `apm remove`/`autoremove` results.
+#[allow(clippy::too_many_arguments)]
 fn remove_result_json(
     action: &str,
     status: &str,

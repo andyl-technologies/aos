@@ -184,22 +184,21 @@ Durable Object may still cache parse results or coordinate work for one
 immutable store object; its lifecycle and correctness rules are specified in
 [object compute and lifecycle](object-compute-and-lifecycle.md).
 
-The main implementation seams in the current tree are:
+The main implementation entry points are:
 
-- `crates/hub/aos-hub-worker/src/lib.rs`: split the Worker entry into explicit
-  Worker-only and hybrid dispatch. Reuse its route classification and safe
-  public-cache rules where they apply; hybrid control requests go to Native
-  instead of a request-execution Durable Object.
-- `crates/hub/aos-hub-native/src/server.rs`: keep the shared service/router and add a
-  verified hybrid ingress context. Configure hybrid storage and coordination
-  ports without weakening native-only operation.
-- `crates/hub/aos-hub-native/src/main.rs`: configure hybrid serving with PostgreSQL,
-  stable service identities, a private Native origin, and matching Worker
-  console capabilities before opening the Native listener. Keep native-only
-  SQLite configuration separate.
-- `crates/hub/aos-hub-db/src/backend/sqlx.rs`: use its PostgreSQL backend as
-  the SQL starting point, then qualify migrations and transaction semantics
-  against PostgreSQL in the complete Hub service.
+- `crates/hub/aos-hub-worker/src/lib.rs`: dispatches explicitly between
+  `worker_only` and `hybrid` topologies (`HUB_TOPOLOGY`), applying route
+  classification and safe public-cache rules while forwarding hybrid control
+  requests to Native rather than a request-execution Durable Object.
+- `crates/hub/aos-hub-native/src/server.rs`: mounts the shared service/router
+  with a verified hybrid ingress context and hybrid storage/coordination ports
+  while keeping native-only operation intact.
+- `crates/hub/aos-hub-native/src/main.rs`: configures hybrid serving
+  (`--topology hybrid`) with PostgreSQL, stable service identities, a private
+  Native origin, and matching Worker console capabilities before opening the
+  Native listener, separately from native-only SQLite configuration.
+- `crates/hub/aos-hub-db/src/backend/sqlx.rs`: implements the PostgreSQL
+  backend, migrations, and transaction semantics used by the hybrid Native Hub.
 
 ## Failure behavior
 

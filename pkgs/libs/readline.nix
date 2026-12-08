@@ -1,9 +1,8 @@
 ##! readline — GNU Readline library
 {
   lib,
-  mkDerivation,
+  mkAutotoolsPackage,
   fetchurl,
-  gnumake,
   patch,
   ncurses,
   stdenv,
@@ -25,7 +24,7 @@
     })
   ];
 in
-  mkDerivation {
+  mkAutotoolsPackage {
     platformSupport = lib.packagePlatform.presets.linuxAndDarwinPublic;
     pname = "readline";
     smokeTest = lib.qualification.cCompileProbe {
@@ -58,61 +57,26 @@ in
       hash = "sha256-/lODIERngozUle6NHTwDen66E4nCK8agQfYnl2+QYcw=";
     };
 
-    buildDeps = [gnumake patch];
+    buildDeps = [patch];
     runtimeDeps = [ncurses];
     propagatedDeps = [ncurses];
 
-    phases = [
-      {
-        name = "unpack";
-        script = ''
-          tar xf $src
-          cd readline-${sourceVersion}
-        '';
-      }
-      {
-        name = "patch";
-        script = ''
-          for patchFile in ${builtins.concatStringsSep " " readlinePatches}; do
-            patch -p0 < "$patchFile"
-          done
-        '';
-      }
-      {
-        name = "configure";
-        script = ''
-          ${
-            if stdenv.hostPlatform.isDarwin
-            then ''
-              # Mach-O debug symbols retain compilation and object paths even
-              # after stripping. Remap the sandbox prefix at compile time so
-              # cached libraries contain no ephemeral /build references.
-              export CFLAGS="''${CFLAGS:-} -ffile-prefix-map=$PWD=. -fdebug-prefix-map=$PWD=. -fdebug-compilation-dir=."
-            ''
-            else ""
-          }
-
-          ./configure \
-            $configureFlags \
-            --prefix=$out \
-            --enable-shared \
-            --disable-static \
-            --with-curses
-        '';
-      }
-      {
-        name = "build";
-        script = ''
-          make -j$NIX_BUILD_CORES SHLIB_LIBS="-lncursesw"
-        '';
-      }
-      {
-        name = "install";
-        script = ''
-          make install SHLIB_LIBS="-lncursesw"
-        '';
-      }
+    postPatch = ''
+      for patchFile in ${builtins.concatStringsSep " " readlinePatches}; do
+        patch -p0 < "$patchFile"
+      done
+    '';
+    preConfigure = lib.optionalString stdenv.hostPlatform.isDarwin ''
+      # Mach-O debug symbols retain compilation and object paths even
+      # after stripping. Remap the sandbox prefix at compile time so
+      # cached libraries contain no ephemeral /build references.
+      export CFLAGS="''${CFLAGS:-} -ffile-prefix-map=$PWD=. -fdebug-prefix-map=$PWD=. -fdebug-compilation-dir=."
+    '';
+    configureFlags = [
+      "--enable-shared"
+      "--with-curses"
     ];
+    makeFlags = [''SHLIB_LIBS="-lncursesw"''];
 
     meta = {
       description = "GNU Readline — command line editing library";

@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use anyhow::{Context as _, Result, ensure};
+use aos_boot_media::mountinfo;
 
 use crate::lower::{Tools, validate};
 use crate::model::Lower;
@@ -48,27 +49,22 @@ fn mount_id(path: &Path) -> Result<u64> {
 
 fn mounted_at(path: &Path, filesystem: &str, marker: &str) -> Result<bool> {
     let id = mount_id(path)?;
-    let topology = fs::read_to_string("/proc/self/mountinfo")?;
-    Ok(topology.lines().any(|line| {
-        let Some((fields, mounted)) = line.split_once(" - ") else {
-            return false;
-        };
-        fields
-            .split_whitespace()
-            .next()
-            .and_then(|value| value.parse::<u64>().ok())
-            == Some(id)
-            && fields.split_whitespace().nth(4) == path.to_str()
-            && mounted.split_whitespace().next() == Some(filesystem)
-            && mounted.contains(marker)
+    let mounts = mountinfo::read_current()?;
+    Ok(mounts.iter().any(|entry| {
+        entry.mount_id == id
+            && Some(entry.mount_point.as_str()) == path.to_str()
+            && entry.fs_type == filesystem
+            && (marker.is_empty()
+                || entry.source.contains(marker)
+                || entry.super_options.contains(marker))
     }))
 }
 
 fn erofs_mounted_at(path: &Path, image: &Path) -> Result<bool> {
     let id = mount_id(path)?;
-    let topology = fs::read_to_string("/proc/self/mountinfo")?;
+    let mounts = mountinfo::read_current()?;
     Ok(erofs_mount_matches_in(
-        &topology,
+        &mounts,
         id,
         path,
         image,
@@ -76,36 +72,23 @@ fn erofs_mounted_at(path: &Path, image: &Path) -> Result<bool> {
     ))
 }
 
-/// Checks whether `mountinfo` reports `mountpoint` (with `mnt_id`) as an EROFS
+/// Checks whether `mounts` reports `mountpoint` (with `mnt_id`) as an EROFS
 /// mount backed by `image`, resolving `/dev/loopN` via `<sys_block_root>/loopN/loop/backing_file`.
 fn erofs_mount_matches_in(
-    mountinfo: &str,
+    mounts: &[mountinfo::MountEntry],
     mnt_id: u64,
     mountpoint: &Path,
     image: &Path,
     sys_block_root: &Path,
 ) -> bool {
-    mountinfo.lines().any(|line| {
-        let Some((fields, mounted)) = line.split_once(" - ") else {
-            return false;
-        };
-        if fields
-            .split_whitespace()
-            .next()
-            .and_then(|value| value.parse::<u64>().ok())
-            != Some(mnt_id)
-            || fields.split_whitespace().nth(4) != mountpoint.to_str()
+    mounts.iter().any(|entry| {
+        if entry.mount_id != mnt_id
+            || Some(entry.mount_point.as_str()) != mountpoint.to_str()
+            || entry.fs_type != "erofs"
         {
             return false;
         }
-        let mut mounted_fields = mounted.split_whitespace();
-        if mounted_fields.next() != Some("erofs") {
-            return false;
-        }
-        let Some(source) = mounted_fields.next() else {
-            return false;
-        };
-        let source_path = Path::new(source);
+        let source_path = Path::new(&entry.source);
         if same_backing_file(source_path, image) {
             return true;
         }
@@ -277,37 +260,18 @@ pub fn remove(lower: &Lower, umount: &Path) -> Result<()> {
 }
 
 fn visible_upper_root() -> Result<PathBuf> {
-    let stat = rustix::fs::statx(
-        rustix::fs::CWD,
-        "/etc",
-        rustix::fs::AtFlags::NO_AUTOMOUNT,
-        rustix::fs::StatxFlags::MNT_ID,
-    )?;
-    let topology = fs::read_to_string("/proc/self/mountinfo")?;
-    for line in topology.lines() {
-        let Some((fields, mounted)) = line.split_once(" - ") else {
-            continue;
-        };
-        if fields
-            .split_whitespace()
-            .next()
-            .and_then(|value| value.parse::<u64>().ok())
-            != Some(stat.stx_mnt_id)
-        {
+    let id = mount_id(Path::new("/etc"))?;
+    let mounts = mountinfo::read_current()?;
+    for entry in mounts {
+        if entry.mount_id != id {
             continue;
         }
         ensure!(
-            mounted.split_whitespace().next() == Some("overlay"),
+            entry.fs_type == "overlay",
             "restored OS configuration is not an overlay"
         );
-        let upper = mounted
-            .split_whitespace()
-            .nth(2)
-            .and_then(|options| {
-                options
-                    .split(',')
-                    .find_map(|option| option.strip_prefix("upperdir="))
-            })
+        let upper = entry
+            .super_option_value("upperdir")
             .ok_or_else(|| anyhow::anyhow!("restored overlay has no upper directory"))?;
         let root = Path::new(upper)
             .parent()
@@ -469,33 +433,33 @@ mod tests {
         .unwrap();
 
         let mountpoint = Path::new("/run/etc/native-config-abc/etc");
-        let mountinfo = format!(
+        let mounts = mountinfo::parse(&format!(
             "42 17 7:7 / {} ro,nosuid,nodev - erofs /dev/loop7 ro\n",
             mountpoint.display()
-        );
+        ));
 
         assert!(erofs_mount_matches_in(
-            &mountinfo, 42, mountpoint, &image, &sys_block
+            &mounts, 42, mountpoint, &image, &sys_block
         ));
         assert!(erofs_mount_matches_in(
-            &mountinfo,
+            &mounts,
             42,
             mountpoint,
             &image_alias,
             &sys_block
         ));
         assert!(!erofs_mount_matches_in(
-            &mountinfo,
+            &mounts,
             42,
             mountpoint,
             &other_image,
             &sys_block
         ));
         assert!(!erofs_mount_matches_in(
-            &mountinfo, 99, mountpoint, &image, &sys_block
+            &mounts, 99, mountpoint, &image, &sys_block
         ));
         assert!(!erofs_mount_matches_in(
-            &mountinfo,
+            &mounts,
             42,
             Path::new("/run/etc/other"),
             &image,

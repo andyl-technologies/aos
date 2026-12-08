@@ -4,12 +4,14 @@
 //! They record and validate availability intent; publication does not currently
 //! consume the required bit as a release-visibility gate.
 
+use crate::formatting::display_or;
+use crate::formatting::nonempty;
 use crate::mutation::spawn_workflow_task as spawn_local;
 use leptos::ev::SubmitEvent;
 use leptos::prelude::*;
 
 use crate::components::{HashValue, HelpTooltip, InlineError, ReviewedPlanCard, StatusBadge};
-use crate::mutation::{idempotency_key, watch_draft, PendingPlan};
+use crate::mutation::{PendingPlan, idempotency_key, watch_draft};
 use crate::transport::ApiClient;
 
 /// Renders population targets, observed coverage, and the reviewed set editor.
@@ -302,7 +304,7 @@ fn PopulationAction(
                     .map(|_| ()),
             };
             match result {
-                Ok(()) => reload(),
+                Ok(()) => crate::app::refresh(),
                 Err(failure) => error.set(Some(failure.to_string())),
             }
             busy.set(false);
@@ -432,7 +434,7 @@ fn PopulationEditor(
                 )
                 .await
             {
-                Ok(_) => reload(),
+                Ok(_) => crate::app::refresh(),
                 Err(failure) => error.set(Some(failure.to_string())),
             }
             busy.set(false);
@@ -471,19 +473,4 @@ fn PopulationEditor(
             {move || pending.get().map(|reviewed| view! { <ReviewedPlanCard plan=reviewed.plan applying=busy.get() on_apply=on_apply on_cancel=Callback::new(move |()| pending.set(None))/> })}
         </section>
     }
-}
-
-fn nonempty(value: &str) -> Option<String> {
-    let value = value.trim();
-    (!value.is_empty()).then(|| value.to_string())
-}
-fn display_or(value: &str, fallback: &str) -> String {
-    if value.is_empty() {
-        fallback.to_string()
-    } else {
-        value.to_string()
-    }
-}
-fn reload() {
-    crate::app::refresh();
 }

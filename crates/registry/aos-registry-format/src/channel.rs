@@ -321,12 +321,12 @@ pub fn resolve_bucket(persisted: Option<u8>, registry: &str, salt: &str) -> u8 {
 /// Returns an error when `candidate` is strictly older than `floor`,
 /// indicating an attempted channel rollback.
 pub fn check_floor(floor: Option<&semver::Version>, candidate: &semver::Version) -> Result<()> {
-    if let Some(floor) = floor {
-        if candidate < floor {
-            bail!(
-                "registry rollback refused: target release {candidate} is older than floor {floor}",
-            );
-        }
+    if let Some(floor) = floor
+        && candidate < floor
+    {
+        bail!(
+            "registry rollback refused: target release {candidate} is older than floor {floor}",
+        );
     }
     Ok(())
 }

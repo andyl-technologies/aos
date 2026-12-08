@@ -1132,10 +1132,8 @@ fn organization_sso_has_separate_provider_and_domain_resources() {
     assert!(matches!(
         *command,
         HubOrgCmd::IdentityProvider {
-            command: HubIdentityProviderCmd::Set {
-                command: HubIdentityProviderSetCmd::Plan { .. }
-            }
-        }
+            command: HubIdentityProviderCmd::Set { ref command }
+        } if matches!(command.as_ref(), HubIdentityProviderSetCmd::Plan(..))
     ));
 
     let domain = parse_cli([

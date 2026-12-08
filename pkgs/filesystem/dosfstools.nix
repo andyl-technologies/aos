@@ -1,9 +1,8 @@
 ##! dosfstools — Utilities for making and checking FAT filesystems
 {
   lib,
-  mkDerivation,
+  mkAutotoolsPackage,
   mkGithubUpstream,
-  gnumake,
   stdenv,
 }: let
   version = "4.2";
@@ -54,7 +53,7 @@
     };
   };
 in
-  mkDerivation {
+  mkAutotoolsPackage {
     platformSupport = lib.packagePlatform.presets.linuxAndDarwinPublic;
     pname = "dosfstools";
     smokeTest = lib.qualification.commandProbe {
@@ -115,43 +114,16 @@ in
       then [./dosfstools-patches/0001-limit-sysmacros-to-linux.patch]
       else [];
 
-    buildDeps = [gnumake];
     runtimeDeps = [];
     propagatedDeps = [];
 
-    phases = [
-      {
-        name = "unpack";
-        script = ''
-          tar xf $src
-          cd dosfstools-${version}
-        '';
-      }
-      {
-        name = "configure";
-        script = ''
-          ./configure \
-            $configureFlags \
-            --prefix=$out \
-            --enable-compat-symlinks
-        '';
-      }
-      {
-        name = "build";
-        script = ''
-          make -j$NIX_BUILD_CORES
-        '';
-      }
-      {
-        name = "install";
-        script = ''
-          make install
-          # Keep the FAT alias as a regular executable for image finalization.
-          rm "$out/sbin/mkfs.vfat"
-          cp "$out/sbin/mkfs.fat" "$out/sbin/mkfs.vfat"
-        '';
-      }
-    ];
+    dontDisableStatic = true;
+    configureFlags = ["--enable-compat-symlinks"];
+    postInstall = ''
+      # Keep the FAT alias as a regular executable for image finalization.
+      rm "$out/sbin/mkfs.vfat"
+      cp "$out/sbin/mkfs.fat" "$out/sbin/mkfs.vfat"
+    '';
 
     meta = {
       description = "Utilities for making and checking FAT filesystems";

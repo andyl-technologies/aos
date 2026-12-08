@@ -1,11 +1,9 @@
 ##! CNI Plugins — Container Networking Interface reference plugins
 {
   lib,
-  mkDerivation,
+  mkGoPackage,
   fetchurl,
   fetchGoModules,
-  buildPackages,
-  gnumake,
 }: let
   version = "1.9.1";
   flannelVersion = "1.9.0-flannel1";
@@ -19,8 +17,12 @@
     src = flannelSrc;
     hash = "sha256-d+j+m9yj9BpMuPS01DBsrhSPoBnifcS262u6fp4/ffI=";
   };
+  pluginTarget = category: name: {
+    outputName = name;
+    subPackage = "./plugins/${category}/${name}";
+  };
 in
-  mkDerivation {
+  mkGoPackage {
     platformSupport = lib.packagePlatform.presets.linuxPublic;
     pname = "cni-plugins";
     smokeTest = lib.qualification.pythonScriptProbe {
@@ -50,74 +52,46 @@ in
       hash = "sha256-NL2C1H6YGUB1FhnJzETAlbuQv8r41xhly7giw3aQp2Q=";
     };
 
-    buildDeps = [
-      gnumake
-      buildPackages.go
-    ];
     runtimeDeps = [];
     propagatedDeps = [];
 
-    phases = [
-      {
-        name = "unpack";
-        script = ''
-          tar xf $src
-          tar xf ${flannelSrc}
-          cd plugins-${version}
-        '';
-      }
-      {
-        name = "build";
-        script = ''
-          export GOPATH=$TMPDIR/go
-          export GOCACHE="''${GOCACHE:-$TMPDIR/go-cache}"
-          export CGO_ENABLED=0
-          export GOFLAGS="-trimpath -mod=vendor"
-          export GOPROXY=off
-          if [ -n "''${AOS_CROSS_COMPILING:-}" ]; then
-            export GOOS="$AOS_GOOS"
-            export GOARCH="$AOS_GOARCH"
-          fi
-          GO_LDFLAGS="-s -w -X github.com/containernetworking/plugins/pkg/utils/buildversion.BuildVersion=v${version}"
-          mkdir -p "$GOCACHE"
+    passthru.evidenceSources = [flannelSrc];
+    postUnpack = ''
+      tar xf ${flannelSrc} -C ..
+    '';
 
-          mkdir -p bin
-          for plugin in bandwidth bridge dhcp dummy firewall host-device host-local \
-                        ipvlan loopback macvlan portmap ptp sbr static tap tuning \
-                        vlan vrf; do
-            echo "Building $plugin..."
-            # Find the plugin directory and build it
-            plugindir=$(find ./plugins -type d -name "$plugin" | head -1)
-            if [ -n "$plugindir" ]; then
-              go build -o bin/$plugin -ldflags "$GO_LDFLAGS" "$plugindir"
-            else
-              echo "WARNING: plugin $plugin not found, skipping"
-            fi
-          done
-
-          echo "Building flannel..."
-          (
-            cd ../cni-plugin-${flannelVersion}
-            GOPATH="${flannelGoModules}" \
-              GOFLAGS="-trimpath -mod=readonly" \
-              go build \
-                -tags "netgo osusergo no_stage static_build" \
-                -ldflags "-s -w \
-                  -X main.Program=flannel \
-                  -X main.Version=v${flannelVersion} \
-                  -X main.Commit=v${flannelVersion}" \
-                -o ../plugins-${version}/bin/flannel .
-          )
-        '';
-      }
-      {
-        name = "install";
-        script = ''
-          mkdir -p $out/bin
-          install -m 755 bin/* $out/bin/
-        '';
-      }
-    ];
+    ldflags = "-s -w -X github.com/containernetworking/plugins/pkg/utils/buildversion.BuildVersion=v${version}";
+    doCheck = false;
+    goTargets =
+      map (pluginTarget "ipam") ["dhcp" "host-local" "static"]
+      ++ map (pluginTarget "main") [
+        "bridge"
+        "dummy"
+        "host-device"
+        "ipvlan"
+        "loopback"
+        "macvlan"
+        "ptp"
+        "tap"
+        "vlan"
+      ]
+      ++ map (pluginTarget "meta") [
+        "bandwidth"
+        "firewall"
+        "portmap"
+        "sbr"
+        "tuning"
+        "vrf"
+      ]
+      ++ [
+        {
+          outputName = "flannel";
+          goModDir = "../cni-plugin-${flannelVersion}";
+          goModules = flannelGoModules;
+          tags = ["netgo" "osusergo" "no_stage" "static_build"];
+          ldflags = "-s -w -X main.Program=flannel -X main.Version=v${flannelVersion} -X main.Commit=v${flannelVersion}";
+        }
+      ];
 
     checks = {
       testing,

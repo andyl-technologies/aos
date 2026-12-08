@@ -5,15 +5,17 @@ edition.workspace = true
 license = "Apache-2.0"
 
 [dependencies]
+# Retained in Cargo.toml until the next online `_accache-deps.nix` vendor
+# hash refresh; `accache-frontend` does not import or link `log`.
 log = "0.4"
-serde = { version = "1", features = ["derive"] }
 shlex = "2.0.1"
 
 [dev-dependencies]
 itertools = "0.14"
 tempfile = "3"
+# Retained in Cargo.toml until the next online `_accache-deps.nix` vendor
+# hash refresh; tests no longer mutate ambient environment variables.
 temp-env = "0.3"
 
-[lints.clippy]
-unwrap_used = "deny"
-expect_used = "deny"
+[lints]
+workspace = true

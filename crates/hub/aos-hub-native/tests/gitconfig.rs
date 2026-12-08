@@ -17,8 +17,9 @@ use aos_hub_native::db::{Database, RegistryRecord};
 use aos_hub_native::domain::{Permission, Principal, Scope};
 use aos_hub_native::fetch::LocalFsFetch;
 use aos_hub_native::server::{router, AppState};
+use aos_hub_native::indexer;
 use aos_hub_native::surface::object::{decode_loose, parse_commit, ObjectKind, Oid};
-use aos_hub_native::{gitwrite, indexer};
+use aos_hub_service::{git, gitwrite};
 use axum::body::Body;
 use axum::http::{header, Request, StatusCode};
 use tower::ServiceExt;
@@ -261,7 +262,7 @@ async fn propose_writes_signed_draft_commit_ref_and_records() {
         "draft is a child of the base commit"
     );
     let message = String::from_utf8_lossy(&content);
-    let trailer = gitwrite::extract_change_id_trailer(&message);
+    let trailer = git::extract_change_id_trailer(&message);
     assert_eq!(trailer.as_deref(), Some(proposed.change_id.as_str()));
 
     let (_signing_key, draft_line) = db
@@ -278,7 +279,7 @@ async fn propose_writes_signed_draft_commit_ref_and_records() {
 
     // The new committed tree carries the edited registry.toml.
     let fetch = LocalFsFetch::new(&surface);
-    let edited = gitwrite::load_committed_file(&fetch, oid, "registry.toml")
+    let edited = git::load_committed_file(&fetch, oid, "registry.toml")
         .await
         .unwrap()
         .unwrap();

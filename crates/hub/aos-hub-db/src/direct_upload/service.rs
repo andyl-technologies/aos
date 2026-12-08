@@ -73,6 +73,7 @@ pub enum DirectPositiveMetadataPhase {
 /// Every method accepts bounded typed metadata. Implementations must refuse
 /// absent qualification and must never replace guard lookup with broker MAC,
 /// a client report, provider HEAD, or a structurally valid receipt document.
+#[allow(clippy::too_many_arguments)]
 #[async_trait]
 pub trait DirectUploadAuthority: Send + Sync {
     /// Creates isolated discovery state for exactly one logical invocation.

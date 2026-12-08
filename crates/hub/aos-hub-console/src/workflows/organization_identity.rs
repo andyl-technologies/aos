@@ -9,11 +9,11 @@ use leptos::ev::SubmitEvent;
 use leptos::prelude::*;
 
 use crate::components::{
-    format_timestamp, CopyButton, HelpTooltip, InlineError, ReviewedPlanCard, StatusBadge,
+    CopyButton, HelpTooltip, InlineError, PlanReview, StatusBadge, format_timestamp,
 };
-use crate::mutation::{idempotency_key, watch_draft, PendingPlan};
-use crate::route::{ConsoleRoute, ConsoleScope};
+use crate::mutation::{PendingPlan, PlanState, idempotency_key, watch_draft};
 use crate::transport::ApiClient;
+use aos_hub_ui::{ConsoleRoute, ConsoleScope};
 
 use super::organization_sso::OrganizationSsoWorkflow;
 
@@ -107,25 +107,19 @@ fn ServiceAccountCreate(client: ApiClient, organization: String) -> impl IntoVie
             expected_resource_version: String::new(),
             idempotency_key: idempotency_key.clone(),
         };
-        plan_identity(
+        PlanState::from_signals(pending, error, busy).begin(
             client,
             aos_hub_api::IDENTITY_SERVICE_PLAN_CREATE_SERVICE_ACCOUNT_PATH,
             request,
             idempotency_key,
-            pending,
-            error,
-            busy,
             Some(draft_epoch),
         );
     };
-    let on_apply = apply_topology::<aos_hub_api::ServiceAccountResponse>(
-        client,
-        aos_hub_api::IDENTITY_SERVICE_CREATE_SERVICE_ACCOUNT_PATH,
-        pending,
-        error,
-        busy,
-        true,
-    );
+    let on_apply = PlanState::from_signals(pending, error, busy)
+        .apply_topology::<aos_hub_api::ServiceAccountResponse>(
+            client,
+            aos_hub_api::IDENTITY_SERVICE_CREATE_SERVICE_ACCOUNT_PATH,
+        );
 
     view! {
         <section class="subworkflow"><h4>"New machine identity"</h4><p>"Create a non-human principal here, then grant its membership from the Members page and issue credentials from Access tokens."</p><form class="editor-form" on:submit=on_plan><label><span>"Name"</span><input required prop:value=move || name.get() on:input=move |event| name.set(event_target_value(&event))/></label><div class="form-actions"><button class="button" type="submit" disabled=move || busy.get()>"Review creation"</button></div></form><PlanReview pending=pending error=error busy=busy on_apply=on_apply/></section>
@@ -162,14 +156,11 @@ fn ServiceAccountCard(
             expected_resource_version: update_account.resource_version.clone(),
             idempotency_key: idempotency_key.clone(),
         };
-        plan_identity(
+        PlanState::from_signals(update_pending, error, busy).begin(
             update_client.clone(),
             aos_hub_api::IDENTITY_SERVICE_PLAN_UPDATE_SERVICE_ACCOUNT_PATH,
             request,
             idempotency_key,
-            update_pending,
-            error,
-            busy,
             Some(update_epoch),
         );
     };
@@ -183,32 +174,23 @@ fn ServiceAccountCard(
             expected_resource_version: delete_account.resource_version.clone(),
             idempotency_key: idempotency_key.clone(),
         };
-        plan_identity(
+        PlanState::from_signals(delete_pending, error, busy).begin(
             delete_client.clone(),
             aos_hub_api::IDENTITY_SERVICE_PLAN_DELETE_SERVICE_ACCOUNT_PATH,
             request,
             idempotency_key,
-            delete_pending,
-            error,
-            busy,
             None,
         );
     };
-    let update_apply = apply_topology::<aos_hub_api::ServiceAccountResponse>(
+    let update_apply = PlanState::from_signals(update_pending, error, busy)
+        .apply_topology::<aos_hub_api::ServiceAccountResponse>(
         client.clone(),
         aos_hub_api::IDENTITY_SERVICE_UPDATE_SERVICE_ACCOUNT_PATH,
-        update_pending,
-        error,
-        busy,
-        true,
     );
-    let delete_apply = apply_topology::<aos_hub_api::DeleteTopologyResourceResponse>(
+    let delete_apply = PlanState::from_signals(delete_pending, error, busy)
+        .apply_topology::<aos_hub_api::DeleteTopologyResourceResponse>(
         client,
         aos_hub_api::IDENTITY_SERVICE_DELETE_SERVICE_ACCOUNT_PATH,
-        delete_pending,
-        error,
-        busy,
-        true,
     );
 
     view! {
@@ -446,6 +428,7 @@ fn MembershipEditor(
     );
     let set_client = client.clone();
     let set_membership = membership.clone();
+    let plan_state = PlanState::from_signals(pending, error, busy);
     let on_set = move |event: SubmitEvent| {
         event.prevent_default();
         plan_membership(
@@ -453,9 +436,7 @@ fn MembershipEditor(
             &set_membership,
             role.get_untracked(),
             "membership-set",
-            pending,
-            error,
-            busy,
+            plan_state,
             Some(draft_epoch),
         );
     };
@@ -467,19 +448,13 @@ fn MembershipEditor(
             &remove_membership,
             String::new(),
             "membership-remove",
-            pending,
-            error,
-            busy,
+            plan_state,
             None,
         );
     };
-    let on_apply = apply_topology::<aos_hub_api::MembershipResponse>(
+    let on_apply = plan_state.apply_topology::<aos_hub_api::MembershipResponse>(
         client,
         aos_hub_api::IDENTITY_SERVICE_SET_MEMBERSHIP_PATH,
-        pending,
-        error,
-        busy,
-        true,
     );
 
     view! {
@@ -580,14 +555,11 @@ fn InvitationCreate(
             expected_resource_version: String::new(),
             idempotency_key: idempotency_key.clone(),
         };
-        plan_identity(
+        PlanState::from_signals(pending, error, busy).begin(
             plan_client.clone(),
             aos_hub_api::IDENTITY_SERVICE_PLAN_CREATE_INVITATION_PATH,
             request,
             idempotency_key,
-            pending,
-            error,
-            busy,
             Some(draft_epoch),
         );
     };
@@ -673,53 +645,31 @@ fn InvitationRow(
             expected_resource_version: request_invitation.resource_version.clone(),
             idempotency_key: idempotency_key.clone(),
         };
-        plan_identity(
+        PlanState::from_signals(pending, error, busy).begin(
             plan_client.clone(),
             aos_hub_api::IDENTITY_SERVICE_PLAN_CANCEL_INVITATION_PATH,
             request,
             idempotency_key,
-            pending,
-            error,
-            busy,
             None,
         );
     };
-    let on_apply = apply_topology::<aos_hub_api::InvitationResponse>(
-        client,
-        aos_hub_api::IDENTITY_SERVICE_CANCEL_INVITATION_PATH,
-        pending,
-        error,
-        busy,
-        true,
-    );
+    let on_apply = PlanState::from_signals(pending, error, busy)
+        .apply_topology::<aos_hub_api::InvitationResponse>(
+            client,
+            aos_hub_api::IDENTITY_SERVICE_CANCEL_INVITATION_PATH,
+        );
 
     view! {
         <div class="revision-card"><div class="compact-list-row"><div><strong>{invitation.email}</strong><span>{format!("{} on {} · expires {}", invitation.role, invitation.scope, format_timestamp(invitation.expires_at, "never"))}</span><code>{format!("invitation {}", invitation.invitation_id)}</code></div><StatusBadge state=invitation.state.clone() positive=invitation.state == "accepted"/>{cancellable.then(|| view! { <button class="table-action" type="button" disabled=move || busy.get() on:click=on_plan>"Review cancel"</button> })}</div><PlanReview pending=pending error=error busy=busy on_apply=on_apply/></div>
     }
 }
 
-#[component]
-fn PlanReview(
-    pending: RwSignal<Option<PendingPlan>>,
-    error: RwSignal<Option<String>>,
-    busy: RwSignal<bool>,
-    on_apply: Callback<()>,
-) -> impl IntoView {
-    view! {
-        {move || error.get().map(|detail| view! { <InlineError detail=detail/> })}
-        {move || pending.get().map(|reviewed| view! { <ReviewedPlanCard plan=reviewed.plan applying=busy.get() on_apply=on_apply on_cancel=Callback::new(move |()| pending.set(None))/> })}
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
 fn plan_membership(
     client: ApiClient,
     membership: &aos_hub_api::MembershipResponse,
     role: String,
     action: &'static str,
-    pending: RwSignal<Option<PendingPlan>>,
-    error: RwSignal<Option<String>>,
-    busy: RwSignal<bool>,
+    plan_state: PlanState,
     draft_epoch: Option<RwSignal<u64>>,
 ) {
     let idempotency_key = idempotency_key(action);
@@ -731,84 +681,11 @@ fn plan_membership(
         expected_resource_version: membership.resource_version.clone(),
         idempotency_key: idempotency_key.clone(),
     };
-    plan_identity(
+    plan_state.begin(
         client,
         aos_hub_api::IDENTITY_SERVICE_PLAN_SET_MEMBERSHIP_PATH,
         request,
         idempotency_key,
-        pending,
-        error,
-        busy,
         draft_epoch,
     );
-}
-
-#[allow(clippy::too_many_arguments)]
-fn plan_identity<Req>(
-    client: ApiClient,
-    path: &'static str,
-    request: Req,
-    idempotency_key: String,
-    pending: RwSignal<Option<PendingPlan>>,
-    error: RwSignal<Option<String>>,
-    busy: RwSignal<bool>,
-    draft_epoch: Option<RwSignal<u64>>,
-) where
-    Req: serde::Serialize + 'static,
-{
-    let planned_epoch = draft_epoch.map(|epoch| epoch.get_untracked());
-    busy.set(true);
-    error.set(None);
-    spawn_local(async move {
-        let result = client
-            .call::<_, aos_hub_api::TopologyPlanResponse>(path, &request)
-            .await
-            .map_err(|failure| failure.to_string())
-            .and_then(|response| PendingPlan::from_response(response, idempotency_key));
-        let is_current = draft_epoch
-            .zip(planned_epoch)
-            .is_none_or(|(epoch, planned)| epoch.get_untracked() == planned);
-        if is_current {
-            match result {
-                Ok(reviewed) => pending.set(Some(reviewed)),
-                Err(detail) => error.set(Some(detail)),
-            }
-        }
-        busy.set(false);
-    });
-}
-
-fn apply_topology<Resp>(
-    client: ApiClient,
-    path: &'static str,
-    pending: RwSignal<Option<PendingPlan>>,
-    error: RwSignal<Option<String>>,
-    busy: RwSignal<bool>,
-    reload_after: bool,
-) -> Callback<()>
-where
-    Resp: serde::de::DeserializeOwned + 'static,
-{
-    Callback::new(move |()| {
-        let Some(reviewed) = pending.get_untracked() else {
-            return;
-        };
-        let client = client.clone();
-        busy.set(true);
-        spawn_local(async move {
-            match client
-                .call::<_, Resp>(path, &reviewed.topology_apply())
-                .await
-            {
-                Ok(_) if reload_after => reload(),
-                Ok(_) => pending.set(None),
-                Err(failure) => error.set(Some(failure.to_string())),
-            }
-            busy.set(false);
-        });
-    })
-}
-
-fn reload() {
-    crate::app::refresh();
 }

@@ -78,11 +78,13 @@ struct S3ClientConfig {
 /// Built clients are cached by configuration so the credential chain is
 /// resolved once per distinct `(region, profile, endpoint)` rather than
 /// on every request.
+type CachedS3Client = (aws_sdk_s3::Client, bool, Option<String>);
+
 pub struct S3Protocol {
     /// Part size for multi-part uploads, in bytes.
     part_size: u64,
     /// Clients cached by their resolved configuration.
-    clients: Mutex<BTreeMap<Option<S3ClientConfig>, (aws_sdk_s3::Client, bool, Option<String>)>>,
+    clients: Mutex<BTreeMap<Option<S3ClientConfig>, CachedS3Client>>,
 }
 
 impl S3Protocol {

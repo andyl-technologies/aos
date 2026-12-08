@@ -1,6 +1,6 @@
 ##! Builds K3s's Traefik release, including its complete embedded dashboard.
 {
-  mkDerivation,
+  mkGoPackage,
   fetchurl,
   fetchGoModules,
   buildPackages,
@@ -20,50 +20,28 @@
     inherit src version buildPackages;
   };
 in
-  mkDerivation {
+  mkGoPackage {
     pname = "k3s-traefik";
     inherit version src;
-    buildDeps = [buildPackages.go];
+    goModules = modules;
+    goPackage = "./cmd/traefik";
+    goOutput = "traefik";
+    goEnv = {
+      GOTOOLCHAIN = "local";
+    };
+    ldflags = "-s -w -X github.com/traefik/traefik/v3/pkg/version.Version=${version}";
+    doCheck = false;
     runtimeDeps = [];
-    passthru.evidenceSources = [src modules] ++ dashboard.passthru.evidenceSources;
-    phases = [
-      {
-        name = "unpack";
-        script = ''
-          tar xf "$src"
-          cd traefik-${version}
-          mkdir -p webui/static
-          cp -r ${dashboard}/. webui/static/
-          test -s webui/static/index.html
-        '';
-      }
-      {
-        name = "build";
-        script = ''
-          export GOPATH="${modules}"
-          export GOCACHE="''${GOCACHE:-$TMPDIR/go-cache}"
-          export GOPROXY=off
-          export GOTOOLCHAIN=local
-          export CGO_ENABLED=0
-          export GOMAXPROCS="$NIX_BUILD_CORES"
-          if [ -n "''${AOS_CROSS_COMPILING:-}" ]; then
-            export GOOS="$AOS_GOOS"
-            export GOARCH="$AOS_GOARCH"
-          fi
-          go build -mod=readonly -p "$NIX_BUILD_CORES" -trimpath \
-            -ldflags "-s -w -X github.com/traefik/traefik/v3/pkg/version.Version=${version}" \
-            -o traefik ./cmd/traefik
-        '';
-      }
-      {
-        name = "install";
-        script = ''
-          mkdir -p "$out/bin" "$out/share/licenses/traefik"
-          install -m 0755 traefik "$out/bin/traefik"
-          cp LICENSE.md "$out/share/licenses/traefik/"
-        '';
-      }
-    ];
+    passthru.evidenceSources = dashboard.passthru.evidenceSources;
+    postUnpack = ''
+      mkdir -p webui/static
+      cp -r ${dashboard}/. webui/static/
+      test -s webui/static/index.html
+    '';
+    postInstall = ''
+      mkdir -p "$out/share/licenses/traefik"
+      cp LICENSE.md "$out/share/licenses/traefik/"
+    '';
     meta = {
       description = "Traefik ingress proxy and dashboard for K3s";
       homepage = "https://traefik.io/traefik/";

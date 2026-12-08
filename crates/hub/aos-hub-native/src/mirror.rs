@@ -394,11 +394,10 @@ async fn verify_surface_inner(
     // a fully-rolled mirror points every partition at the frontier; refine if
     // needed. Use the release set as the bound.
     for (semver_str, _) in &releases {
-        if let Ok(version) = semver::Version::parse(semver_str) {
-            if frontier.as_ref().is_none_or(|f| version > *f) {
+        if let Ok(version) = semver::Version::parse(semver_str)
+            && frontier.as_ref().is_none_or(|f| version > *f) {
                 frontier = Some(version);
             }
-        }
     }
 
     // Per-release pack files (best effort): mirror the per-release
@@ -600,6 +599,7 @@ async fn collect_release_packs(
 /// location (M2): an attacker-controlled `URL:` that steers elsewhere (e.g.
 /// `info/refs`, a channel partition) is rejected, so only content-addressed
 /// `nar/` payloads ever enter the immutable phase.
+#[allow(clippy::too_many_arguments)]
 async fn collect_nix_cache(
     fetch: &dyn SurfaceFetch,
     tree: &crate::surface::load::LoadedTree,

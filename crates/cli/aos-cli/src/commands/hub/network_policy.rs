@@ -217,7 +217,6 @@ pub(super) async fn network_policy(printer: &Printer, command: &HubNetworkPolicy
                         )),
                         idempotency_key: request.idempotency_key.clone(),
                         expected_resource_version: if_version.clone().unwrap_or_default(),
-                        ..Default::default()
                     },
                     &request.idempotency_key,
                 )

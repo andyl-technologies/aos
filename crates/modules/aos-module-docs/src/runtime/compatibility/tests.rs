@@ -447,3 +447,127 @@ fn captured_previous_policy_is_part_of_exception_snapshot() {
         .is_err()
     );
 }
+
+#[test]
+fn rejects_mismatched_platforms_and_decreasing_versions() {
+    let before = fixture();
+    let mut different_platform = before.clone();
+    different_platform["system"] = json!("aarch64-linux");
+    assert!(
+        check_compatibility(
+            &document(&before),
+            &document(&different_platform),
+            &ReleaseOwner::Package("interfaces".into()),
+            &[],
+        )
+        .is_err()
+    );
+
+    let mut older_version = before.clone();
+    older_version["packages"][0]["version"] = json!("0.9.0");
+    assert!(
+        check_compatibility(
+            &document(&before),
+            &document(&older_version),
+            &ReleaseOwner::Package("interfaces".into()),
+            &[],
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn rejects_blank_oversized_duplicate_and_excessive_exceptions() {
+    let before = fixture();
+    let mut after = before.clone();
+    after["options"] = json!([]);
+    let change_id = check(&before, &after).changes[0].id.clone();
+
+    // Blank reason rejected.
+    let blank = CompatibilityException {
+        id: change_id.clone(),
+        reason: "   ".into(),
+    };
+    assert!(
+        check_compatibility(
+            &document(&before),
+            &document(&after),
+            &ReleaseOwner::Package("interfaces".into()),
+            &[blank],
+        )
+        .is_err()
+    );
+
+    // Oversized (>4096 bytes) reason rejected.
+    let oversized = CompatibilityException {
+        id: change_id.clone(),
+        reason: "a".repeat(4097),
+    };
+    assert!(
+        check_compatibility(
+            &document(&before),
+            &document(&after),
+            &ReleaseOwner::Package("interfaces".into()),
+            &[oversized],
+        )
+        .is_err()
+    );
+
+    // Duplicate IDs rejected.
+    let dup = CompatibilityException {
+        id: change_id,
+        reason: "reviewed".into(),
+    };
+    assert!(
+        check_compatibility(
+            &document(&before),
+            &document(&after),
+            &ReleaseOwner::Package("interfaces".into()),
+            &[dup.clone(), dup],
+        )
+        .is_err()
+    );
+
+    // More than 1024 exceptions rejected.
+    let too_many: Vec<_> = (0..1025)
+        .map(|i| CompatibilityException {
+            id: format!("sha256:{i:064x}"),
+            reason: "bulk".into(),
+        })
+        .collect();
+    assert!(
+        check_compatibility(
+            &document(&before),
+            &document(&after),
+            &ReleaseOwner::Package("interfaces".into()),
+            &too_many,
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn reports_option_authorship_and_record_openness_changes() {
+    let before = fixture();
+    let mut authorship = before.clone();
+    authorship["options"][0]["readOnly"] = json!(true);
+    let report = check(&before, &authorship);
+    assert!(!report.compatible);
+    assert!(
+        report
+            .changes
+            .iter()
+            .any(|c| c.reason == "option authorship rules changed")
+    );
+
+    let mut openness = before.clone();
+    operation(&mut openness)["inputType"]["open"] = json!(true);
+    let report = check(&before, &openness);
+    assert!(!report.compatible);
+    assert!(
+        report
+            .changes
+            .iter()
+            .any(|c| c.reason == "record openness changed")
+    );
+}

@@ -70,7 +70,6 @@ point.
 | [release-stages.md](release-stages.md) | Unpublished release candidates: stage identity and revisions, inventory and resume, discovery boundaries, and retention. |
 | [nix-cache.md](nix-cache.md) | The static Nix binary-cache superset, narinfo mapping, cache signing, and substituter configuration. |
 | [web-surface.md](web-surface.md) | The registry's static no-JS pages and the in-browser verification SPA. |
-| [external-mirrors.md](external-mirrors.md) | External S3 destination requirements, publication fencing, retained cleanup, and local functional qualification for Git registry mirrors. |
 | [apt-comparison.md](apt-comparison.md) | Design rationale: the APT repository lineage mapped onto the git-native design. |
 
 The Hub, which indexes and serves registries for many organizations, is

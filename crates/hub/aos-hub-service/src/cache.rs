@@ -71,12 +71,11 @@ where
         }
     }
     let loaded = load().await?;
-    if let Some(value) = &loaded {
-        if let Ok(bytes) = serde_json::to_vec(value) {
+    if let Some(value) = &loaded
+        && let Ok(bytes) = serde_json::to_vec(value) {
             // Best-effort write-through: a degraded cache must not fail a request.
             let _ = kv.put(key, &bytes, ttl_secs).await;
         }
-    }
     Ok(loaded)
 }
 

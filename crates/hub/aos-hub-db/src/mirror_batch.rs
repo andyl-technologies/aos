@@ -25,6 +25,7 @@ pub struct MirrorBatchItem {
 /// Positive item progress or a bounded refusal, preserving request order.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+#[allow(clippy::large_enum_variant)]
 pub enum MirrorBatchOutcome {
     /// Actual positive retained state from the physical-key owner.
     Progress {

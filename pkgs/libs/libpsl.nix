@@ -1,9 +1,8 @@
 ##! libpsl — Public Suffix List library
 {
   lib,
-  mkDerivation,
+  mkAutotoolsPackage,
   fetchurl,
-  gnumake,
   pkg-config,
   python3,
   libidn2,
@@ -12,7 +11,7 @@
 }: let
   version = "0.23.3";
 in
-  mkDerivation {
+  mkAutotoolsPackage {
     platformSupport = lib.packagePlatform.presets.linuxAndDarwinPublic;
     pname = "libpsl";
     smokeTest = lib.qualification.cCompileProbe {
@@ -41,40 +40,18 @@ in
       hash = "sha256-k5QfhaHnvVk/qU8pkjPLXfyRzRRP2aeKbOt1ABxbA74=";
     };
 
-    buildDeps = [gnumake pkg-config python3];
+    buildDeps = [pkg-config python3];
     runtimeDeps = [libidn2 libunistring publicsuffix-list];
     propagatedDeps = [libidn2 libunistring];
 
-    phases = [
-      {
-        name = "unpack";
-        script = ''
-          tar xf "$src"
-          cd libpsl-${version}
-        '';
-      }
-      {
-        name = "configure";
-        script = ''
-          ./configure \
-            $configureFlags \
-            --prefix="$out" \
-            --enable-runtime=libidn2 \
-            --enable-builtin \
-            --disable-man \
-            --with-psl-distfile="${publicsuffix-list}/share/publicsuffix/public_suffix_list.dat" \
-            --with-psl-file="${publicsuffix-list}/share/publicsuffix/public_suffix_list.dat" \
-            --with-psl-testfile="${publicsuffix-list}/share/publicsuffix/test_psl.txt"
-        '';
-      }
-      {
-        name = "build";
-        script = ''make -j"$NIX_BUILD_CORES"'';
-      }
-      {
-        name = "install";
-        script = ''make install'';
-      }
+    dontDisableStatic = true;
+    configureFlags = [
+      "--enable-runtime=libidn2"
+      "--enable-builtin"
+      "--disable-man"
+      ''--with-psl-distfile="${publicsuffix-list}/share/publicsuffix/public_suffix_list.dat"''
+      ''--with-psl-file="${publicsuffix-list}/share/publicsuffix/public_suffix_list.dat"''
+      ''--with-psl-testfile="${publicsuffix-list}/share/publicsuffix/test_psl.txt"''
     ];
 
     checks = {

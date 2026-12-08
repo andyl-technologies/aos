@@ -122,57 +122,71 @@ pub(super) fn verify_verity_ranges(
     // 2. Verify each internal level against its parent level's digest entries.
     let mut child_block = vec![0_u8; sb.hash_block_size];
     for level in (1..level_counts.len()).rev() {
-        let parent_blocks = level_counts[level];
-        let child_blocks = level_counts[level - 1];
-        verify_level_against_parent(
-            &mut hash_file,
-            level_offsets[level],
-            parent_blocks,
-            &mut data_file,
-            level_offsets[level - 1],
-            child_blocks,
-            sb.hash_block_size,
-            sb.hash_block_size,
+        verify_level_against_parent(VerityLevelCheck {
+            parent_file: &mut hash_file,
+            parent_offset: level_offsets[level],
+            parent_blocks: level_counts[level],
+            child_file: &mut data_file,
+            child_offset: level_offsets[level - 1],
+            child_blocks: level_counts[level - 1],
+            hash_block_size: sb.hash_block_size,
+            child_block_size: sb.hash_block_size,
             hashes_per_block,
-            &sb.salt,
-            &mut parent_block,
-            &mut child_block,
-        )?;
+            salt: &sb.salt,
+            parent_buf: &mut parent_block,
+            child_buf: &mut child_block,
+        })?;
     }
 
     // 3. Verify every data block against the leaf level's digest entries.
     let mut data_block = vec![0_u8; sb.data_block_size];
-    verify_level_against_parent(
-        &mut hash_file,
-        level_offsets[0],
-        level_counts[0],
-        &mut data_file,
-        data_offset,
-        sb.data_blocks,
-        sb.hash_block_size,
-        sb.data_block_size,
+    verify_level_against_parent(VerityLevelCheck {
+        parent_file: &mut hash_file,
+        parent_offset: level_offsets[0],
+        parent_blocks: level_counts[0],
+        child_file: &mut data_file,
+        child_offset: data_offset,
+        child_blocks: sb.data_blocks,
+        hash_block_size: sb.hash_block_size,
+        child_block_size: sb.data_block_size,
         hashes_per_block,
-        &sb.salt,
-        &mut parent_block,
-        &mut data_block,
-    )
+        salt: &sb.salt,
+        parent_buf: &mut parent_block,
+        child_buf: &mut data_block,
+    })
 }
 
-#[allow(clippy::too_many_arguments)]
-fn verify_level_against_parent(
-    parent_file: &mut File,
+struct VerityLevelCheck<'a> {
+    parent_file: &'a mut File,
     parent_offset: u64,
     parent_blocks: u64,
-    child_file: &mut File,
+    child_file: &'a mut File,
     child_offset: u64,
     child_blocks: u64,
     hash_block_size: usize,
     child_block_size: usize,
     hashes_per_block: usize,
-    salt: &[u8],
-    parent_buf: &mut [u8],
-    child_buf: &mut [u8],
-) -> Result<()> {
+    salt: &'a [u8],
+    parent_buf: &'a mut [u8],
+    child_buf: &'a mut [u8],
+}
+
+fn verify_level_against_parent(check: VerityLevelCheck<'_>) -> Result<()> {
+    let VerityLevelCheck {
+        parent_file,
+        parent_offset,
+        parent_blocks,
+        child_file,
+        child_offset,
+        child_blocks,
+        hash_block_size,
+        child_block_size,
+        hashes_per_block,
+        salt,
+        parent_buf,
+        child_buf,
+    } = check;
+
     parent_file.seek(SeekFrom::Start(parent_offset))?;
     child_file.seek(SeekFrom::Start(child_offset))?;
 

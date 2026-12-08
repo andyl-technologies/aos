@@ -40,7 +40,7 @@ work for one immutable object, but it never owns relational Hub data.
 
 ## Design summary
 
-| Question | Intended state |
+| Question | Hybrid design |
 | --- | --- |
 | Who serves the website and primary API? | Native's shared Hub router renders authenticated pages and handles the canonical API. The Worker is the public ingress, serves static assets and eligible cache entries, and proxies other control requests. |
 | Where is relational state? | Native uses one Cloud SQL PostgreSQL system of record in the hybrid baseline. Workers-only retains `HubDb` SQLite; Native-only retains its local SQLite default. |
@@ -90,8 +90,8 @@ representative load. The exact staging gates are in
 | [`object-compute-and-lifecycle.md`](object-compute-and-lifecycle.md) | Parsing and queries near objects, optional object-scoped Durable Object cache, expiration and GC |
 | [`workflows.md`](workflows.md) | Indexing, upload, download, OCI, inventory, GC, mirror, and parity data paths |
 | [`state-deployment-and-portability.md`](state-deployment-and-portability.md) | PostgreSQL ownership, first deployment/reset, later portable snapshot/import and admin workflow |
-| [`implementation-and-validation.md`](implementation-and-validation.md) | Code boundaries, delivery phases, measurable gates, and failure tests |
-| [`decisions-and-considerations.md`](decisions-and-considerations.md) | Alternatives, costs, risks, and bounded open decisions |
+| [`implementation-and-validation.md`](implementation-and-validation.md) | Crate boundaries, validation suites, measurable acceptance gates, and failure checks |
+| [`decisions-and-considerations.md`](decisions-and-considerations.md) | Alternatives considered, settled architecture choices, cost/placement, and security invariants |
 
 ## Relationship to other Hub engineering pages
 

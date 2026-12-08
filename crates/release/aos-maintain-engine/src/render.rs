@@ -16,7 +16,6 @@ use crate::options::{Cli, MaintainArgs, MaintainCommand};
 
 use super::{LAST_STREAM_SEQUENCE, StreamEnvelope, write_json};
 
-/// stream fails.
 /// Renders exactly one typed completion at the process boundary.
 ///
 /// # Errors
@@ -69,6 +68,18 @@ pub fn render(
 }
 
 pub(super) fn render_human(result: &MaintainCommandResult, screen_reader: bool, printer: &Printer) {
+    render_summary_header(result, screen_reader, printer);
+    render_inventory_section(result, printer);
+    render_discovery_section(result, printer);
+    render_plan_section(result, printer);
+    render_run_and_diff_sections(result, printer);
+    render_gates_and_logs_sections(result, printer);
+    render_runs_and_patch_sections(result, printer);
+    render_repair_and_pr_sections(result, printer);
+    render_diagnostics_and_actions(result, printer);
+}
+
+fn render_summary_header(result: &MaintainCommandResult, screen_reader: bool, printer: &Printer) {
     let title = if screen_reader {
         "AOS package maintenance"
     } else {
@@ -96,185 +107,196 @@ pub(super) fn render_human(result: &MaintainCommandResult, screen_reader: bool, 
         }
         _ => {}
     }
+}
 
-    if let Some(envelope) = &result.data.inventory {
-        let repository_state = result
-            .data
-            .values
-            .get("repositoryState")
-            .map(String::as_str)
-            .unwrap_or("unknown");
-        printer.kv("Repository", repository_state);
-        printer.kv("Inventory", &envelope.inventory_digest.to_string());
-        let unit_count = result
-            .data
-            .values
-            .get("unitCount")
-            .cloned()
-            .unwrap_or_else(|| envelope.inventory.units.len().to_string());
-        let unit_label = match result.command.as_str() {
-            "plan" | "run" => "Inventory units",
-            "report" => "Matching units",
-            _ => "Units",
-        };
-        printer.kv(unit_label, &unit_count);
-        if let Some(audited) = result.data.values.get("fixedOutputsAudited") {
-            printer.kv("Fixed outputs", &format!("{audited} associations verified"));
-        }
-        if result.command == "inventory"
-            && result.data.values.get("inventoryCheck").map(String::as_str) != Some("true")
-        {
-            printer.plain("");
-            for unit in &envelope.inventory.units {
-                let current = unit
-                    .package
-                    .as_ref()
-                    .map(|package| package.current_version.as_str())
-                    .unwrap_or("local");
-                printer.plain(&format!(
-                    "{}  current={}  stream={}  classification={}",
-                    escape_terminal(unit.unit_id.as_str(), 256),
-                    escape_terminal(current, 256),
-                    escape_terminal(&unit.stream, 256),
-                    classification_name(unit.classification),
-                ));
-            }
+fn render_inventory_section(result: &MaintainCommandResult, printer: &Printer) {
+    let Some(envelope) = &result.data.inventory else {
+        return;
+    };
+    let repository_state = result
+        .data
+        .values
+        .get("repositoryState")
+        .map(String::as_str)
+        .unwrap_or("unknown");
+    printer.kv("Repository", repository_state);
+    printer.kv("Inventory", &envelope.inventory_digest.to_string());
+    let unit_count = result
+        .data
+        .values
+        .get("unitCount")
+        .cloned()
+        .unwrap_or_else(|| envelope.inventory.units.len().to_string());
+    let unit_label = match result.command.as_str() {
+        "plan" | "run" => "Inventory units",
+        "report" => "Matching units",
+        _ => "Units",
+    };
+    printer.kv(unit_label, &unit_count);
+    if let Some(audited) = result.data.values.get("fixedOutputsAudited") {
+        printer.kv("Fixed outputs", &format!("{audited} associations verified"));
+    }
+    if result.command == "inventory"
+        && result.data.values.get("inventoryCheck").map(String::as_str) != Some("true")
+    {
+        printer.plain("");
+        for unit in &envelope.inventory.units {
+            let current = unit
+                .package
+                .as_ref()
+                .map(|package| package.current_version.as_str())
+                .unwrap_or("local");
+            printer.plain(&format!(
+                "{}  current={}  stream={}  classification={}",
+                escape_terminal(unit.unit_id.as_str(), 256),
+                escape_terminal(current, 256),
+                escape_terminal(&unit.stream, 256),
+                classification_name(unit.classification),
+            ));
         }
     }
+}
 
-    if let Some(snapshot) = &result.data.discovery {
-        printer.plain("");
-        printer.header("Discovery");
-        if let (Some(updates), Some(unknown), Some(quarantined)) = (
-            result.data.values.get("updateAvailable"),
-            result.data.values.get("unknown"),
-            result.data.values.get("quarantined"),
-        ) {
-            printer.kv(
-                "Summary",
-                &format!("{updates} available, {unknown} unknown, {quarantined} quarantined"),
-            );
+fn render_discovery_section(result: &MaintainCommandResult, printer: &Printer) {
+    let Some(snapshot) = &result.data.discovery else {
+        return;
+    };
+    printer.plain("");
+    printer.header("Discovery");
+    if let (Some(updates), Some(unknown), Some(quarantined)) = (
+        result.data.values.get("updateAvailable"),
+        result.data.values.get("unknown"),
+        result.data.values.get("quarantined"),
+    ) {
+        printer.kv(
+            "Summary",
+            &format!("{updates} available, {unknown} unknown, {quarantined} quarantined"),
+        );
+    }
+    if let (Some(unknown), Some(quarantined)) = (
+        result.data.values.get("requiredUnknown"),
+        result.data.values.get("requiredQuarantined"),
+    ) {
+        printer.kv(
+            "Required",
+            &format!("{unknown} unknown, {quarantined} quarantined"),
+        );
+    }
+    if let (Some(fallbacks), Some(newer), Some(vulnerable), Some(license_change)) = (
+        result.data.values.get("repologyFallbacks"),
+        result.data.values.get("advisoryNewer"),
+        result.data.values.get("advisoryVulnerable"),
+        result.data.values.get("advisoryLicenseChange"),
+    ) {
+        printer.kv(
+            "Repology",
+            &format!(
+                "{fallbacks} fallback observations, {newer} newer, {vulnerable} vulnerable, {license_change} license changes"
+            ),
+        );
+    }
+    let visible = snapshot.units.iter().filter(|unit| {
+        if result.command != "scan" {
+            return true;
         }
-        if let (Some(unknown), Some(quarantined)) = (
-            result.data.values.get("requiredUnknown"),
-            result.data.values.get("requiredQuarantined"),
-        ) {
-            printer.kv(
-                "Required",
-                &format!("{unknown} unknown, {quarantined} quarantined"),
-            );
+        if !unit.advisories.is_empty() {
+            return true;
         }
-        if let (Some(fallbacks), Some(newer), Some(vulnerable), Some(license_change)) = (
-            result.data.values.get("repologyFallbacks"),
-            result.data.values.get("advisoryNewer"),
-            result.data.values.get("advisoryVulnerable"),
-            result.data.values.get("advisoryLicenseChange"),
+        if matches!(
+            unit.decision,
+            DiscoveryDecision::UpdateAvailable | DiscoveryDecision::Quarantined
         ) {
-            printer.kv(
-                "Repology",
-                &format!(
-                    "{fallbacks} fallback observations, {newer} newer, {vulnerable} vulnerable, {license_change} license changes"
-                ),
-            );
+            return true;
         }
-        let visible = snapshot.units.iter().filter(|unit| {
-            if result.command != "scan" {
-                return true;
-            }
-            if !unit.advisories.is_empty() {
-                return true;
-            }
-            if matches!(
-                unit.decision,
-                DiscoveryDecision::UpdateAvailable | DiscoveryDecision::Quarantined
-            ) {
-                return true;
-            }
-            unit.decision == DiscoveryDecision::Unknown
-                && result.data.inventory.as_ref().is_some_and(|inventory| {
-                    inventory.inventory.units.iter().any(|candidate| {
-                        candidate.unit_id.as_str() == unit.unit_id
-                            && matches!(
-                                candidate.classification,
-                                Classification::Automatic | Classification::Assisted
-                            )
-                    })
+        unit.decision == DiscoveryDecision::Unknown
+            && result.data.inventory.as_ref().is_some_and(|inventory| {
+                inventory.inventory.units.iter().any(|candidate| {
+                    candidate.unit_id.as_str() == unit.unit_id
+                        && matches!(
+                            candidate.classification,
+                            Classification::Automatic | Classification::Assisted
+                        )
                 })
-        });
-        for unit in visible {
-            let candidate = unit
-                .components
-                .iter()
-                .find_map(|component| component.selected.as_ref())
-                .map(|version| version.comparison_version.as_str())
-                .unwrap_or("-");
-            let mut advisories = unit
-                .advisories
-                .iter()
-                .map(|finding| advisory_name(finding.kind))
-                .collect::<Vec<_>>();
-            advisories.sort_unstable();
-            advisories.dedup();
-            let advisory_suffix = if advisories.is_empty() {
-                String::new()
-            } else {
-                format!("  advisory={}", advisories.join(","))
-            };
-            printer.plain(&format!(
-                "{}  candidate={}  discovery={}{}",
-                escape_terminal(&unit.unit_id, 256),
-                escape_terminal(candidate, 256),
-                discovery_name(unit.decision),
-                advisory_suffix,
-            ));
-            for finding in &unit.advisories {
-                printer.plain(&format_advisory_detail_line(finding));
-            }
+            })
+    });
+    for unit in visible {
+        let candidate = unit
+            .components
+            .iter()
+            .find_map(|component| component.selected.as_ref())
+            .map(|version| version.comparison_version.as_str())
+            .unwrap_or("-");
+        let mut advisories = unit
+            .advisories
+            .iter()
+            .map(|finding| advisory_name(finding.kind))
+            .collect::<Vec<_>>();
+        advisories.sort_unstable();
+        advisories.dedup();
+        let advisory_suffix = if advisories.is_empty() {
+            String::new()
+        } else {
+            format!("  advisory={}", advisories.join(","))
+        };
+        printer.plain(&format!(
+            "{}  candidate={}  discovery={}{}",
+            escape_terminal(&unit.unit_id, 256),
+            escape_terminal(candidate, 256),
+            discovery_name(unit.decision),
+            advisory_suffix,
+        ));
+        for finding in &unit.advisories {
+            printer.plain(&format_advisory_detail_line(finding));
         }
     }
+}
 
-    if let Some(plan) = &result.data.plan {
-        printer.plain("");
-        printer.header("Plan");
-        printer.kv("ID", plan.plan_id.as_str());
-        if let Some(cohort) = &plan.cohort {
-            printer.kv("Campaign", cohort.as_str());
-        }
-        for unit in &plan.units {
-            printer.plain(&format!(
-                "{}  {} -> {}",
-                unit.unit_id,
-                escape_terminal(&unit.current_package_version, 256),
-                escape_terminal(&unit.target_package_version, 256)
-            ));
-        }
-        printer.kv("Units", &plan.units.len().to_string());
-        printer.kv(
-            "Fields",
-            &plan
-                .units
-                .iter()
-                .map(|unit| unit.semantic_mutations.len())
-                .sum::<usize>()
-                .to_string(),
-        );
-        printer.kv(
-            "Sources",
-            &plan
-                .units
-                .iter()
-                .map(|unit| unit.sources.len())
-                .sum::<usize>()
-                .to_string(),
-        );
-        printer.kv("Quick gates", &plan.quick_gates.len().to_string());
-        printer.kv("Final gates", &plan.final_gates.len().to_string());
-        printer.kv("Risk", risk_name(plan.risk));
-        if let Some(reason) = &plan.expedite_reason {
-            printer.kv("Expedited", &escape_terminal(reason, 512));
-        }
+fn render_plan_section(result: &MaintainCommandResult, printer: &Printer) {
+    let Some(plan) = &result.data.plan else {
+        return;
+    };
+    printer.plain("");
+    printer.header("Plan");
+    printer.kv("ID", plan.plan_id.as_str());
+    if let Some(cohort) = &plan.cohort {
+        printer.kv("Campaign", cohort.as_str());
     }
+    for unit in &plan.units {
+        printer.plain(&format!(
+            "{}  {} -> {}",
+            unit.unit_id,
+            escape_terminal(&unit.current_package_version, 256),
+            escape_terminal(&unit.target_package_version, 256)
+        ));
+    }
+    printer.kv("Units", &plan.units.len().to_string());
+    printer.kv(
+        "Fields",
+        &plan
+            .units
+            .iter()
+            .map(|unit| unit.semantic_mutations.len())
+            .sum::<usize>()
+            .to_string(),
+    );
+    printer.kv(
+        "Sources",
+        &plan
+            .units
+            .iter()
+            .map(|unit| unit.sources.len())
+            .sum::<usize>()
+            .to_string(),
+    );
+    printer.kv("Quick gates", &plan.quick_gates.len().to_string());
+    printer.kv("Final gates", &plan.final_gates.len().to_string());
+    printer.kv("Risk", risk_name(plan.risk));
+    if let Some(reason) = &plan.expedite_reason {
+        printer.kv("Expedited", &escape_terminal(reason, 512));
+    }
+}
 
+fn render_run_and_diff_sections(result: &MaintainCommandResult, printer: &Printer) {
     if let Some(run) = &result.data.run {
         printer.plain("");
         printer.header("Run");
@@ -332,7 +354,9 @@ pub(super) fn render_human(result: &MaintainCommandResult, screen_reader: bool, 
             }
         }
     }
+}
 
+fn render_gates_and_logs_sections(result: &MaintainCommandResult, printer: &Printer) {
     if !result.data.gate_results.is_empty() {
         printer.plain("");
         printer.header("Gates");
@@ -385,7 +409,9 @@ pub(super) fn render_human(result: &MaintainCommandResult, screen_reader: bool, 
             printer.plain(&escape_multiline(contents, 8 * 1024 * 1024));
         }
     }
+}
 
+fn render_runs_and_patch_sections(result: &MaintainCommandResult, printer: &Printer) {
     if !result.data.runs.is_empty() {
         printer.plain("");
         printer.header("Runs");
@@ -404,7 +430,9 @@ pub(super) fn render_human(result: &MaintainCommandResult, screen_reader: bool, 
         printer.header("Patch");
         printer.plain(&escape_multiline(patch, 32 * 1024 * 1024));
     }
+}
 
+fn render_repair_and_pr_sections(result: &MaintainCommandResult, printer: &Printer) {
     if let (Some(task), Some(agent_result)) = (&result.data.agent_task, &result.data.agent_result) {
         printer.plain("");
         printer.header("Repair proposal");
@@ -510,7 +538,9 @@ pub(super) fn render_human(result: &MaintainCommandResult, screen_reader: bool, 
             printer.kv("Protected merge", &commit.value);
         }
     }
+}
 
+fn render_diagnostics_and_actions(result: &MaintainCommandResult, printer: &Printer) {
     for diagnostic in &result.diagnostics {
         let message = format!(
             "{}: {}",
@@ -748,4 +778,114 @@ fn escape_multiline(value: &str, maximum: usize) -> String {
         output.push_str(&escape_terminal(line, maximum.saturating_sub(output.len())));
     }
     output
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use aos_package_maintenance::discovery::{AdvisoryFinding, AdvisoryKind};
+    use aos_package_maintenance::presentation::{
+        CommandData, Diagnostic, EffectClass, NextAction,
+    };
+
+    use super::*;
+
+    #[test]
+    fn shell_display_quotes_spaces_and_single_quotes_safely() {
+        assert_eq!(shell_display("pkgs/compression/zlib.nix"), "pkgs/compression/zlib.nix");
+        assert_eq!(shell_display("hello world"), "'hello world'");
+        assert_eq!(shell_display("it's"), "'it'\\''s'");
+    }
+
+    #[test]
+    fn escape_multiline_preserves_newlines_and_bounds_total_length() {
+        assert_eq!(escape_multiline("line1\nline2", 64), "line1\nline2");
+        let bounded = escape_multiline("abcdefghij\nklmnop", 8);
+        assert!(bounded.starts_with("abcdefgh"));
+        assert!(!bounded.contains("klmnop"));
+    }
+
+    #[test]
+    fn format_advisory_detail_line_includes_candidates_and_license_transition() {
+        let finding = AdvisoryFinding {
+            component: "main".to_string(),
+            provider: "repology".to_string(),
+            project: "zlib".to_string(),
+            kind: AdvisoryKind::LicenseChange,
+            current_version: "1.3.1".to_string(),
+            candidate_versions: vec!["1.3.2".to_string()],
+            current_licenses: vec!["Zlib".to_string()],
+            candidate_licenses: vec!["MIT".to_string()],
+        };
+        let line = format_advisory_detail_line(&finding);
+        assert!(line.contains("advisory=license-change"));
+        assert!(line.contains("provider=repology"));
+        assert!(line.contains("candidates=1.3.2"));
+        assert!(line.contains("licenses=Zlib->MIT"));
+    }
+
+    #[test]
+    fn render_human_handles_standard_and_screen_reader_modes_without_panicking() -> Result<()> {
+        let result = MaintainCommandResult {
+            schema_version: aos_package_maintenance::MAINTENANCE_CLI_V2.to_string(),
+            command: "inspect".to_string(),
+            disposition: CommandDisposition::ActionRequired,
+            exit_code: CommandDisposition::ActionRequired.exit_code(),
+            run_id: None,
+            data: CommandData {
+                values: BTreeMap::from([("inspectionFocus".to_string(), "failure".to_string())]),
+                ..CommandData::default()
+            },
+            primary_values: Vec::new(),
+            diagnostics: vec![
+                Diagnostic {
+                    code: "maintain.warn".to_string(),
+                    severity: DiagnosticSeverity::Warning,
+                    summary: "stale cache".to_string(),
+                    detail: None,
+                    span: None,
+                    remediation: None,
+                },
+                Diagnostic {
+                    code: "maintain.err".to_string(),
+                    severity: DiagnosticSeverity::Error,
+                    summary: "gate failed".to_string(),
+                    detail: None,
+                    span: None,
+                    remediation: None,
+                },
+            ],
+            next_actions: vec![NextAction {
+                label: "Retry".to_string(),
+                argv: vec!["aos".to_string(), "maintain".to_string(), "scan".to_string()],
+                reason: "refresh discovery snapshot".to_string(),
+                prerequisites: Vec::new(),
+                effect_class: EffectClass::ReadOnly,
+                bound_context: None,
+            }],
+        };
+
+        let quiet_printer = Printer::new(0, true, false);
+        render_human(&result, false, &quiet_printer);
+        render_human(&result, true, &quiet_printer);
+
+        // interactiveRendered short-circuits render() cleanly.
+        let mut rendered_result = result;
+        rendered_result
+            .data
+            .values
+            .insert("interactiveRendered".to_string(), "true".to_string());
+        let done = CommandCompletion {
+            result: rendered_result,
+        };
+        let cli = Cli {
+            json: true,
+            quiet: true,
+            ..Cli::default()
+        };
+        let args = MaintainArgs::default();
+        render(&cli, &args, &done, &quiet_printer)?;
+        Ok(())
+    }
 }

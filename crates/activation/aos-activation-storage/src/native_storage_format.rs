@@ -7,6 +7,7 @@ use std::path::{Component, Path, PathBuf};
 
 use anyhow::{Context as _, Result, ensure};
 use aos_activation::activation::{Action, Invocation};
+use aos_activation::provider::validate_purpose_action;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
@@ -54,18 +55,7 @@ struct Receipt {
 /// inaccessible devices, corrupt receipts, or failed util-linux commands.
 pub fn handle(action: &str, bytes: &[u8]) -> Result<Vec<u8>> {
     let invocation: Invocation = serde_json::from_slice(bytes)?;
-    ensure!(
-        matches!(action, "apply" | "remove" | "observe"),
-        "unsupported format action"
-    );
-    ensure!(
-        action == "observe"
-            || matches!(
-                (action, invocation.action),
-                ("apply", Action::Apply) | ("remove", Action::Remove)
-            ),
-        "action differs from invocation"
-    );
+    validate_purpose_action(action, invocation.action)?;
     let input: Input = serde_json::from_value(invocation.input.clone())?;
     validate(&input)?;
     let root = Path::new(ROOT);

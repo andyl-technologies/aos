@@ -119,7 +119,82 @@ pub(crate) fn run_from_process() -> Result<()> {
     Ok(())
 }
 
+struct StageAuthority<'a> {
+    active: NormalBootIdentity,
+    target: &'static str,
+    candidate_version: &'a str,
+    retirement_required: bool,
+}
+
+struct VerifiedDisk {
+    raw_path: PathBuf,
+    root_offset: u64,
+    root_size: u64,
+    hash_offset: u64,
+    hash_size: u64,
+    root_sha256: String,
+    verity_sha256: String,
+    root_hash: String,
+}
+
+struct VerifiedEfi {
+    uki_path: PathBuf,
+    uki_sha256: String,
+    uki_size: u64,
+    sidecars: Option<(PathBuf, PathBuf)>,
+    recovery: Option<PreparedRecovery>,
+}
+
 fn stage(request: &Request, tools: &Tools) -> Result<Value> {
+    let authority = validate_stage_authority(request)?;
+    let metadata = load_and_verify_metadata(request, authority.candidate_version)?;
+
+    let scratch = tempfile::Builder::new()
+        .prefix("aos-image-stage-")
+        .tempdir_in("/var/tmp")?;
+    let disk = decompress_and_verify_disk(request, &metadata, scratch.path())?;
+    let efi = verify_efi_artifacts(request, &metadata, &authority, &disk.root_hash)?;
+
+    let devices = InstalledLayout::discover(&tools.blkid)?;
+    let (destination, hash_destination) = if authority.target == "a" {
+        (&devices.root_a, &devices.root_a_hash)
+    } else {
+        (&devices.root_b, &devices.root_b_hash)
+    };
+    ensure_unused(destination)?;
+    ensure_unused(hash_destination)?;
+    validate_block_capacity(destination, disk.root_size)?;
+    validate_block_capacity(hash_destination, disk.hash_size)?;
+    validate_esp_mount(&devices.esp)?;
+    validate_candidate_root(
+        &disk.raw_path,
+        disk.root_offset,
+        disk.root_size,
+        request,
+        tools,
+        scratch.path(),
+    )?;
+
+    if request.action == StageAction::Preflight {
+        return Ok(json!({
+            "schema": "aos.image-candidate-stage-preflight",
+            "generation": request.generation,
+            "retirement_required": authority.retirement_required,
+        }));
+    }
+
+    commit_stage(
+        request,
+        tools,
+        &authority,
+        &disk,
+        &efi,
+        destination,
+        hash_destination,
+    )
+}
+
+fn validate_stage_authority(request: &Request) -> Result<StageAuthority<'_>> {
     ensure!(
         request.schema == "aos.image-candidate-stage" && request.generation > 0,
         "invalid stage identity"
@@ -146,6 +221,7 @@ fn stage(request: &Request, tools: &Tools) -> Result<Value> {
             .any(|image| image == &request.running),
         "physical staging running identity is absent from the retained index"
     );
+
     let active = parse_normal(&fs::read_to_string("/proc/cmdline")?)?;
     let target = match active.slot {
         BootSlot::A => "b",
@@ -167,6 +243,16 @@ fn stage(request: &Request, tools: &Tools) -> Result<Value> {
             "inactive slot remains referenced by a retained image; retire it before staging"
         );
     }
+
+    Ok(StageAuthority {
+        active,
+        target,
+        candidate_version,
+        retirement_required,
+    })
+}
+
+fn load_and_verify_metadata(request: &Request, candidate_version: &str) -> Result<Value> {
     let document = request
         .delivery
         .pointer("/artifact_contract/document")
@@ -199,14 +285,8 @@ fn stage(request: &Request, tools: &Tools) -> Result<Value> {
         string(&metadata, "version")? == candidate_version,
         "finalized version differs from candidate"
     );
-    let root = metadata
-        .get("root")
-        .context("metadata has no root identity")?;
-    let disk = metadata
-        .get("disk")
-        .context("metadata has no disk identity")?;
-    let logical = disk
-        .get("logical")
+    let logical = metadata
+        .pointer("/disk/logical")
         .context("metadata has no logical disk")?;
     ensure!(
         digest_hex(string(logical, "sha256")?)?
@@ -218,11 +298,25 @@ fn stage(request: &Request, tools: &Tools) -> Result<Value> {
         integer(&request.delivery, "byte_size")?,
         string(&request.delivery, "sha256")?,
     )?;
+    Ok(metadata)
+}
 
-    let scratch = tempfile::Builder::new()
-        .prefix("aos-image-stage-")
-        .tempdir_in("/var/tmp")?;
-    let raw_path = scratch.path().join("source.raw");
+fn decompress_and_verify_disk(
+    request: &Request,
+    metadata: &Value,
+    scratch: &Path,
+) -> Result<VerifiedDisk> {
+    let root = metadata
+        .get("root")
+        .context("metadata has no root identity")?;
+    let disk = metadata
+        .get("disk")
+        .context("metadata has no disk identity")?;
+    let logical = disk
+        .get("logical")
+        .context("metadata has no logical disk")?;
+
+    let raw_path = scratch.join("source.raw");
     let mut raw = OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -239,6 +333,7 @@ fn stage(request: &Request, tools: &Tools) -> Result<Value> {
     ensure!(written == limit, "raw delivery expands to another length");
     raw.sync_all()?;
     verify_path(&raw_path, limit, string(logical, "sha256")?)?;
+
     let layout = disk
         .get("layout")
         .context("metadata has no partition geometry")?;
@@ -251,19 +346,23 @@ fn stage(request: &Request, tools: &Tools) -> Result<Value> {
         .context("verity offset overflow")?;
     let root_size = integer(root, "filesystem_size_bytes")?;
     let hash_size = integer(root, "verity_size_bytes")?;
+    let root_sha256 = string(root, "filesystem_sha256")?;
+    let verity_sha256 = string(root, "verity_sha256")?;
+    let root_hash = string(root, "root_hash")?;
+
     verify_range(
         &raw_path,
         root_offset,
         root_size,
         integer(layout, "root_sectors")?,
-        string(root, "filesystem_sha256")?,
+        root_sha256,
     )?;
     verify_range(
         &raw_path,
         hash_offset,
         hash_size,
         integer(layout, "hash_sectors")?,
-        string(root, "verity_sha256")?,
+        verity_sha256,
     )?;
     verity::verify_verity_ranges(
         &raw_path,
@@ -271,9 +370,27 @@ fn stage(request: &Request, tools: &Tools) -> Result<Value> {
         root_size,
         hash_offset,
         hash_size,
-        string(root, "root_hash")?,
+        root_hash,
     )?;
 
+    Ok(VerifiedDisk {
+        raw_path,
+        root_offset,
+        root_size,
+        hash_offset,
+        hash_size,
+        root_sha256: root_sha256.to_owned(),
+        verity_sha256: verity_sha256.to_owned(),
+        root_hash: root_hash.to_owned(),
+    })
+}
+
+fn verify_efi_artifacts(
+    request: &Request,
+    metadata: &Value,
+    authority: &StageAuthority<'_>,
+    root_hash: &str,
+) -> Result<VerifiedEfi> {
     let artifacts = if request.artifacts.join("artifacts").is_dir() {
         request.artifacts.join("artifacts")
     } else {
@@ -283,27 +400,26 @@ fn stage(request: &Request, tools: &Tools) -> Result<Value> {
         .get("efi")
         .context("metadata has no EFI identity")?;
     let normal = efi
-        .get(format!("normal_{target}"))
+        .get(format!("normal_{}", authority.target))
         .context("metadata has no target UKI")?;
     let recovery = prepare_recovery(
         efi,
         &artifacts,
-        target,
-        candidate_version,
+        authority.target,
+        authority.candidate_version,
         request.generation,
     )?;
     let fact = normal
         .get("artifact")
         .context("target UKI has no artifact identity")?;
     let uki_path = artifact_path(&artifacts, fact)?;
-    verify_path(
-        &uki_path,
-        integer(fact, "size_bytes")?,
-        string(fact, "sha256")?,
-    )?;
+    let uki_size = integer(fact, "size_bytes")?;
+    let uki_sha256 = string(fact, "sha256")?;
+    verify_path(&uki_path, uki_size, uki_sha256)?;
+
     let identity = read_candidate_boot_identity(&uki_path)?;
     ensure!(
-        identity.slot != active.slot && identity.root_hash == string(root, "root_hash")?,
+        identity.slot != authority.active.slot && identity.root_hash == root_hash,
         "target UKI does not bind the opposite slot and authenticated root"
     );
     let measurement = normal.get("measurement").filter(|value| !value.is_null());
@@ -330,25 +446,24 @@ fn stage(request: &Request, tools: &Tools) -> Result<Value> {
         _ => None,
     };
 
-    let devices = InstalledLayout::discover(&tools.blkid)?;
-    let (destination, hash_destination) = if target == "a" {
-        (&devices.root_a, &devices.root_a_hash)
-    } else {
-        (&devices.root_b, &devices.root_b_hash)
-    };
-    ensure_unused(destination)?;
-    ensure_unused(hash_destination)?;
-    validate_block_capacity(destination, root_size)?;
-    validate_block_capacity(hash_destination, hash_size)?;
-    validate_esp_mount(&devices.esp)?;
-    validate_candidate_root(&raw_path, root_offset, root_size, request, tools, scratch.path())?;
-    if request.action == StageAction::Preflight {
-        return Ok(json!({
-            "schema":"aos.image-candidate-stage-preflight",
-            "generation":request.generation,
-            "retirement_required":retirement_required,
-        }));
-    }
+    Ok(VerifiedEfi {
+        uki_path,
+        uki_sha256: uki_sha256.to_owned(),
+        uki_size,
+        sidecars,
+        recovery,
+    })
+}
+
+fn commit_stage(
+    request: &Request,
+    tools: &Tools,
+    authority: &StageAuthority<'_>,
+    disk: &VerifiedDisk,
+    efi: &VerifiedEfi,
+    destination: &Path,
+    hash_destination: &Path,
+) -> Result<Value> {
     let running_top = Path::new(string(&request.running, "toplevel")?);
     ensure!(
         fs::read_link("/run/current-system")? == running_top,
@@ -366,7 +481,7 @@ fn stage(request: &Request, tools: &Tools) -> Result<Value> {
     )?;
     let running_inventory =
         crate::initrd_archive::registered_initrd_roots(&running_initrd.join("initrd.img"))?;
-    let candidate_inventory = crate::initrd_archive::registered_roots(&uki_path)?;
+    let candidate_inventory = crate::initrd_archive::registered_roots(&efi.uki_path)?;
     let state_directory = crate::initrd_store::writable_state_directory(
         &request.initrd_state_directory,
         &request.initrd_storage_root,
@@ -386,53 +501,55 @@ fn stage(request: &Request, tools: &Tools) -> Result<Value> {
     })?;
     copy_up::persist(&tools.nix_store, request)?;
     write_block_range(
-        &raw_path,
-        root_offset,
+        &disk.raw_path,
+        disk.root_offset,
         destination,
-        root_size,
-        string(root, "filesystem_sha256")?,
+        disk.root_size,
+        &disk.root_sha256,
     )?;
     write_block_range(
-        &raw_path,
-        hash_offset,
+        &disk.raw_path,
+        disk.hash_offset,
         hash_destination,
-        hash_size,
-        string(root, "verity_sha256")?,
+        disk.hash_size,
+        &disk.verity_sha256,
     )?;
     successful(
         Command::new(&tools.veritysetup)
             .arg("verify")
             .arg(destination)
             .arg(hash_destination)
-            .arg(string(root, "root_hash")?),
+            .arg(&disk.root_hash),
     )?;
     let source = candidate_path(request.generation)?;
     publish_candidate(
         Path::new(IMAGE_PROFILE),
         request.generation,
-        &uki_path,
-        sidecars
+        &efi.uki_path,
+        efi.sidecars
             .as_ref()
             .map(|(measurement, signature)| (measurement.as_path(), signature.as_path())),
-        recovery.as_ref(),
+        efi.recovery.as_ref(),
     )?;
     let mut receipt = json!({
-        "schema":"aos.image-candidate-staged", "generation":request.generation,
-        "toplevel":string(&request.candidate, "toplevel")?,
-        "boot_artifact_contract":string(&request.candidate, "boot_artifact_contract")?,
-        "boot_provider_state":{
-            "schema":"aos.systemd.boot-generation-state/v1",
-            "evidence":{
-                "installed-entry":format!("EFI/Linux/candidate-gen{}+3.efi", request.generation),
-                "uki-source-path":source,
-                "uki-sha256":string(fact,"sha256")?, "uki-byte-size":integer(fact,"size_bytes")?,
-                "slot":target.to_ascii_uppercase()
+        "schema": "aos.image-candidate-staged",
+        "generation": request.generation,
+        "toplevel": string(&request.candidate, "toplevel")?,
+        "boot_artifact_contract": string(&request.candidate, "boot_artifact_contract")?,
+        "boot_provider_state": {
+            "schema": "aos.systemd.boot-generation-state/v1",
+            "evidence": {
+                "installed-entry": format!("EFI/Linux/candidate-gen{}+3.efi", request.generation),
+                "uki-source-path": source,
+                "uki-sha256": efi.uki_sha256,
+                "uki-byte-size": efi.uki_size,
+                "slot": authority.target.to_ascii_uppercase()
             }
         }
     });
-    if let Some(recovery) = recovery {
+    if let Some(recovery) = &efi.recovery {
         receipt["boot_provider_state"]["evidence"]["recovery"] =
-            serde_json::to_value(recovery.evidence)?;
+            serde_json::to_value(&recovery.evidence)?;
     }
     Ok(receipt)
 }
@@ -597,15 +714,12 @@ fn validate_candidate_metadata(mounted: &Path, candidate: &Value) -> Result<()> 
 fn validate_esp_mount(esp: &Path) -> Result<()> {
     let name = esp.file_name().context("ESP node has no name")?;
     let id = fs::read_to_string(Path::new("/sys/class/block").join(name).join("dev"))?;
-    let mounts = fs::read_to_string("/proc/self/mountinfo")?;
-    let matches = mounts
-        .lines()
-        .filter(|line| line.split_ascii_whitespace().nth(4) == Some("/boot"))
-        .collect::<Vec<_>>();
+    let mounts = aos_boot_media::mountinfo::read_current()?;
+    let matches = aos_boot_media::mountinfo::find_by_mount_point(&mounts, "/boot");
     ensure!(
         matches.len() == 1
-            && matches[0].split_ascii_whitespace().nth(2) == Some(id.trim())
-            && matches[0].contains(" - vfat "),
+            && matches[0].dev_major_minor == id.trim()
+            && matches[0].fs_type == "vfat",
         "boot mount is not the authenticated ESP"
     );
     Ok(())
@@ -814,10 +928,7 @@ fn verify_path(path: &Path, size: u64, digest: &str) -> Result<()> {
 fn digest_hex(value: &str) -> Result<&str> {
     let hex = value.strip_prefix("sha256:").unwrap_or(value);
     ensure!(
-        hex.len() == 64
-            && hex
-                .bytes()
-                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)),
+        aos_boot_media::digest::is_canonical(hex),
         "artifact SHA-256 identity is malformed"
     );
     Ok(hex)

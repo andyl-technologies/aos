@@ -1,13 +1,12 @@
 ##! ALSA library — Advanced Linux Sound Architecture user-space library
 {
   lib,
-  mkDerivation,
+  mkAutotoolsPackage,
   fetchurl,
-  gnumake,
 }: let
   version = "1.2.16.1";
 in
-  mkDerivation {
+  mkAutotoolsPackage {
     platformSupport = lib.packagePlatform.presets.linuxPublic;
     pname = "alsa-lib";
     smokeTest = lib.qualification.cCompileProbe {
@@ -40,34 +39,13 @@ in
       hash = "sha256-90Dbf0iCVZRP/UQoQW7jOQqWdChWkWQz30aMKBQ2SA4=";
     };
 
-    buildDeps = [gnumake];
     runtimeDeps = [];
     propagatedDeps = [];
 
-    phases = [
-      {
-        name = "unpack";
-        script = ''
-          tar xf $src
-          cd alsa-lib-${version}
-        '';
-      }
-      {
-        name = "build";
-        script = ''
-          $CONFIG_SHELL ./configure \
-            --prefix=$out \
-            --without-debug \
-            --disable-python
-          make -j$NIX_BUILD_CORES
-        '';
-      }
-      {
-        name = "install";
-        script = ''
-          make install
-        '';
-      }
+    dontDisableStatic = true;
+    configureFlags = [
+      "--without-debug"
+      "--disable-python"
     ];
 
     meta = {

@@ -800,7 +800,9 @@ pub(super) fn publication_args(
         } else {
             work.published(name)
         },
-        direct_upload: session.direct_upload.clone(),
+        direct_upload: crate::options::ReleaseDirectUploadArgs::from_options(
+            &session.direct_upload,
+        ),
     })
 }
 

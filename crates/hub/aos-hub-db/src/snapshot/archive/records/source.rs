@@ -14,7 +14,9 @@ use crate::backend::sqlite_snapshot::SqliteSnapshotSourceAudit;
 use crate::backend::sqlite_snapshot::SqliteSnapshotTable;
 use crate::backend::sqlite_snapshot::SqliteSnapshotTableCount;
 
-use super::wire::{Audit, PostgresSource, POSTGRES_PROFILE, PROFILE};
+#[cfg(feature = "postgres")]
+use super::wire::POSTGRES_PROFILE;
+use super::wire::{Audit, PostgresSource, PROFILE};
 
 pub(super) enum Source {
     Sqlite {

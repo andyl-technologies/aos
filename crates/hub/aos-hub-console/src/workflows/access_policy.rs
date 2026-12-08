@@ -321,14 +321,7 @@ pub(super) fn canonical_path(value: &str, field: &str) -> Result<String, String>
 /// # Errors
 ///
 /// Returns an error when the trimmed value is empty.
-pub(super) fn required(value: String, field: &str) -> Result<String, String> {
-    let value = value.trim();
-    if value.is_empty() {
-        Err(format!("{field} is required"))
-    } else {
-        Ok(value.to_string())
-    }
-}
+pub(super) use crate::formatting::required;
 
 fn parse_mechanisms(value: &str) -> Result<Vec<aos_hub_api::ExternalClientMechanism>, String> {
     lines(value)

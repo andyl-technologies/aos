@@ -295,7 +295,6 @@ pub(super) fn retained_apply_mutation(apply: &HubReviewedApplyArgs) -> HubMutati
         plan_id: Some(apply.plan_id.clone()),
         confirm_hash: Some(apply.confirm_hash.clone()),
         yes: apply.yes,
-        ..HubMutationArgs::default()
     }
 }
 

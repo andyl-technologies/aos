@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+anyhow.workspace = true
 aos-core.workspace = true
 aos-fs.workspace = true
 aos-activation.workspace = true

@@ -125,6 +125,7 @@ impl RpcService {
         .await
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn allocate_direct_blob_upload(
         &self,
         registry: &RegistryRecord,
@@ -208,6 +209,7 @@ impl RpcService {
         )
     }
 
+    #[allow(clippy::result_large_err)]
     pub(in crate::oci) async fn same_direct_oci_actor(
         &self,
         registry: &RegistryRecord,
@@ -231,6 +233,7 @@ impl RpcService {
     /// # Errors
     /// Returns a value-free denial for another authority/repository, expired
     /// grants, browser pseudo-subjects, revoked credentials, or current IAM denial.
+    #[allow(clippy::result_large_err)]
     pub(crate) async fn current_direct_oci_actor(
         &self,
         registry: &RegistryRecord,

@@ -10,12 +10,9 @@ test-support = ["aos-registry-client/test-support"]
 
 [dependencies]
 aos-hub-api.workspace = true
-rand.workspace = true
-ed25519-dalek.workspace = true
 base64.workspace = true
 ssh-key.workspace = true
 rayon.workspace = true
-thiserror.workspace = true
 aos-core = { workspace = true }
 aos-fs = { workspace = true }
 aos-registry-client = { workspace = true, features = ["signing"] }
@@ -60,7 +57,9 @@ rusqlite = { workspace = true }
 tar = { workspace = true }
 
 [lints.clippy]
+all = { level = "deny", priority = -1 }
 disallowed_methods = "allow"
 disallowed_types = "allow"
 expect_used = "deny"
+float_arithmetic = "deny"
 unwrap_used = "deny"

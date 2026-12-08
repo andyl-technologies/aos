@@ -28,6 +28,12 @@ pub struct DrainState {
     shutdown_complete: Arc<Notify>,
 }
 
+impl Default for DrainState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl DrainState {
     /// Creates a new drain state with draining inactive.
     pub fn new() -> Self {
@@ -191,14 +197,12 @@ impl BuildState {
                 if let Ok(builds) = std::fs::read_dir(&builds_dir) {
                     for build_entry in builds.flatten() {
                         let path = build_entry.path();
-                        if path.extension().is_some_and(|e| e == "json") {
-                            if let Ok(data) = std::fs::read_to_string(&path) {
-                                if let Ok(state) = serde_json::from_str::<BuildState>(&data) {
-                                    if state.status == "building" || state.status == "queued" {
-                                        results.push(state);
-                                    }
-                                }
-                            }
+                        if path.extension().is_some_and(|e| e == "json")
+                            && let Ok(data) = std::fs::read_to_string(&path)
+                            && let Ok(state) = serde_json::from_str::<BuildState>(&data)
+                            && (state.status == "building" || state.status == "queued")
+                        {
+                            results.push(state);
                         }
                     }
                 }

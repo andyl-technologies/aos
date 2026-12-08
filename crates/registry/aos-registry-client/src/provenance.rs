@@ -22,7 +22,7 @@ use aos_registry_format::provenance::{
 };
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
+use aos_core::Sha256Digest;
 
 use crate::security;
 use crate::types::PackageMeta;
@@ -435,7 +435,7 @@ pub fn verify_transparency_log_inclusion(
         &entry.body.statement.path,
         provenance,
     )?;
-    let actual_statement_sha256 = format!("sha256:{}", sha256_hex(jsonl.as_bytes()));
+    let actual_statement_sha256 = Sha256Digest::of_bytes(jsonl.as_bytes()).to_string();
     ensure_eq(
         "transparency statement digest",
         &entry.body.statement.jsonl_sha256,
@@ -459,12 +459,12 @@ pub fn verify_key_allowed_for_transparency_sequence(
     let trusted = trusted_by_id
         .get(key_id)
         .with_context(|| format!("package provenance key id '{key_id}' is not trusted"))?;
-    if let Some(retired_before_sequence) = trusted.retired_before_sequence {
-        if sequence >= retired_before_sequence {
-            bail!(
-                "package provenance key id '{key_id}' was retired before transparency sequence {retired_before_sequence}; entry sequence {sequence} is not trusted"
-            );
-        }
+    if let Some(retired_before_sequence) = trusted.retired_before_sequence
+        && sequence >= retired_before_sequence
+    {
+        bail!(
+            "package provenance key id '{key_id}' was retired before transparency sequence {retired_before_sequence}; entry sequence {sequence} is not trusted"
+        );
     }
     Ok(())
 }
@@ -556,9 +556,9 @@ fn parse_single_dsse_envelope(jsonl: &str) -> Result<DsseEnvelope> {
     serde_json::from_str(line).context("deserializing provenance DSSE envelope")
 }
 
-fn trusted_provenance_keys_by_id<'a>(
-    trusted_keys: &'a [TrustedProvenanceKey],
-) -> Result<BTreeMap<&'a str, &'a TrustedProvenanceKey>> {
+fn trusted_provenance_keys_by_id(
+    trusted_keys: &[TrustedProvenanceKey],
+) -> Result<BTreeMap<&str, &TrustedProvenanceKey>> {
     let mut by_id = BTreeMap::new();
     let mut by_key = BTreeMap::new();
     for key in trusted_keys {
@@ -770,12 +770,7 @@ fn ensure_source_matches_transparency_entry(
 fn transparency_entry_hash(body: &TransparencyLogBody) -> Result<String> {
     let payload = serde_json::to_vec(body)
         .context("serializing package transparency log entry body for hashing")?;
-    Ok(format!("sha256:{}", sha256_hex(&payload)))
-}
-
-fn sha256_hex(bytes: &[u8]) -> String {
-    let digest = Sha256::digest(bytes);
-    digest.iter().map(|byte| format!("{byte:02x}")).collect()
+    Ok(Sha256Digest::of_bytes(&payload).to_string())
 }
 
 fn ensure_digest_matches(

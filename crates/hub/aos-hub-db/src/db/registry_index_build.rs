@@ -191,6 +191,7 @@ impl Database {
     ///
     /// Returns an error for a stale claim, unexpected visible generation,
     /// malformed digest, or persistence failure.
+    #[allow(clippy::too_many_arguments)]
     pub async fn complete_registry_index_build(
         &self,
         registry_id: i64,

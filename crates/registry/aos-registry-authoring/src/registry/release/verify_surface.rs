@@ -48,7 +48,7 @@ pub struct RegistryStaticSurfaceFile {
 
 
 pub(super) fn sha256_bytes(bytes: &[u8]) -> String {
-    format!("sha256:{}", hex::encode(Sha256::digest(bytes)))
+    aos_core::Sha256Digest::of_bytes(bytes).to_string()
 }
 
 pub(super) fn verify_catalog_metadata(directory: &Path) -> Result<()> {
@@ -346,14 +346,13 @@ pub(super) fn set_container_release(directory: &Path, bytes: Option<&[u8]>) -> R
         return Ok(());
     }
     let bytes = bytes.context("container sidecar bytes disappeared")?;
-    if let Ok(metadata) = fs::symlink_metadata(&path) {
-        if !metadata.file_type().is_file() {
+    if let Ok(metadata) = fs::symlink_metadata(&path)
+        && !metadata.file_type().is_file() {
             bail!(
                 "container sidecar destination is not a regular file: {}",
                 path.display()
             );
         }
-    }
     let mut file = OpenOptions::new()
         .create(true)
         .truncate(true)

@@ -1,9 +1,8 @@
 ##! numactl — NUMA policy tools and libnuma
 {
   lib,
-  mkDerivation,
+  mkAutotoolsPackage,
   mkGithubUpstream,
-  gnumake,
 }: let
   upstream = mkGithubUpstream {
     unitId = "numactl-2";
@@ -52,7 +51,7 @@
   };
   inherit (upstream) version;
 in
-  mkDerivation {
+  mkAutotoolsPackage {
     platformSupport = lib.packagePlatform.presets.linuxPublic;
     pname = "numactl";
     smokeTest = lib.qualification.cCompileProbe {
@@ -78,39 +77,13 @@ in
     src = upstream.components.main.sources.source;
     update = upstream.update;
 
-    buildDeps = [gnumake];
     runtimeDeps = [];
     propagatedDeps = [];
 
-    phases = [
-      {
-        name = "unpack";
-        script = ''
-          tar xf $src
-          cd numactl-${version}
-        '';
-      }
-      {
-        name = "configure";
-        script = ''
-          ./configure \
-            --prefix=$out \
-            --enable-shared \
-            --enable-static
-        '';
-      }
-      {
-        name = "build";
-        script = ''
-          make -j$NIX_BUILD_CORES
-        '';
-      }
-      {
-        name = "install";
-        script = ''
-          make install
-        '';
-      }
+    dontDisableStatic = true;
+    configureFlags = [
+      "--enable-shared"
+      "--enable-static"
     ];
 
     checks = {

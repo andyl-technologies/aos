@@ -114,6 +114,7 @@ impl MirrorTreeInventorySource {
 /// Commits the complete positive representation parsed beside storage.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+#[allow(clippy::large_enum_variant)]
 pub enum MirrorTreeInventoryCommitment {
     /// Full encoded pair SHA, length, canonical path and source incarnations.
     Pack {

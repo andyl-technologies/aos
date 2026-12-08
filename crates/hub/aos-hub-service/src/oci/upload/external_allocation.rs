@@ -6,6 +6,7 @@
 use super::*;
 
 impl RpcService {
+    #[allow(clippy::result_large_err)]
     pub(crate) async fn hybrid_external_oci_writer(
         &self,
         registry: &RegistryRecord,

@@ -231,7 +231,9 @@ pub fn ct_eq(a: &str, b: &str) -> bool {
     let mut diff = 0_u8;
     for (&lhs, &rhs) in a.iter().zip(b.iter()) {
         // Branchless ASCII uppercase -> lowercase normalization before XOR.
+        #[allow(clippy::manual_range_contains)]
         let l = lhs | (u8::from((lhs >= b'A') & (lhs <= b'Z')) * 0x20);
+        #[allow(clippy::manual_range_contains)]
         let r = rhs | (u8::from((rhs >= b'A') & (rhs <= b'Z')) * 0x20);
         diff |= l ^ r;
     }

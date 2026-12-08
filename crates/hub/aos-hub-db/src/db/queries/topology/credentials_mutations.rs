@@ -266,6 +266,7 @@ impl Database {
 }
 
 impl Database {
+    #[allow(clippy::too_many_arguments)]
     pub(in crate::db) async fn set_binding_credential_revision_inner(
         &self,
         binding_id: i64,

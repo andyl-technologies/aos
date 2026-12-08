@@ -277,218 +277,61 @@
   darwinTargetTriple = stdenv.hostPlatform.config;
   llvmMajor = builtins.head (lib.splitString "." buildLlvm.version);
 
-  # Python script to repackage a self-extracting ELF+zip Bazel binary after
-  # patchelf. Patchelf changes the ELF portion's size, corrupting the zip
-  # central directory offsets. This script splits, patches, and recombines.
-  repackBazelPy = builtins.toFile "repack_bazel.py" ''
-    import zipfile, os, sys, subprocess, tempfile, shutil
+  repackBazelPy = ./scripts/repack-bazel.py;
+  crossRepackBazelPy = ./scripts/repack-bazel-cross.py;
 
-    bazel_path = sys.argv[1]
-    interp = sys.argv[2]
-    rpath = sys.argv[3]
-    patchelf_bin = sys.argv[4]
-    output_path = sys.argv[5]
-
-    with open(bazel_path, 'rb') as f:
-        data = f.read()
-
-    zf = zipfile.ZipFile(bazel_path, 'r')
-    first_offset = min(zi.header_offset for zi in zf.infolist())
-    elf_prefix = data[:first_offset]
-
-    flags = set(sys.argv[6:])
-    patch_elf_prefix = '--no-patch-elf-prefix' not in flags
-
-    # Optionally patch LD_PRELOAD string in ELF prefix (for bootstrap wrapper)
-    if '--patch-ld-preload' in flags:
-        elf_prefix = elf_prefix.replace(b'LD_PRELOAD', b'XX_PRELOAD')
-
-    tmpdir = tempfile.mkdtemp()
-    if patch_elf_prefix:
-        # Write ELF prefix to temp file, patchelf it, read back.
-        elf_tmp = os.path.join(tmpdir, 'elf_prefix')
-        with open(elf_tmp, 'wb') as f:
-            f.write(elf_prefix)
-        os.chmod(elf_tmp, 0o755)
-        subprocess.run([patchelf_bin, '--set-interpreter', interp, '--set-rpath', rpath, elf_tmp], check=True)
-        with open(elf_tmp, 'rb') as f:
-            patched_prefix = f.read()
-    else:
-        patched_prefix = elf_prefix
-
-    # Extract, patchelf ELF binaries in the zip payload
-    extract_dir = os.path.join(tmpdir, 'zip_contents')
-    os.makedirs(extract_dir)
-    zf.extractall(extract_dir)
-
-    for name in os.listdir(extract_dir):
-        fpath = os.path.join(extract_dir, name)
-        if not os.path.isfile(fpath):
-            continue
-        with open(fpath, 'rb') as f:
-            magic = f.read(4)
-        if magic != b'\x7fELF':
-            continue
-        try:
-            result = subprocess.run([patchelf_bin, '--print-interpreter', fpath], capture_output=True, text=True)
-            if '/lib64/ld-linux-x86-64.so.2' in result.stdout:
-                os.chmod(fpath, 0o755)
-                subprocess.run([patchelf_bin, '--set-interpreter', interp, '--set-rpath', rpath, fpath], check=True)
-                print(f"Patched zip entry: {name}")
-        except Exception as e:
-            print(f"Skipping {name}: {e}")
-
-    # Repackage directly after the ELF prefix. Bazel's embedded zip reader
-    # expects central-directory offsets to be relative to the whole file, while
-    # a separately generated payload zip would record offsets from byte 0 of the
-    # payload and only work with zip readers that compensate for SFX prefixes.
-    with open(output_path, 'wb') as f:
-        f.write(patched_prefix)
-        new_zf = zipfile.ZipFile(f, 'w')
-        for zi in zf.infolist():
-            fpath = os.path.join(extract_dir, zi.filename)
-            if os.path.isfile(fpath):
-                with open(fpath, 'rb') as entry:
-                    file_data = entry.read()
-                new_zi = zipfile.ZipInfo(zi.filename, date_time=zi.date_time)
-                new_zi.compress_type = zi.compress_type
-                new_zi.external_attr = zi.external_attr
-                new_zf.writestr(new_zi, file_data)
-        new_zf.close()
-    zf.close()
-
-    # Python's zip writer can leave inherited/trailing bytes when writing after
-    # an SFX prefix. Bazel's reader requires the EOCD comment to end exactly at
-    # EOF, so trim anything after the declared EOCD end.
-    with open(output_path, 'r+b') as f:
-        out_data = f.read()
-        sig = b'PK\x05\x06'
-        max_delta = 0xffff + 22
-        start = max(0, len(out_data) - max_delta - 1024)
-        for pos in range(len(out_data) - 22, start - 1, -1):
-            if out_data[pos:pos + 4] != sig:
-                continue
-            comment_length = int.from_bytes(out_data[pos + 20:pos + 22], 'little')
-            expected_end = pos + 22 + comment_length
-            if expected_end <= len(out_data):
-                f.truncate(expected_end)
-                break
-
-    os.chmod(output_path, 0o755)
-    shutil.rmtree(tmpdir)
-    print("Repackaged bazel binary")
-  '';
-
-  # Darwin launchers cannot be executed or mutated with patchelf on Linux.
-  # Rebuild only their appended ZIP payload, translating native build-tool
-  # paths to the corresponding Darwin runtime paths. Nested JAR/ZIP payloads
-  # are rewritten structurally so changing store-name lengths never corrupts
-  # central-directory offsets.
-  crossRepackBazelPy = builtins.toFile "repack_bazel_cross.py" ''
-    import io
-    import os
-    import sys
-    import zipfile
-
-    input_path = sys.argv[1]
-    output_path = sys.argv[2]
-    raw_pairs = sys.argv[3:]
-    if len(raw_pairs) % 2:
-        raise SystemExit("cross Bazel rewrite requires old/new path pairs")
-
-    replacements = [
-        (raw_pairs[index].encode(), raw_pairs[index + 1].encode())
-        for index in range(0, len(raw_pairs), 2)
-        if raw_pairs[index] != raw_pairs[index + 1]
+  linuxToolchainBuild =
+    builtins.replaceStrings
+    [
+      "@buildPackagesCc@"
+      "@buildBinutils@"
+      "@buildLlvm@"
+      "@buildGcc@"
     ]
+    [
+      "${buildPackages.cc}"
+      "${buildBinutils}"
+      "${buildLlvm}"
+      "${buildGcc}"
+    ]
+    (builtins.readFile ./toolchains/linux-BUILD.bazel.in);
 
-    def replace_plain(data):
-        for old, new in replacements:
-            data = data.replace(old, new)
-        return data.replace(b"/build/", b"/aos__/")
-
-    def rewrite_zip(data):
-        source = io.BytesIO(data)
-        try:
-            archive = zipfile.ZipFile(source, "r")
-            entries = archive.infolist()
-        except zipfile.BadZipFile:
-            return replace_plain(data)
-
-        target = io.BytesIO()
-        with archive, zipfile.ZipFile(target, "w") as rewritten:
-            rewritten.comment = replace_plain(archive.comment)
-            for entry in entries:
-                payload = archive.read(entry.filename)
-                # Some Java dependencies bundle Linux async-profiler variants
-                # alongside their Darwin library. They are unusable on the
-                # target host and must not leak ELF into a Darwin cache root.
-                if payload.startswith(bytes.fromhex("7f454c46")):
-                    continue
-                if zipfile.is_zipfile(io.BytesIO(payload)):
-                    payload = rewrite_zip(payload)
-                else:
-                    payload = replace_plain(payload)
-                entry.filename = replace_plain(entry.filename.encode()).decode()
-                entry.orig_filename = entry.filename
-                entry.comment = replace_plain(entry.comment)
-                entry.extra = replace_plain(entry.extra)
-                rewritten.writestr(entry, payload)
-        return target.getvalue()
-
-    def assert_plain_clean(data, label):
-        if data.startswith(bytes.fromhex("7f454c46")):
-            raise SystemExit("ELF executable remains in cross Bazel payload " + label)
-        for old, _new in replacements:
-            if old in data:
-                raise SystemExit(
-                    "native build path remains in cross Bazel payload "
-                    + label
-                    + ": "
-                    + old.decode(errors="replace")
-                )
-        if b"/build/" in data:
-            raise SystemExit("ephemeral /build path remains in cross Bazel payload " + label)
-
-    def assert_clean(data, label):
-        source = io.BytesIO(data)
-        if not zipfile.is_zipfile(source):
-            assert_plain_clean(data, label)
-            return
-        with zipfile.ZipFile(source, "r") as archive:
-            assert_plain_clean(archive.comment, label + ":comment")
-            for entry in archive.infolist():
-                entry_label = label + ":" + entry.filename
-                assert_plain_clean(entry.filename.encode(), entry_label + ":filename")
-                assert_plain_clean(entry.comment, entry_label + ":comment")
-                assert_plain_clean(entry.extra, entry_label + ":extra")
-                assert_clean(archive.read(entry.filename), label + ":" + entry.filename)
-
-    with open(input_path, "rb") as source_file:
-        bazel = source_file.read()
-
-    with zipfile.ZipFile(io.BytesIO(bazel), "r") as archive:
-        first_offset = min(entry.header_offset for entry in archive.infolist())
-    macho_prefix = replace_plain(bazel[:first_offset])
-    assert_clean(macho_prefix, "Mach-O prefix")
-
-    payload = rewrite_zip(bazel)
-    assert_clean(payload, "ZIP")
-
-    with open(output_path, "wb") as output_file:
-        output_file.write(macho_prefix)
-        # A separately generated ZIP records offsets from byte zero. Re-emit
-        # entries after the Mach-O prefix so Bazel's SFX reader sees absolute
-        # offsets, matching the native repack path above.
-        with zipfile.ZipFile(io.BytesIO(payload), "r") as archive:
-            with zipfile.ZipFile(output_file, "w") as rewritten:
-                rewritten.comment = archive.comment
-                for entry in archive.infolist():
-                    rewritten.writestr(entry, archive.read(entry.filename))
-
-    os.chmod(output_path, 0o755)
-    print("Repackaged Darwin Bazel binary")
-  '';
+  darwinToolchainBuild =
+    builtins.replaceStrings
+    [
+      "@rulesJavaRuntimeLoad@"
+      "@darwinBazelCpuConstraint@"
+      "@openjdk21@"
+      "@bootstrapJavaRuntime@"
+      "@darwinBazelCpu@"
+      "@darwinTargetTriple@"
+      "@stdenvSdk@"
+      "@stdenvDarwinRuntimes@"
+      "@stdenvCc@"
+      "@buildLlvm@"
+      "@llvmMajor@"
+      "@darwinMdnsCompileFlags@"
+    ]
+    [
+      (lib.optionalString needsRulesJavaRuntime ''
+        # Bazel 9 migrated java_runtime from the native compatibility shell to
+        # rules_java. Load the real implementation so its runtime attributes
+        # and JavaRuntimeInfo provider remain available during bootstrap.
+        load("@rules_java//java/common/rules:java_runtime.bzl", "java_runtime")
+      '')
+      darwinBazelCpuConstraint
+      "${openjdk-21}"
+      bootstrapJavaRuntime
+      darwinBazelCpu
+      darwinTargetTriple
+      "${stdenv.sdk}"
+      "${stdenv.darwinRuntimes}"
+      "${stdenv.cc}"
+      "${buildLlvm}"
+      llvmMajor
+      (lib.optionalString needsDarwinMdns '', "-D__HAS_DISPATCH__=1", "-faligned-allocation"'')
+    ]
+    (builtins.readFile ./toolchains/darwin-BUILD.bazel.in);
 
   # All tools Bazel needs in PATH during build and at runtime. A Darwin client
   # can re-evaluate the embedded xcode-locator genrule, so retain a real
@@ -656,49 +499,7 @@
       -e 's/id \*itemsPtr;/id __unsafe_unretained *itemsPtr;/' \
       -e 's/objects:(id \[\])buffer/objects:(id __unsafe_unretained [])buffer/' \
       aos-darwin-toolchain/include/Foundation/Foundation.h
-    cat <<'BAZEL_FOUNDATION_EOF' > aos-darwin-toolchain/AOSBazelFoundation.h
-    #import <Foundation/Foundation.h>
-
-    enum { NSNumericSearch = 64 };
-    #define CFBridgingRelease(value) (__bridge_transfer id)(value)
-
-    @interface NSString (AOSBazelXcodeLocator)
-    - (NSArray<NSString *> *)componentsSeparatedByString:(NSString *)separator;
-    - (NSComparisonResult)compare:(NSString *)string options:(NSUInteger)options;
-    @end
-
-    @interface NSArray (AOSBazelXcodeLocator)
-    - (NSString *)componentsJoinedByString:(NSString *)separator;
-    @end
-
-    @interface NSFileManager (AOSBazelXcodeLocator)
-    - (NSArray<NSURL *> *)contentsOfDirectoryAtURL:(NSURL *)url
-                        includingPropertiesForKeys:(NSArray<NSString *> *)keys
-                                           options:(NSUInteger)mask
-                                             error:(NSError **)error;
-    @end
-
-    @interface NSBundle (AOSBazelXcodeLocator)
-    @property(readonly, copy) NSDictionary *infoDictionary;
-    @end
-
-    @interface NSURL (AOSBazelXcodeLocator)
-    - (NSURL *)URLByAppendingPathComponent:(NSString *)pathComponent;
-    @property(readonly) const char *fileSystemRepresentation;
-    @end
-
-    @interface NSDictionary (AOSBazelXcodeLocator)
-    - (instancetype)initWithContentsOfURL:(NSURL *)url;
-    @end
-
-    @interface NSMutableDictionary (AOSBazelXcodeLocator)
-    - (void)enumerateKeysAndObjectsUsingBlock:(void (^)(id key, id object, BOOL *stop))block;
-    @end
-
-    @interface NSMutableSet<ObjectType> (AOSBazelXcodeLocator)
-    - (NSArray<ObjectType> *)allObjects;
-    @end
-    BAZEL_FOUNDATION_EOF
+    cp ${./toolchains/AOSBazelFoundation.h} aos-darwin-toolchain/AOSBazelFoundation.h
 
     # Bazel 7 still uses the public run-loop FSEvents API. The compact AOS SDK
     # carries the matching schedule call but omits its legacy unschedule peer
@@ -718,18 +519,7 @@
         aos-darwin-toolchain/include/CoreServices/CoreServices.h''}
 
     mkdir -p aos-darwin-toolchain/include/pthread
-    cat <<'BAZEL_PTHREAD_SPAWN_EOF' > aos-darwin-toolchain/include/pthread/spawn.h
-    #ifndef AOS_BAZEL_PTHREAD_SPAWN_H
-    #define AOS_BAZEL_PTHREAD_SPAWN_H
-    #include <spawn.h>
-    #include <sys/qos.h>
-
-    __BEGIN_DECLS
-    int posix_spawnattr_set_qos_class_np(posix_spawnattr_t *attr,
-                                         qos_class_t qos_class);
-    __END_DECLS
-    #endif
-    BAZEL_PTHREAD_SPAWN_EOF
+    cp ${./toolchains/pthread-spawn.h} aos-darwin-toolchain/include/pthread/spawn.h
     ${buildTar}/bin/tar -xOf ${darwinLibnotifySrc} \
       --wildcards '*/notify_keys.h' \
       > aos-darwin-toolchain/include/notify_keys.h
@@ -794,249 +584,11 @@
       aos-darwin-toolchain/frameworks/CoreFoundation.framework/CoreFoundation.tbd
 
     cat <<'LINUX_TOOLCHAIN_EOF' > aos-linux-toolchain/BUILD.bazel
-    load(":host_builtin_dirs.bzl", "HOST_BUILTIN_INCLUDE_DIRECTORIES")
-    load(":unix_cc_toolchain_config.bzl", "cc_toolchain_config")
-    load("@rules_cc//cc:defs.bzl", "cc_toolchain", "cc_toolchain_suite")
-
-    package(default_visibility = ["//visibility:public"])
-
-    filegroup(name = "empty")
-    filegroup(
-        name = "compiler-files",
-        srcs = [
-            "compiler",
-            "host_builtin_dirs.bzl",
-            "unix_cc_toolchain_config.bzl",
-        ],
-    )
-
-    cc_toolchain_suite(
-        name = "toolchain",
-        toolchains = {
-            "k8": ":cc-compiler",
-            "k8|gcc": ":cc-compiler",
-        },
-    )
-
-    cc_toolchain(
-        name = "cc-compiler",
-        toolchain_identifier = "aos-linux-k8",
-        toolchain_config = ":config",
-        all_files = ":compiler-files",
-        ar_files = ":compiler-files",
-        as_files = ":compiler-files",
-        compiler_files = ":compiler-files",
-        dwp_files = ":empty",
-        linker_files = ":compiler-files",
-        objcopy_files = ":compiler-files",
-        strip_files = ":compiler-files",
-        supports_header_parsing = 1,
-        supports_param_files = 1,
-    )
-
-    toolchain(
-        name = "registered-toolchain",
-        exec_compatible_with = [
-            "@platforms//cpu:x86_64",
-            "@platforms//os:linux",
-        ],
-        target_compatible_with = [
-            "@platforms//cpu:x86_64",
-            "@platforms//os:linux",
-        ],
-        toolchain = ":cc-compiler",
-        toolchain_type = "@bazel_tools//tools/cpp:toolchain_type",
-    )
-
-    cc_toolchain_config(
-        name = "config",
-        cpu = "k8",
-        compiler = "gcc",
-        toolchain_identifier = "aos-linux-k8",
-        host_system_name = "x86_64-unknown-linux-gnu",
-        target_system_name = "x86_64-unknown-linux-gnu",
-        target_libc = "glibc",
-        abi_version = "local",
-        abi_libc_version = "local",
-        builtin_sysroot = "",
-        cxx_builtin_include_directories = HOST_BUILTIN_INCLUDE_DIRECTORIES,
-        tool_paths = {
-            "ar": "${buildPackages.cc}/bin/ar",
-            "c++filt": "${buildBinutils}/bin/c++filt",
-            "cpp": "${buildPackages.cc}/bin/cc",
-            "dwp": "${buildLlvm}/bin/llvm-dwp",
-            "gcc": "compiler",
-            "gcov": "${buildGcc}/bin/gcov",
-            "ld": "compiler",
-            "llvm-cov": "${buildLlvm}/bin/llvm-cov",
-            "llvm-profdata": "${buildLlvm}/bin/llvm-profdata",
-            "nm": "${buildPackages.cc}/bin/nm",
-            "objcopy": "${buildPackages.cc}/bin/objcopy",
-            "objdump": "${buildPackages.cc}/bin/objdump",
-            "strip": "${buildPackages.cc}/bin/strip",
-        },
-        compile_flags = ["-fno-omit-frame-pointer"],
-        dbg_compile_flags = ["-g"],
-        opt_compile_flags = ["-O2", "-DNDEBUG"],
-        conly_flags = [],
-        cxx_flags = [],
-        link_flags = [],
-        archive_flags = [],
-        link_libs = [],
-        opt_link_flags = [],
-        unfiltered_compile_flags = [],
-        coverage_compile_flags = ["--coverage"],
-        coverage_link_flags = ["--coverage"],
-        # AOS's native GNU ld does not implement the LLVM/lld --start-lib
-        # extension. Advertising it makes Bazel pass the option while linking
-        # execution-platform helpers such as singlejar.
-        supports_start_end_lib = False,
-        extra_flags_per_feature = {},
-    )
+    ${lib.removeSuffix "\n" linuxToolchainBuild}
     LINUX_TOOLCHAIN_EOF
 
     cat <<'DARWIN_TOOLCHAIN_EOF' > aos-darwin-toolchain/BUILD.bazel
-    load(":unix_cc_toolchain_config.bzl", "cc_toolchain_config")
-    load("@rules_cc//cc:defs.bzl", "cc_toolchain", "cc_toolchain_suite")
-    ${lib.optionalString needsRulesJavaRuntime ''
-      # Bazel 9 migrated java_runtime from the native compatibility shell to
-      # rules_java. Load the real implementation so its runtime attributes
-      # and JavaRuntimeInfo provider remain available during bootstrap.
-      load("@rules_java//java/common/rules:java_runtime.bzl", "java_runtime")
-    ''}
-    package(default_visibility = ["//visibility:public"])
-
-    platform(
-        name = "target-platform",
-        constraint_values = [
-            "@platforms//cpu:${darwinBazelCpuConstraint}",
-            "@platforms//os:osx",
-        ],
-    )
-
-    filegroup(name = "empty")
-    filegroup(
-        name = "compiler-files",
-        srcs = [
-            "AOSBazelFoundation.h",
-            "compiler",
-            "unix_cc_toolchain_config.bzl",
-        ] + glob([
-            "frameworks/**",
-            "include/**",
-        ]),
-    )
-
-    # Java compilation executes with @local_jdk on Linux, but java_binary
-    # analysis also requires a runtime compatible with the Darwin target.
-    # bazel_nojdk never embeds this JDK; the installed bazelrc selects the AOS
-    # Darwin JDK when the resulting Bazel runs on its host.
-    java_runtime(
-        name = "darwin-java-runtime",
-        java_home = "${openjdk-21}",
-        version = 21,
-    )
-    config_setting(
-        name = "darwin-java-runtime-setting",
-        values = {"java_runtime_version": "${bootstrapJavaRuntime}"},
-    )
-    toolchain(
-        name = "darwin-java-runtime-toolchain",
-        target_compatible_with = [
-            "@platforms//cpu:${darwinBazelCpuConstraint}",
-            "@platforms//os:osx",
-        ],
-        target_settings = [":darwin-java-runtime-setting"],
-        toolchain = ":darwin-java-runtime",
-        toolchain_type = "@bazel_tools//tools/jdk:runtime_toolchain_type",
-    )
-
-    cc_toolchain_suite(
-        name = "toolchain",
-        toolchains = {
-            "${darwinBazelCpu}": ":cc-compiler",
-            "${darwinBazelCpu}|clang": ":cc-compiler",
-        },
-    )
-
-    cc_toolchain(
-        name = "cc-compiler",
-        toolchain_identifier = "aos-${darwinBazelCpu}",
-        toolchain_config = ":config",
-        all_files = ":compiler-files",
-        ar_files = ":compiler-files",
-        as_files = ":compiler-files",
-        compiler_files = ":compiler-files",
-        dwp_files = ":empty",
-        linker_files = ":compiler-files",
-        objcopy_files = ":compiler-files",
-        strip_files = ":compiler-files",
-        supports_header_parsing = 1,
-        supports_param_files = 1,
-    )
-
-    toolchain(
-        name = "registered-toolchain",
-        exec_compatible_with = [
-            "@platforms//cpu:x86_64",
-            "@platforms//os:linux",
-        ],
-        target_compatible_with = [
-            "@platforms//cpu:${darwinBazelCpuConstraint}",
-            "@platforms//os:osx",
-        ],
-        toolchain = ":cc-compiler",
-        toolchain_type = "@bazel_tools//tools/cpp:toolchain_type",
-    )
-
-    cc_toolchain_config(
-        name = "config",
-        cpu = "${darwinBazelCpu}",
-        compiler = "clang",
-        toolchain_identifier = "aos-${darwinBazelCpu}",
-        host_system_name = "x86_64-unknown-linux-gnu",
-        target_system_name = "${darwinTargetTriple}",
-        target_libc = "macosx",
-        abi_version = "darwin",
-        abi_libc_version = "darwin",
-        builtin_sysroot = "${stdenv.sdk}",
-        cxx_builtin_include_directories = [
-            "${stdenv.darwinRuntimes}/include/c++/v1",
-            "${stdenv.cc}/lib/clang/aos-darwin/include",
-            "${buildLlvm}/lib/clang/${llvmMajor}/include",
-            "${stdenv.sdk}/usr/include",
-            "${stdenv.sdk}/System/Library/Frameworks",
-        ],
-        tool_paths = {
-            "ar": "${stdenv.cc}/bin/ar",
-            "c++filt": "${buildLlvm}/bin/llvm-cxxfilt",
-            "cpp": "${stdenv.cc}/bin/cc",
-            "dwp": "${buildLlvm}/bin/llvm-dwp",
-            "gcc": "compiler",
-            "gcov": "${buildLlvm}/bin/llvm-cov",
-            "ld": "compiler",
-            "llvm-cov": "${buildLlvm}/bin/llvm-cov",
-            "llvm-profdata": "${buildLlvm}/bin/llvm-profdata",
-            "nm": "${stdenv.cc}/bin/nm",
-            "objcopy": "${stdenv.cc}/bin/objcopy",
-            "objdump": "${stdenv.cc}/bin/objdump",
-            "strip": "${stdenv.cc}/bin/strip",
-        },
-        compile_flags = ["-Iaos-darwin-toolchain/include"${lib.optionalString needsDarwinMdns '', "-D__HAS_DISPATCH__=1", "-faligned-allocation"''}],
-        dbg_compile_flags = ["-g"],
-        opt_compile_flags = ["-O2", "-DNDEBUG"],
-        conly_flags = [],
-        cxx_flags = ["-stdlib=libc++"],
-        link_flags = ["-Faos-darwin-toolchain/frameworks"],
-        archive_flags = [],
-        link_libs = [],
-        opt_link_flags = [],
-        unfiltered_compile_flags = [],
-        coverage_compile_flags = [],
-        coverage_link_flags = [],
-        supports_start_end_lib = False,
-        extra_flags_per_feature = {},
-    )
+    ${lib.removeSuffix "\n" darwinToolchainBuild}
     DARWIN_TOOLCHAIN_EOF
 
     # Darwin selects commands that normally require Xcode and BSD md5. The
@@ -1098,205 +650,147 @@
     args = [
       "-c"
       ''
-                set -eu
-                export PATH="${buildToolsPath}:${buildOpenjdk}/bin:${buildPatchelf}/bin:$PATH"
-                export HOME="$TMPDIR/home"
-                mkdir -p "$HOME"
-                export JAVA_HOME="${buildOpenjdk}"
+        set -eu
+        export PATH="${buildToolsPath}:${buildOpenjdk}/bin:${buildPatchelf}/bin:$PATH"
+        export HOME="$TMPDIR/home"
+        mkdir -p "$HOME"
+        export JAVA_HOME="${buildOpenjdk}"
 
-                export PATH="${buildBazelBootstrap}/bin:$PATH"
+        export PATH="${buildBazelBootstrap}/bin:$PATH"
 
-                # Bazel's Git source checkout contains no bundled compiled
-                # release artifacts. Older recipes retain the dist ZIP path.
-                mkdir -p "$TMPDIR/bazel_src"
-                cd "$TMPDIR/bazel_src"
-                if [ -d ${src} ]; then
-                  cp -R ${src}/. .
-                  chmod -R u+w .
-                else
-                  unzip -q ${src}
-                fi
-                ${lib.optionalString (source != null) prepareFastutilTools}
+        # Bazel's Git source checkout contains no bundled compiled
+        # release artifacts. Older recipes retain the dist ZIP path.
+        mkdir -p "$TMPDIR/bazel_src"
+        cd "$TMPDIR/bazel_src"
+        if [ -d ${src} ]; then
+          cp -R ${src}/. .
+          chmod -R u+w .
+        else
+          unzip -q ${src}
+        fi
+        ${lib.optionalString (source != null) prepareFastutilTools}
 
-                # Apply reproducibility patch when the target test file exists.
-                if [ -f src/test/shell/bazel/list_source_repository.bzl ]; then
-                  patch --batch -p1 < ${../bazel-patches/test_source_sort.patch} || true
-                fi
+        # Apply reproducibility patch when the target test file exists.
+        if [ -f src/test/shell/bazel/list_source_repository.bzl ]; then
+          patch --batch -p1 < ${../bazel-patches/test_source_sort.patch} || true
+        fi
 
-                # Remove .bazelrc — it may contain options (e.g. --downloader_config)
-                # that the bootstrap bazel (older version) doesn't understand.
-                rm -f .bazelrc
+        # Remove .bazelrc — it may contain options (e.g. --downloader_config)
+        # that the bootstrap bazel (older version) doesn't understand.
+        rm -f .bazelrc
 
-                # Remove rules_python toolchain/pip registrations from MODULE.bazel.
-                # rules_python's repository rule calls repository_ctx.execute() which
-                # requires process-wrapper (a pre-built ELF with /lib64 interpreter
-                # that doesn't exist in the Nix sandbox). The actual build target
-                # (//src:bazel_nojdk) doesn't need a Python toolchain for vendoring.
-                cat > "$TMPDIR/fix_module.py" << 'PYEOF'
-        import re, sys
-        with open(sys.argv[1], 'r') as f:
-            lines = f.readlines()
-        # Remove lines related to python/pip extensions that trigger process-wrapper
-        skip = False
-        result = []
-        for line in lines:
-            stripped = line.strip()
-            if any(stripped.startswith(p) for p in [
-                'python = use_extension(', 'python.toolchain(',
-                'pip = use_extension(', 'pip.parse(',
-                'use_repo(pip,',
-            ]):
-                skip = True
-            if skip:
-                if stripped == ')' or stripped.startswith('use_repo(pip,'):
-                    skip = False
-                    continue
-                continue
-            result.append(line)
-        with open(sys.argv[1], 'w') as f:
-            f.writelines(result)
-        PYEOF
-                python3 "$TMPDIR/fix_module.py" MODULE.bazel 2>/dev/null || true
+        # Remove rules_python toolchain/pip registrations from MODULE.bazel.
+        python3 ${./scripts/strip-python-module.py} MODULE.bazel 2>/dev/null || true
 
-                # Also strip pip/python references from src/BUILD since we removed
-                # the pip extension from MODULE.bazel. The load() and requirement()
-                # calls would fail because @bazel_pip_dev_deps no longer exists.
-                sed -i '/bazel_pip_dev_deps/d' src/BUILD 2>/dev/null || true
-                sed -i '/requirement("bazel-runfiles")/d' src/BUILD 2>/dev/null || true
+        # Also strip pip/python references from src/BUILD since we removed
+        # the pip extension from MODULE.bazel. The load() and requirement()
+        # calls would fail because @bazel_pip_dev_deps no longer exists.
+        sed -i '/bazel_pip_dev_deps/d' src/BUILD 2>/dev/null || true
+        sed -i '/requirement("bazel-runfiles")/d' src/BUILD 2>/dev/null || true
 
-                # Ensure BUILD files exist for directories referenced by MODULE.bazel
-                # (Bazel 8+ references src/test/shell/bazel:list_source_repository.bzl)
-                mkdir -p src/test/shell/bazel
-                touch src/test/shell/bazel/BUILD
-                # Create a stub .bzl file if missing (dist zip may omit test files)
-                if [ ! -f src/test/shell/bazel/list_source_repository.bzl ]; then
-                  echo 'list_source_repository = repository_rule(implementation = lambda ctx: None, attrs = {})' \
-                    > src/test/shell/bazel/list_source_repository.bzl
-                fi
+        # Ensure BUILD files exist for directories referenced by MODULE.bazel
+        # (Bazel 8+ references src/test/shell/bazel:list_source_repository.bzl)
+        mkdir -p src/test/shell/bazel
+        touch src/test/shell/bazel/BUILD
+        # Create a stub .bzl file if missing (dist zip may omit test files)
+        if [ ! -f src/test/shell/bazel/list_source_repository.bzl ]; then
+          echo 'list_source_repository = repository_rule(implementation = lambda ctx: None, attrs = {})' \
+            > src/test/shell/bazel/list_source_repository.bzl
+        fi
 
-                # Common vendor flags:
-                # --check_direct_dependencies=off: bootstrap version resolves different BCR versions
-                # --check_bazel_compatibility=off: bootstrap version may be older than required
-                VENDOR_FLAGS=(
-                  --check_direct_dependencies=off
-                  --check_bazel_compatibility=off
-                  --repository_disable_download
-                  --repo_env=JAVA_HOME=${buildOpenjdk}
-                  --repo_env=PATH="$PATH"
-                  --repo_env=CC=${buildGcc}/bin/gcc
-                )
-                ${lib.optionalString (builtins.compareVersions version "9.0.0" < 0) ''
+        # Common vendor flags:
+        # --check_direct_dependencies=off: bootstrap version resolves different BCR versions
+        # --check_bazel_compatibility=off: bootstrap version may be older than required
+        VENDOR_FLAGS=(
+          --check_direct_dependencies=off
+          --check_bazel_compatibility=off
+          --repository_disable_download
+          --repo_env=JAVA_HOME=${buildOpenjdk}
+          --repo_env=PATH="$PATH"
+          --repo_env=CC=${buildGcc}/bin/gcc
+        )
+        ${lib.optionalString (builtins.compareVersions version "9.0.0" < 0) ''
           VENDOR_FLAGS+=("--override_repository=rules_java_builtin=${sourceModules.rules_java}")
         ''}
-                ${builtins.concatStringsSep "\n" (map (flag: "VENDOR_FLAGS+=(\"${flag}\")") sourceRepositoryFlags)}
-                ${builtins.concatStringsSep "\n" (map (flag: "VENDOR_FLAGS+=(\"${flag}\")") sourceModuleFlags)}
+        ${builtins.concatStringsSep "\n" (map (flag: "VENDOR_FLAGS+=(\"${flag}\")") sourceRepositoryFlags)}
+        ${builtins.concatStringsSep "\n" (map (flag: "VENDOR_FLAGS+=(\"${flag}\")") sourceModuleFlags)}
 
-                # Fetch module metadata first — triggers rules_java repo setup so
-                # we can patch _detect_java_version before the actual vendor step.
-                if [ "${buildBazelBootstrap.version}" = "7.7.1" ]; then
-                  bazel --batch --ignore_all_rc_files \
-                    --output_user_root="$TMPDIR/bazel_cache" \
-                    --server_javabase="${buildOpenjdk}" \
-                    mod deps --curses=no \
-                    "''${VENDOR_FLAGS[@]}" 2>&1 || true
-                fi
+        # Fetch module metadata first — triggers rules_java repo setup so
+        # we can patch _detect_java_version before the actual vendor step.
+        if [ "${buildBazelBootstrap.version}" = "7.7.1" ]; then
+          bazel --batch --ignore_all_rc_files \
+            --output_user_root="$TMPDIR/bazel_cache" \
+            --server_javabase="${buildOpenjdk}" \
+            mod deps --curses=no \
+            "''${VENDOR_FLAGS[@]}" 2>&1 || true
+        fi
 
-                # Patch rules_java: replace _detect_java_version to read release file
-                # instead of running java -XshowSettings:properties (which fails under
-                # repository_ctx.execute in the bootstrap bazel sandbox).
-                cat > "$TMPDIR/patch_detect.py" << 'PYEOF'
-        import re, sys
-        filepath = sys.argv[1]
-        with open(filepath, 'r') as fh:
-            content = fh.read()
-        new_func = (
-            'def _detect_java_version(repository_ctx, java_bin):\n'
-            '    release_path = java_bin.dirname.dirname.get_child("release")\n'
-            '    if release_path.exists:\n'
-            '        for line in repository_ctx.read(release_path).splitlines():\n'
-            '            if line.startswith("JAVA_VERSION="):\n'
-            '                version = line.split("=", 1)[1].strip().replace(\'"\', "")\n'
-            '                parts = version.split(".")\n'
-            '                major = parts[0]\n'
-            '                if major == "1" and len(parts) > 1:\n'
-            '                    return parts[1]\n'
-            '                return major\n'
-            '    return None\n\n'
-        )
-        content = re.sub(
-            r'def _detect_java_version\(.*?\n(?=def )',
-            new_func,
-            content,
-            count=1,
-            flags=re.DOTALL
-        )
-        with open(filepath, 'w') as fh:
-            fh.write(content)
-        PYEOF
-                for f in $(find "$TMPDIR/bazel-bootstrap-output" -path "*/external/rules_java*/local_java_repository.bzl" 2>/dev/null); do
-                  chmod u+w "$f" 2>/dev/null || true
-                  python3 "$TMPDIR/patch_detect.py" "$f"
-                done
+        # Patch rules_java: replace _detect_java_version to read release file
+        # instead of running java -XshowSettings:properties.
+        for f in $(find "$TMPDIR/bazel-bootstrap-output" -path "*/external/rules_java*/local_java_repository.bzl" 2>/dev/null); do
+          chmod u+w "$f" 2>/dev/null || true
+          python3 ${./scripts/patch-detect-java.py} "$f"
+        done
 
-                # Vendor all external dependencies
-                bazel --batch --ignore_all_rc_files \
-                  --output_user_root="$TMPDIR/bazel_cache" \
-                  --server_javabase="${buildOpenjdk}" \
-                  vendor //src:bazel_nojdk \
-                  --curses=no \
-                  --vendor_dir="$out" \
-                  --verbose_failures \
-                  --spawn_strategy=standalone \
-                  --tool_java_runtime_version=${bootstrapJavaRuntime} \
-                  --java_runtime_version=${bootstrapJavaRuntime} \
-                  --tool_java_language_version=21 \
-                  --java_language_version=21 \
-                  --extra_toolchains=@bazel_tools//tools/jdk:all \
-                  "''${VENDOR_FLAGS[@]}"
+        # Vendor all external dependencies
+        bazel --batch --ignore_all_rc_files \
+          --output_user_root="$TMPDIR/bazel_cache" \
+          --server_javabase="${buildOpenjdk}" \
+          vendor //src:bazel_nojdk \
+          --curses=no \
+          --vendor_dir="$out" \
+          --verbose_failures \
+          --spawn_strategy=standalone \
+          --tool_java_runtime_version=${bootstrapJavaRuntime} \
+          --java_runtime_version=${bootstrapJavaRuntime} \
+          --tool_java_language_version=21 \
+          --java_language_version=21 \
+          --extra_toolchains=@bazel_tools//tools/jdk:all \
+          "''${VENDOR_FLAGS[@]}"
 
-                # Clean non-reproducible artifacts
-                find "$out" -name "*.pyc" -type f -delete
-                rm -rf "$out/gazelle~~non_module_deps~bazel_gazelle_go_repository_cache/gocache" 2>/dev/null || true
-                rm -f "$out/rules_go~~go_sdk~go_default_sdk/versions.json" 2>/dev/null || true
-                rm -f "$out/bazel-external" 2>/dev/null || true
+        # Clean non-reproducible artifacts
+        find "$out" -name "*.pyc" -type f -delete
+        rm -rf "$out/gazelle~~non_module_deps~bazel_gazelle_go_repository_cache/gocache" 2>/dev/null || true
+        rm -f "$out/rules_go~~go_sdk~go_default_sdk/versions.json" 2>/dev/null || true
+        rm -f "$out/bazel-external" 2>/dev/null || true
 
-                # Maven maintenance helpers record proxy arguments and optional
-                # credentials. They are unused by the offline build and must not
-                # enter a reproducible dependency output.
-                for maven_repository in \
-                  "$out/rules_jvm_external~~maven~maven" \
-                  "$out/rules_jvm_external++maven+maven"; do
-                  if [ ! -d "$maven_repository" ]; then
-                    continue
-                  fi
-                  rm -f "$maven_repository/outdated.sh" "$maven_repository/netrc"
+        # Maven maintenance helpers record proxy arguments and optional
+        # credentials. They are unused by the offline build and must not
+        # enter a reproducible dependency output.
+        for maven_repository in \
+          "$out/rules_jvm_external~~maven~maven" \
+          "$out/rules_jvm_external++maven+maven"; do
+          if [ ! -d "$maven_repository" ]; then
+            continue
+          fi
+          rm -f "$maven_repository/outdated.sh" "$maven_repository/netrc"
 
-                  # Materialize the manifest link into the temporary source tree.
-                  imported_maven_install="$maven_repository/imported_maven_install.json"
-                  if [ -L "$imported_maven_install" ]; then
-                    rm "$imported_maven_install"
-                    install -m 0644 maven_install.json "$imported_maven_install"
-                  fi
-                done
+          # Materialize the manifest link into the temporary source tree.
+          imported_maven_install="$maven_repository/imported_maven_install.json"
+          if [ -L "$imported_maven_install" ]; then
+            rm "$imported_maven_install"
+            install -m 0644 maven_install.json "$imported_maven_install"
+          fi
+        done
 
-                # Remove files/directories that reference Nix store paths.
-                # FODs must not contain store path references. Marker files from
-                # rules_python and similar repo rules record the build environment
-                # (PATH, JAVA_HOME, etc.) which contains store paths. Remove them.
-                # Keep rules_python~ source (needed by rules_pkg's py_binary) but
-                # delete generated Python toolchain/pip repos that contain store paths.
-                find "$out" -name "*.marker" -delete 2>/dev/null || true
-                rm -rf "$out/rules_python"*pip* 2>/dev/null || true
-                rm -rf "$out/rules_python"*python* 2>/dev/null || true
-                rm -rf "$out/rules_python"*pythons* 2>/dev/null || true
+        # Remove files/directories that reference Nix store paths.
+        # FODs must not contain store path references. Marker files from
+        # rules_python and similar repo rules record the build environment
+        # (PATH, JAVA_HOME, etc.) which contains store paths. Remove them.
+        # Keep rules_python~ source (needed by rules_pkg's py_binary) but
+        # delete generated Python toolchain/pip repos that contain store paths.
+        find "$out" -name "*.marker" -delete 2>/dev/null || true
+        rm -rf "$out/rules_python"*pip* 2>/dev/null || true
+        rm -rf "$out/rules_python"*python* 2>/dev/null || true
+        rm -rf "$out/rules_python"*pythons* 2>/dev/null || true
 
-                # Scan for any remaining store path references and remove them
-                find "$out" -type f | while read f; do
-                  if grep -qI '/nix/store/' "$f" 2>/dev/null; then
-                    echo "WARNING: removing file with store path refs: ''${f#$out/}"
-                    rm -f "$f"
-                  fi
-                done
+        # Scan for any remaining store path references and remove them
+        find "$out" -type f | while read f; do
+          if grep -qI '/nix/store/' "$f" 2>/dev/null; then
+            echo "WARNING: removing file with store path refs: ''${f#$out/}"
+            rm -f "$f"
+          fi
+        done
       ''
     ];
 
@@ -1392,7 +886,7 @@ in
       {
         name = "patch";
         script = ''
-                  ${lib.optionalString isBazel9 ''
+          ${lib.optionalString isBazel9 ''
             # Re-hash disk cache entries before trusting them. A shared cache
             # must not turn one damaged file into wrong package outputs.
             patch --batch -p1 < ${../bazel-patches/disk-cache-integrity.patch}
@@ -1403,7 +897,7 @@ in
             # rewrite the /bin/bash suffix of the pinned path again.
             patch --batch -p1 < ${../bazel-patches/pinned-command-shell.patch}
           ''}
-                  ${lib.optionalString (source != null && builtins.compareVersions version "9.0.0" < 0) ''
+          ${lib.optionalString (source != null && builtins.compareVersions version "9.0.0" < 0) ''
             # The dist archive bundles an empty Android emulator
             # snapshot. Recreate it with AOS-built qemu-img and zip.
             test ! -e tools/android/emulator/snapshots.img.zip
@@ -1414,68 +908,58 @@ in
               ${buildZip}/bin/zip -X -q snapshots.img.zip snapshots.img && \
               rm snapshots.img)
           ''}
-                  ${lib.optionalString (source != null) prepareFastutilTools}
-                  ${lib.optionalString (source != null) ''
+          ${lib.optionalString (source != null) prepareFastutilTools}
+          ${lib.optionalString (source != null) ''
             # Source-built classifier JARs already contain only their
             # target library. Info-ZIP returns 12 when no removal matches;
             # preserve that valid archive while retaining other failures.
-            ${buildPython3}/bin/python3 - <<'PY'
-            from pathlib import Path
-
-            path = Path("third_party/BUILD")
-            original = path.read_text()
-            command = '"zip -qd $@ */license/* " + UNNECESSARY_DYNAMIC_LIBRARIES'
-            if command in original:
-                assert original.count(command) == 1
-                replacement = command.replace('"zip -qd', '"(zip -qd') + ' + " || test $$? -eq 12)"'
-                path.write_text(original.replace(command, replacement))
-            PY
+            ${buildPython3}/bin/python3 ${./scripts/patch-third-party-build.py}
           ''}
-                  # Apply patches (|| true — patches may not apply to all versions)
-                  patch --batch -p1 < ${../bazel-patches/java_toolchain.patch} || true
-                  if [ -f src/test/shell/bazel/list_source_repository.bzl ]; then
-                    patch --batch -p1 < ${../bazel-patches/test_source_sort.patch} || true
-                  fi
+          # Apply patches (|| true — patches may not apply to all versions)
+          patch --batch -p1 < ${../bazel-patches/java_toolchain.patch} || true
+          if [ -f src/test/shell/bazel/list_source_repository.bzl ]; then
+            patch --batch -p1 < ${../bazel-patches/test_source_sort.patch} || true
+          fi
 
-                  # Replace hardcoded paths throughout the source tree
-                  find . -type f \( -name '*.sh' -o -name '*.bzl' -o -name 'BUILD' \
-                       -o -name 'BUILD.*' -o -name 'WORKSPACE' -o -name '*.py' \
-                       -o -name '*.java' -o -name '*.cc' -o -name '*.tpl' \
-                       -o -name '*.txt' \) | \
-                    while read f; do
-                      sed -i \
-                        -e "s|/usr/local/bin/bash|${buildBash}/bin/bash|g" \
-                        -e "s|/usr/bin/bash|${buildBash}/bin/bash|g" \
-                        -e "s|/bin/bash|${buildBash}/bin/bash|g" \
-                        -e "s|/usr/bin/env python3|${buildPython3}/bin/python3|g" \
-                        -e "s|/usr/bin/env python\\([^[:alnum:]_]\\)|${buildPython3}/bin/python3\\1|g" \
-                        -e "s|/usr/bin/env python$|${buildPython3}/bin/python3|g" \
-                        -e "s|/usr/bin/env bash|${buildBash}/bin/bash|g" \
-                        -e "s|/usr/bin/env|${buildCoreutils}/bin/env|g" \
-                        -e "s|/bin/true|${buildCoreutils}/bin/true|g" \
-                        "$f" 2>/dev/null || true
-                    done
+          # Replace hardcoded paths throughout the source tree
+          find . -type f \( -name '*.sh' -o -name '*.bzl' -o -name 'BUILD' \
+               -o -name 'BUILD.*' -o -name 'WORKSPACE' -o -name '*.py' \
+               -o -name '*.java' -o -name '*.cc' -o -name '*.tpl' \
+               -o -name '*.txt' \) | \
+            while read f; do
+              sed -i \
+                -e "s|/usr/local/bin/bash|${buildBash}/bin/bash|g" \
+                -e "s|/usr/bin/bash|${buildBash}/bin/bash|g" \
+                -e "s|/bin/bash|${buildBash}/bin/bash|g" \
+                -e "s|/usr/bin/env python3|${buildPython3}/bin/python3|g" \
+                -e "s|/usr/bin/env python\\([^[:alnum:]_]\\)|${buildPython3}/bin/python3\\1|g" \
+                -e "s|/usr/bin/env python$|${buildPython3}/bin/python3|g" \
+                -e "s|/usr/bin/env bash|${buildBash}/bin/bash|g" \
+                -e "s|/usr/bin/env|${buildCoreutils}/bin/env|g" \
+                -e "s|/bin/true|${buildCoreutils}/bin/true|g" \
+                "$f" 2>/dev/null || true
+            done
 
-                  # These Python launcher templates are not used to build Bazel;
-                  # they ship in its embedded tools and run on the installed
-                  # host. Use that host's AOS interpreters, never the build
-                  # platform's or a system path such as /bin/sh.
-                  sed -i "s|%shebang%|#!${python3}/bin/python3|" \
-                    tools/python/python_bootstrap_template.txt 2>/dev/null || true
-                  sed -i '1s|^#!/bin/sh$|#!${bash}/bin/bash|' tools/python/pywrapper_template.txt
-                  test "$(head -n 1 tools/python/pywrapper_template.txt)" = "#!${bash}/bin/bash"
+          # These Python launcher templates are not used to build Bazel;
+          # they ship in its embedded tools and run on the installed
+          # host. Use that host's AOS interpreters, never the build
+          # platform's or a system path such as /bin/sh.
+          sed -i "s|%shebang%|#!${python3}/bin/python3|" \
+            tools/python/python_bootstrap_template.txt 2>/dev/null || true
+          sed -i '1s|^#!/bin/sh$|#!${bash}/bin/bash|' tools/python/pywrapper_template.txt
+          test "$(head -n 1 tools/python/pywrapper_template.txt)" = "#!${bash}/bin/bash"
 
-                  # Apply strict_action_env patch (substitute placeholder with AOS tool paths)
-                  patch --batch -p1 < ${../bazel-patches/strict_action_env.patch} || true
-                  sed -i "s|@strictActionEnvPatch@|${toolsPath}|g" \
-                    src/main/java/com/google/devtools/build/lib/bazel/rules/BazelRuleClassProvider.java
+          # Apply strict_action_env patch (substitute placeholder with AOS tool paths)
+          patch --batch -p1 < ${../bazel-patches/strict_action_env.patch} || true
+          sed -i "s|@strictActionEnvPatch@|${toolsPath}|g" \
+            src/main/java/com/google/devtools/build/lib/bazel/rules/BazelRuleClassProvider.java
 
-                  # Apply bazel_rc patch and substitute placeholder
-                  patch --batch -p1 < ${../bazel-patches/bazel_rc.patch} || true
-                  sed -i "s|@bazelSystemBazelRCPath@|/dev/null|g" \
-                    src/main/cpp/option_processor.cc
+          # Apply bazel_rc patch and substitute placeholder
+          patch --batch -p1 < ${../bazel-patches/bazel_rc.patch} || true
+          sed -i "s|@bazelSystemBazelRCPath@|/dev/null|g" \
+            src/main/cpp/option_processor.cc
 
-                  ${lib.optionalString isBazel9 ''
+          ${lib.optionalString isBazel9 ''
             # The shell is compiled into the installed Bazel, so it must be
             # the target platform's Bash even when cross-building.
             shell_sources=$(grep -rl --include='*.java' '@aosShell@' src/main/java)
@@ -1489,36 +973,13 @@ in
             fi
           ''}
 
-                  # Strip rules_python toolchain/pip registrations from MODULE.bazel
-                  # (same as vendor FOD step — prevents downloading pre-built Python)
-                  cat > /tmp/fix_module.py << 'PYEOF'
-          import re, sys
-          with open(sys.argv[1], 'r') as f:
-              lines = f.readlines()
-          skip = False
-          result = []
-          for line in lines:
-              stripped = line.strip()
-              if any(stripped.startswith(p) for p in [
-                  'python = use_extension(', 'python.toolchain(',
-                  'pip = use_extension(', 'pip.parse(',
-                  'use_repo(pip,',
-              ]):
-                  skip = True
-              if skip:
-                  if stripped == ')' or stripped.startswith('use_repo(pip,'):
-                      skip = False
-                      continue
-                  continue
-              result.append(line)
-          with open(sys.argv[1], 'w') as f:
-              f.writelines(result)
-          PYEOF
-                  python3 /tmp/fix_module.py MODULE.bazel 2>/dev/null || true
+          # Strip rules_python toolchain/pip registrations from MODULE.bazel
+          # (same as vendor FOD step — prevents downloading pre-built Python)
+          python3 ${./scripts/strip-python-module.py} MODULE.bazel 2>/dev/null || true
 
-                  # Strip pip/python references from src/BUILD
-                  sed -i '/bazel_pip_dev_deps/d' src/BUILD 2>/dev/null || true
-                  sed -i '/requirement("bazel-runfiles")/d' src/BUILD 2>/dev/null || true
+          # Strip pip/python references from src/BUILD
+          sed -i '/bazel_pip_dev_deps/d' src/BUILD 2>/dev/null || true
+          sed -i '/requirement("bazel-runfiles")/d' src/BUILD 2>/dev/null || true
         '';
       }
       {
@@ -1610,33 +1071,7 @@ in
                 ../vendor_dir/rules_jvm_external~~maven~maven/aos-incap.jar
               cp ${buildBazelBootstrap.passthru.offlineMavenJars}/maven/com/google/escapevelocity/escapevelocity/1.1/escapevelocity-1.1.jar \
                 ../vendor_dir/rules_jvm_external~~maven~maven/aos-escapevelocity.jar
-              ${buildPython3}/bin/python3 - "$MAVEN_BUILD" <<'PY'
-              import pathlib
-              import sys
-
-              build_file = pathlib.Path(sys.argv[1])
-              contents = build_file.read_text()
-              target = 'jvm_import(\n\tname = "com_google_auto_value_auto_value",'
-              assert contents.count(target) == 1
-              start = contents.index(target)
-              end = contents.index('\n)\n', start) + 3
-              rule = contents[start:end]
-              assert rule.count('deps = [\n\t],') == 1
-              dependencies = (
-                  'deps = [\n'
-                  '\t\t":aos_processor_support",\n'
-                  '\t\t":com_google_auto_auto_common",\n'
-                  '\t\t":com_google_auto_service_auto_service_annotations",\n'
-                  '\t\t":com_google_auto_value_auto_value_annotations",\n'
-                  '\t\t":com_google_guava_guava",\n'
-                  '\t],'
-              )
-              rule = rule.replace('deps = [\n\t],', dependencies)
-              contents = contents[:start] + rule + contents[end:]
-              contents += '\njava_import(name = "aos_processor_support", '
-              contents += 'jars = ["aos-incap.jar", "aos-escapevelocity.jar"])\n'
-              build_file.write_text(contents)
-              PY
+              ${buildPython3}/bin/python3 ${./scripts/patch-maven-build.py} "$MAVEN_BUILD"
             ''}
 
             ${lib.optionalString (isCross && stdenv.hostPlatform.isLinux && stdenv.hostPlatform.isAarch64) ''

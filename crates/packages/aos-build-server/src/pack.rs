@@ -174,11 +174,8 @@ pub async fn import_pack(entries: &[PackPath]) -> Result<Vec<String>, String> {
         let output =
             output_result.map_err(|e| format!("entry {i}: waiting for nix-store --import: {e}"))?;
 
-        match stdin_result {
-            Err(e) => {
-                tracing::warn!(entry = i, hash = %entry.hash, error = %e, "stdin write error during pack import");
-            }
-            Ok(()) => {}
+        if let Err(e) = stdin_result {
+            tracing::warn!(entry = i, hash = %entry.hash, error = %e, "stdin write error during pack import");
         }
 
         if !output.status.success() {

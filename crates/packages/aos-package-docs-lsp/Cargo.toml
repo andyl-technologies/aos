@@ -1,0 +1,27 @@
+[package]
+name = "aos-package-docs-lsp"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+description = "Native installed and Hub package documentation CLI and read-only LSP server"
+
+[dependencies]
+anyhow.workspace = true
+aos-cli-ui.workspace = true
+aos-deployment.workspace = true
+aos-deployment-format.workspace = true
+aos-hub-api.workspace = true
+aos-hub-client.workspace = true
+aos-module-docs.workspace = true
+aos-module-format.workspace = true
+aos-package-manager.workspace = true
+aos-registry-client.workspace = true
+aos-registry-format.workspace = true
+hex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tokio.workspace = true
+
+[lints]
+workspace = true

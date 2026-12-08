@@ -419,10 +419,7 @@ impl Input {
 }
 
 fn valid_effect_id(id: &str) -> bool {
-    id.len() == 64
-        && id
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    aos_boot_media::digest::is_canonical(id)
 }
 
 fn collect_tree_paths(

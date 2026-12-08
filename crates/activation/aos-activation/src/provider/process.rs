@@ -98,7 +98,6 @@ pub fn validate_store_executable_path(path: &Path, store_root: &Path) -> Result<
 /// Returns an error when `path` fails store containment checks, the command
 /// cannot be spawned, stdout/stderr exceeds `max_output_bytes`, or `timeout_ms`
 /// expires (with [`CommandDeadlineExpired`] as the error source).
-#[allow(clippy::disallowed_methods)]
 pub fn run_store_executable(
     path: &Path,
     args: &[&str],
@@ -125,7 +124,6 @@ pub fn run_store_executable(
 /// Returns an error when `path` fails containment beneath `store_root`, the
 /// command fails to spawn, either pipe exceeds its byte limit, or `timeout_ms`
 /// expires (with [`CommandDeadlineExpired`] as the error source).
-#[allow(clippy::disallowed_methods)]
 pub fn run_store_executable_in(
     store_root: &Path,
     path: &Path,

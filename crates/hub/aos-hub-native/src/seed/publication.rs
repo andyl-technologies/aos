@@ -233,7 +233,7 @@ pub(super) async fn record(
     }
 
     ensure!(
-        db.advance_registry_publication(&publication_id, "preparing", "writing_pointers", now)
+        db.advance_registry_publication(publication_id, "preparing", "writing_pointers", now)
             .await?,
         "seed publication could not enter pointer phase"
     );
@@ -243,7 +243,7 @@ pub(super) async fn record(
         .context("seed placement is missing")?;
     let placement = db
         .begin_registry_pointer_advance(
-            &publication_id,
+            publication_id,
             placement_id,
             placement.resource_version,
             placement
@@ -253,7 +253,7 @@ pub(super) async fn record(
         )
         .await?;
     db.finalize_registry_pointer_advance(
-        &publication_id,
+        publication_id,
         placement_id,
         placement.resource_version,
         placement
@@ -262,10 +262,10 @@ pub(super) async fn record(
         now,
     )
     .await?;
-    db.promote_registry_publication_mutable_objects(&publication_id)
+    db.promote_registry_publication_mutable_objects(publication_id)
         .await?;
     ensure!(
-        db.advance_registry_publication(&publication_id, "writing_pointers", "ready", now)
+        db.advance_registry_publication(publication_id, "writing_pointers", "ready", now)
             .await?,
         "seed publication could not become ready"
     );
@@ -273,7 +273,7 @@ pub(super) async fn record(
         .registry_publication_state(registry_id)
         .await?
         .context("seed publication state is missing")?;
-    db.set_current_registry_publication(registry_id, &publication_id, Some(state.resource_version))
+    db.set_current_registry_publication(registry_id, publication_id, Some(state.resource_version))
         .await?;
     Ok(())
 }

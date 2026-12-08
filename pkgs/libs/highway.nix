@@ -1,7 +1,7 @@
 ##! highway — Portable SIMD primitives for image processing.
 {
   lib,
-  mkDerivation,
+  mkCmakePackage,
   fetchurl,
   buildPackages,
   stdenv,
@@ -34,7 +34,7 @@
     stderr.exact = "";
   };
 in
-  mkDerivation {
+  mkCmakePackage {
     platformSupport = lib.packagePlatform.presets.linuxAndDarwinPublic;
     pname = "highway";
     smokeTest = lib.qualification.commandProbe {
@@ -74,92 +74,52 @@ in
     };
     inherit version src;
 
-    buildDeps = [buildPackages.cmake buildPackages.gnumake];
     runtimeDeps = [];
 
-    phases =
-      [
-        {
-          name = "unpack";
-          script = ''
-            tar xf "$src"
-            cd highway-${version}
-            # GCC 16.2 still exhibits the ARM poly-constant cloning bug from
-            # upstream issue #2813. Extend the existing test-only workaround.
-            sed -i 's/HWY_COMPILER_GCC_ACTUAL < 1600/HWY_COMPILER_GCC_ACTUAL < 1700/' hwy/tests/test_util.h
-          '';
-        }
-        {
-          name = "configure";
-          script = ''
-            ${
-              if needsAssembler
-              then ''
-                # GCC pins its bootstrap assembler by absolute path. Intercept
-                # only that subprocess so its other wrapper flags stay intact.
-                mkdir compiler
-                cat > compiler/assembler-wrapper <<EOF
-                #!${buildPackages.bash}/bin/bash
-                case "\$1" in
-                  */as|*/x86_64-unknown-linux-gnu-as)
-                    shift
-                    exec ${assembler}/bin/as "\$@"
-                    ;;
-                  *) exec "\$@" ;;
-                esac
-                EOF
-                chmod +x compiler/assembler-wrapper
-                for language in CC CXX; do
-                  eval "compiler=\$$language"
-                  sed "/^exec /s| -B| -wrapper $PWD/compiler/assembler-wrapper -B|" "$compiler" > "compiler/$language"
-                  chmod +x "compiler/$language"
-                done
-                export CC="$PWD/compiler/CC" CXX="$PWD/compiler/CXX"
-              ''
-              else ""
-            }
-            # CTest discovers tests by running target binaries during the build.
-            # Keep HWY_ENABLE_TESTS so libhwy_test remains in the output.
-            cmake -S . -B build $cmakeFlags \
-              -DCMAKE_C_COMPILER="$CC" -DCMAKE_CXX_COMPILER="$CXX" \
-              -DCMAKE_INSTALL_PREFIX="$out" \
-              -DCMAKE_INSTALL_LIBDIR=lib \
-              -DCMAKE_BUILD_TYPE=Release \
-              -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
-              -DBUILD_SHARED_LIBS=ON \
-              -DBUILD_TESTING=${testingFlag} \
-              -DHWY_TEST_STANDALONE=ON
-          '';
-        }
-        {
-          name = "build";
-          script = ''
-            cmake --build build --parallel "$NIX_BUILD_CORES"
-          '';
-        }
-      ]
-      ++ (
-        if stdenv.isCross
-        then []
-        else [
-          {
-            name = "check";
-            script = ''
-              ctest --test-dir build --output-on-failure --parallel "$NIX_BUILD_CORES"
-            '';
-          }
-        ]
-      )
-      ++ [
-        {
-          name = "install";
-          script = ''
-            cmake --install build
-            mkdir -p "$out/share/licenses/highway"
-            cp LICENSE "$out/share/licenses/highway/"
-          '';
-        }
-      ];
+    postUnpack = ''
+      # GCC 16.2 still exhibits the ARM poly-constant cloning bug from
+      # upstream issue #2813. Extend the existing test-only workaround.
+      sed -i 's/HWY_COMPILER_GCC_ACTUAL < 1600/HWY_COMPILER_GCC_ACTUAL < 1700/' hwy/tests/test_util.h
+    '';
+
+    preConfigure = lib.optionalString needsAssembler ''
+      # GCC pins its bootstrap assembler by absolute path. Intercept
+      # only that subprocess so its other wrapper flags stay intact.
+      mkdir compiler
+      cat > compiler/assembler-wrapper <<EOF
+      #!${buildPackages.bash}/bin/bash
+      case "\$1" in
+        */as|*/x86_64-unknown-linux-gnu-as)
+          shift
+          exec ${assembler}/bin/as "\$@"
+          ;;
+        *) exec "\$@" ;;
+      esac
+      EOF
+      chmod +x compiler/assembler-wrapper
+      for language in CC CXX; do
+        eval "compiler=\$$language"
+        sed "/^exec /s| -B| -wrapper $PWD/compiler/assembler-wrapper -B|" "$compiler" > "compiler/$language"
+        chmod +x "compiler/$language"
+      done
+      export CC="$PWD/compiler/CC" CXX="$PWD/compiler/CXX"
+    '';
+
+    # CTest discovers tests by running target binaries during the build.
+    # Keep HWY_ENABLE_TESTS so libhwy_test remains in the output.
+    cmakeFlags = [
+      "-DCMAKE_POSITION_INDEPENDENT_CODE=ON"
+      "-DBUILD_SHARED_LIBS=ON"
+      "-DBUILD_TESTING=${testingFlag}"
+      "-DHWY_TEST_STANDALONE=ON"
+    ];
+    cmakeConfigureFlags = ''-DCMAKE_C_COMPILER="$CC" -DCMAKE_CXX_COMPILER="$CXX"'';
+    doCheck = true;
+    ctestFlags = ["--parallel" "\"$NIX_BUILD_CORES\""];
+    postInstall = ''
+      mkdir -p "$out/share/licenses/highway"
+      cp LICENSE "$out/share/licenses/highway/"
+    '';
 
     meta = {
       description = "Portable SIMD library with image-processing contributions and examples";

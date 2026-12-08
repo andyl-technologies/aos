@@ -908,16 +908,15 @@ impl Database {
                 &vals![input.bundle_digest],
             )
             .await?;
-        row.map(|row| {
-            Ok(row.get::<i64>(0)? == input.registry_id
-                && row.get::<String>(1)? == input.release_id
-                && row.get::<String>(2)? == input.manifest_digest
-                && row.get::<String>(3)? == input.registry_base_commit
-                && row.get::<String>(4)? == input.staging_deployment_id
-                && row.get::<String>(5)? == input.production_deployment_id)
-        })
-        .transpose()
-        .map(|matched| matched.unwrap_or(false))
+        let Some(row) = row else {
+            return Ok(false);
+        };
+        Ok(row.get::<i64>(0)? == input.registry_id
+            && row.get::<String>(1)? == input.release_id
+            && row.get::<String>(2)? == input.manifest_digest
+            && row.get::<String>(3)? == input.registry_base_commit
+            && row.get::<String>(4)? == input.staging_deployment_id
+            && row.get::<String>(5)? == input.production_deployment_id)
     }
 
     async fn release_publication_matches(
@@ -934,16 +933,15 @@ impl Database {
                 &vals![input.bundle_digest, input.environment],
             )
             .await?;
-        row.map(|row| {
-            Ok(row.get::<i64>(0)? == input.registry_id
-                && row.get::<String>(1)? == input.publication_id
-                && row.get::<String>(2)? == input.deployment_id
-                && row.get::<String>(3)? == input.receipt_digest
-                && row.get::<String>(4)? == input.receipt_json
-                && row.get::<Option<String>>(5)? == input.staging_receipt_digest)
-        })
-        .transpose()
-        .map(|matched| matched.unwrap_or(false))
+        let Some(row) = row else {
+            return Ok(false);
+        };
+        Ok(row.get::<i64>(0)? == input.registry_id
+            && row.get::<String>(1)? == input.publication_id
+            && row.get::<String>(2)? == input.deployment_id
+            && row.get::<String>(3)? == input.receipt_digest
+            && row.get::<String>(4)? == input.receipt_json
+            && row.get::<Option<String>>(5)? == input.staging_receipt_digest)
     }
 
     async fn release_qualification_matches(&self, input: &NewReleaseQualification) -> Result<bool> {
@@ -974,14 +972,13 @@ impl Database {
                 &vals![input.registry_id, input.timestamp_version],
             )
             .await?;
-        row.map(|row| {
-            Ok(row.get::<String>(0)? == input.snapshot_digest
-                && row.get::<i64>(1)? == input.snapshot_version
-                && row.get::<String>(2)? == input.timestamp_digest
-                && row.get::<String>(3)? == input.publication_id)
-        })
-        .transpose()
-        .map(|matched| matched.unwrap_or(false))
+        let Some(row) = row else {
+            return Ok(false);
+        };
+        Ok(row.get::<String>(0)? == input.snapshot_digest
+            && row.get::<i64>(1)? == input.snapshot_version
+            && row.get::<String>(2)? == input.timestamp_digest
+            && row.get::<String>(3)? == input.publication_id)
     }
 
     async fn release_channel_operation_matches(
@@ -1000,17 +997,16 @@ impl Database {
                 &vals![input.registry_id, input.channel, generation],
             )
             .await?;
-        row.map(|row| {
-            Ok(row.get::<i64>(0)? == input.prior_generation
-                && row.get::<i64>(1)? == input.first_partition
-                && row.get::<i64>(2)? == input.last_partition
-                && row.get::<String>(3)? == input.manifest_digest
-                && row.get::<String>(4)? == input.publication_receipt_digest
-                && row.get::<String>(5)? == input.operation_digest
-                && row.get::<String>(6)? == input.receipt_json)
-        })
-        .transpose()
-        .map(|matched| matched.unwrap_or(false))
+        let Some(row) = row else {
+            return Ok(false);
+        };
+        Ok(row.get::<i64>(0)? == input.prior_generation
+            && row.get::<i64>(1)? == input.first_partition
+            && row.get::<i64>(2)? == input.last_partition
+            && row.get::<String>(3)? == input.manifest_digest
+            && row.get::<String>(4)? == input.publication_receipt_digest
+            && row.get::<String>(5)? == input.operation_digest
+            && row.get::<String>(6)? == input.receipt_json)
     }
 
     /// Checks that persisted channel evidence still matches public partitions.
@@ -1048,9 +1044,10 @@ impl Database {
                 ],
             )
             .await?;
-        row.map(|row| Ok(row.get::<i64>(1)? == expected))
-            .transpose()
-            .map(|matched| matched.unwrap_or(false))
+        let Some(row) = row else {
+            return Ok(false);
+        };
+        Ok(row.get::<i64>(1)? == expected)
     }
 }
 

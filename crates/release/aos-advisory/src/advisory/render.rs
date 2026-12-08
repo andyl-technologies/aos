@@ -116,7 +116,16 @@ pub fn render_status_human(report: &AdvisoryStatusReport, screen_reader: bool, p
 pub fn render_check_human(report: &AdvisoryCheckReport, screen_reader: bool, printer: &Printer) {
     printer.header("AOS Dependency Advisory Check");
     printer.kv("Date (UTC)", &report.today);
-    printer.kv("Mode", if report.offline { "offline" } else { "full" });
+    printer.kv(
+        "Mode",
+        if report.hermetic {
+            "hermetic"
+        } else if report.offline {
+            "offline"
+        } else {
+            "full"
+        },
+    );
     for item in &report.checks {
         let marker = if item.passed {
             if screen_reader { "PASS" } else { "✓" }

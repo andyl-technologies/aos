@@ -1,12 +1,9 @@
 ##! cairo — Two-dimensional graphics library
 {
   lib,
-  mkDerivation,
+  mkMesonPackage,
   fetchurl,
   stdenv,
-  meson,
-  ninja,
-  pkg-config,
   gtk-doc,
   pixman,
   fontconfig,
@@ -22,7 +19,7 @@
 }: let
   version = "1.18.4";
 in
-  mkDerivation {
+  mkMesonPackage {
     platformSupport = lib.packagePlatform.presets.linuxAndDarwinPublic;
     pname = "cairo";
     smokeTest = lib.qualification.cCompileProbe {
@@ -53,77 +50,48 @@ in
       hash = "sha256-RF7YIIpuSCPeEianTKMZ02AOg/Y2n5mxQmUAZZnDLMs=";
     };
 
-    buildDeps = [meson ninja pkg-config buildPackages.python3 gtk-doc glib.dev];
+    extraBuildDeps = [gtk-doc glib.dev];
     runtimeDeps = [pixman fontconfig freetype expat libpng glib libffi pcre2 zlib lzo];
     propagatedDeps = [pixman fontconfig freetype libpng glib libffi pcre2 zlib];
 
-    phases = [
-      {
-        name = "unpack";
-        script = ''
-          tar xf "$src"
-          cd cairo-${version}
+    postUnpack = ''
+      # Meson executes this source helper while configuring. Point it at
+      # the AOS Python rather than the unavailable host interpreter.
+      sed -i '1s|.*|#!${buildPackages.python3}/bin/python3|' version.py
+    '';
 
-          # Meson executes this source helper while configuring. Point it at
-          # the AOS Python rather than the unavailable host interpreter.
-          sed -i '1s|.*|#!${buildPackages.python3}/bin/python3|' version.py
-        '';
-      }
-      {
-        name = "configure";
-        script =
-          lib.optionalString (stdenv.isCross && stdenv.hostPlatform.isLinux) ''
-            # GLib's unversioned linker names live in its target dev output;
-            # build dependencies otherwise provide the native headers/tools.
-            export LDFLAGS="-L${glib.dev}/lib $NIX_LDFLAGS ''${LDFLAGS:-}"
-          ''
-          + ''
-            export PKG_CONFIG_PATH=${fontconfig}/lib/pkgconfig:${freetype}/lib/pkgconfig:${expat}/lib/pkgconfig:${libpng}/lib/pkgconfig:${zlib}/lib/pkgconfig:${glib.dev}/lib/pkgconfig:${libffi}/lib/pkgconfig:${pcre2}/lib/pkgconfig:${pixman}/lib/pkgconfig:$PKG_CONFIG_PATH
-            meson setup build \
-              $mesonFlags \
-              --prefix="$out" \
-              --buildtype=release \
-              -Dfontconfig=enabled \
-              -Dfreetype=enabled \
-              -Dpng=enabled \
-              -Dtee=enabled \
-              -Dzlib=enabled \
-              -Dlzo=enabled \
-              -Dglib=enabled \
-              -Dxcb=disabled \
-              -Dxlib=disabled \
-              -Dxlib-xcb=disabled \
-              -Dquartz=disabled \
-              -Ddwrite=disabled \
-              -Dgtk2-utils=disabled \
-              -Dspectre=disabled \
-              -Dsymbol-lookup=disabled \
-              -Dtests=disabled \
-              -Dgtk_doc=true
-          '';
-      }
-      {
-        name = "build";
-        script = ''
-          PYTHONPATH=${buildPackages.meson}/lib/python3/site-packages \
-            ninja -C build -j"$NIX_BUILD_CORES"
-        '';
-      }
-      {
-        name = "check";
-        script = ''
-          PYTHONPATH=${buildPackages.meson}/lib/python3/site-packages \
-            meson test -C build --print-errorlogs
-        '';
-      }
-      {
-        name = "install";
-        script = ''
-          PYTHONPATH=${buildPackages.meson}/lib/python3/site-packages \
-            ninja -C build install
-        '';
-      }
+    preConfigure =
+      lib.optionalString (stdenv.isCross && stdenv.hostPlatform.isLinux) ''
+        # GLib's unversioned linker names live in its target dev output;
+        # build dependencies otherwise provide the native headers/tools.
+        export LDFLAGS="-L${glib.dev}/lib $NIX_LDFLAGS ''${LDFLAGS:-}"
+      ''
+      + ''
+        export PKG_CONFIG_PATH=${fontconfig}/lib/pkgconfig:${freetype}/lib/pkgconfig:${expat}/lib/pkgconfig:${libpng}/lib/pkgconfig:${zlib}/lib/pkgconfig:${glib.dev}/lib/pkgconfig:${libffi}/lib/pkgconfig:${pcre2}/lib/pkgconfig:${pixman}/lib/pkgconfig:$PKG_CONFIG_PATH
+      '';
+
+    mesonLibdir = null;
+    mesonFlags = [
+      "-Dfontconfig=enabled"
+      "-Dfreetype=enabled"
+      "-Dpng=enabled"
+      "-Dtee=enabled"
+      "-Dzlib=enabled"
+      "-Dlzo=enabled"
+      "-Dglib=enabled"
+      "-Dxcb=disabled"
+      "-Dxlib=disabled"
+      "-Dxlib-xcb=disabled"
+      "-Dquartz=disabled"
+      "-Ddwrite=disabled"
+      "-Dgtk2-utils=disabled"
+      "-Dspectre=disabled"
+      "-Dsymbol-lookup=disabled"
+      "-Dtests=disabled"
+      "-Dgtk_doc=true"
     ];
+    doCheck = true;
+    doCrossCheck = true;
 
     checks = {
       testing,
