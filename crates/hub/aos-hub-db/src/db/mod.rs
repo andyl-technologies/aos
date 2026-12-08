@@ -483,6 +483,7 @@ pub use assessment::*;
 mod oci_namespaces;
 pub use oci_namespaces::*;
 mod oci_release_projection;
+mod pagination;
 mod placement_policy;
 mod publication_manifest_batch;
 mod registry_delete;

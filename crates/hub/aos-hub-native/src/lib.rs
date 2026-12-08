@@ -57,8 +57,8 @@
 //!   index-after-commit coordination.
 //! - [`signing`] — pure release-tag and channel-partition signing primitives;
 //!   custody and consumer bindings are governed by retained control.
-//! - [`gitwrite`] — git-backed configuration change requests: writes a
-//!   draft-signed commit editing a committed file to
+//! - [`aos_hub_service::gitwrite`] — git-backed configuration change requests:
+//!   writes a draft-signed commit editing a committed file to
 //!   `refs/hub/changes/<change_id>` for a maintainer to review and promote.
 //! - [`rpc`] — the `aos.hub.v1` ConnectRPC read-path services plus the
 //!   tenancy and webhook write-path services.
@@ -107,8 +107,9 @@ pub mod image_snapshot;
 /// Package/release listing filters, re-exported from
 /// [`aos_hub_service::filter`]; keeps `crate::filter::…` stable.
 pub use aos_hub_service::filter;
-pub mod gitwrite;
-pub mod indexer;
+/// Fetch -> verify -> load -> index orchestration, re-exported from
+/// [`aos_hub_service::indexer`]; keeps `crate::indexer::…` stable.
+pub use aos_hub_service::indexer;
 mod local_fs_delete;
 pub mod mirror;
 pub mod nar_verification;
@@ -118,7 +119,9 @@ pub mod provider_conformance;
 pub mod ratelimit;
 pub mod seed;
 pub mod server;
-pub mod signing;
+/// Registry artifact signing primitives, re-exported from
+/// [`aos_hub_service::signing`]; keeps `crate::signing::…` stable.
+pub use aos_hub_service::signing;
 pub mod oci_sdk_emulation;
 pub mod snapshot;
 pub mod storage_work;

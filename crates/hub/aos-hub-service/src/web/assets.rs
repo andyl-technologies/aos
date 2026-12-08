@@ -11,7 +11,7 @@
 //! filenames contain the bundle's content identity and use immutable caching.
 
 use axum::extract::Path;
-use axum::http::{header, StatusCode};
+use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
 
 /// The single first-party stylesheet (`/_assets/style.css`).
@@ -41,9 +41,8 @@ const CONSOLE_BOOTSTRAP_VERSION: &[u8] = b"bootstrap-api=object-v1\n";
 #[must_use]
 pub fn asset_version() -> &'static str {
     use sha2::{Digest, Sha256};
-    use std::sync::OnceLock;
-    static VERSION: OnceLock<String> = OnceLock::new();
-    VERSION.get_or_init(|| {
+    use std::sync::LazyLock;
+    static VERSION: LazyLock<String> = LazyLock::new(|| {
         let mut hasher = Sha256::new();
         hasher.update(STYLESHEET.as_bytes());
         hasher.update(APP_JS.as_bytes());
@@ -53,7 +52,8 @@ pub fn asset_version() -> &'static str {
         hasher.update(CONSOLE_CSS);
         hasher.update(CONSOLE_BOOTSTRAP_VERSION);
         hex::encode(hasher.finalize())[..8].to_string()
-    })
+    });
+    VERSION.as_str()
 }
 
 /// Returns the content-addressed console JavaScript filename.
@@ -233,7 +233,7 @@ fn observed_asset(mut response: Response, bytes: &[u8], constructor: &'static st
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod body_observation_tests {
-    use aos_hub_db::application_body_observation::{image, observe, BodyEvidence};
+    use aos_hub_db::application_body_observation::{BodyEvidence, image, observe};
     use axum::body::to_bytes;
 
     #[tokio::test]

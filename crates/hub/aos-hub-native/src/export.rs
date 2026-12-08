@@ -456,23 +456,7 @@ fn copy_tree(src: &Path, dest: &Path) -> Result<usize> {
 /// # Errors
 ///
 /// Returns an error on a database failure while listing purgeable orgs.
-pub async fn purge_expired_orgs(db: &Database, now: i64) -> Result<Vec<String>> {
-    let mut purged = Vec::new();
-    for org in db.list_purgeable_orgs(now).await? {
-        match db.hard_purge_org(org.id, now).await {
-            Ok(true) => purged.push(org.slug),
-            Ok(false) => {}
-            Err(err) => {
-                tracing::warn!(
-                    org = %org.slug,
-                    error = %format!("{err:#}"),
-                    "purging expired org failed"
-                );
-            }
-        }
-    }
-    Ok(purged)
-}
+pub use aos_hub_service::maintenance::purge_expired_orgs;
 
 /// Current Unix time in seconds.
 fn now_secs() -> i64 {

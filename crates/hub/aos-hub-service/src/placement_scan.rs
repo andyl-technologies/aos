@@ -12,7 +12,6 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use anyhow::{bail, Context as _, Result};
-use base64::Engine as _;
 use futures_util::TryStreamExt as _;
 
 use crate::fetch::SurfaceFetch;
@@ -937,7 +936,7 @@ fn object_matches_evidence(
         && object
             .content_hash
             .as_deref()
-            .is_some_and(|expected| sha256_hash_matches(expected, digest))
+            .is_some_and(|expected| crate::cache_scan::sha256_hash_matches(expected, digest))
 }
 
 fn reusable_listing_presence(
@@ -974,21 +973,9 @@ fn reusable_listing_presence(
     })
 }
 
-fn sha256_hash_matches(expected: &str, digest: &[u8; 32]) -> bool {
-    let hex_digest = hex::encode(digest);
-    if expected.len() == 64 && expected.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-        return expected.eq_ignore_ascii_case(&hex_digest);
-    }
-    if let Some(encoded) = expected.strip_prefix("sha256:") {
-        return encoded.eq_ignore_ascii_case(&hex_digest);
-    }
-    expected
-        .strip_prefix("sha256-")
-        .is_some_and(|encoded| encoded == base64::engine::general_purpose::STANDARD.encode(digest))
-}
-
 #[cfg(test)]
 mod tests {
+    use base64::Engine as _;
     use std::collections::HashMap;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Mutex;

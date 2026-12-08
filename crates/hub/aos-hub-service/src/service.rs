@@ -1257,9 +1257,9 @@ const REGISTRY_PUBLICATION_PART_CLAIM_SECS: i64 = 300;
 const REGISTRY_PUBLICATION_GIT_PACK_OPERATION_TIMEOUT_SECS: u64 = 120;
 
 fn pack_admission() -> Arc<pack_admission::PackAdmission> {
-    static ADMISSION: std::sync::OnceLock<Arc<pack_admission::PackAdmission>> =
-        std::sync::OnceLock::new();
-    Arc::clone(ADMISSION.get_or_init(|| Arc::new(pack_admission::PackAdmission::production())))
+    static ADMISSION: std::sync::LazyLock<Arc<pack_admission::PackAdmission>> =
+        std::sync::LazyLock::new(|| Arc::new(pack_admission::PackAdmission::production()));
+    Arc::clone(&ADMISSION)
 }
 
 fn multipart_next_part(

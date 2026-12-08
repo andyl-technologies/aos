@@ -2564,16 +2564,7 @@ fn s3_conditional_delete_outcome(
 /// Parse a `Content-Range: bytes START-END/TOTAL` value into `(start, end, total)`.
 ///
 /// Returns `None` for an unsatisfiable (`bytes */TOTAL`) or malformed value.
-pub(crate) fn parse_content_range(value: &str) -> Option<(u64, u64, u64)> {
-    let rest = value.trim().strip_prefix("bytes ")?;
-    let (range, total) = rest.split_once('/')?;
-    let (start, end) = range.split_once('-')?;
-    Some((
-        start.trim().parse().ok()?,
-        end.trim().parse().ok()?,
-        total.trim().parse().ok()?,
-    ))
-}
+pub(crate) use aos_hub_service::fetch::parse_content_range;
 
 #[cfg(test)]
 #[path = "coreports_frozen_tests.rs"]

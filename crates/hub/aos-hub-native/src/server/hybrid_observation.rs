@@ -6,7 +6,7 @@
 //! without buffering, retrying, reading ahead or changing any authority check.
 
 use std::pin::Pin;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::task::{Context, Poll};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -70,14 +70,14 @@ impl State {
         let Ok(now) = SystemTime::now().duration_since(UNIX_EPOCH) else {
             return;
         };
-        static SOURCE: OnceLock<String> = OnceLock::new();
-        let source = SOURCE.get_or_init(|| {
+        static SOURCE: LazyLock<String> = LazyLock::new(|| {
             let mut digest = Sha256::new();
             digest.update(include_bytes!("../server.rs"));
             digest.update(include_bytes!("hybrid_observation.rs"));
             digest.update(include_bytes!("body_frames.rs"));
             hex::encode(digest.finalize())
         });
+        let source = SOURCE.as_str();
         let receipt = Receipt {
             version: 1,
             request_id: &self.request_id,
@@ -174,9 +174,10 @@ impl IngressObservation {
     pub(super) fn request_body(&self, body: Body) -> Body {
         // Preserve a real empty inner stream even if its wrapper is never polled.
         if body.is_end_stream()
-            && let Ok(mut state) = self.0.lock() {
-                state.request.eof = true;
-            }
+            && let Ok(mut state) = self.0.lock()
+        {
+            state.request.eof = true;
+        }
 
         Body::new(ObservedBody {
             inner: body,
@@ -206,9 +207,10 @@ impl IngressObservation {
         }
         let (parts, body) = response.into_parts();
         if body.is_end_stream()
-            && let Ok(mut state) = self.0.lock() {
-                state.reply.eof = true;
-            }
+            && let Ok(mut state) = self.0.lock()
+        {
+            state.reply.eof = true;
+        }
 
         let response = Response::from_parts(
             parts,
@@ -229,9 +231,10 @@ impl IngressObservation {
 impl Drop for IngressObservation {
     fn drop(&mut self) {
         if Arc::strong_count(&self.0) == 1
-            && let Ok(mut state) = self.0.lock() {
-                state.emit();
-            }
+            && let Ok(mut state) = self.0.lock()
+        {
+            state.emit();
+        }
     }
 }
 

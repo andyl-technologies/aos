@@ -1827,7 +1827,7 @@ fn canonical_sha256_digest(hash: &str) -> Option<[u8; 32]> {
     bytes.try_into().ok()
 }
 
-fn sha256_hash_matches(expected: &str, digest: &[u8; 32]) -> bool {
+pub(crate) fn sha256_hash_matches(expected: &str, digest: &[u8; 32]) -> bool {
     if expected.len() == 64 && expected.bytes().all(|byte| byte.is_ascii_hexdigit()) {
         return expected.eq_ignore_ascii_case(&hex::encode(digest));
     }

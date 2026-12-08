@@ -10,7 +10,7 @@ use std::cell::RefCell;
 use std::future::Future;
 #[cfg(not(target_arch = "wasm32"))]
 use std::io;
-use std::sync::OnceLock;
+use std::sync::LazyLock;
 
 use serde::Serialize;
 use sha2::{Digest as _, Sha256};
@@ -26,8 +26,9 @@ const MAX_CONTEXT_BYTES: usize = 128 * 1024;
 /// not a commitment to the whole application or an authorization signature.
 #[must_use]
 pub fn observation_source_sha256() -> &'static str {
-    static SOURCE: OnceLock<String> = OnceLock::new();
-    SOURCE.get_or_init(|| hex::encode(Sha256::digest(include_bytes!("observation.rs"))))
+    static SOURCE: LazyLock<String> =
+        LazyLock::new(|| hex::encode(Sha256::digest(include_bytes!("observation.rs"))));
+    SOURCE.as_str()
 }
 
 #[cfg(not(target_arch = "wasm32"))]

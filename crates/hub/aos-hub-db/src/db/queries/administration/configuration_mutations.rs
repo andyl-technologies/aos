@@ -350,11 +350,9 @@ impl Database {
                 })
                 .unwrap_or_default(),
             password_login: get("password_login")
-                .map(|v| v != "off" && v != "false" && v != "0")
-                .unwrap_or(true),
+                .is_none_or(|v| v != "off" && v != "false" && v != "0"),
             caches_public: get("caches_public")
-                .map(|v| v == "on" || v == "true" || v == "1")
-                .unwrap_or(false),
+                .is_some_and(|v| v == "on" || v == "true" || v == "1"),
             session_lifetime_secs: get("session_lifetime_secs").and_then(|v| v.parse().ok()),
             default_crawl_policy: get("default_crawl_policy")
                 .unwrap_or_else(|| "allow_all".to_string()),
