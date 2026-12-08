@@ -1,0 +1,14 @@
+{"changes":
+ [{"path": [],
+   "op": "changed",
+   "node":
+   {"type": "dir",
+    "entries":
+    [{"node":
+      {"type": "file",
+       "size": 1,
+       "executable": false,
+       "content":
+       {"inline":
+        "blake3:1111111111111111111111111111111111111111111111111111111111111111"}},
+      "name": "a"}]}}]}

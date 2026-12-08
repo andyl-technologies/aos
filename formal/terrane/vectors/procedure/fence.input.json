@@ -1,0 +1,12 @@
+{
+ "command": {
+  "op": "fence",
+  "ref": "heads/main"
+ },
+ "refs": [
+  {
+   "name": "heads/main",
+   "head": "c2"
+  }
+ ]
+}

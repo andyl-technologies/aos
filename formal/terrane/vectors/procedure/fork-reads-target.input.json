@@ -1,0 +1,13 @@
+{
+ "command": {
+  "op": "fork",
+  "new": "heads/recreated",
+  "source": "heads/main"
+ },
+ "refs": [
+  {
+   "name": "heads/main",
+   "head": "c2"
+  }
+ ]
+}

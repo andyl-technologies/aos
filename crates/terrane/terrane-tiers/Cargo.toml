@@ -1,0 +1,24 @@
+[package]
+name = "terrane-tiers"
+version = "0.1.0"
+edition = "2024"
+license.workspace = true
+publish = false
+description = "Verified read-through and write-home-first tiered content cache stack for Terrane"
+
+[dependencies]
+async-trait.workspace = true
+bytes.workspace = true
+hex.workspace = true
+rustix = { workspace = true, features = ["fs"] }
+terrane-core.workspace = true
+terrane-store = { path = "../terrane-store" }
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

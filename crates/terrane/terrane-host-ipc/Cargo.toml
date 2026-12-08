@@ -1,0 +1,20 @@
+[package]
+name = "terrane-host-ipc"
+version = "0.1.0"
+edition = "2024"
+license.workspace = true
+publish = false
+description = "Canonical CBOR Unix-socket framing, SCM_RIGHTS fd passing, and SO_PEERCRED auth for Terrane host daemons"
+
+[dependencies]
+rustix = { workspace = true, features = ["fs", "net"] }
+terrane-cbor.workspace = true
+terrane-core.workspace = true
+terrane-host-model.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

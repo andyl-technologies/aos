@@ -1,0 +1,25 @@
+[package]
+name = "terrane-seal"
+version = "0.1.0"
+edition = "2024"
+license.workspace = true
+publish = false
+description = "Unprivileged network-less fs-verity file sealer daemon for Terrane host caches"
+
+[dependencies]
+aos-linux-fsverity.workspace = true
+aos-linux-seccomp.workspace = true
+blake3.workspace = true
+clap.workspace = true
+rustix = { workspace = true, features = ["fs", "net", "process", "time"] }
+terrane-core.workspace = true
+terrane-host-ipc.workspace = true
+terrane-host-model.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

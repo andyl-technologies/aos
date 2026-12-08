@@ -1,0 +1,95 @@
+{
+ "old": {
+  "type": "dir",
+  "entries": [
+   {
+    "name": "a",
+    "node": {
+     "type": "file",
+     "executable": false,
+     "size": 1,
+     "content": {
+      "inline": "blake3:1111111111111111111111111111111111111111111111111111111111111111"
+     }
+    }
+   },
+   {
+    "name": "é",
+    "node": {
+     "type": "file",
+     "executable": false,
+     "size": 1,
+     "content": {
+      "inline": "blake3:2222222222222222222222222222222222222222222222222222222222222222"
+     }
+    }
+   },
+   {
+    "name": {
+     "hex": "ff"
+    },
+    "node": {
+     "type": "file",
+     "executable": false,
+     "size": 1,
+     "content": {
+      "inline": "blake3:3333333333333333333333333333333333333333333333333333333333333333"
+     }
+    }
+   }
+  ]
+ },
+ "new": {
+  "type": "dir",
+  "entries": [
+   {
+    "name": "a",
+    "node": {
+     "type": "file",
+     "executable": false,
+     "size": 1,
+     "content": {
+      "inline": "blake3:1111111111111111111111111111111111111111111111111111111111111111"
+     }
+    }
+   },
+   {
+    "name": {
+     "hex": "c3"
+    },
+    "node": {
+     "type": "file",
+     "executable": false,
+     "size": 1,
+     "content": {
+      "inline": "blake3:4444444444444444444444444444444444444444444444444444444444444444"
+     }
+    }
+   },
+   {
+    "name": "é",
+    "node": {
+     "type": "file",
+     "executable": false,
+     "size": 1,
+     "content": {
+      "inline": "blake3:2222222222222222222222222222222222222222222222222222222222222222"
+     }
+    }
+   },
+   {
+    "name": {
+     "hex": "fffe"
+    },
+    "node": {
+     "type": "file",
+     "executable": false,
+     "size": 1,
+     "content": {
+      "inline": "blake3:5555555555555555555555555555555555555555555555555555555555555555"
+     }
+    }
+   }
+  ]
+ }
+}

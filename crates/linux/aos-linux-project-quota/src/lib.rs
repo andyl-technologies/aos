@@ -15,6 +15,7 @@
 //!
 //! Module map:
 //! - `ioctl`: raw `FS_IOC_FS{GET,SET}XATTR` ioctls and `quotactl_fd` wrappers.
+//! - `persistent`: persistent project-quota limits and idempotent root binding.
 //! - `reservation`: ephemeral [`LinuxProjectQuotaReservation`], limits, and error types.
 //! - `verify`: read-back validation, root checks, and persistent [`LinuxProjectQuotaBinding`].
 
@@ -23,9 +24,11 @@
 #![deny(rustdoc::broken_intra_doc_links)]
 
 mod ioctl;
+mod persistent;
 mod reservation;
 mod verify;
 
+pub use persistent::MAX_PERSISTENT_PROJECT_QUOTA_INODES;
 pub use reservation::{
     LinuxProjectQuotaError, LinuxProjectQuotaInstallError, LinuxProjectQuotaLimits,
     LinuxProjectQuotaReleaseError, LinuxProjectQuotaReservation,

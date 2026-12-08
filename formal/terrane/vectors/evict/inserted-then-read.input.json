@@ -1,0 +1,33 @@
+{
+  "capacity": 100,
+  "probation": [],
+  "main": [],
+  "events": [
+    {
+      "do": "insert",
+      "key": "x",
+      "size": 20
+    },
+    {
+      "do": "insert",
+      "key": "y",
+      "size": 20
+    },
+    {
+      "do": "access",
+      "key": "x"
+    },
+    {
+      "do": "insert",
+      "key": "z",
+      "size": 20
+    },
+    {
+      "do": "forget",
+      "key": "z"
+    }
+  ],
+  "pinned": [],
+  "need": 20,
+  "limit": 8
+}

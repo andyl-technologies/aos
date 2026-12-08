@@ -1,0 +1,11 @@
+{"problem":
+ {"reference": "/nix/store/1b9p07z77phvv2hf6gm9f28syp39f1ag-libfoo-2.3"},
+ "lines":
+ [["StorePath", "/nix/store/0c5b8vw40dy178xlpddw65q9gf1h2186-hello-1.0"],
+  ["URL", "nar/1xcckllhbxiyizf5llafnlp45azl9x0xx3innhf3bvhb8cgyx968.nar"],
+  ["Compression", "none"],
+  ["FileHash", "sha256:1xcckllhbxiyizf5llafnlp45azl9x0xx3innhf3bvhb8cgyx968"],
+  ["FileSize", "696"],
+  ["NarHash", "sha256:1xcckllhbxiyizf5llafnlp45azl9x0xx3innhf3bvhb8cgyx968"],
+  ["NarSize", "696"],
+  ["References", "/nix/store/1b9p07z77phvv2hf6gm9f28syp39f1ag-libfoo-2.3"]]}

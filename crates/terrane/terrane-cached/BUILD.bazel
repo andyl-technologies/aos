@@ -1,0 +1,103 @@
+load("@rules_rust//rust:defs.bzl", "rust_test")
+load("//tools/bazel/rules:compile.bzl", "rust_binary", "rust_library")
+load("//tools/bazel/rules:crates.bzl", "aos_crates_deps")
+load("//tools/bazel/rules:rust_package.bzl", "aos_rust_package")
+load("//tools/bazel/rules:test.bzl", "aos_rust_clippy", "aos_rust_doc", "aos_rust_doc_test")
+
+package(default_visibility = ["//visibility:public"])
+
+PACKAGE = aos_rust_package(
+    name = "terrane-cached",
+    version = "0.1.0",
+    license_expression = "Apache-2.0",
+    license_domain = "apache-host",
+    description = "Host content cache daemon managing verified chunks, durable leases, S3-FIFO eviction, and sealed-file handover",
+)
+
+LIB_SRCS = glob(
+    ["src/**/*.rs"],
+    exclude = ["src/main.rs"],
+)
+
+CACHED_DEPS = [
+    "//crates/linux/aos-linux-fsverity:aos_linux_fsverity",
+    "//crates/linux/aos-linux-project-quota:aos_linux_project_quota",
+    "//crates/linux/aos-linux-seccomp:aos_linux_seccomp",
+    "//crates/terrane/terrane-cbor:terrane_cbor",
+    "//crates/terrane/terrane-core:terrane_core",
+    "//crates/terrane/terrane-format:terrane_format",
+    "//crates/terrane/terrane-host-ipc:terrane_host_ipc",
+    "//crates/terrane/terrane-host-model:terrane_host_model",
+    "//crates/terrane/terrane-store:terrane_store",
+    "//crates/terrane/terrane-tiers:terrane_tiers",
+] + aos_crates_deps([
+    "blake3",
+    "bytes",
+    "rustix",
+    "thiserror",
+    "tokio",
+    "tracing",
+])
+
+rust_library(
+    name = "terrane_cached",
+    crate_name = "terrane_cached",
+    srcs = LIB_SRCS,
+    crate_root = "src/lib.rs",
+    lint_config = "//tools/bazel/rules:workspace_lints",
+    package = PACKAGE,
+    proc_macro_deps = ["@aos_crates//:async-trait"],
+    deps = CACHED_DEPS,
+)
+
+rust_binary(
+    name = "terrane-cached",
+    srcs = ["src/main.rs"],
+    crate_root = "src/main.rs",
+    lint_config = "//tools/bazel/rules:workspace_lints",
+    package = PACKAGE,
+    proc_macro_deps = ["@aos_crates//:async-trait"],
+    deps = [
+        ":terrane_cached",
+    ] + CACHED_DEPS + aos_crates_deps([
+        "clap",
+    ]),
+)
+
+rust_test(
+    name = "terrane_cached_test",
+    crate = ":terrane_cached",
+    proc_macro_deps = ["@aos_crates//:async-trait"],
+    deps = [
+        "//crates/terrane/terrane-seal:terrane_seal",
+    ] + aos_crates_deps([
+        "tempfile",
+    ]),
+)
+
+rust_test(
+    name = "terrane_cached_bin_test",
+    crate = ":terrane-cached",
+    proc_macro_deps = ["@aos_crates//:async-trait"],
+    deps = aos_crates_deps([
+        "tempfile",
+    ]),
+)
+
+aos_rust_clippy(
+    name = "terrane_cached_clippy",
+    deps = [
+        ":terrane-cached",
+        ":terrane_cached",
+    ],
+)
+
+aos_rust_doc(
+    name = "terrane_cached_doc",
+    crate = ":terrane_cached",
+)
+
+aos_rust_doc_test(
+    name = "terrane_cached_doc_test",
+    crate = ":terrane_cached",
+)

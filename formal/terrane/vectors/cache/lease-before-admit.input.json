@@ -1,0 +1,39 @@
+{
+  "limit": 20,
+  "grace": 0,
+  "ops": [
+    {
+      "do": "lease",
+      "id": 7,
+      "keys": [
+        "aaa"
+      ],
+      "expiry": 10
+    },
+    {
+      "do": "read",
+      "lease": 7,
+      "key": "aaa"
+    },
+    {
+      "do": "reserve",
+      "id": 1,
+      "amount": 3
+    },
+    {
+      "do": "admit",
+      "id": 1,
+      "key": "aaa",
+      "body": "aaa"
+    },
+    {
+      "do": "retire",
+      "key": "aaa"
+    },
+    {
+      "do": "read",
+      "lease": 7,
+      "key": "aaa"
+    }
+  ]
+}

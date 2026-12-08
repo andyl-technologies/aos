@@ -1,0 +1,52 @@
+load("@rules_rust//rust:defs.bzl", "rust_test")
+load("//tools/bazel/rules:compile.bzl", "rust_library")
+load("//tools/bazel/rules:crates.bzl", "aos_crates_deps")
+load("//tools/bazel/rules:rust_package.bzl", "aos_rust_package")
+load("//tools/bazel/rules:test.bzl", "aos_rust_clippy", "aos_rust_doc", "aos_rust_doc_test")
+
+package(default_visibility = ["//visibility:public"])
+
+PACKAGE = aos_rust_package(
+    name = "terrane-format",
+    version = "0.1.0",
+    license_expression = "Apache-2.0",
+    license_domain = "apache-host",
+    description = "Canonical wire formats, tree node codecs, commit signing, store keys, and records for Terrane",
+)
+
+rust_library(
+    name = "terrane_format",
+    crate_name = "terrane_format",
+    srcs = glob(["src/**/*.rs"]),
+    crate_root = "src/lib.rs",
+    lint_config = "//tools/bazel/rules:workspace_lints",
+    package = PACKAGE,
+    deps = [
+        "//crates/terrane/terrane-cbor:terrane_cbor",
+        "//crates/terrane/terrane-core:terrane_core",
+    ] + aos_crates_deps([
+        "ed25519-dalek",
+        "hex",
+        "thiserror",
+    ]),
+)
+
+rust_test(
+    name = "terrane_format_test",
+    crate = ":terrane_format",
+)
+
+aos_rust_clippy(
+    name = "terrane_format_clippy",
+    deps = [":terrane_format"],
+)
+
+aos_rust_doc(
+    name = "terrane_format_doc",
+    crate = ":terrane_format",
+)
+
+aos_rust_doc_test(
+    name = "terrane_format_doc_test",
+    crate = ":terrane_format",
+)

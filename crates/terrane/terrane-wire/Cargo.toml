@@ -1,0 +1,19 @@
+[package]
+name = "terrane-wire"
+version = "0.1.0"
+edition = "2024"
+license.workspace = true
+publish = false
+description = "HTTP routes, status and error codecs, canonical wire bodies, pure gateway semantics, and edge reader semantics for Terrane"
+
+[dependencies]
+terrane-authz.workspace = true
+terrane-cbor.workspace = true
+terrane-core.workspace = true
+terrane-format.workspace = true
+terrane-pack.workspace = true
+terrane-trust.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true

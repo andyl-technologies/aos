@@ -1,0 +1,267 @@
+{
+ "base": {
+  "type": "dir",
+  "entries": [
+   {
+    "name": "a",
+    "node": {
+     "type": "file",
+     "executable": false,
+     "size": 1,
+     "content": {
+      "inline": "blake3:1111111111111111111111111111111111111111111111111111111111111111"
+     }
+    }
+   },
+   {
+    "name": "b",
+    "node": {
+     "type": "file",
+     "executable": false,
+     "size": 1,
+     "content": {
+      "inline": "blake3:2222222222222222222222222222222222222222222222222222222222222222"
+     }
+    }
+   },
+   {
+    "name": "c",
+    "node": {
+     "type": "dir",
+     "entries": [
+      {
+       "name": "x",
+       "node": {
+        "type": "file",
+        "executable": false,
+        "size": 1,
+        "content": {
+         "inline": "blake3:3333333333333333333333333333333333333333333333333333333333333333"
+        }
+       }
+      },
+      {
+       "name": "y",
+       "node": {
+        "type": "file",
+        "executable": false,
+        "size": 1,
+        "content": {
+         "inline": "blake3:4444444444444444444444444444444444444444444444444444444444444444"
+        }
+       }
+      }
+     ]
+    }
+   },
+   {
+    "name": "d",
+    "node": {
+     "type": "dir",
+     "entries": [
+      {
+       "name": "z",
+       "node": {
+        "type": "file",
+        "executable": false,
+        "size": 1,
+        "content": {
+         "inline": "blake3:5555555555555555555555555555555555555555555555555555555555555555"
+        }
+       }
+      }
+     ]
+    }
+   },
+   {
+    "name": "e",
+    "node": {
+     "type": "file",
+     "executable": false,
+     "size": 1,
+     "content": {
+      "inline": "blake3:6666666666666666666666666666666666666666666666666666666666666666"
+     }
+    }
+   }
+  ]
+ },
+ "ours": {
+  "type": "dir",
+  "entries": [
+   {
+    "name": "a",
+    "node": {
+     "type": "file",
+     "executable": false,
+     "size": 1,
+     "content": {
+      "inline": "blake3:7777777777777777777777777777777777777777777777777777777777777777"
+     }
+    }
+   },
+   {
+    "name": "c",
+    "node": {
+     "type": "dir",
+     "entries": [
+      {
+       "name": "x",
+       "node": {
+        "type": "file",
+        "executable": false,
+        "size": 1,
+        "content": {
+         "inline": "blake3:8888888888888888888888888888888888888888888888888888888888888888"
+        }
+       }
+      },
+      {
+       "name": "y",
+       "node": {
+        "type": "file",
+        "executable": false,
+        "size": 1,
+        "content": {
+         "inline": "blake3:4444444444444444444444444444444444444444444444444444444444444444"
+        }
+       }
+      }
+     ]
+    }
+   },
+   {
+    "name": "d",
+    "node": {
+     "type": "file",
+     "executable": false,
+     "size": 1,
+     "content": {
+      "inline": "blake3:9999999999999999999999999999999999999999999999999999999999999999"
+     }
+    }
+   },
+   {
+    "name": "e",
+    "node": {
+     "type": "file",
+     "executable": false,
+     "size": 1,
+     "content": {
+      "inline": "blake3:6666666666666666666666666666666666666666666666666666666666666666"
+     }
+    }
+   },
+   {
+    "name": "f",
+    "node": {
+     "type": "file",
+     "executable": false,
+     "size": 1,
+     "content": {
+      "inline": "blake3:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+     }
+    }
+   }
+  ]
+ },
+ "theirs": {
+  "type": "dir",
+  "entries": [
+   {
+    "name": "a",
+    "node": {
+     "type": "file",
+     "executable": false,
+     "size": 1,
+     "content": {
+      "inline": "blake3:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+     }
+    }
+   },
+   {
+    "name": "b",
+    "node": {
+     "type": "file",
+     "executable": false,
+     "size": 1,
+     "content": {
+      "inline": "blake3:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+     }
+    }
+   },
+   {
+    "name": "c",
+    "node": {
+     "type": "dir",
+     "entries": [
+      {
+       "name": "x",
+       "node": {
+        "type": "file",
+        "executable": false,
+        "size": 1,
+        "content": {
+         "inline": "blake3:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+        }
+       }
+      },
+      {
+       "name": "y",
+       "node": {
+        "type": "file",
+        "executable": false,
+        "size": 1,
+        "content": {
+         "inline": "blake3:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+        }
+       }
+      }
+     ]
+    }
+   },
+   {
+    "name": "d",
+    "node": {
+     "type": "dir",
+     "entries": [
+      {
+       "name": "z",
+       "node": {
+        "type": "file",
+        "executable": false,
+        "size": 1,
+        "content": {
+         "inline": "blake3:5555555555555555555555555555555555555555555555555555555555555555"
+        }
+       }
+      },
+      {
+       "name": "zz",
+       "node": {
+        "type": "file",
+        "executable": false,
+        "size": 1,
+        "content": {
+         "inline": "blake3:ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+        }
+       }
+      }
+     ]
+    }
+   },
+   {
+    "name": "f",
+    "node": {
+     "type": "file",
+     "executable": false,
+     "size": 1,
+     "content": {
+      "inline": "blake3:0000000000000000000000000000000000000000000000000000000000000000"
+     }
+    }
+   }
+  ]
+ },
+ "policy": "ours"
+}

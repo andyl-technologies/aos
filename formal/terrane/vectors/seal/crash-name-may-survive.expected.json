@@ -1,0 +1,19 @@
+{"staging": [{"name": 1, "inode": 10}],
+ "sealed":
+ [{"verity": true,
+   "mode": "440",
+   "inode": 10,
+   "id": "hello",
+   "durable": true,
+   "content": "hello"}],
+ "results":
+ ["accepted",
+  "accepted",
+  "accepted",
+  "accepted",
+  "accepted",
+  "accepted",
+  "accepted",
+  "accepted",
+  "accepted",
+  "accepted"]}

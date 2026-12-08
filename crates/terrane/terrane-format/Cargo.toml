@@ -1,0 +1,17 @@
+[package]
+name = "terrane-format"
+version = "0.1.0"
+edition = "2024"
+license.workspace = true
+publish = false
+description = "Canonical wire formats, tree node codecs, commit signing, store keys, and records for Terrane"
+
+[dependencies]
+ed25519-dalek.workspace = true
+hex.workspace = true
+terrane-cbor.workspace = true
+terrane-core.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true

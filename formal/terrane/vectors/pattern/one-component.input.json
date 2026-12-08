@@ -1,0 +1,9 @@
+{
+  "pattern": "heads/pr/*",
+  "names": [
+    "heads/pr/7",
+    "heads/pr/7/x",
+    "heads/pr",
+    "heads/main"
+  ]
+}

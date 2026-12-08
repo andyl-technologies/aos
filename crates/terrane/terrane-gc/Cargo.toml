@@ -1,0 +1,25 @@
+[package]
+name = "terrane-gc"
+version = "0.1.0"
+edition = "2024"
+license.workspace = true
+publish = false
+description = "Two-mark garbage collection protocol state machine, lease-fenced collector engine, and terrane-gc daemon binary"
+
+[dependencies]
+bytes.workspace = true
+clap.workspace = true
+terrane-core.workspace = true
+terrane-format.workspace = true
+terrane-pack = { path = "../terrane-pack" }
+terrane-publish = { path = "../terrane-publish" }
+terrane-store = { path = "../terrane-store" }
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+async-trait.workspace = true
+
+[lints]
+workspace = true

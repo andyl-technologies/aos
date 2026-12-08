@@ -1,0 +1,12 @@
+{
+ "args": [
+  "commit",
+  "src",
+  "--message",
+  "first import",
+  "--store",
+  "file:///var/lib/terrane",
+  "--ref=heads/main",
+  "--json"
+ ]
+}

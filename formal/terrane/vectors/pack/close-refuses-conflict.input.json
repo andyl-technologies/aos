@@ -1,0 +1,16 @@
+{
+ "close": [
+  {
+   "kind": "node",
+   "id": "blake3:9731bacbb28ae97b9322dd58911ff60a090e6ab84919820b63fc8a6e0464d9ec",
+   "codec": 0,
+   "stored": "61206e6f6465"
+  },
+  {
+   "kind": "node",
+   "id": "blake3:9731bacbb28ae97b9322dd58911ff60a090e6ab84919820b63fc8a6e0464d9ec",
+   "codec": 0,
+   "stored": "666f72676564"
+  }
+ ]
+}

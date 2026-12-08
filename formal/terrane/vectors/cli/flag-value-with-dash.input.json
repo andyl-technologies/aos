@@ -1,0 +1,8 @@
+{
+ "args": [
+  "commit",
+  "src",
+  "--message",
+  "--json"
+ ]
+}

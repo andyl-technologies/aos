@@ -1,0 +1,27 @@
+{"tree":
+ {"type": "dir",
+  "entries":
+  [{"node":
+    {"type": "dir",
+     "entries":
+     [{"node": {"type": "file", "contents": "P"}, "name": "%252ehidden."},
+      {"node": {"type": "file", "contents": "H"}, "name": "%2ehidden."}]},
+    "name":
+    "1078e28d21ca8aa07926f3376648a7225fd027fd8c5ac5b2567f1d48005b4505"}]},
+ "responses":
+ [{"path":
+   ["1078e28d21ca8aa07926f3376648a7225fd027fd8c5ac5b2567f1d48005b4505",
+    "%2ehidden."],
+   "decoded": ".hidden"},
+  {"path":
+   ["1078e28d21ca8aa07926f3376648a7225fd027fd8c5ac5b2567f1d48005b4505",
+    "100%25%2fa%2eb."],
+   "decoded": "100%/a.b"},
+  {"path":
+   ["1078e28d21ca8aa07926f3376648a7225fd027fd8c5ac5b2567f1d48005b4505",
+    "a%00b%0a."],
+   "decoded": "a\u0000b\n"},
+  {"saved": true},
+  {"saved": true},
+  {"hit": {"key": ".hidden", "archive": "H"}},
+  {"hit": {"key": "%2ehidden", "archive": "P"}}]}

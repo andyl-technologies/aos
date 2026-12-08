@@ -1,0 +1,3 @@
+{"route": {"route": "refList", "prefix": "heads/pr", "domain": "public"},
+ "required": {"verb": "read", "ref": null, "domain": "public"},
+ "rendered": {"url": "/v1/public/refs?prefix=heads/pr", "method": "GET"}}

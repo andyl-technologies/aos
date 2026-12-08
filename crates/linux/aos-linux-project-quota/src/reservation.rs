@@ -29,9 +29,9 @@ use crate::verify::{
 /// Exact hard aggregate limits installed for one ext4 project.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LinuxProjectQuotaLimits {
-    requested_bytes: u64,
-    quota_blocks: u64,
-    maximum_inodes: u64,
+    pub(crate) requested_bytes: u64,
+    pub(crate) quota_blocks: u64,
+    pub(crate) maximum_inodes: u64,
 }
 
 impl LinuxProjectQuotaLimits {

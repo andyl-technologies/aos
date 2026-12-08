@@ -1,0 +1,10 @@
+{
+ "key": {
+  "type": "tombstone",
+  "domain": {
+   "private": "team-a"
+  },
+  "id": "blake3:64b5c8592cfedb79f97e43370022580ccc38723038b31fd9f933498d38c055d5",
+  "nonce": "00112233445566778899aabbccddeeff"
+ }
+}

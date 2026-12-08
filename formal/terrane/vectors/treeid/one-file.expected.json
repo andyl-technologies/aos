@@ -1,0 +1,15 @@
+{"root":
+ "blake3:55a48c9ededede9aabed9c812911f7f271692194a2040203b01d25542936e8f7",
+ "nodes":
+ [{"level": 0,
+   "items": 1,
+   "id":
+   "blake3:55a48c9ededede9aabed9c812911f7f271692194a2040203b01d25542936e8f7",
+   "hex":
+   "820081824968656c6c6f2e74787484000005820058200234e862ccc9d0e05e80d57535bfb0a9bf36a8fd3d62b6b038d21038b1e0df79"}],
+ "load": true,
+ "content":
+ [{"length": 5,
+   "kind": "chunk",
+   "id":
+   "blake3:0234e862ccc9d0e05e80d57535bfb0a9bf36a8fd3d62b6b038d21038b1e0df79"}]}

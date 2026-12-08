@@ -1,0 +1,67 @@
+{
+ "tree": {
+  "type": "dir",
+  "entries": []
+ },
+ "requests": [
+  {
+   "repo": "library/app",
+   "call": "putBlob",
+   "digest": "sha256:7a822ccae77597a100cf9fc3c978900e078ba56fd821da9860739c68232ea417",
+   "bytes": "{\"architecture\":\"amd64\"}"
+  },
+  {
+   "repo": "library/app",
+   "call": "putBlob",
+   "digest": "sha256:27ffe7f82243f15bd00f786b37040508f7256ccd6d910b423bdf81680c280f76",
+   "bytes": "layer one bytes"
+  },
+  {
+   "repo": "library/app",
+   "call": "putManifest",
+   "reference": {
+    "tag": "latest"
+   },
+   "bytes": "{\"schemaVersion\":2,\"config\":\"a\",\"layers\":[\"one\"]}",
+   "refs": [
+    "sha256:7a822ccae77597a100cf9fc3c978900e078ba56fd821da9860739c68232ea417",
+    "sha256:27ffe7f82243f15bd00f786b37040508f7256ccd6d910b423bdf81680c280f76"
+   ]
+  },
+  {
+   "repo": "library/app",
+   "call": "getManifest",
+   "reference": {
+    "tag": "latest"
+   }
+  },
+  {
+   "repo": "library/app",
+   "call": "getManifest",
+   "reference": {
+    "digest": "sha256:8268cc1abe010285c660d638af6195792d9293e074abc2acf0998e570e8101ce"
+   }
+  },
+  {
+   "repo": "library/app",
+   "call": "listTags"
+  },
+  {
+   "repo": "library/app",
+   "call": "headBlob",
+   "digest": "sha256:27ffe7f82243f15bd00f786b37040508f7256ccd6d910b423bdf81680c280f76"
+  },
+  {
+   "repo": "library/app",
+   "call": "getBlob",
+   "digest": "sha256:7a822ccae77597a100cf9fc3c978900e078ba56fd821da9860739c68232ea417"
+  },
+  {
+   "repo": "library/app",
+   "call": "getManifest",
+   "reference": {
+    "tag": "v1"
+   }
+  }
+ ]
+}

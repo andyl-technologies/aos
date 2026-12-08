@@ -1,0 +1,36 @@
+{
+  "limit": 20,
+  "grace": 5,
+  "now": 3,
+  "staging": [],
+  "sealed": [
+    {
+      "id": "file-one",
+      "content": "file-one",
+      "verity": true,
+      "mode": "440"
+    }
+  ],
+  "entries": [
+    {
+      "key": "aaa",
+      "body": "aaa",
+      "place": "resident"
+    },
+    {
+      "key": "bbb",
+      "body": "bbb",
+      "place": "resident"
+    }
+  ],
+  "leases": [
+    {
+      "id": 7,
+      "keys": [
+        "aaa"
+      ],
+      "expiry": 10,
+      "released": false
+    }
+  ]
+}

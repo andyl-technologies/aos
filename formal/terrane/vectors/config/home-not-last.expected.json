@@ -1,0 +1,3 @@
+{"problems":
+ [{"problem": "lastNotHome", "about": ["s3://terrane-home/store"]},
+  {"problem": "homeNotLast", "about": ["file:///var/lib/terrane/store"]}]}

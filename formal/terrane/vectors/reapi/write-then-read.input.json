@@ -1,0 +1,63 @@
+{
+ "tree": {
+  "type": "dir",
+  "entries": []
+ },
+ "requests": [
+  {
+   "call": "findMissing",
+   "digests": [
+    {
+     "hash": "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824",
+     "size": 5
+    },
+    {
+     "hash": "486ea46224d1bb4fb680f34f7c9ad96a8f24ec88be73ea8e5a6c65260e9cb8a7",
+     "size": 5
+    }
+   ]
+  },
+  {
+   "call": "writeBlob",
+   "digest": {
+    "hash": "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824",
+    "size": 5
+   },
+   "bytes": "hello"
+  },
+  {
+   "call": "readBlob",
+   "digest": {
+    "hash": "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824",
+    "size": 5
+   }
+  },
+  {
+   "call": "readBlob",
+   "digest": {
+    "hash": "486ea46224d1bb4fb680f34f7c9ad96a8f24ec88be73ea8e5a6c65260e9cb8a7",
+    "size": 5
+   }
+  },
+  {
+   "call": "readBlob",
+   "digest": {
+    "hash": "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824",
+    "size": 4
+   }
+  },
+  {
+   "call": "findMissing",
+   "digests": [
+    {
+     "hash": "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824",
+     "size": 5
+    },
+    {
+     "hash": "486ea46224d1bb4fb680f34f7c9ad96a8f24ec88be73ea8e5a6c65260e9cb8a7",
+     "size": 5
+    }
+   ]
+  }
+ ]
+}

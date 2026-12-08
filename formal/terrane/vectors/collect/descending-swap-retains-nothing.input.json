@@ -1,0 +1,135 @@
+{
+ "graph": [
+  {
+   "id": "c1",
+   "refs": [
+    "t1"
+   ]
+  },
+  {
+   "id": "t1",
+   "refs": []
+  },
+  {
+   "id": "c2",
+   "refs": [
+    "t1",
+    "c1"
+   ]
+  },
+  {
+   "id": "c9",
+   "refs": [
+    "t9"
+   ]
+  },
+  {
+   "id": "t9",
+   "refs": []
+  }
+ ],
+ "timing": {
+  "window": 10,
+  "grace": 100,
+  "delay": 20,
+  "skew": 2,
+  "listLag": 5
+ },
+ "state": {
+  "now": 200,
+  "lease": 0,
+  "packs": [
+   {
+    "id": "p-live",
+    "members": [
+     "c1",
+     "t1"
+    ],
+    "born": 0,
+    "tombstone": null
+   },
+   {
+    "id": "p-two",
+    "members": [
+     "c2"
+    ],
+    "born": 0,
+    "tombstone": null
+   },
+   {
+    "id": "p-nine",
+    "members": [
+     "c9",
+     "t9"
+    ],
+    "born": 0,
+    "tombstone": null
+   }
+  ],
+  "refs": [
+   {
+    "name": "heads/main",
+    "created": 0,
+    "head": "c1"
+   }
+  ]
+ },
+ "steps": [
+  {
+   "op": "read",
+   "writer": "f",
+   "ref": "heads/main"
+  },
+  {
+   "op": "has",
+   "writer": "w",
+   "object": "c2"
+  },
+  {
+   "op": "has",
+   "writer": "w",
+   "object": "c9"
+  },
+  {
+   "op": "has",
+   "writer": "w",
+   "object": "t9"
+  },
+  {
+   "op": "commit",
+   "writer": "w",
+   "ref": "heads/main",
+   "expect": "c1",
+   "commit": "c9",
+   "descends": true
+  },
+  {
+   "op": "commit",
+   "writer": "w",
+   "ref": "heads/main",
+   "expect": "c1",
+   "commit": "c2",
+   "descends": true
+  },
+  {
+   "op": "tick",
+   "elapsed": 10
+  },
+  {
+   "op": "commit",
+   "writer": "f",
+   "ref": "heads/fork",
+   "expect": null,
+   "commit": "c1"
+  },
+  {
+   "op": "mark",
+   "epoch": 0
+  },
+  {
+   "op": "tombstone",
+   "epoch": 0,
+   "pack": "p-live"
+  }
+ ]
+}

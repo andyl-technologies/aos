@@ -1,0 +1,48 @@
+{
+ "limit": 3,
+ "naturalLevels": 0,
+ "items": [
+  {
+   "name": "a",
+   "boundary": [
+    true
+   ]
+  },
+  {
+   "name": "b",
+   "boundary": [
+    true
+   ]
+  },
+  {
+   "name": "c",
+   "boundary": [
+    true
+   ]
+  },
+  {
+   "name": "d",
+   "boundary": [
+    true
+   ]
+  },
+  {
+   "name": "e",
+   "boundary": [
+    true
+   ]
+  },
+  {
+   "name": "f",
+   "boundary": [
+    true
+   ]
+  },
+  {
+   "name": "g",
+   "boundary": [
+    true
+   ]
+  }
+ ]
+}

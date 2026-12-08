@@ -1,0 +1,44 @@
+{
+ "tree": {
+  "type": "dir",
+  "entries": []
+ },
+ "requests": [
+  {
+   "call": "save",
+   "version": "v1",
+   "key": "k",
+   "chunks": [
+    "x"
+   ],
+   "size": 1,
+   "time": 1
+  },
+  {
+   "call": "save",
+   "version": "5edb7ed08ddca8303f3aab3e89a46615b88655a239cd53961ba03567ea240d80",
+   "key": "refs/heads/main",
+   "chunks": [
+    "x"
+   ],
+   "size": 1,
+   "time": 1
+  },
+  {
+   "call": "save",
+   "version": "5edb7ed08ddca8303f3aab3e89a46615b88655a239cd53961ba03567ea240d80",
+   "key": "k",
+   "chunks": [
+    "x",
+    "y"
+   ],
+   "size": 3,
+   "time": 1
+  },
+  {
+   "call": "evict",
+   "version": "5edb7ed08ddca8303f3aab3e89a46615b88655a239cd53961ba03567ea240d80",
+   "key": "k"
+  }
+ ]
+}

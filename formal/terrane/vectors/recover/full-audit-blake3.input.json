@@ -1,0 +1,48 @@
+{
+  "limit": 40,
+  "grace": 5,
+  "now": 3,
+  "ids": "blake3",
+  "verify": "full",
+  "staging": [
+    1
+  ],
+  "pending": [
+    "e8d65b40ccb9964f51f3de7ef0a8bda8e834724bb927b69b641b034e4f876a66"
+  ],
+  "sealed": [
+    {
+      "id": "6c9f4379c4e3ca22ee1d6832cd2a39a6c05618c2165d8dfee024d73d59938e91",
+      "content": "good",
+      "verity": true,
+      "mode": "440"
+    },
+    {
+      "id": "e8d65b40ccb9964f51f3de7ef0a8bda8e834724bb927b69b641b034e4f876a66",
+      "content": "caught-by-full-audit",
+      "verity": true,
+      "mode": "440"
+    },
+    {
+      "id": "not-64-hex",
+      "content": "badname",
+      "verity": true,
+      "mode": "440"
+    },
+    {
+      "id": "0000000000000000000000000000000000000000000000000000000000000001",
+      "content": "oldmode",
+      "verity": true,
+      "mode": "400"
+    },
+    {
+      "id": "0000000000000000000000000000000000000000000000000000000000000002",
+      "content": "writing",
+      "verity": true,
+      "mode": "440",
+      "writers": 1
+    }
+  ],
+  "entries": [],
+  "leases": []
+}

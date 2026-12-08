@@ -1,0 +1,14 @@
+[package]
+name = "terrane-index"
+version = "0.1.0"
+edition = "2024"
+license.workspace = true
+publish = false
+description = "Binary structural index compiler, single-pass validator, and zero-copy metadata reader for Terrane mounts"
+
+[dependencies]
+terrane-core.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true

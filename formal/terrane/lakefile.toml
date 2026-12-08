@@ -1,0 +1,29 @@
+# Formal model of Terrane. The project has no dependencies, so `lake build`
+# never reaches the network. Every warning is an error: a proof left as
+# `sorry` fails the build before the axiom audit runs.
+name = "terrane"
+version = "0.1.0"
+defaultTargets = ["Terrane", "TerraneAudit", "terrane-model"]
+
+[leanOptions]
+autoImplicit = false
+warningAsError = true
+
+[[lean_lib]]
+name = "Terrane"
+
+# Importing the audit runs it: elaboration fails when any model declaration
+# depends on an axiom outside Lean's standard three.
+[[lean_lib]]
+name = "TerraneAudit"
+
+# JSON translation for the reference executable. Not part of the model: it
+# proves nothing and is not covered by the axiom audit.
+[[lean_lib]]
+name = "Reference"
+
+# Executable reference model. Implementations replay the vectors in
+# `vectors/` against it.
+[[lean_exe]]
+name = "terrane-model"
+root = "Main"

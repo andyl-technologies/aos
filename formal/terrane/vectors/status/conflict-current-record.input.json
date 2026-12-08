@@ -1,0 +1,10 @@
+{
+  "outcome": "conflict",
+  "current": {
+    "target": "blake3:c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1",
+    "seq": 3,
+    "epoch": 0,
+    "retired": []
+  },
+  "refWrite": true
+}

@@ -1,0 +1,21 @@
+{"tree":
+ {"type": "dir",
+  "entries":
+  [{"node":
+    {"type": "dir",
+     "entries":
+     [{"node":
+       {"type": "dir",
+        "entries":
+        [{"node": {"type": "file", "contents": "{\"architecture\":\"amd64\"}"},
+          "name":
+          "7a822ccae77597a100cf9fc3c978900e078ba56fd821da9860739c68232ea417"}]},
+       "name": "sha256"}]},
+    "name": "blobs"}]},
+ "responses":
+ [{"verb": "commit",
+   "created":
+   "sha256:7a822ccae77597a100cf9fc3c978900e078ba56fd821da9860739c68232ea417"},
+  {"verb": "commit", "refused": "manifestBlobUnknown"},
+  {"verb": "read", "refused": "manifestUnknown"},
+  {"verb": "read", "tags": []}]}

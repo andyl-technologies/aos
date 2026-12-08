@@ -1,0 +1,36 @@
+{"tree":
+ {"type": "dir",
+  "entries":
+  [{"node":
+    {"type": "dir",
+     "entries":
+     [{"node":
+       {"type": "dir",
+        "entries":
+        [{"node": {"type": "file", "contents": "{\"architecture\":\"amd64\"}"},
+          "name":
+          "7a822ccae77597a100cf9fc3c978900e078ba56fd821da9860739c68232ea417"}]},
+       "name": "sha256"}]},
+    "name": "blobs"},
+   {"node":
+    {"type": "dir",
+     "entries":
+     [{"node":
+       {"type": "dir",
+        "entries":
+        [{"node": {"type": "dir", "entries": []}, "name": "manifest-refs"},
+         {"node": {"type": "dir", "entries": []}, "name": "manifests"},
+         {"node": {"type": "dir", "entries": []}, "name": "media-types"},
+         {"node": {"type": "dir", "entries": []}, "name": "refs"},
+         {"node": {"type": "dir", "entries": []}, "name": "subjects"},
+         {"node": {"type": "dir", "entries": []}, "name": "tags"}]},
+       "name": "library:app"}]},
+    "name": "repos"}]},
+ "responses":
+ [{"verb": "commit", "refused": "denied"},
+  {"verb": "commit", "deleted": true},
+  {"verb": "read", "refused": "manifestUnknown"},
+  {"verb": "read", "tags": []},
+  {"verb": "commit", "deleted": true},
+  {"verb": "commit", "refused": "blobUnknown"},
+  {"verb": "commit", "refused": "manifestUnknown"}]}

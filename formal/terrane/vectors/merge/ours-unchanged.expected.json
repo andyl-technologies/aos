@@ -1,0 +1,52 @@
+{"tree":
+ {"type": "dir",
+  "entries":
+  [{"node":
+    {"type": "file",
+     "size": 100,
+     "executable": false,
+     "content":
+     {"inline":
+      "blake3:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}},
+    "name": "LICENSE"},
+   {"node":
+    {"type": "dir",
+     "entries":
+     [{"node":
+       {"type": "file",
+        "size": 5,
+        "executable": true,
+        "content":
+        {"inline":
+         "blake3:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}},
+       "name": "run"}]},
+    "name": "bin"},
+   {"node": {"type": "symlink", "target": "src/main.rs"}, "name": "link"},
+   {"node":
+    {"type": "dir",
+     "entries":
+     [{"node":
+       {"type": "file",
+        "size": 10,
+        "executable": false,
+        "content":
+        {"inline":
+         "blake3:1111111111111111111111111111111111111111111111111111111111111111"}},
+       "name": "lib.rs"},
+      {"node":
+       {"type": "file",
+        "size": 22,
+        "executable": false,
+        "content":
+        {"inline":
+         "blake3:8888888888888888888888888888888888888888888888888888888888888888"}},
+       "name": "main.rs"},
+      {"node":
+       {"type": "file",
+        "size": 2,
+        "executable": false,
+        "content":
+        {"inline":
+         "blake3:6666666666666666666666666666666666666666666666666666666666666666"}},
+       "name": "new.rs"}]},
+    "name": "src"}]}}

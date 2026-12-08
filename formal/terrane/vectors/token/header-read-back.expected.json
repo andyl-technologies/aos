@@ -1,0 +1,9 @@
+{"token":
+ {"subject": "team-build",
+  "signature":
+  "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+  "holder": "1111111111111111111111111111111111111111111111111111111111111111",
+  "grants":
+  [{"verbs": ["commit", "fork"], "pattern": "heads/**", "domain": "public"}],
+  "expiry": 1900000000,
+  "blocks": []}}

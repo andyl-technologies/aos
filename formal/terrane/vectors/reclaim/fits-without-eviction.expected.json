@@ -1,0 +1,13 @@
+{"quarantined": [],
+ "probation":
+ [{"size": 4, "key": "aaaa", "accessed": false},
+  {"size": 4, "key": "bbbb", "accessed": false}],
+ "outcome": "reserved",
+ "now": 0,
+ "main": [{"size": 2, "key": "cc", "accessed": false}],
+ "ledger": {"resident": 10, "reserved": 5, "pending": 0},
+ "leases": [],
+ "entries":
+ [{"size": 2, "place": "resident", "key": "cc"},
+  {"size": 4, "place": "resident", "key": "bbbb"},
+  {"size": 4, "place": "resident", "key": "aaaa"}]}

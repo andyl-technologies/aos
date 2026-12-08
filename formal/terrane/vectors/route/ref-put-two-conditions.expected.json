@@ -1,0 +1,4 @@
+{"route": {"route": "refPut", "name": "tags/v1", "domain": "public"},
+ "required": {"verb": "tag", "ref": "tags/v1", "domain": "public"},
+ "rendered": {"url": "/v1/public/refs/tags/v1", "method": "PUT"},
+ "condition": null}

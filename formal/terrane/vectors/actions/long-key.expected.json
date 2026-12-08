@@ -1,0 +1,44 @@
+{"tree":
+ {"type": "dir",
+  "entries":
+  [{"node":
+    {"type": "dir",
+     "entries":
+     [{"node": {"type": "file", "contents": "short"},
+       "name":
+       "deps%2fsegment00%2fsegment01%2fsegment02%2fsegment03%2fsegment04%2fsegment05%2fsegment06%2fsegment07%2fsegment08%2fsegment09%2fsegment10%2fsegment11%2fsegment12%2fsegment13%2fsegme."},
+      {"node":
+       {"type": "dir",
+        "entries":
+        [{"node": {"type": "dir", "entries": []},
+          "name":
+          "egment16%2fsegment17%2fsegment18%2fsegment19%2fsegment20%2fsegment21%2fsegment22%2fsegment23%2fsegment24%2fsegment25%2fsegment26%2fsegment27%2fsegment28%2fsegment29%2fsegment30%2fsegment31%2fsegment32"}]},
+       "name":
+       "deps%2fsegment00%2fsegment01%2fsegment02%2fsegment03%2fsegment04%2fsegment05%2fsegment06%2fsegment07%2fsegment08%2fsegment09%2fsegment10%2fsegment11%2fsegment12%2fsegment13%2fsegment14%2fsegment15%2fs"}]},
+    "name":
+    "1078e28d21ca8aa07926f3376648a7225fd027fd8c5ac5b2567f1d48005b4505"}]},
+ "responses":
+ [{"path":
+   ["1078e28d21ca8aa07926f3376648a7225fd027fd8c5ac5b2567f1d48005b4505",
+    "deps%2fsegment00%2fsegment01%2fsegment02%2fsegment03%2fsegment04%2fsegment05%2fsegment06%2fsegment07%2fsegment08%2fsegment09%2fsegment10%2fsegment11%2fsegment12%2fsegment13%2fsegment14%2fsegment15%2fs",
+    "egment16%2fsegment17%2fsegment18%2fsegment19%2fsegment20%2fsegment21%2fsegment22%2fsegment23%2fsegment24%2fsegment25%2fsegment26%2fsegment27%2fsegment28%2fsegment29%2fsegment30%2fsegment31%2fsegment32",
+    "%2fsegment33%2fsegment34%2fsegment35%2fsegment36%2fsegment37%2fsegment38%2fsegment39."],
+   "decoded":
+   "deps/segment00/segment01/segment02/segment03/segment04/segment05/segment06/segment07/segment08/segment09/segment10/segment11/segment12/segment13/segment14/segment15/segment16/segment17/segment18/segment19/segment20/segment21/segment22/segment23/segment24/segment25/segment26/segment27/segment28/segment29/segment30/segment31/segment32/segment33/segment34/segment35/segment36/segment37/segment38/segment39"},
+  {"saved": true},
+  {"saved": true},
+  {"hit":
+   {"key":
+    "deps/segment00/segment01/segment02/segment03/segment04/segment05/segment06/segment07/segment08/segment09/segment10/segment11/segment12/segment13/segment14/segment15/segment16/segment17/segment18/segment19/segment20/segment21/segment22/segment23/segment24/segment25/segment26/segment27/segment28/segment29/segment30/segment31/segment32/segment33/segment34/segment35/segment36/segment37/segment38/segment39",
+    "archive": "long"}},
+  {"hit":
+   {"key":
+    "deps/segment00/segment01/segment02/segment03/segment04/segment05/segment06/segment07/segment08/segment09/segment10/segment11/segment12/segment13/segme",
+    "archive": "short"}},
+  {"evicted": true},
+  {"hit":
+   {"key":
+    "deps/segment00/segment01/segment02/segment03/segment04/segment05/segment06/segment07/segment08/segment09/segment10/segment11/segment12/segment13/segme",
+    "archive": "short"}},
+  {"refused": "invalidKey"},
+  {"refused": "invalidKey"}]}

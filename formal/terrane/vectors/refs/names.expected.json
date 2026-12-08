@@ -1,0 +1,36 @@
+{"refs":
+ [{"record":
+   {"target":
+    "blake3:0101010101010101010101010101010101010101010101010101010101010101",
+    "seq": 1,
+    "retired": [],
+    "epoch": 0},
+   "name": "jobs/reindex/0"},
+  {"record":
+   {"target":
+    "blake3:0101010101010101010101010101010101010101010101010101010101010101",
+    "seq": 1,
+    "retired": [],
+    "epoch": 0},
+   "name": "heads/pr/12"},
+  {"record":
+   {"target":
+    "blake3:0101010101010101010101010101010101010101010101010101010101010101",
+    "seq": 1,
+    "retired": [],
+    "epoch": 0},
+   "name": "tags/v1.0"}],
+ "outcomes":
+ ["badName",
+  "badName",
+  "badName",
+  "badName",
+  "badName",
+  "badName",
+  "badName",
+  "badName",
+  "badName",
+  "badName",
+  "written",
+  "written",
+  "written"]}

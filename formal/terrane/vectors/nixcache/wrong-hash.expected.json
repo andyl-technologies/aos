@@ -1,0 +1,15 @@
+{"tree": {"dir": {}},
+ "staged":
+ {"nars": ["15fzlwr9xdwy5mvsymxj6n2ijh9h0l5hsrw7y7951bhdh3aib1l5"],
+  "narinfos": []},
+ "responses":
+ [{"verb": "commit",
+   "status": 400,
+   "result": "refused",
+   "error": "hashMismatch"},
+  {"verb": "commit", "status": 200, "result": "done"},
+  {"verb": "commit",
+   "status": 400,
+   "result": "refused",
+   "error": "sizeMismatch"},
+  {"verb": "commit", "status": 400, "result": "refused", "error": "wrongName"}]}

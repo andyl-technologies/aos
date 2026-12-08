@@ -1,0 +1,9 @@
+{
+  "pattern": "heads/**",
+  "names": [
+    "heads",
+    "heads/a",
+    "heads/a/b",
+    "tags/a"
+  ]
+}

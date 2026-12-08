@@ -1,0 +1,81 @@
+{"tree":
+ {"type": "dir",
+  "entries":
+  [{"node":
+    {"type": "dir",
+     "entries":
+     [{"node":
+       {"type": "file",
+        "contents":
+        "c 900 ac/sha256/500919b59d84baef88dbb44d9dfcdb366e95e089230be6b649accf77b29cdbc9\nu 0 ac/sha256/500919b59d84baef88dbb44d9dfcdb366e95e089230be6b649accf77b29cdbc9\nc 100 cas/sha256/486ea46224d1bb4fb680f34f7c9ad96a8f24ec88be73ea8e5a6c65260e9cb8a7\nu 990 cas/sha256/486ea46224d1bb4fb680f34f7c9ad96a8f24ec88be73ea8e5a6c65260e9cb8a7\nc 950 cas/sha256/b1e99324505bd32da0e1f85dcf5e19a09db0481e8a15f62c41eb320304a8e927\nu 0 cas/sha256/b1e99324505bd32da0e1f85dcf5e19a09db0481e8a15f62c41eb320304a8e927\n"},
+       "name": "used"}]},
+    "name": ".terrane"},
+   {"node":
+    {"type": "dir",
+     "entries":
+     [{"node":
+       {"type": "dir",
+        "entries":
+        [{"node": {"type": "file", "contents": "result-2"},
+          "name":
+          "500919b59d84baef88dbb44d9dfcdb366e95e089230be6b649accf77b29cdbc9"}]},
+       "name": "sha256"}]},
+    "name": "ac"},
+   {"node":
+    {"type": "dir",
+     "entries":
+     [{"node":
+       {"type": "dir",
+        "entries":
+        [{"node": {"type": "file", "contents": "world"},
+          "name":
+          "486ea46224d1bb4fb680f34f7c9ad96a8f24ec88be73ea8e5a6c65260e9cb8a7"},
+         {"node": {"type": "file", "contents": "third"},
+          "name":
+          "b1e99324505bd32da0e1f85dcf5e19a09db0481e8a15f62c41eb320304a8e927"}]},
+       "name": "sha256"}]},
+    "name": "cas"}]},
+ "side":
+ [{"time": 900,
+   "path":
+   ["ac",
+    "sha256",
+    "500919b59d84baef88dbb44d9dfcdb366e95e089230be6b649accf77b29cdbc9"],
+   "kind": "carried"},
+  {"time": 0,
+   "path":
+   ["ac",
+    "sha256",
+    "500919b59d84baef88dbb44d9dfcdb366e95e089230be6b649accf77b29cdbc9"],
+   "kind": "used"},
+  {"time": 100,
+   "path":
+   ["cas",
+    "sha256",
+    "486ea46224d1bb4fb680f34f7c9ad96a8f24ec88be73ea8e5a6c65260e9cb8a7"],
+   "kind": "carried"},
+  {"time": 990,
+   "path":
+   ["cas",
+    "sha256",
+    "486ea46224d1bb4fb680f34f7c9ad96a8f24ec88be73ea8e5a6c65260e9cb8a7"],
+   "kind": "used"},
+  {"time": 950,
+   "path":
+   ["cas",
+    "sha256",
+    "b1e99324505bd32da0e1f85dcf5e19a09db0481e8a15f62c41eb320304a8e927"],
+   "kind": "carried"},
+  {"time": 0,
+   "path":
+   ["cas",
+    "sha256",
+    "b1e99324505bd32da0e1f85dcf5e19a09db0481e8a15f62c41eb320304a8e927"],
+   "kind": "used"}],
+ "removed":
+ [["cas",
+   "sha256",
+   "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"],
+  ["ac",
+   "sha256",
+   "bf0a9567032309b7baa0f4bd90dc12357f538dfe9ef120e5abd45d4c9b9039d6"]]}

@@ -1,0 +1,9 @@
+{
+  "pattern": "*/main",
+  "names": [
+    "heads/main",
+    "tags/main",
+    "jobs/x/main",
+    "main"
+  ]
+}

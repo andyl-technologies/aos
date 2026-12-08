@@ -1,0 +1,38 @@
+[package]
+name = "terrane-store"
+version = "0.1.0"
+edition = "2024"
+license.workspace = true
+publish = false
+description = "Object store primitives, conditional-write startup probe, and local FS, S3, and HTTP gateway backends for Terrane"
+
+[dependencies]
+async-trait.workspace = true
+aws-config.workspace = true
+aws-credential-types.workspace = true
+aws-sdk-s3.workspace = true
+aws-types.workspace = true
+blake3.workspace = true
+bytes.workspace = true
+ed25519-dalek.workspace = true
+hex.workspace = true
+http.workspace = true
+reqwest.workspace = true
+rustix = { workspace = true, features = ["fs", "rand", "time"] }
+serde.workspace = true
+serde_json.workspace = true
+terrane-authz.workspace = true
+terrane-core.workspace = true
+terrane-format.workspace = true
+terrane-pack = { path = "../terrane-pack" }
+terrane-wire.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+url.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

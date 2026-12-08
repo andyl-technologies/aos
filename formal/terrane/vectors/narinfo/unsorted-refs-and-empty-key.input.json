@@ -1,0 +1,3 @@
+{
+ "text": "StorePath: /nix/store/0c5b8vw40dy178xlpddw65q9gf1h2186-hello-1.0\nURL: nar/1xcckllhbxiyizf5llafnlp45azl9x0xx3innhf3bvhb8cgyx968.nar\nCompression: none\nFileHash: sha256:1xcckllhbxiyizf5llafnlp45azl9x0xx3innhf3bvhb8cgyx968\nFileSize: 696\nNarHash: sha256:1xcckllhbxiyizf5llafnlp45azl9x0xx3innhf3bvhb8cgyx968\nNarSize: 696\nReferences: 1b9p07z77phvv2hf6gm9f28syp39f1ag-libfoo-2.3 0c5b8vw40dy178xlpddw65q9gf1h2186-hello-1.0\nDeriver:\nSig: cache.example.org-1:c2ln\n"
+}

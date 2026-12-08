@@ -1,0 +1,9 @@
+{
+ "args": [
+  "fork",
+  "heads/pr/7",
+  "--from",
+  "heads/main",
+  "--writable"
+ ]
+}

@@ -1,0 +1,165 @@
+{"tree":
+ {"type": "dir",
+  "entries":
+  [{"node":
+    {"type": "dir",
+     "entries":
+     [{"node":
+       {"type": "file",
+        "contents":
+        "c 0 blobs/sha256/27ffe7f82243f15bd00f786b37040508f7256ccd6d910b423bdf81680c280f76\nu 0 blobs/sha256/27ffe7f82243f15bd00f786b37040508f7256ccd6d910b423bdf81680c280f76\nc 0 blobs/sha256/7a822ccae77597a100cf9fc3c978900e078ba56fd821da9860739c68232ea417\nu 0 blobs/sha256/7a822ccae77597a100cf9fc3c978900e078ba56fd821da9860739c68232ea417\nc 0 blobs/sha256/8f4e8260d9311aa80cb7e57d5c038ef71386c3fdb680b19bf1291fa79dee7986\nu 0 blobs/sha256/8f4e8260d9311aa80cb7e57d5c038ef71386c3fdb680b19bf1291fa79dee7986\nc 950 repos/library:app/manifests/sha256:8268cc1abe010285c660d638af6195792d9293e074abc2acf0998e570e8101ce\nu 0 repos/library:app/manifests/sha256:8268cc1abe010285c660d638af6195792d9293e074abc2acf0998e570e8101ce\nc 950 repos/other:app/manifests/sha256:15310a29997927704e2cd768d0c254815487c8ad1e2b94ea56564a4ccf507433\nu 0 repos/other:app/manifests/sha256:15310a29997927704e2cd768d0c254815487c8ad1e2b94ea56564a4ccf507433\n"},
+       "name": "used"}]},
+    "name": ".terrane"},
+   {"node":
+    {"type": "dir",
+     "entries":
+     [{"node":
+       {"type": "dir",
+        "entries":
+        [{"node": {"type": "file", "contents": "layer one bytes"},
+          "name":
+          "27ffe7f82243f15bd00f786b37040508f7256ccd6d910b423bdf81680c280f76"},
+         {"node": {"type": "file", "contents": "{\"architecture\":\"amd64\"}"},
+          "name":
+          "7a822ccae77597a100cf9fc3c978900e078ba56fd821da9860739c68232ea417"},
+         {"node": {"type": "file", "contents": "layer two bytes"},
+          "name":
+          "8f4e8260d9311aa80cb7e57d5c038ef71386c3fdb680b19bf1291fa79dee7986"}]},
+       "name": "sha256"}]},
+    "name": "blobs"},
+   {"node":
+    {"type": "dir",
+     "entries":
+     [{"node":
+       {"type": "dir",
+        "entries":
+        [{"node":
+          {"type": "dir",
+           "entries":
+           [{"node":
+             {"type": "file",
+              "contents":
+              "{\"schemaVersion\":2,\"config\":\"a\",\"layers\":[\"one\"]}"},
+             "name":
+             "sha256:8268cc1abe010285c660d638af6195792d9293e074abc2acf0998e570e8101ce"}]},
+          "name": "manifests"},
+         {"node":
+          {"type": "dir",
+           "entries":
+           [{"node":
+             {"type": "file",
+              "contents":
+              "7a822ccae77597a100cf9fc3c978900e078ba56fd821da9860739c68232ea417\n27ffe7f82243f15bd00f786b37040508f7256ccd6d910b423bdf81680c280f76\n"},
+             "name":
+             "sha256:8268cc1abe010285c660d638af6195792d9293e074abc2acf0998e570e8101ce"}]},
+          "name": "refs"},
+         {"node":
+          {"type": "dir",
+           "entries":
+           [{"node":
+             {"type": "symlink",
+              "target":
+              "../manifests/sha256:8268cc1abe010285c660d638af6195792d9293e074abc2acf0998e570e8101ce"},
+             "name": "latest"}]},
+          "name": "tags"}]},
+       "name": "library:app"},
+      {"node":
+       {"type": "dir",
+        "entries":
+        [{"node":
+          {"type": "dir",
+           "entries":
+           [{"node":
+             {"type": "file",
+              "contents":
+              "{\"schemaVersion\":2,\"config\":\"a\",\"layers\":[\"one\",\"two\"]}"},
+             "name":
+             "sha256:15310a29997927704e2cd768d0c254815487c8ad1e2b94ea56564a4ccf507433"}]},
+          "name": "manifests"},
+         {"node":
+          {"type": "dir",
+           "entries":
+           [{"node":
+             {"type": "file",
+              "contents":
+              "7a822ccae77597a100cf9fc3c978900e078ba56fd821da9860739c68232ea417\n27ffe7f82243f15bd00f786b37040508f7256ccd6d910b423bdf81680c280f76\n8f4e8260d9311aa80cb7e57d5c038ef71386c3fdb680b19bf1291fa79dee7986\n"},
+             "name":
+             "sha256:15310a29997927704e2cd768d0c254815487c8ad1e2b94ea56564a4ccf507433"}]},
+          "name": "refs"},
+         {"node":
+          {"type": "dir",
+           "entries":
+           [{"node":
+             {"type": "symlink",
+              "target":
+              "../manifests/sha256:15310a29997927704e2cd768d0c254815487c8ad1e2b94ea56564a4ccf507433"},
+             "name": "v2"}]},
+          "name": "tags"}]},
+       "name": "other:app"}]},
+    "name": "repos"}]},
+ "side":
+ [{"time": 0,
+   "path":
+   ["blobs",
+    "sha256",
+    "27ffe7f82243f15bd00f786b37040508f7256ccd6d910b423bdf81680c280f76"],
+   "kind": "carried"},
+  {"time": 0,
+   "path":
+   ["blobs",
+    "sha256",
+    "27ffe7f82243f15bd00f786b37040508f7256ccd6d910b423bdf81680c280f76"],
+   "kind": "used"},
+  {"time": 0,
+   "path":
+   ["blobs",
+    "sha256",
+    "7a822ccae77597a100cf9fc3c978900e078ba56fd821da9860739c68232ea417"],
+   "kind": "carried"},
+  {"time": 0,
+   "path":
+   ["blobs",
+    "sha256",
+    "7a822ccae77597a100cf9fc3c978900e078ba56fd821da9860739c68232ea417"],
+   "kind": "used"},
+  {"time": 0,
+   "path":
+   ["blobs",
+    "sha256",
+    "8f4e8260d9311aa80cb7e57d5c038ef71386c3fdb680b19bf1291fa79dee7986"],
+   "kind": "carried"},
+  {"time": 0,
+   "path":
+   ["blobs",
+    "sha256",
+    "8f4e8260d9311aa80cb7e57d5c038ef71386c3fdb680b19bf1291fa79dee7986"],
+   "kind": "used"},
+  {"time": 950,
+   "path":
+   ["repos",
+    "library:app",
+    "manifests",
+    "sha256:8268cc1abe010285c660d638af6195792d9293e074abc2acf0998e570e8101ce"],
+   "kind": "carried"},
+  {"time": 0,
+   "path":
+   ["repos",
+    "library:app",
+    "manifests",
+    "sha256:8268cc1abe010285c660d638af6195792d9293e074abc2acf0998e570e8101ce"],
+   "kind": "used"},
+  {"time": 950,
+   "path":
+   ["repos",
+    "other:app",
+    "manifests",
+    "sha256:15310a29997927704e2cd768d0c254815487c8ad1e2b94ea56564a4ccf507433"],
+   "kind": "carried"},
+  {"time": 0,
+   "path":
+   ["repos",
+    "other:app",
+    "manifests",
+    "sha256:15310a29997927704e2cd768d0c254815487c8ad1e2b94ea56564a4ccf507433"],
+   "kind": "used"}],
+ "removed": []}

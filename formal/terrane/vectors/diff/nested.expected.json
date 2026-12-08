@@ -1,0 +1,36 @@
+{"changes":
+ [{"path": ["README"],
+   "op": "added",
+   "node":
+   {"type": "file",
+    "size": 3,
+    "executable": false,
+    "content":
+    {"inline":
+     "blake3:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"}}},
+  {"path": ["docs"], "op": "removed"},
+  {"path": ["link"],
+   "op": "changed",
+   "node": {"type": "symlink", "target": "src/lib.rs"}},
+  {"path": ["src", "main.rs"],
+   "op": "changed",
+   "node":
+   {"type": "file",
+    "size": 21,
+    "executable": false,
+    "content":
+    {"inline":
+     "blake3:9999999999999999999999999999999999999999999999999999999999999999"}}},
+  {"path": ["src", "util"],
+   "op": "added",
+   "node":
+   {"type": "dir",
+    "entries":
+    [{"node":
+      {"type": "file",
+       "size": 1,
+       "executable": false,
+       "content":
+       {"inline":
+        "blake3:3333333333333333333333333333333333333333333333333333333333333333"}},
+      "name": "x.rs"}]}}]}

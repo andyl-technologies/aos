@@ -1,0 +1,15 @@
+{"changes":
+ [{"path": ["a"],
+   "op": "changed",
+   "node":
+   {"type": "dir",
+    "entries":
+    [{"node":
+      {"type": "file",
+       "size": 1,
+       "executable": false,
+       "content":
+       {"inline":
+        "blake3:1111111111111111111111111111111111111111111111111111111111111111"}},
+      "name": "inner"}]}},
+  {"path": ["b"], "op": "changed", "node": {"type": "symlink", "target": "a"}}]}

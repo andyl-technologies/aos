@@ -1,0 +1,36 @@
+{
+ "tree": {
+  "dir": {}
+ },
+ "requests": [
+  {
+   "method": "GET",
+   "path": "/nix-cache-info"
+  },
+  {
+   "method": "HEAD",
+   "path": "/nix-cache-info"
+  },
+  {
+   "method": "GET",
+   "path": "/1b9p07z77phvv2hf6gm9f28syp39f1ag.narinfo"
+  },
+  {
+   "method": "HEAD",
+   "path": "/nar/15fzlwr9xdwy5mvsymxj6n2ijh9h0l5hsrw7y7951bhdh3aib1l5.nar"
+  },
+  {
+   "method": "GET",
+   "path": "/log/1b9p07z77phvv2hf6gm9f28syp39f1ag-libfoo-2.3"
+  },
+  {
+   "method": "PUT",
+   "path": "/nix-cache-info",
+   "body": "x"
+  },
+  {
+   "method": "DELETE",
+   "path": "/1b9p07z77phvv2hf6gm9f28syp39f1ag.narinfo"
+  }
+ ]
+}

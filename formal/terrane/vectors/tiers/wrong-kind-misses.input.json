@@ -1,0 +1,25 @@
+{
+ "caches": [
+  {
+   "writable": true,
+   "blobs": [
+    {
+     "id": "0068690a",
+     "bytes": "68690a"
+    }
+   ]
+  }
+ ],
+ "home": [
+  {
+   "id": "0068690a",
+   "bytes": "68690a"
+  }
+ ],
+ "op": {
+  "read": {
+   "kind": "manifest",
+   "id": "0068690a"
+  }
+ }
+}

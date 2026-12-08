@@ -1,0 +1,51 @@
+{
+ "found": {
+  "type": "dir",
+  "entries": [
+   {
+    "name": "readme",
+    "node": {
+     "type": "file",
+     "mode": "0644",
+     "size": 20,
+     "content": {
+      "inline": "blake3:2222222222222222222222222222222222222222222222222222222222222222"
+     }
+    }
+   },
+   {
+    "name": "latest",
+    "node": {
+     "type": "symlink",
+     "target": "../../etc/passwd"
+    }
+   },
+   {
+    "name": "empty",
+    "node": {
+     "type": "dir",
+     "entries": []
+    }
+   },
+   {
+    "name": "bin",
+    "node": {
+     "type": "dir",
+     "entries": [
+      {
+       "name": "run",
+       "node": {
+        "type": "file",
+        "mode": "0750",
+        "size": 10,
+        "content": {
+         "inline": "blake3:1111111111111111111111111111111111111111111111111111111111111111"
+        }
+       }
+      }
+     ]
+    }
+   }
+  ]
+ }
+}

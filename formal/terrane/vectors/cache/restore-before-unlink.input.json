@@ -1,0 +1,50 @@
+{
+  "limit": 20,
+  "grace": 0,
+  "ops": [
+    {
+      "do": "reserve",
+      "id": 1,
+      "amount": 3
+    },
+    {
+      "do": "admit",
+      "id": 1,
+      "key": "aaa",
+      "body": "aaa"
+    },
+    {
+      "do": "retire",
+      "key": "aaa"
+    },
+    {
+      "do": "lease",
+      "id": 7,
+      "keys": [
+        "aaa"
+      ],
+      "expiry": 10
+    },
+    {
+      "do": "restore",
+      "key": "aaa"
+    },
+    {
+      "do": "lease",
+      "id": 7,
+      "keys": [
+        "aaa"
+      ],
+      "expiry": 10
+    },
+    {
+      "do": "unlink",
+      "key": "aaa"
+    },
+    {
+      "do": "read",
+      "lease": 7,
+      "key": "aaa"
+    }
+  ]
+}

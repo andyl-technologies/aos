@@ -1,0 +1,9 @@
+{"refs":
+ [{"record":
+   {"target":
+    "blake3:0202020202020202020202020202020202020202020202020202020202020202",
+    "seq": 2,
+    "retired": [],
+    "epoch": 0},
+   "name": "heads/main"}],
+ "outcomes": ["written", "conflict"]}

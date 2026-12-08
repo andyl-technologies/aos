@@ -1,0 +1,4 @@
+{
+  "method": "POST",
+  "url": "/v1/private/secret/has"
+}

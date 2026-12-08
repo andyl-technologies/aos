@@ -1,0 +1,34 @@
+{"tree":
+ {"type": "dir",
+  "entries":
+  [{"node":
+    {"type": "dir",
+     "entries":
+     [{"node":
+       {"type": "file",
+        "contents":
+        "c 850 1078e28d21ca8aa07926f3376648a7225fd027fd8c5ac5b2567f1d48005b4505/deps-a.\nu 990 1078e28d21ca8aa07926f3376648a7225fd027fd8c5ac5b2567f1d48005b4505/deps-a.\n"},
+       "name": "used"}]},
+    "name": ".terrane"},
+   {"node":
+    {"type": "dir",
+     "entries":
+     [{"node": {"type": "file", "contents": "A"}, "name": "deps-a."}]},
+    "name":
+    "1078e28d21ca8aa07926f3376648a7225fd027fd8c5ac5b2567f1d48005b4505"}]},
+ "side":
+ [{"time": 850,
+   "path":
+   ["1078e28d21ca8aa07926f3376648a7225fd027fd8c5ac5b2567f1d48005b4505",
+    "deps-a."],
+   "kind": "carried"},
+  {"time": 990,
+   "path":
+   ["1078e28d21ca8aa07926f3376648a7225fd027fd8c5ac5b2567f1d48005b4505",
+    "deps-a."],
+   "kind": "used"}],
+ "removed":
+ [["1078e28d21ca8aa07926f3376648a7225fd027fd8c5ac5b2567f1d48005b4505",
+   "deps-b."],
+  ["1078e28d21ca8aa07926f3376648a7225fd027fd8c5ac5b2567f1d48005b4505",
+   "deps-c."]]}

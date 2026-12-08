@@ -1,0 +1,103 @@
+{
+ "graph": [
+  {
+   "id": "c1",
+   "refs": [
+    "t1"
+   ]
+  },
+  {
+   "id": "t1",
+   "refs": []
+  },
+  {
+   "id": "x",
+   "refs": []
+  },
+  {
+   "id": "c9",
+   "refs": [
+    "t9"
+   ]
+  },
+  {
+   "id": "t9",
+   "refs": []
+  }
+ ],
+ "timing": {
+  "window": 10,
+  "grace": 100,
+  "delay": 20,
+  "skew": 2,
+  "listLag": 5
+ },
+ "state": {
+  "now": 200,
+  "lease": 0,
+  "packs": [
+   {
+    "id": "p-live",
+    "members": [
+     "c1",
+     "t1"
+    ],
+    "born": 0,
+    "tombstone": null
+   }
+  ],
+  "refs": [
+   {
+    "name": "heads/main",
+    "created": 0,
+    "head": "c1"
+   }
+  ]
+ },
+ "steps": [
+  {
+   "op": "read",
+   "writer": "f",
+   "ref": "heads/main"
+  },
+  {
+   "op": "read",
+   "writer": "f",
+   "ref": "heads/none"
+  },
+  {
+   "op": "tick",
+   "elapsed": 13
+  },
+  {
+   "op": "commit",
+   "writer": "f",
+   "ref": "heads/fork",
+   "expect": null,
+   "commit": "c1"
+  },
+  {
+   "op": "abandon",
+   "writer": "f"
+  },
+  {
+   "op": "commit",
+   "writer": "f",
+   "ref": "heads/fork",
+   "expect": null,
+   "commit": "c1"
+  },
+  {
+   "op": "read",
+   "writer": "f",
+   "ref": "heads/main"
+  },
+  {
+   "op": "commit",
+   "writer": "f",
+   "ref": "heads/fork",
+   "expect": null,
+   "commit": "c1"
+  }
+ ]
+}

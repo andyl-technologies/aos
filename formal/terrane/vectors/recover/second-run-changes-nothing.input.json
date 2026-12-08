@@ -1,0 +1,61 @@
+{
+  "limit": 40,
+  "grace": 5,
+  "now": 3,
+  "staging": [],
+  "sealed": [
+    {
+      "id": "good",
+      "content": "good",
+      "verity": true,
+      "mode": "440"
+    }
+  ],
+  "entries": [
+    {
+      "key": "aaa",
+      "body": "aaa",
+      "place": "resident"
+    },
+    {
+      "key": "eee",
+      "body": "eee",
+      "place": "resident"
+    }
+  ],
+  "quarantined": [
+    {
+      "id": 0,
+      "key": "ddd",
+      "size": 3
+    }
+  ],
+  "leases": [
+    {
+      "id": 7,
+      "keys": [
+        "aaa",
+        "bbb"
+      ],
+      "expiry": 10,
+      "released": false
+    },
+    {
+      "id": 8,
+      "keys": [
+        "zzz",
+        "eee"
+      ],
+      "expiry": 10,
+      "released": true
+    },
+    {
+      "id": 9,
+      "keys": [
+        "ccc"
+      ],
+      "expiry": 2,
+      "released": false
+    }
+  ]
+}

@@ -1,0 +1,8 @@
+{
+  "pattern": "**",
+  "names": [
+    "heads/main",
+    "tags/v1",
+    "jobs/a/b/c"
+  ]
+}

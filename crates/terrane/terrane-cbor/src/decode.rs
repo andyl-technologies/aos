@@ -1,0 +1,470 @@
+//! Hardened iterative canonical CBOR decoder.
+//!
+//! Uses an explicit heap frame stack with a configurable nesting depth limit,
+//! validates remaining input bytes before allocating container storage, and
+//! rejects every non-canonical encoding refused by `Terrane.Cbor.decode`.
+
+use crate::error::CborError;
+use crate::value::CborValue;
+
+/// Default maximum container nesting depth accepted by [`decode`].
+pub const DEFAULT_MAX_DEPTH: usize = 64;
+
+/// Maximum initial element capacity pre-allocated for a single container.
+///
+/// Containers grow naturally as real items are decoded, so untrusted headers
+/// cannot trigger large speculative allocations even within a large input.
+const MAX_INITIAL_CAPACITY: usize = 1024;
+
+struct Cursor<'a> {
+    input: &'a [u8],
+    offset: usize,
+}
+
+impl<'a> Cursor<'a> {
+    fn new(input: &'a [u8]) -> Self {
+        Self { input, offset: 0 }
+    }
+
+    fn remaining(&self) -> usize {
+        self.input.len().saturating_sub(self.offset)
+    }
+
+    fn read_byte(&mut self) -> Result<u8, CborError> {
+        let byte = *self
+            .input
+            .get(self.offset)
+            .ok_or(CborError::UnexpectedEof)?;
+        self.offset += 1;
+        Ok(byte)
+    }
+
+    fn read_exact(&mut self, len: usize) -> Result<&'a [u8], CborError> {
+        let end = self
+            .offset
+            .checked_add(len)
+            .ok_or(CborError::UnexpectedEof)?;
+        let slice = self
+            .input
+            .get(self.offset..end)
+            .ok_or(CborError::UnexpectedEof)?;
+        self.offset = end;
+        Ok(slice)
+    }
+
+    fn read_head(&mut self) -> Result<(u8, u64), CborError> {
+        let lead = self.read_byte()?;
+        let major = lead >> 5;
+        let info = lead & 0x1F;
+
+        let argument = match info {
+            0..=23 => u64::from(info),
+            24 => {
+                let value = u64::from(self.read_byte()?);
+                if value < 24 {
+                    return Err(CborError::NonCanonicalInteger { info, value });
+                }
+                value
+            }
+            25 => {
+                let bytes = self.read_exact(2)?;
+                let value = u64::from(u16::from_be_bytes([bytes[0], bytes[1]]));
+                if value < 256 {
+                    return Err(CborError::NonCanonicalInteger { info, value });
+                }
+                value
+            }
+            26 => {
+                let bytes = self.read_exact(4)?;
+                let value = u64::from(u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]));
+                if value < 65_536 {
+                    return Err(CborError::NonCanonicalInteger { info, value });
+                }
+                value
+            }
+            27 => {
+                let bytes = self.read_exact(8)?;
+                let value = u64::from_be_bytes([
+                    bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+                ]);
+                if value < 4_294_967_296 {
+                    return Err(CborError::NonCanonicalInteger { info, value });
+                }
+                value
+            }
+            _ => return Err(CborError::InvalidAdditionalInfo { info }),
+        };
+
+        Ok((major, argument))
+    }
+}
+
+enum Frame {
+    Array {
+        remaining: usize,
+        items: Vec<CborValue>,
+    },
+    Map {
+        remaining: usize,
+        entries: Vec<(u64, CborValue)>,
+        pending_key: Option<u64>,
+        last_key: Option<u64>,
+    },
+}
+
+/// Decodes one canonical CBOR value using [`DEFAULT_MAX_DEPTH`].
+///
+/// # Errors
+///
+/// Returns a [`CborError`] if the input is truncated, contains unsupported
+/// major types or additional info, uses non-canonical integer heads, contains
+/// non-uint or non-ascending map keys, exceeds [`DEFAULT_MAX_DEPTH`], or has
+/// trailing bytes.
+pub fn decode(input: &[u8]) -> Result<CborValue, CborError> {
+    decode_with_max_depth(input, DEFAULT_MAX_DEPTH)
+}
+
+/// Decodes one canonical CBOR value with an explicit maximum container nesting depth.
+///
+/// A `max_depth` of `0` allows only scalar items (`Uint`, `Bytes`, `Text`).
+/// Each enclosing `Array` or `Map` consumes one level of depth.
+///
+/// # Errors
+///
+/// Returns a [`CborError`] on any canonicality violation, truncation, trailing
+/// byte, or nesting deeper than `max_depth`.
+pub fn decode_with_max_depth(input: &[u8], max_depth: usize) -> Result<CborValue, CborError> {
+    let mut cursor = Cursor::new(input);
+    let mut frames: Vec<Frame> = Vec::new();
+
+    let root = 'outer: loop {
+        // When the top frame is a map waiting for its next entry key, read and
+        // validate that key before decoding the entry's value.
+        if let Some(Frame::Map {
+            pending_key,
+            last_key,
+            ..
+        }) = frames.last_mut()
+            && pending_key.is_none()
+        {
+            let (major, key) = cursor.read_head()?;
+            if major != 0 {
+                return Err(CborError::NonUintMapKey { major });
+            }
+            if let Some(prev) = *last_key
+                && key <= prev
+            {
+                return Err(CborError::NonAscendingMapKey {
+                    previous: prev,
+                    current: key,
+                });
+            }
+            *last_key = Some(key);
+            *pending_key = Some(key);
+        }
+
+        let (major, argument) = cursor.read_head()?;
+
+        let completed = match major {
+            0 => Some(CborValue::Uint(argument)),
+            2 | 3 => {
+                let remaining = cursor.remaining();
+                let len = usize::try_from(argument).map_err(|_| CborError::LengthExceedsInput {
+                    declared: argument,
+                    remaining,
+                })?;
+                if len > remaining {
+                    return Err(CborError::LengthExceedsInput {
+                        declared: argument,
+                        remaining,
+                    });
+                }
+                let payload = cursor.read_exact(len)?.to_vec();
+                if major == 2 {
+                    Some(CborValue::Bytes(payload))
+                } else {
+                    Some(CborValue::Text(payload))
+                }
+            }
+            4 => {
+                if frames.len() >= max_depth {
+                    return Err(CborError::DepthLimitExceeded { max_depth });
+                }
+                let remaining = cursor.remaining();
+                let count =
+                    usize::try_from(argument).map_err(|_| CborError::LengthExceedsInput {
+                        declared: argument,
+                        remaining,
+                    })?;
+                if count > remaining {
+                    return Err(CborError::LengthExceedsInput {
+                        declared: argument,
+                        remaining,
+                    });
+                }
+                if count == 0 {
+                    Some(CborValue::Array(Vec::new()))
+                } else {
+                    frames.push(Frame::Array {
+                        remaining: count,
+                        items: Vec::with_capacity(count.min(MAX_INITIAL_CAPACITY)),
+                    });
+                    None
+                }
+            }
+            5 => {
+                if frames.len() >= max_depth {
+                    return Err(CborError::DepthLimitExceeded { max_depth });
+                }
+                let remaining = cursor.remaining();
+                let count =
+                    usize::try_from(argument).map_err(|_| CborError::LengthExceedsInput {
+                        declared: argument,
+                        remaining,
+                    })?;
+                // Every map entry requires at least one key byte and one value byte.
+                if count > remaining / 2 {
+                    return Err(CborError::LengthExceedsInput {
+                        declared: argument,
+                        remaining,
+                    });
+                }
+                if count == 0 {
+                    Some(CborValue::Map(Vec::new()))
+                } else {
+                    frames.push(Frame::Map {
+                        remaining: count,
+                        entries: Vec::with_capacity(count.min(MAX_INITIAL_CAPACITY)),
+                        pending_key: None,
+                        last_key: None,
+                    });
+                    None
+                }
+            }
+            _ => return Err(CborError::UnsupportedMajorType { major }),
+        };
+
+        let Some(mut value) = completed else {
+            continue;
+        };
+
+        // Attach the completed value to enclosing frames, popping any that finish.
+        loop {
+            let Some(frame) = frames.pop() else {
+                break 'outer value;
+            };
+
+            match frame {
+                Frame::Array {
+                    mut remaining,
+                    mut items,
+                } => {
+                    items.push(value);
+                    remaining -= 1;
+                    if remaining == 0 {
+                        value = CborValue::Array(items);
+                    } else {
+                        frames.push(Frame::Array { remaining, items });
+                        break;
+                    }
+                }
+                Frame::Map {
+                    mut remaining,
+                    mut entries,
+                    mut pending_key,
+                    last_key,
+                } => {
+                    let key = pending_key.take().ok_or(CborError::UnexpectedEof)?;
+                    entries.push((key, value));
+                    remaining -= 1;
+                    if remaining == 0 {
+                        value = CborValue::Map(entries);
+                    } else {
+                        frames.push(Frame::Map {
+                            remaining,
+                            entries,
+                            pending_key,
+                            last_key,
+                        });
+                        break;
+                    }
+                }
+            }
+        }
+    };
+
+    let trailing = cursor.remaining();
+    if trailing != 0 {
+        return Err(CborError::TrailingBytes {
+            remaining: trailing,
+        });
+    }
+
+    Ok(root)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::encode::{Encoder, encode};
+
+    #[test]
+    fn round_trip_boundaries() {
+        let value = CborValue::Array(vec![
+            CborValue::Uint(0),
+            CborValue::Uint(23),
+            CborValue::Uint(24),
+            CborValue::Uint(255),
+            CborValue::Uint(256),
+            CborValue::Uint(65_535),
+            CborValue::Uint(65_536),
+            CborValue::Uint(4_294_967_295),
+            CborValue::Uint(4_294_967_296),
+            CborValue::Uint(u64::MAX),
+            CborValue::Bytes(vec![0xDE, 0xAD]),
+            CborValue::Text(vec![0xFF, 0xFE]),
+            CborValue::Map(vec![
+                (0, CborValue::Array(vec![])),
+                (24, CborValue::Map(vec![])),
+            ]),
+        ]);
+
+        let Ok(encoded) = encode(&value) else {
+            panic!("well-formed value encodes");
+        };
+        let Ok(decoded) = decode(&encoded) else {
+            panic!("canonical bytes decode");
+        };
+        assert_eq!(decoded, value);
+    }
+
+    #[test]
+    fn rejects_depth_limit() {
+        // 64 nested arrays containing uint 0: depth 64 succeeds, depth 63 fails.
+        let mut bytes = vec![0x81; DEFAULT_MAX_DEPTH];
+        bytes.push(0x00);
+
+        assert!(decode(&bytes).is_ok());
+        assert_eq!(
+            decode_with_max_depth(&bytes, DEFAULT_MAX_DEPTH - 1),
+            Err(CborError::DepthLimitExceeded {
+                max_depth: DEFAULT_MAX_DEPTH - 1
+            })
+        );
+
+        // 65 nested arrays fails default limit without stack overflow.
+        let mut too_deep = vec![0x81; DEFAULT_MAX_DEPTH + 1];
+        too_deep.push(0x00);
+        assert_eq!(
+            decode(&too_deep),
+            Err(CborError::DepthLimitExceeded {
+                max_depth: DEFAULT_MAX_DEPTH
+            })
+        );
+    }
+
+    #[test]
+    fn rejects_oversized_length_headers_without_oom() {
+        // Byte string declaring u64::MAX bytes.
+        let huge_bytes = [0x5B, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF];
+        assert!(matches!(
+            decode(&huge_bytes),
+            Err(CborError::LengthExceedsInput { .. })
+        ));
+
+        // Array declaring u64::MAX items.
+        let huge_array = [0x9B, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF];
+        assert!(matches!(
+            decode(&huge_array),
+            Err(CborError::LengthExceedsInput { .. })
+        ));
+
+        // Map declaring 2 items with only 3 bytes remaining.
+        let short_map = [0xA2, 0x00, 0x00, 0x01];
+        assert!(matches!(
+            decode(&short_map),
+            Err(CborError::LengthExceedsInput { .. })
+        ));
+    }
+
+    #[test]
+    fn rejects_unsupported_major_types_and_non_canonical_heads() {
+        // Negative integer -1 (major 1).
+        assert_eq!(
+            decode(&[0x20]),
+            Err(CborError::UnsupportedMajorType { major: 1 })
+        );
+        // Tag 0 (major 6).
+        assert_eq!(
+            decode(&[0xC0, 0x00]),
+            Err(CborError::UnsupportedMajorType { major: 6 })
+        );
+        // Simple value false (major 7).
+        assert_eq!(
+            decode(&[0xF4]),
+            Err(CborError::UnsupportedMajorType { major: 7 })
+        );
+        // Non-minimal 1-byte uint 23.
+        assert_eq!(
+            decode(&[0x18, 23]),
+            Err(CborError::NonCanonicalInteger {
+                info: 24,
+                value: 23
+            })
+        );
+        // Non-minimal 2-byte uint 255.
+        assert_eq!(
+            decode(&[0x19, 0x00, 0xFF]),
+            Err(CborError::NonCanonicalInteger {
+                info: 25,
+                value: 255
+            })
+        );
+        // Non-minimal 4-byte uint 65535.
+        assert_eq!(
+            decode(&[0x1A, 0x00, 0x00, 0xFF, 0xFF]),
+            Err(CborError::NonCanonicalInteger {
+                info: 26,
+                value: 65_535
+            })
+        );
+        // Non-minimal 8-byte uint 4294967295.
+        assert_eq!(
+            decode(&[0x1B, 0, 0, 0, 0, 0xFF, 0xFF, 0xFF, 0xFF]),
+            Err(CborError::NonCanonicalInteger {
+                info: 27,
+                value: 4_294_967_295
+            })
+        );
+    }
+
+    #[test]
+    fn read_utf8_text_checks_utf8() {
+        let valid = CborValue::text_from_str("terrane");
+        assert_eq!(valid.read_utf8_text(), Ok("terrane"));
+
+        let invalid = CborValue::Text(vec![0xFF, 0xFE]);
+        assert_eq!(invalid.read_utf8_text(), Err(CborError::InvalidUtf8));
+
+        let bytes = CborValue::Bytes(b"terrane".to_vec());
+        assert_eq!(bytes.read_utf8_text(), Err(CborError::InvalidUtf8));
+    }
+
+    #[test]
+    fn streaming_encoder_matches_value_encoder() {
+        let mut enc = Encoder::new();
+        enc.write_map_header(2);
+        enc.write_uint(0);
+        enc.write_text("hi");
+        enc.write_uint(1);
+        enc.write_bytes(&[1, 2, 3]);
+
+        let Ok(expected) = encode(&CborValue::Map(vec![
+            (0, CborValue::text_from_str("hi")),
+            (1, CborValue::Bytes(vec![1, 2, 3])),
+        ])) else {
+            panic!("encodes");
+        };
+        assert_eq!(enc.into_bytes(), expected);
+    }
+}

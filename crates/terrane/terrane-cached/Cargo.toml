@@ -1,0 +1,34 @@
+[package]
+name = "terrane-cached"
+version = "0.1.0"
+edition = "2024"
+license.workspace = true
+publish = false
+description = "Host content cache daemon managing verified chunks, durable leases, S3-FIFO eviction, and sealed-file handover"
+
+[dependencies]
+aos-linux-fsverity.workspace = true
+aos-linux-project-quota.workspace = true
+aos-linux-seccomp.workspace = true
+async-trait.workspace = true
+blake3.workspace = true
+bytes.workspace = true
+clap.workspace = true
+rustix = { workspace = true, features = ["fs", "net", "time"] }
+terrane-cbor.workspace = true
+terrane-core.workspace = true
+terrane-format.workspace = true
+terrane-host-ipc.workspace = true
+terrane-host-model.workspace = true
+terrane-store.workspace = true
+terrane-tiers.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+terrane-seal = { path = "../terrane-seal" }
+
+[lints]
+workspace = true

@@ -1,0 +1,81 @@
+{
+  "commits": [
+    {
+      "id": "c0",
+      "signer": "alice",
+      "parents": []
+    },
+    {
+      "id": "m1",
+      "signer": "alice",
+      "parents": [
+        "c0"
+      ]
+    },
+    {
+      "id": "j1",
+      "signer": "job",
+      "parents": [
+        "c0"
+      ]
+    },
+    {
+      "id": "j2",
+      "signer": "job",
+      "parents": [
+        "j1"
+      ]
+    },
+    {
+      "id": "f",
+      "signer": "alice",
+      "parents": [
+        "m1",
+        "j2"
+      ]
+    },
+    {
+      "id": "m2",
+      "signer": "bob",
+      "parents": [
+        "f"
+      ]
+    }
+  ],
+  "refs": [
+    {
+      "name": "heads/main",
+      "commit": "m2"
+    }
+  ],
+  "head": "m2",
+  "selector": {
+    "kind": "acceptedBy",
+    "keys": [
+      "alice"
+    ],
+    "baseline": "heads/main"
+  },
+  "entries": [
+    {
+      "name": "README",
+      "introducedBy": "c0"
+    },
+    {
+      "name": "src/lib",
+      "introducedBy": "m1"
+    },
+    {
+      "name": "out/log",
+      "introducedBy": "j1"
+    },
+    {
+      "name": "out/result",
+      "introducedBy": "j2"
+    },
+    {
+      "name": "notes",
+      "introducedBy": "m2"
+    }
+  ]
+}

@@ -1,0 +1,18 @@
+{"results":
+ ["accepted",
+  "accepted",
+  "accepted",
+  "accepted",
+  "quarantined",
+  "accepted",
+  "accepted",
+  "accepted",
+  "served"],
+ "reservations": [],
+ "quarantined": [{"size": 3, "key": "aaa", "id": 0}],
+ "now": 0,
+ "ledger": {"resident": 6, "reserved": 0, "pending": 0},
+ "leases":
+ [{"released": false, "keys": ["aaa"], "id": 8, "expiry": 20},
+  {"released": false, "keys": ["aaa"], "id": 7, "expiry": 10}],
+ "entries": [{"size": 3, "place": "resident", "key": "aaa"}]}
