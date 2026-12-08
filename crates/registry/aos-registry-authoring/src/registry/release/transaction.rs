@@ -231,14 +231,17 @@ impl RegistryEntryAuthor for CanonicalRegistryEntryAuthor<'_> {
             return Ok(());
         }
         if entry.output != "out" {
+            let named_output = crate::registry_ops::CanonicalNamedOutput {
+                dir: isolated_registry,
+                registry: self.registry,
+                store_path: &entry.store_path,
+                package: &entry.name,
+                version: &entry.version,
+                platform: &entry.platform,
+                output: &entry.output,
+            };
             return crate::registry_ops::publish_canonical_named_output(
-                isolated_registry,
-                self.registry,
-                &entry.store_path,
-                &entry.name,
-                &entry.version,
-                &entry.platform,
-                &entry.output,
+                &named_output,
                 &self.store,
                 self.printer,
             )
@@ -250,23 +253,25 @@ impl RegistryEntryAuthor for CanonicalRegistryEntryAuthor<'_> {
             .with_context(|| format!("missing publication metadata for {}", entry.name))?;
         validate_publication(publication, &entry.name)?;
         let maintainer = publication.maintainers.join(", ");
-        crate::registry_ops::publish_canonical_release_entry(
-            self.config,
-            isolated_registry,
-            self.registry,
-            &entry.store_path,
-            &entry.name,
-            &entry.version,
-            &entry.platform,
-            &publication.description,
-            publication.homepage.as_deref(),
-            &publication.license_expression,
-            &maintainer,
-            self.signer,
-            &self.store,
-            self.printer,
-        )
-        .await
+        let target = crate::registry_ops::RegistryPublishTarget {
+            config: self.config,
+            dir: isolated_registry,
+            name: self.registry,
+            store: &self.store,
+            printer: self.printer,
+        };
+        let canonical_entry = crate::registry_ops::CanonicalReleaseEntry {
+            store_path: &entry.store_path,
+            package: &entry.name,
+            version: &entry.version,
+            platform: &entry.platform,
+            description: &publication.description,
+            homepage: publication.homepage.as_deref(),
+            license: &publication.license_expression,
+            maintainer: &maintainer,
+        };
+        crate::registry_ops::publish_canonical_release_entry(&target, &canonical_entry, self.signer)
+            .await
     }
 }
 
@@ -738,6 +743,7 @@ impl RegistryReleaseTransaction {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn prepare_registry(
     intent: &RegistryReleaseIntent,
     source_registry: &Path,
@@ -1105,13 +1111,12 @@ impl PreparedRegistryRelease {
             })
             .transpose()?;
         let mut parents = vec![&parent];
-        if let Some(predecessor) = &predecessor {
-            if parent.id() != predecessor.id()
+        if let Some(predecessor) = &predecessor
+            && parent.id() != predecessor.id()
                 && !repository.graph_descendant_of(parent.id(), predecessor.id())?
             {
                 parents.push(predecessor);
             }
-        }
         let commit_buffer = repository
             .commit_create_buffer(&signature, &signature, &message, &tree, &parents)
             .context("building unsigned registry release commit")?;
@@ -1246,14 +1251,14 @@ impl PreparedRegistryRelease {
 
 
 pub(super) struct AuthoringLock {
-    _file: File,
+    _lock: aos_fs::FileLock,
 }
 
 impl AuthoringLock {
     pub(super) fn acquire(source_registry: &Path) -> Result<Self> {
         let repository = Repository::open(source_registry)?;
         let path = repository.path().join("aos-release-authoring.lock");
-        let mut file = OpenOptions::new()
+        let file = OpenOptions::new()
             .write(true)
             .create(true)
             .truncate(false)
@@ -1264,11 +1269,11 @@ impl AuthoringLock {
                     path.display()
                 )
             })?;
-        rustix::fs::flock(&file, rustix::fs::FlockOperation::NonBlockingLockExclusive)
+        let mut lock = aos_fs::FileLock::try_lock_exclusive(file)
             .context("another registry author holds the advisory lock")?;
-        file.set_len(0)?;
-        writeln!(file, "pid={}", std::process::id())?;
-        Ok(Self { _file: file })
+        lock.file_mut().set_len(0)?;
+        writeln!(lock.file_mut(), "pid={}", std::process::id())?;
+        Ok(Self { _lock: lock })
     }
 }
 

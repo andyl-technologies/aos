@@ -153,11 +153,10 @@ impl RpcService {
                 return response;
             }
         };
-        if let Some(authority) = &authority {
-            if let Err(response) = authority.recheck(self, registry, repository).await {
+        if let Some(authority) = &authority
+            && let Err(response) = authority.recheck(self, registry, repository).await {
                 return response;
             }
-        }
         // Exact terminal recovery reads the canonical stored original and must
         // not repeat materialization or transfer its quota a second time.
         let managed_effect = proofs.iter().find_map(|proof| {
@@ -165,8 +164,8 @@ impl RpcService {
                 .admission()
                 .and_then(|admission| admission.managed_effect.clone())
         });
-        if upload.state != "complete" {
-            if let Err(response) = self
+        if upload.state != "complete"
+            && let Err(response) = self
                 .complete_staged_manifest(
                     &owner,
                     &placement,
@@ -181,8 +180,7 @@ impl RpcService {
                 .await
             {
                 return response;
-            }
-        };
+            };
         if self.hybrid_delivery {
             let Some(original) = proofs.iter().find_map(|proof| proof.admission().cloned()) else {
                 return unavailable_response("manifest has no retained root original", false);
@@ -244,16 +242,14 @@ impl RpcService {
                             original,
                             ..
                         } = proof.source()
-                        {
-                            if original.actor.account != current_actor.account
-                                || original.actor.token_id != current_actor.token_id
+                            && (original.actor.account != current_actor.account
+                                || original.actor.token_id != current_actor.token_id)
                             {
                                 return unavailable_response(
                                     "OCI retained root actor changed",
                                     false,
                                 );
                             }
-                        }
                     }
                     let statements = match authority.statements(self, registry, repository).await {
                         Ok(statements) => statements,
@@ -271,12 +267,9 @@ impl RpcService {
             } else {
                 self.db.index_oci_repository_catalog(&catalog).await
             };
-            match indexed {
-                Ok(_) => {
-                    admitted = true;
-                    break;
-                }
-                Err(_) => {}
+            if indexed.is_ok() {
+                admitted = true;
+                break;
             }
             if attempt < 19 {
                 aos_hub_model::clock::sleep(std::time::Duration::from_millis(5)).await;
@@ -291,21 +284,20 @@ impl RpcService {
                 false,
             );
         }
-        if let Some(authority) = &authority {
-            if let Err(response) = authority.recheck(self, registry, repository).await {
+        if let Some(authority) = &authority
+            && let Err(response) = authority.recheck(self, registry, repository).await {
                 // The SQL outcome may be committed. A late reply never claims
                 // rollback; exact original completion can resolve it later.
                 return response;
             }
-        }
         if proofs.iter().any(|proof| now() >= proof.deadline()) {
             return unavailable_response(
                 "manifest acknowledgement needs exact original requery",
                 false,
             );
         }
-        if let Some(authority) = &authority {
-            if let Ok(actor) = authority.external_original() {
+        if let Some(authority) = &authority
+            && let Ok(actor) = authority.external_original() {
                 aos_hub_db::hybrid_ingress::observation::record_existing_check(
                     "oci_manifest_catalog_current",
                     &(
@@ -318,10 +310,10 @@ impl RpcService {
                     ),
                 );
             }
-        }
         manifest_created_response(repository, &reference, digest)
     }
 
+    #[allow(clippy::result_large_err)]
     async fn stage_manifest_bytes(
         &self,
         registry_id: i64,
@@ -368,10 +360,17 @@ impl RpcService {
         {
             Ok(writer) => writer,
             Err(_) => {
-                let _ = self
+                if let Err(error) = self
                     .db
                     .cancel_oci_upload(&upload.id, owner, owner, upload.resource_version, now())
-                    .await;
+                    .await
+                {
+                    tracing::warn!(
+                        upload_id = %upload.id,
+                        %error,
+                        "failed to cancel manifest upload after writer lookup failure"
+                    );
+                }
                 return Err(unavailable_response(
                     "registry writer is unavailable",
                     false,
@@ -379,10 +378,17 @@ impl RpcService {
             }
         };
         if writer.write(&staging_object_key, bytes).await.is_err() {
-            let _ = self
+            if let Err(error) = self
                 .db
                 .cancel_oci_upload(&upload.id, owner, owner, upload.resource_version, now())
-                .await;
+                .await
+            {
+                tracing::warn!(
+                    upload_id = %upload.id,
+                    %error,
+                    "failed to cancel manifest upload after staging write failure"
+                );
+            }
             return Err(unavailable_response(
                 "manifest staging bytes could not be stored",
                 false,
@@ -391,11 +397,25 @@ impl RpcService {
 
         let mut next_sha256 = upload.sha256.clone();
         if next_sha256.update(bytes).is_err() {
-            let _ = writer.delete(&staging_object_key).await;
-            let _ = self
+            if let Err(error) = writer.delete(&staging_object_key).await {
+                tracing::warn!(
+                    upload_id = %upload.id,
+                    staging_object_key,
+                    %error,
+                    "failed to delete staged manifest after digest state failure"
+                );
+            }
+            if let Err(error) = self
                 .db
                 .cancel_oci_upload(&upload.id, owner, owner, upload.resource_version, now())
-                .await;
+                .await
+            {
+                tracing::warn!(
+                    upload_id = %upload.id,
+                    %error,
+                    "failed to cancel manifest upload after digest state failure"
+                );
+            }
             return Err(manifest_invalid("manifest digest state is invalid"));
         }
         let chunk = OciUploadChunkRecord {
@@ -433,11 +453,25 @@ impl RpcService {
                         .await,
                     Ok(false)
                 ) {
-                    let _ = writer.delete(&staging_object_key).await;
-                    let _ = self
+                    if let Err(error) = writer.delete(&staging_object_key).await {
+                        tracing::warn!(
+                            upload_id = %upload.id,
+                            staging_object_key,
+                            %error,
+                            "failed to delete unreferenced staged manifest"
+                        );
+                    }
+                    if let Err(error) = self
                         .db
                         .cancel_oci_upload(&upload.id, owner, owner, upload.resource_version, now())
-                        .await;
+                        .await
+                    {
+                        tracing::warn!(
+                            upload_id = %upload.id,
+                            %error,
+                            "failed to cancel manifest upload after staging commit failure"
+                        );
+                    }
                 }
                 Err(unavailable_response(
                     "manifest staging state could not be committed",
@@ -480,6 +514,8 @@ impl RpcService {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::result_large_err)]
     async fn complete_staged_manifest(
         &self,
         owner: &str,
@@ -688,17 +724,21 @@ impl RpcService {
             .map_err(|_| {
                 unavailable_response("manifest completion could not be committed", false)
             })?;
-        if let Some(provider_upload_id) = provider_upload_id {
-            if let Ok(writer) = self
+        if let Some(provider_upload_id) = provider_upload_id
+            && let Ok(writer) = self
                 .surface_write
                 .placement_writer_at_revision(&materialization, &materialization_revision)
                 .await
-            {
-                let _ = writer
+                && let Err(error) = writer
                     .settle_multipart(&oci_blob_object_key(digest), &provider_upload_id)
-                    .await;
-            }
-        }
+                    .await
+                {
+                    tracing::warn!(
+                        provider_upload_id,
+                        %error,
+                        "failed to settle completed OCI manifest multipart upload"
+                    );
+                }
         let cleanup = OciUploadCleanupRecord {
             upload: completed,
             chunks: chunks.to_vec(),
@@ -748,6 +788,7 @@ impl RpcService {
         }
     }
 
+    #[allow(clippy::result_large_err)]
     async fn manifest_graph(
         &self,
         repository: &OciRepositoryRecord,
@@ -843,6 +884,7 @@ impl RpcService {
         Ok((root_digest, objects.into_values().collect()))
     }
 
+    #[allow(clippy::result_large_err)]
     async fn require_raw_dependency(
         &self,
         repository: &OciRepositoryRecord,
@@ -870,6 +912,7 @@ impl RpcService {
         Ok(())
     }
 
+    #[allow(clippy::result_large_err)]
     async fn require_graph_placement(
         &self,
         repository: &OciRepositoryRecord,
@@ -887,6 +930,7 @@ impl RpcService {
         Ok(())
     }
 
+    #[allow(clippy::result_large_err)]
     async fn repository_object_has_placement(
         &self,
         repository: &OciRepositoryRecord,
@@ -923,6 +967,7 @@ impl RpcService {
             })
     }
 
+    #[allow(clippy::result_large_err)]
     async fn read_image_config_projection(
         &self,
         repository: &OciRepositoryRecord,
@@ -1021,6 +1066,7 @@ impl RpcService {
         ))
     }
 
+    #[allow(clippy::result_large_err)]
     async fn read_layer_unpacked_size(
         &self,
         placement: &aos_hub_db::db::SurfacePlacementRecord,
@@ -1054,6 +1100,7 @@ impl RpcService {
         }
     }
 
+    #[allow(clippy::result_large_err)]
     async fn read_layer_range(
         &self,
         placement: &aos_hub_db::db::SurfacePlacementRecord,
@@ -1167,6 +1214,7 @@ fn document_descriptor(
     }
 }
 
+#[allow(clippy::result_large_err)]
 fn merge_objects(
     objects: &mut BTreeMap<Sha256Digest, OciCatalogObject>,
     additional: Vec<OciCatalogObject>,
@@ -1177,17 +1225,17 @@ fn merge_objects(
     Ok(())
 }
 
+#[allow(clippy::result_large_err)]
 fn insert_object(
     objects: &mut BTreeMap<Sha256Digest, OciCatalogObject>,
     object: OciCatalogObject,
 ) -> Result<(), Response> {
-    if let Some(existing) = objects.insert(object.descriptor.digest, object.clone()) {
-        if existing != object {
+    if let Some(existing) = objects.insert(object.descriptor.digest, object.clone())
+        && existing != object {
             return Err(manifest_invalid(
                 "manifest graph contains conflicting descriptor identities",
             ));
         }
-    }
     Ok(())
 }
 

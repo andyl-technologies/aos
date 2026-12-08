@@ -647,8 +647,8 @@ pub(super) async fn validate_current(
             StorageWorkOutcome::MetadataObjects { page },
         ) => {
             for entry in &page.objects {
-                if let Some(document) = &entry.document {
-                    if document.source.provider_version.is_some() {
+                if let Some(document) = &entry.document
+                    && document.source.provider_version.is_some() {
                         validate_source_observed(
                             plan,
                             &entry.path,
@@ -663,7 +663,6 @@ pub(super) async fn validate_current(
                             &result.versioned_sources,
                         )?;
                     }
-                }
             }
         }
         (

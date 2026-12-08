@@ -14,7 +14,7 @@ use crate::{
     install, native_deployment, profile, runtime_authoring, runtime_boundary, runtime_modules,
 };
 
-fn acquire_runtime_config_lock(worktree: &Path) -> Result<std::fs::File> {
+fn acquire_runtime_config_lock(worktree: &Path) -> Result<aos_fs::FileLock> {
     let parent = worktree
         .parent()
         .context("runtime module worktree has no parent")?;
@@ -24,10 +24,9 @@ fn acquire_runtime_config_lock(worktree: &Path) -> Result<std::fs::File> {
         .read(true)
         .write(true)
         .create(true)
+        .truncate(false)
         .open(parent.join("modules.lock"))?;
-    rustix::fs::flock(&lock, rustix::fs::FlockOperation::LockExclusive)
-        .context("locking runtime configuration worktree")?;
-    Ok(lock)
+    aos_fs::FileLock::lock_exclusive(lock).context("locking runtime configuration worktree")
 }
 
 fn validate_runtime_module_name(name: &str) -> Result<()> {
@@ -233,10 +232,7 @@ pub(crate) async fn apply_runtime_worktree(
             .context("runtime worktree has no parent")?
             .join("modules.lock");
         match std::fs::File::open(path) {
-            Ok(lock) => {
-                rustix::fs::flock(&lock, rustix::fs::FlockOperation::LockShared)?;
-                Some(lock)
-            }
+            Ok(lock) => Some(aos_fs::FileLock::lock_shared(lock)?),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
             Err(error) => return Err(error.into()),
         }

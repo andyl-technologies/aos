@@ -146,7 +146,27 @@ def server_usage(output_base):
         return None
 
 
-def main():
+FORBIDDEN_BAZEL_FLAGS = (
+    "--remote_", "--remote-", "--experimental_remote_", "--override_repository",
+    "--override_module", "--repo_env", "--action_env", "--host_action_env",
+    "--spawn_strategy", "--strategy", "--modify_execution_info",
+    "--registry", "--inject_repository", "--extra_toolchains", "--extra_execution_platforms",
+    "--crosstool_top", "--host_crosstool_top", "--workspace_status_command",
+    "--bes_", "--genrule_strategy", "--test_strategy",
+    "--flagfile", "--flag_alias", "--default_override",
+    "--dynamic_local_strategy", "--dynamic_remote_strategy", "--sandbox_add_mount_pair",
+    "--sandbox_block_path",
+    "--repository_cache", "--distdir", "--experimental_downloader_config",
+)
+
+SUPPORTED_BAZEL_COMMANDS = frozenset({
+    "build", "test", "run", "query", "cquery", "aquery",
+    "mod", "info", "clean", "version", "help", "shutdown",
+})
+
+
+def parse_and_validate_options(argv=None):
+    """Parses CLI flags, loads launcher config, and enforces offline policy."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", required=True, type=Path)
     parser.add_argument("--workspace", required=True, type=Path)
@@ -178,7 +198,7 @@ def main():
         help="Target label or pattern to include when exporting rust-project.json.",
     )
     parser.add_argument("arguments", nargs=argparse.REMAINDER)
-    options = parser.parse_args()
+    options = parser.parse_args(argv)
 
     if not 1 <= options.server_idle_seconds <= 3600:
         parser.error("private server idle time must be between 1 and 3600 seconds")
@@ -199,7 +219,6 @@ def main():
     if options.rust_project_package and not options.rust_project_output:
         parser.error("--rust-project-package requires --rust-project-output")
 
-    rust_project_bep = None
     if options.rust_project_output:
         if arguments and arguments[0] == "build":
             arguments = arguments[1:]
@@ -210,44 +229,22 @@ def main():
     else:
         if not arguments:
             parser.error("a Bazel command is required")
-        if arguments[0] not in {
-            "build", "test", "run", "query", "cquery", "aquery",
-            "mod", "info", "clean", "version", "help", "shutdown",
-        }:
+        if arguments[0] not in SUPPORTED_BAZEL_COMMANDS:
             parser.error("unsupported offline Bazel command")
 
     batch = config.get("batch", True) if options.batch is None else options.batch
     if arguments[0] == "shutdown" and batch:
         parser.error("shutdown requires a configuration with batch=false")
 
-    forbidden = (
-        "--remote_", "--remote-", "--experimental_remote_", "--override_repository",
-        "--override_module", "--repo_env", "--action_env", "--host_action_env",
-        "--spawn_strategy", "--strategy", "--modify_execution_info",
-        "--registry", "--inject_repository", "--extra_toolchains", "--extra_execution_platforms",
-        "--crosstool_top", "--host_crosstool_top", "--workspace_status_command",
-        "--bes_", "--genrule_strategy", "--test_strategy",
-        "--flagfile", "--flag_alias", "--default_override",
-        "--dynamic_local_strategy", "--dynamic_remote_strategy", "--sandbox_add_mount_pair",
-        "--sandbox_block_path",
-        "--repository_cache", "--distdir", "--experimental_downloader_config",
-    )
     bazel_arguments = arguments[:arguments.index("--")] if "--" in arguments else arguments
-    if any(argument.startswith(forbidden) for argument in bazel_arguments):
+    if any(argument.startswith(FORBIDDEN_BAZEL_FLAGS) for argument in bazel_arguments):
         parser.error("toolchain/environment overrides and remote services are not supported")
 
-    # Resolve host parallelism before constructing the sanitized Bazel env so
-    # NIX_BUILD_CORES never leaks into action/repository cache keys.
-    try:
-        effective_jobs = resolve_jobs(config)
-    except ValueError as error:
-        parser.error(str(error))
-    jvm_heap_mib = resolve_jvm_heap_mib()
-    jvm_processors = resolve_jvm_processors(effective_jobs)
-    explicit_jobs = has_explicit_jobs_flag(bazel_arguments)
-    explicit_memory_resource = has_explicit_memory_resource_flag(bazel_arguments)
-    explicit_sandbox_delete_threads = has_explicit_sandbox_delete_threads_flag(bazel_arguments)
+    return parser, options, config, arguments, bazel_arguments, batch
 
+
+def prepare_execution_env(parser, options, config):
+    """Locks the output base, prepares shadow workspace/env, and verifies Bazel version."""
     output_base = options.output_base.resolve()
     output_base.mkdir(parents=True, exist_ok=True)
     # Serialize shadow-tree updates as well as Bazel itself. A lock beside the
@@ -258,6 +255,7 @@ def main():
     workspace = source_workspace
     if options.shadow_workspace:
         if not options.lock:
+            output_lock.close()
             parser.error("a prepared lock is required for the development workspace")
         workspace = shadow_workspace(workspace, output_base, options.lock)
 
@@ -271,7 +269,7 @@ def main():
         "TMPDIR": str(output_base / "tmp"),
         "USER": "aos-build",
     }
-    for directory in [environment["HOME"], environment["TMPDIR"]]:
+    for directory in (environment["HOME"], environment["TMPDIR"]):
         Path(directory).mkdir(exist_ok=True)
 
     version = subprocess.run(
@@ -284,7 +282,16 @@ def main():
     )
     expected_version = re.escape(config["bazel_version"])
     if not re.fullmatch(rf"bazel {expected_version}(?:- \([^\n]*\))?\s*", version.stdout):
+        output_lock.close()
         parser.error(f"expected AOS Bazel {config['bazel_version']}, got {version.stdout.strip()!r}")
+
+    return output_base, output_lock, source_workspace, workspace, environment
+
+
+def build_policy_flags(options, config, arguments, bazel_arguments, effective_jobs, output_base):
+    """Constructs the offline, hermetic, and cache/REAPI Bazel command flags."""
+    if arguments[0] == "shutdown":
+        return [], None
 
     policy = [
         "--enable_bzlmod",
@@ -299,82 +306,166 @@ def main():
         policy.append(f"--override_module={name}={path}")
     for name, path in sorted(config["repositories"].items()):
         policy.append(f"--override_repository={name}={path}")
-    if arguments[0] == "shutdown":
-        policy = []
 
-    if arguments[0] in {"build", "test", "run", "cquery", "aquery"}:
-        if options.remote_socket:
-            socket_uri = f"unix://{options.remote_socket.resolve()}"
-            remote_flags = [
-                f"--remote_cache={socket_uri}",
-                "--remote_download_outputs=toplevel",
-            ]
-            if options.remote_exec:
-                remote_flags.extend([
-                    f"--remote_executor={socket_uri}",
-                    "--spawn_strategy=remote,standalone"
-                    if options.nix_sandbox
-                    else "--spawn_strategy=remote,sandboxed",
-                ])
-            else:
-                remote_flags.extend(["--remote_executor=", "--spawn_strategy=sandboxed"])
+    rust_project_bep = None
+    if arguments[0] not in {"build", "test", "run", "cquery", "aquery"}:
+        return policy, rust_project_bep
+
+    if options.remote_socket:
+        socket_uri = f"unix://{options.remote_socket.resolve()}"
+        remote_flags = [
+            f"--remote_cache={socket_uri}",
+            "--remote_download_outputs=toplevel",
+        ]
+        if options.remote_exec:
+            remote_flags.extend([
+                f"--remote_executor={socket_uri}",
+                "--spawn_strategy=remote,standalone"
+                if options.nix_sandbox
+                else "--spawn_strategy=remote,sandboxed",
+            ])
         else:
-            remote_flags = [
-                "--spawn_strategy=sandboxed",
-                "--remote_cache=",
-                "--remote_executor=",
-            ]
+            remote_flags.extend(["--remote_executor=", "--spawn_strategy=sandboxed"])
+    else:
+        remote_flags = [
+            "--spawn_strategy=sandboxed",
+            "--remote_cache=",
+            "--remote_executor=",
+        ]
 
+    policy.extend([
+        "--incompatible_strict_action_env",
+        "--stamp=false",
+        "--sandbox_block_path=/bin/sh",
+        "--sandbox_block_path=/usr/bin",
+        "--sandbox_block_path=/usr/local/bin",
+        # Nix already isolates the network. Reusing that namespace also
+        # avoids Bazel trying to mount sysfs at /sys, absent inside Nix.
+        "--sandbox_default_allow_network=true"
+        if options.nix_sandbox
+        else "--sandbox_default_allow_network=false",
+        f"--action_env=PATH={config['path']}",
+        "--action_env=LANG=C",
+        "--action_env=LC_ALL=C",
+        "--action_env=TZ=UTC",
+        "--action_env=SOURCE_DATE_EPOCH=1",
+        f"--host_action_env=PATH={config['path']}",
+        "--host_action_env=LANG=C",
+        "--host_action_env=LC_ALL=C",
+        "--host_action_env=TZ=UTC",
+        "--host_action_env=SOURCE_DATE_EPOCH=1",
+        "--test_output=errors",
+        f"--shell_executable={config['bash']}",
+        *remote_flags,
+    ])
+    if not has_explicit_jobs_flag(bazel_arguments):
         policy.extend([
-            "--incompatible_strict_action_env",
-            "--stamp=false",
-            "--sandbox_block_path=/bin/sh",
-            "--sandbox_block_path=/usr/bin",
-            "--sandbox_block_path=/usr/local/bin",
-            # Nix already isolates the network. Reusing that namespace also
-            # avoids Bazel trying to mount sysfs at /sys, absent inside Nix.
-            "--sandbox_default_allow_network=true"
-            if options.nix_sandbox
-            else "--sandbox_default_allow_network=false",
-            f"--action_env=PATH={config['path']}",
-            "--action_env=LANG=C",
-            "--action_env=LC_ALL=C",
-            "--action_env=TZ=UTC",
-            "--action_env=SOURCE_DATE_EPOCH=1",
-            f"--host_action_env=PATH={config['path']}",
-            "--host_action_env=LANG=C",
-            "--host_action_env=LC_ALL=C",
-            "--host_action_env=TZ=UTC",
-            "--host_action_env=SOURCE_DATE_EPOCH=1",
-            "--test_output=errors",
-            f"--shell_executable={config['bash']}",
-            *remote_flags,
+            f"--jobs={effective_jobs}",
+            f"--local_resources=cpu={effective_jobs}",
         ])
-        if not explicit_jobs:
-            policy.extend([
-                f"--jobs={effective_jobs}",
-                f"--local_resources=cpu={effective_jobs}",
-            ])
-        if not explicit_memory_resource:
-            policy.append("--local_resources=memory=HOST_RAM*.75")
-        if not explicit_sandbox_delete_threads:
-            policy.append("--experimental_sandbox_async_tree_delete_idle_threads=auto")
-        policy.append(f"--disk_cache={options.cache.resolve()}" if options.cache else "--disk_cache=")
-        if "rules_rust" in config["modules"]:
-            policy.extend([
-                "--@rules_rust//rust/settings:pipelined_compilation=true",
-                "--@rules_rust//rust/settings:clippy.toml=//tools/bazel/rules:clippy.toml",
-                "--@rules_rust//rust/settings:rustfmt.toml=//tools/bazel/rules:rustfmt.toml",
-            ])
-        if options.rust_project_output:
-            rust_project_bep = output_base / "tmp/rust-project-events.json"
-            policy.extend([
-                "--aspects=@rules_rust//rust:defs.bzl%rust_analyzer_aspect",
-                "--output_groups=rust_analyzer_crate_spec,rust_analyzer_proc_macro_dylib,rust_analyzer_src,rust_generated_srcs",
-                f"--build_event_json_file={rust_project_bep}",
-            ])
-        if not options.cache and not options.remote_socket:
-            policy.append("--nocache_test_results")
+    if not has_explicit_memory_resource_flag(bazel_arguments):
+        policy.append("--local_resources=memory=HOST_RAM*.75")
+    if not has_explicit_sandbox_delete_threads_flag(bazel_arguments):
+        policy.append("--experimental_sandbox_async_tree_delete_idle_threads=auto")
+    policy.append(f"--disk_cache={options.cache.resolve()}" if options.cache else "--disk_cache=")
+    if "rules_rust" in config["modules"]:
+        policy.extend([
+            "--@rules_rust//rust/settings:pipelined_compilation=true",
+            "--@rules_rust//rust/settings:clippy.toml=//tools/bazel/rules:clippy.toml",
+            "--@rules_rust//rust/settings:rustfmt.toml=//tools/bazel/rules:rustfmt.toml",
+        ])
+    if options.rust_project_output:
+        rust_project_bep = output_base / "tmp/rust-project-events.json"
+        policy.extend([
+            "--aspects=@rules_rust//rust:defs.bzl%rust_analyzer_aspect",
+            "--output_groups=rust_analyzer_crate_spec,rust_analyzer_proc_macro_dylib,rust_analyzer_src,rust_generated_srcs",
+            f"--build_event_json_file={rust_project_bep}",
+        ])
+    if not options.cache and not options.remote_socket:
+        policy.append("--nocache_test_results")
+
+    return policy, rust_project_bep
+
+
+def export_rust_project(parser, options, config, source_workspace, output_base, rust_project_bep, environment):
+    """Invokes export_rust_project.py to materialize rust-project.json from BEP."""
+    exporter = Path(__file__).resolve().parent / "metadata/export_rust_project.py"
+    if not exporter.is_file():
+        exporter = source_workspace / "tools/bazel/metadata/export_rust_project.py"
+    if not exporter.is_file():
+        parser.error(f"rust-project exporter not found: {exporter}")
+    return subprocess.call(
+        [
+            sys.executable,
+            str(exporter),
+            "--events",
+            str(rust_project_bep),
+            "--workspace",
+            str(source_workspace),
+            "--execroot",
+            str(output_base / "execroot/_main"),
+            "--output-base",
+            str(output_base),
+            "--sysroot",
+            config["repositories"]["aos_tools"],
+            "--output",
+            str(options.rust_project_output),
+        ],
+        cwd=source_workspace,
+        env=environment,
+    )
+
+
+def write_metrics(
+    options,
+    config,
+    output_base,
+    batch,
+    command,
+    started_ns,
+    started,
+    before,
+    after,
+    server_before,
+):
+    """Writes launcher execution timing and resource usage JSON metrics."""
+    options.metrics.write_text(json.dumps({
+        "schema_version": 1,
+        "started_unix_ns": started_ns,
+        "finished_unix_ns": time.time_ns(),
+        "wall_seconds": time.monotonic() - started,
+        "user_seconds": after.ru_utime - before.ru_utime,
+        "system_seconds": after.ru_stime - before.ru_stime,
+        "peak_rss_kib": after.ru_maxrss,
+        "server_before": server_before,
+        "server_after": server_usage(output_base) if not batch else None,
+        "output_base": str(output_base),
+        "disk_cache": str(options.cache) if options.cache else None,
+        "remote_socket": str(options.remote_socket) if options.remote_socket else None,
+        "remote_exec": options.remote_exec,
+        "bazel_version": config["bazel_version"],
+        "command": command,
+    }, indent=2, sort_keys=True) + "\n")
+
+
+def main():
+    parser, options, config, arguments, bazel_arguments, batch = parse_and_validate_options()
+
+    # Resolve host parallelism before constructing the sanitized Bazel env so
+    # NIX_BUILD_CORES never leaks into action/repository cache keys.
+    try:
+        effective_jobs = resolve_jobs(config)
+    except ValueError as error:
+        parser.error(str(error))
+    jvm_heap_mib = resolve_jvm_heap_mib()
+    jvm_processors = resolve_jvm_processors(effective_jobs)
+
+    output_base, output_lock, source_workspace, workspace, environment = prepare_execution_env(
+        parser, options, config
+    )
+    policy, rust_project_bep = build_policy_flags(
+        options, config, arguments, bazel_arguments, effective_jobs, output_base
+    )
 
     if "--" in arguments:
         split = arguments.index("--")
@@ -406,51 +497,16 @@ def main():
     try:
         status = subprocess.call(command, cwd=workspace, env=environment)
         if status == 0 and options.rust_project_output:
-            exporter = Path(__file__).resolve().parent / "metadata/export_rust_project.py"
-            if not exporter.is_file():
-                exporter = source_workspace / "tools/bazel/metadata/export_rust_project.py"
-            if not exporter.is_file():
-                parser.error(f"rust-project exporter not found: {exporter}")
-            status = subprocess.call(
-                [
-                    sys.executable,
-                    str(exporter),
-                    "--events",
-                    str(rust_project_bep),
-                    "--workspace",
-                    str(source_workspace),
-                    "--execroot",
-                    str(output_base / "execroot/_main"),
-                    "--output-base",
-                    str(output_base),
-                    "--sysroot",
-                    config["repositories"]["aos_tools"],
-                    "--output",
-                    str(options.rust_project_output),
-                ],
-                cwd=source_workspace,
-                env=environment,
+            status = export_rust_project(
+                parser, options, config, source_workspace, output_base, rust_project_bep, environment
             )
     finally:
         after = resource.getrusage(resource.RUSAGE_CHILDREN)
         if options.metrics:
-            options.metrics.write_text(json.dumps({
-                "schema_version": 1,
-                "started_unix_ns": started_ns,
-                "finished_unix_ns": time.time_ns(),
-                "wall_seconds": time.monotonic() - started,
-                "user_seconds": after.ru_utime - before.ru_utime,
-                "system_seconds": after.ru_stime - before.ru_stime,
-                "peak_rss_kib": after.ru_maxrss,
-                "server_before": server_before,
-                "server_after": server_usage(output_base) if not batch else None,
-                "output_base": str(output_base),
-                "disk_cache": str(options.cache) if options.cache else None,
-                "remote_socket": str(options.remote_socket) if options.remote_socket else None,
-                "remote_exec": options.remote_exec,
-                "bazel_version": config["bazel_version"],
-                "command": command,
-            }, indent=2, sort_keys=True) + "\n")
+            write_metrics(
+                options, config, output_base, batch, command,
+                started_ns, started, before, after, server_before,
+            )
         output_lock.close()
     raise SystemExit(status)
 

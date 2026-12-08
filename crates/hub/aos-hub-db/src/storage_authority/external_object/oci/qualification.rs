@@ -413,6 +413,7 @@ impl ExternalOciAcceptance {
     /// # Errors
     /// Refuses controlled evidence, stale cutoff, changed runtime/profile or
     /// a signature not verified by the separately trusted reviewer public key.
+    #[allow(clippy::too_many_arguments)]
     pub fn require_production(
         &self,
         trusted_public_hex: &str,

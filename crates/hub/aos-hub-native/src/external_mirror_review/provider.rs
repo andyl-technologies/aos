@@ -38,8 +38,7 @@ pub(super) fn validate_projection(
             && !observed.versioned_conditional_range_read
             && !observed.versioned_multipart_complete
             && installed.maximum_conditional_read_bytes.get() as u64 == maximum
-            && maximum >= MIRROR_PART_BYTES
-            && maximum <= 64 * 1024 * 1024
+            && (MIRROR_PART_BYTES..=64 * 1024 * 1024).contains(&maximum)
             && installed.strong_conditional_read
                 == observed.protected_versionless.strong_conditional_range_read
             && installed.strong_conditional_read

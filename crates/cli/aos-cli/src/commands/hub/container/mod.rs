@@ -1,0 +1,765 @@
+//! Hub OCI container administration commands.
+//!
+//! Container inventory, provenance, retention, and garbage collection are
+//! dispatched through their own bounded Connect service rather than the broad
+//! Hub topology surface.
+
+mod gc;
+mod purge_fence;
+mod tags;
+mod untracked;
+
+use anyhow::{Context as _, Result};
+
+use aos_cli_ui::output::Printer;
+use aos_hub_client::hub_rpc as Method;
+use aos_hub_client::{HubClient, hub_types};
+
+use crate::cli::{
+    HubAccessArgs, HubContainerCmd, HubContainerLayerCmd, HubContainerManifestCmd,
+    HubContainerNamespaceCmd, HubContainerNamespaceToggleCmd, HubContainerPlatformCmd,
+    HubContainerProvenanceCmd, HubContainerPublicationCmd, HubContainerReferrerCmd,
+    HubContainerRepositoryCmd, HubContainerRepositoryCreateCmd, HubContainerRepositoryDeleteCmd,
+    HubContainerRepositoryUpdateCmd, HubContainerRetentionCmd, HubContainerRetentionSetCmd,
+};
+
+use super::{
+    container_hub_client, parse_duration_seconds, topology_apply, topology_plan, topology_read,
+};
+
+/// Runs one Hub container-administration command.
+///
+/// # Errors
+///
+/// Returns an error when command inputs are incomplete, a reviewed mutation
+/// fails validation, or the Hub rejects the Connect request.
+pub(crate) async fn run(printer: &Printer, command: &HubContainerCmd) -> Result<()> {
+    match command {
+        HubContainerCmd::Repository { command } => repository(printer, command).await,
+        HubContainerCmd::Tag { command } => tags::run(printer, command).await,
+        HubContainerCmd::Manifest { command } => manifest(printer, command).await,
+        HubContainerCmd::Platform { command } => platform(printer, command).await,
+        HubContainerCmd::Layer { command } => layer(printer, command).await,
+        HubContainerCmd::Referrer { command } => referrer(printer, command).await,
+        HubContainerCmd::Publication { command } => publication(printer, command).await,
+        HubContainerCmd::Provenance { command } => provenance(printer, command).await,
+        HubContainerCmd::Retention { command } => retention(printer, command).await,
+        HubContainerCmd::Gc { command } => gc::run(printer, command).await,
+        HubContainerCmd::Namespace { command } => namespace(printer, command).await,
+    }
+}
+
+pub(super) async fn client(access: &HubAccessArgs) -> Result<HubClient> {
+    container_hub_client(access).await
+}
+
+pub(super) fn apply_request(
+    plan_id: &str,
+    idempotency_key: &str,
+    confirmation_hash: &str,
+) -> hub_types::ApplyContainerMutationRequest {
+    hub_types::ApplyContainerMutationRequest {
+        plan_id: plan_id.into(),
+        idempotency_key: idempotency_key.into(),
+        confirmation_hash: confirmation_hash.into(),
+    }
+}
+
+/// Handles `aos hub registry container namespace …`.
+async fn namespace(printer: &Printer, command: &HubContainerNamespaceCmd) -> Result<()> {
+    match command {
+        HubContainerNamespaceCmd::Show { access, registry } => {
+            let client = client(access).await?;
+            topology_read::<_, hub_types::ContainerNamespaceResponse>(
+                printer,
+                &client,
+                Method::GetContainerNamespace,
+                &hub_types::GetContainerNamespaceRequest {
+                    registry: registry.clone(),
+                },
+            )
+            .await
+        }
+        HubContainerNamespaceCmd::Enable { command } => {
+            namespace_mutation(printer, command, true).await
+        }
+        HubContainerNamespaceCmd::Disable { command } => {
+            namespace_mutation(printer, command, false).await
+        }
+    }
+}
+
+/// Plans or applies one namespace exposure change.
+///
+/// The current resource version is read from the Hub unless `--if-version`
+/// pins it, so an operator can enable or disable without a prior show.
+async fn namespace_mutation(
+    printer: &Printer,
+    command: &HubContainerNamespaceToggleCmd,
+    enabled: bool,
+) -> Result<()> {
+    match command {
+        HubContainerNamespaceToggleCmd::Plan {
+            request,
+            registry,
+            if_version,
+        } => {
+            let client = client(&request.access).await?;
+            let expected_resource_version = match if_version.clone() {
+                Some(version) => version,
+                None => {
+                    let current: hub_types::ContainerNamespaceResponse = client
+                        .call_topology(
+                            Method::GetContainerNamespace,
+                            &hub_types::GetContainerNamespaceRequest {
+                                registry: registry.clone(),
+                            },
+                        )
+                        .await?;
+                    current
+                        .namespace
+                        .context("the Hub returned no container namespace")?
+                        .resource_version
+                }
+            };
+            topology_plan(
+                printer,
+                &client,
+                Method::PlanSetContainerNamespace,
+                &hub_types::PlanSetContainerNamespaceRequest {
+                    registry: registry.clone(),
+                    enabled,
+                    expected_resource_version,
+                    idempotency_key: request.idempotency_key.clone(),
+                },
+                &request.idempotency_key,
+            )
+            .await
+        }
+        HubContainerNamespaceToggleCmd::Apply(apply) => {
+            let client = client(&apply.access).await?;
+            topology_apply::<_, hub_types::ContainerNamespaceResponse, _>(
+                printer,
+                &client,
+                Method::SetContainerNamespace,
+                apply,
+                |plan_id, idempotency_key, confirmation_hash| hub_types::ApplyTopologyPlanRequest {
+                    plan_id: plan_id.into(),
+                    idempotency_key: idempotency_key.into(),
+                    confirmation_hash: confirmation_hash.into(),
+                },
+            )
+            .await
+        }
+    }
+}
+
+fn get_container_platform_request(
+    registry: String,
+    repository: String,
+    root_digest: String,
+    selector: &str,
+    os_version: Option<&str>,
+    os_features: Vec<String>,
+) -> Result<hub_types::GetContainerPlatformRequest> {
+    let (operating_system, architecture, variant) = parse_platform(selector)?;
+    Ok(hub_types::GetContainerPlatformRequest {
+        registry,
+        repository,
+        root_digest,
+        operating_system,
+        architecture,
+        variant,
+        os_version: os_version.unwrap_or_default().to_string(),
+        os_features,
+    })
+}
+
+async fn repository(printer: &Printer, command: &HubContainerRepositoryCmd) -> Result<()> {
+    match command {
+        HubContainerRepositoryCmd::List {
+            access,
+            registry,
+            repository_prefix,
+            pagination,
+        } => {
+            let client = client(access).await?;
+            topology_read::<_, hub_types::ListContainerRepositoriesResponse>(
+                printer,
+                &client,
+                Method::ListContainerRepositories,
+                &hub_types::ListContainerRepositoriesRequest {
+                    registry: registry.clone(),
+                    repository_prefix: repository_prefix.clone().unwrap_or_default(),
+                    lifecycle_state: String::new(),
+                    page_size: pagination.page_size.unwrap_or_default(),
+                    page_token: pagination.page_token.clone().unwrap_or_default(),
+                },
+            )
+            .await
+        }
+        HubContainerRepositoryCmd::Show {
+            access,
+            registry,
+            repository,
+        } => {
+            let client = client(access).await?;
+            topology_read::<_, hub_types::ContainerRepositoryResponse>(
+                printer,
+                &client,
+                Method::GetContainerRepository,
+                &hub_types::GetContainerRepositoryRequest {
+                    registry: registry.clone(),
+                    repository: repository.clone(),
+                },
+            )
+            .await
+        }
+        HubContainerRepositoryCmd::Create { command } => match command {
+            HubContainerRepositoryCreateCmd::Plan {
+                request,
+                registry,
+                repository,
+                description,
+                if_version,
+            } => {
+                let client = client(&request.access).await?;
+                topology_plan(
+                    printer,
+                    &client,
+                    Method::PlanCreateContainerRepository,
+                    &hub_types::PlanCreateContainerRepositoryRequest {
+                        registry: registry.clone(),
+                        repository: repository.clone(),
+                        description: description.clone().unwrap_or_default(),
+                        expected_resource_version: if_version.clone().unwrap_or_default(),
+                        idempotency_key: request.idempotency_key.clone(),
+                    },
+                    &request.idempotency_key,
+                )
+                .await
+            }
+            HubContainerRepositoryCreateCmd::Apply(apply) => {
+                let client = client(&apply.access).await?;
+                topology_apply::<_, hub_types::ContainerRepositoryResponse, _>(
+                    printer,
+                    &client,
+                    Method::CreateContainerRepository,
+                    apply,
+                    apply_request,
+                )
+                .await
+            }
+        },
+        HubContainerRepositoryCmd::Update { command } => match command {
+            HubContainerRepositoryUpdateCmd::Plan {
+                request,
+                registry,
+                repository,
+                description,
+                clear_description,
+                if_version,
+            } => {
+                anyhow::ensure!(
+                    description.is_some() || *clear_description,
+                    "repository update requires --description or --clear-description"
+                );
+                let client = client(&request.access).await?;
+                topology_plan(
+                    printer,
+                    &client,
+                    Method::PlanUpdateContainerRepository,
+                    &hub_types::PlanUpdateContainerRepositoryRequest {
+                        registry: registry.clone(),
+                        repository: repository.clone(),
+                        description: description.clone().unwrap_or_default(),
+                        update_mask: vec!["description".into()],
+                        expected_resource_version: if_version.clone().unwrap_or_default(),
+                        idempotency_key: request.idempotency_key.clone(),
+                    },
+                    &request.idempotency_key,
+                )
+                .await
+            }
+            HubContainerRepositoryUpdateCmd::Apply(apply) => {
+                let client = client(&apply.access).await?;
+                topology_apply::<_, hub_types::ContainerRepositoryResponse, _>(
+                    printer,
+                    &client,
+                    Method::UpdateContainerRepository,
+                    apply,
+                    apply_request,
+                )
+                .await
+            }
+        },
+        HubContainerRepositoryCmd::Delete { command } => match command {
+            HubContainerRepositoryDeleteCmd::Plan {
+                request,
+                registry,
+                repository,
+                if_version,
+            } => {
+                let client = client(&request.access).await?;
+                topology_plan(
+                    printer,
+                    &client,
+                    Method::PlanDeleteContainerRepository,
+                    &hub_types::PlanDeleteContainerRepositoryRequest {
+                        registry: registry.clone(),
+                        repository: repository.clone(),
+                        expected_resource_version: if_version.clone().unwrap_or_default(),
+                        idempotency_key: request.idempotency_key.clone(),
+                    },
+                    &request.idempotency_key,
+                )
+                .await
+            }
+            HubContainerRepositoryDeleteCmd::Apply(apply) => {
+                let client = client(&apply.access).await?;
+                topology_apply::<_, hub_types::ContainerDeletionResponse, _>(
+                    printer,
+                    &client,
+                    Method::DeleteContainerRepository,
+                    apply,
+                    apply_request,
+                )
+                .await
+            }
+        },
+    }
+}
+
+async fn manifest(printer: &Printer, command: &HubContainerManifestCmd) -> Result<()> {
+    let HubContainerManifestCmd::Show {
+        access,
+        registry,
+        repository,
+        reference,
+    } = command;
+    let client = client(access).await?;
+    if reference.starts_with("sha256:") {
+        topology_read::<_, hub_types::ContainerManifestResponse>(
+            printer,
+            &client,
+            Method::GetContainerManifest,
+            &hub_types::GetContainerManifestRequest {
+                registry: registry.clone(),
+                repository: repository.clone(),
+                digest: reference.clone(),
+            },
+        )
+        .await
+    } else {
+        topology_read::<_, hub_types::ContainerTagResolutionResponse>(
+            printer,
+            &client,
+            Method::ResolveContainerTag,
+            &hub_types::ResolveContainerTagRequest {
+                registry: registry.clone(),
+                repository: repository.clone(),
+                tag: reference.clone(),
+                operating_system: String::new(),
+                architecture: String::new(),
+                variant: String::new(),
+                os_version: String::new(),
+                os_features: Vec::new(),
+            },
+        )
+        .await
+    }
+}
+
+fn parse_platform(value: &str) -> Result<(String, String, String)> {
+    let parts = value.split('/').collect::<Vec<_>>();
+    anyhow::ensure!(
+        matches!(parts.as_slice(), [_, _] | [_, _, _]) && parts.iter().all(|part| !part.is_empty()),
+        "platform must be OS/ARCHITECTURE[/VARIANT]"
+    );
+    Ok((
+        parts[0].into(),
+        parts[1].into(),
+        parts.get(2).copied().unwrap_or_default().into(),
+    ))
+}
+
+async fn platform(printer: &Printer, command: &HubContainerPlatformCmd) -> Result<()> {
+    match command {
+        HubContainerPlatformCmd::List {
+            access,
+            registry,
+            repository,
+            reference,
+            pagination,
+        } => {
+            let client = client(access).await?;
+            topology_read::<_, hub_types::ListContainerPlatformsResponse>(
+                printer,
+                &client,
+                Method::ListContainerPlatforms,
+                &hub_types::ListContainerPlatformsRequest {
+                    registry: registry.clone(),
+                    repository: repository.clone(),
+                    root_digest: reference.clone(),
+                    page_size: pagination.page_size.unwrap_or_default(),
+                    page_token: pagination.page_token.clone().unwrap_or_default(),
+                },
+            )
+            .await
+        }
+        HubContainerPlatformCmd::Show {
+            access,
+            registry,
+            repository,
+            reference,
+            platform,
+            os_version,
+            os_features,
+        } => {
+            let client = client(access).await?;
+            topology_read::<_, hub_types::ContainerPlatformResponse>(
+                printer,
+                &client,
+                Method::GetContainerPlatform,
+                &get_container_platform_request(
+                    registry.clone(),
+                    repository.clone(),
+                    reference.clone(),
+                    platform,
+                    os_version.as_deref(),
+                    os_features.clone(),
+                )?,
+            )
+            .await
+        }
+    }
+}
+
+async fn layer(printer: &Printer, command: &HubContainerLayerCmd) -> Result<()> {
+    match command {
+        HubContainerLayerCmd::List {
+            access,
+            registry,
+            repository,
+            reference,
+            platform,
+            os_version,
+            os_features,
+            pagination,
+        } => {
+            let client = client(access).await?;
+            let manifest_digest = if let Some(platform) = platform {
+                client
+                    .call_topology(
+                        Method::GetContainerPlatform,
+                        &get_container_platform_request(
+                            registry.clone(),
+                            repository.clone(),
+                            reference.clone(),
+                            platform,
+                            os_version.as_deref(),
+                            os_features.clone(),
+                        )?,
+                    )
+                    .await?
+                    .platform
+                    .ok_or_else(|| anyhow::anyhow!("Hub returned no container platform"))?
+                    .manifest_digest
+            } else {
+                reference.clone()
+            };
+            topology_read::<_, hub_types::ListContainerLayersResponse>(
+                printer,
+                &client,
+                Method::ListContainerLayers,
+                &hub_types::ListContainerLayersRequest {
+                    registry: registry.clone(),
+                    repository: repository.clone(),
+                    manifest_digest,
+                    page_size: pagination.page_size.unwrap_or_default(),
+                    page_token: pagination.page_token.clone().unwrap_or_default(),
+                    root_digest: reference.clone(),
+                },
+            )
+            .await
+        }
+        HubContainerLayerCmd::Show {
+            access,
+            registry,
+            repository,
+            root,
+            manifest,
+            digest,
+        } => {
+            let client = client(access).await?;
+            topology_read::<_, hub_types::ContainerLayerResponse>(
+                printer,
+                &client,
+                Method::GetContainerLayer,
+                &hub_types::GetContainerLayerRequest {
+                    registry: registry.clone(),
+                    repository: repository.clone(),
+                    manifest_digest: manifest.clone(),
+                    digest: digest.clone(),
+                    root_digest: root.clone(),
+                },
+            )
+            .await
+        }
+    }
+}
+
+async fn referrer(printer: &Printer, command: &HubContainerReferrerCmd) -> Result<()> {
+    let HubContainerReferrerCmd::List {
+        access,
+        registry,
+        repository,
+        subject,
+        artifact_type,
+        pagination,
+    } = command;
+    let client = client(access).await?;
+    topology_read::<_, hub_types::ListContainerReferrersResponse>(
+        printer,
+        &client,
+        Method::ListContainerReferrers,
+        &hub_types::ListContainerReferrersRequest {
+            registry: registry.clone(),
+            repository: repository.clone(),
+            subject_digest: subject.clone(),
+            artifact_type: artifact_type.clone().unwrap_or_default(),
+            page_size: pagination.page_size.unwrap_or_default(),
+            page_token: pagination.page_token.clone().unwrap_or_default(),
+        },
+    )
+    .await
+}
+
+async fn publication(printer: &Printer, command: &HubContainerPublicationCmd) -> Result<()> {
+    match command {
+        HubContainerPublicationCmd::List {
+            access,
+            registry,
+            repository,
+            state,
+            pagination,
+        } => {
+            let client = client(access).await?;
+            topology_read::<_, hub_types::ListContainerPublicationsResponse>(
+                printer,
+                &client,
+                Method::ListContainerPublications,
+                &hub_types::ListContainerPublicationsRequest {
+                    registry: registry.clone(),
+                    repository: repository.clone().unwrap_or_default(),
+                    state: state.clone().unwrap_or_default(),
+                    page_size: pagination.page_size.unwrap_or_default(),
+                    page_token: pagination.page_token.clone().unwrap_or_default(),
+                },
+            )
+            .await
+        }
+        HubContainerPublicationCmd::Show {
+            access,
+            registry,
+            publication_id,
+        } => {
+            let client = client(access).await?;
+            topology_read::<_, hub_types::ContainerPublication>(
+                printer,
+                &client,
+                Method::GetContainerPublication,
+                &hub_types::GetContainerPublicationRequest {
+                    publication_id: publication_id.clone(),
+                    registry: registry.clone(),
+                },
+            )
+            .await
+        }
+    }
+}
+
+async fn provenance(printer: &Printer, command: &HubContainerProvenanceCmd) -> Result<()> {
+    let HubContainerProvenanceCmd::Show {
+        access,
+        registry,
+        repository,
+        reference,
+        release,
+    } = command;
+    let client = client(access).await?;
+    topology_read::<_, hub_types::ContainerProvenanceResponse>(
+        printer,
+        &client,
+        Method::GetContainerProvenance,
+        &hub_types::GetContainerProvenanceRequest {
+            registry: registry.clone(),
+            repository: repository.clone(),
+            root_digest: reference.clone(),
+            release: release.clone(),
+        },
+    )
+    .await
+}
+
+async fn retention(printer: &Printer, command: &HubContainerRetentionCmd) -> Result<()> {
+    match command {
+        HubContainerRetentionCmd::Show { access, registry } => {
+            let client = client(access).await?;
+            topology_read::<_, hub_types::ContainerRetentionPolicyResponse>(
+                printer,
+                &client,
+                Method::GetContainerRetentionPolicy,
+                &hub_types::GetContainerRetentionPolicyRequest {
+                    registry: registry.clone(),
+                },
+            )
+            .await
+        }
+        HubContainerRetentionCmd::Set { command } => match command {
+            HubContainerRetentionSetCmd::Plan {
+                request,
+                registry,
+                untagged_grace,
+                deleted_tag_history,
+                recent_manual_tag_revisions,
+                retain_referrers,
+                if_version,
+            } => {
+                let client = client(&request.access).await?;
+                let current: hub_types::ContainerRetentionPolicyResponse = client
+                    .call_topology(
+                        Method::GetContainerRetentionPolicy,
+                        &hub_types::GetContainerRetentionPolicyRequest {
+                            registry: registry.clone(),
+                        },
+                    )
+                    .await?;
+                let mut desired = current
+                    .policy
+                    .context("the Hub returned no container retention policy")?;
+                if let Some(value) = untagged_grace {
+                    desired.untagged_grace_period_secs = duration(value, "--untagged-grace")?;
+                }
+                if let Some(value) = deleted_tag_history {
+                    desired.deleted_tag_history_period_secs =
+                        duration(value, "--deleted-tag-history")?;
+                }
+                if let Some(value) = recent_manual_tag_revisions {
+                    desired.recent_manual_tag_revisions = *value;
+                }
+                if let Some(value) = retain_referrers {
+                    desired.retain_referrers = value == "enabled";
+                }
+                topology_plan(
+                    printer,
+                    &client,
+                    Method::PlanSetContainerRetentionPolicy,
+                    &hub_types::PlanSetContainerRetentionPolicyRequest {
+                        registry: registry.clone(),
+                        expected_resource_version: if_version
+                            .clone()
+                            .unwrap_or_else(|| desired.resource_version.clone()),
+                        policy: Some(desired),
+                        idempotency_key: request.idempotency_key.clone(),
+                    },
+                    &request.idempotency_key,
+                )
+                .await
+            }
+            HubContainerRetentionSetCmd::Apply(apply) => {
+                let client = client(&apply.access).await?;
+                topology_apply::<_, hub_types::ContainerRetentionPolicyResponse, _>(
+                    printer,
+                    &client,
+                    Method::SetContainerRetentionPolicy,
+                    apply,
+                    apply_request,
+                )
+                .await
+            }
+        },
+    }
+}
+
+fn duration(value: &str, flag: &str) -> Result<u64> {
+    u64::try_from(parse_duration_seconds(value, flag)?)
+        .with_context(|| format!("{flag} must not be negative"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::tags::plan_unset_container_tag_request;
+    use super::untracked::repair_untracked_apply_request;
+    use super::{get_container_platform_request, parse_platform};
+
+    #[test]
+    fn platform_selector_is_exact() {
+        assert_eq!(
+            parse_platform("linux/amd64").unwrap(),
+            ("linux".into(), "amd64".into(), String::new())
+        );
+        assert_eq!(
+            parse_platform("linux/arm64/v8").unwrap(),
+            ("linux".into(), "arm64".into(), "v8".into())
+        );
+        assert!(parse_platform("linux").is_err());
+        assert!(parse_platform("linux//v8").is_err());
+        assert!(parse_platform("linux/arm64/v8/extra").is_err());
+    }
+
+    #[test]
+    fn manual_tag_unset_request_preserves_both_cas_inputs() {
+        let request = plan_unset_container_tag_request(
+            "andyl/main".to_string(),
+            "aos".to_string(),
+            "manual".to_string(),
+            "7".to_string(),
+            "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc".to_string(),
+            "unset-retry".to_string(),
+        );
+
+        assert_eq!(request.expected_resource_version, "7");
+        assert_eq!(
+            request.expected_digest,
+            "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+        );
+        assert_eq!(request.idempotency_key, "unset-retry");
+    }
+
+    #[test]
+    fn complete_platform_request_preserves_ordered_oci_identity() {
+        let request = get_container_platform_request(
+            "andyl/main".to_string(),
+            "aos".to_string(),
+            "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string(),
+            "windows/amd64",
+            Some("10.0.20348.2402"),
+            vec!["win32k".to_string(), "containers".to_string()],
+        )
+        .unwrap();
+
+        assert_eq!(request.operating_system, "windows");
+        assert_eq!(request.architecture, "amd64");
+        assert_eq!(request.os_version, "10.0.20348.2402");
+        assert_eq!(request.os_features, ["win32k", "containers"]);
+    }
+
+    #[test]
+    fn untracked_repair_apply_preserves_review_and_cas_identity() {
+        let request = repair_untracked_apply_request(
+            "repair-plan",
+            "repair-apply-key",
+            "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "1".to_string(),
+        );
+
+        assert_eq!(request.plan_id, "repair-plan");
+        assert_eq!(request.idempotency_key, "repair-apply-key");
+        assert_eq!(
+            request.confirmation_hash,
+            "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        );
+        assert_eq!(request.expected_resource_version, "1");
+    }
+}

@@ -431,6 +431,7 @@ impl RpcService {
             }
             retry_names.push(name);
         }
+        #[allow(clippy::type_complexity)]
         let mut normalized_groups: Vec<(String, Option<(i64, i64)>, Vec<String>)> = Vec::new();
         let (kind, boundary, allow_remote_fallback) = match desired.selector.as_ref() {
             Some(pb::placement_policy_revision_spec::Selector::OrderedFailover(policy)) => {

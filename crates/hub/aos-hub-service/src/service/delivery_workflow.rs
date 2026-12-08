@@ -178,14 +178,12 @@ impl RpcService {
         intent.audiences.dedup();
         if let Some(pb::delivery_destination_intent::Endpoint::NewEndpoint(input)) =
             intent.endpoint.as_mut()
-        {
-            if let Some(pb::delivery_endpoint_input::HostnameSource::Hostname(hostname)) =
+            && let Some(pb::delivery_endpoint_input::HostnameSource::Hostname(hostname)) =
                 input.hostname_source.as_mut()
             {
                 *hostname = aos_hub_db::db::canonical_delivery_hostname(hostname)
                     .map_err(|error| RpcError::invalid(format!("hostname: {error:#}")))?;
             }
-        }
         let (surface, scope) = self
             .managed_route_surface(auth, intent.surface.clone())
             .await?;
@@ -766,17 +764,16 @@ impl RpcService {
             .await
             .map_err(RpcError::internal)?
             .ok_or_else(|| RpcError::not_found("delivery route"))?;
-        if let Some(expected) = &progress.route_identity {
-            if route.configuration_generation != Some(expected.generation)
+        if let Some(expected) = &progress.route_identity
+            && (route.configuration_generation != Some(expected.generation)
                 || route.configuration_digest.as_deref() != Some(expected.digest.as_str())
-                || route.resource_version != expected.resource_version
+                || route.resource_version != expected.resource_version)
             {
                 return Err(RpcError::FailedPrecondition(
                     "delivery route changed outside this workflow; create a new destination plan"
                         .into(),
                 ));
             }
-        }
         Ok(DeliveryActivationRoute {
             route_id: route.id,
             generation: route
@@ -844,8 +841,8 @@ impl RpcService {
                 ],
             }
         };
-        if !ready && !progress.active {
-            if let Some(pb::delivery_destination_intent::Endpoint::ExistingEndpoint(reference)) =
+        if !ready && !progress.active
+            && let Some(pb::delivery_destination_intent::Endpoint::ExistingEndpoint(reference)) =
                 &seal.intent.endpoint
             {
                 let observed = self
@@ -869,7 +866,6 @@ impl RpcService {
                     );
                 }
             }
-        }
         let mut operations = BTreeMap::new();
         for (step, operation_id) in &progress.operations {
             if let Some(operation) = self

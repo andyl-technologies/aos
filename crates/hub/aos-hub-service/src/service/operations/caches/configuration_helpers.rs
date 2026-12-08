@@ -86,8 +86,8 @@ impl RpcService {
         if cache.deleted_at.is_some() {
             return Err(RpcError::not_found("cache"));
         }
-        if let Some(org_id) = cache.org_id {
-            if !self
+        if let Some(org_id) = cache.org_id
+            && !self
                 .db
                 .org_is_active(org_id)
                 .await
@@ -95,7 +95,6 @@ impl RpcService {
             {
                 return Err(RpcError::not_found("cache"));
             }
-        }
         if cache.visibility == "public" {
             aos_hub_db::hybrid_ingress::observation::record_existing_check(
                 "cache_public_read_policy",
@@ -122,8 +121,8 @@ impl RpcService {
                 if cache.deleted_at.is_some() {
                     return Err(RpcError::not_found("cache"));
                 }
-                if let Some(org_id) = cache.org_id {
-                    if !self
+                if let Some(org_id) = cache.org_id
+                    && !self
                         .db
                         .org_is_active(org_id)
                         .await
@@ -131,7 +130,6 @@ impl RpcService {
                     {
                         return Err(RpcError::not_found("cache"));
                     }
-                }
                 if cache.visibility == "public" {
                     aos_hub_db::hybrid_ingress::observation::record_existing_check(
                         "cache_public_read_policy",
@@ -177,8 +175,8 @@ impl RpcService {
                 if cache.deleted_at.is_some() {
                     return Err(RpcError::not_found("cache"));
                 }
-                if let Some(org_id) = cache.org_id {
-                    if !self
+                if let Some(org_id) = cache.org_id
+                    && !self
                         .db
                         .org_is_active(org_id)
                         .await
@@ -186,7 +184,6 @@ impl RpcService {
                     {
                         return Err(RpcError::not_found("cache"));
                     }
-                }
                 Ok(())
             }
         }
@@ -530,7 +527,7 @@ impl RpcService {
         .map_err(RpcError::surface_read)?
         {
             PlacementReadOutcome::Found(read) => {
-                return Ok(Some(SurfaceObjectResponse {
+                Ok(Some(SurfaceObjectResponse {
                     bytes: read.value,
                     content_type: keymap::content_type(path),
                     cache_control: if cache.visibility == "public" {
@@ -540,9 +537,9 @@ impl RpcService {
                     },
                     vary: (cache.visibility != "public").then_some("Authorization, Cookie"),
                     redirect: None,
-                }));
+                }))
             }
-            PlacementReadOutcome::NotFound => return Ok(None),
+            PlacementReadOutcome::NotFound => Ok(None),
         }
     }
 

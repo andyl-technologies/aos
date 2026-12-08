@@ -22,6 +22,7 @@ pub const MAX_HYBRID_OCI_PROJECTION_BYTES: usize = 60 * 1024;
     deny_unknown_fields,
     try_from = "ClosedDocument"
 )]
+#[allow(clippy::large_enum_variant)]
 pub enum HybridOciDocumentProjection {
     /// Validated OCI or Docker manifest, retaining descriptor metadata.
     Manifest(ImageManifest),
@@ -451,6 +452,7 @@ fn validate_projected_document(document: &HybridOciDocumentProjection) -> Result
     rename_all = "snake_case",
     deny_unknown_fields
 )]
+#[allow(clippy::large_enum_variant)]
 enum ClosedDocument {
     Manifest(ClosedManifest),
     Index(ClosedIndex),

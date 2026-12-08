@@ -21,11 +21,10 @@
 //! wasm32 Worker (whose R2 futures are `?Send`).
 
 use aos_hub_model::storage::DocumentationInspection;
-use aos_hub_model::storage::MAX_CACHE_NARINFO_BYTES;
 use aos_hub_model::storage::WORKER_MAX_SURFACE_LIST_CURSOR_BYTES;
 use std::collections::BTreeMap;
 
-use anyhow::{bail, Context as _, Result};
+use anyhow::{Context as _, Result, bail};
 use futures_util::TryStreamExt as _;
 use sha2::{Digest as _, Sha256};
 
@@ -373,6 +372,7 @@ pub struct SurfaceInventoryHashChunk {
 ///
 /// Mirrors the native hub's surface reader so the relocated read logic (facade,
 /// git walk) is single-source across both deployments.
+#[allow(clippy::too_many_arguments)]
 #[cfg_attr(not(target_arch = "wasm32"), async_trait::async_trait)]
 #[cfg_attr(target_arch = "wasm32", async_trait::async_trait(?Send))]
 pub trait SurfaceFetch: BackendBounds {
@@ -1193,6 +1193,22 @@ pub trait SurfaceProvider: BackendBounds {
     }
 }
 
+/// Parses an HTTP `Content-Range` header of the form `bytes start-end/total`.
+///
+/// Returns `(start, end, total)` when all three components are valid unsigned
+/// 64-bit integers.
+#[must_use]
+pub fn parse_content_range(value: &str) -> Option<(u64, u64, u64)> {
+    let rest = value.trim().strip_prefix("bytes ")?;
+    let (range, total) = rest.split_once('/')?;
+    let (start, end) = range.split_once('-')?;
+    Some((
+        start.trim().parse().ok()?,
+        end.trim().parse().ok()?,
+        total.trim().parse().ok()?,
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1452,10 +1468,12 @@ mod tests {
             declared: 8,
             body: b"abc".to_vec(),
         };
-        assert!(mismatched
-            .inventory_chunk_bounded("object", 2, 8, 3)
-            .await
-            .is_err());
+        assert!(
+            mismatched
+                .inventory_chunk_bounded("object", 2, 8, 3)
+                .await
+                .is_err()
+        );
     }
 
     #[tokio::test]
@@ -1484,5 +1502,14 @@ mod tests {
         assert_eq!(evidence.size, 4);
         let expected: [u8; 32] = Sha256::digest([7; 4]).into();
         assert_eq!(evidence.sha256, expected);
+    }
+
+    #[test]
+    fn parse_content_range_parses_valid_headers_and_rejects_malformed() {
+        assert_eq!(parse_content_range("bytes 0-9/100"), Some((0, 9, 100)));
+        assert_eq!(parse_content_range(" bytes 10-19/20 "), Some((10, 19, 20)));
+        assert_eq!(parse_content_range("bytes */100"), None);
+        assert_eq!(parse_content_range("items 0-9/100"), None);
+        assert_eq!(parse_content_range("bytes 0-9/*"), None);
     }
 }

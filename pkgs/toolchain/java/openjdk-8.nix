@@ -32,6 +32,7 @@
   openjdk-7,
   bootstrapTools,
 }: let
+  darwinToolsLib = import ./_darwin-tools;
   isDarwinCross = stdenv.isCross && stdenv.hostPlatform.isDarwin;
   isLinuxCross = stdenv.isCross && stdenv.hostPlatform.isLinux;
   platformTools =
@@ -335,53 +336,11 @@ in
               LDDEOF
                 chmod +x $TOOLS/ldd
 
-                # OpenJDK's macOS build clears Finder/resource-fork
-                # attributes from copied image files. The build itself runs
-                # on Linux, so provide the same list/clear operations through
-                # Python's native extended-attribute API rather than requiring
-                # an ambient host xattr tool.
-                cat > $TOOLS/xattr << 'XATTREOF'
-              #!${buildTools.python3}/bin/python3
-              import os
-              import sys
-
-
-              def main():
-                  flags = sys.argv[1] if len(sys.argv) > 1 else ""
-                  operations = set(flags[1:]) if flags.startswith("-") else set()
-                  if (
-                      len(sys.argv) != 3
-                      or not operations.intersection({"c", "l"})
-                      or not operations.issubset({"c", "l", "s"})
-                  ):
-                      print("usage: xattr -c|-l [-s] path", file=sys.stderr)
-                      return 2
-
-                  path = sys.argv[2]
-                  follow_symlinks = "s" not in operations
-                  try:
-                      names = os.listxattr(path, follow_symlinks=follow_symlinks)
-                      if "l" in operations:
-                          for name in names:
-                              value = os.getxattr(
-                                  path, name, follow_symlinks=follow_symlinks
-                              )
-                              print(f"{name}: {value!r}")
-                      else:
-                          for name in names:
-                              os.removexattr(
-                                  path, name, follow_symlinks=follow_symlinks
-                              )
-                  except OSError as error:
-                      print(f"xattr: {path}: {error}", file=sys.stderr)
-                      return 1
-                  return 0
-
-
-              if __name__ == "__main__":
-                  sys.exit(main())
-              XATTREOF
-                chmod +x $TOOLS/xattr
+                # Install Linux-hosted xattr shim for Darwin image cleanup.
+                ${darwinToolsLib.installXattr {
+                inherit buildTools;
+                dest = "$TOOLS/xattr";
+              }}
 
                 # The old configure harness asks xcodebuild only for a
                 # historical version gate and the active SDK path. Report
@@ -403,46 +362,11 @@ in
               XCODEBUILDEOF
                 chmod +x $TOOLS/xcodebuild
 
-                # HotSpot's ADLC executable is a Linux build-time generator,
-                # despite being configured inside the target VM build. Keep it
-                # on the native compiler and strip only target-driver state
-                # which cannot apply to a Linux executable.
-                cat > $TOOLS/native-cxx << 'NATIVECXXEOF'
-              #!${buildTools.bash}/bin/bash
-              native_hardening=
-              for token in $AOS_HARDENING_ENABLE; do
-                case "$token" in
-                  pacret) ;;
-                  *) native_hardening="$native_hardening $token" ;;
-                esac
-              done
-              export AOS_HARDENING_ENABLE="$native_hardening"
-              unset AOS_TARGET_ARCH AOS_TARGET_PLATFORM
-              unset C_INCLUDE_PATH CPLUS_INCLUDE_PATH LIBRARY_PATH
-              unset MACOSX_DEPLOYMENT_TARGET NIX_CFLAGS_COMPILE NIX_CFLAGS_LINK NIX_LDFLAGS SDKROOT
-
-              native_args=()
-              skip_next=false
-              for arg in "$@"; do
-                if $skip_next; then
-                  skip_next=false
-                  continue
-                fi
-                case "$arg" in
-                  -arch|-framework|-isysroot)
-                    skip_next=true
-                    ;;
-                  -flimit-debug-info|-Qunused-arguments|-mbranch-protection=pac-ret|-mstack-alignment=*|-mmacosx-version-min=*|-stdlib=libc++|--sysroot=*|-Wno-format)
-                    ;;
-                  *)
-                    native_args+=("$arg")
-                    ;;
-                esac
-              done
-
-              exec ${buildTools.cc}/bin/c++ "''${native_args[@]}" -std=gnu++98
-              NATIVECXXEOF
-                chmod +x $TOOLS/native-cxx
+                # HotSpot's ADLC executable is a Linux build-time generator.
+                ${darwinToolsLib.installNativeCxx {
+                inherit buildTools;
+                dest = "$TOOLS/native-cxx";
+              }}
                 export PATH="$TOOLS:$PATH"
             ''
             else ''
@@ -1189,86 +1113,13 @@ in
             # Stage 3: Configure final build (generates new spec.gmk)
             make JOBS="$NIX_BUILD_CORES" stamps/icedtea-configure.stamp || make JOBS="$NIX_BUILD_CORES" stamps/icedtea-stage2-configure.stamp || true${lib.optionalString isDarwinCross ''
 
-              # IcedTea's crypto-policy check normally executes the newly built
-              # JDK. A Darwin Mach-O cannot run on the Linux builder, so preserve
-              # the check in two parts: validate the target image's policy and
-              # class archives statically, then run the same test class with the
-              # source-identical native OpenJDK 8 build JDK. Replace the original
-              # target invocation fail-closed so an upstream rule change cannot
-              # silently weaken this check.
-              ${buildTools.python3}/bin/python3 - <<'PY'
-              from pathlib import Path
-
-              makefile = Path("Makefile")
-              original = (
-                  "\tif [ -e $(BUILD_SDK_DIR)/bin/java ] ; then \\\n"
-                  "\t  $(BUILD_SDK_DIR)/bin/java -cp $(CRYPTO_CHECK_BUILD_DIR) TestCryptoLevel ; \\\n"
-                  "\tfi\n"
-              )
-              replacement = (
-                  "\ttest -x $(BUILD_SDK_DIR)/bin/java\n"
-                  "\ttest -f $(BUILD_SDK_DIR)/jre/lib/jce.jar\n"
-                  "\t${buildTools.unzip}/bin/unzip -Z1 $(BUILD_SDK_DIR)/jre/lib/jce.jar | "
-                  "${buildTools.grep}/bin/grep -Fx javax/crypto/JceSecurity.class\n"
-                  "\t${buildTools.unzip}/bin/unzip -Z1 $(BUILD_SDK_DIR)/jre/lib/jce.jar | "
-                  "${buildTools.grep}/bin/grep -Fx javax/crypto/CryptoAllPermission.class\n"
-                  "\ttest -f $(BUILD_SDK_DIR)/jre/lib/security/policy/unlimited/local_policy.jar\n"
-                  "\t${buildTools.unzip}/bin/unzip -p "
-                  "$(BUILD_SDK_DIR)/jre/lib/security/policy/unlimited/local_policy.jar "
-                  "default_local.policy | ${buildTools.grep}/bin/grep -Fq "
-                  "'permission javax.crypto.CryptoAllPermission;'\n"
-                  "\t${buildTools.grep}/bin/grep -Fx crypto.policy=unlimited "
-                  "$(BUILD_SDK_DIR)/jre/lib/security/java.security\n"
-                  "\t${bootstrapJdk}/bin/java -cp $(CRYPTO_CHECK_BUILD_DIR) TestCryptoLevel\n"
-              )
-              archive_original = (
-                  "\tif [ -e $(BUILD_SDK_DIR)/bin/java ] ; then \\\n"
-                  "\t  if test \"x$(INSTALL_ARCH_DIR)\" != \"xppc64\" -a \\\n"
-                  "\t  \"x$(INSTALL_ARCH_DIR)\" != \"xppc64le\" ; then \\\n"
-                  "\t    $(BUILD_SDK_DIR)/bin/java -Xshare:dump ; \\\n"
-                  "\t  fi ; \\\n"
-                  "\tfi\n"
-              )
-              archive_replacement = (
-                  # A CDS archive encodes target VM addresses and therefore can
-                  # only be generated by running the Mach-O VM. Keep CDS compiled
-                  # into the target and exercise archive generation and loading
-                  # with the source-identical native VM; the Darwin runtime can
-                  # generate its own archive when it executes on Darwin.
-                  "\ttest -x $(BUILD_SDK_DIR)/bin/java\n"
-                  "\ttest -f $(BUILD_SDK_DIR)/jre/lib/rt.jar\n"
-                  "\ttest -f $(BUILD_SDK_DIR)/jre/lib/server/libjvm.dylib\n"
-                  "\t${buildTools.grep}/bin/grep -a -Fq DumpSharedSpaces "
-                  "$(BUILD_SDK_DIR)/jre/lib/server/libjvm.dylib\n"
-                  "\t${buildTools.grep}/bin/grep -a -Fq UseSharedSpaces "
-                  "$(BUILD_SDK_DIR)/jre/lib/server/libjvm.dylib\n"
-                  "\trm -f $(abs_top_builddir)/test/native-classes.jsa\n"
-                  "\t${bootstrapJdk}/bin/java -XX:+UnlockDiagnosticVMOptions "
-                  "-XX:SharedArchiveFile=$(abs_top_builddir)/test/native-classes.jsa "
-                  "-Xshare:dump\n"
-                  "\ttest -s $(abs_top_builddir)/test/native-classes.jsa\n"
-                  "\t${bootstrapJdk}/bin/java -XX:+UnlockDiagnosticVMOptions "
-                  "-XX:SharedArchiveFile=$(abs_top_builddir)/test/native-classes.jsa "
-                  "-Xshare:on -version\n"
-              )
-
-              contents = makefile.read_text()
-              crypto_count = contents.count(original)
-              if crypto_count != 1:
-                  raise SystemExit(
-                      "expected exactly one target check-crypto invocation, "
-                      f"found {crypto_count}"
-                  )
-              archive_count = contents.count(archive_original)
-              if archive_count != 1:
-                  raise SystemExit(
-                      "expected exactly one target CDS archive invocation, "
-                      f"found {archive_count}"
-                  )
-              contents = contents.replace(original, replacement)
-              contents = contents.replace(archive_original, archive_replacement)
-              makefile.write_text(contents)
-              PY
+              # Replace target-executed crypto-policy and CDS archive checks with
+              # static Mach-O/JAR verification plus native-VM execution.
+              ${buildTools.python3}/bin/python3 ${./_openjdk-8/patch.py} \
+                Makefile \
+                ${buildTools.unzip}/bin/unzip \
+                ${buildTools.grep}/bin/grep \
+                ${bootstrapJdk}
             ''}
 
             ${lib.optionalString isDarwinCross "# The native-JDK cross build keeps the complete Nimbus implementation.\n          if false; then\n          "}# Patch nimbus and -z defs for the final build tree too

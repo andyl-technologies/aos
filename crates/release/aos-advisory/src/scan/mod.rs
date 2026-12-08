@@ -15,7 +15,6 @@ use std::time::Duration;
 use anyhow::{Context as _, Result, bail};
 use aos_cli_ui::output::Printer;
 use aos_package_maintenance::presentation::escape_terminal;
-use futures_util::StreamExt as _;
 use reqwest::header::{ACCEPT, USER_AGENT};
 use serde::{Deserialize, Serialize};
 use url::Url;
@@ -26,22 +25,21 @@ use crate::advisory::snapshot::{
     load_snapshot, parse_osv_report,
 };
 use crate::advisory::{CalendarDate, MAX_EXCEPTION_DAYS};
+use crate::osv::{
+    DEFAULT_USER_AGENT as USER_AGENT_VALUE, OsvClient, OsvQueryItem, extract_fixed_version,
+    extract_severity, read_bounded_http_body,
+};
 
 /// Schema identifier for JSON reports produced by `aos maintain advisory scan`.
 pub const ADVISORY_SCAN_SCHEMA: &str = "aos.maintain.advisory-scan/v1";
 /// Default OSV REST API base URL used for live scans.
-pub const DEFAULT_OSV_API_URL: &str = "https://api.osv.dev";
+pub use crate::osv::DEFAULT_OSV_API_URL;
 /// Default GitHub Security Advisory API base URL used for live scans.
 pub const DEFAULT_GHSA_API_URL: &str = "https://api.github.com";
 
-const OSV_BATCH_CHUNK_SIZE: usize = 1000;
-const MAX_BATCH_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
-const MAX_VULN_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
 const MAX_GHSA_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
-const USER_AGENT_VALUE: &str =
-    "aos-maintain/0.1 (+https://github.com/andyl-technologies/aos/issues)";
 
 /// One normalized package target extracted from an SPDX SBOM or native inventory.
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize)]
@@ -423,11 +421,6 @@ fn ecosystem_from_purl(purl: &str) -> Option<String> {
     };
     Some(mapped.to_string())
 }
-
-// ---------------------------------------------------------------------------
-// Live OSV batch + vulnerability detail client
-// ---------------------------------------------------------------------------
-
 
 mod live;
 mod report;

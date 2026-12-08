@@ -44,9 +44,7 @@
 }: let
   version = "12.3.3";
   isDarwin = stdenv.hostPlatform.isDarwin;
-  # MariaDB's CPU-specific sources recognize aarch64 rather than arm64.
-  # Keep the cross toolchain and execution wrapper while using that spelling.
-  linuxCrossCmakeFlags = lib.optionalString (stdenv.isCross && stdenv.hostPlatform.isLinux) " $cmakeFlags -DCMAKE_SYSTEM_PROCESSOR=${stdenv.hostPlatform.parsed.cpu.name}";
+  isLinuxCross = stdenv.isCross && stdenv.hostPlatform.isLinux;
   source = fetchurl {
     urls = [
       "https://archive.mariadb.org/mariadb-${version}/source/mariadb-${version}.tar.gz"
@@ -388,184 +386,38 @@ in
         script =
           if isDarwin
           then ''
-            mkdir build
-            cd build
-            cmake .. \
-              $cmakeFlags \
-              -DCMAKE_INSTALL_PREFIX=$out \
-              -DCMAKE_TRY_COMPILE_TARGET_TYPE=EXECUTABLE \
-              -DINSTALL_SYSCONFDIR=$out/etc \
-              -DINSTALL_SYSCONF2DIR=$out/etc/my.cnf.d \
-              -DMYSQL_DATADIR=/var/lib/mysql \
-              -DMYSQL_UNIX_ADDR=/run/mysqld/mysqld.sock \
-              -DBUILD_CONFIG=mysql_release \
-              -DFEATURE_SET=community \
-              -DWITH_SSL=system \
-              -DWITH_ZLIB=system \
-              -DWITH_ZSTD=system \
-              -DWITH_PCRE=system \
-              -DWITH_LIBFMT=system \
-              -DHAVE_SYSTEM_LIBFMT:BOOL=ON \
-              -DLIBFMT_INCLUDE_DIR=${fmt}/include \
-              -DLibfmt_core_h=${fmt}/include/fmt/core.h \
-              -DGRN_WITH_LIBEVENT:STRING=${libevent} \
-              -DGRN_WITH_MESSAGE_PACK:STRING=${messagePack} \
-              -DCURSES_LIBRARY=${ncurses}/lib/libncursesw.dylib \
-              -DCURSES_INCLUDE_PATH=${ncurses}/include \
-              -DLZ4_LIBRARIES=${lz4}/lib/liblz4.dylib \
-              -DLZ4_INCLUDE_DIRS=${lz4}/include \
-              -DBZIP2_LIBRARIES=${bzip2}/lib/libbz2.dylib \
-              -DBZIP2_INCLUDE_DIR=${bzip2}/include \
-              -DSNAPPY_LIBRARIES=${snappy}/lib/libsnappy.dylib \
-              -DSNAPPY_INCLUDE_DIRS=${snappy}/include \
-              -DSnappy_LIBRARIES=${snappy}/lib/libsnappy.dylib \
-              -DSnappy_INCLUDE_DIRS=${snappy}/include \
-              -DZSTD_LIBRARIES=${zstd}/lib/libzstd.dylib \
-              -DZSTD_INCLUDE_DIRS=${zstd}/include \
-              -DWITH_JEMALLOC:STRING=yes \
-              -DWITH_NUMA:BOOL=OFF \
-              -DWITH_ROCKSDB_BZip2:STRING=ON \
-              -DWITH_ROCKSDB_LZ4:STRING=ON \
-              -DWITH_ROCKSDB_Snappy:STRING=ON \
-              -DWITH_ROCKSDB_ZSTD:STRING=ON \
-              -DWITH_SYSTEMD:STRING=no \
-              -DWITH_UNIT_TESTS:BOOL=ON \
-              -DPLUGIN_COLUMNSTORE:STRING=NO \
-              -DAWS_SDK_EXTERNAL_PROJECT:BOOL=OFF \
-              -DHAVE_ACCEPT4:INTERNAL=0 \
-              -DHAVE_AUXV_GETAUXVAL:INTERNAL=0 \
-              -DHAVE_BFILL:INTERNAL=0 \
-              -DHAVE_GETPASSPHRASE:INTERNAL=0 \
-              -DHAVE_MALLOC_USABLE_SIZE:INTERNAL=0 \
-              -DHAVE_NETDB_H:INTERNAL=1 \
-              -DHAVE_PAM_SYSLOG:INTERNAL=0 \
-              -DHAVE_SCHED_GETCPU:INTERNAL=0 \
-              -DHAVE_SIGWAITINFO:INTERNAL=0 \
-              -DHAVE__STRTOUI64:INTERNAL=0 \
-              -DBOOST_ROOT=${boost.dev} \
-              -DIMPORT_EXECUTABLES=${nativeGenerators}/import_executables.cmake
-
-            # Linux-only acceleration is replaced by the upstream Darwin
-            # thread-pool and libc interfaces; all portable community plugins,
-            # compression providers, PAM, TLS, and allocators remain enabled.
-            for setting in \
-              'BUILD_CONFIG:.*=mysql_release' \
-              'FEATURE_SET:.*=community' \
-              'WITH_SSL:.*=system' \
-              'WITH_ZLIB:.*=system' \
-              'WITH_ZSTD:.*=system' \
-              'WITH_PCRE:.*=system' \
-              'GRN_WITH_LIBEVENT:STRING=${libevent}' \
-              'GRN_WITH_MESSAGE_PACK:STRING=${messagePack}' \
-              'WITH_JEMALLOC:STRING=yes' \
-              'WITH_NUMA:BOOL=OFF' \
-              'WITH_ROCKSDB_BZip2:STRING=ON' \
-              'WITH_ROCKSDB_LZ4:STRING=ON' \
-              'WITH_ROCKSDB_Snappy:STRING=ON' \
-              'WITH_ROCKSDB_ZSTD:STRING=ON' \
-              'WITH_SYSTEMD:STRING=no' \
-              'WITH_UNIT_TESTS:BOOL=ON' \
-              'PLUGIN_COLUMNSTORE:STRING=NO' \
-              'AWS_SDK_EXTERNAL_PROJECT:BOOL=OFF'; do
-              grep "^$setting$" CMakeCache.txt
-            done
-            grep '^#define HAVE_SYSTEMD 1$' include/my_config.h && {
-              echo "ERROR: MariaDB unexpectedly enabled systemd on Darwin" >&2
-              exit 1
-            }
-            for unavailable in \
-              HAVE_ACCEPT4 HAVE_AUXV_GETAUXVAL HAVE_BFILL \
-              HAVE_GETPASSPHRASE HAVE_MALLOC_USABLE_SIZE HAVE_PAM_SYSLOG \
-              HAVE_SCHED_GETCPU HAVE_SIGWAITINFO HAVE__STRTOUI64; do
-              grep "^#define $unavailable 1$" include/my_config.h && {
-                echo "ERROR: MariaDB detected unavailable Darwin libc API $unavailable" >&2
-                exit 1
-              }
-            done
-            grep '^PLUGIN_AUTH_PAM:BOOL=YES$' CMakeCache.txt
-            cd ..
+            AOS_FMT=${fmt} \
+            AOS_LIBEVENT=${libevent} \
+            AOS_MESSAGE_PACK=${messagePack} \
+            AOS_NCURSES=${ncurses} \
+            AOS_LZ4=${lz4} \
+            AOS_BZIP2=${bzip2} \
+            AOS_SNAPPY=${snappy} \
+            AOS_ZSTD=${zstd} \
+            AOS_BOOST_DEV=${boost.dev} \
+            AOS_NATIVE_GENERATORS=${nativeGenerators} \
+            "$CONFIG_SHELL" ${./_mariadb/configure-darwin.sh}
           ''
           else ''
-            mkdir build
-            cd build
-            cmake ..${linuxCrossCmakeFlags} \
-              -DCMAKE_INSTALL_PREFIX=$out \
-              -DINSTALL_SYSCONFDIR=$out/etc \
-              -DINSTALL_SYSCONF2DIR=$out/etc/my.cnf.d \
-              -DMYSQL_DATADIR=/var/lib/mysql \
-              -DMYSQL_UNIX_ADDR=/run/mysqld/mysqld.sock \
-              -DBUILD_CONFIG=mysql_release \
-              -DFEATURE_SET=community \
-              -DWITH_SSL=system \
-              -DWITH_ZLIB=system \
-              -DWITH_ZSTD=system \
-              -DWITH_PCRE=system \
-              -DWITH_LIBFMT=system \
-              -DHAVE_SYSTEM_LIBFMT:BOOL=ON \
-              -DLIBFMT_INCLUDE_DIR=${fmt}/include \
-              -DLibfmt_core_h=${fmt}/include/fmt/core.h \
-              -DGRN_WITH_LIBEVENT:STRING=${libevent} \
-              -DGRN_WITH_MESSAGE_PACK:STRING=${messagePack} \
-              -DCURSES_LIBRARY=${ncurses}/lib/libncursesw.so \
-              -DCURSES_INCLUDE_PATH=${ncurses}/include \
-              -DLZ4_LIBRARIES=${lz4}/lib/liblz4.so \
-              -DLZ4_INCLUDE_DIRS=${lz4}/include \
-              -DBZIP2_LIBRARIES=${bzip2}/lib/libbz2.so \
-              -DBZIP2_INCLUDE_DIR=${bzip2}/include \
-              -DSNAPPY_LIBRARIES=${snappy}/lib/libsnappy.so \
-              -DSNAPPY_INCLUDE_DIRS=${snappy}/include \
-              -DSnappy_LIBRARIES=${snappy}/lib/libsnappy.so \
-              -DSnappy_INCLUDE_DIRS=${snappy}/include \
-              -DZSTD_LIBRARIES=${zstd}/lib/libzstd.so \
-              -DZSTD_INCLUDE_DIRS=${zstd}/include \
-              -DLIBAIO_LIBRARIES=${libaio}/lib/libaio.so \
-              -DLIBAIO_INCLUDE_DIRS=${libaio}/include \
-              -DURING_LIBRARIES=${liburing}/lib/liburing.so \
-              -DURING_INCLUDE_DIRS=${liburing}/include \
-              -DWITH_JEMALLOC:STRING=yes \
-              -DWITH_NUMA:BOOL=ON \
-              -DWITH_LIBURING:BOOL=ON \
-              -DWITH_ROCKSDB_BZip2:STRING=ON \
-              -DWITH_ROCKSDB_LZ4:STRING=ON \
-              -DWITH_ROCKSDB_Snappy:STRING=ON \
-              -DWITH_ROCKSDB_ZSTD:STRING=ON \
-              -DWITH_SYSTEMD:STRING=yes \
-              -DWITH_UNIT_TESTS:BOOL=ON \
-              -DPLUGIN_COLUMNSTORE:STRING=NO \
-              -DAWS_SDK_EXTERNAL_PROJECT:BOOL=OFF \
-              -DBOOST_ROOT=${boost.dev}
-
-            # mysql_release's documented `community` set is upstream's complete
-            # GPLv2 community feature set (currently xlarge). The AWS KMS plugin
-            # is deliberately outside that distributable set: upstream requires
-            # NOT_FOR_DISTRIBUTION because the Apache-2.0 AWS SDK is incompatible
-            # with MariaDB's GPLv2-only server. OFF forbids CMake's network-only
-            # ExternalProject fallback; it does not reduce the distributable
-            # community feature set.
-            for setting in \
-              'BUILD_CONFIG:.*=mysql_release' \
-              'FEATURE_SET:.*=community' \
-              'WITH_SSL:.*=system' \
-              'WITH_ZLIB:.*=system' \
-              'WITH_ZSTD:.*=system' \
-              'WITH_PCRE:.*=system' \
-              'GRN_WITH_LIBEVENT:STRING=${libevent}' \
-              'GRN_WITH_MESSAGE_PACK:STRING=${messagePack}' \
-              'WITH_JEMALLOC:STRING=yes' \
-              'WITH_NUMA:BOOL=ON' \
-              'WITH_LIBURING:BOOL=ON' \
-              'WITH_ROCKSDB_BZip2:STRING=ON' \
-              'WITH_ROCKSDB_LZ4:STRING=ON' \
-              'WITH_ROCKSDB_Snappy:STRING=ON' \
-              'WITH_ROCKSDB_ZSTD:STRING=ON' \
-              'WITH_SYSTEMD:STRING=yes' \
-              'WITH_UNIT_TESTS:BOOL=ON' \
-              'PLUGIN_COLUMNSTORE:STRING=NO' \
-              'AWS_SDK_EXTERNAL_PROJECT:BOOL=OFF'; do
-              grep "^$setting$" CMakeCache.txt
-            done
-            grep '^#define HAVE_SYSTEMD 1$' include/my_config.h
-            cd ..
+            AOS_IS_LINUX_CROSS=${
+              if isLinuxCross
+              then "1"
+              else "0"
+            } \
+            ${lib.optionalString isLinuxCross ''
+              AOS_LINUX_SYSTEM_PROCESSOR=${stdenv.hostPlatform.parsed.cpu.name} \
+            ''}AOS_FMT=${fmt} \
+            AOS_LIBEVENT=${libevent} \
+            AOS_MESSAGE_PACK=${messagePack} \
+            AOS_NCURSES=${ncurses} \
+            AOS_LZ4=${lz4} \
+            AOS_BZIP2=${bzip2} \
+            AOS_SNAPPY=${snappy} \
+            AOS_ZSTD=${zstd} \
+            AOS_LIBAIO=${libaio} \
+            AOS_LIBURING=${liburing} \
+            AOS_BOOST_DEV=${boost.dev} \
+            "$CONFIG_SHELL" ${./_mariadb/configure-linux.sh}
           '';
       }
       {
@@ -579,88 +431,23 @@ in
       }
       {
         name = "install";
-        script =
-          (
+        script = ''
+          AOS_IS_DARWIN=${
             if isDarwin
-            then ''
-              cd build
-              make install
-
-              # These native test-suite helpers are installed below the usual
-              # bin/sbin/libexec roots, so the generic fixup does not discover
-              # them as executables. Strip their Mach-O symbols explicitly via
-              # the Darwin wrapper to remove build-tree N_OSO string-table data.
-              for helper in my_safe_process wsrep_check_version; do
-                "$STRIP" --strip-unneeded \
-                  "$out/mariadb-test/lib/My/SafeProcess/$helper"
-              done
-
-              test -f "$out/lib/plugin/ha_rocksdb.so"
-              "$OBJDUMP" --macho --dylibs-used \
-                "$out/lib/plugin/ha_rocksdb.so" > rocksdb-needed.txt
-              for library in libbz2 liblz4 libsnappy libzstd; do
-                grep "$library" rocksdb-needed.txt
-              done
-
-              test -f "$out/lib/plugin/ha_mroonga.so"
-              # Groonga gates its libevent consumers on a combined suggestion
-              # feature set. Darwin's linker dead-strips libevent from targets
-              # which do not call it, so prove provider detection in the cache
-              # instead of requiring every Mroonga module to retain the dylib.
-              grep '^HAVE_LIBEVENT:INTERNAL=1$' CMakeCache.txt
-              grep '^#define GRN_WITH_MESSAGE_PACK$' \
-                storage/mroonga/vendor/groonga/config.h
-              grep '^MESSAGE_PACK_FOUND:INTERNAL=1$' CMakeCache.txt
-              grep '^MESSAGE_PACK_LIBRARIES:INTERNAL=msgpackc$' CMakeCache.txt
-              test -f "$out/lib/plugin/auth_pam.so"
-              "$OBJDUMP" --macho --dylibs-used \
-                "$out/lib/plugin/auth_pam.so" | grep libpam
-
-              mkdir -p "$out/share/aos-build-features"
-              grep -E \
-                '^(BUILD_CONFIG|FEATURE_SET|WITH_SSL|WITH_ZLIB|WITH_ZSTD|WITH_PCRE|GRN_WITH_LIBEVENT|GRN_WITH_MESSAGE_PACK|WITH_JEMALLOC|WITH_NUMA|WITH_ROCKSDB_BZip2|WITH_ROCKSDB_LZ4|WITH_ROCKSDB_Snappy|WITH_ROCKSDB_ZSTD|WITH_SYSTEMD|WITH_UNIT_TESTS|PLUGIN_COLUMNSTORE|AWS_SDK_EXTERNAL_PROJECT|PLUGIN_AUTH_PAM):' \
-                CMakeCache.txt > "$out/share/aos-build-features/mariadb-cmake-cache.txt"
-            ''
-            else ''
-              cd build
-              make install
-
-              # Prove the requested features reached built artifacts, not merely
-              # the CMake cache. MariaRocks vendors its matched RocksDB source but
-              # must link every distributable compression and I/O provider from
-              # AOS packages; Mroonga is the sole libevent consumer.
-              test -f "$out/lib/plugin/ha_rocksdb.so"
-              readelf -d "$out/lib/plugin/ha_rocksdb.so" > rocksdb-needed.txt
-              for library in libbz2 liblz4 libsnappy liburing libzstd; do
-                grep "$library" rocksdb-needed.txt
-              done
-              test -f "$out/lib/plugin/ha_mroonga.so"
-              readelf -d "$out/lib/plugin/ha_mroonga.so" | grep libevent
-              grep '^#define GRN_WITH_MESSAGE_PACK$' \
-                storage/mroonga/vendor/groonga/config.h
-              grep '^MESSAGE_PACK_FOUND:INTERNAL=1$' CMakeCache.txt
-              grep '^MESSAGE_PACK_LIBRARIES:INTERNAL=msgpackc$' CMakeCache.txt
-
-              mkdir -p "$out/share/aos-build-features"
-              grep -E \
-                '^(BUILD_CONFIG|FEATURE_SET|WITH_SSL|WITH_ZLIB|WITH_ZSTD|WITH_PCRE|GRN_WITH_LIBEVENT|GRN_WITH_MESSAGE_PACK|WITH_JEMALLOC|WITH_NUMA|WITH_LIBURING|WITH_ROCKSDB_BZip2|WITH_ROCKSDB_LZ4|WITH_ROCKSDB_Snappy|WITH_ROCKSDB_ZSTD|WITH_SYSTEMD|WITH_UNIT_TESTS|PLUGIN_COLUMNSTORE|AWS_SDK_EXTERNAL_PROJECT):' \
-                CMakeCache.txt > "$out/share/aos-build-features/mariadb-cmake-cache.txt"
-            ''
-          )
-          + ''
-            install -m 0755 "$out/scripts/mariadb-install-db" "$out/bin/mariadb-install-db"
-            sed -i '1c#!${bash}/bin/bash' "$out/bin/mariadb-install-db"
-            ln -s ${control}/bin/mariadb-control "$out/bin/mariadb-control"
-            test -x "$out/bin/mariadb-install-db"
-            test -x "$out/bin/mariadb-control"
-          ''
-          + lib.optionalString (stdenv.isCross && stdenv.hostPlatform.isLinux) ''
-            # These installed test helpers sit outside the usual binary
-            # directories. Drop compiler paths retained in their DWARF data.
-            for helper in my_safe_process wsrep_check_version; do
-              "${stdenv.cc}/bin/strip" --strip-debug "$out/mariadb-test/lib/My/SafeProcess/$helper"
-            done
-          '';
+            then "1"
+            else "0"
+          } \
+          AOS_IS_LINUX_CROSS=${
+            if isLinuxCross
+            then "1"
+            else "0"
+          } \
+          ${lib.optionalString isLinuxCross ''
+            AOS_STDENVC_CC=${stdenv.cc} \
+          ''}AOS_BASH=${bash} \
+          AOS_CONTROL=${control} \
+          "$CONFIG_SHELL" ${./_mariadb/install.sh}
+        '';
       }
     ];
 

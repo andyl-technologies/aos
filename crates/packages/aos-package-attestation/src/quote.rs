@@ -511,7 +511,7 @@ pub(super) fn parse_quote_nonce_hex(value: &str) -> Result<String> {
     if value.is_empty() {
         bail!("quote nonce must not be empty");
     }
-    if value.len() % 2 != 0 {
+    if !value.len().is_multiple_of(2) {
         bail!("quote nonce must be an even-length hex string");
     }
     if !value.bytes().all(|byte| byte.is_ascii_hexdigit()) {

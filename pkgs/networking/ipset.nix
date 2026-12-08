@@ -1,15 +1,14 @@
 ##! pkgs/networking/ipset.nix — IP set framework userspace tool
 {
   lib,
-  mkDerivation,
+  mkAutotoolsPackage,
   fetchurl,
-  gnumake,
   pkg-config,
   libmnl,
 }: let
   version = "7.24";
 in
-  mkDerivation {
+  mkAutotoolsPackage {
     platformSupport = lib.packagePlatform.presets.linuxPublic;
     pname = "ipset";
     smokeTest = lib.qualification.pythonScriptProbe {
@@ -38,50 +37,20 @@ in
       hash = "sha256-++NCTf8iLBy15cNNOLZFJLIhfOgCJsFP3LsTsp6jYRI=";
     };
 
-    buildDeps = [
-      gnumake
-      pkg-config
-    ];
+    buildDeps = [pkg-config];
     runtimeDeps = [
       libmnl
     ];
     propagatedDeps = [];
 
-    phases = [
-      {
-        name = "unpack";
-        script = ''
-          tar xf $src
-          cd ipset-${version}
-        '';
-      }
-      {
-        name = "configure";
-        # `--with-kmod=no` skips the in-tree kernel-module build —
-        # ipset's tarball ships its own copy of the kernel modules
-        # and would otherwise try to invoke a kbuild from here. We
-        # get the modules from the AOS kernel package instead (see
-        # pkgs/kernel/config/networking.config).
-        script = ''
-          ./configure \
-            --prefix=$out \
-            --sbindir=$out/sbin \
-            --disable-static \
-            --with-kmod=no
-        '';
-      }
-      {
-        name = "build";
-        script = ''
-          make -j$NIX_BUILD_CORES
-        '';
-      }
-      {
-        name = "install";
-        script = ''
-          make install
-        '';
-      }
+    # `--with-kmod=no` skips the in-tree kernel-module build —
+    # ipset's tarball ships its own copy of the kernel modules
+    # and would otherwise try to invoke a kbuild from here. We
+    # get the modules from the AOS kernel package instead (see
+    # pkgs/kernel/config/networking.config).
+    configureFlags = [
+      "--sbindir=$out/sbin"
+      "--with-kmod=no"
     ];
 
     meta = {

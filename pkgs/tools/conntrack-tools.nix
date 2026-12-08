@@ -1,9 +1,8 @@
 ##! conntrack-tools — Connection tracking userspace tools for netfilter
 {
   lib,
-  mkDerivation,
+  mkAutotoolsPackage,
   fetchurl,
-  gnumake,
   pkg-config,
   flex,
   bison,
@@ -19,7 +18,7 @@
 }: let
   version = "1.4.9";
 in
-  mkDerivation {
+  mkAutotoolsPackage {
     platformSupport = lib.packagePlatform.presets.linuxPublic;
     pname = "conntrack-tools";
     smokeTest = lib.qualification.pythonScriptProbe {
@@ -50,7 +49,6 @@ in
     };
 
     buildDeps = [
-      gnumake
       pkg-config
       flex
       bison
@@ -69,36 +67,7 @@ in
     module = ./_conntrackd;
     moduleDeps = [service-management aos-filesystem-provider];
 
-    phases = [
-      {
-        name = "unpack";
-        script = ''
-          tar xf $src
-          cd conntrack-tools-${version}
-        '';
-      }
-      {
-        name = "configure";
-        script = ''
-          ./configure \
-            --prefix=$out \
-            --sbindir=$out/sbin \
-            --disable-static
-        '';
-      }
-      {
-        name = "build";
-        script = ''
-          make -j$NIX_BUILD_CORES
-        '';
-      }
-      {
-        name = "install";
-        script = ''
-          make install
-        '';
-      }
-    ];
+    configureFlags = ["--sbindir=$out/sbin"];
 
     meta = {
       description = "conntrack-tools — connection tracking userspace tools for netfilter";

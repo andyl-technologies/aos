@@ -526,8 +526,8 @@ impl RpcService {
                 .await?;
             return Ok(response);
         }
-        if revoke {
-            if let Some((record, pins)) = self
+        if revoke
+            && let Some((record, pins)) = self
                 .db
                 .list_consumer_scope_grants(aos_hub_db::db::GrantResource::Binding {
                     id: binding.id,
@@ -538,8 +538,7 @@ impl RpcService {
                 .into_iter()
                 .find(|grant| grant.consumer_scope_key == input.request.consumer_scope_key)
                 .map(|grant| (grant, Vec::new()))
-            {
-                if record.state == "revoked"
+                && record.state == "revoked"
                     && Some(record.resource_version)
                         == input
                             .baseline_grant_resource_version
@@ -557,8 +556,6 @@ impl RpcService {
                         .await?;
                     return Ok(response);
                 }
-            }
-        }
         let record = if revoke {
             self.db
                 .revoke_consumer_scope(

@@ -25,7 +25,7 @@ in
   mkDerivation {
     platformSupport = lib.packagePlatform.presets.linuxAndDarwinPublic;
     pname = "bibtex";
-    smokeTest = lib.qualification.commandProbe {
+    smokeTest = lib.qualification.singleCommandProbe {
       primary = {
         input = "An auxiliary file, bibliography entry, and minimal BibTeX style.";
         operation = "Generate a bibliography using the installed BibTeX executable.";
@@ -46,13 +46,8 @@ in
             text = "Ada Lovelace\nAOS bibliography\n";
           }
         ];
-        steps = [
-          {
-            argv = ["@out@/bin/bibtex" "references"];
-            exit_code = 0;
-            stderr.exact = "";
-          }
-        ];
+        argv = ["@out@/bin/bibtex" "references"];
+        stderr = "";
       };
       badInput = {
         input = "An auxiliary file naming a bibliography style that does not exist.";
@@ -67,15 +62,9 @@ in
           '';
           "references.bib" = referenceDatabase;
         };
-        artifacts = [];
-        steps = [
-          {
-            argv = ["@out@/bin/bibtex" "invalid"];
-            exit_code = 2;
-            observes_rejection = true;
-            stderr.exact = "";
-          }
-        ];
+        argv = ["@out@/bin/bibtex" "invalid"];
+        exitCode = 2;
+        stderr = "";
       };
     };
     version = "0.99e-texlive-${sourceVersion}";

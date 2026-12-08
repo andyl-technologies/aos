@@ -1,7 +1,7 @@
 ##! tailscale — Mesh VPN client and coordination daemon
 {
   lib,
-  mkDerivation,
+  mkGoPackage,
   aos-runtime-checks,
   fetchurl,
   fetchGoModules,
@@ -24,7 +24,7 @@
     hash = "sha256-tZaxUYDEj3xJ2jxhQTv970MhwK+3cM7nQZunae2nW2s=";
   };
 in
-  mkDerivation {
+  mkGoPackage {
     platformSupport = lib.packagePlatform.presets.linuxPublic;
     pname = "tailscale";
     smokeTest = lib.qualification.pythonScriptProbe {
@@ -52,53 +52,35 @@ in
     module = ./_tailscale;
     moduleDeps = [aos-runtime-checks service-management];
 
-    buildDeps = [buildPackages.go];
     runtimeDeps = [getent iproute2 iptables procps-ng];
     propagatedDeps = [];
     disallowedReferences = [buildPackages.go goModules];
 
-    phases = [
+    inherit goModules;
+    ldflags = "-s -w -X tailscale.com/version.longStamp=${version} -X tailscale.com/version.shortStamp=${version}";
+    doCheck = false;
+    goTargets = [
       {
-        name = "unpack";
-        script = ''
-          tar xf "$src"
-          cd tailscale-${version}
-        '';
+        outputName = "tailscaled";
+        subPackage = "./cmd/tailscaled";
+        tags = ["ts_include_cli"];
       }
       {
-        name = "configure";
-        script = ''
-          export GOPATH="${goModules}"
-          export GOCACHE="''${GOCACHE:-$TMPDIR/go-cache}"
-          export GOFLAGS="-trimpath -mod=readonly"
-          export GOPROXY=off
-          export CGO_ENABLED=0
-          if [ -n "''${AOS_CROSS_COMPILING:-}" ]; then
-            export GOOS="$AOS_GOOS"
-            export GOARCH="$AOS_GOARCH"
-          fi
-          mkdir -p "$GOCACHE"
-        '';
+        outputName = "derper";
+        subPackage = "./cmd/derper";
       }
       {
-        name = "build";
-        script = ''
-          versionFlags="-s -w -X tailscale.com/version.longStamp=${version} -X tailscale.com/version.shortStamp=${version}"
-          go build -tags ts_include_cli -ldflags "$versionFlags" -o tailscaled ./cmd/tailscaled
-          go build -ldflags "$versionFlags" -o derper ./cmd/derper
-          go build -ldflags "$versionFlags" -o derpprobe ./cmd/derpprobe
-          go build -ldflags "$versionFlags" -o get-authkey ./cmd/get-authkey
-        '';
+        outputName = "derpprobe";
+        subPackage = "./cmd/derpprobe";
       }
       {
-        name = "install";
-        script = ''
-          mkdir -p "$out/bin"
-          install -m 755 tailscaled derper derpprobe get-authkey "$out/bin/"
-          ln -s tailscaled "$out/bin/tailscale"
-        '';
+        outputName = "get-authkey";
+        subPackage = "./cmd/get-authkey";
       }
     ];
+    postInstall = ''
+      ln -s tailscaled "$out/bin/tailscale"
+    '';
 
     checks = {
       testing,

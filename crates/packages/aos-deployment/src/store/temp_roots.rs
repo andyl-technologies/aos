@@ -166,10 +166,10 @@ impl TemporaryRoots {
 
     fn close(&mut self) {
         self.requests.take();
-        if let Ok(identifier) = i32::try_from(self.child.id()) {
-            if let Some(group) = rustix::process::Pid::from_raw(identifier) {
-                let _ = rustix::process::kill_process_group(group, rustix::process::Signal::KILL);
-            }
+        if let Ok(identifier) = i32::try_from(self.child.id())
+            && let Some(group) = rustix::process::Pid::from_raw(identifier)
+        {
+            let _ = rustix::process::kill_process_group(group, rustix::process::Signal::KILL);
         }
         let _ = self.child.kill();
         let _ = self.child.wait();
@@ -188,10 +188,6 @@ impl Drop for TemporaryRoots {
     }
 }
 
-#[allow(
-    clippy::disallowed_methods,
-    reason = "store transport deadlines use host monotonic time"
-)]
 fn wait_exchange(receiver: Receiver<Result<()>>, cancellation: &CancellationToken) -> Result<()> {
     let deadline = Instant::now() + EXCHANGE_TIMEOUT;
     loop {

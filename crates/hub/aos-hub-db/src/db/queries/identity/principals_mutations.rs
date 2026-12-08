@@ -267,6 +267,7 @@ impl Database {
     /// # Errors
     ///
     /// Returns an error on database failure.
+    #[allow(clippy::too_many_arguments)]
     pub async fn link_or_create_identity(
         &self,
         verifier_id: &str,
@@ -294,13 +295,12 @@ impl Database {
         // rows only when every current configuration for that issuer resolves
         // to this verifier, so an ambiguous legacy row never crosses verifier
         // namespaces.
-        if self.issuer_has_single_verifier(issuer, verifier_id).await? {
-            if let Some(user_id) = self.legacy_identity_user(issuer, subject).await? {
+        if self.issuer_has_single_verifier(issuer, verifier_id).await?
+            && let Some(user_id) = self.legacy_identity_user(issuer, subject).await? {
                 self.insert_oidc_identity(verifier_id, issuer, subject, user_id, email, now)
                     .await?;
                 return Ok(Some(IdentityLink::Existing(user_id)));
             }
-        }
         // 2. Auto-link a verified email on a captured domain to an existing user.
         let captured_email = if email_verified {
             match email {
@@ -320,13 +320,12 @@ impl Database {
         } else {
             None
         };
-        if let Some(address) = captured_email {
-            if let Some(user_id) = self.user_by_email(address).await? {
+        if let Some(address) = captured_email
+            && let Some(user_id) = self.user_by_email(address).await? {
                 self.insert_oidc_identity(verifier_id, issuer, subject, user_id, email, now)
                     .await?;
                 return Ok(Some(IdentityLink::Linked(user_id)));
             }
-        }
         // 3. JIT-provision a brand-new user + identity.
         if !allow_jit {
             return Ok(None);

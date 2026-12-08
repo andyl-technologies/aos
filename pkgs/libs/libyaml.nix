@@ -1,13 +1,12 @@
 ##! libyaml — YAML 1.1 parser and emitter library
 {
   lib,
-  mkDerivation,
+  mkAutotoolsPackage,
   fetchurl,
-  gnumake,
 }: let
   version = "0.2.5";
 in
-  mkDerivation {
+  mkAutotoolsPackage {
     platformSupport = lib.packagePlatform.presets.linuxAndDarwinPublic;
     pname = "libyaml";
     smokeTest = lib.qualification.cCompileProbe {
@@ -36,37 +35,10 @@ in
       hash = "sha256-xkKum3X+4SCy2WxxJTi9LPKDIo0jN98s8piOPAJnjvQ=";
     };
 
-    buildDeps = [gnumake];
     runtimeDeps = [];
     propagatedDeps = [];
 
-    phases = [
-      {
-        name = "unpack";
-        script = ''
-          tar xf $src
-          cd yaml-${version}
-        '';
-      }
-      {
-        name = "configure";
-        script = ''
-          ./configure $configureFlags --prefix=$out
-        '';
-      }
-      {
-        name = "build";
-        script = ''
-          make -j$NIX_BUILD_CORES
-        '';
-      }
-      {
-        name = "install";
-        script = ''
-          make install
-        '';
-      }
-    ];
+    dontDisableStatic = true;
 
     meta = {
       description = "YAML 1.1 parser and emitter library";

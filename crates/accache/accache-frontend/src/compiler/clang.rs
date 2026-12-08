@@ -20,7 +20,8 @@ use super::args::*;
 use super::gcc::{self, ArgData::*};
 use std::{ffi::OsString, path::{Path,PathBuf}};
 
-counted_array!(pub static ARGS: [ArgInfo<gcc::ArgData>; _] = [
+/// Sorted Clang-specific compiler option table overriding [`gcc::ARGS`].
+pub static ARGS: &[ArgInfo<gcc::ArgData>] = &[
     flag!("--analyze", TooHardFlag),
     take_arg!("--analyzer-output", OsString, Separated, TooHard),
     // Config files can include other files; refuse rather than hashing one layer.
@@ -118,7 +119,7 @@ counted_array!(pub static ARGS: [ArgInfo<gcc::ArgData>; _] = [
     flag!("-verify-pch", PassThroughFlag),
     take_arg!("-vfsoverlay", PathBuf, CanBeSeparated, PreprocessorArgumentPath), // same as -ivfsoverlay
     take_arg!("-working-directory", OsString, CanBeSeparated(b'='), TooHard),
-]);
+];
 
 // Maps the `-fprofile-use` argument to the actual path of the
 // .profdata file Clang will try to use.
@@ -155,7 +156,7 @@ mod test {
         gcc::parse_arguments(
             &os_args,
             &cwd,
-            (&gcc::ARGS[..], &ARGS[..]),
+            (gcc::ARGS, ARGS),
             false,
             CCompilerKind::Clang,
         )

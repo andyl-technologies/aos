@@ -34,7 +34,7 @@ update together; units that must land atomically form an explicit cohort.
 | `pkgs/build-support/_github-upstream.nix`, `_manual-upstream.nix` | Concise constructors for single-source GitHub units and human-led units |
 | `pkgs/default.nix` | Collects every package's unit, supplies fallback units, and exports `maintenanceInventory` |
 | `crates/release/aos-package-maintenance` | Pure contracts: identities, inventory, envelope, discovery, plan, workflow, agent boundary, and presentation. No I/O |
-| `crates/cli/aos-cli/src/commands/maintain/` | The controller: inventory evaluation, discovery adapters, materialization, AST recipe migration (`migrate.rs`), mutation, worktrees, gates, repair, ready-for-PR verification, Git, and GitHub |
+| `crates/release/aos-maintain-engine/src/` | The controller: inventory evaluation, discovery adapters, materialization, AST recipe migration (`migrate/`), mutation, worktrees, gates, repair, ready-for-PR verification, Git, and GitHub |
 
 Common canonical JSON, digest, and bounded-decoding primitives come from
 `aos-core`, shared with the release format crates.
@@ -81,7 +81,7 @@ one requires confirming that digest (interactively on a human TTY or via
 ## Mutation and materialization
 
 Edits are compare-and-swap rewrites of `mkUpstream` literals
-(`commands/maintain/mutation.rs`): the editor parses the Nix file, checks that
+(`crates/release/aos-maintain-engine/src/mutation.rs`): the editor parses the Nix file, checks that
 each target field still has its planned preimage, and preserves comments. No
 filename guessing or regular-expression edits are involved. Materialization
 fetches sources, verifies hashes and redirect hosts, then regenerates declared
@@ -92,13 +92,13 @@ update, or remove `.patch`/`.diff` files within the unit's package directory
 and adopt them via `accept <run> --adopt-worktree`; `test <run> --quick` fails
 closed whenever the live worktree diverges from the retained candidate patch.
 
-`refresh-hashes` (`commands/maintain/hash_refresh.rs`) is the path for
+`refresh-hashes` (`crates/release/aos-maintain-engine/src/hash_refresh.rs`) is the path for
 packages without a typed contract: it swaps one known fetcher hash at a time
 for the placeholder hash, realizes the fixed-output derivation inside a
 cancel-safe blocking worker, and restores the original file through a shared
 mutex-protected RAII guard on error, `--check`, or Ctrl-C interruption.
 
-`migrate` (`commands/maintain/migrate.rs`) bridges legacy `fetchurl` recipes
+`migrate` (`crates/release/aos-maintain-engine/src/migrate/`) bridges legacy `fetchurl` recipes
 into `mkUpstream` / `mkGithubUpstream` without altering derivation identities.
 It parses each target recipe with `rnix`, builds structured `urlTemplates` from
 literal HTTPS URLs and `${version}` interpolations, rewrites the function
@@ -130,7 +130,7 @@ hash-chained journal event. Results are commit-specific: an edit or rebase
 invalidates earlier gate results, and unavailable or inconclusive required
 gates leave a run incomplete.
 
-`prepare-pr` (`commands/maintain/readiness.rs`) owns the
+`prepare-pr` (`crates/release/aos-maintain-engine/src/readiness.rs`) owns the
 `final-gated -> ready-for-pr` transition. It verifies that the retained
 materialization, the accepted repair lineage, successful quick gates bound to
 the accepted patch digest, and successful final gates bound to the exact
@@ -141,7 +141,7 @@ dossier is written.
 ## Confinement and repair
 
 Candidate evaluation, networked materialization, gates, and repair adapters
-run under `commands/maintain/confinement.rs`: private user, mount, PID, IPC,
+run under `crates/release/aos-maintain-engine/src/confinement/`: private user, mount, PID, IPC,
 UTS, and network namespaces combined with the AOS Landlock wrapper and an
 explicit read/write filesystem policy. When either primitive is unavailable the
 command fails; it never falls back to an ordinary subprocess. Gate subprocesses
@@ -160,7 +160,7 @@ candidates, or decides gate outcomes.
 ## Publication
 
 Git commits use the maintainer's identity. GitHub publication
-(`commands/maintain/remote.rs`) pushes only the exact final-gated branch head
+(`crates/release/aos-maintain-engine/src/remote.rs`) pushes only the exact final-gated branch head
 after a compare-and-swap check on the expected remote head, and PR observation
 is read-only. The tool never merges, signs, or publishes packages; the release
 flow independently rebuilds and qualifies the merged source.

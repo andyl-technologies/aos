@@ -1,9 +1,8 @@
 ##! GNU parallel — Parallel shell job runner
 {
   lib,
-  mkDerivation,
+  mkAutotoolsPackage,
   fetchurl,
-  gnumake,
   perl,
   procps-ng,
   coreutils,
@@ -11,7 +10,7 @@
 }: let
   version = "20260822";
 in
-  mkDerivation {
+  mkAutotoolsPackage {
     platformSupport = lib.packagePlatform.presets.linuxPublic;
     pname = "parallel";
     smokeTest = lib.qualification.singleCommandProbe {
@@ -51,36 +50,17 @@ in
       hash = "sha256-HTinJYeWAVqSpabu4pM0C5JOT/aOTo6EW4vbtfT32eg=";
     };
 
-    buildDeps = [gnumake perl];
+    buildDeps = [perl];
     runtimeDeps = [perl procps-ng coreutils gawk];
     propagatedDeps = [];
 
-    phases = [
-      {
-        name = "unpack";
-        script = ''
-          tar xf "$src"
-          cd parallel-${version}
-        '';
-      }
-      {
-        name = "configure";
-        script = ''./configure $configureFlags --prefix="$out"'';
-      }
-      {
-        name = "build";
-        script = ''make SHELL="$CONFIG_SHELL" -j"$NIX_BUILD_CORES"'';
-      }
-      {
-        name = "install";
-        script = ''
-          for program in parallel sql niceload parcat parset parsort; do
-            sed -i "1s|^#!.*|#!${perl}/bin/perl|" "src/$program"
-          done
-          make SHELL="$CONFIG_SHELL" install
-        '';
-      }
-    ];
+    dontDisableStatic = true;
+    makeFlags = [''SHELL="$CONFIG_SHELL"''];
+    preInstall = ''
+      for program in parallel sql niceload parcat parset parsort; do
+        sed -i "1s|^#!.*|#!${perl}/bin/perl|" "src/$program"
+      done
+    '';
 
     checks = {
       testing,

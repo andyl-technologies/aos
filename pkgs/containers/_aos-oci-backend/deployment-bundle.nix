@@ -16,8 +16,8 @@
   runtimeConfiguration ? [],
 }: let
   modules = lib.packageModules;
-  compatibility = import ../../../lib/packages/release-compatibility.nix {inherit lib;};
-  moduleDependencies = import ../../../lib/packages/module-dependencies.nix;
+  compatibility = lib.releaseCompatibility;
+  moduleDependencies = lib.packageModuleDependencies;
   resolved = {
     inherit system;
     artifacts = packageArtifacts;

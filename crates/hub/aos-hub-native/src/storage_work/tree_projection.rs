@@ -37,6 +37,7 @@ pub(super) async fn inspect(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn validate(
     plan: &StorageWorkPlan,
     oid: &str,

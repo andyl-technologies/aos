@@ -1,10 +1,9 @@
 ##! X font index generator.
 {
   lib,
-  mkDerivation,
+  mkAutotoolsPackage,
   fetchurl,
   buildPackages,
-  stdenv,
   libfontenc,
   freetype,
   zlib,
@@ -13,7 +12,7 @@
 }: let
   version = "1.2.4";
 in
-  mkDerivation {
+  mkAutotoolsPackage {
     platformSupport = lib.packagePlatform.presets.linuxAndDarwinPublic;
     pname = "mkfontscale";
     smokeTest = lib.qualification.commandProbe {
@@ -115,52 +114,15 @@ in
       urls = ["https://www.x.org/releases/individual/app/mkfontscale-${version}.tar.xz"];
       hash = "0phsn0fvbm0wd805znlqyawialrh1s2pir9fz7ihwv4vgahr4550";
     };
-    buildDeps = [buildPackages.gnumake buildPackages.pkg-config];
+    buildDeps = [buildPackages.pkg-config];
     runtimeDeps = [libfontenc freetype zlib bzip2 xorgproto];
-    phases =
-      [
-        {
-          name = "unpack";
-          script = ''
-            tar xf "$src"
-            cd mkfontscale-${version}
-          '';
-        }
-        {
-          name = "configure";
-          script = ''
-            $CONFIG_SHELL ./configure $configureFlags --prefix="$out"
-          '';
-        }
-        {
-          name = "build";
-          script = ''
-            make -j"$NIX_BUILD_CORES"
-          '';
-        }
-      ]
-      ++ (
-        if stdenv.isCross
-        then []
-        else [
-          {
-            name = "check";
-            script = ''
-              make check
-            '';
-          }
-        ]
-      )
-      ++ [
-        {
-          name = "install";
-          script = ''
-            make install
-            mkdir -p "$out/share/licenses/mkfontscale"
-            cp COPYING "$out/share/licenses/mkfontscale/"
-          '';
-        }
-      ];
+
+    dontDisableStatic = true;
+    doCheck = true;
+    postInstall = ''
+      mkdir -p "$out/share/licenses/mkfontscale"
+      cp COPYING "$out/share/licenses/mkfontscale/"
+    '';
     meta = {
       description = "X font index generator";
       homepage = "https://www.x.org/";

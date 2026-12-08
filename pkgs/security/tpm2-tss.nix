@@ -1,8 +1,7 @@
 {
   lib,
-  mkDerivation,
+  mkAutotoolsPackage,
   mkGithubUpstream,
-  gnumake,
   pkg-config,
   openssl,
 }: let
@@ -53,7 +52,7 @@
   };
   inherit (upstream) version;
 in
-  mkDerivation {
+  mkAutotoolsPackage {
     platformSupport = lib.packagePlatform.presets.linuxAndDarwinPublic;
     pname = "tpm2-tss";
     smokeTest = lib.qualification.cCompileProbe {
@@ -82,63 +81,36 @@ in
     src = upstream.components.main.sources.source;
     update = upstream.update;
 
-    buildDeps = [gnumake pkg-config];
+    buildDeps = [pkg-config];
     runtimeDeps = [openssl];
     propagatedDeps = [openssl];
 
-    phases = [
-      {
-        name = "unpack";
-        script = ''
-          tar xf $src
-          cd tpm2-tss-${version}
-        '';
-      }
-      {
-        # systemd links the ESYS/SYS/MU/TCTI layers only — FAPI and the
-        # policy engine pull in json-c/curl and a runtime keystore we do
-        # not need, so disable them. localstatedir under $out keeps
-        # `make install` from writing to the host /var.
-        name = "configure";
-        script = ''
-          # tpm2-tss's configure insists on groupadd/useradd so a distro
-          # build can create the `tss` service account. We never create
-          # that account (no abrmd; systemd talks to /dev/tpm directly),
-          # so satisfy the check with no-op shims — `make install` does not
-          # invoke them.
-          mkdir -p $TMPDIR/fakebin
-          for t in groupadd useradd addgroup adduser; do
-            printf '#!%s\nexit 0\n' "$CONFIG_SHELL" > $TMPDIR/fakebin/$t
-            chmod +x $TMPDIR/fakebin/$t
-          done
-          export PATH=$TMPDIR/fakebin:$PATH
-
-          ./configure \
-            $configureFlags \
-            --prefix=$out \
-            --localstatedir=$out/var \
-            --disable-static \
-            --disable-fapi \
-            --disable-policy \
-            --disable-doc \
-            --disable-integration \
-            --disable-tcti-cmd \
-            --with-crypto=ossl \
-            --disable-defaultflags
-        '';
-      }
-      {
-        name = "build";
-        script = ''
-          make -j$NIX_BUILD_CORES
-        '';
-      }
-      {
-        name = "install";
-        script = ''
-          make install
-        '';
-      }
+    # tpm2-tss's configure insists on groupadd/useradd so a distro
+    # build can create the `tss` service account. We never create
+    # that account (no abrmd; systemd talks to /dev/tpm directly),
+    # so satisfy the check with no-op shims — `make install` does not
+    # invoke them.
+    preConfigure = ''
+      mkdir -p $TMPDIR/fakebin
+      for t in groupadd useradd addgroup adduser; do
+        printf '#!%s\nexit 0\n' "$CONFIG_SHELL" > $TMPDIR/fakebin/$t
+        chmod +x $TMPDIR/fakebin/$t
+      done
+      export PATH=$TMPDIR/fakebin:$PATH
+    '';
+    # systemd links the ESYS/SYS/MU/TCTI layers only — FAPI and the
+    # policy engine pull in json-c/curl and a runtime keystore we do
+    # not need, so disable them. localstatedir under $out keeps
+    # `make install` from writing to the host /var.
+    configureFlags = [
+      "--localstatedir=$out/var"
+      "--disable-fapi"
+      "--disable-policy"
+      "--disable-doc"
+      "--disable-integration"
+      "--disable-tcti-cmd"
+      "--with-crypto=ossl"
+      "--disable-defaultflags"
     ];
 
     meta = {

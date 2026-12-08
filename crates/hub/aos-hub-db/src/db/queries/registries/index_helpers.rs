@@ -204,10 +204,8 @@ impl Database {
                         &entry.deployment,
                         &entry.module_documentation,
                         &entry.qualification,
-                    ] {
-                        if let Some(artifact) = artifact {
-                            catalog_artifacts.push(("output", artifact.store_path.as_str()));
-                        }
+                    ].into_iter().flatten() {
+                        catalog_artifacts.push(("output", artifact.store_path.as_str()));
                     }
                     let mut catalog_artifacts_by_identity =
                         std::collections::BTreeMap::<(String, String), String>::new();
@@ -412,17 +410,15 @@ impl Database {
                         if let Some(existing) = self
                             .surface_object_named(SurfaceTarget::Registry(registry_id), key)
                             .await?
-                        {
-                            if existing.object_kind != "immutable"
+                            && (existing.object_kind != "immutable"
                                 || existing.content_hash.as_deref() != Some(hash)
-                                || existing.size != Some(size)
+                                || existing.size != Some(size))
                             {
                                 bail!(
                                     "signed image object key '{}' conflicts with existing surface identity",
                                     key
                                 );
                             }
-                        }
                         stmts.push(Statement::new(
                             "INSERT INTO surface_objects
                              (registry_id, cache_id, object_key, object_kind,

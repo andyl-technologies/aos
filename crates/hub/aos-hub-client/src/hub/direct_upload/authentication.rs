@@ -75,10 +75,10 @@ impl DirectHubAuthentication for DirectProvisioningAuthentication {
             return Err(DirectClientError::Invalid);
         }
         let mut cached = self.cached.lock().await;
-        if let Some(grant) = cached.as_ref() {
-            if tokio::time::Instant::now() < grant.expires {
-                return Ok(grant.hub.clone());
-            }
+        if let Some(grant) = cached.as_ref()
+            && tokio::time::Instant::now() < grant.expires
+        {
+            return Ok(grant.hub.clone());
         }
         // Request duration consumes the returned lifetime. Measuring from
         // response receipt could extend a grant after a slow exchange.

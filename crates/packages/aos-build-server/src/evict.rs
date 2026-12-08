@@ -122,16 +122,17 @@ fn collect_ttl_roots(views: &ViewManager, view: &str, dry_run: bool) -> Result<V
             let meta: serde_json::Value = serde_json::from_str(&meta_str)
                 .with_context(|| format!("parsing {}", meta_path.display()))?;
 
-            if let Some(expires_at) = meta.get("expires_at").and_then(|v| v.as_i64()) {
-                if expires_at > 0 && expires_at < now {
-                    if !dry_run {
-                        // Expired — remove symlink and metadata
-                        let _ = fs::remove_file(entry.path());
-                        let _ = fs::remove_file(&meta_path);
-                        tracing::info!(view = %view, ns = %ns, hash = %hash, "path expired by TTL");
-                    }
-                    expired.push(hash);
+            if let Some(expires_at) = meta.get("expires_at").and_then(|v| v.as_i64())
+                && expires_at > 0
+                && expires_at < now
+            {
+                if !dry_run {
+                    // Expired — remove symlink and metadata
+                    let _ = fs::remove_file(entry.path());
+                    let _ = fs::remove_file(&meta_path);
+                    tracing::info!(view = %view, ns = %ns, hash = %hash, "path expired by TTL");
                 }
+                expired.push(hash);
             }
         }
     }
@@ -309,9 +310,13 @@ pub fn score_candidates(store: &NixStore, roots: &[RootInfo]) -> Result<Vec<Evic
             })
             .sum();
 
-        let age_secs = (now - root.last_accessed).max(0) as f64;
-        let age_days = age_secs / 86400.0;
-        let score = age_days * unique_size as f64;
+        #[allow(clippy::float_arithmetic)]
+        let (age_days, score) = {
+            let age_secs = (now - root.last_accessed).max(0) as f64;
+            let age_days = age_secs / 86400.0;
+            let score = age_days * unique_size as f64;
+            (age_days, score)
+        };
 
         results.push(EvictionCandidate {
             hash: root.hash.clone(),

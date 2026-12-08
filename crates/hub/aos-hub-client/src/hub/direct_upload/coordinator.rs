@@ -440,7 +440,7 @@ pub fn checkpoint_namespace(
     capabilities: &DirectUploadCapabilities,
 ) -> Result<String, DirectClientError> {
     capabilities
-        .validate_at_for(&discovery_target(&capabilities), now()?)
+        .validate_at_for(&discovery_target(capabilities), now()?)
         .map_err(|_| DirectClientError::Invalid)?;
     let _ = DirectHubControl::new(hub)?;
     let owner =

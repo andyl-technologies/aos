@@ -14,8 +14,6 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
-pub(super) use crate::direct_upload_review::ReviewedFile;
-
 /// Selects exact retained bytes; paths may be absolute or relative to selection.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]

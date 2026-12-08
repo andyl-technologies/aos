@@ -5,6 +5,7 @@
 //! every declared object. Failed sessions can be inspected and aborted without
 //! exposing a slug-based storage bypass.
 
+use crate::formatting::display_or;
 use crate::mutation::spawn_workflow_task as spawn_local;
 use leptos::ev::{Event, SubmitEvent};
 use leptos::prelude::*;
@@ -359,13 +360,5 @@ fn PublicationLifecycle(
             <button class="danger-button" type="button" disabled=move || busy.get() || !can_abort on:click=on_abort>"Abort publication"</button>
         </div>
         {move || error.get().map(|detail| view! { <InlineError detail=detail/> })}
-    }
-}
-
-fn display_or(value: &str, fallback: &str) -> String {
-    if value.is_empty() {
-        fallback.to_string()
-    } else {
-        value.to_string()
     }
 }

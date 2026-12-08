@@ -15,6 +15,17 @@ import stat
 import sys
 from typing import Any
 
+_SUPPORT_ROOT = Path(__file__).resolve().parent
+if (_SUPPORT_ROOT / "aos_qualification").is_dir() and str(_SUPPORT_ROOT) not in sys.path:
+    sys.path.insert(0, str(_SUPPORT_ROOT))
+
+try:
+    from aos_qualification.common import read_unique_json as _read_unique_json
+    from aos_qualification.common import unique_object as _common_unique_object
+except ModuleNotFoundError:
+    _read_unique_json = None
+    _common_unique_object = None
+
 
 STORE_LOCATOR = re.compile(r"^(/nix/store/[0123456789abcdfghijklmnpqrsvwxyz]{32}-[A-Za-z0-9+._?=-]+)(/[^\x00]*)?$")
 DOCUMENT_LIMIT = 64 * 1024 * 1024
@@ -31,6 +42,13 @@ def store_root(locator: str) -> str:
 
 def unique_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     """Rejects repeated JSON object keys instead of silently replacing evidence."""
+    if _common_unique_object is not None:
+        return _common_unique_object(
+            pairs,
+            error_type=ValueError,
+            label="fixture document",
+            duplicate_message="fixture document repeats an object key",
+        )
     document = {}
     for key, value in pairs:
         if key in document:
@@ -41,6 +59,15 @@ def unique_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
 
 def read_document(path: Path) -> Any:
     """Reads one bounded regular fixture document without following a symlink."""
+    if _read_unique_json is not None:
+        return _read_unique_json(
+            path,
+            label="fixture document",
+            max_bytes=DOCUMENT_LIMIT,
+            error_type=ValueError,
+            no_follow_symlink=True,
+            duplicate_message="fixture document repeats an object key",
+        )
     metadata = path.lstat()
     if not stat.S_ISREG(metadata.st_mode) or metadata.st_size > DOCUMENT_LIMIT:
         raise ValueError("fixture document is not a bounded regular file")

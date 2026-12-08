@@ -26,6 +26,7 @@ use aos_registry_format::consumer::PackageMeta;
 ///
 /// The caller holds the profile mutation lock and has authenticated the supplied
 /// baseline and every new source before entering this path.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn apply_from_descriptor(
     config: &ApmConfig,
     profile: &Profile,
@@ -262,7 +263,7 @@ pub(super) fn stage(
                 version: entry.version.clone(),
                 explicit: packages.names.contains(&entry.name),
                 registry: registry.into(),
-                installed_at: crate::install::chrono_iso8601(now),
+                installed_at: aos_core::time::format_iso8601_utc_signed(now),
                 held: false,
                 source_drv: entry.source_drv.clone(),
                 source_nar_hash: entry.source_nar_hash.clone(),

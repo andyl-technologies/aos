@@ -1,8 +1,9 @@
 [package]
 name = "aos-package-maintenance"
 version = "0.1.0"
-edition = "2024"
+edition.workspace = true
 license.workspace = true
+description = "Local repository-bound package maintenance and update workflows"
 
 [dependencies]
 aos-assessment.workspace = true

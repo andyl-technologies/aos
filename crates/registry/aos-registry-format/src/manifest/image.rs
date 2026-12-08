@@ -860,9 +860,7 @@ tools = {store_path = "/aos/store/server-tools"}
     }
 }
 
-// ---------------------------------------------------------------------------
 // Package metadata
-// ---------------------------------------------------------------------------
 //
 // These pure serde structs and their inherent helpers moved here from the
 // former package monolith so the wasm-clean indexer and the Cloudflare Worker

@@ -7,6 +7,7 @@ mod discovery;
 mod dispatch;
 mod git;
 mod hash_refresh;
+mod http;
 mod inventory;
 mod lifecycle;
 mod materialize;
@@ -25,8 +26,24 @@ mod tui;
 mod validation;
 mod worktree;
 
+pub use confinement::LinuxConfinementProvider;
 pub use dispatch::run;
 pub use render::render;
+
+/// Dispatches one recognized package maintenance command using the default
+/// fail-closed Linux confinement backend.
+///
+/// # Errors
+///
+/// Returns an error only when constructing an internally inconsistent
+/// presentation result.
+pub async fn run_default(
+    cli: &options::Cli,
+    args: &options::MaintainArgs,
+    printer: &aos_cli_ui::output::Printer,
+) -> Result<CommandCompletion> {
+    run(cli, args, &LinuxConfinementProvider, printer).await
+}
 
 use std::collections::BTreeMap;
 use std::io::Write as _;

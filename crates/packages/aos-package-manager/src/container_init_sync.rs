@@ -16,7 +16,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
-use rustix::fs::{FlockOperation, flock};
+use aos_fs::FileLock;
 
 const RUNTIME_ENV: &str = "AOS_RUNTIME";
 const READ_ONLY_ENV: &str = "AOS_CONTAINER_READ_ONLY";
@@ -117,7 +117,7 @@ fn wait_for_ready(paths: &RuntimePaths, pid1_start_time: &str, timeout: Duration
         if ready_marker_matches(&paths.ready_marker, pid1_start_time)? {
             match File::open(&paths.init_lock) {
                 Ok(lock) => {
-                    flock(&lock, FlockOperation::LockShared).with_context(|| {
+                    let _guard = FileLock::lock_shared(lock).with_context(|| {
                         format!(
                             "locking container initialization at {}",
                             paths.init_lock.display()

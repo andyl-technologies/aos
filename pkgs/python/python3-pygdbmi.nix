@@ -1,15 +1,21 @@
 ##! python3-pygdbmi — GDB machine-interface parser for Python
 {
   lib,
-  mkDerivation,
+  mkPythonPackage,
   fetchurl,
   buildPackages,
-  python3,
 }: let
   version = "0.11.0.0";
-  sitePackages = "lib/python3.14/site-packages";
+  installCheck = ''
+    PYTHONPATH="$site" ${buildPackages.python3}/bin/python3 - <<'PYTHON'
+    import importlib.metadata
+    import pygdbmi.gdbcontroller
+
+    assert importlib.metadata.version("pygdbmi") == "${version}"
+    PYTHON
+  '';
 in
-  mkDerivation {
+  mkPythonPackage {
     platformSupport = lib.packagePlatform.presets.linuxAndDarwinToolchain;
 
     pname = "python3-pygdbmi";
@@ -22,42 +28,20 @@ in
       hash = "sha256-eihr4vzyVlDZ9m4RrcRulyzweKRmhkpwDNRHOa0mH7A=";
     };
 
-    buildDeps = [];
-    runtimeDeps = [python3];
-    propagatedDeps = [python3];
-
-    phases = [
-      {
-        name = "unpack";
-        script = ''
-          tar xf "$src"
-          cd pygdbmi-${version}
-        '';
-      }
-      {
-        name = "install";
-        script = ''
-          site="$out/${sitePackages}"
-          mkdir -p "$site/pygdbmi-${version}.dist-info"
-          cp -R pygdbmi "$site/"
-          cp LICENSE "$site/pygdbmi-${version}.dist-info/"
-          cat > "$site/pygdbmi-${version}.dist-info/METADATA" <<'EOF'
-          Metadata-Version: 2.1
-          Name: pygdbmi
-          Version: ${version}
-          License: MIT
-          EOF
-          printf 'pygdbmi\n' > "$site/pygdbmi-${version}.dist-info/top_level.txt"
-
-          PYTHONPATH="$site" ${buildPackages.python3}/bin/python3 - <<'PYTHON'
-          import importlib.metadata
-          import pygdbmi.gdbcontroller
-
-          assert importlib.metadata.version("pygdbmi") == "${version}"
-          PYTHON
-        '';
-      }
-    ];
+    installModules = ["pygdbmi"];
+    distInfo = {
+      name = "pygdbmi";
+      licenseFile = "LICENSE";
+      topLevel = "pygdbmi";
+      metadata = ''
+        Metadata-Version: 2.1
+        Name: pygdbmi
+        Version: ${version}
+        License: MIT
+      '';
+    };
+    inherit installCheck;
+    crossInstallCheck = installCheck;
 
     meta = {
       description = "GDB machine-interface parser for Python";

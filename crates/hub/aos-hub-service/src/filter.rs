@@ -601,16 +601,35 @@ fn parse_size(value: &str) -> Option<u64> {
         .find(|c: char| !c.is_ascii_digit() && c != '.')
         .unwrap_or(trimmed.len());
     let (number, suffix) = trimmed.split_at(digits_end);
-    let number: f64 = number.parse().ok()?;
-    let multiplier = match suffix.trim().to_ascii_lowercase().as_str() {
-        "" | "b" => 1.0,
-        "k" | "kb" | "kib" => 1024.0,
-        "m" | "mb" | "mib" => 1024.0 * 1024.0,
-        "g" | "gb" | "gib" => 1024.0 * 1024.0 * 1024.0,
-        "t" | "tb" | "tib" => 1024.0 * 1024.0 * 1024.0 * 1024.0,
+    let multiplier: u128 = match suffix.trim().to_ascii_lowercase().as_str() {
+        "" | "b" => 1,
+        "k" | "kb" | "kib" => 1024,
+        "m" | "mb" | "mib" => 1024 * 1024,
+        "g" | "gb" | "gib" => 1024 * 1024 * 1024,
+        "t" | "tb" | "tib" => 1024 * 1024 * 1024 * 1024,
         _ => return None,
     };
-    Some((number * multiplier) as u64)
+    let (whole_str, frac_str) = match number.split_once('.') {
+        Some((whole, frac)) if !frac.contains('.') => (whole, frac),
+        Some(_) => return None,
+        None => (number, ""),
+    };
+    if whole_str.is_empty() && frac_str.is_empty() {
+        return None;
+    }
+    let whole: u128 = if whole_str.is_empty() {
+        0
+    } else {
+        whole_str.parse().ok()?
+    };
+    let mut total = whole.checked_mul(multiplier)?;
+    if !frac_str.is_empty() {
+        let capped = &frac_str[..frac_str.len().min(9)];
+        let frac: u128 = capped.parse().ok()?;
+        let denom = 10_u128.pow(u32::try_from(capped.len()).ok()?);
+        total = total.checked_add(frac.checked_mul(multiplier)? / denom)?;
+    }
+    u64::try_from(total).ok()
 }
 
 #[cfg(test)]

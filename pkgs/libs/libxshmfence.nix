@@ -1,7 +1,6 @@
 ##! Shared-memory X11 synchronization fences
 {
-  mkDerivation,
-  stdenv,
+  mkAutotoolsPackage,
   lib,
   fetchurl,
   buildPackages,
@@ -9,7 +8,7 @@
 }: let
   version = "1.3.3";
 in
-  mkDerivation {
+  mkAutotoolsPackage {
     platformSupport = lib.packagePlatform.presets.linuxPublic;
     pname = "libxshmfence";
     inherit version;
@@ -19,50 +18,16 @@ in
       hash = "sha256-1KTfCWq6lv6gLAKe46ROEaR+t/chPBpym+g+hew/3hA=";
     };
 
-    buildDeps = [buildPackages.gnumake buildPackages.pkg-config];
+    buildDeps = [buildPackages.pkg-config];
     runtimeDeps = [xorgproto];
     propagatedDeps = [xorgproto];
 
-    phases =
-      [
-        {
-          name = "unpack";
-          script = ''
-            tar xf "$src"
-            cd libxshmfence-${version}
-          '';
-        }
-        {
-          name = "configure";
-          script = ''
-            $CONFIG_SHELL ./configure $configureFlags --prefix="$out"
-          '';
-        }
-        {
-          name = "build";
-          script = ''
-            make -j"$NIX_BUILD_CORES"
-          '';
-        }
-      ]
-      ++ lib.optionals (!stdenv.isCross) [
-        {
-          name = "check";
-          script = ''
-            make check
-          '';
-        }
-      ]
-      ++ [
-        {
-          name = "install";
-          script = ''
-            make install
-            mkdir -p "$out/share/licenses/libxshmfence"
-            cp COPYING "$out/share/licenses/libxshmfence/"
-          '';
-        }
-      ];
+    dontDisableStatic = true;
+    doCheck = true;
+    postInstall = ''
+      mkdir -p "$out/share/licenses/libxshmfence"
+      cp COPYING "$out/share/licenses/libxshmfence/"
+    '';
 
     meta = {
       description = "Shared-memory X11 synchronization fences";

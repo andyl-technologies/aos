@@ -6,7 +6,7 @@ use std::path::Path;
 use anyhow::{Context, Result, bail};
 use futures_util::{StreamExt, stream};
 
-use crate::registry::transport::{self, RegistryRead, RegistryTransport, join_cache_url};
+use crate::registry::transport::{self, RegistryTransport, join_cache_url};
 use crate::registry::{channel, dumb_http, repo, verify};
 use crate::sync::RegistryVerificationError;
 use crate::types::{RegistryConfig, RegistryState, TrackingMode};
@@ -35,9 +35,7 @@ pub(super) fn version_req_is_exact(req: &semver::VersionReq) -> bool {
     )
 }
 
-// ---------------------------------------------------------------------------
 // Internal helpers
-// ---------------------------------------------------------------------------
 
 /// Normalize a git URL by stripping the `git+` prefix if present.
 ///
@@ -506,17 +504,17 @@ pub(super) async fn resolve_best_version_tag(
         if tag.is_empty() {
             continue;
         }
-        if let Some(ver) = parse_tag_as_semver(tag) {
-            if req.matches(&ver) {
-                match &best {
-                    Some((best_ver, _)) if ver > *best_ver => {
-                        best = Some((ver, tag.to_string()));
-                    }
-                    None => {
-                        best = Some((ver, tag.to_string()));
-                    }
-                    _ => {}
+        if let Some(ver) = parse_tag_as_semver(tag)
+            && req.matches(&ver)
+        {
+            match &best {
+                Some((best_ver, _)) if ver > *best_ver => {
+                    best = Some((ver, tag.to_string()));
                 }
+                None => {
+                    best = Some((ver, tag.to_string()));
+                }
+                _ => {}
             }
         }
     }
@@ -688,7 +686,5 @@ pub(super) fn chrono_now() -> String {
     format_iso8601_utc(unix_now_secs())
 }
 
-// ---------------------------------------------------------------------------
 // Tests
-// ---------------------------------------------------------------------------
 

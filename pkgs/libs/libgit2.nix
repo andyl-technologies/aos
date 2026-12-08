@@ -1,11 +1,8 @@
 ##! libgit2 — C implementation of the Git core methods
 {
   lib,
-  mkDerivation,
+  mkCmakePackage,
   mkGithubUpstream,
-  gnumake,
-  cmake,
-  ninja,
   openssl,
   zlib,
   python3,
@@ -50,7 +47,7 @@
   };
   inherit (upstream) version;
 in
-  mkDerivation {
+  mkCmakePackage {
     platformSupport = lib.packagePlatform.presets.linuxAndDarwinPublic;
     pname = "libgit2";
     smokeTest = lib.qualification.cCompileProbe {
@@ -78,12 +75,7 @@ in
     src = upstream.components.main.sources.source;
     update = upstream.update;
 
-    buildDeps = [
-      gnumake
-      cmake
-      ninja
-      python3
-    ];
+    extraBuildDeps = [python3];
     runtimeDeps = [
       openssl
       zlib
@@ -91,73 +83,29 @@ in
     ];
     propagatedDeps = [];
 
-    phases = [
-      {
-        name = "unpack";
-        script = ''
-          tar xf $src
-          cd libgit2-${version}
-        '';
-      }
-      {
-        name = "configure";
-        script =
-          if stdenv.isCross && stdenv.hostPlatform.isDarwin
-          then ''
-            export CFLAGS="$CFLAGS \
-              -ffile-prefix-map=$PWD=. \
-              -fdebug-prefix-map=$PWD=."
+    preConfigure =
+      lib.optionalString (stdenv.isCross && stdenv.hostPlatform.isDarwin) ''
+        export CFLAGS="$CFLAGS -ffile-prefix-map=$PWD=. -fdebug-prefix-map=$PWD=."
+      ''
+      + ''
+        # Fix xdiff include priority: glibc has a deprecated regexp.h that
+        # shadows libgit2's src/util/regexp.h when -isystem is used.
+        # Change SYSTEM to regular includes so libgit2 headers win.
+        sed -i 's/target_include_directories(xdiff SYSTEM PRIVATE/target_include_directories(xdiff PRIVATE/' deps/xdiff/CMakeLists.txt
+      '';
 
-            # Fix xdiff include priority: glibc has a deprecated regexp.h that
-            # shadows libgit2's src/util/regexp.h when -isystem is used.
-            # Change SYSTEM to regular includes so libgit2 headers win.
-            sed -i 's/target_include_directories(xdiff SYSTEM PRIVATE/target_include_directories(xdiff PRIVATE/' deps/xdiff/CMakeLists.txt
-            cmake -S . -B build -G Ninja \
-              $cmakeFlags \
-              -DCMAKE_BUILD_TYPE=Release \
-              -DCMAKE_INSTALL_PREFIX=$out \
-              -DCMAKE_INSTALL_LIBDIR=lib \
-              -DBUILD_TESTS=OFF \
-              -DUSE_SSH=ON \
-              -DCMAKE_PREFIX_PATH=${libssh2} \
-              -DUSE_HTTPS=OpenSSL \
-              -DOPENSSL_ROOT_DIR=${openssl} \
-              -DZLIB_LIBRARY=${zlib}/lib/libz.${stdenv.hostPlatform.sharedLibraryExtension} \
-              -DZLIB_INCLUDE_DIR=${zlib}/include \
-              -DNEED_LIBRT=OFF
-          ''
-          else ''
-            # Fix xdiff include priority: glibc has a deprecated regexp.h that
-            # shadows libgit2's src/util/regexp.h when -isystem is used.
-            # Change SYSTEM to regular includes so libgit2 headers win.
-            sed -i 's/target_include_directories(xdiff SYSTEM PRIVATE/target_include_directories(xdiff PRIVATE/' deps/xdiff/CMakeLists.txt
-            cmake -S . -B build -G Ninja \
-              $cmakeFlags \
-              -DCMAKE_BUILD_TYPE=Release \
-              -DCMAKE_INSTALL_PREFIX=$out \
-              -DCMAKE_INSTALL_LIBDIR=lib \
-              -DBUILD_TESTS=OFF \
-              -DUSE_SSH=ON \
-              -DCMAKE_PREFIX_PATH=${libssh2} \
-              -DUSE_HTTPS=OpenSSL \
-              -DOPENSSL_ROOT_DIR=${openssl} \
-              -DZLIB_LIBRARY=${zlib}/lib/libz.${stdenv.hostPlatform.sharedLibraryExtension} \
-              -DZLIB_INCLUDE_DIR=${zlib}/include
-          '';
-      }
-      {
-        name = "build";
-        script = ''
-          ninja -C build -j$NIX_BUILD_CORES
-        '';
-      }
-      {
-        name = "install";
-        script = ''
-          ninja -C build install
-        '';
-      }
-    ];
+    cmakeGenerator = "Ninja";
+    cmakeFlags =
+      [
+        "-DBUILD_TESTS=OFF"
+        "-DUSE_SSH=ON"
+        "-DCMAKE_PREFIX_PATH=${libssh2}"
+        "-DUSE_HTTPS=OpenSSL"
+        "-DOPENSSL_ROOT_DIR=${openssl}"
+        "-DZLIB_LIBRARY=${zlib}/lib/libz.${stdenv.hostPlatform.sharedLibraryExtension}"
+        "-DZLIB_INCLUDE_DIR=${zlib}/include"
+      ]
+      ++ lib.optional (stdenv.isCross && stdenv.hostPlatform.isDarwin) "-DNEED_LIBRT=OFF";
 
     meta = {
       description = "libgit2 — C implementation of the Git core methods";

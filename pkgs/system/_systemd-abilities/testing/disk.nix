@@ -11,7 +11,7 @@
   mkImageRecipe ? null,
 }: let
   pkgs = packages;
-  imageMetadata = import ../../../../lib/build/image-metadata.nix {inherit pkgs;};
+  imageMetadata = lib.build.imageMetadata {inherit pkgs;};
 
   buildRootfs = import ../platform/_rootfs-builder.nix;
   buildSystemdTestRootfs = arguments:

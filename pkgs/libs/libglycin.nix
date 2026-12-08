@@ -50,37 +50,25 @@ in
   mkDerivation {
     platformSupport = lib.packagePlatform.presets.linuxPublic;
     pname = "libglycin";
-    smokeTest = lib.qualification.commandProbe {
+    smokeTest = lib.qualification.singleCommandProbe {
       primary = {
         input = "RGBA, premultiplied RGBA, and RGB memory-format values.";
         operation = "Classify alpha and premultiplication through the public C ABI.";
         expected = "The formats report their documented channel properties.";
-        artifacts = [];
         files."probe.py" = probeScript;
-        steps = [
-          {
-            argv = ["@python@" "probe.py" "primary"];
-            exit_code = 0;
-            stdout.exact = "classified image memory formats\n";
-            stderr.exact = "";
-          }
-        ];
+        argv = ["@python@" "probe.py" "primary"];
+        stdout = "classified image memory formats\n";
+        stderr = "";
       };
       badInput = {
         input = "An undefined memory-format value.";
         operation = "Classify the unsupported value through both C ABI functions.";
         expected = "Both functions return false without aborting the calling process.";
-        artifacts = [];
         files."probe.py" = probeScript;
-        steps = [
-          {
-            argv = ["@python@" "probe.py" "bad-input"];
-            exit_code = 0;
-            observes_rejection = true;
-            stdout.exact = "rejected unknown memory format\n";
-            stderr.exact = "";
-          }
-        ];
+        argv = ["@python@" "probe.py" "bad-input"];
+        exitCode = 0;
+        stdout = "rejected unknown memory format\n";
+        stderr = "";
       };
     };
     # Keep module compatibility at this release until a broader policy is reviewed.

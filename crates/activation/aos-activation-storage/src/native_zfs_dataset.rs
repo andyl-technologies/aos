@@ -6,6 +6,7 @@
 use crate::{native_state as state, process::run_native};
 use anyhow::{Context as _, Result, bail, ensure};
 use aos_activation::activation::{Action, Invocation};
+use aos_activation::provider::validate_purpose_action;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::BTreeMap;
@@ -44,18 +45,7 @@ struct NativeState {
 /// inconsistent actions, or failed native inspection or mutation.
 pub fn handle(action: &str, bytes: &[u8]) -> Result<Vec<u8>> {
     let invocation: Invocation = serde_json::from_slice(bytes)?;
-    ensure!(
-        matches!(action, "apply" | "remove" | "observe"),
-        "unsupported dataset action"
-    );
-    ensure!(
-        action == "observe"
-            || matches!(
-                (action, invocation.action),
-                ("apply", Action::Apply) | ("remove", Action::Remove)
-            ),
-        "dataset action differs from invocation"
-    );
+    validate_purpose_action(action, invocation.action)?;
     let input: Desired = serde_json::from_value(invocation.input.clone())?;
     validate_desired(&input)?;
     let full = full_dataset_name(&input)?;

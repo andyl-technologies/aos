@@ -4,13 +4,15 @@
 //! written before dispatch, so a crash cannot make an arbitrary command appear
 //! safe to repeat. Completion binds both the effect and its semantic revision.
 
-use std::fs::{self, File, OpenOptions};
-use std::io::{self, Write as _};
-use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+use std::fs;
+use std::io;
 use std::path::{Component, Path, PathBuf};
 
 use anyhow::{Context as _, Result, bail, ensure};
 use aos_activation::activation::{Action, Invocation};
+use aos_activation::provider::{
+    JsonMarkerEncoding, JsonMarkerStore, validate_purpose_action, validate_store_executable_path,
+};
 use aos_core::{Sha256Digest, limits::JsonLimits};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -50,6 +52,7 @@ impl BootPreparationHandler {
     /// prior command execution, marker I/O failures, or failed command execution.
     pub fn handle(&self, operation: &str, bytes: &[u8]) -> Result<Vec<u8>> {
         let invocation: Invocation = MESSAGE_LIMITS.decode(bytes, "boot preparation invocation")?;
+        validate_purpose_action(operation, invocation.action)?;
         let executable: Executable = serde_json::from_value(invocation.input.clone())
             .context("decoding boot preparation input")?;
         executable.validate(self.validate_executable_file)?;
@@ -74,10 +77,6 @@ impl BootPreparationHandler {
                 _ => json!({"status": "indeterminate"}),
             },
             "apply" => {
-                ensure!(
-                    invocation.action == Action::Apply,
-                    "apply action differs from invocation"
-                );
                 match marker {
                     MarkerRead::Valid(marker)
                         if marker.id == invocation.id
@@ -92,21 +91,13 @@ impl BootPreparationHandler {
                 outputs(&invocation)
             }
             "remove" => {
-                ensure!(
-                    invocation.action == Action::Remove,
-                    "remove action differs from invocation"
-                );
                 // Transaction cleanup retires evidence; it cannot undo arbitrary
                 // command side effects. The generation receipt prevents replay.
                 ensure!(
                     !matches!(marker, MarkerRead::Invalid),
                     "invalid preparation marker"
                 );
-                match fs::remove_file(self.marker_path(&invocation.id)) {
-                    Ok(()) => self.sync_root()?,
-                    Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-                    Err(error) => return Err(error).context("removing preparation marker"),
-                }
+                self.marker_store().remove(&marker_name(&invocation.id))?;
                 json!({})
             }
             _ => bail!("unsupported boot preparation operation {operation:?}"),
@@ -120,64 +111,48 @@ impl BootPreparationHandler {
         self.record(invocation, true)
     }
 
+    fn marker_store(&self) -> JsonMarkerStore<CompletionMarker> {
+        JsonMarkerStore::new(
+            &self.marker_root,
+            MESSAGE_LIMITS.max_bytes,
+            "preparation marker",
+        )
+        .with_encoding(JsonMarkerEncoding::Standard)
+    }
+
     fn read_marker(&self, id: &str) -> Result<MarkerRead> {
-        let bytes = match fs::read(self.marker_path(id)) {
-            Ok(bytes) => bytes,
+        let store = self.marker_store();
+        let name = marker_name(id);
+        match fs::symlink_metadata(store.path(&name)) {
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
                 return Ok(MarkerRead::Missing);
             }
             Err(error) => return Err(error).context("reading preparation marker"),
-        };
-        Ok(
-            match MESSAGE_LIMITS.decode::<CompletionMarker>(&bytes, "preparation marker") {
-                Ok(marker) if marker.schema == "aos.boot.preparation-marker/v2" => {
-                    MarkerRead::Valid(marker)
-                }
-                _ => MarkerRead::Invalid,
-            },
-        )
+            Ok(_) => {}
+        }
+        Ok(match store.read(&name) {
+            Ok(None) => MarkerRead::Missing,
+            Ok(Some(marker)) if marker.schema == "aos.boot.preparation-marker/v2" => {
+                MarkerRead::Valid(marker)
+            }
+            Ok(Some(_)) | Err(_) => MarkerRead::Invalid,
+        })
     }
 
     fn record(&self, invocation: &Invocation, completed: bool) -> Result<()> {
-        fs::create_dir_all(&self.marker_root).context("creating preparation marker directory")?;
-        let metadata = fs::symlink_metadata(&self.marker_root)?;
-        ensure!(
-            metadata.is_dir() && !metadata.file_type().is_symlink(),
-            "marker root is not a directory"
-        );
-
-        let path = self.marker_path(&invocation.id);
-        let temporary = path.with_extension(format!("tmp-{}", std::process::id()));
         let marker = CompletionMarker {
             schema: "aos.boot.preparation-marker/v2".into(),
             id: invocation.id.clone(),
             revision: invocation.revision.clone(),
             completed,
         };
-        let mut file = OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .mode(0o600)
-            .open(&temporary)
-            .context("creating preparation marker")?;
-        file.write_all(&serde_json::to_vec(&marker)?)?;
-        file.sync_all().context("syncing preparation marker")?;
-        drop(file);
-        fs::rename(&temporary, &path).context("publishing preparation marker")?;
-        self.sync_root()
+        self.marker_store()
+            .write(&marker_name(&invocation.id), &marker)
     }
+}
 
-    fn sync_root(&self) -> Result<()> {
-        File::open(&self.marker_root)?
-            .sync_all()
-            .context("syncing preparation marker directory")
-    }
-
-    fn marker_path(&self, id: &str) -> PathBuf {
-        let digest = Sha256Digest::of_bytes(id.as_bytes());
-        self.marker_root
-            .join(digest.to_string().trim_start_matches("sha256:"))
-    }
+fn marker_name(id: &str) -> String {
+    Sha256Digest::of_bytes(id.as_bytes()).hex()
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -195,14 +170,6 @@ impl Executable {
     fn validate(&self, inspect_file: bool) -> Result<()> {
         let path = self.path();
         ensure!(
-            path.is_absolute()
-                && path.starts_with("/nix/store")
-                && path
-                    .components()
-                    .all(|part| matches!(part, Component::RootDir | Component::Normal(_))),
-            "preparation executable is not an immutable normalized store path"
-        );
-        ensure!(
             self.arguments.len() <= 128
                 && self.arguments.iter().map(String::len).sum::<usize>() <= 64 * 1024
                 && self
@@ -212,15 +179,15 @@ impl Executable {
             "invalid preparation arguments"
         );
         if inspect_file {
-            let resolved = fs::canonicalize(path).context("resolving preparation executable")?;
+            validate_store_executable_path(path, Path::new("/nix/store"))?;
+        } else {
             ensure!(
-                resolved.starts_with("/nix/store"),
-                "preparation executable resolves outside immutable store"
-            );
-            let metadata = fs::metadata(resolved)?;
-            ensure!(
-                metadata.is_file() && metadata.permissions().mode() & 0o111 != 0,
-                "preparation is not executable"
+                path.is_absolute()
+                    && path.starts_with("/nix/store")
+                    && path
+                        .components()
+                        .all(|part| matches!(part, Component::RootDir | Component::Normal(_))),
+                "preparation executable is not an immutable normalized store path"
             );
         }
         Ok(())

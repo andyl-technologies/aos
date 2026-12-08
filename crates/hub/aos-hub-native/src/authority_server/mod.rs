@@ -549,14 +549,17 @@ async fn handle_inner(
         Role::Renewal
     };
     let request = IssuerRequest::decode(&bytes).map_err(|_| StatusCode::BAD_REQUEST)?;
-    let permitted = match (&role, &request.operation) {
-        (_, IssuerOperation::Current) | (Role::Renewal, IssuerOperation::Issue { .. }) => true,
-        (
-            Role::Publisher,
-            IssuerOperation::Install(_) | IssuerOperation::Publish(_) | IssuerOperation::Deny(_),
-        ) => true,
-        _ => false,
-    };
+    let permitted = matches!(
+        (&role, &request.operation),
+        (_, IssuerOperation::Current)
+            | (Role::Renewal, IssuerOperation::Issue { .. })
+            | (
+                Role::Publisher,
+                IssuerOperation::Install(_)
+                    | IssuerOperation::Publish(_)
+                    | IssuerOperation::Deny(_)
+            )
+    );
     if !permitted {
         return Err(StatusCode::FORBIDDEN);
     }

@@ -352,3 +352,143 @@ fn unpacked_split_debug(args: &[String]) -> bool {
     }
     unpacked
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::compiler::test_manifest;
+
+    fn strings_vec(items: &[&str]) -> Vec<String> {
+        items.iter().map(|item| (*item).to_owned()).collect()
+    }
+
+    #[test]
+    fn rust_frontend_parses_emit_and_preserves_remap_path_prefix_for_probe() {
+        let args: Vec<OsString> = [
+            "--crate-name",
+            "demo",
+            "--crate-type",
+            "rlib",
+            "--emit=dep-info,metadata,link",
+            "--remap-path-prefix=/build/src=/src",
+            "--out-dir",
+            "/tmp/out",
+            "src/lib.rs",
+        ]
+        .into_iter()
+        .map(OsString::from)
+        .collect();
+
+        let accache_frontend::compiler::CompilerArguments::Ok(parsed) =
+            rust::parse_arguments(&args, Path::new("."))
+        else {
+            panic!("expected cacheable rustc invocation");
+        };
+
+        assert!(parsed.emit.contains("dep-info"));
+        assert!(parsed.emit.contains("metadata"));
+        assert!(parsed.emit.contains("link"));
+        assert_eq!(parsed.dep_info, Some(PathBuf::from("demo.d")));
+
+        let probe_args = strings(parsed.command_args(true)).expect("probe args");
+        assert!(
+            probe_args
+                .windows(2)
+                .any(|pair| pair == ["--remap-path-prefix", "/build/src=/src"]),
+            "probe args must preserve --remap-path-prefix: {probe_args:?}"
+        );
+    }
+
+    #[test]
+    fn rust_configure_rejects_uncacheable_and_invocation_specific_options() {
+        let manifest = test_manifest(Vec::new());
+        let env = BTreeMap::new();
+
+        for (label, args) in [
+            (
+                "self-profile",
+                vec![
+                    "--crate-name",
+                    "demo",
+                    "--crate-type=rlib",
+                    "--emit=link",
+                    "--out-dir=.",
+                    "-Z",
+                    "self-profile",
+                    "lib.rs",
+                ],
+            ),
+            (
+                "no-link",
+                vec![
+                    "--crate-name",
+                    "demo",
+                    "--crate-type=rlib",
+                    "--emit=link",
+                    "--out-dir=.",
+                    "-Zno-link",
+                    "lib.rs",
+                ],
+            ),
+            (
+                "incremental",
+                vec![
+                    "--crate-name",
+                    "demo",
+                    "--crate-type=rlib",
+                    "--emit=link",
+                    "--out-dir=.",
+                    "-C",
+                    "incremental=/tmp/inc",
+                    "lib.rs",
+                ],
+            ),
+            (
+                "binary crate-type",
+                vec![
+                    "--crate-name",
+                    "demo",
+                    "--crate-type=bin",
+                    "--emit=link",
+                    "--out-dir=.",
+                    "main.rs",
+                ],
+            ),
+            (
+                "non-cacheable emit",
+                vec![
+                    "--crate-name",
+                    "demo",
+                    "--crate-type=rlib",
+                    "--emit=llvm-ir",
+                    "--out-dir=.",
+                    "lib.rs",
+                ],
+            ),
+        ] {
+            let mut invocation = Invocation::empty_for_test();
+            assert!(
+                configure(&mut invocation, "rustc", &strings_vec(&args), &env, &manifest).is_err(),
+                "expected rust::configure to reject {label}"
+            );
+        }
+    }
+
+    #[test]
+    fn rust_codegen_helpers_follow_last_flag_precedence() {
+        assert!(saves_temporary_outputs(&strings_vec(&["-C", "save-temps"])));
+        assert!(!saves_temporary_outputs(&strings_vec(&[
+            "-Csave-temps=yes",
+            "--codegen=save-temps=no"
+        ])));
+        assert!(unpacked_split_debug(&strings_vec(&[
+            "-Csplit-debuginfo=packed",
+            "-C",
+            "split-debuginfo=unpacked"
+        ])));
+        assert!(!unpacked_split_debug(&strings_vec(&[
+            "-Csplit-debuginfo=unpacked",
+            "--codegen=split-debuginfo=off"
+        ])));
+    }
+}

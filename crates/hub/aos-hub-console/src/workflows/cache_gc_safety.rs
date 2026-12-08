@@ -10,7 +10,7 @@ use leptos::prelude::*;
 
 use crate::components::{HashValue, HelpTooltip, InlineError, ReviewedPlanCard, StatusBadge};
 use crate::formatting::format_utc_timestamp;
-use crate::mutation::{idempotency_key, PendingPlan};
+use crate::mutation::{PendingPlan, idempotency_key};
 use crate::transport::ApiClient;
 
 /// Renders immutable plan inspection and first-sweep acknowledgement controls.
@@ -210,7 +210,7 @@ fn FirstSweepAcknowledgement(
                 )
                 .await
             {
-                Ok(_) => reload(),
+                Ok(_) => crate::app::refresh(),
                 Err(failure) => error.set(Some(failure.to_string())),
             }
             busy.set(false);
@@ -236,8 +236,4 @@ fn FirstSweepAcknowledgement(
             })}
         </section>
     }
-}
-
-fn reload() {
-    crate::app::refresh();
 }

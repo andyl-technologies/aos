@@ -9,12 +9,12 @@ use leptos::ev::SubmitEvent;
 use leptos::prelude::*;
 
 use crate::components::{HelpTooltip, InlineError, ReviewedPlanCard, StatusBadge};
-use crate::mutation::{idempotency_key, watch_draft, PendingPlan};
-use crate::route::{owner_controls_visible, ConsoleRoute, ConsoleScope};
+use crate::mutation::{PendingPlan, idempotency_key, watch_draft};
 use crate::transport::ApiClient;
+use aos_hub_ui::{ConsoleRoute, ConsoleScope, owner_controls_visible};
 
 use super::access_policy::{
-    access_policy_name, canonical_path, required, AccessPolicyFields, AccessPolicySignals,
+    AccessPolicyFields, AccessPolicySignals, access_policy_name, canonical_path, required,
 };
 use super::instance_settings::InstanceSettingsWorkflow;
 use super::organization_scope::organization_authorization_scope;
@@ -752,7 +752,7 @@ fn GatewayUpdate(client: ApiClient, gateway: aos_hub_api::Gateway) -> impl IntoV
                 )
                 .await
             {
-                Ok(_) => reload(),
+                Ok(_) => crate::app::refresh(),
                 Err(failure) => error.set(Some(failure.to_string())),
             }
             busy.set(false);
@@ -843,7 +843,7 @@ fn GatewayGrants(
                 )
                 .await
             {
-                Ok(_) => reload(),
+                Ok(_) => crate::app::refresh(),
                 Err(failure) => error.set(Some(failure.to_string())),
             }
             busy.set(false);
@@ -920,7 +920,7 @@ fn GatewayGrantRow(
                 )
                 .await
             {
-                Ok(_) => reload(),
+                Ok(_) => crate::app::refresh(),
                 Err(failure) => error.set(Some(failure.to_string())),
             }
             busy.set(false);
@@ -993,7 +993,7 @@ fn GatewayState(client: ApiClient, gateway: aos_hub_api::Gateway) -> impl IntoVi
                 .call::<_, aos_hub_api::GatewayResponse>(path, &reviewed.delete_apply())
                 .await
             {
-                Ok(_) => reload(),
+                Ok(_) => crate::app::refresh(),
                 Err(failure) => error.set(Some(failure.to_string())),
             }
             busy.set(false);
@@ -1059,7 +1059,7 @@ fn GatewayDelete(client: ApiClient, gateway: aos_hub_api::Gateway) -> impl IntoV
                 )
                 .await
             {
-                Ok(_) => reload(),
+                Ok(_) => crate::app::refresh(),
                 Err(failure) => error.set(Some(failure.to_string())),
             }
             busy.set(false);
@@ -1117,8 +1117,4 @@ fn gateway_grant_request(
         idempotency_key,
         pin_resolutions: Vec::new(),
     }
-}
-
-fn reload() {
-    crate::app::refresh();
 }

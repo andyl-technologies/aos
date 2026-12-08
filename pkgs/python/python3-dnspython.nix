@@ -1,15 +1,13 @@
 ##! python3-dnspython — DNS toolkit for Python
 {
   lib,
-  mkDerivation,
+  mkPythonPackage,
   fetchurl,
   buildPackages,
-  python3,
 }: let
   version = "2.8.0";
-  sitePackages = "lib/python3.14/site-packages";
 in
-  mkDerivation {
+  mkPythonPackage {
     platformSupport = lib.packagePlatform.presets.linuxAndDarwinToolchain;
 
     pname = "python3-dnspython";
@@ -20,29 +18,15 @@ in
       hash = "sha256-iyHGS9eA1GGqlsXggtt4U3xnWBO1jvV1MFaQemAu8s4=";
     };
 
-    buildDeps = [];
-    runtimeDeps = [python3];
-    propagatedDeps = [python3];
-
-    phases = [
-      {
-        name = "unpack";
-        script = ''
-          tar xf "$src"
-          cd dnspython-${version}
-        '';
-      }
-      {
-        name = "install";
-        script = ''
-          mkdir -p "$out/${sitePackages}"
-          cp -R dns "$out/${sitePackages}/"
-
-          PYTHONPATH="$out/${sitePackages}" ${buildPackages.python3}/bin/python3 -c \
-            'import dns; assert dns.__version__ == "${version}"'
-        '';
-      }
-    ];
+    installModules = ["dns"];
+    installCheck = ''
+      PYTHONPATH="$site" ${buildPackages.python3}/bin/python3 -c \
+        'import dns; assert dns.__version__ == "${version}"'
+    '';
+    crossInstallCheck = ''
+      PYTHONPATH="$site" ${buildPackages.python3}/bin/python3 -c \
+        'import dns; assert dns.__version__ == "${version}"'
+    '';
 
     meta = {
       description = "DNS toolkit for Python";

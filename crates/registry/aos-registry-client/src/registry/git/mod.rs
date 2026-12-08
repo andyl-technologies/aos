@@ -139,6 +139,7 @@ pub struct SyncContinuity<'a> {
 ///
 /// Returns the same errors as [`sync_git`], including refusal of a new roster
 /// or selected release that does not descend from an additional anchor.
+#[allow(clippy::too_many_arguments)]
 pub async fn sync_git_with_continuity(
     config: &RegistryConfig,
     tracking_mode: &TrackingMode,

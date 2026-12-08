@@ -32,7 +32,8 @@ async fn concurrent_reads_coalesce_and_sql_rotation_refuses_cached_acknowledgeme
     assert_eq!(controls.revokes.load(Ordering::SeqCst), 1);
     assert!(client.acknowledged_binding_snapshot(binding.id).is_err());
     server.abort();
-    std::env::remove_var("SSL_CERT_FILE");
+    // SAFETY: test-only environment mutation serialized by test setup.
+    unsafe { std::env::remove_var("SSL_CERT_FILE"); }
 }
 
 #[tokio::test]
@@ -121,7 +122,8 @@ async fn independent_bindings_refresh_concurrently_without_client_wide_gate() {
             .unwrap()
     );
     server.abort();
-    std::env::remove_var("SSL_CERT_FILE");
+    // SAFETY: test-only environment mutation serialized by test setup.
+    unsafe { std::env::remove_var("SSL_CERT_FILE"); }
 }
 
 #[tokio::test]
@@ -181,7 +183,8 @@ async fn short_refresh_has_no_stale_fallback_and_explicit_revoke_invalidates_pro
         .is_err());
     assert_eq!(controls.adoptions.load(Ordering::SeqCst), 4);
     server.abort();
-    std::env::remove_var("SSL_CERT_FILE");
+    // SAFETY: test-only environment mutation serialized by test setup.
+    unsafe { std::env::remove_var("SSL_CERT_FILE"); }
 }
 
 #[tokio::test]
@@ -206,7 +209,8 @@ async fn snapshot_expiry_margin_forces_fresh_challenge_before_refresh_window() {
         .unwrap();
     assert_eq!(controls.adoptions.load(Ordering::SeqCst), 2);
     server.abort();
-    std::env::remove_var("SSL_CERT_FILE");
+    // SAFETY: test-only environment mutation serialized by test setup.
+    unsafe { std::env::remove_var("SSL_CERT_FILE"); }
 }
 
 #[tokio::test]
@@ -257,5 +261,6 @@ async fn explicit_revocation_serializes_with_in_flight_adoption() {
     assert_eq!(controls.revokes.load(Ordering::SeqCst), 1);
     assert!(client.acknowledged_binding_snapshot(binding.id).is_err());
     server.abort();
-    std::env::remove_var("SSL_CERT_FILE");
+    // SAFETY: test-only environment mutation serialized by test setup.
+    unsafe { std::env::remove_var("SSL_CERT_FILE"); }
 }

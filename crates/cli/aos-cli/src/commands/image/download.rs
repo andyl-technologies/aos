@@ -4,8 +4,6 @@
 use std::ffi::OsString;
 use std::fs;
 use std::io::Read as _;
-#[cfg(unix)]
-use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -582,38 +580,38 @@ pub(super) fn prepare_partial_identity(
         );
     }
 
-    let parent = identity_path
-        .parent()
-        .filter(|path| !path.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    let mut temporary = tempfile::NamedTempFile::new_in(parent)
-        .with_context(|| format!("creating download identity in {}", parent.display()))?;
-    serde_json::to_writer(temporary.as_file_mut(), &expected)
-        .context("encoding partial download identity")?;
-    use std::io::Write as _;
-    temporary.as_file_mut().write_all(b"\n")?;
-    temporary.as_file_mut().sync_all()?;
-    temporary
-        .persist_noclobber(&identity_path)
-        .map_err(|error| error.error)
-        .with_context(|| format!("installing {}", identity_path.display()))?;
+    let mut encoded =
+        serde_json::to_vec(&expected).context("encoding partial download identity")?;
+    encoded.push(b'\n');
+    aos_fs::write_atomic(
+        &identity_path,
+        &encoded,
+        aos_fs::AtomicWriteOptions::new().overwrite(aos_fs::OverwritePolicy::FailIfExists),
+    )
+    .with_context(|| format!("installing {}", identity_path.display()))?;
     Ok(())
 }
 
 pub(super) fn read_partial_identity(path: &Path) -> Result<Option<PartialDownloadIdentity>> {
-    let metadata = match fs::symlink_metadata(path) {
-        Ok(metadata) => metadata,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(error).with_context(|| format!("inspecting {}", path.display())),
+    let mut file = match aos_fs::open_regular_nofollow(path, true) {
+        Ok(file) => file,
+        Err(aos_fs::FsError::Io { source, .. })
+            if source.kind() == std::io::ErrorKind::NotFound =>
+        {
+            return Ok(None);
+        }
+        Err(aos_fs::FsError::MultipleHardLinks { .. }) => {
+            bail!("partial download identity must not be hard-linked");
+        }
+        Err(aos_fs::FsError::NotRegularFile) => {
+            bail!("partial download identity must be a regular non-symlink file");
+        }
+        Err(error) => {
+            return Err(error).with_context(|| format!("opening {}", path.display()));
+        }
     };
-    if !metadata.file_type().is_file() {
-        bail!("partial download identity must be a regular non-symlink file");
-    }
-    #[cfg(unix)]
-    if metadata.nlink() != 1 {
-        bail!("partial download identity must not be hard-linked");
-    }
-    let bytes = fs::read(path).with_context(|| format!("reading {}", path.display()))?;
+    let bytes = aos_fs::read_bounded(&mut file, 64 * 1024)
+        .with_context(|| format!("reading {}", path.display()))?;
     serde_json::from_slice(&bytes)
         .with_context(|| format!("decoding {}", path.display()))
         .map(Some)
@@ -626,6 +624,112 @@ pub(super) fn absolute_path(path: &Path) -> Result<PathBuf> {
         Ok(std::env::current_dir()
             .context("resolving current directory")?
             .join(path))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_image(payload: &[u8], release: &str) -> SystemImage {
+        SystemImage {
+            package: "aos-server".to_owned(),
+            release: release.to_owned(),
+            architecture: "x86_64".to_owned(),
+            format: "qcow2".to_owned(),
+            byte_size: payload.len() as u64,
+            sha256: format!("{:x}", Sha256::digest(payload)),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn partial_identity_and_nar_cache_paths_sit_beside_output() -> Result<()> {
+        let output = Path::new("/tmp/images/server.qcow2");
+        assert_eq!(
+            partial_path(output)?,
+            PathBuf::from("/tmp/images/.server.qcow2.aos-part")
+        );
+        assert_eq!(
+            partial_identity_path(output)?,
+            PathBuf::from("/tmp/images/.server.qcow2.aos-part.json")
+        );
+        assert_eq!(
+            nar_cache_path(output)?,
+            PathBuf::from("/tmp/images/.server.qcow2.aos-part.nar-cache")
+        );
+        assert!(partial_path(Path::new("/")).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn existing_final_matches_handles_absent_matching_wrong_size_wrong_hash_and_dir() -> Result<()>
+    {
+        let dir = tempfile::tempdir()?;
+        let printer = Printer::new(0, true, false);
+        let payload = b"verified-aos-image-bytes";
+        let image = test_image(payload, "1.0.0");
+        let output = dir.path().join("server.qcow2");
+
+        assert!(!existing_final_matches(&output, &image, &printer)?);
+
+        fs::write(&output, payload)?;
+        assert!(existing_final_matches(&output, &image, &printer)?);
+
+        fs::write(&output, b"short")?;
+        assert!(existing_final_matches(&output, &image, &printer).is_err());
+
+        let mut corrupted = payload.to_vec();
+        corrupted[0] ^= 0xff;
+        fs::write(&output, &corrupted)?;
+        assert!(existing_final_matches(&output, &image, &printer).is_err());
+
+        let dir_output = dir.path().join("as-dir.qcow2");
+        fs::create_dir(&dir_output)?;
+        assert!(existing_final_matches(&dir_output, &image, &printer).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn read_partial_identity_rejects_malformed_json_and_hard_links() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let missing = dir.path().join("missing.json");
+        assert!(read_partial_identity(&missing)?.is_none());
+
+        let malformed = dir.path().join("malformed.json");
+        fs::write(&malformed, b"{not json")?;
+        assert!(read_partial_identity(&malformed).is_err());
+
+        #[cfg(unix)]
+        {
+            let target = dir.path().join("linked.json");
+            let alias = dir.path().join("alias.json");
+            fs::write(&target, b"{}")?;
+            fs::hard_link(&target, &alias)?;
+            let err = read_partial_identity(&target).expect_err("hard-linked identity must fail");
+            assert!(err.to_string().contains("hard-linked"));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn prepare_partial_identity_reuses_same_release_and_replaces_on_restart() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let printer = Printer::new(0, true, false);
+        let output = dir.path().join("server.qcow2");
+        let v1 = test_image(b"image-v1", "1.0.0");
+        let v2 = test_image(b"image-v2", "2.0.0");
+
+        prepare_partial_identity(&output, &v1, false, &printer)?;
+        // Repeating with identical image and restart=false is a no-op.
+        prepare_partial_identity(&output, &v1, false, &printer)?;
+        // Restarting with a new release replaces the recorded identity.
+        prepare_partial_identity(&output, &v2, true, &printer)?;
+
+        let recorded = read_partial_identity(&partial_identity_path(&output)?)?
+            .expect("partial identity written");
+        assert_eq!(recorded, PartialDownloadIdentity::from(&v2));
+        Ok(())
     }
 }
 

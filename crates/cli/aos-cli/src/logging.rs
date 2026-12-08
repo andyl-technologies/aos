@@ -133,7 +133,7 @@ impl FilterSpec {
         }
 
         // Longest prefix wins when multiple target directives overlap.
-        targets.sort_by(|left, right| right.prefix.len().cmp(&left.prefix.len()));
+        targets.sort_by_key(|left| std::cmp::Reverse(left.prefix.len()));
         Some(Self {
             default_level,
             targets,

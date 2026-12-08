@@ -5,7 +5,6 @@
 //! locks alive while the caller captures and publishes the authorized sources.
 
 use std::fs;
-use std::io::Read as _;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context as _, Result, ensure};
@@ -198,25 +197,16 @@ pub(super) fn read_immutable_bounded(
 }
 
 pub(super) fn read_bounded(path: &Path, maximum: u64) -> Result<Vec<u8>> {
-    let descriptor = rustix::fs::open(
-        path,
-        rustix::fs::OFlags::RDONLY | rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::CLOEXEC,
-        rustix::fs::Mode::empty(),
-    )
-    .with_context(|| format!("opening bounded boot source {}", path.display()))?;
-    let file = fs::File::from(descriptor);
+    let mut file = aos_fs::open_regular_nofollow(path, false)
+        .with_context(|| format!("opening bounded boot source {}", path.display()))?;
     let metadata = file.metadata()?;
     ensure!(
-        metadata.is_file() && metadata.len() <= maximum,
+        metadata.len() <= maximum,
         "boot source document is not a bounded regular file"
     );
-    let mut bytes = Vec::new();
-    file.take(maximum + 1).read_to_end(&mut bytes)?;
-    ensure!(
-        u64::try_from(bytes.len())? <= maximum,
-        "boot source document exceeds its byte bound"
-    );
-    Ok(bytes)
+    let max_bytes = usize::try_from(maximum).unwrap_or(usize::MAX);
+    aos_fs::read_bounded(&mut file, max_bytes)
+        .with_context(|| format!("reading bounded boot source {}", path.display()))
 }
 
 #[cfg(test)]

@@ -24,7 +24,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 
 use crate::registry::pack;
-use crate::registry::transport::{RegistryRead, RegistryTransport};
+use crate::registry::transport::RegistryTransport;
 
 const MAX_PACK_DOWNLOAD_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 const MAX_PACK_OUTPUT_BYTES: u64 = 4 * 1024 * 1024 * 1024;
@@ -398,7 +398,7 @@ pub async fn resolve_objects_with_progress(
 /// published neither variant.
 async fn fetch_delta(
     repo_dir: &Path,
-    transport: &dyn RegistryRead,
+    transport: &RegistryTransport,
     target: &semver::Version,
     base: &semver::Version,
     progress: Option<&TransferProgress>,
@@ -450,7 +450,7 @@ async fn fetch_delta(
 /// the release publishes no full pack.
 async fn fetch_full_pack(
     repo_dir: &Path,
-    transport: &dyn RegistryRead,
+    transport: &RegistryTransport,
     version: &semver::Version,
     progress: Option<&TransferProgress>,
     download_budget: &mut DownloadBudget,
@@ -518,7 +518,7 @@ async fn git_fetch_release(
 
 /// Reads optional pack metadata through the shared registry byte transport.
 async fn get_optional(
-    transport: &dyn RegistryRead,
+    transport: &RegistryTransport,
     relative: &str,
     progress: Option<&TransferProgress>,
 ) -> Result<Option<Vec<u8>>> {
@@ -531,7 +531,7 @@ async fn get_optional(
 
 /// Streams an optional pack using the shared registry byte transport.
 async fn download_optional_to_file(
-    transport: &dyn RegistryRead,
+    transport: &RegistryTransport,
     relative: &str,
     dest: &Path,
     progress: Option<&TransferProgress>,

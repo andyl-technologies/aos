@@ -83,7 +83,7 @@ pub fn run_view_gc(
     };
     let view_mgr = ViewManager::new(root.clone(), vec![view_config])?;
 
-    // Step 1: Expire TTL roots (read-only when dry_run is set).
+    // Expire TTL roots without mutating state when dry_run is set.
     let expired = if dry_run {
         evict::find_expired_ttl_roots(&view_mgr, view_name)?
     } else {
@@ -122,7 +122,7 @@ pub fn run_view_gc(
         });
     }
 
-    // Step 2: Score and report eviction candidates
+    // Score and report eviction candidates against the remaining roots.
     let roots = evict::scan_roots(&view_mgr, view_name)?;
     let candidates = evict::score_candidates(&store, &roots)?;
 

@@ -122,7 +122,14 @@ pub async fn execute_assessment_scan(
                     coverage_gaps: assessment.summary.coverage_gaps,
                     at: now,
                 };
-                let _ = crate::webhook::dispatch(db, org_id, &completed_event).await;
+                if let Err(err) = crate::webhook::dispatch(db, org_id, &completed_event).await {
+                    tracing::warn!(
+                        org_id,
+                        scan_id,
+                        error = %err,
+                        "failed to dispatch assessment scan completion webhook"
+                    );
+                }
 
                 for opened in &transitions.opened {
                     let event = WebhookEvent::AssessmentAlertOpened {
@@ -133,7 +140,15 @@ pub async fn execute_assessment_scan(
                         severity: opened.severity.as_str().to_owned(),
                         at: now,
                     };
-                    let _ = crate::webhook::dispatch(db, org_id, &event).await;
+                    if let Err(err) = crate::webhook::dispatch(db, org_id, &event).await {
+                        tracing::warn!(
+                            org_id,
+                            scan_id,
+                            alert_id = %opened.alert_id,
+                            error = %err,
+                            "failed to dispatch assessment alert-opened webhook"
+                        );
+                    }
                 }
                 for resolved in &transitions.resolved {
                     let event = WebhookEvent::AssessmentAlertResolved {
@@ -143,7 +158,15 @@ pub async fn execute_assessment_scan(
                         finding_key: resolved.finding_key.clone(),
                         at: now,
                     };
-                    let _ = crate::webhook::dispatch(db, org_id, &event).await;
+                    if let Err(err) = crate::webhook::dispatch(db, org_id, &event).await {
+                        tracing::warn!(
+                            org_id,
+                            scan_id,
+                            alert_id = %resolved.alert_id,
+                            error = %err,
+                            "failed to dispatch assessment alert-resolved webhook"
+                        );
+                    }
                 }
             }
         }
@@ -158,7 +181,14 @@ pub async fn execute_assessment_scan(
                     error_summary: summary.chars().take(256).collect(),
                     at: now,
                 };
-                let _ = crate::webhook::dispatch(db, org_id, &failed_event).await;
+                if let Err(err) = crate::webhook::dispatch(db, org_id, &failed_event).await {
+                    tracing::warn!(
+                        org_id,
+                        scan_id,
+                        error = %err,
+                        "failed to dispatch assessment scan failure webhook"
+                    );
+                }
             }
         }
     }
@@ -319,14 +349,21 @@ async fn collect_advisory_evidence(
                                 Ok(records) => {
                                     for record in &records {
                                         let is_kev = kev_cves.contains(&record.advisory_id);
-                                        let _ = db
+                                        if let Err(err) = db
                                             .put_cached_advisory(
                                                 record,
                                                 is_kev,
                                                 now,
                                                 now + ADVISORY_CACHE_TTL_SECS,
                                             )
-                                            .await;
+                                            .await
+                                        {
+                                            tracing::warn!(
+                                                advisory_id = %record.advisory_id,
+                                                error = %err,
+                                                "failed to cache NVD advisory"
+                                            );
+                                        }
                                     }
                                     advisories.extend(records);
                                     observations.push(AdvisoryObservation {
@@ -374,14 +411,21 @@ async fn collect_advisory_evidence(
                         Ok(record) => {
                             let is_kev = kev_cves.contains(&record.advisory_id)
                                 || record.aliases.iter().any(|a| kev_cves.contains(a));
-                            let _ = db
+                            if let Err(err) = db
                                 .put_cached_advisory(
                                     &record,
                                     is_kev,
                                     now,
                                     now + ADVISORY_CACHE_TTL_SECS,
                                 )
-                                .await;
+                                .await
+                            {
+                                tracing::warn!(
+                                    advisory_id = %record.advisory_id,
+                                    error = %err,
+                                    "failed to cache OSV advisory"
+                                );
+                            }
                             advisories.push(record);
                         }
                         Err(_) => all_ok = false,
@@ -445,8 +489,8 @@ pub async fn dispatch_due_assessment_schedules(
         let Some(registry) = db.registry_by_id(schedule.registry_id).await? else {
             continue;
         };
-        if let Some(org_id) = registry.org_id {
-            if !db.org_is_active(org_id).await? {
+        if let Some(org_id) = registry.org_id
+            && !db.org_is_active(org_id).await? {
                 let _ = db
                     .advance_assessment_schedule_due(
                         &schedule.schedule_id,
@@ -458,10 +502,9 @@ pub async fn dispatch_due_assessment_schedules(
                     .await?;
                 continue;
             }
-        }
 
-        if let Some(sa_id) = schedule.service_account_id {
-            if !service_account_authorized_for_scan(db, sa_id, &registry.scope_key).await? {
+        if let Some(sa_id) = schedule.service_account_id
+            && !service_account_authorized_for_scan(db, sa_id, &registry.scope_key).await? {
                 let _ = db
                     .advance_assessment_schedule_due(
                         &schedule.schedule_id,
@@ -473,7 +516,6 @@ pub async fn dispatch_due_assessment_schedules(
                     .await?;
                 continue;
             }
-        }
 
         let Some(inventory) = db.latest_assessment_inventory(schedule.registry_id).await? else {
             let _ = db

@@ -15,7 +15,6 @@ aos-fs.workspace = true
 aos-module-format.workspace = true
 aos-nar = { workspace = true, features = ["compression"] }
 aos-nix.workspace = true
-aos-package-attestation.workspace = true
 aos-package-manager.workspace = true
 aos-platform-metadata.workspace = true
 aos-registry-client.workspace = true
@@ -36,7 +35,9 @@ tokio.workspace = true
 aos-registry-client = { workspace = true, features = ["test-support"] }
 
 [lints.clippy]
+all = { level = "deny", priority = -1 }
 disallowed_methods = "allow"
 disallowed_types = "allow"
 expect_used = "deny"
+float_arithmetic = "deny"
 unwrap_used = "deny"

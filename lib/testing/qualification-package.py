@@ -25,9 +25,14 @@ if (_SUPPORT_ROOT / "aos_qualification").is_dir() and str(_SUPPORT_ROOT) not in 
     sys.path.insert(0, str(_SUPPORT_ROOT))
 
 from aos_qualification.common import (
+    MAX_I_JSON_INTEGER,
     canonical as _common_canonical,
+    decode_strict_json as decode_json,
     digest as _common_digest,
+    read_strict_json as read_json,
     run_bytes as run,
+    unique_object,
+    validate_json_value,
 )
 from aos_qualification.nar import (
     NarInfo,
@@ -72,7 +77,6 @@ PACKAGE_CASE = re.compile(
 PROBE_RESULT_SCHEMA = "aos.release.package-functional-result/v1"
 PROBE_REGISTRY_SCHEMA = "aos.release.package-probes/v1"
 MAX_PROBE_RESULT_BYTES = 1024 * 1024
-MAX_I_JSON_INTEGER = (1 << 53) - 1
 
 
 def load_subject_binder(path: str):
@@ -102,68 +106,6 @@ def digest(domain: str, value: Any) -> str:
 
     validate_json_value(value)
     return _common_digest(domain, value)
-
-
-def unique_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
-    """Builds one JSON object while rejecting repeated member names."""
-
-    value: dict[str, Any] = {}
-    for key, child in pairs:
-        if key in value:
-            raise RuntimeError(f"JSON object repeats member {key!r}")
-        value[key] = child
-    return value
-
-
-def reject_non_integer_number(value: str) -> None:
-    """Rejects every non-integer JSON number and non-finite extension."""
-
-    raise RuntimeError(f"JSON contains unsupported number {value!r}")
-
-
-def validate_json_value(value: Any) -> None:
-    """Enforces the AOS integer-only I-JSON value constraints."""
-
-    if value is None or isinstance(value, (str, bool)):
-        return
-    if isinstance(value, int):
-        if abs(value) > MAX_I_JSON_INTEGER:
-            raise RuntimeError("JSON integer is outside the exact I-JSON range")
-        return
-    if isinstance(value, list):
-        for child in value:
-            validate_json_value(child)
-        return
-    if isinstance(value, dict):
-        for key, child in value.items():
-            if not isinstance(key, str) or not key.isascii():
-                raise RuntimeError("JSON object member name is not ASCII")
-            validate_json_value(child)
-        return
-    raise RuntimeError(f"JSON contains unsupported value type {type(value).__name__}")
-
-
-def decode_json(raw: bytes, label: str) -> Any:
-    """Decodes strict JSON without duplicate keys, floats, or extensions."""
-
-    try:
-        value = json.loads(
-            raw,
-            object_pairs_hook=unique_object,
-            parse_float=reject_non_integer_number,
-            parse_constant=reject_non_integer_number,
-        )
-    except (UnicodeDecodeError, json.JSONDecodeError, RuntimeError) as error:
-        raise RuntimeError(f"invalid {label} JSON") from error
-    validate_json_value(value)
-    return value
-
-
-def read_json(path: pathlib.Path) -> Any:
-    """Reads a strict JSON document from an exact path."""
-
-    with path.open("rb") as source:
-        return decode_json(source.read(), str(path))
 
 
 def write_canonical(path: pathlib.Path, value: Any) -> None:

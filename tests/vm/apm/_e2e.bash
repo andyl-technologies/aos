@@ -28,42 +28,8 @@ commit_fixture_changes() {
   fi
 }
 
-assert_store_valid() {
-  path="$1"
-  label="$2"
-  if nix-store --check-validity "$path" > "/tmp/e2e-valid-$label.out" 2>&1; then
-    pass "$label valid in store"
-  else
-    cat "/tmp/e2e-valid-$label.out"
-    fail "$label should be valid in store"
-  fi
-}
-
-delete_store_path() {
-  path="$1"
-  label="$2"
-  # Retained publication inventories also refer to the unused payload.
-  # Remove its fixture referrers so this test exercises a real download.
-  local -a referring_paths
-  local referrers_file="/tmp/e2e-referrers-$label"
-  nix-store --query --referrers-closure "$path" > "$referrers_file"
-  mapfile -t referring_paths < "$referrers_file"
-  rm "$referrers_file"
-  if nix-store --delete --ignore-liveness "${referring_paths[@]}" > "/tmp/e2e-delete-$label.out" 2>&1; then
-    pass "$label deleted before APM download"
-  else
-    cat "/tmp/e2e-delete-$label.out"
-    fail "$label should be deletable before APM download"
-    return
-  fi
-
-  if nix-store --check-validity "$path" > "/tmp/e2e-missing-$label.out" 2>&1; then
-    cat "/tmp/e2e-missing-$label.out"
-    fail "$label should be missing before APM download"
-  else
-    pass "$label missing before APM download"
-  fi
-}
+APM_STORE_LOG_PREFIX="e2e"
+APM_DELETE_REFERRERS=1
 
 run_logged() {
   log="$1"

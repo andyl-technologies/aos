@@ -9,9 +9,9 @@ use leptos::ev::SubmitEvent;
 use leptos::prelude::*;
 
 use crate::components::{HashValue, HelpTooltip, InlineError, ReviewedPlanCard, StatusBadge};
-use crate::mutation::{idempotency_key, watch_draft, PendingPlan};
-use crate::route::{ConsoleRoute, ConsoleScope};
+use crate::mutation::{PendingPlan, idempotency_key, watch_draft};
 use crate::transport::ApiClient;
+use aos_hub_ui::{ConsoleRoute, ConsoleScope};
 
 use super::endpoints::EndpointWorkflow;
 use super::organization_scope::organization_authorization_scope;
@@ -363,7 +363,7 @@ fn BoundaryRevisionRow(
                 )
                 .await
             {
-                Ok(_) => reload(),
+                Ok(_) => crate::app::refresh(),
                 Err(failure) => error.set(Some(failure.to_string())),
             };
             busy.set(false);
@@ -477,7 +477,7 @@ fn BoundaryRevisionCreate(
                 )
                 .await
             {
-                Ok(_) => reload(),
+                Ok(_) => crate::app::refresh(),
                 Err(failure) => error.set(Some(failure.to_string())),
             };
             busy.set(false);
@@ -554,7 +554,7 @@ fn BoundaryGrants(
                 )
                 .await
             {
-                Ok(_) => reload(),
+                Ok(_) => crate::app::refresh(),
                 Err(failure) => error.set(Some(failure.to_string())),
             };
             busy.set(false);
@@ -617,7 +617,7 @@ fn BoundaryGrantRow(
                 )
                 .await
             {
-                Ok(_) => reload(),
+                Ok(_) => crate::app::refresh(),
                 Err(failure) => error.set(Some(failure.to_string())),
             };
             busy.set(false);
@@ -674,7 +674,7 @@ fn BoundaryDelete(client: ApiClient, boundary: aos_hub_api::NetworkPolicy) -> im
                 )
                 .await
             {
-                Ok(_) => reload(),
+                Ok(_) => crate::app::refresh(),
                 Err(failure) => error.set(Some(failure.to_string())),
             };
             busy.set(false);
@@ -809,7 +809,4 @@ fn split_values(value: &str) -> Vec<String> {
         .filter(|value| !value.is_empty())
         .map(str::to_string)
         .collect()
-}
-fn reload() {
-    crate::app::refresh();
 }

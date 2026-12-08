@@ -1,13 +1,9 @@
 ##! etcd — Distributed key-value store
 {
   lib,
-  mkDerivation,
+  mkGoPackage,
   fetchurl,
   fetchGoModules,
-  buildPackages,
-  gnumake,
-  go,
-  stdenv,
   service-management,
 }: let
   version = "3.7.1";
@@ -39,7 +35,7 @@
     hash = "sha256-P53Cgg4phztWZefOtu89XsoUPHiO7kRaYFYXPn0KpfE=";
   };
 in
-  mkDerivation {
+  mkGoPackage {
     platformSupport = lib.packagePlatform.presets.linuxAndDarwinToolchain;
     pname = "etcd";
     smokeTest = lib.qualification.pythonScriptProbe {
@@ -62,62 +58,28 @@ in
     inherit version;
     inherit src;
 
-    # The published Go package is Darwin-hosted in a cross package set and
-    # cannot execute on the Linux builder.  Go's native compiler emits the
-    # selected Darwin target directly.
-    buildDeps =
-      if stdenv.isCross
-      then [buildPackages.go]
-      else [gnumake go];
     runtimeDeps = [];
 
     module = ./_etcd-config;
     moduleDeps = [service-management];
 
-    phases = [
+    doCheck = false;
+    goTargets = [
       {
-        name = "unpack";
-        script = ''
-          tar xf $src
-          cd etcd-${version}
-        '';
+        outputName = "etcd";
+        goModDir = "server";
+        goModules = serverModules;
+        ldflags = "-s -w -X go.etcd.io/etcd/api/v3/version.GitSHA=v${version}";
       }
       {
-        name = "build";
-        script = ''
-          export GOCACHE="''${GOCACHE:-$TMPDIR/go-cache}"
-          export CGO_ENABLED=0
-          export GOPROXY=off
-          if [ -n "''${AOS_CROSS_COMPILING:-}" ]; then
-            export GOOS="$AOS_GOOS"
-            export GOARCH="$AOS_GOARCH"
-          fi
-          mkdir -p "$GOCACHE" bin
-
-          cd server
-          GOPATH="${serverModules}" GOFLAGS="-trimpath -mod=readonly" \
-            go build -ldflags "-s -w \
-              -X go.etcd.io/etcd/api/v3/version.GitSHA=v${version}" \
-            -o ../bin/etcd .
-          cd ..
-
-          cd etcdctl
-          GOPATH="${etcdctlModules}" GOFLAGS="-trimpath -mod=readonly" \
-            go build -ldflags "-s -w" -o ../bin/etcdctl .
-          cd ..
-
-          cd etcdutl
-          GOPATH="${etcdutlModules}" GOFLAGS="-trimpath -mod=readonly" \
-            go build -ldflags "-s -w" -o ../bin/etcdutl .
-          cd ..
-        '';
+        outputName = "etcdctl";
+        goModDir = "etcdctl";
+        goModules = etcdctlModules;
       }
       {
-        name = "install";
-        script = ''
-          mkdir -p $out/bin
-          install -m 755 bin/etcd bin/etcdctl bin/etcdutl $out/bin/
-        '';
+        outputName = "etcdutl";
+        goModDir = "etcdutl";
+        goModules = etcdutlModules;
       }
     ];
 

@@ -192,7 +192,7 @@ impl DirectUploadService {
                         let observation = aos_hub_db::application_body_observation::sql_projection::dynamic::Started::new();
                         let result = async {
                             let mut record =
-                                self.load_owned(context, &session.session, &actor).await?;
+                                self.load_owned(context, &session.session, actor).await?;
                             authority
                                 .authorize_session(
                                     claims,
@@ -284,7 +284,7 @@ impl DirectUploadService {
                                             )
                                             .await?;
                                         record = self
-                                            .load_owned(context, &session.session, &actor)
+                                            .load_owned(context, &session.session, actor)
                                             .await?;
                                     }
                                     if *complete_step == Some(DirectCompleteStep::Promote) {
@@ -446,7 +446,7 @@ impl DirectUploadService {
                                 session_id: item.session_id.clone(),
                                 logical_fingerprint: item.logical_fingerprint.clone(),
                             };
-                            let record = self.load_owned(context, &session, &actor).await?;
+                            let record = self.load_owned(context, &session, actor).await?;
                             authority
                                 .authorize_session(
                                     claims,
@@ -530,7 +530,7 @@ impl DirectUploadService {
                     .iter()
                     .map(|item| async move {
                         let result = async {
-                            let record = self.load_owned(context, &item.session, &actor).await?;
+                            let record = self.load_owned(context, &item.session, actor).await?;
                             authority
                                 .authorize_session(
                                     claims,
@@ -564,7 +564,7 @@ impl DirectUploadService {
                                     now,
                                 )
                                 .await?;
-                            self.load_owned(context, &item.session, &actor).await
+                            self.load_owned(context, &item.session, actor).await
                         }
                         .await;
                         (item, result)

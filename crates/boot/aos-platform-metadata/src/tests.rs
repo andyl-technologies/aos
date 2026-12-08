@@ -34,9 +34,7 @@ fn block_on<F: std::future::Future>(f: F) -> F::Output {
         .block_on(f)
 }
 
-// ---------------------------------------------------------------------------
 // detect — the DMI decision table (table-driven, verbatim port)
-// ---------------------------------------------------------------------------
 
 #[test]
 fn dmi_table_matches_nix_decision_order() {
@@ -127,9 +125,7 @@ fn config_drive_labels_priority() {
     assert_eq!(CONFIG_DRIVE_LABELS, &["AOS-META", "cidata", "config-2"]);
 }
 
-// ---------------------------------------------------------------------------
 // offline fetchers over fixtures
-// ---------------------------------------------------------------------------
 
 #[test]
 fn aos_metadata_fetcher_reads_host_nix_and_sig() {
@@ -296,9 +292,7 @@ fn qemu_fwcfg_reads_blob() {
     }
 }
 
-// ---------------------------------------------------------------------------
 // AWS IMDSv2 over a recorded fixture (the token dance)
-// ---------------------------------------------------------------------------
 
 fn aws_recorded() -> RecordedHttp {
     RecordedHttp::new()
@@ -752,9 +746,7 @@ fn production_http_bounds_put_success_and_error_bodies() {
     });
 }
 
-// ---------------------------------------------------------------------------
 // static-network metadata parsing
-// ---------------------------------------------------------------------------
 
 #[test]
 fn openstack_network_data_is_normalized() {
@@ -774,9 +766,7 @@ fn netplan_v2_cidr_addresses() {
     assert_eq!(net.gateway.as_deref(), Some("192.0.2.1"));
 }
 
-// ---------------------------------------------------------------------------
 // facts.json -> host-facts.nix render
-// ---------------------------------------------------------------------------
 
 #[test]
 fn facts_render_is_deterministic_and_typed() {
@@ -895,9 +885,7 @@ fn facts_render_antiquotation_neutralized() {
     );
 }
 
-// ---------------------------------------------------------------------------
 // typed acquisition end-to-end (offline)
-// ---------------------------------------------------------------------------
 
 #[test]
 fn acquisition_context_carries_network_requirement_as_typed_data() {

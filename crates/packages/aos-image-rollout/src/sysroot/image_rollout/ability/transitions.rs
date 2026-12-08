@@ -469,7 +469,7 @@ impl NativeImageRolloutBackend {
         )
     }
 
-    pub(super) fn image_mutation_lock(&self) -> Result<fs::File> {
+    pub(super) fn image_mutation_lock(&self) -> Result<aos_fs::FileLock> {
         let lock = OpenOptions::new()
             .read(true)
             .write(true)
@@ -478,9 +478,8 @@ impl NativeImageRolloutBackend {
             .mode(0o600)
             .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
             .open(self.image_profile.join("candidate-stage.lock"))?;
-        rustix::fs::flock(&lock, rustix::fs::FlockOperation::NonBlockingLockExclusive)
-            .context("another physical image mutation is active")?;
-        Ok(lock)
+        aos_fs::FileLock::try_lock_exclusive(lock)
+            .context("another physical image mutation is active")
     }
 
     pub(super) fn authenticate_pair(&self, request: &ImageRolloutRequest) -> Result<ImageGenerationState> {

@@ -105,8 +105,8 @@ impl RpcService {
         auth: Option<&str>,
         registry: &RegistryRecord,
     ) -> Result<(), RpcError> {
-        if let Some(org_id) = registry.org_id {
-            if !self
+        if let Some(org_id) = registry.org_id
+            && !self
                 .db
                 .org_is_active(org_id)
                 .await
@@ -114,7 +114,6 @@ impl RpcService {
             {
                 return Err(RpcError::not_found("registry"));
             }
-        }
         let claims = self.require_claims(auth)?;
         let scope = self.registry_scope(registry).await?;
         self.require_permission(&claims, Permission::Read, &scope)
@@ -135,8 +134,8 @@ impl RpcService {
         auth: Option<&str>,
         registry: &RegistryRecord,
     ) -> Result<(), RpcError> {
-        if let Some(org_id) = registry.org_id {
-            if !self
+        if let Some(org_id) = registry.org_id
+            && !self
                 .db
                 .org_is_active(org_id)
                 .await
@@ -144,7 +143,6 @@ impl RpcService {
             {
                 return Err(RpcError::not_found("registry"));
             }
-        }
         let claims = self.require_claims(auth)?;
         let scope = self.registry_scope(registry).await?;
         self.require_permission(&claims, Permission::Publish, &scope)

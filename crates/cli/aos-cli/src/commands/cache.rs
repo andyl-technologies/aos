@@ -99,22 +99,20 @@ pub async fn run(printer: &Printer, cmd: &CacheCmd) -> Result<()> {
             let transfer_opts =
                 parse_transfer_options(Some(chunk_size), buffer_size, *connect_timeout, min_speed)?;
             let backend = backend::from_url_with_options(to, &auth_opts, &transfer_opts).await?;
-            aos_nix_cache::run_push(
-                &reporter,
-                backend.as_ref(),
+            let request = aos_nix_cache::PushRequest {
                 installables,
-                file.as_deref(),
-                attr.as_deref(),
-                expr.as_deref(),
-                target.as_deref(),
-                *jobs,
-                max_bandwidth.as_deref(),
+                file: file.as_deref(),
+                attr: attr.as_deref(),
+                expr: expr.as_deref(),
+                target: target.as_deref(),
+                jobs: *jobs,
+                max_bandwidth: max_bandwidth.as_deref(),
                 batch_threshold,
-                compression.as_deref().unwrap_or("zstd"),
-                *compression_level,
-                *dry_run,
-            )
-            .await
+                compression: compression.as_deref().unwrap_or("zstd"),
+                compression_level: *compression_level,
+                dry_run: *dry_run,
+            };
+            aos_nix_cache::push(&reporter, backend.as_ref(), &request).await
         }
         CacheCmd::Pull {
             installables,
@@ -139,19 +137,17 @@ pub async fn run(printer: &Printer, cmd: &CacheCmd) -> Result<()> {
             let transfer_opts =
                 parse_transfer_options(None, buffer_size, *connect_timeout, min_speed)?;
             let backend = backend::from_url_with_options(from, &auth_opts, &transfer_opts).await?;
-            aos_nix_cache::run_pull(
-                &reporter,
-                backend.as_ref(),
+            let request = aos_nix_cache::PullRequest {
                 installables,
-                file.as_deref(),
-                attr.as_deref(),
-                expr.as_deref(),
-                target.as_deref(),
-                *jobs,
-                max_bandwidth.as_deref(),
-                *dry_run,
-            )
-            .await
+                file: file.as_deref(),
+                attr: attr.as_deref(),
+                expr: expr.as_deref(),
+                target: target.as_deref(),
+                jobs: *jobs,
+                max_bandwidth: max_bandwidth.as_deref(),
+                dry_run: *dry_run,
+            };
+            aos_nix_cache::pull(&reporter, backend.as_ref(), &request).await
         }
         CacheCmd::Prefetch {
             installables,
@@ -169,18 +165,16 @@ pub async fn run(printer: &Printer, cmd: &CacheCmd) -> Result<()> {
             validate_jobs(*jobs)?;
             let auth_opts = auth_from_args(auth);
             let backend = backend::from_url(to, &auth_opts).await?;
-            aos_nix_cache::run_prefetch(
-                &reporter,
-                backend.as_ref(),
+            let request = aos_nix_cache::PrefetchRequest {
                 installables,
-                file.as_deref(),
-                attr.as_deref(),
-                expr.as_deref(),
-                target.as_deref(),
-                *jobs,
-                *dry_run,
-            )
-            .await
+                file: file.as_deref(),
+                attr: attr.as_deref(),
+                expr: expr.as_deref(),
+                target: target.as_deref(),
+                jobs: *jobs,
+                dry_run: *dry_run,
+            };
+            aos_nix_cache::prefetch(&reporter, backend.as_ref(), &request).await
         }
         CacheCmd::List {
             installables,

@@ -1,9 +1,8 @@
 ##! LLVM and SPIR-V bidirectional translator
 {
-  mkDerivation,
+  mkCmakePackage,
   fetchurl,
   buildPackages,
-  stdenv,
   lib,
   llvm,
   spirv-tools,
@@ -14,7 +13,7 @@
     hash = "sha256-BFAn38xzi22XDEm5K64wzbIsMKnz6EGcPYGSE1UAS5Q=";
   };
 in
-  mkDerivation {
+  mkCmakePackage {
     # The native translator links the GNU/Linux LLVM and SPIR-V libraries.
     platformSupport = lib.packagePlatform.presets.linuxPublic;
 
@@ -26,60 +25,32 @@ in
       hash = "sha256-pdR2QEq4isDRSCEdpQQoF4yJyu+K+AQqPKjnHljtlCc=";
     };
 
-    buildDeps = [buildPackages.cmake buildPackages.ninja buildPackages.python3 buildPackages.pkg-config];
+    extraBuildDeps = [buildPackages.python3 buildPackages.pkg-config];
     runtimeDeps = [llvm spirv-tools];
     propagatedDeps = [llvm spirv-tools];
     passthru.evidenceSources = [headersSrc];
 
-    phases =
-      [
-        {
-          name = "unpack";
-          script = ''
-            tar xf "$src"
-            cd SPIRV-LLVM-Translator-${version}
-            # Use the exact header revision pinned by this translator release.
-            tar xf ${headersSrc}
-            mv SPIRV-Headers-* spirv-headers
-          '';
-        }
-        {
-          name = "configure";
-          script = ''
-            cmake -S . -B build -G Ninja $cmakeFlags \
-              -DCMAKE_BUILD_TYPE=Release \
-              -DCMAKE_INSTALL_PREFIX="$out" \
-              -DCMAKE_INSTALL_LIBDIR=lib -DBUILD_SHARED_LIBS=ON -DLLVM_LINK_LLVM_DYLIB=ON \
-              -DLLVM_DIR=${llvm}/lib/cmake/llvm \
-              -DLLVM_EXTERNAL_SPIRV_HEADERS_SOURCE_DIR="$PWD/spirv-headers" \
-              -DLLVM_SPIRV_ENABLE_LIBSPIRV_DIS=ON
-          '';
-        }
-        {
-          name = "build";
-          script = ''
-            ninja -C build -j"$NIX_BUILD_CORES"
-          '';
-        }
-      ]
-      ++ lib.optionals (!stdenv.isCross) [
-        {
-          name = "check";
-          script = ''
-            ctest --test-dir build --output-on-failure -j"$NIX_BUILD_CORES"
-          '';
-        }
-      ]
-      ++ [
-        {
-          name = "install";
-          script = ''
-            ninja -C build install
-            mkdir -p "$out/share/licenses/spirv-llvm-translator"
-            cp -R LICENSE* "$out/share/licenses/spirv-llvm-translator/"
-          '';
-        }
-      ];
+    postUnpack = ''
+      # Use the exact header revision pinned by this translator release.
+      tar xf ${headersSrc}
+      mv SPIRV-Headers-* spirv-headers
+    '';
+
+    cmakeGenerator = "Ninja";
+    cmakeFlags = [
+      "-DBUILD_SHARED_LIBS=ON"
+      "-DLLVM_LINK_LLVM_DYLIB=ON"
+      "-DLLVM_DIR=${llvm}/lib/cmake/llvm"
+      "-DLLVM_SPIRV_ENABLE_LIBSPIRV_DIS=ON"
+    ];
+    cmakeConfigureFlags = ''-DLLVM_EXTERNAL_SPIRV_HEADERS_SOURCE_DIR="$PWD/spirv-headers"'';
+    doCheck = true;
+    ctestFlags = ["-j\"$NIX_BUILD_CORES\""];
+
+    postInstall = ''
+      mkdir -p "$out/share/licenses/spirv-llvm-translator"
+      cp -R LICENSE* "$out/share/licenses/spirv-llvm-translator/"
+    '';
 
     meta = {
       description = "LLVM and SPIR-V bidirectional translator";

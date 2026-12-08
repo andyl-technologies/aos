@@ -6,7 +6,7 @@
 //! renames it into place. Reads re-verify SHA-256 digests so corrupted cache
 //! entries fail closed instead of propagating bad build artifacts.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -66,7 +66,7 @@ pub enum StoreError {
 struct StoreRuntimeState {
     prune_running: AtomicBool,
     last_prune: Mutex<Option<Instant>>,
-    active_digests: Mutex<HashMap<String, usize>>,
+    active_digests: Mutex<BTreeMap<String, usize>>,
 }
 
 /// RAII guard that pins a digest hash against background pruning while active.
@@ -471,6 +471,8 @@ impl LocalStore {
     }
 
     fn schedule_prune_if_over_limit(&self, limit: u64) {
+        // Local daemon cache-prune throttle; not part of Crucible deterministic state.
+        #[allow(clippy::disallowed_methods)]
         let now = Instant::now();
         {
             let Ok(last) = self.state.last_prune.lock() else {

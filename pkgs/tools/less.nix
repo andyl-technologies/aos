@@ -1,14 +1,13 @@
 ##! less — terminal pager
 {
   lib,
-  mkDerivation,
+  mkAutotoolsPackage,
   fetchurl,
-  gnumake,
   ncurses,
 }: let
   version = "704";
 in
-  mkDerivation {
+  mkAutotoolsPackage {
     platformSupport = lib.packagePlatform.presets.linuxAndDarwinPublic;
     pname = "less";
     smokeTest = lib.qualification.singleCommandProbe {
@@ -42,32 +41,11 @@ in
       hash = "sha256-IKCworslJfpTx+7pvrhUtMnPFy6rsgmvcCB0NUe/6fs=";
     };
 
-    buildDeps = [gnumake];
     runtimeDeps = [ncurses];
     propagatedDeps = [];
 
-    phases = [
-      {
-        name = "unpack";
-        script = ''
-          tar xf $src
-          cd less-${version}
-        '';
-      }
-      {
-        name = "build";
-        script = ''
-          $CONFIG_SHELL ./configure $configureFlags --prefix=$out --sysconfdir=/etc
-          make -j$NIX_BUILD_CORES
-        '';
-      }
-      {
-        name = "install";
-        script = ''
-          make install
-        '';
-      }
-    ];
+    dontDisableStatic = true;
+    configureFlags = ["--sysconfdir=/etc"];
 
     meta = {
       description = "less — terminal pager";

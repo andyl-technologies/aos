@@ -841,8 +841,8 @@ impl Database {
         })?;
         let object_count = i64::try_from(revision.inventory.len())?;
 
-        if let Some(existing) = self.staged_release(registry_id, &revision.id).await? {
-            if existing.revision == *revision {
+        if let Some(existing) = self.staged_release(registry_id, &revision.id).await?
+            && existing.revision == *revision {
                 if expected_revision != revision.revision
                     && expected_revision.checked_add(1) != Some(revision.revision)
                 {
@@ -871,7 +871,6 @@ impl Database {
                 )]).await?;
                 return Ok(());
             }
-        }
 
         if revision.revision
             != expected_revision
@@ -1090,13 +1089,12 @@ impl Database {
     ) -> Result<()> {
         let revision = i64::try_from(revision)?;
         let mut writes = Vec::new();
-        if let Some(timestamp) = timestamp {
-            if !self.release_timestamp_matches(timestamp).await? {
+        if let Some(timestamp) = timestamp
+            && !self.release_timestamp_matches(timestamp).await? {
                 writes.push(super::release_publication::timestamp_publication_admission(
                     timestamp, now,
                 )?);
             }
-        }
         writes.push(CheckedStatement::exact(
             "UPDATE staged_releases SET state = 'releasing', updated_at = ?4
               WHERE registry_id = ?1 AND stage_id = ?2 AND current_revision = ?3

@@ -1259,12 +1259,6 @@ mod postgres {
         }
     }
 
-    /// References `Column` so the import is not flagged unused.
-    #[allow(dead_code)]
-    fn _uses_column(row: &sqlx::postgres::PgRow) -> usize {
-        row.columns().len()
-    }
-
     #[cfg(test)]
     mod tests {
         use super::decode_numeric_i64;
@@ -1445,12 +1439,6 @@ mod mysql {
         }
         tx.commit().await.context("committing mysql transaction")?;
         Ok(())
-    }
-
-    /// References `Column` so the import is not flagged unused.
-    #[allow(dead_code)]
-    fn _uses_column(row: &sqlx::mysql::MySqlRow) -> usize {
-        row.columns().len()
     }
 
     #[cfg(test)]

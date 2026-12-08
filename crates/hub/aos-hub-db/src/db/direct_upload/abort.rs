@@ -211,6 +211,6 @@ impl Database {
             )
             .expecting(1),
         ]);
-        self.direct_batch(&record).checked_batch(&statements).await
+        self.direct_batch(record).checked_batch(&statements).await
     }
 }

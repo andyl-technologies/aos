@@ -8,17 +8,14 @@
 ##! `composefs-info`, `composefs-dump`).
 {
   lib,
-  mkDerivation,
+  mkMesonPackage,
   fetchurl,
   stdenv,
-  meson,
-  ninja,
-  pkg-config,
   openssl,
 }: let
   version = "1.0.8";
 in
-  mkDerivation {
+  mkMesonPackage {
     platformSupport = lib.packagePlatform.presets.linuxPublic;
     pname = "composefs";
     smokeTest = lib.qualification.pythonScriptProbe {
@@ -51,53 +48,20 @@ in
       hash = "sha256-IHOE3rGWGYrEdkxbQrtVj3xmFJQwKzgK/AlEdnhTg4Y=";
     };
 
-    buildDeps = [
-      meson
-      ninja
-      pkg-config
-    ];
     runtimeDeps = [openssl];
     propagatedDeps = [];
 
-    phases = [
-      {
-        name = "unpack";
-        script = ''
-          tar xf $src
-          cd composefs-${version}
-        '';
-      }
-      {
-        name = "configure";
-        script = ''
-          nativeMesonRoot=$(dirname "$(dirname "$(command -v meson)")")
-          export PYTHONPATH="$nativeMesonRoot/lib/python3/site-packages''${PYTHONPATH:+:$PYTHONPATH}"
-          ${lib.optionalString (stdenv.isCross && stdenv.hostPlatform.isLinux) ''
-            # Meson's installed library must retain the target OpenSSL path;
-            # its temporary build-tree search paths are removed on install.
-            export PKG_CONFIG_PATH="${openssl}/lib/pkgconfig''${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
-            export LDFLAGS="''${LDFLAGS:-} -Wl,-rpath,${openssl}/lib"
-          ''}meson setup build \
-            $mesonFlags \
-            --prefix=$out \
-            -Dfuse=disabled \
-            -Dman=disabled
-        '';
-      }
-      {
-        name = "build";
-        script = ''
-          ninja -C build -j$NIX_BUILD_CORES
-        '';
-      }
-      {
-        name = "install";
-        script = ''
-          nativeMesonRoot=$(dirname "$(dirname "$(command -v meson)")")
-          export PYTHONPATH="$nativeMesonRoot/lib/python3/site-packages''${PYTHONPATH:+:$PYTHONPATH}"
-          ninja -C build install
-        '';
-      }
+    mesonLibdir = null;
+    mesonBuildType = null;
+    preConfigure = lib.optionalString (stdenv.isCross && stdenv.hostPlatform.isLinux) ''
+      # Meson's installed library must retain the target OpenSSL path;
+      # its temporary build-tree search paths are removed on install.
+      export PKG_CONFIG_PATH="${openssl}/lib/pkgconfig''${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
+      export LDFLAGS="''${LDFLAGS:-} -Wl,-rpath,${openssl}/lib"
+    '';
+    mesonFlags = [
+      "-Dfuse=disabled"
+      "-Dman=disabled"
     ];
 
     meta = {

@@ -2,7 +2,7 @@
 {buildPackages}: let
   # Dashboard assets are architecture-independent. Its compilers execute on
   # the build scheduler, even when Traefik itself targets another machine.
-  inherit (buildPackages) mkDerivation fetchurl fetchGoModules fetchCargoVendor;
+  inherit (buildPackages) mkDerivation mkGoPackage fetchurl fetchGoModules fetchCargoVendor;
 
   esbuild = version: hash: let
     src = fetchurl {
@@ -15,41 +15,21 @@
       hash = "sha256-S2uhvYBwdLq6KEv59RmLqLgosbGxK1A6hMaVu6qnnfI=";
     };
   in
-    mkDerivation {
+    mkGoPackage {
       pname = "k3s-dashboard-esbuild";
       inherit version src;
-      buildDeps = [buildPackages.go];
+      goModules = modules;
+      goPackage = "./cmd/esbuild";
+      goOutput = "esbuild";
+      goEnv = {
+        GOTOOLCHAIN = "local";
+      };
+      doCheck = false;
       runtimeDeps = [];
-      phases = [
-        {
-          name = "unpack";
-          script = ''
-            tar xf "$src"
-            cd esbuild-${version}
-          '';
-        }
-        {
-          name = "build";
-          script = ''
-            export GOPATH="${modules}"
-            export GOCACHE="''${GOCACHE:-$TMPDIR/go-cache}"
-            export GOPROXY=off
-            export GOTOOLCHAIN=local
-            export CGO_ENABLED=0
-            export GOMAXPROCS="$NIX_BUILD_CORES"
-            go build -mod=readonly -p "$NIX_BUILD_CORES" -trimpath \
-              -ldflags "-s -w" -o esbuild ./cmd/esbuild
-          '';
-        }
-        {
-          name = "install";
-          script = ''
-            mkdir -p "$out/bin" "$out/share/licenses/esbuild"
-            install -m 0755 esbuild "$out/bin/esbuild"
-            cp LICENSE.md "$out/share/licenses/esbuild/"
-          '';
-        }
-      ];
+      postInstall = ''
+        mkdir -p "$out/share/licenses/esbuild"
+        cp LICENSE.md "$out/share/licenses/esbuild/"
+      '';
       meta = {
         description = "Source-built esbuild compiler for the K3s dashboard";
         license = "MIT";

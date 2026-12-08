@@ -1,9 +1,8 @@
 ##! protobuf-c — Protocol Buffers implementation for C
 {
   lib,
-  mkDerivation,
+  mkAutotoolsPackage,
   fetchurl,
-  gnumake,
   pkg-config,
   protobuf,
   buildPackages,
@@ -12,7 +11,7 @@
 }: let
   version = "1.5.2";
 in
-  mkDerivation {
+  mkAutotoolsPackage {
     platformSupport = lib.packagePlatform.presets.linuxAndDarwinPublic;
     pname = "protobuf-c";
     smokeTest = lib.qualification.singleCommandProbe {
@@ -47,45 +46,18 @@ in
     };
 
     # protoc generates target sources on the build machine during cross builds.
-    buildDeps = [gnumake pkg-config protobuf buildPackages.protobuf];
+    buildDeps = [pkg-config protobuf buildPackages.protobuf];
     # protoc-gen-c links Abseil directly through libprotoc. Keep the dependency
     # explicit so reference scrubbing preserves its runtime search path.
     runtimeDeps = [protobuf abseil-cpp zlib];
     propagatedDeps = [protobuf abseil-cpp zlib];
 
-    phases = [
-      {
-        name = "unpack";
-        script = ''
-          tar xf "$src"
-          cd protobuf-c-${version}
-        '';
-      }
-      {
-        name = "patch";
-        script = ''
-          patch -p1 < ${./protobuf-c-protobuf-35.patch}
-        '';
-      }
-      {
-        name = "configure";
-        script = ''
-          ./configure \
-            $configureFlags \
-            --prefix="$out" \
-            --enable-shared \
-            --enable-static \
-            PROTOC="${buildPackages.protobuf}/bin/protoc"
-        '';
-      }
-      {
-        name = "build";
-        script = ''make -j"$NIX_BUILD_CORES"'';
-      }
-      {
-        name = "install";
-        script = ''make install'';
-      }
+    patches = [./protobuf-c-protobuf-35.patch];
+    dontDisableStatic = true;
+    configureFlags = [
+      "--enable-shared"
+      "--enable-static"
+      ''PROTOC="${buildPackages.protobuf}/bin/protoc"''
     ];
 
     checks = {

@@ -177,18 +177,7 @@ fn print_image_details(image: &SystemImage, printer: &Printer) {
 
 
 pub(super) fn human_bytes(bytes: u64) -> String {
-    const UNITS: &[&str] = &["B", "KiB", "MiB", "GiB", "TiB"];
-    let mut value = bytes as f64;
-    let mut unit = 0;
-    while value >= 1024.0 && unit + 1 < UNITS.len() {
-        value /= 1024.0;
-        unit += 1;
-    }
-    if unit == 0 {
-        format!("{bytes} B")
-    } else {
-        format!("{value:.1} {}", UNITS[unit])
-    }
+    aos_cli_ui::output::format_size(bytes)
 }
 
 pub(super) fn format_duration(duration: Duration) -> String {

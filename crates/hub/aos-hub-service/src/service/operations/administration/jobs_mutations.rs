@@ -40,7 +40,7 @@ impl RpcService {
                 "succeeded" | "failed" | "cancelled"
             );
             let changed =
-                after_version.map_or(true, |version| operation.resource_version > version);
+                after_version.is_none_or(|version| operation.resource_version > version);
             if changed || terminal || started.elapsed() >= timeout {
                 return Ok(pb::WatchOperationResponse {
                     operation: Some(self.operation_detail(&operation).await?),

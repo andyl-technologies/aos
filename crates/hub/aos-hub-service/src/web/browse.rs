@@ -315,12 +315,11 @@ async fn can_read_registry(
     registry: &RegistryRecord,
     headers: &HeaderMap,
 ) -> bool {
-    if let Some(org_id) = registry.org_id {
-        if !matches!(svc.db.org_is_active(org_id).await, Ok(true)) {
+    if let Some(org_id) = registry.org_id
+        && !matches!(svc.db.org_is_active(org_id).await, Ok(true)) {
             observe_registry_read_policy(registry, false);
             return false;
         }
-    }
     let allowed = match registry.visibility.as_str() {
         "public" => true,
         "internal" => match registry.org_id {
@@ -369,13 +368,11 @@ pub(super) async fn load_visible(
         return None;
     }
     let status = svc.db.index_status(registry.id).await.ok().flatten();
-    if auth_header(headers).is_none() && session::session_secret_from_headers(headers).is_none() {
-        if let Some(kv) = &svc.kv {
-            if matches!(crate::directory::read(kv.as_ref()).await, Ok(None)) {
+    if auth_header(headers).is_none() && session::session_secret_from_headers(headers).is_none()
+        && let Some(kv) = &svc.kv
+            && matches!(crate::directory::read(kv.as_ref()).await, Ok(None)) {
                 let _ = crate::directory::rebuild(&svc.db, kv.as_ref()).await;
             }
-        }
-    }
     Some((registry, status))
 }
 
@@ -641,8 +638,8 @@ pub async fn home(
     // when it has been built. Authenticated requests fall through to the live
     // path, which also resolves private/internal registries the caller may see;
     // a cold projection falls through too.
-    if session.email.is_none() {
-        if let Some(kv) = &svc.kv {
+    if session.email.is_none()
+        && let Some(kv) = &svc.kv {
             let entries = match crate::directory::read(kv.as_ref()).await {
                 Ok(Some(entries)) => Some(entries),
                 // Bootstrap and data replacement can leave the eventually
@@ -667,7 +664,6 @@ pub async fn home(
                 ));
             }
         }
-    }
     let mut rows: Vec<(RegistryRecord, Option<IndexStatus>)> = Vec::new();
     if let Ok(registries) = svc.db.list_registries().await {
         use futures_util::stream::StreamExt as _;
@@ -1734,11 +1730,10 @@ pub async fn releases(
         Ok(context) => context,
         Err(response) => return response,
     };
-    if query.release.is_some() {
-        if let Some(release) = context.selected() {
+    if query.release.is_some()
+        && let Some(release) = context.selected() {
             return Rendered::Redirect(super::release_browse::release_href(slug, release));
         }
-    }
     let (contents, channels, session) = futures_util::future::join3(
         super::release_pages::content_counts(&svc.db, registry.id),
         svc.db.list_channels(registry.id),
@@ -1897,11 +1892,10 @@ async fn can_read_cache(
     if cache.deleted_at.is_some() {
         return false;
     }
-    if let Some(org_id) = cache.org_id {
-        if !matches!(svc.db.org_is_active(org_id).await, Ok(true)) {
+    if let Some(org_id) = cache.org_id
+        && !matches!(svc.db.org_is_active(org_id).await, Ok(true)) {
             return false;
         }
-    }
     match cache.visibility.as_str() {
         "public" => true,
         "internal" => match cache.org_id {
@@ -2100,11 +2094,10 @@ pub async fn api_cache_objects(svc: &RpcService, slug: &str, query: &BrowseQuery
     }
     // A suspended (soft-deleted) org hides even its public caches, matching the
     // HTML pages' `can_read_cache` gate.
-    if let Some(org_id) = cache.org_id {
-        if !matches!(svc.db.org_is_active(org_id).await, Ok(true)) {
+    if let Some(org_id) = cache.org_id
+        && !matches!(svc.db.org_is_active(org_id).await, Ok(true)) {
             return Rendered::NotFound;
         }
-    }
     let objects = match query.q.as_deref().filter(|q| !q.is_empty()) {
         Some(q) => {
             svc.db

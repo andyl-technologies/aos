@@ -351,13 +351,17 @@ pub fn human(bytes: u64) -> String {
     if bytes < 1024 {
         return format!("{bytes} B");
     }
-    let mut value = bytes as f64;
-    let mut unit = 0;
-    while value >= 1024.0 && unit < UNITS.len() - 1 {
-        value /= 1024.0;
+    let mut divisor: u128 = 1024;
+    let mut unit = 1;
+    let bytes128 = u128::from(bytes);
+    while unit + 1 < UNITS.len() && bytes128 >= divisor * 1024 {
+        divisor *= 1024;
         unit += 1;
     }
-    format!("{value:.1} {}", UNITS[unit])
+    let scaled_tenths = (bytes128 * 10 + divisor / 2) / divisor;
+    let whole = scaled_tenths / 10;
+    let tenths = scaled_tenths % 10;
+    format!("{whole}.{tenths} {}", UNITS[unit])
 }
 
 #[cfg(test)]

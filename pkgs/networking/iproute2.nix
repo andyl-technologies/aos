@@ -1,9 +1,8 @@
 ##! iproute2 — Linux networking utilities
 {
   lib,
-  mkDerivation,
+  mkAutotoolsPackage,
   fetchurl,
-  gnumake,
   pkg-config,
   libmnl,
   bison,
@@ -11,7 +10,7 @@
 }: let
   version = "7.2.0";
 in
-  mkDerivation {
+  mkAutotoolsPackage {
     platformSupport = lib.packagePlatform.presets.linuxPublic;
     pname = "iproute2";
     smokeTest = lib.qualification.pythonScriptProbe {
@@ -42,7 +41,6 @@ in
     };
 
     buildDeps = [
-      gnumake
       pkg-config
       bison
       flex
@@ -57,32 +55,10 @@ in
     hardeningDisable = ["strictflexarrays3"];
     hardeningEnable = ["strictflexarrays1"];
 
-    phases = [
-      {
-        name = "unpack";
-        script = ''
-          tar xf $src
-          cd iproute2-${version}
-        '';
-      }
-      {
-        name = "configure";
-        script = ''
-          ./configure --prefix=$out
-        '';
-      }
-      {
-        name = "build";
-        script = ''
-          make PREFIX=$out SBINDIR=$out/sbin -j$NIX_BUILD_CORES
-        '';
-      }
-      {
-        name = "install";
-        script = ''
-          make install PREFIX=$out SBINDIR=$out/sbin
-        '';
-      }
+    dontDisableStatic = true;
+    makeFlags = [
+      "PREFIX=$out"
+      "SBINDIR=$out/sbin"
     ];
 
     meta = {

@@ -51,10 +51,10 @@ where
             Err(error) if failure.is_none() => failure = Some(error),
             Err(_) => {}
         }
-        if failure.is_none() {
-            if let Some(object) = immutable.next() {
-                active.push(upload(object));
-            }
+        if failure.is_none()
+            && let Some(object) = immutable.next()
+        {
+            active.push(upload(object));
         }
     }
     if let Some(error) = failure {

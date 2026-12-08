@@ -2,16 +2,15 @@
 {
   lib,
   stdenv,
-  mkDerivation,
+  mkAutotoolsPackage,
   fetchurl,
-  gnumake,
   pkg-config,
   file,
   expat,
 }: let
   version = "0.1.3";
 in
-  mkDerivation {
+  mkAutotoolsPackage {
     platformSupport = lib.packagePlatform.presets.linuxAndDarwinPublic;
     pname = "libmetalink";
     smokeTest = lib.qualification.cCompileProbe {
@@ -42,49 +41,25 @@ in
       hash = "sha256-B1OuEVLZcNw78yfQzlz+/sovGrEylLEV5kgRFjpo/U8=";
     };
 
-    buildDeps = [gnumake pkg-config file];
+    buildDeps = [pkg-config file];
     runtimeDeps = [expat];
     propagatedDeps = [];
 
-    phases = [
-      {
-        name = "unpack";
-        script = ''
-          tar xf "$src"
-          cd libmetalink-${version}
-          sed -i "s|/usr/bin/file|${file}/bin/file|g" configure
-        '';
-      }
-      {
-        name = "configure";
-        script =
-          lib.optionalString stdenv.isCross ''
-            # The cross default selects rpl_malloc even though this package
-            # has no replacement on either Linux or Darwin.
-            export ac_cv_func_malloc_0_nonnull=yes
-          ''
-          + ''
-            ./configure \
-              $configureFlags \
-              --prefix="$out" \
-              --disable-static \
-              --without-libxml2 \
-              --with-libexpat
-          '';
-      }
-      {
-        name = "build";
-        script = ''make -j"$NIX_BUILD_CORES"'';
-      }
-      {
-        name = "check";
-        script = ''make -j"$NIX_BUILD_CORES" check'';
-      }
-      {
-        name = "install";
-        script = ''make install'';
-      }
+    postUnpack = ''
+      sed -i "s|/usr/bin/file|${file}/bin/file|g" configure
+    '';
+    preConfigure = lib.optionalString stdenv.isCross ''
+      # The cross default selects rpl_malloc even though this package
+      # has no replacement on either Linux or Darwin.
+      export ac_cv_func_malloc_0_nonnull=yes
+    '';
+    configureFlags = [
+      "--without-libxml2"
+      "--with-libexpat"
     ];
+    doCheck = true;
+    doCrossCheck = true;
+    checkFlags = [''-j"$NIX_BUILD_CORES"''];
 
     checks = {
       testing,

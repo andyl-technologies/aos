@@ -7,8 +7,7 @@
 //! key and verification identity, and writes a no-clobber [`SignatureShareV1`]
 //! (`aos.release.signature-share/v1`).
 
-use std::fs::{self, File};
-use std::io::Write as _;
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -183,15 +182,12 @@ pub(super) fn write_new_canonical<T: Serialize>(
         .filter(|parent| !parent.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
     fs::create_dir_all(parent)?;
-    let mut temporary = tempfile::NamedTempFile::new_in(parent)
-        .with_context(|| format!("creating {label} beside {}", path.display()))?;
-    temporary.write_all(&bytes)?;
-    temporary.as_file_mut().sync_all()?;
-    temporary
-        .persist_noclobber(path)
-        .map_err(|error| error.error)
-        .with_context(|| format!("installing {label} at {}", path.display()))?;
-    File::open(parent)?.sync_all()?;
+    aos_fs::write_atomic(
+        path,
+        &bytes,
+        aos_fs::AtomicWriteOptions::new().overwrite(aos_fs::OverwritePolicy::FailIfExists),
+    )
+    .with_context(|| format!("installing {label} at {}", path.display()))?;
     Ok(bytes)
 }
 

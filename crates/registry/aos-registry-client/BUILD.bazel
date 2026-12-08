@@ -16,6 +16,7 @@ PACKAGE = aos_rust_package(
 COMMON_DEPS = [
     "//crates/artifacts/aos-nar:aos_nar",
     "//crates/core/aos-core:aos_core",
+    "//crates/core/aos-fs:aos_fs",
     "//crates/core/aos-sshsig:aos_sshsig",
     "//crates/hub/aos-hub-client:aos_hub_client",
     "//crates/registry/aos-registry-format:aos_registry_format",
@@ -51,7 +52,6 @@ rust_library(
     srcs = glob(["src/**/*.rs"]),
     crate_root = "src/lib.rs",
     package = PACKAGE,
-    proc_macro_deps = ["@aos_crates//:async-trait"],
     deps = COMMON_DEPS,
 )
 
@@ -62,7 +62,6 @@ rust_library(
     crate_features = ["signing"],
     crate_root = "src/lib.rs",
     package = PACKAGE,
-    proc_macro_deps = ["@aos_crates//:async-trait"],
     deps = COMMON_DEPS,
 )
 
@@ -73,7 +72,6 @@ rust_library(
     crate_features = ["test-support", "signing"],
     crate_root = "src/lib.rs",
     package = PACKAGE,
-    proc_macro_deps = ["@aos_crates//:async-trait"],
     deps = COMMON_DEPS,
 )
 

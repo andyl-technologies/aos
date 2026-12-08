@@ -1,15 +1,12 @@
 ##! utf8proc — UTF-8 Unicode processing library
 {
   lib,
-  mkDerivation,
+  mkCmakePackage,
   fetchurl,
-  cmake,
-  ninja,
-  stdenv,
 }: let
   version = "2.11.3";
 in
-  mkDerivation {
+  mkCmakePackage {
     platformSupport = lib.packagePlatform.presets.linuxAndDarwinPublic;
     pname = "utf8proc";
     smokeTest = lib.qualification.cCompileProbe {
@@ -42,47 +39,16 @@ in
       hash = "sha256-q/7VC21NpRNFcTZhNwKQ9PR0cmPuc9yQNWKZ38eZDHg=";
     };
 
-    buildDeps = [cmake ninja];
     runtimeDeps = [];
     propagatedDeps = [];
 
-    phases = [
-      {
-        name = "unpack";
-        script = ''
-          tar xf "$src"
-          cd utf8proc-${version}
-        '';
-      }
-      {
-        name = "configure";
-        script = ''
-          cmake -S . -B build -G Ninja \
-            $cmakeFlags \
-            -DCMAKE_BUILD_TYPE=Release \
-            -DCMAKE_INSTALL_PREFIX="$out" \
-            -DCMAKE_INSTALL_LIBDIR=lib \
-            -DBUILD_SHARED_LIBS=ON \
-            -DUTF8PROC_ENABLE_TESTING=ON
-        '';
-      }
-      {
-        name = "build";
-        script = ''ninja -C build -j"$NIX_BUILD_CORES"'';
-      }
-      {
-        name = "check";
-        # Cross-target test programs run during target qualification.
-        script =
-          if stdenv.isCross
-          then ":"
-          else ''ninja -C build test'';
-      }
-      {
-        name = "install";
-        script = ''ninja -C build install'';
-      }
+    cmakeGenerator = "Ninja";
+    cmakeFlags = [
+      "-DBUILD_SHARED_LIBS=ON"
+      "-DUTF8PROC_ENABLE_TESTING=ON"
     ];
+    # Cross-target test programs run during target qualification.
+    checkPhase = ''ninja -C build test'';
 
     checks = {
       testing,

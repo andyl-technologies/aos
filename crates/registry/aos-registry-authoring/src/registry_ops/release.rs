@@ -7,7 +7,7 @@
 //! `aos_registry_client::registry::tuf`, and `crate::registry::nixcache`.
 
 use crate::CacheUploadAuthArgs;
-use crate::registry::membership::{CacheMembership, HeadMembership};
+use crate::registry::membership::HeadMembership;
 use crate::registry::{keys, nixcache, objectstore, tuf};
 use crate::registry_ops::channels::{
     channel_advance_dir, channel_init_dir, select_partitions_for_advance,
@@ -21,8 +21,8 @@ use crate::registry_ops::git::{
     current_git_head, git2_identity, is_bare_repo, log_commits, rev_parse_optional, status_entries,
 };
 use crate::registry_ops::publish::{
-    publish_to_registry_directory, validate_release_publish_metadata,
-    validate_release_publish_signing_identity,
+    PublishRequest, RegistryPublishTarget, publish_to_registry_directory,
+    validate_release_publish_metadata, validate_release_publish_signing_identity,
 };
 use crate::registry_ops::signing::{
     ResolvedSigningKey, registry_config_by_name, resolve_producer_signing_key,
@@ -179,14 +179,14 @@ pub struct ReleaseReport {
 /// publishers against one registry clone. The advisory lock is released by the
 /// operating system after interruption; the persistent file is only diagnostic.
 struct ReleaseLock {
-    _file: fs::File,
+    _lock: aos_fs::FileLock,
 }
 
 impl ReleaseLock {
     fn acquire(dir: &Path) -> Result<Self> {
         let git_dir = objectstore::repo_git_dir(dir)?;
         let path = git_dir.join("apr-release.lock");
-        let mut file = OpenOptions::new()
+        let file = OpenOptions::new()
             .write(true)
             .create(true)
             .truncate(false)
@@ -197,12 +197,12 @@ impl ReleaseLock {
                     path.display()
                 )
             })?;
-        rustix::fs::flock(&file, rustix::fs::FlockOperation::NonBlockingLockExclusive)
+        let mut lock = aos_fs::FileLock::try_lock_exclusive(file)
             .with_context(|| format!("another publisher holds {}", path.display()))?;
-        file.set_len(0)?;
-        writeln!(file, "pid={}", std::process::id())
+        lock.file_mut().set_len(0)?;
+        writeln!(lock.file_mut(), "pid={}", std::process::id())
             .with_context(|| format!("writing {}", path.display()))?;
-        Ok(Self { _file: file })
+        Ok(Self { _lock: lock })
     }
 }
 

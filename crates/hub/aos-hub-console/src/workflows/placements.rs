@@ -4,14 +4,15 @@
 //! authority remain visually distinct. Every mutation is scoped by an exact
 //! typed surface reference and reviewed against the placement revision.
 
+use crate::formatting::display_or;
 use crate::mutation::spawn_workflow_task as spawn_local;
 use leptos::ev::SubmitEvent;
 use leptos::prelude::*;
 
-use crate::components::{HashValue, HelpTooltip, InlineError, ReviewedPlanCard, StatusBadge};
-use crate::mutation::{idempotency_key, watch_draft, PendingPlan};
-use crate::route::{ConsoleRoute, ConsoleScope};
+use crate::components::{HashValue, HelpTooltip, InlineError, PlanReview, StatusBadge};
+use crate::mutation::{PendingPlan, PlanState, idempotency_key, watch_draft};
 use crate::transport::ApiClient;
+use aos_hub_ui::{ConsoleRoute, ConsoleScope};
 
 use super::gateways::binding_option_label;
 use super::organization_scope::surface_authorization_scope;
@@ -257,24 +258,19 @@ fn PlacementCreate(
             idempotency_key: idempotency_key.clone(),
             expected_resource_version: String::new(),
         };
-        plan(
+        PlanState::from_signals(pending, error, busy).begin(
             plan_client.clone(),
             aos_hub_api::TOPOLOGY_SERVICE_PLAN_CREATE_PLACEMENT_PATH,
             request,
             idempotency_key,
-            pending,
-            error,
-            busy,
             Some(draft_epoch),
         );
     };
-    let on_apply = apply::<aos_hub_api::PlacementResponse>(
-        client,
-        aos_hub_api::TOPOLOGY_SERVICE_CREATE_PLACEMENT_PATH,
-        pending,
-        error,
-        busy,
-    );
+    let on_apply = PlanState::from_signals(pending, error, busy)
+        .apply_topology::<aos_hub_api::PlacementResponse>(
+            client,
+            aos_hub_api::TOPOLOGY_SERVICE_CREATE_PLACEMENT_PATH,
+        );
 
     view! {
         <section class="panel editor-panel"><h2>"Add a storage location"</h2><p>"Connect existing storage to this surface. New locations become usable only when their controller evidence is ready."</p><form class="editor-form" on:submit=on_plan><label><span>"Name"</span><input required prop:value=move || name.get() on:input=move |event| name.set(event_target_value(&event))/></label><label><span>"Binding"</span><select required prop:value=move || binding.get() on:change=move |event| binding.set(event_target_value(&event))>{bindings.iter().map(|choice| view! { <option value=choice.stable_id.clone()>{binding_option_label(choice)}</option> }).collect_view()}</select>{bindings.is_empty().then(|| view! { <small>"No compatible bindings are owned by or explicitly granted to this surface's owner scope."</small> })}</label><label><span>"Object prefix"</span><input required prop:value=move || prefix.get() on:input=move |event| prefix.set(event_target_value(&event))/><small>"Routes map this binding-relative prefix to an explicitly configured delivery URL."</small></label><label><span>"Kind"</span><select prop:value=move || kind.get() on:change=move |event| kind.set(event_target_value(&event))><option value="complete">"Complete"</option><option value="shard">"Shard"</option><option value="archive">"Archive"</option></select></label><label><span>"Desired state"</span><select prop:value=move || state.get() on:change=move |event| state.set(event_target_value(&event))><option value="active">"Active"</option><option value="draining">"Draining"</option><option value="offline">"Offline"</option></select></label><label><span>"Read order"</span><input required type="number" prop:value=move || read_order.get() on:input=move |event| read_order.set(event_target_value(&event))/></label><label class="checkbox-field"><input type="checkbox" prop:checked=move || read_enabled.get() on:change=move |event| read_enabled.set(event_target_checked(&event))/><span>"Enable reads"</span></label><label class="checkbox-field"><input type="checkbox" prop:checked=move || conditional_writes.get() on:change=move |event| conditional_writes.set(event_target_checked(&event))/><span>"Require conditional writes"</span></label>{move || (kind.get() == "shard").then(|| view! { <label><span>"Hash range start"</span><input required type="number" min="0" max="65535" prop:value=move || range_start.get() on:input=move |event| range_start.set(event_target_value(&event))/></label><label><span>"Hash range end"</span><input required type="number" min="1" max="65536" prop:value=move || range_end.get() on:input=move |event| range_end.set(event_target_value(&event))/></label> })}<div class="form-actions"><button class="button" type="submit" disabled=move || busy.get() || binding.get().is_empty()>"Review placement"</button></div></form><PlanReview pending=pending error=error busy=busy on_apply=on_apply/></section>
@@ -333,24 +329,19 @@ fn PlacementCard(
             ],
             idempotency_key: idempotency_key.clone(),
         };
-        plan(
+        PlanState::from_signals(pending, error, busy).begin(
             plan_client.clone(),
             aos_hub_api::TOPOLOGY_SERVICE_PLAN_UPDATE_PLACEMENT_PATH,
             request,
             idempotency_key,
-            pending,
-            error,
-            busy,
             Some(draft_epoch),
         );
     };
-    let on_apply = apply::<aos_hub_api::PlacementResponse>(
-        client.clone(),
-        aos_hub_api::TOPOLOGY_SERVICE_UPDATE_PLACEMENT_PATH,
-        pending,
-        error,
-        busy,
-    );
+    let on_apply = PlanState::from_signals(pending, error, busy)
+        .apply_topology::<aos_hub_api::PlacementResponse>(
+            client.clone(),
+            aos_hub_api::TOPOLOGY_SERVICE_UPDATE_PLACEMENT_PATH,
+        );
 
     view! {
         <details class="binding-card"><summary><div><span class="resource-kind">{status.derived_role.clone()}</span><h3>{placement.name.clone()}</h3><code>{format!("{}:{}", placement.binding_name, placement.prefix)}</code><p>{format!("Reads: {} · Writes: {}", yes_no(status.effective_read_enabled), yes_no(status.effective_write_enabled))}</p></div><StatusBadge state=observation.state.clone() positive=observation.state == "ready"/></summary><div class="binding-details"><div class="resource-identity"><div><span>"Kind"</span><strong>{spec.kind}</strong></div><div><span>"Desired state"</span><strong>{spec.desired_state}</strong></div><div><span>"Observed completeness"</span><strong>{observation.completeness}</strong></div><div><span>"Effective read"</span><strong>{yes_no(status.effective_read_enabled)}</strong></div><div><span>"Effective write"</span><strong>{yes_no(status.effective_write_enabled)}</strong></div><div><span>"Version"</span><code>{placement.resource_version.clone()}</code></div></div><div class="subworkflow-grid">{can_manage.then(|| view! { <section class="subworkflow"><h4>"Desired placement state"</h4><form class="stacked-form" on:submit=on_update><label><span>"State"</span><select prop:value=move || state.get() on:change=move |event| state.set(event_target_value(&event))><option value="active">"Active"</option><option value="draining">"Draining"</option><option value="offline">"Offline"</option></select></label><label><span>"Read order"</span><input type="number" prop:value=move || read_order.get() on:input=move |event| read_order.set(event_target_value(&event))/></label><label class="checkbox-field"><input type="checkbox" prop:checked=move || read_enabled.get() on:change=move |event| read_enabled.set(event_target_checked(&event))/><span>"Enable reads"</span></label><button class="secondary-button" type="submit" disabled=move || busy.get()>"Review update"</button></form><PlanReview pending=pending error=error busy=busy on_apply=on_apply/></section> })}{(can_manage || can_evict).then(|| view! { <PlacementActions client=client.clone() surface=surface.clone() placement=placement.clone() can_manage=can_manage can_evict=can_evict/> })}</div>{can_manage.then(|| view! { <PlacementOperations client=client surface=surface placement=placement/> })}</div></details>
@@ -396,14 +387,11 @@ fn PlacementActions(
             "delete" => aos_hub_api::TOPOLOGY_SERVICE_PLAN_DELETE_PLACEMENT_PATH,
             _ => return,
         };
-        plan(
+        PlanState::from_signals(pending, error, busy).begin(
             plan_client.clone(),
             path,
             request,
             idempotency_key,
-            pending,
-            error,
-            busy,
             None,
         );
     });
@@ -418,24 +406,20 @@ fn PlacementActions(
             expected_resource_version: Some(eviction_placement.resource_version.clone()),
             idempotency_key: idempotency_key.clone(),
         };
-        plan(
+        PlanState::from_signals(eviction_pending, eviction_error, eviction_busy).begin(
             eviction_client.clone(),
             aos_hub_api::BINARY_CACHE_SERVICE_PLAN_RUN_PLACEMENT_EVICTION_PATH,
             request,
             idempotency_key,
-            eviction_pending,
-            eviction_error,
-            eviction_busy,
             None,
         );
     };
-    let on_apply_eviction = apply::<aos_hub_api::OperationResponse>(
-        client.clone(),
-        aos_hub_api::BINARY_CACHE_SERVICE_RUN_PLACEMENT_EVICTION_PATH,
-        eviction_pending,
-        eviction_error,
-        eviction_busy,
-    );
+    let on_apply_eviction =
+        PlanState::from_signals(eviction_pending, eviction_error, eviction_busy)
+            .apply_topology::<aos_hub_api::OperationResponse>(
+            client.clone(),
+            aos_hub_api::BINARY_CACHE_SERVICE_RUN_PLACEMENT_EVICTION_PATH,
+        );
     let apply_client = client;
     let on_apply = Callback::new(move |()| {
         let Some(reviewed) = pending.get_untracked() else {
@@ -455,7 +439,7 @@ fn PlacementActions(
                 .call::<_, serde_json::Value>(path, &reviewed.topology_apply())
                 .await
             {
-                Ok(_) => reload(),
+                Ok(_) => crate::app::refresh(),
                 Err(failure) => error.set(Some(failure.to_string())),
             }
             busy.set(false);
@@ -637,14 +621,11 @@ fn WriteAuthorityState(
             "remove" => aos_hub_api::TOPOLOGY_SERVICE_PLAN_REMOVE_WRITE_AUTHORITY_PATH,
             _ => return,
         };
-        plan(
+        PlanState::from_signals(pending, error, busy).begin(
             plan_client.clone(),
             path,
             request,
             idempotency_key,
-            pending,
-            error,
-            busy,
             None,
         );
     });
@@ -664,7 +645,7 @@ fn WriteAuthorityState(
                 .call::<_, serde_json::Value>(path, &reviewed.topology_apply())
                 .await
             {
-                Ok(_) => reload(),
+                Ok(_) => crate::app::refresh(),
                 Err(failure) => error.set(Some(failure.to_string())),
             }
             busy.set(false);
@@ -712,14 +693,11 @@ fn PlacementOperations(
             idempotency_key: idempotency_key.clone(),
             expected_resource_version: scan_placement.resource_version.clone(),
         };
-        plan(
+        PlanState::from_signals(pending, error, busy).begin(
             scan_client.clone(),
             aos_hub_api::TOPOLOGY_SERVICE_PLAN_SCAN_PLACEMENT_PATH,
             request,
             idempotency_key,
-            pending,
-            error,
-            busy,
             Some(draft_epoch),
         );
     };
@@ -738,14 +716,11 @@ fn PlacementOperations(
             idempotency_key: idempotency_key.clone(),
             expected_resource_version: repair_placement.resource_version.clone(),
         };
-        plan(
+        PlanState::from_signals(pending, error, busy).begin(
             repair_client.clone(),
             aos_hub_api::TOPOLOGY_SERVICE_PLAN_REPAIR_PLACEMENT_PATH,
             request,
             idempotency_key,
-            pending,
-            error,
-            busy,
             Some(draft_epoch),
         );
     };
@@ -765,7 +740,7 @@ fn PlacementOperations(
                 .call::<_, aos_hub_api::OperationResponse>(path, &reviewed.topology_apply())
                 .await
             {
-                Ok(_) => reload(),
+                Ok(_) => crate::app::refresh(),
                 Err(failure) => error.set(Some(failure.to_string())),
             }
             busy.set(false);
@@ -839,99 +814,23 @@ fn ReplicationForm(
             idempotency_key: idempotency_key.clone(),
             expected_resource_version: version,
         };
-        plan(
+        PlanState::from_signals(pending, error, busy).begin(
             plan_client.clone(),
             aos_hub_api::TOPOLOGY_SERVICE_PLAN_REPLICATE_PLACEMENT_PATH,
             request,
             idempotency_key,
-            pending,
-            error,
-            busy,
             Some(draft_epoch),
         );
     };
-    let on_apply = apply::<aos_hub_api::OperationResponse>(
-        client,
-        aos_hub_api::TOPOLOGY_SERVICE_REPLICATE_PLACEMENT_PATH,
-        pending,
-        error,
-        busy,
-    );
+    let on_apply = PlanState::from_signals(pending, error, busy)
+        .apply_topology::<aos_hub_api::OperationResponse>(
+            client,
+            aos_hub_api::TOPOLOGY_SERVICE_REPLICATE_PLACEMENT_PATH,
+        );
 
     view! {
         <form class="editor-form" on:submit=on_plan><label><span>"Source"</span><select prop:value=move || source.get() on:change=move |event| source.set(event_target_value(&event))>{placements.iter().map(|placement| view! { <option value=placement.name.clone()>{placement.name.clone()}</option> }).collect_view()}</select></label><label><span>"Destination"</span><select prop:value=move || destination.get() on:change=move |event| destination.set(event_target_value(&event))>{placements.iter().map(|placement| view! { <option value=placement.name.clone()>{placement.name.clone()}</option> }).collect_view()}</select></label><div class="form-actions"><button class="button" type="submit" disabled=move || busy.get() || placements.len() < 2>"Review replication"</button></div></form><PlanReview pending=pending error=error busy=busy on_apply=on_apply/>
     }
-}
-
-#[component]
-fn PlanReview(
-    pending: RwSignal<Option<PendingPlan>>,
-    error: RwSignal<Option<String>>,
-    busy: RwSignal<bool>,
-    on_apply: Callback<()>,
-) -> impl IntoView {
-    view! { {move || error.get().map(|detail| view! { <InlineError detail=detail/> })}{move || pending.get().map(|reviewed| view! { <ReviewedPlanCard plan=reviewed.plan applying=busy.get() on_apply=on_apply on_cancel=Callback::new(move |()| pending.set(None))/> })} }
-}
-
-fn plan<Req: serde::Serialize + 'static>(
-    client: ApiClient,
-    path: &'static str,
-    request: Req,
-    idempotency_key: String,
-    pending: RwSignal<Option<PendingPlan>>,
-    error: RwSignal<Option<String>>,
-    busy: RwSignal<bool>,
-    draft_epoch: Option<RwSignal<u64>>,
-) {
-    let planned_epoch = draft_epoch.map(|epoch| (epoch, epoch.get_untracked()));
-    pending.set(None);
-    busy.set(true);
-    error.set(None);
-    spawn_local(async move {
-        let result = client
-            .call::<_, aos_hub_api::TopologyPlanResponse>(path, &request)
-            .await
-            .map_err(|failure| failure.to_string())
-            .and_then(|response| PendingPlan::from_response(response, idempotency_key));
-        match result {
-            Ok(reviewed)
-                if planned_epoch
-                    .as_ref()
-                    .is_none_or(|(epoch, planned)| epoch.get_untracked() == *planned) =>
-            {
-                pending.set(Some(reviewed))
-            }
-            Ok(_) => {}
-            Err(detail) => error.set(Some(detail)),
-        }
-        busy.set(false);
-    });
-}
-
-fn apply<Resp: serde::de::DeserializeOwned + 'static>(
-    client: ApiClient,
-    path: &'static str,
-    pending: RwSignal<Option<PendingPlan>>,
-    error: RwSignal<Option<String>>,
-    busy: RwSignal<bool>,
-) -> Callback<()> {
-    Callback::new(move |()| {
-        let Some(reviewed) = pending.get_untracked() else {
-            return;
-        };
-        let client = client.clone();
-        busy.set(true);
-        spawn_local(async move {
-            match client
-                .call::<_, Resp>(path, &reviewed.topology_apply())
-                .await
-            {
-                Ok(_) => reload(),
-                Err(failure) => error.set(Some(failure.to_string())),
-            }
-            busy.set(false);
-        });
-    })
 }
 
 fn placement_range(
@@ -969,19 +868,5 @@ fn cache_surface(path: &str) -> aos_hub_api::SurfaceRef {
     }
 }
 fn yes_no(value: bool) -> &'static str {
-    if value {
-        "yes"
-    } else {
-        "no"
-    }
-}
-fn display_or(value: &str, fallback: &str) -> String {
-    if value.is_empty() {
-        fallback.to_string()
-    } else {
-        value.to_string()
-    }
-}
-fn reload() {
-    crate::app::refresh();
+    if value { "yes" } else { "no" }
 }

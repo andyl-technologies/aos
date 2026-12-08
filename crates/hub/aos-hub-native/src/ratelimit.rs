@@ -371,15 +371,14 @@ impl RateLimiter {
 /// [module docs](self) for the trust model.
 #[must_use]
 pub fn client_ip(forwarded_for: Option<&str>, peer: &str, trusted_proxy: bool) -> String {
-    if trusted_proxy {
-        if let Some(xff) = forwarded_for {
+    if trusted_proxy
+        && let Some(xff) = forwarded_for {
             // The last non-empty comma-separated hop (the one a trusted proxy
             // appends), scanning from the right.
             if let Some(last) = xff.rsplit(',').map(str::trim).find(|s| !s.is_empty()) {
                 return last.to_string();
             }
         }
-    }
     peer.to_string()
 }
 

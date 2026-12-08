@@ -17,10 +17,10 @@
 mod anchor;
 mod assembly;
 mod clock;
-mod files;
+pub(crate) mod files;
 mod json;
 mod native;
-mod observations;
+pub(crate) mod observations;
 mod selection;
 
 pub use selection::*;

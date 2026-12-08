@@ -17,6 +17,45 @@ import subprocess
 import sys
 from typing import Any
 
+_SUPPORT_ROOT = pathlib.Path(__file__).resolve().parent
+if (_SUPPORT_ROOT / "aos_qualification").is_dir() and str(_SUPPORT_ROOT) not in sys.path:
+    sys.path.insert(0, str(_SUPPORT_ROOT))
+
+try:
+    from aos_qualification.common import canonical, read_unique_json
+except ModuleNotFoundError:
+    # Single-file callers (such as standalone guest smoke checks) may stage this
+    # probe without the sibling aos_qualification package directory.
+    def canonical(value: Any) -> bytes:
+        return json.dumps(
+            value, ensure_ascii=False, separators=(",", ":"), sort_keys=True
+        ).encode()
+
+    def read_unique_json(
+        path: pathlib.Path,
+        *,
+        label: str = "JSON document",
+        max_bytes: int | None = None,
+        error_type: type[Exception] = RuntimeError,
+        no_follow_symlink: bool = False,
+    ) -> Any:
+        raw = path.read_bytes()
+        if max_bytes is not None and len(raw) > max_bytes:
+            raise error_type(f"{label} exceeds its size bound")
+
+        def _unique(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+            result: dict[str, Any] = {}
+            for key, value in pairs:
+                if key in result:
+                    raise error_type(f"{label} repeats member {key!r}")
+                result[key] = value
+            return result
+
+        try:
+            return json.loads(raw, object_pairs_hook=_unique)
+        except (UnicodeDecodeError, json.JSONDecodeError) as error:
+            raise error_type(f"{label} is not valid JSON") from error
+
 
 PROBE_SCHEMA = "aos.release.package-probe/v1"
 RESULT_SCHEMA = "aos.release.package-functional-result/v1"
@@ -54,30 +93,7 @@ def require_text(value: Any, label: str) -> str:
 def load_json(path: pathlib.Path, label: str) -> Any:
     """Loads a bounded JSON file while rejecting duplicate members."""
 
-    raw = path.read_bytes()
-    if len(raw) > MAX_DOCUMENT_BYTES:
-        fail(f"{label} exceeds its size bound")
-
-    def unique_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
-        result: dict[str, Any] = {}
-        for key, value in pairs:
-            if key in result:
-                fail(f"{label} repeats member {key!r}")
-            result[key] = value
-        return result
-
-    try:
-        return json.loads(raw, object_pairs_hook=unique_object)
-    except (UnicodeDecodeError, json.JSONDecodeError) as error:
-        raise RuntimeError(f"{label} is not valid JSON") from error
-
-
-def canonical(value: Any) -> bytes:
-    """Encodes one canonical JSON value."""
-
-    return json.dumps(
-        value, ensure_ascii=False, separators=(",", ":"), sort_keys=True
-    ).encode()
+    return read_unique_json(path, label=label, max_bytes=MAX_DOCUMENT_BYTES)
 
 
 def safe_relative_path(value: Any, label: str) -> pathlib.PurePosixPath:

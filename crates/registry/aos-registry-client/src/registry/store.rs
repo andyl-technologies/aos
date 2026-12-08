@@ -69,9 +69,7 @@ pub fn entry_path(registry_dir: &Path, ia_hash: &str) -> Result<PathBuf> {
         .join(ia_hash))
 }
 
-// ---------------------------------------------------------------------------
 // Consumer read model
-// ---------------------------------------------------------------------------
 
 /// The loaded realisation graph of one registry.
 ///
@@ -244,9 +242,7 @@ impl StoreMap {
     }
 }
 
-// ---------------------------------------------------------------------------
 // Per-transaction trust context
-// ---------------------------------------------------------------------------
 
 /// Per-path blessed-bytes lookup for one install/upgrade transaction.
 ///
@@ -343,9 +339,7 @@ impl<'a> TrustContext<'a> {
     }
 }
 
-// ---------------------------------------------------------------------------
 // Tests
-// ---------------------------------------------------------------------------
 
 #[cfg(test)]
 mod tests {

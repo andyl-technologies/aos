@@ -6,14 +6,15 @@
 
 use std::collections::HashMap;
 
+use crate::formatting::display_or;
 use crate::mutation::spawn_workflow_task as spawn_local;
 use leptos::ev::SubmitEvent;
 use leptos::prelude::*;
 
 use crate::components::{HelpTooltip, InlineError, ReviewedPlanCard};
-use crate::mutation::{idempotency_key, watch_draft, PendingPlan};
-use crate::route::{ConsoleRoute, ConsoleScope};
+use crate::mutation::{PendingPlan, idempotency_key, watch_draft};
 use crate::transport::ApiClient;
+use aos_hub_ui::{ConsoleRoute, ConsoleScope};
 
 use super::organization_identity::OrganizationIdentityWorkflow;
 
@@ -424,14 +425,6 @@ fn non_negative(value: &str, field: &str) -> Result<String, String> {
     }
 }
 
-fn display_or(value: &str, fallback: &str) -> String {
-    if value.is_empty() {
-        fallback.to_string()
-    } else {
-        value.to_string()
-    }
-}
-
 fn signup_policy_label(value: &str) -> String {
     match value {
         "invite_only" => "Invite only".to_string(),
@@ -452,19 +445,11 @@ fn crawl_policy_label(value: &str) -> String {
 }
 
 fn enabled_disabled(value: bool) -> &'static str {
-    if value {
-        "Enabled"
-    } else {
-        "Disabled"
-    }
+    if value { "Enabled" } else { "Disabled" }
 }
 
 fn on_off(value: bool) -> &'static str {
-    if value {
-        "on"
-    } else {
-        "off"
-    }
+    if value { "on" } else { "off" }
 }
 
 fn reload() {

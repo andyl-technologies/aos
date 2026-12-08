@@ -83,7 +83,7 @@ pub(super) struct SdkInvocations {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub(super) struct ClockRequest {
+pub(crate) struct ClockRequest {
     pub version: u32,
     pub run_id: String,
     pub nonce: String,
@@ -95,13 +95,13 @@ pub(super) struct ClockRequest {
 
 #[derive(Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
-pub(super) enum ClockAction {
+pub(crate) enum ClockAction {
     Clock,
 }
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub(super) struct ClockReply {
+pub(crate) struct ClockReply {
     pub version: u32,
     pub nonce: String,
     pub request_sha256: String,
@@ -113,7 +113,7 @@ pub(super) struct ClockReply {
 
 #[derive(Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
-pub(super) enum ClockResult {
+pub(crate) enum ClockResult {
     #[serde(rename_all = "camelCase")]
     Clock {
         nonce: String,
@@ -124,7 +124,7 @@ pub(super) enum ClockResult {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub(super) struct ClockAuthentication {
+pub(crate) struct ClockAuthentication {
     pub status: u32,
     pub request_sha256: String,
     pub response_sha256: String,

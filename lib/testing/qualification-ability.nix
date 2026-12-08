@@ -270,6 +270,7 @@
       PYTHONPYCACHEPREFIX=$TMPDIR/qualification-native-image-pycache \
         ${pkgs.buildPackages.python3}/bin/python3 -m py_compile \
           $out/share/aos-release/qualification-native-image.py
+      PYTHONPATH="${aosQualificationSupport}/share/aos-release" \
       PYTHONDONTWRITEBYTECODE=1 ${pkgs.buildPackages.python3}/bin/python3 \
         ${./qualification-native-image-self-test.py} \
         $out/share/aos-release/qualification-native-image.py
@@ -283,6 +284,7 @@
       PYTHONPYCACHEPREFIX=$TMPDIR/qualification-native-custody-pycache \
         ${pkgs.buildPackages.python3}/bin/python3 -m py_compile \
         $out/share/aos-release/qualification-native-custody.py
+      PYTHONPATH="${aosQualificationSupport}/share/aos-release" \
       PYTHONPYCACHEPREFIX=$TMPDIR/qualification-native-custody-tests \
         ${pkgs.buildPackages.python3}/bin/python3 \
         ${./qualification-native-custody-self-test.py} \

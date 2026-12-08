@@ -81,8 +81,14 @@ struct RemoteGuard {
 impl Drop for RemoteGuard {
     fn drop(&mut self) {
         match self.prior.take() {
-            Some(value) => std::env::set_var("AOS_HUB_ALLOW_LOCAL_REMOTES", value),
-            None => std::env::remove_var("AOS_HUB_ALLOW_LOCAL_REMOTES"),
+            Some(value) => {
+                // SAFETY: test-only environment mutation serialized by REMOTE_ENV_LOCK.
+                unsafe { std::env::set_var("AOS_HUB_ALLOW_LOCAL_REMOTES", value) }
+            }
+            None => {
+                // SAFETY: test-only environment mutation serialized by REMOTE_ENV_LOCK.
+                unsafe { std::env::remove_var("AOS_HUB_ALLOW_LOCAL_REMOTES") }
+            }
         }
     }
 }
@@ -96,9 +102,11 @@ fn remote_guard(allow: bool) -> RemoteGuard {
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let prior = std::env::var_os("AOS_HUB_ALLOW_LOCAL_REMOTES");
     if allow {
-        std::env::set_var("AOS_HUB_ALLOW_LOCAL_REMOTES", "1");
+        // SAFETY: test-only environment mutation serialized by test setup.
+        unsafe { std::env::set_var("AOS_HUB_ALLOW_LOCAL_REMOTES", "1"); }
     } else {
-        std::env::remove_var("AOS_HUB_ALLOW_LOCAL_REMOTES");
+        // SAFETY: test-only environment mutation serialized by test setup.
+        unsafe { std::env::remove_var("AOS_HUB_ALLOW_LOCAL_REMOTES"); }
     }
     RemoteGuard { _lock, prior }
 }

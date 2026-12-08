@@ -7,9 +7,9 @@
 use leptos::ev::SubmitEvent;
 use leptos::prelude::*;
 
-use crate::components::{HashValue, HelpTooltip, InlineError, ReviewedPlanCard, StatusBadge};
+use crate::components::{HashValue, HelpTooltip, InlineError, PlanReview, StatusBadge};
 use crate::mutation::{
-    idempotency_key, spawn_workflow_task as spawn_local, watch_draft, PendingPlan,
+    PendingPlan, PlanState, idempotency_key, spawn_workflow_task as spawn_local, watch_draft,
 };
 use crate::transport::ApiClient;
 
@@ -474,14 +474,11 @@ fn PolicyMutationFormEditor(
         } else {
             aos_hub_api::TOPOLOGY_SERVICE_PLAN_CREATE_PLACEMENT_POLICY_PATH
         };
-        plan_with_epoch(
+        PlanState::from_signals(pending, error, busy).begin(
             plan_client.clone(),
             path,
             request,
             idempotency_key,
-            pending,
-            error,
-            busy,
             Some(draft_epoch),
         );
     };
@@ -490,7 +487,8 @@ fn PolicyMutationFormEditor(
     } else {
         aos_hub_api::TOPOLOGY_SERVICE_CREATE_PLACEMENT_POLICY_PATH
     };
-    let on_apply = apply(client, apply_path, pending, error, busy);
+    let on_apply = PlanState::from_signals(pending, error, busy)
+        .apply_topology::<serde_json::Value>(client, apply_path);
 
     view! {
         <section class=if revising { "subworkflow" } else { "subworkflow policy-create" }><h4>{if revising { "Create policy revision" } else { "Create placement policy" }}</h4><form class="editor-form" on:submit=on_plan>{(!revising).then(|| view! { <label><span>"Short name"</span><input required prop:value=move || policy_id.get() on:input=move |event| policy_id.set(event_target_value(&event))/></label><label><span>"Display name"</span><input required prop:value=move || name.get() on:input=move |event| name.set(event_target_value(&event))/></label> })}<PolicyFields signals=signals choices=choices/><div class="form-actions"><button class="secondary-button" type="submit" disabled=move || busy.get()>{if revising { "Review revision" } else { "Review policy" }}</button></div></form><PlanReview pending=pending error=error busy=busy on_apply=on_apply/></section>
@@ -836,24 +834,19 @@ fn EquivalenceCreate(
             idempotency_key: idempotency_key.clone(),
             expected_resource_version: format!("{a_version}|{b_version}"),
         };
-        plan_with_epoch(
+        PlanState::from_signals(pending, error, busy).begin(
             plan_client.clone(),
             aos_hub_api::TOPOLOGY_SERVICE_PLAN_CONFIRM_PLACEMENT_EQUIVALENCE_PATH,
             request,
             idempotency_key,
-            pending,
-            error,
-            busy,
             Some(draft_epoch),
         );
     };
-    let on_apply = apply(
-        client,
-        aos_hub_api::TOPOLOGY_SERVICE_CONFIRM_PLACEMENT_EQUIVALENCE_PATH,
-        pending,
-        error,
-        busy,
-    );
+    let on_apply = PlanState::from_signals(pending, error, busy)
+        .apply_topology::<serde_json::Value>(
+            client,
+            aos_hub_api::TOPOLOGY_SERVICE_CONFIRM_PLACEMENT_EQUIVALENCE_PATH,
+        );
     view! { <section class="subworkflow"><h4>"Confirm equivalence"</h4><form class="editor-form" on:submit=on_plan><label><span>"Placement A"</span><select prop:value=move || placement_a.get() on:change=move |event| placement_a.set(event_target_value(&event))>{placements.iter().map(|placement| view! { <option value=placement.name.clone()>{placement.name.clone()}</option> }).collect_view()}</select></label><label><span>"Placement B"</span><select prop:value=move || placement_b.get() on:change=move |event| placement_b.set(event_target_value(&event))>{placements.iter().map(|placement| view! { <option value=placement.name.clone()>{placement.name.clone()}</option> }).collect_view()}</select></label><div class="form-actions"><button class="secondary-button" type="submit" disabled=move || busy.get() || placements.len() < 2>"Review confirmation"</button></div></form><PlanReview pending=pending error=error busy=busy on_apply=on_apply/></section> }
 }
 
@@ -874,24 +867,19 @@ fn EquivalenceRow(
     let idempotency = request.idempotency_key.clone();
     let plan_client = client.clone();
     let on_plan = move |_| {
-        plan_with_epoch(
+        PlanState::from_signals(pending, error, busy).begin(
             plan_client.clone(),
             aos_hub_api::TOPOLOGY_SERVICE_PLAN_DELETE_PLACEMENT_EQUIVALENCE_PATH,
             request.clone(),
             idempotency.clone(),
-            pending,
-            error,
-            busy,
             None,
         )
     };
-    let on_apply = apply(
-        client,
-        aos_hub_api::TOPOLOGY_SERVICE_DELETE_PLACEMENT_EQUIVALENCE_PATH,
-        pending,
-        error,
-        busy,
-    );
+    let on_apply = PlanState::from_signals(pending, error, busy)
+        .apply_topology::<serde_json::Value>(
+            client,
+            aos_hub_api::TOPOLOGY_SERVICE_DELETE_PLACEMENT_EQUIVALENCE_PATH,
+        );
     view! {
         <div class="revision-card">
             <div class="compact-list-row">
@@ -904,75 +892,6 @@ fn EquivalenceRow(
             <PlanReview pending=pending error=error busy=busy on_apply=on_apply/>
         </div>
     }
-}
-
-#[component]
-fn PlanReview(
-    pending: RwSignal<Option<PendingPlan>>,
-    error: RwSignal<Option<String>>,
-    busy: RwSignal<bool>,
-    on_apply: Callback<()>,
-) -> impl IntoView {
-    view! { {move || error.get().map(|detail| view! { <InlineError detail=detail/> })}{move || pending.get().map(|reviewed| view! { <ReviewedPlanCard plan=reviewed.plan applying=busy.get() on_apply=on_apply on_cancel=Callback::new(move |()| pending.set(None))/> })} }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn plan_with_epoch<Req: serde::Serialize + 'static>(
-    client: ApiClient,
-    path: &'static str,
-    request: Req,
-    idempotency_key: String,
-    pending: RwSignal<Option<PendingPlan>>,
-    error: RwSignal<Option<String>>,
-    busy: RwSignal<bool>,
-    draft_epoch: Option<RwSignal<u64>>,
-) {
-    let planned_epoch = draft_epoch.map(|epoch| epoch.get_untracked());
-    busy.set(true);
-    error.set(None);
-    spawn_local(async move {
-        let result = client
-            .call::<_, aos_hub_api::TopologyPlanResponse>(path, &request)
-            .await
-            .map_err(|failure| failure.to_string())
-            .and_then(|response| PendingPlan::from_response(response, idempotency_key));
-        let is_current = draft_epoch
-            .zip(planned_epoch)
-            .is_none_or(|(epoch, planned)| epoch.get_untracked() == planned);
-        if is_current {
-            match result {
-                Ok(reviewed) => pending.set(Some(reviewed)),
-                Err(detail) => error.set(Some(detail)),
-            }
-        }
-        busy.set(false);
-    });
-}
-
-fn apply(
-    client: ApiClient,
-    path: &'static str,
-    pending: RwSignal<Option<PendingPlan>>,
-    error: RwSignal<Option<String>>,
-    busy: RwSignal<bool>,
-) -> Callback<()> {
-    Callback::new(move |()| {
-        let Some(reviewed) = pending.get_untracked() else {
-            return;
-        };
-        let client = client.clone();
-        busy.set(true);
-        spawn_local(async move {
-            match client
-                .call::<_, serde_json::Value>(path, &reviewed.topology_apply())
-                .await
-            {
-                Ok(_) => reload(),
-                Err(failure) => error.set(Some(failure.to_string())),
-            }
-            busy.set(false);
-        });
-    })
 }
 
 fn generation_ref(value: &str, field: &str) -> Result<(String, i64), String> {
@@ -1014,8 +933,4 @@ fn set_line(signal: RwSignal<String>, candidate: &str, selected: bool) {
         values.push(candidate.to_string());
     }
     signal.set(values.join("\n"));
-}
-
-fn reload() {
-    crate::app::refresh();
 }

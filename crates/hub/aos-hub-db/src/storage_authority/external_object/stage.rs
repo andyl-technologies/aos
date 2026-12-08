@@ -459,6 +459,7 @@ pub struct ExternalStageRequest {
 impl ExternalStageRequest {
     /// Constructs a domain-bound request without choosing provider coordinates.
     #[must_use]
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         deployment_id: String,
         operation_id: String,

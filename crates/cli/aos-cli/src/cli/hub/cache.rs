@@ -577,7 +577,7 @@ pub enum HubCacheGcPolicyCmd {
     /// Replace cache-global collection policy through immutable review
     Set {
         #[command(subcommand)]
-        command: HubCacheGcPolicySetCmd,
+        command: Box<HubCacheGcPolicySetCmd>,
     },
 }
 

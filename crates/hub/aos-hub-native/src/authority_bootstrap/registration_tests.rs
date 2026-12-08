@@ -343,7 +343,8 @@ async fn hybrid_public_controls_register_stage_validate_retry_adopt_and_rotate_w
     assert!(cold.acknowledged_binding_snapshot(current.id).is_err());
     assert_eq!(spy.calls.load(Ordering::SeqCst), 0);
     server.abort();
-    std::env::remove_var("SSL_CERT_FILE");
+    // SAFETY: test-only environment mutation serialized by test setup.
+    unsafe { std::env::remove_var("SSL_CERT_FILE"); }
 }
 
 #[tokio::test]
@@ -454,5 +455,6 @@ async fn public_credential_apply_rejects_replaced_binding_identity_after_plannin
         .is_none());
     assert_eq!(spy.calls.load(Ordering::SeqCst), 0);
     server.abort();
-    std::env::remove_var("SSL_CERT_FILE");
+    // SAFETY: test-only environment mutation serialized by test setup.
+    unsafe { std::env::remove_var("SSL_CERT_FILE"); }
 }

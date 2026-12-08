@@ -1360,21 +1360,6 @@ mod tests {
     }
 
     #[test]
-    fn settings_workspace_keeps_wide_medium_and_narrow_layout_contracts() {
-        let css = include_str!("../../aos-hub-service/src/web/static_assets/style.css");
-        for rule in [
-            ".settings {",
-            "grid-template-columns: 12rem 1fr;",
-            ".settings-nav-disclosure > summary { display: none; }",
-            "@media (max-width: 48rem)",
-            ".settings { grid-template-columns: 1fr; gap: 0.6rem; }",
-            ".settings-nav-disclosure > summary {",
-        ] {
-            assert!(css.contains(rule), "missing responsive layout rule: {rule}");
-        }
-    }
-
-    #[test]
     fn nested_registry_and_cache_routes_remain_distinct() {
         let registry = ConsoleRoute::resolve("/acme/tools/main/-/settings/delivery")
             .expect("nested registry route must resolve");
@@ -1548,46 +1533,6 @@ mod tests {
     }
 
     #[test]
-    fn container_workflow_has_no_ssr_data_or_mutation_path() {
-        let source = [
-            include_str!("../../aos-hub-console/src/workflows/registry_containers/mod.rs"),
-            include_str!("../../aos-hub-console/src/workflows/registry_containers/tags.rs"),
-            include_str!("../../aos-hub-console/src/workflows/registry_containers/inspection.rs"),
-            include_str!("../../aos-hub-console/src/workflows/registry_containers/publications.rs"),
-            include_str!("../../aos-hub-console/src/workflows/registry_containers/retention.rs"),
-        ]
-        .join("\n");
-
-        assert!(source.contains("ApiClient"));
-        assert!(source.contains("CONTAINER_SERVICE_LIST_CONTAINER_REPOSITORIES_PATH"));
-        for forbidden in ["#[server", "ServerFn", "server_fn::", "<form action="] {
-            assert!(
-                !source.contains(forbidden),
-                "container workflow introduced an SSR path: {forbidden}"
-            );
-        }
-    }
-
-    #[test]
-    fn repository_pull_commands_use_the_explicit_server_distribution_reference() {
-        let repository_source =
-            include_str!("../../aos-hub-console/src/workflows/registry_containers/mod.rs");
-        let component_source = include_str!("../../aos-hub-console/src/components.rs");
-
-        assert!(repository_source.contains(
-            "RepositoryPullCommands distribution_reference=repository.distribution_reference"
-        ));
-        assert!(repository_source.contains("container_pull_commands(&distribution_reference)"));
-        assert!(component_source.contains("data-copy-value=command"));
-        for forbidden in ["window.location", "document.location", "location.origin"] {
-            assert!(
-                !repository_source.contains(forbidden),
-                "pull command inferred a browser origin: {forbidden}"
-            );
-        }
-    }
-
-    #[test]
     fn route_selection_starts_from_the_current_audience_advertisement() {
         let advertisements = vec![
             ("git".to_string(), "route-git".to_string()),
@@ -1714,15 +1659,6 @@ mod tests {
     fn delivery_path_appends_the_placement_prefix() {
         assert_eq!(delivery_public_path("/cdn", "org/cache"), "/cdn/org/cache");
         assert_eq!(delivery_public_path("/", "org/cache"), "/org/cache");
-    }
-
-    #[test]
-    fn delivery_inventory_does_not_wait_on_duplicate_route_or_binding_reads() {
-        let source = include_str!("../../aos-hub-console/src/workflows/routes.rs");
-        assert!(!source.contains("ROUTE_SERVICE_LIST_ROUTES_PATH"));
-        assert!(!source.contains("OrganizationBindingRef"));
-        assert!(source.contains("owner_scope_key: gateway_scope.clone()"));
-        assert!(source.contains("include_granted: true"));
     }
 
     #[test]

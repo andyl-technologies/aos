@@ -44,21 +44,19 @@ impl Database {
         let expires_at: Option<i64> = row.get(4)?;
         let revoked_at: Option<i64> = row.get(5)?;
         let rotated_at: Option<i64> = row.get(6)?;
-        if let Some(exp) = expires_at {
-            if now >= exp {
+        if let Some(exp) = expires_at
+            && now >= exp {
                 return Ok(None);
             }
-        }
         // A hard revocation cuts off immediately; a rotation grants the
         // grace window so in-flight clients can finish.
         if revoked_at.is_some() {
             return Ok(None);
         }
-        if let Some(rotated) = rotated_at {
-            if now.saturating_sub(rotated) >= ROTATION_GRACE_SECS {
+        if let Some(rotated) = rotated_at
+            && now.saturating_sub(rotated) >= ROTATION_GRACE_SECS {
                 return Ok(None);
             }
-        }
         let Some(kind) = aos_hub_model::domain::PrincipalKind::parse(&owner_kind) else {
             return Ok(None);
         };
@@ -90,8 +88,8 @@ impl Database {
         // decision: a failure here (e.g. a schema drift on the touch column)
         // must never turn a valid token into an authentication error. Log and
         // continue so the caller still receives the resolved `TokenAuth`.
-        if touch {
-            if let Err(e) = self
+        if touch
+            && let Err(e) = self
                 .backend
                 .execute(
                     "UPDATE tokens SET last_used_at = ?2 WHERE id = ?1",
@@ -101,7 +99,6 @@ impl Database {
             {
                 tracing::warn!(error = %e, token_id = %id, "failed to stamp token last_used_at");
             }
-        }
         let latest = unix_now();
         if expires_at.is_some_and(|expiry| latest >= expiry)
             || rotated_at

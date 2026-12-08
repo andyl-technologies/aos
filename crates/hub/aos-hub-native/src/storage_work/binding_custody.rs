@@ -297,15 +297,14 @@ impl RemoteStorageWorkClient {
             .map_err(|_| anyhow::anyhow!("published binding state poisoned"))?
             .get(&binding.id)
             .cloned();
-        if let Some(cached) = cached {
-            if cached.expires_at > now.saturating_add(60)
+        if let Some(cached) = cached
+            && cached.expires_at > now.saturating_add(60)
                 && cached.binding_resource_version == expected.binding_resource_version
                 && cached.binding_spec_revision()? == expected.binding_spec_revision()?
                 && cached.credentials == expected.credentials
             {
                 expected = cached;
             }
-        }
         let request = StorageBindingAdoptionRequest {
             version: 1,
             nonce: nonce(),
@@ -385,7 +384,5 @@ impl RemoteStorageWorkClient {
             &credentials,
             issued_at,
             expires_at,
-        )
-        .map_err(Into::into)
-    }
+        )}
 }

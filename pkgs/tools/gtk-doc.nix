@@ -1,11 +1,8 @@
 ##! gtk-doc — Documentation generator for GObject-based libraries
 {
   lib,
-  mkDerivation,
+  mkMesonPackage,
   fetchurl,
-  meson,
-  ninja,
-  pkg-config,
   gettext,
   python3,
   bash,
@@ -14,12 +11,12 @@
   libxslt,
   docbook-xml,
   docbook-xsl,
-  buildPackages,
 }: let
   version = "1.36.1";
-  sitePackages = "lib/python3.14/site-packages";
+  pythonMajorMinor = builtins.head (builtins.match "([0-9]+\\.[0-9]+).*" python3.version);
+  sitePackages = "lib/python${pythonMajorMinor}/site-packages";
 in
-  mkDerivation {
+  mkMesonPackage {
     platformSupport = lib.packagePlatform.presets.linuxAndDarwinToolchain;
     pname = "gtk-doc";
     smokeTest = lib.qualification.pythonScriptProbe {
@@ -52,10 +49,7 @@ in
       hash = "sha256-nl9t0hLKLDG9DugEupZy8A0wytEsA/mrqdFen3QTTcQ=";
     };
 
-    buildDeps = [
-      meson
-      ninja
-      pkg-config
+    extraBuildDeps = [
       gettext
       python3
       python3-lxml
@@ -75,66 +69,41 @@ in
     ];
     propagatedDeps = [python3-lxml python3-pygments docbook-xml docbook-xsl];
 
-    phases = [
-      {
-        name = "unpack";
-        script = ''
-          tar xf "$src"
-          cd gtk-doc-${version}
-        '';
-      }
-      {
-        name = "configure";
-        script = ''
-          pythonPath=${python3-lxml}/${sitePackages}:${python3-pygments}/${sitePackages}
-          mkdir -p .aos-build-tools
-          cat > .aos-build-tools/python3 <<EOF
-          #!$CONFIG_SHELL
-          export PYTHONPATH="$pythonPath"
-          exec ${python3}/bin/python3 "\$@"
-          EOF
-          chmod 0755 .aos-build-tools/python3
-          export PATH="$PWD/.aos-build-tools:$PATH"
-          export XML_CATALOG_FILES="${docbook-xml}/share/xml/docbook/schema/dtd/4.5/catalog.xml ${docbook-xsl}/share/xml/docbook/stylesheet/catalog.xml"
-          meson setup build \
-            $mesonFlags \
-            --prefix="$out" \
-            --buildtype=release \
-            -Dtests=false \
-            -Dyelp_manual=false
-        '';
-      }
-      {
-        name = "build";
-        script = ''
-          export PYTHONPATH=${buildPackages.meson}/lib/python3/site-packages:${python3-lxml}/${sitePackages}:${python3-pygments}/${sitePackages}
-          ninja -C build -j"$NIX_BUILD_CORES"
-        '';
-      }
-      {
-        name = "install";
-        script = ''
-          export PYTHONPATH=${buildPackages.meson}/lib/python3/site-packages:${python3-lxml}/${sitePackages}:${python3-pygments}/${sitePackages}
-          ninja -C build install
-
-          mkdir -p "$out/libexec/gtk-doc"
-          cat > "$out/libexec/gtk-doc/python3" <<'EOF'
-          #!${bash}/bin/bash
-          export PYTHONPATH=${python3-lxml}/${sitePackages}:${python3-pygments}/${sitePackages}
-          export XML_CATALOG_FILES="${docbook-xml}/share/xml/docbook/schema/dtd/4.5/catalog.xml ${docbook-xsl}/share/xml/docbook/stylesheet/catalog.xml"
-          exec ${python3}/bin/python3 "$@"
-          EOF
-          chmod 0755 "$out/libexec/gtk-doc/python3"
-          find "$out/bin" -type f | while read file; do
-            if head -1 "$file" | grep -q 'python3$'; then
-              sed -i '1s|.*|#!${builtins.placeholder "out"}/libexec/gtk-doc/python3|' "$file"
-            fi
-          done
-          sed -i '1s|.*|#!${bash}/bin/bash|' "$out/bin/gtkdocize"
-          "$out/bin/gtkdoc-scan" --version
-        '';
-      }
+    mesonLibdir = null;
+    preConfigure = ''
+      pythonPath=${python3-lxml}/${sitePackages}:${python3-pygments}/${sitePackages}
+      mkdir -p .aos-build-tools
+      cat > .aos-build-tools/python3 <<EOF
+      #!$CONFIG_SHELL
+      export PYTHONPATH="$pythonPath"
+      exec ${python3}/bin/python3 "\$@"
+      EOF
+      chmod 0755 .aos-build-tools/python3
+      export PATH="$PWD/.aos-build-tools:$PATH"
+      export PYTHONPATH="$pythonPath''${PYTHONPATH:+:$PYTHONPATH}"
+      export XML_CATALOG_FILES="${docbook-xml}/share/xml/docbook/schema/dtd/4.5/catalog.xml ${docbook-xsl}/share/xml/docbook/stylesheet/catalog.xml"
+    '';
+    mesonFlags = [
+      "-Dtests=false"
+      "-Dyelp_manual=false"
     ];
+    postInstall = ''
+      mkdir -p "$out/libexec/gtk-doc"
+      cat > "$out/libexec/gtk-doc/python3" <<'EOF'
+      #!${bash}/bin/bash
+      export PYTHONPATH=${python3-lxml}/${sitePackages}:${python3-pygments}/${sitePackages}
+      export XML_CATALOG_FILES="${docbook-xml}/share/xml/docbook/schema/dtd/4.5/catalog.xml ${docbook-xsl}/share/xml/docbook/stylesheet/catalog.xml"
+      exec ${python3}/bin/python3 "$@"
+      EOF
+      chmod 0755 "$out/libexec/gtk-doc/python3"
+      find "$out/bin" -type f | while read file; do
+        if head -1 "$file" | grep -q 'python3$'; then
+          sed -i '1s|.*|#!${builtins.placeholder "out"}/libexec/gtk-doc/python3|' "$file"
+        fi
+      done
+      sed -i '1s|.*|#!${bash}/bin/bash|' "$out/bin/gtkdocize"
+      "$out/bin/gtkdoc-scan" --version
+    '';
 
     checks = {
       testing,

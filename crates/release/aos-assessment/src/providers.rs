@@ -395,7 +395,7 @@ pub fn parse_rfc3339_timestamp(raw: &str) -> Option<Timestamp> {
     if date_iter.next().is_some() || !(1970..=9999).contains(&year) || !(1..=12).contains(&month) {
         return None;
     }
-    let max_day = days_in_month(year, month);
+    let max_day = aos_core::time::days_in_month(year, month);
     if day == 0 || day > max_day {
         return None;
     }
@@ -408,7 +408,7 @@ pub fn parse_rfc3339_timestamp(raw: &str) -> Option<Timestamp> {
         return None;
     }
 
-    let days = days_since_unix_epoch(year, month, day)?;
+    let days = u64::try_from(aos_core::time::days_from_civil(year, month, day)).ok()?;
     let total = days
         .checked_mul(86_400)?
         .checked_add(hour * 3_600)?
@@ -721,37 +721,6 @@ fn extract_references(items: Option<&Vec<Value>>) -> Vec<String> {
         }
     }
     refs.into_iter().collect()
-}
-
-fn is_leap_year(year: i64) -> bool {
-    (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0)
-}
-
-fn days_in_month(year: i64, month: u32) -> u32 {
-    match month {
-        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
-        4 | 6 | 9 | 11 => 30,
-        2 => {
-            if is_leap_year(year) {
-                29
-            } else {
-                28
-            }
-        }
-        _ => 0,
-    }
-}
-
-/// Howard Hinnant's civil-to-days algorithm (exact integer arithmetic, zero floats).
-fn days_since_unix_epoch(year: i64, month: u32, day: u32) -> Option<u64> {
-    let adjusted_year = year - i64::from(month <= 2);
-    let era = adjusted_year.div_euclid(400);
-    let yoe = adjusted_year - era * 400;
-    let adjusted_month = i64::from(month) + if month > 2 { -3 } else { 9 };
-    let doy = (153 * adjusted_month + 2) / 5 + i64::from(day) - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    let civil = era * 146_097 + doe - 719_468;
-    u64::try_from(civil).ok()
 }
 
 #[cfg(test)]

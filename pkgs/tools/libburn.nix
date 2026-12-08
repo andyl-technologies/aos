@@ -9,14 +9,13 @@
 ##! a FATAL prerequisite so it's packaged unconditionally.
 {
   lib,
-  mkDerivation,
+  mkAutotoolsPackage,
   fetchurl,
-  gnumake,
   pkg-config,
 }: let
   version = "1.5.8";
 in
-  mkDerivation {
+  mkAutotoolsPackage {
     platformSupport = lib.packagePlatform.presets.linuxAndDarwinPublic;
     pname = "libburn";
     smokeTest = lib.qualification.commandProbe {
@@ -87,37 +86,11 @@ in
       hash = "sha256-jiTdmfW3yvvs8BFtYbYZ7okJjiAmPm9Hx5Oq9KmNZHM=";
     };
 
-    buildDeps = [gnumake pkg-config];
+    buildDeps = [pkg-config];
     runtimeDeps = [];
     propagatedDeps = [];
 
-    phases = [
-      {
-        name = "unpack";
-        script = ''
-          tar xf $src
-          cd libburn-${version}
-        '';
-      }
-      {
-        name = "configure";
-        script = ''
-          ./configure $configureFlags --prefix=$out
-        '';
-      }
-      {
-        name = "build";
-        script = ''
-          make -j$NIX_BUILD_CORES
-        '';
-      }
-      {
-        name = "install";
-        script = ''
-          make install
-        '';
-      }
-    ];
+    dontDisableStatic = true;
 
     meta = {
       description = "libburn — block-level optical media driver";

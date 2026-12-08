@@ -81,7 +81,7 @@ pub fn parse_iso8601_utc_secs(input: &str) -> Result<u64> {
     if year < 1970 || !(1..=12).contains(&month) || hour > 23 || minute > 59 || second > 59 {
         bail!("out-of-range ISO-8601 UTC timestamp '{input}'");
     }
-    let max_day = days_in_month(year, month);
+    let max_day = u64::from(days_in_month(year as i64, month as u32));
     if day < 1 || day > max_day {
         bail!("out-of-range calendar day in ISO-8601 UTC timestamp '{input}'");
     }
@@ -103,11 +103,14 @@ fn parse_ascii_digits(slice: &[u8], full: &str) -> Result<u64> {
     Ok(value)
 }
 
-const fn is_leap_year(year: u64) -> bool {
-    (year.is_multiple_of(4) && !year.is_multiple_of(100)) || year.is_multiple_of(400)
+const fn is_leap_year(year: i64) -> bool {
+    (year % 4 == 0 && year % 100 != 0) || year % 400 == 0
 }
 
-const fn days_in_month(year: u64, month: u64) -> u64 {
+/// Returns the number of calendar days in `month` (`1..=12`) of proleptic
+/// Gregorian `year`, or `0` for an out-of-range month.
+#[must_use]
+pub const fn days_in_month(year: i64, month: u32) -> u32 {
     match month {
         1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
         4 | 6 | 9 | 11 => 30,
@@ -117,8 +120,10 @@ const fn days_in_month(year: u64, month: u64) -> u64 {
     }
 }
 
-/// Converts signed days since Unix epoch (1970-01-01) to Gregorian `(year, month, day)`.
-fn civil_from_days(days: i64) -> (i32, u32, u32) {
+/// Converts signed days since the Unix epoch (`1970-01-01`) to proleptic
+/// Gregorian `(year, month, day)`.
+#[must_use]
+pub fn civil_from_days(days: i64) -> (i32, u32, u32) {
     let z = days + 719_468;
     let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
     let doe = (z - era * 146_097) as u32;
@@ -147,8 +152,10 @@ fn civil_from_days_u64(days: u64) -> (u64, u64, u64) {
     (year, m, d)
 }
 
-/// Converts Gregorian `(year, month, day)` to days since Unix epoch.
-fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
+/// Converts proleptic Gregorian `(year, month, day)` to signed days since the
+/// Unix epoch (`1970-01-01`).
+#[must_use]
+pub fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
     let y = if month <= 2 { year - 1 } else { year };
     let era = if y >= 0 { y } else { y - 399 } / 400;
     let yoe = (y - era * 400) as u32;

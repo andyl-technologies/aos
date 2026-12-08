@@ -1194,11 +1194,10 @@ pub fn parse_kv_id(list_json: &str, title: &str) -> Result<String> {
         serde_json::from_str(list_json).context("parsing `wrangler kv namespace list` output")?;
     let arr = json_array(&v).context("unexpected `wrangler kv namespace list` JSON shape")?;
     for ns in arr {
-        if ns.get("title").and_then(serde_json::Value::as_str) == Some(title) {
-            if let Some(id) = ns.get("id").and_then(serde_json::Value::as_str) {
+        if ns.get("title").and_then(serde_json::Value::as_str) == Some(title)
+            && let Some(id) = ns.get("id").and_then(serde_json::Value::as_str) {
                 return Ok(id.to_string());
             }
-        }
     }
     bail!("KV namespace titled {title:?} not found in `wrangler kv namespace list` output");
 }
@@ -1252,6 +1251,28 @@ pub fn generate_hex_secret(bytes: usize) -> String {
 /// The worker runs the shared
 /// [`bootstrap_root`](aos_hub_db::db::Database::bootstrap_root) over the
 /// `HubDb` colocated SQLite. `seal` must equal the deployment's `HUB_SEAL_KEY`.
+/// Maximum response body size accepted from a seal-gated Worker admin endpoint (1 MiB).
+const MAX_ADMIN_RESPONSE_BYTES: u64 = 1024 * 1024;
+/// Maximum integer Unix timestamp in milliseconds representable without loss in JS `Number`.
+const MAX_SAFE_JS_TIMESTAMP_MS: u64 = (1_u64 << 53) - 1;
+/// Connect timeout for seal-gated Worker admin requests.
+const ADMIN_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+/// Total request timeout for seal-gated Worker admin requests.
+const ADMIN_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Builds an HTTP client for seal-gated Worker admin endpoints.
+///
+/// Redirects are disabled so the `x-hub-seal` header is never forwarded to
+/// another origin, and explicit connect/request timeouts bound hung peers.
+fn admin_http_client() -> Result<reqwest::Client> {
+    reqwest::Client::builder()
+        .connect_timeout(ADMIN_CONNECT_TIMEOUT)
+        .timeout(ADMIN_REQUEST_TIMEOUT)
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .context("building Worker admin HTTP client")
+}
+
 /// Idempotent — re-running resets the root password.
 ///
 /// # Errors
@@ -1265,7 +1286,7 @@ pub async fn bootstrap_root_remote(
     password: &str,
 ) -> Result<i64> {
     let url = format!("{}/_admin/bootstrap-root", base.trim_end_matches('/'));
-    let resp = reqwest::Client::new()
+    let resp = admin_http_client()?
         .post(&url)
         .header("x-hub-seal", seal)
         .json(&serde_json::json!({ "email": email, "password": password }))
@@ -1273,7 +1294,13 @@ pub async fn bootstrap_root_remote(
         .await
         .with_context(|| format!("POST {url}"))?;
     let status = resp.status();
-    let body = resp.text().await.unwrap_or_default();
+    let body = crate::fetch::read_text_capped(
+        resp,
+        MAX_ADMIN_RESPONSE_BYTES,
+        "bootstrap-root response",
+    )
+    .await
+    .context("reading bootstrap-root response")?;
     if !status.is_success() {
         bail!("bootstrap-root failed ({status}): {body}");
     }
@@ -1298,13 +1325,13 @@ pub async fn bootstrap_root_remote(
 pub async fn recovery_bookmark_remote(
     base: &str,
     seal: &str,
-    timestamp_ms: Option<f64>,
+    timestamp_ms: Option<u64>,
 ) -> Result<serde_json::Value> {
-    if timestamp_ms.is_some_and(|timestamp| !timestamp.is_finite() || timestamp < 0.0) {
-        bail!("HubDb recovery timestamp must be finite and non-negative");
+    if timestamp_ms.is_some_and(|timestamp| timestamp > MAX_SAFE_JS_TIMESTAMP_MS) {
+        bail!("HubDb recovery timestamp exceeds the safe JavaScript integer range");
     }
     let url = format!("{}/_admin/recovery/bookmark", base.trim_end_matches('/'));
-    let response = reqwest::Client::new()
+    let response = admin_http_client()?
         .post(&url)
         .header("x-hub-seal", seal)
         .json(&serde_json::json!({ "timestamp_ms": timestamp_ms }))
@@ -1314,7 +1341,7 @@ pub async fn recovery_bookmark_remote(
     let value = parse_recovery_response(response, "aos.hub.worker-recovery-bookmark/v1").await?;
     let returned_timestamp = value
         .get("requested_timestamp_ms")
-        .and_then(serde_json::Value::as_f64);
+        .and_then(serde_json::Value::as_u64);
     if returned_timestamp != timestamp_ms {
         bail!("HubDb recovery response changed the requested timestamp");
     }
@@ -1339,7 +1366,7 @@ pub async fn schedule_recovery_restore_remote(
     confirm_deployment_id: &str,
 ) -> Result<serde_json::Value> {
     let url = format!("{}/_admin/recovery/restore", base.trim_end_matches('/'));
-    let response = reqwest::Client::new()
+    let response = admin_http_client()?
         .post(&url)
         .header("x-hub-seal", seal)
         .json(&serde_json::json!({
@@ -1362,10 +1389,13 @@ async fn parse_recovery_response(
     expected_schema: &str,
 ) -> Result<serde_json::Value> {
     let status = response.status();
-    let body = response
-        .text()
-        .await
-        .context("reading HubDb recovery response")?;
+    let body = crate::fetch::read_text_capped(
+        response,
+        MAX_ADMIN_RESPONSE_BYTES,
+        "HubDb recovery response",
+    )
+    .await
+    .context("reading HubDb recovery response")?;
     if !status.is_success() {
         bail!("HubDb recovery request failed ({status}): {body}");
     }
@@ -1413,15 +1443,17 @@ fn validate_recovery_response(value: &serde_json::Value, expected_schema: &str) 
         bail!("HubDb recovery response has an unexpected schema");
     }
     for field in ["database_instance", "deployment_id"] {
-        require_recovery_string(&value, field)?;
+        require_recovery_string(value, field)?;
     }
     match expected_schema {
         "aos.hub.worker-recovery-bookmark/v1" => {
-            require_recovery_string(&value, "bookmark")?;
+            require_recovery_string(value, "bookmark")?;
             match value.get("requested_timestamp_ms") {
                 Some(serde_json::Value::Null) => {}
                 Some(serde_json::Value::Number(timestamp))
-                    if timestamp.as_f64().is_some_and(f64::is_finite) => {}
+                    if timestamp
+                        .as_u64()
+                        .is_some_and(|ms| ms <= MAX_SAFE_JS_TIMESTAMP_MS) => {}
                 _ => bail!("HubDb recovery bookmark response has an invalid requested time"),
             }
             if value
@@ -1433,8 +1465,8 @@ fn validate_recovery_response(value: &serde_json::Value, expected_schema: &str) 
             }
         }
         "aos.hub.worker-recovery-restore/v1" => {
-            require_recovery_string(&value, "restore_bookmark")?;
-            require_recovery_string(&value, "undo_bookmark")?;
+            require_recovery_string(value, "restore_bookmark")?;
+            require_recovery_string(value, "undo_bookmark")?;
             if value
                 .get("restart_required")
                 .and_then(serde_json::Value::as_bool)
@@ -1783,6 +1815,7 @@ pub enum DeployMode {
 ///
 /// Returns an error if the id-discovery `list` calls fail or the named
 /// resources cannot be found afterwards.
+#[allow(clippy::too_many_arguments)]
 pub async fn provision(
     assets: &Assets,
     name: &str,

@@ -1,8 +1,10 @@
 //! Native typed observation of the selected root disk's durable GPT marker.
 
 use crate::process::run_native;
+use crate::{PROVISIONING_MARKER_TYPE_GUID, resolve_root_disk};
 use anyhow::{Context as _, Result, ensure};
 use aos_activation::activation::{Action, Invocation};
+use aos_activation::provider::validate_purpose_action;
 use aos_storage_layout::{
     CanonicalProvisioningSource, FALLBACK_LABEL, OPERATOR_LABEL, PENDING_LABEL,
     ProvisioningMarkerObservation, ProvisioningMarkerState, normalize_marker_uuid,
@@ -13,7 +15,6 @@ use serde_json::json;
 use std::path::{Component, Path, PathBuf};
 
 const OBSERVATION_SCHEMA: &str = "aos.storage.provisioning-marker-observation/v1";
-const MARKER_TYPE_GUID: &str = "163bea60-58c7-46e7-b69a-6846a5a688af";
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -57,18 +58,7 @@ struct MarkerPartition {
 /// malformed block-device output, or conflicting marker evidence.
 pub fn handle(action: &str, bytes: &[u8]) -> Result<Vec<u8>> {
     let invocation: Invocation = serde_json::from_slice(bytes)?;
-    ensure!(
-        matches!(action, "apply" | "remove" | "observe"),
-        "unsupported marker action"
-    );
-    ensure!(
-        action == "observe"
-            || matches!(
-                (action, invocation.action),
-                ("apply", Action::Apply) | ("remove", Action::Remove)
-            ),
-        "action differs from invocation"
-    );
+    validate_purpose_action(action, invocation.action)?;
     let input: Input = serde_json::from_value(invocation.input)?;
     let path = Path::new(&input.root_device);
     ensure!(
@@ -95,7 +85,7 @@ fn observe_marker(
     root_device: &str,
     remaining_millis: u64,
 ) -> Result<ProvisioningMarkerObservation> {
-    let root_disk = root_disk(lsblk, root_device, remaining_millis)?;
+    let root_disk = resolve_root_disk(lsblk, root_device, remaining_millis)?;
     let output = run_native(
         lsblk,
         &[
@@ -119,29 +109,6 @@ fn observe_marker(
         collect_markers(device, &mut partitions)?;
     }
     classify_markers(&partitions)
-}
-
-fn root_disk(lsblk: &Path, root_device: &str, remaining_millis: u64) -> Result<String> {
-    let canonical = std::fs::canonicalize(root_device).context("resolving root device")?;
-    let output = run_native(
-        lsblk,
-        &["-ndo", "PKNAME", "--", path_text(&canonical)?],
-        remaining_millis,
-    )?;
-    ensure!(
-        output.status.success(),
-        "lsblk could not identify the root disk"
-    );
-    let parent = String::from_utf8(output.stdout)?;
-    let parent = parent.trim();
-    ensure!(
-        !parent.is_empty()
-            && parent
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.')),
-        "lsblk returned an invalid root-disk name"
-    );
-    Ok(format!("/dev/{parent}"))
 }
 
 fn collect_markers(device: &LsblkDevice, output: &mut Vec<MarkerPartition>) -> Result<()> {
@@ -180,7 +147,7 @@ fn classify_markers(markers: &[MarkerPartition]) -> Result<ProvisioningMarkerObs
     if committed.is_empty() {
         return marker_observation(ProvisioningMarkerState::Absent, None, None);
     }
-    if committed.len() != 1 || committed[0].partition_type != MARKER_TYPE_GUID {
+    if committed.len() != 1 || committed[0].partition_type != PROVISIONING_MARKER_TYPE_GUID {
         return marker_observation(ProvisioningMarkerState::Indeterminate, None, None);
     }
     let marker = committed[0];
@@ -215,10 +182,6 @@ fn marker_observation(
     Ok(observation)
 }
 
-fn path_text(path: &Path) -> Result<&str> {
-    path.to_str().context("root-device path is not valid UTF-8")
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -234,10 +197,10 @@ mod tests {
     #[test]
     fn pending_marker_always_requires_recovery() {
         let markers = vec![
-            marker(PENDING_LABEL, MARKER_TYPE_GUID, ""),
+            marker(PENDING_LABEL, PROVISIONING_MARKER_TYPE_GUID, ""),
             marker(
                 OPERATOR_LABEL,
-                MARKER_TYPE_GUID,
+                PROVISIONING_MARKER_TYPE_GUID,
                 "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee",
             ),
         ];
@@ -253,7 +216,7 @@ mod tests {
     fn one_valid_committed_marker_carries_its_source_and_uuid() {
         let markers = vec![marker(
             FALLBACK_LABEL,
-            MARKER_TYPE_GUID,
+            PROVISIONING_MARKER_TYPE_GUID,
             "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee",
         )];
 
@@ -272,12 +235,12 @@ mod tests {
         let conflicting = vec![
             marker(
                 OPERATOR_LABEL,
-                MARKER_TYPE_GUID,
+                PROVISIONING_MARKER_TYPE_GUID,
                 "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee",
             ),
             marker(
                 FALLBACK_LABEL,
-                MARKER_TYPE_GUID,
+                PROVISIONING_MARKER_TYPE_GUID,
                 "bbbbbbbb-cccc-4ddd-8eee-ffffffffffff",
             ),
         ];

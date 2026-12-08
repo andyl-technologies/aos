@@ -198,6 +198,7 @@ impl Database {
     /// # Errors
     ///
     /// Returns an error for a stale authority or an ineligible candidate.
+    #[allow(clippy::too_many_arguments)]
     pub async fn request_surface_write_promotion(
         &self,
         authority_id: i64,
@@ -1003,11 +1004,10 @@ impl Database {
                     &vals![id, claim_token, claim_expires_at, now],
                 )
                 .await?;
-            if won == 1 {
-                if let Some(delivery) = self.delivery_for_claim(id, &claim_token).await? {
+            if won == 1
+                && let Some(delivery) = self.delivery_for_claim(id, &claim_token).await? {
                     claimed.push(delivery);
                 }
-            }
         }
         Ok(claimed)
     }

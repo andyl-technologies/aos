@@ -1,15 +1,14 @@
 ##! mtools — utilities for accessing MS-DOS disks
 {
   lib,
-  mkDerivation,
+  mkAutotoolsPackage,
   fetchurl,
-  gnumake,
   bash,
   stdenv,
 }: let
   version = "4.0.49";
 in
-  mkDerivation {
+  mkAutotoolsPackage {
     platformSupport = lib.packagePlatform.presets.linuxAndDarwinPublic;
     pname = "mtools";
     smokeTest = lib.qualification.commandProbe {
@@ -118,57 +117,23 @@ in
       hash = "sha256-EM0REdqHvyQAo4DBY5psuov7k3ok+cUfX4jTk65fb3Y=";
     };
 
-    buildDeps = [gnumake];
-    runtimeDeps =
-      if stdenv.hostPlatform.isDarwin
-      then [bash]
-      else [];
+    runtimeDeps = lib.optional stdenv.hostPlatform.isDarwin bash;
     propagatedDeps = [];
 
-    phases = [
-      {
-        name = "unpack";
-        script = ''
-          tar xf $src
-          cd mtools-${version}
-        '';
-      }
-      {
-        name = "configure";
-        script = ''
-          ./configure \
-            $configureFlags \
-            --prefix=$out \
-            --without-x
-        '';
-      }
-      {
-        name = "build";
-        script = ''
-          make -j$NIX_BUILD_CORES
-        '';
-      }
-      {
-        name = "install";
-        script =
-          if stdenv.hostPlatform.isDarwin
-          then ''
-            make install
-            for script in amuFormat.sh mcheck mcomp mxtar tgz uz; do
-              [ -f "$out/bin/$script" ] || continue
-              sed -i "1s|^#!.*|#!${bash}/bin/bash|" "$out/bin/$script"
-            done
-            # The image finalizer executes an exact regular file, not a symlink.
-            rm "$out/bin/mcopy"
-            cp "$out/bin/mtools" "$out/bin/mcopy"
-          ''
-          else ''
-            make install
-            rm "$out/bin/mcopy"
-            cp "$out/bin/mtools" "$out/bin/mcopy"
-          '';
-      }
-    ];
+    dontDisableStatic = true;
+    configureFlags = ["--without-x"];
+    postInstall =
+      lib.optionalString stdenv.hostPlatform.isDarwin ''
+        for script in amuFormat.sh mcheck mcomp mxtar tgz uz; do
+          [ -f "$out/bin/$script" ] || continue
+          sed -i "1s|^#!.*|#!${bash}/bin/bash|" "$out/bin/$script"
+        done
+      ''
+      + ''
+        # The image finalizer executes an exact regular file, not a symlink.
+        rm "$out/bin/mcopy"
+        cp "$out/bin/mtools" "$out/bin/mcopy"
+      '';
 
     meta = {
       description = "mtools — utilities for accessing MS-DOS disks";

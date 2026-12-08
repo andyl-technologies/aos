@@ -1,14 +1,13 @@
 ##! which — show the full path of shell commands
 {
   lib,
-  mkDerivation,
+  mkAutotoolsPackage,
   fetchurl,
-  gnumake,
   stdenv,
 }: let
   version = "2.25";
 in
-  mkDerivation {
+  mkAutotoolsPackage {
     platformSupport = lib.packagePlatform.presets.linuxAndDarwinPublic;
     pname = "which";
     smokeTest = lib.qualification.singleCommandProbe {
@@ -38,48 +37,17 @@ in
       hash = "sha256-HLg+T3AuYLghGrXsTCr7qxsd7IAglFan0vr3WE7SJeo=";
     };
 
-    buildDeps = [gnumake];
     runtimeDeps = [];
     propagatedDeps = [];
 
-    phases = [
-      {
-        name = "unpack";
-        script = ''
-          tar xf $src
-          cd which-${version}
-          ${
-            if stdenv.hostPlatform.isDarwin
-            then ''
-              # Darwin unistd.h declares getopt with its full prototype;
-              # the bundled empty-parameter declaration conflicts in C23.
-              sed -i '/^extern int getopt();$/i #ifndef __APPLE__' getopt.h
-              sed -i '/^extern int getopt();$/a #endif' getopt.h
-              grep -Fq '#ifndef __APPLE__' getopt.h
-            ''
-            else ""
-          }
-        '';
-      }
-      {
-        name = "configure";
-        script = ''
-          ./configure $configureFlags --prefix=$out
-        '';
-      }
-      {
-        name = "build";
-        script = ''
-          make -j$NIX_BUILD_CORES
-        '';
-      }
-      {
-        name = "install";
-        script = ''
-          make install
-        '';
-      }
-    ];
+    dontDisableStatic = true;
+    postUnpack = lib.optionalString stdenv.hostPlatform.isDarwin ''
+      # Darwin unistd.h declares getopt with its full prototype;
+      # the bundled empty-parameter declaration conflicts in C23.
+      sed -i '/^extern int getopt();$/i #ifndef __APPLE__' getopt.h
+      sed -i '/^extern int getopt();$/a #endif' getopt.h
+      grep -Fq '#ifndef __APPLE__' getopt.h
+    '';
 
     checks = {
       testing,

@@ -46,9 +46,7 @@ use crate::types::{
 
 type PackageMetaValidator = fn(&PackageMeta) -> Result<()>;
 
-// ---------------------------------------------------------------------------
 // Package TOML schema (registry format)
-// ---------------------------------------------------------------------------
 
 // The pure manifest schema structs moved to the wasm-clean `aos-registry-format`
 // crate so the registry hub's `Database`/indexer and the Cloudflare Worker can
@@ -67,9 +65,7 @@ pub use aos_registry_format::manifest::{
     immutable_image_contract_object_key, immutable_image_object_key,
 };
 
-// ---------------------------------------------------------------------------
 // Public API
-// ---------------------------------------------------------------------------
 
 /// Parse all package TOML files in a registry cache directory.
 ///
@@ -104,15 +100,18 @@ pub fn parse_registry(
 ///
 /// Returns an error if a directory cannot be read or any package TOML file
 /// fails to parse.
+/// Parsed package selection: `(by_name, by_store_path, all_versions)`.
+pub type ParsedRegistryPackages = (
+    HashMap<String, PackageMeta>,
+    HashMap<String, PackageMeta>,
+    Vec<PackageMeta>,
+);
+
 pub fn parse_registry_matching(
     dir: &Path,
     platform: &str,
     version_req: Option<&semver::VersionReq>,
-) -> Result<(
-    HashMap<String, PackageMeta>,
-    HashMap<String, PackageMeta>,
-    Vec<PackageMeta>,
-)> {
+) -> Result<ParsedRegistryPackages> {
     parse_registry_selection(
         dir,
         Some(platform),
@@ -138,11 +137,7 @@ fn parse_registry_selection(
     platform: Option<&str>,
     version_req: Option<&semver::VersionReq>,
     validate_meta: PackageMetaValidator,
-) -> Result<(
-    HashMap<String, PackageMeta>,
-    HashMap<String, PackageMeta>,
-    Vec<PackageMeta>,
-)> {
+) -> Result<ParsedRegistryPackages> {
     let packages_dir = dir.join("packages");
     let mut packages = HashMap::new();
     let mut all_versions = Vec::new();
@@ -164,7 +159,7 @@ fn parse_registry_selection(
         for toml_entry in std::fs::read_dir(&letter_path)? {
             let toml_entry = toml_entry?;
             let toml_path = toml_entry.path();
-            if toml_path.extension().map(|e| e == "toml").unwrap_or(false) {
+            if toml_path.extension().is_some_and(|e| e == "toml") {
                 let content = std::fs::read_to_string(&toml_path)
                     .with_context(|| format!("reading {}", toml_path.display()))?;
                 let toml = parse_package_toml_document(&content)

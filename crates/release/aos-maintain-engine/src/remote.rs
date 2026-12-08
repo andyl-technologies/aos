@@ -517,11 +517,7 @@ fn github_client(token: &str) -> Result<reqwest::Client> {
         "x-github-api-version",
         HeaderValue::from_static("2026-03-10"),
     );
-    reqwest::Client::builder()
-        .default_headers(headers)
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .context("constructing isolated GitHub publisher")
+    crate::http::no_redirect_client(headers).context("constructing isolated GitHub publisher")
 }
 
 fn secret_from_environment(name: &str) -> Result<String> {

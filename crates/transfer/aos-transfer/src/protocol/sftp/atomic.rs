@@ -51,6 +51,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
+use sha2::{Digest as _, Sha256};
 use ssh2::{ErrorCode, OpenFlags, OpenType, RenameFlags, Session, Sftp};
 
 use super::SFTP_CHUNK_SIZE;
@@ -223,10 +224,26 @@ fn read_version(sftp: &Sftp, path: &Path) -> Result<Option<String>> {
         Err(error) => return Err(error).with_context(|| format!("opening {}", path.display())),
     };
 
-    let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes)
+    let version = stream_content_version(&mut file)
         .with_context(|| format!("reading {}", path.display()))?;
-    Ok(Some(content_version(&bytes)))
+    Ok(Some(version))
+}
+
+/// Computes [`content_version`] by streaming chunks directly into SHA-256
+/// instead of buffering the entire remote file in memory.
+fn stream_content_version(reader: &mut impl Read) -> std::io::Result<String> {
+    let mut hasher = Sha256::new();
+    let mut buffer = vec![0_u8; SFTP_CHUNK_SIZE];
+
+    loop {
+        let count = reader.read(&mut buffer)?;
+        if count == 0 {
+            break;
+        }
+        hasher.update(&buffer[..count]);
+    }
+
+    Ok(hex::encode(hasher.finalize()))
 }
 
 /// Exclusively creates a fresh temporary sibling of `filename` in `parent`.
@@ -343,4 +360,23 @@ fn split_destination(destination: &Path) -> Result<(&Path, &str)> {
         .and_then(|name| name.to_str())
         .context("SFTP destination filename is not UTF-8")?;
     Ok((parent, filename))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    #[test]
+    fn stream_content_version_matches_content_version_across_chunk_boundaries() {
+        let large: Vec<u8> = (0..(SFTP_CHUNK_SIZE * 2 + 137))
+            .map(|index| (index % 251) as u8)
+            .collect();
+
+        for payload in [b"".as_slice(), b"hello world".as_slice(), large.as_slice()] {
+            let mut cursor = Cursor::new(payload);
+            let streamed = stream_content_version(&mut cursor).expect("stream hash");
+            assert_eq!(streamed, content_version(payload));
+        }
+    }
 }

@@ -9,6 +9,7 @@ use std::path::{Component, Path, PathBuf};
 
 use anyhow::{Context as _, Result, bail, ensure};
 use aos_activation::activation::{Action, Invocation};
+use aos_activation::provider::validate_purpose_action;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -49,18 +50,7 @@ struct Mapping {
 /// ownership, or failed native inspection or mutation.
 pub fn handle(action: &str, bytes: &[u8]) -> Result<Vec<u8>> {
     let invocation: Invocation = serde_json::from_slice(bytes)?;
-    ensure!(
-        matches!(action, "apply" | "remove" | "observe"),
-        "unsupported cryptsetup action"
-    );
-    ensure!(
-        action == "observe"
-            || matches!(
-                (action, invocation.action),
-                ("apply", Action::Apply) | ("remove", Action::Remove)
-            ),
-        "action differs from native invocation"
-    );
+    validate_purpose_action(action, invocation.action)?;
     let input: Input = serde_json::from_value(invocation.input.clone())?;
     validate(&input)?;
     let root = Path::new(ROOT);

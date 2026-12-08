@@ -1,9 +1,8 @@
 ##! elfutils — ELF utilities and libelf
 {
   lib,
-  mkDerivation,
+  mkAutotoolsPackage,
   fetchurl,
-  gnumake,
   pkg-config,
   zlib,
   m4,
@@ -13,7 +12,7 @@
 }: let
   version = "0.196";
 in
-  mkDerivation {
+  mkAutotoolsPackage {
     platformSupport = lib.packagePlatform.presets.linuxPublic;
     pname = "elfutils";
     smokeTest = lib.qualification.cCompileProbe {
@@ -47,7 +46,6 @@ in
     };
 
     buildDeps = [
-      gnumake
       pkg-config
       m4
     ];
@@ -66,40 +64,15 @@ in
     hardeningDisable = ["strictflexarrays3"];
     hardeningEnable = ["strictflexarrays1"];
 
-    phases = [
-      {
-        name = "unpack";
-        script = ''
-          tar xf $src
-          cd elfutils-${version}
-        '';
-      }
-      {
-        name = "configure";
-        script = ''
-          ./configure \
-            --prefix=$out \
-            --program-prefix=eu- \
-            --disable-debuginfod \
-            --disable-libdebuginfod \
-            --disable-demangler \
-            --with-lzma \
-            --with-bzlib \
-            --with-zstd
-        '';
-      }
-      {
-        name = "build";
-        script = ''
-          make -j$NIX_BUILD_CORES
-        '';
-      }
-      {
-        name = "install";
-        script = ''
-          make install
-        '';
-      }
+    dontDisableStatic = true;
+    configureFlags = [
+      "--program-prefix=eu-"
+      "--disable-debuginfod"
+      "--disable-libdebuginfod"
+      "--disable-demangler"
+      "--with-lzma"
+      "--with-bzlib"
+      "--with-zstd"
     ];
 
     checks = {

@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+aos-boot-media.workspace = true
 aos-core.workspace = true
 aos-fs.workspace = true
 anyhow.workspace = true

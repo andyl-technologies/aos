@@ -33,7 +33,7 @@ use super::{
 
 /// Active HTTP protocol mode negotiated for an [`HttpBackend`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum HttpMode {
+pub(super) enum HttpMode {
     /// Standard Nix binary cache (or unauthenticated HTTP origin).
     Generic,
     /// Standalone AOS build/cache server supporting `/query-missing` and `/upload-pack`.
@@ -375,17 +375,16 @@ impl CacheBackend for HttpBackend {
                 None => self.create_object_upload(relative_path, size).await?,
             };
             if let Some(url) = admitted_url {
-                return hub::put_admitted_static_file(
-                    &self.transport,
+                let upload = hub::AdmittedStaticFile {
                     relative_path,
-                    &url,
+                    admitted_url: &url,
                     source,
                     content_type,
                     cache_control,
                     content_disposition,
                     sha256,
-                )
-                .await;
+                };
+                return hub::put_admitted_static_file(&self.transport, &upload).await;
             }
             if !multipart_v1 {
                 anyhow::bail!(

@@ -141,6 +141,7 @@ impl VerifiedDatabaseCaptureRecords {
 /// Rejects untrusted roots/keys, framing/record limits, unknown/duplicate fields,
 /// schema/order/count differences, private-cell mismatches, callback failure,
 /// truncation or trailing data. All returned errors omit input/parser details.
+#[allow(clippy::too_many_arguments)]
 pub fn verify_database_capture<M: Read, P: Read>(
     root_bytes: &[u8],
     trust: &ArchiveSignerTrust,
@@ -176,6 +177,7 @@ pub fn verify_database_capture<M: Read, P: Read>(
 ///
 /// Returns the same bounded, value-free failures as [`verify_database_capture`],
 /// including a rejected schema callback or unsupported generation/digest set.
+#[allow(clippy::too_many_arguments)]
 pub fn verify_database_capture_with_schema<M: Read, P: Read>(
     root_bytes: &[u8],
     trust: &ArchiveSignerTrust,

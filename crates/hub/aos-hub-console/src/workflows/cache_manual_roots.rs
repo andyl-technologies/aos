@@ -9,7 +9,7 @@ use leptos::prelude::*;
 
 use crate::components::{HashValue, HelpTooltip, InlineError, ReviewedPlanCard, StatusBadge};
 use crate::formatting::{format_utc_timestamp, parse_datetime_local_to_unix_secs};
-use crate::mutation::{idempotency_key, watch_draft, PendingPlan};
+use crate::mutation::{PendingPlan, idempotency_key, watch_draft};
 use crate::transport::ApiClient;
 
 /// Renders manual retention roots and their reviewed creation editor.
@@ -287,7 +287,7 @@ fn RootAction(
                     .map(|_| ()),
             };
             match result {
-                Ok(()) => reload(),
+                Ok(()) => crate::app::refresh(),
                 Err(failure) => error.set(Some(failure.to_string())),
             }
             busy.set(false);
@@ -396,7 +396,7 @@ fn ManualRootCreate(client: ApiClient, cache_id: String) -> impl IntoView {
                 )
                 .await
             {
-                Ok(_) => reload(),
+                Ok(_) => crate::app::refresh(),
                 Err(failure) => error.set(Some(failure.to_string())),
             }
             busy.set(false);
@@ -449,10 +449,6 @@ fn optional_timestamp(value: &str) -> Result<Option<i64>, String> {
 
 fn required_timestamp(value: &str) -> Result<i64, String> {
     optional_timestamp(value)?.ok_or_else(|| "Lease expiry is required".to_string())
-}
-
-fn reload() {
-    crate::app::refresh();
 }
 
 #[cfg(test)]

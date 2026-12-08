@@ -21,7 +21,6 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context as _, Result, bail};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest as _, Sha256};
 
 pub use aos_registry_format::staging::{
     STAGE_SCHEMA, StageContainerGraph, StageObject, StagePointer, StageRecord, StageRevision,
@@ -352,31 +351,19 @@ impl LocalStageStore {
         crate::registry::publication_surface::write_new_durable(path, bytes)
     }
 
-    fn lock(&self) -> Result<StageLock> {
+    fn lock(&self) -> Result<aos_fs::FileLock> {
         self.ensure_storage()?;
         let path = self.root.join("lock");
-        let mut file = OpenOptions::new()
+        let file = OpenOptions::new()
             .write(true)
             .create(true)
             .truncate(false)
             .open(path)?;
-        rustix::fs::flock(&file, rustix::fs::FlockOperation::NonBlockingLockExclusive)
+        let mut lock = aos_fs::FileLock::try_lock_exclusive(file)
             .context("another local stage operation is running")?;
-        file.set_len(0)?;
-        writeln!(file, "pid={}", std::process::id())?;
-        Ok(StageLock { file })
-    }
-}
-
-struct StageLock {
-    file: File,
-}
-
-impl Drop for StageLock {
-    fn drop(&mut self) {
-        // A concurrently forked child can retain this open-file description
-        // until exec. Release ownership when the stage operation completes.
-        let _ = rustix::fs::flock(&self.file, rustix::fs::FlockOperation::Unlock);
+        lock.file_mut().set_len(0)?;
+        writeln!(lock.file_mut(), "pid={}", std::process::id())?;
+        Ok(lock)
     }
 }
 

@@ -1,10 +1,8 @@
 ##! fmt — Modern C++ formatting library
 {
   lib,
-  mkDerivation,
+  mkCmakePackage,
   mkGithubUpstream,
-  cmake,
-  gnumake,
 }: let
   upstream = mkGithubUpstream {
     unitId = "fmt-12";
@@ -41,7 +39,7 @@
   };
   inherit (upstream) version;
 in
-  mkDerivation {
+  mkCmakePackage {
     platformSupport = lib.packagePlatform.presets.linuxAndDarwinPublic;
     pname = "fmt";
     smokeTest = lib.qualification.cCompileProbe {
@@ -72,43 +70,13 @@ in
     src = upstream.components.main.sources.source;
     update = upstream.update;
 
-    buildDeps = [cmake gnumake];
     runtimeDeps = [];
     propagatedDeps = [];
 
-    phases = [
-      {
-        name = "unpack";
-        script = ''
-          tar xf $src
-          cd fmt-${version}
-        '';
-      }
-      {
-        name = "configure";
-        script = ''
-          cmake -S . -B build \
-            $cmakeFlags \
-            -DCMAKE_INSTALL_PREFIX=$out \
-            -DCMAKE_INSTALL_LIBDIR=lib \
-            -DCMAKE_BUILD_TYPE=Release \
-            -DBUILD_SHARED_LIBS=ON \
-            -DFMT_DOC=OFF \
-            -DFMT_TEST=OFF
-        '';
-      }
-      {
-        name = "build";
-        script = ''
-          cmake --build build --parallel $NIX_BUILD_CORES
-        '';
-      }
-      {
-        name = "install";
-        script = ''
-          cmake --install build
-        '';
-      }
+    cmakeFlags = [
+      "-DBUILD_SHARED_LIBS=ON"
+      "-DFMT_DOC=OFF"
+      "-DFMT_TEST=OFF"
     ];
 
     meta = {

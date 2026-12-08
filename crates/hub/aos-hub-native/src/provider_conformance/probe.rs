@@ -144,6 +144,7 @@ impl Probe {
         ))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn part_intent(
         &self,
         phase: Phase,
@@ -168,6 +169,7 @@ impl Probe {
         intent
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn upload(
         &mut self,
         phase: Phase,
@@ -394,6 +396,7 @@ impl Probe {
         Ok(response.body)
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn copy_part(
         &mut self,
         key: &str,

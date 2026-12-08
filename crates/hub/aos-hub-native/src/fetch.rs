@@ -127,13 +127,12 @@ pub async fn read_body_capped(
         .transpose()
         .map_err(|error| fetch_err(format!("{what}: {error:#}")))?
         .or_else(|| response.content_length());
-    if let Some(declared) = declared {
-        if declared > cap {
+    if let Some(declared) = declared
+        && declared > cap {
             return Err(fetch_err(format!(
                 "{what}: response is {declared} bytes (cap {cap})"
             )));
         }
-    }
     let mut body: Vec<u8> = Vec::new();
     loop {
         let chunk = response

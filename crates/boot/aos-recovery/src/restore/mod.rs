@@ -30,7 +30,7 @@ use std::process::Command;
 
 use aos_boot_identity::BootSlot;
 use aos_boot_media::device::InstalledLayout;
-use aos_boot_media::{MediaError, Tools, digest};
+use aos_boot_media::{MediaError, Tools, digest, mountinfo, stderr_reason};
 
 use crate::device::{discover_host_layout, discover_recovery_media};
 use crate::maintenance::RestoreAuthorization;
@@ -203,22 +203,15 @@ fn mount_is_read_only_filesystem(
     expected_device: &Path,
     expected_filesystem: &str,
 ) -> Result<bool, RestoreError> {
-    let mountinfo = fs::read_to_string("/proc/self/mountinfo")?;
-    for line in mountinfo.lines() {
-        let fields = line.split_ascii_whitespace().collect::<Vec<_>>();
-        if fields.get(4) != Some(&mount) {
-            continue;
-        }
-        let read_only = fields
-            .get(5)
-            .is_some_and(|options| options.split(',').any(|option| option == "ro"));
-        let separator = fields.iter().position(|field| *field == "-");
-        let filesystem_matches = separator
-            .and_then(|index| fields.get(index + 1))
-            .is_some_and(|filesystem| *filesystem == expected_filesystem);
-        let source = separator.and_then(|index| fields.get(index + 2));
-        let source_matches = source
-            .and_then(|source| fs::canonicalize(source).ok())
+    let mounts = mountinfo::read_current()?;
+    if let Some(entry) = mountinfo::find_by_mount_point(&mounts, mount)
+        .into_iter()
+        .next()
+    {
+        let read_only = entry.has_option("ro");
+        let filesystem_matches = entry.fs_type == expected_filesystem;
+        let source_matches = fs::canonicalize(&entry.source)
+            .ok()
             .zip(fs::canonicalize(expected_device).ok())
             .is_some_and(|(source, expected)| source == expected);
         if !read_only || !filesystem_matches || !source_matches {
@@ -277,14 +270,5 @@ fn slot_suffix(slot: BootSlot) -> &'static str {
     match slot {
         BootSlot::A => "a",
         BootSlot::B => "b",
-    }
-}
-
-fn stderr_reason(output: &std::process::Output) -> String {
-    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-    if stderr.is_empty() {
-        format!("exit status {}", output.status)
-    } else {
-        stderr
     }
 }

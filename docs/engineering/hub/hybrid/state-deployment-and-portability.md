@@ -28,16 +28,15 @@ stable external credentials shared by every Native replica. Hybrid startup
 must reject an absent key rather than generate one under an ephemeral root:
 sealed SQL secrets and authenticated sessions must survive a revision change.
 
-The existing [`Backend`](../../../../crates/hub/aos-hub-db/src/backend/mod.rs)
-and [`Database::connect`](../../../../crates/hub/aos-hub-db/src/db/mod.rs) already
-support PostgreSQL behind a feature. The Native `serve`, `index`, `init`, and
-administrative commands currently open `hub.db` directly, however, and the
-Native server provisions a local filesystem default binding at startup. Hybrid
-must select the database through an explicit deployment configuration, build
-with PostgreSQL support, and provision an object-store binding without silently
-creating local storage authority. Database pools need a bounded connection
-budget across all replicas and background workers. Schema migration runs once
-under a database lock before a new application revision serves traffic.
+[`Backend`](../../../../crates/hub/aos-hub-db/src/backend/mod.rs) and
+[`Database::connect`](../../../../crates/hub/aos-hub-db/src/db/mod.rs) support
+both SQLite and PostgreSQL. Native-only `serve`, `index`, and `init` default to
+local SQLite (`hub.db`) and a local filesystem binding under `HUB_ROOT`. Hybrid
+mode (`--topology hybrid` / `HUB_TOPOLOGY=hybrid`) selects PostgreSQL through
+`HUB_DATABASE_URL_FILE`, requires paired Worker capabilities and explicit
+storage bindings rather than creating local storage authority, bounds SQL
+connection pools across replicas and background workers, and runs schema
+migration once under a database lock before serving traffic.
 
 Background indexing, inventory, GC, and delivery tasks need database-backed
 claims, idempotent receipts, and expiration so multiple Native replicas do not

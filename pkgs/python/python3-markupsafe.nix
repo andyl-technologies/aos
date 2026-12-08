@@ -1,7 +1,7 @@
 ##! python3-markupsafe — Safe markup strings for Python
 {
   lib,
-  mkDerivation,
+  mkPythonPackage,
   fetchurl,
   python3,
   setuptools,
@@ -9,9 +9,8 @@
   stdenv,
 }: let
   version = "3.0.3";
-  sitePackages = "lib/python3.14/site-packages";
 in
-  mkDerivation {
+  mkPythonPackage {
     platformSupport = lib.packagePlatform.presets.linuxAndDarwinToolchain;
     pname = "python3-markupsafe";
     smokeTest = lib.qualification.singleCommandProbe {
@@ -49,14 +48,24 @@ in
       hash = "sha256-8dnQbDRRXdOtIQ7HadphMFe1NtEdbAORg7h3V6iDolQ=";
     };
 
-    buildDeps =
+    buildMode = "custom";
+    buildPython =
       if stdenv.isCross && stdenv.hostPlatform.isDarwin
-      then [buildPackages.python3 buildPackages.setuptools]
-      else [python3 setuptools];
-    runtimeDeps = [python3];
-    propagatedDeps = [python3];
+      then buildPackages.python3
+      else python3;
+    extraBuildDeps = [
+      (
+        if stdenv.isCross && stdenv.hostPlatform.isDarwin
+        then buildPackages.setuptools
+        else setuptools
+      )
+    ];
 
-    phases = [
+    phases = {
+      pythonMajorMinor,
+      sitePackages,
+      ...
+    }: [
       {
         name = "unpack";
         script = ''
@@ -83,11 +92,11 @@ in
             PYTHONPATH=${buildPackages.setuptools}/${sitePackages} \
               ${buildPackages.python3}/bin/python3 setup.py egg_info
             "$CC" -O2 -fPIC -bundle -Wl,-undefined,dynamic_lookup \
-              -I${python3}/include/python3.14 \
+              -I${python3}/include/python${pythonMajorMinor} \
               -o _speedups.so src/markupsafe/_speedups.c
           ''
           else ''
-            export PYTHONPATH=${setuptools}/lib/python3.14/site-packages
+            export PYTHONPATH=${setuptools}/${sitePackages}
             ${python3}/bin/python3 setup.py build
           '';
       }
@@ -100,11 +109,11 @@ in
             cp -R src/markupsafe "$out/${sitePackages}/"
             install -m 755 _speedups.so "$out/${sitePackages}/markupsafe/_speedups.so"
             cp -R src/MarkupSafe.egg-info \
-              "$out/${sitePackages}/MarkupSafe-${version}-py3.14.egg-info"
+              "$out/${sitePackages}/MarkupSafe-${version}-py${pythonMajorMinor}.egg-info"
             cp LICENSE.txt "$out/share/licenses/python3-markupsafe/"
           ''
           else ''
-            export PYTHONPATH=${setuptools}/lib/python3.14/site-packages
+            export PYTHONPATH=${setuptools}/${sitePackages}
             ${python3}/bin/python3 setup.py install --prefix="$out"
             PYTHONPATH="$out/${sitePackages}" ${python3}/bin/python3 -c \
               'from markupsafe import escape; assert str(escape("<")) == "&lt;"'

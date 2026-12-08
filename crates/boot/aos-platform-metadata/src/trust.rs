@@ -318,10 +318,11 @@ fn operator_ids(trusted_dirs: &[PathBuf]) -> Vec<String> {
             let Some(name) = name.to_str() else {
                 continue;
             };
-            if let Some(op) = name.strip_suffix(".pub") {
-                if !op.is_empty() && !ids.iter().any(|existing| existing == op) {
-                    ids.push(op.to_string());
-                }
+            if let Some(op) = name.strip_suffix(".pub")
+                && !op.is_empty()
+                && !ids.iter().any(|existing| existing == op)
+            {
+                ids.push(op.to_string());
             }
         }
     }

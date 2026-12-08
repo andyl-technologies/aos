@@ -18,8 +18,8 @@ impl RpcService {
         upload_id: &str,
         parts: &[aos_hub_model::storage::PartTag],
     ) -> SurfaceWriteOutcome {
-        if let Ok(Some(ticket)) = self.db.cache_write_ticket(upload_id).await {
-            if ticket.state == "completed" {
+        if let Ok(Some(ticket)) = self.db.cache_write_ticket(upload_id).await
+            && ticket.state == "completed" {
                 let cache = match self.db.binary_cache_by_stable_id(slug).await {
                     Ok(Some(cache)) => Some(cache),
                     Ok(None) => match self.db.binary_cache_by_slug(slug).await {
@@ -52,7 +52,6 @@ impl RpcService {
                     )
                 };
             }
-        }
         match self
             .resolve_cache_upload_ticket(auth, slug, path, upload_id, true)
             .await

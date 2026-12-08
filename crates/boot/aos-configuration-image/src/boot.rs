@@ -14,6 +14,26 @@ use anyhow::{Context as _, Result, ensure};
 use crate::lower::{Tools, validate_beneath};
 use crate::model::Lower;
 
+/// Parameters for mounting a verified generation's configuration lower at boot.
+pub struct GenerationMountRequest<'a> {
+    /// Verified sysroot path beneath which retained images live.
+    pub root: &'a Path,
+    /// Native system profile directory containing committed generation journals.
+    pub profile: &'a Path,
+    /// Selected generation number (`0` selects the uninitialized bootstrap base).
+    pub generation: u32,
+    /// Image-owned file binding the canonical configuration lower effect ID.
+    pub binding: &'a Path,
+    /// Destination directory where the EROFS lower is mounted.
+    pub destination: &'a Path,
+    /// Pinned package runtime executable used to read committed deployment results.
+    pub runtime: &'a Path,
+    /// Pinned `mount` executable used to mount the verified EROFS lower.
+    pub mount: &'a Path,
+    /// Pinned EROFS tools used to verify the retained image and receipt.
+    pub tools: &'a Tools,
+}
+
 /// Mounts a native profile generation's verified lower into the boot namespace.
 ///
 /// The binding is image-owned and contains the derived top-level effect ID.
@@ -23,17 +43,18 @@ use crate::model::Lower;
 /// # Errors
 /// Returns an error for a malformed binding, uncommitted generation, mismatched
 /// lower checksums, invalid image, or a failed mount operation.
-#[allow(clippy::too_many_arguments)]
-pub fn mount_generation(
-    root: &Path,
-    profile: &Path,
-    generation: u32,
-    binding: &Path,
-    destination: &Path,
-    runtime: &Path,
-    mount: &Path,
-    tools: &Tools,
-) -> Result<()> {
+pub fn mount_generation(request: &GenerationMountRequest<'_>) -> Result<()> {
+    let GenerationMountRequest {
+        root,
+        profile,
+        generation,
+        binding,
+        destination,
+        runtime,
+        mount,
+        tools,
+    } = *request;
+
     if generation == 0 {
         // Zero identifies the verified-image bootstrap before any publication.
         // An interrupted first activation may have journals, but it cannot have
@@ -56,10 +77,7 @@ pub fn mount_generation(
         .with_context(|| format!("reading configuration binding {}", binding.display()))?;
     let effect = effect.trim_end_matches('\n');
     ensure!(
-        effect.len() == 64
-            && effect
-                .bytes()
-                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)),
+        aos_boot_media::digest::is_canonical(effect),
         "configuration binding is not a canonical effect identity"
     );
 
@@ -134,19 +152,25 @@ mod tests {
     use std::os::unix::fs::symlink;
 
     fn nonzero_generation(root: &Path) -> anyhow::Error {
-        mount_generation(
+        let profile = root.join("var/lib/profiles/system");
+        let binding = root.join("usr/lib/aos/configuration-lower-effect");
+        let destination = root.join("run/etc/config-8/etc");
+        let runtime = root.join("absent-runtime");
+        let mount = root.join("absent-mount");
+        let tools = Tools {
+            mkfs: root.join("absent-mkfs"),
+            fsck: root.join("absent-fsck"),
+        };
+        mount_generation(&GenerationMountRequest {
             root,
-            &root.join("var/lib/profiles/system"),
-            8,
-            &root.join("usr/lib/aos/configuration-lower-effect"),
-            &root.join("run/etc/config-8/etc"),
-            &root.join("absent-runtime"),
-            &root.join("absent-mount"),
-            &Tools {
-                mkfs: root.join("absent-mkfs"),
-                fsck: root.join("absent-fsck"),
-            },
-        )
+            profile: &profile,
+            generation: 8,
+            binding: &binding,
+            destination: &destination,
+            runtime: &runtime,
+            mount: &mount,
+            tools: &tools,
+        })
         .unwrap_err()
     }
 
@@ -201,6 +225,65 @@ mod tests {
         let substituted = nonzero_generation(root.path()).to_string();
         assert!(substituted.contains("not a bounded immutable file"));
         assert_eq!(fs::read_to_string(target).unwrap(), "a".repeat(64));
+        assert!(!root.path().join("run").exists());
+    }
+
+    #[test]
+    fn bootstrap_generation_zero_creates_destination_when_uninitialized_and_rejects_published_profile() {
+        let root = tempfile::tempdir().unwrap();
+        let profile = root.path().join("var/lib/profiles/system");
+        let binding = root.path().join("usr/lib/aos/configuration-lower-effect");
+        let destination = root.path().join("run/etc/config-0/etc");
+        let runtime = root.path().join("absent-runtime");
+        let mount = root.path().join("absent-mount");
+        let tools = Tools {
+            mkfs: root.path().join("absent-mkfs"),
+            fsck: root.path().join("absent-fsck"),
+        };
+
+        // Uninitialized profile (no `current` link) succeeds and creates destination.
+        mount_generation(&GenerationMountRequest {
+            root: root.path(),
+            profile: &profile,
+            generation: 0,
+            binding: &binding,
+            destination: &destination,
+            runtime: &runtime,
+            mount: &mount,
+            tools: &tools,
+        })
+        .expect("bootstrap generation 0 must succeed before any published generation");
+        assert!(destination.is_dir());
+
+        // Once `profile/current` exists, generation 0 must fail closed.
+        fs::create_dir_all(&profile).unwrap();
+        symlink("gen-1", profile.join("current")).unwrap();
+        let err = mount_generation(&GenerationMountRequest {
+            root: root.path(),
+            profile: &profile,
+            generation: 0,
+            binding: &binding,
+            destination: &destination,
+            runtime: &runtime,
+            mount: &mount,
+            tools: &tools,
+        })
+        .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("bootstrap generation cannot replace a published native profile")
+        );
+    }
+
+    #[test]
+    fn oversized_binding_file_is_rejected_before_runtime_lookup() {
+        let root = tempfile::tempdir().unwrap();
+        let binding = root.path().join("usr/lib/aos/configuration-lower-effect");
+        fs::create_dir_all(binding.parent().unwrap()).unwrap();
+        fs::write(&binding, "a".repeat(129)).unwrap();
+
+        let err = nonzero_generation(root.path()).to_string();
+        assert!(err.contains("not a bounded immutable file"));
         assert!(!root.path().join("run").exists());
     }
 }

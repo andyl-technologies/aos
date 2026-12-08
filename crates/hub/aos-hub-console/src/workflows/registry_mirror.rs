@@ -5,14 +5,13 @@
 //! enter the browser as plaintext. Manual synchronization is a separate,
 //! reviewed operation over the currently displayed mirror revision.
 
-use crate::mutation::spawn_workflow_task as spawn_local;
 use leptos::ev::SubmitEvent;
 use leptos::prelude::*;
 
 use crate::components::{
-    format_timestamp, HashValue, HelpTooltip, InlineError, ReviewedPlanCard, StatusBadge,
+    HashValue, HelpTooltip, InlineError, PlanReview, StatusBadge, format_timestamp,
 };
-use crate::mutation::{idempotency_key, watch_draft, PendingPlan};
+use crate::mutation::{PendingPlan, PlanState, idempotency_key, watch_draft};
 use crate::transport::{ApiClient, TransportError};
 
 /// Renders one registry's upstream mirror state and reviewed controls.
@@ -144,14 +143,11 @@ fn MirrorEditor(
         };
         remove_pending.set(None);
         sync_pending.set(None);
-        begin_plan(
+        PlanState::from_signals(set_pending, error, busy).begin(
             plan_client.clone(),
             aos_hub_api::REGISTRY_MIRROR_SERVICE_PLAN_SET_REGISTRY_MIRROR_PATH,
             request,
             key,
-            set_pending,
-            error,
-            busy,
             Some(draft_epoch),
         );
     };
@@ -171,14 +167,11 @@ fn MirrorEditor(
         };
         set_pending.set(None);
         sync_pending.set(None);
-        begin_plan(
+        PlanState::from_signals(remove_pending, error, busy).begin(
             remove_client.clone(),
             aos_hub_api::REGISTRY_MIRROR_SERVICE_PLAN_DELETE_REGISTRY_MIRROR_PATH,
             request,
             key,
-            remove_pending,
-            error,
-            busy,
             None,
         );
     };
@@ -198,32 +191,30 @@ fn MirrorEditor(
         };
         set_pending.set(None);
         remove_pending.set(None);
-        begin_plan(
+        PlanState::from_signals(sync_pending, error, busy).begin(
             sync_client.clone(),
             aos_hub_api::REGISTRY_MIRROR_SERVICE_PLAN_SYNC_REGISTRY_MIRROR_PATH,
             request,
             key,
-            sync_pending,
-            error,
-            busy,
             None,
         );
     };
 
-    let apply_set = apply_topology::<aos_hub_api::RegistryMirrorResponse>(
+    let apply_set = PlanState::from_signals(set_pending, error, busy)
+        .apply_topology::<aos_hub_api::RegistryMirrorResponse>(
         client.clone(),
         aos_hub_api::REGISTRY_MIRROR_SERVICE_SET_REGISTRY_MIRROR_PATH,
-        set_pending,
-        error,
-        busy,
     );
-    let apply_remove = apply_delete(client.clone(), remove_pending, error, busy);
-    let apply_sync = apply_topology::<aos_hub_api::OperationResponse>(
+    let apply_remove = PlanState::from_signals(remove_pending, error, busy)
+        .apply_with::<_, aos_hub_api::DeleteTopologyResourceResponse>(
+        client.clone(),
+        aos_hub_api::REGISTRY_MIRROR_SERVICE_DELETE_REGISTRY_MIRROR_PATH,
+        PendingPlan::delete_apply,
+    );
+    let apply_sync = PlanState::from_signals(sync_pending, error, busy)
+        .apply_topology::<aos_hub_api::OperationResponse>(
         client,
         aos_hub_api::REGISTRY_MIRROR_SERVICE_SYNC_REGISTRY_MIRROR_PATH,
-        sync_pending,
-        error,
-        busy,
     );
 
     view! {
@@ -347,120 +338,6 @@ fn MirrorStatus(mirror: aos_hub_api::RegistryMirror) -> impl IntoView {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn begin_plan<RequestMessage>(
-    client: ApiClient,
-    path: &'static str,
-    request: RequestMessage,
-    key: String,
-    pending: RwSignal<Option<PendingPlan>>,
-    error: RwSignal<Option<String>>,
-    busy: RwSignal<bool>,
-    draft_epoch: Option<RwSignal<u64>>,
-) where
-    RequestMessage: serde::Serialize + 'static,
-{
-    let planned_epoch = draft_epoch.map(|epoch| epoch.get_untracked());
-    error.set(None);
-    pending.set(None);
-    busy.set(true);
-
-    spawn_local(async move {
-        let result = client
-            .call(path, &request)
-            .await
-            .map_err(|failure| failure.to_string())
-            .and_then(|response| PendingPlan::from_response(response, key));
-        let is_current = draft_epoch
-            .zip(planned_epoch)
-            .is_none_or(|(epoch, planned)| epoch.get_untracked() == planned);
-        if is_current {
-            match result {
-                Ok(reviewed) => pending.set(Some(reviewed)),
-                Err(detail) => error.set(Some(detail)),
-            }
-        }
-        busy.set(false);
-    });
-}
-
-fn apply_topology<ResponseMessage>(
-    client: ApiClient,
-    path: &'static str,
-    pending: RwSignal<Option<PendingPlan>>,
-    error: RwSignal<Option<String>>,
-    busy: RwSignal<bool>,
-) -> Callback<()>
-where
-    ResponseMessage: serde::de::DeserializeOwned + 'static,
-{
-    Callback::new(move |()| {
-        let Some(reviewed) = pending.get_untracked() else {
-            return;
-        };
-        let client = client.clone();
-        busy.set(true);
-
-        spawn_local(async move {
-            match client
-                .call::<_, ResponseMessage>(path, &reviewed.topology_apply())
-                .await
-            {
-                Ok(_) => reload(),
-                Err(failure) => error.set(Some(failure.to_string())),
-            }
-            busy.set(false);
-        });
-    })
-}
-
-fn apply_delete(
-    client: ApiClient,
-    pending: RwSignal<Option<PendingPlan>>,
-    error: RwSignal<Option<String>>,
-    busy: RwSignal<bool>,
-) -> Callback<()> {
-    Callback::new(move |()| {
-        let Some(reviewed) = pending.get_untracked() else {
-            return;
-        };
-        let client = client.clone();
-        busy.set(true);
-
-        spawn_local(async move {
-            match client
-                .call::<_, aos_hub_api::DeleteTopologyResourceResponse>(
-                    aos_hub_api::REGISTRY_MIRROR_SERVICE_DELETE_REGISTRY_MIRROR_PATH,
-                    &reviewed.delete_apply(),
-                )
-                .await
-            {
-                Ok(_) => reload(),
-                Err(failure) => error.set(Some(failure.to_string())),
-            }
-            busy.set(false);
-        });
-    })
-}
-
-#[component]
-fn PlanReview(
-    pending: RwSignal<Option<PendingPlan>>,
-    busy: RwSignal<bool>,
-    on_apply: Callback<()>,
-) -> impl IntoView {
-    view! {
-        {move || pending.get().map(|reviewed| view! {
-            <ReviewedPlanCard
-                plan=reviewed.plan
-                applying=busy.get()
-                on_apply=on_apply
-                on_cancel=Callback::new(move |()| pending.set(None))
-            />
-        })}
-    }
-}
-
 fn validate_source_url(value: &str) -> Result<String, String> {
     let parsed = leptos::web_sys::Url::new(value.trim())
         .map_err(|_| "Mirror source URL is malformed".to_string())?;
@@ -508,10 +385,6 @@ fn default_string(value: String, fallback: &str) -> String {
     } else {
         value
     }
-}
-
-fn reload() {
-    crate::app::refresh();
 }
 
 #[cfg(test)]

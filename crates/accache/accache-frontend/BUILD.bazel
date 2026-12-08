@@ -19,8 +19,6 @@ rust_library(
     crate_root = "src/lib.rs",
     package = PACKAGE,
     deps = [
-        "@accache_crates//:log",
-        "@accache_crates//:serde",
         "@accache_crates//:shlex",
     ],
 )
@@ -30,7 +28,6 @@ rust_test(
     crate = ":accache_frontend",
     deps = [
         "@accache_crates//:itertools",
-        "@accache_crates//:temp-env",
         "@accache_crates//:tempfile",
     ],
 )

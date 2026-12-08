@@ -33,6 +33,7 @@ pub mod indexer;
 pub mod jobs;
 pub mod kv;
 pub mod lease;
+pub mod maintenance;
 pub mod migrate;
 pub mod oci;
 pub mod oci_gc_controller;

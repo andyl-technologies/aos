@@ -82,9 +82,7 @@ pub fn sha256_hashes_equal(left: &str, right: &str) -> Result<bool> {
     Ok(sha256_digest_hex(left)? == sha256_digest_hex(right)?)
 }
 
-// ---------------------------------------------------------------------------
 // Layer 4a: download hash verification
-// ---------------------------------------------------------------------------
 
 /// Verify the compressed NAR download hash (Layer 4a).
 ///
@@ -107,9 +105,7 @@ pub fn verify_download_hash(path: &Path, expected: &str) -> Result<()> {
     Ok(())
 }
 
-// ---------------------------------------------------------------------------
 // Layer 4b: NAR hash verification (streaming decompression)
-// ---------------------------------------------------------------------------
 
 /// Verify the decompressed NAR hash (Layer 4b).
 ///

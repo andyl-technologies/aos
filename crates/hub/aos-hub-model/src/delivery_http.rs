@@ -1363,10 +1363,9 @@ fn evaluate_request(
     } else if let (Some(since), Some(last_modified)) = (
         preconditions.if_unmodified_since,
         representation.and_then(VerifiedRepresentation::last_modified),
-    ) {
-        if last_modified > since {
-            return RequestDecision::PreconditionFailed;
-        }
+    ) && last_modified > since
+    {
+        return RequestDecision::PreconditionFailed;
     }
 
     if let Some(if_none_match) = &preconditions.if_none_match {
@@ -1376,10 +1375,9 @@ fn evaluate_request(
     } else if let (Some(since), Some(last_modified)) = (
         preconditions.if_modified_since,
         representation.and_then(VerifiedRepresentation::last_modified),
-    ) {
-        if last_modified <= since {
-            return RequestDecision::NotModified;
-        }
+    ) && last_modified <= since
+    {
+        return RequestDecision::NotModified;
     }
 
     let Some(representation) = representation else {
@@ -2069,10 +2067,10 @@ impl OutboundOriginRequest {
         if let Some(date) = preconditions.if_modified_since {
             headers.push(OriginRequestHeader::IfModifiedSince(date.to_http_date()));
         }
-        if range.is_some() {
-            if let Some(condition) = &preconditions.if_range {
-                headers.push(OriginRequestHeader::IfRange(condition.to_header_bytes()));
-            }
+        if range.is_some()
+            && let Some(condition) = &preconditions.if_range
+        {
+            headers.push(OriginRequestHeader::IfRange(condition.to_header_bytes()));
         }
         headers.push(OriginRequestHeader::PlacementAuthorization(
             context.authorization().clone(),

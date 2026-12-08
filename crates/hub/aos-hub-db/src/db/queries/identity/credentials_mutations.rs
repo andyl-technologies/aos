@@ -408,6 +408,7 @@ impl Database {
     ///
     /// Returns an error on database failure, a `state` collision, or when the
     /// pending-flow limit for the organization or hub has been reached.
+    #[allow(clippy::too_many_arguments)]
     pub async fn create_oidc_flow(
         &self,
         state: &str,

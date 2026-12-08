@@ -205,14 +205,13 @@ fn validate_with(
             .filter(|runtime| !envelopes.contains_key(&runtime.package.name)),
     ) {
         solver::check_os_requirement(envelope, descriptor.os_release.as_ref())?;
-        if envelope.module.is_none() {
-            if let Some(os_version) = &envelope.os_version {
+        if envelope.module.is_none()
+            && let Some(os_version) = &envelope.os_version {
                 os_requirements.push(aos_module_docs::runtime::OsRequirement {
                     owner: envelope.package.name.clone(),
                     os_version: os_version.clone(),
                 });
             }
-        }
         package_releases.push(aos_module_docs::runtime::PackageIdentity {
             name: envelope.package.name.clone(),
             version: envelope.package.version.clone(),

@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 /// Identifies the separately authorized producer whose exact object is inspected.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+#[allow(clippy::large_enum_variant)]
 pub enum OciProjectionSource {
     /// Historical managed-R2 path requiring an actual provider version.
     #[default]

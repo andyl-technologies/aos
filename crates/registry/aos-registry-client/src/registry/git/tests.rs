@@ -350,30 +350,6 @@ fn chrono_now_format() {
     assert_eq!(&now[16..17], ":");
 }
 
-#[test]
-fn days_to_ymd_epoch() {
-    // Unix epoch: 1970-01-01
-    assert_eq!(aos_core::time::format_iso8601_utc(0), "1970-01-01T00:00:00Z");
-}
-
-#[test]
-fn days_to_ymd_known_date() {
-    // Well-known date: 2000-01-01 = day 10957.
-    assert_eq!(
-        aos_core::time::format_iso8601_utc(10_957 * 86_400),
-        "2000-01-01T00:00:00Z"
-    );
-}
-
-#[test]
-fn days_to_ymd_leap_year() {
-    // 2024-02-29 is a leap day (day 19782 from epoch).
-    assert_eq!(
-        aos_core::time::format_iso8601_utc(19_782 * 86_400),
-        "2024-02-29T00:00:00Z"
-    );
-}
-
 #[tokio::test]
 async fn ensure_repo_creates_bare_repo() {
     let tmp = tempfile::TempDir::new().unwrap();

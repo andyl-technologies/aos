@@ -941,8 +941,7 @@ impl Database {
         if let Err(error) = self.backend.checked_batch(&statements).await {
             if self.publication_object_matches(input).await?
                 && self.publication_placement_matches(input).await?
-            {
-                if let Some(existing) = self
+                && let Some(existing) = self
                     .oci_publication(
                         &input.publication_id,
                         &input.writer_id,
@@ -953,7 +952,6 @@ impl Database {
                 {
                     return Ok(existing);
                 }
-            }
             return Err(error).context("freezing OCI publication object");
         }
         self.oci_publication(
@@ -1186,14 +1184,12 @@ impl Database {
         if let Some(existing) = self
             .oci_publication(publication_id, writer_id, token_id, now)
             .await?
-        {
-            if existing.state == "aborted" {
+            && existing.state == "aborted" {
                 if existing.abort_idempotency_key.as_deref() == Some(idempotency_key) {
                     return Ok(existing);
                 }
                 bail!("OCI publication was aborted by a different idempotency key");
             }
-        }
         let statements = vec![
             Statement::new(
                 "UPDATE org_usage SET
@@ -1283,13 +1279,11 @@ impl Database {
             if let Some(existing) = self
                 .oci_publication(publication_id, writer_id, token_id, now)
                 .await?
-            {
-                if existing.state == "aborted"
+                && existing.state == "aborted"
                     && existing.abort_idempotency_key.as_deref() == Some(idempotency_key)
                 {
                     return Ok(existing);
                 }
-            }
             return Err(error).context("aborting OCI publication");
         }
         self.oci_publication(publication_id, writer_id, token_id, now)
@@ -1483,11 +1477,10 @@ impl Database {
                 )
                 .await?
                 .is_some();
-            if history {
-                if let Some(replayed) = replayed {
+            if history
+                && let Some(replayed) = replayed {
                     return Ok(replayed);
                 }
-            }
             return Err(error).context("updating OCI manual tag");
         }
         self.backend
@@ -1740,6 +1733,7 @@ impl Database {
     /// Returns an error for ownership/version drift, expiry, tag CAS failure,
     /// a publication/catalog identity mismatch, an incomplete or changed graph,
     /// absent placement evidence, or database failure.
+    #[allow(clippy::too_many_arguments)]
     pub async fn commit_oci_publication(
         &self,
         publication_id: &str,

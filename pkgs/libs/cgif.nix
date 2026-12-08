@@ -1,10 +1,9 @@
 ##! cgif — GIF encoding library used by libvips and Sharp.
 {
   lib,
-  mkDerivation,
+  mkMesonPackage,
   fetchurl,
   buildPackages,
-  stdenv,
 }: let
   version = "0.5.3";
   probeSource = builtins.readFile ./_cgif-probe.c;
@@ -22,7 +21,7 @@
     exit_code = 0;
   };
 in
-  mkDerivation {
+  mkMesonPackage {
     platformSupport = lib.packagePlatform.presets.linuxAndDarwinPublic;
     pname = "cgif";
     smokeTest = lib.qualification.commandProbe {
@@ -67,57 +66,16 @@ in
       hash = "sha256-3MdzHpdO5323XfJsmayk2V8Ryi0mfYcNQrzh4NHh518=";
     };
 
-    buildDeps = [buildPackages.meson buildPackages.ninja buildPackages.python3];
     runtimeDeps = [];
-
-    phases =
-      [
-        {
-          name = "unpack";
-          script = ''
-            tar xf "$src"
-            cd cgif-${version}
-            # Meson runs this checksum helper during the native test suite.
-            sed -i '1c#!${buildPackages.python3}/bin/python3' tests/scripts/sha256sum.py
-          '';
-        }
-        {
-          name = "configure";
-          script = ''
-            meson setup build $mesonFlags --prefix="$out" --libdir=lib --buildtype=release
-          '';
-        }
-        {
-          name = "build";
-          script = ''
-            # Ninja invokes Meson's Python helpers without its CLI wrapper.
-            PYTHONPATH=${buildPackages.meson}/lib/python3/site-packages \
-              ninja -C build -j"$NIX_BUILD_CORES"
-          '';
-        }
-      ]
-      ++ (
-        if stdenv.isCross
-        then []
-        else [
-          {
-            name = "check";
-            script = ''
-              meson test -C build --print-errorlogs
-            '';
-          }
-        ]
-      )
-      ++ [
-        {
-          name = "install";
-          script = ''
-            meson install -C build
-            mkdir -p "$out/share/licenses/cgif"
-            cp LICENSE "$out/share/licenses/cgif/"
-          '';
-        }
-      ];
+    postUnpack = ''
+      # Meson runs this checksum helper during the native test suite.
+      sed -i '1c#!${buildPackages.python3}/bin/python3' tests/scripts/sha256sum.py
+    '';
+    doCheck = true;
+    postInstall = ''
+      mkdir -p "$out/share/licenses/cgif"
+      cp LICENSE "$out/share/licenses/cgif/"
+    '';
 
     checks = {
       testing,

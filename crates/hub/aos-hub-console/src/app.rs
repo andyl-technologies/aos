@@ -12,9 +12,9 @@ use wasm_bindgen::{JsCast, JsValue};
 
 use aos_hub_ui::settings_navigation_starts_open;
 
-use crate::route::{ConsoleRoute, ConsoleScope, PageSpec, AUTHENTICATED_PRIMARY_NAVIGATION};
 use crate::transport::ApiClient;
 use crate::workflows::ResourceWorkflow;
+use aos_hub_ui::{AUTHENTICATED_PRIMARY_NAVIGATION, ConsoleRoute, ConsoleScope, PageSpec};
 
 /// Mounts the closed management application for the current canonical path.
 #[component]
