@@ -4,7 +4,6 @@
 use std::collections::BTreeSet;
 
 use anyhow::{Result, bail};
-use sha2::{Digest, Sha256};
 
 use crate::canonical::normalize_marker_uuid;
 use crate::schema::{
@@ -211,14 +210,7 @@ fn validate_digest(value: &str, description: &str) -> Result<()> {
 }
 
 fn hex_digest(bytes: &[u8]) -> String {
-    use std::fmt::Write as _;
-
-    Sha256::digest(bytes)
-        .iter()
-        .fold(String::with_capacity(64), |mut encoded, byte| {
-            let _ = write!(encoded, "{byte:02x}");
-            encoded
-        })
+    aos_core::digest::sha256_hex(bytes)
 }
 
 fn validate_local_key(value: &str, kind: &str) -> Result<()> {

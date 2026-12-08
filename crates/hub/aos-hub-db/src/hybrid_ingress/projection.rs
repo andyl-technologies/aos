@@ -60,8 +60,5 @@ impl HybridObjectProjection {
 }
 
 pub(super) fn valid_sha256(value: &str) -> bool {
-    value.len() == 64
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    aos_core::digest::is_lower_hex_len(value, 64)
 }

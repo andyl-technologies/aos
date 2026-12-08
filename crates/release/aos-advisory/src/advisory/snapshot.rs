@@ -142,10 +142,7 @@ pub fn load_exceptions_from_path(path: &Path) -> Result<AdvisoryExceptionsFile> 
 
 
 pub(crate) fn is_lower_hex_sha1(value: &str) -> bool {
-    value.len() == 40
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    aos_core::digest::is_lower_hex_len(value, 40)
 }
 
 /// Refreshes metadata fields in `security/advisories/snapshot.json` and checks consistency.

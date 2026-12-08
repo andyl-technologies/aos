@@ -18,10 +18,7 @@ pub(super) fn narinfo_reference_hash(reference: &str) -> Result<String> {
     let hash = match reference.split_once('-') {
         Some((hash, name)) => {
             ensure!(
-                !name.is_empty()
-                    && name
-                        .bytes()
-                        .all(|byte| byte.is_ascii_alphanumeric() || b"+._?=-".contains(&byte)),
+                aos_core::store_path::is_valid_store_name(name),
                 "documentation narinfo has an invalid reference name"
             );
             hash
@@ -29,10 +26,7 @@ pub(super) fn narinfo_reference_hash(reference: &str) -> Result<String> {
         None => reference,
     };
     ensure!(
-        hash.len() == 32
-            && hash
-                .bytes()
-                .all(|byte| b"0123456789abcdfghijklmnpqrsvwxyz".contains(&byte)),
+        aos_core::nix_base32::is_store_hash(hash),
         "documentation narinfo has an invalid reference hash"
     );
     Ok(hash.to_owned())

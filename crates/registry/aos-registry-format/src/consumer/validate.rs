@@ -409,7 +409,8 @@ fn validate_sha256_digest(kind: &str, digest: &str) -> Result<()> {
         .strip_prefix("sha256:")
         .or_else(|| digest.strip_prefix("sha256-"))
         .with_context(|| format!("{kind} must start with sha256: or sha256-"))?;
-    if hex.len() != 64 || !hex.chars().all(|ch| ch.is_ascii_hexdigit()) {
+    let normalized = hex.to_ascii_lowercase();
+    if !aos_core::digest::is_lower_hex_len(&normalized, 64) {
         bail!("{kind} must contain a 64-character SHA-256 digest");
     }
     Ok(())
@@ -419,10 +420,8 @@ fn canonical_sha256_digest(digest: &str) -> Option<String> {
     let hex = digest
         .strip_prefix("sha256:")
         .or_else(|| digest.strip_prefix("sha256-"))?;
-    if hex.len() == 64 && hex.chars().all(|ch| ch.is_ascii_hexdigit()) {
-        return Some(format!("sha256:{}", hex.to_ascii_lowercase()));
-    }
-    None
+    let normalized = hex.to_ascii_lowercase();
+    aos_core::digest::is_lower_hex_len(&normalized, 64).then(|| format!("sha256:{normalized}"))
 }
 
 fn validate_relative_artifact_path(kind: &str, path: &str, suffix: &str) -> Result<()> {

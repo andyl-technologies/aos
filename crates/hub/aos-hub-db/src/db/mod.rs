@@ -1422,8 +1422,7 @@ fn unix_now() -> i64 {
 }
 
 fn store_hash_component(path: &str) -> String {
-    let base = path.rsplit('/').next().unwrap_or(path);
-    base.split('-').next().unwrap_or(base).to_string()
+    aos_core::store_path::extract_store_hash_unvalidated(path).to_string()
 }
 
 fn oci_release_root_statements(

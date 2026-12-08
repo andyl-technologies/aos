@@ -61,11 +61,8 @@ pub fn sha256_hex_payload(digest: &str) -> Option<String> {
         .strip_prefix("sha256:")
         .or_else(|| digest.strip_prefix("sha256-"))
         .unwrap_or(digest);
-    if payload.len() == 64 && payload.chars().all(|ch| ch.is_ascii_hexdigit()) {
-        Some(payload.to_ascii_lowercase())
-    } else {
-        None
-    }
+    let normalized = payload.to_ascii_lowercase();
+    aos_core::digest::is_lower_hex_len(&normalized, 64).then_some(normalized)
 }
 
 /// Return the builder identity URI for a registry provenance key.

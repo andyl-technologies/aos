@@ -454,8 +454,7 @@ fn valid_sha256(value: &str) -> bool {
                 .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'/'));
     }
 
-    const NIX_BASE32: &[u8] = b"0123456789abcdfghijklmnpqrsvwxyz";
-    value.len() == 52 && value.bytes().all(|byte| NIX_BASE32.contains(&byte))
+    aos_core::nix_base32::is_sha256_nix32(value)
 }
 
 fn fake_hash_derivations(

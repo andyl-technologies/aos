@@ -200,6 +200,14 @@ fn parse_store_path_no_version() {
 }
 
 #[test]
+fn parse_store_path_multibyte_utf8_never_panics() {
+    let path = format!("/nix/store/{}-1.2.3", "é".repeat(20));
+    let (name, version) = parse_store_path(&path);
+    assert_eq!(name, "é".repeat(20));
+    assert_eq!(version, "1.2.3");
+}
+
+#[test]
 fn first_letter_basic() {
     assert_eq!(first_letter("curl"), "c");
     assert_eq!(first_letter("Zlib"), "z");

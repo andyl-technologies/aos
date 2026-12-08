@@ -227,38 +227,12 @@ fn read_to_end_bounded<R: std::io::Read>(reader: R, size_limit: usize) -> Result
 }
 
 fn sha256_hash_matches(declared: &str, digest: &[u8]) -> Option<bool> {
-    if let Some(encoded) = declared.strip_prefix("sha256:") {
-        if encoded.len() == 64 && encoded.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-            return Some(encoded.eq_ignore_ascii_case(&hex::encode(digest)));
-        }
-        return Some(encoded == encode_nix_base32(digest));
+    if !declared.starts_with("sha256:") && !declared.starts_with("sha256-") {
+        return None;
     }
-    if let Some(encoded) = declared.strip_prefix("sha256-") {
-        use base64::Engine as _;
-
-        return Some(encoded == base64::engine::general_purpose::STANDARD.encode(digest));
-    }
-    None
-}
-
-const NIX_BASE32: &[u8; 32] = b"0123456789abcdfghijklmnpqrsvwxyz";
-
-fn encode_nix_base32(bytes: &[u8]) -> String {
-    let length = (bytes.len() * 8).div_ceil(5);
-    let mut encoded = String::with_capacity(length);
-
-    for digit in (0..length).rev() {
-        let bit = digit * 5;
-        let byte_index = bit / 8;
-        let shift = bit % 8;
-        let mut value = (bytes[byte_index] >> shift) as u16;
-        if byte_index + 1 < bytes.len() {
-            value |= (bytes[byte_index + 1] as u16) << (8 - shift);
-        }
-        encoded.push(NIX_BASE32[(value & 0x1f) as usize] as char);
-    }
-
-    encoded
+    let bytes: [u8; 32] = digest.try_into().ok()?;
+    let target = aos_core::Sha256Digest::from_bytes(bytes);
+    Some(aos_core::Sha256Digest::parse_nix_hash(declared).is_ok_and(|parsed| parsed == target))
 }
 
 #[cfg(test)]

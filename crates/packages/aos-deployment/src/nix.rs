@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use anyhow::{Context, Result, ensure};
-use base64::Engine as _;
+use aos_core::Sha256Digest;
 
 /// Constructs a scrubbed stock-Nix command for an explicit evaluator store.
 ///
@@ -126,12 +126,9 @@ pub(crate) fn locked_evaluator_input(
 pub use aos_deployment_format::locator::store_root_and_suffix;
 
 fn sha256_sri(hash: &str) -> Result<String> {
-    let hex = aos_nar::cache::canonical_sha256_hex(hash)?;
-    let digest = hex::decode(hex).context("decoding normalized evaluator input hash")?;
-    Ok(format!(
-        "sha256-{}",
-        base64::engine::general_purpose::STANDARD.encode(digest)
-    ))
+    let digest = Sha256Digest::parse_nix_hash(hash.trim())
+        .with_context(|| format!("invalid SHA-256 evaluator input hash '{hash}'"))?;
+    Ok(digest.to_sri())
 }
 
 /// Renders a Rust string as a quoted Nix string literal.

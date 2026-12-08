@@ -21,7 +21,6 @@
 //! place.
 
 use rand::Rng;
-use sha2::{Digest, Sha256};
 
 /// Idle lifetime of a CLI refresh credential.
 pub const REFRESH_TOKEN_IDLE_TTL_SECS: i64 = 30 * 24 * 60 * 60;
@@ -88,12 +87,9 @@ pub fn generate_invitation_token() -> (String, String) {
 /// compare its hash through the database acceptance ceremony.
 #[must_use]
 pub fn is_invitation_token(secret: &str) -> bool {
-    secret.len() == 69
-        && secret.strip_prefix("aosi_").is_some_and(|value| {
-            value
-                .bytes()
-                .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
-        })
+    secret
+        .strip_prefix("aosi_")
+        .is_some_and(|value| aos_core::digest::is_lower_hex_len(value, 64))
 }
 
 /// Computes the lowercase hex SHA-256 digest of `input`.
@@ -103,9 +99,7 @@ pub fn is_invitation_token(secret: &str) -> bool {
 /// their secrets this way before they touch the database.
 #[must_use]
 pub fn sha256_hex(input: &str) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(input.as_bytes());
-    hex::encode(hasher.finalize())
+    aos_core::digest::sha256_hex(input.as_bytes())
 }
 
 #[cfg(test)]

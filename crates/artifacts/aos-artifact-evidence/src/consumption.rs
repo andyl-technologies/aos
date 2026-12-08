@@ -593,15 +593,16 @@ fn validate_string_list(
 }
 
 fn valid_store_path(path: &str) -> bool {
-    aos_core::nix_base32::validate_store_path(path)
+    aos_core::store_path::StorePathRef::parse_root(path).is_ok()
 }
 
 fn valid_store_file_path(path: &str) -> bool {
-    aos_core::nix_base32::validate_store_subpath(path)
+    aos_core::store_path::StorePathRef::parse_root_or_subpath(path)
+        .is_ok_and(|parsed| parsed.subpath.is_some())
 }
 
 fn valid_store_directory_path(path: &str) -> bool {
-    valid_store_path(path) || valid_store_file_path(path)
+    aos_core::store_path::StorePathRef::parse_root_or_subpath(path).is_ok()
 }
 
 fn valid_artifact_path(path: &str) -> bool {

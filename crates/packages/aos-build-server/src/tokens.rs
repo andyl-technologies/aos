@@ -20,7 +20,6 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use anyhow::{Context, Result};
 use rand::Rng;
 use rusqlite::{Connection, OptionalExtension, params};
-use aos_core::Sha256Digest;
 
 /// One hour in seconds, used as the grace period during token rotation.
 const ROTATION_GRACE_SECS: i64 = 3600;
@@ -475,7 +474,7 @@ impl RawRow {
 
 /// Compute the lowercase hex SHA-256 digest of a string.
 fn sha256_hex(input: &str) -> String {
-    Sha256Digest::of_bytes(input.as_bytes()).hex()
+    aos_core::digest::sha256_hex(input.as_bytes())
 }
 
 #[cfg(test)]

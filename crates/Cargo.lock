@@ -591,6 +591,7 @@ name = "aos-core"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "base64 0.22.1",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -984,6 +985,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "aos-boot-identity",
+ "aos-core",
  "aos-deployment-format",
  "aos-fs",
  "aos-release-format",
@@ -1643,6 +1645,7 @@ dependencies = [
 name = "aos-sshsig"
 version = "0.1.0"
 dependencies = [
+ "aos-core",
  "base64 0.22.1",
  "ed25519-dalek",
  "sha2 0.10.9",

@@ -396,12 +396,7 @@ fn native_option_view(
 }
 
 fn is_sha256_digest(value: &str) -> bool {
-    value.strip_prefix("sha256:").is_some_and(|hex| {
-        hex.len() == 64
-            && hex
-                .bytes()
-                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-    })
+    aos_core::Sha256Digest::parse_strict(value).is_ok()
 }
 
 /// Slice one page out of `items` using an opaque versioned offset token.

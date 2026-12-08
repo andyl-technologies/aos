@@ -219,9 +219,8 @@ fn parse_registration(bytes: &[u8]) -> Result<BTreeSet<PathBuf>> {
         let encoded = hash
             .strip_prefix("sha256:")
             .context("invalid NAR hash algorithm")?;
-        const BASE32: &[u8] = b"0123456789abcdfghijklmnpqrsvwxyz";
         ensure!(
-            (encoded.len() == 52 && encoded.bytes().all(|byte| BASE32.contains(&byte)))
+            aos_core::nix_base32::is_sha256_nix32(encoded)
                 || aos_boot_media::digest::is_canonical(&encoded.to_ascii_lowercase()),
             "invalid registration NAR hash"
         );

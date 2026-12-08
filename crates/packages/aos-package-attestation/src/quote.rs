@@ -522,13 +522,5 @@ pub(super) fn private_quote_bundle_snapshot(
 }
 
 pub(super) fn unique_quote_work_dir(parent: &Path) -> Result<PathBuf> {
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .context("system clock is before the Unix epoch")?
-        .as_nanos();
-    unique_dir_under(
-        parent,
-        &format!(".aos-attest-quote-{}", std::process::id()),
-        nanos,
-    )
+    unique_dir_in(parent, ".aos-attest-quote")
 }

@@ -6,6 +6,7 @@ license.workspace = true
 description = "Multi-tenant AOS registry management WebUI and read index"
 
 [dependencies]
+aos-core.workspace = true
 aos-fs.workspace = true
 aos-http = { workspace = true }
 aos-registry-client = { workspace = true }
@@ -68,7 +69,6 @@ required-live-dialects = ["aos-hub-service/do-e2e-test-support"]
 test-support = []
 
 [dev-dependencies]
-aos-core = { workspace = true }
 ciborium = { workspace = true }
 p256 = { workspace = true }
 lzma-rs = { workspace = true }

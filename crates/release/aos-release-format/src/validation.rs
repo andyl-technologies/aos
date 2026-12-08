@@ -119,11 +119,7 @@ pub(crate) fn require_exact_key_set<'a>(
 /// Returns an error when `value` has the wrong length or contains non-lowercase-hex characters.
 pub(crate) fn require_lowercase_hex_bytes(value: &str, bytes: usize, label: &str) -> Result<()> {
     let expected_len = bytes.saturating_mul(2);
-    if value.len() != expected_len
-        || !value
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-    {
+    if !aos_core::digest::is_lower_hex_len(value, expected_len) {
         bail!("{label} must be {bytes} lowercase hexadecimal bytes");
     }
     Ok(())

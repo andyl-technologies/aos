@@ -439,14 +439,9 @@ fn next_line<'a>(lines: &mut impl Iterator<Item = &'a str>, field: &str) -> Resu
 }
 
 fn validate_store_path(path: &str) -> Result<()> {
-    let parsed = Path::new(path);
-    ensure!(
-        parsed.is_absolute()
-            && parsed.parent() == Some(Path::new("/nix/store"))
-            && parsed.file_name().is_some_and(|name| !name.is_empty()),
-        "registration contains an invalid store path"
-    );
-    Ok(())
+    aos_core::store_path::StorePathRef::parse_root(path)
+        .map(|_| ())
+        .map_err(|_| anyhow::anyhow!("registration contains an invalid store path"))
 }
 
 fn validate_request(request: &DatabaseRequest) -> Result<()> {

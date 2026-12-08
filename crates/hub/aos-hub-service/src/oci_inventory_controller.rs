@@ -1783,9 +1783,7 @@ fn parse_inventory_continuation(cursor: &str) -> Result<InventoryContinuation> {
 }
 
 fn is_lower_hex(value: &str) -> bool {
-    value
-        .bytes()
-        .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    aos_core::digest::is_lower_hex(value)
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
