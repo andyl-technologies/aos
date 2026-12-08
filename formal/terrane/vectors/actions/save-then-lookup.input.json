@@ -1,0 +1,41 @@
+{
+ "tree": {
+  "type": "dir",
+  "entries": []
+ },
+ "requests": [
+  {
+   "call": "lookup",
+   "version": "5edb7ed08ddca8303f3aab3e89a46615b88655a239cd53961ba03567ea240d80",
+   "key": "linux-deps-abc",
+   "restoreKeys": [
+    "linux-deps-"
+   ]
+  },
+  {
+   "call": "save",
+   "version": "5edb7ed08ddca8303f3aab3e89a46615b88655a239cd53961ba03567ea240d80",
+   "key": "linux-deps-abc",
+   "chunks": [
+    "archive ",
+    "in two chunks"
+   ],
+   "size": 21,
+   "time": 1
+  },
+  {
+   "call": "lookup",
+   "version": "5edb7ed08ddca8303f3aab3e89a46615b88655a239cd53961ba03567ea240d80",
+   "key": "linux-deps-abc",
+   "restoreKeys": []
+  },
+  {
+   "call": "lookup",
+   "version": "db557911a56343389a95bb8fe53241aea9cb3eac59af76797ecf7e46c1440854",
+   "key": "linux-deps-abc",
+   "restoreKeys": [
+    "linux-"
+   ]
+  }
+ ]
+}

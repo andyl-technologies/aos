@@ -1,0 +1,18 @@
+[package]
+name = "terrane-procedure"
+version = "0.1.0"
+edition = "2024"
+license.workspace = true
+publish = false
+description = "Ordered mutating command procedures, transport adaptation, ref-swap builders, and collector cycle planning for Terrane"
+
+[dependencies]
+terrane-config.workspace = true
+terrane-core.workspace = true
+terrane-format.workspace = true
+terrane-gc.workspace = true
+terrane-publish.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true

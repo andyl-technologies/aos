@@ -1,0 +1,9 @@
+{"edits": [],
+ "committed":
+ {"dir":
+  {"d":
+   {"dir":
+    {"y": {"file": {"text": "y", "executable": false}},
+     "x": {"file": {"text": "x", "executable": false}}}},
+   "b": {"file": {"text": "beta", "executable": true}},
+   "a": {"file": {"text": "alpha", "executable": false}}}}}

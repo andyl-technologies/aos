@@ -1,0 +1,9 @@
+{
+ "key": {
+  "type": "ref",
+  "domain": {
+   "private": "a/b"
+  },
+  "name": "heads/main"
+ }
+}

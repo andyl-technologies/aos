@@ -1,0 +1,48 @@
+{
+  "commits": [
+    {
+      "id": "t1",
+      "signer": "alice",
+      "parents": []
+    },
+    {
+      "id": "t2",
+      "signer": "alice",
+      "parents": [
+        "t1"
+      ]
+    },
+    {
+      "id": "u",
+      "signer": "mallory",
+      "parents": [
+        "t2",
+        "t1"
+      ]
+    }
+  ],
+  "head": "u",
+  "selector": {
+    "kind": "introducedBy",
+    "keys": [
+      "alice"
+    ]
+  },
+  "entries": [
+    {
+      "name": "README",
+      "introducedBy": "t1"
+    },
+    {
+      "name": "safe",
+      "introducedBy": "t2"
+    },
+    {
+      "name": "vuln",
+      "introducedBy": "t1",
+      "carriedBy": [
+        "u"
+      ]
+    }
+  ]
+}

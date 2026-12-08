@@ -1,0 +1,14 @@
+{"staging": [],
+ "sealed": [],
+ "removed": [{"reason": "stagingResidue", "name": 1, "from": "staging"}],
+ "quarantined": [],
+ "pending": [],
+ "now": 5,
+ "missing": [],
+ "ledger": {"resident": 6, "reserved": 0, "pending": 0},
+ "leases":
+ [{"released": false, "keys": ["aaa"], "id": 7, "expiry": 6},
+  {"released": false, "keys": ["bbb"], "id": 8, "expiry": 5}],
+ "entries":
+ [{"size": 3, "place": "resident", "key": "aaa"},
+  {"size": 3, "place": "resident", "key": "bbb"}]}

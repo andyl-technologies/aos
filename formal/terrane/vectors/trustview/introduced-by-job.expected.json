@@ -1,0 +1,23 @@
+{"tree":
+ {"type": "dir",
+  "entries":
+  [{"node":
+    {"type": "dir",
+     "entries":
+     [{"node":
+       {"type": "file",
+        "size": 3,
+        "executable": false,
+        "content":
+        {"inline":
+         "blake3:0303030303030303030303030303030303030303030303030303030303030303"}},
+       "name": "log"},
+      {"node":
+       {"type": "file",
+        "size": 4,
+        "executable": false,
+        "content":
+        {"inline":
+         "blake3:0404040404040404040404040404040404040404040404040404040404040404"}},
+       "name": "result"}]},
+    "name": "out"}]}}

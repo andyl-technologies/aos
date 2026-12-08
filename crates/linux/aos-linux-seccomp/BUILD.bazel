@@ -1,0 +1,47 @@
+load("@rules_rust//rust:defs.bzl", "rust_test")
+load("//tools/bazel/rules:compile.bzl", "rust_library")
+load("//tools/bazel/rules:rust_package.bzl", "aos_rust_package")
+load("//tools/bazel/rules:test.bzl", "aos_rust_clippy", "aos_rust_doc", "aos_rust_doc_test")
+
+package(default_visibility = ["//visibility:public"])
+
+PACKAGE = aos_rust_package(
+    name = "aos-linux-seccomp",
+    version = "0.1.0",
+    license_expression = "Apache-2.0",
+    license_domain = "apache-host",
+    description = "Pure-Rust classic BPF seccomp filter builder and Terrane syscall profiles",
+)
+
+rust_library(
+    name = "aos_linux_seccomp",
+    crate_name = "aos_linux_seccomp",
+    srcs = glob(["src/**/*.rs"]),
+    crate_root = "src/lib.rs",
+    lint_config = "//tools/bazel/rules:workspace_lints",
+    package = PACKAGE,
+    deps = [
+        "@aos_crates//:libc",
+        "@aos_crates//:thiserror",
+    ],
+)
+
+rust_test(
+    name = "aos_linux_seccomp_test",
+    crate = ":aos_linux_seccomp",
+)
+
+aos_rust_clippy(
+    name = "aos_linux_seccomp_clippy",
+    deps = [":aos_linux_seccomp"],
+)
+
+aos_rust_doc(
+    name = "aos_linux_seccomp_doc",
+    crate = ":aos_linux_seccomp",
+)
+
+aos_rust_doc_test(
+    name = "aos_linux_seccomp_doc_test",
+    crate = ":aos_linux_seccomp",
+)

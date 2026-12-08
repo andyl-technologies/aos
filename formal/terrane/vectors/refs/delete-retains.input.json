@@ -1,0 +1,55 @@
+{
+ "delay": 28800,
+ "refs": [
+  {
+   "name": "heads/main",
+   "record": {
+    "target": "blake3:0101010101010101010101010101010101010101010101010101010101010101",
+    "seq": 1,
+    "epoch": 0,
+    "retired": []
+   }
+  }
+ ],
+ "writes": [
+  {
+   "name": "heads/main",
+   "expected": {
+    "target": "blake3:0101010101010101010101010101010101010101010101010101010101010101",
+    "seq": 1,
+    "epoch": 0,
+    "retired": []
+   },
+   "new": {
+    "target": null,
+    "seq": 2,
+    "epoch": 0,
+    "retired": []
+   },
+   "descends": true,
+   "now": 500
+  },
+  {
+   "name": "heads/main",
+   "expected": {
+    "target": "blake3:0101010101010101010101010101010101010101010101010101010101010101",
+    "seq": 1,
+    "epoch": 0,
+    "retired": []
+   },
+   "new": {
+    "target": null,
+    "seq": 2,
+    "epoch": 0,
+    "retired": [
+     {
+      "commit": "blake3:0101010101010101010101010101010101010101010101010101010101010101",
+      "time": 500
+     }
+    ]
+   },
+   "descends": true,
+   "now": 500
+  }
+ ]
+}

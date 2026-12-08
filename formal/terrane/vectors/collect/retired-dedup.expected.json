@@ -1,0 +1,19 @@
+{"steps":
+ [{"accepted": true},
+  {"accepted": true},
+  {"accepted": true},
+  {"accepted": true},
+  {"accepted": true},
+  {"accepted": true},
+  {"accepted": true}],
+ "resolvable": ["c1", "c2"],
+ "refs":
+ [{"retired": [{"commit": "c1", "at": 210}, {"commit": "c2", "at": 205}],
+   "name": "heads/main",
+   "head": "c2",
+   "created": 0}],
+ "readable": ["c1", "c2"],
+ "packs":
+ [{"tombstone": null, "members": ["c1", "c2"], "id": "p1", "born": 0}],
+ "now": 210,
+ "lease": 0}

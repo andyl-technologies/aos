@@ -1,0 +1,42 @@
+{"writable":
+ {"fallback":
+  {"source": "overlay",
+   "options":
+   ["lowerdir=/mnt/a\\,b\\:c\\\\d",
+    "upperdir=/up\\,metacopy=on",
+    "workdir=/w\\:/x",
+    "redirect_dir=nofollow",
+    "metacopy=off",
+    "index=off",
+    "userxattr"],
+   "fstype": "overlay",
+   "flags": ["nosuid", "nodev"],
+   "data":
+   "lowerdir=/mnt/a\\,b\\:c\\\\d,upperdir=/up\\,metacopy=on,workdir=/w\\:/x,redirect_dir=nofollow,metacopy=off,index=off,userxattr"},
+  "config":
+  [{"path": "/mnt/a,b:c\\d", "descriptor": "lowerdir+"},
+   {"path": "/up,metacopy=on", "descriptor": "upperdir"},
+   {"path": "/w:/x", "descriptor": "workdir"},
+   {"value": "nofollow", "string": "redirect_dir"},
+   {"value": "off", "string": "metacopy"},
+   {"value": "off", "string": "index"},
+   {"flag": "userxattr"}]},
+ "image":
+ {"fallback":
+  {"source": "overlay",
+   "options":
+   ["lowerdir=/img\\:1\\,2::/sealed\\\\",
+    "metacopy=on",
+    "redirect_dir=follow",
+    "verity=require"],
+   "fstype": "overlay",
+   "flags": ["ro", "nosuid", "nodev"],
+   "data":
+   "lowerdir=/img\\:1\\,2::/sealed\\\\,metacopy=on,redirect_dir=follow,verity=require"},
+  "config":
+  [{"path": "/img:1,2", "descriptor": "lowerdir+"},
+   {"path": "/sealed\\", "descriptor": "datadir+"},
+   {"value": "on", "string": "metacopy"},
+   {"value": "follow", "string": "redirect_dir"},
+   {"value": "require", "string": "verity"},
+   {"flag": "ro"}]}}

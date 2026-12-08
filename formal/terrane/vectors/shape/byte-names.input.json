@@ -1,0 +1,30 @@
+{
+ "limit": 4,
+ "naturalLevels": 1,
+ "items": [
+  {
+   "name": "a",
+   "boundary": []
+  },
+  {
+   "name": {
+    "hex": "ff"
+   },
+   "boundary": [
+    true
+   ]
+  },
+  {
+   "name": {
+    "hex": "ff01ff"
+   },
+   "boundary": []
+  },
+  {
+   "name": {
+    "hex": "ffff"
+   },
+   "boundary": []
+  }
+ ]
+}

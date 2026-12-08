@@ -1,0 +1,62 @@
+{
+ "tree": {
+  "type": "dir",
+  "entries": []
+ },
+ "added": [],
+ "requests": [
+  {
+   "call": "path",
+   "version": "1078e28d21ca8aa07926f3376648a7225fd027fd8c5ac5b2567f1d48005b4505",
+   "key": ".hidden"
+  },
+  {
+   "call": "path",
+   "version": "1078e28d21ca8aa07926f3376648a7225fd027fd8c5ac5b2567f1d48005b4505",
+   "key": "100%/a.b"
+  },
+  {
+   "call": "path",
+   "version": "1078e28d21ca8aa07926f3376648a7225fd027fd8c5ac5b2567f1d48005b4505",
+   "key": {
+    "hex": "6100620a"
+   }
+  },
+  {
+   "call": "save",
+   "version": "1078e28d21ca8aa07926f3376648a7225fd027fd8c5ac5b2567f1d48005b4505",
+   "key": ".hidden",
+   "chunks": [
+    "H"
+   ],
+   "size": 1,
+   "time": 1
+  },
+  {
+   "call": "save",
+   "version": "1078e28d21ca8aa07926f3376648a7225fd027fd8c5ac5b2567f1d48005b4505",
+   "key": "%2ehidden",
+   "chunks": [
+    "P"
+   ],
+   "size": 1,
+   "time": 2
+  },
+  {
+   "call": "lookup",
+   "version": "1078e28d21ca8aa07926f3376648a7225fd027fd8c5ac5b2567f1d48005b4505",
+   "key": "none",
+   "restoreKeys": [
+    "."
+   ]
+  },
+  {
+   "call": "lookup",
+   "version": "1078e28d21ca8aa07926f3376648a7225fd027fd8c5ac5b2567f1d48005b4505",
+   "key": "none",
+   "restoreKeys": [
+    "%"
+   ]
+  }
+ ]
+}

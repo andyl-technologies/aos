@@ -1,0 +1,26 @@
+{"ref":
+ {"chunked":
+  {"manifest":
+   {"size": 40,
+    "chunks":
+    [["chunk:6462b660a1fecc3d6973", 10],
+     ["chunk:a0995d7c917945f4a7ca", 10],
+     ["chunk:7ca5dd2a99dd35d65c53", 10],
+     ["chunk:b99c12ee377480264135", 10]]}}},
+ "read": null,
+ "range": "fecc3d6973a0995d7c91",
+ "objects":
+ [{"length": 116,
+   "kind": "manifest",
+   "id":
+   {"manifest":
+    {"size": 40,
+     "chunks":
+     [["chunk:6462b660a1fecc3d6973", 10],
+      ["chunk:a0995d7c917945f4a7ca", 10],
+      ["chunk:7ca5dd2a99dd35d65c53", 10],
+      ["chunk:b99c12ee377480264135", 10]]}}},
+  {"length": 10, "kind": "chunk", "id": "chunk:6462b660a1fecc3d6973"},
+  {"length": 10, "kind": "chunk", "id": "chunk:a0995d7c917945f4a7ca"},
+  {"length": 10, "kind": "chunk", "id": "chunk:7ca5dd2a99dd35d65c53"},
+  {"length": 10, "kind": "chunk", "id": "chunk:b99c12ee377480264135"}]}

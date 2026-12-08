@@ -1,0 +1,15 @@
+{"size": 262145,
+ "ref":
+ {"chunked":
+  "blake3:fbb9d177268983a968ed4f05836391b24ca85f72defb4d9f2fce90baf440824b"},
+ "objects":
+ [{"length": 47,
+   "kind": "manifest",
+   "id":
+   "blake3:fbb9d177268983a968ed4f05836391b24ca85f72defb4d9f2fce90baf440824b"},
+  {"length": 262145,
+   "kind": "chunk",
+   "id":
+   "blake3:09cb51bb463c3c4c29f5603530679318d4042ead54c7e3209a8b216967489f3e"}],
+ "manifest":
+ "821a000400018182582009cb51bb463c3c4c29f5603530679318d4042ead54c7e3209a8b216967489f3e1a00040001"}

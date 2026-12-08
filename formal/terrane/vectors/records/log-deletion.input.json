@@ -1,0 +1,16 @@
+{
+ "encode": {
+  "type": "log",
+  "record": {
+   "target": null,
+   "seq": 4,
+   "epoch": 0,
+   "retired": [
+    [
+     "blake3:ee78922944356d3b4e8990e7cc384f7f440d8987bb70b7bbb27b9c0efe6c56e5",
+     900
+    ]
+   ]
+  }
+ }
+}

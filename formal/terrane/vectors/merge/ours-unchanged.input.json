@@ -1,0 +1,268 @@
+{
+ "base": {
+  "type": "dir",
+  "entries": [
+   {
+    "name": "LICENSE",
+    "node": {
+     "type": "file",
+     "executable": false,
+     "size": 100,
+     "content": {
+      "inline": "blake3:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+     }
+    }
+   },
+   {
+    "name": "bin",
+    "node": {
+     "type": "dir",
+     "entries": [
+      {
+       "name": "run",
+       "node": {
+        "type": "file",
+        "executable": true,
+        "size": 5,
+        "content": {
+         "inline": "blake3:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        }
+       }
+      }
+     ]
+    }
+   },
+   {
+    "name": "docs",
+    "node": {
+     "type": "dir",
+     "entries": [
+      {
+       "name": "guide",
+       "node": {
+        "type": "file",
+        "executable": false,
+        "size": 7,
+        "content": {
+         "inline": "blake3:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+        }
+       }
+      }
+     ]
+    }
+   },
+   {
+    "name": "link",
+    "node": {
+     "type": "symlink",
+     "target": "src/main.rs"
+    }
+   },
+   {
+    "name": "src",
+    "node": {
+     "type": "dir",
+     "entries": [
+      {
+       "name": "lib.rs",
+       "node": {
+        "type": "file",
+        "executable": false,
+        "size": 10,
+        "content": {
+         "inline": "blake3:1111111111111111111111111111111111111111111111111111111111111111"
+        }
+       }
+      },
+      {
+       "name": "main.rs",
+       "node": {
+        "type": "file",
+        "executable": false,
+        "size": 20,
+        "content": {
+         "inline": "blake3:2222222222222222222222222222222222222222222222222222222222222222"
+        }
+       }
+      }
+     ]
+    }
+   }
+  ]
+ },
+ "ours": {
+  "type": "dir",
+  "entries": [
+   {
+    "name": "LICENSE",
+    "node": {
+     "type": "file",
+     "executable": false,
+     "size": 100,
+     "content": {
+      "inline": "blake3:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+     }
+    }
+   },
+   {
+    "name": "bin",
+    "node": {
+     "type": "dir",
+     "entries": [
+      {
+       "name": "run",
+       "node": {
+        "type": "file",
+        "executable": true,
+        "size": 5,
+        "content": {
+         "inline": "blake3:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        }
+       }
+      }
+     ]
+    }
+   },
+   {
+    "name": "docs",
+    "node": {
+     "type": "dir",
+     "entries": [
+      {
+       "name": "guide",
+       "node": {
+        "type": "file",
+        "executable": false,
+        "size": 7,
+        "content": {
+         "inline": "blake3:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+        }
+       }
+      }
+     ]
+    }
+   },
+   {
+    "name": "link",
+    "node": {
+     "type": "symlink",
+     "target": "src/main.rs"
+    }
+   },
+   {
+    "name": "src",
+    "node": {
+     "type": "dir",
+     "entries": [
+      {
+       "name": "lib.rs",
+       "node": {
+        "type": "file",
+        "executable": false,
+        "size": 10,
+        "content": {
+         "inline": "blake3:1111111111111111111111111111111111111111111111111111111111111111"
+        }
+       }
+      },
+      {
+       "name": "main.rs",
+       "node": {
+        "type": "file",
+        "executable": false,
+        "size": 20,
+        "content": {
+         "inline": "blake3:2222222222222222222222222222222222222222222222222222222222222222"
+        }
+       }
+      }
+     ]
+    }
+   }
+  ]
+ },
+ "theirs": {
+  "type": "dir",
+  "entries": [
+   {
+    "name": "LICENSE",
+    "node": {
+     "type": "file",
+     "executable": false,
+     "size": 100,
+     "content": {
+      "inline": "blake3:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+     }
+    }
+   },
+   {
+    "name": "bin",
+    "node": {
+     "type": "dir",
+     "entries": [
+      {
+       "name": "run",
+       "node": {
+        "type": "file",
+        "executable": true,
+        "size": 5,
+        "content": {
+         "inline": "blake3:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        }
+       }
+      }
+     ]
+    }
+   },
+   {
+    "name": "link",
+    "node": {
+     "type": "symlink",
+     "target": "src/main.rs"
+    }
+   },
+   {
+    "name": "src",
+    "node": {
+     "type": "dir",
+     "entries": [
+      {
+       "name": "lib.rs",
+       "node": {
+        "type": "file",
+        "executable": false,
+        "size": 10,
+        "content": {
+         "inline": "blake3:1111111111111111111111111111111111111111111111111111111111111111"
+        }
+       }
+      },
+      {
+       "name": "main.rs",
+       "node": {
+        "type": "file",
+        "executable": false,
+        "size": 22,
+        "content": {
+         "inline": "blake3:8888888888888888888888888888888888888888888888888888888888888888"
+        }
+       }
+      },
+      {
+       "name": "new.rs",
+       "node": {
+        "type": "file",
+        "executable": false,
+        "size": 2,
+        "content": {
+         "inline": "blake3:6666666666666666666666666666666666666666666666666666666666666666"
+        }
+       }
+      }
+     ]
+    }
+   }
+  ]
+ },
+ "policy": "fail"
+}

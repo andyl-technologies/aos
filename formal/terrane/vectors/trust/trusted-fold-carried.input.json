@@ -1,0 +1,54 @@
+{
+  "commits": [
+    {
+      "id": "c0",
+      "signer": "alice",
+      "parents": []
+    },
+    {
+      "id": "m1",
+      "signer": "alice",
+      "parents": [
+        "c0"
+      ]
+    },
+    {
+      "id": "j1",
+      "signer": "job",
+      "parents": [
+        "c0"
+      ]
+    },
+    {
+      "id": "j2",
+      "signer": "job",
+      "parents": [
+        "j1"
+      ]
+    },
+    {
+      "id": "f",
+      "signer": "alice",
+      "parents": [
+        "m1",
+        "j2"
+      ]
+    }
+  ],
+  "head": "f",
+  "selector": {
+    "kind": "acceptedBy",
+    "keys": [
+      "alice"
+    ]
+  },
+  "entries": [
+    {
+      "name": "out/result",
+      "introducedBy": "j2",
+      "carriedBy": [
+        "f"
+      ]
+    }
+  ]
+}

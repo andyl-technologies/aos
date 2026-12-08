@@ -1,0 +1,13 @@
+{
+ "args": [
+  "job",
+  "run",
+  "reindex",
+  "blake3:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+  "--shards=4",
+  "--shard",
+  "1",
+  "--",
+  "worker"
+ ]
+}

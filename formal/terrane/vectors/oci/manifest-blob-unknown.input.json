@@ -1,0 +1,37 @@
+{
+ "tree": {
+  "type": "dir",
+  "entries": []
+ },
+ "requests": [
+  {
+   "repo": "app",
+   "call": "putBlob",
+   "digest": "sha256:7a822ccae77597a100cf9fc3c978900e078ba56fd821da9860739c68232ea417",
+   "bytes": "{\"architecture\":\"amd64\"}"
+  },
+  {
+   "repo": "app",
+   "call": "putManifest",
+   "reference": {
+    "tag": "latest"
+   },
+   "bytes": "{\"schemaVersion\":2,\"config\":\"a\",\"layers\":[\"one\"]}",
+   "refs": [
+    "sha256:7a822ccae77597a100cf9fc3c978900e078ba56fd821da9860739c68232ea417",
+    "sha256:27ffe7f82243f15bd00f786b37040508f7256ccd6d910b423bdf81680c280f76"
+   ]
+  },
+  {
+   "repo": "app",
+   "call": "getManifest",
+   "reference": {
+    "tag": "latest"
+   }
+  },
+  {
+   "repo": "app",
+   "call": "listTags"
+  }
+ ]
+}

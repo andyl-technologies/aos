@@ -1,0 +1,14 @@
+{"edits":
+ [{"remove": "a"},
+  {"put": "c", "node": {"file": {"text": "new", "executable": true}}},
+  {"mkdir": "d"},
+  {"remove": "d/x"},
+  {"put": "d/z", "node": {"symlink": "../a"}}],
+ "committed":
+ {"dir":
+  {"d":
+   {"dir":
+    {"z": {"symlink": "../a"},
+     "y": {"file": {"text": "y", "executable": false}}}},
+   "c": {"file": {"text": "new", "executable": true}},
+   "b": {"file": {"text": "beta", "executable": true}}}}}

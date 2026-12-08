@@ -1,0 +1,43 @@
+{"tree":
+ {"type": "dir",
+  "entries":
+  [{"node":
+    {"type": "dir",
+     "entries":
+     [{"node":
+       {"type": "file",
+        "contents":
+        "c 100 5edb7ed08ddca8303f3aab3e89a46615b88655a239cd53961ba03567ea240d80/linux-deps-bbb.\nu 950 5edb7ed08ddca8303f3aab3e89a46615b88655a239cd53961ba03567ea240d80/linux-deps-bbb.\nc 990 5edb7ed08ddca8303f3aab3e89a46615b88655a239cd53961ba03567ea240d80/linux-deps-ccc.\nu 0 5edb7ed08ddca8303f3aab3e89a46615b88655a239cd53961ba03567ea240d80/linux-deps-ccc.\n"},
+       "name": "used"}]},
+    "name": ".terrane"},
+   {"node":
+    {"type": "dir",
+     "entries":
+     [{"node": {"type": "file", "contents": "B"}, "name": "linux-deps-bbb."},
+      {"node": {"type": "file", "contents": "C"}, "name": "linux-deps-ccc."}]},
+    "name":
+    "5edb7ed08ddca8303f3aab3e89a46615b88655a239cd53961ba03567ea240d80"}]},
+ "side":
+ [{"time": 100,
+   "path":
+   ["5edb7ed08ddca8303f3aab3e89a46615b88655a239cd53961ba03567ea240d80",
+    "linux-deps-bbb."],
+   "kind": "carried"},
+  {"time": 950,
+   "path":
+   ["5edb7ed08ddca8303f3aab3e89a46615b88655a239cd53961ba03567ea240d80",
+    "linux-deps-bbb."],
+   "kind": "used"},
+  {"time": 990,
+   "path":
+   ["5edb7ed08ddca8303f3aab3e89a46615b88655a239cd53961ba03567ea240d80",
+    "linux-deps-ccc."],
+   "kind": "carried"},
+  {"time": 0,
+   "path":
+   ["5edb7ed08ddca8303f3aab3e89a46615b88655a239cd53961ba03567ea240d80",
+    "linux-deps-ccc."],
+   "kind": "used"}],
+ "removed":
+ [["5edb7ed08ddca8303f3aab3e89a46615b88655a239cd53961ba03567ea240d80",
+   "linux-deps-aaa."]]}

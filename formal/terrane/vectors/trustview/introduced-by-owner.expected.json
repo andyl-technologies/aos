@@ -1,0 +1,24 @@
+{"tree":
+ {"type": "dir",
+  "entries":
+  [{"node":
+    {"type": "file",
+     "size": 1,
+     "executable": false,
+     "content":
+     {"inline":
+      "blake3:0101010101010101010101010101010101010101010101010101010101010101"}},
+    "name": "README"},
+   {"node": {"type": "dir", "entries": []}, "name": "out"},
+   {"node":
+    {"type": "dir",
+     "entries":
+     [{"node":
+       {"type": "file",
+        "size": 5,
+        "executable": false,
+        "content":
+        {"inline":
+         "blake3:0505050505050505050505050505050505050505050505050505050505050505"}},
+       "name": "lib"}]},
+    "name": "src"}]}}

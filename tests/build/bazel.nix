@@ -42,6 +42,7 @@ in
           suites.activation-and-accache
           suites.hub-and-web
           suites.crucible
+          suites.terrane
           suites.cross-static-ebpf
           suites.dev-parity
           suites.local-reapi

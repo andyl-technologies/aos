@@ -1,0 +1,4 @@
+{"remembered":
+ [{"timestamp": 1301, "nonce": "01010101010101010101010101010101"},
+  {"timestamp": 1302, "nonce": "04040404040404040404040404040404"}],
+ "accepted": [true, false, false, false, true, false, true]}

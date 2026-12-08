@@ -1,0 +1,20 @@
+{"tree":
+ {"type": "dir",
+  "entries":
+  [{"node":
+    {"type": "dir",
+     "entries":
+     [{"node": {"type": "file", "contents": "archive"},
+       "name": "refs%2fheads%2fmain%2fdeps."}]},
+    "name":
+    "1078e28d21ca8aa07926f3376648a7225fd027fd8c5ac5b2567f1d48005b4505"}]},
+ "responses":
+ [{"path":
+   ["1078e28d21ca8aa07926f3376648a7225fd027fd8c5ac5b2567f1d48005b4505",
+    "refs%2fheads%2fmain%2fdeps."],
+   "decoded": "refs/heads/main/deps"},
+  {"saved": true},
+  {"hit": {"key": "refs/heads/main/deps", "archive": "archive"}},
+  {"hit": {"key": "refs/heads/main/deps", "archive": "archive"}},
+  {"miss": true},
+  {"refused": "alreadyExists"}]}
