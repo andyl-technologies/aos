@@ -9,7 +9,7 @@ use leptos::prelude::*;
 
 use crate::components::{HashValue, HelpTooltip, InlineError, ReviewedPlanCard, StatusBadge};
 use crate::formatting::format_utc_timestamp;
-use crate::mutation::{idempotency_key, PendingPlan};
+use crate::mutation::{PendingPlan, idempotency_key};
 use crate::transport::ApiClient;
 
 /// Renders deletion-job lookup and reviewed recovery controls.
@@ -210,7 +210,7 @@ fn JobAction(
                     .map(|_| ()),
             };
             match result {
-                Ok(()) => reload(),
+                Ok(()) => crate::app::refresh(),
                 Err(failure) => error.set(Some(failure.to_string())),
             }
             busy.set(false);
@@ -227,8 +227,4 @@ fn JobAction(
             {move || pending.get().map(|reviewed| view! { <ReviewedPlanCard plan=reviewed.plan applying=busy.get() on_apply=on_apply on_cancel=Callback::new(move |()| pending.set(None))/> })}
         </div>
     }
-}
-
-fn reload() {
-    crate::app::refresh();
 }

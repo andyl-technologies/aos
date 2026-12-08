@@ -13,9 +13,9 @@ use leptos::prelude::*;
 use crate::components::{
     HashValue, HelpTooltip, InlineError, ProviderProbeEditor, ReviewedPlanCard, StatusBadge,
 };
-use crate::mutation::{idempotency_key, watch_draft, PendingPlan};
-use crate::route::{ConsoleRoute, ConsoleScope};
+use crate::mutation::{PendingPlan, idempotency_key, watch_draft};
 use crate::transport::ApiClient;
+use aos_hub_ui::{ConsoleRoute, ConsoleScope};
 
 use super::gateways::GatewayWorkflow;
 use super::organization_scope::organization_authorization_scope;
@@ -590,7 +590,7 @@ fn EndpointGenerationRow(
                 )
                 .await
             {
-                Ok(_) => reload(),
+                Ok(_) => crate::app::refresh(),
                 Err(failure) => error.set(Some(failure.to_string())),
             };
             busy.set(false);
@@ -717,7 +717,7 @@ fn EndpointStage(client: ApiClient, endpoint: aos_hub_api::Endpoint) -> impl Int
                 )
                 .await
             {
-                Ok(_) => reload(),
+                Ok(_) => crate::app::refresh(),
                 Err(failure) => error.set(Some(failure.to_string())),
             };
             busy.set(false);
@@ -794,7 +794,7 @@ fn EndpointGrants(
                 )
                 .await
             {
-                Ok(_) => reload(),
+                Ok(_) => crate::app::refresh(),
                 Err(failure) => error.set(Some(failure.to_string())),
             };
             busy.set(false);
@@ -856,7 +856,7 @@ fn EndpointGrantRow(
                 )
                 .await
             {
-                Ok(_) => reload(),
+                Ok(_) => crate::app::refresh(),
                 Err(failure) => error.set(Some(failure.to_string())),
             };
             busy.set(false);
@@ -913,7 +913,7 @@ fn EndpointDelete(client: ApiClient, endpoint: aos_hub_api::Endpoint) -> impl In
                 )
                 .await
             {
-                Ok(_) => reload(),
+                Ok(_) => crate::app::refresh(),
                 Err(failure) => error.set(Some(failure.to_string())),
             };
             busy.set(false);
@@ -1055,9 +1055,6 @@ fn grant_request(
         idempotency_key,
         pin_resolutions: Vec::new(),
     }
-}
-fn reload() {
-    crate::app::refresh();
 }
 
 #[cfg(test)]

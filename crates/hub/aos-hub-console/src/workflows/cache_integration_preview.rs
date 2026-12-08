@@ -10,7 +10,8 @@ use leptos::ev::SubmitEvent;
 use leptos::prelude::*;
 
 use crate::components::{HelpTooltip, InlineError, ReviewedPlanCard, StatusBadge};
-use crate::mutation::{idempotency_key, watch_draft, PendingPlan};
+use crate::formatting::required;
+use crate::mutation::{PendingPlan, idempotency_key, watch_draft};
 use crate::transport::ApiClient;
 
 #[derive(Clone, Copy)]
@@ -726,15 +727,6 @@ fn PlanEffects(plan: Option<aos_hub_api::TopologyPlan>) -> impl IntoView {
         }
         .into_any(),
         None => view! { <p class="muted">"No change selected."</p> }.into_any(),
-    }
-}
-
-fn required(value: String, label: &str) -> Result<String, String> {
-    let value = value.trim().to_string();
-    if value.is_empty() {
-        Err(format!("{label} is required"))
-    } else {
-        Ok(value)
     }
 }
 

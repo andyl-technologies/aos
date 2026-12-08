@@ -9,7 +9,7 @@ use leptos::ev::SubmitEvent;
 use leptos::prelude::*;
 
 use crate::components::{HelpTooltip, InlineError, ReviewedPlanCard, StatusBadge};
-use crate::mutation::{idempotency_key, watch_draft, PendingPlan};
+use crate::mutation::{PendingPlan, idempotency_key, watch_draft};
 use crate::transport::ApiClient;
 
 use super::cache_gc_jobs::GcDeletionJobs;
@@ -222,7 +222,7 @@ fn GcPolicyEditor(
                 )
                 .await
             {
-                Ok(_) => reload(),
+                Ok(_) => crate::app::refresh(),
                 Err(failure) => error.set(Some(failure.to_string())),
             }
             busy.set(false);
@@ -349,7 +349,7 @@ fn GcPlanner(
                 )
                 .await
             {
-                Ok(_) => reload(),
+                Ok(_) => crate::app::refresh(),
                 Err(failure) => error.set(Some(failure.to_string())),
             }
             busy.set(false);
@@ -513,7 +513,4 @@ fn optional_u64(value: &str, label: &str) -> Result<Option<u64>, String> {
             .map(Some)
             .ok_or_else(|| format!("{label} must be a positive integer"))
     }
-}
-fn reload() {
-    crate::app::refresh();
 }

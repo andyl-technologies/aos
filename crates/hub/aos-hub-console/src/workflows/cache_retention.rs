@@ -3,12 +3,14 @@
 //! Subscriptions turn selected signed registry releases into GC roots. They
 //! remain independent from consumer publication and proactive population.
 
+use crate::formatting::display_or;
+use crate::formatting::nonempty;
 use crate::mutation::spawn_workflow_task as spawn_local;
 use leptos::ev::SubmitEvent;
 use leptos::prelude::*;
 
 use crate::components::{HelpTooltip, InlineError, ReviewedPlanCard, StatusBadge};
-use crate::mutation::{idempotency_key, watch_draft, PendingPlan};
+use crate::mutation::{PendingPlan, idempotency_key, watch_draft};
 use crate::transport::ApiClient;
 
 use super::cache_manual_roots::ManualRetentionRoots;
@@ -363,7 +365,7 @@ fn SubscriptionAction(
                     .map(|_| ()),
             };
             match result {
-                Ok(()) => reload(),
+                Ok(()) => crate::app::refresh(),
                 Err(failure) => error.set(Some(failure.to_string())),
             }
             busy.set(false);
@@ -510,7 +512,7 @@ fn RetentionEditor(
                 )
                 .await
             {
-                Ok(_) => reload(),
+                Ok(_) => crate::app::refresh(),
                 Err(failure) => error.set(Some(failure.to_string())),
             }
             busy.set(false);
@@ -616,11 +618,6 @@ fn comma_values(value: &str) -> Vec<String> {
         .collect()
 }
 
-fn nonempty(value: &str) -> Option<String> {
-    let value = value.trim();
-    (!value.is_empty()).then(|| value.to_string())
-}
-
 fn optional_positive_u32(value: &str, label: &str) -> Result<Option<u32>, String> {
     let value = value.trim();
     if value.is_empty() {
@@ -641,18 +638,6 @@ fn positive_i64(value: &str, label: &str) -> Result<i64, String> {
         .ok()
         .filter(|value| *value > 0)
         .ok_or_else(|| format!("{label} must be a positive integer"))
-}
-
-fn display_or(value: &str, fallback: &str) -> String {
-    if value.is_empty() {
-        fallback.to_string()
-    } else {
-        value.to_string()
-    }
-}
-
-fn reload() {
-    crate::app::refresh();
 }
 
 #[cfg(test)]

@@ -289,9 +289,67 @@ pub fn encode_sso_role_map(entries: &[SsoRoleMapEntry]) -> Result<String, String
     serde_json::to_string(&map).map_err(|err| format!("Failed to encode role map JSON: {err}"))
 }
 
+/// Returns `value` when non-empty, or `fallback` when empty.
+#[must_use]
+pub fn display_or(value: &str, fallback: &str) -> String {
+    if value.is_empty() {
+        fallback.to_string()
+    } else {
+        value.to_string()
+    }
+}
+
+/// Formats a byte count using binary IEC units (`B`, `KiB`, `MiB`, `GiB`, `TiB`).
+#[must_use]
+pub fn format_bytes(bytes: u64) -> String {
+    const UNITS: &[&str] = &["B", "KiB", "MiB", "GiB", "TiB"];
+    let mut divisor: u128 = 1;
+    let mut unit = 0;
+    let value = u128::from(bytes);
+    while value >= divisor * 1024 && unit + 1 < UNITS.len() {
+        divisor *= 1024;
+        unit += 1;
+    }
+    if unit == 0 {
+        format!("{bytes} B")
+    } else {
+        let tenths = (value * 10 + divisor / 2) / divisor;
+        format!("{}.{} {}", tenths / 10, tenths % 10, UNITS[unit])
+    }
+}
+
+/// Trims `value` and returns `Some` only when non-empty.
+#[must_use]
+pub fn nonempty(value: &str) -> Option<String> {
+    let trimmed = value.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
+}
+
+/// Validates that `value` is non-empty after trimming.
+///
+/// # Errors
+///
+/// Returns a user-facing validation error naming `field` when `value` is blank.
+pub fn required(value: impl AsRef<str>, field: &str) -> Result<String, String> {
+    nonempty(value.as_ref()).ok_or_else(|| format!("{field} is required"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn display_and_text_helpers_normalize_values() {
+        assert_eq!(display_or("", "none"), "none");
+        assert_eq!(display_or("ready", "none"), "ready");
+        assert_eq!(nonempty("   "), None);
+        assert_eq!(nonempty("  ok  "), Some("ok".to_string()));
+        assert_eq!(required("  slug ", "Slug"), Ok("slug".to_string()));
+        assert_eq!(required("  ", "Slug"), Err("Slug is required".to_string()));
+        assert_eq!(format_bytes(512), "512 B");
+        assert_eq!(format_bytes(2048), "2.0 KiB");
+        assert_eq!(format_bytes(3 * 1024 * 1024), "3.0 MiB");
+    }
 
     #[test]
     fn provider_probe_round_trips_canonical_json() {
@@ -327,10 +385,7 @@ mod tests {
             parse_datetime_local_to_unix_secs("2026-01-01T00:00").unwrap(),
             ts
         );
-        assert_eq!(
-            format_utc_timestamp(ts, "Never"),
-            "2026-01-01 00:00:00 UTC"
-        );
+        assert_eq!(format_utc_timestamp(ts, "Never"), "2026-01-01 00:00:00 UTC");
         assert_eq!(format_utc_timestamp(0, "Never"), "Never");
     }
 

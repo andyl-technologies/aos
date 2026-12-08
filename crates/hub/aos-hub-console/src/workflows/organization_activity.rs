@@ -7,15 +7,14 @@
 
 use std::collections::BTreeSet;
 
-use crate::mutation::spawn_workflow_task as spawn_local;
+use crate::formatting::display_or;
 use leptos::ev::SubmitEvent;
 use leptos::prelude::*;
 
 use crate::components::{
-    format_timestamp, EmptyState, HashValue, HelpTooltip, InlineError, ReviewedPlanCard,
-    StatusBadge,
+    EmptyState, HashValue, HelpTooltip, InlineError, PlanReview, StatusBadge, format_timestamp,
 };
-use crate::mutation::{idempotency_key, watch_draft, PendingPlan};
+use crate::mutation::{PendingPlan, PlanState, idempotency_key, watch_draft};
 use crate::transport::ApiClient;
 
 /// Renders the selected organization automation or audit page.
@@ -167,23 +166,19 @@ fn WebhookCard(
             expected_resource_version: version.clone(),
             idempotency_key: key.clone(),
         };
-        begin_plan(
+        PlanState::from_signals(pending, error, busy).begin(
             plan_client.clone(),
             aos_hub_api::WEBHOOK_SERVICE_PLAN_DELETE_WEBHOOK_PATH,
             request,
             key,
-            pending,
-            error,
-            busy,
             None,
         );
     };
-    let apply = apply_webhook::<aos_hub_api::DeleteTopologyResourceResponse>(
+    let apply = PlanState::from_signals(pending, error, busy)
+        .apply_with::<_, aos_hub_api::DeleteTopologyResourceResponse>(
         client,
         aos_hub_api::WEBHOOK_SERVICE_DELETE_WEBHOOK_PATH,
-        pending,
-        error,
-        busy,
+        PendingPlan::webhook_apply,
     );
 
     view! {
@@ -277,24 +272,20 @@ fn CreateWebhook(
             credential_fingerprint: fingerprint,
             expected_resource_version: String::new(),
         };
-        begin_plan(
+        PlanState::from_signals(pending, error, busy).begin(
             plan_client.clone(),
             aos_hub_api::WEBHOOK_SERVICE_PLAN_CREATE_WEBHOOK_PATH,
             request,
             key,
-            pending,
-            error,
-            busy,
             Some(draft_epoch),
         );
     };
-    let apply = apply_webhook::<aos_hub_api::CreateWebhookResponse>(
-        client,
-        aos_hub_api::WEBHOOK_SERVICE_CREATE_WEBHOOK_PATH,
-        pending,
-        error,
-        busy,
-    );
+    let apply = PlanState::from_signals(pending, error, busy)
+        .apply_with::<_, aos_hub_api::CreateWebhookResponse>(
+            client,
+            aos_hub_api::WEBHOOK_SERVICE_CREATE_WEBHOOK_PATH,
+            PendingPlan::webhook_apply,
+        );
 
     view! {
         <section class="subworkflow">
@@ -470,103 +461,4 @@ fn AuditCard(entry: aos_hub_api::AuditEntry) -> impl IntoView {
             })}
         </article>
     }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn begin_plan<RequestMessage>(
-    client: ApiClient,
-    path: &'static str,
-    request: RequestMessage,
-    key: String,
-    pending: RwSignal<Option<PendingPlan>>,
-    error: RwSignal<Option<String>>,
-    busy: RwSignal<bool>,
-    draft_epoch: Option<RwSignal<u64>>,
-) where
-    RequestMessage: serde::Serialize + 'static,
-{
-    let planned_epoch = draft_epoch.map(|epoch| epoch.get_untracked());
-    error.set(None);
-    pending.set(None);
-    busy.set(true);
-
-    spawn_local(async move {
-        let result = client
-            .call(path, &request)
-            .await
-            .map_err(|failure| failure.to_string())
-            .and_then(|response| PendingPlan::from_response(response, key));
-        let is_current = draft_epoch
-            .zip(planned_epoch)
-            .is_none_or(|(epoch, planned)| epoch.get_untracked() == planned);
-        if is_current {
-            match result {
-                Ok(reviewed) => pending.set(Some(reviewed)),
-                Err(detail) => error.set(Some(detail)),
-            }
-        }
-        busy.set(false);
-    });
-}
-
-fn apply_webhook<ResponseMessage>(
-    client: ApiClient,
-    path: &'static str,
-    pending: RwSignal<Option<PendingPlan>>,
-    error: RwSignal<Option<String>>,
-    busy: RwSignal<bool>,
-) -> Callback<()>
-where
-    ResponseMessage: serde::de::DeserializeOwned + 'static,
-{
-    Callback::new(move |()| {
-        let Some(reviewed) = pending.get_untracked() else {
-            return;
-        };
-        let client = client.clone();
-        let request = aos_hub_api::ApplyWebhookMutationRequest {
-            plan_id: reviewed.plan.plan_id,
-            idempotency_key: reviewed.idempotency_key,
-            confirmation_hash: reviewed.plan.confirmation_hash,
-        };
-        busy.set(true);
-
-        spawn_local(async move {
-            match client.call::<_, ResponseMessage>(path, &request).await {
-                Ok(_) => reload(),
-                Err(failure) => error.set(Some(failure.to_string())),
-            }
-            busy.set(false);
-        });
-    })
-}
-
-#[component]
-fn PlanReview(
-    pending: RwSignal<Option<PendingPlan>>,
-    busy: RwSignal<bool>,
-    on_apply: Callback<()>,
-) -> impl IntoView {
-    view! {
-        {move || pending.get().map(|reviewed| view! {
-            <ReviewedPlanCard
-                plan=reviewed.plan
-                applying=busy.get()
-                on_apply=on_apply
-                on_cancel=Callback::new(move |()| pending.set(None))
-            />
-        })}
-    }
-}
-
-fn display_or(value: &str, fallback: &str) -> String {
-    if value.is_empty() {
-        fallback.to_string()
-    } else {
-        value.to_string()
-    }
-}
-
-fn reload() {
-    crate::app::refresh();
 }

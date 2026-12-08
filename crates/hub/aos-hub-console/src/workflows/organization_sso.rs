@@ -4,15 +4,14 @@
 //! repopulated from API responses. Domain verification operates against the
 //! exact DNS challenge revision displayed to the operator.
 
-use crate::mutation::spawn_workflow_task as spawn_local;
 use leptos::ev::SubmitEvent;
 use leptos::prelude::*;
 
-use crate::components::{CopyButton, HelpTooltip, InlineError, ReviewedPlanCard, StatusBadge};
-use crate::formatting::{decode_sso_role_map, encode_sso_role_map, SsoRoleMapEntry};
-use crate::mutation::{idempotency_key, watch_draft, PendingPlan};
-use crate::route::{ConsoleRoute, ConsoleScope};
+use crate::components::{CopyButton, HelpTooltip, InlineError, PlanReview, StatusBadge};
+use crate::formatting::{SsoRoleMapEntry, decode_sso_role_map, encode_sso_role_map};
+use crate::mutation::{PendingPlan, PlanState, idempotency_key, watch_draft};
 use crate::transport::{ApiClient, TransportError};
+use aos_hub_ui::{ConsoleRoute, ConsoleScope};
 
 use super::placements::PlacementWorkflow;
 
@@ -198,14 +197,11 @@ fn IdentityProviderForm(
             expected_resource_version: plan_version.clone(),
             idempotency_key: idempotency_key.clone(),
         };
-        plan(
+        PlanState::from_signals(pending, error, busy).begin(
             plan_client.clone(),
             aos_hub_api::IDENTITY_SERVICE_PLAN_SET_IDENTITY_PROVIDER_PATH,
             request,
             idempotency_key,
-            pending,
-            error,
-            busy,
             Some(draft_epoch),
         );
     };
@@ -219,30 +215,23 @@ fn IdentityProviderForm(
             expected_resource_version: remove_version.clone(),
             idempotency_key: idempotency_key.clone(),
         };
-        plan(
+        PlanState::from_signals(remove_pending, error, busy).begin(
             remove_client.clone(),
             aos_hub_api::IDENTITY_SERVICE_PLAN_REMOVE_IDENTITY_PROVIDER_PATH,
             request,
             idempotency_key,
-            remove_pending,
-            error,
-            busy,
             None,
         );
     };
-    let on_apply = apply::<aos_hub_api::IdentityProviderResponse>(
+    let on_apply = PlanState::from_signals(pending, error, busy)
+        .apply_topology::<aos_hub_api::IdentityProviderResponse>(
         client.clone(),
         aos_hub_api::IDENTITY_SERVICE_SET_IDENTITY_PROVIDER_PATH,
-        pending,
-        error,
-        busy,
     );
-    let remove_apply = apply::<aos_hub_api::DeleteTopologyResourceResponse>(
+    let remove_apply = PlanState::from_signals(remove_pending, error, busy)
+        .apply_topology::<aos_hub_api::DeleteTopologyResourceResponse>(
         client,
         aos_hub_api::IDENTITY_SERVICE_REMOVE_IDENTITY_PROVIDER_PATH,
-        remove_pending,
-        error,
-        busy,
     );
 
     view! {
@@ -471,23 +460,18 @@ fn DomainClaim(client: ApiClient, organization: String) -> impl IntoView {
             expected_resource_version: "absent".to_string(),
             idempotency_key: idempotency_key.clone(),
         };
-        plan(
+        PlanState::from_signals(pending, error, busy).begin(
             plan_client.clone(),
             aos_hub_api::IDENTITY_SERVICE_PLAN_CLAIM_ORGANIZATION_DOMAIN_PATH,
             request,
             idempotency_key,
-            pending,
-            error,
-            busy,
             Some(draft_epoch),
         );
     };
-    let on_apply = apply::<aos_hub_api::OrganizationDomainResponse>(
+    let on_apply = PlanState::from_signals(pending, error, busy)
+        .apply_topology::<aos_hub_api::OrganizationDomainResponse>(
         client,
         aos_hub_api::IDENTITY_SERVICE_CLAIM_ORGANIZATION_DOMAIN_PATH,
-        pending,
-        error,
-        busy,
     );
 
     view! {
@@ -516,14 +500,11 @@ fn OrganizationDomainCard(
             expected_resource_version: verify_domain.resource_version.clone(),
             idempotency_key: idempotency_key.clone(),
         };
-        plan(
+        PlanState::from_signals(verify_pending, error, busy).begin(
             verify_client.clone(),
             aos_hub_api::IDENTITY_SERVICE_PLAN_VERIFY_ORGANIZATION_DOMAIN_PATH,
             request,
             idempotency_key,
-            verify_pending,
-            error,
-            busy,
             None,
         );
     };
@@ -537,14 +518,11 @@ fn OrganizationDomainCard(
             expected_resource_version: rotate_domain.resource_version.clone(),
             idempotency_key: idempotency_key.clone(),
         };
-        plan(
+        PlanState::from_signals(rotate_pending, error, busy).begin(
             rotate_client.clone(),
             aos_hub_api::IDENTITY_SERVICE_PLAN_CLAIM_ORGANIZATION_DOMAIN_PATH,
             request,
             idempotency_key,
-            rotate_pending,
-            error,
-            busy,
             None,
         );
     };
@@ -558,37 +536,28 @@ fn OrganizationDomainCard(
             expected_resource_version: release_domain.resource_version.clone(),
             idempotency_key: idempotency_key.clone(),
         };
-        plan(
+        PlanState::from_signals(release_pending, error, busy).begin(
             release_client.clone(),
             aos_hub_api::IDENTITY_SERVICE_PLAN_RELEASE_ORGANIZATION_DOMAIN_PATH,
             request,
             idempotency_key,
-            release_pending,
-            error,
-            busy,
             None,
         );
     };
-    let verify_apply = apply::<aos_hub_api::OrganizationDomainResponse>(
+    let verify_apply = PlanState::from_signals(verify_pending, error, busy)
+        .apply_topology::<aos_hub_api::OrganizationDomainResponse>(
         client.clone(),
         aos_hub_api::IDENTITY_SERVICE_VERIFY_ORGANIZATION_DOMAIN_PATH,
-        verify_pending,
-        error,
-        busy,
     );
-    let rotate_apply = apply::<aos_hub_api::OrganizationDomainResponse>(
+    let rotate_apply = PlanState::from_signals(rotate_pending, error, busy)
+        .apply_topology::<aos_hub_api::OrganizationDomainResponse>(
         client.clone(),
         aos_hub_api::IDENTITY_SERVICE_CLAIM_ORGANIZATION_DOMAIN_PATH,
-        rotate_pending,
-        error,
-        busy,
     );
-    let release_apply = apply::<aos_hub_api::DeleteTopologyResourceResponse>(
+    let release_apply = PlanState::from_signals(release_pending, error, busy)
+        .apply_topology::<aos_hub_api::DeleteTopologyResourceResponse>(
         client,
         aos_hub_api::IDENTITY_SERVICE_RELEASE_ORGANIZATION_DOMAIN_PATH,
-        release_pending,
-        error,
-        busy,
     );
     let pending_state = domain.state == "pending";
     let record_name = domain.domain.clone();
@@ -630,87 +599,6 @@ fn OrganizationDomainCard(
     }
 }
 
-#[component]
-fn PlanReview(
-    pending: RwSignal<Option<PendingPlan>>,
-    error: RwSignal<Option<String>>,
-    busy: RwSignal<bool>,
-    on_apply: Callback<()>,
-) -> impl IntoView {
-    view! {
-        {move || error.get().map(|detail| view! { <InlineError detail=detail/> })}
-        {move || pending.get().map(|reviewed| view! { <ReviewedPlanCard plan=reviewed.plan applying=busy.get() on_apply=on_apply on_cancel=Callback::new(move |()| pending.set(None))/> })}
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn plan<Req>(
-    client: ApiClient,
-    path: &'static str,
-    request: Req,
-    idempotency_key: String,
-    pending: RwSignal<Option<PendingPlan>>,
-    error: RwSignal<Option<String>>,
-    busy: RwSignal<bool>,
-    draft_epoch: Option<RwSignal<u64>>,
-) where
-    Req: serde::Serialize + 'static,
-{
-    let planned_epoch = draft_epoch.map(|epoch| epoch.get_untracked());
-    busy.set(true);
-    error.set(None);
-    spawn_local(async move {
-        let result = client
-            .call::<_, aos_hub_api::TopologyPlanResponse>(path, &request)
-            .await
-            .map_err(|failure| failure.to_string())
-            .and_then(|response| PendingPlan::from_response(response, idempotency_key));
-        let is_current = draft_epoch
-            .zip(planned_epoch)
-            .is_none_or(|(epoch, planned)| epoch.get_untracked() == planned);
-        if is_current {
-            match result {
-                Ok(reviewed) => pending.set(Some(reviewed)),
-                Err(detail) => error.set(Some(detail)),
-            }
-        }
-        busy.set(false);
-    });
-}
-
-fn apply<Resp>(
-    client: ApiClient,
-    path: &'static str,
-    pending: RwSignal<Option<PendingPlan>>,
-    error: RwSignal<Option<String>>,
-    busy: RwSignal<bool>,
-) -> Callback<()>
-where
-    Resp: serde::de::DeserializeOwned + 'static,
-{
-    Callback::new(move |()| {
-        let Some(reviewed) = pending.get_untracked() else {
-            return;
-        };
-        let client = client.clone();
-        busy.set(true);
-        spawn_local(async move {
-            match client
-                .call::<_, Resp>(path, &reviewed.topology_apply())
-                .await
-            {
-                Ok(_) => reload(),
-                Err(failure) => error.set(Some(failure.to_string())),
-            }
-            busy.set(false);
-        });
-    })
-}
-
 fn existing_client_secret(provider: Option<&aos_hub_api::IdentityProvider>) -> bool {
     provider.is_some_and(|value| value.client_secret_configured)
-}
-
-fn reload() {
-    crate::app::refresh();
 }

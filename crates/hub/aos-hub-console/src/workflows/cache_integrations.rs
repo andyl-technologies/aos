@@ -7,8 +7,8 @@
 use leptos::prelude::*;
 
 use crate::components::{HelpTooltip, InlineError, StatusBadge};
-use crate::route::{ConsoleRoute, ConsoleScope};
 use crate::transport::ApiClient;
+use aos_hub_ui::{ConsoleRoute, ConsoleScope};
 
 use super::access_tokens::{AccessTokenSurface, AccessTokenWorkflow};
 use super::cache_gc::CacheGcWorkflow;
