@@ -84,4 +84,27 @@ mod tests {
         assert_eq!(retry, Ok(Err("retain job for retry")));
         assert_eq!(executions.get(), 2);
     }
+
+    #[test]
+    fn wrangler_queue_message_retention_is_strictly_below_db_deduplication_retention() {
+        let parsed: toml::Value = toml::from_str(include_str!("../wrangler.toml")).unwrap();
+        let consumers = parsed["queues"]["consumers"].as_array().unwrap();
+        assert!(!consumers.is_empty());
+        for consumer in consumers {
+            let retention = consumer["message_retention_period"]
+                .as_integer()
+                .expect("every queue consumer must declare explicit message_retention_period");
+            assert!(retention > 0);
+            assert!(
+                retention <= aos_hub_db::db::retention_prune::MAX_WORKER_QUEUE_RETENTION_SECS,
+                "queue retention {retention}s exceeds max allowed {}s",
+                aos_hub_db::db::retention_prune::MAX_WORKER_QUEUE_RETENTION_SECS
+            );
+            assert!(
+                retention < aos_hub_db::db::retention_prune::DEFAULT_OPERATIONAL_RETENTION_SECS,
+                "queue retention {retention}s must be strictly less than DB deduplication retention {}s",
+                aos_hub_db::db::retention_prune::DEFAULT_OPERATIONAL_RETENTION_SECS
+            );
+        }
+    }
 }

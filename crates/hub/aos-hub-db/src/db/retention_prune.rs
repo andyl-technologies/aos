@@ -23,6 +23,19 @@ pub const MAX_PRUNE_BATCH_SIZE: i64 = 10_000;
 /// Default retention window for expired operational records (14 days).
 pub const DEFAULT_OPERATIONAL_RETENTION_SECS: i64 = 14 * 86_400;
 
+/// Maximum permitted queue message retention window for Worker jobs (7 days).
+///
+/// Must remain strictly smaller than [`DEFAULT_OPERATIONAL_RETENTION_SECS`]
+/// (14 days) so `worker_job_executions` deduplication rows are never pruned
+/// while a duplicate or retried queue message for the same `operation_id` can
+/// still be delivered.
+pub const MAX_WORKER_QUEUE_RETENTION_SECS: i64 = 7 * 86_400;
+
+/// Explicit queue message retention period configured in `wrangler.toml`
+/// (4 days = 345,600 seconds), strictly bounded below
+/// [`MAX_WORKER_QUEUE_RETENTION_SECS`] and [`DEFAULT_OPERATIONAL_RETENTION_SECS`].
+pub const WORKER_QUEUE_MESSAGE_RETENTION_SECS: i64 = 4 * 86_400;
+
 /// Default retention window for terminal GC evidence and plans (30 days).
 pub const DEFAULT_GC_RETENTION_SECS: i64 = 30 * 86_400;
 

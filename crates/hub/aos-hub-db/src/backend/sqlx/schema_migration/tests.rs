@@ -93,9 +93,11 @@ async fn divergent_master_two_refuses_without_any_write() {
 
     let error = backend.migrate_schema().await.unwrap_err();
 
-    assert!(error
-        .to_string()
-        .contains("explicitly initialize a new canonical database"));
+    assert!(
+        error
+            .to_string()
+            .contains("explicitly initialize a new canonical database")
+    );
     assert_eq!(fingerprint(&backend).await, before);
 }
 
@@ -247,6 +249,65 @@ async fn forward_migration_upgrades_matching_identity_from_earlier_versions_pres
         let before = fingerprint(&backend).await;
         backend.migrate_schema().await.unwrap();
         assert_eq!(fingerprint(&backend).await, before);
+    }
+}
+
+#[tokio::test]
+async fn forward_migration_upgrades_lineage_prefix_and_legacy_versioned_identities() {
+    let prior_version = MIGRATIONS.len().saturating_sub(1);
+    for prior_identity in [
+        crate::db::SCHEMA_LINEAGE.to_string(),
+        format!("{}/{prior_version}", crate::db::SCHEMA_LINEAGE),
+    ] {
+        let backend = SqlxBackend::connect_sqlite(":memory:").await.unwrap();
+        seed(
+            &backend,
+            &MIGRATIONS[..prior_version],
+            i64::try_from(prior_version).unwrap(),
+        )
+        .await;
+        backend
+            .execute(
+                "UPDATE hub_schema_identity SET identity = ?1 WHERE identity = ?2",
+                &[
+                    crate::value::Value::Text(prior_identity.clone()),
+                    crate::value::Value::Text(HISTORICAL_SCHEMA_IDENTITY.into()),
+                ],
+            )
+            .await
+            .unwrap();
+        backend
+            .execute(
+                "INSERT INTO users (email, display_name, created_at) VALUES (?1, ?2, ?3)",
+                &[
+                    crate::value::Value::Text("lineage@example.test".into()),
+                    crate::value::Value::Text("Lineage".into()),
+                    crate::value::Value::Int(1_700_000_001),
+                ],
+            )
+            .await
+            .unwrap();
+
+        backend
+            .migrate_schema()
+            .await
+            .expect("in-lineage forward migration must succeed");
+
+        let version = backend
+            .query("SELECT version FROM schema_version", &[])
+            .await
+            .unwrap();
+        assert_eq!(version[0].get::<i64>(0).unwrap(), MIGRATIONS.len() as i64);
+        let identity = backend
+            .query("SELECT identity FROM hub_schema_identity", &[])
+            .await
+            .unwrap();
+        assert_eq!(identity[0].get::<String>(0).unwrap(), SCHEMA_IDENTITY);
+        let users = backend
+            .query("SELECT email FROM users ORDER BY id", &[])
+            .await
+            .unwrap();
+        assert_eq!(users[0].get::<String>(0).unwrap(), "lineage@example.test");
     }
 }
 

@@ -4,25 +4,25 @@
 //! executor state. They never infer admission from a persisted acknowledgement
 //! and never execute provider cleanup. Callers still reconcile exact SQL state.
 
-use anyhow::{ensure, Context, Result};
-use aos_hub_db::storage_authority::control::sign_authority_message;
-use aos_hub_db::storage_authority::control::verify_authority_message;
+use anyhow::{Context, Result, ensure};
+use aos_hub_db::storage_authority::PhysicalStorageAuthorityId;
+use aos_hub_db::storage_authority::StorageAuthorityRemoteWatermark;
+use aos_hub_db::storage_authority::control::MAX_AUTHORITY_CONTROL_BYTES;
+use aos_hub_db::storage_authority::control::STORAGE_AUTHORITY_CONTROL_PATH;
 use aos_hub_db::storage_authority::control::StorageAuthorityDeniedTransition;
 use aos_hub_db::storage_authority::control::StorageAuthorityOperation;
 use aos_hub_db::storage_authority::control::StorageAuthorityPublication;
 use aos_hub_db::storage_authority::control::StorageAuthorityRequest;
 use aos_hub_db::storage_authority::control::StorageAuthorityResponse;
-use aos_hub_db::storage_authority::control::MAX_AUTHORITY_CONTROL_BYTES;
-use aos_hub_db::storage_authority::control::STORAGE_AUTHORITY_CONTROL_PATH;
-use aos_hub_db::storage_authority::PhysicalStorageAuthorityId;
-use aos_hub_db::storage_authority::StorageAuthorityRemoteWatermark;
+use aos_hub_db::storage_authority::control::sign_authority_message;
+use aos_hub_db::storage_authority::control::verify_authority_message;
 use aos_hub_db::storage_work::STORAGE_WORK_SIGNATURE_HEADER;
 
 use super::RemoteStorageWorkClient;
 
 mod reconcile;
 
-pub use reconcile::StorageAuthorityControlSynchronization;
+pub use reconcile::{StorageAuthorityControlSynchronization, StorageAuthorityIssuerTarget};
 
 impl RemoteStorageWorkClient {
     /// Delivers the current reviewed denial from an exact fresh remote observation.

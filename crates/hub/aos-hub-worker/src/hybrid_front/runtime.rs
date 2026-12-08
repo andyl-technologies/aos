@@ -21,10 +21,12 @@ pub(crate) async fn proxy(request: Request, env: &Env, phase: Option<&str>) -> R
         .map_err(|error| worker::Error::RustError(error.to_string()))?;
     let headers = header_map(request.headers())?;
     let deployment = env.var("HUB_DEPLOYMENT_ID")?.to_string();
+    let request_revision = super::BrowseCacheRevision::from_headers(&headers);
     let key = if phase.is_none() && request.inner().body().is_none() {
         super::request_key(
             &deployment,
             aos_hub_service::web::assets::asset_version(),
+            request_revision,
             &method,
             &url,
             &headers,
@@ -157,13 +159,39 @@ async fn write_cache(key: &str, response: &mut Response) -> Result<()> {
         // Streamed storage delivery has its own post-authorization cache.
         ResponseBody::Stream(_) => return Ok(()),
     };
-    let Some(age) = super::response_age(
-        response.status_code(),
-        &header_map(response.headers())?,
-        body_size,
-    ) else {
+    let response_headers = header_map(response.headers())?;
+    let Some(age) = super::response_age(response.status_code(), &response_headers, body_size)
+    else {
         return Ok(());
     };
+    let response_revision = super::BrowseCacheRevision::from_headers(&response_headers);
+    // If the origin explicitly attaches a publication or visibility revision
+    // header, refuse to store under an unversioned key without re-keying so
+    // stale revisions are never served across visibility/publication changes.
+    if response_revision.publication.is_some() || response_revision.visibility.is_some() {
+        let mut scoped_key = key.to_owned();
+        if let Some(publication) = response_revision.publication {
+            scoped_key.push_str("/pub/");
+            scoped_key.push_str(&hex::encode(Sha256::digest(publication.as_bytes())));
+        }
+        if let Some(visibility) = response_revision.visibility {
+            scoped_key.push_str("/vis/");
+            scoped_key.push_str(&hex::encode(Sha256::digest(visibility.as_bytes())));
+        }
+        let cached = response.cloned()?;
+        let headers = cached.headers().clone();
+        headers.set(
+            CACHE_EXPIRY_HEADER,
+            &aos_hub_model::clock::now_unix_secs()
+                .saturating_add(age)
+                .to_string(),
+        )?;
+        let cached = cached.with_headers(headers);
+        if let Err(error) = Cache::default().put(&scoped_key, cached).await {
+            worker::console_error!("hybrid_public_cache_write_failed: {error}");
+        }
+        return Ok(());
+    }
     let cached = response.cloned()?;
     let headers = cached.headers().clone();
     headers.set(

@@ -1,24 +1,24 @@
 //! Actual root Plan/Apply derivation, private file custody and protected hydration races.
 
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use aos_hub_api::hub_v1 as pb;
 use aos_hub_db::db::NewBindingWriteRevision;
 use aos_hub_db::db::TokenAuth;
 use aos_hub_db::storage_authority::lease::BoundedLeaseRevocationPolicy;
 use aos_hub_db::storage_authority::lease::LeaseInteger;
+use aos_hub_db::storage_work::STORAGE_BINDING_CONTROL_PATH;
+use aos_hub_db::storage_work::STORAGE_WORK_SIGNATURE_HEADER;
 use aos_hub_db::storage_work::StorageBindingAcknowledgement;
 use aos_hub_db::storage_work::StorageBindingControl;
 use aos_hub_db::storage_work::StorageWorkKey;
-use aos_hub_db::storage_work::STORAGE_BINDING_CONTROL_PATH;
-use aos_hub_db::storage_work::STORAGE_WORK_SIGNATURE_HEADER;
 use aos_hub_model::secret_version::ResolvedSecretVersion;
 use aos_hub_model::secret_version::SecretVersionResolver;
 use aos_hub_native::auth::jwt::JwtKeys;
 use aos_hub_native::domain::{Permission, Principal, Scope};
 use aos_hub_service::service::RpcService;
-use axum::{body::Bytes, http::HeaderMap, routing::post, Router};
+use axum::{Router, body::Bytes, http::HeaderMap, routing::post};
 
 use super::*;
 
@@ -347,14 +347,12 @@ async fn fixture_with_material(db: Database, purposes: &[&str], material: &[u8])
         },
         hub_root: issuer_root.join("hub"),
         hub_sqlite_file: None,
-        policy: BoundedLeaseRevocationPolicy {
-            timing_profile: LeaseTimingProfile {
-                profile_id: "explicit-test-policy".into(),
-                review_digest: "5".repeat(64),
-                maximum_lifetime: LeaseInteger::new(30).unwrap(),
-                maximum_clock_uncertainty: LeaseInteger::new(4).unwrap(),
-            },
-        },
+        policy: BoundedLeaseRevocationPolicy::new(LeaseTimingProfile {
+            profile_id: "explicit-test-policy".into(),
+            review_digest: "5".repeat(64),
+            maximum_lifetime: LeaseInteger::new(30).unwrap(),
+            maximum_clock_uncertainty: LeaseInteger::new(4).unwrap(),
+        }),
         clock_uncertainty: LeaseInteger::new(2).unwrap(),
         clock_commit_latency: LeaseInteger::new(1).unwrap(),
         clock_recovery: None,
@@ -443,28 +441,32 @@ async fn actual_root_decisions_export_exact_cohorts_and_private_canonical_public
     );
 
     let authority = PhysicalStorageAuthorityId::parse(AUTHORITY).unwrap();
-    assert!(derive(
-        &fixture.db,
-        "qualification-deployment",
-        &authority,
-        "bootstrap-association",
-        &fixture.configuration,
-        &fixture.public_key,
-        "managed/binding/production"
-    )
-    .await
-    .is_err());
-    assert!(derive(
-        &fixture.db,
-        "qualification-deployment",
-        &authority,
-        "bootstrap-association",
-        &fixture.configuration,
-        &fixture.public_key,
-        "other/.aos-direct-qualification"
-    )
-    .await
-    .is_err());
+    assert!(
+        derive(
+            &fixture.db,
+            "qualification-deployment",
+            &authority,
+            "bootstrap-association",
+            &fixture.configuration,
+            &fixture.public_key,
+            "managed/binding/production"
+        )
+        .await
+        .is_err()
+    );
+    assert!(
+        derive(
+            &fixture.db,
+            "qualification-deployment",
+            &authority,
+            "bootstrap-association",
+            &fixture.configuration,
+            &fixture.public_key,
+            "other/.aos-direct-qualification"
+        )
+        .await
+        .is_err()
+    );
     let mut changed = value.clone();
     changed.write_cohort.association.binding_stable_id = "other-binding".into();
     assert!(changed.validate().is_err());
@@ -494,10 +496,12 @@ async fn existing_sqlite_attachment_rejects_missing_foreign_schema_and_all_mutat
     let _writer = Database::open(&path).await.unwrap();
     let before = std::fs::read(&path).unwrap();
     let reader = open_existing(path.to_str().unwrap()).await.unwrap();
-    assert!(reader
-        .create_user("forbidden@example.test", None)
-        .await
-        .is_err());
+    assert!(
+        reader
+            .create_user("forbidden@example.test", None)
+            .await
+            .is_err()
+    );
     assert_eq!(std::fs::read(&path).unwrap(), before);
     let connection = rusqlite::Connection::open(&path).unwrap();
     connection
@@ -507,16 +511,20 @@ async fn existing_sqlite_attachment_rejects_missing_foreign_schema_and_all_mutat
     let symlink = directory.path().join("linked");
     std::os::unix::fs::symlink(directory.path(), &symlink).unwrap();
     let relative = relative_private_directory(&directory);
-    assert!(custody::publish_directory(
-        &relative.join("linked/export"),
-        &[("metadata.json", b"{}".to_vec())]
-    )
-    .is_err());
-    assert!(custody::publish_directory(
-        &relative.join("oversized"),
-        &[("metadata.json", vec![0; MAX_DOCUMENT_BYTES + 1])]
-    )
-    .is_err());
+    assert!(
+        custody::publish_directory(
+            &relative.join("linked/export"),
+            &[("metadata.json", b"{}".to_vec())]
+        )
+        .is_err()
+    );
+    assert!(
+        custody::publish_directory(
+            &relative.join("oversized"),
+            &[("metadata.json", vec![0; MAX_DOCUMENT_BYTES + 1])]
+        )
+        .is_err()
+    );
     assert!(!directory.path().join("oversized").exists());
 }
 
@@ -660,7 +668,9 @@ async fn protected_client(
     // This bin's test process owns only these fixture HTTP clients; no production
     // trust store or unrelated test runner receives the disposable CA.
     // SAFETY: test-only environment mutation serialized by test setup.
-    unsafe { std::env::set_var("SSL_CERT_FILE", files.join("hub-hybrid-fleet-ca.crt")); }
+    unsafe {
+        std::env::set_var("SSL_CERT_FILE", files.join("hub-hybrid-fleet-ca.crt"));
+    }
     let client =
         RemoteStorageWorkClient::new(&origin, "qualification-deployment".into(), KEY).unwrap();
     (client, publishes, revokes, server)
@@ -700,15 +710,19 @@ async fn actual_protected_hydration_acknowledges_pins_and_revokes_both_sql_races
             _ => {
                 assert!(result.is_err());
                 assert_eq!(revoked.load(Ordering::SeqCst), 1);
-                assert!(client
-                    .acknowledged_binding_snapshot(fixture.binding_id)
-                    .is_err());
+                assert!(
+                    client
+                        .acknowledged_binding_snapshot(fixture.binding_id)
+                        .is_err()
+                );
             }
         }
         server.abort();
     }
     // SAFETY: test-only environment mutation serialized by test setup.
-    unsafe { std::env::remove_var("SSL_CERT_FILE"); }
+    unsafe {
+        std::env::remove_var("SSL_CERT_FILE");
+    }
 }
 
 #[cfg(feature = "postgres")]
@@ -762,10 +776,12 @@ async fn postgres_operator_role_derives_and_hydrates_with_only_selected_table_re
     .unwrap();
     assert_eq!(derived.publication, value.publication);
     assert_eq!(derived.selector, value.selector);
-    assert!(reader
-        .create_user("forbidden-pg@example.test", None)
-        .await
-        .is_err());
+    assert!(
+        reader
+            .create_user("forbidden-pg@example.test", None)
+            .await
+            .is_err()
+    );
     let (client, published, revoked, server) = protected_client(&fixture, Fault::None).await;
     let receipt = hydrate(&reader, &value, &client, &MaterialResolver)
         .await
@@ -785,7 +801,9 @@ async fn postgres_operator_role_derives_and_hydrates_with_only_selected_table_re
         .await
         .unwrap();
     // SAFETY: test-only environment mutation serialized by test setup.
-    unsafe { std::env::remove_var("SSL_CERT_FILE"); }
+    unsafe {
+        std::env::remove_var("SSL_CERT_FILE");
+    }
 }
 
 #[tokio::test]
@@ -811,10 +829,12 @@ async fn stale_export_refuses_hydration_before_any_protected_publication() {
     )
     .unwrap();
     let result = hydrate(&fixture.db, &value, &client, &MaterialResolver).await;
-    assert!(result
-        .unwrap_err()
-        .to_string()
-        .contains("no longer current and validated"));
+    assert!(
+        result
+            .unwrap_err()
+            .to_string()
+            .contains("no longer current and validated")
+    );
 }
 
 #[path = "list_cohort_tests.rs"]

@@ -16,8 +16,11 @@ impl Database {
         );
         let identity: String = rows[0].get(0)?;
         anyhow::ensure!(
-            identity == SCHEMA_IDENTITY,
-            "unsupported Hub schema identity '{identity}'; expected '{SCHEMA_IDENTITY}'"
+            crate::backend::schema_lineage::is_compatible_serving_identity(
+                &identity,
+                MIGRATIONS.len()
+            ),
+            "unsupported Hub schema identity '{identity}'; expected lineage '{SCHEMA_LINEAGE}'"
         );
         Ok(())
     }

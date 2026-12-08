@@ -3,9 +3,9 @@
 use std::os::unix::fs::PermissionsExt as _;
 
 use super::*;
-use crate::authority_journal::tests::{cohort, integer, profile, publication, Fixture};
-use aos_hub_db::storage_authority::lease::control::IssuerOperation;
+use crate::authority_journal::tests::{Fixture, cohort, integer, profile, publication};
 use aos_hub_db::storage_authority::lease::BoundedLeaseRevocationPolicy;
+use aos_hub_db::storage_authority::lease::control::IssuerOperation;
 
 struct Recording {
     _directory: tempfile::TempDir,
@@ -26,9 +26,7 @@ impl Recording {
             installation: fixture.marker.clone(),
             hub_root: fixture.boundary.hub_root.clone(),
             hub_sqlite_file: None,
-            policy: BoundedLeaseRevocationPolicy {
-                timing_profile: profile(),
-            },
+            policy: BoundedLeaseRevocationPolicy::new(profile()),
             clock_uncertainty: integer(0),
             clock_commit_latency: integer(1),
             clock_recovery: None,
@@ -195,10 +193,12 @@ fn abandoned_request_with_late_owned_work_cannot_claim_a_drained_footer() {
             .any(|row| row["event"] == "request_abandoned"
                 && row["fields"]["settlement"] == "unknown")
     );
-    assert!(!recording
-        .rows()
-        .iter()
-        .any(|row| row["event"] == "finished"));
+    assert!(
+        !recording
+            .rows()
+            .iter()
+            .any(|row| row["event"] == "finished")
+    );
     drop(retained_by_blocking_work);
 }
 
@@ -258,9 +258,10 @@ async fn actual_server_gate_wait_is_observed_without_changing_current_reply() {
         .find(|row| row["event"] == "gate_acquired")
         .unwrap();
     assert!(queue["fields"]["queueWaitNs"].as_u64().unwrap() >= 20_000_000);
-    assert!(rows
-        .iter()
-        .any(|row| row["event"] == "signature" && row["fields"]["purpose"] == "reply"));
+    assert!(
+        rows.iter()
+            .any(|row| row["event"] == "signature" && row["fields"]["purpose"] == "reply")
+    );
     assert!(rows
         .iter()
         .any(|row| row["event"] == "request_completed" && row["fields"]["outcome"] == "success"));

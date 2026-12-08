@@ -29,16 +29,17 @@ use anyhow::{Context, Result};
 use rand::Rng as _;
 use zeroize::Zeroizing;
 
+pub use aos_hub_model::auth::seal::AesGcmSealer;
+pub use aos_hub_model::auth::seal::DEFAULT_KEY_ID;
+pub use aos_hub_model::auth::seal::KEY_LEN;
+pub use aos_hub_model::auth::seal::SecretSealer;
+pub use aos_hub_model::auth::seal::XorSealer;
+pub use aos_hub_model::auth::seal::derived_key_id;
 pub use aos_hub_model::auth::seal::dev_sealer;
 pub use aos_hub_model::auth::seal::parse_key;
 pub use aos_hub_model::auth::seal::parse_keyring_or_single_key;
 pub use aos_hub_model::auth::seal::sealed_key_id;
 pub use aos_hub_model::auth::seal::validate_key_id;
-pub use aos_hub_model::auth::seal::AesGcmSealer;
-pub use aos_hub_model::auth::seal::SecretSealer;
-pub use aos_hub_model::auth::seal::XorSealer;
-pub use aos_hub_model::auth::seal::DEFAULT_KEY_ID;
-pub use aos_hub_model::auth::seal::KEY_LEN;
 
 const MAX_SECRET_FILE_BYTES: u64 = 1024 * 1024;
 
@@ -165,19 +166,34 @@ pub fn write_private_file_if_missing(path: &Path, bytes: &[u8]) -> Result<bool> 
 ///
 /// Returns an error if reading/writing the database fails, or if any row
 /// cannot be unsealed by `decrypt_sealer` or re-sealed by `encrypt_sealer`.
+fn row_is_already_current(sealed: &str, encrypt_sealer: &dyn SecretSealer, force: bool) -> bool {
+    if force {
+        return false;
+    }
+    let Some(target_kid) = encrypt_sealer.active_key_id() else {
+        return false;
+    };
+    if sealed_key_id(sealed) != Some(target_kid) {
+        return false;
+    }
+    // Never blindly skip rows carrying the ambiguous legacy `"default"` label:
+    // verify `encrypt_sealer` can actually decrypt the row before treating it
+    // as current.
+    target_kid != DEFAULT_KEY_ID || encrypt_sealer.unseal(sealed).is_ok()
+}
+
 pub async fn reseal_database_secrets(
     db: &crate::db::Database,
     decrypt_sealer: &dyn SecretSealer,
     encrypt_sealer: &dyn SecretSealer,
     force: bool,
 ) -> Result<ResealReport> {
-    let target_kid = encrypt_sealer.active_key_id();
     let mut report = ResealReport::default();
 
     // 1. Re-seal OIDC IdP client secrets.
     let idp_rows = db.list_sealed_idp_secrets().await?;
     for (org_id, sealed, resource_version) in idp_rows {
-        if !force && target_kid.is_some() && sealed_key_id(&sealed) == target_kid {
+        if row_is_already_current(&sealed, encrypt_sealer, force) {
             report.already_current += 1;
             continue;
         }
@@ -199,7 +215,7 @@ pub async fn reseal_database_secrets(
 
     // 2. Re-seal the per-instance draft-signing key, if initialized.
     if let Some(sealed) = db.sealed_draft_signing_key().await? {
-        if !force && target_kid.is_some() && sealed_key_id(&sealed) == target_kid {
+        if row_is_already_current(&sealed, encrypt_sealer, force) {
             report.already_current += 1;
         } else {
             let plaintext = decrypt_sealer
@@ -219,7 +235,7 @@ pub async fn reseal_database_secrets(
     // 3. Re-seal live invitation recovery secrets.
     let invitation_rows = db.list_sealed_invitation_secrets().await?;
     for (invitation_id, sealed) in invitation_rows {
-        if !force && target_kid.is_some() && sealed_key_id(&sealed) == target_kid {
+        if row_is_already_current(&sealed, encrypt_sealer, force) {
             report.already_current += 1;
             continue;
         }
@@ -779,7 +795,9 @@ mod tests {
         let root = dir.path();
         // No env override for this test.
         // SAFETY: test-only environment mutation serialized by test setup.
-        unsafe { std::env::remove_var("AOS_HUB_SECRET_KEY_FILE"); }
+        unsafe {
+            std::env::remove_var("AOS_HUB_SECRET_KEY_FILE");
+        }
 
         let first = instance_sealer(root).unwrap();
         let sealed = first.seal("persisted").unwrap();
@@ -803,7 +821,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn secret_reader_rejects_symlinks_and_group_permissions() {
-        use std::os::unix::fs::{symlink, PermissionsExt as _};
+        use std::os::unix::fs::{PermissionsExt as _, symlink};
 
         let dir = private_tempdir();
         let key = dir.path().join("key");
@@ -853,7 +871,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn secret_reader_rejects_a_symlinked_parent() {
-        use std::os::unix::fs::{symlink, PermissionsExt as _};
+        use std::os::unix::fs::{PermissionsExt as _, symlink};
 
         let dir = private_tempdir();
         let private = dir.path().join("private");
@@ -882,7 +900,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn secret_reader_rejects_an_intermediate_symlink_component() {
-        use std::os::unix::fs::{symlink, PermissionsExt as _};
+        use std::os::unix::fs::{PermissionsExt as _, symlink};
 
         let dir = private_tempdir();
         let private = dir.path().join("private");
@@ -905,7 +923,9 @@ mod tests {
         use std::sync::{Arc, Barrier};
 
         // SAFETY: test-only environment mutation serialized by test setup.
-        unsafe { std::env::remove_var("AOS_HUB_SECRET_KEY_FILE"); }
+        unsafe {
+            std::env::remove_var("AOS_HUB_SECRET_KEY_FILE");
+        }
         let dir = private_tempdir();
         let root = dir.path().to_path_buf();
         let barrier = Arc::new(Barrier::new(8));
@@ -929,7 +949,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn secret_reader_never_follows_a_racing_symlink() {
-        use std::os::unix::fs::{symlink, PermissionsExt as _};
+        use std::os::unix::fs::{PermissionsExt as _, symlink};
         use std::sync::{Arc, Barrier};
 
         let dir = private_tempdir();
@@ -1154,10 +1174,8 @@ mod tests {
         assert_eq!(report.skipped_concurrent, 0);
 
         // Retire k1 completely: k2_only must unseal all live secrets identically.
-        let (rotated_key, rotated_pub) = db
-            .get_or_create_draft_signing_key(&k2_only)
-            .await
-            .unwrap();
+        let (rotated_key, rotated_pub) =
+            db.get_or_create_draft_signing_key(&k2_only).await.unwrap();
         assert_eq!(rotated_key.to_bytes(), original_key.to_bytes());
         assert_eq!(rotated_pub, original_pub);
 
@@ -1183,14 +1201,16 @@ mod tests {
         assert_eq!(k2_only.unseal(idp_enc).unwrap(), "idp-secret");
 
         // Stale CAS updates must return false and preserve persisted secrets.
-        assert!(!db
-            .reseal_draft_signing_key("stale-ciphertext", "clobber")
-            .await
-            .unwrap());
-        assert!(!db
-            .reseal_invitation_secret(inv1, "stale-ciphertext", "clobber")
-            .await
-            .unwrap());
+        assert!(
+            !db.reseal_draft_signing_key("stale-ciphertext", "clobber")
+                .await
+                .unwrap()
+        );
+        assert!(
+            !db.reseal_invitation_secret(inv1, "stale-ciphertext", "clobber")
+                .await
+                .unwrap()
+        );
 
         // Second reseal pass is a complete no-op across all 3 tables.
         let second = reseal_database_secrets(&db, &k2_only, &k2_only, false)
@@ -1198,6 +1218,113 @@ mod tests {
             .unwrap();
         assert_eq!(second.rotated, 0);
         assert_eq!(second.already_current, 4);
+        assert_eq!(second.skipped_concurrent, 0);
+    }
+
+    #[tokio::test]
+    async fn single_key_rotation_reseals_legacy_default_and_old_fingerprint_rows_without_skipping()
+    {
+        let dir = private_tempdir();
+        let db_path = dir.path().join("single-key-rotate.sqlite");
+        let db = crate::db::Database::open(&db_path).await.unwrap();
+        let org1 = db
+            .create_org("legacy-default", "Legacy Default")
+            .await
+            .unwrap();
+        let org2 = db.create_org("old-single", "Old Single").await.unwrap();
+
+        let old_key = [51u8; KEY_LEN];
+        let new_key = [62u8; KEY_LEN];
+        let legacy_default_sealer = AesGcmSealer::with_key_id(DEFAULT_KEY_ID, &old_key).unwrap();
+        let old_single_sealer = AesGcmSealer::new(&old_key).unwrap();
+        let new_single_sealer = AesGcmSealer::new(&new_key).unwrap();
+
+        assert_ne!(
+            old_single_sealer.active_key_id(),
+            new_single_sealer.active_key_id()
+        );
+        assert_ne!(new_single_sealer.active_key_id(), Some(DEFAULT_KEY_ID));
+
+        let make_cfg =
+            |org_id: i64, issuer: &str, secret: String| aos_hub_model::identity::IdpConfigRecord {
+                org_id,
+                issuer: issuer.into(),
+                authorization_endpoint: format!("{issuer}/auth"),
+                token_endpoint: format!("{issuer}/token"),
+                jwks_uri: format!("{issuer}/jwks"),
+                client_id: format!("cid-{org_id}"),
+                client_secret_enc: Some(secret),
+                scopes: "openid email".into(),
+                groups_claim: None,
+                role_map_json: "{}".into(),
+                allow_jit: true,
+                enforce_sso: false,
+                default_role: "viewer".into(),
+                resource_version: 1,
+                incarnation_id: None,
+                mutation_plan_id: None,
+            };
+
+        // Row 1: sealed with legacy `"v1:default:..."` under old_key.
+        db.upsert_idp_config(&make_cfg(
+            org1,
+            "https://idp-legacy.example.test",
+            legacy_default_sealer.seal("legacy-default-secret").unwrap(),
+        ))
+        .await
+        .unwrap();
+
+        // Row 2: sealed with single-key derived fingerprint under old_key.
+        db.upsert_idp_config(&make_cfg(
+            org2,
+            "https://idp-old-single.example.test",
+            old_single_sealer.seal("old-single-secret").unwrap(),
+        ))
+        .await
+        .unwrap();
+
+        // Rotate from old single key -> new single key with force = false:
+        // neither row may be skipped.
+        let report = reseal_database_secrets(&db, &old_single_sealer, &new_single_sealer, false)
+            .await
+            .unwrap();
+        assert_eq!(report.rotated, 2);
+        assert_eq!(report.already_current, 0);
+        assert_eq!(report.skipped_concurrent, 0);
+
+        let expected_new_kid = derived_key_id(&new_key);
+        let enc1 = db
+            .idp_config(org1)
+            .await
+            .unwrap()
+            .unwrap()
+            .client_secret_enc
+            .unwrap();
+        assert_eq!(sealed_key_id(&enc1), Some(expected_new_kid.as_str()));
+        assert_eq!(
+            new_single_sealer.unseal(&enc1).unwrap(),
+            "legacy-default-secret"
+        );
+
+        let enc2 = db
+            .idp_config(org2)
+            .await
+            .unwrap()
+            .unwrap()
+            .client_secret_enc
+            .unwrap();
+        assert_eq!(sealed_key_id(&enc2), Some(expected_new_kid.as_str()));
+        assert_eq!(
+            new_single_sealer.unseal(&enc2).unwrap(),
+            "old-single-secret"
+        );
+
+        // Second pass against the new single key skips both rows cleanly.
+        let second = reseal_database_secrets(&db, &new_single_sealer, &new_single_sealer, false)
+            .await
+            .unwrap();
+        assert_eq!(second.rotated, 0);
+        assert_eq!(second.already_current, 2);
         assert_eq!(second.skipped_concurrent, 0);
     }
 }

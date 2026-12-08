@@ -9,19 +9,19 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context as _, Result};
+use aos_hub_db::storage_authority::control::MAX_AUTHORITY_CONTROL_BYTES;
+use aos_hub_db::storage_authority::control::StorageAuthorityRequest;
 use aos_hub_db::storage_authority::control::sign_authority_message;
 use aos_hub_db::storage_authority::control::verify_authority_message;
-use aos_hub_db::storage_authority::control::StorageAuthorityRequest;
-use aos_hub_db::storage_authority::control::MAX_AUTHORITY_CONTROL_BYTES;
-use aos_hub_db::storage_work::StorageWorkKey;
 use aos_hub_db::storage_work::STORAGE_WORK_SIGNATURE_HEADER;
+use aos_hub_db::storage_work::StorageWorkKey;
 use futures_util::lock::{Mutex, OwnedMutexGuard};
 use serde::Serialize;
 use serde_json::Value;
 use wasm_bindgen::JsValue;
 use worker::{
-    durable_object, DurableObject, Env, Headers, Method, Request, RequestInit, Response, State,
-    Storage,
+    DurableObject, Env, Headers, Method, Request, RequestInit, Response, State, Storage,
+    durable_object,
 };
 
 use crate::hybrid_authority_state as ledger;
@@ -381,6 +381,25 @@ impl HybridAuthorityState {
             operation_digest: input_digest,
             registry_predecessor,
         };
+        let operation_receipt_value = serde_json::to_value(operation_receipt)?;
+        let denial_transition = match &issuer.operation {
+            IssuerOperation::Deny(transition) => Some(transition),
+            _ => None,
+        };
+        let already_written = if retained.is_some() {
+            ledger::reconcile_already_written_issuer_revision(
+                &mut durable,
+                publication,
+                denial_transition,
+                &issuer.installation.authority.guard_namespace_id,
+                &issuer.installation.executor_identity,
+                &operation_key,
+                &operation_receipt_value,
+            )
+            .await?
+        } else {
+            false
+        };
         let control = StorageAuthorityRequest {
             version: 1,
             deployment_id: issuer.installation.runtime_identity.clone(),
@@ -397,21 +416,23 @@ impl HybridAuthorityState {
             domain_key,
             domain,
             operation_key,
-            operation_receipt: serde_json::to_value(operation_receipt)?,
+            operation_receipt: operation_receipt_value,
         };
-        let response = ledger::handle(
-            &mut reserved,
-            &control,
-            &issuer.installation.runtime_identity,
-            &issuer.installation.authority.guard_namespace_id,
-            &issuer.installation.executor_identity,
-            aos_hub_model::clock::now_unix_secs(),
-        )
-        .await?;
-        anyhow::ensure!(
-            response.control_receipt.is_some(),
-            "registry control was not acknowledged"
-        );
+        if !already_written {
+            let response = ledger::handle(
+                &mut reserved,
+                &control,
+                &issuer.installation.runtime_identity,
+                &issuer.installation.authority.guard_namespace_id,
+                &issuer.installation.executor_identity,
+                aos_hub_model::clock::now_unix_secs(),
+            )
+            .await?;
+            anyhow::ensure!(
+                response.control_receipt.is_some(),
+                "registry control was not acknowledged"
+            );
+        }
         // An exact replay must already retain the pin. Never add a pin after an
         // unconditional replay from legacy/current SQL metadata.
         anyhow::ensure!(

@@ -10,7 +10,10 @@
 mod policy;
 mod shield;
 
-pub(crate) use policy::{delivery_key, origin_class, request_key, response_age};
+pub(crate) use policy::{
+    BrowseCacheRevision, browse_cache_key_url, browse_response_cacheable, delivery_key,
+    origin_class, request_key, response_age,
+};
 pub(crate) use shield::{OriginClass, OriginShield, Refusal, ShieldLimits};
 
 #[cfg(target_arch = "wasm32")]

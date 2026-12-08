@@ -11,23 +11,24 @@ use std::collections::{BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use anyhow::{bail, ensure, Result};
+use anyhow::{Result, bail, ensure};
+use aos_hub_db::backend::schema_lineage::is_compatible_serving_identity;
 use aos_hub_db::backend::sqlite_snapshot::{
     CompiledSqliteSnapshotCatalogue, CompiledSqliteSnapshotDisposition as Disposition,
     CompiledSqliteSnapshotObjectKind as ObjectKind,
 };
-use aos_hub_db::db::{MIGRATIONS, SCHEMA_IDENTITY};
+use aos_hub_db::db::{MIGRATIONS, MIN_SERVING_SCHEMA_VERSION, SCHEMA_IDENTITY};
 use aos_hub_db::snapshot::SnapshotSchemaManifest;
 use aos_hub_db::value::{Row, Value};
 use rusqlite::types::{ToSqlOutput, ValueRef};
 use rusqlite::{Connection, ToSql};
 use serde::Serialize;
 
+use super::VerifyCredentials;
 use super::credentials::{load_exclusions, load_trust, load_wrapping};
 use super::filesystem::{self, Directory};
 use super::scratch::ScratchProjection;
-use super::workflow::{verify_directory_projecting, CancelOnDrop, SnapshotBudget, SnapshotError};
-use super::VerifyCredentials;
+use super::workflow::{CancelOnDrop, SnapshotBudget, SnapshotError, verify_directory_projecting};
 
 /// Sanitized summary emitted after a verified snapshot restore commits.
 #[derive(Debug, Clone, Serialize)]
@@ -111,9 +112,18 @@ async fn restore_sqlite_inner(
     let exclusions =
         load_exclusions(&credentials.exclusion_files).map_err(|_| SnapshotError::Credentials)?;
 
-    let catalogue = CompiledSqliteSnapshotCatalogue::load()
-        .await
-        .map_err(|_| SnapshotError::Verification)?;
+    /// Supported canonical-serving snapshot generations eligible for direct
+    /// restore or forward-migrating restore to `MIGRATIONS.len()`. Historical
+    /// baseline generations (`3..=7`) remain excluded.
+    const RESTORABLE_SERVING_GENERATIONS: [usize; 8] = [8, 12, 13, 16, 25, 27, 28, 29];
+    let mut catalogues = BTreeMap::new();
+    for generation in RESTORABLE_SERVING_GENERATIONS {
+        budget.check()?;
+        let catalogue = CompiledSqliteSnapshotCatalogue::load_generation(generation)
+            .await
+            .map_err(|_| SnapshotError::Verification)?;
+        catalogues.insert(generation, catalogue);
+    }
 
     let staged_path = parent.join(format!(
         ".aos-restore-{}.sqlite",
@@ -123,7 +133,7 @@ async fn restore_sqlite_inner(
     let shared_stage = Arc::new(Mutex::new(None::<StagedSqliteRestore>));
     let projection = SqliteRestoreProjection {
         staged_path: staged_path.clone(),
-        catalogue: Some(catalogue),
+        catalogues,
         stage: Arc::clone(&shared_stage),
     };
 
@@ -142,18 +152,59 @@ async fn restore_sqlite_inner(
     let counts = verified.records().counts().clone();
     let expected_retained = counts.retained_rows;
     let finalize_stage = Arc::clone(&shared_stage);
+
+    let (restored_version, restored_identity) =
+        tokio::task::spawn_blocking(move || -> Result<(usize, String)> {
+            let mut guard = finalize_stage
+                .lock()
+                .map_err(|_| anyhow::anyhow!("restore stage lock poisoned"))?;
+            let stage = guard
+                .take()
+                .ok_or_else(|| anyhow::anyhow!("restore stage was not initialized"))?;
+            let restored_version = stage.version;
+            let restored_identity = stage.identity.clone();
+            stage.verify_and_commit(expected_retained)?;
+            Ok((restored_version, restored_identity))
+        })
+        .await
+        .map_err(|error| {
+            tracing::error!(
+                error = %error,
+                "SQLite snapshot restore finalization task panicked or was cancelled"
+            );
+            SnapshotError::Output
+        })?
+        .map_err(|error| {
+            tracing::error!(
+                error = %format!("{error:#}"),
+                "SQLite snapshot restore verification or commit failed"
+            );
+            SnapshotError::Output
+        })?;
+
+    // If the verified archive came from an older generation within the
+    // canonical serving lineage, migrate the staged database forward to
+    // `MIGRATIONS.len()` before publishing it at `destination_sqlite`.
+    if restored_version < MIGRATIONS.len() || restored_identity != SCHEMA_IDENTITY {
+        budget.check()?;
+        let migrated = aos_hub_db::db::Database::open(&staged_path)
+            .await
+            .map_err(|error| {
+                tracing::error!(
+                    error = %format!("{error:#}"),
+                    from_version = restored_version,
+                    to_version = MIGRATIONS.len(),
+                    "forward migration of restored snapshot archive failed"
+                );
+                SnapshotError::Output
+            })?;
+        drop(migrated);
+    }
+
+    budget.check()?;
     let destination = destination_sqlite.to_path_buf();
     let staged_for_publish = staged_path.clone();
-
     tokio::task::spawn_blocking(move || -> Result<()> {
-        let mut guard = finalize_stage
-            .lock()
-            .map_err(|_| anyhow::anyhow!("restore stage lock poisoned"))?;
-        let stage = guard
-            .take()
-            .ok_or_else(|| anyhow::anyhow!("restore stage was not initialized"))?;
-        stage.verify_and_commit(expected_retained)?;
-
         // Sync the staged SQLite file before atomic publication.
         let file = std::fs::File::open(&staged_for_publish)?;
         file.sync_all()?;
@@ -163,23 +214,24 @@ async fn restore_sqlite_inner(
         std::fs::hard_link(&staged_for_publish, &destination)?;
         let _ = std::fs::remove_file(&staged_for_publish);
         if let Some(parent_dir) = destination.parent().filter(|p| !p.as_os_str().is_empty())
-            && let Ok(dir) = std::fs::File::open(parent_dir) {
-                let _ = dir.sync_all();
-            }
+            && let Ok(dir) = std::fs::File::open(parent_dir)
+        {
+            let _ = dir.sync_all();
+        }
         Ok(())
     })
     .await
     .map_err(|error| {
         tracing::error!(
             error = %error,
-            "SQLite snapshot restore finalization task panicked or was cancelled"
+            "SQLite snapshot restore publication task panicked or was cancelled"
         );
         SnapshotError::Output
     })?
     .map_err(|error| {
         tracing::error!(
             error = %format!("{error:#}"),
-            "SQLite snapshot restore verification, commit, or publication failed"
+            "SQLite snapshot restore atomic publication failed"
         );
         SnapshotError::Output
     })?;
@@ -400,29 +452,38 @@ pub(crate) fn topological_table_order(
 
 struct SqliteRestoreProjection {
     staged_path: PathBuf,
-    catalogue: Option<CompiledSqliteSnapshotCatalogue>,
+    catalogues: BTreeMap<usize, CompiledSqliteSnapshotCatalogue>,
     stage: Arc<Mutex<Option<StagedSqliteRestore>>>,
 }
 
 impl ScratchProjection for SqliteRestoreProjection {
     fn schema(&mut self, manifest: &SnapshotSchemaManifest) -> Result<()> {
         ensure!(
-            manifest.identity == SCHEMA_IDENTITY && manifest.version == MIGRATIONS.len(),
-            "snapshot archive schema identity or version does not match current production schema"
+            is_compatible_serving_identity(&manifest.identity, MIGRATIONS.len())
+                && (MIN_SERVING_SCHEMA_VERSION..=MIGRATIONS.len()).contains(&manifest.version),
+            "snapshot archive schema lineage or version is outside supported canonical serving bounds"
         );
-        let catalogue = self
-            .catalogue
-            .take()
-            .ok_or_else(|| anyhow::anyhow!("restore schema callback invoked twice"))?;
+        let catalogue = self.catalogues.remove(&manifest.version).ok_or_else(|| {
+            anyhow::anyhow!(
+                "snapshot archive schema generation {} is not a supported restorable generation",
+                manifest.version
+            )
+        })?;
         ensure!(
             catalogue.schema_manifest() == manifest,
             "snapshot archive schema manifest differs from compiled production catalogue"
         );
-        let restored = StagedSqliteRestore::create(&self.staged_path, catalogue)?;
+        let restored = StagedSqliteRestore::create(
+            &self.staged_path,
+            catalogue,
+            manifest.version,
+            manifest.identity.clone(),
+        )?;
         let mut guard = self
             .stage
             .lock()
             .map_err(|_| anyhow::anyhow!("restore stage lock poisoned"))?;
+        ensure!(guard.is_none(), "restore schema callback invoked twice");
         *guard = Some(restored);
         Ok(())
     }
@@ -448,12 +509,19 @@ struct StagedTable {
 struct StagedSqliteRestore {
     connection: Connection,
     catalogue: CompiledSqliteSnapshotCatalogue,
+    version: usize,
+    identity: String,
     tables: BTreeMap<String, StagedTable>,
     inserted_rows: u64,
 }
 
 impl StagedSqliteRestore {
-    fn create(path: &Path, catalogue: CompiledSqliteSnapshotCatalogue) -> Result<Self> {
+    fn create(
+        path: &Path,
+        catalogue: CompiledSqliteSnapshotCatalogue,
+        version: usize,
+        identity: String,
+    ) -> Result<Self> {
         let connection = aos_fs::sqlite::open_unconfigured(path, true)?;
         #[cfg(unix)]
         {
@@ -471,20 +539,22 @@ impl StagedSqliteRestore {
         for kind in [ObjectKind::Table, ObjectKind::Index, ObjectKind::View] {
             for definition in catalogue.definitions() {
                 if definition.kind() == kind
-                    && let Some(sql) = definition.sql() {
-                        connection.execute_batch(sql)?;
-                    }
+                    && let Some(sql) = definition.sql()
+                {
+                    connection.execute_batch(sql)?;
+                }
             }
         }
 
-        // Seed canonical schema lineage markers.
+        // Seed canonical schema lineage markers matching the verified archive
+        // generation; older generations are migrated forward after commit.
         connection.execute(
             "INSERT INTO schema_version(version) VALUES (?1)",
-            [i64::try_from(MIGRATIONS.len())?],
+            [i64::try_from(version)?],
         )?;
         connection.execute(
             "INSERT INTO hub_schema_identity(identity) VALUES (?1)",
-            [SCHEMA_IDENTITY],
+            [identity.as_str()],
         )?;
 
         let mut tables = BTreeMap::new();
@@ -518,6 +588,8 @@ impl StagedSqliteRestore {
         Ok(Self {
             connection,
             catalogue,
+            version,
+            identity,
             tables,
             inserted_rows: 0,
         })
@@ -699,11 +771,13 @@ mod tests {
         let opened = Database::open(&restored).await.unwrap();
         let restored_org = opened.org_by_slug("restore-org").await.unwrap().unwrap();
         assert_eq!(restored_org.name, "Restore Org");
-        assert!(opened
-            .user_by_email("restore@example.test")
-            .await
-            .unwrap()
-            .is_some());
+        assert!(
+            opened
+                .user_by_email("restore@example.test")
+                .await
+                .unwrap()
+                .is_some()
+        );
         let reg = opened
             .registry_by_slug("restore-org/packages")
             .await
@@ -725,5 +799,74 @@ mod tests {
         let pos = |name: &str| ordered.iter().position(|(t, _)| t == name).unwrap();
         assert!(pos("orgs") < pos("registries"));
         assert!(pos("users") < pos("user_mailboxes"));
+    }
+
+    #[tokio::test]
+    async fn restore_projection_accepts_older_in_lineage_generation_and_rejects_historical() {
+        let dir = tempfile::tempdir().unwrap();
+        let staged = dir.path().join("v28.sqlite");
+        let cat28 = CompiledSqliteSnapshotCatalogue::load_generation(28)
+            .await
+            .unwrap();
+        let manifest28 = cat28.schema_manifest().clone();
+        assert_eq!(manifest28.version, 28);
+        assert_eq!(manifest28.identity, "aos-hub/canonical-serving/28");
+
+        let mut catalogues = BTreeMap::new();
+        catalogues.insert(28, cat28);
+        let shared = Arc::new(Mutex::new(None::<StagedSqliteRestore>));
+        let mut projection = SqliteRestoreProjection {
+            staged_path: staged.clone(),
+            catalogues,
+            stage: Arc::clone(&shared),
+        };
+        projection.schema(&manifest28).unwrap();
+        let stage = shared.lock().unwrap().take().unwrap();
+        assert_eq!(stage.version, 28);
+        stage.verify_and_commit(0).unwrap();
+
+        {
+            let conn = Connection::open(&staged).unwrap();
+            let before_version: i64 = conn
+                .query_row("SELECT version FROM schema_version", [], |row| row.get(0))
+                .unwrap();
+            let before_identity: String = conn
+                .query_row("SELECT identity FROM hub_schema_identity", [], |row| {
+                    row.get(0)
+                })
+                .unwrap();
+            assert_eq!(before_version, 28);
+            assert_eq!(before_identity, "aos-hub/canonical-serving/28");
+        }
+
+        // Forward-migrate the staged v28 database to current MIGRATIONS.len().
+        let _db = Database::open(&staged).await.unwrap();
+        {
+            let conn = Connection::open(&staged).unwrap();
+            let after_version: i64 = conn
+                .query_row("SELECT version FROM schema_version", [], |row| row.get(0))
+                .unwrap();
+            let after_identity: String = conn
+                .query_row("SELECT identity FROM hub_schema_identity", [], |row| {
+                    row.get(0)
+                })
+                .unwrap();
+            assert_eq!(after_version, i64::try_from(MIGRATIONS.len()).unwrap());
+            assert_eq!(after_identity, SCHEMA_IDENTITY);
+        }
+
+        // Historical generation (v7, HISTORICAL_SCHEMA_IDENTITY) must be refused.
+        let cat7 = CompiledSqliteSnapshotCatalogue::load_generation(7)
+            .await
+            .unwrap();
+        let manifest7 = cat7.schema_manifest().clone();
+        let mut bad_catalogues = BTreeMap::new();
+        bad_catalogues.insert(7, cat7);
+        let mut bad_projection = SqliteRestoreProjection {
+            staged_path: dir.path().join("v7.sqlite"),
+            catalogues: bad_catalogues,
+            stage: Arc::new(Mutex::new(None)),
+        };
+        assert!(bad_projection.schema(&manifest7).is_err());
     }
 }

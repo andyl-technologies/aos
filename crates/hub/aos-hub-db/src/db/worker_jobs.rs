@@ -5,9 +5,9 @@
 //! the handler succeeds, and releases it to `pending` on an ordinary failure.
 //! Expired `running` leases are reclaimable after isolate termination.
 
-use anyhow::{bail, Result};
+use anyhow::{Result, bail};
 
-use crate::backend::CheckedStatement;
+use crate::backend::{CheckedStatement, Statement};
 
 use super::Database;
 
@@ -55,70 +55,95 @@ impl Database {
             .checked_add(lease_seconds)
             .ok_or_else(|| anyhow::anyhow!("worker job lease expiry overflowed"))?;
 
-        self.backend
-            .execute(
-                "INSERT INTO worker_job_executions
-                   (operation_id, job_kind, payload_digest, state, claim_token,
-                    attempt_count, lease_expires_at, last_error, created_at,
-                    updated_at, completed_at)
-                 VALUES (?1, ?2, ?3, 'pending', NULL, 0, NULL, NULL, ?4, ?4, NULL)
-                 ON CONFLICT(operation_id) DO NOTHING",
-                &vals![operation_id, job_kind, payload_digest, now],
-            )
-            .await?;
-
-        let row = self
-            .backend
-            .query_opt(
-                "SELECT job_kind, payload_digest, state, lease_expires_at,
-                        attempt_count
-                   FROM worker_job_executions WHERE operation_id = ?1",
-                &vals![operation_id],
-            )
-            .await?
-            .ok_or_else(|| anyhow::anyhow!("worker job admission disappeared"))?;
-        let stored_kind: String = row.get(0)?;
-        let stored_digest: String = row.get(1)?;
-        let state: String = row.get(2)?;
-        let current_lease: Option<i64> = row.get(3)?;
-        let attempt: i64 = row.get(4)?;
-        if stored_kind != job_kind || stored_digest != payload_digest {
-            bail!("worker job operation identity is already used by another payload");
-        }
-        if state == "completed" {
-            return Ok(WorkerJobClaim::Completed);
-        }
-        if state == "running" && current_lease.is_some_and(|lease| lease > now) {
-            return Ok(WorkerJobClaim::Busy);
-        }
-        if state != "pending" && state != "running" {
-            bail!("worker job has an invalid persisted state");
-        }
-
         let claim_token = uuid::Uuid::new_v4().simple().to_string();
-        let changed = self
+        // Run admission insert and guarded lease transition inside one atomic
+        // `checked_batch` transaction so concurrent consumers cannot race
+        // across separate statements, leave unverified pending rows, or claim
+        // a mismatched payload under an existing operation_id.
+        let batch_result = self
             .backend
-            .execute(
-                "UPDATE worker_job_executions
-                    SET state = 'running', claim_token = ?2,
-                        attempt_count = attempt_count + 1,
-                        lease_expires_at = ?3, last_error = NULL, updated_at = ?4
-                  WHERE operation_id = ?1
-                    AND (state = 'pending'
-                         OR (state = 'running' AND lease_expires_at <= ?4))",
-                &vals![operation_id, claim_token, lease_expires_at, now],
-            )
-            .await?;
-        if changed == 0 {
-            return Ok(WorkerJobClaim::Busy);
+            .checked_batch(&[
+                Statement::new(
+                    "INSERT INTO worker_job_executions
+                       (operation_id, job_kind, payload_digest, state, claim_token,
+                        attempt_count, lease_expires_at, last_error, created_at,
+                        updated_at, completed_at)
+                     VALUES (?1, ?2, ?3, 'pending', NULL, 0, NULL, NULL, ?4, ?4, NULL)
+                     ON CONFLICT(operation_id) DO NOTHING",
+                    vals![operation_id, job_kind, payload_digest, now],
+                )
+                .unchecked(),
+                Statement::new(
+                    "UPDATE worker_job_executions
+                        SET state = 'running', claim_token = ?2,
+                            attempt_count = attempt_count + 1,
+                            lease_expires_at = ?3, last_error = NULL, updated_at = ?4
+                      WHERE operation_id = ?1
+                        AND job_kind = ?5
+                        AND payload_digest = ?6
+                        AND (state = 'pending'
+                             OR (state = 'running' AND lease_expires_at <= ?4))",
+                    vals![
+                        operation_id,
+                        claim_token,
+                        lease_expires_at,
+                        now,
+                        job_kind,
+                        payload_digest
+                    ],
+                )
+                .expecting(1),
+            ])
+            .await;
+
+        match batch_result {
+            Ok(()) => {
+                let row = self
+                    .backend
+                    .query_opt(
+                        "SELECT attempt_count FROM worker_job_executions
+                          WHERE operation_id = ?1 AND claim_token = ?2",
+                        &vals![operation_id, claim_token],
+                    )
+                    .await?
+                    .ok_or_else(|| anyhow::anyhow!("claimed worker job disappeared"))?;
+                let attempt: i64 = row.get(0)?;
+                Ok(WorkerJobClaim::Acquired {
+                    claim_token,
+                    attempt,
+                })
+            }
+            Err(batch_error) => {
+                let Some(row) = self
+                    .backend
+                    .query_opt(
+                        "SELECT job_kind, payload_digest, state, lease_expires_at
+                           FROM worker_job_executions WHERE operation_id = ?1",
+                        &vals![operation_id],
+                    )
+                    .await?
+                else {
+                    return Err(batch_error);
+                };
+                let stored_kind: String = row.get(0)?;
+                let stored_digest: String = row.get(1)?;
+                let state: String = row.get(2)?;
+                let current_lease: Option<i64> = row.get(3)?;
+                if stored_kind != job_kind || stored_digest != payload_digest {
+                    bail!("worker job operation identity is already used by another payload");
+                }
+                if state == "completed" {
+                    return Ok(WorkerJobClaim::Completed);
+                }
+                if state == "running" && current_lease.is_some_and(|lease| lease > now) {
+                    return Ok(WorkerJobClaim::Busy);
+                }
+                if state == "pending" || state == "running" {
+                    return Ok(WorkerJobClaim::Busy);
+                }
+                bail!("worker job has an invalid persisted state");
+            }
         }
-        if changed != 1 {
-            bail!("worker job claim changed an unexpected number of rows");
-        }
-        Ok(WorkerJobClaim::Acquired {
-            claim_token,
-            attempt: attempt + 1,
-        })
     }
 
     /// Commits successful completion under the active claim fence.
@@ -246,10 +271,11 @@ mod tests {
             panic!("expired delivery was not reclaimed")
         };
         assert_eq!(attempt, 2);
-        assert!(db
-            .complete_worker_job(&operation, &claim_token, 162)
-            .await
-            .is_err());
+        assert!(
+            db.complete_worker_job(&operation, &claim_token, 162)
+                .await
+                .is_err()
+        );
         db.complete_worker_job(&operation, &reclaimed_token, 162)
             .await
             .unwrap();
@@ -268,9 +294,36 @@ mod tests {
         db.claim_worker_job(&operation, "reindex", &"d".repeat(64), 100, 60)
             .await
             .unwrap();
-        assert!(db
-            .claim_worker_job(&operation, "reindex", &"e".repeat(64), 101, 60)
-            .await
-            .is_err());
+        assert!(
+            db.claim_worker_job(&operation, "reindex", &"e".repeat(64), 101, 60)
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn concurrent_claims_are_atomic_and_yield_exact_single_winner() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("worker-jobs-race.sqlite");
+        let left = std::sync::Arc::new(Database::open(&path).await.unwrap());
+        let right = std::sync::Arc::new(Database::open(&path).await.unwrap());
+        let operation = "f".repeat(32);
+        let digest = "1".repeat(64);
+
+        let (a, b) = tokio::join!(
+            left.claim_worker_job(&operation, "reindex", &digest, 500, 60),
+            right.claim_worker_job(&operation, "reindex", &digest, 500, 60),
+        );
+        let outcomes = [a.unwrap(), b.unwrap()];
+        let winners: Vec<_> = outcomes
+            .iter()
+            .filter(|claim| matches!(claim, WorkerJobClaim::Acquired { attempt: 1, .. }))
+            .collect();
+        let busy: Vec<_> = outcomes
+            .iter()
+            .filter(|claim| matches!(claim, WorkerJobClaim::Busy))
+            .collect();
+        assert_eq!(winners.len(), 1);
+        assert_eq!(busy.len(), 1);
     }
 }

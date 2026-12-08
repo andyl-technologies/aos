@@ -13,17 +13,17 @@ pub mod projection;
 pub use projection::{HybridNarinfoProjection, HybridNarinfoSignature, HybridObjectProjection};
 
 pub use oci_manifest::{
-    HybridOciManifestAdmission, HybridOciManifestCompletion, HybridOciManifestPreflight,
-    OciDocumentEffect, HYBRID_OCI_MANIFEST_UPLOAD_QUERY, MAX_HYBRID_OCI_MANIFEST_BYTES,
+    HYBRID_OCI_MANIFEST_UPLOAD_QUERY, HybridOciManifestAdmission, HybridOciManifestCompletion,
+    HybridOciManifestPreflight, MAX_HYBRID_OCI_MANIFEST_BYTES, OciDocumentEffect,
 };
 
 use std::collections::BTreeMap;
 use std::net::IpAddr;
 
 #[cfg(test)]
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-#[cfg(test)]
 use base64::Engine as _;
+#[cfg(test)]
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 
@@ -102,6 +102,14 @@ pub fn oci_chunk_range_matches(value: Option<&str>, offset: u64, length: usize) 
             .ok()
             .and_then(|length| offset.checked_add(length.saturating_sub(1)))
             == Some(end)
+}
+
+/// Returns whether an HTTP method is mutating for hybrid ingress replay
+/// admission. Safe read-only methods (`GET`, `HEAD`, `OPTIONS`) return `false`;
+/// every other method requires durable single-use nonce admission.
+#[must_use]
+pub fn is_mutating_method(method: &str) -> bool {
+    !matches!(method, "GET" | "HEAD" | "OPTIONS")
 }
 
 /// Returns the lowercase SHA-256 commitment used by ingress assertions.
@@ -1231,13 +1239,17 @@ mod tests {
             serde_json::from_slice::<HybridOciFinalAdmission>(&encoded).unwrap(),
             completion
         );
-        assert!(serde_json::from_slice::<HybridOciFinalAdmission>(
-            br#"{"external":true,"completion_only":"true"}"#
-        )
-        .is_err());
-        assert!(serde_json::from_slice::<HybridOciFinalAdmission>(
-            br#"{"external":true,"completion_only":true,"provider_permission":true}"#
-        )
-        .is_err());
+        assert!(
+            serde_json::from_slice::<HybridOciFinalAdmission>(
+                br#"{"external":true,"completion_only":"true"}"#
+            )
+            .is_err()
+        );
+        assert!(
+            serde_json::from_slice::<HybridOciFinalAdmission>(
+                br#"{"external":true,"completion_only":true,"provider_permission":true}"#
+            )
+            .is_err()
+        );
     }
 }
