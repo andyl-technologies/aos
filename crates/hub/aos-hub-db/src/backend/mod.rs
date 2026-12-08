@@ -575,10 +575,10 @@ pub use timing::{QuerySpan, QueryTimings, TimingBackend};
 /// component with `***` while preserving every other part (user, host, port,
 /// database, query) so the redacted form remains diagnostically useful.
 ///
-/// When the input does not parse as a URL — or carries no password — it is
-/// returned unchanged, since there is no credential to strip. The fallback is
-/// safe because a non-URL string never contains the `user:password@` userinfo
-/// shape this guards against.
+/// When the input has no authority userinfo — or no `://` scheme delimiter — it
+/// is returned unchanged, since there is no credential to strip. Delegates to
+/// [`aos_core::net::redact_url_credentials`] so credentials are stripped even
+/// from malformed DSNs that strict URL parsing would reject.
 ///
 /// # Examples
 ///
@@ -590,19 +590,7 @@ pub use timing::{QuerySpan, QueryTimings, TimingBackend};
 #[cfg(not(target_arch = "wasm32"))]
 #[cfg_attr(not(any(feature = "postgres", feature = "mysql")), allow(dead_code))]
 pub(crate) fn redact_db_url(url: &str) -> String {
-    match url::Url::parse(url) {
-        Ok(mut parsed) if parsed.password().is_some() => {
-            // `set_password` only fails for URLs that cannot have credentials
-            // (e.g. those without a host); for those we fall through to the
-            // original string, which by construction carries no userinfo.
-            if parsed.set_password(Some("***")).is_ok() {
-                parsed.into()
-            } else {
-                url.to_string()
-            }
-        }
-        _ => url.to_string(),
-    }
+    aos_core::net::redact_url_credentials(url)
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]

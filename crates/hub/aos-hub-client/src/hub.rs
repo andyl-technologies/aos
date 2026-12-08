@@ -1040,7 +1040,7 @@ impl HubClient {
         Ok(Self {
             http,
             upload_http,
-            base: ensure_trailing_slash(&base.to_string()),
+            base: aos_http::url::ensure_trailing_slash(base.as_str()),
             token: access_token.map(str::to_owned),
         })
     }
@@ -1187,16 +1187,6 @@ where
             format!(": {detail}")
         }
     );
-}
-
-/// Returns `s` with a single trailing slash so `format!("{base}{method}")`
-/// joins cleanly whether or not the parsed URL already ended in `/`.
-fn ensure_trailing_slash(s: &str) -> String {
-    if s.ends_with('/') {
-        s.to_string()
-    } else {
-        format!("{s}/")
-    }
 }
 
 #[cfg(test)]

@@ -54,22 +54,7 @@ pub(super) fn bearer_header(token: &str) -> Result<HeaderValue> {
 }
 
 pub(super) fn validate_origin(origin: &Url, reference_authority: &str) -> Result<()> {
-    ensure!(
-        matches!(origin.scheme(), "http" | "https"),
-        "registry origin must use HTTP or HTTPS"
-    );
-    ensure!(
-        origin.username().is_empty() && origin.password().is_none(),
-        "registry origin must not contain credentials"
-    );
-    ensure!(
-        origin.path() == "/",
-        "registry origin must be mounted at / for the /v2 API"
-    );
-    ensure!(
-        origin.query().is_none() && origin.fragment().is_none(),
-        "registry origin must not contain query or fragment data"
-    );
+    aos_http::url::normalize_origin(origin.as_str(), false).context("invalid registry origin")?;
     ensure!(
         origin_authority(origin)? == reference_authority,
         "registry origin authority does not match the image reference"
@@ -97,12 +82,7 @@ pub(super) fn origin_authority(origin: &Url) -> Result<String> {
 }
 
 pub(super) fn is_loopback(url: &Url) -> bool {
-    match url.host() {
-        Some(Host::Ipv4(address)) => address.is_loopback(),
-        Some(Host::Ipv6(address)) => address.is_loopback(),
-        Some(Host::Domain(domain)) => domain.eq_ignore_ascii_case("localhost"),
-        None => false,
-    }
+    aos_http::url::is_loopback_url(url)
 }
 
 pub(super) fn validate_remote_endpoint(url: &Url, allowed: Option<&Url>) -> Result<()> {
@@ -211,9 +191,7 @@ pub(super) fn validate_bearer_realm(origin: &Url, realm: &Url) -> Result<()> {
 }
 
 pub(super) fn same_authority(left: &Url, right: &Url) -> bool {
-    left.scheme() == right.scheme()
-        && left.host() == right.host()
-        && left.port_or_known_default() == right.port_or_known_default()
+    aos_http::url::same_origin(left, right)
 }
 
 pub(super) fn parse_bearer_challenge(value: &str) -> Result<BTreeMap<String, String>> {

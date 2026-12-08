@@ -142,17 +142,13 @@ pub fn validate_idp_config_record(record: &IdpConfigRecord) -> Result<()> {
             "{label} length is invalid"
         );
         let url = url::Url::parse(raw).with_context(|| format!("{label} is not a valid URL"))?;
-        let debug_loopback_http = cfg!(debug_assertions)
-            && url.scheme() == "http"
+        let allow_debug_loopback_http = cfg!(debug_assertions)
             && matches!(
                 std::env::var("AOS_HUB_ALLOW_LOCAL_REMOTES").as_deref(),
                 Ok("1" | "true" | "yes")
-            )
-            && url
-                .host_str()
-                .is_some_and(|host| matches!(host, "127.0.0.1" | "::1" | "localhost"));
+            );
         anyhow::ensure!(
-            url.scheme() == "https" || debug_loopback_http,
+            is_allowed_idp_url_scheme(&url, allow_debug_loopback_http),
             "{label} must use https"
         );
         anyhow::ensure!(
@@ -230,4 +226,51 @@ pub fn validate_idp_config_record(record: &IdpConfigRecord) -> Result<()> {
         );
     }
     Ok(())
+}
+
+/// Checks whether an IdP URL satisfies the HTTPS-only policy (or debug loopback
+/// HTTP opt-in, including bracketed IPv6 `[::1]`).
+fn is_allowed_idp_url_scheme(url: &url::Url, allow_debug_loopback_http: bool) -> bool {
+    url.scheme() == "https"
+        || (allow_debug_loopback_http
+            && url.scheme() == "http"
+            && url
+                .host_str()
+                .is_some_and(aos_core::net::is_loopback_host_str))
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn idp_url_scheme_accepts_bracketed_ipv6_loopback_under_debug_opt_in() {
+        let ipv6_loopback = url::Url::parse("http://[::1]:8080/issuer").unwrap();
+        assert!(
+            is_allowed_idp_url_scheme(&ipv6_loopback, true),
+            "http://[::1]:8080 must be recognized as loopback under debug opt-in"
+        );
+        assert!(
+            !is_allowed_idp_url_scheme(&ipv6_loopback, false),
+            "plaintext IPv6 loopback must remain rejected without debug opt-in"
+        );
+
+        for allowed in [
+            "https://idp.example/issuer",
+            "http://127.0.0.1:8080/issuer",
+            "http://127.0.0.2:8080/issuer",
+            "http://localhost:8080/issuer",
+            "http://[::1]:8080/issuer",
+        ] {
+            let url = url::Url::parse(allowed).unwrap();
+            assert!(
+                is_allowed_idp_url_scheme(&url, true),
+                "expected allowed under debug opt-in: {allowed}"
+            );
+        }
+
+        let remote_http = url::Url::parse("http://idp.example/issuer").unwrap();
+        assert!(!is_allowed_idp_url_scheme(&remote_http, true));
+    }
 }

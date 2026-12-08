@@ -137,18 +137,7 @@ impl DirectHubAuthentication for DirectProvisioningAuthentication {
 }
 
 fn canonical_origin(value: &str) -> Result<String, DirectClientError> {
-    let url = url::Url::parse(value).map_err(|_| DirectClientError::Invalid)?;
-    if !matches!(url.scheme(), "http" | "https")
-        || url.host_str().is_none()
-        || !url.username().is_empty()
-        || url.password().is_some()
-        || url.query().is_some()
-        || url.fragment().is_some()
-        || url.path() != "/"
-    {
-        return Err(DirectClientError::Invalid);
-    }
-    Ok(url.origin().ascii_serialization())
+    aos_http::url::normalize_origin(value, false).map_err(|_| DirectClientError::Invalid)
 }
 
 #[cfg(test)]

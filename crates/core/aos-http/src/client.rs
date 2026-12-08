@@ -140,12 +140,10 @@ impl RedirectPolicy {
             Self::SameOrigin { max_hops } => {
                 let limit = *max_hops;
                 reqwest::redirect::Policy::custom(move |attempt| {
-                    let same_origin = attempt.previous().first().is_none_or(|initial| {
-                        initial.scheme() == attempt.url().scheme()
-                            && initial.host_str() == attempt.url().host_str()
-                            && initial.port_or_known_default()
-                                == attempt.url().port_or_known_default()
-                    });
+                    let same_origin = attempt
+                        .previous()
+                        .first()
+                        .is_none_or(|initial| crate::url::same_origin(initial, attempt.url()));
                     if attempt.previous().len() >= limit || !same_origin {
                         attempt.stop()
                     } else {
@@ -182,7 +180,7 @@ fn allowlisted_policy(
         let scheme_ok = target.scheme() == "https"
             || (allow_loopback_http
                 && target.scheme() == "http"
-                && matches!(target.host_str(), Some("127.0.0.1" | "localhost" | "[::1]")));
+                && crate::url::is_loopback_url(target));
         let safe = scheme_ok
             && target.username().is_empty()
             && target.password().is_none()

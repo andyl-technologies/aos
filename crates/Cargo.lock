@@ -413,6 +413,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "aos-build-api",
+ "aos-http",
  "aos-nar",
  "aos-nix",
  "aos-transfer",
@@ -482,6 +483,7 @@ dependencies = [
  "aos-deployment",
  "aos-deployment-format",
  "aos-fs",
+ "aos-http",
  "aos-hub-api",
  "aos-hub-client",
  "aos-hub-db",

@@ -31,8 +31,7 @@ pub(crate) fn is_allowed_https_transport(url: &Url) -> bool {
         return true;
     }
     #[cfg(test)]
-    if url.scheme() == "http" && matches!(url.host_str(), Some("127.0.0.1" | "localhost" | "[::1]"))
-    {
+    if url.scheme() == "http" && aos_http::url::is_loopback_url(url) {
         return true;
     }
     false
@@ -89,10 +88,7 @@ pub(crate) fn allowlisted_https_client(
     }
 
     #[cfg(test)]
-    if matches!(
-        initial_url.host_str(),
-        Some("127.0.0.1" | "localhost" | "[::1]")
-    ) {
+    if aos_http::url::is_loopback_url(initial_url) {
         config = config.with_no_proxy(true);
     }
 
