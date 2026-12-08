@@ -117,7 +117,7 @@ name = "aos-hub-provider-readback"
 path = "src/bin/aos-hub-provider-readback.rs"
 
 [package.metadata.aos]
-test_source_inputs = ["tests/vm/hub-native-operations.nix"]
+test_source_inputs = ["tests/vm/_hub-native-operations.sh"]
 
 [lints.clippy]
 all = { level = "deny", priority = -1 }
