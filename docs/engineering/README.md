@@ -171,9 +171,6 @@ makes it. The [code style guide](code-style.md#documentation) gives the rules.
   candidates and their publication boundaries.
 - [Web surface](registry/web-surface.md) covers the static pages and optional
   WASM application a registry serves.
-- [External mirror destinations](registry/external-mirrors.md) covers external
-  S3 destination requirements, publication fencing, retained cleanup, and local
-  functional qualification for Git registry mirrors.
 - [Implementation](registry/implementation.md) maps the design onto the
   producer, consumer, and shared wire-format crates.
 - [Comparison with APT](registry/apt-comparison.md) gives the design rationale
@@ -206,10 +203,34 @@ makes it. The [code style guide](code-style.md#documentation) gives the rules.
 - [Runtime](hub/runtime.md) covers the shared application core, runtime ports,
   the database backend, the native and Worker runtimes, and the Worker
   outbound boundary.
-- [Hybrid runtime topology](hub/hybrid/README.md) covers the Native + Cloudflare
-  Workers hybrid mode: edge ingress, PostgreSQL authority, the bounded
-  storage-work protocol, direct uploads, physical storage authority, and
-  qualification gates.
+
+### Hybrid runtime topology
+
+- [Hybrid runtime topology](hub/hybrid/README.md) introduces the Native +
+  Cloudflare Workers hybrid mode and maps its pages.
+- [Goals and invariants](hub/hybrid/goals-and-invariants.md) covers runtime
+  modes, authority, byte movement, and performance invariants.
+- [Runtime routing and authority](hub/hybrid/runtime-routing-and-authority.md)
+  covers Worker ingress, Native API/Web origin, cache shielding, trusted proxy,
+  and failure behavior.
+- [Storage work protocol](hub/hybrid/storage-work-protocol.md) specifies
+  bounded work plans, inline visibility writes, managed external admission, and
+  closed operations.
+- [Object compute and lifecycle](hub/hybrid/object-compute-and-lifecycle.md)
+  covers storage-local parsing, optional parse caches, permanent mutation
+  guards, and external physical storage authority.
+- [Workflows and data movement](hub/hybrid/workflows.md) covers indexing,
+  direct uploads, downloads, OCI, inventory, GC, and mirroring (including
+  external S3 mirror destinations).
+- [State, deployment, and portability](hub/hybrid/state-deployment-and-portability.md)
+  covers PostgreSQL ownership, Cloudflare provisioning, permanent journal
+  lifetime, direct-upload qualification, and portable snapshot design.
+- [Implementation and validation](hub/hybrid/implementation-and-validation.md)
+  covers crate boundaries, validation suites, acceptance gates, and failure
+  checks.
+- [Decisions and considerations](hub/hybrid/decisions-and-considerations.md)
+  records alternatives considered, settled architecture choices, cost and
+  placement tradeoffs, and security invariants.
 
 ## Release publishing
 

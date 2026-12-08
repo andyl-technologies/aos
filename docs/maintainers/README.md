@@ -73,6 +73,7 @@ Application packages have a separate
 | [`andyl/main` registry runbook](registry-main.md) | Read the intended production procedure; `andyl/main` is not yet open |
 | [Registry key management](registry-key-management.md) | Plan signing custody, provider integration, rotation, and recovery |
 | [Deploy the hosted AOS Hub](aos-hub-deployment.md) | Deploy one validated Worker build to staging and then production |
+| [Deploy a hybrid AOS Hub](aos-hub-hybrid-deployment.md) | Provision, configure, qualify, and operate a Worker-fronted Native Hub with PostgreSQL and R2/S3 storage |
 | [Hosted AOS Hub backup and recovery](aos-hub-backup-recovery.md) | Capture recovery points, restore, and run restore exercises |
 
 Registry producers and release automation outside the hosted registries should

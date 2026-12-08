@@ -67,39 +67,36 @@ against an unbound parsed summary.
 
 The Worker also computes full-object hashes and exact lengths for large signed
 disk images and other immutable artifacts in bounded, resumable object-store
-reads. Native compares that evidence with the signed catalog and provider
-version before recording verification. The current indexer streams these bytes
-through `SurfaceFetch::fetch_stream`; hybrid mode must replace that path with a
-typed remote verification operation. It must never run a full-object
-`SurfaceFetch` fallback on the Native Hub.
+reads (`inspect_sha256` / `hash_oci_range`). Native compares that evidence with
+the signed catalog and provider version before recording verification, without
+falling back to a full-object `SurfaceFetch` stream on the Native Hub.
 
-`aos-hub-service::indexer` currently couples its Git walk to `SurfaceFetch`, and
-`ObjectReader` hydrates bundle bytes in its own process. Introduce a
-`SurfaceInspection` port for bounded, batchable object and metadata queries,
-plus a versioned result type carrying completeness and object evidence. Adapt
-the shared indexer to use the port for its expensive reads, with an in-process
-adapter over `SurfaceFetch` for Native-only and Workers-only and a storage-work
-client for hybrid. Keep the existing `SurfaceFetch` streaming port for HTTP
-delivery and bounded compatibility reads; its availability must not imply that
-the hybrid indexer may download a bundle or image to Native. Package
-documentation tree extraction and OCI sidecar inspection use the same
-inspection port when they need object parsing.
+`aos-hub-service::indexer` runs over the shared `SurfaceFetch` port (including
+`fetch_metadata_batch`) with in-process adapters for Native-only and
+Workers-only and the remote storage-work client (`aos-hub-native/src/storage_work.rs`)
+for hybrid. In hybrid mode, bulk object and bundle inspection dispatches typed
+storage-work operations (`inspect_metadata_objects`, `inspect_git_objects`,
+`inspect_stored_git_pack_v1`, `inspect_documentation`,
+`inspect_documentation_content`, and OCI range checks) beside storage so bundles
+and NARs are never hydrated on Native. `SurfaceFetch` streaming remains for
+HTTP delivery and bounded compatibility reads, never as an implicit full-object
+fallback for hybrid indexing.
 
-Canonical package documentation is another concrete bulk read in the current
-indexer: `fetch_package_documentation` retrieves a narinfo and complete
-single-file NAR, verifies the signed locator and hashes, decodes canonical
-JSON, and builds search/options projections. In hybrid mode the Worker performs
-the NAR read, hash, decode, and schema validation. It returns bounded search
-and option projections plus exact signed-locator evidence for Native to check
-against the release metadata before writing the SQL documentation index. Search
-and navigation then run against Native SQL. Authorized detail and artifact
-requests use the closed `inspect_documentation_content` query. The Worker
-reads and parses the signed NAR once and returns only the canonical document
-model, bounded by the existing 4 MiB document limit plus a 1 KiB result
-envelope. Native reconstructs canonical JSON and rechecks its exact signed
-digest, size, package selection and semantic schema. Source NAR and narinfo
-bytes remain beside storage. Every other semantic result retains its 256 KiB
-limit; generic Native object fetch and streaming remain unavailable.
+Canonical package documentation follows the same boundary:
+`fetch_package_documentation` retrieves a narinfo and single-file NAR in
+Native-only and Workers-only modes, while in hybrid mode the Worker performs
+the NAR read, hash, decode, and schema validation (`inspect_documentation`). It
+returns bounded search and option projections plus exact signed-locator
+evidence for Native to check against release metadata before writing the SQL
+documentation index. Search and navigation then run against Native SQL.
+Authorized detail and artifact requests use the closed
+`inspect_documentation_content` query: the Worker reads and parses the signed
+NAR once and returns only the canonical document model, bounded by the document
+limit plus a 1 KiB result envelope. Native reconstructs canonical JSON and
+rechecks its exact signed digest, size, package selection, and semantic schema.
+Source NAR and narinfo bytes remain beside storage; other semantic results keep
+their 256 KiB limit, and generic Native object fetch and streaming remain
+unavailable.
 
 Parsed object caches are optional and disposable. A Worker may address a
 Durable Object by immutable store-object identity plus parser version to
@@ -128,13 +125,13 @@ release visibility, OCI tag changes, audit, and indexing triggers. Immutable
 objects are durable before mutable discoverability is advanced. Failed or
 expired tickets leave recoverable staging work for bounded cleanup.
 
-The current shared `SurfaceWrite` and `SurfaceWriteProvider` ports, cache write
-tickets, OCI upload sessions, multipart methods, and presigned URLs provide the
-starting seams. Hybrid adapters must route body-bearing operations to storage
-compute and keep Native's SQL ticket lifecycle intact. The public Worker must
-admit an authenticated upload before consuming or forwarding its body; a
-control request can reach Native without sending the body there. A client
-retry uses the existing ticket and idempotency key rather than creating a
+Shared `SurfaceWrite` and `SurfaceWriteProvider` ports, cache write tickets,
+OCI upload sessions, multipart methods, and presigned URLs implement this
+lifecycle across modes. Hybrid adapters route body-bearing operations to
+storage compute while keeping Native's SQL ticket lifecycle intact. The public
+Worker admits an authenticated upload before consuming or forwarding its body,
+so control requests reach Native without sending bulk bytes there. Client
+retries reuse the existing ticket and idempotency key rather than creating a
 second publication.
 
 ### Direct multipart, resume and independent metadata
@@ -364,10 +361,10 @@ placement-scoped conditional deletes to the Worker with the exact reviewed
 object identity and preconditions. The Worker reports deleted, already absent,
 or precondition mismatch. Native records the outcome and advances tombstones
 or quota only after the required placements are accounted for. A mismatch
-never triggers an unconditional retry. The existing `oci_inventory_controller`,
-`oci_gc_controller`, `gc_controller`, and `placement_scan` are the orchestration
-seams; their provider reads, hashing, and conditional write/delete calls need
-remote storage-work adapters in hybrid mode.
+never triggers an unconditional retry. The `oci_inventory_controller`, `oci_gc_controller`, `gc_controller`, and
+`placement_scan` controllers orchestrate these workflows over local adapters in
+Native-only and Workers-only modes and over the remote storage-work client in
+hybrid mode.
 
 Object-scoped parse caches are removed or allowed to expire when their object
 is collected. Cache cleanup is best effort and cannot gate the correctness of
@@ -384,16 +381,52 @@ immutable objects, but commits registry pointers last and cache NARs before
 narinfos. Each destination reports hash, size, provider version, and presence
 before Native marks a replica complete or makes it eligible for serving.
 
-The current native full-mirror implementation in `mirror.rs` writes only to a
-local filesystem, while `placement_scan` can copy through the shared
-`SurfaceFetch` and `SurfaceWrite` ports. Hybrid mode needs a remote copy/job
-port that lets the Worker perform the byte movement, with bounded progress and
-retry evidence returned to Native. If source and destination stores cannot be
-accessed by one Worker executor, a storage-to-storage transfer service may
-relay the bytes outside GCP; Native still receives only progress and evidence.
-The protocol must preserve upstream URL safety, mirror trust checks,
-immutable-first ordering, and the completion and fail-closed placement rules
-from the [surface topology](../topology.md).
+Hybrid mirroring runs through remote storage-work operations (`mirror_transfer`,
+`mirror_transfer_batch_v1`, `inspect_mirror_*`, and `copy_object`) so the
+Worker handles upstream reads, hashing, and destination materialization while
+Native receives bounded progress and verification receipts. Native-only
+mirroring uses local filesystem or direct `SurfaceFetch`/`SurfaceWrite`
+adapters. If source and destination stores cannot be accessed by one Worker
+executor, a storage-to-storage transfer path relays bytes outside GCP while
+Native still sees only progress and receipts. Every mirror path preserves
+upstream URL safety, mirror trust checks, immutable-first ordering, and the
+completion and fail-closed placement rules from the
+[surface topology](../topology.md).
+
+### External S3 mirror destinations
+
+Full and pull-through Git registry mirrors can target an admitted External S3
+destination from a public signed upstream using the supported `refs/*`
+configuration. Required signature verification, configured trust roots, and
+refusals of secret-backed upstream authentication or unsupported refspecs still
+apply.
+
+- **Destination requirements:** The current binding, surface writer, and
+  credential revisions must agree with the independently accepted External
+  profile, with Read, List, and Write cohorts installed for that exact
+  authority, association, executor, and physical prefix. A Mirror purpose
+  document additionally commits the installed transport domain and reviewed
+  conditional-read and upload behavior; an accepted Direct Write profile alone
+  does not authorize mirroring.
+- **Identity modes:** The executor supports two separately qualified identity
+  modes: versioned destinations retain the provider version, strong ETag, and
+  byte size; guarded versionless destinations retain an authenticated physical
+  closure, strong ETag, and byte size (a guard incarnation is never serialized
+  as a provider version). Zero-byte objects separately require qualified
+  create-only PUT identity; unsupported capabilities refuse the workflow.
+- **Publication and retained cleanup:** The Worker performs upstream fetch,
+  private staging, full hash and optional NAR verification, and destination
+  materialization. Native receives bounded control results and independent
+  final guard evidence, then commits the catalogue under current SQL admission
+  and credential fences with immutable objects preceding mutable pointers.
+  Pending provider intents remain fenced after cancellation, expiry, or unknown
+  responses so retries cannot silently allocate a replacement stage. A
+  successful External publication retains its exact private stage and immutable
+  receipt journal with `retained_for_qualified_cleanup` (key, identity, and
+  byte cost) without dispatching unqualified Delete or Abort; exact terminal
+  replay returns the retained commit with no new provider mutation, and later
+  reclamation requires independently qualified Delete authority. Managed R2
+  mirror cleanup retains its existing guard-backed path.
 
 ## Runtime parity
 
