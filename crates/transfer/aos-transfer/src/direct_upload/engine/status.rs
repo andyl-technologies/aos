@@ -179,10 +179,10 @@ async fn consume_page(
             });
         }
     }
-    if let Some(next) = &page.next_cursor {
-        if next.part_number == 0 || after.is_some_and(|after| cursor_position(next) <= after) {
-            return Err(DirectClientError::Invalid);
-        }
+    if let Some(next) = &page.next_cursor
+        && (next.part_number == 0 || after.is_some_and(|after| cursor_position(next) <= after))
+    {
+        return Err(DirectClientError::Invalid);
     }
     owner.original.status.outstanding_grants = page.outstanding_grants;
     owner.cursor = page.next_cursor.clone();

@@ -7,9 +7,7 @@ license.workspace = true
 [features]
 default = ["transfer"]
 tls = [
-    "dep:rustls",
-    "dep:rustls-native-certs",
-    "dep:webpki-roots",
+    "dep:aos-http",
 ]
 transfer = [
     "tls",
@@ -46,13 +44,11 @@ direct-upload = [
 
 [dependencies]
 aos-fs = { workspace = true, optional = true }
+aos-http = { workspace = true, optional = true }
 aos-hub-api = { workspace = true, optional = true }
 
 # HTTP / TLS
 reqwest = { workspace = true, features = ["stream"], optional = true }
-rustls = { workspace = true, optional = true }
-rustls-native-certs = { workspace = true, optional = true }
-webpki-roots = { workspace = true, optional = true }
 url = { workspace = true, optional = true }
 bytes = { workspace = true, optional = true }
 

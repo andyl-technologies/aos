@@ -19,12 +19,13 @@ use super::RemoteStorageWorkClient;
 /// # Errors
 /// Returns an error if the HTTP client cannot be configured.
 pub(super) fn http_client() -> Result<reqwest::Client> {
-    reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .retry(reqwest::retry::never())
-        .timeout(std::time::Duration::from_secs(30))
-        .build()
-        .context("building single-attempt semantic observation client")
+    aos_http::client::build_client(
+        &aos_http::client::HttpClientConfig::default()
+            .with_redirect_policy(aos_http::client::RedirectPolicy::None)
+            .with_disable_reqwest_retry(true)
+            .with_timeout(Some(std::time::Duration::from_secs(30))),
+    )
+    .context("building single-attempt semantic observation client")
 }
 
 impl RemoteStorageWorkClient {

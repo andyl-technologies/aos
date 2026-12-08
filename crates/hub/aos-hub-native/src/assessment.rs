@@ -5,6 +5,7 @@
 //! isolated test fixtures).
 
 use std::collections::BTreeSet;
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{bail, Context as _, Result};
@@ -14,7 +15,6 @@ use aos_assessment::providers::{
     parse_nvd_response, parse_osv_batch_response, parse_osv_vuln, MAX_PROVIDER_PAYLOAD_BYTES,
 };
 use aos_hub_service::assessment::AssessmentProviderPort;
-use futures_util::StreamExt as _;
 use reqwest::header::{ACCEPT, AUTHORIZATION, USER_AGENT};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -71,12 +71,18 @@ impl NativeAssessmentProvider {
     ///
     /// Returns an error if the TLS/HTTP client fails to initialize.
     pub fn new(endpoints: AssessmentEndpoints) -> Result<Self> {
-        let client = reqwest::Client::builder()
-            .connect_timeout(CONNECT_TIMEOUT)
-            .timeout(REQUEST_TIMEOUT)
-            .redirect(reqwest::redirect::Policy::none())
-            .user_agent(USER_AGENT_VALUE)
-            .build()
+        let allow_private = endpoints.allow_private_hosts;
+        let resolver = Arc::new(aos_http::ssrf::ValidatingResolver::with_allow_private(
+            move || allow_private || aos_hub_model::url_guard::allow_local_remotes(),
+        ));
+        let config = aos_http::client::HttpClientConfig::default()
+            .with_connect_timeout(CONNECT_TIMEOUT)
+            .with_timeout(Some(REQUEST_TIMEOUT))
+            .with_no_proxy(true)
+            .with_redirect_policy(aos_http::client::RedirectPolicy::None)
+            .with_user_agent(USER_AGENT_VALUE)
+            .with_dns_resolver(resolver);
+        let client = aos_http::client::build_client(&config)
             .context("building native assessment HTTP client")?;
         Ok(Self { client, endpoints })
     }
@@ -107,16 +113,16 @@ impl NativeAssessmentProvider {
 }
 
 async fn read_bounded(resp: reqwest::Response) -> Result<Vec<u8>> {
-    let mut stream = resp.bytes_stream();
-    let mut buf = Vec::new();
-    while let Some(chunk) = stream.next().await {
-        let chunk = chunk.context("reading assessment provider response")?;
-        if buf.len().saturating_add(chunk.len()) > MAX_PROVIDER_PAYLOAD_BYTES {
-            bail!("assessment provider response exceeded {MAX_PROVIDER_PAYLOAD_BYTES} bytes");
-        }
-        buf.extend_from_slice(&chunk);
-    }
-    Ok(buf)
+    aos_http::body::read_body_capped(resp, MAX_PROVIDER_PAYLOAD_BYTES as u64)
+        .await
+        .map_err(|error| match error {
+            aos_http::body::BodyReadError::Oversized { .. } => {
+                anyhow::anyhow!(
+                    "assessment provider response exceeded {MAX_PROVIDER_PAYLOAD_BYTES} bytes"
+                )
+            }
+            other => anyhow::Error::new(other).context("reading assessment provider response"),
+        })
 }
 
 #[async_trait::async_trait]
@@ -192,5 +198,80 @@ impl AssessmentProviderPort for NativeAssessmentProvider {
             .get_bounded(&self.endpoints.kev_catalog_url, None)
             .await?;
         parse_kev_catalog(&bytes)
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    use tokio::net::TcpListener;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn assessment_provider_blocks_loopback_dns_when_private_hosts_disallowed() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                return;
+            };
+            let mut buf = [0_u8; 512];
+            let _ = stream.read(&mut buf).await;
+            let body = br#"{"vulnerabilities":[]}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = stream.write_all(resp.as_bytes()).await;
+            let _ = stream.write_all(body).await;
+            let _ = stream.shutdown().await;
+        });
+
+        let provider = NativeAssessmentProvider::new(AssessmentEndpoints {
+            kev_catalog_url: format!("http://localhost:{port}/kev.json"),
+            allow_private_hosts: false,
+            ..AssessmentEndpoints::default()
+        })
+        .unwrap();
+
+        // Even though `url_guard::is_safe_remote_url` accepts DNS names,
+        // `ValidatingResolver` blocks `localhost` at connect time unless
+        // `allow_private_hosts` (or `AOS_HUB_ALLOW_LOCAL_REMOTES`) is enabled.
+        if !aos_hub_model::url_guard::allow_local_remotes() {
+            assert!(provider.fetch_kev_catalog().await.is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn assessment_provider_allows_loopback_when_allow_private_hosts_is_true() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                return;
+            };
+            let mut buf = [0_u8; 512];
+            let _ = stream.read(&mut buf).await;
+            let body = br#"{"vulnerabilities":[{"cveID":"CVE-2026-0001"}]}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = stream.write_all(resp.as_bytes()).await;
+            let _ = stream.write_all(body).await;
+            let _ = stream.shutdown().await;
+        });
+
+        let provider = NativeAssessmentProvider::new(AssessmentEndpoints {
+            kev_catalog_url: format!("http://{addr}/kev.json"),
+            allow_private_hosts: true,
+            ..AssessmentEndpoints::default()
+        })
+        .unwrap();
+
+        let catalog = provider.fetch_kev_catalog().await.unwrap();
+        assert!(catalog.contains("CVE-2026-0001"));
     }
 }

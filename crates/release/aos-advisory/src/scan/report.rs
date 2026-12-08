@@ -232,28 +232,17 @@ pub(super) fn validate_api_base_url(raw: &str, label: &str) -> Result<Url> {
 }
 
 pub(super) fn build_api_client(base_url: &Url) -> Result<reqwest::Client> {
-    let mut builder = reqwest::Client::builder()
-        .connect_timeout(CONNECT_TIMEOUT)
-        .timeout(REQUEST_TIMEOUT)
-        .redirect(reqwest::redirect::Policy::custom(|attempt| {
-            let same_origin = attempt.previous().first().is_none_or(|initial| {
-                initial.scheme() == attempt.url().scheme()
-                    && initial.host_str() == attempt.url().host_str()
-                    && initial.port_or_known_default() == attempt.url().port_or_known_default()
-            });
-            if attempt.previous().len() >= 3 || !same_origin {
-                attempt.stop()
-            } else {
-                attempt.follow()
-            }
-        }));
+    let mut config = aos_http::client::HttpClientConfig::default()
+        .with_connect_timeout(CONNECT_TIMEOUT)
+        .with_timeout(Some(REQUEST_TIMEOUT))
+        .with_redirect_policy(aos_http::client::RedirectPolicy::SameOrigin { max_hops: 3 });
     if matches!(
         base_url.host_str(),
         Some("127.0.0.1" | "localhost" | "[::1]")
     ) {
-        builder = builder.no_proxy();
+        config = config.with_no_proxy(true);
     }
-    builder.build().context("constructing advisory HTTP client")
+    aos_http::client::build_client(&config).context("constructing advisory HTTP client")
 }
 
 pub(super) fn read_optional_token(env_name: &str) -> Result<Option<String>> {

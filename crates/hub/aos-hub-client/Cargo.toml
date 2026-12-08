@@ -7,6 +7,7 @@ description = "Typed Hub Connect-JSON client and OAuth login flows"
 
 [dependencies]
 tokio-stream.workspace = true
+aos-http.workspace = true
 aos-transfer = { workspace = true, features = ["direct-upload"] }
 async-trait.workspace = true
 futures-util.workspace = true

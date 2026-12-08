@@ -240,14 +240,14 @@ impl Attempt {
             .map(|value| value.to_string());
         drop(offered);
         self.record.reply = Some(self.reply.snapshot());
-        if let Ok(json) = serde_json::to_string(&self.record) {
-            if json.len() <= MAX_RECORD_BYTES {
-                #[cfg(test)]
-                if let Ok(mut capture) = self.captured.lock() {
-                    capture.push(json.clone());
-                }
-                tracing::info!(target: "aos_direct_application_ledger", "direct_upload_part_application_observation {}", json);
+        if let Ok(json) = serde_json::to_string(&self.record)
+            && json.len() <= MAX_RECORD_BYTES
+        {
+            #[cfg(test)]
+            if let Ok(mut capture) = self.captured.lock() {
+                capture.push(json.clone());
             }
+            tracing::info!(target: "aos_direct_application_ledger", "direct_upload_part_application_observation {}", json);
         }
     }
 }

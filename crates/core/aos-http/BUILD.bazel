@@ -1,0 +1,59 @@
+load("@rules_rust//rust:defs.bzl", "rust_test")
+load("//tools/bazel/rules:compile.bzl", "rust_library")
+load("//tools/bazel/rules:rust_package.bzl", "aos_rust_package")
+load("//tools/bazel/rules:test.bzl", "aos_rust_clippy", "aos_rust_doc", "aos_rust_doc_test")
+
+package(default_visibility = ["//visibility:public"])
+
+PACKAGE = aos_rust_package(
+    name = "aos-http",
+    version = "0.1.0",
+    license_expression = "Apache-2.0",
+    license_domain = "apache-host",
+    description = "Unified AOS HTTP/TLS client construction, SSRF DNS pinning, bounded response reading, and retry classification",
+)
+
+rust_library(
+    name = "aos_http",
+    crate_name = "aos_http",
+    srcs = glob(["src/**/*.rs"]),
+    crate_root = "src/lib.rs",
+    lint_config = "//tools/bazel/rules:workspace_lints",
+    package = PACKAGE,
+    deps = [
+        "//crates/core/aos-core:aos_core",
+        "@aos_crates//:anyhow",
+        "@aos_crates//:futures-util",
+        "@aos_crates//:reqwest",
+        "@aos_crates//:rustls",
+        "@aos_crates//:rustls-native-certs",
+        "@aos_crates//:serde",
+        "@aos_crates//:serde_json",
+        "@aos_crates//:thiserror",
+        "@aos_crates//:tokio",
+        "@aos_crates//:tokio-util",
+        "@aos_crates//:tracing",
+        "@aos_crates//:url",
+        "@aos_crates//:webpki-roots",
+    ],
+)
+
+rust_test(
+    name = "aos_http_test",
+    crate = ":aos_http",
+)
+
+aos_rust_clippy(
+    name = "aos_http_clippy",
+    deps = [":aos_http"],
+)
+
+aos_rust_doc(
+    name = "aos_http_doc",
+    crate = ":aos_http",
+)
+
+aos_rust_doc_test(
+    name = "aos_http_doc_test",
+    crate = ":aos_http",
+)

@@ -1,15 +1,15 @@
 //! Shared HTTP client builders and bounded response readers for maintenance commands.
 //!
-//! Centralizes transport policy across discovery, assessment, source
-//! materialization, signature verification, and remote publishing so redirect
-//! validation, timeouts, and memory bounds cannot drift between callers.
+//! Thin wrappers over [`aos_http`] that supply maintenance-specific `User-Agent`,
+//! redirect limits, and timeouts so transport policy stays consistent across
+//! discovery, assessment, source materialization, signature verification, and
+//! remote publishing.
 
 use std::collections::BTreeSet;
-use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context as _, Result, bail};
-use futures_util::StreamExt as _;
+use aos_http::client::{HttpClientConfig, RedirectPolicy, build_client};
 use reqwest::header::HeaderMap;
 use url::Url;
 
@@ -66,47 +66,37 @@ pub(crate) fn allowlisted_https_client(
         .map(|host| host.to_ascii_lowercase())
         .collect::<BTreeSet<_>>();
     hosts.insert(initial_host);
-    let policy_hosts = Arc::new(hosts);
 
-    let mut builder = reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::custom(move |attempt| {
-            let target = attempt.url();
-            if attempt.previous().len() >= MAX_ALLOWLISTED_REDIRECTS {
-                return attempt.error(format!("{label} redirect limit exceeded"));
-            }
-            let safe = is_allowed_https_transport(target)
-                && target.username().is_empty()
-                && target.password().is_none()
-                && target
-                    .host_str()
-                    .is_some_and(|host| policy_hosts.contains(&host.to_ascii_lowercase()));
-            if safe {
-                attempt.follow()
-            } else {
-                attempt.error(format!(
-                    "{label} redirect escaped its planned HTTPS host allowlist"
-                ))
-            }
-        }))
-        .user_agent(USER_AGENT_VALUE);
+    #[cfg(test)]
+    let policy = RedirectPolicy::AllowlistedHttpsOrLoopback {
+        hosts,
+        max_hops: MAX_ALLOWLISTED_REDIRECTS,
+    };
+    #[cfg(not(test))]
+    let policy = RedirectPolicy::AllowlistedHttps {
+        hosts,
+        max_hops: MAX_ALLOWLISTED_REDIRECTS,
+    };
+
+    let mut config = HttpClientConfig::default()
+        .with_redirect_policy(policy)
+        .with_user_agent(USER_AGENT_VALUE)
+        .with_read_timeout(None)
+        .with_timeout(timeout);
 
     if let Some(connect) = connect_timeout {
-        builder = builder.connect_timeout(connect);
+        config = config.with_connect_timeout(connect);
     }
-    if let Some(request) = timeout {
-        builder = builder.timeout(request);
-    }
+
     #[cfg(test)]
     if matches!(
         initial_url.host_str(),
         Some("127.0.0.1" | "localhost" | "[::1]")
     ) {
-        builder = builder.no_proxy();
+        config = config.with_no_proxy(true);
     }
 
-    builder
-        .build()
-        .with_context(|| format!("building {label} HTTP client"))
+    build_client(&config).with_context(|| format!("building {label} HTTP client"))
 }
 
 /// Builds a `reqwest::Client` that only follows same-origin redirects (up to 5
@@ -115,36 +105,25 @@ pub(crate) fn same_origin_client(
     connect_timeout: Duration,
     timeout: Duration,
 ) -> Result<reqwest::Client> {
-    reqwest::Client::builder()
-        .connect_timeout(connect_timeout)
-        .timeout(timeout)
-        .user_agent(USER_AGENT_VALUE)
-        .redirect(reqwest::redirect::Policy::custom(|attempt| {
-            let same_origin = attempt.previous().first().is_none_or(|initial| {
-                initial.scheme() == attempt.url().scheme()
-                    && initial.host_str() == attempt.url().host_str()
-                    && initial.port_or_known_default() == attempt.url().port_or_known_default()
-            });
-            if attempt.previous().len() >= MAX_SAME_ORIGIN_REDIRECTS || !same_origin {
-                attempt.stop()
-            } else {
-                attempt.follow()
-            }
-        }))
-        .build()
-        .context("constructing upstream HTTP client")
+    let config = HttpClientConfig::default()
+        .with_connect_timeout(connect_timeout)
+        .with_timeout(Some(timeout))
+        .with_user_agent(USER_AGENT_VALUE)
+        .with_redirect_policy(RedirectPolicy::SameOrigin {
+            max_hops: MAX_SAME_ORIGIN_REDIRECTS,
+        });
+    build_client(&config).context("constructing upstream HTTP client")
 }
 
 /// Builds a `reqwest::Client` that refuses all redirects and carries explicit
 /// default headers and timeouts.
 pub(crate) fn no_redirect_client(default_headers: HeaderMap) -> Result<reqwest::Client> {
-    reqwest::Client::builder()
-        .connect_timeout(DEFAULT_CONNECT_TIMEOUT)
-        .timeout(DEFAULT_REQUEST_TIMEOUT)
-        .default_headers(default_headers)
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .context("constructing isolated HTTP client")
+    let config = HttpClientConfig::default()
+        .with_connect_timeout(DEFAULT_CONNECT_TIMEOUT)
+        .with_timeout(Some(DEFAULT_REQUEST_TIMEOUT))
+        .with_default_headers(default_headers)
+        .with_redirect_policy(RedirectPolicy::None);
+    build_client(&config).context("constructing isolated HTTP client")
 }
 
 /// Streams a `reqwest::Response` body into memory while enforcing `max_bytes`.
@@ -153,21 +132,12 @@ pub(crate) async fn read_bounded_body(
     max_bytes: usize,
     label: &str,
 ) -> Result<Vec<u8>> {
-    if response
-        .content_length()
-        .is_some_and(|size| size > u64::try_from(max_bytes).unwrap_or(u64::MAX))
-    {
-        bail!("{label} exceeds maximum allowed size of {max_bytes} bytes");
-    }
-
-    let mut body = Vec::new();
-    let mut stream = response.bytes_stream();
-    while let Some(chunk) = stream.next().await {
-        let chunk = chunk.with_context(|| format!("reading {label} body"))?;
-        if body.len().saturating_add(chunk.len()) > max_bytes {
-            bail!("{label} exceeds maximum allowed size of {max_bytes} bytes");
-        }
-        body.extend_from_slice(&chunk);
-    }
-    Ok(body)
+    aos_http::body::read_body_capped(response, u64::try_from(max_bytes).unwrap_or(u64::MAX))
+        .await
+        .map_err(|error| match error {
+            aos_http::body::BodyReadError::Oversized { .. } => {
+                anyhow::anyhow!("{label} exceeds maximum allowed size of {max_bytes} bytes")
+            }
+            other => anyhow::Error::new(other).context(format!("reading {label} body")),
+        })
 }

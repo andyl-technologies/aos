@@ -239,30 +239,23 @@ pub async fn revoke_refresh_token(base_url: &str, refresh_token: &str) -> Result
 }
 
 fn oauth_client() -> Result<reqwest::Client> {
-    reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(LOGIN_TIMEOUT_SECS))
-        .build()
-        .context("building the login HTTP client")
+    aos_http::client::build_client(
+        &aos_http::client::HttpClientConfig::default()
+            .with_redirect_policy(aos_http::client::RedirectPolicy::None)
+            .with_timeout(Some(std::time::Duration::from_secs(LOGIN_TIMEOUT_SECS))),
+    )
+    .context("building the login HTTP client")
 }
 
-async fn read_bounded_body(mut response: reqwest::Response, label: &str) -> Result<Vec<u8>> {
-    if let Some(length) = response.content_length()
-        && length > MAX_LOGIN_RESPONSE_BYTES as u64
-    {
-        anyhow::bail!("{label} exceeds {MAX_LOGIN_RESPONSE_BYTES}-byte limit");
-    }
-    let mut body = Vec::new();
-    while let Some(chunk) = response
-        .chunk()
+async fn read_bounded_body(response: reqwest::Response, label: &str) -> Result<Vec<u8>> {
+    aos_http::body::read_body_capped(response, MAX_LOGIN_RESPONSE_BYTES as u64)
         .await
-        .with_context(|| format!("reading {label}"))?
-    {
-        if body.len().saturating_add(chunk.len()) > MAX_LOGIN_RESPONSE_BYTES {
-            anyhow::bail!("{label} exceeds {MAX_LOGIN_RESPONSE_BYTES}-byte limit");
-        }
-        body.extend_from_slice(&chunk);
-    }
-    Ok(body)
+        .map_err(|error| match error {
+            aos_http::body::BodyReadError::Oversized { .. } => {
+                anyhow::anyhow!("{label} exceeds {MAX_LOGIN_RESPONSE_BYTES}-byte limit")
+            }
+            other => anyhow::Error::new(other).context(format!("reading {label}")),
+        })
 }
 
 async fn require_success_body(response: reqwest::Response, operation: &str) -> Result<Vec<u8>> {

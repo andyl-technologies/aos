@@ -189,14 +189,13 @@ impl SqliteDirectCheckpoints {
             }
             let previous: Option<Admission> =
                 sqlite::read(transaction, "publication_admission", "publication", 0, 0)?;
-            if let Some(previous) = previous {
-                if value.publication_id != previous.publication_id
+            if let Some(previous) = previous
+                && (value.publication_id != previous.publication_id
                     || value.admitted_object_count < previous.admitted_object_count
                     || value.next_chunk_index < previous.next_chunk_index
-                    || (previous.state == "sealed" && value != previous)
-                {
-                    return Err(DirectClientError::Checkpoint);
-                }
+                    || (previous.state == "sealed" && value != previous))
+            {
+                return Err(DirectClientError::Checkpoint);
             }
             sqlite::write(
                 transaction,

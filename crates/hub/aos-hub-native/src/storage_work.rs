@@ -236,14 +236,15 @@ impl RemoteStorageWorkClient {
             origin.origin().ascii_serialization(),
             aos_hub_db::storage_work::binding_custody::STORAGE_FROZEN_CLEANUP_CUSTODY_PATH
         );
-        let http = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            // Retire idle connections before workerd's five-second server
-            // timeout, even when a busy executor delays reading its close.
-            .pool_idle_timeout(Duration::from_secs(3))
-            .timeout(Duration::from_secs(30))
-            .build()
-            .context("building storage Worker client")?;
+        let http = aos_http::client::build_client(
+            &aos_http::client::HttpClientConfig::default()
+                .with_redirect_policy(aos_http::client::RedirectPolicy::None)
+                // Retire idle connections before workerd's five-second server
+                // timeout, even when a busy executor delays reading its close.
+                .with_pool_idle_timeout(Some(Duration::from_secs(3)))
+                .with_timeout(Some(Duration::from_secs(30))),
+        )
+        .context("building storage Worker client")?;
         Ok(Self {
             endpoint,
             capabilities_endpoint,
@@ -1298,30 +1299,16 @@ async fn read_observed_response(
 async fn read_observed_response_chunks(
     response: reqwest::Response,
     maximum: usize,
-    mut observe_chunk: impl FnMut(&[u8]),
+    observe_chunk: impl FnMut(&[u8]),
 ) -> Result<Vec<u8>> {
-    anyhow::ensure!(
-        response
-            .content_length()
-            .is_none_or(|length| length <= maximum as u64),
-        "storage Worker result exceeds the response limit"
-    );
-    let mut body = Vec::new();
-    let mut stream = response.bytes_stream();
-    while let Some(chunk) = stream.next().await {
-        let chunk = chunk.context("reading storage Worker response")?;
-        observe_chunk(&chunk);
-        let length = body
-            .len()
-            .checked_add(chunk.len())
-            .context("storage Worker response size overflowed")?;
-        anyhow::ensure!(
-            length <= maximum,
-            "storage Worker result exceeds the response limit"
-        );
-        body.extend_from_slice(&chunk);
-    }
-    Ok(body)
+    aos_http::body::read_body_capped_observed(response, maximum as u64, observe_chunk)
+        .await
+        .map_err(|error| match error {
+            aos_http::body::BodyReadError::Oversized { .. } => {
+                anyhow::anyhow!("storage Worker result exceeds the response limit")
+            }
+            other => anyhow::Error::new(other).context("reading storage Worker response"),
+        })
 }
 
 fn validate_console_asset_version(capabilities: &StorageCapabilities) -> Result<()> {

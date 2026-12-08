@@ -121,38 +121,43 @@ pub(super) fn validate_remote_endpoint(url: &Url, allowed: Option<&Url>) -> Resu
     Ok(())
 }
 
-pub(super) async fn external_client(url: &Url, cancellation: &CancellationToken) -> Result<reqwest::Client> {
+pub(super) async fn external_client(
+    url: &Url,
+    cancellation: &CancellationToken,
+) -> Result<reqwest::Client> {
     validate_remote_endpoint(url, None)?;
-    let Some(Host::Domain(domain)) = url.host() else {
-        return build_http_client(None);
-    };
-    let port = url
-        .port_or_known_default()
-        .context("remote endpoint lacks a known port")?;
-    let addresses = tokio::select! {
-        () = cancellation.cancelled() => bail!("OCI transfer cancelled"),
-        addresses = tokio::net::lookup_host((domain, port)) => {
-            addresses.context("resolving remote OCI endpoint")?.collect::<Vec<_>>()
-        }
-    };
-    ensure!(!addresses.is_empty(), "remote OCI endpoint did not resolve");
-    for address in &addresses {
-        validate_remote_ip(address.ip())?;
-    }
-    build_http_client(Some((domain, &addresses)))
+    aos_http::ssrf::resolve_and_pin_client(
+        url,
+        oci_http_client_config(),
+        None,
+        Some(cancellation),
+        None,
+        aos_http::ssrf::validate_ip_global,
+    )
+    .await
+    .map_err(|error| match error {
+        aos_http::ssrf::SsrfError::Cancelled => anyhow::anyhow!("OCI transfer cancelled"),
+        other => anyhow::Error::new(other).context("building pinned external OCI HTTP client"),
+    })
 }
 
-pub(super) fn build_http_client(resolution: Option<(&str, &[SocketAddr])>) -> Result<reqwest::Client> {
-    let mut config = aos_transfer::http_client::HttpClientConfig::default()
+fn oci_http_client_config() -> aos_http::client::HttpClientConfig {
+    aos_http::client::HttpClientConfig::default()
         .with_user_agent(concat!("aos-oci/", env!("CARGO_PKG_VERSION")))
-        .with_redirect_policy(aos_transfer::http_client::RedirectPolicy::None)
+        .with_redirect_policy(aos_http::client::RedirectPolicy::None)
         .with_connect_timeout(Duration::from_secs(10))
         .with_read_timeout(None)
-        .with_timeout(Some(Duration::from_secs(5 * 60)));
+        .with_timeout(Some(Duration::from_secs(5 * 60)))
+}
+
+pub(super) fn build_http_client(
+    resolution: Option<(&str, &[SocketAddr])>,
+) -> Result<reqwest::Client> {
+    let mut config = oci_http_client_config();
     if let Some((domain, addresses)) = resolution {
         config = config.with_resolve_to_addrs(domain, addresses);
     }
-    aos_transfer::http_client::build_client(&config).context("building confined OCI HTTP client")
+    aos_http::client::build_client(&config).context("building confined OCI HTTP client")
 }
 
 pub(super) fn validate_remote_ip(address: IpAddr) -> Result<()> {
@@ -304,29 +309,16 @@ pub(super) async fn read_bounded_body(
     cancellation: &CancellationToken,
     label: &str,
 ) -> Result<Vec<u8>> {
-    if let Some(length) = response.content_length() {
-        ensure!(
-            length <= u64::try_from(limit).context("response limit conversion")?,
-            "{label} is oversized"
-        );
-    }
-    let mut bytes =
-        Vec::with_capacity(response.content_length().unwrap_or(0).min(limit as u64) as usize);
-    let mut stream = response.bytes_stream();
-    loop {
-        let next = tokio::select! {
-            () = cancellation.cancelled() => bail!("OCI transfer cancelled"),
-            next = stream.next() => next,
-        };
-        let Some(chunk) = next else { break };
-        let chunk = chunk.with_context(|| format!("reading {label}"))?;
-        ensure!(
-            bytes.len().saturating_add(chunk.len()) <= limit,
-            "{label} is oversized"
-        );
-        bytes.extend_from_slice(&chunk);
-    }
-    Ok(bytes)
+    let max_bytes = u64::try_from(limit).context("response limit conversion")?;
+    aos_http::body::read_body_capped_cancellable(response, max_bytes, cancellation)
+        .await
+        .map_err(|error| match error {
+            aos_http::body::BodyReadError::Cancelled => anyhow::anyhow!("OCI transfer cancelled"),
+            aos_http::body::BodyReadError::Oversized { .. } => {
+                anyhow::anyhow!("{label} is oversized")
+            }
+            other => anyhow::Error::new(other).context(format!("reading {label}")),
+        })
 }
 
 pub(super) fn repository_path(reference: &RegistryReference) -> String {

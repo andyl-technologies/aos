@@ -45,12 +45,12 @@ pub async fn target(destination: &str, registry: &str) -> Result<Option<HubTarge
         "Hub upload URL cannot contain credentials, a query, or a fragment"
     );
     let origin = parsed.origin().ascii_serialization();
-    let http_config = aos_transfer::http_client::HttpClientConfig::default()
-        .with_redirect_policy(aos_transfer::http_client::RedirectPolicy::None)
+    let http_config = aos_http::client::HttpClientConfig::default()
+        .with_redirect_policy(aos_http::client::RedirectPolicy::None)
         .with_connect_timeout(Duration::from_secs(15))
         .with_timeout(Some(Duration::from_secs(30)));
-    let client = aos_transfer::http_client::build_client(&http_config)?;
-    let mut response = client
+    let client = aos_http::client::build_client(&http_config)?;
+    let response = client
         .get(format!("{origin}/.well-known/aos-deployment"))
         .send()
         .await?;
@@ -65,14 +65,14 @@ pub async fn target(destination: &str, registry: &str) -> Result<Option<HubTarge
         .to_str()
         .context("Hub deployment identity is not ASCII")?
         .to_owned();
-    let mut body = Vec::new();
-    while let Some(chunk) = response.chunk().await? {
-        ensure!(
-            body.len().saturating_add(chunk.len()) <= 1_024,
-            "Hub deployment identity is oversized"
-        );
-        body.extend_from_slice(&chunk);
-    }
+    let body = aos_http::body::read_body_capped(response, 1_024)
+        .await
+        .map_err(|error| match error {
+            aos_http::body::BodyReadError::Oversized { .. } => {
+                anyhow::anyhow!("Hub deployment identity is oversized")
+            }
+            other => anyhow::Error::new(other),
+        })?;
     ensure!(
         !header.is_empty() && std::str::from_utf8(&body)?.trim() == header,
         "Hub deployment identity header and body differ"

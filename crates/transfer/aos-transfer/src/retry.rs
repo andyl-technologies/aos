@@ -38,15 +38,7 @@ impl Default for RetryConfig {
 }
 
 /// Classification of errors for retry decisions.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ErrorClass {
-    /// Transient errors that may succeed on retry (5xx, timeout, connection reset).
-    Transient,
-    /// Permanent errors that should not be retried (4xx except 429, auth failure).
-    Permanent,
-    /// Rate limiting (429) -- retry with Retry-After delay if available.
-    RateLimit,
-}
+pub use aos_http::retry::ErrorClass;
 
 /// Classify an error based on HTTP status and error type.
 ///
@@ -99,12 +91,7 @@ pub fn classify_error(status: Option<u16>, error: &anyhow::Error) -> ErrorClass 
 
 /// Classify a bare HTTP status code into an [`ErrorClass`].
 fn classify_status(status: u16) -> ErrorClass {
-    match status {
-        429 => ErrorClass::RateLimit,
-        400..=499 => ErrorClass::Permanent,
-        500..=599 => ErrorClass::Transient,
-        _ => ErrorClass::Transient,
-    }
+    aos_http::retry::classify_http_status(status)
 }
 
 /// Execute an async operation with retry logic.

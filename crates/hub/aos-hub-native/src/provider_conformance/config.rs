@@ -167,15 +167,16 @@ pub(super) fn load(path: &Path) -> Result<Loaded> {
     };
     let surface = S3Surface::from_binding(&binding, "", Some(&capability))?
         .ok_or_else(|| anyhow::anyhow!("operator S3 surface unavailable"))?;
-    let mut http = reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .retry(reqwest::retry::never())
-        .connect_timeout(std::time::Duration::from_secs(10))
-        .timeout(std::time::Duration::from_secs(120));
+    let mut http_config = aos_http::client::HttpClientConfig::default()
+        .with_redirect_policy(aos_http::client::RedirectPolicy::None)
+        .with_disable_reqwest_retry(true)
+        .with_connect_timeout(std::time::Duration::from_secs(10))
+        .with_read_timeout(None)
+        .with_timeout(Some(std::time::Duration::from_secs(120)));
     if let Some(ca) = &config.tls_ca_file {
         let certificate = reqwest::Certificate::from_pem(&read(&base.join(ca), 256 * 1024, false)?)
             .map_err(|_| anyhow::anyhow!("operator TLS CA is invalid"))?;
-        http = http.add_root_certificate(certificate);
+        http_config = http_config.with_additional_root(certificate);
     }
     let loaded = Loaded {
         endpoint: endpoint.origin().ascii_serialization(),
@@ -184,8 +185,7 @@ pub(super) fn load(path: &Path) -> Result<Loaded> {
         policy,
         policy_review_sha256: config.policy_review_sha256,
         surface,
-        http: http
-            .build()
+        http: aos_http::client::build_client(&http_config)
             .map_err(|_| anyhow::anyhow!("operator HTTPS client unavailable"))?,
         secrets: vec![
             zeroize::Zeroizing::new(credentials.access_key.clone()),
