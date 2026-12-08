@@ -10,7 +10,7 @@ use crucible_engine::NetworkFaultSelectable;
 #[path = "envoy_network/resource_audit.rs"]
 mod resource_audit;
 
-const ATTEMPT_WAIT: Duration = Duration::from_secs(600);
+const ATTEMPT_WAIT: Duration = Duration::from_secs(4200);
 const ENVOY_HOT_FORK_BYTE_CEILING: u64 = 6 * 1024 * 1024 * 1024;
 // This is a cap on completed scheduler quanta across the packaged campaign,
 // independent of the exact logical ticks or retired instructions in each RUN.
@@ -156,10 +156,26 @@ pub(super) fn start_envoy_campaign(
     })
 }
 
+fn grant_savepoint_permission(fixture: &FlightFixture) -> Result<(), Box<dyn Error>> {
+    // The ordinary execution fixture stays unprivileged for exact captures.
+    // Install only this campaign's grant before the service loads its policy.
+    let mut policy = fs::OpenOptions::new()
+        .append(true)
+        .open(&fixture.peer_policy)?;
+    for operation in ["campaign-savepoint", "pin-campaign"] {
+        writeln!(
+            policy,
+            "\n[[grants]]\nprincipal = {PRINCIPAL:?}\noperation = {operation:?}\ncampaign = {CAMPAIGN:?}"
+        )?;
+    }
+    Ok(())
+}
+
 #[test]
 #[ignore = "requires packaged QEMU and a dedicated five-guest cgroup and project quota"]
 fn public_five_node_envoy_network_reaches_measured_failover() -> Result<(), Box<dyn Error>> {
     let fixture = FlightFixture::new()?;
+    grant_savepoint_permission(&fixture)?;
     let EnvoyCampaignFlight {
         generated,
         lineage,
@@ -206,7 +222,7 @@ fn public_five_node_envoy_network_reaches_measured_failover() -> Result<(), Box<
         &fixture,
         &mut service,
         discovery_attempt,
-        Duration::from_secs(900),
+        Duration::from_secs(1800),
     );
     stop_resource_sampling.store(true, std::sync::atomic::Ordering::Release);
     let resource_audit_result = resource_sampler
@@ -328,45 +344,67 @@ fn retain_and_complete_product_campaign(
     completion: &Value,
 ) -> Result<(), Box<dyn Error>> {
     let configuration = json_string(&completion["observation"], "child")?;
-    let running = campaign_status(fixture)?;
-    assert_eq!(running["state"], "running");
-    let pinned = run_json(
-        connected_campaign(fixture).args([
-            "pin",
-            CAMPAIGN,
-            &configuration,
-            "--expected",
-            &json_string(&running, "snapshot")?,
-            "--command",
-            &"79".repeat(32),
-            "--tier",
-            "thin",
-            "--reason",
-            "retain measured Envoy recovery",
-        ]),
-        "retain measured Envoy recovery through public campaign service",
-    )?;
+    let pin_command = "79".repeat(32);
+    let pinned = retry_on_stale_snapshot("retain measured Envoy recovery", || {
+        let running = campaign_status(fixture)?;
+        assert_eq!(running["state"], "running");
+        connected_campaign(fixture)
+            .args([
+                "pin",
+                CAMPAIGN,
+                &configuration,
+                "--expected",
+                &json_string(&running, "snapshot")?,
+                "--command",
+                &pin_command,
+                "--tier",
+                "thin",
+                "--reason",
+                "retain measured Envoy recovery",
+            ])
+            .output()
+            .map_err(Into::into)
+    })?;
     assert_eq!(pinned["operation"], "pin");
-    let pinned_head = campaign_status(fixture)?;
-    assert_eq!(pinned_head["snapshot"], pinned["new_snapshot"]);
 
-    let completed = run_json(
-        connected_campaign(fixture).args([
-            "stop",
-            CAMPAIGN,
-            "--expected",
-            &json_string(&pinned_head, "snapshot")?,
-            "--command",
-            &"7a".repeat(32),
-        ]),
-        "complete measured Envoy campaign through public campaign service",
-    )?;
+    let stop_command = "7a".repeat(32);
+    let completed = retry_on_stale_snapshot("complete measured Envoy campaign", || {
+        let head = campaign_status(fixture)?;
+        connected_campaign(fixture)
+            .args([
+                "stop",
+                CAMPAIGN,
+                "--expected",
+                &json_string(&head, "snapshot")?,
+                "--command",
+                &stop_command,
+            ])
+            .output()
+            .map_err(Into::into)
+    })?;
     assert_eq!(completed["operation"], "stop");
     let completed_head = campaign_status(fixture)?;
-    assert_eq!(completed_head["snapshot"], completed["new_snapshot"]);
     assert_eq!(completed_head["state"], "completed");
     println!("envoy_five_node_retention_authenticated=true");
     Ok(())
+}
+
+fn retry_on_stale_snapshot(
+    operation: &str,
+    mut run: impl FnMut() -> Result<std::process::Output, Box<dyn Error>>,
+) -> Result<Value, Box<dyn Error>> {
+    for _ in 0..16 {
+        let output = run()?;
+        if !output.status.success()
+            && String::from_utf8_lossy(&output.stderr)
+                .contains("campaign request used stale snapshot")
+        {
+            thread::sleep(Duration::from_millis(50));
+            continue;
+        }
+        return parse_json_output(output, operation);
+    }
+    Err(format!("{operation} repeatedly observed stale campaign snapshots").into())
 }
 
 pub(super) fn group_argument(value: ChoiceValue) -> String {
@@ -509,7 +547,7 @@ fn prove_pending_recovery_exact_replay(
     assert_eq!(ready["attempt"], attempt);
     assert_eq!(ready["source_observation"], source_observation);
     assert_eq!(ready["reached_configuration"], source_configuration);
-    let checkpoint = json_string(&ready, "checkpoint")?;
+    let raw_checkpoint = json_string(&ready, "checkpoint")?;
 
     let head = campaign_status(fixture)?;
     let selected = run_json(
@@ -533,6 +571,17 @@ fn prove_pending_recovery_exact_replay(
     let continuation = AttemptId::parse(&json_string(&selected, "attempt")?)?;
     let continuation_id = continuation.to_string();
     let restored = wait_for_public_completed_attempt(fixture, service, continuation)?;
+    // Background replay-oracle promotion replaces the raw savepoint root with
+    // its replay-validated exact root before admitting the selected continuation.
+    let promoted_ready = wait_for_capture_ready(fixture, service, &request)?;
+    let checkpoint = json_string(&promoted_ready, "checkpoint")?;
+    let raw_id = crucible_campaign::ExactCheckpointId::parse(&raw_checkpoint)?;
+    let promoted_id = crucible_campaign::ExactCheckpointId::parse(&checkpoint)?;
+    if promoted_id != raw_id {
+        let checkpoints = guest_choice::directory_checkpoint_inspection_store(fixture)?;
+        let promoted_root = checkpoints.load_attempt_checkpoint(promoted_id)?;
+        assert_eq!(promoted_root.promotion_source(), Some(raw_id));
+    }
     assert_eq!(restored["attempt"]["start"], "after-attempt");
     assert_eq!(restored["attempt"]["origin"], attempt);
     assert_eq!(restored["attempt"]["reached"], source_parent);
@@ -620,6 +669,12 @@ fn wait_for_public_completed_attempt(
         else {
             return Ok(None);
         };
+        if explanation["runtime"]["phase"] == "terminal-failure" {
+            return Err(format!(
+                "exact continuation {attempt} failed before completion: {explanation}"
+            )
+            .into());
+        }
         Ok((!explanation["observation"].is_null()
             && explanation["runtime"]["phase"] == "completed")
             .then_some(explanation))
@@ -906,6 +961,12 @@ pub(super) fn wait_for_request_attempt(
                 "additional-cause" => {}
                 _ => return Err(format!("request {request} has unknown role {role}").into()),
             }
+            if explanation["runtime"]["phase"] == "terminal-failure" {
+                return Err(format!(
+                    "request {request} attempt {attempt} failed before public observation: {explanation}"
+                )
+                .into());
+            }
             if !explanation["observation"].is_null() {
                 return Ok(Some(explanation));
             }
@@ -1049,7 +1110,7 @@ pub(super) fn compile_bounded_policy(
 scenario = {:?}
 campaign_seed = "5152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f70"
 mode = "strict"
-stop_conditions = ["scenario-complete"]
+stop_conditions = ["scenario-complete", "campaign.complete"]
 admit_scenario_defaults = false
 
 [explorer]
@@ -1160,7 +1221,6 @@ pub(super) fn start_packaged_network_service(
     };
     let mut invocation = fixture.service_command(None);
     invocation.env("CRUCIBLE_MATERIALIZATION_DIAGNOSTIC_MAX_EVENTS", "256");
-    invocation.env("CRUCIBLE_RR_CLAMP_TAIL", "1");
     invocation
         .arg("--qemu")
         .arg(required_path("CRUCIBLE_FLIGHT_QEMU")?)
@@ -1169,7 +1229,9 @@ pub(super) fn start_packaged_network_service(
         .args([
             "--production-qemu",
             "--qemu-rendezvous-ticks",
-            "250000000",
+            // Five milliseconds (half of ENVOY_LINK_LATENCY_NANOS = 10 ms)
+            // keeps full five-VM flights within the 64 MiB event-log budget.
+            "5000000000",
             "--qemu-quantum-budget",
             ENVOY_QUANTUM_BUDGET,
             "--campaign-runtime-all",

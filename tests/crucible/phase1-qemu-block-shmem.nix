@@ -204,9 +204,55 @@ in
           #define QEMU_TIMER_H
 
           #define QEMU_CLOCK_VIRTUAL 0
+          #define PICOSECONDS_PER_NANOSECOND 1000
+          #define SCALE_NS 1
+
+          typedef struct QEMUTimer {
+              int unused;
+          } QEMUTimer;
+
+          typedef void QEMUTimerCB(void *opaque);
 
           int64_t qemu_clock_get_ns(int clock);
           void qemu_co_sleep_ns(int clock, int64_t duration);
+
+          static inline bool qemu_timer_tcg_ps_enabled(void)
+          {
+              return false;
+          }
+
+          static inline __int128 qemu_clock_get_ps_wide(int clock)
+          {
+              return (__int128)qemu_clock_get_ns(clock) *
+                     PICOSECONDS_PER_NANOSECOND;
+          }
+
+          static inline bool qemu_time_split_ps(__int128 ps, int64_t *ns,
+                                                uint16_t *phase_ps)
+          {
+              *ns = (int64_t)(ps / PICOSECONDS_PER_NANOSECOND);
+              *phase_ps = (uint16_t)(ps % PICOSECONDS_PER_NANOSECOND);
+              return true;
+          }
+
+          static inline bool qemu_time_join_ps(int64_t ns, uint16_t phase_ps,
+                                               __int128 *ps)
+          {
+              *ps = (__int128)ns * PICOSECONDS_PER_NANOSECOND + phase_ps;
+              return true;
+          }
+
+          static inline void timer_mod_ps_wide(QEMUTimer *timer,
+                                               __int128 expire_ps)
+          {
+              (void)timer;
+              (void)expire_ps;
+          }
+
+          static inline void timer_del(QEMUTimer *timer)
+          {
+              (void)timer;
+          }
 
           #endif
           TIMER_FIXTURE
@@ -289,6 +335,7 @@ in
 
           #define VMSTATE_UINT64(field, state) { 0 }
           #define VMSTATE_UINT32(field, state) { 0 }
+          #define VMSTATE_UINT16(field, state) { 0 }
           #define VMSTATE_INT64(field, state) { 0 }
           #define VMSTATE_UINT8(field, state) { 0 }
           #define VMSTATE_END_OF_LIST() { 0 }
@@ -297,6 +344,11 @@ in
           size_t qemu_get_buffer(QEMUFile *file, uint8_t *data, size_t len);
           void qemu_put_be64(QEMUFile *file, uint64_t value);
           void qemu_put_be32(QEMUFile *file, uint32_t value);
+          static inline void qemu_put_be16(QEMUFile *file, unsigned int value)
+          {
+              (void)file;
+              (void)value;
+          }
           void qemu_put_byte(QEMUFile *file, int value);
           void qemu_put_buffer(QEMUFile *file, const uint8_t *data,
                                size_t len);
@@ -406,10 +458,21 @@ in
           typedef struct CoQueue {
               int unused;
           } CoQueue;
+          typedef struct QemuCoSleep {
+              int unused;
+          } QemuCoSleep;
           typedef struct QemuMutex QemuMutex;
 
           void *qemu_coroutine_self(void);
           void qemu_coroutine_yield(void);
+          static inline void qemu_co_sleep(QemuCoSleep *sleep)
+          {
+              (void)sleep;
+          }
+          static inline void qemu_co_sleep_wake(QemuCoSleep *sleep)
+          {
+              (void)sleep;
+          }
           void fixture_co_queue_init(CoQueue *queue);
           bool fixture_co_queue_empty(const CoQueue *queue);
           void fixture_co_queue_wait(CoQueue *queue, QemuMutex *mutex);
@@ -522,15 +585,34 @@ in
           #ifndef QEMU_AIO_H
           #define QEMU_AIO_H
 
+          #include "qemu/timer.h"
+
           typedef struct AioContext {
               int unused;
           } AioContext;
 
           void aio_co_schedule(AioContext *ctx, void *co);
 
+          static inline AioContext *qemu_get_current_aio_context(void)
+          {
+              return NULL;
+          }
+
+          static inline void aio_timer_init(AioContext *ctx, QEMUTimer *timer,
+                                            int clock, int scale,
+                                            QEMUTimerCB *cb, void *opaque)
+          {
+              (void)ctx;
+              (void)timer;
+              (void)clock;
+              (void)scale;
+              (void)cb;
+              (void)opaque;
+          }
+
           #endif
           AIO_FIXTURE
-          cp fixture/include/block/aio.h fixture/include/qemu/aio.h
+          cp fixture/include/qemu/aio.h fixture/include/block/aio.h
 
           cat > fixture/include/block/block-io.h <<'BLOCK_IO_FIXTURE'
           #ifndef BLOCK_BLOCK_IO_H
@@ -548,6 +630,7 @@ in
           #include "block/aio.h"
 
           #define GRAPH_RDLOCK
+          #define BDRV_CRUCIBLE_HOT_FORK_SOURCE_EXTERNAL_SHARED 1
 
           typedef unsigned int BdrvRequestFlags;
 
@@ -563,6 +646,7 @@ in
               const char *format_name;
               const char *protocol_name;
               size_t instance_size;
+              int bdrv_crucible_hot_fork_source_disposition;
               int (*bdrv_open)(BlockDriverState *bs, QDict *options,
                                 int flags, Error **errp);
               void (*bdrv_close)(BlockDriverState *bs);

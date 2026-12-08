@@ -4,7 +4,7 @@
 //! MiB. A small versioned [`ContentEnvelope`] records the capture hash, total
 //! length, and ordered chunk children. Four role-specific manifests form one
 //! finding capture set; preparation deduplicates equal chunk identities across
-//! all roles before enforcing the 512 MiB finding allowance.
+//! all roles before enforcing the 3 GiB finding allowance.
 //!
 //! ```text
 //! manifest body := "CRUCFRCM", capture-hash[32], total-length:u64,
@@ -28,7 +28,7 @@ const CAPTURE_MANIFEST_SCHEMA_VERSION: u32 = 1;
 const CAPTURE_CHUNK_SCHEMA_VERSION: u32 = 1;
 const CAPTURE_MANIFEST_MAGIC: &[u8; 8] = b"CRUCFRCM";
 const MAX_CAPTURE_CHUNK_BYTES: usize = 64 * 1024 * 1024;
-const MAX_CAPTURE_MANIFEST_BYTES: usize = 4 * 1024;
+const MAX_CAPTURE_MANIFEST_BYTES: usize = 16 * 1024;
 const MAX_CAPTURE_CHUNKS: usize =
     MAX_FINDING_REPLAY_PUBLICATION_STATIC_BYTES as usize / MAX_CAPTURE_CHUNK_BYTES;
 

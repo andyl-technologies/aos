@@ -873,7 +873,7 @@ pub fn evaluate_measurements(
         let window = evaluate_window(definition, entries, terminal)?;
         let mut metrics = BTreeMap::new();
         for metric in &definition.metrics {
-            let retained = samples
+            let mut retained = samples
                 .get(&(definition.id.clone(), metric.id.clone()))
                 .into_iter()
                 .flatten()
@@ -883,13 +883,36 @@ pub fn evaluate_measurements(
                 })
                 .cloned()
                 .collect::<Vec<_>>();
-            let aggregate = aggregate_metric_samples(
+            // EventDelta depends strictly on the first and last in-window
+            // samples. Retaining only those two boundary endpoints keeps
+            // canonical measurement evaluations bounded on long multi-node logs
+            // while preserving exact causal evidence for both delta endpoints.
+            if matches!(metric.aggregation, Aggregation::EventDelta) && retained.len() > 2 {
+                let last = retained.pop();
+                retained.truncate(1);
+                if let Some(last) = last {
+                    retained.push(last);
+                }
+            }
+            let aggregate = match aggregate_metric_samples(
                 metric,
                 &retained
                     .iter()
                     .map(|sample| sample.value.clone())
                     .collect::<Vec<_>>(),
-            )?;
+            ) {
+                Ok(aggregate) => aggregate,
+                Err(MeasurementEvaluationError::EmptySamples { .. })
+                    if !matches!(window, MeasurementWindowOutcome::Completed { .. }) =>
+                {
+                    // An unstarted, still-open, or timed-out window (such as an
+                    // early next-choice or assertion-failure stop) legitimately
+                    // has no samples yet; omit the metric outcome so downstream
+                    // objective projection filters it instead of failing seal.
+                    continue;
+                }
+                Err(error) => return Err(error),
+            };
             let evidence = retained
                 .iter()
                 .map(|sample| {

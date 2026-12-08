@@ -24,7 +24,7 @@ mod capture;
 pub(crate) use capture::capture_campaign_triage_finding;
 pub(crate) use capture::capture_campaign_triage_finding_from_service;
 
-const MAX_CAMPAIGN_FINDINGS_LEDGER_BYTES: usize = 64 * 1024 * 1024;
+const MAX_CAMPAIGN_FINDINGS_LEDGER_BYTES: usize = 1024 * 1024 * 1024;
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -133,17 +133,18 @@ pub(crate) fn campaign_findings_ledger_bytes(
 
     let body = serde_json::to_string(&SerializedCampaignFindingsLedger { findings })
         .map_err(|error| artifact_error(format!("serialize campaign findings ledger: {error}")))?;
-    let mut bytes =
-        Vec::with_capacity(FAILURE_TRIAGE_FINDINGS_LEDGER_SCHEMA.len() + 24 + body.len());
+    let total_len = FAILURE_TRIAGE_FINDINGS_LEDGER_SCHEMA.len() + 24 + body.len();
+    if total_len > MAX_CAMPAIGN_FINDINGS_LEDGER_BYTES {
+        return Err(artifact_error(format!(
+            "campaign findings ledger ({total_len} bytes) exceeds {MAX_CAMPAIGN_FINDINGS_LEDGER_BYTES} bytes"
+        )));
+    }
+    let mut bytes = Vec::with_capacity(total_len);
     bytes.extend_from_slice(FAILURE_TRIAGE_FINDINGS_LEDGER_SCHEMA.as_bytes());
     bytes.extend_from_slice(b"\nledger_kind=campaign\n");
     bytes.extend_from_slice(body.as_bytes());
+    drop(body);
     bytes.push(b'\n');
-    if bytes.len() > MAX_CAMPAIGN_FINDINGS_LEDGER_BYTES {
-        return Err(artifact_error(format!(
-            "campaign findings ledger exceeds {MAX_CAMPAIGN_FINDINGS_LEDGER_BYTES} bytes"
-        )));
-    }
     Ok(bytes)
 }
 
@@ -379,7 +380,8 @@ fn decode_campaign_finding_summary(
             "finding {index} reproduction payload has the wrong content hash"
         )));
     }
-    let report = parse_embedded_report_ledger(store, index, &entry.report_ledger)?;
+    let report =
+        decode_embedded_report_for_occurrences(store, index, &occurrences, &entry.report_ledger)?;
 
     Ok(CampaignTriageFindingEvidence {
         campaign,
@@ -404,6 +406,34 @@ fn decode_triage_replay_record(
             "finding {index} triage replay `{field}` is invalid: {error}"
         ))
     })
+}
+
+fn decode_embedded_report_for_occurrences(
+    store: &crucible_engine::LocalDagStore,
+    index: usize,
+    occurrences: &[CampaignFindingOccurrenceSummary],
+    report_ledger: &str,
+) -> Result<TriageFindingEvidence, CliError> {
+    // Reconstruct the embedded report from authenticated native occurrence
+    // replay evidence when present (preserving full causal_entries for
+    // OfflineAssertionChecker) and verify report_ledger byte-for-byte.
+    let mut saw_native_replay = false;
+    for occurrence in occurrences {
+        let Some(report) = capture::report_from_occurrence(occurrence)? else {
+            continue;
+        };
+        saw_native_replay = true;
+        let expected_ledger = reproduction_findings_ledger_bytes(std::slice::from_ref(&report))?;
+        if expected_ledger.as_slice() == report_ledger.as_bytes() {
+            return Ok(report);
+        }
+    }
+    if saw_native_replay {
+        return Err(artifact_error(format!(
+            "finding {index} embedded report ledger disagrees with authenticated occurrence replay"
+        )));
+    }
+    parse_embedded_report_ledger(store, index, report_ledger)
 }
 
 fn parse_embedded_report_ledger(

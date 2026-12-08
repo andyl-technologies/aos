@@ -97,6 +97,12 @@ pub(super) fn reached_requested_stop(
                     marker,
                     ..
                 }) if marker.name == *name
+            ) || matches!(
+                entry.payload(),
+                SchedulerEventLogPayload::Observable(ObservableEventPayload::GuestSemanticMarker {
+                    marker,
+                    ..
+                }) if marker == name
             )
         }),
         StopCondition::VirtualTimePicoseconds(deadline) => outcome.frontier.ticks >= *deadline,

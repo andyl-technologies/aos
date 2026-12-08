@@ -2,16 +2,6 @@
 
 use super::*;
 
-impl ProductionFaultEvaluationCursor {
-    fn preview_next_sequence(
-        &self,
-        coordinate: u64,
-    ) -> Result<ProductionFaultEvaluationSequence, SchedulerError> {
-        let mut preview = self.clone();
-        preview.next_sequence(coordinate)
-    }
-}
-
 impl ProductionFaultNetworkInterceptor {
     pub(in crate::vm_lifecycle) fn preview_node_lifecycle_intents(
         &self,

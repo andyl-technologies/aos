@@ -183,7 +183,19 @@ impl LiveVcpuTimeCallbackState {
                         source: IdleHotLoopError::AdvanceStopCondition { source },
                     }
                 })?;
-            if stop_condition == AdvanceStopCondition::Ceiling {
+            let device_io_frozen = request.plan().cause() == IdleWakeCause::DeviceIoFreeze;
+            if device_io_frozen
+                && (!PluginShmemOrdering::device_io_active(self.slot.get())
+                    || PluginShmemOrdering::device_completion_deadline_tick(self.slot.get()) != 0)
+            {
+                // The host published a completion deadline or released the
+                // device-I/O hold after `compute_idle_wake_plan` sampled the
+                // slot. Clear the one-shot edge and let QEMU re-enter idle so
+                // the plugin replans with the published deadline.
+                self.all_halted_idle_handled.store(false, Ordering::Release);
+                return Ok(IdleSchedulerWaitDisposition::RescanInQemu);
+            }
+            if stop_condition == AdvanceStopCondition::Ceiling && !device_io_frozen {
                 if let Some(network) = self.network.as_ref() {
                     let inbound = network.inbound.inbound();
                     PluginInboundFrames::reject_already_passed_ring_heads(
@@ -357,14 +369,15 @@ impl LiveVcpuTimeCallbackState {
             return Ok(());
         }
         let current_icount = self.logical_icount_for_raw(raw_icount)?;
-        let (ceiling_icount, _) = self.scheduler_advance()?;
+        let (ceiling_icount, stop_condition) = self.scheduler_advance()?;
         if current_icount > ceiling_icount {
             return Err(LiveVcpuTimeCallbackError::IcountBeyondCeiling {
                 current_icount,
                 ceiling_icount,
             });
         }
-        let passed_delivery_floor_icount = self.last_icount.load(Ordering::Acquire);
+        let passed_delivery_floor_icount =
+            self.last_network_rx_floor_icount.load(Ordering::Acquire);
         self.inject_due_network_inbound(current_icount, passed_delivery_floor_icount)?;
         let slot = self.slot.get();
         match publication {
@@ -372,7 +385,13 @@ impl LiveVcpuTimeCallbackState {
                 PluginShmemOrdering::publish_reached_icount(slot, current_icount)
             }
             BoundaryIcountPublication::RetainingIdle => {
-                PluginShmemOrdering::publish_reached_icount_retaining_idle(slot, current_icount)
+                if stop_condition == AdvanceStopCondition::Ceiling
+                    && current_icount == ceiling_icount
+                {
+                    PluginShmemOrdering::publish_reached_icount_retaining_idle(slot, current_icount)
+                } else {
+                    PluginShmemOrdering::publish_reached_icount(slot, current_icount)
+                }
             }
             BoundaryIcountPublication::Settled(settled_ceiling) => {
                 PluginShmemOrdering::publish_settled_icount(slot, current_icount, settled_ceiling)
@@ -660,7 +679,8 @@ impl LiveVcpuTimeCallbackState {
         // QEMU RX injection may synchronously invoke another plugin callback.
         // Keep the pending token armed, but release its mutex and every mutable
         // ring view before crossing that boundary.
-        let passed_delivery_floor_icount = self.last_icount.load(Ordering::Acquire);
+        let passed_delivery_floor_icount =
+            self.last_network_rx_floor_icount.load(Ordering::Acquire);
         self.inject_due_network_inbound(target_icount, passed_delivery_floor_icount)?;
 
         // Time-advance completion can run without the BQL and with no serialized

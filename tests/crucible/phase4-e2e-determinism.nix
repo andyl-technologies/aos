@@ -31,8 +31,11 @@ in
       cmp ${representativeScenario} "$FLEET_WORKDIR/e2e-determinism.scenario.toml"
 
       export CRUCIBLE_E2E_ROOT_IMAGE=${nginxCurlGuest}/root.ext4
-      export CRUCIBLE_E2E_KERNEL_CMDLINE='console=ttyS0 net.ifnames=0 root=/dev/vda rw init=/init'
-      export CRUCIBLE_E2E_SCENARIO=${representativeScenario}
+      export CRUCIBLE_E2E_KERNEL_CMDLINE='console=ttyS0 quiet net.ifnames=0 root=/dev/vda rw init=/init'
+      "$scenario_materializer" --emit-scenario-for-assets \
+        "$CRUCIBLE_KERNEL" "$CRUCIBLE_E2E_ROOT_IMAGE" \
+        > "$FLEET_WORKDIR/e2e-determinism.materialized.scenario.toml"
+      export CRUCIBLE_E2E_SCENARIO="$FLEET_WORKDIR/e2e-determinism.materialized.scenario.toml"
       export CRUCIBLE_E2E_SEED=0xe2e
 
       native_evidence="$FLEET_WORKDIR/native-gate-evidence"
@@ -42,8 +45,8 @@ in
       grep -q '^artifact_replay=different-machine-profile-byte-identical$' \
         "$native_evidence/result"
 
-      mkdir -p "$out/evidence"
-      cp -R "$native_evidence"/. "$out/evidence"/
+      cat "$native_evidence/result"
+      cat "$native_evidence/manifest.env"
     '';
     resultLines = [
       "gate=gate:e2e-determinism"
@@ -67,7 +70,7 @@ in
       "artifact_replay_source_profile=quiet-single-core"
       "artifact_replay_target_profile=loaded-io-stall-four-core"
       "artifact_replay_identity=canonical-event-and-fingerprint-streams-byte-identical"
-      "retained_evidence=$out/evidence"
+      "retained_evidence=$out/vm-serial.log"
       "retained_diagnostics=profile-jsonl,profile-manifests,pressure-status,canonical-identities,artifact-digests,replay-jsonl,identity-manifest"
     ];
   }

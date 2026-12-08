@@ -65,7 +65,7 @@ pub use concurrent::QemuHostParallelismEvidence;
 #[cfg(target_os = "linux")]
 pub use hot_fork::{QemuNodeSetPreparedHotForkSource, QemuNodeSetPreparedHotForkTemplate};
 
-use campaign_marker_boundary::campaign_marker_parked_at;
+pub(crate) use campaign_marker_boundary::campaign_marker_parked_at;
 
 /// A fully validated, no-fail terminal node-generation map update.
 pub struct QemuNodeTerminalReplacementPlan {
@@ -151,6 +151,7 @@ fn stagnant_pause_boundary(
 pub struct QemuNodeSet {
     nodes: BTreeMap<NodeId, QemuNode>,
     permanently_closed: Vec<NodeId>,
+    fault_time_offsets: BTreeMap<NodeId, i128>,
     fault_event_staging_budget: Option<QemuFaultEventStagingBudget>,
     pending_selectable_requests: BTreeMap<NodeId, SelectablePlanPendingRequest>,
     parked_campaign_markers: BTreeMap<NodeId, QemuParkedCampaignMarker>,
@@ -163,7 +164,7 @@ pub struct QemuNodeSet {
 pub struct QemuParkedCampaignMarker {
     /// The declared campaign boundary marker name.
     pub marker: String,
-    /// Pre-instruction raw retired count recorded by the white-box callback.
+    /// Pre-instruction logical picosecond tick recorded by the white-box callback.
     pub marker_icount: Icount,
     /// Post-instruction raw retired count paired with QEMU's native VMStop.
     pub physical_raw_icount: Icount,
@@ -302,6 +303,12 @@ impl QemuNodeSet {
                 ),
             });
         }
+        self.node_mut(node)?
+            .clamp_queued_inbound_delivery_icounts(parked.physical_icount)
+            .map_err(BackendError::from)?;
+        self.node_mut(node)?
+            .arm_campaign_marker_resume()
+            .map_err(BackendError::from)?;
         self.parked_campaign_markers.remove(node);
         Ok(())
     }
@@ -310,6 +317,30 @@ impl QemuNodeSet {
     #[must_use]
     pub fn contains(&self, node: &NodeId) -> bool {
         self.nodes.contains_key(node)
+    }
+
+    /// Returns whether `node` is already parked at a native VMStop boundary
+    /// (pending guest-selectable request or parked campaign marker).
+    #[must_use]
+    pub fn node_is_parked_at_native_stop(&self, node: &NodeId) -> bool {
+        self.pending_selectable_requests.contains_key(node)
+            || self.parked_campaign_markers.contains_key(node)
+    }
+
+    /// Clamps inbound frame delivery timestamps for a parked campaign-marker VM
+    /// to its frozen physical coordinate so post-release counter rebasing cannot
+    /// produce out-of-order entries in the inbound SPSC ring.
+    pub(super) fn delivery_time_for_parked_campaign_marker(
+        &mut self,
+        node: &NodeId,
+        at: VirtualTime,
+    ) -> Result<VirtualTime, BackendError> {
+        if let Some(parked) = self.parked_campaign_marker(node)? {
+            return Ok(VirtualTime {
+                ticks: at.ticks.min(parked.physical_icount.retired),
+            });
+        }
+        Ok(at)
     }
 
     /// Releases every reaped node after its enclosing lifecycle has shut down.
@@ -424,6 +455,9 @@ impl QemuNodeSet {
         let matched = campaign_marker_parked_at(node, physical_icount, calibration, &events)?;
         self.retained_observable_events.extend(events);
         if let Some(parked) = matched {
+            self.node_mut(node)?
+                .clamp_queued_inbound_delivery_icounts(parked.physical_icount)
+                .map_err(BackendError::from)?;
             self.parked_campaign_markers.insert(node.clone(), parked);
             return Ok(true);
         }

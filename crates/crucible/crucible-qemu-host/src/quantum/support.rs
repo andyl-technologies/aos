@@ -56,12 +56,31 @@ pub(super) fn corrupt_inbound_indices(
     }
 }
 
+/// Returns the first instruction retirement boundary at or after `tick`.
+///
+/// Instruction retirements advance a runnable vCPU's logical clock in steps of
+/// [`crucible_qemu_shmem::TICKS_PER_INSTRUCTION`] from `current_icount`.
+/// Rounding a staged inbound delivery coordinate up to this boundary grants a
+/// runnable vCPU the single instruction needed to cross an unaligned delivery
+/// tick without exceeding the scheduler horizon.
+pub(super) fn first_boundary_at_or_after(current_icount: u64, tick: u64) -> u64 {
+    if tick <= current_icount {
+        return tick;
+    }
+    let step = crucible_qemu_shmem::TICKS_PER_INSTRUCTION;
+    let instructions = (tick - current_icount).div_ceil(step);
+    current_icount.saturating_add(instructions.saturating_mul(step))
+}
+
 pub(super) fn authorize_qemu_delivery_ceiling(
     current_icount: u64,
     max_advance_icount: u64,
     earliest_possible_delivery_icount: Option<u64>,
 ) -> Result<AdvanceCeiling, LookaheadGateError> {
-    if earliest_possible_delivery_icount == Some(max_advance_icount) {
+    if earliest_possible_delivery_icount.is_some_and(|delivery_icount| {
+        max_advance_icount >= delivery_icount
+            && max_advance_icount <= first_boundary_at_or_after(current_icount, delivery_icount)
+    }) {
         authorize_advance_ceiling(current_icount, max_advance_icount, None)
     } else {
         authorize_advance_ceiling(
@@ -105,6 +124,7 @@ pub(super) fn device_io_freeze_from_snapshot(
 pub(super) fn completed_quantum_clamp_is_attested(
     pending: &QemuPendingQuantum,
     snapshot: &NodeSlotSnapshot,
+    device_completion_deadline: u64,
 ) -> bool {
     let acknowledgement_distance = snapshot
         .control_boundary_ack
@@ -113,13 +133,18 @@ pub(super) fn completed_quantum_clamp_is_attested(
         && acknowledgement_distance != 0
         && acknowledgement_distance < (1_u32 << 31);
     let status_is_settled = snapshot.status == STATUS_IDLE || snapshot.status == STATUS_RUNNING;
+    let future_device_completion_pinned = (snapshot.status == STATUS_IDLE
+        && snapshot.idle_wake_icount > snapshot.current_icount)
+        || (device_completion_deadline != 0
+            && device_completion_deadline > snapshot.current_icount);
+    let device_io_is_settled = snapshot.device_io_active == 0 || future_device_completion_pinned;
 
     acknowledgement_is_new
         && snapshot.publish_gen != pending.report_generation
         && snapshot.current_icount >= pending.initial_state.current_icount.retired
         && snapshot.current_icount <= pending.ceiling.retired
         && snapshot.max_advance_icount == snapshot.current_icount
-        && snapshot.device_io_active == 0
+        && device_io_is_settled
         && status_is_settled
 }
 
@@ -204,6 +229,14 @@ pub enum QemuQuantumError {
         current_icount: u64,
         /// The late frame's deterministic delivery key.
         frame: FrameDeliveryKey,
+    },
+    /// An inbound frame was enqueued behind an already-queued frame with a later delivery tick.
+    #[error("QEMU quantum inbound frame {next:?} regressed behind queued tail {previous:?}")]
+    InboundDeliveryOrderRegressed {
+        /// The currently queued tail frame's deterministic delivery key.
+        previous: FrameDeliveryKey,
+        /// The out-of-order frame being enqueued.
+        next: FrameDeliveryKey,
     },
     /// The plugin advanced the consumer index beyond the host-published batch.
     #[error(

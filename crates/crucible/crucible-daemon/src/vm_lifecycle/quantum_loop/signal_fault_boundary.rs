@@ -2,20 +2,58 @@
 
 use super::*;
 
+/// Updates `node`'s signed physical-minus-virtual fault offset at `coordinate`.
+///
+/// A halted (powered-off) node's physical QEMU icount stays frozen while the
+/// scheduler frontier advances across inactive time, so its fault commands
+/// (such as `Boot`) target its retained physical counter rather than its stale
+/// pre-power-off linear mapping.
+pub(in crate::vm_lifecycle) fn sync_node_fault_time_offset(
+    scheduler: &SingleScheduler,
+    backend: &mut QemuNodeSet,
+    node: &NodeId,
+    coordinate: u64,
+) {
+    let offset = if scheduler.vm_node_activity(node) == Ok(SchedulerNodeActivity::Halted) {
+        // A powered-off node's scheduler counter may have been idle-projected
+        // ahead of QEMU's actual paused icount. Target the live backend's
+        // observed physical boundary so reactivation (`Boot`) matches
+        // `QemuNode::fault_command_tick`.
+        crucible_engine::SimulationBackend::node_now(backend, node)
+            .ok()
+            .map(|now| now.ticks)
+            .or_else(|| {
+                scheduler
+                    .scheduler_counter_for_node(node)
+                    .ok()
+                    .map(|counter| counter.ticks)
+            })
+            .map(|physical| i128::from(physical) - i128::from(coordinate))
+    } else if let Ok(physical_at_coordinate) =
+        QuantumLoop::backend_effect_time(scheduler, node, VirtualTime { ticks: coordinate })
+    {
+        Some(i128::from(physical_at_coordinate.ticks) - i128::from(coordinate))
+    } else {
+        QuantumLoop::backend_effect_time(scheduler, node, VirtualTime { ticks: 0 })
+            .ok()
+            .map(|physical_origin| i128::from(physical_origin.ticks))
+    };
+    if let Some(offset) = offset {
+        backend.set_node_fault_time_offset(node.clone(), offset);
+    }
+}
+
 impl ProductionVmLifecycleLoop {
     /// Evaluates the signal program exactly once in the ordered sequence of
     /// scheduler visits to the current virtual-time coordinate.
     pub(in crate::vm_lifecycle) fn evaluate_signal_fault_boundary(
         &mut self,
     ) -> Result<SchedulerEventLogAppend, SchedulerError> {
-        let coordinate = self
-            .authority
-            .inner
-            .loop_impl()
-            .condition_event_log_prefix()
-            .point()
-            .at()
-            .ticks;
+        let scheduler = self.authority.inner.loop_impl();
+        // Evaluate signal-fault boundaries at the conservative global frontier
+        // so every active node has reached `coordinate` before node-targeted
+        // boundary actions prepare against `fault_command_tick`.
+        let coordinate = scheduler.frontier().ticks;
         let fault_coordinate = FaultCoordinate {
             virtual_ticks: coordinate,
             retired_instructions: None,
@@ -73,6 +111,9 @@ impl ProductionVmLifecycleLoop {
         let evaluation = {
             let (scheduler, backend, interceptor, pending_outputs) =
                 self.authority.inner.network_transaction_parts_mut();
+            for node in self.inputs.source.world().vm_nodes() {
+                sync_node_fault_time_offset(scheduler, backend, &node.id, coordinate);
+            }
             interceptor.evaluate_boundary_with_event_reservation(
                 fault_coordinate,
                 scheduler,
@@ -81,7 +122,7 @@ impl ProductionVmLifecycleLoop {
                 (reserved_event_records, reserved_event_log_bytes),
             )
         };
-        let append = match evaluation {
+        let mut append = match evaluation {
             Ok(append) => append,
             Err(error) if lifecycle_intents.is_empty() => return Err(error),
             Err(error) => {
@@ -131,11 +172,9 @@ impl ProductionVmLifecycleLoop {
                 self.quarantine_precommit_lifecycle_intent(&lifecycle_intents, error)
             });
         }
-        if let Err(error) = self.apply_signal_fault_lifecycle_work(
-            lifecycle_work.decisions(),
-            lifecycle_work.boot_requests(),
-            lifecycle_precommit.as_mut(),
-        ) {
+        if let Err(error) =
+            self.apply_signal_fault_lifecycle_work(&lifecycle_work, lifecycle_precommit.as_mut())
+        {
             self.arena
                 .fault_runtime
                 .lock()
@@ -221,6 +260,17 @@ impl ProductionVmLifecycleLoop {
                 ));
             }
         }
+        let lifecycle_events = {
+            let scheduler = self.authority.inner.loop_impl();
+            let at = scheduler
+                .frontier()
+                .max(scheduler.condition_event_log_prefix().point().at());
+            super::super::runtime::lifecycle_transition_node_state_events(
+                lifecycle_release.decisions(),
+                lifecycle_release.boot_requests(),
+                at,
+            )
+        };
         if let Err(release) = release_runtime.complete_node_lifecycle_release(lifecycle_release) {
             release_runtime.poison();
             drop(release_runtime);
@@ -235,15 +285,28 @@ impl ProductionVmLifecycleLoop {
             ));
         }
         drop(release_runtime);
+        if !lifecycle_events.is_empty() {
+            let lifecycle_append = self
+                .authority
+                .inner
+                .loop_impl_mut()
+                .append_observable_events(lifecycle_events)?;
+            append.entries.extend(lifecycle_append.entries);
+            append.segment_bytes = lifecycle_append.segment_bytes;
+            append.segment_text = lifecycle_append.segment_text;
+            append.segment_hash = lifecycle_append.segment_hash;
+            append.offset = lifecycle_append.offset;
+        }
         Ok(append)
     }
 
     fn apply_signal_fault_lifecycle_work(
         &mut self,
-        decisions: &[QemuNodeLifecycleDecision],
-        boot_requests: &[NodeId],
+        lifecycle_work: &crucible_qemu_host::QemuNodeLifecycleWork,
         mut lifecycle_precommit: Option<&mut PreparedLifecyclePrecommit>,
     ) -> Result<(), SchedulerError> {
+        let decisions = lifecycle_work.decisions();
+        let boot_requests = lifecycle_work.boot_requests();
         let has_lifecycle = !decisions.is_empty();
         let needs_terminal_v9_capture = decisions.iter().any(|decision| {
             matches!(
@@ -264,9 +327,11 @@ impl ProductionVmLifecycleLoop {
                 error,
             ));
         }
-        let mut prepared = match self
-            .prepare_terminal_replacements(decisions, lifecycle_precommit.as_deref_mut())
-        {
+        let mut prepared = match self.prepare_terminal_replacements(
+            decisions,
+            lifecycle_work,
+            lifecycle_precommit.as_deref_mut(),
+        ) {
             Ok(prepared) => prepared,
             Err(capture_error) => {
                 return Err(self.quarantine_terminal_lifecycle_transaction(

@@ -13,6 +13,7 @@ pub struct HostAssertionEvaluator {
     mem_places: BTreeMap<(NodeId, MemPlace), ResolvedMemPlace>,
     terminal_quiescence: Option<SchedulerQuiescence>,
     last_position: Option<HostAssertionPrefixPosition>,
+    observed_observable_cursor: Option<HostAssertionObservableCursor>,
 }
 
 // Deadline crossing needs only the prior point; checkpoint binding needs its
@@ -29,6 +30,58 @@ impl HostAssertionPrefixPosition {
         Self {
             point: prefix.point(),
             offset: prefix.event_log_offset(),
+        }
+    }
+}
+
+// Non-serialized cursor recording how many leading observable events in the
+// current growing prefix have already been folded into `guest_marker_states`.
+// Reconstructed directly from `current_prefix` on checkpoint restore.
+#[derive(Clone, Copy, Debug)]
+struct HostAssertionObservableCursor {
+    base_sequence: u64,
+    scheduler_len: usize,
+    observable_len: usize,
+    first_entry_hash: Option<ContentHash>,
+    last_entry_hash: Option<ContentHash>,
+}
+
+impl HostAssertionObservableCursor {
+    fn from_prefix(prefix: &ConditionEventLogPrefix) -> Self {
+        let scheduler_len = prefix.scheduler_entries_len();
+        let first_entry_hash = prefix.scheduler_entry_hash_at(0);
+        let last_entry_hash = scheduler_len
+            .checked_sub(1)
+            .and_then(|last| prefix.scheduler_entry_hash_at(last));
+        Self {
+            base_sequence: prefix.base_sequence,
+            scheduler_len,
+            observable_len: prefix.observable_events_len(),
+            first_entry_hash,
+            last_entry_hash,
+        }
+    }
+
+    fn start_index_for(self, prefix: &ConditionEventLogPrefix) -> usize {
+        if self.base_sequence != prefix.base_sequence
+            || self.scheduler_len > prefix.scheduler_entries_len()
+            || self.observable_len > prefix.observable_events_len()
+        {
+            return 0;
+        }
+        if self.observable_len == 0 {
+            return 0;
+        }
+        let first_matches = prefix.scheduler_entry_hash_at(0) == self.first_entry_hash;
+        let last_matches = self
+            .scheduler_len
+            .checked_sub(1)
+            .and_then(|last| prefix.scheduler_entry_hash_at(last))
+            == self.last_entry_hash;
+        if first_matches && last_matches {
+            self.observable_len
+        } else {
+            0
         }
     }
 }
@@ -189,6 +242,10 @@ impl HostAssertionEvaluatorCheckpoint {
             .wire
             .last_prefix
             .map(|_| HostAssertionPrefixPosition::from_prefix(current_prefix));
+        staged.observed_observable_cursor = self
+            .wire
+            .last_prefix
+            .map(|_| HostAssertionObservableCursor::from_prefix(current_prefix));
         *evaluator = staged;
         Ok(())
     }
@@ -258,6 +315,7 @@ impl HostAssertionEvaluator {
             mem_places: BTreeMap::new(),
             terminal_quiescence: None,
             last_position: None,
+            observed_observable_cursor: None,
         }
     }
 
@@ -268,6 +326,7 @@ impl HostAssertionEvaluator {
         policies: impl IntoIterator<Item = (NodeId, WhiteBoxPolicy)>,
     ) -> Self {
         self.white_box_policies = policies.into_iter().collect();
+        self.observed_observable_cursor = None;
         self
     }
 
@@ -291,6 +350,7 @@ impl HostAssertionEvaluator {
         for marker in catalog {
             let _ = guest_marker_assertion_state_for(&mut self.guest_marker_states, &marker);
         }
+        self.observed_observable_cursor = None;
         self
     }
 
@@ -346,12 +406,17 @@ impl HostAssertionEvaluator {
                 outcomes.push(outcome);
             }
         }
+        let start_index = self
+            .observed_observable_cursor
+            .map_or(0, |cursor| cursor.start_index_for(prefix));
         outcomes.extend(observe_guest_marker_assertions(
             &mut self.guest_marker_states,
             prefix,
+            start_index,
             &self.white_box_policies,
         ));
         self.last_position = Some(HostAssertionPrefixPosition::from_prefix(prefix));
+        self.observed_observable_cursor = Some(HostAssertionObservableCursor::from_prefix(prefix));
         sort_host_assertion_outcomes(&mut outcomes);
         outcomes
     }
@@ -440,22 +505,59 @@ impl HostAssertionEvaluator {
     where
         O: HostAssertionOracle + ?Sized,
     {
+        self.finalize_prefix_with_mode(prefix, oracle, true)
+    }
+
+    /// Summarizes assertion outcomes at a non-terminal event-log prefix.
+    ///
+    /// Event-backed safety violations and already-satisfied liveness assertions
+    /// are retained, while unsatisfied end-of-run assertions (`Sometimes`,
+    /// `Reachable`, `AfterQuiescence`, and non-expired `Eventually`) remain
+    /// non-terminal and are omitted from the report until a terminal boundary.
+    pub fn finalize_non_terminal_prefix<O>(
+        &mut self,
+        prefix: &ConditionEventLogPrefix,
+        oracle: &mut O,
+    ) -> HostAssertionReport
+    where
+        O: HostAssertionOracle + ?Sized,
+    {
+        self.finalize_prefix_with_mode(prefix, oracle, false)
+    }
+
+    fn finalize_prefix_with_mode<O>(
+        &mut self,
+        prefix: &ConditionEventLogPrefix,
+        oracle: &mut O,
+        is_terminal: bool,
+    ) -> HostAssertionReport
+    where
+        O: HostAssertionOracle + ?Sized,
+    {
         self.observe_prefix(prefix, oracle);
         let once_latches = &mut self.once_latches;
         for state in &mut self.states {
-            finalize_host_assertion_state(
-                state,
-                prefix,
-                oracle,
-                once_latches,
-                &self.white_box_policies,
-                &self.code_points,
-                &self.mem_places,
-                self.terminal_quiescence.as_ref(),
-            );
+            if is_terminal {
+                finalize_host_assertion_state(
+                    state,
+                    prefix,
+                    oracle,
+                    once_latches,
+                    &self.white_box_policies,
+                    &self.code_points,
+                    &self.mem_places,
+                    self.terminal_quiescence.as_ref(),
+                );
+            } else {
+                finalize_non_terminal_host_assertion_state(state, prefix, &self.white_box_policies);
+            }
         }
         for state in &mut self.guest_marker_states {
-            finalize_guest_marker_assertion_state(state, prefix.point().at());
+            if is_terminal {
+                finalize_guest_marker_assertion_state(state, prefix.point().at());
+            } else {
+                finalize_non_terminal_guest_marker_assertion_state(state, prefix.point().at());
+            }
         }
         let outcomes = self
             .states

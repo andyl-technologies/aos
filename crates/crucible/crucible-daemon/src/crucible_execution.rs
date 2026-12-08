@@ -872,7 +872,7 @@ pub enum CrucibleExecutionModelError<E> {
     #[error(transparent)]
     Repository(#[from] crucible_campaign::CampaignRepositoryError),
     /// The concrete Crucible runner failed after authentication.
-    #[error("Crucible execution runner failed")]
+    #[error("Crucible execution runner failed: {0}")]
     Runner(#[source] E),
     /// A public exact-source continuation ran through a lower tier.
     #[error("selected public exact source did not materialize by exact restore")]

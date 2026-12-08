@@ -49,11 +49,13 @@ impl TemporalGraph {
         if self.genesis_snapshot(&configuration.def).is_some() {
             self.record_checkpoint_closure(configuration)?;
         }
+        let virtual_time = checkpoint.virtual_time;
         let coverage_fingerprint = checkpoint.coverage_fingerprint;
         let assertion_proximity_fingerprint = checkpoint.assertion_proximity_fingerprint;
         self.record_configuration(configuration.clone());
         self.cached_snapshots.insert(configuration.id(), checkpoint);
         if let Some(checkpoint) = self.checkpoint_nodes.get_mut(&configuration.id()) {
+            checkpoint.virtual_time = virtual_time;
             checkpoint.coverage_fingerprint = coverage_fingerprint;
             checkpoint.assertion_proximity_fingerprint = assertion_proximity_fingerprint;
         }

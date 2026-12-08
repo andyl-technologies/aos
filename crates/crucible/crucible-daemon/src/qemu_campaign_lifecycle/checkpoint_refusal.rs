@@ -197,6 +197,10 @@ macro_rules! forward_qemu_lifecycle_status_methods {
             )
         }
 
+        fn has_held_host_stop(&self) -> bool {
+            crate::QemuFreshAttemptLifecycleOwner::has_held_host_stop(&self.$field)
+        }
+
         fn pending_selectable_request_time(
             &self,
             pending: &crucible_qemu_host::QemuNodeSelectablePendingRequest,
@@ -232,6 +236,16 @@ macro_rules! forward_qemu_lifecycle_status_methods {
 
         fn pending_network_output_count(&self) -> usize {
             crate::QemuFreshAttemptLifecycleOwner::pending_network_output_count(&self.$field)
+        }
+
+        fn unadmitted_pending_network_output_count(&self) -> usize {
+            crate::QemuFreshAttemptLifecycleOwner::unadmitted_pending_network_output_count(
+                &self.$field,
+            )
+        }
+
+        fn reached_time_limit(&self) -> Result<bool, crucible_engine::SchedulerError> {
+            crate::QemuFreshAttemptLifecycleOwner::reached_time_limit(&self.$field)
         }
 
         fn sample_fingerprint(

@@ -7,6 +7,15 @@ pub(super) fn execute_local_qemu_campaign(
     run_plan: &RunInvocationPlan,
     lifecycle: crucible_daemon::ProductionVmLifecycleConfig,
 ) -> Result<GuardedDefaultCampaignRun, CliError> {
+    execute_local_qemu_campaign_with_cancellation(backend, run_plan, lifecycle, None)
+}
+
+pub(super) fn execute_local_qemu_campaign_with_cancellation(
+    backend: &ResolvedLocalBackend,
+    run_plan: &RunInvocationPlan,
+    lifecycle: crucible_daemon::ProductionVmLifecycleConfig,
+    cancellation: Option<crucible_daemon::ExecutionCancellation>,
+) -> Result<GuardedDefaultCampaignRun, CliError> {
     if !batch_campaign_run_eligible(run_plan) {
         return Err(backend_error(
             "the requested run shape does not have an exact batch campaign QEMU adapter",
@@ -41,6 +50,10 @@ pub(super) fn execute_local_qemu_campaign(
         resources,
     )
     .with_discovery_stop(guarded_discovery_stop(run_plan)?);
+    let request = match cancellation {
+        Some(cancellation) => request.with_execution_cancellation(cancellation),
+        None => request,
+    };
     let request = apply_guarded_campaign_determinism_policy(request, verify_determinism_findings);
     let request = if run_plan.watch_streams_live_status {
         request.with_watch_frames()

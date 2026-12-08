@@ -351,6 +351,7 @@ where
         self.hot_fork_template(
             HotForkTemplateAction::Prepare,
             Some(block_snapshot_bindings),
+            None,
         )
     }
 
@@ -361,14 +362,17 @@ where
     /// Returns [`QmpError`] when the exchange fails, coordinator ownership was
     /// lost, or the response violates the closed transaction schema.
     pub fn query_hot_fork_template(&mut self) -> Result<QmpHotForkTemplateState, QmpError> {
-        self.hot_fork_template(HotForkTemplateAction::Query, None)
+        self.hot_fork_template(HotForkTemplateAction::Query, None, None)
     }
 
     /// Re-adopts one reconstructed immediate child as a fresh template source.
     ///
-    /// This transaction consumes the inherited child resource plan. It does
-    /// not prepare a descendant: callers must subsequently run the complete
-    /// template-barrier preparation before staging any child resources.
+    /// This transaction consumes the inherited child resource plan. When
+    /// `working_directory_fdname` is provided, QEMU consumes that imported
+    /// directory descriptor and switches the adopted process's working
+    /// directory to it before completing adoption. It does not prepare a
+    /// descendant: callers must subsequently run the complete template-barrier
+    /// preparation before staging any child resources.
     ///
     /// # Errors
     ///
@@ -377,8 +381,13 @@ where
     /// parent contract.
     pub fn adopt_hot_fork_child_as_template_source(
         &mut self,
+        working_directory_fdname: Option<&QmpDescriptorName>,
     ) -> Result<QmpHotForkTemplateState, QmpError> {
-        self.hot_fork_template(HotForkTemplateAction::AdoptChild, None)
+        self.hot_fork_template(
+            HotForkTemplateAction::AdoptChild,
+            None,
+            working_directory_fdname,
+        )
     }
 
     /// Aborts QEMU's retained hot-fork template transaction.
@@ -393,7 +402,7 @@ where
     /// the response violates the closed transaction schema and abort
     /// postcondition.
     pub fn abort_hot_fork_template(&mut self) -> Result<QmpHotForkTemplateState, QmpError> {
-        self.hot_fork_template(HotForkTemplateAction::Abort, None)
+        self.hot_fork_template(HotForkTemplateAction::Abort, None, None)
     }
 
     /// Forks one exact retained hot-fork template on QEMU's main-loop thread.

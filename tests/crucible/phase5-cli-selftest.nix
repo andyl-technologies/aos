@@ -172,7 +172,7 @@
 
       validate_selftest_gate_rows() {
         rows="$1"
-        row_pattern='^gate=(gate:single-vm-fingerprint|gate:any-guest|gate:qemu-inert) status=PASS runner=qemu corpus=0 runs-per-entry=5 qemu=blake3:[0-9a-f]{64} live-icount=[1-9][0-9]* live-fingerprint=blake3:[0-9a-f]{64}$'
+        row_pattern='^gate=(gate:single-vm-fingerprint|gate:any-guest|gate:qemu-inert) status=PASS runner=qemu corpus=0 runs-per-entry=5 qemu=crucible-hash:[0-9a-f]{64} live-icount=[1-9][0-9]* live-fingerprint=blake3:[0-9a-f]{64}$'
         test "$(${pkgs.coreutils}/bin/wc -l < "$rows")" -eq 3 || return 1
         test "$(${pkgs.grep}/bin/grep -Ec "$row_pattern" "$rows" || true)" -eq 3 \
           || return 1
@@ -186,7 +186,11 @@
         done
       }
 
-      validate_selftest_gate_rows /tmp/selftest-gate-rows
+      if ! validate_selftest_gate_rows /tmp/selftest-gate-rows; then
+        echo 'unexpected selftest gate rows:' >&2
+        cat /tmp/selftest-gate-rows >&2
+        exit 1
+      fi
 
       cp /tmp/selftest-gate-rows /tmp/duplicate-rows
       ${pkgs.coreutils}/bin/head -n 1 /tmp/selftest-gate-rows >> /tmp/duplicate-rows
@@ -204,7 +208,7 @@
       fi
 
       cp /tmp/selftest-gate-rows /tmp/non-pass-rows
-      echo 'gate=gate:extra status=FAIL runner=qemu corpus=0 runs-per-entry=5 qemu=blake3:0000000000000000000000000000000000000000000000000000000000000000 live-icount=1 live-fingerprint=blake3:0000000000000000000000000000000000000000000000000000000000000000' \
+      echo 'gate=gate:extra status=FAIL runner=qemu corpus=0 runs-per-entry=5 qemu=crucible-hash:0000000000000000000000000000000000000000000000000000000000000000 live-icount=1 live-fingerprint=blake3:0000000000000000000000000000000000000000000000000000000000000000' \
         >> /tmp/non-pass-rows
       if validate_selftest_gate_rows /tmp/non-pass-rows; then
         echo 'selftest evidence accepted an extra non-PASS gate row'

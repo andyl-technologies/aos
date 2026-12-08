@@ -38,6 +38,7 @@ pub struct GuardedDefaultCampaignRunRequest {
     pub(super) initial_replay_closure: Option<GuardedCampaignReplayClosure>,
     pub(super) discovery_stop: StopCondition,
     pub(super) verify_determinism_findings: bool,
+    pub(super) skip_finding_minimization: bool,
     pub(super) collect_watch_frames: bool,
     pub(super) capture_reached_stop: Option<Arc<ExactCheckpointStore>>,
     pub(super) resume_source: Option<GuardedDefaultCampaignResumeSource>,
@@ -70,6 +71,7 @@ impl GuardedDefaultCampaignRunRequest {
             initial_replay_closure: None,
             discovery_stop: StopCondition::NextChoice,
             verify_determinism_findings: false,
+            skip_finding_minimization: false,
             collect_watch_frames: false,
             capture_reached_stop: None,
             resume_source: None,
@@ -80,10 +82,7 @@ impl GuardedDefaultCampaignRunRequest {
 
     /// Uses one caller-owned cancellation signal for every campaign attempt.
     #[must_use]
-    pub(in super::super) fn with_execution_cancellation(
-        mut self,
-        cancellation: ExecutionCancellation,
-    ) -> Self {
+    pub fn with_execution_cancellation(mut self, cancellation: ExecutionCancellation) -> Self {
         self.cancellation = cancellation;
         self
     }
@@ -119,6 +118,13 @@ impl GuardedDefaultCampaignRunRequest {
     #[must_use]
     pub const fn with_determinism_finding_verification(mut self) -> Self {
         self.verify_determinism_findings = true;
+        self
+    }
+
+    /// Skips automatic finding minimization during standalone finding replay verification.
+    #[must_use]
+    pub const fn without_automatic_finding_minimization(mut self) -> Self {
+        self.skip_finding_minimization = true;
         self
     }
 

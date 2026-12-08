@@ -328,17 +328,62 @@ impl QemuNodeSet {
             )
     }
 
-    /// Reads one live node's logical fault-command tick, including idle advances.
+    /// Records the signed physical-minus-virtual tick offset for `node` so
+    /// scheduler virtual-time fault coordinates translate to QEMU physical
+    /// icount ticks across ready-point offsets and powered-off intervals.
+    pub fn set_node_fault_time_offset(&mut self, node: NodeId, offset_ticks: i128) {
+        if offset_ticks == 0 {
+            self.fault_time_offsets.remove(&node);
+        } else {
+            self.fault_time_offsets.insert(node, offset_ticks);
+        }
+    }
+
+    /// Translates a scheduler virtual-time fault coordinate into `node`'s
+    /// QEMU physical icount coordinate using its registered signed offset.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackendError`] when the translated tick is outside `u64`.
+    pub(crate) fn fault_command_target_tick(
+        &self,
+        node: &NodeId,
+        scheduler_virtual_ticks: u64,
+    ) -> Result<u64, BackendError> {
+        let offset = self.fault_time_offsets.get(node).copied().unwrap_or(0);
+        i128::from(scheduler_virtual_ticks)
+            .checked_add(offset)
+            .and_then(|value| u64::try_from(value).ok())
+            .ok_or_else(|| BackendError::Rejected {
+                message: format!(
+                    "QEMU node `{}` fault coordinate {} + offset {} is out of u64 range",
+                    node.name, scheduler_virtual_ticks, offset
+                ),
+            })
+    }
+
+    /// Reads one live node's logical fault-command tick and authenticated idle
+    /// wake deadline, when the node is parked idle at that exact coordinate.
     ///
     /// # Errors
     ///
     /// Returns [`BackendError`] when the node is absent, permanently closed,
     /// or its shared-memory hot path cannot be read.
-    pub(crate) fn fault_command_tick(&mut self, node: &NodeId) -> Result<u64, BackendError> {
-        self.node_mut(node)?
+    pub(crate) fn fault_command_tick_and_idle_deadline(
+        &mut self,
+        node: &NodeId,
+    ) -> Result<(u64, Option<u64>), BackendError> {
+        let backend = self.node_mut(node)?;
+        let current = backend
             .current_icount()
             .map(|current| current.retired)
-            .map_err(BackendError::from)
+            .map_err(BackendError::from)?;
+        let idle_deadline = backend
+            .last_step_final_state()
+            .filter(|state| state.current_icount.retired == current)
+            .and_then(|state| state.next_deadline)
+            .map(|deadline| deadline.retired);
+        Ok((current, idle_deadline))
     }
 
     /// Reserves one strictly increasing fault-command sequence for `node`.

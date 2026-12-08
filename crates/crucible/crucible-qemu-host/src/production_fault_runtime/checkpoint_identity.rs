@@ -415,7 +415,7 @@ pub(super) fn production_checkpoint_identity(
     }
     for (identity, action) in qemu_issued_actions {
         material.append(&identity.bytes)?;
-        material.append(&action.id().bytes)?;
+        material.append(&action.committed_state_id().bytes)?;
         let commit = qemu_action_commits
             .get(identity)
             .ok_or(FaultExecutionError::CheckpointPresence)?;
@@ -449,7 +449,7 @@ pub(super) fn validate_qemu_action_ledger(
         return Err(FaultExecutionError::CheckpointPresence.into());
     }
     if actions.iter().any(|(identity, action)| {
-        *identity != action.id()
+        *identity != action.committed_state_id()
             || !matches!(
                 action.kind,
                 BindingActionKind::UpsertPersistent | BindingActionKind::Apply

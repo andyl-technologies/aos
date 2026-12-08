@@ -348,6 +348,18 @@ fn delivery_order_keeps_interleaved_inputs_at_their_physical_counts()
         &delivery_order,
     )?;
     assert_eq!(state.retired, first_delivery_ps);
+    let rng_draw = Decision::RngDraw(RngDecision::ordinal(
+        RngStreamId::from_name("link-jitter"),
+        0,
+        7,
+    ));
+    let state = replay_one_nonselection_decision_boundary(
+        &mut replay,
+        state,
+        Icount { retired: target_ps },
+        &rng_draw,
+    )?;
+    assert_eq!(state.retired, first_delivery_ps);
     let state = replay_one_nonselection_decision_boundary(
         &mut replay,
         state,
@@ -564,103 +576,63 @@ fn guarded_replay_reaches_two_recorded_guest_choices_and_rejects_drift()
             .is_err()
     );
     let mut progress = ReplayPhysicalProgress::new(Icount { retired: 5 });
-    assert_eq!(
-        progress.next_ceiling(Icount {
-            retired: 3_000_000_000
-        })?,
-        Icount {
-            retired: 10_000_005
-        }
-    );
-    let first = Icount {
-        retired: 10_000_005,
+    let runnable_step = MAX_GUARDED_REPLAY_ADVANCE_ICOUNT;
+    let parked_step = MAX_GUARDED_REPLAY_PARKED_ADVANCE_ICOUNT;
+    let target = Icount {
+        retired: parked_step * 3,
     };
+    let deadline = Icount {
+        retired: parked_step * 2 + parked_step / 2,
+    };
+    let first = Icount {
+        retired: 5 + runnable_step,
+    };
+    assert_eq!(progress.next_ceiling(target)?, first);
     progress.observe(
         Icount { retired: 5 },
         first,
         AdvanceOutcome::Paused {
             at: Icount { retired: 5 },
         },
-        Some(Icount {
-            retired: 2_500_000_000,
-        }),
+        Some(deadline),
     )?;
-    assert_eq!(
-        progress.next_ceiling(Icount {
-            retired: 3_000_000_000
-        })?,
-        Icount {
-            retired: 1_010_000_005
-        }
-    );
-    progress.observe(
-        Icount { retired: 5 },
-        Icount {
-            retired: 1_010_000_005,
-        },
-        AdvanceOutcome::Paused {
-            at: Icount { retired: 5 },
-        },
-        Some(Icount {
-            retired: 2_500_000_000,
-        }),
-    )?;
-    assert_eq!(
-        progress.next_ceiling(Icount {
-            retired: 3_000_000_000
-        })?,
-        Icount {
-            retired: 2_010_000_005
-        }
-    );
-    progress.observe(
-        Icount { retired: 5 },
-        Icount {
-            retired: 2_010_000_005,
-        },
-        AdvanceOutcome::Paused {
-            at: Icount { retired: 5 },
-        },
-        Some(Icount {
-            retired: 2_500_000_000,
-        }),
-    )?;
-    let deadline = Icount {
-        retired: 2_500_000_000,
+    let second = Icount {
+        retired: first.retired + parked_step,
     };
-    assert_eq!(
-        progress.next_ceiling(Icount {
-            retired: 3_000_000_000
-        })?,
-        deadline
-    );
+    assert_eq!(progress.next_ceiling(target)?, second);
+    progress.observe(
+        Icount { retired: 5 },
+        second,
+        AdvanceOutcome::Paused {
+            at: Icount { retired: 5 },
+        },
+        Some(deadline),
+    )?;
+    let third = Icount {
+        retired: second.retired + parked_step,
+    };
+    assert_eq!(progress.next_ceiling(target)?, third);
+    progress.observe(
+        Icount { retired: 5 },
+        third,
+        AdvanceOutcome::Paused {
+            at: Icount { retired: 5 },
+        },
+        Some(deadline),
+    )?;
+    assert_eq!(progress.next_ceiling(target)?, deadline);
     progress.observe(deadline, deadline, AdvanceOutcome::ReachedHorizon, None)?;
     assert_eq!(
-        progress.next_ceiling(Icount {
-            retired: 3_000_000_000
-        })?,
+        progress.next_ceiling(target)?,
         Icount {
-            retired: 2_510_000_000
+            retired: deadline.retired + runnable_step
         }
     );
-    assert!(
-        progress
-            .next_ceiling(Icount {
-                retired: 2_500_000_000
-            })
-            .is_err()
-    );
+    assert!(progress.next_ceiling(deadline).is_err());
     let mut stalled = ReplayPhysicalProgress::new(Icount { retired: 5 });
     for _ in 0..MAX_REPLAY_STALLED_REISSUES {
-        let ceiling = stalled.next_ceiling(Icount {
-            retired: 750_000_000,
-        })?;
-        assert_eq!(
-            ceiling,
-            Icount {
-                retired: 10_000_005
-            }
-        );
+        let ceiling = stalled.next_ceiling(target)?;
+        assert_eq!(ceiling, first);
         stalled.observe(
             Icount { retired: 5 },
             ceiling,
@@ -670,9 +642,7 @@ fn guarded_replay_reaches_two_recorded_guest_choices_and_rejects_drift()
             Some(ceiling),
         )?;
     }
-    let ceiling = stalled.next_ceiling(Icount {
-        retired: 750_000_000,
-    })?;
+    let ceiling = stalled.next_ceiling(target)?;
     assert!(
         stalled
             .observe(
@@ -694,10 +664,10 @@ fn replay_parked_timer_then_choice(
     let mut progress =
         ReplayPhysicalProgress::with_parked_advance(Icount { retired: 0 }, parked_advance);
     let timer = Icount {
-        retired: 20_000_000,
+        retired: MAX_GUARDED_REPLAY_ADVANCE_ICOUNT * 2,
     };
     let choice_trap = Icount {
-        retired: 70_000_000,
+        retired: MAX_GUARDED_REPLAY_ADVANCE_ICOUNT * 7,
     };
     let choice_pause = Icount {
         retired: choice_trap.retired + SELECTABLE_NATIVE_HANDOFF_TICKS_PS,
@@ -708,7 +678,7 @@ fn replay_parked_timer_then_choice(
 
     loop {
         let ceiling = progress.next_ceiling(Icount {
-            retired: 80_000_000,
+            retired: MAX_GUARDED_REPLAY_ADVANCE_ICOUNT * 8,
         })?;
         ceilings.push(ceiling);
         let (at, outcome, idle_deadline) =
@@ -761,10 +731,10 @@ fn parked_replay_clips_timer_and_choice_and_matches_ten_microsecond_oracle()
     assert_eq!(optimized_hash, reference_hash);
     assert!(optimized_ceilings.len() < reference_ceilings.len());
     assert!(optimized_ceilings.contains(&Icount {
-        retired: 20_000_000
+        retired: MAX_GUARDED_REPLAY_ADVANCE_ICOUNT * 2
     }));
     assert!(optimized_ceilings.contains(&Icount {
-        retired: 70_000_000
+        retired: MAX_GUARDED_REPLAY_ADVANCE_ICOUNT * 7
     }));
     Ok(())
 }
@@ -772,9 +742,8 @@ fn parked_replay_clips_timer_and_choice_and_matches_ten_microsecond_oracle()
 #[test]
 fn inbound_wake_inside_parked_ceiling_resumes_runnable_cap()
 -> Result<(), Box<dyn std::error::Error>> {
-    let target = Icount {
-        retired: 120_000_000,
-    };
+    let step = MAX_GUARDED_REPLAY_ADVANCE_ICOUNT;
+    let target = Icount { retired: step * 12 };
     let mut progress = ReplayPhysicalProgress::new(Icount { retired: 0 });
     let initial = progress.next_ceiling(target)?;
     progress.observe(
@@ -783,32 +752,21 @@ fn inbound_wake_inside_parked_ceiling_resumes_runnable_cap()
         AdvanceOutcome::Paused {
             at: Icount { retired: 0 },
         },
-        Some(Icount {
-            retired: 100_000_000,
-        }),
+        Some(Icount { retired: step * 10 }),
     )?;
 
     let parked_ceiling = progress.next_ceiling(target)?;
-    assert_eq!(parked_ceiling.retired, 100_000_000);
+    assert_eq!(parked_ceiling.retired, step * 10);
     progress.observe(
-        Icount {
-            retired: 40_000_000,
-        },
+        Icount { retired: step * 4 },
         parked_ceiling,
         AdvanceOutcome::Paused {
-            at: Icount {
-                retired: 40_000_000,
-            },
+            at: Icount { retired: step * 4 },
         },
         None,
     )?;
 
-    assert_eq!(
-        progress.next_ceiling(target)?,
-        Icount {
-            retired: 50_000_000
-        }
-    );
+    assert_eq!(progress.next_ceiling(target)?, Icount { retired: step * 5 });
     Ok(())
 }
 
@@ -816,10 +774,12 @@ fn inbound_wake_inside_parked_ceiling_resumes_runnable_cap()
 fn runnable_replay_keeps_ring_drain_cap_and_rejects_unrecorded_choice()
 -> Result<(), Box<dyn std::error::Error>> {
     let (_, node, _) = replay_choice_fixture()?;
+    let step = MAX_GUARDED_REPLAY_ADVANCE_ICOUNT;
+    let trap_icount = step + step / 2;
     let request = SelectablePlanPendingRequest::new(
         SelectionRequest::new(3, "campaign.recovery-policy", "unexpected", None, 256)?,
         300_000,
-        15_000_000,
+        trap_icount,
         0,
         0x3000,
     );
@@ -832,9 +792,7 @@ fn runnable_replay_keeps_ring_drain_cap_and_rejects_unrecorded_choice()
         inputs: Vec::new(),
     };
     let mut progress = ReplayPhysicalProgress::new(Icount { retired: 0 });
-    let first = progress.next_ceiling(Icount {
-        retired: 100_000_000,
-    })?;
+    let first = progress.next_ceiling(Icount { retired: step * 10 })?;
     let first_advance = replay.advance_to_ceiling(Icount { retired: 0 }, first)?;
     progress.observe(
         first_advance.state,
@@ -843,13 +801,14 @@ fn runnable_replay_keeps_ring_drain_cap_and_rejects_unrecorded_choice()
         first_advance.idle_deadline,
     )?;
 
-    let second = progress.next_ceiling(Icount {
-        retired: 100_000_000,
-    })?;
+    let second = progress.next_ceiling(Icount { retired: step * 10 })?;
     let second_advance = replay.advance_to_ceiling(first_advance.state, second)?;
-    assert_eq!(first.retired, 10_000_000);
-    assert_eq!(second.retired, 20_000_000);
-    assert_eq!(second_advance.state.retired, 15_000_050);
+    assert_eq!(first.retired, step);
+    assert_eq!(second.retired, step * 2);
+    assert_eq!(
+        second_advance.state.retired,
+        trap_icount + SELECTABLE_NATIVE_HANDOFF_TICKS_PS
+    );
     assert!(reject_unrecorded_local_request(&mut replay).is_err());
     assert!(replay.replies.is_empty());
     Ok(())

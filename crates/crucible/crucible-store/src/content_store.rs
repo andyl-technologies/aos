@@ -1216,6 +1216,45 @@ pub trait ImmutableBlobBackend: Send + Sync {
     }
 }
 
+impl<T: ImmutableBlobBackend + ?Sized> ImmutableBlobBackend for Arc<T> {
+    fn name(&self) -> &str {
+        (**self).name()
+    }
+
+    fn capabilities(&self) -> BackendCapabilities {
+        (**self).capabilities()
+    }
+
+    fn contains(&self, id: ContentId) -> Result<bool, StoreError> {
+        (**self).contains(id)
+    }
+
+    fn read(&self, id: ContentId, range: Option<ByteRange>) -> Result<BlobHandle, StoreError> {
+        (**self).read(id, range)
+    }
+
+    fn put_if_absent(&self, id: ContentId, source: &BlobHandle) -> Result<PutReceipt, StoreError> {
+        (**self).put_if_absent(id, source)
+    }
+
+    fn put_many_if_absent(
+        &self,
+        objects: &[(ContentId, BlobHandle)],
+    ) -> Result<Vec<PutReceipt>, StoreError> {
+        (**self).put_many_if_absent(objects)
+    }
+
+    fn repair_put_if_absent(
+        &self,
+        authority: &PhysicalRepairAuthority,
+        id: ContentId,
+        source: &BlobHandle,
+        expected_generation: InventoryGeneration,
+    ) -> Result<PutReceipt, StoreError> {
+        (**self).repair_put_if_absent(authority, id, source, expected_generation)
+    }
+}
+
 /// Unforgeable authority for graph-owned physical repair publication.
 ///
 /// Only the graph's physical administration surface can construct this

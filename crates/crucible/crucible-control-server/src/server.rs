@@ -2156,23 +2156,51 @@ fn lifecycle_error_response(error: LifecycleApiError) -> Response {
 }
 
 fn debug_relay_error_response(error: crate::DebugRelayError) -> Response {
-    let status = match &error {
-        crate::DebugRelayError::NotFound => StatusCode::NOT_FOUND,
-        crate::DebugRelayError::StaleOrForeignLease => StatusCode::FORBIDDEN,
+    let (status, code, reason) = match &error {
+        crate::DebugRelayError::NotFound => (
+            StatusCode::NOT_FOUND,
+            RpcStatusCode::InvalidState,
+            "debug-relay-not-found",
+        ),
+        crate::DebugRelayError::StaleOrForeignLease => (
+            StatusCode::FORBIDDEN,
+            RpcStatusCode::InvalidState,
+            "debug-relay-lease-denied",
+        ),
         crate::DebugRelayError::InvalidGatewayEndpoint
         | crate::DebugRelayError::ChunkTooLarge { .. }
         | crate::DebugRelayError::InvalidReadMaximum { .. }
-        | crate::DebugRelayError::InvalidReadOnlyPacket => StatusCode::BAD_REQUEST,
-        crate::DebugRelayError::ReadOnlyCommand => StatusCode::FORBIDDEN,
-        crate::DebugRelayError::CapacityExhausted => StatusCode::TOO_MANY_REQUESTS,
-        crate::DebugRelayError::Busy => StatusCode::CONFLICT,
+        | crate::DebugRelayError::InvalidReadOnlyPacket => (
+            StatusCode::BAD_REQUEST,
+            RpcStatusCode::InvalidArgument,
+            "debug-relay-invalid-request",
+        ),
+        crate::DebugRelayError::ReadOnlyCommand => (
+            StatusCode::FORBIDDEN,
+            RpcStatusCode::InvalidState,
+            "debug-relay-read-only",
+        ),
+        crate::DebugRelayError::CapacityExhausted => (
+            StatusCode::TOO_MANY_REQUESTS,
+            RpcStatusCode::InvalidState,
+            "debug-relay-capacity-exhausted",
+        ),
+        crate::DebugRelayError::Busy => (
+            StatusCode::CONFLICT,
+            RpcStatusCode::InvalidState,
+            "debug-relay-busy",
+        ),
         crate::DebugRelayError::Connect { .. }
         | crate::DebugRelayError::ConnectTimeout
         | crate::DebugRelayError::IdentifierExhausted
         | crate::DebugRelayError::Io { .. }
-        | crate::DebugRelayError::IoTimeout => StatusCode::BAD_GATEWAY,
+        | crate::DebugRelayError::IoTimeout => (
+            StatusCode::BAD_GATEWAY,
+            RpcStatusCode::Internal,
+            "debug-relay-backend-error",
+        ),
     };
-    http2_response(status, error.to_string())
+    typed_rpc_status_response(status, code, reason, &error.to_string())
 }
 
 fn streaming_error_response(error: StreamingApiError) -> Response {

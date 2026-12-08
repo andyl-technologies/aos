@@ -93,12 +93,45 @@ impl<L> Engine<L> {
             TerminalCause::BackendCrash(detail) => Outcome::Crashed { detail },
             TerminalCause::OperatorStop => Outcome::Stopped,
         };
-        // A production checkpoint needs live, quiesced QEMU processes. Capture
-        // the resumable boundary before teardown; shutdown observations belong
-        // to the terminal session record, not to the resumable checkpoint.
-        let checkpoint = self.save_current_checkpoint()?;
+        let non_canonical_debug = matches!(
+            self.debug_coordinator.state(),
+            DebugCoordinatorState::NonCanonical { .. }
+        );
+        // A production checkpoint needs live, quiesced QEMU processes and a
+        // canonical execution state. Non-canonical debug branches hold mutated
+        // guest state under active debugger control, so skip canonical terminal
+        // checkpoint capture and proceed directly to clean teardown.
+        let checkpoint = if non_canonical_debug {
+            None
+        } else {
+            Some(self.save_current_checkpoint()?)
+        };
         self.shutdown_quantum_loop()?;
-        self.terminal_savepoint = Some(checkpoint);
+        self.terminal_savepoint = checkpoint;
+        self.debug_attach = None;
+        self.debug_branch_required = false;
+        self.debug_coordinator.detached();
+        self.state = EngineState::Stopped { outcome };
+        Ok(())
+    }
+
+    pub(super) fn enter_stopped_without_checkpoint(
+        &mut self,
+        cause: TerminalCause,
+    ) -> Result<(), SessionError>
+    where
+        L: QuantumLoop,
+    {
+        self.resolve_guest_introspection_for_terminal();
+        let outcome = match cause {
+            TerminalCause::Failed(violations) => Outcome::Failed { violations },
+            TerminalCause::Passed => Outcome::Passed,
+            TerminalCause::BudgetExhausted => Outcome::Timeout,
+            TerminalCause::BackendCrash(detail) => Outcome::Crashed { detail },
+            TerminalCause::OperatorStop => Outcome::Stopped,
+        };
+        self.shutdown_quantum_loop()?;
+        self.terminal_savepoint = None;
         self.debug_attach = None;
         self.debug_branch_required = false;
         self.debug_coordinator.detached();

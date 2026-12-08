@@ -133,7 +133,7 @@ impl SingleScheduler {
                 network_state,
                 device_state,
                 pending_events: self.pending_events.clone(),
-                imported_io: self.imported_io.clone(),
+                imported_io: (*self.imported_io).clone(),
                 fixed_input_generation: self.fixed_input_generation,
                 settled_fixed_input_events: self.settled_fixed_input_events.clone(),
                 run_subdivision_policies: self.run_subdivision_policies.clone(),
@@ -156,13 +156,94 @@ impl SingleScheduler {
                 frontier: self.frontier.ticks,
                 quanta: self.quanta,
                 topology_change_applications: self.topology_change_applications.clone(),
-                rendezvous_records: self.rendezvous_records.clone(),
+                rendezvous_records: self.rendezvous_records.to_vec(),
                 boundary_yields: self.boundary_yields,
-                ceiling_publications: self.ceiling_publications.clone(),
+                ceiling_publications: self.ceiling_publications.to_vec(),
                 last_advance: self.last_advance.clone(),
                 last_topology_recompute: self.last_topology_recompute,
             },
         })
+    }
+
+    /// Captures a frozen, store-detached scheduler continuation for in-process
+    /// hot-fork child cloning.
+    ///
+    /// Resets transient caller-owned state (`attempt_stop_frontier_cap`,
+    /// `app_random_branch_selections`, `lock_held`, runtime wakeup hints, and
+    /// per-node `attested_settled_gap`) identically to
+    /// [`SingleSchedulerCheckpoint::restore_into`] while preserving the
+    /// copy-on-write `ChunkedVec` event-log and journal structures without
+    /// re-hashing or re-encoding every historical entry.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SingleSchedulerCheckpointError::Transient`] if a fixed-input
+    /// batch is currently open.
+    pub fn hot_fork_snapshot(&self) -> Result<Self, SingleSchedulerCheckpointError> {
+        if self.fixed_input_in_progress {
+            return Err(SingleSchedulerCheckpointError::Transient);
+        }
+        let mut snapshot = self.clone();
+        snapshot.attempt_stop_frontier_cap = None;
+        snapshot.app_random_branch_selections.clear();
+        snapshot.lock_held = false;
+        snapshot.trigger_wakeup = None;
+        snapshot.trigger_activation = None;
+        for node in &mut snapshot.nodes {
+            node.attested_settled_gap = None;
+        }
+        snapshot.event_log.segment_store.store = Arc::new(MemoryDagStore::new());
+        Ok(snapshot)
+    }
+
+    /// Forks a live scheduler continuation from a frozen [`Self::hot_fork_snapshot`]
+    /// and binds it to `segment_store` (and an optional child `journal_store`
+    /// when no parent journal segments have been sealed) after validating
+    /// scenario, frontier, quantum, and event-log offset agreement against
+    /// `expected_checkpoint`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SingleSchedulerCheckpointError`] when transient state is open
+    /// or any identity or boundary coordinate disagrees with `expected_checkpoint`.
+    pub fn fork_for_hot_continuation(
+        &self,
+        scenario: ContentHash,
+        expected_checkpoint: &SingleSchedulerCheckpoint,
+        segment_store: Arc<dyn DagStore>,
+        journal_store: Option<Arc<dyn RunJournalSegmentStore>>,
+    ) -> Result<Self, SingleSchedulerCheckpointError> {
+        if self.fixed_input_in_progress {
+            return Err(SingleSchedulerCheckpointError::Transient);
+        }
+        if self.configuration.def.id() != scenario || expected_checkpoint.scenario() != scenario {
+            return Err(SingleSchedulerCheckpointError::Configuration);
+        }
+        if self.frontier != expected_checkpoint.frontier()
+            || self.quanta != expected_checkpoint.quanta()
+        {
+            return Err(SingleSchedulerCheckpointError::State);
+        }
+        if self.event_log.offset != expected_checkpoint.event_log_offset() {
+            return Err(SingleSchedulerCheckpointError::EventLog);
+        }
+        let mut forked = self.clone();
+        forked.attempt_stop_frontier_cap = None;
+        forked.app_random_branch_selections.clear();
+        forked.lock_held = false;
+        forked.trigger_wakeup = None;
+        forked.trigger_activation = None;
+        for node in &mut forked.nodes {
+            node.attested_settled_gap = None;
+        }
+        forked.event_log.segment_store.store = segment_store;
+        if let Some(journal_store) = journal_store {
+            forked
+                .event_log
+                .run_journal
+                .rebind_store_if_unsealed(journal_store);
+        }
+        Ok(forked)
     }
 
     /// Reads and authenticates every event-log segment required by the current prefix.
@@ -213,7 +294,7 @@ impl From<&EventLog> for EventLogWire {
         Self {
             prefix: log.offset.prefix,
             appended_segment: log.offset.appended_segment,
-            segment_dependencies: log.segment_dependencies.clone(),
+            segment_dependencies: log.segment_dependencies.to_vec(),
             bytes: log.offset.bytes,
             events: log.offset.events,
             condition_entries: log.retained_entries().to_vec(),
@@ -469,6 +550,23 @@ impl SingleSchedulerCheckpoint {
         &self,
         scheduler: &mut SingleScheduler,
     ) -> Result<(), SingleSchedulerCheckpointError> {
+        self.restore_into_with_journal_position(scheduler, None)
+    }
+
+    /// Restores this exact checkpoint into `scheduler`, optionally reusing a
+    /// previously captured [`super::run_journal::JournalPosition`] so hot-fork
+    /// restores do not re-encode and re-hash the entire condition prefix.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SingleSchedulerCheckpointError`] if any identity, nested
+    /// state, event-log prefix, journal position, or cross-owner projection is
+    /// inconsistent.
+    pub fn restore_into_with_journal_position(
+        &self,
+        scheduler: &mut SingleScheduler,
+        journal_position: Option<super::run_journal::JournalPosition>,
+    ) -> Result<(), SingleSchedulerCheckpointError> {
         if scheduler.fixed_input_in_progress {
             return Err(SingleSchedulerCheckpointError::Transient);
         }
@@ -482,8 +580,9 @@ impl SingleSchedulerCheckpoint {
             def: scheduler.configuration.def.clone(),
             schedule,
         };
-        let state = SchedulerState::from_compact_binary(&self.wire.scheduler_state)
+        let expected_state = SchedulerState::from_compact_binary(&self.wire.scheduler_state)
             .map_err(|_| SingleSchedulerCheckpointError::State)?;
+        let state = expected_state.clone();
         let network = SchedulerNetworkCheckpoint::from_canonical_bytes(&self.wire.network_state)
             .map_err(|_| SingleSchedulerCheckpointError::Network)?;
 
@@ -493,7 +592,11 @@ impl SingleSchedulerCheckpoint {
             .restore_network_checkpoint(&network)
             .map_err(|_| SingleSchedulerCheckpointError::Network)?;
         restore_nodes(&mut staged, &self.wire.nodes)?;
-        restore_event_log(&mut staged.event_log, &self.wire.event_log)?;
+        restore_event_log(
+            &mut staged.event_log,
+            &self.wire.event_log,
+            journal_position,
+        )?;
         let search_frontiers =
             restore_search_frontiers(&configuration.def, &self.wire.search_frontiers)?;
 
@@ -524,7 +627,7 @@ impl SingleSchedulerCheckpoint {
         staged.control_admissions = self.wire.control_admissions.clone();
         staged.control_applications = self.wire.control_applications.clone();
         staged.pending_events = self.wire.pending_events.clone();
-        staged.imported_io = self.wire.imported_io.clone();
+        staged.imported_io = Arc::new(self.wire.imported_io.clone());
         staged.fixed_input_generation = self.wire.fixed_input_generation;
         staged.settled_fixed_input_events = self.wire.settled_fixed_input_events.clone();
         staged.event_sequences = state.event_sequences;
@@ -539,7 +642,7 @@ impl SingleSchedulerCheckpoint {
         staged.decision_rng_cursor = self.wire.decision_rng_cursor.clone();
         staged.branch_network_choices = self.wire.branch_network_choices.clone();
         staged.app_random_branch_selections.clear();
-        staged.search_frontiers = search_frontiers;
+        staged.search_frontiers = crate::chunked_vec::ChunkedVec::from_vec(search_frontiers);
         staged.trigger_actions = Arc::new(self.wire.trigger_actions.clone());
         staged.frontier = VirtualTime {
             ticks: self.wire.frontier,
@@ -547,9 +650,11 @@ impl SingleSchedulerCheckpoint {
         staged.quanta = self.wire.quanta;
         staged.topology_epoch = state.topology_epoch;
         staged.topology_change_applications = self.wire.topology_change_applications.clone();
-        staged.rendezvous_records = self.wire.rendezvous_records.clone();
+        staged.rendezvous_records =
+            crate::chunked_vec::ChunkedVec::from_vec(self.wire.rendezvous_records.clone());
         staged.boundary_yields = self.wire.boundary_yields;
-        staged.ceiling_publications = self.wire.ceiling_publications.clone();
+        staged.ceiling_publications =
+            crate::chunked_vec::ChunkedVec::from_vec(self.wire.ceiling_publications.clone());
         staged.lock_held = false;
         staged.last_advance = self.wire.last_advance.clone();
         staged.last_topology_recompute = self.wire.last_topology_recompute;
@@ -558,10 +663,7 @@ impl SingleSchedulerCheckpoint {
             .map_err(|_| SingleSchedulerCheckpointError::State)?;
 
         let projected = staged.materialized_scheduler_state();
-        if projected
-            != SchedulerState::from_compact_binary(&self.wire.scheduler_state)
-                .map_err(|_| SingleSchedulerCheckpointError::State)?
-        {
+        if projected != expected_state {
             return Err(SingleSchedulerCheckpointError::State);
         }
         *scheduler = staged;
@@ -696,6 +798,7 @@ fn restore_nodes(
 fn restore_event_log(
     log: &mut EventLog,
     checkpoint: &EventLogWire,
+    journal_position: Option<super::run_journal::JournalPosition>,
 ) -> Result<(), SingleSchedulerCheckpointError> {
     let offset = EventLogOffset {
         prefix: checkpoint.prefix,
@@ -721,25 +824,39 @@ fn restore_event_log(
         .with_event_log_offset(offset)
     };
     let store = Arc::clone(log.run_journal.segment_store());
-    let mut restored_journal = if checkpoint.condition_base_events == 0 {
-        RunJournal::with_store(store)
+    let restored_journal = if let Some(position) = journal_position
+        && position.sealed_segments.is_empty()
+    {
+        if position.base_sequence != checkpoint.condition_base_events
+            || position.offset.events != checkpoint.events
+        {
+            return Err(SingleSchedulerCheckpointError::EventLog);
+        }
+        RunJournal::restore_from_position(position, store)
+            .map_err(|_| SingleSchedulerCheckpointError::EventLog)?
     } else {
-        RunJournal::from_offset(
-            EventLogOffset::new(
-                scheduler_event_log_empty_prefix(),
-                0,
-                checkpoint.condition_base_events,
-            ),
-            store,
-        )
-    };
-    if !checkpoint.condition_entries.is_empty() {
+        let mut restored_journal = if checkpoint.condition_base_events == 0 {
+            RunJournal::with_store(store)
+        } else {
+            RunJournal::from_offset(
+                EventLogOffset::new(
+                    scheduler_event_log_empty_prefix(),
+                    0,
+                    checkpoint.condition_base_events,
+                ),
+                store,
+            )
+        };
+        if !checkpoint.condition_entries.is_empty() {
+            restored_journal
+                .append_entries(&checkpoint.condition_entries)
+                .map_err(|_| SingleSchedulerCheckpointError::EventLog)?;
+        }
         restored_journal
-            .append_entries(&checkpoint.condition_entries)
-            .map_err(|_| SingleSchedulerCheckpointError::EventLog)?;
-    }
+    };
     log.prefix = scheduler_event_log_prefix_for_resume(offset);
-    log.segment_dependencies = checkpoint.segment_dependencies.clone();
+    log.segment_dependencies =
+        crate::chunked_vec::ChunkedVec::from_vec(checkpoint.segment_dependencies.clone());
     log.offset = offset;
     log.bytes = offset.bytes;
     log.events = offset.events;

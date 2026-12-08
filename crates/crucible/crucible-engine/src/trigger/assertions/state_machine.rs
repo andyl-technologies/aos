@@ -757,6 +757,76 @@ pub(in crate::trigger) fn finalize_host_assertion_state<O>(
     }
 }
 
+pub(in crate::trigger) fn finalize_non_terminal_host_assertion_state(
+    state: &mut HostAssertionState,
+    prefix: &ConditionEventLogPrefix,
+    white_box_policies: &BTreeMap<NodeId, WhiteBoxPolicy>,
+) {
+    if state.terminal.is_some() {
+        return;
+    }
+
+    let at = prefix.point().at();
+    match &state.assertion.property {
+        Property::Always { .. } => {
+            if state.evaluated {
+                state.terminal(
+                    HostAssertionOutcomeKind::Passed,
+                    at,
+                    "always predicate stayed true",
+                );
+            } else {
+                state.terminal(
+                    HostAssertionOutcomeKind::NeverEvaluated,
+                    at,
+                    "always predicate scope was never evaluated",
+                );
+            }
+        }
+        Property::Reachable {
+            expectation: ReachabilityExpectation::Unreachable,
+            ..
+        } => {
+            state.terminal(
+                HostAssertionOutcomeKind::Passed,
+                at,
+                "unreachable predicate stayed false",
+            );
+        }
+        Property::Eventually { property, .. } => {
+            if let Some(expired) = state
+                .pending_eventually
+                .iter()
+                .copied()
+                .find(|obligation| at.ticks > obligation.deadline.ticks)
+            {
+                let property = property.clone();
+                state.terminal_with_evidence(
+                    HostAssertionOutcomeKind::Violated,
+                    expired.deadline,
+                    format!(
+                        "eventually deadline expired after trigger at {}",
+                        expired.triggered_at.ticks
+                    ),
+                    Some(condition_violation_evidence_at(
+                        prefix,
+                        EventEvaluationPoint::assertion_deadline(expired.deadline),
+                        &property,
+                        false,
+                        white_box_policies,
+                    )),
+                );
+            }
+        }
+        Property::Sometimes { .. }
+        | Property::AfterQuiescence { .. }
+        | Property::Reachable {
+            expectation: ReachabilityExpectation::Reachable { .. },
+            ..
+        } => {}
+    }
+}
+
 pub(in crate::trigger) fn finalize_eventually_assertion(
     state: &mut HostAssertionState,
     prefix: &ConditionEventLogPrefix,

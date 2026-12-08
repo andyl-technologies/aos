@@ -147,8 +147,17 @@ fn validate_network_adapter_checkpoint(
                 proof.marker.as_str(),
                 "fault.transport.ready" | "fault.followup.ready"
             )
-            || proof.marker_icount.retired.checked_add(1) != Some(proof.physical_raw_icount.retired)
-            || proof.physical_icount.retired < proof.physical_raw_icount.retired
+            || proof
+                .marker_icount
+                .retired
+                .checked_add(crucible_engine::SIM_TICKS_PER_INSTRUCTION)
+                != Some(proof.physical_icount.retired)
+            || proof.physical_raw_icount.retired == 0
+            || proof
+                .physical_raw_icount
+                .retired
+                .checked_mul(crucible_engine::SIM_TICKS_PER_INSTRUCTION)
+                .is_none_or(|raw_ps| proof.physical_icount.retired < raw_ps)
             || !released.insert((&proof.node, &proof.marker))
         {
             return Err(SchedulerError::BoundaryViolation {
@@ -929,7 +938,6 @@ struct NetworkAdapterCheckpoint {
 }
 
 struct StagedNetworkRestore {
-    scheduler: SingleScheduler,
     committed_frontier: VirtualTime,
     pending_outputs: Vec<crucible_engine::BackendNetworkOutput>,
     adapter: NetworkAdapterCheckpoint,
@@ -966,9 +974,8 @@ fn stage_network_restore(
         })?;
     validate_network_adapter_checkpoint(&adapter, limits)?;
     validate_medium_pending_links(&adapter.effect_state, &pending_outputs)?;
-    let staged_scheduler = scheduler.clone();
     let actual = network_state_digest_from_parts(NetworkStateDigestView {
-        scheduler: &staged_scheduler,
+        scheduler,
         committed_frontier,
         pending_outputs: &pending_outputs,
         coordinate: adapter.coordinate,
@@ -991,7 +998,6 @@ fn stage_network_restore(
         });
     }
     Ok(StagedNetworkRestore {
-        scheduler: staged_scheduler,
         committed_frontier,
         pending_outputs,
         adapter,
@@ -1441,7 +1447,102 @@ pub(super) struct ProductionFaultEvaluationSequence {
     pub(super) journal: u64,
 }
 
+/// Undo log for reversing speculative [`ProductionFaultEvaluationCursor`] advances
+/// without cloning its `Arc<BTreeMap<u64, u64>>`.
+#[derive(Debug)]
+pub(super) struct ProductionFaultCursorRollback {
+    prev_last_coordinate: Option<u64>,
+    prev_journal_sequence: u64,
+    previous_entries: Vec<(u64, Option<u64>)>,
+}
+
 impl ProductionFaultEvaluationCursor {
+    pub(super) fn preview_next_sequence(
+        &self,
+        coordinate: u64,
+    ) -> Result<ProductionFaultEvaluationSequence, SchedulerError> {
+        let same_coordinate = match self.per_coordinate_sequence.get(&coordinate).copied() {
+            Some(previous) => {
+                previous
+                    .checked_add(1)
+                    .ok_or_else(|| SchedulerError::BoundaryViolation {
+                        message: String::from(
+                            "signal fault evaluation sequence space is exhausted",
+                        ),
+                    })?
+            }
+            None => 0,
+        };
+        let journal = self.journal_sequence;
+        let _ = self.journal_sequence.checked_add(1).ok_or_else(|| {
+            SchedulerError::BoundaryViolation {
+                message: String::from("fault observation journal sequence space is exhausted"),
+            }
+        })?;
+        Ok(ProductionFaultEvaluationSequence {
+            same_coordinate,
+            journal,
+        })
+    }
+
+    pub(super) fn begin_rollback(&self) -> ProductionFaultCursorRollback {
+        ProductionFaultCursorRollback {
+            prev_last_coordinate: self.last_coordinate,
+            prev_journal_sequence: self.journal_sequence,
+            previous_entries: Vec::new(),
+        }
+    }
+
+    pub(super) fn next_sequence_recorded(
+        &mut self,
+        coordinate: u64,
+        rollback: &mut ProductionFaultCursorRollback,
+    ) -> Result<ProductionFaultEvaluationSequence, SchedulerError> {
+        let previous = self.per_coordinate_sequence.get(&coordinate).copied();
+        let same_coordinate = match previous {
+            Some(previous) => {
+                previous
+                    .checked_add(1)
+                    .ok_or_else(|| SchedulerError::BoundaryViolation {
+                        message: String::from(
+                            "signal fault evaluation sequence space is exhausted",
+                        ),
+                    })?
+            }
+            None => 0,
+        };
+        let journal = self.journal_sequence;
+        let next_journal = self.journal_sequence.checked_add(1).ok_or_else(|| {
+            SchedulerError::BoundaryViolation {
+                message: String::from("fault observation journal sequence space is exhausted"),
+            }
+        })?;
+        rollback.previous_entries.push((coordinate, previous));
+        Arc::make_mut(&mut self.per_coordinate_sequence).insert(coordinate, same_coordinate);
+        self.last_coordinate = Some(coordinate);
+        self.journal_sequence = next_journal;
+        Ok(ProductionFaultEvaluationSequence {
+            same_coordinate,
+            journal,
+        })
+    }
+
+    pub(super) fn rollback(&mut self, rollback: ProductionFaultCursorRollback) {
+        let map = Arc::make_mut(&mut self.per_coordinate_sequence);
+        for (coordinate, previous) in rollback.previous_entries.into_iter().rev() {
+            match previous {
+                Some(value) => {
+                    map.insert(coordinate, value);
+                }
+                None => {
+                    map.remove(&coordinate);
+                }
+            }
+        }
+        self.last_coordinate = rollback.prev_last_coordinate;
+        self.journal_sequence = rollback.prev_journal_sequence;
+    }
+
     pub(super) fn next_sequence(
         &mut self,
         coordinate: u64,
@@ -1573,6 +1674,8 @@ impl ProductionFaultNetworkInterceptor {
         clippy::too_many_arguments,
         reason = "restore authenticates and atomically stages each independent runtime owner"
     )]
+    // crucible-lint: allow rust-allow -- restore binds every authenticated subsystem in one call.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn restore(
         plan: crucible_engine::model::FaultSignalPlan,
         artifacts: Option<Arc<dyn SignalArtifactProvider>>,
@@ -1586,6 +1689,69 @@ impl ProductionFaultNetworkInterceptor {
         pending_outputs: &mut Vec<crucible_engine::BackendNetworkOutput>,
         observations: super::storage_faults::ProductionStorageObservations,
     ) -> Result<(Self, VirtualTime), SchedulerError> {
+        Self::restore_inner(
+            plan,
+            artifacts,
+            scenario_seed,
+            checkpoint,
+            host_manifests,
+            nodes,
+            topology,
+            links,
+            scheduler,
+            pending_outputs,
+            observations,
+            false,
+        )
+    }
+
+    // crucible-lint: allow rust-allow -- hot-fork restore binds every authenticated subsystem in one call.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn restore_hot_fork(
+        plan: crucible_engine::model::FaultSignalPlan,
+        artifacts: Option<Arc<dyn SignalArtifactProvider>>,
+        scenario_seed: ContentHash,
+        checkpoint: ProductionFaultRuntimeCheckpoint,
+        host_manifests: crucible_engine::model::HostFaultAdapterManifests,
+        nodes: &mut QemuNodeSet,
+        topology: crucible_engine::model::WorldFaultTopology,
+        links: Vec<crucible_engine::LinkDef>,
+        scheduler: &mut SingleScheduler,
+        pending_outputs: &mut Vec<crucible_engine::BackendNetworkOutput>,
+        observations: super::storage_faults::ProductionStorageObservations,
+    ) -> Result<(Self, VirtualTime), SchedulerError> {
+        Self::restore_inner(
+            plan,
+            artifacts,
+            scenario_seed,
+            checkpoint,
+            host_manifests,
+            nodes,
+            topology,
+            links,
+            scheduler,
+            pending_outputs,
+            observations,
+            true,
+        )
+    }
+
+    // crucible-lint: allow rust-allow -- shared restore helper keeps hot-fork fingerprint mode explicit.
+    #[allow(clippy::too_many_arguments)]
+    fn restore_inner(
+        plan: crucible_engine::model::FaultSignalPlan,
+        artifacts: Option<Arc<dyn SignalArtifactProvider>>,
+        scenario_seed: ContentHash,
+        checkpoint: ProductionFaultRuntimeCheckpoint,
+        host_manifests: crucible_engine::model::HostFaultAdapterManifests,
+        nodes: &mut QemuNodeSet,
+        topology: crucible_engine::model::WorldFaultTopology,
+        links: Vec<crucible_engine::LinkDef>,
+        scheduler: &mut SingleScheduler,
+        pending_outputs: &mut Vec<crucible_engine::BackendNetworkOutput>,
+        observations: super::storage_faults::ProductionStorageObservations,
+        hot_fork_inherited_fingerprints: bool,
+    ) -> Result<(Self, VirtualTime), SchedulerError> {
         let resource_limits = plan.resource_limits();
         let staged = stage_network_restore(&checkpoint, scheduler, resource_limits)?;
         staged
@@ -1598,14 +1764,25 @@ impl ProductionFaultNetworkInterceptor {
             &staged.pending_outputs,
             &topology,
         )?;
-        let mut runtime = ProductionFaultRuntime::restore(
-            plan,
-            artifacts,
-            scenario_seed,
-            checkpoint,
-            host_manifests,
-            nodes,
-        )
+        let mut runtime = if hot_fork_inherited_fingerprints {
+            ProductionFaultRuntime::restore_hot_fork(
+                plan,
+                artifacts,
+                scenario_seed,
+                checkpoint,
+                host_manifests,
+                nodes,
+            )
+        } else {
+            ProductionFaultRuntime::restore(
+                plan,
+                artifacts,
+                scenario_seed,
+                checkpoint,
+                host_manifests,
+                nodes,
+            )
+        }
         .map_err(|error| SchedulerError::BoundaryViolation {
             message: format!("restore production signal fault continuation: {error}"),
         })?;
@@ -1647,7 +1824,6 @@ impl ProductionFaultNetworkInterceptor {
             campaign_effect_replay: None,
             campaign_effect_replay_cursor: 0,
         };
-        *scheduler = staged.scheduler;
         *pending_outputs = staged.pending_outputs;
         Ok((restored, staged.committed_frontier))
     }
@@ -1665,13 +1841,30 @@ impl ProductionFaultNetworkInterceptor {
         pending_outputs: &[crucible_engine::BackendNetworkOutput],
         backend: &mut QemuNodeSet,
     ) -> Result<ProductionFaultRuntimeCheckpoint, SchedulerError> {
+        self.checkpoint_for_lifecycle_work(
+            scheduler,
+            committed_frontier,
+            pending_outputs,
+            backend,
+            None,
+        )
+    }
+
+    pub(super) fn checkpoint_for_lifecycle_work(
+        &self,
+        scheduler: &SingleScheduler,
+        committed_frontier: VirtualTime,
+        pending_outputs: &[crucible_engine::BackendNetworkOutput],
+        backend: &mut QemuNodeSet,
+        lifecycle_work: Option<&crucible_qemu_host::QemuNodeLifecycleWork>,
+    ) -> Result<ProductionFaultRuntimeCheckpoint, SchedulerError> {
         let cursor_guard = self
             .cursor
             .lock()
             .map_err(|_| SchedulerError::BoundaryViolation {
                 message: String::from("production fault evaluation cursor lock is poisoned"),
             })?;
-        let runtime = self
+        let mut runtime = self
             .runtime
             .lock()
             .map_err(|_| SchedulerError::BoundaryViolation {
@@ -1732,11 +1925,44 @@ impl ProductionFaultNetworkInterceptor {
             pending_outputs.to_vec(),
             adapter_state,
         );
-        runtime
-            .checkpoint_with_network_state(backend, network_checkpoint)
-            .map_err(|error| SchedulerError::BoundaryViolation {
-                message: format!("capture production fault continuation: {error}"),
-            })
+        if lifecycle_work.is_none() {
+            let frontier_ticks = scheduler.frontier().ticks;
+            for node in scheduler.world_scheduling_nodes() {
+                if node.kind != crucible_engine::SchedulingNodeKind::Vm {
+                    continue;
+                }
+                super::quantum_loop::sync_node_fault_time_offset(
+                    scheduler,
+                    backend,
+                    &node.node,
+                    frontier_ticks,
+                );
+            }
+            runtime
+                .drain_pending_qemu_observations_for_checkpoint(
+                    backend,
+                    crucible_engine::model::FaultCoordinate {
+                        virtual_ticks: frontier_ticks,
+                        retired_instructions: None,
+                    },
+                )
+                .map_err(|error| SchedulerError::BoundaryViolation {
+                    message: format!(
+                        "drain pending QEMU fault observations for checkpoint: {error}"
+                    ),
+                })?;
+        }
+        let checkpoint = match lifecycle_work {
+            Some(work) => runtime.checkpoint_with_network_state_for_lifecycle_work(
+                backend,
+                network_checkpoint,
+                work,
+            ),
+            None => runtime.checkpoint_with_network_state(backend, network_checkpoint),
+        };
+        checkpoint.map_err(|error| SchedulerError::BoundaryViolation {
+            message: format!("capture production fault continuation: {error}"),
+        })
     }
 
     /// Evaluates one ordered scheduler boundary through the owned continuation.
@@ -1776,8 +2002,9 @@ impl ProductionFaultNetworkInterceptor {
             .map_err(|_| SchedulerError::BoundaryViolation {
                 message: String::from("production fault evaluation cursor lock is poisoned"),
             })?;
-        let cursor_before = cursor.clone();
-        let sequence = cursor.next_sequence(coordinate.virtual_ticks)?;
+        let mut cursor_rollback = cursor.begin_rollback();
+        let sequence =
+            cursor.next_sequence_recorded(coordinate.virtual_ticks, &mut cursor_rollback)?;
         let mut staged_scheduler = scheduler.clone();
         let mut staged_pending = pending_outputs.clone();
         let mut staged_effect_state = Arc::clone(&self.effect_state);
@@ -1797,7 +2024,7 @@ impl ProductionFaultNetworkInterceptor {
         ) {
             Ok(evaluation) => evaluation,
             Err(error) => {
-                *cursor = cursor_before;
+                cursor.rollback(cursor_rollback);
                 return Err(SchedulerError::BoundaryViolation {
                     message: format!("signal fault boundary failed closed: {error}"),
                 });
@@ -2178,9 +2405,17 @@ impl ProductionFaultNetworkInterceptor {
                         coordinate.virtual_ticks,
                     )?
                 };
+            let pending_network_wakeup = staged_pending
+                .iter()
+                .map(|output| output.fault_continuation.cursor().not_before_ticks())
+                .filter(|ticks| *ticks > staged_scheduler.frontier().ticks)
+                .min();
             staged_scheduler.set_signal_fault_wakeup(earliest_wakeup(
                 evaluation.next_wakeup_ticks,
-                earliest_wakeup(boundary_application.next_wakeup_ticks, backpressure_wakeup),
+                earliest_wakeup(
+                    boundary_application.next_wakeup_ticks,
+                    earliest_wakeup(backpressure_wakeup, pending_network_wakeup),
+                ),
             ))?;
             {
                 let mut journal =
@@ -2205,31 +2440,36 @@ impl ProductionFaultNetworkInterceptor {
                         message: error.to_string(),
                     })?;
             }
-            let block_rollback = backend.checkpoint_block_boundary_state().map_err(|error| {
-                SchedulerError::BoundaryViolation {
-                    message: format!("capture storage boundary rollback state: {error}"),
+            let block_rollback = if storage_boundary_actions.is_empty() {
+                None
+            } else {
+                let rollback = backend.checkpoint_block_boundary_state().map_err(|error| {
+                    SchedulerError::BoundaryViolation {
+                        message: format!("capture storage boundary rollback state: {error}"),
+                    }
+                })?;
+                if let Err(error) = backend.apply_block_boundary_actions(
+                    coordinate,
+                    sequence.journal,
+                    &storage_boundary_actions,
+                ) {
+                    self.observations
+                        .lock()
+                        .map_err(|_| SchedulerError::BoundaryViolation {
+                            message: String::from(
+                                "production fault observation journal lock is poisoned",
+                            ),
+                        })?
+                        .rollback_sequence(sequence.journal)
+                        .map_err(|rollback_error| SchedulerError::BoundaryViolation {
+                            message: rollback_error.to_string(),
+                        })?;
+                    return Err(SchedulerError::BoundaryViolation {
+                        message: format!("apply storage fault boundary: {error}"),
+                    });
                 }
-            })?;
-            if let Err(error) = backend.apply_block_boundary_actions(
-                coordinate,
-                sequence.journal,
-                &storage_boundary_actions,
-            ) {
-                self.observations
-                    .lock()
-                    .map_err(|_| SchedulerError::BoundaryViolation {
-                        message: String::from(
-                            "production fault observation journal lock is poisoned",
-                        ),
-                    })?
-                    .rollback_sequence(sequence.journal)
-                    .map_err(|rollback_error| SchedulerError::BoundaryViolation {
-                        message: rollback_error.to_string(),
-                    })?;
-                return Err(SchedulerError::BoundaryViolation {
-                    message: format!("apply storage fault boundary: {error}"),
-                });
-            }
+                Some(rollback)
+            };
             let journal_commit = (|| {
                 let mut journal =
                     self.observations
@@ -2251,8 +2491,8 @@ impl ProductionFaultNetworkInterceptor {
             let append = match journal_commit {
                 Ok(append) => append,
                 Err(error) => {
-                    let block_rollback_error =
-                        backend.restore_block_boundary_state(block_rollback).err();
+                    let block_rollback_error = block_rollback
+                        .and_then(|rollback| backend.restore_block_boundary_state(rollback).err());
                     self.observations
                         .lock()
                         .map_err(|_| SchedulerError::BoundaryViolation {

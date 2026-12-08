@@ -67,9 +67,13 @@ in
           #include <string.h>
 
           #define unlikely(value) (value)
+          #define VIRTIO_ID_NET 1
           #define VIRTIO_ID_BLOCK 2
+          #define VIRTIO_ID_CONSOLE 3
           #define VIRTIO_ID_RNG 4
+          #define VIRTIO_ID_BALLOON 5
           #define VIRTIO_ID_9P 9
+          #define VIRTIO_ID_CRUCIBLE_ACCELERATOR 43
 
           typedef struct EventNotifier {
               unsigned unused;
@@ -108,6 +112,12 @@ in
           static const char *current_accel_name(void)
           {
               return fixture_accel_name;
+          }
+
+          static bool icount_crucible_sim_mode(void)
+          {
+              return fixture_icount_enabled
+                  && strcmp(fixture_accel_name, "sim") == 0;
           }
 
           static void trace_virtio_queue_notify(
@@ -166,6 +176,8 @@ in
                   device.device_id = VIRTIO_ID_RNG;
               } else if (strcmp(argv[3], "block") == 0) {
                   device.device_id = VIRTIO_ID_BLOCK;
+              } else if (strcmp(argv[3], "balloon") == 0) {
+                  device.device_id = VIRTIO_ID_BALLOON;
               } else {
                   fputs("unknown device\n", stderr);
                   return 2;
@@ -211,7 +223,9 @@ in
           "$TMPDIR/notify-stock.c.bin" sim 1 9p 1 0 > "$out/stock-sim-9p.txt"
           "$TMPDIR/notify-patched.c.bin" sim 1 9p 0 1 > "$out/patched-sim-9p.txt"
           "$TMPDIR/notify-stock.c.bin" sim 1 rng 1 0 > "$out/stock-sim-rng.txt"
-          "$TMPDIR/notify-patched.c.bin" sim 1 rng 1 0 > "$out/patched-sim-rng.txt"
+          "$TMPDIR/notify-patched.c.bin" sim 1 rng 0 1 > "$out/patched-sim-rng.txt"
+          "$TMPDIR/notify-stock.c.bin" sim 1 balloon 1 0 > "$out/stock-sim-balloon.txt"
+          "$TMPDIR/notify-patched.c.bin" sim 1 balloon 1 0 > "$out/patched-sim-balloon.txt"
           "$TMPDIR/notify-stock.c.bin" sim 1 block 1 0 > "$out/stock-sim-block.txt"
           "$TMPDIR/notify-patched.c.bin" sim 1 block 0 1 > "$out/patched-sim-block.txt"
           "$TMPDIR/notify-stock.c.bin" tcg 1 9p 1 0 > "$out/stock-tcg-9p.txt"
@@ -221,13 +235,17 @@ in
 
           cmp -s "$out/stock-sim-9p.txt" "$out/patched-sim-9p.txt" \
             && fail "patched sim 9p dispatch did not differ from stock QEMU"
+          cmp -s "$out/stock-sim-rng.txt" "$out/patched-sim-rng.txt" \
+            && fail "patched sim rng dispatch did not differ from stock QEMU"
           cmp -s "$out/stock-sim-block.txt" "$out/patched-sim-block.txt" \
             && fail "patched sim block dispatch did not differ from stock QEMU"
-          diff -u "$out/stock-sim-rng.txt" "$out/patched-sim-rng.txt"
+          diff -u "$out/stock-sim-balloon.txt" "$out/patched-sim-balloon.txt"
           diff -u "$out/stock-tcg-9p.txt" "$out/patched-tcg-9p.txt"
           diff -u "$out/stock-sim-no-icount-9p.txt" "$out/patched-sim-no-icount-9p.txt"
           grep -Fxq 'notifier_calls=1 handler_calls=0' "$out/stock-sim-9p.txt"
           grep -Fxq 'notifier_calls=0 handler_calls=1' "$out/patched-sim-9p.txt"
+          grep -Fxq 'notifier_calls=1 handler_calls=0' "$out/stock-sim-rng.txt"
+          grep -Fxq 'notifier_calls=0 handler_calls=1' "$out/patched-sim-rng.txt"
           grep -Fxq 'notifier_calls=1 handler_calls=0' "$out/stock-sim-block.txt"
           grep -Fxq 'notifier_calls=0 handler_calls=1' "$out/patched-sim-block.txt"
 

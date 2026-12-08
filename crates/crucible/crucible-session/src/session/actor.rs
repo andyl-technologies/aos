@@ -346,9 +346,10 @@ impl<L> SessionActor<L> {
     }
 
     fn condition_event_log_prefix(&self) -> Vec<SchedulerEventLogEntry> {
+        let limit = u64::try_from(self.engine.event_log_len()).unwrap_or(u64::MAX);
         self.condition_event_log
             .iter()
-            .take(self.engine.event_log_len())
+            .filter(|entry| entry.sequence() < limit)
             .cloned()
             .collect()
     }
@@ -412,7 +413,8 @@ fn gdb_run_control_command(packet: &[u8]) -> Option<SessionCommand> {
 pub(super) fn acknowledged_stop_command(command: &SessionCommand) -> bool {
     matches!(
         command,
-        SessionCommand::Acknowledge { command, .. } if matches!(command.as_ref(), SessionCommand::Stop)
+        SessionCommand::Acknowledge { command, .. }
+            if matches!(command.as_ref(), SessionCommand::Stop | SessionCommand::Teardown)
     )
 }
 
@@ -846,6 +848,9 @@ where
         if control_acknowledged && !quantum_ack {
             self.control_acknowledgements = self.control_acknowledgements.saturating_add(1);
         }
+        if matches!(command, SessionCommand::Teardown) {
+            self.terminal_shutdown_requested = true;
+        }
         self.publish_live_snapshot();
         if self.engine.quanta() > quanta_before {
             self.yielded_after_quanta = self
@@ -952,7 +957,7 @@ where
         loop {
             match self.mailbox.recv().await {
                 Some(SessionCommand::Acknowledge { command, reply })
-                    if matches!(*command, SessionCommand::Stop) =>
+                    if matches!(*command, SessionCommand::Stop | SessionCommand::Teardown) =>
                 {
                     reply.complete(Ok(()));
                     return Ok(());

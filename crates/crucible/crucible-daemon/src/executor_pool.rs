@@ -12,7 +12,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::executor_supervisor::{
     AttemptCheckpointHandoff, ExecutionCheckpointHandoff, LocalExecutionActivity,
@@ -61,7 +61,7 @@ mod worker_loop;
 
 use checkpoint_reconcile::*;
 pub use completion::LocalExecutorPoolCompletion;
-use completion::{PoolCompletionState, WorkerCompletion};
+use completion::{PoolCompletionState, PoolStopOrDrain, WorkerCompletion};
 use diagnostics::{record_phase, record_queued_phase, record_retained_publication};
 pub use drain::{
     DEFAULT_EXECUTOR_DRAIN_CHECKPOINT_TIMEOUT, ExecutorDrainPolicy, LocalExecutorDrainReport,
@@ -615,6 +615,7 @@ where
             let worker_store = store.clone();
             let join = match thread::Builder::new()
                 .name(format!("crucible-executor-{slot}"))
+                .stack_size(16 * 1024 * 1024)
                 .spawn(move || {
                     let _completion = WorkerCompletion::new(&worker_shared.completion);
                     worker_loop(worker_shared, worker_store, worker);
@@ -634,6 +635,7 @@ where
             let worker_shared = Arc::clone(&shared);
             let join = match thread::Builder::new()
                 .name(format!("crucible-checkpoint-promotion-{slot}"))
+                .stack_size(16 * 1024 * 1024)
                 .spawn(move || {
                     let _completion = WorkerCompletion::new(&worker_shared.completion);
                     promotion_worker_loop(worker_shared, worker);
@@ -679,6 +681,17 @@ where
     /// Signals all active executions and prevents new assignment admission.
     pub fn request_shutdown(&self) {
         self.service.shared.request_shutdown();
+    }
+
+    pub(crate) fn is_draining(&self) -> bool {
+        self.service.shared.state.load(Ordering::Acquire) == POOL_DRAINING
+    }
+
+    pub(crate) fn is_stopping_or_poisoned(&self) -> bool {
+        matches!(
+            self.service.shared.state.load(Ordering::Acquire),
+            POOL_SHUTTING_DOWN | POOL_POISONED
+        )
     }
 
     /// Requests shutdown and waits up to thirty seconds for worker cleanup.
@@ -750,10 +763,84 @@ impl<L, V> LocalExecutorPoolShutdown<L, V> {
         self.shared.request_shutdown();
     }
 
+    /// Transitions the pool into graceful draining mode and requests checkpoints on active runs.
+    ///
+    /// New submissions and resumes are rejected immediately with
+    /// [`LocalExecutorPoolServiceError::Draining`], while active in-flight runs
+    /// receive durable `CheckpointRequested` transitions so they settle to
+    /// `Paused(Raw)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LocalExecutorPoolShutdownError::SupervisorPoisoned`] when
+    /// shared supervisor ownership is poisoned.
+    pub fn begin_drain(&self) -> Result<usize, LocalExecutorPoolShutdownError>
+    where
+        L: AssignmentLedger,
+        V: AttemptAdmissionValidator,
+    {
+        self.shared.begin_drain()
+    }
+
+    /// Returns whether this pool is actively draining in-flight runs to `Paused(Raw)`.
+    #[must_use]
+    pub fn is_draining(&self) -> bool {
+        self.shared.state.load(Ordering::Acquire) == POOL_DRAINING
+    }
+
     /// Returns whether this pool has entered a terminal lifecycle state.
     #[must_use]
     pub fn is_shutdown(&self) -> bool {
-        self.shared.state.load(Ordering::Acquire) != POOL_RUNNING
+        matches!(
+            self.shared.state.load(Ordering::Acquire),
+            POOL_SHUTTING_DOWN | POOL_POISONED
+        )
+    }
+
+    // crucible-lint: allow clippy-disallowed-method -- operational drain deadline never enters modeled simulation state.
+    #[allow(clippy::disallowed_methods)]
+    pub(crate) fn wait_until_stopping_or_drained(&self, checkpoint_timeout: Duration)
+    where
+        L: AssignmentLedger,
+        V: AttemptAdmissionValidator,
+    {
+        loop {
+            match self.shared.completion.wait_until_stopping_or_draining() {
+                PoolStopOrDrain::Stopping => return,
+                PoolStopOrDrain::Draining => {
+                    let deadline = self
+                        .shared
+                        .completion
+                        .drain_started_at()
+                        .and_then(|started| started.checked_add(checkpoint_timeout));
+                    loop {
+                        if self.shared.completion.is_stopping_or_finished() {
+                            return;
+                        }
+                        let active_in_flight = match self.shared.executor.lock() {
+                            Ok(executor) => {
+                                let supervisor = executor.supervisor();
+                                supervisor
+                                    .active_count()
+                                    .saturating_sub(supervisor.queued_count())
+                            }
+                            Err(_) => return,
+                        };
+                        if active_in_flight == 0 {
+                            return;
+                        }
+                        if deadline.is_some_and(|limit| Instant::now() >= limit) {
+                            return;
+                        }
+                        let remaining = deadline
+                            .and_then(|limit| limit.checked_duration_since(Instant::now()))
+                            .unwrap_or(WORKER_RETRY_INTERVAL)
+                            .min(WORKER_RETRY_INTERVAL);
+                        self.shared.completion.wait_for_stopping_timeout(remaining);
+                    }
+                }
+            }
+        }
     }
 }
 

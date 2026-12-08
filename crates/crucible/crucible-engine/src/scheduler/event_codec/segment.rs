@@ -221,6 +221,7 @@ pub(in crate::scheduler) fn scheduler_event_log_segment_material(
     let entries = entries
         .iter()
         .map(|entry| {
+            let entry = entry.inner.as_ref();
             let entry_material = scheduler_event_log_entry_material(
                 entry.sequence,
                 &entry.at,

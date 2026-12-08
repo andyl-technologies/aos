@@ -634,7 +634,7 @@ mod campaign_marker_parking_tests {
         let node = NodeId {
             name: "west".to_owned(),
         };
-        let marker_at = Icount { retired: 41 };
+        let marker_at = Icount { retired: 2_050 };
         let event = ObservableEvent::guest_marker(
             marker_at,
             node.clone(),
@@ -647,13 +647,20 @@ mod campaign_marker_parking_tests {
         };
 
         assert_eq!(
-            campaign_marker_parked_at(&node, stopped_at, calibration, std::slice::from_ref(&event),),
+            campaign_marker_parked_at(&node, stopped_at, calibration, std::slice::from_ref(&event)),
             Ok(Some(QemuParkedCampaignMarker {
                 marker: "fault.transport.ready".to_owned(),
                 marker_icount: marker_at,
                 physical_raw_icount: Icount { retired: 42 },
                 physical_icount: stopped_at,
             }))
+        );
+
+        let projected_marker_at = Icount { retired: 2_108 };
+        let projected_event = ObservableEvent::guest_marker(
+            projected_marker_at,
+            node.clone(),
+            MarkerId::from_name("fault.transport.ready"),
         );
         let projected_stop = Icount { retired: 2_158 };
         let projected_calibration = QemuLogicalTimeCalibration {
@@ -665,11 +672,11 @@ mod campaign_marker_parking_tests {
                 &node,
                 projected_stop,
                 projected_calibration,
-                std::slice::from_ref(&event),
+                std::slice::from_ref(&projected_event),
             ),
             Ok(Some(QemuParkedCampaignMarker {
                 marker: "fault.transport.ready".to_owned(),
-                marker_icount: marker_at,
+                marker_icount: projected_marker_at,
                 physical_raw_icount: Icount { retired: 42 },
                 physical_icount: projected_stop,
             }))
@@ -679,11 +686,16 @@ mod campaign_marker_parking_tests {
             logical_icount: 2_158,
             raw_icount: 43,
         };
+        let mismatched_raw_event = ObservableEvent::guest_marker(
+            Icount { retired: 2_058 },
+            node.clone(),
+            MarkerId::from_name("fault.transport.ready"),
+        );
         let error = match campaign_marker_parked_at(
             &node,
             projected_stop,
             mismatched_calibration,
-            std::slice::from_ref(&event),
+            std::slice::from_ref(&mismatched_raw_event),
         ) {
             Err(error) => error,
             Ok(marker) => {
@@ -693,6 +705,7 @@ mod campaign_marker_parking_tests {
         assert!(error.to_string().contains(
             "CRUCIBLE-QEMU-CAMPAIGN-MARKER-BOUNDARY-V2 node=west marker=fault.transport.ready pre_raw=41 post_raw=42 observed_tick=2108 logical_offset_picoseconds=8 marker_event_raw=41 physical_stop_raw=43 physical_stop_tick=2158"
         ));
+
         let mismatched_logical_calibration = QemuLogicalTimeCalibration {
             logical_icount: 2_159,
             raw_icount: 42,
@@ -702,7 +715,7 @@ mod campaign_marker_parking_tests {
                 &node,
                 projected_stop,
                 mismatched_logical_calibration,
-                std::slice::from_ref(&event),
+                std::slice::from_ref(&projected_event),
             )
             .is_err()
         );
@@ -711,7 +724,7 @@ mod campaign_marker_parking_tests {
                 &node,
                 projected_stop,
                 projected_calibration,
-                &[event.clone(), event],
+                &[projected_event.clone(), projected_event],
             )
             .is_err()
         );
@@ -725,5 +738,262 @@ mod campaign_marker_parking_tests {
             campaign_marker_parked_at(&node, stopped_at, calibration, &[unrelated]),
             Ok(None)
         );
+    }
+
+    #[test]
+    fn nonzero_logical_offset_campaign_marker_stop_validates_exact_boundary() {
+        let node = NodeId {
+            name: "envoy".to_owned(),
+        };
+        let logical_offset_picoseconds = 1_611_636_883_627_u64;
+        let physical_stop_raw = 1_835_394_713_u64;
+        let physical_stop_tick = 1_703_406_619_277_u64;
+        let marker_tick = 1_703_406_619_227_u64;
+        let calibration = QemuLogicalTimeCalibration {
+            logical_icount: physical_stop_tick,
+            raw_icount: physical_stop_raw,
+        };
+        assert_eq!(calibration.offset(), Ok(logical_offset_picoseconds));
+
+        let exact_event = ObservableEvent::guest_marker(
+            Icount {
+                retired: marker_tick,
+            },
+            node.clone(),
+            MarkerId::from_name("fault.transport.ready"),
+        );
+        assert_eq!(
+            campaign_marker_parked_at(
+                &node,
+                Icount {
+                    retired: physical_stop_tick,
+                },
+                calibration,
+                std::slice::from_ref(&exact_event),
+            ),
+            Ok(Some(QemuParkedCampaignMarker {
+                marker: "fault.transport.ready".to_owned(),
+                marker_icount: Icount {
+                    retired: marker_tick,
+                },
+                physical_raw_icount: Icount {
+                    retired: physical_stop_raw,
+                },
+                physical_icount: Icount {
+                    retired: physical_stop_tick,
+                },
+            }))
+        );
+
+        // Off-by-1 physical stop tick must be rejected.
+        assert!(
+            campaign_marker_parked_at(
+                &node,
+                Icount {
+                    retired: physical_stop_tick + 1,
+                },
+                calibration,
+                std::slice::from_ref(&exact_event),
+            )
+            .is_err()
+        );
+
+        // Non-multiple-of-50 marker above the logical offset must be rejected.
+        let unaligned_event = ObservableEvent::guest_marker(
+            Icount {
+                retired: marker_tick + 1,
+            },
+            node.clone(),
+            MarkerId::from_name("fault.transport.ready"),
+        );
+        assert!(
+            campaign_marker_parked_at(
+                &node,
+                Icount {
+                    retired: physical_stop_tick,
+                },
+                calibration,
+                std::slice::from_ref(&unaligned_event),
+            )
+            .is_err()
+        );
+
+        // Marker timestamp below the calibrated logical offset must be rejected.
+        let below_offset_event = ObservableEvent::guest_marker(
+            Icount {
+                retired: logical_offset_picoseconds - 1,
+            },
+            node.clone(),
+            MarkerId::from_name("fault.transport.ready"),
+        );
+        assert!(
+            campaign_marker_parked_at(
+                &node,
+                Icount {
+                    retired: physical_stop_tick,
+                },
+                calibration,
+                std::slice::from_ref(&below_offset_event),
+            )
+            .is_err()
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn parked_campaign_marker_reports_ceiling_and_sends_zero_runs_while_parked() {
+        use std::collections::VecDeque;
+
+        use crate::node::test_support::hot_fork::{
+            QemuTestHotForkOutcome, QemuTestQuantumBoundary,
+            scripted_hot_fork_source_with_script_for_test,
+        };
+
+        let node = NodeId {
+            name: String::from("router-a"),
+        };
+        let backend = scripted_hot_fork_source_with_script_for_test(
+            QemuTestHotForkOutcome::Forked,
+            vec![ObservableEvent::guest_marker(
+                Icount { retired: 0 },
+                node.clone(),
+                MarkerId::from_name("fault.transport.ready"),
+            )],
+            None,
+            VecDeque::new(),
+            VecDeque::from([QemuTestQuantumBoundary::Paused {
+                at: 50,
+                next_deadline: None,
+            }]),
+        )
+        .expect("scripted backend");
+        let mut nodes = QemuNodeSet::new();
+        nodes.insert(node.clone(), backend);
+
+        // First step hits the campaign marker at physical tick 50 under
+        // ceiling 5_000 and projects reached = ceiling so peers advance.
+        let first = nodes
+            .step_node_to(&node, VirtualTime { ticks: 5_000 })
+            .expect("newly parked campaign marker");
+        assert_eq!(first.requested_ceiling, VirtualTime { ticks: 5_000 });
+        assert_eq!(first.reached, VirtualTime { ticks: 5_000 });
+        assert_eq!(
+            first.outcome,
+            crucible_engine::AdvanceOutcome::Paused {
+                at: Icount { retired: 50 },
+            }
+        );
+        assert_eq!(first.physical_stop, BackendPhysicalStop::CampaignMarker);
+        assert!(
+            nodes
+                .parked_campaign_marker(&node)
+                .expect("parked")
+                .is_some()
+        );
+
+        // Subsequent steps while parked send zero RUNs to QEMU (the scripted
+        // boundary queue is already empty) and still project reached = ceiling.
+        let second = nodes
+            .step_node_to(&node, VirtualTime { ticks: 10_000 })
+            .expect("already parked campaign marker");
+        assert_eq!(second.requested_ceiling, VirtualTime { ticks: 10_000 });
+        assert_eq!(second.reached, VirtualTime { ticks: 10_000 });
+        assert_eq!(
+            second.outcome,
+            crucible_engine::AdvanceOutcome::Paused {
+                at: Icount { retired: 50 },
+            }
+        );
+        assert_eq!(second.physical_stop, BackendPhysicalStop::CampaignMarker);
+
+        // A ceiling behind the physical park point must still fail closed.
+        assert!(
+            nodes
+                .step_node_to(&node, VirtualTime { ticks: 49 })
+                .is_err()
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn parked_campaign_marker_clamps_inbound_delivery_coordinates_for_post_release_order() {
+        use std::collections::VecDeque;
+
+        use crate::node::test_support::hot_fork::{
+            QemuTestHotForkOutcome, QemuTestQuantumBoundary,
+            scripted_hot_fork_source_with_script_for_test,
+        };
+
+        let node = NodeId {
+            name: String::from("router-c"),
+        };
+        let backend = scripted_hot_fork_source_with_script_for_test(
+            QemuTestHotForkOutcome::Forked,
+            vec![ObservableEvent::guest_marker(
+                Icount { retired: 0 },
+                node.clone(),
+                MarkerId::from_name("fault.transport.ready"),
+            )],
+            None,
+            VecDeque::new(),
+            VecDeque::from([QemuTestQuantumBoundary::Paused {
+                at: 50,
+                next_deadline: None,
+            }]),
+        )
+        .expect("scripted backend");
+        let mut nodes = QemuNodeSet::new();
+        nodes.insert(node.clone(), backend);
+
+        // Park at physical tick 50 while scheduler ceiling advances to 5_000.
+        let parked_step = nodes
+            .step_node_to(&node, VirtualTime { ticks: 5_000 })
+            .expect("park at campaign marker");
+        assert_eq!(
+            parked_step.physical_stop,
+            BackendPhysicalStop::CampaignMarker
+        );
+
+        // Deliver a frame while parked at un-rebased scheduler time 4_000 (> 50);
+        // it must be clamped to physical park tick 50 so post-release deliveries
+        // remain non-decreasing.
+        nodes
+            .apply_to_node(
+                &node,
+                &BackendEffect::DeliverInput(crucible_engine::BackendInput {
+                    node: node.clone(),
+                    payload: b"while-parked".to_vec(),
+                }),
+                VirtualTime { ticks: 4_000 },
+            )
+            .expect("deliver input while parked");
+
+        // Release the marker, then deliver a post-release frame at rebased tick 100 (< 4_000).
+        nodes
+            .release_parked_campaign_marker(&node, "fault.transport.ready")
+            .expect("release parked marker");
+        nodes
+            .apply_to_node(
+                &node,
+                &BackendEffect::DeliverInput(crucible_engine::BackendInput {
+                    node: node.clone(),
+                    payload: b"post-release".to_vec(),
+                }),
+                VirtualTime { ticks: 100 },
+            )
+            .expect("deliver post-release input");
+
+        let checkpoint = nodes
+            .node_mut(&node)
+            .expect("node exists")
+            .replay_network_transport_checkpoint()
+            .expect("checkpoint network transport");
+        let delivery_ticks: Vec<u64> = checkpoint
+            .inbound
+            .frames
+            .iter()
+            .map(|frame| frame.delivery_icount)
+            .collect();
+        assert_eq!(delivery_ticks, vec![50, 100]);
     }
 }

@@ -128,12 +128,13 @@ where
                 message: String::from("held union generation exhausted before RUN dispatch"),
             });
         }
-        let maximum_runs =
-            if self.pause_before_live_network_choice && !self.parallel_choice_free_boot {
-                1
-            } else {
-                usize::MAX
-            };
+        let maximum_runs = if self.serial_run_dispatch
+            || (self.pause_before_live_network_choice && !self.parallel_choice_free_boot)
+        {
+            1
+        } else {
+            usize::MAX
+        };
         let maximum_consumers = self
             .loop_impl
             .borrow()
@@ -353,10 +354,16 @@ where
                 }));
             }
             // Physical completion order and registration order are not PICK
-            // order. Release equal-time evidence by canonical node identity.
+            // order. At an equal simulation timestamp, commit non-stopping
+            // peer runs and boundary runs before guest-stop runs so causal
+            // catchup peers settle before the stopping node pauses, then
+            // tie-break by canonical node identity.
             let next = held_runs
                 .iter()
                 .map(|(node, held)| {
+                    let is_guest_stop =
+                        HeldHostStopKind::from_physical_stop(held.completed.step.physical_stop)
+                            .is_some();
                     staged_scheduler
                         .backend_network_output_time(
                             node,
@@ -364,7 +371,7 @@ where
                                 retired: held.completed.step.reached.ticks,
                             },
                         )
-                        .map(|at| (at, node.clone()))
+                        .map(|at| (at, is_guest_stop, node.clone()))
                 })
                 .chain(boundary_runs.iter().map(|(node, held)| {
                     staged_scheduler
@@ -374,13 +381,13 @@ where
                                 retired: held.boundary.stopped().ticks,
                             },
                         )
-                        .map(|at| (at, node.clone()))
+                        .map(|at| (at, false, node.clone()))
                 }))
                 .collect::<Result<Vec<_>, SchedulerError>>()
                 .map_err(|error| self.poison_continuation(error))?
                 .into_iter()
                 .min();
-            let Some((run_time, next_node)) = next else {
+            let Some((run_time, _is_guest_stop, next_node)) = next else {
                 break;
             };
 
@@ -594,9 +601,9 @@ where
             }
 
             if let Some((_, source)) = custody_release {
-                let before_release = staged_scheduler.clone();
+                let before_release = LineageContext::capture(&staged_scheduler);
                 let retain_extension =
-                    !boundary_runs.is_empty() || lineage.context_is_current(&before_release);
+                    !boundary_runs.is_empty() || lineage.context_matches(&before_release);
                 if retain_extension {
                     lineage
                         .ensure_extension_room()
@@ -623,7 +630,7 @@ where
                 // the new configuration and log offset.
                 if retain_extension {
                     lineage
-                        .extend_commit(&before_release, &staged_scheduler, &source)
+                        .extend_commit(before_release, &staged_scheduler, &source)
                         .map_err(|error| self.poison_continuation(error))?;
                 }
                 for held in held_runs.values_mut() {
@@ -683,7 +690,7 @@ where
                         ),
                     }));
                 }
-                let before_settlement = staged_scheduler.clone();
+                let before_settlement = LineageContext::capture(&staged_scheduler);
                 let result = match held_boundary.boundary {
                     super::held_boundary::HeldRunBoundary::Input(boundary) => {
                         resolve_input_boundary(
@@ -741,7 +748,7 @@ where
                     }
                 }
                 lineage
-                    .extend_commit(&before_settlement, &staged_scheduler, &next_node)
+                    .extend_commit(before_settlement, &staged_scheduler, &next_node)
                     .map_err(|error| self.poison_continuation(error))?;
                 held_boundary.run.canonical_lineage = Some(lineage.clone());
                 for held in held_runs.values_mut() {
@@ -817,9 +824,9 @@ where
                 .iter()
                 .map(|event| event.key.clone())
                 .collect();
-            let before_commit = staged_scheduler.clone();
+            let before_commit = LineageContext::capture(&staged_scheduler);
             let retain_extension =
-                !boundary_runs.is_empty() || lineage.context_is_current(&before_commit);
+                !boundary_runs.is_empty() || lineage.context_matches(&before_commit);
             if retain_extension {
                 lineage
                     .ensure_extension_room()
@@ -876,7 +883,7 @@ where
                     let outcome = carry_custody_release(custody_released.take(), outcome);
                     if retain_extension {
                         lineage
-                            .extend_commit(&before_commit, &staged_scheduler, &node)
+                            .extend_commit(before_commit, &staged_scheduler, &node)
                             .map_err(|error| self.poison_continuation(error))?;
                     }
                     for held in held_runs.values_mut() {
@@ -1103,7 +1110,7 @@ where
             Ok(())
         })();
         validation.map_err(|error| self.poison_continuation(error))?;
-        let before_settlement = self.loop_impl.clone();
+        let before_settlement = LineageContext::capture(&self.loop_impl);
         let settlement_source = self
             .preselection
             .as_ref()
@@ -1133,7 +1140,7 @@ where
             })?;
             state
                 .lineage
-                .extend_commit(&before_settlement, &self.loop_impl, &source)
+                .extend_commit(before_settlement, &self.loop_impl, &source)
                 .map_err(|error| self.poison_continuation(error))?;
             for held in state.runs.values_mut() {
                 held.run.canonical_lineage = Some(state.lineage.clone());

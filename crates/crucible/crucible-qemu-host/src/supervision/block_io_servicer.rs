@@ -1367,6 +1367,12 @@ impl QemuLiveBlockIoServicer {
 
         let next_completion_icount = device.next_exact_local_event();
         node_slot.store_device_completion_deadline_tick(next_completion_icount.unwrap_or(0));
+        if inbox.processed > 0 && next_completion_icount.is_some() {
+            node_slot
+                .wake_for_device_io_release()
+                .map_err(DeviceError::from)
+                .map_err(|source| QemuLiveBlockIoServicerError::Device { source })?;
+        }
         Ok(QemuLiveBlockIoIntakeStep {
             processed: inbox.processed,
             write_frames_processed,
@@ -1390,6 +1396,22 @@ impl QemuLiveBlockIoServicer {
         &mut self,
         guest_icount: u64,
     ) -> Result<QemuLiveBlockIoDeliveryStep, QemuLiveBlockIoServicerError> {
+        self.advance_storage_to_with_completions(guest_icount)
+            .map(|(step, _completed_ticks)| step)
+    }
+
+    /// Advances the block device, publishes due responses, and returns each
+    /// delivered response's exact deterministic completion tick.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`QemuLiveBlockIoServicerError::RegionAccess`] for an inaccessible
+    /// response ring or [`QemuLiveBlockIoServicerError::Device`] when time
+    /// regresses, an opportunity remains unresolved, or publication fails.
+    pub fn advance_storage_to_with_completions(
+        &mut self,
+        guest_icount: u64,
+    ) -> Result<(QemuLiveBlockIoDeliveryStep, Vec<u64>), QemuLiveBlockIoServicerError> {
         let Self {
             region,
             device,
@@ -1410,10 +1432,13 @@ impl QemuLiveBlockIoServicer {
         let next_completion_icount = device.next_exact_local_event();
         pair.node_slot
             .store_device_completion_deadline_tick(next_completion_icount.unwrap_or(0));
-        Ok(QemuLiveBlockIoDeliveryStep {
-            delivered: delivery.delivered,
-            next_completion_icount,
-        })
+        Ok((
+            QemuLiveBlockIoDeliveryStep {
+                delivered: delivery.delivered,
+                next_completion_icount,
+            },
+            delivery.delivered_completion_ticks,
+        ))
     }
 
     /// Installs the fully resolved directive for the currently pinned request.

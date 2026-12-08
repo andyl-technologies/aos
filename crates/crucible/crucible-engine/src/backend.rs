@@ -606,9 +606,10 @@ pub struct StepObservation {
     ///
     /// This normally equals the backend's physical instruction count. A
     /// backend that parks earlier because it has a proven exact wake strictly
-    /// beyond the requested ceiling may report that ceiling while retaining the
-    /// physical park point in [`AdvanceOutcome::Paused`]. A guest selectable or
-    /// campaign marker always reports its authenticated physical pause tick.
+    /// beyond the requested ceiling, or because it is parked at a multi-VM
+    /// campaign marker barrier awaiting peer arrival, may report that ceiling
+    /// while retaining the physical park point in [`AdvanceOutcome::Paused`].
+    /// A guest selectable always reports its authenticated physical pause tick.
     pub reached: VirtualTime,
     /// Low-level backend advancement result.
     pub outcome: AdvanceOutcome,

@@ -55,6 +55,7 @@ pub struct Engine<L> {
     pub(super) breakpoints: BreakpointSet,
     pub(super) quantum_loop: L,
     pub(super) frontier: VirtualTime,
+    pub(super) event_log_floor: usize,
     pub(super) event_log_len: usize,
     pub(super) quanta: u64,
     pub(super) pending_control: Vec<ControlOperation>,
@@ -94,6 +95,7 @@ impl<L> Engine<L> {
             breakpoints: BreakpointSet::new(),
             quantum_loop,
             frontier: VirtualTime::default(),
+            event_log_floor: 0,
             event_log_len: 0,
             quanta: 0,
             pending_control: Vec::new(),
@@ -160,6 +162,7 @@ impl<L> Engine<L> {
             breakpoints: BreakpointSet::new(),
             quantum_loop,
             frontier: checkpoint.virtual_time,
+            event_log_floor: u64_to_usize(runtime.event_log.events),
             event_log_len: u64_to_usize(runtime.event_log.events),
             quanta: 0,
             pending_control: Vec::new(),
@@ -200,7 +203,10 @@ impl<L> Engine<L> {
         mut graph: TemporalGraph,
         quantum_loop: L,
         checkpoint: ContentHash,
-    ) -> Result<Self, SessionError> {
+    ) -> Result<Self, SessionError>
+    where
+        L: QuantumLoop,
+    {
         let checkpoint_record =
             graph
                 .checkpoint_record(checkpoint)
@@ -215,7 +221,11 @@ impl<L> Engine<L> {
                 .ok_or(SessionError::Engine(EngineError::CheckpointNotRecorded {
                     checkpoint,
                 }))?;
-        let resumed = graph.resume_checkpoint(checkpoint)?;
+        let mut resumed = graph.resume_checkpoint(checkpoint)?;
+        let loop_offset = quantum_loop.current_event_log_offset();
+        if resumed.runtime.event_log.events == 0 && loop_offset.events > 0 {
+            resumed.runtime.event_log = loop_offset;
+        }
         Ok(Self::from_realized_checkpoint(
             configuration,
             graph,

@@ -2,8 +2,43 @@
 
 use super::*;
 
+impl ProductionVmLifecycleLoop {
+    /// Synchronously tears down processes, leases, and storage when a retained
+    /// hot-fork source world is dropped.
+    ///
+    /// Unlike relying on `LinuxQemuAttemptHostOwner::drop`'s detached
+    /// quarantine worker, running synchronous shutdown and forced node drop
+    /// guarantees that attempt storage directories are removed before the
+    /// owning process exits even when one source child already died.
+    pub(in crate::vm_lifecycle) fn shutdown_for_source_drop(&mut self) {
+        if QuantumLoop::shutdown(self).is_err() {
+            if let Some(paging) = self.authority.ram_paging.take() {
+                paging.shutdown();
+            }
+            self.authority.inner.backend_mut().drop_all_nodes();
+            let _ = self.finish_all_reaped_node_leases();
+            self.authority.retained_hot_fork_disk_owners.clear();
+            let _ = self.authority.node_launcher.finish();
+        }
+    }
+}
+
 impl QuantumLoop for ProductionVmLifecycleLoop {
     fn drive_quantum(&mut self, request: QuantumRequest) -> Result<QuantumOutcome, SchedulerError> {
+        if let Some(paging) = self.authority.ram_paging.as_ref() {
+            for (node, state) in &self.arena.node_service_states {
+                if *state == ProductionNodeServiceState::Running {
+                    paging.ensure_node_runnable(node).map_err(|error| {
+                        SchedulerError::BoundaryViolation {
+                            message: format!(
+                                "cannot drive quantum for `{}` with unrestored paged RAM: {error}",
+                                node.name
+                            ),
+                        }
+                    })?;
+                }
+            }
+        }
         let report = self.transients.runtime_progress.begin();
         if report {
             self.report_runtime_progress("before-quantum");
@@ -43,6 +78,10 @@ impl QuantumLoop for ProductionVmLifecycleLoop {
             });
         }
         result
+    }
+
+    fn current_event_log_offset(&self) -> crucible_engine::EventLogOffset {
+        self.authority.inner.loop_impl().event_log_offset()
     }
 
     fn backend_step_ceiling(
@@ -520,6 +559,9 @@ impl QuantumLoop for ProductionVmLifecycleLoop {
         });
         let prior_node_lease_cleanup_failure = self.authority.node_lease_cleanup_failed;
         let shutdown = self.authority.inner.shutdown();
+        if let Some(paging) = self.authority.ram_paging.take() {
+            paging.shutdown();
+        }
         let lease_shutdown = if shutdown.is_ok() {
             self.finish_all_reaped_node_leases()
         } else {

@@ -949,8 +949,110 @@ pub trait ConditionEvaluator: condition_evaluator_sealed::Sealed {
 }
 
 pub(super) mod condition_evaluator_sealed {
-    pub trait Sealed {}
+    use std::fmt;
+
+    use super::ObservableEvent;
+
+    enum ObservedCollectionInner<'log, T, const N: usize> {
+        Slice(&'log [T]),
+        Chunked(&'log crate::chunked_vec::ChunkedVec<T, N>),
+    }
+
+    pub struct ObservedCollection<'log, T, const N: usize>(ObservedCollectionInner<'log, T, N>);
+
+    impl<'log, T, const N: usize> ObservedCollection<'log, T, N> {
+        pub(in crate::trigger) const fn from_slice(slice: &'log [T]) -> Self {
+            Self(ObservedCollectionInner::Slice(slice))
+        }
+
+        pub(in crate::trigger) const fn from_chunked(
+            chunked: &'log crate::chunked_vec::ChunkedVec<T, N>,
+        ) -> Self {
+            Self(ObservedCollectionInner::Chunked(chunked))
+        }
+
+        pub(in crate::trigger) fn len(self) -> usize {
+            match self.0 {
+                ObservedCollectionInner::Slice(slice) => slice.len(),
+                ObservedCollectionInner::Chunked(chunked) => chunked.len(),
+            }
+        }
+
+        pub(in crate::trigger) fn iter(self) -> crate::chunked_vec::ChunkedVecIter<'log, T> {
+            match self.0 {
+                ObservedCollectionInner::Slice(slice) => {
+                    crate::chunked_vec::ChunkedVecIter::from_slice(slice)
+                }
+                ObservedCollectionInner::Chunked(chunked) => chunked.iter(),
+            }
+        }
+
+        pub(in crate::trigger) fn iter_from(
+            self,
+            start: usize,
+        ) -> crate::chunked_vec::ChunkedVecIter<'log, T> {
+            match self.0 {
+                ObservedCollectionInner::Slice(slice) => {
+                    let tail = slice.get(start..).unwrap_or(&[]);
+                    crate::chunked_vec::ChunkedVecIter::from_slice(tail)
+                }
+                ObservedCollectionInner::Chunked(chunked) => chunked.iter_from(start),
+            }
+        }
+    }
+
+    impl<'log, T: Clone, const N: usize> ObservedCollection<'log, T, N> {
+        pub(in crate::trigger) fn as_slice(self) -> &'log [T] {
+            match self.0 {
+                ObservedCollectionInner::Slice(slice) => slice,
+                ObservedCollectionInner::Chunked(chunked) => chunked.as_slice(),
+            }
+        }
+    }
+
+    impl<T, const N: usize> Clone for ObservedCollection<'_, T, N> {
+        fn clone(&self) -> Self {
+            *self
+        }
+    }
+
+    impl<T, const N: usize> Copy for ObservedCollection<'_, T, N> {}
+
+    impl<T, const N: usize> Clone for ObservedCollectionInner<'_, T, N> {
+        fn clone(&self) -> Self {
+            *self
+        }
+    }
+
+    impl<T, const N: usize> Copy for ObservedCollectionInner<'_, T, N> {}
+
+    impl<T: fmt::Debug, const N: usize> fmt::Debug for ObservedCollection<'_, T, N> {
+        fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            formatter.debug_list().entries(self.iter()).finish()
+        }
+    }
+
+    impl<T: PartialEq, const N: usize> PartialEq for ObservedCollection<'_, T, N> {
+        fn eq(&self, other: &Self) -> bool {
+            self.len() == other.len() && self.iter().eq(other.iter())
+        }
+    }
+
+    impl<T: Eq, const N: usize> Eq for ObservedCollection<'_, T, N> {}
+
+    pub trait Sealed {
+        fn observable_events_collection(&self) -> ObservedCollection<'_, ObservableEvent, 128> {
+            ObservedCollection::from_slice(&[])
+        }
+
+        fn observable_events_at_start(&self, at: super::VirtualTime) -> usize {
+            let _ = at;
+            0
+        }
+    }
 }
+
+pub(super) use condition_evaluator_sealed::ObservedCollection;
 
 /// Error returned when constructing a deterministic condition-evaluation prefix.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1068,6 +1170,63 @@ impl fmt::Display for ConditionEvaluationError {
 
 impl Error for ConditionEvaluationError {}
 
+/// Tracks the contiguous tail of monotonic observable events at the latest timestamp.
+///
+/// When observable timestamps are non-decreasing (the normal scheduler order),
+/// boundary predicates checking `event.at() == at` only scan from
+/// `last_at_start` instead of scanning the entire historical log. Any
+/// out-of-order timestamp disables the shortcut and falls back to index 0 so
+/// predicate semantics remain exact in every case.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct ObservableTimeTailIndex {
+    monotonic: bool,
+    last_at: Option<VirtualTime>,
+    last_at_start: usize,
+}
+
+impl ObservableTimeTailIndex {
+    pub(super) const fn new() -> Self {
+        Self {
+            monotonic: true,
+            last_at: None,
+            last_at_start: 0,
+        }
+    }
+
+    pub(super) fn record_event(&mut self, index: usize, at: VirtualTime) {
+        if !self.monotonic {
+            return;
+        }
+        match self.last_at {
+            None => {
+                self.last_at = Some(at);
+                self.last_at_start = index;
+            }
+            Some(last) if at > last => {
+                self.last_at = Some(at);
+                self.last_at_start = index;
+            }
+            Some(last) if at == last => {}
+            Some(_) => {
+                self.monotonic = false;
+                self.last_at_start = 0;
+            }
+        }
+    }
+
+    pub(super) const fn start_index_for_at(self, at: VirtualTime, total_len: usize) -> usize {
+        if !self.monotonic {
+            return 0;
+        }
+        match self.last_at {
+            None => total_len,
+            Some(last) if at.ticks > last.ticks => total_len,
+            Some(last) if at.ticks == last.ticks => self.last_at_start,
+            Some(_) => 0,
+        }
+    }
+}
+
 /// Observable event-log prefix visible at one deterministic evaluation point.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ConditionEventLogPrefix {
@@ -1075,13 +1234,14 @@ pub struct ConditionEventLogPrefix {
     pub(super) base_sequence: u64,
     pub(super) event_log_offset: EventLogOffset,
     pub(super) prefix_offsets: BTreeMap<u64, EventLogOffset>,
-    pub(super) scheduler_entries: Vec<SchedulerEventLogEntry>,
+    pub(super) scheduler_entries: crate::chunked_vec::ChunkedVec<SchedulerEventLogEntry, 64>,
     last_black_box_observation: Option<(u64, VirtualTime)>,
-    pub(super) observable_events: Vec<ObservableEvent>,
+    pub(super) observable_events: crate::chunked_vec::ChunkedVec<ObservableEvent, 128>,
+    pub(super) observable_tail_index: ObservableTimeTailIndex,
     pub(super) black_box_observation_kinds: BTreeSet<BlackBoxObservationKind>,
     pub(super) event_firings: BTreeMap<EventId, VirtualTime>,
     pub(super) timer_fires: BTreeMap<TimerId, VirtualTime>,
-    pub(super) ordering_facts: Vec<ObservedOrderingFact>,
+    pub(super) ordering_facts: crate::chunked_vec::ChunkedVec<ObservedOrderingFact, 128>,
 }
 
 impl ConditionEventLogPrefix {
@@ -1093,13 +1253,14 @@ impl ConditionEventLogPrefix {
             base_sequence: 0,
             event_log_offset: EventLogOffset::default(),
             prefix_offsets: BTreeMap::new(),
-            scheduler_entries: Vec::new(),
+            scheduler_entries: crate::chunked_vec::ChunkedVec::new(),
             last_black_box_observation: None,
-            observable_events: Vec::new(),
+            observable_events: crate::chunked_vec::ChunkedVec::new(),
+            observable_tail_index: ObservableTimeTailIndex::new(),
             black_box_observation_kinds: BTreeSet::new(),
             event_firings: BTreeMap::new(),
             timer_fires: BTreeMap::new(),
-            ordering_facts: Vec::new(),
+            ordering_facts: crate::chunked_vec::ChunkedVec::new(),
         }
     }
 
@@ -1285,7 +1446,39 @@ impl ConditionEventLogPrefix {
     /// Returns observable event-log entries visible at [`Self::point`].
     #[must_use]
     pub fn observable_events(&self) -> &[ObservableEvent] {
-        &self.observable_events
+        self.observable_events.as_slice()
+    }
+
+    /// Iterates over observable event-log entries without materializing a flat slice.
+    pub(crate) fn observable_events_iter(
+        &self,
+    ) -> crate::chunked_vec::ChunkedVecIter<'_, ObservableEvent> {
+        self.observable_events.iter()
+    }
+
+    /// Iterates over observable event-log entries starting at `start` in O(1) setup time.
+    pub(crate) fn observable_events_iter_from(
+        &self,
+        start: usize,
+    ) -> crate::chunked_vec::ChunkedVecIter<'_, ObservableEvent> {
+        self.observable_events.iter_from(start)
+    }
+
+    /// Returns the number of observable events recorded in this prefix.
+    pub(crate) const fn observable_events_len(&self) -> usize {
+        self.observable_events.len()
+    }
+
+    /// Returns the number of scheduler entries recorded in this prefix.
+    pub(crate) const fn scheduler_entries_len(&self) -> usize {
+        self.scheduler_entries.len()
+    }
+
+    /// Returns the canonical content hash of the scheduler entry at `index`, if in bounds.
+    pub(crate) fn scheduler_entry_hash_at(&self, index: usize) -> Option<ContentHash> {
+        self.scheduler_entries
+            .get(index)
+            .map(SchedulerEventLogEntry::content_hash)
     }
 
     /// Returns the required black-box observation categories present in this prefix.
@@ -1297,7 +1490,7 @@ impl ConditionEventLogPrefix {
     /// Returns cross-node ordering facts visible at [`Self::point`].
     #[must_use]
     pub fn ordering_facts(&self) -> &[ObservedOrderingFact] {
-        &self.ordering_facts
+        self.ordering_facts.as_slice()
     }
 
     /// Returns a read-only observed-state view materialized from this checked prefix.
@@ -1306,8 +1499,9 @@ impl ConditionEventLogPrefix {
         ObservedState {
             point: self.point,
             event_log_offset: self.event_log_offset,
-            observable_events: &self.observable_events,
-            ordering_facts: &self.ordering_facts,
+            observable_events: ObservedCollection::from_chunked(&self.observable_events),
+            observable_tail_index: self.observable_tail_index,
+            ordering_facts: ObservedCollection::from_chunked(&self.ordering_facts),
         }
     }
 }
@@ -1322,8 +1516,9 @@ impl ConditionEventLogPrefix {
 pub struct ObservedState<'log> {
     pub(super) point: EventEvaluationPoint,
     pub(super) event_log_offset: EventLogOffset,
-    pub(super) observable_events: &'log [ObservableEvent],
-    pub(super) ordering_facts: &'log [ObservedOrderingFact],
+    pub(super) observable_events: ObservedCollection<'log, ObservableEvent, 128>,
+    pub(super) observable_tail_index: ObservableTimeTailIndex,
+    pub(super) ordering_facts: ObservedCollection<'log, ObservedOrderingFact, 128>,
 }
 
 impl<'log> ObservedState<'log> {
@@ -1348,13 +1543,30 @@ impl<'log> ObservedState<'log> {
     /// Returns black-box observable events in deterministic log order.
     #[must_use]
     pub fn observable_events(self) -> &'log [ObservableEvent] {
-        self.observable_events
+        self.observable_events.as_slice()
+    }
+
+    /// Iterates over black-box observable events in deterministic log order
+    /// without materializing a contiguous slice.
+    pub fn observable_events_iter(
+        self,
+    ) -> impl Iterator<Item = &'log ObservableEvent> + DoubleEndedIterator + ExactSizeIterator {
+        self.observable_events.iter()
     }
 
     /// Returns scheduler ordering facts in deterministic log order.
     #[must_use]
     pub fn ordering_facts(self) -> &'log [ObservedOrderingFact] {
-        self.ordering_facts
+        self.ordering_facts.as_slice()
+    }
+
+    /// Iterates over scheduler ordering facts in deterministic log order
+    /// without materializing a contiguous slice.
+    pub fn ordering_facts_iter(
+        self,
+    ) -> impl Iterator<Item = &'log ObservedOrderingFact> + DoubleEndedIterator + ExactSizeIterator
+    {
+        self.ordering_facts.iter()
     }
 }
 

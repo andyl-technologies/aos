@@ -336,18 +336,22 @@ impl QemuNodeSetPreparedHotForkSource<'_> {
 impl QemuNodeSet {
     /// Re-adopts one reconstructed child as a fresh template source.
     ///
-    /// The operation preserves the process and current plugin generation while
-    /// consuming inherited staging records. A separate preparation must still
+    /// The operation pauses the child at its exact boundary if needed,
+    /// preserves the process and current plugin generation while consuming
+    /// inherited staging records, and optionally rebinds the child's working
+    /// directory to `working_directory`. A separate preparation must still
     /// revalidate every supported barrier before descendant resource staging.
     ///
     /// # Errors
     ///
     /// Returns [`BackendError`] when the node is absent, is not one active
-    /// reconstructed generation, or changes identity during re-adoption.
+    /// reconstructed generation, cannot pause at the exact boundary, or
+    /// changes identity during re-adoption.
     #[cfg(target_os = "linux")]
     pub fn adopt_hot_fork_child_as_template_source(
         &mut self,
         node: &NodeId,
+        working_directory: Option<std::os::fd::OwnedFd>,
     ) -> Result<u64, BackendError> {
         let process = self.process_identity(node)?;
         let backend = self.node_mut(node)?;
@@ -374,8 +378,14 @@ impl QemuNodeSet {
             });
         }
 
+        backend
+            .pause_for_hot_fork_template()
+            .map_err(|error| BackendError::Rejected {
+                message: format!("pause reconstructed hot-fork child at exact boundary: {error}"),
+            })?;
+
         let adopted = backend
-            .adopt_hot_fork_child_as_template_source()
+            .adopt_hot_fork_child_as_template_source(working_directory)
             .map_err(|error| BackendError::Rejected {
                 message: format!("adopt hot-fork child as template source: {error}"),
             })?;

@@ -104,7 +104,7 @@ pub(super) fn run_imported_canonical_branch(
             .arg(deployment)
             .args(["campaign", "finding-bundle", "branch"])
             .arg(&bundle)
-            .args(["--value", "safe", "--output"])
+            .args(["--value", "safe", "--timeout-seconds", "900", "--output"])
             .arg(&output),
         "execute canonical finding branch from copied bundle",
     )?;

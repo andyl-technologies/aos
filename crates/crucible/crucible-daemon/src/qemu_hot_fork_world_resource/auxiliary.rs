@@ -118,7 +118,15 @@ where
         let Some(handle) = handle else {
             return Ok(None);
         };
-        if handle.resources != resources || !handle.cancellation.same_incarnation(cancellation) {
+        // Auxiliary private replays (for example automatic finding reduction)
+        // receive the attempt's remaining quantum budget from
+        // `AttemptExecutionContext::process_resources()` while reusing the
+        // primary guard's aggregate physical envelope and quantum counter.
+        let same_physical_contract = handle.resources.maximum_vcpus() == resources.maximum_vcpus()
+            && handle.resources.maximum_resident_bytes() == resources.maximum_resident_bytes()
+            && handle.resources.maximum_disk_bytes() == resources.maximum_disk_bytes()
+            && resources.maximum_execution_quanta() <= handle.resources.maximum_execution_quanta();
+        if !same_physical_contract || !handle.cancellation.same_incarnation(cancellation) {
             return Err(world_resource_error(
                 "hot-fork world auxiliary request differs from the admitted attempt contract",
             ));
@@ -126,7 +134,7 @@ where
         let state = handle.state.upgrade().ok_or_else(|| {
             world_resource_error("hot-fork world auxiliary aggregate owner was released")
         })?;
-        auxiliary_guard_from_state(state, handle.resources, handle.cancellation).map(Some)
+        auxiliary_guard_from_state(state, resources, handle.cancellation).map(Some)
     }
 }
 

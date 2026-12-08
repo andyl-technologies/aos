@@ -175,16 +175,37 @@ fn drive_modeled_attempt_inner(
         ));
     }
 
+    let mut network_fault_tracker = NetworkFaultMarkerTracker::from_entries(&event_log);
+    let mut resolved_network_branches = input.signal_fault_replay().network_branches().to_vec();
     let initial_choice_count = discoveries.discoveries.len();
-    discover_initial_network_fault_choice(
+    let initial_network_entries = discover_or_resolve_initial_network_fault_choice(
         lifecycle,
         input,
-        &configuration,
-        &event_log,
+        &mut configuration,
+        &network_fault_tracker,
+        &mut resolved_network_branches,
         terminal_at,
         terminal_quiescence.as_ref(),
         &mut discoveries,
+        replay_target.is_some(),
     )?;
+    if !initial_network_entries.is_empty() {
+        observed_event_count = observed_event_count
+            .checked_add(initial_network_entries.len())
+            .ok_or(AttemptWorkerFailure::Terminal(
+                QemuFreshModeledDriverError::LimitExceeded {
+                    limit: "fresh-campaign-event-log-entry-count",
+                },
+            ))?;
+        let prev_event_log_len = event_log.len();
+        append_event_entries(
+            &mut event_log,
+            &mut event_log_bytes,
+            initial_network_entries,
+        )
+        .map_err(AttemptWorkerFailure::Terminal)?;
+        network_fault_tracker.observe_entries(&event_log[prev_event_log_len..]);
+    }
     if replay_target.is_none()
         && input.attempt().stop().accepts_next_choice()
         && discoveries.discoveries.len() > initial_choice_count
@@ -225,8 +246,10 @@ fn drive_modeled_attempt_inner(
                 limit: "fresh-campaign-event-log-entry-count",
             },
         ))?;
+    let prev_event_log_len = event_log.len();
     append_event_entries(&mut event_log, &mut event_log_bytes, initial_reply_entries)
         .map_err(AttemptWorkerFailure::Terminal)?;
+    network_fault_tracker.observe_entries(&event_log[prev_event_log_len..]);
     if replay_target.is_some_and(|target| {
         target.matches(&configuration, completed_quanta, terminal_at, &event_log)
     }) {
@@ -318,6 +341,7 @@ fn drive_modeled_attempt_inner(
             AttemptWorkerFailure::Terminal(QemuFreshModeledDriverError::ResourceRefusal(error))
         })?;
         let quantum_start_completed_quanta = completed_quanta;
+        let quantum_start_discoveries_len = discoveries.discoveries.len();
         let mut outcome = lifecycle
             .drive_quantum(QuantumRequest {
                 configuration: configuration.clone(),
@@ -342,13 +366,15 @@ fn drive_modeled_attempt_inner(
             ));
         }
 
-        discover_quantum_network_fault_choice(
+        let pending_default_network_fault = discover_quantum_network_fault_choice(
             lifecycle,
             input,
-            &event_log,
+            &network_fault_tracker,
+            &resolved_network_branches,
             &mut outcome,
             was_parallel_boot,
             &discoveries,
+            replay_target.is_some(),
         )?;
 
         // This notice requires a scheduler-owned marker in a completed quantum.
@@ -372,9 +398,38 @@ fn drive_modeled_attempt_inner(
                     .is_some()
                 || fallback_reached;
             if higher_priority_stop {
-                outcome = lifecycle
-                    .settle_live_network_preselection()
-                    .map_err(classify_scheduler_error)?;
+                let mut settled_any = false;
+                while lifecycle.live_network_preselection().is_some() {
+                    let settled = lifecycle
+                        .settle_live_network_preselection()
+                        .map_err(classify_scheduler_error)?;
+                    if settled_any {
+                        outcome.configuration = settled.configuration;
+                        outcome.frontier = settled.frontier;
+                        outcome.decisions.extend(settled.decisions);
+                        outcome
+                            .discovered_choices
+                            .extend(settled.discovered_choices);
+                        outcome.event_log_entries.extend(settled.event_log_entries);
+                        if settled.advanced_node.is_some() {
+                            outcome.advanced_node = settled.advanced_node;
+                        }
+                        outcome.scheduler_quiescence = settled.scheduler_quiescence;
+                    } else {
+                        outcome = settled;
+                        settled_any = true;
+                    }
+                }
+                let next_completed_quanta = lifecycle.completed_quanta();
+                if next_completed_quanta < completed_quanta {
+                    return Err(AttemptWorkerFailure::Terminal(
+                        QemuFreshModeledDriverError::QuantumCounterRegressed {
+                            before: completed_quanta,
+                            after: next_completed_quanta,
+                        },
+                    ));
+                }
+                completed_quanta = next_completed_quanta;
             } else {
                 if outcome.configuration != choice.parent
                     || !outcome.discovered_choices.contains(&choice.discovery)
@@ -471,6 +526,17 @@ fn drive_modeled_attempt_inner(
             None
         };
         if terminal_stop.is_none() && policy_stop.is_none() && observation_stop.is_none() {
+            if let Some(selectable) = pending_default_network_fault {
+                let entries = resolve_default_network_fault_choice(
+                    lifecycle,
+                    input,
+                    selectable,
+                    &mut discoveries,
+                    &mut resolved_network_branches,
+                    &mut outcome.configuration,
+                )?;
+                outcome.event_log_entries.extend(entries);
+            }
             resolve_pending_guest_choices(
                 lifecycle,
                 input,
@@ -479,7 +545,7 @@ fn drive_modeled_attempt_inner(
                 &mut discoveries,
             )?;
         }
-        let stop = if let Some(stop) = terminal_stop {
+        let mut stop = if let Some(stop) = terminal_stop {
             Some(stop)
         } else if policy_stop.is_some() {
             policy_stop
@@ -498,6 +564,22 @@ fn drive_modeled_attempt_inner(
             reached_requested_stop(input.attempt().stop(), &evidence)
                 .map_err(AttemptWorkerFailure::Terminal)?
         };
+        if stop.is_none()
+            && quantum_quiesced_without_progress(
+                lifecycle,
+                &outcome,
+                &configuration,
+                terminal_at,
+                quantum_start_completed_quanta,
+                completed_quanta,
+                quantum_start_discoveries_len,
+                discoveries.discoveries.len(),
+                preselection_handoff.is_some(),
+                matches!(input.attempt().stop().primary(), StopCondition::Terminal),
+            )?
+        {
+            stop = Some(ModeledStop::TerminalPassed);
+        }
         observed_event_count = observed_event_count
             .checked_add(outcome.event_log_entries.len())
             .ok_or(AttemptWorkerFailure::Terminal(
@@ -514,6 +596,7 @@ fn drive_modeled_attempt_inner(
             Some(ModeledStop::BoundedPrimaryReached { stop, .. })
                 if stop.primary().accepts_next_choice()
         );
+        let prev_event_log_len = event_log.len();
         configuration = append_quantum(
             &mut event_log,
             &mut event_log_bytes,
@@ -523,6 +606,7 @@ fn drive_modeled_attempt_inner(
             retain_environment_fault_discoveries,
             outcome,
         )?;
+        network_fault_tracker.observe_entries(&event_log[prev_event_log_len..]);
         if let Some(target) = replay_target {
             if target.matches(&configuration, completed_quanta, terminal_at, &event_log) {
                 require_settled_network(lifecycle)?;
@@ -556,6 +640,17 @@ fn drive_modeled_attempt_inner(
             }
         }
         let Some(stop) = stop else {
+            if replay_target.is_none()
+                && !configuration.is_genesis()
+                && matches!(context.start_mode(), AttemptStartMode::Execute)
+                && let Ok(event_count) = u64::try_from(event_log.len())
+            {
+                lifecycle.observe_pre_failure_checkpoint_boundary(
+                    &configuration,
+                    &discoveries.discoveries,
+                    event_count,
+                );
+            }
             if checkpoint_is_ready(lifecycle, context)? {
                 return Ok(QemuFreshDriveOutcome::CheckpointRequested(
                     QemuCheckpointChoiceProvenance::new(configuration, discoveries.discoveries),
@@ -630,5 +725,64 @@ fn modeled_stop_outcome(
     }
     Ok(QemuFreshDriveOutcome::CheckpointRequested(
         pending.into_checkpoint_choices(),
+    ))
+}
+
+// crucible-lint: allow rust-allow -- local exception is documented at the allow site.
+#[allow(clippy::too_many_arguments)]
+fn quantum_quiesced_without_progress(
+    lifecycle: &(impl QemuModeledAttemptLifecycle + ?Sized),
+    outcome: &QuantumOutcome,
+    previous_configuration: &Configuration,
+    previous_frontier: VirtualTime,
+    quantum_start_completed_quanta: u64,
+    completed_quanta: u64,
+    quantum_start_discoveries_len: usize,
+    discoveries_len: usize,
+    has_preselection_handoff: bool,
+    allow_time_limit_terminal: bool,
+) -> Result<bool, AttemptWorkerFailure<QemuFreshModeledDriverError>> {
+    let made_no_progress = completed_quanta == quantum_start_completed_quanta
+        && outcome.advanced_node.is_none()
+        && outcome.resolved_events.is_empty()
+        && outcome.decisions.is_empty()
+        && outcome.discovered_choices.is_empty()
+        && outcome.event_log_entries.is_empty()
+        && outcome.frontier <= previous_frontier
+        && outcome.configuration == *previous_configuration
+        && discoveries_len == quantum_start_discoveries_len
+        && !has_preselection_handoff
+        && lifecycle.live_network_preselection().is_none()
+        && !lifecycle.has_held_host_stop()
+        && lifecycle.pending_network_output_count() == 0;
+    if !made_no_progress {
+        return Ok(false);
+    }
+
+    let is_quiescent = outcome
+        .scheduler_quiescence
+        .as_ref()
+        .is_some_and(SchedulerQuiescence::is_quiescent);
+    if is_quiescent {
+        return Ok(true);
+    }
+
+    if !lifecycle
+        .reached_time_limit()
+        .map_err(classify_scheduler_error)?
+    {
+        return Ok(false);
+    }
+
+    if allow_time_limit_terminal {
+        return Ok(true);
+    }
+
+    Err(AttemptWorkerFailure::Terminal(
+        QemuFreshModeledDriverError::Scheduler(SchedulerError::BoundaryViolation {
+            message: String::from(
+                "scheduler reached virtual time limit without satisfying the requested stop condition",
+            ),
+        }),
     ))
 }

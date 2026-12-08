@@ -239,15 +239,17 @@ impl<L> Engine<L> {
         event_log: &[SchedulerEventLogEntry],
     ) -> Result<(), SessionError> {
         let current_event_log_len = usize_to_u64(self.event_log_len);
-        if event_log.len() != self.event_log_len {
+        let expected_suffix_len = self.event_log_len.saturating_sub(self.event_log_floor);
+        if event_log.len() != expected_suffix_len {
             return Err(SessionError::EventLogOffsetMismatch {
                 current: current_event_log_len,
                 emitted: 0,
-                next: usize_to_u64(event_log.len()),
+                next: usize_to_u64(self.event_log_floor.saturating_add(event_log.len())),
             });
         }
+        let floor = usize_to_u64(self.event_log_floor);
         for (index, entry) in event_log.iter().enumerate() {
-            let expected_sequence = usize_to_u64(index);
+            let expected_sequence = floor.saturating_add(usize_to_u64(index));
             if entry.sequence() != expected_sequence {
                 return Err(SessionError::EventLogOffsetMismatch {
                     current: current_event_log_len,

@@ -33,6 +33,7 @@ use debug_policy::private_gateway_listener_request;
 #[cfg(test)]
 use debug_policy::trusted_debug_listener;
 use host_concurrent::merge_host_concurrent_outcomes;
+pub(super) use signal_fault_boundary::sync_node_fault_time_offset;
 pub(super) const MAX_PRODUCTION_QEMU_HOST_WORKERS: usize = 64;
 
 pub(super) struct PendingHeldHostOutcomes {
@@ -46,6 +47,18 @@ pub(super) struct PendingLiveNetworkPrefix {
     appends: Vec<SchedulerEventLogAppend>,
     pub(super) discoveries: Vec<crucible_engine::campaign::ChoiceDiscovery>,
     signal_fault_frontier_start: usize,
+}
+
+#[cfg(test)]
+impl PendingLiveNetworkPrefix {
+    pub(super) fn empty_for_test(signal_fault_frontier_start: usize) -> Self {
+        Self {
+            decisions: Vec::new(),
+            appends: Vec::new(),
+            discoveries: Vec::new(),
+            signal_fault_frontier_start,
+        }
+    }
 }
 pub(in crate::vm_lifecycle) use lifecycle::map_journal_limit;
 pub(super) use lifecycle::{
@@ -146,8 +159,7 @@ impl ProductionVmLifecycleLoop {
                         .authority
                         .inner
                         .loop_impl()
-                        .search_frontiers()
-                        .len(),
+                        .search_frontiers_len(),
                 };
                 if self.authority.inner.live_network_preselection().is_some() {
                     self.transients.pending_live_network_prefix = Some(prefix);
@@ -189,7 +201,7 @@ impl ProductionVmLifecycleLoop {
         let operation = (|| {
             self.reconcile_indeterminate_debug_ownership()?;
             let signal_fault_frontier_start =
-                self.authority.inner.loop_impl().search_frontiers().len();
+                self.authority.inner.loop_impl().search_frontiers_len();
             let mut pre_quantum_appends = Vec::new();
             if let Some(append) = self.settle_genesis_entrypoints()? {
                 pre_quantum_appends.push(append);
@@ -251,8 +263,7 @@ impl ProductionVmLifecycleLoop {
                         .authority
                         .inner
                         .loop_impl()
-                        .search_frontiers()
-                        .len(),
+                        .search_frontiers_len(),
                 });
                 prepend_event_log_appends(&mut outcome, pre_quantum_appends);
                 outcome.scheduler_quiescence = Some(self.authority.inner.loop_impl().quiescence()?);
@@ -570,27 +581,47 @@ impl ProductionVmLifecycleLoop {
                     });
                 }
             }
-            let effective_max_host_workers =
-                if construction::shared_multi_node_fault_coordinators_active(
+            let shared_fault_coordinators =
+                construction::shared_multi_node_fault_coordinators_active(
                     self.authority.inner.backend().len(),
                     &self.inputs.block_bindings,
                     &self.inputs.ninep_bindings,
                     &self.arena.node_service_states,
                     self.inputs.source.world().fault_topology(),
-                ) {
-                    // Cross-node block/9p coordinators and storage arrays share
-                    // mutex-guarded fault runtime, cursor, journal, and device state.
-                    // Serializing host workers in canonical node order eliminates
-                    // OS-thread lock-arrival races.
-                    1
-                } else {
-                    self.authority
-                        .inner
-                        .backend()
-                        .len()
-                        .min(self.inputs.config.maximum_host_workers)
-                        .clamp(1, MAX_PRODUCTION_QEMU_HOST_WORKERS)
-                };
+                );
+            let effective_max_host_workers = if shared_fault_coordinators {
+                // Cross-node block/9p coordinators and storage arrays share
+                // mutex-guarded fault runtime, cursor, journal, and device state.
+                // Serializing host workers in canonical node order eliminates
+                // OS-thread lock-arrival races.
+                1
+            } else {
+                self.authority
+                    .inner
+                    .backend()
+                    .len()
+                    .min(self.inputs.config.maximum_host_workers)
+                    .clamp(1, MAX_PRODUCTION_QEMU_HOST_WORKERS)
+            };
+            // Dispatch one node RUN per quantum when shared multi-node fault
+            // coordinators or an active signal fault plan are present, or when
+            // host workers are serialized with selectables active, so verify
+            // and replay execute identical per-node signal boundaries without
+            // outrunning siblings or leaving unpublished held_runs.
+            let signal_plan_active = !self
+                .inputs
+                .source
+                .plan()
+                .fault_signals()
+                .programs()
+                .is_empty();
+            let serial_dispatch = shared_fault_coordinators
+                || signal_plan_active
+                || (effective_max_host_workers == 1
+                    && !self.inputs.source.selectables().declarations().is_empty());
+            self.authority
+                .inner
+                .set_serial_run_dispatch(serial_dispatch);
             let concurrent = crucible_session::drive_engine_concurrent_quantum(
                 &mut self.authority.inner,
                 request,

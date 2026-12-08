@@ -293,11 +293,16 @@ pub(crate) fn run_local_qemu_verify_workflow(
     for reduction in &verify_plan.reductions {
         let mut run_plan =
             verify_run_invocation_plan(seeded_scenario.clone(), request_seed, reduction.clone());
+        run_plan.campaign_deployment = verify_plan.campaign_deployment.clone();
         run_plan.startup_commands = vec![SessionCommandKind::Start, SessionCommandKind::Continue];
         run_plan.initial_control_commands = vec![SessionCommandKind::Query];
         run_plan.collect_execution_fingerprints = false;
-        let (lifecycle, preemption_evidence) =
-            verify_qemu_lifecycle_config(backend, reduction.host_profile)?;
+        let (lifecycle, preemption_evidence) = verify_qemu_lifecycle_config(
+            backend,
+            seeded_scenario.scenario_form(),
+            reduction.host_profile,
+            &verify_plan.store_root,
+        )?;
         let host_pressure = VerifyQemuHostPressure::start(reduction.host_profile)?;
         let report = run_local_qemu_campaign_with_hostile_deadlines(
             backend,
@@ -348,9 +353,98 @@ pub(crate) fn run_local_qemu_verify_workflow(
     Ok(outcome)
 }
 
+/// Computes the virtual-time run ceiling required to cover all authored event,
+/// signal, and property coordinates in `scenario`, never below
+/// [`PRODUCTION_CLI_RUN_CEILING_TICKS`].
+pub(crate) fn scenario_run_ceiling_ticks(scenario: &crucible_engine::ScenarioDefForm) -> u64 {
+    fn max_predicate_ticks(predicate: &crucible_engine::Predicate) -> u64 {
+        match predicate {
+            crucible_engine::Predicate::At { at } => at.ticks,
+            crucible_engine::Predicate::AllOf { predicates }
+            | crucible_engine::Predicate::AnyOf { predicates } => predicates
+                .iter()
+                .map(max_predicate_ticks)
+                .max()
+                .unwrap_or(0),
+            crucible_engine::Predicate::Once { predicate }
+            | crucible_engine::Predicate::Not { predicate } => max_predicate_ticks(predicate),
+            _ => 0,
+        }
+    }
+
+    fn max_signal_coordinate_ticks(coord: &crucible_engine::SignalCoordinate) -> u64 {
+        match coord {
+            crucible_engine::SignalCoordinate::VirtualTime { ticks } => *ticks,
+            crucible_engine::SignalCoordinate::Event { parent, .. } => {
+                max_signal_coordinate_ticks(parent)
+            }
+            _ => 0,
+        }
+    }
+
+    let mut max_ticks = 0_u64;
+    for event in scenario.plan().event_graph().events() {
+        if let Some(trigger) = event.trigger.as_ref() {
+            max_ticks = max_ticks.max(max_predicate_ticks(trigger));
+        }
+    }
+    for program in scenario.plan().fault_signals().programs() {
+        for node in program.nodes() {
+            let crucible_engine::SignalNodeKind::Source(source) = &node.kind else {
+                continue;
+            };
+            match source {
+                crucible_engine::SignalSourceSpecification::Step { points, .. }
+                | crucible_engine::SignalSourceSpecification::EventSequence { events: points } => {
+                    for point in points {
+                        max_ticks = max_ticks.max(max_signal_coordinate_ticks(&point.coordinate));
+                    }
+                }
+                crucible_engine::SignalSourceSpecification::Pulse {
+                    start, duration, ..
+                } => {
+                    let start_ticks = max_signal_coordinate_ticks(start);
+                    max_ticks = max_ticks.max(start_ticks.saturating_add(*duration));
+                }
+                crucible_engine::SignalSourceSpecification::Ramp { start, end, .. } => {
+                    max_ticks = max_ticks
+                        .max(max_signal_coordinate_ticks(start))
+                        .max(max_signal_coordinate_ticks(end));
+                }
+                _ => {}
+            }
+        }
+    }
+    for assertion in scenario.properties().assertions() {
+        match &assertion.property {
+            crucible_engine::Property::Always { predicate }
+            | crucible_engine::Property::Sometimes { predicate }
+            | crucible_engine::Property::AfterQuiescence { predicate }
+            | crucible_engine::Property::Reachable { predicate, .. } => {
+                max_ticks = max_ticks.max(max_predicate_ticks(predicate));
+            }
+            crucible_engine::Property::Eventually {
+                trigger, property, ..
+            } => {
+                max_ticks = max_ticks
+                    .max(max_predicate_ticks(trigger))
+                    .max(max_predicate_ticks(property));
+            }
+        }
+    }
+    let margin = 1_000_000_000_u64.saturating_mul(crucible_engine::SIM_TICKS_PER_NS);
+    if max_ticks <= PRODUCTION_CLI_RUN_CEILING_TICKS {
+        PRODUCTION_CLI_RUN_CEILING_TICKS
+    } else {
+        max_ticks.saturating_add(margin)
+    }
+}
+
 fn verify_qemu_lifecycle_config(
     backend: &ResolvedLocalBackend,
+    scenario: &crucible_engine::ScenarioDefForm,
     profile: VerifyHostProfile,
+    store_root: &Path,
 ) -> Result<
     (
         production_api::ProductionVmLifecycleConfig,
@@ -365,8 +459,14 @@ fn verify_qemu_lifecycle_config(
         )));
     }
 
+    let artifacts: Arc<dyn crucible_engine::DagStore> = Arc::new(
+        crucible_engine::LocalDagStore::new(store_root.to_path_buf()),
+    );
     let mut config = production_qemu_lifecycle_config(backend)?
-        .with_maximum_host_workers(profile.executor_workers);
+        .with_run_ceiling_ticks(scenario_run_ceiling_ticks(scenario))
+        .with_maximum_host_workers(profile.executor_workers)
+        .with_world_artifacts(artifacts.clone())
+        .with_signal_artifacts(artifacts);
     let preemption_evidence = profile
         .requires_scheduler_preemption()
         .then(crucible_daemon::BoundedSchedulerPreemptionEvidence::default);
@@ -383,6 +483,8 @@ fn run_local_qemu_campaign_with_hostile_deadlines(
     profile: VerifyHostProfile,
 ) -> Result<RunWorkflowReport, CliError> {
     let completion_timeout = lifecycle.completion_timeout();
+    let cancellation = crucible_daemon::ExecutionCancellation::default();
+    let worker_cancellation = cancellation.clone();
     std::thread::scope(|scope| {
         let (started_tx, started_rx) = std::sync::mpsc::sync_channel(0);
         let (report_tx, report_rx) = std::sync::mpsc::sync_channel(1);
@@ -391,52 +493,76 @@ fn run_local_qemu_campaign_with_hostile_deadlines(
                 return;
             }
             let report = crate::cli_verify_serve::campaign_run::run_local_qemu_campaign_report(
-                backend, run_plan, lifecycle,
+                backend,
+                run_plan,
+                lifecycle,
+                Some(worker_cancellation),
             );
             let _ = report_tx.send(report);
         });
-        started_rx
-            .recv_timeout(Duration::from_secs(5))
-            .map_err(|_| {
-                backend_error("local QEMU verify worker did not enter its live lifecycle operation")
-            })?;
+        if started_rx.recv_timeout(Duration::from_secs(5)).is_err() {
+            cancellation.cancel();
+            return Err(backend_error(
+                "local QEMU verify worker did not enter its live lifecycle operation",
+            ));
+        }
 
         if profile.applies_deadline_backstep() {
             let forward_timeout_ms = profile.jittered_timeout_ms(10, 1);
             let backstep_timeout_ms =
                 profile.jittered_timeout_ms(10, u64::from(profile.wall_clock_backstep_every));
             if backstep_timeout_ms >= forward_timeout_ms {
+                cancellation.cancel();
                 return Err(backend_error(format!(
                     "verify hostile profile `{}` did not configure a decreasing deadline sequence",
                     profile.label()
                 )));
             }
-            require_live_qemu_observer_timeout(
+            if let Err(error) = require_live_qemu_observer_timeout(
                 &report_rx,
                 Duration::from_millis(forward_timeout_ms),
                 profile,
                 "forward",
-            )?;
-            require_live_qemu_observer_timeout(
+            ) {
+                cancellation.cancel();
+                return Err(error);
+            }
+            if let Err(error) = require_live_qemu_observer_timeout(
                 &report_rx,
                 Duration::from_millis(backstep_timeout_ms),
                 profile,
                 "backstep",
-            )?;
+            ) {
+                cancellation.cancel();
+                return Err(error);
+            }
         }
 
-        report_rx
-            .recv_timeout(completion_timeout.saturating_add(Duration::from_secs(5)))
-            .map_err(|error| match error {
-                std::sync::mpsc::RecvTimeoutError::Timeout => backend_error(format!(
-                    "local QEMU verify exceeded its bounded lifecycle observation deadline for profile `{}`",
+        let run_observation_deadline = completion_timeout
+            .saturating_mul(6)
+            .saturating_add(Duration::from_secs(5));
+        match report_rx.recv_timeout(run_observation_deadline) {
+            Ok(report) => report,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                cancellation.cancel();
+                let worker_detail = match report_rx.recv_timeout(Duration::from_secs(30)) {
+                    Ok(Err(error)) => format!("; worker detail: {error}"),
+                    Ok(Ok(_)) => String::from("; worker completed during cancellation"),
+                    Err(_) => String::from("; worker did not return within 30s of cancellation"),
+                };
+                Err(backend_error(format!(
+                    "local QEMU verify exceeded its bounded lifecycle observation deadline for profile `{}`{worker_detail}",
                     profile.label()
-                )),
-                std::sync::mpsc::RecvTimeoutError::Disconnected => backend_error(format!(
+                )))
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                cancellation.cancel();
+                Err(backend_error(format!(
                     "local QEMU verify worker exited without a report for profile `{}`",
                     profile.label()
-                )),
-            })?
+                )))
+            }
+        }
     })
 }
 
@@ -536,7 +662,7 @@ impl VerifyQemuHostPressure {
         }
         drop(ready_tx);
         for worker_index in 0..pressure_workers {
-            if ready_rx.recv_timeout(Duration::from_secs(5)).is_err() {
+            if ready_rx.recv_timeout(Duration::from_secs(30)).is_err() {
                 stop.store(true, std::sync::atomic::Ordering::Release);
                 wake.1.notify_all();
                 for started in workers {

@@ -42,13 +42,17 @@ pub(super) fn cpu_service_fault(world: &World) -> Result<FaultSignalPlan, Box<dy
         }],
         false,
     )?;
+    // The midpoint flight runs 500 us rendezvous quanta (10,000,000 instruction
+    // ticks at 50 ps/insn). A 10,000,000-instruction service window emits one
+    // CRUCVCS2 event per quantum (well inside the 4,095 queue bound and 64 MiB
+    // scheduler event-byte budget without slowing guest boot).
     let effect = EffectRequest::new(
         EFFECT_SEMANTIC_VERSION,
         EffectLifetime::Persistent,
         EffectSpecification::Node(NodeEffectSpecification::CpuService {
             vcpus: vec![0],
             capacity: ExactRatio::new(3, 4)?,
-            quantum_instructions: PositiveU64::new("quantum_instructions", 64)?,
+            quantum_instructions: PositiveU64::new("quantum_instructions", 10_000_000)?,
             service_rule: CpuServiceDiscipline::StrictCap,
         }),
     )?;

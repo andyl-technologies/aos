@@ -193,6 +193,12 @@ static int configure_selectables(int *fast_recovery, uint64_t *retry_quanta) {
     return -5;
   }
 
+  // Separate the recovery-policy choice from the retry-quanta choice by a
+  // short deterministic virtual-time pause so the fast-branch exact checkpoint
+  // settles and catalogs cleanly before the next guest choice arrives.
+  const struct timespec inter_choice_pause = {0, 2000000};
+  (void)nanosleep(&inter_choice_pause, 0);
+
   char retry[32];
   char *choose_retry[] = {
       "/crucible-guest",
@@ -303,6 +309,12 @@ int main(void) {
     (void)run_guest(failed, empty, sizeof(empty));
     park_forever();
   }
+
+  // Separate selectable consumption from the selection-outcome marker by a
+  // short deterministic virtual-time pause so pre-failure exact checkpoints
+  // can settle cleanly after the guest choice reply is consumed.
+  const struct timespec post_choice_pause = {0, 2000000};
+  (void)nanosleep(&post_choice_pause, 0);
 
   char selection[64];
   int selection_length =

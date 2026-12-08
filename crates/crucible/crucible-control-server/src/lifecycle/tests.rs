@@ -558,3 +558,103 @@ async fn retained_source_factory_cleans_up_session_retention_on_destroy() {
         "isolated session run_state_root must be removed by DestroySession"
     );
 }
+
+struct TeardownTrackingLoop {
+    inner: QuiescentLifecycleLoop,
+    shutdown_calls: Arc<AtomicUsize>,
+    checkpoint_calls: Arc<AtomicUsize>,
+}
+
+impl crucible_engine::QuantumLoop for TeardownTrackingLoop {
+    fn drive_quantum(
+        &mut self,
+        request: crucible_engine::QuantumRequest,
+    ) -> Result<crucible_engine::QuantumOutcome, crucible_engine::SchedulerError> {
+        self.inner.drive_quantum(request)
+    }
+
+    fn capture_checkpoint(
+        &mut self,
+        _configuration: &Configuration,
+    ) -> Result<Option<crucible_engine::ContentHash>, crucible_engine::SchedulerError> {
+        self.checkpoint_calls.fetch_add(1, Ordering::SeqCst);
+        Err(crucible_engine::SchedulerError::BoundaryViolation {
+            message: String::from("teardown must not capture a terminal checkpoint"),
+        })
+    }
+
+    fn shutdown(
+        &mut self,
+    ) -> Result<Vec<crucible_engine::SchedulerEventLogEntry>, crucible_engine::SchedulerError> {
+        self.shutdown_calls.fetch_add(1, Ordering::SeqCst);
+        self.inner.shutdown()
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn shutdown_all_sessions_tears_down_without_checkpoint_or_destroy_callback() {
+    let scenario = crucible_engine::happy_path_scenario()
+        .unwrap_or_else(|error| panic!("happy path scenario should build: {error}"))
+        .scenario;
+    let shutdown_calls = Arc::new(AtomicUsize::new(0));
+    let checkpoint_calls = Arc::new(AtomicUsize::new(0));
+    let destroy_calls = Arc::new(AtomicUsize::new(0));
+
+    let factory_shutdown = Arc::clone(&shutdown_calls);
+    let factory_checkpoint = Arc::clone(&checkpoint_calls);
+    let factory_destroy = Arc::clone(&destroy_calls);
+    let mut control_plane = LifecycleControlPlane::new_with_retained_source_factory(
+        "crucible-teardown-shutdown-test",
+        Vec::new(),
+        move |_scenario, _source, _seed| {
+            let destroy_counter = Arc::clone(&factory_destroy);
+            Ok((
+                TeardownTrackingLoop {
+                    inner: QuiescentLifecycleLoop::new(),
+                    shutdown_calls: Arc::clone(&factory_shutdown),
+                    checkpoint_calls: Arc::clone(&factory_checkpoint),
+                },
+                SessionLifetimeRetention::new(()).with_destroy_callback(move || {
+                    destroy_counter.fetch_add(1, Ordering::SeqCst);
+                    Ok(())
+                }),
+            ))
+        },
+    )
+    .with_terminal_session_retention(true);
+
+    let created = control_plane
+        .create_session(CreateSessionRequest::inline(
+            scenario.clone(),
+            scenario.seed(),
+        ))
+        .await
+        .unwrap_or_else(|error| panic!("create_session should succeed: {error}"));
+    let _ = created;
+
+    let errors = control_plane.shutdown_all_sessions().await;
+    assert!(
+        errors.is_empty(),
+        "shutdown_all_sessions errors: {errors:?}"
+    );
+    assert_eq!(shutdown_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(checkpoint_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(destroy_calls.load(Ordering::SeqCst), 0);
+
+    let created_for_destroy = control_plane
+        .create_session(CreateSessionRequest::inline(
+            scenario.clone(),
+            scenario.seed(),
+        ))
+        .await
+        .unwrap_or_else(|error| panic!("second create_session should succeed: {error}"));
+    control_plane
+        .destroy_session(DestroySessionRequest::new(created_for_destroy.session))
+        .await
+        .unwrap_or_else(|error| {
+            panic!("destroy_session should succeed without checkpoint: {error}")
+        });
+    assert_eq!(shutdown_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(checkpoint_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(destroy_calls.load(Ordering::SeqCst), 1);
+}

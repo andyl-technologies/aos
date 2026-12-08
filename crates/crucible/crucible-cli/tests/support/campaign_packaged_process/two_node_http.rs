@@ -450,8 +450,8 @@ fn http_measurement_publication_accepts_only_the_declared_client_marker()
     };
     use crucible_engine::SchedulerEventLogEntry;
     use crucible_engine::model::{
-        MeasurementAggregateValue, MeasurementEvaluationError, MeasurementSampleValue,
-        MeasurementTerminalState, MeasurementWindowOutcome,
+        MeasurementAggregateValue, MeasurementSampleValue, MeasurementTerminalState,
+        MeasurementWindowOutcome,
     };
 
     let client = NodeId {
@@ -530,12 +530,22 @@ fn http_measurement_publication_accepts_only_the_declared_client_marker()
     needs_ready[0].begin = BoundarySelector::ScenarioReady;
     let needs_ready =
         MeasurementDefinitions::new(&world, &plan, &Properties::empty(), needs_ready)?;
-    assert!(matches!(
-        evaluate(&needs_ready, client.clone(), HTTP_MARKER_INSTANCE, None),
-        Err(CrucibleMeasurementError::Evaluation(
-            MeasurementEvaluationError::EmptySamples { aggregation: "max" }
-        ))
-    ));
+    let needs_ready_publication =
+        evaluate(&needs_ready, client.clone(), HTTP_MARKER_INSTANCE, None)?;
+    let needs_ready_evaluation = verify_crucible_measurement_publication(
+        needs_ready_publication.measurement_set(),
+        needs_ready_publication.evidence(),
+        scenario,
+        configuration,
+        &needs_ready,
+    )?;
+    let needs_ready_outcome =
+        &needs_ready_evaluation.outcomes()[&MeasurementId::parse(HTTP_MARKER)?];
+    assert_eq!(
+        needs_ready_outcome.window(),
+        &MeasurementWindowOutcome::NotStarted
+    );
+    assert!(needs_ready_outcome.metrics().is_empty());
 
     let no_response_marker = evaluate_crucible_measurement_publication(
         scenario,
@@ -549,13 +559,21 @@ fn http_measurement_publication_accepts_only_the_declared_client_marker()
             scheduler_quiescent: true,
         },
         1024 * 1024,
+    )?;
+    let no_response_evaluation = verify_crucible_measurement_publication(
+        no_response_marker.measurement_set(),
+        no_response_marker.evidence(),
+        scenario,
+        configuration,
+        restored.measurements(),
+    )?;
+    let no_response_outcome =
+        &no_response_evaluation.outcomes()[&MeasurementId::parse(HTTP_MARKER)?];
+    assert_eq!(
+        no_response_outcome.window(),
+        &MeasurementWindowOutcome::NotStarted
     );
-    assert!(matches!(
-        no_response_marker,
-        Err(CrucibleMeasurementError::Evaluation(
-            MeasurementEvaluationError::EmptySamples { aggregation: "max" }
-        ))
-    ));
+    assert!(no_response_outcome.metrics().is_empty());
 
     for ready in [
         None,

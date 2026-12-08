@@ -216,6 +216,28 @@ pub(super) fn plan_backend_selection(cli: &Cli) -> Result<Option<BackendSelectio
     )
 }
 
+#[cfg(not(test))]
+pub(super) fn plan_backend_selection_for_live_replay(
+    cli: &Cli,
+) -> Result<BackendSelectionPlan, CliError> {
+    plan_backend_selection_unconditional_with_discovery(
+        cli,
+        &ProcessQemuDiscoveryEnvironment,
+        &CompileTimeAosQemuPackageSet,
+    )
+}
+
+#[cfg(test)]
+pub(super) fn plan_backend_selection_for_live_replay(
+    cli: &Cli,
+) -> Result<BackendSelectionPlan, CliError> {
+    plan_backend_selection_unconditional_with_discovery(
+        cli,
+        &ProcessQemuDiscoveryEnvironment,
+        &NoAosQemuPackageSet,
+    )
+}
+
 pub(super) fn plan_backend_selection_with_discovery(
     cli: &Cli,
     environment: &impl QemuDiscoveryEnvironment,
@@ -224,6 +246,14 @@ pub(super) fn plan_backend_selection_with_discovery(
     if !subcommand_uses_backend_selection(&cli.command) {
         return Ok(None);
     }
+    plan_backend_selection_unconditional_with_discovery(cli, environment, package_set).map(Some)
+}
+
+fn plan_backend_selection_unconditional_with_discovery(
+    cli: &Cli,
+    environment: &impl QemuDiscoveryEnvironment,
+    package_set: &impl AosQemuPackageSet,
+) -> Result<BackendSelectionPlan, CliError> {
     let subcommand = CliSubcommand::from_command(&cli.command);
     if matches!(cli.command, Commands::Serve(_)) && cli.daemon.is_some() {
         return Err(usage_error(
@@ -246,7 +276,7 @@ pub(super) fn plan_backend_selection_with_discovery(
                 "cleartext daemon access requires explicit --trusted-unauthenticated-daemon or a complete --daemon-ca/--daemon-cert/--daemon-key mutual-TLS configuration",
             ));
         }
-        return Ok(Some(BackendSelectionPlan {
+        return Ok(BackendSelectionPlan {
             subcommand,
             target: BackendExecutionTarget::RemoteDaemon,
             requested_backend: cli.backend,
@@ -257,7 +287,7 @@ pub(super) fn plan_backend_selection_with_discovery(
             remote_uses_control_api: true,
             local_uses_simulation_backend: false,
             local_remote_equivalence_contract: true,
-        }));
+        });
     }
 
     let (resolved_backend, reason) = match cli.backend {
@@ -286,7 +316,7 @@ pub(super) fn plan_backend_selection_with_discovery(
         },
     };
 
-    Ok(Some(BackendSelectionPlan {
+    Ok(BackendSelectionPlan {
         subcommand,
         target: BackendExecutionTarget::Local,
         requested_backend: cli.backend,
@@ -297,7 +327,7 @@ pub(super) fn plan_backend_selection_with_discovery(
         remote_uses_control_api: false,
         local_uses_simulation_backend: true,
         local_remote_equivalence_contract: true,
-    }))
+    })
 }
 
 fn daemon_mutual_tls_paths(cli: &Cli) -> Result<Option<DaemonMutualTlsPaths>, CliError> {

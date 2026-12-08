@@ -114,10 +114,19 @@ impl ConditionEventLogPrefix {
         self.event_log_offset = EventLogOffset::new(ContentHash::default(), 0, events);
         self.prefix_offsets.clear();
         self.last_black_box_observation = previous_black_box_observation;
-        self.observable_events.extend(observable_events);
+        if !observable_events.is_empty() {
+            let base_index = self.observable_events.len();
+            for (offset, event) in observable_events.iter().enumerate() {
+                self.observable_tail_index
+                    .record_event(base_index + offset, event.at());
+            }
+            self.observable_events.extend(observable_events);
+        }
         self.black_box_observation_kinds
             .extend(black_box_observation_kinds);
-        self.ordering_facts.extend(ordering_facts);
+        if !ordering_facts.is_empty() {
+            self.ordering_facts.extend(ordering_facts);
+        }
         for entry in &entries {
             push_condition_runtime_facts(entry, &mut self.event_firings, &mut self.timer_fires);
         }
@@ -127,7 +136,7 @@ impl ConditionEventLogPrefix {
 
     /// Borrows the single authenticated history also used by checkpoint capture.
     pub(crate) fn scheduler_entries(&self) -> &[SchedulerEventLogEntry] {
-        &self.scheduler_entries
+        self.scheduler_entries.as_slice()
     }
 
     /// Binds the successfully appended prefix to its canonical segment identity.

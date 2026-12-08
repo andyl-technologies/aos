@@ -130,7 +130,7 @@ pub fn check_scheduler_liveness(
             outcome
                 .event_log_entries
                 .iter()
-                .map(|entry| entry.content_hash),
+                .map(SchedulerEventLogEntry::content_hash),
         );
     }
 }

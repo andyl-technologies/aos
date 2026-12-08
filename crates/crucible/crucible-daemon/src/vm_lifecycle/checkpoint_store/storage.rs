@@ -33,10 +33,39 @@ pub(super) fn persist_object(
     persist_object_with_boundary(directory, expected, bytes, &mut || Ok(()))
 }
 
+#[cfg(test)]
 pub(super) fn persist_object_with_boundary(
     directory: &Path,
     expected: ContentHash,
     bytes: &[u8],
+    boundary: &mut dyn FnMut() -> Result<(), SchedulerError>,
+) -> Result<(), SchedulerError> {
+    persist_object_inner(directory, expected, bytes, true, boundary)
+}
+
+/// Persists one content-addressed object while deferring per-file `fsync` on
+/// Linux until the caller issues [`sync_object_filesystem`] before publishing
+/// the referencing manifest.
+pub(super) fn persist_object_deferred_sync_with_boundary(
+    directory: &Path,
+    expected: ContentHash,
+    bytes: &[u8],
+    boundary: &mut dyn FnMut() -> Result<(), SchedulerError>,
+) -> Result<(), SchedulerError> {
+    persist_object_inner(
+        directory,
+        expected,
+        bytes,
+        !cfg!(target_os = "linux"),
+        boundary,
+    )
+}
+
+fn persist_object_inner(
+    directory: &Path,
+    expected: ContentHash,
+    bytes: &[u8],
+    sync_each: bool,
     boundary: &mut dyn FnMut() -> Result<(), SchedulerError>,
 ) -> Result<(), SchedulerError> {
     if hash_bytes_with_boundary(bytes, boundary)? != expected {
@@ -46,7 +75,11 @@ pub(super) fn persist_object_with_boundary(
     }
     let destination = object_path(directory, expected);
     if destination.exists() {
-        return sync_existing_object_with_boundary(&destination, expected, boundary);
+        return if sync_each {
+            sync_existing_object_with_boundary(&destination, expected, boundary)
+        } else {
+            validate_file_hash_with_boundary(&destination, expected, boundary)
+        };
     }
     let staging_directory = destination
         .parent()
@@ -64,14 +97,26 @@ pub(super) fn persist_object_with_boundary(
             .map_err(|error| store_error(format!("write staged checkpoint object: {error}")))?;
     }
     boundary()?;
-    staging
-        .as_file()
-        .sync_all()
-        .map_err(|error| store_error(format!("flush staged checkpoint object: {error}")))?;
+    if sync_each {
+        staging
+            .as_file()
+            .sync_all()
+            .map_err(|error| store_error(format!("flush staged checkpoint object: {error}")))?;
+    }
     match staging.persist_noclobber(&destination) {
-        Ok(_) => sync_directory(staging_directory),
+        Ok(_) => {
+            if sync_each {
+                sync_directory(staging_directory)
+            } else {
+                Ok(())
+            }
+        }
         Err(error) if error.error.kind() == std::io::ErrorKind::AlreadyExists => {
-            sync_existing_object_with_boundary(&destination, expected, boundary)
+            if sync_each {
+                sync_existing_object_with_boundary(&destination, expected, boundary)
+            } else {
+                validate_file_hash_with_boundary(&destination, expected, boundary)
+            }
         }
         Err(error) => Err(store_error(format!(
             "publish checkpoint object {}: {}",
@@ -81,16 +126,36 @@ pub(super) fn persist_object_with_boundary(
     }
 }
 
-pub(super) fn persist_file_object_with_boundary(
+pub(super) fn persist_file_object_deferred_sync_with_boundary(
     directory: &Path,
     expected: ContentHash,
     source: &Path,
     boundary: &mut dyn FnMut() -> Result<(), SchedulerError>,
 ) -> Result<(), SchedulerError> {
+    persist_file_object_inner(
+        directory,
+        expected,
+        source,
+        !cfg!(target_os = "linux"),
+        boundary,
+    )
+}
+
+fn persist_file_object_inner(
+    directory: &Path,
+    expected: ContentHash,
+    source: &Path,
+    sync_each: bool,
+    boundary: &mut dyn FnMut() -> Result<(), SchedulerError>,
+) -> Result<(), SchedulerError> {
     validate_file_hash_with_boundary(source, expected, boundary)?;
     let destination = object_path(directory, expected);
     if destination.exists() {
-        return sync_existing_object_with_boundary(&destination, expected, boundary);
+        return if sync_each {
+            sync_existing_object_with_boundary(&destination, expected, boundary)
+        } else {
+            validate_file_hash_with_boundary(&destination, expected, boundary)
+        };
     }
     let staging_directory = destination
         .parent()
@@ -113,17 +178,27 @@ pub(super) fn persist_file_object_with_boundary(
         expected,
         boundary,
     )?;
-    staging
-        .as_file()
-        .sync_all()
-        .map_err(|error| store_error(format!("flush staged checkpoint object: {error}")))?;
+    if sync_each {
+        staging
+            .as_file()
+            .sync_all()
+            .map_err(|error| store_error(format!("flush staged checkpoint object: {error}")))?;
+    }
     match staging.persist_noclobber(&destination) {
         Ok(_) => {
             validate_file_hash_with_boundary(&destination, expected, boundary)?;
-            sync_directory(staging_directory)
+            if sync_each {
+                sync_directory(staging_directory)
+            } else {
+                Ok(())
+            }
         }
         Err(error) if error.error.kind() == std::io::ErrorKind::AlreadyExists => {
-            sync_existing_object_with_boundary(&destination, expected, boundary)
+            if sync_each {
+                sync_existing_object_with_boundary(&destination, expected, boundary)
+            } else {
+                validate_file_hash_with_boundary(&destination, expected, boundary)
+            }
         }
         Err(error) => Err(store_error(format!(
             "publish checkpoint object {}: {}",
@@ -131,6 +206,30 @@ pub(super) fn persist_file_object_with_boundary(
             error.error
         ))),
     }
+}
+
+/// Flushes all deferred checkpoint object writes and prefix directory entries
+/// on `directory`'s filesystem in a single commit before manifest publication.
+pub(super) fn sync_object_filesystem(directory: &Path) -> Result<(), SchedulerError> {
+    let dir_file = File::open(directory).map_err(|error| {
+        store_error(format!(
+            "open checkpoint object directory {} for sync: {error}",
+            directory.display()
+        ))
+    })?;
+    #[cfg(target_os = "linux")]
+    rustix::fs::syncfs(&dir_file).map_err(|error| {
+        store_error(format!(
+            "syncfs checkpoint object directory {}: {error}",
+            directory.display()
+        ))
+    })?;
+    dir_file.sync_all().map_err(|error| {
+        store_error(format!(
+            "flush checkpoint directory {}: {error}",
+            directory.display()
+        ))
+    })
 }
 
 pub(super) fn sync_existing_object_with_boundary(
@@ -236,7 +335,8 @@ pub(super) fn persist_chunked_artifact(
     manifest: &ArtifactManifest,
     artifact: &ProductionCheckpointArtifact,
 ) -> Result<(), SchedulerError> {
-    persist_chunked_artifact_with_boundary(directory, manifest, artifact, &mut || Ok(()))
+    persist_chunked_artifact_with_boundary(directory, manifest, artifact, &mut || Ok(()))?;
+    sync_object_filesystem(directory)
 }
 
 pub(super) fn persist_chunked_artifact_with_boundary(
@@ -261,7 +361,12 @@ pub(super) fn persist_chunked_artifact_with_boundary(
                 let source_path = object_path(source, chunk);
                 let destination = object_path(directory, chunk);
                 if source_path != destination && !destination.exists() {
-                    persist_file_object_with_boundary(directory, chunk, &source_path, boundary)?;
+                    persist_file_object_deferred_sync_with_boundary(
+                        directory,
+                        chunk,
+                        &source_path,
+                        boundary,
+                    )?;
                 }
             }
         }
@@ -272,7 +377,12 @@ pub(super) fn persist_chunked_artifact_with_boundary(
                 let source_path = object_path(source, chunk);
                 let destination = object_path(directory, chunk);
                 if source_path != destination && !destination.exists() {
-                    persist_file_object_with_boundary(directory, chunk, &source_path, boundary)?;
+                    persist_file_object_deferred_sync_with_boundary(
+                        directory,
+                        chunk,
+                        &source_path,
+                        boundary,
+                    )?;
                 }
             }
         }
@@ -304,7 +414,12 @@ pub(super) fn persist_chunked_artifact_with_boundary(
                         "checkpoint artifact chunk changed before persistence",
                     ));
                 }
-                persist_object_with_boundary(directory, *expected, &buffer[..filled], boundary)?;
+                persist_object_deferred_sync_with_boundary(
+                    directory,
+                    *expected,
+                    &buffer[..filled],
+                    boundary,
+                )?;
             }
             let mut trailing = [0_u8; 1];
             boundary()?;

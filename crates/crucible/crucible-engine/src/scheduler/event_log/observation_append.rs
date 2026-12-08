@@ -24,6 +24,71 @@ impl EventLog {
                 SchedulerEventLogPayload::FaultObservation(observation),
             ));
         }
+        // Fault observations drained at a quantum boundary carry their exact
+        // causal execution coordinate, which can precede the latest entry
+        // already committed in the condition prefix. Close such batches with a
+        // quantum evaluation boundary at the current prefix time so the
+        // checked condition prefix never rewinds backwards.
+        let mut latest_ticks = self.condition_prefix.point().at().ticks;
+        let mut needs_boundary = false;
+        for entry in &entries {
+            if entry.at().ticks < latest_ticks {
+                needs_boundary = true;
+            } else {
+                latest_ticks = entry.at().ticks;
+            }
+        }
+        if needs_boundary {
+            let sequence = self.next_sequence(entries.len())?;
+            entries.push(scheduler_event_log_entry(
+                sequence,
+                VirtualTime {
+                    ticks: latest_ticks,
+                },
+                SchedulerEventLogPayload::EvaluationBoundary(
+                    SchedulerEvaluationBoundaryKind::Quantum,
+                ),
+            ));
+        }
+        self.append_entries(entries)
+    }
+
+    /// Appends causal `message_dropped` entries for modeled network frame drops.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SchedulerError`] when assigning dense event-log sequences or
+    /// appending the canonical segment would overflow scheduler offsets.
+    pub fn append_message_dropped_events(
+        &mut self,
+        drops: impl IntoIterator<Item = NetworkMessageDrop>,
+    ) -> Result<SchedulerEventLogAppend, SchedulerError> {
+        let mut entries = Vec::new();
+        for drop in drops {
+            let sequence = self.next_sequence(entries.len())?;
+            entries.push(SchedulerEventLogEntry::message_dropped(sequence, &drop));
+        }
+        let mut latest_ticks = self.condition_prefix.point().at().ticks;
+        let mut needs_boundary = false;
+        for entry in &entries {
+            if entry.at().ticks < latest_ticks {
+                needs_boundary = true;
+            } else {
+                latest_ticks = entry.at().ticks;
+            }
+        }
+        if needs_boundary {
+            let sequence = self.next_sequence(entries.len())?;
+            entries.push(scheduler_event_log_entry(
+                sequence,
+                VirtualTime {
+                    ticks: latest_ticks,
+                },
+                SchedulerEventLogPayload::EvaluationBoundary(
+                    SchedulerEvaluationBoundaryKind::Quantum,
+                ),
+            ));
+        }
         self.append_entries(entries)
     }
 

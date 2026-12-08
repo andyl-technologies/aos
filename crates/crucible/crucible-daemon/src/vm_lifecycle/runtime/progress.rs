@@ -188,6 +188,24 @@ impl ProductionVmLifecycleLoop {
             nodes.len(),
             nodes.len().saturating_sub(MAX_REPORTED_NODES),
         );
+        if stage == "after-quantum" {
+            let quiescence_blockers = scheduler
+                .quiescence()
+                .map(|q| {
+                    q.blockers
+                        .into_iter()
+                        .take(12)
+                        .map(|b| format!("{b:?}"))
+                        .collect::<Vec<_>>()
+                        .join("; ")
+                })
+                .unwrap_or_else(|e| format!("err:{e}"));
+            let _ = writeln!(
+                stderr,
+                "CRUCIBLE-RUNTIME-QUIESCENCE-V1 held_stop={} quiescence=[{quiescence_blockers}]",
+                self.authority.inner.held_host_stop_witness().is_some(),
+            );
+        }
         for node in nodes.iter().take(MAX_REPORTED_NODES) {
             // These are retained, authenticated boundary coordinates. The
             // backend clock is not a fresh shared-slot sample during a RUN.

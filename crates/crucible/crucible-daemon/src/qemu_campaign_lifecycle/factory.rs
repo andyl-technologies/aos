@@ -7,6 +7,7 @@ pub(crate) struct QemuAttemptProductionVmLifecycleFactory<R> {
     config: ProductionVmLifecycleConfig,
     resources: R,
     terminal_checkpoints: Option<Arc<ExactCheckpointStore>>,
+    replay_candidate_factory: Option<crate::qemu_lifecycle_launcher::DebugReplayCandidateFactory>,
     continuations: Vec<OwnedQemuAttemptContinuation>,
     authenticated_network_selections: Vec<SelectionDecision>,
 }
@@ -45,6 +46,7 @@ impl<R> QemuAttemptProductionVmLifecycleFactory<R> {
             config,
             resources,
             terminal_checkpoints: None,
+            replay_candidate_factory: None,
             continuations: Vec::new(),
             authenticated_network_selections: Vec::new(),
         }
@@ -57,6 +59,16 @@ impl<R> QemuAttemptProductionVmLifecycleFactory<R> {
         checkpoints: Arc<ExactCheckpointStore>,
     ) -> Self {
         self.terminal_checkpoints = Some(checkpoints);
+        self
+    }
+
+    /// Admits independent guarded replay worlds for interactive debugger sessions.
+    #[must_use]
+    pub(crate) fn with_replay_candidate_factory(
+        mut self,
+        factory: crate::qemu_lifecycle_launcher::DebugReplayCandidateFactory,
+    ) -> Self {
+        self.replay_candidate_factory = Some(factory);
         self
     }
 }
@@ -101,6 +113,7 @@ where
             source,
             initial,
             post_selection,
+            signal_fault_replay,
         } = basis;
 
         let maximum_nodes = source.world().vm_nodes().len();
@@ -128,8 +141,85 @@ where
             None,
             &[],
         )?;
+        let config = apply_exact_resume_network_fault_replay(
+            config,
+            initial,
+            post_selection,
+            installed.configuration(),
+            signal_fault_replay,
+        )?;
         let config = config_for_assignment_host_watchdog(config, context)?;
         let decoded = installed.into_decoded();
+        self.with_attempt_launcher(context, source, maximum_nodes, |launcher| {
+            build_production_vm_exact_resume_lifecycle(scenario, source, &config, decoded, launcher)
+        })
+    }
+
+    /// Builds one resumed interactive savepoint lifecycle from an authenticated
+    /// exact version-nine root without requiring campaign replay-oracle promotion.
+    ///
+    /// Used by `crucible save` → `crucible resume`, where the savepoint handle
+    /// directly names a freshly captured exact checkpoint stored locally. Multi-attempt
+    /// campaign branch execution continues to use [`Self::begin_resume`], which requires
+    /// replay-oracle promotion.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`QemuAttemptProductionVmLifecycleError`] when the context/root basis,
+    /// scenario, branch prefix, resource contract, or guarded lifecycle construction fails.
+    pub(crate) fn begin_resume_interactive_savepoint(
+        &mut self,
+        checkpoints: &ExactCheckpointStore,
+        checkpoint: ExactCheckpointId,
+        basis: QemuExactResumeBasis<'_>,
+        context: &AttemptExecutionContext,
+    ) -> Result<ProductionVmLifecycleLoop, QemuAttemptProductionVmLifecycleError> {
+        validate_exact_resume_request(checkpoint, basis, context)?;
+        let QemuExactResumeBasis {
+            scenario,
+            source,
+            initial,
+            post_selection,
+            signal_fault_replay,
+        } = basis;
+
+        let maximum_nodes = source.world().vm_nodes().len();
+        if maximum_nodes == 0 || maximum_nodes > MAX_QEMU_ATTEMPT_GENERATION_NODES {
+            return Err(QemuAttemptProductionVmLifecycleError::InvalidNodeCount(
+                maximum_nodes,
+            ));
+        }
+
+        let installed =
+            crate::exact_checkpoint_restore::install_attempt_production_exact_checkpoint(
+                checkpoints,
+                checkpoint,
+                source,
+                initial,
+                post_selection,
+                context.cancellation(),
+            )
+            .map_err(|error| {
+                QemuAttemptProductionVmLifecycleError::CheckpointRestore(Box::new(error))
+            })?;
+        let config = production_lifecycle_config_for_start(
+            &self.config,
+            source,
+            installed.configuration(),
+            None,
+            &[],
+        )?;
+        let config = apply_exact_resume_network_fault_replay(
+            config,
+            initial,
+            post_selection,
+            installed.configuration(),
+            signal_fault_replay,
+        )?;
+        let config = config_for_assignment_host_watchdog(config, context)?;
+        let decoded = installed.into_decoded().map_err(|error| {
+            QemuAttemptProductionVmLifecycleError::CheckpointRestore(Box::new(error))
+        })?;
         self.with_attempt_launcher(context, source, maximum_nodes, |launcher| {
             build_production_vm_exact_resume_lifecycle(scenario, source, &config, decoded, launcher)
         })
@@ -271,6 +361,9 @@ where
                 context.cancellation().clone(),
             );
         }
+        if let Some(factory) = &self.replay_candidate_factory {
+            launcher = launcher.with_replay_candidate_factory(Arc::clone(factory));
+        }
         build(launcher).map_err(QemuAttemptProductionVmLifecycleError::Lifecycle)
     }
 }
@@ -327,4 +420,40 @@ where
         self.begin_fresh_with_config(scenario, source, context, config)
             .map_err(classify_production_lifecycle_failure)
     }
+}
+
+fn apply_exact_resume_network_fault_replay(
+    config: ProductionVmLifecycleConfig,
+    initial: &Configuration,
+    post_selection: Option<&Configuration>,
+    installed_configuration: &Configuration,
+    signal_fault_replay: Option<&crucible_engine::SignalFaultCampaignReplayPlan>,
+) -> Result<ProductionVmLifecycleConfig, QemuAttemptProductionVmLifecycleError> {
+    let Some(replay) = signal_fault_replay else {
+        return Ok(config);
+    };
+    if replay.network_branches().is_empty() {
+        return Ok(config);
+    }
+    let expected_target = post_selection.unwrap_or(initial);
+    if replay.target() != expected_target && replay.target() != installed_configuration {
+        return Err(
+            QemuAttemptProductionVmLifecycleError::InvalidSignalFaultBranchReplay(String::from(
+                "signal-fault replay target differs from the admitted resume configuration",
+            )),
+        );
+    }
+    // Signal-fault state is restored directly from the checkpoint's
+    // SignalBoundarySnapshot, whereas selected campaign network intervals must
+    // be re-supplied on exact restore and verified against the checkpoint's
+    // authenticated branch identity.
+    let network_only_replay =
+        crucible_engine::SignalFaultCampaignReplayPlan::empty(replay.target().clone())
+            .with_network_branches(replay.network_branches().to_vec())
+            .map_err(|error| {
+                QemuAttemptProductionVmLifecycleError::InvalidSignalFaultBranchReplay(
+                    error.to_string(),
+                )
+            })?;
+    Ok(config.with_signal_fault_campaign_replay(network_only_replay))
 }

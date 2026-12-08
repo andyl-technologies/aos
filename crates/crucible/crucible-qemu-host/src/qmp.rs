@@ -28,6 +28,7 @@ use crucible_qemu_shmem::SetupRegionBackingIdentity;
 use crate::QemuNodeChannelError;
 
 mod command;
+mod crucram;
 mod fingerprint_projection;
 mod hot_fork;
 mod hot_fork_coordinator;
@@ -52,6 +53,10 @@ mod snapshot_tag;
 mod unix_socket;
 mod vmstate_control;
 
+pub use crucram::{
+    CRUCRAM2_MAGIC, CRUCRAM2_VERSION, CrucramLayer, CrucramParseError, CrucramRecord,
+    CrucramRegion, parse_crucram_layer, read_crucram_layer_bounded,
+};
 pub(crate) use hot_fork::QmpHotForkAsyncWorkerBarrierState;
 pub(crate) use hot_fork::source_mapping_extent;
 use hot_fork::{
@@ -648,11 +653,13 @@ where
         &mut self,
         action: HotForkTemplateAction,
         block_snapshot_bindings: Option<&[QmpHotForkBlockSnapshotBinding]>,
+        working_directory_fdname: Option<&QmpDescriptorName>,
     ) -> Result<QmpHotForkTemplateState, QmpError> {
         let result = (|| {
             let response = self.send_command_return(QmpCommand::HotForkTemplate {
                 action,
                 block_snapshot_bindings,
+                working_directory_fdname,
             })?;
             let state = parse_hot_fork_template_state(&response.value)?;
             // QEMU delivers a pending completion before interpreting the next

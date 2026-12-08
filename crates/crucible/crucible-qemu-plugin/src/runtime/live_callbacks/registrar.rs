@@ -295,6 +295,7 @@ impl OwnedCallbackRegistrar for LiveVcpuTimeCallbackRegistrar {
                 capabilities.idle_wake_wait,
                 capabilities.network_rx,
                 args.network_tx_next_seq(),
+                args.ninep_next_request_id(),
                 args.storage_history_limits(),
                 args.process_generation(),
                 capabilities.fault_commands,

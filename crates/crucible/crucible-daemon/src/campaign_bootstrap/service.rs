@@ -50,7 +50,7 @@ impl CampaignLocalService {
         let result = server.serve().map_err(CampaignLocalServiceError::Listener);
         let maintenance_result = shutdown_maintenance(&mut maintenance);
         let runtime_result = runtime_registry.close_and_join();
-        let executor_result = shutdown_executor(executor);
+        let executor_result = drain_executor(executor);
         let executor_monitor_result = join_executor_monitor(executor_monitor);
 
         executor_monitor_result?;
@@ -99,6 +99,15 @@ fn shutdown_maintenance(
             }
         })
         .map(|_| ())
+}
+
+fn drain_executor(
+    executor: Option<AttachedPackagedQemuExecutor>,
+) -> Result<Option<ExecutorLocalServiceReport>, CampaignLocalServiceError> {
+    executor
+        .map(AttachedPackagedQemuExecutor::drain_and_join)
+        .transpose()
+        .map_err(CampaignLocalServiceError::PackagedExecutorJoin)
 }
 
 fn shutdown_executor(

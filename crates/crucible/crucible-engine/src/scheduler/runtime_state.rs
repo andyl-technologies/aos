@@ -443,7 +443,7 @@ pub struct SingleScheduler {
     pub(super) control_applications: Vec<SchedulerControlApplication>,
     pub(super) pending_events: Vec<ScheduledEvent>,
     /// Physical queue origins and canonical publication history retained for replay.
-    pub(super) imported_io: BTreeMap<NodeId, super::io_inventory::ImportedIoNode>,
+    pub(super) imported_io: Arc<BTreeMap<NodeId, super::io_inventory::ImportedIoNode>>,
     /// Exact immutable World used by the production device instantiation owner.
     pub(super) inventory_world: Option<Arc<World>>,
     /// Checked actor issuance sequence for nonexecution fixed-input owners.
@@ -522,7 +522,7 @@ pub struct SingleScheduler {
     /// after the live guest request and selected value validate successfully.
     pub(super) app_random_branch_selections: BTreeMap<ContentHash, SelectionDecision>,
     /// Live World-network frontiers captured in execution order.
-    pub(super) search_frontiers: Vec<SearchRuntimeFrontier>,
+    pub(super) search_frontiers: crate::chunked_vec::ChunkedVec<SearchRuntimeFrontier, 64>,
     pub(super) event_log: EventLog,
     pub(super) trigger_actions: Arc<TriggerActionState>,
     pub(super) trigger_static_topology: Option<WorldStaticTopology>,
@@ -533,9 +533,10 @@ pub struct SingleScheduler {
     pub(super) quanta: u64,
     pub(super) topology_epoch: u64,
     pub(super) topology_change_applications: Vec<SchedulerTopologyChangeApplication>,
-    pub(super) rendezvous_records: Vec<SchedulerRendezvousRecord>,
+    pub(super) rendezvous_records: crate::chunked_vec::ChunkedVec<SchedulerRendezvousRecord, 256>,
     pub(super) boundary_yields: u64,
-    pub(super) ceiling_publications: Vec<SchedulerRunCeilingPublication>,
+    pub(super) ceiling_publications:
+        crate::chunked_vec::ChunkedVec<SchedulerRunCeilingPublication, 256>,
     pub(super) lock_held: bool,
     pub(super) last_advance: Option<NodeAdvance>,
     pub(super) last_topology_recompute: bool,

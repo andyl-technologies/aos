@@ -14,11 +14,95 @@ use crucible_engine::ContentHash;
 use super::hot_fork_boundary_error;
 use crucible_engine::SchedulerError;
 
+/// Size threshold above which an already-authenticated immutable file is
+/// re-verified through its POSIX metadata fingerprint instead of re-reading
+/// every byte on the hot-fork critical path.
+///
+/// Files at or below 1 MiB (including small qcow2 overlays and unit-test
+/// fixtures) are always full-hashed so even same-tick, same-length overwrites
+/// on coarse-clock filesystems are caught immediately.
+pub(in crate::vm_lifecycle) const IMMUTABLE_STAT_FAST_PATH_MIN_BYTES: u64 = 1024 * 1024;
+
+/// POSIX regular-file identity and metadata fingerprint for a pinned file.
+///
+/// On Linux/POSIX, userspace cannot restore `st_ctim` (even via `futimens`), so
+/// any in-place write, truncate, permission change, or path replacement
+/// invalidates `(dev, ino, len, mtime, mtime_nsec, ctime, ctime_nsec)`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::vm_lifecycle) struct FileStatFingerprint {
+    dev: u64,
+    ino: u64,
+    len: u64,
+    mtime: i64,
+    mtime_nsec: i64,
+    ctime: i64,
+    ctime_nsec: i64,
+}
+
+impl FileStatFingerprint {
+    /// Extracts a fingerprint from regular-file metadata.
+    pub(in crate::vm_lifecycle) fn from_metadata(metadata: &std::fs::Metadata) -> Option<Self> {
+        metadata.is_file().then(|| Self {
+            dev: metadata.dev(),
+            ino: metadata.ino(),
+            len: metadata.len(),
+            mtime: metadata.mtime(),
+            mtime_nsec: metadata.mtime_nsec(),
+            ctime: metadata.ctime(),
+            ctime_nsec: metadata.ctime_nsec(),
+        })
+    }
+
+    /// Returns the `(st_dev, st_ino)` inode identity pair.
+    pub(in crate::vm_lifecycle) const fn identity(self) -> (u64, u64) {
+        (self.dev, self.ino)
+    }
+
+    /// Returns whether this file is large enough to use O(1) metadata
+    /// re-verification once its full contents have been authenticated.
+    pub(in crate::vm_lifecycle) const fn eligible_for_stat_fast_path(self) -> bool {
+        self.len > IMMUTABLE_STAT_FAST_PATH_MIN_BYTES
+    }
+
+    /// Checks that both the open descriptor and the named path still resolve
+    /// (without following symlinks) to this exact regular-file fingerprint.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SchedulerError`] when either metadata lookup fails.
+    pub(in crate::vm_lifecycle) fn matches_open_and_named(
+        self,
+        file: &File,
+        path: &Path,
+        purpose: &str,
+    ) -> Result<bool, SchedulerError> {
+        let descriptor = file.metadata().map_err(|error| {
+            hot_fork_boundary_error(format!("inspect {purpose} descriptor: {error}"))
+        })?;
+        let named = std::fs::symlink_metadata(path)
+            .map_err(|error| hot_fork_boundary_error(format!("inspect {purpose} path: {error}")))?;
+        Ok(Self::from_metadata(&descriptor) == Some(self)
+            && Self::from_metadata(&named) == Some(self))
+    }
+
+    /// Checks that `path` resolves (without following symlinks) to a regular
+    /// file matching this exact metadata fingerprint.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`std::io::Error`] when `symlink_metadata` fails.
+    pub(in crate::vm_lifecycle) fn matches_path(self, path: &Path) -> Result<bool, std::io::Error> {
+        let named = std::fs::symlink_metadata(path)?;
+        Ok(Self::from_metadata(&named) == Some(self))
+    }
+}
+
 /// One independently admitted immutable ancestor in the complete backing chain.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(in crate::vm_lifecycle) struct ImmutableHotForkBackingFile {
     pub(super) path: PathBuf,
     pub(super) identity: (u64, u64),
+    pub(super) stat: Option<FileStatFingerprint>,
     pub(super) content: ContentHash,
 }
 
@@ -30,9 +114,11 @@ pub(in crate::vm_lifecycle) struct ProductionVmHotForkDiskBasis {
     pub(super) backend_id: u64,
     pub(super) snapshot_path: PathBuf,
     pub(super) snapshot_identity: (u64, u64),
+    pub(super) snapshot_stat: Option<FileStatFingerprint>,
     pub(super) snapshot_content: ContentHash,
     pub(super) boot_path: PathBuf,
     pub(super) boot_identity: (u64, u64),
+    pub(super) boot_stat: Option<FileStatFingerprint>,
     pub(super) boot_content: ContentHash,
     pub(super) vmstate_path: PathBuf,
     pub(super) vmstate_identity: (u64, u64),
@@ -44,6 +130,23 @@ pub(in crate::vm_lifecycle) struct ProductionVmHotForkDiskBasis {
 }
 
 impl ProductionVmHotForkDiskBasis {
+    /// Returns the authenticated BLAKE3 digest of the authored boot image.
+    pub(in crate::vm_lifecycle) const fn boot_content(&self) -> ContentHash {
+        self.boot_content
+    }
+
+    /// Reports whether `path` is the exact large boot image already
+    /// authenticated by this basis and unchanged on disk.
+    pub(in crate::vm_lifecycle) fn matches_large_boot_image_path(&self, path: &Path) -> bool {
+        let Some(stat) = self.boot_stat else {
+            return false;
+        };
+        self.boot_path == path
+            && stat.eligible_for_stat_fast_path()
+            && stat.identity() == self.boot_identity
+            && stat.matches_path(path).unwrap_or(false)
+    }
+
     /// Returns the immutable source ancestors admitted for an actual child.
     pub(in crate::vm_lifecycle) fn immutable_backing_chain(
         &self,
@@ -51,6 +154,7 @@ impl ProductionVmHotForkDiskBasis {
         let mut backings = vec![ImmutableHotForkBackingFile {
             path: self.snapshot_path.clone(),
             identity: self.snapshot_identity,
+            stat: self.snapshot_stat,
             content: self.snapshot_content,
         }];
         backings.extend(self.backing_files.iter().cloned());
@@ -74,19 +178,32 @@ impl ProductionVmHotForkDiskBasis {
             (
                 &self.snapshot_path,
                 self.snapshot_identity,
+                self.snapshot_stat,
                 self.snapshot_content,
             ),
-            (&self.boot_path, self.boot_identity, self.boot_content),
+            (
+                &self.boot_path,
+                self.boot_identity,
+                self.boot_stat,
+                self.boot_content,
+            ),
         ];
-        let mut files = Vec::with_capacity(4);
-        for (path, identity, content) in immutable {
+        let mut files = Vec::with_capacity(4 + self.backing_files.len());
+        for (path, identity, stat, content) in immutable {
             let file = File::open(path).map_err(|error| {
                 hot_fork_boundary_error(format!(
                     "reopen retained hot-fork disk {}: {error}",
                     path.display(),
                 ))
             })?;
-            if hash_owned_file(&file, path, "retained hot-fork disk")? != (identity, content) {
+            if !verify_immutable_file(
+                &file,
+                path,
+                stat,
+                identity,
+                content,
+                "retained hot-fork disk",
+            )? {
                 return Err(hot_fork_boundary_error(format!(
                     "retained hot-fork disk {} changed before child construction",
                     path.display(),
@@ -99,9 +216,14 @@ impl ProductionVmHotForkDiskBasis {
             let file = File::open(&backing.path).map_err(|error| {
                 hot_fork_boundary_error(format!("reopen immutable backing: {error}"))
             })?;
-            if hash_owned_file(&file, &backing.path, "immutable backing")?
-                != (backing.identity, backing.content)
-            {
+            if !verify_immutable_file(
+                &file,
+                &backing.path,
+                backing.stat,
+                backing.identity,
+                backing.content,
+                "immutable backing",
+            )? {
                 return Err(hot_fork_boundary_error(
                     "immutable ancestor changed before child construction",
                 ));
@@ -172,15 +294,16 @@ impl PinnedHotForkDiskFiles {
         let (vmstate, vmstate_path) = vmstate;
         let (detached, detached_path) = detached;
 
-        let (snapshot_identity, snapshot_content) =
+        let (snapshot_stat, snapshot_content) =
             hash_owned_file(&snapshot, snapshot_path, "sealed current root")?;
+        let snapshot_identity = snapshot_stat.identity();
         if snapshot_identity != seal.snapshot_identity {
             return Err(hot_fork_boundary_error(
                 "sealed root inode differs from the native open current file",
             ));
         }
-        let (boot_identity, boot_content) =
-            hash_owned_file(&boot, boot_path, "authored boot image")?;
+        let (boot_stat, boot_content) = hash_owned_file(&boot, boot_path, "authored boot image")?;
+        let boot_identity = boot_stat.identity();
         if boot_content != expected_boot {
             return Err(hot_fork_boundary_error(
                 "authored boot image changed since production admission",
@@ -188,9 +311,9 @@ impl PinnedHotForkDiskFiles {
         }
         reject_external_qcow2_backing(&boot)?;
 
-        let (vmstate_identity, vmstate_content) =
+        let (vmstate_stat, vmstate_content) =
             hash_owned_file(&vmstate, vmstate_path, "parentless VMState container")?;
-        let (detached_identity, detached_content) =
+        let (detached_stat, detached_content) =
             hash_owned_file(&detached, detached_path, "new empty root overlay")?;
         let basis = ProductionVmHotForkDiskBasis {
             source_pid: seal.source_pid,
@@ -198,15 +321,17 @@ impl PinnedHotForkDiskFiles {
             backend_id: seal.backend_id,
             snapshot_path: snapshot_path.to_owned(),
             snapshot_identity,
+            snapshot_stat: Some(snapshot_stat),
             snapshot_content,
             boot_path: boot_path.to_owned(),
             boot_identity,
+            boot_stat: Some(boot_stat),
             boot_content,
             vmstate_path: vmstate_path.to_owned(),
-            vmstate_identity,
+            vmstate_identity: vmstate_stat.identity(),
             vmstate_content,
             detached_path: detached_path.to_owned(),
-            detached_identity,
+            detached_identity: detached_stat.identity(),
             detached_content,
             backing_files: Vec::new(),
         };
@@ -249,13 +374,17 @@ impl PinnedHotForkDiskFiles {
         let snapshot = ImmutableHotForkBackingFile {
             path: prior.basis.snapshot_path.clone(),
             identity: prior.basis.snapshot_identity,
+            stat: prior.basis.snapshot_stat,
             content: prior.basis.snapshot_content,
         };
         for (file, backing) in std::iter::once((&prior.snapshot, &snapshot))
             .chain(prior.backings.iter().map(|(file, backing)| (file, backing)))
         {
-            if hash_owned_file(file, &backing.path, "retained immutable ancestor")?
-                != (backing.identity, backing.content)
+            let (observed_stat, observed_content) =
+                hash_owned_file(file, &backing.path, "retained immutable ancestor")?;
+            if observed_stat.identity() != backing.identity
+                || observed_content != backing.content
+                || backing.stat.is_some_and(|stat| stat != observed_stat)
             {
                 return Err(hot_fork_boundary_error(
                     "retained immutable ancestor changed before reacquisition",
@@ -264,8 +393,10 @@ impl PinnedHotForkDiskFiles {
             let retained = file.try_clone().map_err(|error| {
                 hot_fork_boundary_error(format!("retain immutable ancestor: {error}"))
             })?;
-            self.basis.backing_files.push(backing.clone());
-            self.backings.push((retained, backing.clone()));
+            let mut updated = backing.clone();
+            updated.stat = Some(observed_stat);
+            self.basis.backing_files.push(updated.clone());
+            self.backings.push((retained, updated));
         }
         Ok(())
     }
@@ -283,15 +414,20 @@ impl PinnedHotForkDiskFiles {
             let file = File::open(&backing.path).map_err(|error| {
                 hot_fork_boundary_error(format!("open admitted child backing: {error}"))
             })?;
-            if hash_owned_file(&file, &backing.path, "admitted child backing")?
-                != (backing.identity, backing.content)
+            let (observed_stat, observed_content) =
+                hash_owned_file(&file, &backing.path, "admitted child backing")?;
+            if observed_stat.identity() != backing.identity
+                || observed_content != backing.content
+                || backing.stat.is_some_and(|stat| stat != observed_stat)
             {
                 return Err(hot_fork_boundary_error(
                     "admitted child backing changed before descendant capture",
                 ));
             }
-            self.basis.backing_files.push(backing.clone());
-            self.backings.push((file, backing.clone()));
+            let mut updated = backing.clone();
+            updated.stat = Some(observed_stat);
+            self.basis.backing_files.push(updated.clone());
+            self.backings.push((file, updated));
         }
         Ok(())
     }
@@ -299,6 +435,53 @@ impl PinnedHotForkDiskFiles {
     /// Returns the independently authenticated continuation disk basis.
     pub(super) fn basis(&self) -> &ProductionVmHotForkDiskBasis {
         &self.basis
+    }
+
+    /// Captures current regular-file metadata fingerprints for the frozen
+    /// VMState and detached overlay files.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SchedulerError`] when either file can no longer be inspected
+    /// or no longer resolves to its pinned regular inode.
+    pub(super) fn mutable_file_stats(
+        &self,
+    ) -> Result<(FileStatFingerprint, FileStatFingerprint), SchedulerError> {
+        let vmstate = capture_open_and_named_stat(
+            &self.vmstate,
+            &self.basis.vmstate_path,
+            self.basis.vmstate_identity,
+            "pinned parentless VMState",
+        )?;
+        let detached = capture_open_and_named_stat(
+            &self.detached,
+            &self.basis.detached_path,
+            self.basis.detached_identity,
+            "pinned detached root overlay",
+        )?;
+        Ok((vmstate, detached))
+    }
+
+    /// Checks whether the frozen VMState and detached overlay files still
+    /// match the metadata fingerprints recorded after graph authentication.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SchedulerError`] when metadata inspection fails.
+    pub(super) fn mutable_file_stats_match(
+        &self,
+        expected: (FileStatFingerprint, FileStatFingerprint),
+    ) -> Result<bool, SchedulerError> {
+        let (vmstate_stat, detached_stat) = expected;
+        Ok(vmstate_stat.matches_open_and_named(
+            &self.vmstate,
+            &self.basis.vmstate_path,
+            "pinned parentless VMState",
+        )? && detached_stat.matches_open_and_named(
+            &self.detached,
+            &self.basis.detached_path,
+            "pinned detached root overlay",
+        )?)
     }
 
     /// Independently authenticates every native graph file against admitted custody.
@@ -399,7 +582,11 @@ impl PinnedHotForkDiskFiles {
         Ok(())
     }
 
-    /// Rechecks immutable bytes and all retained file identities.
+    /// Rechecks immutable files and all retained file identities.
+    ///
+    /// Large already-authenticated immutable files (`> 1 MiB`) are verified in
+    /// O(1) against their pinned [`FileStatFingerprint`]; smaller files are
+    /// always full-hashed.
     ///
     /// # Errors
     ///
@@ -410,25 +597,39 @@ impl PinnedHotForkDiskFiles {
             (
                 &self.snapshot,
                 self.basis.snapshot_path.as_path(),
+                self.basis.snapshot_stat,
                 self.basis.snapshot_identity,
                 self.basis.snapshot_content,
             ),
             (
                 &self.boot,
                 self.basis.boot_path.as_path(),
+                self.basis.boot_stat,
                 self.basis.boot_identity,
                 self.basis.boot_content,
             ),
         ];
-        for (file, path, identity, content) in immutable {
-            if hash_owned_file(file, path, "retained hot-fork disk file")? != (identity, content) {
+        for (file, path, stat, identity, content) in immutable {
+            if !verify_immutable_file(
+                file,
+                path,
+                stat,
+                identity,
+                content,
+                "retained hot-fork disk file",
+            )? {
                 return Ok(false);
             }
         }
         for (file, backing) in &self.backings {
-            if hash_owned_file(file, &backing.path, "retained immutable ancestor")?
-                != (backing.identity, backing.content)
-            {
+            if !verify_immutable_file(
+                file,
+                &backing.path,
+                backing.stat,
+                backing.identity,
+                backing.content,
+                "retained immutable ancestor",
+            )? {
                 return Ok(false);
             }
         }
@@ -444,11 +645,65 @@ impl PinnedHotForkDiskFiles {
     }
 }
 
+fn verify_immutable_file(
+    file: &File,
+    path: &Path,
+    expected_stat: Option<FileStatFingerprint>,
+    expected_identity: (u64, u64),
+    expected_content: ContentHash,
+    purpose: &str,
+) -> Result<bool, SchedulerError> {
+    if let Some(stat) = expected_stat
+        && stat.eligible_for_stat_fast_path()
+    {
+        if stat.identity() != expected_identity {
+            return Ok(false);
+        }
+        return stat.matches_open_and_named(file, path, purpose);
+    }
+    let (observed_stat, observed_content) = hash_owned_file(file, path, purpose)?;
+    if let Some(stat) = expected_stat
+        && observed_stat != stat
+    {
+        return Ok(false);
+    }
+    Ok(observed_stat.identity() == expected_identity && observed_content == expected_content)
+}
+
+fn capture_open_and_named_stat(
+    file: &File,
+    path: &Path,
+    expected_identity: (u64, u64),
+    purpose: &str,
+) -> Result<FileStatFingerprint, SchedulerError> {
+    let descriptor = file.metadata().map_err(|error| {
+        hot_fork_boundary_error(format!("inspect {purpose} descriptor: {error}"))
+    })?;
+    let named = std::fs::symlink_metadata(path)
+        .map_err(|error| hot_fork_boundary_error(format!("inspect {purpose} path: {error}")))?;
+    let Some(descriptor_stat) = FileStatFingerprint::from_metadata(&descriptor) else {
+        return Err(hot_fork_boundary_error(format!(
+            "{purpose} descriptor is no longer a regular file",
+        )));
+    };
+    let Some(named_stat) = FileStatFingerprint::from_metadata(&named) else {
+        return Err(hot_fork_boundary_error(format!(
+            "{purpose} path is no longer a regular file",
+        )));
+    };
+    if descriptor_stat != named_stat || descriptor_stat.identity() != expected_identity {
+        return Err(hot_fork_boundary_error(format!(
+            "{purpose} path no longer names its pinned regular inode",
+        )));
+    }
+    Ok(descriptor_stat)
+}
+
 fn hash_owned_file(
     file: &File,
     path: &Path,
     purpose: &str,
-) -> Result<((u64, u64), ContentHash), SchedulerError> {
+) -> Result<(FileStatFingerprint, ContentHash), SchedulerError> {
     let mut reader = file.try_clone().map_err(|error| {
         hot_fork_boundary_error(format!("duplicate {purpose} descriptor: {error}",))
     })?;
@@ -457,13 +712,22 @@ fn hash_owned_file(
     })?;
     let named = std::fs::symlink_metadata(path)
         .map_err(|error| hot_fork_boundary_error(format!("inspect {purpose} path: {error}",)))?;
-    if !before.is_file()
-        || !named.is_file()
-        || before.dev() != named.dev()
-        || before.ino() != named.ino()
-    {
+    let (Some(before_stat), Some(named_stat)) = (
+        FileStatFingerprint::from_metadata(&before),
+        FileStatFingerprint::from_metadata(&named),
+    ) else {
         return Err(hot_fork_boundary_error(format!(
             "{purpose} path no longer names its pinned regular inode",
+        )));
+    };
+    if before_stat.identity() != named_stat.identity() {
+        return Err(hot_fork_boundary_error(format!(
+            "{purpose} path no longer names its pinned regular inode",
+        )));
+    }
+    if before_stat != named_stat {
+        return Err(hot_fork_boundary_error(format!(
+            "{purpose} changed while its contents were authenticated",
         )));
     }
     reader
@@ -486,19 +750,13 @@ fn hash_owned_file(
     let after = reader
         .metadata()
         .map_err(|error| hot_fork_boundary_error(format!("reinspect {purpose}: {error}",)))?;
-    if before.dev() != after.dev()
-        || before.ino() != after.ino()
-        || before.len() != after.len()
-        || before.modified().ok() != after.modified().ok()
-        || before.ctime() != after.ctime()
-        || before.ctime_nsec() != after.ctime_nsec()
-    {
+    if FileStatFingerprint::from_metadata(&after) != Some(before_stat) {
         return Err(hot_fork_boundary_error(format!(
             "{purpose} changed while its contents were authenticated",
         )));
     }
     Ok((
-        (after.dev(), after.ino()),
+        before_stat,
         ContentHash {
             bytes: *hasher.finalize().as_bytes(),
         },
@@ -733,16 +991,18 @@ mod tests {
             seal_generation: 1,
             backend_id: 1,
             snapshot_path: paths[0].clone(),
-            snapshot_identity: identities[0].0,
+            snapshot_identity: identities[0].0.identity(),
+            snapshot_stat: Some(identities[0].0),
             snapshot_content: identities[0].1,
             boot_path: paths[1].clone(),
-            boot_identity: identities[1].0,
+            boot_identity: identities[1].0.identity(),
+            boot_stat: Some(identities[1].0),
             boot_content: identities[1].1,
             vmstate_path: paths[2].clone(),
-            vmstate_identity: identities[2].0,
+            vmstate_identity: identities[2].0.identity(),
             vmstate_content: identities[2].1,
             detached_path: paths[3].clone(),
-            detached_identity: identities[3].0,
+            detached_identity: identities[3].0.identity(),
             detached_content: identities[3].1,
             backing_files: Vec::new(),
         };
@@ -759,5 +1019,92 @@ mod tests {
         std::fs::rename(&paths[2], directory.path().join("old-vmstate")).unwrap();
         std::fs::write(&paths[2], b"replacement vmstate").unwrap();
         assert!(basis.reopen_current(identities[1].1).is_err());
+    }
+
+    #[test]
+    fn large_immutable_boot_stat_fast_path_accepts_unchanged_and_rejects_mutations()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let directory = tempfile::tempdir()?;
+        let paths = ["snapshot", "boot.ext4", "vmstate", "detached"]
+            .map(|name| directory.path().join(name));
+        std::fs::write(&paths[0], b"snapshot-overlay")?;
+        let large_len = (IMMUTABLE_STAT_FAST_PATH_MIN_BYTES as usize) + 4096;
+        let large_boot = vec![0x5a_u8; large_len];
+        std::fs::write(&paths[1], &large_boot)?;
+        std::fs::write(&paths[2], b"vmstate")?;
+        std::fs::write(&paths[3], b"detached")?;
+
+        let snapshot = File::open(&paths[0])?;
+        let snapshot_meta = snapshot.metadata()?;
+        let expected_boot = ContentHash::from_bytes(&large_boot);
+        let files = PinnedHotForkDiskFiles::capture(
+            NativeDiskSealIdentity {
+                source_pid: 901,
+                generation: 1,
+                backend_id: 3,
+                snapshot_identity: (snapshot_meta.dev(), snapshot_meta.ino()),
+            },
+            (snapshot, &paths[0]),
+            (File::open(&paths[1])?, &paths[1]),
+            expected_boot,
+            (File::open(&paths[2])?, &paths[2]),
+            (File::open(&paths[3])?, &paths[3]),
+        )?;
+
+        assert!(
+            files
+                .basis()
+                .boot_stat
+                .is_some_and(FileStatFingerprint::eligible_for_stat_fast_path)
+        );
+        assert!(files.basis().matches_large_boot_image_path(&paths[1]));
+        assert!(files.current()?);
+        assert_eq!(files.basis().reopen_current(expected_boot)?.len(), 4);
+
+        // Truncating the large boot image by one byte must fail closed.
+        File::options()
+            .write(true)
+            .open(&paths[1])?
+            .set_len((large_len - 1) as u64)?;
+        assert!(!files.basis().matches_large_boot_image_path(&paths[1]));
+        assert!(!files.current()?);
+        assert!(files.basis().reopen_current(expected_boot).is_err());
+
+        // Replacing the large boot image with a symlink to an identical copy
+        // must also fail closed.
+        let symlink_dir = tempfile::tempdir()?;
+        let symlink_paths = ["snapshot", "boot.ext4", "vmstate", "detached"]
+            .map(|name| symlink_dir.path().join(name));
+        std::fs::write(&symlink_paths[0], b"snapshot-overlay")?;
+        std::fs::write(&symlink_paths[1], &large_boot)?;
+        std::fs::write(&symlink_paths[2], b"vmstate")?;
+        std::fs::write(&symlink_paths[3], b"detached")?;
+        let snapshot2 = File::open(&symlink_paths[0])?;
+        let snapshot2_meta = snapshot2.metadata()?;
+        let files2 = PinnedHotForkDiskFiles::capture(
+            NativeDiskSealIdentity {
+                source_pid: 902,
+                generation: 1,
+                backend_id: 3,
+                snapshot_identity: (snapshot2_meta.dev(), snapshot2_meta.ino()),
+            },
+            (snapshot2, &symlink_paths[0]),
+            (File::open(&symlink_paths[1])?, &symlink_paths[1]),
+            expected_boot,
+            (File::open(&symlink_paths[2])?, &symlink_paths[2]),
+            (File::open(&symlink_paths[3])?, &symlink_paths[3]),
+        )?;
+        let copy = symlink_dir.path().join("boot-copy.ext4");
+        std::fs::write(&copy, &large_boot)?;
+        std::fs::rename(&symlink_paths[1], symlink_dir.path().join("boot-orig.ext4"))?;
+        symlink(&copy, &symlink_paths[1])?;
+        assert!(
+            !files2
+                .basis()
+                .matches_large_boot_image_path(&symlink_paths[1])
+        );
+        assert!(!files2.current()?);
+        assert!(files2.basis().reopen_current(expected_boot).is_err());
+        Ok(())
     }
 }

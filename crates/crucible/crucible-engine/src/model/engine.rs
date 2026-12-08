@@ -926,17 +926,29 @@ pub(super) fn replay_suffix(
         });
     }
 
-    let mut replayed = start.clone();
-    for decision in suffix.decisions() {
-        replayed = try_step(&replayed, decision.clone())?;
-    }
-
-    if replayed.id() != target.id() {
-        return Err(EngineError::ReplayTargetMismatch {
-            expected: target.id(),
-            actual: replayed.id(),
-        });
-    }
+    let matches_target = start.def == target.def
+        && start.schedule.len().saturating_add(suffix.len()) == target.schedule.len()
+        && start
+            .schedule
+            .iter()
+            .chain(suffix.iter())
+            .eq(target.schedule.iter());
+    let replayed = if matches_target {
+        validate_app_random_draw_cap(&target.def, &target.schedule)?;
+        target.clone()
+    } else {
+        let mut replayed = start.clone();
+        for decision in suffix.iter() {
+            replayed = try_step(&replayed, decision.clone())?;
+        }
+        if replayed.id() != target.id() {
+            return Err(EngineError::ReplayTargetMismatch {
+                expected: target.id(),
+                actual: replayed.id(),
+            });
+        }
+        replayed
+    };
 
     if !suffix.is_empty()
         && (runtime.event_log.events != 0
@@ -957,7 +969,9 @@ pub(super) fn replay_suffix(
         scheduler.search_frontier = SearchFrontierChoices::empty();
     }
     let event_log = runtime.event_log;
-    scheduler.apply_decisions(suffix.decisions());
+    for decision in suffix.iter() {
+        scheduler.apply_decision(decision);
+    }
     runtime_for_configuration_with_scheduler(
         &replayed,
         node_blobs,
@@ -1574,17 +1588,26 @@ pub(super) fn minimization_candidates(
             remaining_work: maximum_candidates,
             admitted_kept_indices: BTreeSet::new(),
         };
-        collector.collect_campaign_branch_suffix_reductions();
-        for kept_len in 0..decisions.len().saturating_sub(removable_start) {
-            if collector.is_finished() {
-                break;
+        if config.interesting_window().is_some() {
+            // Windowed automatic minimization only enumerates subsets of
+            // controllable explorer decisions (overrides, preemptions, and
+            // campaign branches). Trailing DeliveryOrder / RngDraw records are
+            // deterministically re-emitted during replay and cannot be removed
+            // independently without producing guaranteed replay divergence.
+            collector.collect_windowed_controllable_candidates();
+        } else {
+            collector.collect_campaign_branch_suffix_reductions();
+            for kept_len in 0..decisions.len().saturating_sub(removable_start) {
+                if collector.is_finished() {
+                    break;
+                }
+                let mut kept_indices = (0..removable_start).collect::<Vec<_>>();
+                collector.collect_for_len(
+                    removable_start + kept_len,
+                    removable_start,
+                    &mut kept_indices,
+                );
             }
-            let mut kept_indices = (0..removable_start).collect::<Vec<_>>();
-            collector.collect_for_len(
-                removable_start + kept_len,
-                removable_start,
-                &mut kept_indices,
-            );
         }
     }
     candidates.sort_by(|left, right| {
@@ -1638,6 +1661,82 @@ impl MinimizationCandidateCollector<'_> {
 
     fn is_finished(&self) -> bool {
         self.is_full() || self.remaining_work == 0
+    }
+
+    fn collect_windowed_controllable_candidates(&mut self) {
+        let controllable = (self.removable_start..self.decisions.len())
+            .filter(|&index| {
+                super::reproduction::is_automatic_minimization_controllable(&self.decisions[index])
+            })
+            .collect::<Vec<_>>();
+        if controllable.is_empty() {
+            if self.removable_start < self.decisions.len() {
+                self.admit_candidate((0..self.removable_start).collect());
+            }
+            return;
+        }
+
+        if controllable
+            .iter()
+            .any(|&index| is_campaign_branch_selection(&self.decisions[index]))
+        {
+            // Prioritize dropping the full window, then keeping each campaign
+            // branch prefix that actually drops at least one later controllable
+            // decision.
+            self.admit_candidate(expand_controllable_subset(&controllable, &[]));
+            for pos in 0..controllable.len().saturating_sub(1) {
+                if self.is_finished() {
+                    break;
+                }
+                if is_campaign_branch_selection(&self.decisions[controllable[pos]]) {
+                    self.admit_candidate(expand_controllable_subset(
+                        &controllable,
+                        &controllable[..=pos],
+                    ));
+                }
+            }
+        }
+
+        for kept_len in 0..controllable.len() {
+            if self.is_finished() {
+                break;
+            }
+            let mut kept_ctrl = Vec::with_capacity(kept_len);
+            self.collect_controllable_for_len(&controllable, kept_len, 0, &mut kept_ctrl);
+        }
+    }
+
+    fn collect_controllable_for_len(
+        &mut self,
+        controllable: &[usize],
+        kept_len: usize,
+        start_pos: usize,
+        kept_ctrl: &mut Vec<usize>,
+    ) {
+        if self.is_finished() {
+            return;
+        }
+        if kept_ctrl.len() == kept_len {
+            self.admit_candidate(expand_controllable_subset(controllable, kept_ctrl));
+            return;
+        }
+        let remaining = kept_len - kept_ctrl.len();
+        let max_start = controllable.len().saturating_sub(remaining);
+        for pos in start_pos..=max_start {
+            if self.is_finished() {
+                break;
+            }
+            let index = controllable[pos];
+            if is_campaign_branch_selection(&self.decisions[index]) && kept_ctrl.len() != pos {
+                // A campaign branch selection authenticates the complete
+                // schedule prefix at its original index.
+                self.spend_work();
+                continue;
+            }
+            kept_ctrl.push(index);
+            self.collect_controllable_for_len(controllable, kept_len, pos + 1, kept_ctrl);
+            kept_ctrl.pop();
+        }
     }
 
     fn collect_campaign_branch_suffix_reductions(&mut self) {
@@ -1708,6 +1807,22 @@ impl MinimizationCandidateCollector<'_> {
             kept_indices.pop();
         }
     }
+}
+
+fn expand_controllable_subset(controllable: &[usize], kept_ctrl: &[usize]) -> Vec<usize> {
+    let first_removed = controllable
+        .iter()
+        .copied()
+        .find(|index| !kept_ctrl.contains(index))
+        .unwrap_or_else(|| controllable.last().map_or(0, |index| index + 1));
+    let mut kept_indices = (0..first_removed).collect::<Vec<_>>();
+    kept_indices.extend(
+        kept_ctrl
+            .iter()
+            .copied()
+            .filter(|&index| index > first_removed),
+    );
+    kept_indices
 }
 
 fn is_campaign_branch_selection(decision: &Decision) -> bool {

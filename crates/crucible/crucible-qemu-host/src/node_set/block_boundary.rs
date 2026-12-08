@@ -74,6 +74,9 @@ impl QemuNodeSet {
         evaluation_sequence: u64,
         actions: &[crucible_engine::model::ResolvedBindingAction],
     ) -> Result<(), BackendError> {
+        if actions.is_empty() {
+            return Ok(());
+        }
         let rollback = self.checkpoint_block_boundary_state()?;
         for node in self.nodes.values_mut() {
             if let Err(error) =

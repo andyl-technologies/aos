@@ -549,6 +549,7 @@ fn lifecycle_without_backends(
             debug_gateway_teardown_required: false,
             indeterminate_debug_candidate: None,
             node_launcher: Box::new(PackagedProductionVmNodeLauncher),
+            ram_paging: None,
             _run_directory: run_directory,
             retained_hot_fork_disk_owners: Vec::new(),
             retained_resource_owners: Vec::new(),
@@ -563,6 +564,8 @@ fn lifecycle_without_backends(
             exact_ram_parents: BTreeMap::new(),
             repository_exact_ram_rebase: None,
             debug_runtime_evidence: Vec::new(),
+            ram_snapshot_manifests: BTreeMap::new(),
+            ram_paging_stats: ram_paging::ProductionVmRamPagingStats::default(),
         },
         transients: RunTransients {
             runtime_progress: runtime::progress::RuntimeProgress::default(),

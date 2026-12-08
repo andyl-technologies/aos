@@ -24,15 +24,15 @@ const _: () = assert!(
         == FAILURE_TRIAGE_REPLAY_EVIDENCE_SCHEMA_VERSION
 );
 const MAX_FAILURE_SOURCE_BYTES: usize = 1024 * 1024;
-const MAX_CAUSAL_ENTRIES_BYTES: usize = 16 * 1024 * 1024;
-const MAX_CAUSAL_ENTRIES: usize = 65_536;
+const MAX_CAUSAL_ENTRIES_BYTES: usize = 80 * 1024 * 1024;
+const MAX_CAUSAL_ENTRIES: usize = 262_144;
 const MAX_RECORDED_EVENT_FRAMES: usize = 65_536;
 const MAX_RECORDED_EVENT_FRAME_BYTES: usize = 1024 * 1024;
 const MAX_RECORDED_EVENT_FRAME_TOTAL_BYTES: usize = 16 * 1024 * 1024;
-const MAX_FAILURE_SIGNATURE_MATERIAL_BYTES: usize = 16 * 1024 * 1024;
+const MAX_FAILURE_SIGNATURE_MATERIAL_BYTES: usize = 64 * 1024 * 1024;
 
 /// Maximum canonical size of one portable failure replay-evidence payload.
-pub const MAX_FAILURE_TRIAGE_REPLAY_EVIDENCE_BYTES: usize = 80 * 1024 * 1024;
+pub const MAX_FAILURE_TRIAGE_REPLAY_EVIDENCE_BYTES: usize = 128 * 1024 * 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct PairedDivergenceLogs {

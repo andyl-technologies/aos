@@ -251,12 +251,18 @@ impl QemuLiveHostIoRuntime {
             // host observation timing from selecting liveness. Servicing device
             // work invalidates the retained deadline and requires another
             // observation after the current-coordinate fence.
-            if completed_quantum_clamp_is_settled(
+            let device_completion_deadline = self
+                .region
+                .node_slot(self.vm_slot)
+                .map_err(map_slot_error)?
+                .device_completion_deadline_tick();
+            if completed_quantum_clamp_is_settled_with_device_deadline(
                 boundary_acknowledged,
                 boundary_exactly_acknowledged,
                 snapshot.current_icount,
                 expected_idle_wake_icount,
                 device_progress,
+                device_completion_deadline,
                 &observed,
             ) {
                 self.performance.finish(self.vm_slot, "acknowledged");

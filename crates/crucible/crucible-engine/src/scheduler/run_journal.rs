@@ -35,13 +35,13 @@ mod tests;
 
 pub use digest::{CausalPrefixDigest, EntryPrefixDigest, SegmentChainDigest};
 pub use position::{JournalPosition, RunJournalHandle};
-use segment::encoded_entry_size;
 pub use segment::{
     DEFAULT_MAXIMUM_EVENT_LOG_BYTES, DirectoryRunJournalSegmentStore,
     MAX_RUN_JOURNAL_SEALED_SEGMENTS, MemoryRunJournalSegmentStore, RUN_JOURNAL_SEAL_TARGET_BYTES,
     RUN_JOURNAL_SEGMENT_HARD_MAX_BYTES, RUN_JOURNAL_SEGMENT_SCHEMA_VERSION, RunJournalSegmentRef,
     RunJournalSegmentStore, SealReceipt, decode_segment, encode_segment, segment_content_id,
 };
+use segment::{encoded_entry_size, encoded_segment_size};
 
 /// Failure while appending, sealing, persisting, or restoring a [`RunJournal`].
 #[derive(Debug, thiserror::Error)]
@@ -157,8 +157,8 @@ pub struct RunJournal {
     segment_chain: SegmentChainDigest,
     offset_prefix: ContentHash,
     offset: EventLogOffset,
-    sealed_segments: Vec<RunJournalSegmentRef>,
-    open_tail: Vec<SchedulerEventLogEntry>,
+    sealed_segments: Arc<Vec<RunJournalSegmentRef>>,
+    open_tail: crate::chunked_vec::ChunkedVec<SchedulerEventLogEntry, 64>,
     open_tail_encoded_bytes: usize,
 }
 
@@ -206,8 +206,8 @@ impl RunJournal {
             segment_chain: SegmentChainDigest::empty(),
             offset_prefix: prefix,
             offset: EventLogOffset::new(prefix, 0, 0),
-            sealed_segments: Vec::new(),
-            open_tail: Vec::new(),
+            sealed_segments: Arc::new(Vec::new()),
+            open_tail: crate::chunked_vec::ChunkedVec::new(),
             open_tail_encoded_bytes: 0,
         }
     }
@@ -230,8 +230,8 @@ impl RunJournal {
             segment_chain: SegmentChainDigest::empty(),
             offset_prefix,
             offset,
-            sealed_segments: Vec::new(),
-            open_tail: Vec::new(),
+            sealed_segments: Arc::new(Vec::new()),
+            open_tail: crate::chunked_vec::ChunkedVec::new(),
             open_tail_encoded_bytes: 0,
         }
     }
@@ -297,8 +297,8 @@ impl RunJournal {
         let open_tail_encoded_bytes = if position.open_tail.is_empty() {
             0
         } else {
-            let encoded = encode_segment(&position.open_tail)?;
-            if encoded.len() > seal_target_bytes {
+            let encoded_len = encoded_segment_size(&position.open_tail)?;
+            if encoded_len > seal_target_bytes {
                 return Err(RunJournalError::InvalidPosition {
                     reason: "carried open tail exceeds seal target bytes",
                 });
@@ -314,7 +314,7 @@ impl RunJournal {
                     .checked_add(1)
                     .ok_or(RunJournalError::SequenceOverflow)?;
             }
-            encoded.len()
+            encoded_len
         };
 
         let expected_count = expected_sequence
@@ -339,8 +339,8 @@ impl RunJournal {
             segment_chain: position.segment_chain,
             offset_prefix,
             offset: position.offset,
-            sealed_segments: position.sealed_segments,
-            open_tail: position.open_tail,
+            sealed_segments: Arc::new(position.sealed_segments),
+            open_tail: crate::chunked_vec::ChunkedVec::from_vec(position.open_tail),
             open_tail_encoded_bytes,
         })
     }
@@ -370,6 +370,10 @@ impl RunJournal {
         }
 
         // Validate dense sequencing and single-entry size up front so errors are atomic.
+        // Upper bound on the canonical segment envelope around one entry
+        // (24-byte magic + map/key/version/sequence/array headers).
+        const SINGLE_ENTRY_ENVELOPE_UPPER_BOUND: usize = 96;
+        let mut entry_footprints = Vec::with_capacity(entries.len());
         for (offset, entry) in entries.iter().enumerate() {
             let offset_u64 =
                 u64::try_from(offset).map_err(|_| RunJournalError::SequenceOverflow)?;
@@ -383,29 +387,33 @@ impl RunJournal {
                     actual: entry.sequence(),
                 });
             }
-            let single_bytes = match encode_segment(std::slice::from_ref(entry)) {
-                Ok(encoded) => encoded.len(),
-                Err(RunJournalError::SegmentExceedsHardLimit { encoded_bytes, .. }) => {
+            let footprint = encoded_entry_size(entry)?;
+            if footprint.saturating_add(SINGLE_ENTRY_ENVELOPE_UPPER_BOUND) >= self.seal_target_bytes
+            {
+                let single_bytes = match encode_segment(std::slice::from_ref(entry)) {
+                    Ok(encoded) => encoded.len(),
+                    Err(RunJournalError::SegmentExceedsHardLimit { encoded_bytes, .. }) => {
+                        return Err(RunJournalError::EntryExceedsSealTarget {
+                            entry_bytes: encoded_bytes,
+                            seal_target_bytes: self.seal_target_bytes,
+                        });
+                    }
+                    Err(other) => return Err(other),
+                };
+                if single_bytes > self.seal_target_bytes {
                     return Err(RunJournalError::EntryExceedsSealTarget {
-                        entry_bytes: encoded_bytes,
+                        entry_bytes: single_bytes,
                         seal_target_bytes: self.seal_target_bytes,
                     });
                 }
-                Err(other) => return Err(other),
-            };
-            if single_bytes > self.seal_target_bytes {
-                return Err(RunJournalError::EntryExceedsSealTarget {
-                    entry_bytes: single_bytes,
-                    seal_target_bytes: self.seal_target_bytes,
-                });
             }
+            entry_footprints.push(footprint);
         }
 
         let mut newly_sealed = Vec::new();
-        for entry in entries {
-            let entry_footprint = encoded_entry_size(entry)?;
+        for (entry, entry_footprint) in entries.iter().zip(entry_footprints) {
             let projected_size = if self.open_tail.is_empty() {
-                encode_segment(std::slice::from_ref(entry))?.len()
+                entry_footprint.saturating_add(SINGLE_ENTRY_ENVELOPE_UPPER_BOUND)
             } else {
                 self.open_tail_encoded_bytes.saturating_add(entry_footprint)
             };
@@ -413,7 +421,7 @@ impl RunJournal {
             // Before sealing on the fast estimate, confirm with exact encoding when near the target
             // so seal points are an exact pure function of canonical segment bytes.
             if !self.open_tail.is_empty() && projected_size > self.seal_target_bytes {
-                let mut probe = self.open_tail.clone();
+                let mut probe = self.open_tail.to_vec();
                 probe.push(entry.clone());
                 let exact_size = encode_segment(&probe)?.len();
                 if exact_size > self.seal_target_bytes {
@@ -433,7 +441,8 @@ impl RunJournal {
             }
 
             if self.open_tail.is_empty() {
-                self.open_tail_encoded_bytes = encode_segment(std::slice::from_ref(entry))?.len();
+                self.open_tail_encoded_bytes =
+                    entry_footprint.saturating_add(SINGLE_ENTRY_ENVELOPE_UPPER_BOUND);
             } else {
                 self.open_tail_encoded_bytes =
                     self.open_tail_encoded_bytes.saturating_add(entry_footprint);
@@ -516,7 +525,7 @@ impl RunJournal {
             .sequence();
         let entry_count =
             u64::try_from(self.open_tail.len()).map_err(|_| RunJournalError::SequenceOverflow)?;
-        let bytes = encode_segment(&self.open_tail)?;
+        let bytes = encode_segment(self.open_tail.as_slice())?;
         let receipt = self.store.seal_segment(&bytes)?;
         let seg_ref = RunJournalSegmentRef {
             id: receipt.id,
@@ -530,7 +539,7 @@ impl RunJournal {
             seg_ref.entry_count,
             seg_ref.encoded_bytes,
         );
-        self.sealed_segments.push(seg_ref);
+        Arc::make_mut(&mut self.sealed_segments).push(seg_ref);
         self.open_tail.clear();
         self.open_tail_encoded_bytes = 0;
         Ok(seg_ref)
@@ -544,8 +553,8 @@ impl RunJournal {
             causal_prefix: self.causal_prefix,
             segment_chain: self.segment_chain,
             offset: self.offset,
-            sealed_segments: self.sealed_segments.clone(),
-            open_tail: self.open_tail.clone(),
+            sealed_segments: (*self.sealed_segments).clone(),
+            open_tail: self.open_tail.to_vec(),
             base_sequence: self.base_sequence,
         }
     }
@@ -589,13 +598,23 @@ impl RunJournal {
     /// Returns the current unsealed open tail entries.
     #[must_use]
     pub fn open_tail(&self) -> &[SchedulerEventLogEntry] {
-        &self.open_tail
+        self.open_tail.as_slice()
     }
 
     /// Returns the underlying durable segment store handle.
     #[must_use]
     pub fn segment_store(&self) -> &Arc<dyn RunJournalSegmentStore> {
         &self.store
+    }
+
+    /// Replaces the backing segment store when no sealed segments depend on the prior store.
+    pub(in crate::scheduler) fn rebind_store_if_unsealed(
+        &mut self,
+        store: Arc<dyn RunJournalSegmentStore>,
+    ) {
+        if self.sealed_segments.is_empty() {
+            self.store = store;
+        }
     }
 }
 

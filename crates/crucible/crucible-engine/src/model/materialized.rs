@@ -568,7 +568,9 @@ impl SchedulerState {
     #[must_use]
     pub fn from_schedule(schedule: &Schedule) -> Self {
         let mut state = Self::empty();
-        state.apply_decisions(schedule.decisions());
+        for decision in schedule.iter() {
+            state.apply_decision(decision);
+        }
         state
     }
 
@@ -961,11 +963,15 @@ impl Checkpoint {
         node_blobs: BTreeMap<NodeId, NodeBlobRef>,
     ) -> Result<Self, EngineError> {
         let (parent, schedule_delta) = checkpoint_edge(configuration, parent)?;
+        let scheduler_state = match kind {
+            CheckpointKind::Thin => SchedulerState::empty(),
+            CheckpointKind::Fat => scheduler_state_for_configuration(configuration),
+        };
         let state = materialized_state_for_kind_with_scheduler(
             kind,
             &node_icounts,
             &node_blobs,
-            scheduler_state_for_configuration(configuration),
+            scheduler_state,
         );
         Ok(Self {
             id: configuration.id(),

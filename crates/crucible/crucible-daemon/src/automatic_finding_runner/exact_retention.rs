@@ -56,6 +56,15 @@ pub(crate) trait FindingExactRetentionSource: FindingExactCheckpointAuthenticato
         context: &AttemptExecutionContext,
     ) -> bool;
 
+    /// Authenticates the admitted attempt's exact-user-pins policy before capture.
+    fn exact_user_pins_enabled(
+        &self,
+        _input: &CrucibleAttemptExecution,
+        _context: &AttemptExecutionContext,
+    ) -> bool {
+        false
+    }
+
     /// Publishes and catalogs a failed observation's exact terminal root.
     fn retain_terminal_checkpoint(
         &self,
@@ -93,6 +102,27 @@ pub(crate) fn exact_findings_enabled(
     store
         .validate_attempt_retention_policy_basis(lineage, attempt, basis)
         .is_ok_and(|policy| policy.exact_findings())
+}
+
+pub(crate) fn exact_user_pins_enabled(
+    store: &CampaignExecutorStore,
+    input: &CrucibleAttemptExecution,
+    context: &AttemptExecutionContext,
+) -> bool {
+    let crucible_campaign::AttemptRetentionPolicyDisposition::Required(basis) =
+        context.retention_policy()
+    else {
+        return false;
+    };
+    let Ok(lineage) = input.lineage().id() else {
+        return false;
+    };
+    let Ok(attempt) = input.attempt().id() else {
+        return false;
+    };
+    store
+        .validate_attempt_retention_policy_basis(lineage, attempt, basis)
+        .is_ok_and(|policy| policy.exact_user_pins())
 }
 
 pub(crate) fn publish_authenticated_terminal_checkpoint(
@@ -292,6 +322,14 @@ impl FindingExactRetentionSource for CampaignRunFindingExactRetentionSource {
         exact_findings_enabled(&self.campaign, input, context)
     }
 
+    fn exact_user_pins_enabled(
+        &self,
+        input: &CrucibleAttemptExecution,
+        context: &AttemptExecutionContext,
+    ) -> bool {
+        exact_user_pins_enabled(&self.campaign, input, context)
+    }
+
     fn retain_terminal_checkpoint(
         &self,
         capture: &CapturedAttemptCheckpoint,
@@ -429,7 +467,9 @@ fn assertion_failure_boundary(
     }
 
     let terminal_events = execution.semantic_stop_events()?;
-    let quantum_start_events = execution.latest_quantum_start_events()?;
+    let quantum_start_events = execution
+        .assertion_violation_quantum_start_events(property)
+        .or_else(|| execution.latest_quantum_start_events())?;
     let terminal_len = usize::try_from(terminal_events).ok()?;
     let entries = execution.event_log_entries().get(..terminal_len)?;
     if quantum_start_events >= terminal_events {

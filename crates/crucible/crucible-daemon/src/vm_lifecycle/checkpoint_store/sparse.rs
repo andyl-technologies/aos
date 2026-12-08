@@ -123,7 +123,7 @@ pub(crate) fn stage_sparse_checkpoint_artifact_chunks_with_boundary(
             }
 
             let identity = hash_bytes_with_boundary(&buffer[..chunk_length], boundary)?;
-            persist_object_with_boundary(
+            persist_object_deferred_sync_with_boundary(
                 object_directory,
                 identity,
                 &buffer[..chunk_length],
@@ -160,7 +160,7 @@ pub(crate) fn stage_sparse_checkpoint_artifact_chunks_with_boundary(
         )));
     }
     let identity = sparse_artifact_identity(source_length, &extents)?;
-    sync_directory(object_directory)?;
+    sync_object_filesystem(object_directory)?;
 
     let artifact = ProductionCheckpointArtifact {
         source: ProductionCheckpointArtifactSource::ChunkStore(object_directory.to_path_buf()),

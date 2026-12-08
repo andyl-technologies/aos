@@ -250,6 +250,22 @@ impl QemuMappedQuantumShmemHotPath {
             let _view = mapped_view(&mut region, &self.config)?;
         }
 
+        // A paused selectable request may already have been mirrored out of
+        // `self.pending_selectable_requests` into `QemuNodeSet`; repopulate it
+        // from `selectable_catalog_plan` unless a reply is already queued or
+        // the request is still buffered locally, matching exact restoration.
+        let pending_selectable_requests = if !self.pending_selectable_requests.is_empty()
+            || self.queued_selectable_reply.is_some()
+        {
+            self.pending_selectable_requests.clone()
+        } else {
+            self.selectable_catalog_plan
+                .as_ref()
+                .and_then(|plan| plan.continuation().pending().cloned())
+                .into_iter()
+                .collect()
+        };
+
         Ok(Self {
             config: self.config.clone(),
             region,
@@ -267,7 +283,7 @@ impl QemuMappedQuantumShmemHotPath {
             last_marker_tick_ps: self.last_marker_tick_ps,
             pending_marker_events: self.pending_marker_events.clone(),
             pending_rng_evidence: self.pending_rng_evidence.clone(),
-            pending_selectable_requests: self.pending_selectable_requests.clone(),
+            pending_selectable_requests,
             selectable_catalog_plan: self.selectable_catalog_plan.clone(),
             queued_selectable_reply: self.queued_selectable_reply.clone(),
             send_authorizer: Arc::clone(&self.send_authorizer),
@@ -491,6 +507,11 @@ impl QemuShmemHotPathChannel for QemuMappedQuantumShmemHotPath {
         self.region.hot_fork_ring_io_snapshot().map_err(|source| {
             QemuNodeChannelError::new("query hot-fork ring I/O barrier", source.to_string())
         })
+    }
+
+    #[cfg(target_os = "linux")]
+    fn hot_fork_mapped_setup_region(&self) -> Option<&crucible_qemu_shmem::MappedSetupRegion> {
+        Some(&self.region)
     }
 
     fn capture_hot_fork_ring_image(

@@ -278,14 +278,17 @@ static void poll_events(void)
                 uint32_t disposition = get_u32(evidence + 32);
 
                 if (disposition == 2) {
-                    if (saw_delay_source || event.observed_tick % 8 != 7) {
+                    if (saw_delay_source ||
+                        event.observed_tick %
+                            CRUCIBLE_SHMEM_TICKS_PER_INSTRUCTION != 7) {
                         fail("delayed interrupt did not start at tick phase 7");
                     }
                     delay_source_tick = event.observed_tick;
                     saw_delay_source = true;
                 } else if (disposition == 6) {
                     if (!saw_delay_source || saw_delay_release ||
-                        event.observed_tick != delay_source_tick + 8) {
+                        event.observed_tick !=
+                            delay_source_tick + CRUCIBLE_SHMEM_TICKS_PER_NS) {
                         fail("1 ns deferred interrupt missed its exact tick");
                     }
                     saw_delay_release = true;
@@ -308,8 +311,8 @@ static void poll_events(void)
 }
 
 static void submit(uint16_t kind, uint64_t sequence, uint64_t target_icount,
-                   uint8_t binding_byte, bool prepare_only,
-                   const uint8_t precondition[32],
+                   uint64_t target_tick, uint8_t binding_byte,
+                   bool prepare_only, const uint8_t precondition[32],
                    const uint8_t *payload, size_t payload_len)
 {
     command.command_kind = kind;
@@ -318,6 +321,8 @@ static void submit(uint16_t kind, uint64_t sequence, uint64_t target_icount,
     command.command_sequence = sequence;
     command.target_icount = target_icount;
     command.authorization_ceiling_icount = target_icount;
+    command.target_tick = target_tick;
+    command.authorization_ceiling_tick = target_tick;
     memset(command.binding_hash, binding_byte, 32);
     if (precondition) {
         memcpy(command.expected_precondition_hash, precondition, 32);
@@ -350,34 +355,42 @@ static void completion(void *opaque)
     if (result.command_sequence == 1 &&
         result.status == CRUCIBLE_FAULT_STATUS_PREPARED) {
         submit(CRUCIBLE_FAULT_COMMAND_INTERRUPT_DISPOSITION, 2,
-               result.observed_icount + 16, 0x61, false,
-               result.before_hash, disposition_payload,
+               result.observed_icount + 16,
+               result.observed_tick +
+                   16 * CRUCIBLE_SHMEM_TICKS_PER_INSTRUCTION,
+               0x61, false, result.before_hash, disposition_payload,
                disposition_payload_len);
     } else if (result.command_sequence == 2 &&
                result.status == CRUCIBLE_FAULT_STATUS_APPLIED) {
         disposition_installed = true;
         submit(CRUCIBLE_FAULT_COMMAND_INTERRUPT_STORM, 3,
-               result.observed_icount + 16, 0x62, true, NULL,
-               storm_payload, storm_payload_len);
+               result.observed_icount + 16,
+               result.observed_tick +
+                   16 * CRUCIBLE_SHMEM_TICKS_PER_INSTRUCTION,
+               0x62, true, NULL, storm_payload, storm_payload_len);
     } else if (result.command_sequence == 3 &&
                result.status == CRUCIBLE_FAULT_STATUS_PREPARED) {
         submit(CRUCIBLE_FAULT_COMMAND_INTERRUPT_STORM, 4,
-               result.observed_icount + 16, 0x62, false,
-               result.before_hash, storm_payload, storm_payload_len);
+               result.observed_icount + 16,
+               result.observed_tick +
+                   16 * CRUCIBLE_SHMEM_TICKS_PER_INSTRUCTION,
+               0x62, false, result.before_hash, storm_payload,
+               storm_payload_len);
     } else if (result.command_sequence == 4 &&
                result.status == CRUCIBLE_FAULT_STATUS_APPLIED) {
         storm_installed = true;
         if (snapshot_source) {
             int64_t tick = qemu_plugin_sim_tick_observed();
 
-            if (tick < 0 || tick > INT64_MAX - 8 ||
+            if (tick < 0 ||
+                tick > INT64_MAX - (int64_t)CRUCIBLE_SHMEM_TICKS_PER_NS ||
                 qemu_plugin_request_vmstop() != 0) {
                 fail("pending storm could not stop at an exact boundary");
             }
             snapshot_ready = true;
             g_printerr("CRUCIBLE_INTERRUPT_SNAPSHOT_READY tick=%" G_GINT64_FORMAT
                        " expected_storm_tick=%" G_GINT64_FORMAT "\n",
-                       tick, tick + 8);
+                       tick, tick + (int64_t)CRUCIBLE_SHMEM_TICKS_PER_NS);
         }
     } else {
         g_printerr("interrupt result status=%u sequence=%" G_GUINT64_FORMAT
@@ -440,6 +453,7 @@ static void initial_tick_advanced(int status, int64_t tick, void *opaque)
         fail("interrupt fixture could not start at tick 7");
     }
     submit(CRUCIBLE_FAULT_COMMAND_INTERRUPT_DISPOSITION, 1, 64,
+           (uint64_t)tick + 64 * CRUCIBLE_SHMEM_TICKS_PER_INSTRUCTION,
            0x61, true, NULL, disposition_payload,
            disposition_payload_len);
 }
@@ -590,6 +604,7 @@ QEMU_PLUGIN_EXPORT int qemu_plugin_install(qemu_plugin_id_t id,
         return 0;
     }
     submit(CRUCIBLE_FAULT_COMMAND_INTERRUPT_DISPOSITION, 1, 64,
+           64 * CRUCIBLE_SHMEM_TICKS_PER_INSTRUCTION,
            0x61, true, NULL, disposition_payload,
            disposition_payload_len);
     return 0;

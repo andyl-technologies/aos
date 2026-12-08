@@ -554,9 +554,7 @@ pub(crate) fn replay_campaign_finding_in_live_qemu(
         });
     }
 
-    let backend_plan = plan_backend_selection(cli)?.ok_or_else(|| {
-        backend_error("campaign live-QEMU replay requires a resolved local backend")
-    })?;
+    let backend_plan = plan_backend_selection_for_live_replay(cli)?;
     if backend_plan.target != BackendExecutionTarget::Local {
         return Err(backend_error(
             "campaign live-QEMU replay does not support a remote daemon",
@@ -580,7 +578,12 @@ pub(crate) fn replay_campaign_finding_in_live_qemu(
     )?;
     let resources =
         crate::cli_verify_serve::campaign_run::guarded_run_resources(deployment.resources, None)?;
-    let mut lifecycle = production_qemu_lifecycle_config(backend)?;
+    let artifacts: std::sync::Arc<dyn crucible_engine::DagStore> = std::sync::Arc::new(
+        crucible_engine::LocalDagStore::new(default_run_store_root(cli)),
+    );
+    let mut lifecycle = production_qemu_lifecycle_config(backend)?
+        .with_world_artifacts(artifacts.clone())
+        .with_signal_artifacts(artifacts);
     let preemption_evidence = bounded_scheduler_preemption
         .then(crucible_daemon::BoundedSchedulerPreemptionEvidence::default);
     if let Some(evidence) = preemption_evidence.clone() {
@@ -589,8 +592,28 @@ pub(crate) fn replay_campaign_finding_in_live_qemu(
 
     let stop = match observation.map(crucible_campaign::Observation::stop) {
         Some(crucible_campaign::StopOutcome::Reached(stop)) => stop.clone(),
-        Some(crucible_campaign::StopOutcome::BoundedPrimaryReached { stop, .. }) => {
+        Some(crucible_campaign::StopOutcome::BoundedPrimaryReached { stop, .. })
+        | Some(crucible_campaign::StopOutcome::BoundedPrimaryTimeout { stop, .. }) => {
             stop.primary().clone()
+        }
+        Some(crucible_campaign::StopOutcome::PolicyTimeout { stop, .. }) => {
+            match stop.bounded_deadlines() {
+                Some((Some(virtual_time_picoseconds), Some(execution_quanta))) => {
+                    crucible_campaign::StopCondition::VirtualTimeOrExecutionQuanta {
+                        virtual_time_picoseconds,
+                        execution_quanta,
+                    }
+                }
+                Some((Some(virtual_time_picoseconds), None)) => {
+                    crucible_campaign::StopCondition::VirtualTimePicoseconds(
+                        virtual_time_picoseconds,
+                    )
+                }
+                Some((None, Some(execution_quanta))) => {
+                    crucible_campaign::StopCondition::ExecutionQuanta(execution_quanta)
+                }
+                _ => stop.primary().clone(),
+            }
         }
         Some(crucible_campaign::StopOutcome::ObservationReached(proof)) => {
             crucible_campaign::StopCondition::Observation(proof.condition().clone())

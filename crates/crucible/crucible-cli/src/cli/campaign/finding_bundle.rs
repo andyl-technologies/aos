@@ -47,7 +47,7 @@ mod minimization;
 use minimization::{FindingBundleMinimizationReport, finding_bundle_minimization_report};
 
 const MANIFEST_HEADER: &str = "crucible.campaign.finding-bundle.v2";
-const MAX_LEDGER_BYTES: usize = 64 * 1024 * 1024;
+const MAX_LEDGER_BYTES: usize = 1024 * 1024 * 1024;
 // One loose object contributes at most four path components; the margin
 // covers archive metadata and directory administration entries.
 const MAX_ARCHIVE_TREE_ENTRIES: usize = MAX_ARCHIVE_INVENTORY_ENTRIES.saturating_mul(5) + 1024;

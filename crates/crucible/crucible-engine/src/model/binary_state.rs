@@ -264,8 +264,8 @@ pub(super) fn read_scenario_form_binary(
 
 pub(super) fn write_schedule_binary(schedule: &Schedule, writer: &mut ScenarioBinaryWriter) {
     writer.write_hash(schedule.content_hash());
-    writer.write_count(schedule.decisions().len());
-    for decision in schedule.decisions() {
+    writer.write_count(schedule.len());
+    for decision in schedule.iter() {
         write_decision_binary(decision, writer);
     }
 }

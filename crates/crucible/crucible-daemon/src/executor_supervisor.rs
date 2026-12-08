@@ -61,6 +61,11 @@ impl SelectedExactCheckpointRoot {
         Self { checkpoint }
     }
 
+    /// Creates process-launch authority for an authenticated interactive resume handle.
+    pub(crate) const fn after_authenticated_resume_handle(checkpoint: ExactCheckpointId) -> Self {
+        Self { checkpoint }
+    }
+
     pub(crate) fn authorizes(&self, checkpoint: ExactCheckpointId) -> bool {
         self.checkpoint == checkpoint
     }

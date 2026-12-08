@@ -55,7 +55,7 @@ impl fmt::Debug for EventLogSegmentStore {
 #[derive(Clone, Debug)]
 pub struct EventLog {
     pub(in crate::scheduler) segment_store: EventLogSegmentStore,
-    pub(in crate::scheduler) segment_dependencies: Vec<ContentHash>,
+    pub(in crate::scheduler) segment_dependencies: crate::chunked_vec::ChunkedVec<ContentHash, 256>,
     pub(in crate::scheduler) prefix: ContentHash,
     pub(in crate::scheduler) offset: EventLogOffset,
     pub(in crate::scheduler) bytes: u64,
@@ -82,6 +82,22 @@ impl EventLog {
         Self::from_segment_store(EventLogSegmentStore::from_store(store))
     }
 
+    /// Builds an empty unified event log backed by `segment_store` for
+    /// content-addressed DAG segments and `journal_store` for sealed Run
+    /// Journal segments.
+    #[must_use]
+    pub fn with_segment_and_journal_stores(
+        segment_store: Arc<dyn DagStore>,
+        journal_store: Arc<dyn RunJournalSegmentStore>,
+    ) -> Self {
+        let prefix = scheduler_event_log_empty_prefix();
+        Self::from_offset_and_stores(
+            EventLogOffset::new(prefix, 0, 0),
+            EventLogSegmentStore::from_store(segment_store),
+            journal_store,
+        )
+    }
+
     fn from_segment_store(segment_store: EventLogSegmentStore) -> Self {
         let prefix = scheduler_event_log_empty_prefix();
         Self::from_offset_and_segment_store(EventLogOffset::new(prefix, 0, 0), segment_store)
@@ -106,20 +122,47 @@ impl EventLog {
         Self::from_offset_and_segment_store(offset, EventLogSegmentStore::from_store(store))
     }
 
+    /// Builds a unified event log resumed from `offset` and backed by
+    /// `segment_store` and `journal_store`.
+    #[must_use]
+    pub fn from_offset_with_stores(
+        offset: EventLogOffset,
+        segment_store: Arc<dyn DagStore>,
+        journal_store: Arc<dyn RunJournalSegmentStore>,
+    ) -> Self {
+        Self::from_offset_and_stores(
+            offset,
+            EventLogSegmentStore::from_store(segment_store),
+            journal_store,
+        )
+    }
+
     fn from_offset_and_segment_store(
         offset: EventLogOffset,
         segment_store: EventLogSegmentStore,
     ) -> Self {
+        Self::from_offset_and_stores(
+            offset,
+            segment_store,
+            Arc::new(MemoryRunJournalSegmentStore::new()),
+        )
+    }
+
+    fn from_offset_and_stores(
+        offset: EventLogOffset,
+        segment_store: EventLogSegmentStore,
+        journal_store: Arc<dyn RunJournalSegmentStore>,
+    ) -> Self {
         let prefix = scheduler_event_log_prefix_for_resume(offset);
         let run_journal =
             if offset.events == 0 && offset.bytes == 0 && offset.appended_segment.is_none() {
-                RunJournal::new()
+                RunJournal::with_store(journal_store)
             } else {
-                RunJournal::from_offset(offset, Arc::new(MemoryRunJournalSegmentStore::new()))
+                RunJournal::from_offset(offset, journal_store)
             };
         Self {
             segment_store,
-            segment_dependencies: Vec::new(),
+            segment_dependencies: crate::chunked_vec::ChunkedVec::new(),
             prefix,
             offset,
             bytes: offset.bytes,
@@ -265,14 +308,10 @@ impl EventLog {
             }
         }
 
-        let segment_bytes = scheduler_event_log_segment_bytes(self.prefix, &entries);
-        let segment_text = decode_scheduler_event_log_segment(&segment_bytes)
-            .map(|segment| segment.text_view())
-            .map_err(|error| SchedulerError::BoundaryViolation {
-                message: format!(
-                    "event-log segment canonical bytes did not decode after encode: {error:?}"
-                ),
-            })?;
+        validate_backend_input_stamps(&entries)?;
+        let segment_material = scheduler_event_log_segment_material(self.prefix, &entries);
+        let segment_bytes = segment_material.encode();
+        let segment_text = segment_material.text_view();
         let segment_hash = self.segment_store.put_segment(&segment_bytes)?;
         let appended_bytes =
             u64::try_from(segment_bytes.len()).map_err(|_| SchedulerError::BoundaryViolation {
@@ -329,4 +368,28 @@ impl Default for EventLog {
     fn default() -> Self {
         Self::new()
     }
+}
+
+fn validate_backend_input_stamps(entries: &[SchedulerEventLogEntry]) -> Result<(), SchedulerError> {
+    for entry in entries {
+        if entry.event_payload().kind() == "backend_input" {
+            let valid_source = entry.time().stamp.node.as_ref().is_some_and(|node| {
+                matches!(
+                    entry.source(),
+                    EventSource::Node { node: source_node } if source_node == node
+                )
+            });
+            if !valid_source || entry.time().stamp.retired.is_none() {
+                return Err(SchedulerError::BoundaryViolation {
+                    message: format!(
+                        "event-log segment canonical bytes did not decode after encode: {:?}",
+                        SchedulerEventLogSegmentDecodeError::InvalidBackendInputStamp {
+                            sequence: entry.sequence(),
+                        }
+                    ),
+                });
+            }
+        }
+    }
+    Ok(())
 }

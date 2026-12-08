@@ -25,7 +25,6 @@ such as checkpoint, frontier, and reproduction artifact are defined in the
 | Fleet search model | `crates/crucible/crucible-engine/src/model/temporal_graph/core.rs` (`TemporalGraph::search_with_work_stealing_fleet`) |
 | Fleet equivalence report | `crates/crucible/crucible-engine/src/model/exploration/guidance.rs` (`FleetEquivalenceReport`) |
 | Claim ordering and divergence | `crates/crucible/crucible-engine/src/model/runtime/search.rs` |
-| Equivalence test | `crates/crucible/crucible-engine/tests/gate_fleet_equivalence.rs` |
 | Content store & S3 backend | `crates/crucible/crucible-store/src/content_store.rs`, `crates/crucible/crucible-store-s3/` |
 
 `crucible-store` owns the streaming, domain-separated `content_store` and
@@ -363,7 +362,7 @@ finding-set or artifact difference. It also carries a
 localization handoff: it names the configuration where replay-oracle
 bisection should begin.
 
-`crates/crucible/crucible-engine/tests/gate_fleet_equivalence.rs` covers:
+Fleet equivalence validation covers:
 
 - Single-host breadth-first search against a four-host fleet, comparing
   finding sets and artifacts. It also checks that a reordered fleet can

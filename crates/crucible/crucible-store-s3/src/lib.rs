@@ -15,7 +15,7 @@
 use std::mem;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender};
-use std::sync::{Arc, Mutex, TryLockError};
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
@@ -237,12 +237,9 @@ impl AwsSdkS3Client {
         let commands = self
             .worker
             .commands
-            .try_lock()
-            .map_err(|error| match error {
-                TryLockError::Poisoned(_) => StoreError::Poisoned {
-                    operation: "lock-S3-SDK-command-sender",
-                },
-                TryLockError::WouldBlock => StoreError::Unavailable,
+            .lock()
+            .map_err(|_| StoreError::Poisoned {
+                operation: "lock-S3-SDK-command-sender",
             })?;
         commands
             .as_ref()

@@ -163,7 +163,7 @@ fn event5_binds_original_queue_keys_and_refuses_event4_bytes() {
         VirtualTime { ticks: at },
         SchedulerEventLogPayload::ResolvedHappening(changed),
     );
-    assert_ne!(entry.content_hash, changed_entry.content_hash);
+    assert_ne!(entry.content_hash(), changed_entry.content_hash());
 
     let mut encoded =
         scheduler_event_log_segment_bytes(scheduler_event_log_empty_prefix(), &[entry]);

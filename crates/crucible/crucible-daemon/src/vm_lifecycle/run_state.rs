@@ -38,6 +38,7 @@ use super::quantum_loop::{
     ExactCheckpointPublicationState, LifecycleStatePersistence, PendingHeldHostOutcomes,
     PendingLiveNetworkPrefix,
 };
+use super::ram_paging;
 use super::runtime::ProductionExactCheckpointNotReady;
 use super::runtime::progress::RuntimeProgress;
 use super::{
@@ -111,6 +112,10 @@ pub(crate) struct RunAuthority {
     pub(super) debug_gateway_teardown_required: bool,
     pub(super) indeterminate_debug_candidate: Option<Box<ProductionVmLifecycleLoop>>,
     pub(super) node_launcher: Box<dyn ProductionVmNodeLauncher>,
+    // Declared after `inner` (QEMU processes) and before `_run_directory` so
+    // QEMU processes stop before page permits/backing files release, and
+    // backing files close before the temporary run directory is removed.
+    pub(super) ram_paging: Option<ram_paging::ProductionVmRamPagingAuthority>,
     pub(super) _run_directory: ProductionRunDirectory,
     // Disk pins close after authenticated reap, before aggregate quota release.
     pub(super) retained_hot_fork_disk_owners: Vec<Box<dyn Send>>,
@@ -129,6 +134,8 @@ pub(crate) struct RunCaches {
     pub(super) exact_ram_parents: BTreeMap<ContentHash, ProductionExactRamPublishedParent>,
     pub(super) repository_exact_ram_rebase: Option<ProductionRepositoryExactRamRebase>,
     pub(super) debug_runtime_evidence: Vec<ProductionVmDebugRuntimeEvidence>,
+    pub(super) ram_snapshot_manifests: BTreeMap<NodeId, crucible_store::ram::PersistedRamSnapshot>,
+    pub(super) ram_paging_stats: ram_paging::ProductionVmRamPagingStats,
 }
 
 /// Class 5: per-quantum scratch state and unsettled host continuations.
@@ -219,6 +226,10 @@ pub(crate) struct HotTierAttachment {
     pub(super) block_bindings: BTreeMap<NodeId, storage_faults::ProductionBlockBinding>,
     pub(super) ninep_bindings: BTreeMap<NodeId, storage_faults::ProductionNinepBinding>,
     pub(super) active_host_io: BTreeMap<NodeId, QemuHostIoCheckpoint>,
+    pub(super) scheduler_identity: ContentHash,
+    pub(super) hot_fork_scheduler: Option<Arc<SingleScheduler>>,
+    pub(super) inherited_exact_ram_rebase:
+        BTreeMap<NodeId, crucible_qemu_host::QmpCheckpointIdentity>,
     pub(super) nodes: Vec<hot_fork::ProductionVmHotForkNodeBoundary>,
     pub(super) io_nodes: Vec<hot_fork::ProductionVmHotForkIoNodeBoundary>,
 }
@@ -233,6 +244,9 @@ impl HotTierAttachment {
             block_bindings: self.block_bindings.clone(),
             ninep_bindings: self.ninep_bindings.clone(),
             active_host_io: self.active_host_io.clone(),
+            scheduler_identity: self.scheduler_identity,
+            hot_fork_scheduler: self.hot_fork_scheduler.as_ref().map(Arc::clone),
+            inherited_exact_ram_rebase: self.inherited_exact_ram_rebase.clone(),
             nodes: self.nodes.clone(),
             io_nodes: self.io_nodes.clone(),
         }
@@ -703,6 +717,7 @@ mod tests {
                         debug_gateway_teardown_required,
                         indeterminate_debug_candidate,
                         node_launcher,
+                        ram_paging,
                         _run_directory,
                         retained_hot_fork_disk_owners,
                         retained_resource_owners,
@@ -718,6 +733,8 @@ mod tests {
                         exact_ram_parents,
                         repository_exact_ram_rebase,
                         debug_runtime_evidence,
+                        ram_snapshot_manifests,
+                        ram_paging_stats,
                     },
                 transients:
                     RunTransients {
@@ -766,6 +783,7 @@ mod tests {
                 debug_gateway_teardown_required,
                 indeterminate_debug_candidate,
                 node_launcher,
+                ram_paging,
                 _run_directory,
                 retained_hot_fork_disk_owners,
                 retained_resource_owners,
@@ -778,6 +796,8 @@ mod tests {
                 exact_ram_parents,
                 repository_exact_ram_rebase,
                 debug_runtime_evidence,
+                ram_snapshot_manifests,
+                ram_paging_stats,
                 runtime_progress,
                 pending_live_network_prefix,
                 pending_held_host_outcomes,

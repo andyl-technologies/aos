@@ -44,6 +44,61 @@ fn production_journal_sequence_never_reuses_an_a_b_a_coordinate() {
     assert_eq!(cursor.last_coordinate_sequence(), 1);
     assert_eq!(cursor.journal_sequence, 3);
 }
+
+#[test]
+fn production_fault_cursor_preview_and_recorded_rollback_preserve_unique_arc() {
+    let mut cursor = ProductionFaultEvaluationCursor::default();
+    let initial_first = cursor
+        .next_sequence(10)
+        .unwrap_or_else(|error| panic!("{error}"));
+    assert_eq!(
+        (initial_first.same_coordinate, initial_first.journal),
+        (0, 0)
+    );
+    assert_eq!(Arc::strong_count(&cursor.per_coordinate_sequence), 1);
+
+    let preview_same = cursor
+        .preview_next_sequence(10)
+        .unwrap_or_else(|error| panic!("{error}"));
+    let preview_new = cursor
+        .preview_next_sequence(20)
+        .unwrap_or_else(|error| panic!("{error}"));
+    assert_eq!((preview_same.same_coordinate, preview_same.journal), (1, 1));
+    assert_eq!((preview_new.same_coordinate, preview_new.journal), (0, 1));
+    assert_eq!(Arc::strong_count(&cursor.per_coordinate_sequence), 1);
+
+    let snapshot_before = cursor.clone();
+    // Drop snapshot before mutating so Arc::strong_count returns to 1 on the hot path.
+    let expected_last = snapshot_before.last_coordinate();
+    let expected_seq = snapshot_before.last_coordinate_sequence();
+    let expected_journal = snapshot_before.journal_sequence;
+    let expected_entries = (*snapshot_before.per_coordinate_sequence).clone();
+    drop(snapshot_before);
+    assert_eq!(Arc::strong_count(&cursor.per_coordinate_sequence), 1);
+
+    let mut rollback = cursor.begin_rollback();
+    assert_eq!(Arc::strong_count(&cursor.per_coordinate_sequence), 1);
+    let first = cursor
+        .next_sequence_recorded(10, &mut rollback)
+        .unwrap_or_else(|error| panic!("{error}"));
+    let second = cursor
+        .next_sequence_recorded(20, &mut rollback)
+        .unwrap_or_else(|error| panic!("{error}"));
+    let third = cursor
+        .next_sequence_recorded(20, &mut rollback)
+        .unwrap_or_else(|error| panic!("{error}"));
+    assert_eq!(first, preview_same);
+    assert_eq!((second.same_coordinate, second.journal), (0, 2));
+    assert_eq!((third.same_coordinate, third.journal), (1, 3));
+    assert_eq!(Arc::strong_count(&cursor.per_coordinate_sequence), 1);
+
+    cursor.rollback(rollback);
+    assert_eq!(Arc::strong_count(&cursor.per_coordinate_sequence), 1);
+    assert_eq!(cursor.last_coordinate(), expected_last);
+    assert_eq!(cursor.last_coordinate_sequence(), expected_seq);
+    assert_eq!(cursor.journal_sequence, expected_journal);
+    assert_eq!(*cursor.per_coordinate_sequence, expected_entries);
+}
 use crucible_engine::model::{
     BindingActionCause, BindingActionKind, BindingMapping, BindingObservabilityPolicy,
     BindingSampling, BindingSearchPolicy, EFFECT_SEMANTIC_VERSION, EffectLifetime, EffectRequest,
@@ -314,15 +369,15 @@ fn selected_campaign_fault_drops_frames_across_successive_route_calls() -> Resul
         interceptor.record_campaign_marker_release(
             &node("left").id,
             "fault.transport.ready",
-            Icount { retired: 10 },
+            Icount { retired: 550 },
             Icount { retired: 11 },
-            Icount { retired: 100 },
+            Icount { retired: 600 },
             replay.branches()[0].selected().id(),
         )?;
         // The outage is selected and checkpointable before any frame reaches
         // the interceptor. Its interval ends at the exact virtual deadline.
         assert_eq!(interceptor.active_outages(0)?.len(), 1);
-        assert!(interceptor.active_outages(1_000_000)?.is_empty());
+        assert!(interceptor.active_outages(1_000_000_000)?.is_empty());
         let checkpoint =
             interceptor.checkpoint(&scheduler, VirtualTime { ticks: 0 }, &[], &mut nodes)?;
         let (_, _, _, adapter_bytes, _) = checkpoint
@@ -339,7 +394,7 @@ fn selected_campaign_fault_drops_frames_across_successive_route_calls() -> Resul
         );
         assert_eq!(
             adapter.campaign_marker_releases[0].physical_icount,
-            Icount { retired: 100 }
+            Icount { retired: 600 }
         );
         assert!(interceptor.campaign_marker_release_committed(
             &node("left").id,
@@ -400,13 +455,15 @@ fn selected_campaign_fault_drops_frames_across_successive_route_calls() -> Resul
         interceptor.intercept_network_outputs(
             &mut scheduler,
             &mut nodes,
-            VirtualTime { ticks: 1_000_000 },
+            VirtualTime {
+                ticks: 1_000_000_000,
+            },
             &mut pending,
             &mut after_deadline,
         )?;
         assert_eq!(after_deadline.len(), 1, "selected availability restored");
         assert_eq!(interceptor.campaign_effect_records().len(), 2);
-        assert!(interceptor.active_outages(1_000_000)?.is_empty());
+        assert!(interceptor.active_outages(1_000_000_000)?.is_empty());
         if exact_replay {
             interceptor.verify_campaign_effect_replay_exhausted()?;
             assert_eq!(

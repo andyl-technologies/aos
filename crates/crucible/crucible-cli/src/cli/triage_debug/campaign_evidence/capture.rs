@@ -240,52 +240,59 @@ where
     Ok(evidence)
 }
 
+pub(super) fn report_from_occurrence(
+    occurrence: &CampaignFindingOccurrenceSummary,
+) -> Result<Option<TriageFindingEvidence>, CliError> {
+    let Some(triage) = occurrence.triage_replays.as_ref() else {
+        return Ok(None);
+    };
+    let expected = occurrence
+        .bundle
+        .triage_evidence()
+        .ok_or_else(|| artifact_error("campaign occurrence has no triage evidence set"))?
+        .minimization_original();
+    let record = &triage.minimization_original;
+    let reproduction = &occurrence.reproduction;
+    if record.id().ok() != Some(expected)
+        || record.reproduction()
+            != reproduction.id().map_err(|error| {
+                artifact_error(format!("campaign reproduction ID is invalid: {error}"))
+            })?
+        || record.payload_schema() != crucible_engine::FAILURE_TRIAGE_REPLAY_EVIDENCE_SCHEMA_VERSION
+    {
+        return Err(artifact_error(
+            "campaign occurrence triage payload has an incompatible semantic binding",
+        ));
+    }
+    let artifact =
+        crucible_engine::ReproductionArtifact::from_compact_binary(reproduction.payload())
+            .map_err(|error| {
+                artifact_error(format!("campaign reproduction is invalid: {error}"))
+            })?;
+    let replay =
+        crucible_engine::FailureTriageReplayEvidence::from_compact_binary_for_reproduction(
+            crucible_engine::ContentHash {
+                bytes: reproduction.finding_fingerprint().as_bytes(),
+            },
+            artifact,
+            record.payload(),
+        )
+        .map_err(|error| {
+            artifact_error(format!(
+                "campaign occurrence triage payload is invalid: {error}"
+            ))
+        })?;
+    validate_campaign_native_signature_binding(record, reproduction, &replay)?;
+    Ok(Some(triage_finding_evidence_from_replay(&replay)))
+}
+
 fn report_from_occurrences(
     occurrences: &[CampaignFindingOccurrenceSummary],
 ) -> Result<TriageFindingEvidence, CliError> {
     for occurrence in occurrences {
-        let Some(triage) = occurrence.triage_replays.as_ref() else {
-            continue;
-        };
-        let expected = occurrence
-            .bundle
-            .triage_evidence()
-            .ok_or_else(|| artifact_error("campaign occurrence has no triage evidence set"))?
-            .minimization_original();
-        let record = &triage.minimization_original;
-        let reproduction = &occurrence.reproduction;
-        if record.id().ok() != Some(expected)
-            || record.reproduction()
-                != reproduction.id().map_err(|error| {
-                    artifact_error(format!("campaign reproduction ID is invalid: {error}"))
-                })?
-            || record.payload_schema()
-                != crucible_engine::FAILURE_TRIAGE_REPLAY_EVIDENCE_SCHEMA_VERSION
-        {
-            return Err(artifact_error(
-                "campaign occurrence triage payload has an incompatible semantic binding",
-            ));
+        if let Some(report) = report_from_occurrence(occurrence)? {
+            return Ok(report);
         }
-        let artifact =
-            crucible_engine::ReproductionArtifact::from_compact_binary(reproduction.payload())
-                .map_err(|error| {
-                    artifact_error(format!("campaign reproduction is invalid: {error}"))
-                })?;
-        let replay =
-            crucible_engine::FailureTriageReplayEvidence::from_compact_binary_for_reproduction(
-                crucible_engine::ContentHash {
-                    bytes: reproduction.finding_fingerprint().as_bytes(),
-                },
-                artifact,
-                record.payload(),
-            )
-            .map_err(|error| {
-                artifact_error(format!(
-                    "campaign occurrence triage payload is invalid: {error}"
-                ))
-            })?;
-        validate_campaign_native_signature_binding(record, reproduction, &replay)?;
-        return Ok(triage_finding_evidence_from_replay(&replay));
     }
 
     Err(artifact_error(

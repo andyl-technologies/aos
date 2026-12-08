@@ -24,9 +24,11 @@ pub(super) const MAX_RWALK_LEN: usize = HEADER_LEN + 2 + codec::MAX_WALK_NAMES *
 
 /// The encoded size in bytes of an `Rgetattr` reply (a fixed-shape body).
 ///
-/// `header[7] valid[8] qid[13]` + 7 fixed `u64`/`u32` attribute words + 9 fixed
-/// timestamp `u64`s. Computed here so the `msize` floor provably accommodates it.
-pub(super) const RGETATTR_LEN: usize = HEADER_LEN + 8 + QID_LEN + (4 * 3 + 8 * 4) + 9 * 8;
+/// `header[7] valid[8] qid[13] mode[4] uid[4] gid[4] nlink[8] rdev[8] size[8]
+/// blksize[8] blocks[8]` + 10 trailing `u64` fields (`atime/mtime/ctime/btime`
+/// sec+nsec, `gen`, `data_version`) = 160 bytes. Computed here so the `msize`
+/// floor provably accommodates it.
+pub(super) const RGETATTR_LEN: usize = HEADER_LEN + 8 + QID_LEN + (4 * 3 + 8 * 5) + 10 * 8;
 
 /// The minimum `msize` the server will negotiate.
 ///

@@ -114,6 +114,41 @@ impl ProductionFaultRuntime {
         Ok(remaining)
     }
 
+    /// Drains pending non-lifecycle QEMU fault events into the runtime's
+    /// checkpointed observation queue before capturing an exact snapshot.
+    ///
+    /// QEMU fault rings (for example `CpuService` window-completion records)
+    /// are populated during quantum execution while signal-fault boundary
+    /// evaluation runs at the start of the next quantum. Draining them here at
+    /// the current frontier coordinate preserves exact coordinate equivalence
+    /// across live continuation and checkpoint restore without mutating the
+    /// scheduler event log.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProductionFaultRuntimeError`] if the runtime is poisoned, if
+    /// QEMU produced fault events for an inert plan, or if draining exceeds
+    /// configured resource limits.
+    pub fn drain_pending_qemu_observations_for_checkpoint(
+        &mut self,
+        nodes: &mut QemuNodeSet,
+        boundary: FaultCoordinate,
+    ) -> Result<(), ProductionFaultRuntimeError> {
+        self.require_usable()?;
+        if !nodes.has_pending_fault_events()? {
+            return Ok(());
+        }
+        self.apply_event_staging_capacity(nodes, &[], None)?;
+        self.drain_qemu_observations(nodes, boundary, 0)?;
+        if self.runtime.is_none() && !self.pending_qemu_observations.is_empty() {
+            return Err(BackendError::Rejected {
+                message: String::from("QEMU produced fault events for an inert fault plan"),
+            }
+            .into());
+        }
+        Ok(())
+    }
+
     pub(super) fn evaluate_boundary_with_effective_limits(
         &mut self,
         coordinate: FaultCoordinate,
@@ -366,8 +401,14 @@ impl ProductionFaultRuntime {
                 let target_matches = event.header.target_hash == target_hash.bytes;
                 let generation_matches = event.header.generation == action.transition_sequence;
                 let commit_matches = qemu_event_matches_commit(event, action, commit);
+                let node_boundary = FaultCoordinate {
+                    virtual_ticks: nodes
+                        .fault_command_target_tick(node, boundary.virtual_ticks)
+                        .unwrap_or(boundary.virtual_ticks),
+                    retired_instructions: boundary.retired_instructions,
+                };
                 let boundary_matches =
-                    qemu_event_within_boundary(event.header.observed_icount, &boundary);
+                    qemu_event_within_boundary(event.header.observed_icount, &node_boundary);
                 if !binding_matches
                     || !target_matches
                     || !generation_matches

@@ -13,7 +13,7 @@ fn event_log_append_rejects_class_catalog_mismatch() {
             17,
         ))),
     );
-    entry.class = SchedulerEventLogClass::Observational;
+    Arc::make_mut(&mut entry.inner).class = SchedulerEventLogClass::Observational;
 
     let error = EventLog::new()
         .append_entries(vec![entry])
@@ -38,7 +38,8 @@ fn event_log_append_rejects_typed_kind_catalog_drift() {
             23,
         ))),
     );
-    entry.event_payload = EventPayload::new("diagnostic", entry.event_payload.attributes().clone());
+    let attributes = entry.event_payload().attributes().clone();
+    Arc::make_mut(&mut entry.inner).event_payload = EventPayload::new("diagnostic", attributes);
 
     let error = EventLog::new()
         .append_entries(vec![entry])
@@ -63,10 +64,9 @@ fn event_log_append_rejects_unknown_typed_kind() {
             31,
         ))),
     );
-    entry.event_payload = EventPayload::new(
-        "unregistered_kind",
-        entry.event_payload.attributes().clone(),
-    );
+    let attributes = entry.event_payload().attributes().clone();
+    Arc::make_mut(&mut entry.inner).event_payload =
+        EventPayload::new("unregistered_kind", attributes);
 
     let error = EventLog::new()
         .append_entries(vec![entry])

@@ -189,7 +189,7 @@ fn inspect_noncanonical_fork(
     );
     assert_eq!(report["read_only"], false);
     assert_eq!(report["branch_classification"], "non-canonical");
-    assert_eq!(report["selection_sequence"], "fast,q7");
+    assert_eq!(report["selection_sequence"], "fast,u64:7");
     assert_eq!(report["canonical_session_unchanged"], true);
     assert_eq!(report["archive_manifest_unchanged"], true);
     assert_eq!(report["checkpoint_unchanged"], true);
@@ -459,8 +459,21 @@ impl MidpointProcess {
         Ok((process, report, stream))
     }
 
-    fn next_line(&self) -> Result<String, Box<dyn Error>> {
-        Ok(self.lines.recv_timeout(Duration::from_secs(60))?)
+    fn next_line(&mut self) -> Result<String, Box<dyn Error>> {
+        match self.lines.recv_timeout(Duration::from_secs(120)) {
+            Ok(line) => Ok(line),
+            Err(error) => {
+                let status = self.child.try_wait().ok().flatten();
+                let mut stderr = String::new();
+                if let Some(mut pipe) = self.child.stderr.take() {
+                    let _ = pipe.read_to_string(&mut stderr);
+                }
+                Err(format!(
+                    "midpoint relay stdout failed ({error}); status={status:?}; stderr=`{stderr}`"
+                )
+                .into())
+            }
+        }
     }
 
     fn finish(&mut self) -> Result<(ExitStatus, String), Box<dyn Error>> {
@@ -505,8 +518,8 @@ fn inspect_read_only_midpoint(
     );
     assert_eq!(report["read_only"], true);
     assert_eq!(report["branch_classification"], "no-branch");
-    assert_eq!(report["selection_sequence"], "fast,q7");
-    assert_eq!(report["selections"], serde_json::json!(["fast", "q7"]));
+    assert_eq!(report["selection_sequence"], "fast,u64:7");
+    assert_eq!(report["selections"], serde_json::json!(["fast", "u64:7"]));
     assert!(
         report["failure_detail"]
             .as_str()
@@ -585,11 +598,9 @@ fn assert_selected_cpu_fault_and_guest_response(report: &Value) -> Result<(), Bo
         .ok_or("copied finding has no committed QEMU CPU-service fault")?;
     assert_eq!(effect["capability"], "qemu.cpu.service.v1");
     assert_eq!(effect["phase"], "run");
-    assert!(
-        effect["coordinate"]["retired_instructions"]
-            .as_u64()
-            .is_some()
-    );
+    // QEMU node faults target logical virtual ticks rather than raw
+    // retired instructions, so `retired_instructions` is intentionally null.
+    assert!(effect["coordinate"]["retired_instructions"].is_null());
     let fault_time = json_u64(&effect["coordinate"], "virtual_ticks")?;
 
     let guest_marker = report["events"]
@@ -835,10 +846,9 @@ fn archive_manifest_object(bundle: &Path) -> Result<PathBuf, Box<dyn Error>> {
     Ok(bundle
         .join("archive")
         .join("objects")
-        .join(id.kind().as_str())
-        .join(id.schema_version().to_string())
+        .join("objects")
         .join(&digest[..2])
-        .join(digest))
+        .join(encoded))
 }
 
 fn corrupt_file(path: &Path) -> Result<(), Box<dyn Error>> {

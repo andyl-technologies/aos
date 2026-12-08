@@ -1,17 +1,243 @@
 //! Bounded host-concurrent execution for the production QEMU node set.
 
+use std::any::Any;
 use std::collections::{BTreeMap, BTreeSet};
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
+use std::time::Duration;
 
 use crucible_engine::{
     BackendError, ConcurrentBackendRun, ConcurrentBackendRunOutcome, ConcurrentBackendRunResult,
     ConcurrentSimulationBackend, FingerprintSample, NodeId, SimulationBackend,
 };
 
-use super::QemuNodeSet;
+use crucible_qemu_protocol::selectable_catalog_plan::SelectablePlanPendingRequest;
+
+use super::{QemuNode, QemuNodeSet, QemuParkedCampaignMarker};
+
+const MAX_IDLE_NODE_STEP_WORKERS: usize = 64;
+const NODE_STEP_WORKER_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+
+enum NodeStepJob {
+    Run {
+        run: ConcurrentBackendRun,
+        backend: QemuNode,
+        parked_marker: Option<QemuParkedCampaignMarker>,
+        active: Arc<AtomicUsize>,
+        peak: Arc<AtomicUsize>,
+        reply: mpsc::SyncSender<GuardedNodeRunResult>,
+    },
+    #[cfg(test)]
+    Probe {
+        work: Box<dyn FnOnce() -> thread::ThreadId + Send + 'static>,
+        reply: mpsc::SyncSender<thread::ThreadId>,
+    },
+}
+
+struct PooledNodeStepWorker {
+    jobs: mpsc::SyncSender<NodeStepJob>,
+}
+
+static NODE_STEP_WORKERS: Mutex<Vec<PooledNodeStepWorker>> = Mutex::new(Vec::new());
+
+struct PooledStepHandle<R> {
+    worker: Option<PooledNodeStepWorker>,
+    reply: mpsc::Receiver<R>,
+}
+
+impl<R> PooledStepHandle<R> {
+    fn join(mut self) -> Result<R, ()> {
+        match self.reply.recv() {
+            Ok(result) => {
+                if let Some(worker) = self.worker.take() {
+                    return_pooled_worker(worker);
+                }
+                Ok(result)
+            }
+            Err(_) => Err(()),
+        }
+    }
+}
+
+fn pop_pooled_worker() -> Option<PooledNodeStepWorker> {
+    let mut pool = match NODE_STEP_WORKERS.lock() {
+        Ok(pool) => pool,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    pool.pop()
+}
+
+fn return_pooled_worker(worker: PooledNodeStepWorker) {
+    let mut pool = match NODE_STEP_WORKERS.lock() {
+        Ok(pool) => pool,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    if pool.len() < MAX_IDLE_NODE_STEP_WORKERS {
+        pool.push(worker);
+    }
+}
+
+fn spawn_pooled_worker() -> Result<PooledNodeStepWorker, std::io::Error> {
+    let (jobs, rx) = mpsc::sync_channel::<NodeStepJob>(1);
+    thread::Builder::new()
+        .name(String::from("crucible-node-step"))
+        .spawn(move || {
+            while let Ok(job) = rx.recv_timeout(NODE_STEP_WORKER_IDLE_TIMEOUT) {
+                match job {
+                    NodeStepJob::Run {
+                        run,
+                        backend,
+                        parked_marker,
+                        active,
+                        peak,
+                        reply,
+                    } => {
+                        let result =
+                            execute_guarded_node_run(run, backend, parked_marker, &active, &peak);
+                        let _ = reply.send(result);
+                    }
+                    #[cfg(test)]
+                    NodeStepJob::Probe { work, reply } => {
+                        let _ = reply.send(work());
+                    }
+                }
+            }
+        })?;
+    Ok(PooledNodeStepWorker { jobs })
+}
+
+type GuardedNodeRunResult = (
+    NodeId,
+    Option<QemuNode>,
+    Option<SelectablePlanPendingRequest>,
+    Option<QemuParkedCampaignMarker>,
+    Result<Result<ConcurrentBackendRunResult, BackendError>, Box<dyn Any + Send>>,
+);
+
+fn execute_guarded_node_run(
+    run: ConcurrentBackendRun,
+    backend: QemuNode,
+    parked_marker: Option<QemuParkedCampaignMarker>,
+    active: &AtomicUsize,
+    peak: &AtomicUsize,
+) -> GuardedNodeRunResult {
+    let mut one = QemuNodeSet::new();
+    one.nodes.insert(run.node().clone(), backend);
+    if let Some(parked_marker) = parked_marker {
+        one.parked_campaign_markers
+            .insert(run.node().clone(), parked_marker);
+    }
+    let operation = catch_unwind(AssertUnwindSafe(|| {
+        let concurrent = active.fetch_add(1, Ordering::SeqCst) + 1;
+        peak.fetch_max(concurrent, Ordering::SeqCst);
+        // The sealed record binds actor planning only.
+        // The installed control-3 channels and genuine
+        // host-I/O runtime own this bounded execution.
+        let result = one.step_node_to_with_preemptions(run.node(), run.ceiling(), &run.preemptions);
+        active.fetch_sub(1, Ordering::SeqCst);
+        let step = result?;
+        let rng_evidence = one.drain_rng_evidence()?;
+        let network_outputs = one.drain_network_outputs()?;
+        let observations = one.drain_observable_events()?;
+        Ok(ConcurrentBackendRunResult::Completed(
+            ConcurrentBackendRunOutcome {
+                node: run.node().clone(),
+                step,
+                rng_evidence,
+                network_outputs,
+                observations,
+            },
+        ))
+    }));
+    let backend = one.nodes.remove(run.node());
+    let pending = one.pending_selectable_requests.remove(run.node());
+    let parked_marker = one.parked_campaign_markers.remove(run.node());
+    (
+        run.node().clone(),
+        backend,
+        pending,
+        parked_marker,
+        operation,
+    )
+}
+
+fn submit_pooled_job(
+    mut job: NodeStepJob,
+) -> Result<PooledNodeStepWorker, (BackendError, NodeStepJob)> {
+    while let Some(worker) = pop_pooled_worker() {
+        match worker.jobs.send(job) {
+            Ok(()) => return Ok(worker),
+            Err(mpsc::SendError(recovered)) => {
+                job = recovered;
+            }
+        }
+    }
+
+    let worker = match spawn_pooled_worker() {
+        Ok(worker) => worker,
+        Err(error) => {
+            return Err((
+                BackendError::Rejected {
+                    message: format!("QEMU host worker thread could not be spawned: {error}"),
+                },
+                job,
+            ));
+        }
+    };
+    match worker.jobs.send(job) {
+        Ok(()) => Ok(worker),
+        Err(mpsc::SendError(recovered)) => Err((
+            BackendError::Rejected {
+                message: String::from("QEMU host worker exited before accepting RUN"),
+            },
+            recovered,
+        )),
+    }
+}
+
+fn dispatch_pooled_node_run(
+    run: ConcurrentBackendRun,
+    backend: QemuNode,
+    parked_marker: Option<QemuParkedCampaignMarker>,
+    active: Arc<AtomicUsize>,
+    peak: Arc<AtomicUsize>,
+) -> Result<
+    PooledStepHandle<GuardedNodeRunResult>,
+    (
+        BackendError,
+        ConcurrentBackendRun,
+        QemuNode,
+        Option<QemuParkedCampaignMarker>,
+    ),
+> {
+    let (reply_tx, reply) = mpsc::sync_channel(1);
+    let job = NodeStepJob::Run {
+        run,
+        backend,
+        parked_marker,
+        active,
+        peak,
+        reply: reply_tx,
+    };
+    match submit_pooled_job(job) {
+        Ok(worker) => Ok(PooledStepHandle {
+            worker: Some(worker),
+            reply,
+        }),
+        Err((error, recovered)) => match recovered {
+            NodeStepJob::Run {
+                run,
+                backend,
+                parked_marker,
+                ..
+            } => Err((error, run, backend, parked_marker)),
+            #[cfg(test)]
+            NodeStepJob::Probe { .. } => unreachable!(),
+        },
+    }
+}
 
 fn validate_fingerprint_selection<T>(
     backends: &BTreeMap<NodeId, T>,
@@ -65,19 +291,35 @@ fn fingerprint_selected_nodes<T: Send>(
         .collect::<Vec<_>>();
 
     for batch in selected_backends.chunks_mut(maximum_workers) {
-        let completed = thread::scope(|scope| {
-            let sampler = &sample;
-            batch
-                .iter_mut()
-                .map(|(node, backend)| {
-                    let node = node.clone();
-                    scope.spawn(move || sampler(backend, node))
-                })
-                .collect::<Vec<_>>()
-                .into_iter()
-                .map(|handle| handle.join())
-                .collect::<Vec<_>>()
-        });
+        let completed: Vec<Result<Result<FingerprintSample, BackendError>, Box<dyn Any + Send>>> =
+            if let Some(((first_node, first_backend), rest)) = batch.split_first_mut() {
+                if rest.is_empty() {
+                    let node = first_node.clone();
+                    vec![catch_unwind(AssertUnwindSafe(|| {
+                        sample(first_backend, node)
+                    }))]
+                } else {
+                    thread::scope(|scope| {
+                        let sampler = &sample;
+                        let handles = rest
+                            .iter_mut()
+                            .map(|(node, backend)| {
+                                let node = node.clone();
+                                scope.spawn(move || sampler(backend, node))
+                            })
+                            .collect::<Vec<_>>();
+                        let first_node = first_node.clone();
+                        let first_result =
+                            catch_unwind(AssertUnwindSafe(|| sampler(first_backend, first_node)));
+                        let mut results = Vec::with_capacity(handles.len() + 1);
+                        results.push(first_result);
+                        results.extend(handles.into_iter().map(thread::ScopedJoinHandle::join));
+                        results
+                    })
+                }
+            } else {
+                Vec::new()
+            };
 
         // Join every worker before reporting the first error in node order.
         // Each backend remains owned by the node set even when sampling fails.
@@ -267,64 +509,85 @@ impl ConcurrentSimulationBackend for QemuNodeSet {
                 owned.push((run.clone(), backend, parked_marker));
             }
 
-            let active = Arc::clone(&active);
-            let peak = Arc::clone(&peak);
-            let completed = thread::scope(|scope| {
+            let completed = if owned.len() <= 1 {
                 owned
                     .into_iter()
                     .map(|(run, backend, parked_marker)| {
-                        let active = Arc::clone(&active);
-                        let peak = Arc::clone(&peak);
-                        scope.spawn(move || {
-                            let mut one = QemuNodeSet::new();
-                            one.nodes.insert(run.node().clone(), backend);
-                            if let Some(parked_marker) = parked_marker {
-                                one.parked_campaign_markers
-                                    .insert(run.node().clone(), parked_marker);
-                            }
-                            let operation = catch_unwind(AssertUnwindSafe(|| {
-                                let concurrent = active.fetch_add(1, Ordering::SeqCst) + 1;
-                                peak.fetch_max(concurrent, Ordering::SeqCst);
-                                // The sealed record binds actor planning only.
-                                // The installed control-3 channels and genuine
-                                // host-I/O runtime own this bounded execution.
-                                let result = one.step_node_to_with_preemptions(
-                                    run.node(),
-                                    run.ceiling(),
-                                    &run.preemptions,
-                                );
-                                active.fetch_sub(1, Ordering::SeqCst);
-                                let step = result?;
-                                let rng_evidence = one.drain_rng_evidence()?;
-                                let network_outputs = one.drain_network_outputs()?;
-                                let observations = one.drain_observable_events()?;
-                                Ok(ConcurrentBackendRunResult::Completed(
-                                    ConcurrentBackendRunOutcome {
-                                        node: run.node().clone(),
-                                        step,
-                                        rng_evidence,
-                                        network_outputs,
-                                        observations,
-                                    },
-                                ))
-                            }));
-                            let backend = one.nodes.remove(run.node());
-                            let pending = one.pending_selectable_requests.remove(run.node());
-                            let parked_marker = one.parked_campaign_markers.remove(run.node());
-                            (
-                                run.node().clone(),
-                                backend,
-                                pending,
-                                parked_marker,
-                                operation,
-                            )
-                        })
+                        Ok(execute_guarded_node_run(
+                            run,
+                            backend,
+                            parked_marker,
+                            &active,
+                            &peak,
+                        ))
                     })
                     .collect::<Vec<_>>()
-                    .into_iter()
-                    .map(|handle| handle.join())
-                    .collect::<Vec<_>>()
-            });
+            } else {
+                let mut owned_iter = owned.into_iter();
+                let first = owned_iter.next();
+                let mut handles = Vec::with_capacity(owned_iter.len());
+                let mut dispatch_error = None;
+                let mut unlaunched = Vec::new();
+                for (run, backend, parked_marker) in owned_iter {
+                    if dispatch_error.is_some() {
+                        unlaunched.push((run, backend, parked_marker));
+                        continue;
+                    }
+                    let active = Arc::clone(&active);
+                    let peak = Arc::clone(&peak);
+                    match dispatch_pooled_node_run(run, backend, parked_marker, active, peak) {
+                        Ok(handle) => handles.push(handle),
+                        Err((error, run, backend, parked_marker)) => {
+                            unlaunched.push((run, backend, parked_marker));
+                            dispatch_error = Some(error);
+                        }
+                    }
+                }
+                let mut results = Vec::with_capacity(handles.len() + usize::from(first.is_some()));
+                if let Some((run, backend, parked_marker)) = first {
+                    if dispatch_error.is_none() {
+                        results.push(Ok(execute_guarded_node_run(
+                            run,
+                            backend,
+                            parked_marker,
+                            &active,
+                            &peak,
+                        )));
+                    } else {
+                        self.nodes.insert(run.node().clone(), backend);
+                        if let Some(parked_marker) = parked_marker {
+                            self.parked_campaign_markers
+                                .insert(run.node().clone(), parked_marker);
+                        }
+                    }
+                }
+                for (run, backend, parked_marker) in unlaunched {
+                    self.nodes.insert(run.node().clone(), backend);
+                    if let Some(parked_marker) = parked_marker {
+                        self.parked_campaign_markers
+                            .insert(run.node().clone(), parked_marker);
+                    }
+                }
+                for handle in handles {
+                    results.push(handle.join());
+                }
+                if let Some(error) = dispatch_error {
+                    for joined in results {
+                        if let Ok((node, Some(backend), pending, parked_marker, _)) = joined {
+                            self.nodes.insert(node.clone(), backend);
+                            if let Some(pending) = pending {
+                                self.pending_selectable_requests
+                                    .insert(node.clone(), pending);
+                            }
+                            if let Some(parked_marker) = parked_marker {
+                                self.parked_campaign_markers.insert(node, parked_marker);
+                            }
+                        }
+                    }
+                    return Err(error);
+                }
+                results
+            };
 
             let mut first_error = None;
             for joined in completed {
@@ -546,6 +809,31 @@ mod tests {
         assert_eq!(retried.len(), 2);
         assert_eq!(retried[&node("alpha")].at.ticks, 11);
         assert_eq!(retried[&node("beta")].at.ticks, 13);
+        Ok(())
+    }
+
+    #[test]
+    fn pooled_node_step_workers_are_reused_across_dispatches()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dispatch = || -> Result<thread::ThreadId, BackendError> {
+            let (reply_tx, reply) = mpsc::sync_channel(1);
+            let worker = submit_pooled_job(NodeStepJob::Probe {
+                work: Box::new(|| thread::current().id()),
+                reply: reply_tx,
+            })
+            .map_err(|(error, _)| error)?;
+            let handle = PooledStepHandle {
+                worker: Some(worker),
+                reply,
+            };
+            handle.join().map_err(|()| BackendError::Rejected {
+                message: String::from("probe worker failed"),
+            })
+        };
+
+        let first = dispatch()?;
+        let second = dispatch()?;
+        assert_eq!(first, second);
         Ok(())
     }
 }

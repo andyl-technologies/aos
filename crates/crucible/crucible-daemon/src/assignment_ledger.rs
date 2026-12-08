@@ -1482,6 +1482,7 @@ impl DirectoryAssignmentLedger {
             &self.authority,
             &self.root,
             MAX_RUNTIME_ATTEMPT_RECORDS,
+            false,
             visitor,
         )?;
         if !complete {
@@ -1553,13 +1554,27 @@ pub fn visit_directory_attempt_states_bounded(
 ) -> Result<bool, AssignmentLedgerError> {
     let authority = crate::anchored_fs::AnchoredDirectory::open(root.to_owned())
         .map_err(|source| anchored_ledger_error(source, "open-ledger-root"))?;
-    visit_directory_attempt_states_with_authority(&authority, root, maximum, visitor)
+    visit_directory_attempt_states_with_authority(&authority, root, maximum, true, visitor)
+}
+
+fn is_in_flight_staging_entry(name: &str) -> bool {
+    let Some(rest) = name.strip_prefix(".staging-") else {
+        return false;
+    };
+    let Some((pid, ordinal)) = rest.split_once('-') else {
+        return false;
+    };
+    !pid.is_empty()
+        && !ordinal.is_empty()
+        && pid.bytes().all(|byte| byte.is_ascii_digit())
+        && ordinal.bytes().all(|byte| byte.is_ascii_digit())
 }
 
 fn visit_directory_attempt_states_with_authority(
     authority: &crate::anchored_fs::AnchoredDirectory,
     root: &Path,
     maximum: usize,
+    allow_in_flight_staging: bool,
     visitor: &mut dyn FnMut(AttemptExecutionKey, AttemptRuntimeState),
 ) -> Result<bool, AssignmentLedgerError> {
     let attempts = root.join("attempts");
@@ -1597,6 +1612,13 @@ fn visit_directory_attempt_states_with_authority(
                 .to_str()
                 .ok_or_else(|| corrupt("attempt-root-record-name"))?;
             if name.starts_with('.') {
+                // Concurrent read-only scans may observe an active writer's
+                // atomic `.staging-<pid>-<ordinal>` file before rename on
+                // slower durable filesystems. Writer-locked validation and any
+                // other hidden entry still fail closed.
+                if allow_in_flight_staging && is_in_flight_staging_entry(name) {
+                    continue;
+                }
                 return Err(corrupt("attempt-root-unknown-hidden-entry"));
             }
             if name.len() != 64
@@ -1640,6 +1662,7 @@ fn validate_runtime_attempt_inventory(
         authority,
         authority.path(),
         MAX_RUNTIME_ATTEMPT_RECORDS,
+        false,
         &mut |_key, _state| {},
     )?;
     if complete {

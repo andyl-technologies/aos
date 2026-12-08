@@ -37,6 +37,13 @@ struct SegmentWire {
     entries: Vec<SchedulerEventLogEntry>,
 }
 
+#[derive(Serialize)]
+struct SegmentWireRef<'a> {
+    schema_version: u32,
+    first_sequence: u64,
+    entries: &'a [SchedulerEventLogEntry],
+}
+
 mod serde_content_id {
     use crucible_store::content_store::ContentId;
     use serde::{Deserialize, Deserializer, Serializer, de::Error as _};
@@ -147,17 +154,73 @@ pub fn encode_segment(entries: &[SchedulerEventLogEntry]) -> Result<Vec<u8>, Run
     Ok(bytes)
 }
 
+struct CountingWriter(usize);
+
+impl Write for CountingWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0 = self.0.saturating_add(buf.len());
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Measures the exact canonical encoded segment byte length without allocating
+/// an intermediate buffer or cloning `entries`.
+///
+/// # Errors
+///
+/// Returns [`RunJournalError`] when `entries` is empty, sequences are not dense,
+/// serialization fails, or the encoded segment exceeds [`RUN_JOURNAL_SEGMENT_HARD_MAX_BYTES`].
+pub(crate) fn encoded_segment_size(
+    entries: &[SchedulerEventLogEntry],
+) -> Result<usize, RunJournalError> {
+    let first = entries.first().ok_or(RunJournalError::EmptySegment)?;
+    let first_sequence = first.sequence();
+    for (offset, entry) in entries.iter().enumerate() {
+        let offset_u64 = u64::try_from(offset).map_err(|_| RunJournalError::SequenceOverflow)?;
+        let expected = first_sequence
+            .checked_add(offset_u64)
+            .ok_or(RunJournalError::SequenceOverflow)?;
+        if entry.sequence() != expected {
+            return Err(RunJournalError::NonDenseSequence {
+                expected,
+                actual: entry.sequence(),
+            });
+        }
+    }
+
+    let wire = SegmentWireRef {
+        schema_version: RUN_JOURNAL_SEGMENT_SCHEMA_VERSION,
+        first_sequence,
+        entries,
+    };
+    let mut counter = CountingWriter(SEGMENT_MAGIC.len());
+    ciborium::into_writer(&wire, &mut counter).map_err(|error| RunJournalError::Codec {
+        message: format!("measure run journal segment: {error}"),
+    })?;
+    if counter.0 > RUN_JOURNAL_SEGMENT_HARD_MAX_BYTES {
+        return Err(RunJournalError::SegmentExceedsHardLimit {
+            encoded_bytes: counter.0,
+            maximum_bytes: RUN_JOURNAL_SEGMENT_HARD_MAX_BYTES,
+        });
+    }
+    Ok(counter.0)
+}
+
 /// Encodes one individual entry to measure its incremental framing footprint.
 ///
 /// # Errors
 ///
 /// Returns [`RunJournalError::Codec`] if canonical CBOR encoding fails.
 pub(crate) fn encoded_entry_size(entry: &SchedulerEventLogEntry) -> Result<usize, RunJournalError> {
-    let mut bytes = Vec::new();
-    ciborium::into_writer(entry, &mut bytes).map_err(|error| RunJournalError::Codec {
+    let mut counter = CountingWriter(0);
+    ciborium::into_writer(entry, &mut counter).map_err(|error| RunJournalError::Codec {
         message: format!("measure run journal entry: {error}"),
     })?;
-    Ok(bytes.len())
+    Ok(counter.0)
 }
 
 /// Decodes and authenticates one canonical Run Journal segment against `expected_id`.
@@ -357,6 +420,7 @@ pub struct DirectoryRunJournalSegmentStore {
 
 #[derive(Debug, Default)]
 struct DirectorySegmentAccounting {
+    initialized: bool,
     present: BTreeSet<ContentId>,
     charged_bytes: u64,
 }
@@ -377,8 +441,27 @@ impl DirectoryRunJournalSegmentStore {
         Ok(Self {
             root,
             maximum_bytes,
-            inner: Mutex::new(DirectorySegmentAccounting::default()),
+            inner: Mutex::new(DirectorySegmentAccounting {
+                initialized: true,
+                present: BTreeSet::new(),
+                charged_bytes: 0,
+            }),
         })
+    }
+
+    /// Creates a directory segment store that defers directory creation and
+    /// synchronization until the first [`RunJournalSegmentStore::seal_segment`] call.
+    ///
+    /// Short runs and hot-fork children whose open tail never reaches the seal
+    /// target incur zero filesystem I/O, while long runs spill every sealed
+    /// segment to disk under `root`.
+    #[must_use]
+    pub fn open_lazy(root: impl Into<PathBuf>, maximum_bytes: u64) -> Self {
+        Self {
+            root: root.into(),
+            maximum_bytes,
+            inner: Mutex::new(DirectorySegmentAccounting::default()),
+        }
     }
 
     fn segment_path(&self, id: ContentId) -> PathBuf {
@@ -419,6 +502,13 @@ impl RunJournalSegmentStore for DirectoryRunJournalSegmentStore {
                 requested_bytes: encoded_bytes,
                 maximum_bytes: self.maximum_bytes,
             });
+        }
+        if !accounting.initialized {
+            fs::create_dir_all(&self.root).map_err(|error| RunJournalError::Store {
+                message: format!("create segment store {}: {error}", self.root.display()),
+            })?;
+            sync_dir(&self.root)?;
+            accounting.initialized = true;
         }
         let staging = path.with_extension("seg.next");
         let mut file = File::create(&staging).map_err(|error| RunJournalError::Store {

@@ -503,6 +503,24 @@ where
             .apply_selectable_reply(parent, decision, selected, pending, reply)
     }
 
+    fn apply_network_fault_selection(
+        &mut self,
+        parent: &Configuration,
+        decision: SelectionDecision,
+        selected: &Configuration,
+    ) -> Result<Vec<SchedulerEventLogEntry>, SchedulerError> {
+        self.inner
+            .apply_network_fault_selection(parent, decision, selected)
+    }
+
+    fn apply_default_network_fault_branch(
+        &mut self,
+        branch: &crucible_engine::NetworkFaultCampaignBranch,
+        nodes: &std::collections::BTreeSet<crucible_engine::NodeId>,
+    ) -> Result<Vec<SchedulerEventLogEntry>, SchedulerError> {
+        self.inner.apply_default_network_fault_branch(branch, nodes)
+    }
+
     fn prepare_terminal_fingerprints(&mut self) -> Result<(), SchedulerError> {
         self.inner.prepare_terminal_fingerprints()
     }

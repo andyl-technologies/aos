@@ -23,6 +23,7 @@ use crate::linux_attempt_storage::{
     LinuxQemuAttemptStorageConfig, LinuxQemuAttemptStorageError, LinuxQemuAttemptStorageFactory,
     LinuxQemuAttemptStorageOwner,
 };
+use crate::ram_policy::RamPolicy;
 use crate::{
     LinuxQemuHotForkChildProcessAuthority, QemuChildProcessContract, QemuHotForkChildProcessBasis,
     QemuHotForkChildProcessOwner, QemuLaunchResourceRequirements, QemuNodeChannelError,
@@ -130,6 +131,19 @@ impl LinuxQemuAttemptHostConfig {
     #[must_use]
     pub const fn maximum_inodes(&self) -> u64 {
         self.storage.maximum_inodes()
+    }
+
+    /// Attaches an optional host [`RamPolicy`] enforced on every spawned attempt cgroup.
+    #[must_use]
+    pub fn with_ram_policy(mut self, policy: RamPolicy) -> Self {
+        self.process = self.process.with_ram_policy(policy);
+        self
+    }
+
+    /// Returns the optional host [`RamPolicy`] enforced on spawned attempt cgroups.
+    #[must_use]
+    pub const fn ram_policy(&self) -> Option<RamPolicy> {
+        self.process.ram_policy()
     }
 }
 

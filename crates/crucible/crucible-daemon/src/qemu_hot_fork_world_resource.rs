@@ -336,12 +336,12 @@ where
             state.terminal_failure = Some(message.clone());
             return Err(world_resource_error(message));
         }
-        let result = state.guard.finish();
+        // Leave the owner non-terminal on a transient guard finish failure so
+        // reconciliation can retry aggregate release, while Drop still
+        // quarantines the guard if cleanup is abandoned.
+        state.guard.finish()?;
         state.terminal = true;
-        if let Err(error) = &result {
-            state.terminal_failure = Some(error.to_string());
-        }
-        result
+        Ok(())
     }
 
     /// Transfers the complete aggregate guard to fail-closed quarantine.

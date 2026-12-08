@@ -473,6 +473,9 @@ impl ProductionVmLifecycleLoop {
             if let Some(state) = self.arena.node_service_states.get_mut(node) {
                 *state = ProductionNodeServiceState::PermanentlyFailed;
             }
+            if let Some(paging) = self.authority.ram_paging.as_mut() {
+                paging.release_node(node);
+            }
         }
         let journal = self.advance_lifecycle_journal(ProductionLifecycleJournalPhase::Quarantined);
         SchedulerError::BoundaryViolation {
@@ -531,6 +534,9 @@ impl ProductionVmLifecycleLoop {
         for intent in intents {
             if let Some(state) = self.arena.node_service_states.get_mut(&intent.node) {
                 *state = ProductionNodeServiceState::PermanentlyFailed;
+            }
+            if let Some(paging) = self.authority.ram_paging.as_mut() {
+                paging.release_node(&intent.node);
             }
         }
         let journal = self.advance_lifecycle_journal(ProductionLifecycleJournalPhase::Quarantined);

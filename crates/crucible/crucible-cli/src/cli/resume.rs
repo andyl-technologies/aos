@@ -289,10 +289,23 @@ pub(crate) async fn run_resumed_loop_actor_with_driver_async<L>(
 where
     L: crucible_engine::QuantumLoop + Send + 'static,
 {
-    let genesis = crucible_engine::bake(evidence.scenario_form.world())
-        .map_err(|error| CliError::Identity(format!("resume genesis bake failed: {error}")))?;
+    let genesis_config = crucible_engine::Configuration::genesis(evidence.scenario.clone());
+    let genesis_checkpoint = if evidence.configuration.is_genesis() {
+        evidence.checkpoint.clone()
+    } else {
+        recorded_checkpoint_for_configuration(
+            &genesis_config,
+            crucible_engine::VirtualTime::default(),
+        )
+        .map_err(|error| CliError::Identity(format!("resume genesis checkpoint failed: {error}")))?
+    };
     let mut graph = crucible_engine::TemporalGraph::empty()
-        .with_baked_genesis(&evidence.scenario, genesis)
+        .with_baked_genesis(
+            &evidence.scenario,
+            crucible_engine::GenesisCheckpoint {
+                checkpoint: genesis_checkpoint,
+            },
+        )
         .map_err(|error| {
             CliError::Identity(format!("resume temporal graph genesis failed: {error}"))
         })?;
@@ -405,17 +418,28 @@ async fn drive_resumed_actor_to_report(
     } else {
         match plan.terminal_condition {
             RunTerminalCondition::Quiescence => {
-                send_resumed_actor_command(
+                set_resumed_actor_breakpoint(
                     &sender,
-                    SessionCommand::step(StepMode::Quantum),
+                    BreakpointSpec::suspend_once(crucible_engine::Predicate::quiescent()),
                     &mut acknowledged_commands,
                 )
                 .await?;
-                let boundary =
-                    wait_resumed_actor_boundary(&live, RUN_INTERACTIVE_ACK_QUANTA_BOUND, |view| {
-                        view.quanta_stepped > 0
-                    })
-                    .await?;
+                let before = live.read();
+                send_resumed_actor_command(
+                    &sender,
+                    SessionCommand::Continue,
+                    &mut acknowledged_commands,
+                )
+                .await?;
+                let boundary = wait_resumed_actor_boundary(
+                    &live,
+                    PRODUCTION_CLI_QUANTUM_BUDGET.max(RUN_INTERACTIVE_ACK_QUANTA_BOUND),
+                    |view| {
+                        view.state_kind == LiveStateKind::Paused
+                            && view.quanta_stepped > before.quanta_stepped
+                    },
+                )
+                .await?;
                 state_updates.push(format!("{:?}", boundary.state_kind).to_ascii_lowercase());
                 if plan.watch_streams_live_status {
                     watch_statuses.push(resume_watch_status(boundary));
@@ -467,16 +491,19 @@ async fn drive_resumed_actor_to_report(
                 let before = live.read();
                 send_resumed_actor_command(
                     &sender,
-                    SessionCommand::step(StepMode::Quantum),
+                    SessionCommand::Continue,
                     &mut acknowledged_commands,
                 )
                 .await?;
-                let boundary =
-                    wait_resumed_actor_boundary(&live, RUN_INTERACTIVE_ACK_QUANTA_BOUND, |view| {
+                let boundary = wait_resumed_actor_boundary(
+                    &live,
+                    PRODUCTION_CLI_QUANTUM_BUDGET.max(RUN_INTERACTIVE_ACK_QUANTA_BOUND),
+                    |view| {
                         view.state_kind == LiveStateKind::Paused
                             && view.quanta_stepped > before.quanta_stepped
-                    })
-                    .await?;
+                    },
+                )
+                .await?;
                 state_updates.push(format!("{:?}", boundary.state_kind).to_ascii_lowercase());
                 if plan.watch_streams_live_status {
                     watch_statuses.push(resume_watch_status(boundary));
@@ -498,6 +525,14 @@ async fn drive_resumed_actor_to_report(
         .await
         .map_err(|error| backend_error(format!("resume actor task failed to join: {error}")))?
         .map_err(|error| backend_error(format!("resume actor failed: {error}")))?;
+    if let crucible_session::EngineState::Stopped {
+        outcome: crucible_session::Outcome::Crashed { detail },
+    } = &actor_report.final_snapshot.state
+    {
+        return Err(backend_error(format!(
+            "resumed session crashed before terminal savepoint: {detail}"
+        )));
+    }
     let terminal_oracle =
         validate_resume_terminal_savepoint(&evidence, &actor_report.final_snapshot)?;
     let final_view = live.read();

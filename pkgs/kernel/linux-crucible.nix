@@ -34,6 +34,35 @@
     # may be load-bearing for reproducibility. User guests keep supplying their
     # own, entirely unmodified, kernels.
     ${fixturePlatform.serialConfig}
+    CONFIG_SYSFS=y
+    CONFIG_PROC_FS=y
+    CONFIG_TMPFS=y
+    CONFIG_TMPFS_POSIX_ACL=y
+    CONFIG_TMPFS_XATTR=y
+    CONFIG_DEVTMPFS=y
+    CONFIG_DEVTMPFS_MOUNT=y
+    CONFIG_EPOLL=y
+    CONFIG_SIGNALFD=y
+    CONFIG_TIMERFD=y
+    CONFIG_INOTIFY_USER=y
+    CONFIG_FUTEX=y
+    CONFIG_BLK_DEV_INITRD=y
+    CONFIG_RD_GZIP=y
+    CONFIG_RD_ZSTD=y
+    CONFIG_RD_LZ4=y
+    CONFIG_CGROUPS=y
+    CONFIG_NAMESPACES=y
+    CONFIG_NET_NS=y
+    CONFIG_INET=y
+    CONFIG_IPV6=y
+    CONFIG_IP_ADVANCED_ROUTER=y
+    CONFIG_IP_MULTIPLE_TABLES=y
+    CONFIG_PACKET=y
+    CONFIG_UNIX=y
+    CONFIG_VSOCKETS=y
+    CONFIG_VIRTIO_VSOCKETS=y
+    CONFIG_HW_RANDOM=y
+    CONFIG_HW_RANDOM_VIRTIO=y
     CONFIG_VIRTIO=y
     CONFIG_VIRTIO_PCI=y
     CONFIG_VIRTIO_PCI_LEGACY=y
@@ -52,6 +81,21 @@
     CONFIG_9P_FS_POSIX_ACL=y
     CONFIG_EXT4_FS=y
 
+    # Keep the fixture kernel compact enough to decompress and boot in 64 MiB
+    # guest profiles by omitting unrelated bare-metal hardware and BTF/DWARF.
+    CONFIG_DEBUG_INFO_NONE=y
+    # CONFIG_DEBUG_INFO_BTF is not set
+    # CONFIG_DRM is not set
+    # CONFIG_SOUND is not set
+    # CONFIG_USB_SUPPORT is not set
+    # CONFIG_ATA is not set
+    # CONFIG_MD is not set
+    # CONFIG_WIRELESS is not set
+    # CONFIG_WLAN is not set
+    # CONFIG_RFKILL is not set
+    # CONFIG_BT is not set
+    # CONFIG_NFS_FS is not set
+    # CONFIG_INFINIBAND is not set
     # CONFIG_MODULES is not set
     # CONFIG_KMOD is not set
   '';

@@ -314,10 +314,22 @@ impl NodeSlot {
         let settles = max_advance_icount == settled_ceiling
             && stop_condition == AdvanceStopCondition::Ceiling;
         let current_ns = icount_to_virtual_ns(reached_icount);
+        // Preserve an existing idle boundary at the exact same coordinate when
+        // the ceiling is clamped here or settles the live advance so halted
+        // dispatch-ceiling settlement cannot demote `STATUS_IDLE` to
+        // `STATUS_RUNNING` and clobber its future wake deadline during clamp.
+        let idle_here = (reached_icount == max_advance_icount || settles)
+            && self.status.load(Ordering::Acquire) == STATUS_IDLE
+            && self.current_icount.load(Ordering::Acquire) == reached_icount;
+        let status = if idle_here {
+            STATUS_IDLE
+        } else {
+            STATUS_RUNNING
+        };
         self.publish_gen.fetch_add(1, Ordering::AcqRel);
         self.current_icount.store(reached_icount, Ordering::Release);
         self.current_ns.store(current_ns, Ordering::Release);
-        self.status.store(STATUS_RUNNING, Ordering::Release);
+        self.status.store(status, Ordering::Release);
         if settles {
             self.settled_ceiling_tick
                 .store(settled_ceiling, Ordering::Release);

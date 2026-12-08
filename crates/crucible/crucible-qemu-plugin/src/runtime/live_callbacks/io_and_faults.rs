@@ -340,15 +340,22 @@ impl LiveVcpuTimeCallbackState {
             return Ok(self.last_icount.load(Ordering::Acquire));
         }
         let current_icount = self.logical_icount_for_raw(raw_icount)?;
-        let (ceiling_icount, _) = self.scheduler_advance()?;
+        let (ceiling_icount, stop_condition) = self.scheduler_advance()?;
         if current_icount > ceiling_icount {
             return Err(LiveVcpuTimeCallbackError::IcountBeyondCeiling {
                 current_icount,
                 ceiling_icount,
             });
         }
-        PluginShmemOrdering::publish_reached_icount(self.slot.get(), current_icount)
-            .map_err(|source| LiveVcpuTimeCallbackError::PublishIcount { source })?;
+        if stop_condition == AdvanceStopCondition::Ceiling && current_icount == ceiling_icount {
+            PluginShmemOrdering::publish_reached_icount_retaining_idle(
+                self.slot.get(),
+                current_icount,
+            )
+        } else {
+            PluginShmemOrdering::publish_reached_icount(self.slot.get(), current_icount)
+        }
+        .map_err(|source| LiveVcpuTimeCallbackError::PublishIcount { source })?;
         self.last_raw_icount.store(raw_icount, Ordering::Release);
         self.last_icount.store(current_icount, Ordering::Release);
         Ok(current_icount)
@@ -723,7 +730,12 @@ pub(crate) extern "C" fn crucible_qemu_plugin_live_publish_icount_cb(
         return;
     };
     let result = state
-        .publish_current_icount_for_boundary(current_icount, true, "sim-publication")
+        .publish_boundary_icount_as(
+            current_icount,
+            true,
+            "sim-publication",
+            BoundaryIcountPublication::RetainingIdle,
+        )
         .and_then(|()| state.request_selectable_vmstop_if_pending(current_icount));
     if let Err(error) = result {
         abort_live_callback(error);

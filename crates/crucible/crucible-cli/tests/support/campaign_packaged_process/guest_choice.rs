@@ -14,8 +14,8 @@ use crucible_campaign::{
 };
 use crucible_daemon::{
     AttemptExecutionKey, AttemptExecutionOrigin, AttemptRuntimeState,
-    CRUCIBLE_SCENARIO_PAYLOAD_SCHEMA_V5, ExactCheckpointStore,
-    visit_directory_attempt_states_bounded,
+    CRUCIBLE_SCENARIO_PAYLOAD_SCHEMA_V5, EXACT_CHECKPOINT_ROOT_SCHEMA_VERSION,
+    ExactCheckpointStore, visit_directory_attempt_states_bounded,
 };
 use crucible_engine::{FramePredicate, LinkId, RegexProgram};
 use crucible_qemu_host::QemuLaunchArtifactIdentity;
@@ -526,7 +526,7 @@ pub(super) fn create_guest_choice_campaign_with_timeout(
     fs::write(
         &lineage_input,
         format!(
-            "schema_version = 1\nscenario = {:?}\nscenario_content = {:?}\ngenesis = {:?}\ngenesis_content = {:?}\ncrucible_version = \"0.1.0\"\nqemu_build = {qemu_build:?}\nscenario_schema = {CRUCIBLE_SCENARIO_PAYLOAD_SCHEMA_V5}\nexact_closure_schema = 5\n[protocol_versions]\n{protocol_versions}",
+            "schema_version = 1\nscenario = {:?}\nscenario_content = {:?}\ngenesis = {:?}\ngenesis_content = {:?}\ncrucible_version = \"0.1.0\"\nqemu_build = {qemu_build:?}\nscenario_schema = {CRUCIBLE_SCENARIO_PAYLOAD_SCHEMA_V5}\nexact_closure_schema = {EXACT_CHECKPOINT_ROOT_SCHEMA_VERSION}\n[protocol_versions]\n{protocol_versions}",
             json_string(compiled, "scenario")?,
             json_string(compiled, "scenario_artifact")?,
             json_string(compiled, "genesis")?,
@@ -660,7 +660,9 @@ fn attest_guest_choice_immutable_inputs(
     Ok(())
 }
 
-fn require_empty_guest_choice_run_root(stage: &str) -> Result<(), Box<dyn Error>> {
+pub(super) use maintenance_transfer::assert_no_nested_qemu_processes;
+
+pub(super) fn require_empty_guest_choice_run_root(stage: &str) -> Result<(), Box<dyn Error>> {
     let root = required_path("CRUCIBLE_FLIGHT_RUN_ROOT")?;
     let mut entries = Vec::new();
     for entry in fs::read_dir(&root)?.take(MAX_DIAGNOSTIC_ENTRIES) {
@@ -681,7 +683,7 @@ fn require_empty_guest_choice_run_root(stage: &str) -> Result<(), Box<dyn Error>
     Ok(())
 }
 
-fn start_packaged_service(
+pub(super) fn start_packaged_service(
     fixture: &FlightFixture,
     authority: &Path,
 ) -> Result<CampaignServiceChild, Box<dyn Error>> {
@@ -1006,12 +1008,30 @@ pub(crate) fn wait_for_choice_with_timeout(
 }
 
 fn campaign_watch(fixture: &FlightFixture, after: Option<&str>) -> Result<Value, Box<dyn Error>> {
-    let mut command = connected_campaign(fixture);
-    command.args(["watch", CAMPAIGN]);
-    if let Some(after) = after {
-        command.args(["--after", after]);
-    }
-    run_json(&mut command, "watch guest-choice campaign head")
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let mut last_unavailable = None;
+    let output = wait_for_process_observation(deadline, || {
+        let mut command = connected_campaign(fixture);
+        command.args(["watch", CAMPAIGN]);
+        if let Some(after) = after {
+            command.args(["--after", after]);
+        }
+        let output = command.output()?;
+        if output.status.code() == Some(4)
+            && String::from_utf8_lossy(&output.stderr)
+                .trim_end()
+                .contains("campaign service is temporarily unavailable")
+        {
+            // During Garage/storage recovery or heavy parallel VM load the
+            // service may momentarily report busy before accepting the watch.
+            last_unavailable = Some(output);
+            return Ok(None);
+        }
+        Ok(Some(output))
+    })?
+    .or_else(|| last_unavailable.take())
+    .ok_or("watch guest-choice campaign head ended without a service response")?;
+    parse_json_output(output, "watch guest-choice campaign head")
 }
 
 fn choice_is_authenticated_for_parent(
@@ -1323,7 +1343,7 @@ pub(crate) fn wait_for_new_completed_attempt(
         service,
         known,
         request,
-        Duration::from_secs(120),
+        GUEST_CHOICE_ATTEMPT_WAIT,
     )
 }
 
@@ -1354,6 +1374,13 @@ pub(crate) fn wait_for_initial_discovery(
     // than five minutes under load before a selectable becomes visible.
     let deadline = Instant::now() + Duration::from_secs(900);
     let discovery = wait_for_process_observation(deadline, || {
+        if let Some(status) = service.child.try_wait()? {
+            return Err(format!(
+                "campaign-service exited early ({status}) before initial discovery completed; stderr={}",
+                service.stderr_tail()
+            )
+            .into());
+        }
         for (key, state) in attempt_states(fixture)? {
             if !matches!(state, AttemptRuntimeState::Completed { .. })
                 || state.origin() != AttemptExecutionOrigin::Initial
@@ -1629,7 +1656,8 @@ fn attest_fingerprint_enabled_qemu_descendants(
     let expected_plugin = required_path("CRUCIBLE_FLIGHT_PLUGIN")?
         .to_string_lossy()
         .into_owned();
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let timeout = Duration::from_secs(180);
+    let deadline = Instant::now() + timeout;
     let observed = wait_for_process_observation(deadline, || {
         let descendants = descendant_process_commands(service.child.id())?;
         let qemu_commands = descendants
@@ -1646,8 +1674,9 @@ fn attest_fingerprint_enabled_qemu_descendants(
     }
 
     Err(format!(
-        "{phase} exposed no live `{expected_qemu}` descendant of campaign service {} within 10s",
-        service.child.id()
+        "{phase} exposed no live `{expected_qemu}` descendant of campaign service {} within {}s",
+        service.child.id(),
+        timeout.as_secs()
     )
     .into())
 }
@@ -1722,7 +1751,7 @@ fn fingerprint_attestation_waits_past_setup_probe_until_production_launch() {
     );
 }
 
-fn wait_for_new_running_attempt(
+pub(super) fn wait_for_new_running_attempt(
     fixture: &FlightFixture,
     service: &mut CampaignServiceChild,
     known: &BTreeSet<AttemptExecutionKey>,
@@ -1790,7 +1819,7 @@ fn wait_for_attempt_explanation_matching(
     key: AttemptExecutionKey,
     require_observation: bool,
 ) -> Result<Value, Box<dyn Error>> {
-    let deadline = Instant::now() + Duration::from_secs(60);
+    let deadline = Instant::now() + Duration::from_secs(180);
     let mut cursor = None;
     let mut last_output = None;
     let explanation = wait_for_process_observation(deadline, || {
@@ -1967,7 +1996,7 @@ pub(super) fn directory_checkpoint_inspection_store(
         "guest-choice-checkpoint-inspection",
         &fixture.objects,
     ));
-    Ok(ExactCheckpointStore::new(backend, 1024 * 1024 * 1024)?)
+    Ok(ExactCheckpointStore::new(backend, 4 * 1024 * 1024 * 1024)?)
 }
 
 fn wait_for_promoted_checkpoint_with_store(
@@ -2173,7 +2202,7 @@ fn wait_for_resumed_guest_progress(
     key: AttemptExecutionKey,
     execution: ExecutionId,
 ) -> Result<(), Box<dyn Error>> {
-    let deadline = Instant::now() + Duration::from_secs(120);
+    let deadline = Instant::now() + Duration::from_secs(300);
     let expected_attempt = format!("attempt={:?}", key.attempt());
     let expected_execution = format!("execution={execution:?}");
     let progress = wait_for_process_observation(deadline, || {
@@ -2181,12 +2210,13 @@ fn wait_for_resumed_guest_progress(
         Ok(lines.into_iter().find(|line| {
             line.contains(&expected_attempt)
                 && line.contains(&expected_execution)
-                && line.contains("marker=selected-fast-q7-progress-")
+                && (line.contains("marker=selected-fast-q7")
+                    || line.contains("marker=network-observed-selected-fast-q7"))
         }))
     })?;
     let Some(progress) = progress else {
         return Err(format!(
-            "exact-resumed attempt {} execution {execution:?} produced no scheduler-observed guest progress marker within 120s; service_stderr={}",
+            "exact-resumed attempt {} execution {execution:?} produced no scheduler-observed guest progress marker within 300s; service_stderr={}",
             key.attempt(),
             service.stderr_tail(),
         )

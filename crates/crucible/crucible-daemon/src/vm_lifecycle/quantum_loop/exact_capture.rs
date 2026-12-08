@@ -7,6 +7,7 @@ impl ProductionVmLifecycleLoop {
         &mut self,
         configuration: &Configuration,
         terminal_nodes: &BTreeSet<NodeId>,
+        lifecycle_work: Option<&crucible_qemu_host::QemuNodeLifecycleWork>,
         boundary: &mut dyn FnMut() -> Result<(), SchedulerError>,
     ) -> Result<ContentHash, ExactCheckpointTransactionError> {
         self.require_published_host_continuation()?;
@@ -25,11 +26,12 @@ impl ProductionVmLifecycleLoop {
             let (scheduler, backend, interceptor, pending_outputs) =
                 self.authority.inner.network_transaction_parts_mut();
             interceptor
-                .checkpoint(
+                .checkpoint_for_lifecycle_work(
                     scheduler,
                     network_committed_frontier,
                     pending_outputs,
                     backend,
+                    lifecycle_work,
                 )
                 .map_err(|error| SchedulerError::BoundaryViolation {
                     message: format!(
@@ -151,6 +153,9 @@ impl ProductionVmLifecycleLoop {
                 message: format!("reserve exact checkpoint capture owners: {error}"),
             })?;
         let mut artifact_bytes = 0_u64;
+        let mut staged_ram_manifests: BTreeMap<NodeId, crucible_store::ram::PersistedRamSnapshot> =
+            BTreeMap::new();
+        let mut staged_ram_summaries: Vec<crucible_store::ram::PageWriteSummary> = Vec::new();
         let capture_result = (|| -> Result<(), SchedulerError> {
             for prepared in prepared_targets {
                 boundary()?;
@@ -198,6 +203,18 @@ impl ProductionVmLifecycleLoop {
                     &node,
                     committed,
                 )?;
+                // Only use a delta capture when the modeled checkpoint's parent
+                // matches QEMU's committed epoch. Repeated linear captures of a
+                // root configuration (`checkpoint.parent == None`) or captures
+                // across non-checkpointed intermediate configurations compact
+                // to a fresh direct snapshot instead.
+                let (parent_closure, parent_checkpoint) = if committed
+                    .is_some_and(|parent| checkpoint.parent == Some(parent.checkpoint()))
+                {
+                    (parent_closure, parent_checkpoint)
+                } else {
+                    (None, None)
+                };
                 let capture_kind = exact_ram_capture_kind_for_parent(parent_checkpoint.as_ref());
                 let capture_boundary = || crucible_qemu_host::QemuExactCheckpointCaptureBoundary {
                     configuration,
@@ -232,8 +249,14 @@ impl ProductionVmLifecycleLoop {
                     message: format!("admit exact checkpoint capture outputs: {error}"),
                 })?;
                 let terminal_capture = terminal_nodes.contains(&node);
+                let parked_at_native_stop = self
+                    .authority
+                    .inner
+                    .backend()
+                    .node_is_parked_at_native_stop(&node);
+                let keep_paused = terminal_capture || parked_at_native_stop;
                 let mut exact_capture = match service_state {
-                    ProductionNodeServiceState::Running if terminal_capture => self
+                    ProductionNodeServiceState::Running if keep_paused => self
                         .authority
                         .inner
                         .backend_mut()
@@ -289,7 +312,7 @@ impl ProductionVmLifecycleLoop {
                     }),
                     snapshot_cleanup_pending: false,
                     resume_pending: service_state == ProductionNodeServiceState::Running
-                        && !terminal_capture,
+                        && !keep_paused,
                 });
                 let capture =
                     captured
@@ -376,6 +399,75 @@ impl ProductionVmLifecycleLoop {
                                 "exact-checkpoint artifact byte accounting overflow",
                             ),
                         })?;
+                let need_ram_store = self.inputs.config.ram_page_store.is_some();
+                let should_evict_ram = self
+                    .authority
+                    .ram_paging
+                    .as_ref()
+                    .is_some_and(|paging| paging.should_evict_node(&capture.node));
+                if need_ram_store || should_evict_ram {
+                    use std::io::{Seek as _, SeekFrom};
+                    ram_file.seek(SeekFrom::Start(0)).map_err(|error| {
+                        SchedulerError::BoundaryViolation {
+                            message: format!(
+                                "seek exact RAM output {} for page-granular processing: {error}",
+                                ram_output.display()
+                            ),
+                        }
+                    })?;
+                    let parsed_layer = crucible_qemu_host::read_crucram_layer_bounded(
+                        ram_file,
+                        resource_limits.fat_checkpoint_bytes,
+                    )
+                    .map_err(|error| SchedulerError::BoundaryViolation {
+                        message: format!(
+                            "parse CRUCRAM2 layer for `{}`: {error}",
+                            capture.node.name
+                        ),
+                    })?;
+                    if let Some(backend) = self.inputs.config.ram_page_store.as_ref() {
+                        let base_manifest = self.caches.ram_snapshot_manifests.get(&capture.node);
+                        let persisted = ram_paging::persist_crucram_layer_to_store(
+                            backend,
+                            &parsed_layer,
+                            base_manifest,
+                            resource_limits.fat_checkpoint_bytes,
+                        )
+                        .map_err(|error| {
+                            SchedulerError::BoundaryViolation {
+                                message: format!(
+                                    "persist page-granular RAM snapshot for `{}`: {error}",
+                                    capture.node.name
+                                ),
+                            }
+                        })?;
+                        staged_ram_summaries.push(persisted.summary);
+                        staged_ram_manifests.insert(capture.node.clone(), persisted);
+                    }
+                    if let Some(paging) = self.authority.ram_paging.as_mut() {
+                        let node_index = self
+                            .caches
+                            .node_indexes
+                            .get(&capture.node)
+                            .copied()
+                            .unwrap_or(0);
+                        paging
+                            .sync_and_evict_crucram_node(
+                                &capture.node,
+                                node_index,
+                                &parsed_layer,
+                                &mut self.caches.ram_paging_stats,
+                            )
+                            .map_err(|error| SchedulerError::BoundaryViolation {
+                                message: format!(
+                                    "evict cold RAM pages at paused checkpoint boundary for `{}`: {error}",
+                                    capture.node.name
+                                ),
+                            })?;
+                    }
+                } else if let Some(paging) = self.authority.ram_paging.as_mut() {
+                    paging.mark_node_paused(&capture.node, true);
+                }
                 let device_content_sha256 = hash_exact_checkpoint_open_file_sha256_with_boundary(
                     device_file,
                     &device_output,
@@ -595,6 +687,14 @@ impl ProductionVmLifecycleLoop {
             .insert(configuration.id(), retained_parent);
         match prepared.publish() {
             Ok(()) => {
+                // Commit staged page-granular RAM manifests only after durable
+                // checkpoint publication succeeds, matching `exact_ram_parents`.
+                for (node, snapshot) in staged_ram_manifests {
+                    self.caches.ram_snapshot_manifests.insert(node, snapshot);
+                }
+                for summary in staged_ram_summaries {
+                    self.caches.ram_paging_stats.record_snapshot(summary);
+                }
                 if let Err(source) =
                     self.release_exact_captures(&mut captured, ExactCaptureDisposition::Published)
                 {

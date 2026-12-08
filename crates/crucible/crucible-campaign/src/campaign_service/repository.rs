@@ -838,10 +838,23 @@ where
                     .as_ref()
                     .is_some_and(|value| value.outcome == crate::SavepointCaptureOutcome::Ready)
                     && !runtime.as_ref().is_some_and(|value| {
-                        value.phase() == CampaignAttemptPhase::Paused
-                            && value.checkpoint().is_some()
+                        matches!(
+                            value.phase(),
+                            CampaignAttemptPhase::Paused
+                                | CampaignAttemptPhase::CheckpointPromoting
+                        ) && value.checkpoint().is_some()
                     })
                 {
+                    if runtime.is_none() {
+                        let current = self.repository.head(request.campaign().as_str())?;
+                        if current.snapshot_id() != request.snapshot() {
+                            return Err(CampaignRepositoryError::Stale {
+                                expected: request.snapshot(),
+                                current: current.snapshot_id(),
+                            }
+                            .into());
+                        }
+                    }
                     return Err(CampaignRepositoryError::Integrity {
                         reason: "Ready capture has no stable exact runtime root",
                     }
@@ -877,20 +890,34 @@ where
                     .ok_or(CampaignRepositoryError::InvalidRequest {
                         reason: "selected capture has no Ready resolution",
                     })?;
-                let runtime = self
-                    .operational_status
-                    .and_then(|provider| {
-                        provider.capture_runtime(
-                            request.campaign(),
-                            request.snapshot(),
-                            *capture_id,
-                            capture.attempt,
-                        )
-                    })
-                    .ok_or(CampaignRepositoryError::Integrity {
-                        reason: "selected capture has no stable exact runtime root",
-                    })?;
-                if runtime.phase() != CampaignAttemptPhase::Paused || runtime.checkpoint().is_none()
+                let runtime = match self.operational_status.and_then(|provider| {
+                    provider.capture_runtime(
+                        request.campaign(),
+                        request.snapshot(),
+                        *capture_id,
+                        capture.attempt,
+                    )
+                }) {
+                    Some(runtime) => runtime,
+                    None => {
+                        let current = self.repository.head(request.campaign().as_str())?;
+                        if current.snapshot_id() != request.snapshot() {
+                            return Err(CampaignRepositoryError::Stale {
+                                expected: request.snapshot(),
+                                current: current.snapshot_id(),
+                            }
+                            .into());
+                        }
+                        return Err(CampaignRepositoryError::Integrity {
+                            reason: "selected capture has no stable exact runtime root",
+                        }
+                        .into());
+                    }
+                };
+                if !matches!(
+                    runtime.phase(),
+                    CampaignAttemptPhase::Paused | CampaignAttemptPhase::CheckpointPromoting
+                ) || runtime.checkpoint().is_none()
                 {
                     return Err(CampaignRepositoryError::Integrity {
                         reason: "selected capture is not durably paused at an exact root",

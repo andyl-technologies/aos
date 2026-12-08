@@ -433,7 +433,13 @@ impl SingleScheduler {
         self.nodes.is_empty()
     }
 
-    pub(super) fn reached_time_limit(&self) -> Result<bool, SchedulerError> {
+    /// Reports whether the scheduler has reached its virtual-time run ceiling.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SchedulerError`] when a live node counter or idle wake target
+    /// cannot be projected onto the scheduler timeline.
+    pub fn reached_time_limit(&self) -> Result<bool, SchedulerError> {
         if self.frontier.ticks >= self.time_limit.ticks {
             return Ok(true);
         }
@@ -1773,6 +1779,25 @@ impl SingleScheduler {
         at: SimInstant,
         emit_boundary: bool,
     ) -> Result<SchedulerEventLogAppend, SchedulerError> {
+        self.emit_quantum_event_log_with_drops(
+            resolved_events,
+            decisions,
+            preemptions,
+            &[],
+            at,
+            emit_boundary,
+        )
+    }
+
+    pub(super) fn emit_quantum_event_log_with_drops(
+        &mut self,
+        resolved_events: &[ScheduledEvent],
+        decisions: &[Decision],
+        preemptions: &[PlannedPreemptionApplication],
+        dropped_messages: &[NetworkMessageDrop],
+        at: SimInstant,
+        emit_boundary: bool,
+    ) -> Result<SchedulerEventLogAppend, SchedulerError> {
         let evaluation_at =
             VirtualTime { ticks: at.ticks }.max(self.event_log.condition_prefix().point().at());
         let mut payloads = Vec::with_capacity(resolved_events.len() + decisions.len());
@@ -1814,7 +1839,7 @@ impl SingleScheduler {
         }
         payloads.sort_by_key(|payload| payload.0.ticks);
 
-        let mut entries = Vec::with_capacity(payloads.len() + 1);
+        let mut entries = Vec::with_capacity(payloads.len() + dropped_messages.len() + 1);
         for (entry_time, payload) in payloads {
             let sequence = self.event_log.next_sequence(entries.len())?;
             let entry = if let SchedulerEventLogPayload::ResolvedHappening(event) = &payload
@@ -1837,6 +1862,10 @@ impl SingleScheduler {
                 scheduler_event_log_entry(sequence, entry_time, payload)
             };
             entries.push(entry);
+        }
+        for drop in dropped_messages {
+            let sequence = self.event_log.next_sequence(entries.len())?;
+            entries.push(SchedulerEventLogEntry::message_dropped(sequence, drop));
         }
         if emit_boundary {
             let sequence = self.event_log.next_sequence(entries.len())?;

@@ -8,9 +8,70 @@ pub use image::{HOT_FORK_RING_IMAGE_SCHEMA_VERSION, HotForkRingImage, HotForkRin
 use super::*;
 use crate::ABI_VERSION;
 use image::{
-    HOT_FORK_RING_IMAGE_SEGMENT_COUNT, HotForkRingImageSegment, canonical_image_len, image_digest,
-    ring_image_ranges,
+    HOT_FORK_RING_IMAGE_HELD_STATE, HOT_FORK_RING_IMAGE_SEGMENT_COUNT, HotForkRingImageSegment,
+    canonical_image_len, image_digest, image_digest_hasher, ring_image_ranges,
 };
+
+const SPARSE_COPY_PAGE_BYTES: usize = 4096;
+const DIGEST_SUPERBLOCK_BYTES: usize = 64 * 1024;
+const MAX_SPARSE_TEMPLATE_BYTES: usize = 8 * 1024 * 1024;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SparseRingChunk {
+    offset: usize,
+    bytes: Box<[u8]>,
+}
+
+/// Reusable sparse blueprint of one verified held ring image.
+///
+/// Retains only the non-zero page-aligned chunks of a held source mapping
+/// alongside its exact canonical BLAKE3 digest. Subsequent clones from the
+/// same frozen template verify every byte of the live source against this
+/// blueprint (non-zero chunks for exact equality, all remaining bytes for zero)
+/// before reusing the authenticated digest, falling back to full BLAKE3 hashing
+/// if even one byte differs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HotForkSparseRingTemplate {
+    layout: RegionLayout,
+    summary: HotForkRingImageSummary,
+    segments: [Vec<SparseRingChunk>; HOT_FORK_RING_IMAGE_SEGMENT_COUNT],
+}
+
+impl HotForkSparseRingTemplate {
+    /// Returns the authenticated summary recorded when this template was built.
+    #[must_use]
+    pub const fn summary(&self) -> HotForkRingImageSummary {
+        self.summary
+    }
+}
+
+/// Authenticated digest, length, and barrier summary for one held ring image.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HotForkRingImageSummary {
+    digest: [u8; 32],
+    canonical_len: usize,
+    barrier: MappedRingIoBarrierSnapshot,
+}
+
+impl HotForkRingImageSummary {
+    /// Returns the exact BLAKE3 transfer-integrity digest of the canonical image.
+    #[must_use]
+    pub const fn digest(self) -> [u8; 32] {
+        self.digest
+    }
+
+    /// Returns the exact canonical byte length of the represented ring image.
+    #[must_use]
+    pub const fn canonical_len(self) -> usize {
+        self.canonical_len
+    }
+
+    /// Returns the exact held barrier snapshot authenticated across the transfer.
+    #[must_use]
+    pub const fn barrier(self) -> MappedRingIoBarrierSnapshot {
+        self.barrier
+    }
+}
 
 /// Exact aggregate state of every ring I/O barrier in one setup region.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -436,6 +497,380 @@ impl MappedSetupRegion {
         Ok(())
     }
 
+    /// Computes the canonical ring-image digest and length in place without copying.
+    ///
+    /// This enforces the same quiescence, layout, ring-header, and size-bound
+    /// checks as [`Self::capture_hot_fork_ring_image`] while reading directly
+    /// from the live held mapping.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HotForkRingImageError`] when the mapped layout is invalid,
+    /// any ring endpoint is open or active, a ring cursor exceeds capacity,
+    /// `maximum_bytes` is exceeded, or the barrier changes during hashing.
+    pub fn hot_fork_ring_image_summary(
+        &self,
+        maximum_bytes: usize,
+    ) -> Result<HotForkRingImageSummary, HotForkRingImageError> {
+        let before = self
+            .hot_fork_ring_io_snapshot()
+            .map_err(|source| HotForkRingImageError::RegionAccess { source })?;
+        require_quiescent(before)?;
+        let layout = self
+            .layout()
+            .map_err(|source| HotForkRingImageError::RegionAccess {
+                source: MappedSetupRegionAccessError::Header { source },
+            })?;
+        let ranges = ring_image_ranges(layout)?;
+        let canonical_len = validated_canonical_len(ranges, maximum_bytes)?;
+        validate_mapped_ring_headers(self, layout)?;
+
+        let mut hasher = image_digest_hasher(
+            ABI_VERSION,
+            layout.region_size,
+            layout.vm_node_count,
+            layout.queue_capacity,
+            layout.ticks_per_ns,
+            layout.fault_payload_arena_bytes,
+        );
+        for (offset, length_u64) in ranges {
+            let (local_offset, length) = checked_mapped_range(
+                offset,
+                length_u64,
+                self.len,
+                "hot-fork-ring-image-source-range",
+            )?;
+            hasher.update(&offset.to_le_bytes());
+            hasher.update(&length_u64.to_le_bytes());
+            // SAFETY: the validated range lies inside the live mapping, and
+            // every ring endpoint is held and drained until after hashing.
+            let source =
+                unsafe { core::slice::from_raw_parts(self.base_ptr().add(local_offset), length) };
+            hasher.update(source);
+        }
+
+        let after = self
+            .hot_fork_ring_io_snapshot()
+            .map_err(|source| HotForkRingImageError::RegionAccess { source })?;
+        require_quiescent(after)?;
+        if after != before {
+            return Err(HotForkRingImageError::InvalidCanonicalImage {
+                reason: "hot-fork-ring-image-barrier-changed",
+            });
+        }
+
+        Ok(HotForkRingImageSummary {
+            digest: *hasher.finalize().as_bytes(),
+            canonical_len,
+            barrier: after,
+        })
+    }
+
+    /// Sparsely clones a held source region directly into a fresh zero-filled mapping.
+    ///
+    /// `destination` MUST be a freshly sized, zero-filled, distinct private
+    /// mapping of identical length (for example, a newly `ftruncate`d `memfd`).
+    /// This method writes the fresh non-ring setup prefix (`0..ring_hdr_off`),
+    /// computes the exact canonical BLAKE3 digest in one pass, copies only
+    /// non-zero page-aligned chunks so untouched zero pages remain sparse in
+    /// the destination backing, and verifies the resulting layout and held
+    /// barriers without heap-allocating the full ring image.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HotForkRingImageError`] when the mappings alias or differ in
+    /// length, the source is not quiescent or fails header/cursor validation,
+    /// `maximum_bytes` is exceeded, or destination postconditions do not match.
+    pub fn clone_hot_fork_ring_image_into_fresh_mapping(
+        &self,
+        destination: &mut Self,
+        maximum_bytes: usize,
+    ) -> Result<HotForkRingImageSummary, HotForkRingImageError> {
+        if self.address == destination.address
+            || self.backing_identity == destination.backing_identity
+        {
+            return Err(HotForkRingImageError::InvalidCanonicalImage {
+                reason: "hot-fork-ring-image-source-alias",
+            });
+        }
+        if self.region_len != destination.region_len || self.len != destination.len {
+            return Err(HotForkRingImageError::LayoutMismatch);
+        }
+
+        let before = self
+            .hot_fork_ring_io_snapshot()
+            .map_err(|source| HotForkRingImageError::RegionAccess { source })?;
+        require_quiescent(before)?;
+        let layout = self
+            .layout()
+            .map_err(|source| HotForkRingImageError::RegionAccess {
+                source: MappedSetupRegionAccessError::Header { source },
+            })?;
+        let ranges = ring_image_ranges(layout)?;
+        let canonical_len = validated_canonical_len(ranges, maximum_bytes)?;
+        validate_mapped_ring_headers(self, layout)?;
+
+        write_fresh_setup_prefix(destination, layout)?;
+
+        let mut hasher = image_digest_hasher(
+            ABI_VERSION,
+            layout.region_size,
+            layout.vm_node_count,
+            layout.queue_capacity,
+            layout.ticks_per_ns,
+            layout.fault_payload_arena_bytes,
+        );
+        for (offset, length_u64) in ranges {
+            let (local_offset, length) = checked_mapped_range(
+                offset,
+                length_u64,
+                self.len,
+                "hot-fork-ring-image-source-range",
+            )?;
+            hasher.update(&offset.to_le_bytes());
+            hasher.update(&length_u64.to_le_bytes());
+
+            // SAFETY: `self` and `destination` are verified distinct live
+            // mappings of identical length, the range is in-bounds for both,
+            // every ring in `self` is held and drained, and `&mut destination`
+            // provides exclusive Rust access to the fresh private mapping.
+            let (source_slice, destination_slice) = unsafe {
+                (
+                    core::slice::from_raw_parts(self.base_ptr().add(local_offset), length),
+                    core::slice::from_raw_parts_mut(
+                        destination.base_ptr().add(local_offset),
+                        length,
+                    ),
+                )
+            };
+            hash_and_sparse_copy_segment(
+                &mut hasher,
+                local_offset,
+                source_slice,
+                destination_slice,
+            )?;
+        }
+
+        let after = self
+            .hot_fork_ring_io_snapshot()
+            .map_err(|source| HotForkRingImageError::RegionAccess { source })?;
+        require_quiescent(after)?;
+        if after != before {
+            return Err(HotForkRingImageError::InvalidCanonicalImage {
+                reason: "hot-fork-ring-image-barrier-changed",
+            });
+        }
+
+        let destination_layout =
+            destination
+                .layout()
+                .map_err(|source| HotForkRingImageError::RegionAccess {
+                    source: MappedSetupRegionAccessError::Header { source },
+                })?;
+        if destination_layout != layout {
+            return Err(HotForkRingImageError::LayoutMismatch);
+        }
+        let destination_barrier = destination
+            .hot_fork_ring_io_snapshot()
+            .map_err(|source| HotForkRingImageError::RegionAccess { source })?;
+        require_quiescent(destination_barrier)?;
+        if destination_barrier != before {
+            return Err(HotForkRingImageError::InvalidCanonicalImage {
+                reason: "hot-fork-ring-image-destination-barrier",
+            });
+        }
+
+        Ok(HotForkRingImageSummary {
+            digest: *hasher.finalize().as_bytes(),
+            canonical_len,
+            barrier: destination_barrier,
+        })
+    }
+
+    /// Sparsely clones a held source region into a fresh mapping, reusing a
+    /// verified sparse template when every byte of the live source matches.
+    ///
+    /// When `cached` is provided and its layout matches, every byte of every
+    /// ring segment in `self` is verified against `cached` (exact byte equality
+    /// on cached non-zero chunks and all-zero verification on every other page)
+    /// while sparsely copying non-zero pages into `destination`. Because every
+    /// source byte is verified, matching implies exact BLAKE3 digest equality
+    /// without re-running full-region hashing. If `cached` is `None` or even a
+    /// single source byte differs, this falls back to a full single-pass BLAKE3
+    /// hash and returns an updated template (when non-zero content fits within
+    /// the bounded template budget).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HotForkRingImageError`] under the same fail-closed conditions
+    /// as [`Self::clone_hot_fork_ring_image_into_fresh_mapping`].
+    pub fn clone_hot_fork_ring_image_into_fresh_mapping_with_template(
+        &self,
+        destination: &mut Self,
+        maximum_bytes: usize,
+        cached: Option<&HotForkSparseRingTemplate>,
+    ) -> Result<(HotForkRingImageSummary, Option<HotForkSparseRingTemplate>), HotForkRingImageError>
+    {
+        if self.address == destination.address
+            || self.backing_identity == destination.backing_identity
+        {
+            return Err(HotForkRingImageError::InvalidCanonicalImage {
+                reason: "hot-fork-ring-image-source-alias",
+            });
+        }
+        if self.region_len != destination.region_len || self.len != destination.len {
+            return Err(HotForkRingImageError::LayoutMismatch);
+        }
+
+        let before = self
+            .hot_fork_ring_io_snapshot()
+            .map_err(|source| HotForkRingImageError::RegionAccess { source })?;
+        require_quiescent(before)?;
+        let layout = self
+            .layout()
+            .map_err(|source| HotForkRingImageError::RegionAccess {
+                source: MappedSetupRegionAccessError::Header { source },
+            })?;
+        let ranges = ring_image_ranges(layout)?;
+        let canonical_len = validated_canonical_len(ranges, maximum_bytes)?;
+        validate_mapped_ring_headers(self, layout)?;
+
+        write_fresh_setup_prefix(destination, layout)?;
+
+        if let Some(template) = cached
+            && template.layout == layout
+            && template.summary.canonical_len == canonical_len
+            && verify_and_sparse_copy_from_template(self, destination, ranges, template)?
+        {
+            let destination_barrier =
+                verify_clone_postconditions(self, destination, layout, before)?;
+            return Ok((
+                HotForkRingImageSummary {
+                    digest: template.summary.digest,
+                    canonical_len,
+                    barrier: destination_barrier,
+                },
+                None,
+            ));
+        }
+
+        let mut hasher = image_digest_hasher(
+            ABI_VERSION,
+            layout.region_size,
+            layout.vm_node_count,
+            layout.queue_capacity,
+            layout.ticks_per_ns,
+            layout.fault_payload_arena_bytes,
+        );
+        let mut recorded_segments: [Vec<SparseRingChunk>; HOT_FORK_RING_IMAGE_SEGMENT_COUNT] =
+            core::array::from_fn(|_| Vec::new());
+        let mut recorded_bytes = 0_usize;
+        let mut record_template = true;
+
+        for ((offset, length_u64), recorded_chunks) in
+            ranges.into_iter().zip(recorded_segments.iter_mut())
+        {
+            let (local_offset, length) = checked_mapped_range(
+                offset,
+                length_u64,
+                self.len,
+                "hot-fork-ring-image-source-range",
+            )?;
+            hasher.update(&offset.to_le_bytes());
+            hasher.update(&length_u64.to_le_bytes());
+
+            // SAFETY: `self` and `destination` are verified distinct live
+            // mappings of identical length, the range is in-bounds for both,
+            // every ring in `self` is held and drained, and `&mut destination`
+            // provides exclusive Rust access to the fresh private mapping.
+            let (source_slice, destination_slice) = unsafe {
+                (
+                    core::slice::from_raw_parts(self.base_ptr().add(local_offset), length),
+                    core::slice::from_raw_parts_mut(
+                        destination.base_ptr().add(local_offset),
+                        length,
+                    ),
+                )
+            };
+            hash_sparse_copy_and_record_segment(
+                &mut hasher,
+                local_offset,
+                source_slice,
+                destination_slice,
+                recorded_chunks,
+                &mut recorded_bytes,
+                &mut record_template,
+            )?;
+        }
+
+        let destination_barrier = verify_clone_postconditions(self, destination, layout, before)?;
+        let summary = HotForkRingImageSummary {
+            digest: *hasher.finalize().as_bytes(),
+            canonical_len,
+            barrier: destination_barrier,
+        };
+        let template = record_template.then_some(HotForkSparseRingTemplate {
+            layout,
+            summary,
+            segments: recorded_segments,
+        });
+        Ok((summary, template))
+    }
+
+    /// Sparsely restores an authenticated ring image into a fresh zero-filled mapping.
+    ///
+    /// `self` MUST be a freshly sized, zero-filled private mapping of length
+    /// `image.region_size()`. This writes the fresh non-ring setup prefix and
+    /// copies only non-zero page-aligned chunks from `image`, preserving sparse
+    /// zero pages in the private backing.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HotForkRingImageError`] when `image` fails validation, the
+    /// mapping length differs, or post-restore layout/barrier checks fail.
+    pub fn restore_hot_fork_ring_image_into_fresh_mapping(
+        &mut self,
+        image: &HotForkRingImage,
+    ) -> Result<MappedRingIoBarrierSnapshot, HotForkRingImageError> {
+        let image_layout = image.validate()?;
+        if self.region_len != image_layout.region_size {
+            return Err(HotForkRingImageError::LayoutMismatch);
+        }
+
+        write_fresh_setup_prefix(self, image_layout)?;
+
+        for segment in &image.segments {
+            let length_u64 = u64::try_from(segment.bytes.len())
+                .map_err(|_error| HotForkRingImageError::LengthOverflow)?;
+            let (local_offset, length) = checked_mapped_range(
+                segment.offset,
+                length_u64,
+                self.len,
+                "hot-fork-ring-image-destination-range",
+            )?;
+            // SAFETY: `&mut self` provides exclusive Rust access to the fresh
+            // private mapping and the exact range was bounds-checked above.
+            let destination = unsafe {
+                core::slice::from_raw_parts_mut(self.base_ptr().add(local_offset), length)
+            };
+            sparse_copy_pages(local_offset, &segment.bytes, destination)?;
+        }
+
+        let destination_layout =
+            self.layout()
+                .map_err(|source| HotForkRingImageError::RegionAccess {
+                    source: MappedSetupRegionAccessError::Header { source },
+                })?;
+        if destination_layout != image_layout {
+            return Err(HotForkRingImageError::LayoutMismatch);
+        }
+        let after = self
+            .hot_fork_ring_io_snapshot()
+            .map_err(|source| HotForkRingImageError::RegionAccess { source })?;
+        require_quiescent(after)?;
+        Ok(after)
+    }
+
     /// Holds producer and consumer admission for every validated ring.
     ///
     /// # Errors
@@ -560,6 +995,328 @@ fn require_quiescent(snapshot: MappedRingIoBarrierSnapshot) -> Result<(), HotFor
         producers_in_flight: snapshot.producers_in_flight(),
         consumers_in_flight: snapshot.consumers_in_flight(),
     })
+}
+
+fn validated_canonical_len(
+    ranges: [(u64, u64); HOT_FORK_RING_IMAGE_SEGMENT_COUNT],
+    maximum_bytes: usize,
+) -> Result<usize, HotForkRingImageError> {
+    let mut lengths = [0_usize; HOT_FORK_RING_IMAGE_SEGMENT_COUNT];
+    for (slot, (_offset, length)) in lengths.iter_mut().zip(ranges) {
+        *slot = usize::try_from(length).map_err(|_error| HotForkRingImageError::LengthOverflow)?;
+    }
+    let required = canonical_image_len(lengths)?;
+    if required > maximum_bytes {
+        return Err(HotForkRingImageError::ImageTooLarge {
+            required,
+            maximum: maximum_bytes,
+        });
+    }
+    Ok(required)
+}
+
+fn checked_mapped_range(
+    offset: u64,
+    length: u64,
+    mapped_len: usize,
+    reason: &'static str,
+) -> Result<(usize, usize), HotForkRingImageError> {
+    let local_offset =
+        usize::try_from(offset).map_err(|_error| HotForkRingImageError::LengthOverflow)?;
+    let byte_len =
+        usize::try_from(length).map_err(|_error| HotForkRingImageError::LengthOverflow)?;
+    let end = local_offset
+        .checked_add(byte_len)
+        .ok_or(HotForkRingImageError::LengthOverflow)?;
+    if end > mapped_len {
+        return Err(HotForkRingImageError::InvalidCanonicalImage { reason });
+    }
+    Ok((local_offset, byte_len))
+}
+
+fn validate_mapped_ring_headers(
+    region: &MappedSetupRegion,
+    layout: RegionLayout,
+) -> Result<(), HotForkRingImageError> {
+    for (segment, count, base, capacity) in ring_image_header_segments(layout) {
+        for index in 0..count {
+            let offset = mapped_segment_offset(
+                segment,
+                index,
+                base,
+                RING_HEADER_SIZE,
+                RING_HEADER_ALIGN,
+                region.len,
+            )
+            .map_err(|source| HotForkRingImageError::RegionAccess { source })?;
+            // SAFETY: the ring-header offset and alignment were validated
+            // against `region.len`, and all reads use atomic accessors.
+            let ring = unsafe { &*region.base_ptr().add(offset).cast::<RingHeader>() };
+            if ring.consumer_state_raw() != HOT_FORK_RING_IMAGE_HELD_STATE
+                || ring.producer_state_raw() != HOT_FORK_RING_IMAGE_HELD_STATE
+            {
+                return Err(HotForkRingImageError::InvalidCanonicalImage {
+                    reason: "hot-fork-ring-image-open-or-active-header",
+                });
+            }
+            let read = ring.read_index();
+            let write = ring.write_index();
+            if write.wrapping_sub(read) > u64::from(capacity) {
+                return Err(HotForkRingImageError::InvalidCanonicalImage {
+                    reason: "hot-fork-ring-image-cursor-capacity",
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+fn write_fresh_setup_prefix(
+    destination: &mut MappedSetupRegion,
+    layout: RegionLayout,
+) -> Result<(), HotForkRingImageError> {
+    let prefix = layout.setup_region_prefix_bytes().map_err(|_source| {
+        HotForkRingImageError::InvalidCanonicalImage {
+            reason: "hot-fork-ring-image-prefix",
+        }
+    })?;
+    if prefix.len() > destination.len {
+        return Err(HotForkRingImageError::InvalidCanonicalImage {
+            reason: "hot-fork-ring-image-prefix",
+        });
+    }
+    // SAFETY: `&mut destination` provides exclusive Rust access to the fresh
+    // private mapping and `prefix.len() <= destination.len` was checked above.
+    let target = unsafe { core::slice::from_raw_parts_mut(destination.base_ptr(), prefix.len()) };
+    target.copy_from_slice(&prefix);
+    Ok(())
+}
+
+fn verify_clone_postconditions(
+    source: &MappedSetupRegion,
+    destination: &MappedSetupRegion,
+    layout: RegionLayout,
+    before: MappedRingIoBarrierSnapshot,
+) -> Result<MappedRingIoBarrierSnapshot, HotForkRingImageError> {
+    let after = source
+        .hot_fork_ring_io_snapshot()
+        .map_err(|source| HotForkRingImageError::RegionAccess { source })?;
+    require_quiescent(after)?;
+    if after != before {
+        return Err(HotForkRingImageError::InvalidCanonicalImage {
+            reason: "hot-fork-ring-image-barrier-changed",
+        });
+    }
+
+    let destination_layout =
+        destination
+            .layout()
+            .map_err(|source| HotForkRingImageError::RegionAccess {
+                source: MappedSetupRegionAccessError::Header { source },
+            })?;
+    if destination_layout != layout {
+        return Err(HotForkRingImageError::LayoutMismatch);
+    }
+    let destination_barrier = destination
+        .hot_fork_ring_io_snapshot()
+        .map_err(|source| HotForkRingImageError::RegionAccess { source })?;
+    require_quiescent(destination_barrier)?;
+    if destination_barrier != before {
+        return Err(HotForkRingImageError::InvalidCanonicalImage {
+            reason: "hot-fork-ring-image-destination-barrier",
+        });
+    }
+    Ok(destination_barrier)
+}
+
+fn verify_and_sparse_copy_from_template(
+    source: &MappedSetupRegion,
+    destination: &mut MappedSetupRegion,
+    ranges: [(u64, u64); HOT_FORK_RING_IMAGE_SEGMENT_COUNT],
+    template: &HotForkSparseRingTemplate,
+) -> Result<bool, HotForkRingImageError> {
+    for ((offset, length_u64), expected_chunks) in ranges.into_iter().zip(&template.segments) {
+        let (local_offset, length) = checked_mapped_range(
+            offset,
+            length_u64,
+            source.len,
+            "hot-fork-ring-image-source-range",
+        )?;
+        // SAFETY: `source` and `destination` are verified distinct live
+        // mappings of identical length, the range is in-bounds for both,
+        // every ring in `source` is held and drained, and `&mut destination`
+        // provides exclusive Rust access to the fresh private mapping.
+        let (source_slice, destination_slice) = unsafe {
+            (
+                core::slice::from_raw_parts(source.base_ptr().add(local_offset), length),
+                core::slice::from_raw_parts_mut(destination.base_ptr().add(local_offset), length),
+            )
+        };
+
+        let mut expected_iter = expected_chunks.iter().peekable();
+        let mut cursor = 0_usize;
+        while cursor < source_slice.len() {
+            let page_rem =
+                SPARSE_COPY_PAGE_BYTES - ((local_offset + cursor) % SPARSE_COPY_PAGE_BYTES);
+            let chunk_len = page_rem.min(source_slice.len() - cursor);
+            let src_chunk = &source_slice[cursor..cursor + chunk_len];
+
+            if let Some(expected) = expected_iter.peek()
+                && expected.offset == cursor
+            {
+                if expected.bytes.len() != chunk_len || expected.bytes.as_ref() != src_chunk {
+                    return Ok(false);
+                }
+                let dst_chunk = &mut destination_slice[cursor..cursor + chunk_len];
+                dst_chunk.copy_from_slice(src_chunk);
+                if dst_chunk != src_chunk {
+                    return Err(HotForkRingImageError::InvalidCanonicalImage {
+                        reason: "hot-fork-ring-image-copy-mismatch",
+                    });
+                }
+                let _ = expected_iter.next();
+            } else if !slice_is_all_zero(src_chunk) {
+                return Ok(false);
+            }
+            cursor += chunk_len;
+        }
+        if expected_iter.peek().is_some() {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+fn hash_sparse_copy_and_record_segment(
+    hasher: &mut blake3::Hasher,
+    segment_base_offset: usize,
+    source: &[u8],
+    destination: &mut [u8],
+    recorded_chunks: &mut Vec<SparseRingChunk>,
+    recorded_bytes: &mut usize,
+    record_template: &mut bool,
+) -> Result<(), HotForkRingImageError> {
+    let mut pos = 0_usize;
+    while pos < source.len() {
+        let remaining = source.len() - pos;
+        let block_len = if remaining <= DIGEST_SUPERBLOCK_BYTES {
+            remaining
+        } else {
+            let abs_target = (segment_base_offset + pos + DIGEST_SUPERBLOCK_BYTES)
+                & !(SPARSE_COPY_PAGE_BYTES - 1);
+            abs_target - (segment_base_offset + pos)
+        };
+        let block_end = pos + block_len;
+        let src_block = &source[pos..block_end];
+        let dst_block = &mut destination[pos..block_end];
+
+        hasher.update(src_block);
+
+        let mut cursor = 0_usize;
+        while cursor < src_block.len() {
+            let seg_cursor = pos + cursor;
+            let page_rem = SPARSE_COPY_PAGE_BYTES
+                - ((segment_base_offset + seg_cursor) % SPARSE_COPY_PAGE_BYTES);
+            let chunk_len = page_rem.min(src_block.len() - cursor);
+            let src_chunk = &src_block[cursor..cursor + chunk_len];
+            if !slice_is_all_zero(src_chunk) {
+                let dst_chunk = &mut dst_block[cursor..cursor + chunk_len];
+                dst_chunk.copy_from_slice(src_chunk);
+                if dst_chunk != src_chunk {
+                    return Err(HotForkRingImageError::InvalidCanonicalImage {
+                        reason: "hot-fork-ring-image-copy-mismatch",
+                    });
+                }
+                if *record_template {
+                    match recorded_bytes.checked_add(chunk_len) {
+                        Some(next) if next <= MAX_SPARSE_TEMPLATE_BYTES => {
+                            *recorded_bytes = next;
+                            recorded_chunks.push(SparseRingChunk {
+                                offset: seg_cursor,
+                                bytes: src_chunk.to_vec().into_boxed_slice(),
+                            });
+                        }
+                        _ => {
+                            *record_template = false;
+                            recorded_chunks.clear();
+                        }
+                    }
+                }
+            }
+            cursor += chunk_len;
+        }
+        pos = block_end;
+    }
+    Ok(())
+}
+
+fn hash_and_sparse_copy_segment(
+    hasher: &mut blake3::Hasher,
+    segment_base_offset: usize,
+    source: &[u8],
+    destination: &mut [u8],
+) -> Result<(), HotForkRingImageError> {
+    // Feed 64 KiB page-aligned superblocks to BLAKE3 so multi-chunk SIMD stays
+    // saturated while keeping the immediately scanned pages warm in cache.
+    let mut pos = 0_usize;
+    while pos < source.len() {
+        let remaining = source.len() - pos;
+        let block_len = if remaining <= DIGEST_SUPERBLOCK_BYTES {
+            remaining
+        } else {
+            let abs_target = (segment_base_offset + pos + DIGEST_SUPERBLOCK_BYTES)
+                & !(SPARSE_COPY_PAGE_BYTES - 1);
+            abs_target - (segment_base_offset + pos)
+        };
+        let block_end = pos + block_len;
+        let src_block = &source[pos..block_end];
+        let dst_block = &mut destination[pos..block_end];
+
+        hasher.update(src_block);
+        sparse_copy_pages(segment_base_offset + pos, src_block, dst_block)?;
+        pos = block_end;
+    }
+    Ok(())
+}
+
+fn sparse_copy_pages(
+    base_offset: usize,
+    source: &[u8],
+    destination: &mut [u8],
+) -> Result<(), HotForkRingImageError> {
+    let mut cursor = 0_usize;
+    while cursor < source.len() {
+        let page_rem = SPARSE_COPY_PAGE_BYTES - ((base_offset + cursor) % SPARSE_COPY_PAGE_BYTES);
+        let chunk_len = page_rem.min(source.len() - cursor);
+        let src_chunk = &source[cursor..cursor + chunk_len];
+        if !slice_is_all_zero(src_chunk) {
+            let dst_chunk = &mut destination[cursor..cursor + chunk_len];
+            dst_chunk.copy_from_slice(src_chunk);
+            if dst_chunk != src_chunk {
+                return Err(HotForkRingImageError::InvalidCanonicalImage {
+                    reason: "hot-fork-ring-image-copy-mismatch",
+                });
+            }
+        }
+        cursor += chunk_len;
+    }
+    Ok(())
+}
+
+fn slice_is_all_zero(bytes: &[u8]) -> bool {
+    let mut lines = bytes.chunks_exact(64);
+    for line in lines.by_ref() {
+        let mut acc = 0_u64;
+        for word in line.chunks_exact(8) {
+            acc |= u64::from_ne_bytes([
+                word[0], word[1], word[2], word[3], word[4], word[5], word[6], word[7],
+            ]);
+        }
+        if acc != 0 {
+            return false;
+        }
+    }
+    lines.remainder().iter().all(|&byte| byte == 0)
 }
 
 type RingHeaderSegment = (&'static str, u32, u64);

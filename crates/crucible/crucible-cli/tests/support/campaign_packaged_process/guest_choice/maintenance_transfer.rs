@@ -16,6 +16,16 @@ const INCOMPATIBLE_BUILD_ID: &str =
 fn public_active_pause_restart_and_executable_transfer_rejects_incompatible_provenance()
 -> Result<(), Box<dyn Error>> {
     let source = FlightFixture::new()?;
+    {
+        use std::io::Write as _;
+        let mut policy = fs::OpenOptions::new()
+            .append(true)
+            .open(&source.peer_policy)?;
+        writeln!(
+            policy,
+            "\n[[grants]]\nprincipal = {PRINCIPAL:?}\noperation = \"pin-campaign\"\ncampaign = \"*\""
+        )?;
+    }
     let destination = FlightFixture::new()?;
     let (compiled, _scenario) = compile_guest_choice_campaign(&source)?;
     let packaged = QemuLaunchArtifactIdentity::authenticate(
@@ -63,6 +73,16 @@ fn public_active_pause_restart_and_executable_transfer_rejects_incompatible_prov
         &fast_parent,
         &fast_configuration,
     )?;
+    // Complete a bounded q7 observation so the selected `[fast, q7]`
+    // configuration enters the campaign graph and can be exact-pinned against
+    // the promoted `advanced` checkpoint of the paused `terminal` attempt.
+    let q7_seed = submit_choice(&source, &retry, "u64:7", "boundary:selected-fast-q7", 0x80)?;
+    let q7_seed_request = accepted_branch_request(&q7_seed)?;
+    let q7_seed_attempt =
+        wait_for_new_completed_attempt(&source, &mut service, &known_attempts, &q7_seed_request)?;
+    known_attempts.insert(q7_seed_attempt);
+    let q7_seed_explanation = wait_for_attempt_observation(&source, q7_seed_attempt)?;
+    let pinned_configuration = json_string(&q7_seed_explanation["observation"], "child")?;
     let terminal = submit_choice(&source, &retry, "u64:7", "terminal", 0x82)?;
     let terminal_request = accepted_branch_request(&terminal)?;
     let active =
@@ -94,7 +114,7 @@ fn public_active_pause_restart_and_executable_transfer_rejects_incompatible_prov
         connected_campaign(&source).args([
             "pin",
             CAMPAIGN,
-            &fast_configuration,
+            &pinned_configuration,
             "--expected",
             &json_string(&before_pin, "snapshot")?,
             "--command",
@@ -111,7 +131,7 @@ fn public_active_pause_restart_and_executable_transfer_rejects_incompatible_prov
     assert_no_nested_qemu_processes("source-before-transfer")?;
     require_empty_guest_choice_run_root("source-before-transfer")?;
 
-    let configuration = ConfigurationId::parse(&fast_configuration)?;
+    let configuration = ConfigurationId::parse(&pinned_configuration)?;
     let source_pin = selected_pin_checkpoint(&source, configuration)?;
     let (preflight, transfer) =
         transfer_executable_archive(&source, &destination, &archive_snapshot)?;
@@ -214,7 +234,7 @@ fn public_active_pause_restart_and_executable_transfer_rejects_incompatible_prov
     Ok(())
 }
 
-pub(super) fn assert_no_nested_qemu_processes(stage: &str) -> Result<(), Box<dyn Error>> {
+pub(in super::super) fn assert_no_nested_qemu_processes(stage: &str) -> Result<(), Box<dyn Error>> {
     let mut observed = Vec::new();
     let exited = wait_for_process_observation(Instant::now() + Duration::from_secs(5), || {
         observed.clear();

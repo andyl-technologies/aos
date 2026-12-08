@@ -195,10 +195,10 @@ pub(super) fn enforce_evidence_bytes(
     Ok(())
 }
 
-pub(super) fn measure_canonical_bytes(
+pub(super) fn encode_canonical_bytes(
     value: &CrucibleMeasurementReplayEvidence,
     maximum_bytes: usize,
-) -> Result<usize, CrucibleMeasurementError> {
+) -> Result<Vec<u8>, CrucibleMeasurementError> {
     if value.entries.len() > MAX_MEASUREMENT_EVENT_ENTRIES {
         return Err(
             crucible_engine::model::MeasurementEvaluationError::LimitExceeded {
@@ -217,36 +217,36 @@ pub(super) fn measure_canonical_bytes(
     }
 
     let maximum = maximum_bytes.min(MAX_CRUCIBLE_MEASUREMENT_REPLAY_EVIDENCE_BYTES);
-    let mut counter = BoundedSizeCounter::new(maximum);
-    let result = ciborium::ser::into_writer(&EvidenceWireRef::from(value), &mut counter);
-    if let Some(actual) = counter.exceeded_at {
+    let mut writer = BoundedVecWriter::new(maximum);
+    let result = ciborium::ser::into_writer(&EvidenceWireRef::from(value), &mut writer);
+    if let Some(actual) = writer.exceeded_at {
         return Err(CrucibleMeasurementError::EvidenceTooLarge { actual, maximum });
     }
     result.map_err(|error| CrucibleMeasurementError::EvidenceEncoding {
         reason: error.to_string(),
     })?;
-    Ok(counter.length)
+    Ok(writer.bytes)
 }
 
-struct BoundedSizeCounter {
-    length: usize,
+struct BoundedVecWriter {
+    bytes: Vec<u8>,
     maximum: usize,
     exceeded_at: Option<usize>,
 }
 
-impl BoundedSizeCounter {
+impl BoundedVecWriter {
     const fn new(maximum: usize) -> Self {
         Self {
-            length: 0,
+            bytes: Vec::new(),
             maximum,
             exceeded_at: None,
         }
     }
 }
 
-impl Write for BoundedSizeCounter {
+impl Write for BoundedVecWriter {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        let attempted = self.length.saturating_add(bytes.len());
+        let attempted = self.bytes.len().saturating_add(bytes.len());
         if attempted > self.maximum {
             self.exceeded_at = Some(attempted);
             return Err(io::Error::new(
@@ -254,7 +254,7 @@ impl Write for BoundedSizeCounter {
                 "measurement replay evidence exceeds its active byte limit",
             ));
         }
-        self.length = attempted;
+        self.bytes.extend_from_slice(bytes);
         Ok(bytes.len())
     }
 

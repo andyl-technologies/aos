@@ -74,7 +74,7 @@ use crate::{
 
 const PREPARED_RESULT_MAGIC_V7: &[u8] = b"crucible.executor.prepared-semantic-attempt-result.v7\0";
 pub(super) const MAX_PREPARED_RESULT_RECORDS: usize = 200_000;
-const MAX_RECORD_BYTES: usize = 64 * 1024 * 1024;
+const MAX_RECORD_BYTES: usize = 512 * 1024 * 1024;
 const MAX_REPLAY_VALIDATION_REFERENCES: usize = 4 * 1024 * 1024;
 
 /// Maximum encoded bytes retained by one prepared semantic result journal.

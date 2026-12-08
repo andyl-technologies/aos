@@ -374,14 +374,34 @@ impl SingleScheduler {
             ) {
                 return Ok(None);
             }
+            let current_time = self.node_current_time(node).ok();
+            let rendezvous_cap = self.shared_rendezvous_cap().ok().flatten();
+            let topology_cap = self.pending_topology_activation_cap().ok().flatten();
+            let exact_local = self.effective_exact_local_event(node).ok();
             return Err(SchedulerError::BoundaryViolation {
                 message: format!(
-                    "runnable producer `{}` cannot reach causal watermark {}",
-                    node.id.node.name, catchup_at.ticks
+                    "runnable producer `{}` cannot reach causal watermark {} (current={:?}, rendezvous_cap={:?}, topology_cap={:?}, signal_wakeup={:?}, trigger_wakeup={:?}, exact_local={:?}, time_limit={:?}, lookahead={:?})",
+                    node.id.node.name,
+                    catchup_at.ticks,
+                    current_time,
+                    rendezvous_cap,
+                    topology_cap,
+                    self.signal_fault_wakeup,
+                    self.trigger_wakeup,
+                    exact_local,
+                    self.time_limit,
+                    node.network_lookahead,
                 ),
             });
         };
-        let candidate = self.prepare_host_candidate_for_contract(candidate, dispatch_contract)?;
+        let candidate = self
+            .prepare_host_candidate_for_contract(candidate, dispatch_contract)?
+            .ok_or_else(|| SchedulerError::BoundaryViolation {
+                message: format!(
+                    "control 3 has no strictly safe representable RUN for `{}`",
+                    node.id.node.name,
+                ),
+            })?;
         let draft = self.advance_plan_draft(&candidate)?;
         if let Some(previous) = previous
             && (previous.plan.node != draft.node
@@ -483,8 +503,14 @@ impl SingleScheduler {
             .ok_or_else(|| SchedulerError::BoundaryViolation {
                 message: String::from("residual host RUN has no fresh horizon authorization"),
             })?;
-        let candidate =
-            self.prepare_host_candidate_for_contract(candidate, original.dispatch_contract)?;
+        let candidate = self
+            .prepare_host_candidate_for_contract(candidate, original.dispatch_contract)?
+            .ok_or_else(|| SchedulerError::BoundaryViolation {
+                message: format!(
+                    "control 3 has no strictly safe representable RUN for `{}`",
+                    node.id.node.name,
+                ),
+            })?;
         let fresh = self.advance_plan_draft(&candidate)?;
         let target_counter = plan.target_counter.min(fresh.target_counter);
         if target_counter <= before.ticks {
@@ -589,11 +615,30 @@ impl SingleScheduler {
         let topology_recomputed = next.apply_topology_changes_at_boundary()?;
         next.last_topology_recompute = topology_recomputed;
 
-        let mut candidates = next
-            .advance_candidates()?
-            .into_iter()
-            .map(|candidate| next.prepare_host_candidate_for_contract(candidate, dispatch_contract))
-            .collect::<Result<Vec<_>, _>>()?;
+        let raw_candidates = next.advance_candidates()?;
+        let mut candidates = Vec::with_capacity(raw_candidates.len());
+        let mut first_unadvanceable_node = None;
+        for candidate in raw_candidates {
+            let candidate_index = candidate.index;
+            match next.prepare_host_candidate_for_contract(candidate, dispatch_contract)? {
+                Some(prepared) => candidates.push(prepared),
+                None => {
+                    if first_unadvanceable_node.is_none() {
+                        first_unadvanceable_node =
+                            Some(next.nodes[candidate_index].id.node.name.clone());
+                    }
+                }
+            }
+        }
+        if candidates.is_empty()
+            && let Some(node_name) = first_unadvanceable_node
+        {
+            return Err(SchedulerError::BoundaryViolation {
+                message: format!(
+                    "control 3 has no strictly safe representable RUN for `{node_name}`",
+                ),
+            });
+        }
         candidates.sort_by(|left, right| {
             left.target_time
                 .cmp(&right.target_time)
@@ -664,9 +709,9 @@ impl SingleScheduler {
         &self,
         mut candidate: AdvanceCandidate,
         dispatch_contract: crate::BackendDispatchContract,
-    ) -> Result<AdvanceCandidate, SchedulerError> {
+    ) -> Result<Option<AdvanceCandidate>, SchedulerError> {
         if dispatch_contract != crate::BackendDispatchContract::ControlV3 {
-            return Ok(candidate);
+            return Ok(Some(candidate));
         }
         let consumer = &self.nodes[candidate.index];
         for edge in self.effective_topology.edges() {
@@ -680,8 +725,18 @@ impl SingleScheduler {
                 .ok_or_else(|| SchedulerError::BoundaryViolation {
                     message: String::from("control 3 incoming edge lost its actual producer"),
                 })?;
+            // A halted or permanently done producer cannot execute a RUN or
+            // emit future network outputs while inactive; any scheduled
+            // reactivation is already bounded globally by trigger/signal caps.
+            if matches!(
+                self.effective_node_activity(producer),
+                SchedulerNodeActivity::Halted | SchedulerNodeActivity::Done
+            ) {
+                continue;
+            }
             let earliest_delivery = self
-                .node_current_time(producer)?
+                .effective_clock_for_node(producer)?
+                .effective_time
                 .ticks
                 .checked_add(edge.minimum_latency.ticks)
                 .ok_or_else(|| SchedulerError::BoundaryViolation {
@@ -700,14 +755,9 @@ impl SingleScheduler {
             }
         }
         if !self.candidate_has_representable_advance(&candidate)? {
-            return Err(SchedulerError::BoundaryViolation {
-                message: format!(
-                    "control 3 has no strictly safe representable RUN for `{}`",
-                    consumer.id.node.name,
-                ),
-            });
+            return Ok(None);
         }
-        Ok(candidate)
+        Ok(Some(candidate))
     }
 
     pub(super) fn concurrent_run_set_from_candidates(

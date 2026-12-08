@@ -219,7 +219,7 @@ fn facts_through_point_preserves_resumed_event_log_base_sequence() {
         .expect("resumed prefix through first entry should be retained");
 
     assert_eq!(through_first.scheduler_entries.len(), 1);
-    assert_eq!(through_first.scheduler_entries[0].sequence(), 5);
+    assert_eq!(through_first.scheduler_entries()[0].sequence(), 5);
     assert_eq!(through_first.base_sequence, 5);
     assert_eq!(through_first.event_log_offset().events, 6);
 }

@@ -165,3 +165,78 @@ fn replay_plan_preserves_input_decision_input_order_and_rejects_wrong_generation
     );
     Ok(())
 }
+
+#[test]
+fn replay_plan_uses_physical_delivery_icount_when_node_counter_is_primed()
+-> Result<(), Box<dyn std::error::Error>> {
+    const PRIME_OFFSET: u64 = 1_000_000;
+    let sender = NodeId {
+        name: String::from("sender"),
+    };
+    let receiver = NodeId {
+        name: String::from("receiver"),
+    };
+    let world = World::from_nodes_and_links(
+        vec![world_node("sender"), world_node("receiver")],
+        vec![LinkDef::new(sender.clone(), receiver.clone())?],
+    )?;
+    let link = world.links()[0].scheduler_node_id();
+    let scenario = SchedulerLivenessScenario::from_canonical_material(
+        "replay-input-primed-physical-offset",
+        16,
+        SimInstant { ticks: 16 },
+        vec![
+            scheduler_node(&receiver, SchedulerNodeActivity::Runnable),
+            scheduler_node(&sender, SchedulerNodeActivity::Done),
+        ],
+        vec![
+            input_event(&receiver, &link, 1, 0),
+            input_event(&receiver, &link, 2, 1),
+        ],
+    )
+    .with_world(&world);
+    let mut scheduler = SingleScheduler::new(scenario)?;
+    scheduler.rebase_restarted_backend_counter(
+        &receiver,
+        NodeCounter {
+            ticks: PRIME_OFFSET,
+        },
+    )?;
+
+    for _ in 0..16 {
+        scheduler.drive_quantum(QuantumRequest {
+            configuration: scheduler.configuration().clone(),
+            control: Vec::new(),
+        })?;
+        let input_count = scheduler
+            .checkpoint()?
+            .retained_event_log_entries()
+            .iter()
+            .filter(|entry| {
+                matches!(
+                    entry.payload(),
+                    SchedulerEventLogPayload::ResolvedHappening(ScheduledEvent {
+                        payload: ScheduledEventPayload::BackendInput(_),
+                        ..
+                    })
+                )
+            })
+            .count();
+        if input_count == 2 {
+            break;
+        }
+    }
+    let checkpoint = scheduler.checkpoint()?;
+    let configuration = scheduler.configuration();
+    let steps = authenticated_replay_steps(&world, configuration, &checkpoint, 1, &receiver, 2)?;
+
+    let deliveries: Vec<u64> = steps
+        .iter()
+        .filter_map(|step| match step {
+            ReplayStep::Input { delivery, .. } => Some(delivery.ticks),
+            ReplayStep::Decision { .. } => None,
+        })
+        .collect();
+    assert_eq!(deliveries, vec![PRIME_OFFSET + 1, PRIME_OFFSET + 2]);
+    Ok(())
+}

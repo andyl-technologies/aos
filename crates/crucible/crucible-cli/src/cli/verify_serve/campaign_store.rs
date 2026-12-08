@@ -321,6 +321,26 @@ impl LoadedCampaignRepositoryStore {
     }
 }
 
+pub(super) fn directory_campaign_repository_store(
+    objects: PathBuf,
+    refs: PathBuf,
+) -> Result<crucible_daemon::CampaignLocalRepositoryStore, CliError> {
+    let root = StoreNodeId::new("campaign-primary")
+        .map_err(|error| campaign_store_error(format!("invalid root node ID: {error}")))?;
+    let (graph, maintenance) = StoreGraph::build_with_admin(StoreGraphConfig {
+        root: root.clone(),
+        admitted_kinds: BTreeSet::from(CAMPAIGN_STORE_OBJECT_KINDS),
+        nodes: BTreeMap::from([(root, StoreNodeSpec::Directory { root: objects })]),
+    })
+    .map_err(|error| campaign_store_error(format!("graph admission failed: {error}")))?;
+    crucible_daemon::CampaignLocalRepositoryStore::new_with_maintenance(
+        Arc::new(graph),
+        Arc::new(DirectoryRefBackend::new(refs)),
+        maintenance,
+    )
+    .map_err(|error| campaign_store_error(format!("repository-store admission failed: {error}")))
+}
+
 pub(super) fn load_campaign_repository_store(
     deployment_path: &Path,
 ) -> Result<crucible_daemon::CampaignLocalRepositoryStore, CliError> {

@@ -13,7 +13,9 @@ use super::packaged_executor::{
 };
 use super::*;
 use crate::cli_campaign_import::apply_campaign_import_manifests;
-use crate::cli_campaign_store::load_campaign_repository_store;
+use crate::cli_campaign_store::{
+    directory_campaign_repository_store, load_campaign_repository_store,
+};
 use daemon_sessions::{build_daemon_production_qemu_session, resolve_serve_production_qemu};
 
 const DEFAULT_CAMPAIGN_MAINTENANCE_WRITE_BACK_TRANSFERS: u32 = 64;
@@ -40,6 +42,7 @@ pub(crate) fn run_serve_invocation(cli: &Cli, args: &ServeArgs) -> Result<(), Cl
     }
     validate_serve_invocation_for_backend(cli.backend, args)?;
     let runtime = tokio::runtime::Builder::new_multi_thread()
+        .thread_stack_size(16 * 1024 * 1024)
         .enable_all()
         .build()
         .map_err(|error| serve_error(format!("serve runtime error: {error}")))?;
@@ -171,12 +174,18 @@ where
                 lifecycle,
                 runtime: tokio::runtime::Handle::current(),
             });
-        let campaign_service = open_local_campaign_service(
+        let campaign_service = match open_local_campaign_service(
             args,
             packaged_campaign_config.as_ref(),
             Some(campaign_debug_lifecycle),
             None,
-        )?;
+        ) {
+            Ok(service) => service,
+            Err(error) => {
+                shutdown_lifecycle_sessions(&control_plane).await;
+                return Err(error);
+            }
+        };
         announce_campaign_service(cli, campaign_service.as_ref());
         return run_bound_daemon_services(
             listener,
@@ -291,6 +300,22 @@ pub(crate) fn open_local_campaign_service(
     campaign_debug_lifecycle: Option<Arc<dyn crucible_daemon::CampaignDebugLifecycleAdmission>>,
     private_target_attempt: Option<crucible_campaign::AttemptId>,
 ) -> Result<Option<PreparedLocalCampaignService>, CliError> {
+    open_local_campaign_service_with_store(
+        args,
+        production_qemu,
+        campaign_debug_lifecycle,
+        private_target_attempt,
+        None,
+    )
+}
+
+fn open_local_campaign_service_with_store(
+    args: &ServeArgs,
+    production_qemu: Option<&crucible_daemon::ProductionVmLifecycleConfig>,
+    campaign_debug_lifecycle: Option<Arc<dyn crucible_daemon::CampaignDebugLifecycleAdmission>>,
+    private_target_attempt: Option<crucible_campaign::AttemptId>,
+    store_override: Option<crucible_daemon::CampaignLocalRepositoryStore>,
+) -> Result<Option<PreparedLocalCampaignService>, CliError> {
     validate_campaign_runtime_attachments(args)?;
     let (Some(socket), Some(state), Some(policy)) = (
         args.campaign_socket.as_ref(),
@@ -325,9 +350,10 @@ pub(crate) fn open_local_campaign_service(
                 serve_error(format!("campaign service configuration error: {error}"))
             })?;
     }
-    let mut prepared = match args.campaign_store.as_deref() {
-        Some(path) => config.prepare_with_store(load_campaign_repository_store(path)?),
-        None => config.prepare(),
+    let mut prepared = match (store_override, args.campaign_store.as_deref()) {
+        (Some(store), _) => config.prepare_with_store(store),
+        (None, Some(path)) => config.prepare_with_store(load_campaign_repository_store(path)?),
+        (None, None) => config.prepare(),
     }
     .map_err(|error| serve_error(format!("campaign service bootstrap error: {error}")))?;
     if let Some(maintenance) = campaign_store_maintenance_config(args)? {
@@ -512,9 +538,16 @@ where
         campaign_packaged_executor: Some(run.deployment.to_path_buf()),
         campaign_socket_mode: 0o600,
     };
-    let prepared =
-        open_local_campaign_service(&args, Some(run.lifecycle), None, Some(run.target_attempt))?
-            .ok_or_else(|| serve_error("private packaged campaign service was not prepared"))?;
+    let directory_store =
+        directory_campaign_repository_store(run.state.join("objects"), run.state.join("refs"))?;
+    let prepared = open_local_campaign_service_with_store(
+        &args,
+        Some(run.lifecycle),
+        None,
+        Some(run.target_attempt),
+        Some(directory_store),
+    )?
+    .ok_or_else(|| serve_error("private packaged campaign service was not prepared"))?;
     let shutdown = prepared.service.shutdown_handle();
     let thread = std::thread::Builder::new()
         .name(String::from("crucible-private-campaign"))
@@ -647,6 +680,7 @@ where
             }
         }
     };
+    let post_campaign_control_plane = Arc::clone(&control_plane);
     let lifecycle_result = run_bound_lifecycle_server(
         listener,
         control_plane,
@@ -666,6 +700,7 @@ where
             Ok(())
         }
     };
+    shutdown_lifecycle_sessions(&post_campaign_control_plane).await;
     combine_lifecycle_and_campaign_results(lifecycle_result, campaign_result)
 }
 
@@ -809,6 +844,7 @@ where
         + 'static,
     S: Future<Output = Result<(), CliError>> + Send + 'static,
 {
+    let shutdown_control_plane = Arc::clone(&control_plane);
     let (shutdown_sender, shutdown_receiver) = tokio::sync::oneshot::channel();
     let server: Pin<Box<dyn Future<Output = Result<(), std::io::Error>> + Send>> =
         if let Some(tls_acceptor) = tls_acceptor {
@@ -835,20 +871,53 @@ where
                 ),
             )
         };
-    tokio::pin!(server);
-    tokio::pin!(shutdown);
-    match crate::host_boundary::first_completed(server.as_mut(), shutdown.as_mut()).await {
-        crate::host_boundary::HostRaceOutcome::First(result) => {
-            result.map_err(|error| serve_error(format!("serve backend error: {error}")))?;
-            Ok(())
-        }
-        crate::host_boundary::HostRaceOutcome::Second(signal) => {
-            signal?;
-            let _ = shutdown_sender.send(());
-            if let Ok(result) = tokio::time::timeout(SERVE_SHUTDOWN_DRAIN_TIMEOUT, server).await {
-                result.map_err(|error| serve_error(format!("serve backend error: {error}")))?;
+    let outcome = {
+        tokio::pin!(server);
+        tokio::pin!(shutdown);
+        match crate::host_boundary::first_completed(server.as_mut(), shutdown.as_mut()).await {
+            crate::host_boundary::HostRaceOutcome::First(result) => {
+                result.map_err(|error| serve_error(format!("serve backend error: {error}")))
             }
-            Ok(())
+            crate::host_boundary::HostRaceOutcome::Second(signal) => {
+                signal?;
+                let _ = shutdown_sender.send(());
+                if let Ok(result) = tokio::time::timeout(SERVE_SHUTDOWN_DRAIN_TIMEOUT, server).await
+                {
+                    result.map_err(|error| serve_error(format!("serve backend error: {error}")))?;
+                }
+                Ok(())
+            }
+        }
+    };
+    shutdown_lifecycle_sessions(&shutdown_control_plane).await;
+    outcome
+}
+
+async fn shutdown_lifecycle_sessions<L, F>(
+    control_plane: &Arc<tokio::sync::Mutex<LifecycleControlPlane<L, F>>>,
+) where
+    L: crucible_engine::QuantumLoop + Send + 'static,
+    F: Fn(
+            &crucible_engine::ScenarioDef,
+            Option<&crucible_engine::ScenarioDefForm>,
+            crucible_engine::Seed,
+        ) -> Result<L, crucible_control_api::LifecycleApiError>
+        + Send
+        + Sync
+        + 'static,
+{
+    match tokio::time::timeout(Duration::from_secs(30), async {
+        control_plane.lock().await.shutdown_all_sessions().await
+    })
+    .await
+    {
+        Ok(errors) => {
+            for error in errors {
+                eprintln!("crucible: warning: lifecycle session shutdown error: {error}");
+            }
+        }
+        Err(_) => {
+            eprintln!("crucible: warning: timed out waiting for lifecycle session shutdown");
         }
     }
 }

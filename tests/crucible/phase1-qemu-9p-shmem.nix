@@ -105,8 +105,22 @@ in
           grep -q 'qemu_system_shutdown_request(SHUTDOWN_CAUSE_HOST_ERROR)' hw/9pfs/virtio-9p-device.c
           ! grep -Eq 'main_loop_wait|aio_poll|aio_bh_poll' hw/9pfs/virtio-9p-device.c
 
-          mkdir -p fixture-src/hw/9pfs fixture/include/fsdev fixture/include/hw/core fixture/include/hw/virtio fixture/include/hw fixture/include/migration fixture/include/qapi fixture/include/qemu fixture/include/system
+          mkdir -p fixture-src/hw/9pfs fixture/include/exec fixture/include/fsdev fixture/include/hw/core fixture/include/hw/virtio fixture/include/hw fixture/include/migration fixture/include/qapi fixture/include/qemu fixture/include/system
           cp hw/9pfs/virtio-9p-device.c fixture-src/hw/9pfs/virtio-9p-device.c
+
+          cat > fixture/include/exec/icount.h <<'ICOUNT_FIXTURE'
+          #ifndef EXEC_ICOUNT_H
+          #define EXEC_ICOUNT_H
+
+          #include <stdbool.h>
+
+          static inline bool icount_crucible_sim_mode(void)
+          {
+              return false;
+          }
+
+          #endif
+          ICOUNT_FIXTURE
 
           cat > fixture/include/qemu/osdep.h <<'OSDEP_FIXTURE'
           #ifndef QEMU_OSDEP_H
@@ -440,13 +454,19 @@ in
               bool (*save)(QEMUFile *file, const void *opaque, Error **errp);
           } CrucibleFingerprintProjection;
 
-          typedef struct VMStateDescription {
+          typedef struct VMStateDescription VMStateDescription;
+          struct VMStateDescription {
               const char *name;
               int minimum_version_id;
               int version_id;
+              bool (*needed)(void *opaque);
+              int (*pre_load)(void *opaque);
+              int (*post_load)(void *opaque, int version_id);
+              int (*pre_save)(void *opaque);
               const CrucibleFingerprintProjection *crucible_fingerprint_projection;
               const VMStateField *fields;
-          } VMStateDescription;
+              const VMStateDescription * const *subsections;
+          };
 
           typedef struct DeviceClass {
               const VMStateDescription *vmsd;
@@ -481,6 +501,7 @@ in
           #define VIRTIO_DEVICE_CLASS(klass) ((VirtioDeviceClass *)(klass))
           #define DEVICE_CLASS(klass) ((DeviceClass *)(klass))
           #define VMSTATE_VIRTIO_DEVICE { .name = "virtio-device" }
+          #define VMSTATE_UINT32(field, state) { .name = #field }
           #define VMSTATE_END_OF_LIST() { .name = NULL }
 
           VirtQueueElement *virtqueue_pop(VirtQueue *vq, size_t sz);
@@ -630,6 +651,7 @@ in
               uint32_t next_crucible_9p_request_id;
               bool crucible_9p_burst_active;
               bool crucible_9p_wake_registered;
+              bool crucible_9p_vmstate_loaded;
               V9fsPDU *crucible_9p_pending_pdu;
               uint32_t crucible_9p_pending_request_id;
               size_t crucible_9p_pending_response_capacity;

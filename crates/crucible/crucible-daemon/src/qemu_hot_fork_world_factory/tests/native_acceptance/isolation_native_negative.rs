@@ -160,7 +160,11 @@ fn production_factory_rejects_aliased_child_files_with_live_qemu_source() {
 fn reject_invalid_child_file_with_live_qemu_source(fault: ChildFileFault) {
     let paths = NativeGatePaths::from_environment();
     let lane = format!("isolation-{}", fault.label());
-    let prepared = prepare_native_source(&paths, &lane, 0xb1, 12_000);
+    let (source_project_start, target_project_start) = match fault {
+        ChildFileFault::Missing => (12_000, 12_100),
+        ChildFileFault::Aliased => (12_200, 12_300),
+    };
+    let prepared = prepare_native_source(&paths, &lane, 0xb1, source_project_start);
     let source_processes = prepared
         .world
         .continuation()
@@ -184,7 +188,7 @@ fn reject_invalid_child_file_with_live_qemu_source(fault: ChildFileFault) {
             .expect("derive exact source key");
     let provider = QemuSingleHotForkSourceWorldProvider::new(key, prepared.world);
     let target_lane = format!("{lane}-target");
-    let target = open_host(&paths, &target_lane, 12_100);
+    let target = open_host(&paths, &target_lane, target_project_start);
     let injected_files = Arc::new(AtomicUsize::new(0));
     let mut factory = QemuProductionHotForkWorldLifecycleFactory::new(
         provider,
@@ -194,8 +198,8 @@ fn reject_invalid_child_file_with_live_qemu_source(fault: ChildFileFault) {
             injected_files: Arc::clone(&injected_files),
         },
         paths.run_state_root.join(&lane).join("target"),
-        crucible_qemu_host::QemuShutdownPolicy::fast_test(),
-        crucible_qemu_host::QemuAsyncDriverPolicy::fast_test(),
+        native_shutdown_policy(),
+        native_async_driver_policy(),
     );
 
     reset_hot_fork_adoption_count_for_test();
@@ -220,7 +224,16 @@ fn reject_invalid_child_file_with_live_qemu_source(fault: ChildFileFault) {
         message.contains(expected_rejection),
         "wrong rejection: {message}"
     );
-    assert_eq!(injected_files.load(Ordering::SeqCst), 2);
+    // Missing child VMState fails fast during the first node's preflight
+    // provisioning; aliasing only triggers once both node directories exist.
+    let expected_injected_files = match fault {
+        ChildFileFault::Missing => 1,
+        ChildFileFault::Aliased => 2,
+    };
+    assert_eq!(
+        injected_files.load(Ordering::SeqCst),
+        expected_injected_files
+    );
     assert_eq!(hot_fork_adoption_count_for_test(), 0);
     // The provider only restores a rejected source after exact reauthentication.
     assert!(factory.sources.available());

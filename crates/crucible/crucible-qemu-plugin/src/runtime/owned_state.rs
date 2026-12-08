@@ -1,5 +1,8 @@
 //! Pinned plugin callback runtime state, registration masks, and hot-fork barrier handling.
 
+use std::os::fd::AsRawFd;
+use std::sync::atomic::AtomicI32;
+
 use super::*;
 
 /// Bit mask describing callback families owned by the installed plugin.
@@ -83,6 +86,10 @@ pub(crate) struct OwnedCallbackRuntimeState {
     pub(super) process_generation: u64,
     pub(super) slot_index: u32,
     pub(super) control_fd: std::os::fd::RawFd,
+    pub(super) control_reader_fd: AtomicI32,
+    pub(super) control_interrupt_fd: AtomicI32,
+    pub(super) control_fds_owner_pid: AtomicI32,
+    pub(super) inherited_fds: Option<crate::PluginInheritedFds>,
     pub(super) request_shutdown: QemuRequestShutdownFn,
     #[cfg(test)]
     pub(super) allow_missing_fault_command_state: bool,
@@ -97,8 +104,13 @@ impl OwnedCallbackRuntimeState {
         process_generation: u64,
         slot_index: u32,
         control_fd: std::os::fd::RawFd,
+        control_reader_fd: std::os::fd::RawFd,
+        control_interrupt_fd: std::os::fd::RawFd,
+        inherited_fds: Option<crate::PluginInheritedFds>,
         request_shutdown: QemuRequestShutdownFn,
     ) -> Pin<Box<Self>> {
+        // SAFETY: `getpid` is always safe and returns the current process id.
+        let owner_pid = unsafe { libc::getpid() };
         Box::pin(Self {
             quiescence: Arc::new(LiveCallbackQuiescence::new()),
             workers: LiveWorkerQuiescence::new(worker_mask),
@@ -115,6 +127,10 @@ impl OwnedCallbackRuntimeState {
             process_generation,
             slot_index,
             control_fd,
+            control_reader_fd: AtomicI32::new(control_reader_fd),
+            control_interrupt_fd: AtomicI32::new(control_interrupt_fd),
+            control_fds_owner_pid: AtomicI32::new(owner_pid),
+            inherited_fds,
             request_shutdown,
             #[cfg(test)]
             allow_missing_fault_command_state: false,
@@ -156,12 +172,20 @@ impl OwnedCallbackRuntimeState {
         binding: HotForkChildResourceBinding,
     ) -> Result<HotForkChildRuntimeSnapshot, HotForkChildRuntimeError> {
         let state = self.as_ref().get_ref();
-        if let Err(phase) = state.child_runtime_state.compare_exchange(
-            CHILD_RUNTIME_TEMPLATE,
-            CHILD_RUNTIME_INITIALIZING,
-            Ordering::AcqRel,
-            Ordering::Acquire,
-        ) {
+        if let Err(phase) =
+            state
+                .child_runtime_state
+                .fetch_update(
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                    |current| match current {
+                        CHILD_RUNTIME_TEMPLATE | CHILD_RUNTIME_ACTIVE => {
+                            Some(CHILD_RUNTIME_INITIALIZING)
+                        }
+                        _ => None,
+                    },
+                )
+        {
             return Err(HotForkChildRuntimeError::WrongPhase { phase });
         }
 
@@ -209,14 +233,19 @@ impl OwnedCallbackRuntimeState {
             return Err(HotForkChildRuntimeError::ProcessGeneration);
         }
 
+        self.close_parent_control_duplicates_after_fork(private_ring_fd);
         let control = crate::abi::duplicate_control_stream(self.control_fd)
             .map_err(|source| HotForkChildRuntimeError::DuplicateControl { source })?;
+        let child_reader_fd = control.as_raw_fd();
         let control = ControlLifecycleStream::restored_run_via_shared_memory(control);
         let (teardown_sender, teardown_receiver) = mpsc::channel();
 
+        self.child_mapping_installed.store(false, Ordering::Release);
         self.setup
             .install_hot_fork_child_mapping(private_ring_fd, expected_identity)
             .map_err(|source| HotForkChildRuntimeError::Mapping { source })?;
+        self.rebind_inherited_hot_fork_descriptors(private_ring_fd);
+        self.record_child_control_reader_fd(child_reader_fd);
         self.child_mapping_installed.store(true, Ordering::Release);
         self.mapping_excluded_from_child
             .store(false, Ordering::Release);
@@ -310,28 +339,97 @@ impl OwnedCallbackRuntimeState {
                 .child_workers
                 .lock()
                 .map_err(|_poisoned| HotForkChildRuntimeError::WorkerOwner)?;
-            if owner.is_some() {
-                return Err(HotForkChildRuntimeError::WorkerOwner);
-            }
-            *owner = Some(HotForkChildWorkerOwner {
+            if let Some(inherited) = owner.replace(HotForkChildWorkerOwner {
                 _control_reader: control_reader,
                 _teardown_worker: teardown_worker,
-            });
+            }) {
+                // Inherited JoinHandles belong to parent pthreads that do not
+                // exist after fork(); avoid detaching stale pthread_t values.
+                std::mem::forget(inherited);
+            }
         }
         {
             let mut installed_binding = self
                 .child_binding
                 .lock()
                 .map_err(|_poisoned| HotForkChildRuntimeError::WorkerOwner)?;
-            if installed_binding.is_some() {
-                return Err(HotForkChildRuntimeError::WorkerOwner);
-            }
             *installed_binding = Some(binding);
         }
         self.process_generation = binding.child_process_generation;
         self.child_runtime_state
             .store(CHILD_RUNTIME_WORKERS_HELD, Ordering::Release);
         Ok(self.hot_fork_child_snapshot())
+    }
+
+    /// Closes parent-process duplicate control-socket descriptors that survived
+    /// `fork()` because the parent's `crucible-run-control` thread and forgotten
+    /// `PluginRuntimeOwner` no longer run destructors in the child.
+    fn close_parent_control_duplicates_after_fork(
+        &self,
+        private_ring_fd: std::os::fd::BorrowedFd<'_>,
+    ) {
+        // SAFETY: `getpid` is always safe and returns the current process id.
+        let current_pid = unsafe { libc::getpid() };
+        if current_pid == self.control_fds_owner_pid.load(Ordering::Acquire) {
+            return;
+        }
+        let reader_fd = self.control_reader_fd.swap(-1, Ordering::AcqRel);
+        let interrupt_fd = self.control_interrupt_fd.swap(-1, Ordering::AcqRel);
+        let active_wake_fd = self.setup.wake_fd().as_raw_fd();
+        let ring_fd = private_ring_fd.as_raw_fd();
+
+        for (index, fd) in [reader_fd, interrupt_fd].into_iter().enumerate() {
+            if index == 1 && fd == reader_fd {
+                continue;
+            }
+            if fd >= 0 && fd != self.control_fd && fd != active_wake_fd && fd != ring_fd {
+                // SAFETY: `fd` belonged exclusively to the parent's dead reader thread
+                // or forgotten `PluginRuntimeOwner` and is distinct from every active
+                // child descriptor.
+                let _ = unsafe { libc::close(fd) };
+            }
+        }
+    }
+
+    fn record_child_control_reader_fd(&self, reader_fd: std::os::fd::RawFd) {
+        // SAFETY: `getpid` is always safe and returns the current process id.
+        let current_pid = unsafe { libc::getpid() };
+        self.control_reader_fd.store(reader_fd, Ordering::Release);
+        self.control_interrupt_fd.store(-1, Ordering::Release);
+        self.control_fds_owner_pid
+            .store(current_pid, Ordering::Release);
+    }
+
+    /// Rebinds any inherited launch-time shmem/wake descriptors onto the child's
+    /// private objects so no forked sibling retains an open handle to the
+    /// template source's writable memfd or wake eventfd.
+    #[cfg(target_os = "linux")]
+    fn rebind_inherited_hot_fork_descriptors(&self, private_ring_fd: std::os::fd::BorrowedFd<'_>) {
+        let Some(inherited) = self.inherited_fds else {
+            return;
+        };
+        let active_wake_fd = self.setup.wake_fd().as_raw_fd();
+        let ring_fd = private_ring_fd.as_raw_fd();
+
+        if inherited.shmem_fd >= 0
+            && inherited.shmem_fd != ring_fd
+            && inherited.shmem_fd != self.control_fd
+            && inherited.shmem_fd != active_wake_fd
+        {
+            dup3_cloexec_retrying_eintr(ring_fd, inherited.shmem_fd);
+        }
+        if inherited.wake_fd >= 0
+            && inherited.wake_fd != active_wake_fd
+            && inherited.wake_fd != self.control_fd
+            && inherited.wake_fd != ring_fd
+            && inherited.wake_fd != inherited.shmem_fd
+        {
+            dup3_cloexec_retrying_eintr(active_wake_fd, inherited.wake_fd);
+        }
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn rebind_inherited_hot_fork_descriptors(&self, _private_ring_fd: std::os::fd::BorrowedFd<'_>) {
     }
 
     /// Returns one exact snapshot of fork-child mapping and worker readiness.
@@ -431,6 +529,7 @@ impl OwnedCallbackRuntimeState {
         idle_wake_wait: crate::QemuIdleWakeWait,
         network_rx: crate::QemuCanonicalNetworkRx,
         network_tx_next_seq: u32,
+        ninep_next_request_id: u32,
         storage_history_limits: crate::PluginStorageHistoryLimits,
         process_generation: u64,
         fault_command_apis: crate::fault_command::QemuFaultCommandApis,
@@ -515,6 +614,7 @@ impl OwnedCallbackRuntimeState {
             slot_index,
             block_rings,
             ninep_rings,
+            ninep_next_request_id,
             storage_history_limits,
             process_generation,
             accelerator_rings,
@@ -832,6 +932,9 @@ impl RequiredOwnedCallbacksRegistered {
                 args.process_generation(),
                 args.slot(),
                 args.sim_fd(),
+                -1,
+                -1,
+                args.inherited_fds(),
                 test_hot_fork_child_request_shutdown,
             ),
             mask,
@@ -865,5 +968,22 @@ impl RequiredOwnedCallbacksRegistered {
     #[cfg(not(test))]
     pub(super) fn worker_quiescence(&self) -> Arc<LiveWorkerQuiescence> {
         Arc::clone(&self.state.as_ref().get_ref().workers)
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn dup3_cloexec_retrying_eintr(source_fd: std::os::fd::RawFd, target_fd: std::os::fd::RawFd) {
+    loop {
+        // SAFETY: `source_fd` is a live owned/borrowed descriptor in this child process,
+        // `target_fd` is a distinct non-negative inherited launch descriptor slot that is
+        // not owned by any active Rust `OwnedFd`, and `O_CLOEXEC` prevents child exec leaks.
+        let result = unsafe { libc::dup3(source_fd, target_fd, libc::O_CLOEXEC) };
+        if result >= 0 {
+            return;
+        }
+        let error = std::io::Error::last_os_error();
+        if error.raw_os_error() != Some(libc::EINTR) {
+            return;
+        }
     }
 }

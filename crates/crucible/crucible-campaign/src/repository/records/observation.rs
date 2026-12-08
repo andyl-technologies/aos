@@ -26,7 +26,10 @@ impl CampaignRepository {
         {
             return Err(integrity("campaign-trace-chunk-request-invalid"));
         }
-        let bytes = self.blobs.read(trace, None)?.read_all(64 * 1024 * 1024)?;
+        let bytes = self
+            .blobs
+            .read(trace, None)?
+            .read_all(crate::MAX_CAMPAIGN_TRACE_BYTES)?;
         if ContentId::for_bytes(ObjectKind::Trace, trace.schema_version(), &bytes) != trace {
             return Err(integrity("campaign-trace-content-id-mismatch"));
         }

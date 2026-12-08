@@ -29,12 +29,13 @@ pub(super) fn resolve_pending_guest_choices_at_configuration(
     discoveries: &mut RetainedChoiceDiscoveries,
     visibility_frontier: Option<VirtualTime>,
 ) -> Result<Vec<SchedulerEventLogEntry>, AttemptWorkerFailure<QemuFreshModeledDriverError>> {
+    let held_host_stop = lifecycle.has_held_host_stop();
     let pending = lifecycle
         .drain_pending_selectable_requests()
         .map_err(classify_scheduler_error)?;
     let mut continuations = Vec::with_capacity(pending.len());
     for pending in pending {
-        if let Some(frontier) = visibility_frontier {
+        if !held_host_stop && let Some(frontier) = visibility_frontier {
             let boundary = lifecycle
                 .pending_selectable_request_time(&pending)
                 .map_err(classify_scheduler_error)?;
@@ -115,7 +116,7 @@ pub(super) fn resolve_pending_guest_choices_at_configuration(
 pub(super) fn require_settled_network(
     lifecycle: &(impl QemuModeledAttemptLifecycle + ?Sized),
 ) -> Result<(), AttemptWorkerFailure<QemuFreshModeledDriverError>> {
-    let pending = lifecycle.pending_network_output_count();
+    let pending = lifecycle.unadmitted_pending_network_output_count();
     if pending == 0 {
         Ok(())
     } else {
@@ -450,9 +451,12 @@ pub(super) fn check_pending_assertions(
     if let Some(quiescence) = pending.terminal_quiescence.clone() {
         checker = checker.with_terminal_scheduler_quiescence(quiescence);
     }
-    checker
-        .check_run(pending.input.scenario().properties(), &pending.event_log)
-        .map_err(Into::into)
+    if pending.stop.is_terminal() {
+        checker.check_run(pending.input.scenario().properties(), &pending.event_log)
+    } else {
+        checker.check_prefix(pending.input.scenario().properties(), &pending.event_log)
+    }
+    .map_err(Into::into)
 }
 
 pub(super) fn retain_modeled_timeout(
@@ -654,27 +658,31 @@ pub(crate) fn build_finding_candidate_boundary_evidence(
                 && reached_decisions.starts_with(target_decisions)
                 && reached_decisions[target_decisions.len()..]
                     .iter()
-                    .all(|decision| {
-                        let Decision::Selection(decision) = decision else {
-                            return false;
-                        };
-                        decision.selection().is_ok_and(|selection| {
-                            selection.origin() == SelectionOrigin::Default
-                                && pending
-                                    .discoveries
-                                    .get(&selection.opportunity())
-                                    .is_some_and(|discovery| {
-                                        matches!(
-                                            discovery.declaration().source(),
-                                            crucible_campaign::ChoiceSource::Guest { .. }
-                                        ) && selection
-                                            .validate_replay(
-                                                discovery.opportunity(),
-                                                discovery.domain(),
-                                            )
-                                            .is_ok()
-                                    })
-                        })
+                    .all(|decision| match decision {
+                        Decision::DeliveryOrder(_)
+                        | Decision::RngDraw(_)
+                        | Decision::Preemption(_) => true,
+                        Decision::Override(_) => false,
+                        Decision::Selection(decision) => {
+                            decision.selection().is_ok_and(|selection| {
+                                selection.origin() == SelectionOrigin::Default
+                                    && pending
+                                        .discoveries
+                                        .get(&selection.opportunity())
+                                        .is_some_and(|discovery| {
+                                            matches!(
+                                                discovery.declaration().source(),
+                                                crucible_campaign::ChoiceSource::Guest { .. }
+                                                    | crucible_campaign::ChoiceSource::Environment { .. }
+                                            ) && selection
+                                                .validate_replay(
+                                                    discovery.opportunity(),
+                                                    discovery.domain(),
+                                                )
+                                                .is_ok()
+                                        })
+                            })
+                        }
                     })
         }
         CrucibleResolvedAttemptStart::AfterAttempt { .. }

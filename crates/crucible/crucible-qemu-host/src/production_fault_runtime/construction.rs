@@ -200,6 +200,61 @@ impl ProductionFaultRuntime {
         host_manifests: HostFaultAdapterManifests,
         nodes: &mut QemuNodeSet,
     ) -> Result<Self, ProductionFaultRuntimeError> {
+        Self::restore_inner(
+            plan,
+            artifacts,
+            scenario_seed,
+            checkpoint,
+            host_manifests,
+            nodes,
+            true,
+        )
+    }
+
+    /// Restores one authenticated production continuation onto newly forked
+    /// hot-fork children whose paused RAM and CPU state were atomically
+    /// inherited from the authenticated source template without executing any
+    /// guest instructions since `fork()`.
+    ///
+    /// Unlike [`Self::restore`], this validates the exact live node roster
+    /// against `checkpoint.qemu_fingerprints` without re-hashing every byte of
+    /// COW-shared guest RAM on each child process.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProductionFaultRuntimeError`] when the checkpoint's runtime
+    /// presence, identity, staging state, capabilities, or live node roster
+    /// disagrees with the plan or adopted node set.
+    pub fn restore_hot_fork(
+        plan: FaultSignalPlan,
+        artifacts: Option<Arc<dyn SignalArtifactProvider>>,
+        scenario_seed: ContentHash,
+        checkpoint: ProductionFaultRuntimeCheckpoint,
+        host_manifests: HostFaultAdapterManifests,
+        nodes: &mut QemuNodeSet,
+    ) -> Result<Self, ProductionFaultRuntimeError> {
+        Self::restore_inner(
+            plan,
+            artifacts,
+            scenario_seed,
+            checkpoint,
+            host_manifests,
+            nodes,
+            false,
+        )
+    }
+
+    // crucible-lint: allow rust-allow -- shared restore entrypoint keeps live-fingerprint verification explicit.
+    #[allow(clippy::too_many_arguments)]
+    fn restore_inner(
+        plan: FaultSignalPlan,
+        artifacts: Option<Arc<dyn SignalArtifactProvider>>,
+        scenario_seed: ContentHash,
+        checkpoint: ProductionFaultRuntimeCheckpoint,
+        host_manifests: HostFaultAdapterManifests,
+        nodes: &mut QemuNodeSet,
+        verify_live_fingerprints: bool,
+    ) -> Result<Self, ProductionFaultRuntimeError> {
         validate_ready_marker_admission(&plan, nodes)?;
         let manifests = production_manifests(nodes, host_manifests)?;
         let plan_id = plan.id();
@@ -274,18 +329,25 @@ impl ProductionFaultRuntime {
             return Err(ProductionFaultRuntimeError::PendingQemuFaultEvents);
         }
         nodes.set_fault_event_staging_limit(remaining_event_records, configured_event_records)?;
-        let observed_qemu_fingerprints = super::checkpoint::qemu_fingerprint_map(
-            nodes,
-            resource_limits,
-            remaining_event_records,
-        )?;
-        if nodes.has_pending_fault_events()? {
-            return Err(ProductionFaultRuntimeError::PendingQemuFaultEvents);
+        if verify_live_fingerprints {
+            let observed_qemu_fingerprints = super::checkpoint::qemu_fingerprint_map(
+                nodes,
+                resource_limits,
+                remaining_event_records,
+            )?;
+            if nodes.has_pending_fault_events()? {
+                return Err(ProductionFaultRuntimeError::PendingQemuFaultEvents);
+            }
+            validate_checkpoint_qemu_fingerprints(
+                &checkpoint.qemu_fingerprints,
+                &observed_qemu_fingerprints,
+            )?;
+        } else {
+            if nodes.has_pending_fault_events()? {
+                return Err(ProductionFaultRuntimeError::PendingQemuFaultEvents);
+            }
+            validate_checkpoint_qemu_node_roster(&checkpoint.qemu_fingerprints, nodes)?;
         }
-        validate_checkpoint_qemu_fingerprints(
-            &checkpoint.qemu_fingerprints,
-            &observed_qemu_fingerprints,
-        )?;
         if plan.programs().is_empty() && !checkpoint.host.is_empty() {
             return Err(FaultExecutionError::CheckpointPresence.into());
         }
@@ -494,4 +556,34 @@ fn validate_checkpoint_qemu_fingerprints(
             .map_or_else(|| String::from("<missing>"), |hash| (*hash).to_hex()),
         node: node.name,
     })
+}
+
+fn validate_checkpoint_qemu_node_roster(
+    expected: &QemuNodeMap<ContentHash>,
+    nodes: &QemuNodeSet,
+) -> Result<(), ProductionFaultRuntimeError> {
+    if expected.len() == nodes.len() && nodes.node_ids().all(|node| expected.get(node).is_some()) {
+        return Ok(());
+    }
+
+    if let Some(missing) = expected
+        .keys()
+        .find(|node| !nodes.node_ids().any(|live| live == *node))
+    {
+        return Err(ProductionFaultRuntimeError::QemuFingerprintMismatch {
+            expected: expected
+                .get(missing)
+                .map_or_else(|| String::from("<missing>"), |hash| (*hash).to_hex()),
+            observed: String::from("<missing>"),
+            node: missing.name.clone(),
+        });
+    }
+    if let Some(extra) = nodes.node_ids().find(|node| expected.get(node).is_none()) {
+        return Err(ProductionFaultRuntimeError::QemuFingerprintMismatch {
+            expected: String::from("<missing>"),
+            observed: String::from("<present>"),
+            node: extra.name.clone(),
+        });
+    }
+    Err(FaultExecutionError::CheckpointPresence.into())
 }

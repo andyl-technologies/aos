@@ -145,19 +145,19 @@ pub fn event_log_causal_projection(entries: &[SchedulerEventLogEntry]) -> EventL
     let entries = entries
         .iter()
         .enumerate()
-        .filter(|(_, entry)| entry.class == SchedulerEventLogClass::Causal)
+        .filter(|(_, entry)| entry.class() == SchedulerEventLogClass::Causal)
         .enumerate()
         .map(
             |(causal_index, (raw_index, entry))| EventLogCausalProjectionEntry {
                 raw_index,
                 entry: scheduler_event_log_entry_with_material(
                     causal_index as u64,
-                    entry.at.clone(),
-                    entry.source.clone(),
-                    entry.level,
+                    entry.time().clone(),
+                    entry.source().clone(),
+                    entry.level(),
                     SchedulerEventLogClass::Causal,
-                    entry.event_payload.clone(),
-                    entry.payload.clone(),
+                    entry.event_payload().clone(),
+                    entry.payload().clone(),
                 ),
             },
         )

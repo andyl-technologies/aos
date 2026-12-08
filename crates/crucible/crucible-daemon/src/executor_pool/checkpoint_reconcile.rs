@@ -347,9 +347,11 @@ where
             }
             Err(error) => {
                 prepared = *error.prepared;
+                let execution = prepared.queued().execution();
+                log_terminal_publication_failure(execution, "journal staging", &error.source);
                 drop(executor);
                 drop(guard);
-                abort_prepared(shared, prepared);
+                fail_prepared(shared, prepared);
                 return CaptureRootDisposition::Finished(AttemptExecutionDisposition::Failed);
             }
         }

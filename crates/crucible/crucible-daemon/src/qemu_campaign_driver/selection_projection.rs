@@ -43,12 +43,7 @@ pub(super) fn has_unselected_discovery<'a>(
 ) -> Result<bool, QemuFreshModeledDriverError> {
     let selected = configuration
         .schedule
-        .decisions()
-        .iter()
-        .filter_map(|decision| match decision {
-            Decision::Selection(selection) => Some(selection),
-            _ => None,
-        })
+        .selections_iter()
         .map(|decision| {
             decision
                 .selection()

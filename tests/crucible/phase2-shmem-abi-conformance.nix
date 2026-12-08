@@ -251,6 +251,11 @@ in
               atomic_init(&slot.timer_witness_fired_raw_icount, 60u);
               atomic_init(&slot.timer_witness_completed, 1u);
               atomic_init(&slot.timer_witness_reserved, 0u);
+              atomic_init(&slot.settled_ceiling_tick, 256u);
+              atomic_init(&slot.settled_publication_sequence, 5u);
+              atomic_init(&slot.answered_advance_sequence, 4u);
+              atomic_init(&slot.host_publication_signal, 3u);
+              atomic_init(&slot.host_publication_waiters, 1u);
 
               crucible_shmem_ring_header ring;
               memset(&ring, 0, sizeof(ring));
@@ -314,6 +319,7 @@ in
               accelerator.protocol_version = 1u;
               accelerator.data_len = 4u;
               accelerator.service_units = 16u;
+              accelerator.submit_icount = 512u;
               memcpy(accelerator.data, "TENS", 4);
 
               int failed = 0;
@@ -570,7 +576,27 @@ in
                   || atomic_load_explicit(
                       &slot.timer_witness_reserved,
                       memory_order_acquire
-                  ) != 0u) {
+                  ) != 0u
+                  || atomic_load_explicit(
+                      &slot.settled_ceiling_tick,
+                      memory_order_acquire
+                  ) != 256u
+                  || atomic_load_explicit(
+                      &slot.settled_publication_sequence,
+                      memory_order_acquire
+                  ) != 5u
+                  || atomic_load_explicit(
+                      &slot.answered_advance_sequence,
+                      memory_order_acquire
+                  ) != 4u
+                  || atomic_load_explicit(
+                      &slot.host_publication_signal,
+                      memory_order_acquire
+                  ) != 3u
+                  || atomic_load_explicit(
+                      &slot.host_publication_waiters,
+                      memory_order_acquire
+                  ) != 1u) {
                   fprintf(stderr, "node slot validation failed\n");
                   return 1;
               }
@@ -635,6 +661,7 @@ in
                   || accelerator.protocol_version != 1u
                   || accelerator.data_len != 4u
                   || accelerator.service_units != 16u
+                  || accelerator.submit_icount != 512u
                   || memcmp(accelerator.data, "TENS", 4) != 0) {
                   fprintf(stderr, "accelerator entry validation failed\n");
                   return 1;

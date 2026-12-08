@@ -692,6 +692,7 @@ impl IoCore {
             })?;
         let due = self.inflight.drain_due(limit);
         let mut delivered = 0;
+        let mut delivered_completion_ticks = Vec::with_capacity(due.len());
         let mut remaining = due.into_iter();
         while let Some(pending) = remaining.next() {
             let frame = match frame_from_pending_response(&pending, transport_source) {
@@ -708,6 +709,7 @@ impl IoCore {
                 Ok(()) => {
                     self.queue_revision = revision;
                     delivered += 1;
+                    delivered_completion_ticks.push(pending.delivery_icount());
                 }
                 Err(SpscRingError::QueueFull { .. }) => {
                     self.requeue_pending(pending, remaining);
@@ -735,6 +737,7 @@ impl IoCore {
         };
         Ok(ShmemDeliveryResult {
             delivered,
+            delivered_completion_ticks,
             consumer_wake,
         })
     }

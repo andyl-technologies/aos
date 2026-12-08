@@ -35,7 +35,7 @@ impl BackendNetworkOutputInterceptor<SingleScheduler, QemuNodeSet>
             .map_err(|_| SchedulerError::BoundaryViolation {
                 message: String::from("production fault evaluation cursor lock is poisoned"),
             })?;
-        let cursor_before = cursor.clone();
+        let mut cursor_rollback = cursor.begin_rollback();
         let shared_runtime = Arc::clone(&self.runtime);
         let mut runtime = shared_runtime
             .lock()
@@ -46,6 +46,7 @@ impl BackendNetworkOutputInterceptor<SingleScheduler, QemuNodeSet>
         let mut staged_pending = pending_outputs.clone();
         let source_outputs = outputs.clone();
         let mut routed = Vec::new();
+        let mut dropped_messages = Vec::new();
         let mut observation_batches = Vec::new();
         let mut next_wakeup_ticks = None;
         let mut runtime_committed = false;
@@ -204,7 +205,8 @@ impl BackendNetworkOutputInterceptor<SingleScheduler, QemuNodeSet>
                                     ),
                                 }
                             })?;
-                            let sequence = cursor.next_sequence(frontier.ticks)?;
+                            let sequence = cursor
+                                .next_sequence_recorded(frontier.ticks, &mut cursor_rollback)?;
                             let host_before = runtime.host_state().clone();
                             let evaluation = runtime
                                 .evaluate_opportunity(
@@ -489,6 +491,13 @@ impl BackendNetworkOutputInterceptor<SingleScheduler, QemuNodeSet>
                                 )?;
                                 next_wakeup_ticks =
                                     earliest_wakeup(next_wakeup_ticks, response_wakeup);
+                                dropped_messages.push(crucible_engine::NetworkMessageDrop {
+                                    at: frontier,
+                                    from: output.source.clone(),
+                                    to: route.destination.clone(),
+                                    link: route.link.clone(),
+                                    reason: String::from("typed-reject"),
+                                });
                                 continue 'route;
                             }
                             if let Some(recipients) = application.forwarding_recipients.as_ref() {
@@ -560,6 +569,14 @@ impl BackendNetworkOutputInterceptor<SingleScheduler, QemuNodeSet>
                                             self.resource_limits,
                                         )?;
                                     }
+                                } else {
+                                    dropped_messages.push(crucible_engine::NetworkMessageDrop {
+                                        at: frontier,
+                                        from: output.source.clone(),
+                                        to: route.destination.clone(),
+                                        link: route.link.clone(),
+                                        reason: String::from("fault-drop"),
+                                    });
                                 }
                                 continue 'route;
                             }
@@ -605,12 +622,40 @@ impl BackendNetworkOutputInterceptor<SingleScheduler, QemuNodeSet>
                             .fault_continuation
                             .set_resolved_frame_effects(resolved_effects);
                         routed.push(output);
+                    } else {
+                        dropped_messages.push(crucible_engine::NetworkMessageDrop {
+                            at: frontier,
+                            from: output.source.clone(),
+                            to: route.destination.clone(),
+                            link: route.link.clone(),
+                            reason: String::from("network-availability"),
+                        });
                     }
                 }
             }
-            if next_wakeup_ticks.is_some() {
-                staged_scheduler.set_signal_fault_wakeup(next_wakeup_ticks)?;
-            }
+            let frontier_ticks = staged_scheduler.frontier().ticks;
+            let runtime_wakeup = runtime.next_wakeup_after(frontier_ticks).map_err(|error| {
+                SchedulerError::BoundaryViolation {
+                    message: format!("compute signal fault wakeup after network routing: {error}"),
+                }
+            })?;
+            let boundary_wakeup = staged_effect_state
+                .boundary
+                .next_wakeup_ticks(frontier_ticks)
+                .filter(|ticks| *ticks > frontier_ticks);
+            let pending_network_wakeup = staged_pending
+                .iter()
+                .map(|output| output.fault_continuation.cursor().not_before_ticks())
+                .filter(|ticks| *ticks > frontier_ticks)
+                .min();
+            let merged_wakeup = earliest_wakeup(
+                runtime_wakeup,
+                earliest_wakeup(
+                    boundary_wakeup,
+                    earliest_wakeup(pending_network_wakeup, next_wakeup_ticks),
+                ),
+            );
+            staged_scheduler.set_signal_fault_wakeup(merged_wakeup)?;
             staged_scheduler
                 .record_pending_signal_fault_search_frontiers(runtime.drain_search_choices())?;
             let mut journal =
@@ -633,11 +678,13 @@ impl BackendNetworkOutputInterceptor<SingleScheduler, QemuNodeSet>
                     .at()
                     .ticks,
             );
-            let appends = if observations.is_empty() {
-                Vec::new()
-            } else {
-                vec![staged_scheduler.append_fault_observations(observations)?]
-            };
+            let mut appends = Vec::new();
+            if !observations.is_empty() {
+                appends.push(staged_scheduler.append_fault_observations(observations)?);
+            }
+            if !dropped_messages.is_empty() {
+                appends.push(staged_scheduler.append_message_dropped_events(dropped_messages)?);
+            }
             Ok(appends)
         })();
         let appends = match staged {
@@ -646,7 +693,7 @@ impl BackendNetworkOutputInterceptor<SingleScheduler, QemuNodeSet>
                 if runtime_committed {
                     runtime.poison();
                 } else {
-                    *cursor = cursor_before;
+                    cursor.rollback(cursor_rollback);
                     runtime.set_external_effect_count(
                         u64::try_from(self.campaign_records.len()).map_err(|_| {
                             SchedulerError::BoundaryViolation {

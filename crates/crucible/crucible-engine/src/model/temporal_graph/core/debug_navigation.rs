@@ -20,7 +20,14 @@ impl TemporalGraph {
         &mut self,
         request: &DebugAttachRequest,
     ) -> Result<DebugAttachReport, EngineError> {
-        let runtime = self.resume(&request.configuration)?;
+        let runtime = if self.checkpoint_node(request.configuration.id()).is_none()
+            && self.genesis_snapshot(&request.configuration.def).is_none()
+            && self.cached_snapshot(&request.configuration).is_some()
+        {
+            self.resume_checkpoint(request.configuration.id())?
+        } else {
+            self.resume(&request.configuration)?
+        };
         let node = request.node.clone();
         if !runtime.runtime.node_blobs.contains_key(&node)
             || !runtime.runtime.node_icounts.contains_key(&node)
@@ -54,6 +61,44 @@ impl TemporalGraph {
                 carries_frame_data: false,
             },
         })
+    }
+
+    /// Hydrates a standalone fat snapshot for `configuration` directly from a
+    /// baked genesis checkpoint without expanding an `N`-step thin closure.
+    ///
+    /// Used when attaching a debugger to a deeply resumed session whose
+    /// restored checkpoint omitted per-node genesis blob/icount metadata.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EngineError`] when `genesis` does not match `configuration.def`,
+    /// schedule replay validation fails, or the hydrated snapshot cannot be
+    /// cached on this graph.
+    pub fn hydrate_standalone_snapshot_from_genesis(
+        &mut self,
+        configuration: &Configuration,
+        genesis: &GenesisCheckpoint,
+    ) -> Result<RuntimeState, EngineError> {
+        let genesis_config = Configuration::genesis(configuration.def.clone());
+        let genesis_runtime = load_snapshot(&genesis_config, &genesis.checkpoint)?;
+        let runtime = if configuration.is_genesis() {
+            genesis_runtime
+        } else {
+            validate_preemption_branch_schedule(configuration)?;
+            replay_suffix(
+                genesis_runtime,
+                &genesis_config,
+                &configuration.schedule,
+                configuration,
+            )?
+        };
+        if configuration.is_genesis() {
+            self.cache_baked_genesis(&configuration.def, genesis.clone())?;
+        } else {
+            let checkpoint = materialized_checkpoint_for_runtime(configuration, runtime.clone())?;
+            self.cache_snapshot(configuration, checkpoint)?;
+        }
+        Ok(runtime)
     }
 
     /// Records read-only debugger observations without mutating the temporal graph.
@@ -194,6 +239,32 @@ impl TemporalGraph {
         request: &DebugNonCanonicalBranchRequest,
         event_log: &[SchedulerEventLogEntry],
     ) -> Result<DebugNonCanonicalBranchReport, EngineError> {
+        self.debug_non_canonical_branch_at_sequence(
+            attach,
+            request,
+            event_log,
+            next_event_log_sequence(event_log),
+        )
+    }
+
+    /// Records a non-canonical debug branch whose fork marker starts at an explicit event-log sequence.
+    ///
+    /// Restored midpoint debug sessions start from a nonzero checkpoint event-log offset whose
+    /// earlier entries are outside the live actor suffix; passing the scheduler's next dense
+    /// sequence preserves dense fork-marker numbering without fabricating pre-checkpoint entries.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EngineError::DebugGotoAttachMismatch`] when `attach` is not bound to
+    /// `request.current`, or [`EngineError::DebugNonCanonicalBranchMissingTriggerEvidence`] when
+    /// the trigger is not backed by a corresponding operator action.
+    pub fn debug_non_canonical_branch_at_sequence(
+        &mut self,
+        attach: &DebugAttachReport,
+        request: &DebugNonCanonicalBranchRequest,
+        event_log: &[SchedulerEventLogEntry],
+        marker_sequence: u64,
+    ) -> Result<DebugNonCanonicalBranchReport, EngineError> {
         if attach.configuration != request.current.id() {
             return Err(EngineError::DebugGotoAttachMismatch {
                 attached: attach.configuration,
@@ -210,7 +281,6 @@ impl TemporalGraph {
         let footprint_before = DebugReadOnlyInspectionFootprint::capture(self, attach, request.at);
         let causal_event_log_before =
             canonical_run_event_log_projection_without_debug_branches(event_log);
-        let marker_sequence = next_event_log_sequence(event_log);
         let branch = DebugNonCanonicalBranch::from_request(attach, request, marker_sequence);
         let mut event_log_with_fork_marker = event_log.to_vec();
         event_log_with_fork_marker.push(branch.fork_marker.entry.clone());

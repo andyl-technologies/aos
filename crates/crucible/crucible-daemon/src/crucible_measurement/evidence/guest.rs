@@ -173,15 +173,10 @@ pub(super) fn normalize_guest_measurements(
         }
     }
 
-    if let Some((_node, measurement, instance)) = open.into_iter().next() {
-        return Err(guest_measurement_error(
-            entries
-                .last()
-                .map_or(0, SchedulerEventLogEntry::sequence)
-                .saturating_add(1),
-            format!("measurement `{measurement}` instance `{instance}` was not ended"),
-        ));
-    }
+    // Attempts that stop early (for example on an assertion violation, next-
+    // choice boundary, or timeout) can legitimately leave an in-progress guest
+    // measurement open; its window state records whether it completed.
+    let _ = open;
     Ok(samples)
 }
 

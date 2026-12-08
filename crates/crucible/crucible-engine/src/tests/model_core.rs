@@ -221,6 +221,45 @@ fn schedule_prefix_bounds_are_checked() {
 }
 
 #[test]
+fn schedule_incremental_metadata_matches_bulk_construction() {
+    let decisions = vec![
+        Decision::RngDraw(RngDecision::ordinal(
+            RngStreamId::new("default", "scheduler"),
+            0,
+            11,
+        )),
+        Decision::DeliveryOrder(DeliveryOrderDecision {
+            at: VirtualTime { ticks: 50 },
+            order: Vec::new(),
+        }),
+        Decision::RngDraw(RngDecision::ordinal(
+            RngStreamId::new("default", "app-random/node-a"),
+            0,
+            42,
+        )),
+    ];
+    let bulk = Schedule::from_decisions(decisions.clone());
+    let mut incremental = Schedule::empty();
+    for decision in &decisions {
+        incremental = incremental.appended(decision.clone());
+    }
+
+    assert_eq!(incremental, bulk);
+    assert_eq!(incremental.rolling_digest(), bulk.rolling_digest());
+    assert_eq!(incremental.app_random_count(), bulk.app_random_count());
+    assert_eq!(incremental.selection_count(), bulk.selection_count());
+    assert_eq!(
+        incremental.selections_iter().collect::<Vec<_>>(),
+        bulk.selections_iter().collect::<Vec<_>>()
+    );
+    assert_eq!(incremental.content_hash(), bulk.content_hash());
+    assert_ne!(
+        incremental.rolling_digest(),
+        Schedule::empty().rolling_digest()
+    );
+}
+
+#[test]
 fn time_vocabulary_converts_icount_and_virtual_instants_exactly() {
     let icount = Icount { retired: 17 };
     let instant = icount

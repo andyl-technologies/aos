@@ -155,7 +155,8 @@ pub(crate) trait QemuRealizedNodeBackend: Backend {
     /// the authenticated coverage-generation reset did not complete.
     fn prepare_authoritative_observation_stream(&mut self) -> Result<(), BackendError>;
 
-    /// Advances one live quantum while appending observable events to `event_log`.
+    /// Advances one live quantum while appending observable events to `event_log`
+    /// and returning any guest markers observed during the step.
     ///
     /// # Errors
     ///
@@ -164,7 +165,7 @@ pub(crate) trait QemuRealizedNodeBackend: Backend {
         &mut self,
         horizon: crucible_engine::ExecutionHorizon,
         event_log: &mut EventLog,
-    ) -> Result<AdvanceOutcome, BackendError>;
+    ) -> Result<(AdvanceOutcome, Vec<crucible_engine::ObservableEvent>), BackendError>;
 
     /// Drains final observable events, shuts down, and attests process reap.
     ///
@@ -195,9 +196,8 @@ impl QemuRealizedNodeBackend for QemuNode {
         &mut self,
         horizon: crucible_engine::ExecutionHorizon,
         event_log: &mut EventLog,
-    ) -> Result<AdvanceOutcome, BackendError> {
-        self.advance_to_ceiling_with_event_log(horizon.icount, event_log)
-            .map(|(outcome, _)| outcome)
+    ) -> Result<(AdvanceOutcome, Vec<crucible_engine::ObservableEvent>), BackendError> {
+        self.advance_to_ceiling_with_event_log_and_markers(horizon.icount, event_log)
             .map_err(BackendError::from)
     }
 

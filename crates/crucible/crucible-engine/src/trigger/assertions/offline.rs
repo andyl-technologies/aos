@@ -168,7 +168,28 @@ impl OfflineAssertionChecker {
     ) -> Result<HostAssertionReport, OfflineAssertionCheckError> {
         let mut oracle = BlackBoxHostOracle;
         let recorded = RecordedAssertionLog::from_entries(event_log.to_vec());
-        self.check_run_internal(properties, &recorded, &mut oracle, false)
+        self.check_run_internal(properties, &recorded, &mut oracle, false, true)
+    }
+
+    /// Grades `properties` against a non-terminal retained event-log prefix.
+    ///
+    /// Event-backed safety violations and already-satisfied liveness assertions
+    /// produce terminal outcomes identically to [`Self::check_run`], while
+    /// unsatisfied end-of-run assertions (`Sometimes`, `Reachable`,
+    /// `AfterQuiescence`, and non-expired `Eventually`) remain non-terminal.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`OfflineAssertionCheckError::ConditionEvaluation`] when the
+    /// recorded entries are not a dense, hash-valid scheduler log prefix.
+    pub fn check_prefix(
+        &self,
+        properties: &Properties,
+        event_log: &[SchedulerEventLogEntry],
+    ) -> Result<HostAssertionReport, OfflineAssertionCheckError> {
+        let mut oracle = BlackBoxHostOracle;
+        let recorded = RecordedAssertionLog::from_entries(event_log.to_vec());
+        self.check_run_internal(properties, &recorded, &mut oracle, false, false)
     }
 
     /// Grades `properties` against a retained event log using `oracle`.
@@ -205,7 +226,7 @@ impl OfflineAssertionChecker {
     where
         O: HostAssertionOracle + ?Sized,
     {
-        self.check_run_internal(properties, recorded_log, oracle, true)
+        self.check_run_internal(properties, recorded_log, oracle, true, true)
     }
 
     fn check_run_internal<O>(
@@ -214,6 +235,7 @@ impl OfflineAssertionChecker {
         recorded_log: &RecordedAssertionLog,
         oracle: &mut O,
         require_recorded_offsets: bool,
+        finalize_terminal: bool,
     ) -> Result<HostAssertionReport, OfflineAssertionCheckError>
     where
         O: HostAssertionOracle + ?Sized,
@@ -242,16 +264,17 @@ impl OfflineAssertionChecker {
             require_recorded_offsets,
         )?;
 
-        // With no host or declared guest states, only new enabled markers can
-        // change intermediate outcomes. Reapplying retained marker payloads is
-        // idempotent; guest marker states have no deadlines or lifecycle triggers.
-        // Prove temporal eligibility first, retaining the original loop
-        // for offsets, catalogs, and invalid or unsupported atomic histories.
+        // With no host assertion states, only new enabled guest assertion
+        // markers can change intermediate outcomes (whether guest assertions
+        // were pre-declared in `properties`/`guest_assertion_catalog` or
+        // discovered dynamically). Reapplying retained marker payloads is
+        // idempotent; guest marker states have no deadlines or lifecycle
+        // triggers. Prove temporal eligibility first, retaining the original
+        // loop for recorded offsets and invalid or unsupported atomic
+        // histories.
         let observe_new_markers_only = !require_recorded_offsets
             && recorded_log.prefix_offsets.is_empty()
             && evaluator.states.is_empty()
-            && evaluator.guest_marker_states.is_empty()
-            && self.guest_assertion_catalog.is_empty()
             && intermediate_prefix_times_are_visible_or_atomic(event_log);
         let mut pending_enabled_marker = false;
         let mut latest_entry_ticks = 0;
@@ -305,7 +328,11 @@ impl OfflineAssertionChecker {
             pending_enabled_marker = false;
         }
 
-        Ok(evaluator.finalize_prefix(&terminal_prefix, oracle))
+        if finalize_terminal {
+            Ok(evaluator.finalize_prefix(&terminal_prefix, oracle))
+        } else {
+            Ok(evaluator.finalize_non_terminal_prefix(&terminal_prefix, oracle))
+        }
     }
 }
 
@@ -320,22 +347,36 @@ fn intermediate_prefix_times_are_visible_or_atomic(event_log: &[SchedulerEventLo
     let mut latest_entry_ticks = 0;
     let mut awaiting_observable_boundary = false;
     let mut awaiting_causal_boundary = false;
+    let mut awaiting_fault_observation_boundary = false;
 
     for entry in event_log {
         match entry.payload() {
             SchedulerEventLogPayload::EvaluationBoundary(_) => {
                 awaiting_observable_boundary = false;
                 awaiting_causal_boundary = false;
+                awaiting_fault_observation_boundary = false;
             }
-            SchedulerEventLogPayload::Observable(_) => {}
+            SchedulerEventLogPayload::Observable(_) => {
+                if awaiting_fault_observation_boundary {
+                    return false;
+                }
+            }
+            SchedulerEventLogPayload::FaultObservation(_) => {
+                if awaiting_observable_boundary || awaiting_causal_boundary {
+                    return false;
+                }
+            }
             SchedulerEventLogPayload::ResolvedHappening(_)
             | SchedulerEventLogPayload::Decision(_) => {
-                if awaiting_observable_boundary {
+                if awaiting_observable_boundary || awaiting_fault_observation_boundary {
                     return false;
                 }
             }
             _ => {
-                if awaiting_observable_boundary || awaiting_causal_boundary {
+                if awaiting_observable_boundary
+                    || awaiting_causal_boundary
+                    || awaiting_fault_observation_boundary
+                {
                     return false;
                 }
             }
@@ -345,6 +386,9 @@ fn intermediate_prefix_times_are_visible_or_atomic(event_log: &[SchedulerEventLo
         if latest_entry_ticks > EventEvaluationPoint::event_log_entry(entry).at().ticks {
             match entry.payload() {
                 SchedulerEventLogPayload::Observable(_) => awaiting_observable_boundary = true,
+                SchedulerEventLogPayload::FaultObservation(_) => {
+                    awaiting_fault_observation_boundary = true;
+                }
                 SchedulerEventLogPayload::ResolvedHappening(_)
                 | SchedulerEventLogPayload::Decision(_) => {
                     awaiting_causal_boundary = true;
@@ -354,7 +398,9 @@ fn intermediate_prefix_times_are_visible_or_atomic(event_log: &[SchedulerEventLo
         }
     }
 
-    !awaiting_observable_boundary && !awaiting_causal_boundary
+    !awaiting_observable_boundary
+        && !awaiting_causal_boundary
+        && !awaiting_fault_observation_boundary
 }
 
 /// Reports whether an unpublished entry belongs to a completed atomic batch.
@@ -367,6 +413,20 @@ fn entry_awaits_atomic_evaluation_boundary(
         SchedulerEventLogPayload::Observable(_) => trailing_batch
             .iter()
             .find(|entry| !matches!(entry.payload(), SchedulerEventLogPayload::Observable(_)))
+            .is_some_and(|entry| {
+                matches!(
+                    entry.payload(),
+                    SchedulerEventLogPayload::EvaluationBoundary(_)
+                )
+            }),
+        SchedulerEventLogPayload::FaultObservation(_) => trailing_batch
+            .iter()
+            .find(|entry| {
+                !matches!(
+                    entry.payload(),
+                    SchedulerEventLogPayload::FaultObservation(_)
+                )
+            })
             .is_some_and(|entry| {
                 matches!(
                     entry.payload(),

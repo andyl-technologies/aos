@@ -542,6 +542,7 @@ impl RunScenarioRef {
 pub(crate) struct VerifyInvocationPlan {
     pub(crate) mode: VerifyMode,
     pub(crate) store_root: PathBuf,
+    pub(crate) campaign_deployment: Option<PathBuf>,
     pub(crate) requested_runs: usize,
     pub(crate) reductions: Vec<VerifyReductionPlan>,
     pub(crate) compare_canonical_logs: bool,

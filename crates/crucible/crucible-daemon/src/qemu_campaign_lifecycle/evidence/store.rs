@@ -1,8 +1,12 @@
 //! Bounded storage for process-local QEMU execution evidence.
 
+use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
-use crucible_engine::{FingerprintSample, SchedulerError, SchedulerEventLogEntry};
+use crucible_engine::{
+    AssertionPhase, EventSource, FingerprintSample, ObservableEventPayload, SchedulerError,
+    SchedulerEventLogEntry, SchedulerEventLogPayload,
+};
 
 use super::{
     MAX_EXECUTION_FINGERPRINT_SAMPLES, MAX_QEMU_CAMPAIGN_EVENT_LOG_BYTES,
@@ -15,6 +19,7 @@ pub struct QemuAttemptExecutionEvidenceSnapshot {
     quanta: u64,
     frontier: crucible_engine::VirtualTime,
     latest_quantum_start_events: Option<u64>,
+    assertion_violation_quantum_starts: BTreeMap<String, u64>,
     semantic_stop_events: Option<u64>,
     event_log_entries: Vec<SchedulerEventLogEntry>,
     event_log_bytes: usize,
@@ -60,6 +65,15 @@ impl QemuAttemptExecutionEvidenceSnapshot {
     #[must_use]
     pub const fn latest_quantum_start_events(&self) -> Option<u64> {
         self.latest_quantum_start_events
+    }
+
+    /// Returns the retained event offset before the quantum in which `property`
+    /// first transitioned to [`AssertionPhase::Violated`].
+    #[must_use]
+    pub fn assertion_violation_quantum_start_events(&self, property: &str) -> Option<u64> {
+        self.assertion_violation_quantum_starts
+            .get(property)
+            .copied()
     }
 
     /// Returns the full event count at the modeled stop, before shutdown drain.
@@ -252,6 +266,19 @@ impl QemuAttemptExecutionEvidence {
         snapshot.quanta = quanta;
         snapshot.frontier = frontier;
         snapshot.latest_quantum_start_events = Some(quantum_start_events);
+        for entry in entries {
+            if matches!(entry.source(), EventSource::Engine)
+                && let SchedulerEventLogPayload::Observable(
+                    ObservableEventPayload::AssertionStateChanged { name, state },
+                ) = entry.payload()
+                && *state == AssertionPhase::Violated
+            {
+                snapshot
+                    .assertion_violation_quantum_starts
+                    .entry(name.name.clone())
+                    .or_insert(quantum_start_events);
+            }
+        }
         Ok(())
     }
 

@@ -18,7 +18,20 @@ impl LiveVcpuTimeCallbackState {
     /// this with its own timer deadlines and ignores events at or before the
     /// current clock or beyond the logical ceiling.
     pub(super) fn exact_event_tick(&self) -> Result<u64, LiveVcpuTimeCallbackError> {
+        let slot = self.slot.get();
         let mut earliest = u64::MAX;
+
+        if PluginShmemOrdering::device_io_active(slot) {
+            // Zero means the host has not published a completion deadline yet.
+            // Suppress inbound network deliveries while frozen so pre-enqueued
+            // replay frames cannot advance virtual time ahead of the device
+            // completion deadline.
+            let deadline = PluginShmemOrdering::device_completion_deadline_tick(slot);
+            if deadline == 0 {
+                return Ok(u64::MAX);
+            }
+            earliest = earliest.min(deadline);
+        }
 
         if let Some(network) = self.network.as_ref()
             && let Some(delivery_icount) =
@@ -28,14 +41,6 @@ impl LiveVcpuTimeCallbackState {
             earliest = earliest.min(delivery_icount);
         }
 
-        let slot = self.slot.get();
-        if PluginShmemOrdering::device_io_active(slot) {
-            // Zero means the host has not published a completion deadline yet.
-            let deadline = PluginShmemOrdering::device_completion_deadline_tick(slot);
-            if deadline != 0 {
-                earliest = earliest.min(deadline);
-            }
-        }
         Ok(earliest)
     }
 }

@@ -63,7 +63,7 @@ mod drive_loop;
 mod envoy_boot;
 mod event_log_retention;
 mod lifecycle_trait;
-mod network_fault_boundary;
+pub(crate) mod network_fault_boundary;
 #[path = "qemu_campaign_driver/observation_candidate.rs"]
 mod observation_candidate;
 mod resume_progress;
@@ -81,7 +81,8 @@ use lifecycle_trait::{savepoint_event_prefix_digest, savepoint_event_prefix_dige
 #[cfg(test)]
 use network_fault_boundary::validate_network_fault_boundary;
 use network_fault_boundary::{
-    discover_initial_network_fault_choice, discover_quantum_network_fault_choice,
+    NetworkFaultMarkerTracker, discover_or_resolve_initial_network_fault_choice,
+    discover_quantum_network_fault_choice, resolve_default_network_fault_choice,
 };
 use observation_candidate::{
     build_observation_candidate, build_observation_candidate_with_supplemental, project_boundary,
@@ -106,7 +107,7 @@ pub(crate) use types::{
 pub const MAX_QEMU_CAMPAIGN_EVENT_LOG_ENTRIES: usize = 1_000_000;
 
 /// Maximum aggregate canonical event material retained by one fresh attempt.
-pub const MAX_QEMU_CAMPAIGN_EVENT_LOG_BYTES: usize = 64 * 1024 * 1024;
+pub const MAX_QEMU_CAMPAIGN_EVENT_LOG_BYTES: usize = 512 * 1024 * 1024;
 
 /// Maximum property-by-event evaluations admitted by one fresh-attempt seal.
 pub const MAX_QEMU_CAMPAIGN_ASSERTION_EVENT_VISITS: usize = 1_000_000;

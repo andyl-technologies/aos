@@ -64,6 +64,58 @@ pub(super) fn initial_node_state_events(
         .collect()
 }
 
+pub(in crate::vm_lifecycle) fn lifecycle_transition_node_state_events(
+    decisions: &[QemuNodeLifecycleDecision],
+    boot_requests: &[NodeId],
+    at: VirtualTime,
+) -> Vec<ObservableEvent> {
+    let mut events = Vec::new();
+    for decision in decisions {
+        match decision.effective_transition {
+            crucible_engine::model::NodeLifecycleTransition::Crash => {
+                // An immediate Crash replacement crashes the retiring generation
+                // and publishes the restarted generation as Running at the same
+                // boundary coordinate.
+                events.push(ObservableEvent::node_state(
+                    at,
+                    decision.node.clone(),
+                    NodeLifecycle::Crashed,
+                ));
+                events.push(ObservableEvent::node_state(
+                    at,
+                    decision.node.clone(),
+                    NodeLifecycle::Started,
+                ));
+            }
+            crucible_engine::model::NodeLifecycleTransition::PermanentFailure => {
+                events.push(ObservableEvent::node_state(
+                    at,
+                    decision.node.clone(),
+                    NodeLifecycle::Crashed,
+                ));
+            }
+            crucible_engine::model::NodeLifecycleTransition::Boot => {
+                events.push(ObservableEvent::node_state(
+                    at,
+                    decision.node.clone(),
+                    NodeLifecycle::Started,
+                ));
+            }
+            crucible_engine::model::NodeLifecycleTransition::PowerOff
+            | crucible_engine::model::NodeLifecycleTransition::Reset
+            | crucible_engine::model::NodeLifecycleTransition::PowerCycle => {}
+        }
+    }
+    for node in boot_requests {
+        events.push(ObservableEvent::node_state(
+            at,
+            node.clone(),
+            NodeLifecycle::Started,
+        ));
+    }
+    events
+}
+
 pub(super) fn assertion_state_event_from_outcome(
     outcome: &HostAssertionOutcome,
 ) -> Option<ObservableEvent> {

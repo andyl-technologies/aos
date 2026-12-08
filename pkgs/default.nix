@@ -614,6 +614,7 @@ assert !sharedBazelRemoteExec || sharedBazelRemoteSocket != null; let
         callPackage ./kernel/linux.nix {
           inherit linuxSource extraConfig;
           enforceRequiredConfig = false;
+          mergeDefaultConfigFragments = false;
         };
       linux-headers = callPackage ./kernel/linux-headers.nix {inherit linuxSource;};
       zfsForKernel = kernel:

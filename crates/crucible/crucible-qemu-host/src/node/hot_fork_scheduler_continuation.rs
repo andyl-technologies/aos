@@ -295,6 +295,7 @@ impl QemuHotForkSchedulerNodeContinuation {
             channels,
             checkpoint_cancellation: Some(checkpoint_cancellation),
             hot_fork_private_ring_stage: None,
+            hot_fork_ring_template: None,
             hot_fork_child_diagnostic_stage: None,
             hot_fork_child_qmp_stage: None,
             hot_fork_child_console_stage: None,

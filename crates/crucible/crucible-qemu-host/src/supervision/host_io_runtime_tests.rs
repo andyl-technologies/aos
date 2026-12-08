@@ -458,6 +458,23 @@ fn checkpoint_pause_wakes_reached_boundary_but_not_device_idle_waiter() {
     assert!(!checkpoint_pause_requires_control_doorbell(&idle, true));
     assert!(checkpoint_pause_requires_control_doorbell(&idle, false));
 
+    let clamped_ceiling = crucible_qemu_shmem::authorize_advance_ceiling(40, 40, None)
+        .unwrap_or_else(|error| panic!("clamped ceiling should authorize: {error}"));
+    idle_slot
+        .publish_scheduler_advance(
+            clamped_ceiling,
+            crucible_qemu_shmem::AdvanceStopCondition::Ceiling,
+        )
+        .unwrap_or_else(|error| panic!("clamped ceiling should publish: {error}"));
+    let clamped_idle = idle_slot.snapshot();
+    assert!(checkpoint_pause_requires_control_doorbell(
+        &clamped_idle,
+        true
+    ));
+
+    idle_slot
+        .arm_external_state_restore_ceiling(200)
+        .unwrap_or_else(|error| panic!("test ceiling should publish: {error}"));
     idle_slot
         .publish_idle(40, 40)
         .unwrap_or_else(|error| panic!("test zero-length idle should publish: {error}"));
@@ -686,6 +703,29 @@ fn completed_clamp_accepts_preserved_future_idle_deadline() {
         true,
         40,
         200,
+        false,
+        &slot.snapshot(),
+    ));
+    // An idle node with an active in-flight device completion strictly in the
+    // future is settled at the clamped coordinate; due or unpinned freezes stay
+    // unsettled.
+    slot.publish_idle(40, 180)
+        .unwrap_or_else(|error| panic!("future device idle should publish: {error}"));
+    assert!(completed_quantum_clamp_is_settled(
+        true,
+        true,
+        40,
+        200,
+        false,
+        &slot.snapshot(),
+    ));
+    slot.publish_idle(40, 40)
+        .unwrap_or_else(|error| panic!("due device idle should publish: {error}"));
+    assert!(!completed_quantum_clamp_is_settled(
+        true,
+        true,
+        40,
+        40,
         false,
         &slot.snapshot(),
     ));

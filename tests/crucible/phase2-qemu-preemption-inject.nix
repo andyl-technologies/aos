@@ -93,7 +93,7 @@ in
           }
           PATCHED_POSITIVE
           cc -std=c11 -Wall -Werror \
-            -Iinclude/plugins $(pkg-config --cflags glib-2.0) \
+            -Iinclude $(pkg-config --cflags glib-2.0) \
             -c patched-preemption-positive.c \
             -o patched-preemption-positive.o
 
@@ -108,7 +108,7 @@ in
           pending_command_migration=true
           invalid_commands_rejected=true
           commanded_interrupt_delivered_as_apic_fixed_vector=true
-          zero_retirement=true
+          exact_retirement_boundary=true
           stock_negative_control=true
           gate=gate:layer1-injection
           gate=gate:layer0-determinism
@@ -122,13 +122,13 @@ in
           stock_negative_control_symbols_absent=true
           RESULT
 
-          grep -q '^PASS exact preemption at 10 ps with raw 0, restored pending command, and LAPIC interrupt$' "$out/result"
+          grep -q '^PASS exact preemption at 50 ps with 1 retirement, restored pending command at 57 ps, and LAPIC interrupt$' "$out/result"
           grep -q '^formal_preemption_export=qemu_plugin_inject_preemption$' "$out/result"
           grep -q '^vcpu_switch_exact_tick=true$' "$out/result"
           grep -q '^pending_command_migration=true$' "$out/result"
           grep -q '^invalid_commands_rejected=true$' "$out/result"
           grep -q '^commanded_interrupt_delivered_as_apic_fixed_vector=true$' "$out/result"
-          grep -q '^zero_retirement=true$' "$out/result"
+          grep -q '^exact_retirement_boundary=true$' "$out/result"
           grep -q '^stock_negative_control=true$' "$out/result"
           grep -q '^real_qemu_patch_apply_clean=true$' "$out/result"
           grep -q '^patched_header_positive_control=true$' "$out/result"

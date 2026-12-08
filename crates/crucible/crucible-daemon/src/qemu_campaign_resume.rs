@@ -78,6 +78,7 @@ pub(crate) struct QemuExactResumeBasis<'a> {
     pub(crate) source: &'a ScenarioDefForm,
     pub(crate) initial: &'a Configuration,
     pub(crate) post_selection: Option<&'a Configuration>,
+    pub(crate) signal_fault_replay: Option<&'a crucible_engine::SignalFaultCampaignReplayPlan>,
 }
 
 impl<'a> QemuExactResumeBasis<'a> {
@@ -93,7 +94,19 @@ impl<'a> QemuExactResumeBasis<'a> {
             source,
             initial,
             post_selection,
+            signal_fault_replay: None,
         }
+    }
+
+    /// Attaches the authenticated campaign fault-branch replay plan for the
+    /// resumed configuration so exact network-fault restore validates against
+    /// the checkpoint's branch identity.
+    pub(crate) const fn with_signal_fault_replay(
+        mut self,
+        replay: &'a crucible_engine::SignalFaultCampaignReplayPlan,
+    ) -> Self {
+        self.signal_fault_replay = Some(replay);
+        self
     }
 }
 
@@ -465,7 +478,8 @@ where
             .authenticate_resume_boundary(
                 &self.checkpoints,
                 checkpoint,
-                QemuExactResumeBasis::new(&scenario, input.scenario(), initial, post_selection),
+                QemuExactResumeBasis::new(&scenario, input.scenario(), initial, post_selection)
+                    .with_signal_fault_replay(input.signal_fault_replay()),
                 context,
             )
             .map_err(map_resume_lifecycle_failure)
@@ -546,7 +560,8 @@ where
             .start_resume_lifecycle(
                 &self.checkpoints,
                 checkpoint,
-                QemuExactResumeBasis::new(&scenario, input.scenario(), initial, post_selection),
+                QemuExactResumeBasis::new(&scenario, input.scenario(), initial, post_selection)
+                    .with_signal_fault_replay(input.signal_fault_replay()),
                 context,
             )
             .map_err(map_resume_lifecycle_failure)?;

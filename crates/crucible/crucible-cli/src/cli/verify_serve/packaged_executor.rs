@@ -283,6 +283,22 @@ pub(super) fn prepare_cli_packaged_executor(
     let hot_fork = deployment_hot_fork_policy(&deployment, lifecycle)?;
     let guest_selectable_diagnostics =
         deployment_guest_selectable_boundary_diagnostics(&deployment)?;
+    // Packaged campaigns bound attempts by explicit stop conditions, policy
+    // virtual timeouts, and quantum budgets; keep the lifecycle safety ceiling
+    // above multi-second workloads (e.g., 240-request Envoy failover flights)
+    // instead of clamping them to the 5 s single-guest CLI default.
+    const PACKAGED_CAMPAIGN_MIN_RUN_CEILING_TICKS: u64 = 60_000_000_000_000;
+    let lifecycle = if lifecycle.signal_artifacts().is_none() {
+        lifecycle
+            .clone()
+            .with_signal_artifacts(std::sync::Arc::new(crucible_engine::MemoryDagStore::new()))
+    } else {
+        lifecycle.clone()
+    };
+    let run_ceiling = lifecycle
+        .run_ceiling_ticks()
+        .max(PACKAGED_CAMPAIGN_MIN_RUN_CEILING_TICKS);
+    let lifecycle = lifecycle.with_run_ceiling_ticks(run_ceiling);
     let mut config = crucible_daemon::PackagedQemuExecutorConfig::new(
         campaigns,
         endpoint,
@@ -295,7 +311,7 @@ pub(super) fn prepare_cli_packaged_executor(
         deployment.host_architecture,
         deployment.qemu_profile,
         store_namespace,
-        lifecycle.clone(),
+        lifecycle,
         host,
     )
     .map_err(|error| serve_error(format!("campaign executor configuration error: {error}")))?;

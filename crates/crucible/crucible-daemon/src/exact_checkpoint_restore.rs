@@ -136,6 +136,17 @@ impl InstalledProductionAttemptCheckpoint {
             .take()
             .map(DecodedProductionExactCheckpoint::into_node_restore_admissions)
     }
+
+    /// Consumes this installed checkpoint and yields its decoded production state.
+    pub(crate) fn into_decoded(
+        self,
+    ) -> Result<DecodedProductionExactCheckpoint, ProductionAttemptCheckpointRestoreError> {
+        self.decoded.ok_or(
+            ProductionAttemptCheckpointRestoreError::ClosureIdentityMismatch {
+                checkpoint: self.checkpoint,
+            },
+        )
+    }
 }
 
 mod guarded_replay;

@@ -7,9 +7,10 @@ use super::*;
 ///
 /// The timer deadline lives in QEMU's virtual-clock domain. The device
 /// completion and inbound deadlines already use aggregate icount units. While
-/// device I/O holds without a completion deadline, timers are suppressed and
-/// the node freezes at the scheduler ceiling. Otherwise the earliest deadline
-/// wins, with ties resolved in device, timer, inbound order.
+/// device I/O holds without a completion deadline, timers and inbound network
+/// deliveries are suppressed so the node freezes at the scheduler ceiling until
+/// the host publishes a completion deadline or releases the hold. Otherwise the
+/// earliest deadline wins, with ties resolved in device, timer, inbound order.
 ///
 /// # Errors
 ///
@@ -42,12 +43,17 @@ pub fn compute_idle_wake_plan(
     } else {
         None
     };
-    let effective_timer_deadline_icount =
-        if device_io_holding_ticks && device_completion_deadline_tick.is_none() {
-            None
-        } else {
-            timer_deadline_icount
-        };
+    let device_io_frozen = device_io_holding_ticks && device_completion_deadline_tick.is_none();
+    let effective_timer_deadline_icount = if device_io_frozen {
+        None
+    } else {
+        timer_deadline_icount
+    };
+    let effective_inbound_delivery_icount = if device_io_frozen {
+        None
+    } else {
+        inbound_delivery_icount
+    };
 
     let mut earliest: Option<(u64, IdleWakeCause)> = None;
     merge_earlier_wake(
@@ -62,7 +68,7 @@ pub fn compute_idle_wake_plan(
     );
     merge_earlier_wake(
         &mut earliest,
-        inbound_delivery_icount,
+        effective_inbound_delivery_icount,
         IdleWakeCause::InboundFrame,
     );
 

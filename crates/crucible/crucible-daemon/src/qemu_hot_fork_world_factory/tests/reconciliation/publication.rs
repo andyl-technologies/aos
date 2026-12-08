@@ -41,7 +41,9 @@ fn short_source_horizon_refuses_budget_before_guest_choice_handoff() {
         runner.try_execute(&input, &context),
         Err(AttemptWorkerFailure::Terminal(
             QemuHotForkWorldExecutionRunnerError::Driver(
-                crate::QemuFreshModeledDriverError::ResourceRefusal(_)
+                crate::QemuFreshModeledDriverError::Scheduler(
+                    crucible_engine::SchedulerError::BoundaryViolation { .. }
+                )
             )
         ))
     ));

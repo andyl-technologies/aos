@@ -37,6 +37,7 @@ pub(crate) fn run_finding_bundle_fork_write(
         .build()?;
     runtime.block_on(async {
         let _private_guard = prepared.private;
+        let _guests = prepared.guests;
         let transport = midpoint::private_midpoint_transport(_private_guard.path())?;
         let checkpoint_id = prepared.midpoint.checkpoint();
         let checkpoint_identity = prepared.midpoint.loaded_checkpoint().production_identity();
@@ -60,11 +61,14 @@ pub(crate) fn run_finding_bundle_fork_write(
             RpcMutualTlsConfig::from_pem(transport.ca_pem, transport.client_identity_pem),
         )
         .map_err(control_client_error)?;
+        let lifecycle = prepared
+            .lifecycle
+            .with_authorized_debug_gdbstubs_for_all_nodes("127.0.0.1:0", &policy);
         let sessions = prepared
             .midpoint
             .admit_guarded_debug_session_pair(
                 prepared.checkpoints,
-                prepared.lifecycle,
+                lifecycle,
                 prepared.host,
                 prepared.resources,
             )
@@ -257,9 +261,19 @@ async fn prove_register_write(
         .ok_or_else(|| backend_error("selected GDB register has no writable bytes"))?;
     *low ^= args.xor_mask;
 
-    // An already-open relay retains its original read-only access mode.
+    // An already-open relay retains its original read-only access mode, and
+    // closing the relay releases its controller holder lease. Re-acquire the
+    // controller lease on the branch session before recording the fork and
+    // opening the writable relay.
     client
         .close_debug_relay(branch, &branch_access, branch_relay)
+        .await
+        .map_err(control_client_error)?;
+    let branch_access = client
+        .acquire_debug_controller(
+            branch,
+            &crucible_control_client::DebugControllerAcquisition::new(),
+        )
         .await
         .map_err(control_client_error)?;
     let report = sessions
@@ -323,20 +337,13 @@ async fn prove_register_write(
             ));
         }
     }
+    // Closing each relay releases its controller holder lease on the server.
     client
         .close_debug_relay(branch, &branch_access, writable_relay)
         .await
         .map_err(control_client_error)?;
     client
         .close_debug_relay(canonical, &canonical_access, canonical_relay)
-        .await
-        .map_err(control_client_error)?;
-    client
-        .release_debug_controller(branch, &branch_access)
-        .await
-        .map_err(control_client_error)?;
-    client
-        .release_debug_controller(canonical, &canonical_access)
         .await
         .map_err(control_client_error)?;
 

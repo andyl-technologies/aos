@@ -104,6 +104,16 @@ pub trait QemuModeledAttemptLifecycle {
         ))
     }
 
+    /// Notifies the lifecycle owner of a non-terminal quantum boundary so
+    /// optional pre-failure exact retention can capture once quiescence holds.
+    fn observe_pre_failure_checkpoint_boundary(
+        &mut self,
+        _configuration: &Configuration,
+        _discoveries: &BTreeMap<crucible_campaign::ChoiceOpportunityId, ChoiceDiscovery>,
+        _event_count: u64,
+    ) {
+    }
+
     /// Reads one live VM's exact marker park, if present.
     ///
     /// # Errors
@@ -131,6 +141,22 @@ pub trait QemuModeledAttemptLifecycle {
     ) -> Result<(), SchedulerError> {
         Err(SchedulerError::BoundaryViolation {
             message: String::from("campaign marker release is unavailable"),
+        })
+    }
+
+    /// Commits one default atomic network-fault branch at a parked all-VM barrier.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the default branch cannot be installed, released,
+    /// and applied to the scheduler frontier.
+    fn apply_default_network_fault_branch(
+        &mut self,
+        _branch: &crucible_engine::NetworkFaultCampaignBranch,
+        _nodes: &BTreeSet<NodeId>,
+    ) -> Result<Vec<SchedulerEventLogEntry>, SchedulerError> {
+        Err(SchedulerError::BoundaryViolation {
+            message: String::from("default network-fault selection is unavailable"),
         })
     }
 
@@ -171,6 +197,11 @@ pub trait QemuModeledAttemptLifecycle {
         &mut self,
     ) -> Result<Vec<QemuNodeSelectablePendingRequest>, SchedulerError>;
 
+    /// Reports whether a canonical committed guest stop awaits explicit release.
+    fn has_held_host_stop(&self) -> bool {
+        false
+    }
+
     /// Projects a retained guest pause into the shared scheduler clock.
     ///
     /// # Errors
@@ -210,6 +241,22 @@ pub trait QemuModeledAttemptLifecycle {
     /// Returns the number of guest frames not yet globally committed.
     #[must_use]
     fn pending_network_output_count(&self) -> usize;
+
+    /// Returns the number of retained pending network outputs not yet admitted
+    /// and deferred beyond the committed frontier by the fault adapter.
+    #[must_use]
+    fn unadmitted_pending_network_output_count(&self) -> usize {
+        self.pending_network_output_count()
+    }
+
+    /// Reports whether the authoritative scheduler has reached its virtual-time run ceiling.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SchedulerError`] when live scheduler clocks cannot be read consistently.
+    fn reached_time_limit(&self) -> Result<bool, SchedulerError> {
+        Ok(false)
+    }
 
     /// Samples one node's concrete execution fingerprint for diagnostics.
     ///
@@ -273,6 +320,20 @@ impl QemuModeledAttemptLifecycle for QemuFreshAttemptLifecycle<'_> {
         QemuFreshAttemptLifecycle::exact_checkpoint_refusal(self)
     }
 
+    fn observe_pre_failure_checkpoint_boundary(
+        &mut self,
+        configuration: &Configuration,
+        discoveries: &BTreeMap<crucible_campaign::ChoiceOpportunityId, ChoiceDiscovery>,
+        event_count: u64,
+    ) {
+        QemuFreshAttemptLifecycle::observe_pre_failure_checkpoint_boundary(
+            self,
+            configuration,
+            discoveries,
+            event_count,
+        );
+    }
+
     fn parked_campaign_marker(
         &mut self,
         node: &NodeId,
@@ -287,6 +348,14 @@ impl QemuModeledAttemptLifecycle for QemuFreshAttemptLifecycle<'_> {
         selected: ContentHash,
     ) -> Result<(), SchedulerError> {
         QemuFreshAttemptLifecycle::release_parked_campaign_marker(self, node, marker, selected)
+    }
+
+    fn apply_default_network_fault_branch(
+        &mut self,
+        branch: &crucible_engine::NetworkFaultCampaignBranch,
+        nodes: &BTreeSet<NodeId>,
+    ) -> Result<Vec<SchedulerEventLogEntry>, SchedulerError> {
+        QemuFreshAttemptLifecycle::apply_default_network_fault_branch(self, branch, nodes)
     }
 
     fn campaign_marker_release_committed(
@@ -306,6 +375,10 @@ impl QemuModeledAttemptLifecycle for QemuFreshAttemptLifecycle<'_> {
         &mut self,
     ) -> Result<Vec<QemuNodeSelectablePendingRequest>, SchedulerError> {
         QemuFreshAttemptLifecycle::drain_pending_selectable_requests(self)
+    }
+
+    fn has_held_host_stop(&self) -> bool {
+        QemuFreshAttemptLifecycle::has_held_host_stop(self)
     }
 
     fn pending_selectable_request_time(
@@ -330,6 +403,14 @@ impl QemuModeledAttemptLifecycle for QemuFreshAttemptLifecycle<'_> {
 
     fn pending_network_output_count(&self) -> usize {
         QemuFreshAttemptLifecycle::pending_network_output_count(self)
+    }
+
+    fn unadmitted_pending_network_output_count(&self) -> usize {
+        QemuFreshAttemptLifecycle::unadmitted_pending_network_output_count(self)
+    }
+
+    fn reached_time_limit(&self) -> Result<bool, SchedulerError> {
+        QemuFreshAttemptLifecycle::reached_time_limit(self)
     }
 
     fn sample_fingerprint(&mut self, node: NodeId) -> Result<FingerprintSample, SchedulerError> {

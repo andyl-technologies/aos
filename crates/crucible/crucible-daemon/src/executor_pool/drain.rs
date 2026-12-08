@@ -9,11 +9,11 @@
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
-use crate::{AssignmentLedger, AttemptAdmissionValidator, CheckpointRequestOutcome};
+use crate::{AssignmentLedger, AttemptAdmissionValidator};
 
 use super::{
     LocalExecutorPoolReport, LocalExecutorPoolShutdownError, LocalExecutorWorkerPool,
-    POOL_DRAINING, POOL_RUNNING, WORKER_RETRY_INTERVAL, WORKER_SHUTDOWN_WAIT,
+    WORKER_RETRY_INTERVAL, WORKER_SHUTDOWN_WAIT,
 };
 
 /// Default budget to wait for active runs to checkpoint-drain to `Paused(Raw)`.
@@ -108,42 +108,24 @@ where
     where
         F: FnOnce() -> Result<usize, E>,
     {
-        let _ = self.service.shared.state.compare_exchange(
-            POOL_RUNNING,
-            POOL_DRAINING,
-            Ordering::AcqRel,
-            Ordering::Acquire,
-        );
-        self.service.shared.ready.notify_all();
-
-        let checkpoint_requested = {
-            let mut executor = self
-                .service
+        let requested_now = self.service.shared.begin_drain()?;
+        let recorded = usize::try_from(
+            self.service
                 .shared
-                .executor
-                .lock()
-                .map_err(|_| LocalExecutorPoolShutdownError::SupervisorPoisoned)?;
-            self.service.shared.bump_ownership_revision();
-            match executor
-                .supervisor_mut()
-                .request_checkpoint_for_all_active()
-            {
-                Ok(outcomes) => outcomes
-                    .into_iter()
-                    .filter(|(_, _, outcome)| {
-                        matches!(
-                            outcome,
-                            CheckpointRequestOutcome::Requested
-                                | CheckpointRequestOutcome::AlreadyRequested
-                                | CheckpointRequestOutcome::Publishing { .. }
-                        )
-                    })
-                    .count(),
-                Err(_) => 0,
-            }
-        };
+                .counters
+                .drain_checkpoint_requests
+                .load(Ordering::Acquire),
+        )
+        .unwrap_or(requested_now);
+        let checkpoint_requested = requested_now.max(recorded);
 
-        let deadline = Instant::now().checked_add(policy.checkpoint_timeout);
+        let drain_started = self
+            .service
+            .shared
+            .completion
+            .drain_started_at()
+            .unwrap_or_else(Instant::now);
+        let deadline = drain_started.checked_add(policy.checkpoint_timeout);
         let mut drained_within_timeout = false;
         loop {
             let active_in_flight = {

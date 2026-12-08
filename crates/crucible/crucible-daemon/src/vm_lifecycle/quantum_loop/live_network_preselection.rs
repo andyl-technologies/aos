@@ -3,7 +3,7 @@
 use super::*;
 
 impl ProductionVmLifecycleLoop {
-    pub(super) fn finish_quantum_after_backend(
+    pub(in crate::vm_lifecycle) fn finish_quantum_after_backend(
         &mut self,
         mut outcome: QuantumOutcome,
         prefix: PendingLiveNetworkPrefix,
@@ -24,15 +24,16 @@ impl ProductionVmLifecycleLoop {
             .map_err(|_| SchedulerError::BoundaryViolation {
                 message: String::from("production fault observation journal lock is poisoned"),
             })?;
-        let storage_observations = queued.drain_ready(
-            self.authority
-                .inner
-                .loop_impl()
-                .condition_event_log_prefix()
-                .point()
-                .at()
-                .ticks,
-        );
+        let prefix_at = self
+            .authority
+            .inner
+            .loop_impl()
+            .condition_event_log_prefix()
+            .point()
+            .at();
+        let storage_observations = queued.drain_ready(prefix_at.ticks);
+        let io_completions = queued.drain_ready_io_completions(outcome.frontier.max(prefix_at));
+        drop(queued);
         if !storage_observations.is_empty() {
             let append = self
                 .authority
@@ -41,7 +42,14 @@ impl ProductionVmLifecycleLoop {
                 .append_fault_observations(storage_observations)?;
             merge_event_log_append(&mut outcome, append);
         }
-        drop(queued);
+        if !io_completions.is_empty() {
+            let append = self
+                .authority
+                .inner
+                .loop_impl_mut()
+                .append_observable_events(io_completions)?;
+            merge_event_log_append(&mut outcome, append);
+        }
 
         let pending_search_choices = self
             .arena

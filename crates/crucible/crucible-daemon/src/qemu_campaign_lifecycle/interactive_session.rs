@@ -5,8 +5,19 @@
 //! opens the Linux process and storage allocator, then transfers the composed
 //! attempt guard into the lifecycle node launcher.
 
-use crate::{ProductionVmLifecycleConfig, ProductionVmLifecycleLoop};
+use std::sync::{Arc, Mutex};
+
+use crate::crucible_qemu_session::{
+    QemuAttemptResourceGuardBeginFailure, QemuAttemptResourceGuardFactory,
+};
+use crate::qemu_lifecycle_launcher::{
+    DebugReplayCandidateFactory, QemuAttemptProductionVmNodeLauncher,
+};
+use crate::{
+    ProductionVmLifecycleConfig, ProductionVmLifecycleLoop, QemuAttemptGenerationResourceOwner,
+};
 use crucible_campaign::{AttemptResourceLimits, ExactCheckpointId, ExecutionRetentionIntent};
+use crucible_control_api::LifecycleApiError;
 use crucible_engine::{Configuration, ScenarioDef, ScenarioDefForm};
 use crucible_qemu_host::{LinuxQemuAttemptHostConfig, QemuVmRealizationError};
 use thiserror::Error;
@@ -68,7 +79,11 @@ pub fn build_guarded_interactive_qemu_session(
 
     let host = LinuxQemuAttemptHostResourceFactory::open(host_config)
         .map_err(InteractiveQemuSessionError::Host)?;
-    let resource_guards = ComposedQemuAttemptResourceGuardFactory::new(host);
+    let resource_guards = SharedInteractiveResourceGuardFactory::new(
+        ComposedQemuAttemptResourceGuardFactory::new(host),
+    );
+    let replay_factory =
+        resource_guards.replay_candidate_factory(resources, source.world().vm_nodes().len());
     let context = AttemptExecutionContext::new(
         resources,
         ExecutionRetentionIntent::Discard,
@@ -77,7 +92,8 @@ pub fn build_guarded_interactive_qemu_session(
         crucible_campaign::AttemptRetentionPolicyDisposition::Disabled,
     );
     let mut factory =
-        QemuAttemptProductionVmLifecycleFactory::new(lifecycle_config, resource_guards);
+        QemuAttemptProductionVmLifecycleFactory::new(lifecycle_config, resource_guards)
+            .with_replay_candidate_factory(replay_factory);
 
     factory
         .begin_fresh(scenario, source, &context)
@@ -115,7 +131,11 @@ pub fn build_guarded_resumed_qemu_session(
 
     let host = LinuxQemuAttemptHostResourceFactory::open(host_config)
         .map_err(InteractiveQemuSessionError::Host)?;
-    let resource_guards = ComposedQemuAttemptResourceGuardFactory::new(host);
+    let resource_guards = SharedInteractiveResourceGuardFactory::new(
+        ComposedQemuAttemptResourceGuardFactory::new(host),
+    );
+    let replay_factory =
+        resource_guards.replay_candidate_factory(resources, source.world().vm_nodes().len());
     let context = AttemptExecutionContext::new(
         resources,
         ExecutionRetentionIntent::Discard,
@@ -123,18 +143,95 @@ pub fn build_guarded_resumed_qemu_session(
         ExecutionCheckpointRequest::default(),
         crucible_campaign::AttemptRetentionPolicyDisposition::Disabled,
     )
-    .with_resume_checkpoint(Some(checkpoint));
+    .with_resume_checkpoint(Some(checkpoint))
+    .install_selected_checkpoint(Some(
+        crate::executor_supervisor::SelectedExactCheckpointRoot::after_authenticated_resume_handle(
+            checkpoint,
+        ),
+    ));
     let mut factory =
-        QemuAttemptProductionVmLifecycleFactory::new(lifecycle_config, resource_guards);
+        QemuAttemptProductionVmLifecycleFactory::new(lifecycle_config, resource_guards)
+            .with_replay_candidate_factory(replay_factory);
 
     factory
-        .begin_resume(
+        .begin_resume_interactive_savepoint(
             checkpoints,
             checkpoint,
             QemuExactResumeBasis::new(scenario, source, configuration, None),
             &context,
         )
         .map_err(InteractiveQemuSessionError::Lifecycle)
+}
+
+#[derive(Clone)]
+struct SharedInteractiveResourceGuardFactory {
+    inner: Arc<Mutex<ComposedQemuAttemptResourceGuardFactory<LinuxQemuAttemptHostResourceFactory>>>,
+}
+
+impl SharedInteractiveResourceGuardFactory {
+    fn new(
+        inner: ComposedQemuAttemptResourceGuardFactory<LinuxQemuAttemptHostResourceFactory>,
+    ) -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(inner)),
+        }
+    }
+
+    fn replay_candidate_factory(
+        &self,
+        resources: AttemptResourceLimits,
+        maximum_nodes: usize,
+    ) -> DebugReplayCandidateFactory {
+        let shared = self.clone();
+        Arc::new(move || {
+            let mut guard_factory = shared.clone();
+            let guard = guard_factory
+                .begin(resources, ExecutionCancellation::default(), None)
+                .map_err(|failure| {
+                    let (error, _) = failure.into_parts();
+                    LifecycleApiError::LoopFactory {
+                        message: format!(
+                            "install guarded interactive debugger replay resources: {error}"
+                        ),
+                    }
+                })?;
+            let owner = QemuAttemptGenerationResourceOwner::new(guard, maximum_nodes)?;
+            let next_factory = shared.replay_candidate_factory(resources, maximum_nodes);
+            Ok(Box::new(
+                QemuAttemptProductionVmNodeLauncher::new(owner)
+                    .with_replay_candidate_factory(next_factory),
+            ))
+        })
+    }
+}
+
+impl QemuAttemptResourceGuardFactory for SharedInteractiveResourceGuardFactory {
+    type Guard = <ComposedQemuAttemptResourceGuardFactory<LinuxQemuAttemptHostResourceFactory> as QemuAttemptResourceGuardFactory>::Guard;
+
+    fn begin(
+        &mut self,
+        resources: AttemptResourceLimits,
+        cancellation: ExecutionCancellation,
+        selected_checkpoint: Option<crate::executor_supervisor::SelectedExactCheckpointRoot>,
+    ) -> Result<Self::Guard, QemuAttemptResourceGuardBeginFailure> {
+        let mut inner = match self.inner.lock() {
+            Ok(guard) => guard,
+            Err(_) => {
+                return Err(
+                    QemuAttemptResourceGuardBeginFailure::before_checkpoint_claim(
+                        QemuVmRealizationError::ExecutorUnavailable {
+                            operation: "interactive resource allocator lock",
+                            message: String::from(
+                                "shared interactive resource guard factory lock poisoned",
+                            ),
+                        },
+                        selected_checkpoint,
+                    ),
+                );
+            }
+        };
+        inner.begin(resources, cancellation, selected_checkpoint)
+    }
 }
 
 fn validate_source(

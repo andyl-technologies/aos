@@ -33,7 +33,7 @@ use checkpoint_store::{
     DurableCheckpointLookup, lookup_durable_exact_checkpoint, open_durable_exact_checkpoint_store,
     resolve_save_checkpoint_store_root,
 };
-use execution::execute_local_qemu_campaign;
+use execution::{execute_local_qemu_campaign, execute_local_qemu_campaign_with_cancellation};
 
 /// Returns whether the shared campaign owner can resume this logical checkpoint exactly.
 pub(super) fn guarded_campaign_resume_eligible(
@@ -138,7 +138,11 @@ fn run_local_qemu_direct_exact_resume_workflow(
     host: crucible_daemon::LinuxQemuAttemptHostConfig,
     resources: AttemptResourceLimits,
 ) -> Result<ResumeWorkflowReport, CliError> {
-    let lifecycle = production_qemu_lifecycle_config(backend)?;
+    let artifacts: Arc<dyn crucible_engine::DagStore> =
+        Arc::new(crucible_engine::LocalDagStore::new(&resume_plan.store_root));
+    let lifecycle = production_qemu_lifecycle_config(backend)?
+        .with_world_artifacts(Arc::clone(&artifacts))
+        .with_signal_artifacts(artifacts);
     let resumed_loop = crucible_daemon::build_guarded_resumed_qemu_session(
         checkpoints,
         checkpoint_id,
@@ -182,7 +186,11 @@ fn run_local_qemu_interactive_fallback_resume_workflow(
             ));
         }
     };
-    let lifecycle = production_qemu_lifecycle_config(backend)?;
+    let artifacts: Arc<dyn crucible_engine::DagStore> =
+        Arc::new(crucible_engine::LocalDagStore::new(&resume_plan.store_root));
+    let lifecycle = production_qemu_lifecycle_config(backend)?
+        .with_world_artifacts(Arc::clone(&artifacts))
+        .with_signal_artifacts(artifacts);
     let checkpoint_directory = tempfile::Builder::new()
         .prefix("crucible-interactive-resume-")
         .tempdir()
@@ -276,7 +284,11 @@ fn run_local_qemu_campaign_continuation_workflow(
             ));
         }
     };
-    let lifecycle = production_qemu_lifecycle_config(backend)?;
+    let artifacts: Arc<dyn crucible_engine::DagStore> =
+        Arc::new(crucible_engine::LocalDagStore::new(&resume_plan.store_root));
+    let lifecycle = production_qemu_lifecycle_config(backend)?
+        .with_world_artifacts(Arc::clone(&artifacts))
+        .with_signal_artifacts(artifacts);
     let final_stop = guarded_resume_stop(resume_plan, evidence)?;
     let checkpoint_directory = tempfile::Builder::new()
         .prefix("crucible-campaign-resume-")
@@ -441,7 +453,6 @@ pub(super) fn batch_campaign_run_eligible(plan: &RunInvocationPlan) -> bool {
 
 fn guarded_campaign_execution_shape_eligible(plan: &RunInvocationPlan) -> bool {
     plan.execution_mode == RunExecutionMode::ToCompletion
-        && plan.save_policy == RunSavePolicy::Never
         && plan.startup_commands == [SessionCommandKind::Start, SessionCommandKind::Continue]
         && plan.initial_control_commands == [SessionCommandKind::Query]
         && plan.accepted_interactive_commands.is_empty()
@@ -452,6 +463,7 @@ fn guarded_campaign_execution_shape_eligible(plan: &RunInvocationPlan) -> bool {
 /// Returns whether the shared campaign owner can capture this save exactly.
 pub(super) fn guarded_campaign_save_eligible(plan: &SaveInvocationPlan) -> bool {
     guarded_campaign_save_stop(plan).is_ok()
+        && plan.run_plan.save_policy == RunSavePolicy::Never
         && guarded_campaign_execution_shape_eligible(&plan.run_plan)
 }
 
@@ -490,7 +502,14 @@ pub(super) fn run_local_qemu_campaign_save_workflow(
     let checkpoint_root = resolve_save_checkpoint_store_root(save_plan);
     let checkpoints =
         open_durable_exact_checkpoint_store(&checkpoint_root, resources.maximum_disk_bytes())?;
-    let lifecycle = production_qemu_lifecycle_config(backend)?;
+    let mut lifecycle = production_qemu_lifecycle_config(backend)?;
+    if let Some(store_root) = &run_plan.save_store_root {
+        let artifacts: Arc<dyn crucible_engine::DagStore> =
+            Arc::new(crucible_engine::LocalDagStore::new(store_root));
+        lifecycle = lifecycle
+            .with_world_artifacts(Arc::clone(&artifacts))
+            .with_signal_artifacts(artifacts);
+    }
     let scenario = run_plan.scenario.scenario_form().clone();
     let seed = run_plan
         .request_seed
@@ -1018,7 +1037,16 @@ pub(super) fn run_local_qemu_campaign_workflow(
     ergonomics_plan: Option<&DeterminismErgonomicsPlan>,
     run_plan: &RunInvocationPlan,
 ) -> Result<BackendCommandOutcome, CliError> {
-    let lifecycle = production_qemu_lifecycle_config(backend)?;
+    let mut lifecycle = production_qemu_lifecycle_config(backend)?.with_run_ceiling_ticks(
+        scenario_run_ceiling_ticks(run_plan.scenario.scenario_form()),
+    );
+    if let Some(store_root) = &run_plan.save_store_root {
+        let artifacts: Arc<dyn crucible_engine::DagStore> =
+            Arc::new(crucible_engine::LocalDagStore::new(store_root));
+        lifecycle = lifecycle
+            .with_world_artifacts(Arc::clone(&artifacts))
+            .with_signal_artifacts(artifacts);
+    }
     let campaign = execute_local_qemu_campaign(backend, run_plan, lifecycle)?;
 
     campaign_run_outcome(
@@ -1051,7 +1079,16 @@ pub(super) fn run_local_qemu_interactive_workflow(
         resolve_guarded_campaign_deployment_path(run_plan.campaign_deployment.as_deref())?;
     let deployment = load_campaign_run_deployment(&deployment_path)?;
     let resources = guarded_run_resources(deployment.resources, run_plan.max_quanta)?;
-    let lifecycle = production_qemu_lifecycle_config(backend)?;
+    let mut lifecycle = production_qemu_lifecycle_config(backend)?.with_run_ceiling_ticks(
+        scenario_run_ceiling_ticks(run_plan.scenario.scenario_form()),
+    );
+    if let Some(store_root) = &run_plan.save_store_root {
+        let artifacts: Arc<dyn crucible_engine::DagStore> =
+            Arc::new(crucible_engine::LocalDagStore::new(store_root));
+        lifecycle = lifecycle
+            .with_world_artifacts(Arc::clone(&artifacts))
+            .with_signal_artifacts(artifacts);
+    }
     let host = deployment.host;
     let control_plane = LifecycleControlPlane::new_with_fallible_source_factory(
         "crucible-cli-interactive-qemu",
@@ -1095,13 +1132,15 @@ pub(super) fn run_local_qemu_interactive_workflow(
     Ok(outcome)
 }
 
-/// Runs one local-QEMU reduction and returns its authenticated campaign report.
+/// Runs one local-QEMU reduction with an optional caller-owned cancellation handle.
 pub(crate) fn run_local_qemu_campaign_report(
     backend: &ResolvedLocalBackend,
     run_plan: &RunInvocationPlan,
     lifecycle: crucible_daemon::ProductionVmLifecycleConfig,
+    cancellation: Option<crucible_daemon::ExecutionCancellation>,
 ) -> Result<RunWorkflowReport, CliError> {
-    let campaign = execute_local_qemu_campaign(backend, run_plan, lifecycle)?;
+    let campaign =
+        execute_local_qemu_campaign_with_cancellation(backend, run_plan, lifecycle, cancellation)?;
     let (status, terminal_outcome) = campaign_terminal_status(run_plan, &campaign)?;
     campaign_run_report(run_plan, &campaign, terminal_outcome, status)
 }
@@ -1209,8 +1248,13 @@ fn campaign_run_outcome(
     let configuration = campaign.terminal_configuration();
     let (status, terminal_outcome) = campaign_terminal_status(run_plan, &campaign)?;
     let report = campaign_run_report(run_plan, &campaign, terminal_outcome, status)?;
-    let mut outcome =
-        finish_run_workflow_outcome(thin_plan, backend_plan, ergonomics_plan, run_plan, report)?;
+    let mut outcome = finish_run_workflow_outcome_without_artifact(
+        thin_plan,
+        backend_plan,
+        ergonomics_plan,
+        run_plan,
+        &report,
+    )?;
     append_qemu_control_plane_execution_proof(&mut outcome, backend, "run-campaign-default-path");
     outcome.stdout.push(format!(
         "campaign-run\tcampaign={}\tsnapshot={}\tobservation={}\tconfiguration={}\tstop={}\tattempts={}\tdefaults={}",
@@ -1262,6 +1306,15 @@ fn campaign_run_outcome(
         ),
     });
     outcome.canonical_log_digest = canonical_log_digest(&outcome.canonical_log);
+    // Build the reproduction artifact after appending the campaign canonical log
+    // entries so `--trace` and `replay --check` observe byte-identical traces.
+    attach_run_reproduction_artifact(
+        backend_plan,
+        ergonomics_plan,
+        run_plan,
+        &report,
+        &mut outcome,
+    )?;
     Ok(outcome)
 }
 
@@ -1330,13 +1383,27 @@ pub(crate) fn campaign_run_report(
     terminal_outcome: OutcomeKind,
     status: BackendCommandStatus,
 ) -> Result<RunWorkflowReport, CliError> {
-    campaign_run_report_with_state(
+    let mut report = campaign_run_report_with_state(
         campaign,
         terminal_outcome,
         status,
         terminal_final_state(run_plan, Some(terminal_outcome)),
         run_plan.watch_streams_live_status,
-    )
+    )?;
+    let needs_outcome_savepoint = match run_plan.save_policy {
+        RunSavePolicy::Always => true,
+        RunSavePolicy::OnFail => status.is_non_passing(),
+        RunSavePolicy::Never => false,
+    };
+    if needs_outcome_savepoint {
+        let checkpoint = recorded_checkpoint_for_configuration(
+            campaign.terminal_configuration(),
+            campaign.evidence().frontier(),
+        )
+        .map_err(|error| campaign_run_error("build recorded logical terminal savepoint", error))?;
+        report.terminal_savepoint = Some(checkpoint.id);
+    }
+    Ok(report)
 }
 
 fn campaign_run_report_with_state(
@@ -1518,8 +1585,25 @@ fn campaign_state_label(state: CampaignState) -> String {
     }
 }
 
-fn campaign_run_error(context: &str, error: impl fmt::Display) -> CliError {
-    backend_error(format!("campaign default run could not {context}: {error}"))
+pub(crate) fn format_error_chain(error: &(dyn std::error::Error + 'static)) -> String {
+    let mut message = error.to_string();
+    let mut current = error.source();
+    while let Some(source) = current {
+        let detail = source.to_string();
+        if !message.contains(&detail) {
+            message.push_str(": ");
+            message.push_str(&detail);
+        }
+        current = source.source();
+    }
+    message
+}
+
+fn campaign_run_error(context: &str, error: impl std::error::Error + 'static) -> CliError {
+    backend_error(format!(
+        "campaign default run could not {context}: {}",
+        format_error_chain(&error)
+    ))
 }
 
 #[cfg(test)]

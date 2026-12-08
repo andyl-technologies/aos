@@ -239,8 +239,19 @@ impl<L: QuantumLoop> Engine<L> {
                     self.active_step = None;
                     self.debug_branch_required = false;
                     self.debug_attach = None;
-                    self.debug_coordinator.detached();
                     self.enter_stopped(TerminalCause::OperatorStop)?;
+                    Ok(self.snapshot())
+                }
+            }
+            SessionCommand::Teardown => {
+                if matches!(self.state, EngineState::Stopped { .. }) {
+                    Ok(self.snapshot())
+                } else {
+                    self.pending_control.clear();
+                    self.active_step = None;
+                    self.debug_branch_required = false;
+                    self.debug_attach = None;
+                    self.enter_stopped_without_checkpoint(TerminalCause::OperatorStop)?;
                     Ok(self.snapshot())
                 }
             }
@@ -309,9 +320,11 @@ impl<L: QuantumLoop> Engine<L> {
                     let debug_runtime = if needs_debug_genesis
                         && let Some(genesis) = debug_genesis.as_deref().cloned()
                     {
-                        candidate_graph = TemporalGraph::empty()
-                            .with_baked_genesis(&self.configuration.def, genesis)?;
-                        candidate_graph.resume(&self.configuration)?.runtime
+                        candidate_graph = TemporalGraph::empty();
+                        candidate_graph.hydrate_standalone_snapshot_from_genesis(
+                            &self.configuration,
+                            &genesis,
+                        )?
                     } else {
                         runtime.clone()
                     };
@@ -436,8 +449,12 @@ impl<L: QuantumLoop> Engine<L> {
                             });
                         }
                         let mut candidate_graph = self.graph.clone();
-                        let report = candidate_graph
-                            .debug_non_canonical_branch(&attach, request, event_log)?;
+                        let report = candidate_graph.debug_non_canonical_branch_at_sequence(
+                            &attach,
+                            request,
+                            event_log,
+                            usize_to_u64(self.event_log_len),
+                        )?;
                         let entries = report
                             .event_log_with_fork_marker
                             .iter()

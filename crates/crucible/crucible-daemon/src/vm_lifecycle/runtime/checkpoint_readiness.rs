@@ -348,9 +348,15 @@ impl ProductionVmLifecycleLoop {
         if self.transients.pending_held_host_outcomes.is_some() {
             return Some(NotReady::HeldHostOutcomes);
         }
-        // Capture refuses a held stop and its peers' RUN plans because no
-        // exact checkpoint carries them; readiness must not claim otherwise.
-        if self.authority.inner.has_unsettled_host_continuation() {
+        // Capture refuses a held stop with unpublished peer RUNs or a poisoned
+        // continuation; clean zero-peer GuestSelectable stops are faithfully
+        // carried by VMState + shmem, and campaign marker parks hold no
+        // continuation.
+        if self
+            .authority
+            .inner
+            .has_non_checkpointable_host_continuation()
+        {
             return Some(NotReady::UnsettledHostContinuation);
         }
         // A World-network preselection is published by thin replay from an
@@ -370,7 +376,11 @@ impl ProductionVmLifecycleLoop {
         if !self.arena.signal_fault_branches.is_empty() {
             return Some(NotReady::SignalFaultBranches);
         }
-        if self.authority.inner.pending_network_output_count() != 0 {
+        if self
+            .authority
+            .inner
+            .has_unadmitted_pending_network_outputs()
+        {
             return Some(NotReady::PendingNetworkOutputs);
         }
         None

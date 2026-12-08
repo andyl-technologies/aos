@@ -148,7 +148,27 @@ impl SingleScheduler {
     /// Returns live World-network frontiers captured in execution order.
     #[must_use]
     pub fn search_frontiers(&self) -> &[SearchRuntimeFrontier] {
-        &self.search_frontiers
+        self.search_frontiers.as_slice()
+    }
+
+    /// Returns the number of captured search frontiers without materializing a flat slice.
+    #[must_use]
+    pub const fn search_frontiers_len(&self) -> usize {
+        self.search_frontiers.len()
+    }
+
+    /// Returns the captured search frontier at `index`, if in bounds.
+    #[must_use]
+    pub fn search_frontier(&self, index: usize) -> Option<&SearchRuntimeFrontier> {
+        self.search_frontiers.get(index)
+    }
+
+    /// Iterates over captured search frontiers in execution order without materializing a flat slice.
+    pub fn search_frontiers_iter(
+        &self,
+    ) -> impl Iterator<Item = &SearchRuntimeFrontier> + DoubleEndedIterator + ExactSizeIterator + '_
+    {
+        self.search_frontiers.iter()
     }
 
     /// Records finite signal-fault choices at their pre-evaluation boundary.

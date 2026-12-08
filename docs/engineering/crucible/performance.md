@@ -282,8 +282,7 @@ to be false must be disabled, not tolerance-banded.
 - **Fingerprint digest offload.** The plugin copies writable RAM and the
   admitted read-only projection into sealed descriptors while the exact
   boundary is held, then a bounded worker thread
-  (`crucible-fingerprint-digest`, in
-  `crates/crucible/crucible-qemu-plugin/src/runtime/live_callbacks/fingerprint_worker.rs`)
+  (`crucible-fingerprint-digest` in `crates/crucible/crucible-qemu-plugin/src/runtime/`)
   hashes and publishes them after the guest resumes. The digest must equal
   hashing the bytes at the boundary, and every authenticated on-demand request
   still publishes at its exact coordinate. Dropping requests to save time is

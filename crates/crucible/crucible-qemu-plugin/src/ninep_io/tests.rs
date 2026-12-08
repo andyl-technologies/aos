@@ -106,6 +106,7 @@ fn ninep_io_state_binds_reserved_9p_rings() {
     assert_eq!(ninep.ninep_slot(), NINEP_IO_SLOT_U32);
     assert_eq!(ninep.outbound_ring_index(), outbound.index);
     assert_eq!(ninep.inbound_ring_index(), inbound.index);
+    assert_eq!(ninep.next_request_id(), 0);
 
     let wrong = DirectedRing {
         index: outbound.index,
@@ -185,6 +186,42 @@ fn ninep_submit_encodes_raw_message_stamps_icount_and_holds_burst() {
     assert_eq!(header.write_index(), 1);
     assert_frame(&ring.entries[0], 77, 2, 0);
     assert_eq!(ring.entries[0].payload(), Ok(&b"Tread"[..]));
+}
+
+#[test]
+fn ninep_io_restore_next_request_id_continues_exact_sequence() {
+    let layout = layout();
+    let (outbound_desc, inbound_desc) = ninep_rings(layout, 1);
+    let ninep =
+        PluginNinePIo::from_directed_rings_with_next_request_id(1, outbound_desc, inbound_desc, 7)
+            .unwrap_or_else(|error| panic!("9p rings should bind with restored id: {error}"));
+    assert_eq!(ninep.next_request_id(), 7);
+
+    ninep.restore_next_request_id(11);
+    assert_eq!(ninep.next_request_id(), 11);
+    ninep.restore_next_request_id(7);
+    assert_eq!(ninep.next_request_id(), 7);
+
+    let slot = NodeSlot::new(KIND_VM);
+    let mut freeze = PluginDeviceIoFreeze::new();
+    let header = RingHeader::new();
+    let mut entries = empty_entries(4);
+    let mut ring = outbound_ring(outbound_desc.index, 1, &header, &mut entries);
+    start_burst(&ninep, &mut freeze, &slot);
+
+    let submit = handle_9p_submit_callback(
+        &ninep,
+        &mut freeze,
+        &slot,
+        &mut ring,
+        77,
+        &NinePRequest::new(b"Tgetattr".to_vec()),
+    )
+    .unwrap_or_else(|error| panic!("restored 9p submit should enqueue: {error}"));
+
+    assert_eq!(submit.request_id(), 7);
+    assert_eq!(ninep.next_request_id(), 8);
+    assert_frame(&ring.entries[0], 77, 1, 7);
 }
 
 #[test]

@@ -1251,6 +1251,36 @@ impl PreparedCampaignLocalService {
         } = self;
         let endpoint_owner_user_id = endpoint.owner_user_id();
         let endpoint_owner_group_id = endpoint.owner_group_id();
+        // Recover durable debug sessions before binding the loopback socket so
+        // clients waiting on socket readiness cannot connect and time out while
+        // multi-VM checkpoint restoration is still in progress.
+        let debug_inventory = Arc::new(
+            crate::CampaignDebugSessionInventory::open(state.debug_session_inventory_path())
+                .map_err(CampaignLocalServiceError::DebugSessionInventory)?,
+        );
+        let debug_controller = if let (Some(lifecycle), Some(executor)) =
+            (campaign_debug_lifecycle, executor.as_ref())
+        {
+            Some(Arc::new(
+                crate::CanonicalCampaignDebugController::new(
+                    Arc::clone(&repository),
+                    executor.campaign_debug_capability(),
+                    lifecycle,
+                    Arc::clone(&debug_inventory),
+                )
+                .map_err(CampaignLocalServiceError::DebugSessionRecovery)?,
+            ))
+        } else if !debug_inventory
+            .records()
+            .map_err(CampaignLocalServiceError::DebugSessionInventory)?
+            .is_empty()
+        {
+            return Err(CampaignLocalServiceError::DebugSessionRecovery(
+                CampaignServiceFailure::Unavailable,
+            ));
+        } else {
+            None
+        };
         let listener = endpoint.bind()?;
         let mut server = CampaignLoopbackServer::from_managed_listener(
             listener,
@@ -1265,27 +1295,8 @@ impl PreparedCampaignLocalService {
         {
             server = server.with_operational_status(operational_status);
         }
-        let debug_inventory = Arc::new(
-            crate::CampaignDebugSessionInventory::open(state.debug_session_inventory_path())
-                .map_err(CampaignLocalServiceError::DebugSessionInventory)?,
-        );
-        if let (Some(lifecycle), Some(executor)) = (campaign_debug_lifecycle, executor.as_ref()) {
-            let controller = crate::CanonicalCampaignDebugController::new(
-                Arc::clone(&repository),
-                executor.campaign_debug_capability(),
-                lifecycle,
-                Arc::clone(&debug_inventory),
-            )
-            .map_err(CampaignLocalServiceError::DebugSessionRecovery)?;
-            server = server.with_debug_control(Arc::new(controller));
-        } else if !debug_inventory
-            .records()
-            .map_err(CampaignLocalServiceError::DebugSessionInventory)?
-            .is_empty()
-        {
-            return Err(CampaignLocalServiceError::DebugSessionRecovery(
-                CampaignServiceFailure::Unavailable,
-            ));
+        if let Some(controller) = debug_controller {
+            server = server.with_debug_control(controller);
         }
         let packaged_scope = executor.as_ref().map(|executor| {
             (
@@ -1579,7 +1590,7 @@ pub enum CampaignLocalServiceError {
     #[error("campaign runtime belongs to another repository instance")]
     RuntimeRepositoryMismatch,
     /// Authenticated campaign-catalog traversal failed during fixed discovery.
-    #[error("campaign runtime catalog authentication failed")]
+    #[error("campaign runtime catalog authentication failed: {0}")]
     CampaignCatalog(#[source] CampaignRepositoryError),
     /// A stored campaign ref could not be represented by the service name grammar.
     #[error("campaign runtime catalog contains an invalid campaign name")]

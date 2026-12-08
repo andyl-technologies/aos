@@ -1011,6 +1011,10 @@ fn hot_fork_restore_replaces_only_the_durable_run_root() {
         block_bindings: blocks,
         ninep_bindings: ninep,
         active_host_io,
+        scheduler_identity: _,
+        hot_fork_scheduler: _,
+        journal_position: _,
+        inherited_exact_ram_rebase: _,
     } = continuation
         .into_restore_parts(generations.clone(), "child-run-state")
         .unwrap_or_else(|error| panic!("restore parts should unpack: {error}"));

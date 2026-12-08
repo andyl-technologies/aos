@@ -4,7 +4,7 @@
 //! binds them to the live process and generation lease, and passes authenticated
 //! identities to the independent file-custody owner. It owns no emulator code.
 
-use super::disk_basis::{NativeDiskSealIdentity, PinnedHotForkDiskFiles};
+use super::disk_basis::{FileStatFingerprint, NativeDiskSealIdentity, PinnedHotForkDiskFiles};
 use super::*;
 use crucible_qemu_host::{
     QmpHotForkBlockSealRequest, QmpHotForkBlockSealState, QmpHotForkBlockSnapshotBinding,
@@ -77,6 +77,32 @@ impl ProductionVmHotForkDiskCustody {
         self.files.current()
     }
 
+    /// Captures current metadata fingerprints for the frozen VMState and
+    /// detached overlay files.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SchedulerError`] when either file can no longer be inspected
+    /// or no longer resolves to its pinned regular inode.
+    pub(super) fn mutable_file_stats(
+        &self,
+    ) -> Result<(FileStatFingerprint, FileStatFingerprint), SchedulerError> {
+        self.files.mutable_file_stats()
+    }
+
+    /// Checks whether the frozen VMState and detached overlay files still
+    /// match the metadata fingerprints recorded after graph authentication.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SchedulerError`] when metadata inspection fails.
+    pub(super) fn mutable_file_stats_match(
+        &self,
+        expected: (FileStatFingerprint, FileStatFingerprint),
+    ) -> Result<bool, SchedulerError> {
+        self.files.mutable_file_stats_match(expected)
+    }
+
     fn native_current(&self, state: &QmpHotForkBlockSealState) -> bool {
         state.qemu_pid() == self.basis().source_pid
             && state.receipt_generation() == self.basis().seal_generation
@@ -91,17 +117,17 @@ impl ProductionVmHotForkDiskCustody {
         process == Some(&self.source_process) && generation == Some(&self.source_generation)
     }
 
-    /// Authenticates the complete frozen native graph before child-file planning.
+    /// Validates that the source process incarnation and generation lease
+    /// still match the original custody binding.
     ///
     /// # Errors
     ///
-    /// Returns an error when original process or lease identity, graph roots or edges,
-    /// or independently retained regular-file contents differ.
-    pub(super) fn authenticate_source_graph(
+    /// Returns [`SchedulerError`] when the source process or generation lease
+    /// changed.
+    pub(super) fn validate_source_identity(
         &self,
-        lifecycle: &mut ProductionVmLifecycleLoop,
+        lifecycle: &ProductionVmLifecycleLoop,
         node: &NodeId,
-        template_generation: u64,
     ) -> Result<(), SchedulerError> {
         if !self.source_identity_current(
             lifecycle
@@ -121,6 +147,22 @@ impl ProductionVmHotForkDiskCustody {
                 "original graph source process or lease is no longer current",
             ));
         }
+        Ok(())
+    }
+
+    /// Authenticates the complete frozen native graph before child-file planning.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when original process or lease identity, graph roots or edges,
+    /// or independently retained regular-file contents differ.
+    pub(super) fn authenticate_source_graph(
+        &self,
+        lifecycle: &mut ProductionVmLifecycleLoop,
+        node: &NodeId,
+        template_generation: u64,
+    ) -> Result<(), SchedulerError> {
+        self.validate_source_identity(lifecycle, node)?;
         let graph = lifecycle
             .authority
             .inner
@@ -667,9 +709,11 @@ mod tests {
             backend_id: 2,
             snapshot_path: "snapshot".into(),
             snapshot_identity: (1, 11),
+            snapshot_stat: None,
             snapshot_content: ContentHash::from_bytes(b"snapshot"),
             boot_path: "boot".into(),
             boot_identity: (1, 12),
+            boot_stat: None,
             boot_content: ContentHash::from_bytes(b"boot"),
             vmstate_path: "vmstate".into(),
             vmstate_identity: (1, 13),

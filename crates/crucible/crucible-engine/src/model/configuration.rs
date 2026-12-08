@@ -528,15 +528,27 @@ impl Decision {
     }
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct ScheduleInner {
-    decisions: Vec<Decision>,
+    decisions: crate::chunked_vec::ChunkedVec<Decision, 128>,
+    app_random_count: u64,
+    selections: crate::chunked_vec::ChunkedVec<SelectionDecision, 32>,
+    rolling_digest: ContentHash,
     cached_hash: std::sync::OnceLock<ContentHash>,
     cached_configuration_hash: std::sync::OnceLock<(ContentHash, Seed, ContentHash)>,
 }
 
 static EMPTY_SCHEDULE_INNER: std::sync::LazyLock<std::sync::Arc<ScheduleInner>> =
-    std::sync::LazyLock::new(|| std::sync::Arc::new(ScheduleInner::default()));
+    std::sync::LazyLock::new(|| {
+        std::sync::Arc::new(ScheduleInner {
+            decisions: crate::chunked_vec::ChunkedVec::new(),
+            app_random_count: 0,
+            selections: crate::chunked_vec::ChunkedVec::new(),
+            rolling_digest: canonical::empty_schedule_rolling_digest(),
+            cached_hash: std::sync::OnceLock::new(),
+            cached_configuration_hash: std::sync::OnceLock::new(),
+        })
+    });
 
 /// A totally ordered sequence of [`Decision`] values with memoized identity caches.
 ///
@@ -574,9 +586,34 @@ impl Schedule {
         if decisions.is_empty() {
             return Self::empty();
         }
+        Self::from_chunked(crate::chunked_vec::ChunkedVec::from_vec(decisions))
+    }
+
+    fn from_chunked(decisions: crate::chunked_vec::ChunkedVec<Decision, 128>) -> Self {
+        if decisions.is_empty() {
+            return Self::empty();
+        }
+        let mut app_random_count = 0_u64;
+        let mut selections = crate::chunked_vec::ChunkedVec::new();
+        let mut rolling_digest = canonical::empty_schedule_rolling_digest();
+        let mut previous: Option<&Decision> = None;
+        for (index, decision) in decisions.iter().enumerate() {
+            if crate::decision::is_app_random_schedule_decision_with_prev(previous, decision) {
+                app_random_count = app_random_count.saturating_add(1);
+            }
+            if let Decision::Selection(selection) = decision {
+                selections.push(selection.clone());
+            }
+            rolling_digest =
+                canonical::advance_schedule_rolling_digest(rolling_digest, index + 1, decision);
+            previous = Some(decision);
+        }
         Self {
             inner: std::sync::Arc::new(ScheduleInner {
                 decisions,
+                app_random_count,
+                selections,
+                rolling_digest,
                 cached_hash: std::sync::OnceLock::new(),
                 cached_configuration_hash: std::sync::OnceLock::new(),
             }),
@@ -618,7 +655,20 @@ impl Schedule {
     /// Returns the decisions in their canonical order.
     #[must_use]
     pub fn decisions(&self) -> &[Decision] {
-        &self.inner.decisions
+        self.inner.decisions.as_slice()
+    }
+
+    /// Iterates over the decisions in canonical order without materializing a flat slice.
+    pub fn iter(
+        &self,
+    ) -> impl Iterator<Item = &Decision> + DoubleEndedIterator + ExactSizeIterator + '_ {
+        self.inner.decisions.iter()
+    }
+
+    /// Returns the decision at `index`, if in bounds.
+    #[must_use]
+    pub fn get(&self, index: usize) -> Option<&Decision> {
+        self.inner.decisions.get(index)
     }
 
     /// Returns the latest virtual-time coordinate carried by recorded decisions.
@@ -663,7 +713,7 @@ impl Schedule {
             return Ok(self.clone());
         }
 
-        Ok(Self::from_vec(self.inner.decisions[..len].to_vec()))
+        Ok(Self::from_chunked(self.inner.decisions.prefix(len)))
     }
 
     /// Returns the suffix after the first `len` decisions.
@@ -683,15 +733,68 @@ impl Schedule {
             return Ok(self.clone());
         }
 
-        Ok(Self::from_vec(self.inner.decisions[len..].to_vec()))
+        Ok(Self::from_vec(
+            self.inner.decisions.iter().skip(len).cloned().collect(),
+        ))
+    }
+
+    /// Returns the number of standardized app-random selection decisions in this schedule.
+    #[must_use]
+    pub fn app_random_count(&self) -> u64 {
+        self.inner.app_random_count
+    }
+
+    /// Returns the number of [`Decision::Selection`] entries in this schedule.
+    #[must_use]
+    pub fn selection_count(&self) -> usize {
+        self.inner.selections.len()
+    }
+
+    /// Iterates over the [`SelectionDecision`] entries in canonical order without
+    /// scanning non-selection decisions or materializing a flat slice.
+    pub fn selections_iter(
+        &self,
+    ) -> impl Iterator<Item = &SelectionDecision> + DoubleEndedIterator + ExactSizeIterator + '_
+    {
+        self.inner.selections.iter()
+    }
+
+    /// Returns the incrementally maintained canonical rolling digest of this schedule.
+    #[must_use]
+    pub(crate) fn rolling_digest(&self) -> ContentHash {
+        self.inner.rolling_digest
     }
 
     /// Returns a new schedule with `decision` appended.
     #[must_use]
     pub fn appended(&self, decision: Decision) -> Self {
+        let app_random_count = self.inner.app_random_count.saturating_add(u64::from(
+            crate::decision::is_app_random_schedule_decision_with_prev(
+                self.inner.decisions.last(),
+                &decision,
+            ),
+        ));
+        let mut selections = self.inner.selections.clone();
+        if let Decision::Selection(selection) = &decision {
+            selections.push(selection.clone());
+        }
+        let rolling_digest = canonical::advance_schedule_rolling_digest(
+            self.inner.rolling_digest,
+            self.inner.decisions.len() + 1,
+            &decision,
+        );
         let mut decisions = self.inner.decisions.clone();
         decisions.push(decision);
-        Self::from_vec(decisions)
+        Self {
+            inner: std::sync::Arc::new(ScheduleInner {
+                decisions,
+                app_random_count,
+                selections,
+                rolling_digest,
+                cached_hash: std::sync::OnceLock::new(),
+                cached_configuration_hash: std::sync::OnceLock::new(),
+            }),
+        }
     }
 
     /// Computes and memoizes the canonical identity of this schedule.

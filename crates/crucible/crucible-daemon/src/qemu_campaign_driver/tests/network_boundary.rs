@@ -4,7 +4,8 @@ use super::*;
 use crucible_engine::NetworkFaultSelectable;
 
 use super::super::network_fault_boundary::{
-    next_network_fault_discovery, validate_phase_marker_coordinate,
+    NetworkFaultMarkerTracker, next_network_fault_discovery,
+    next_network_fault_discovery_with_tracker, validate_phase_marker_coordinate,
 };
 
 #[test]
@@ -73,6 +74,7 @@ struct NetworkBoundaryLifecycle {
     release_proofs: BTreeSet<(NodeId, String, ContentHash)>,
     checkpoint_ready: bool,
     queues_empty: bool,
+    pending_network_outputs: usize,
 }
 
 impl NetworkBoundaryLifecycle {
@@ -83,17 +85,21 @@ impl NetworkBoundaryLifecycle {
     fn parked_with_logical_offset(nodes: &[(&str, u64)], marker: &str, offset: u64) -> Self {
         let parked = nodes
             .iter()
-            .map(|(name, retired)| {
+            .map(|(name, pre_raw)| {
+                let marker_tick = pre_raw * crucible_engine::SIM_TICKS_PER_INSTRUCTION + offset;
+                let physical_tick = marker_tick + crucible_engine::SIM_TICKS_PER_INSTRUCTION;
                 (
                     node(name),
                     QemuParkedCampaignMarker {
                         marker: marker.to_owned(),
-                        marker_icount: Icount { retired: *retired },
+                        marker_icount: Icount {
+                            retired: marker_tick,
+                        },
                         physical_raw_icount: Icount {
-                            retired: retired + 1,
+                            retired: pre_raw + 1,
                         },
                         physical_icount: Icount {
-                            retired: retired + 1 + offset,
+                            retired: physical_tick,
                         },
                     },
                 )
@@ -105,19 +111,23 @@ impl NetworkBoundaryLifecycle {
             release_proofs: BTreeSet::new(),
             checkpoint_ready: true,
             queues_empty: true,
+            pending_network_outputs: 0,
         }
     }
 }
 
 #[test]
-fn ready_marker_with_nonzero_logical_offset_uses_raw_stop_proof() {
+fn ready_marker_with_nonzero_logical_offset_uses_picosecond_stop_proof() {
     let scenario = network_choice_scenario(&["router-a"]);
     let input = input_for_scenario(scenario, StopCondition::NextChoice);
     let configuration = starting_configuration(&input);
     let mut log = EventLog::new();
+    let marker_tick = 10 * crucible_engine::SIM_TICKS_PER_INSTRUCTION + 73;
     let marker = log
         .append_observable_events([ObservableEvent::guest_marker(
-            Icount { retired: 10 },
+            Icount {
+                retired: marker_tick,
+            },
             node("router-a"),
             MarkerId::from_name("fault.transport.ready"),
         )])
@@ -135,10 +145,10 @@ fn ready_marker_with_nonzero_logical_offset_uses_raw_stop_proof() {
             &configuration,
             &[],
             &marker.entries,
-            VirtualTime { ticks: 10 },
+            VirtualTime { ticks: marker_tick },
             Some(&SchedulerQuiescence::default()),
         )
-        .expect("nonzero logical offset uses the retained raw stop")
+        .expect("nonzero logical offset uses the retained picosecond stop")
         .is_some()
     );
 }
@@ -198,6 +208,18 @@ impl QemuModeledAttemptLifecycle for NetworkBoundaryLifecycle {
         }
     }
 
+    fn apply_default_network_fault_branch(
+        &mut self,
+        branch: &crucible_engine::NetworkFaultCampaignBranch,
+        nodes: &BTreeSet<NodeId>,
+    ) -> Result<Vec<SchedulerEventLogEntry>, SchedulerError> {
+        let marker = super::super::network_fault_boundary::phase_marker(branch.phase());
+        for node in nodes {
+            self.release_parked_campaign_marker(node, marker, branch.selected().id())?;
+        }
+        Ok(Vec::new())
+    }
+
     fn campaign_marker_release_committed(
         &self,
         node: &NodeId,
@@ -233,7 +255,7 @@ impl QemuModeledAttemptLifecycle for NetworkBoundaryLifecycle {
     }
 
     fn pending_network_output_count(&self) -> usize {
-        0
+        self.pending_network_outputs
     }
 
     fn sample_fingerprint(&mut self, _node: NodeId) -> Result<FingerprintSample, SchedulerError> {
@@ -248,25 +270,27 @@ fn network_fault_marker_rejects_a_frame_before_the_quiescent_barrier() {
     let mut log = EventLog::new();
     let marker = log
         .append_observable_events([ObservableEvent::guest_marker(
-            Icount { retired: 10 },
+            Icount { retired: 500 },
             node("node-a"),
             MarkerId::from_name("fault.transport.ready"),
         )])
         .expect("test ready marker");
     let frame = log
         .append_observable_events([ObservableEvent::network_delivered(
-            VirtualTime { ticks: 10 },
+            VirtualTime { ticks: 500 },
             None,
             b"frame-after-marker".to_vec(),
         )])
         .expect("test frame delivery");
+    let expected = BTreeSet::from([node("node-a")]);
 
     assert!(
         validate_network_fault_boundary(
             marker.entries[0].sequence(),
-            VirtualTime { ticks: 10 },
-            VirtualTime { ticks: 10 },
+            VirtualTime { ticks: 500 },
+            VirtualTime { ticks: 500 },
             Some(&SchedulerQuiescence::default()),
+            &expected,
             0,
             &marker.entries,
             &frame.entries,
@@ -276,9 +300,10 @@ fn network_fault_marker_rejects_a_frame_before_the_quiescent_barrier() {
     assert!(
         validate_network_fault_boundary(
             marker.entries[0].sequence(),
-            VirtualTime { ticks: 10 },
-            VirtualTime { ticks: 10 },
+            VirtualTime { ticks: 500 },
+            VirtualTime { ticks: 500 },
             Some(&SchedulerQuiescence::default()),
+            &expected,
             0,
             &marker.entries,
             &[],
@@ -295,7 +320,7 @@ fn ready_marker_discovers_the_same_public_network_choice_on_repeat() {
     let mut log = EventLog::new();
     let marker = log
         .append_observable_events([ObservableEvent::guest_marker(
-            Icount { retired: 10 },
+            Icount { retired: 500 },
             node("router-a"),
             MarkerId::from_name("fault.transport.ready"),
         )])
@@ -310,7 +335,7 @@ fn ready_marker_discovers_the_same_public_network_choice_on_repeat() {
         &configuration,
         &[],
         &marker.entries,
-        VirtualTime { ticks: 10 },
+        VirtualTime { ticks: 500 },
         Some(&quiescence),
     )
     .expect("first discovery")
@@ -321,7 +346,7 @@ fn ready_marker_discovers_the_same_public_network_choice_on_repeat() {
         &configuration,
         &marker.entries,
         &[],
-        VirtualTime { ticks: 10 },
+        VirtualTime { ticks: 500 },
         Some(&quiescence),
     )
     .expect("repeat discovery")
@@ -338,7 +363,7 @@ fn selected_network_group_releases_the_exact_parked_phase() {
         &scenario,
         &parent,
         NetworkFaultPhase::First,
-        VirtualTime { ticks: 10 },
+        VirtualTime { ticks: 500 },
         &[],
     )
     .expect("first environment group")
@@ -357,7 +382,7 @@ fn selected_network_group_releases_the_exact_parked_phase() {
     let mut lifecycle =
         NetworkBoundaryLifecycle::parked(&[("router-a", 10)], "fault.transport.ready");
     let mut log = EventLog::new();
-    let entries = network_phase_marker(&mut log, "router-a", 10);
+    let entries = network_phase_marker(&mut log, "router-a", 500);
 
     assert!(
         next_network_fault_discovery(
@@ -366,7 +391,7 @@ fn selected_network_group_releases_the_exact_parked_phase() {
             &selected,
             &[],
             &entries,
-            VirtualTime { ticks: 10 },
+            VirtualTime { ticks: 500 },
             Some(&SchedulerQuiescence::default()),
         )
         .expect("selected branch releases boundary")
@@ -381,7 +406,7 @@ fn selected_network_group_releases_the_exact_parked_phase() {
             &selected,
             &[],
             &entries,
-            VirtualTime { ticks: 10 },
+            VirtualTime { ticks: 500 },
             Some(&SchedulerQuiescence::default()),
         )
         .expect("checkpointed release proof admits resumed selected phase")
@@ -396,7 +421,7 @@ fn selected_network_group_releases_the_exact_parked_phase() {
             &selected,
             &[],
             &entries,
-            VirtualTime { ticks: 10 },
+            VirtualTime { ticks: 500 },
             Some(&SchedulerQuiescence::default()),
         )
         .is_err(),
@@ -413,7 +438,7 @@ fn network_choice_waits_for_every_parked_vm_marker() {
     let mut lifecycle =
         NetworkBoundaryLifecycle::parked(&[("router-a", 10)], "fault.transport.ready");
     let mut log = EventLog::new();
-    let first = network_phase_marker(&mut log, "router-a", 10);
+    let first = network_phase_marker(&mut log, "router-a", 500);
 
     assert!(
         next_network_fault_discovery(
@@ -422,7 +447,7 @@ fn network_choice_waits_for_every_parked_vm_marker() {
             &configuration,
             &[],
             &first,
-            VirtualTime { ticks: 10 },
+            VirtualTime { ticks: 500 },
             None,
         )
         .expect("a staggered phase remains live")
@@ -435,7 +460,7 @@ fn network_choice_waits_for_every_parked_vm_marker() {
             &configuration,
             &[],
             &first,
-            VirtualTime { ticks: 10 },
+            VirtualTime { ticks: 500 },
             Some(&SchedulerQuiescence::default()),
         )
         .expect("scheduler quiescence does not complete a partial semantic boundary")
@@ -451,7 +476,7 @@ fn network_choice_waits_for_every_parked_vm_marker() {
             &configuration,
             &[],
             &first,
-            VirtualTime { ticks: 10 },
+            VirtualTime { ticks: 500 },
             Some(&SchedulerQuiescence::default()),
         )
         .is_err()
@@ -459,7 +484,7 @@ fn network_choice_waits_for_every_parked_vm_marker() {
 
     let mut entries = first;
     for name in &names[1..] {
-        entries.extend(network_phase_marker(&mut log, name, 10));
+        entries.extend(network_phase_marker(&mut log, name, 500));
     }
     let discovered = next_network_fault_discovery(
         &mut lifecycle,
@@ -467,7 +492,7 @@ fn network_choice_waits_for_every_parked_vm_marker() {
         &configuration,
         &[],
         &entries,
-        VirtualTime { ticks: 10 },
+        VirtualTime { ticks: 500 },
         Some(&SchedulerQuiescence::default()),
     )
     .expect("all VMs reached the exact parked boundary")
@@ -481,15 +506,39 @@ fn network_choice_rejects_duplicate_unknown_and_stale_physical_markers() {
     let input = input_for_scenario(scenario, StopCondition::NextChoice);
     let configuration = starting_configuration(&input);
     let mut log = EventLog::new();
-    let mut entries = network_phase_marker(&mut log, "router-a", 10);
-    entries.extend(network_phase_marker(&mut log, "router-b", 10));
+    let mut entries = network_phase_marker(&mut log, "router-a", 500);
+    entries.extend(network_phase_marker(&mut log, "router-b", 500));
     let mut lifecycle = NetworkBoundaryLifecycle::parked(
         &[("router-a", 10), ("router-b", 10)],
         "fault.transport.ready",
     );
     let quiescence = SchedulerQuiescence::default();
 
-    // VMStop proof uses the raw counter; logical icount may carry an offset.
+    // VMStop proof requires exact picosecond separation (marker + 50 == stop)
+    // and consistent raw count (raw >= 1 and raw * 50 <= physical_icount).
+    lifecycle
+        .parked
+        .get_mut(&node("router-b"))
+        .expect("parked B")
+        .physical_icount = Icount { retired: 551 };
+    assert!(
+        next_network_fault_discovery(
+            &mut lifecycle,
+            &input,
+            &configuration,
+            &[],
+            &entries,
+            VirtualTime { ticks: 500 },
+            Some(&quiescence),
+        )
+        .is_err()
+    );
+
+    lifecycle
+        .parked
+        .get_mut(&node("router-b"))
+        .expect("parked B")
+        .physical_icount = Icount { retired: 550 };
     lifecycle
         .parked
         .get_mut(&node("router-b"))
@@ -502,7 +551,25 @@ fn network_choice_rejects_duplicate_unknown_and_stale_physical_markers() {
             &configuration,
             &[],
             &entries,
-            VirtualTime { ticks: 10 },
+            VirtualTime { ticks: 500 },
+            Some(&quiescence),
+        )
+        .is_err()
+    );
+
+    lifecycle
+        .parked
+        .get_mut(&node("router-b"))
+        .expect("parked B")
+        .physical_raw_icount = Icount { retired: 0 };
+    assert!(
+        next_network_fault_discovery(
+            &mut lifecycle,
+            &input,
+            &configuration,
+            &[],
+            &entries,
+            VirtualTime { ticks: 500 },
             Some(&quiescence),
         )
         .is_err()
@@ -514,7 +581,7 @@ fn network_choice_rejects_duplicate_unknown_and_stale_physical_markers() {
         .expect("parked B")
         .physical_raw_icount = Icount { retired: 11 };
     let mut duplicate = entries.clone();
-    duplicate.extend(network_phase_marker(&mut log, "router-a", 10));
+    duplicate.extend(network_phase_marker(&mut log, "router-a", 500));
     assert!(
         next_network_fault_discovery(
             &mut lifecycle,
@@ -522,14 +589,14 @@ fn network_choice_rejects_duplicate_unknown_and_stale_physical_markers() {
             &configuration,
             &[],
             &duplicate,
-            VirtualTime { ticks: 10 },
+            VirtualTime { ticks: 500 },
             Some(&quiescence),
         )
         .is_err()
     );
 
     let mut unknown = entries.clone();
-    unknown.extend(network_phase_marker(&mut log, "router-d", 10));
+    unknown.extend(network_phase_marker(&mut log, "router-d", 500));
     assert!(
         next_network_fault_discovery(
             &mut lifecycle,
@@ -537,7 +604,7 @@ fn network_choice_rejects_duplicate_unknown_and_stale_physical_markers() {
             &configuration,
             &[],
             &unknown,
-            VirtualTime { ticks: 10 },
+            VirtualTime { ticks: 500 },
             Some(&quiescence),
         )
         .is_err()
@@ -551,11 +618,283 @@ fn network_choice_rejects_duplicate_unknown_and_stale_physical_markers() {
             &configuration,
             &[],
             &entries,
-            VirtualTime { ticks: 10 },
+            VirtualTime { ticks: 500 },
             Some(&quiescence),
         )
         .is_err()
     );
+}
+
+#[test]
+fn multi_vm_staggered_barrier_waits_for_in_flight_network_and_event_drain() {
+    use crucible_engine::{
+        ExactLocalEvent, ScheduledEventKey, SchedulerNodeId, SchedulerQuiescenceBlocker,
+        SchedulingNodeKind, SharedTimelineKey, SimInstant, VcpuId,
+    };
+
+    let names = ["router-a", "router-b", "router-c"];
+    let scenario = network_choice_scenario(&names);
+    let input = input_for_scenario(scenario, StopCondition::NextChoice);
+    let configuration = starting_configuration(&input);
+    let mut log = EventLog::new();
+    let mut entries = Vec::new();
+    for name in names {
+        entries.extend(network_phase_marker(&mut log, name, 500));
+    }
+    let mut lifecycle =
+        NetworkBoundaryLifecycle::parked(&names.map(|name| (name, 10)), "fault.transport.ready");
+
+    let parked_vm_blockers = names
+        .iter()
+        .flat_map(|name| {
+            let vm = SchedulerNodeId {
+                node: node(name),
+                kind: SchedulingNodeKind::Vm,
+            };
+            [
+                SchedulerQuiescenceBlocker::RunnableNode { node: vm.clone() },
+                SchedulerQuiescenceBlocker::ActiveVcpu {
+                    node: vm,
+                    vcpu: VcpuId { index: 0 },
+                },
+            ]
+        })
+        .collect::<Vec<_>>();
+    let parked_quiescence = SchedulerQuiescence {
+        blockers: parked_vm_blockers.clone(),
+    };
+
+    // Pending fabric outputs keep the barrier open for another quantum to drain.
+    lifecycle.pending_network_outputs = 1;
+    assert!(
+        next_network_fault_discovery(
+            &mut lifecycle,
+            &input,
+            &configuration,
+            &[],
+            &entries,
+            VirtualTime { ticks: 500 },
+            Some(&parked_quiescence),
+        )
+        .expect("in-flight fabric output waits for drain")
+        .is_none()
+    );
+    lifecycle.pending_network_outputs = 0;
+
+    // Each drainable in-flight scheduler blocker defers finalization without
+    // failing prematurely while all VMs are physically parked.
+    let vm_a = SchedulerNodeId {
+        node: node("router-a"),
+        kind: SchedulingNodeKind::Vm,
+    };
+    let vm_b = SchedulerNodeId {
+        node: node("router-b"),
+        kind: SchedulingNodeKind::Vm,
+    };
+    let in_flight_blockers = [
+        SchedulerQuiescenceBlocker::PendingEvent {
+            key: ScheduledEventKey::new(
+                SharedTimelineKey {
+                    virtual_time: SimInstant { ticks: 550 },
+                    node: vm_b,
+                    sequence: 0,
+                },
+                vm_a.clone(),
+            ),
+        },
+        SchedulerQuiescenceBlocker::DeviceCompletionInFlight {
+            target: node("router-a"),
+        },
+    ];
+    for blocker in in_flight_blockers {
+        let mut blockers = parked_vm_blockers.clone();
+        blockers.push(blocker);
+        assert!(
+            next_network_fault_discovery(
+                &mut lifecycle,
+                &input,
+                &configuration,
+                &[],
+                &entries,
+                VirtualTime { ticks: 500 },
+                Some(&SchedulerQuiescence { blockers }),
+            )
+            .expect("in-flight scheduler blocker waits for drain")
+            .is_none()
+        );
+    }
+
+    // Armed future timers, local deadlines, already-delivered vCPU inputs, and
+    // future global evaluations on parked VMs cannot run while all VMs are
+    // parked, so they satisfy barrier quiescence once in-flight fabric and
+    // scheduled event queues drain.
+    let mut parked_with_future_timers = parked_vm_blockers;
+    parked_with_future_timers.push(SchedulerQuiescenceBlocker::PendingVcpuInput {
+        node: vm_a.clone(),
+        vcpu: VcpuId { index: 0 },
+    });
+    parked_with_future_timers.push(SchedulerQuiescenceBlocker::PendingExactLocalEvent {
+        node: vm_a.clone(),
+        event: ExactLocalEvent::TimerDeadline {
+            virtual_time: SimInstant { ticks: 600 },
+        },
+    });
+    parked_with_future_timers.push(SchedulerQuiescenceBlocker::PendingGlobalEvaluation {
+        at: SimInstant { ticks: 600 },
+    });
+    parked_with_future_timers.push(SchedulerQuiescenceBlocker::PendingVcpuTimer {
+        node: vm_a,
+        vcpu: VcpuId { index: 0 },
+        deadline: SimInstant { ticks: 600 },
+    });
+    let discovered = next_network_fault_discovery(
+        &mut lifecycle,
+        &input,
+        &configuration,
+        &[],
+        &entries,
+        VirtualTime { ticks: 500 },
+        Some(&SchedulerQuiescence {
+            blockers: parked_with_future_timers,
+        }),
+    )
+    .expect("parked VMs with armed future timers are barrier-quiescent after drain")
+    .expect("atomic network choice");
+    assert_eq!(discovered.declaration().name(), "fault.network");
+    let _ = parked_quiescence;
+}
+
+#[test]
+fn barrier_quiescence_rejects_non_parked_and_control_blockers_fail_closed() {
+    use crucible_engine::{
+        ControlOperation, ControlOperationKind, ScheduledEventKey, SchedulerNodeId,
+        SchedulerQuiescenceBlocker, SchedulingNodeKind, SharedTimelineKey, SimInstant, VcpuId,
+    };
+
+    let scenario = network_choice_scenario(&["router-a", "router-b"]);
+    let input = input_for_scenario(scenario, StopCondition::NextChoice);
+    let configuration = starting_configuration(&input);
+    let mut log = EventLog::new();
+    let mut entries = network_phase_marker(&mut log, "router-a", 500);
+    entries.extend(network_phase_marker(&mut log, "router-b", 500));
+    let expected = BTreeSet::from([node("router-a"), node("router-b")]);
+    let marker_seq = entries.last().expect("final marker").sequence();
+
+    let vm_a = SchedulerNodeId {
+        node: node("router-a"),
+        kind: SchedulingNodeKind::Vm,
+    };
+    let vm_b = SchedulerNodeId {
+        node: node("router-b"),
+        kind: SchedulingNodeKind::Vm,
+    };
+    let parked_quiescence = SchedulerQuiescence {
+        blockers: vec![
+            SchedulerQuiescenceBlocker::RunnableNode { node: vm_a.clone() },
+            SchedulerQuiescenceBlocker::ActiveVcpu {
+                node: vm_b.clone(),
+                vcpu: VcpuId { index: 0 },
+            },
+        ],
+    };
+    assert!(
+        validate_network_fault_boundary(
+            marker_seq,
+            VirtualTime { ticks: 500 },
+            VirtualTime { ticks: 500 },
+            Some(&parked_quiescence),
+            &expected,
+            0,
+            &entries,
+            &[],
+        )
+        .is_ok()
+    );
+
+    // Direct boundary validation still rejects PendingEvent.
+    let pending_event_quiescence = SchedulerQuiescence {
+        blockers: vec![SchedulerQuiescenceBlocker::PendingEvent {
+            key: ScheduledEventKey::new(
+                SharedTimelineKey {
+                    virtual_time: SimInstant { ticks: 550 },
+                    node: vm_b,
+                    sequence: 0,
+                },
+                vm_a,
+            ),
+        }],
+    };
+    assert!(
+        validate_network_fault_boundary(
+            marker_seq,
+            VirtualTime { ticks: 500 },
+            VirtualTime { ticks: 500 },
+            Some(&pending_event_quiescence),
+            &expected,
+            0,
+            &entries,
+            &[],
+        )
+        .is_err()
+    );
+
+    // Non-expected VMs, non-VM runnable nodes, missing quiescence, and control
+    // blockers fail closed immediately in discovery (even with pending output).
+    let invalid_quiescences = [
+        None,
+        Some(SchedulerQuiescence {
+            blockers: vec![SchedulerQuiescenceBlocker::RunnableNode {
+                node: SchedulerNodeId {
+                    node: node("router-unexpected"),
+                    kind: SchedulingNodeKind::Vm,
+                },
+            }],
+        }),
+        Some(SchedulerQuiescence {
+            blockers: vec![SchedulerQuiescenceBlocker::RunnableNode {
+                node: SchedulerNodeId {
+                    node: node("router-a"),
+                    kind: SchedulingNodeKind::Network,
+                },
+            }],
+        }),
+        Some(SchedulerQuiescence {
+            blockers: vec![SchedulerQuiescenceBlocker::ActiveVcpu {
+                node: SchedulerNodeId {
+                    node: node("router-unexpected"),
+                    kind: SchedulingNodeKind::Vm,
+                },
+                vcpu: VcpuId { index: 0 },
+            }],
+        }),
+        Some(SchedulerQuiescence {
+            blockers: vec![SchedulerQuiescenceBlocker::PendingControl {
+                operation: ControlOperation {
+                    sequence: 0,
+                    kind: ControlOperationKind::Pause,
+                },
+            }],
+        }),
+    ];
+    for quiescence in invalid_quiescences {
+        let mut lifecycle = NetworkBoundaryLifecycle::parked(
+            &[("router-a", 10), ("router-b", 10)],
+            "fault.transport.ready",
+        );
+        lifecycle.pending_network_outputs = 1;
+        assert!(
+            next_network_fault_discovery(
+                &mut lifecycle,
+                &input,
+                &configuration,
+                &[],
+                &entries,
+                VirtualTime { ticks: 500 },
+                quiescence.as_ref(),
+            )
+            .is_err()
+        );
+    }
 }
 
 #[test]
@@ -620,6 +959,238 @@ fn incidental_same_name_marker_is_inert_without_network_declaration() {
             Some(&SchedulerQuiescence::default()),
         )
         .expect("undeclared fault marker is inert")
+        .is_none()
+    );
+}
+
+#[test]
+fn incremental_network_fault_marker_tracker_matches_full_scan_across_quanta() {
+    let input = input_for_scenario(
+        network_choice_scenario(&["router-a", "router-b"]),
+        StopCondition::NextChoice,
+    );
+    let configuration = starting_configuration(&input);
+    let tick_a = 10 * crucible_engine::SIM_TICKS_PER_INSTRUCTION;
+    let tick_b = 12 * crucible_engine::SIM_TICKS_PER_INSTRUCTION;
+    let mut lifecycle_full = NetworkBoundaryLifecycle::parked(
+        &[("router-a", 10), ("router-b", 12)],
+        "fault.transport.ready",
+    );
+    let mut lifecycle_tracked = NetworkBoundaryLifecycle::parked(
+        &[("router-a", 10), ("router-b", 12)],
+        "fault.transport.ready",
+    );
+
+    let mut log = EventLog::new();
+    let batch_0 = log
+        .append_observable_events([ObservableEvent::guest_marker(
+            Icount {
+                retired: 5 * crucible_engine::SIM_TICKS_PER_INSTRUCTION,
+            },
+            node("router-a"),
+            MarkerId::from_name("unrelated.boot"),
+        )])
+        .expect("unrelated marker")
+        .entries;
+    let batch_1 = network_phase_marker(&mut log, "router-a", tick_a);
+    let batch_2 = network_phase_marker(&mut log, "router-b", tick_b);
+    let batch_3 = log
+        .append_observable_events([ObservableEvent::guest_marker(
+            Icount {
+                retired: 13 * crucible_engine::SIM_TICKS_PER_INSTRUCTION,
+            },
+            node("router-a"),
+            MarkerId::from_name("post.marker.observable"),
+        )])
+        .expect("trailing observable")
+        .entries;
+
+    let mut retained = Vec::new();
+    let mut tracker = NetworkFaultMarkerTracker::from_entries(&retained);
+    let mut saw_discovery = false;
+    let mut saw_trailing_error = false;
+    for (batch, frontier) in [
+        (
+            &batch_0,
+            VirtualTime {
+                ticks: 5 * crucible_engine::SIM_TICKS_PER_INSTRUCTION,
+            },
+        ),
+        (&batch_1, VirtualTime { ticks: tick_a }),
+        (&batch_2, VirtualTime { ticks: tick_b }),
+        (
+            &batch_3,
+            VirtualTime {
+                ticks: 13 * crucible_engine::SIM_TICKS_PER_INSTRUCTION,
+            },
+        ),
+    ] {
+        let expected = next_network_fault_discovery(
+            &mut lifecycle_full,
+            &input,
+            &configuration,
+            &retained,
+            batch,
+            frontier,
+            Some(&SchedulerQuiescence::default()),
+        );
+        let actual = next_network_fault_discovery_with_tracker(
+            &mut lifecycle_tracked,
+            &input,
+            &configuration,
+            &tracker,
+            batch,
+            frontier,
+            Some(&SchedulerQuiescence::default()),
+        );
+        assert_eq!(actual.is_ok(), expected.is_ok());
+        match (actual, expected) {
+            (Ok(actual), Ok(expected)) => {
+                assert_eq!(actual, expected);
+                if actual.is_some() {
+                    saw_discovery = true;
+                }
+            }
+            (Err(actual), Err(expected)) => {
+                assert_eq!(actual.to_string(), expected.to_string());
+                saw_trailing_error = true;
+            }
+            _ => unreachable!(),
+        }
+        retained.extend(batch.iter().cloned());
+        tracker.observe_entries(batch);
+    }
+    assert!(saw_discovery);
+    assert!(saw_trailing_error);
+}
+
+#[test]
+fn non_next_choice_stop_resolves_default_followup_and_releases_parked_vms() {
+    use super::super::event_log_retention::RetainedChoiceDiscoveries;
+    use super::super::network_fault_boundary::{
+        discover_quantum_network_fault_choice, next_network_fault_selectable_with_tracker,
+        resolve_default_network_fault_choice,
+    };
+
+    let scenario = network_choice_scenario(&["router-a", "router-b"]);
+    let input = input_for_scenario(
+        scenario.clone(),
+        StopCondition::NamedBoundary(String::from("campaign.complete")),
+    );
+    let genesis = starting_configuration(&input);
+
+    let first_tick = 10 * crucible_engine::SIM_TICKS_PER_INSTRUCTION;
+    let first_selectable = NetworkFaultSelectable::next(
+        &scenario,
+        &genesis,
+        NetworkFaultPhase::First,
+        VirtualTime { ticks: first_tick },
+        &[],
+    )
+    .expect("first selectable")
+    .expect("some first selectable");
+    let first_value =
+        NetworkFaultSelectable::selected_value("link_down", "primary", 30_000_000, 0, 0)
+            .expect("first value");
+    let first_selection = first_selectable
+        .branch_selection(first_value)
+        .expect("first selection");
+    let first_branch = first_selectable
+        .resolve_branch(&first_selection)
+        .expect("first branch");
+
+    let mut log = EventLog::new();
+    let followup_tick = 20 * crucible_engine::SIM_TICKS_PER_INSTRUCTION;
+    let mut entries = log
+        .append_observable_events([
+            ObservableEvent::guest_marker(
+                Icount {
+                    retired: followup_tick,
+                },
+                node("router-a"),
+                MarkerId::from_name("fault.followup.ready"),
+            ),
+            ObservableEvent::guest_marker(
+                Icount {
+                    retired: followup_tick,
+                },
+                node("router-b"),
+                MarkerId::from_name("fault.followup.ready"),
+            ),
+        ])
+        .expect("followup markers")
+        .entries;
+
+    let mut lifecycle = NetworkBoundaryLifecycle::parked(
+        &[("router-a", 20), ("router-b", 20)],
+        "fault.followup.ready",
+    );
+    let mut tracker = NetworkFaultMarkerTracker::default();
+    let mut resolved_branches = vec![first_branch.clone()];
+    let mut discoveries = RetainedChoiceDiscoveries::default();
+    let mut outcome = QuantumOutcome {
+        configuration: first_branch.selected().clone(),
+        frontier: VirtualTime {
+            ticks: followup_tick,
+        },
+        advanced_node: None,
+        resolved_events: Vec::new(),
+        decisions: Vec::new(),
+        discovered_choices: Vec::new(),
+        event_log_entries: std::mem::take(&mut entries),
+        event_log_segment_bytes: Vec::new(),
+        event_log_segment_text: String::new(),
+        event_log_segment_hash: None,
+        event_log_offset: EventLogOffset::default(),
+        scheduler_quiescence: Some(SchedulerQuiescence::default()),
+    };
+
+    let pending_default = discover_quantum_network_fault_choice(
+        &mut lifecycle,
+        &input,
+        &tracker,
+        &resolved_branches,
+        &mut outcome,
+        false,
+        &discoveries,
+        false,
+    )
+    .expect("followup barrier succeeds")
+    .expect("non-NextChoice stop returns pending default selectable");
+    assert!(outcome.discovered_choices.is_empty());
+
+    resolve_default_network_fault_choice(
+        &mut lifecycle,
+        &input,
+        pending_default,
+        &mut discoveries,
+        &mut resolved_branches,
+        &mut outcome.configuration,
+    )
+    .expect("default followup resolves and releases parked VMs");
+
+    assert_eq!(resolved_branches.len(), 2);
+    assert_eq!(lifecycle.released, vec![node("router-a"), node("router-b")]);
+    assert!(lifecycle.parked.is_empty());
+    assert_eq!(discoveries.discoveries.len(), 1);
+    assert_eq!(outcome.configuration, *resolved_branches[1].selected());
+
+    // Subsequent quanta see the committed release proof and stay clear.
+    tracker.observe_entries(&outcome.event_log_entries);
+    assert!(
+        next_network_fault_selectable_with_tracker(
+            &mut lifecycle,
+            &input,
+            &outcome.configuration,
+            &tracker,
+            &[],
+            &resolved_branches,
+            VirtualTime {
+                ticks: followup_tick + crucible_engine::SIM_TICKS_PER_INSTRUCTION,
+            },
+            Some(&SchedulerQuiescence::default()),
+        )
+        .expect("committed release proof passes cleanly")
         .is_none()
     );
 }

@@ -120,7 +120,12 @@ fn stopped_lifecycle_with_kind(
         peers + 1,
     )?;
     assert!(!outcomes.outcomes.is_empty());
-    assert!(lifecycle.authority.inner.held_host_stop_witness().is_some());
+    if marker {
+        assert!(lifecycle.authority.inner.held_host_stop_witness().is_none());
+        assert!(!lifecycle.authority.inner.has_unsettled_host_continuation());
+    } else {
+        assert!(lifecycle.authority.inner.held_host_stop_witness().is_some());
+    }
     Ok(lifecycle)
 }
 
@@ -492,18 +497,46 @@ fn production_peer_publication_failure_retains_evidence_and_refuses_republicatio
 }
 
 #[test]
-fn production_marker_release_settles_zero_peer_hold_and_retains_refused_park() -> TestResult {
+fn production_marker_release_rebases_parked_vm_and_retains_refused_park() -> TestResult {
     let mut lifecycle = stopped_lifecycle_with_kind(0, true)?;
-    let witness = lifecycle
+    assert!(lifecycle.authority.inner.held_host_stop_witness().is_none());
+    assert!(!lifecycle.authority.inner.has_unsettled_host_continuation());
+    let node = lifecycle
+        .inputs
+        .source
+        .world()
+        .vm_nodes()
+        .iter()
+        .next()
+        .ok_or("test World has no VM")?
+        .id
+        .clone();
+    let proof = lifecycle
+        .parked_campaign_marker(&node)?
+        .ok_or("parked campaign marker absent")?;
+    assert_eq!(proof.physical_icount, Icount { retired: 50 });
+    assert_eq!(
+        lifecycle
+            .authority
+            .inner
+            .loop_impl()
+            .scheduler_counter_for_node(&node)?,
+        crucible_engine::NodeCounter { ticks: 100_000 }
+    );
+    let barrier_time = lifecycle
         .authority
         .inner
-        .held_host_stop_witness()
-        .ok_or("marker hold absent")?;
-    assert_eq!(
-        witness.kind(),
-        crucible_engine::HeldHostStopKind::CampaignMarker
-    );
-    let node = witness.node().clone();
+        .loop_impl()
+        .scheduler_time_for_node(&node)?;
+    assert_eq!(barrier_time, VirtualTime { ticks: 100_000 });
+    // Parked campaign markers do not block queued network settlement or exact
+    // checkpoint capture while waiting at the multi-VM barrier.
+    lifecycle
+        .authority
+        .inner
+        .settle_pending_network_outputs_at_current_frontier()?;
+    assert!(lifecycle.exact_checkpoint_ready()?);
+
     let parent = lifecycle
         .authority
         .inner
@@ -552,18 +585,42 @@ fn production_marker_release_settles_zero_peer_hold_and_retains_refused_park() -
             )
             .is_err()
     );
-    lifecycle
-        .authority
-        .inner
-        .validate_held_host_stop(&witness)?;
     assert!(lifecycle.parked_campaign_marker(&node)?.is_some());
     assert!(!lifecycle.campaign_marker_release_committed(&node, "fault.transport.ready", selected));
+    assert_eq!(
+        lifecycle
+            .authority
+            .inner
+            .loop_impl()
+            .scheduler_counter_for_node(&node)?,
+        crucible_engine::NodeCounter { ticks: 100_000 }
+    );
 
     lifecycle.release_parked_campaign_marker(&node, "fault.transport.ready", selected)?;
 
     assert!(!lifecycle.authority.inner.has_unsettled_host_continuation());
     assert!(lifecycle.parked_campaign_marker(&node)?.is_none());
     assert!(lifecycle.campaign_marker_release_committed(&node, "fault.transport.ready", selected));
+    // Releasing rebases the scheduler counter back to the VM's physical pause
+    // tick while preserving the shared barrier virtual time.
+    assert_eq!(
+        lifecycle
+            .authority
+            .inner
+            .loop_impl()
+            .scheduler_counter_for_node(&node)?,
+        crucible_engine::NodeCounter {
+            ticks: proof.physical_icount.retired,
+        }
+    );
+    assert_eq!(
+        lifecycle
+            .authority
+            .inner
+            .loop_impl()
+            .scheduler_time_for_node(&node)?,
+        barrier_time
+    );
     assert!(
         lifecycle
             .release_parked_campaign_marker(&node, "fault.transport.ready", selected)
@@ -578,20 +635,26 @@ fn production_marker_release_settles_zero_peer_hold_and_retains_refused_park() -
 }
 
 #[test]
-fn zero_peer_guest_hold_is_not_exact_checkpoint_ready() -> TestResult {
-    // Readiness must agree with capture: a committed guest stop still held as
-    // an unsettled host continuation is a boundary capture refuses, so callers
-    // that poll readiness must keep driving instead of attempting a capture.
-    let mut lifecycle = stopped_lifecycle(0)?;
-    let offset = lifecycle.authority.inner.loop_impl().event_log_offset();
+fn held_peer_stops_are_not_exact_checkpoint_ready_while_parked_markers_are() -> TestResult {
+    // Readiness must agree with capture: a held peer RUN cannot be represented
+    // by an exact checkpoint, whereas a clean zero-peer GuestSelectable stop
+    // and a parked CampaignMarker barrier stop are both checkpointable.
+    let mut held_peer = stopped_lifecycle_with_kind(1, false)?;
+    let offset = held_peer.authority.inner.loop_impl().event_log_offset();
 
-    assert!(lifecycle.authority.inner.has_unsettled_host_continuation());
+    assert!(held_peer.authority.inner.has_unsettled_host_continuation());
+    assert!(
+        held_peer
+            .authority
+            .inner
+            .has_non_checkpointable_host_continuation()
+    );
     assert_eq!(
-        lifecycle.exact_checkpoint_refusal()?,
+        held_peer.exact_checkpoint_refusal()?,
         Some(ProductionExactCheckpointNotReady::UnsettledHostContinuation)
     );
-    assert!(!lifecycle.exact_checkpoint_ready()?);
-    let Err(error) = lifecycle.capture_portable_exact_checkpoint_with_boundary(&mut || Ok(()))
+    assert!(!held_peer.exact_checkpoint_ready()?);
+    let Err(error) = held_peer.capture_portable_exact_checkpoint_with_boundary(&mut || Ok(()))
     else {
         return Err("held stop must refuse portable exact capture".into());
     };
@@ -602,8 +665,172 @@ fn zero_peer_guest_hold_is_not_exact_checkpoint_ready() -> TestResult {
         "unexpected portable capture refusal: {error}"
     );
     assert_eq!(
-        lifecycle.authority.inner.loop_impl().event_log_offset(),
+        held_peer.authority.inner.loop_impl().event_log_offset(),
         offset
+    );
+    held_peer.shutdown()?;
+
+    let mut clean_zero_peer = stopped_lifecycle_with_kind(0, false)?;
+    assert!(
+        clean_zero_peer
+            .authority
+            .inner
+            .has_unsettled_host_continuation()
+    );
+    assert!(
+        !clean_zero_peer
+            .authority
+            .inner
+            .has_non_checkpointable_host_continuation()
+    );
+    assert!(clean_zero_peer.exact_checkpoint_ready()?);
+    clean_zero_peer.shutdown()?;
+
+    let mut parked_marker = stopped_lifecycle_with_kind(0, true)?;
+    assert!(
+        !parked_marker
+            .authority
+            .inner
+            .has_unsettled_host_continuation()
+    );
+    assert!(
+        !parked_marker
+            .authority
+            .inner
+            .has_non_checkpointable_host_continuation()
+    );
+    assert!(parked_marker.exact_checkpoint_ready()?);
+    parked_marker.shutdown()?;
+    Ok(())
+}
+
+#[test]
+fn production_live_network_preselection_settles_with_held_peer_run() -> TestResult {
+    let base = crucible_engine::crash_restart_scenario()?.scenario;
+    let nodes = base.world().vm_nodes().into_iter().cloned().collect();
+    let db0 = NodeId {
+        name: String::from("db-0"),
+    };
+    let db1 = NodeId {
+        name: String::from("db-1"),
+    };
+    let loss = crucible_engine::LinkLossProbability::from_millionths(250_000)?;
+    let links = vec![crucible_engine::LinkDef::with_transport(
+        db0.clone(),
+        db1.clone(),
+        crucible_engine::MIN_LINK_LATENCY,
+        SimDuration::default(),
+        loss,
+        None,
+    )?];
+    let world = World::from_nodes_and_links(nodes, links)?;
+    let source = ScenarioDefForm::from_components(
+        &world,
+        &crucible_engine::Plan::empty(),
+        &crucible_engine::Properties::empty(),
+        Seed::from_u64(19),
+    )?;
+    let mut lifecycle = production_loop_without_backends(&source);
+    let scenario = SchedulerLivenessScenario::from_runnable_world(
+        &source.scenario_def().id().to_hex(),
+        5_000,
+        SimInstant { ticks: 100_000 },
+        0,
+        source.world(),
+    )
+    .with_scenario_def(source.scenario_def());
+    let mut scheduler = SingleScheduler::new(scenario)?;
+    scheduler.attach_world_network_links(source.world())?;
+    let mut backends = QemuNodeSet::new();
+    for vm in source.world().vm_nodes() {
+        if vm.id == db0 || vm.id == db1 {
+            scheduler.set_vm_node_activity(&vm.id, SchedulerNodeActivity::Runnable)?;
+            let mut backend = scripted_hot_fork_source_with_script_for_test(
+                QemuTestHotForkOutcome::Forked,
+                Vec::new(),
+                None,
+                VecDeque::new(),
+                VecDeque::from([QemuTestQuantumBoundary::Paused {
+                    at: 50,
+                    next_deadline: None,
+                }]),
+            )?;
+            backend.bind_scripted_io_inventory_for_test(source.world(), &vm.id)?;
+            backends.insert(vm.id.clone(), backend);
+        } else {
+            scheduler.set_vm_node_activity(&vm.id, SchedulerNodeActivity::Done)?;
+        }
+    }
+    let network = lifecycle
+        .authority
+        .inner
+        .network_output_interceptor()
+        .clone();
+    lifecycle.authority.inner =
+        BackendQuantumLoop::with_network_output_interceptor(scheduler, backends, network);
+    lifecycle.arena.initial_lifecycle_observations_pending = false;
+    lifecycle.set_live_network_choice_pause(true);
+
+    // Stage a pending frame emitted at tick 50 by db-0. When db-0 steps to 50,
+    // host-concurrent catch-up steps db-1 to 50 and holds db-1 while db-0's
+    // lossy-link frame reserves a live-network preselection.
+    let mut payload = vec![0_u8; 60];
+    payload[..6].copy_from_slice(&[0xff; 6]);
+    lifecycle
+        .authority
+        .inner
+        .network_transaction_parts_mut()
+        .3
+        .push(crucible_engine::BackendNetworkOutput {
+            source: db0,
+            destination: NodeId {
+                name: String::from("net-router"),
+            },
+            emit_icount: Icount { retired: 0 },
+            sequence: 0,
+            payload,
+            route: None,
+            fault_continuation: Default::default(),
+        });
+
+    let configuration = lifecycle
+        .authority
+        .inner
+        .loop_impl()
+        .configuration()
+        .clone();
+    let concurrent = crucible_session::drive_engine_concurrent_quantum(
+        &mut lifecycle.authority.inner,
+        QuantumRequest {
+            configuration,
+            control: Vec::new(),
+        },
+        2,
+    )?;
+    assert!(!concurrent.outcomes.is_empty());
+    assert!(lifecycle.live_network_preselection().is_some());
+    assert!(lifecycle.authority.inner.has_unsettled_host_continuation());
+    lifecycle.transients.pending_live_network_prefix = Some(
+        crate::vm_lifecycle::quantum_loop::PendingLiveNetworkPrefix::empty_for_test(
+            lifecycle
+                .authority
+                .inner
+                .loop_impl()
+                .search_frontiers()
+                .len(),
+        ),
+    );
+
+    // Production settlement must use the host-concurrent continuation so held
+    // peer RUN evidence publishes cleanly instead of rejecting.
+    let settled = lifecycle.settle_live_network_preselection()?;
+    assert!(lifecycle.live_network_preselection().is_none());
+    assert!(!lifecycle.authority.inner.has_unsettled_host_continuation());
+    assert!(
+        settled
+            .decisions
+            .iter()
+            .any(|decision| matches!(decision, Decision::Selection(_)))
     );
     lifecycle.shutdown()?;
     Ok(())

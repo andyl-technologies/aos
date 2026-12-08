@@ -121,6 +121,50 @@ impl<L, V> SharedExecutor<L, V> {
                 });
     }
 
+    pub(super) fn begin_drain(&self) -> Result<usize, LocalExecutorPoolShutdownError>
+    where
+        L: AssignmentLedger,
+        V: AttemptAdmissionValidator,
+    {
+        let _ = self.state.compare_exchange(
+            POOL_RUNNING,
+            POOL_DRAINING,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
+        self.ready.notify_all();
+
+        let requested = {
+            let mut executor = self
+                .executor
+                .lock()
+                .map_err(|_| LocalExecutorPoolShutdownError::SupervisorPoisoned)?;
+            self.bump_ownership_revision();
+            match executor
+                .supervisor_mut()
+                .request_checkpoint_for_all_active()
+            {
+                Ok(outcomes) => outcomes
+                    .into_iter()
+                    .filter(|(_, _, outcome)| {
+                        matches!(
+                            outcome,
+                            crate::CheckpointRequestOutcome::Requested
+                                | crate::CheckpointRequestOutcome::AlreadyRequested
+                                | crate::CheckpointRequestOutcome::Publishing { .. }
+                        )
+                    })
+                    .count(),
+                Err(_) => 0,
+            }
+        };
+        self.counters
+            .drain_checkpoint_requests
+            .fetch_max(requested as u64, Ordering::AcqRel);
+        self.completion.signal_draining();
+        Ok(requested)
+    }
+
     pub(super) fn request_shutdown(&self) {
         let _ = self
             .state
@@ -342,4 +386,5 @@ pub(super) struct PoolCounters {
     pub(super) promotion_publication_terminal_reverted: AtomicU64,
     pub(super) terminal_stops: AtomicU64,
     pub(super) worker_panics: AtomicU64,
+    pub(super) drain_checkpoint_requests: AtomicU64,
 }

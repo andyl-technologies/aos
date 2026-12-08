@@ -99,8 +99,7 @@ Contract A takes input arrival points as given. It is the union of every
 elimination in the table below and is testable on a single VM with no
 scheduler, transport, or peers.
 
-`crates/crucible/crucible-determinism/src/contract_a.rs` owns the isolated
-model of this contract:
+The isolated Contract A model captures this contract:
 
 - `ContractAConfig::new(image, cmdline, seed, vcpu_count, rr_switch_quantum)`
   rejects zero vCPUs and a zero quantum, and hashes all inputs together with

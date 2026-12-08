@@ -1084,6 +1084,7 @@ pub(in crate::vm_lifecycle) fn production_loop_without_backends(
             debug_gateway_teardown_required: false,
             indeterminate_debug_candidate: None,
             node_launcher: Box::new(PackagedProductionVmNodeLauncher),
+            ram_paging: None,
             _run_directory: run_directory,
             retained_hot_fork_disk_owners: Vec::new(),
             retained_resource_owners: Vec::new(),
@@ -1098,6 +1099,8 @@ pub(in crate::vm_lifecycle) fn production_loop_without_backends(
             exact_ram_parents: BTreeMap::new(),
             repository_exact_ram_rebase: None,
             debug_runtime_evidence: Vec::new(),
+            ram_snapshot_manifests: BTreeMap::new(),
+            ram_paging_stats: ram_paging::ProductionVmRamPagingStats::default(),
         },
         transients: RunTransients {
             runtime_progress: runtime::progress::RuntimeProgress::default(),
@@ -2636,4 +2639,285 @@ fn debug_goto_selects_nearest_published_checkpoint_prefix_before_genesis() {
         &BTreeMap::new(),
     );
     assert!(empty.is_empty());
+}
+
+#[test]
+fn lifecycle_transition_node_state_events_projects_crash_permanent_failure_and_boot() {
+    use crucible_engine::model::NodeLifecycleTransition;
+
+    let at = VirtualTime { ticks: 9_000 };
+    let io_probe = NodeId {
+        name: String::from("io-probe"),
+    };
+    let worker = NodeId {
+        name: String::from("worker"),
+    };
+    let standby = NodeId {
+        name: String::from("standby"),
+    };
+    let powered_off = NodeId {
+        name: String::from("powered-off"),
+    };
+    let decision =
+        |node: &NodeId, effective_transition: NodeLifecycleTransition| QemuNodeLifecycleDecision {
+            node: node.clone(),
+            action: ContentHash::from_bytes(node.name.as_bytes()),
+            requested_transition: effective_transition,
+            effective_transition,
+            cause: 1,
+            expected_exit_code: Some(70),
+            observed_icount: at.ticks,
+            pre_exit_hash: None,
+            event_evidence: ContentHash::from_bytes(b"evidence"),
+        };
+
+    let events = lifecycle_transition_node_state_events(
+        &[
+            decision(&io_probe, NodeLifecycleTransition::Crash),
+            decision(&worker, NodeLifecycleTransition::PermanentFailure),
+            decision(&powered_off, NodeLifecycleTransition::PowerOff),
+        ],
+        std::slice::from_ref(&standby),
+        at,
+    );
+
+    assert_eq!(
+        events,
+        vec![
+            ObservableEvent::node_state(at, io_probe.clone(), NodeLifecycle::Crashed),
+            ObservableEvent::node_state(at, io_probe, NodeLifecycle::Started),
+            ObservableEvent::node_state(at, worker, NodeLifecycle::Crashed),
+            ObservableEvent::node_state(at, standby, NodeLifecycle::Started),
+        ]
+    );
+}
+
+#[test]
+fn lifecycle_crash_replacement_satisfies_eventually_property_and_latches_trigger() {
+    use crucible_engine::model::NodeLifecycleTransition;
+    use crucible_engine::{
+        Action, AssertionDef, AssertionId, AssertionPhase, EventGraph, ObservableEventPayload,
+        Plan, Predicate, Properties, Property, ReadyPoint, SchedulerEventLogPayload, Seed,
+        WorldNode,
+    };
+
+    let io_probe = NodeId {
+        name: String::from("io-probe"),
+    };
+    let world = World::from_nodes(vec![WorldNode {
+        id: io_probe.clone(),
+        arch: VmArchitecture::X86_64,
+        memory_mib: 64,
+        cmdline: String::new(),
+        ready_point: ReadyPoint::FixedIcount {
+            icount: Icount { retired: 0 },
+        },
+        white_box: crucible_engine::WhiteBoxPolicy::Disabled,
+        smp_vcpus: crucible_engine::NodeTemplate::DEFAULT_SMP_VCPUS,
+        kernel: None,
+        root_image: None,
+        initrd: None,
+    }])
+    .expect("single-node world");
+    let assertion_id = AssertionId::from_name("io-probe-eventually-restarts");
+    let properties = Properties::from_assertions_for_world(
+        &world,
+        vec![AssertionDef {
+            id: assertion_id.clone(),
+            message: String::from("After io-probe crashes, it eventually restarts"),
+            property: Property::Eventually {
+                trigger: Predicate::node_state(io_probe.clone(), NodeLifecycle::Crashed),
+                property: Predicate::node_state(io_probe.clone(), NodeLifecycle::Started),
+                deadline: VirtualTime { ticks: 40_000 },
+            },
+        }],
+    )
+    .expect("eventually property");
+    let graph = EventGraph::builder()
+        .event("pass-after-restart")
+        .when(Predicate::all_of(vec![
+            Predicate::once(Predicate::assertion_state(
+                assertion_id.clone(),
+                AssertionPhase::Satisfied,
+            )),
+            Predicate::once(Predicate::node_state(
+                io_probe.clone(),
+                NodeLifecycle::Crashed,
+            )),
+        ]))
+        .action(Action::pass())
+        .build_with_assertions_for_world(vec![assertion_id.clone()], &world)
+        .expect("event graph");
+    let plan = Plan::from_event_graph_with_assertions_for_world(&world, vec![assertion_id], graph)
+        .expect("plan");
+    let source = ScenarioDefForm::from_components(&world, &plan, &properties, Seed::from_u64(7))
+        .expect("scenario");
+
+    let mut lifecycle = production_loop_without_backends(&source);
+    lifecycle
+        .settle_trigger_graph()
+        .expect("genesis settlement");
+    assert!(lifecycle.arena.terminal_verdict.is_none());
+
+    let at = VirtualTime { ticks: 9_000 };
+    let crash_decision = QemuNodeLifecycleDecision {
+        node: io_probe.clone(),
+        action: ContentHash::from_bytes(b"crash-io-probe"),
+        requested_transition: NodeLifecycleTransition::Crash,
+        effective_transition: NodeLifecycleTransition::Crash,
+        cause: 1,
+        expected_exit_code: Some(70),
+        observed_icount: at.ticks,
+        pre_exit_hash: None,
+        event_evidence: ContentHash::from_bytes(b"crash-evidence"),
+    };
+    let events = lifecycle_transition_node_state_events(&[crash_decision], &[], at);
+    lifecycle
+        .authority
+        .inner
+        .loop_impl_mut()
+        .append_observable_events(events)
+        .expect("append crash and restart node states");
+
+    let appends = lifecycle
+        .settle_trigger_graph()
+        .expect("settle after crash replacement");
+    assert!(appends.iter().flat_map(|append| &append.entries).any(|entry| {
+        matches!(
+            entry.payload(),
+            SchedulerEventLogPayload::Observable(ObservableEventPayload::AssertionStateChanged {
+                name,
+                state: AssertionPhase::Satisfied,
+            }) if name.name.as_str() == "io-probe-eventually-restarts"
+        )
+    }));
+    assert_eq!(
+        lifecycle.arena.terminal_verdict,
+        Some(QuantumTerminalVerdict::Passed)
+    );
+}
+
+#[test]
+fn finish_quantum_after_backend_drains_storage_io_completions_before_trigger_settlement() {
+    use crucible_engine::{
+        Action, EventGraph, IoEventKind, ObservableEventPayload, Plan, Predicate, Properties,
+        ReadyPoint, SchedulerEventLogPayload, Seed, WorldNode,
+    };
+
+    let curl = NodeId {
+        name: String::from("curl"),
+    };
+    let io_probe = NodeId {
+        name: String::from("io-probe"),
+    };
+    let vm = |id: &NodeId| WorldNode {
+        id: id.clone(),
+        arch: VmArchitecture::X86_64,
+        memory_mib: 64,
+        cmdline: String::new(),
+        ready_point: ReadyPoint::FixedIcount {
+            icount: Icount { retired: 0 },
+        },
+        white_box: crucible_engine::WhiteBoxPolicy::Disabled,
+        smp_vcpus: crucible_engine::NodeTemplate::DEFAULT_SMP_VCPUS,
+        kernel: None,
+        root_image: None,
+        initrd: None,
+    };
+    let world = World::from_nodes(vec![vm(&curl), vm(&io_probe)]).expect("two-node world");
+    let graph = EventGraph::builder()
+        .event("pass-on-block-and-ninep-io")
+        .when(Predicate::all_of(vec![
+            Predicate::once(Predicate::io_pattern(curl.clone(), IoEventKind::Any)),
+            Predicate::once(Predicate::io_pattern(io_probe.clone(), IoEventKind::NineP)),
+        ]))
+        .action(Action::pass())
+        .build_for_world(&world)
+        .expect("io trigger graph");
+    let plan = Plan::from_event_graph_for_world(&world, graph).expect("io plan");
+    let source =
+        ScenarioDefForm::from_components(&world, &plan, &Properties::empty(), Seed::from_u64(11))
+            .expect("io scenario");
+
+    let mut lifecycle = production_loop_without_backends(&source);
+    lifecycle
+        .settle_trigger_graph()
+        .expect("genesis settlement");
+    assert!(lifecycle.arena.terminal_verdict.is_none());
+
+    // Advance the condition prefix to tick 5000, matching a completed quantum.
+    let boundary = VirtualTime { ticks: 5_000 };
+    lifecycle
+        .authority
+        .inner
+        .loop_impl_mut()
+        .append_evaluation_boundary(
+            boundary,
+            crucible_engine::SchedulerEvaluationBoundaryKind::Quantum,
+        )
+        .expect("advance evaluation boundary");
+    lifecycle
+        .transients
+        .storage_fault_observations
+        .lock()
+        .expect("observation journal lock")
+        .append_io_completions([
+            storage_faults::PendingIoCompletion {
+                completion_ticks: 4_500,
+                node: io_probe.clone(),
+                kind: IoEventKind::NineP,
+            },
+            storage_faults::PendingIoCompletion {
+                completion_ticks: 4_200,
+                node: curl.clone(),
+                kind: IoEventKind::Any,
+            },
+        ])
+        .expect("queue block and 9p completions");
+
+    let scheduler = lifecycle.authority.inner.loop_impl();
+    let outcome = QuantumOutcome {
+        configuration: scheduler.configuration().clone(),
+        frontier: boundary,
+        advanced_node: None,
+        resolved_events: Vec::new(),
+        decisions: Vec::new(),
+        discovered_choices: Vec::new(),
+        event_log_entries: Vec::new(),
+        event_log_segment_bytes: Vec::new(),
+        event_log_segment_text: String::new(),
+        event_log_segment_hash: None,
+        event_log_offset: scheduler.event_log_offset(),
+        scheduler_quiescence: None,
+    };
+    let settled = lifecycle
+        .finish_quantum_after_backend(
+            outcome,
+            quantum_loop::PendingLiveNetworkPrefix::empty_for_test(0),
+        )
+        .expect("finish quantum after backend");
+
+    let io_events = settled
+        .event_log_entries
+        .iter()
+        .filter_map(|entry| match entry.payload() {
+            SchedulerEventLogPayload::Observable(ObservableEventPayload::IoCompletion {
+                node,
+                kind,
+                ..
+            }) => Some((entry.at(), node.clone(), *kind)),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        io_events,
+        vec![
+            (boundary, curl, IoEventKind::Any),
+            (boundary, io_probe, IoEventKind::NineP),
+        ]
+    );
+    assert_eq!(
+        lifecycle.arena.terminal_verdict,
+        Some(QuantumTerminalVerdict::Passed)
+    );
 }

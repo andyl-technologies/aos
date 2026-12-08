@@ -12,7 +12,7 @@ use super::*;
 pub(super) mod disk_basis;
 mod native_disk_seal;
 mod resource_usage;
-use disk_basis::ProductionVmHotForkDiskBasis;
+use disk_basis::{FileStatFingerprint, ProductionVmHotForkDiskBasis};
 use native_disk_seal::ProductionVmHotForkDiskCustody;
 pub use resource_usage::ProductionVmHotForkSourceWorldResourceUsage;
 
@@ -42,6 +42,8 @@ pub struct ProductionVmHotForkSourceWorld {
     continuation: ProductionVmHotForkWorldContinuation,
     prepared: Vec<QemuNodeSetPreparedHotForkTemplate>,
     disk_custody: BTreeMap<NodeId, Arc<ProductionVmHotForkDiskCustody>>,
+    frozen_mutable_stats: BTreeMap<NodeId, (FileStatFingerprint, FileStatFingerprint)>,
+    source_graph_authenticated: bool,
     poisoned: bool,
 }
 
@@ -99,6 +101,9 @@ impl ProductionVmHotForkSourceWorld {
     #[cfg(any(test, feature = "test-support"))]
     pub fn replace_scheduler_for_test(&mut self, scheduler: SingleSchedulerCheckpoint) {
         self.continuation.frozen.frozen_arena.scheduler = Arc::new(scheduler);
+        if let Some(hot) = self.continuation.hot_attachment_mut() {
+            hot.hot_fork_scheduler = None;
+        }
     }
 
     /// Mints a process-neutral continuation for one child world.
@@ -293,7 +298,14 @@ impl ProductionVmHotForkSourceWorld {
     /// the complete world when any source rollback cannot be authenticated as
     /// complete within the finite rollback bound.
     pub fn recover(
+        self,
+    ) -> Result<ProductionVmLifecycleLoop, ProductionVmHotForkSourceWorldPreparationFailure> {
+        self.recover_inner(true)
+    }
+
+    fn recover_inner(
         mut self,
+        restore_ram_paging: bool,
     ) -> Result<ProductionVmLifecycleLoop, ProductionVmHotForkSourceWorldPreparationFailure> {
         let Some(mut lifecycle) = self.lifecycle.take() else {
             return Err(
@@ -313,6 +325,23 @@ impl ProductionVmHotForkSourceWorld {
         let rollback = rollback_hot_fork_sources(&mut lifecycle, &targets);
         if rollback.nodes.is_empty() {
             self.prepared.clear();
+            if restore_ram_paging && let Some(paging) = lifecycle.authority.ram_paging.as_mut() {
+                for target in &targets {
+                    if let Err(error) = paging.restore_node_before_resume(
+                        &target.node,
+                        &mut lifecycle.caches.ram_paging_stats,
+                    ) {
+                        return Err(ProductionVmHotForkSourceWorldPreparationFailure::new(
+                            *lifecycle,
+                            format!(
+                                "restore paged host RAM for recovered source `{}`: {error}",
+                                target.node.name
+                            ),
+                            vec![target.node.clone()],
+                        ));
+                    }
+                }
+            }
             return Ok(*lifecycle);
         }
         self.prepared.clear();
@@ -339,7 +368,7 @@ impl ProductionVmHotForkSourceWorld {
     /// lifecycle shutdown cannot be authenticated as complete.
     pub fn retire(self) -> Result<(), LifecycleApiError> {
         let mut lifecycle = self
-            .recover()
+            .recover_inner(false)
             .map_err(|failure| loop_factory_error(failure.to_string()))?;
         if let Err(error) = lifecycle.shutdown() {
             // Best-effort shutdown already ran; drop the lifecycle cleanly so
@@ -439,13 +468,26 @@ impl ProductionVmHotForkSourceWorld {
                         node.name
                     )));
                 }
-                // PREPARE freezes the writable seal into the retained source.
-                // Its complete frozen graph now authenticates current custody.
-                custody.authenticate_source_graph(
-                    lifecycle,
-                    node,
-                    prepared.template_generation(),
-                )?;
+                let mutable_unchanged = match self.frozen_mutable_stats.get(node).copied() {
+                    Some(stats) => custody.mutable_file_stats_match(stats)?,
+                    None => false,
+                };
+                if self.source_graph_authenticated && mutable_unchanged {
+                    // The frozen native source graph was already authenticated
+                    // against QEMU after PREPARE, and every immutable and
+                    // mutable file's pinned metadata fingerprint is unchanged.
+                    custody.validate_source_identity(lifecycle, node)?;
+                } else {
+                    // PREPARE freezes the writable seal into the retained source.
+                    // Its complete frozen graph now authenticates current custody.
+                    custody.authenticate_source_graph(
+                        lifecycle,
+                        node,
+                        prepared.template_generation(),
+                    )?;
+                    self.frozen_mutable_stats
+                        .insert(node.clone(), custody.mutable_file_stats()?);
+                }
             } else if disk_bases.is_some_and(|bases| bases.contains_key(node)) {
                 return Err(hot_fork_boundary_error(format!(
                     "prepared source `{}` lost its disk file custody",
@@ -453,6 +495,7 @@ impl ProductionVmHotForkSourceWorld {
                 )));
             }
         }
+        self.source_graph_authenticated = true;
         Ok(())
     }
 }
@@ -462,25 +505,29 @@ impl Drop for ProductionVmHotForkSourceWorld {
         let Some(mut lifecycle) = self.lifecycle.take() else {
             return;
         };
-        if self.poisoned {
-            // Skip duplicate or unsafe rollback when poisoned; dropping the
-            // lifecycle still frees memory and reaps/closes owned handles.
-            drop(lifecycle);
-            return;
+        if !self.poisoned {
+            let targets = self
+                .prepared
+                .iter()
+                .map(|prepared| HotForkRollbackTarget {
+                    node: prepared.node().clone(),
+                    template_generation: Some(prepared.template_generation()),
+                })
+                .collect::<Vec<_>>();
+            let rollback = rollback_hot_fork_sources(&mut lifecycle, &targets);
+            if !rollback.nodes.is_empty() {
+                self.poisoned = true;
+            }
         }
-        let targets = self
-            .prepared
-            .iter()
-            .map(|prepared| HotForkRollbackTarget {
-                node: prepared.node().clone(),
-                template_generation: Some(prepared.template_generation()),
-            })
-            .collect::<Vec<_>>();
-        let rollback = rollback_hot_fork_sources(&mut lifecycle, &targets);
-        if !rollback.nodes.is_empty() {
-            self.poisoned = true;
-            drop(lifecycle);
-        }
+        // Release source-held template leases and pinned backing-file handles
+        // before shutting down so aggregate project-quota cleanup does not see
+        // unlinked open inodes, then synchronously reap remaining source
+        // processes and release attempt storage before dropping the lifecycle
+        // so process exit cannot race a detached quarantine thread.
+        self.prepared.clear();
+        self.disk_custody.clear();
+        lifecycle.shutdown_for_source_drop();
+        drop(lifecycle);
     }
 }
 
@@ -598,9 +645,12 @@ impl Drop for ProductionVmHotForkSourceWorldPreparationFailure {
             return;
         }
         self.poisoned = true;
-        // Drop the lifecycle cleanly to release Rust heap memory and let child
-        // process/guard destructors reap and close owned handles without leaks.
-        drop(self.lifecycle.take());
+        // Synchronously reap remaining processes and release attempt storage so
+        // process exit cannot race detached quarantine cleanup.
+        if let Some(mut lifecycle) = self.lifecycle.take() {
+            lifecycle.shutdown_for_source_drop();
+            drop(lifecycle);
+        }
     }
 }
 
@@ -934,8 +984,8 @@ impl ProductionVmHotForkWorldContinuation {
     ) -> Result<ProductionVmHotForkRestoreParts, LifecycleApiError> {
         let FrozenRun {
             frozen_arena: arena,
+            journal_position,
             tier_attachment,
-            ..
         } = self.frozen;
         let FrozenRunTierAttachment::Hot(hot) = tier_attachment else {
             return Err(loop_factory_error(
@@ -973,6 +1023,10 @@ impl ProductionVmHotForkWorldContinuation {
             block_bindings: hot.block_bindings,
             ninep_bindings: hot.ninep_bindings,
             active_host_io: hot.active_host_io,
+            scheduler_identity: hot.scheduler_identity,
+            hot_fork_scheduler: hot.hot_fork_scheduler,
+            journal_position: Some(journal_position),
+            inherited_exact_ram_rebase: hot.inherited_exact_ram_rebase,
         })
     }
 }
@@ -1214,11 +1268,38 @@ impl ProductionVmLifecycleLoop {
             ));
         }
         for node in &retained_nodes {
+            let working_directory = match self
+                .authority
+                .node_leases
+                .get_mut(node)
+                .ok_or_else(|| {
+                    hot_fork_boundary_error(format!(
+                        "retained hot-fork child `{}` has no generation lease",
+                        node.name
+                    ))
+                })
+                .and_then(|lease| {
+                    lease
+                        .open_hot_fork_adoption_directory()
+                        .map_err(|error| hot_fork_boundary_error(error.to_string()))
+                }) {
+                Ok(directory) => directory,
+                Err(error) => {
+                    return Err(ProductionVmHotForkSourceWorldPreparationFailure::new(
+                        self,
+                        format!(
+                            "open adoption working directory for child `{}`: {error}",
+                            node.name
+                        ),
+                        retained_nodes.clone(),
+                    ));
+                }
+            };
             if let Err(error) = self
                 .authority
                 .inner
                 .backend_mut()
-                .adopt_hot_fork_child_as_template_source(node)
+                .adopt_hot_fork_child_as_template_source(node, working_directory)
             {
                 return Err(ProductionVmHotForkSourceWorldPreparationFailure::new(
                     self,
@@ -1460,6 +1541,8 @@ impl ProductionVmLifecycleLoop {
             continuation,
             prepared,
             disk_custody,
+            frozen_mutable_stats: BTreeMap::new(),
+            source_graph_authenticated: false,
             poisoned: false,
         };
         if let Err(error) = world.validate_source_ownership() {
@@ -1486,6 +1569,54 @@ impl ProductionVmLifecycleLoop {
                     *lifecycle, message, rollback,
                 ),
             );
+        }
+
+        // All retained source VMs are now paused and validated. Evict cold RAM
+        // pages/permits when policy allows so idle pool sources release host
+        // MemoryBudget back to active worlds.
+        if let Some(lifecycle) = world.lifecycle.as_deref_mut()
+            && let Some(paging) = lifecycle.authority.ram_paging.as_mut()
+        {
+            for token in &world.prepared {
+                if let Err(error) =
+                    paging.evict_paused_node(token.node(), &mut lifecycle.caches.ram_paging_stats)
+                {
+                    let message = format!(
+                        "evict cold RAM at hot-fork freeze boundary for `{}`: {error}",
+                        token.node().name
+                    );
+                    let targets = world
+                        .prepared
+                        .iter()
+                        .map(|prepared| HotForkRollbackTarget {
+                            node: prepared.node().clone(),
+                            template_generation: Some(prepared.template_generation()),
+                        })
+                        .collect::<Vec<_>>();
+                    let Some(mut lifecycle) = world.lifecycle.take() else {
+                        return Err(
+                            ProductionVmHotForkSourceWorldPreparationFailure::new_without_lifecycle(
+                                message,
+                            ),
+                        );
+                    };
+                    let rollback = rollback_hot_fork_sources(&mut lifecycle, &targets);
+                    if let Some(paging) = lifecycle.authority.ram_paging.as_mut() {
+                        for target in &targets {
+                            let _ = paging.restore_node_before_resume(
+                                &target.node,
+                                &mut lifecycle.caches.ram_paging_stats,
+                            );
+                        }
+                    }
+                    world.prepared.clear();
+                    return Err(
+                        ProductionVmHotForkSourceWorldPreparationFailure::with_rollback(
+                            *lifecycle, message, rollback,
+                        ),
+                    );
+                }
+            }
         }
         Ok(world)
     }
@@ -1569,6 +1700,24 @@ impl ProductionVmLifecycleLoop {
             .into_iter()
             .collect();
         let selectable_catalog_plans = self.authority.inner.backend().selectable_catalog_plans();
+        let mut inherited_exact_ram_rebase = BTreeMap::new();
+        if let Some(rebase) = &self.caches.repository_exact_ram_rebase {
+            for (node, identity) in &rebase.targets {
+                if self.arena.node_service_states.get(node)
+                    != Some(&ProductionNodeServiceState::PermanentlyFailed)
+                {
+                    inherited_exact_ram_rebase.insert(node.clone(), *identity);
+                }
+            }
+        } else if let Some(parent) = self.caches.exact_ram_parents.values().next() {
+            for (node, checkpoint) in &parent.targets {
+                if self.arena.node_service_states.get(node)
+                    != Some(&ProductionNodeServiceState::PermanentlyFailed)
+                {
+                    inherited_exact_ram_rebase.insert(node.clone(), checkpoint.identity.into());
+                }
+            }
+        }
         let after = self.hot_fork_node_boundaries()?;
         if before != after || scheduler.frontier() != checkpoint_virtual_time {
             return Err(hot_fork_boundary_error(
@@ -1576,6 +1725,15 @@ impl ProductionVmLifecycleLoop {
             ));
         }
 
+        let hot_fork_scheduler = Arc::new(
+            self.authority
+                .inner
+                .loop_impl()
+                .hot_fork_snapshot()
+                .map_err(|error| {
+                    hot_fork_boundary_error(format!("capture hot-fork scheduler snapshot: {error}"))
+                })?,
+        );
         let journal_position = self
             .authority
             .inner
@@ -1612,6 +1770,9 @@ impl ProductionVmLifecycleLoop {
                     block_bindings: self.inputs.block_bindings.clone(),
                     ninep_bindings: self.inputs.ninep_bindings.clone(),
                     active_host_io,
+                    scheduler_identity,
+                    hot_fork_scheduler: Some(hot_fork_scheduler),
+                    inherited_exact_ram_rebase,
                     nodes: before,
                     io_nodes,
                 })),

@@ -9,7 +9,7 @@ use crate::{AttemptId, MeasurementSet, Observation};
 pub const MAX_CAMPAIGN_TRACE_CHUNK_BYTES: u32 = 1024 * 1024;
 
 /// Maximum logical bytes admitted for one observation-linked trace.
-pub const MAX_CAMPAIGN_TRACE_BYTES: u64 = 64 * 1024 * 1024;
+pub const MAX_CAMPAIGN_TRACE_BYTES: u64 = 512 * 1024 * 1024;
 
 /// Trace leaf selected from one authenticated attempt observation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

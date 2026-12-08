@@ -335,6 +335,7 @@ impl ProductionVmLifecycleLoop {
         self.capture_fresh_exact_checkpoint_set_with_terminal_nodes(
             configuration,
             &BTreeSet::new(),
+            None,
             boundary,
         )
     }
@@ -343,6 +344,7 @@ impl ProductionVmLifecycleLoop {
         &mut self,
         configuration: &Configuration,
         terminal_nodes: &BTreeSet<NodeId>,
+        lifecycle_work: Option<&crucible_qemu_host::QemuNodeLifecycleWork>,
         boundary: &mut dyn FnMut() -> Result<(), SchedulerError>,
     ) -> Result<ContentHash, SchedulerError> {
         self.require_published_host_continuation()?;
@@ -356,6 +358,7 @@ impl ProductionVmLifecycleLoop {
             return self.capture_exact_checkpoint_set_with_terminal_nodes(
                 configuration,
                 terminal_nodes,
+                lifecycle_work,
                 boundary,
             );
         };
@@ -379,6 +382,7 @@ impl ProductionVmLifecycleLoop {
         let result = self.capture_exact_checkpoint_set_with_terminal_nodes(
             configuration,
             terminal_nodes,
+            lifecycle_work,
             boundary,
         );
         if result.is_err()
@@ -406,6 +410,7 @@ impl ProductionVmLifecycleLoop {
         self.capture_exact_checkpoint_set_with_terminal_nodes(
             configuration,
             &BTreeSet::new(),
+            None,
             boundary,
         )
     }
@@ -414,6 +419,7 @@ impl ProductionVmLifecycleLoop {
         &mut self,
         configuration: &Configuration,
         terminal_nodes: &BTreeSet<NodeId>,
+        lifecycle_work: Option<&crucible_qemu_host::QemuNodeLifecycleWork>,
         boundary: &mut dyn FnMut() -> Result<(), SchedulerError>,
     ) -> Result<ContentHash, SchedulerError> {
         self.require_published_host_continuation()?;
@@ -638,8 +644,12 @@ impl ProductionVmLifecycleLoop {
         }
 
         boundary()?;
-        let result =
-            self.capture_reserved_exact_checkpoint_set(configuration, terminal_nodes, boundary);
+        let result = self.capture_reserved_exact_checkpoint_set(
+            configuration,
+            terminal_nodes,
+            lifecycle_work,
+            boundary,
+        );
         finish_exact_checkpoint_transaction(
             &mut self.caches.checkpoint_targets,
             configuration_id,
@@ -672,6 +682,19 @@ impl ProductionVmLifecycleLoop {
                     capture.snapshot_cleanup_pending = false;
                 }
                 if capture.resume_pending {
+                    if let Some(paging) = self.authority.ram_paging.as_mut() {
+                        paging
+                            .restore_node_before_resume(
+                                &capture.node,
+                                &mut self.caches.ram_paging_stats,
+                            )
+                            .map_err(|error| SchedulerError::BoundaryViolation {
+                                message: format!(
+                                    "restore paged host RAM before resuming `{}`: {error}",
+                                    capture.node.name
+                                ),
+                            })?;
+                    }
                     self.authority
                         .inner
                         .backend_mut()
@@ -1414,6 +1437,7 @@ mod tests {
                 .capture_fresh_exact_checkpoint_set_with_terminal_nodes(
                     fixture.configuration(),
                     &terminal_nodes,
+                    None,
                     &mut || Ok(())
                 )
                 .is_err(),

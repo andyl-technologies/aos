@@ -876,3 +876,66 @@ fn samples_for_metric(samples: &[MeasurementRuntimeSample], metric: &str) -> Vec
         })
         .collect()
 }
+
+#[test]
+fn event_delta_retains_only_boundary_endpoint_samples() -> Result<(), Box<dyn Error>> {
+    let fixture = crate::happy_path_scenario()?;
+    let server = node("server");
+    let definitions = MeasurementDefinitions::new(
+        fixture.scenario.world(),
+        fixture.scenario.plan(),
+        fixture.scenario.properties(),
+        vec![MeasurementDefinition {
+            id: MeasurementId::parse("elapsed")?,
+            begin: BoundarySelector::ScenarioGenesis,
+            end: BoundarySelector::SchedulerQuiescence,
+            timeout: None,
+            cohort: CohortPolicy::All(vec![server.clone()]),
+            metrics: vec![MetricDefinition {
+                id: MetricId::parse("virtual-time")?,
+                value_type: MetricValueType::UnsignedInteger,
+                unit: UnitId::parse("virtual_ticks")?,
+                source: MetricSource::VirtualTime,
+                aggregation: Aggregation::EventDelta,
+            }],
+        }],
+    )?;
+    let entries = (0_u64..10)
+        .map(|sequence| {
+            retained_model_event(
+                sequence,
+                (sequence + 1) * 100,
+                &server,
+                "tick",
+                BTreeMap::new(),
+            )
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let samples = derive_model_measurement_samples(&definitions, &entries)?;
+    assert_eq!(samples.len(), 10);
+
+    let terminal = MeasurementTerminalState {
+        scenario_ready_at: None,
+        at: VirtualTime { ticks: 1_000 },
+        node_icounts: BTreeMap::from([(server, Icount { retired: 1_000 })]),
+        scheduler_quiescent: true,
+    };
+    let evaluation = evaluate_measurements(&definitions, &entries, samples, &terminal)?;
+    let outcome = &evaluation.outcomes()[&MeasurementId::parse("elapsed")?];
+    let metric = &outcome.metrics()[&MetricId::parse("virtual-time")?];
+    assert_eq!(metric.samples().len(), 2);
+    assert_eq!(metric.evidence().len(), 2);
+    assert_eq!(
+        metric.samples()[0].value(),
+        &MeasurementSampleValue::Unsigned(100)
+    );
+    assert_eq!(
+        metric.samples()[1].value(),
+        &MeasurementSampleValue::Unsigned(1_000)
+    );
+    assert_eq!(
+        metric.aggregate(),
+        &MeasurementAggregateValue::Unsigned(900)
+    );
+    Ok(())
+}

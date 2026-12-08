@@ -201,6 +201,22 @@ impl PluginNinePIo {
         outbound_ring: DirectedRing,
         inbound_ring: DirectedRing,
     ) -> Result<Self, NinePIoError> {
+        Self::from_directed_rings_with_next_request_id(vm_slot, outbound_ring, inbound_ring, 0)
+    }
+
+    /// Builds 9p callback state at an authenticated continuation request id.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`NinePIoError::WrongOutboundRing`] or
+    /// [`NinePIoError::WrongInboundRing`] under the same conditions as
+    /// [`Self::from_directed_rings`].
+    pub fn from_directed_rings_with_next_request_id(
+        vm_slot: u32,
+        outbound_ring: DirectedRing,
+        inbound_ring: DirectedRing,
+        next_request_id: u32,
+    ) -> Result<Self, NinePIoError> {
         if outbound_ring.src_slot != vm_slot || outbound_ring.dst_slot != NINEP_IO_SLOT_U32 {
             return Err(NinePIoError::WrongOutboundRing {
                 expected_src_slot: vm_slot,
@@ -222,22 +238,43 @@ impl PluginNinePIo {
             });
         }
 
-        Ok(Self::new(vm_slot, outbound_ring.index, inbound_ring.index))
+        Ok(Self::new_with_next_request_id(
+            vm_slot,
+            outbound_ring.index,
+            inbound_ring.index,
+            next_request_id,
+        ))
     }
 
     /// Builds 9p callback state for the reserved 9p rings.
     #[must_use]
     pub fn new(vm_slot: u32, outbound_ring_index: u32, inbound_ring_index: u32) -> Self {
+        Self::new_with_next_request_id(vm_slot, outbound_ring_index, inbound_ring_index, 0)
+    }
+
+    /// Builds 9p callback state at an authenticated continuation request id.
+    #[must_use]
+    pub fn new_with_next_request_id(
+        vm_slot: u32,
+        outbound_ring_index: u32,
+        inbound_ring_index: u32,
+        next_request_id: u32,
+    ) -> Self {
         Self {
             owner_id: next_ninep_owner_id(),
             vm_slot,
             ninep_slot: NINEP_IO_SLOT_U32,
             outbound_ring_index,
             inbound_ring_index,
-            next_request_id: Cell::new(0),
+            next_request_id: Cell::new(next_request_id),
             pending_request_ids: PendingNinePRequests::new(),
             pending_delivery: RefCell::new(None),
         }
+    }
+
+    /// Restores the authenticated 9p request id before VM execution resumes.
+    pub fn restore_next_request_id(&self, next_request_id: u32) {
+        self.next_request_id.set(next_request_id);
     }
 
     /// Returns the VM slot whose 9p device this state serves.

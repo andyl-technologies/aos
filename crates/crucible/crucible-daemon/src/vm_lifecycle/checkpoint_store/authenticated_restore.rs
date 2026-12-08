@@ -74,24 +74,15 @@ impl DecodedProductionExactCheckpoint {
                 schedule: prefix,
             })
         };
-        let node_icounts = self
-            .checkpoint
-            .targets
-            .iter()
-            .map(|(node, target)| {
-                (
-                    node.clone(),
-                    crucible_engine::Icount {
-                        retired: target.counter,
-                    },
-                )
-            })
-            .collect();
+        // Leave modeled `node_icounts` empty to match thin replay from baked
+        // genesis during `TemporalGraph::replay_checkpoint`; live QEMU
+        // `node_icounts` are bound directly by `AttachGdb` from the resumed
+        // quantum loop.
         let mut checkpoint = Checkpoint::from_recorded_configuration(
             configuration,
             parent.as_ref(),
             self.checkpoint.scheduler.frontier(),
-            node_icounts,
+            BTreeMap::new(),
             CheckpointKind::Fat,
             BTreeMap::new(),
         )
@@ -144,11 +135,18 @@ impl ProductionVmExactNodeRestoreAdmissions {
         let paused = restored_node_paused(service_state)?;
         let process_generation =
             authenticated_node_generation(&self.checkpoint.node_generations, &node)?;
+        let selectable_catalog_plan = self.checkpoint.selectable_catalog_plans.remove(&node);
         let authority = self.checkpoint.repository_restore.as_mut().ok_or_else(|| {
             loop_factory_error("exact restore has no repository target authority")
         })?;
         authority
-            .take_replay_node_admission(&node, target.snapshot, paused, process_generation)
+            .take_replay_node_admission(
+                &node,
+                target.snapshot,
+                paused,
+                process_generation,
+                selectable_catalog_plan,
+            )
             .map(Some)
     }
 

@@ -430,3 +430,46 @@ fn control_v3_strict_delivery_cap_uses_shared_time_and_rebased_counter_floor() {
         105
     );
 }
+
+#[test]
+fn control_v3_ignores_halted_or_done_producers_and_advances_lagging_runnable_producer() {
+    // 1. A Done producer frozen behind its consumer must not cap the consumer.
+    let mut done_scheduler = scheduler();
+    done_scheduler.nodes[0].counter = NodeCounter { ticks: 5 };
+    done_scheduler.nodes[1].activity = SchedulerNodeActivity::Done;
+    done_scheduler.frontier = VirtualTime { ticks: 5 };
+    let done_prepared = done_scheduler
+        .prepare_host_concurrent_quantum_for_contract(
+            QuantumRequest {
+                configuration: done_scheduler.configuration().clone(),
+                control: Vec::new(),
+            },
+            2,
+            crate::BackendDispatchContract::ControlV3,
+        )
+        .unwrap_or_else(|error| panic!("done producer must not block consumer: {error}"));
+    assert_eq!(done_prepared.runs.len(), 1);
+    assert_eq!(done_prepared.runs[0].plan.node.node.name, "a");
+    assert_eq!(done_prepared.runs[0].plan.target_counter, 10);
+
+    // 2. When runnable consumer `a` is already at `b.time + latency - 1`,
+    // ControlV3 must defer `a` and advance lagging runnable producer `b`.
+    let mut lagging_scheduler = scheduler();
+    lagging_scheduler.nodes[0].counter = NodeCounter { ticks: 5 };
+    lagging_scheduler.frontier = VirtualTime { ticks: 0 };
+    let lagging_prepared = lagging_scheduler
+        .prepare_host_concurrent_quantum_for_contract(
+            QuantumRequest {
+                configuration: lagging_scheduler.configuration().clone(),
+                control: Vec::new(),
+            },
+            2,
+            crate::BackendDispatchContract::ControlV3,
+        )
+        .unwrap_or_else(|error| {
+            panic!("lagging producer must advance to unblock consumer: {error}")
+        });
+    assert_eq!(lagging_prepared.runs.len(), 1);
+    assert_eq!(lagging_prepared.runs[0].plan.node.node.name, "b");
+    assert_eq!(lagging_prepared.runs[0].plan.target_counter, 10);
+}

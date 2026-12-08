@@ -341,6 +341,21 @@ in rec {
       campaignFindingForkWriteVm = import ./phase9-campaign-finding-fork-write-vm.nix {inherit pkgs lib;};
       campaignEnvoyNetworkVm = import ./phase9-campaign-envoy-network-vm.nix {inherit pkgs lib;};
       campaignKnownFindingVm = import ./phase9-campaign-known-finding-vm.nix {inherit pkgs lib;};
+      qemuDeterminismFixesVm = import ./phase9-qemu-determinism-fixes-vm.nix {
+        inherit pkgs lib;
+        attrPath = "checks.crucible.phase9.gates.qemuDeterminismFixesVm";
+      };
+      spatialNetworkWorkloadVm = import ./phase9-spatial-network-workload-vm.nix {
+        inherit pkgs lib;
+        attrPath = "checks.crucible.phase9.gates.spatialNetworkWorkloadVm";
+      };
+      cliAndAuthorityWorkflowsVm = import ./phase9-cli-and-authority-workflows-vm.nix {
+        inherit pkgs lib;
+      };
+      boundedRamPagingVm = import ./phase9-bounded-ram-paging-vm.nix {
+        inherit pkgs lib;
+        attrPath = "checks.crucible.phase9.gates.boundedRamPagingVm";
+      };
       campaignMetadataMillion = import ./phase9-campaign-metadata-million.nix {
         inherit pkgs lib;
         attrPath = "checks.crucible.phase9.gates.campaignMetadataMillion";

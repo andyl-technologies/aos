@@ -439,7 +439,7 @@ pub enum QemuFreshExecutionRunnerError<F, D> {
     #[error("fresh production QEMU start replay failed: {0}")]
     StartReplay(#[source] QemuFreshStartReplayError),
     /// Guarded lifecycle admission or construction failed.
-    #[error("fresh production QEMU lifecycle construction failed")]
+    #[error("fresh production QEMU lifecycle construction failed: {0}")]
     Lifecycle(#[source] F),
     /// Modeled driving or post-shutdown result sealing failed.
     #[error("fresh production QEMU attempt driver failed")]

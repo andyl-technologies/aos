@@ -128,7 +128,7 @@
     ${pkgs.crucible}/bin/crucible-e2e-determinism-scenario \
       --populate-store /tmp/artifacts
 
-    for kernel in ${pkgs.linux}/boot/vmlinuz-*; do
+    for kernel in ${pkgs.linux-crucible}/boot/vmlinuz-*; do
       export CRUCIBLE_ATOMIC_WORLD_KERNEL="$kernel"
     done
     export CRUCIBLE_ATOMIC_WORLD_QEMU=${pkgs.qemu-crucible}/bin/qemu-system-x86_64
@@ -240,6 +240,7 @@ in
   testing.mkVMTest {
     name = "crucible-qemu-hot-fork-equivalence";
     memory = 8192;
+    headlessVcpuCount = 6;
     rootfsDeps = [
       flight
       guest
@@ -248,6 +249,7 @@ in
       pkgs.qemu-crucible
       pkgs.crucible-qemu-plugin
       pkgs.linux
+      pkgs.linux-crucible
       pkgs.e2fsprogs
       pkgs.coreutils
       pkgs.util-linux

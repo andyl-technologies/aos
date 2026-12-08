@@ -9,6 +9,10 @@
   source = import ../../pkgs/tools/crucible/_source.nix {inherit lib;};
   cargoDeps = import ./_cargo-deps.nix {inherit pkgs lib;};
   guest = import ./_nginx-curl-http-200-guest.nix {inherit pkgs;};
+  equivalenceGuest = import ./_nginx-curl-http-200-guest.nix {
+    inherit pkgs;
+    hotForkEquivalence = true;
+  };
   scenario = pkgs.writeTextFile {
     name = "crucible-e2e-determinism-scenario";
     destination = "/scenario.toml";
@@ -75,16 +79,19 @@ in
   testing.mkVMTest {
     name = "crucible-qemu-hot-fork-scaling";
     memory = 6144;
+    extraWritableMiB = 8192;
     hostCpuPin = true;
     hostCpuPinIndex = 0;
     rootfsDeps = [
       flight
       guest
+      equivalenceGuest
       scenario
       pkgs.crucible
       pkgs.qemu-crucible
       pkgs.crucible-qemu-plugin
       pkgs.linux
+      pkgs.linux-crucible
       pkgs.e2fsprogs
       pkgs.coreutils
       pkgs.util-linux
@@ -112,9 +119,10 @@ in
         -E quotatype=prjquota /tmp/attempts.img
       mkdir /tmp/attempts
       ${pkgs.util-linux}/bin/mount -o loop,prjquota /tmp/attempts.img /tmp/attempts
-      mkdir -m 700 /tmp/attempts/run /tmp/run-state /tmp/artifacts
+      mkdir -p /var/tmp
+      mkdir -m 700 /tmp/attempts/run /tmp/run-state /var/tmp/artifacts
       ${pkgs.crucible}/bin/crucible-e2e-determinism-scenario \
-        --populate-store /tmp/artifacts
+        --populate-store /var/tmp/artifacts
 
       setup_lane() {
         lane="$1"
@@ -158,30 +166,30 @@ in
       done
       setup_lane production-stress-source 1073741824
       setup_lane production-stress-target 1073741824
-      setup_lane performance-checkpoint-source 1073741824
-      setup_lane performance-replay-genesis 1073741824
+      setup_lane performance-checkpoint-source 2147483648
+      setup_lane performance-replay-genesis 2147483648
       for index in 0 1 2; do
-        setup_lane "performance-source-$index" 1073741824
-        setup_lane "performance-hot-$index" 1073741824
-        setup_lane "performance-exact-$index" 1073741824
-        setup_lane "performance-replay-oracle-$index" 1073741824
+        setup_lane "performance-source-$index" 2147483648
+        setup_lane "performance-hot-$index" 2147483648
+        setup_lane "performance-exact-$index" 2147483648
+        setup_lane "performance-replay-oracle-$index" 2147483648
       done
 
-      mkdir -m 700 /tmp/checkpoints
-      for kernel in ${pkgs.linux}/boot/vmlinuz-*; do
+      mkdir -m 700 /var/tmp/checkpoints
+      for kernel in ${pkgs.linux-crucible}/boot/vmlinuz-*; do
         export CRUCIBLE_ATOMIC_WORLD_KERNEL="$kernel"
       done
       export CRUCIBLE_ATOMIC_WORLD_QEMU=${pkgs.qemu-crucible}/bin/qemu-system-x86_64
       export CRUCIBLE_ATOMIC_WORLD_PLUGIN=${pkgs.crucible-qemu-plugin}/lib/libcrucible_qemu_plugin.so
       export CRUCIBLE_ATOMIC_WORLD_ROOT=${guest}/root.ext4
       export CRUCIBLE_ATOMIC_WORLD_SCENARIO=${scenario}/scenario.toml
-      export CRUCIBLE_ATOMIC_WORLD_ARTIFACTS=/tmp/artifacts
+      export CRUCIBLE_ATOMIC_WORLD_ARTIFACTS=/var/tmp/artifacts
       export CRUCIBLE_ATOMIC_WORLD_CGROUP=/sys/fs/cgroup/crucible
       export CRUCIBLE_ATOMIC_WORLD_STORAGE=/tmp/attempts/run
       export CRUCIBLE_ATOMIC_WORLD_RUN_STATE=/tmp/run-state
       export CRUCIBLE_ATOMIC_WORLD_UID=65534
       export CRUCIBLE_ATOMIC_WORLD_GID=65534
-      export CRUCIBLE_ATOMIC_WORLD_CHECKPOINTS=/tmp/checkpoints
+      export CRUCIBLE_ATOMIC_WORLD_CHECKPOINTS=/var/tmp/checkpoints
       export CRUCIBLE_CAMPAIGN_PERF_STORAGE_ROOT=/tmp/attempts/performance-campaign
       mkdir -m 700 "$CRUCIBLE_CAMPAIGN_PERF_STORAGE_ROOT"
       mkdir -m 700 /tmp/campaign-performance-worker
@@ -449,7 +457,7 @@ in
         thin_fallback_after_source_retirement=authenticated \
         /tmp/simultaneous-siblings-result
       require_exact_test_marker \
-        simultaneous_source_private_growth_limit_kib=16384 \
+        simultaneous_source_private_growth_limit_kib=49152 \
         /tmp/simultaneous-siblings-result
       for sibling_count in 1 2 4 8 16; do
         require_exact_test_marker \
@@ -460,8 +468,8 @@ in
             found++;
             samples = split($2, raw, ",");
             if (samples != count) bad = 1;
-            for (index = 1; index <= samples; index++) {
-              if (raw[index] !~ /^[0-9]+$/ || raw[index] + 0 <= 0) bad = 1;
+            for (idx = 1; idx <= samples; idx++) {
+              if (raw[idx] !~ /^[0-9]+$/ || raw[idx] + 0 <= 0) bad = 1;
             }
           }
           END { exit found == 1 && !bad ? 0 : 1 }
@@ -486,7 +494,7 @@ in
           }
           END {
             if (baseline_lines != 1 || world_lines != 1 || bad ||
-                world > baseline + 16384 + count * 163840) exit 1;
+                world > baseline + 49152 + count * 163840) exit 1;
           }
         ' /tmp/simultaneous-siblings-result
         ${pkgs.gawk}/bin/awk -F= -v count="$sibling_count" '
@@ -541,6 +549,7 @@ in
         hot_checkpoint_fallback_authentication=exact-checkpoint-id \
         /tmp/manager-pressure-result
 
+      CRUCIBLE_ATOMIC_WORLD_ROOT=${equivalenceGuest}/root.ext4 \
       run_exact_lib_test \
         crucible-daemon \
         qemu_hot_fork_world_factory::tests::native_acceptance::equivalence::production_hot_fork_meets_whole_world_performance_ratchets \

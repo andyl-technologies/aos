@@ -343,9 +343,12 @@ pub(crate) fn run_finding_bundle_branch(
         capture.deployment(),
         &qemu,
         &plugin,
-        private.path(),
+        &std::env::temp_dir(),
     )
     .map_err(|error| backend_error(format!("finding guest assets are invalid: {error}")))?;
+    guests
+        .grant_read_only_access_to_child_group(guarded.host.child_group_id())
+        .map_err(CliError::Io)?;
     let lifecycle = exact::lifecycle_config(
         &qemu,
         &plugin,

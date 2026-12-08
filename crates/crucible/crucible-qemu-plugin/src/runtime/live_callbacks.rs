@@ -132,6 +132,13 @@ pub(crate) struct LiveVcpuTimeCallbackState {
     control_stage_identity: Option<control_callback_stage::ControlStageIdentity>,
     idle_advance_completion_active: AtomicBool,
     last_icount: AtomicU64,
+    /// Last logical coordinate where inbound network RX delivery ran.
+    ///
+    /// Device callbacks update `last_icount` without draining inbound frames;
+    /// keeping the RX delivery floor separate ensures an unaligned due frame
+    /// crossed by a single retired instruction is never misclassified as late
+    /// before the boundary callback delivers it.
+    last_network_rx_floor_icount: AtomicU64,
     logical_restore_continuation_generation: AtomicU32,
     // Read-only callbacks use this release-published coordinate without
     // borrowing the mutex-owned QEMU token or buffered network payloads.
@@ -330,6 +337,7 @@ impl LiveVcpuTimeCallbackState {
             control_stage_identity: None,
             idle_advance_completion_active: AtomicBool::new(false),
             last_icount: AtomicU64::new(snapshot.current_icount),
+            last_network_rx_floor_icount: AtomicU64::new(snapshot.current_icount),
             logical_restore_continuation_generation: AtomicU32::new(0),
             pending_idle_advance_active: AtomicBool::new(false),
             pending_idle_advance_raw_icount: AtomicU64::new(0),

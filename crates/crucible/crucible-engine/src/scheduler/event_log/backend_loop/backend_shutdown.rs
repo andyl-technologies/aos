@@ -40,6 +40,14 @@ where
             return self.shutdown_preselection();
         }
         let final_network_append = self.backend.drain_network_outputs().and_then(|outputs| {
+            // Admitted fault-deferred queue frames whose resume coordinate lies
+            // beyond the committed frontier are already persisted by the fault
+            // adapter and must not be delivered prematurely at shutdown.
+            self.pending_network_outputs.retain(|output| {
+                output.route.is_none()
+                    || output.fault_continuation.cursor().not_before_ticks()
+                        <= self.committed_frontier.ticks
+            });
             self.pending_network_outputs.extend(outputs);
             let first_uncommitted = self
                 .pending_network_outputs

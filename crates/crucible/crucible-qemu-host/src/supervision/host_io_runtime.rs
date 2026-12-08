@@ -99,6 +99,13 @@ pub struct QemuLiveHostIoRuntime {
     fault_event_canonical_current_offset: usize,
     /// Plan-authored aggregate event-record ceiling reported by the resource limit.
     fault_event_configured_limit: usize,
+    /// Minimum timeout floor for post-quantum control-boundary clamp handshakes.
+    ///
+    /// Unbounded advance completion clamps its non-fatal liveness renewal poll
+    /// to 1s so host cancellation is observed promptly, whereas the final
+    /// completed-quantum clamp is fatal on timeout and must use the full
+    /// completion policy budget under heavy host contention.
+    clamp_timeout: Duration,
 }
 
 mod servicing;
@@ -289,7 +296,15 @@ impl QemuLiveHostIoRuntime {
             fault_event_staging_limit: HARD_FAULT_EVENT_CAPACITY as usize,
             fault_event_canonical_current_offset: 0,
             fault_event_configured_limit: HARD_FAULT_EVENT_CAPACITY as usize,
+            clamp_timeout: Duration::ZERO,
         })
+    }
+
+    /// Sets the minimum timeout floor for completed-quantum clamp handshakes.
+    #[must_use]
+    pub const fn with_clamp_timeout(mut self, clamp_timeout: Duration) -> Self {
+        self.clamp_timeout = clamp_timeout;
+        self
     }
 
     /// Attaches a block-I/O servicer driven once per advance poll.
@@ -479,7 +494,8 @@ impl QemuLiveHostIoRuntime {
                 self.scheduler_input_publish_generation,
                 &snapshot,
             );
-            let device_io_freeze_pending = device_io_freeze_is_pending(&snapshot);
+            let device_io_freeze_pending =
+                output_stop.is_none() && device_io_freeze_is_pending(&snapshot);
             let boundary = if checkpoint_idle_unreleased || device_io_freeze_pending {
                 QuantumBoundary::Pending
             } else {
@@ -497,7 +513,7 @@ impl QemuLiveHostIoRuntime {
                     self.scheduler_input_publish_generation = None;
                     self.checkpoint_idle_coordinate = None;
                     self.completed_settlement_snapshot = Some(snapshot);
-                    self.clamp_completed_quantum(&snapshot, timeout)?;
+                    self.clamp_completed_quantum(&snapshot, timeout.max(self.clamp_timeout))?;
                     self.completed_outbound_write_index = self.outbound_write_index()?;
                     self.service_console_output()?;
                     return Ok(QemuAsyncWaitOutcome::Completed);
@@ -508,11 +524,11 @@ impl QemuLiveHostIoRuntime {
                         self.checkpoint_idle_coordinate = None;
                         return Ok(QemuAsyncWaitOutcome::Completed);
                     }
-                    if self.device_wake_publish_generation.is_none()
-                        && backstop_timeouts > 0
-                        && backstop_timeouts.is_multiple_of(16)
-                    {
-                        if checkpoint_idle_unreleased {
+                    if backstop_timeouts > 0 && backstop_timeouts.is_multiple_of(16) {
+                        if self.device_wake_publish_generation.is_none()
+                            && checkpoint_idle_unreleased
+                            && (snapshot.control_boundary_ack & 1) != 0
+                        {
                             let _request = self.signal_wake(None)?;
                         } else {
                             self.write_wake_doorbell()?;
@@ -656,6 +672,7 @@ impl QemuHostIoRuntime for QemuLiveHostIoRuntime {
         .map_err(|source| {
             QemuAsyncDriverRuntimeError::new("clone hot-fork host-I/O runtime", source.to_string())
         })?;
+        continuation.clamp_timeout = self.clamp_timeout;
         continuation.checkpoint_idle_coordinate = self.checkpoint_idle_coordinate;
         continuation.staged_fault_events = self.staged_fault_events.clone();
         continuation.fault_event_staging_limit = self.fault_event_staging_limit;
@@ -990,11 +1007,12 @@ impl QemuHostIoRuntime for QemuLiveHostIoRuntime {
         }
         let device_servicers_attached =
             self.block.is_some() || self.ninep.is_some() || self.accelerator.is_some();
-        let zero_length_idle_control_wake = device_servicers_attached
+        let clamped_idle_control_wake = device_servicers_attached
             && initial_snapshot.status == STATUS_IDLE
-            && initial_snapshot.idle_wake_icount == initial_snapshot.current_icount;
+            && (initial_snapshot.idle_wake_icount == initial_snapshot.current_icount
+                || initial_snapshot.max_advance_icount <= initial_snapshot.current_icount);
         let tokenized_checkpoint_control_wake =
-            reached_boundary_control_wake || zero_length_idle_control_wake;
+            reached_boundary_control_wake || clamped_idle_control_wake;
         if tokenized_checkpoint_control_wake
             || checkpoint_pause_requires_control_doorbell(
                 &initial_snapshot,
@@ -1009,10 +1027,13 @@ impl QemuHostIoRuntime for QemuLiveHostIoRuntime {
             // Ring the main-loop doorbell in that state even with devices
             // attached: QEMU's two-pass control boundary orders any resulting
             // device bottom half before it publishes quiescence. An originally
-            // idle device VM with a future deadline retains the stricter
-            // no-doorbell path to avoid admitting a latent waiter. A zero-length
-            // idle publication has no futex edge left to observe pause and uses
-            // the same tokenized two-pass handoff as a reached boundary.
+            // unclamped idle device VM with a future deadline retains the
+            // stricter no-doorbell path to avoid admitting a latent waiter. A
+            // zero-length idle publication or a post-quantum clamped idle
+            // publication (`max_advance_icount <= current_icount`, where QEMU's
+            // idle control bridge parks on `halt_cond` instead of the scheduler
+            // futex) uses the same tokenized two-pass handoff as a reached
+            // boundary.
             let wake = if tokenized_checkpoint_control_wake {
                 // The paired token makes a vCPU resume callback yield without
                 // interpreting this control edge as guest authorization.

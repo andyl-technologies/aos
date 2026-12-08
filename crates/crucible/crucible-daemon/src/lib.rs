@@ -382,8 +382,8 @@ pub use executor_server::{
     MAX_EXECUTOR_PENDING_CONNECTIONS, UnixPeerExecutorIdentity,
 };
 pub use executor_service::{
-    ExecutorLocalService, ExecutorLocalServiceError, ExecutorLocalServiceReport,
-    ExecutorLocalServiceShutdown,
+    ExecutorLocalService, ExecutorLocalServiceDrainReport, ExecutorLocalServiceError,
+    ExecutorLocalServiceReport, ExecutorLocalServiceShutdown,
 };
 pub use executor_supervisor::{
     AttemptAdmissionValidator, CancellationOutcome, CheckpointCompletionOutcome,
@@ -653,6 +653,7 @@ pub use vm_lifecycle::{
     ProductionVmNodeGeneration, ProductionVmNodeLaunch, ProductionVmNodeLaunchRequest,
     ProductionVmNodeLauncher, ProductionVmNodeLease, ProductionVmNodeReplayLaunchProfile,
     ProductionVmPortableReplayAssetPaths, ProductionVmPortableReplayGuestAssetPaths,
+    ProductionVmRamPagingError, ProductionVmRamPagingStats,
     ProductionVmReplayExactNodeRestoreAdmission, build_production_vm_exact_resume_lifecycle,
     build_production_vm_lifecycle_loop_with_launcher, collect_signal_artifact_objects,
     collect_signal_artifact_objects_bounded, collect_signal_artifact_objects_with_budget,

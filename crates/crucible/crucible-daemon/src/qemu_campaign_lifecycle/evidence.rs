@@ -159,6 +159,31 @@ where
         Ok(entries)
     }
 
+    fn apply_network_fault_selection(
+        &mut self,
+        parent: &Configuration,
+        decision: SelectionDecision,
+        selected: &Configuration,
+    ) -> Result<Vec<SchedulerEventLogEntry>, SchedulerError> {
+        let entries = self
+            .lifecycle
+            .apply_network_fault_selection(parent, decision, selected)?;
+        self.evidence.record_appended_entries(&entries)?;
+        Ok(entries)
+    }
+
+    fn apply_default_network_fault_branch(
+        &mut self,
+        branch: &crucible_engine::NetworkFaultCampaignBranch,
+        nodes: &std::collections::BTreeSet<NodeId>,
+    ) -> Result<Vec<SchedulerEventLogEntry>, SchedulerError> {
+        let entries = self
+            .lifecycle
+            .apply_default_network_fault_branch(branch, nodes)?;
+        self.evidence.record_appended_entries(&entries)?;
+        Ok(entries)
+    }
+
     fn prepare_terminal_fingerprints(&mut self) -> Result<(), SchedulerError> {
         self.lifecycle.prepare_terminal_fingerprints()?;
         if self.staged_terminal_fingerprints.is_some() {

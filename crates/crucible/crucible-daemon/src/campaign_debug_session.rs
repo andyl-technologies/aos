@@ -24,7 +24,7 @@ use crucible_engine::{Checkpoint, Configuration, ScenarioDef, ScenarioDefForm};
 use crate::campaign_debug_inventory::CampaignDebugSessionInventory;
 use crate::crucible_artifact::{
     campaign_configuration_id, campaign_scenario_id,
-    decode_crucible_configuration_artifact_from_repository,
+    decode_crucible_configuration_artifact_with_signal_fault_replay_from_repository,
 };
 use crate::executor_supervisor::SelectedExactCheckpointRoot;
 use crate::qemu_campaign_resume::QemuExactResumeBasis;
@@ -116,10 +116,28 @@ type GuardedResumeBuilder = dyn Fn(
         &ScenarioDef,
         &ScenarioDefForm,
         &Configuration,
+        &crucible_engine::SignalFaultCampaignReplayPlan,
         ExactCheckpointId,
     ) -> Result<ProductionVmLifecycleLoop, CampaignDebugLifecycleBuildError>
     + Send
     + Sync;
+
+pub(crate) fn network_fault_replay_for_configuration_prefix(
+    configuration: &Configuration,
+    replay: &crucible_engine::SignalFaultCampaignReplayPlan,
+) -> Result<
+    crucible_engine::SignalFaultCampaignReplayPlan,
+    crucible_engine::NetworkFaultSelectableError,
+> {
+    let prefix_network_branches = replay
+        .network_branches()
+        .iter()
+        .filter(|branch| branch.selected().schedule.len() <= configuration.schedule.len())
+        .cloned()
+        .collect::<Vec<_>>();
+    crucible_engine::SignalFaultCampaignReplayPlan::empty(configuration.clone())
+        .with_network_branches(prefix_network_branches)
+}
 
 /// Cloneable owner capability for inspecting and restoring packaged checkpoints.
 pub struct CampaignDebugQemuCapability {
@@ -145,6 +163,7 @@ impl CampaignDebugQemuCapability {
             move |scenario: &ScenarioDef,
                   source: &ScenarioDefForm,
                   configuration: &Configuration,
+                  signal_fault_replay: &crucible_engine::SignalFaultCampaignReplayPlan,
                   checkpoint: ExactCheckpointId| {
                 let context = AttemptExecutionContext::new(
                     resources,
@@ -163,10 +182,11 @@ impl CampaignDebugQemuCapability {
                     resource_guards,
                 );
                 factory
-                    .begin_resume(
+                    .begin_resume_interactive_savepoint(
                         &restore_checkpoints,
                         checkpoint,
-                        QemuExactResumeBasis::new(scenario, source, configuration, None),
+                        QemuExactResumeBasis::new(scenario, source, configuration, None)
+                            .with_signal_fault_replay(signal_fault_replay),
                         &context,
                     )
                     .map_err(|error| CampaignDebugLifecycleBuildError {
@@ -400,13 +420,14 @@ impl CanonicalCampaignDebugController {
             .repository
             .load_configuration_artifact(reproduction.configuration_artifact())
             .map_err(|_| CampaignServiceFailure::IntegrityFailure)?;
-        let reproduction_configuration = decode_crucible_configuration_artifact_from_repository(
-            &source,
-            &scenario_artifact,
-            &configuration_artifact,
-            &self.repository,
-        )
-        .map_err(|_| CampaignServiceFailure::IntegrityFailure)?;
+        let (reproduction_configuration, reproduction_replay) =
+            decode_crucible_configuration_artifact_with_signal_fault_replay_from_repository(
+                &source,
+                &scenario_artifact,
+                &configuration_artifact,
+                &self.repository,
+            )
+            .map_err(|_| CampaignServiceFailure::IntegrityFailure)?;
         if reproduction.scenario() != campaign_scenario_id(source.id())
             || reproduction.configuration()
                 != campaign_configuration_id(reproduction_configuration.id())
@@ -427,11 +448,15 @@ impl CanonicalCampaignDebugController {
             finding.finding().exact_pin_retention(),
             &self.qemu.checkpoints,
         )?;
+        let debug_network_replay =
+            network_fault_replay_for_configuration_prefix(&configuration, &reproduction_replay)
+                .map_err(|_| CampaignServiceFailure::IntegrityFailure)?;
         let response_encoding = OpenCampaignDebugSessionResponse::prepare_encoding(checkpoint)
             .map_err(|_| CampaignServiceFailure::InvalidRequest)?;
         let build_resume = Arc::clone(&self.qemu.build_resume);
         let build_source = source.clone();
         let build_configuration = configuration.clone();
+        let build_signal_fault_replay = debug_network_replay;
         let scenario = source.scenario_def();
         let build_scenario = scenario.clone();
         let destroy_inventory = Arc::clone(&self.inventory);
@@ -457,6 +482,7 @@ impl CanonicalCampaignDebugController {
                         &build_scenario,
                         &build_source,
                         &build_configuration,
+                        &build_signal_fault_replay,
                         checkpoint,
                     )
                 }),

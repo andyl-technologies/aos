@@ -614,8 +614,11 @@ where
     R: UnixPeerCampaignPrincipalResolver + Send + Sync + 'static + ?Sized,
     A: CampaignPrincipalAuthorizer + Send + Sync + 'static + ?Sized,
 {
+    // Campaign RPC workers decode multi-node exact checkpoints and admit live
+    // debug lifecycles inline, which exceeds Rust's 2 MiB spawned-thread stack.
     thread::Builder::new()
         .name(format!("crucible-campaign-{slot}"))
+        .stack_size(16 * 1024 * 1024)
         .spawn(move || {
             let result = catch_unwind(AssertUnwindSafe(|| {
                 connection_worker_loop(slot, &connections, &context);

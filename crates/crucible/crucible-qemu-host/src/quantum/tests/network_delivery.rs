@@ -280,3 +280,46 @@ fn qemu_quantum_deliver_frame_fails_loud_on_sequence_overflow() {
         frame(1, 31, u32::MAX, b"last").delivery_key()
     );
 }
+
+#[test]
+fn qemu_quantum_enqueue_inbound_rejects_out_of_order_delivery_icount() {
+    let slot = NodeSlot::default();
+    let inbound_ring = RingHeader::new();
+    let outbound_ring = RingHeader::new();
+    let mut inbound_entries = frame_entries(8);
+    let mut outbound_entries = frame_entries(8);
+    let mut hot_path = hot_path(
+        &slot,
+        &inbound_ring,
+        &mut inbound_entries,
+        &outbound_ring,
+        &mut outbound_entries,
+    );
+
+    assert!(
+        hot_path
+            .enqueue_inbound_frame(QemuInboundFrame {
+                delivery_icount: icount(500),
+                src_node: 31,
+                sequence: 1,
+                payload: b"later".to_vec(),
+            })
+            .is_ok()
+    );
+    let err = hot_path
+        .enqueue_inbound_frame(QemuInboundFrame {
+            delivery_icount: icount(400),
+            src_node: 31,
+            sequence: 2,
+            payload: b"earlier".to_vec(),
+        })
+        .expect_err("out-of-order inbound enqueue must fail closed");
+    assert_eq!(
+        err,
+        QemuQuantumError::InboundDeliveryOrderRegressed {
+            previous: frame(500, 31, 1, b"later").delivery_key(),
+            next: frame(400, 31, 2, b"earlier").delivery_key(),
+        }
+    );
+    assert_eq!(inbound_ring.write_index(), 1);
+}

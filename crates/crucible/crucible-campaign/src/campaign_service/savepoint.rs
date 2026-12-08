@@ -364,8 +364,11 @@ impl CampaignSavepointResponse {
                     && !resolution.as_ref().is_some_and(|value| {
                         value.outcome == crate::SavepointCaptureOutcome::Ready
                             && !runtime.as_ref().is_some_and(|state| {
-                                state.phase() == CampaignAttemptPhase::Paused
-                                    && state.checkpoint().is_some()
+                                matches!(
+                                    state.phase(),
+                                    CampaignAttemptPhase::Paused
+                                        | CampaignAttemptPhase::CheckpointPromoting
+                                ) && state.checkpoint().is_some()
                             })
                     })
             }

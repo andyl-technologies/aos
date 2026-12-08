@@ -803,7 +803,8 @@ where
             Err(error) => {
                 drop(source);
                 drop(source_world);
-                self.sources.restore(source_lease);
+                self.sources.abandon();
+                drop(source_lease);
                 return Err(AttemptWorkerFailure::Retryable(Self::Error::Source(
                     error.to_string(),
                 )));
@@ -1061,7 +1062,7 @@ where
             Err(message) => {
                 quarantine_failed_assembly(source_world, resources, assembly, None);
                 return ProductionLifecycleStartOutcome::failed(
-                    AttemptWorkerFailure::Terminal(
+                    AttemptWorkerFailure::Retryable(
                         QemuProductionHotForkWorldLifecycleFactoryError::Assembly(message),
                     ),
                     CheckedOutSourceDisposition::OwnedByLifecycleOrQuarantine,

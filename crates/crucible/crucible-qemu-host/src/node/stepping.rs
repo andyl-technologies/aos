@@ -273,6 +273,38 @@ impl QemuNode {
         Ok((outcome, appended))
     }
 
+    pub(crate) const fn has_pending_stopped_boundary_resume(&self) -> bool {
+        self.selectable_resume_pending
+            || self.network_output_resume_pending
+            || self.hot_fork_resume_pending
+    }
+
+    pub(crate) fn advance_to_ceiling_with_event_log_and_markers(
+        &mut self,
+        ceiling: Icount,
+        event_log: &mut EventLog,
+    ) -> Result<(AdvanceOutcome, Vec<crucible_engine::ObservableEvent>), QemuNodeError> {
+        let report = self.advance_to_ceiling_report(ceiling)?;
+        let events = self.drain_scheduler_observable_events()?;
+        let marker_events = events
+            .iter()
+            .filter(|event| {
+                matches!(
+                    event.payload(),
+                    crucible_engine::ObservableEventPayload::GuestMarker { .. }
+                )
+            })
+            .cloned()
+            .collect();
+        event_log
+            .append_observable_events(events)
+            .map_err(|source| QemuNodeError::CoverageEventLog {
+                message: source.to_string(),
+            })?;
+        let outcome = self.finish_advance_report(ceiling, report)?;
+        Ok((outcome, marker_events))
+    }
+
     /// Drains pending observable events into the run's unified event log.
     ///
     /// A campaign driver calls this at its modeled observation boundary before
@@ -356,6 +388,33 @@ impl QemuNode {
             .enqueue_selectable_reply(pending, reply)
             .map_err(|source| {
                 QemuNodeError::from_channel(QemuNodeChannelPlane::ShmemHotPath, source)
+            })?;
+        self.selectable_resume_pending = true;
+        Ok(())
+    }
+
+    /// Confirms the native paused state at a campaign marker and arms QMP
+    /// resume for the next scheduler quantum.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`QemuNodeError`] when QEMU cannot confirm the native paused
+    /// state or another selectable resume is already pending.
+    pub fn arm_campaign_marker_resume(&mut self) -> Result<(), QemuNodeError> {
+        if self.selectable_resume_pending {
+            return Err(QemuNodeError::from_channel(
+                QemuNodeChannelPlane::ShmemHotPath,
+                QemuNodeChannelError::new(
+                    "release parked campaign marker",
+                    "one selectable resume is already pending",
+                ),
+            ));
+        }
+        self.channels
+            .qmp_machine_control
+            .stop_for_checkpoint()
+            .map_err(|source| {
+                QemuNodeError::from_channel(QemuNodeChannelPlane::QmpMachineControl, source)
             })?;
         self.selectable_resume_pending = true;
         Ok(())
@@ -651,6 +710,46 @@ impl QemuNode {
             .map_err(|source| {
                 QemuNodeError::from_channel(QemuNodeChannelPlane::ShmemHotPath, source)
             })
+    }
+
+    /// Clamps any live queued inbound frame delivery coordinate above `max_icount`.
+    ///
+    /// A VM parked at a campaign marker stays frozen at `max_icount` while peer
+    /// nodes advance the scheduler frontier; clamping queued inbound coordinates
+    /// before releasing the marker keeps the inbound SPSC ring non-decreasing
+    /// once the node's scheduler time mapping is rebased back to `max_icount`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`QemuNodeError`] when the shared-memory network transport cannot
+    /// be snapshotted or restored.
+    pub(crate) fn clamp_queued_inbound_delivery_icounts(
+        &mut self,
+        max_icount: Icount,
+    ) -> Result<(), QemuNodeError> {
+        let mut checkpoint = self
+            .channels
+            .shmem_hot_path
+            .checkpoint_network_transport()
+            .map_err(|source| {
+                QemuNodeError::from_channel(QemuNodeChannelPlane::ShmemHotPath, source)
+            })?;
+        let mut clamped = false;
+        for frame in &mut checkpoint.inbound.frames {
+            if frame.delivery_icount > max_icount.retired {
+                frame.delivery_icount = max_icount.retired;
+                clamped = true;
+            }
+        }
+        if clamped {
+            self.channels
+                .shmem_hot_path
+                .restore_network_transport(&checkpoint)
+                .map_err(|source| {
+                    QemuNodeError::from_channel(QemuNodeChannelPlane::ShmemHotPath, source)
+                })?;
+        }
+        Ok(())
     }
 
     /// Reads one emitted frame through shared memory.

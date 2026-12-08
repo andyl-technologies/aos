@@ -539,8 +539,20 @@ pub(super) fn run_campaign_invocation(cli: &Cli, args: &CampaignArgs) -> Result<
             ),
         ))
     })?;
-    let service = LoopbackCampaignService::new(stream)
+    let service = if matches!(args.command, CampaignCommand::Debug(_)) {
+        // Opening a multi-VM exact debug session spawns QEMU and restores full
+        // guest RAM and disk checkpoints before responding, which can exceed
+        // the 30-second control-plane loopback default.
+        let timeouts = crucible_daemon::LoopbackCampaignTimeouts::new(
+            std::time::Duration::from_secs(600),
+            std::time::Duration::from_secs(30),
+        )
         .map_err(|error| backend_error(format!("campaign transport setup failed: {error}")))?;
+        LoopbackCampaignService::with_timeouts(stream, timeouts)
+    } else {
+        LoopbackCampaignService::new(stream)
+    }
+    .map_err(|error| backend_error(format!("campaign transport setup failed: {error}")))?;
     if matches!(args.command, CampaignCommand::Attach(_)) {
         let Some(PreparedCampaignCommand::Attach(request)) = prepared.take() else {
             return Err(backend_error(

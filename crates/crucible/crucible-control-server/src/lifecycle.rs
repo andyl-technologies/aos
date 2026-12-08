@@ -789,12 +789,18 @@ where
             });
         }
 
-        let mut graph = graph_with_baked_genesis(&scenario)?;
-        if !configuration.is_genesis() {
+        // A non-genesis authenticated debug checkpoint is instantiated as a
+        // standalone exact cached snapshot rather than expanding an N-step thin
+        // closure from genesis (which is O(N^2) in schedule length).
+        let graph = if configuration.is_genesis() {
+            graph_with_baked_genesis(&scenario)?
+        } else {
+            let mut graph = TemporalGraph::empty();
             graph
                 .cache_snapshot(&configuration, checkpoint.clone())
                 .map_err(resume_checkpoint_error)?;
-        }
+            graph
+        };
         let resumed_loop = build_loop().map_err(|error| LifecycleApiError::LoopFactory {
             message: error.to_string(),
         })?;
@@ -909,7 +915,7 @@ where
         }
         let (reply, receiver) = CommandReply::channel();
         let shutdown = SessionCommand::Acknowledge {
-            command: Box::new(SessionCommand::Stop),
+            command: Box::new(SessionCommand::Teardown),
             reply,
         };
         if runtime.sender.send(shutdown).await.is_err() {
@@ -920,9 +926,9 @@ where
         }
         match receiver.await {
             Ok(Ok(())) => {
-                // The first Stop terminalizes a running session and deliberately
-                // leaves its actor observable. A second terminal Stop releases
-                // that keepalive so Destroy can join the owner deterministically.
+                // Teardown already sets terminal_shutdown_requested on live
+                // actors; send a follow-up shutdown command only in case the
+                // actor was already in keepalive mode.
                 let _ = runtime.sender.send(actor_shutdown_command()).await;
             }
             Ok(Err(error)) => {
@@ -945,6 +951,42 @@ where
             already_absent: false,
             stopped: true,
         })
+    }
+
+    /// Gracefully stops and joins all live session actors on server shutdown.
+    ///
+    /// Unlike [`Self::destroy_session`], this does not invoke durable destroy
+    /// callbacks, so restart-recoverable session records remain persisted while
+    /// live QEMU processes and attempt-storage directories are cleanly released
+    /// without capturing throwaway terminal checkpoints.
+    pub async fn shutdown_all_sessions(&mut self) -> Vec<String> {
+        let mut errors = Vec::new();
+        let runtimes = std::mem::take(&mut self.sessions);
+        for (session_id, runtime) in runtimes {
+            if runtime.live.read().state_kind != LiveStateKind::Stopped {
+                let (reply, receiver) = CommandReply::channel();
+                let shutdown = SessionCommand::Acknowledge {
+                    command: Box::new(SessionCommand::Teardown),
+                    reply,
+                };
+                if runtime.sender.send(shutdown).await.is_ok() {
+                    match receiver.await {
+                        Ok(Ok(())) => {}
+                        Ok(Err(error)) => {
+                            errors.push(format!("session {session_id:?} teardown failed: {error}"));
+                        }
+                        Err(_) => {
+                            errors.push(format!("session {session_id:?} teardown channel dropped"));
+                        }
+                    }
+                }
+            }
+            let _ = runtime.sender.send(actor_shutdown_command()).await;
+            if let Err(error) = join_actor(runtime.actor_task).await {
+                errors.push(format!("session {session_id:?} actor join failed: {error}"));
+            }
+        }
+        errors
     }
 
     /// Returns the deterministic reproduction context for a live session.

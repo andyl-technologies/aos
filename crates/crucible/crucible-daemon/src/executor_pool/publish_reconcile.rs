@@ -53,8 +53,10 @@ where
             }
             Err(error) => {
                 prepared = *error.prepared;
+                let execution = prepared.queued().execution();
+                log_terminal_publication_failure(execution, "staging", &error.source);
                 drop(executor);
-                abort_prepared(shared, prepared);
+                fail_prepared(shared, prepared);
                 return StageDisposition::Finished(AttemptExecutionDisposition::Failed);
             }
         }
@@ -99,7 +101,14 @@ where
                 );
             }
             Err(error) => {
-                abort_staged(shared, error.staged);
+                let execution = error.staged.queued().execution();
+                let diagnostic = crate::packaged_qemu_executor::packaged_attempt_failure_diagnostic(
+                    execution,
+                    &error.source,
+                );
+                let _ =
+                    io::Write::write_fmt(&mut io::stderr().lock(), format_args!("{diagnostic}\n"));
+                fail_attempt_result(shared, error.staged);
                 return PublishDisposition::Finished(AttemptExecutionDisposition::Failed);
             }
         }
@@ -144,11 +153,14 @@ where
                 );
             }
             Err(AttemptWorkerReconcileError::CompletionPending {
-                published: next, ..
+                published: next,
+                source,
             }) => {
                 published = *next;
+                let execution = published.queued().execution();
+                log_terminal_publication_failure(execution, "completion reconciliation", &source);
                 drop(executor);
-                abort_published(shared, published);
+                fail_attempt_result(shared, published);
                 return AttemptExecutionDisposition::Failed;
             }
             Err(AttemptWorkerReconcileError::JournalCleanupPending {
@@ -334,23 +346,91 @@ where
     }
 }
 
+pub(super) fn fail_prepared<L, V>(shared: &SharedExecutor<L, V>, prepared: PreparedAttemptResult)
+where
+    L: AssignmentLedger,
+    V: AttemptAdmissionValidator,
+{
+    fail_attempt_result(shared, prepared);
+}
+
+fn fail_attempt_result<L, V, T>(shared: &SharedExecutor<L, V>, token: T)
+where
+    L: AssignmentLedger,
+    V: AttemptAdmissionValidator,
+    T: PreparedJournalCleanup,
+{
+    loop {
+        let mut executor = lock_or_retain(shared, &token);
+        match executor
+            .supervisor_mut()
+            .stage_and_reconcile_terminal_failure(token.queued())
+        {
+            Ok(_) => {
+                drop(executor);
+                cleanup_journal(shared, token);
+                increment(&shared.counters.terminal_stops);
+                return;
+            }
+            Err(error) if supervisor_error_is_retryable(&error) => {
+                increment(&shared.counters.publication_retries);
+                drop(executor);
+                thread::sleep(WORKER_RETRY_INTERVAL);
+            }
+            Err(_) => {
+                drop(executor);
+                retain_forever(shared, token);
+            }
+        }
+    }
+}
+
+pub(super) fn log_terminal_publication_failure(
+    execution: crucible_campaign::ExecutionId,
+    phase: &str,
+    detail: &dyn fmt::Display,
+) {
+    let mut stderr = io::stderr().lock();
+    let _ = io::Write::write_fmt(&mut stderr, format_args!("executor execution "));
+    for byte in execution.as_bytes() {
+        let _ = io::Write::write_fmt(&mut stderr, format_args!("{byte:02x}"));
+    }
+    let _ = io::Write::write_fmt(
+        &mut stderr,
+        format_args!(" {phase} failed terminally: {detail}\n"),
+    );
+}
+
 trait PreparedJournalCleanup {
+    fn queued(&self) -> &QueuedAttempt;
     fn remove_prepared_journal(&self) -> Result<(), PreparedResultJournalError>;
 }
 
 impl PreparedJournalCleanup for PreparedAttemptResult {
+    fn queued(&self) -> &QueuedAttempt {
+        PreparedAttemptResult::queued(self)
+    }
+
     fn remove_prepared_journal(&self) -> Result<(), PreparedResultJournalError> {
         self.remove_journal()
     }
 }
 
 impl PreparedJournalCleanup for Box<StagedAttemptResult> {
+    fn queued(&self) -> &QueuedAttempt {
+        StagedAttemptResult::queued(self)
+    }
+
     fn remove_prepared_journal(&self) -> Result<(), PreparedResultJournalError> {
         self.remove_journal()
     }
 }
 
 impl PreparedJournalCleanup for PublishedAttemptResult {
+    fn queued(&self) -> &QueuedAttempt {
+        PublishedAttemptResult::queued(self)
+    }
+
     fn remove_prepared_journal(&self) -> Result<(), PreparedResultJournalError> {
         self.remove_journal()
     }

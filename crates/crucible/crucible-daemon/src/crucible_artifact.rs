@@ -23,6 +23,7 @@ pub(crate) use configuration_codec::{
     campaign_configuration_id, campaign_scenario_id,
     decode_crucible_configuration_artifact_from_repository,
     decode_crucible_configuration_artifact_with_owned_candidate,
+    decode_crucible_configuration_artifact_with_signal_fault_replay_from_repository,
     decode_crucible_configuration_artifact_with_signal_fault_replay_guarded,
 };
 pub use configuration_codec::{
@@ -101,7 +102,7 @@ const CRUCIBLE_MINIMIZATION_CANDIDATE_WORK_BYTES: u64 = 128 * 1024 * 1024;
 /// Maximum unique immutable records retained from both finding replay passes.
 pub const MAX_CRUCIBLE_FINDING_REPLAY_RECORDS: usize = 65_536;
 /// Maximum aggregate canonical bytes retained from both finding replay passes.
-pub const MAX_CRUCIBLE_FINDING_REPLAY_BYTES: usize = 256 * 1024 * 1024;
+pub const MAX_CRUCIBLE_FINDING_REPLAY_BYTES: usize = 512 * 1024 * 1024;
 /// Maximum oracle results retained in either finding replay pass.
 pub const MAX_CRUCIBLE_FINDING_REPLAYS_PER_PASS: usize = MAX_MINIMIZATION_CANDIDATES + 1;
 const _: () = assert!(MAX_MINIMIZATION_CANDIDATES == CRUCIBLE_MINIMIZATION_CANDIDATES as usize);

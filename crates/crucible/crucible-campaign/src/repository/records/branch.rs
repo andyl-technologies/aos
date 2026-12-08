@@ -398,7 +398,16 @@ impl CampaignRepository {
             let opportunity = self.read_opportunity(request.opportunity().content_id())?;
             let declaration = self.read_selectable(opportunity.declaration().content_id())?;
             let selected = active_policy.choice_policies().get(declaration.name());
-            if selected.map(crate::ChoicePolicy::generator) != Some(*generator) {
+            let mismatched = match request.cause() {
+                BranchRequestCause::Planner(_) => {
+                    selected.map(crate::ChoicePolicy::generator) != Some(*generator)
+                }
+                BranchRequestCause::ExhaustivePolicy(_) => {
+                    selected.is_some_and(|policy| policy.generator() != *generator)
+                }
+                _ => false,
+            };
+            if mismatched {
                 return Err(integrity(
                     "branch-request-generator-is-not-selected-by-active-policy",
                 ));

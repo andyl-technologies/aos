@@ -109,7 +109,11 @@ pub(super) fn dispatch(cli: &Cli) -> Result<(), CliError> {
         _ => None,
     };
     let verify_plan = match &cli.command {
-        Commands::Verify(args) => Some(plan_verify_invocation(args, &run_store_root)?),
+        Commands::Verify(args) => {
+            let mut plan = plan_verify_invocation(args, &run_store_root)?;
+            plan.campaign_deployment = cli.campaign_deployment.clone();
+            Some(plan)
+        }
         _ => None,
     };
     let save_plan = match &cli.command {

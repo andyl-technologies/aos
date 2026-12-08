@@ -368,6 +368,6 @@ pub enum CampaignExecutorDriverError<E> {
     #[error(transparent)]
     Protocol(#[from] CampaignCodecError),
     /// The checked executor component call failed.
-    #[error("executor component call failed")]
+    #[error("executor component call failed: {0}")]
     Executor(#[source] ExecutorClientError<E>),
 }

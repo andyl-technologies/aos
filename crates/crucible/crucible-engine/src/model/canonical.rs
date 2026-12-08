@@ -55,6 +55,30 @@ pub(super) fn schedule_hash(schedule: &Schedule) -> ContentHash {
     }
 }
 
+pub(super) fn empty_schedule_rolling_digest() -> ContentHash {
+    let mut hasher = MaterialHasher::new();
+    hasher.write_bytes(b"crucible.schedule.rolling.v1");
+    hasher.write_u64(0);
+    ContentHash {
+        bytes: hasher.finish(),
+    }
+}
+
+pub(super) fn advance_schedule_rolling_digest(
+    previous: ContentHash,
+    new_len: usize,
+    decision: &Decision,
+) -> ContentHash {
+    let mut hasher = MaterialHasher::new();
+    hasher.write_bytes(b"crucible.schedule.rolling.v1");
+    write_content_hash(&mut hasher, &previous);
+    hasher.write_u64(new_len as u64);
+    write_decision(&mut hasher, decision);
+    ContentHash {
+        bytes: hasher.finish(),
+    }
+}
+
 pub(super) fn reduced_state_hash(def: &ScenarioDef, schedule: &Schedule) -> ContentHash {
     let mut hasher = MaterialHasher::new();
     hasher.write_bytes(b"crucible.reduce.state.v2");
@@ -86,8 +110,8 @@ pub(super) fn materialized_state_hash(
 }
 
 fn write_schedule(hasher: &mut MaterialHasher, schedule: &Schedule) {
-    hasher.write_u64(schedule.decisions().len() as u64);
-    for decision in schedule.decisions() {
+    hasher.write_u64(schedule.len() as u64);
+    for decision in schedule.iter() {
         write_decision(hasher, decision);
     }
 }

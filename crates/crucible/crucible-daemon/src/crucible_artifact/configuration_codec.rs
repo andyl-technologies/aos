@@ -142,13 +142,29 @@ pub(crate) fn decode_crucible_configuration_artifact_from_repository(
     artifact: &ConfigurationArtifact,
     repository: &CampaignRepository,
 ) -> Result<Configuration, CrucibleArtifactError> {
-    decode_crucible_configuration_artifact_with_resolver(
+    decode_crucible_configuration_artifact_with_signal_fault_replay_from_repository(
         scenario,
         scenario_artifact,
         artifact,
         repository,
     )
     .map(|(configuration, _)| configuration)
+}
+
+/// Decodes a configuration and its authenticated fault-branch replay through
+/// the repository selection verifier.
+pub(crate) fn decode_crucible_configuration_artifact_with_signal_fault_replay_from_repository(
+    scenario: &ScenarioDefForm,
+    scenario_artifact: &ScenarioArtifact,
+    artifact: &ConfigurationArtifact,
+    repository: &CampaignRepository,
+) -> Result<(Configuration, SignalFaultCampaignReplayPlan), CrucibleArtifactError> {
+    decode_crucible_configuration_artifact_with_resolver(
+        scenario,
+        scenario_artifact,
+        artifact,
+        repository,
+    )
 }
 
 /// Strictly decodes a configuration and retains authenticated signal-fault replay.
@@ -403,6 +419,26 @@ where
         match selection.origin() {
             SelectionOrigin::Default | SelectionOrigin::LockedReplay => {
                 selection.validate_replay(resolved.opportunity(), resolved.domain())?;
+                if selection.origin() == SelectionOrigin::Default
+                    && matches!(
+                        resolved.opportunity().source(),
+                        crucible_campaign::ChoiceSource::Environment { adapter, .. }
+                            if adapter == crucible_engine::NETWORK_FAULT_CAMPAIGN_ADAPTER
+                    )
+                {
+                    let parent = Configuration {
+                        def: configuration.def.clone(),
+                        schedule: configuration.schedule.prefix(index)?,
+                    };
+                    let selectable = NetworkFaultSelectable::from_records(
+                        scenario,
+                        &parent,
+                        resolved.declaration(),
+                        resolved.opportunity(),
+                        resolved.domain(),
+                    )?;
+                    network_fault_branches.push(selectable.resolve_default(&selection)?);
+                }
             }
             SelectionOrigin::CampaignBranch { .. } => {
                 let parent = Configuration {

@@ -780,6 +780,12 @@ pub(super) enum ModeledStop {
     TerminalFailed(Vec<String>),
 }
 
+impl ModeledStop {
+    pub(super) const fn is_terminal(&self) -> bool {
+        matches!(self, Self::TerminalPassed | Self::TerminalFailed(_))
+    }
+}
+
 /// Authenticated private target used only to verify a later own checkpoint.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct QemuSelectedResumeBoundary {

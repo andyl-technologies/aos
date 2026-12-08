@@ -493,12 +493,13 @@ impl FaultActionSink for QemuFaultActionSink<'_> {
             applied = true;
             for prepared in prepared.actions {
                 let action = prepared.action_id;
-                retain_committed_evidence(&mut self.committed, action, committed_evidence)?;
+                let committed_id = prepared.action.committed_state_id();
+                retain_committed_evidence(&mut self.committed, committed_id, committed_evidence)?;
                 finalize_staged_result(
                     &mut results,
                     action,
                     precondition,
-                    prepared.coordinate,
+                    prepared.action.coordinate.virtual_ticks,
                     evidence,
                 )?;
             }
@@ -538,9 +539,10 @@ impl FaultActionSink for QemuFaultActionSink<'_> {
             )?;
             let evidence_hash = typed_node_application_evidence_hash(&evidence, coordinate);
             let action = prepared.action_id;
+            let committed_id = prepared.action.committed_state_id();
             retain_committed_evidence(
                 &mut self.committed,
-                action,
+                committed_id,
                 CommittedQemuActionEvidence {
                     command_sequence: sequence,
                     command_kind: prepared.command_kind as u16,
@@ -552,7 +554,7 @@ impl FaultActionSink for QemuFaultActionSink<'_> {
                 &mut results,
                 action,
                 ContentHash::from_bytes(&preparation.before_sha256),
-                coordinate,
+                prepared.action.coordinate.virtual_ticks,
                 evidence_hash,
             )?;
         }

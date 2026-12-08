@@ -1112,12 +1112,14 @@ fn guest_measurement_messages_fail_closed_on_type_and_lifecycle_mismatch() {
         CrucibleMeasurementError::GuestMeasurementProtocol { sequence: 0, .. }
     ));
 
-    let error = evaluate_test_measurements(&definitions, vec![begin])
-        .expect_err("an open measurement instance must be closed");
-    assert!(matches!(
-        error,
-        CrucibleMeasurementError::GuestMeasurementProtocol { sequence: 1, .. }
-    ));
+    // Early stops (assertion violations, next-choice boundaries, timeouts) may
+    // leave an in-progress guest measurement window open rather than failing
+    // measurement projection.
+    let open_result = evaluate_test_measurements(&definitions, vec![begin])
+        .expect("an open measurement instance should remain representable on early stop");
+    let open_payload = std::str::from_utf8(open_result.measurement_set().evaluation().payload())
+        .expect("canonical open-window evaluation JSON");
+    assert!(open_payload.contains("\"driver-window\""));
 }
 
 #[test]
@@ -3078,6 +3080,274 @@ fn zero_progress_choice_discovery_does_not_consume_execution_quanta() {
     assert_eq!(pending.configuration.schedule.len(), 1);
 }
 
+struct HeldHostStopSelectableLifecycle {
+    frontier: crucible_engine::Configuration,
+    outcomes: VecDeque<QuantumOutcome>,
+    completed_coordinates: VecDeque<u64>,
+    pending: VecDeque<Vec<crucible_qemu_host::QemuNodeSelectablePendingRequest>>,
+    active_pending: Vec<crucible_qemu_host::QemuNodeSelectablePendingRequest>,
+    held_host_stop: bool,
+    replies: Vec<crucible_qemu_protocol::SelectionReply>,
+    completed_quanta: u64,
+    drives: u64,
+}
+
+impl QemuFreshAttemptLifecycleOwner for HeldHostStopSelectableLifecycle {
+    fn enable_signal_fault_campaign_promotion(&mut self) {}
+
+    fn set_attempt_stop_frontier(
+        &mut self,
+        _frontier: Option<crucible_engine::VirtualTime>,
+    ) -> Result<(), SchedulerError> {
+        Ok(())
+    }
+
+    fn drive_quantum(&mut self, request: QuantumRequest) -> Result<QuantumOutcome, SchedulerError> {
+        if self.held_host_stop {
+            return Err(SchedulerError::BoundaryViolation {
+                message: String::from(
+                    "held physical RUNs must settle before queued network release",
+                ),
+            });
+        }
+        if request.configuration != self.frontier {
+            return Err(SchedulerError::BoundaryViolation {
+                message: String::from(
+                    "held-stop selectable lifecycle request is not its authoritative frontier",
+                ),
+            });
+        }
+        self.drives += 1;
+        let mut outcome =
+            self.outcomes
+                .pop_front()
+                .ok_or_else(|| SchedulerError::BoundaryViolation {
+                    message: String::from("held-stop lifecycle exhausted its quantum"),
+                })?;
+        self.completed_quanta = self.completed_coordinates.pop_front().ok_or_else(|| {
+            SchedulerError::BoundaryViolation {
+                message: String::from("held-stop lifecycle has no quantum coordinate"),
+            }
+        })?;
+        outcome.configuration = request.configuration.clone();
+        self.frontier = request.configuration;
+        if let Some(new_pending) = self.pending.pop_front()
+            && !new_pending.is_empty()
+        {
+            self.active_pending = new_pending;
+            self.held_host_stop = true;
+        }
+        Ok(outcome)
+    }
+
+    fn completed_quanta(&self) -> u64 {
+        self.completed_quanta
+    }
+
+    fn terminal_verdict_for_stop(&mut self) -> Option<QuantumTerminalVerdict> {
+        None
+    }
+
+    fn prepare_terminal_checkpoint(
+        &mut self,
+        _cause: crucible_engine::CheckpointTerminalCause,
+    ) -> Result<(), SchedulerError> {
+        Err(SchedulerError::BoundaryViolation {
+            message: String::from("held-stop lifecycle cannot retain a terminal checkpoint cause"),
+        })
+    }
+
+    fn exact_checkpoint_ready(&mut self) -> Result<bool, SchedulerError> {
+        Ok(!self.held_host_stop)
+    }
+
+    fn drain_pending_selectable_requests(
+        &mut self,
+    ) -> Result<Vec<crucible_qemu_host::QemuNodeSelectablePendingRequest>, SchedulerError> {
+        Ok(self.active_pending.clone())
+    }
+
+    fn has_held_host_stop(&self) -> bool {
+        self.held_host_stop
+    }
+
+    fn apply_selectable_reply(
+        &mut self,
+        parent: &crucible_engine::Configuration,
+        decision: crucible_engine::SelectionDecision,
+        selected: &crucible_engine::Configuration,
+        _pending: &crucible_qemu_host::QemuNodeSelectablePendingRequest,
+        reply: &crucible_qemu_protocol::SelectionReply,
+    ) -> Result<Vec<crucible_engine::SchedulerEventLogEntry>, SchedulerError> {
+        if parent != &self.frontier
+            || accepted_step(parent, Decision::Selection(decision)) != *selected
+        {
+            return Err(SchedulerError::BoundaryViolation {
+                message: String::from("held-stop lifecycle rejected an inconsistent transition"),
+            });
+        }
+        self.frontier = selected.clone();
+        self.active_pending.clear();
+        self.held_host_stop = false;
+        self.replies.push(reply.clone());
+        Ok(Vec::new())
+    }
+
+    fn capture_attempt_checkpoint(
+        &mut self,
+        _context: &crate::AttemptExecutionContext,
+    ) -> Result<crate::CapturedAttemptCheckpoint, SchedulerError> {
+        Err(SchedulerError::BoundaryViolation {
+            message: String::from("held-stop lifecycle has no checkpoint authority"),
+        })
+    }
+
+    fn replay_launch_profiles(
+        &self,
+    ) -> Result<Vec<crate::ProductionVmNodeReplayLaunchProfile>, SchedulerError> {
+        Err(SchedulerError::BoundaryViolation {
+            message: String::from("held-stop lifecycle has no replay launch profiles"),
+        })
+    }
+
+    fn fault_evidence_snapshot(
+        &self,
+    ) -> Result<crate::ProductionFaultEvidenceSnapshot, SchedulerError> {
+        Err(SchedulerError::BoundaryViolation {
+            message: String::from("held-stop lifecycle has no fault evidence"),
+        })
+    }
+
+    fn pending_network_output_count(&self) -> usize {
+        0
+    }
+
+    fn sample_fingerprint(&mut self, _node: NodeId) -> Result<FingerprintSample, SchedulerError> {
+        Err(SchedulerError::BoundaryViolation {
+            message: String::from("held-stop lifecycle has no execution fingerprint"),
+        })
+    }
+
+    fn prepare_terminal_fingerprints(&mut self) -> Result<(), SchedulerError> {
+        Ok(())
+    }
+
+    fn resolved_effect_trace(&self) -> Result<Option<Vec<u8>>, SchedulerError> {
+        Ok(None)
+    }
+
+    fn shutdown(&mut self) -> Result<Vec<SchedulerEventLogEntry>, SchedulerError> {
+        Ok(Vec::new())
+    }
+}
+
+#[test]
+fn held_host_stop_resolves_guest_selectable_ahead_of_held_peer_frontier() {
+    // Reproduces the 2-node host-concurrent pause where choice-node commits a
+    // GuestSelectable at 553_226_779_750 while choice-peer's caught-up RUN is
+    // held at 553_000_000_000, leaving outcome.frontier < boundary.
+    let request = SelectionRequest::new(9, "product.recovery", "routing-epoch-7", None, 256)
+        .expect("guest selection request");
+    let pause_tick = 553_226_779_750_u64;
+    let peer_frontier = 553_000_000_000_u64;
+    let trap_tick = pause_tick
+        - crucible_qemu_protocol::selectable_catalog_plan::SELECTABLE_NATIVE_HANDOFF_TICKS_PS;
+
+    // 1. NextChoice must discover the choice at that boundary instead of
+    //    deferring it and calling drive_quantum() while held.
+    let (next_choice_input, node) = input_with_guest_selectable(StopCondition::NextChoice);
+    let next_choice_config = starting_configuration(&next_choice_input);
+    let pending_req = crucible_qemu_host::QemuNodeSelectablePendingRequest::from_test_parts(
+        node.clone(),
+        SelectablePlanPendingRequest::new(request.clone(), 1, trap_tick, 0, 0x1000),
+    );
+    let mut next_choice_owner = HeldHostStopSelectableLifecycle {
+        frontier: next_choice_config.clone(),
+        outcomes: VecDeque::from([outcome(
+            next_choice_config,
+            Vec::new(),
+            EventLogOffset::default(),
+            peer_frontier,
+        )]),
+        completed_coordinates: VecDeque::from([8849]),
+        pending: VecDeque::from([vec![pending_req.clone()]]),
+        active_pending: Vec::new(),
+        held_host_stop: false,
+        replies: Vec::new(),
+        completed_quanta: 0,
+        drives: 0,
+    };
+    let discovered = {
+        let mut lifecycle = QemuFreshAttemptLifecycle::new(&mut next_choice_owner);
+        expect_observation(
+            QemuFreshModeledDriver::new()
+                .drive(
+                    &mut lifecycle,
+                    &next_choice_input,
+                    &context(),
+                    QemuFreshStartMaterialization::genesis(),
+                )
+                .expect("held host stop must surface NextChoice instead of stalling"),
+        )
+    };
+    assert_eq!(next_choice_owner.drives, 1);
+    assert_eq!(discovered.discoveries.len(), 1);
+    assert!(matches!(
+        discovered.stop,
+        ModeledStop::Reached(StopCondition::NextChoice)
+    ));
+
+    // 2. Non-choice-stopping attempts must reply immediately, settling the held
+    //    host stop before the subsequent drive_quantum().
+    let (quanta_input, _) = input_with_guest_selectable(StopCondition::ExecutionQuanta(2));
+    let quanta_config = starting_configuration(&quanta_input);
+    let mut quanta_owner = HeldHostStopSelectableLifecycle {
+        frontier: quanta_config.clone(),
+        outcomes: VecDeque::from([
+            outcome(
+                quanta_config.clone(),
+                Vec::new(),
+                EventLogOffset::default(),
+                peer_frontier,
+            ),
+            outcome(
+                quanta_config,
+                Vec::new(),
+                EventLogOffset::default(),
+                pause_tick,
+            ),
+        ]),
+        completed_coordinates: VecDeque::from([1, 2]),
+        pending: VecDeque::from([vec![pending_req], Vec::new()]),
+        active_pending: Vec::new(),
+        held_host_stop: false,
+        replies: Vec::new(),
+        completed_quanta: 0,
+        drives: 0,
+    };
+    let finished = {
+        let mut lifecycle = QemuFreshAttemptLifecycle::new(&mut quanta_owner);
+        expect_observation(
+            QemuFreshModeledDriver::new()
+                .drive(
+                    &mut lifecycle,
+                    &quanta_input,
+                    &context(),
+                    QemuFreshStartMaterialization::genesis(),
+                )
+                .expect("held host stop must settle via default reply before next quantum"),
+        )
+    };
+    assert_eq!(quanta_owner.drives, 2);
+    assert_eq!(quanta_owner.replies.len(), 1);
+    assert!(!quanta_owner.held_host_stop);
+    assert_eq!(finished.configuration.schedule.len(), 1);
+    assert!(matches!(
+        finished.stop,
+        ModeledStop::Reached(StopCondition::ExecutionQuanta(2))
+    ));
+}
+
 #[test]
 fn assertion_observation_drives_past_nonmatching_quanta_to_a_new_violation() {
     let assertion = AssertionId::from_name("safety");
@@ -3961,4 +4231,117 @@ fn outcome(
         event_log_offset,
         scheduler_quiescence: None,
     }
+}
+
+struct TimeLimitQuiescentLifecycle {
+    configuration: Configuration,
+    limit_ticks: u64,
+    frontier_ticks: u64,
+    completed_quanta: u64,
+    drives: u64,
+}
+
+impl QemuModeledAttemptLifecycle for TimeLimitQuiescentLifecycle {
+    fn set_attempt_stop_frontier(
+        &mut self,
+        _frontier: Option<VirtualTime>,
+    ) -> Result<(), SchedulerError> {
+        Ok(())
+    }
+
+    fn drive_quantum(&mut self, request: QuantumRequest) -> Result<QuantumOutcome, SchedulerError> {
+        assert_eq!(request.configuration, self.configuration);
+        self.drives += 1;
+        if self.frontier_ticks < self.limit_ticks {
+            self.frontier_ticks = self.limit_ticks;
+            self.completed_quanta += 1;
+        }
+        Ok(outcome(
+            self.configuration.clone(),
+            Vec::new(),
+            EventLogOffset::default(),
+            self.frontier_ticks,
+        ))
+    }
+
+    fn completed_quanta(&self) -> u64 {
+        self.completed_quanta
+    }
+
+    fn terminal_verdict_for_stop(&mut self) -> Option<QuantumTerminalVerdict> {
+        None
+    }
+
+    fn exact_checkpoint_ready(&mut self) -> Result<bool, SchedulerError> {
+        Ok(true)
+    }
+
+    fn drain_pending_selectable_requests(
+        &mut self,
+    ) -> Result<Vec<crucible_qemu_host::QemuNodeSelectablePendingRequest>, SchedulerError> {
+        Ok(Vec::new())
+    }
+
+    fn apply_selectable_reply(
+        &mut self,
+        _parent: &Configuration,
+        _decision: crucible_engine::SelectionDecision,
+        _selected: &Configuration,
+        _pending: &crucible_qemu_host::QemuNodeSelectablePendingRequest,
+        _reply: &crucible_qemu_protocol::SelectionReply,
+    ) -> Result<Vec<SchedulerEventLogEntry>, SchedulerError> {
+        Err(SchedulerError::BoundaryViolation {
+            message: String::from("time-limit fixture has no selectable transport"),
+        })
+    }
+
+    fn pending_network_output_count(&self) -> usize {
+        0
+    }
+
+    fn reached_time_limit(&self) -> Result<bool, SchedulerError> {
+        Ok(self.frontier_ticks >= self.limit_ticks)
+    }
+
+    fn sample_fingerprint(&mut self, _node: NodeId) -> Result<FingerprintSample, SchedulerError> {
+        Err(SchedulerError::BoundaryViolation {
+            message: String::from("time-limit fixture has no execution fingerprint"),
+        })
+    }
+}
+
+#[test]
+fn time_limit_no_progress_quantum_stops_immediately_instead_of_spinning() {
+    let input = input(StopCondition::Terminal);
+    let configuration = starting_configuration(&input);
+    let mut lifecycle = TimeLimitQuiescentLifecycle {
+        configuration,
+        limit_ticks: 16_000,
+        frontier_ticks: 0,
+        completed_quanta: 0,
+        drives: 0,
+    };
+    let large_budget_context = AttemptExecutionContext::new(
+        AttemptResourceLimits::new(1, 1024 * 1024, 0, 10_000).expect("resource limits"),
+        ExecutionRetentionIntent::Discard,
+        ExecutionCancellation::default(),
+        ExecutionCheckpointRequest::default(),
+        crucible_campaign::AttemptRetentionPolicyDisposition::Disabled,
+    );
+
+    let pending = expect_observation(
+        drive_modeled_attempt(
+            &mut lifecycle,
+            &input,
+            &large_budget_context,
+            QemuFreshStartMaterialization::genesis(),
+        )
+        .expect("time-limit quiescence should stop cleanly without exhausting quantum budget"),
+    );
+
+    // Drive 1 advances to `limit_ticks`; drive 2 observes no progress at `time_limit` and stops.
+    assert_eq!(lifecycle.drives, 2);
+    assert_eq!(pending.completed_quanta, 1);
+    assert_eq!(pending.terminal_at.ticks, 16_000);
+    assert!(matches!(pending.stop, ModeledStop::TerminalPassed));
 }

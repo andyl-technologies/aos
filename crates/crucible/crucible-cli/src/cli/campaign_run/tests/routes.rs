@@ -205,7 +205,11 @@ fn batch_campaign_route_accepts_exact_semantic_stops() {
 
     let mut plan = default.clone();
     plan.save_policy = RunSavePolicy::OnFail;
-    assert!(!batch_campaign_run_eligible(&plan));
+    assert!(batch_campaign_run_eligible(&plan));
+
+    let mut plan = default.clone();
+    plan.save_policy = RunSavePolicy::Always;
+    assert!(batch_campaign_run_eligible(&plan));
 
     let mut plan = default.clone();
     plan.watch_streams_live_status = true;
@@ -393,6 +397,133 @@ fn campaign_typed_save_without_a_replay_closure_fails_before_export() {
     );
     assert!(!capture.output.exists());
     assert!(!capture.temporary.path().join("_indexes").exists());
+}
+
+#[test]
+fn campaign_run_save_on_fail_emits_byte_identical_artifact_and_trace_logs() {
+    let temporary = TempDir::new().or_panic("save-on-fail workspace");
+    let cli = Cli::parse_from([
+        "crucible",
+        "--backend",
+        "double",
+        "--seed",
+        "42",
+        "run",
+        "builtin:happy-path.scn",
+        "--until",
+        "virtual-time",
+        "--max-virtual-time",
+        "2ticks",
+        "--save-on",
+        "fail",
+    ]);
+    let Commands::Run(args) = &cli.command else {
+        panic!("expected run command");
+    };
+    let run_plan = plan_run_invocation(args, temporary.path()).or_panic("save-on-fail run plan");
+    assert!(batch_campaign_run_eligible(&run_plan));
+
+    let stop = guarded_discovery_stop(&run_plan).or_panic("max-quanta stop");
+    let scenario = run_plan.scenario.scenario_form().clone();
+    let resources = AttemptResourceLimits::new(1, 256 * 1024 * 1024, 1024 * 1024, 16)
+        .or_panic("fixture resources");
+    let host = LinuxQemuAttemptHostConfig::new(
+        "/sys/fs/cgroup/crucible-save-on-fail-test",
+        "/tmp/crucible-save-on-fail-test",
+        "save-on-fail-test",
+        1,
+        1,
+        65_529,
+        65_529,
+        16,
+        1_024,
+        Duration::from_secs(1),
+    )
+    .or_panic("fixture host configuration");
+    let request = GuardedDefaultCampaignRunRequest::new(
+        scenario.clone(),
+        scenario.scenario_def().seed(),
+        "save-on-fail-test-engine",
+        "save-on-fail-test-qemu",
+        ProductionVmLifecycleConfig::new(
+            "qemu",
+            "plugin",
+            "kernel",
+            "root",
+            temporary.path().join("run-state"),
+        ),
+        host,
+        resources,
+    )
+    .with_discovery_stop(stop);
+    let campaign = run_guarded_default_campaign_test_fixture_with_choice_offer(request, false)
+        .or_panic("fixture campaign run");
+    let thin_plan = plan_cli_invocation(&cli);
+    let backend_plan = plan_backend_selection(&cli)
+        .or_panic("backend plan")
+        .or_panic("run requires a backend");
+    let backend = ResolvedLocalBackend::Qemu {
+        qemu: PathBuf::from("/test/qemu"),
+        plugin: PathBuf::from("/test/plugin"),
+        qemu_build_id: content_address_bytes(b"save-on-fail-test-qemu"),
+        qemu_atomic_patch_hash: content_address_bytes(b"save-on-fail-test-patch"),
+        plugin_abi: required_qemu_plugin_abi(),
+        shmem_abi_version: crucible_engine::SHMEM_ABI_VERSION.to_string(),
+        qemu_source: QemuDiscoverySource::Flag,
+        plugin_source: QemuDiscoverySource::Flag,
+    };
+    let mut qemu_backend_plan = backend_plan;
+    qemu_backend_plan.resolved_backend = Some(backend.clone());
+
+    let outcome = campaign_run_outcome(
+        CampaignRunOutcomeContext {
+            thin_plan: &thin_plan,
+            backend_plan: &qemu_backend_plan,
+            ergonomics_plan: None,
+            run_plan: &run_plan,
+            backend: &backend,
+        },
+        campaign,
+    )
+    .or_panic("save-on-fail campaign outcome");
+
+    assert_eq!(outcome.status, BackendCommandStatus::Timeout);
+    assert_eq!(outcome.exit_code, 2);
+    assert!(outcome.terminal_savepoint.is_some());
+    assert!(
+        outcome
+            .canonical_log
+            .iter()
+            .any(|entry| entry.kind == "run_savepoint")
+    );
+    let artifact_bytes = outcome
+        .reproduction_artifact
+        .as_deref()
+        .or_panic("non-passing save-on-fail run must emit a reproduction artifact");
+    let artifact = decode_reproduction_artifact(artifact_bytes)
+        .or_panic("parse campaign reproduction artifact");
+    let contract_payload = artifact
+        .components
+        .iter()
+        .find(|component| component.media_type == LIVE_QEMU_REPLAY_CONTRACT_MEDIA_TYPE)
+        .and_then(|component| {
+            artifact
+                .payloads
+                .iter()
+                .find(|payload| payload.digest == component.digest)
+        })
+        .or_panic("live QEMU replay contract component");
+    let contract = LiveQemuReplayContract::decode(&contract_payload.bytes)
+        .or_panic("decode live QEMU replay contract");
+    assert_eq!(contract.producer, "campaign-run");
+    assert!(contract.terminal_savepoint.is_none());
+    let replayed = canonical_log_entries_from_artifact(&artifact)
+        .or_panic("extract canonical log from artifact");
+    assert_eq!(
+        canonical_log_entry_bytes(&outcome.canonical_log),
+        canonical_log_entry_bytes(&replayed),
+        "campaign trace log and embedded artifact canonical log must be byte-identical for replay --check"
+    );
 }
 
 #[test]

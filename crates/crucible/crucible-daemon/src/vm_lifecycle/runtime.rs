@@ -15,6 +15,7 @@ pub(super) mod progress;
 
 pub use checkpoint_readiness::ProductionExactCheckpointNotReady;
 use debug_evidence::*;
+pub(in crate::vm_lifecycle) use observation::lifecycle_transition_node_state_events;
 use observation::*;
 
 fn release_then_record_campaign_marker(
@@ -253,16 +254,13 @@ impl ProductionVmLifecycleLoop {
         self.settle(SettlePurpose::ExactCheckpoint)?;
         boundary()?;
         let configuration = self.authority.inner.loop_impl().configuration().clone();
-        let identity = if matches!(
-            self.arena.checkpoint_terminal_cause,
-            Some(CheckpointTerminalCause::Failed(_))
-        ) {
-            // A previous Snapshot may share this configuration but predate
-            // the failed observation's terminal scheduler events.
-            self.capture_fresh_exact_checkpoint_set_with_boundary(&configuration, boundary)?
-        } else {
-            self.capture_exact_checkpoint_set_with_boundary(&configuration, boundary)?
-        };
+        // Always capture a fresh checkpoint set for portable exact retention:
+        // pre-failure and terminal captures (including Passed or non-trigger
+        // assertion failures) share the same ConfigurationId while advancing
+        // the scheduler event log, so reusing a cached checkpoint would return
+        // a stale pre-failure snapshot.
+        let identity =
+            self.capture_fresh_exact_checkpoint_set_with_boundary(&configuration, boundary)?;
         boundary()?;
         let mut boundary_error = None;
         let closure = checkpoint_store::open_exact_checkpoint_closure_with_boundary(
@@ -358,9 +356,10 @@ impl ProductionVmLifecycleLoop {
             .active_outages(frontier.ticks)?
             .into_iter()
             .map(
-                |(target, unavailable_until_nanos)| ProductionNetworkOutageEvidence {
+                |(target, unavailable_until_ticks)| ProductionNetworkOutageEvidence {
                     target,
-                    unavailable_until_nanos,
+                    unavailable_until_nanos: unavailable_until_ticks
+                        / crucible_engine::SIM_TICKS_PER_NS,
                 },
             )
             .collect();
@@ -530,6 +529,25 @@ impl ProductionVmLifecycleLoop {
         self.authority.inner.pending_network_output_count()
     }
 
+    /// Returns the number of retained pending network outputs not yet admitted
+    /// and deferred beyond the committed frontier by the fault adapter.
+    #[must_use]
+    pub fn unadmitted_pending_network_output_count(&self) -> usize {
+        self.authority
+            .inner
+            .unadmitted_pending_network_output_count()
+    }
+
+    /// Reports whether the authoritative scheduler has reached its virtual-time run ceiling.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SchedulerError`] when a live node clock or idle wake target
+    /// cannot be projected onto the scheduler timeline.
+    pub fn reached_time_limit(&self) -> Result<bool, SchedulerError> {
+        self.authority.inner.loop_impl().reached_time_limit()
+    }
+
     pub(super) fn reposition_debug_world(
         &mut self,
         request: DebugRuntimeRepositionRequest,
@@ -592,18 +610,19 @@ impl ProductionVmLifecycleLoop {
 
         let mut candidate = self.replay_debug_candidate(&request)?;
         if let Some(target_icount) = request.target_node_icount {
+            let expected_icount = align_production_debug_target_icount(target_icount);
             let landed_icount = candidate
                 .authority
                 .inner
                 .backend()
                 .node_now(&request.node)?
                 .ticks;
-            if landed_icount != target_icount.retired {
+            if landed_icount != expected_icount.retired {
                 let _ = candidate.shutdown();
                 return Err(SchedulerError::BoundaryViolation {
                     message: format!(
                         "single-instruction debug replay landed `{}` at icount {landed_icount}, expected {}",
-                        request.node.name, target_icount.retired
+                        request.node.name, expected_icount.retired
                     ),
                 });
             }
@@ -756,6 +775,7 @@ impl ProductionVmLifecycleLoop {
             replay_config.maximum_scheduler_quanta(self.inputs.source.world().vm_nodes().len());
         for _ in 0..=max_quanta {
             if let Some(target_icount) = request.target_node_icount {
+                let target_icount = align_production_debug_target_icount(target_icount);
                 if configuration == *target {
                     let current_icount = replay
                         .authority
@@ -1141,14 +1161,26 @@ impl ProductionVmLifecycleLoop {
                 "debug coordinate {coordinate:?} has no matching production runtime boundary evidence"
             ),
         })?;
-        evidence
-            .runtime
-            .clone()
-            .ok_or_else(|| SchedulerError::BoundaryViolation {
-                message: String::from(
-                    "production coordinate evidence was not bound to graph materialization",
-                ),
-            })
+        let mut bound =
+            evidence
+                .runtime
+                .clone()
+                .ok_or_else(|| SchedulerError::BoundaryViolation {
+                    message: String::from(
+                        "production coordinate evidence was not bound to graph materialization",
+                    ),
+                })?;
+        if let crucible_engine::DebugCoordinate::NodeIcount { node, icount } = coordinate {
+            let exact_match = evidence
+                .node_icounts
+                .get(node)
+                .is_some_and(|observed| observed == icount);
+            if !exact_match {
+                let aligned = align_production_debug_target_icount(*icount);
+                bound.node_icounts.insert(node.clone(), aligned);
+            }
+        }
+        Ok(bound)
     }
 
     /// Resolves the production scheduler frontier recorded for a debug target.
@@ -1163,17 +1195,25 @@ impl ProductionVmLifecycleLoop {
         runtime: &RuntimeState,
         graph_fallback: VirtualTime,
     ) -> Result<VirtualTime, SchedulerError> {
-        let evidence = self
+        if let Some(evidence) = self
             .caches
             .debug_runtime_evidence
             .iter()
             .find(|evidence| evidence.runtime.as_ref() == Some(runtime))
-            .ok_or_else(|| SchedulerError::BoundaryViolation {
-                message: format!(
-                    "debug coordinate {coordinate:?} has no matching production frontier evidence"
-                ),
-            })?;
-        Ok(evidence.scheduler_frontier(graph_fallback))
+        {
+            return Ok(evidence.scheduler_frontier(graph_fallback));
+        }
+        if let crucible_engine::DebugCoordinate::NodeIcount { icount, .. } = coordinate {
+            let aligned = align_production_debug_target_icount(*icount);
+            return Ok(VirtualTime {
+                ticks: aligned.retired,
+            });
+        }
+        Err(SchedulerError::BoundaryViolation {
+            message: format!(
+                "debug coordinate {coordinate:?} has no matching production frontier evidence"
+            ),
+        })
     }
 
     /// Fires authored entrypoints before any record leaves the genesis prefix.
@@ -1281,6 +1321,26 @@ impl ProductionVmLifecycleLoop {
                 .loop_impl_mut()
                 .set_trigger_wakeup(wakeup, activation)?;
             if self.arena.terminal_verdict.is_some() {
+                let assertion_outcomes = self.arena.assertion_evaluator.observe_prefix(
+                    self.authority
+                        .inner
+                        .loop_impl()
+                        .condition_event_log_prefix(),
+                    &mut self.caches.assertion_oracle,
+                );
+                let assertion_events = assertion_outcomes
+                    .iter()
+                    .filter_map(assertion_state_event_from_outcome)
+                    .collect::<Vec<_>>();
+                if !assertion_events.is_empty() {
+                    appends.push(
+                        self.authority
+                            .inner
+                            .loop_impl_mut()
+                            .append_observable_events(assertion_events)?,
+                    );
+                    continue;
+                }
                 return Ok(appends);
             }
             let assertion_outcomes = self.arena.assertion_evaluator.observe_prefix(
@@ -1382,6 +1442,16 @@ pub(super) fn select_nearest_published_debug_checkpoint_candidates(
         }
     }
     ordered
+}
+
+fn align_production_debug_target_icount(target_icount: Icount) -> Icount {
+    let step = crucible_engine::SIM_TICKS_PER_INSTRUCTION;
+    if target_icount.retired < step {
+        return target_icount;
+    }
+    Icount {
+        retired: (target_icount.retired / step).saturating_mul(step),
+    }
 }
 
 #[cfg(test)]

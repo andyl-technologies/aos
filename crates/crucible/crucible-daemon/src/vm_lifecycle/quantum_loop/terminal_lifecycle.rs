@@ -66,6 +66,7 @@ impl ProductionVmLifecycleLoop {
     pub(super) fn prepare_terminal_replacements(
         &mut self,
         decisions: &[QemuNodeLifecycleDecision],
+        lifecycle_work: &crucible_qemu_host::QemuNodeLifecycleWork,
         lifecycle_precommit: Option<&mut PreparedLifecyclePrecommit>,
     ) -> Result<Vec<PreparedTerminalReplacement>, SchedulerError> {
         let terminal_count = decisions
@@ -188,6 +189,7 @@ impl ProductionVmLifecycleLoop {
             let identity = self.capture_fresh_exact_checkpoint_set_with_terminal_nodes(
                 &configuration,
                 &terminal_restart_nodes,
+                Some(lifecycle_work),
                 &mut || Ok(()),
             )?;
             let closure = open_exact_checkpoint_closure(
@@ -344,9 +346,31 @@ impl ProductionVmLifecycleLoop {
                     decision.node.name
                 ),
             })?;
-            let launch = selected
+            let next_ninep_request_id = match snapshot.host_io().ninep() {
+                Some(ninep) => ninep.next_plugin_request_id().ok_or_else(|| {
+                    SchedulerError::BoundaryViolation {
+                        message: format!(
+                            "terminal 9p continuation for `{}` exceeds the plugin ABI",
+                            decision.node.name
+                        ),
+                    }
+                })?,
+                None => 0,
+            };
+            let mut launch = selected
                 .launch
-                .with_network_tx_next_sequence(next_network_sequence);
+                .with_network_tx_next_sequence(next_network_sequence)
+                .with_ninep_next_request_id(next_ninep_request_id);
+            if service_state != ProductionNodeServiceState::PermanentlyFailed {
+                let checkpoint_plan = exact_checkpoint
+                    .as_ref()
+                    .and_then(|checkpoint| checkpoint.selectable_catalog_plans.get(&decision.node));
+                launch = bind_terminal_successor_selectable_catalog_plan(
+                    &decision.node,
+                    launch,
+                    checkpoint_plan,
+                )?;
+            }
             let run_directory = selected.run_directory;
             fs::create_dir_all(&run_directory).map_err(|error| {
                 SchedulerError::BoundaryViolation {
@@ -696,18 +720,91 @@ impl ProductionVmLifecycleLoop {
         }
         drop(block_devices);
 
+        // Re-attach signal-driven block and 9p fault coordinators onto every
+        // newly committed replacement node. `NinepSnapshot` and `BlockDevice`
+        // restore `require_fault_directives = true`, so omitting coordinator
+        // installation after a crash/restart fails closed on the first host I/O
+        // request.
+        let fault_cursor = self
+            .authority
+            .inner
+            .network_output_interceptor()
+            .shared_cursor();
+        for item in prepared
+            .iter()
+            .filter(|item| item.service_state != ProductionNodeServiceState::PermanentlyFailed)
+        {
+            if let Some(block) = self.inputs.block_bindings.get(&item.decision.node) {
+                self.authority
+                    .inner
+                    .backend_mut()
+                    .install_block_fault_coordinator(
+                        &item.decision.node,
+                        Box::new(storage_faults::ProductionBlockFaultCoordinator::new(
+                            Arc::clone(&self.arena.fault_runtime),
+                            Arc::clone(&fault_cursor),
+                            Arc::clone(&self.transients.storage_fault_observations),
+                            Arc::clone(&self.authority.block_devices),
+                            self.inputs.source.world().clone(),
+                            item.decision.node.clone(),
+                            block.target.clone(),
+                            self.inputs.source.plan().fault_signals(),
+                            self.inputs.scenario.id(),
+                        )),
+                    )
+                    .map_err(|error| SchedulerError::BoundaryViolation {
+                        message: format!(
+                            "re-attach signal-driven block coordinator to `{}` after terminal replacement: {error}",
+                            item.decision.node.name
+                        ),
+                    })?;
+            }
+            if let Some(ninep) = self.inputs.ninep_bindings.get(&item.decision.node) {
+                self.authority
+                    .inner
+                    .backend_mut()
+                    .install_ninep_fault_coordinator(
+                        &item.decision.node,
+                        Box::new(storage_faults::ProductionNinepFaultCoordinator::new(
+                            Arc::clone(&self.arena.fault_runtime),
+                            Arc::clone(&fault_cursor),
+                            Arc::clone(&self.transients.storage_fault_observations),
+                            self.inputs.source.world().clone(),
+                            item.decision.node.clone(),
+                            ninep.target.clone(),
+                            self.inputs.source.plan().fault_signals().resource_limits(),
+                        )),
+                    )
+                    .map_err(|error| SchedulerError::BoundaryViolation {
+                        message: format!(
+                            "re-attach signal-driven 9p coordinator to `{}` after terminal replacement: {error}",
+                            item.decision.node.name
+                        ),
+                    })?;
+            }
+        }
+
         // Every Crash replacement is restored under the native QEMU pause.
-        // Publish Runnable scheduler ownership and install the authoritative
-        // backend generation before releasing guest execution.
+        // Restore paged host RAM before committing ownership; guest release
+        // (QMP `cont`) happens once under the fault-runtime release lock in
+        // `evaluate_signal_fault_boundary`.
         for item in prepared
             .iter()
             .filter(|item| item.service_state == ProductionNodeServiceState::Running)
         {
-            release_restored_generation_after_scheduler_publication(
-                self,
-                &item.decision.node,
-                item.service_state,
-            )?;
+            if let Some(paging) = self.authority.ram_paging.as_mut() {
+                paging
+                    .restore_node_before_resume(
+                        &item.decision.node,
+                        &mut self.caches.ram_paging_stats,
+                    )
+                    .map_err(|error| SchedulerError::BoundaryViolation {
+                        message: format!(
+                            "restore paged host RAM before releasing restarted `{}`: {error}",
+                            item.decision.node.name
+                        ),
+                    })?;
+            }
         }
 
         for item in prepared.iter_mut() {
@@ -716,6 +813,9 @@ impl ProductionVmLifecycleLoop {
             match item.service_state {
                 ProductionNodeServiceState::PermanentlyFailed => {
                     self.authority.node_leases.remove(node);
+                    if let Some(paging) = self.authority.ram_paging.as_mut() {
+                        paging.release_node(node);
+                    }
                 }
                 ProductionNodeServiceState::Running | ProductionNodeServiceState::PoweredOff => {
                     debug_assert!(self.authority.node_leases.contains_key(node));
@@ -881,6 +981,18 @@ impl ProductionVmLifecycleLoop {
                 }
             }
         }
+        if let Some(paging) = self.authority.ram_paging.as_mut() {
+            for node in requests {
+                paging
+                    .restore_node_before_resume(node, &mut self.caches.ram_paging_stats)
+                    .map_err(|error| SchedulerError::BoundaryViolation {
+                        message: format!(
+                            "restore paged host RAM before booting `{}`: {error}",
+                            node.name
+                        ),
+                    })?;
+            }
+        }
         self.authority
             .inner
             .loop_impl_mut()
@@ -905,5 +1017,35 @@ impl ProductionVmLifecycleLoop {
     #[cfg(any(test, feature = "test-support"))]
     pub fn commit_modeled_boot_for_test(&mut self, node: &NodeId) -> Result<(), SchedulerError> {
         self.commit_node_boot_requests(std::slice::from_ref(node))
+    }
+}
+
+fn bind_terminal_successor_selectable_catalog_plan(
+    node: &NodeId,
+    launch: QemuLiveNodeStepGateConfig,
+    checkpoint_plan: Option<
+        &crucible_qemu_protocol::selectable_catalog_plan::SelectableCatalogPlan,
+    >,
+) -> Result<QemuLiveNodeStepGateConfig, SchedulerError> {
+    match (launch.selectable_catalog_plan(), checkpoint_plan) {
+        (None, None) => Ok(launch),
+        (Some(existing), Some(restored))
+            if restored.limits() == existing.limits()
+                && restored.declarations() == existing.declarations() =>
+        {
+            Ok(launch.with_selectable_catalog_plan(restored.clone()))
+        }
+        (Some(_), None) => Err(SchedulerError::BoundaryViolation {
+            message: format!(
+                "terminal v9 checkpoint has no selectable catalog continuation for `{}`",
+                node.name
+            ),
+        }),
+        (None, Some(_)) | (Some(_), Some(_)) => Err(SchedulerError::BoundaryViolation {
+            message: format!(
+                "terminal v9 checkpoint selectable catalog basis differs for `{}`",
+                node.name
+            ),
+        }),
     }
 }

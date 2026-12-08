@@ -226,6 +226,26 @@ impl CampaignRepository {
                 current: current_id,
             });
         }
+        // Exhaustive `--all` submissions reference the canonical built-in All
+        // generator; ensure it exists in the repository before reference checks
+        // when the active campaign policy authorizes exhaustive expansion.
+        if let (
+            BranchRequestCause::ExhaustivePolicy(policy_id),
+            CandidateSource::Generated(generator_id),
+        ) = (request.cause(), request.source())
+            && policy_id == current.snapshot.active_policy()
+        {
+            let policy = self.read_policy(policy_id.content_id())?;
+            if matches!(policy.explorer(), crate::ExplorerPolicy::Exhaustive { .. }) {
+                let all_generator = crate::CandidateGeneratorSpec::new(
+                    crate::STATIC_ALL_GENERATOR_IMPLEMENTATION_VERSION,
+                    crate::CandidateGeneratorAlgorithm::All,
+                )?;
+                if all_generator.id()? == *generator_id {
+                    self.put_generator(&all_generator)?;
+                }
+            }
+        }
         let parent = self.validate_branch_request_references(request)?;
         self.validate_branch_request_campaign_scope(&current, request, &parent)?;
         let acceptance_summary =

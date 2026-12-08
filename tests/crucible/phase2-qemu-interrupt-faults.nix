@@ -205,9 +205,15 @@ in
             attempt=$((attempt + 1))
           done
           test -S "$restore_socket"
+          # QEMU may finish the restored storm and exit before socat reads EOF.
           qmp_command "$restore_socket" '{"execute":"cont"}' \
-            logs/interrupt-snapshot-cont.json
-          wait "$restore_pid"
+            logs/interrupt-snapshot-cont.json || true
+          if ! wait "$restore_pid"; then
+            cat "$source_log" >&2
+            cat "$restore_log" >&2
+            cat logs/interrupt-snapshot-cont.json >&2 || true
+            exit 1
+          fi
           cat "$restore_log"
           grep -Fq CRUCIBLE_INTERRUPT_SNAPSHOT_RESTORE_LIVE_PASS \
             "$restore_log"
@@ -250,7 +256,7 @@ in
             printf 'architectures=x86_64,aarch64\n'
             printf 'live_mutations=drop,delay,duplicate,replace,storm\n'
             printf 'deferred_source_tick_phase=7\n'
-            printf 'deferred_release_delta_ticks=8\n'
+            printf 'deferred_release_delta_ticks=1000\n'
             printf 'pending_storm_snapshot_restore=true\n'
             printf 'production_effect_row=interrupt.disposition|drop-delay-duplicate-replace|gate:patch-microtests|actual-patched-qemu|source+target+vector+delivery-count\n'
             printf 'production_effect_row=interrupt.storm|bounded-storm|gate:patch-microtests|actual-patched-qemu|event-sequence+acknowledgements\n'

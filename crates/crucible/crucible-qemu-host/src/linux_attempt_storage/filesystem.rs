@@ -295,11 +295,7 @@ pub(super) fn create_generation_directory(
         Some(Gid::from_raw(child_group_id)),
     )
     .map_err(|source| io_error("assign QEMU generation-directory ownership", &path, source))?;
-    fsync(&directory)
-        .map_err(|source| io_error("synchronize QEMU generation directory", &path, source))?;
     verify_directory_policy(&directory, &path, child_user_id, child_group_id)?;
-    fsync(attempt_directory)
-        .map_err(|source| io_error("synchronize QEMU generation creation", &path, source))?;
     Ok((path, directory))
 }
 
@@ -350,8 +346,9 @@ pub(super) fn provision_vmstate_file(
         Some(Gid::from_raw(child_group_id)),
     )
     .map_err(|source| io_error("assign exact-VMState container ownership", &path, source))?;
-    fsync(&vmstate)
-        .map_err(|source| io_error("synchronize exact-VMState container", &path, source))?;
+    // One directory barrier commits the empty container inode, its policy,
+    // and its enclosing generation directory entry in a single ext4 journal
+    // transaction.
     fsync(directory)
         .map_err(|source| io_error("synchronize exact-VMState directory", &path, source))?;
 

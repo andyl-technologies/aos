@@ -115,9 +115,24 @@ pub(super) fn measure_campaign_planner_queue_at_boundary(
         lineage.genesis_content(),
         genesis_artifact.id().expect("genesis id")
     );
+    // Anchor the benchmark campaign graph at the pending boundary configuration
+    // so operator choice discovery resolves `parent_content` directly even when
+    // pre-choice network or signal-fault decisions precede the selectable stop.
+    let boundary_lineage = crucible_campaign::CampaignLineage::new(
+        lineage.scenario(),
+        lineage.scenario_content(),
+        parent_artifact.configuration(),
+        parent_content,
+        lineage.crucible_version(),
+        lineage.qemu_build(),
+        lineage.protocol_versions().clone(),
+        lineage.scenario_schema(),
+        lineage.exact_closure_schema(),
+    )
+    .expect("boundary performance lineage");
     let policy = CampaignPolicy::new(
         CampaignPolicy::identity(
-            lineage.scenario(),
+            boundary_lineage.scenario(),
             CampaignSeed::from_bytes([0x91; 32]),
             CampaignMode::Strict,
             ExplorerPolicy::TreeSearch {
@@ -146,7 +161,7 @@ pub(super) fn measure_campaign_planner_queue_at_boundary(
     )
     .expect("performance campaign policy");
     let created = repository
-        .create(CAMPAIGN, lineage, &policy, &BTreeMap::new())
+        .create(CAMPAIGN, &boundary_lineage, &policy, &BTreeMap::new())
         .expect("create performance campaign");
     let funded = repository
         .apply_control(
@@ -265,8 +280,11 @@ pub(super) fn measure_campaign_planner_queue_at_boundary(
         proposal.value(),
         &ChoiceValue::Integer(IntegerValue::Unsigned(7))
     );
+    // `roots.accounting` holds commands, proposal admissions, execution bases,
+    // and attempts keyed by content hash; scan enough entries to see the
+    // admitted attempt regardless of hash sort order.
     let page = repository
-        .project_claimable_attempts(CAMPAIGN, None, 1)
+        .project_claimable_attempts(CAMPAIGN, None, 64)
         .expect("project exact short branch");
     assert_eq!(page.attempts().len(), 1);
     let mut queue = AttemptQueue::new(DaemonEpoch::from_bytes([0x93; 16]).expect("queue epoch"), 1)

@@ -181,7 +181,62 @@ impl ProductionVmLifecycleConfig {
             world_artifacts: None,
             bounded_scheduler_preemption: None,
             checkpoint_stride: None,
+            ram_policy: None,
+            memory_budget: None,
+            ram_page_store: None,
         }
+    }
+
+    /// Returns the optional host [`RamPolicy`](crucible_qemu_host::RamPolicy) governing
+    /// live VM admission, cgroup controls, and paused cold-page eviction.
+    #[must_use]
+    pub const fn ram_policy(&self) -> Option<crucible_qemu_host::RamPolicy> {
+        self.ram_policy
+    }
+
+    /// Configures an optional host [`RamPolicy`](crucible_qemu_host::RamPolicy).
+    ///
+    /// Host RAM policy is strictly operational and never enters canonical
+    /// `Configuration` or `StateRootV0`.
+    #[must_use]
+    pub const fn with_ram_policy(mut self, policy: crucible_qemu_host::RamPolicy) -> Self {
+        self.ram_policy = Some(policy);
+        self
+    }
+
+    /// Returns the optional shared host [`MemoryBudget`](crucible_qemu_host::MemoryBudget).
+    #[must_use]
+    pub const fn memory_budget(&self) -> Option<&crucible_qemu_host::MemoryBudget> {
+        self.memory_budget.as_ref()
+    }
+
+    /// Configures an optional shared host [`MemoryBudget`](crucible_qemu_host::MemoryBudget)
+    /// enforcing resident RAM bounds across one or more live lifecycles.
+    #[must_use]
+    pub fn with_memory_budget(mut self, budget: crucible_qemu_host::MemoryBudget) -> Self {
+        self.memory_budget = Some(budget);
+        self
+    }
+
+    /// Returns the optional immutable blob backend backing page-granular RAM
+    /// snapshot persistence, when configured.
+    #[must_use]
+    pub const fn ram_page_store(
+        &self,
+    ) -> Option<&Arc<dyn crucible_store::content_store::ImmutableBlobBackend>> {
+        self.ram_page_store.as_ref()
+    }
+
+    /// Configures an optional immutable blob backend used to persist
+    /// deduplicated 4 KiB RAM pages and canonical manifests at exact
+    /// checkpoint boundaries.
+    #[must_use]
+    pub fn with_ram_page_store(
+        mut self,
+        backend: Arc<dyn crucible_store::content_store::ImmutableBlobBackend>,
+    ) -> Self {
+        self.ram_page_store = Some(backend);
+        self
     }
 
     /// Returns the opportunistic exact-checkpoint stride in scheduler quanta, when set.
@@ -544,6 +599,36 @@ impl ProductionVmLifecycleLoop {
             .retained_resource_owners
             .push(Box::new(owner));
         self
+    }
+
+    /// Returns cumulative non-canonical host RAM paging and deduplication
+    /// metrics when RAM policy, memory budgeting, or page-granular RAM storage
+    /// is enabled for this lifecycle.
+    #[must_use]
+    pub fn ram_paging_stats(&self) -> Option<&ram_paging::ProductionVmRamPagingStats> {
+        (self.authority.ram_paging.is_some() || self.inputs.config.ram_page_store.is_some())
+            .then_some(&self.caches.ram_paging_stats)
+    }
+
+    /// Returns the latest committed page-granular RAM snapshot manifest for
+    /// `node`, when `ram_page_store` is enabled and at least one exact
+    /// checkpoint has been published.
+    #[must_use]
+    pub fn ram_snapshot_manifest(
+        &self,
+        node: &NodeId,
+    ) -> Option<&crucible_store::ram::PersistedRamSnapshot> {
+        self.caches.ram_snapshot_manifests.get(node)
+    }
+
+    /// Returns the shared host [`MemoryBudget`](crucible_qemu_host::MemoryBudget)
+    /// bound to this lifecycle, when RAM paging or budgeting is enabled.
+    #[must_use]
+    pub fn ram_paging_budget(&self) -> Option<&crucible_qemu_host::MemoryBudget> {
+        self.authority
+            .ram_paging
+            .as_ref()
+            .map(ram_paging::ProductionVmRamPagingAuthority::budget)
     }
 }
 

@@ -253,8 +253,15 @@ impl LifecycleStatePersistence {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => 0,
             Err(error) => return Err(format!("inspect {}: {error}", path.display())),
         };
+        // Reserve headroom for `runtime_event_records` and
+        // `runtime_event_log_bytes` (up to 20 decimal digits each) so clean
+        // shutdown persistence never outgrows the initial JSON buffer when no
+        // node lifecycle transition triggered `reserve_lifecycle_state_encoding`.
+        const NUMERIC_COUNTER_HEADROOM: usize = 40;
         let capacity = usize::try_from(length)
-            .map_err(|_| format!("{} length is not representable", path.display()))?;
+            .ok()
+            .and_then(|len| len.checked_add(NUMERIC_COUNTER_HEADROOM))
+            .ok_or_else(|| format!("{} length is not representable", path.display()))?;
         let mut encoding = Vec::new();
         encoding
             .try_reserve_exact(capacity)

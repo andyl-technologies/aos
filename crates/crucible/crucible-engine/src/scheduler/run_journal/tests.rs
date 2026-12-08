@@ -216,3 +216,41 @@ fn shared_reader_handle_is_send_sync_and_streams_across_sealed_and_open_entries(
     );
     let _ = std::fs::remove_dir_all(&store_dir);
 }
+
+#[test]
+fn lazy_directory_segment_store_defers_directory_creation_until_first_seal() {
+    let store_dir = std::env::temp_dir().join(format!(
+        "crucible-run-journal-lazy-test-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&store_dir);
+
+    let store: Arc<dyn RunJournalSegmentStore> = Arc::new(
+        DirectoryRunJournalSegmentStore::open_lazy(&store_dir, DEFAULT_MAXIMUM_EVENT_LOG_BYTES),
+    );
+    assert!(!store_dir.exists());
+
+    let mut journal = RunJournal::with_store_and_seal_target(Arc::clone(&store), 1_000);
+    journal
+        .append_entries(&[causal_entry(0, 64)])
+        .expect("small append");
+    assert!(journal.sealed_segments().is_empty());
+    assert!(!store_dir.exists());
+
+    let more_entries: Vec<SchedulerEventLogEntry> =
+        (1..10).map(|seq| causal_entry(seq, 180)).collect();
+    journal
+        .append_entries(&more_entries)
+        .expect("rolling append");
+    assert!(!journal.sealed_segments().is_empty());
+    assert!(store_dir.is_dir());
+
+    let handle = journal.reader_handle();
+    let mut streamed = Vec::new();
+    handle
+        .visit_entries(|entry| streamed.push(entry.sequence()))
+        .expect("stream entries from lazy directory store");
+    assert_eq!(streamed, (0..10).collect::<Vec<_>>());
+
+    let _ = std::fs::remove_dir_all(&store_dir);
+}

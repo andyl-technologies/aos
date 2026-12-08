@@ -2571,6 +2571,110 @@ fn stable_journal_creation_failure_is_terminal_not_canceled() {
 }
 
 #[test]
+fn non_retryable_publish_staged_failure_is_terminal_not_canceled() {
+    let backend = Arc::new(RejectingPromotionBackend::new());
+    let repository = Arc::new(CampaignRepository::new(
+        Arc::clone(&backend) as Arc<dyn ImmutableBlobBackend>,
+        Arc::new(MemoryRefBackend::new()),
+    ));
+    let (lineage, _, _, admitted, candidate) =
+        campaign_attempt_fixture(&repository, "non-retryable-publish-staged");
+    let epoch = DaemonEpoch::from_bytes([0xa5; 16]).expect("daemon epoch");
+    let request = SubmitAttemptRequest::new(
+        AssignmentId::from_bytes([0xa6; 16]).expect("assignment"),
+        epoch,
+        lineage.id().expect("lineage ID"),
+        admitted.attempt,
+        AttemptResourceLimits::new(1, 1024, 2048, 32).expect("resources"),
+        ExecutionRetentionIntent::Discard,
+        crucible_campaign::AttemptRetentionPolicyDisposition::Disabled,
+    )
+    .expect("submit request");
+    let profile = ExecutorCompatibilityProfile::from_lineage(&lineage);
+    let supervisor = LocalExecutorSupervisor::new(
+        MemoryAssignmentLedger::default(),
+        RepositoryAttemptAdmission::new(Arc::clone(&repository), profile.clone()),
+        epoch,
+        capacity(),
+    );
+    let capabilities = ExecutorCapabilitySet::new(
+        profile,
+        "x86_64",
+        BTreeSet::from([String::from("deterministic-tcg-v1")]),
+        BTreeSet::from([ExecutorMaterializationCapability::ThinReplay]),
+        1,
+        AttemptResourceLimits::new(2, 4096, 8192, 64).expect("resource ceiling"),
+        BTreeSet::from([CampaignHash::derive(
+            "crucible.test.non-retryable-publish-staged.v1",
+            b"local",
+        )]),
+    )
+    .expect("capabilities");
+    let description = ExecutorDescription::new(epoch, capabilities).expect("description");
+    let capability =
+        LocalExecutorCapabilityService::new(supervisor, description).expect("capability service");
+    let store = CampaignExecutorStore::new(Arc::clone(&repository));
+    let calls = Arc::new(AtomicUsize::new(0));
+    let reconciliations = Arc::new(Mutex::new(Vec::new()));
+    let observer: Arc<dyn PausedCheckpointObserver> =
+        Arc::new(RecordingPausedCheckpointObserver::default());
+
+    // Reject immutable blob writes during publish_staged with StoreError::Unauthorized
+    // (non-retryable) after the campaign fixture has been populated.
+    backend.reject_publication();
+
+    let pool = LocalExecutorWorkerPool::start_with_checkpoint_observer(
+        capability,
+        store.clone(),
+        checkpoint_store(),
+        vec![RepositoryAttemptWorker::new(
+            store,
+            CandidateModel {
+                candidate,
+                calls: Arc::clone(&calls),
+                runtime_bases: Arc::new(Mutex::new(Vec::new())),
+                reconciliations: Arc::clone(&reconciliations),
+            },
+        )],
+        observer,
+        None,
+    )
+    .expect("non-retryable publication pool");
+    let mut service = pool.service();
+    let accepted = service.submit_attempt(&request).expect("submit attempt");
+    let SubmitAttemptDisposition::Accepted { execution } = accepted.disposition() else {
+        panic!("attempt should be accepted")
+    };
+    let status_request = GetAttemptExecutionRequest::new(&request, execution).expect("status");
+    wait_until(Duration::from_secs(2), || {
+        service
+            .get_attempt_execution(&status_request)
+            .is_ok_and(|status| {
+                status.disposition() == GetAttemptExecutionDisposition::TerminalFailure
+            })
+    });
+    wait_until(Duration::from_secs(2), || {
+        reconciliations
+            .lock()
+            .is_ok_and(|reconciliations| reconciliations.len() == 2)
+    });
+
+    assert_eq!(calls.load(Ordering::Acquire), 1);
+    assert_eq!(
+        reconciliations.lock().expect("reconciliations").as_slice(),
+        [
+            AttemptExecutionDisposition::Failed,
+            AttemptExecutionDisposition::Failed,
+        ]
+    );
+    let report = service.report().expect("pool report");
+    assert_eq!(report.executions(), 1);
+    assert_eq!(report.terminal_stops(), 1);
+    pool.request_shutdown();
+    assert_eq!(pool.shutdown_and_join().expect("clean shutdown"), report);
+}
+
+#[test]
 fn repository_worker_rejects_branch_capture_before_model_execution() {
     let repository = Arc::new(CampaignRepository::new(
         Arc::new(MemoryBlobBackend::new(
@@ -4036,4 +4140,198 @@ fn retry_backoff_scales_exponentially_caps_delay_and_exhausts_cleanly() {
         RetryBackoff::with_limits(1, Duration::from_secs(30), Duration::from_secs(30));
     assert!(cancel_backoff.sleep_or_exhaust_cancellable(&cancellation));
     assert!(!cancel_backoff.sleep_or_exhaust_cancellable(&cancellation));
+}
+
+#[test]
+fn coupled_service_graceful_drain_rejects_submissions_checkpoints_paused_raw_and_demotes_hot_sources()
+ {
+    struct ServiceDrainCheckpointWorker {
+        started: Arc<AtomicBool>,
+        allow_publish: Arc<AtomicBool>,
+        closure: crate::ProductionExactCheckpointClosure,
+    }
+
+    impl LocalAttemptWorker for ServiceDrainCheckpointWorker {
+        type Error = &'static str;
+
+        fn execute(&mut self, queued: QueuedAttempt) -> AttemptWorkResult<Self::Error> {
+            self.started.store(true, Ordering::Release);
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !queued.checkpoint_request().is_requested() {
+                if queued.cancellation().is_canceled() || Instant::now() >= deadline {
+                    return AttemptWorkResult::new(
+                        queued,
+                        Err(AttemptWorkerFailure::Canceled(
+                            "canceled before service drain checkpoint",
+                        )),
+                    );
+                }
+                thread::sleep(Duration::from_millis(1));
+            }
+            while !self.allow_publish.load(Ordering::Acquire) && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(1));
+            }
+            let captured = CapturedAttemptCheckpoint::from_production_closure(self.closure.clone());
+            AttemptWorkResult::new(
+                queued,
+                Ok(AttemptExecutionProduct::exact_checkpoint(captured)),
+            )
+        }
+    }
+
+    let temporary = tempfile::tempdir().expect("service drain fixture dir");
+    let fixture = build_authenticated_production_checkpoint_codec_fixture(
+        &temporary.path().join("native-service-drain"),
+    )
+    .expect("build authenticated production checkpoint fixture");
+    let epoch = DaemonEpoch::from_bytes([0xb6; 16]).expect("daemon epoch");
+    let started = Arc::new(AtomicBool::new(false));
+    let allow_publish = Arc::new(AtomicBool::new(false));
+    let observer = Arc::new(RecordingPausedCheckpointObserver::default());
+    let pool = LocalExecutorWorkerPool::start_with_checkpoint_observer(
+        capability(epoch),
+        store(),
+        checkpoint_store(),
+        vec![ServiceDrainCheckpointWorker {
+            started: Arc::clone(&started),
+            allow_publish: Arc::clone(&allow_publish),
+            closure: fixture.closure().clone(),
+        }],
+        Arc::clone(&observer) as Arc<dyn PausedCheckpointObserver>,
+        None,
+    )
+    .expect("service drain worker pool");
+    let mut direct = pool.service();
+    let (directory, socket, listener, peer) = managed_executor_endpoint("coupled-drain");
+    let service = ExecutorLocalService::from_managed_listener(
+        listener,
+        pool,
+        peer,
+        ExecutorLoopbackServerConfig::default(),
+    )
+    .expect("coupled local executor");
+    let shutdown = service.shutdown_handle();
+    let demotion_called = Arc::new(AtomicBool::new(false));
+    let demotion_flag = Arc::clone(&demotion_called);
+    let serving = thread::spawn(move || {
+        service.serve_draining_with_hot_demotion(
+            ExecutorDrainPolicy::with_checkpoint_timeout(Duration::from_secs(5)),
+            move || {
+                demotion_flag.store(true, Ordering::Release);
+                Ok::<usize, ()>(3)
+            },
+        )
+    });
+
+    let stream = UnixStream::connect(&socket).expect("connect executor client");
+    let mut client = LoopbackExecutorService::new(stream).expect("executor client");
+    let active_req = request(epoch, 0xb7);
+    let SubmitAttemptDisposition::Accepted { execution } = client
+        .submit_attempt(&active_req)
+        .expect("submit active execution")
+        .disposition()
+    else {
+        panic!("expected accepted execution");
+    };
+    wait_until(Duration::from_secs(2), || started.load(Ordering::Acquire));
+
+    let requested = shutdown.begin_drain().expect("begin graceful drain");
+    assert_eq!(requested, 1);
+    assert!(shutdown.is_draining());
+    assert!(!shutdown.is_shutdown());
+
+    // Direct submission is rejected immediately with `Draining`.
+    assert!(matches!(
+        direct.submit_attempt(&request(epoch, 0xb8)),
+        Err(LocalExecutorPoolServiceError::Draining)
+    ));
+    // Listener remains open while active runs settle: status reads still succeed
+    // and report CheckpointRequested while new loopback submissions are rejected.
+    let status_req = GetAttemptExecutionRequest::new(&active_req, execution).expect("status req");
+    let status = client
+        .get_attempt_execution(&status_req)
+        .expect("status read over loopback while draining");
+    assert_eq!(
+        status.disposition(),
+        GetAttemptExecutionDisposition::CheckpointRequested
+    );
+    let reject_stream = UnixStream::connect(&socket).expect("connect rejecting client");
+    let mut reject_client = LoopbackExecutorService::new(reject_stream).expect("reject client");
+    assert!(
+        reject_client.submit_attempt(&request(epoch, 0xb9)).is_err(),
+        "loopback submission must be rejected while draining"
+    );
+
+    // Allow the active worker to commit Paused(Raw); the service should then
+    // close the listener, demote hot-fork sources, and join cleanly.
+    allow_publish.store(true, Ordering::Release);
+    let report = serving
+        .join()
+        .expect("service thread should join")
+        .expect("graceful service drain should succeed");
+    assert!(shutdown.is_shutdown());
+    assert!(!shutdown.is_draining());
+    assert_eq!(report.drain().checkpoint_requested, 1);
+    assert!(report.drain().drained_within_timeout);
+    assert_eq!(report.drain().hot_sources_demoted, 3);
+    assert!(demotion_called.load(Ordering::Acquire));
+    assert_eq!(report.pool().checkpoints_paused(), 1);
+    assert_eq!(report.pool().active(), 0);
+    assert!(report.listener().service_failures() >= 1);
+    assert!(!socket.exists());
+    assert_eq!(
+        observer
+            .checkpoints
+            .lock()
+            .expect("paused checkpoints")
+            .len(),
+        1
+    );
+    drop(directory);
+}
+
+#[test]
+fn coupled_service_graceful_drain_exits_fast_when_idle() {
+    let epoch = DaemonEpoch::from_bytes([0xba; 16]).expect("daemon epoch");
+    let worker_state = Arc::new((
+        Mutex::new(DelayedCancellationState::default()),
+        Condvar::new(),
+    ));
+    let pool = pool(
+        epoch,
+        vec![DelayedCancellationWorker {
+            state: Arc::clone(&worker_state),
+        }],
+    );
+    let (directory, socket, listener, peer) = managed_executor_endpoint("coupled-drain-idle");
+    let service = ExecutorLocalService::from_managed_listener(
+        listener,
+        pool,
+        peer,
+        ExecutorLoopbackServerConfig::default(),
+    )
+    .expect("coupled local executor");
+    let shutdown = service.shutdown_handle();
+    let serving = thread::spawn(move || {
+        service.serve_draining(ExecutorDrainPolicy::with_checkpoint_timeout(
+            Duration::from_secs(30),
+        ))
+    });
+
+    let started = Instant::now();
+    let requested = shutdown.begin_drain().expect("begin idle drain");
+    assert_eq!(requested, 0);
+    let report = serving
+        .join()
+        .expect("idle drain thread should join")
+        .expect("idle graceful drain should succeed");
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "idle drain must exit immediately without waiting for checkpoint_timeout"
+    );
+    assert_eq!(report.drain().checkpoint_requested, 0);
+    assert!(report.drain().drained_within_timeout);
+    assert_eq!(report.pool().active(), 0);
+    assert!(!socket.exists());
+    drop(directory);
 }

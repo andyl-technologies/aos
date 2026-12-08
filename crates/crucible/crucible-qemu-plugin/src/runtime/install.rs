@@ -386,12 +386,14 @@ where
             source,
         }
     })?;
+    let control_reader_fd = std::os::fd::AsRawFd::as_raw_fd(&control_stream);
     let control_interrupt = control_stream.try_clone().map_err(|source| {
         PluginRuntimeInstallError::DuplicateControlFd {
             fd: args.sim_fd(),
             source,
         }
     })?;
+    let control_interrupt_fd = std::os::fd::AsRawFd::as_raw_fd(&control_interrupt);
     let mut control_stream = ControlLifecycleStream::connected_unix_stream(control_stream)
         .map_err(|source| PluginRuntimeInstallError::ControlLifecycle { source })?;
     reservation.mark_irreversible();
@@ -420,6 +422,9 @@ where
         args.process_generation(),
         args.slot(),
         args.sim_fd(),
+        control_reader_fd,
+        control_interrupt_fd,
+        args.inherited_fds(),
         capabilities.request_shutdown,
     );
     let mut post_registration_stage = PostRegistrationStage::RegisterCallbacks;

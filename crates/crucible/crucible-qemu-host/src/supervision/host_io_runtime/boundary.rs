@@ -240,6 +240,7 @@ pub(super) fn checkpoint_pause_requires_control_doorbell(
     !device_servicers_attached
         || snapshot.status != STATUS_IDLE
         || snapshot.idle_wake_icount == snapshot.current_icount
+        || snapshot.max_advance_icount <= snapshot.current_icount
 }
 
 /// Returns whether the plugin release-acknowledged an even host request.
@@ -278,12 +279,35 @@ pub(super) fn control_boundary_request_is_acknowledged(
 /// it cannot dispatch guest time, the canonical idle coordinate proves that it
 /// did not replace the acknowledged boundary with a later publication, and the
 /// control token must still be the request's exact odd successor.
+#[cfg(test)]
 pub(super) fn completed_quantum_clamp_is_settled(
     boundary_acknowledged: bool,
     boundary_exactly_acknowledged: bool,
     expected_current_icount: u64,
     expected_idle_wake_icount: u64,
     device_progress: bool,
+    snapshot: &crucible_qemu_shmem::NodeSlotSnapshot,
+) -> bool {
+    completed_quantum_clamp_is_settled_with_device_deadline(
+        boundary_acknowledged,
+        boundary_exactly_acknowledged,
+        expected_current_icount,
+        expected_idle_wake_icount,
+        device_progress,
+        0,
+        snapshot,
+    )
+}
+
+// crucible-lint: allow rust-allow -- internal settlement predicate takes explicit boundary fields and device deadline.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn completed_quantum_clamp_is_settled_with_device_deadline(
+    boundary_acknowledged: bool,
+    boundary_exactly_acknowledged: bool,
+    expected_current_icount: u64,
+    expected_idle_wake_icount: u64,
+    device_progress: bool,
+    device_completion_deadline: u64,
     snapshot: &crucible_qemu_shmem::NodeSlotSnapshot,
 ) -> bool {
     let idle_wake_is_canonical = if expected_idle_wake_icount > expected_current_icount {
@@ -297,6 +321,19 @@ pub(super) fn completed_quantum_clamp_is_settled(
     let status_is_settled = snapshot.status == STATUS_IDLE
         || (snapshot.status == crucible_qemu_shmem::STATUS_RUNNING
             && boundary_exactly_acknowledged);
+    // An in-flight device completion scheduled strictly past the clamped
+    // coordinate cannot clear `device_io_active` until a later quantum
+    // advances virtual time to that deadline. Accept either an idle wake past
+    // the clamped coordinate or an explicit host-pinned future completion
+    // deadline (for example, when a network output stop overwrote
+    // `idle_wake_icount == current_icount` or a vCPU-resume edge transiently
+    // republished `RUNNING` on a clamped boundary). Due or unpinned device I/O
+    // still fails closed.
+    let future_device_completion_pinned = (snapshot.status == STATUS_IDLE
+        && snapshot.idle_wake_icount > expected_current_icount)
+        || (device_completion_deadline != 0
+            && device_completion_deadline > expected_current_icount);
+    let device_io_is_settled = snapshot.device_io_active == 0 || future_device_completion_pinned;
 
     boundary_acknowledged
         && !device_progress
@@ -304,5 +341,5 @@ pub(super) fn completed_quantum_clamp_is_settled(
         && dispatch_is_fenced
         && status_is_settled
         && idle_wake_is_canonical
-        && snapshot.device_io_active == 0
+        && device_io_is_settled
 }

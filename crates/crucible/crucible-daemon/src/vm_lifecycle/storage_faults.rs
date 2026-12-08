@@ -64,12 +64,26 @@ type StorageArrayDirtyRanges = Vec<crucible_device::block::BlockArrayDirtyRange>
 type StorageArrayWriteDestinations = (StorageArrayDestinations, StorageArrayDirtyRanges);
 type DeviceRuntimeError = QemuAsyncDriverRuntimeError;
 
+/// One deterministic host-serviced I/O completion awaiting event-log publication.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(in crate::vm_lifecycle) struct PendingIoCompletion {
+    /// Exact deterministic device completion tick (never wall-clock poll time).
+    pub(in crate::vm_lifecycle) completion_ticks: u64,
+    /// Owner VM node whose block or 9p device completed the operation.
+    pub(in crate::vm_lifecycle) node: NodeId,
+    /// Public I/O event kind (`IoEventKind::Any` for block, `IoEventKind::NineP` for 9p).
+    pub(in crate::vm_lifecycle) kind: crucible_engine::IoEventKind,
+}
+
 /// Globally sequenced fault-observation journal shared by every live adapter.
 #[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct ProductionFaultObservationJournal {
     batches: std::collections::BTreeMap<u64, Vec<FaultObservation>>,
     observations: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    io_completions: Vec<PendingIoCompletion>,
 }
 
 /// Shared owner of the globally sequenced observation journal.
@@ -91,6 +105,7 @@ pub(super) struct ProductionBlockFaultCoordinator {
     observations: ProductionStorageObservations,
     devices: ProductionBlockDevices,
     world: World,
+    owner: NodeId,
     target: ResolvedFaultTarget,
     opportunity_targets: Vec<ResolvedFaultTarget>,
     array_targets: Vec<ResolvedFaultTarget>,
@@ -101,10 +116,10 @@ pub(super) struct ProductionBlockFaultCoordinator {
 
 impl ProductionBlockFaultCoordinator {
     /// Binds a World block target to the shared production continuation.
-    // crucible-lint: allow rust-allow -- the coordinator binds independently owned runtime, observation, device, world, target, plan, and seed inputs.
+    // crucible-lint: allow rust-allow -- the coordinator binds independently owned runtime, observation, device, world, owner, target, plan, and seed inputs.
     #[allow(
         clippy::too_many_arguments,
-        reason = "the coordinator binds independently owned runtime, observation, device, world, target, plan, and seed inputs"
+        reason = "the coordinator binds independently owned runtime, observation, device, world, owner, target, plan, and seed inputs"
     )]
     pub(super) fn new(
         runtime: Arc<Mutex<ProductionFaultRuntime>>,
@@ -112,6 +127,7 @@ impl ProductionBlockFaultCoordinator {
         observations: ProductionStorageObservations,
         devices: ProductionBlockDevices,
         world: World,
+        owner: NodeId,
         target: ResolvedFaultTarget,
         signal_plan: &FaultSignalPlan,
         scenario_seed: ContentHash,
@@ -148,6 +164,7 @@ impl ProductionBlockFaultCoordinator {
             observations,
             devices,
             world,
+            owner,
             target,
             opportunity_targets: opportunity_targets.into_iter().collect(),
             array_targets,
@@ -706,9 +723,9 @@ impl ProductionBlockFaultCoordinator {
                 "production fault evaluation cursor lock is poisoned",
             )
         })?;
-        let cursor_before = cursor.clone();
+        let mut cursor_rollback = cursor.begin_rollback();
         let sequence = cursor
-            .next_sequence(opportunity.coordinate().virtual_ticks)
+            .next_sequence_recorded(opportunity.coordinate().virtual_ticks, &mut cursor_rollback)
             .map_err(|error| storage_error("sequence block fault opportunity", error))?;
         let mut runtime = self.runtime.lock().map_err(|_| {
             storage_error(
@@ -720,7 +737,7 @@ impl ProductionBlockFaultCoordinator {
             match runtime.evaluate_host_opportunity(opportunity, sequence.same_coordinate) {
                 Ok(evaluation) => evaluation,
                 Err(error) => {
-                    *cursor = cursor_before;
+                    cursor.rollback(cursor_rollback);
                     return Err(storage_error("evaluate block fault opportunity", error));
                 }
             };
@@ -986,20 +1003,20 @@ impl ProductionBlockFaultCoordinator {
             )
         })?;
         queued.ensure_capacity(observations.len())?;
-        let cursor_before = cursor.clone();
+        let mut cursor_rollback = cursor.begin_rollback();
         let mut batches = Vec::with_capacity(observations.len());
         for (ticks, observation) in observations {
-            let sequence = match cursor.next_sequence(ticks) {
+            let sequence = match cursor.next_sequence_recorded(ticks, &mut cursor_rollback) {
                 Ok(sequence) => sequence.journal,
                 Err(error) => {
-                    *cursor = cursor_before;
+                    cursor.rollback(cursor_rollback);
                     return Err(storage_error("sequence storage device outcomes", error));
                 }
             };
             batches.push((sequence, observation));
         }
         if let Err(error) = queued.append_batches(batches) {
-            *cursor = cursor_before;
+            cursor.rollback(cursor_rollback);
             return Err(error);
         }
         let drained = servicer
@@ -1406,9 +1423,23 @@ impl ProductionBlockFaultCoordinator {
                     })?;
                 installed = true;
             }
-            let delivery = servicer
-                .advance_storage_to(guest_icount)
+            let (delivery, completed_ticks) = servicer
+                .advance_storage_to_with_completions(guest_icount)
                 .map_err(|error| storage_error("advance coordinated block device", error))?;
+            if !completed_ticks.is_empty() {
+                self.observations
+                    .lock()
+                    .map_err(|_| {
+                        storage_error("record block I/O completions", "journal is poisoned")
+                    })?
+                    .append_io_completions(completed_ticks.into_iter().map(|completion_ticks| {
+                        PendingIoCompletion {
+                            completion_ticks,
+                            node: self.owner.clone(),
+                            kind: crucible_engine::IoEventKind::Any,
+                        }
+                    }))?;
+            }
             absorb_delivery(aggregate, delivery)?;
             self.record_device_outcomes(servicer, guest_icount)?;
             let mut delivery_installed = false;
@@ -1471,9 +1502,25 @@ impl ProductionBlockFaultCoordinator {
                 installed = true;
             }
             if delivery_installed {
-                let delivery = servicer.advance_storage_to(guest_icount).map_err(|error| {
-                    storage_error("publish coordinated block completion", error)
-                })?;
+                let (delivery, completed_ticks) = servicer
+                    .advance_storage_to_with_completions(guest_icount)
+                    .map_err(|error| {
+                        storage_error("publish coordinated block completion", error)
+                    })?;
+                if !completed_ticks.is_empty() {
+                    self.observations
+                        .lock()
+                        .map_err(|_| {
+                            storage_error("record block I/O completions", "journal is poisoned")
+                        })?
+                        .append_io_completions(completed_ticks.into_iter().map(
+                            |completion_ticks| PendingIoCompletion {
+                                completion_ticks,
+                                node: self.owner.clone(),
+                                kind: crucible_engine::IoEventKind::Any,
+                            },
+                        ))?;
+                }
                 absorb_delivery(aggregate, delivery)?;
                 self.record_device_outcomes(servicer, guest_icount)?;
             }
@@ -1808,6 +1855,7 @@ pub(super) struct ProductionNinepFaultCoordinator {
     cursor: SharedProductionFaultEvaluationCursor,
     observations: ProductionStorageObservations,
     world: World,
+    owner: NodeId,
     target: ResolvedFaultTarget,
     resource_limits: FaultResourceLimits,
 }
@@ -1819,6 +1867,7 @@ impl ProductionNinepFaultCoordinator {
         cursor: SharedProductionFaultEvaluationCursor,
         observations: ProductionStorageObservations,
         world: World,
+        owner: NodeId,
         target: ResolvedFaultTarget,
         resource_limits: FaultResourceLimits,
     ) -> Self {
@@ -1827,6 +1876,7 @@ impl ProductionNinepFaultCoordinator {
             cursor,
             observations,
             world,
+            owner,
             target,
             resource_limits,
         }
@@ -1898,9 +1948,9 @@ impl ProductionNinepFaultCoordinator {
                 "production fault evaluation cursor lock is poisoned",
             )
         })?;
-        let cursor_before = cursor.clone();
+        let mut cursor_rollback = cursor.begin_rollback();
         let sequence = cursor
-            .next_sequence(opportunity.coordinate().virtual_ticks)
+            .next_sequence_recorded(opportunity.coordinate().virtual_ticks, &mut cursor_rollback)
             .map_err(|error| storage_error("sequence 9p fault opportunity", error))?;
         let mut runtime = self.runtime.lock().map_err(|_| {
             storage_error(
@@ -1912,7 +1962,7 @@ impl ProductionNinepFaultCoordinator {
             match runtime.evaluate_host_opportunity(opportunity, sequence.same_coordinate) {
                 Ok(evaluation) => evaluation,
                 Err(error) => {
-                    *cursor = cursor_before;
+                    cursor.rollback(cursor_rollback);
                     return Err(storage_error("evaluate 9p fault opportunity", error));
                 }
             };
@@ -2227,9 +2277,9 @@ impl ProductionNinepFaultCoordinator {
                 "production fault evaluation cursor lock is poisoned",
             )
         })?;
-        let cursor_before = cursor.clone();
+        let mut cursor_rollback = cursor.begin_rollback();
         let sequence = cursor
-            .next_sequence(now_ticks)
+            .next_sequence_recorded(now_ticks, &mut cursor_rollback)
             .map_err(|error| storage_error("sequence 9p visibility advancement", error))?;
         let observation = FaultObservation {
             semantic_version: FAULT_RUNTIME_STATE_VERSION,
@@ -2249,7 +2299,7 @@ impl ProductionNinepFaultCoordinator {
             .map_err(|_| storage_error("record 9p visibility advancement", "journal is poisoned"))?
             .append(sequence.journal, vec![observation])
         {
-            *cursor = cursor_before;
+            cursor.rollback(cursor_rollback);
             return Err(error);
         }
         Ok(())
@@ -2336,17 +2386,30 @@ impl ProductionNinepFaultCoordinator {
                 .map_err(|error| storage_error("authorize 9p delivery", error))?;
         }
         if servicer.has_authorized_due(guest_icount) {
-            let delivered = match servicer.deliver_due(guest_icount) {
-                Ok(delivered) => delivered,
-                Err(failure) => {
-                    *shared_commit_started = failure.shared_transition_started;
-                    return Err(storage_error(
-                        "deliver coordinated 9p replies",
-                        failure.source,
-                    ));
-                }
-            };
+            let (delivered, completed_ticks) =
+                match servicer.deliver_due_with_completions(guest_icount) {
+                    Ok(delivered) => delivered,
+                    Err(failure) => {
+                        *shared_commit_started = failure.shared_transition_started;
+                        return Err(storage_error(
+                            "deliver coordinated 9p replies",
+                            failure.source,
+                        ));
+                    }
+                };
             *shared_commit_started = delivered.delivered > 0;
+            if !completed_ticks.is_empty() {
+                self.observations
+                    .lock()
+                    .map_err(|_| storage_error("record 9p I/O completions", "journal is poisoned"))?
+                    .append_io_completions(completed_ticks.into_iter().map(|completion_ticks| {
+                        PendingIoCompletion {
+                            completion_ticks,
+                            node: self.owner.clone(),
+                            kind: crucible_engine::IoEventKind::NineP,
+                        }
+                    }))?;
+            }
             result.delivered = delivered.delivered;
             result.next_completion_icount = delivered.next_completion_icount;
             return Ok(result);

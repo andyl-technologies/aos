@@ -570,3 +570,37 @@ fn multi_region_and_non_page_aligned_tail_round_trip() {
         .expect("restore main page 2");
     assert_eq!(main_page2, &main_bytes[2 * PAGE_SIZE..3 * PAGE_SIZE]);
 }
+
+#[test]
+fn arc_trait_object_backend_supports_page_granular_ram_store() {
+    let backend: Arc<dyn ImmutableBlobBackend> = Arc::new(ObservingBlobBackend::new());
+    let store = PageGranularRamStore::new(Arc::clone(&backend));
+
+    let desc = RegionDescriptor::new(
+        "machine.ram",
+        RegionClass::MutableMain,
+        (2 * PAGE_SIZE) as u64,
+    )
+    .expect("descriptor");
+    let bytes = fill_distinct_pages(2, 0x77);
+    let persisted = store
+        .persist_snapshot(&[RegionInput {
+            descriptor: desc,
+            bytes: &bytes,
+        }])
+        .expect("persist via Arc<dyn ImmutableBlobBackend>");
+    assert_eq!(persisted.summary.pages_written, 2);
+
+    let mut open_budget = DecodeBudget::for_cbor_snapshot();
+    let restorer = store
+        .open_restorer(
+            persisted.manifest_id,
+            Some(persisted.root_digest),
+            &mut open_budget,
+        )
+        .expect("open restorer via Arc<dyn ImmutableBlobBackend>");
+    assert_eq!(
+        restorer.read_page("machine.ram", 1).expect("read page 1"),
+        &bytes[PAGE_SIZE..2 * PAGE_SIZE]
+    );
+}

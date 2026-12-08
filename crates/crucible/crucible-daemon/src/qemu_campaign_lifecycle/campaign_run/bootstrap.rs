@@ -86,6 +86,9 @@ where
     if request.verify_determinism_findings {
         runner = runner.with_determinism_finding_verification();
     }
+    if request.skip_finding_minimization {
+        runner = runner.without_finding_minimization();
+    }
 
     run_guarded_default_campaign_with_repository(
         request,

@@ -51,6 +51,7 @@ pub(super) struct LiveDeviceCallbackState {
     block_reissue_preserve: BTreeSet<BlockRequestIdentity>,
     pending_block_event: Option<PendingBlockTransportEvent>,
     ninep: PluginNinePIo,
+    restore_ninep_next_request_id: u32,
     ninep_rings: LiveDirectedRingPair,
     ninep_tokens: BTreeMap<u32, PendingNinePRequest>,
     accelerator_generation: u64,
@@ -685,6 +686,17 @@ impl LiveDeviceCallbackState {
             .map_err(|source| LiveDeviceCallbackError::NineP { source })
     }
 
+    pub(super) fn restore_ninep_continuation(&mut self) -> Result<(), LiveDeviceCallbackError> {
+        if !self.ninep_tokens.is_empty() {
+            return Err(LiveDeviceCallbackError::NinePContinuationBusy {
+                ninep_tokens: self.ninep_tokens.len(),
+            });
+        }
+        self.ninep
+            .restore_next_request_id(self.restore_ninep_next_request_id);
+        Ok(())
+    }
+
     fn submit_ninep(
         &mut self,
         slot: &NodeSlot,
@@ -1176,6 +1188,12 @@ impl LiveVcpuTimeCallbackState {
     ) -> Result<(), LiveVcpuTimeCallbackError> {
         self.lock_devices()?
             .restore_block_transport(encoded, qemu_epoch, qemu_next_request_id)
+            .map_err(LiveVcpuTimeCallbackError::live_device)
+    }
+
+    pub(super) fn restore_ninep_continuation(&self) -> Result<(), LiveVcpuTimeCallbackError> {
+        self.lock_devices()?
+            .restore_ninep_continuation()
             .map_err(LiveVcpuTimeCallbackError::live_device)
     }
 
@@ -1872,6 +1890,12 @@ pub enum LiveDeviceCallbackError {
         retry_authorizations: usize,
         /// Whether an event was prepared but not committed.
         prepared_event: bool,
+    },
+    /// Logical restore attempted to reset 9p continuation while requests were in flight.
+    #[error("9p continuation is busy: {ninep_tokens} requests in flight")]
+    NinePContinuationBusy {
+        /// Submitted 9p requests not yet terminally polled.
+        ninep_tokens: usize,
     },
     /// Registration-fixed 9p state or callback handling failed.
     #[error("live 9p callback failed: {source}")]

@@ -388,7 +388,7 @@ fn maximum_triage_replay_evidence_survives_gc_and_restart() {
         .iter()
         .map(|chunk| chunk.content())
         .collect::<Vec<_>>();
-    assert_eq!(chunk_ids.len(), 3);
+    assert_eq!(chunk_ids.len(), 4);
     let evidence_id = repository
         .publish_finding_triage_replay_evidence(&evidence)
         .expect("publish maximum triage replay evidence");

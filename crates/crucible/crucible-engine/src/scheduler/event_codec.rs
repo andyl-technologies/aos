@@ -184,15 +184,17 @@ pub(super) fn scheduler_event_log_entry_with_time(
         ),
     );
     SchedulerEventLogEntry {
-        sequence,
-        at: time,
-        source,
-        level,
-        class,
-        event_payload,
-        payload,
-        content_hash,
-        provenance: SchedulerEventLogEntryProvenance,
+        inner: Arc::new(SchedulerEventLogEntryInner {
+            sequence,
+            at: time,
+            source,
+            level,
+            class,
+            event_payload,
+            payload,
+            content_hash,
+            provenance: SchedulerEventLogEntryProvenance,
+        }),
     }
 }
 
@@ -218,15 +220,17 @@ pub(super) fn scheduler_event_log_entry_with_material(
         ),
     );
     SchedulerEventLogEntry {
-        sequence,
-        at,
-        source,
-        level,
-        class,
-        event_payload,
-        payload,
-        content_hash,
-        provenance: SchedulerEventLogEntryProvenance,
+        inner: Arc::new(SchedulerEventLogEntryInner {
+            sequence,
+            at,
+            source,
+            level,
+            class,
+            event_payload,
+            payload,
+            content_hash,
+            provenance: SchedulerEventLogEntryProvenance,
+        }),
     }
 }
 

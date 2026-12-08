@@ -17,6 +17,8 @@ use crate::cli_verify_serve::{
 pub(super) struct LocalDebugTarget {
     pub(super) scenario_form: crucible_engine::ScenarioDefForm,
     pub(super) seed: crucible_engine::Seed,
+    pub(super) replay_quanta: u64,
+    pub(super) replay_frontier_ticks: u64,
     pub(super) failure_context: Option<ArtifactFailureContext>,
 }
 
@@ -40,20 +42,25 @@ pub(super) fn load_local_debug_target(
         ))
     })?;
     if let Ok(artifact) = decode_reproduction_artifact(&bytes) {
+        let live_contract = artifact
+            .components
+            .iter()
+            .find(|component| component.media_type == LIVE_QEMU_REPLAY_CONTRACT_MEDIA_TYPE)
+            .map(|component| {
+                let payload = artifact
+                    .payloads
+                    .iter()
+                    .find(|payload| payload.digest == component.digest)
+                    .ok_or_else(|| {
+                        artifact_error("debug artifact has no embedded live-QEMU contract")
+                    })?;
+                LiveQemuReplayContract::decode(&payload.bytes)
+            })
+            .transpose()?;
         let failure_context = if matches!(plan.coordinate, DebugPlanCoordinate::AtFailure) {
-            let component = artifact
-                .components
-                .iter()
-                .find(|component| component.media_type == LIVE_QEMU_REPLAY_CONTRACT_MEDIA_TYPE)
+            let contract = live_contract
+                .as_ref()
                 .ok_or_else(|| artifact_error("debug artifact has no live-QEMU replay contract"))?;
-            let payload = artifact
-                .payloads
-                .iter()
-                .find(|payload| payload.digest == component.digest)
-                .ok_or_else(|| {
-                    artifact_error("debug artifact has no embedded live-QEMU contract")
-                })?;
-            let contract = LiveQemuReplayContract::decode(&payload.bytes)?;
             Some(ArtifactFailureContext {
                 frontier_ticks: contract.final_frontier_ticks,
                 quanta: contract.final_quanta,
@@ -61,6 +68,8 @@ pub(super) fn load_local_debug_target(
         } else {
             None
         };
+        let replay_quanta = live_contract.as_ref().map_or(0, |c| c.final_quanta);
+        let replay_frontier_ticks = live_contract.as_ref().map_or(0, |c| c.final_frontier_ticks);
         let scenario_payload = artifact
             .payloads
             .iter()
@@ -75,6 +84,8 @@ pub(super) fn load_local_debug_target(
         return Ok(LocalDebugTarget {
             scenario_form,
             seed,
+            replay_quanta,
+            replay_frontier_ticks,
             failure_context,
         });
     }
@@ -91,9 +102,25 @@ pub(super) fn load_local_debug_target(
                     artifact_error(format!("savepoint scenario payload is malformed: {error}"))
                 })?;
         let seed = scenario_form.scenario_def().seed();
+        let (replay_quanta, replay_frontier_ticks) = match handle.boundary_proof {
+            Some(
+                SavepointBoundaryProof::Coordinate {
+                    quanta,
+                    frontier_ticks,
+                }
+                | SavepointBoundaryProof::Breakpoint {
+                    quanta,
+                    frontier_ticks,
+                    ..
+                },
+            ) => (quanta, frontier_ticks),
+            Some(_) | None => (0, handle.frontier_ticks),
+        };
         return Ok(LocalDebugTarget {
             scenario_form,
             seed,
+            replay_quanta,
+            replay_frontier_ticks,
             failure_context: None,
         });
     }
@@ -104,15 +131,20 @@ pub(super) fn load_local_debug_target(
     )))
 }
 
-fn local_debug_authorization_policy() -> DebugAuthorizationPolicy {
+fn local_debug_authorization_policy(read_only: bool) -> DebugAuthorizationPolicy {
     let mut policy = DebugAuthorizationPolicy::deny_all();
-    policy.grant_trusted_unauthenticated_role(DebugRole::new([
-        DebugCapability::Observe,
-        DebugCapability::Control,
-        DebugCapability::Mutate,
-        DebugCapability::Shell,
-        DebugCapability::Admin,
-    ]));
+    let capabilities = if read_only {
+        vec![DebugCapability::Observe, DebugCapability::Control]
+    } else {
+        vec![
+            DebugCapability::Observe,
+            DebugCapability::Control,
+            DebugCapability::Mutate,
+            DebugCapability::Shell,
+            DebugCapability::Admin,
+        ]
+    };
+    policy.grant_trusted_unauthenticated_role(DebugRole::new(capabilities));
     policy
 }
 
@@ -150,8 +182,8 @@ pub(super) fn run_ephemeral_local_qemu_debug(
         ));
     }
 
-    let debug_authorization = local_debug_authorization_policy();
-    let deployment = load_guarded_campaign_deployment(None)?;
+    let debug_authorization = local_debug_authorization_policy(plan.read_only);
+    let deployment = load_guarded_campaign_deployment(plan.campaign_deployment.as_deref())?;
     let mut lifecycle = production_qemu_lifecycle_config(backend)?;
     lifecycle = production_session_lifecycle_config(lifecycle, &debug_authorization);
     if let Some(stride) = plan.checkpoint_stride {
@@ -197,11 +229,10 @@ async fn run_ephemeral_local_qemu_debug_async<S>(
 where
     S: std::future::Future<Output = Result<(), CliError>> + Send + 'static,
 {
-    let mode = if plan.read_only {
-        LifecycleServerMode::read_only()
-    } else {
-        LifecycleServerMode::read_write()
-    };
+    // The ephemeral loopback server must admit session control (`control-attach`,
+    // `goto`, `reverse-step`, `debug-attach`); `plan.read_only` is enforced by
+    // `debug_authorization` (`Observe` + `Control` only, no `Mutate` / `Shell`).
+    let mode = LifecycleServerMode::read_write();
     let control_plane = LifecycleControlPlane::new_with_retained_source_factory(
         "crucible-cli-local-debug",
         Vec::new(),
@@ -273,10 +304,9 @@ where
     let in_process_client =
         InProcessLifecycleClient::from_shared_control_plane(Arc::clone(&control_plane));
     let created = in_process_client
-        .create_session(CreateSessionRequest::inline(
-            target.scenario_form,
-            target.seed,
-        ))
+        .create_session(
+            CreateSessionRequest::inline(target.scenario_form, target.seed).with_start_paused(true),
+        )
         .await
         .map_err(control_client_error);
 
@@ -309,6 +339,8 @@ where
         &node,
         gdb_listen,
         plan,
+        target.replay_quanta,
+        target.replay_frontier_ticks,
         target.failure_context.as_ref(),
         shutdown_signal,
     )
@@ -343,6 +375,8 @@ async fn execute_ephemeral_debug_verb<S>(
     node: &crucible_engine::NodeId,
     gdb_listen: std::net::SocketAddr,
     plan: &DebugInvocationPlan,
+    replay_quanta: u64,
+    replay_frontier_ticks: u64,
     failure_context: Option<&ArtifactFailureContext>,
     shutdown_signal: S,
 ) -> Result<Vec<String>, CliError>
@@ -360,6 +394,21 @@ where
         lines.push(format!(
             "local-debug-failure-coordinate\tfrontier_ticks={}\tquanta={}",
             context.frontier_ticks, context.quanta
+        ));
+    }
+
+    let client = RpcControlClient::new(RpcEndpoint::http2(daemon_url.to_owned()))
+        .map_err(control_client_error)?;
+    if replay_quanta > 0 || replay_frontier_ticks > 0 {
+        let replayed =
+            advance_ephemeral_debug_session(&client, session, replay_quanta, replay_frontier_ticks)
+                .await?;
+        lines.push(format!(
+            "local-debug-replayed\tquanta={}\tfrontier_ticks={}\tschedule_prefix={}\tconfiguration={}",
+            replayed.quanta,
+            replayed.frontier.ticks,
+            replayed.configuration.schedule.len(),
+            format_content_hash_ref(replayed.configuration.id()),
         ));
     }
 
@@ -387,8 +436,6 @@ where
             ));
         }
         DebugInteractiveVerbPlan::Goto(target) => {
-            let client = RpcControlClient::new(RpcEndpoint::http2(daemon_url.to_owned()))
-                .map_err(control_client_error)?;
             let acquisition = crucible_control_client::DebugControllerAcquisition::new();
             let lease = client
                 .acquire_debug_controller(session, &acquisition)
@@ -407,14 +454,21 @@ where
             .await;
             let _ = client.release_debug_controller(session, &lease).await;
             let landed = result?;
+            let node_icount = landed
+                .landed
+                .node_icounts
+                .get(&node.name)
+                .copied()
+                .unwrap_or(0);
             lines.push(format!(
-                "local-debug-goto\tconfiguration={}\tfrontier_ticks={}",
-                landed.landed.configuration, landed.landed.virtual_time_ticks
+                "local-debug-goto\tconfiguration={}\tfrontier_ticks={}\tschedule_prefix={}\tnode_icount={}",
+                landed.landed.configuration,
+                landed.landed.virtual_time_ticks,
+                landed.landed.schedule_prefix_len,
+                node_icount,
             ));
         }
         DebugInteractiveVerbPlan::ReverseStep { grain } => {
-            let client = RpcControlClient::new(RpcEndpoint::http2(daemon_url.to_owned()))
-                .map_err(control_client_error)?;
             let acquisition = crucible_control_client::DebugControllerAcquisition::new();
             let lease = client
                 .acquire_debug_controller(session, &acquisition)
@@ -425,25 +479,56 @@ where
                     .attach_debugger(session, &lease, node)
                     .await
                     .map_err(control_client_error)?;
-                client
+                let positioned = if let DebugPlanCoordinate::At(coord) = &plan.coordinate {
+                    let initial = client
+                        .debug_goto(session, &lease, coord)
+                        .await
+                        .map_err(control_client_error)?;
+                    Some(initial)
+                } else {
+                    None
+                };
+                let landed = client
                     .debug_reverse_step(session, &lease, *grain)
                     .await
-                    .map_err(control_client_error)
+                    .map_err(control_client_error)?;
+                Ok::<_, CliError>((positioned, landed))
             }
             .await;
             let _ = client.release_debug_controller(session, &lease).await;
-            let landed = result?;
+            let (positioned, landed) = result?;
+            if let Some(initial) = positioned {
+                let initial_icount = initial
+                    .landed
+                    .node_icounts
+                    .get(&node.name)
+                    .copied()
+                    .unwrap_or(0);
+                lines.push(format!(
+                    "local-debug-positioned\tconfiguration={}\tfrontier_ticks={}\tschedule_prefix={}\tnode_icount={}",
+                    initial.landed.configuration,
+                    initial.landed.virtual_time_ticks,
+                    initial.landed.schedule_prefix_len,
+                    initial_icount,
+                ));
+            }
+            let node_icount = landed
+                .landed
+                .node_icounts
+                .get(&node.name)
+                .copied()
+                .unwrap_or(0);
             lines.push(format!(
-                "local-debug-reverse-step\tgrain={}\tconfiguration={}\tfrontier_ticks={}",
+                "local-debug-reverse-step\tgrain={}\tconfiguration={}\tfrontier_ticks={}\tschedule_prefix={}\tnode_icount={}",
                 super::reverse_step_grain_label(*grain),
                 landed.landed.configuration,
-                landed.landed.virtual_time_ticks
+                landed.landed.virtual_time_ticks,
+                landed.landed.schedule_prefix_len,
+                node_icount,
             ));
         }
         DebugInteractiveVerbPlan::ReverseContinue { condition } => {
             let condition = parse_debug_reverse_condition(condition)?;
-            let client = RpcControlClient::new(RpcEndpoint::http2(daemon_url.to_owned()))
-                .map_err(control_client_error)?;
             let acquisition = crucible_control_client::DebugControllerAcquisition::new();
             let lease = client
                 .acquire_debug_controller(session, &acquisition)
@@ -454,6 +539,12 @@ where
                     .attach_debugger(session, &lease, node)
                     .await
                     .map_err(control_client_error)?;
+                if let DebugPlanCoordinate::At(coord) = &plan.coordinate {
+                    let _ = client
+                        .debug_goto(session, &lease, coord)
+                        .await
+                        .map_err(control_client_error)?;
+                }
                 client
                     .debug_reverse_continue(session, &lease, &condition)
                     .await
@@ -532,4 +623,111 @@ where
     }
 
     Ok(lines)
+}
+
+async fn advance_ephemeral_debug_session(
+    client: &RpcControlClient,
+    session: SessionRef,
+    replay_quanta: u64,
+    replay_frontier_ticks: u64,
+) -> Result<Box<crucible_session::EngineSnapshot>, CliError> {
+    let control = client
+        .control_attach(
+            AttachRequest::new(session)
+                .with_expected_epoch(session.epoch)
+                .with_client_name("crucible-cli-local-debug"),
+        )
+        .await
+        .map_err(control_client_error)?;
+    let mut command_id = 1u64;
+    let mut acknowledged = Vec::new();
+    let mut summary = lookup_local_debug_summary(client, session).await?;
+    while summary.state != LiveStateKind::Stopped
+        && ((replay_quanta > 0 && summary.quanta_stepped < replay_quanta)
+            || (replay_quanta == 0
+                && replay_frontier_ticks > 0
+                && summary.frontier.ticks < replay_frontier_ticks))
+    {
+        if summary.state != LiveStateKind::Paused {
+            summary = wait_local_debug_summary(
+                client,
+                session,
+                |item| matches!(item.state, LiveStateKind::Paused | LiveStateKind::Stopped),
+                "paused local debug quantum boundary",
+            )
+            .await?;
+            continue;
+        }
+        let before = summary.quanta_stepped;
+        acknowledge_stream_command(
+            &control,
+            &mut command_id,
+            SessionCommandKind::StepQuantum,
+            &mut acknowledged,
+        )
+        .await?;
+        summary = wait_local_debug_summary(
+            client,
+            session,
+            |item| {
+                matches!(item.state, LiveStateKind::Stopped)
+                    || (matches!(item.state, LiveStateKind::Paused) && item.quanta_stepped > before)
+            },
+            "advanced local debug quantum boundary",
+        )
+        .await?;
+    }
+
+    let query = acknowledge_stream_command_payload(
+        &control,
+        &mut command_id,
+        SessionCommand::Query {
+            kind: QueryKind::Snapshot,
+            reply: CommandReply::discard(),
+        },
+        &mut acknowledged,
+    )
+    .await?;
+    match query.query_result {
+        Some(QueryResult::Snapshot(snapshot)) => Ok(snapshot),
+        Some(other) => Err(backend_error(format!(
+            "local debug state query returned unexpected payload: {other:?}"
+        ))),
+        None => Err(backend_error(
+            "local debug state query returned no session snapshot",
+        )),
+    }
+}
+
+async fn lookup_local_debug_summary(
+    client: &RpcControlClient,
+    session: SessionRef,
+) -> Result<crucible_control_api::SessionSummary, CliError> {
+    let sessions = client.list_sessions().await.map_err(control_client_error)?;
+    sessions
+        .sessions
+        .into_iter()
+        .find(|summary| summary.session == session)
+        .ok_or_else(|| backend_error("ephemeral local debug session disappeared"))
+}
+
+async fn wait_local_debug_summary(
+    client: &RpcControlClient,
+    session: SessionRef,
+    predicate: impl Fn(&crucible_control_api::SessionSummary) -> bool,
+    description: &str,
+) -> Result<crucible_control_api::SessionSummary, CliError> {
+    let deadline = crate::host_boundary::HostWaitDeadline::after(Duration::from_secs(120));
+    loop {
+        let summary = lookup_local_debug_summary(client, session).await?;
+        if predicate(&summary) {
+            return Ok(summary);
+        }
+        if deadline.expired() {
+            return Err(backend_error(format!(
+                "timed out waiting for {description}"
+            )));
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
 }

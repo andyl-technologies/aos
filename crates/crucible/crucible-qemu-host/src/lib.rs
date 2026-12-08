@@ -252,9 +252,10 @@ pub use production_fault_runtime::{
 };
 pub use production_fault_sink::ProductionFaultActionSink;
 pub use qmp::{
-    QMP_CAPABILITIES_COMMAND, QMP_CLOSEFD_COMMAND, QMP_COMMAND_TIMEOUT, QMP_CONT_COMMAND,
-    QMP_DEBUG_GUEST_ACTIVATION_TOKEN, QMP_DESCRIPTOR_NAME_MAX_BYTES, QMP_GETFD_COMMAND,
-    QMP_GREETING_TIMEOUT, QMP_HOT_FORK_ASYNC_WORKER_BARRIER_COMMAND,
+    CRUCRAM2_MAGIC, CRUCRAM2_VERSION, CrucramLayer, CrucramParseError, CrucramRecord,
+    CrucramRegion, QMP_CAPABILITIES_COMMAND, QMP_CLOSEFD_COMMAND, QMP_COMMAND_TIMEOUT,
+    QMP_CONT_COMMAND, QMP_DEBUG_GUEST_ACTIVATION_TOKEN, QMP_DESCRIPTOR_NAME_MAX_BYTES,
+    QMP_GETFD_COMMAND, QMP_GREETING_TIMEOUT, QMP_HOT_FORK_ASYNC_WORKER_BARRIER_COMMAND,
     QMP_HOT_FORK_ASYNC_WORKER_BARRIER_SCHEMA_VERSION, QMP_HOT_FORK_BLOCK_BARRIER_COMMAND,
     QMP_HOT_FORK_BLOCK_BARRIER_SCHEMA_VERSION, QMP_HOT_FORK_BLOCK_NODE_NAME_MAX_BYTES,
     QMP_HOT_FORK_BLOCK_SEAL_COMMAND, QMP_HOT_FORK_BLOCK_SEAL_SCHEMA_VERSION,
@@ -297,7 +298,8 @@ pub use qmp::{
     QmpHotForkSourceGraphMember, QmpHotForkSourceGraphReceipt, QmpHotForkState,
     QmpHotForkTemplateFailureStage, QmpHotForkTemplateOutcome,
     QmpHotForkTemplateResourceStageState, QmpHotForkTemplateState, QmpIoTimeoutPolicy,
-    QmpJobPollPolicy, QmpRunState, QmpRunStateKind, QmpTimeoutStream,
+    QmpJobPollPolicy, QmpRunState, QmpRunStateKind, QmpTimeoutStream, parse_crucram_layer,
+    read_crucram_layer_bounded,
 };
 pub(crate) use qmp::{QmpCheckpointCapture, QmpCheckpointCaptureRequest};
 pub(crate) use qmp::{QmpCheckpointRestoreLayer, QmpCheckpointRestoreRequest};

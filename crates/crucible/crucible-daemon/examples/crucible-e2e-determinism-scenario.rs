@@ -57,12 +57,24 @@ fn main() -> Result<(), Box<dyn Error>> {
         [mode] if mode == "--emit-scenario" => {
             print!("{}", representative_scenario()?.to_canonical_toml()?);
         }
+        [mode, kernel, root_image] if mode == "--emit-scenario-for-assets" => {
+            let kernel_hash = ContentHash::from_reader(std::fs::File::open(kernel)?)?;
+            let root_hash = ContentHash::from_reader(std::fs::File::open(root_image)?)?;
+            print!(
+                "{}",
+                representative_scenario_with_assets(
+                    ContentAddressedBlobRef::from_hash(kernel_hash),
+                    ContentAddressedBlobRef::from_hash(root_hash),
+                )?
+                .to_canonical_toml()?
+            );
+        }
         [mode, root] if mode == "--populate-store" => {
             populate_store(root.as_ref())?;
         }
         _ => {
             return Err(
-                "usage: crucible-e2e-determinism-scenario --emit-scenario | --populate-store ROOT"
+                "usage: crucible-e2e-determinism-scenario --emit-scenario | --emit-scenario-for-assets KERNEL ROOT_IMAGE | --populate-store ROOT"
                     .into(),
             );
         }
@@ -72,10 +84,22 @@ fn main() -> Result<(), Box<dyn Error>> {
 
 /// Builds the complete representative scenario used by the native fleet gate.
 fn representative_scenario() -> Result<ScenarioDefForm, Box<dyn Error>> {
+    representative_scenario_with_assets(
+        blob("aos-linux-crucible"),
+        blob("aos-e2e-determinism-root-image"),
+    )
+}
+
+fn representative_scenario_with_assets(
+    kernel: ContentAddressedBlobRef,
+    root_image: ContentAddressedBlobRef,
+) -> Result<ScenarioDefForm, Box<dyn Error>> {
     let nginx = vm_node(
         "nginx",
         GuestWorkloadBinary::Httpd.selected_cmdline("console=ttyS0 address=10.0.0.2 port=8080"),
         WhiteBoxPolicy::Disabled,
+        kernel,
+        root_image,
     );
     let curl = vm_node(
         "curl",
@@ -83,11 +107,15 @@ fn representative_scenario() -> Result<ScenarioDefForm, Box<dyn Error>> {
             "console=ttyS0 address=10.0.0.3 target=10.0.0.2:8080 count=1 continue=1 probe-block=1",
         ),
         WhiteBoxPolicy::Enabled,
+        kernel,
+        root_image,
     );
     let io_probe = vm_node(
         "io-probe",
         GuestWorkloadBinary::Benchmark.selected_cmdline("console=ttyS0 role=io-probe"),
         WhiteBoxPolicy::Enabled,
+        kernel,
+        root_image,
     );
 
     let block_bytes = block_artifact();
@@ -134,22 +162,22 @@ fn representative_scenario() -> Result<ScenarioDefForm, Box<dyn Error>> {
     let graph = EventGraph::builder()
         .event("pass-on-workload-and-io")
         .when(Predicate::all_of(vec![
-            Predicate::assertion_state(
+            Predicate::once(Predicate::assertion_state(
                 AssertionId::from_name("curl-receives-http-200"),
                 AssertionPhase::Satisfied,
-            ),
-            Predicate::assertion_state(
+            )),
+            Predicate::once(Predicate::assertion_state(
                 AssertionId::from_name("io-probe-eventually-restarts"),
                 AssertionPhase::Satisfied,
-            ),
-            Predicate::assertion_state(
+            )),
+            Predicate::once(Predicate::assertion_state(
                 AssertionId::from_name("io-probe-complete"),
                 AssertionPhase::Satisfied,
-            ),
-            Predicate::assertion_state(
+            )),
+            Predicate::once(Predicate::assertion_state(
                 AssertionId::from_name("curl-block-read-complete"),
                 AssertionPhase::Satisfied,
-            ),
+            )),
             Predicate::once(Predicate::io_pattern(node_id("curl"), IoEventKind::Any)),
             Predicate::once(Predicate::io_pattern(
                 node_id("io-probe"),
@@ -159,10 +187,9 @@ fn representative_scenario() -> Result<ScenarioDefForm, Box<dyn Error>> {
                 node_id("io-probe"),
                 NodeLifecycle::Crashed,
             )),
-            Predicate::node_state(node_id("io-probe"), NodeLifecycle::Started),
-            Predicate::at(VirtualTime {
+            Predicate::once(Predicate::at(VirtualTime {
                 ticks: SimDuration::from_nanoseconds(REQUIRED_EFFECTS_COMPLETE_NANOS)?.ticks,
-            }),
+            })),
         ]))
         .action(Action::pass())
         .build_with_assertions_for_world(assertion_ids.clone(), &world)?;
@@ -191,15 +218,15 @@ fn representative_properties(world: &World) -> Result<Properties, Box<dyn Error>
     };
     let http_succeeds = AssertionDef::guest_sometimes(
         AssertionId::from_name("curl-receives-http-200"),
-        "Curl receives an HTTP 200 response during the fault campaign",
+        "Curl receives an HTTP 200 response from Nginx",
     );
     let block_read_completes = AssertionDef::guest_sometimes(
         AssertionId::from_name("curl-block-read-complete"),
-        "Curl reports a successful read from its block sub-node",
+        "Curl read its block sub-node",
     );
     let io_probe_completes = AssertionDef::guest_sometimes(
         AssertionId::from_name("io-probe-complete"),
-        "The I/O probe reports a successful read from its 9p sub-node",
+        "The I/O probe read its 9p sub-node",
     );
     let io_probe_restarts = AssertionDef {
         id: AssertionId::from_name("io-probe-eventually-restarts"),
@@ -434,7 +461,7 @@ fn crash_binding(
             EffectLifetime::Impulse,
             EffectSpecification::Node(NodeEffectSpecification::Lifecycle {
                 transition: NodeLifecycleTransition::Crash,
-                downtime_nanos: 100_000_000,
+                downtime_nanos: 0,
                 boot_policy: NodeBootPolicy::Immediate,
                 volatile_state_policy: NodeStatePolicy::Preserve,
                 device_state_policy: NodeStatePolicy::Clear,
@@ -581,7 +608,13 @@ fn ninep_artifact() -> Result<FsTree, Box<dyn Error>> {
     Ok(FsTree::try_new(NinePNode::Directory { children })?)
 }
 
-fn vm_node(name: &str, cmdline: String, white_box: WhiteBoxPolicy) -> WorldNode {
+fn vm_node(
+    name: &str,
+    cmdline: String,
+    white_box: WhiteBoxPolicy,
+    kernel: ContentAddressedBlobRef,
+    root_image: ContentAddressedBlobRef,
+) -> WorldNode {
     WorldNode {
         id: node_id(name),
         arch: VmArchitecture::X86_64,
@@ -592,8 +625,8 @@ fn vm_node(name: &str, cmdline: String, white_box: WhiteBoxPolicy) -> WorldNode 
         },
         white_box,
         smp_vcpus: NodeTemplate::DEFAULT_SMP_VCPUS,
-        kernel: Some(blob("aos-linux-crucible")),
-        root_image: Some(blob("aos-e2e-determinism-root-image")),
+        kernel: Some(kernel),
+        root_image: Some(root_image),
         initrd: None,
     }
 }
@@ -602,8 +635,8 @@ fn link(left: &str, right: &str) -> Result<LinkDef, Box<dyn Error>> {
     Ok(LinkDef::with_transport(
         node_id(left),
         node_id(right),
+        SimDuration::from_nanoseconds(50_000_000)?,
         SimDuration::from_nanoseconds(5_000_000)?,
-        SimDuration::from_nanoseconds(500_000)?,
         LinkLossProbability::ZERO,
         Some(1_000_000_000),
     )?)
@@ -649,5 +682,38 @@ mod tests {
         assert!(canonical.contains("deadline_ticks = 40000000000000"));
         assert!(!canonical.contains("at_ticks = 15000000000\n"));
         assert!(!canonical.contains("deadline_ticks = 40000000000\n"));
+    }
+
+    #[test]
+    fn crash_binding_and_pass_trigger_avoid_deadlock_and_latch_assertions() {
+        let canonical = representative_scenario()
+            .expect("representative scenario")
+            .to_canonical_toml()
+            .expect("canonical scenario");
+
+        assert!(canonical.contains("downtime_nanos = 0"));
+        assert!(!canonical.contains("downtime_nanos = 100000000"));
+        assert!(!canonical.contains(
+            "[[plan.event.trigger.predicates]]\nkind = \"node_state\"\nnode = \"io-probe\"\nstate = \"started\""
+        ));
+        for assertion in [
+            "curl-receives-http-200",
+            "io-probe-eventually-restarts",
+            "io-probe-complete",
+            "curl-block-read-complete",
+        ] {
+            let expected = format!(
+                "[[plan.event.trigger.predicates]]\nkind = \"once\"\n\n[plan.event.trigger.predicates.predicate]\nkind = \"assertion_state\"\nname = \"{assertion}\"\nstate = \"satisfied\""
+            );
+            assert!(
+                canonical.contains(&expected),
+                "missing latched assertion predicate for {assertion}"
+            );
+        }
+
+        let fixture_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../tests/crucible/fixtures/e2e-determinism.scenario.toml");
+        let fixture = std::fs::read_to_string(&fixture_path).expect("read e2e-determinism fixture");
+        assert_eq!(canonical, fixture);
     }
 }

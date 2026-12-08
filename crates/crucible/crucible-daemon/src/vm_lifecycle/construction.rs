@@ -14,6 +14,65 @@ use branch_sequence::{configured_branches, first_configured_branch};
 #[path = "construction_tests.rs"]
 mod tests;
 
+use crucible_engine::model::{DagStore, DagStoreError};
+
+/// Content-addressed [`DagStore`] overlay serving immutable pre-authenticated
+/// checkpoint objects directly from shared memory for hot-fork children while
+/// persisting newly appended objects to the underlying local store.
+#[cfg(target_os = "linux")]
+struct PrehydratedDagStore {
+    event_log_objects: Arc<BTreeMap<ContentHash, Vec<u8>>>,
+    signal_artifact_objects: Arc<BTreeMap<ContentHash, Vec<u8>>>,
+    inner: Arc<dyn DagStore>,
+}
+
+#[cfg(target_os = "linux")]
+impl PrehydratedDagStore {
+    fn lookup(&self, key: &ContentHash) -> Option<&Vec<u8>> {
+        self.event_log_objects
+            .get(key)
+            .or_else(|| self.signal_artifact_objects.get(key))
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl DagStore for PrehydratedDagStore {
+    fn put(&self, bytes: &[u8]) -> Result<ContentHash, DagStoreError> {
+        let key = ContentHash::from_bytes(bytes);
+        if let Some(existing) = self.lookup(&key)
+            && existing.as_slice() == bytes
+        {
+            return Ok(key);
+        }
+        self.inner.put(bytes)
+    }
+
+    fn get(&self, key: &ContentHash) -> Result<Vec<u8>, DagStoreError> {
+        if let Some(bytes) = self.lookup(key) {
+            let actual = ContentHash::from_bytes(bytes);
+            if actual != *key {
+                return Err(DagStoreError::ContentMismatch {
+                    expected: *key,
+                    actual,
+                });
+            }
+            return Ok(bytes.clone());
+        }
+        self.inner.get(key)
+    }
+
+    fn exists(&self, key: &ContentHash) -> Result<bool, DagStoreError> {
+        if self.lookup(key).is_some() {
+            return Ok(true);
+        }
+        self.inner.exists(key)
+    }
+
+    fn delete(&self, key: &ContentHash) -> Result<bool, DagStoreError> {
+        self.inner.delete(key)
+    }
+}
+
 fn hydrate_checkpoint_event_log_dependencies(
     scheduler: &SingleSchedulerCheckpoint,
     objects: &BTreeMap<ContentHash, Vec<u8>>,
@@ -138,12 +197,11 @@ pub(super) fn build_production_vm_lifecycle_loop_with_restore(
         ));
     }
 
-    if let Some(checkpoint) = restore_checkpoint.take() {
-        let _state_root_v0 = checkpoint.state_root_v0().map_err(|error| {
-            loop_factory_error(format!(
-                "compute diagnostic state-root v0 for exact checkpoint: {error}"
-            ))
-        })?;
+    // Hot-fork restores already arrive from an authenticated `FrozenRun`;
+    // only standalone exact-checkpoint restores need the freeze/thaw check.
+    if hot_fork_restore.is_none()
+        && let Some(checkpoint) = restore_checkpoint.take()
+    {
         let frozen = checkpoint.into_frozen_run().map_err(|error| {
             loop_factory_error(format!(
                 "freeze authenticated exact checkpoint before restore: {error}"
@@ -204,7 +262,7 @@ pub(super) fn build_production_vm_lifecycle_loop_with_restore(
             "derive production host fault capabilities from implementations: {error}"
         ))
     })?;
-    let checkpoint_dag =
+    let base_checkpoint_dag =
         checkpoint_store::checkpoint_dag_store(&config.run_state_root, scenario.id());
     if let Some(checkpoint) = &restore_checkpoint
         && (checkpoint.configuration.def.id() != scenario.id()
@@ -223,17 +281,39 @@ pub(super) fn build_production_vm_lifecycle_loop_with_restore(
             "production exact checkpoint does not match the requested scenario and scheduler configuration",
         ));
     }
-    if let Some(checkpoint) = &restore_checkpoint {
-        hydrate_checkpoint_event_log_dependencies(
-            &checkpoint.scheduler,
-            &checkpoint.event_log_objects,
-            checkpoint_dag.as_ref(),
-        )?;
-    }
+    let checkpoint_dag: Arc<dyn DagStore> = if hot_fork_restore.is_some()
+        && let Some(checkpoint) = &restore_checkpoint
+    {
+        let dependencies = checkpoint.scheduler.event_log_segment_dependencies();
+        if dependencies.len() != checkpoint.event_log_objects.len()
+            || !dependencies
+                .iter()
+                .all(|identity| checkpoint.event_log_objects.contains_key(identity))
+        {
+            return Err(loop_factory_error(
+                "exact checkpoint event-log dependencies are incomplete before hot-fork restore",
+            ));
+        }
+        Arc::new(PrehydratedDagStore {
+            event_log_objects: Arc::clone(&checkpoint.event_log_objects),
+            signal_artifact_objects: Arc::clone(&checkpoint.signal_artifact_objects),
+            inner: base_checkpoint_dag,
+        })
+    } else {
+        if let Some(checkpoint) = &restore_checkpoint {
+            hydrate_checkpoint_event_log_dependencies(
+                &checkpoint.scheduler,
+                &checkpoint.event_log_objects,
+                base_checkpoint_dag.as_ref(),
+            )?;
+        }
+        base_checkpoint_dag
+    };
     let nodes = source.world().vm_nodes();
     // Reject incompatible per-node initrd identities before launching any VM.
+    let mut selected_initrds = Vec::with_capacity(nodes.len());
     for vm in nodes {
-        selected_initrd_for_vm(vm, config)?;
+        selected_initrds.push(selected_initrd_for_vm(vm, config)?);
     }
     let cold_branches = configured_branches(config).cloned().collect::<Vec<_>>();
     validate_configured_branch_sequence(scenario, &cold_branches)?;
@@ -347,19 +427,38 @@ pub(super) fn build_production_vm_lifecycle_loop_with_restore(
         ));
     }
     let campaign_marker_parking = declared_network.is_some();
+    let mut ram_paging = ram_paging::ProductionVmRamPagingAuthority::from_config(
+        config,
+        run_directory.path().join("ram-paging"),
+    )
+    .map_err(|error| loop_factory_error(format!("initialize host RAM paging policy: {error}")))?;
+    if let Some(paging) = ram_paging.as_mut() {
+        for vm in nodes.iter() {
+            let restored_service_state = restore_checkpoint
+                .as_ref()
+                .and_then(|checkpoint| checkpoint.node_service_states.get(&vm.id))
+                .copied();
+            if restored_service_state != Some(ProductionNodeServiceState::PermanentlyFailed) {
+                paging
+                    .admit_live_node(&vm.id, vm.memory_mib)
+                    .map_err(|error| {
+                        loop_factory_error(format!(
+                            "admit host RAM budget for production node `{}`: {error}",
+                            vm.id.name
+                        ))
+                    })?;
+            }
+        }
+    }
+    let mut ram_paging_stats = ram_paging::ProductionVmRamPagingStats::default();
+    if let Some(paging) = ram_paging.as_ref() {
+        ram_paging_stats.observe_budget(paging.budget());
+    }
     for (index, vm) in nodes.iter().enumerate() {
         let guest_assets = config.guest_assets.get(&vm.arch).ok_or_else(|| {
             loop_factory_error(format!(
                 "production QEMU lifecycle has no boot artifacts for {:?}",
                 vm.arch
-            ))
-        })?;
-        validate_guest_asset_references(vm, guest_assets)?;
-        let immutable_root_image = hash_file(&guest_assets.root_image).map_err(|error| {
-            loop_factory_error(format!(
-                "hash immutable root image for production node `{}` from {}: {error}",
-                vm.id.name,
-                guest_assets.root_image.display()
             ))
         })?;
         let node_directory = run_directory.path().join(format!("node-{index}"));
@@ -378,6 +477,18 @@ pub(super) fn build_production_vm_lifecycle_loop_with_restore(
         let hot_fork_disk_basis = hot_fork_restore
             .as_mut()
             .and_then(|restore| restore.disk_bases.remove(&vm.id));
+        let immutable_root_image = if hot_fork_restore.is_some()
+            && let Some(basis) = hot_fork_disk_basis.as_ref()
+            && basis.matches_large_boot_image_path(&guest_assets.root_image)
+        {
+            validate_hot_fork_guest_assets_with_authenticated_boot(
+                vm,
+                guest_assets,
+                basis.boot_content(),
+            )?
+        } else {
+            validate_guest_assets_and_hash_root(vm, guest_assets)?
+        };
         let restored_service_state = restore_checkpoint
             .as_ref()
             .and_then(|checkpoint| checkpoint.node_service_states.get(&vm.id))
@@ -688,6 +799,15 @@ pub(super) fn build_production_vm_lifecycle_loop_with_restore(
                 ))
             })?;
             launch = launch.with_network_tx_next_sequence(next_sequence);
+            if let Some(ninep) = target.snapshot.host_io().ninep() {
+                let next_ninep_request_id = ninep.next_plugin_request_id().ok_or_else(|| {
+                    loop_factory_error(format!(
+                        "restored 9p request id for `{}` exceeds the plugin ABI",
+                        vm.id.name
+                    ))
+                })?;
+                launch = launch.with_ninep_next_request_id(next_ninep_request_id);
+            }
         }
         let block = if let Some(restore) = hot_fork_restore.as_mut() {
             restore.block_bindings.remove(&vm.id)
@@ -728,7 +848,7 @@ pub(super) fn build_production_vm_lifecycle_loop_with_restore(
             }
             ninep_bindings.insert(vm.id.clone(), ninep);
         }
-        if let Some(initrd) = selected_initrd_for_vm(vm, config)? {
+        if let Some(initrd) = selected_initrds[index] {
             launch = launch.with_initrd(initrd);
         }
         if config.debug.as_ref().is_some_and(|debug| {
@@ -1081,21 +1201,53 @@ pub(super) fn build_production_vm_lifecycle_loop_with_restore(
             })
             .map_err(|error| loop_factory_error(format!("configure QEMU rendezvous: {error}")))?;
     }
-    let mut scheduler = SingleScheduler::new_with_event_log_segment_store(
-        runtime_scenario,
-        Arc::clone(&checkpoint_dag),
-    )
-    .map_err(|error| loop_factory_error(format!("construct QEMU scheduler: {error}")))?;
-    if let Some(checkpoint) = &restore_checkpoint {
-        scheduler
-            .attach_world_network_links(source.world())
-            .map_err(|error| loop_factory_error(format!("attach QEMU World network: {error}")))?;
-        checkpoint
-            .scheduler
-            .restore_into(&mut scheduler)
+    let journal_store: Arc<dyn crucible_engine::scheduler::RunJournalSegmentStore> = Arc::new(
+        crucible_engine::scheduler::DirectoryRunJournalSegmentStore::open_lazy(
+            run_directory.path().join("run-journal-segments"),
+            crucible_engine::scheduler::DEFAULT_MAXIMUM_EVENT_LOG_BYTES,
+        ),
+    );
+    let mut scheduler = if let Some(checkpoint) = &restore_checkpoint
+        && let Some(hot_scheduler) = hot_fork_restore
+            .as_mut()
+            .and_then(|restore| restore.hot_fork_scheduler.take())
+    {
+        hot_scheduler
+            .fork_for_hot_continuation(
+                scenario.id(),
+                &checkpoint.scheduler,
+                Arc::clone(&checkpoint_dag),
+                Some(Arc::clone(&journal_store)),
+            )
             .map_err(|error| {
-                loop_factory_error(format!("restore exact scheduler continuation: {error}"))
-            })?;
+                loop_factory_error(format!("fork hot-fork scheduler continuation: {error}"))
+            })?
+    } else {
+        let mut scheduler = SingleScheduler::new_with_event_log_and_journal_stores(
+            runtime_scenario,
+            Arc::clone(&checkpoint_dag),
+            Arc::clone(&journal_store),
+        )
+        .map_err(|error| loop_factory_error(format!("construct QEMU scheduler: {error}")))?;
+        if let Some(checkpoint) = &restore_checkpoint {
+            scheduler
+                .attach_world_network_links(source.world())
+                .map_err(|error| {
+                    loop_factory_error(format!("attach QEMU World network: {error}"))
+                })?;
+            let hot_fork_journal_position = hot_fork_restore
+                .as_mut()
+                .and_then(|restore| restore.journal_position.take());
+            checkpoint
+                .scheduler
+                .restore_into_with_journal_position(&mut scheduler, hot_fork_journal_position)
+                .map_err(|error| {
+                    loop_factory_error(format!("restore exact scheduler continuation: {error}"))
+                })?;
+        }
+        scheduler
+    };
+    if restore_checkpoint.is_some() {
         if hot_fork_restore.is_some() {
             // Boot must reactivate the captured Halted state, not a fresh runnable node.
             for (node, state) in &node_service_states {
@@ -1145,19 +1297,7 @@ pub(super) fn build_production_vm_lifecycle_loop_with_restore(
             })?;
     }
     if let Some(restore) = hot_fork_restore.as_mut() {
-        let scheduler_checkpoint = scheduler.checkpoint().map_err(|error| {
-            loop_factory_error(format!(
-                "capture adopted hot-fork scheduler continuation: {error}"
-            ))
-        })?;
-        let scheduler_identity = scheduler_checkpoint
-            .canonical_bytes()
-            .map(|bytes| ContentHash::from_bytes(&bytes))
-            .map_err(|error| {
-                loop_factory_error(format!(
-                    "authenticate adopted hot-fork scheduler continuation: {error}"
-                ))
-            })?;
+        let scheduler_identity = restore.scheduler_identity;
         let expected_host_io = std::mem::take(&mut restore.active_host_io);
         for (node, expected) in expected_host_io {
             let observed = backends
@@ -1175,6 +1315,7 @@ pub(super) fn build_production_vm_lifecycle_loop_with_restore(
                 )));
             }
         }
+        repository_parent_targets.extend(std::mem::take(&mut restore.inherited_exact_ram_rebase));
     }
     let repository_exact_ram_rebase = if repository_parent_targets.is_empty() {
         None
@@ -1194,10 +1335,12 @@ pub(super) fn build_production_vm_lifecycle_loop_with_restore(
     let signal_artifact_objects = if signal_plan.programs().is_empty() {
         Arc::new(BTreeMap::new())
     } else if let Some(checkpoint) = &restore_checkpoint {
-        hydrate_checkpoint_signal_artifacts(
-            &checkpoint.signal_artifact_objects,
-            checkpoint_dag.as_ref(),
-        )?;
+        if hot_fork_restore.is_none() {
+            hydrate_checkpoint_signal_artifacts(
+                &checkpoint.signal_artifact_objects,
+                checkpoint_dag.as_ref(),
+            )?;
+        }
         Arc::clone(&checkpoint.signal_artifact_objects)
     } else {
         let store = config.signal_artifacts.as_ref().ok_or_else(|| {
@@ -1295,19 +1438,35 @@ pub(super) fn build_production_vm_lifecycle_loop_with_restore(
         let fault_checkpoint = checkpoint.fault_checkpoint.take().ok_or_else(|| {
             loop_factory_error("production exact checkpoint lost its fault continuation")
         })?;
-        let (interceptor, committed_frontier) = ProductionFaultNetworkInterceptor::restore(
-            signal_plan,
-            signal_artifacts,
-            scenario.id(),
-            fault_checkpoint,
-            host_fault_manifests.clone(),
-            &mut backends,
-            source.world().fault_topology().clone(),
-            source.world().links().to_vec(),
-            &mut scheduler,
-            &mut pending_outputs,
-            Arc::clone(&storage_fault_observations),
-        )
+        let (interceptor, committed_frontier) = if hot_fork_restore.is_some() {
+            ProductionFaultNetworkInterceptor::restore_hot_fork(
+                signal_plan,
+                signal_artifacts,
+                scenario.id(),
+                fault_checkpoint,
+                host_fault_manifests.clone(),
+                &mut backends,
+                source.world().fault_topology().clone(),
+                source.world().links().to_vec(),
+                &mut scheduler,
+                &mut pending_outputs,
+                Arc::clone(&storage_fault_observations),
+            )
+        } else {
+            ProductionFaultNetworkInterceptor::restore(
+                signal_plan,
+                signal_artifacts,
+                scenario.id(),
+                fault_checkpoint,
+                host_fault_manifests.clone(),
+                &mut backends,
+                source.world().fault_topology().clone(),
+                source.world().links().to_vec(),
+                &mut scheduler,
+                &mut pending_outputs,
+                Arc::clone(&storage_fault_observations),
+            )
+        }
         .map_err(|error| {
             loop_factory_error(format!(
                 "restore signal, network, and device continuation: {error}"
@@ -1367,7 +1526,8 @@ pub(super) fn build_production_vm_lifecycle_loop_with_restore(
     network_interceptor
         .install_campaign_effect_replay(campaign_effect_replay, restore_checkpoint.is_some())
         .map_err(|error| loop_factory_error(format!("admit network effect replay: {error}")))?;
-    let fault_replay_installed = config.fault_replay.is_some() && signal_plan_active;
+    let fault_replay_installed =
+        config.fault_replay.is_some() && signal_plan_active && restore_checkpoint.is_none();
     let fault_search_overrides_installed = fault_runtime
         .lock()
         .map_err(|_| loop_factory_error("production fault runtime lock is poisoned"))?
@@ -1407,6 +1567,7 @@ pub(super) fn build_production_vm_lifecycle_loop_with_restore(
                     Arc::clone(&storage_fault_observations),
                     Arc::clone(&block_devices),
                     source.world().clone(),
+                    node.clone(),
                     block.target.clone(),
                     source.plan().fault_signals(),
                     scenario.id(),
@@ -1431,6 +1592,7 @@ pub(super) fn build_production_vm_lifecycle_loop_with_restore(
                     Arc::clone(&fault_evaluation_cursor),
                     Arc::clone(&storage_fault_observations),
                     source.world().clone(),
+                    node.clone(),
                     ninep.target.clone(),
                     source.plan().fault_signals().resource_limits(),
                 )),
@@ -1561,6 +1723,7 @@ pub(super) fn build_production_vm_lifecycle_loop_with_restore(
             debug_gateway_teardown_required: false,
             indeterminate_debug_candidate: None,
             node_launcher,
+            ram_paging,
             _run_directory: run_directory,
             retained_hot_fork_disk_owners: retained_hot_fork_disk_files
                 .into_iter()
@@ -1578,6 +1741,8 @@ pub(super) fn build_production_vm_lifecycle_loop_with_restore(
             exact_ram_parents,
             repository_exact_ram_rebase,
             debug_runtime_evidence: Vec::new(),
+            ram_snapshot_manifests: BTreeMap::new(),
+            ram_paging_stats,
         },
         transients: RunTransients {
             runtime_progress: runtime::progress::RuntimeProgress::from_environment(),
@@ -1587,16 +1752,14 @@ pub(super) fn build_production_vm_lifecycle_loop_with_restore(
         },
     };
     if let Some(checkpoint) = &restore_checkpoint {
-        let prefix = lifecycle
-            .authority
-            .inner
-            .loop_impl()
-            .condition_event_log_prefix()
-            .clone();
-        if let Err(error) = checkpoint
-            .assertion_state
-            .restore_into(&mut lifecycle.arena.assertion_evaluator, &prefix)
-        {
+        if let Err(error) = checkpoint.assertion_state.restore_into(
+            &mut lifecycle.arena.assertion_evaluator,
+            lifecycle
+                .authority
+                .inner
+                .loop_impl()
+                .condition_event_log_prefix(),
+        ) {
             let cleanup = QuantumLoop::shutdown(&mut lifecycle);
             return Err(loop_factory_error(format!(
                 "restore host assertion continuation: {error}; lifecycle cleanup: {}",

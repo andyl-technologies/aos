@@ -53,9 +53,15 @@ pub(crate) fn materialize_start_from<F, D>(
         ));
     }
 
-    lifecycle.set_live_network_choice_pause(target.schedule.decisions().iter().any(|decision| {
-        matches!(decision, Decision::Selection(selection) if selection.is_campaign_branch())
-    }));
+    // Match drive_modeled_attempt_inner's live network-choice pause policy so
+    // replay produces identical per-route EvaluationBoundary(Quantum) framing
+    // even when a NextChoice scenario contains no campaign network branches.
+    lifecycle.set_live_network_choice_pause(
+        input.attempt().stop().accepts_next_choice()
+            || target.schedule.decisions().iter().any(|decision| {
+                matches!(decision, Decision::Selection(selection) if selection.is_campaign_branch())
+            }),
+    );
 
     // A guest selectable can already be pending at lifecycle admission. Replay
     // it at the current boundary before charging a quantum so a saved choice at
@@ -76,6 +82,16 @@ pub(crate) fn materialize_start_from<F, D>(
         &mut replay,
     )?;
     append_start_replay_events(&mut replay, &initial_selection_entries)?;
+    let initial_network_fault_entries = apply_replayed_network_fault_branch(
+        lifecycle,
+        input,
+        target,
+        &mut current,
+        replay.frontier,
+        replay.terminal_quiescence.as_ref(),
+    )?;
+    append_start_replay_events(&mut replay, &initial_network_fault_entries)?;
+    refresh_start_replay_completed_quanta(lifecycle, &mut replay)?;
     if current == *target {
         replay.restored_configuration = Some(current);
         return Ok(replay);
@@ -99,7 +115,8 @@ pub(crate) fn materialize_start_from<F, D>(
                 control: Vec::new(),
             })
             .map_err(map_start_replay_scheduler_failure)?;
-        if lifecycle.live_network_preselection().is_some_and(|choice| {
+        let mut settled_any = false;
+        while lifecycle.live_network_preselection().is_some_and(|choice| {
             !reserved_live_network_choice_matches(
                 &choice,
                 target
@@ -108,9 +125,15 @@ pub(crate) fn materialize_start_from<F, D>(
                     .get(outcome.configuration.schedule.len()),
             )
         }) {
-            outcome = lifecycle
+            let settled = lifecycle
                 .settle_live_network_preselection()
                 .map_err(map_start_replay_scheduler_failure)?;
+            if settled_any {
+                append_chained_settled_outcome(&mut outcome, settled);
+            } else {
+                outcome = settled;
+                settled_any = true;
+            }
         }
         let completed_quanta = lifecycle.completed_quanta();
         if completed_quanta < replay.completed_quanta {
@@ -124,6 +147,7 @@ pub(crate) fn materialize_start_from<F, D>(
             ));
         }
         let prior_completed_quanta = replay.completed_quanta;
+        let prior_frontier = replay.frontier;
         replay.completed_quanta = completed_quanta;
         replay.frontier = outcome.frontier;
         if context.cancellation().is_canceled() {
@@ -196,10 +220,24 @@ pub(crate) fn materialize_start_from<F, D>(
         } else {
             Vec::new()
         };
+        let network_fault_entries = if terminal.is_none() {
+            apply_replayed_network_fault_branch(
+                lifecycle,
+                input,
+                target,
+                &mut next,
+                outcome.frontier,
+                outcome.scheduler_quiescence.as_ref(),
+            )?
+        } else {
+            Vec::new()
+        };
 
         append_start_replay_events(&mut replay, &outcome.event_log_entries)?;
         append_start_replay_events(&mut replay, &live_network_entries)?;
         append_start_replay_events(&mut replay, &selection_entries)?;
+        append_start_replay_events(&mut replay, &network_fault_entries)?;
+        refresh_start_replay_completed_quanta(lifecycle, &mut replay)?;
         replay.terminal_quiescence = outcome.scheduler_quiescence;
         current = next;
         if current == *target {
@@ -212,7 +250,14 @@ pub(crate) fn materialize_start_from<F, D>(
                 QemuFreshExecutionRunnerError::StartReplay(QemuFreshStartReplayError::Terminated),
             ));
         }
-        if replay.completed_quanta == prior_completed_quanta && current.schedule.len() == prior_len
+        if replay.completed_quanta == prior_completed_quanta
+            && current.schedule.len() == prior_len
+            && outcome.advanced_node.is_none()
+            && replay.frontier == prior_frontier
+            && outcome.event_log_entries.is_empty()
+            && live_network_entries.is_empty()
+            && selection_entries.is_empty()
+            && network_fault_entries.is_empty()
         {
             return Err(AttemptWorkerFailure::Terminal(
                 QemuFreshExecutionRunnerError::StartReplay(QemuFreshStartReplayError::DivergedAt {
@@ -275,6 +320,184 @@ fn apply_replayed_live_network_selection<F, D>(
             ))
         },
     )?;
+    Ok(entries)
+}
+
+fn apply_replayed_network_fault_branch<F, D>(
+    lifecycle: &mut dyn QemuFreshAttemptLifecycleOwner,
+    input: &CrucibleAttemptExecution,
+    target: &Configuration,
+    current: &mut Configuration,
+    frontier: VirtualTime,
+    quiescence: Option<&crucible_engine::SchedulerQuiescence>,
+) -> Result<Vec<SchedulerEventLogEntry>, AttemptWorkerFailure<QemuFreshExecutionRunnerError<F, D>>>
+{
+    let Some(branch) = input
+        .signal_fault_replay()
+        .network_branches()
+        .iter()
+        .find(|branch| {
+            branch.parent() == current && branch.selected().schedule.len() <= target.schedule.len()
+        })
+    else {
+        return Ok(Vec::new());
+    };
+    if frontier < branch.at() {
+        return Ok(Vec::new());
+    }
+    if frontier > branch.at() {
+        return Err(AttemptWorkerFailure::Terminal(
+            QemuFreshExecutionRunnerError::StartReplay(QemuFreshStartReplayError::DivergedAt {
+                reason: "network-fault barrier frontier",
+                index: current.schedule.len(),
+                expected: format!("frontier {}", branch.at().ticks),
+                observed: format!("frontier {}", frontier.ticks),
+            }),
+        ));
+    }
+
+    let index = current.schedule.len();
+    let Decision::Selection(selection) = branch.decision() else {
+        return Err(AttemptWorkerFailure::Terminal(
+            QemuFreshExecutionRunnerError::StartReplay(QemuFreshStartReplayError::DivergedAt {
+                reason: "network-fault branch decision kind",
+                index,
+                expected: String::from("Selection"),
+                observed: replay_decision_detail(Some(branch.decision())),
+            }),
+        ));
+    };
+    if target.schedule.decisions().get(index) != Some(branch.decision()) {
+        return Err(AttemptWorkerFailure::Terminal(
+            QemuFreshExecutionRunnerError::StartReplay(QemuFreshStartReplayError::DivergedAt {
+                reason: "network-fault branch decision",
+                index,
+                expected: replay_decision_detail(Some(branch.decision())),
+                observed: replay_decision_detail(target.schedule.decisions().get(index)),
+            }),
+        ));
+    }
+
+    let expected_nodes = input
+        .scenario()
+        .world()
+        .vm_nodes()
+        .iter()
+        .map(|vm| vm.id.clone())
+        .collect::<BTreeSet<_>>();
+    let marker = crate::qemu_campaign_driver::network_fault_boundary::phase_marker(branch.phase());
+    let mut parked_count = 0usize;
+    for node in &expected_nodes {
+        let Some(parked) = lifecycle
+            .parked_campaign_marker(node)
+            .map_err(map_start_replay_scheduler_failure)?
+        else {
+            continue;
+        };
+        if parked.marker != marker
+            || parked
+                .marker_icount
+                .retired
+                .checked_add(crucible_engine::SIM_TICKS_PER_INSTRUCTION)
+                != Some(parked.physical_icount.retired)
+            || parked.physical_raw_icount.retired == 0
+            || parked
+                .physical_raw_icount
+                .retired
+                .checked_mul(crucible_engine::SIM_TICKS_PER_INSTRUCTION)
+                .is_none_or(|raw_ps| parked.physical_icount.retired < raw_ps)
+        {
+            return Err(AttemptWorkerFailure::Terminal(
+                QemuFreshExecutionRunnerError::StartReplay(QemuFreshStartReplayError::DivergedAt {
+                    reason: "network-fault parked marker proof",
+                    index,
+                    expected: marker.to_owned(),
+                    observed: parked.marker,
+                }),
+            ));
+        }
+        parked_count += 1;
+    }
+
+    if parked_count == 0 {
+        let mut all_released = !expected_nodes.is_empty();
+        for node in &expected_nodes {
+            if !lifecycle
+                .campaign_marker_release_committed(node, marker, branch.selected().id())
+                .map_err(map_start_replay_scheduler_failure)?
+            {
+                all_released = false;
+                break;
+            }
+        }
+        if all_released {
+            let entries = lifecycle
+                .apply_network_fault_selection(current, selection.clone(), branch.selected())
+                .map_err(map_start_replay_scheduler_failure)?;
+            *current = branch.selected().clone();
+            return Ok(entries);
+        }
+        return Ok(Vec::new());
+    }
+    if parked_count != expected_nodes.len() {
+        return Ok(Vec::new());
+    }
+
+    let pending_network_outputs = lifecycle.pending_network_output_count();
+    let quiescence_state =
+        crate::qemu_campaign_driver::network_fault_boundary::classify_barrier_quiescence(
+            quiescence,
+            &expected_nodes,
+        );
+    if quiescence_state
+        != crate::qemu_campaign_driver::network_fault_boundary::BarrierQuiescenceState::Invalid
+        && (pending_network_outputs > 0
+            || quiescence_state
+                == crate::qemu_campaign_driver::network_fault_boundary::BarrierQuiescenceState::InFlightDrainable)
+    {
+        return Ok(Vec::new());
+    }
+    if quiescence_state
+        != crate::qemu_campaign_driver::network_fault_boundary::BarrierQuiescenceState::Quiescent
+        || pending_network_outputs != 0
+    {
+        return Err(AttemptWorkerFailure::Terminal(
+            QemuFreshExecutionRunnerError::StartReplay(QemuFreshStartReplayError::DivergedAt {
+                reason: "network-fault barrier not quiescent",
+                index,
+                expected: String::from("quiescent all-VM barrier with empty fabric output"),
+                observed: format!(
+                    "quiescence={quiescence_state:?} pending_network_outputs={pending_network_outputs}"
+                ),
+            }),
+        ));
+    }
+    if !lifecycle
+        .exact_checkpoint_ready()
+        .map_err(map_start_replay_scheduler_failure)?
+        || !lifecycle
+            .campaign_network_queues_empty()
+            .map_err(map_start_replay_scheduler_failure)?
+    {
+        return Err(AttemptWorkerFailure::Terminal(
+            QemuFreshExecutionRunnerError::StartReplay(QemuFreshStartReplayError::DivergedAt {
+                reason: "network-fault barrier not checkpoint ready",
+                index,
+                expected: String::from("checkpoint-ready VMs and empty campaign network queues"),
+                observed: String::from("not ready"),
+            }),
+        ));
+    }
+
+    for node in &expected_nodes {
+        lifecycle
+            .release_parked_campaign_marker(node, marker, branch.selected().id())
+            .map_err(map_start_replay_scheduler_failure)?;
+    }
+    let entries = lifecycle
+        .apply_network_fault_selection(current, selection.clone(), branch.selected())
+        .map_err(map_start_replay_scheduler_failure)?;
+    *current = branch.selected().clone();
     Ok(entries)
 }
 
@@ -526,4 +749,35 @@ fn append_start_replay_events<F, D>(
     replay.event_log.extend_from_slice(entries);
     replay.event_log_bytes = bytes;
     Ok(())
+}
+
+fn refresh_start_replay_completed_quanta<F, D>(
+    lifecycle: &dyn QemuFreshAttemptLifecycleOwner,
+    replay: &mut QemuFreshStartMaterialization,
+) -> Result<(), AttemptWorkerFailure<QemuFreshExecutionRunnerError<F, D>>> {
+    let completed_quanta = lifecycle.completed_quanta();
+    if completed_quanta < replay.completed_quanta {
+        return Err(AttemptWorkerFailure::Terminal(
+            QemuFreshExecutionRunnerError::StartReplay(
+                QemuFreshStartReplayError::QuantumCounterRegressed {
+                    before: replay.completed_quanta,
+                    after: completed_quanta,
+                },
+            ),
+        ));
+    }
+    replay.completed_quanta = completed_quanta;
+    Ok(())
+}
+
+fn append_chained_settled_outcome(outcome: &mut QuantumOutcome, next: QuantumOutcome) {
+    outcome.configuration = next.configuration;
+    outcome.frontier = next.frontier;
+    outcome.decisions.extend(next.decisions);
+    outcome.discovered_choices.extend(next.discovered_choices);
+    outcome.event_log_entries.extend(next.event_log_entries);
+    if next.advanced_node.is_some() {
+        outcome.advanced_node = next.advanced_node;
+    }
+    outcome.scheduler_quiescence = next.scheduler_quiescence;
 }

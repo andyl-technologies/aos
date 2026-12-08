@@ -289,8 +289,13 @@ mod tests {
         };
         let frame = reply.encode(6).unwrap_or_else(|e| panic!("encode: {e}"));
         assert_eq!(frame[4], codec::RGETATTR);
-        // The trailing 9 timestamp words are all zero.
-        let ts = &frame[frame.len() - 9 * 8..];
+        assert_eq!(
+            frame.len(),
+            160,
+            "9P2000.L Rgetattr must be exactly 160 bytes"
+        );
+        // The trailing 10 words (atime/mtime/ctime/btime sec+nsec, gen, data_version) are zero.
+        let ts = &frame[frame.len() - 10 * 8..];
         assert!(ts.iter().all(|&b| b == 0), "timestamps must be fixed epoch");
     }
 

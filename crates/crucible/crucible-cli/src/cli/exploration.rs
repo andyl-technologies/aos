@@ -290,6 +290,7 @@ pub(super) fn emit_backend_command_output(
 pub(super) fn outcome_skipped_reproduction_artifacts(outcome: &BackendCommandOutcome) -> bool {
     outcome.stdout.iter().any(|line| {
         line == "verify-reproduction-artifacts\tskipped=producer-provenance-unavailable"
+            || line == "run-reproduction-artifacts\tskipped=producer-provenance-unavailable"
     })
 }
 

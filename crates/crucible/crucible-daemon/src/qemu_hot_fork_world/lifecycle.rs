@@ -178,6 +178,7 @@ where
         let world = match lifecycle.promote_hot_fork_child_source_world() {
             Ok(world) => world,
             Err(mut failure) => {
+                let detail = failure.to_string();
                 failure.poison();
                 reconciliations.quarantine();
                 resources.quarantine();
@@ -191,9 +192,9 @@ where
                     auxiliary_binding,
                     ancestor,
                 ));
-                return Err(lifecycle_error(
-                    "re-adopt and prepare hot-fork child as descendant template",
-                ));
+                return Err(lifecycle_error(format!(
+                    "re-adopt and prepare hot-fork child as descendant template: {detail}"
+                )));
             }
         };
         let lineage = QemuProductionHotForkRetainedLineage {
@@ -457,6 +458,25 @@ where
     ) -> Result<Vec<SchedulerEventLogEntry>, SchedulerError> {
         self.lifecycle
             .apply_selectable_reply(parent, decision, selected, pending, reply)
+    }
+
+    fn apply_network_fault_selection(
+        &mut self,
+        parent: &Configuration,
+        decision: SelectionDecision,
+        selected: &Configuration,
+    ) -> Result<Vec<SchedulerEventLogEntry>, SchedulerError> {
+        self.lifecycle
+            .apply_network_fault_selection(parent, decision, selected)
+    }
+
+    fn apply_default_network_fault_branch(
+        &mut self,
+        branch: &crucible_engine::NetworkFaultCampaignBranch,
+        nodes: &std::collections::BTreeSet<NodeId>,
+    ) -> Result<Vec<SchedulerEventLogEntry>, SchedulerError> {
+        self.lifecycle
+            .apply_default_network_fault_branch(branch, nodes)
     }
 
     fn prepare_terminal_fingerprints(&mut self) -> Result<(), SchedulerError> {

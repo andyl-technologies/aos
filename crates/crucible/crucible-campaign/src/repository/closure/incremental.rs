@@ -173,8 +173,8 @@ impl CampaignRepository {
         Ok(objects)
     }
 
-    // Only archive checkpoint selections may opt into raw production leaves.
-    // The source resolver and destination exact store authenticate their semantics.
+    // Authenticates a closure while recording raw Observation leaves owned by
+    // v5 exact-checkpoint roots for archive profiling and inspection.
     pub(in crate::repository) fn authenticated_closure_with_exact_leaves(
         &self,
         roots: impl IntoIterator<Item = ContentId>,
@@ -293,8 +293,7 @@ impl CampaignRepository {
                 if envelope.content_id(id.kind()) != id {
                     return Err(integrity("campaign-closure-envelope-id-mismatch"));
                 }
-                let exact_root = collected_exact_leaves.is_some()
-                    && id.kind() == ObjectKind::ExactManifest
+                let exact_root = id.kind() == ObjectKind::ExactManifest
                     && envelope.schema_name() == "crucible.executor.exact-checkpoint-root"
                     && envelope.schema_version() == 5;
                 stack.extend(envelope.children().iter().map(|child| {

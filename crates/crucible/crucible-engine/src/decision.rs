@@ -23,7 +23,7 @@ pub use app_random_selectable::{
     validate_app_random_model_selection,
 };
 pub(crate) use app_random_selectable::{
-    is_app_random_model_selection, is_app_random_schedule_decision,
+    is_app_random_model_selection, is_app_random_schedule_decision_with_prev,
 };
 pub use network_fault_selectable::{
     NETWORK_FAULT_CAMPAIGN_ADAPTER, NetworkFaultCampaignBranch, NetworkFaultCampaignReplayPlan,
@@ -65,8 +65,8 @@ impl DecisionRecorder {
     #[must_use]
     pub fn new(configuration: Configuration) -> Self {
         let rng = configuration.def.seed().decision_rng();
-        let streams = hydrate_streams(&rng, configuration.schedule.decisions());
-        let app_random_draws = reseed::count_app_random_draws(configuration.schedule.decisions());
+        let streams = hydrate_streams(&rng, &configuration.schedule);
+        let app_random_draws = reseed::count_app_random_draws(&configuration.schedule);
         Self {
             configuration,
             rng,
@@ -435,11 +435,11 @@ fn mask_to_width(value: u64, width: u8) -> u64 {
 
 fn hydrate_streams(
     rng: &DecisionRng,
-    decisions: &[Decision],
+    schedule: &Schedule,
 ) -> BTreeMap<RngStreamId, DecisionStream> {
     let mut streams = BTreeMap::new();
 
-    for decision in decisions {
+    for decision in schedule.iter() {
         if let Decision::RngDraw(RngDecision { stream, .. }) = decision {
             let decision_stream = streams
                 .entry(stream.clone())

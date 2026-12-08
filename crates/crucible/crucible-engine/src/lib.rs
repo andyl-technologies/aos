@@ -26,6 +26,7 @@
 #![deny(rustdoc::broken_intra_doc_links)]
 
 pub mod backend;
+pub(crate) mod chunked_vec;
 pub mod decision;
 pub mod device;
 pub mod device_subnode;
@@ -228,7 +229,7 @@ pub use scheduler::{
     FailedCapNegotiation, FailedDispatchResolution, FailedInputResolution, HeldHostStopKind,
     HeldHostStopWitness, IoCompletion, LiveNetworkPreselection,
     MAX_SINGLE_SCHEDULER_CHECKPOINT_BYTES, NetworkDroppedFrameEvidence,
-    NetworkInFlightDropEvidence, NetworkLookahead, NodeTimelineProjection,
+    NetworkInFlightDropEvidence, NetworkLookahead, NetworkMessageDrop, NodeTimelineProjection,
     NoopBackendNetworkOutputInterceptor, PreparedDeviceGroupSelection, PreparedHostFixedInput,
     PreparedRunAdmission, PreparedRunInputInventory, QuantumLoop, QuantumOutcome, QuantumRequest,
     QuantumTerminalVerdict, SCHEDULER_CONTROL_RESPONSE_BOUND_QUANTA, ScheduledEvent,

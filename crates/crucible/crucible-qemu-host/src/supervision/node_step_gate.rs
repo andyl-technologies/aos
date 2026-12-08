@@ -143,6 +143,7 @@ pub struct QemuLiveNodeStepGateConfig {
     scenario_seed: u64,
     process_generation: u64,
     network_tx_next_sequence: u32,
+    ninep_next_request_id: u32,
     storage_completed_history_epochs: u64,
     storage_completed_history_gaps: u64,
     whitebox: QemuLaunchPluginSwitch,
@@ -197,15 +198,34 @@ impl QemuLiveNodeStepGateConfig {
     /// Compares immutable replay inputs while excluding process-local fields.
     #[must_use]
     pub(crate) fn has_same_replay_profile(&self, other: &Self) -> bool {
+        // Exact-checkpoint replay restores the checkpoint's selectable
+        // continuation on the exact leg while the thin leg cold-replays from
+        // genesis; compare only the immutable declaration and limit basis.
+        let same_selectable_basis = match (
+            &self.selectable_catalog_plan,
+            &other.selectable_catalog_plan,
+        ) {
+            (None, None) => true,
+            (Some(left), Some(right)) => {
+                left.limits() == right.limits() && left.declarations() == right.declarations()
+            }
+            (None, Some(_)) | (Some(_), None) => false,
+        };
+        if !same_selectable_basis {
+            return false;
+        }
+
         let mut left = self.clone();
         left.run_directory = PathBuf::new();
         left.process_generation = 0;
         left.gdbstub = None;
+        left.selectable_catalog_plan = None;
 
         let mut right = other.clone();
         right.run_directory = PathBuf::new();
         right.process_generation = 0;
         right.gdbstub = None;
+        right.selectable_catalog_plan = None;
 
         left == right
     }
@@ -310,6 +330,7 @@ impl QemuLiveNodeStepGateConfig {
             scenario_seed: 0,
             process_generation: 1,
             network_tx_next_sequence: 0,
+            ninep_next_request_id: 0,
             storage_completed_history_epochs: FaultResourceLimits::compiled_maximum()
                 .storage_completed_history_epochs,
             storage_completed_history_gaps: FaultResourceLimits::compiled_maximum()
@@ -373,6 +394,7 @@ impl QemuLiveNodeStepGateConfig {
             scenario_seed: 0,
             process_generation: 1,
             network_tx_next_sequence: 0,
+            ninep_next_request_id: 0,
             storage_completed_history_epochs: FaultResourceLimits::compiled_maximum()
                 .storage_completed_history_epochs,
             storage_completed_history_gaps: FaultResourceLimits::compiled_maximum()
@@ -604,6 +626,16 @@ impl QemuLiveNodeStepGateConfig {
         self = self.with_shmem_block(base, durability);
         if let Some(block) = &mut self.shmem_block {
             block.world_binding = Some(binding);
+        }
+        self
+    }
+
+    /// Marks any configured shared-memory block device fault-free for standalone
+    /// single-node replay validation without a live signal-fault coordinator.
+    #[must_use]
+    pub fn with_fault_free_shmem_block_for_replay(mut self) -> Self {
+        if let Some(block) = &mut self.shmem_block {
+            block.require_fault_directives = false;
         }
         self
     }
@@ -1324,6 +1356,7 @@ fn build_live_node_with_authority(
             setup.region().region_len,
             GATE_SLOT,
         )
+        .map(|runtime| runtime.with_clamp_timeout(config.completion_timeout))
         .map_err(|source| QemuLiveNodeStepGateError::HostIoRuntime { source })
     );
     let mut runtime = match (console_observation, console_spool.as_ref()) {

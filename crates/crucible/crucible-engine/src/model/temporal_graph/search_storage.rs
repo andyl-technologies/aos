@@ -1180,20 +1180,25 @@ impl TemporalGraph {
         &self,
         configuration: &Configuration,
     ) -> Result<Vec<Configuration>, EngineError> {
+        let target_len = configuration.schedule.len();
         let mut ancestors = Vec::new();
-        for prefix_len in 0..configuration.schedule.len() {
-            let schedule = configuration
-                .schedule
-                .prefix(prefix_len)
-                .map_err(EngineError::SchedulePrefix)?;
-            let ancestor = Configuration {
-                def: configuration.def.clone(),
-                schedule,
+        for checkpoint in self.cached_snapshots.keys() {
+            let Some(candidate) = self.recorded_configurations.get(checkpoint) else {
+                continue;
             };
-            if self.cached_snapshot(&ancestor).is_some() {
-                ancestors.push(ancestor);
+            let candidate_len = candidate.schedule.len();
+            if candidate.def == configuration.def
+                && candidate_len < target_len
+                && configuration
+                    .schedule
+                    .iter()
+                    .take(candidate_len)
+                    .eq(candidate.schedule.iter())
+            {
+                ancestors.push(candidate.clone());
             }
         }
+        ancestors.sort_by_key(|ancestor| ancestor.schedule.len());
         Ok(ancestors)
     }
 
@@ -1220,40 +1225,93 @@ impl TemporalGraph {
             self.record_configuration(configuration.clone());
             return Ok(false);
         }
+        let genesis_checkpoint = self
+            .genesis_snapshot(&configuration.def)
+            .ok_or(EngineError::MissingBakedGenesis {
+                scenario: configuration.def.id,
+            })?
+            .checkpoint
+            .clone();
         if configuration.is_genesis() {
-            let checkpoint = self
-                .genesis_snapshot(&configuration.def)
-                .ok_or(EngineError::MissingBakedGenesis {
-                    scenario: configuration.def.id,
-                })?
-                .checkpoint
-                .clone();
             self.record_configuration(configuration.clone());
-            self.checkpoint_nodes.insert(configuration.id(), checkpoint);
+            self.checkpoint_nodes
+                .insert(configuration.id(), genesis_checkpoint);
             return Ok(true);
         }
 
-        let parent = immediate_parent_configuration(configuration)?.ok_or(
+        // Fast path for incremental single-step extension when the immediate
+        // parent is already recorded in the graph.
+        let immediate_parent = immediate_parent_configuration(configuration)?.ok_or(
             EngineError::CheckpointTopologyMismatch {
                 checkpoint: configuration.id(),
                 reason: "descendant-missing-parent",
             },
         )?;
-        self.record_checkpoint_closure(&parent)?;
-        let mut checkpoint = Checkpoint::from_recorded_configuration(
-            configuration,
-            Some(&parent),
-            configuration_virtual_time(configuration),
-            self.thin_checkpoint_node_icounts(configuration)?,
-            CheckpointKind::Thin,
-            BTreeMap::new(),
-        )?;
-        if let Some(snapshot) = self.cached_snapshots.get(&configuration.id()) {
-            checkpoint.coverage_fingerprint = snapshot.coverage_fingerprint;
-            checkpoint.assertion_proximity_fingerprint = snapshot.assertion_proximity_fingerprint;
+        if self.checkpoint_nodes.contains_key(&immediate_parent.id()) {
+            let mut checkpoint = Checkpoint::from_recorded_configuration(
+                configuration,
+                Some(&immediate_parent),
+                configuration_virtual_time(configuration),
+                self.thin_checkpoint_node_icounts(configuration)?,
+                CheckpointKind::Thin,
+                BTreeMap::new(),
+            )?;
+            if let Some(snapshot) = self.cached_snapshots.get(&configuration.id()) {
+                checkpoint.coverage_fingerprint = snapshot.coverage_fingerprint;
+                checkpoint.assertion_proximity_fingerprint =
+                    snapshot.assertion_proximity_fingerprint;
+            }
+            self.record_configuration(configuration.clone());
+            self.checkpoint_nodes.insert(configuration.id(), checkpoint);
+            return Ok(true);
         }
-        self.record_configuration(configuration.clone());
-        self.checkpoint_nodes.insert(configuration.id(), checkpoint);
+
+        // Iterative forward walk from genesis: O(1) stack depth and incremental
+        // O(1) schedule extension / virtual-time tracking per step.
+        let genesis_config = Configuration::genesis(configuration.def.clone());
+        if !self.checkpoint_nodes.contains_key(&genesis_config.id()) {
+            self.record_configuration(genesis_config.clone());
+            self.checkpoint_nodes
+                .insert(genesis_config.id(), genesis_checkpoint.clone());
+        }
+        let mut parent = genesis_config;
+        let mut recorded_time: Option<VirtualTime> = None;
+        for decision in configuration.schedule.iter() {
+            if let Decision::DeliveryOrder(order) = decision {
+                recorded_time = Some(match recorded_time {
+                    Some(current) => current.max(order.at),
+                    None => order.at,
+                });
+            }
+            let current = Configuration {
+                def: configuration.def.clone(),
+                schedule: parent.schedule.appended(decision.clone()),
+            };
+            let current_id = current.id();
+            if !self.checkpoint_nodes.contains_key(&current_id) {
+                let virtual_time = recorded_time.unwrap_or(VirtualTime {
+                    ticks: u64::try_from(current.schedule.len()).unwrap_or(u64::MAX),
+                });
+                let node_icounts =
+                    replayed_node_icounts(&genesis_checkpoint.node_icounts, &current.schedule);
+                let mut checkpoint = Checkpoint::from_recorded_configuration(
+                    &current,
+                    Some(&parent),
+                    virtual_time,
+                    node_icounts,
+                    CheckpointKind::Thin,
+                    BTreeMap::new(),
+                )?;
+                if let Some(snapshot) = self.cached_snapshots.get(&current_id) {
+                    checkpoint.coverage_fingerprint = snapshot.coverage_fingerprint;
+                    checkpoint.assertion_proximity_fingerprint =
+                        snapshot.assertion_proximity_fingerprint;
+                }
+                self.record_configuration(current.clone());
+                self.checkpoint_nodes.insert(current_id, checkpoint);
+            }
+            parent = current;
+        }
         Ok(true)
     }
 
@@ -1278,21 +1336,29 @@ impl TemporalGraph {
         &self,
         configuration: &Configuration,
     ) -> Result<Option<Configuration>, EngineError> {
-        for prefix_len in (0..configuration.schedule.len()).rev() {
-            let schedule = configuration
-                .schedule
-                .prefix(prefix_len)
-                .map_err(EngineError::SchedulePrefix)?;
-            let ancestor = Configuration {
-                def: configuration.def.clone(),
-                schedule,
+        let target_len = configuration.schedule.len();
+        let mut best: Option<&Configuration> = None;
+        for checkpoint in self.cached_snapshots.keys() {
+            let Some(candidate) = self.recorded_configurations.get(checkpoint) else {
+                continue;
             };
-            if self.cached_snapshot(&ancestor).is_some() {
-                return Ok(Some(ancestor));
+            let candidate_len = candidate.schedule.len();
+            if candidate.def != configuration.def || candidate_len >= target_len {
+                continue;
+            }
+            if best.is_some_and(|current| candidate_len <= current.schedule.len()) {
+                continue;
+            }
+            if configuration
+                .schedule
+                .iter()
+                .take(candidate_len)
+                .eq(candidate.schedule.iter())
+            {
+                best = Some(candidate);
             }
         }
-
-        Ok(None)
+        Ok(best.cloned())
     }
 
     pub(in crate::model) fn thin_checkpoint_node_icounts(

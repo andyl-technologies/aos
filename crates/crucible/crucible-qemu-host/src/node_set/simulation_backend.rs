@@ -81,11 +81,19 @@ impl QemuNodeSet {
             }
         }
         if let Some(parked) = self.parked_campaign_marker(node)? {
+            if ceiling.ticks < parked.physical_icount.retired {
+                return Err(BackendError::Rejected {
+                    message: format!(
+                        "QEMU node `{}` cannot project its campaign marker park at {} behind scheduler ceiling {}",
+                        node.name, parked.physical_icount.retired, ceiling.ticks,
+                    ),
+                });
+            }
+            // A parked barrier VM sends zero RUNs to QEMU while reporting the
+            // scheduler ceiling so peers advance instead of re-PICK livelock.
             return Ok(StepObservation {
                 requested_ceiling: ceiling,
-                reached: VirtualTime {
-                    ticks: parked.physical_icount.retired,
-                },
+                reached: ceiling,
                 outcome: crucible_engine::AdvanceOutcome::Paused {
                     at: parked.physical_icount,
                 },
@@ -147,8 +155,10 @@ impl QemuNodeSet {
                     }
                     PendingSelectableRetention::Absent => {}
                 }
-                if self.retain_campaign_marker_if_paused(node, at)? {
-                    observation.reached = VirtualTime { ticks: at.retired };
+                if observation.physical_stop != BackendPhysicalStop::NetworkOutput
+                    && self.retain_campaign_marker_if_paused(node, at)?
+                {
+                    observation.reached = ceiling;
                     observation.physical_stop = BackendPhysicalStop::CampaignMarker;
                     observation.applied_preemptions = applied_preemptions;
                     return Ok(observation);
@@ -345,7 +355,10 @@ impl SimulationBackend for QemuNodeSet {
 
     fn apply(&mut self, effect: &BackendEffect, at: VirtualTime) -> Result<(), BackendError> {
         match effect {
-            BackendEffect::DeliverInput(input) => self.node_mut(&input.node)?.apply(effect, at),
+            BackendEffect::DeliverInput(input) => {
+                let delivery_at = self.delivery_time_for_parked_campaign_marker(&input.node, at)?;
+                self.node_mut(&input.node)?.apply(effect, delivery_at)
+            }
             BackendEffect::Preemption(preemption) => {
                 self.node_mut(&preemption.node)?.apply(effect, at)
             }
@@ -360,7 +373,12 @@ impl SimulationBackend for QemuNodeSet {
         effect: &BackendEffect,
         at: VirtualTime,
     ) -> Result<(), BackendError> {
-        self.node_mut(node)?.apply(effect, at)
+        let delivery_at = if matches!(effect, BackendEffect::DeliverInput(_)) {
+            self.delivery_time_for_parked_campaign_marker(node, at)?
+        } else {
+            at
+        };
+        self.node_mut(node)?.apply(effect, delivery_at)
     }
 
     fn snapshot(&mut self) -> Result<BackendSnapshot, BackendError> {

@@ -270,7 +270,7 @@ where
                 if !retryable {
                     self.pending_completions.remove(&execution);
                     if self.active.contains_key(&execution) {
-                        self.stage_cancellation(pending.key, execution)?;
+                        self.fail_execution_terminally(pending.key, execution)?;
                     }
                 } else if !self.active.contains_key(&execution) {
                     // A compare-exchange error that nevertheless committed is

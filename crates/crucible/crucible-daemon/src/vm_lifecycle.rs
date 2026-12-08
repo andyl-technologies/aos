@@ -61,9 +61,11 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 mod assets;
+#[cfg(target_os = "linux")]
+use assets::validate_hot_fork_guest_assets_with_authenticated_boot;
 use assets::{
     ProductionVmGuestAssets, production_kernel_cmdline_prefix, selected_initrd_for_vm,
-    validate_guest_asset_references,
+    validate_guest_assets_and_hash_root,
 };
 pub use assets::{ProductionVmPortableReplayAssetPaths, ProductionVmPortableReplayGuestAssetPaths};
 mod checkpoint_store;
@@ -183,6 +185,9 @@ pub struct ProductionVmLifecycleConfig {
     world_artifacts: Option<Arc<dyn DagStore>>,
     bounded_scheduler_preemption: Option<BoundedSchedulerPreemptionFlights>,
     checkpoint_stride: Option<u64>,
+    ram_policy: Option<crucible_qemu_host::RamPolicy>,
+    memory_budget: Option<crucible_qemu_host::MemoryBudget>,
+    ram_page_store: Option<Arc<dyn crucible_store::content_store::ImmutableBlobBackend>>,
 }
 
 #[derive(Clone)]
@@ -272,6 +277,9 @@ impl std::fmt::Debug for ProductionVmLifecycleConfig {
                 &self.bounded_scheduler_preemption.is_some(),
             )
             .field("checkpoint_stride", &self.checkpoint_stride)
+            .field("ram_policy", &self.ram_policy)
+            .field("memory_budget_configured", &self.memory_budget.is_some())
+            .field("ram_page_store_configured", &self.ram_page_store.is_some())
             .finish()
     }
 }
@@ -780,6 +788,7 @@ impl ProductionVmExactCheckpointSet {
     /// # Errors
     ///
     /// Returns [`SchedulerError::BoundaryViolation`] if canonical encoding fails.
+    #[allow(dead_code)]
     pub fn state_root_v0(&self) -> Result<StateRootV0, SchedulerError> {
         let journal_position = self.scheduler.journal_position().map_err(|error| {
             SchedulerError::BoundaryViolation {
@@ -852,6 +861,9 @@ impl RepositoryExactRestoreAuthority {
         snapshot: ExactSnapshotHandle,
         paused: bool,
         process_generation: u64,
+        selectable_catalog_plan: Option<
+            crucible_qemu_protocol::selectable_catalog_plan::SelectableCatalogPlan,
+        >,
     ) -> Result<ProductionVmReplayExactNodeRestoreAdmission, LifecycleApiError> {
         let target = self.targets.take_target(node).map_err(|error| {
             loop_factory_error(format!("claim authenticated exact replay target: {error}"))
@@ -867,6 +879,7 @@ impl RepositoryExactRestoreAuthority {
                 open: Arc::clone(&self.open),
             },
             process_generation,
+            selectable_catalog_plan,
         })
     }
 }
@@ -908,6 +921,10 @@ struct ProductionVmHotForkRestore {
     block_bindings: BTreeMap<NodeId, storage_faults::ProductionBlockBinding>,
     ninep_bindings: BTreeMap<NodeId, storage_faults::ProductionNinepBinding>,
     active_host_io: BTreeMap<NodeId, QemuHostIoCheckpoint>,
+    scheduler_identity: ContentHash,
+    hot_fork_scheduler: Option<Arc<SingleScheduler>>,
+    journal_position: Option<crucible_engine::scheduler::run_journal::JournalPosition>,
+    inherited_exact_ram_rebase: BTreeMap<NodeId, QmpCheckpointIdentity>,
 }
 
 struct ProductionVmHotForkRestoreParts {
@@ -918,6 +935,10 @@ struct ProductionVmHotForkRestoreParts {
     block_bindings: BTreeMap<NodeId, storage_faults::ProductionBlockBinding>,
     ninep_bindings: BTreeMap<NodeId, storage_faults::ProductionNinepBinding>,
     active_host_io: BTreeMap<NodeId, QemuHostIoCheckpoint>,
+    scheduler_identity: ContentHash,
+    hot_fork_scheduler: Option<Arc<SingleScheduler>>,
+    journal_position: Option<crucible_engine::scheduler::run_journal::JournalPosition>,
+    inherited_exact_ram_rebase: BTreeMap<NodeId, QmpCheckpointIdentity>,
 }
 
 struct HotForkAdoptionInventory {
@@ -1301,6 +1322,8 @@ impl std::fmt::Debug for ProductionVmExactNodeRestoreAdmission {
 pub struct ProductionVmReplayExactNodeRestoreAdmission {
     basis: ProductionVmExactNodeRestoreBasis,
     process_generation: u64,
+    selectable_catalog_plan:
+        Option<crucible_qemu_protocol::selectable_catalog_plan::SelectableCatalogPlan>,
 }
 
 impl std::fmt::Debug for ProductionVmReplayExactNodeRestoreAdmission {
@@ -1403,6 +1426,14 @@ impl ProductionVmReplayExactNodeRestoreAdmission {
     #[must_use]
     pub fn configuration_id(&self) -> ContentHash {
         self.basis.configuration.id()
+    }
+
+    /// Returns the checkpoint-restored selectable catalog plan for this node, when declared.
+    #[must_use]
+    pub const fn selectable_catalog_plan(
+        &self,
+    ) -> Option<&crucible_qemu_protocol::selectable_catalog_plan::SelectableCatalogPlan> {
+        self.selectable_catalog_plan.as_ref()
     }
 
     /// Converts the admitted repository claim into a process-free replay match for tests.
@@ -1715,6 +1746,23 @@ pub trait ProductionVmNodeLease: Send {
         Err(loop_factory_error(
             "generation lease has no authenticated hot-fork cwd authority",
         ))
+    }
+
+    /// Duplicates the pinned run directory for re-adopting a hot-fork child.
+    ///
+    /// When `Some`, the caller passes the descriptor to QEMU so the adopted
+    /// child rebinds its working directory to its own generation directory
+    /// before preparing descendant overlays.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LifecycleApiError`] when the retained run directory cannot be
+    /// revalidated or duplicated.
+    #[cfg(target_os = "linux")]
+    fn open_hot_fork_adoption_directory(
+        &mut self,
+    ) -> Result<Option<std::os::fd::OwnedFd>, LifecycleApiError> {
+        Ok(None)
     }
 
     /// Releases generation-specific authority after QEMU reap is attested.
@@ -2211,6 +2259,8 @@ use process_owners::{
     ProductionLifecycleJournalPhase, ProductionRunManifest,
 };
 mod quantum_loop;
+mod ram_paging;
+pub use ram_paging::{ProductionVmRamPagingError, ProductionVmRamPagingStats};
 mod run_state;
 #[cfg(target_os = "linux")]
 pub(crate) use run_state::HotTierAttachment;
@@ -2353,7 +2403,8 @@ fn production_run_directory(
     }
     run_indexes.sort_by_key(|(index, _)| *index);
     let mut live_prior_run = false;
-    for (_, directory) in &run_indexes {
+    let mut retained_last_index: Option<u64> = None;
+    for (index, directory) in &run_indexes {
         let (mut manifest, mut journal, runtime_event_records, runtime_event_log_bytes) =
             decode_prior_run_state(directory, &scenario_identity, resource_limits)
                 .map_err(durable_run_state_api_error)?;
@@ -2365,6 +2416,7 @@ fn production_run_directory(
                 })?;
             if live_owner.as_ref() == Some(&manifest.owner) {
                 live_prior_run = true;
+                retained_last_index = Some(*index);
                 continue;
             }
             for identity in manifest
@@ -2395,6 +2447,16 @@ fn production_run_directory(
             .map_err(durable_run_state_api_error)?;
         }
         checkpoint_recovery::reconcile_abandoned_run_checkpoint_staging(directory)?;
+        if manifest.clean_shutdown && !manifest.recovered_after_host_exit {
+            fs::remove_dir_all(directory).map_err(|error| {
+                loop_factory_error(format!(
+                    "prune completed lifecycle run {}: {error}",
+                    directory.display()
+                ))
+            })?;
+        } else {
+            retained_last_index = Some(*index);
+        }
     }
     if !live_prior_run {
         checkpoint_recovery::reconcile_abandoned_checkpoint_store_staging(
@@ -2402,7 +2464,7 @@ fn production_run_directory(
             scenario.id(),
         )?;
     }
-    let next_index = run_indexes.last().map_or(Ok(0), |(index, _)| {
+    let next_index = retained_last_index.map_or(Ok(0), |index| {
         index
             .checked_add(1)
             .ok_or_else(|| loop_factory_error("production lifecycle run sequence exhausted"))
@@ -2608,6 +2670,10 @@ where
         block_bindings,
         ninep_bindings,
         active_host_io,
+        scheduler_identity,
+        hot_fork_scheduler,
+        journal_position,
+        inherited_exact_ram_rebase,
     } = continuation.into_restore_parts(node_generations, run_state_root)?;
     build_production_vm_lifecycle_loop_with_restore(
         scenario,
@@ -2623,6 +2689,10 @@ where
             block_bindings,
             ninep_bindings,
             active_host_io,
+            scheduler_identity,
+            hot_fork_scheduler,
+            journal_position,
+            inherited_exact_ram_rebase,
         }),
     )
 }

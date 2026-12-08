@@ -55,16 +55,12 @@ impl QemuPreparedRunDirectory {
         // that reopens an arbitrary file under the destination name.
         if self.root_overlay_materialization == PreparedRootOverlayMaterialization::Absent {
             self.root_overlay_materialization = PreparedRootOverlayMaterialization::Updating;
-            let destination = self.create_root_overlay_destination()?;
-            fsync(&destination).map_err(|source| QemuSpawnError::Io {
-                operation: "synchronize hot-fork root destination",
+            let _destination = self.create_root_overlay_destination()?;
+            fsync(&self.directory).map_err(|source| QemuSpawnError::Io {
+                operation: "synchronize hot-fork destination directory",
                 source: source.into(),
             })?;
         }
-        fsync(&self.directory).map_err(|source| QemuSpawnError::Io {
-            operation: "synchronize hot-fork destination directory",
-            source: source.into(),
-        })?;
         let root = self.revalidate_root_overlay_identity()?;
         if rustix::fs::FileType::from_raw_mode(root.st_mode) != rustix::fs::FileType::RegularFile
             || root.st_size != 0

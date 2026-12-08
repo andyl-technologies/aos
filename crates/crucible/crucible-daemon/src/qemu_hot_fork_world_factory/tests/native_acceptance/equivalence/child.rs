@@ -150,7 +150,7 @@ impl ActiveNativeHotChild {
             &mut self.lifecycle,
             &self.source,
             selected,
-            EquivalenceTopology::SingleNode,
+            EquivalenceTopology::SingleNodeScaling,
         );
         self.boundary = boundary.configuration.clone();
         self.pending = boundary.pending.clone();
@@ -172,16 +172,28 @@ impl ActiveNativeHotChild {
     }
 
     pub(super) fn finish_measured(mut self) -> (ContinuationEvidence, u64, ProcessMemoryEvidence) {
+        let cgroup = self.cgroup.clone();
+        let mut memory_at_continuation_complete = None;
         let started = operational_monotonic_nanoseconds();
-        let evidence = continue_from_pending(
+        let evidence = super::evidence::continue_from_pending_with_completion_hook(
             &mut self.lifecycle,
             &self.source,
             self.boundary,
             self.pending,
+            || {
+                // Sample private-dirty growth right after the guest writes its
+                // known dirty continuation buffer while all forked VMs are still
+                // alive (before later fault-induced PermanentFailure / PowerOff
+                // tears down or cold-reboots QEMU processes in the cgroup).
+                let processes = cgroup_processes(&cgroup);
+                memory_at_continuation_complete = Some(process_memory_evidence(&processes));
+            },
         );
         let elapsed = operational_monotonic_nanoseconds().saturating_sub(started);
-        let processes = cgroup_processes(&self.cgroup);
-        let memory = process_memory_evidence(&processes);
+        let memory = memory_at_continuation_complete.unwrap_or_else(|| {
+            let processes = cgroup_processes(&self.cgroup);
+            process_memory_evidence(&processes)
+        });
         QemuFreshAttemptLifecycleOwner::shutdown(&mut self.lifecycle).expect("shutdown hot child");
         reconcile_native_world(&mut self.lifecycle);
         assert!(self.factory.recover(self.lifecycle).is_ok());
@@ -224,8 +236,12 @@ fn start_hot_child_with_lineage(
     } = request;
     let boundary = expected_boundary.configuration.clone();
     let input = execution_input_for_scenario_configuration(source.clone(), boundary.clone());
-    let context =
-        native_execution_context(&input, execution_byte).with_resume_checkpoint(checkpoint);
+    let context = native_execution_context(&input, execution_byte)
+        .with_resume_checkpoint(checkpoint)
+        .install_selected_checkpoint(
+            checkpoint
+                .map(crate::executor_supervisor::SelectedExactCheckpointRoot::from_test_checkpoint),
+        );
     let key = QemuHotForkSourceWorldKey::for_execution(
         &input,
         &context,
@@ -239,9 +255,10 @@ fn start_hot_child_with_lineage(
         provider,
         ComposedQemuAttemptResourceGuardFactory::new(target),
         paths.run_state_root.join(lane),
-        crucible_qemu_host::QemuShutdownPolicy::fast_test(),
-        crucible_qemu_host::QemuAsyncDriverPolicy::fast_test(),
-    );
+        native_shutdown_policy(),
+        native_async_driver_policy(),
+    )
+    .with_terminal_checkpoints(Arc::new(checkpoint_store()));
     let fork_started = operational_monotonic_nanoseconds();
     let mut lifecycle = match factory
         .try_start(&input, &context)

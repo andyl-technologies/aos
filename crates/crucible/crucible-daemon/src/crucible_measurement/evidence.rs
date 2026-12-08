@@ -59,7 +59,7 @@ mod wire;
 use guest::normalize_guest_measurements;
 #[cfg(test)]
 use guest::validate_guest_measurement_value;
-use wire::{EvidenceWireRef, EvidenceWireV2, enforce_evidence_bytes, measure_canonical_bytes};
+use wire::{EvidenceWireV2, encode_canonical_bytes, enforce_evidence_bytes};
 
 /// Payload schema requiring retained raw replay evidence.
 pub const CRUCIBLE_MEASUREMENT_EVALUATION_PAYLOAD_SCHEMA_V2: u32 = 2;
@@ -72,7 +72,7 @@ pub const CRUCIBLE_MEASUREMENT_REPLAY_EVIDENCE_SCHEMA_V2: u32 = 2;
 /// This matches the producer's aggregate event-material budget. Callers with a
 /// smaller attempt or journal budget can select that lower ceiling through
 /// [`CrucibleMeasurementReplayEvidence::canonical_bytes_with_limit`].
-pub const MAX_CRUCIBLE_MEASUREMENT_REPLAY_EVIDENCE_BYTES: usize = 64 * 1024 * 1024;
+pub const MAX_CRUCIBLE_MEASUREMENT_REPLAY_EVIDENCE_BYTES: usize = 512 * 1024 * 1024;
 
 /// Maximum simultaneously open guest measurement instances during projection.
 const MAX_OPEN_GUEST_MEASUREMENT_INSTANCES: usize = 65_536;
@@ -374,15 +374,7 @@ impl CrucibleMeasurementReplayEvidence {
         &self,
         maximum_bytes: usize,
     ) -> Result<Vec<u8>, CrucibleMeasurementError> {
-        let encoded_length = measure_canonical_bytes(self, maximum_bytes)?;
-        let mut bytes = Vec::with_capacity(encoded_length);
-        ciborium::ser::into_writer(&EvidenceWireRef::from(self), &mut bytes).map_err(|error| {
-            CrucibleMeasurementError::EvidenceEncoding {
-                reason: error.to_string(),
-            }
-        })?;
-        debug_assert_eq!(bytes.len(), encoded_length);
-        Ok(bytes)
+        encode_canonical_bytes(self, maximum_bytes)
     }
 
     /// Decodes and validates strict canonical replay-evidence bytes.

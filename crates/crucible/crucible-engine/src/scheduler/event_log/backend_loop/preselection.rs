@@ -334,10 +334,10 @@ impl<B, I> BackendQuantumLoop<SingleScheduler, B, I> {
         &mut self,
         selection: SelectionDecision,
     ) -> Result<SchedulerEventLogAppend, SchedulerError> {
-        let before_selection = self.loop_impl.clone();
+        let before_selection = LineageContext::capture(&self.loop_impl);
         if let Some(held) = self.held_host_continuation.as_ref() {
             held.lineage.ensure_extension_room()?;
-            if !held.lineage.context_is_current(&before_selection) {
+            if !held.lineage.context_matches(&before_selection) {
                 return Err(SchedulerError::BoundaryViolation {
                     message: String::from("live selection changed its retained canonical union"),
                 });
@@ -395,7 +395,7 @@ impl<B, I> BackendQuantumLoop<SingleScheduler, B, I> {
         let source = pending.choice.output.source.clone();
         if let Some(held) = self.held_host_continuation.as_mut() {
             held.lineage
-                .extend_commit(&before_selection, &self.loop_impl, &source)?;
+                .extend_commit(before_selection, &self.loop_impl, &source)?;
             for run in held.original_runs.values_mut() {
                 run.canonical_lineage = Some(held.lineage.clone());
             }

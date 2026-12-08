@@ -238,14 +238,7 @@ pub(super) fn validate_debug_gdb_endpoint(
 }
 
 pub(super) fn count_app_random_decisions(schedule: &Schedule) -> u64 {
-    let decisions = schedule.decisions();
-    decisions
-        .iter()
-        .enumerate()
-        .filter(|(index, _decision)| {
-            crate::decision::is_app_random_schedule_decision(decisions, *index)
-        })
-        .count() as u64
+    schedule.app_random_count()
 }
 
 /// Lints guidance ordering source for forbidden floating-point tokens.
@@ -452,14 +445,14 @@ fn preemption_alternative_id(preemption: &PreemptionDecision) -> crucible_campai
 pub fn validate_preemption_branch_schedule(
     configuration: &Configuration,
 ) -> Result<(), EngineError> {
-    let decisions = configuration.schedule.decisions();
-    if !decisions.iter().enumerate().any(|(index, decision)| {
+    if !configuration.schedule.iter().enumerate().any(|(index, decision)| {
         matches!(decision, Decision::Selection(selection) if selection.preemption_config().is_some()
             || (selection.is_campaign_branch()
-                && matches!(decisions.get(index + 1), Some(Decision::Preemption(_)))))
+                && matches!(configuration.schedule.get(index + 1), Some(Decision::Preemption(_)))))
     }) {
         return Ok(());
     }
+    let decisions = configuration.schedule.decisions();
 
     let mut parent = Configuration::genesis(configuration.def.clone());
     for (index, decision) in decisions.iter().enumerate() {

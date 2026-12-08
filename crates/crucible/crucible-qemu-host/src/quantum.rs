@@ -38,7 +38,8 @@ pub use support::QemuQuantumError;
 pub(crate) use support::idle_state_from_snapshot;
 use support::{
     authorize_qemu_delivery_ceiling, completed_quantum_clamp_is_attested,
-    device_io_freeze_from_snapshot, qemu_scheduler_node, quantum_outcome, validate_queue_capacity,
+    device_io_freeze_from_snapshot, first_boundary_at_or_after, qemu_scheduler_node,
+    quantum_outcome, validate_queue_capacity,
 };
 
 const QUANTUM_FINGERPRINT_DOMAIN: &str = "crucible.qemu.quantum-shmem-fingerprint.v1";
@@ -505,10 +506,17 @@ impl<'a> QemuQuantumShmemHotPath<'a> {
         let earliest_delivery = inbound_consumption
             .next_wake_icount
             .map(|icount| icount.max(initial_state.current_icount.retired));
-        let effective_ceiling = earliest_delivery
-            .map_or(horizon.icount.retired, |delivery_icount| {
-                horizon.icount.retired.min(delivery_icount)
-            });
+        // A runnable vCPU advances only in instruction-sized steps from its
+        // current coordinate. Authorizing the first retirement boundary at or
+        // after an unaligned staged frame (still bounded by `horizon`) lets a
+        // runnable vCPU retire across the delivery tick and inject the frame,
+        // while an idle vCPU still wakes at the exact `earliest_delivery` tick.
+        let delivery_ceiling = earliest_delivery.map(|delivery_icount| {
+            first_boundary_at_or_after(initial_state.current_icount.retired, delivery_icount)
+        });
+        let effective_ceiling = delivery_ceiling.map_or(horizon.icount.retired, |ceiling_icount| {
+            horizon.icount.retired.min(ceiling_icount)
+        });
         let ceiling = authorize_qemu_delivery_ceiling(
             initial_state.current_icount.retired,
             effective_ceiling,
@@ -592,7 +600,12 @@ impl<'a> QemuQuantumShmemHotPath<'a> {
     ) -> Result<QemuQuantumReport, QemuQuantumError> {
         self.record(QemuQuantumOperation::ObservePluginReport);
         let final_snapshot = self.view.node_slot.snapshot();
-        let completed_clamp = completed_quantum_clamp_is_attested(pending, &final_snapshot);
+        let device_completion_deadline = self.view.node_slot.device_completion_deadline_tick();
+        let completed_clamp = completed_quantum_clamp_is_attested(
+            pending,
+            &final_snapshot,
+            device_completion_deadline,
+        );
         let mut final_state = idle_state_from_snapshot(final_snapshot);
         if completed_clamp
             && final_state.next_deadline.is_none()
@@ -776,6 +789,14 @@ impl<'a> QemuQuantumShmemHotPath<'a> {
         let current_icount = self.view.node_slot.snapshot().current_icount;
         validate_frame_delivery_is_future(&entry, current_icount)
             .map_err(|source| QemuQuantumError::Lookahead { source })?;
+        if let Some(&previous) = self.inbound_delivery_ledger.get().back()
+            && entry.delivery_icount < previous.delivery_icount
+        {
+            return Err(QemuQuantumError::InboundDeliveryOrderRegressed {
+                previous,
+                next: entry.delivery_key(),
+            });
+        }
         Ok(entry)
     }
 

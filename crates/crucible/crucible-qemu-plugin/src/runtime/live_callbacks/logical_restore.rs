@@ -60,6 +60,9 @@ impl LiveVcpuTimeCallbackState {
             if let Some(network) = self.network.as_ref() {
                 network.tx.restore_next_seq(network.restore_tx_sequence);
             }
+            if self.devices.is_some() {
+                self.restore_ninep_continuation()?;
+            }
             super::super::live_whitebox::restore_app_random_continuation().map_err(|source| {
                 LiveVcpuTimeCallbackError::WhiteboxCallback {
                     message: source.to_string(),
@@ -92,6 +95,8 @@ impl LiveVcpuTimeCallbackState {
         }
         self.last_raw_icount.store(raw_icount, Ordering::Release);
         self.last_icount
+            .store(request.target_icount, Ordering::Release);
+        self.last_network_rx_floor_icount
             .store(request.target_icount, Ordering::Release);
         if acknowledge_boundary {
             PluginShmemOrdering::acknowledge_logical_time_restore(

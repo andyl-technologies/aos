@@ -330,6 +330,7 @@ impl BlockDevice {
         transport_source: Option<u32>,
     ) -> Result<ShmemDeliveryResult, DeviceError> {
         let mut delivered = 0;
+        let mut delivered_completion_ticks = Vec::new();
         let mut consumer_wake = None;
         while let Some(head) = core.next_pending_response().cloned() {
             if head.delivery_icount() > limit {
@@ -359,7 +360,7 @@ impl BlockDevice {
                 consumer_slot,
                 transport_source,
             );
-            let Some(_published) = (match published {
+            let Some(published) = (match published {
                 Ok(published) => published,
                 Err(error) => {
                     if delivered != 0 {
@@ -371,6 +372,7 @@ impl BlockDevice {
                 break;
             };
             delivered += 1;
+            delivered_completion_ticks.push(published.delivery_icount());
             if let Some(prepared) = prepared {
                 Self::commit_transport_reset(core, storage_faults, prepared)?;
             }
@@ -383,8 +385,9 @@ impl BlockDevice {
                 consumer_slot,
                 transport_source,
             )?;
-            if let Some(_response) = published {
+            if let Some(response) = published {
                 delivered += 1;
+                delivered_completion_ticks.push(response.delivery_icount());
             }
         }
         if delivered != 0 {
@@ -392,6 +395,7 @@ impl BlockDevice {
         }
         Ok(ShmemDeliveryResult {
             delivered,
+            delivered_completion_ticks,
             consumer_wake,
         })
     }

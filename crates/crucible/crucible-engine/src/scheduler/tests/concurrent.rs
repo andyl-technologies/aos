@@ -587,3 +587,97 @@ fn concurrent_publication_failure_leaves_logical_state_uncommitted_and_poisons()
         .expect_err("indeterminate backend publication must poison continuation");
     assert!(retry.to_string().contains("continuation is poisoned"));
 }
+
+#[test]
+fn host_concurrent_ten_thousand_quanta_and_clones_scale_linearly() {
+    let names = ["node-a", "node-b", "node-c", "node-d", "node-e"];
+    let nodes = names
+        .into_iter()
+        .map(|name| {
+            test_scenario_node(
+                name,
+                0,
+                SchedulerNodeActivity::Runnable,
+                NetworkLookahead::Infinite,
+                ExactLocalEvent::NoArmedTimer,
+            )
+        })
+        .collect::<Vec<_>>();
+    let edges = names
+        .iter()
+        .enumerate()
+        .map(|(index, from)| {
+            let to = names[(index + 1) % names.len()];
+            SchedulerLookaheadEdge {
+                from: SchedulerNodeId {
+                    node: NodeId {
+                        name: (*from).to_owned(),
+                    },
+                    kind: SchedulingNodeKind::Vm,
+                },
+                to: SchedulerNodeId {
+                    node: NodeId {
+                        name: to.to_owned(),
+                    },
+                    kind: SchedulingNodeKind::Vm,
+                },
+                minimum_latency: SimDuration { ticks: 10 },
+            }
+        })
+        .collect::<Vec<_>>();
+    let topology = SchedulerLookaheadGraph::from_edges(edges);
+    let mut scenario = SchedulerLivenessScenario::from_canonical_material(
+        "five-node-linear-scaling",
+        20_000,
+        SimInstant { ticks: 500_000 },
+        nodes,
+        Vec::new(),
+    );
+    scenario.effective_topology = topology;
+    let scheduler = SingleScheduler::new(scenario).expect("five-node scaling fixture");
+    let mut backend = TestConcurrentBackend::new(false);
+    backend.control_v3 = true;
+    let mut adapter = BackendQuantumLoop::new(scheduler, backend);
+    let mut configuration = adapter.loop_impl().configuration().clone();
+
+    let started = std::time::Instant::now();
+    let mut retained_snapshot = None;
+    for round in 0..2_000_u64 {
+        let outcome = adapter
+            .drive_concurrent_quantum(
+                QuantumRequest {
+                    configuration,
+                    control: Vec::new(),
+                },
+                5,
+            )
+            .expect("five-node concurrent round");
+        assert_eq!(outcome.outcomes.len(), 5);
+        configuration = outcome
+            .outcomes
+            .last()
+            .expect("round produced five outcomes")
+            .configuration
+            .clone();
+        if round % 50 == 0 {
+            retained_snapshot = Some(adapter.loop_impl().clone());
+        }
+    }
+    let elapsed = started.elapsed();
+
+    assert_eq!(adapter.loop_impl().quanta(), 10_000);
+    assert_eq!(adapter.loop_impl().run_ceiling_publications().len(), 10_000);
+    assert!(adapter.loop_impl().event_log().retained_entries().len() >= 10_000);
+    let snapshot = retained_snapshot.expect("retained live snapshot");
+    assert!(snapshot.quanta() < adapter.loop_impl().quanta());
+    assert!(
+        snapshot.run_ceiling_publications().len()
+            < adapter.loop_impl().run_ceiling_publications().len()
+    );
+    // An O(q^2) deep clone regression on 10,000 quanta takes tens of seconds;
+    // linear O(q) persistent storage finishes well under one second.
+    assert!(
+        elapsed < std::time::Duration::from_secs(1),
+        "10,000 five-node concurrent quanta took {elapsed:?}"
+    );
+}

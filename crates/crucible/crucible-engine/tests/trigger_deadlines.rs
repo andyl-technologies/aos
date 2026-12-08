@@ -4,8 +4,9 @@ use std::collections::BTreeMap;
 
 use crucible_engine::{
     Action, Condition, ConditionEvaluationPass, ConditionEventLogPrefix, Event, EventFirings,
-    EventGraph, EventGraphState, EventId, SchedulerEvaluationBoundaryKind, SimDuration, TimerId,
-    VirtualTime,
+    EventGraph, EventGraphState, EventId, EventLog, Icount, NodeId, NodeLifecycle, NodeTemplate,
+    ObservableEvent, ReadyPoint, SchedulerEvaluationBoundaryKind, SimDuration, TimerId,
+    VirtualTime, VmArchitecture, WhiteBoxPolicy, World, WorldNode,
 };
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
@@ -244,6 +245,114 @@ fn leading_node_prefix_cannot_consume_a_global_time_trigger() -> TestResult {
     assert!(
         pass.evaluate_event_graph_at_frontier(&graph, &mut state, VirtualTime { ticks: 7 })
             .is_empty()
+    );
+    Ok(())
+}
+
+#[test]
+fn leading_node_prefix_latches_non_time_once_subpredicates_without_firing_early() -> TestResult {
+    let probe = NodeId {
+        name: String::from("io-probe"),
+    };
+    let world = World::from_nodes(vec![WorldNode {
+        id: probe.clone(),
+        arch: VmArchitecture::X86_64,
+        memory_mib: NodeTemplate::DEFAULT_MEMORY_MIB,
+        cmdline: String::new(),
+        ready_point: ReadyPoint::FixedIcount {
+            icount: Icount { retired: 1 },
+        },
+        white_box: WhiteBoxPolicy::Enabled,
+        smp_vcpus: NodeTemplate::DEFAULT_SMP_VCPUS,
+        kernel: None,
+        root_image: None,
+        initrd: None,
+    }])?;
+    let graph = EventGraph::new_for_world(
+        vec![
+            Event::once(
+                EventId::from_name("crash-and-time"),
+                Some(Condition::all_of(vec![
+                    Condition::once(Condition::node_state(probe.clone(), NodeLifecycle::Crashed)),
+                    Condition::at(VirtualTime { ticks: 15 }),
+                ])),
+                Action::pass(),
+            ),
+            Event::once(
+                EventId::from_name("global-once-time"),
+                Some(Condition::once(Condition::at(VirtualTime { ticks: 7 }))),
+                Action::Group(Vec::new()),
+            ),
+        ],
+        &world,
+    )?;
+
+    let mut log = EventLog::new();
+    let crash_entries = log
+        .append_observable_events([ObservableEvent::node_state(
+            VirtualTime { ticks: 10 },
+            probe,
+            NodeLifecycle::Crashed,
+        )])?
+        .entries;
+    let crash_prefix = ConditionEventLogPrefix::from_scheduler_event_log_entries(crash_entries)?;
+    let mut crash_pass = ConditionEvaluationPass::from_log_prefix(
+        crash_prefix,
+        |_leaf: crucible_engine::ConditionLeaf<'_>| false,
+    );
+
+    let mut state = EventGraphState::new();
+    assert!(
+        crash_pass
+            .evaluate_event_graph_at_frontier(&graph, &mut state, VirtualTime { ticks: 5 })
+            .is_empty()
+    );
+
+    // Global time-dependent `Once(At(7))` must still not latch before frontier >= 7.
+    let early_time_prefix = ConditionEventLogPrefix::from_evaluation_boundary(
+        1,
+        VirtualTime { ticks: 7 },
+        SchedulerEvaluationBoundaryKind::Quantum,
+    )?;
+    let mut early_time_pass = ConditionEvaluationPass::from_log_prefix(
+        early_time_prefix,
+        |_leaf: crucible_engine::ConditionLeaf<'_>| false,
+    );
+    let before_early_time = state.to_compact_binary();
+    assert!(
+        early_time_pass
+            .evaluate_event_graph_at_frontier(&graph, &mut state, VirtualTime { ticks: 5 })
+            .is_empty()
+    );
+    assert_eq!(state.to_compact_binary(), before_early_time);
+
+    // At t = 15 with frontier = 15, the latched `Once(NodeState)` combines with `At(15)`.
+    let deadline_prefix = ConditionEventLogPrefix::from_evaluation_boundary(
+        2,
+        VirtualTime { ticks: 15 },
+        SchedulerEvaluationBoundaryKind::Quantum,
+    )?;
+    let mut deadline_pass = ConditionEvaluationPass::from_log_prefix(
+        deadline_prefix,
+        |_leaf: crucible_engine::ConditionLeaf<'_>| false,
+    );
+    let firings = deadline_pass.evaluate_event_graph_at_frontier(
+        &graph,
+        &mut state,
+        VirtualTime { ticks: 15 },
+    );
+    assert_eq!(firings.len(), 1);
+    assert_eq!(
+        firings.as_slice()[0].event(),
+        &EventId::from_name("crash-and-time")
+    );
+
+    // Reaching frontier 7 still fires `Once(At(7))` cleanly once.
+    assert_eq!(
+        early_time_pass
+            .evaluate_event_graph_at_frontier(&graph, &mut state, VirtualTime { ticks: 7 })
+            .len(),
+        1
     );
     Ok(())
 }

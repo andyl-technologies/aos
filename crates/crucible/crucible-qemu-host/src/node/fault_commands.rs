@@ -234,6 +234,7 @@ impl QemuNode {
         maximum_event_records: usize,
     ) -> Result<DequeuedFaultResult, QemuNodeError> {
         let before = self.current_icount()?;
+        let before_calibration = self.logical_time_calibration()?;
         if header.target_icount != before.retired {
             return Err(QemuNodeError::fault_command(format!(
                 "command sequence {} targets icount {} at current boundary {}",
@@ -322,13 +323,22 @@ impl QemuNode {
                 header.command_sequence
             )));
         };
+        // Live QEMU fault results report raw instruction counts in
+        // `observed_icount`/`applied_icount` alongside the logical `emitted_tick`,
+        // while scripted test doubles may echo logical ticks directly.
+        let observed_matches = result_header.observed_icount == before.retired
+            || (result_header.observed_icount == before_calibration.raw_icount
+                && result_header.emitted_tick >= before.retired);
+        let applied_matches = result_header.status != FaultResultStatus::Applied
+            || result_header.applied_icount == before.retired
+            || (result_header.applied_icount == before_calibration.raw_icount
+                && result_header.emitted_tick >= before.retired);
         if result_header.command_sequence != header.command_sequence
             || result_header.command_kind != header.command_kind as u16
             || result_header.semantic_version != header.semantic_version
             || result_header.phase != header.phase
-            || result_header.observed_icount != before.retired
-            || (result_header.status == FaultResultStatus::Applied
-                && result_header.applied_icount != before.retired)
+            || !observed_matches
+            || !applied_matches
         {
             return Err(QemuNodeError::fault_command(format!(
                 "command sequence {} received mismatched result {result_header:?}",

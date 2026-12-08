@@ -20,8 +20,9 @@ in
         name = "retain-exact-maintenance-transfer-evidence";
         script = ''
           set -eu
-          serial=${flight}/serial.log
-          test -f "$serial"
+          test -f "${flight}/serial.log"
+          serial="$TMPDIR/serial.log"
+          tr -d '\r' < "${flight}/serial.log" > "$serial"
 
           require_serial_line() {
             line="$1"

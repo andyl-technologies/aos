@@ -100,8 +100,8 @@ fn worked_network_fixture_validates_imports_and_creates_on_a_blank_repository() 
             .len(),
         4
     );
-    assert_eq!(scenario.measurements().definitions().len(), 3);
-    assert_eq!(scenario.plan().event_graph().events().len(), 7);
+    assert_eq!(scenario.measurements().definitions().len(), 6);
+    assert_eq!(scenario.plan().event_graph().events().len(), 12);
     assert_eq!(scenario.properties().assertions().len(), 5);
     assert_eq!(scenario.selectables().declarations().len(), 2);
     assert_eq!(
@@ -355,7 +355,7 @@ fn generated_network_fault_group_discovers_both_phases_and_projects_typed_paths(
     );
 
     let followup_at = VirtualTime {
-        ticks: 31_000_000_000,
+        ticks: 31_000_000_000_000,
     };
     let followup = NetworkFaultSelectable::next(
         &scenario,

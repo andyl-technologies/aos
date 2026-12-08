@@ -80,7 +80,7 @@ pub const MAX_FINDING_PRODUCTION_REPLAY_SIDES: usize = 2;
 pub const MAX_FINDING_PRODUCTION_REPLAY_EVENTS: usize = 1_000_000;
 
 /// Maximum canonical scheduler material retained by one replay side.
-pub const MAX_FINDING_PRODUCTION_REPLAY_EVENT_BYTES: usize = 64 * 1024 * 1024;
+pub const MAX_FINDING_PRODUCTION_REPLAY_EVENT_BYTES: usize = 512 * 1024 * 1024;
 
 /// Maximum content-addressed lifecycle objects retained by one replay.
 pub const MAX_FINDING_PRODUCTION_REPLAY_LIFECYCLE_OBJECTS: usize = 65_536;

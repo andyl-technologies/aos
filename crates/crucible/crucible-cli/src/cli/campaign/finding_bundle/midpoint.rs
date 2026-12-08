@@ -22,6 +22,7 @@ pub(super) struct PreparedFindingBundleMidpoint {
     pub(super) resources: AttemptResourceLimits,
     pub(super) report: Value,
     pub(super) private: tempfile::TempDir,
+    pub(super) guests: crucible_daemon::MaterializedFindingReplayGuestAssets,
 }
 
 /// Opens a private QEMU restore and exposes one read-only local GDB relay.
@@ -47,11 +48,13 @@ pub(crate) fn run_finding_bundle_midpoint(
         resources,
         report,
         private,
+        guests,
     } = prepared;
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
     runtime.block_on(async move {
+        let _guests = guests;
         let transport = private_midpoint_transport(private.path())?;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
@@ -69,6 +72,8 @@ pub(crate) fn run_finding_bundle_midpoint(
             RpcMutualTlsConfig::from_pem(transport.ca_pem, transport.client_identity_pem),
         )
         .map_err(control_client_error)?;
+        let lifecycle =
+            lifecycle.with_authorized_debug_gdbstubs_for_all_nodes("127.0.0.1:0", &policy);
         let session = midpoint
             .admit_guarded_read_only_session(checkpoints, lifecycle, host, resources)
             .await
@@ -165,7 +170,7 @@ pub(super) fn prepare_finding_bundle_midpoint(
         capture.deployment(),
         &qemu,
         &plugin,
-        private.path(),
+        &std::env::temp_dir(),
     )
     .map_err(|error| backend_error(format!("finding guest assets are invalid: {error}")))?;
     let lifecycle_objects = exact::load_lifecycle_objects(&capture)?;
@@ -209,6 +214,9 @@ pub(super) fn prepare_finding_bundle_midpoint(
     let deployment = crate::cli_verify_serve::load_guarded_campaign_deployment(
         cli.campaign_deployment.as_deref(),
     )?;
+    guests
+        .grant_read_only_access_to_child_group(deployment.host.child_group_id())
+        .map_err(CliError::Io)?;
     let recipe = capture.recipe();
     if deployment.resources.maximum_execution_quanta() < recipe.lifecycle_quantum_budget {
         return Err(backend_error(
@@ -232,6 +240,7 @@ pub(super) fn prepare_finding_bundle_midpoint(
         resources,
         report,
         private,
+        guests,
     })
 }
 
@@ -333,7 +342,7 @@ fn midpoint_report(
                 .get(id)
                 .map(|alternative| alternative.label().to_owned())
                 .ok_or_else(|| backend_error("finding choice alternative is absent"))?,
-            (_, value) => format!("{value:?}"),
+            (_, value) => super::super::object::campaign_choice_value_label(value),
         };
         selections.push(label);
     }
@@ -368,7 +377,7 @@ fn midpoint_report(
         "selections": selections,
         "failure_detail": failure_detail,
         "observation_stop": format!("{:?}", bundle.evidence.observation.stop()),
-        "causal_entries": bundle.evidence.report.causal_entries,
+        "causal_entries": bundle.evidence.report.causal_entries.len(),
         "events": selected.event_log(),
         "signal_effects": fault_trace,
         "metrics": {

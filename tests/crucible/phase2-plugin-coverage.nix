@@ -139,7 +139,7 @@ in
           cc -std=c11 -Wall -Wextra -Werror \
             $(pkg-config --cflags glib-2.0) \
             -I${pkgs.qemu-crucible}/include \
-            tests/crucible/phase2-plugin-coverage-abi.c \
+            ${./phase2-plugin-coverage-abi.c} \
             -o "$TMPDIR/phase2-plugin-coverage-abi-model"
           "$TMPDIR/phase2-plugin-coverage-abi-model"
         '';

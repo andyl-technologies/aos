@@ -63,7 +63,35 @@ impl ProductionVmLifecycleLoop {
             .ok_or_else(|| SchedulerError::BoundaryViolation {
                 message: String::from("live-network preselection has no production prefix"),
             })?;
-        let outcome = self.authority.inner.settle_live_network_preselection()?;
+        let outcomes = self
+            .authority
+            .inner
+            .settle_host_live_network_preselection()?;
+        let mut outcome = merge_host_concurrent_outcomes(outcomes)?;
+        if self.authority.inner.live_network_preselection().is_some() {
+            // Publishing held peer RUNs after settling one choice can expose a
+            // second live-network preselection. Emit the prior prefix once now
+            // and keep only the frontier start for the chained settlement.
+            self.transients.pending_live_network_prefix = Some(PendingLiveNetworkPrefix {
+                decisions: Vec::new(),
+                appends: Vec::new(),
+                discoveries: Vec::new(),
+                signal_fault_frontier_start: prefix.signal_fault_frontier_start,
+            });
+            if !prefix.decisions.is_empty() {
+                let mut prefix_decisions = prefix.decisions;
+                prefix_decisions.extend(std::mem::take(&mut outcome.decisions));
+                outcome.decisions = prefix_decisions;
+            }
+            if !prefix.discoveries.is_empty() {
+                let mut prefix_discoveries = prefix.discoveries;
+                prefix_discoveries.extend(std::mem::take(&mut outcome.discovered_choices));
+                outcome.discovered_choices = prefix_discoveries;
+            }
+            prepend_event_log_appends(&mut outcome, prefix.appends);
+            self.capture_debug_runtime_evidence()?;
+            return Ok(outcome);
+        }
         self.finish_quantum_after_backend(outcome, prefix)
     }
 
@@ -128,8 +156,7 @@ impl ProductionVmLifecycleLoop {
             self.authority
                 .inner
                 .loop_impl()
-                .search_frontiers()
-                .iter()
+                .search_frontiers_iter()
                 .any(|frontier| branch.matches_runtime_frontier(frontier))
         };
         if !authenticated {
@@ -155,17 +182,18 @@ impl ProductionVmLifecycleLoop {
         if !self.arena.promote_signal_fault_campaign_choices {
             return Ok(Vec::new());
         }
-        let frontiers = self.authority.inner.loop_impl().search_frontiers();
-        let current = frontiers
-            .get(first..)
-            .ok_or_else(|| SchedulerError::BoundaryViolation {
+        let loop_impl = self.authority.inner.loop_impl();
+        let total_frontiers = loop_impl.search_frontiers_len();
+        let current_len = total_frontiers.checked_sub(first).ok_or_else(|| {
+            SchedulerError::BoundaryViolation {
                 message: String::from("signal-fault frontier history shrank during one quantum"),
-            })?;
-        if current.len() > crucible_engine::MAX_SIGNAL_FAULT_CAMPAIGN_BRANCHES {
+            }
+        })?;
+        if current_len > crucible_engine::MAX_SIGNAL_FAULT_CAMPAIGN_BRANCHES {
             return Err(SchedulerError::ResourceLimit {
                 field: "signal-fault campaign discoveries",
                 current: 0,
-                requested: u64::try_from(current.len()).unwrap_or(u64::MAX),
+                requested: u64::try_from(current_len).unwrap_or(u64::MAX),
                 configured: u64::try_from(crucible_engine::MAX_SIGNAL_FAULT_CAMPAIGN_BRANCHES)
                     .unwrap_or(u64::MAX),
                 hard: u64::try_from(crucible_engine::MAX_SIGNAL_FAULT_CAMPAIGN_BRANCHES)
@@ -175,11 +203,11 @@ impl ProductionVmLifecycleLoop {
 
         let mut charged_records = BTreeSet::new();
         let mut charged_bytes = 0usize;
-        let mut discoveries = Vec::with_capacity(current.len());
-        let configuration = self.authority.inner.loop_impl().configuration();
-        let at = self.authority.inner.loop_impl().frontier();
-        for frontier in current
-            .iter()
+        let mut discoveries = Vec::with_capacity(current_len);
+        let configuration = loop_impl.configuration();
+        let at = loop_impl.frontier();
+        for frontier in (first..total_frontiers)
+            .filter_map(|index| loop_impl.search_frontier(index))
             .filter(|frontier| frontier.configuration == *configuration && frontier.at == at)
         {
             let discovery = crucible_engine::SignalFaultSelectable::from_frontier(frontier)

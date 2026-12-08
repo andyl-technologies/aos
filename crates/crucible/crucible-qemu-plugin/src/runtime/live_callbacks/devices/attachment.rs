@@ -21,6 +21,7 @@ impl LiveDeviceCallbackState {
             vm_slot,
             block_rings,
             ninep_rings,
+            0,
             PluginStorageHistoryLimits::compiled_maximum(),
             accelerator_generation,
             accelerator_rings,
@@ -31,6 +32,7 @@ impl LiveDeviceCallbackState {
         vm_slot: u32,
         block_rings: LiveDirectedRingPair,
         ninep_rings: LiveDirectedRingPair,
+        ninep_next_request_id: u32,
         storage_history_limits: PluginStorageHistoryLimits,
         accelerator_generation: u64,
         accelerator_rings: crucible_qemu_shmem::DetachedPluginAcceleratorRings,
@@ -42,10 +44,11 @@ impl LiveDeviceCallbackState {
             storage_history_limits,
         )
         .map_err(|source| LiveDeviceCallbackError::Block { source })?;
-        let ninep = PluginNinePIo::from_directed_rings(
+        let ninep = PluginNinePIo::from_directed_rings_with_next_request_id(
             vm_slot,
             ninep_rings.outbound.descriptor,
             ninep_rings.inbound.descriptor,
+            ninep_next_request_id,
         )
         .map_err(|source| LiveDeviceCallbackError::NineP { source })?;
         Ok(Self {
@@ -56,6 +59,7 @@ impl LiveDeviceCallbackState {
             block_reissue_preserve: BTreeSet::new(),
             pending_block_event: None,
             ninep,
+            restore_ninep_next_request_id: ninep_next_request_id,
             ninep_rings,
             ninep_tokens: BTreeMap::new(),
             accelerator_generation,
@@ -82,6 +86,7 @@ impl LiveVcpuTimeCallbackState {
             vm_slot,
             block,
             ninep,
+            0,
             PluginStorageHistoryLimits::compiled_maximum(),
             accelerator_generation,
             accelerator_rings,
@@ -89,11 +94,17 @@ impl LiveVcpuTimeCallbackState {
         Ok(self)
     }
 
+    // crucible-lint: allow rust-allow -- device registration transfers fixed per-family rings and continuation cursors.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "device registration transfers fixed per-family rings, history limits, and continuation cursors"
+    )]
     pub(in crate::runtime) fn attach_devices_with_history_limits(
         mut self,
         vm_slot: u32,
         block: LiveDirectedRingPair,
         ninep: LiveDirectedRingPair,
+        ninep_next_request_id: u32,
         storage_history_limits: PluginStorageHistoryLimits,
         accelerator_generation: u64,
         accelerator_rings: crucible_qemu_shmem::DetachedPluginAcceleratorRings,
@@ -103,6 +114,7 @@ impl LiveVcpuTimeCallbackState {
                 vm_slot,
                 block,
                 ninep,
+                ninep_next_request_id,
                 storage_history_limits,
                 accelerator_generation,
                 accelerator_rings,

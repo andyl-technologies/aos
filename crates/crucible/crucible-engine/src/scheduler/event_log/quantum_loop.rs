@@ -40,6 +40,16 @@ pub trait QuantumLoop {
     /// scheduler detects an invalid boundary condition.
     fn drive_quantum(&mut self, request: QuantumRequest) -> Result<QuantumOutcome, SchedulerError>;
 
+    /// Returns the loop's current scheduler event-log offset.
+    ///
+    /// Restored concrete loops (such as exact QEMU checkpoints resumed from a
+    /// recorded model checkpoint) may carry non-zero scheduler event-log
+    /// history that the model graph does not duplicate. Default returns the
+    /// genesis offset for pure loops.
+    fn current_event_log_offset(&self) -> EventLogOffset {
+        EventLogOffset::default()
+    }
+
     /// Returns the selected node's exact backend counter ceiling.
     ///
     /// The global frontier is expressed on the shared virtual timeline and is

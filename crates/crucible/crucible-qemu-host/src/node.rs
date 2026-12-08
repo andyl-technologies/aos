@@ -350,6 +350,8 @@ pub struct QemuNode {
     #[cfg(target_os = "linux")]
     hot_fork_private_ring_stage: Option<QemuHotForkPrivateRingStage>,
     #[cfg(target_os = "linux")]
+    hot_fork_ring_template: Option<crucible_qemu_shmem::HotForkSparseRingTemplate>,
+    #[cfg(target_os = "linux")]
     hot_fork_child_diagnostic_stage: Option<QemuHotForkChildDiagnosticStage>,
     #[cfg(target_os = "linux")]
     hot_fork_child_qmp_stage: Option<QemuHotForkChildQmpStage>,
@@ -618,6 +620,8 @@ impl QemuNode {
             #[cfg(target_os = "linux")]
             hot_fork_private_ring_stage: None,
             #[cfg(target_os = "linux")]
+            hot_fork_ring_template: None,
+            #[cfg(target_os = "linux")]
             hot_fork_child_diagnostic_stage: None,
             #[cfg(target_os = "linux")]
             hot_fork_child_qmp_stage: None,
@@ -834,8 +838,10 @@ impl QemuNode {
 
     /// Re-adopts this reconstructed child as a fresh template source.
     ///
-    /// The operation consumes the inherited reconstruction records. It does
-    /// not prepare a descendant template or stage any resources.
+    /// The operation consumes the inherited reconstruction records and, when
+    /// `working_directory` is supplied, rebinds the adopted child's working
+    /// directory to that descriptor. It does not prepare a descendant template
+    /// or stage any resources.
     ///
     /// # Errors
     ///
@@ -843,10 +849,13 @@ impl QemuNode {
     /// outside the exact paused boundary, or QEMU rejects its parent rebinding.
     pub fn adopt_hot_fork_child_as_template_source(
         &mut self,
+        working_directory: Option<std::os::fd::OwnedFd>,
     ) -> Result<crate::QmpHotForkTemplateState, QemuNodeChannelError> {
         self.channels
             .qmp_machine_control
-            .adopt_hot_fork_child_as_template_source()
+            .adopt_hot_fork_child_as_template_source(
+                working_directory.as_ref().map(std::os::fd::AsFd::as_fd),
+            )
     }
 
     /// Aborts QEMU's retained hot-fork template transaction.
@@ -984,7 +993,7 @@ mod async_step;
 use async_step::*;
 
 #[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
-mod test_support;
+pub(crate) mod test_support;
 #[cfg(all(target_os = "linux", feature = "test-support"))]
 pub use test_support::hot_fork::{
     QemuTestHotForkIsolationFault, QemuTestHotForkOutcome, QemuTestHotForkSourceError,

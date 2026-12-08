@@ -558,9 +558,12 @@ Enumeration is bounded by `MAX_MINIMIZATION_CANDIDATES` (`4_096`) and by
 `MAX_MINIMIZATION_CANDIDATE_WORK_BYTES` (128 MiB of conservative candidate-copy
 work). `MinimizationConfig::automatic_interesting_suffix` restricts removal to a
 terminal window of at most `MAX_AUTOMATIC_INTERESTING_WINDOW_DECISIONS` (`64`)
-decisions starting at the latest campaign branch in that bound; the earlier
-prefix stays authenticated. Because ordering and limits are fixed functions of
-the seed and content addresses, repeated runs produce the same minimal artifact.
+controllable explorer interventions (overrides, preemptions, and campaign branch
+selections) starting at the latest campaign branch in that bound, so trailing
+scheduler-derived `DeliveryOrder` and `RngDraw` records neither push the branch
+out of the window nor waste candidate budget on non-controllable subsets; the
+earlier prefix stays authenticated. Because ordering and limits are fixed functions
+of the seed and content addresses, repeated runs produce the same minimal artifact.
 `MinimizationRun` records the seed, window, target fingerprint, original,
 minimized artifact, and every attempt. Triage strengthens the accept predicate
 to signature equality; see [failure-triage.md](failure-triage.md).

@@ -178,8 +178,13 @@ fn getattr_returns_fixed_and_content_derived_attrs() {
     round_trip(&mut dev, 2, &twalk(3, 1, 2, &["alpha"]));
     let (_, reply) = round_trip(&mut dev, 3, &tgetattr(4, 2, 0x7ff));
     assert_eq!(reply_type(&reply), codec::RGETATTR);
+    assert_eq!(
+        reply.len(),
+        160,
+        "9P2000.L Rgetattr must be exactly 160 bytes"
+    );
     // Body: valid[8] qid[13] mode[4] uid[4] gid[4] nlink[8] rdev[8]
-    //       size[8] blksize[8] blocks[8] then 9*u64 timestamps (all zero).
+    //       size[8] blksize[8] blocks[8] then 10*u64 timestamps/gen/data_version (all zero).
     let mut p = 7;
     let _valid = u64::from_le_bytes(reply[p..p + 8].try_into().unwrap_or([0; 8]));
     p += 8 + codec::QID_LEN;

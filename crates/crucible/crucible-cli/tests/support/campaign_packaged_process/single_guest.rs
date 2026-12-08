@@ -279,7 +279,7 @@ fn capture_and_restore(
     let request = json_string(&capture, "request")?;
     let ready = wait_with_progress(service, "checkpoint-ready", || {
         let head = campaign_status(fixture)?;
-        let report = run_json(
+        let report = match run_json(
             connected_campaign(fixture).args([
                 "capture-status",
                 CAMPAIGN,
@@ -289,7 +289,11 @@ fn capture_and_restore(
                 &request,
             ]),
             "inspect single-guest capture",
-        )?;
+        ) {
+            Ok(report) => report,
+            Err(error) if error.to_string().contains("used stale snapshot") => return Ok(None),
+            Err(error) => return Err(error),
+        };
         match report["outcome"].as_str() {
             Some("ready") => Ok(Some(report)),
             Some("pending") => Ok(None),

@@ -53,8 +53,8 @@ pub use entropy::{GuestEntropySeed, GuestEntropySeedFile};
 pub use error::{QemuLaunchCommandError, QemuLaunchResourceError};
 use fingerprint_projection::expected_fingerprint_projection_manifest;
 use helpers::{
-    content_hash_hex, validate_fd, validate_launch_text, validate_node_ids,
-    validate_overlay_file_name, validate_store_path,
+    content_hash_hex, validate_fd, validate_guest_artifact_path, validate_launch_text,
+    validate_node_ids, validate_overlay_file_name, validate_store_path,
 };
 pub use modes::{
     DiskImageMode, GuestBackingStateMode, GuestCoreContentMode, InputPolicy, MachineResetMode,
@@ -1089,7 +1089,7 @@ impl QemuLaunchArtifact {
     }
 
     fn validate(&self, field: &'static str) -> Result<(), QemuLaunchCommandError> {
-        validate_store_path(field, &self.path)
+        validate_guest_artifact_path(field, &self.path)
     }
 }
 

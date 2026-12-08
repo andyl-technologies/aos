@@ -444,8 +444,8 @@ const fn is_false(value: &bool) -> bool {
 struct ClosureObjects {
     schedule: Vec<u8>,
     scheduler: Vec<u8>,
-    event_log_segments: BTreeMap<ContentHash, Vec<u8>>,
-    signal_artifacts: BTreeMap<ContentHash, Vec<u8>>,
+    event_log_segments: Arc<BTreeMap<ContentHash, Vec<u8>>>,
+    signal_artifacts: Arc<BTreeMap<ContentHash, Vec<u8>>>,
     trigger_state: Vec<u8>,
     assertion_state: Vec<u8>,
     lifecycle_state: Vec<u8>,
@@ -623,54 +623,51 @@ pub(super) fn prepare_exact_checkpoint_set_with_boundary(
                 "create exact checkpoint closure staging directory: {error}"
             ))
         })?;
-    persist_object_with_boundary(
+    // Batch all content-addressed object writes with deferred per-file sync and
+    // flush the object filesystem once via `sync_object_filesystem` before the
+    // closure manifest is written. `checkpoint_dag_store` uses the exact same
+    // `object_directory` and `object_path` layout, so persisting each event-log
+    // segment and signal artifact once populates the DAG store directly without
+    // per-segment fsync storms on long runs.
+    persist_object_deferred_sync_with_boundary(
         &object_directory,
         manifest.schedule,
         &objects.schedule,
         boundary,
     )?;
-    persist_object_with_boundary(
+    persist_object_deferred_sync_with_boundary(
         &object_directory,
         manifest.scheduler,
         &objects.scheduler,
         boundary,
     )?;
-    let checkpoint_dag = checkpoint_dag_store(run_state_root, scenario);
     for (identity, bytes) in objects
         .event_log_segments
         .iter()
         .chain(objects.signal_artifacts.iter())
     {
         boundary()?;
-        persist_object_with_boundary(&object_directory, *identity, bytes, boundary)?;
-        let stored = checkpoint_dag
-            .put(bytes)
-            .map_err(|error| store_error(format!("persist checkpoint DAG object: {error}")))?;
-        if stored != *identity {
-            return Err(PersistExactCheckpointError::Unpublished(store_error(
-                "checkpoint DAG returned a different content identity",
-            )));
-        }
+        persist_object_deferred_sync_with_boundary(&object_directory, *identity, bytes, boundary)?;
     }
-    persist_object_with_boundary(
+    persist_object_deferred_sync_with_boundary(
         &object_directory,
         manifest.trigger_state,
         &objects.trigger_state,
         boundary,
     )?;
-    persist_object_with_boundary(
+    persist_object_deferred_sync_with_boundary(
         &object_directory,
         manifest.assertion_state,
         &objects.assertion_state,
         boundary,
     )?;
-    persist_object_with_boundary(
+    persist_object_deferred_sync_with_boundary(
         &object_directory,
         manifest.lifecycle_state,
         &objects.lifecycle_state,
         boundary,
     )?;
-    persist_object_with_boundary(
+    persist_object_deferred_sync_with_boundary(
         &object_directory,
         manifest.fault_checkpoint,
         &objects.fault_checkpoint,
@@ -685,7 +682,12 @@ pub(super) fn prepare_exact_checkpoint_set_with_boundary(
             .failed_host_io
             .get(&node)
             .ok_or_else(|| store_error("failed-node host-I/O object disappeared"))?;
-        persist_object_with_boundary(&object_directory, failed.checkpoint, checkpoint, boundary)?;
+        persist_object_deferred_sync_with_boundary(
+            &object_directory,
+            failed.checkpoint,
+            checkpoint,
+            boundary,
+        )?;
     }
     for target in &manifest.targets {
         boundary()?;
@@ -696,7 +698,12 @@ pub(super) fn prepare_exact_checkpoint_set_with_boundary(
             .snapshots
             .get(&node)
             .ok_or_else(|| store_error("closure snapshot object disappeared"))?;
-        persist_object_with_boundary(&object_directory, target.snapshot, snapshot, boundary)?;
+        persist_object_deferred_sync_with_boundary(
+            &object_directory,
+            target.snapshot,
+            snapshot,
+            boundary,
+        )?;
         let source = checkpoint
             .targets
             .get(&node)
@@ -715,7 +722,7 @@ pub(super) fn prepare_exact_checkpoint_set_with_boundary(
         persist_target_machine_state_with_boundary(&object_directory, target, source, boundary)?;
     }
     boundary()?;
-    sync_directory(&object_directory)?;
+    sync_object_filesystem(&object_directory)?;
 
     persist_file_bytes_with_boundary(
         &staging.path().join(MANIFEST_FILE),
@@ -833,7 +840,7 @@ pub(super) fn stage_open_checkpoint_artifact_chunks_with_boundary(
         boundary()?;
         let bytes = &buffer[..filled];
         let identity = hash_bytes_with_boundary(bytes, boundary)?;
-        persist_object_with_boundary(object_directory, identity, bytes, boundary)?;
+        persist_object_deferred_sync_with_boundary(object_directory, identity, bytes, boundary)?;
         chunks.push(identity);
         hasher.update(bytes);
         length = length
@@ -869,7 +876,7 @@ pub(super) fn stage_open_checkpoint_artifact_chunks_with_boundary(
             "stopped exact-checkpoint {role} changed length while it was staged"
         )));
     }
-    sync_directory(object_directory)?;
+    sync_object_filesystem(object_directory)?;
 
     let artifact = ProductionCheckpointArtifact {
         source: ProductionCheckpointArtifactSource::ChunkStore(object_directory.to_path_buf()),
@@ -1702,7 +1709,7 @@ fn enforce_persist_limits(
             )?;
         }
     }
-    for (identity, object) in &objects.event_log_segments {
+    for (identity, object) in objects.event_log_segments.iter() {
         if identities.insert(*identity) {
             bytes = add_checkpoint_bytes(
                 bytes,
@@ -1712,7 +1719,7 @@ fn enforce_persist_limits(
             )?;
         }
     }
-    for (identity, object) in &objects.signal_artifacts {
+    for (identity, object) in objects.signal_artifacts.iter() {
         if identities.insert(*identity) {
             bytes = add_checkpoint_bytes(
                 bytes,
@@ -2413,8 +2420,8 @@ fn manifest_and_objects_with_boundary(
         ClosureObjects {
             schedule,
             scheduler,
-            event_log_segments: (*checkpoint.event_log_objects).clone(),
-            signal_artifacts: (*checkpoint.signal_artifact_objects).clone(),
+            event_log_segments: Arc::clone(&checkpoint.event_log_objects),
+            signal_artifacts: Arc::clone(&checkpoint.signal_artifact_objects),
             trigger_state,
             assertion_state,
             lifecycle_state,

@@ -36,22 +36,22 @@ use crate::{
 const LOGICAL_PAYLOAD_SCHEMA_VERSION: u32 = 1;
 const MANIFEST_SCHEMA_VERSION: u32 = 2;
 const CHUNK_SCHEMA_VERSION: u32 = 1;
-const MAX_RECORD_BYTES: usize = 84 * 1024 * 1024;
+const MAX_RECORD_BYTES: usize = 132 * 1024 * 1024;
 const PAYLOAD_CHUNK_BYTES: usize = 32 * 1024 * 1024;
-const MAX_PAYLOAD_CHUNKS: usize = 3;
+const MAX_PAYLOAD_CHUNKS: usize = 4;
 const STORAGE_DESCRIPTION_SCHEMA_VERSION: u32 = 1;
 const MAX_STORAGE_OBJECTS: usize = MAX_PAYLOAD_CHUNKS + 1;
 const MAX_STORED_ENVELOPE_BYTES: u64 = 64 * 1024 * 1024;
 
 /// Maximum opaque execution-model payload retained by one replay record.
-pub const MAX_FINDING_TRIAGE_REPLAY_PAYLOAD_BYTES: usize = 80 * 1024 * 1024;
+pub const MAX_FINDING_TRIAGE_REPLAY_PAYLOAD_BYTES: usize = 128 * 1024 * 1024;
 
 /// Maximum bytes returned by one replay-storage range read.
 pub const MAX_FINDING_TRIAGE_REPLAY_STORAGE_RANGE_BYTES: u64 = 32 * 1024 * 1024;
 
 /// Authenticated physical layout of one logical replay-evidence record.
 ///
-/// The manifest root is followed by one to three payload chunks in logical
+/// The manifest root is followed by one to four payload chunks in logical
 /// payload order.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FindingTriageReplayStorageDescription {
@@ -837,7 +837,7 @@ mod tests {
     }
 
     #[test]
-    fn maximum_replay_evidence_has_three_bounded_chunks() {
+    fn maximum_replay_evidence_has_four_bounded_chunks() {
         let (reproduction, signature) = fixture();
         let evidence = FindingTriageReplayEvidence::new(
             reproduction,
@@ -860,7 +860,8 @@ mod tests {
         assert_eq!(plan.chunks.len(), MAX_PAYLOAD_CHUNKS);
         assert_eq!(plan.chunks[0].logical_bytes(), PAYLOAD_CHUNK_BYTES as u32);
         assert_eq!(plan.chunks[1].logical_bytes(), PAYLOAD_CHUNK_BYTES as u32);
-        assert_eq!(plan.chunks[2].logical_bytes(), 16 * 1024 * 1024);
+        assert_eq!(plan.chunks[2].logical_bytes(), PAYLOAD_CHUNK_BYTES as u32);
+        assert_eq!(plan.chunks[3].logical_bytes(), PAYLOAD_CHUNK_BYTES as u32);
         assert_eq!(
             plan.chunks
                 .iter()

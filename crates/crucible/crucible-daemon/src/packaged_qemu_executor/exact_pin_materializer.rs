@@ -25,7 +25,7 @@ use crucible_store::content_store::{BlobHandle, ContentId};
 
 use crate::automatic_finding_runner::{
     FindingExactCandidateInventoryError, FindingExactRetentionSource,
-    FindingTerminalCheckpointIdentity, exact_findings_enabled,
+    FindingTerminalCheckpointIdentity, exact_findings_enabled, exact_user_pins_enabled,
     publish_authenticated_terminal_checkpoint,
 };
 use crate::exact_checkpoint_store::ExactFindingCheckpointAuthenticator;
@@ -42,7 +42,7 @@ pub(crate) const MAX_PACKAGED_EXACT_PIN_CHECKPOINTS: usize = 65_536;
 pub(crate) const MAX_PACKAGED_EXACT_PINS_PER_PASS: usize = 65_536;
 
 const RECONCILE_INTERVAL: Duration = Duration::from_secs(1);
-const STATUS_TIMEOUT: Duration = Duration::from_millis(250);
+const STATUS_TIMEOUT: Duration = Duration::from_secs(2);
 
 pub(crate) struct PreparedPackagedExactPinMaterializer {
     repository: Arc<CampaignRepository>,
@@ -192,6 +192,7 @@ impl PreparedPackagedExactPinMaterializer {
         let terminal_shutdown = Arc::new(terminal_shutdown);
         let thread = thread::Builder::new()
             .name(String::from("crucible-exact-pin-materializer"))
+            .stack_size(16 * 1024 * 1024)
             .spawn(move || {
                 let result = self.run();
                 if result.is_err() {
@@ -322,7 +323,19 @@ impl PreparedPackagedExactPinMaterializer {
                     )?;
                     return Ok(());
                 }
-                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Timeout) => {
+                    if let Err(error) = reconcile_exact_pins(
+                        &self.repository,
+                        &self.checkpoints,
+                        &self.campaigns,
+                        &self.catalog,
+                        &mut self.selections,
+                    ) && !error.is_transient_store_outage()
+                    {
+                        return Err(error);
+                    }
+                    continue;
+                }
                 Err(RecvTimeoutError::Disconnected) => return Ok(()),
             }
             reconcile_exact_pins(
@@ -367,6 +380,14 @@ impl FindingExactRetentionSource for PackagedFindingExactRetentionSource {
         context: &crate::AttemptExecutionContext,
     ) -> bool {
         exact_findings_enabled(&self.store, input, context)
+    }
+
+    fn exact_user_pins_enabled(
+        &self,
+        input: &crate::CrucibleAttemptExecution,
+        context: &crate::AttemptExecutionContext,
+    ) -> bool {
+        exact_user_pins_enabled(&self.store, input, context)
     }
 
     fn retain_terminal_checkpoint(
@@ -776,4 +797,38 @@ pub enum PackagedExactPinMaterializerError {
     /// The materializer thread escaped through an invariant panic.
     #[error("packaged exact-pin materializer thread panicked")]
     ThreadPanicked,
+}
+
+impl PackagedExactPinMaterializerError {
+    fn is_transient_store_outage(&self) -> bool {
+        fn store_outage(error: &crucible_store::content_store::StoreError) -> bool {
+            matches!(
+                error,
+                crucible_store::content_store::StoreError::Unavailable
+                    | crucible_store::content_store::StoreError::Unauthorized
+            )
+        }
+
+        fn repository_outage(error: &CampaignRepositoryError) -> bool {
+            match error {
+                CampaignRepositoryError::Store(error) => store_outage(error),
+                CampaignRepositoryError::Merkle(crucible_campaign::CampaignStoreError::Store(
+                    error,
+                )) => store_outage(error),
+                _ => false,
+            }
+        }
+
+        fn checkpoint_outage(error: &ExactCheckpointStoreError) -> bool {
+            matches!(error, ExactCheckpointStoreError::Store(error) if store_outage(error))
+        }
+
+        match self {
+            Self::Repository(error) => repository_outage(error),
+            Self::Checkpoint(error) => checkpoint_outage(error),
+            Self::Retention(ExactPinRetentionError::Campaign(error)) => repository_outage(error),
+            Self::Retention(ExactPinRetentionError::Checkpoint(error)) => checkpoint_outage(error),
+            _ => false,
+        }
+    }
 }

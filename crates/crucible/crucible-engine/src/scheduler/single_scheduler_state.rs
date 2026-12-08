@@ -96,6 +96,25 @@ impl SingleScheduler {
         Self::new_with_event_log(scenario, EventLog::with_segment_store(store))
     }
 
+    /// Builds a scheduler whose event log writes DAG segments into
+    /// `segment_store` and seals Run Journal segments into `journal_store`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SchedulerError`] when the fixed timeline shift cannot be
+    /// represented or when an initial node counter cannot be projected onto the
+    /// shared virtual timeline.
+    pub fn new_with_event_log_and_journal_stores(
+        scenario: SchedulerLivenessScenario,
+        segment_store: Arc<dyn DagStore>,
+        journal_store: Arc<dyn RunJournalSegmentStore>,
+    ) -> Result<Self, SchedulerError> {
+        Self::new_with_event_log(
+            scenario,
+            EventLog::with_segment_and_journal_stores(segment_store, journal_store),
+        )
+    }
+
     pub(super) fn new_with_event_log(
         scenario: SchedulerLivenessScenario,
         event_log: EventLog,
@@ -160,7 +179,7 @@ impl SingleScheduler {
             control_admissions: Vec::new(),
             control_applications: Vec::new(),
             pending_events: scenario.pending_events,
-            imported_io: BTreeMap::new(),
+            imported_io: Arc::new(BTreeMap::new()),
             inventory_world: None,
             fixed_input_generation: 0,
             fixed_input_in_progress: false,
@@ -181,7 +200,7 @@ impl SingleScheduler {
             decision_rng_cursor: DecisionRngState::empty(),
             branch_network_choices: Vec::new(),
             app_random_branch_selections: BTreeMap::new(),
-            search_frontiers: Vec::new(),
+            search_frontiers: crate::chunked_vec::ChunkedVec::new(),
             event_log,
             trigger_actions,
             trigger_static_topology: scenario.trigger_static_topology,
@@ -190,9 +209,9 @@ impl SingleScheduler {
             quanta: 0,
             topology_epoch: 0,
             topology_change_applications: Vec::new(),
-            rendezvous_records: Vec::new(),
+            rendezvous_records: crate::chunked_vec::ChunkedVec::new(),
             boundary_yields: 0,
-            ceiling_publications: Vec::new(),
+            ceiling_publications: crate::chunked_vec::ChunkedVec::new(),
             lock_held: false,
             last_advance: None,
             last_topology_recompute: false,
@@ -484,10 +503,31 @@ impl SingleScheduler {
     /// Returns [`SchedulerError::TimeConversion`] when a completion delivery
     /// icount cannot be converted under the timeline shift.
     pub fn refresh_device_horizons(&mut self) -> Result<(), SchedulerError> {
+        self.device_horizons = self.compute_device_horizons()?;
+        for target in self.device_horizons.keys() {
+            // Re-activate a parked requester so the next sequential completion is
+            // observed; a `Runnable` node is left as-is.
+            if let Some(runtime) = self
+                .nodes
+                .iter_mut()
+                .find(|runtime| &runtime.id.node == target)
+                && runtime.activity == SchedulerNodeActivity::Idle
+            {
+                runtime.activity = SchedulerNodeActivity::Runnable;
+            }
+        }
+        Ok(())
+    }
+
+    /// Computes the earliest undelivered completion virtual time per target node
+    /// without mutating scheduler state.
+    pub(super) fn compute_device_horizons(
+        &self,
+    ) -> Result<BTreeMap<NodeId, SimInstant>, SchedulerError> {
         // Recompute the earliest undelivered completion per target; the in-flight
         // queues are the single source of truth. Ordered by `NodeId` (BTreeMap
         // iteration) so the refresh is deterministic.
-        let mut earliest_by_target: Vec<(NodeId, SimInstant)> = Vec::new();
+        let mut horizons: BTreeMap<NodeId, SimInstant> = BTreeMap::new();
         for (target, sub_nodes) in &self.device_sub_nodes {
             let mut earliest: Option<SimInstant> = None;
             for sub_node in sub_nodes {
@@ -498,14 +538,11 @@ impl SingleScheduler {
                             ticks: delivery_icount,
                         },
                     )?;
-                    earliest = Some(match earliest {
-                        Some(current) => current.min(instant),
-                        None => instant,
-                    });
+                    earliest = Some(earliest.map_or(instant, |current| current.min(instant)));
                 }
             }
             if let Some(instant) = earliest {
-                earliest_by_target.push((target.clone(), instant));
+                horizons.insert(target.clone(), instant);
             }
         }
         for runtime in self.world_network_links.values() {
@@ -514,32 +551,12 @@ impl SingleScheduler {
                 continue;
             };
             let instant = self.network_time_for_tick(delivery_icount);
-            if let Some((_, current)) = earliest_by_target
-                .iter_mut()
-                .find(|(candidate, _)| candidate == target)
-            {
-                *current = (*current).min(instant);
-            } else {
-                earliest_by_target.push((target.clone(), instant));
-            }
+            horizons
+                .entry(target.clone())
+                .and_modify(|current| *current = (*current).min(instant))
+                .or_insert(instant);
         }
-        earliest_by_target.sort_by(|left, right| left.0.cmp(&right.0));
-
-        self.device_horizons.clear();
-        for (target, instant) in earliest_by_target {
-            self.device_horizons.insert(target.clone(), instant);
-            // Re-activate a parked requester so the next sequential completion is
-            // observed; a `Runnable` node is left as-is.
-            if let Some(runtime) = self
-                .nodes
-                .iter_mut()
-                .find(|runtime| runtime.id.node == target)
-                && runtime.activity == SchedulerNodeActivity::Idle
-            {
-                runtime.activity = SchedulerNodeActivity::Runnable;
-            }
-        }
-        Ok(())
+        Ok(horizons)
     }
 
     /// Drops every resolved network frame on one exact directed World route.
@@ -1091,6 +1108,19 @@ impl SingleScheduler {
         self.event_log.append_fault_observations(observations)
     }
 
+    /// Appends causal `message_dropped` entries for modeled network frame drops.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SchedulerError`] when assigning dense event-log sequences or
+    /// appending the canonical segment would overflow scheduler offsets.
+    pub fn append_message_dropped_events(
+        &mut self,
+        drops: impl IntoIterator<Item = NetworkMessageDrop>,
+    ) -> Result<SchedulerEventLogAppend, SchedulerError> {
+        self.event_log.append_message_dropped_events(drops)
+    }
+
     /// Appends a deterministic trigger/assertion evaluation boundary.
     ///
     /// # Errors
@@ -1220,7 +1250,7 @@ impl SingleScheduler {
     /// Returns the RUN max-advance ceilings published by this scheduler.
     #[must_use]
     pub fn run_ceiling_publications(&self) -> &[SchedulerRunCeilingPublication] {
-        &self.ceiling_publications
+        self.ceiling_publications.as_slice()
     }
 
     /// Returns plugin-internal RR subdivision evidence for completed RUNs.
@@ -1244,7 +1274,7 @@ impl SingleScheduler {
     /// Returns allowed rendezvous records completed at scheduler boundaries.
     #[must_use]
     pub fn rendezvous_records(&self) -> &[SchedulerRendezvousRecord] {
-        &self.rendezvous_records
+        self.rendezvous_records.as_slice()
     }
 
     /// Returns scheduler-side control applications completed at boundaries.
