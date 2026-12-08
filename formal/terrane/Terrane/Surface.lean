@@ -269,56 +269,96 @@ def components (text : Bytes) : List Bytes :=
 def absolute (text : Bytes) : Bool :=
   text.head? = some 0x2F
 
+/-- Whether path text ends with `/` (requiring the resolved target to be a
+directory per POSIX `path_resolution(7)`). -/
+def trailingSlash (text : Bytes) : Bool :=
+  text.getLast? = some 0x2F
+
 /-- Resolves components against a view's root directory `root`.
 
 `here` is the directory reached so far, as names from `root`; `links` is how
-many more symbolic links may be followed. `.` stays, `..` goes to the parent
-and stays at `root` when already there. A name is looked up in `here`. A
-directory is entered. A file must be the last component. A symbolic link is
-followed wherever it stands, the last component included: its target's
-components are resolved in place of it, from `root` when the target is
-absolute and from `here` otherwise.
+many more symbolic links may be followed; `mustBeDir` tracks whether a trailing
+`/` requires the final target to be a directory (per POSIX `path_resolution(7)`).
+`.` stays, `..` goes to the parent and stays at `root` when already there. A
+name is looked up in `here`. A directory is entered. A file must be the last
+component AND must not have `mustBeDir = true` (trailing `/` on a regular file
+returns `.error .notDirectory`). A symbolic link with an empty target `[]`
+fails with `.error .notFound` (POSIX `ENOENT`); otherwise it is followed
+wherever it stands, the last component included, propagating `mustBeDir` from
+either the caller or a trailing `/` on the final symlink target.
 
 The answer is the place reached, as names from `root`, and the node there.
 Every lookup is made in `root`, so no input reaches a node outside it. -/
-def resolve (root : Node) : Nat → Path → List Bytes → Except ResolveError (Path × Node)
-  | _, here, [] =>
+def resolve (root : Node) : Nat → Bool → Path → List Bytes → Except ResolveError (Path × Node)
+  | _, mustBeDir, here, [] =>
     match Tree.lookup root here with
-    | some node => .ok (here, node)
+    | some (.dir entries) => .ok (here, .dir entries)
+    | some node => if mustBeDir then .error .notDirectory else .ok (here, node)
     | none => .error .notFound
-  | links, here, component :: rest =>
-    if component = dot then resolve root links here rest
-    else if component = dotDot then resolve root links here.dropLast rest
+  | links, mustBeDir, here, component :: rest =>
+    if component = dot then resolve root links mustBeDir here rest
+    else if component = dotDot then resolve root links mustBeDir here.dropLast rest
     else
       match Tree.lookup root (here ++ [component]) with
       | none => .error .notFound
-      | some (.dir _) => resolve root links (here ++ [component]) rest
+      | some (.dir _) => resolve root links mustBeDir (here ++ [component]) rest
       | some (.file executable size content) =>
-        if rest = [] then .ok (here ++ [component], .file executable size content)
+        if rest = [] && !mustBeDir then .ok (here ++ [component], .file executable size content)
         else .error .notDirectory
       | some (.symlink target) =>
-        if links = 0 then .error .tooManyLinks
+        if target.isEmpty then .error .notFound
+        else if links = 0 then .error .tooManyLinks
         else
-          resolve root (links - 1) (if absolute target then [] else here) (components target ++ rest)
-termination_by links _ todo => (links, todo.length)
+          let nextMustBeDir := mustBeDir || (rest.isEmpty && trailingSlash target)
+          resolve root (links - 1) nextMustBeDir (if absolute target then [] else here)
+            (components target ++ rest)
+termination_by links _ _ todo => (links, todo.length)
 
 /-- Whatever a resolution answers is a node of the root it was given, at the
 place it reports. -/
-theorem resolve_inside (root : Node) (links : Nat) (here : Path) (todo : List Bytes) {place : Path}
-    {node : Node} (resolved : resolve root links here todo = .ok (place, node)) :
+theorem resolve_inside (root : Node) (links : Nat) (mustBeDir : Bool) (here : Path)
+    (todo : List Bytes) {place : Path} {node : Node}
+    (resolved : resolve root links mustBeDir here todo = .ok (place, node)) :
     Tree.lookup root place = some node := by
-  fun_induction resolve root links here todo <;> simp_all
+  fun_induction resolve root links mustBeDir here todo <;> simp_all
 
 /-- Resolves path text through a view. The answer is the place reached, as
-names from the tree's root, and the node there. A view whose subdirectory is
-not a directory resolves nothing. -/
+names from the tree's root, and the node there. An empty pathname (`""`) fails
+with `.error .notFound` (POSIX `ENOENT`), and a view whose subdirectory is not
+a directory resolves nothing. -/
 def View.resolve (view : View) (path : Bytes) : Except ResolveError (Path × Node) :=
-  match view.root with
-  | none => .error .notFound
-  | some root =>
-    match Surface.resolve root maxLinks [] (components path) with
-    | .ok (place, node) => .ok (view.subdir ++ place, node)
-    | .error problem => .error problem
+  if path.isEmpty then .error .notFound
+  else
+    match view.root with
+    | none => .error .notFound
+    | some root =>
+      match Surface.resolve root maxLinks (trailingSlash path) [] (components path) with
+      | .ok (place, node) => .ok (view.subdir ++ place, node)
+      | .error problem => .error problem
+
+/-- Resolving an empty pathname `[]` through any view returns `.error .notFound`
+(POSIX `ENOENT`, `path_resolution(7)`). -/
+theorem View.resolve_empty_notFound (view : View) :
+    view.resolve [] = .error .notFound :=
+  rfl
+
+/-- Trailing `/` on a regular file is refused with `.error .notDirectory`
+(per POSIX `path_resolution(7)`). -/
+theorem resolve_trailing_slash_file (root : Node) (links : Nat) (here : Path) (name : Bytes)
+    {executable : Bool} {size : Nat} {content : ContentRef}
+    (notDot : name ≠ dot) (notDotDot : name ≠ dotDot)
+    (isFile : Tree.lookup root (here ++ [name]) = some (.file executable size content)) :
+    resolve root links true here [name] = .error .notDirectory := by
+  simp [resolve, notDot, notDotDot, isFile]
+
+/-- Following a symbolic link with an empty target `[]` fails with
+`.error .notFound` (POSIX `ENOENT`). -/
+theorem resolve_empty_symlink_notFound (root : Node) (links : Nat) (mustBeDir : Bool)
+    (here : Path) (name : Bytes) (rest : List Bytes)
+    (notDot : name ≠ dot) (notDotDot : name ≠ dotDot)
+    (isEmptyLink : Tree.lookup root (here ++ [name]) = some (.symlink [])) :
+    resolve root links mustBeDir here (name :: rest) = .error .notFound := by
+  simp [resolve, notDot, notDotDot, isEmptyLink]
 
 /-- Subtree confinement. Whatever path text a client supplies, and whatever
 symbolic links the tree holds, the node a view resolves lies inside the
@@ -329,20 +369,22 @@ theorem resolve_confined {view : View} {path : Bytes} {place : Path} {node : Nod
   unfold View.resolve at resolved
   split at resolved
   · simp at resolved
-  · next root opened =>
-    split at resolved
-    · next inner found walked =>
-      simp only [Except.ok.injEq, Prod.mk.injEq] at resolved
-      have inside := resolve_inside root maxLinks [] (components path) walked
-      have atRoot : Tree.lookup view.tree view.subdir = some root := by
-        unfold View.root at opened
-        split at opened
-        · next entries isDir => rw [isDir, ← Option.some.inj opened]
-        · simp at opened
-      refine ⟨resolved.1 ▸ List.prefix_append _ _, ?_⟩
-      rw [← resolved.1, ← resolved.2, lookup_append, atRoot]
-      exact inside
+  · split at resolved
     · simp at resolved
+    · next root opened =>
+      split at resolved
+      · next inner found walked =>
+        simp only [Except.ok.injEq, Prod.mk.injEq] at resolved
+        have inside := resolve_inside root maxLinks (trailingSlash path) [] (components path) walked
+        have atRoot : Tree.lookup view.tree view.subdir = some root := by
+          unfold View.root at opened
+          split at opened
+          · next entries isDir => rw [isDir, ← Option.some.inj opened]
+          · simp at opened
+        refine ⟨resolved.1 ▸ List.prefix_append _ _, ?_⟩
+        rw [← resolved.1, ← resolved.2, lookup_append, atRoot]
+        exact inside
+      · simp at resolved
 
 /-- Two trees that hold the same directory at a view's subdirectory resolve
 every path alike through it, up to the node reached: nothing outside the

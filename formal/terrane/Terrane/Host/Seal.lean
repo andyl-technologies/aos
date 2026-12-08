@@ -12,9 +12,14 @@ chunk bodies, keeps the ledger and the leases, and decides what is deleted.
 turns a file the cache has verified into an immutable file under `sealed/`.
 It is the only writer of `sealed/`, `staging/`, and `pending/`, so a fault in
 the larger, network-facing cache cannot put a wrong byte under a sealed name.
-`sealed/` carries mode `0o2750` (setgid `terrane-cache`), and every sealed file
-carries mode `0o440` (`sealedMode`), so `terrane-cached` can open sealed files
-read-only while only `terrane-seal` can create, link, rename, or unlink names.
+`staging/` carries mode `0o2700` (`stagingDirMode`, owned by
+`terrane-seal:terrane-cache` with setgid) so newly created staging files
+inherit group `terrane-cache` at `open(O_CREAT)` — on Linux, directory setgid
+applies on `open(O_CREAT)` / `mkdir`, NOT on `link(2)`. `sealed/` carries mode
+`0o2750` (`sealedDirMode`, owned by `terrane-seal:terrane-cache`) so fan-out
+subdirectories inherit group `terrane-cache` and `terrane-cached` can traverse
+and open sealed files read-only (`0o440`, `sealedMode`), while only
+`terrane-seal` can create, link, rename, or unlink names.
 
 This module fixes the directory layout (`Dir`, the path functions, the file
 modes) and specifies the sealer. A sealed file's content id is `Ident.fileId`
@@ -134,19 +139,26 @@ def Dir.writer : Dir → Program
   | .quarantine => .cached
   | .state => .cached
 
+/-- Mode of the `staging/` directory: owned by `terrane-seal`, group
+`terrane-cache` with setgid (`0o2700`) so newly created staging inodes inherit
+group `terrane-cache` on `open(O_CREAT)` (Linux `link(2)` does NOT change inode
+GID) while denying non-owner access to in-progress files. -/
+def stagingDirMode : Nat := 0o2700
+
 /-- Mode of the `sealed/` directory: owned by `terrane-seal`, group
-`terrane-cache` with setgid (`0o2750`) so newly linked files inherit the
-`terrane-cache` group while only `terrane-seal` can modify the directory. -/
+`terrane-cache` with setgid (`0o2750`) so fan-out subdirectories created under
+`sealed/` inherit group `terrane-cache` and `terrane-cached` can traverse and
+open sealed files read-only while only `terrane-seal` can modify names. -/
 def sealedDirMode : Nat := 0o2750
 
 /-- Mode of a file in `staging/` while it is written. -/
 def stagingMode : Nat := 0o600
 
 /-- Mode of a file in `sealed/`: readable by its owner (`terrane-seal`) and
-the `terrane-cache` group (via the setgid `0o2750` `sealed/` directory), and
-writable by no one (`0o440`). `terrane-cached` opens sealed files read-only
-to hand descriptors to readers and mount overlays; readers receive an open
-descriptor from the cache and never open the path directly. -/
+the `terrane-cache` group (inherited at `open(O_CREAT)` from setgid `0o2700`
+`staging/`), and writable by no one (`0o440`). `terrane-cached` opens sealed
+files read-only to hand descriptors to readers and mount overlays; readers
+receive an open descriptor from the cache and never open the path directly. -/
 def sealedMode : Nat := 0o440
 
 /-- Mode of a chunk body in `chunks/`. -/
@@ -181,14 +193,13 @@ def sealedPathOf (bytes : Bytes) : String :=
 theorem sealedIdHex_length (bytes : Bytes) : (sealedIdHex bytes).length = 64 := by
   simp only [sealedIdHex, Ident.hexEncode_length, Ident.fileId_length]
 
-/-- If BLAKE3 has no collisions, two files with the same 64-hex sealed id have
-the same bytes. -/
-theorem sealedIdHex_injective
-    (blake3 : ∀ x y, Blake3.hash256 x = Blake3.hash256 y → x = y) {a b : Bytes}
-    (same : sealedIdHex a = sealedIdHex b) : a = b := by
+/-- Two files with the same 64-hex sealed id either have the same bytes or
+constructively exhibit a `Blake3Collision`. -/
+theorem sealedIdHex_injective {a b : Bytes} (same : sealedIdHex a = sealedIdHex b) :
+    a = b ∨ Blake3Collision := by
   have h := congrArg Ident.hexDecode same
   simp only [sealedIdHex, Ident.hexDecode_hexEncode, Option.some.injEq] at h
-  exact Ident.fileId_injective blake3 (by cases ha : Ident.fileId a; cases hb : Ident.fileId b; simp_all)
+  exact Ident.fileId_injective (by cases ha : Ident.fileId a; cases hb : Ident.fileId b; simp_all)
 
 /-- Path of a chunk body: `chunks/<aa>/<hex>` for the chunk id's hex digits. -/
 def chunkPath (hex : String) : String :=
@@ -241,6 +252,13 @@ structure File where
   mode : Nat
   /-- Whether the content has been fsynced since it last changed. -/
   synced : Bool
+  /-- Whether the inode's group is `terrane-cache`, inherited at `open(O_CREAT)`
+  from the setgid `0o2700` `staging/` directory (or set via `fchown` prior to
+  `link(2)`). -/
+  cacheGroup : Bool := true
+  /-- Kernel fs-verity digest (`FS_IOC_MEASURE_VERITY`), populated when
+  fs-verity is enabled (`none` until `enableVerity`). -/
+  verityDigest : Option Digest := none
   deriving DecidableEq, Repr
 
 /-- Filesystem fact: a file can be written only while verity is off. -/
@@ -248,9 +266,11 @@ def File.writable (f : File) : Bool :=
   !f.verity
 
 /-- Filesystem fact: verity can be enabled only when no descriptor is open
-for writing. Once it is enabled the kernel opens no new writer. -/
+for writing and fs-verity is not already enabled (`FS_IOC_ENABLE_VERITY`
+returns `EEXIST` on a second call). Once it is enabled the kernel opens no new
+writer. -/
 def File.verityAllowed (f : File) : Bool :=
-  f.writers == 0
+  f.writers == 0 && !f.verity
 
 /-- What the cache asks the sealer to seal: the content id the bytes should
 have and how many bytes there are. -/
@@ -307,8 +327,8 @@ inductive Op (ι : Type) where
   | fsync (name : Nat)
   /-- Measure the file and hard-link it under the claimed id. -/
   | link (name : Nat) (claim : Claim ι)
-  /-- Fsync `sealed/`. -/
-  | fsyncDir
+  /-- Fsync the fan-out subdirectory `sealed/<fan>/`. -/
+  | fsyncDir (fan : String := "")
   /-- Remove the staging name. -/
   | unlink (name : Nat)
   /-- The machine stops. Every writer is gone; a file not fsynced holds the
@@ -317,20 +337,29 @@ inductive Op (ι : Type) where
   | crash (garble : Nat → Bytes) (keep : ι → Bool)
 
 /-- Whether the sealer may link a file under a claim: the file is finished
-(verity on, final mode, fsynced, no writer) and what the sealer measured is
-what the cache claimed. -/
-def linkable (measure : Bytes → ι) (f : File) (claim : Claim ι) : Bool :=
-  f.verity && f.mode == sealedMode && f.synced && f.writers == 0 &&
-    decide (measure f.content = claim.id) && f.content.length == claim.length
+(verity on with matching kernel fs-verity digest, final mode, group
+`terrane-cache`, fsynced, no writer) and what the sealer measured is what the
+cache claimed. -/
+def linkable (measure : Bytes → ι) (f : File) (claim : Claim ι)
+    (verityMeasure : Bytes → Digest := Ident.fileId) : Bool :=
+  f.verity && f.mode == sealedMode && f.cacheGroup && f.synced && f.writers == 0 &&
+    decide (measure f.content = claim.id) && f.content.length == claim.length &&
+    f.verityDigest == some (verityMeasure f.content)
 
 /-- The state after an operation, or `none` when the kernel or the sealer's
-own check refuses it. `measure` computes a file's content id from its bytes.
-A `link` whose name already exists changes nothing and is accepted: the
-other copy won, and the caller's file is the same content. -/
-def apply (measure : Bytes → ι) (s : Fs ι) : Op ι → Option (Fs ι)
+own check refuses it. `measure` computes a file's content id from its bytes,
+`fanoutOf` maps each content id to its fan-out subdirectory name (`fanout`
+on hex strings), and `verityMeasure` computes the kernel fs-verity digest
+recorded on `enableVerity`. `create` inherits `cacheGroup := true` from setgid
+`0o2700` `staging/`, and `fsyncDir fan` makes durable ONLY sealed names whose
+fan-out subdirectory is `fan`. -/
+def apply (measure : Bytes → ι) (s : Fs ι) (op : Op ι)
+    (fanoutOf : ι → String := fun _ => "")
+    (verityMeasure : Bytes → Digest := Ident.fileId) : Option (Fs ι) :=
+  match op with
   | .create name i =>
     if s.staging name = none ∧ s.inode i = none then
-      some { s.setInode i ⟨[], 1, false, stagingMode, false⟩ with
+      some { s.setInode i ⟨[], 1, false, stagingMode, false, true, none⟩ with
         staging := fun k => if k = name then some i else s.staging k }
     else none
   | .write name bytes =>
@@ -347,7 +376,10 @@ def apply (measure : Bytes → ι) (s : Fs ι) : Op ι → Option (Fs ι)
     | none => none
   | .enableVerity name =>
     match s.file name with
-    | some (i, f) => if f.verityAllowed then some (s.setInode i { f with verity := true }) else none
+    | some (i, f) =>
+      if f.verityAllowed then
+        some (s.setInode i { f with verity := true, verityDigest := some (verityMeasure f.content) })
+      else none
     | none => none
   | .chmod name =>
     match s.file name with
@@ -360,7 +392,7 @@ def apply (measure : Bytes → ι) (s : Fs ι) : Op ι → Option (Fs ι)
   | .link name claim =>
     match s.file name with
     | some (i, f) =>
-      if linkable measure f claim then
+      if linkable measure f claim verityMeasure then
         match s.sealed claim.id with
         | some _ => some s
         | none =>
@@ -369,7 +401,9 @@ def apply (measure : Bytes → ι) (s : Fs ι) : Op ι → Option (Fs ι)
             durable := fun n => if n = claim.id then false else s.durable n }
       else none
     | none => none
-  | .fsyncDir => some { s with durable := fun n => (s.sealed n).isSome }
+  | .fsyncDir fan =>
+    some { s with
+      durable := fun n => if fanoutOf n == fan then (s.sealed n).isSome else s.durable n }
   | .unlink name =>
     match s.staging name with
     | some _ => some { s with staging := fun k => if k = name then none else s.staging k }
@@ -377,42 +411,50 @@ def apply (measure : Bytes → ι) (s : Fs ι) : Op ι → Option (Fs ι)
   | .crash garble keep =>
     some { s with
       inode := fun i => (s.inode i).map fun f =>
-        { f with writers := 0, content := if f.synced then f.content else garble i }
+        if f.synced then { f with writers := 0 }
+        else { f with writers := 0, content := garble i, verity := false, verityDigest := none }
       sealed := fun n => if s.durable n || keep n then s.sealed n else none }
 
 /-- The sealer's steps for one request, in order. `name` and `inode` are a
 staging name and an inode number not in use; `source` is what the cache's
-descriptor reads. -/
-def procedure (name inode : Nat) (source : Bytes) (claim : Claim ι) : List (Op ι) :=
+descriptor reads; `fanoutOf` gives the target fan-out subdirectory (`fanout` on
+hex ids) passed to `fsyncDir`. -/
+def procedure (name inode : Nat) (source : Bytes) (claim : Claim ι)
+    (fanoutOf : ι → String := fun _ => "") : List (Op ι) :=
   [.create name inode, .write name (source.take claim.length), .close name, .enableVerity name,
-    .chmod name, .fsync name, .link name claim, .fsyncDir, .unlink name]
+    .chmod name, .fsync name, .link name claim, .fsyncDir (fanoutOf claim.id), .unlink name]
 
 /-- Runs operations in order. A refused operation changes nothing and the run
 continues, as a sealer that fails a step still cleans up. The result lists
 whether each operation was accepted. -/
-def run (measure : Bytes → ι) (s : Fs ι) : List (Op ι) → Fs ι × List Bool
+def run (measure : Bytes → ι) (s : Fs ι) (ops : List (Op ι))
+    (fanoutOf : ι → String := fun _ => "")
+    (verityMeasure : Bytes → Digest := Ident.fileId) : Fs ι × List Bool :=
+  match ops with
   | [] => (s, [])
-  | op :: ops =>
-    match apply measure s op with
-    | some t => let r := run measure t ops; (r.1, true :: r.2)
-    | none => let r := run measure s ops; (r.1, false :: r.2)
+  | op :: rest =>
+    match apply measure s op fanoutOf verityMeasure with
+    | some t => let r := run measure t rest fanoutOf verityMeasure; (r.1, true :: r.2)
+    | none => let r := run measure s rest fanoutOf verityMeasure; (r.1, false :: r.2)
 
 /-- One step of the system: any accepted operation. -/
-def Step (measure : Bytes → ι) (s t : Fs ι) : Prop :=
-  ∃ op, apply measure s op = some t
+def Step (measure : Bytes → ι) (fanoutOf : ι → String := fun _ => "")
+    (verityMeasure : Bytes → Digest := Ident.fileId) (s t : Fs ι) : Prop :=
+  ∃ op, apply measure s op fanoutOf verityMeasure = some t
 
 /-- The states the sealers and crashes can produce from an empty directory. -/
-def Reachable (measure : Bytes → ι) (s : Fs ι) : Prop :=
-  Star (Step measure) Fs.empty s
+def Reachable (measure : Bytes → ι) (s : Fs ι) (fanoutOf : ι → String := fun _ => "")
+    (verityMeasure : Bytes → Digest := Ident.fileId) : Prop :=
+  Star (Step measure fanoutOf verityMeasure) Fs.empty s
 
 /-! ## The invariant -/
 
-/-- What a sealed name promises of its file: verity on, final mode, durable,
-no writer, and content that measures to the name. Content that measures to
-the name is complete: no proper prefix of a file has the file's id. -/
+/-- What a sealed name promises of its file: verity on, final mode (`0o440`),
+group `terrane-cache` (`cacheGroup = true`, inherited from setgid `0o2700`
+`staging/`), durable, no writer, and content that measures to the name. -/
 def Good (measure : Bytes → ι) (name : ι) (f : File) : Prop :=
-  f.verity = true ∧ f.mode = sealedMode ∧ f.synced = true ∧ f.writers = 0 ∧
-    measure f.content = name
+  f.verity = true ∧ f.mode = sealedMode ∧ f.cacheGroup = true ∧ f.synced = true ∧
+    f.writers = 0 ∧ measure f.content = name
 
 /-- Every name in `sealed/` denotes a good file. -/
 def Inv (measure : Bytes → ι) (s : Fs ι) : Prop :=
@@ -448,10 +490,18 @@ theorem Inv.setInode {measure : Bytes → ι} {s : Fs ι} {i : Nat} {f g : File}
   · exact ⟨h, by simp [Fs.setInode, same, hj], good⟩
 
 /-- A file that passes the link check is good under the claimed name. -/
-theorem linkable_good {measure : Bytes → ι} {f : File} {claim : Claim ι}
-    (h : linkable measure f claim = true) : Good measure claim.id f := by
+theorem linkable_good {measure : Bytes → ι} {verityMeasure : Bytes → Digest} {f : File}
+    {claim : Claim ι} (h : linkable measure f claim verityMeasure = true) : Good measure claim.id f := by
   simp only [linkable, Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq] at h
-  exact ⟨h.1.1.1.1.1, h.1.1.1.1.2, h.1.1.1.2, h.1.1.2, h.1.2⟩
+  exact ⟨h.1.1.1.1.1.1.1, h.1.1.1.1.1.1.2, h.1.1.1.1.1.2, h.1.1.1.1.2, h.1.1.1.2, h.1.1.2⟩
+
+/-- A file that passes the link check has its kernel fs-verity digest equal to
+`some (verityMeasure f.content)`. -/
+theorem linkable_verityDigest {measure : Bytes → ι} {verityMeasure : Bytes → Digest} {f : File}
+    {claim : Claim ι} (h : linkable measure f claim verityMeasure = true) :
+    f.verityDigest = some (verityMeasure f.content) := by
+  simp only [linkable, Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq] at h
+  exact h.2
 
 /-- Unfolds an accepted operation into its accepting branches. -/
 local macro "accepted " h:ident : tactic =>
@@ -461,8 +511,9 @@ local macro "accepted " h:ident : tactic =>
     all_goals try cases $h:ident))
 
 /-- Every accepted operation, crashes included, keeps the invariant. -/
-theorem inv_step {measure : Bytes → ι} {s t : Fs ι} {op : Op ι} (inv : Inv measure s)
-    (h : apply measure s op = some t) : Inv measure t := by
+theorem inv_step {measure : Bytes → ι} {fanoutOf : ι → String} {verityMeasure : Bytes → Digest}
+    {s t : Fs ι} {op : Op ι} (inv : Inv measure s)
+    (h : apply measure s op fanoutOf verityMeasure = some t) : Inv measure t := by
   cases op with
   | create name i =>
     accepted h
@@ -481,23 +532,23 @@ theorem inv_step {measure : Bytes → ι} {s t : Fs ι} {op : Op ι} (inv : Inv 
     accepted h
     rename_i i f file ok
     refine inv.setInode (Fs.file_some file).2 fun n good => ?_
-    have := good.2.2.2.1
+    have := good.2.2.2.2.1
     omega
   | enableVerity name =>
     accepted h
     rename_i i f file _
     exact inv.setInode (Fs.file_some file).2 fun n good =>
-      ⟨rfl, good.2.1, good.2.2.1, good.2.2.2.1, good.2.2.2.2⟩
+      ⟨rfl, good.2.1, good.2.2.1, good.2.2.2.1, good.2.2.2.2.1, good.2.2.2.2.2⟩
   | chmod name =>
     accepted h
     rename_i i f file
     exact inv.setInode (Fs.file_some file).2 fun n good =>
-      ⟨good.1, rfl, good.2.2.1, good.2.2.2.1, good.2.2.2.2⟩
+      ⟨good.1, rfl, good.2.2.1, good.2.2.2.1, good.2.2.2.2.1, good.2.2.2.2.2⟩
   | fsync name =>
     accepted h
     rename_i i f file
     exact inv.setInode (Fs.file_some file).2 fun n good =>
-      ⟨good.1, good.2.1, rfl, good.2.2.2.1, good.2.2.2.2⟩
+      ⟨good.1, good.2.1, good.2.2.1, rfl, good.2.2.2.2.1, good.2.2.2.2.2⟩
   | link name claim =>
     accepted h
     · exact inv
@@ -508,7 +559,7 @@ theorem inv_step {measure : Bytes → ι} {s t : Fs ι} {op : Op ι} (inv : Inv 
         exact ⟨f, sealed ▸ (Fs.file_some file).2, same ▸ linkable_good ok⟩
       · simp only [same, ↓reduceIte] at sealed
         exact inv n j sealed
-  | fsyncDir | unlink name =>
+  | fsyncDir _ | unlink name =>
     accepted h
     exact inv
   | crash garble keep =>
@@ -520,8 +571,8 @@ theorem inv_step {measure : Bytes → ι} {s t : Fs ι} {op : Op ι} (inv : Inv 
       · exact sealed
       · simp at sealed
     obtain ⟨f, hj, good⟩ := inv n j before
-    refine ⟨{ f with writers := 0 }, by simp [hj, good.2.2.1], ?_⟩
-    exact ⟨good.1, good.2.1, good.2.2.1, rfl, good.2.2.2.2⟩
+    refine ⟨{ f with writers := 0 }, by simp [hj, good.2.2.2.1], ?_⟩
+    exact ⟨good.1, good.2.1, good.2.2.1, good.2.2.2.1, rfl, good.2.2.2.2.2⟩
 
 omit [DecidableEq ι] in
 /-- The empty directory satisfies the invariant. -/
@@ -531,19 +582,260 @@ theorem empty_inv (measure : Bytes → ι) : Inv measure (Fs.empty : Fs ι) := b
 
 /-- In every reachable state, whatever the interleaving of sealers and
 crashes, every name in `sealed/` denotes a complete, verity-enabled,
-read-only, durable file whose content measures to its name. -/
-theorem reachable_inv {measure : Bytes → ι} {s : Fs ι} (reach : Reachable measure s) :
-    Inv measure s :=
+read-only (`0o440`), `terrane-cache`-group, durable file whose content measures
+to its name. -/
+theorem reachable_inv {measure : Bytes → ι} {fanoutOf : ι → String}
+    {verityMeasure : Bytes → Digest} {s : Fs ι}
+    (reach : Reachable measure s fanoutOf verityMeasure) : Inv measure s :=
   Star.invariant (fun _ _ inv step => step.elim fun _ h => inv_step inv h) reach
     (empty_inv measure)
+
+/-! ## Kernel fs-verity digest binding -/
+
+/-- A file's `verityDigest` matches its content whenever fs-verity is enabled. -/
+def VerityMatched (verityMeasure : Bytes → Digest) (f : File) : Prop :=
+  f.verity = true → f.verityDigest = some (verityMeasure f.content)
+
+/-- Every inode on disk satisfies `VerityMatched`: whenever fs-verity is enabled,
+its `verityDigest` equals `some (verityMeasure f.content)`. -/
+def KernelVerityMatched (verityMeasure : Bytes → Digest) (s : Fs ι) : Prop :=
+  ∀ i f, s.inode i = some f → VerityMatched verityMeasure f
+
+/-- Every accepted sealer operation (including crashes) preserves
+`KernelVerityMatched` across all inodes on disk. -/
+theorem kernelVerityMatched_step {measure : Bytes → ι} {fanoutOf : ι → String}
+    {verityMeasure : Bytes → Digest} {s t : Fs ι} {op : Op ι}
+    (km : KernelVerityMatched verityMeasure s)
+    (h : apply measure s op fanoutOf verityMeasure = some t) :
+    KernelVerityMatched verityMeasure t := by
+  cases op with
+  | create name i =>
+    accepted h
+    intro j g hj
+    by_cases same : j = i
+    · subst same
+      simp only [Fs.setInode, ↓reduceIte, Option.some.injEq] at hj
+      subst hj
+      intro hVer; simp at hVer
+    · simp only [Fs.setInode, same, ↓reduceIte] at hj
+      exact km j g hj
+  | write name bytes =>
+    accepted h
+    rename_i i f file ok
+    intro j g hj
+    by_cases same : j = i
+    · subst same
+      simp only [Fs.setInode, ↓reduceIte, Option.some.injEq] at hj
+      subst hj
+      intro hVer
+      simp [File.writable] at ok
+      simp [ok.1] at hVer
+    · simp only [Fs.setInode, same, ↓reduceIte] at hj
+      exact km j g hj
+  | close name =>
+    accepted h
+    rename_i i f file _
+    intro j g hj
+    by_cases same : j = i
+    · subst same
+      simp only [Fs.setInode, ↓reduceIte, Option.some.injEq] at hj
+      subst hj
+      exact km j f (Fs.file_some file).2
+    · simp only [Fs.setInode, same, ↓reduceIte] at hj
+      exact km j g hj
+  | enableVerity name =>
+    accepted h
+    rename_i i f file _
+    intro j g hj
+    by_cases same : j = i
+    · subst same
+      simp only [Fs.setInode, ↓reduceIte, Option.some.injEq] at hj
+      subst hj
+      intro _; rfl
+    · simp only [Fs.setInode, same, ↓reduceIte] at hj
+      exact km j g hj
+  | chmod name =>
+    accepted h
+    rename_i i f file
+    intro j g hj
+    by_cases same : j = i
+    · subst same
+      simp only [Fs.setInode, ↓reduceIte, Option.some.injEq] at hj
+      subst hj
+      exact km j f (Fs.file_some file).2
+    · simp only [Fs.setInode, same, ↓reduceIte] at hj
+      exact km j g hj
+  | fsync name =>
+    accepted h
+    rename_i i f file
+    intro j g hj
+    by_cases same : j = i
+    · subst same
+      simp only [Fs.setInode, ↓reduceIte, Option.some.injEq] at hj
+      subst hj
+      exact km j f (Fs.file_some file).2
+    · simp only [Fs.setInode, same, ↓reduceIte] at hj
+      exact km j g hj
+  | link name claim =>
+    accepted h
+    · exact km
+    · exact km
+  | fsyncDir _ | unlink _ =>
+    accepted h
+    exact km
+  | crash garble keep =>
+    accepted h
+    intro j g hj
+    simp only [Option.map_eq_some_iff] at hj
+    obtain ⟨f, hf, rfl⟩ := hj
+    cases hSync : f.synced
+    · intro hVer; simp at hVer
+    · intro hVer
+      simp only [↓reduceIte] at hVer ⊢
+      exact km j f hf hVer
+
+/-- Every state reachable by sealer operations and crashes satisfies
+`KernelVerityMatched` across all inodes on disk (unsynced files rolled back by
+`.crash` lose both `verity` and `verityDigest`). -/
+theorem reachable_kernelVerityMatched {measure : Bytes → ι} {fanoutOf : ι → String}
+    {verityMeasure : Bytes → Digest} {s : Fs ι}
+    (reach : Reachable measure s fanoutOf verityMeasure) :
+    KernelVerityMatched verityMeasure s :=
+  Star.invariant (fun _ _ km step => step.elim fun _ h => kernelVerityMatched_step km h)
+    reach (fun _ _ h => by simp [Fs.empty] at h)
+
+/-- Every sealed name denotes an inode whose fs-verity is enabled and whose
+kernel fs-verity digest equals `some (verityMeasure f.content)`. -/
+def VerityBound (verityMeasure : Bytes → Digest) (s : Fs ι) : Prop :=
+  ∀ n i, s.sealed n = some i →
+    ∃ f, s.inode i = some f ∧ f.verity = true ∧ f.verityDigest = some (verityMeasure f.content)
+
+/-- Every accepted sealer operation (including crashes) preserves `VerityBound`
+when `Inv` holds. -/
+theorem verityBound_step {measure : Bytes → ι} {fanoutOf : ι → String}
+    {verityMeasure : Bytes → Digest} {s t : Fs ι} {op : Op ι}
+    (inv : Inv measure s) (bound : VerityBound verityMeasure s)
+    (h : apply measure s op fanoutOf verityMeasure = some t) :
+    VerityBound verityMeasure t := by
+  cases op with
+  | create name i =>
+    accepted h
+    rename_i fresh
+    intro n j sealed
+    obtain ⟨f, hj, hVer, hDig⟩ := bound n j sealed
+    have differ : j ≠ i := fun eq => by simp [eq, fresh.2] at hj
+    exact ⟨f, by simp [Fs.setInode, differ, hj], hVer, hDig⟩
+  | write name bytes =>
+    accepted h
+    rename_i i f file ok
+    intro n j sealed
+    obtain ⟨g, hj, hVer, hDig⟩ := bound n j sealed
+    by_cases same : j = i
+    · subst same
+      have hEq : g = f := by
+        have hFile := (Fs.file_some file).2
+        rw [hj] at hFile
+        exact Option.some.inj hFile
+      subst hEq
+      simp [File.writable, hVer] at ok
+    · exact ⟨g, by simp [Fs.setInode, same, hj], hVer, hDig⟩
+  | close name =>
+    accepted h
+    rename_i i f file ok
+    intro n j sealed
+    obtain ⟨g, hj, good⟩ := inv n j sealed
+    obtain ⟨g', hj', hVer, hDig⟩ := bound n j sealed
+    by_cases same : j = i
+    · subst same
+      have hFile := (Fs.file_some file).2
+      rw [hj] at hFile
+      cases hFile
+      have := good.2.2.2.2.1
+      omega
+    · exact ⟨g', by simp [Fs.setInode, same, hj'], hVer, hDig⟩
+  | enableVerity name =>
+    accepted h
+    rename_i i f file _
+    intro n j sealed
+    obtain ⟨g, hj, hVer, hDig⟩ := bound n j sealed
+    by_cases same : j = i
+    · subst same
+      exact ⟨{ f with verity := true, verityDigest := some (verityMeasure f.content) },
+        by simp [Fs.setInode], rfl, rfl⟩
+    · exact ⟨g, by simp [Fs.setInode, same, hj], hVer, hDig⟩
+  | chmod name =>
+    accepted h
+    rename_i i f file
+    intro n j sealed
+    obtain ⟨g, hj, hVer, hDig⟩ := bound n j sealed
+    by_cases same : j = i
+    · subst same
+      have hFile := (Fs.file_some file).2
+      rw [hj] at hFile
+      cases hFile
+      exact ⟨{ f with mode := sealedMode }, by simp [Fs.setInode], hVer, hDig⟩
+    · exact ⟨g, by simp [Fs.setInode, same, hj], hVer, hDig⟩
+  | fsync name =>
+    accepted h
+    rename_i i f file
+    intro n j sealed
+    obtain ⟨g, hj, hVer, hDig⟩ := bound n j sealed
+    by_cases same : j = i
+    · subst same
+      have hFile := (Fs.file_some file).2
+      rw [hj] at hFile
+      cases hFile
+      exact ⟨{ f with synced := true }, by simp [Fs.setInode], hVer, hDig⟩
+    · exact ⟨g, by simp [Fs.setInode, same, hj], hVer, hDig⟩
+  | link name claim =>
+    accepted h
+    · exact bound
+    · rename_i i f file ok _ _
+      intro n j sealed
+      by_cases same : n = claim.id
+      · simp only [same, ↓reduceIte, Option.some.injEq] at sealed
+        exact ⟨f, sealed ▸ (Fs.file_some file).2, (linkable_good ok).1, linkable_verityDigest ok⟩
+      · simp only [same, ↓reduceIte] at sealed
+        exact bound n j sealed
+  | fsyncDir _ | unlink name =>
+    accepted h
+    exact bound
+  | crash garble keep =>
+    accepted h
+    intro n j sealed
+    have before : s.sealed n = some j := by
+      dsimp only at sealed
+      split at sealed
+      · exact sealed
+      · simp at sealed
+    obtain ⟨f, hj, good⟩ := inv n j before
+    obtain ⟨g, hj', hVer, hDig⟩ := bound n j before
+    rw [hj] at hj'
+    cases hj'
+    exact ⟨{ f with writers := 0 }, by simp [hj, good.2.2.2.1], hVer, hDig⟩
+
+/-- In every reachable state, every sealed name denotes a verity-enabled file
+whose kernel fs-verity digest matches `verityMeasure f.content`. -/
+theorem verityBound_reachable {measure : Bytes → ι} {fanoutOf : ι → String}
+    {verityMeasure : Bytes → Digest} {s : Fs ι}
+    (reach : Reachable measure s fanoutOf verityMeasure) : VerityBound verityMeasure s := by
+  have both : Inv measure s ∧ VerityBound verityMeasure s :=
+    Star.invariant (inv := fun t => Inv measure t ∧ VerityBound verityMeasure t)
+      (fun _ _ ⟨hInv, hBound⟩ step =>
+        step.elim fun _ h => ⟨inv_step hInv h, verityBound_step hInv hBound h⟩)
+      reach
+      ⟨empty_inv measure, fun _ _ h => by simp [Fs.empty] at h⟩
+  exact both.2
 
 /-! ## Sealed names are never replaced or modified -/
 
 /-- A sealed name keeps denoting the same inode through every operation. The
 one exception is a crash before the directory fsync, which may remove the
 name; a name that was durable survives crashes too. -/
-theorem sealed_name_stable {measure : Bytes → ι} {s t : Fs ι} {op : Op ι} {n : ι} {i : Nat}
-    (h : apply measure s op = some t) (sealed : s.sealed n = some i) :
+theorem sealed_name_stable {measure : Bytes → ι} {fanoutOf : ι → String}
+    {verityMeasure : Bytes → Digest} {s t : Fs ι} {op : Op ι}
+    {n : ι} {i : Nat} (h : apply measure s op fanoutOf verityMeasure = some t)
+    (sealed : s.sealed n = some i) :
     t.sealed n = some i ∨
       (t.sealed n = none ∧ s.durable n = false ∧ ∃ garble keep, op = .crash garble keep) := by
   cases op with
@@ -567,9 +859,11 @@ theorem sealed_name_stable {measure : Bytes → ι} {s t : Fs ι} {op : Op ι} {
 /-- The bytes under a sealed name never change. Before and after any
 operation the file a name denotes measures to that name, so when `measure`
 has no collisions the bytes are the same bytes. -/
-theorem sealed_content_stable {measure : Bytes → ι} {s t : Fs ι} {op : Op ι} {n : ι}
-    {i j : Nat} {f g : File} (collisionFree : ∀ a b, measure a = measure b → a = b)
-    (inv : Inv measure s) (h : apply measure s op = some t)
+theorem sealed_content_stable {measure : Bytes → ι} {fanoutOf : ι → String}
+    {verityMeasure : Bytes → Digest} {s t : Fs ι}
+    {op : Op ι} {n : ι} {i j : Nat} {f g : File}
+    (collisionFree : ∀ a b, measure a = measure b → a = b)
+    (inv : Inv measure s) (h : apply measure s op fanoutOf verityMeasure = some t)
     (before : s.sealed n = some i) (file : s.inode i = some f)
     (after : t.sealed n = some j) (file' : t.inode j = some g) : g.content = f.content := by
   obtain ⟨f₀, present, good⟩ := inv n i before
@@ -578,14 +872,16 @@ theorem sealed_content_stable {measure : Bytes → ι} {s t : Fs ι} {op : Op ι
   rw [file'] at present'
   cases present
   cases present'
-  exact collisionFree _ _ (good'.2.2.2.2.trans good.2.2.2.2.symm)
+  exact collisionFree _ _ (good'.2.2.2.2.2.trans good.2.2.2.2.2.symm)
 
 /-- A good file stays good, with the same bytes, through every operation and
 every crash, whether or not any name still denotes it. This is what a reader
 holding an open descriptor relies on: renaming or unlinking the name changes
 no inode, and nothing can write a verity-enabled file. -/
-theorem good_stable {measure : Bytes → ι} {s t : Fs ι} {op : Op ι} {n : ι} {i : Nat} {f : File}
-    (h : apply measure s op = some t) (present : s.inode i = some f) (good : Good measure n f) :
+theorem good_stable {measure : Bytes → ι} {fanoutOf : ι → String}
+    {verityMeasure : Bytes → Digest} {s t : Fs ι} {op : Op ι}
+    {n : ι} {i : Nat} {f : File} (h : apply measure s op fanoutOf verityMeasure = some t)
+    (present : s.inode i = some f) (good : Good measure n f) :
     ∃ g, t.inode i = some g ∧ Good measure n g ∧ g.content = f.content := by
   have set : ∀ {j : Nat} {g : File}, (j = i → Good measure n g ∧ g.content = f.content) →
       ∃ g', (s.setInode j g).inode i = some g' ∧ Good measure n g' ∧ g'.content = f.content := by
@@ -614,38 +910,54 @@ theorem good_stable {measure : Bytes → ι} {s t : Fs ι} {op : Op ι} {n : ι}
     rename_i j g file ok
     refine set fun same => ?_
     obtain rfl := fileOf file same
-    have := good.2.2.2.1
+    have := good.2.2.2.2.1
     omega
   | enableVerity name =>
     accepted h
     rename_i j g file _
     refine set fun same => ?_
     obtain rfl := fileOf file same
-    exact ⟨⟨rfl, good.2.1, good.2.2.1, good.2.2.2.1, good.2.2.2.2⟩, rfl⟩
+    exact ⟨⟨rfl, good.2.1, good.2.2.1, good.2.2.2.1, good.2.2.2.2.1, good.2.2.2.2.2⟩, rfl⟩
   | chmod name =>
     accepted h
     rename_i j g file
     refine set fun same => ?_
     obtain rfl := fileOf file same
-    exact ⟨⟨good.1, rfl, good.2.2.1, good.2.2.2.1, good.2.2.2.2⟩, rfl⟩
+    exact ⟨⟨good.1, rfl, good.2.2.1, good.2.2.2.1, good.2.2.2.2.1, good.2.2.2.2.2⟩, rfl⟩
   | fsync name =>
     accepted h
     rename_i j g file
     refine set fun same => ?_
     obtain rfl := fileOf file same
-    exact ⟨⟨good.1, good.2.1, rfl, good.2.2.2.1, good.2.2.2.2⟩, rfl⟩
+    exact ⟨⟨good.1, good.2.1, good.2.2.1, rfl, good.2.2.2.2.1, good.2.2.2.2.2⟩, rfl⟩
   | crash garble keep =>
     accepted h
-    exact ⟨{ f with writers := 0 }, by simp [present, good.2.2.1],
-      ⟨good.1, good.2.1, good.2.2.1, rfl, good.2.2.2.2⟩, rfl⟩
+    exact ⟨{ f with writers := 0 }, by simp [present, good.2.2.2.1],
+      ⟨good.1, good.2.1, good.2.2.1, good.2.2.2.1, rfl, good.2.2.2.2.2⟩, rfl⟩
   | _ =>
     accepted h
     all_goals exact ⟨f, present, good, rfl⟩
 
+/-- Fsyncing fan-out subdirectory `fan` makes durable ONLY sealed names in
+`sealed/<fan>/`; names in any other fan-out subdirectory keep their prior
+durability status. -/
+theorem fsyncDir_only_fanout {measure : Bytes → ι} {fanoutOf : ι → String}
+    {verityMeasure : Bytes → Digest} {s t : Fs ι}
+    {fan : String} (h : apply measure s (.fsyncDir fan) fanoutOf verityMeasure = some t) :
+    (∀ n, fanoutOf n = fan → t.durable n = (s.sealed n).isSome) ∧
+      (∀ n, fanoutOf n ≠ fan → t.durable n = s.durable n) := by
+  simp only [apply, Option.some.injEq] at h
+  subst h
+  constructor
+  · intro n hEq; simp [hEq]
+  · intro n hNe; simp [hNe]
+
 /-- A crash adds no sealed name. With `inv_step`, the names that remain are
 good, so what a crash interrupts is visible only in `staging/`. -/
-theorem crash_only_removes {measure : Bytes → ι} {s t : Fs ι} {garble : Nat → Bytes}
-    {keep : ι → Bool} (h : apply measure s (.crash garble keep) = some t) {n : ι} {i : Nat}
+theorem crash_only_removes {measure : Bytes → ι} {fanoutOf : ι → String}
+    {verityMeasure : Bytes → Digest} {s t : Fs ι}
+    {garble : Nat → Bytes} {keep : ι → Bool}
+    (h : apply measure s (.crash garble keep) fanoutOf verityMeasure = some t) {n : ι} {i : Nat}
     (sealed : t.sealed n = some i) : s.sealed n = some i := by
   accepted h
   dsimp only at sealed
@@ -657,11 +969,12 @@ theorem crash_only_removes {measure : Bytes → ι} {s t : Fs ι} {garble : Nat 
 
 /-- A claim whose id or length differs from what the sealer measured is
 refused: it never produces a sealed name. -/
-theorem link_refuses_false_claim {measure : Bytes → ι} {s : Fs ι} {name i : Nat} {f : File}
-    {claim : Claim ι} (file : s.file name = some (i, f))
+theorem link_refuses_false_claim {measure : Bytes → ι} {fanoutOf : ι → String}
+    {verityMeasure : Bytes → Digest} {s : Fs ι}
+    {name i : Nat} {f : File} {claim : Claim ι} (file : s.file name = some (i, f))
     (false_claim : measure f.content ≠ claim.id ∨ f.content.length ≠ claim.length) :
-    apply measure s (.link name claim) = none := by
-  have refused : linkable measure f claim = false := by
+    apply measure s (.link name claim) fanoutOf verityMeasure = none := by
+  have refused : linkable measure f claim verityMeasure = false := by
     cases false_claim with
     | inl id => simp [linkable, id]
     | inr length => simp [linkable, length]
@@ -672,10 +985,11 @@ If the name was absent it now denotes this sealer's file; if it was present
 it denotes the same file as before. So any number of sealers of one content,
 interleaved in any way, all succeed and leave exactly one file under the
 name. -/
-theorem link_succeeds {measure : Bytes → ι} {s : Fs ι} {name i : Nat} {f : File}
-    {claim : Claim ι} (file : s.file name = some (i, f))
-    (ok : linkable measure f claim = true) :
-    ∃ t, apply measure s (.link name claim) = some t ∧
+theorem link_succeeds {measure : Bytes → ι} {fanoutOf : ι → String}
+    {verityMeasure : Bytes → Digest} {s : Fs ι}
+    {name i : Nat} {f : File} {claim : Claim ι} (file : s.file name = some (i, f))
+    (ok : linkable measure f claim verityMeasure = true) :
+    ∃ t, apply measure s (.link name claim) fanoutOf verityMeasure = some t ∧
       t.sealed claim.id = some ((s.sealed claim.id).getD i) := by
   cases present : s.sealed claim.id with
   | some j => exact ⟨s, by simp [apply, file, ok, present], by simp [present]⟩
@@ -683,13 +997,16 @@ theorem link_succeeds {measure : Bytes → ι} {s : Fs ι} {name i : Nat} {f : F
 
 /-- The nine steps, run by a sealer on a fresh staging name and inode with a
 claim that matches the source, are all accepted. Afterwards the claimed name
-is present and durable, it denotes the file that was there before if there
-was one and this sealer's file otherwise, and the staging name is gone. -/
-theorem seal_succeeds {measure : Bytes → ι} {s : Fs ι} {name i : Nat} {source : Bytes}
-    {claim : Claim ι} (freshName : s.staging name = none) (freshInode : s.inode i = none)
+is present and durable (via `fsyncDir (fanoutOf claim.id)`), it denotes the
+file that was there before if there was one and this sealer's file otherwise,
+and the staging name is gone. -/
+theorem seal_succeeds {measure : Bytes → ι} {fanoutOf : ι → String}
+    {verityMeasure : Bytes → Digest} {s : Fs ι}
+    {name i : Nat} {source : Bytes} {claim : Claim ι}
+    (freshName : s.staging name = none) (freshInode : s.inode i = none)
     (honest : measure (source.take claim.length) = claim.id)
     (length : claim.length ≤ source.length) :
-    let r := run measure s (procedure name i source claim)
+    let r := run measure s (procedure name i source claim fanoutOf) fanoutOf verityMeasure
     r.2.all id = true ∧ r.1.sealed claim.id = some ((s.sealed claim.id).getD i) ∧
       r.1.durable claim.id = true ∧ r.1.staging name = none := by
   have taken : (source.take claim.length).length = claim.length := by
@@ -701,10 +1018,12 @@ theorem seal_succeeds {measure : Bytes → ι} {s : Fs ι} {name i : Nat} {sourc
 /-- Run with a claim whose id is not that of the bytes copied, the steps
 leave `sealed/` exactly as it was: the link step is refused and the staging
 file is removed. -/
-theorem seal_false_claim {measure : Bytes → ι} {s : Fs ι} {name i : Nat} {source : Bytes}
-    {claim : Claim ι} (freshName : s.staging name = none) (freshInode : s.inode i = none)
+theorem seal_false_claim {measure : Bytes → ι} {fanoutOf : ι → String}
+    {verityMeasure : Bytes → Digest} {s : Fs ι}
+    {name i : Nat} {source : Bytes} {claim : Claim ι}
+    (freshName : s.staging name = none) (freshInode : s.inode i = none)
     (dishonest : measure (source.take claim.length) ≠ claim.id) :
-    let r := run measure s (procedure name i source claim)
+    let r := run measure s (procedure name i source claim fanoutOf) fanoutOf verityMeasure
     r.1.sealed = s.sealed ∧ r.1.staging name = none := by
   simp [procedure, run, apply, Fs.file, Fs.setInode, File.writable, File.verityAllowed,
     linkable, freshName, freshInode, dishonest]

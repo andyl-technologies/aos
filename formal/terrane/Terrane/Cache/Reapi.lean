@@ -539,53 +539,182 @@ structure ActionOutputs where
   outputTrees : List BlobDigest
   deriving DecidableEq, Repr
 
+/-- Helper: expands one frontier level by reading each blob and collecting its
+`children`, failing closed (`none`) if any frontier blob is unreadable. -/
+def expandFrontier (store : Store) (children : Bytes → List BlobDigest) :
+    List BlobDigest → Option (List BlobDigest)
+  | [] => some []
+  | d :: rest =>
+    match readBlob store d, expandFrontier store children rest with
+    | some bytes, some more => some (children bytes ++ more)
+    | _, _ => none
+
 /-- Expands a frontier of `Tree` / `Directory` proto digests up to `depth`
-levels, collecting every proto digest and every file and subdirectory digest
-extracted by `children`. -/
+levels, failing closed (`none`) if any frontier digest is unreadable OR if at
+`depth = 0` any frontier digest still has non-empty `children` (closing silent
+depth-truncation holes). -/
 def expandTrees (store : Store) (children : Bytes → List BlobDigest) :
-    Nat → List BlobDigest → List BlobDigest
-  | 0, frontier => frontier
+    Nat → List BlobDigest → Option (List BlobDigest)
+  | 0, frontier =>
+    match expandFrontier store children frontier with
+    | some [] => some frontier
+    | _ => none
   | depth + 1, frontier =>
-    frontier ++ expandTrees store children depth (frontier.flatMap fun d =>
-      match readBlob store d with
-      | some bytes => children bytes
-      | none => [])
+    match expandFrontier store children frontier with
+    | none => none
+    | some next =>
+      (expandTrees store children depth next).map (frontier ++ ·)
 
 /-- The transitive set of all CAS digests required by an `ActionResult`:
 every direct output blob, every `output_directories` `Tree`/`Directory` digest,
-and every nested file and subdirectory digest reachable within `depth`. -/
+and every nested file and subdirectory digest reachable from them. Fails closed
+(`none`) if any referenced tree/directory is unreadable or exceeds `depth`. -/
 def transitiveOutputs (store : Store) (direct : Bytes → ActionOutputs)
-    (children : Bytes → List BlobDigest) (depth : Nat) (result : Bytes) : List BlobDigest :=
+    (children : Bytes → List BlobDigest) (depth : Nat) (result : Bytes) :
+    Option (List BlobDigest) :=
   let out := direct result
-  out.directBlobs ++ expandTrees store children depth out.outputTrees
+  (expandTrees store children depth out.outputTrees).map (out.directBlobs ++ ·)
 
-/-- Every frontier digest is included in `expandTrees`. -/
-theorem mem_expandTrees_self (store : Store) (children : Bytes → List BlobDigest)
-    (depth : Nat) {frontier : List BlobDigest} {d : BlobDigest} (listed : d ∈ frontier) :
-    d ∈ expandTrees store children depth frontier := by
-  cases depth with
-  | zero => exact listed
-  | succ _ => exact List.mem_append_left _ listed
+/-- Transitive reachability of CAS blobs through `output_directories` trees to
+arbitrary depth. -/
+inductive ReachableOutput (store : Store) (children : Bytes → List BlobDigest)
+    (roots : List BlobDigest) : BlobDigest → Prop where
+  | root {d : BlobDigest} : d ∈ roots → ReachableOutput store children roots d
+  | step {p child : BlobDigest} {bytes : Bytes} :
+      ReachableOutput store children roots p →
+      readBlob store p = some bytes →
+      child ∈ children bytes →
+      ReachableOutput store children roots child
 
-/-- Every child of a readable directory in the frontier is included when
-`depth > 0`. -/
-theorem mem_expandTrees_child (store : Store) (children : Bytes → List BlobDigest)
-    (depth : Nat) {frontier : List BlobDigest} {dirDigest child : BlobDigest} {bytes : Bytes}
-    (listed : dirDigest ∈ frontier) (readable : readBlob store dirDigest = some bytes)
-    (inDir : child ∈ children bytes) :
-    child ∈ expandTrees store children (depth + 1) frontier := by
-  refine List.mem_append_right _ (mem_expandTrees_self store children depth ?_)
-  exact List.mem_flatMap.mpr ⟨dirDigest, listed, by simpa [readable] using inDir⟩
+private theorem expandFrontier_spec {store : Store} {children : Bytes → List BlobDigest}
+    {frontier next : List BlobDigest}
+    (h : expandFrontier store children frontier = some next) :
+    (∀ d ∈ frontier, ∃ bytes, readBlob store d = some bytes ∧
+      ∀ c ∈ children bytes, c ∈ next) := by
+  induction frontier generalizing next with
+  | nil => intro d hd; cases hd
+  | cons d rest ih =>
+    unfold expandFrontier at h
+    cases hRead : readBlob store d with
+    | none => simp [hRead] at h
+    | some bytes =>
+      cases hRest : expandFrontier store children rest with
+      | none => simp [hRead, hRest] at h
+      | some more =>
+        simp only [hRead, hRest, Option.some.injEq] at h
+        subst h
+        intro x hx
+        rcases List.mem_cons.mp hx with rfl | hInRest
+        · exact ⟨bytes, hRead, fun c hc => List.mem_append_left _ hc⟩
+        · obtain ⟨b', hR', hSub⟩ := ih hRest x hInRest
+          exact ⟨b', hR', fun c hc => List.mem_append_right _ (hSub c hc)⟩
 
-/-- The result served for an action: the stored result, when every output
-digest it names (transitively, including files and subdirectories inside
-`output_directories`' `Tree`/`Directory` protos) can be served. `outputs` is
-the gateway's transitive extraction of the digests an `ActionResult` needs. -/
-def getActionResult (outputs : Bytes → List BlobDigest) (store : Store) (action : BlobDigest) :
-    Option Bytes :=
+/-- If `expandTrees` returns `some acc`, then EVERY blob transitively reachable
+from `frontier` to arbitrary depth is contained in `acc` and readable in
+`store`. -/
+theorem expandTrees_complete {store : Store} {children : Bytes → List BlobDigest}
+    {depth : Nat} {frontier acc : List BlobDigest}
+    (h : expandTrees store children depth frontier = some acc) :
+    (∀ d ∈ frontier, d ∈ acc) ∧
+      ∀ d, ReachableOutput store children frontier d → d ∈ acc ∧ (readBlob store d).isSome = true := by
+  induction depth generalizing frontier acc with
+  | zero =>
+    unfold expandTrees at h
+    cases hFront : expandFrontier store children frontier with
+    | none => simp [hFront] at h
+    | some next =>
+      cases next with
+      | cons _ _ => simp [hFront] at h
+      | nil =>
+        simp only [hFront, Option.some.injEq] at h
+        subst h
+        have hRead := expandFrontier_spec hFront
+        refine ⟨fun _ hd => hd, fun d hReach => ?_⟩
+        induction hReach with
+        | root hd =>
+          obtain ⟨bytes, hR, _⟩ := hRead _ hd
+          exact ⟨hd, by simp [hR]⟩
+        | step _ hReadP hChild ih =>
+          obtain ⟨bytes, hR, hEmpty⟩ := hRead _ ih.1
+          rw [hReadP] at hR
+          cases hR
+          exact absurd (hEmpty _ hChild) (by simp)
+  | succ k ih =>
+    unfold expandTrees at h
+    cases hFront : expandFrontier store children frontier with
+    | none => simp [hFront] at h
+    | some next =>
+      simp only [hFront] at h
+      obtain ⟨rest, hRec, hEq⟩ := Option.map_eq_some_iff.mp h
+      subst hEq
+      have hRead := expandFrontier_spec hFront
+      obtain ⟨hNextIn, hNextComplete⟩ := ih hRec
+      refine ⟨fun _ hd => List.mem_append_left _ hd, fun d hReach => ?_⟩
+      induction hReach with
+      | root hd =>
+        obtain ⟨bytes, hR, _⟩ := hRead _ hd
+        exact ⟨List.mem_append_left _ hd, by simp [hR]⟩
+      | step hReachP hReadP hChild ihStep =>
+        cases hReachP with
+        | root hp =>
+          obtain ⟨bytes, hR, hSub⟩ := hRead _ hp
+          rw [hReadP] at hR
+          cases hR
+          have hInNext := hSub _ hChild
+          obtain ⟨hInRest, hRChild⟩ := hNextComplete _ (.root hInNext)
+          exact ⟨List.mem_append_right _ hInRest, hRChild⟩
+        | step hReachPP hReadPP hChildP =>
+          -- Every step past a root reaches `next` at depth 1 and stays inside `ReachableOutput next`
+          have hReachNext : ∀ x, ReachableOutput store children frontier x →
+              x ∈ frontier ∨ ReachableOutput store children next x := by
+            intro x hx
+            induction hx with
+            | root hr => exact .inl hr
+            | step _ hRp hCp ihx =>
+              rcases ihx with hInF | hInN
+              · obtain ⟨b0, hR0, hSub0⟩ := hRead _ hInF
+                rw [hRp] at hR0
+                cases hR0
+                exact .inr (.root (hSub0 _ hCp))
+              · exact .inr (.step hInN hRp hCp)
+          rcases hReachNext _ (.step hReachPP hReadPP hChildP) with hInF | hInN
+          · obtain ⟨b0, hR0, hSub0⟩ := hRead _ hInF
+            rw [hReadP] at hR0
+            cases hR0
+            obtain ⟨hInRest, hRChild⟩ := hNextComplete _ (.root (hSub0 _ hChild))
+            exact ⟨List.mem_append_right _ hInRest, hRChild⟩
+          · obtain ⟨hInRest, hRChild⟩ := hNextComplete _ (.step hInN hReadP hChild)
+            exact ⟨List.mem_append_right _ hInRest, hRChild⟩
+
+/-- At `depth = 0`, `expandTrees` fails closed (`none`) if any frontier digest
+still has non-empty children. -/
+theorem expandTrees_depth_zero_fails {store : Store} {children : Bytes → List BlobDigest}
+    {frontier : List BlobDigest} {d child : BlobDigest} {bytes : Bytes}
+    (hd : d ∈ frontier) (hRead : readBlob store d = some bytes) (hChild : child ∈ children bytes) :
+    expandTrees store children 0 frontier = none := by
+  unfold expandTrees
+  cases hFront : expandFrontier store children frontier with
+  | none => rfl
+  | some next =>
+    cases next with
+    | cons _ _ => rfl
+    | nil =>
+      obtain ⟨b', hR', hSub⟩ := expandFrontier_spec hFront d hd
+      rw [hRead] at hR'
+      cases hR'
+      exact absurd (hSub child hChild) (by simp)
+
+/-- The result served for an action: the stored result, when `outputs` succeeds
+(does not hit a missing or over-deep directory tree) and every output digest it
+names can be served. -/
+def getActionResult (outputs : Bytes → Option (List BlobDigest)) (store : Store)
+    (action : BlobDigest) : Option Bytes :=
   match store.result action.alg action.hash with
   | some result =>
-    if (outputs result).all fun digest => (readBlob store digest).isSome then some result else none
+    match outputs result with
+    | some needed =>
+      if needed.all fun digest => (readBlob store digest).isSome then some result else none
+    | none => none
   | none => none
 
 /-- Bytes that are served are the bytes asked for: they hash to the digest's
@@ -613,60 +742,63 @@ theorem mem_findMissing (store : Store) (digests : List BlobDigest) (digest : Bl
     digest ∈ findMissing store digests ↔ digest ∈ digests ∧ readBlob store digest = none := by
   simp [findMissing]
 
-/-- A served result has every output present: each digest it names can be
-read at the moment the result is served. -/
-theorem getActionResult_complete {outputs : Bytes → List BlobDigest} {store : Store}
+/-- A served result has every output present: `outputs` succeeded and each
+digest it names can be read at the moment the result is served. -/
+theorem getActionResult_complete {outputs : Bytes → Option (List BlobDigest)} {store : Store}
     {action : BlobDigest} {result : Bytes}
     (served : getActionResult outputs store action = some result) :
     store.result action.alg action.hash = some result ∧
-      ∀ digest ∈ outputs result, findMissing store [digest] = [] := by
+      ∃ needed, outputs result = some needed ∧
+        ∀ digest ∈ needed, findMissing store [digest] = [] := by
   unfold getActionResult at served
   split at served
   · next stored found =>
     split at served
-    · next complete =>
-      cases served
-      refine ⟨found, fun digest mem => ?_⟩
-      have present := List.all_eq_true.mp complete digest mem
-      cases read : readBlob store digest with
-      | none => simp [read] at present
-      | some _ => simp [findMissing, read]
+    · next needed hOut =>
+      split at served
+      · next complete =>
+        cases served
+        refine ⟨found, needed, hOut, fun digest mem => ?_⟩
+        have present := List.all_eq_true.mp complete digest mem
+        cases read : readBlob store digest with
+        | none => simp [read] at present
+        | some _ => simp [findMissing, read]
+      · cases served
     · cases served
   · cases served
 
 /-- With `transitiveOutputs`, serving an `ActionResult` guarantees every
-direct blob, every `output_directories` `Tree`/`Directory` proto, and every
-child file or subdirectory blob inside any root tree/directory is present in
-the CAS. -/
+direct blob AND every blob transitively reachable to ARBITRARY depth from
+`output_directories` (`ReachableOutput`) is present in the CAS. -/
 theorem getActionResult_transitive_complete {store : Store}
     {direct : Bytes → ActionOutputs} {children : Bytes → List BlobDigest} {depth : Nat}
     {action : BlobDigest} {result : Bytes}
-    (served : getActionResult (transitiveOutputs store direct children (depth + 1)) store action =
+    (served : getActionResult (transitiveOutputs store direct children depth) store action =
       some result) :
     (∀ d ∈ (direct result).directBlobs, findMissing store [d] = []) ∧
-      (∀ t ∈ (direct result).outputTrees,
-        findMissing store [t] = [] ∧
-          ∀ bytes, readBlob store t = some bytes →
-            ∀ child ∈ children bytes, findMissing store [child] = []) := by
-  have allPresent := (getActionResult_complete served).2
-  refine ⟨fun d mem => allPresent d (List.mem_append_left _ mem), fun t mem => ⟨?_, ?_⟩⟩
-  · exact allPresent t (List.mem_append_right _ (mem_expandTrees_self store children (depth + 1) mem))
-  · intro bytes readable child inDir
-    exact allPresent child
-      (List.mem_append_right _ (mem_expandTrees_child store children depth mem readable inDir))
+      (∀ d, ReachableOutput store children (direct result).outputTrees d →
+        findMissing store [d] = []) := by
+  obtain ⟨_, needed, hOut, allPresent⟩ := getActionResult_complete served
+  unfold transitiveOutputs at hOut
+  obtain ⟨acc, hExp, hEq⟩ := Option.map_eq_some_iff.mp hOut
+  subst hEq
+  obtain ⟨_, hComplete⟩ := expandTrees_complete hExp
+  refine ⟨fun d mem => allPresent d (List.mem_append_left _ mem), fun d hReach => ?_⟩
+  exact allPresent d (List.mem_append_right _ (hComplete d hReach).1)
 
 /-- A result that names a missing output is answered exactly like an action
 that was never recorded. -/
-theorem getActionResult_incomplete {outputs : Bytes → List BlobDigest} {store : Store}
-    {action : BlobDigest} {result : Bytes} {digest : BlobDigest}
-    (stored : store.result action.alg action.hash = some result) (named : digest ∈ outputs result)
+theorem getActionResult_incomplete {outputs : Bytes → Option (List BlobDigest)} {store : Store}
+    {action : BlobDigest} {result : Bytes} {needed : List BlobDigest} {digest : BlobDigest}
+    (stored : store.result action.alg action.hash = some result)
+    (hOut : outputs result = some needed) (named : digest ∈ needed)
     (missing : readBlob store digest = none) :
     getActionResult outputs store action =
       getActionResult outputs { store with result := fun _ _ => none } action := by
-  have incomplete : ((outputs result).all fun digest => (readBlob store digest).isSome) = false := by
+  have incomplete : (needed.all fun digest => (readBlob store digest).isSome) = false := by
     rw [List.all_eq_false]
     exact ⟨digest, named, by simp [missing]⟩
-  simp [getActionResult, stored, incomplete]
+  simp [getActionResult, stored, hOut, incomplete]
 
 /-- The empty blob is served by every store for every algorithm, stored or not. -/
 theorem readBlob_empty (store : Store) (alg : DigestAlg) :
@@ -757,7 +889,7 @@ def Call.verb : Call → Authz.Verb
 
 /-- Serves one request against a configured instance: the answer, and the tree
 afterwards. -/
-def serve (cfg : Config) (contents : Contents) (outputs : Bytes → List BlobDigest)
+def serve (cfg : Config) (contents : Contents) (outputs : Bytes → Option (List BlobDigest))
     (req : Request) (tree : Node) : Response × Node :=
   if req.instanceName ≠ cfg.instanceName then
     (.refused .invalidInstance, tree)
@@ -770,19 +902,38 @@ def serve (cfg : Config) (contents : Contents) (outputs : Bytes → List BlobDig
       (.actionResult (getActionResult outputs (project contents tree) action), tree)
     | .write op =>
       match op with
+      | .evictBlob _ _ | .evictResult _ _ => (.refused .permissionDenied, tree)
       | .updateActionResult _ _ =>
         if !cfg.actionCacheUpdateEnabled then (.refused .permissionDenied, tree)
         else
           match apply contents op tree with
           | .ok tree' => (.written, tree')
           | .error error => (.refused error, tree)
-      | _ =>
+      | .writeBlob _ _ =>
         match apply contents op tree with
         | .ok tree' => (.written, tree')
         | .error error => (.refused error, tree)
 
+/-- Internal retention evictions are never reachable through the network
+protocol `serve`: any `evictBlob` or `evictResult` request is refused with
+`permissionDenied` (or `invalidInstance` when the instance mismatches) and
+leaves the tree unchanged. -/
+theorem serve_rejects_evict (cfg : Config) (contents : Contents)
+    (outputs : Bytes → Option (List BlobDigest)) (tree : Node)
+    {req : Request} {op : Op} (hCall : req.call = .write op)
+    (hEvict : (∃ alg hash, op = .evictBlob alg hash) ∨ (∃ alg hash, op = .evictResult alg hash)) :
+    (serve cfg contents outputs req tree).2 = tree ∧
+      ∃ err, (serve cfg contents outputs req tree).1 = .refused err := by
+  unfold serve
+  split
+  · exact ⟨rfl, .invalidInstance, rfl⟩
+  · rw [hCall]
+    rcases hEvict with ⟨alg, hash, rfl⟩ | ⟨alg, hash, rfl⟩ <;>
+      exact ⟨rfl, .permissionDenied, rfl⟩
+
 /-- A call that needs only `read` leaves the tree as it was. -/
-theorem read_unchanged (cfg : Config) (contents : Contents) (outputs : Bytes → List BlobDigest)
+theorem read_unchanged (cfg : Config) (contents : Contents)
+    (outputs : Bytes → Option (List BlobDigest))
     {req : Request} (tree : Node) (reads : req.call.verb = .read) :
     (serve cfg contents outputs req tree).2 = tree := by
   unfold serve

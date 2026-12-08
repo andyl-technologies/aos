@@ -318,12 +318,46 @@ structure Write where
   now : Nat
   deriving DecidableEq, Repr
 
+/-- Monotonic retirement timestamp for `id` when `w` retires it: the maximum
+of `w.now` and every still-live retirement timestamp for `id` in `kept`, so
+backward clock skew can never shorten an already-retired commit's window. -/
+def retireTime (id : Digest) (now : Nat) (kept : List (Digest × Nat)) : Nat :=
+  (kept.filter fun e => e.1 == id).foldl (fun acc e => max acc e.2) now
+
+private theorem foldl_max_ge_init (init : Nat) :
+    ∀ (xs : List (Digest × Nat)), init ≤ xs.foldl (fun acc e => max acc e.2) init
+  | [] => Nat.le_refl _
+  | x :: rest =>
+    Nat.le_trans (Nat.le_max_left init x.2) (foldl_max_ge_init (max init x.2) rest)
+
+private theorem foldl_max_ge_mem (init : Nat) :
+    ∀ (xs : List (Digest × Nat)) {e : Digest × Nat},
+      e ∈ xs → e.2 ≤ xs.foldl (fun acc x => max acc x.2) init
+  | [], _, h => nomatch h
+  | x :: rest, e, h => by
+    rcases List.mem_cons.mp h with rfl | hRest
+    · exact Nat.le_trans (Nat.le_max_right init e.2) (foldl_max_ge_init (max init e.2) rest)
+    · exact foldl_max_ge_mem (max init x.2) rest hRest
+
+theorem retireTime_ge_now (id : Digest) (now : Nat) (kept : List (Digest × Nat)) :
+    now ≤ retireTime id now kept :=
+  foldl_max_ge_init now _
+
+theorem retireTime_ge_mem {id : Digest} {now : Nat} {kept : List (Digest × Nat)}
+    {e : Digest × Nat} (hMem : e ∈ kept) (hId : e.1 = id) :
+    e.2 ≤ retireTime id now kept :=
+  foldl_max_ge_mem now _ (List.mem_filter.mpr ⟨hMem, beq_iff_eq.mpr hId⟩)
+
 /-- The `retired` list a write must store. Nothing for a new name. Otherwise
-the old list without the entries that are `delay` old or older, and in front
-of it the replaced commit with the time of the write, unless the write
-descends from it. Prepending `(id, w.now)` filters out any older entry for
-the same commit `id`, so each commit appears at most once with its latest
-retirement timestamp. A delete never descends, so it always retains. -/
+the old list without the entries that are `delay` old or older (evaluated with
+overflow-safe subtraction `w.now - entry.2 < delay` / `0 < delay`; in Nat
+arithmetic, `w.now < entry.2 + delay` is exact and equivalent to
+`w.now - entry.2 < delay` whenever `0 < delay`), and in front of it the
+replaced commit with `retireTime id w.now kept` (monotonic under backward clock
+skew), unless the write descends from it. Prepending `(id, retireTime ...)`
+filters out any older entry for the same commit `id`, so each commit appears
+at most once with its latest retirement timestamp. A delete never descends, so
+it always retains. -/
 def retiredAfter (delay : Nat) (current : Option Record) (w : Write) : List (Digest × Nat) :=
   match current with
   | none => []
@@ -332,7 +366,7 @@ def retiredAfter (delay : Nat) (current : Option Record) (w : Write) : List (Dig
     match old.target with
     | .commit id =>
       if w.descends && w.new.target != .deleted then kept
-      else (id, w.now) :: kept.filter fun entry => entry.1 != id
+      else (id, retireTime id w.now kept) :: kept.filter fun entry => entry.1 != id
     | .deleted => kept
 
 /-- The answer to an attempted write. -/
@@ -553,20 +587,27 @@ theorem retired_young (positive : 0 < delay) {current : Option Record} {w : Writ
   | none => exact nomatch mem
   | some old =>
     simp only at mem
-    cases target : old.target <;> simp only [target] at mem
-    · split at mem
+    cases target : old.target with
+    | commit cid =>
+      simp only [target] at mem
+      split at mem
       · exact (by simpa using mem : _ ∧ _).2
       · rcases List.mem_cons.mp mem with rfl | inKept
-        · exact Nat.lt_add_of_pos_right positive
+        · have hGe := retireTime_ge_now cid w.now
+            (old.retired.filter fun entry => w.now < entry.2 + delay)
+          omega
         · have inKept := (List.mem_filter.mp inKept).1
           exact (by simpa using inKept : _ ∧ _).2
-    · exact (by simpa using mem : _ ∧ _).2
+    | deleted =>
+      simp only [target] at mem
+      exact (by simpa using mem : _ ∧ _).2
 
 /-- A write that replaces a commit either is marked `descends` and stores a
 commit, or retains the replaced commit with the time of the write. -/
 theorem replaced_retained {current : Record} {w : Write} {id : Digest}
     (accepted : check delay (some current) w = .written) (held : current.target = .commit id) :
-    (w.descends = true ∧ w.new.target ≠ .deleted) ∨ (id, w.now) ∈ w.new.retired := by
+    (w.descends = true ∧ w.new.target ≠ .deleted) ∨
+      ∃ t, w.now ≤ t ∧ (id, t) ∈ w.new.retired := by
   obtain ⟨_, _, _, _, kept⟩ := check_written.mp accepted
   rw [kept]
   by_cases marked : w.descends = true ∧ w.new.target ≠ .deleted
@@ -574,12 +615,14 @@ theorem replaced_retained {current : Record} {w : Write} {id : Digest}
   · refine .inr ?_
     have unmarked : (w.descends && w.new.target != .deleted) = false := by
       simpa [Bool.and_eq_false_iff] using marked
-    simp [retiredAfter, held, unmarked]
+    exact ⟨retireTime id w.now (current.retired.filter fun entry => w.now < entry.2 + delay),
+      retireTime_ge_now id w.now _,
+      by simp [retiredAfter, held, unmarked]⟩
 
 /-- A delete always retains the commit it removes. -/
 theorem delete_retains {current : Record} {w : Write} {id : Digest}
     (accepted : check delay (some current) w = .written) (held : current.target = .commit id)
-    (delete : w.new.target = .deleted) : (id, w.now) ∈ w.new.retired :=
+    (delete : w.new.target = .deleted) : ∃ t, w.now ≤ t ∧ (id, t) ∈ w.new.retired :=
   (replaced_retained accepted held).resolve_left fun marked => marked.2 delete
 
 /-- A write keeps every retired entry that is still younger than `delay`,
@@ -588,7 +631,7 @@ again. -/
 theorem entry_kept {current : Record} {w : Write} {entry : Digest × Nat}
     (accepted : check delay (some current) w = .written) (mem : entry ∈ current.retired)
     (young : w.now < entry.2 + delay) :
-    entry ∈ w.new.retired ∨ (entry.1, w.now) ∈ w.new.retired := by
+    ∃ t, entry.2 ≤ t ∧ (entry.1, t) ∈ w.new.retired := by
   obtain ⟨_, _, _, _, kept⟩ := check_written.mp accepted
   rw [kept]
   have inKept : entry ∈ current.retired.filter fun e => decide (w.now < e.2 + delay) := by
@@ -598,13 +641,32 @@ theorem entry_kept {current : Record} {w : Write} {entry : Digest × Nat}
   | commit id =>
     simp only [target]
     split
-    · exact .inl inKept
+    · exact ⟨entry.2, Nat.le_refl _, inKept⟩
     · by_cases same : entry.1 = id
-      · exact .inr (same ▸ List.mem_cons_self)
-      · exact .inl (List.mem_cons_of_mem _ (List.mem_filter.mpr ⟨inKept, by simp [same]⟩))
+      · exact ⟨retireTime id w.now _, retireTime_ge_mem inKept same, same ▸ List.mem_cons_self⟩
+      · exact ⟨entry.2, Nat.le_refl _,
+          List.mem_cons_of_mem _ (List.mem_filter.mpr ⟨inKept, by simp [same]⟩)⟩
   | deleted =>
     simp only [target]
-    exact .inl inKept
+    exact ⟨entry.2, Nat.le_refl _, inKept⟩
+
+/-- Re-retiring an already-retired commit under backward clock skew
+(`w.now < tOld`) never decreases its retirement timestamp: the resulting entry
+in `retiredAfter` satisfies `max w.now tOld ≤ t`. -/
+theorem retiredAfter_monotonic_skew (delay : Nat) {old : Record} {w : Write}
+    {id : Digest} {tOld : Nat}
+    (hTarget : old.target = .commit id)
+    (hMem : (id, tOld) ∈ old.retired)
+    (hYoung : w.now < tOld + delay)
+    (hNoDesc : (w.descends && w.new.target != .deleted) = false) :
+    ∃ t, max w.now tOld ≤ t ∧ (id, t) ∈ retiredAfter delay (some old) w := by
+  have hInKept : (id, tOld) ∈ old.retired.filter fun e => decide (w.now < e.2 + delay) :=
+    List.mem_filter.mpr ⟨hMem, decide_eq_true hYoung⟩
+  unfold retiredAfter
+  simp only [hTarget, hNoDesc, Bool.false_eq_true, ↓reduceIte]
+  exact ⟨retireTime id w.now _,
+    Nat.max_le.mpr ⟨retireTime_ge_now id w.now _, retireTime_ge_mem hInKept rfl⟩,
+    List.mem_cons_self⟩
 
 /-- A run in which every accepted write carries a time in `[since, limit)`,
 reflecting a non-decreasing store clock after `since`. -/
@@ -623,15 +685,14 @@ theorem retained_until {s t : State} {name : Name} {record : Record} {entry : Di
     ∃ later time, t.refs name = some later ∧ entry.2 ≤ time ∧ (entry.1, time) ∈ later.retired := by
   induction run with
   | refl => exact ⟨record, entry.2, present, Nat.le_refl _, mem⟩
-  | @tail t w _ accepted after young ih =>
+  | @tail t w _ accepted _ young ih =>
     obtain ⟨later, time, current, mono, inLater⟩ := ih
     by_cases here : name = w.name
     · subst here
       rw [current] at accepted
       have stillYoung : w.now < time + delay := by omega
-      rcases entry_kept accepted inLater stillYoung with same | refreshed
-      · exact ⟨w.new, time, by simp [State.write], mono, same⟩
-      · exact ⟨w.new, w.now, by simp [State.write], after, refreshed⟩
+      obtain ⟨time', hGe, hIn⟩ := entry_kept accepted inLater stillYoung
+      exact ⟨w.new, time', by simp [State.write], Nat.le_trans mono hGe, hIn⟩
     · exact ⟨later, time, by simpa [State.write, here] using current, mono, inLater⟩
 
 /-- Every commit a ref held is, for `delay` after the write that replaced
@@ -647,9 +708,24 @@ theorem held_stays_root {s t : State} {w : Write} {current : Record} {id : Diges
     (w.descends = true ∧ w.new.target ≠ .deleted) ∨
       ∃ later time, t.refs w.name = some later ∧ w.now ≤ time ∧ (id, time) ∈ later.retired := by
   rw [present] at accepted
-  rcases replaced_retained accepted held with marked | retained
+  rcases replaced_retained accepted held with marked | ⟨t0, hT0, retained⟩
   · exact .inl marked
-  · exact .inr (retained_until (entry := (id, w.now)) run (by simp [State.write]) retained)
+  · have hWalk : ∀ {u : State}, RunBefore delay w.now (w.now + delay) (s.write w) u →
+        ∃ later time, u.refs w.name = some later ∧ t0 ≤ time ∧ (id, time) ∈ later.retired := by
+      intro u hRun
+      induction hRun with
+      | refl => exact ⟨w.new, t0, by simp [State.write], Nat.le_refl _, retained⟩
+      | @tail u' w' _ acc' _ young' ih' =>
+        obtain ⟨later, time, cur, mono, inLater⟩ := ih'
+        by_cases here : w.name = w'.name
+        · rw [here] at cur ⊢
+          rw [cur] at acc'
+          have stillYoung : w'.now < time + delay := by omega
+          obtain ⟨time', hGe, hIn⟩ := entry_kept acc' inLater stillYoung
+          exact ⟨w'.new, time', by simp [State.write], Nat.le_trans mono hGe, hIn⟩
+        · exact ⟨later, time, by simpa [State.write, here] using cur, mono, inLater⟩
+    obtain ⟨later, time, hRef, hGe, hIn⟩ := hWalk run
+    exact .inr ⟨later, time, hRef, Nat.le_trans hT0 hGe, hIn⟩
 
 private theorem nodup_map_fst_filter {xs : List (Digest × Nat)} {p : Digest × Nat → Bool}
     (nodup : (xs.map Prod.fst).Nodup) : ((xs.filter p).map Prod.fst).Nodup := by

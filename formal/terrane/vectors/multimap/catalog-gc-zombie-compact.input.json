@@ -1,0 +1,105 @@
+{
+  "events": [
+    {
+      "baseL1Epoch": 0,
+      "kind": "writerStart",
+      "tokenId": "tok-1",
+      "writer": "w1"
+    },
+    {
+      "contentIds": [
+        "obj-15"
+      ],
+      "deltaPacks": [
+        {
+          "id": "d-15",
+          "members": [
+            "obj-15"
+          ]
+        }
+      ],
+      "kind": "writerAppendWal",
+      "seq": 15,
+      "writer": "w1"
+    },
+    {
+      "compactorEpoch": 2,
+      "kind": "compact",
+      "newPacks": [
+        {
+          "id": "p-1",
+          "members": [
+            "obj-1"
+          ]
+        }
+      ],
+      "objects": [
+        "obj-1"
+      ],
+      "seq": 1,
+      "watermarks": [
+        {
+          "seq": 10,
+          "writer": "w1"
+        }
+      ]
+    },
+    {
+      "compactorEpoch": 1,
+      "kind": "zombieCompact",
+      "newPacks": [],
+      "objects": [
+        "obj-1"
+      ],
+      "seq": 2,
+      "watermarks": [
+        {
+          "seq": 50,
+          "writer": "w1"
+        }
+      ]
+    },
+    {
+      "elapsed": 90000,
+      "kind": "tick"
+    },
+    {
+      "kind": "deleteWal",
+      "seq": 15,
+      "writer": "w1"
+    },
+    {
+      "compactorEpoch": 2,
+      "kind": "compact",
+      "newPacks": [
+        {
+          "id": "p-3",
+          "members": [
+            "obj-15"
+          ]
+        }
+      ],
+      "objects": [
+        "obj-1",
+        "obj-15"
+      ],
+      "seq": 3,
+      "watermarks": [
+        {
+          "seq": 15,
+          "writer": "w1"
+        }
+      ]
+    },
+    {
+      "elapsed": 90000,
+      "kind": "tick"
+    },
+    {
+      "kind": "deleteWal",
+      "seq": 15,
+      "writer": "w1"
+    }
+  ],
+  "op": "catalogGc"
+}

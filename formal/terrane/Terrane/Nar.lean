@@ -1080,7 +1080,8 @@ gives back the archive, from any source that holds the objects written for
 the archive's files. `fits` is the set of manifests the codec can hold. The
 codec must hold the manifest of every file shorter than 2^64 bytes, which is
 every file an archive can carry; the stored format's codec does. -/
-theorem serialize_store_content (profile : Chunker.Profile) (hash : Hash) {codec : Content.Codec}
+theorem serialize_store_content (profile : Chunker.Profile) (wf : profile.WellFormed)
+    (hash : Hash) {codec : Content.Codec}
     {fits : Content.Manifest → Prop} (lawful : codec.Lawful fits) {fetch : Content.Fetch}
     {bytes : Bytes} {tree : Lit} (parsed : parse bytes = some tree)
     (holds : ∀ contents ∈ files tree, ∀ object ∈ (Content.store profile hash codec contents).2,
@@ -1092,7 +1093,7 @@ theorem serialize_store_content (profile : Chunker.Profile) (hash : Hash) {codec
   have valid := (parse_sound parsed).1
   have loaded := literal_store_files (read := Content.read profile hash codec fetch)
     (put := fun contents => (Content.store profile hash codec contents).1) tree fun contents member =>
-      Content.read_store profile hash lawful contents (holds contents member)
+      Content.read_store profile wf hash lawful contents (holds contents member)
         (sized contents (files_bounded tree valid contents member))
   simp [serialize, store_expressible _ parsed, loaded, (parse_sound parsed).2]
 

@@ -1,0 +1,25 @@
+{
+  "authorizedEndorsers": [
+    "auditor-1",
+    "auditor-2"
+  ],
+  "content": "nar-hello",
+  "domain": "public",
+  "endorsements": [
+    {
+      "expiresAt": 2000,
+      "signer": "auditor-1"
+    },
+    {
+      "expiresAt": 999,
+      "signer": "auditor-2"
+    }
+  ],
+  "key": "pkg-hello",
+  "labelKey": "release",
+  "labelValue": "prod",
+  "now": 1000,
+  "ns": "nix",
+  "op": "quorum",
+  "threshold": 2
+}

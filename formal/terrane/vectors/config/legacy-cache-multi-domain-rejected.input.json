@@ -1,0 +1,37 @@
+{
+  "tiers": [
+    {
+      "kind": "bucket",
+      "location": "s3://terrane-home/store",
+      "home": true
+    }
+  ],
+  "issuers": [
+    "0101010101010101010101010101010101010101010101010101010101010101"
+  ],
+  "cache": {
+    "directory": "/var/cache/terrane/shared",
+    "limit": 34359738368,
+    "grace": 600
+  },
+  "exposures": [
+    {
+      "view": "heads/main",
+      "domain": "team-a",
+      "surface": "mount",
+      "endpoint": "/srv/team-a",
+      "reader": "following",
+      "writer": null,
+      "tokenFile": "/etc/terrane/team-a.token"
+    },
+    {
+      "view": "heads/main",
+      "domain": "team-b",
+      "surface": "mount",
+      "endpoint": "/srv/team-b",
+      "reader": "following",
+      "writer": null,
+      "tokenFile": "/etc/terrane/team-b.token"
+    }
+  ]
+}

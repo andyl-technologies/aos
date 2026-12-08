@@ -57,6 +57,12 @@ inductive Refusal where
   | incompleteMark
   /-- Tombstone or delete: the lease holder has no mark. -/
   | noMark
+  /-- MarkEnd: no in-flight non-atomic mark was started (`markStart`). -/
+  | noMarkStarted
+  /-- MarkEnd: Phase 1 ref snapshot exceeded `Timing.markBudget`. -/
+  | markBudgetExceeded
+  /-- Tombstone: the current mark was taken before the pack was born. -/
+  | staleMark
   /-- No pack has this identifier. -/
   | noSuchPack
   /-- Tombstone: the pack already has one. -/
@@ -143,6 +149,19 @@ def check (tm : Timing) (g : Graph α) (fuel : Nat) (s : State ι α ρ ω) :
         [(decide (epoch = s.lease), .staleLease),
          (reached.all fun o => decide (o ∈ live), .incompleteMark)]
     | none => some .outOfFuel
+  | .markStart epoch =>
+    firstFailure [(decide (epoch = s.lease), .staleLease)]
+  | .markEnd epoch live =>
+    match s.markStarted with
+    | none => firstFailure [(decide (epoch = s.lease), .staleLease), (false, .noMarkStarted)]
+    | some startedAt =>
+      match closure? g fuel (listedRoots tm s) with
+      | some reached =>
+        firstFailure
+          [(decide (epoch = s.lease), .staleLease),
+           (decide (s.now < startedAt + tm.markBudget), .markBudgetExceeded),
+           (reached.all fun o => decide (o ∈ live), .incompleteMark)]
+      | none => some .outOfFuel
   | .tombstone epoch i =>
     match s.mark with
     | none => firstFailure [(decide (epoch = s.lease), .staleLease), (false, .noMark)]
@@ -152,6 +171,7 @@ def check (tm : Timing) (g : Graph α) (fuel : Nat) (s : State ι α ρ ω) :
          (decide (∃ p ∈ s.packs, p.id = i), .noSuchPack),
          (decide (∀ p ∈ s.packs, p.id = i → p.tombstone = none), .alreadyTombstoned),
          (decide (∀ p ∈ s.packs, p.id = i → p.born + tm.grace < s.now), .tooYoung),
+         (decide (∀ p ∈ s.packs, p.id = i → p.born + tm.grace ≤ m.taken), .staleMark),
          (decide (Candidate tm s m i), .memberNeeded)]
   | .restore epoch _ => firstFailure [(decide (epoch = s.lease), .staleLease)]
   | .delete epoch i =>
@@ -233,6 +253,22 @@ theorem check_sound {fuel : Nat} {s : State ι α ρ ω} {e : Event ι α ρ ω}
       exact ⟨accepted.1, (complete_iff walked).mpr fun o ho =>
         of_decide_eq_true (List.all_eq_true.mp accepted.2.1 o ho)⟩
     · cases accepted
+  | markStart epoch =>
+    simp only [check, firstFailure_cons, decide_eq_true_eq] at accepted
+    exact accepted.1
+  | markEnd epoch live =>
+    simp only [check] at accepted
+    split at accepted
+    · simp only [firstFailure_cons] at accepted
+      cases accepted.2.1
+    · rename_i startedAt hStart
+      split at accepted
+      · rename_i reached walked
+        simp only [firstFailure_cons, decide_eq_true_eq] at accepted
+        exact ⟨accepted.1, startedAt, hStart, accepted.2.1,
+          (complete_iff walked).mpr fun o ho =>
+            of_decide_eq_true (List.all_eq_true.mp accepted.2.2.1 o ho)⟩
+      · cases accepted
   | tombstone epoch i =>
     simp only [check] at accepted
     split at accepted
@@ -240,7 +276,7 @@ theorem check_sound {fuel : Nat} {s : State ι α ρ ω} {e : Event ι α ρ ω}
       cases accepted.2.1
     · rename_i m hm
       simp only [firstFailure_cons, decide_eq_true_eq] at accepted
-      exact ⟨accepted.1, m, hm, accepted.2.2.2.2.1⟩
+      exact ⟨accepted.1, m, hm, accepted.2.2.2.2.2.1⟩
   | restore epoch i =>
     simp only [check, firstFailure_cons, decide_eq_true_eq] at accepted
     exact accepted.1
@@ -297,11 +333,24 @@ theorem check_complete {fuel : Nat} {s : State ι α ρ ω} {e : Event ι α ρ 
       exact ⟨allowed.1, List.all_eq_true.mpr fun o ho =>
         decide_eq_true ((complete_iff walked).mp allowed.2 o ho), empty⟩
     · exact .inr rfl
+  | markStart epoch =>
+    exact .inl (by simp only [check, firstFailure_cons, decide_eq_true_eq]; exact ⟨allowed, empty⟩)
+  | markEnd epoch live =>
+    obtain ⟨current, startedAt, hStart, hBudget, hComplete⟩ := allowed
+    simp only [check, hStart]
+    split
+    · rename_i reached walked
+      refine .inl ?_
+      simp only [firstFailure_cons, decide_eq_true_eq]
+      exact ⟨current, hBudget, List.all_eq_true.mpr fun o ho =>
+        decide_eq_true ((complete_iff walked).mp hComplete o ho), empty⟩
+    · exact .inr rfl
   | tombstone epoch i =>
     obtain ⟨current, m, hm, candidate⟩ := allowed
     refine .inl ?_
     simp only [check, hm, firstFailure_cons, decide_eq_true_eq]
     exact ⟨current, candidate.1, fun p hp named => (candidate.2 p hp named).1,
+      fun p hp named => (candidate.2 p hp named).2.2.1,
       fun p hp named => (candidate.2 p hp named).2.1, candidate, empty⟩
   | restore epoch i =>
     exact .inl (by simp only [check, firstFailure_cons, decide_eq_true_eq]; exact ⟨allowed, empty⟩)

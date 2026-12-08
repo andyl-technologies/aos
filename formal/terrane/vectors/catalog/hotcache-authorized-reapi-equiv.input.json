@@ -1,0 +1,15 @@
+{
+ "op": "hotcacheAuthorizedReapiEquiv",
+ "now": 1000,
+ "tiers": [
+  {
+   "name": "ci",
+   "priority": 10,
+   "requiredLabels": [
+    {"scope": "origin", "key": "builder", "value": "ci"}
+   ],
+   "allowFallbackOnMiss": false,
+   "allowFallbackOnRecall": false
+  }
+ ]
+}

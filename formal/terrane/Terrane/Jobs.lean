@@ -474,8 +474,11 @@ theorem cursorLayout_valid_iff (r : CursorRecord) :
     constructor
     · simp only [cursorLayout, Cbor.Value.wellFormed, Cbor.wellFormedItems, Bool.and_eq_true,
         decide_eq_true_eq, List.length_cons, List.length_nil]
-      exact ⟨Format.lt_limit (by decide), jobLen, shardLtLim, totalLt,
-        by simpa [Cbor.Value.wellFormed] using Format.digestValue_wellFormed len32, cursorLt, trivial⟩
+      exact ⟨Format.lt_limit (by decide),
+        ⟨jobLen, by simp only [validUtf8Name, Bool.and_eq_true] at jobValid; exact jobValid.1.2⟩,
+        shardLtLim, totalLt,
+        by simpa [Cbor.Value.wellFormed] using Format.digestValue_wellFormed len32,
+        cursorLt, trivial⟩
     · simp [cursorLayout, (Format.readDigest_digestValue_iff baseCommit).mpr len32,
         jobValid, shardLt]
 

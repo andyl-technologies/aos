@@ -248,12 +248,39 @@ theorem node_of {fetch : Content.Fetch} {stored : Stored} (valid : layout.Valid 
   simp [node, idOf, Content.fetchVerified_of (hash := Ident.id) (kind := .node) held,
     decode_encode valid]
 
-/-- Under collision-freedom, whatever is fetched under a valid node's
-identifier is that node. -/
-theorem node_sound (free : CollisionFree Ident.id) {fetch : Content.Fetch} {stored found : Stored}
-    (valid : layout.Valid stored) (h : node fetch (idOf stored) = some found) : found = stored := by
+/-- Constructive collision extractor: whatever is fetched under a valid node's
+identifier is that node, or exhibits a `Blake3Collision`. -/
+theorem node_sound {fetch : Content.Fetch} {stored found : Stored}
+    (valid : layout.Valid stored) (h : node fetch (idOf stored) = some found) :
+    found = stored ∨ Blake3Collision := by
   have ⟨same, validFound⟩ := node_some h
-  exact layout.encode_injective validFound valid (free _ _ _ _ same).2
+  rcases Ident.collisionFree same with hEq | hColl
+  · exact .inl (layout.encode_injective validFound valid hEq.2)
+  · exact .inr hColl
+
+private theorem traverse_unique_or {α β γ : Type} {g : α → γ} {f : γ → Option β} {h : α → β} {P : Prop} :
+    ∀ {xs : List α} {ys : List β}, traverse f (xs.map g) = some ys →
+      (∀ x ∈ xs, ∀ y, f (g x) = some y → y = h x ∨ P) →
+      ys = xs.map h ∨ P
+  | [], ys, read, _ => by
+    simp only [List.map_nil, traverse, Option.some.injEq] at read
+    exact .inl read.symm
+  | x :: rest, ys, read, eq => by
+    simp only [List.map_cons, traverse] at read
+    cases hy : f (g x) with
+    | none => simp [hy] at read
+    | some y =>
+      cases hzs : traverse f (rest.map g) with
+      | none => simp [hy, hzs] at read
+      | some zs =>
+        simp only [hy, hzs, Option.some.injEq] at read
+        subst read
+        rcases eq x List.mem_cons_self y hy with rfl | hP
+        · rcases traverse_unique_or hzs (fun a ha b hb => eq a (List.mem_cons_of_mem _ ha) b hb) with
+            rfl | hP
+          · exact .inl rfl
+          · exact .inr hP
+        · exact .inr hP
 
 /-- A leaf's items are its own, whatever the fuel. -/
 theorem itemsAt_leaf (fetch : Content.Fetch) (fuel : Nat) (items : List Item) :
@@ -278,18 +305,19 @@ theorem itemsAt_covers {W : Stored → Prop} {fetch : Content.Fetch}
       simp [child, fetched, levelOk p member, read]
     simp [itemsAt, Stored.level, traverse_map each]
 
-/-- Under collision-freedom, reading beneath a covering node from any source
-returns the covered items or nothing. -/
-theorem itemsAt_sound (free : CollisionFree Ident.id) {W : Stored → Prop}
+/-- Constructive collision extractor: reading beneath a covering node from any
+source returns the covered items, returns nothing, or exhibits a `Blake3Collision`. -/
+theorem itemsAt_sound {W : Stored → Prop}
     (valid : ∀ stored, W stored → layout.Valid stored) {fetch : Content.Fetch} :
     ∀ {stored : Stored} {items : List Item}, Covers W stored items →
-      ∀ (fuel : Nat) (found : List Item), itemsAt fetch fuel stored = some found → found = items := by
+      ∀ (fuel : Nat) (found : List Item),
+        itemsAt fetch fuel stored = some found → found = items ∨ Blake3Collision := by
   intro stored items covers
   induction covers with
   | leaf items _ =>
     intro fuel found h
     rw [itemsAt_leaf] at h
-    exact (Option.some.inj h).symm
+    exact .inl (Option.some.inj h).symm
   | inner level parts _ _ covered ih =>
     intro fuel found h
     cases fuel with
@@ -297,12 +325,17 @@ theorem itemsAt_sound (free : CollisionFree Ident.id) {W : Stored → Prop}
     | succ fuel =>
       simp only [itemsAt, Option.map_eq_some_iff] at h
       obtain ⟨lists, read, rfl⟩ := h
-      rw [traverse_unique (h := fun p : Stored × List Item => p.2) read]
-      intro p member got readChild
-      obtain ⟨fetched, isNode, _, _, beneath⟩ := child_some readChild
-      have same := node_sound free (valid p.1 (covered p member).here) isNode
-      rw [same] at beneath
-      exact ih p member fuel got beneath
+      have hLists : lists = parts.map Prod.snd ∨ Blake3Collision := by
+        refine traverse_unique_or (h := fun p : Stored × List Item => p.2) read ?_
+        intro p member got readChild
+        obtain ⟨fetched, isNode, _, _, beneath⟩ := child_some readChild
+        rcases node_sound (valid p.1 (covered p member).here) isNode with same | hColl
+        · rw [same] at beneath
+          exact ih p member fuel got beneath
+        · exact .inr hColl
+      rcases hLists with rfl | hColl
+      · exact .inl rfl
+      · exact .inr hColl
 
 /-- A source that holds every node written for a directory's items reads
 them back from the root identifier. -/
@@ -319,18 +352,19 @@ theorem dirItems_written {fetch : Content.Fetch} {items : List Item}
     fun stored ok => node_of ok.1 ok.2
   simp [dirItems, rootOf, fetchNode _ covers.here, itemsAt_covers fetchNode covers]
 
-/-- Under collision-freedom, reading a directory's root identifier from any
-source returns its items or nothing. -/
-theorem dirItems_sound (free : CollisionFree Ident.id) {fetch : Content.Fetch} {items : List Item}
+/-- Constructive collision extractor: reading a directory's root identifier
+from any source returns its items, returns nothing, or exhibits a `Blake3Collision`. -/
+theorem dirItems_sound {fetch : Content.Fetch} {items : List Item}
     (valid : ∀ l ∈ levels items, ∀ stored ∈ l, layout.Valid stored) {found : List Item}
-    (h : dirItems fetch (rootOf items) = some found) : found = items := by
+    (h : dirItems fetch (rootOf items) = some found) : found = items ∨ Blake3Collision := by
   have covers : Covers (fun stored => layout.Valid stored) (top items) items :=
     top_covers items valid
   simp only [dirItems, Option.bind_eq_some_iff] at h
   obtain ⟨root, fetched, read⟩ := h
-  have same := node_sound free covers.here fetched
-  rw [same] at read
-  exact itemsAt_sound free (fun _ ok => ok) covers _ _ read
+  rcases node_sound covers.here fetched with same | hColl
+  · rw [same] at read
+    exact itemsAt_sound (fun _ ok => ok) covers _ _ read
+  · exact .inr hColl
 
 /-! ## Reading a whole tree -/
 
@@ -426,12 +460,14 @@ theorem assemble_written {fetch : Content.Fetch} : ∀ (tree : Terrane.Node),
     simp only [assemble, dirItems_written (levels_valid_of ok) own, Option.bind_some]
     rw [itemsOf_eq_map, traverse_map each, List.map_id]
 
-/-- Under collision-freedom, assembling a representable tree's root
-identifier from any source returns its entries or nothing. -/
-theorem assemble_sound (free : CollisionFree Ident.id) {fetch : Content.Fetch} :
+/-- Constructive collision extractor: assembling a representable tree's root
+identifier from any source returns its entries, returns nothing, or exhibits a
+`Blake3Collision`. -/
+theorem assemble_sound {fetch : Content.Fetch} :
     ∀ (tree : Terrane.Node), representable tree = true →
     ∀ entries, tree = .dir entries → ∀ fuel found,
-      assemble fetch fuel (rootOf (itemsOf entries)) = some found → found = entries := by
+      assemble fetch fuel (rootOf (itemsOf entries)) = some found →
+        found = entries ∨ Blake3Collision := by
   intro tree
   induction tree using Tree.Node.induct with
   | file => intro _ entries h; cases h
@@ -444,29 +480,37 @@ theorem assemble_sound (free : CollisionFree Ident.id) {fetch : Content.Fetch} :
     | succ fuel =>
       simp only [assemble, Option.bind_eq_some_iff] at read
       obtain ⟨items, readItems, readEntries⟩ := read
-      have same := dirItems_sound free (levels_valid_of ok) readItems
-      rw [same, itemsOf_eq_map] at readEntries
-      rw [traverse_unique (h := id) readEntries, List.map_id]
-      intro e member got readEntry
-      obtain ⟨name, child⟩ := e
-      cases child with
-      | file => exact (Option.some.inj readEntry).symm
-      | symlink => exact (Option.some.inj readEntry).symm
-      | dir below =>
-        simp only [entryOf, entryNode, Option.map_eq_some_iff] at readEntry
-        obtain ⟨entries, readBelow, rfl⟩ := readEntry
-        rw [ih name (.dir below) member (representable_entry ok member) below rfl fuel entries
-          readBelow]
-        rfl
+      rcases dirItems_sound (levels_valid_of ok) readItems with same | hColl
+      · rw [same, itemsOf_eq_map] at readEntries
+        have hFound : found = es.map id ∨ Blake3Collision := by
+          refine traverse_unique_or (h := id) readEntries ?_
+          intro e member got readEntry
+          obtain ⟨name, child⟩ := e
+          cases child with
+          | file => exact .inl (Option.some.inj readEntry).symm
+          | symlink => exact .inl (Option.some.inj readEntry).symm
+          | dir below =>
+            simp only [entryOf, entryNode, Option.map_eq_some_iff] at readEntry
+            obtain ⟨entries, readBelow, rfl⟩ := readEntry
+            rcases ih name (.dir below) member (representable_entry ok member) below rfl fuel
+              entries readBelow with rfl | hColl
+            · exact .inl rfl
+            · exact .inr hColl
+        rcases hFound with hEq | hColl
+        · exact .inl (by simpa [List.map_id] using hEq)
+        · exact .inr hColl
+      · exact .inr hColl
 
 /-- A source that holds exactly the given nodes, each under its
 identifier. -/
 def sourceOf (nodes : List Stored) : Content.Fetch :=
   fun id => (nodes.find? fun stored => idOf stored == id).map encode
 
-/-- Under collision-freedom, `sourceOf` holds each of its nodes. -/
-theorem sourceOf_holds (free : CollisionFree Ident.id) {nodes : List Stored} {stored : Stored}
-    (member : stored ∈ nodes) : sourceOf nodes (idOf stored) = some (encode stored) := by
+/-- Constructive collision extractor: `sourceOf` holds each of its nodes, or
+two nodes in `nodes` collide under BLAKE3. -/
+theorem sourceOf_holds {nodes : List Stored} {stored : Stored}
+    (member : stored ∈ nodes) :
+    sourceOf nodes (idOf stored) = some (encode stored) ∨ Blake3Collision := by
   unfold sourceOf
   cases found : nodes.find? fun other => idOf other == idOf stored with
   | none =>
@@ -474,22 +518,36 @@ theorem sourceOf_holds (free : CollisionFree Ident.id) {nodes : List Stored} {st
     simp at absent
   | some other =>
     have same : idOf other = idOf stored := by simpa using List.find?_some found
-    simp [(free _ _ _ _ same).2]
+    rcases Ident.collisionFree same with hEq | hColl
+    · exact .inl (by simp [hEq.2])
+    · exact .inr hColl
 
 /-! ## The theorems an implementation relies on -/
 
-/-- Merkle soundness. Under collision-freedom, two representable directories
-with the same root identifier are the same directory, at every depth. An
-implementation may therefore treat equal identifiers as equal subtrees: diff
-and merge skip them without reading them. -/
-theorem rootId_injective (free : CollisionFree Ident.id) {a b : Tree.Entries}
+/-- Merkle soundness (constructive collision extractor). Two representable
+directories with the same root identifier are either the same directory at
+every depth, or constructively exhibit a `Blake3Collision`. An implementation
+may therefore treat equal identifiers as equal subtrees: diff and merge skip
+them without reading them. -/
+theorem rootId_injective {a b : Tree.Entries}
     (okA : representable (.dir a) = true) (okB : representable (.dir b) = true)
-    (same : rootId (.dir a) = rootId (.dir b)) : a = b := by
-  have read := assemble_written (fetch := sourceOf (nodesOf (.dir a))) (.dir a) okA
-    (fun stored member => sourceOf_holds free member) a rfl _ (Nat.le_refl _)
-  have shared : rootOf (itemsOf a) = rootOf (itemsOf b) := same
-  rw [shared] at read
-  exact assemble_sound free (.dir b) okB b rfl _ a read
+    (same : rootId (.dir a) = rootId (.dir b)) : a = b ∨ Blake3Collision := by
+  let nodes := nodesOf (.dir a)
+  cases hAll : nodes.all (fun stored => sourceOf nodes (idOf stored) == some (encode stored)) with
+  | false =>
+    obtain ⟨stored, member, hBad⟩ := List.all_eq_false.mp hAll
+    rcases sourceOf_holds (nodes := nodes) member with hOk | hColl
+    · simp [hOk] at hBad
+    · exact .inr hColl
+  | true =>
+    have hHeld : ∀ stored ∈ nodes, sourceOf nodes (idOf stored) = some (encode stored) := by
+      intro stored member
+      exact beq_iff_eq.mp (List.all_eq_true.mp hAll stored member)
+    have read := assemble_written (fetch := sourceOf nodes) (.dir a) okA hHeld a rfl _
+      (Nat.le_refl _)
+    have shared : rootOf (itemsOf a) = rootOf (itemsOf b) := same
+    rw [shared] at read
+    exact assemble_sound (.dir b) okB b rfl _ a read
 
 /-- Reading a tree back from a source that holds its written nodes returns
 the tree. -/
@@ -519,19 +577,230 @@ theorem load_exact {fetch : Digest → Option Bytes} {id : Digest} {fuel : Nat} 
     exact ⟨(Tree.canonical_iff _).mp ok.1.1, ok.1.2, ok.2⟩
   · cases checked
 
-/-- Under collision-freedom, loading a representable tree's root identifier
-from any source, honest or not, returns that tree or nothing: never a wrong
-tree. A node that does not hash to its identifier, does not decode, or does
-not match its parent's item makes the read fail. -/
-theorem load_sound (free : CollisionFree Ident.id) {fetch : Digest → Option Bytes}
+/-- Constructive collision extractor: loading a representable tree's root
+identifier from any source, honest or not, returns that tree, returns nothing,
+or exhibits a `Blake3Collision`. -/
+theorem load_sound {fetch : Digest → Option Bytes}
     {entries : Tree.Entries} (ok : representable (.dir entries) = true) {fuel : Nat}
     {tree : Terrane.Node} (h : load fetch (rootId (.dir entries)) fuel = some tree) :
-    tree = .dir entries := by
+    tree = .dir entries ∨ Blake3Collision := by
   simp only [load, Option.bind_eq_some_iff] at h
   obtain ⟨found, read, checked⟩ := h
   split at checked
   · cases checked
-    rw [assemble_sound free (.dir entries) ok entries rfl fuel found read]
+    rcases assemble_sound (.dir entries) ok entries rfl fuel found read with hEq | hColl
+    · exact .inl (congrArg Terrane.Node.dir hEq)
+    · exact .inr hColl
   · cases checked
+
+/-! ## Content-size verification on load -/
+
+/-- The actual byte length of a file's content reference, obtained by reading
+and verifying the content through `Content.read`. -/
+def contentSizeOf (p : Chunker.Profile) (hash : Hash) (codec : Content.Codec)
+    (fetch : Content.Fetch) (ref : ContentRef) : Option Nat :=
+  (Content.read p hash codec fetch ref).map List.length
+
+/-- Fast metadata-only content-size pre-check (strictly weaker than
+`contentSizeOf`, since it does not fetch or verify chunk bodies):
+* for an inline chunk, fetches and verifies the chunk hash and checks
+  `b.length ≤ p.min`;
+* for a chunked file, fetches and verifies the manifest object, decodes it,
+  checks `m.shaped p` (chunk lengths sum to `m.size` and `p.min < m.size`), and
+  returns `m.size` without fetching chunk bodies. -/
+def manifestOrChunkSize (p : Chunker.Profile) (hash : Hash) (codec : Content.Codec)
+    (fetch : Content.Fetch) : ContentRef → Option Nat
+  | .inline id =>
+    (Content.fetchVerified hash fetch .chunk id).bind fun b =>
+      if b.length ≤ p.min then some b.length else none
+  | .chunked id =>
+    (Content.fetchVerified hash fetch .manifest id).bind fun b =>
+      (codec.decode b).bind fun m =>
+        if m.shaped p then some m.size else none
+
+/-- Full content verification (`contentSizeOf`) implies the fast metadata
+pre-check (`manifestOrChunkSize`) returns the exact same byte length. -/
+theorem contentSizeOf_implies_manifestOrChunkSize (p : Chunker.Profile) (hash : Hash)
+    (codec : Content.Codec) (fetch : Content.Fetch) {ref : ContentRef} {n : Nat}
+    (h : contentSizeOf p hash codec fetch ref = some n) :
+    manifestOrChunkSize p hash codec fetch ref = some n := by
+  cases ref with
+  | inline id =>
+    simp only [contentSizeOf, Content.read, Option.map_eq_some_iff, Option.bind_eq_some_iff] at h
+    obtain ⟨bytes, ⟨b, hFetch, hIf⟩, rfl⟩ := h
+    split at hIf
+    · next hLe =>
+      cases hIf
+      simp [manifestOrChunkSize, hFetch, hLe]
+    · simp at hIf
+  | chunked id =>
+    simp only [contentSizeOf, Content.read, Option.map_eq_some_iff, Option.bind_eq_some_iff] at h
+    obtain ⟨bytes, ⟨b, hFetch, m, hDec, chunks, hChunks, hIf⟩, rfl⟩ := h
+    split at hIf
+    · next hWf =>
+      cases hIf
+      have hShaped : m.shaped p = true := by
+        simp only [Content.Manifest.wellFormed, Bool.and_eq_true] at hWf
+        exact hWf.1.1
+      have hEqSize : m.size = chunks.flatten.length := by
+        have hMp := Content.wellFormed_mp hWf
+        rw [hMp.1]
+        simp [Content.Manifest.of]
+      simp only [manifestOrChunkSize, hFetch, hDec, hShaped, Option.bind_some, ↓reduceIte,
+        Option.some.injEq]
+      exact hEqSize
+    · simp at hIf
+
+/-- `manifestOrChunkSize` rejects ANY unshaped manifest (`m.shaped p = false`,
+such as a corrupt manifest claiming a non-zero size with an empty chunk list
+`[]`, or any zero-length / out-of-bounds chunk). -/
+theorem manifestOrChunkSize_rejects_unshaped (p : Chunker.Profile) (hash : Hash)
+    (codec : Content.Codec) (fetch : Content.Fetch) {id : Digest} {b : Bytes}
+    {m : Content.Manifest}
+    (hDec : codec.decode b = some m)
+    (hUnshaped : m.shaped p = false)
+    (hFetch : Content.fetchVerified hash fetch .manifest id = some b) :
+    manifestOrChunkSize p hash codec fetch (.chunked id) = none := by
+  simp [manifestOrChunkSize, hFetch, hDec, hUnshaped]
+
+/-- Any tree that is `SizeConsistent` under `manifestOrChunkSize` automatically
+satisfies `Tree.RefKindConsistent p.min` (`.inline` iff `size ≤ p.min`,
+`.chunked` iff `p.min < size`). -/
+theorem sizeConsistent_manifestOrChunkSize_implies_refKindConsistent (p : Chunker.Profile)
+    (hash : Hash) (codec : Content.Codec) (fetch : Content.Fetch) {tree : Terrane.Node}
+    (ok : Tree.SizeConsistent (manifestOrChunkSize p hash codec fetch) tree) :
+    Tree.RefKindConsistent p.min tree := by
+  induction ok with
+  | file executable size content hSize =>
+    cases content with
+    | inline id =>
+      simp only [manifestOrChunkSize, Option.bind_eq_some_iff] at hSize
+      obtain ⟨b, _, hIf⟩ := hSize
+      split at hIf
+      · next hLe =>
+        cases hIf
+        exact .fileInline executable b.length id hLe
+      · simp at hIf
+    | chunked id =>
+      simp only [manifestOrChunkSize, Option.bind_eq_some_iff] at hSize
+      obtain ⟨b, _, m, _, hIf⟩ := hSize
+      split at hIf
+      · next hShaped =>
+        cases hIf
+        have hLarge : p.min < m.size := by
+          simp only [Content.Manifest.shaped, Bool.and_eq_true, decide_eq_true_eq] at hShaped
+          exact hShaped.1.1.2
+        exact .fileChunked executable m.size id hLarge
+      · simp at hIf
+  | symlink target => exact .symlink target
+  | dir es _ ih => exact .dir es ih
+
+/-- Any tree that is `SizeConsistent` under full `contentSizeOf` automatically
+satisfies `Tree.RefKindConsistent p.min`. -/
+theorem sizeConsistent_contentSizeOf_implies_refKindConsistent (p : Chunker.Profile)
+    (hash : Hash) (codec : Content.Codec) (fetch : Content.Fetch) {tree : Terrane.Node}
+    (ok : Tree.SizeConsistent (contentSizeOf p hash codec fetch) tree) :
+    Tree.RefKindConsistent p.min tree := by
+  have hFast : Tree.SizeConsistent (manifestOrChunkSize p hash codec fetch) tree := by
+    induction ok with
+    | file executable size content hSize =>
+      exact .file executable size content (contentSizeOf_implies_manifestOrChunkSize p hash codec fetch hSize)
+    | symlink target => exact .symlink target
+    | dir es _ ih => exact .dir es ih
+  exact sizeConsistent_manifestOrChunkSize_implies_refKindConsistent p hash codec fetch hFast
+
+mutual
+
+/-- Decides `Tree.SizeConsistent contentSize`: checks that every file node in
+the tree reports the exact byte length returned by `contentSize`. -/
+def verifySizes (contentSize : ContentRef → Option Nat) : Terrane.Node → Bool
+  | .file _ size content => contentSize content == some size
+  | .symlink _ => true
+  | .dir es => verifySizesEntries contentSize es
+
+/-- Decides `SizeConsistent` on every entry of a directory. -/
+def verifySizesEntries (contentSize : ContentRef → Option Nat) : Tree.Entries → Bool
+  | [] => true
+  | (_, x) :: rest => verifySizes contentSize x && verifySizesEntries contentSize rest
+
+end
+
+/-- Loads a directory tree with `load` and additionally requires every file
+node's declared `size` to match `contentSize`. -/
+def loadWithSizes (fetch : Digest → Option Bytes) (contentSize : ContentRef → Option Nat)
+    (id : Digest) (fuel : Nat) : Option Terrane.Node :=
+  (load fetch id fuel).filter (verifySizes contentSize)
+
+/-- `verifySizes` decides `Tree.SizeConsistent`. -/
+theorem verifySizes_iff (contentSize : ContentRef → Option Nat) (tree : Terrane.Node) :
+    verifySizes contentSize tree = true ↔ Tree.SizeConsistent contentSize tree := by
+  induction tree using Tree.Node.induct with
+  | file executable size content =>
+    simp only [verifySizes, beq_iff_eq]
+    constructor
+    · intro h; exact .file executable size content h
+    · intro h; cases h with | file _ _ _ ok => exact ok
+  | symlink target =>
+    simp [verifySizes, Tree.SizeConsistent.symlink]
+  | dir es ih =>
+    have entries : verifySizesEntries contentSize es = true ↔
+        ∀ n x, (n, x) ∈ es → Tree.SizeConsistent contentSize x := by
+      induction es with
+      | nil => simp [verifySizesEntries]
+      | cons head tail ihTail =>
+        obtain ⟨n, x⟩ := head
+        have hx := ih n x List.mem_cons_self
+        have ht := ihTail fun m y hm => ih m y (List.mem_cons_of_mem _ hm)
+        simp only [verifySizesEntries, Bool.and_eq_true, hx, ht]
+        constructor
+        · rintro ⟨okHead, okTail⟩ m y hm
+          rcases List.mem_cons.mp hm with eq | inTail
+          · cases eq; exact okHead
+          · exact okTail m y inTail
+        · intro all
+          exact ⟨all n x List.mem_cons_self, fun m y hm => all m y (List.mem_cons_of_mem _ hm)⟩
+    simp only [verifySizes, entries]
+    constructor
+    · intro all; exact .dir es all
+    · intro ok; cases ok with | dir _ nodes => exact nodes
+
+/-- Whatever `loadWithSizes` returns is canonical, representable, has root
+identifier `id`, and is `Tree.SizeConsistent contentSize`. -/
+theorem loadWithSizes_exact {fetch : Digest → Option Bytes}
+    {contentSize : ContentRef → Option Nat} {id : Digest} {fuel : Nat} {tree : Terrane.Node}
+    (h : loadWithSizes fetch contentSize id fuel = some tree) :
+    Tree.Canonical tree ∧ representable tree = true ∧ rootId tree = id ∧
+      Tree.SizeConsistent contentSize tree := by
+  simp only [loadWithSizes, Option.filter_eq_some_iff] at h
+  obtain ⟨loaded, verified⟩ := h
+  obtain ⟨canon, rep, root⟩ := load_exact loaded
+  exact ⟨canon, rep, root, (verifySizes_iff contentSize tree).mp verified⟩
+
+/-- Constructive collision extractor: `loadWithSizes` on a representable tree's
+root identifier returns that tree (verified to be `SizeConsistent`), returns
+nothing, or exhibits a `Blake3Collision`. -/
+theorem loadWithSizes_sound {fetch : Digest → Option Bytes}
+    {contentSize : ContentRef → Option Nat} {entries : Tree.Entries}
+    (ok : representable (.dir entries) = true) {fuel : Nat} {tree : Terrane.Node}
+    (h : loadWithSizes fetch contentSize (rootId (.dir entries)) fuel = some tree) :
+    (tree = .dir entries ∧ Tree.SizeConsistent contentSize tree) ∨ Blake3Collision := by
+  simp only [loadWithSizes, Option.filter_eq_some_iff] at h
+  obtain ⟨loaded, verified⟩ := h
+  rcases load_sound ok loaded with hEq | hColl
+  · exact .inl ⟨hEq, (verifySizes_iff contentSize tree).mp verified⟩
+  · exact .inr hColl
+
+/-- `loadWithSizes` rejects any tree containing a file whose declared `size`
+disagrees with `contentSize content`. -/
+theorem loadWithSizes_rejects_size_mismatch {fetch : Digest → Option Bytes}
+    {contentSize : ContentRef → Option Nat} {id : Digest} {fuel : Nat} {tree : Terrane.Node}
+    {path : Path} {executable : Bool} {size : Nat} {content : ContentRef}
+    (found : Tree.lookup tree path = some (.file executable size content))
+    (mismatch : contentSize content ≠ some size) :
+    loadWithSizes fetch contentSize id fuel ≠ some tree := by
+  intro h
+  have ok := (loadWithSizes_exact h).2.2.2.lookup found
+  cases ok with
+  | file _ _ _ eq => exact mismatch eq
 
 end Terrane.Format.Node

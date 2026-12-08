@@ -1,0 +1,32 @@
+{
+  "actionPayload": "action-cycle",
+  "bindings": [
+    {
+      "attestedAt": 100,
+      "directBlobs": [],
+      "labels": [
+        { "key": "builder", "scope": "origin", "value": "ci" }
+      ],
+      "outputTrees": ["dir-a"],
+      "result": "res-cycle",
+      "variant": "v-cycle"
+    }
+  ],
+  "casBlobs": [
+    { "files": [], "payload": "dir-a", "subdirs": ["dir-b"] },
+    { "files": [], "payload": "dir-b", "subdirs": ["dir-a"] }
+  ],
+  "depth": 3,
+  "op": "reapiAc",
+  "tiers": [
+    {
+      "allowFallbackOnMiss": false,
+      "allowFallbackOnRecall": false,
+      "name": "ci",
+      "priority": 10,
+      "requiredLabels": [
+        { "key": "builder", "scope": "origin", "value": "ci" }
+      ]
+    }
+  ]
+}

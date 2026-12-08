@@ -1,5 +1,6 @@
 import Terrane.Cli
 import Terrane.Collect
+import Terrane.Collect.Catalog
 import Terrane.Surface
 
 /-!
@@ -209,6 +210,42 @@ structure Exposure where
   domain : Domains.Domain := .public
   deriving DecidableEq, Repr
 
+/-- One quorum endorsement rule in `[catalog]`: promotes a `(labelKey, labelValue)`
+provenance label when at least `threshold` distinct authorized 32-byte Ed25519
+endorsers sign the target. -/
+structure QuorumRuleConfig where
+  /-- Non-empty valid UTF-8 label key. -/
+  labelKey : Bytes
+  /-- Non-empty valid UTF-8 label value. -/
+  labelValue : Bytes
+  /-- Distinct 32-byte Ed25519 public keys of authorized endorsers. -/
+  authorizedEndorsers : List Bytes
+  /-- Minimum distinct endorser signatures required (`0 < threshold ≤ authorizedEndorsers.length`). -/
+  threshold : Nat
+  deriving DecidableEq, Repr
+
+/-- Optional `[catalog]` configuration block governing the labeled multimap
+catalog, Snapshot/Timestamp authorities, compaction lease, endorsement quorums,
+and prefix-scoped object-store routes. -/
+structure CatalogConfig where
+  /-- 16-byte store UUID matching the bucket's `STORE` record. -/
+  storeId : Bytes
+  /-- Non-empty list of distinct 32-byte Ed25519 Snapshot authority public keys. -/
+  snapshotKeys : List Bytes
+  /-- Non-empty list of distinct 32-byte Ed25519 Timestamp authority public keys. -/
+  tsKeys : List Bytes
+  /-- Compaction lease term duration in seconds (`0 < compactLeaseMargin < compactLeaseTerm`). -/
+  compactLeaseTerm : Nat
+  /-- Compaction lease safety margin in seconds (`0 < compactLeaseMargin < compactLeaseTerm`). -/
+  compactLeaseMargin : Nat
+  /-- Optional deployment floor on strict freshness `maxAge` (when present, `0 < maxAge`). -/
+  minFreshness : Option Nat := none
+  /-- Optional endorsement quorum rules. -/
+  quorumRules : List QuorumRuleConfig := []
+  /-- Optional prefix-scoped object-store routes (`Store.Route`). -/
+  routes : List (Store.Route Text Text) := []
+  deriving DecidableEq, Repr
+
 /-- The configuration. -/
 structure _root_.Terrane.Config where
   /-- The stores, in read order, ending with the home store. -/
@@ -227,9 +264,13 @@ structure _root_.Terrane.Config where
   caches : List DomainCache := []
   /-- Optional HTTP gateway listener configuration for `terraned`. -/
   gateway : Option GatewayListen := none
-  /-- Optional clean absolute directory for host daemon Unix sockets
+  /-- Optional clean non-root absolute directory for host daemon Unix sockets
   (`terrane-cached`, `terrane-seal`, `terrane-fuse`). -/
   ipcDir : Option Text := none
+  /-- Optional unified catalog GC timing constants (`Collect.Catalog.CatalogTiming`). -/
+  catalogTiming : Option Collect.Catalog.CatalogTiming := none
+  /-- Optional catalog authority, lease, quorum, and route configuration. -/
+  catalog : Option CatalogConfig := none
 
 /-! ## Problems -/
 
@@ -268,6 +309,14 @@ inductive Problem where
   | duplicateCacheDomain
   /-- Two per-domain caches share a directory. -/
   | duplicateCacheDirectory (directory : Text)
+  /-- Two per-domain caches use prefix-nested directories (one is a parent of
+  the other), which breaks per-domain filesystem project quota isolation. -/
+  | nestedCacheDirectory (directory : Text)
+  /-- Both legacy single-domain `cache` and per-domain `caches` were configured. -/
+  | bothCacheAndCaches
+  /-- Legacy single-domain `cache` is used with mounted exposures spanning
+  multiple disclosure domains; configure per-domain `caches` instead. -/
+  | legacyCacheMultiDomain
   /-- An exposure's view does not parse. -/
   | badView (endpoint : Text)
   /-- An exposure names an invalid disclosure domain. -/
@@ -305,8 +354,42 @@ inductive Problem where
   | badTlsPath (path : Text)
   /-- The gateway maximum pack size is zero. -/
   | zeroMaxPack
-  /-- The IPC socket directory is not an absolute, normal path. -/
+  /-- The IPC socket directory is not a clean non-root absolute path. -/
   | badIpcDir (directory : Text)
+  /-- Optional catalog GC timing has `writerTtl = 0`. -/
+  | zeroCatalogWriterTtl
+  /-- Optional catalog GC timing has `readerTtl = 0`. -/
+  | zeroCatalogReaderTtl
+  /-- Optional catalog GC timing fails `max(writerTtl, readerTtl) + 2 * listLag < grace`. -/
+  | catalogGraceTooShort
+  /-- `[catalog].storeId` is not 16 bytes. -/
+  | badCatalogStoreId
+  /-- `[catalog].snapshotKeys` is empty. -/
+  | noSnapshotKeys
+  /-- A key in `[catalog].snapshotKeys` is not 32 bytes. -/
+  | badSnapshotKeyLength
+  /-- `[catalog].snapshotKeys` contains duplicate keys. -/
+  | duplicateSnapshotKey
+  /-- `[catalog].tsKeys` is empty. -/
+  | noTsKeys
+  /-- A key in `[catalog].tsKeys` is not 32 bytes. -/
+  | badTsKeyLength
+  /-- `[catalog].tsKeys` contains duplicate keys. -/
+  | duplicateTsKey
+  /-- `[catalog]` compaction lease fails `0 < compactLeaseMargin < compactLeaseTerm`. -/
+  | badCompactLease
+  /-- `[catalog].minFreshness` is `some 0`. -/
+  | zeroMinFreshness
+  /-- A quorum rule in `[catalog].quorumRules` has invalid labels, keys, or threshold. -/
+  | badQuorumRule
+  /-- `[catalog].quorumRules` contains duplicate `(labelKey, labelValue)` pairs. -/
+  | duplicateQuorumRule
+  /-- A route in `[catalog].routes` violates clean `/` directory prefix boundaries. -/
+  | badRoutePrefix
+  /-- A route in `[catalog].routes` has an empty `cred` or `bucket` identifier. -/
+  | badRouteTarget
+  /-- `[catalog].routes` contains duplicate route prefixes. -/
+  | duplicateRoutePrefix
   deriving DecidableEq, Repr
 
 /-- The name of a problem and the text it is about, for the message. -/
@@ -327,6 +410,9 @@ def Problem.code : Problem → Text × List Text
   | .duplicateProjectId => (t!"duplicateProjectId", [])
   | .duplicateCacheDomain => (t!"duplicateCacheDomain", [])
   | .duplicateCacheDirectory directory => (t!"duplicateCacheDirectory", [directory])
+  | .nestedCacheDirectory directory => (t!"nestedCacheDirectory", [directory])
+  | .bothCacheAndCaches => (t!"bothCacheAndCaches", [])
+  | .legacyCacheMultiDomain => (t!"legacyCacheMultiDomain", [])
   | .badView endpoint => (t!"badView", [endpoint])
   | .badExposureDomain endpoint => (t!"badExposureDomain", [endpoint])
   | .badEndpoint endpoint => (t!"badEndpoint", [endpoint])
@@ -346,6 +432,23 @@ def Problem.code : Problem → Text × List Text
   | .badTlsPath path => (t!"badTlsPath", [path])
   | .zeroMaxPack => (t!"zeroMaxPack", [])
   | .badIpcDir directory => (t!"badIpcDir", [directory])
+  | .zeroCatalogWriterTtl => (t!"zeroCatalogWriterTtl", [])
+  | .zeroCatalogReaderTtl => (t!"zeroCatalogReaderTtl", [])
+  | .catalogGraceTooShort => (t!"catalogGraceTooShort", [])
+  | .badCatalogStoreId => (t!"badCatalogStoreId", [])
+  | .noSnapshotKeys => (t!"noSnapshotKeys", [])
+  | .badSnapshotKeyLength => (t!"badSnapshotKeyLength", [])
+  | .duplicateSnapshotKey => (t!"duplicateSnapshotKey", [])
+  | .noTsKeys => (t!"noTsKeys", [])
+  | .badTsKeyLength => (t!"badTsKeyLength", [])
+  | .duplicateTsKey => (t!"duplicateTsKey", [])
+  | .badCompactLease => (t!"badCompactLease", [])
+  | .zeroMinFreshness => (t!"zeroMinFreshness", [])
+  | .badQuorumRule => (t!"badQuorumRule", [])
+  | .duplicateQuorumRule => (t!"duplicateQuorumRule", [])
+  | .badRoutePrefix => (t!"badRoutePrefix", [])
+  | .badRouteTarget => (t!"badRouteTarget", [])
+  | .duplicateRoutePrefix => (t!"duplicateRoutePrefix", [])
 
 /-- One problem for each item that fails a check, in order. -/
 def each {β : Type} (items : List β) (bad : β → Bool) (name : β → Problem) : List Problem :=
@@ -382,11 +485,50 @@ def absolute (path : Text) : Bool :=
   | '/' :: rest => rest.isEmpty || cleanParts (splitOn '/' rest)
   | _ => false
 
-/-- Whether a disclosure domain is valid: `public`, or a private domain whose
-name is a valid UTF-8 protocol name (`validUtf8Name`). -/
-def domainValid : Domains.Domain → Bool
-  | .public => true
-  | .private name => validUtf8Name name
+/-- A clean non-root absolute path: starts with `/` and has at least one clean
+path component, rejecting `"/"` itself for cache directories, `ipcDir`,
+`tokenFile`, and TLS key/cert paths. -/
+def nonRootAbsolute (path : Text) : Bool :=
+  match path with
+  | '/' :: rest => !rest.isEmpty && cleanParts (splitOn '/' rest)
+  | _ => false
+
+theorem nonRootAbsolute_imp_absolute {path : Text} (h : nonRootAbsolute path = true) :
+    absolute path = true := by
+  cases path with
+  | nil => simp [nonRootAbsolute] at h
+  | cons c rest =>
+    cases c with
+    | mk val hlt =>
+      unfold nonRootAbsolute at h
+      unfold absolute
+      split at h
+      · simp only [Bool.and_eq_true, Bool.not_eq_true'] at h
+        simp [h.2]
+      · simp at h
+
+/-- Path components of a clean absolute path (`"/"` yields `[]`). -/
+def absParts (path : Text) : List Text :=
+  match path with
+  | '/' :: rest => if rest.isEmpty then [] else splitOn '/' rest
+  | _ => []
+
+/-- Whether component list `a` is a strict prefix of component list `b`. -/
+def isPathPrefix (a b : List Text) : Bool :=
+  a.length < b.length && b.take a.length == a
+
+/-- Whether two clean absolute directories are prefix-nested (one is a strict
+ancestor directory of the other). Sibling paths such as `/var/cache` and
+`/var/cache2` are NOT nested because comparison is component-wise. -/
+def dirNested (a b : Text) : Bool :=
+  absolute a && absolute b &&
+    (isPathPrefix (absParts a) (absParts b) || isPathPrefix (absParts b) (absParts a))
+
+/-- Unified disclosure domain validation shared with `Terrane.Cli.domainValid`:
+`public`, or a private domain of `1..63` `[a-z0-9.-]` bytes distinct from
+`"public"` and satisfying `validUtf8Name`. -/
+def domainValid : Domains.Domain → Bool :=
+  Cli.domainValid
 
 /-- Whether a tier's location is a store URL of the form its kind requires:
 `file://` for both kinds of directory, `s3://` or `gs://` for a bucket,
@@ -406,9 +548,11 @@ def Exposure.onCommit (exposure : Exposure) : Bool :=
   | some ⟨.commit _, _⟩ => true
   | _ => false
 
-/-- Whether an exposure's endpoint has the form its surface requires. -/
+/-- Whether an exposure's endpoint has the form its surface requires. Mounted
+surfaces (`mount`, `image`) require a clean non-root absolute path so an
+exposure can never mount directly over host root `"/"`. -/
 def Exposure.endpointOk (exposure : Exposure) : Bool :=
-  if exposure.surface.mounted then absolute exposure.endpoint else !exposure.endpoint.isEmpty
+  if exposure.surface.mounted then nonRootAbsolute exposure.endpoint else !exposure.endpoint.isEmpty
 
 /-- What is wrong with the tier list. -/
 def tierProblems (tiers : List Tier) : List Problem :=
@@ -431,21 +575,42 @@ def issuerProblems (issuers : List Authz.Key) : List Problem :=
 def cacheProblems : Option Cache → List Problem
   | none => []
   | some cache =>
-    (if absolute cache.directory then [] else [.badCacheDirectory cache.directory]) ++
+    (if nonRootAbsolute cache.directory then [] else [.badCacheDirectory cache.directory]) ++
     (if cache.limit = 0 then [.zeroCacheLimit] else [])
 
 /-- What is wrong with per-domain host caches. -/
 def domainCachesProblems (caches : List DomainCache) : List Problem :=
   each caches (fun c => !domainValid c.domain) (fun c => .badCacheDomain c.directory) ++
-  each caches (fun c => !absolute c.directory) (fun c => .badCacheDirectory c.directory) ++
+  each caches (fun c => !nonRootAbsolute c.directory) (fun c => .badCacheDirectory c.directory) ++
   each caches (fun c => c.projectId == 0) (fun c => .zeroProjectId c.directory) ++
   each caches (fun c => c.limit == 0) (fun _ => .zeroCacheLimit) ++
   (if (caches.map (·.projectId)).Nodup then [] else [.duplicateProjectId]) ++
   (if (caches.map (·.domain)).Nodup then [] else [.duplicateCacheDomain]) ++
-  (repeated (caches.map (·.directory))).map .duplicateCacheDirectory
+  (repeated (caches.map (·.directory))).map .duplicateCacheDirectory ++
+  each caches (fun c => caches.any (fun c' => dirNested c.directory c'.directory))
+    (fun c => .nestedCacheDirectory c.directory)
+
+/-- Whether legacy single-domain `cache` conflicts with per-domain `caches`
+or attempts to back mounted exposures across multiple disclosure domains. -/
+def legacyCacheProblems (cache : Option Cache) (caches : List DomainCache)
+    (exposures : List Exposure) : List Problem :=
+  (if cache.isSome && !caches.isEmpty then [.bothCacheAndCaches] else []) ++
+  (if cache.isSome && caches.isEmpty then
+    match exposures.filter (·.surface.mounted) with
+    | [] => []
+    | first :: rest =>
+      if rest.any (fun e => e.domain != first.domain) then [.legacyCacheMultiDomain] else []
+  else [])
+
+/-- Whether disclosure domain `d` has a backing host cache: when per-domain
+`caches` are configured, `d` must have its own dedicated entry; otherwise the
+legacy single-domain `cache` must be present. -/
+def domainHasCache (cache : Option Cache) (caches : List DomainCache) (d : Domains.Domain) : Bool :=
+  if !caches.isEmpty then caches.any (fun c => c.domain == d) else cache.isSome
 
 /-- What is wrong with the exposures. -/
-def exposureProblems (hasCache : Bool) (exposures : List Exposure) : List Problem :=
+def exposureProblems (cache : Option Cache) (caches : List DomainCache)
+    (exposures : List Exposure) : List Problem :=
   each exposures (fun e => (view? e.view).isNone) (fun e => .badView e.endpoint) ++
   each exposures (fun e => !e.endpointOk) (fun e => .badEndpoint e.endpoint) ++
   (repeated (exposures.map (·.endpoint))).map .duplicateEndpoint ++
@@ -454,9 +619,9 @@ def exposureProblems (hasCache : Bool) (exposures : List Exposure) : List Proble
     (fun e => .followsCommit e.endpoint) ++
   each exposures (fun e => e.writer.isSome && e.surface = .image)
     (fun e => .writableImage e.endpoint) ++
-  each exposures (fun e => e.surface.mounted && !hasCache)
+  each exposures (fun e => e.surface.mounted && !domainHasCache cache caches e.domain)
     (fun e => .mountWithoutCache e.endpoint) ++
-  each exposures (fun e => !absolute e.tokenFile) (fun e => .badTokenFile e.endpoint) ++
+  each exposures (fun e => !nonRootAbsolute e.tokenFile) (fun e => .badTokenFile e.endpoint) ++
   each exposures (fun e => !domainValid e.domain) (fun e => .badExposureDomain e.endpoint)
 
 /-- What is wrong with the retention ages. -/
@@ -477,26 +642,70 @@ def gatewayProblems : Option GatewayListen → List Problem
     (if gw.address.isEmpty then [.badGatewayAddress] else []) ++
     (if gw.tlsCert.isSome == gw.tlsKey.isSome then [] else [.unpairedTls]) ++
     (match gw.tlsCert with
-      | some path => if absolute path then [] else [.badTlsPath path]
+      | some path => if nonRootAbsolute path then [] else [.badTlsPath path]
       | none => []) ++
     (match gw.tlsKey with
-      | some path => if absolute path then [] else [.badTlsPath path]
+      | some path => if nonRootAbsolute path then [] else [.badTlsPath path]
       | none => []) ++
     (if gw.maxPack = 0 then [.zeroMaxPack] else [])
 
 /-- What is wrong with the optional IPC socket directory. -/
 def ipcDirProblems : Option Text → List Problem
   | none => []
-  | some dir => if absolute dir then [] else [.badIpcDir dir]
+  | some dir => if nonRootAbsolute dir then [] else [.badIpcDir dir]
+
+/-- What is wrong with the optional catalog GC timing configuration. -/
+def catalogTimingProblems : Option Collect.Catalog.CatalogTiming → List Problem
+  | none => []
+  | some ct =>
+    (if ct.writerTtl = 0 then [.zeroCatalogWriterTtl] else []) ++
+    (if ct.readerTtl = 0 then [.zeroCatalogReaderTtl] else []) ++
+    (if ct.writerTtl + 2 * ct.listLag < ct.grace && ct.readerTtl + 2 * ct.listLag < ct.grace then []
+     else [.catalogGraceTooShort])
+
+/-- Whether one endorsement quorum rule is valid: non-empty valid UTF-8
+`labelKey` and `labelValue`, distinct 32-byte Ed25519 `authorizedEndorsers`,
+and `0 < threshold ≤ authorizedEndorsers.length`. -/
+def quorumRuleValid (r : QuorumRuleConfig) : Bool :=
+  validUtf8Name r.labelKey && validUtf8Name r.labelValue &&
+    r.authorizedEndorsers.all (fun k => k.length == 32) &&
+    decide r.authorizedEndorsers.Nodup &&
+    decide (0 < r.threshold) &&
+    decide (r.threshold ≤ r.authorizedEndorsers.length)
+
+/-- What is wrong with the optional `[catalog]` configuration block. -/
+def catalogProblems : Option CatalogConfig → List Problem
+  | none => []
+  | some c =>
+    (if c.storeId.length = 16 then [] else [.badCatalogStoreId]) ++
+    (if c.snapshotKeys.isEmpty then [.noSnapshotKeys] else []) ++
+    (if c.snapshotKeys.any (fun k => k.length != 32) then [.badSnapshotKeyLength] else []) ++
+    (if c.snapshotKeys.Nodup then [] else [.duplicateSnapshotKey]) ++
+    (if c.tsKeys.isEmpty then [.noTsKeys] else []) ++
+    (if c.tsKeys.any (fun k => k.length != 32) then [.badTsKeyLength] else []) ++
+    (if c.tsKeys.Nodup then [] else [.duplicateTsKey]) ++
+    (if 0 < c.compactLeaseMargin ∧ c.compactLeaseMargin < c.compactLeaseTerm then []
+     else [.badCompactLease]) ++
+    (if c.minFreshness = some 0 then [.zeroMinFreshness] else []) ++
+    (if c.quorumRules.any (!quorumRuleValid ·) then [.badQuorumRule] else []) ++
+    (if (c.quorumRules.map fun r => (r.labelKey, r.labelValue)).Nodup then []
+     else [.duplicateQuorumRule]) ++
+    (if c.routes.any (!·.boundaryValid) then [.badRoutePrefix] else []) ++
+    (if c.routes.any (fun rt => rt.cred.isEmpty || rt.bucket.isEmpty) then [.badRouteTarget] else []) ++
+    (if (c.routes.map (·.prefix_)).Nodup then [] else [.duplicateRoutePrefix])
 
 /-- Everything wrong with a configuration, in a fixed order. -/
 def problems (config : Config) : List Problem :=
   tierProblems config.tiers ++ issuerProblems config.issuers ++ cacheProblems config.cache ++
-    exposureProblems (config.cache.isSome || !config.caches.isEmpty) config.exposures ++
+    exposureProblems config.cache config.caches config.exposures ++
     timingProblems config.timing ++ retentionProblems config.exposures ++
     (if config.stagingAge = 0 then [.zeroStagingAge] else []) ++
-    domainCachesProblems config.caches ++ gatewayProblems config.gateway ++
-    ipcDirProblems config.ipcDir
+    domainCachesProblems config.caches ++
+    legacyCacheProblems config.cache config.caches config.exposures ++
+    gatewayProblems config.gateway ++
+    ipcDirProblems config.ipcDir ++
+    catalogTimingProblems config.catalogTiming ++
+    catalogProblems config.catalog
 
 /-- A configuration a daemon will run with: one with no problem. -/
 def Valid (config : Config) : Prop := problems config = []
@@ -513,31 +722,49 @@ variable {config : Config}
 /-- A valid configuration has no tier problem. -/
 theorem Valid.tiers (valid : Valid config) : tierProblems config.tiers = [] := by
   simp only [Valid, problems, List.append_eq_nil_iff] at valid
-  exact valid.1.1.1.1.1.1.1.1.1
+  exact valid.1.1.1.1.1.1.1.1.1.1.1.1
 
 /-- A valid configuration has no issuer problem. -/
 theorem Valid.issuers (valid : Valid config) : issuerProblems config.issuers = [] := by
   simp only [Valid, problems, List.append_eq_nil_iff] at valid
-  exact valid.1.1.1.1.1.1.1.1.2
+  exact valid.1.1.1.1.1.1.1.1.1.1.1.2
 
 /-- A valid configuration has no exposure problem. -/
 theorem Valid.exposures (valid : Valid config) :
-    exposureProblems (config.cache.isSome || !config.caches.isEmpty) config.exposures = [] := by
+    exposureProblems config.cache config.caches config.exposures = [] := by
   simp only [Valid, problems, List.append_eq_nil_iff] at valid
-  exact valid.1.1.1.1.1.1.2
+  exact valid.1.1.1.1.1.1.1.1.1.2
 
 /-- A valid configuration has no per-domain cache problem. -/
 theorem Valid.domainCaches (valid : Valid config) : domainCachesProblems config.caches = [] := by
   simp only [Valid, problems, List.append_eq_nil_iff] at valid
-  exact valid.1.1.2
+  exact valid.1.1.1.1.1.2
+
+/-- A valid configuration has no legacy/mixed cache isolation problem. -/
+theorem Valid.legacyCache (valid : Valid config) :
+    legacyCacheProblems config.cache config.caches config.exposures = [] := by
+  simp only [Valid, problems, List.append_eq_nil_iff] at valid
+  exact valid.1.1.1.1.2
 
 /-- A valid configuration has no gateway listener problem. -/
 theorem Valid.gateway (valid : Valid config) : gatewayProblems config.gateway = [] := by
   simp only [Valid, problems, List.append_eq_nil_iff] at valid
-  exact valid.1.2
+  exact valid.1.1.1.2
 
 /-- A valid configuration has no IPC directory problem. -/
 theorem Valid.ipcDir (valid : Valid config) : ipcDirProblems config.ipcDir = [] := by
+  simp only [Valid, problems, List.append_eq_nil_iff] at valid
+  exact valid.1.1.2
+
+/-- A valid configuration has no catalog GC timing problem. -/
+theorem Valid.catalogTiming (valid : Valid config) :
+    catalogTimingProblems config.catalogTiming = [] := by
+  simp only [Valid, problems, List.append_eq_nil_iff] at valid
+  exact valid.1.2
+
+/-- A valid configuration has no `[catalog]` problem. -/
+theorem Valid.catalog (valid : Valid config) :
+    catalogProblems config.catalog = [] := by
   simp only [Valid, problems, List.append_eq_nil_iff] at valid
   exact valid.2
 
@@ -667,24 +894,87 @@ theorem valid_mount_cache (valid : Valid config) :
   simp only [exposureProblems, List.append_eq_nil_iff] at clean
   intro exposure mem mounted
   have ok := each_nil clean.1.1.2 exposure mem
-  simp only [mounted, Bool.true_and, Bool.not_eq_false', Bool.or_eq_true, Bool.not_eq_true'] at ok
-  rcases ok with hasSingle | hasMany
-  · exact .inl hasSingle
-  · exact .inr fun empty => by simp [empty] at hasMany
+  simp only [mounted, Bool.true_and, Bool.not_eq_false', domainHasCache] at ok
+  cases hEmpty : config.caches.isEmpty with
+  | false => exact .inr fun empty => by simp [empty] at hEmpty
+  | true =>
+    simp only [hEmpty, Bool.not_true, Bool.false_eq_true, ↓reduceIte] at ok
+    exact .inl ok
+
+/-- Cross-domain host cache isolation: a valid configuration never mixes
+legacy `cache` with `caches`, and every mounted exposure either has a dedicated
+entry in `config.caches` matching its disclosure domain, or uses legacy `cache`
+when `config.caches = []` and all mounted exposures share one disclosure
+domain. -/
+theorem valid_mount_cache_isolated (valid : Valid config) :
+    (config.cache.isSome = true → config.caches = []) ∧
+    (∀ exposure ∈ config.exposures, exposure.surface.mounted = true →
+      (∃ c ∈ config.caches, c.domain = exposure.domain) ∨
+      (config.caches = [] ∧ config.cache.isSome = true ∧
+        ∀ other ∈ config.exposures, other.surface.mounted = true →
+          other.domain = exposure.domain)) := by
+  have hLeg := valid.legacyCache
+  simp only [legacyCacheProblems, List.append_eq_nil_iff] at hLeg
+  obtain ⟨hNotBoth, hSingleDom⟩ := hLeg
+  have hExcl : config.cache.isSome = true → config.caches = [] := by
+    intro hSome
+    cases hc : config.caches with
+    | nil => rfl
+    | cons x xs =>
+      simp [hSome, hc] at hNotBoth
+  refine ⟨hExcl, fun exposure mem mounted => ?_⟩
+  have clean := valid.exposures
+  simp only [exposureProblems, List.append_eq_nil_iff] at clean
+  have ok := each_nil clean.1.1.2 exposure mem
+  simp only [mounted, Bool.true_and, Bool.not_eq_false', domainHasCache] at ok
+  cases hEmpty : config.caches.isEmpty with
+  | false =>
+    simp only [hEmpty, Bool.not_false, ↓reduceIte, List.any_eq_true, beq_iff_eq] at ok
+    exact .inl ok
+  | true =>
+    simp only [hEmpty, Bool.not_true, Bool.false_eq_true, ↓reduceIte] at ok
+    have hcNil : config.caches = [] := List.isEmpty_iff.mp hEmpty
+    refine .inr ⟨hcNil, ok, fun other otherMem otherMounted => ?_⟩
+    simp only [ok, hcNil, List.isEmpty_nil, Bool.and_self, ↓reduceIte] at hSingleDom
+    cases hm : config.exposures.filter (·.surface.mounted) with
+    | nil =>
+      have inF : exposure ∈ config.exposures.filter (·.surface.mounted) :=
+        List.mem_filter.mpr ⟨mem, mounted⟩
+      rw [hm] at inF
+      cases inF
+    | cons first rest =>
+      rw [hm] at hSingleDom
+      have hAllFirst : ∀ x ∈ first :: rest, x.domain = first.domain := by
+        intro x hx
+        cases List.mem_cons.mp hx with
+        | inl hEq => rw [hEq]
+        | inr hTail =>
+          by_cases hSame : x.domain = first.domain
+          · exact hSame
+          · have hAny : rest.any (fun e => e.domain != first.domain) = true :=
+              List.any_eq_true.mpr ⟨x, hTail, bne_iff_ne.mpr hSame⟩
+            simp [hAny] at hSingleDom
+      have hExpIn : exposure ∈ first :: rest := by
+        rw [← hm]; exact List.mem_filter.mpr ⟨mem, mounted⟩
+      have hOtherIn : other ∈ first :: rest := by
+        rw [← hm]; exact List.mem_filter.mpr ⟨otherMem, otherMounted⟩
+      exact (hAllFirst other hOtherIn).trans (hAllFirst exposure hExpIn).symm
 
 /-- Per-domain caches satisfy `Host.System.QuotaSetup`'s invariants: valid
-domains, clean absolute directories, distinct non-zero project IDs, distinct
-domains, distinct directories, and positive byte limits. -/
+domains, clean non-root absolute directories, distinct non-zero project IDs,
+distinct domains, distinct directories, no prefix-nested directories, and
+positive byte limits. -/
 theorem valid_domain_caches (valid : Valid config) :
-    (∀ c ∈ config.caches, domainValid c.domain = true ∧ absolute c.directory = true ∧
+    (∀ c ∈ config.caches, domainValid c.domain = true ∧ nonRootAbsolute c.directory = true ∧
       c.projectId ≠ 0 ∧ 0 < c.limit) ∧
     (config.caches.map (·.projectId)).Nodup ∧
     (config.caches.map (·.domain)).Nodup ∧
-    (config.caches.map (·.directory)).Nodup := by
+    (config.caches.map (·.directory)).Nodup ∧
+    (∀ c1 ∈ config.caches, ∀ c2 ∈ config.caches, dirNested c1.directory c2.directory = false) := by
   have clean := valid.domainCaches
   simp only [domainCachesProblems, List.append_eq_nil_iff, List.map_eq_nil_iff] at clean
-  obtain ⟨⟨⟨⟨⟨⟨doms, dirs⟩, projNz⟩, limNz⟩, projNodup⟩, domNodup⟩, dirNodup⟩ := clean
-  refine ⟨fun c mem => ?_, ?_, ?_, repeated_nil dirNodup⟩
+  obtain ⟨⟨⟨⟨⟨⟨⟨doms, dirs⟩, projNz⟩, limNz⟩, projNodup⟩, domNodup⟩, dirNodup⟩, noNested⟩ := clean
+  refine ⟨fun c mem => ?_, ?_, ?_, repeated_nil dirNodup, fun c1 m1 c2 m2 => ?_⟩
   · have hDom := each_nil doms c mem
     have hDir := each_nil dirs c mem
     have hProj := each_nil projNz c mem
@@ -697,15 +987,23 @@ theorem valid_domain_caches (valid : Valid config) :
   · by_cases h : (config.caches.map (·.domain)).Nodup
     · exact h
     · simp [h] at domNodup
+  · have hNone := each_nil noNested c1 m1
+    cases hn : dirNested c1.directory c2.directory with
+    | false => rfl
+    | true =>
+      have hAny : config.caches.any (fun c' => dirNested c1.directory c'.directory) = true :=
+        List.any_eq_true.mpr ⟨c2, m2, hn⟩
+      rw [hAny] at hNone
+      cases hNone
 
 /-- When configured, the gateway listener has a non-empty bind address,
-paired TLS paths that are clean absolute paths, and a positive maximum pack
-size. -/
+paired TLS paths that are clean non-root absolute paths, and a positive maximum
+pack size. -/
 theorem valid_gateway (valid : Valid config) :
     ∀ gw, config.gateway = some gw →
       gw.address ≠ [] ∧ gw.tlsCert.isSome = gw.tlsKey.isSome ∧
-        (∀ p, gw.tlsCert = some p → absolute p = true) ∧
-        (∀ p, gw.tlsKey = some p → absolute p = true) ∧ 0 < gw.maxPack := by
+        (∀ p, gw.tlsCert = some p → nonRootAbsolute p = true) ∧
+        (∀ p, gw.tlsKey = some p → nonRootAbsolute p = true) ∧ 0 < gw.maxPack := by
   have clean := valid.gateway
   intro gw eq
   rw [eq] at clean
@@ -719,33 +1017,141 @@ theorem valid_gateway (valid : Valid config) :
     · simp [h] at paired
   · intro p hp
     rw [hp] at certOk
-    by_cases h : absolute p = true
+    by_cases h : nonRootAbsolute p = true
     · exact h
     · simp [h] at certOk
   · intro p hp
     rw [hp] at keyOk
-    by_cases h : absolute p = true
+    by_cases h : nonRootAbsolute p = true
     · exact h
     · simp [h] at keyOk
   · exact Nat.pos_of_ne_zero fun zero => by simp [zero] at packOk
 
-/-- When configured, the IPC socket directory is a clean absolute path. -/
+/-- When configured, the IPC socket directory is a clean non-root absolute path. -/
 theorem valid_ipcDir (valid : Valid config) :
-    ∀ dir, config.ipcDir = some dir → absolute dir = true := by
+    ∀ dir, config.ipcDir = some dir → nonRootAbsolute dir = true := by
   have clean := valid.ipcDir
   intro dir eq
   rw [eq] at clean
   simp only [ipcDirProblems] at clean
-  by_cases h : absolute dir = true
+  by_cases h : nonRootAbsolute dir = true
   · exact h
   · simp [h] at clean
+
+/-- When configured, `catalogTiming` has positive writer and reader TTLs and
+satisfies `Collect.Catalog.CatalogTiming.Valid`. -/
+theorem valid_catalogTiming (valid : Valid config) :
+    ∀ ct, config.catalogTiming = some ct → 0 < ct.writerTtl ∧ 0 < ct.readerTtl ∧ ct.Valid := by
+  have clean := valid.catalogTiming
+  intro ct eq
+  rw [eq] at clean
+  simp only [catalogTimingProblems, List.append_eq_nil_iff] at clean
+  obtain ⟨⟨hW, hR⟩, hG⟩ := clean
+  have hWPos : 0 < ct.writerTtl := Nat.pos_of_ne_zero fun z => by simp [z] at hW
+  have hRPos : 0 < ct.readerTtl := Nat.pos_of_ne_zero fun z => by simp [z] at hR
+  split at hG
+  · rename_i hOk
+    simp only [Bool.and_eq_true, decide_eq_true_eq] at hOk
+    exact ⟨hWPos, hRPos, hOk.1, hOk.2⟩
+  · cases hG
+
+/-- When configured, `[catalog]` carries a 16-byte `storeId`, non-empty
+distinct 32-byte Snapshot and Timestamp keys, `0 < compactLeaseMargin <
+compactLeaseTerm`, positive `minFreshness` (when set), valid distinct quorum
+rules, and boundary-valid routes with non-empty `cred`/`bucket` and distinct
+prefixes. -/
+theorem valid_catalog (valid : Valid config) :
+    ∀ c, config.catalog = some c →
+      c.storeId.length = 16 ∧
+      c.snapshotKeys ≠ [] ∧ c.snapshotKeys.Nodup ∧ (∀ k ∈ c.snapshotKeys, k.length = 32) ∧
+      c.tsKeys ≠ [] ∧ c.tsKeys.Nodup ∧ (∀ k ∈ c.tsKeys, k.length = 32) ∧
+      0 < c.compactLeaseMargin ∧ c.compactLeaseMargin < c.compactLeaseTerm ∧
+      (∀ m, c.minFreshness = some m → 0 < m) ∧
+      (∀ r ∈ c.quorumRules, quorumRuleValid r = true) ∧
+      (c.quorumRules.map fun r => (r.labelKey, r.labelValue)).Nodup ∧
+      (∀ rt ∈ c.routes, rt.boundaryValid = true ∧ !rt.cred.isEmpty ∧ !rt.bucket.isEmpty) ∧
+      (c.routes.map (·.prefix_)).Nodup := by
+  have clean := valid.catalog
+  intro c eq
+  rw [eq] at clean
+  simp only [catalogProblems, List.append_eq_nil_iff] at clean
+  obtain ⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨hSid, hSnNe⟩, hSnLen⟩, hSnNd⟩, hTsNe⟩, hTsLen⟩, hTsNd⟩, hLease⟩, hFresh⟩,
+    hQuor⟩, hQuorNd⟩, hRtB⟩, hRtTgt⟩, hRtNd⟩ := clean
+  refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
+  · split at hSid
+    · assumption
+    · cases hSid
+  · intro h; simp [h] at hSnNe
+  · split at hSnNd
+    · assumption
+    · cases hSnNd
+  · intro k hk
+    by_cases h32 : k.length = 32
+    · exact h32
+    · have hAny : c.snapshotKeys.any (fun k => k.length != 32) = true :=
+        List.any_eq_true.mpr ⟨k, hk, bne_iff_ne.mpr h32⟩
+      simp [hAny] at hSnLen
+  · intro h; simp [h] at hTsNe
+  · split at hTsNd
+    · assumption
+    · cases hTsNd
+  · intro k hk
+    by_cases h32 : k.length = 32
+    · exact h32
+    · have hAny : c.tsKeys.any (fun k => k.length != 32) = true :=
+        List.any_eq_true.mpr ⟨k, hk, bne_iff_ne.mpr h32⟩
+      simp [hAny] at hTsLen
+  · by_cases h : 0 < c.compactLeaseMargin ∧ c.compactLeaseMargin < c.compactLeaseTerm
+    · exact h.1
+    · simp [h] at hLease
+  · by_cases h : 0 < c.compactLeaseMargin ∧ c.compactLeaseMargin < c.compactLeaseTerm
+    · exact h.2
+    · simp [h] at hLease
+  · intro m hm
+    exact Nat.pos_of_ne_zero fun z => by subst z; simp [hm] at hFresh
+  · intro r hr
+    cases hv : quorumRuleValid r with
+    | true => rfl
+    | false =>
+      have hAny : c.quorumRules.any (!quorumRuleValid ·) = true :=
+        List.any_eq_true.mpr ⟨r, hr, by simp [hv]⟩
+      simp [hAny] at hQuor
+  · split at hQuorNd
+    · assumption
+    · cases hQuorNd
+  · intro rt hrt
+    have hBound : rt.boundaryValid = true := by
+      cases hv : rt.boundaryValid with
+      | true => rfl
+      | false =>
+        have hAny : c.routes.any (!·.boundaryValid) = true :=
+          List.any_eq_true.mpr ⟨rt, hrt, by simp [hv]⟩
+        simp [hAny] at hRtB
+    have hCred : !rt.cred.isEmpty = true := by
+      cases hc : rt.cred.isEmpty with
+      | false => rfl
+      | true =>
+        have hAny : c.routes.any (fun x => x.cred.isEmpty || x.bucket.isEmpty) = true :=
+          List.any_eq_true.mpr ⟨rt, hrt, by simp [hc]⟩
+        simp [hAny] at hRtTgt
+    have hBkt : !rt.bucket.isEmpty = true := by
+      cases hb : rt.bucket.isEmpty with
+      | false => rfl
+      | true =>
+        have hAny : c.routes.any (fun x => x.cred.isEmpty || x.bucket.isEmpty) = true :=
+          List.any_eq_true.mpr ⟨rt, hrt, by simp [hb]⟩
+        simp [hAny] at hRtTgt
+    exact ⟨hBound, hCred, hBkt⟩
+  · split at hRtNd
+    · assumption
+    · cases hRtNd
 
 /-- Only a cache surface has a retention age, and the age is not zero. -/
 theorem valid_retention (valid : Valid config) :
     ∀ exposure ∈ config.exposures, ∀ age, exposure.retention = some age →
       exposure.surface.expires = true ∧ 0 < age := by
   simp only [Valid, problems, List.append_eq_nil_iff] at valid
-  have clean := valid.1.1.1.1.2
+  have clean := valid.1.1.1.1.1.1.1.2
   simp only [retentionProblems, List.append_eq_nil_iff] at clean
   intro exposure mem age set
   have isCache := each_nil clean.1 exposure mem
@@ -757,7 +1163,7 @@ theorem valid_retention (valid : Valid config) :
 /-- Valid timing satisfies the collector's inequalities. -/
 theorem valid_timing (valid : Valid config) : config.timing.Valid := by
   simp only [Valid, problems, List.append_eq_nil_iff] at valid
-  have clean := valid.1.1.1.1.1.2
+  have clean := valid.1.1.1.1.1.1.1.1.2
   simp only [timingProblems, List.append_eq_nil_iff] at clean
   constructor
   · apply Decidable.byContradiction

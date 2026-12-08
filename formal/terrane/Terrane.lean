@@ -13,6 +13,7 @@ import Terrane.Cache.Oci
 import Terrane.Cache.Oci.Names
 import Terrane.Cache.Oci.Simulates
 import Terrane.Cache.Reapi
+import Terrane.Cache.ReapiCatalog
 import Terrane.Cache.Retention.Actions
 import Terrane.Cache.Retention
 import Terrane.Cache.Retention.Oci
@@ -23,6 +24,7 @@ import Terrane.Cbor
 import Terrane.Checkout
 import Terrane.Chunker
 import Terrane.Cli
+import Terrane.Collect.Catalog
 import Terrane.Collect.Check
 import Terrane.Collect.Invariant
 import Terrane.Collect
@@ -32,6 +34,7 @@ import Terrane.Composefs
 import Terrane.Config
 import Terrane.Content
 import Terrane.Domains
+import Terrane.Domains.CatalogPromote
 import Terrane.Edge
 import Terrane.Format.Commit
 import Terrane.Format.Gear
@@ -62,9 +65,12 @@ import Terrane.Host.System
 import Terrane.Ident
 import Terrane.Jobs
 import Terrane.Mount
+import Terrane.Multimap.Core
+import Terrane.Multimap.Manifest
 import Terrane.Nar
 import Terrane.Nix.Base32
 import Terrane.Nix.Cache
+import Terrane.Nix.Catalog
 import Terrane.Nix.Narinfo
 import Terrane.Nix.Serve
 import Terrane.Nix.StorePath
@@ -72,6 +78,9 @@ import Terrane.Overlay
 import Terrane.Procedure
 import Terrane.Programs
 import Terrane.Prolly
+import Terrane.Provenance.Labels
+import Terrane.Provenance.Recall
+import Terrane.Provenance.Router
 import Terrane.Publish
 import Terrane.Realize
 import Terrane.Refs
@@ -83,6 +92,9 @@ import Terrane.Tiers
 import Terrane.Tree
 import Terrane.Trust
 import Terrane.Trust.View
+import Terrane.Wal.Keys
+import Terrane.Wal.Overlay
+import Terrane.Wal.Segment
 import Terrane.Wire.Body
 import Terrane.Wire.Errors
 import Terrane.Wire.Gateway
@@ -125,6 +137,7 @@ reproduce, the user it runs as, and what it must never hold.
 | `terrane` | Command line: commit, checkout, fork, merge, fold, diff, log, blame, tag, push, pull, mount, token. |
 | `terraned` | Gateway: the HTTP protocol in front of a store, authorization, and the protocol surfaces. |
 | `terrane-gc` | The collector. |
+| `terrane-compact` | Optional maintenance/compaction daemon: compacts WAL segments into immutable L1 manifests and refreshes short-TTL snapshot Timestamps; never deletes WALs or old packs. |
 | `terrane-cached` | Host cache: verified chunks and sealed files on one machine, leases, eviction, quota. |
 | `terrane-seal` | The only writer of the sealed directory. |
 | `terrane-fuse` | Read-only FUSE server over a structural index and sealed files. |
@@ -152,8 +165,15 @@ reproduce, the user it runs as, and what it must never hold.
 9. `Surface`, `Overlay`, `Mount`, `Format.Index`, `Fuse`, `Composefs`,
    `Realize`: how a tree is mounted, read-only and writable.
 10. `Nar`, `Nix.*`, `Cache.*`: the Nix binary cache, the REAPI cache, the OCI
-    registry, the GitHub Actions cache, and cache retention.
-11. `Cli`, `Config`, `Procedure`, `Checkout`, `Jobs`: the command line, the
+    registry, the GitHub Actions cache, cache retention, and multi-realization
+    catalog projections (`Nix.Catalog`, `Cache.ReapiCatalog`).
+11. `Wal.*`, `Multimap.*`, `Collect.Catalog`, `Provenance.*`: prefix-scoped
+    storage, writer-scoped immutable hash-chained WALs, L0+L1 overlay with
+    silent WAL-gap freedom, conflict-free labeled multimaps, Hotcache,
+    optional server-time compaction decoupled from GC, disjoint Biscuit-style
+    trust scopes, digest-bound quorum endorsements, and TUF-style atomic
+    recall/freshness routing.
+12. `Cli`, `Config`, `Procedure`, `Checkout`, `Jobs`: the command line, the
     daemons' configuration, each command's ordered effects, and tree jobs.
 
 ## The guarantees, in brief
@@ -206,6 +226,35 @@ reproduce, the user it runs as, and what it must never hold.
   manifest's blobs are present (`Nix.Cache.getNar_verifies`,
   `Narinfo.fingerprint_rewrite`, `Cache.Reapi.getActionResult_complete`,
   `Cache.Oci.blobs_present`).
+- **Writer-scoped WAL & Multimap Catalog.** Prefix-routed `ScopedStore`
+  confines writers to `<domain>/wal/<writer_id>/` and probes under the
+  caller's writable prefix; hash-chained WAL scanning deterministically detects
+  any missing sequence number; labeled multimap merge is associative,
+  commutative, and idempotent with Hotcache lookup equivalence; compaction
+  never deletes inline and is not a liveness dependency; catalog GC closes both
+  the silent WAL-gap race and the deduplication-vs-GC TOCTOU race
+  (`Store.ScopedStore.confined`, `Wal.silent_wal_gap_freedom`,
+  `Wal.equivocation_detected_not_gap`, `Multimap.merge_assoc`,
+  `Multimap.hotcache_lookup_equiv`, `Multimap.compactor_never_deletes`,
+  `Collect.Catalog.CatalogInv.reach`, `Collect.Catalog.catalog_gc_no_dedup_toctou`,
+  `Collect.Catalog.catalog_gc_no_silent_wal_gap`,
+  `Collect.Catalog.catalog_anti_resurrection_reach`).
+- **Authenticated Label Routing & Catalog Projections.** `origin.*`,
+  `endorsed.*`, and `local.*` trust scopes are disjoint; endorsements bind
+  strictly to immutable digests with optional $t$-of-$n$ distinct-signer
+  quorums; recalls override all positive matches, resist signature
+  malleability, enforce authenticated TUF-style freshness with orthogonal
+  rollback floors, and prevent WAL resurrection; content-pinned Nix closure
+  canonicalization preserves pinned multi-realization coexistence, closes
+  input-addressed mix-and-match, and projects into a `Terrane.Nix.Cache.WellFormed`
+  tree matching the virtual `/nix/store` view; REAPI catalog selection guarantees
+  arbitrary-depth transitive CAS completeness
+  (`Provenance.origin_only_from_issuer_root`, `Provenance.endorsement_digest_bound`,
+  `Provenance.deny_overrides_all_positive`, `Provenance.anti_resurrection`,
+  `Provenance.tier_barrier_blocks_fallback`, `Provenance.authorizedSelect_sound`,
+  `Nix.Catalog.canonicalize_content_pinned`, `Nix.Catalog.buildCacheTree_wellFormed`,
+  `Nix.Catalog.http_virtual_store_equiv`,
+  `Cache.ReapiCatalog.getActionResult_transitive_complete`).
 
 ## What is assumed
 
@@ -220,8 +269,8 @@ test against the real system.
 | BLAKE3 and SHA-256 have no collisions an adversary can find. | `CollisionFree`; every theorem that says an id determines its content. |
 | A signature verifies only for the message its key signed. | `Authz.authorize_issued`; `Format.Commit.Scheme.Binding`. |
 | zstd decompresses what it compressed. | `Format.Pack.Body.content`. |
-| The object store gives read-after-write, create-if-absent, and compare-and-swap, and its clock is monotone. | `Store.Bucket.apply`; `Store.probe` checks the two conditional writes at startup. |
-| A LIST returns every key older than one hour. | `Collect.Timing.listLag`. |
+| The object store gives read-after-write, create-if-absent, and compare-and-swap, and its clock is monotone (`store_now`, e.g. HTTP `Date:`). | `Store.Bucket.apply`; `Store.probe` / `Store.ScopedStore.probePrefix` check conditional writes at startup; `Multimap.CompactLease` anchors lease expiry strictly to `store_now`. |
+| A LIST returns every key older than one hour. | `Collect.Timing.listLag`; `Collect.Catalog.CatalogTiming.listLag`. |
 | A writer's clock is within 300 seconds of the store's. | `Collect.Timing.skew`; `Format.Token.Replay`. |
 | A mark reads the refs as one snapshot, and the collector's lease check is atomic with the destructive request it guards. | `Collect.Allowed`. |
 | A file with fs-verity enabled cannot be written, and verity cannot be enabled while a writer has the file open. | `Host.Seal.File`. |
@@ -286,3 +335,53 @@ Change a definition and its theorems in the same commit as the design change
 they describe. A new platform fact becomes a definition or a hypothesis,
 never an `axiom`, and gets a row in the table above.
 -/
+
+namespace Terrane
+
+/-- Complete inventory of all `"terrane-*-v1"` BLAKE3/signature domain separation
+tags across the entire Terrane specification. -/
+def allDomainTags : List Bytes :=
+  [ Ident.domain .chunk
+  , Ident.domain .manifest
+  , Ident.domain .node
+  , Ident.domain .commit
+  , Ident.domain .pack
+  , Ident.domain .token
+  , Ident.fileDomain
+  , Format.Node.boundaryDomain
+  , Format.Gear.seed.dropLast
+  , Format.Token.Message.domain (.root ⟨[], [], 0, [], []⟩)
+  , Format.Token.Message.domain (.block [] ⟨[], [], []⟩)
+  , Format.Token.Message.domain (.request [] ⟨.public, none, .read⟩ ⟨[], [], [], 0, []⟩)
+  , Wal.segmentSigDomain
+  , Wal.segmentIdDomain
+  , Wal.merkleLeafDomain
+  , Wal.unsignedPayloadDomain
+  , Wal.variantIdDomain
+  , Multimap.multimapRootDomain
+  , Multimap.manifestDomain
+  , Multimap.shardDomain
+  , Multimap.hotcacheDomain
+  , Provenance.endorsementDomain
+  , Provenance.recallDomain
+  , Provenance.snapshotDomain
+  , Provenance.timestampDomain
+  , Nix.Catalog.narContentDomain
+  , Nix.Catalog.nixBindingMetaDomain
+  , Cache.ReapiCatalog.actionResultContentDomain
+  ]
+
+/-- **Global Domain-Tag Disjointness:** All 28 `"terrane-*-v1"` domain separation
+tags across the entire library are pairwise distinct (closing the
+`"terrane-manifest-v1"` collision between `Ident.Kind.manifest` and
+`Multimap.manifestDomain` and guaranteeing no two object/signature domains ever
+collide). -/
+theorem all_domain_tags_pairwise_distinct : allDomainTags.Nodup := by
+  decide
+
+/-- No `"terrane-*-v1"` domain tag contains an embedded NUL (`0x00`) separator
+byte, ensuring `tag ++ 0x00 :: payload` is unambiguously prefix-delimited. -/
+theorem all_domain_tags_no_zero : ∀ tag ∈ allDomainTags, (0 : UInt8) ∉ tag := by
+  decide
+
+end Terrane

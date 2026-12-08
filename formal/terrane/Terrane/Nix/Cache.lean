@@ -117,6 +117,16 @@ structure Config where
   /-- Whether a narinfo may refer to a store path the cache does not hold.
   When false the cache is closed under references. -/
   allowDangling : Bool
+  /-- Maximum number of conflicting staged narinfo fingerprints permitted per
+  `(storePathHash, narHash)` key before new conflicting uploads are refused
+  with `.stagingFull`. -/
+  maxStagedPerKey : Nat := 4
+  /-- Maximum total number of staged narinfo entries queued across all keys
+  before new uploads are refused with `.stagingFull`. -/
+  maxStagedInfos : Nat := 1024
+  /-- Maximum total number of staged NAR archives queued across all keys
+  before new uploads are refused with `.stagingFull`. -/
+  maxStagedNars : Nat := 1024
 
 /-- The content store the surface reads and writes file bytes through: the
 type every cache surface takes. It returns what it stored
@@ -260,16 +270,22 @@ inductive Error where
   | badSignature
   /-- A signature to add is already one of the narinfo's. -/
   | signaturePresent
+  /-- Staging capacity was reached — either the per-`(storePathHash, narHash)`
+  cap (`Config.maxStagedPerKey`) or the global cap (`Config.maxStagedInfos` /
+  `Config.maxStagedNars`). -/
+  | stagingFull
   deriving DecidableEq, Repr
 
 /-- The checks on an upload that need no cache: the narinfo, the archive's
-form, its hash, and its length, in that order. -/
+form, signature line syntax (`Narinfo.validSignature`), archive hash, and
+archive length, in that order. -/
 def admit (cfg : Config) (text nar : Bytes) : Except Error (Narinfo × Narinfo.Facts × Nar.Lit) :=
   match Narinfo.read cfg.storeDir text, Nar.parse nar with
   | .error problem, _ => .error (.narinfo problem)
   | .ok _, none => .error .notCanonical
   | .ok (info, facts), some lit =>
-    if Base32.encode (Sha256.hash nar) ≠ facts.narHash then .error .hashMismatch
+    if !(Narinfo.values Narinfo.keySig info.lines).all Narinfo.validSignature then .error .badSignature
+    else if Base32.encode (Sha256.hash nar) ≠ facts.narHash then .error .hashMismatch
     else if nar.length ≠ facts.narSize then .error .sizeMismatch
     else .ok (info, facts, lit)
 
@@ -579,13 +595,53 @@ theorem admit_ok {text nar : Bytes} {info : Narinfo} {facts : Narinfo.Facts} {li
   · next info' facts' lit' checked parsed =>
     split at admitted
     · simp at admitted
-    · next hashed =>
+    · split at admitted
+      · simp at admitted
+      · next hashed =>
+        split at admitted
+        · simp at admitted
+        · next sized =>
+          simp only [Except.ok.injEq, Prod.mk.injEq] at admitted
+          obtain ⟨rfl, rfl, rfl⟩ := admitted
+          exact ⟨checked, parsed, Classical.not_not.mp hashed, Classical.not_not.mp sized⟩
+
+/-- Every narinfo accepted by `admit` carries only well-formed `Sig:` lines
+(`Narinfo.validSignature`), matching `Op.addSignature` and `Serve.handle`. -/
+theorem admit_validSignatures {text nar : Bytes} {info : Narinfo} {facts : Narinfo.Facts}
+    {lit : Nar.Lit} (admitted : admit cfg text nar = .ok (info, facts, lit)) :
+    (Narinfo.values Narinfo.keySig info.lines).all Narinfo.validSignature = true := by
+  unfold admit at admitted
+  split at admitted
+  · simp at admitted
+  · simp at admitted
+  · split at admitted
+    · simp at admitted
+    · next hValid =>
       split at admitted
       · simp at admitted
-      · next sized =>
-        simp only [Except.ok.injEq, Prod.mk.injEq] at admitted
-        obtain ⟨rfl, rfl, rfl⟩ := admitted
-        exact ⟨checked, parsed, Classical.not_not.mp hashed, Classical.not_not.mp sized⟩
+      · split at admitted
+        · simp at admitted
+        · simp only [Except.ok.injEq, Prod.mk.injEq] at admitted
+          obtain ⟨rfl, _, _⟩ := admitted
+          simpa using hValid
+
+/-- Direct surface `Op.put` (`admit`) rejects any narinfo carrying a malformed
+`Sig:` line with `.error .badSignature`. -/
+theorem admit_rejects_badSignature {text nar : Bytes} {info : Narinfo} {facts : Narinfo.Facts}
+    {lit : Nar.Lit} {sig : Bytes}
+    (checked : Narinfo.read cfg.storeDir text = .ok (info, facts))
+    (parsed : Nar.parse nar = some lit)
+    (hasSig : sig ∈ Narinfo.values Narinfo.keySig info.lines)
+    (badSig : Narinfo.validSignature sig = false) :
+    admit cfg text nar = .error .badSignature := by
+  have hNotAll : (Narinfo.values Narinfo.keySig info.lines).all Narinfo.validSignature = false := by
+    cases hAll : (Narinfo.values Narinfo.keySig info.lines).all Narinfo.validSignature with
+    | false => rfl
+    | true =>
+      have hOk := List.all_eq_true.mp hAll sig hasSig
+      rw [badSig] at hOk
+      cases hOk
+  simp [admit, checked, parsed, hNotAll]
 
 /-- With dangling references forbidden, no missing reference means every
 reference is the path itself or present. -/
@@ -838,7 +894,7 @@ theorem signatures_serve {text : Bytes} (parsed : Narinfo.parse text = some info
 /-- The narinfo of every hash part after a signature is added: the same
 facts, and the narinfo with the new line. -/
 theorem resigned_record (wf : WellFormed cfg c tree)
-    (read : record cfg c tree hash = some (info, facts)) (oneLine : Narinfo.newline ∉ signature)
+    (read : record cfg c tree hash = some (info, facts)) (oneLine : Narinfo.CleanValue signature)
     (other : Bytes) :
     record cfg c (resigned c tree hash (Narinfo.addSignature info signature).text) other =
       if other = hash then some (Narinfo.addSignature info signature, facts)
@@ -859,7 +915,7 @@ theorem resigned_archive (wf : WellFormed cfg c tree) (text base : Bytes) :
 /-- What is served after a signature is added: the same archive, the served
 narinfo with the new `Sig` line appended, and every other path as before. -/
 theorem resigned_entry (wf : WellFormed cfg c tree)
-    (read : record cfg c tree hash = some (info, facts)) (oneLine : Narinfo.newline ∉ signature)
+    (read : record cfg c tree hash = some (info, facts)) (oneLine : Narinfo.CleanValue signature)
     {nar : Bytes} (packed : archive c tree facts.path.base = some nar) (other : Bytes) :
     entry cfg c (resigned c tree hash (Narinfo.addSignature info signature).text) other =
       if other = hash then
@@ -872,7 +928,7 @@ theorem resigned_entry (wf : WellFormed cfg c tree)
 
 /-- Adding a signature keeps the tree well formed. -/
 theorem resigned_wellFormed (wf : WellFormed cfg c tree)
-    (read : record cfg c tree hash = some (info, facts)) (oneLine : Narinfo.newline ∉ signature) :
+    (read : record cfg c tree hash = some (info, facts)) (oneLine : Narinfo.CleanValue signature) :
     WellFormed cfg c (resigned c tree hash (Narinfo.addSignature info signature).text) := by
   obtain ⟨text, _, checked⟩ := record_read read
   obtain ⟨nar, _, named, packed, hashed, sized⟩ := entry_of_record wf read

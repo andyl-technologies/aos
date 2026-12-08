@@ -47,7 +47,8 @@ theorem step_sound {op : Op} {registry registry' : Registry} (sound : Sound regi
     · next named =>
       cases stepped
       refine ⟨fun other stored found => ?_, sound.manifests, sound.tags,
-        fun repo digest other present listed => ?_, sound.manifestRefsExist, sound.manifestComplete⟩
+        fun repo digest other present listed => ?_, sound.refsExist, sound.manifestRefsExist,
+        sound.manifestComplete⟩
       · simp only [assign] at found
         split at found
         · next same =>
@@ -65,62 +66,81 @@ theorem step_sound {op : Op} {registry registry' : Registry} (sound : Sound regi
     split at stepped
     · cases stepped
     · next accepted =>
-      cases stepped
-      have ok := manifestRefusal_none accepted
-      have checkedBlobs := ok.2.2.1
-      have checkedMRefs := ok.2.2.2.1
-      have notPinned := ok.2.2.2.2
-      refine ⟨sound.blobs, fun r d stored found => ?_, fun r t d bound => ?_,
-        fun r d hash present listed => ?_, fun r d absent => ?_, fun r d child present listed => ?_⟩
-      · simp only at found
-        split at found
-        · next same =>
-          cases found
-          exact same.2
-        · exact sound.manifests r d stored found
-      · simp only at bound ⊢
+      split at stepped
+      · next alreadyPresent =>
+        cases stepped
+        refine ⟨sound.blobs, sound.manifests, fun r t d bound => ?_, sound.complete,
+          sound.refsExist, sound.manifestRefsExist, sound.manifestComplete⟩
+        simp only at bound
         split at bound
         · next same =>
           cases bound
-          simp [same.1]
-        · have before := sound.tags r t d bound
-          split
-          · rfl
-          · exact before
-      · simp only at present listed
-        split at listed
-        · exact (checkedBlobs hash listed).2
-        · next other =>
-          simp only [other, ↓reduceIte] at present
-          exact sound.complete r d hash present listed
-      · simp only at absent ⊢
-        split at absent
-        · simp at absent
-        · next other =>
-          simp only [other, ↓reduceIte]
-          exact sound.manifestRefsExist r d absent
-      · simp only at present listed ⊢
-        split at listed
-        · next same =>
-          obtain ⟨rfl, rfl⟩ := same
-          have childOk := checkedMRefs child listed
-          simp only [childOk.2.1, and_false, ↓reduceIte]
-          exact ⟨childOk.2.2.1, childOk.2.2.2⟩
-        · next other =>
-          simp only [other, ↓reduceIte] at present
-          have before := sound.manifestComplete r d child present listed
-          by_cases hitChild : r = repo ∧ child = digestOf bytes
-          · obtain ⟨rfl, rfl⟩ := hitChild
-            simp only [and_self, ↓reduceIte, Option.isSome_some, true_and]
-            cases hEmpty : manifestRefs.isEmpty with
-            | true => rfl
-            | false =>
-              have hNe : manifestRefs ≠ [] := List.isEmpty_eq_false_iff.mp hEmpty
-              have hNotPin := notPinned hNe
-              have hPin : ∃ parent, digestOf bytes ∈ registry.manifestRefs r parent := ⟨d, listed⟩
-              simp [hPin] at hNotPin
-          · simp only [hitChild, ↓reduceIte]
-            exact before
+          rw [same.1]
+          exact alreadyPresent
+        · exact sound.tags r t d bound
+      · cases stepped
+        have ok := manifestRefusal_none accepted
+        have checkedBlobs := ok.2.2.1
+        have checkedMRefs := ok.2.2.2.1
+        have notPinned := ok.2.2.2.2
+        refine ⟨sound.blobs, fun r d stored found => ?_, fun r t d bound => ?_,
+          fun r d hash present listed => ?_, fun r d absent => ?_, fun r d absent => ?_,
+          fun r d child present listed => ?_⟩
+        · simp only at found
+          split at found
+          · next same =>
+            cases found
+            exact same.2
+          · exact sound.manifests r d stored found
+        · simp only at bound ⊢
+          split at bound
+          · next same =>
+            cases bound
+            simp [same.1]
+          · have before := sound.tags r t d bound
+            split
+            · rfl
+            · exact before
+        · simp only at present listed
+          split at listed
+          · exact (checkedBlobs hash listed).2
+          · next other =>
+            simp only [other, ↓reduceIte] at present
+            exact sound.complete r d hash present listed
+        · simp only at absent ⊢
+          split at absent
+          · simp at absent
+          · next other =>
+            simp only [other, ↓reduceIte]
+            exact sound.refsExist r d absent
+        · simp only at absent ⊢
+          split at absent
+          · simp at absent
+          · next other =>
+            simp only [other, ↓reduceIte]
+            exact sound.manifestRefsExist r d absent
+        · simp only at present listed ⊢
+          split at listed
+          · next same =>
+            obtain ⟨rfl, rfl⟩ := same
+            have childOk := checkedMRefs child listed
+            simp only [childOk.2.1, and_false, ↓reduceIte]
+            exact ⟨childOk.2.2.1, childOk.2.2.2⟩
+          · next other =>
+            simp only [other, ↓reduceIte] at present
+            have before := sound.manifestComplete r d child present listed
+            by_cases hitChild : r = repo ∧ child = digestOf bytes
+            · obtain ⟨rfl, rfl⟩ := hitChild
+              simp only [and_self, ↓reduceIte, Option.isSome_some, true_and]
+              cases hEmpty : manifestRefs.isEmpty with
+              | true => rfl
+              | false =>
+                have hNe : manifestRefs ≠ [] := List.isEmpty_eq_false_iff.mp hEmpty
+                have hNotPin := notPinned hNe
+                have hPin : ∃ parent, digestOf bytes ∈ registry.manifestRefs r parent := ⟨d, listed⟩
+                simp [hPin] at hNotPin
+            · simp only [hitChild, ↓reduceIte]
+              exact before
   | deleteManifest repo digest =>
     simp only [step] at stepped
     split at stepped
@@ -131,7 +151,7 @@ theorem step_sound {op : Op} {registry registry' : Registry} (sound : Sound regi
           · next notPinned =>
             cases stepped
             refine ⟨sound.blobs, fun r d stored found => ?_, fun r t d bound => ?_,
-              fun r d hash present listed => ?_, fun r d absent => ?_,
+              fun r d hash present listed => ?_, fun r d absent => ?_, fun r d absent => ?_,
               fun r d child present listed => ?_⟩
             · simp only at found
               split at found
@@ -152,6 +172,12 @@ theorem step_sound {op : Op} {registry registry' : Registry} (sound : Sound regi
               · next other =>
                 simp only [other, ↓reduceIte] at present
                 exact sound.complete r d hash present listed
+            · simp only at absent ⊢
+              split
+              · rfl
+              · next other =>
+                simp only [other, ↓reduceIte] at absent
+                exact sound.refsExist r d absent
             · simp only at absent ⊢
               split
               · rfl
@@ -178,7 +204,7 @@ theorem step_sound {op : Op} {registry registry' : Registry} (sound : Sound regi
       · split at stepped
         · cases stepped
           refine ⟨sound.blobs, sound.manifests, fun r t d bound => ?_, sound.complete,
-            sound.manifestRefsExist, sound.manifestComplete⟩
+            sound.refsExist, sound.manifestRefsExist, sound.manifestComplete⟩
           simp only at bound
           split at bound
           · cases bound
@@ -194,7 +220,7 @@ theorem step_sound {op : Op} {registry registry' : Registry} (sound : Sound regi
       · next free =>
         cases stepped
         refine ⟨fun other stored found => ?_, sound.manifests, sound.tags,
-          fun repo digest other present listed => ?_, sound.manifestRefsExist,
+          fun repo digest other present listed => ?_, sound.refsExist, sound.manifestRefsExist,
           sound.manifestComplete⟩
         · simp only [assign] at found
           split at found
@@ -271,23 +297,33 @@ theorem apply_canonical {contents : Contents} {op : Op} {tree tree' : Node} (can
     split at applied
     · cases applied
     · next accepted =>
-      cases applied
       obtain ⟨validRepo, validTags, _⟩ := manifestRefusal_none accepted
-      refine canonical_setEntry canon validRepos validRepo (canonical_node ?_ ?_ ?_ ?_ ?_ ?_)
-      · split
-        · exact Tree.canonical_erase (digestOf bytes) (mRefs repo)
-        · exact Tree.canonical_insert (mRefs repo) (validName_digestOf bytes) (.file _ _ _)
-      · exact Tree.canonical_insert (manifests repo) (validName_digestOf bytes) (.file _ _ _)
-      · exact Tree.canonical_insert (mediaTypes repo) (validName_digestOf bytes) (.file _ _ _)
-      · exact Tree.canonical_insert (refsDirs repo) (validName_digestOf bytes) (.file _ _ _)
-      · cases subject with
-        | some s => exact Tree.canonical_insert (subjects repo) (validName_digestOf bytes) (.file _ _ _)
-        | none => exact Tree.canonical_erase (digestOf bytes) (subjects repo)
-      · cases reference with
+      split at applied
+      · cases applied
+        refine canonical_setEntry canon validRepos validRepo
+          (canonical_node (mRefs repo) (manifests repo) (mediaTypes repo) (refsDirs repo)
+            (subjects repo) ?_)
+        cases reference with
         | tag name =>
           exact Tree.canonical_insert (tags repo) (validName_of_validTag (validTags name rfl))
             (.symlink _)
-        | digest digest => exact tags repo
+        | digest _ => exact tags repo
+      · cases applied
+        refine canonical_setEntry canon validRepos validRepo (canonical_node ?_ ?_ ?_ ?_ ?_ ?_)
+        · split
+          · exact Tree.canonical_erase (digestOf bytes) (mRefs repo)
+          · exact Tree.canonical_insert (mRefs repo) (validName_digestOf bytes) (.file _ _ _)
+        · exact Tree.canonical_insert (manifests repo) (validName_digestOf bytes) (.file _ _ _)
+        · exact Tree.canonical_insert (mediaTypes repo) (validName_digestOf bytes) (.file _ _ _)
+        · exact Tree.canonical_insert (refsDirs repo) (validName_digestOf bytes) (.file _ _ _)
+        · cases subject with
+          | some s => exact Tree.canonical_insert (subjects repo) (validName_digestOf bytes) (.file _ _ _)
+          | none => exact Tree.canonical_erase (digestOf bytes) (subjects repo)
+        · cases reference with
+          | tag name =>
+            exact Tree.canonical_insert (tags repo) (validName_of_validTag (validTags name rfl))
+              (.symlink _)
+          | digest digest => exact tags repo
   | deleteManifest repo digest =>
     simp only [apply] at applied
     split at applied
@@ -358,18 +394,40 @@ theorem pull_by_digest {registry : Registry} (sound : Sound registry)
   obtain ⟨stored, present, rfl, rfl, _⟩ := served
   exact ⟨rfl, (sound.manifests repo _ _ present).symm⟩
 
-/-- A pull by tag, right after a push to that tag, returns the manifest and
-persisted `Content-Type` pushed. -/
+/-- A pull by tag, right after a fresh push to that tag, returns the manifest
+and persisted `Content-Type` pushed. -/
 theorem pull_after_push {registry registry' : Registry} {repo name bytes mediaType : Bytes}
     {refs manifestRefs : List Bytes} {subject : Option Bytes}
+    (fresh : registry.manifest repo (digestOf bytes) = none)
     (pushed : step (.putManifest repo (.tag name) bytes mediaType refs manifestRefs subject)
       registry = .ok registry') :
     getManifest registry' repo (.tag name) = some (digestOf bytes, bytes, mediaType) := by
-  simp only [step] at pushed
+  simp only [step, fresh, Option.isSome_none, Bool.false_eq_true, ↓reduceIte] at pushed
   split at pushed
   · cases pushed
   · cases pushed
     simp [getManifest]
+
+/-- Immutability of already-stored manifests: re-pushing an already-stored
+manifest digest `d` (even with arbitrary bogus `refs`, `manifestRefs`, or
+`subject`) NEVER modifies `manifest`, `mediaType`, `refs`, `manifestRefs`, or
+`subject` for `d`, closing the `refs/<d>` overwrite + `deleteBlob` exploit. -/
+theorem reput_manifest_preserves_refs {registry registry' : Registry}
+    {repo : Bytes} {reference : Reference} {bytes mediaType : Bytes}
+    {refs manifestRefs : List Bytes} {subject : Option Bytes} {existing : Bytes}
+    (present : registry.manifest repo (digestOf bytes) = some existing)
+    (pushed : step (.putManifest repo reference bytes mediaType refs manifestRefs subject)
+      registry = .ok registry') :
+    registry'.manifest = registry.manifest ∧
+      registry'.mediaType = registry.mediaType ∧
+      registry'.refs = registry.refs ∧
+      registry'.manifestRefs = registry.manifestRefs ∧
+      registry'.subject = registry.subject := by
+  simp only [step, present, Option.isSome_some, ↓reduceIte] at pushed
+  split at pushed
+  · cases pushed
+  · cases pushed
+    exact ⟨rfl, rfl, rfl, rfl, rfl⟩
 
 /-- A tag keeps naming the same manifest through every write except a push
 to that tag, deletion of that tag, or deletion of that manifest. -/
@@ -390,10 +448,15 @@ theorem tag_stable {op : Op} {registry registry' : Registry} {repo name digest :
     simp only [step] at stepped
     split at stepped
     · cases stepped
-    · cases stepped
-      have other : ¬ (repo = r ∧ reference = .tag name) := fun same =>
-        notPushed bytes mediaType refs manifestRefs subject (by rw [same.1, same.2])
-      simp [other, bound]
+    · split at stepped
+      · cases stepped
+        have other : ¬ (repo = r ∧ reference = .tag name) := fun same =>
+          notPushed bytes mediaType refs manifestRefs subject (by rw [same.1, same.2])
+        simp [other, bound]
+      · cases stepped
+        have other : ¬ (repo = r ∧ reference = .tag name) := fun same =>
+          notPushed bytes mediaType refs manifestRefs subject (by rw [same.1, same.2])
+        simp [other, bound]
   | deleteManifest r d =>
     simp only [step] at stepped
     split at stepped
@@ -560,19 +623,21 @@ theorem lookup_repo (tree : Node) (repo kind name : Bytes) :
   | some node => exact (find_dirAt node [kind] name).symm
 
 /-- Checks one repository's directory against the blobs the tree holds:
-every readable manifest is named by its digest, every blob reference list of a
-readable manifest names only present blobs, every tag that resolves names a
-readable manifest, no absent manifest holds non-empty child-manifest refs, and
-every child manifest referenced by a readable index is a readable leaf
-manifest in the same repository. -/
+every readable manifest is named by its digest, every `refs/<d>` entry has a
+present readable manifest `<d>` (no orphan `refs/<d>`!) whose blob reference
+list names only present blobs, every tag that resolves names a readable
+manifest, no absent manifest holds non-empty child-manifest refs, and every
+child manifest referenced by a readable index is a readable leaf manifest in
+the same repository. -/
 def checkRepo (contents : Contents) (blob : Bytes → Option Bytes) (repo : Node) : Bool :=
   ((dirAt repo [manifestsDir]).all fun entry =>
       match bytesOf contents (some entry.2) with
       | some bytes => decide (entry.1 = digestOf bytes)
       | none => true) &&
     ((dirAt repo [refsDir]).all fun entry =>
-      (bytesOf contents (Tree.find entry.1 (dirAt repo [manifestsDir]))).isNone ||
-        (linesOf (bytesOf contents (some entry.2))).all fun hash => (blob hash).isSome) &&
+      if (bytesOf contents (Tree.find entry.1 (dirAt repo [manifestsDir]))).isSome then
+        (linesOf (bytesOf contents (some entry.2))).all fun hash => (blob hash).isSome
+      else false) &&
     ((dirAt repo [manifestRefsDir]).all fun entry =>
       let children := linesOf (bytesOf contents (some entry.2))
       if (bytesOf contents (Tree.find entry.1 (dirAt repo [manifestsDir]))).isSome then
@@ -604,7 +669,7 @@ theorem check_sound {contents : Contents} {tree : Node} (checked : check content
   have inRepo : ∀ (repo : Bytes) (node : Node), Tree.find repo (dirAt tree [reposDir]) = some node →
       checkRepo contents (project contents tree).blob node = true := fun repo node found =>
     repos (repo, node) (Tree.mem_of_find found)
-  refine ⟨(Tree.canonical_iff tree).mp canon, ?_, ?_, ?_, ?_, ?_, ?_⟩
+  refine ⟨(Tree.canonical_iff tree).mp canon, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
   · intro hash bytes found
     rw [blob_eq] at found
     cases entry : Tree.find hash (blobEntries tree) with
@@ -652,11 +717,25 @@ theorem check_sound {contents : Contents} {tree : Node} (checked : check content
       | some file =>
         rw [entry] at listed
         have row := passed.1.1.2 (digest, file) (Tree.mem_of_find entry)
-        simp only [Bool.or_eq_true, List.all_eq_true] at row
-        rcases row with absent | all
-        · rw [Option.isNone_iff_eq_none] at absent
-          simp [absent] at present
-        · exact all hash listed
+        simp only [present, ↓reduceIte, List.all_eq_true] at row
+        exact row hash listed
+  · intro repo digest absent
+    simp only [project, fileAt, lookup_repo] at absent ⊢
+    cases atRepo : Tree.find repo (dirAt tree [reposDir]) with
+    | none => rfl
+    | some node =>
+      rw [atRepo, Option.bind_some] at absent
+      simp only [Option.bind_some]
+      have passed := inRepo repo node atRepo
+      simp only [checkRepo, Bool.and_eq_true, List.all_eq_true] at passed
+      cases entry : Tree.find digest (dirAt node [refsDir]) with
+      | none => rfl
+      | some file =>
+        have row := passed.1.1.2 (digest, file) (Tree.mem_of_find entry)
+        have notSome : (bytesOf contents (Tree.find digest (dirAt node [manifestsDir]))).isSome = false := by
+          rw [Option.isNone_iff_eq_none] at absent
+          simp [absent]
+        simp [notSome] at row
   · intro repo digest absent
     simp only [project, fileAt, lookup_repo] at absent ⊢
     cases atRepo : Tree.find repo (dirAt tree [reposDir]) with

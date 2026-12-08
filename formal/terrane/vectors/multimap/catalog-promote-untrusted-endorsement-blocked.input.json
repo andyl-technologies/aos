@@ -1,0 +1,16 @@
+{
+  "op": "catalogPromote",
+  "srcDomain": "private:team-a",
+  "dstDomain": "public",
+  "now": 1000,
+  "copyClosureToDst": true,
+  "trustedEndorsers": ["release-endorser"],
+  "dstEndorsements": [
+    {
+      "signer": "untrusted-endorser",
+      "labelKey": "reviewed",
+      "labelValue": "approved",
+      "expiresAt": 5000
+    }
+  ]
+}

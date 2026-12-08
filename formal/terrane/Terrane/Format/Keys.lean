@@ -94,6 +94,10 @@ def leasePart : Bytes := Ident.ascii "lease"
 /-- `trash`. -/
 def trashPart : Bytes := Ident.ascii "trash"
 
+/-- `trash-wal`, the tombstone area for crashed-writer WAL delta packs,
+disjoint from main-store `gc/trash/`. -/
+def trashWalPart : Bytes := Ident.ascii "trash-wal"
+
 /-- `public`. -/
 def publicPart : Bytes := Ident.ascii "public"
 
@@ -334,17 +338,29 @@ inductive Key where
   | lease
   /-- The tombstone of a pack of a domain. -/
   | tombstone (domain : Domain) (id : Digest) (nonce : Bytes)
+  /-- The tombstone of a crashed-writer WAL delta pack:
+  `gc/trash-wal/<domain>/<writer>/<id>-<nonce>`, disjoint from main-store
+  `gc/trash/<domain>/<id>-<nonce>`. -/
+  | walTombstone (domain : Domain) (writer : Bytes) (id : Digest) (nonce : Bytes)
   deriving DecidableEq, Repr
 
+/-- Whether a WAL writer name is valid: a valid UTF-8 protocol name that is
+neither `*` nor `**` (matching `Terrane.Wal.validWriterName`). -/
+def validWriterName (w : Bytes) : Bool :=
+  validUtf8Name w && w != [0x2A] && w != [0x2A, 0x2A]
+
 /-- Whether a key can be written: a valid domain, a 32-byte identifier, a
-16-byte nonce, a valid ref name, a sequence number below `2^64`. -/
+16-byte nonce, a valid ref name, a positive sequence number below `2^64` for
+ref logs, and a valid non-wildcard writer name for WAL tombstones. -/
 def Key.valid : Key → Bool
   | .store | .lease => true
   | .probe nonce => nonce.length == nonceBytes
   | .pack d id nonce | .index d id nonce | .tombstone d id nonce =>
     domainValid d && id.bytes.length == 32 && nonce.length == nonceBytes
+  | .walTombstone d writer id nonce =>
+    domainValid d && validWriterName writer && id.bytes.length == 32 && nonce.length == nonceBytes
   | .ref d name => domainValid d && name.valid
-  | .log d name seq => domainValid d && name.valid && decide (seq < seqLimit)
+  | .log d name seq => domainValid d && name.valid && decide (0 < seq) && decide (seq < seqLimit)
 
 /-- A pack identifier as it appears in a key: 64 lowercase hexadecimal
 digits. -/
@@ -380,6 +396,8 @@ def Key.parts : Key → List Bytes
   | .log d name seq => domainParts d ++ logsPart :: (nameParts name ++ [seqText seq])
   | .lease => [gcPart, leasePart]
   | .tombstone d id nonce => gcPart :: trashPart :: (domainParts d ++ [packStem id nonce])
+  | .walTombstone d writer id nonce =>
+    gcPart :: trashWalPart :: (domainParts d ++ [writer, packStem id nonce])
 
 /-- The text of a key: its components joined with `/`. -/
 def render (key : Key) : Bytes :=
@@ -390,14 +408,14 @@ probe sends it every kind of request and nothing else uses it. -/
 def Key.keyClass : Key → Option Store.KeyClass
   | .store | .pack _ _ _ | .index _ _ _ | .log _ _ _ => some .immutable
   | .ref _ _ | .lease => some .swap
-  | .tombstone _ _ _ => some .tombstone
+  | .tombstone _ _ _ | .walTombstone _ _ _ _ => some .tombstone
   | .probe _ => none
 
 /-- The domain whose prefix a key lies under. The store record, probe keys,
 and the collector's keys, tombstones included, lie under none. -/
 def Key.domain? : Key → Option Domain
   | .pack d _ _ | .index d _ _ | .ref d _ | .log d _ _ => some d
-  | .store | .probe _ | .lease | .tombstone _ _ _ => none
+  | .store | .probe _ | .lease | .tombstone _ _ _ | .walTombstone _ _ _ _ => none
 
 /-- `PROBE/<nonce>` keys are the only keys outside the key classes. -/
 theorem keyClass_none_iff (key : Key) : key.keyClass = none ↔ ∃ nonce, key = .probe nonce := by
@@ -469,10 +487,16 @@ def candidate : List Bytes → Option Key
       | [] => none
       | second :: rest =>
         if second = leasePart then some .lease
-        else
+        else if second = trashPart then
           match domain? rest with
           | some (d, [stem]) => (parsePackStem stem).map fun (id, nonce) => .tombstone d id nonce
           | _ => none
+        else if second = trashWalPart then
+          match domain? rest with
+          | some (d, [writer, stem]) =>
+            (parsePackStem stem).map fun (id, nonce) => .walTombstone d writer id nonce
+          | _ => none
+        else none
     else
       match domain? (first :: rest) with
       | some (d, rest) => within d rest
@@ -582,6 +606,11 @@ theorem candidate_parts {key : Key} (valid : key.valid = true) :
     simp [Key.parts, candidate, (by decide : gcPart ≠ storePart),
       (by decide : gcPart ≠ probePart), (by decide : trashPart ≠ leasePart), domain?_parts,
       parsePackStem_packStem valid.1.2]
+  | walTombstone d writer id nonce =>
+    simp only [Key.valid, Bool.and_eq_true, beq_iff_eq] at valid
+    simp [Key.parts, candidate, (by decide : gcPart ≠ storePart),
+      (by decide : gcPart ≠ probePart), (by decide : trashWalPart ≠ leasePart),
+      (by decide : trashWalPart ≠ trashPart), domain?_parts, parsePackStem_packStem valid.1.2]
   | pack d id nonce =>
     simp only [Key.valid, Bool.and_eq_true, beq_iff_eq] at valid
     have length := packStem_length valid.1.2 valid.2
@@ -624,6 +653,15 @@ theorem parts_noSlash {key : Key} (valid : key.valid = true) : NoSlash key.parts
     simp only [Key.valid, Bool.and_eq_true] at valid
     exact .cons (by decide) (.cons (by decide)
       ((domainParts_noSlash valid.1.1).append (.cons (packStem_no_slash id nonce) .nil)))
+  | walTombstone d writer id nonce =>
+    simp only [Key.valid, Bool.and_eq_true] at valid
+    have hWriterUtf8 : validUtf8Name writer = true := by
+      have hw := valid.1.1.2
+      simp only [validWriterName, Bool.and_eq_true] at hw
+      exact hw.1.1
+    exact .cons (by decide) (.cons (by decide)
+      ((domainParts_noSlash valid.1.1.1).append
+        (.cons (Refs.validUtf8Name_no_slash hWriterUtf8) (.cons (packStem_no_slash id nonce) .nil))))
   | pack d id nonce =>
     simp only [Key.valid, Bool.and_eq_true] at valid
     exact (domainParts_noSlash valid.1.1).append
@@ -637,8 +675,8 @@ theorem parts_noSlash {key : Key} (valid : key.valid = true) : NoSlash key.parts
     exact (domainParts_noSlash valid.1).append (.cons (by decide) (nameParts_noSlash valid.2))
   | log d name seq =>
     simp only [Key.valid, Bool.and_eq_true] at valid
-    exact (domainParts_noSlash valid.1.1).append (.cons (by decide)
-      ((nameParts_noSlash valid.1.2).append (.cons (digits_no_slash _ _) .nil)))
+    exact (domainParts_noSlash valid.1.1.1).append (.cons (by decide)
+      ((nameParts_noSlash valid.1.1.2).append (.cons (digits_no_slash _ _) .nil)))
 
 /-- Splitting a valid key's text gives back its components. -/
 theorem split_render {key : Key} (valid : key.valid = true) :
@@ -680,5 +718,653 @@ theorem render_injective {a b : Key} (va : a.valid = true) (vb : b.valid = true)
   have read := parse_render va
   rw [same, parse_render vb] at read
   exact (Option.some.inj read).symm
+
+/-! ## Prefix-scoped key spaces (WAL, manifests, compaction leases) -/
+
+/-- `wal`, the writer-scoped L0 inbox directory under a domain. -/
+def walPart : Bytes := Ident.ascii "wal"
+
+/-- `manifests`, the immutable numbered L1 manifest directory under a domain. -/
+def manifestsPart : Bytes := Ident.ascii "manifests"
+
+/-- `leases`, the per-domain maintenance lease directory under a domain. -/
+def leasesPart : Bytes := Ident.ascii "leases"
+
+/-- `compact`, the per-domain compaction daemon lease name. -/
+def compactPart : Bytes := Ident.ascii "compact"
+
+/-- `_latest`, the best-effort manifest hint key. -/
+def latestPart : Bytes := Ident.ascii "_latest"
+
+/-- `catalog`, the content-addressed catalog artifact directory under a domain. -/
+def catalogPart : Bytes := Ident.ascii "catalog"
+
+/-- `hotcache`, the bundled Hotcache directory under `<domain>/catalog/`. -/
+def hotcachePart : Bytes := Ident.ascii "hotcache"
+
+/-- `shards`, the external multimap shard directory under `<domain>/catalog/`. -/
+def shardsPart : Bytes := Ident.ascii "shards"
+
+/-- `pack-dir`, the consolidated pack-directory node prefix under `<domain>/catalog/`. -/
+def packDirPart : Bytes := Ident.ascii "pack-dir"
+
+/-- `provenance`, the provenance artifact directory under a domain. -/
+def provenancePart : Bytes := Ident.ascii "provenance"
+
+/-- `snapshots`, the numbered signed Snapshot directory under `<domain>/provenance/`. -/
+def snapshotsPart : Bytes := Ident.ascii "snapshots"
+
+/-- `timestamp.cbor`, the signed Timestamp role key under `<domain>/provenance/`. -/
+def timestampPart : Bytes := Ident.ascii "timestamp.cbor"
+
+/-- `endorsements`, the content-addressed Endorsement directory under `<domain>/provenance/`. -/
+def endorsementsPart : Bytes := Ident.ascii "endorsements"
+
+/-- `.wal`, the suffix of an immutable WAL segment file. -/
+def walSuffix : Bytes := Ident.ascii ".wal"
+
+/-- `.manifest`, the suffix of an immutable L1 manifest file. -/
+def manifestSuffix : Bytes := Ident.ascii ".manifest"
+
+/-- `.cbor`, the suffix of canonical CBOR catalog and provenance objects. -/
+def cborSuffix : Bytes := Ident.ascii ".cbor"
+
+/-- Trailing-slash key prefix for one writer's WAL inbox:
+`<domain>/wal/<writer>/`. -/
+def walPrefix (domain : Domain) (writer : Bytes) : Bytes :=
+  Refs.join (domainParts domain ++ [walPart, writer]) ++ [0x2F]
+
+/-- Trailing-slash key prefix for immutable L1 manifests under a domain:
+`<domain>/manifests/`. -/
+def manifestsPrefix (domain : Domain) : Bytes :=
+  Refs.join (domainParts domain ++ [manifestsPart]) ++ [0x2F]
+
+/-- The per-domain compaction lease key `<domain>/leases/compact`. -/
+def compactLeaseKey (domain : Domain) : Bytes :=
+  Refs.join (domainParts domain ++ [leasesPart, compactPart])
+
+/-! ## Catalog & Provenance Key Grammar (`CatalogKey`) -/
+
+/-- Canonical object-store key grammar for all catalog, Hotcache, provenance,
+and per-domain compaction-lease artifacts:
+
+```text
+<domain>/manifests/<seq20>.manifest                   immutable L1 manifest (0 < seq < seqLimit)
+<domain>/manifests/_latest                            best-effort latest manifest hint (swap)
+<domain>/catalog/hotcache/<digest64>.cbor             bundled Hotcache metadata + Bloom (immutable)
+<domain>/catalog/shards/<nodeId64>.cbor               external multimap shard (immutable)
+<domain>/catalog/pack-dir/<nodeId64>.cbor             consolidated pack-directory node (immutable)
+<domain>/provenance/snapshots/<seq20>.cbor            signed Snapshot (immutable, 0 < seq < seqLimit)
+<domain>/provenance/timestamp.cbor                    signed Timestamp (swap)
+<domain>/provenance/endorsements/<target64>/<id64>.cbor  signed Endorsement (immutable)
+<domain>/leases/compact                               per-domain compaction lease (swap)
+```
+-/
+inductive CatalogKey where
+  | manifest (domain : Domain) (seq : Nat)
+  | manifestLatest (domain : Domain)
+  | hotcache (domain : Domain) (digest : Digest)
+  | hotcacheShard (domain : Domain) (nodeId : Digest)
+  | packDir (domain : Domain) (nodeId : Digest)
+  | snapshot (domain : Domain) (seq : Nat)
+  | timestamp (domain : Domain)
+  | endorsement (domain : Domain) (targetDigest : Digest) (id : Digest)
+  | compactLease (domain : Domain)
+  deriving DecidableEq, Repr
+
+/-- The disclosure domain owning a catalog or provenance key. -/
+def CatalogKey.domain : CatalogKey → Domain
+  | .manifest d _ | .manifestLatest d | .hotcache d _ | .hotcacheShard d _
+  | .packDir d _ | .snapshot d _ | .timestamp d | .endorsement d _ _
+  | .compactLease d => d
+
+/-- Whether a `CatalogKey` is well-formed and writable. -/
+def CatalogKey.valid : CatalogKey → Bool
+  | .manifest d seq | .snapshot d seq =>
+    domainValid d && decide (0 < seq) && decide (seq < seqLimit)
+  | .manifestLatest d | .timestamp d | .compactLease d =>
+    domainValid d
+  | .hotcache d dig | .hotcacheShard d dig | .packDir d dig =>
+    domainValid d && dig.bytes.length == 32
+  | .endorsement d target id =>
+    domainValid d && target.bytes.length == 32 && id.bytes.length == 32
+
+/-- Request discipline (`Terrane.Store.KeyClass`) of each catalog/provenance key. -/
+def CatalogKey.keyClass : CatalogKey → Store.KeyClass
+  | .manifest _ _ | .hotcache _ _ | .hotcacheShard _ _ | .packDir _ _
+  | .snapshot _ _ | .endorsement _ _ _ => .immutable
+  | .manifestLatest _ | .timestamp _ | .compactLease _ => .swap
+
+/-- Relative path components of a `CatalogKey` under `<domain>/`. -/
+def CatalogKey.relParts : CatalogKey → List Bytes
+  | .manifest _ seq => [manifestsPart, seqText seq ++ manifestSuffix]
+  | .manifestLatest _ => [manifestsPart, latestPart]
+  | .hotcache _ dig => [catalogPart, hotcachePart, hexId dig ++ cborSuffix]
+  | .hotcacheShard _ nid => [catalogPart, shardsPart, hexId nid ++ cborSuffix]
+  | .packDir _ nid => [catalogPart, packDirPart, hexId nid ++ cborSuffix]
+  | .snapshot _ seq => [provenancePart, snapshotsPart, seqText seq ++ cborSuffix]
+  | .timestamp _ => [provenancePart, timestampPart]
+  | .endorsement _ target id =>
+    [provenancePart, endorsementsPart, hexId target, hexId id ++ cborSuffix]
+  | .compactLease _ => [leasesPart, compactPart]
+
+/-- Full slash-separated components of a `CatalogKey`. -/
+def CatalogKey.parts (k : CatalogKey) : List Bytes :=
+  domainParts k.domain ++ k.relParts
+
+/-- Renders a `CatalogKey` to its canonical byte key. -/
+def CatalogKey.render (k : CatalogKey) : Bytes :=
+  Refs.join k.parts
+
+private def stripKeySuffix (text suffix : Bytes) : Option Bytes :=
+  if suffix.length ≤ text.length && text.drop (text.length - suffix.length) == suffix then
+    some (text.take (text.length - suffix.length))
+  else none
+
+private theorem stripKeySuffix_append (stem suffix : Bytes) :
+    stripKeySuffix (stem ++ suffix) suffix = some stem := by
+  unfold stripKeySuffix
+  simp
+
+private def parseSeq20 (stem : Bytes) : Option Nat :=
+  if stem.length == seqWidth then number stem else none
+
+private theorem parseSeq20_seqText {seq : Nat} (small : seq < seqLimit) :
+    parseSeq20 (seqText seq) = some seq := by
+  have hLen : (seqText seq).length = seqWidth := digits_length seqWidth seq
+  have hNum : number (seqText seq) = some seq :=
+    number_digits (Nat.lt_trans small seqLimit_lt_pow)
+  simp [parseSeq20, hLen, hNum]
+
+private def parseDigest64 (stem : Bytes) : Option Digest :=
+  if stem.length == 64 then digest? stem else none
+
+private theorem parseDigest64_hexId {d : Digest} (len : d.bytes.length = 32) :
+    parseDigest64 (hexId d) = some d := by
+  have hLen : (hexId d).length = 64 := hexId_length len
+  unfold parseDigest64
+  rw [hLen]
+  simp [digest?, hexId, Ident.hexDecode_hexEncode]
+
+/-- Candidate parser for `CatalogKey` from slash-split components. -/
+def CatalogKey.candidate (parts : List Bytes) : Option CatalogKey :=
+  match domain? parts with
+  | some (d, area :: rest) =>
+    if area == manifestsPart then
+      match rest with
+      | [file] =>
+        if file == latestPart then some (.manifestLatest d)
+        else (stripKeySuffix file manifestSuffix >>= parseSeq20).map (.manifest d)
+      | _ => none
+    else if area == catalogPart then
+      match rest with
+      | [sub, file] =>
+        if sub == hotcachePart then
+          (stripKeySuffix file cborSuffix >>= parseDigest64).map (.hotcache d)
+        else if sub == shardsPart then
+          (stripKeySuffix file cborSuffix >>= parseDigest64).map (.hotcacheShard d)
+        else if sub == packDirPart then
+          (stripKeySuffix file cborSuffix >>= parseDigest64).map (.packDir d)
+        else none
+      | _ => none
+    else if area == provenancePart then
+      match rest with
+      | [file] =>
+        if file == timestampPart then some (.timestamp d) else none
+      | [sub, file] =>
+        if sub == snapshotsPart then
+          (stripKeySuffix file cborSuffix >>= parseSeq20).map (.snapshot d)
+        else none
+      | [sub, targetHex, file] =>
+        if sub == endorsementsPart then
+          match parseDigest64 targetHex, stripKeySuffix file cborSuffix >>= parseDigest64 with
+          | some target, some id => some (.endorsement d target id)
+          | _, _ => none
+        else none
+      | _ => none
+    else if area == leasesPart then
+      match rest with
+      | [sub] => if sub == compactPart then some (.compactLease d) else none
+      | _ => none
+    else none
+  | _ => none
+
+/-- Strict canonical parser for `CatalogKey`. -/
+def CatalogKey.parse (text : Bytes) : Option CatalogKey :=
+  (CatalogKey.candidate (Refs.split text)).filter fun k => k.valid && (k.render == text)
+
+theorem CatalogKey.relParts_ne_nil (k : CatalogKey) : k.relParts ≠ [] := by
+  cases k <;> simp [CatalogKey.relParts]
+
+theorem CatalogKey.parts_ne_nil (k : CatalogKey) : k.parts ≠ [] := by
+  simp only [CatalogKey.parts]
+  intro h
+  exact relParts_ne_nil k (List.append_eq_nil_iff.mp h).2
+
+private theorem hexId_no_slash (d : Digest) : (0x2F : UInt8) ∉ hexId d :=
+  hexEncode_no_slash d.bytes
+
+private theorem append_no_slash {a b : Bytes} (ha : (0x2F : UInt8) ∉ a) (hb : (0x2F : UInt8) ∉ b) :
+    (0x2F : UInt8) ∉ a ++ b :=
+  fun mem => (List.mem_append.mp mem).elim ha hb
+
+theorem CatalogKey.parts_noSlash {k : CatalogKey} (valid : k.valid = true) : NoSlash k.parts := by
+  cases k with
+  | manifest d seq =>
+    simp only [CatalogKey.valid, Bool.and_eq_true] at valid
+    exact (domainParts_noSlash valid.1.1).append
+      (.cons (by decide) (.cons (append_no_slash (digits_no_slash _ _) (by decide)) .nil))
+  | manifestLatest d =>
+    exact (domainParts_noSlash valid).append (.cons (by decide) (.cons (by decide) .nil))
+  | hotcache d dig =>
+    simp only [CatalogKey.valid, Bool.and_eq_true] at valid
+    exact (domainParts_noSlash valid.1).append
+      (.cons (by decide) (.cons (by decide) (.cons (append_no_slash (hexId_no_slash dig) (by decide)) .nil)))
+  | hotcacheShard d nid =>
+    simp only [CatalogKey.valid, Bool.and_eq_true] at valid
+    exact (domainParts_noSlash valid.1).append
+      (.cons (by decide) (.cons (by decide) (.cons (append_no_slash (hexId_no_slash nid) (by decide)) .nil)))
+  | packDir d nid =>
+    simp only [CatalogKey.valid, Bool.and_eq_true] at valid
+    exact (domainParts_noSlash valid.1).append
+      (.cons (by decide) (.cons (by decide) (.cons (append_no_slash (hexId_no_slash nid) (by decide)) .nil)))
+  | snapshot d seq =>
+    simp only [CatalogKey.valid, Bool.and_eq_true] at valid
+    exact (domainParts_noSlash valid.1.1).append
+      (.cons (by decide) (.cons (by decide) (.cons (append_no_slash (digits_no_slash _ _) (by decide)) .nil)))
+  | timestamp d =>
+    exact (domainParts_noSlash valid).append (.cons (by decide) (.cons (by decide) .nil))
+  | endorsement d target id =>
+    simp only [CatalogKey.valid, Bool.and_eq_true] at valid
+    exact (domainParts_noSlash valid.1.1).append
+      (.cons (by decide) (.cons (by decide) (.cons (hexId_no_slash target)
+        (.cons (append_no_slash (hexId_no_slash id) (by decide)) .nil))))
+  | compactLease d =>
+    exact (domainParts_noSlash valid).append (.cons (by decide) (.cons (by decide) .nil))
+
+theorem CatalogKey.split_render {k : CatalogKey} (valid : k.valid = true) :
+    Refs.split k.render = k.parts :=
+  Refs.split_join (parts_ne_nil k) (parts_noSlash valid)
+
+private theorem seqManifest_ne_latest (seq : Nat) : seqText seq ++ manifestSuffix ≠ latestPart := by
+  intro h
+  have hLen := congrArg List.length h
+  have hd : (seqText seq).length = seqWidth := digits_length seqWidth seq
+  rw [List.length_append, hd] at hLen
+  have hm : manifestSuffix.length = 9 := by decide
+  have hl : latestPart.length = 7 := by decide
+  have hw : seqWidth = 20 := rfl
+  omega
+
+private theorem CatalogKey.candidate_parts {k : CatalogKey} (valid : k.valid = true) :
+    CatalogKey.candidate k.parts = some k := by
+  cases k with
+  | manifest d seq =>
+    simp only [CatalogKey.valid, Bool.and_eq_true, decide_eq_true_eq] at valid
+    unfold CatalogKey.candidate
+    simp only [CatalogKey.parts, CatalogKey.domain, CatalogKey.relParts, domain?_parts]
+    have hNe : (seqText seq ++ manifestSuffix == latestPart) = false :=
+      beq_false_of_ne (seqManifest_ne_latest seq)
+    simp [hNe, stripKeySuffix_append, parseSeq20_seqText valid.2]
+  | manifestLatest d =>
+    unfold CatalogKey.candidate
+    simp [CatalogKey.parts, CatalogKey.domain, CatalogKey.relParts, domain?_parts]
+  | hotcache d dig =>
+    simp only [CatalogKey.valid, Bool.and_eq_true, beq_iff_eq] at valid
+    unfold CatalogKey.candidate
+    simp [CatalogKey.parts, CatalogKey.domain, CatalogKey.relParts, domain?_parts,
+      (by decide : catalogPart ≠ manifestsPart), stripKeySuffix_append,
+      parseDigest64_hexId valid.2]
+  | hotcacheShard d nid =>
+    simp only [CatalogKey.valid, Bool.and_eq_true, beq_iff_eq] at valid
+    unfold CatalogKey.candidate
+    simp [CatalogKey.parts, CatalogKey.domain, CatalogKey.relParts, domain?_parts,
+      (by decide : catalogPart ≠ manifestsPart), (by decide : shardsPart ≠ hotcachePart),
+      stripKeySuffix_append, parseDigest64_hexId valid.2]
+  | packDir d nid =>
+    simp only [CatalogKey.valid, Bool.and_eq_true, beq_iff_eq] at valid
+    unfold CatalogKey.candidate
+    simp [CatalogKey.parts, CatalogKey.domain, CatalogKey.relParts, domain?_parts,
+      (by decide : catalogPart ≠ manifestsPart), (by decide : packDirPart ≠ hotcachePart),
+      (by decide : packDirPart ≠ shardsPart), stripKeySuffix_append, parseDigest64_hexId valid.2]
+  | snapshot d seq =>
+    simp only [CatalogKey.valid, Bool.and_eq_true, decide_eq_true_eq] at valid
+    unfold CatalogKey.candidate
+    simp [CatalogKey.parts, CatalogKey.domain, CatalogKey.relParts, domain?_parts,
+      (by decide : provenancePart ≠ manifestsPart), (by decide : provenancePart ≠ catalogPart),
+      stripKeySuffix_append, parseSeq20_seqText valid.2]
+  | timestamp d =>
+    unfold CatalogKey.candidate
+    simp [CatalogKey.parts, CatalogKey.domain, CatalogKey.relParts, domain?_parts,
+      (by decide : provenancePart ≠ manifestsPart), (by decide : provenancePart ≠ catalogPart)]
+  | endorsement d target id =>
+    simp only [CatalogKey.valid, Bool.and_eq_true, beq_iff_eq] at valid
+    unfold CatalogKey.candidate
+    simp [CatalogKey.parts, CatalogKey.domain, CatalogKey.relParts, domain?_parts,
+      (by decide : provenancePart ≠ manifestsPart), (by decide : provenancePart ≠ catalogPart),
+      stripKeySuffix_append, parseDigest64_hexId valid.1.2, parseDigest64_hexId valid.2]
+  | compactLease d =>
+    unfold CatalogKey.candidate
+    simp [CatalogKey.parts, CatalogKey.domain, CatalogKey.relParts, domain?_parts,
+      (by decide : leasesPart ≠ manifestsPart), (by decide : leasesPart ≠ catalogPart),
+      (by decide : leasesPart ≠ provenancePart)]
+
+/-- `CatalogKey.parse` accepts exactly the renderings of valid catalog/provenance keys. -/
+theorem CatalogKey.parse_eq_some_iff (text : Bytes) (k : CatalogKey) :
+    CatalogKey.parse text = some k ↔ k.valid = true ∧ k.render = text := by
+  constructor
+  · intro parsed
+    unfold CatalogKey.parse at parsed
+    cases read : CatalogKey.candidate (Refs.split text) with
+    | none => simp [read] at parsed
+    | some found =>
+      simp only [read, Option.filter] at parsed
+      split at parsed
+      · rename_i ok
+        cases parsed
+        simpa using ok
+      · cases parsed
+  · rintro ⟨valid, rfl⟩
+    simp [CatalogKey.parse, split_render valid, candidate_parts valid, Option.filter, valid]
+
+theorem CatalogKey.parse_render {k : CatalogKey} (valid : k.valid = true) :
+    CatalogKey.parse k.render = some k :=
+  (parse_eq_some_iff _ _).mpr ⟨valid, rfl⟩
+
+theorem CatalogKey.render_of_parse {text : Bytes} {k : CatalogKey}
+    (parsed : CatalogKey.parse text = some k) : k.render = text ∧ k.valid = true :=
+  ((parse_eq_some_iff _ _).mp parsed).symm
+
+theorem CatalogKey.render_injective {a b : CatalogKey} (va : a.valid = true) (vb : b.valid = true)
+    (same : a.render = b.render) : a = b := by
+  have h := parse_render va
+  rw [same, parse_render vb] at h
+  exact (Option.some.inj h).symm
+
+/-- Every valid `CatalogKey` is strictly disjoint from every valid main-store
+`Format.Keys.Key` (`manifests`, `catalog`, `provenance`, `leases` never collide
+with `packs`, `refs`, `logs`, `STORE`, `PROBE`, or `gc`). -/
+theorem CatalogKey.disjoint_format_key {ck : CatalogKey} {fk : Key}
+    (vck : ck.valid = true) (vfk : fk.valid = true) :
+    ck.render ≠ Format.Keys.render fk := by
+  intro same
+  have hParts : ck.parts = fk.parts := by
+    have h := congrArg Refs.split same
+    rwa [CatalogKey.split_render vck, Format.Keys.split_render vfk] at h
+  have outside : ∀ {first : Bytes} {rest : List Bytes}, first ≠ publicPart → first ≠ privatePart →
+      ck.parts ≠ first :: rest := fun hNotPub hNotPriv eq =>
+    (domainParts_head eq.symm).elim hNotPub hNotPriv
+  cases fk with
+  | store => exact absurd hParts (outside (by decide) (by decide))
+  | probe nonce => exact absurd hParts (outside (by decide) (by decide))
+  | lease => exact absurd hParts (outside (by decide) (by decide))
+  | tombstone _ _ _ => exact absurd hParts (outside (by decide) (by decide))
+  | walTombstone _ _ _ _ => exact absurd hParts (outside (by decide) (by decide))
+  | pack d id nonce =>
+    obtain ⟨_, hRel⟩ := domainParts_append_inj hParts
+    cases ck <;> simp [CatalogKey.relParts] at hRel <;> exact absurd hRel.1 (by decide)
+  | index d id nonce =>
+    obtain ⟨_, hRel⟩ := domainParts_append_inj hParts
+    cases ck <;> simp [CatalogKey.relParts] at hRel <;> exact absurd hRel.1 (by decide)
+  | ref d name =>
+    obtain ⟨_, hRel⟩ := domainParts_append_inj hParts
+    cases ck <;> simp [CatalogKey.relParts] at hRel <;> exact absurd hRel.1 (by decide)
+  | log d name seq =>
+    obtain ⟨_, hRel⟩ := domainParts_append_inj hParts
+    cases ck <;> simp [CatalogKey.relParts] at hRel <;> exact absurd hRel.1 (by decide)
+
+/-- A prefix-scoped startup probe key `<prefix_>PROBE/<hex-nonce>`. -/
+def scopedProbe (prefix_ nonce : Bytes) : Bytes :=
+  Store.ScopedStore.prefixProbeKey prefix_ (hexNonce nonce)
+
+/-- Validity predicate for a prefix-scoped startup probe: `prefix_` must end on
+a directory boundary (`""` or trailing `/`) and `nonce` must be 16 bytes. -/
+def scopedProbeValid (prefix_ nonce : Bytes) : Bool :=
+  Store.ScopedStore.probePrefixValid prefix_ && nonce.length == nonceBytes
+
+/-- A prefix-scoped probe key always starts with the caller's writable prefix. -/
+theorem scopedProbe_under_prefix (prefix_ nonce : Bytes) :
+    Store.bytesPrefix prefix_ (scopedProbe prefix_ nonce) = true := by
+  unfold scopedProbe Store.ScopedStore.prefixProbeKey
+  rw [List.append_assoc]
+  exact Store.bytesPrefix_append prefix_ _
+
+/-- Distinct nonces under the same prefix produce distinct probe keys. -/
+theorem scopedProbe_injective {prefix_ n₁ n₂ : Bytes}
+    (same : scopedProbe prefix_ n₁ = scopedProbe prefix_ n₂) : n₁ = n₂ := by
+  unfold scopedProbe Store.ScopedStore.prefixProbeKey at same
+  have h1 : hexNonce n₁ = hexNonce n₂ := List.append_cancel_left same
+  unfold hexNonce at h1
+  have h2 := Ident.hexDecode_hexEncode n₁
+  rw [h1, Ident.hexDecode_hexEncode n₂] at h2
+  exact (Option.some.inj h2).symm
+
+/-- Splitting bytes across a `/` after a slash-free component peels off that
+component. -/
+theorem split_cons_slash {a b : Bytes} (noSlash : (0x2F : UInt8) ∉ a) :
+    Refs.split (a ++ 0x2F :: b) = a :: Refs.split b := by
+  induction a with
+  | nil => simp [Refs.split]
+  | cons c cs ih =>
+    have hne : c ≠ 0x2F := fun hc => noSlash (hc ▸ List.mem_cons_self)
+    have hrest : (0x2F : UInt8) ∉ cs := fun hm => noSlash (List.mem_cons_of_mem _ hm)
+    simp [Refs.split, hne, ih hrest, Refs.pushFront]
+
+/-- Splitting a joined non-empty slash-free prefix followed by `/` and any
+suffix yields the prefix components followed by the split suffix. -/
+theorem split_join_slash {ps : List Bytes} (hne : ps ≠ []) (hns : NoSlash ps) (r : Bytes) :
+    Refs.split (Refs.join ps ++ [0x2F] ++ r) = ps ++ Refs.split r := by
+  induction ps with
+  | nil => exact absurd rfl hne
+  | cons p rest ih =>
+    have hNo : (0x2F : UInt8) ∉ p := hns p List.mem_cons_self
+    cases rest with
+    | nil =>
+      have hJoin : Refs.join [p] ++ [0x2F] ++ r = p ++ 0x2F :: r := by
+        simp [Refs.join]
+      rw [hJoin, split_cons_slash hNo]
+      rfl
+    | cons q qs =>
+      have hRestNs : NoSlash (q :: qs) := fun c hc => hns c (List.mem_cons_of_mem _ hc)
+      have hJoin : Refs.join (p :: q :: qs) ++ [0x2F] ++ r =
+          p ++ 0x2F :: (Refs.join (q :: qs) ++ [0x2F] ++ r) := by
+        simp [Refs.join, List.append_assoc]
+      rw [hJoin, split_cons_slash hNo, ih (by simp) hRestNs]
+      rfl
+
+/-- A valid writer's WAL prefix never matches any key under another writer's
+WAL prefix: splitting on `/` recovers the unique `(domain, writer)` pair. -/
+theorem walPrefix_disjoint {d₁ d₂ : Domain} {w₁ w₂ : Bytes} {rest₁ rest₂ : Bytes}
+    (vd₁ : domainValid d₁ = true) (vd₂ : domainValid d₂ = true)
+    (vw₁ : validUtf8Name w₁ = true) (vw₂ : validUtf8Name w₂ = true)
+    (same : walPrefix d₁ w₁ ++ rest₁ = walPrefix d₂ w₂ ++ rest₂) :
+    d₁ = d₂ ∧ w₁ = w₂ ∧ rest₁ = rest₂ := by
+  have noSlash₁ : NoSlash (domainParts d₁ ++ [walPart, w₁]) :=
+    (domainParts_noSlash vd₁).append (.cons (by decide) (.cons (Refs.validUtf8Name_no_slash vw₁) .nil))
+  have noSlash₂ : NoSlash (domainParts d₂ ++ [walPart, w₂]) :=
+    (domainParts_noSlash vd₂).append (.cons (by decide) (.cons (Refs.validUtf8Name_no_slash vw₂) .nil))
+  have ne₁ : domainParts d₁ ++ [walPart, w₁] ≠ [] := by
+    cases d₁ <;> simp [domainParts]
+  have ne₂ : domainParts d₂ ++ [walPart, w₂] ≠ [] := by
+    cases d₂ <;> simp [domainParts]
+  have hSplit := congrArg Refs.split same
+  unfold walPrefix at hSplit
+  rw [split_join_slash ne₁ noSlash₁ rest₁, split_join_slash ne₂ noSlash₂ rest₂] at hSplit
+  rw [List.append_assoc, List.append_assoc] at hSplit
+  have ⟨hd, hTail⟩ := domainParts_append_inj hSplit
+  subst hd
+  simp only [List.cons_append, List.nil_append, List.cons.injEq] at hTail
+  obtain ⟨_, rfl, _⟩ := hTail
+  exact ⟨rfl, rfl, List.append_cancel_left same⟩
+
+private theorem splitSlash_eq_split : ∀ (bs : Bytes), Store.splitSlash bs = Refs.split bs
+  | [] => rfl
+  | b :: rest => by
+    simp only [Store.splitSlash, Refs.split, splitSlash_eq_split rest]
+    split
+    · rfl
+    · cases Refs.split rest <;> rfl
+
+private theorem split_append_slash_last : ∀ {bs : Bytes}, bs.getLast? = some 0x2F →
+    bs = bs.dropLast ++ [0x2F]
+  | [], h => by simp at h
+  | [x], h => by
+    simp only [List.getLast?_singleton, Option.some.injEq] at h
+    subst h
+    rfl
+  | x :: y :: rest, h => by
+    simp only [List.getLast?_cons_cons] at h
+    have ih := split_append_slash_last h
+    simp only [List.dropLast_cons_of_ne_nil (by simp : (y :: rest) ≠ []), List.cons_append]
+    exact congrArg (x :: ·) ih
+
+/-- **Prefix-Scoped Probe Disjointness:**
+For any valid startup probe `(prefix_, nonce)` (`scopedProbeValid prefix_ nonce = true`),
+the rendered probe key `scopedProbe prefix_ nonce` NEVER parses as a non-probe
+`Format.Keys.Key` and NEVER parses as any `CatalogKey`. In particular,
+`public/refs/heads/` is rejected by `probePrefixValid`, so a startup probe can
+never collide with a ref key, pack, log, manifest, snapshot, or lease. -/
+theorem scopedProbe_disjoint_nonprobe_keys {prefix_ nonce : Bytes}
+    (hValid : scopedProbeValid prefix_ nonce = true) :
+    (∀ k, parse (scopedProbe prefix_ nonce) = some k → ∃ n, k = .probe n) ∧
+    CatalogKey.parse (scopedProbe prefix_ nonce) = none := by
+  simp only [scopedProbeValid, Store.ScopedStore.probePrefixValid, Bool.and_eq_true,
+    Bool.or_eq_true, beq_iff_eq] at hValid
+  obtain ⟨hPre, hNonceLen⟩ := hValid
+  have hTail : [0x50, 0x52, 0x4F, 0x42, 0x45, 0x2F] ++ hexNonce nonce =
+      probePart ++ 0x2F :: hexNonce nonce := rfl
+  rcases hPre with hEmpty | ⟨hLast, hMatch⟩
+  · have hNil : prefix_ = [] := List.isEmpty_iff.mp hEmpty
+    subst hNil
+    have hEqProbe : scopedProbe [] nonce = render (.probe nonce) := by
+      simp [scopedProbe, Store.ScopedStore.prefixProbeKey, render, Key.parts, Refs.join,
+        probePart, Ident.ascii]
+    rw [hEqProbe]
+    constructor
+    · intro k hk
+      have hKeyValid : (Key.probe nonce).valid = true := by simp [Key.valid, hNonceLen]
+      rw [parse_render hKeyValid] at hk
+      exact ⟨nonce, (Option.some.inj hk).symm⟩
+    · cases hCk : CatalogKey.parse (render (.probe nonce)) with
+      | none => rfl
+      | some ck =>
+        obtain ⟨hCkRender, hCkValid⟩ := CatalogKey.render_of_parse hCk
+        have hParts := congrArg Refs.split hCkRender
+        rw [CatalogKey.split_render hCkValid, split_render (by simp [Key.valid, hNonceLen])] at hParts
+        have hHead := domainParts_head hParts.symm
+        rcases hHead with h1 | h2
+        · exact absurd h1 (by decide)
+        · exact absurd h2 (by decide)
+  · have hPrefixDecomp := split_append_slash_last hLast
+    have hSplitDrop : Refs.split prefix_.dropLast = Store.splitSlash prefix_.dropLast :=
+      (splitSlash_eq_split prefix_.dropLast).symm
+    have hArea : ∃ d w, domainValid d = true ∧ validUtf8Name w = true ∧
+        Refs.split (scopedProbe prefix_ nonce) = domainParts d ++ [walPart, w, probePart, hexNonce nonce] := by
+      cases hParts : Store.splitSlash prefix_.dropLast with
+      | nil => simp [hParts] at hMatch
+      | cons a rest =>
+        cases rest with
+        | nil => simp [hParts] at hMatch
+        | cons b rest2 =>
+          cases rest2 with
+          | nil => simp [hParts] at hMatch
+          | cons c rest3 =>
+            cases rest3 with
+            | nil =>
+              simp only [hParts, Bool.and_eq_true, beq_iff_eq] at hMatch
+              obtain ⟨⟨ha, hb⟩, hc⟩ := hMatch
+              have hPub : a = publicPart := ha
+              have hWal : b = walPart := hb
+              have hWU : validUtf8Name c = true := by
+                simp only [Store.ScopedStore.probeWriterNameValid, Bool.and_eq_true] at hc
+                exact hc.1.1
+              have hJoinDrop : Refs.join [publicPart, walPart, c] = prefix_.dropLast := by
+                rw [← hPub, ← hWal, ← hParts, splitSlash_eq_split]
+                exact Refs.join_split prefix_.dropLast
+              have hNoSlash : NoSlash [publicPart, walPart, c] :=
+                .cons (by decide) (.cons (by decide) (.cons (Refs.validUtf8Name_no_slash hWU) .nil))
+              refine ⟨.public, c, rfl, hWU, ?_⟩
+              unfold scopedProbe Store.ScopedStore.prefixProbeKey
+              rw [hPrefixDecomp, ← hJoinDrop, List.append_assoc,
+                split_join_slash (by simp) hNoSlash, hTail, split_cons_slash (by decide)]
+              unfold hexNonce
+              rw [Refs.split_of_no_slash (hexEncode_no_slash nonce)]
+              rfl
+            | cons d rest4 =>
+              cases rest4 with
+              | nil =>
+                simp only [hParts, Bool.and_eq_true, beq_iff_eq] at hMatch
+                obtain ⟨⟨⟨ha, hDom⟩, hc⟩, hd⟩ := hMatch
+                have hPriv : a = privatePart := ha
+                have hWal : c = walPart := hc
+                have hWU : validUtf8Name d = true := by
+                  simp only [Store.ScopedStore.probeWriterNameValid, Bool.and_eq_true] at hd
+                  exact hd.1.1
+                have hJoinDrop : Refs.join [privatePart, b, walPart, d] = prefix_.dropLast := by
+                  rw [← hPriv, ← hWal, ← hParts, splitSlash_eq_split]
+                  exact Refs.join_split prefix_.dropLast
+                have hNoSlash : NoSlash [privatePart, b, walPart, d] :=
+                  .cons (by decide) (.cons (Refs.validUtf8Name_no_slash hDom)
+                    (.cons (by decide) (.cons (Refs.validUtf8Name_no_slash hWU) .nil)))
+                refine ⟨.private b, d, hDom, hWU, ?_⟩
+                unfold scopedProbe Store.ScopedStore.prefixProbeKey
+                rw [hPrefixDecomp, ← hJoinDrop, List.append_assoc,
+                  split_join_slash (by simp) hNoSlash, hTail, split_cons_slash (by decide)]
+                unfold hexNonce
+                rw [Refs.split_of_no_slash (hexEncode_no_slash nonce)]
+                rfl
+              | cons _ _ => simp [hParts] at hMatch
+    obtain ⟨d, w, _, _, hSplitProbe⟩ := hArea
+    constructor
+    · intro k hk
+      obtain ⟨hKRender, hKValid⟩ := render_of_parse hk
+      have hEqParts := congrArg Refs.split hKRender
+      rw [split_render hKValid, hSplitProbe] at hEqParts
+      cases k with
+      | store =>
+        rcases domainParts_head hEqParts with h1 | h2
+        · exact absurd h1 (by decide)
+        · exact absurd h2 (by decide)
+      | probe _ =>
+        rcases domainParts_head hEqParts with h1 | h2
+        · exact absurd h1 (by decide)
+        · exact absurd h2 (by decide)
+      | lease =>
+        rcases domainParts_head hEqParts with h1 | h2
+        · exact absurd h1 (by decide)
+        · exact absurd h2 (by decide)
+      | tombstone _ _ _ =>
+        rcases domainParts_head hEqParts with h1 | h2
+        · exact absurd h1 (by decide)
+        · exact absurd h2 (by decide)
+      | walTombstone _ _ _ _ =>
+        rcases domainParts_head hEqParts with h1 | h2
+        · exact absurd h1 (by decide)
+        · exact absurd h2 (by decide)
+      | pack _ _ _ =>
+        have ⟨_, hTailEq⟩ := domainParts_append_inj hEqParts
+        simp only [List.cons.injEq] at hTailEq
+        exact absurd hTailEq.1 (by decide)
+      | index _ _ _ =>
+        have ⟨_, hTailEq⟩ := domainParts_append_inj hEqParts
+        simp only [List.cons.injEq] at hTailEq
+        exact absurd hTailEq.1 (by decide)
+      | ref _ _ =>
+        have ⟨_, hTailEq⟩ := domainParts_append_inj hEqParts
+        simp only [List.cons.injEq] at hTailEq
+        exact absurd hTailEq.1 (by decide)
+      | log _ _ _ =>
+        have ⟨_, hTailEq⟩ := domainParts_append_inj hEqParts
+        simp only [List.cons.injEq] at hTailEq
+        exact absurd hTailEq.1 (by decide)
+    · cases hCk : CatalogKey.parse (scopedProbe prefix_ nonce) with
+      | none => rfl
+      | some ck =>
+        obtain ⟨hCkRender, hCkValid⟩ := CatalogKey.render_of_parse hCk
+        have hEqParts := congrArg Refs.split hCkRender
+        rw [CatalogKey.split_render hCkValid, hSplitProbe] at hEqParts
+        have ⟨_, hTailEq⟩ := domainParts_append_inj hEqParts
+        cases ck <;> simp only [CatalogKey.relParts, List.cons.injEq] at hTailEq <;>
+          exact absurd hTailEq.1 (by decide)
 
 end Terrane.Format.Keys

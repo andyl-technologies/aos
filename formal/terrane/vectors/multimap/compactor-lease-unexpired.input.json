@@ -1,0 +1,10 @@
+{
+  "epoch": 5,
+  "expiresAt": 1000,
+  "holder": "compactor-a",
+  "margin": 30,
+  "newHolder": "compactor-b",
+  "newTerm": 600,
+  "op": "compaction",
+  "storeNow": 950
+}

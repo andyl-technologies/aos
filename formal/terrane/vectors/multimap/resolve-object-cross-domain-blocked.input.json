@@ -1,0 +1,7 @@
+{
+  "op": "resolveObject",
+  "readerDomain": "public",
+  "hintDomain": "private:secret",
+  "fallbackDomain": "private:other",
+  "payload": "top-secret-bytes"
+}

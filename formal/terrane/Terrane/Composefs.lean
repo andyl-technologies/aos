@@ -821,4 +821,77 @@ theorem digest_resident {present : Digest → Bool} {sealing : ContentRef → Di
   refine ⟨Ident.hexEncode (verity (sealing content)), by simp [line, nonempty], ?_⟩
   rw [length_hexEncode, len]
 
+/-- Under `Tree.ResidentSizeConsistent` against the sealed-file store and
+`resident present sealing verity tree = true` (where `present` witnesses
+presence in `store`), every regular file's composefs dump line agrees with its
+backing file in `store`:
+* when `size = 0`, the dump line has no payload (`none`), requiring no sealed
+  file to exist for empty files;
+* when `size ≠ 0`, `store (sealing content)` holds bytes of length `size` and
+  the dump line's payload is `some (payloadPath (sealing content))`. -/
+theorem line_size_matches_backing_resident {present : Digest → Bool}
+    {sealing : ContentRef → Digest} {store : Digest → Option Bytes}
+    {verity : Digest → Bytes} {tree : Node}
+    (canon : Tree.Canonical tree)
+    (all : resident present sealing verity tree = true)
+    (presentInStore : ∀ id, present id = true → (store id).isSome = true)
+    (consistent : Tree.ResidentSizeConsistent (fun ref => (store (sealing ref)).map List.length) tree)
+    {path : Path} {executable : Bool} {size : Nat} {content : ContentRef}
+    (found : Tree.lookup tree path = some (.file executable size content)) :
+    (size = 0 → (line sealing verity path (.file executable size content)).payload = none) ∧
+    (size ≠ 0 →
+      ∃ bytes, store (sealing content) = some bytes ∧ bytes.length = size ∧
+        (line sealing verity path (.file executable size content)).payload =
+          some (payloadPath (sealing content))) := by
+  constructor
+  · intro hZero
+    subst hZero
+    simp [line]
+  · intro hNe
+    have hMem : (path, Node.file executable size content) ∈ walk tree :=
+      (walk_lookup canon path (.file executable size content)).mpr found
+    have hHere := List.all_eq_true.mp all _ hMem
+    simp only [Bool.or_eq_true, Bool.and_eq_true, beq_iff_eq] at hHere
+    have hPres : present (sealing content) = true := (hHere.resolve_left hNe).1
+    have hSome := presentInStore (sealing content) hPres
+    cases hStore : store (sealing content) with
+    | none => simp [hStore] at hSome
+    | some bytes =>
+      have ok := consistent.lookup found
+      cases ok with
+      | file _ _ _ hSize =>
+        exact ⟨bytes, rfl, hSize bytes.length (by simp [hStore]), by simp [line, hNe]⟩
+
+/-- Under `Tree.SizeConsistent` against the sealed-file store, every regular
+file's composefs dump line agrees with its backing file in `store`:
+* when `size = 0`, the dump line has no payload and `store (sealing content) = some []`;
+* when `size ≠ 0`, `store (sealing content)` holds bytes of length `size` and
+  the dump line's payload is `some (payloadPath (sealing content))`. -/
+theorem line_size_matches_backing {sealing : ContentRef → Digest} {store : Digest → Option Bytes}
+    {verity : Digest → Bytes} {tree : Node}
+    (consistent : Tree.SizeConsistent (fun ref => (store (sealing ref)).map List.length) tree)
+    {path : Path} {executable : Bool} {size : Nat} {content : ContentRef}
+    (found : Tree.lookup tree path = some (.file executable size content)) :
+    (size = 0 →
+      (line sealing verity path (.file executable size content)).payload = none ∧
+        store (sealing content) = some []) ∧
+    (size ≠ 0 →
+      ∃ bytes, store (sealing content) = some bytes ∧ bytes.length = size ∧
+        (line sealing verity path (.file executable size content)).payload =
+          some (payloadPath (sealing content))) := by
+  have ok := consistent.lookup found
+  cases ok with
+  | file _ _ _ hSize =>
+    cases hStore : store (sealing content) with
+    | none => simp [hStore] at hSize
+    | some bytes =>
+      rw [hStore] at hSize
+      simp only [Option.map_some, Option.some.injEq] at hSize
+      constructor
+      · intro hZero
+        subst hZero
+        exact ⟨by simp [line], by rw [List.eq_nil_of_length_eq_zero hSize]⟩
+      · intro hNe
+        exact ⟨bytes, rfl, hSize, by simp [line, hNe]⟩
+
 end Terrane.Composefs

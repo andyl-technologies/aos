@@ -1,4 +1,5 @@
 import Terrane.Wire.Gateway.Model
+import Terrane.History
 
 /-!
 # The gateway
@@ -66,14 +67,55 @@ open Terrane.Format
 
 /-! ## Credential theorems -/
 
-/-- An accepted request carried a token and a proof, was fresh and new, was
-allowed by `Authz.authorize` for what its route requires, and is about a
-domain the token may read. -/
+/-- Passing gateway credential checks implies the token is wire well-formed
+(`Format.Token.wellFormed`). -/
+theorem passes_implies_wellFormed {reader : Reader} {shelves : Domain → Shelf}
+    {replay : Replay} {now : Nat} {request : Request} {needed : Authz.Request}
+    {token : Authz.Token} {proof : Proof}
+    (ok : passes reader shelves replay now request needed token proof = true) :
+    Format.Token.wellFormed token = true := by
+  simp only [passes, Bool.and_eq_true] at ok
+  exact ok.1.1.1
+
+/-- An accepted request carried a wire well-formed token. -/
+theorem credentials_wellFormed {reader : Reader} {state : State} {now : Nat} {request : Request}
+    {route : Route} {token : Authz.Token} {proof : Proof}
+    (passed : credentials reader state now request route = some (token, proof)) :
+    Format.Token.wellFormed token = true := by
+  unfold credentials at passed
+  split at passed
+  · split at passed
+    · next ok =>
+      cases passed
+      exact passes_implies_wellFormed ok
+    · cases passed
+  · cases passed
+
+/-- Every gateway route's required authorization request targets either
+main-store objects (`ref = none`) or a branch/tag ref (`heads/...`, `tags/...`),
+never the WAL writer namespace (`wal/...`). -/
+theorem route_required_nonWal {route : Route} {needed : Authz.Request}
+    (req : route.required = some needed) : Authz.isWalRef needed.ref = false := by
+  cases route with
+  | refGet _ name | refPut _ name | log _ name _ =>
+    simp only [Route.required, Option.some.injEq] at req
+    subst req
+    rcases name with ⟨space, path⟩
+    cases space <;> (simp only [refPath, Authz.isWalRef, Authz.isWalPath]; decide)
+  | _ =>
+    simp only [Route.required, Option.some.injEq] at req
+    try cases req
+    try rfl
+
+/-- An accepted request carried a token and a proof, satisfied wire DoS limits,
+was fresh and new, was allowed by `Authz.authorize` for what its route requires,
+and is about a domain the token may read. -/
 theorem credentials_sound {reader : Reader} {state : State} {now : Nat} {request : Request}
     {route : Route} {token : Authz.Token} {proof : Proof}
     (passed : credentials reader state now request route = some (token, proof)) :
     ∃ needed, route.required = some needed ∧ request.token = some token ∧
       request.proof = some proof ∧
+      Format.Token.withinLimits token (Format.Token.encode token).length = true ∧
       state.replay.accepts now proof.timestamp proof.nonce = true ∧
       Authz.authorize (Format.Token.scheme reader.verify (request.envelope proof)) reader.issuers
         now (epochs (masked token.readable state.shelves)) token needed proof.signature = true ∧
@@ -85,9 +127,9 @@ theorem credentials_sound {reader : Reader} {state : State} {now : Nat} {request
     · next ok =>
       cases passed
       simp only [passes, Bool.and_eq_true] at ok
-      exact ⟨needed, isRequired, hasToken, hasProof, ok.1, ok.2,
+      exact ⟨needed, isRequired, hasToken, hasProof, ok.1.1.2, ok.1.2, ok.2,
         Authz.authorized_readable (domain := needed.domain) (ref := needed.ref)
-          (verb := needed.verb) ok.2⟩
+          (verb := needed.verb) (route_required_nonWal isRequired) ok.2⟩
     · cases passed
   · cases passed
 
@@ -240,31 +282,88 @@ theorem index_observe {domain : Domain} {pack : Digest}
       (.index domain pack) = .members (some members) := by
   simp only [serveRead, Reader.ask, Domains.observe, Domains.answer, membersOf] at answered ⊢
   split at answered
-  · next members _ found _ => exact ⟨members, by rw [found]⟩
+  · next members _ _ found _ => exact ⟨members, by rw [found]⟩
   · simp [absent] at answered
 
-/-- The index served is the one stored under the pack's identifier: the one
-the gateway derived from the pack when it was uploaded. -/
+/-- The index served is the one stored under the pack's identifier and upload
+nonce: the one the gateway derived from the pack when it was uploaded. -/
 theorem index_stored {domain : Domain} {pack : Digest} {outcome : Outcome} {stored : Pack.Index}
     (answered : serveRead reader readable' shelves now token request (.index domain pack) =
       ⟨outcome, .index stored⟩) :
-    (shelves domain).packs.lookup pack = some stored := by
+    ∃ nonce, (shelves domain).findPack pack = some (nonce, stored) := by
   simp only [serveRead] at answered
   split at answered
-  · next found =>
+  · next _ nonce _ _ found =>
     cases answered
-    exact found
+    exact ⟨nonce, found⟩
   · simp [absent] at answered
 
 /-- A pack is served exactly when `Domains.observe` reports it for the
-caller's readable domains. -/
+caller's readable domains, the pack upload exists in `shelves domain`, and any
+requested byte range is non-empty, `u64`-safe, and within `packSizeOf stored`. -/
 theorem pack_observe (domain : Domain) (pack : Digest) :
     (serveRead reader readable' shelves now token request (.packGet domain pack)).outcome.success =
         true ↔
+      (∃ nonce stored, (shelves domain).findPack pack = some (nonce, stored) ∧
+        ∀ off len, request.range = some (off, len) → validByteRange (packSizeOf stored) off len = true) ∧
       ∃ members, Domains.observe reader.children reader.fuel readable' (view false shelves)
         (.index domain pack) = .members (some members) := by
   simp only [serveRead, Reader.ask, Domains.observe, Domains.answer, membersOf]
-  split <;> cases request.range <;> simp_all [absent, Outcome.success]
+  split
+  · next members nonce stored hObs hFind =>
+    cases hR : request.range with
+    | none =>
+      simp only [Outcome.success, true_iff]
+      exact ⟨⟨nonce, stored, hFind, fun _ _ h => by cases h⟩, members, by rw [hObs]⟩
+    | some pair =>
+      rcases pair with ⟨off, len⟩
+      cases hValid : validByteRange (packSizeOf stored) off len with
+      | true =>
+        simp only [hValid, ite_true, Outcome.success, true_iff]
+        refine ⟨⟨nonce, stored, hFind, fun o l h => ?_⟩, members, by rw [hObs]⟩
+        cases h; exact hValid
+      | false =>
+        simp only [hValid, Bool.false_eq_true, ite_false, Outcome.success, false_iff]
+        rintro ⟨⟨n', s', hFind', hOk⟩, _⟩
+        rw [hFind] at hFind'
+        cases hFind'
+        rw [hOk off len rfl] at hValid
+        cases hValid
+  · next hNo =>
+    simp only [absent, Outcome.success, Bool.false_eq_true, false_iff]
+    rintro ⟨⟨nonce, stored, hFind, _⟩, members, hObs⟩
+    exact hNo members nonce stored (Domains.Answer.members.inj hObs) hFind
+
+/-- Any empty (`len = 0`), `u64`-overflowing (`Cbor.limit ≤ off + len`), or
+past-EOF (`packSizeOf stored < off + len`) byte range on `packGet` is refused
+(never succeeding). -/
+theorem packGet_rejects_invalid_range (domain : Domain) (pack : Digest) {off len : Nat}
+    (hRange : request.range = some (off, len))
+    (hBad : len = 0 ∨ Cbor.limit ≤ off + len ∨
+      ∀ nonce stored, (shelves domain).findPack pack = some (nonce, stored) →
+        packSizeOf stored < off + len) :
+    (serveRead reader readable' shelves now token request (.packGet domain pack)).outcome.success =
+      false := by
+  simp only [serveRead, hRange]
+  split
+  · next _ nonce stored _ hFind =>
+    have hInv : validByteRange (packSizeOf stored) off len = false := by
+      simp only [validByteRange, Bool.and_eq_false_iff, decide_eq_false_iff_not]
+      rcases hBad with rfl | hOv | hEof
+      · exact .inl (.inl (by omega))
+      · exact .inl (.inr (by omega))
+      · have hGt := hEof nonce stored hFind
+        exact .inr (by omega)
+    simp [hInv, Outcome.success]
+  · rfl
+
+/-- A zero-length byte range on `packGet` is refused with `invalid` (when the
+pack exists) or `absent` (when it does not), never succeeding. -/
+theorem packGet_rejects_empty_range (domain : Domain) (pack : Digest) {off : Nat}
+    (hZero : request.range = some (off, 0)) :
+    (serveRead reader readable' shelves now token request (.packGet domain pack)).outcome.success =
+      false :=
+  packGet_rejects_invalid_range domain pack hZero (.inl rfl)
 
 /-- Every row of a listing is a row of `Domains.observe`'s answer for the
 caller's readable domains, and one the token may read. -/
@@ -281,33 +380,115 @@ theorem listing_observe {domain : Domain} {pre : Path} {rows : List (Path × Dig
   · simp [Reader.ask, Domains.observe, Domains.answer, rowsOf]
   · simp only [List.mem_filter]
 
-/-- A presigned URL is issued only for a pack that exists in the named
-domain, only when the caller may read that domain, addresses exactly that
-pack, and expires `presignLifetime` (15 minutes) after the request. -/
+/-- A presigned URL is issued only for a pack upload that exists in the named
+domain, only when the caller may read that domain, only when the requested
+range is satisfiable (`validPresignRange`: non-empty, `≤ Pack.limit`, `u64`-safe,
+and starting before `packSizeOf stored`), addresses that upload's stored
+`(packId, nonce)` key (with no fallback nonce), and expires `presignLifetime`
+(15 minutes) after the request. -/
 theorem presign_issued {domain : Domain} {outcome : Outcome} {links : List (Option Link)}
     (answered : serveRead reader readable' shelves now token request (.presign domain) =
       ⟨outcome, .links links⟩)
     {link : Link} (issued : some link ∈ links) :
     domain ∈ readable' ∧ link.expires = now + 900 ∧
-      ∃ range : Range, ((shelves domain).members.lookup range.pack).isSome = true ∧
-        link.url = reader.sign (.pack domain range.pack ((shelves domain).nonceOf range.pack))
-          link.expires := by
+      ∃ (range : Range) (nonce : Bytes) (stored : Pack.Index),
+        (shelves domain).findPack range.pack = some (nonce, stored) ∧
+        validPresignRange (packSizeOf stored) range.offset range.length = true ∧
+        link.url = reader.sign (.pack domain range.pack nonce) link.expires := by
   simp only [serveRead] at answered
   split at answered
   · cases answered
   · next ranges _ =>
-    simp only [Response.mk.injEq, Body.links.injEq] at answered
-    rw [← answered.2] at issued
-    obtain ⟨range, -, made⟩ := List.mem_map.mp issued
-    obtain ⟨key, found, rfl⟩ := Option.map_eq_some_iff.mp made
-    simp only [Reader.ask, Domains.observe, Domains.answer, Domains.Query.domain, keyOf] at found
+    split at answered
+    · simp only [Response.mk.injEq, Body.links.injEq] at answered
+      rw [← answered.2] at issued
+      obtain ⟨range, -, made⟩ := List.mem_map.mp issued
+      obtain ⟨key, found, bound⟩ := Option.bind_eq_some_iff.mp made
+      obtain ⟨pair, hPack, hValid⟩ := Option.bind_eq_some_iff.mp bound
+      split at hValid
+      · next hRng =>
+        cases hValid
+        simp only [Reader.ask, Domains.observe, Domains.answer, Domains.Query.domain, keyOf] at found
+        by_cases known : domain ∈ readable'
+        · simp only [known, ↓reduceIte, Domains.Store.masked, Option.map_eq_some_iff] at found
+          obtain ⟨_, _, rfl⟩ := found
+          exact ⟨known, rfl, range, pair.1, pair.2, hPack, hRng, rfl⟩
+        · simp [known, Domains.Store.empty, Domains.Shelf.empty, Domains.Shelf.index] at found
+      · cases hValid
+    · cases answered
+
+/-- `presign` rejects any request containing an empty (`length = 0`),
+over-limit (`Pack.limit < length`), or `u64`-overflowing
+(`Cbor.limit ≤ offset + length`) range with `invalid` (`400`), and never issues
+a presigned link for a past-EOF starting offset (`packSizeOf stored ≤ offset`). -/
+theorem presign_rejects_invalid_range (domain : Domain) {ranges : List Range}
+    (decoded : decodeWith rangesOf request.body = some ranges) :
+    (∀ r ∈ ranges, r.length = 0 ∨ Pack.limit < r.length ∨ Cbor.limit ≤ r.offset + r.length →
+      serveRead reader readable' shelves now token request (.presign domain) = ⟨.invalid, .none⟩) ∧
+    (∀ r ∈ ranges, ∀ nonce stored, (shelves domain).findPack r.pack = some (nonce, stored) →
+      packSizeOf stored ≤ r.offset →
+      (keyOf (reader.ask readable' (view false shelves) (.presign domain r.pack))).bind
+        (fun key => ((shelves key.1).findPack key.2).bind fun pair =>
+          if validPresignRange (packSizeOf pair.2) r.offset r.length then
+            some (Link.mk (reader.sign (.pack key.1 key.2 pair.1) (now + presignLifetime))
+              (now + presignLifetime))
+          else none) = none) := by
+  constructor
+  · intro r hr hBad
+    have hAllFalse : ranges.all (fun x => decide (0 < x.length) && decide (x.length ≤ Pack.limit) &&
+        decide (x.offset + x.length < Cbor.limit)) = false := by
+      refine List.all_eq_false.mpr ⟨r, hr, ?_⟩
+      simp only [Bool.and_eq_true, decide_eq_true_eq, not_and]
+      rcases hBad with hZero | hOver | hOv
+      · intro hPos _; omega
+      · intro hPos _; omega
+      · intro _ _; omega
+    simp [serveRead, decoded, hAllFalse]
+  · intro r _ nonce stored hFind hEof
+    simp only [Reader.ask, Domains.observe, Domains.answer, Domains.Query.domain, keyOf]
     by_cases known : domain ∈ readable'
-    · simp only [known, ↓reduceIte, Domains.Store.masked, Option.map_eq_some_iff] at found
-      obtain ⟨members, indexed, rfl⟩ := found
-      refine ⟨known, rfl, range, ?_, rfl⟩
-      have listed : (shelves domain).members.lookup range.pack = some members := indexed
-      simp [listed]
-    · simp [known, Domains.Store.empty, Domains.Shelf.empty, Domains.Shelf.index] at found
+    · simp only [known, ↓reduceIte, Domains.Store.masked]
+      cases ((view false shelves domain).index r.pack) with
+      | none => rfl
+      | some _ =>
+        have hInv : validPresignRange (packSizeOf stored) r.offset r.length = false := by
+          simp only [validPresignRange, Bool.and_eq_false_iff, decide_eq_false_iff_not]
+          exact .inr (by omega)
+        simp [hFind, hInv]
+    · simp [known, Domains.Store.empty, Domains.Shelf.empty, Domains.Shelf.index]
+
+private theorem foldl_packSizeOf_rowsFrom :
+    ∀ (bodies : List Pack.Body) (offset : Nat),
+      (∀ b ∈ bodies, b.wellFormed = true) →
+      (Pack.rowsFrom offset bodies).foldl
+        (fun acc row => max acc (row.offset + Pack.frameHeaderSize + row.length)) offset =
+        offset + (bodies.flatMap Pack.frame).length
+  | [], offset, _ => by simp [Pack.rowsFrom]
+  | b :: rest, offset, wf => by
+    have hbWf : b.wellFormed = true := wf b List.mem_cons_self
+    have hFrameLen : (Pack.frame b).length = 38 + b.stored.length := Pack.frame_length hbWf
+    have hMax : max offset (offset + Pack.frameHeaderSize + b.stored.length) =
+        offset + 38 + b.stored.length := by
+      simp only [Pack.frameHeaderSize]
+      omega
+    simp only [Pack.rowsFrom, List.foldl_cons, hMax]
+    rw [foldl_packSizeOf_rowsFrom rest (offset + 38 + b.stored.length)
+      (fun x hx => wf x (List.mem_cons_of_mem _ hx))]
+    simp only [List.flatMap_cons, List.length_append, hFrameLen]
+    omega
+
+/-- For any well-formed scanned pack, `packSizeOf (Pack.indexFor hash pack bodies)`
+equals the exact byte length `pack.length` of the serialized pack. -/
+theorem packSizeOf_indexFor (hash : Hash) {pack : Bytes} {bodies : List Pack.Body}
+    (scanned : Pack.scan pack = some bodies) :
+    packSizeOf (Pack.indexFor hash pack bodies) = pack.length := by
+  have hBuild : Pack.header (Pack.flagOf bodies) ++ bodies.flatMap Pack.frame = pack :=
+    Pack.build_of_scan scanned
+  have hHdrLen : (Pack.header (Pack.flagOf bodies)).length = 8 := Pack.header_length _
+  have hFold := foldl_packSizeOf_rowsFrom bodies 8 (fun b hb => Pack.body_wellFormed scanned hb)
+  unfold packSizeOf Pack.indexFor
+  simp only [Pack.packHeaderSize]
+  rw [hFold, ← hBuild, List.length_append, hHdrLen]
 
 /-! ## Writes -/
 
@@ -362,17 +543,15 @@ theorem recent_young (timing : Collect.Timing) (now : Nat) (id : Digest) (member
   obtain ⟨value, modified⟩ := mark
   rfl
 
-/-- Every effect of a pack PUT is the storing of that pack, with the fresh
-upload nonce, the bytes uploaded, and the index verification derived, or the
-removal of that pack's young tombstone. -/
+/-- Every effect of a pack PUT stores that pack under the fresh per-upload
+nonce `config.packNonce`, with the uploaded bytes and derived index; `servePackPut`
+never deletes tombstones or reuses an older `<id>-<nonce>` key. -/
 theorem packPut_effects {config : Config} {domain : Domain} {pack : Digest} {effect : Effect}
     (mem : effect ∈ (servePackPut config shelves now request domain pack).2) :
-    (∃ index, effect = .putPack domain pack config.packNonce request.body index ∧
-        verified config pack request.body = some index ∧
-        (shelves domain).packs.lookup pack = none) ∨
-      (effect = .restore domain pack ((shelves domain).nonceOf pack) ∧
-        ∃ mark, (shelves domain).tombstones.lookup pack = some mark ∧
-          recent config.timing now mark = true) := by
+    ∃ index, effect = .putPack domain pack config.packNonce request.body index ∧
+      verified config pack request.body = some index ∧
+      (shelves domain).findLivePack pack = none ∧
+      (shelves domain).tombstones.lookup (pack, config.packNonce) = none := by
   unfold servePackPut at mem
   split at mem
   · simp at mem
@@ -383,54 +562,42 @@ theorem packPut_effects {config : Config} {domain : Domain} {pack : Digest} {eff
       · next index passed =>
         split at mem
         · simp at mem
-        · next mark _ marked =>
-          split at mem
-          · next young =>
-            simp only [List.mem_cons, List.not_mem_nil, or_false] at mem
-            exact .inr ⟨mem, mark, marked, young⟩
-          · simp at mem
-        · simp at mem
-        · next missing _ =>
+        · next noLive =>
           split at mem
           · simp at mem
-          · simp only [List.mem_cons, List.not_mem_nil, or_false] at mem
-            exact .inl ⟨index, mem, passed, missing⟩
+          · next noTomb =>
+            split at mem
+            · simp at mem
+            · simp only [List.mem_cons, List.not_mem_nil, or_false] at mem
+              refine ⟨index, mem, passed, noLive, ?_⟩
+              cases hL : (shelves domain).tombstones.lookup (pack, config.packNonce) with
+              | none => rfl
+              | some _ => simp [hL] at noTomb
 
-/-- The effects of a pack PUT are nothing, the removal of the pack's
-tombstone, or the storing of the pack when it was not there. -/
+/-- The effects of a pack PUT are either empty or storing the pack under a
+fresh `config.packNonce` when no live upload of `pack` exists. -/
 theorem packPut_cases {config : Config} {domain : Domain} {pack : Digest} {response : Response}
     {effects : List Effect}
     (served : servePackPut config shelves now request domain pack = (response, effects)) :
-    effects = [] ∨ effects = [.restore domain pack ((shelves domain).nonceOf pack)] ∨
+    effects = [] ∨
       ∃ index, effects = [.putPack domain pack config.packNonce request.body index] ∧
-        (shelves domain).packs.lookup pack = none := by
+        (shelves domain).findLivePack pack = none := by
   unfold servePackPut at served
   split at served
-  · cases served
-    exact .inl rfl
+  · cases served; exact .inl rfl
   · split at served
-    · cases served
-      exact .inl rfl
+    · cases served; exact .inl rfl
     · split at served
-      · cases served
-        exact .inl rfl
+      · cases served; exact .inl rfl
       · next index _ =>
         split at served
-        · cases served
-          exact .inl rfl
-        · split at served
-          · cases served
-            exact .inr (.inl rfl)
-          · cases served
-            exact .inl rfl
-        · cases served
-          exact .inl rfl
-        · next missing _ =>
+        · cases served; exact .inl rfl
+        · next noLive =>
           split at served
-          · cases served
-            exact .inl rfl
-          · cases served
-            exact .inr (.inr ⟨index, rfl, missing⟩)
+          · cases served; exact .inl rfl
+          · split at served
+            · cases served; exact .inl rfl
+            · cases served; exact .inr ⟨index, rfl, noLive⟩
 
 /-- A pair found by `lookup` is in the list. -/
 theorem mem_of_lookup {α β : Type} [BEq α] [LawfulBEq α] : ∀ {rows : List (α × β)} {key : α}
@@ -457,59 +624,70 @@ theorem lookup_removed {α β : Type} [BEq α] [LawfulBEq α] (key : α) : ∀ r
     · have differs : (key == first) = false := by simpa using fun h : key = first => same h.symm
       simp [same, List.lookup_cons, differs, lookup_removed key rest]
 
-/-- A pack that is there without a tombstone makes every object its index
-lists present to `has`. -/
-theorem live_holds {shelf : Shelf} {pack : Digest} {index : Pack.Index} {x : Digest}
-    (found : shelf.packs.lookup pack = some index) (live : shelf.live pack = true)
-    (listed : x ∈ index.rows.map (·.id)) : (shelf.view true).holds x = true := by
-  have row : (pack, index.rows.map (·.id)) ∈ shelf.members :=
-    List.mem_map.mpr ⟨(pack, index), mem_of_lookup found, rfl⟩
-  simp only [Domains.Shelf.holds, Shelf.view, ↓reduceIte, List.any_eq_true, List.mem_filter]
-  exact ⟨_, ⟨row, live⟩, by simpa using listed⟩
+/-- A pack upload returned by `findLivePack` is stored in `shelf.packs` and has
+no tombstone. -/
+theorem findLivePack_spec {shelf : Shelf} {pack : Digest} {nonce : Bytes} {index : Pack.Index}
+    (found : shelf.findLivePack pack = some (nonce, index)) :
+    ((pack, nonce), index) ∈ shelf.packs ∧ shelf.live (pack, nonce) = true := by
+  unfold Shelf.findLivePack at found
+  obtain ⟨row, hFind, hMap⟩ := Option.map_eq_some_iff.mp found
+  have hMem := List.mem_of_find?_eq_some hFind
+  have hPred := List.find?_some hFind
+  simp only [Bool.and_eq_true, beq_iff_eq] at hPred
+  cases hMap
+  rcases row with ⟨⟨p, n⟩, idx⟩
+  simp only at hPred ⊢
+  rcases hPred with ⟨rfl, hLive⟩
+  exact ⟨hMem, hLive⟩
 
-/-- After a pack PUT answered `ok` or `created`, the pack is there and has
-no tombstone; it is the uploaded pack's derived index when the upload
-stored it. -/
+/-- A pack upload that is stored without a tombstone makes every object its
+index lists present to `has`. -/
+theorem live_holds {shelf : Shelf} {pack : Digest} {nonce : Bytes} {index : Pack.Index}
+    {x : Digest} (stored : ((pack, nonce), index) ∈ shelf.packs)
+    (live : shelf.live (pack, nonce) = true)
+    (listed : x ∈ index.rows.map (·.id)) : (shelf.view true).holds x = true := by
+  have row : (pack, index.rows.map (·.id)) ∈ shelf.liveMembers :=
+    List.mem_map.mpr ⟨((pack, nonce), index), List.mem_filter.mpr ⟨stored, live⟩, rfl⟩
+  simp only [Domains.Shelf.holds, Shelf.view, ↓reduceIte, List.any_eq_true]
+  exact ⟨_, row, by simpa using listed⟩
+
+/-- After a pack PUT answered `ok` or `created`, a live (un-tombstoned) upload
+of `pack` is present; when no live upload existed beforehand, the new upload is
+stored under `config.packNonce` with the derived index. -/
 theorem packPut_stored {config : Config} {domain : Domain} {pack : Digest} {response : Response}
     {effects : List Effect}
     (served : servePackPut config shelves now request domain pack = (response, effects))
     (accepted : response.outcome = .ok ∨ response.outcome = .created) :
-    ∃ index, (effects.foldl apply shelves domain).packs.lookup pack = some index ∧
-      (effects.foldl apply shelves domain).live pack = true ∧
-      ((shelves domain).packs.lookup pack = none →
-        verified config pack request.body = some index) := by
+    ∃ nonce index, (effects.foldl apply shelves domain).findLivePack pack = some (nonce, index) ∧
+      ((shelves domain).findLivePack pack = none →
+        nonce = config.packNonce ∧ verified config pack request.body = some index) := by
   unfold servePackPut at served
   split at served
-  · cases served
-    simp at accepted
+  · cases served; simp at accepted
   · split at served
-    · cases served
-      simp at accepted
+    · cases served; simp at accepted
     · split at served
-      · cases served
-        simp at accepted
+      · cases served; simp at accepted
       · next index passed =>
         split at served
-        · next stored found unmarked =>
+        · next pair found =>
           cases served
-          exact ⟨stored, found, by simp [Shelf.live, unmarked], fun gone => by simp [gone] at found⟩
-        · next stored mark found marked =>
+          exact ⟨pair.1, pair.2, found, fun gone => by simp [gone] at found⟩
+        · next noLive =>
           split at served
-          · cases served
-            refine ⟨stored, ?_, ?_, fun gone => by simp [gone] at found⟩
-            · simpa [apply, update] using found
-            · simp [apply, update, Shelf.live, lookup_removed]
-          · cases served
-            simp at accepted
-        · cases served
-          simp at accepted
-        · next missing unmarked =>
-          split at served
-          · cases served
-            simp at accepted
-          · cases served
-            exact ⟨index, by simp [apply, update], by simp [apply, update, Shelf.live, unmarked],
-              fun _ => passed⟩
+          · cases served; simp at accepted
+          · next noTomb =>
+            split at served
+            · cases served; simp at accepted
+            · cases served
+              have hNone : (shelves domain).tombstones.lookup (pack, config.packNonce) = none := by
+                cases hL : (shelves domain).tombstones.lookup (pack, config.packNonce) with
+                | none => rfl
+                | some _ => simp [hL] at noTomb
+              refine ⟨config.packNonce, index, ?_, fun _ => ⟨rfl, passed⟩⟩
+              simp only [List.foldl_cons, List.foldl_nil, apply, update, ↓reduceIte,
+                Shelf.findLivePack, Shelf.live, List.find?_cons, beq_self_eq_true, Bool.true_and,
+                hNone, Option.isNone_none, Option.map_some]
 
 /-- What `has` reports present, the closure condition of a ref write counts
 as held. A `has` answer that reports an object present means the domain is
@@ -530,37 +708,37 @@ theorem has_resolvable {domain : Domain} {x : Digest}
 /-- After a pack PUT answered `ok` or `created`, `has` reports every member
 of the pack present to a caller who may read the domain, and each is then
 resolvable for that caller's ref write (`has_resolvable`). `faithful` says
-a pack already stored under the identifier has the index of the uploaded
-bytes, which holds of every store this gateway wrote when the hash is
+any live upload already stored under the identifier has the index of the
+uploaded bytes, which holds of every store this gateway wrote when the hash is
 collision-free: both were verified against the same identifier. -/
 theorem pack_put_resolvable {config : Config} {domain : Domain} {pack : Digest}
     {response : Response} {effects : List Effect} {index : Pack.Index}
     (served : servePackPut config shelves now request domain pack = (response, effects))
     (accepted : response.outcome = .ok ∨ response.outcome = .created)
     (passed : verified config pack request.body = some index)
-    (faithful : ∀ stored, (shelves domain).packs.lookup pack = some stored → stored = index)
+    (faithful : ∀ nonce stored,
+      (shelves domain).findLivePack pack = some (nonce, stored) → stored = index)
     (known : domain ∈ readable') {x : Digest} (listed : x ∈ index.rows.map (·.id)) :
     reader.ask readable' (view true (effects.foldl apply shelves)) (.has domain [x]) =
         .bits [true] ∧
       ((view true (effects.foldl apply shelves)).masked readable').visible domain x = true := by
-  obtain ⟨stored, found, live, fresh⟩ := packPut_stored served accepted
+  obtain ⟨nonce, stored, found, fresh⟩ := packPut_stored served accepted
   have same : stored = index := by
-    cases before : (shelves domain).packs.lookup pack with
-    | none => exact Option.some.inj ((fresh before).symm.trans passed)
-    | some old =>
-      have kept : (effects.foldl apply shelves domain).packs.lookup pack = some old := by
-        rcases packPut_cases served with none | restored | put
-        · rw [none]
-          exact before
-        · rw [restored]
-          simpa [apply, update] using before
-        · obtain ⟨_, _, missing⟩ := put
-          simp [missing] at before
+    cases before : (shelves domain).findLivePack pack with
+    | none => exact Option.some.inj ((fresh before).2.symm.trans passed)
+    | some oldPair =>
+      have kept : (effects.foldl apply shelves domain).findLivePack pack = some oldPair := by
+        rcases packPut_cases served with hNil | ⟨_, _, noLive⟩
+        · rw [hNil]; exact before
+        · simp [noLive] at before
       rw [kept] at found
-      rw [← Option.some.inj found]
-      exact faithful old before
+      have hPairEq := Option.some.inj found
+      have hSnd : stored = oldPair.2 := (congrArg Prod.snd hPairEq).symm
+      rw [hSnd]
+      exact faithful oldPair.1 oldPair.2 before
   subst same
-  have held := live_holds found live listed
+  obtain ⟨hMem, hLive⟩ := findLivePack_spec found
+  have held := live_holds hMem hLive listed
   have reported : reader.ask readable' (view true (effects.foldl apply shelves))
       (.has domain [x]) = .bits [true] := by
     simp only [Reader.ask, Domains.observe, Domains.answer, Domains.Query.domain, known,
@@ -568,14 +746,14 @@ theorem pack_put_resolvable {config : Config} {domain : Domain} {pack : Digest}
     exact congrArg (fun bit => Domains.Answer.bits [bit]) held
   exact ⟨reported, (has_resolvable reported).2⟩
 
-/-- A pack PUT answered `pending` wrote nothing: the pack sits under a
-tombstone the upload may not remove, or a tombstone outlived its pack. The
-client asks `has` again and uploads what is still missing. -/
+/-- A pack PUT answered `pending` wrote nothing: no live upload of `pack`
+existed and the candidate `(pack, config.packNonce)` key itself collided with
+an existing tombstone. -/
 theorem packPut_pending {config : Config} {domain : Domain} {pack : Digest}
     (pending : (servePackPut config shelves now request domain pack).1.outcome = .pending) :
     (servePackPut config shelves now request domain pack).2 = [] ∧
-      ∃ mark, (shelves domain).tombstones.lookup pack = some mark ∧
-        ((shelves domain).packs.lookup pack = none ∨ recent config.timing now mark = false) := by
+      (shelves domain).findLivePack pack = none ∧
+      ∃ mark, (shelves domain).tombstones.lookup (pack, config.packNonce) = some mark := by
   unfold servePackPut at pending ⊢
   split
   · simp_all
@@ -585,12 +763,12 @@ theorem packPut_pending {config : Config} {domain : Domain} {pack : Digest}
       · simp_all
       · split
         · simp_all
-        · next mark _ marked =>
+        · next noLive =>
           split
-          · simp_all
-          · next old => exact ⟨rfl, mark, marked, .inr (by simpa using old)⟩
-        · next mark missing marked => exact ⟨rfl, mark, marked, .inl missing⟩
-        · split <;> simp_all
+          · next hSome =>
+            obtain ⟨mark, hMark⟩ := Option.isSome_iff_exists.mp hSome
+            exact ⟨rfl, noLive, mark, hMark⟩
+          · split <;> simp_all
 
 /-- Every effect of an attempted compare-and-swap belongs to a write that
 `Refs.check` accepted. -/
@@ -664,10 +842,9 @@ theorem pack_put_verified {config : Config} {readable : List Domain} {route : Ro
           b.content config.decompress = some content ∧ Ident.id b.kind content = b.id := by
   cases route <;> simp only [serve, List.not_mem_nil] at stored
   case packPut =>
-    rcases packPut_effects stored with ⟨derived, same, passed, -⟩ | ⟨same, -⟩
-    · cases same
-      exact ⟨rfl, rfl, rfl, verified_sound passed⟩
-    · cases same
+    obtain ⟨derived, same, passed, -⟩ := packPut_effects stored
+    cases same
+    exact ⟨rfl, rfl, rfl, verified_sound passed⟩
   case refPut =>
     obtain ⟨_, _, which, -⟩ := refPut_effects stored
     rcases which with same | same <;> cases same
@@ -699,7 +876,8 @@ theorem ref_put_checked {config : Config} {readable : List Domain} {route : Rout
       RefRecord.decode request.body = some new := by
   cases route <;> simp only [serve, List.not_mem_nil] at swapped
   case packPut =>
-    rcases packPut_effects swapped with ⟨_, same, -⟩ | ⟨same, -⟩ <;> cases same
+    obtain ⟨_, same, -⟩ := packPut_effects swapped
+    cases same
   case refPut =>
     obtain ⟨_, _, which, written, isClosed, commitOk, decoded⟩ := refPut_effects swapped
     rcases which with same | same <;> cases same
@@ -718,6 +896,16 @@ theorem refPut_requires_valid_commit {config : Config} {readable : List Domain} 
   have valid := (ref_put_checked swapped).2.2.2.1
   rw [target] at valid
   exact valid
+
+/-- A `create` (`If-None-Match: *`) against an existing ref immediately returns
+the precondition conflict response before checking `admin` (for raised epochs),
+closure, or commit validity, and writes nothing. -/
+theorem decideRefPut_create_existing_conflict (config : Config) (readable : List Domain)
+    (shelves : Domain → Shelf) (now : Nat) (token : Authz.Token) (domain : Domain)
+    (name : Refs.Name) (existing new : Refs.Record) :
+    decideRefPut config readable shelves now token domain name (some existing) .create new =
+      (conflicted shelves now token domain name (some existing), []) :=
+  rfl
 
 /-- When condition, epoch-bump authorization, and closure all pass, a ref PUT
 targeting a forged or non-commit object (`config.commitValid id = false`) is
@@ -788,51 +976,98 @@ theorem serve_effects_domain {config : Config} {readable : List Domain} {route :
     route.domain = some effect.domain := by
   cases route <;> simp only [serve, List.not_mem_nil] at mem
   case packPut =>
-    rcases packPut_effects mem with ⟨_, same, -⟩ | ⟨same, -⟩ <;> subst same <;> rfl
+    obtain ⟨_, same, -⟩ := packPut_effects mem
+    subst same
+    rfl
   case refPut =>
     obtain ⟨_, _, which, -⟩ := refPut_effects mem
     rcases which with same | same <;> subst same <;> rfl
 
-/-- A shelf whose recorded nonces are all 16 bytes returns a 16-byte nonce
-for every pack (either its recorded nonce or `defaultNonce`). -/
-theorem Shelf.nonceOf_length {shelf : Shelf} (valid : shelf.noncesValid = true) (pack : Digest) :
-    (shelf.nonceOf pack).length = Keys.nonceBytes := by
-  unfold Shelf.nonceOf
-  cases found : shelf.packNonces.lookup pack with
-  | none => simp [defaultNonce]
-  | some nonce =>
-    have mem := mem_of_lookup found
-    simp only [Shelf.noncesValid, List.all_eq_true, beq_iff_eq] at valid
-    exact valid (pack, nonce) mem
+/-- A pack found in a shelf whose nonces are all 16 bytes has a 16-byte nonce. -/
+theorem Shelf.findPack_nonce_length {shelf : Shelf} (valid : shelf.noncesValid = true)
+    {pack : Digest} {nonce : Bytes} {idx : Pack.Index}
+    (found : shelf.findPack pack = some (nonce, idx)) :
+    nonce.length = Keys.nonceBytes := by
+  have hMem : ((pack, nonce), idx) ∈ shelf.packs := by
+    unfold Shelf.findPack at found
+    cases hLive : shelf.findLivePack pack with
+    | some hit =>
+      rw [hLive] at found
+      cases found
+      exact (findLivePack_spec hLive).1
+    | none =>
+      rw [hLive] at found
+      obtain ⟨row, hFind, hMap⟩ := Option.map_eq_some_iff.mp found
+      have hM := List.mem_of_find?_eq_some hFind
+      have hP := List.find?_some hFind
+      simp only [beq_iff_eq] at hP
+      cases hMap
+      have hRow : row = ((pack, row.1.2), row.2) := by
+        cases row with
+        | mk k v =>
+          cases k with
+          | mk p n =>
+            simp only at hP
+            subst hP
+            rfl
+      rwa [← hRow]
+  simp only [Shelf.noncesValid, List.all_eq_true, beq_iff_eq] at valid
+  exact valid ((pack, nonce), idx) hMem
 
 /-- Every key the gateway writes is a valid key, so `Format.Keys.render`
 gives its text and `Format.Keys.parse` reads it back. The route is
-well-formed because it was parsed (`Wire.parse_wellFormed`); the upload and
-stored pack nonces are 16 bytes (`Keys.nonceBytes`); and the log key's
-sequence number is below `Keys.seqLimit` (`Cbor.limit`) because the record
-was decoded from the request body and so is representable. -/
+well-formed because it was parsed (`Wire.parse_wellFormed`); the upload nonce
+is 16 bytes (`Keys.nonceBytes`); and the log key's sequence number is below
+`Keys.seqLimit` (`Cbor.limit`) because the record was decoded from the request
+body and so is representable. -/
 theorem serve_keys_valid {config : Config} {readable : List Domain} {route : Route}
     {effect : Effect} (wf : route.wellFormed = true)
     (uploadNonce : config.packNonce.length = Keys.nonceBytes)
-    (storedNonces : ∀ domain, (shelves domain).noncesValid = true)
     (mem : effect ∈ (serve config readable shelves now token request route).2) :
     ∀ operation, operation ∈ effect.operations → operation.key.valid = true := by
   cases route <;> simp only [serve, List.not_mem_nil] at mem
   case packPut domain pack =>
     simp only [Route.wellFormed, Bool.and_eq_true] at wf
     have domainOk : Keys.domainValid domain = true := wf.1
-    have storedOk : ((shelves domain).nonceOf pack).length = Keys.nonceBytes :=
-      Shelf.nonceOf_length (storedNonces domain) pack
-    rcases packPut_effects mem with ⟨_, same, -⟩ | ⟨same, -⟩ <;> subst same <;>
-      simp [Effect.operations, Operation.key, Keys.Key.valid, domainOk, wf.2, uploadNonce, storedOk]
+    obtain ⟨_, same, -⟩ := packPut_effects mem
+    subst same
+    simp [Effect.operations, Operation.key, Keys.Key.valid, domainOk, wf.2, uploadNonce]
   case refPut domain name =>
     simp only [Route.wellFormed, Bool.and_eq_true] at wf
     have domainOk : Keys.domainValid domain = true := wf.1
-    obtain ⟨_, new, which, -, -, -, decoded⟩ := refPut_effects mem
+    obtain ⟨_, new, which, hWritten, -, -, decoded⟩ := refPut_effects mem
     have small : new.seq < Keys.seqLimit := (RefRecord.encode_of_decode decoded).2.seq
+    have posSeq : 0 < new.seq := by
+      have hSeq : new.seq = Refs.seqOf ((shelves domain).record name) + 1 :=
+        Refs.allowed_seq (Refs.check_written.mp hWritten).2.2.2.1
+      omega
     rcases which with same | same <;> subst same <;>
       simp [Effect.operations, Operation.key, Keys.Key.valid, Records.LogEntry.key, logEntry,
-        domainOk, wf.2, small]
+        domainOk, wf.2, posSeq, small]
+
+/-- Integration theorem: instantiating `Config.descends` with `History.descends h`
+(for a sound commit history `h`) makes `Gateway.ancestry` agree directly with
+commit ancestry: `ancestry` holds iff both records name commits and `new`'s
+commit descends from `old`'s replaced commit (no swapped argument order). -/
+theorem ancestry_history_descends {τ : Type} {h : History.History τ} (sound : History.Sound h)
+    {config : Config} (hDesc : config.descends = History.descends h)
+    (old new : Refs.Record) :
+    ancestry config (some old) new = true ↔
+      ∃ replaced id, old.target = .commit replaced ∧ new.target = .commit id ∧
+        (replaced = id ∨ History.Ancestor h.store replaced id) := by
+  unfold ancestry
+  cases hNew : new.target with
+  | deleted => simp
+  | commit id =>
+    cases hOld : old.target with
+    | deleted => simp [hOld]
+    | commit replaced =>
+      simp only [hOld, hDesc, History.descends_iff sound, Refs.Target.commit.injEq]
+      constructor
+      · intro hAnc
+        exact ⟨replaced, id, rfl, rfl, hAnc⟩
+      · rintro ⟨_, _, rfl, rfl, hAnc⟩
+        exact hAnc
 
 /-- The log entry of a stored record carries a token and time exactly when
 the record names a commit. -/

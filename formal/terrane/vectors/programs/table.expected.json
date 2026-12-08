@@ -1,14 +1,17 @@
-{"shared":
- ["Terrane.Base",
+{
+ "shared": [
+  "Terrane.Base",
   "Terrane.Relation",
   "Terrane.Blake3",
   "Terrane.Cbor",
   "Terrane.Ident",
   "Terrane.Format.Layout",
-  "Terrane.Programs"],
- "programs":
- [{"vectors":
-   ["cli",
+  "Terrane.Programs"
+ ],
+ "programs": [
+  {
+   "vectors": [
+    "cli",
     "procedure",
     "checkout",
     "blake3",
@@ -46,13 +49,16 @@
     "index",
     "retention",
     "route",
-    "status"],
+    "status",
+    "wal",
+    "multimap",
+    "provenance"
+   ],
    "user": "caller",
-   "role":
-   "Command line: init, commit, checkout, fork, merge, fold, diff, log, blame, tag, delete, push, pull, mount, unmount, token, gc, retain, restore, job, status.",
+   "role": "Command line: init, commit, checkout, fork, merge, fold, diff, log, blame, tag, delete, push, pull, mount, unmount, token, gc, retain, restore, job, status.",
    "name": "terrane",
-   "modules":
-   ["Terrane.Cli",
+   "modules": [
+    "Terrane.Cli",
     "Terrane.Procedure",
     "Terrane.Checkout",
     "Terrane.Chunker",
@@ -70,6 +76,7 @@
     "Terrane.Authz",
     "Terrane.Authz.Pattern",
     "Terrane.Domains",
+    "Terrane.Domains.CatalogPromote",
     "Terrane.Trust",
     "Terrane.Surface",
     "Terrane.Overlay",
@@ -98,10 +105,24 @@
     "Terrane.Cache.Retention.Side",
     "Terrane.Cache.Retention.Reapi",
     "Terrane.Cache.Retention.Oci",
-    "Terrane.Cache.Retention.Actions"],
-   "denied": ["cacheWrite", "sealedWrite"]},
-  {"vectors":
-   ["config",
+    "Terrane.Cache.Retention.Actions",
+    "Terrane.Wal.Keys",
+    "Terrane.Wal.Segment",
+    "Terrane.Wal.Overlay",
+    "Terrane.Multimap.Core",
+    "Terrane.Multimap.Manifest",
+    "Terrane.Provenance.Labels",
+    "Terrane.Provenance.Recall",
+    "Terrane.Provenance.Router"
+   ],
+   "denied": [
+    "cacheWrite",
+    "sealedWrite"
+   ]
+  },
+  {
+   "vectors": [
+    "config",
     "blake3",
     "sha256",
     "cbor",
@@ -141,13 +162,17 @@
     "nixcache",
     "reapi",
     "oci",
-    "actions"],
+    "actions",
+    "wal",
+    "multimap",
+    "provenance",
+    "catalog"
+   ],
    "user": "terraned",
-   "role":
-   "Gateway: the HTTP protocol in front of a store, authorization, and the protocol surfaces (Nix binary cache, REAPI cache, OCI registry, GitHub Actions cache).",
+   "role": "Gateway: the HTTP protocol in front of a store, authorization, and the protocol surfaces (Nix binary cache, REAPI cache, OCI registry, GitHub Actions cache).",
    "name": "terraned",
-   "modules":
-   ["Terrane.Config",
+   "modules": [
+    "Terrane.Config",
     "Terrane.Wire",
     "Terrane.Wire.Body",
     "Terrane.Wire.Errors",
@@ -165,6 +190,7 @@
     "Terrane.Authz.Pattern",
     "Terrane.Authz.Disclosure",
     "Terrane.Domains",
+    "Terrane.Domains.CatalogPromote",
     "Terrane.Trust",
     "Terrane.Trust.View",
     "Terrane.Tiers",
@@ -176,9 +202,11 @@
     "Terrane.Nix.Narinfo",
     "Terrane.Nix.Cache",
     "Terrane.Nix.Serve",
+    "Terrane.Nix.Catalog",
     "Terrane.Cache.Layout",
     "Terrane.Cache.Store",
     "Terrane.Cache.Reapi",
+    "Terrane.Cache.ReapiCatalog",
     "Terrane.Cache.Oci",
     "Terrane.Cache.Oci.Names",
     "Terrane.Cache.Oci.Invariant",
@@ -203,12 +231,29 @@
     "Terrane.Format.Keys",
     "Terrane.Format.KeyListing",
     "Terrane.Format.Records",
-    "Terrane.Format.Token"],
-   "denied":
-   ["clientKey", "issuerKey", "storeDelete", "cacheWrite", "sealedWrite"]},
-  {"vectors":
-   ["config",
+    "Terrane.Format.Token",
+    "Terrane.Wal.Keys",
+    "Terrane.Wal.Segment",
+    "Terrane.Wal.Overlay",
+    "Terrane.Multimap.Core",
+    "Terrane.Multimap.Manifest",
+    "Terrane.Provenance.Labels",
+    "Terrane.Provenance.Recall",
+    "Terrane.Provenance.Router"
+   ],
+   "denied": [
+    "clientKey",
+    "issuerKey",
+    "storeDelete",
+    "cacheWrite",
+    "sealedWrite"
+   ]
+  },
+  {
+   "vectors": [
+    "config",
     "collect",
+    "catalog",
     "procedure",
     "blake3",
     "cbor",
@@ -222,17 +267,21 @@
     "packindex",
     "keys",
     "records",
-    "store"],
+    "store",
+    "wal",
+    "multimap",
+    "provenance"
+   ],
    "user": "terrane-gc",
-   "role":
-   "The collector: marks from every ref, tombstones and deletes packs no ref reaches, and compacts mostly dead packs.",
+   "role": "The collector: marks from every ref, tombstones and deletes packs no ref reaches, and compacts mostly dead packs.",
    "name": "terrane-gc",
-   "modules":
-   ["Terrane.Config",
+   "modules": [
+    "Terrane.Config",
     "Terrane.Collect",
     "Terrane.Collect.Protocol",
     "Terrane.Collect.Invariant",
     "Terrane.Collect.Check",
+    "Terrane.Collect.Catalog",
     "Terrane.Procedure",
     "Terrane.Store",
     "Terrane.Refs",
@@ -244,16 +293,71 @@
     "Terrane.Format.RefRecord",
     "Terrane.Format.Keys",
     "Terrane.Format.KeyListing",
-    "Terrane.Format.Records"],
-   "denied":
-   ["token",
+    "Terrane.Format.Records",
+    "Terrane.Wal.Keys",
+    "Terrane.Wal.Segment",
+    "Terrane.Wal.Overlay",
+    "Terrane.Multimap.Core",
+    "Terrane.Multimap.Manifest",
+    "Terrane.Provenance.Labels",
+    "Terrane.Provenance.Recall"
+   ],
+   "denied": [
+    "token",
     "clientKey",
     "issuerKey",
     "refWrite",
     "cacheWrite",
-    "sealedWrite"]},
-  {"vectors":
-   ["config",
+    "sealedWrite"
+   ]
+  },
+  {
+   "vectors": [
+    "wal",
+    "multimap",
+    "provenance",
+    "keys",
+    "records",
+    "store",
+    "token"
+   ],
+   "user": "terrane-compact",
+   "role": "Optional maintenance/compaction daemon: folds validated WAL segments into immutable numbered L1 manifests, updates watermarks and Hotcaches, and refreshes short-TTL snapshot Timestamps; never deletes WALs or packs.",
+   "name": "terrane-compact",
+   "modules": [
+    "Terrane.Config",
+    "Terrane.Store",
+    "Terrane.Tree",
+    "Terrane.Prolly",
+    "Terrane.Authz",
+    "Terrane.Authz.Pattern",
+    "Terrane.Domains",
+    "Terrane.Format.Keys",
+    "Terrane.Format.KeyListing",
+    "Terrane.Format.Records",
+    "Terrane.Format.Token",
+    "Terrane.Format.Commit",
+    "Terrane.Wal.Keys",
+    "Terrane.Wal.Segment",
+    "Terrane.Wal.Overlay",
+    "Terrane.Multimap.Core",
+    "Terrane.Multimap.Manifest",
+    "Terrane.Provenance.Labels",
+    "Terrane.Provenance.Recall",
+    "Terrane.Provenance.Router"
+   ],
+   "denied": [
+    "clientKey",
+    "issuerKey",
+    "refWrite",
+    "storeDelete",
+    "cacheWrite",
+    "sealedWrite"
+   ]
+  },
+  {
+   "vectors": [
+    "config",
     "cache",
     "evict",
     "reclaim",
@@ -262,13 +366,13 @@
     "blake3",
     "ident",
     "packindex",
-    "keys"],
+    "keys"
+   ],
    "user": "terrane-cache",
-   "role":
-   "Host cache: verifies and holds chunks on one machine, leases, eviction, quota.",
+   "role": "Host cache: verifies and holds chunks on one machine, leases, eviction, quota.",
    "name": "terrane-cached",
-   "modules":
-   ["Terrane.Config",
+   "modules": [
+    "Terrane.Config",
     "Terrane.Host.System",
     "Terrane.Host.Cache",
     "Terrane.Host.Evict",
@@ -277,39 +381,57 @@
     "Terrane.Tiers",
     "Terrane.Content",
     "Terrane.Format.PackIndex",
-    "Terrane.Format.Keys"],
-   "denied":
-   ["clientKey",
+    "Terrane.Format.Keys"
+   ],
+   "denied": [
+    "clientKey",
     "issuerKey",
     "storeWrite",
     "refWrite",
     "storeDelete",
-    "sealedWrite"]},
-  {"vectors": ["seal", "recover", "config"],
+    "sealedWrite"
+   ]
+  },
+  {
+   "vectors": [
+    "seal",
+    "recover",
+    "config"
+   ],
    "user": "terrane-seal",
-   "role":
-   "The only writer of the sealed directory: turns a verified file into an immutable fs-verity file.",
+   "role": "The only writer of the sealed directory: turns a verified file into an immutable fs-verity file.",
    "name": "terrane-seal",
-   "modules":
-   ["Terrane.Config",
+   "modules": [
+    "Terrane.Config",
     "Terrane.Host.Seal",
     "Terrane.Host.Recover",
-    "Terrane.Host.System"],
-   "denied":
-   ["network",
+    "Terrane.Host.System"
+   ],
+   "denied": [
+    "network",
     "token",
     "clientKey",
     "issuerKey",
     "storeWrite",
     "refWrite",
     "storeDelete",
-    "cacheWrite"]},
-  {"vectors": ["fuse", "index", "mount", "view", "status", "config"],
+    "cacheWrite"
+   ]
+  },
+  {
+   "vectors": [
+    "fuse",
+    "index",
+    "mount",
+    "view",
+    "status",
+    "config"
+   ],
    "user": "terrane-fuse",
    "role": "Read-only FUSE server over a structural index and sealed files.",
    "name": "terrane-fuse",
-   "modules":
-   ["Terrane.Config",
+   "modules": [
+    "Terrane.Config",
     "Terrane.Fuse",
     "Terrane.Fuse.Theorems",
     "Terrane.Mount",
@@ -320,9 +442,10 @@
     "Terrane.Format.Index.Read",
     "Terrane.Format.Index.Check",
     "Terrane.Format.Index.Limits",
-    "Terrane.Wire.Errors"],
-   "denied":
-   ["network",
+    "Terrane.Wire.Errors"
+   ],
+   "denied": [
+    "network",
     "token",
     "clientKey",
     "issuerKey",
@@ -330,9 +453,12 @@
     "refWrite",
     "storeDelete",
     "cacheWrite",
-    "sealedWrite"]},
-  {"vectors":
-   ["shards",
+    "sealedWrite"
+   ]
+  },
+  {
+   "vectors": [
+    "shards",
     "procedure",
     "merge",
     "refs",
@@ -346,13 +472,13 @@
     "refrecord",
     "pack",
     "packindex",
-    "keys"],
+    "keys"
+   ],
    "user": "caller",
-   "role":
-   "Runs one shard of a tree job: applies a command to each key of its shard and records its cursor in commits on the job ref.",
+   "role": "Runs one shard of a tree job: applies a command to each key of its shard and records its cursor in commits on the job ref.",
    "name": "terrane-job",
-   "modules":
-   ["Terrane.Jobs",
+   "modules": [
+    "Terrane.Jobs",
     "Terrane.Procedure",
     "Terrane.Algebra",
     "Terrane.Tree",
@@ -366,10 +492,18 @@
     "Terrane.Format.RefRecord",
     "Terrane.Format.Pack",
     "Terrane.Format.PackIndex",
-    "Terrane.Format.Keys"],
-   "denied": ["issuerKey", "storeDelete", "cacheWrite", "sealedWrite"]},
-  {"vectors":
-   ["edge",
+    "Terrane.Format.Keys"
+   ],
+   "denied": [
+    "issuerKey",
+    "storeDelete",
+    "cacheWrite",
+    "sealedWrite"
+   ]
+  },
+  {
+   "vectors": [
+    "edge",
     "route",
     "status",
     "authorize",
@@ -383,12 +517,13 @@
     "refrecord",
     "store",
     "keys",
-    "packindex"],
+    "packindex"
+   ],
    "user": "worker",
    "role": "The read subset of the gateway, runnable in a WebAssembly worker.",
    "name": "terrane-edge",
-   "modules":
-   ["Terrane.Edge",
+   "modules": [
+    "Terrane.Edge",
     "Terrane.Wire",
     "Terrane.Wire.Body",
     "Terrane.Wire.Errors",
@@ -401,17 +536,21 @@
     "Terrane.Format.Token",
     "Terrane.Format.PackIndex",
     "Terrane.Format.Keys",
-    "Terrane.Format.Records"],
-   "denied":
-   ["clientKey",
+    "Terrane.Format.Records"
+   ],
+   "denied": [
+    "clientKey",
     "issuerKey",
     "storeWrite",
     "refWrite",
     "storeDelete",
     "cacheWrite",
-    "sealedWrite"]}],
- "modules":
- ["Terrane.Algebra",
+    "sealedWrite"
+   ]
+  }
+ ],
+ "modules": [
+  "Terrane.Algebra",
   "Terrane.Authz",
   "Terrane.Authz.Disclosure",
   "Terrane.Authz.Pattern",
@@ -426,6 +565,7 @@
   "Terrane.Cache.Oci.Names",
   "Terrane.Cache.Oci.Simulates",
   "Terrane.Cache.Reapi",
+  "Terrane.Cache.ReapiCatalog",
   "Terrane.Cache.Retention",
   "Terrane.Cache.Retention.Actions",
   "Terrane.Cache.Retention.Oci",
@@ -437,6 +577,7 @@
   "Terrane.Chunker",
   "Terrane.Cli",
   "Terrane.Collect",
+  "Terrane.Collect.Catalog",
   "Terrane.Collect.Check",
   "Terrane.Collect.Invariant",
   "Terrane.Collect.Protocol",
@@ -445,6 +586,7 @@
   "Terrane.Config",
   "Terrane.Content",
   "Terrane.Domains",
+  "Terrane.Domains.CatalogPromote",
   "Terrane.Edge",
   "Terrane.Format.Commit",
   "Terrane.Format.Gear",
@@ -475,9 +617,12 @@
   "Terrane.Ident",
   "Terrane.Jobs",
   "Terrane.Mount",
+  "Terrane.Multimap.Core",
+  "Terrane.Multimap.Manifest",
   "Terrane.Nar",
   "Terrane.Nix.Base32",
   "Terrane.Nix.Cache",
+  "Terrane.Nix.Catalog",
   "Terrane.Nix.Narinfo",
   "Terrane.Nix.Serve",
   "Terrane.Nix.StorePath",
@@ -485,6 +630,9 @@
   "Terrane.Procedure",
   "Terrane.Programs",
   "Terrane.Prolly",
+  "Terrane.Provenance.Labels",
+  "Terrane.Provenance.Recall",
+  "Terrane.Provenance.Router",
   "Terrane.Publish",
   "Terrane.Realize",
   "Terrane.Refs",
@@ -496,17 +644,22 @@
   "Terrane.Tree",
   "Terrane.Trust",
   "Terrane.Trust.View",
+  "Terrane.Wal.Keys",
+  "Terrane.Wal.Overlay",
+  "Terrane.Wal.Segment",
   "Terrane.Wire",
   "Terrane.Wire.Body",
   "Terrane.Wire.Errors",
   "Terrane.Wire.Gateway",
-  "Terrane.Wire.Gateway.Model"],
- "commands":
- ["actions",
+  "Terrane.Wire.Gateway.Model"
+ ],
+ "commands": [
+  "actions",
   "authorize",
   "blake3",
   "blame",
   "cache",
+  "catalog",
   "cbor",
   "checkout",
   "chunk",
@@ -530,6 +683,7 @@
   "merge",
   "mergebase",
   "mount",
+  "multimap",
   "nar",
   "narinfo",
   "nixbase32",
@@ -542,6 +696,7 @@
   "pattern",
   "procedure",
   "programs",
+  "provenance",
   "publish",
   "realize",
   "reapi",
@@ -564,4 +719,7 @@
   "treeid",
   "trust",
   "trustview",
-  "view"]}
+  "view",
+  "wal"
+ ]
+}

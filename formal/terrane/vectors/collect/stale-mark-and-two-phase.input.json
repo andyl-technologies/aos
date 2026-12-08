@@ -1,0 +1,73 @@
+{
+ "graph": [
+  {
+   "id": "o1",
+   "refs": []
+  }
+ ],
+ "timing": {
+  "window": 10,
+  "grace": 20,
+  "delay": 50,
+  "skew": 5,
+  "listLag": 5
+ },
+ "state": {
+  "now": 100,
+  "lease": 1,
+  "packs": [
+   {
+    "id": "p1",
+    "members": [
+     "o1"
+    ],
+    "born": 60,
+    "tombstone": null
+   }
+  ],
+  "refs": [],
+  "writers": [],
+  "mark": {
+   "taken": 50,
+   "live": []
+  }
+ },
+ "steps": [
+  {
+   "op": "tombstone",
+   "epoch": 1,
+   "pack": "p1"
+  },
+  {
+   "op": "markStart",
+   "epoch": 1
+  },
+  {
+   "op": "tick",
+   "elapsed": 30
+  },
+  {
+   "op": "markEnd",
+   "epoch": 1,
+   "live": []
+  },
+  {
+   "op": "markStart",
+   "epoch": 1
+  },
+  {
+   "op": "tick",
+   "elapsed": 10
+  },
+  {
+   "op": "markEnd",
+   "epoch": 1,
+   "live": []
+  },
+  {
+   "op": "tombstone",
+   "epoch": 1,
+   "pack": "p1"
+  }
+ ]
+}

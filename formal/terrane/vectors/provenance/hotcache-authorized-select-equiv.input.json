@@ -1,0 +1,50 @@
+{
+ "op": "hotcacheAuthorizedEquiv",
+ "domain": "public",
+ "now": 1000,
+ "queryNs": "nix",
+ "queryKey": "pkg-a",
+ "l1WinsKey": "pkg-l1-only",
+ "bloomFpKey": "pkg-absent-fp",
+ "includeWal": true,
+ "tiers": [
+  {
+   "name": "hydra",
+   "priority": 10,
+   "requiredLabels": [
+    {"scope": "origin", "key": "builder", "value": "hydra"}
+   ],
+   "allowFallbackOnMiss": false,
+   "allowFallbackOnRecall": false
+  }
+ ],
+ "l1Records": [
+  {
+   "ns": "nix",
+   "key": "pkg-a",
+   "variant": "l1-a",
+   "content": "l1-cid-a",
+   "metadata": "from-l1-a",
+   "labels": [{"key": "builder", "value": "hydra"}],
+   "attestedAt": 900
+  },
+  {
+   "ns": "nix",
+   "key": "pkg-l1-only",
+   "variant": "l1-only",
+   "content": "l1-cid-only",
+   "metadata": "from-l1-only",
+   "labels": [{"key": "builder", "value": "hydra"}],
+   "attestedAt": 900
+  },
+  {
+   "ns": "nix",
+   "key": "pkg-unrelated",
+   "variant": "l1-other",
+   "content": "l1-cid-other",
+   "metadata": "from-l1-other",
+   "labels": [{"key": "builder", "value": "hydra"}],
+   "attestedAt": 900
+  }
+ ]
+}

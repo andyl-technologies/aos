@@ -269,8 +269,29 @@ theorem hash256_eq_take (input : Bytes) {outLen : Nat} (le : 32 ≤ outLen) :
     hash256 input = (hash input outLen).take 32 :=
   hash_take input le
 
+/-- A concrete BLAKE3-256 collision: two distinct byte strings with identical
+32-byte `hash256` output. Theorems across Terrane state collision-resistance
+properties as constructive disjunctions `P ∨ Blake3.Collision` rather than
+assuming global injectivity of `hash256` (which is unsatisfiable by pigeonhole
+because `Bytes` is infinite and `hash256` produces 32 bytes). -/
+def Collision : Prop :=
+  ∃ x y : Bytes, x ≠ y ∧ hash256 x = hash256 y
+
+/-- Constructive dichotomy for `hash256`: two inputs with equal digests are
+either equal or directly exhibit a `Blake3.Collision`. -/
+theorem eq_or_collision {x y : Bytes} (same : hash256 x = hash256 y) :
+    x = y ∨ Collision :=
+  if h : x = y then .inl h else .inr ⟨x, y, h, same⟩
+
 /- A proof never needs to run the hash. Keeping it opaque to the elaborator
 stops a definitional-equality check from trying. -/
 attribute [irreducible] hash
 
 end Terrane.Blake3
+
+namespace Terrane
+
+/-- Convenient top-level alias for `Blake3.Collision`. -/
+abbrev Blake3Collision : Prop := Blake3.Collision
+
+end Terrane

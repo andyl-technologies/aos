@@ -132,6 +132,9 @@ structure State (ι α ρ ω : Type) where
   mark : Option (Mark α)
   /-- The store's clock. -/
   now : Nat
+  /-- Store time at which the current lease holder started Phase 1 of an
+  in-flight non-atomic mark (`markStart`), cleared on `markEnd` and `takeover`. -/
+  markStarted : Option Nat := none
 
 /-- One step of a participant. -/
 inductive Event (ι α ρ ω : Type) where
@@ -148,8 +151,14 @@ inductive Event (ι α ρ ω : Type) where
   | abandon (writer : ω)
   /-- A ref is deleted. -/
   | unref (ref : ρ)
-  /-- The collector records a mark holding `live`. -/
+  /-- The collector records an atomic mark holding `live` at `s.now`. -/
   | mark (epoch : Nat) (live : List α)
+  /-- The collector begins Phase 1 of a non-atomic two-phase mark, recording
+  the snapshot start time `s.now`. -/
+  | markStart (epoch : Nat)
+  /-- The collector completes a non-atomic two-phase mark within `markBudget`
+  (`s.now < startedAt + tm.markBudget`), installing `Mark.taken := startedAt`. -/
+  | markEnd (epoch : Nat) (live : List α)
   /-- The collector tombstones a pack. -/
   | tombstone (epoch : Nat) (pack : ι)
   /-- The collector removes a pack's tombstone. -/
@@ -232,11 +241,16 @@ and a name that has no record holds nothing. -/
 def Expects (refs : List (Ref ρ α)) (r : ρ) (expect : Option α) : Prop :=
   (∀ x ∈ refs, x.name = r → x.head = expect) ∧ (expect ≠ none → ∃ x ∈ refs, x.name = r)
 
-/-- The tombstone step's condition on pack `i` under mark `m`. -/
+/-- The tombstone step's condition on pack `i` under mark `m`. Requires
+`p.born + tm.grace ≤ m.taken` (not merely `p.born ≤ m.taken`) so an arbitrarily
+stale mark taken during a pack's grace window cannot tombstone a newly created
+pack whose committing ref was not yet listed at `m.taken` (eliminating
+24h-stale-mark tombstone churn). -/
 def Candidate (tm : Timing) (s : State ι α ρ ω) (m : Mark α) (i : ι) : Prop :=
   (∃ p ∈ s.packs, p.id = i) ∧
     ∀ p ∈ s.packs, p.id = i →
-      p.tombstone = none ∧ p.born + tm.grace < s.now ∧ Spare s.packs i m.live p
+      p.tombstone = none ∧ p.born + tm.grace ≤ m.taken ∧ p.born + tm.grace < s.now ∧
+        Spare s.packs i m.live p
 
 /-- The delete step's condition on pack `i` under mark `m`. -/
 def Doomed (tm : Timing) (s : State ι α ρ ω) (m : Mark α) (i : ι) : Prop :=
@@ -264,6 +278,10 @@ def Allowed (tm : Timing) (g : Graph α) (s : State ι α ρ ω) : Event ι α �
   | .abandon _ => True
   | .unref _ => True
   | .mark epoch live => epoch = s.lease ∧ Complete tm g s live
+  | .markStart epoch => epoch = s.lease
+  | .markEnd epoch live =>
+    epoch = s.lease ∧ ∃ startedAt, s.markStarted = some startedAt ∧
+      s.now < startedAt + tm.markBudget ∧ Complete tm g s live
   | .tombstone epoch i => epoch = s.lease ∧ ∃ m, s.mark = some m ∧ Candidate tm s m i
   | .restore epoch _ => epoch = s.lease
   | .delete epoch i => epoch = s.lease ∧ ∃ m, s.mark = some m ∧ Doomed tm s m i
@@ -313,12 +331,17 @@ def apply (tm : Timing) (s : State ι α ρ ω) : Event ι α ρ ω → State ι
   | .commit _ r _ c descends => s.setHead tm r (some c) descends
   | .abandon w => { s with writers := fun x => if x = w then none else s.writers x }
   | .unref r => s.setHead tm r none false
-  | .mark _ live => { s with mark := some ⟨s.now, live⟩ }
+  | .mark _ live => { s with mark := some ⟨s.now, live⟩, markStarted := none }
+  | .markStart _ => { s with markStarted := some s.now }
+  | .markEnd _ live =>
+    match s.markStarted with
+    | some startedAt => { s with mark := some ⟨startedAt, live⟩, markStarted := none }
+    | none => s
   | .tombstone _ i => { s with packs := s.packs.map (entomb s.now i) }
   | .restore _ i => { s with packs := s.packs.map (revive i) }
   | .delete _ i => { s with packs := s.packs.filter fun p => decide (p.id ≠ i) }
   | .compact _ j members => { s with packs := s.packs ++ [⟨j, members, s.now, none⟩] }
-  | .takeover => { s with lease := s.lease + 1, mark := none }
+  | .takeover => { s with lease := s.lease + 1, mark := none, markStarted := none }
   | .tick elapsed => { s with now := s.now + elapsed }
 
 /-- One step of the system: any participant takes any step it is allowed. -/

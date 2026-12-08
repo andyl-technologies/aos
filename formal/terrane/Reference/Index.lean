@@ -229,7 +229,8 @@ def envOf (files : List FileSpec) (lease : Nat) : Fuse.Env :=
   let descriptorOf (id : Digest) : Option Nat := (held.find? fun entry => entry.1 = id).map (·.2.1)
   { fs :=
       { inode := fun inode =>
-          (held.find? fun entry => entry.2.1 = inode).map fun entry => ⟨entry.2.2, 0, true, Host.sealedMode, true⟩
+          (held.find? fun entry => entry.2.1 = inode).map fun entry =>
+            ⟨entry.2.2, 0, true, Host.sealedMode, true, true, some (Format.Index.fileId entry.2.2)⟩
         staging := fun _ => none
         sealed := descriptorOf
         durable := fun id => (descriptorOf id).isSome

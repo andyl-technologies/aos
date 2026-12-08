@@ -584,11 +584,14 @@ theorem mem_keys {contents : Contents} {tree : Node} (canon : Canonical tree) (v
 
 /-! ## Lookup -/
 
-/-- The key a lookup settles on: the normalized requested key when it exists,
-else what the restore keys settle on (matching case-insensitively). -/
+/-- The key a lookup settles on: returns `none` immediately if the primary `key`
+is invalid (never silently falling through to `restoreKeys`), otherwise returns
+the normalized requested key when it exists, else what the non-empty restore
+keys settle on (matching case-insensitively). -/
 def matchKey (contents : Contents) (tree : Node) (stamp : Bytes → Nat) (version key : Bytes)
     (restoreKeys : List Bytes) : Option Bytes :=
-  if (project contents tree version (normalizeKey key)).isSome then some (normalizeKey key)
+  if !validKey key then none
+  else if (project contents tree version (normalizeKey key)).isSome then some (normalizeKey key)
   else restore stamp (keys contents tree version) restoreKeys
 
 /-- The lookup: the matched normalized key and its archive, or a miss. `stamp`
@@ -597,6 +600,22 @@ def lookup (contents : Contents) (tree : Node) (stamp : Bytes → Nat) (version 
     (restoreKeys : List Bytes) : Option (Bytes × Bytes) :=
   (matchKey contents tree stamp version key restoreKeys).bind fun found =>
     (project contents tree version found).map fun archive => (found, archive)
+
+/-- An invalid primary key always misses (`none`), never falling through to
+`restoreKeys`. -/
+theorem lookup_invalid_key_none (contents : Contents) (tree : Node) (stamp : Bytes → Nat)
+    (version key : Bytes) (restoreKeys : List Bytes) (invalid : validKey key = false) :
+    lookup contents tree stamp version key restoreKeys = none := by
+  simp [lookup, matchKey, invalid]
+
+/-- An empty restore key `[]` is ignored and cannot match entries as a wildcard. -/
+theorem lookup_empty_restore_ignored (contents : Contents) (tree : Node) (stamp : Bytes → Nat)
+    (version key : Bytes) (absent : project contents tree version (normalizeKey key) = none) :
+    lookup contents tree stamp version key [[]] = none := by
+  unfold lookup matchKey
+  by_cases hValid : validKey key = true
+  · simp [hValid, absent, restore, candidates, best]
+  · simp [hValid]
 
 /-- Lookup is case-insensitive on both the primary key and all restore keys. -/
 theorem lookup_case_insensitive (contents : Contents) (tree : Node) (stamp : Bytes → Nat)
@@ -608,12 +627,19 @@ theorem lookup_case_insensitive (contents : Contents) (tree : Node) (stamp : Byt
     induction restoreKeys with
     | nil => rfl
     | cons stem rest ih =>
-      simp only [restore, List.map_cons, List.findSome?_cons, candidates, normalizeKey_idempotent]
-      cases best stamp (List.filter (fun key => List.isPrefixOf (normalizeKey stem) (normalizeKey key))
-          (keys contents tree version)) with
-      | some _ => rfl
-      | none => exact ih
-  simp [lookup, matchKey, normalizeKey_idempotent, restoreNorm]
+      simp only [restore, List.map_cons, List.findSome?_cons]
+      cases hEmpty : stem.isEmpty with
+      | true =>
+        simp only [candidates, normalizeKey_isEmpty, hEmpty, ↓reduceIte, best]
+        exact ih
+      | false =>
+        simp only [candidates, normalizeKey_isEmpty, hEmpty, Bool.false_eq_true, ↓reduceIte,
+          normalizeKey_idempotent]
+        cases best stamp (List.filter (fun key => List.isPrefixOf (normalizeKey stem) (normalizeKey key))
+            (keys contents tree version)) with
+        | some _ => rfl
+        | none => exact ih
+  simp [lookup, matchKey, validKey_normalizeKey, normalizeKey_idempotent, restoreNorm]
 
 /-- An exact match (case-insensitively) always wins, whatever the restore keys
 and stamps. -/
@@ -621,18 +647,25 @@ theorem lookup_exact {contents : Contents} {tree : Node} {version key archive : 
     (stamp : Bytes → Nat) (restoreKeys : List Bytes)
     (present : project contents tree version (normalizeKey key) = some archive) :
     lookup contents tree stamp version key restoreKeys = some (normalizeKey key, archive) := by
-  simp [lookup, matchKey, present]
+  have hValidNorm : validKey (normalizeKey key) = true := by
+    simp only [project] at present
+    split at present
+    · next h => exact ((Bool.and_eq_true _ _).mp ((Bool.and_eq_true _ _).mp h).1).2
+    · cases present
+  have hValid : validKey key = true := by rwa [validKey_normalizeKey] at hValidNorm
+  simp [lookup, matchKey, hValid, present]
 
 /-- What a lookup returns is an entry of the requested version, and its
-normalized key is the normalized requested key or starts with a normalized
-restore key. In the second case no entry whose key starts with that restore
-key is preferred to it. A lookup never crosses versions and never returns a
-key the request did not name. -/
+normalized key is the normalized requested key or starts with a non-empty
+normalized restore key. In the second case no entry whose key starts with that
+restore key is preferred to it. A lookup never crosses versions and never
+returns a key the request did not name. -/
 theorem lookup_sound {contents : Contents} {tree : Node} (canon : Canonical tree)
     {stamp : Bytes → Nat} {version key found archive : Bytes} {restoreKeys : List Bytes}
     (hit : lookup contents tree stamp version key restoreKeys = some (found, archive)) :
     project contents tree version found = some archive ∧
-      (found = normalizeKey key ∨ ∃ stem ∈ restoreKeys, normalizeKey stem <+: normalizeKey found ∧
+      (found = normalizeKey key ∨ ∃ stem ∈ restoreKeys, stem ≠ [] ∧
+        normalizeKey stem <+: normalizeKey found ∧
         ∀ other, normalizeKey stem <+: normalizeKey other →
           (project contents tree version other).isSome = true →
           beats stamp other found = false) := by
@@ -642,32 +675,47 @@ theorem lookup_sound {contents : Contents} {tree : Node} (canon : Canonical tree
   unfold matchKey at settled
   split at settled
   · cases settled
-    exact .inl rfl
-  · obtain ⟨stem, listed, chosen⟩ := List.exists_of_findSome?_eq_some settled
-    have member := best_mem chosen
-    simp only [candidates, List.mem_filter, List.isPrefixOf_iff_prefix] at member
-    refine .inr ⟨stem, listed, member.2, fun other starts exists_ => ?_⟩
-    refine best_newest chosen other ?_
-    simp only [candidates, List.mem_filter, List.isPrefixOf_iff_prefix]
-    exact ⟨(mem_keys canon version other).mpr exists_, starts⟩
+  · split at settled
+    · cases settled
+      exact .inl rfl
+    · obtain ⟨stem, listed, chosen⟩ := List.exists_of_findSome?_eq_some settled
+      have hNotEmpty : stem.isEmpty = false := by
+        cases hE : stem.isEmpty with
+        | false => rfl
+        | true => simp [candidates, hE, best] at chosen
+      have hStemNe : stem ≠ [] := by
+        intro hNil; subst hNil; simp at hNotEmpty
+      have member := best_mem chosen
+      simp only [candidates, hNotEmpty, Bool.false_eq_true, ↓reduceIte, List.mem_filter,
+        List.isPrefixOf_iff_prefix] at member
+      refine .inr ⟨stem, listed, hStemNe, member.2, fun other starts exists_ => ?_⟩
+      refine best_newest chosen other ?_
+      simp only [candidates, hNotEmpty, Bool.false_eq_true, ↓reduceIte, List.mem_filter,
+        List.isPrefixOf_iff_prefix]
+      exact ⟨(mem_keys canon version other).mpr exists_, starts⟩
 
-/-- Prefix matching is on normalized keys. When the requested key has no entry,
-a restore key finds an entry exactly when some entry's normalized key starts
-with the normalized restore key. How the keys are escaped and split into names
-plays no part. -/
+/-- Prefix matching is on normalized keys. When the requested key is valid and
+has no entry, a non-empty restore key finds an entry exactly when some entry's
+normalized key starts with the normalized restore key. How the keys are escaped
+and split into names plays no part. -/
 theorem lookup_restores {contents : Contents} {tree : Node} (canon : Canonical tree)
     (stamp : Bytes → Nat) {version key : Bytes} (stem : Bytes)
+    (validK : validKey key = true) (nonemptyStem : stem ≠ [])
     (absent : project contents tree version (normalizeKey key) = none) :
     (lookup contents tree stamp version key [stem]).isSome = true ↔
       ∃ other, normalizeKey stem <+: normalizeKey other ∧
         (project contents tree version other).isSome = true := by
+  have hNotEmpty : stem.isEmpty = false := by
+    cases stem with
+    | nil => exact absurd rfl nonemptyStem
+    | cons _ _ => rfl
   constructor
   · intro found
     cases hit : lookup contents tree stamp version key [stem] with
     | none => simp [hit] at found
     | some result =>
       obtain ⟨other, archive⟩ := result
-      obtain ⟨present, exact | ⟨restoreKey, listed, starts, _⟩⟩ := lookup_sound canon hit
+      obtain ⟨present, exact | ⟨restoreKey, listed, _, starts, _⟩⟩ := lookup_sound canon hit
       · rw [exact, absent] at present
         cases present
       · simp only [List.mem_singleton] at listed
@@ -675,18 +723,20 @@ theorem lookup_restores {contents : Contents} {tree : Node} (canon : Canonical t
         exact ⟨other, starts, by simp [present]⟩
   · rintro ⟨other, starts, present⟩
     have member : other ∈ candidates (keys contents tree version) stem := by
-      simp only [candidates, List.mem_filter, List.isPrefixOf_iff_prefix]
+      simp only [candidates, hNotEmpty, Bool.false_eq_true, ↓reduceIte, List.mem_filter,
+        List.isPrefixOf_iff_prefix]
       exact ⟨(mem_keys canon version other).mpr present, starts⟩
     cases chosen : best stamp (candidates (keys contents tree version) stem) with
     | none =>
       rw [best_none chosen] at member
       cases member
     | some winner =>
-      have listed := (List.mem_filter.mp (best_mem chosen)).1
-      have stored := (mem_keys canon version winner).mp listed
+      have hWinMem := best_mem chosen
+      simp only [candidates, hNotEmpty, Bool.false_eq_true, ↓reduceIte, List.mem_filter] at hWinMem
+      have stored := (mem_keys canon version winner).mp hWinMem.1
       cases archive : project contents tree version winner with
       | none => simp [archive] at stored
-      | some bytes => simp [lookup, matchKey, absent, restore, chosen, archive]
+      | some bytes => simp [lookup, matchKey, validK, absent, restore, chosen, archive]
 
 /-- A lookup reads the tree only through the version's directory. Two trees
 with the same directory for a version answer every lookup of that version
@@ -728,16 +778,20 @@ theorem lookup_survives {contents : Contents} {old new : Node} (canonOld : Canon
     unfold matchKey at settled ⊢
     split at settled
     · cases settled
-      simp [survives]
-    · next absent =>
-      have absentNew : ¬ (project contents new version (normalizeKey key)).isSome = true :=
-        fun there => absent (by rw [← kept (normalizeKey key) there]; exact there)
-      simp only [absentNew]
-      refine restore_shrink (fun other listed => ?_) (fun other listed => ?_) settled
-        ((mem_keys canonNew version matched).mpr survives)
-      · have there := (mem_keys canonNew version other).mp listed
-        exact (mem_keys canonOld version other).mpr (by rw [← kept other there]; exact there)
-      · exact same other ((mem_keys canonNew version other).mp listed)
+    · next hValid =>
+      simp only [hValid]
+      split at settled
+      · cases settled
+        simp [survives]
+      · next absent =>
+        have absentNew : ¬ (project contents new version (normalizeKey key)).isSome = true :=
+          fun there => absent (by rw [← kept (normalizeKey key) there]; exact there)
+        simp only [absentNew]
+        refine restore_shrink (fun other listed => ?_) (fun other listed => ?_) settled
+          ((mem_keys canonNew version matched).mpr survives)
+        · have there := (mem_keys canonNew version other).mp listed
+          exact (mem_keys canonOld version other).mpr (by rw [← kept other there]; exact there)
+        · exact same other ((mem_keys canonNew version other).mp listed)
   simp [lookup, settledNew, stays]
 
 /-! ## Scope -/

@@ -1,4 +1,5 @@
 import Terrane.Format.Layout
+import Terrane.Format.Pack
 
 /-!
 # Directory nodes
@@ -41,8 +42,9 @@ executable flag other than 0 or 1, an identifier that is not 32 bytes.
 
 * `exact`: the node layout reads only what it writes.
 * `valid_iff` (`valid_of`, `representable_of`): a node is valid exactly when
-  its numbers and lengths are below 2^64, its identifiers are 32 bytes, and
-  an inner node's level is at least 1.
+  its numbers and lengths are below 2^64, its symlink targets are at most
+  `maxSymlinkTarget` (4095) bytes, its identifiers are 32 bytes, and an inner
+  node's level is at least 1.
 * `decode_encode`, `encode_of_decode`: the node round trip, in both
   directions.
 -/
@@ -125,11 +127,18 @@ def entryValue : Entry → Cbor.Value
   | .symlink target => .array [.uint 1, .bytes target]
   | .dir root => .array [.uint 2, digestValue root]
 
-/-- Reads an entry. The executable flag is 0 or 1 and nothing else. -/
+/-- Maximum byte length of a stored symbolic-link target (matching POSIX
+`PATH_MAX - 1` and `Composefs.expressible`'s `< 4096` bound), ensuring every
+bounded Prolly leaf node fits well inside `Pack.maxDecompressed .node` (16 MiB). -/
+def maxSymlinkTarget : Nat := 4095
+
+/-- Reads an entry. The executable flag is 0 or 1 and nothing else, and a
+symbolic link target is at most `maxSymlinkTarget` (4095) bytes. -/
 def readEntry : Cbor.Value → Option Entry
   | .array [.uint 0, .uint 0, .uint size, content] => (readContent content).map (.file false size)
   | .array [.uint 0, .uint 1, .uint size, content] => (readContent content).map (.file true size)
-  | .array [.uint 1, .bytes target] => some (.symlink target)
+  | .array [.uint 1, .bytes target] =>
+    if target.length ≤ maxSymlinkTarget then some (.symlink target) else none
   | .array [.uint 2, root] => (readDigest root).map .dir
   | _ => none
 
@@ -173,15 +182,17 @@ def encode (node : Stored) : Bytes := layout.encode node
 /-- The node some bytes hold, or `none` if they are not exactly one. -/
 def decode (bytes : Bytes) : Option Stored := layout.decode bytes
 
-/-- An entry that can be stored: its size or length is below 2^64 and its
-identifier is 32 bytes. -/
+/-- An entry that can be stored: its file size is below 2^64, its symlink
+target is at most `maxSymlinkTarget` (4095) bytes, and its identifier is 32
+bytes. -/
 def Entry.Representable : Entry → Prop
   | .file _ size content => size < Cbor.limit ∧ (contentId content).bytes.length = 32
-  | .symlink target => target.length < Cbor.limit
+  | .symlink target => target.length ≤ maxSymlinkTarget
   | .dir root => root.bytes.length = 32
 
 /-- A node that can be stored: every number and length is below 2^64, every
-identifier is 32 bytes, and an inner node's level is at least 1. -/
+symlink target is at most `maxSymlinkTarget` (4095) bytes, every identifier is
+32 bytes, and an inner node's level is at least 1. -/
 def Stored.Representable : Stored → Prop
   | .leaf items =>
     items.length < Cbor.limit ∧ ∀ item ∈ items, item.1.length < Cbor.limit ∧ item.2.Representable
@@ -214,8 +225,10 @@ theorem entryValue_of_readEntry (v : Cbor.Value) (entry : Entry) (h : readEntry 
   · simp only [Option.map_eq_some_iff] at h
     obtain ⟨content, read, rfl⟩ := h
     simp [entryValue, contentValue_of_readContent _ _ read]
-  · cases h
-    rfl
+  · split at h
+    · cases h
+      rfl
+    · cases h
   · simp only [Option.map_eq_some_iff] at h
     obtain ⟨root, read, rfl⟩ := h
     simp [entryValue, digestValue_of_readDigest read]
@@ -281,9 +294,12 @@ theorem entry_valid {entry : Entry} (ok : entry.Representable) :
           Bool.false_eq_true, ↓reduceIte] <;>
         omega
   | symlink target =>
-    have small : target.length < Cbor.limit := ok
+    have bound : target.length ≤ maxSymlinkTarget := ok
+    have small : target.length < Cbor.limit := by
+      simp only [maxSymlinkTarget, Cbor.limit] at bound ⊢
+      omega
     constructor
-    · rfl
+    · simp [readEntry, entryValue, bound]
     · simp only [entryValue, Cbor.Value.wellFormed, Cbor.wellFormedItems, List.length_cons,
         List.length_nil, Bool.and_true, Bool.and_eq_true, decide_eq_true_eq]
       omega
@@ -350,9 +366,10 @@ theorem entry_representable {entry : Entry} (read : readEntry (entryValue entry)
       decide_eq_true_eq] at written
     exact ⟨written.2.2.2.1, whole⟩
   | symlink target =>
-    simp only [entryValue, Cbor.Value.wellFormed, Cbor.wellFormedItems, Bool.and_eq_true,
-      decide_eq_true_eq] at written
-    exact written.2.2.1
+    simp only [readEntry, entryValue] at read
+    split at read
+    · next bound => exact bound
+    · cases read
   | dir root =>
     have whole : root.bytes.length = 32 := by
       simpa [readEntry, entryValue, readDigest, digestValue] using read
@@ -413,5 +430,111 @@ theorem decode_encode {node : Stored} (valid : layout.Valid node) :
 theorem encode_of_decode {bytes : Bytes} {node : Stored} (h : decode bytes = some node) :
     encode node = bytes ∧ layout.Valid node :=
   Layout.encode_of_decode exact h
+
+/-! ## Pack-limit encoded-size bounds -/
+
+/-- A leaf item with a valid directory name (`≤ 255` bytes) and a representable
+entry encodes to at most 4,358 bytes. -/
+theorem encode_itemValue_le {item : Item} (hName : item.1.length ≤ 255)
+    (hEntry : item.2.Representable) :
+    (Cbor.encode (itemValue item)).length ≤ 4358 := by
+  have hNameHead : (Cbor.head 2 item.1.length).length ≤ 2 :=
+    Cbor.head_length_of_lt_256 2 item.1.length (by omega)
+  have hEntryLen : (Cbor.encode (entryValue item.2)).length ≤ 4100 := by
+    cases h : item.2 with
+    | file executable size content =>
+      rw [h] at hEntry
+      obtain ⟨_, hId⟩ := hEntry
+      have hSizeHead : (Cbor.head 0 size).length ≤ 9 := Cbor.head_length_le 0 size
+      have hContentLen : (Cbor.encode (contentValue content)).length = 36 := by
+        cases content with
+        | inline c =>
+          simp only [contentId] at hId
+          simp [contentValue, digestValue, Cbor.encode, Cbor.encodeItems, Cbor.head, Cbor.bigEndian, hId]
+        | chunked m =>
+          simp only [contentId] at hId
+          simp [contentValue, digestValue, Cbor.encode, Cbor.encodeItems, Cbor.head, Cbor.bigEndian, hId]
+      have hExecHead : (Cbor.head 0 (if executable then 1 else 0)).length = 1 := by
+        cases executable <;> rfl
+      simp only [entryValue, Cbor.encode, Cbor.encodeItems, List.length_append, List.length_cons,
+        List.length_nil, Nat.reduceAdd, hContentLen, hExecHead]
+      have hArr : (Cbor.head 4 4).length = 1 := rfl
+      have hTag : (Cbor.head 0 0).length = 1 := rfl
+      omega
+    | symlink target =>
+      rw [h] at hEntry
+      have hTarget : target.length ≤ 4095 := hEntry
+      have hTargetHead : (Cbor.head 2 target.length).length ≤ 3 :=
+        Cbor.head_length_of_lt_65536 2 target.length (by omega)
+      simp only [entryValue, Cbor.encode, Cbor.encodeItems, List.length_append, List.length_cons,
+        List.length_nil, Nat.reduceAdd]
+      have hArr : (Cbor.head 4 2).length = 1 := rfl
+      have hTag : (Cbor.head 0 1).length = 1 := rfl
+      omega
+    | dir root =>
+      rw [h] at hEntry
+      have hRoot : root.bytes.length = 32 := hEntry
+      simp [entryValue, digestValue, Cbor.encode, Cbor.encodeItems, Cbor.head, Cbor.bigEndian, hRoot]
+  simp only [itemValue, Cbor.encode, Cbor.encodeItems, List.length_append, List.length_cons,
+    List.length_nil, Nat.reduceAdd]
+  have hArr : (Cbor.head 4 2).length = 1 := rfl
+  omega
+
+/-- An inner-node child item with a name of at most 255 bytes and a 32-byte
+child identifier encodes to at most 301 bytes. -/
+theorem encode_childValue_le {c : Child} (hName : c.lastName.length ≤ 255)
+    (hId : c.id.bytes.length = 32) :
+    (Cbor.encode (childValue c)).length ≤ 301 := by
+  have hNameHead : (Cbor.head 2 c.lastName.length).length ≤ 2 :=
+    Cbor.head_length_of_lt_256 2 c.lastName.length (by omega)
+  have hCountHead : (Cbor.head 0 c.count).length ≤ 9 := Cbor.head_length_le 0 c.count
+  have hDigestLen : (Cbor.encode (digestValue c.id)).length = 34 := by
+    simp [digestValue, Cbor.encode, Cbor.head, Cbor.bigEndian, hId]
+  simp only [childValue, Cbor.encode, Cbor.encodeItems, List.length_append, List.length_cons,
+    List.length_nil, Nat.reduceAdd, hDigestLen]
+  have hArr : (Cbor.head 4 3).length = 1 := rfl
+  omega
+
+/-- Every bounded Prolly leaf node (`items.length ≤ 1024`, valid `≤ 255`-byte
+names, representable entries) encodes within `Pack.maxDecompressed .node`
+(16 MiB). -/
+theorem prolly_leaf_fits_pack_limit {items : List Item} (hCount : items.length ≤ 1024)
+    (hEach : ∀ item ∈ items, item.1.length ≤ 255 ∧ item.2.Representable) :
+    (encode (.leaf items)).length ≤ Pack.maxDecompressed .node := by
+  have hItems : (Cbor.encodeItems (items.map itemValue)).length ≤ (items.map itemValue).length * 4358 := by
+    refine Cbor.encodeItems_length_le (items.map itemValue) 4358 ?_
+    intro v hv
+    obtain ⟨item, hMem, rfl⟩ := List.mem_map.mp hv
+    exact encode_itemValue_le (hEach item hMem).1 (hEach item hMem).2
+  have hArrHead : (Cbor.head 4 (items.map itemValue).length).length ≤ 3 :=
+    Cbor.head_length_of_lt_65536 4 (items.map itemValue).length (by simp; omega)
+  simp only [encode, Layout.encode, layout, nodeValue, Cbor.encode, Cbor.encodeItems,
+    List.length_append, List.length_cons, List.length_nil, Nat.reduceAdd, List.length_map,
+    Pack.maxDecompressed] at hItems hArrHead ⊢
+  have hOuter : (Cbor.head 4 2).length = 1 := rfl
+  have hZero : (Cbor.head 0 0).length = 1 := rfl
+  omega
+
+/-- Every bounded Prolly inner node (`children.length ≤ 1024`, `≤ 255`-byte
+names, 32-byte child identifiers) encodes within `Pack.maxDecompressed .node`
+(16 MiB). -/
+theorem prolly_inner_fits_pack_limit {level : Nat} {children : List Child}
+    (hCount : children.length ≤ 1024)
+    (hEach : ∀ c ∈ children, c.lastName.length ≤ 255 ∧ c.id.bytes.length = 32) :
+    (encode (.inner level children)).length ≤ Pack.maxDecompressed .node := by
+  have hChildren : (Cbor.encodeItems (children.map childValue)).length ≤
+      (children.map childValue).length * 301 := by
+    refine Cbor.encodeItems_length_le (children.map childValue) 301 ?_
+    intro v hv
+    obtain ⟨c, hMem, rfl⟩ := List.mem_map.mp hv
+    exact encode_childValue_le (hEach c hMem).1 (hEach c hMem).2
+  have hLevelHead : (Cbor.head 0 level).length ≤ 9 := Cbor.head_length_le 0 level
+  have hArrHead : (Cbor.head 4 (children.map childValue).length).length ≤ 3 :=
+    Cbor.head_length_of_lt_65536 4 (children.map childValue).length (by simp; omega)
+  simp only [encode, Layout.encode, layout, nodeValue, Cbor.encode, Cbor.encodeItems,
+    List.length_append, List.length_cons, List.length_nil, Nat.reduceAdd, List.length_map,
+    Pack.maxDecompressed] at hChildren hArrHead ⊢
+  have hOuter : (Cbor.head 4 2).length = 1 := rfl
+  omega
 
 end Terrane.Format.Node

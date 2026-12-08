@@ -1,0 +1,12 @@
+{
+  "epoch": 2,
+  "expiresAt": 9999,
+  "foreignStore": true,
+  "holder": "compactor-old",
+  "lowerSeqZombie": true,
+  "margin": 30,
+  "newHolder": "compactor-restored",
+  "newTerm": 600,
+  "op": "compaction",
+  "storeNow": 500
+}

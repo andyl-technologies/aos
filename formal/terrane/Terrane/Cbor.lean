@@ -42,9 +42,10 @@ values, no indefinite lengths, no map keys other than unsigned integers.
   a map whose keys are not strictly ascending, a truncated item, and any byte
   after the item (`decode`). A reader built on a general CBOR library must
   turn on its strict mode and reject the rest itself.
-* Treat the content of a text string as bytes. This layer does not inspect
-  it; the module that defines a text field says what it may hold. A reader
-  must not reject or normalize it here.
+* Enforce strict RFC 8949 UTF-8 validity on every text string (major type 3):
+  both `Value.wellFormed (.text b)` and `decode` check `validUtf8 b` and refuse
+  invalid UTF-8 sequences (such as lone surrogates, overlong forms, or bytes
+  `0xFF`). Arbitrary binary data belongs in byte strings (major type 2).
 
 `decode` carries a fuel count equal to the input's length. Each level of
 nesting costs at least one byte, so the fuel never runs out on a canonical
@@ -131,11 +132,12 @@ end
 mutual
 
 /-- Whether a value can be written: every integer and length is below 2^64,
-and every map's keys are strictly ascending. -/
+every text string is valid UTF-8 (RFC 8949), and every map's keys are strictly
+ascending. -/
 def Value.wellFormed : Value → Bool
   | .uint n => n < limit
   | .bytes b => b.length < limit
-  | .text b => b.length < limit
+  | .text b => b.length < limit && validUtf8 b
   | .array items => items.length < limit && wellFormedItems items
   | .map entries =>
     entries.length < limit && decide ((entries.map (·.1)).Pairwise (· < ·)) &&
@@ -207,7 +209,10 @@ def item : Nat → Bytes → Option (Value × Bytes)
       match major with
       | 0 => some (.uint n, rest)
       | 2 => if n ≤ rest.length then some (.bytes (rest.take n), rest.drop n) else none
-      | 3 => if n ≤ rest.length then some (.text (rest.take n), rest.drop n) else none
+      | 3 =>
+        if n ≤ rest.length && validUtf8 (rest.take n) then
+          some (.text (rest.take n), rest.drop n)
+        else none
       | 4 =>
         match sequence (item fuel) n rest with
         | some (items, rest) => some (.array items, rest)
@@ -329,6 +334,39 @@ theorem head_length_pos (major n : Nat) : 0 < (head major n).length := by
   repeat' split
   all_goals simp
 
+/-- A head is at most 9 bytes. -/
+theorem head_length_le (major n : Nat) : (head major n).length ≤ 9 := by
+  unfold head
+  repeat' split
+  all_goals simp [bigEndian_length]
+
+/-- A head whose argument fits in one byte (`n < 256`) is at most 2 bytes. -/
+theorem head_length_of_lt_256 (major n : Nat) (h : n < 256) : (head major n).length ≤ 2 := by
+  unfold head
+  split
+  · simp
+  · simp [bigEndian_length]
+
+/-- A head whose argument fits in two bytes (`n < 65536`) is at most 3 bytes. -/
+theorem head_length_of_lt_65536 (major n : Nat) (h : n < 65536) : (head major n).length ≤ 3 := by
+  unfold head
+  split
+  · simp
+  · split
+    · simp [bigEndian_length]
+    · simp [bigEndian_length]
+
+/-- A head whose argument fits in four bytes (`n < 2^32`) is at most 5 bytes. -/
+theorem head_length_of_lt_u32 (major n : Nat) (h : n < 4294967296) : (head major n).length ≤ 5 := by
+  unfold head
+  split
+  · simp
+  · split
+    · simp [bigEndian_length]
+    · split
+      · simp [bigEndian_length]
+      · simp [bigEndian_length]
+
 /-- Reading a first byte built from a major type and an info value. -/
 private theorem readHead_cons {major info : Nat} (rest : Bytes) (hm : major < 8) (hi : info < 32) :
     readHead (UInt8.ofNat (major * 32 + info) :: rest) =
@@ -412,6 +450,19 @@ theorem encodeItems_eq_flatMap (items : List Value) : encodeItems items = items.
   | nil => simp [encodeItems]
   | cons first rest ih => simp [encodeItems, ih]
 
+/-- If every item in an array encodes to at most `bound` bytes, the array's
+encoded items take at most `items.length * bound` bytes. -/
+theorem encodeItems_length_le (items : List Value) (bound : Nat)
+    (each : ∀ v ∈ items, (encode v).length ≤ bound) :
+    (encodeItems items).length ≤ items.length * bound := by
+  induction items with
+  | nil => simp [encodeItems]
+  | cons first rest ih =>
+    have hFirst := each first List.mem_cons_self
+    have hRest := ih fun v hv => each v (List.mem_cons_of_mem _ hv)
+    simp only [encodeItems, List.length_append, List.length_cons, Nat.succ_mul]
+    omega
+
 /-- A map's content is its entries' encodings, concatenated: each key's head,
 then its value. -/
 theorem encodeEntries_eq_flatMap (entries : List (Nat × Value)) :
@@ -464,8 +515,9 @@ theorem item_encode : ∀ (v : Value) (fuel : Nat) (rest : Bytes),
     simp only [Value.wellFormed, decide_eq_true_eq] at wf
     simp [encode, item, List.append_assoc, readHead_head (major := 2) (b ++ rest) (by decide) wf]
   | .text b, fuel + 1, rest, wf, _ => by
-    simp only [Value.wellFormed, decide_eq_true_eq] at wf
-    simp [encode, item, List.append_assoc, readHead_head (major := 3) (b ++ rest) (by decide) wf]
+    simp only [Value.wellFormed, Bool.and_eq_true, decide_eq_true_eq] at wf
+    simp [encode, item, List.append_assoc, readHead_head (major := 3) (b ++ rest) (by decide) wf.1,
+      wf.2]
   | .array items, fuel + 1, rest, wf, fits => by
     simp only [Value.wellFormed, Bool.and_eq_true, decide_eq_true_eq] at wf
     have lead := head_length_pos 4 items.length
@@ -568,10 +620,11 @@ theorem item_sound : ∀ (fuel : Nat) (bytes : Bytes) (v : Value) (rest : Bytes)
           simp [encode, Value.wellFormed, List.length_take, Nat.min_eq_left long, inRange]
         · simp at h
       · split at h
-        · rename_i long
+        · rename_i ok
+          simp only [Bool.and_eq_true, decide_eq_true_eq] at ok
           simp only [Option.some.injEq, Prod.mk.injEq] at h
           obtain ⟨rfl, rfl⟩ := h
-          simp [encode, Value.wellFormed, List.length_take, Nat.min_eq_left long, inRange]
+          simp [encode, Value.wellFormed, List.length_take, Nat.min_eq_left ok.1, inRange, ok.2]
         · simp at h
       · split at h
         · rename_i items last readItems

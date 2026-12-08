@@ -1,0 +1,17 @@
+{"tree":
+ {"type": "dir",
+  "entries":
+  [{"node":
+    {"type": "dir",
+     "entries":
+     [{"node":
+       {"type": "file", "contents": "corrupt garbage line without timestamp\n"},
+       "name": "used"}]},
+    "name": ".terrane"},
+   {"node":
+    {"type": "dir",
+     "entries":
+     [{"node": {"type": "file", "contents": "A"}, "name": "deps-a."}]},
+    "name":
+    "1078e28d21ca8aa07926f3376648a7225fd027fd8c5ac5b2567f1d48005b4505"}]},
+ "responses": [{"refused": "corruptSide"}]}

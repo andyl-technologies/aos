@@ -1,0 +1,44 @@
+{
+  "config": {
+    "issuers": [
+      "issuer-1"
+    ],
+    "info": "store 6f1c format 1"
+  },
+  "objects": [],
+  "store": [
+    {
+      "domain": "public",
+      "packs": []
+    }
+  ],
+  "now": 1000,
+  "request": {
+    "method": "GET",
+    "url": "/v1/public/refs?prefix=",
+    "token": {
+      "subject": "bad-token-user",
+      "expiry": 100000,
+      "holder": "raw:short",
+      "grants": [
+        {
+          "domain": "public",
+          "pattern": "heads/**",
+          "verbs": [
+            "read"
+          ]
+        }
+      ],
+      "signature": {
+        "key": "issuer-1"
+      }
+    },
+    "proof": {
+      "timestamp": 1000,
+      "nonce": "n-malformed",
+      "signature": {
+        "key": "raw:short"
+      }
+    }
+  }
+}

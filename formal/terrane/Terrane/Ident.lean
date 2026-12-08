@@ -54,7 +54,8 @@ blake3:af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262
 * `domain_injective`: distinct kinds have distinct domain strings.
 * `domain_no_zero`: no domain string holds a zero byte.
 * `preimage_injective`: the hashed input determines the kind and the bytes.
-* `collisionFree`: if BLAKE3 has no collisions, `id` is `CollisionFree`.
+* `collisionFree`: equal identifiers agree on both kind and bytes, or
+  constructively exhibit a `Blake3Collision`.
 * `parse_text`, `text_of_parse`: an identifier and its text correspond one to
   one.
 * `text_injective`: different 32-byte identifiers have different texts.
@@ -246,15 +247,16 @@ theorem preimage_injective {k₁ k₂ : Kind} {b₁ b₂ : Bytes}
   have split := zero_terminated_injective (domain_no_zero k₁) (domain_no_zero k₂) same
   exact ⟨domain_injective split.1, split.2⟩
 
-/-- If BLAKE3 has no collisions, neither do identifiers, across kinds as well
-as within one. The hypothesis is the cryptographic assumption; everything
-else about `CollisionFree id` is proved here. -/
-theorem collisionFree (blake3 : ∀ x y, Blake3.hash256 x = Blake3.hash256 y → x = y) :
-    CollisionFree id := by
-  intro k₁ k₂ b₁ b₂ same
+/-- Constructive collision extractor for `id`: two `(kind, bytes)` pairs with
+the same identifier either agree on both kind and bytes, or constructively
+exhibit a `Blake3Collision`. -/
+theorem collisionFree {k₁ k₂ : Kind} {b₁ b₂ : Bytes}
+    (same : id k₁ b₁ = id k₂ b₂) : (k₁ = k₂ ∧ b₁ = b₂) ∨ Blake3Collision := by
   have digests : Blake3.hash256 (preimage k₁ b₁) = Blake3.hash256 (preimage k₂ b₂) :=
     congrArg Digest.bytes same
-  exact preimage_injective (blake3 _ _ digests)
+  rcases Blake3.eq_or_collision digests with hPre | hColl
+  · exact .inl (preimage_injective hPre)
+  · exact .inr hColl
 
 /-! ## Sealed-file ids -/
 
@@ -272,21 +274,25 @@ def fileId (bytes : Bytes) : Digest :=
 theorem fileId_length (bytes : Bytes) : (fileId bytes).bytes.length = 32 :=
   Blake3.hash256_length _
 
-/-- If BLAKE3 has no collisions, two files with one sealed-file id have the
-same bytes. -/
-theorem fileId_injective (blake3 : ∀ x y, Blake3.hash256 x = Blake3.hash256 y → x = y) {a b : Bytes}
-    (same : fileId a = fileId b) : a = b := by
-  have inputs := blake3 _ _ (congrArg Digest.bytes same)
-  exact (zero_terminated_injective (by decide) (by decide) inputs).2
+/-- Constructive collision extractor for `fileId`: two files with the same
+sealed-file id either have the same bytes or exhibit a `Blake3Collision`. -/
+theorem fileId_injective {a b : Bytes} (same : fileId a = fileId b) :
+    a = b ∨ Blake3Collision := by
+  rcases Blake3.eq_or_collision (congrArg Digest.bytes same) with inputs | hColl
+  · exact .inl (zero_terminated_injective (by decide) (by decide) inputs).2
+  · exact .inr hColl
 
-/-- If BLAKE3 has no collisions, a sealed-file id is never the id of a
-chunk, manifest, node, commit, pack, or token. -/
-theorem fileId_ne_id (blake3 : ∀ x y, Blake3.hash256 x = Blake3.hash256 y → x = y) (kind : Kind)
-    (file object : Bytes) : fileId file ≠ id kind object := by
-  intro same
-  have inputs := blake3 _ _ (congrArg Digest.bytes same)
-  have domains := (zero_terminated_injective (by decide) (domain_no_zero kind) inputs).1
-  cases kind <;> exact absurd domains (by decide)
+/-- Constructive domain-separation extractor: a sealed-file id is distinct from
+every chunk, manifest, node, commit, pack, or token id, or exhibits a
+`Blake3Collision`. -/
+theorem fileId_ne_id (kind : Kind) (file object : Bytes) :
+    fileId file ≠ id kind object ∨ Blake3Collision := by
+  by_cases same : fileId file = id kind object
+  · rcases Blake3.eq_or_collision (congrArg Digest.bytes same) with inputs | hColl
+    · have domains := (zero_terminated_injective (by decide) (domain_no_zero kind) inputs).1
+      cases kind <;> exact absurd domains (by decide)
+    · exact .inr hColl
+  · exact .inl same
 
 /-! ## Text form -/
 

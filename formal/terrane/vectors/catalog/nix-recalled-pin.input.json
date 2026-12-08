@@ -1,0 +1,65 @@
+{
+  "bindings": [
+    {
+      "attestedAt": 200,
+      "hash": "0000000000000000000000000000000a",
+      "labels": [
+        { "key": "builder", "scope": "origin", "value": "ci" }
+      ],
+      "name": "app",
+      "payload": "app-bin",
+      "refs": [
+        {
+          "hash": "0000000000000000000000000000000b",
+          "name": "dep",
+          "narPayload": "dep-recalled-bytes"
+        }
+      ],
+      "variant": "app-v1"
+    },
+    {
+      "attestedAt": 100,
+      "hash": "0000000000000000000000000000000b",
+      "labels": [
+        { "key": "builder", "scope": "origin", "value": "ci" }
+      ],
+      "name": "dep",
+      "payload": "dep-recalled-bytes",
+      "refs": [],
+      "variant": "dep-v1"
+    },
+    {
+      "attestedAt": 300,
+      "hash": "0000000000000000000000000000000b",
+      "labels": [
+        { "key": "builder", "scope": "origin", "value": "ci" }
+      ],
+      "name": "dep",
+      "payload": "dep-clean-bytes",
+      "refs": [],
+      "variant": "dep-v2"
+    }
+  ],
+  "op": "nixClosure",
+  "recalls": [
+    {
+      "kind": "narPayload",
+      "reason": "cve-dep",
+      "target": "dep-recalled-bytes"
+    }
+  ],
+  "roots": [
+    "0000000000000000000000000000000a"
+  ],
+  "tiers": [
+    {
+      "allowFallbackOnMiss": false,
+      "allowFallbackOnRecall": false,
+      "name": "ci",
+      "priority": 10,
+      "requiredLabels": [
+        { "key": "builder", "scope": "origin", "value": "ci" }
+      ]
+    }
+  ]
+}

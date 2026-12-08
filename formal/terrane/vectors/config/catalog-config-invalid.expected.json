@@ -1,0 +1,52 @@
+{
+  "problems": [
+    {
+      "about": [],
+      "problem": "zeroCatalogWriterTtl"
+    },
+    {
+      "about": [],
+      "problem": "zeroCatalogReaderTtl"
+    },
+    {
+      "about": [],
+      "problem": "catalogGraceTooShort"
+    },
+    {
+      "about": [],
+      "problem": "badCatalogStoreId"
+    },
+    {
+      "about": [],
+      "problem": "noSnapshotKeys"
+    },
+    {
+      "about": [],
+      "problem": "badTsKeyLength"
+    },
+    {
+      "about": [],
+      "problem": "duplicateTsKey"
+    },
+    {
+      "about": [],
+      "problem": "badCompactLease"
+    },
+    {
+      "about": [],
+      "problem": "zeroMinFreshness"
+    },
+    {
+      "about": [],
+      "problem": "badQuorumRule"
+    },
+    {
+      "about": [],
+      "problem": "badRoutePrefix"
+    },
+    {
+      "about": [],
+      "problem": "duplicateRoutePrefix"
+    }
+  ]
+}

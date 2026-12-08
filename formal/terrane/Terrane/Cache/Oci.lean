@@ -194,28 +194,74 @@ def manifestRefusal (blob : Bytes → Option Bytes) (manifest : Bytes → Option
       else none
   else some .nameInvalid
 
+/-- Deterministically parsed manifest metadata extracted from manifest `bytes`. -/
+structure ParsedManifest where
+  /-- Blob SHA-256 hex hashes referenced by the manifest. -/
+  refs : List Bytes
+  /-- Child manifest digests referenced by an image index. -/
+  manifestRefs : List Bytes
+  /-- Optional OCI 1.1 `subject` digest. -/
+  subject : Option Bytes
+  deriving DecidableEq, Repr
+
+/-- Builds a `putManifest` operation whose `refs`, `manifestRefs`, and `subject`
+are deterministically extracted from `bytes` by `parse` rather than supplied by
+an untrusted caller. -/
+def putManifestParsed (parse : Bytes → Option ParsedManifest) (repo : Bytes)
+    (reference : Reference) (bytes mediaType : Bytes) : Option Op :=
+  (parse bytes).map fun parsed =>
+    .putManifest repo reference bytes mediaType parsed.refs parsed.manifestRefs parsed.subject
+
+/-- Two calls to `putManifestParsed` with the same parser and manifest `bytes`
+produce identical extracted `(refs, manifestRefs, subject)`. -/
+theorem putManifestParsed_deterministic (parse : Bytes → Option ParsedManifest)
+    {repo1 repo2 : Bytes} {ref1 ref2 : Reference} {bytes mt1 mt2 : Bytes}
+    {r1 r2 m1 m2 : List Bytes} {s1 s2 : Option Bytes}
+    (h1 : putManifestParsed parse repo1 ref1 bytes mt1 =
+      some (.putManifest repo1 ref1 bytes mt1 r1 m1 s1))
+    (h2 : putManifestParsed parse repo2 ref2 bytes mt2 =
+      some (.putManifest repo2 ref2 bytes mt2 r2 m2 s2)) :
+    r1 = r2 ∧ m1 = m2 ∧ s1 = s2 := by
+  unfold putManifestParsed at h1 h2
+  cases hp : parse bytes with
+  | none => simp [hp] at h1
+  | some p =>
+    simp only [hp, Option.map_some, Option.some.injEq, Op.putManifest.injEq] at h1 h2
+    exact ⟨h1.2.2.2.2.1.symm.trans h2.2.2.2.2.1,
+      h1.2.2.2.2.2.1.symm.trans h2.2.2.2.2.2.1,
+      h1.2.2.2.2.2.2.symm.trans h2.2.2.2.2.2.2⟩
+
 open Classical in
 /-- The registry's own rules. It is a specification, not a procedure: whether
-a blob or child manifest is referenced is stated over the projection. -/
+a blob or child manifest is referenced is stated over the projection.
+Re-pushing an already-stored manifest digest `d` is immutable: it updates only
+the tag (when addressed by tag) and never overwrites `manifest`, `mediaType`,
+`refs`, `manifestRefs`, or `subject`. -/
 noncomputable def step : Op → Registry → Except Error Registry
   | .putBlob hash bytes, registry =>
     if hash = sha256Hex bytes then
       .ok { registry with blob := assign registry.blob hash (some bytes) }
     else .error .digestInvalid
   | .putManifest repo reference bytes mediaType refs manifestRefs subject, registry =>
-    let pinned := decide (∃ parent, digestOf bytes ∈ registry.manifestRefs repo parent)
+    let d := digestOf bytes
+    let pinned := decide (∃ parent, d ∈ registry.manifestRefs repo parent)
     match manifestRefusal registry.blob (registry.manifest repo) (registry.manifestRefs repo)
         pinned repo reference bytes refs manifestRefs subject with
     | some error => .error error
     | none =>
-      .ok { registry with
-        manifest := fun r d => if r = repo ∧ d = digestOf bytes then some bytes else registry.manifest r d
-        mediaType := fun r d => if r = repo ∧ d = digestOf bytes then some mediaType else registry.mediaType r d
-        refs := fun r d => if r = repo ∧ d = digestOf bytes then refs else registry.refs r d
-        manifestRefs := fun r d => if r = repo ∧ d = digestOf bytes then manifestRefs else registry.manifestRefs r d
-        subject := fun r d => if r = repo ∧ d = digestOf bytes then subject else registry.subject r d
-        tag := fun r t =>
-          if r = repo ∧ reference = .tag t then some (digestOf bytes) else registry.tag r t }
+      if (registry.manifest repo d).isSome then
+        .ok { registry with
+          tag := fun r t =>
+            if r = repo ∧ reference = .tag t then some d else registry.tag r t }
+      else
+        .ok { registry with
+          manifest := fun r d' => if r = repo ∧ d' = d then some bytes else registry.manifest r d'
+          mediaType := fun r d' => if r = repo ∧ d' = d then some mediaType else registry.mediaType r d'
+          refs := fun r d' => if r = repo ∧ d' = d then refs else registry.refs r d'
+          manifestRefs := fun r d' => if r = repo ∧ d' = d then manifestRefs else registry.manifestRefs r d'
+          subject := fun r d' => if r = repo ∧ d' = d then subject else registry.subject r d'
+          tag := fun r t =>
+            if r = repo ∧ reference = .tag t then some d else registry.tag r t }
   | .deleteManifest repo digest, registry =>
     if validName repo then
       if (parseDigest digest).isSome then
@@ -343,28 +389,35 @@ def apply (contents : Contents) : Op → Node → Except Error Node
     else .error .digestInvalid
   | .putManifest repo reference bytes mediaType refs manifestRefs subject, tree =>
     let reg := project contents tree
-    let pinned := manifestReferenced contents tree repo (digestOf bytes)
+    let d := digestOf bytes
+    let pinned := manifestReferenced contents tree repo d
     match manifestRefusal reg.blob (reg.manifest repo) (reg.manifestRefs repo) pinned
         repo reference bytes refs manifestRefs subject with
     | some error => .error error
     | none =>
       let old := repoAt tree repo
-      let d := digestOf bytes
-      .ok (setRepo tree repo {
-        manifestRefs :=
-          if manifestRefs.isEmpty then Tree.erase d old.manifestRefs
-          else Tree.insert d (contents.file (unlines manifestRefs)) old.manifestRefs
-        manifests := Tree.insert d (contents.file bytes) old.manifests
-        mediaTypes := Tree.insert d (contents.file mediaType) old.mediaTypes
-        refs := Tree.insert d (contents.file (unlines refs)) old.refs
-        subjects :=
-          match subject with
-          | some s => Tree.insert d (contents.file s) old.subjects
-          | none => Tree.erase d old.subjects
-        tags :=
-          match reference with
-          | .tag name => Tree.insert name (.symlink (target d)) old.tags
-          | .digest _ => old.tags })
+      if (reg.manifest repo d).isSome then
+        .ok (setRepo tree repo { old with
+          tags :=
+            match reference with
+            | .tag name => Tree.insert name (.symlink (target d)) old.tags
+            | .digest _ => old.tags })
+      else
+        .ok (setRepo tree repo {
+          manifestRefs :=
+            if manifestRefs.isEmpty then Tree.erase d old.manifestRefs
+            else Tree.insert d (contents.file (unlines manifestRefs)) old.manifestRefs
+          manifests := Tree.insert d (contents.file bytes) old.manifests
+          mediaTypes := Tree.insert d (contents.file mediaType) old.mediaTypes
+          refs := Tree.insert d (contents.file (unlines refs)) old.refs
+          subjects :=
+            match subject with
+            | some s => Tree.insert d (contents.file s) old.subjects
+            | none => Tree.erase d old.subjects
+          tags :=
+            match reference with
+            | .tag name => Tree.insert name (.symlink (target d)) old.tags
+            | .digest _ => old.tags })
   | .deleteManifest repo digest, tree =>
     if validName repo then
       if (parseDigest digest).isSome then
@@ -419,6 +472,9 @@ structure Sound (registry : Registry) : Prop where
   /-- A present manifest's referenced blobs exist. -/
   complete : ∀ repo digest hash, (registry.manifest repo digest).isSome = true →
     hash ∈ registry.refs repo digest → (registry.blob hash).isSome = true
+  /-- An absent manifest holds no blob references (no orphan `refs/<d>`). -/
+  refsExist : ∀ repo digest, (registry.manifest repo digest).isNone = true →
+    registry.refs repo digest = []
   /-- An absent manifest holds no child-manifest references. -/
   manifestRefsExist : ∀ repo digest, (registry.manifest repo digest).isNone = true →
     registry.manifestRefs repo digest = []
@@ -551,13 +607,18 @@ def write (contents : Contents) (op : Op) (done : Response) (tree : Node) : Resp
   | .ok tree' => (done, tree')
   | .error error => (.refused error, tree)
 
-/-- Validates a manifest reference's digest syntax when addressed by digest. -/
-def validManifestRef : Reference → Bool
-  | .tag _ => true
-  | .digest d => (parseDigest d).isSome
+/-- Validates a manifest reference's syntax, returning `tagInvalid` for an
+invalid tag and `digestInvalid` for an invalid digest. -/
+def manifestRefRefusal : Reference → Option Error
+  | .tag name => if validTag name then none else some .tagInvalid
+  | .digest d => if (parseDigest d).isSome then none else some .digestInvalid
+
+/-- Validates a manifest reference's syntax (valid tag or valid digest). -/
+def validManifestRef (reference : Reference) : Bool :=
+  (manifestRefRefusal reference).isNone
 
 /-- Serves one request: the answer, and the tree afterwards. The repository
-name and every digest are validated first. -/
+name, every tag reference, and every digest are validated first. -/
 def serve (contents : Contents) (call : Call) (tree : Node) : Response × Node :=
   if validRepo call.repo then
     let repo := repoKey call.repo
@@ -586,14 +647,16 @@ def serve (contents : Contents) (call : Call) (tree : Node) : Response × Node :
       | some hash => write contents (.putBlob hash bytes) (.created digest) tree
       | none => (.refused .digestInvalid, tree)
     | .headManifest reference =>
-      if !validManifestRef reference then (.refused .digestInvalid, tree)
-      else
+      match manifestRefRefusal reference with
+      | some err => (.refused err, tree)
+      | none =>
         match getManifest registry repo reference with
         | some (digest, bytes, mediaType) => (.manifestHead digest bytes.length mediaType, tree)
         | none => (.refused .manifestUnknown, tree)
     | .getManifest reference =>
-      if !validManifestRef reference then (.refused .digestInvalid, tree)
-      else
+      match manifestRefRefusal reference with
+      | some err => (.refused err, tree)
+      | none =>
         match getManifest registry repo reference with
         | some (digest, bytes, mediaType) => (.manifest digest bytes mediaType, tree)
         | none => (.refused .manifestUnknown, tree)
@@ -618,5 +681,49 @@ def serve (contents : Contents) (call : Call) (tree : Node) : Response × Node :
       | some hash => write contents (.deleteBlob hash) .deleted tree
       | none => (.refused .digestInvalid, tree)
   else (.refused .nameInvalid, tree)
+
+/-- Serves one request while deriving `putManifest`'s `refs`, `manifestRefs`,
+and `subject` deterministically from `bytes` via `parse` instead of trusting
+caller-supplied lists. Manifest reference syntax (`manifestRefRefusal`) is
+validated before parsing `bytes` so invalid tags return `tagInvalid` rather
+than `digestInvalid`; unparseable manifest bytes are refused with
+`digestInvalid` without modifying the tree. -/
+def serveParsed (parse : Bytes → Option ParsedManifest) (contents : Contents)
+    (call : Call) (tree : Node) : Response × Node :=
+  if validRepo call.repo then
+    match call.request with
+    | .putManifest reference bytes mediaType _ _ _ =>
+      match manifestRefRefusal reference with
+      | some err => (.refused err, tree)
+      | none =>
+        match putManifestParsed parse (repoKey call.repo) reference bytes mediaType with
+        | some op => write contents op (.created (digestOf bytes)) tree
+        | none => (.refused .digestInvalid, tree)
+    | _ => serve contents call tree
+  else (.refused .nameInvalid, tree)
+
+/-- `HEAD` of a manifest with an invalid tag syntax fails with `tagInvalid`
+(rather than `manifestUnknown`) and leaves the tree unchanged. -/
+theorem headManifest_invalid_tag (contents : Contents) {repo name : Bytes} (tree : Node)
+    (hRepo : validRepo repo = true) (hTag : validTag name = false) :
+    serve contents ⟨repo, .headManifest (.tag name)⟩ tree = (.refused .tagInvalid, tree) := by
+  simp [serve, hRepo, manifestRefRefusal, hTag]
+
+/-- `GET` of a manifest with an invalid tag syntax fails with `tagInvalid`
+(rather than `manifestUnknown`) and leaves the tree unchanged. -/
+theorem getManifest_invalid_tag (contents : Contents) {repo name : Bytes} (tree : Node)
+    (hRepo : validRepo repo = true) (hTag : validTag name = false) :
+    serve contents ⟨repo, .getManifest (.tag name)⟩ tree = (.refused .tagInvalid, tree) := by
+  simp [serve, hRepo, manifestRefRefusal, hTag]
+
+/-- `serveParsed` ignores caller-supplied `(refs, manifestRefs, subject)` on
+`putManifest`: two requests with identical `(repo, reference, bytes, mediaType)`
+always yield the exact same response and resulting tree. -/
+theorem serveParsed_ignores_caller_refs (parse : Bytes → Option ParsedManifest)
+    (contents : Contents) (repo : Bytes) (reference : Reference) (bytes mediaType : Bytes)
+    (r1 r2 m1 m2 : List Bytes) (s1 s2 : Option Bytes) (tree : Node) :
+    serveParsed parse contents ⟨repo, .putManifest reference bytes mediaType r1 m1 s1⟩ tree =
+      serveParsed parse contents ⟨repo, .putManifest reference bytes mediaType r2 m2 s2⟩ tree := by
+  simp [serveParsed]
 
 end Terrane.Cache.Oci
