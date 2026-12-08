@@ -11,7 +11,7 @@
 //! part/v1/<placement>/<number> -> immutable grant + optional reported part
 //! ```
 
-use anyhow::{ensure, Result};
+use anyhow::{Result, ensure};
 use aos_hub_db::direct_upload::*;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
@@ -155,19 +155,22 @@ pub(crate) fn check_freeze_allowed(has_abort: bool, settled: Option<JournalOutco
     Ok(())
 }
 
-/// Validates that `Operation::RetainAbort` does not conflict with a frozen
-/// `Complete` or a committed settlement.
+/// Validates that `Operation::RetainAbort` does not conflict with a committed
+/// settlement.
+///
+/// Abort-after-freeze is permitted when nothing has committed yet (`settled !=
+/// Some(JournalOutcome::Committed)`), closing the completion side to further
+/// mutations; abort after a committed settlement remains forbidden.
 ///
 /// # Errors
 ///
-/// Returns an error if `complete/v1` is already retained or the journal is
-/// settled as committed.
+/// Returns an error if the journal is already settled as committed.
 pub(crate) fn check_retain_abort_allowed(
-    has_complete: bool,
+    _has_complete: bool,
     settled: Option<JournalOutcome>,
 ) -> Result<()> {
     ensure!(
-        !has_complete && settled != Some(JournalOutcome::Committed),
+        settled != Some(JournalOutcome::Committed),
         "direct complete already retained"
     );
     Ok(())
@@ -176,11 +179,15 @@ pub(crate) fn check_retain_abort_allowed(
 /// Validates terminal marker presence and mutation quiescence before
 /// recording settlement in `Operation::MarkSettled`.
 ///
+/// When both `complete/v1` and `abort/v1` exist (abort-after-freeze before
+/// commit), the abort marker closes the completion side and settles as
+/// [`JournalOutcome::Aborted`].
+///
 /// # Errors
 ///
 /// Returns an error if any mutation effect is still pending, if neither
-/// `complete/v1` nor `abort/v1` is present, if both conflict, or if an
-/// existing settlement disagrees with the markers.
+/// `complete/v1` nor `abort/v1` is present, or if an existing settlement
+/// disagrees with the resolved outcome.
 pub(crate) fn resolve_settlement_outcome(
     has_complete: bool,
     has_abort: bool,
@@ -190,14 +197,42 @@ pub(crate) fn resolve_settlement_outcome(
     ensure!(pending_mutations == 0, "direct journal has pending effects");
     let outcome = match (has_complete, has_abort) {
         (true, false) => JournalOutcome::Committed,
-        (false, true) => JournalOutcome::Aborted,
+        (false, true) | (true, true) => JournalOutcome::Aborted,
         (false, false) => anyhow::bail!("direct settlement lacks terminal marker"),
-        (true, true) => anyhow::bail!("direct settlement markers conflict"),
     };
     if let Some(existing) = existing_settled {
         ensure!(existing == outcome, "direct settled outcome changed");
     }
     Ok(outcome)
+}
+
+/// Releases every physical guard reservation for an aborted session before
+/// recording `MarkSettled` in the session's durable journal.
+///
+/// Fails closed on any error: if reading the retained original or releasing
+/// any placement guard fails, `mark_settled` is NOT invoked so the journal
+/// stays unsettled for retry.
+#[cfg(any(target_arch = "wasm32", test))]
+pub(crate) async fn settle_aborted_session<ReadF, ReadFut, RelF, RelFut, MarkF, MarkFut>(
+    placement_ids: &[WireInteger],
+    read_original: ReadF,
+    mut release_reservation: RelF,
+    mark_settled: MarkF,
+) -> Result<()>
+where
+    ReadF: FnOnce() -> ReadFut,
+    ReadFut: std::future::Future<Output = Result<Option<DirectCompleteRequest>>>,
+    RelF: for<'a> FnMut(WireInteger, &'a DirectCompleteRequest) -> RelFut,
+    RelFut: std::future::Future<Output = Result<()>>,
+    MarkF: FnOnce() -> MarkFut,
+    MarkFut: std::future::Future<Output = Result<()>>,
+{
+    if let Some(complete) = read_original().await? {
+        for &placement_id in placement_ids {
+            release_reservation(placement_id, &complete).await?;
+        }
+    }
+    mark_settled().await
 }
 
 /// Acquires one journal turn and checks its original transport deadline.
@@ -592,9 +627,11 @@ mod tests {
         let (second, _) = first.begin(&original, &"33".repeat(32)).unwrap();
 
         assert_eq!(second.attempt_count, 2);
-        assert!(second
-            .finish(&"22".repeat(32), serde_json::json!({}))
-            .is_err());
+        assert!(
+            second
+                .finish(&"22".repeat(32), serde_json::json!({}))
+                .is_err()
+        );
         let changed = Effect::new("11".repeat(32), &"replacement-incarnation", true).unwrap();
         assert!(second.begin(&changed, &"44".repeat(32)).is_err());
     }
@@ -721,19 +758,28 @@ mod tests {
         assert_eq!(refusal_category(&err), "abort_retained");
         assert!(check_freeze_allowed(false, Some(JournalOutcome::Aborted)).is_err());
 
-        // RetainAbort allowed only without complete/v1 or committed settlement.
+        // RetainAbort is allowed before commit (including abort-after-freeze
+        // when settled == None) and forbidden once settled as committed.
         check_retain_abort_allowed(false, None).unwrap();
         check_retain_abort_allowed(false, Some(JournalOutcome::Aborted)).unwrap();
-        let err = check_retain_abort_allowed(true, None).unwrap_err();
+        check_retain_abort_allowed(true, None).unwrap();
+        check_retain_abort_allowed(true, Some(JournalOutcome::Aborted)).unwrap();
+        let err = check_retain_abort_allowed(true, Some(JournalOutcome::Committed)).unwrap_err();
         assert_eq!(refusal_category(&err), "complete_retained");
         assert!(check_retain_abort_allowed(false, Some(JournalOutcome::Committed)).is_err());
 
         // MarkSettled requires terminal marker (complete or abort), zero pending
-        // mutations, and no conflicting existing settlement.
+        // mutations, and no conflicting existing settlement. Abort-after-freeze
+        // settles as Aborted unless already settled as Committed.
         let err = resolve_settlement_outcome(false, false, 0, None).unwrap_err();
         assert_eq!(refusal_category(&err), "marker_missing");
-        let err = resolve_settlement_outcome(true, true, 0, None).unwrap_err();
-        assert_eq!(refusal_category(&err), "marker_conflict");
+        assert_eq!(
+            resolve_settlement_outcome(true, true, 0, None).unwrap(),
+            JournalOutcome::Aborted
+        );
+        let err =
+            resolve_settlement_outcome(true, true, 0, Some(JournalOutcome::Committed)).unwrap_err();
+        assert_eq!(refusal_category(&err), "outcome_changed");
         let err = resolve_settlement_outcome(true, false, 1, None).unwrap_err();
         assert_eq!(refusal_category(&err), "effect_busy");
         let err = resolve_settlement_outcome(false, true, 2, None).unwrap_err();
@@ -755,5 +801,137 @@ mod tests {
         let err =
             resolve_settlement_outcome(true, false, 0, Some(JournalOutcome::Aborted)).unwrap_err();
         assert_eq!(refusal_category(&err), "outcome_changed");
+    }
+
+    fn sample_complete() -> DirectCompleteRequest {
+        DirectCompleteRequest {
+            session: DirectSessionRef {
+                session_id: "11".repeat(32),
+                logical_fingerprint: "22".repeat(32),
+            },
+            operation_id: "33".repeat(32),
+            expected_resource_version: WireInteger::new(1),
+            manifests: Vec::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn settle_aborted_session_does_not_mark_settled_when_guard_release_fails() {
+        use std::sync::{
+            Arc, Mutex,
+            atomic::{AtomicBool, Ordering},
+        };
+
+        let placements = vec![WireInteger::new(1), WireInteger::new(2)];
+        let released = Arc::new(Mutex::new(Vec::new()));
+        let marked = Arc::new(AtomicBool::new(false));
+        let released_ref = Arc::clone(&released);
+        let marked_ref = Arc::clone(&marked);
+
+        let result = settle_aborted_session(
+            &placements,
+            || async { Ok(Some(sample_complete())) },
+            move |placement_id, _complete| {
+                let released = Arc::clone(&released_ref);
+                async move {
+                    if placement_id.get() == 2 {
+                        anyhow::bail!("guard release failed");
+                    }
+                    released.lock().unwrap().push(placement_id.get());
+                    Ok(())
+                }
+            },
+            move || {
+                let marked = Arc::clone(&marked_ref);
+                async move {
+                    marked.store(true, Ordering::SeqCst);
+                    Ok(())
+                }
+            },
+        )
+        .await;
+
+        assert!(result.is_err());
+        assert_eq!(*released.lock().unwrap(), vec![1]);
+        assert!(
+            !marked.load(Ordering::SeqCst),
+            "MarkSettled must not run when guard release fails"
+        );
+    }
+
+    #[tokio::test]
+    async fn settle_aborted_session_propagates_read_original_and_mark_settled_errors() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+
+        let placements = vec![WireInteger::new(1)];
+        let marked = Arc::new(AtomicBool::new(false));
+        let marked_ref = Arc::clone(&marked);
+
+        let read_err = settle_aborted_session(
+            &placements,
+            || async { Err(anyhow::anyhow!("read original failed")) },
+            |_placement_id, _complete| async { Ok(()) },
+            move || {
+                let marked = Arc::clone(&marked_ref);
+                async move {
+                    marked.store(true, Ordering::SeqCst);
+                    Ok(())
+                }
+            },
+        )
+        .await;
+        assert!(read_err.is_err());
+        assert!(!marked.load(Ordering::SeqCst));
+
+        let mark_err = settle_aborted_session(
+            &placements,
+            || async { Ok(None) },
+            |_placement_id, _complete| async { Ok(()) },
+            || async { Err(anyhow::anyhow!("mark settled failed")) },
+        )
+        .await;
+        assert!(mark_err.is_err());
+    }
+
+    #[tokio::test]
+    async fn settle_aborted_session_releases_all_placements_before_marking_settled() {
+        use std::sync::{Arc, Mutex};
+
+        let placements = vec![WireInteger::new(10), WireInteger::new(20)];
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let events_rel = Arc::clone(&events);
+        let events_mark = Arc::clone(&events);
+
+        settle_aborted_session(
+            &placements,
+            || async { Ok(Some(sample_complete())) },
+            move |placement_id, _complete| {
+                let events = Arc::clone(&events_rel);
+                async move {
+                    events
+                        .lock()
+                        .unwrap()
+                        .push(format!("release:{}", placement_id.get()));
+                    Ok(())
+                }
+            },
+            move || {
+                let events = Arc::clone(&events_mark);
+                async move {
+                    events.lock().unwrap().push("mark_settled".into());
+                    Ok(())
+                }
+            },
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(
+            *events.lock().unwrap(),
+            vec!["release:10", "release:20", "mark_settled"]
+        );
     }
 }

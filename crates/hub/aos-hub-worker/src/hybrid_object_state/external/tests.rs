@@ -187,25 +187,31 @@ fn approved_aliases_converge_across_logical_prefix_partitions() {
 
 #[test]
 fn unapproved_aliases_and_conflicting_authorities_fail_closed() {
-    assert!(approvals()
-        .scope(&address("https://similar.example.test/"), "", "", "key")
-        .is_err());
+    assert!(
+        approvals()
+            .scope(&address("https://similar.example.test/"), "", "", "key")
+            .is_err()
+    );
     let mut unapproved_bucket = address("https://store.example.test/");
     unapproved_bucket.bucket = "another-bucket".into();
-    assert!(approvals()
-        .scope(&unapproved_bucket, "", "", "key")
-        .is_err());
-    assert!(ExternalAuthorityMap::from_verified_entries(vec![
-        ApprovedExternalNamespace {
-            authority_id: "one".into(),
-            aliases: vec![address("https://store.example.test/")]
-        },
-        ApprovedExternalNamespace {
-            authority_id: "two".into(),
-            aliases: vec![address("https://store.example.test/")]
-        },
-    ])
-    .is_err());
+    assert!(
+        approvals()
+            .scope(&unapproved_bucket, "", "", "key")
+            .is_err()
+    );
+    assert!(
+        ExternalAuthorityMap::from_verified_entries(vec![
+            ApprovedExternalNamespace {
+                authority_id: "one".into(),
+                aliases: vec![address("https://store.example.test/")]
+            },
+            ApprovedExternalNamespace {
+                authority_id: "two".into(),
+                aliases: vec![address("https://store.example.test/")]
+            },
+        ])
+        .is_err()
+    );
 
     for origin in [
         "http://store.example.test/",
@@ -224,9 +230,11 @@ fn unapproved_aliases_and_conflicting_authorities_fail_closed() {
         );
     }
     for path in ["../key", "/key", "a//key", "a/./key"] {
-        assert!(approvals()
-            .scope(&address("https://store.example.test/"), "", "", path)
-            .is_err());
+        assert!(
+            approvals()
+                .scope(&address("https://store.example.test/"), "", "", path)
+                .is_err()
+        );
     }
 }
 
@@ -269,12 +277,14 @@ async fn pending_persistence_failure_prevents_dispatch() {
         ..Journal::default()
     };
     let called = Cell::new(false);
-    assert!(mutate(&mut journal, &put("stable-put"), || async {
-        called.set(true);
-        Ok(ExternalOutcome::PutAcknowledged)
-    })
-    .await
-    .is_err());
+    assert!(
+        mutate(&mut journal, &put("stable-put"), || async {
+            called.set(true);
+            Ok(ExternalOutcome::PutAcknowledged)
+        })
+        .await
+        .is_err()
+    );
     assert!(!called.get());
     assert!(journal.durable.borrow().receipts.is_empty());
 }
@@ -283,30 +293,38 @@ async fn pending_persistence_failure_prevents_dispatch() {
 async fn lost_response_blocks_retry_head_and_other_visible_effects_after_restart() {
     let mut journal = Journal::default();
     let original = completion("complete:upload-one");
-    assert!(mutate(&mut journal, &original, || async {
-        bail!("provider response lost after dispatch")
-    })
-    .await
-    .is_err());
+    assert!(
+        mutate(&mut journal, &original, || async {
+            bail!("provider response lost after dispatch")
+        })
+        .await
+        .is_err()
+    );
 
     let mut restarted = journal.clone();
-    assert!(mutate(&mut restarted, &original, || async {
-        panic!("unknown completion redispatched")
-    })
-    .await
-    .is_err());
-    assert!(mutate(&mut restarted, &put("replacement-put"), || async {
-        panic!("replacement bypassed fence")
-    })
-    .await
-    .is_err());
-    assert!(observe(&mut restarted, &scope(), || async {
-        panic!("HEAD absence bypassed fence");
-        #[allow(unreachable_code)]
-        Ok(())
-    })
-    .await
-    .is_err());
+    assert!(
+        mutate(&mut restarted, &original, || async {
+            panic!("unknown completion redispatched")
+        })
+        .await
+        .is_err()
+    );
+    assert!(
+        mutate(&mut restarted, &put("replacement-put"), || async {
+            panic!("replacement bypassed fence")
+        })
+        .await
+        .is_err()
+    );
+    assert!(
+        observe(&mut restarted, &scope(), || async {
+            panic!("HEAD absence bypassed fence");
+            #[allow(unreachable_code)]
+            Ok(())
+        })
+        .await
+        .is_err()
+    );
     let deletion = ExternalMutation::new(
         scope(),
         "reviewed-action",
@@ -316,11 +334,13 @@ async fn lost_response_blocks_retry_head_and_other_visible_effects_after_restart
         },
     )
     .unwrap();
-    assert!(mutate(&mut restarted, &deletion, || async {
-        panic!("delete bypassed pending completion")
-    })
-    .await
-    .is_err());
+    assert!(
+        mutate(&mut restarted, &deletion, || async {
+            panic!("delete bypassed pending completion")
+        })
+        .await
+        .is_err()
+    );
     assert_eq!(restarted.durable.borrow().pending.as_ref(), Some(&original));
 }
 
@@ -331,18 +351,22 @@ async fn provider_success_without_receipt_keeps_fence() {
         ..Journal::default()
     };
     let original = put("stable-put");
-    assert!(mutate(&mut journal, &original, || async {
-        Ok(ExternalOutcome::PutAcknowledged)
-    })
-    .await
-    .is_err());
+    assert!(
+        mutate(&mut journal, &original, || async {
+            Ok(ExternalOutcome::PutAcknowledged)
+        })
+        .await
+        .is_err()
+    );
     journal.fail_receipt = false;
 
-    assert!(mutate(&mut journal, &original, || async {
-        panic!("acknowledgement was not durably recorded")
-    })
-    .await
-    .is_err());
+    assert!(
+        mutate(&mut journal, &original, || async {
+            panic!("acknowledgement was not durably recorded")
+        })
+        .await
+        .is_err()
+    );
     assert!(
         observe(&mut journal, &scope(), || async { Ok(None::<u64>) })
             .await
@@ -358,13 +382,15 @@ async fn durable_receipt_recovers_failure_to_clear_matching_fence() {
         ..Journal::default()
     };
     let original = completion("complete:upload-one");
-    assert!(mutate(&mut journal, &original, || async {
-        Ok(ExternalOutcome::MultipartCompleted {
-            etag: "\"provider-etag\"".into(),
+    assert!(
+        mutate(&mut journal, &original, || async {
+            Ok(ExternalOutcome::MultipartCompleted {
+                etag: "\"provider-etag\"".into(),
+            })
         })
-    })
-    .await
-    .is_err());
+        .await
+        .is_err()
+    );
     journal.fail_clear = false;
 
     let result = mutate(&mut journal, &original, || async {
@@ -400,11 +426,13 @@ async fn changed_payload_and_scope_never_replay_or_dispatch() {
     )
     .unwrap();
 
-    assert!(mutate(&mut journal, &changed, || async {
-        panic!("changed payload dispatched")
-    })
-    .await
-    .is_err());
+    assert!(
+        mutate(&mut journal, &changed, || async {
+            panic!("changed payload dispatched")
+        })
+        .await
+        .is_err()
+    );
     let different_scope = approvals()
         .scope(
             &address("https://store.example.test/"),
@@ -413,23 +441,27 @@ async fn changed_payload_and_scope_never_replay_or_dispatch() {
             "other",
         )
         .unwrap();
-    assert!(observe(&mut journal, &different_scope, || async {
-        panic!("different key observed");
-        #[allow(unreachable_code)]
-        Ok(())
-    })
-    .await
-    .is_err());
+    assert!(
+        observe(&mut journal, &different_scope, || async {
+            panic!("different key observed");
+            #[allow(unreachable_code)]
+            Ok(())
+        })
+        .await
+        .is_err()
+    );
 }
 
 #[tokio::test]
 async fn incompatible_provider_outcome_never_unlocks() {
     let mut journal = Journal::default();
-    assert!(mutate(&mut journal, &put("stable-put"), || async {
-        Ok(ExternalOutcome::NotFound)
-    })
-    .await
-    .is_err());
+    assert!(
+        mutate(&mut journal, &put("stable-put"), || async {
+            Ok(ExternalOutcome::NotFound)
+        })
+        .await
+        .is_err()
+    );
     assert!(journal.durable.borrow().pending.is_some());
     assert!(journal.durable.borrow().receipts.is_empty());
 }
@@ -471,11 +503,13 @@ async fn conditional_delete_is_disabled_but_terminal_replay_needs_no_new_dispatc
         },
     )
     .unwrap();
-    assert!(mutate(&mut journal, &deletion, || async {
-        panic!("unqualified DELETE dispatched")
-    })
-    .await
-    .is_err());
+    assert!(
+        mutate(&mut journal, &deletion, || async {
+            panic!("unqualified DELETE dispatched")
+        })
+        .await
+        .is_err()
+    );
     assert!(journal.durable.borrow().pending.is_none());
 
     // Imported terminal evidence is a fixture for future migration/replay;
@@ -504,11 +538,13 @@ async fn conditional_delete_is_disabled_but_terminal_replay_needs_no_new_dispatc
         },
     )
     .unwrap();
-    assert!(mutate(&mut journal, &changed, || async {
-        panic!("changed action dispatched")
-    })
-    .await
-    .is_err());
+    assert!(
+        mutate(&mut journal, &changed, || async {
+            panic!("changed action dispatched")
+        })
+        .await
+        .is_err()
+    );
 }
 
 #[test]
@@ -537,5 +573,127 @@ fn durable_metadata_contains_no_credentials_provider_urls_or_request_bodies() {
             .map(String::as_str)
             .collect::<Vec<_>>(),
         ["kind", "sha256", "size"]
+    );
+}
+
+#[tokio::test]
+async fn pre_dispatch_failure_clears_pending_while_unknown_dispatch_remains_fenced() {
+    let mut journal = Journal::default();
+    let first = put("pre-dispatch-op");
+
+    // Pre-dispatch failure must clear the pending fence cleanly so the key is not bricked.
+    let err = mutate_with_dispatch_mark(&mut journal, &first, || async {
+        Err(ExternalDispatchFailure::PreDispatch(anyhow::anyhow!(
+            "credential resolution failed before network I/O"
+        )))
+    })
+    .await
+    .unwrap_err();
+    assert!(err.to_string().contains("before network I/O"));
+    assert!(journal.durable.borrow().pending.is_none());
+    assert!(journal.durable.borrow().receipts.is_empty());
+
+    // Subsequent mutation on the same key succeeds after pre-dispatch rollback.
+    assert_eq!(
+        mutate_with_dispatch_mark(&mut journal, &first, || async {
+            Ok(ExternalOutcome::PutAcknowledged)
+        })
+        .await
+        .unwrap(),
+        ExternalOutcome::PutAcknowledged
+    );
+
+    // Unknown post-dispatch failure leaves the pending fence intact.
+    let second = put("unknown-dispatch-op");
+    let err = mutate_with_dispatch_mark(&mut journal, &second, || async {
+        Err(ExternalDispatchFailure::Unknown(anyhow::anyhow!(
+            "connection reset after request sent"
+        )))
+    })
+    .await
+    .unwrap_err();
+    assert!(err.to_string().contains("connection reset"));
+    assert_eq!(journal.durable.borrow().pending.as_ref(), Some(&second));
+}
+
+#[tokio::test]
+async fn bounded_readback_settles_verified_unknown_intent_and_fails_closed_on_indeterminate() {
+    let mut journal = Journal::default();
+    let unknown = put("readback-put-op");
+    let _ = mutate_with_dispatch_mark(&mut journal, &unknown, || async {
+        Err(ExternalDispatchFailure::Unknown(anyhow::anyhow!(
+            "timeout waiting for PUT response"
+        )))
+    })
+    .await;
+    assert_eq!(journal.durable.borrow().pending.as_ref(), Some(&unknown));
+
+    // Indeterminate read-back fails closed after the bounded attempt count.
+    let probes = Cell::new(0);
+    let unsettled = settle_unknown_by_readback(&mut journal, &unknown, 2, |_| {
+        probes.set(probes.get() + 1);
+        async { Ok(ExternalReadback::Indeterminate) }
+    })
+    .await
+    .unwrap();
+    assert_eq!(unsettled, None);
+    assert_eq!(probes.get(), 2);
+    assert_eq!(journal.durable.borrow().pending.as_ref(), Some(&unknown));
+
+    // Mismatched content digest also fails closed.
+    let wrong = settle_unknown_by_readback(&mut journal, &unknown, 1, |_| async {
+        Ok(ExternalReadback::VerifiedPut {
+            sha256: "f".repeat(64),
+            size: 16,
+        })
+    })
+    .await
+    .unwrap();
+    assert_eq!(wrong, None);
+    assert_eq!(journal.durable.borrow().pending.as_ref(), Some(&unknown));
+
+    // Exact verified digest & size settles the unknown intent, writes the
+    // terminal receipt, and unlocks the key.
+    let settled = settle_unknown_by_readback(&mut journal, &unknown, 2, |attempt| async move {
+        if attempt == 0 {
+            Ok(ExternalReadback::Indeterminate)
+        } else {
+            Ok(ExternalReadback::VerifiedPut {
+                sha256: "a".repeat(64),
+                size: 42,
+            })
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(settled, Some(ExternalOutcome::PutAcknowledged));
+    assert!(journal.durable.borrow().pending.is_none());
+    assert_eq!(
+        journal
+            .durable
+            .borrow()
+            .receipts
+            .get("readback-put-op")
+            .map(ExternalReceipt::outcome),
+        Some(&ExternalOutcome::PutAcknowledged)
+    );
+
+    // Zero or excessive attempt bounds are rejected.
+    assert!(
+        settle_unknown_by_readback(&mut journal, &unknown, 0, |_| async {
+            Ok(ExternalReadback::Indeterminate)
+        })
+        .await
+        .is_err()
+    );
+    assert!(
+        settle_unknown_by_readback(
+            &mut journal,
+            &unknown,
+            MAX_READBACK_SETTLEMENT_ATTEMPTS + 1,
+            |_| async { Ok(ExternalReadback::Indeterminate) }
+        )
+        .await
+        .is_err()
     );
 }

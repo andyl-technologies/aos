@@ -14,13 +14,15 @@ use crate::consoleports::{
 use crate::scheduled_maintenance_jobs;
 
 use super::{
-    container_rollout, hybrid_mode, purge_registry_browse_cache, worker_egress,
     HUB_CLOUDFLARE_API_TOKEN, HUB_DNS_JSON_ENDPOINT, HUB_ROUTE_PUBLICATION_MANIFEST,
-    HUB_ROUTE_PUBLICATION_PUBLIC_KEY,
+    HUB_ROUTE_PUBLICATION_PUBLIC_KEY, container_rollout, hybrid_mode, purge_registry_browse_cache,
+    worker_egress,
 };
 
-
-pub(super) fn job_backend(state: Option<&State>, env: &Env) -> Box<dyn aos_hub_db::backend::Backend> {
+pub(super) fn job_backend(
+    state: Option<&State>,
+    env: &Env,
+) -> Box<dyn aos_hub_db::backend::Backend> {
     match state {
         Some(state) => Box::new(crate::sqldobackend::SqlDoBackend::new(state.storage())),
         None => Box::new(crate::remotebackend::RemoteHubBackend::new(env)),
@@ -33,9 +35,7 @@ async fn rebuild_worker_directory(db: &Database, env: &Env) -> Result<()> {
     aos_hub_service::directory::rebuild(db, &kv)
         .await
         .map(|_| ())
-        .map_err(|error| {
-            worker::Error::RustError(format!("rebuild registry directory: {error:#}"))
-        })
+        .map_err(|error| worker::Error::RustError(format!("rebuild registry directory: {error:#}")))
 }
 
 /// Fans a maintenance tick out into independent bounded queue jobs.
@@ -135,9 +135,7 @@ pub(super) async fn run_cron(
             parent.continued(job, cursor)
         })
         .collect::<anyhow::Result<Vec<_>>>()
-        .map_err(|error| {
-            worker::Error::RustError(format!("build maintenance jobs: {error:#}"))
-        })?;
+        .map_err(|error| worker::Error::RustError(format!("build maintenance jobs: {error:#}")))?;
     crate::workerqueue::WorkerQueue::from_env(env)?
         .enqueue_envelopes(&envelopes)
         .await
@@ -200,10 +198,8 @@ async fn deliver_webhook(
         })?;
         return Ok(());
     }
-    let signature = aos_hub_model::webhook::sign_body_bytes(
-        secret.expose_bytes(),
-        delivery.payload.as_bytes(),
-    );
+    let signature =
+        aos_hub_model::webhook::sign_body_bytes(secret.expose_bytes(), delivery.payload.as_bytes());
     drop(secret);
     let egress = match worker_egress(env) {
         Ok(egress) => egress,
@@ -256,9 +252,7 @@ async fn schedule_webhook_retry(
     } else {
         (
             "pending",
-            Some(
-                now_for_worker().saturating_add(aos_hub_model::webhook::backoff_secs(attempts)),
-            ),
+            Some(now_for_worker().saturating_add(aos_hub_model::webhook::backoff_secs(attempts))),
         )
     };
     db.mark_delivery(
@@ -390,9 +384,7 @@ pub(super) async fn run_job(
         }
         Job::RecoverCacheWrites => {
             let bucket = env.bucket(crate::handlers::bindings::R2).map_err(|error| {
-                worker::Error::RustError(format!(
-                    "job recover cache writes R2 binding: {error}"
-                ))
+                worker::Error::RustError(format!("job recover cache writes R2 binding: {error}"))
             })?;
             let secret_versions = crate::secretversions::from_env(env).map_err(|error| {
                 worker::Error::RustError(format!(
@@ -412,7 +404,8 @@ pub(super) async fn run_job(
                 Arc::clone(&db),
                 secret_versions,
                 egress,
-            );
+            )
+            .with_guard_env(env.clone());
             let now = now_for_worker();
             aos_hub_service::cache_scan::reap_due_cache_tombstones(&db, now)
                 .await
@@ -447,17 +440,13 @@ pub(super) async fn run_job(
                 Arc::clone(&db),
                 secret_versions,
                 egress,
-            );
-            aos_hub_service::oci::recover_expired_oci_work(
-                &db,
-                &writers,
-                now_for_worker(),
-                100,
             )
-            .await
-            .map_err(|error| {
-                worker::Error::RustError(format!("job recover OCI uploads: {error:#}"))
-            })?;
+            .with_guard_env(env.clone());
+            aos_hub_service::oci::recover_expired_oci_work(&db, &writers, now_for_worker(), 100)
+                .await
+                .map_err(|error| {
+                    worker::Error::RustError(format!("job recover OCI uploads: {error:#}"))
+                })?;
         }
         Job::RunCacheGc => {
             let bucket = env.bucket(crate::handlers::bindings::R2).map_err(|error| {
@@ -468,19 +457,19 @@ pub(super) async fn run_job(
             })?;
             let egress = worker_egress(env)?;
             let db = Arc::new(aos_hub_db::db::Database::attach(make()));
-            let writers: Arc<dyn aos_hub_service::surface_write::SurfaceWriteProvider> =
-                Arc::new(crate::surface::R2SurfaceWriteProvider::new(
+            let writers: Arc<dyn aos_hub_service::surface_write::SurfaceWriteProvider> = Arc::new(
+                crate::surface::R2SurfaceWriteProvider::new(
                     bucket,
                     Arc::clone(&db),
                     secret_versions,
                     egress,
-                ));
+                )
+                .with_guard_env(env.clone()),
+            );
             aos_hub_service::gc_controller::CacheGcDeletionController::new(db, writers)
                 .run_due(now_for_worker(), 25)
                 .await
-                .map_err(|error| {
-                    worker::Error::RustError(format!("job cache GC: {error:#}"))
-                })?;
+                .map_err(|error| worker::Error::RustError(format!("job cache GC: {error:#}")))?;
         }
         Job::RunOciGc => {
             let bucket = env.bucket(crate::handlers::bindings::R2).map_err(|error| {
@@ -498,29 +487,27 @@ pub(super) async fn run_job(
                     Arc::clone(&secret_versions),
                     Arc::clone(&egress),
                 ));
-            let writes: Arc<dyn aos_hub_service::surface_write::SurfaceWriteProvider> =
-                Arc::new(crate::surface::R2SurfaceWriteProvider::new(
+            let writes: Arc<dyn aos_hub_service::surface_write::SurfaceWriteProvider> = Arc::new(
+                crate::surface::R2SurfaceWriteProvider::new(
                     bucket,
                     Arc::clone(&db),
                     secret_versions,
                     egress,
-                ));
-            aos_hub_service::oci_gc_controller::OciGcDeletionController::new(
-                db, surfaces, writes,
-            )
-            .run_due(
-                &format!("worker:{}", envelope.operation_id),
-                now_for_worker(),
-                25,
-            )
-            .await
-            .map_err(|error| worker::Error::RustError(format!("job OCI GC: {error:#}")))?;
+                )
+                .with_guard_env(env.clone()),
+            );
+            aos_hub_service::oci_gc_controller::OciGcDeletionController::new(db, surfaces, writes)
+                .run_due(
+                    &format!("worker:{}", envelope.operation_id),
+                    now_for_worker(),
+                    25,
+                )
+                .await
+                .map_err(|error| worker::Error::RustError(format!("job OCI GC: {error:#}")))?;
         }
         Job::InventoryOciProviders => {
             let bucket = env.bucket(crate::handlers::bindings::R2).map_err(|error| {
-                worker::Error::RustError(format!(
-                    "job OCI provider inventory R2 binding: {error}"
-                ))
+                worker::Error::RustError(format!("job OCI provider inventory R2 binding: {error}"))
             })?;
             let secret_versions = crate::secretversions::from_env(env).map_err(|error| {
                 worker::Error::RustError(format!(
@@ -541,29 +528,30 @@ pub(super) async fn run_job(
                     Arc::clone(&db),
                     legacy,
                 ));
-            let stats = aos_hub_service::oci_inventory_controller::OciProviderInventoryController::new(
-                db, surfaces,
-            )
-            .run_due_bounded(
-                "worker-oci-inventory",
-                &envelope.operation_id,
-                now_for_worker(),
-                25,
-                // Only the controller's own canonical JSON continuation
-                // resumes a generation. The maintenance dispatcher labels
-                // its fan-out children with a plain cursor, which must
-                // start a fresh bounded pass rather than fail parsing.
-                envelope
-                    .continuation
-                    .as_ref()
-                    .map(|continuation| continuation.cursor.as_str())
-                    .filter(|cursor| cursor.starts_with('{')),
-                aos_hub_service::oci_inventory_controller::WORKER_OCI_INVENTORY_DISPATCH_BUDGET,
-            )
-            .await
-            .map_err(|error| {
-                worker::Error::RustError(format!("job OCI provider inventory: {error:#}"))
-            })?;
+            let stats =
+                aos_hub_service::oci_inventory_controller::OciProviderInventoryController::new(
+                    db, surfaces,
+                )
+                .run_due_bounded(
+                    "worker-oci-inventory",
+                    &envelope.operation_id,
+                    now_for_worker(),
+                    25,
+                    // Only the controller's own canonical JSON continuation
+                    // resumes a generation. The maintenance dispatcher labels
+                    // its fan-out children with a plain cursor, which must
+                    // start a fresh bounded pass rather than fail parsing.
+                    envelope
+                        .continuation
+                        .as_ref()
+                        .map(|continuation| continuation.cursor.as_str())
+                        .filter(|cursor| cursor.starts_with('{')),
+                    aos_hub_service::oci_inventory_controller::WORKER_OCI_INVENTORY_DISPATCH_BUDGET,
+                )
+                .await
+                .map_err(|error| {
+                    worker::Error::RustError(format!("job OCI provider inventory: {error:#}"))
+                })?;
             if let Some(next) = crate::oci_inventory_follow_up(envelope, stats.continuation)
                 .map_err(|error| {
                     worker::Error::RustError(format!(
@@ -586,9 +574,7 @@ pub(super) async fn run_job(
                 worker::Error::RustError(format!("job OCI delete probes R2 binding: {error}"))
             })?;
             let secret_versions = crate::secretversions::from_env(env).map_err(|error| {
-                worker::Error::RustError(format!(
-                    "job OCI delete probes secret versions: {error}"
-                ))
+                worker::Error::RustError(format!("job OCI delete probes secret versions: {error}"))
             })?;
             let egress = worker_egress(env)?;
             let db = Arc::new(aos_hub_db::db::Database::attach(make()));
@@ -599,13 +585,15 @@ pub(super) async fn run_job(
                     Arc::clone(&secret_versions),
                     Arc::clone(&egress),
                 ));
-            let writes: Arc<dyn aos_hub_service::surface_write::SurfaceWriteProvider> =
-                Arc::new(crate::surface::R2SurfaceWriteProvider::new(
+            let writes: Arc<dyn aos_hub_service::surface_write::SurfaceWriteProvider> = Arc::new(
+                crate::surface::R2SurfaceWriteProvider::new(
                     bucket,
                     Arc::clone(&db),
                     secret_versions,
                     egress,
-                ));
+                )
+                .with_guard_env(env.clone()),
+            );
             aos_hub_service::conditional_delete_probe::ConditionalDeleteProbeController::new(
                 db, surfaces, writes,
             )
@@ -657,10 +645,10 @@ pub(super) async fn run_job(
                         .registry_publication_state(*registry_id)
                         .await
                         .map_err(|error| {
-                        worker::Error::RustError(format!(
-                            "job reindex {registry_id} publication state: {error:#}"
-                        ))
-                    })?;
+                            worker::Error::RustError(format!(
+                                "job reindex {registry_id} publication state: {error:#}"
+                            ))
+                        })?;
                     let placement = db
                         .reconciled_surface_reader(aos_hub_db::db::SurfaceTarget::Registry(
                             *registry_id,
@@ -687,12 +675,7 @@ pub(super) async fn run_job(
                         placement,
                     );
                     let claim = db
-                        .claim_registry_index_build(
-                            *registry_id,
-                            &build_id,
-                            now_for_worker(),
-                            900,
-                        )
+                        .claim_registry_index_build(*registry_id, &build_id, now_for_worker(), 900)
                         .await
                         .map_err(|error| {
                             worker::Error::RustError(format!(
@@ -806,9 +789,7 @@ pub(super) async fn run_job(
         Job::ResetIndex { registry_id } => {
             let db = aos_hub_db::db::Database::attach(make());
             let Some(registry) = db.registry_by_id(*registry_id).await.map_err(|error| {
-                worker::Error::RustError(format!(
-                    "job reset index load {registry_id}: {error:#}"
-                ))
+                worker::Error::RustError(format!("job reset index load {registry_id}: {error:#}"))
             })?
             else {
                 worker::console_log!("job reset index {registry_id}: registry gone");
@@ -825,9 +806,7 @@ pub(super) async fn run_job(
             db.mark_index_empty_from_placement(registry.id, placement.id)
                 .await
                 .map_err(|error| {
-                    worker::Error::RustError(format!(
-                        "job reset index {registry_id}: {error:#}"
-                    ))
+                    worker::Error::RustError(format!("job reset index {registry_id}: {error:#}"))
                 })?;
         }
         Job::RefreshPublicationObject {
@@ -880,9 +859,7 @@ pub(super) async fn run_job(
                     )
                 })?;
             let placement = db
-                .reconciled_surface_reader(aos_hub_db::db::SurfaceTarget::Registry(
-                    *registry_id,
-                ))
+                .reconciled_surface_reader(aos_hub_db::db::SurfaceTarget::Registry(*registry_id))
                 .await
                 .map_err(|error| {
                     worker::Error::RustError(format!(
@@ -950,9 +927,7 @@ pub(super) async fn run_job(
             if let Some(delivery) = db
                 .claim_delivery_by_stable_id(delivery_id, now_for_worker(), 60)
                 .await
-                .map_err(|error| {
-                    worker::Error::RustError(format!("claim webhook: {error:#}"))
-                })?
+                .map_err(|error| worker::Error::RustError(format!("claim webhook: {error:#}")))?
             {
                 deliver_webhook(&db, env, &delivery).await?;
             }
@@ -971,9 +946,7 @@ pub(super) async fn run_job(
                 now_for_worker(),
             )
             .await
-            .map_err(|error| {
-                worker::Error::RustError(format!("run assessment scan: {error:#}"))
-            })?;
+            .map_err(|error| worker::Error::RustError(format!("run assessment scan: {error:#}")))?;
         }
         Job::DispatchAssessmentSchedules => {
             let db = aos_hub_db::db::Database::attach(make());
@@ -1015,13 +988,9 @@ async fn run_registry_deletions(
     })?;
     let egress = worker_egress(env)?;
     let db = Arc::new(aos_hub_db::db::Database::attach(backend));
-    let surfaces: Arc<dyn aos_hub_service::fetch::SurfaceProvider> =
-        Arc::new(crate::surface::R2SurfaceProvider::new(
-            bucket,
-            Arc::clone(&db),
-            secret_versions,
-            egress,
-        ));
+    let surfaces: Arc<dyn aos_hub_service::fetch::SurfaceProvider> = Arc::new(
+        crate::surface::R2SurfaceProvider::new(bucket, Arc::clone(&db), secret_versions, egress),
+    );
     let stats = aos_hub_service::registry_delete_controller::RegistryDeletionController::new(
         db,
         surfaces,
@@ -1031,8 +1000,8 @@ async fn run_registry_deletions(
     .run_due(5)
     .await
     .map_err(|error| worker::Error::RustError(format!("registry deletions: {error:#}")))?;
-    if let Some(next) = crate::registry_deletion_follow_up(envelope, stats.follow_up_due)
-        .map_err(|error| {
+    if let Some(next) =
+        crate::registry_deletion_follow_up(envelope, stats.follow_up_due).map_err(|error| {
             worker::Error::RustError(format!("build registry deletion follow-up: {error:#}"))
         })?
     {
@@ -1040,9 +1009,7 @@ async fn run_registry_deletions(
             .enqueue_envelopes(&[next])
             .await
             .map_err(|error| {
-                worker::Error::RustError(format!(
-                    "enqueue registry deletion follow-up: {error:#}"
-                ))
+                worker::Error::RustError(format!("enqueue registry deletion follow-up: {error:#}"))
             })?;
     }
     Ok(())
@@ -1064,20 +1031,18 @@ async fn run_due_mirror_syncs(backend: Box<dyn aos_hub_db::backend::Backend>, en
     let db = Arc::new(aos_hub_db::db::Database::attach(backend));
     let origin_fetch: Arc<dyn aos_hub_service::fetch::OriginFetch> =
         Arc::new(crate::surface::WorkerOriginFetch::new(Arc::clone(&egress)));
-    let surface_write: Arc<dyn aos_hub_service::surface_write::SurfaceWriteProvider> =
-        Arc::new(crate::surface::R2SurfaceWriteProvider::new(
+    let surface_write: Arc<dyn aos_hub_service::surface_write::SurfaceWriteProvider> = Arc::new(
+        crate::surface::R2SurfaceWriteProvider::new(
             bucket,
             Arc::clone(&db),
             secret_versions,
             egress,
-        ));
-    let report = crate::maintenance::sync_due_mirrors(
-        &db,
-        &origin_fetch,
-        &surface_write,
-        now_for_worker(),
-    )
-    .await;
+        )
+        .with_guard_env(env.clone()),
+    );
+    let report =
+        crate::maintenance::sync_due_mirrors(&db, &origin_fetch, &surface_write, now_for_worker())
+            .await;
     if !report.synced.is_empty() || !report.failed.is_empty() {
         worker::console_log!(
             "mirror sync: synced={} failed={}",
@@ -1166,24 +1131,24 @@ async fn run_domain_probes(
     }
     match env.bucket(crate::handlers::bindings::R2) {
         Ok(bucket) => {
-            let placement_scans =
-                aos_hub_service::placement_scan::PlacementScanController::new(
+            let placement_scans = aos_hub_service::placement_scan::PlacementScanController::new(
+                Arc::clone(&db),
+                Arc::new(crate::surface::R2SurfaceProvider::new(
+                    bucket.clone(),
                     Arc::clone(&db),
-                    Arc::new(crate::surface::R2SurfaceProvider::new(
-                        bucket.clone(),
-                        Arc::clone(&db),
-                        Arc::clone(&secret_versions),
-                        Arc::clone(&egress),
-                    )),
+                    Arc::clone(&secret_versions),
+                    Arc::clone(&egress),
+                )),
+            )
+            .with_writes(Arc::new(
+                crate::surface::R2SurfaceWriteProvider::new(
+                    bucket,
+                    Arc::clone(&db),
+                    secret_versions,
+                    Arc::clone(&egress),
                 )
-                .with_writes(Arc::new(
-                    crate::surface::R2SurfaceWriteProvider::new(
-                        bucket,
-                        Arc::clone(&db),
-                        secret_versions,
-                        Arc::clone(&egress),
-                    ),
-                ));
+                .with_guard_env(env.clone()),
+            ));
             if let Err(error) = placement_scans.run_due(5).await {
                 worker::console_error!("placement scans: {error:#}");
             }
@@ -1194,4 +1159,3 @@ async fn run_domain_probes(
     }
     Ok(())
 }
-

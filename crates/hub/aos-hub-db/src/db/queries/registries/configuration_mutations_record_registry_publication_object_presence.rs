@@ -1121,6 +1121,31 @@ impl Database {
             .is_some())
     }
 
+    /// Reports whether a publication is currently mutating visible registry pointers.
+    ///
+    /// Unlike [`Self::registry_has_active_publication`], an abandoned or in-flight
+    /// `preparing` publication has not modified visible pointers and therefore
+    /// does not block registry indexing.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error on database failure.
+    pub async fn registry_has_writing_pointers_publication(
+        &self,
+        registry_id: i64,
+    ) -> Result<bool> {
+        Ok(self
+            .backend
+            .query_opt(
+                "SELECT 1 FROM registry_publications
+                 WHERE registry_id = ?1 AND state = 'writing_pointers'
+                 LIMIT 1",
+                &vals![registry_id],
+            )
+            .await?
+            .is_some())
+    }
+
     /// Begins an invisible registry publication at the registry's next ordinal.
     ///
     /// The parent is compared with the authoritative current publication in the

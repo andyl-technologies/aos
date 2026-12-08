@@ -10,9 +10,9 @@
 //! admitted + immutable Complete -> staged_verified -> atomic target/receipt/commit
 //! ```
 
-use anyhow::{ensure, Context, Result};
-use serde::de::DeserializeOwned;
+use anyhow::{Context, Result, ensure};
 use serde::Serialize;
+use serde::de::DeserializeOwned;
 use sha2::{Digest, Sha256};
 
 use super::Database;
@@ -38,8 +38,8 @@ mod load;
 mod reaper;
 
 pub use baseline::DirectBaselineRetention;
-use commit::validate_final_guards;
 pub use commit::DirectCommit;
+use commit::validate_final_guards;
 pub use inline::*;
 pub use reaper::{ExpiredDirectUploadSession, MAX_DIRECT_UPLOAD_REAP_PAGE};
 
@@ -309,31 +309,31 @@ impl Database {
                 .direct_upload_session(deployment, &admission.session_id)
                 .await?
                 && existing.admission == *admission
-                    && existing.owner == *owner
-                    && existing.owner_scope_key == owner_scope_key
-                {
-                    let recovery_checkpoint = Pending::admission(
-                        deployment,
-                        &existing,
-                        now,
-                        true,
-                        authority_statements.len(),
-                    );
-                    self.direct_batch(&existing)
-                        .checked_session_batch(
-                            &[
-                                native_oci_owner_exclusion(&existing.admission.intent.target),
-                                vec![current_guard(&existing, now)?],
-                                authority_statements.clone(),
-                            ]
-                            .concat(),
-                        )
-                        .await?;
-                    if let Some(checkpoint) = recovery_checkpoint {
-                        checkpoint.completed();
-                    }
-                    return Ok(existing);
+                && existing.owner == *owner
+                && existing.owner_scope_key == owner_scope_key
+            {
+                let recovery_checkpoint = Pending::admission(
+                    deployment,
+                    &existing,
+                    now,
+                    true,
+                    authority_statements.len(),
+                );
+                self.direct_batch(&existing)
+                    .checked_session_batch(
+                        &[
+                            native_oci_owner_exclusion(&existing.admission.intent.target),
+                            vec![current_guard(&existing, now)?],
+                            authority_statements.clone(),
+                        ]
+                        .concat(),
+                    )
+                    .await?;
+                if let Some(checkpoint) = recovery_checkpoint {
+                    checkpoint.completed();
                 }
+                return Ok(existing);
+            }
             return Err(error).context("retaining direct admission");
         }
         if let Some(checkpoint) = checkpoint {
@@ -535,6 +535,26 @@ impl Database {
 
 fn current_guard(record: &DirectUploadSessionRecord, now: i64) -> Result<CheckedStatement> {
     current_guard_with_recovery(record, now, false)
+}
+
+// Post-permit commit and abort paths settle already-authorized or cancelled
+// originals without re-asserting mutable placement/binding/actor pins or
+// original expiry, so a topology or credential bump after promotion permission
+// cannot strand promoted bytes or block reservation release.
+fn session_identity_guard(
+    record: &DirectUploadSessionRecord,
+    now: i64,
+) -> Result<CheckedStatement> {
+    ensure!(now > 0, "invalid direct settlement time");
+    Ok(Statement::new(
+        "UPDATE direct_upload_sessions SET updated_at = updated_at
+         WHERE session_id = ?1 AND logical_fingerprint = ?2",
+        vals![
+            record.admission.session_id,
+            record.admission.logical_fingerprint
+        ],
+    )
+    .expecting(1))
 }
 
 // Cleanup retains all current actor and topology fences without renewing admission.

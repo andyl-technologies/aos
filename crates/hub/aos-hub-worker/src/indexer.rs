@@ -144,7 +144,8 @@ pub async fn rescan_all(
         Arc::clone(&secrets),
         Arc::clone(&egress),
     );
-    let writers = R2SurfaceWriteProvider::new(bucket, Arc::clone(&db), secrets, egress);
+    let writers = R2SurfaceWriteProvider::new(bucket, Arc::clone(&db), secrets, egress)
+        .with_guard_env(env.clone());
     aos_hub_service::cache_scan::reap_due_cache_tombstones(
         &db,
         aos_hub_model::clock::now_unix_secs(),

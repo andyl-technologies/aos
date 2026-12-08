@@ -4,12 +4,12 @@
 //! Worker guard owns physical uncertainty; SQL advances only exact positive
 //! evidence under the current writer, registry and binding fences.
 
-use anyhow::{ensure, Context as _, Result};
+use anyhow::{Context as _, Result, ensure};
 
 use crate::backend::CheckedStatement;
-use crate::mirror_work::digest;
 use crate::mirror_work::MirrorOriginal;
 use crate::mirror_work::MirrorProgress;
+use crate::mirror_work::digest;
 
 use super::{Database, SurfaceTarget};
 
@@ -633,5 +633,54 @@ impl Database {
             )])
             .await?;
         Ok(())
+    }
+
+    /// Explicitly aborts and removes an uncommitted mirror import record even
+    /// when its pinned registry, mirror, placement, or binding versions have
+    /// drifted.
+    ///
+    /// Committed rows are never removed here; they require
+    /// [`Self::retire_acknowledged_mirror_import`] with exact committed guard
+    /// proof. Returns `Ok(true)` when an uncommitted row was removed and
+    /// `Ok(false)` when no matching row exists.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for a malformed identity, mismatched original digest,
+    /// an already committed row, or database failure.
+    pub async fn abort_uncommitted_mirror_import(
+        &self,
+        job_id: &str,
+        expected_original_digest: &str,
+    ) -> Result<bool> {
+        ensure!(
+            !job_id.is_empty() && job_id.len() <= 128,
+            "mirror abort job id is invalid"
+        );
+        ensure!(
+            !expected_original_digest.is_empty() && expected_original_digest.len() <= 128,
+            "mirror abort original digest is invalid"
+        );
+        let Some(retained) = self.mirror_import(job_id).await? else {
+            return Ok(false);
+        };
+        ensure!(
+            digest(&retained.original)? == expected_original_digest,
+            "mirror abort original digest does not match retained original"
+        );
+        ensure!(
+            retained.state != "committed" && retained.commit_digest.is_none(),
+            "committed mirror import cannot be aborted; retire with guard acknowledgement instead"
+        );
+        self.backend
+            .checked_batch(&[CheckedStatement::exact(
+                "DELETE FROM mirror_import_objects
+                  WHERE job_id = ?1 AND original_digest = ?2
+                    AND state <> 'committed' AND commit_digest IS NULL",
+                vals![job_id, expected_original_digest],
+                1,
+            )])
+            .await?;
+        Ok(true)
     }
 }

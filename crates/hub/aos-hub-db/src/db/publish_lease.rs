@@ -4,18 +4,22 @@
 //! The guarded update and conflict-ignoring insert keep acquisition atomic
 //! across independent SQL connections without relying on process memory.
 
-use anyhow::{bail, Context as _, Result};
+use anyhow::{Context as _, Result, bail};
 
 use aos_hub_model::storage::LEASE_TTL_SECS;
 
-use super::{validate_key_bytes, Database};
+use crate::backend::Statement;
+
+use super::{Database, validate_key_bytes};
 
 impl Database {
     /// Acquires or refreshes one registry's publication lease.
     ///
-    /// Returns `None` for the holder and `Some(other_holder)` for a live
-    /// conflict. A database failure is distinct from a conflict and blocks
-    /// publication.
+    /// Executes acquisition atomically in one `checked_batch` locked on the
+    /// owning `registries` row so concurrent callers cannot race between
+    /// insert and update. Returns `None` for the holder and
+    /// `Some(other_holder)` for a live conflict. A database failure is
+    /// distinct from a conflict and blocks publication.
     ///
     /// # Errors
     ///
@@ -35,25 +39,39 @@ impl Database {
             .checked_add(LEASE_TTL_SECS)
             .context("publication lease deadline overflowed")?;
 
-        self.backend
-            .execute(
-                "UPDATE publish_leases
-                    SET holder_token_id = ?2,
-                        deadline = CASE WHEN deadline > ?3 THEN deadline ELSE ?3 END
-                  WHERE registry_id = ?1
-                    AND (holder_token_id = ?2 OR deadline <= ?4)",
-                &vals![registry_id, token_id, deadline, now],
-            )
-            .await?;
-        self.backend
-            .execute(
-                "INSERT INTO publish_leases(registry_id, holder_token_id, deadline)
-                 VALUES (?1, ?2, ?3)
-                 ON CONFLICT(registry_id) DO NOTHING",
-                &vals![registry_id, token_id, deadline],
-            )
-            .await?;
+        let acquired = self
+            .backend
+            .checked_batch(&[
+                Statement::new(
+                    "UPDATE registries SET updated_at = updated_at WHERE id = ?1",
+                    vals![registry_id],
+                )
+                .expecting(1),
+                Statement::new(
+                    "INSERT INTO publish_leases(registry_id, holder_token_id, deadline)
+                     VALUES (?1, ?2, ?3)
+                     ON CONFLICT(registry_id) DO NOTHING",
+                    vals![registry_id, token_id, deadline],
+                )
+                .unchecked(),
+                Statement::new(
+                    "UPDATE publish_leases
+                        SET holder_token_id = ?2,
+                            deadline = CASE WHEN deadline > ?3 THEN deadline ELSE ?3 END
+                      WHERE registry_id = ?1
+                        AND (holder_token_id = ?2 OR deadline <= ?4)",
+                    vals![registry_id, token_id, deadline, now],
+                )
+                .expecting(1),
+            ])
+            .await;
 
+        if acquired.is_ok() {
+            return Ok(None);
+        }
+
+        // Distinguish an active lease held by another caller from a missing
+        // registry or real persistence failure.
         let lease = self
             .backend
             .query_opt(
@@ -61,17 +79,16 @@ impl Database {
                    FROM publish_leases WHERE registry_id = ?1",
                 &vals![registry_id],
             )
-            .await?
-            .context("publication lease disappeared during acquisition")?;
-        let holder: String = lease.get(0)?;
-        let observed_deadline: i64 = lease.get(1)?;
-        if holder == token_id && observed_deadline > now {
-            return Ok(None);
+            .await?;
+        if let Some(lease) = lease {
+            let holder: String = lease.get(0)?;
+            let observed_deadline: i64 = lease.get(1)?;
+            if holder != token_id && observed_deadline > now {
+                return Ok(Some(holder));
+            }
         }
-        if observed_deadline > now {
-            return Ok(Some(holder));
-        }
-        bail!("publication lease changed during acquisition")
+        acquired?;
+        unreachable!("checked_batch returned Err above")
     }
 
     /// Releases a registry's publication lease only for its current holder.

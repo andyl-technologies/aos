@@ -21,12 +21,12 @@
 //! Channel names are a kind (`edge`, `candidate`, `stable`) with an optional
 //! per-train suffix; see [`is_release_channel_name`].
 
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result, bail};
 use aos_release_format::digest::Sha256Digest;
 
 use crate::backend::CheckedStatement;
 
-use super::{validate_key_bytes, Database};
+use super::{Database, validate_key_bytes};
 
 /// Builds the timestamp continuity guard shared by staged and ordinary publication.
 pub(super) fn timestamp_publication_admission(
@@ -750,9 +750,30 @@ impl Database {
             bail!("release channel evidence exists but its public projection differs");
         }
 
+        let bundle_row = self
+            .backend
+            .query_opt(
+                "SELECT release_id, registry_base_commit
+                   FROM release_bundles
+                  WHERE registry_id = ?1 AND manifest_digest = ?2",
+                &vals![input.registry_id, input.manifest_digest],
+            )
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("release bundle absent for channel advance"))?;
+        let bundle_release_id: String = bundle_row.get(0)?;
+        let bundle_base_commit: String = bundle_row.get(1)?;
+
+        // Enforce monotonic release-version floor on channel advances so an
+        // older release cannot roll back a channel frontier.
+        let floor_statements = self
+            .channel_floor_advance_statements(input.registry_id, &input.channel, &bundle_release_id)
+            .await?;
+
         // Every statement binds ?1 registry, ?2 channel, ?3 manifest,
         // ?4 authorizing receipt, and ?5 executing deployment so that the
         // shared evidence predicate reads the same parameters everywhere.
+        // When the registry has a fresh signed index, also verify that the
+        // target release is attested in `releases` at `bundle.registry_base_commit`.
         let new_generation = input.prior_generation + 1;
         let mut statements = vec![CheckedStatement::exact(
             format!(
@@ -765,7 +786,16 @@ impl Database {
                         bundle.manifest_digest, ?4, ?10, ?11, ?12
                    FROM release_bundles bundle
                   WHERE bundle.registry_id = ?1 AND bundle.manifest_digest = ?3
+                    AND bundle.release_id = ?13 AND bundle.registry_base_commit = ?14
                     AND {CHANNEL_ADVANCE_EVIDENCE}
+                    AND (NOT EXISTS (
+                          SELECT 1 FROM registry_index idx
+                           WHERE idx.registry_id = ?1 AND idx.state = 'fresh')
+                      OR EXISTS (
+                          SELECT 1 FROM releases r
+                           WHERE r.registry_id = ?1
+                             AND r.semver = bundle.release_id
+                             AND r.commit_oid = bundle.registry_base_commit))
                     AND ?6 = COALESCE((SELECT MAX(new_generation)
                         FROM release_channel_advances
                         WHERE registry_id = ?1 AND channel = ?2), 0)"
@@ -782,7 +812,9 @@ impl Database {
                 input.last_partition,
                 input.operation_digest,
                 input.receipt_json,
-                now
+                now,
+                bundle_release_id,
+                bundle_base_commit
             ],
             1,
         )];
@@ -856,6 +888,7 @@ impl Database {
                 1,
             ));
         }
+        statements.extend(floor_statements);
         self.backend.checked_batch(&statements).await
     }
 
@@ -1381,9 +1414,11 @@ mod tests {
             .find(|channel| channel.name == "edge")
             .unwrap();
         assert_eq!(channel.frontier.as_deref(), Some("2026.03.0"));
-        assert!(channel.partitions[..32]
-            .iter()
-            .all(|release| release.as_deref() == Some("2026.03.0")));
+        assert!(
+            channel.partitions[..32]
+                .iter()
+                .all(|release| release.as_deref() == Some("2026.03.0"))
+        );
         assert!(channel.partitions[32..].iter().all(Option::is_none));
         let mut stale = edge.clone();
         stale.operation_digest = "8".repeat(64);
@@ -1479,11 +1514,13 @@ mod tests {
             .import_release_qualification(&qualification, 15)
             .await
             .unwrap();
-        assert!(production_db
-            .release_bundle_publication(&production_bundle.bundle_digest, "staging")
-            .await
-            .unwrap()
-            .is_none());
+        assert!(
+            production_db
+                .release_bundle_publication(&production_bundle.bundle_digest, "staging")
+                .await
+                .unwrap()
+                .is_none()
+        );
         ready_publication(
             &production_db,
             production_registry_id,
@@ -1509,15 +1546,19 @@ mod tests {
             qualification_digest: "4".repeat(64),
             production_receipt_digest: "6".repeat(64),
         };
-        assert!(production_db
-            .promote_release_bundle(&publication, &discontinuous, 16)
-            .await
-            .is_err());
-        assert!(production_db
-            .release_bundle_publication(&production_bundle.bundle_digest, "production")
-            .await
-            .unwrap()
-            .is_none());
+        assert!(
+            production_db
+                .promote_release_bundle(&publication, &discontinuous, 16)
+                .await
+                .is_err()
+        );
+        assert!(
+            production_db
+                .release_bundle_publication(&production_bundle.bundle_digest, "production")
+                .await
+                .unwrap()
+                .is_none()
+        );
 
         discontinuous.staging_receipt_digest = "3".repeat(64);
         production_db
@@ -1565,10 +1606,11 @@ mod tests {
             receipt_json: "{}".into(),
             staging_receipt_digest: None,
         };
-        assert!(db
-            .record_release_bundle_publication(&wrong, 12)
-            .await
-            .is_err());
+        assert!(
+            db.record_release_bundle_publication(&wrong, 12)
+                .await
+                .is_err()
+        );
         let promotion = NewReleasePromotion {
             bundle_digest: bundle.bundle_digest,
             staging_receipt_digest: "3".repeat(64),
@@ -1633,10 +1675,11 @@ mod tests {
             timestamp_digest: format!("sha256:{}", "4".repeat(64)),
             ..first.clone()
         };
-        assert!(db
-            .record_release_timestamp_publication(&wrong_bytes, 12)
-            .await
-            .is_err());
+        assert!(
+            db.record_release_timestamp_publication(&wrong_bytes, 12)
+                .await
+                .is_err()
+        );
         ready_publication(
             &db,
             registry_id,
@@ -1665,10 +1708,11 @@ mod tests {
             timestamp_path: "tuf/timestamp.json".into(),
             snapshot_path: "tuf/2.snapshot.json".into(),
         };
-        assert!(db
-            .record_release_timestamp_publication(&skipped, 12)
-            .await
-            .is_err());
+        assert!(
+            db.record_release_timestamp_publication(&skipped, 12)
+                .await
+                .is_err()
+        );
     }
 
     const STAGING_RECEIPT: char = '3';
@@ -1937,11 +1981,12 @@ mod tests {
             db.advance_release_channel(&unpromoted, 14).await.is_err(),
             "unauthorized advance must fail without creating a channel row"
         );
-        assert!(db
-            .list_channels(bundle.registry_id)
-            .await
-            .unwrap()
-            .is_empty());
+        assert!(
+            db.list_channels(bundle.registry_id)
+                .await
+                .unwrap()
+                .is_empty()
+        );
 
         promote(&db, &bundle, "first-release-channel").await;
         db.advance_release_channel(&unpromoted, 16).await.unwrap();
@@ -2011,10 +2056,11 @@ mod tests {
         for malformed in ["stable-2026.13", "nightly", "stable-"] {
             let operation = advance(&bundle, "staging-deployment", malformed, STAGING_RECEIPT);
             assert!(db.advance_release_channel(&operation, 14).await.is_err());
-            assert!(db
-                .release_channel_operation(bundle.registry_id, malformed, 1)
-                .await
-                .is_err());
+            assert!(
+                db.release_channel_operation(bundle.registry_id, malformed, 1)
+                    .await
+                    .is_err()
+            );
         }
     }
 
@@ -2142,6 +2188,216 @@ mod tests {
             ..stale
         };
         db.advance_release_channel(&next, 14).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn channel_advance_enforces_monotonic_floor_and_fresh_index_attestation() {
+        let db = Database::open_in_memory().await.unwrap();
+        let registry_id = db
+            .register_registry("channel-floors", &[], false)
+            .await
+            .unwrap();
+
+        let admit_promoted = |release_id: &str, commit_byte: char, seed: char| {
+            let db = &db;
+            let release_id = release_id.to_owned();
+            async move {
+                let manifest = seed.to_string().repeat(64);
+                let bundle_digest = format!("{:064x}", seed as u32 + 100);
+                let commit = commit_byte.to_string().repeat(40);
+                let backing_pub = format!("pub-backing-{seed}");
+                ready_publication(
+                    db,
+                    registry_id,
+                    &backing_pub,
+                    &format!("gen-backing-{seed}"),
+                    seed,
+                    &commit,
+                )
+                .await;
+                let prod_pub = format!("pub-prod-{seed}");
+                let prod_manifest_char = match seed {
+                    '1' => '4',
+                    '2' => '5',
+                    _ => '6',
+                };
+                ready_publication(
+                    db,
+                    registry_id,
+                    &prod_pub,
+                    &format!("gen-prod-{seed}"),
+                    prod_manifest_char,
+                    &commit,
+                )
+                .await;
+                let bundle = NewReleaseBundle {
+                    bundle_digest: bundle_digest.clone(),
+                    registry_id,
+                    release_id,
+                    manifest_digest: manifest.clone(),
+                    registry_base_commit: commit,
+                    staging_deployment_id: "staging-deployment".into(),
+                    production_deployment_id: "production-deployment".into(),
+                };
+                db.admit_release_bundle(&bundle, &backing_pub, 10)
+                    .await
+                    .unwrap();
+                let staging_receipt = format!("{:064x}", seed as u32 + 200);
+                db.record_release_bundle_publication(
+                    &NewReleaseBundlePublication {
+                        bundle_digest: bundle_digest.clone(),
+                        registry_id,
+                        environment: "staging".into(),
+                        publication_id: backing_pub,
+                        deployment_id: "staging-deployment".into(),
+                        receipt_digest: staging_receipt.clone(),
+                        receipt_json: "{}".into(),
+                        staging_receipt_digest: None,
+                    },
+                    11,
+                )
+                .await
+                .unwrap();
+                let qualification = format!("{:064x}", seed as u32 + 300);
+                db.record_release_qualification(
+                    &NewReleaseQualification {
+                        bundle_digest: bundle_digest.clone(),
+                        staging_receipt_digest: staging_receipt.clone(),
+                        staging_receipt_json: "{}".into(),
+                        qualification_digest: qualification.clone(),
+                        receipt_json: "{}".into(),
+                    },
+                    12,
+                )
+                .await
+                .unwrap();
+                let prod_receipt = format!("{:064x}", seed as u32 + 400);
+                db.promote_release_bundle(
+                    &NewReleaseBundlePublication {
+                        bundle_digest: bundle_digest.clone(),
+                        registry_id,
+                        environment: "production".into(),
+                        publication_id: prod_pub,
+                        deployment_id: "production-deployment".into(),
+                        receipt_digest: prod_receipt.clone(),
+                        receipt_json: "{}".into(),
+                        staging_receipt_digest: Some(staging_receipt.clone()),
+                    },
+                    &NewReleasePromotion {
+                        bundle_digest,
+                        staging_receipt_digest: staging_receipt,
+                        qualification_digest: qualification,
+                        production_receipt_digest: prod_receipt.clone(),
+                    },
+                    13,
+                )
+                .await
+                .unwrap();
+                (bundle, prod_receipt)
+            }
+        };
+
+        let (v2, prod_v2) = admit_promoted("2026.04.0", 'a', '1').await;
+        let (v1, prod_v1) = admit_promoted("2026.03.0", 'b', '2').await;
+        let (v3, prod_v3) = admit_promoted("2026.05.0", 'c', '3').await;
+
+        // PUB-C1: advance to 2026.04.0 records channel_floors = 2026.04.0.
+        db.advance_release_channel(
+            &NewReleaseChannelOperation {
+                registry_id,
+                deployment_id: "production-deployment".into(),
+                channel: "stable".into(),
+                prior_generation: 0,
+                first_partition: 0,
+                last_partition: 255,
+                manifest_digest: v2.manifest_digest.clone(),
+                publication_receipt_digest: prod_v2,
+                operation_digest: "d".repeat(64),
+                receipt_json: "{}".into(),
+            },
+            20,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            db.channel_floor(registry_id, "stable")
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("2026.04.0")
+        );
+
+        // Rolling back to 2026.03.0 must be rejected.
+        assert!(
+            db.advance_release_channel(
+                &NewReleaseChannelOperation {
+                    registry_id,
+                    deployment_id: "production-deployment".into(),
+                    channel: "stable".into(),
+                    prior_generation: 1,
+                    first_partition: 0,
+                    last_partition: 255,
+                    manifest_digest: v1.manifest_digest,
+                    publication_receipt_digest: prod_v1,
+                    operation_digest: "e".repeat(64),
+                    receipt_json: "{}".into(),
+                },
+                21,
+            )
+            .await
+            .is_err()
+        );
+
+        // PUB-C2: once the registry has a fresh signed index, advancing to v3
+        // without an attested `releases` row at v3's base commit must fail.
+        let mut snapshot = crate::db::IndexSnapshot {
+            commit: "a".repeat(40),
+            name: "channel-floors".into(),
+            releases: vec![crate::db::ReleaseRow {
+                semver: "2026.04.0".into(),
+                tag_oid: "1".repeat(40),
+                commit_oid: "a".repeat(40),
+                signer: Some("maint".into()),
+                tagged_at: Some(20),
+                pack_present: true,
+            }],
+            ..Default::default()
+        };
+        db.apply_snapshot(registry_id, &snapshot).await.unwrap();
+
+        let advance_v3 = NewReleaseChannelOperation {
+            registry_id,
+            deployment_id: "production-deployment".into(),
+            channel: "stable".into(),
+            prior_generation: 1,
+            first_partition: 0,
+            last_partition: 255,
+            manifest_digest: v3.manifest_digest,
+            publication_receipt_digest: prod_v3,
+            operation_digest: "f".repeat(64),
+            receipt_json: "{}".into(),
+        };
+        assert!(db.advance_release_channel(&advance_v3, 22).await.is_err());
+
+        // Once v3 is attested in the signed index at its exact commit, advance succeeds.
+        snapshot.commit = "c".repeat(40);
+        snapshot.releases.push(crate::db::ReleaseRow {
+            semver: "2026.05.0".into(),
+            tag_oid: "3".repeat(40),
+            commit_oid: "c".repeat(40),
+            signer: Some("maint".into()),
+            tagged_at: Some(22),
+            pack_present: true,
+        });
+        db.apply_snapshot(registry_id, &snapshot).await.unwrap();
+        db.advance_release_channel(&advance_v3, 23).await.unwrap();
+        assert_eq!(
+            db.channel_floor(registry_id, "stable")
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("2026.05.0")
+        );
     }
 
     #[test]

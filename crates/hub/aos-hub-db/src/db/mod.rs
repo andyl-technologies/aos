@@ -2177,4 +2177,6 @@ pub use binding_identity::{
     validate_binding_identity_plan_confirmation, validate_binding_identity_snapshot_history,
 };
 pub use direct_target::{DirectPresenceProvenance, validate_direct_presence_provenance};
-pub use native_direct_upload::NativeDirectUploadRecord;
+pub use native_direct_upload::{
+    NativeDirectUploadRecord, native_direct_upload_journal_blocks_reap,
+};

@@ -402,6 +402,33 @@ impl Database {
                     vals![registry_id, publication_id, expected_state_version, at],
                 )
                 .expecting(1),
+                // Atomically retire any previous ready head publication for this
+                // registry in the same transaction so only one publication head
+                // remains `ready`.
+                Statement::new(
+                    "UPDATE registry_publications
+                     SET state = 'retired',
+                         retired_at = CASE WHEN completed_at IS NOT NULL AND ?3 < completed_at
+                           THEN completed_at ELSE ?3 END
+                     WHERE registry_id = ?1
+                       AND publication_id <> ?2
+                       AND state = 'ready'",
+                    vals![registry_id, publication_id, at],
+                )
+                .unchecked(),
+                Statement::new(
+                    "UPDATE registry_publication_placements
+                     SET state = 'retired', observed_at = ?3
+                     WHERE registry_id = ?1
+                       AND publication_id <> ?2
+                       AND state = 'ready'
+                       AND EXISTS (
+                         SELECT 1 FROM registry_publications pub
+                         WHERE pub.publication_id = registry_publication_placements.publication_id
+                           AND pub.state = 'retired')",
+                    vals![registry_id, publication_id, at],
+                )
+                .unchecked(),
             ])
             .await?;
         self.registry_publication_state(registry_id)

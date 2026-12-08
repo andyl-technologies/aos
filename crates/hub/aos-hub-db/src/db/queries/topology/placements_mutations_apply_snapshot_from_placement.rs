@@ -48,13 +48,108 @@ const SOLE_LIVE_COPY_DRAIN_GUARD: &str = "(desired_state = 'offline'
       )
   ))";
 
+/// Returns the `instance_config` key persisting a registry's monotonic
+/// key-roster version floor.
+fn key_roster_floor_config_key(registry_id: i64) -> String {
+    format!("registry_key_roster_floor:{registry_id}")
+}
+
 impl Database {
+    /// Returns the persisted monotonic key-roster version floor for a registry,
+    /// if one has been recorded.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the persisted floor is malformed or on database failure.
+    pub async fn key_roster_version_floor(&self, registry_id: i64) -> Result<Option<u64>> {
+        let key = key_roster_floor_config_key(registry_id);
+        let Some(row) = self
+            .backend
+            .query_opt(
+                "SELECT value FROM instance_config WHERE config_key = ?1",
+                &vals![key],
+            )
+            .await?
+        else {
+            return Ok(None);
+        };
+        let raw: String = row.get(0)?;
+        let parsed = raw
+            .parse::<u64>()
+            .with_context(|| format!("invalid persisted key roster floor '{raw}'"))?;
+        Ok(Some(parsed))
+    }
+
+    /// Validates and builds atomic CAS statements guarding `key_rosters`
+    /// replacement against version-floor rollback and key un-revocation.
+    pub(in crate::db) async fn key_roster_floor_guard_statements(
+        &self,
+        registry_id: i64,
+        roster: &[(String, String, String)],
+        roster_version: Option<u64>,
+    ) -> Result<Vec<CheckedStatement>> {
+        // Previously revoked keys can never be un-revoked or dropped by an
+        // older signed roster snapshot.
+        let existing_revoked = self
+            .backend
+            .query(
+                "SELECT key_id FROM key_rosters
+                  WHERE registry_id = ?1 AND status = 'revoked'",
+                &vals![registry_id],
+            )
+            .await?;
+        for row in &existing_revoked {
+            let revoked_key_id: String = row.get(0)?;
+            let still_revoked = roster
+                .iter()
+                .any(|(key_id, _, status)| key_id == &revoked_key_id && status == "revoked");
+            anyhow::ensure!(
+                still_revoked,
+                "key roster cannot un-revoke or drop previously revoked key '{revoked_key_id}'"
+            );
+        }
+
+        let floor = self.key_roster_version_floor(registry_id).await?;
+        let key = key_roster_floor_config_key(registry_id);
+        let mut statements = Vec::new();
+        match (floor, roster_version) {
+            (Some(recorded), Some(incoming)) => {
+                anyhow::ensure!(
+                    incoming >= recorded,
+                    "key roster version {incoming} is below the recorded floor {recorded}: refusing rollback"
+                );
+                statements.push(CheckedStatement::exact(
+                    "DELETE FROM instance_config WHERE config_key = ?1 AND value = ?2",
+                    vals![key, recorded.to_string()].to_vec(),
+                    1,
+                ));
+                statements.push(CheckedStatement::exact(
+                    "INSERT INTO instance_config (config_key, value) VALUES (?1, ?2)",
+                    vals![key, incoming.to_string()].to_vec(),
+                    1,
+                ));
+            }
+            (Some(recorded), None) => {
+                bail!("unversioned key roster cannot roll back recorded roster floor {recorded}");
+            }
+            (None, Some(incoming)) => {
+                statements.push(CheckedStatement::exact(
+                    "INSERT INTO instance_config (config_key, value) VALUES (?1, ?2)",
+                    vals![key, incoming.to_string()].to_vec(),
+                    1,
+                ));
+            }
+            (None, None) => {}
+        }
+        Ok(statements)
+    }
+
     /// Atomically applies an index snapshot from an exact authoritative placement.
     ///
     /// # Errors
     ///
-    /// Returns an error for a non-authoritative source, malformed snapshot, or
-    /// database failure.
+    /// Returns an error for a non-authoritative source, malformed snapshot,
+    /// stale index generation, roster rollback, or database failure.
     pub async fn apply_snapshot_from_placement(
         &self,
         registry_id: i64,
@@ -63,6 +158,86 @@ impl Database {
     ) -> Result<()> {
         self.apply_snapshot_transaction(registry_id, snapshot, indexed_placement_id, None)
             .await
+    }
+
+    /// Atomically applies an index snapshot guarded by an exact pre-fetch
+    /// `registry_index.generation` compare-and-swap so a slow indexer cannot
+    /// overwrite a newer index commit.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for a stale index generation, non-authoritative
+    /// source, malformed snapshot, roster rollback, or database failure.
+    pub async fn apply_snapshot_from_placement_at_generation(
+        &self,
+        registry_id: i64,
+        snapshot: &IndexSnapshot,
+        indexed_placement_id: Option<i64>,
+        expected_generation: Option<i64>,
+    ) -> Result<()> {
+        self.apply_snapshot_transaction_with_options(
+            registry_id,
+            snapshot,
+            indexed_placement_id,
+            None,
+            Some(expected_generation),
+            None,
+        )
+        .await
+    }
+
+    /// Atomically applies an index snapshot with verified image presence,
+    /// guarded by an exact pre-fetch `registry_index.generation` CAS.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for a stale index generation, non-authoritative
+    /// source, malformed snapshot, roster rollback, or database failure.
+    pub async fn apply_snapshot_with_image_presence_at_generation(
+        &self,
+        registry_id: i64,
+        snapshot: &IndexSnapshot,
+        indexed_placement_id: i64,
+        image_presence: &[VerifiedRegistryImageObject],
+        observed_at: i64,
+        expected_generation: Option<i64>,
+    ) -> Result<()> {
+        self.apply_snapshot_transaction_with_options(
+            registry_id,
+            snapshot,
+            Some(indexed_placement_id),
+            Some((image_presence, observed_at)),
+            Some(expected_generation),
+            None,
+        )
+        .await
+    }
+
+    /// Atomically applies an index snapshot from an exact authoritative
+    /// placement while enforcing a monotonic persisted `key_rosters` version
+    /// floor.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for a non-authoritative source, malformed snapshot,
+    /// stale index generation, roster version rollback, key un-revocation, or
+    /// database failure.
+    pub async fn apply_snapshot_from_placement_with_roster_version(
+        &self,
+        registry_id: i64,
+        snapshot: &IndexSnapshot,
+        indexed_placement_id: Option<i64>,
+        roster_version: u64,
+    ) -> Result<()> {
+        self.apply_snapshot_transaction_with_options(
+            registry_id,
+            snapshot,
+            indexed_placement_id,
+            None,
+            None,
+            Some(roster_version),
+        )
+        .await
     }
 
     /// Mark a registry's index `empty`: it was indexed successfully and there is
@@ -87,6 +262,23 @@ impl Database {
     ) -> Result<()> {
         self.assert_registry_index_mutation_source(registry_id, Some(placement_id))
             .await?;
+        if let Some(floor) = self.key_roster_version_floor(registry_id).await? {
+            bail!(
+                "cannot clear registry key roster to empty once roster floor {floor} is recorded"
+            );
+        }
+        let has_revoked_key = self
+            .backend
+            .query_opt(
+                "SELECT 1 FROM key_rosters WHERE registry_id = ?1 AND status = 'revoked' LIMIT 1",
+                &vals![registry_id],
+            )
+            .await?
+            .is_some();
+        anyhow::ensure!(
+            !has_revoked_key,
+            "cannot clear registry key roster to empty while revoked keys are recorded"
+        );
         let generation = self
             .index_status(registry_id)
             .await?

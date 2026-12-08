@@ -9,7 +9,7 @@
 //! edit: revision N -> revision N+1, with N retained through its grace period
 //! ```
 
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result, bail};
 use aos_registry_format::staging::StageRevision;
 use sha2::{Digest as _, Sha256};
 
@@ -44,7 +44,7 @@ pub struct StagedReleaseRecord {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use aos_registry_format::staging::{inventory_digest, StageObject, StagePointer, STAGE_SCHEMA};
+    use aos_registry_format::staging::{STAGE_SCHEMA, StageObject, StagePointer, inventory_digest};
 
     fn revision(number: u64, commit_digit: char) -> StageRevision {
         let inventory = vec![StageObject {
@@ -105,23 +105,26 @@ mod tests {
 
         let mut changed_retry = first.clone();
         changed_retry.commit = "b".repeat(64);
-        assert!(db
-            .upsert_staged_release(id, &changed_retry, 0, None, 12)
-            .await
-            .is_err());
-        assert!(db
-            .upsert_staged_release(id, &first, 99, None, 12)
-            .await
-            .is_err());
+        assert!(
+            db.upsert_staged_release(id, &changed_retry, 0, None, 12)
+                .await
+                .is_err()
+        );
+        assert!(
+            db.upsert_staged_release(id, &first, 99, None, 12)
+                .await
+                .is_err()
+        );
 
         let second = revision(2, 'b');
         db.upsert_staged_release(id, &second, 1, None, 20)
             .await
             .unwrap();
-        assert!(db
-            .upsert_staged_release(id, &revision(3, 'c'), 1, None, 21)
-            .await
-            .is_err());
+        assert!(
+            db.upsert_staged_release(id, &revision(3, 'c'), 1, None, 21)
+                .await
+                .is_err()
+        );
 
         let retained = db.backend.query(
             "SELECT revision, retire_after FROM staged_release_revisions WHERE registry_id = ?1 ORDER BY revision",
@@ -155,14 +158,16 @@ mod tests {
             .unwrap();
 
         assert!(db.complete_staged_release(id, &stage, 21).await.is_err());
-        assert!(db
-            .upsert_staged_release(id, &revision(2, 'b'), 1, None, 22)
-            .await
-            .is_err());
-        assert!(db
-            .discard_staged_release(id, &stage.id, 1, 23)
-            .await
-            .is_err());
+        assert!(
+            db.upsert_staged_release(id, &revision(2, 'b'), 1, None, 22)
+                .await
+                .is_err()
+        );
+        assert!(
+            db.discard_staged_release(id, &stage.id, 1, 23)
+                .await
+                .is_err()
+        );
         assert_eq!(
             db.staged_release(id, &stage.id)
                 .await
@@ -186,10 +191,11 @@ mod tests {
 
         let mut other = first.clone();
         other.id = "other".into();
-        assert!(db
-            .upsert_staged_release(id, &other, 0, Some("publication"), 12)
-            .await
-            .is_err());
+        assert!(
+            db.upsert_staged_release(id, &other, 0, Some("publication"), 12)
+                .await
+                .is_err()
+        );
         assert!(db.staged_release(id, &other.id).await.unwrap().is_none());
 
         db.upsert_staged_release(id, &revision(2, 'b'), 1, None, 20)
@@ -221,10 +227,11 @@ mod tests {
             &vals![id, first.id],
         ).await.unwrap().unwrap().get::<i64>(0).unwrap();
         assert_eq!(deadline, 20 + STAGED_RELEASE_GRACE_SECONDS);
-        assert!(db
-            .upsert_staged_release(id, &revision(2, 'b'), 1, None, 21)
-            .await
-            .is_err());
+        assert!(
+            db.upsert_staged_release(id, &revision(2, 'b'), 1, None, 21)
+                .await
+                .is_err()
+        );
     }
 
     #[tokio::test]
@@ -259,36 +266,96 @@ mod tests {
             .await
             .unwrap();
 
-        assert!(!db
-            .advance_registry_publication("publication", "preparing", "writing_pointers", 11)
-            .await
-            .unwrap());
+        assert!(
+            !db.advance_registry_publication("publication", "preparing", "writing_pointers", 11)
+                .await
+                .unwrap()
+        );
         db.begin_staged_release_finalization(id, &stage.id, 1, None, 12)
             .await
             .unwrap();
-        assert!(db
-            .advance_registry_publication("publication", "preparing", "writing_pointers", 13)
-            .await
-            .unwrap());
-        assert!(db
-            .fail_registry_publication("publication", 14)
-            .await
-            .is_err());
+        assert!(
+            db.advance_registry_publication("publication", "preparing", "writing_pointers", 13)
+                .await
+                .unwrap()
+        );
+        assert!(
+            db.fail_registry_publication("publication", 14)
+                .await
+                .is_err()
+        );
 
         let (other_db, other_id) = database().await;
-        assert!(other_db
-            .advance_registry_publication("publication", "preparing", "writing_pointers", 10)
+        assert!(
+            other_db
+                .advance_registry_publication("publication", "preparing", "writing_pointers", 10)
+                .await
+                .unwrap()
+        );
+        assert!(
+            other_db
+                .upsert_staged_release(other_id, &stage, 0, Some("publication"), 11)
+                .await
+                .is_err()
+        );
+        assert!(
+            other_db
+                .staged_release(other_id, &stage.id)
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn begin_staged_release_finalization_rejects_sibling_pointer_slot_and_stale_parent() {
+        let (db, id) = database().await;
+        let stage_a = revision(1, 'a');
+        db.upsert_staged_release(id, &stage_a, 0, Some("publication"), 10)
             .await
-            .unwrap());
-        assert!(other_db
-            .upsert_staged_release(other_id, &stage, 0, Some("publication"), 11)
+            .unwrap();
+
+        // Create a sibling publication on the same registry.
+        db.create_registry_publication(&crate::db::NewRegistryPublication {
+            publication_id: "sibling-publication".into(),
+            registry_id: id,
+            generation: "sibling-gen".into(),
+            manifest_digest: "9".repeat(64),
+            refs_digest: "8".repeat(64),
+            default_commit: None,
+            parent_publication_id: None,
+        })
+        .await
+        .unwrap();
+        let mut stage_b = revision(1, 'b');
+        stage_b.id = "stage-sibling".into();
+        db.upsert_staged_release(id, &stage_b, 0, Some("sibling-publication"), 11)
             .await
-            .is_err());
-        assert!(other_db
-            .staged_release(other_id, &stage.id)
+            .unwrap();
+
+        // Once stage_a begins finalization and takes `writing_pointers`, stage_b
+        // cannot freeze itself into `releasing` and strand on the occupied slot.
+        db.begin_staged_release_finalization(id, &stage_a.id, 1, None, 12)
             .await
-            .unwrap()
-            .is_none());
+            .unwrap();
+        assert!(
+            db.advance_registry_publication("publication", "preparing", "writing_pointers", 13)
+                .await
+                .unwrap()
+        );
+        assert!(
+            db.begin_staged_release_finalization(id, &stage_b.id, 1, None, 14)
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            db.staged_release(id, &stage_b.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .state,
+            "draft"
+        );
     }
 
     #[tokio::test]
@@ -442,9 +509,11 @@ mod tests {
             .await
             .unwrap();
         let error = db.staged_release(id, &stage.id).await.unwrap_err();
-        assert!(error
-            .to_string()
-            .contains("invalid staged document chunk count"));
+        assert!(
+            error
+                .to_string()
+                .contains("invalid staged document chunk count")
+        );
 
         db.backend
             .execute(
@@ -842,20 +911,20 @@ impl Database {
         let object_count = i64::try_from(revision.inventory.len())?;
 
         if let Some(existing) = self.staged_release(registry_id, &revision.id).await?
-            && existing.revision == *revision {
-                if expected_revision != revision.revision
-                    && expected_revision.checked_add(1) != Some(revision.revision)
-                {
-                    bail!("stage retry has a stale expected revision");
-                }
-                if existing.publication_id.as_deref() == publication_id || publication_id.is_none()
-                {
-                    return Ok(());
-                }
-                if existing.publication_id.is_some() {
-                    bail!("stage revision already belongs to another publication");
-                }
-                self.backend.checked_batch(&[CheckedStatement::exact(
+            && existing.revision == *revision
+        {
+            if expected_revision != revision.revision
+                && expected_revision.checked_add(1) != Some(revision.revision)
+            {
+                bail!("stage retry has a stale expected revision");
+            }
+            if existing.publication_id.as_deref() == publication_id || publication_id.is_none() {
+                return Ok(());
+            }
+            if existing.publication_id.is_some() {
+                bail!("stage revision already belongs to another publication");
+            }
+            self.backend.checked_batch(&[CheckedStatement::exact(
                     "UPDATE staged_releases SET publication_id = ?4, updated_at = ?5
                       WHERE registry_id = ?1 AND stage_id = ?2 AND current_revision = ?3
                         AND publication_id IS NULL AND state IN('draft', 'ready')
@@ -869,8 +938,8 @@ impl Database {
                       WHERE registry_id = ?1 AND stage_id = ?2 AND revision = ?3 AND publication_id IS NULL",
                     vals![registry_id, revision.id, number, publication_id], 1,
                 )]).await?;
-                return Ok(());
-            }
+            return Ok(());
+        }
 
         if revision.revision
             != expected_revision
@@ -1088,20 +1157,51 @@ impl Database {
         now: i64,
     ) -> Result<()> {
         let revision = i64::try_from(revision)?;
-        let mut writes = Vec::new();
+        // Serialize finalization slot acquisition on the registry row so a
+        // concurrent sibling commit or pointer-phase transition cannot strand
+        // this stage in `releasing` with a stale parent head.
+        let mut writes = vec![CheckedStatement::exact(
+            "UPDATE registries SET updated_at = updated_at WHERE id = ?1",
+            vals![registry_id],
+            1,
+        )];
         if let Some(timestamp) = timestamp
-            && !self.release_timestamp_matches(timestamp).await? {
-                writes.push(super::release_publication::timestamp_publication_admission(
-                    timestamp, now,
-                )?);
-            }
+            && !self.release_timestamp_matches(timestamp).await?
+        {
+            writes.push(super::release_publication::timestamp_publication_admission(
+                timestamp, now,
+            )?);
+        }
         writes.push(CheckedStatement::exact(
             "UPDATE staged_releases SET state = 'releasing', updated_at = ?4
               WHERE registry_id = ?1 AND stage_id = ?2 AND current_revision = ?3
                 AND state IN('draft', 'ready', 'releasing') AND publication_id IS NOT NULL
+                AND NOT EXISTS (SELECT 1 FROM staged_releases sibling
+                  WHERE sibling.registry_id = ?1
+                    AND sibling.stage_id <> ?2
+                    AND sibling.state = 'releasing')
                 AND EXISTS (SELECT 1 FROM registry_publications publication
+                  LEFT JOIN registry_publication_state head
+                    ON head.registry_id = publication.registry_id
                   WHERE publication.publication_id = staged_releases.publication_id
-                    AND publication.state IN('preparing', 'writing_pointers', 'ready'))",
+                    AND publication.registry_id = ?1
+                    AND publication.state IN('preparing', 'writing_pointers', 'ready')
+                    AND ((publication.state = 'ready'
+                          AND head.current_publication_id = publication.publication_id)
+                      OR (publication.state IN ('preparing', 'writing_pointers')
+                          AND ((head.current_publication_id IS NULL
+                                AND publication.parent_publication_id IS NULL)
+                            OR publication.parent_publication_id = head.current_publication_id)))
+                    AND NOT EXISTS (SELECT 1 FROM registry_publications other
+                      WHERE other.registry_id = ?1
+                        AND other.publication_id <> publication.publication_id
+                        AND other.state = 'writing_pointers')
+                    AND NOT EXISTS (SELECT 1
+                      FROM registry_placement_publication_watermarks watermark
+                      JOIN surface_placements placement ON placement.id = watermark.placement_id
+                      WHERE placement.registry_id = ?1
+                        AND watermark.pending_publication_id IS NOT NULL
+                        AND watermark.pending_publication_id <> publication.publication_id))",
             vals![registry_id, stage_id, revision, now],
             1,
         ));
@@ -1149,7 +1249,9 @@ impl Database {
             "UPDATE staged_releases SET state = 'released', released_version = ?4, updated_at = ?5
               WHERE registry_id = ?1 AND stage_id = ?2 AND current_revision = ?3 AND state = 'releasing'
                 AND EXISTS (SELECT 1 FROM registry_publications publication
-                  WHERE publication.publication_id = staged_releases.publication_id AND publication.state = 'ready')
+                  WHERE publication.publication_id = staged_releases.publication_id
+                    AND (publication.state = 'ready'
+                      OR (publication.state = 'retired' AND publication.completed_at IS NOT NULL)))
                 AND EXISTS (SELECT 1 FROM releases release
                   WHERE release.registry_id = ?1 AND release.semver = ?4 AND release.commit_oid = ?6)",
             vals![registry_id, revision.id, number, revision.release_id, now, revision.commit], 1,

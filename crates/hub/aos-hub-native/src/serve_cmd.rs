@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use aos_hub_native::db::Database;
-use aos_hub_native::server::{router, AppState};
+use aos_hub_native::server::{AppState, router};
 use aos_hub_service::service::RouteReservationKeyring as _;
 
 use crate::cli_args::ServeArgs;
@@ -123,8 +123,7 @@ pub(crate) async fn run_serve(
             "hybrid serving requires a stable HUB_JWT_SECRET_FILE"
         );
         anyhow::ensure!(
-            std::env::var_os("AOS_HUB_SECRET_KEY_FILE")
-                .is_some_and(|path| !path.is_empty()),
+            std::env::var_os("AOS_HUB_SECRET_KEY_FILE").is_some_and(|path| !path.is_empty()),
             "hybrid serving requires a stable AOS_HUB_SECRET_KEY_FILE"
         );
         let deployment_id = deployment_id
@@ -133,8 +132,8 @@ pub(crate) async fn run_serve(
             .clone();
         let ingress_key_file = hybrid_ingress_key_file
             .context("hybrid serving requires HUB_HYBRID_INGRESS_KEY_FILE")?;
-        let storage_key_file = storage_work_key_file
-            .context("hybrid serving requires HUB_STORAGE_WORK_KEY_FILE")?;
+        let storage_key_file =
+            storage_work_key_file.context("hybrid serving requires HUB_STORAGE_WORK_KEY_FILE")?;
         let worker_url =
             hybrid_worker_url.context("hybrid serving requires HUB_HYBRID_WORKER_URL")?;
         let ingress_key = aos_hub_db::hybrid_ingress::HybridIngressKey::new(
@@ -222,11 +221,8 @@ pub(crate) async fn run_serve(
                 "OCI emulator acceptance, reviewer and independent guard key files must be configured together"
             ),
         };
-        serve_helpers::check_console_ready_with_retry(
-            &work,
-            serve_helpers::CONSOLE_READY_MAX_WAIT,
-        )
-        .await?;
+        serve_helpers::check_console_ready_with_retry(&work, serve_helpers::CONSOLE_READY_MAX_WAIT)
+            .await?;
         Some((deployment_id, Arc::new(ingress_key), Arc::new(work)))
     } else {
         anyhow::ensure!(
@@ -312,9 +308,7 @@ pub(crate) async fn run_serve(
             },
         );
     }
-    if cli_database_url.as_deref().is_some_and(|database_url| {
-        database_url.starts_with("postgres://") || database_url.starts_with("postgresql://")
-    }) {
+    if uses_database_publish_lease(cli_database_url.as_deref()) {
         app_state.leases = Arc::new(aos_hub_service::lease::DatabasePublishLease::new(
             Arc::clone(&app_state.db),
         ));
@@ -360,16 +354,15 @@ pub(crate) async fn run_serve(
                     signing_input::read_signing_seed_file(&seed_path).with_context(|| {
                         format!("reading release receipt key at {}", seed_path.display())
                     })?;
-                let channel_seed =
-                    signing_input::read_signing_seed_file(&channel_seed_path)
-                        .with_context(|| {
-                            format!(
-                                "reading channel receipt key at {}",
-                                channel_seed_path.display()
-                            )
-                        })?;
-                let publication_keys_source =
-                    std::fs::read_to_string(&publication_keys_path).with_context(|| {
+                let channel_seed = signing_input::read_signing_seed_file(&channel_seed_path)
+                    .with_context(|| {
+                        format!(
+                            "reading channel receipt key at {}",
+                            channel_seed_path.display()
+                        )
+                    })?;
+                let publication_keys_source = std::fs::read_to_string(&publication_keys_path)
+                    .with_context(|| {
                         format!(
                             "reading publication keys at {}",
                             publication_keys_path.display()
@@ -377,15 +370,13 @@ pub(crate) async fn run_serve(
                     })?;
                 let publication_keys = serde_json::from_str(&publication_keys_source)
                     .context("parsing publication public-key map")?;
-                let qualification_keys_source =
-                    std::fs::read_to_string(&qualification_keys_path).with_context(
-                        || {
-                            format!(
-                                "reading qualification keys at {}",
-                                qualification_keys_path.display()
-                            )
-                        },
-                    )?;
+                let qualification_keys_source = std::fs::read_to_string(&qualification_keys_path)
+                    .with_context(|| {
+                    format!(
+                        "reading qualification keys at {}",
+                        qualification_keys_path.display()
+                    )
+                })?;
                 let qualification_keys = serde_json::from_str(&qualification_keys_source)
                     .context("parsing qualification public-key map")?;
                 app_state.release_evidence = Some(Arc::new(
@@ -482,10 +473,8 @@ pub(crate) async fn run_serve(
     }
     app_state.route_reservation_keyring = Some(route_reservation_keyring);
     if let Some(path) = delivery_attestation_key_file {
-        let key =
-            aos_hub_native::auth::seal::read_secret_file(&path).with_context(|| {
-                format!("reading delivery attestation key at {}", path.display())
-            })?;
+        let key = aos_hub_native::auth::seal::read_secret_file(&path)
+            .with_context(|| format!("reading delivery attestation key at {}", path.display()))?;
         app_state.delivery_attestation_verifier = Some(Arc::new(
             aos_hub_service::delivery_attestation::IngressAssertionVerifier::new(&key)
                 .context("invalid delivery attestation key")?,
@@ -503,8 +492,7 @@ pub(crate) async fn run_serve(
         app_state.sealer = aos_hub_native::auth::seal::instance_sealer(&root)?.into();
     }
     if let Some(path) = secret_version_manifest_file {
-        app_state.secret_versions =
-            aos_hub_native::coreports::load_secret_version_manifest(&path)?;
+        app_state.secret_versions = aos_hub_native::coreports::load_secret_version_manifest(&path)?;
     }
     let index_surfaces: Arc<dyn aos_hub_service::fetch::SurfaceProvider> =
         if let Some((_, _, work)) = &hybrid_runtime {
@@ -565,8 +553,7 @@ pub(crate) async fn run_serve(
                     .await;
                     prune_expired_invitation_secrets(&db).await;
                     prune_expired_oidc_flows(&db).await;
-                    match aos_hub_native::export::purge_expired_orgs(&db, now_secs()).await
-                    {
+                    match aos_hub_native::export::purge_expired_orgs(&db, now_secs()).await {
                         Ok(purged) => {
                             for slug in &purged {
                                 tracing::info!(org = %slug, "purged expired org");
@@ -634,23 +621,22 @@ pub(crate) async fn run_serve(
             "native-hub",
         )?
     };
-    let credential_probe: Arc<
-        dyn aos_hub_service::topology_probe::StorageCredentialProbeProvider,
-    > = if let Some((_, _, work)) = &hybrid_runtime {
-        Arc::new(
-            aos_hub_native::storage_work::HybridStorageCredentialProbeProvider::new(
-                Arc::clone(work),
-                Arc::clone(&app_state.db),
-            ),
-        )
-    } else {
-        Arc::new(
-            aos_hub_native::coreports::NativeStorageCredentialProbeProvider::new(
-                app_state.http.clone(),
-                Arc::clone(&app_state.secret_versions),
-            ),
-        )
-    };
+    let credential_probe: Arc<dyn aos_hub_service::topology_probe::StorageCredentialProbeProvider> =
+        if let Some((_, _, work)) = &hybrid_runtime {
+            Arc::new(
+                aos_hub_native::storage_work::HybridStorageCredentialProbeProvider::new(
+                    Arc::clone(work),
+                    Arc::clone(&app_state.db),
+                ),
+            )
+        } else {
+            Arc::new(
+                aos_hub_native::coreports::NativeStorageCredentialProbeProvider::new(
+                    app_state.http.clone(),
+                    Arc::clone(&app_state.secret_versions),
+                ),
+            )
+        };
     controller = controller.with_storage_credential_probe(credential_probe);
     let mut route_adapters =
         aos_hub_service::topology_probe::ControllerOwnedRouteObservationProvider::new();
@@ -692,15 +678,14 @@ pub(crate) async fn run_serve(
         (None, None) => None,
         // clap rejects this combination before dispatch; retain an
         // explicit fail-closed branch for programmatic construction.
-        (Some(_), Some(_)) => anyhow::bail!(
-            "HUB_CLOUDFLARE_API_TOKEN and HUB_CLOUDFLARE_API_TOKEN_FILE conflict"
-        ),
+        (Some(_), Some(_)) => {
+            anyhow::bail!("HUB_CLOUDFLARE_API_TOKEN and HUB_CLOUDFLARE_API_TOKEN_FILE conflict")
+        }
     };
     if let Some(token) = cloudflare_api_token {
         anyhow::ensure!(!token.is_empty(), "Cloudflare API token file is empty");
-        let api = Arc::new(
-            aos_hub_native::coreports::CloudflareControlPlaneClient::new(token).await?,
-        );
+        let api =
+            Arc::new(aos_hub_native::coreports::CloudflareControlPlaneClient::new(token).await?);
         route_adapters = route_adapters.with_external(Arc::new(
             aos_hub_service::topology_probe::CloudflareRouteControlPlane::new(
                 api,
@@ -859,10 +844,19 @@ pub(crate) async fn run_serve(
     }
     {
         let inventory_db = Arc::clone(&inventory_db);
+        let direct_upload_reap_hook = Arc::new(
+            aos_hub_native::direct_upload::reap_hook::NativeDirectUploadReapHook::new(
+                Arc::clone(&inventory_db),
+                Arc::clone(&app_state.secret_versions),
+                app_state.http.clone(),
+            )
+            .with_surface_writers(Arc::clone(&inventory_writers)),
+        );
         let direct_upload_reaper = Arc::new(
             aos_hub_service::direct_upload_reaper::DirectUploadReaper::new(Arc::clone(
                 &inventory_db,
-            )),
+            ))
+            .with_hook(direct_upload_reap_hook),
         );
         let inventory_surfaces = Arc::clone(&inventory_surfaces);
         let inventory_writers = Arc::clone(&inventory_writers);
@@ -899,9 +893,9 @@ pub(crate) async fn run_serve(
                         );
                     }
                     if let Err(error) =
-                        aos_hub_service::retention_prune::RetentionPruneController::new(
-                            Arc::clone(&inventory_db),
-                        )
+                        aos_hub_service::retention_prune::RetentionPruneController::new(Arc::clone(
+                            &inventory_db,
+                        ))
                         .run_bounded(now_secs(), 4)
                         .await
                     {
@@ -923,27 +917,25 @@ pub(crate) async fn run_serve(
                             "expired OCI work recovery failed"
                         );
                     }
-                    if let Err(error) =
-                        aos_hub_service::cache_scan::reap_due_cache_tombstones(
-                            &inventory_db,
-                            now_secs(),
-                        )
-                        .await
+                    if let Err(error) = aos_hub_service::cache_scan::reap_due_cache_tombstones(
+                        &inventory_db,
+                        now_secs(),
+                    )
+                    .await
                     {
                         tracing::warn!(
                             error = %format!("{error:#}"),
                             "cache tombstone reap failed"
                         );
                     }
-                    if let Err(error) =
-                        aos_hub_service::cache_scan::recover_expired_cache_writes(
-                            &inventory_db,
-                            inventory_surfaces.as_ref(),
-                            inventory_writers.as_ref(),
-                            now_secs(),
-                            aos_hub_service::cache_scan::MAX_CLEANUP_ITEMS_PER_PASS,
-                        )
-                        .await
+                    if let Err(error) = aos_hub_service::cache_scan::recover_expired_cache_writes(
+                        &inventory_db,
+                        inventory_surfaces.as_ref(),
+                        inventory_writers.as_ref(),
+                        now_secs(),
+                        aos_hub_service::cache_scan::MAX_CLEANUP_ITEMS_PER_PASS,
+                    )
+                    .await
                     {
                         tracing::warn!(
                             error = %format!("{error:#}"),
@@ -1050,8 +1042,7 @@ pub(crate) async fn run_serve(
         let maintenance_rx = Arc::clone(&maintenance_rx);
         async move {
             let mut rx = maintenance_rx.lock().await;
-            let mut heartbeat_tick =
-                tokio::time::interval(std::time::Duration::from_secs(30));
+            let mut heartbeat_tick = tokio::time::interval(std::time::Duration::from_secs(30));
             heartbeat_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             loop {
                 tokio::select! {
@@ -1080,10 +1071,7 @@ pub(crate) async fn run_serve(
     app_state.supervisor = Some(Arc::clone(&supervisor));
     // The console footer label is single-sourced in core; set it to this
     // binary's name + version so the footer reflects the serving hub.
-    aos_hub_native::ui::render::set_app_version(concat!(
-        "aos-hub ",
-        env!("CARGO_PKG_VERSION")
-    ));
+    aos_hub_native::ui::render::set_app_version(concat!("aos-hub ", env!("CARGO_PKG_VERSION")));
     let state = Arc::new(app_state);
     // Resolve webhook signing material only inside the delivery worker;
     // control-plane rows and replay records carry immutable references.
@@ -1100,8 +1088,7 @@ pub(crate) async fn run_serve(
                 let http = http.clone();
                 let secrets = Arc::clone(&secrets);
                 async move {
-                    aos_hub_native::webhook::deliver_due_pass(&db, &http, secrets.as_ref())
-                        .await;
+                    aos_hub_native::webhook::deliver_due_pass(&db, &http, secrets.as_ref()).await;
                 }
             },
         );
@@ -1143,7 +1130,8 @@ fn validate_hybrid_origin_host(
             && origin.password().is_none(),
         "hybrid Native origin URL must be an HTTPS origin"
     );
-    let configured_external = external_url.context("hybrid serving requires an HTTPS external URL")?;
+    let configured_external =
+        external_url.context("hybrid serving requires an HTTPS external URL")?;
     let public = url::Url::parse(configured_external).context("parsing the hybrid public URL")?;
     anyhow::ensure!(
         origin.origin() != public.origin(),
@@ -1214,18 +1202,17 @@ async fn open_database_and_keyring(
     let route_reservation_keys_path = match route_reservation_keys_file {
         Some(path) => path,
         None if dev => serve_helpers::ensure_dev_route_reservation_keys(&root)?,
-        None => anyhow::bail!(
-            "HUB_ROUTE_RESERVATION_KEYS_FILE is required for route management"
-        ),
+        None => anyhow::bail!("HUB_ROUTE_RESERVATION_KEYS_FILE is required for route management"),
     };
     let route_reservation_keys = String::from_utf8(
-        aos_hub_native::auth::seal::read_secret_file(&route_reservation_keys_path)
-            .with_context(|| {
+        aos_hub_native::auth::seal::read_secret_file(&route_reservation_keys_path).with_context(
+            || {
                 format!(
                     "reading route reservation keyring at {}",
                     route_reservation_keys_path.display()
                 )
-            })?,
+            },
+        )?,
     )
     .context("route reservation keyring is not UTF-8")?;
     let route_reservation_keyring = Arc::new(
@@ -1239,7 +1226,12 @@ async fn open_database_and_keyring(
         .await
         .context("route reservation keyring cannot open this database")?;
     let seed_reservation_keys = route_reservation_keyring.snapshot()?;
-    Ok((db, image_snapshots, route_reservation_keyring, seed_reservation_keys))
+    Ok((
+        db,
+        image_snapshots,
+        route_reservation_keyring,
+        seed_reservation_keys,
+    ))
 }
 
 fn resolve_tls_config(
@@ -1250,8 +1242,8 @@ fn resolve_tls_config(
 ) -> Result<Option<(PathBuf, PathBuf, String)>> {
     match (tls_certificate_file, tls_private_key_file) {
         (Some(certificate), Some(private_key)) => {
-            let public_url = url::Url::parse(external_url)
-                .context("parsing the native TLS external URL")?;
+            let public_url =
+                url::Url::parse(external_url).context("parsing the native TLS external URL")?;
             anyhow::ensure!(
                 public_url.scheme() == "https",
                 "native TLS requires an https external URL"
@@ -1484,7 +1476,10 @@ async fn prune_expired_oidc_flows(db: &Database) {
 }
 
 /// Index every registered registry, logging failures without aborting.
-pub(crate) async fn index_all(db: &Database, surfaces: &dyn aos_hub_service::fetch::SurfaceProvider) {
+pub(crate) async fn index_all(
+    db: &Database,
+    surfaces: &dyn aos_hub_service::fetch::SurfaceProvider,
+) {
     let registries = match db.list_registries().await {
         Ok(regs) => regs,
         Err(err) => {
@@ -1523,3 +1518,36 @@ pub(crate) async fn index_all(db: &Database, surfaces: &dyn aos_hub_service::fet
     }
 }
 
+/// Reports whether a database URL selects a shared multi-replica SQL backend
+/// that must coordinate publications through `DatabasePublishLease`.
+pub(crate) fn uses_database_publish_lease(database_url: Option<&str>) -> bool {
+    database_url.is_some_and(|url| {
+        url.starts_with("postgres://")
+            || url.starts_with("postgresql://")
+            || url.starts_with("mysql://")
+            || url.starts_with("mariadb://")
+    })
+}
+
+#[cfg(test)]
+mod publish_lease_wiring_tests {
+    use super::uses_database_publish_lease;
+
+    #[test]
+    fn shared_sql_backends_wire_database_publish_lease() {
+        assert!(uses_database_publish_lease(Some(
+            "postgres://hub@db.internal/aos"
+        )));
+        assert!(uses_database_publish_lease(Some(
+            "postgresql://hub@db.internal/aos"
+        )));
+        assert!(uses_database_publish_lease(Some(
+            "mysql://hub@db.internal/aos"
+        )));
+        assert!(uses_database_publish_lease(Some(
+            "mariadb://hub@db.internal/aos"
+        )));
+        assert!(!uses_database_publish_lease(Some("sqlite:///tmp/hub.db")));
+        assert!(!uses_database_publish_lease(None));
+    }
+}

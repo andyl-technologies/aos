@@ -1,14 +1,14 @@
 //! Cache write-ticket admission, multipart part tracking, recovery, and completion.
 
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result, bail};
 
 use crate::backend::{CheckedStatement, Statement};
-use crate::db::{validate_key_bytes, Database};
+use crate::db::{Database, validate_key_bytes};
 use crate::value::Row;
 
 use super::types::{
-    quota_reservation_statements, validate_stable_key, CacheWriteTicketRecord,
-    WriteObjectIdentity, WriteTicketPartRecord,
+    CacheWriteTicketRecord, WriteObjectIdentity, WriteTicketPartRecord,
+    quota_reservation_statements, validate_stable_key,
 };
 
 impl Database {
@@ -1122,12 +1122,12 @@ impl Database {
                     require_same_part_body(&existing, part_size, body_digest)?;
                     if let Ok(Some(ticket)) = self.cache_write_ticket(ticket_id).await
                         && ticket.state == "active"
-                            && ticket.resource_version >= expected_version
-                            && ticket.uploaded_size >= existing.admitted_size
-                            && ticket.uploaded_size <= ticket.declared_size
-                        {
-                            return Ok(ticket);
-                        }
+                        && ticket.resource_version >= expected_version
+                        && ticket.uploaded_size >= existing.admitted_size
+                        && ticket.uploaded_size <= ticket.declared_size
+                    {
+                        return Ok(ticket);
+                    }
                 }
             }
             return Err(error);
@@ -1498,17 +1498,18 @@ impl Database {
                         = cache_write_tickets.write_credential_generation
                      WHERE placement.id = cache_write_tickets.placement_id
                        AND placement.cache_id = cache_write_tickets.cache_id
-                       AND placement.resource_version
-                         = cache_write_tickets.placement_resource_version
-                       AND placement.write_spec_version
-                         = cache_write_tickets.placement_write_spec_version
                        AND placement.binding_id
                          = cache_write_tickets.binding_id
-                       AND placement.authority_observed_binding_write_revision
-                         = cache_write_tickets.binding_write_revision
-                       AND binding.resource_version
-                         = cache_write_tickets.binding_resource_version
-                       AND credential.validation_state = 'valid')",
+                       AND (?4 = 1 OR (
+                         placement.resource_version
+                           = cache_write_tickets.placement_resource_version
+                         AND placement.write_spec_version
+                           = cache_write_tickets.placement_write_spec_version
+                         AND placement.authority_observed_binding_write_revision
+                           = cache_write_tickets.binding_write_revision
+                         AND binding.resource_version
+                           = cache_write_tickets.binding_resource_version
+                         AND credential.validation_state = 'valid')))",
                 vals![ticket_id, expected_version, now, i64::from(held_positive)],
             )
             .expecting(1),
@@ -1989,4 +1990,3 @@ pub(super) fn require_same_part_body(
     }
     Ok(())
 }
-
