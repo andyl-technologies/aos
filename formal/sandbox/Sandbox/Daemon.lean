@@ -210,7 +210,7 @@ def procedure (ctx : Context) : Wire.Request → List Effect
   | .remove id =>
     [.lockHost, .lock id, .check .authorize, .check .unattached, .audit,
      .call (.rootfsDestroy id), .reply]
-  | .status _ | .access _ | .stats _ | .wait _ | .snapshots _ | .exports _ =>
+  | .status _ | .access _ | .stats _ | .wait _ | .snapshots _ | .exports _ | .sessions _ =>
     [.check .authorize, .audit, .reply]
   | .logs id | .events id => [.check .authorize, .audit, .call (.logs id), .reply]
   | .exec id _ | .job id _ _ => [.lock id, .check .authorize, .audit, .call (.execRun id), .reply]

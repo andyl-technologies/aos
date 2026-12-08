@@ -125,6 +125,12 @@ aos sandbox cache clear dev
 aos sandbox logs dev --lines 50 --json-lines
 aos sandbox events dev --audit-only --json-lines
 
+# Share a sandbox with another host user (optionally defaulting their sessions to a guest account;
+# host identities stay strictly host-side and are never visible inside the sandbox)
+aos sandbox share dev user:bob=operator --as sandbox
+aos sandbox access dev
+aos sandbox sessions dev
+
 # Send named signals to detached jobs
 aos sandbox job kill dev 1 --signal TERM
 ```

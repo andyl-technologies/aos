@@ -16,13 +16,14 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use aos_sandbox_core::addr::format_dotted;
 use aos_sandbox_core::alloc::{host_uid, project_id};
 use aos_sandbox_core::authz::{
-    Grant, Peer, Response, is_admin, is_host, may_create, may_operate, rank_of,
+    Grant, Peer, Response, Subject, is_admin, is_host, may_create, may_operate, rank_of,
 };
 use aos_sandbox_core::daemon::admit;
 use aos_sandbox_core::firewall::{egress, host_in, install as fw_install, remove as fw_remove};
@@ -46,11 +47,11 @@ use crate::ipc::{FrameError, read_json_frame, write_json_frame};
 use crate::state::{
     LoadedSandbox, Meta, allocate_free_slot, detect_residue_with_units, existing_summaries,
     list_named_entries, list_sandbox_dir_ids, list_sandboxes, load_host_policy, load_sandbox,
-    peek_next_id, take_next_id, write_access, write_meta, write_spec,
+    peek_next_id, take_next_id, write_access, write_access_with_mappings, write_meta, write_spec,
 };
 use crate::sys::{
-    FileLock, atomic_write_file, lchown_path, lookup_user, open_under_allowed_roots_as_user,
-    peer_cred,
+    FileLock, atomic_write_file, lchown_path, lookup_groupname, lookup_user, lookup_username,
+    open_under_allowed_roots_as_user, peer_cred,
 };
 use crate::systemd::SystemdClient;
 use crate::terrane_bridge::{
@@ -370,14 +371,20 @@ async fn handle_connection(
                             }
                         });
                     if show_all || directly_related || !is_admin(&authz_pol, &peer) {
-                        entries.push(json!({
+                        let mut entry = json!({
                             "id": id,
                             "name": sbx.spec.name,
                             "owner": sbx.meta.owner,
                             "phase": phase.as_str(),
                             "slot": sbx.meta.slot,
                             "busy": FileLock::is_busy(Path::new(&Item::Lock.path(id))),
-                        }));
+                        });
+                        if let Some(owner_name) = lookup_username(sbx.meta.owner)
+                            && let Some(obj) = entry.as_object_mut()
+                        {
+                            obj.insert("ownerName".to_string(), json!(owner_name));
+                        }
+                        entries.push(entry);
                     }
                 }
             }
@@ -742,6 +749,9 @@ async fn handle_connection(
                 .unwrap_or_default();
             obj.insert("version".to_string(), json!(1));
             obj.insert("result".to_string(), json!("ok"));
+            if let Some(owner_name) = lookup_username(sbx.meta.owner) {
+                obj.insert("ownerName".to_string(), json!(owner_name));
+            }
             obj.insert("network".to_string(), sbx.spec.network.to_json());
             obj.insert("spec".to_string(), sbx.spec.to_json());
             obj.insert(
@@ -793,6 +803,37 @@ async fn handle_connection(
                 );
                 return Ok(());
             }
+            let enriched_grants: Vec<Value> = sbx
+                .access
+                .iter()
+                .map(|grant| {
+                    let mut val = grant_to_json(grant);
+                    if let Some(obj) = val.as_object_mut() {
+                        let subj_name = match grant.subject {
+                            Subject::User(u) => lookup_username(u),
+                            Subject::Group(g) => lookup_groupname(g),
+                        };
+                        if let Some(name) = subj_name {
+                            obj.insert("subjectName".to_string(), json!(name));
+                        }
+                        if let Some(guest_user) = sbx.guest_users.get(&grant.subject) {
+                            obj.insert("guestUser".to_string(), json!(guest_user));
+                        }
+                    }
+                    val
+                })
+                .collect();
+            let mut body = json!({
+                "version": 1,
+                "result": "ok",
+                "owner": sbx.meta.owner,
+                "grants": enriched_grants,
+            });
+            if let Some(owner_name) = lookup_username(sbx.meta.owner)
+                && let Some(obj) = body.as_object_mut()
+            {
+                obj.insert("ownerName".to_string(), json!(owner_name));
+            }
             let reply = audit_and_reply(
                 config,
                 AuditRecord {
@@ -804,11 +845,84 @@ async fn handle_connection(
                     created: None,
                     detail: None,
                 },
+                body,
+            );
+            let _ = write_json_frame(&mut stream, &reply);
+        }
+
+        Request::Sessions(id) => {
+            let Some(_lock) = FileLock::lock_existing_dir_shared(Path::new(&Item::Lock.path(id)))
+                .map_err(|e| format!("lock {id}: {e}"))?
+            else {
+                send_simple_audited(
+                    config,
+                    &mut stream,
+                    "sessions",
+                    Some(id),
+                    &peer,
+                    cred.pid,
+                    WireResult::Decided(Response::NotFound),
+                );
+                return Ok(());
+            };
+            let Some(sbx) = load_sandbox(id).map_err(|e| format!("load {id}: {e}"))? else {
+                send_simple_audited(
+                    config,
+                    &mut stream,
+                    "sessions",
+                    Some(id),
+                    &peer,
+                    cred.pid,
+                    WireResult::Decided(Response::NotFound),
+                );
+                return Ok(());
+            };
+            let obs = systemd.observe_unit(&unit(id)).await;
+            let phase = observe_phase(true, obs.unit_state());
+            let rec = sbx.authz_record(phase);
+            if !may_operate(&authz_pol, &peer, &rec, Op::View) {
+                send_simple_audited(
+                    config,
+                    &mut stream,
+                    "sessions",
+                    Some(id),
+                    &peer,
+                    cred.pid,
+                    WireResult::Decided(Response::Denied),
+                );
+                return Ok(());
+            }
+            let sessions = if phase == Phase::Running {
+                let live_guest: Vec<Value> = match run_helper(
+                    config,
+                    &HelperCall::ExecRun(id),
+                    &json!({"do": "sessions"}),
+                    None,
+                ) {
+                    Ok(stdout) => serde_json::from_str::<Vec<Value>>(&stdout).unwrap_or_default(),
+                    Err(_) => Vec::new(),
+                };
+                let root_path = PathBuf::from(Runtime::Root.path(id));
+                session_registry().merge_live_sessions(id, &root_path, &live_guest)
+            } else {
+                session_registry().clear_sandbox(id);
+                Vec::new()
+            };
+            let reply = audit_and_reply(
+                config,
+                AuditRecord {
+                    verb: "sessions".to_string(),
+                    sandbox: Some(id),
+                    peer_uid: peer.uid,
+                    peer_pid: cred.pid,
+                    result: WireResult::Decided(Response::Ok),
+                    created: None,
+                    detail: None,
+                },
                 json!({
                     "version": 1,
                     "result": "ok",
-                    "owner": sbx.meta.owner,
-                    "grants": sbx.access.iter().map(grant_to_json).collect::<Vec<_>>(),
+                    "sessions": sessions,
                 }),
             );
             let _ = write_json_frame(&mut stream, &reply);
@@ -1219,6 +1333,30 @@ async fn handle_connection(
                 );
                 return Ok(());
             }
+            let mut guest_users = BTreeMap::new();
+            if let Some(raw_grants) = raw_req.get("grants").and_then(Value::as_array) {
+                for entry in raw_grants {
+                    if let Ok(parsed_grant) = aos_sandbox_core::wire::parse_grant_json(entry)
+                        && let Some(guest) = entry.get("guestUser").and_then(Value::as_str)
+                    {
+                        if !(aos_sandbox_core::text::valid_name(guest)
+                            || aos_sandbox_core::text::parse_number(guest).is_some())
+                        {
+                            send_simple_audited(
+                                config,
+                                &mut stream,
+                                "share",
+                                Some(id),
+                                &peer,
+                                cred.pid,
+                                WireResult::Invalid,
+                            );
+                            return Ok(());
+                        }
+                        guest_users.insert(parsed_grant.subject, guest.to_string());
+                    }
+                }
+            }
             if write_audit(
                 &config.audit_socket,
                 &AuditRecord {
@@ -1237,7 +1375,7 @@ async fn handle_connection(
                     write_json_frame(&mut stream, &json!({"version": 1, "result": "unavailable"}));
                 return Ok(());
             }
-            if let Err(err) = write_access(id, &grants) {
+            if let Err(err) = write_access_with_mappings(id, &grants, &guest_users) {
                 let _ = write_json_frame(
                     &mut stream,
                     &json!({"version": 1, "result": "failed", "step": "share", "message": err.to_string()}),
@@ -2949,13 +3087,27 @@ async fn handle_exec(
     }
 
     let root_path = PathBuf::from(Runtime::Root.path(id));
-    let user_name = raw_req.get("user_name").and_then(Value::as_str);
+    let mut effective_command = command;
+    let mut user_name: Option<String> = raw_req
+        .get("user_name")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    if user_name.is_none()
+        && effective_command.user.is_none()
+        && let Some(mapped) = sbx.mapped_guest_user(peer)
+    {
+        if let Ok(uid_num) = mapped.parse::<u32>() {
+            effective_command.user = Some(uid_num);
+        } else {
+            user_name = Some(mapped.to_string());
+        }
+    }
     let group_name = raw_req.get("group_name").and_then(Value::as_str);
     let resolved = match resolve_guest_identity_from_root(
         &root_path,
         &sbx.spec,
-        &command,
-        user_name,
+        &effective_command,
+        user_name.as_deref(),
         group_name,
     ) {
         Ok(res) => res,
@@ -2992,7 +3144,7 @@ async fn handle_exec(
     {
         select_login_shell_argv(&resolved.account.shell)
     } else {
-        command.argv.clone()
+        effective_command.argv.clone()
     };
 
     if write_audit(
@@ -3014,7 +3166,7 @@ async fn handle_exec(
     }
 
     let term = raw_req.get("term").and_then(Value::as_str);
-    let mut env_pairs = environment(&sbx.spec, &resolved.account, &command, term);
+    let mut env_pairs = environment(&sbx.spec, &resolved.account, &effective_command, term);
     let mut insert_default_env = |key: &str, val: String| {
         if !env_pairs.iter().any(|(k, _)| k == key) {
             env_pairs.push((key.to_string(), EnvValue::Literal(val)));
@@ -3023,7 +3175,7 @@ async fn handle_exec(
     insert_default_env("AOS_SANDBOX_NAME", sbx.spec.name.clone());
     insert_default_env("AOS_SANDBOX_ID", id.to_string());
     let user_runtime_dir = format!("/run/user/{}", resolved.uid);
-    if command.tty || root_path.join(user_runtime_dir.trim_start_matches('/')).is_dir() {
+    if effective_command.tty || root_path.join(user_runtime_dir.trim_start_matches('/')).is_dir() {
         insert_default_env("XDG_RUNTIME_DIR", user_runtime_dir);
     }
 
@@ -3035,26 +3187,46 @@ async fn handle_exec(
         })
         .collect();
 
+    let session_id = if !effective_command.detach {
+        session_registry().record_attached(
+            id,
+            HostSessionMeta {
+                host_uid: peer.uid,
+                host_user: lookup_username(peer.uid),
+                guest_uid: resolved.uid,
+                guest_user: resolved.account.name.clone(),
+                tty: effective_command.tty,
+                command: argv.join(" "),
+                started_at: SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map_or(0, |d| d.as_secs()),
+            },
+        )
+    } else {
+        0
+    };
+
     let job = json!({
         "do": "spawn",
         "argv": argv,
         "env": env_entries,
-        "cwd": workdir(&sbx.spec, &command),
+        "cwd": workdir(&sbx.spec, &effective_command),
         "uid": resolved.uid,
         "gid": resolved.gid,
         "groups": resolved.groups,
-        "tty": command.tty,
+        "sessionId": session_id,
+        "tty": effective_command.tty,
         "rows": raw_req.get("rows").and_then(Value::as_u64).unwrap_or(24),
         "cols": raw_req.get("cols").and_then(Value::as_u64).unwrap_or(80),
         "term": term.unwrap_or("xterm-256color"),
-        "detach": command.detach,
-        "limit": command.limit,
+        "detach": effective_command.detach,
+        "limit": effective_command.limit,
         "timeout": raw_req.get("timeout").and_then(Value::as_u64),
         "stdoutLimit": raw_req.get("stdout_limit").and_then(Value::as_u64),
         "stderrLimit": raw_req.get("stderr_limit").and_then(Value::as_u64),
     });
 
-    if command.detach {
+    if effective_command.detach {
         match run_helper(
             config,
             &HelperCall::ExecRun(id),
@@ -5694,6 +5866,126 @@ pub fn select_login_shell_argv(account_shell: &str) -> Vec<String> {
         return vec!["/bin/sh".to_string(), "-i".to_string()];
     }
     vec![trimmed.to_string(), "-l".to_string()]
+}
+
+#[derive(Debug, Clone)]
+struct HostSessionMeta {
+    host_uid: u32,
+    host_user: Option<String>,
+    guest_uid: u32,
+    guest_user: String,
+    tty: bool,
+    command: String,
+    started_at: u64,
+}
+
+struct SessionRegistry {
+    next_id: AtomicU64,
+    by_sandbox: Mutex<BTreeMap<u64, BTreeMap<u64, HostSessionMeta>>>,
+}
+
+impl SessionRegistry {
+    fn new() -> Self {
+        Self {
+            next_id: AtomicU64::new(1),
+            by_sandbox: Mutex::new(BTreeMap::new()),
+        }
+    }
+
+    fn record_attached(&self, sandbox_id: u64, meta: HostSessionMeta) -> u64 {
+        let session_id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        if let Ok(mut guard) = self.by_sandbox.lock() {
+            guard
+                .entry(sandbox_id)
+                .or_default()
+                .insert(session_id, meta);
+        }
+        session_id
+    }
+
+    fn clear_sandbox(&self, sandbox_id: u64) {
+        if let Ok(mut guard) = self.by_sandbox.lock() {
+            guard.remove(&sandbox_id);
+        }
+    }
+
+    fn merge_live_sessions(
+        &self,
+        sandbox_id: u64,
+        root_path: &Path,
+        live_guest: &[Value],
+    ) -> Vec<Value> {
+        let live_ids: std::collections::BTreeSet<u64> = live_guest
+            .iter()
+            .filter_map(|v| v.get("sessionId").and_then(Value::as_u64))
+            .filter(|&sid| sid > 0)
+            .collect();
+
+        let host_snapshot: BTreeMap<u64, HostSessionMeta> =
+            if let Ok(mut guard) = self.by_sandbox.lock() {
+                if let Some(map) = guard.get_mut(&sandbox_id) {
+                    map.retain(|sid, _| live_ids.contains(sid));
+                    map.clone()
+                } else {
+                    BTreeMap::new()
+                }
+            } else {
+                BTreeMap::new()
+            };
+
+        let passwd = parse_guest_passwd(root_path);
+        let mut out = Vec::with_capacity(live_guest.len());
+        for entry in live_guest {
+            let sid = entry.get("sessionId").and_then(Value::as_u64).unwrap_or(0);
+            let pid = entry.get("pid").and_then(Value::as_i64).unwrap_or(0);
+            if let Some(meta) = host_snapshot.get(&sid) {
+                out.push(json!({
+                    "sessionId": sid,
+                    "pid": pid,
+                    "hostUid": meta.host_uid,
+                    "hostUser": meta.host_user,
+                    "guestUid": meta.guest_uid,
+                    "guestUser": meta.guest_user,
+                    "tty": meta.tty,
+                    "command": meta.command,
+                    "startedAt": meta.started_at,
+                }));
+            } else {
+                let guest_uid = entry
+                    .get("uid")
+                    .and_then(Value::as_u64)
+                    .and_then(|u| u32::try_from(u).ok())
+                    .unwrap_or(0);
+                let guest_user = passwd
+                    .iter()
+                    .find(|p| p.uid == guest_uid)
+                    .map_or_else(|| default_account(guest_uid).name, |p| p.name.clone());
+                let tty = entry.get("tty").and_then(Value::as_bool).unwrap_or(false);
+                let command = entry
+                    .get("command")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                out.push(json!({
+                    "sessionId": sid,
+                    "pid": pid,
+                    "hostUid": Value::Null,
+                    "hostUser": Value::Null,
+                    "guestUid": guest_uid,
+                    "guestUser": guest_user,
+                    "tty": tty,
+                    "command": command,
+                    "startedAt": Value::Null,
+                }));
+            }
+        }
+        out
+    }
+}
+
+fn session_registry() -> &'static SessionRegistry {
+    static REGISTRY: OnceLock<SessionRegistry> = OnceLock::new();
+    REGISTRY.get_or_init(SessionRegistry::new)
 }
 
 fn default_account(uid: u32) -> Account {

@@ -120,12 +120,13 @@ fn execute_invocation(sock_path: &Path, inv: &Invocation) -> Result<i32, (i32, S
                 );
             } else if let Some(arr) = reply.get("sandboxes").and_then(Value::as_array) {
                 for s in arr {
+                    let owner = format_owner(&s["owner"], s.get("ownerName").and_then(Value::as_str));
                     println!(
                         "{}\t{}\t{}\towner={}\tslot={}",
                         s["id"],
                         s["name"].as_str().unwrap_or(""),
                         s["phase"].as_str().unwrap_or(""),
-                        s["owner"],
+                        owner,
                         s["slot"],
                     );
                 }
@@ -247,7 +248,7 @@ fn execute_invocation(sock_path: &Path, inv: &Invocation) -> Result<i32, (i32, S
             Ok(code)
         }
 
-        ["status"] | ["stats"] | ["access"] | ["store", "list"] | ["net", "show"] => {
+        ["status"] | ["stats"] | ["access"] | ["sessions"] | ["store", "list"] | ["net", "show"] => {
             let id = resolve_sandbox_id(sock_path, &inv.args[0])?;
             let reply = rpc_simple(
                 sock_path,
@@ -286,6 +287,7 @@ fn execute_invocation(sock_path: &Path, inv: &Invocation) -> Result<i32, (i32, S
                 (["status"], false) => print_status_human(&reply),
                 (["stats"], false) => print_stats_human(&reply),
                 (["access"], false) => print_access_human(&reply),
+                (["sessions"], false) => print_sessions_human(&reply),
                 _ => {
                     println!(
                         "{}",
@@ -652,6 +654,7 @@ fn execute_invocation(sock_path: &Path, inv: &Invocation) -> Result<i32, (i32, S
             let grant_arg = parse_grant(&inv.args[1])
                 .ok_or_else(|| (2, format!("invalid grant `{}`", inv.args[1])))?;
             let new_grant = resolve_grant_arg(&grant_arg)?;
+            let guest_as = flag_value(inv, "as").map(str::to_string);
             let access_reply = rpc_simple(
                 sock_path,
                 &json!({"version": 1, "do": "access", "sandbox": id}),
@@ -660,18 +663,35 @@ fn execute_invocation(sock_path: &Path, inv: &Invocation) -> Result<i32, (i32, S
             if code != 0 {
                 return Ok(code);
             }
-            let mut grants: Vec<aos_sandbox_core::authz::Grant> = access_reply
+            let mut grants_json: Vec<Value> = access_reply
                 .get("grants")
                 .and_then(Value::as_array)
                 .into_iter()
                 .flatten()
-                .filter_map(|v| aos_sandbox_core::wire::parse_grant_json(v).ok())
+                .filter_map(|v| {
+                    let g = aos_sandbox_core::wire::parse_grant_json(v).ok()?;
+                    if g.subject == new_grant.subject {
+                        return None;
+                    }
+                    let mut out = grant_to_json(&g);
+                    if let Some(gu) = v.get("guestUser").and_then(Value::as_str)
+                        && let Some(obj) = out.as_object_mut()
+                    {
+                        obj.insert("guestUser".to_string(), json!(gu));
+                    }
+                    Some(out)
+                })
                 .collect();
-            grants.retain(|g| g.subject != new_grant.subject);
-            grants.push(new_grant);
+            let mut new_val = grant_to_json(&new_grant);
+            if let Some(gu) = guest_as
+                && let Some(obj) = new_val.as_object_mut()
+            {
+                obj.insert("guestUser".to_string(), json!(gu));
+            }
+            grants_json.push(new_val);
             let reply = rpc_simple(
                 sock_path,
-                &json!({"version": 1, "do": "share", "sandbox": id, "grants": grants.iter().map(grant_to_json).collect::<Vec<_>>()}),
+                &json!({"version": 1, "do": "share", "sandbox": id, "grants": grants_json}),
             )?;
             check_reply(&reply)
         }
@@ -701,17 +721,28 @@ fn execute_invocation(sock_path: &Path, inv: &Invocation) -> Result<i32, (i32, S
             if code != 0 {
                 return Ok(code);
             }
-            let mut grants: Vec<aos_sandbox_core::authz::Grant> = access_reply
+            let grants_json: Vec<Value> = access_reply
                 .get("grants")
                 .and_then(Value::as_array)
                 .into_iter()
                 .flatten()
-                .filter_map(|v| aos_sandbox_core::wire::parse_grant_json(v).ok())
+                .filter_map(|v| {
+                    let g = aos_sandbox_core::wire::parse_grant_json(v).ok()?;
+                    if g.subject == target_subject {
+                        return None;
+                    }
+                    let mut out = grant_to_json(&g);
+                    if let Some(gu) = v.get("guestUser").and_then(Value::as_str)
+                        && let Some(obj) = out.as_object_mut()
+                    {
+                        obj.insert("guestUser".to_string(), json!(gu));
+                    }
+                    Some(out)
+                })
                 .collect();
-            grants.retain(|g| g.subject != target_subject);
             let reply = rpc_simple(
                 sock_path,
-                &json!({"version": 1, "do": "share", "sandbox": id, "grants": grants.iter().map(grant_to_json).collect::<Vec<_>>()}),
+                &json!({"version": 1, "do": "share", "sandbox": id, "grants": grants_json}),
             )?;
             check_reply(&reply)
         }
@@ -1841,10 +1872,20 @@ fn print_limits_human(reply: &Value) {
     }
 }
 
+fn format_owner(id: &Value, name: Option<&str>) -> String {
+    match name {
+        Some(n) if !n.is_empty() => format!("{n}({id})"),
+        _ => id.to_string(),
+    }
+}
+
 fn print_status_human(reply: &Value) {
     println!("id:\t\t{}", reply["id"]);
     println!("name:\t\t{}", reply["name"].as_str().unwrap_or(""));
-    println!("owner:\t\t{}", reply["owner"]);
+    println!(
+        "owner:\t\t{}",
+        format_owner(&reply["owner"], reply.get("ownerName").and_then(Value::as_str))
+    );
     println!("phase:\t\t{}", reply["phase"].as_str().unwrap_or(""));
     println!("slot:\t\t{}", reply["slot"]);
     println!("address:\t{}", reply["address"].as_str().unwrap_or(""));
@@ -1905,18 +1946,58 @@ fn print_stats_human(reply: &Value) {
 }
 
 fn print_access_human(reply: &Value) {
-    println!("owner:\t{}", reply["owner"]);
+    println!(
+        "owner:\t{}",
+        format_owner(&reply["owner"], reply.get("ownerName").and_then(Value::as_str))
+    );
     if let Some(grants) = reply.get("grants").and_then(Value::as_array) {
         if grants.is_empty() {
             println!("grants:\t(none)");
         } else {
             for g in grants {
                 let kind = g["kind"].as_str().unwrap_or("?");
-                let id = &g["id"];
+                let subj = format_owner(&g["id"], g.get("subjectName").and_then(Value::as_str));
                 let share = g["share"].as_str().unwrap_or("?");
-                println!("grant:\t{kind}:{id}={share}");
+                if let Some(guest_user) = g.get("guestUser").and_then(Value::as_str) {
+                    println!("grant:\t{kind}:{subj}={share} [as {guest_user}]");
+                } else {
+                    println!("grant:\t{kind}:{subj}={share}");
+                }
             }
         }
+    }
+}
+
+fn print_sessions_human(reply: &Value) {
+    let Some(sessions) = reply.get("sessions").and_then(Value::as_array) else {
+        return;
+    };
+    if sessions.is_empty() {
+        println!("(no active sessions)");
+        return;
+    }
+    for s in sessions {
+        let sid = &s["sessionId"];
+        let host = match (
+            s.get("hostUser").and_then(Value::as_str),
+            s.get("hostUid").and_then(Value::as_u64),
+        ) {
+            (Some(name), Some(uid)) => format!("{name}({uid})"),
+            (None, Some(uid)) => uid.to_string(),
+            _ => "unknown".to_string(),
+        };
+        let guest = format_owner(
+            &s["guestUid"],
+            s.get("guestUser").and_then(Value::as_str),
+        );
+        let kind = if s.get("tty").and_then(Value::as_bool).unwrap_or(false) {
+            "tty"
+        } else {
+            "pipe"
+        };
+        let pid = &s["pid"];
+        let cmd = s.get("command").and_then(Value::as_str).unwrap_or("");
+        println!("session={sid}\thost={host}\tguest={guest}\tkind={kind}\tpid={pid}\tcmd={cmd}");
     }
 }
 

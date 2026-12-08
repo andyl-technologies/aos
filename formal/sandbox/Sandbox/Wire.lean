@@ -30,7 +30,7 @@ nothing in the request.
 | `fork` | `sandbox`, `name` | fork |
 | `start` | `sandbox`, `secrets` (name to base64 value) | start |
 | `stop`, `freeze`, `thaw`, `remove` | `sandbox` | the same |
-| `status`, `access`, `logs`, `stats`, `wait`, `snapshots`, `exports`, `events` | `sandbox` | view |
+| `status`, `access`, `logs`, `stats`, `wait`, `snapshots`, `exports`, `sessions`, `events` | `sandbox` | view |
 | `exec` | `sandbox`, `argv`, `env`, `user`, `group`, `workdir`, `tty`, `detach`, `limit` | exec |
 | `job` | `sandbox`, `job`, `action` | job |
 | `dial` | `sandbox`, `port` | dial |
@@ -191,6 +191,7 @@ inductive Request where
   | events (id : Nat)
   | snapshots (id : Nat)
   | exports (id : Nat)
+  | sessions (id : Nat)
   | exec (id : Nat) (command : Command)
   | job (id : Nat) (job : Nat) (action : JobAction)
   | dial (id : Nat) (port : Nat)
@@ -229,6 +230,7 @@ def Request.verb : Request → Text
   | .events _ => t!"events"
   | .snapshots _ => t!"snapshots"
   | .exports _ => t!"exports"
+  | .sessions _ => t!"sessions"
   | .exec .. => t!"exec"
   | .job .. => t!"job"
   | .dial .. => t!"dial"
@@ -252,7 +254,7 @@ def Request.verb : Request → Text
 def verbs : List Text :=
   [t!"list", t!"limits", t!"create", t!"fork", t!"start", t!"stop", t!"freeze", t!"thaw",
    t!"remove", t!"status", t!"access", t!"logs", t!"stats", t!"wait", t!"events", t!"snapshots",
-   t!"exports", t!"exec", t!"job", t!"dial", t!"snapshot", t!"restore", t!"snapshot-delete",
+   t!"exports", t!"sessions", t!"exec", t!"job", t!"dial", t!"snapshot", t!"restore", t!"snapshot-delete",
    t!"roots", t!"attach", t!"detach", t!"export", t!"export-delete", t!"export-view",
    t!"configure", t!"allow", t!"deny", t!"share", t!"cache-clear", t!"repair"]
 
@@ -279,7 +281,7 @@ def Request.kind : Request → Kind
   | .thaw id => .operate id .thaw
   | .remove id => .operate id .remove
   | .status id | .access id | .logs id | .stats id | .wait id | .events id | .snapshots id
-  | .exports id | .exportView id _ => .operate id .view
+  | .exports id | .sessions id | .exportView id _ => .operate id .view
   | .exec id _ => .operate id .exec
   | .job id _ _ => .operate id .job
   | .dial id _ => .operate id .dial
@@ -316,7 +318,7 @@ theorem verbs_surjective (v : Text) (mem : v ∈ verbs) : ∃ r : Request, r.ver
   rcases mem with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl |
     rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl |
     rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl |
-    rfl | rfl | rfl | rfl | rfl
+    rfl | rfl | rfl | rfl | rfl | rfl
   · exact ⟨.list, rfl⟩
   · exact ⟨.limits, rfl⟩
   · exact ⟨.create emptySpec [] false, rfl⟩
@@ -334,6 +336,7 @@ theorem verbs_surjective (v : Text) (mem : v ∈ verbs) : ∃ r : Request, r.ver
   · exact ⟨.events 0, rfl⟩
   · exact ⟨.snapshots 0, rfl⟩
   · exact ⟨.exports 0, rfl⟩
+  · exact ⟨.sessions 0, rfl⟩
   · exact ⟨.exec 0 emptyCmd, rfl⟩
   · exact ⟨.job 0 0 .list, rfl⟩
   · exact ⟨.dial 0 0, rfl⟩
@@ -356,11 +359,11 @@ theorem verbs_surjective (v : Text) (mem : v ∈ verbs) : ∃ r : Request, r.ver
 /-- A request that only reads needs no more than the viewer's role. -/
 theorem read_requests (id : Nat) (name : Text) :
     ∀ request ∈ [Request.status id, .access id, .logs id, .stats id, .wait id, .events id,
-        .snapshots id, .exports id, .exportView id name],
+        .snapshots id, .exports id, .sessions id, .exportView id name],
       request.kind matches .operate _ .view := by
   intro request mem
   simp only [List.mem_cons, List.not_mem_nil, or_false] at mem
-  rcases mem with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl <;> rfl
+  rcases mem with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl <;> rfl
 
 /-! ## Results -/
 
