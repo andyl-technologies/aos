@@ -243,20 +243,17 @@ variable {sys : System σ μ π} {quiet : μ → Bool}
 /-- Decides whether a step is allowed, and says why not. -/
 def check (sys : System σ μ π) (quiet : μ → Bool) (s : State σ π κ) (e : Event μ π κ) :
     Except Refusal Unit :=
-  if Allowed sys quiet s e then .ok () else .error (reason s e)
+  checkWith (Allowed sys quiet) reason s e
 
 /-- A step the check accepts is allowed. -/
 theorem check_sound {s : State σ π κ} {e : Event μ π κ}
-    (accepted : check sys quiet s e = .ok ()) : Allowed sys quiet s e := by
-  unfold check at accepted
-  split at accepted
-  · assumption
-  · cases accepted
+    (accepted : check sys quiet s e = .ok ()) : Allowed sys quiet s e :=
+  checkWith_iff.mp accepted
 
 /-- An allowed step is accepted. -/
 theorem check_complete {s : State σ π κ} {e : Event μ π κ} (allowed : Allowed sys quiet s e) :
-    check sys quiet s e = .ok () := by
-  simp [check, allowed]
+    check sys quiet s e = .ok () :=
+  checkWith_iff.mpr allowed
 
 /-- Replays steps from a state, stopping at the first refusal. -/
 def replay [DecidableEq κ] (sys : System σ μ π) (quiet : μ → Bool) (s : State σ π κ)
@@ -265,8 +262,8 @@ def replay [DecidableEq κ] (sys : System σ μ π) (quiet : μ → Bool) (s : S
 
 /-- Replays steps from a state, recording for each whether it was accepted. A
 refused step changes nothing and the replay continues. -/
-def trace [DecidableEq κ] (sys : System σ μ π) (quiet : μ → Bool) (s : State σ π κ) (events : List (Event μ π κ)) :
-    List (Except Refusal Unit) × State σ π κ :=
+def trace [DecidableEq κ] (sys : System σ μ π) (quiet : μ → Bool) (s : State σ π κ)
+    (events : List (Event μ π κ)) : List (Except Refusal Unit) × State σ π κ :=
   traceWith (check sys quiet) (apply sys) s events
 
 /-- A replay that finishes took only steps of the protocol, so every theorem

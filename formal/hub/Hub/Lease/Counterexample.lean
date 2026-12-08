@@ -136,22 +136,15 @@ theorem no_expiry_stuck :
       (inv := fun v : State Nat Nat Nat =>
         (∃ h, v.holder = some h ∧ h.token = 11) ∧ ∀ a, v.memory a = none) ?_ run ?_
     · rintro v _ ⟨⟨h, hh, tok⟩, forgot⟩ ⟨e, allowed, rfl⟩
-      have idle : ∀ a, holds v a = false := fun a => by simp [holds, forgot a]
+      -- Nobody remembers a token, so no step that compares one is allowed.
+      have idle : ∀ a, ¬ holds v a = true := fun a => by simp [holds, forgot a]
       cases e with
       | acquire a now t =>
         simp [AllowedUnder, Rules.noExpiry, hh] at allowed
-      | renew a now =>
-        have : holds v a = true := allowed
-        rw [idle a] at this
-        cases this
+      | renew a now => exact absurd allowed (idle a)
       | write a now w =>
-        have : holds v a = true := by simpa [AllowedUnder, Rules.noExpiry] using allowed
-        rw [idle a] at this
-        cases this
-      | release a =>
-        have : holds v a = true := allowed
-        rw [idle a] at this
-        cases this
+        exact absurd (by simpa [AllowedUnder, Rules.noExpiry] using allowed) (idle a)
+      | release a => exact absurd allowed (idle a)
       | crash a =>
         refine ⟨⟨h, hh, tok⟩, fun b => ?_⟩
         simp only [apply, Map.erase]

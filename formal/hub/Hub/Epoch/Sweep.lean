@@ -182,7 +182,7 @@ theorem referenced_stored [DecidableEq κ] {s : State (Store ο) (List ο) κ}
 /-- A reference that tries to skip the bump is refused. -/
 theorem quiet_ref_refused (s : State (Store ο) (List ο) κ) (o : ο) :
     check system quiet s (.quiet (.ref o)) = .error .mustBump := by
-  simp [check, Allowed, quiet, reason]
+  simp [check, checkWith, Allowed, quiet, reason]
 
 /-- A store holding object 1, unreferenced. -/
 def example0 : State (Store Nat) (List Nat) Nat := State.initial ⟨[1], []⟩
