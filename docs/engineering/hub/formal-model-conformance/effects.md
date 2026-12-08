@@ -162,26 +162,6 @@ the code and the model, not reproduced on a running system.
 - **Support.** `Inv.reach`, `receipt_answers_retry`.
 - **Kind.** design change.
 
-### EFF-10 The capability probe includes the negative case
-
-- **Requires.** A placement is used for conditional deletion only after a
-  probe that asks the provider to delete the current version on the condition
-  of the previous tag and sees it refuse. The probe ends with an
-  unconditional delete of its own key.
-- **Code today.** The design page
-  `docs/engineering/hub/hybrid/storage-work-protocol.md` describes the
-  negative case as the specification does. The probe implementation was not
-  read.
-- **Status.** reported.
-- **Consequence.** A probe with only the positive case accepts a provider
-  that ignores the condition and deletes whatever is at the key.
-- **Support.** `probe_rejects_ignored`, `probe_accepts_conditional`,
-  `probe_rejects_unsupported`, `probe_leaves_keys`; counterexample
-  `positiveProbe_accepts_ignored`; vectors `store/probe-rejects-ignored`,
-  `store/probe-accepts-conditional`, `store/probe-rejects-unsupported`,
-  `store/ignored-condition-deletes-replacement`.
-- **Kind.** correctness.
-
 ## Receipts, restore, and accounting
 
 ### EFF-7 Receipts are retired; counters never are
@@ -276,6 +256,27 @@ the code and the model, not reproduced on a running system.
 - **Kind.** design change.
 
 ## Conforms
+
+### EFF-10 The capability probe includes the negative case
+
+- **Requires.** A placement is used for conditional deletion only after a
+  probe that asks the provider to delete the current version on the condition
+  of the previous tag and sees it refuse, followed by the positive delete and
+  unconditional cleanup of the probe key on error.
+- **Code today.** `probe_schedule`
+  (`crates/hub/aos-hub-service/src/conditional_delete_probe.rs:272-409`)
+  writes `first` then `second`, runs the negative conditional delete with
+  `first`'s tag against the current version and requires
+  `SurfaceDeleteOutcome::PreconditionFailed` (`:296-314`), runs the positive
+  conditional delete of `second` (`:316-338`), cleans up any exposed `first`
+  version (`:339-370`), and deletes the probe key unconditionally on invalid
+  or transport-error exits (`:383-408`).
+- **Status.** confirmed.
+- **Support.** `probe_rejects_ignored`, `probe_accepts_conditional`,
+  `probe_rejects_unsupported`, `probe_leaves_keys`; vectors
+  `store/probe-rejects-ignored`, `store/probe-accepts-conditional`,
+  `store/probe-rejects-unsupported`,
+  `store/ignored-condition-deletes-replacement`.
 
 ### EFF-12 External conditional DELETE dispatch stays disabled
 

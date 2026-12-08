@@ -29,33 +29,6 @@ there. Item numbers are stable; KER-6 is not in use.
   `route-match/access-lock-down-disables-broad-routes`.
 - **Kind.** design change.
 
-### KER-5 How an ingress assertion meets the surface gate is not traced
-
-- **Requires.** Request-time authorization checks route posture and surface
-  visibility together. Anonymous is served only for an anonymous posture on
-  a public surface. An ingress assertion satisfies the surface's audience
-  only on an external-provider or private-network route that the visibility
-  admits.
-- **Code today.** The route gate `require_route_access`
-  (`crates/hub/aos-hub-service/src/connect.rs:1241`, with
-  `"public" => Ok(())` at `:1280`) and the surface gates
-  `require_registry_stream_read`
-  (`crates/hub/aos-hub-service/src/service/operations/identity/authorization_helpers.rs:188`)
-  and `require_cache_stream_read`
-  (`crates/hub/aos-hub-service/src/service/operations/caches/configuration_helpers.rs:135`)
-  were read: together they refuse an anonymous read of a non-public surface.
-  How an attestation interacts with the surface gate was not traced. The
-  surface gate also lets an instance-level registry (no organization) be
-  read anonymously; the model treats that as visibility public.
-- **Status.** reported.
-- **Consequence.** If an attested request passes the surface gate on a route
-  the visibility does not admit, an ingress assertion widens the surface's
-  audience.
-- **Support.** `anonymous_only_public`, `private_needs_proof`,
-  `inadmissible_needs_principal`, `route_gate_alone_leaks`; vector
-  `route-match/authorize-anonymous-private-refused`.
-- **Kind.** correctness.
-
 ### KER-7 The read path does not consult the route's placement policy
 
 - **Requires.** A read is planned by the route's policy (`pinned`,
@@ -191,22 +164,6 @@ there. Item numbers are stable; KER-6 is not in use.
 
 ## Capability classes and OCI names
 
-### KER-12 OCI repository names, tags, and digests are checked more loosely
-
-- **Requires.** The OCI path grammar fixes the character sets of repository
-  names, tags, and digests, and refuses a path outside them.
-- **Code today.** `parse_oci_path` (`oci.rs:222-282`) rejects only `%`,
-  `\`, and `//` in the name and checks digests where they are used. Route
-  handling otherwise agrees (`crates/hub/aos-hub-service/src/connect.rs:1373-1606`:
-  the instance `/v2` route first, then the longest match; a route without
-  OCI answers 404 `UNSUPPORTED`).
-- **Status.** reported.
-- **Consequence.** A name the specification refuses reaches the registry
-  code; the two runtimes can disagree on it unless both adopt one grammar.
-- **Support.** `parseOci_under_v2`, `oci_refusals`, `admit_spec`; vectors
-  `oci-path/uppercase-name-refused`, `oci-path/short-digest-refused`.
-- **Kind.** design change.
-
 ### KER-13 Two capability classifiers disagree, and the live path uses the other one
 
 - **Requires.** One classification of a surface-relative path into OCI, Nix
@@ -252,20 +209,6 @@ there. Item numbers are stable; KER-6 is not in use.
 - **Kind.** correctness.
 
 ## Retention
-
-### KER-14 Nothing is known to keep the tag of a verified release unique
-
-- **Requires.** Among verified releases with a complete snapshot, a tag
-  names one release, so that selection does not depend on row order.
-- **Code today.** A unique constraint on the tag of a verified release was
-  not found in the schema; the schema was not opened for it.
-- **Status.** reported.
-- **Consequence.** With two usable releases under one tag, an exact-tag
-  selector roots whichever row the query returns first, and a re-index can
-  change what a subscription retains.
-- **Support.** `evaluate_stable`, `lookup_stable`; counterexample
-  `duplicate_tag_unstable`.
-- **Kind.** correctness.
 
 ### KER-16 A stored requirement is not known to be the parser's output on every path
 
@@ -313,7 +256,7 @@ established.
   by bytes and deduplicated and the requirement is canonicalized
   (`retention_helpers.rs:490-515`); the digest is SHA-256 of the JSON text
   (`crates/hub/aos-hub-service/src/service/operations/caches/retention_mutations.rs:55-65`,
-  `crates/hub/aos-hub-db/src/db/gc_topology.rs:8211-8218`). The member
+  `crates/hub/aos-hub-db/src/db/gc_topology/retention.rs:43-46`). The member
   names, the omission of default members, and the key order follow from
   the generated codec's defaults (`crates/hub/aos-hub-api/build.rs:52-54`);
   that output was not executed.
@@ -361,3 +304,33 @@ established.
   (`crates/hub/aos-hub-service/src/service/operations/topology/routes_helpers.rs:435-445`,
   `:941-955`; `crates/hub/aos-hub-db/src/db/topology.rs:946-975`,
   `:3026-3140`, `:3612-3770`).
+- **Request-time route and surface authorization** (formerly `KER-5`,
+  confirmed). `require_route_access`
+  (`crates/hub/aos-hub-service/src/connect.rs:1243-1310`) enforces route
+  posture and ingress attestation verification, while
+  `serve_resolved_delivery` (`connect.rs:1682-1702`) builds
+  `ReadAuthorization` strictly from the `Authorization` header or session
+  cookie (independent of ingress attestation) and enforces surface read
+  authorization through `authorize_delivery_surface_read`
+  (`require_registry_stream_read` / `require_cache_stream_read`), preventing
+  an ingress attestation from bypassing surface visibility
+  (`anonymous_only_public`, `private_needs_proof`,
+  `inadmissible_needs_principal`,
+  `route-match/authorize-anonymous-private-refused`).
+- **Strict OCI path grammar for repository names, tags, and digests**
+  (formerly `KER-12`, confirmed). `parse_oci_path`
+  (`crates/hub/aos-hub-service/src/oci.rs:222-282`) rejects `%`, `\`, and
+  `//`, validates upload identifiers, and delegates repository names, tags,
+  manifest references, and digests to strict `RepositoryName::parse`,
+  `Tag::parse`, `ManifestReference::parse`, and `Sha256Digest::parse` in
+  `crates/artifacts/aos-oci-types/src/reference.rs` (`:28`, `:118`, `:224`)
+  and `crates/artifacts/aos-oci-types/src/digest.rs` (`:45`)
+  (`parseOci_under_v2`, `oci_refusals`, `admit_spec`,
+  `oci-path/uppercase-name-refused`, `oci-path/short-digest-refused`).
+- **Verified release tag uniqueness** (formerly `KER-14`, confirmed). The
+  schema enforces `UNIQUE(registry_id, semver)` on `releases`
+  (`crates/hub/aos-hub-db/src/db/schema.sql:987-998`) and
+  `PRIMARY KEY (release_id)` on `release_artifact_snapshot_heads`
+  (`schema.sql:3120-3130`), guaranteeing `(registry_id, tag)` uniqueness
+  across verified releases with complete snapshots (`evaluate_stable`,
+  `lookup_stable`).

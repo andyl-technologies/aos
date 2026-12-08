@@ -441,25 +441,6 @@ behavior and not the specification's.
   `registry-oci/fence-with-open-session-refused`.
 - **Kind.** lifetime.
 
-### OCI-21 Whether a reservation records the session's uploaded bytes is unexamined
-
-- **Requires.** A session's quota reservation records what the session
-  uploaded: its bytes equal the session's uploaded count in every phase, so
-  the blob row's insert and the ledger's commit name the same size and a
-  finish is never refused over a size. The two conditions that can refuse an
-  inserting finish are a held lock and a missing child.
-- **Code today.** Not examined.
-- **Status.** reported.
-- **Consequence.** If the two counts can differ, a push that uploaded every
-  byte is refused at its finish, or commits a charge that is not the blob's
-  size.
-- **Support.** `Reached.charged`, `Reached.charge_is_uploaded`,
-  `Reached.commit_names_uploaded`, `finish_accepted`, `finish_requires`;
-  vectors `registry-oci/charge-finish-commits-uploaded-bytes`,
-  `registry-oci/charge-finish-with-missing-child-refused`,
-  `registry-oci/charge-finish-under-lock-waits-for-run`.
-- **Kind.** correctness.
-
 Constants: the plan review window of 900 s (`db/oci_gc/mod.rs:69`), the
 placement action lease of 3600 s (`svc/oci_gc_controller.rs:33`), 8 attempts
 (`db/schema.sql:3851`), the completion lease of 900 s, the inventory lease
@@ -489,3 +470,12 @@ row of `oci_registry_purge_fences`.
   (`crates/hub/aos-hub-native/src/main.rs:2088`, `:2948-2959`) assigns each
   native or hybrid replica unique collector and seed identifiers
   (`superseded_refused`, `usable_empty_means_empty`).
+- **Quota reservation tracks uploaded session bytes atomically (formerly
+  `OCI-21`, confirmed).** `Database::append_oci_upload_chunk_checked`
+  (`db/oci_upload.rs:414-605`) atomically increments `org_usage.used_bytes`
+  (`:485-510`), `oci_quota_reservations.reserved_bytes` (`:512-532`), and
+  `oci_upload_sessions.uploaded_size` (`:563-596`) by the chunk size in one
+  `checked_batch` guarded on `uploaded_size = offset` and `resource_version`
+  (`Reached.charged`, `Reached.charge_is_uploaded`,
+  `Reached.commit_names_uploaded`,
+  `registry-oci/charge-finish-commits-uploaded-bytes`).

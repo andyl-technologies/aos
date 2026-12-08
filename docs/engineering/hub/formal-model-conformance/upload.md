@@ -115,6 +115,30 @@ matters.
   `upload-complete/unknown-abort-waits-for-settlement`.
 - **Kind.** lifetime.
 
+### UP-7 Aborted reservation release is best effort and MarkSettled runs unconditionally
+
+- **Requires.** Aborting a session releases the final key's reservation at
+  the per-key guard and confirms that release before recording the session
+  aborted or marking its journal settled.
+- **Code today.** `direct_guard` implements `Operation::ReleaseAborted` with
+  closed-book markers (`guard/state.rs:366-379`, `guard/runtime.rs:271`,
+  `:904-950`), so the guard itself supports explicit abort release. However,
+  `worker/broker.rs:412-439` invokes `release_aborted_reservation` only after
+  the SQL `AbortReport` already marked the session `Aborted`, discards its
+  result (`let _ = crate::direct_guard::release_aborted_reservation(...).await;`
+  at `:425-433`), and then unconditionally calls `Operation::MarkSettled`
+  (`:436-437`), discarding that result as well.
+- **Status.** confirmed.
+- **Consequence.** If `release_aborted_reservation` fails (or `ReadOriginal`
+  fails before reaching it), the session is already terminal `Aborted` in SQL
+  and marked settled in the journal while the final key's guard still holds
+  the reservation, stranding the key until manual recovery.
+- **Support.** `aborted_leaves_nothing`, `key_can_be_freed`,
+  `later_session_can_reserve`, `finalize_needs_evidence`; vectors
+  `upload-complete/abort-before-complete`,
+  `upload-complete/reaped-session-frees-key`.
+- **Kind.** lifetime.
+
 ### UP-8 The staging disposition is recorded best effort
 
 - **Requires.** The staging disposition is evidence for the terminal abort: a
@@ -128,6 +152,30 @@ matters.
 - **Support.** `Local.disposed_accounted`, `committed_accounting`,
   `aborted_leaves_nothing`; vector `upload-complete/staging-leak-recorded`.
 - **Kind.** lifetime.
+
+### UP-10 The upload journal rejects abort-after-freeze even before settlement
+
+- **Requires.** Before the journal is settled (`settled == None`), recording
+  an abort after a freeze is allowed (for example when promotion never began
+  or rolled back); once settled as `Committed` an abort is refused, and once
+  settled as `Aborted` a freeze is refused.
+- **Code today.** `worker/journal.rs` enforces strict mutual exclusion
+  between `complete/v1` and `abort/v1`: `check_retain_abort_allowed`
+  (`worker/journal.rs:165-174`) requires
+  `!has_complete && settled != Some(JournalOutcome::Committed)`, and
+  `resolve_settlement_outcome` (`:184-201`) rejects `(true, true)` as
+  `"direct settlement markers conflict"`. Any `RetainAbort` after `Freeze` is
+  therefore rejected even when `settled == None`, disagreeing with
+  `upload-journal/abort-after-freeze`.
+- **Status.** confirmed.
+- **Consequence.** A session whose manifest was frozen in the journal cannot
+  record an abort in the journal if promotion fails or rolls back before
+  settlement.
+- **Support.** `one_outcome`, `settled_quiet`; vectors
+  `upload-journal/abort-after-freeze`,
+  `upload-journal/committed-refuses-abort`,
+  `upload-journal/freeze-and-abort-exclusive`.
+- **Kind.** correctness.
 
 ### UP-12 The promotion permission is not single use and does not name the row version
 
@@ -243,8 +291,9 @@ matters.
   (`crates/hub/aos-hub-db/src/direct_upload/admission_validation.rs:234-235`).
   The row decides, with a guard readback as confirmation
   (`hub-native/authority.rs:476-488`); abort reads the row only
-  (`db/abort.rs:47-55`); while abort-driven reservation release now exists
-  (`guard/state.rs:366-379`, `guard/runtime.rs:904-950`, formerly `UP-7`),
+  (`db/abort.rs:47-55`); while abort-driven reservation release exists on the
+  guard (`guard/state.rs:366-379`, `guard/runtime.rs:904-950`; see
+  [UP-7](#up-7-aborted-reservation-release-is-best-effort-and-marksettled-runs-unconditionally)),
   no restore reconciliation drives it from the guard's book.
 - **Status.** reported. The guard's abort-release lines were read; the
   rest comes from a survey and a search.
@@ -423,10 +472,5 @@ provider qualification requirement that late parts are refused
 `direct_upload_sessions` (`db/reaper.rs:76-80`); version advancement on
 completion-intent and baseline retention (formerly `UP-1`:
 `crates/hub/aos-hub-db/src/db/direct_upload.rs:355-420`,
-`db/baseline.rs:62-215`); explicit abort reservation release and closed-book
-markers on the per-key guard (formerly `UP-7`: `guard/state.rs:366-379`,
-`guard/runtime.rs:904-950`); settled-and-quiescent cleanup alarm deletion
-(formerly `UP-9`: `worker/journal.rs:113-141`, `worker/storage.rs:144-185`);
-and mutually exclusive `Freeze`, `RetainAbort`, and `MarkSettled` journal
-marker ordering (formerly `UP-10`: `worker/journal.rs:143-201`,
-`worker/storage.rs:300-430`).
+`db/baseline.rs:62-215`); and settled-and-quiescent cleanup alarm deletion
+(formerly `UP-9`: `worker/journal.rs:113-141`, `worker/storage.rs:144-185`).

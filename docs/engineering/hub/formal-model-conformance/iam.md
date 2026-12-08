@@ -227,6 +227,37 @@ no entry.
   `iam-identity/sign-in-link-creates-session`.
 - **Kind.** lifetime.
 
+### IAM-13 Token revocation does not cascade to refresh families and rotation checks token liveness outside its batch
+
+- **Requires.** Revoking a refresh family and revoking its backing credential
+  are coupled in both directions within one transaction, and rotating a
+  refresh token verifies that the backing credential and family are still
+  live inside the same atomic batch that consumes the old refresh credential
+  and inserts its successor.
+- **Code today.** `revoke_refresh_family`
+  (`crates/hub/aos-hub-db/src/db/queries/runtime/coordination_helpers.rs:59-85`)
+  revokes both `refresh_token_families` and its backing `tokens` row in one
+  `checked_batch`. However, `revoke_token`
+  (`crates/hub/aos-hub-db/src/db/queries/identity/tokens_mutations.rs:220-228`)
+  updates only `tokens` and does not cascade to `refresh_token_families`, and
+  `rotate_refresh_token` (`tokens_mutations.rs:386-448`) checks
+  `live_token_auth_by_id` (`:417`) before its `checked_batch` (`:425-448`),
+  which guards only `refresh_tokens` and `refresh_token_families` without
+  re-checking the backing `tokens` row. See also
+  [IAM-33](#iam-33-dependent-rows-are-not-known-to-end-in-the-revoking-transaction).
+- **Status.** confirmed.
+- **Consequence.** A concurrent `revoke_token` that commits between
+  `live_token_auth_by_id` and the rotation batch leaves
+  `refresh_token_families.revoked_at` unset, allowing `rotate_refresh_token`
+  to succeed and mint a fresh refresh credential after the backing token was
+  revoked.
+- **Support.** `revokeFamily_revokes_both`, `family_revocation_final`,
+  `familyDead_denies`, `coupled`, `refused_family_never_rotates`;
+  counterexample `uncoupled_rotates_refused_family`; vectors
+  `iam-joined/revoked-credential-ends-linked-rows`,
+  `iam-joined/uncoupled-product-rotates-refused-family`.
+- **Kind.** correctness.
+
 ### IAM-17 Revoked tokens and refresh families have no reaper
 
 - **Requires.** A row is prunable once it can no longer authorize on any
@@ -488,11 +519,6 @@ for.
   CAS as a possible cloned authenticator
   (`crates/hub/aos-hub-db/src/db/queries/topology/credentials_mutations.rs:77-92`,
   `crates/hub/aos-hub-service/src/auth/webauthn.rs:899-907`, confirmed).
-- **Family revocation revokes its backing login token in one batch** (IAM-13).
-  `revoke_refresh_family` revokes both `refresh_token_families` and its
-  backing `tokens` row in one `checked_batch`
-  (`crates/hub/aos-hub-db/src/db/queries/runtime/coordination_helpers.rs:59-85`,
-  confirmed).
 - **A lost refresh reply is treated as reuse** (IAM-14) and **a lost
   device-delivery reply burns the grant** (IAM-15). Both are reported to
   match the code and are kept deliberately; the exit is a new login.

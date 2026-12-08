@@ -7,7 +7,8 @@ the code and the model, not reproduced on a running system.
 
 What the model does not yet prove for this area is listed under
 [Limits](../formal-model.md#limits). `GT` is
-`crates/hub/aos-hub-db/src/db/gc_topology.rs`, `RP` is `crates/hub/aos-hub-db/src/db/retention_prune.rs`,
+`crates/hub/aos-hub-db/src/db/gc_topology/` (split from the former
+`gc_topology.rs`), `RP` is `crates/hub/aos-hub-db/src/db/retention_prune.rs`,
 `SCHEMA` is `crates/hub/aos-hub-db/src/db/schema.sql`, and `UH` is
 `crates/hub/aos-hub-service/src/service/operations/caches/uploads_helpers.rs`.
 The design pages were not consulted for this area.
@@ -54,18 +55,35 @@ placements, and [multipart uploads](#multipart-uploads).
   `cache-deletion/stale-owner-refused-after-takeover`.
 - **Kind.** lifetime.
 
-### CACHE-8 A NAR job runs once its narinfo jobs are merely terminal
+### CACHE-8 Deletion dependencies enforce NAR-under-narinfo only, not inter-path referrers
 
 - **Requires.** A NAR deletion job is created only when every catalogued
   sharer is tombstoned, waits for the narinfo jobs to succeed, and re-checks
-  at claim that every sharer's narinfo is recorded missing on that placement.
-- **Code today.** The claim guard considers only catalogued objects
-  (`GT:7669-7679`). That a terminal prerequisite of any outcome satisfies the
-  dependency was not confirmed.
-- **Status.** confirmed for the claim guard; reported for the dependency
-  rule.
-- **Consequence.** A NAR is deleted while a narinfo that names it is still
-  served.
+  at claim that every sharer's narinfo is recorded missing on that placement;
+  the same dependency graph orders inter-path dependencies after their
+  referrers and cascades dead prerequisites.
+- **Code today.** NAR-under-narinfo dependencies are enforced in
+  `gc_topology.rs`: plan build inserts `cache_gc_action_dependencies` edges
+  from `phase = 'nar'` to `phase = 'narinfo'` (`GT:3789-3808`), claim
+  selection (`GT:9764-9777`), claim execution (`GT:7406-7418`), and
+  post-success unblocking (`GT:7599-7625`) all require every prerequisite to
+  have `prior.state = 'succeeded'` (`NOT EXISTS (... AND prior.state <>
+  'succeeded')`), and NAR claims also re-check
+  `narinfo_presence.state = 'missing'` (`GT:7424-7434`). When a prerequisite
+  narinfo job is abandoned, its dependent NAR job is moved to `state =
+  'blocked'` (`error_class = 'dependency_abandoned'`, `GT:7883-7901`) rather
+  than becoming claimable. The remaining gap is that
+  `cache_gc_action_dependencies` covers only NAR-under-narinfo edges, leaving
+  inter-path referrer ordering uncovered
+  ([CACHE-22](#cache-22-nothing-orders-a-dependencys-deletion-after-its-referrers),
+  [CACHE-24](#cache-24-top-down-deletion-is-not-in-the-job-graph)), and an
+  abandoned prerequisite leaves dependent jobs `blocked` with `active_slot =
+  1` instead of cascading them dead.
+- **Status.** confirmed.
+- **Consequence.** A NAR is not deleted while a sharer's narinfo is still
+  served, but an abandoned prerequisite leaves dependent NAR jobs blocked
+  indefinitely, and inter-path dependencies can still be deleted before their
+  referrers (`CACHE-22`, `CACHE-24`).
 - **Support.** counterexample `lax_dependency_serves_narinfo_without_nar` and
   `lax_dependency_refused`; `served_narinfo_has_nar`; vectors
   `cache-deletion/abandoned-narinfo-lax-dependency-orphans-narinfo` and
@@ -161,10 +179,12 @@ placements, and [multipart uploads](#multipart-uploads).
   stays. Where a key is not clear no job is created in that apply; the next
   inventory finds the bytes again, and every apply retries the archives of
   existing tombstones.
-- **Code today.** Only the NAR-under-narinfo edge is reported to exist, and
-  a terminal prerequisite is reported to satisfy it; see
-  [CACHE-8](#cache-8-a-nar-job-runs-once-its-narinfo-jobs-are-merely-terminal).
-- **Status.** reported.
+- **Code today.** Only the NAR-under-narinfo edge exists (`GT:3789-3800`),
+  requiring `prior.state = 'succeeded'` and leaving dependents `blocked` when
+  a prerequisite is abandoned (`GT:7883-7901`); inter-path referrer edges and
+  dead-prerequisite cascading are absent; see
+  [CACHE-8](#cache-8-deletion-dependencies-enforce-nar-under-narinfo-only-not-inter-path-referrers).
+- **Status.** confirmed.
 - **Consequence.** With the claim-time check alone, a dependency's job whose
   referrer's deletion was given up can never be claimed and never ends, and
   an inventory may not begin while a deletion job is unfinished. The edge
