@@ -13,9 +13,9 @@
       {
         aos.sandbox.enable = true;
         environment.systemPackages = [
-          pkgs.jq
+          pkgs.gawk
           pkgs.nix
-          pkgs.python3
+          pkgs.socat
         ];
       }
     ];
@@ -25,9 +25,9 @@
   baseImage = "${pkgs.aos-sandbox-base-image}";
   bashPkg = "${pkgs.bash}";
   coreutilsPkg = "${pkgs.coreutils}";
-  jqPkg = "${pkgs.jq}";
+  gawkPkg = "${pkgs.gawk}";
   nixPkg = "${pkgs.nix}";
-  pythonPkg = "${pkgs.python3}";
+  socatPkg = "${pkgs.socat}";
 in
   testing.mkVMTest {
     name = "sandbox-store";
@@ -44,9 +44,9 @@ in
       BASE_IMAGE = ${builtins.toJSON baseImage}
       BASH_PKG = ${builtins.toJSON bashPkg}
       COREUTILS_PKG = ${builtins.toJSON coreutilsPkg}
-      JQ_PKG = ${builtins.toJSON jqPkg}
+      GAWK_PKG = ${builtins.toJSON gawkPkg}
       NIX_PKG = ${builtins.toJSON nixPkg}
-      PYTHON_PKG = ${builtins.toJSON pythonPkg}
+      SOCAT_PKG = ${builtins.toJSON socatPkg}
 
       USERS = {
           "alice": (1000, 100, "100,960", "/var/home/alice"),
@@ -60,8 +60,8 @@ in
               f"/bin/sh -c {shlex.quote(cmd)}"
           )
 
-      def run_as(user, cmd):
-          return vm.succeed(_as_cmd(user, cmd))
+      def run_as(user, cmd, timeout=30):
+          return vm.succeed(_as_cmd(user, cmd), timeout=timeout)
 
       def fail_as(user, cmd):
           return vm.fail(_as_cmd(user, cmd))
@@ -125,14 +125,14 @@ in
 
       vm.wait_until_succeeds("systemctl is-active --quiet aos-sandboxd.service")
 
-      # 2. Create a sandbox with no extra `--root` flags (systemd + nix come from base image).
+      # 2. Create a sandbox with no extra `--root` flags (systemd + nix + apm come from base image).
       sbx_id = int(run_as(
           "alice",
           f"aos-sandbox create alpha --image {shlex.quote(BASE_IMAGE)} "
-          "--disk 128M --memory 384M --cpu 100 --tasks 128",
+          "--disk 256M --memory 512M --cpu 200 --tasks 256",
       ).strip())
       try:
-          run_as("alice", "aos-sandbox start alpha")
+          run_as("alice", "aos-sandbox start alpha", timeout=90)
       except Exception:
           print("=== systemctl status aos-sandbox-1.service ===")
           print(vm.execute("systemctl status aos-sandbox-1.service --no-pager || true")[1])
@@ -184,20 +184,115 @@ in
       assert run_as("alice", "aos-sandbox exec alpha -- cat /home/sandbox/worker.uid").strip() == "1000"
       assert run_as("alice", "aos-sandbox exec alpha -- cat /home/sandbox/worker.gid").strip() == "1000"
 
-      # 3. Closure isolation: `nix` is visible inside `/nix/store`, while `jq` and `python3` are NOT!
-      run_as("alice", "aos-sandbox exec alpha -- nix-store --version")
-      fail_as("alice", f"aos-sandbox exec alpha -- test -e {shlex.quote(JQ_PKG)}")
-      fail_as("alice", f"aos-sandbox exec alpha -- test -e {shlex.quote(PYTHON_PKG)}")
+      # 2d. Native AOS abilities/effects runtime: D-Bus, aos-container-startup, live
+      #     `apm config add` + `apm config apply` (file + user/group + systemd service) + rollback!
+      assert run_as("alice", "aos-sandbox exec alpha -- systemctl is-active dbus.service").strip() == "active"
+      assert run_as("alice", "aos-sandbox exec alpha -- systemctl is-active aos-container-startup.service").strip() == "active"
+      run_as("alice", "aos-sandbox exec alpha -- test -f /run/aos/container-service-ready")
 
-      # 4. Live `store add`: propagate `jq` and its closure into the ALREADY-RUNNING sandbox!
-      run_as("alice", f"aos-sandbox store add alpha {shlex.quote(JQ_PKG)}")
-      jq_out = run_as(
+      native_cfg = textwrap.dedent(f"""
+          {{ ... }}: {{
+            aos.abilities.configuration.operations.file.effects.sandbox-motd.input = {{
+              path = "/etc/sandbox-native-motd";
+              content = "native-abilities-v1\\n";
+              mode = "0644";
+            }};
+            aos.users.groups.appgrp.gid = 2100;
+            aos.users.users.appuser = {{
+              uid = 2100;
+              group = "appgrp";
+              home = "/var/empty";
+              shell = "/bin/bash";
+              description = "Native Abilities Demo User";
+            }};
+            aos.services.demo-echo = {{
+              enable = true;
+              service = "demo-echo";
+              lifecycle = {{
+                description = "Native Abilities Demo Service";
+                execution_model = "oneshot";
+                environment_files = [];
+                condition = [];
+                pre_start = [];
+                start = [
+                  {{
+                    executable = {{
+                      path = "{BASH_PKG}/bin/bash";
+                      arguments = ["-c" "printf 'demo-service-ran\\n' > /run/demo-echo.stamp"];
+                    }};
+                    ignore_failure = false;
+                  }}
+                ];
+                post_start = [];
+                stop = [];
+                post_stop = [];
+                restart = "never";
+                restart_delay_millis = 0;
+                configuration_change_action = "restart";
+                remain_after_exit = true;
+                start_timeout_millis = 30000;
+                stop_timeout_millis = 30000;
+              }};
+              dependencies = {{
+                after = [];
+                before = [];
+                requires = [];
+                wants = [];
+                required_mounts = [];
+              }};
+              isolation = {{
+                privilege = "privileged";
+                filesystem = "host";
+                home_access = "host";
+                network = "host";
+                process_visibility = "host";
+                termination_scope = "all-processes";
+                temporary_directory = "shared";
+                devices = [];
+                host_paths = [];
+                permit_core_dumps = true;
+              }};
+            }};
+          }}
+      """).strip()
+      run_as(
           "alice",
-          f"aos-sandbox exec alpha -- {shlex.quote(JQ_PKG)}/bin/jq -n '{{live: true}}'",
+          f"aos-sandbox exec alpha -- /bin/sh -c {shlex.quote('cat > /tmp/demo.nix << \"NIXEOF\"\n' + native_cfg + '\nNIXEOF')}",
       )
-      assert json.loads(jq_out) == {"live": True}, jq_out
-      # `python3` is still invisible!
-      fail_as("alice", f"aos-sandbox exec alpha -- test -e {shlex.quote(PYTHON_PKG)}")
+      try:
+          run_as("alice", "aos-sandbox exec alpha -- apm config add /tmp/demo.nix --name 10-demo.nix")
+          run_as("alice", "aos-sandbox exec alpha -- apm config apply", timeout=120)
+      except Exception:
+          print("=== guest apm config apply failure diagnostics ===")
+          print(vm.execute(_as_cmd("alice", "aos-sandbox exec alpha -- systemctl status dbus.service aos-container-startup.service --no-pager || true"))[1])
+          print(vm.execute(_as_cmd("alice", "aos-sandbox exec alpha -- journalctl --no-pager -n 80 || true"))[1])
+          raise
+
+      assert run_as("alice", "aos-sandbox exec alpha -- cat /etc/sandbox-native-motd").strip() == "native-abilities-v1"
+      assert run_as("alice", "aos-sandbox exec alpha -- id -u appuser").strip() == "2100"
+      assert run_as("alice", "aos-sandbox exec alpha -- id -g appuser").strip() == "2100"
+      assert run_as("alice", "aos-sandbox exec alpha -- systemctl is-active demo-echo.service").strip() == "active"
+      assert run_as("alice", "aos-sandbox exec alpha -- cat /run/demo-echo.stamp").strip() == "demo-service-ran"
+
+      # Roll back live configuration atomically to generation 1!
+      run_as("alice", "aos-sandbox exec alpha -- apm config rollback --generation 1", timeout=120)
+      fail_as("alice", "aos-sandbox exec alpha -- test -e /etc/sandbox-native-motd")
+      fail_as("alice", "aos-sandbox exec alpha -- systemctl is-active --quiet demo-echo.service")
+
+      # 3. Closure isolation: `nix` is visible inside `/nix/store`, while `gawk` and `socat` are NOT!
+      run_as("alice", "aos-sandbox exec alpha -- nix-store --version")
+      fail_as("alice", f"aos-sandbox exec alpha -- test -e {shlex.quote(GAWK_PKG)}")
+      fail_as("alice", f"aos-sandbox exec alpha -- test -e {shlex.quote(SOCAT_PKG)}")
+
+      # 4. Live `store add`: propagate `gawk` and its closure into the ALREADY-RUNNING sandbox!
+      run_as("alice", f"aos-sandbox store add alpha {shlex.quote(GAWK_PKG)}")
+      gawk_out = run_as(
+          "alice",
+          f"aos-sandbox exec alpha -- {shlex.quote(GAWK_PKG)}/bin/awk 'BEGIN {{ print \"live-ok\" }}'",
+      ).strip()
+      assert gawk_out == "live-ok", gawk_out
+      # `socat` is still invisible!
+      fail_as("alice", f"aos-sandbox exec alpha -- test -e {shlex.quote(SOCAT_PKG)}")
 
       # 5. GC-root safety: add an unrooted host store path, attach to sandbox, run GC -> survives!
       victim = vm.succeed(
@@ -222,9 +317,9 @@ in
       reqs = run_as(
           "alice",
           f"aos-sandbox exec --env HOME=/tmp alpha -- "
-          f"{shlex.quote(NIX_PKG)}/bin/nix-store --query --requisites {shlex.quote(JQ_PKG)}",
+          f"{shlex.quote(NIX_PKG)}/bin/nix-store --query --requisites {shlex.quote(GAWK_PKG)}",
       )
-      assert JQ_PKG in reqs, reqs
+      assert GAWK_PKG in reqs, reqs
 
       #    b) Real multi-derivation `nix-build` as unprivileged `sandbox` user (UID 1000)
       #       talking to in-sandbox `nix-daemon` with `sandbox = true`, `sandbox-fallback = false`,
@@ -288,15 +383,15 @@ in
 
       # 8. Clean SIGRTMIN+3 stop & restart preserves both lower roots and local `/nix/store` builds!
       run_as("alice", "aos-sandbox stop alpha")
-      run_as("alice", "aos-sandbox start alpha")
+      run_as("alice", "aos-sandbox start alpha", timeout=90)
       assert run_as("alice", "aos-sandbox exec alpha -- cat /proc/1/comm").strip() == "systemd"
       assert run_as("alice", "aos-sandbox exec alpha -- systemctl is-system-running").strip() == "running"
       assert run_as("alice", f"aos-sandbox exec alpha -- cat {shlex.quote(built_out)}").strip() == built_content
-      jq_after = run_as(
+      gawk_after = run_as(
           "alice",
-          f"aos-sandbox exec alpha -- {shlex.quote(JQ_PKG)}/bin/jq -n '{{restarted: true}}'",
-      )
-      assert json.loads(jq_after) == {"restarted": True}, jq_after
+          f"aos-sandbox exec alpha -- {shlex.quote(GAWK_PKG)}/bin/awk 'BEGIN {{ print \"restarted-ok\" }}'",
+      ).strip()
+      assert gawk_after == "restarted-ok", gawk_after
       run_as("alice", "aos-sandbox stop alpha")
       run_as("alice", "aos-sandbox remove alpha")
     '';

@@ -1,36 +1,154 @@
 ##! aos-sandbox-base-image — Read-only rootfs directory for AOS local sandboxes
-##! with guest systemd PID 1, multi-user accounts, and in-sandbox nix-daemon.
+##! with guest systemd PID 1, native AOS abilities/APM runtime, multi-user
+##! accounts, and in-sandbox nix-daemon.
 ##!
 ##! Produces a plain read-only merged-usr rootfs directory directly at `$out` so
 ##! its path satisfies `Spec.validStorePath` (`["", "nix", "store", name]`) with
-##! zero EROFS packaging and zero loop devices. The image declares its required
-##! `/nix/store` runtime closures in `/etc/aos-sandbox-roots` (systemd, nix,
-##! bash, coreutils, grep, sed, findutils, util-linux), which Nix tracks
-##! natively and `aos-sbx-store` bind-mounts read-only into each sandbox's local
-##! `/nix/store` while seeding the sandbox-local SQLite Nix DB before guest
-##! systemd boots.
+##! zero EROFS packaging and zero loop devices. Embeds an authenticated native
+##! AOS container deployment bundle (`aos.initSystem.container = true`, built
+##! through `lib.evalPackageModules` and `deployment-bundle.nix`) so sandboxes
+##! activate D-Bus, services, configuration files, users/groups, and hot
+##! runtime updates (`apm config`, `apm switch`, `apm install`, `apm rollback`)
+##! through the exact same abilities/effects engine as bare-metal and
+##! containerized AOS.
 {
+  lib,
+  stdenv,
   mkDerivation,
+  writeTextFile,
+  hostPackages,
+  aos-configuration-provider,
+  aos-filesystem-provider,
+  aos-host-policy,
+  aos-init-provider,
+  aos-package-runtime,
+  apm,
   bash,
+  ca-certificates,
   coreutils,
+  dbus,
   findutils,
+  gcc-libs,
+  glibc,
   grep,
   nix,
   sed,
   systemd,
   util-linux,
 }: let
-  version = "0.2.0";
-  baseRoots = [
-    systemd
-    nix
+  version = "0.3.0";
+
+  packageRoots = lib.uniqueBy builtins.toString [
+    glibc
+    gcc-libs
+    ca-certificates
     bash
     coreutils
+    findutils
     grep
     sed
-    findutils
     util-linux
+    nix
+    systemd
+    dbus
+    apm
+    aos-package-runtime
   ];
+
+  packageModules = lib.uniqueBy builtins.toString (
+    packageRoots
+    ++ [
+      aos-filesystem-provider
+      aos-configuration-provider
+      aos-init-provider
+      aos-host-policy
+    ]
+  );
+
+  startupExecutable = builtins.unsafeDiscardStringContext "${aos-package-runtime}/bin/aos-package-runtime";
+  systemdExecutable = builtins.unsafeDiscardStringContext "${systemd}/lib/systemd/systemd";
+
+  sandboxInitConfiguration = writeTextFile {
+    name = "aos-sandbox-native-init-configuration";
+    text = ''
+      {lib, ...}: {
+        aos.initSystem.container = true;
+        aos.initSystem.containerStartupExecutable = "${startupExecutable}";
+        aos.journald.storage = lib.mkDefault "volatile";
+        aos.journald.maxUseBytes = lib.mkDefault 16777216;
+        aos.abilities.initSystem.operations.install.effects.default.input = {
+          executable = lib.mkDefault "${systemdExecutable}";
+          arguments = lib.mkDefault [];
+        };
+        # Keep the container/sandbox root profile and merged-usr `/usr/bin` on
+        # login PATH alongside any per-user APM profile.
+        aos.abilities.configuration.operations.file.effects.login-package-path.input.content = lib.mkForce '''
+          # Resolve the current account rather than inheriting a caller's USER.
+          aos_login_user=$(${coreutils}/bin/id -un)
+          case "$aos_login_user" in
+            ""|*/*|.|..|root)
+              export PATH="/run/wrappers/bin:/var/lib/profiles/per-user/root/current/bin:/var/lib/profiles/per-user/root/current/sbin:/var/lib/profiles/system/current/bin:/var/lib/profiles/system/current/sbin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+              ;;
+            *)
+              export PATH="/run/wrappers/bin:/var/lib/profiles/per-user/$aos_login_user/current/bin:/var/lib/profiles/per-user/$aos_login_user/current/sbin:/var/lib/profiles/per-user/root/current/bin:/var/lib/profiles/per-user/root/current/sbin:/var/lib/profiles/system/current/bin:/var/lib/profiles/system/current/sbin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+              ;;
+          esac
+          unset aos_login_user
+        ''';
+      }
+    '';
+  };
+
+  osRelease = {
+    name = "aos";
+    version = "0.1.0";
+  };
+  scope = ["profile" "/var/lib/profiles/per-user/root"];
+  packageArtifacts = lib.packageModules.payloads packageRoots;
+  configuration = [(builtins.toString sandboxInitConfiguration)];
+
+  preparedInput = lib.build.evaluationInput {
+    inherit lib scope configuration osRelease packageArtifacts;
+    pkgs = hostPackages;
+    packages = packageModules;
+    runtimeConfiguration = [];
+    system = stdenv.hostPlatform.system;
+  };
+
+  evaluatedDeployment = lib.evalPackageModules {
+    inherit osRelease scope packageArtifacts;
+    enforceOsRequirements = true;
+    packages = packageModules;
+    operatorModules = configuration;
+    runtimeModules = [];
+    evaluationInput = preparedInput;
+    evaluationInputs = [lib.packageModuleLibrary preparedInput];
+  };
+
+  deploymentBundle = (import ../containers/_aos-oci-backend/deployment-bundle.nix) {
+    inherit lib scope osRelease configuration packageArtifacts;
+    pkgs = hostPackages;
+    packages = packageModules;
+    withProfileRecords = true;
+    evaluationInput = preparedInput;
+    graph = evaluatedDeployment._withoutProvenance evaluatedDeployment.config.aos.activation.graph;
+    retire = evaluatedDeployment.config.aos.activation.retire;
+    system = stdenv.hostPlatform.system;
+  };
+
+  baseRoots = lib.uniqueBy builtins.toString (
+    packageRoots
+    ++ packageModules
+    ++ deploymentBundle.nativeDeploymentParts
+    ++ deploymentBundle.nativeEvaluationInputs
+    ++ [
+      deploymentBundle
+      lib.packageModuleLibrary
+    ]
+  );
+
+  bakedRootList = lib.concatStringsSep "\n" (map builtins.toString (packageRoots ++ [deploymentBundle]));
+  sandboxRootsList = lib.concatStringsSep "\n" (map builtins.toString baseRoots);
 in
   mkDerivation {
     pname = "aos-sandbox-base-image";
@@ -70,7 +188,12 @@ in
             "$root/usr/bin" \
             "$root/usr/local/bin" \
             "$root/usr/lib/systemd" \
+            "$root/usr/lib/aos-container" \
             "$root/etc/nix" \
+            "$root/etc/dbus-1/system.d" \
+            "$root/etc/profile.d" \
+            "$root/etc/ssl/certs" \
+            "$root/etc/pki/tls/certs" \
             "$root/etc/systemd/system-generators" \
             "$root/etc/systemd/system/sysinit.target.wants" \
             "$root/etc/systemd/system/sockets.target.wants" \
@@ -82,10 +205,18 @@ in
             "$root/tmp" \
             "$root/var/tmp" \
             "$root/var/empty" \
+            "$root/var/cache/apm" \
+            "$root/var/lib/apm" \
+            "$root/var/lib/aos/config/modules.d" \
+            "$root/var/lib/aos/evaluation" \
+            "$root/var/lib/dbus" \
+            "$root/var/roothome" \
+            "$root/var/home" \
             "$root/work" \
             "$root/nix/store" \
             "$root/nix/var/nix/daemon-socket" \
             "$root/nix/var/nix/builds" \
+            "$root/nix/var/nix/gcroots/aos-profiles/per-user/root" \
             "$root/root" \
             "$root/home/sandbox"
           chmod 1777 "$root/tmp" "$root/var/tmp"
@@ -97,26 +228,115 @@ in
           ln -s bin "$root/usr/sbin"
           ln -s usr/lib "$root/lib"
           ln -s ../run "$root/var/run"
+          ln -s /nix/var/nix/gcroots/aos-profiles "$root/var/lib/profiles"
 
-          # Declare base-image store closures mounted read-only by `aos-sbx-store`.
+          # Authenticated native container deployment bundle and CA certificates.
+          ln -s "${deploymentBundle}" "$root/usr/lib/aos-container/native-deployment"
+          cp "${ca-certificates}/etc/ssl/certs/ca-bundle.crt" "$root/etc/ssl/certs/aos-ca-certificates.crt"
+          ln -s /etc/ssl/certs/aos-ca-certificates.crt "$root/etc/ssl/certs/ca-certificates.crt"
+          ln -s /etc/ssl/certs/aos-ca-certificates.crt "$root/etc/ssl/certs/ca-bundle.crt"
+          ln -s /etc/ssl/certs/aos-ca-certificates.crt "$root/etc/pki/tls/certs/ca-bundle.crt"
+
+          # Declare all base-image store closures mounted read-only by `aos-sbx-store`.
           cat > "$root/etc/aos-sandbox-roots" << 'EOF'
-          ${systemd}
-          ${nix}
-          ${bash}
-          ${coreutils}
-          ${grep}
-          ${sed}
-          ${findutils}
-          ${util-linux}
+          ${sandboxRootsList}
           EOF
+
+          cat > "$root/usr/lib/aos-container/baked-roots" << 'EOF'
+          ${bakedRootList}
+          EOF
+
+          # Phase-1 native container setup helper invoked by `aos-sbx-init` before
+          # `execve`ing guest systemd (and callable via `--setup-only` by APM).
+          # Uses the exact `.aos-container-init.lock` / `.aos-container-ready`
+          # protocol while skipping `nix-store --load-db` because `aos-sbx-store`
+          # already seeded the sandbox-local Nix database on the host.
+          cat > "$root/usr/lib/aos-container/setup" << 'EOF'
+          #!${bash}/bin/bash
+          set -euo pipefail
+
+          export PATH="${nix}/bin:${coreutils}/bin:${findutils}/bin:${util-linux}/bin:/usr/bin:/bin"
+          export AOS_RUNTIME="container"
+          export NIX_REMOTE="local"
+          unset AOS_CONTAINER_READ_ONLY
+
+          state_dir="/nix/var/nix"
+          gcroots_dir="$state_dir/gcroots"
+          profile_gcroots="$gcroots_dir/aos-profiles"
+          init_lock="$state_dir/.aos-container-init.lock"
+          ready_marker="$state_dir/.aos-container-ready"
+
+          mkdir -p \
+            "$gcroots_dir/aos-container-baked" \
+            "$profile_gcroots/per-user/root" \
+            /var/cache/apm \
+            /var/lib/apm/container-runtime \
+            /var/lib/aos/config/modules.d \
+            /var/lib/aos/evaluation \
+            /var/lib/dbus \
+            /var/roothome \
+            /var/home \
+            /run/dbus \
+            /run/user/0 \
+            /run/user/1000 \
+            /etc/dbus-1/system.d \
+            /etc/profile.d \
+            /home/sandbox \
+            /var/tmp \
+            /var/empty \
+            /root/.cache/apm \
+            /root/.config/apm \
+            /root/.local/share/apm/registries \
+            /root/.local/share/apm/remote \
+            /root/.local/state/apm
+
+          chmod 1777 /var/tmp
+          chmod 0755 /root /home /home/sandbox
+          chown 1000:1000 /home/sandbox
+          chmod 0700 /run/user/0 /run/user/1000
+          chown 0:0 /run/user/0
+          chown 1000:1000 /run/user/1000
+          chmod 0555 /var/empty
+
+          exec 9<> "$init_lock"
+          chmod 0600 "$init_lock"
+          flock -x 9
+          rm -f -- "$ready_marker"
+
+          while IFS= read -r baked_root || [ -n "$baked_root" ]; do
+            [ -n "$baked_root" ] || continue
+            root_name="''${baked_root##*/}"
+            ln -sfn "$baked_root" "$gcroots_dir/aos-container-baked/$root_name"
+          done < /usr/lib/aos-container/baked-roots
+
+          "${aos-package-runtime}/bin/aos-package-runtime" container-startup \
+            --image-input /usr/lib/aos-container/native-deployment \
+            --state-directory /var/lib/apm/container-runtime >/dev/null
+
+          pid1_stat=$(< /proc/1/stat)
+          pid1_fields_text="''${pid1_stat##*) }"
+          read -r -a pid1_fields <<< "$pid1_fields_text"
+          pid1_start_time="''${pid1_fields[19]}"
+
+          ready_fresh=$(mktemp "$state_dir/.aos-container-ready.fresh.XXXXXXXXXX")
+          printf 'schema=aos.container.ready/v1\npid1_start_time=%s\n' \
+            "$pid1_start_time" > "$ready_fresh"
+          chmod 0444 "$ready_fresh"
+          mv --no-copy -T "$ready_fresh" "$ready_marker"
+
+          flock -u 9
+          exec 9>&-
+          EOF
+          chmod 0755 "$root/usr/lib/aos-container/setup"
 
           # Wire guest systemd as `/usr/lib/systemd/systemd` (`/lib/systemd/systemd`) and `/sbin/init`.
           ln -s "${systemd}/lib/systemd/systemd" "$root/usr/lib/systemd/systemd"
           ln -s /lib/systemd/systemd "$root/usr/bin/init"
 
-          # Symlink core POSIX userland, systemd CLI, and Nix CLI into `/usr/bin` (`/bin`).
+          # Symlink core POSIX userland, systemd CLI, D-Bus, APM, and Nix CLI into `/usr/bin` (`/bin`).
           ln -s "${bash}/bin/bash" "$root/usr/bin/bash"
           ln -s bash "$root/usr/bin/sh"
+          ln -s "${apm}/bin/apm" "$root/usr/bin/apm"
 
           for tool_dir in \
             "${coreutils}/bin" \
@@ -125,6 +345,7 @@ in
             "${findutils}/bin" \
             "${util-linux}/bin" \
             "${systemd}/bin" \
+            "${dbus}/bin" \
             "${nix}/bin"
           do
             for bin in "$tool_dir"/*; do
@@ -135,11 +356,11 @@ in
             done
           done
 
-          # Multi-user guest accounts: root, systemd-journal, sandbox (UID 1000),
-          # nixbld1..32 (UID 30001..30032, GID 30000), and nobody.
+          # Multi-user guest accounts: root, sandbox (UID 1000), nixbld1..32
+          # (UID 30001..30032, GID 30000), and nobody. System service accounts
+          # (`messagebus`, `systemd-*`) are managed natively by AOS identity effects.
           cat > "$root/etc/passwd" << 'EOF'
           root:x:0:0:root:/root:/bin/bash
-          systemd-journal:x:190:190:systemd-journal:/:/bin/false
           sandbox:x:1000:1000:sandbox:/home/sandbox:/bin/bash
           nobody:x:65534:65534:nobody:/:/bin/false
           EOF
@@ -160,11 +381,16 @@ in
 
           cat > "$root/etc/group" << EOF
           root:x:0:
-          systemd-journal:x:190:
           sandbox:x:1000:
           nixbld:x:30000:$nixbld_members
           nogroup:x:65534:
           EOF
+
+          cat > "$root/etc/shadow" << 'EOF'
+          root:!:19000:0:99999:7:::
+          sandbox:!:19000:0:99999:7:::
+          EOF
+          chmod 0600 "$root/etc/shadow"
 
           cat > "$root/etc/nsswitch.conf" << 'EOF'
           passwd: files
@@ -178,21 +404,35 @@ in
           EOF
 
           cat > "$root/etc/os-release" << 'EOF'
-          NAME="AOS Sandbox"
-          ID=aos-sandbox
-          VERSION_ID="0.2"
-          PRETTY_NAME="AOS Sandbox Base Image"
+          NAME="aos"
+          ID=aos
+          VERSION="0.1.0"
+          VERSION_ID="0.1.0"
+          PRETTY_NAME="aos 0.1.0 (AOS Sandbox)"
+          AOS_CONTAINER=1
+          AOS_SYSTEM=${stdenv.hostPlatform.system}
+          AOS_STATE_VERSION=1
+          AOS_PACKAGE_MODULE_LIBRARY=${lib.packageModuleLibrary}
           EOF
 
           # Interactive login profile and bash configuration with sandbox-aware prompt.
           cat > "$root/etc/profile" << 'EOF'
-          export PATH="/run/current-system/sw/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+          export AOS_RUNTIME="container"
+          export SSL_CERT_FILE="/etc/ssl/certs/ca-certificates.crt"
+          export NIX_SSL_CERT_FILE="/etc/ssl/certs/ca-certificates.crt"
+          export PATH="/var/lib/profiles/per-user/root/current/bin:/var/lib/profiles/per-user/root/current/sbin:/run/current-system/sw/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
           if [ -z "''${XDG_RUNTIME_DIR:-}" ]; then
             _uid="$(id -u 2>/dev/null || true)"
             if [ -n "$_uid" ] && [ -d "/run/user/$_uid" ]; then
               export XDG_RUNTIME_DIR="/run/user/$_uid"
             fi
             unset _uid
+          fi
+          if [ -d /etc/profile.d ]; then
+            for _f in /etc/profile.d/*.sh; do
+              [ -r "$_f" ] && . "$_f"
+            done
+            unset _f
           fi
           if [ -n "''${BASH_VERSION:-}" ]; then
             if [ -f /etc/bash.bashrc ]; then
@@ -230,16 +470,9 @@ in
 
           cat > "$root/etc/systemd/system.conf" << 'EOF'
           [Manager]
-          DefaultEnvironment="PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+          DefaultEnvironment="AOS_RUNTIME=container" "PATH=/var/lib/profiles/per-user/root/current/bin:/var/lib/profiles/per-user/root/current/sbin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
           DefaultTimeoutStartSec=30s
           DefaultTimeoutStopSec=15s
-          EOF
-
-          cat > "$root/etc/systemd/journald.conf" << 'EOF'
-          [Journal]
-          Storage=volatile
-          RuntimeMaxUse=16M
-          Audit=no
           EOF
 
           # Minimal, container-native guest systemd unit graph.
